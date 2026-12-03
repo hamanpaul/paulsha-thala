@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -36,6 +37,10 @@ use crate::agents::HarnessCommandTable;
 use crate::config::DaemonConfig;
 use crate::envelope_io::write_json_atomic;
 use crate::harvest::harvest_ready_jobs;
+
+#[cfg(all(test, unix))]
+#[path = "../tests/m5_r44/plan_review.rs"]
+mod m5_plan_review_tests;
 
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +83,11 @@ pub fn run_core(
     )
     .map_err(store_error)?;
     fallback::ensure_configured_api_budgets(&connection, &config)?;
+    if let Some(entry) =
+        crate::tier_set::record_configured_tier_set(&connection, &config, unix_now())?
+    {
+        eprintln!("{}", entry.detail);
+    }
     let git =
         GitCli::open(&config.repo_dir).map_err(|error| io::Error::other(error.to_string()))?;
 
@@ -113,7 +123,7 @@ pub fn run_core(
 /// Longest time a stop request may go unnoticed while the tick loop sleeps.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-fn run_loop(
+pub(crate) fn run_loop(
     config: DaemonConfig,
     runtime_instance_id: String,
     isolation: JobIsolation,
@@ -124,22 +134,35 @@ fn run_loop(
     let state_dir = PathBuf::from(&config.paths.state_dir);
     let tick_path = state_dir.join("core-tick.json");
     let mut slow_tick_streak = 0_u32;
+    let slowest_claim_ms = Cell::new(0_u64);
     let mut previous_data_version = data_version(&connection)?;
     let mut immediate_rounds = 0_u8;
     let mut discovery_work = CoreDiscoveryWork::default();
     let mut target_tips = TargetTipWatch::default();
+    let mut witness_pacer = WitnessScanPacer::default();
+    // 外連取樣執行緒（規格 S-07）：不受 tick 耗時影響，每 2 秒取樣一次。任何離開 run_loop 的路徑
+    // （含 `?` 錯誤）都由 Drop 設定停止旗標並 join。
+    #[cfg(target_os = "linux")]
+    let mut sampler_worker = crate::sampler_worker::EgressSamplerWorker::start(&config);
 
     // A restart drain may be the only barrier for already-Ready jobs. Reconcile it after
     // startup has recorded the current runtime, without waiting for a new ReadyJob.
     crate::gates::reconcile_after_core_ready(&connection)?;
+    m5_judgment_proxy_lifecycle(&config);
+    m5_shadow_worker_lifecycle(&config);
 
     loop {
+        #[cfg(target_os = "linux")]
+        sampler_worker.supervise(&config);
         if stop_requested(&config.paths.state_dir) {
             break;
         }
         // A down-origin drain can become safe to close after a later reconciliation records
         // the final old-runtime exit. Recheck every tick even when there is no ReadyJob.
         crate::gates::reconcile_after_core_ready(&connection)?;
+        if let Err(error) = m5_hold_checkpoint(&connection, unix_now()) {
+            eprintln!("Core hold 檢查點失敗：{error}");
+        }
         let started = Instant::now();
         if let Err(error) =
             service_due_discoveries(&connection, &config, &mut discovery_work, unix_now())
@@ -147,13 +170,16 @@ fn run_loop(
             eprintln!("Core discovery scheduling failed: {error}");
         }
         periodic_skill_scan::tick(&connection, &config, unix_now())?;
-        let tick = run_tick(
+        m5_trial_sampler_tick(&connection, &config, unix_now());
+        witness_scan_tick(&connection, &mut witness_pacer);
+        let tick = run_tick_with_timing(
             &connection,
             &config,
             &runtime_instance_id,
             isolation,
             &mut git,
             &mut target_tips,
+            &slowest_claim_ms,
         );
         storage_fault_wiring::observe_tick(&tick, &config);
         if let Err(error) = tick {
@@ -164,7 +190,7 @@ fn run_loop(
         let slot_usage = thala_store::facts::load_slot_usage(&connection).map_err(store_error)?;
         let stats = TickStatsView {
             last_tick_ms: duration_millis(elapsed),
-            slowest_claim_ms: 0,
+            slowest_claim_ms: slowest_claim_ms.get(),
             open_claims: u32::try_from(
                 thala_store::facts::load_open_claims(&connection)
                     .map_err(store_error)?
@@ -333,9 +359,11 @@ fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
         HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
     }
 }
 
+#[allow(dead_code)]
 fn run_tick(
     connection: &Connection,
     config: &DaemonConfig,
@@ -344,7 +372,32 @@ fn run_tick(
     git: &mut GitCli,
     target_tips: &mut TargetTipWatch,
 ) -> io::Result<()> {
+    run_tick_with_timing(
+        connection,
+        config,
+        runtime_instance_id,
+        isolation,
+        git,
+        target_tips,
+        &Cell::new(0),
+    )
+}
+
+fn run_tick_with_timing(
+    connection: &Connection,
+    config: &DaemonConfig,
+    runtime_instance_id: &str,
+    isolation: JobIsolation,
+    git: &mut GitCli,
+    target_tips: &mut TargetTipWatch,
+    slowest_claim_ms: &Cell<u64>,
+) -> io::Result<()> {
+    slowest_claim_ms.set(0);
+    thala_store::merge_queue::reconcile_closed_claims(connection).map_err(store_error)?;
     let now = unix_now();
+    // Elapsed cooling can cross the trial threshold without a new terminal.
+    // Reconcile persisted history before processing any claim this tick.
+    crate::harvest::suspend_after_throttle(connection, config, now).map_err(store_error)?;
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
     // A claim that closed no longer needs its unreadable-tip state; dropping it here keeps the
     // set bounded by open claims and lets a reopened-then-unreadable claim print again.
@@ -355,6 +408,7 @@ fn run_tick(
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
+        let claim_started = Instant::now();
         if !config.repo_id.is_empty() && claim.repo.as_ref() != config.repo_id {
             eprintln!(
                 "claim {} 的 repo {} 與 daemon 的 repo id {} 不符，略過處理",
@@ -382,6 +436,8 @@ fn run_tick(
             // A malformed claim must not stop other claims from progressing this tick.
             eprintln!("Core could not reconcile claim {}: {error}", claim.id);
         }
+        let claim_elapsed_ms = duration_millis(claim_started.elapsed());
+        slowest_claim_ms.set(slowest_claim_ms.get().max(claim_elapsed_ms));
     }
     if stop_requested(&config.paths.state_dir) {
         return Ok(());
@@ -415,6 +471,9 @@ fn run_tick(
         &process_tree,
         now,
     )?;
+    // owner R62：candidate ref 到期回收是 Core 每個 tick 的獨立清理步驟，不屬 worktree 清理；
+    // 它逐 ref 記錄錯誤、不回傳 Err，所以與下方 `cleanup::run` 互不阻擋。
+    cleanup::recycle_expired_candidate_refs(connection, git, now);
     cleanup::run(connection, config, runtime_instance_id, now)?;
     for claim in &open_claims {
         if stop_requested(&config.paths.state_dir) {
@@ -550,6 +609,38 @@ fn next_slow_tick_streak(previous: u32, elapsed: Duration) -> u32 {
     }
 }
 
+/// §6.6 第 3 點：daemon 每 60 秒掃一次 state witness（掃描本體在 `cli_m5::witness`）。
+const WITNESS_SCAN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// 記住上一次掃描嘗試的時刻；失敗的嘗試同樣佔用該次節流，不會每個 tick 重試。
+#[derive(Default)]
+struct WitnessScanPacer {
+    last_attempt: Option<Instant>,
+}
+
+/// 到期才執行 `scan`；失敗只記 log，不中止 Core 主迴圈。
+fn witness_scan_paced(
+    pacer: &mut WitnessScanPacer,
+    now: Instant,
+    scan: impl FnOnce() -> Result<(), thala_store::connection::StoreError>,
+) {
+    if let Some(previous) = pacer.last_attempt {
+        if now.saturating_duration_since(previous) < WITNESS_SCAN_INTERVAL {
+            return;
+        }
+    }
+    pacer.last_attempt = Some(now);
+    if let Err(error) = scan() {
+        eprintln!("state witness scan failed: {error}");
+    }
+}
+
+fn witness_scan_tick(connection: &Connection, pacer: &mut WitnessScanPacer) {
+    witness_scan_paced(pacer, Instant::now(), || {
+        crate::cli_m5::witness::witness_scan_once(connection, unix_now()).map(drop)
+    });
+}
+
 fn tick_elapsed(started: Instant, _config: &DaemonConfig) -> Duration {
     #[cfg(feature = "test-support")]
     if let Some(elapsed_ms) = _config
@@ -571,6 +662,10 @@ fn process_claim(
     claim: &thala_domain::ids::ClaimId,
     now: u64,
 ) -> io::Result<()> {
+    if claim_is_closed(connection, claim)? {
+        // The open-claim snapshot was taken before another claim in this tick closed it.
+        return Ok(());
+    }
     // Derivation and reconciliation also run merge-tree --write-tree. Leave all pending
     // work intact during maintenance, including the missing-ref grace counters.
     if !crate::gates::git_effects_open(connection)? {
@@ -623,19 +718,36 @@ fn process_claim(
         };
     }
     admit_merged_queue(connection, &facts, git)?;
-    let mut derivation =
-        derive_core_step_with_gate(Some(connection), &facts, git, &config.harness_tables);
+    let mut derivation = derive_core_step_for_tick(connection, &facts, git, config, now)?;
     let mut step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => {
-            thala_store::write::close_claim_with_retention(
+            let closed = thala_store::write::close_claim_with_retention(
                 connection,
                 claim,
                 &closure,
                 i64::try_from(now).unwrap_or(i64::MAX),
                 i64::try_from(config.retention_secs).unwrap_or(i64::MAX),
-            )
-            .map_err(store_error)?;
+            );
+            match closed {
+                Ok(()) => {
+                    if matches!(closure, thala_domain::closure::Closure::Done(_)) {
+                        persist_parent_close_view_after_retry(connection, claim, now)?;
+                    }
+                }
+                Err(error) if matches!(closure, thala_domain::closure::Closure::Done(_)) => {
+                    if claim_is_closed(connection, claim)? {
+                        // A concurrent same-tick close is already authoritative (P2).
+                        return Ok(());
+                    }
+                    if facts.child_spawns.is_empty() {
+                        return Err(store_error(error));
+                    }
+                    persist_parent_done_cascade_failure_view(connection, claim, now, &error)?;
+                    return Ok(());
+                }
+                Err(error) => return Err(store_error(error)),
+            }
             return Ok(());
         }
     };
@@ -665,12 +777,7 @@ fn process_claim(
                             return Ok(());
                         }
                     };
-                    derivation = derive_core_step_with_gate(
-                        Some(connection),
-                        &facts,
-                        git,
-                        &config.harness_tables,
-                    );
+                    derivation = derive_core_step_for_tick(connection, &facts, git, config, now)?;
                     let Derivation::Continue(updated) = derivation else {
                         return Ok(());
                     };
@@ -692,7 +799,7 @@ fn process_claim(
         .any(|job| job.current && matches!(job.state, JobState::Ready))
     {
         let neutral = thala_domain::job::capacity_neutral_facts(&facts);
-        match derive_core_step_with_gate(Some(connection), &neutral, git, &config.harness_tables) {
+        match derive_core_step_for_tick(connection, &neutral, git, config, now)? {
             Derivation::Continue(neutral_step) => neutral_step.actions().to_vec(),
             Derivation::Close(_) => actions.clone(),
         }
@@ -749,9 +856,38 @@ fn process_claim(
             &forge.repo_slug,
         )?;
     }
-    let view =
+    let mut view =
         thala_domain::projection::derived_view_for(&effective_step, &facts, &facts.workflow, now);
+    if effective_step
+        .trace
+        .removed
+        .iter()
+        .any(|(producer, reason)| {
+            matches!(reason, BlockedReason::NoEligibleAgentModel)
+                && matches!(producer, thala_domain::next_step::Producer::Stage { stage, .. }
+                if thala_domain::next_step::plan_review::plan_for_stage(&facts, stage).is_some())
+        })
+    {
+        for (action, label) in effective_step
+            .actions()
+            .iter()
+            .zip(&mut view.rendered.actions)
+        {
+            if matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::NoEligibleAgentModel
+                }
+            ) {
+                label.push_str("（無可用 plan reviewer；請更新授權模型或模型可用狀態）");
+            }
+        }
+    }
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
+    if let Err(error) = m5_approval_wait_record(connection, &facts.claim.id, &effective_step, now) {
+        // 量測紀錄失敗不擋 Core 推進（下一 tick 重試；缺列由報表判 Unmeasurable）。
+        eprintln!("Core approval wait record failed for {claim}: {error}");
+    }
 
     // EnqueueMergeQueue is rendered as Waiting. It still needs admission: otherwise
     // a fresh claim waits forever for a queue entry that no job/Git action will write.
@@ -816,14 +952,24 @@ fn process_claim(
                     }
                 }
             }
+            NextAction::CreateChildClaim(intent) => {
+                if let Err(error) = m5_child_claim_dispatch(connection, &facts, intent) {
+                    eprintln!("Core child claim dispatch failed for {}: {error}", claim);
+                }
+            }
             _ => {}
         }
     }
     for (request_id, _) in
         thala_store::facts::load_pending_answer_requests(connection, claim).map_err(store_error)?
     {
-        thala_store::write::apply_answer_request(connection, &request_id, &effective_step)
-            .map_err(store_error)?;
+        thala_store::write::apply_answer_request_with_child_allowance_cap(
+            connection,
+            &request_id,
+            &effective_step,
+            config.child_allowance_cap.as_ref(),
+        )
+        .map_err(store_error)?;
     }
     Ok(())
 }
@@ -884,13 +1030,319 @@ fn admit_merged_queue(connection: &Connection, facts: &ClaimFacts, git: &GitCli)
     }
 }
 
+// ---- M5 掛點（規格 §13.4；WP0 預留空函式，各包實作本體，不改既有行為）----
+
+/// §13.4「取樣器」：daemon 主迴圈每 tick 單行呼叫（WP8 實作）。
+fn m5_trial_sampler_tick(connection: &Connection, config: &DaemonConfig, now_unix: u64) {
+    crate::trial_sampler::sampler_tick(connection, config, now_unix);
+}
+
+/// §13.4「hold 檢查點」：每 tick 的 reconcile 段（WP16 實作）。
+fn m5_hold_checkpoint(connection: &Connection, now_unix: u64) -> io::Result<()> {
+    m5_child_claims::settle_holds(connection, now_unix)
+}
+
+/// §13.4「代理程序啟停」：daemon 主迴圈啟動處（WP14 實作；provider 未註冊則不啟動）。
+fn m5_judgment_proxy_lifecycle(_config: &DaemonConfig) {}
+
+/// §13.4「shadow worker 啟停」：shadow worker 啟動之前（WP14 實作）。
+fn m5_shadow_worker_lifecycle(_config: &DaemonConfig) {}
+
+/// §13.4「approval wait 寫入」：推導下一步後（WP7 實作）。
+fn m5_approval_wait_record(
+    connection: &Connection,
+    claim: &thala_domain::ids::ClaimId,
+    step: &NextStep,
+    now: u64,
+) -> io::Result<()> {
+    m5_concurrency::record_approval_waits(connection, claim, step, now)
+}
+
+/// §13.4「CreateChildClaim 分派」：與 GitOperation 同層的 match arm（WP7 預留空函式，WP16 實作）。
+fn m5_child_claim_dispatch(
+    connection: &Connection,
+    _facts: &ClaimFacts,
+    intent: &thala_domain::child_claim::ChildClaimIntent,
+) -> io::Result<()> {
+    m5_child_claims::dispatch(connection, intent, unix_now())
+}
+
+/// §13.4「派工後 shadow 呼叫」：CoreDispatchAfterCommit 之後（WP14 實作）。
+fn m5_shadow_after_dispatch() {}
+
+// WP9 owner ruling (2026-10-26, amended 2026-10-28): Authorization is never
+// rewritten for non-pi models, so a child claim inherits the full grant. A
+// cooling non-pi model is overlaid on the resource section instead (subscription
+// rows, synthesized when absent), in two stages:
+//   1. mark it temporarily unavailable (`five_hour_exhausted`), so the domain's
+//      real eligibility rules (OwnerDisabled, subscription state) pick any
+//      alternative model;
+//   2. only if that derivation is Blocked(NoEligibleAgentModel) or asks the main
+//      agent, mark the same models `rate_limited_retry_after_secs` instead, so
+//      the claim waits (F-THR1, §9.7) rather than Blocking or Asking.
+// pi-harness models are the exception: the domain schedules them via the pi
+// capacity branch before subscription matching, so a subscription row has no
+// effect and throttled ones stay narrowed out of the candidate set. Nothing here
+// is persisted; it is only this derivation's copy.
+/// M5 出關 P10b（sol 審查 F）：仍在跑的 job 超過 job 逾時、kill 寬限之後再過這段時間仍未收取，
+/// 視為取消無法確認 process tree 結束或 harvest 持續失敗。
+const STALLED_RUNNING_JOB_GRACE_SECS: u64 = 900;
+
+/// 推導這個 tick 的下一步。等待 `RunningJob` 的出口（M5 出關 P10b，sol 審查 F）：等待的 job
+/// 已停滯（`stalled_waits_at_retry_limit`）且該 stage 的重試數已達上限時，以「該 job 不再是 current」
+/// 重新推導一次，讓推導照原本的 `RetryExhausted` 進入阻塞（等待主 agent）。只在重新推導沒有任何
+/// `ReadyJob`、且含 `Blocked` 時採用；否則維持原本的等待，程序結束未確認前不派 successor。
+fn derive_core_step_for_tick(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    git: &mut GitCli,
+    config: &DaemonConfig,
+    now: u64,
+) -> io::Result<Derivation> {
+    let derivation = derive_core_step_for_tick_once(connection, facts, git, config, now)?;
+    let stalled = stalled_waits_at_retry_limit(connection, facts, config, now, &derivation);
+    if stalled.is_empty() {
+        return Ok(derivation);
+    }
+    let mut released = facts.clone();
+    for job in released
+        .jobs
+        .iter_mut()
+        .filter(|job| stalled.contains(&job.r#ref))
+    {
+        job.current = false;
+    }
+    let rederived = derive_core_step_for_tick_once(connection, &released, git, config, now)?;
+    let blocks_without_dispatch = matches!(&rederived, Derivation::Continue(step)
+        if !step.actions().iter().any(|action| matches!(action, NextAction::ReadyJob(_)))
+            && step
+                .actions()
+                .iter()
+                .any(|action| matches!(action, NextAction::Blocked { .. })));
+    Ok(if blocks_without_dispatch {
+        rederived
+    } else {
+        derivation
+    })
+}
+
+/// 推導結果中等待的 `RunningJob`，若該 job 仍 current＋Launched、launch 之後已超過
+/// job 逾時＋`kill_grace_secs`＋`STALLED_RUNNING_JOB_GRACE_SECS`，且其 stage 的重試數已達授權
+/// 上限，就列為停滯。讀不到 launch 時間時不列（維持等待）。重試上限取最新生效的授權
+/// （`child_claim::effective_authorization`，與 `derive_next_step` 相同）：授權收緊後以新的上限判定。
+fn stalled_waits_at_retry_limit(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    config: &DaemonConfig,
+    now: u64,
+    derivation: &Derivation,
+) -> BTreeSet<JobRef> {
+    let mut stalled = BTreeSet::new();
+    let Derivation::Continue(step) = derivation else {
+        return stalled;
+    };
+    for action in step.actions() {
+        let NextAction::Waiting(thala_domain::next_step::WaitingCondition::RunningJob(waiting)) =
+            action
+        else {
+            continue;
+        };
+        let Some(job) = facts.jobs.iter().find(|job| {
+            &job.r#ref == waiting && job.current && matches!(job.state, JobState::Launched(_))
+        }) else {
+            continue;
+        };
+        let retries = step
+            .trace
+            .reconciled
+            .retry_counts
+            .get(&job.stage)
+            .copied()
+            .unwrap_or(0);
+        if retries < thala_domain::child_claim::effective_authorization(facts).retry_limit {
+            continue;
+        }
+        let Ok(launched_unix) = connection.query_row(
+            "SELECT launched_unix FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get::<_, u64>(0),
+        ) else {
+            continue;
+        };
+        let limit = job_timeout(config, job)
+            .saturating_add(config.kill_grace_secs)
+            .saturating_add(STALLED_RUNNING_JOB_GRACE_SECS);
+        if timeout_elapsed(launched_unix, now, limit) {
+            stalled.insert(job.r#ref.clone());
+        }
+    }
+    stalled
+}
+
+fn derive_core_step_for_tick_once(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    git: &mut GitCli,
+    config: &DaemonConfig,
+    now: u64,
+) -> io::Result<Derivation> {
+    let deadlines = crate::harvest::provider_throttle_deadlines(connection, config, now)
+        .map_err(store_error)?;
+    let mut available_facts = facts.clone();
+    let mut excluded = BTreeMap::new();
+    let mut overlays: Vec<(thala_domain::authorization::AgentModel, u64, String)> = Vec::new();
+    {
+        let authorizations = std::iter::once(&mut available_facts.authorization)
+            .chain(available_facts.latest_authorization.as_mut());
+        for authorization in authorizations {
+            authorization.allowed_agent_models.retain(|model| {
+                let Some((provider, until)) = crate::harvest::classified_provider(model, config)
+                    .and_then(|provider| deadlines.get(&provider).map(|until| (provider, *until)))
+                else {
+                    return true;
+                };
+                excluded.insert(model.clone(), format!("provider 限流退避或冷卻至 {until}"));
+                if model.harness == "pi" {
+                    return false;
+                }
+                let name = serde_json::to_value(provider)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| format!("{provider:?}").to_lowercase());
+                overlays.push((model.clone(), until, format!("provider-throttle:{name}")));
+                true
+            });
+        }
+    }
+    let derive = |facts: &ClaimFacts, git: &mut GitCli| {
+        derive_core_step_with_gate(
+            Some(connection),
+            facts,
+            git,
+            &config.harness_tables,
+            &config.inherited_env,
+        )
+    };
+    let mut derivation = if overlays.is_empty() {
+        derive(&available_facts, git)
+    } else {
+        let overlaid = |retry_after_wait: bool| {
+            let mut overlaid = available_facts.clone();
+            // The domain treats an allowed model without a subscription row as
+            // available when it is the first candidate, but only picks a row
+            // that says so as the alternative for an unavailable one. Mirror
+            // the first rule so a cooling model can fall back to it.
+            let mut unobserved = Vec::new();
+            for authorization in std::iter::once(&overlaid.authorization)
+                .chain(overlaid.latest_authorization.as_ref())
+            {
+                for model in &authorization.allowed_agent_models {
+                    let known = overlays.iter().any(|(m, _, _)| m == model)
+                        || overlaid
+                            .resources
+                            .subscriptions
+                            .iter()
+                            .any(|row| &row.agent_model == model)
+                        || unobserved.contains(model);
+                    if !known && model.harness != "pi" {
+                        unobserved.push(model.clone());
+                    }
+                }
+            }
+            for model in unobserved {
+                overlaid.resources.subscriptions.push(
+                    thala_domain::resource::SubscriptionAvailability {
+                        subscription: format!("unobserved:{}", model.harness),
+                        agent_model: model,
+                        weekly_remaining_pct: None,
+                        five_hour_exhausted: false,
+                        rate_limited_retry_after_secs: None,
+                        credential_ok: true,
+                        cli_present: true,
+                        weekly_reset_unix: None,
+                        five_hour_reset_unix: None,
+                        observed_unix: None,
+                        valid_until_unix: None,
+                        weekly_observed_unix: None,
+                        five_hour_observed_unix: None,
+                    },
+                );
+            }
+            for (model, until, subscription) in &overlays {
+                let retry_after = until.saturating_sub(now).max(1);
+                let subscriptions = &mut overlaid.resources.subscriptions;
+                let row = match subscriptions
+                    .iter()
+                    .position(|row| &row.agent_model == model)
+                {
+                    Some(index) => &mut subscriptions[index],
+                    None => {
+                        subscriptions.push(thala_domain::resource::SubscriptionAvailability {
+                            subscription: subscription.clone(),
+                            agent_model: model.clone(),
+                            weekly_remaining_pct: None,
+                            five_hour_exhausted: false,
+                            rate_limited_retry_after_secs: None,
+                            credential_ok: true,
+                            cli_present: true,
+                            weekly_reset_unix: None,
+                            five_hour_reset_unix: None,
+                            observed_unix: None,
+                            valid_until_unix: None,
+                            weekly_observed_unix: None,
+                            five_hour_observed_unix: None,
+                        });
+                        subscriptions.last_mut().expect("row just pushed")
+                    }
+                };
+                if retry_after_wait {
+                    row.rate_limited_retry_after_secs = Some(
+                        row.rate_limited_retry_after_secs
+                            .map_or(retry_after, |v| v.max(retry_after)),
+                    );
+                } else {
+                    // A harvested Retry-After would make the domain answer
+                    // WaitingOnly before it ever tries an alternative model.
+                    row.rate_limited_retry_after_secs = None;
+                    row.five_hour_exhausted = true;
+                    row.five_hour_reset_unix =
+                        Some(row.five_hour_reset_unix.map_or(*until, |v| v.max(*until)));
+                }
+            }
+            overlaid
+        };
+        let first = derive(&overlaid(false), git);
+        let needs_wait = matches!(&first, Derivation::Continue(step)
+        if step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked { reason: BlockedReason::NoEligibleAgentModel }
+                | NextAction::AskMainAgent(_)
+        )));
+        if needs_wait {
+            derive(&overlaid(true), git)
+        } else {
+            first
+        }
+    };
+    if let Derivation::Continue(step) = &mut derivation {
+        for trace in step.selection_traces.values_mut() {
+            trace.excluded.extend(
+                excluded
+                    .iter()
+                    .map(|(model, reason)| (model.clone(), reason.clone())),
+            );
+        }
+    }
+    Ok(derivation)
+}
+
 #[cfg(test)]
 fn derive_core_step(
     facts: &ClaimFacts,
     git: &mut GitCli,
     harness_tables: &[HarnessCommandTable],
 ) -> Derivation {
-    derive_core_step_with_gate(None, facts, git, harness_tables)
+    derive_core_step_with_gate(None, facts, git, harness_tables, &BTreeMap::new())
 }
 
 fn derive_core_step_with_gate(
@@ -898,8 +1350,10 @@ fn derive_core_step_with_gate(
     facts: &ClaimFacts,
     git: &mut GitCli,
     harness_tables: &[HarnessCommandTable],
+    environment: &BTreeMap<String, String>,
 ) -> Derivation {
-    let history = ConflictPreviewHistory::new(facts, git, connection);
+    let mut history = ConflictPreviewHistory::new(facts, git, connection);
+    history.scrub_environment = Some(environment);
     let initial =
         thala_domain::next_step::derive_next_step(facts, &history, &DeterministicFallback);
     let Derivation::Continue(step) = &initial else {
@@ -914,7 +1368,8 @@ fn derive_core_step_with_gate(
         if let NextAction::ReadyJob(ready) = action {
             if let Some(job) = facts.jobs.iter().find(|job| {
                 job.current
-                    && job.persona == thala_domain::persona::Persona::Planner
+                    && (job.persona == thala_domain::persona::Persona::Planner
+                        || thala_domain::next_step::plan_review::plan_for_job(facts, job).is_some())
                     && job.stage == ready.stage
                     && matches!(
                         job.state,
@@ -983,11 +1438,156 @@ fn derive_core_step_with_gate(
     thala_domain::next_step::derive_next_step(&eligible_facts, &history, &DeterministicFallback)
 }
 
+/// How often a persistent, identical lookup failure is summarized on stderr.
+const LOOKUP_FAILURE_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
+const LOOKUP_FAILURE_CAPACITY: usize = 256;
+const LOOKUP_FAILURE_ERROR_CHARS: usize = 400;
+
+fn lookup_failure_summary(error: &str) -> String {
+    error
+        .split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
+        .take(LOOKUP_FAILURE_ERROR_CHARS)
+        .collect()
+}
+
+/// One stderr line for a candidate commit lookup failure. `error` should already be scrubbed; it
+/// is collapsed to a single line and bounded here. `suppressed` is the number of identical
+/// failures since the previous line.
+fn commit_lookup_failure_line(
+    claim: &thala_domain::ids::ClaimId,
+    candidate: &str,
+    error: &str,
+    suppressed: u64,
+) -> String {
+    let summary = lookup_failure_summary(error);
+    let repeated = if suppressed > 0 {
+        format!("（自上次記錄起另有 {suppressed} 次相同失敗）")
+    } else {
+        String::new()
+    };
+    format!(
+        "Core 推導的 git 查詢失敗，下一個 tick 重試：操作=commit_of_candidate claim={claim} candidate={candidate} 原因={summary}{repeated}"
+    )
+}
+
+struct LookupFailureEntry {
+    error: String,
+    error_hash: u64,
+    last_logged: Instant,
+    last_updated: Instant,
+    suppressed: u64,
+}
+
+/// Deduplicates the stderr diagnostic per (claim, candidate): the first failure, a changed error
+/// and the recovery are logged at once; a persistent identical failure only once per
+/// `LOOKUP_FAILURE_SUMMARY_INTERVAL`.
+struct LookupFailureLog {
+    entries: BTreeMap<(String, String), LookupFailureEntry>,
+}
+
+impl LookupFailureLog {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn failure(
+        &mut self,
+        claim: &thala_domain::ids::ClaimId,
+        candidate: &str,
+        error: &str,
+        now: Instant,
+    ) -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        // Compare the whole scrubbed error without retaining its unbounded tail.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for word in error.split_whitespace() {
+            word.hash(&mut hasher);
+        }
+        let error_hash = hasher.finish();
+        let normalized = lookup_failure_summary(error);
+        let key = (claim.to_string(), candidate.to_owned());
+        match self.entries.get_mut(&key) {
+            Some(entry)
+                if entry.error_hash == error_hash
+                    && entry.error == normalized
+                    && now.saturating_duration_since(entry.last_logged)
+                        < LOOKUP_FAILURE_SUMMARY_INTERVAL =>
+            {
+                entry.last_updated = now;
+                entry.suppressed = entry.suppressed.saturating_add(1);
+                None
+            }
+            Some(entry) => {
+                let suppressed = if entry.error_hash == error_hash && entry.error == normalized {
+                    entry.suppressed
+                } else {
+                    0
+                };
+                entry.error = normalized;
+                entry.error_hash = error_hash;
+                entry.last_logged = now;
+                entry.last_updated = now;
+                entry.suppressed = 0;
+                Some(commit_lookup_failure_line(
+                    claim, candidate, error, suppressed,
+                ))
+            }
+            None => {
+                if self.entries.len() >= LOOKUP_FAILURE_CAPACITY {
+                    if let Some(oldest) = self
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_updated)
+                        .map(|(key, _)| key.clone())
+                    {
+                        self.entries.remove(&oldest);
+                    }
+                }
+                self.entries.insert(
+                    key,
+                    LookupFailureEntry {
+                        error: normalized,
+                        error_hash,
+                        last_logged: now,
+                        last_updated: now,
+                        suppressed: 0,
+                    },
+                );
+                Some(commit_lookup_failure_line(claim, candidate, error, 0))
+            }
+        }
+    }
+
+    fn recovered(&mut self, claim: &thala_domain::ids::ClaimId, candidate: &str) -> Option<String> {
+        let entry = self
+            .entries
+            .remove(&(claim.to_string(), candidate.to_owned()))?;
+        Some(format!(
+            "Core 推導的 git 查詢已恢復：操作=commit_of_candidate claim={claim} candidate={candidate}（自上次記錄起另有 {} 次相同失敗）",
+            entry.suppressed
+        ))
+    }
+}
+
+static LOOKUP_FAILURES: std::sync::Mutex<LookupFailureLog> =
+    std::sync::Mutex::new(LookupFailureLog::new());
+
 struct ConflictPreviewHistory<'a> {
     git: &'a GitCli,
+    scrub_environment: Option<&'a BTreeMap<String, String>>,
     connection: Option<&'a Connection>,
     merge_intent: io::Result<Option<thala_domain::merge_queue::MergeIntentRecord>>,
     unverified_conflict_trees: std::collections::BTreeSet<thala_domain::ids::TreeId>,
+    /// R102-F20: context for the stderr line written when a candidate commit lookup fails.
+    claim: thala_domain::ids::ClaimId,
+    candidate_ids: Vec<(
+        thala_domain::candidate::CandidateIdentity,
+        thala_domain::ids::CandidateId,
+    )>,
 }
 
 impl<'a> ConflictPreviewHistory<'a> {
@@ -1050,9 +1650,16 @@ impl<'a> ConflictPreviewHistory<'a> {
             .collect();
         Self {
             git,
+            scrub_environment: None,
             connection,
             merge_intent,
             unverified_conflict_trees,
+            claim: facts.claim.id.clone(),
+            candidate_ids: facts
+                .candidates
+                .iter()
+                .map(|candidate| (candidate.identity.clone(), candidate.id.clone()))
+                .collect(),
         }
     }
 }
@@ -1145,6 +1752,38 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         candidate: &thala_domain::candidate::CandidateIdentity,
     ) -> Option<thala_domain::ids::CommitId> {
         thala_domain::ports::GitHistoryPort::commit_of_candidate(self.git, candidate)
+    }
+
+    fn commit_of_candidate_checked(
+        &self,
+        candidate: &thala_domain::candidate::CandidateIdentity,
+    ) -> Result<Option<thala_domain::ids::CommitId>, String> {
+        let result =
+            thala_domain::ports::GitHistoryPort::commit_of_candidate_checked(self.git, candidate);
+        let candidate_id = self
+            .candidate_ids
+            .iter()
+            .find(|(identity, _)| identity == candidate)
+            .map_or("unknown", |(_, id)| id.as_ref());
+        let line = {
+            let mut log = LOOKUP_FAILURES
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &result {
+                Err(error) => {
+                    // Same inherited environment source as harvest; library code never reads env.
+                    let empty = BTreeMap::new();
+                    let scrubbed =
+                        crate::feedback::scrub(error, self.scrub_environment.unwrap_or(&empty));
+                    log.failure(&self.claim, candidate_id, &scrubbed, Instant::now())
+                }
+                Ok(_) => log.recovered(&self.claim, candidate_id),
+            }
+        };
+        if let Some(line) = line {
+            eprintln!("{line}");
+        }
+        result
     }
 
     fn resolution_diff(
@@ -1249,6 +1888,7 @@ fn model_reports_required_skills(
         "claude" => thala_domain::agent::HarnessKind::Claude,
         "agy" => thala_domain::agent::HarnessKind::Agy,
         "pi" => thala_domain::agent::HarnessKind::Pi,
+        "copilot" => thala_domain::agent::HarnessKind::Copilot,
         _ => return false,
     };
     let Some(table) = harness_tables.iter().find(|table| table.harness == harness) else {
@@ -1305,6 +1945,62 @@ fn persist_planner_adoption_failure_view(
     Ok(())
 }
 
+fn claim_is_closed(
+    connection: &Connection,
+    claim: &thala_domain::ids::ClaimId,
+) -> io::Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM claims WHERE claim_id = ?1 AND closure_kind IS NOT NULL)",
+            [claim.as_ref()],
+            |row| row.get(0),
+        )
+        .map_err(store_error)
+}
+
+fn persist_parent_done_cascade_failure_view(
+    connection: &Connection,
+    claim: &thala_domain::ids::ClaimId,
+    now: u64,
+    error: &impl std::fmt::Display,
+) -> io::Result<()> {
+    let message = format!("目前受阻：父 claim 結案級聯失敗：{error}");
+    eprintln!("claim {claim}：{message}");
+    let mut view = facts_unavailable_projection(claim.clone(), current_facts_seq(connection)?, now);
+    view.rendered.actions = vec![message];
+    thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
+    Ok(())
+}
+
+/// A successful retry closes the claim before ordinary `Continue` projection runs. Refresh only
+/// the prior cascade-failure view so it cannot remain visible for a now-closed claim.
+fn persist_parent_close_view_after_retry(
+    connection: &Connection,
+    claim: &thala_domain::ids::ClaimId,
+    now: u64,
+) -> io::Result<()> {
+    let prior = thala_store::facts::load_derived_view(connection, claim).map_err(store_error)?;
+    let Some(prior) = prior else { return Ok(()) };
+    if !prior
+        .rendered
+        .actions
+        .iter()
+        .any(|action| action.starts_with("目前受阻：父 claim 結案級聯失敗："))
+    {
+        return Ok(());
+    }
+    let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
+    let mut view = facts_unavailable_projection(claim.clone(), current_facts_seq(connection)?, now);
+    view.rendered.actions.clear();
+    view.rendered.action_attempts.clear();
+    view.rendered.selection_traces.clear();
+    view.questions.clear();
+    view.progress = thala_domain::projection::workflow_progress(&facts.workflow, &facts);
+    view.closed = facts.claim.closure.is_some();
+    thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
+    Ok(())
+}
+
 fn load_claim_facts_for_tick(
     connection: &Connection,
     claim: &thala_domain::ids::ClaimId,
@@ -1347,6 +2043,8 @@ fn load_claim_facts_for_tick(
         }
     };
     fallback::apply_api_budget_config(connection, &mut facts, config)?;
+    m5_concurrency::apply(connection, &mut facts, config)?;
+    crate::tier_set::apply_tier_facts(connection, &mut facts, config)?;
     Ok(facts)
 }
 
@@ -1469,6 +2167,9 @@ fn dispatch_ready_with_trace(
     {
         return Ok(());
     }
+    if m5_concurrency::provider_capacity_full(facts, &ready.agent_model) {
+        return Ok(());
+    }
     // Same resolution as the daemon's launch (m3-wp10-r2-rulings): a planning ReadyJob without a
     // valid plan resolves to the bootstrap planner instead of failing the dispatch.
     let stage = thala_domain::next_step::stage_for_ready_job(facts, &ready.stage)
@@ -1545,13 +2246,11 @@ fn dispatch_ready_with_trace(
         estimate: make_entry("estimate", LedgerKind::Estimate),
         reserve: make_entry("reserve", LedgerKind::Reserve),
     };
-    let api_profile = config.api_profiles.iter().find(|profile| {
-        ready.agent_model.harness == "pi"
-            && profile
-                .models
-                .iter()
-                .any(|model| model == &ready.agent_model.model)
-    });
+    let api_profile = if ready.agent_model.harness == "pi" {
+        thala_domain::agent::api_profile_for_model(&config.api_profiles, &ready.agent_model.model)
+    } else {
+        None
+    };
     let outcome = thala_store::write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
         connection,
         &record,
@@ -1563,10 +2262,13 @@ fn dispatch_ready_with_trace(
         &config.quota_reservation_pct,
         diagnostic,
         config.weekly_quota_ttl_secs,
+        m5_concurrency::configured_limits(config).as_ref(),
+        &facts.resources.provider_of_model,
     )
     .map_err(store_error)?;
     if outcome == thala_store::write::DispatchOutcome::Dispatched {
         crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreDispatchAfterCommit);
+        m5_shadow_after_dispatch();
     }
     match outcome {
         thala_store::write::DispatchOutcome::Dispatched
@@ -2711,7 +3413,11 @@ fn bootstrap_gates(
             .required_environment
             .lines()
             .any(|line| line.trim() == "runner=cargo-test")
-            && crate::gate_runner::split_cargo_test_args(&gate.how_to_execute).is_err()
+            && crate::gate_runner::validate_cargo_test_definition(
+                &gate.how_to_execute,
+                &gate.required_environment,
+            )
+            .is_err()
         {
             eprintln!("gate 命令無法由 runner 忠實執行：{path}");
             continue;
@@ -2937,6 +3643,8 @@ fn store_error(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    include!("../tests/fixtures/m5_throttle_dispatch.rs");
     use std::collections::{BTreeMap, BTreeSet};
     use std::process::Command;
     use thala_domain::authorization::AgentModel;
@@ -2946,7 +3654,7 @@ mod tests {
     use thala_domain::next_step::ReadyJob;
     use thala_domain::persona::Persona;
 
-    fn m4_ship_fixture() -> (
+    pub(super) fn m4_ship_fixture() -> (
         thala_git::fixture::RepoFixture,
         Connection,
         ClaimFacts,
@@ -3629,7 +4337,7 @@ mod tests {
         }
     }
 
-    fn m4_fixture_config(
+    pub(super) fn m4_fixture_config(
         fixture: &thala_git::fixture::RepoFixture,
         facts: &ClaimFacts,
     ) -> DaemonConfig {
@@ -4026,6 +4734,38 @@ mod tests {
             connection
                 .pragma_update(None, "foreign_keys", false)
                 .unwrap();
+            // 0006 adds triggers on existing tables (INSERT guards and mutation-audit triggers);
+            // remove them and the 0006 tables first, so the downgrade to M3 stays consistent.
+            let m5_sql = thala_store::migrate::MIGRATIONS[5].1;
+            for trigger in m5_sql
+                .lines()
+                .filter_map(|line| line.strip_prefix("CREATE TRIGGER "))
+                .filter_map(|line| line.split_whitespace().next())
+            {
+                connection
+                    .execute_batch(&format!("DROP TRIGGER {trigger}"))
+                    .unwrap();
+            }
+            // M5 WP3：store 連線另有 TEMP 稽核觸發器（install_mutation_attest），同樣屬 0006 產物。
+            for table in thala_store::immutability::MUTATION_ATTEST_TABLES {
+                for op in ["insert", "update", "delete"] {
+                    connection
+                        .execute_batch(&format!(
+                            "DROP TRIGGER IF EXISTS temp.{table}_mutation_attest_{op}"
+                        ))
+                        .unwrap();
+                }
+            }
+            let m5_tables = m5_sql
+                .lines()
+                .filter_map(|line| line.strip_prefix("CREATE TABLE "))
+                .filter_map(|line| line.split_whitespace().next())
+                .collect::<Vec<_>>();
+            for table in m5_tables.into_iter().rev() {
+                connection
+                    .execute_batch(&format!("DROP TABLE {table}"))
+                    .unwrap();
+            }
             let tables = thala_store::migrate::MIGRATIONS[4]
                 .1
                 .lines()
@@ -4385,6 +5125,100 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_prefilter_keeps_managed_deleted_branch_worktrees() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE IF EXISTS worktrees; DROP TABLE IF EXISTS jobs; DROP TABLE IF EXISTS claims; CREATE TABLE claims (claim_id TEXT PRIMARY KEY); CREATE TABLE jobs (job_id TEXT NOT NULL, attempt INTEGER NOT NULL, claim_id TEXT NOT NULL, PRIMARY KEY (job_id, attempt), FOREIGN KEY (claim_id) REFERENCES claims(claim_id)); CREATE TABLE worktrees (worktree_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, attempt INTEGER NOT NULL, claim_id TEXT NOT NULL, path TEXT NOT NULL, branch TEXT, created_seq INTEGER NOT NULL, deleted_seq INTEGER, FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt), FOREIGN KEY (claim_id) REFERENCES claims(claim_id));",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO claims (claim_id) VALUES (?1), (?2), (?3), (?4)",
+                rusqlite::params![
+                    "claim-managed",
+                    "claim-ignored",
+                    "claim-managed-2",
+                    "claim-missing-branch"
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO jobs (job_id, attempt, claim_id) VALUES (?1, ?2, ?3), (?4, ?5, ?6), (?7, ?8, ?9), (?10, ?11, ?12)",
+                rusqlite::params![
+                    "job-managed",
+                    1,
+                    "claim-managed",
+                    "job-ignored",
+                    2,
+                    "claim-ignored",
+                    "job-managed-2",
+                    3,
+                    "claim-managed-2",
+                    "job-missing-branch",
+                    4,
+                    "claim-missing-branch",
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO worktrees (worktree_id, job_id, attempt, claim_id, path, branch, created_seq, deleted_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8), (?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16), (?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24), (?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)",
+                rusqlite::params![
+                    "wt-managed",
+                    "job-managed",
+                    1,
+                    "claim-managed",
+                    "/worktrees/managed",
+                    "thala/claim-managed/feature",
+                    10,
+                    100,
+                    "wt-ignored",
+                    "job-ignored",
+                    2,
+                    "claim-ignored",
+                    "/worktrees/ignored",
+                    "other/claim-ignored",
+                    11,
+                    101,
+                    "wt-managed-2",
+                    "job-managed-2",
+                    3,
+                    "claim-managed-2",
+                    "/worktrees/managed-2",
+                    "thala/claim-managed-2/feature",
+                    12,
+                    102,
+                    "wt-missing-branch",
+                    "job-missing-branch",
+                    4,
+                    "claim-missing-branch",
+                    "/worktrees/missing-branch",
+                    None::<String>,
+                    13,
+                    103,
+                ],
+            )
+            .unwrap();
+
+        let actual: Vec<String> = connection
+            .prepare(
+                "SELECT DISTINCT claim_id FROM worktrees WHERE deleted_seq IS NOT NULL AND branch IS NOT NULL AND branch LIKE 'thala/%' ORDER BY claim_id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert_eq!(
+            actual,
+            vec!["claim-managed".to_owned(), "claim-managed-2".to_owned()]
+        );
+    }
+
+    #[test]
     fn s12a_core_without_repo_id_reads_target_tip() {
         let (mut fixture, connection, facts, _) = m4_ship_fixture();
         let mut config = m4_fixture_config(&fixture, &facts);
@@ -4425,7 +5259,7 @@ mod tests {
         assert_eq!(stored.merge_queue.current_tip, before);
     }
 
-    fn m4_approve_ship(connection: &Connection, facts: &ClaimFacts) -> ClaimFacts {
+    pub(super) fn m4_approve_ship(connection: &Connection, facts: &ClaimFacts) -> ClaimFacts {
         use thala_domain::candidate::Surface;
         use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
         use thala_domain::evidence::{EvidenceProducer, EvidenceSubject};
@@ -4617,7 +5451,7 @@ mod tests {
         );
     }
 
-    fn core_api_fixture(
+    pub(super) fn core_api_fixture(
         claim_id: &str,
         reserve_units: u64,
         api_limit: u64,
@@ -4722,6 +5556,7 @@ mod tests {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             stage_contract_digest: stage.contract_digest(),
             estimated_units: Units(1),
@@ -4732,6 +5567,7 @@ mod tests {
                 available: vec![ready.agent_model.clone()],
                 discovered: vec![DiscoveryRecord {
                     harness: HarnessKind::Pi,
+                    unavailable_reason: None,
                     cli_present: true,
                     version: Some("fixture".into()),
                     available_models: vec![ready.agent_model.model.clone()],
@@ -4846,6 +5682,334 @@ mod tests {
     }
 
     #[test]
+    fn s17_1_pi_reserve_lands_on_selected_profile_budget() {
+        use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
+        use thala_domain::budget::{api_budget_provider, Units};
+        use thala_domain::snapshot::SnapshotBody;
+
+        let (connection, persisted, mut config, ready) =
+            core_api_fixture("core-pi-dual-profile", 10, 100);
+
+        let anthropic_profile =
+            serde_json::from_value::<thala_domain::agent::ApiProfileRecord>(serde_json::json!({
+                "profile": "anthropic",
+                "endpoint": "anthropic",
+                "base_url": "https://api.anthropic.com",
+                "models": ["claude-haiku-5-5"],
+                "key_file": "pi/key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 10,
+                "budget_version": 1
+            }))
+            .unwrap();
+
+        let vertex_profile =
+            serde_json::from_value::<thala_domain::agent::ApiProfileRecord>(serde_json::json!({
+                "profile": "google-vertex",
+                "endpoint": "google_vertex",
+                "base_url": "https://aiplatform.googleapis.com",
+                "models": ["gemini-4-argon"],
+                "key_file": "pi/vertex-key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 20,
+                "budget_version": 1
+            }))
+            .unwrap();
+
+        config.api_profiles = vec![anthropic_profile.clone(), vertex_profile.clone()];
+        config
+            .api_budget_limits
+            .insert("anthropic".into(), Units(100));
+        config
+            .api_budget_limits
+            .insert("google-vertex".into(), Units(200));
+
+        thala_store::write::persist_discovery_batch(
+            &connection,
+            &SnapshotBody::AgentCapability {
+                available: vec![
+                    AgentModel {
+                        harness: "pi".into(),
+                        model: "claude-haiku-5-5".into(),
+                    },
+                    AgentModel {
+                        harness: "pi".into(),
+                        model: "gemini-4-argon".into(),
+                    },
+                ],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    unavailable_reason: None,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec!["claude-haiku-5-5".into(), "gemini-4-argon".into()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 2,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            2,
+        )
+        .unwrap();
+
+        let facts = load_claim_facts_for_tick(
+            &connection,
+            &persisted.claim.id,
+            "core-pi-runtime",
+            10,
+            &config,
+        )
+        .unwrap();
+
+        let remaining_initial =
+            thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap();
+        assert_eq!(remaining_initial.get("anthropic"), Some(&Units(100)));
+        assert_eq!(remaining_initial.get("google-vertex"), Some(&Units(200)));
+
+        // 1. 派 gemini-4-argon：預留落在 google-vertex profile，anthropic profile 的 remaining 不變
+        let mut ready_argon = ready.clone();
+        ready_argon.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "gemini-4-argon".into(),
+        };
+        dispatch_ready(&connection, &config, &facts, &ready_argon, 10).unwrap();
+
+        let (argon_provider, argon_profile): (String, String) = connection
+            .query_row(
+                "SELECT b.provider, r.profile
+                 FROM job_api_reservations r
+                 JOIN jobs j USING(job_id, attempt)
+                 JOIN budgets b USING(budget_id)
+                 WHERE j.claim_id = ?1 AND j.stage_id = 'build'",
+                [persisted.claim.id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(argon_profile, "google-vertex");
+        assert_eq!(argon_provider, api_budget_provider("google-vertex"));
+
+        let remaining_after_argon =
+            thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap();
+        assert_eq!(
+            remaining_after_argon.get("anthropic"),
+            Some(&Units(100)),
+            "派 gemini-4-argon 後，anthropic profile 的 remaining 不變"
+        );
+        assert_eq!(
+            remaining_after_argon.get("google-vertex"),
+            Some(&Units(180)),
+            "派 gemini-4-argon 後，google-vertex profile 扣減 20 單位"
+        );
+
+        // 2. 派 claude-haiku-5-5：預留落在 anthropic profile，google-vertex profile 的 remaining 不變
+        // 將前一個 job 轉為 terminal 釋放 subscription 并行 slot，但保留其 reservation 與 ledger 記錄
+        connection
+            .execute(
+                "UPDATE jobs SET state = 'launched' WHERE claim_id = ?1",
+                [persisted.claim.id.as_ref()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE jobs SET state = 'terminal', is_current = 0 WHERE claim_id = ?1",
+                [persisted.claim.id.as_ref()],
+            )
+            .unwrap();
+
+        let review_stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == "review")
+            .unwrap();
+        let mut ready_haiku = ready.clone();
+        ready_haiku.stage = review_stage.id.clone();
+        ready_haiku.persona = review_stage.persona;
+        ready_haiku.stage_contract_digest = review_stage.contract_digest();
+        ready_haiku.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "claude-haiku-5-5".into(),
+        };
+
+        dispatch_ready(&connection, &config, &facts, &ready_haiku, 11).unwrap();
+
+        let (haiku_provider, haiku_profile): (String, String) = connection
+            .query_row(
+                "SELECT b.provider, r.profile
+                 FROM job_api_reservations r
+                 JOIN jobs j USING(job_id, attempt)
+                 JOIN budgets b USING(budget_id)
+                 WHERE j.claim_id = ?1 AND j.stage_id = 'review'",
+                [persisted.claim.id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(haiku_profile, "anthropic");
+        assert_eq!(haiku_provider, api_budget_provider("anthropic"));
+
+        let remaining_after_haiku =
+            thala_store::facts::load_api_budget_remaining_by_profile(&connection).unwrap();
+        assert_eq!(
+            remaining_after_haiku.get("anthropic"),
+            Some(&Units(90)),
+            "派 claude-haiku-5-5 後，anthropic profile 扣減 10 單位"
+        );
+        assert_eq!(
+            remaining_after_haiku.get("google-vertex"),
+            Some(&Units(180)),
+            "派 claude-haiku-5-5 後，google-vertex profile 的 remaining 不變（反例：扣錯 profile）"
+        );
+
+        // 3. 反例與邊界：重複 model 時，api_profile_for_model 回傳 None，dispatch 拒絕
+        let (ambiguous_conn, ambiguous_persisted, mut ambiguous_config, ambiguous_ready) =
+            core_api_fixture("core-pi-ambiguous", 10, 100);
+        ambiguous_config.api_profiles = vec![anthropic_profile.clone(), vertex_profile.clone()];
+        ambiguous_config.api_profiles[0].models = vec!["shared-model".into()];
+        ambiguous_config.api_profiles[1].models = vec!["shared-model".into()];
+        ambiguous_config
+            .api_budget_limits
+            .insert("anthropic".into(), Units(100));
+        ambiguous_config
+            .api_budget_limits
+            .insert("google-vertex".into(), Units(200));
+
+        thala_store::write::persist_discovery_batch(
+            &ambiguous_conn,
+            &SnapshotBody::AgentCapability {
+                available: vec![AgentModel {
+                    harness: "pi".into(),
+                    model: "shared-model".into(),
+                }],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    unavailable_reason: None,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec!["shared-model".into()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 3,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            3,
+        )
+        .unwrap();
+
+        let ambiguous_facts = load_claim_facts_for_tick(
+            &ambiguous_conn,
+            &ambiguous_persisted.claim.id,
+            "core-pi-runtime-ambiguous",
+            10,
+            &ambiguous_config,
+        )
+        .unwrap();
+
+        let mut ready_ambiguous = ambiguous_ready;
+        ready_ambiguous.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "shared-model".into(),
+        };
+        dispatch_ready(
+            &ambiguous_conn,
+            &ambiguous_config,
+            &ambiguous_facts,
+            &ready_ambiguous,
+            10,
+        )
+        .unwrap();
+        let ambiguous_dispatched: i64 = ambiguous_conn
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE claim_id = 'core-pi-ambiguous'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ambiguous_dispatched, 0,
+            "重複 model 的 profile 無法唯一決定，dispatch 必須 fail-closed 拒絕派工"
+        );
+
+        // 4. 邊界：vertex 的 api_budget_limits 缺 limit 時，fail-closed 為不可派
+        let (no_limit_conn, no_limit_persisted, mut no_limit_config, no_limit_ready) =
+            core_api_fixture("core-pi-no-limit", 20, 100);
+        no_limit_config.api_profiles = vec![anthropic_profile, vertex_profile];
+        no_limit_config
+            .api_budget_limits
+            .insert("anthropic".into(), Units(100));
+        no_limit_config.api_budget_limits.remove("google-vertex");
+
+        thala_store::write::persist_discovery_batch(
+            &no_limit_conn,
+            &SnapshotBody::AgentCapability {
+                available: vec![AgentModel {
+                    harness: "pi".into(),
+                    model: "gemini-4-argon".into(),
+                }],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Pi,
+                    unavailable_reason: None,
+                    cli_present: true,
+                    version: Some("fixture".into()),
+                    available_models: vec!["gemini-4-argon".into()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: thala_domain::agent::SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 4,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            None,
+            4,
+        )
+        .unwrap();
+
+        let no_limit_facts = load_claim_facts_for_tick(
+            &no_limit_conn,
+            &no_limit_persisted.claim.id,
+            "core-pi-runtime-no-limit",
+            10,
+            &no_limit_config,
+        )
+        .unwrap();
+
+        let mut ready_vertex_no_limit = no_limit_ready;
+        ready_vertex_no_limit.agent_model = AgentModel {
+            harness: "pi".into(),
+            model: "gemini-4-argon".into(),
+        };
+        dispatch_ready(
+            &no_limit_conn,
+            &no_limit_config,
+            &no_limit_facts,
+            &ready_vertex_no_limit,
+            10,
+        )
+        .unwrap();
+        let no_limit_dispatched: i64 = no_limit_conn
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE claim_id = 'core-pi-no-limit'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            no_limit_dispatched, 0,
+            "vertex profile 缺 api_budget_limits 時必須 fail-closed 不得派工"
+        );
+    }
+
+    #[test]
     fn m3_wp4_r2_store_transactions_do_not_spawn_processes_core_half() {
         let connection = thala_store::connection::open_in_memory().unwrap();
         assert!(connection.is_autocommit());
@@ -4930,6 +6094,7 @@ mod tests {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from("r-test"),
             generation: 0,
@@ -4967,6 +6132,7 @@ mod tests {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             stage_contract_digest: Digest::of(&"contract"),
             estimated_units: Units(1),
@@ -4989,6 +6155,104 @@ mod tests {
                 reason: BlockedReason::NoEligibleAgentModel
             }
         )));
+    }
+
+    /// N-9: copilot must consult the command table. The shipped table reports no skill
+    /// usage, so the result stays false; enabling reporting on a copy must flip it.
+    #[test]
+    fn copilot_required_skill_reporting_consults_command_table() {
+        use thala_domain::agent::SkillSupport;
+        use thala_domain::snapshot::Snapshot;
+
+        let discovered = DiscoveryRecord {
+            harness: HarnessKind::Copilot,
+            unavailable_reason: None,
+            cli_present: true,
+            version: Some("copilot fixture".into()),
+            available_models: vec!["mai-code-1.1-flash".into()],
+            login: LoginState::LoggedIn,
+            quota_readable: false,
+            skill_support: SkillSupport::MaterializedDirectory,
+            signals: BTreeSet::new(),
+            observed_unix: 100,
+            login_failure_valid_until_unix: None,
+        };
+        let mut facts = thala_testkit::builders::ClaimFactsBuilder::development_m2().build();
+        facts.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            Snapshot::new(
+                SnapshotKind::AgentCapability,
+                facts.observed_seq,
+                SnapshotBody::AgentCapability {
+                    available: Vec::new(),
+                    discovered: vec![discovered.clone()],
+                },
+            )
+            .expect("agent capability snapshot"),
+        );
+        let mut stage = facts
+            .plan
+            .as_ref()
+            .expect("development plan")
+            .stages
+            .first()
+            .expect("plan stage")
+            .clone();
+        stage.required_skill_names.insert("fixture-skill".into());
+        let model = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+        let mut table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/copilot.json"
+        ))
+        .expect("shipped copilot table");
+        assert!(
+            !model_reports_required_skills(&facts, std::slice::from_ref(&table), &stage, &model),
+            "shipped copilot table does not report skill usage"
+        );
+
+        table.dispatch_enabled = true;
+        table.skill_usage_reporting = true;
+        table.skill_support = SkillSupport::MaterializedDirectory;
+        assert!(
+            model_reports_required_skills(&facts, std::slice::from_ref(&table), &stage, &model),
+            "copilot must follow the command table once reporting is enabled"
+        );
+
+        let mut unknown_support = facts.clone();
+        unknown_support.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            Snapshot::new(
+                SnapshotKind::AgentCapability,
+                facts.observed_seq,
+                SnapshotBody::AgentCapability {
+                    available: Vec::new(),
+                    discovered: vec![DiscoveryRecord {
+                        skill_support: SkillSupport::Unknown,
+                        ..discovered
+                    }],
+                },
+            )
+            .expect("unknown skill support snapshot"),
+        );
+        assert!(
+            !model_reports_required_skills(
+                &unknown_support,
+                std::slice::from_ref(&table),
+                &stage,
+                &model
+            ),
+            "discovery must still prove materialized skill support"
+        );
+
+        stage.required_skill_names.clear();
+        stage.required_skill_digests.clear();
+        assert!(
+            !model_reports_required_skills(&facts, std::slice::from_ref(&table), &stage, &model),
+            "a stage without required skills does not ask for a usage report"
+        );
     }
 
     #[test]
@@ -5272,6 +6536,60 @@ mod tests {
             u32::MAX
         );
         assert_eq!(next_slow_tick_streak(3, Duration::from_secs(4)), 0);
+    }
+
+    #[test]
+    fn m5_wp5_witness_scan_runs_once_per_sixty_seconds_across_ticks() {
+        let mut pacer = WitnessScanPacer::default();
+        let start = Instant::now();
+        let scans = std::cell::Cell::new(0_u32);
+        let mut scan_at = |offset_secs: u64| {
+            witness_scan_paced(&mut pacer, start + Duration::from_secs(offset_secs), || {
+                scans.set(scans.get() + 1);
+                Ok(())
+            });
+            scans.get()
+        };
+        assert_eq!(scan_at(0), 1, "first tick scans immediately");
+        assert_eq!(scan_at(59), 1, "59 seconds later is still throttled");
+        assert_eq!(scan_at(60), 2, "60 seconds later scans again");
+        assert_eq!(
+            scan_at(61),
+            2,
+            "61 seconds after the last scan is throttled"
+        );
+        assert_eq!(scan_at(120), 3, "two intervals after the last scan scans");
+    }
+
+    #[test]
+    fn m5_wp5_witness_scan_failure_does_not_block_the_next_due_scan() {
+        let mut pacer = WitnessScanPacer::default();
+        let start = Instant::now();
+        let attempts = std::cell::Cell::new(0_u32);
+        witness_scan_paced(&mut pacer, start, || {
+            attempts.set(attempts.get() + 1);
+            Err(thala_store::connection::StoreError::InvalidData(
+                "witness 掃描失敗（測試）".into(),
+            ))
+        });
+        witness_scan_paced(&mut pacer, start + Duration::from_secs(30), || {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        });
+        assert_eq!(
+            attempts.get(),
+            1,
+            "a failed attempt still paces the next one"
+        );
+        witness_scan_paced(&mut pacer, start + Duration::from_secs(60), || {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        });
+        assert_eq!(
+            attempts.get(),
+            2,
+            "the scan runs again once 60 seconds passed"
+        );
     }
 
     #[test]
@@ -7173,6 +8491,7 @@ mod tests {
             .into_iter()
             .map(|(harness, model, login)| DiscoveryRecord {
                 harness,
+                unavailable_reason: None,
                 cli_present: true,
                 version: Some("fixture".into()),
                 available_models: vec![model.model],
@@ -7243,6 +8562,134 @@ mod tests {
         }
     }
 
+    /// WP11 接線：discovery 的 copilot 記錄（含 owner_disabled）與 harvest 寫入的限流冷卻，
+    /// 經 Core 載入 facts 後決定 next_step 實際選到哪個 harness。
+    #[test]
+    fn wp11_copilot_discovery_and_cooldown_drive_next_step_selection() {
+        use thala_domain::agent::{SkillSupport, UnavailableReasonKind};
+        use thala_domain::resource::SubscriptionAvailability;
+
+        let (connection, persisted, config, _pi) = core_api_fixture("copilot-chain", 100, 0);
+        let codex = thala_testkit::builders::builder_model();
+        let copilot = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+        let record =
+            |harness: HarnessKind, model: &AgentModel, owner_disabled: bool| DiscoveryRecord {
+                harness,
+                unavailable_reason: owner_disabled.then_some(UnavailableReasonKind::OwnerDisabled),
+                cli_present: true,
+                version: Some("fixture".into()),
+                available_models: if owner_disabled {
+                    Vec::new()
+                } else {
+                    vec![model.model.clone()]
+                },
+                login: LoginState::LoggedIn,
+                quota_readable: false,
+                skill_support: SkillSupport::Unknown,
+                signals: BTreeSet::new(),
+                observed_unix: 1000,
+                login_failure_valid_until_unix: None,
+            };
+        let persist = |owner_disabled: bool, quota: Option<&SubscriptionAvailability>| {
+            let discovered = vec![
+                record(HarnessKind::Codex, &codex, false),
+                record(HarnessKind::Copilot, &copilot, owner_disabled),
+            ];
+            let available = discovered
+                .iter()
+                .flat_map(|record| {
+                    record.available_models.iter().map(|model| AgentModel {
+                        harness: match record.harness {
+                            HarnessKind::Copilot => "copilot".into(),
+                            _ => "codex".into(),
+                        },
+                        model: model.clone(),
+                    })
+                })
+                .collect();
+            thala_store::write::persist_discovery_batch(
+                &connection,
+                &SnapshotBody::AgentCapability {
+                    available,
+                    discovered,
+                },
+                quota,
+                1000,
+            )
+            .unwrap();
+        };
+        let ready_models = |allowed: Vec<AgentModel>| -> Vec<AgentModel> {
+            let mut facts = load_claim_facts_for_tick(
+                &connection,
+                &persisted.claim.id,
+                "runtime",
+                1001,
+                &config,
+            )
+            .unwrap();
+            facts.authorization.allowed_agent_models = allowed;
+            let git = thala_testkit::builders::facts_git_for_test(&facts);
+            let Derivation::Continue(step) =
+                thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback)
+            else {
+                panic!("open claim")
+            };
+            step.actions()
+                .iter()
+                .filter_map(|action| match action {
+                    NextAction::ReadyJob(ready) => Some(ready.agent_model.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // owner_disabled：discovery 記錄含不可用原因，且不列入可用模型。
+        persist(true, None);
+        let discovered = thala_store::facts::load_runtime_agent_observations(&connection)
+            .unwrap()
+            .0;
+        assert!(discovered
+            .iter()
+            .any(|record| record.harness == HarnessKind::Copilot
+                && record.unavailable_reason == Some(UnavailableReasonKind::OwnerDisabled)));
+        // 已知缺口（回報 spec_gaps）：owner_disabled 目前只清空 available 與擋 discovery 的
+        // eligible 判斷，next_step 與 launch recheck 尚未讀 unavailable_reason，故此處不斷言選模。
+        assert!(discovered
+            .iter()
+            .any(|record| record.harness == HarnessKind::Copilot
+                && record.available_models.is_empty()));
+
+        // 可用：只授權 copilot 時 next_step 選到 copilot。
+        persist(false, None);
+        assert_eq!(ready_models(vec![copilot.clone()]), vec![copilot.clone()]);
+
+        // 429 逾時後 harvest 寫入的冷卻：copilot 不再被選，下一 tick 改選 codex。
+        let cooled = SubscriptionAvailability {
+            subscription: "copilot".into(),
+            agent_model: copilot.clone(),
+            weekly_remaining_pct: None,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: Some(3600),
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: Some(1000),
+            valid_until_unix: Some(4600),
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        };
+        persist(false, Some(&cooled));
+        assert!(ready_models(vec![copilot.clone()]).is_empty());
+        // 已知缺口（回報 spec_gaps）：next_step 以授權清單第一個模型為候選，冷卻中的 copilot
+        // 排第一時整體等待（Waiting RateLimitRetryAfter），不會自動改選 codex；
+        // 改選屬 domain next_step 的選模段（WP12），WP11 無授權修改。
+        assert_eq!(ready_models(vec![codex.clone()]), vec![codex]);
+    }
+
     #[test]
     fn s17_2_pi_unavailable_blocks_before_reserving() {
         use thala_domain::agent::SkillSupport;
@@ -7259,6 +8706,7 @@ mod tests {
                 .into_iter()
                 .map(|(harness, model)| DiscoveryRecord {
                     harness,
+                    unavailable_reason: None,
                     cli_present: !(failed && harness == HarnessKind::Pi && case == "missing_cli"),
                     version: Some("fixture".into()),
                     available_models: vec![model.model],
@@ -7854,6 +9302,54 @@ mod tests {
             .unwrap();
         assert_eq!(q_rows, 1);
     }
+
+    #[test]
+    fn m5_tier_facts_loaded_for_tick_from_config() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::capability::{
+            CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord,
+            ModelCapabilityRecord, ReviewerTierRuleKind,
+        };
+
+        let (connection, persisted, mut config, _) = core_api_fixture("core-tier-facts", 50, 100);
+        let claim = &persisted.claim.id;
+
+        // 設定無表：與 M4 相同（None＋Disabled）。
+        let facts = load_claim_facts_for_tick(&connection, claim, "core-tier-runtime", 10, &config)
+            .unwrap();
+        assert_eq!(facts.resources.capability_tiers, None);
+        assert_eq!(
+            facts.resources.reviewer_tier_rule,
+            ReviewerTierRuleKind::Disabled
+        );
+
+        // 設定帶表並依啟動流程載入 → facts 帶同一份表與規則。
+        let table = CapabilityTierSetRecord {
+            revision: "m5-owner-63".into(),
+            entries: vec![ModelCapabilityRecord {
+                agent_model: AgentModel {
+                    harness: "claude".into(),
+                    model: "claude-haiku-5-5".into(),
+                },
+                tier: CapabilityTierKind::Tier1,
+                evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+                evidence_revision: "m5-owner-63".into(),
+            }],
+        };
+        config.capability_tiers = Some(table.clone());
+        config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        assert_eq!(
+            crate::tier_set::record_configured_tier_set(&connection, &config, 11).unwrap(),
+            None
+        );
+        let facts = load_claim_facts_for_tick(&connection, claim, "core-tier-runtime", 12, &config)
+            .unwrap();
+        assert_eq!(facts.resources.capability_tiers, Some(table));
+        assert_eq!(
+            facts.resources.reviewer_tier_rule,
+            ReviewerTierRuleKind::ReviewerAboveBuilder
+        );
+    }
 }
 
 mod cleanup {
@@ -7895,7 +9391,9 @@ mod cleanup {
     ) -> io::Result<()> {
         let claims = {
             let mut statement = connection
-                .prepare("SELECT DISTINCT claim_id FROM worktrees WHERE deleted_seq IS NOT NULL ORDER BY claim_id")
+                .prepare(
+                    "SELECT DISTINCT claim_id FROM worktrees WHERE deleted_seq IS NOT NULL AND branch IS NOT NULL AND branch LIKE 'thala/%' ORDER BY claim_id",
+                )
                 .map_err(|error| io::Error::other(error.to_string()))?;
             let rows = statement
                 .query_map([], |row| row.get::<_, String>(0))
@@ -8179,12 +9677,722 @@ mod cleanup {
             .map_err(store_error)
     }
 
+    /// 暫時性失敗：下一輪以新的 GitOperation 重試（比照 DeleteBranch 的可重試代碼）。
+    const RECYCLE_CANDIDATE_REF_RETRYABLE_CODE: &str = "recycle-candidate-ref-retryable";
+    /// candidate ref 指向建立時以外的 commit：永久失敗，只留紀錄，不再每個 tick 新增操作。
+    const RECYCLE_CANDIDATE_REF_CONTENT_MISMATCH_CODE: &str = "candidate-ref-content-mismatch";
+
+    /// owner R62（§17F.7、§11.4）：Core 對「claim 已結案、已過 `retain_until`、
+    /// `candidate_ref_recyclable` 回 Ok」的 candidate ref 自動回收；這是 Core 的清理職責，不需逐 claim 授權。
+    ///
+    /// 沿用既有 git 操作契約：先寫入 `RecycleCandidateRef` 意圖，再執行 Git，依執行後觀測到的 ref
+    /// 狀態記錄結果，成功後才以 `write::recycle_candidate_ref` 登記 `recycled_by`（該函式在交易內
+    /// 以同一個 `now` 重新判定）。中斷後重啟從三種中間狀態接續、不新增操作。單一 ref 的錯誤只記 log，
+    /// 不影響其他 ref 與 claim。每個 tick 只對「結案、未回收、已到期」的 ref 所屬 claim 與有未完成
+    /// 回收操作的 claim 載入 facts。
+    pub(super) fn recycle_expired_candidate_refs(
+        connection: &Connection,
+        git: &mut GitCli,
+        now_unix: u64,
+    ) {
+        let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
+        match crate::gates::git_effects_open(connection) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                eprintln!("Core 無法讀取 git 效果閘門，暫停回收 candidate ref：{error}");
+                return;
+            }
+        }
+        let claims = match expired_candidate_ref_claims(connection, now) {
+            Ok(claims) => claims,
+            Err(error) => {
+                eprintln!("Core 無法列出到期的 candidate ref：{error}");
+                return;
+            }
+        };
+        for claim in claims {
+            if let Err(error) = recycle_claim_candidate_refs(connection, git, &claim, now) {
+                eprintln!("Core 無法回收 claim {claim} 的到期 candidate ref：{error}");
+            }
+        }
+    }
+
+    fn expired_candidate_ref_claims(
+        connection: &Connection,
+        now: i64,
+    ) -> io::Result<Vec<thala_domain::ids::ClaimId>> {
+        let mut statement = connection
+            .prepare(
+                "SELECT r.claim_id FROM candidate_refs r JOIN claims c ON c.claim_id = r.claim_id
+                 WHERE r.recycled_by IS NULL AND c.closure_kind IS NOT NULL
+                   AND r.retain_until_unix IS NOT NULL AND r.retain_until_unix <= ?1
+                 UNION
+                 SELECT claim_id FROM git_operations
+                 WHERE kind = 'recycle_candidate_ref' AND result_kind IS NULL
+                 ORDER BY 1",
+            )
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map([now], |row| row.get::<_, String>(0))
+            .map_err(store_error)?;
+        rows.map(|row| row.map(thala_domain::ids::ClaimId::from))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_error)
+    }
+
+    fn recycle_claim_candidate_refs(
+        connection: &Connection,
+        git: &mut GitCli,
+        claim: &thala_domain::ids::ClaimId,
+        now: i64,
+    ) -> io::Result<()> {
+        // 與 `write::recycle_candidate_ref` 交易內的判定使用同一組輸入：store facts、claims 表的
+        // 父 claim 結案狀態與同一個 now。判定較寬會先刪掉 store 拒絕登記的 ref。
+        let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
+        let parent_closed = match facts.claim.parent.as_ref() {
+            Some(parent) => Some(
+                connection
+                    .query_row(
+                        "SELECT closure_kind IS NOT NULL FROM claims WHERE claim_id = ?1",
+                        [parent.as_ref()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(store_error)?,
+            ),
+            None => None,
+        };
+        for record in facts
+            .candidate_refs
+            .iter()
+            .filter(|record| record.recycled_by.is_none())
+        {
+            if let Err(error) =
+                recycle_candidate_ref_once(connection, git, &facts, record, parent_closed, now)
+            {
+                eprintln!("Core 無法回收 candidate ref {}：{error}", record.ref_name);
+            }
+        }
+        Ok(())
+    }
+
+    fn recycle_candidate_ref_once(
+        connection: &Connection,
+        git: &mut GitCli,
+        facts: &thala_domain::facts::ClaimFacts,
+        record: &thala_domain::candidate::CandidateRefRecord,
+        parent_closed: Option<bool>,
+        now: i64,
+    ) -> io::Result<()> {
+        // 另一張 claim 的未收取 job 仍以此 candidate 為輸入時延後（與 worktree 刪除同一事實）。
+        let used_by_live_job = facts
+            .cleanup_candidate_references
+            .contains(&record.candidate);
+        // M5 出關整合修正包 P8b：產出此 candidate 的 worktree 尚未持久標記刪除時延後。worktree 清理
+        // （`worktree_condition` 的 output_preserved）要求已採信的 builder 產出仍有未回收的 ref；先回收
+        // ref 會讓該 worktree 永遠 `OutputNotPreserved`。延後時：未完成的操作只觀測（ref 仍在記可重試
+        // 失敗、已刪記成功但不登記 `recycled_by`），不新增操作；worktree 標記刪除後照常回收或補登記。
+        let worktree_pending = output_worktree_pending(facts, &record.candidate);
+        let recyclable = !used_by_live_job
+            && !worktree_pending
+            && thala_domain::candidate::candidate_ref_recyclable(record, facts, parent_closed, now)
+                .is_ok();
+        let operations = facts
+            .git_operations
+            .iter()
+            .filter(|operation| {
+                operation.kind == GitOperationKind::RecycleCandidateRef
+                    && operation.candidate.as_ref() == Some(&record.candidate)
+            })
+            .collect::<Vec<_>>();
+
+        // 中斷點一、二：意圖已提交、沒有結果（Git 可能已刪）。依觀測收斂，不新增操作；
+        // 已不可回收時只觀測、不重放刪除。
+        if let Some(pending) = operations
+            .iter()
+            .find(|operation| operation.result.is_none())
+        {
+            if !crate::gates::git_effects_open(connection)? {
+                return Ok(());
+            }
+            let result = execute_recycle_candidate_ref(
+                connection,
+                git,
+                pending,
+                &record.ref_name,
+                recyclable,
+            )?;
+            return finish_recycle_candidate_ref(
+                connection, record, pending, &result, recyclable, now,
+            );
+        }
+        if !recyclable {
+            return Ok(());
+        }
+        // 中斷點三：Git 已刪、結果已記，但 `recycled_by` 尚未登記，沿用同一個成功操作。
+        if let Some(done) = operations.iter().rev().find(|operation| {
+            matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))
+        }) {
+            return thala_store::write::recycle_candidate_ref(
+                connection,
+                &record.ref_name,
+                &done.id,
+                now,
+            )
+            .map_err(store_error);
+        }
+        // 永久失敗只留紀錄；可重試失敗才以新操作重試。
+        if operations.last().is_some_and(|operation| {
+            !matches!(
+                &operation.result,
+                Some(GitOperationResult::Failed {
+                    failure: GitOperationFailure::ProviderRejected { code, .. },
+                    ..
+                }) if code == RECYCLE_CANDIDATE_REF_RETRYABLE_CODE
+            )
+        }) {
+            return Ok(());
+        }
+        // 同一 candidate 仍有未完成的建立 ref／Resync 操作時延後，避免回收後又被重建。
+        if facts.git_operations.iter().any(|operation| {
+            operation.result.is_none()
+                && (operation.candidate.as_ref() == Some(&record.candidate)
+                    || operation.child_candidate.as_ref() == Some(&record.candidate))
+        }) {
+            return Ok(());
+        }
+        let Some(expected) = candidate_ref_commit(facts, record) else {
+            return Err(io::Error::other(format!(
+                "無法從建立操作 {} 取得 candidate ref 的 commit",
+                record.created_by
+            )));
+        };
+        if !crate::gates::git_effects_open(connection)? {
+            return Ok(());
+        }
+        let requested_seq = next_facts_seq(connection)?;
+        let digest = Digest::of(&(
+            GitOperationKind::RecycleCandidateRef,
+            &record.claim,
+            &record.candidate,
+            requested_seq,
+        ))
+        .to_string();
+        let operation = GitOperation {
+            id: OperationId::from(format!("go-{}", &digest[..16])),
+            claim: record.claim.clone(),
+            kind: GitOperationKind::RecycleCandidateRef,
+            expected_source: Some(expected),
+            expected_target: None,
+            strategy: None,
+            expected_result: None,
+            ship_candidate: None,
+            candidate: Some(record.candidate.clone()),
+            child_candidate: None,
+            requested_seq,
+            result: None,
+        };
+        thala_store::write::insert_git_operation(connection, &operation).map_err(store_error)?;
+        let result =
+            execute_recycle_candidate_ref(connection, git, &operation, &record.ref_name, true)?;
+        finish_recycle_candidate_ref(connection, record, &operation, &result, true, now)
+    }
+
+    /// 以 `candidate` 為產出、仍未持久標記刪除（Deleted）的 worktree 是否存在。產出關係與
+    /// `thala_domain::worktree::worktree_condition` 的 outputs 相同：已採信的 candidate 看
+    /// `accepted.by_job`，未採信的看 lineage 的 `JobOutput`。candidate 不在 facts 或沒有登記
+    /// worktree（例如 host builder）時不延後：worktree 清理只檢查 facts 中的 candidate。
+    fn output_worktree_pending(
+        facts: &thala_domain::facts::ClaimFacts,
+        candidate: &thala_domain::ids::CandidateId,
+    ) -> bool {
+        let Some(candidate) = facts
+            .candidates
+            .iter()
+            .find(|record| &record.id == candidate)
+        else {
+            return false;
+        };
+        facts.worktrees.iter().any(|worktree| {
+            let produced = match &candidate.accepted {
+                Some(accepted) => accepted.by_job.as_ref() == Some(&worktree.intent.job),
+                None => matches!(
+                    &candidate.lineage.origin,
+                    thala_domain::candidate::CandidateOrigin::JobOutput(origin)
+                        if origin == &worktree.intent.job
+                ),
+            };
+            produced && !worktree.is_deleted()
+        })
+    }
+
+    fn finish_recycle_candidate_ref(
+        connection: &Connection,
+        record: &thala_domain::candidate::CandidateRefRecord,
+        operation: &GitOperation,
+        result: &GitOperationResult,
+        recyclable: bool,
+        now: i64,
+    ) -> io::Result<()> {
+        thala_store::write::record_git_operation_result(connection, &operation.id, result)
+            .map_err(store_error)?;
+        if recyclable && matches!(result, GitOperationResult::Succeeded { .. }) {
+            thala_store::write::recycle_candidate_ref(
+                connection,
+                &record.ref_name,
+                &operation.id,
+                now,
+            )
+            .map_err(store_error)?;
+        }
+        Ok(())
+    }
+
+    /// candidate ref 建立時指向的 commit：CreateCandidateRef 為其 source，Resync 為其 receipt。
+    fn candidate_ref_commit(
+        facts: &thala_domain::facts::ClaimFacts,
+        record: &thala_domain::candidate::CandidateRefRecord,
+    ) -> Option<thala_domain::ids::CommitId> {
+        let creator = facts
+            .git_operations
+            .iter()
+            .find(|operation| operation.id == record.created_by)?;
+        match (creator.kind, &creator.result) {
+            (GitOperationKind::CreateCandidateRef, _) => creator.expected_source.clone(),
+            (
+                GitOperationKind::Resync,
+                Some(GitOperationResult::Succeeded {
+                    resync: Some(receipt),
+                    ..
+                }),
+            ) => Some(receipt.commit.clone()),
+            _ => None,
+        }
+    }
+
+    /// 執行（`replay` 為 false 時只觀測）一個回收操作，並依執行後的 ref 狀態定終態：ref 不存在即成功
+    /// （首次執行、中斷後重放與 Git 已刪而結果未記皆同），指向建立時以外的 commit 為永久失敗，仍指向
+    /// 原 commit 為可重試失敗。
+    fn execute_recycle_candidate_ref(
+        connection: &Connection,
+        git: &mut GitCli,
+        operation: &GitOperation,
+        reference: &str,
+        replay: bool,
+    ) -> io::Result<GitOperationResult> {
+        let attempted = replay.then(|| git.execute(operation));
+        let retryable = |message: String| -> io::Result<GitOperationResult> {
+            Ok(GitOperationResult::Failed {
+                failure: GitOperationFailure::ProviderRejected {
+                    code: RECYCLE_CANDIDATE_REF_RETRYABLE_CODE.to_owned(),
+                    message,
+                },
+                completed_seq: next_facts_seq(connection)?,
+            })
+        };
+        let current = match git.for_each_ref(reference) {
+            Ok(refs) => refs
+                .into_iter()
+                .find_map(|(name, commit)| (name == reference).then_some(commit)),
+            Err(error) => return retryable(format!("回收後無法觀測 candidate ref：{error}")),
+        };
+        match current {
+            None => Ok(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: next_facts_seq(connection)?,
+            }),
+            Some(actual) if Some(&actual) != operation.expected_source.as_ref() => {
+                Ok(GitOperationResult::Failed {
+                    failure: GitOperationFailure::ProviderRejected {
+                        code: RECYCLE_CANDIDATE_REF_CONTENT_MISMATCH_CODE.to_owned(),
+                        message: format!(
+                            "{reference} 指向 {actual}，與建立時的 {:?} 不同；不刪除",
+                            operation.expected_source
+                        ),
+                    },
+                    completed_seq: next_facts_seq(connection)?,
+                })
+            }
+            Some(_) => match attempted {
+                None => retryable("candidate ref 已不符回收條件，未執行刪除".to_owned()),
+                Some(Ok(GitOperationResult::Succeeded { .. })) => {
+                    retryable("回收回報成功但 candidate ref 仍存在".to_owned())
+                }
+                Some(Ok(GitOperationResult::Failed {
+                    failure: GitOperationFailure::ProviderRejected { code, message },
+                    ..
+                })) => retryable(format!("{code}: {message}")),
+                Some(Ok(GitOperationResult::Failed { failure, .. })) => {
+                    Ok(GitOperationResult::Failed {
+                        failure,
+                        completed_seq: next_facts_seq(connection)?,
+                    })
+                }
+                Some(Err(error)) => retryable(format!("GitOperationPort 結果不明：{error:?}")),
+            },
+        }
+    }
+
     fn next_facts_seq(connection: &Connection) -> io::Result<Seq> {
         super::next_facts_seq(connection)
     }
 
     fn store_error(error: impl std::fmt::Display) -> io::Error {
         io::Error::other(error.to_string())
+    }
+
+    #[cfg(test)]
+    mod wp16_cc5_round27_tests {
+        use super::*;
+        use crate::core_loop::tests::{m4_approve_ship, m4_fixture_config};
+        use crate::core_loop::{derive_core_step, run_git_operation, run_tick, TargetTipWatch};
+        use std::collections::BTreeSet;
+        use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+        use thala_domain::candidate::{CandidateIdentity, CandidateRefRecord};
+        use thala_domain::child_claim::{
+            child_spawn_evaluation, ChildAuthorizationSourceKind, ChildClaimAllowanceRecord,
+            ChildClaimSpawnRecord,
+        };
+        use thala_domain::closure::Closure;
+        use thala_domain::digest::Digest;
+        use thala_domain::facts::ClaimFacts;
+        use thala_domain::git_operation::{
+            ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+        };
+        use thala_domain::ids::{
+            BranchName, BudgetId, ChildName, ClaimId, DecisionId, ReservationId, Seq,
+        };
+        use thala_domain::job::JobIsolation;
+        use thala_domain::next_step::{
+            Derivation, GitOperationIntent, NextAction, WaitingCondition,
+        };
+        use thala_domain::plan::StageInput;
+        use thala_domain::ports::GitHistoryPort;
+        use thala_domain::ship_candidate::TargetTip;
+        use thala_domain::snapshot::SnapshotBody;
+        use thala_domain::workflow::{ChildClaimDeclaration, Workflow};
+        use thala_git::fixture::RepoFixture;
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        fn parent_with_child() -> (RepoFixture, Connection, ClaimFacts, GitOperationIntent) {
+            let fixture = RepoFixture::init(false);
+            let target = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+            let source = fixture.commit_file("source.txt", b"verified source\n", "source");
+            fixture.branch("source", &source);
+            fixture.branch("main", &target);
+            let identity = fixture
+                .cli
+                .candidate_identity_of(&ClaimId::from("wp16-parent"), &source, &target)
+                .unwrap();
+            let mut facts = ClaimFactsBuilder::new("wp16-parent")
+                .accepted_candidate_identity(identity)
+                .build();
+            facts.claim.target_branch = BranchName::from("main");
+            facts.merge_queue.current_tip = target.clone();
+            facts
+                .gate_sources
+                .values_mut()
+                .for_each(|value| *value = target.clone());
+            for snapshot in facts.snapshots.values_mut() {
+                if let SnapshotBody::GitTargetTip(tip) = &snapshot.body {
+                    let mut tip = tip.clone();
+                    tip.commit = target.clone();
+                    *snapshot = thala_domain::snapshot::Snapshot::new(
+                        snapshot.kind,
+                        snapshot.observed_seq,
+                        SnapshotBody::GitTargetTip(tip),
+                    )
+                    .unwrap();
+                }
+            }
+
+            let child_workflow: Workflow = serde_json::from_str(include_str!(
+                "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+            ))
+            .unwrap();
+            let name = ChildName::from("research");
+            let mut template = serde_json::to_value(&facts.spec).unwrap();
+            template["id"] = "{parent_claim}+{child_name}".into();
+            facts.workflow.children.push(ChildClaimDeclaration {
+                name: name.clone(),
+                workflow: child_workflow.identity(),
+                spec_template: serde_json::to_string(&template).unwrap(),
+            });
+            let workflow = facts.workflow.identity();
+            facts.claim.workflow = workflow.clone();
+            let plan = facts.plan.as_mut().unwrap();
+            plan.workflow = workflow;
+            plan.stages[0]
+                .inputs
+                .push(StageInput::ChildOutput(name.clone()));
+            facts.authorization.child_claim_allowance = Some(ChildClaimAllowanceRecord {
+                allowed_children: [name].into_iter().collect(),
+                budget_units_per_child: Units(30),
+                total_budget_units: Units(90),
+                max_children: 4,
+            });
+            facts.budgets.push(
+                Budget::new(
+                    BudgetId::from("wp16-parent-budget"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(100),
+                )
+                .unwrap(),
+            );
+
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            thala_store::write::insert_workflow(&connection, &child_workflow).unwrap();
+            write_claim_facts_fixture(&connection, &facts).unwrap();
+            let parent =
+                thala_store::facts::load_claim_facts(&connection, &ClaimId::from("wp16-parent"))
+                    .unwrap();
+            let intent = child_spawn_evaluation(&parent, &ChildName::from("research")).unwrap();
+            thala_store::write::spawn_child_claim(&connection, &intent, 5_000)
+                .unwrap()
+                .unwrap();
+
+            let tip = TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: target,
+            };
+            let intent = GitOperationIntent::FormShipCandidate {
+                source: facts.candidates[0].id.clone(),
+                source_commit: source,
+                target: tip,
+                strategy: thala_domain::ship_candidate::MergeStrategy::MergeCommit,
+            };
+            (fixture, connection, facts, intent)
+        }
+
+        fn advance_parent_to_merged(
+            fixture: &mut RepoFixture,
+            connection: &Connection,
+            facts: &ClaimFacts,
+            form: &GitOperationIntent,
+        ) {
+            run_git_operation(connection, &mut fixture.cli, facts, form).unwrap();
+            let formed = thala_store::facts::load_claim_facts(connection, &facts.claim.id).unwrap();
+            let approved = m4_approve_ship(connection, &formed);
+            let Derivation::Continue(step) = derive_core_step(&approved, &mut fixture.cli, &[])
+            else {
+                panic!("parent must derive its merge after final approval");
+            };
+            let merge = step
+                .actions()
+                .iter()
+                .find_map(|action| match action {
+                    NextAction::GitOperation(intent @ GitOperationIntent::Merge(_)) => {
+                        Some(intent.clone())
+                    }
+                    _ => None,
+                })
+                .expect("parent merge intent");
+            run_git_operation(connection, &mut fixture.cli, &approved, &merge).unwrap();
+        }
+
+        #[test]
+        fn m5_wp16_parent_merge_and_child_same_tick_closes_both() {
+            let (mut fixture, connection, facts, form) = parent_with_child();
+            let child = ClaimId::from("wp16-parent+research");
+            let config = m4_fixture_config(&fixture, &facts);
+            std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+            std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+            advance_parent_to_merged(&mut fixture, &connection, &facts, &form);
+            connection
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_child_cascade_once
+                     BEFORE UPDATE OF closure_kind ON claims
+                     WHEN OLD.claim_id = 'wp16-parent+research' AND NEW.closure_kind IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'injected child cascade failure'); END;",
+                )
+                .unwrap();
+
+            let mut tips = TargetTipWatch::default();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            let parent_after_failure =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            let child_after_failure =
+                thala_store::facts::load_claim_facts(&connection, &child).unwrap();
+            assert!(parent_after_failure.claim.closure.is_none());
+            assert!(child_after_failure.claim.closure.is_none());
+            let blocked = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+                .unwrap()
+                .expect("failed cascade must persist a view");
+            assert_eq!(blocked.rendered.actions.len(), 1);
+            assert!(blocked.rendered.actions[0].starts_with("目前受阻：父 claim 結案級聯失敗："));
+            assert!(blocked.rendered.actions[0].contains("injected child cascade failure"));
+            assert!(
+                thala_store::facts::load_derived_view(&connection, &child)
+                    .unwrap()
+                    .is_some(),
+                "the same tick must continue processing the other open claim"
+            );
+
+            connection
+                .execute_batch("DROP TRIGGER fail_child_cascade_once;")
+                .unwrap();
+            tips = TargetTipWatch::default();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            let parent_after_retry =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            let child_after_retry =
+                thala_store::facts::load_claim_facts(&connection, &child).unwrap();
+            assert!(matches!(
+                parent_after_retry.claim.closure,
+                Some(Closure::Done(_))
+            ));
+            assert!(child_after_retry.claim.closure.is_some());
+            let recovered = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+                .unwrap()
+                .expect("successful retry must refresh the parent view");
+            assert!(!recovered
+                .rendered
+                .actions
+                .iter()
+                .any(|action| action.contains("級聯失敗")));
+            assert!(recovered.closed);
+        }
+
+        #[test]
+        fn m5_wp16_child_waiting_parent_has_no_main_agent_question() {
+            let mut child = ClaimFactsBuilder::new("wp16-parent+research")
+                .accepted_candidate("tree-research", "T0")
+                .build();
+            child.claim.parent = Some(ClaimId::from("wp16-parent"));
+            child.claim.root = ClaimId::from("wp16-parent");
+            child.budgets.push(
+                Budget::new(
+                    BudgetId::from("wp16-child-budget"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(child.claim.id.clone()),
+                    Units(30),
+                )
+                .unwrap(),
+            );
+            child.merge_queue.position = None;
+            child.merge_queue.is_head = false;
+            let integration = thala_domain::ids::AcceptanceCriterionId::from("AC-3");
+            child
+                .spec
+                .acceptance_criteria
+                .retain(|criterion| criterion.id != integration);
+            for binding in &mut child.workflow.bindings {
+                binding.satisfies.retain(|id| id != &integration);
+            }
+            let workflow = child.workflow.identity();
+            child.claim.workflow = workflow.clone();
+            let plan = child.plan.as_mut().unwrap();
+            plan.workflow = workflow;
+            plan.acceptance_mapping.remove(&integration);
+            plan.required_closing_operations =
+                BTreeSet::from([GitOperationKind::CreateCandidateRef]);
+            child.authorization.allowed_git_operations =
+                BTreeSet::from([GitOperationKind::CreateCandidateRef]);
+            let candidate = child.candidates[0].id.clone();
+            let spec_digest = child.spec.content_digest();
+            for evidence in &mut child.evidence {
+                if let Some(digest) = evidence
+                    .required_surfaces
+                    .get_mut(&thala_domain::candidate::Surface::Spec)
+                {
+                    *digest = spec_digest;
+                }
+            }
+            let operation = thala_domain::ids::OperationId::from("wp16-child-ref");
+            let CandidateIdentity::Git { tree, .. } = &child.candidates[0].identity else {
+                panic!("child output fixture candidate is Git");
+            };
+            let source = thala_testkit::builders::facts_git_for_test(&child)
+                .commit_of_candidate(&child.candidates[0].identity);
+            child.git_operations.push(GitOperation {
+                id: operation.clone(),
+                claim: child.claim.id.clone(),
+                kind: GitOperationKind::CreateCandidateRef,
+                expected_source: source,
+                expected_target: None,
+                strategy: None,
+                expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
+                ship_candidate: None,
+                candidate: Some(candidate.clone()),
+                child_candidate: None,
+                requested_seq: Seq(10),
+                result: Some(GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: None,
+                    resync: None,
+                    archive: None,
+                    completed_seq: Seq(11),
+                }),
+            });
+            child.candidate_refs.push(CandidateRefRecord {
+                claim: child.claim.id.clone(),
+                candidate: candidate.clone(),
+                ref_name: format!("refs/thala/candidates/{}/{}", child.claim.id, candidate),
+                created_by: operation,
+                recycled_by: None,
+                retain_until_unix: None,
+            });
+            child.spawn_record = Some(ChildClaimSpawnRecord {
+                child: child.claim.id.clone(),
+                parent: ClaimId::from("wp16-parent"),
+                name: ChildName::from("research"),
+                source: ChildAuthorizationSourceKind::ParentAllowance,
+                decision: DecisionId::from("spawn-research"),
+                child_authorization_digest: Digest::of("child-auth"),
+                parent_authorization_version: 1,
+                budget_units: Units(30),
+                parent_reservation: ReservationId::from("hold:wp16-parent+research"),
+                intent_digest: Digest::of("spawn-intent"),
+                recorded_unix: 1,
+                recorded_seq: Seq(1),
+            });
+            child.parent_declares_child_output = Some(true);
+            assert_eq!(
+                thala_domain::child_claim::child_output_ready(&child),
+                Some(candidate)
+            );
+            let step = match thala_domain::next_step::derive_next_step(
+                &child,
+                &thala_testkit::builders::facts_git_for_test(&child),
+                &thala_domain::ports::DeterministicFallback,
+            ) {
+                Derivation::Continue(step) => step,
+                Derivation::Close(closure) => panic!("child should stay open: {closure:?}"),
+            };
+            assert_eq!(
+                step.actions(),
+                [NextAction::Waiting(WaitingCondition::ParentIntegration(
+                    ClaimId::from("wp16-parent")
+                ))]
+            );
+            assert!(!step
+                .actions()
+                .iter()
+                .any(|action| matches!(action, NextAction::AskMainAgent(_))));
+        }
     }
 }
 
@@ -8547,12 +10755,9 @@ mod fallback {
         model: &thala_domain::authorization::AgentModel,
     ) -> Units {
         if model.harness == "pi" {
-            if let Some(profile) = config.api_profiles.iter().find(|profile| {
-                profile
-                    .models
-                    .iter()
-                    .any(|candidate| candidate == &model.model)
-            }) {
+            if let Some(profile) =
+                thala_domain::agent::api_profile_for_model(&config.api_profiles, &model.model)
+            {
                 return profile.reserve_units_per_job;
             }
         }
@@ -8566,3 +10771,421 @@ mod fallback {
 
 #[cfg(test)]
 use fallback::{api_budget_remaining_for_profiles, selection_trace};
+
+/// M5 WP7（§8.2、§5.6 第 2 點）：實際並行上限的 facts 收斂、派工前 per_provider 把關與 approval wait。
+mod m5_concurrency {
+    use std::collections::BTreeMap;
+    use std::io;
+
+    use thala_domain::agent::ApiProfileRecord;
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::facts::ClaimFacts;
+    use thala_domain::ids::ClaimId;
+    use thala_domain::next_step::{NextAction, NextStep, Question};
+    use thala_domain::resource::ConcurrencyLimitRecord;
+    use thala_domain::trial::ProviderKind;
+    use thala_store::connection::Connection;
+
+    use super::store_error;
+    use crate::config::DaemonConfig;
+
+    /// 設定的硬上限（§4.12 `DaemonConfig.concurrency_limits`）；缺欄時維持 M4 行為，僅取 claim 授權。
+    pub(super) fn configured_limits(config: &DaemonConfig) -> Option<ConcurrencyLimitRecord> {
+        config.concurrency_limits.clone()
+    }
+
+    /// 載入 facts 後把設定的硬上限併入 `ResourceFacts.concurrency_limits`（store 已先算好其他 active
+    /// claim 授權的最小值，§8.2 第 3 點的「由 store 先算好」），並在設定了 per_provider 時補
+    /// `running_jobs_per_provider`，並把同一份 model→provider 對應傳給 next_step 與 store 派工交易。
+    pub(super) fn apply(
+        connection: &Connection,
+        facts: &mut ClaimFacts,
+        config: &DaemonConfig,
+    ) -> io::Result<()> {
+        apply_with_limits(
+            connection,
+            facts,
+            &config.api_profiles,
+            configured_limits(config).as_ref(),
+        )
+    }
+
+    pub(super) fn apply_with_limits(
+        connection: &Connection,
+        facts: &mut ClaimFacts,
+        profiles: &[ApiProfileRecord],
+        limits: Option<&ConcurrencyLimitRecord>,
+    ) -> io::Result<()> {
+        facts.resources.provider_of_model = profiles
+            .iter()
+            .flat_map(|profile| &profile.models)
+            .filter_map(|model| {
+                let model = AgentModel {
+                    harness: "pi".into(),
+                    model: model.clone(),
+                };
+                thala_domain::measurement::provider_of(&model, profiles)
+                    .map(|provider| (model, provider))
+            })
+            .collect();
+        let Some(limits) = limits else {
+            return Ok(());
+        };
+        facts.resources.concurrency_limits = Some(fold_limits(
+            limits,
+            facts.resources.concurrency_limits.as_ref(),
+        ));
+        if !limits.per_provider.is_empty() {
+            facts.resources.running_jobs_per_provider = running_per_provider(
+                connection,
+                &facts.claim.id,
+                &facts.resources.provider_of_model,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 設定與 store 算好的 active 授權最小值逐維取最小值（min 冪等；各判定點再與自己的授權取一次）。
+    pub(super) fn fold_limits(
+        limits: &ConcurrencyLimitRecord,
+        active: Option<&ConcurrencyLimitRecord>,
+    ) -> ConcurrencyLimitRecord {
+        let Some(active) = active else {
+            return limits.clone();
+        };
+        ConcurrencyLimitRecord {
+            global: limits.global.min(active.global),
+            default_per_subscription: limits
+                .default_per_subscription
+                .min(active.default_per_subscription),
+            per_subscription: limits
+                .per_subscription
+                .iter()
+                .map(|(name, limit)| {
+                    (
+                        name.clone(),
+                        (*limit).min(
+                            active
+                                .per_subscription
+                                .get(name)
+                                .copied()
+                                .unwrap_or(active.default_per_subscription),
+                        ),
+                    )
+                })
+                .collect(),
+            per_provider: limits.per_provider.clone(),
+        }
+    }
+
+    /// 其他 claim 的 current Ready 與所有 launched 未收取 job，依 provider 計數（本 claim 的 Ready 會重新
+    /// 推導，不計；與 `running_jobs_global` 同口徑）。
+    fn running_per_provider(
+        connection: &Connection,
+        claim: &ClaimId,
+        provider_of_model: &BTreeMap<AgentModel, thala_domain::measurement::ProviderClassKind>,
+    ) -> io::Result<BTreeMap<ProviderKind, u32>> {
+        let mut statement = connection
+            .prepare(
+                "SELECT agent_harness, agent_model FROM jobs
+                 WHERE (state = 'ready' AND is_current = 1 AND claim_id <> ?1)
+                    OR (state = 'launched' AND terminal_collected = 0)",
+            )
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map([claim.as_ref()], |row| {
+                Ok(AgentModel {
+                    harness: row.get(0)?,
+                    model: row.get(1)?,
+                })
+            })
+            .map_err(store_error)?;
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let model = row.map_err(store_error)?;
+            let Some(class) =
+                thala_domain::measurement::ProviderClassKind::for_model(&model, provider_of_model)
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("pi job 的 profile 缺失、重複或不合法：{}", model.model),
+                ));
+            };
+            let provider = class.provider();
+            if let Some(provider) = provider {
+                *counts.entry(provider).or_insert(0_u32) += 1;
+            }
+        }
+        Ok(counts)
+    }
+
+    /// 派工前 per_provider 把關（F-LIM6）：與 domain 及 store 共用 model 對應；pi 缺對應即不派工。
+    pub(super) fn provider_capacity_full(facts: &ClaimFacts, model: &AgentModel) -> bool {
+        let Some(class) = thala_domain::measurement::ProviderClassKind::for_model(
+            model,
+            &facts.resources.provider_of_model,
+        ) else {
+            return true;
+        };
+        let Some(provider) = class.provider() else {
+            return false;
+        };
+        let (_, _, Some(limit)) = thala_domain::measurement::effective_concurrency_limit(
+            &[&facts.authorization],
+            facts.resources.concurrency_limits.as_ref(),
+            Some(model.harness.as_str()),
+            Some(provider),
+        ) else {
+            return false;
+        };
+        facts
+            .resources
+            .running_jobs_per_provider
+            .get(&provider)
+            .copied()
+            .unwrap_or(0)
+            >= limit
+    }
+
+    /// §5.6 第 2 點：推導出 `Question::FinalApproval(ship)` 且 (claim, ship) 尚無列 → 寫入。
+    /// 先讀再寫：已有列時不開寫交易（不配置 seq、不推動 data_version）。
+    pub(super) fn record_approval_waits(
+        connection: &Connection,
+        claim: &ClaimId,
+        step: &NextStep,
+        now: u64,
+    ) -> io::Result<()> {
+        let ships = step
+            .actions()
+            .iter()
+            .filter_map(|action| match action {
+                NextAction::AskMainAgent(Question::FinalApproval(ship)) => Some(ship),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if ships.is_empty() {
+            return Ok(());
+        }
+        let existing =
+            thala_store::facts::load_approval_waits(connection, claim).map_err(store_error)?;
+        for ship in ships {
+            if existing.iter().any(|wait| &wait.ship_candidate == ship) {
+                continue;
+            }
+            thala_store::write::record_approval_wait(connection, claim, ship, now)
+                .map_err(store_error)?;
+        }
+        Ok(())
+    }
+}
+
+/// M5 WP7 daemon 級 fixture（§12.2：F-CLK5、F-LIM6／F-LIM7 的 daemon 半邊、F-PAR3、F-PAR4、
+/// F-QUE1～F-QUE3、F-P4-1、F-P4-2、F-C7R1）。本體在 `tests/m5_wp7/core_loop_tests.rs`：其中模擬
+/// daemon 啟動 job 的步驟會呼叫 runtime writer，而 Core 原始碼受 runtime writer 文字 lint 管轄。
+#[cfg(test)]
+#[path = "../tests/m5_wp7/core_loop_tests.rs"]
+mod m5_wp7_tests;
+
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "../tests/m5_v8/ship_conflict.rs"]
+mod m5_v8_ship_conflict_tests;
+
+pub mod m5_child_claims {
+    use std::collections::BTreeSet;
+    use std::io;
+
+    use thala_domain::budget::HOLD_RESERVATION_PREFIX;
+    use thala_domain::child_claim::{
+        child_claim_id, child_spawn_evaluation, ChildClaimIntent, ChildClaimRefusalReason,
+    };
+    use thala_domain::closure::Closure;
+    use thala_domain::decision::DecisionKind;
+    use thala_domain::facts::ClaimFacts;
+    use thala_domain::ids::{ChildName, ClaimId};
+    use thala_domain::plan::AcceptanceProducer;
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+    use thala_store::connection::{Connection, StoreError};
+
+    /// 建立與冪等重送皆交由 store 交易；授權競態留待下一 tick 重推。
+    pub fn dispatch(
+        connection: &Connection,
+        intent: &ChildClaimIntent,
+        now_unix: u64,
+    ) -> io::Result<()> {
+        match thala_store::write::spawn_child_claim(connection, intent, now_unix)
+            .map_err(super::store_error)?
+        {
+            Ok(_) | Err(ChildClaimRefusalReason::ParentAuthorizationChanged { .. }) => Ok(()),
+            Err(reason) => {
+                eprintln!("Core child claim spawn refused: {reason:?}");
+                Ok(())
+            }
+        }
+    }
+
+    /// §4.3b Core 檢查點：對每個未結算 hold 嘗試結算；拒絕原因都不是錯誤，下一 tick 重判。
+    /// store 錯誤不中斷其餘 hold，最後回報第一個錯誤。
+    pub fn settle_holds(connection: &Connection, now_unix: u64) -> io::Result<()> {
+        let mut first_error = None;
+        for view in thala_store::facts::load_reservation_audit(connection, now_unix)
+            .map_err(super::store_error)?
+        {
+            for hold in view.open_holds {
+                let Some(child) = hold.strip_prefix(HOLD_RESERVATION_PREFIX) else {
+                    continue;
+                };
+                // Ok(Ok) 已結算、HoldAlreadySettled 視為完成；其餘拒絕不寫，由 doctor 的 stale_holds 呈現。
+                if let Err(error) = thala_store::write::settle_child_hold(
+                    connection,
+                    &ClaimId::from(child),
+                    now_unix,
+                ) {
+                    first_error.get_or_insert(super::store_error(error));
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// 每輪由 store 事實重建告警；不寫入 Core 狀態或 doctor 檔案。
+    pub fn doctor_entries(
+        connection: &Connection,
+        now_unix: u64,
+    ) -> Result<Vec<DoctorEntry>, StoreError> {
+        let mut entries = Vec::new();
+        for view in thala_store::facts::load_reservation_audit(connection, now_unix)? {
+            for (hold, reason) in view.stale_holds {
+                let child = hold.strip_prefix(HOLD_RESERVATION_PREFIX).ok_or_else(|| {
+                    StoreError::InvalidData(format!("子 claim hold id 無效：{hold}"))
+                })?;
+                entries.push(DoctorEntry {
+                    kind: DoctorKind::ChildHoldPending,
+                    claim: Some(ClaimId::from(child)),
+                    job: None,
+                    detail: format!("{hold}: {}", reason_json(&reason)?),
+                });
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for claim in thala_store::facts::load_open_claims(connection)? {
+            let facts = match thala_store::facts::load_claim_facts(connection, &claim.id) {
+                Ok(facts) => facts,
+                Err(error @ (StoreError::InvalidData(_) | StoreError::Json(_))) => {
+                    // Doctor runs on the daemon loop independently of Core. A newly submitted
+                    // claim may not have its first target-tip snapshot yet. Keep the loader's
+                    // fail-closed contract, but isolate unavailable claim data just as Core does:
+                    // no child evaluation this round, then retry from store on the next round.
+                    eprintln!("子 claim doctor 資料無法載入，claim {}：{error}", claim.id);
+                    continue;
+                }
+                // Storage failures still reach the daemon's storage-fault handling.
+                Err(error) => return Err(error),
+            };
+            let Some(plan) = &facts.plan else { continue };
+            for producer in plan.acceptance_mapping.values() {
+                let AcceptanceProducer::ChildClaim(name) = producer else {
+                    continue;
+                };
+                let Some(reason) = child_refusal(&facts, name) else {
+                    continue;
+                };
+                let detail = format!("{name}: {}", reason_json(&reason)?);
+                if seen.insert((claim.id.clone(), detail.clone())) {
+                    entries.push(DoctorEntry {
+                        kind: DoctorKind::ChildClaimRefused,
+                        claim: Some(claim.id.clone()),
+                        job: None,
+                        detail,
+                    });
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    fn child_refusal(facts: &ClaimFacts, name: &ChildName) -> Option<ChildClaimRefusalReason> {
+        if let Some(child) = facts.children.iter().find(|child| &child.name == name) {
+            let spawned = facts
+                .child_spawns
+                .iter()
+                .any(|spawn| spawn.child == child.id);
+            if spawned && matches!(&child.closure, Some(Closure::Reject { .. })) {
+                return Some(ChildClaimRefusalReason::ChildNotDone {
+                    child: child.id.clone(),
+                });
+            }
+            if !spawned
+                && (facts.authorization.measurement_freeze.is_some()
+                    || facts.authorization.child_claim_allowance.is_some())
+            {
+                return Some(ChildClaimRefusalReason::SpawnRecordMissing {
+                    child: child.id.clone(),
+                });
+            }
+            return None;
+        }
+        let declared_id = ClaimId::from(name.as_ref());
+        let deterministic_id = child_claim_id(&facts.claim.id, name);
+        let authorized = facts.decisions.iter().any(|decision| {
+            decision.claim.as_ref() == Some(&facts.claim.id)
+                && matches!(&decision.kind, DecisionKind::ChildClaimAuthorized { child, .. }
+                    if child == &declared_id || Some(child) == deterministic_id.as_ref())
+        });
+        let allowed = facts
+            .authorization
+            .child_claim_allowance
+            .as_ref()
+            .is_some_and(|allowance| allowance.allowed_children.contains(name));
+        if authorized || allowed {
+            child_spawn_evaluation(facts, name).err()
+        } else {
+            None
+        }
+    }
+
+    fn reason_json(reason: &impl serde::Serialize) -> Result<String, StoreError> {
+        serde_json::to_string(reason).map_err(|error| StoreError::InvalidData(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/m5_wp16/core_loop_tests.rs"]
+mod m5_wp16_tests;
+
+#[cfg(test)]
+#[path = "../tests/m5_wp16/workflow_samples_tests.rs"]
+mod m5_wp16_workflow_tests;
+
+#[cfg(test)]
+#[path = "../tests/m5_wp14/core_loop_tests.rs"]
+mod m5_wp14_tests;
+
+/// M5 出關整合修正包 P2b（owner R62、C-01）：Core 到期回收 candidate ref 的 regression。本體在
+/// `tests/m5_exit_cleanup/core_loop_tests.rs`，直接驅動私有的 `cleanup::run` 與 exit-gate 檢視。
+#[cfg(test)]
+#[path = "../tests/m5_exit_cleanup/core_loop_tests.rs"]
+mod m5_exit_cleanup_tests;
+
+/// M5 出關整合修正包 P9（R75 #08）：integration Fail 之後，builder 的 process tree 已結束、harvest
+/// 尚未收取時，Core tick 不得先派下一個 builder attempt。本體在 `tests/m5_exit_p9/core_loop_tests.rs`，
+/// 直接驅動私有的 `process_claim`。
+#[cfg(test)]
+#[path = "../tests/m5_exit_p9/core_loop_tests.rs"]
+mod m5_exit_p9_tests;
+
+/// M5 出關整合修正包 P10b（sol 審查 F）：等待 `RunningJob` 的出口（停滯且重試已達上限時照
+/// `RetryExhausted` 阻塞）。本體在 `tests/m5_exit_p10b/core_loop_tests.rs`，沿用 `m5_exit_p9_tests`
+/// 的 fixture。
+#[cfg(test)]
+#[path = "../tests/m5_exit_p10b/core_loop_tests.rs"]
+mod m5_exit_p10b_tests;
+
+/// M5 出關整合修正包 R102-F20：git 歷史查詢瞬斷不得渲染成 `NoLegalPath`／主 agent 問題。
+/// 本體在 `tests/m5_r102_f20/core_loop_tests.rs`，沿用 `m5_exit_p9_tests` 的 fixture。
+#[cfg(test)]
+#[path = "../tests/m5_r102_f20/core_loop_tests.rs"]
+mod m5_r102_f20_tests;
+
+#[cfg(test)]
+#[path = "../tests/m5_v8_merge_queue/core_loop_tests.rs"]
+mod m5_v8_merge_queue_tests;

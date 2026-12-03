@@ -241,6 +241,7 @@ fn m4_wp3_cost_view_and_selection_trace_use_persisted_usage() {
         api_budget_remaining: None,
         api_estimate: None,
         refusal: None,
+        tier: None,
     };
     record_job_selection_trace(&connection, &record.job.r#ref, &trace).unwrap();
     assert_eq!(
@@ -583,6 +584,7 @@ fn m4_wp3_api_budget_versions_handle_v_prefixed_profiles_and_malformed_ids() {
                 10,
                 Some(profile),
                 Some(Units(50)),
+                &common::m3::pi_provider_mapping(&record.job.agent_model),
             )
             .unwrap(),
             DispatchOutcome::Dispatched,

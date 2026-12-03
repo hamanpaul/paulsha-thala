@@ -15,7 +15,9 @@ use thala_domain::forge::{
     ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason, ForgeRefreshVerdict, ForgeResponseKind,
 };
 use thala_domain::ids::Seq;
+use thala_domain::intervention::ForgeIssueRecord;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+use thala_domain::trial::{ProviderKind, ProviderThrottleRecord};
 
 use crate::config::{DaemonConfig, ForgeAccessRecord};
 
@@ -32,6 +34,9 @@ pub struct ForgeFetchRecord {
     pub response: ForgeResponseKind,
     pub etag: Option<String>,
     pub body: Option<SnapshotBody>,
+    pub issue: Option<thala_domain::intervention::ForgeIssueRecord>,
+    /// 回應是否為限流（429，或 `forbidden_is_rate_limit` 判定的 403）；決定是否寫 `ProviderKind::Github` 限流事件。
+    pub rate_limited: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -410,6 +415,21 @@ pub fn doctor_entry(
     if let Err(error) = GhCli::from_config(config, access) {
         return Some(degraded(format!("forge credential unavailable: {error}")));
     }
+    forge_doctor_from_store(connection, access, now_unix)
+}
+
+/// Report 可讀的 forge 狀態；只查 store，不檢查憑證或執行 forge worker。
+pub(crate) fn forge_doctor_from_store(
+    connection: &rusqlite::Connection,
+    access: &ForgeAccessRecord,
+    now_unix: u64,
+) -> Option<thala_domain::projection::DoctorEntry> {
+    let degraded = |detail: String| thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::ForgeDegraded,
+        claim: None,
+        job: None,
+        detail,
+    };
     let pending = match thala_store::facts::load_forge_refresh_requests(connection, true) {
         Ok(pending) => pending,
         Err(error) => return Some(degraded(format!("forge state unavailable: {error}"))),
@@ -661,6 +681,17 @@ fn service_request_inner<F>(
 where
     F: FnMut() -> u64,
 {
+    if key.0.starts_with("issue:") {
+        return service_issue_request(
+            connection,
+            key,
+            requested_seq,
+            access,
+            request_window_start_unix,
+            port,
+            now_unix,
+        );
+    }
     let previous = thala_store::facts::load_forge_etag(connection, key).map_err(store_error)?;
     let has_snapshot = !force_unconditional
         && thala_store::facts::forge_etag_has_valid_snapshot(connection, key)
@@ -693,9 +724,14 @@ where
     // the response window accounting, so using the reservation time here would shorten a slow
     // response's backoff and misattribute requests that cross a wall-clock window.
     let completed_unix = now_unix();
-    let (mut response, response_etag, body) = match fetched {
-        Ok(record) => (record.response, record.etag, record.body),
-        Err(_) => (ForgeResponseKind::Transport, None, None),
+    let (mut response, response_etag, body, rate_limited) = match fetched {
+        Ok(record) => (
+            record.response,
+            record.etag,
+            record.body,
+            record.rate_limited,
+        ),
+        Err(_) => (ForgeResponseKind::Transport, None, None, false),
     };
 
     let snapshot = if matches!(response, ForgeResponseKind::Fresh) {
@@ -743,11 +779,181 @@ where
         preserve_cached_snapshot,
     )
     .map_err(store_error)?;
+    record_github_throttle_best_effort(connection, &response, rate_limited, completed_unix);
     Ok(if needs_unconditional_retry {
         RequestDisposition::NeedsUnconditionalRetry
     } else {
         RequestDisposition::Finished
     })
+}
+
+/// §11.1 第 5 點 (b)、(e)（r6 N2；審查 #1）：issue key 一律無條件 GET，不讀寫 `forge_etags`、不寫
+/// `snapshots`；回應的可判定部分交 WP3 的 `record_forge_issue_response` 寫成 `follow_up_issue_checks`
+/// 一列並依 served 規則標記。
+fn service_issue_request<F>(
+    connection: &rusqlite::Connection,
+    key: &ForgeObjectKey,
+    requested_seq: Seq,
+    access: &ForgeAccessRecord,
+    request_window_start_unix: u64,
+    port: &dyn ForgePort,
+    now_unix: &mut F,
+) -> io::Result<RequestDisposition>
+where
+    F: FnMut() -> u64,
+{
+    if connection
+        .path()
+        .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+        || !crate::gates::git_effects_open(connection)?
+    {
+        // Same rule as the snapshot path: keep the durable request pending (D-30).
+        return Ok(RequestDisposition::Finished);
+    }
+    // 審查 #5：store 的 `record_forge_issue_response` 對無法解析的 key 回 InvalidData，會讓請求永遠 pending
+    // 並卡住整個佇列；這類 key 改走一般 `record_forge_response` 的 Malformed 已服務路徑（不送請求）。
+    if !store_parses_issue_key(&key.0) {
+        let completed_unix = now_unix();
+        thala_store::write::record_forge_response(
+            connection,
+            key,
+            requested_seq,
+            request_window_start_unix,
+            completed_unix,
+            access.hourly_request_limit,
+            FORGE_WINDOW_SECS,
+            &ForgeResponseKind::Malformed,
+            None,
+            None,
+            false,
+        )
+        .map_err(store_error)?;
+        return Ok(RequestDisposition::Finished);
+    }
+    // 審查 #8：key 本身不合法（確定性錯誤）重試也不會好；不送請求，直接標 Malformed 已服務、不重試。
+    // 已知限制（WP19 前補規格）：呼叫端已預扣 1 次 budget，且仍經 record_forge_issue_response →
+    // set_failure_backoff，consecutive_failures +1、全域 forge 退避至少 60 秒。
+    let fetched = if endpoint_for(key).is_err() {
+        Ok(ForgeFetchRecord {
+            response: ForgeResponseKind::Malformed,
+            etag: None,
+            body: None,
+            issue: None,
+            rate_limited: false,
+        })
+    } else {
+        port.fetch(key, None)
+    };
+    if connection
+        .path()
+        .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
+    {
+        return Ok(RequestDisposition::Finished);
+    }
+    let completed_unix = now_unix();
+    let (mut response, etag, issue, rate_limited) = match fetched {
+        Ok(record) => (
+            record.response,
+            record.etag,
+            record.issue,
+            record.rate_limited,
+        ),
+        Err(_) => (ForgeResponseKind::Transport, None, None, false),
+    };
+    // 未送 If-None-Match 卻回 304 屬異常；沒有可判定記錄的 200／404／410 亦同。兩者都標 Malformed：
+    // 已服務、不重試，且不寫成 forge_unavailable 的假讀回。
+    if matches!(response, ForgeResponseKind::NotModified)
+        || (matches!(
+            response,
+            ForgeResponseKind::Fresh | ForgeResponseKind::NotFound
+        ) && issue.is_none())
+    {
+        response = ForgeResponseKind::Malformed;
+    }
+    let issue = matches!(
+        response,
+        ForgeResponseKind::Fresh | ForgeResponseKind::NotFound
+    )
+    .then_some(issue)
+    .flatten();
+    let etag = matches!(response, ForgeResponseKind::Fresh)
+        .then_some(etag)
+        .flatten();
+    thala_store::write::record_forge_issue_response(
+        connection,
+        key,
+        requested_seq,
+        request_window_start_unix,
+        completed_unix,
+        access.hourly_request_limit,
+        FORGE_WINDOW_SECS,
+        &response,
+        etag.as_deref(),
+        issue.as_ref(),
+    )
+    .map_err(store_error)?;
+    record_github_throttle_best_effort(connection, &response, rate_limited, completed_unix);
+    Ok(RequestDisposition::Finished)
+}
+
+/// 與 `thala_store::write::record_forge_issue_response` 相同的 key 解析規則（store 未公開解析函式）。
+fn store_parses_issue_key(key: &str) -> bool {
+    key.strip_prefix("issue:")
+        .and_then(|rest| rest.rsplit_once('#'))
+        .is_some_and(|(repo, number)| {
+            !repo.is_empty()
+                && !number.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+                && number.parse::<u64>().is_ok()
+        })
+}
+
+/// 限流事件是 `record_forge_response`／`record_forge_issue_response` 提交之後的第二筆交易（編排者追認的位置）。
+/// 它是觀測資料，不是請求結果：寫入失敗只記 log 並繼續，不得讓 `service_pending` 回 Err，也不得中斷同輪
+/// 其餘排隊請求（M4 原本沒有這個失敗模式）。兩筆交易之間崩潰造成的事件遺失屬已知觀測缺口，見
+/// `docs/runbook/m5-github-token.md`。
+fn record_github_throttle_best_effort(
+    connection: &rusqlite::Connection,
+    response: &ForgeResponseKind,
+    rate_limited: bool,
+    completed_unix: u64,
+) {
+    if let Err(error) = record_github_throttle(connection, response, rate_limited, completed_unix) {
+        eprintln!("forge throttle event not recorded: {error}");
+    }
+}
+
+/// 只記錄限流回應（429；或 `parse_gh_response` 已判定為限流的 403，見 `forbidden_is_rate_limit`）。
+fn record_github_throttle(
+    connection: &rusqlite::Connection,
+    response: &ForgeResponseKind,
+    rate_limited: bool,
+    completed_unix: u64,
+) -> io::Result<()> {
+    if !rate_limited {
+        return Ok(());
+    }
+    let retry_after_secs = match response {
+        ForgeResponseKind::TooManyRequests {
+            retry_after_secs, ..
+        }
+        | ForgeResponseKind::Forbidden {
+            retry_after_secs, ..
+        } => *retry_after_secs,
+        _ => return Ok(()),
+    };
+    thala_store::write::record_provider_throttle(
+        connection,
+        &ProviderThrottleRecord {
+            id: String::new(),
+            provider: ProviderKind::Github,
+            observed_unix: completed_unix,
+            retry_after_secs: retry_after_secs.map(|secs| u32::try_from(secs).unwrap_or(u32::MAX)),
+            job: None,
+        },
+    )
+    .map_err(store_error)?;
+    Ok(())
 }
 
 fn validated_snapshot(body: SnapshotBody, observed_seq: Seq) -> Option<Snapshot> {
@@ -802,6 +1008,28 @@ fn endpoint_for(key: &ForgeObjectKey) -> Result<String, ForgeError> {
     if key.0 == "provider:github" {
         return Ok("rate_limit".into());
     }
+    if let Some(value) = key.0.strip_prefix("issue:") {
+        let Some((repo, number)) = value.rsplit_once('#') else {
+            return Err(ForgeError::Spawn("issue forge key missing number".into()));
+        };
+        if repo.is_empty()
+            || repo.split('/').count() != 2
+            || repo
+                .split('/')
+                .any(|segment| segment.is_empty() || segment.contains(".."))
+        {
+            return Err(ForgeError::Spawn(
+                "issue forge key repository invalid".into(),
+            ));
+        }
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(ForgeError::Spawn("issue forge key number invalid".into()));
+        }
+        let number = number
+            .parse::<u64>()
+            .map_err(|_| ForgeError::Spawn("issue forge key number invalid".into()))?;
+        return Ok(format!("repos/{repo}/issues/{number}"));
+    }
     let Some(value) = key.0.strip_prefix("pr:") else {
         return Err(ForgeError::Spawn("未知的 forge 物件 key".into()));
     };
@@ -849,6 +1077,49 @@ fn parse_gh_response(
     let etag = header_value("etag");
     let retry_after_secs = header_value("retry-after").and_then(|value| value.parse().ok());
     let reset_unix = header_value("x-ratelimit-reset").and_then(|value| value.parse().ok());
+    let remaining_exhausted = header_value("x-ratelimit-remaining").as_deref() == Some("0");
+    if key.0.starts_with("issue:") {
+        match status {
+            200 if success => {
+                return Ok(match parse_issue_body(body) {
+                    Ok(issue) => ForgeFetchRecord {
+                        response: ForgeResponseKind::Fresh,
+                        etag,
+                        body: None,
+                        issue: Some(issue),
+                        rate_limited: false,
+                    },
+                    Err(_) => ForgeFetchRecord {
+                        response: ForgeResponseKind::Malformed,
+                        etag: None,
+                        body: None,
+                        issue: None,
+                        rate_limited: false,
+                    },
+                });
+            }
+            404 | 410 => {
+                return Ok(ForgeFetchRecord {
+                    response: ForgeResponseKind::NotFound,
+                    etag,
+                    body: None,
+                    issue: Some(ForgeIssueRecord {
+                        http_status: status,
+                        repository_url: None,
+                        number: None,
+                        is_pull_request: None,
+                        created_unix: None,
+                        author_login: None,
+                        state: None,
+                        markers: std::collections::BTreeSet::new(),
+                        body_digest: None,
+                    }),
+                    rate_limited: false,
+                });
+            }
+            _ => {}
+        }
+    }
     let response = match status {
         200 if success => ForgeResponseKind::Fresh,
         304 => ForgeResponseKind::NotModified,
@@ -863,6 +1134,11 @@ fn parse_gh_response(
         404 => ForgeResponseKind::NotFound,
         _ => ForgeResponseKind::Transport,
     };
+    let rate_limited = match status {
+        429 => true,
+        403 => forbidden_is_rate_limit(retry_after_secs, remaining_exhausted, body),
+        _ => false,
+    };
     let (response, etag, body) = if matches!(response, ForgeResponseKind::Fresh) {
         match parse_snapshot_body(key, body) {
             Ok(snapshot_body) => (ForgeResponseKind::Fresh, etag, Some(snapshot_body)),
@@ -875,7 +1151,22 @@ fn parse_gh_response(
         response,
         etag,
         body,
+        issue: None,
+        rate_limited,
     })
+}
+
+/// 403 是否為限流：Retry-After 存在、`x-ratelimit-remaining: 0`，或訊息含限流字樣（secondary／primary）。
+fn forbidden_is_rate_limit(
+    retry_after_secs: Option<u64>,
+    remaining_exhausted: bool,
+    body: &str,
+) -> bool {
+    if retry_after_secs.is_some() || remaining_exhausted {
+        return true;
+    }
+    let text = body.to_ascii_lowercase();
+    text.contains("secondary rate limit") || text.contains("rate limit exceeded")
 }
 
 fn pr_number_from_key(key: &ForgeObjectKey) -> Result<u64, ForgeError> {
@@ -926,6 +1217,121 @@ fn parse_snapshot_body(key: &ForgeObjectKey, body: &str) -> Result<SnapshotBody,
         comments: Vec::new(),
         state: state.to_owned(),
     })
+}
+
+fn parse_issue_body(body: &str) -> Result<ForgeIssueRecord, ForgeError> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| ForgeError::Spawn("GitHub issue JSON 無法解析".into()))?;
+    let number = value
+        .get("number")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue 缺少 number".into()))?;
+    let created_at = value
+        .get("created_at")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue 缺少 created_at".into()))?;
+    let created_unix = rfc3339_utc_to_unix(created_at)
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue created_at 不合法".into()))?;
+    let author_login = value
+        .pointer("/user/login")
+        .and_then(serde_json::Value::as_str)
+        .filter(|login| !login.is_empty())
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue 缺少 user.login".into()))?;
+    let state = value
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .filter(|state| !state.is_empty())
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue 缺少 state".into()))?;
+    let repository_url = value
+        .get("repository_url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue 缺少 repository_url".into()))?;
+    let title = value
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ForgeError::Spawn("GitHub issue 缺少 title".into()))?;
+    let issue_body = match value.get("body") {
+        Some(serde_json::Value::String(issue_body)) => issue_body.as_str(),
+        Some(serde_json::Value::Null) => "",
+        Some(_) => return Err(ForgeError::Spawn("GitHub issue body 型別不合法".into())),
+        None => return Err(ForgeError::Spawn("GitHub issue 缺少 body".into())),
+    };
+    let title_and_body = format!("{title}\n{issue_body}");
+
+    Ok(ForgeIssueRecord {
+        http_status: 200,
+        repository_url: Some(repository_url.to_owned()),
+        number: Some(number),
+        is_pull_request: Some(value.get("pull_request").is_some()),
+        created_unix: Some(created_unix),
+        author_login: Some(author_login.to_owned()),
+        state: Some(state.to_owned()),
+        markers: thala_domain::intervention::follow_up_issue_markers(&title_and_body),
+        body_digest: Some(thala_domain::digest::Digest::of(&title_and_body)),
+    })
+}
+
+fn rfc3339_utc_to_unix(text: &str) -> Option<u64> {
+    if !text.is_ascii() || !text.ends_with('Z') {
+        return None;
+    }
+    let without_z = &text[..text.len() - 1];
+    let date_time = if let Some((date_time, fraction)) = without_z.split_once('.') {
+        if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        date_time
+    } else {
+        without_z
+    };
+    let bytes = date_time.as_bytes();
+    if bytes.len() != 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    for (start, end) in [(0, 4), (5, 7), (8, 10), (11, 13), (14, 16), (17, 19)] {
+        if !bytes[start..end].iter().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let number = |start, end| date_time.get(start..end)?.parse::<u32>().ok();
+    let year = number(0, 4)?;
+    let month = number(5, 7)?;
+    let day = number(8, 10)?;
+    let hour = number(11, 13)?;
+    let minute = number(14, 16)?;
+    let second = number(17, 19)?;
+    if year < 1970 || !(1..=12).contains(&month) || hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap_year => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day == 0 || day > days_in_month {
+        return None;
+    }
+
+    let adjusted_year = i64::from(year) - i64::from(month <= 2);
+    let era = adjusted_year / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let adjusted_month = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
+    let seconds_since_epoch = u64::try_from(days_since_epoch).ok()?.checked_mul(86_400)?;
+    seconds_since_epoch
+        .checked_add(u64::from(hour) * 3_600)?
+        .checked_add(u64::from(minute) * 60)?
+        .checked_add(u64::from(second))
 }
 
 #[cfg(test)]
@@ -1351,6 +1757,8 @@ mod tests {
                             healthy: true,
                         },
                     ),
+                    issue: None,
+                    rate_limited: false,
                 })
             }
         }
@@ -1458,6 +1866,8 @@ mod tests {
                 comments: vec![],
                 state: "open".into(),
             }),
+            issue: None,
+            rate_limited: false,
         }]);
         service_pending(&connection, &access(10), 10, &port).unwrap();
         assert!(
@@ -1478,6 +1888,50 @@ mod tests {
     }
 
     #[test]
+    fn m5_thr5_throttle_write_failure_does_not_stop_the_same_pass() {
+        // 限流事件是第二筆交易（審查 #4，編排者追認位置）：它寫入失敗只記 log，不得讓
+        // service_pending 回 Err，也不得讓同輪後面排隊的請求被丟下。
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fixture_throttle_write_fails BEFORE INSERT ON provider_throttle_events
+                 BEGIN SELECT RAISE(ABORT, 'fixture: throttle write failure'); END;",
+            )
+            .unwrap();
+        request(&connection, "provider:github");
+        request(&connection, "pr:example/thala#42");
+        let throttled = || ForgeFetchRecord {
+            response: ForgeResponseKind::TooManyRequests {
+                retry_after_secs: Some(1),
+                reset_unix: None,
+            },
+            etag: None,
+            body: None,
+            issue: None,
+            rate_limited: true,
+        };
+        let port = ScriptedForgePort::new([throttled(), throttled()]);
+        // Each call lands in a later window, so the first 429 backoff cannot defer the second.
+        let mut now = 0_u64;
+        super::service_pending_with_clock(&connection, &access(10), &port, || {
+            now += 10_000;
+            now
+        })
+        .expect("a failed throttle write must not fail the pass");
+        assert_eq!(
+            port.seen_etags.lock().unwrap().len(),
+            2,
+            "the request queued behind the failed throttle write was dropped"
+        );
+        assert!(
+            thala_store::facts::load_provider_throttle_events(&connection)
+                .unwrap()
+                .is_empty(),
+            "the fixture trigger must have rejected every throttle write"
+        );
+    }
+
+    #[test]
     fn x8_conditional_refresh_304_reuses_snapshot() {
         let connection = thala_store::connection::open_in_memory().unwrap();
         let key = ForgeObjectKey("provider:github".into());
@@ -1490,11 +1944,15 @@ mod tests {
                     provider: "github".into(),
                     healthy: true,
                 }),
+                issue: None,
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::NotModified,
                 etag: None,
                 body: None,
+                issue: None,
+                rate_limited: false,
             },
         ]);
 
@@ -1540,6 +1998,8 @@ mod tests {
                 provider: "github".into(),
                 healthy: true,
             }),
+            issue: None,
+            rate_limited: false,
         }));
 
         service_pending(&connection, &access(3), 99, &port).unwrap();
@@ -1574,6 +2034,8 @@ mod tests {
                     response: ForgeResponseKind::Transport,
                     etag: None,
                     body: None,
+                    issue: None,
+                    rate_limited: false,
                 })
             }
         }
@@ -1609,6 +2071,8 @@ mod tests {
             },
             etag: None,
             body: None,
+            issue: None,
+            rate_limited: true,
         }]);
 
         service_pending(&connection, &access(5), 200, &port).unwrap();
@@ -1639,6 +2103,8 @@ mod tests {
                 response: ForgeResponseKind::Malformed,
                 etag: Some("bad-etag".into()),
                 body: None,
+                issue: None,
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::Fresh,
@@ -1647,6 +2113,8 @@ mod tests {
                     provider: "github".into(),
                     healthy: true,
                 }),
+                issue: None,
+                rate_limited: false,
             },
         ]);
 
@@ -1678,11 +2146,15 @@ mod tests {
                     provider: "github".into(),
                     healthy: true,
                 }),
+                issue: None,
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::Transport,
                 etag: None,
                 body: None,
+                issue: None,
+                rate_limited: false,
             },
         ]);
 
@@ -1729,6 +2201,8 @@ mod tests {
                 response: ForgeResponseKind::NotModified,
                 etag: None,
                 body: None,
+                issue: None,
+                rate_limited: false,
             },
             ForgeFetchRecord {
                 response: ForgeResponseKind::Fresh,
@@ -1737,6 +2211,8 @@ mod tests {
                     provider: "github".into(),
                     healthy: true,
                 }),
+                issue: None,
+                rate_limited: false,
             },
         ]);
 
@@ -1973,6 +2449,8 @@ mod tests {
                 provider: "github".into(),
                 healthy: true,
             }),
+            issue: None,
+            rate_limited: false,
         }));
         let mut clock = [3_599, 3_601, 3_601, 3_603].into_iter();
 
@@ -2004,6 +2482,8 @@ mod tests {
             },
             etag: None,
             body: None,
+            issue: None,
+            rate_limited: true,
         }]);
         let mut clock = [10, 100].into_iter();
 
@@ -2123,6 +2603,26 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn forge_doctor_from_store_needs_no_token_and_only_reports_pending_budget() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let access = access(1);
+        assert_eq!(
+            thala_store::write::reserve_forge_api_request(&connection, 10, 1, 3_600).unwrap(),
+            ForgeRefreshVerdict::Allowed
+        );
+        assert!(super::forge_doctor_from_store(&connection, &access, 10).is_none());
+        request(&connection, "provider:github");
+        assert!(matches!(
+            super::forge_doctor_from_store(&connection, &access, 10),
+            Some(thala_domain::projection::DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::ForgeBudgetExhausted,
+                ..
+            })
+        ));
+        assert!(super::forge_doctor_from_store(&connection, &access, 3_610).is_none());
     }
 
     /// A `gh` stand-in that never execs a freshly written file (which another test's fork
@@ -2594,5 +3094,1393 @@ mod tests {
 
     fn monitor_references_forge(source: &str) -> bool {
         source.contains("crate::github") || source.contains("github::")
+    }
+
+    fn ghr8_endpoint_cases() {
+        assert_eq!(
+            super::endpoint_for(&ForgeObjectKey("issue:o/r#12".into())).unwrap(),
+            "repos/o/r/issues/12"
+        );
+
+        for key in [
+            "issue:o/r#x",
+            "issue:o#1",
+            "issue:o/../r#1",
+            "issue:o/r#",
+            "issue:/r#1",
+            "issue:o/r#+1",
+            "issue:o//r#1",
+        ] {
+            assert!(
+                super::endpoint_for(&ForgeObjectKey(key.into())).is_err(),
+                "invalid issue key was accepted: {key}"
+            );
+        }
+
+        assert_eq!(
+            super::endpoint_for(&ForgeObjectKey("pr:o/r#5".into())).unwrap(),
+            "repos/o/r/pulls/5"
+        );
+        assert_eq!(
+            super::endpoint_for(&ForgeObjectKey("provider:github".into())).unwrap(),
+            "rate_limit"
+        );
+    }
+
+    fn ghr8_issue_body_cases() {
+        let valid_body = || {
+            serde_json::json!({
+                "number": 12,
+                "created_at": "2026-10-26T00:00:00Z",
+                "user": {"login": "issue-author"},
+                "state": "open",
+                "repository_url": "https://api.github.com/repos/o/r",
+                "title": "Follow-up thala-int:int-7",
+                "body": "Details"
+            })
+        };
+        let valid_text = valid_body().to_string();
+        let parsed = super::parse_issue_body(&valid_text).unwrap();
+        let title_and_body = "Follow-up thala-int:int-7\nDetails";
+        assert_eq!(parsed.http_status, 200);
+        assert_eq!(
+            parsed.repository_url.as_deref(),
+            Some("https://api.github.com/repos/o/r")
+        );
+        assert_eq!(parsed.number, Some(12));
+        assert_eq!(parsed.is_pull_request, Some(false));
+        assert_eq!(parsed.created_unix, Some(1_792_972_800));
+        assert_eq!(parsed.author_login.as_deref(), Some("issue-author"));
+        assert_eq!(parsed.state.as_deref(), Some("open"));
+        assert!(parsed.markers.contains("thala-int:int-7"));
+        assert_eq!(
+            parsed.body_digest,
+            Some(thala_domain::digest::Digest::of(&title_and_body))
+        );
+
+        let mut null_body = valid_body();
+        null_body["body"] = serde_json::Value::Null;
+        let parsed_null_body = super::parse_issue_body(&null_body.to_string()).unwrap();
+        assert!(parsed_null_body.markers.contains("thala-int:int-7"));
+        assert_eq!(parsed_null_body.markers.len(), 1);
+        assert_eq!(
+            parsed_null_body.body_digest,
+            Some(thala_domain::digest::Digest::of(
+                &"Follow-up thala-int:int-7\n"
+            ))
+        );
+
+        let mut pull_request = valid_body();
+        pull_request["pull_request"] = serde_json::Value::Null;
+        assert_eq!(
+            super::parse_issue_body(&pull_request.to_string())
+                .unwrap()
+                .is_pull_request,
+            Some(true)
+        );
+
+        let mut missing_created_at = valid_body();
+        missing_created_at
+            .as_object_mut()
+            .unwrap()
+            .remove("created_at");
+        assert!(super::parse_issue_body(&missing_created_at.to_string()).is_err());
+
+        for created_at in [
+            "2026-02-30T00:00:00Z",
+            "2026-10-26T01:02:03+08:00",
+            "1969-12-31T23:59:59Z",
+        ] {
+            let mut issue = valid_body();
+            issue["created_at"] = serde_json::Value::String(created_at.to_owned());
+            assert!(
+                super::parse_issue_body(&issue.to_string()).is_err(),
+                "accepted invalid created_at: {created_at}"
+            );
+        }
+
+        assert_eq!(super::rfc3339_utc_to_unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            super::rfc3339_utc_to_unix("2000-03-01T00:00:00Z"),
+            Some(951_868_800)
+        );
+        assert_eq!(
+            super::rfc3339_utc_to_unix("2024-02-29T23:59:59Z"),
+            Some(1_709_251_199)
+        );
+        assert_eq!(
+            super::rfc3339_utc_to_unix("2026-10-26T00:00:00Z"),
+            Some(1_792_972_800)
+        );
+        assert_eq!(
+            super::rfc3339_utc_to_unix("2024-02-29T23:59:59.987Z"),
+            Some(1_709_251_199)
+        );
+        assert_eq!(super::rfc3339_utc_to_unix("2024-+2-29T23:59:59Z"), None);
+
+        let mut missing_user = valid_body();
+        missing_user["title"] = serde_json::Value::String("sentinel-issue-title".into());
+        missing_user.as_object_mut().unwrap().remove("user");
+        let error = super::parse_issue_body(&missing_user.to_string()).unwrap_err();
+        assert!(
+            !error.to_string().contains("sentinel-issue-title"),
+            "issue title leaked through parse error"
+        );
+
+        for (field, invalid) in [
+            ("number", serde_json::Value::String("12".into())),
+            (
+                "created_at",
+                serde_json::Value::Number(serde_json::Number::from(12)),
+            ),
+            ("state", serde_json::Value::String(String::new())),
+            (
+                "repository_url",
+                serde_json::Value::Number(serde_json::Number::from(12)),
+            ),
+            ("title", serde_json::Value::Null),
+            ("body", serde_json::Value::Bool(false)),
+        ] {
+            let mut issue = valid_body();
+            issue[field] = invalid;
+            assert!(
+                super::parse_issue_body(&issue.to_string()).is_err(),
+                "accepted invalid field: {field}"
+            );
+        }
+
+        let mut empty_login = valid_body();
+        empty_login["user"]["login"] = serde_json::Value::String(String::new());
+        assert!(super::parse_issue_body(&empty_login.to_string()).is_err());
+    }
+
+    fn ghr8_parse_cases() {
+        let issue_key = ForgeObjectKey("issue:o/r#12".into());
+        let raw_response = |status: u16, body: &str| {
+            format!("HTTP/1.1 {status} Fixture\r\nETag: \"etag-{status}\"\r\n\r\n{body}")
+        };
+        let issue_body = serde_json::json!({
+            "number": 12,
+            "created_at": "2026-10-26T00:00:00Z",
+            "user": {"login": "issue-author"},
+            "state": "open",
+            "repository_url": "https://api.github.com/repos/o/r",
+            "title": "Follow-up thala-int:int-7",
+            "body": "Details"
+        });
+        let issue_text = issue_body.to_string();
+        let parsed =
+            parse_gh_response(&issue_key, raw_response(200, &issue_text).as_bytes(), true).unwrap();
+        assert_eq!(parsed.response, ForgeResponseKind::Fresh);
+        assert_eq!(parsed.etag.as_deref(), Some("\"etag-200\""));
+        assert_eq!(
+            parsed.body, None,
+            "issue responses never carry a snapshot body"
+        );
+        let issue = parsed
+            .issue
+            .expect("valid issue response must carry its record");
+        assert_eq!(issue.http_status, 200);
+        assert_eq!(
+            issue.repository_url.as_deref(),
+            Some("https://api.github.com/repos/o/r")
+        );
+        assert_eq!(issue.number, Some(12));
+        assert_eq!(issue.is_pull_request, Some(false));
+        assert_eq!(issue.created_unix, Some(1_792_972_800));
+        assert_eq!(issue.author_login.as_deref(), Some("issue-author"));
+        assert_eq!(issue.state.as_deref(), Some("open"));
+        let title_and_body = "Follow-up thala-int:int-7\nDetails";
+        assert_eq!(
+            issue.markers,
+            thala_domain::intervention::follow_up_issue_markers(title_and_body)
+        );
+        assert_eq!(
+            issue.body_digest,
+            Some(thala_domain::digest::Digest::of(title_and_body))
+        );
+
+        for status in [404, 410] {
+            let parsed =
+                parse_gh_response(&issue_key, raw_response(status, "{}").as_bytes(), false)
+                    .unwrap();
+            assert_eq!(parsed.response, ForgeResponseKind::NotFound);
+            assert_eq!(
+                parsed.etag.as_deref(),
+                Some(format!("\"etag-{status}\"").as_str())
+            );
+            assert_eq!(parsed.body, None);
+            let issue = parsed
+                .issue
+                .expect("missing issue response must carry its status");
+            assert_eq!(issue.http_status, status);
+            assert_eq!(issue.repository_url, None);
+            assert_eq!(issue.number, None);
+            assert_eq!(issue.is_pull_request, None);
+            assert_eq!(issue.created_unix, None);
+            assert_eq!(issue.author_login, None);
+            assert_eq!(issue.state, None);
+            assert!(issue.markers.is_empty());
+            assert_eq!(issue.body_digest, None);
+        }
+
+        let mut missing_created_at = issue_body.clone();
+        missing_created_at
+            .as_object_mut()
+            .unwrap()
+            .remove("created_at");
+        let malformed = parse_gh_response(
+            &issue_key,
+            raw_response(200, &missing_created_at.to_string()).as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(malformed.response, ForgeResponseKind::Malformed);
+        assert_eq!(malformed.etag, None);
+        assert_eq!(malformed.body, None);
+        assert_eq!(malformed.issue, None);
+
+        for (status, success, expected) in [
+            (
+                403,
+                false,
+                ForgeResponseKind::Forbidden {
+                    retry_after_secs: None,
+                    reset_unix: None,
+                },
+            ),
+            (
+                429,
+                false,
+                ForgeResponseKind::TooManyRequests {
+                    retry_after_secs: None,
+                    reset_unix: None,
+                },
+            ),
+            (304, true, ForgeResponseKind::NotModified),
+            (200, false, ForgeResponseKind::Transport),
+            (500, false, ForgeResponseKind::Transport),
+        ] {
+            let parsed =
+                parse_gh_response(&issue_key, raw_response(status, "{}").as_bytes(), success)
+                    .unwrap();
+            assert_eq!(
+                parsed.response, expected,
+                "unexpected issue status {status}"
+            );
+            assert_eq!(parsed.body, None);
+            assert_eq!(parsed.issue, None);
+        }
+
+        for (status, expected) in [
+            (410, ForgeResponseKind::Transport),
+            (404, ForgeResponseKind::NotFound),
+        ] {
+            let parsed = parse_gh_response(
+                &ForgeObjectKey("pr:o/r#5".into()),
+                raw_response(status, "{}").as_bytes(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(parsed.response, expected, "unexpected PR status {status}");
+            assert_eq!(parsed.issue, None);
+        }
+    }
+
+    #[test]
+    fn thr5_forbidden_keeps_retry_signal_only_for_rate_limits() {
+        // §9.7 第 4 點（審查 #3）：權限型 403 也會帶 x-ratelimit-reset，不得因此成為限流。
+        let key = ForgeObjectKey("provider:github".into());
+        let raw =
+            |headers: &str, body: &str| format!("HTTP/1.1 403 Fixture\r\n{headers}\r\n{body}");
+        let permission = r#"{"message":"Resource not accessible by integration"}"#;
+        let secondary = r#"{"message":"You have exceeded a secondary rate limit."}"#;
+        let primary = r#"{"message":"API rate limit exceeded for user."}"#;
+        let forbidden = |retry_after_secs, reset_unix| ForgeResponseKind::Forbidden {
+            retry_after_secs,
+            reset_unix,
+        };
+        let cases = [
+            // 權限錯誤＋reset：reset 保留（同 M4），但不是限流，不記事件。
+            (
+                "X-RateLimit-Reset: 4000\r\n",
+                permission,
+                forbidden(None, Some(4000)),
+                false,
+            ),
+            // secondary limit 以 Retry-After 判定，reset 一併保留。
+            (
+                "Retry-After: 120\r\nX-RateLimit-Reset: 4000\r\n",
+                secondary,
+                forbidden(Some(120), Some(4000)),
+                true,
+            ),
+            // 無 Retry-After，但訊息含 secondary rate limit：視為限流。
+            (
+                "X-RateLimit-Reset: 4000\r\n",
+                secondary,
+                forbidden(None, Some(4000)),
+                true,
+            ),
+            // primary limit：x-ratelimit-remaining 為 0。
+            (
+                "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 4000\r\n",
+                primary,
+                forbidden(None, Some(4000)),
+                true,
+            ),
+            // remaining 仍有餘量：只是權限錯誤。
+            (
+                "X-RateLimit-Remaining: 17\r\nX-RateLimit-Reset: 4000\r\n",
+                permission,
+                forbidden(None, Some(4000)),
+                false,
+            ),
+        ];
+        for (headers, body, expected, limited) in cases {
+            let parsed = parse_gh_response(&key, raw(headers, body).as_bytes(), false).unwrap();
+            assert_eq!(parsed.response, expected, "{headers}{body}");
+            assert_eq!(parsed.rate_limited, limited, "{headers}{body}");
+        }
+    }
+
+    #[test]
+    fn m4_permission_403_backs_off_to_reset_without_a_throttle_event() {
+        // M4 回歸（審查 #3b）：權限型 403 帶 x-ratelimit-reset（now 之後 50 分鐘）、無 Retry-After，
+        // remaining 非 0 時不是限流：退避到 reset、不記事件；同樣 403 但 remaining 為 0 才算限流。
+        let key = ForgeObjectKey("provider:github".into());
+        let permission_403 = |headers: &str| {
+            let raw = format!(
+                "HTTP/1.1 403 Fixture\r\n{headers}\r\n{}",
+                r#"{"message":"Resource not accessible by integration"}"#
+            );
+            parse_gh_response(&key, raw.as_bytes(), false).unwrap()
+        };
+        let not_exhausted =
+            || permission_403("X-RateLimit-Remaining: 4999\r\nX-RateLimit-Reset: 4000\r\n");
+        let parsed = not_exhausted();
+        assert_eq!(
+            parsed.response,
+            ForgeResponseKind::Forbidden {
+                retry_after_secs: None,
+                reset_unix: Some(4_000),
+            }
+        );
+        assert!(
+            !parsed.rate_limited,
+            "permission 403 with quota left is not a throttle"
+        );
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        request(&connection, "provider:github");
+        let port = ScriptedForgePort::new([not_exhausted(), not_exhausted()]);
+        service_pending(&connection, &access(5), 1_000, &port).unwrap();
+        assert_eq!(port.seen_etags.lock().unwrap().len(), 1);
+        assert_eq!(
+            thala_store::facts::load_external_api_budget(&connection, 1_001, 5, 3_600)
+                .unwrap()
+                .backoff_until_unix,
+            Some(4_000),
+            "M4 backoff: wait until x-ratelimit-reset"
+        );
+        assert!(
+            thala_store::facts::load_provider_throttle_events(&connection)
+                .unwrap()
+                .is_empty(),
+            "permission 403 must not persist a throttle event"
+        );
+        service_pending(&connection, &access(5), 3_999, &port).unwrap();
+        assert_eq!(
+            port.seen_etags.lock().unwrap().len(),
+            1,
+            "gh must not be called again before reset"
+        );
+        service_pending(&connection, &access(5), 4_000, &port).unwrap();
+        assert_eq!(
+            port.seen_etags.lock().unwrap().len(),
+            2,
+            "gh is retried once x-ratelimit-reset has passed"
+        );
+
+        // 反例：同樣的權限訊息，但 x-ratelimit-remaining 為 0，判定為限流並記一筆事件。
+        let exhausted = permission_403("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 4000\r\n");
+        assert!(exhausted.rate_limited);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        request(&connection, "provider:github");
+        let port = ScriptedForgePort::new([exhausted]);
+        service_pending(&connection, &access(5), 1_000, &port).unwrap();
+        assert_eq!(
+            thala_store::facts::load_external_api_budget(&connection, 1_001, 5, 3_600)
+                .unwrap()
+                .backoff_until_unix,
+            Some(4_000)
+        );
+        let events = thala_store::facts::load_provider_throttle_events(&connection).unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "exhausted quota must persist one throttle event"
+        );
+        assert_eq!(events[0].observed_unix, 1_000);
+        assert_eq!(events[0].retry_after_secs, None);
+    }
+
+    #[test]
+    fn s8_issue_key_forge_path_unconditional_and_carried() {
+        ghr8_endpoint_cases();
+        ghr8_issue_body_cases();
+        ghr8_parse_cases();
+        // F-GHR8 (3)(4)：worker 無條件請求、不寫 snapshot／etag，以及 store／pending／計數。
+        ghr8_worker_unconditional_request_and_store();
+    }
+
+    /// 審查 #1：issue key 必須在 forge worker 路徑轉入 `service_issue_request`，無條件 GET，
+    /// 並把 `ForgeFetchRecord.issue` 交給 WP3 的 `record_forge_issue_response` 寫成
+    /// `follow_up_issue_checks` 一列；不寫 snapshots／forge_etags。
+    #[test]
+    fn s8_issue_key_worker_routes_response_to_follow_up_store() {
+        use std::collections::BTreeSet;
+        use thala_domain::digest::Digest;
+        use thala_domain::intervention::{
+            ForgeIssueRecord, InterventionActionKind, InterventionKind, InterventionRecord,
+            InterventionSourceKind,
+        };
+        use thala_domain::measurement::{CohortItemKey, TAXONOMY_REVISION};
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let intervention = thala_store::write::record_intervention(
+            &connection,
+            &InterventionRecord {
+                id: String::new(),
+                claim: None,
+                freeze: None,
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                kind: InterventionKind::BreakGlass,
+                source: InterventionSourceKind::MainAgentDeclared,
+                actions: BTreeSet::from([InterventionActionKind::DirectDb]),
+                detail: thala_domain::ids::NonEmptyString::new("detail").unwrap(),
+                decision: None,
+                op_id: None,
+                signoff: None,
+                detection_key: None,
+                occurred_unix: 100,
+                recorded_unix: 100,
+                recorded_seq: Seq(0),
+            },
+            None,
+        )
+        .unwrap();
+        let issue = CohortItemKey {
+            repo: "example/thala".into(),
+            issue: "42".into(),
+        };
+        thala_store::write::record_intervention_follow_up(
+            &connection,
+            &intervention.id,
+            &issue,
+            150,
+        )
+        .unwrap();
+        let key = ForgeObjectKey("issue:example/thala#42".into());
+        let marker = format!("thala-int:{}", intervention.id);
+        let detail = ForgeIssueRecord {
+            http_status: 200,
+            repository_url: Some("https://api.github.com/repos/example/thala".into()),
+            number: Some(42),
+            is_pull_request: Some(false),
+            created_unix: Some(120),
+            author_login: Some("owner".into()),
+            state: Some("open".into()),
+            markers: BTreeSet::from([marker.clone()]),
+            body_digest: Some(Digest([4; 32])),
+        };
+        let port = ScriptedForgePort::new([
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Fresh,
+                etag: Some("\"e1\"".into()),
+                body: None,
+                issue: Some(detail.clone()),
+                rate_limited: false,
+            },
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Transport,
+                etag: None,
+                body: None,
+                issue: None,
+                rate_limited: false,
+            },
+        ]);
+
+        service_pending(&connection, &access(10), 3_600, &port).unwrap();
+        let checks = thala_store::facts::load_follow_up_issue_checks(&connection).unwrap();
+        assert_eq!(
+            checks.len(),
+            1,
+            "the worker must hand the issue record to the store"
+        );
+        assert_eq!(
+            checks[0].fetch,
+            thala_domain::intervention::FollowUpFetchKind::Fetched
+        );
+        assert_eq!(checks[0].markers, detail.markers);
+        assert_eq!(
+            port.seen_etags.lock().unwrap().as_slice(),
+            &[None],
+            "issue reads are unconditional"
+        );
+        let pending = |connection: &rusqlite::Connection| -> u64 {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM forge_refresh_requests WHERE served_seq IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            pending(&connection),
+            0,
+            "a fetched response serves the request"
+        );
+        let count = |connection: &rusqlite::Connection, table: &str| -> u64 {
+            connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(&connection, "snapshots"), 0);
+        assert_eq!(count(&connection, "forge_etags"), 0);
+
+        // A transient failure keeps the new request pending and records why it was unavailable.
+        request(&connection, &key.0);
+        service_pending(&connection, &access(10), 3_601, &port).unwrap();
+        let checks = thala_store::facts::load_follow_up_issue_checks(&connection).unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(
+            checks[1].fetch,
+            thala_domain::intervention::FollowUpFetchKind::ForgeUnavailable
+        );
+        assert_eq!(pending(&connection), 1);
+        assert_eq!(port.seen_etags.lock().unwrap().as_slice(), &[None, None]);
+    }
+
+    const GHR8_NOW: u64 = 10_000;
+    const GHR8_REPO: &str = "example/thala";
+    const GHR8_ISSUE: &str = "42";
+
+    fn ghr8_worker_unconditional_request_and_store() {
+        ghr8_issue_worker_skips_condition_snapshot_and_etag();
+        ghr8_issue_terminal_responses_are_served_once();
+        ghr8_issue_retryable_responses_stay_pending();
+        ghr8_unexpected_304_serves_unavailable_without_reusing_verified();
+        ghr8_unregistered_issue_is_served_without_a_check_or_retry();
+        ghr8_invalid_issue_key_is_malformed_without_a_request();
+        ghr8_store_unparseable_issue_key_does_not_block_queue();
+        ghr8_replay_of_served_issue_only_updates_the_window();
+        #[cfg(unix)]
+        ghr8_fake_gh_records_unconditional_issue_argv();
+    }
+
+    fn ghr8_issue_key() -> ForgeObjectKey {
+        ForgeObjectKey(format!("issue:{GHR8_REPO}#{GHR8_ISSUE}"))
+    }
+
+    fn ghr8_register_follow_up(connection: &rusqlite::Connection) -> String {
+        use std::collections::BTreeSet;
+        use thala_domain::intervention::{
+            InterventionActionKind, InterventionKind, InterventionRecord, InterventionSourceKind,
+        };
+        use thala_domain::measurement::{CohortItemKey, TAXONOMY_REVISION};
+
+        let intervention = thala_store::write::record_intervention(
+            connection,
+            &InterventionRecord {
+                id: String::new(),
+                claim: None,
+                freeze: None,
+                taxonomy_revision: TAXONOMY_REVISION.into(),
+                kind: InterventionKind::BreakGlass,
+                source: InterventionSourceKind::MainAgentDeclared,
+                actions: BTreeSet::from([InterventionActionKind::DirectDb]),
+                detail: thala_domain::ids::NonEmptyString::new("detail").unwrap(),
+                decision: None,
+                op_id: None,
+                signoff: None,
+                detection_key: None,
+                occurred_unix: 100,
+                recorded_unix: 100,
+                recorded_seq: Seq(0),
+            },
+            None,
+        )
+        .unwrap();
+        thala_store::write::record_intervention_follow_up(
+            connection,
+            &intervention.id,
+            &CohortItemKey {
+                repo: GHR8_REPO.into(),
+                issue: GHR8_ISSUE.into(),
+            },
+            GHR8_NOW,
+        )
+        .unwrap();
+        intervention.id
+    }
+
+    fn ghr8_issue_record(
+        status: u16,
+        repository_url: Option<&str>,
+        number: Option<u64>,
+        marker: Option<&str>,
+    ) -> thala_domain::intervention::ForgeIssueRecord {
+        use std::collections::BTreeSet;
+        use thala_domain::digest::Digest;
+        use thala_domain::intervention::ForgeIssueRecord;
+
+        let populated = status == 200;
+        ForgeIssueRecord {
+            http_status: status,
+            repository_url: repository_url.map(str::to_owned),
+            number,
+            is_pull_request: populated.then_some(false),
+            created_unix: populated.then_some(120),
+            author_login: populated.then(|| "owner".to_owned()),
+            state: populated.then(|| "open".to_owned()),
+            markers: marker
+                .map(|marker| BTreeSet::from([marker.to_owned()]))
+                .unwrap_or_default(),
+            body_digest: populated.then(|| Digest::of("title\nbody")),
+        }
+    }
+
+    fn ghr8_service(connection: &rusqlite::Connection, port: &ScriptedForgePort) {
+        service_pending(connection, &access(32), GHR8_NOW, port).unwrap();
+    }
+
+    fn ghr8_window(connection: &rusqlite::Connection) -> (i64, i64, i64) {
+        match connection.query_row(
+            "SELECT requests, not_modified, rate_limited FROM forge_api_windows",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ) {
+            Ok(counts) => counts,
+            Err(rusqlite::Error::QueryReturnedNoRows) => (0, 0, 0),
+            Err(error) => panic!("forge window: {error}"),
+        }
+    }
+
+    fn ghr8_count(connection: &rusqlite::Connection, sql: &str) -> i64 {
+        connection.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn ghr8_outcomes(connection: &rusqlite::Connection, key: &str) -> Vec<Option<String>> {
+        let mut statement = connection
+            .prepare(
+                "SELECT outcome FROM forge_refresh_requests WHERE object_key = ?1 ORDER BY requested_seq",
+            )
+            .unwrap();
+        statement
+            .query_map([key], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    fn ghr8_pending(connection: &rusqlite::Connection) -> usize {
+        thala_store::facts::load_forge_refresh_requests(connection, true)
+            .unwrap()
+            .len()
+    }
+
+    fn ghr8_assert_issue_side_tables_unchanged(
+        connection: &rusqlite::Connection,
+        snapshots: i64,
+        label: &str,
+    ) {
+        assert_eq!(
+            ghr8_count(connection, "SELECT COUNT(*) FROM snapshots"),
+            snapshots,
+            "{label}: issue reads must not write snapshots"
+        );
+        assert_eq!(
+            ghr8_count(
+                connection,
+                "SELECT COUNT(*) FROM forge_etags WHERE object_key LIKE 'issue:%'",
+            ),
+            0,
+            "{label}: issue reads must not write forge_etags"
+        );
+    }
+
+    fn ghr8_assert_no_retry(
+        connection: &rusqlite::Connection,
+        port: &ScriptedForgePort,
+        fetches: usize,
+    ) {
+        let requests = ghr8_window(connection).0;
+        ghr8_service(connection, port);
+        assert_eq!(
+            port.seen_etags.lock().unwrap().len(),
+            fetches,
+            "a served issue request must not be fetched again"
+        );
+        assert_eq!(
+            ghr8_window(connection).0,
+            requests,
+            "a served issue request must not reserve another API call"
+        );
+        assert_eq!(ghr8_pending(connection), 0);
+    }
+
+    fn ghr8_seed_provider_snapshot(connection: &rusqlite::Connection) {
+        request(connection, "provider:github");
+        let pending = thala_store::facts::load_forge_refresh_requests(connection, true)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            thala_store::write::reserve_forge_api_request(connection, GHR8_NOW, 32, 3_600).unwrap(),
+            ForgeRefreshVerdict::Allowed,
+        );
+        let snapshot = thala_domain::snapshot::Snapshot::new(
+            thala_domain::snapshot::SnapshotKind::ProviderStatus,
+            pending.requested_seq,
+            SnapshotBody::ProviderStatus {
+                provider: "github".into(),
+                healthy: true,
+            },
+        )
+        .unwrap();
+        thala_store::write::record_forge_response(
+            connection,
+            &pending.key,
+            pending.requested_seq,
+            GHR8_NOW / 3_600 * 3_600,
+            GHR8_NOW,
+            32,
+            3_600,
+            &ForgeResponseKind::Fresh,
+            Some("\"provider-etag\""),
+            Some(&snapshot),
+            false,
+        )
+        .unwrap();
+    }
+
+    fn ghr8_ignored_snapshot_body() -> SnapshotBody {
+        SnapshotBody::ProviderStatus {
+            provider: "github".into(),
+            healthy: true,
+        }
+    }
+
+    /// (3) 連續兩次讀回都不帶條件，且不新增 snapshot／issue etag。
+    fn ghr8_issue_worker_skips_condition_snapshot_and_etag() {
+        use thala_domain::intervention::FollowUpFetchKind;
+        use thala_domain::measurement::CohortItemKey;
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        ghr8_seed_provider_snapshot(&connection);
+        let marker = thala_domain::intervention::follow_up_issue_marker(&ghr8_register_follow_up(
+            &connection,
+        ));
+        let snapshots = ghr8_count(&connection, "SELECT COUNT(*) FROM snapshots");
+        let requests_before = ghr8_window(&connection).0;
+        assert_eq!(snapshots, 1);
+        let detail = ghr8_issue_record(
+            200,
+            Some("https://api.github.com/repos/example/thala"),
+            Some(42),
+            Some(&marker),
+        );
+        let port = ScriptedForgePort::new([
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Fresh,
+                etag: Some("\"e1\"".into()),
+                body: Some(ghr8_ignored_snapshot_body()),
+                issue: Some(detail.clone()),
+                rate_limited: false,
+            },
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Fresh,
+                etag: Some("\"e2\"".into()),
+                body: Some(ghr8_ignored_snapshot_body()),
+                issue: Some(detail.clone()),
+                rate_limited: false,
+            },
+        ]);
+
+        ghr8_service(&connection, &port);
+        assert!(thala_store::write::request_follow_up_issue_refresh(
+            &connection,
+            &CohortItemKey {
+                repo: GHR8_REPO.into(),
+                issue: GHR8_ISSUE.into(),
+            },
+        )
+        .unwrap());
+        ghr8_service(&connection, &port);
+
+        assert_eq!(
+            port.seen_etags.lock().unwrap().as_slice(),
+            &[None, None],
+            "both issue reads must omit If-None-Match"
+        );
+        ghr8_assert_issue_side_tables_unchanged(&connection, snapshots, "two fresh reads");
+        let checks = thala_store::facts::load_follow_up_issue_checks(&connection).unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_ne!(checks[0].check_id, checks[1].check_id);
+        assert!(checks.iter().all(|check| {
+            check.fetch == FollowUpFetchKind::Fetched && check.markers == detail.markers
+        }));
+        assert_eq!(ghr8_pending(&connection), 0);
+        let (requests, not_modified, _) = ghr8_window(&connection);
+        assert_eq!(
+            requests,
+            requests_before + 2,
+            "each issue GET is charged only when reserve_forge_api_request runs"
+        );
+        assert_eq!(
+            not_modified, 0,
+            "issue reads must not increment not_modified"
+        );
+        ghr8_assert_no_retry(&connection, &port, 2);
+    }
+
+    /// (4) fetched／moved／not_found／Malformed，以及丟掉 issue 記錄的 200，都標 served 且不重試。
+    fn ghr8_issue_terminal_responses_are_served_once() {
+        use thala_domain::intervention::FollowUpFetchKind;
+
+        let marker = "thala-int:int-7";
+        let api = "https://api.github.com/repos/example/thala";
+        let cases = [
+            (
+                "fetched",
+                ForgeResponseKind::Fresh,
+                Some(ghr8_issue_record(200, Some(api), Some(42), Some(marker))),
+                FollowUpFetchKind::Fetched,
+                "fresh",
+            ),
+            (
+                "moved",
+                ForgeResponseKind::Fresh,
+                Some(ghr8_issue_record(
+                    200,
+                    Some("https://api.github.com/repos/other/name"),
+                    Some(42),
+                    Some(marker),
+                )),
+                FollowUpFetchKind::Moved,
+                "fresh",
+            ),
+            (
+                "not_found",
+                ForgeResponseKind::NotFound,
+                Some(ghr8_issue_record(404, None, None, None)),
+                FollowUpFetchKind::NotFound,
+                "not_found",
+            ),
+            (
+                "malformed",
+                ForgeResponseKind::Malformed,
+                None,
+                FollowUpFetchKind::ForgeUnavailable,
+                "malformed",
+            ),
+            (
+                "dropped issue",
+                ForgeResponseKind::Fresh,
+                None,
+                FollowUpFetchKind::ForgeUnavailable,
+                "malformed",
+            ),
+        ];
+        for (label, response, issue, fetch, outcome) in cases {
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            ghr8_register_follow_up(&connection);
+            let port = ScriptedForgePort::new([ForgeFetchRecord {
+                response,
+                etag: Some("\"unused\"".into()),
+                body: Some(ghr8_ignored_snapshot_body()),
+                issue: issue.clone(),
+                rate_limited: false,
+            }]);
+            ghr8_service(&connection, &port);
+
+            assert_eq!(
+                port.seen_etags.lock().unwrap().as_slice(),
+                &[None],
+                "{label} sent a conditional request"
+            );
+            assert_eq!(ghr8_pending(&connection), 0, "{label} stayed pending");
+            ghr8_assert_issue_side_tables_unchanged(&connection, 0, label);
+            let checks = thala_store::facts::load_follow_up_issue_checks(&connection).unwrap();
+            assert_eq!(checks.len(), 1, "{label} check count");
+            assert_eq!(checks[0].fetch, fetch, "{label} fetch");
+            let (requests, not_modified, _) = ghr8_window(&connection);
+            assert_eq!(requests, 1, "{label} request charge");
+            assert_eq!(not_modified, 0, "{label} not_modified");
+            assert_eq!(
+                ghr8_outcomes(&connection, &ghr8_issue_key().0),
+                vec![Some(outcome.to_owned())],
+                "{label} outcome"
+            );
+            if matches!(fetch, FollowUpFetchKind::Fetched | FollowUpFetchKind::Moved) {
+                assert_eq!(checks[0].markers, issue.unwrap().markers, "{label} markers");
+                assert!(
+                    checks[0].etag.is_some(),
+                    "{label} must keep the response etag"
+                );
+            } else {
+                assert!(checks[0].markers.is_empty(), "{label} markers");
+                assert!(
+                    checks[0].etag.is_none(),
+                    "{label} must not keep an etag without a usable issue"
+                );
+                let status = if fetch == FollowUpFetchKind::NotFound {
+                    Some(404)
+                } else {
+                    None
+                };
+                assert_eq!(checks[0].http_status, status, "{label} http status");
+            }
+            ghr8_assert_no_retry(&connection, &port, 1);
+        }
+    }
+
+    /// (4) Transport／403／429 寫一列 forge_unavailable，請求維持 pending。
+    fn ghr8_issue_retryable_responses_stay_pending() {
+        use thala_domain::intervention::FollowUpFetchKind;
+
+        let cases = [
+            ForgeResponseKind::Transport,
+            ForgeResponseKind::Forbidden {
+                retry_after_secs: None,
+                reset_unix: None,
+            },
+            ForgeResponseKind::TooManyRequests {
+                retry_after_secs: None,
+                reset_unix: None,
+            },
+        ];
+        for response in cases {
+            let label = format!("{response:?}");
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            ghr8_register_follow_up(&connection);
+            let port = ScriptedForgePort::new([ForgeFetchRecord {
+                response: response.clone(),
+                etag: Some("\"unused\"".into()),
+                body: Some(ghr8_ignored_snapshot_body()),
+                issue: Some(ghr8_issue_record(
+                    200,
+                    Some("https://api.github.com/repos/example/thala"),
+                    Some(42),
+                    Some("thala-int:int-7"),
+                )),
+                rate_limited: false,
+            }]);
+            ghr8_service(&connection, &port);
+
+            assert_eq!(
+                port.seen_etags.lock().unwrap().as_slice(),
+                &[None],
+                "{label} sent a conditional request"
+            );
+            assert_eq!(ghr8_pending(&connection), 1, "{label} was served");
+            ghr8_assert_issue_side_tables_unchanged(&connection, 0, &label);
+            let checks = thala_store::facts::load_follow_up_issue_checks(&connection).unwrap();
+            assert_eq!(checks.len(), 1, "{label}");
+            assert_eq!(
+                checks[0].fetch,
+                FollowUpFetchKind::ForgeUnavailable,
+                "{label}"
+            );
+            assert!(checks[0].markers.is_empty(), "{label} reused issue markers");
+            assert_eq!(checks[0].http_status, None, "{label}");
+            let (requests, not_modified, rate_limited) = ghr8_window(&connection);
+            assert_eq!(requests, 1, "{label} request charge");
+            assert_eq!(not_modified, 0, "{label} not_modified");
+            let limited = matches!(
+                response,
+                ForgeResponseKind::Forbidden { .. } | ForgeResponseKind::TooManyRequests { .. }
+            );
+            assert_eq!(
+                rate_limited,
+                if limited { 1 } else { 0 },
+                "{label} rate_limited"
+            );
+            assert_eq!(
+                ghr8_outcomes(&connection, &ghr8_issue_key().0),
+                vec![None],
+                "{label} must stay unserved"
+            );
+        }
+    }
+
+    /// (4) 非預期 304 改判後寫 forge_unavailable 並 served；不得沿用舊的 Fetched／Verified 欄位，也不得送條件請求。
+    fn ghr8_unexpected_304_serves_unavailable_without_reusing_verified() {
+        use thala_domain::intervention::FollowUpFetchKind;
+        use thala_domain::measurement::CohortItemKey;
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let marker = thala_domain::intervention::follow_up_issue_marker(&ghr8_register_follow_up(
+            &connection,
+        ));
+        let key = ghr8_issue_key();
+        thala_store::write::record_forge_etag(
+            &connection,
+            &ForgeEtagRecord {
+                key: key.clone(),
+                etag: Some("\"stale-issue\"".into()),
+                last_response: ForgeResponseKind::Fresh,
+                fetched_unix: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let cached = thala_store::facts::load_forge_etag(&connection, &key)
+            .unwrap()
+            .unwrap();
+        let detail = ghr8_issue_record(
+            200,
+            Some("https://api.github.com/repos/example/thala"),
+            Some(42),
+            Some(&marker),
+        );
+        let port = ScriptedForgePort::new([
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Fresh,
+                etag: Some("\"e1\"".into()),
+                body: Some(ghr8_ignored_snapshot_body()),
+                issue: Some(detail.clone()),
+                rate_limited: false,
+            },
+            ForgeFetchRecord {
+                response: ForgeResponseKind::NotModified,
+                etag: Some("\"e1\"".into()),
+                body: Some(ghr8_ignored_snapshot_body()),
+                issue: Some(detail.clone()),
+                rate_limited: false,
+            },
+        ]);
+
+        ghr8_service(&connection, &port);
+        assert!(thala_store::write::request_follow_up_issue_refresh(
+            &connection,
+            &CohortItemKey {
+                repo: GHR8_REPO.into(),
+                issue: GHR8_ISSUE.into(),
+            },
+        )
+        .unwrap());
+        let requests_before = ghr8_window(&connection).0;
+        ghr8_service(&connection, &port);
+
+        assert_eq!(
+            port.seen_etags.lock().unwrap().as_slice(),
+            &[None, None],
+            "a stored issue etag must not become If-None-Match"
+        );
+        assert_eq!(
+            thala_store::facts::load_forge_etag(&connection, &key)
+                .unwrap()
+                .as_ref(),
+            Some(&cached),
+            "issue reads must not replace a forged etag row"
+        );
+        let checks = thala_store::facts::load_follow_up_issue_checks(&connection).unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].fetch, FollowUpFetchKind::Fetched);
+        assert_eq!(checks[0].markers, detail.markers);
+        assert_eq!(checks[1].fetch, FollowUpFetchKind::ForgeUnavailable);
+        assert!(
+            checks[1].markers.is_empty(),
+            "304 reused the previous markers"
+        );
+        assert_eq!(checks[1].http_status, None);
+        assert_eq!(checks[1].etag, None);
+        assert_eq!(
+            ghr8_count(&connection, "SELECT COUNT(*) FROM snapshots"),
+            0,
+            "an issue 304 must not write a snapshot"
+        );
+        assert_eq!(
+            ghr8_pending(&connection),
+            0,
+            "unexpected 304 must be served"
+        );
+        let (requests, not_modified, _) = ghr8_window(&connection);
+        assert_eq!(requests, requests_before + 1);
+        assert_eq!(
+            not_modified, 0,
+            "an issue 304 must not increment not_modified"
+        );
+        assert_eq!(
+            ghr8_outcomes(&connection, &key.0),
+            vec![Some("fresh".into()), Some("malformed".into())]
+        );
+        ghr8_assert_no_retry(&connection, &port, 2);
+    }
+
+    /// (4) 未登記 issue：不寫 check、標 served、不再取。
+    fn ghr8_unregistered_issue_is_served_without_a_check_or_retry() {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let key = "issue:example/thala#99";
+        request(&connection, key);
+        let port = ScriptedForgePort::new([ForgeFetchRecord {
+            response: ForgeResponseKind::Fresh,
+            etag: Some("\"e\"".into()),
+            body: Some(ghr8_ignored_snapshot_body()),
+            issue: Some(ghr8_issue_record(
+                200,
+                Some("https://api.github.com/repos/example/thala"),
+                Some(99),
+                Some("thala-int:int-7"),
+            )),
+            rate_limited: false,
+        }]);
+        ghr8_service(&connection, &port);
+
+        assert!(
+            thala_store::facts::load_follow_up_issue_checks(&connection)
+                .unwrap()
+                .is_empty(),
+            "an unregistered issue must not gain a check row"
+        );
+        assert_eq!(ghr8_pending(&connection), 0);
+        assert_eq!(port.seen_etags.lock().unwrap().as_slice(), &[None]);
+        let (requests, not_modified, _) = ghr8_window(&connection);
+        assert_eq!(requests, 1);
+        assert_eq!(not_modified, 0);
+        ghr8_assert_issue_side_tables_unchanged(&connection, 0, "unregistered");
+        assert_eq!(ghr8_outcomes(&connection, key), vec![Some("fresh".into())]);
+        ghr8_assert_no_retry(&connection, &port, 1);
+    }
+
+    /// 審查 #8：endpoint_for 拒絕的 issue key 不送請求、標 Malformed 已服務、不重試。
+    fn ghr8_invalid_issue_key_is_malformed_without_a_request() {
+        for key in ["issue:o#1", "issue:a/b/c#1"] {
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            request(&connection, key);
+            let port = ScriptedForgePort::new([]);
+            ghr8_service(&connection, &port);
+
+            assert!(
+                port.seen_etags.lock().unwrap().is_empty(),
+                "{key} must not reach the forge port"
+            );
+            assert_eq!(ghr8_pending(&connection), 0, "{key} stayed pending");
+            assert_eq!(
+                ghr8_outcomes(&connection, key),
+                vec![Some("malformed".into())],
+                "{key} outcome"
+            );
+            let budget =
+                thala_store::facts::load_external_api_budget(&connection, GHR8_NOW, 32, 3_600)
+                    .unwrap();
+            assert_eq!(budget.used_requests, 1, "{key} pre-reserved one call");
+            assert_eq!(budget.consecutive_failures, 1, "{key} failure count");
+            assert_eq!(
+                budget.backoff_until_unix,
+                Some(GHR8_NOW + 60),
+                "{key} global backoff"
+            );
+            ghr8_assert_no_retry(&connection, &port, 0);
+        }
+    }
+
+    fn ghr8_store_unparseable_issue_key_does_not_block_queue() {
+        for key in [
+            "issue:o/r#x",
+            "issue:o/r#",
+            "issue:o/r",
+            "issue:o/r#99999999999999999999",
+        ] {
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            request(&connection, key);
+            request(&connection, "pr:o/r#7");
+            let port = ScriptedForgePort::new([ForgeFetchRecord {
+                response: ForgeResponseKind::Malformed,
+                etag: None,
+                body: None,
+                issue: None,
+                rate_limited: false,
+            }]);
+            service_pending(&connection, &access(32), GHR8_NOW, &port)
+                .unwrap_or_else(|error| panic!("{key}: service_pending failed: {error}"));
+            assert!(
+                port.seen_etags.lock().unwrap().is_empty(),
+                "{key} reached the forge port"
+            );
+            assert_eq!(
+                ghr8_outcomes(&connection, key),
+                vec![Some("malformed".into())],
+                "{key} outcome"
+            );
+            // Malformed 依 forge_budget_after 觸發全域 60 秒退避，同輪後面的請求被延後（非卡死）；
+            // 退避過後的下一輪必須服務排在後面的 pr: 請求。
+            assert_eq!(ghr8_pending(&connection), 1, "{key}: only pr stays pending");
+            service_pending(&connection, &access(32), GHR8_NOW + 61, &port)
+                .unwrap_or_else(|error| panic!("{key}: second round failed: {error}"));
+            assert_eq!(
+                ghr8_pending(&connection),
+                0,
+                "{key}: pr not served after backoff"
+            );
+            assert_eq!(port.seen_etags.lock().unwrap().len(), 1, "{key}: pr fetch");
+        }
+    }
+
+    /// (4) 請求已被服務時再交一次回應：不寫第二列 check、不再預扣，只更新視窗。
+    fn ghr8_replay_of_served_issue_only_updates_the_window() {
+        use thala_domain::intervention::FollowUpFetchKind;
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let marker = thala_domain::intervention::follow_up_issue_marker(&ghr8_register_follow_up(
+            &connection,
+        ));
+        let detail = ghr8_issue_record(
+            200,
+            Some("https://api.github.com/repos/example/thala"),
+            Some(42),
+            Some(&marker),
+        );
+        let port = ScriptedForgePort::new([
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Fresh,
+                etag: Some("\"e1\"".into()),
+                body: None,
+                issue: Some(detail.clone()),
+                rate_limited: false,
+            },
+            ForgeFetchRecord {
+                response: ForgeResponseKind::Forbidden {
+                    retry_after_secs: None,
+                    reset_unix: None,
+                },
+                etag: Some("\"again\"".into()),
+                body: Some(ghr8_ignored_snapshot_body()),
+                issue: Some(detail),
+                rate_limited: false,
+            },
+        ]);
+        ghr8_service(&connection, &port);
+        let checks = thala_store::facts::load_follow_up_issue_checks(&connection).unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].fetch, FollowUpFetchKind::Fetched);
+        assert_eq!(ghr8_window(&connection), (1, 0, 0));
+        let intent = thala_store::facts::load_forge_refresh_requests(&connection, false)
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        super::service_issue_request(
+            &connection,
+            &intent.key,
+            intent.requested_seq,
+            &access(32),
+            GHR8_NOW / 3_600 * 3_600,
+            &port,
+            &mut || GHR8_NOW,
+        )
+        .unwrap();
+
+        let checks = thala_store::facts::load_follow_up_issue_checks(&connection).unwrap();
+        assert_eq!(checks.len(), 1, "replay must not append another check");
+        assert_eq!(checks[0].fetch, FollowUpFetchKind::Fetched);
+        assert_eq!(checks[0].markers.len(), 1);
+        assert_eq!(ghr8_pending(&connection), 0);
+        assert_eq!(
+            ghr8_window(&connection),
+            (1, 0, 1),
+            "replay records the window and does not charge another request"
+        );
+        assert_eq!(port.seen_etags.lock().unwrap().as_slice(), &[None, None]);
+        ghr8_assert_issue_side_tables_unchanged(&connection, 0, "replay");
+    }
+
+    #[cfg(unix)]
+    fn ghr8_fake_gh_records_unconditional_issue_argv() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use thala_domain::intervention::FollowUpFetchKind;
+        use thala_domain::measurement::CohortItemKey;
+
+        let directory = tempfile::tempdir().unwrap();
+        let token_directory = directory.path().join("forge");
+        std::fs::create_dir(&token_directory).unwrap();
+        std::fs::write(token_directory.join("token"), "fixture-token").unwrap();
+        let log = directory.path().join("argv.log");
+        let body = r#"{"number":42,"created_at":"2026-10-26T00:00:00Z","user":{"login":"owner"},"state":"open","repository_url":"https://api.github.com/repos/example/thala","title":"Follow-up","body":"thala-int:int-7"}"#;
+        let script = directory.path().join("gh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nprintf 'HTTP/1.1 200 OK\\r\\nETag: \"issue-etag\"\\r\\n\\r\\n{body}\\n'\n",
+                log = log.display(),
+                body = body,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        ghr8_seed_provider_snapshot(&connection);
+        ghr8_register_follow_up(&connection);
+        let snapshots = ghr8_count(&connection, "SELECT COUNT(*) FROM snapshots");
+        let mut config = configured_daemon(directory.path());
+        let owner = std::fs::metadata(directory.path()).unwrap();
+        config.forge_uid = Some((owner.uid(), owner.gid()));
+        config.inherited_env.insert(
+            "PATH".into(),
+            directory.path().to_string_lossy().into_owned(),
+        );
+        config.forge.as_mut().unwrap().hourly_request_limit = 32;
+
+        super::service_configured_pending(&connection, &config, GHR8_NOW).unwrap();
+        assert!(thala_store::write::request_follow_up_issue_refresh(
+            &connection,
+            &CohortItemKey {
+                repo: GHR8_REPO.into(),
+                issue: GHR8_ISSUE.into(),
+            },
+        )
+        .unwrap());
+        super::service_configured_pending(&connection, &config, GHR8_NOW).unwrap();
+
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<_> = recorded.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines.len(), 2, "fake gh argv log: {recorded}");
+        for line in &lines {
+            assert!(
+                line.contains("repos/example/thala/issues/42"),
+                "issue endpoint missing: {line}"
+            );
+            assert!(
+                !line.contains("If-None-Match"),
+                "issue read sent a conditional header: {line}"
+            );
+        }
+        let conditional = super::GhCli::for_test(
+            std::path::PathBuf::from("gh"),
+            "fixture-token".into(),
+            BTreeMap::new(),
+        )
+        .command_for(&ghr8_issue_key(), Some("\"stale-issue\""))
+        .unwrap();
+        assert!(
+            conditional
+                .get_args()
+                .any(|arg| arg.to_string_lossy().contains("If-None-Match")),
+            "the argv check must be able to see a conditional header when an etag is supplied"
+        );
+        ghr8_assert_issue_side_tables_unchanged(&connection, snapshots, "fake gh");
+        let checks = thala_store::facts::load_follow_up_issue_checks(&connection).unwrap();
+        assert_eq!(checks.len(), 2);
+        assert!(checks
+            .iter()
+            .all(|check| check.fetch == FollowUpFetchKind::Fetched));
+        assert_eq!(ghr8_window(&connection).1, 0);
+        assert_eq!(ghr8_pending(&connection), 0);
     }
 }

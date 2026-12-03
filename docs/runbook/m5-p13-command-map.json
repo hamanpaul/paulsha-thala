@@ -1,0 +1,6 @@
+[
+  {"command":"rollback-image","flag_names":[],"kinds":["manual_git_fix"]},
+  {"command":"exec refresh","flag_names":[],"kinds":["manual_retry"]},
+  {"command":"m5 finalize","flag_names":[],"kinds":[]},
+  {"command":"m5 rc-subset","flag_names":[],"kinds":[]}
+]

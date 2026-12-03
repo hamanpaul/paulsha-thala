@@ -1069,7 +1069,7 @@ impl TestRuntime {
         }
         let fake_harness_binary = PathBuf::from(env!("CARGO_BIN_EXE_thala-fake-harness"));
         let fake_harness_suffix = if cfg!(windows) { ".exe" } else { "" };
-        for harness in ["codex", "claude", "agy", "pi"] {
+        for harness in ["codex", "claude", "agy", "pi", "copilot"] {
             let destination = fake_harness_dir.join(format!("{harness}{fake_harness_suffix}"));
             fs::copy(&fake_harness_binary, &destination).map_err(|error| {
                 Self::test_runtime_io_error(
@@ -1346,6 +1346,7 @@ fn resolve_fake_harness_executables(
             thala_domain::agent::HarnessKind::Codex => "codex",
             thala_domain::agent::HarnessKind::Claude => "claude",
             thala_domain::agent::HarnessKind::Agy => "agy",
+            thala_domain::agent::HarnessKind::Copilot => "copilot",
         };
         environment.insert(
             table.executable_env.clone(),
@@ -1452,6 +1453,22 @@ pub(super) fn daemon_config(
         object_import_timeout_secs: 120,
         uid_pools: BTreeMap::new(),
         api_profiles: Vec::new(),
+        egress_allowlist: BTreeMap::new(),
+        egress_sampling: false,
+        concurrency_limits: None,
+        quality_prompt_revision: "test".to_owned(),
+        capability_tiers: None,
+        reviewer_tier_rule: Default::default(),
+        shadow_recording: false,
+        judgment_providers: Vec::new(),
+        shadow_routes: BTreeMap::new(),
+        shadow_poll_secs: 30,
+        shadow_result_deadline_secs: 21_600,
+        judgment_proxy_port: 39_443,
+        shadow_queue_capacity: 1024,
+        price_table_path: None,
+        owner_git_identities: Vec::new(),
+        child_allowance_cap: None,
     })
 }
 

@@ -7,7 +7,7 @@ use crate::decision::Decision;
 use crate::evidence::Evidence;
 use crate::gate::{Gate, GateIdentity};
 use crate::git_operation::GitOperation;
-use crate::ids::{CandidateId, ChildName, ClaimId, CommitId, EvidenceId, Seq};
+use crate::ids::{CandidateId, ChildName, ClaimId, CommitId, EvidenceId, JobId, Seq};
 use crate::job::{Job, JobResult};
 use crate::judgment::Judgment;
 use crate::merge_queue::MergeQueueView;
@@ -33,6 +33,10 @@ pub struct ClaimFacts {
     pub authorization_latest_version: u32,
     #[serde(default)]
     pub latest_authorization: Option<Authorization>,
+    /// 最新授權版本寫入時的 store sequence；只有最新版本高於 claim 綁定版本（owner 修訂過）才有值。
+    /// 用來界定「最新生效授權之後」的嘗試（例如衝突修補 builder 的無變更計數）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_latest_seq: Option<Seq>,
     pub plan: Option<Plan>,
     pub workflow: Workflow,
     pub gates: Vec<Gate>,
@@ -76,6 +80,39 @@ pub struct ClaimFacts {
     pub launch_pending_jobs: BTreeSet<crate::job::JobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted_skill_list: Option<crate::skill::SkillListSnapshot>,
+    /// M5 additive（§4.3a）：store 由 child_claim_spawns 讀出。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_spawns: Vec<crate::child_claim::ChildClaimSpawnRecord>,
+    /// M5 additive（§4.3a，m5-owner-64）：本 claim 是 Core 建立的子 claim 時，其 child_claim_spawns 列；
+    /// 根 claim 與沒有 spawn 列的 M1～M4 舊子 claim 為 None。子 claim 端的新推導一律以此為閘門。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_record: Option<crate::child_claim::ChildClaimSpawnRecord>,
+    /// M5 additive（§4.3a，m5-owner-64）：父端每個未結案、有 spawn 列、且 child_output_ready 為 Some 的
+    /// 子 claim → 該就緒 candidate；store 每 tick 重新推導，不持久化。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_outputs: BTreeMap<ClaimId, CandidateId>,
+    /// M5 additive（WP16 CC1b）：子 claim 的父 plan 是否宣告其 ChildOutput；非 spawned claim 為 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_declares_child_output: Option<bool>,
+    /// ISO-3 additive：store 由 isolation_incidents 讀出本 claim 尚無 resolution 的事故（依 detected_seq）。
+    /// 非空時 Core 推導整張開放 claim 受阻；已裁決的歷史事故不在此列。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_isolation_incidents: Vec<IsolationIncidentRecord>,
+    /// M5 實作期修訂（WP8 review6 #4）：本 claim 中由 owner 以 retry 裁決的隔離事故 attempt。
+    /// store 從 isolation_incident_resolutions 載入；withdraw 與未裁決事故不列入。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub isolation_retried_attempts: BTreeSet<crate::job::JobRef>,
+}
+
+/// ISO-3：未裁決隔離事故的推導所需欄位（phase、reason、時間留在 store）。
+/// `kind` 為 isolation_incidents.kind 的字串（leak、residue、missing、diverged…）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsolationIncidentRecord {
+    pub incident_id: String,
+    pub job: JobId,
+    pub attempt: u32,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +189,7 @@ pub(crate) mod tests {
                 memory_bundle: None,
 
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId("reservation".into()),
             generation: 1,
@@ -239,9 +277,12 @@ pub(crate) mod tests {
                 require_plan_review_on_risk: false,
                 blocked_ask_after_secs: None,
                 same_uid_opt_in: false,
+                measurement_freeze: None,
+                child_claim_allowance: None,
             },
             authorization_latest_version: 1,
             latest_authorization: None,
+            authorization_latest_seq: None,
             plan: None,
             workflow,
             gates: Vec::new(),
@@ -271,6 +312,11 @@ pub(crate) mod tests {
                 running_jobs_per_subscription: BTreeMap::new(),
                 workspace_capacity: 0,
                 subscription_reservations: Vec::new(),
+                concurrency_limits: None,
+                running_jobs_per_provider: Default::default(),
+                provider_of_model: Default::default(),
+                capability_tiers: None,
+                reviewer_tier_rule: Default::default(),
             },
             blocked_deadline_passed: false,
             current_runtime_instance_id: "runtime".into(),
@@ -285,6 +331,12 @@ pub(crate) mod tests {
             exited_process_trees: BTreeSet::new(),
             launch_pending_jobs: BTreeSet::new(),
             adopted_skill_list: None,
+            child_spawns: Vec::new(),
+            spawn_record: None,
+            child_outputs: BTreeMap::new(),
+            parent_declares_child_output: None,
+            unresolved_isolation_incidents: Vec::new(),
+            isolation_retried_attempts: BTreeSet::new(),
         }
     }
 

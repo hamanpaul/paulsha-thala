@@ -415,6 +415,8 @@ fn x8_directly_corrupted_pr_snapshot_is_isolated() {
         response: thala_domain::forge::ForgeResponseKind::Malformed,
         etag: None,
         body: None,
+        issue: None,
+        rate_limited: false,
     }]);
 
     service_pending(&connection, &access(), 100, &port).expect("isolate malformed forge response");
@@ -1589,6 +1591,7 @@ fn x8_c6_gate_and_claude_review_complete_during_forge_backoff_without_monitor() 
                         thala_domain::agent::HarnessKind::Claude => "claude",
                         thala_domain::agent::HarnessKind::Agy => "agy",
                         thala_domain::agent::HarnessKind::Pi => "pi",
+                        thala_domain::agent::HarnessKind::Copilot => "copilot",
                     }
                     .into(),
                     model: model.clone(),

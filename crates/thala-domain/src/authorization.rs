@@ -39,6 +39,12 @@ pub struct Authorization {
     pub blocked_ask_after_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub same_uid_opt_in: bool,
+    /// M5 additive（m5-owner-17）：= active MeasurementFreezeRecord.freeze_digest；無此 digest 的授權不得用於 cohort。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_freeze: Option<Digest>,
+    /// M5 additive（m5-owner-13；§4.3a）：子 claim 自動建立許可。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_claim_allowance: Option<crate::child_claim::ChildClaimAllowanceRecord>,
 }
 
 impl Authorization {
@@ -93,6 +99,8 @@ mod tests {
             require_plan_review_on_risk: false,
             blocked_ask_after_secs: None,
             same_uid_opt_in: false,
+            measurement_freeze: None,
+            child_claim_allowance: None,
         }
     }
 

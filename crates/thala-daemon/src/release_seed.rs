@@ -515,7 +515,7 @@ mod tests {
             fs::write(
                 &binary,
                 format!(
-                    "#!/bin/sh\nprintf '%s\\n' '{{\"build_flavor\":\"release\",\"source_tree\":\"{tree}\"}}'\n"
+                    "#!/bin/sh\nif [ \"$1\" = --release-manifest ]; then printf '%s\\n' '{{\"schema_version\":6,\"daemon_protocol\":1,\"monitor_wire\":2,\"envelope_format\":1,\"terminal_contract\":1,\"stage_contract\":1}}'; exit 0; fi\nprintf '%s\\n' '{{\"build_flavor\":\"release\",\"source_tree\":\"{tree}\"}}'\n"
                 ),
             )
             .unwrap();

@@ -51,10 +51,10 @@ pub(crate) fn run(
             let connection = thala_store::connection::open_checked(
                 Path::new(&config.paths.state_db),
                 &SchemaRangeRecord {
-                    readable_min: 5,
-                    readable_max: 5,
-                    writable_min: 5,
-                    writable_max: 5,
+                    readable_min: 6,
+                    readable_max: 6,
+                    writable_min: 6,
+                    writable_max: 6,
                     migrates_to: None,
                 },
                 false,

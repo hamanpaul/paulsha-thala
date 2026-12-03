@@ -130,6 +130,12 @@ pub fn run_wrapper(
                     &mut stderr_log,
                 )?;
             build_runner = Some((artifacts, build_succeeded, artifacts_verified));
+            let scope_path = runtime_dir.join("gate-scope.json");
+            if scope_path.exists() {
+                let scope: serde_json::Value = crate::envelope_io::read_json(scope_path)?;
+                collected.payload = Some(serde_json::json!({"gate_scope": scope}));
+            }
+
             (exit, timed_out, count)
         }
         LaunchKind::Gate {
@@ -160,6 +166,7 @@ pub fn run_wrapper(
                 "claude" => HarnessKind::Claude,
                 "agy" => HarnessKind::Agy,
                 "pi" => HarnessKind::Pi,
+                "copilot" => HarnessKind::Copilot,
                 _ => return Err(invalid_input("launch agent model has unknown harness")),
             };
             let table = config
@@ -174,6 +181,7 @@ pub fn run_wrapper(
                         HarnessKind::Claude => "claude",
                         HarnessKind::Agy => "agy",
                         HarnessKind::Pi => "pi",
+                        HarnessKind::Copilot => "copilot",
                     }
             });
             let Some(adapter) = crate::agents::adapter_for(harness, fake_harness, table) else {
@@ -560,6 +568,7 @@ fn harness_launch_violation(launch: &LaunchRecord, config: &DaemonConfig) -> Opt
         "claude" => HarnessKind::Claude,
         "agy" => HarnessKind::Agy,
         "pi" => HarnessKind::Pi,
+        "copilot" => HarnessKind::Copilot,
         other => return Some(format!("unknown harness \"{other}\"")),
     };
     let Some(configured) = config.harness_executables.get(&harness) else {
@@ -907,7 +916,14 @@ fn configure_child(
 ) -> io::Result<()> {
     let cwd = launch.worktree_path.as_deref().unwrap_or(&launch.job_home);
     command.current_dir(cwd);
-    configure_job_environment(command, launch, config, &[])?;
+    // P12（R96）：Container 部署的 agent job 與沒有 runner 的 shell gate 套用 CargoTest gate
+    // 同一組 cargo 環境（R39(1)），降低 job 執行中 target 的峰值；非 Container 為空、行為不變。
+    configure_job_environment(
+        command,
+        launch,
+        config,
+        &crate::gate_runner::container_cargo_pairs(config.deployment),
+    )?;
     let _ = runtime_dir;
     Ok(())
 }
@@ -918,6 +934,7 @@ pub(crate) fn configure_job_environment(
     config: &DaemonConfig,
     extra_environment: &[(String, String)],
 ) -> io::Result<()> {
+    configure_cargo_vendor(launch, config.deployment, Path::new(CONTAINER_CARGO_VENDOR))?;
     let environment = job_environment_values(launch, config, extra_environment)?;
     command.env_clear().envs(environment);
     if let Some((uid, gid)) = launch.uid_gid {
@@ -934,6 +951,81 @@ pub(crate) fn configure_job_environment(
         }
         #[cfg(not(unix))]
         let _ = (uid, gid, config);
+    }
+    Ok(())
+}
+
+// R34 image contract; host deployments never consult this path.
+const CONTAINER_CARGO_VENDOR: &str = "/opt/thala/cargo-vendor";
+
+fn configure_cargo_vendor(
+    launch: &LaunchRecord,
+    deployment: crate::config::DeploymentKind,
+    vendor: &Path,
+) -> io::Result<()> {
+    if deployment != crate::config::DeploymentKind::Container {
+        return Ok(());
+    }
+    if !vendor.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("container Cargo vendor 目錄不存在或不可讀：{}；拒絕啟動 job，請依 RC Cargo.lock 重建 image；不會退回連網", vendor.display()),
+        ));
+    }
+    let directory = Path::new(&launch.job_home).join(".cargo");
+    fs::create_dir_all(&launch.job_home)?;
+    match fs::create_dir(&directory) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+                if let Some((uid, gid)) = launch.uid_gid {
+                    crate::platform::unix::set_owner(&directory, uid, gid)?;
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // The wrapper may configure several commands in the same gate. Never follow a
+            // job-created symlink while the wrapper still has its own privileges.
+            if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
+                return Err(invalid_data(
+                    "container Cargo home 必須為目錄，不可為 symlink",
+                ));
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    let vendor = serde_json::to_string(&path_for_environment(vendor)?)
+        .map_err(|error| invalid_data(error.to_string()))?;
+    let content = format!(
+        "[source.crates-io]\nreplace-with = \"thala-vendored\"\n\n[source.thala-vendored]\ndirectory = {vendor}\n\n[net]\noffline = true\n"
+    );
+    let path = directory.join("config.toml");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(mut file) => {
+            file.write_all(content.as_bytes())?;
+            #[cfg(unix)]
+            if let Some((uid, gid)) = launch.uid_gid {
+                crate::platform::unix::set_owner(&path, uid, gid)?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let existing = crate::envelope_io::read_limited_nofollow(&path, 16 * 1024)?;
+            if existing != content.as_bytes() {
+                return Err(invalid_data(
+                    "container Cargo config.toml 與 image vendor 契約不符；拒絕連網",
+                ));
+            }
+        }
+        Err(error) => return Err(error),
     }
     Ok(())
 }
@@ -1203,6 +1295,39 @@ fn measure_worktree(
     })
 }
 
+/// Repair builders write their new HEAD into the lease's private object store. Resolve
+/// only this HEAD tree using the same validated context as the workspace HEAD probe;
+/// gates/reviewers and local execution retain their existing isolated Git behavior.
+fn measured_head_tree(
+    launch: &LaunchRecord,
+    deployment: crate::config::DeploymentKind,
+    git: &thala_git::cli::GitCli,
+    worktree: &Path,
+    timeout_secs: u64,
+) -> io::Result<Option<thala_domain::ids::TreeId>> {
+    if deployment != crate::config::DeploymentKind::Container || launch.persona != Persona::Builder
+    {
+        return git
+            .head_tree(worktree)
+            .map_err(|e| invalid_data(e.to_string()));
+    }
+    let context = crate::objects_import::object_context(launch)?;
+    if let Some(directory) = context.get("GIT_OBJECT_DIRECTORY") {
+        crate::objects_import::validate_attempt_object_dir(Path::new(directory))?;
+    }
+    let env = crate::objects_import::context_env(&context);
+    // This existing rev-parse adapter returns an opaque object ID. The literal peel
+    // below requires a tree; convert its ID only after Git has verified that type.
+    git.resolve_commit_with_context(
+        Some(worktree),
+        "HEAD^{tree}",
+        &env,
+        Duration::from_secs(timeout_secs.max(1)),
+    )
+    .map(|id| id.map(|id| thala_domain::ids::TreeId::from(id.to_string())))
+    .map_err(|e| invalid_data(e.to_string()))
+}
+
 fn measure_worktree_as_current_uid(
     launch: &LaunchRecord,
     config: &DaemonConfig,
@@ -1254,7 +1379,13 @@ fn measure_worktree_as_current_uid(
             None
         }
     };
-    let head_tree = match git.head_tree(&worktree) {
+    let head_tree = match measured_head_tree(
+        launch,
+        config.deployment,
+        &git,
+        &worktree,
+        config.object_import_timeout_secs,
+    ) {
         Ok(Some(tree)) => Some(tree),
         Ok(None) => {
             if launch.checkout_baseline_digest.is_some() {
@@ -1707,7 +1838,9 @@ fn adopt_mechanically_observed_skills(
             match harness {
                 HarnessKind::Codex => "codex",
                 HarnessKind::Claude => "claude",
-                HarnessKind::Agy | HarnessKind::Pi => "unreachable",
+                // "unreachable" only labels a self-report compared with mechanical skill
+                // observation. Copilot has no mechanical observation, so this arm stays.
+                HarnessKind::Agy | HarnessKind::Pi | HarnessKind::Copilot => "unreachable",
             }
         );
     }
@@ -1780,6 +1913,170 @@ mod launch_validation_tests {
     use std::path::Path;
     use thala_domain::agent::HarnessKind;
     use thala_domain::digest::Digest;
+
+    fn g20_launch(home: &Path) -> thala_domain::job::LaunchRecord {
+        let digest = Digest::of(&"g20");
+        serde_json::from_value(serde_json::json!({
+            "format_version":1,"job":{"job":"g20","attempt":1},"claim":"g20","stage":"builder",
+            "persona":"builder","kind":"harness","agent_model":{"harness":"codex","model":"fixture"},
+            "shell":"bash","shell_program":"bash","stage_contract_digest":digest,
+            "input_manifest_digest":digest,"skill_list_digest":digest,"materialized_skills":[],
+            "skill_mount":"/skills","runtime_instance_id":"g20","nonce":"g20",
+            "isolation":"same_uid_opt_in","worktree_path":null,"job_home":home,
+            "argv":[],"env":{},"uid_gid":null,"timeout_secs":1,"launch_commit":null,
+            "worktrees_before":[],"seed_digests":{},"checkout_baseline_digest":null
+        })).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m5_fixpkg_repair_private_head_uses_validated_object_context() {
+        use crate::config::DeploymentKind;
+        use std::process::Command;
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let run = |args: &[&str], private: bool| {
+            let mut cmd = Command::new("git");
+            cmd.args(args)
+                .current_dir(&repo)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+            if private {
+                cmd.env("GIT_OBJECT_DIRECTORY", root.path().join("attempt"))
+                    .env(
+                        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                        repo.join(".git/objects"),
+                    );
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        run(&["init", "-q"], false);
+        run(&["config", "user.name", "fixture"], false);
+        run(&["config", "user.email", "fixture@example.invalid"], false);
+        std::fs::write(repo.join("seed"), "base").unwrap();
+        run(&["add", "seed"], false);
+        run(&["commit", "-qm", "base"], false);
+        let base_tree = run(&["rev-parse", "HEAD^{tree}"], false);
+        std::fs::create_dir(root.path().join("attempt")).unwrap();
+        std::fs::write(repo.join("seed"), "repair").unwrap();
+        run(&["add", "seed"], true);
+        run(&["commit", "-qm", "repair"], true);
+        let expected = run(&["rev-parse", "HEAD^{tree}"], true);
+        assert_ne!(base_tree, expected);
+        let mut launch = g20_launch(root.path());
+        launch.env.insert(
+            "GIT_OBJECT_DIRECTORY".into(),
+            root.path().join("attempt").display().to_string(),
+        );
+        launch.env.insert(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
+            repo.join(".git/objects").display().to_string(),
+        );
+        let git = thala_git::cli::GitCli {
+            repo_dir: repo.clone(),
+            git_bin: "git".into(),
+        };
+        let measured =
+            super::measured_head_tree(&launch, DeploymentKind::Container, &git, &repo, 5).unwrap();
+        assert_eq!(
+            measured.map(|t| t.to_string()),
+            Some(expected),
+            "repair commit exists only in private attempt objects"
+        );
+        launch.persona = thala_domain::persona::Persona::Reviewer;
+        assert!(
+            super::measured_head_tree(&launch, DeploymentKind::Container, &git, &repo, 5)
+                .ok()
+                .flatten()
+                .is_none()
+        );
+        launch.persona = thala_domain::persona::Persona::Builder;
+        assert!(
+            super::measured_head_tree(&launch, DeploymentKind::Local, &git, &repo, 5)
+                .ok()
+                .flatten()
+                .is_none()
+        );
+        std::os::unix::fs::symlink(repo.join("seed"), root.path().join("attempt/unsafe")).unwrap();
+        assert!(
+            super::measured_head_tree(&launch, DeploymentKind::Container, &git, &repo, 5).is_err(),
+            "unsafe attempt object trees must fail closed"
+        );
+    }
+
+    #[test]
+    fn m5_t1_g20_container_cargo_config_is_offline_for_builder_and_gate() {
+        let root = tempfile::tempdir().unwrap();
+        let vendor = root.path().join("vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        for gate in [false, true] {
+            let mut launch = g20_launch(&root.path().join(if gate { "gate" } else { "builder" }));
+            if gate {
+                launch.kind = thala_domain::job::LaunchKind::Gate {
+                    gate: thala_domain::gate::GateIdentity(Digest::of(&"unit")),
+                    command: "cargo test --workspace --locked --lib --bins --tests".into(),
+                    required_environment: "runner=cargo-test".into(),
+                    runner: Some(thala_domain::agent::GateRunnerKind::CargoTest),
+                };
+            }
+            super::configure_cargo_vendor(
+                &launch,
+                crate::config::DeploymentKind::Container,
+                &vendor,
+            )
+            .unwrap();
+            let path = Path::new(&launch.job_home).join(".cargo/config.toml");
+            let config = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(config, format!("[source.crates-io]\nreplace-with = \"thala-vendored\"\n\n[source.thala-vendored]\ndirectory = {}\n\n[net]\noffline = true\n", serde_json::to_string(&super::path_for_environment(&vendor).unwrap()).unwrap()));
+            // Repeated runner command setup keeps the same config.
+            super::configure_cargo_vendor(
+                &launch,
+                crate::config::DeploymentKind::Container,
+                &vendor,
+            )
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap(), config);
+        }
+    }
+
+    #[test]
+    fn m5_t1_g20_host_does_not_write_cargo_config() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = g20_launch(&root.path().join("job"));
+        super::configure_cargo_vendor(
+            &launch,
+            crate::config::DeploymentKind::Local,
+            &root.path().join("missing"),
+        )
+        .unwrap();
+        assert!(!Path::new(&launch.job_home).exists());
+    }
+
+    #[test]
+    fn m5_t1_g20_missing_vendor_fails_closed_before_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = g20_launch(&root.path().join("job"));
+        let vendor = root.path().join("missing-vendor");
+        let error = super::configure_cargo_vendor(
+            &launch,
+            crate::config::DeploymentKind::Container,
+            &vendor,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("vendor"));
+        assert!(error.to_string().contains(vendor.to_str().unwrap()));
+        assert!(!Path::new(&launch.job_home).exists());
+    }
 
     #[test]
     fn s9_6_mechanical_skill_usage_multifile_shell_reads_satisfy_required_skills() {
@@ -2178,5 +2475,299 @@ mod launch_validation_tests {
         assert!(environment
             .get("GIT_OBJECT_DIRECTORY")
             .is_some_and(|value| value.ends_with("job-1@1")));
+    }
+
+    #[test]
+    fn wp11_copilot_harness_string_configured_executable_matches() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::ids::{ClaimId, JobId, StageId};
+        use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
+        use thala_domain::persona::Persona;
+
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("copilot");
+        std::fs::write(&executable, b"copilot\n").unwrap();
+        let executable_text = executable.to_string_lossy().into_owned();
+        let mut paths = crate::config::runtime_paths_from(root.path(), root.path());
+        paths.job_tmp_root = root.path().join("tmp").display().to_string();
+        paths.attempt_objects_root = root.path().join("attempt-objects").display().to_string();
+        let mut config = serde_json::from_value::<crate::config::DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root.path().join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        }))
+        .unwrap();
+        config
+            .harness_executables
+            .insert(HarnessKind::Copilot, executable_text.clone());
+        let digest = Digest::of(&"copilot-launch");
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: JobRef {
+                job: JobId::from("job-copilot"),
+                attempt: 1,
+            },
+            claim: ClaimId::from("claim-copilot"),
+            stage: StageId::from("stage-copilot"),
+            persona: Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: AgentModel {
+                harness: "copilot".into(),
+                model: "mai-code-1.1-flash".into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "/bin/sh".into(),
+            stage_contract_digest: digest,
+            input_manifest_digest: digest,
+            skill_list_digest: digest,
+            materialized_skills: Vec::new(),
+            skill_mount: root.path().join("skills").display().to_string(),
+            runtime_instance_id: "runtime".into(),
+            nonce: "nonce".into(),
+            isolation: JobIsolation::SameUidOptIn,
+            worktree_path: None,
+            job_home: root.path().join("home").display().to_string(),
+            argv: vec![executable_text],
+            env: std::collections::BTreeMap::new(),
+            uid_gid: None,
+            timeout_secs: 30,
+            launch_commit: None,
+            worktrees_before: std::collections::BTreeSet::new(),
+            seed_digests: std::collections::BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        };
+
+        assert_eq!(super::harness_launch_violation(&launch, &config), None);
+    }
+}
+
+/// M5 出關整合修正包 P12（R96、issue #32 第一項）：agent job 套用 CargoTest gate 的 cargo 環境。
+/// `configure_child` 在 Container 設定下會先要求 image 的 cargo vendor 目錄，host 單元測試無法
+/// 直接呼叫；這裡以它傳給 `job_environment_values` 的同一組鍵值來源斷言完整環境。
+/// Windows 沒有 Container 部署，且 `job_environment_values` 另需 SystemRoot，本模組只在 unix 編譯。
+#[cfg(all(test, unix))]
+mod m5_exit_p12_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::{JobId, StageId};
+    use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
+    use thala_domain::persona::Persona;
+
+    use crate::config::{DaemonConfig, DeploymentKind};
+    use crate::gate_runner::container_cargo_pairs;
+
+    const CARGO_KEYS: [&str; 3] = [
+        "CARGO_INCREMENTAL",
+        "CARGO_PROFILE_DEV_DEBUG",
+        "CARGO_PROFILE_TEST_DEBUG",
+    ];
+
+    fn p12_config(root: &Path, deployment: &str) -> DaemonConfig {
+        let mut paths = crate::config::runtime_paths_from(root, root);
+        paths.job_tmp_root = root.join("tmp").display().to_string();
+        paths.attempt_objects_root = root.join("attempt-objects").display().to_string();
+        let mut config = serde_json::from_value::<DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root.join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {
+                "PATH": "/usr/bin:/bin",
+                "SECRET_X": "nope",
+                "THALA_CONFIG": "/etc/thala/daemon.json",
+                "LANG": "C",
+                "LC_ALL": "C",
+                "TZ": "UTC"
+            },
+            "toolchain_executables": {},
+            "deployment": deployment
+        }))
+        .unwrap();
+        config.paths = paths;
+        config
+    }
+
+    fn p12_harness_launch(
+        root: &Path,
+        env: BTreeMap<String, String>,
+        uid_gid: Option<(u32, u32)>,
+    ) -> LaunchRecord {
+        let digest = Digest::of(&"m5-exit-p12");
+        LaunchRecord {
+            format_version: 1,
+            job: JobRef {
+                job: JobId::from("job-1"),
+                attempt: 1,
+            },
+            claim: thala_domain::ids::ClaimId::from("claim-1"),
+            stage: StageId::from("stage-1"),
+            persona: Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: thala_domain::authorization::AgentModel {
+                harness: "codex".into(),
+                model: "model-x".into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "/bin/sh".into(),
+            stage_contract_digest: digest,
+            input_manifest_digest: digest,
+            skill_list_digest: digest,
+            materialized_skills: Vec::new(),
+            skill_mount: "/skills".into(),
+            runtime_instance_id: "runtime".into(),
+            nonce: "nonce".into(),
+            isolation: if uid_gid.is_some() {
+                JobIsolation::UidSeparated
+            } else {
+                JobIsolation::SameUidOptIn
+            },
+            worktree_path: Some(root.join("work").display().to_string()),
+            job_home: root.join("home").display().to_string(),
+            argv: Vec::new(),
+            env,
+            uid_gid,
+            timeout_secs: 30,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        }
+    }
+
+    // 白名單本體與 `s11_6_job_env_is_whitelist_only` 相同（m4 §8.3，Container 部署只在 Linux）；
+    // P12 只在其上加三個 cargo 鍵。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m5_exit_p12_container_agent_environment_is_whitelist_plus_cargo_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let config = p12_config(root.path(), "container");
+        let job = JobRef {
+            job: JobId::from("job-1"),
+            attempt: 1,
+        };
+        let home = root.path().join("home").display().to_string();
+        let mut launch = p12_harness_launch(
+            root.path(),
+            crate::launch::container_job_environment(&config, &job, &home, 24000),
+            Some((24000, 24000)),
+        );
+        let pairs = container_cargo_pairs(DeploymentKind::Container);
+        assert_eq!(
+            pairs
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            CARGO_KEYS.map(|key| (key, "0")).to_vec()
+        );
+
+        let environment = super::job_environment_values(&launch, &config, &pairs).unwrap();
+        let mut expected = BTreeSet::from([
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "TZ",
+            "TERM",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "THALA_JOB",
+            "THALA_SKILLS_DIR",
+            "PYTHONDONTWRITEBYTECODE",
+        ]);
+        expected.extend(CARGO_KEYS);
+        let actual = environment
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected, "§8.3 白名單加三個 cargo 鍵，不多不少");
+        for key in CARGO_KEYS {
+            assert_eq!(environment.get(key).map(String::as_str), Some("0"), "{key}");
+        }
+        assert!(!environment.contains_key("CARGO_TARGET_DIR"));
+        assert!(environment
+            .get("GIT_OBJECT_DIRECTORY")
+            .is_some_and(|value| value.ends_with("job-1@1")));
+        assert!(environment.contains_key("GIT_ALTERNATE_OBJECT_DIRECTORIES"));
+
+        // 三個鍵晚於 launch.env 套用，launch.env 蓋不掉。
+        for key in CARGO_KEYS {
+            launch.env.insert(key.to_owned(), "1".to_owned());
+        }
+        let environment = super::job_environment_values(&launch, &config, &pairs).unwrap();
+        for key in CARGO_KEYS {
+            assert_eq!(environment.get(key).map(String::as_str), Some("0"), "{key}");
+        }
+    }
+
+    #[test]
+    fn m5_exit_p12_local_agent_environment_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let config = p12_config(root.path(), "local");
+        assert_eq!(config.deployment, DeploymentKind::Local);
+        let pairs = container_cargo_pairs(DeploymentKind::Local);
+        assert!(pairs.is_empty(), "非 Container 部署不加任何鍵");
+
+        let launch = p12_harness_launch(root.path(), BTreeMap::new(), None);
+        let with_pairs = super::job_environment_values(&launch, &config, &pairs).unwrap();
+        let without_pairs = super::job_environment_values(&launch, &config, &[]).unwrap();
+        assert_eq!(with_pairs, without_pairs, "Local 的 agent 環境與修正前相同");
+        for key in CARGO_KEYS {
+            assert!(!with_pairs.contains_key(key), "{key}");
+        }
+        assert_eq!(
+            with_pairs.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some(
+                root.path()
+                    .join("work")
+                    .join("target")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
     }
 }

@@ -112,6 +112,7 @@ fn fixture(
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         },
         reservation: ReservationId::from("wp7-reserve"),
         generation: 0,
@@ -143,6 +144,11 @@ fn fixture(
             running_jobs_per_subscription: BTreeMap::new(),
             workspace_capacity: 8,
             subscription_reservations: vec![],
+            concurrency_limits: None,
+            running_jobs_per_provider: Default::default(),
+            provider_of_model: Default::default(),
+            capability_tiers: None,
+            reviewer_tier_rule: Default::default(),
         },
         thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions,
         Units(100),
@@ -155,7 +161,8 @@ fn fixture(
             1000,
             (harness == "pi").then_some("p"),
             (harness == "pi").then_some(Units(100)),
-            Some(&trace)
+            Some(&trace),
+            &pi_provider_mapping(&record.job.agent_model),
         )
         .unwrap(),
         write::DispatchOutcome::Dispatched
@@ -549,7 +556,8 @@ fn s12_settle_overrun_long_stdout_harvest_and_inspect_real_rows() {
             8,
             2000,
             Some("p"),
-            Some(Units(100))
+            Some(Units(100)),
+            &pi_provider_mapping(&next.agent_model),
         )
         .unwrap(),
         write::DispatchOutcome::BudgetExhausted
@@ -635,4 +643,19 @@ fn s17_2_claude_concurrent_jobs_reverse_harvest_without_timestamps() {
         .unwrap();
     assert_eq!(quota.weekly_remaining_pct, Some(5));
     assert_eq!(quota.weekly_observed_unix, Some(2000));
+}
+
+fn pi_provider_mapping(
+    model: &thala_domain::authorization::AgentModel,
+) -> std::collections::BTreeMap<
+    thala_domain::authorization::AgentModel,
+    thala_domain::measurement::ProviderClassKind,
+> {
+    if model.harness != "pi" {
+        return Default::default();
+    }
+    std::collections::BTreeMap::from([(
+        model.clone(),
+        thala_domain::measurement::ProviderClassKind::Classified(thala_domain::trial::ProviderKind::Anthropic),
+    )])
 }

@@ -884,9 +884,19 @@ mod tests {
         );
         assert!(lock(&latch).tripped());
 
-        // A stop request ends the wait early.
+        // A stop request ends the wait early. D-46: the oracle is the stop check itself, counted
+        // rather than timed: a wait that honours the request consults it exactly once and returns.
+        // A wait that ignores it never consults it (0), and one that consults but keeps sleeping
+        // consults it every 5 ms poll until the backoff expires (hundreds). The wall-clock bound
+        // left below is derived from this failure's backoff, the spec's second step of 2 s: only
+        // a wait that consulted the request once and then slept the backoff anyway needs it. The
+        // fault-file write before the wait (with fsync) is not part of either oracle.
         let started = Instant::now();
-        let stop = || true;
+        let stop_checks = std::cell::Cell::new(0_u32);
+        let stop = || {
+            stop_checks.set(stop_checks.get() + 1);
+            true
+        };
         observe_tick_in(
             &latch,
             "core",
@@ -895,7 +905,17 @@ mod tests {
             &stop,
             Duration::from_millis(5),
         );
-        assert!(started.elapsed() < Duration::from_millis(900));
+        let elapsed = started.elapsed();
+        assert_eq!(
+            stop_checks.get(),
+            1,
+            "the stop request must be consulted once and end the backoff wait"
+        );
+        let second_backoff = Duration::from_secs(2);
+        assert!(
+            elapsed < second_backoff,
+            "a stopped wait must not sleep the {second_backoff:?} backoff: {elapsed:?}"
+        );
         assert_eq!(read_record(&path).unwrap().unwrap().consecutive_failures, 2);
 
         // Two successful ticks in a row clear the latch and remove the fault file.

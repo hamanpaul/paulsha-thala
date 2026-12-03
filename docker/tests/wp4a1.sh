@@ -78,6 +78,7 @@ import re
 import socket
 import subprocess
 import shutil
+import stat
 import sys
 
 expected_flavor = sys.argv[1]
@@ -89,22 +90,34 @@ executables = sorted(
     if path.is_file() and os.access(path, os.X_OK)
 )
 names = {path.name for path in executables}
-required_current_bins = {'thala-init', 'thala-daemon', 'thala-core', 'thala'}
+required_current_bins = {'thala-init', 'thala-daemon', 'thala-core', 'thala',
+                        'thala-isolation-probe', 'thala-judgment-proxy'}
 assert required_current_bins <= names, (required_current_bins, names)
+helper_bins = {'thala-isolation-probe', 'thala-judgment-proxy'}
+for name in helper_bins:
+    binary = root / 'bin' / name
+    assert stat.S_IMODE(binary.stat().st_mode) == 0o555, (name, oct(stat.S_IMODE(binary.stat().st_mode)))
 wp12_only_bin = 'thala-installer'
 if wp12_only_bin not in names:
     print(f'F-IMG9 named WP12-only executable not present in this image: {wp12_only_bin}')
 for binary in executables:
     name = binary.name
-    info = json.loads(subprocess.check_output([str(binary), '--build-info'], text=True))
-    binary_flavor = 'release' if name == 'thala-init' else expected_binary_flavor
-    assert info['build_flavor'] == binary_flavor, (name, info)
-    assert info['source_tree'] == expected_source_tree, (name, info, expected_source_tree)
+    if name not in helper_bins:
+        info = json.loads(subprocess.check_output([str(binary), '--build-info'], text=True))
+        binary_flavor = 'release' if name == 'thala-init' else expected_binary_flavor
+        assert info['build_flavor'] == binary_flavor, (name, info)
+        assert info['source_tree'] == expected_source_tree, (name, info, expected_source_tree)
     raw = binary.read_bytes()
     marker = b'THALA_TEST_SUPPORT_BUILD'
-    test_support_expected = expected_flavor == 'ci-test' and name != 'thala-init'
+    # Helpers have no --build-info entry point or test-support marker of their own.
+    # ci-test copies them from test-builder, but enabling a Cargo feature does not
+    # inject the CLI marker into these protocol-only executables. Check absence
+    # in both flavors, just as thala-init stays a release executable.
+    test_support_expected = (expected_flavor == 'ci-test'
+                             and name not in helper_bins | {'thala-init'})
     assert (marker in raw) == test_support_expected, name
-print('F-IMG9 build-info table covered: ' + ', '.join(path.name for path in executables))
+print('F-IMG9 build-info table covered: ' + ', '.join(
+    path.name for path in executables if path.name not in helper_bins))
 
 default_config = json.loads(pathlib.Path('/opt/thala/daemon.default.json').read_text())
 assert default_config['deployment'] == 'container'

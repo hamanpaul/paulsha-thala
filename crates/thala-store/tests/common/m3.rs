@@ -89,6 +89,7 @@ pub fn dispatch_record(
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         },
         reservation: ReservationId::from(format!("reservation-{job_name}-{attempt}")),
         generation: 1,
@@ -111,4 +112,20 @@ pub fn dispatch_record(
         reserve: entry("reserve", LedgerKind::Reserve),
         job,
     }
+}
+
+/// Legacy pi fixtures use the Anthropic endpoint; preserve their inputs under the additive contract.
+pub fn pi_provider_mapping(
+    model: &thala_domain::authorization::AgentModel,
+) -> BTreeMap<thala_domain::authorization::AgentModel, thala_domain::measurement::ProviderClassKind>
+{
+    if model.harness != "pi" {
+        return Default::default();
+    }
+    BTreeMap::from([(
+        model.clone(),
+        thala_domain::measurement::ProviderClassKind::Classified(
+            thala_domain::trial::ProviderKind::Anthropic,
+        ),
+    )])
 }

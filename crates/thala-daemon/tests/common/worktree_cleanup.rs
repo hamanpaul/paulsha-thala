@@ -417,6 +417,7 @@ fn ready_builder_fixture_inner(
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -559,6 +560,7 @@ fn install_ready_builder_fixture_with_seed_inputs(
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: Default::default(),
         },
         reservation: ReservationId::from("reservation-launch-e2e"),
         generation: 1,

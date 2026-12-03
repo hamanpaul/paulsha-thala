@@ -33,7 +33,7 @@ use thala_store::write::insert_snapshot_if_changed;
 #[test]
 fn s11_12_shipped_harness_tables_free_commands_disjoint_from_launch() {
     let tables = harness_tables().unwrap();
-    assert_eq!(tables.len(), 4);
+    assert_eq!(tables.len(), 5);
     assert!(tables.iter().all(harness_table_free_commands_valid));
 
     let pi = tables
@@ -281,6 +281,7 @@ fn s11_12_pi_discover_six_fields_no_network_from_disposable_cached_home() {
         unit_kind: BudgetUnitKind::KiloTokens,
         reserve_units_per_job: Units(10),
         budget_version: 1,
+        provider_env: Default::default(),
     }];
     let scenario = runtime
         .write_scenario(&json!({
@@ -370,6 +371,154 @@ fn s11_12_pi_discover_six_fields_no_network_from_disposable_cached_home() {
     assert_eq!(paid_call_count(&runtime).unwrap(), 0);
 }
 
+fn pi_discovery_profile(
+    name: &str,
+    endpoint: ApiEndpointKind,
+    key_file: &str,
+    model: &str,
+    base_url: &str,
+) -> ApiProfileRecord {
+    ApiProfileRecord {
+        profile: name.into(),
+        endpoint,
+        base_url: base_url.into(),
+        models: vec![model.into()],
+        key_file: key_file.into(),
+        unit_kind: BudgetUnitKind::KiloTokens,
+        reserve_units_per_job: Units(10),
+        budget_version: 1,
+        provider_env: Default::default(),
+    }
+}
+
+#[test]
+fn s11_12_pi_discovery_reports_each_profile() {
+    // F-VTX6：兩 profile 都要進 available_models；只看 first() 時 vertex 永遠看不到。
+    let _lock = common::discovery::DISCOVERY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    let base_url = format!("http://{}/v1", endpoint.local_addr().unwrap());
+    let runtime = TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config
+        .harness_tables
+        .retain(|table| table.harness == HarnessKind::Pi);
+    let cache = std::path::Path::new(&config.paths.credential_cache_dir);
+    fs::create_dir_all(cache.join("pi")).unwrap();
+    let anthropic_secret = b"anthropic-profile-fixture-secret";
+    let vertex_secret = b"vertex-profile-fixture-secret";
+    let anthropic_key = cache.join("pi/key");
+    let vertex_key = cache.join("pi/vertex-key");
+    config.api_profiles = vec![
+        pi_discovery_profile(
+            "anthropic",
+            ApiEndpointKind::Anthropic,
+            "pi/key",
+            "claude-haiku-5-5",
+            &base_url,
+        ),
+        pi_discovery_profile(
+            "google-vertex",
+            ApiEndpointKind::GoogleVertex,
+            "pi/vertex-key",
+            "gemini-4-argon",
+            &base_url,
+        ),
+    ];
+    let scenario = runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "discovery_log_per_invocation": true,
+            "discovery_log_dir": runtime.root.path().join("discovery-argv"),
+        }))
+        .unwrap();
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("pi", &scenario).unwrap(),
+    );
+    let discover = || {
+        thala_daemon::discovery::try_queue_discovery_with_cache(
+            config.harness_tables.clone(),
+            config.harness_executables.clone(),
+            config.inherited_env.clone(),
+            config.paths.credential_cache_dir.clone(),
+            config.paths.job_tmp_root.clone(),
+            None,
+            config.api_profiles.clone(),
+            config.paths.state_dir.clone(),
+            config.toolchain_executables.clone(),
+            1,
+        )
+        .unwrap()
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+    };
+    let mut seen_invocations = Vec::new();
+    for (prepare, expected_models) in [
+        (Presence::VertexOnly, vec!["gemini-4-argon".to_owned()]),
+        (Presence::AnthropicOnly, vec!["claude-haiku-5-5".to_owned()]),
+        (
+            Presence::Both,
+            vec!["claude-haiku-5-5".to_owned(), "gemini-4-argon".to_owned()],
+        ),
+    ] {
+        match prepare {
+            Presence::AnthropicOnly => {
+                fs::write(&anthropic_key, anthropic_secret).unwrap();
+                let _ = fs::remove_file(&vertex_key);
+            }
+            Presence::VertexOnly => {
+                let _ = fs::remove_file(&anthropic_key);
+                fs::write(&vertex_key, vertex_secret).unwrap();
+            }
+            Presence::Both => {
+                fs::write(&anthropic_key, anthropic_secret).unwrap();
+                fs::write(&vertex_key, vertex_secret).unwrap();
+            }
+        }
+        let record = discover();
+        assert!(record.cli_present);
+        assert_eq!(record.version.as_deref(), Some("pi fake 0.1.0"));
+        assert_eq!(record.available_models, expected_models);
+        assert_eq!(record.login, LoginState::LoggedIn);
+        assert!(!record.quota_readable);
+        let new_records = argv_log(&runtime)
+            .unwrap()
+            .into_iter()
+            .filter(|logged| !seen_invocations.contains(logged))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            new_records.len(),
+            1,
+            "each discovery pass runs exactly one free command"
+        );
+        assert!(new_records
+            .iter()
+            .all(|invocation| { invocation["argv"] == json!(["--version"]) }));
+        seen_invocations.extend(new_records);
+    }
+    let logged = serde_json::to_vec(&seen_invocations).unwrap();
+    for secret in [anthropic_secret.as_slice(), vertex_secret.as_slice()] {
+        assert!(
+            !logged.windows(secret.len()).any(|window| window == secret),
+            "discovery argv log contains a profile key"
+        );
+    }
+    assert_eq!(paid_call_count(&runtime).unwrap(), 0);
+    assert!(matches!(
+        endpoint.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+}
+
+enum Presence {
+    AnthropicOnly,
+    VertexOnly,
+    Both,
+}
+
 struct PiDiscoveryFixture {
     _daemon: common::daemon::DaemonProcess,
     #[cfg(target_os = "linux")]
@@ -391,13 +540,14 @@ fn start_formal_pi_discovery(key: Option<&[u8]>, base_url: &str) -> PiDiscoveryF
 
     let profile = ApiProfileRecord {
         profile: "fixture".into(),
-        endpoint: ApiEndpointKind::LiteLlm,
+        endpoint: ApiEndpointKind::Anthropic,
         base_url: base_url.into(),
         models: vec!["fake-gpt".into()],
         key_file: "pi/key".into(),
         unit_kind: BudgetUnitKind::KiloTokens,
         reserve_units_per_job: Units(10),
         budget_version: 1,
+        provider_env: Default::default(),
     };
     let mut config = common::daemon_config(&runtime).unwrap();
     config.tick_interval_ms = 10;
@@ -617,7 +767,7 @@ fn s11_12_agy_discover_reports_unknown_login_honestly() {
 
     let record = adapter_for(HarnessKind::Agy, false, &table)
         .unwrap()
-        .discover(&table, &runner, None, std::path::Path::new(""));
+        .discover(&table, &runner, &[], std::path::Path::new(""));
 
     assert_eq!(record.login, LoginState::Unknown);
     assert!(!table.dispatch_enabled);
@@ -694,7 +844,7 @@ fn s8_1_each_free_command_uses_ten_seconds_and_timeout_results_stay_unknown() {
         let record = adapter_for(table.harness, false, &table).unwrap().discover(
             &table,
             &runner,
-            None,
+            &[],
             std::path::Path::new(""),
         );
         let calls = runner.calls.lock().unwrap();
@@ -708,6 +858,12 @@ fn s8_1_each_free_command_uses_ten_seconds_and_timeout_results_stay_unknown() {
             table.commands.values().cloned().collect::<BTreeSet<_>>()
         );
         match table.harness {
+            HarnessKind::Copilot => {
+                assert_eq!(record.version.as_deref(), Some("fake-cli 1.0"));
+                assert_eq!(record.login, LoginState::Unknown);
+                assert_eq!(calls.len(), 1);
+                assert!(!record.signals.contains(&DiscoverySignalKind::LoginStatus));
+            }
             HarnessKind::Pi => {
                 assert_eq!(record.version.as_deref(), Some("fake-cli 1.0"));
                 assert_eq!(record.login, LoginState::Unknown);
@@ -747,7 +903,7 @@ fn discover_with_login_outcome(harness: HarnessKind, login: CommandOutcome) -> D
     adapter_for(harness, false, &table).unwrap().discover(
         &table,
         &runner,
-        None,
+        &[],
         std::path::Path::new(""),
     )
 }
@@ -1030,6 +1186,9 @@ fn s8_2_dispatch_launch_argv_excludes_prompt_content_and_prompt_path() {
             .to_string_lossy()
             .into_owned();
         let expected = match table.harness {
+            HarnessKind::Copilot => {
+                unreachable!("copilot 出貨表由 WP11 交付；M5 骨架尚無此 harness")
+            }
             HarnessKind::Pi => vec!["--model", model, "--prompt-file", prompt_file.as_str()],
             HarnessKind::Codex => vec![
                 "exec",
@@ -1144,7 +1303,7 @@ fn s11_12_zero_paid_calls_argv_subset_of_command_table() {
     for _ in 0..13 {
         logs = run_fake_discovery(&runtime, &scenario, 2).unwrap();
     }
-    assert_eq!(logs.len(), 4);
+    assert_eq!(logs.len(), 5);
 
     let tables_by_harness = tables
         .iter()
@@ -1158,6 +1317,7 @@ fn s11_12_zero_paid_calls_argv_subset_of_command_table() {
             "claude" => HarnessKind::Claude,
             "agy" => HarnessKind::Agy,
             "pi" => HarnessKind::Pi,
+            "copilot" => HarnessKind::Copilot,
             other => panic!("unexpected harness {other}"),
         };
         let expected = tables_by_harness[&harness]
@@ -1193,7 +1353,7 @@ fn s11_12_discover_reports_six_fields_per_harness() {
     )
     .unwrap();
     let tables = harness_tables().unwrap();
-    assert_eq!(records.len(), 4);
+    assert_eq!(records.len(), 5);
     for record in &records {
         let table = tables
             .iter()
@@ -1209,6 +1369,13 @@ fn s11_12_discover_reports_six_fields_per_harness() {
         assert!(!record.quota_readable);
         assert!(record.signals.contains(&DiscoverySignalKind::CliVersion));
         match record.harness {
+            HarnessKind::Copilot => {
+                assert_eq!(record.login, LoginState::Unknown);
+                assert_eq!(record.version.as_deref(), Some("copilot fake 0.1.0"));
+                assert_eq!(record.available_models, table.models);
+                assert!(!record.quota_readable);
+                assert!(!record.signals.contains(&DiscoverySignalKind::LoginStatus));
+            }
             HarnessKind::Pi => {
                 assert_eq!(record.login, LoginState::Unknown);
                 assert!(record.available_models.is_empty());
@@ -1297,7 +1464,7 @@ fn s11_12_discovery_pool_is_bounded_and_reuses_its_first_concurrency() {
         }
         records
     };
-    assert_eq!(collect(first, 4).len(), 4);
+    assert_eq!(collect(first, 5).len(), 5);
     let second_records = collect(second, 1);
     assert_eq!(second_records[0].harness, HarnessKind::Codex);
     assert!(second_records[0].cli_present);
@@ -2270,6 +2437,7 @@ fn discovery_record(
 ) -> DiscoveryRecord {
     DiscoveryRecord {
         harness,
+        unavailable_reason: None,
         cli_present,
         version: Some("fixture version".into()),
         available_models: vec!["fixture-model".into()],
@@ -2339,6 +2507,7 @@ fn write_discovery_snapshot(
 
 fn harness_name(harness: HarnessKind) -> &'static str {
     match harness {
+        HarnessKind::Copilot => "copilot",
         HarnessKind::Pi => "pi",
         HarnessKind::Codex => "codex",
         HarnessKind::Claude => "claude",
@@ -2350,6 +2519,13 @@ fn harness_name(harness: HarnessKind) -> &'static str {
 fn e4_shipped_codex_and_claude_declare_materialized_skills_and_permission_flags() {
     for table in harness_tables().unwrap() {
         match table.harness {
+            HarnessKind::Copilot => {
+                assert_eq!(table.skill_support, SkillSupport::Unknown);
+                assert!(!table.dispatch_enabled);
+                assert!(!table.skill_usage_reporting);
+                assert!(table.identity_pointer.is_none());
+                assert_eq!(table.commands.len(), 1);
+            }
             HarnessKind::Pi => {
                 assert_eq!(table.skill_support, SkillSupport::Unknown);
                 assert!(!table.dispatch_enabled);

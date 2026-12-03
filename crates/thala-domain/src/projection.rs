@@ -295,7 +295,9 @@ pub fn derived_view_for(
         .actions()
         .iter()
         .filter_map(|action| match action {
-            NextAction::AskMainAgent(question) => Some(question.clone()),
+            NextAction::AskMainAgent(question) if question_is_offered(question) => {
+                Some(question.clone())
+            }
             _ => None,
         })
         .collect();
@@ -365,6 +367,9 @@ pub enum InspectView {
         usage: Option<crate::budget::UsageRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace: Option<crate::resource::FallbackTrace>,
+        /// ISO-3：此 attempt 有任何隔離事故（不論是否已裁決）即為 true；與 claim 受阻（未裁決事故）分開推導。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        isolation_suspect: bool,
     },
     Candidate(serde_json::Value),
     Evidence(serde_json::Value),
@@ -388,6 +393,9 @@ pub struct ClaimStatusView {
     pub fallback: Option<crate::resource::FallbackTrace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<crate::budget::CostView>,
+    /// M5 additive（WP4-L1）：claim 掛的 lane_id（由 `claim_lanes` 讀出）；None 不序列化，M1～M4 的 status 輸出不變。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,6 +455,12 @@ pub struct RuntimeStatusView {
     pub api_budgets: Vec<crate::release::ApiBudgetStatusView>,
     #[serde(default)]
     pub forge: Option<crate::forge::ExternalApiBudgetFacts>,
+    /// M5 §8.4：每 repo 目前有 active job 的根 claim 數（無列表示 0）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub active_claims_per_repo: std::collections::BTreeMap<String, u32>,
+    /// M5 §8.4：每 repo 目前 launched 且未收取的 builder／reviewer job 數。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub active_jobs_per_repo: std::collections::BTreeMap<String, u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -494,6 +508,29 @@ pub enum DoctorKind {
     ApiBudgetExhausted,
     StorageFault,
     ObjectImportRejected,
+    // ---- M5 additive（規格 §4.9）----
+    ShadowWriteFailed,
+    TierSetRejected,
+    /// 規則啟用時授權內 agent＋model 無 tier，或規則啟用但沒有已載入的 tier 表（§10.1 第 3 點）。
+    TierUnresolved,
+    HarnessConfigWriteFailed,
+    BreakGlassRecorded,
+    StateWitnessMismatch,
+    TrialSuspended,
+    IsolationLeak,
+    UnexpectedEgress,
+    ProbeResultRejected,
+    MutationUnattested,
+    TriggerSetDrift,
+    WorktreeChangedBeforeHarvest,
+    OpsReceiptMismatch,
+    FollowUpIssueUnverified,
+    ChildClaimRefused,
+    JudgmentProviderDegraded,
+    ChildHoldPending,
+    JudgmentProxyRefused,
+    ShadowPayloadRefused,
+    MergeQueueClosedClaim,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -789,10 +826,12 @@ fn action_label(action: &NextAction) -> String {
             WaitingCondition::ExternalSnapshot(_) => "等待外部 snapshot".into(),
             WaitingCondition::AgentCapacity => "等待 agent 容量".into(),
             WaitingCondition::WorkspaceCapacity => "等待 workspace 容量".into(),
+            WaitingCondition::ParentIntegration(_) => "等待父 claim 整合".into(),
         },
         NextAction::Blocked { reason } => format!("目前受阻：{}", blocked_label(reason)),
         NextAction::AskMainAgent(question) => question_label(question),
         NextAction::GitOperation(intent) => git_intent_label(intent),
+        NextAction::CreateChildClaim(intent) => format!("建立子 claim {}", intent.child),
     }
 }
 
@@ -812,12 +851,57 @@ pub(crate) fn blocked_label(reason: &BlockedReason) -> String {
         BlockedReason::MergeResultMismatch(_) => "merge 結果與預期不符".into(),
         BlockedReason::RequiredSkillInvalid { name } => format!("必要 skill {name} 無效"),
         BlockedReason::RequiredSkillMissing { name } => format!("缺少必要 skill {name}"),
-        BlockedReason::NoLegalPath { .. } => "目前找不到合法的下一步".into(),
+        BlockedReason::NoLegalPath { diagnostics } => diagnostics
+            .iter()
+            .find_map(|diagnostic| match diagnostic {
+                next_step::Diagnostic::ResourcePolicy(reason)
+                    if reason == next_step::CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON =>
+                {
+                    Some(reason.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "目前找不到合法的下一步".into()),
+        BlockedReason::ChildClaim { name, .. } => format!("子 claim {name} 無法建立或未完成"),
+        BlockedReason::IsolationIncident { job, kind } => format!(
+            "job {}@{} 有未裁決的隔離事故（{kind}），等 owner 裁決",
+            job.job, job.attempt
+        ),
     }
+}
+
+/// R101-C（F9）：回答 Approve 也無法前進的問題不提供給主 agent。`RetryExhausted`、`AdversarialReviewExhausted` 的次數只增不減，
+/// 推導不讀 `BlockedResolved`，回答只會多一筆介入、同一個問題再出現；出口是撤回或 owner 提交新版授權
+/// （改 `retry_limit`），所以只在投影（`questions` 與渲染文字）省略，推導與 `NextStep` 動作維持不變。
+fn question_is_offered(question: &Question) -> bool {
+    !matches!(
+        question,
+        Question::ResolveBlocked(
+            BlockedReason::RetryExhausted(_) | BlockedReason::AdversarialReviewExhausted { .. }
+        )
+    ) && !matches!(
+        question,
+        Question::ResolveBlocked(reason) if next_step::is_conflict_builder_unchanged_block(reason)
+    )
 }
 
 fn question_label(question: &Question) -> String {
     match question {
+        Question::ResolveBlocked(BlockedReason::RetryExhausted(stage)) => format!(
+            "目前受阻：job {stage} 已達重試上限；重試已耗盡，回答無法解除。\
+             可撤回（`thala cancel`），或由 owner 以 `thala submit --revise-authorization` 調整授權的 retry_limit 後重新評估"
+        ),
+        Question::ResolveBlocked(BlockedReason::AdversarialReviewExhausted { rounds }) => format!(
+            "目前受阻：對抗審查已達 {rounds} 輪上限；輪數不會減少，回答無法解除。\
+             可撤回（`thala cancel`），或由 owner 以 `thala submit --revise-authorization` 調整授權的 adversarial_review_limit 後重新評估"
+        ),
+        Question::ResolveBlocked(reason) if next_step::is_conflict_builder_unchanged_block(reason) => {
+            format!(
+                "目前受阻：{}；回答無法解除。\
+                 可撤回（`thala cancel`），或由 owner 以 `thala submit --revise-authorization` 調整授權後重新評估",
+                blocked_label(reason)
+            )
+        }
         Question::ApproveSpecChange { .. } => "請主 agent 核准 spec 變更".into(),
         Question::ResolveBlocked(reason) => {
             format!("請主 agent 處理阻塞：{}", blocked_label(reason))
@@ -1283,4 +1367,17 @@ mod wp13_submit_claim_id_tests {
         }
         assert!(validate_submit(&record(&"a".repeat(129))).is_err());
     }
+}
+
+// ---- M5 提交位置（規格 §4.3；S-15；不改 SubmitRecord；WP1）----
+
+/// 提交位置：由 `thala submit` 的 --lane／--spec-input 帶入；store 在同一交易寫 claim_lanes、claim_spec_inputs。
+/// r4（m5-owner-13）：子 claim 只由 Core 經 NextAction::CreateChildClaim 建立；`deny_unknown_fields` 使帶 parent 的舊檔案被拒。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitPlacementRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>, // lane_id
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_inputs: Vec<ClaimId>, // A→B：已 done 的 coverage（research）claim
 }

@@ -320,6 +320,7 @@ pub fn stub_core_harvest(
             seq: Seq(0),
         }),
         quota: None,
+        quality: None,
     };
     thala_store::write::harvest_job_result(connection, &record, 1_800_000_000)
         .map_err(|error| io::Error::other(error.to_string()))
@@ -703,6 +704,7 @@ fn build_ready_launch_fixture_with(
     );
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -720,6 +722,10 @@ fn build_ready_launch_fixture_with(
             .saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
+    #[cfg(unix)]
+    if thala_daemon::platform::unix::is_root() {
+        initialize_store_as_core(&runtime).unwrap();
+    }
     let connection = super::launch::open_test_store(&runtime).unwrap();
     let job = super::launch::install_ready_builder_fixture(
         &connection,
@@ -738,6 +744,29 @@ fn build_ready_launch_fixture_with(
         .unwrap());
     }
     (runtime, config, connection, job)
+}
+
+/// The store refuses to let root create a missing state database, so a root acceptance run
+/// (F-ISO5) hands the state directory to the Core UID and initializes the store in a Core UID
+/// child; root then only opens the existing database.
+#[cfg(unix)]
+fn initialize_store_as_core(runtime: &TestRuntime) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use thala_daemon::platform::unix;
+
+    // The Core child must traverse the private temporary root to reach the state directory.
+    fs::set_permissions(runtime.root.path(), fs::Permissions::from_mode(0o711))?;
+    unix::set_owner(
+        Path::new(&runtime.paths.state_dir),
+        super::TEST_CORE_UID,
+        super::TEST_CORE_GID,
+    )?;
+    let database = Path::new(&runtime.paths.state_db).to_path_buf();
+    unix::run_as_uid(super::TEST_CORE_UID, super::TEST_CORE_GID, move || {
+        thala_store::connection::open_path(&database)
+            .map(drop)
+            .map_err(io::Error::other)
+    })
 }
 
 /// Runs the daemon binary as the wrapper, with the wrapper environment the daemon itself builds

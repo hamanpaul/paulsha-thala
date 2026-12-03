@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod copilot;
 pub mod pi;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,14 +57,26 @@ impl std::fmt::Display for AgentError {
 
 impl std::error::Error for AgentError {}
 
-/// Adapter boundary: translates a harness protocol and never schedules workflow work.
-pub trait AgentPort {
-    fn harness(&self) -> HarnessKind;
-    fn discover(
+impl dyn AgentPort {
+    pub fn discover(
         &self,
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
-        api_profile: Option<&ApiProfileRecord>,
+        profiles: &[ApiProfileRecord],
+        credential_home: &Path,
+    ) -> DiscoveryRecord {
+        self.discover_profiles(table, runner, profiles, credential_home)
+    }
+}
+
+/// Adapter boundary: translates a harness protocol and never schedules workflow work.
+pub trait AgentPort {
+    fn harness(&self) -> HarnessKind;
+    fn discover_profiles(
+        &self,
+        table: &HarnessCommandTable,
+        runner: &dyn CommandRunPort,
+        api_profiles: &[ApiProfileRecord],
         credential_home: &Path,
     ) -> DiscoveryRecord;
     fn launch_argv(
@@ -96,6 +109,24 @@ pub struct HarnessCommandTable {
     #[serde(default)]
     pub env_passthrough: Vec<String>,
     pub dispatch_enabled: bool,
+    /// Job config files declared by the shipped table. Absent JSON stays valid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_files: Vec<HarnessConfigFileRecord>,
+}
+
+/// M5（規格 §4.12；S-31）出貨表 additive：job 設定檔。daemon 以 root 寫入 root 擁有、0444 的檔案，
+/// 置於租約 UID 無法替換的 root 擁有目錄，並以 env_pointer 指定的環境變數讓 harness 讀取；
+/// env_pointer 與檔內鍵名以 SP1 結論為準。內容不得含 secret、不得引用 host 設定。
+/// WP1 只交付型別；`HarnessCommandTable.config_files` 與寫入歸 WP10。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessConfigFileRecord {
+    pub path: String, // 設定根目錄下相對路徑；禁止絕對路徑、".."
+    pub contents: String,
+    #[serde(default)]
+    pub env_pointer: Option<String>, // 指向設定根目錄的環境變數名（SP1）
+    #[serde(default)]
+    pub deployments: Vec<crate::config::DeploymentKind>, // 空＝所有部署；codex 只列 Container
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +201,7 @@ pub fn load_harness_command_tables(
             "claude" => HarnessKind::Claude,
             "agy" => HarnessKind::Agy,
             "pi" => HarnessKind::Pi,
+            "copilot" => HarnessKind::Copilot,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -191,24 +223,37 @@ pub fn load_harness_command_tables(
 
 /// Validate the safe, non-prompt command surface before a table can be loaded.
 pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
-    const ALLOWED_PLACEHOLDERS: [&str; 6] = [
+    const ALLOWED_PLACEHOLDERS: [&str; 7] = [
         "{model}",
         "{prompt}",
         "{home}",
         "{worktree}",
         "{skills}",
         "{payload}",
+        "{provider}",
     ];
     if table.launch_argv.is_empty()
         || !table
             .launch_argv
             .iter()
             .any(|part| part.contains("{model}"))
+        // `{provider}` 只對 pi 合法（I-AG2）；展開責任在 launch.rs，此處只做靜態合法性。
+        || (table.harness != HarnessKind::Pi
+            && table
+                .launch_argv
+                .iter()
+                .any(|part| part.contains("{provider}")))
         || (table.dispatch_enabled
+            && table.harness != HarnessKind::Copilot
             && table
                 .launch_argv
                 .iter()
                 .any(|part| part.contains("{prompt}")))
+        || (table.harness == HarnessKind::Copilot
+            && table.dispatch_enabled
+            && table.identity_pointer.is_none())
+        || (table.harness == HarnessKind::Copilot
+            && !copilot_prompt_placement_valid(&table.launch_argv))
         || table.launch_argv.iter().any(|part| {
             let mut rest = part.as_str();
             while let Some(open) = rest.find('{') {
@@ -251,7 +296,115 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
             return false;
         }
     }
+    config_files_valid(&table.config_files)
+        && !table
+            .credential_files
+            .iter()
+            .any(|path| credential_file_is_jev(path))
+}
+
+fn credential_file_is_jev(path: &str) -> bool {
+    let mut normalized = Vec::new();
+    for component in path.split(['/', '\\']) {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if normalized.last().is_some_and(|previous| *previous != "..") {
+                    normalized.pop();
+                } else {
+                    normalized.push("..");
+                }
+            }
+            component => normalized.push(component),
+        }
+    }
+    normalized.first() == Some(&"jev") && normalized.len() > 1
+}
+
+/// Fail closed on job config declarations. Paths stay relative to one config
+/// root; `env_pointer` must not collide with keys
+/// `container_job_environment_for_table` already sets.
+fn config_files_valid(files: &[HarnessConfigFileRecord]) -> bool {
+    let mut seen_paths = BTreeSet::new();
+    let mut seen_pointer: Option<&str> = None;
+    for file in files {
+        if !config_file_path_valid(&file.path)
+            || file.contents.is_empty()
+            || !seen_paths.insert(file.path.as_str())
+        {
+            return false;
+        }
+        if let Some(name) = file.env_pointer.as_deref() {
+            if !config_env_pointer_valid(name) {
+                return false;
+            }
+            if let Some(previous) = seen_pointer {
+                if previous != name {
+                    return false;
+                }
+            } else {
+                seen_pointer = Some(name);
+            }
+        }
+    }
     true
+}
+
+fn config_file_path_valid(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains('\0')
+        || path.contains('\n')
+        || path.contains('\r')
+        || path_contains_drive_designator(path)
+    {
+        return false;
+    }
+    !path.split(['/', '\\']).any(|component| component == "..")
+}
+
+fn path_contains_drive_designator(path: &str) -> bool {
+    path.as_bytes()
+        .windows(2)
+        .any(|pair| pair[0].is_ascii_alphabetic() && pair[1] == b':')
+}
+
+fn config_env_pointer_valid(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase()
+        || !characters.all(|character| {
+            character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
+        })
+    {
+        return false;
+    }
+    if name.starts_with("THALA_")
+        || name.starts_with("XDG_")
+        || name.starts_with("GIT_")
+        || matches!(
+            name,
+            "HOME" | "PATH" | "TMPDIR" | "USER" | "LOGNAME" | "CARGO_HOME" | "RUSTUP_HOME"
+        )
+    {
+        return false;
+    }
+    true
+}
+
+/// I-CP2: Copilot must open its argv with `-p {prompt}` and carry `{prompt}` nowhere else.
+fn copilot_prompt_placement_valid(launch_argv: &[String]) -> bool {
+    let occurrences = launch_argv
+        .iter()
+        .map(|part| part.matches("{prompt}").count())
+        .sum::<usize>();
+    occurrences == 1
+        && launch_argv.len() >= 2
+        && launch_argv[0] == "-p"
+        && launch_argv[1] == "{prompt}"
 }
 
 fn known_free_command_argv(
@@ -264,6 +417,8 @@ fn known_free_command_argv(
     let expected: &[&str] = match (harness, kind) {
         (HarnessKind::Pi, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Pi, _) => return false,
+        (HarnessKind::Copilot, HarnessCommandKind::Version) => &["--version"],
+        (HarnessKind::Copilot, _) => return false,
         (_, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Codex, HarnessCommandKind::LoginStatus) => &["login", "status"],
         (HarnessKind::Claude, HarnessCommandKind::LoginStatus) => &["auth", "status"],
@@ -353,11 +508,11 @@ impl AgentPort for HarnessAdapter {
         self.table.harness
     }
 
-    fn discover(
+    fn discover_profiles(
         &self,
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
-        api_profile: Option<&ApiProfileRecord>,
+        api_profiles: &[ApiProfileRecord],
         credential_home: &Path,
     ) -> DiscoveryRecord {
         if table != &self.table {
@@ -367,7 +522,8 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Codex => codex::discover(table, runner),
             HarnessKind::Claude => claude::discover(table, runner),
             HarnessKind::Agy => agy::discover(table, runner),
-            HarnessKind::Pi => pi::discover(table, runner, api_profile, credential_home),
+            HarnessKind::Pi => pi::discover(table, runner, api_profiles, credential_home),
+            HarnessKind::Copilot => copilot::discover(table, runner),
         }
     }
 
@@ -381,6 +537,7 @@ impl AgentPort for HarnessAdapter {
             HarnessKind::Claude => claude::launch_argv(launch, prompt_file),
             HarnessKind::Agy => agy::launch_argv(launch, prompt_file),
             HarnessKind::Pi => pi::launch_argv(launch, prompt_file),
+            HarnessKind::Copilot => copilot::launch_argv(launch, prompt_file),
         }
     }
 
@@ -418,6 +575,14 @@ impl AgentPort for HarnessAdapter {
                 stderr_path,
                 payload_path,
             ),
+            HarnessKind::Copilot => copilot::collect(
+                self.table.identity_pointer.as_deref(),
+                &self.table.markers,
+                &self.table.model_aliases,
+                stdout_path,
+                stderr_path,
+                payload_path,
+            ),
         };
         collected
     }
@@ -429,20 +594,23 @@ impl AgentPort for FakeAgentAdapter {
         self.0.harness
     }
 
-    fn discover(
+    fn discover_profiles(
         &self,
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
-        api_profile: Option<&ApiProfileRecord>,
+        api_profiles: &[ApiProfileRecord],
         credential_home: &Path,
     ) -> DiscoveryRecord {
         if table != &self.0 {
             return crate::discovery::empty_discovery(self.0.harness);
         }
         if table.harness == HarnessKind::Pi {
-            return pi::discover(table, runner, api_profile, credential_home);
+            return pi::discover(table, runner, api_profiles, credential_home);
         }
-        let _ = (api_profile, credential_home);
+        if table.harness == HarnessKind::Copilot {
+            return copilot::discover(table, runner);
+        }
+        let _ = (api_profiles, credential_home);
         let mut signals = BTreeSet::new();
         let mut version = None;
         let mut cli_present = true;
@@ -488,6 +656,7 @@ impl AgentPort for FakeAgentAdapter {
         }
         DiscoveryRecord {
             harness: table.harness,
+            unavailable_reason: None,
             cli_present,
             version,
             available_models: table.models.clone(),
@@ -507,6 +676,9 @@ impl AgentPort for FakeAgentAdapter {
         launch: &LaunchRecord,
         prompt_file: &str,
     ) -> Result<Vec<String>, AgentError> {
+        if self.0.harness == HarnessKind::Copilot {
+            return copilot::launch_argv(launch, prompt_file);
+        }
         let model = launch.agent_model.model.as_str();
         let worktree = launch.worktree_path.as_deref().unwrap_or(&launch.job_home);
         let replacements = [
@@ -523,6 +695,16 @@ impl AgentPort for FakeAgentAdapter {
     fn collect(&self, stdout_path: &str, stderr_path: &str, payload_path: &str) -> CollectedFacts {
         if self.0.harness == HarnessKind::Pi {
             return pi::collect(
+                self.0.identity_pointer.as_deref(),
+                &self.0.markers,
+                &self.0.model_aliases,
+                stdout_path,
+                stderr_path,
+                payload_path,
+            );
+        }
+        if self.0.harness == HarnessKind::Copilot {
+            return copilot::collect(
                 self.0.identity_pointer.as_deref(),
                 &self.0.markers,
                 &self.0.model_aliases,
@@ -659,4 +841,170 @@ fn read_pipe(reader: &mut impl Read) -> Vec<u8> {
 #[cfg(feature = "test-support")]
 fn read_small(path: &str) -> io::Result<Vec<u8>> {
     crate::envelope_io::read_limited_nofollow(Path::new(path), 4 * 1024 * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shipped_table(name: &str) -> HarnessCommandTable {
+        load_harness_command_table(format!(
+            "{}/harness/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    fn pi_argv_with_provider(provider: &str) -> Vec<String> {
+        [
+            "--mode",
+            "json",
+            "--provider",
+            provider,
+            "--model",
+            "{model}",
+            "--no-session",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn provider_placeholder_is_legal_for_pi_launch_argv() {
+        let mut pi = shipped_table("pi");
+        pi.launch_argv = pi_argv_with_provider("{provider}");
+        assert!(harness_table_free_commands_valid(&pi));
+    }
+
+    #[test]
+    fn provider_placeholder_is_rejected_for_non_pi_launch_argv() {
+        for name in ["codex", "claude", "agy"] {
+            let mut table = shipped_table(name);
+            table.launch_argv.push("{provider}".to_owned());
+            assert!(
+                !harness_table_free_commands_valid(&table),
+                "{name} accepted the pi-only {{provider}} placeholder"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_placeholder_is_rejected_in_free_commands() {
+        let mut pi = shipped_table("pi");
+        pi.commands
+            .insert(HarnessCommandKind::Version, vec!["{provider}".to_owned()]);
+        assert!(!harness_table_free_commands_valid(&pi));
+    }
+
+    #[test]
+    fn shipped_pi_launch_argv_uses_provider_placeholder() {
+        let pi = shipped_table("pi");
+        assert_eq!(pi.launch_argv, pi_argv_with_provider("{provider}"));
+        assert!(harness_table_free_commands_valid(&pi));
+    }
+
+    #[test]
+    fn unresolved_provider_placeholder_fails_closed_in_shared_expander() {
+        let argv = vec!["--provider".to_owned(), "{provider}".to_owned()];
+        let error = expand_argv_templates(&argv, &[("{model}", "m")]).unwrap_err();
+        assert!(
+            matches!(error, AgentError::UnknownPlaceholder(ref placeholder) if placeholder == "{provider}"),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    fn config_file(path: &str, env_pointer: Option<&str>) -> HarnessConfigFileRecord {
+        HarnessConfigFileRecord {
+            path: path.to_owned(),
+            contents: "[features]\nplugins = false\n".to_owned(),
+            env_pointer: env_pointer.map(str::to_owned),
+            deployments: Vec::new(),
+        }
+    }
+
+    /// Shipped JSON omits `config_files`. Loading must keep working, and every
+    /// non-codex table stays empty so a required field would fail this test.
+    #[test]
+    fn m5_config_files_default_empty_and_shipped_tables_still_load() {
+        let tables = load_harness_command_tables(format!("{}/harness", env!("CARGO_MANIFEST_DIR")))
+            .expect("shipped harness tables must load when config_files is absent");
+        let names = tables
+            .iter()
+            .map(|table| table.harness)
+            .collect::<BTreeSet<_>>();
+        for required in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Pi,
+        ] {
+            assert!(
+                names.contains(&required),
+                "missing shipped table {required:?}"
+            );
+        }
+        for table in &tables {
+            if table.harness != HarnessKind::Codex {
+                assert!(
+                    table.config_files.is_empty(),
+                    "{:?} config_files must default to empty",
+                    table.harness
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn m5_config_files_reject_absolute_parent_or_duplicate_path() {
+        let mut table = shipped_table("codex");
+        for path in ["/etc/x", "a/../b"] {
+            table.config_files = vec![config_file(path, None)];
+            assert!(
+                !harness_table_free_commands_valid(&table),
+                "accepted unsafe config path {path}"
+            );
+        }
+        table.config_files = vec![
+            config_file("config.toml", None),
+            config_file("config.toml", None),
+        ];
+        assert!(!harness_table_free_commands_valid(&table));
+    }
+
+    #[test]
+    fn m5_wp14_harness_table_rejects_jev_credential_files() {
+        let mut table = shipped_table("codex");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("codex.json");
+
+        for credential_file in ["jev/key", "./jev/key", "other/../jev/key", r".\jev\key"] {
+            table.credential_files = vec![credential_file.to_owned()];
+            std::fs::write(&path, serde_json::to_vec(&table).unwrap()).unwrap();
+            let error = load_harness_command_table(&path).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{credential_file}"
+            );
+        }
+    }
+
+    #[test]
+    fn m5_config_files_env_pointer_must_be_safe_and_consistent() {
+        let mut table = shipped_table("codex");
+        for name in ["THALA_X", "HOME"] {
+            table.config_files = vec![config_file("config.toml", Some(name))];
+            assert!(
+                !harness_table_free_commands_valid(&table),
+                "accepted reserved env pointer {name}"
+            );
+        }
+        table.config_files = vec![
+            config_file("config.toml", Some("CODEX_HOME")),
+            config_file("requirements.toml", Some("OTHER_HOME")),
+        ];
+        assert!(!harness_table_free_commands_valid(&table));
+        table.config_files = vec![config_file("config.toml", Some("CODEX_HOME"))];
+        assert!(harness_table_free_commands_valid(&table));
+    }
 }

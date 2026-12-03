@@ -7,7 +7,7 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
-    process::{Child, Command},
+    process::{Child, Command, Output},
     time::{Duration, Instant},
 };
 use thala_daemon::release;
@@ -26,6 +26,97 @@ impl Drop for Core {
             let _ = child.wait();
         }
     }
+}
+
+/// Runs the read-only release manifest probe of one fixture binary.
+fn run_manifest_probe(binary: &Path) -> std::io::Result<Output> {
+    Command::new(binary).arg("--release-manifest").output()
+}
+
+/// Reads one fixture manifest, retrying only a transient `ETXTBSY` from an inherited writer.
+fn probe_manifest_retrying(
+    binary: &Path,
+    mut probe: impl FnMut(&Path) -> std::io::Result<Output>,
+) -> Output {
+    common::skills::retry_text_file_busy(|| probe(binary)).unwrap()
+}
+
+/// Confirms the installed copy reports the manifest already read from its source binary.
+fn assert_installed_manifest(
+    installed: &Path,
+    manifest: &ReleaseManifestRecord,
+    probe: impl FnMut(&Path) -> std::io::Result<Output>,
+) {
+    let output = probe_manifest_retrying(installed, probe);
+    assert!(output.status.success(), "{output:?}");
+    let installed_manifest: ReleaseManifestRecord = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        &installed_manifest, manifest,
+        "installed release manifest differs from source"
+    );
+}
+
+#[test]
+fn s17c_9_container_fixture_recovers_from_transient_etxtbsy() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("healthy5");
+    release::write_fixture_release(
+        Path::new(env!("CARGO_BIN_EXE_thala-core")),
+        &source,
+        "healthy5",
+    )
+    .unwrap();
+    let mut attempts = 0;
+    let mut probe = |binary: &Path| {
+        attempts += 1;
+        if attempts == 1 {
+            return Err(std::io::Error::from_raw_os_error(libc::ETXTBSY));
+        }
+        run_manifest_probe(binary)
+    };
+
+    let output = probe_manifest_retrying(&source, &mut probe);
+    assert!(output.status.success(), "{output:?}");
+    let manifest: ReleaseManifestRecord = serde_json::from_slice(&output.stdout).unwrap();
+    let installed = root.path().join("installed-thala-core");
+    fs::copy(&source, &installed).unwrap();
+    assert_installed_manifest(&installed, &manifest, &mut probe);
+
+    assert_eq!(
+        attempts, 3,
+        "source probe retries once and installed probe runs once"
+    );
+}
+
+/// Product health window for the F-REL1 hot-switch fixture (§9.4 default is 120).
+/// Five seconds expires under RC load before the same Core records three new ticks.
+fn hot_switch_release_health_secs() -> u64 {
+    120
+}
+
+/// Outer observe bound for that fixture. It must stay strictly above the health window.
+fn hot_switch_observe_deadline_secs() -> u64 {
+    180
+}
+
+/// The hot-switch fixture may widen only its wait. Three ticks, binary identity
+/// and the final Healthy result stay on the product path.
+#[test]
+fn c8_d_hot_switch_health_budget_covers_rc_load() {
+    let health = hot_switch_release_health_secs();
+    let deadline = hot_switch_observe_deadline_secs();
+    assert_eq!(
+        health, 120,
+        "RC load uses the product health window; three ticks and binary identity stay required"
+    );
+    assert_eq!(
+        deadline, 180,
+        "outer deadline must outlast the health window and stay bounded"
+    );
+    assert!(
+        deadline > health,
+        "outer deadline must outlast the health window"
+    );
 }
 
 /// With the container's six capabilities, root cannot open another UID's
@@ -74,8 +165,9 @@ fn c8_d_container_hot_switch_verifies_executable_as_core_uid() {
         .to_string_lossy()
         .into_owned();
     fs::create_dir(&config.paths.release_root).unwrap();
-    // The fixture test-support Core only uses its isolated state directory.
-    config.release_health_secs = 5;
+    // Same acceptance as production: one live Core, matching binary, three new ticks.
+    // The window is the product default so RC load does not roll back first.
+    config.release_health_secs = hot_switch_release_health_secs();
     config.core_uid = Some((23003, 23003));
     config.deployment = thala_daemon::config::DeploymentKind::Container;
     let path = runtime.root.path().join("daemon.json");
@@ -88,10 +180,7 @@ fn c8_d_container_hot_switch_verifies_executable_as_core_uid() {
         let source = runtime.root.path().join(mode);
         release::write_fixture_release(Path::new(env!("CARGO_BIN_EXE_thala-core")), &source, mode)
             .unwrap();
-        let output = Command::new(&source)
-            .arg("--release-manifest")
-            .output()
-            .unwrap();
+        let output = probe_manifest_retrying(&source, run_manifest_probe);
         assert!(output.status.success(), "{output:?}");
         let manifest: ReleaseManifestRecord = serde_json::from_slice(&output.stdout).unwrap();
         let directory =
@@ -103,6 +192,7 @@ fn c8_d_container_hot_switch_verifies_executable_as_core_uid() {
             serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();
+        assert_installed_manifest(&directory.join("thala-core"), &manifest, run_manifest_probe);
         fs::set_permissions(
             directory.join("thala-core"),
             fs::Permissions::from_mode(0o555),
@@ -139,7 +229,7 @@ fn c8_d_container_hot_switch_verifies_executable_as_core_uid() {
     )
     .unwrap();
     let mut child = Core(None);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(hot_switch_observe_deadline_secs());
     loop {
         release::tick(
             &config,

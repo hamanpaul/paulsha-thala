@@ -1,14 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::agents::HarnessCommandTable;
 use serde::{Deserialize, Serialize};
-use thala_domain::agent::{ApiProfileRecord, HarnessKind};
+use thala_domain::agent::{api_profiles_config_error, ApiProfileRecord, HarnessKind};
 use thala_domain::budget::Units;
+use thala_domain::capability::{CapabilityTierSetRecord, ReviewerTierRuleKind};
 use thala_domain::job::{LaunchRecord, UidPoolKind};
+use thala_domain::judgment::JudgmentPoint;
 use thala_domain::persona::Persona;
+use thala_domain::resource::ConcurrencyLimitRecord;
 
 /// All daemon paths are supplied by the caller; library code never consults HOME.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +184,125 @@ pub struct DaemonConfig {
     pub uid_pools: BTreeMap<UidPoolKind, Vec<(u32, u32)>>,
     #[serde(default)]
     pub api_profiles: Vec<ApiProfileRecord>,
+    /// M5（§9.3 第 2 點）：試跑 harness 的外連主機名白名單；launch 時解析成 IP 並記錄。
+    #[serde(default)]
+    pub egress_allowlist: BTreeMap<HarnessKind, Vec<String>>,
+    /// M5（§9.3 第 3 點）：容器內 `/proc/net` 取樣器開關；關閉時判定端得 `NoSamples`。
+    #[serde(default)]
+    pub egress_sampling: bool,
+    // M5 additive（§4.12）。缺欄＝None；壞值 fail-closed：全維 0（禁止派工），daemon 仍可啟動（見 `tolerant_concurrency_limits`）。
+    #[serde(default, deserialize_with = "tolerant_concurrency_limits")]
+    pub concurrency_limits: Option<ConcurrencyLimitRecord>,
+    // M5 first-review quality（§10.4）：build_prompt 的 quality 指示版本。Stage 不變，
+    // 此值只寫進 review_quality.prompt_revision，不改 stage_contract_digest（F-RQ3）。
+    #[serde(default = "default_quality_prompt_revision")]
+    pub quality_prompt_revision: String,
+    // M5 capability tier（§4.12、§10.1）。缺欄＝None／Disabled，既有設定檔與 Local 部署不變；
+    // 容器預設值由 docker/generate-default-config.py 寫入（WP12-10）。
+    #[serde(default)]
+    pub capability_tiers: Option<CapabilityTierSetRecord>,
+    #[serde(default)]
+    pub reviewer_tier_rule: ReviewerTierRuleKind,
+    /// M5 judgment shadow 開關；容器預設值由預設設定產生器提供。
+    #[serde(default)]
+    pub shadow_recording: bool,
+    /// M5：保留 provider 設定列原始 JSON，由 provider table 逐列解析。
+    #[serde(default)]
+    pub judgment_providers: Vec<serde_json::Value>,
+    /// M5：shadow 決策點至 provider id 的路由。
+    #[serde(default)]
+    pub shadow_routes: BTreeMap<JudgmentPoint, String>,
+    #[serde(default = "default_shadow_poll_secs")]
+    pub shadow_poll_secs: u64,
+    #[serde(default = "default_shadow_result_deadline_secs")]
+    pub shadow_result_deadline_secs: u64,
+    #[serde(default = "default_judgment_proxy_port")]
+    pub judgment_proxy_port: u16,
+    #[serde(default = "default_shadow_queue_capacity")]
+    pub shadow_queue_capacity: u32,
+    /// M5 owner 裁決 6：價格表路徑由執行環境注入；缺省時不提供價格表。
+    #[serde(default)]
+    pub price_table_path: Option<PathBuf>,
+    /// Owner commit author emails allowed to validate batched M5 signoffs.
+    #[serde(default)]
+    pub owner_git_identities: Vec<String>,
+    // §11.2：無量測凍結時，approve 子 claim 補 allowance 的上限；Local 預設不補。
+    #[serde(default)]
+    pub child_allowance_cap: Option<thala_domain::child_claim::ChildClaimAllowanceRecord>,
+}
+
+/// §10.1 第 3 點：tier 表的結構驗證。revision 與每列 evidence_revision 去空白後非空、
+/// entries 非空、agent_model 不得重複；不合格即拒絕整份設定（daemon 不啟動）。
+fn validate_capability_tiers(tiers: &CapabilityTierSetRecord) -> io::Result<()> {
+    if tiers.revision.trim().is_empty() {
+        return Err(invalid_config(
+            "capability_tiers.revision must not be empty",
+        ));
+    }
+    if tiers.entries.is_empty() {
+        return Err(invalid_config("capability_tiers.entries must not be empty"));
+    }
+    let mut seen = BTreeSet::new();
+    for entry in &tiers.entries {
+        let model = &entry.agent_model;
+        if entry.evidence_revision.trim().is_empty() {
+            return Err(invalid_config(format!(
+                "capability_tiers evidence_revision for {}:{} must not be empty",
+                model.harness, model.model
+            )));
+        }
+        if !seen.insert(model) {
+            return Err(invalid_config(format!(
+                "capability_tiers duplicate agent_model {}:{}",
+                model.harness, model.model
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// §4.12：解析 `concurrency_limits`。型別不合、未知欄位、非物件，或任一上限為 0（與 `validate()` 對
+/// 並行欄位的 positive 規則一致）皆為壞值，回 Err；`null` 等同未設定。
+fn parse_concurrency_limits(
+    raw: &serde_json::Value,
+) -> Result<Option<ConcurrencyLimitRecord>, String> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let record: ConcurrencyLimitRecord =
+        serde_json::from_value(raw.clone()).map_err(|error| error.to_string())?;
+    let zero_limit = record.global == 0
+        || record.default_per_subscription == 0
+        || record.per_subscription.values().any(|limit| *limit == 0)
+        || record.per_provider.values().any(|limit| *limit == 0);
+    if zero_limit {
+        return Err("concurrency_limits 的上限必須為正整數".into());
+    }
+    Ok(Some(record))
+}
+
+/// 壞值的 fail-closed 替代：全維 0，`effective_concurrency_limit` 因此回 0、不派工。不得退回 None，
+/// 否則授權上限會被整份放寬（例如設定 global 3 卻因 per_provider 壞值被丟棄，授權 9 即生效）。
+fn fail_closed_concurrency_limits() -> ConcurrencyLimitRecord {
+    ConcurrencyLimitRecord {
+        global: 0,
+        default_per_subscription: 0,
+        per_subscription: BTreeMap::new(),
+        per_provider: BTreeMap::new(),
+    }
+}
+
+fn tolerant_concurrency_limits<'de, D>(
+    deserializer: D,
+) -> Result<Option<ConcurrencyLimitRecord>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    match parse_concurrency_limits(&raw) {
+        Ok(limits) => Ok(limits),
+        Err(_) => Ok(Some(fail_closed_concurrency_limits())),
+    }
 }
 
 fn default_discovery_interval_secs() -> u64 {
@@ -214,6 +336,9 @@ fn default_quota_reservation_pct() -> BTreeMap<Persona, u8> {
 fn default_weekly_quota_ttl_secs() -> u64 {
     21_600
 }
+fn default_quality_prompt_revision() -> String {
+    "m5-quality-1".to_owned()
+}
 fn default_release_health_secs() -> u64 {
     120
 }
@@ -225,6 +350,18 @@ fn default_log_file_max_bytes() -> u64 {
 }
 fn default_object_import_timeout_secs() -> u64 {
     120
+}
+fn default_shadow_poll_secs() -> u64 {
+    30
+}
+fn default_shadow_result_deadline_secs() -> u64 {
+    21_600
+}
+fn default_judgment_proxy_port() -> u16 {
+    39_443
+}
+fn default_shadow_queue_capacity() -> u32 {
+    1024
 }
 
 impl RuntimePaths {
@@ -252,6 +389,20 @@ impl RuntimePaths {
 }
 
 impl DaemonConfig {
+    /// 壞的並行上限沿用設定類 doctor 項，提醒修正設定並重啟 daemon。
+    pub fn concurrency_limits_doctor_entry(&self) -> Option<thala_domain::projection::DoctorEntry> {
+        // 解析失敗已正規化為 global=0；缺欄與 null 則仍為 None。
+        self.concurrency_limits
+            .as_ref()
+            .filter(|limits| limits.global == 0)
+            .map(|_| thala_domain::projection::DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::HarnessConfigWriteFailed,
+                claim: None,
+                job: None,
+                detail: "concurrency_limits 設定無效；實際並行上限為 0，停止派工；修正設定後請重啟 daemon。".into(),
+            })
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         self.paths.validate()?;
         if self.repo_dir.trim().is_empty() {
@@ -278,6 +429,12 @@ impl DaemonConfig {
         }
         #[cfg(windows)]
         self.validate_windows_toolchain_paths(&[])?;
+        if let Some(reason) = api_profiles_config_error(&self.api_profiles) {
+            return Err(invalid_config(reason));
+        }
+        if let Some(tiers) = &self.capability_tiers {
+            validate_capability_tiers(tiers)?;
+        }
         Ok(())
     }
 
@@ -361,6 +518,7 @@ pub fn resolve_harness_executables(
             HarnessKind::Claude => "claude",
             HarnessKind::Agy => "agy",
             HarnessKind::Pi => "pi",
+            HarnessKind::Copilot => "copilot",
         };
         let requested = environment
             .iter()
@@ -597,6 +755,313 @@ fn has_cargo_bin_component(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+        ReviewerTierRuleKind,
+    };
+    use thala_domain::resource::ConcurrencyLimitRecord;
+    use thala_domain::trial::ProviderKind;
+
+    /// 不含 `concurrency_limits` 的最小 DaemonConfig JSON（即 M4 舊設定檔的形狀）。
+    fn legacy_config_json() -> Value {
+        json!({
+            "paths": runtime_paths_from(Path::new("/home/thala-test"), Path::new("/data/thala-test")),
+            "repo_dir": "/repo/thala-test",
+            "harness_tables": [],
+            "persona_uids": {},
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 3600,
+            "tick_interval_ms": 100,
+            "worktree_capacity": 2,
+            "job_git_identity": ["Test Agent", "agent@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        })
+    }
+
+    fn parse_with_limits(limits: Value) -> DaemonConfig {
+        let mut raw = legacy_config_json();
+        raw["concurrency_limits"] = limits;
+        serde_json::from_value(raw).expect("壞值不得讓設定載入失敗")
+    }
+
+    #[test]
+    fn concurrency_limits_absent_in_legacy_file_is_none() {
+        let config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        assert_eq!(config.concurrency_limits, None);
+        assert_eq!(config.repo_dir, "/repo/thala-test");
+    }
+
+    #[test]
+    fn owner_git_identities_load_with_deny_unknown_fields_and_default_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let mut value = legacy_config_json();
+        value["owner_git_identities"] = json!(["owner@example.invalid"]);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let config = load_config(&path).expect("設定檔應接受授權欄位");
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["owner_git_identities"],
+            json!(["owner@example.invalid"])
+        );
+
+        let absent: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        assert_eq!(
+            serde_json::to_value(absent).unwrap()["owner_git_identities"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn concurrency_limits_legacy_file_loads_through_load_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        std::fs::write(&path, serde_json::to_vec(&legacy_config_json()).unwrap()).unwrap();
+        let config = load_config(&path).expect("舊設定檔可讀");
+        assert_eq!(config.concurrency_limits, None);
+    }
+
+    #[test]
+    fn concurrency_limits_null_is_none() {
+        assert_eq!(parse_with_limits(Value::Null).concurrency_limits, None);
+    }
+
+    #[test]
+    fn concurrency_limits_valid_record_is_loaded_and_round_trips() {
+        let config = parse_with_limits(json!({
+            "global": 3,
+            "default_per_subscription": 3,
+            "per_provider": {"google_vertex": 2, "anthropic": 3}
+        }));
+        let expected = ConcurrencyLimitRecord {
+            global: 3,
+            default_per_subscription: 3,
+            per_subscription: BTreeMap::new(),
+            per_provider: BTreeMap::from([
+                (ProviderKind::GoogleVertex, 2),
+                (ProviderKind::Anthropic, 3),
+            ]),
+        };
+        assert_eq!(config.concurrency_limits, Some(expected.clone()));
+        let again: DaemonConfig =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(again.concurrency_limits, Some(expected));
+    }
+
+    /// fail-closed 的期望值：全維 0（不派工）。
+    fn fail_closed() -> ConcurrencyLimitRecord {
+        ConcurrencyLimitRecord {
+            global: 0,
+            default_per_subscription: 0,
+            per_subscription: BTreeMap::new(),
+            per_provider: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn concurrency_limits_bad_values_fail_closed_to_zero_limit() {
+        let bad = [
+            json!({"global": 3, "per_provider": {"anthropic": 0}}),
+            json!({"global": -1, "default_per_subscription": 3}),
+            json!({"global": 0, "default_per_subscription": 3}),
+            json!({"global": 3, "default_per_subscription": 0}),
+            json!({"global": 3, "default_per_subscription": 3, "per_provider": {"google_vertex": 0}}),
+            json!({"global": 3, "default_per_subscription": 3, "per_provider": {"anthropic": 0}}),
+            json!({"global": 3, "default_per_subscription": 3, "per_subscription": {"x": 0}}),
+            json!({"global": "3", "default_per_subscription": 3}),
+            json!({"global": 3, "default_per_subscription": 3, "unknown": 1}),
+            json!({"global": 3, "default_per_subscription": 3, "per_provider": {"no_such_provider": 2}}),
+            json!(5),
+        ];
+        for limits in bad {
+            let config = parse_with_limits(limits.clone());
+            assert_eq!(
+                config.concurrency_limits,
+                Some(fail_closed()),
+                "壞值必須 fail-closed（全維 0），不得放寬或停用：{limits}"
+            );
+            assert_eq!(
+                config.repo_dir, "/repo/thala-test",
+                "其他欄位不受影響：{limits}"
+            );
+            let entry = config
+                .concurrency_limits_doctor_entry()
+                .expect("壞設定必須產生 doctor 診斷");
+            assert_eq!(
+                entry.kind,
+                thala_domain::projection::DoctorKind::HarnessConfigWriteFailed
+            );
+            assert!(entry.claim.is_none() && entry.job.is_none());
+            assert!(entry.detail.contains("concurrency_limits"));
+            assert!(entry.detail.contains('0'));
+        }
+    }
+
+    #[test]
+    fn concurrency_limits_absent_null_or_valid_have_no_config_doctor_entry() {
+        let absent: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        for config in [
+            absent,
+            parse_with_limits(Value::Null),
+            parse_with_limits(json!({
+                "global": 3,
+                "default_per_subscription": 3,
+                "per_provider": {"anthropic": 2}
+            })),
+        ] {
+            assert_eq!(config.concurrency_limits_doctor_entry(), None);
+        }
+    }
+
+    #[test]
+    fn concurrency_limits_bad_provider_value_keeps_global_limit_at_zero() {
+        // 壞的 per_provider 不得讓 global 3 被丟棄後放寬（finding：fail-closed）。
+        let config = parse_with_limits(json!({
+            "global": 3,
+            "default_per_subscription": 3,
+            "per_provider": {"anthropic": 0}
+        }));
+        let limits = config
+            .concurrency_limits
+            .expect("壞值保留為 fail-closed 紀錄");
+        assert_eq!(limits.global, 0);
+        assert_eq!(limits.default_per_subscription, 0);
+    }
+
+    #[test]
+    fn concurrency_limits_bad_value_does_not_block_load_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let mut raw = legacy_config_json();
+        raw["concurrency_limits"] = json!({"global": -1, "default_per_subscription": 3});
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let config = load_config(&path).expect("壞值不得讓 daemon 啟動失敗");
+        assert_eq!(config.concurrency_limits, Some(fail_closed()));
+        assert!(config.concurrency_limits_doctor_entry().is_some());
+    }
+
+    fn valid_config() -> DaemonConfig {
+        let temp = if cfg!(windows) {
+            r"C:\Windows\Temp"
+        } else {
+            "/tmp"
+        };
+        serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": temp,
+                "state_db": temp,
+                "runtime_root": temp,
+                "worktree_root": temp,
+                "isolation_root": temp,
+                "job_home_root": temp,
+                "skill_mount_root": temp,
+                "skills_root": temp,
+                "skill_cache_root": temp,
+                "credential_source_home": temp,
+                "monitor_endpoint": temp
+            },
+            "repo_dir": temp,
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 0,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 0,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 0,
+            "retention_secs": 0,
+            "tick_interval_ms": 1,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        }))
+        .expect("valid daemon configuration fixture")
+    }
+
+    fn api_profile(
+        name: &str,
+        endpoint: thala_domain::agent::ApiEndpointKind,
+        models: &[&str],
+    ) -> ApiProfileRecord {
+        ApiProfileRecord {
+            profile: name.into(),
+            endpoint,
+            base_url: "https://example.invalid".into(),
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            key_file: format!("pi/{name}"),
+            unit_kind: thala_domain::budget::BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: BTreeMap::new(),
+        }
+    }
+
+    fn valid_api_profiles() -> Vec<ApiProfileRecord> {
+        let mut vertex = api_profile(
+            "google-vertex",
+            thala_domain::agent::ApiEndpointKind::GoogleVertex,
+            &["gemini-4-argon"],
+        );
+        vertex
+            .provider_env
+            .insert("GOOGLE_CLOUD_PROJECT".into(), "test-project".into());
+        vertex
+            .provider_env
+            .insert("GOOGLE_CLOUD_LOCATION".into(), "us-central1".into());
+        vec![
+            api_profile(
+                "anthropic",
+                thala_domain::agent::ApiEndpointKind::Anthropic,
+                &["claude-haiku-5-5"],
+            ),
+            vertex,
+        ]
+    }
+
+    #[test]
+    fn s17_1_duplicate_model_or_unknown_provider_env_refused() {
+        let mut duplicate_model = valid_config();
+        let mut profiles = valid_api_profiles();
+        profiles[1].models = profiles[0].models.clone();
+        duplicate_model.api_profiles = profiles;
+        let error = duplicate_model
+            .validate()
+            .expect_err("同一 model 不可屬於兩個 profile");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error
+            .to_string()
+            .contains("API model is assigned to multiple profiles"));
+
+        let mut unknown_provider_env = valid_config();
+        let mut profiles = valid_api_profiles();
+        profiles[1]
+            .provider_env
+            .insert("UNKNOWN_PROVIDER_SETTING".into(), "value".into());
+        unknown_provider_env.api_profiles = profiles;
+        assert_eq!(
+            unknown_provider_env.validate().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let mut valid_profiles_config = valid_config();
+        valid_profiles_config.api_profiles = valid_api_profiles();
+        assert!(valid_profiles_config.validate().is_ok());
+
+        assert!(valid_config().validate().is_ok());
+    }
 
     #[test]
     fn verbatim_prefix_is_removed_for_display_paths() {
@@ -612,5 +1077,257 @@ mod tests {
             strip_verbatim_prefix(r"C:\tools\codex.exe"),
             r"C:\tools\codex.exe"
         );
+    }
+
+    // 最小 DaemonConfig JSON（欄位與 db.rs 既有 fixture 同形）；只做反序列化，不碰磁碟。
+    fn minimal_daemon_config_value() -> serde_json::Value {
+        serde_json::json!({
+            "paths": {
+                "state_dir": "state",
+                "state_db": "state/state.db",
+                "runtime_root": "runtime",
+                "worktree_root": "worktrees",
+                "isolation_root": "isolation",
+                "job_home_root": "homes",
+                "skill_mount_root": "skill-mounts",
+                "skills_root": "skills",
+                "skill_cache_root": "skill-cache",
+                "credential_source_home": "credentials",
+                "monitor_endpoint": "monitor"
+            },
+            "repo_dir": "repo",
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": [23004, 23004],
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "local"
+        })
+    }
+
+    #[test]
+    fn quality_prompt_revision_defaults_to_m5_quality_1_when_key_omitted() {
+        let value = minimal_daemon_config_value();
+        assert!(value.get("quality_prompt_revision").is_none());
+        let config: DaemonConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(config.quality_prompt_revision, "m5-quality-1");
+    }
+
+    #[test]
+    fn quality_prompt_revision_uses_configured_value_when_key_present() {
+        let mut value = minimal_daemon_config_value();
+        value["quality_prompt_revision"] = serde_json::json!("rev-custom");
+        let config: DaemonConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(config.quality_prompt_revision, "rev-custom");
+    }
+
+    /// m5-owner-63 定案表（evidence_source＝OwnerAssignment，revision＝m5-owner-63）。
+    fn owner_63_tier_table() -> CapabilityTierSetRecord {
+        let entry = |harness: &str, model: &str, tier| ModelCapabilityRecord {
+            agent_model: AgentModel {
+                harness: harness.into(),
+                model: model.into(),
+            },
+            tier,
+            evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "m5-owner-63".into(),
+        };
+        CapabilityTierSetRecord {
+            revision: "m5-owner-63".into(),
+            entries: vec![
+                entry("claude", "claude-haiku-5-5", CapabilityTierKind::Tier1),
+                entry("copilot", "mai-code-1.1-flash", CapabilityTierKind::Tier1),
+                entry("pi", "gemini-4-argon", CapabilityTierKind::Tier2),
+                entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier3),
+            ],
+        }
+    }
+
+    fn config_with_tiers(tiers: Option<CapabilityTierSetRecord>) -> DaemonConfig {
+        let mut config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        config.capability_tiers = tiers;
+        config
+    }
+
+    fn write_config_file(directory: &Path, raw: &Value) -> PathBuf {
+        let path = directory.join("daemon.json");
+        std::fs::write(&path, serde_json::to_vec(raw).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn m5_wp14_config_judgment_fields_default_on_legacy_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config_file(directory.path(), &legacy_config_json());
+
+        let config = load_config(&path).expect("舊設定檔可讀");
+        assert!(!config.shadow_recording);
+        assert!(config.judgment_providers.is_empty());
+        assert!(config.shadow_routes.is_empty());
+        assert_eq!(config.shadow_poll_secs, 30);
+        assert_eq!(config.shadow_result_deadline_secs, 21_600);
+        assert_eq!(config.judgment_proxy_port, 39_443);
+        assert_eq!(config.shadow_queue_capacity, 1024);
+        assert_eq!(config.price_table_path, None);
+    }
+
+    #[test]
+    fn m5_wp14_config_judgment_provider_row_with_unknown_key_still_loads() {
+        let mut raw = legacy_config_json();
+        raw["judgment_providers"] = json!([{
+            "provider_id": "jev",
+            "bogus": "kept for per-row parsing"
+        }]);
+
+        let config: DaemonConfig = serde_json::from_value(raw).expect("row stays raw JSON");
+        assert_eq!(
+            config.judgment_providers[0]["bogus"],
+            "kept for per-row parsing"
+        );
+    }
+
+    #[test]
+    fn m5_wp14_config_shadow_routes_round_trip() {
+        let mut raw = legacy_config_json();
+        raw["shadow_routes"] = json!({
+            "task_type_and_default_workflow": "jev",
+            "sizing_and_usage_forecast": "jev",
+            "agent_model_selection": "jev",
+            "review_finding_classification": "jev"
+        });
+        let config: DaemonConfig = serde_json::from_value(raw).expect("four routes load");
+
+        assert_eq!(config.shadow_routes.len(), 4);
+        assert!(config
+            .shadow_routes
+            .values()
+            .all(|provider| provider == "jev"));
+        let encoded = serde_json::to_value(&config).unwrap();
+        let decoded: DaemonConfig = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.shadow_routes, config.shadow_routes);
+        assert_eq!(
+            decoded
+                .shadow_routes
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                JudgmentPoint::TaskTypeAndDefaultWorkflow,
+                JudgmentPoint::SizingAndUsageForecast,
+                JudgmentPoint::AgentModelSelection,
+                JudgmentPoint::ReviewFindingClassification,
+            ])
+        );
+    }
+
+    #[test]
+    fn m5_tier_config_absent_in_legacy_file_defaults_disabled() {
+        let config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        assert_eq!(config.capability_tiers, None);
+        assert_eq!(config.reviewer_tier_rule, ReviewerTierRuleKind::Disabled);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config_file(directory.path(), &legacy_config_json());
+        let loaded = load_config(&path).expect("舊設定檔可讀");
+        assert_eq!(loaded.capability_tiers, None);
+        assert_eq!(loaded.reviewer_tier_rule, ReviewerTierRuleKind::Disabled);
+    }
+
+    #[test]
+    fn m5_tier_config_round_trips_owner_table() {
+        let mut raw = legacy_config_json();
+        raw["capability_tiers"] = serde_json::to_value(owner_63_tier_table()).unwrap();
+        raw["reviewer_tier_rule"] = json!("reviewer_above_builder");
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config_file(directory.path(), &raw);
+
+        let loaded = load_config(&path).expect("owner 表可讀");
+        assert_eq!(loaded.capability_tiers, Some(owner_63_tier_table()));
+        assert_eq!(
+            loaded.reviewer_tier_rule,
+            ReviewerTierRuleKind::ReviewerAboveBuilder
+        );
+        let tiers = loaded.capability_tiers.as_ref().unwrap();
+        assert!(tiers.entries.iter().all(|entry| {
+            entry.evidence_source == CapabilityEvidenceKind::OwnerAssignment
+                && entry.evidence_revision == "m5-owner-63"
+        }));
+        assert!(tiers
+            .entries
+            .iter()
+            .all(|entry| entry.agent_model.harness != "codex"));
+
+        let again: DaemonConfig =
+            serde_json::from_value(serde_json::to_value(&loaded).unwrap()).unwrap();
+        assert_eq!(again, loaded);
+    }
+
+    #[test]
+    fn m5_tier_config_duplicate_agent_model_refused() {
+        let mut table = owner_63_tier_table();
+        let mut duplicate = table.entries[0].clone();
+        duplicate.tier = CapabilityTierKind::Tier2;
+        table.entries.push(duplicate);
+        assert!(config_with_tiers(Some(table)).validate().is_err());
+        assert!(config_with_tiers(Some(owner_63_tier_table()))
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn m5_tier_config_empty_evidence_revision_refused() {
+        for blank in ["", "   "] {
+            let mut table = owner_63_tier_table();
+            table.entries[1].evidence_revision = blank.into();
+            assert!(
+                config_with_tiers(Some(table)).validate().is_err(),
+                "evidence_revision {blank:?} 必須拒絕"
+            );
+        }
+        assert!(config_with_tiers(Some(owner_63_tier_table()))
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn m5_tier_config_empty_revision_refused() {
+        for blank in ["", "  "] {
+            let mut table = owner_63_tier_table();
+            table.revision = blank.into();
+            assert!(
+                config_with_tiers(Some(table)).validate().is_err(),
+                "表 revision {blank:?} 必須拒絕"
+            );
+        }
+        assert!(config_with_tiers(Some(owner_63_tier_table()))
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn m5_tier_config_empty_entries_refused() {
+        let mut table = owner_63_tier_table();
+        table.entries.clear();
+        assert!(config_with_tiers(Some(table)).validate().is_err());
+    }
+
+    #[test]
+    fn m5_tier_config_reviewer_rule_without_table_is_accepted_at_validate() {
+        // §10.1 第 2 點：從未載入 tier 表＝全部未知，由選模 blocked 呈現，不在設定載入時拒絕。
+        let mut config = config_with_tiers(None);
+        config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        assert!(config.validate().is_ok());
     }
 }

@@ -90,6 +90,7 @@ fn launched_record(
             seq: Seq(0),
         }),
         quota: None,
+        quality: None,
     }
 }
 
@@ -562,8 +563,16 @@ fn s12_api_budget_insert_sets_kilo_tokens_and_dispatches_pi_job() {
 
     let record = pi_dispatch_record(&facts, &claim_budget, "api-budget-public-entry");
     assert_eq!(
-        dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100)),)
-            .unwrap(),
+        dispatch_job_with_api_budget(
+            &connection,
+            &record,
+            8,
+            10,
+            Some("p"),
+            Some(Units(100)),
+            &common::m3::pi_provider_mapping(&record.job.agent_model),
+        )
+        .unwrap(),
         DispatchOutcome::Dispatched
     );
     assert_eq!(
@@ -592,8 +601,16 @@ fn s12_api_reservation_released_when_ready_pi_job_is_superseded_or_cancelled() {
         };
         let record = pi_dispatch_record(&facts, &claim_budget, name);
         assert_eq!(
-            dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100)),)
-                .unwrap(),
+            dispatch_job_with_api_budget(
+                &connection,
+                &record,
+                8,
+                10,
+                Some("p"),
+                Some(Units(100)),
+                &common::m3::pi_provider_mapping(&record.job.agent_model),
+            )
+            .unwrap(),
             DispatchOutcome::Dispatched
         );
 
@@ -638,8 +655,16 @@ fn s12_api_reservation_release_failure_rolls_back_supersede() {
     insert_budget(&connection, &api_budget("p", 1, 100)).unwrap();
     let record = pi_dispatch_record(&facts, &claim_budget, "api-release-rollback");
     assert_eq!(
-        dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100)),)
-            .unwrap(),
+        dispatch_job_with_api_budget(
+            &connection,
+            &record,
+            8,
+            10,
+            Some("p"),
+            Some(Units(100)),
+            &common::m3::pi_provider_mapping(&record.job.agent_model),
+        )
+        .unwrap(),
         DispatchOutcome::Dispatched
     );
     connection
@@ -680,8 +705,16 @@ fn s12_api_launch_harvest_usage_settlement_and_release_are_one_transaction() {
 
     let successful = pi_dispatch_record(&facts, &claim_budget, "api-settle-ok");
     assert_eq!(
-        dispatch_job_with_api_budget(&connection, &successful, 8, 10, Some("p"), Some(Units(100)),)
-            .unwrap(),
+        dispatch_job_with_api_budget(
+            &connection,
+            &successful,
+            8,
+            10,
+            Some("p"),
+            Some(Units(100)),
+            &common::m3::pi_provider_mapping(&successful.job.agent_model),
+        )
+        .unwrap(),
         DispatchOutcome::Dispatched
     );
     let successful_harvest = launched_record(
@@ -813,6 +846,7 @@ fn s12_api_launch_harvest_usage_settlement_and_release_are_one_transaction() {
         22,
         Some("p"),
         Some(Units(100)),
+        &common::m3::pi_provider_mapping(&unobservable.job.agent_model),
     )
     .unwrap();
     let unobservable_harvest = launched_record(
@@ -841,8 +875,16 @@ fn s12_api_launch_harvest_usage_settlement_and_release_are_one_transaction() {
     );
 
     let overrun = pi_dispatch_record(&facts, &claim_budget, "api-settle-overrun");
-    dispatch_job_with_api_budget(&connection, &overrun, 8, 24, Some("p"), Some(Units(100)))
-        .unwrap();
+    dispatch_job_with_api_budget(
+        &connection,
+        &overrun,
+        8,
+        24,
+        Some("p"),
+        Some(Units(100)),
+        &common::m3::pi_provider_mapping(&overrun.job.agent_model),
+    )
+    .unwrap();
     let overrun_harvest = launched_record(
         &connection,
         &overrun,
@@ -896,7 +938,16 @@ fn s12_api_harvest_recomputes_pre_recorded_overrun_and_is_idempotent() {
     let (connection, facts, claim_budget) = seeded_m3(4);
     insert_budget(&connection, &api_budget("p", 1, 200)).unwrap();
     let record = pi_dispatch_record(&facts, &claim_budget, "api-usage-pre-recorded");
-    dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100))).unwrap();
+    dispatch_job_with_api_budget(
+        &connection,
+        &record,
+        8,
+        10,
+        Some("p"),
+        Some(Units(100)),
+        &common::m3::pi_provider_mapping(&record.job.agent_model),
+    )
+    .unwrap();
     let harvest = launched_record(
         &connection,
         &record,
@@ -986,8 +1037,16 @@ fn s12_api_harvest_recomputes_pre_recorded_overrun_and_is_idempotent() {
 
     let next = pi_dispatch_record(&facts, &claim_budget, "api-usage-after-overrun");
     assert_eq!(
-        dispatch_job_with_api_budget(&connection, &next, 8, 21, Some("p"), Some(Units(100)))
-            .unwrap(),
+        dispatch_job_with_api_budget(
+            &connection,
+            &next,
+            8,
+            21,
+            Some("p"),
+            Some(Units(100)),
+            &common::m3::pi_provider_mapping(&next.job.agent_model)
+        )
+        .unwrap(),
         DispatchOutcome::BudgetExhausted
     );
     assert_eq!(
@@ -1031,7 +1090,16 @@ fn m4_vendor_api_usage_units_count_cache_write_and_read_tokens() {
     let (connection, facts, claim_budget) = seeded_m3(4);
     insert_budget(&connection, &api_budget("p", 1, 200)).unwrap();
     let record = pi_dispatch_record(&facts, &claim_budget, "api-usage-cache");
-    dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100))).unwrap();
+    dispatch_job_with_api_budget(
+        &connection,
+        &record,
+        8,
+        10,
+        Some("p"),
+        Some(Units(100)),
+        &common::m3::pi_provider_mapping(&record.job.agent_model),
+    )
+    .unwrap();
     let harvest = launched_record(
         &connection,
         &record,
@@ -1182,8 +1250,16 @@ fn s12_observable_api_harvest_keeps_candidate_paths_and_rolls_back_as_one_transa
             "observable-api-harvest"
         };
         let record = pi_dispatch_record(&facts, &claim_budget, name);
-        dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100)))
-            .unwrap();
+        dispatch_job_with_api_budget(
+            &connection,
+            &record,
+            8,
+            10,
+            Some("p"),
+            Some(Units(100)),
+            &common::m3::pi_provider_mapping(&record.job.agent_model),
+        )
+        .unwrap();
         let mut harvest = launched_record(
             &connection,
             &record,
@@ -1336,8 +1412,16 @@ fn s12_api_harvest_failures_roll_back_usage_ledger_and_terminal_state() {
         let (connection, facts, claim_budget) = seeded_m3(4);
         insert_budget(&connection, &api_budget("p", 1, 100)).unwrap();
         let record = pi_dispatch_record(&facts, &claim_budget, &format!("api-fail-{failed_kind}"));
-        dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100)))
-            .unwrap();
+        dispatch_job_with_api_budget(
+            &connection,
+            &record,
+            8,
+            10,
+            Some("p"),
+            Some(Units(100)),
+            &common::m3::pi_provider_mapping(&record.job.agent_model),
+        )
+        .unwrap();
         let harvest = launched_record(
             &connection,
             &record,
@@ -1405,7 +1489,16 @@ fn s17c_10_cancel_before_clear_launch_pending_releases_uid_and_api_reservations(
     let (connection, facts, claim_budget) = seeded_m3(4);
     insert_budget(&connection, &api_budget("p", 1, 100)).unwrap();
     let record = pi_dispatch_record(&facts, &claim_budget, "cancel-before-clear");
-    dispatch_job_with_api_budget(&connection, &record, 8, 10, Some("p"), Some(Units(100))).unwrap();
+    dispatch_job_with_api_budget(
+        &connection,
+        &record,
+        8,
+        10,
+        Some("p"),
+        Some(Units(100)),
+        &common::m3::pi_provider_mapping(&record.job.agent_model),
+    )
+    .unwrap();
     assert!(begin_launch_with_uid_pool(
         &connection,
         &record.job.r#ref,
@@ -2203,6 +2296,7 @@ fn s12_api_budget_version_parser_handles_v_prefixed_profiles_and_skips_malformed
                 10,
                 Some(profile),
                 Some(Units(50)),
+                &common::m3::pi_provider_mapping(&record.job.agent_model),
             )
             .unwrap(),
             DispatchOutcome::Dispatched,

@@ -236,7 +236,11 @@ fn unhealthy_doctor(entries: &[DoctorEntry]) -> Option<&'static str> {
         let detail = match entry.kind {
             DoctorKind::CoreRestartsExhausted => "doctor 有 CoreRestartsExhausted",
             DoctorKind::ReleaseIncompatible => "doctor 有 ReleaseIncompatible",
-            DoctorKind::DockerApiReachable => "doctor 有 DockerApiReachable",
+            // M5 出關整合修正包 P10a：docker 探測沒有結果時的 `warning:` 提示沿用 DockerApiReachable，
+            // 不代表可連線，不得讓 health 轉為 unhealthy；可連線與確認時的項目都以 `error:` 開頭。
+            DoctorKind::DockerApiReachable if entry.detail.starts_with("error:") => {
+                "doctor 有 DockerApiReachable"
+            }
             _ => continue,
         };
         return Some(detail);
@@ -365,6 +369,28 @@ mod tests {
             .expect("Core must obtain the daemon-owned snapshot through monitor Doctor");
             assert_eq!(unhealthy_doctor(&doctor), expected);
         }
+    }
+
+    /// M5 出關整合修正包 P10a：DockerApiReachable 只有 `error:` 明細（可連線或已確認）才讓 health 不健康；
+    /// 探測沒有結果的 `warning:` 提示不影響 health。
+    #[test]
+    fn m5_p10a_docker_probe_warning_does_not_make_health_unhealthy() {
+        let entry = |detail: &str| DoctorEntry {
+            kind: DoctorKind::DockerApiReachable,
+            claim: None,
+            job: None,
+            detail: detail.into(),
+        };
+        assert_eq!(
+            unhealthy_doctor(&[entry("error: Docker API is reachable from this container")]),
+            Some("doctor 有 DockerApiReachable")
+        );
+        assert_eq!(
+            unhealthy_doctor(&[entry(
+                "warning: Docker API probe did not complete (store busy)"
+            )]),
+            None
+        );
     }
 
     #[test]

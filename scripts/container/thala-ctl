@@ -20,7 +20,7 @@ thala_ctl_load_env
 thala_ctl_main_help() {
   cat <<'EOF'
 OK thala-ctl <子命令>
-子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup upgrade-image rollback-image
+子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image
 EOF
 }
 
@@ -38,6 +38,7 @@ thala_ctl_wp11_stub() {
 main() {
   local cmd="${1:-help}"
   shift || true
+  thala_ctl_ops_hook "$cmd" "$@"
   case "$cmd" in
     help|-h|--help) thala_ctl_main_help ;;
     build) thala_ctl_build "$@" ;;
@@ -55,9 +56,37 @@ main() {
     sync-skills) thala_ctl_sync_skills "$@" ;;
     seed-repo) thala_ctl_seed_repo "$@" ;;
     volume-key) thala_ctl_volume_key "$@" ;;
-    disk-guard) thala_ctl_disk_guard "$@" ;;
+    disk-guard)
+      if (($# > 0)); then
+        ( thala_ctl_disk_guard "$@" )
+        exit $?
+      fi
+      local disk_guard_status=0
+      ( thala_ctl_disk_guard "$@" ) || disk_guard_status=$?
+      if ! thala_ctl_ops_record_disk_guard "$disk_guard_status"; then
+        printf 'FAILED 無法寫入 disk-guard 執行紀錄\n' >&2
+        exit 4
+      fi
+      exit "$disk_guard_status"
+      ;;
     doctor) thala_ctl_doctor "$@" ;;
     replace) thala_ctl_replace "$@" ;;
+    advance-target) thala_ctl_advance_target "$@" ;;
+    m5)
+      case "${1:-}" in
+        egress-verdict)
+          shift || true
+          thala_ctl_egress_verdict "$@"
+          ;;
+        egress-capture)
+          shift || true
+          thala_ctl_egress_capture "$@"
+          ;;
+        *)
+          thala_ctl_m5 "$@"
+          ;;
+      esac
+      ;;
     restore-backup|upgrade-image|rollback-image)
       if declare -F "thala_ctl_${cmd//-/_}" >/dev/null 2>&1; then
         "thala_ctl_${cmd//-/_}" "$@"
@@ -71,6 +100,13 @@ main() {
       ;;
   esac
 }
+
+# watch is a long-running stream. One-shot capture would hide every live alert
+# until the process exits, including a successfully gated low-disk warning.
+if [[ "${1:-}" == m5 && "${2:-}" == watch ]]; then
+  main "$@"
+  exit $?
+fi
 
 # Every entry point emits a verdict, including unhandled Docker exits 1/125.
 thala_ctl_output=""

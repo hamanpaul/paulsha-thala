@@ -1,0 +1,1 @@
+- M5 R105-F11 F10 binary 遇到 F10 之前的舊格式生效凍結（沒有內嵌量測輸入）時，launch gate 關閉、不判定試跑暫停、限流期限仍依舊凍結的包絡門檻計算，不再讓 Core tick 與 daemon 迴圈整體失敗；v7 生效中 upgrade-image 的 rc-subset 因此可以通過（維持 R101-F2 的切換順序）。

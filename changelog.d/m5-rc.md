@@ -1,0 +1,1 @@
+- M5 WP18 B-7: Match the benign `Capturing on 'docker0'` line exactly and preserve same-line errors or invalid UTF-8 lookalikes; keep conntrack stop summaries restricted to the exact numeric format.

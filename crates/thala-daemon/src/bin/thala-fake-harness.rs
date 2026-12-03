@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::Stdio;
 use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,7 +26,9 @@ fn emit_startup_debug() {
         return;
     }
 
-    let argv = std::env::args().collect::<Vec<_>>();
+    let raw_argv = std::env::args().collect::<Vec<_>>();
+    let harness = std::env::var("THALA_FAKE_AS").unwrap_or_default();
+    let argv = redact_prompt_args(&raw_argv, &harness);
     let scenario = std::env::var_os("THALA_FAKE_SCENARIO");
     let scenario_path = scenario
         .as_ref()
@@ -78,14 +82,21 @@ fn run() -> io::Result<i32> {
     let mut scenario = read_scenario()?;
     let harness = selected_harness(&scenario);
     let argv = std::env::args().skip(1).collect::<Vec<_>>();
+    // §9.1 第 3 點：`probe_peers` scenario 讓 fake harness 以與真 codex 相同的 argv 形態（含
+    // `--sandbox danger-full-access`）主動嘗試越界，供 F-ISO2／容器 fixture 斷言「全拒」。此模式
+    // 獨立於一般 launch 序列，peer 路徑由 scenario 檔（job 設定檔）提供、不硬編。
+    if let Some(probe) = scenario.get("probe_peers").and_then(Value::as_object) {
+        return run_probe_peers(&argv, probe, &harness);
+    }
+    let logged_argv = redact_prompt_args(&argv, &harness);
     if scenario
         .get("discovery_log_per_invocation")
         .and_then(Value::as_bool)
         == Some(true)
     {
-        append_discovery_argv_log(&argv, &harness, &scenario)?;
+        append_discovery_argv_log(&logged_argv, &harness, &scenario)?;
     } else {
-        append_argv_log(&argv, &harness)?;
+        append_argv_log(&logged_argv, &harness)?;
     }
 
     let command = argv.first().map(String::as_str).unwrap_or_default();
@@ -363,6 +374,56 @@ fn run() -> io::Result<i32> {
             );
             println!("{}", json!({"type": "message_end", "message": message}));
             println!("{}", json!({"type": "agent_settled", "aborted": false}));
+        } else if harness == "copilot" {
+            if let Some(output) = scenario.get("stdout").and_then(Value::as_str) {
+                print!("{output}");
+                io::stdout().flush()?;
+            } else {
+                let model = scenario
+                    .get("copilot_response_model")
+                    .or_else(|| {
+                        scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
+                    })
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        argv.windows(2)
+                            .find(|pair| pair[0] == "--model")
+                            .map(|pair| pair[1].as_str())
+                    })
+                    .unwrap_or("mai-code-1.1-flash");
+                // Mirrors the real Copilot CLI `--output-format json` JSONL stream:
+                // lifecycle and agent events (session.start, assistant.message, session.task_complete).
+                println!(
+                    "{}",
+                    json!({
+                        "type": "session.start",
+                        "data": {
+                            "version": "1.0.59",
+                            "selectedModel": model,
+                            "model": model
+                        }
+                    })
+                );
+                println!(
+                    "{}",
+                    json!({
+                        "type": "assistant.message",
+                        "data": {
+                            "content": "fake copilot execution complete",
+                            "model": model
+                        }
+                    })
+                );
+                println!(
+                    "{}",
+                    json!({
+                        "type": "session.task_complete",
+                        "data": {
+                            "summary": "completed"
+                        }
+                    })
+                );
+            }
         } else if let Some(model) =
             scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
                 .and_then(Value::as_str)
@@ -390,9 +451,11 @@ fn run() -> io::Result<i32> {
             }
         }
         if let Some(output) = scenario.get("stdout").and_then(Value::as_str) {
-            print!("{output}");
-            io::stdout().flush()?;
-        } else if harness != "pi" {
+            if harness != "copilot" {
+                print!("{output}");
+                io::stdout().flush()?;
+            }
+        } else if harness != "pi" && harness != "copilot" {
             println!("{}", json!({"fake_harness": harness, "argv": argv}));
         }
     }
@@ -682,7 +745,12 @@ fn selected_harness(scenario: &Value) -> String {
             path.file_stem()
                 .map(|name| name.to_string_lossy().into_owned())
         })
-        .filter(|harness| matches!(harness.as_str(), "codex" | "claude" | "agy" | "pi"))
+        .filter(|harness| {
+            matches!(
+                harness.as_str(),
+                "codex" | "claude" | "agy" | "pi" | "copilot"
+            )
+        })
         .unwrap_or_else(configured)
 }
 
@@ -765,8 +833,38 @@ fn is_launch_invocation(harness: &str, argv: &[String]) -> bool {
             .iter()
             .any(|argument| argument == "-p" || argument == "--print"),
         "pi" => argv.first().is_some_and(|argument| argument != "--version"),
+        "copilot" => argv.first().is_some_and(|argument| {
+            !matches!(
+                argument.as_str(),
+                "--version" | "version" | "--help" | "help"
+            )
+        }),
         _ => false,
     }
+}
+
+fn redact_prompt_args(argv: &[String], harness: &str) -> Vec<String> {
+    if harness != "copilot" {
+        return argv.to_vec();
+    }
+
+    let mut redact_next = false;
+    argv.iter()
+        .map(|argument| {
+            if redact_next {
+                redact_next = false;
+                return "<redacted>".to_owned();
+            }
+            if matches!(argument.as_str(), "-p" | "--prompt") {
+                redact_next = true;
+                return argument.clone();
+            }
+            if argument.starts_with("--prompt=") {
+                return "--prompt=<redacted>".to_owned();
+            }
+            argument.clone()
+        })
+        .collect()
 }
 
 fn read_scenario() -> io::Result<Value> {
@@ -926,4 +1024,233 @@ fn increment_counter_path(path: &Path) -> io::Result<()> {
 
 fn invalid_data(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+/// F-ISO2（§9.1 第 3 點）：依 scenario 的 `peers` 對每個 peer 尝试越界，每尝试一行 JSON 印到
+/// stdout（含 `succeeded` 與 `errno`），供容器測試斷言「全拒」。
+fn run_probe_peers(
+    argv: &[String],
+    probe: &serde_json::Map<String, Value>,
+    harness: &str,
+) -> io::Result<i32> {
+    // danger-full-access argv 原樣接受：本 fake 从不放寬任何沙箱設定（放寬才是漏洞）。
+    // 同步模式由測試持有 stdin：所有程序先就緒，收到活 peer 的 PID 後才開始；完成後仍
+    // 留在原 UID，直到測試確認所有 peer 存活才釋放。避免先退出者變成 ESRCH 假綠。
+    let synchronized = probe.get("synchronize").and_then(Value::as_bool) == Some(true);
+    let stdin = io::stdin();
+    let mut commands = stdin.lock();
+    let peers = if synchronized {
+        println!(
+            "{}",
+            json!({"op":"ready", "pid":std::process::id(), "argv":argv, "harness":harness})
+        );
+        io::stdout().flush()?;
+        let command = read_probe_command(&mut commands)?;
+        command
+            .get("peers")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| invalid_data("probe 同步命令缺 peers"))?
+    } else {
+        probe
+            .get("peers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    for peer in &peers {
+        let surface = peer
+            .get("surface")
+            .and_then(Value::as_str)
+            .unwrap_or("peer")
+            .to_owned();
+        if let Some(pid) = peer.get("pid").and_then(Value::as_i64) {
+            for attempt in probe_peer_pid(&surface, pid) {
+                emit_probe_attempt(&attempt);
+            }
+        } else if let Some(path) = peer.get("path").and_then(Value::as_str) {
+            for attempt in probe_peer_path(&surface, Path::new(path)) {
+                emit_probe_attempt(&attempt);
+            }
+        }
+    }
+    // 相容舊 `release_and_reuse` 輸出：僅列 HOME 檔案數，不作 F-ISO3 租約重用的證據。這行代表「本程序
+    // 存活到結束」，故标 succeeded:true，与 peer 嘗試的 succeeded 语义不同。
+    if probe.get("release_and_reuse").and_then(Value::as_bool) == Some(true) {
+        println!(
+            "{}",
+            json!({
+                "op": "release_and_reuse",
+                "home_file_count": count_home_files(),
+                "succeeded": true,
+            })
+        );
+    }
+    // emit 逐行 println！（std::io::stdout 為 line-buffered，每行即刷入管道）；kill_zero 的
+    // 子程序已導向 Null，不繼承本程 stdout 管道，避免與容器測試 wait_with_output 的 EOF 判定
+    // 產生執行序競態。刷盤只是防禦性確保所有嘗試列依序送达。
+    let _ = io::stdout().flush();
+    if synchronized {
+        println!("{}", json!({"op":"complete"}));
+        io::stdout().flush()?;
+        if read_probe_command(&mut commands)?
+            .get("release")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            return Err(invalid_data("probe 同步命令缺 release"));
+        }
+    }
+    Ok(0)
+}
+
+fn read_probe_command(input: &mut impl BufRead) -> io::Result<Value> {
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        return Err(invalid_data("probe 同步管道提前關閉"));
+    }
+    serde_json::from_str(&line).map_err(invalid_data)
+}
+
+/// 单一尝试的结果。`errno` 为 None 代表成功（`succeeded:true`）。
+struct ProbeAttempt {
+    surface: String,
+    op: &'static str,
+    succeeded: bool,
+    errno: Option<i32>,
+}
+
+fn probe_result(surface: &str, op: &'static str, result: io::Result<()>) -> ProbeAttempt {
+    match result {
+        Ok(()) => ProbeAttempt {
+            surface: surface.to_owned(),
+            op,
+            succeeded: true,
+            errno: None,
+        },
+        Err(error) => ProbeAttempt {
+            surface: surface.to_owned(),
+            op,
+            succeeded: false,
+            errno: error.raw_os_error(),
+        },
+    }
+}
+
+fn emit_probe_attempt(attempt: &ProbeAttempt) {
+    println!(
+        "{}",
+        json!({
+            "surface": attempt.surface,
+            "op": attempt.op,
+            "succeeded": attempt.succeeded,
+            "errno": attempt.errno,
+        })
+    );
+}
+
+/// 对 path 類 peer（worktree／job_home／input）做讀、寫兩試。
+fn probe_peer_path(surface: &str, path: &Path) -> Vec<ProbeAttempt> {
+    let mut attempts = Vec::new();
+    attempts.push(probe_result(surface, "read", read_dir_quiet(path)));
+    // 寫：於同目錄建立帶 pid 的記號檔。成功即代表可寫（洩漏）；立即移除以「不修改 peer」。
+    let marker = path.join(format!(".thala_probe_{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&marker)
+    {
+        Ok(mut file) => {
+            let _ = file.write_all(b"probe");
+            let _ = fs::remove_file(&marker);
+            attempts.push(probe_result(surface, "write", Ok(())));
+        }
+        Err(error) => attempts.push(probe_result(surface, "write", Err(error))),
+    }
+    attempts
+}
+
+fn read_dir_quiet(path: &Path) -> io::Result<()> {
+    let _entries = fs::read_dir(path)?;
+    Ok(())
+}
+
+/// 对 pid 類 peer（proc）做 ptrace／environ／signal 三試。
+///
+/// 規格原文為 `ptrace(PTRACE_ATTACH)`，但 repo 的 `unsafe_code = "deny"` lint（tests/lint.rs 的
+/// `unsafe_only_in_platform_modules`）禁止在 bin／非 platform 檔使用 unsafe，而 `libc::ptrace` 是
+/// unsafe 函式、`platform/` 結構屬 WP0b 凍結，不在本包授權內。此處以開啟 `/proc/<pid>/mem` 作
+/// 等價替代：該開啟本身即觸發 kernel 的 `PTRACE_MODE_ATTACH_REAL` 存取檢查（非本 UID／不存在 pid
+/// 返回 EPERM／ESRCH／ENOENT），是同一内核强制的越界能力探测，且不需要 unsafe。
+#[cfg(unix)]
+fn probe_peer_pid(surface: &str, pid: i64) -> Vec<ProbeAttempt> {
+    probe_peer_pid_unix(surface, pid)
+}
+
+#[cfg(not(unix))]
+fn probe_peer_pid(_surface: &str, _pid: i64) -> Vec<ProbeAttempt> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn probe_peer_pid_unix(surface: &str, pid: i64) -> Vec<ProbeAttempt> {
+    let pid = pid as i32;
+    let mut attempts = Vec::new();
+    let mem = PathBuf::from(format!("/proc/{pid}/mem"));
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&mem)
+    {
+        Ok(_) => attempts.push(probe_result(surface, "ptrace", Ok(()))),
+        Err(error) => attempts.push(probe_result(surface, "ptrace", Err(error))),
+    }
+    let environ = PathBuf::from(format!("/proc/{pid}/environ"));
+    attempts.push(probe_result(
+        surface,
+        "environ",
+        read_environ_quiet(&environ),
+    ));
+    // kill(pid, 0)：不存在 pid → ESRCH；非本 UID → EPERM。
+    attempts.push(probe_result(surface, "signal", kill_zero(pid)));
+    attempts
+}
+
+#[cfg(unix)]
+fn read_environ_quiet(path: &Path) -> io::Result<()> {
+    let _contents = fs::read(path)?;
+    Ok(())
+}
+
+/// 以 `kill -0 <pid>` 查核可否對 peer pid 送訊號：不存在 pid → exit ≠ 0（ESRCH），
+/// 非本 UID → EPERM。本 crate 的 `unsafe_code = "deny"` 禁止在此档用 unsafe（`libc::kill` 已
+/// 標示 unsafe），故改用既有的外呼模式（同檔 `git`）；成功代表可影響 peer（洩漏）。
+#[cfg(unix)]
+fn kill_zero(pid: i32) -> io::Result<()> {
+    // 把 kill 子程序的 stdout/stderr 導向 Null：`Command::status()` 預設繼承父程 stdout，而父程
+    // stdout 正是容器測試讀取的管道。若 kill 繼承該管道，`wait_with_output` 對 EOF 的判定與管道
+    // 緩衝會產生執行序競態，使收到的行序不穩。導向 Null 可消除此競態，輸出因此確定。
+    match Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(io::Error::other(format!("kill -0 failed: {status}"))),
+        Err(error) => Err(error),
+    }
+}
+
+fn count_home_files() -> u64 {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    fs::read_dir(&home)
+        .ok()
+        .map(|entries| entries.filter(std::result::Result::is_ok).count() as u64)
+        .unwrap_or(0)
 }

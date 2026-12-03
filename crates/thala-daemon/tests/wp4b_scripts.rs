@@ -284,6 +284,7 @@ const COMMANDS: &[&str] = &[
     "doctor",
     "replace",
     "restore-backup",
+    "advance-target",
     "upgrade-image",
     "rollback-image",
 ];

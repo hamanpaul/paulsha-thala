@@ -201,7 +201,7 @@ class Acceptance:
 
     def ctl2_and_missing_volume(self):
         listed = self.ctl('--help').split('子命令：')[1].strip().split()
-        expected = 'build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup upgrade-image rollback-image'.split()
+        expected = 'build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image'.split()
         assert listed == expected
         for command in listed:
             self.ctl(command, '--help')
@@ -432,6 +432,13 @@ class Acceptance:
         # Use a marker after clone/layout, then configure fake-only wrappers. Production code
         # still uses its normal environment whitelist and installed fake harness binary.
         path, cfg = self.config()
+        # M4 容器回歸沿用 M4 的派工語意。M5 的預設設定在 codex 驗收（m5-owner-69）登記前會關掉 codex 派工，
+        # 容器部署還會啟用 reviewer tier 規則（m5-owner-63）；這兩項由 M5 套件（m5_codex_rc、m5_tier_selection）另外測。
+        # M4 fixture 以 codex fake 當 planner，所以這裡改回 M4 相容的 Disabled，並開啟 codex 派工。
+        cfg['reviewer_tier_rule'] = 'disabled'
+        for table in cfg.get('harness_tables', []):
+            if table['harness'] == 'codex':
+                table['dispatch_enabled'] = True
         cfg.update(repo_id='installer-smoke', tick_interval_ms=100, discovery_interval_secs=1,
                    credential_poll_secs=1, skill_scan_interval_secs=1, retention_secs=0)
         # Keep the stable skills bind valid after F-INIT6 removed its generation.

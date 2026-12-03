@@ -170,9 +170,11 @@ fn main() -> ExitCode {
         eprintln!("daemon error: {error}");
         return ExitCode::FAILURE;
     }
+    // §10.5 第 7 點：panic 只印位置與訊息字串；daemon 本體不產生 core dump、不可被附加。
+    thala_daemon::judgment_provider::install_panic_hook();
     let result = match std::env::args().nth(1).as_deref() {
         Some("job-wrapper") => run_wrapper_command(),
-        _ => run_daemon(),
+        _ => thala_daemon::judgment_provider::harden_process().and_then(|()| run_daemon()),
     };
     let code = match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -361,7 +363,7 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::release::startup(&config, &connection)?;
     thala_daemon::cred::sync_config(&config)?;
     thala_daemon::discovery::clear_stale_temporary_homes(Path::new(&config.paths.job_tmp_root))?;
-    thala_daemon::uid_lease::reconcile(&connection, &config)?;
+    startup_doctor_entries.extend(thala_daemon::uid_lease::reconcile(&connection, &config)?);
     thala_daemon::gates::load(&connection)?;
     let (instance_source, epoch) = runtime_epoch()?;
     let previous = load_runtime_instance(&connection).map_err(store_io)?;
@@ -431,6 +433,25 @@ fn run_daemon() -> io::Result<()> {
         &config,
         unix_now(),
     ));
+    if let Some(entry) = config.concurrency_limits_doctor_entry() {
+        startup_doctor_entries.push(entry);
+    }
+    startup_doctor_entries.extend(thala_daemon::tier_set::tier_set_doctor_entry(
+        &connection,
+        &config,
+    )?);
+    startup_doctor_entries.extend(thala_daemon::tier_set::authorization_tier_gap_entries(
+        &connection,
+        &config,
+    )?);
+    // ISO-5：重啟後第一次整檔覆寫就帶入 store 推導的隔離條目（含未裁決事故），
+    // 不必等到 git effects 開放的第一輪才重建。
+    #[cfg(unix)]
+    for entry in thala_daemon::isolation_run::store_derived_doctor_entries(&connection) {
+        if !startup_doctor_entries.contains(&entry) {
+            startup_doctor_entries.push(entry);
+        }
+    }
     write_daemon_doctor(
         &config.paths.state_dir,
         &startup_doctor_entries,
@@ -444,6 +465,27 @@ fn run_daemon() -> io::Result<()> {
         .map(|record| (record.harness, record))
         .collect::<BTreeMap<_, _>>();
     let mut wrapper_children = Vec::new();
+
+    // M5 WP14-29：shadow worker、judgment 代理與 JEV 金鑰物化全在 root daemon；失敗只記 doctor。
+    let judgment_proxy_binary = std::env::current_exe()?
+        .parent()
+        .ok_or_else(|| invalid_data("daemon executable has no parent"))?
+        .join(thala_daemon::judgment_provider::PROXY_BINARY);
+    let judgment_runtime = match thala_daemon::judgment_provider::JudgmentRuntimeReceipt::start(
+        &config,
+        &environment,
+        &judgment_proxy_binary,
+    ) {
+        Ok(runtime) => Some(runtime),
+        Err(error) => {
+            eprintln!(
+                "{} warn judgment runtime 無法啟動：{:?}",
+                unix_now(),
+                error.kind()
+            );
+            None
+        }
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     let monitor_config = config.clone();
@@ -522,9 +564,10 @@ fn run_daemon() -> io::Result<()> {
         {
             break;
         }
-        if let Some(connection) = owned_connection.as_ref() {
-            thala_daemon::schedule::tick_runtime(connection, &config);
-        }
+        let mut runtime_doctor_entries = owned_connection
+            .as_ref()
+            .map(|connection| thala_daemon::schedule::tick_runtime(connection, &config))
+            .unwrap_or_default();
         if !thala_daemon::storage_fault::writes_allowed(&config) {
             thread::sleep(deadlines.loop_interval);
             continue;
@@ -544,7 +587,7 @@ fn run_daemon() -> io::Result<()> {
             if !thala_daemon::gates::git_effects_open(connection)? {
                 return Ok(());
             }
-            let mut doctor_entries = Vec::new();
+            let mut doctor_entries = std::mem::take(&mut runtime_doctor_entries);
             if let Some((records, doctor)) = periodic_discovery.poll()? {
                 discovery_records = records;
                 discovery_doctor = doctor;
@@ -681,12 +724,34 @@ fn run_daemon() -> io::Result<()> {
                 )?;
                 periodic_discovery.request(refresh);
             }
+            #[cfg(unix)]
+            for entry in thala_daemon::isolation_run::store_derived_doctor_entries(connection) {
+                if !doctor_entries.contains(&entry) {
+                    doctor_entries.push(entry);
+                }
+            }
             doctor_entries.extend(thala_daemon::disk::doctor_entries());
             doctor_entries.extend(thala_daemon::github::doctor_entry(
                 connection,
                 &config,
                 unix_now(),
             ));
+            if let Some(entry) = config.concurrency_limits_doctor_entry() {
+                doctor_entries.push(entry);
+            }
+            doctor_entries.extend(thala_daemon::tier_set::tier_set_doctor_entry(
+                connection, &config,
+            )?);
+            doctor_entries.extend(thala_daemon::tier_set::authorization_tier_gap_entries(
+                connection, &config,
+            )?);
+            doctor_entries.extend(
+                thala_daemon::core_loop::m5_child_claims::doctor_entries(connection, unix_now())
+                    .map_err(io::Error::other)?,
+            );
+            if let Some(runtime) = judgment_runtime.as_ref() {
+                doctor_entries.extend(runtime.doctor_entries());
+            }
             write_daemon_doctor(
                 &config.paths.state_dir,
                 &doctor_entries,
@@ -701,6 +766,9 @@ fn run_daemon() -> io::Result<()> {
     #[cfg(feature = "test-support")]
     wait_for_test_main_shutdown_barrier()?;
     stop.store(true, Ordering::Release);
+    if let Some(runtime) = judgment_runtime {
+        runtime.shutdown();
+    }
     let _ = fs::remove_file(&ready_path);
     notify_core_shutdown(&config, trust_mode, core.as_mut(), deadlines.loop_interval)?;
     if let Some(child) = core.as_mut() {
@@ -2521,6 +2589,7 @@ fn harness_name(harness: thala_domain::agent::HarnessKind) -> &'static str {
         thala_domain::agent::HarnessKind::Claude => "claude",
         thala_domain::agent::HarnessKind::Agy => "agy",
         thala_domain::agent::HarnessKind::Pi => "pi",
+        thala_domain::agent::HarnessKind::Copilot => "copilot",
     }
 }
 
@@ -2930,6 +2999,35 @@ mod tests {
         }
         #[cfg(not(windows))]
         let _ = command;
+    }
+
+    #[test]
+    fn wp11_copilot_harness_string_bin_env_resolves() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("copilot-bin");
+        fs::write(&executable, b"copilot\n").unwrap();
+        let table = thala_daemon::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/copilot.json"
+        ))
+        .unwrap();
+        assert_eq!(table.executable_env, "THALA_COPILOT_BIN");
+        let environment = BTreeMap::from([(
+            table.executable_env.clone(),
+            executable.to_string_lossy().into_owned(),
+        )]);
+        let resolved = thala_daemon::config::resolve_harness_executables(
+            std::slice::from_ref(&table),
+            &environment,
+        )
+        .unwrap();
+        let stored = resolved
+            .get(&HarnessKind::Copilot)
+            .expect("THALA_COPILOT_BIN resolves to harness_executables[Copilot]");
+        assert_eq!(
+            fs::canonicalize(&executable).unwrap(),
+            fs::canonicalize(stored).unwrap()
+        );
     }
 
     fn periodic_config(root: &std::path::Path) -> thala_daemon::config::DaemonConfig {
@@ -3776,6 +3874,7 @@ esac
     fn s11_12_discovery_hang_does_not_replace_unexpired_logged_out_observation() {
         let previous = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("1.0".into()),
             available_models: vec!["codex".into()],
@@ -3809,6 +3908,7 @@ esac
     fn s11_12_discovery_version_hang_with_successful_login_is_not_fresh() {
         let previous = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("1.0".into()),
             available_models: vec!["codex".into()],
@@ -3849,6 +3949,7 @@ esac
             thala_store::connection::open_path(&directory.path().join("state.db")).unwrap();
         let previous = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("1.0".into()),
             available_models: vec!["codex".into()],
@@ -3955,6 +4056,7 @@ esac
         // A real poll must not turn the first observation of an empty Local source into logout.
         let previous = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("1.0".into()),
             available_models: vec!["codex".into()],
@@ -4046,6 +4148,7 @@ esac
             HarnessKind::Codex,
             DiscoveryRecord {
                 harness: HarnessKind::Codex,
+                unavailable_reason: None,
                 cli_present: true,
                 version: Some("fixture-version".into()),
                 available_models: vec!["codex".into()],
@@ -4141,6 +4244,7 @@ esac
         thala_daemon::schedule::discovery_queued(HarnessKind::Codex);
         let previous = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("1.0".into()),
             available_models: vec!["codex".into()],

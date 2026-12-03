@@ -1,0 +1,55 @@
+- Require INJ-10's reviewer result to be terminal and collected before injecting at the live candidate-test lease boundary; parse Resync lineage using its canonical tagged shape.
+- Preserve the original Resync candidate-ref creator when a successful CreateCandidateRef confirms the same live ref.
+- Determine INJ-09 closure from durable claim/job readback and drain counters when the status projection is stale; classify only its owned final-approval action using the lane signoff.
+- Make INJ-10 wait for the candidate-test probe's job-bound clean first-scan marker while its candidate-test lease remains live.
+- GC fault fixtures generate the frozen bundle before committing the fixture gate, release the held builder after the active-job refusal, and use read-only durable closure evidence when the status projection is stale.
+- F-SEC2 creates an owned temporary prod container when no runtime container is configured and normalizes Docker capability names before baseline comparison.
+- Injection cases seed only fake Pi credential files for the independent reviewer and emit sanitized precondition and hot-build diagnostics on refusal.
+- Injection identity checks compare builder jobs and Core to the daemon runtime ID, distinct from the init container ID; the Core-kill fixture verifies process identity through readable `/proc` metadata without `CAP_SYS_PTRACE`.
+- Failed injection operations report a bounded exception summary without echoing fixture inputs.
+- INJ-01 claim closure checks use the read-only store closure and global active-job count when the status projection is stale or omits the global count.
+- The fake freeze now maps the injection driver's own workflow commands to their documented counted or not-counted classes so the operator audit can detect only real unclassified actions.
+- Failed operator-audit checks emit only shape, count, and normalized command names to keep diagnosis useful without printing operation IDs or flag values.
+- Core-kill fixture 先在 claim 仍 active 時 drain 並將無 claim 的 drain 記為 ManualRetry，再結案 claim；cancel 依既有 claim 綁定分類，最終 operator audit 仍拒絕其他未分類操作。
+- INJ-02 recovery driver 以 daemon runtime ID 比對 reviewer job，並在 daemon SIGKILL 後確認 daemon runtime ID 保持不變；init container ID 繼續獨立驗證。
+- INJ-02/03 recovery fixture 預留四個 sequential stage workspaces，並將 ci-test runtime 全域 concurrency 固定為 1；避免 planner/builder 的保留 worktree 阻斷 reviewer precondition。
+- INJ-02 recovery failure diagnostics report claim-scoped candidate-ref records when a local gate job cannot prepare its candidate worktree; the query remains compatible with minimal regression databases.
+- Injection claims retain the plan's required candidate-ref operation and authorize its creation so unit-gate and reviewer worktrees resolve the accepted candidate commit.
+- The passing worktree-exec gate fixture registers its entry module under the pinned package name, allowing the gate's measured package evidence and candidate build binding to be verified.
+- Core-kill regression fixture identifies the INJ-01 builder as Claude Haiku; claim fixture regression retains the driver-required candidate-ref authorization.
+- INJ Pi fake harness reports non-zero native Argon usage so the trial envelope can attribute and observe frozen model/profile usage.
+- Core-kill precondition diagnostics tolerate a claim projection that is not yet present; INJ-04 authorization concurrency matches its three active claims.
+- INJ recovery fake Claude scenarios match the exact claim goal and runtime job ID without reading the Core-UID-protected state DB, so target jobs emit observable profile/model-matched fake usage while mismatched goals fall through.
+- INJ-03 passes the ci-test Claude/Pi shim paths on initial startup and `up --resume-fresh`, keeping restarted jobs on the observable, attributable fake-usage route.
+- F-CZ6 以 drain status 的 active-job 計數確認 release switch 前置條件，避免讀取不含此欄位的通用 status 投影。
+- Close the Git effects gate during same-schema release switches, with regression coverage.
+- Classify GC readback refusal reasons from safe stderr tokens as well as stdout.
+- Check GC readback's durable drain counters before exit-gate so active-job refusals use their authoritative count.
+- Ignore zero-token, unobservable local-gate bookkeeping during trial-envelope attribution while rejecting any metered local-gate usage.
+- Install the recovery-specific Pi reviewer hold into the disposable harness so INJ-02 injects daemon failure at the running reviewer boundary.
+- Read the Pi review hold's case scenario directly; keep the root-only serialization lock inaccessible to the ordinary harness UID.
+- Verify the recovery target through readable `/proc/<pid>/comm`, without granting the fixture CAP_SYS_PTRACE.
+- Fake injection 在成功收斂後分類本 case 的 cancel／drain 操作，保留其他未分類操作的 fail-closed 檢查。
+- Fix the INJ-02 fake recovery fixture so its Pi reviewer waits at the injection boundary.
+- Set the GC2 fixture claim to the seeded managed repository and trial branch so Core can persist the required target snapshot.
+- Gate GC2's active-job assertion on a read-only confirmation that Core persisted the matching managed target-tip snapshot.
+- Build the hot-upgrade fixture with the release schema-6 migration set so CZ6 tests the freeze gate instead of test-support schema 7.
+- Fix the injection build regression's repository-root lookup.
+- Record bounded CZ6 promotion state on timeout and verify GC2 snapshot availability after drain.
+- Provide the GC target-snapshot probe in every fault-gate mock configuration.
+- Match the explicit availability fields in the GC target-snapshot polling predicate.
+- Hold the routed Pi reviewer during both INJ-02 and INJ-03 so restart injection meets the intended running-reviewer precondition.
+- M5 WP18 B-3：試跑臂不可觀測用量依凍結 route p90 預留計價，無效時回退凍結全域 p90，並輸出估計 job 數；兩者皆無有效值時維持拒絕。
+- M5 WP18 B-3：INJ-02 timeout 診斷補上 claim 範圍 candidates、candidate refs 與 reviewer payload；候選表不存在的最小唯讀 regression store 仍可讀回。
+- M5 WP18 B-3：Pi 假 reviewer 將結構化 findings 寫入 job 指定的 payload 檔，讓 recovery 測試走完整 evidence 收取契約。
+- M5 WP18 B-3：INJ-02 claim 收取逾時摘要列出 claim closure、active job、result 與 evidence 數量，定位 reviewer 已收取後仍未結案的原因。
+- M5 WP18 B-3：INJ-02 closure 診斷列出必要 questions、evidence verdict/subject、stage 與 result mismatch，定位 claim closure reject。
+- M5 WP18 B-3：INJ-02 在 recovery evidence 通過後，對不需 ship 的 disposable claim 明確拒絕 form_ship_candidate 授權問題，再執行既有收尾。
+- M5 WP18 B-3：等待 Core 收取 INJ-02 的 reject AnswerRequest 後才執行 claim cleanup，避免 decide/cancel 競速留下未答問題。
+- M5 WP18 B-3：INJ-02 answer receipt timeout 輸出 request outcome 與 decisions 摘要，區分 pending、applied 與 question-not-open。
+- Keep trial-envelope usage fail-closed for every Unobservable record, even when a frozen route or global p90 estimate exists; retain explicit zero-token metered records and zero local-gate bookkeeping behavior.
+- Keep INJ-10's candidate-test readiness marker lookup inside the per-job readback loop, covering empty jobs and a gate job followed by another job.
+- 2026-11-13 WP18 編排者追補（§13.5 第 50、51 列）：核准既有 Resync candidate ref 的 CreateCandidateRef 冪等結果登記（保留 creator/retention，守護 `create_candidate_ref_result_keeps_existing_resync_creator_and_retention`、F-INJ-09、F-C7R2），以及同 schema release switch 的持久 ReleaseSwitch gate（守護 `hot_switch_closes_release_switch_gate_without_schema_migration`、F-CZ6）。兩項已存在程式變更的規格追補與理由見 docs/m5-spec.md §4.15a WP18；未放寬 ref 身分檢查或 trigger。
+- 測試：`m5_env7_unobservable_trial_usage_uses_frozen_p90_and_marks_estimate` 改為反例 `m5_env7_unobservable_trial_usage_refuses_even_with_valid_p90`：凍結包有有效 route／全域 p90 時，不可觀測的試跑臂用量仍須 REFUSED、關閉 IntakeClosed／Drain，且不寫低估觀測列（§9.6(4)(c)；r109 審查 #1）。
+- M5 WP18 B-7：egress-capture 僅濾除逐字相符的 tshark／conntrack 良性 stderr，保留其他診斷並維持完整性判定。
+- M5 WP18 B-7 複審修正：stderr filter 分塊保留非良性片段，未確認片段以 pending sidecar 閉鎖完整性，良性前綴逾 1 秒未完成也會落盤；新增錯誤未換行、前綴逾時與良性行延遲換行 regression。

@@ -1,0 +1,15 @@
+{
+  "id": "integration",
+  "revision": 2,
+  "how_to_execute": "cargo test --workspace --locked --all-targets --no-fail-fast",
+  "required_environment": "runner=cargo-test",
+  "evidence_surfaces": [
+    "base",
+    "spec",
+    "integration_tree"
+  ],
+  "ship_required": true,
+  "implementation_paths": [
+    ".thala/gates/integration.json"
+  ]
+}

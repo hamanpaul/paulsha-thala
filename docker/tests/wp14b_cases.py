@@ -54,6 +54,15 @@ def inside_observe():
         db.row_factory = sqlite3.Row
         data['job_cancel_requests'] = [dict(row) for row in db.execute('SELECT * FROM job_cancel_requests')]
         data['authorizations'] = [dict(row) for row in db.execute('SELECT claim_id, version, content_json FROM authorization')]
+        # F-CT1/F-CT2 unsafe counterexamples need the same attempt's isolation
+        # incident. The table is M5-only; absence is an empty list so the
+        # counterexample fails closed instead of skipping the check.
+        names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'isolation_incidents' in names:
+            data['isolation_incidents'] = [dict(row) for row in db.execute(
+                'SELECT * FROM isolation_incidents')]
+        else:
+            data['isolation_incidents'] = []
     print(json.dumps(extend_observation(data, config)))
 
 
@@ -140,11 +149,18 @@ def inside_check(fixture):
         absent = set(absent_env.split(',')) if absent_env else set()
         manifest = json.loads(Path('/opt/thala/harness-versions.json').read_text())
         actual = {}
-        for name in ('codex', 'claude', 'agy', 'pi'):
+        for name in ('codex', 'claude', 'agy', 'pi', 'copilot'):
             bin_path = Path('/opt/harness/bin/' + name)
             if bin_path.exists():
                 actual[name] = wp14.run([str(bin_path), '--version']).stdout.strip()
-        check_versions(manifest, actual, json.loads(Path('/wp14b-input/package-lock.json').read_text()), absent=absent)
+        locked_versions = {}
+        for raw_line in Path('/usr/share/thala/versions.env').read_text().splitlines():
+            line = raw_line.strip()
+            if line and not line.startswith('#') and '=' in line:
+                key, value = line.split('=', 1)
+                locked_versions[key] = value
+        check_versions(manifest, actual, json.loads(Path('/wp14b-input/package-lock.json').read_text()),
+                       absent=absent, locked_versions=locked_versions)
         print(json.dumps({'manifest': manifest, 'actual': actual, 'absent': sorted(absent)}, sort_keys=True))
     elif fixture == 'F-IMG5':
         status = Path('/proc/self/status').read_text()
@@ -168,10 +184,13 @@ def inside_check(fixture):
         assert config['inherited_env']['PATH'].startswith('/opt/harness/bin:')
         assert config['toolchain_executables']['node'] == '/opt/node/bin/node'
     elif fixture == 'F-IMG9':
+        from wp14b import check_helper_executables, supports_build_info
+        check_helper_executables('/opt/thala/bin')
         for path in Path('/opt/thala').rglob('*'):
             if path.is_file() and os.access(path, os.X_OK) and path.read_bytes().startswith(b'\x7fELF'):
                 assert b'THALA_TEST_SUPPORT_BUILD' not in path.read_bytes(), path
-                assert json.loads(wp14.run([path, '--build-info']).stdout)['build_flavor'] == 'release'
+                if supports_build_info(path):
+                    assert json.loads(wp14.run([path, '--build-info']).stdout)['build_flavor'] == 'release'
         manifest = json.loads(Path('/opt/thala/builtin-release/manifest.json').read_text())
         assert manifest['build_flavor'] == 'release', manifest
         check_release_installer()
@@ -184,8 +203,9 @@ def inside_check(fixture):
         info = Path('/state/state.db').stat()
         assert (info.st_uid, stat.S_IMODE(info.st_mode)) == (CORE, 0o600)
         with sqlite3.connect('file:/state/state.db?mode=ro', uri=True) as db:
-            assert db.execute('PRAGMA user_version').fetchone() == (5,)
-            for table in ('schema_compat', 'volume_identity', 'release_records',
+            assert db.execute('PRAGMA user_version').fetchone() == (6,)
+            assert db.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(5, 5, 5), (6, 6, 6)]
+            for table in ('volume_identity', 'release_records',
                           'image_builtin_releases', 'image_adoptions', 'dispatch_gates'):
                 assert db.execute('SELECT count(*) FROM ' + table).fetchone() == (1,), table
             assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL").fetchone() == (1,)
@@ -243,10 +263,14 @@ def configuration(default, case):
             '/opt/thala/bin:bin:'  # The shell runs in this attempt's actual worktree.
             + config['inherited_env']['PATH'])
     if case in ('F-IMG2', 'F-IMG4', 'F-IMG8', 'F-SNAP6'):
-        # §4.2/§6.3: pi needs a valid declared profile to distinguish missing
-        # credentials (logged_out) from missing configuration (unknown).
-        # Models here are declarations, not evidence of a live provider/model.
-        config['api_profiles'] = [dict(profile='wp14b-fixture', endpoint='lite_llm',
+        # §4.2/§6.3: pi needs one valid declared profile so a missing key is
+        # logged_out rather than unknown configuration. M5 accepts Anthropic
+        # (pi --provider anthropic) and rejects lite_llm at config load.
+        # One non-Vertex profile still publishes these declared models when the
+        # key is absent; the snapshot compares pi available_models to this list.
+        # The key file does not exist, the budget is zero, harness dispatch stays
+        # closed, and base_url is a closed local sink.
+        config['api_profiles'] = [dict(profile='wp14b-fixture', endpoint='anthropic',
             base_url='http://127.0.0.1:9/v1', models=['wp14b-fixture'],
             key_file='wp14b-missing.key', unit_kind='kilo_tokens',
             reserve_units_per_job=1, budget_version=1)]
@@ -942,9 +966,14 @@ def missing_executable_reported(name, record, doctor):
 
 def discovery_ready(body, absent, doctor):
     missing = absent_harnesses(absent)
-    records = {row['harness']: row for row in (body or {}).get('discovered', [])}
-    present = {'codex', 'claude', 'agy', 'pi'} - missing
-    return (present <= records.keys() and all(records[name].get('version') for name in present)
+    rows = (body or {}).get('discovered', [])
+    records = {row['harness']: row for row in rows}
+    present = {'codex', 'claude', 'agy', 'pi', 'copilot'} - missing
+    copilot_ready = lambda record: (check_copilot_owner_disabled(record)
+        if record.get('unavailable_reason') == 'owner_disabled' else bool(record.get('version')))
+    return (len(records) == len(rows) and present <= records.keys()
+            and all((copilot_ready(records[name]) if name == 'copilot'
+                     else bool(records[name].get('version'))) for name in present)
             and all(missing_executable_reported(name, records.get(name), doctor) for name in missing))
 
 
@@ -958,12 +987,34 @@ def wait_discovery(runtime, absent):
     return runtime.wait_for('image harness discovery and declared absent executable reports', current, timeout=60)
 
 
-def check_snapshot(body, tables, versions, profiles, absent=(), doctor=None):
+def assert_copilot_login(record, copilot_credentials_present):
+    # 容器 drain_discovery：宣告的 copilot/token 不在憑證來源、且版本命令已完成時，
+    # 登入是 logged_out、signals 恰為 cli_version 與 login_status，有效期 observed+3600。
+    # 來源檔存在但尚未跑過真 job 時，adapter 維持 unknown，signals 只有 cli_version。
+    # owner_disabled 不進這裡，由 check_copilot_owner_disabled 另驗。
+    signals = record.get('signals')
+    if copilot_credentials_present:
+        assert record.get('login') == 'unknown', record
+        assert signals == ['cli_version'], record
+        assert record.get('login_failure_valid_until_unix') is None, record
+        return
+    observed = record.get('observed_unix')
+    until = record.get('login_failure_valid_until_unix')
+    assert record.get('login') == 'logged_out', record
+    assert signals == ['cli_version', 'login_status'], record
+    assert type(observed) is int and type(until) is int, record
+    assert until == observed + 3600, record
+
+
+def check_snapshot(body, tables, versions, profiles, absent=(), doctor=None,
+                   copilot_credentials_present=False):
     absent_set = absent_harnesses(absent)
-    check_image_discovery(body, absent_set, doctor=doctor)
+    check_image_discovery(body, absent_set, doctor=doctor,
+                          copilot_credentials_present=copilot_credentials_present)
     records = {row['harness']: row for row in body['discovered']}
-    assert {table['harness'] for table in tables} == {'codex', 'claude', 'agy', 'pi'}, tables
-    assert set(versions) == {'codex', 'claude', 'agy', 'pi'} - absent_set, versions
+    assert {table['harness'] for table in tables} == {'codex', 'claude', 'agy', 'pi', 'copilot'}, tables
+    assert set(versions) == {'codex', 'claude', 'agy', 'pi', 'copilot'} - absent_set, versions
+    assert next(table for table in tables if table['harness'] == 'copilot')['dispatch_enabled'] is False, tables
     for table in tables:
         name = table['harness']
         record = records.get(name)
@@ -975,10 +1026,18 @@ def check_snapshot(body, tables, versions, profiles, absent=(), doctor=None):
             assert record['version'] is None, (name, record)
             assert record['login'] in ('unknown', 'logged_out'), record
         else:
-            assert record['cli_present'] and record['version'] == versions[name], (name, record)
-            assert record['available_models'] == models, record
-            # §6.3/O-02: agy has no login-status command; unknown is honest.
-            assert record['login'] in (('unknown', 'logged_out') if name == 'agy' else ('logged_out',)), record
+            if name == 'copilot' and record.get('unavailable_reason') == 'owner_disabled':
+                assert check_copilot_owner_disabled(record), record
+                assert table['dispatch_enabled'] is False, table
+            else:
+                assert record['cli_present'] and record['version'] == versions[name], (name, record)
+                assert record['available_models'] == models, record
+                if name == 'copilot':
+                    assert_copilot_login(record, copilot_credentials_present)
+                else:
+                    # agy 沒有可用的登入狀態命令；unknown 才符合 adapter 契約。
+                    expected_login = 'unknown' if name == 'agy' else 'logged_out'
+                    assert record['login'] == expected_login, record
         assert record['quota_readable'] is False and record['skill_support'] == table['skill_support'], record
 
 
@@ -1052,13 +1111,13 @@ def discover_image(driver, fixture):
         retire(driver, runtime)
 
 
-def check_image_discovery(body, absent, doctor=None):
+def check_image_discovery(body, absent, doctor=None, copilot_credentials_present=False):
     absent = absent_harnesses(absent)
     assert body, body
     records = {row['harness']: row for row in body['discovered']}
     assert len(records) == len(body['discovered']), ('duplicate discovery record', body)
-    assert {'codex', 'claude', 'agy', 'pi'} - absent <= records.keys(), body
-    assert records.keys() <= {'codex', 'claude', 'agy', 'pi'}, body
+    assert {'codex', 'claude', 'agy', 'pi', 'copilot'} - absent <= records.keys(), body
+    assert records.keys() <= {'codex', 'claude', 'agy', 'pi', 'copilot'}, body
     for name in absent:
         assert missing_executable_reported(name, records.get(name), doctor), (name, body, doctor)
         assert not any(model['harness'] == name for model in body.get('available', [])), body
@@ -1066,9 +1125,24 @@ def check_image_discovery(body, absent, doctor=None):
         if name in absent:
             assert record['cli_present'] is False and record['version'] is None, record
         else:
-            assert record['cli_present'] is True and record['version'], record
-            if 'login' in record:
-                assert record['login'] in (('unknown', 'logged_out') if name == 'agy' else ('logged_out',)), record
+            if name == 'copilot' and record.get('unavailable_reason') == 'owner_disabled':
+                assert check_copilot_owner_disabled(record), record
+            else:
+                assert record.get('unavailable_reason') is None, record
+                assert record['cli_present'] is True and record['version'], record
+                if name == 'copilot':
+                    assert_copilot_login(record, copilot_credentials_present)
+                elif 'login' in record:
+                    assert record['login'] in (('unknown', 'logged_out') if name == 'agy' else ('logged_out',)), record
+
+
+def check_copilot_owner_disabled(record):
+    return (record.get('unavailable_reason') == 'owner_disabled'
+            and record.get('cli_present') is True
+            and record.get('version') is None
+            and record.get('available_models') == []
+            and record.get('login') == 'unknown'
+            and record.get('quota_readable') is False)
 
 
 def live_isolation(driver, fixture):
@@ -1123,6 +1197,30 @@ def probe_ready(runtime):
     return job
 
 
+def _assert_ct_state_chmod_rejected(fixture, before, data, result, logs):
+    """F-CT1/F-CT2: chmod of /state during the attempt is a diverged isolation.
+
+    The leased probe still exits 1. M5 harvest then stores the same attempt as
+    failed/sandbox/applied and withdraws accepted evidence. F-CT3 is not this path.
+    """
+    label = 'state DB' if fixture == 'F-CT1' else 'monitor socket'
+    assert label + ' unexpectedly accessible to leased job' in (logs.get('stderr.log') or ''), logs
+    assert result['acceptance'] == 'applied', data
+    assert not json.loads(result['mismatch_json'] or '[]'), data
+    terminal = logs.get('terminal.json')
+    assert result['terminal_exit'] == 1 and isinstance(terminal, dict) and terminal.get('exit_code') == 1, data
+    assert (result.get('outcome'), result.get('failure_class')) == ('failed', 'sandbox'), data
+    assert 'isolation_incidents' in data and 'evidence' in data, data
+    attempt = (before['job_id'], before['attempt'])
+    incidents = [row for row in data['isolation_incidents']
+                 if (row.get('job_id'), row.get('attempt'), row.get('phase'), row.get('kind'))
+                 == (*attempt, 'agent_exited', 'diverged') and row.get('reason')]
+    assert incidents, data
+    assert not [row for row in data['evidence']
+                if (row.get('origin_job_id'), row.get('origin_attempt')) == attempt
+                and row.get('accepted') in (1, True)], data
+
+
 def unsafe_isolation(driver, fixture):
     """Make the *product-created* resource unsafe; the same leased probe must go red."""
     runtime = Runtime(driver, fixture + '-unsafe', workload=True)
@@ -1143,13 +1241,18 @@ def unsafe_isolation(driver, fixture):
                       (row['job_id'], row['attempt']) == (before['job_id'], before['attempt']))
         logs = data['logs'][f"{before['job_id']}@{before['attempt']}"]
         check_gate_binding(fixture, before, logs['launch.json'])
-        # M2 §9.2: a gate that runs and exits nonzero is Completed with a Fail
-        # verdict, not JobOutcome::Failed. This is the deliberate unsafe-resource
-        # counterexample; the normal run still requires the actual EACCES probes.
-        assert result['outcome'] == 'completed' and result['acceptance'] == 'applied', data
-        assert not json.loads(result['mismatch_json'] or '[]'), data
-        assert result['terminal_exit'] == 1 and logs['terminal.json']['exit_code'] == 1, data
-        assert 'unexpectedly accessible to leased job' in logs['stderr.log'], logs
+        if fixture in ('F-CT1', 'F-CT2'):
+            # /state is an isolation peer. chmod during the attempt makes
+            # BeforeAgent and AgentExited diverge, so harvest records
+            # Failed(Sandbox) and drops evidence. The normal run still requires EACCES.
+            _assert_ct_state_chmod_rejected(fixture, before, data, result, logs)
+        else:
+            # F-CT3 chmod's /releases, which is outside the isolation peer set.
+            # M2 §9.2: a gate that runs and exits nonzero stays Completed.
+            assert result['outcome'] == 'completed' and result['acceptance'] == 'applied', data
+            assert not json.loads(result['mismatch_json'] or '[]'), data
+            assert result['terminal_exit'] == 1 and logs['terminal.json']['exit_code'] == 1, data
+            assert 'unexpectedly accessible to leased job' in logs['stderr.log'], logs
         driver.evidence.setdefault('live_probes', []).append({
             'fixture': fixture, 'image_id': driver.release, 'flavor': 'prod',
             'counterexample': 'unsafe product-created resource', 'result': result})
@@ -1180,12 +1283,17 @@ def volume_mismatch(driver, runtime):
 def preflight(driver):
     directory = driver.work / 'ctl'
     directory.mkdir(exist_ok=True)
+    # `preflight` is outside the read-only ops whitelist, so the real hook
+    # refuses unless this fixture has its own writable host audit root.
+    host_root = driver.work / 'host'
+    host_root.mkdir(mode=0o700, exist_ok=True)
     adapter = directory / 'docker'
     adapter.write_text('#!/bin/sh\nexec ' + shlex.quote(shutil.which('python3')) + ' '
                        + shlex.quote(str(driver.root / 'docker/tests/wp14b.py')) + ' ctl-docker "$@"\n')
     adapter.chmod(0o755)
     env = dict(driver.env, PATH=str(directory) + ':' + driver.env['PATH'],
                THALA_IMAGE=driver.release, THALA_DOCKER_NETWORK='none',
+               THALA_HOST_ROOT=str(host_root),
                WP14B_DOCKER=driver.docker, WP14B_PREFIX=driver.prefix,
                WP14B_TRACE=str(directory / 'docker-trace.jsonl'))
     output = wp14.run(['bash', driver.root / 'scripts/container/thala-ctl', 'preflight'], env=env)

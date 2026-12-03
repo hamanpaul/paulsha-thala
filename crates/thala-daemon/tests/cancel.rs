@@ -560,6 +560,7 @@ fn wp9_gap_05_cancel_running_job_terminates_tree_and_result_is_history_only() {
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -744,4 +745,81 @@ fn s11_cancel_unreadable_process_is_never_signalled() {
         thala_domain::job::inspect_outcome(&port.facts),
         InspectOutcome::Unreadable
     );
+}
+
+fn copilot_runtime_fixture(
+    runtime: &common::TestRuntime,
+) -> (
+    PathBuf,
+    RuntimeRecord,
+    CancelIntent,
+    HarnessCommandTable,
+    ProcessPort,
+    Arc<AtomicBool>,
+) {
+    let (directory, mut record, intent, _codex_table) = runtime_record(runtime);
+    record.resolved_agent_model.harness = "copilot".into();
+    let config = common::daemon_config(runtime).unwrap();
+    let copilot_table = config
+        .harness_tables
+        .into_iter()
+        .find(|table| table.harness == HarnessKind::Copilot)
+        .unwrap();
+    let killed = Arc::new(AtomicBool::new(false));
+    let port = ProcessPort {
+        facts: ProcessFacts {
+            readable: true,
+            leader_present: true,
+            leader_start_time_matches: Some(true),
+            nonce_matches: Some(true),
+            tree_member_count: Some(1),
+        },
+        killed: Arc::clone(&killed),
+        cancel_path: directory.join("cancel.json"),
+    };
+    (directory, record, intent, copilot_table, port, killed)
+}
+
+#[test]
+fn m5_cop7_cancel_process_tree_accepts_copilot_table_and_kills_tree() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let (directory, record, intent, copilot_table, port, killed) =
+        copilot_runtime_fixture(&runtime);
+
+    let sent = thala_daemon::cancel::cancel_process_tree(
+        &directory,
+        &record,
+        &intent,
+        Some(&copilot_table),
+        true,
+        &port,
+        1,
+    )
+    .unwrap();
+
+    assert!(sent);
+    assert!(directory.join("cancel.json").is_file());
+    assert!(killed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn m5_cop7_cancel_runtime_accepts_copilot_runtime_and_kills_tree() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let (directory, record, intent, copilot_table, port, killed) =
+        copilot_runtime_fixture(&runtime);
+
+    let sent = thala_daemon::cancel::cancel_runtime(
+        &directory,
+        &record,
+        &intent,
+        &copilot_table,
+        true,
+        &port,
+        1,
+    )
+    .unwrap();
+
+    assert!(sent);
+    assert!(directory.join("cancel.json").is_file());
+    assert!(killed.load(Ordering::SeqCst));
 }

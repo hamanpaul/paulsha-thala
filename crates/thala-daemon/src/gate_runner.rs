@@ -11,6 +11,8 @@ use thala_domain::job::{LaunchKind, LaunchRecord};
 
 use crate::config::DaemonConfig;
 
+mod scope;
+
 const MAX_EVIDENCE_BYTES: usize = 1024 * 1024;
 const MAX_CAPTURE_BYTES: usize = 512 * 1024 * 1024;
 static CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -494,6 +496,60 @@ pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>)
     Ok((build, test))
 }
 
+/// Validate the Cargo command and its optional diff-based package scope together.
+pub fn validate_cargo_test_definition(command: &str, environment: &str) -> Result<(), String> {
+    parse_required_environment(environment).map_err(|error| error.to_string())?;
+    let (build, _) = split_cargo_test_args(command)?;
+    if scope::changed_crates(environment)
+        && build.iter().any(|argument| {
+            matches!(
+                argument.as_str(),
+                "--workspace" | "-p" | "--package" | "--exclude"
+            ) || argument.starts_with("--package=")
+                || argument.starts_with("--exclude=")
+        })
+    {
+        return Err("changed-crates cannot be combined with explicit package selection".into());
+    }
+    Ok(())
+}
+
+/// Container 部署下 cargo 子程序共用的環境設定（R39(1)），非 Container 部署回傳空。
+/// CargoTest gate 經 [`container_cargo_environment`] 套用；agent job 與沒有 runner 的
+/// shell gate 自 P12（R96）起經 wrapper 的 `configure_child` 套用同一組鍵值。
+pub(crate) fn container_cargo_pairs(
+    deployment: crate::config::DeploymentKind,
+) -> Vec<(String, String)> {
+    if deployment != crate::config::DeploymentKind::Container {
+        return Vec::new();
+    }
+    [
+        "CARGO_INCREMENTAL",
+        "CARGO_PROFILE_DEV_DEBUG",
+        "CARGO_PROFILE_TEST_DEBUG",
+    ]
+    .into_iter()
+    .map(|key| (key.to_owned(), "0".to_owned()))
+    .collect()
+}
+
+fn container_cargo_environment(
+    command: &mut Command,
+    deployment: crate::config::DeploymentKind,
+    test_executable: bool,
+) {
+    if deployment == crate::config::DeploymentKind::Container {
+        command.envs(container_cargo_pairs(deployment));
+        if test_executable {
+            // Test-created repositories must own their object namespace. The
+            // parent job and Cargo no-run build retain the attempt context.
+            command
+                .env_remove("GIT_OBJECT_DIRECTORY")
+                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+        }
+    }
+}
+
 /// Run the trusted runner portion of a gate. The result keeps timeout status
 /// separate from a process that exited due to a signal.
 pub fn run_gate(
@@ -577,6 +633,10 @@ fn parse_required_environment(value: &str) -> io::Result<ParsedRequiredEnvironme
                 return Err(invalid_input("empty package declaration"));
             }
             packages.push(package.to_owned());
+        } else if line.starts_with("scope=") {
+            if line != "scope=changed-crates" {
+                return Err(invalid_input("unsupported gate scope"));
+            }
         } else if line.starts_with("runner=") || line.starts_with("load-probe=") {
             continue;
         } else if line.starts_with("runner-args=") {
@@ -603,11 +663,18 @@ fn parse_required_environment(value: &str) -> io::Result<ParsedRequiredEnvironme
 pub(crate) fn validate_launch_record(launch: &LaunchRecord) -> io::Result<()> {
     if let LaunchKind::Gate {
         required_environment,
-        runner: Some(_),
+        runner: Some(runner),
+        command,
         ..
     } = &launch.kind
     {
         parse_required_environment(required_environment)?;
+        if scope::changed_crates(required_environment) {
+            if *runner != GateRunnerKind::CargoTest {
+                return Err(invalid_input("changed-crates requires CargoTest"));
+            }
+            validate_cargo_test_definition(command, required_environment).map_err(invalid_input)?;
+        }
     }
     Ok(())
 }
@@ -640,6 +707,7 @@ fn required_environment_key_is_reserved(key: &str) -> bool {
             | "number_of_processors"
             | "os"
             | "cargo_target_dir"
+            | "cargo_gate_base_commit"
             | "pythondontwritebytecode"
             | "thala_job"
             | "thala_skills_dir"
@@ -655,7 +723,7 @@ fn run_cargo_test(
     stdout_log: &mut File,
     stderr_log: &mut File,
 ) -> io::Result<GateRunResult> {
-    let (build_args, test_args) = match split_cargo_test_args(command_text) {
+    let (mut build_args, test_args) = match split_cargo_test_args(command_text) {
         Ok(parts) => parts,
         Err(error) => {
             gate_diagnostic(
@@ -682,6 +750,27 @@ fn run_cargo_test(
         .ok_or_else(|| invalid_input("CargoTest requires worktree_path"))?;
     let worktree = PathBuf::from(worktree);
     let target = worktree.join("target");
+    let required_environment = match &launch.kind {
+        LaunchKind::Gate {
+            required_environment,
+            ..
+        } => required_environment,
+        _ => unreachable!(),
+    };
+    if scope::changed_crates(required_environment) {
+        validate_cargo_test_definition(command_text, required_environment)
+            .map_err(invalid_input)?;
+        let receipt = scope::resolve(launch, config, required_env, runtime_dir, stderr_log)?;
+        if receipt["selection"] == "workspace" {
+            build_args.push("--workspace".into());
+        } else {
+            for package in receipt["packages"].as_array().expect("scope package list") {
+                build_args.extend(["-p".into(), package.as_str().expect("package name").into()]);
+            }
+        }
+        crate::envelope_io::write_json_atomic(runtime_dir.join("gate-scope.json"), &receipt)?;
+        writeln!(stdout_log, "[thala gate scope] {receipt}")?;
+    }
     let build_log_path = runtime_dir.join("gate-build.jsonl");
     let mut build_options = OpenOptions::new();
     build_options.create(true).write(true).truncate(true);
@@ -698,6 +787,7 @@ fn run_cargo_test(
         .args(&build_args)
         .current_dir(&worktree);
     configure_command(&mut build, launch, config, required_env)?;
+    container_cargo_environment(&mut build, config.deployment, false);
     let (build_exit, timed_out, output, mut stragglers_killed) = run_capture(
         build,
         launch,
@@ -893,12 +983,14 @@ fn run_cargo_test(
         let mut test = Command::new(&path);
         test.args(&test_args).current_dir(&worktree);
         configure_command(&mut test, launch, config, required_env)?;
-        let (exit, timed_out, output, killed) = run_capture(
+        container_cargo_environment(&mut test, config.deployment, true);
+        let (exit, timed_out, output, killed) = run_capture_with_adopted_reaping(
             test,
             launch,
             config.straggler_grace_secs,
             runtime_dir,
             stderr_log,
+            config.deployment == crate::config::DeploymentKind::Container,
         )?;
         stragglers_killed = stragglers_killed.saturating_add(killed);
         stdout_log.write_all(&output)?;
@@ -1199,12 +1291,32 @@ fn read_baseline(
 }
 
 fn run_capture(
-    mut command: Command,
+    command: Command,
     launch: &LaunchRecord,
     straggler_grace_secs: u64,
     runtime_dir: &Path,
     stderr_log: &mut File,
 ) -> io::Result<(Option<i32>, bool, Vec<u8>, u32)> {
+    run_capture_with_adopted_reaping(
+        command,
+        launch,
+        straggler_grace_secs,
+        runtime_dir,
+        stderr_log,
+        false,
+    )
+}
+
+fn run_capture_with_adopted_reaping(
+    mut command: Command,
+    launch: &LaunchRecord,
+    straggler_grace_secs: u64,
+    runtime_dir: &Path,
+    stderr_log: &mut File,
+    reap_during_run: bool,
+) -> io::Result<(Option<i32>, bool, Vec<u8>, u32)> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = reap_during_run;
     let (capture_path, capture) = create_capture_file(runtime_dir)?;
     command
         .stdout(Stdio::from(capture.try_clone()?))
@@ -1225,7 +1337,16 @@ fn run_capture(
     let (status, timed_out) = loop {
         match child.try_wait()? {
             Some(status) => break (Some(status), false),
-            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            None if Instant::now() < deadline => {
+                #[cfg(target_os = "linux")]
+                if reap_during_run {
+                    crate::platform::unix::reap_capture_adopted_children(
+                        &launch.nonce,
+                        child.id(),
+                    )?;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             None => {
                 let _ = child.kill();
                 break (child.wait().ok(), true);
@@ -1355,4 +1476,16 @@ fn same_relative_path(left: &str, right: &str) -> bool {
     {
         left == right
     }
+}
+
+// Only test-support exposes the private capture loop to isolated integration fixtures.
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+#[doc(hidden)]
+pub fn capture_with_adopted_reaping_for_test(
+    command: Command,
+    launch: &LaunchRecord,
+    runtime_dir: &Path,
+    stderr_log: &mut File,
+) -> io::Result<(Option<i32>, bool, Vec<u8>, u32)> {
+    run_capture_with_adopted_reaping(command, launch, 1, runtime_dir, stderr_log, true)
 }

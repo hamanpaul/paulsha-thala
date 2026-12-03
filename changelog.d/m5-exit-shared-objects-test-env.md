@@ -1,0 +1,1 @@
+- 修正 `p13_batch_v8_shared_objects` 的一個斷言：容器名稱不再假設未設定 `THALA_CONTAINER`（在設定該變數的環境跑 gates 會失敗；只動測試）。

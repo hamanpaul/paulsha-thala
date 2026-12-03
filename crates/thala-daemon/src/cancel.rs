@@ -25,6 +25,7 @@ pub fn cancel_runtime(
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
         HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
     };
     if expected_harness != runtime.resolved_agent_model.harness {
         return Err(LaunchError::Platform(
@@ -63,6 +64,7 @@ pub fn cancel_process_tree(
         "claude" => Some(HarnessKind::Claude),
         "agy" => Some(HarnessKind::Agy),
         "pi" => Some(HarnessKind::Pi),
+        "copilot" => Some(HarnessKind::Copilot),
         _ => None,
     };
     if table.is_some_and(|table| Some(table.harness) != harness) {

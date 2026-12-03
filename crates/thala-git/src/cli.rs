@@ -80,8 +80,24 @@ impl GitCli {
         if output.status.success() {
             Ok(output)
         } else {
-            Err(self.command_error(args, &output.stderr))
+            Err(self.status_error(args, &output))
         }
+    }
+
+    /// R102-F20: a failed command keeps its exit status in the message (a signal death has no code).
+    fn status_error<I, S>(&self, args: I, output: &Output) -> GitCliError
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut error = self.command_error(args, &output.stderr);
+        if let GitCliError::Command { command, .. } = &mut error {
+            match output.status.code() {
+                Some(code) => command.push_str(&format!(" (exit status {code})")),
+                None => command.push_str(" (terminated by signal)"),
+            }
+        }
+        error
     }
 
     /// Run a Git command with a caller supplied deadline.
@@ -307,6 +323,42 @@ impl GitCli {
         ];
         command_args.extend(args.into_iter().map(|arg| arg.as_ref().to_os_string()));
         self.run_with_timeout(command_args, timeout)
+    }
+
+    /// M5 v8（N-16）：所有 ref（與 HEAD）可達的 commit，略過 tip 物件不存在的 ref。
+    ///
+    /// `git rev-list --all` 只要有一個 ref 指向缺少的物件就整體失敗（`fatal: bad object`）。builder 在自己的
+    /// worktree 提交時，物件寫進 job 專屬的 attempt 物件目錄，分支 ref 卻在受管 repo 的共用 refs；在那個
+    /// worktree 被清除之前，`--all` 對所有其他 claim 都會失敗，Core 因此找不到 candidate 的 commit、不建
+    /// candidate ref。這裡先列出 ref tip，再交給 `rev-list --ignore-missing --stdin`，缺物件的 tip 直接略過。
+    pub(crate) fn commits_reachable_from_existing_refs(&self) -> Result<String, GitCliError> {
+        let refs = self.run([
+            OsString::from("for-each-ref"),
+            OsString::from("--format=%(objectname)"),
+        ])?;
+        let mut input = crate::identity::output_text(refs.stdout, "for-each-ref objectname")?;
+        if !input.is_empty() && !input.ends_with('\n') {
+            input.push('\n');
+        }
+        input.push_str("HEAD\n");
+        // `rev-list --all` 也掃每個 linked worktree 的 HEAD；job worktree 以 --detach 建立，builder 的提交
+        // 可能只有那個 HEAD 走得到。指向缺少物件的 HEAD 與缺物件的 ref 一樣由 --ignore-missing 略過。
+        for worktree in self.worktree_list()? {
+            if let Some(head) = worktree.head {
+                input.push_str(head.as_ref());
+                input.push('\n');
+            }
+        }
+        let args = [
+            OsString::from("rev-list"),
+            OsString::from("--ignore-missing"),
+            OsString::from("--stdin"),
+        ];
+        let output = self.run_input(args.iter(), input.as_bytes())?;
+        if !output.status.success() {
+            return Err(self.status_error(args.iter(), &output));
+        }
+        crate::identity::output_text(output.stdout, "rev-list reachable from existing refs")
     }
 
     pub(crate) fn run_raw<I, S>(&self, args: I) -> Result<Output, GitCliError>

@@ -185,6 +185,126 @@ fn git_history_finds_commit_for_candidate_identity() {
         .is_none());
 }
 
+/// M5 v8（N-16）：builder 在自己的 attempt 物件目錄提交時，分支 ref 在共用 refs 但物件不在共用庫。
+/// `rev-list --all` 會因這個 ref 整體失敗；找 candidate 的 commit 必須略過它，仍找到 candidate。
+#[test]
+fn m5_v8_candidate_commit_found_when_another_ref_points_to_a_missing_object() {
+    let fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let commit = fixture.commit_file("src.txt", b"candidate\n", "candidate");
+    let identity = fixture
+        .cli
+        .candidate_identity_of(&ClaimId::from("claim"), &commit, &base)
+        .unwrap();
+    let dangling = fixture
+        .dir
+        .path()
+        .join(".git/refs/heads/thala/other-claim/build/1");
+    std::fs::create_dir_all(dangling.parent().unwrap()).unwrap();
+    std::fs::write(&dangling, "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+    let all = git(&fixture, &["rev-list", "--all"]);
+    assert!(
+        !all.status.success(),
+        "前提：rev-list --all 會因缺物件的 ref 失敗"
+    );
+
+    assert_eq!(
+        fixture.cli.commit_of_candidate(&identity),
+        Some(commit.clone())
+    );
+    assert_eq!(
+        fixture.cli.commit_of_candidate_checked(&identity),
+        Ok(Some(commit))
+    );
+}
+
+/// M5 v8（V8-LAUNCH 回歸）：job worktree 以 `worktree add --detach` 建立，builder 的提交只能從該 worktree 的
+/// HEAD 走到。`rev-list --all` 會掃所有 worktree 的 HEAD；略過缺物件 ref 的掃描也必須涵蓋它們。
+#[test]
+fn m5_v8_candidate_commit_found_when_only_a_detached_worktree_head_reaches_it() {
+    let fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let worktrees = tempfile::tempdir().unwrap();
+    let worktree = worktrees.path().join("job");
+    fixture.cli.worktree_add(&worktree, &base, None).unwrap();
+    std::fs::write(worktree.join("src.txt"), b"candidate\n").unwrap();
+    let path = worktree.to_str().unwrap();
+    assert!(git(&fixture, &["-C", path, "add", "src.txt"])
+        .status
+        .success());
+    assert!(
+        git(&fixture, &["-C", path, "commit", "-q", "-m", "candidate"])
+            .status
+            .success()
+    );
+    let head = git(&fixture, &["-C", path, "rev-parse", "HEAD"]);
+    let commit = CommitId::from(String::from_utf8(head.stdout).unwrap().trim());
+    let containing = git(&fixture, &["for-each-ref", "--contains", commit.as_ref()]);
+    assert!(
+        containing.status.success() && containing.stdout.is_empty(),
+        "前提：沒有任何 ref 走得到這個提交，只有 worktree 的 HEAD"
+    );
+    let identity = fixture
+        .cli
+        .candidate_identity_of(&ClaimId::from("claim"), &commit, &base)
+        .unwrap();
+
+    assert_eq!(
+        fixture.cli.commit_of_candidate_checked(&identity),
+        Ok(Some(commit.clone()))
+    );
+    // 與 N-16 同時發生（另一個 ref 指向缺少的物件）仍找得到。
+    let dangling = fixture
+        .dir
+        .path()
+        .join(".git/refs/heads/thala/other-claim/build/1");
+    std::fs::create_dir_all(dangling.parent().unwrap()).unwrap();
+    std::fs::write(&dangling, "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+    assert_eq!(
+        fixture.cli.commit_of_candidate_checked(&identity),
+        Ok(Some(commit))
+    );
+}
+
+/// M5 v8：job worktree 的 HEAD 指向共用庫沒有的物件（提交寫在 attempt 物件目錄）時，掃描略過它，不整體失敗。
+#[test]
+fn m5_v8_candidate_scan_skips_a_worktree_head_pointing_to_a_missing_object() {
+    let fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let commit = fixture.commit_file("src.txt", b"candidate\n", "candidate");
+    let identity = fixture
+        .cli
+        .candidate_identity_of(&ClaimId::from("claim"), &commit, &base)
+        .unwrap();
+    let worktrees = tempfile::tempdir().unwrap();
+    let worktree = worktrees.path().join("job");
+    fixture.cli.worktree_add(&worktree, &base, None).unwrap();
+    let git_dir = git(
+        &fixture,
+        &[
+            "-C",
+            worktree.to_str().unwrap(),
+            "rev-parse",
+            "--absolute-git-dir",
+        ],
+    );
+    let git_dir = std::path::PathBuf::from(String::from_utf8(git_dir.stdout).unwrap().trim());
+    std::fs::write(
+        git_dir.join("HEAD"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    )
+    .unwrap();
+    assert!(
+        !git(&fixture, &["rev-list", "--all"]).status.success(),
+        "前提：rev-list --all 會因缺物件的 worktree HEAD 失敗"
+    );
+
+    assert_eq!(
+        fixture.cli.commit_of_candidate_checked(&identity),
+        Ok(Some(commit))
+    );
+}
+
 #[test]
 fn git_history_changed_paths_and_reachable_follow_git_objects() {
     let fixture = RepoFixture::init(false);

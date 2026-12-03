@@ -1,0 +1,1 @@
+- 修正 M5 外連擷取在主機有 adb（Android 模擬器或裝置）時一啟動就失效：tshark 列舉 extcap 介面時，androiddump 等輔助程式印在 stderr 的警告行列為已知資訊行；錯誤等級與格式不符的行仍使擷取無效。

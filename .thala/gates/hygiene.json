@@ -1,0 +1,16 @@
+{
+  "id": "hygiene",
+  "revision": 1,
+  "how_to_execute": ".thala/gates/hygiene/run.py --features thala-daemon/test-support --clippy",
+  "required_environment": "runner=worktree-exec\npackage=thala_hygiene\nCARGO_INCREMENTAL=0\nCARGO_PROFILE_DEV_DEBUG=0\nCARGO_PROFILE_TEST_DEBUG=0",
+  "evidence_surfaces": [
+    "base",
+    "spec",
+    "integration_tree"
+  ],
+  "ship_required": true,
+  "implementation_paths": [
+    ".thala/gates/hygiene.json",
+    ".thala/gates/hygiene/"
+  ]
+}

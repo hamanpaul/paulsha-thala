@@ -1,0 +1,14 @@
+{
+  "id": "unit",
+  "revision": 2,
+  "how_to_execute": "cargo test --locked --lib --bins --tests",
+  "required_environment": "runner=cargo-test\nscope=changed-crates",
+  "evidence_surfaces": [
+    "work_diff",
+    "spec"
+  ],
+  "ship_required": false,
+  "implementation_paths": [
+    ".thala/gates/unit.json"
+  ]
+}

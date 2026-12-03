@@ -29,6 +29,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0  # F-CHD12 需要讀固定基準 commit（淺層 checkout 會缺）
+      - name: Free runner disk space
+        # workspace 測試之後還要再建一套 test-support 產物；M5 的測試執行檔數量讓 stock runner 的磁碟不夠，
+        # 連結器在 test-support 建置時以 SIGBUS 結束（PR #71 第三輪）。移除本工作用不到的預裝工具鏈。
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
       - name: Git version (>= 2.38)
         shell: bash
         run: |
@@ -52,6 +61,13 @@ jobs:
           got="$(rustc --version | cut -d' ' -f2)"
           test "$want" = "1.96.1" && test "$got" = "$want" || { echo "toolchain 不一致：toolchain 檔 $want、rustc $got"; exit 1; }
           echo "RUSTUP_HOME=$(rustup show home)" >> "$GITHUB_ENV"
+      - name: Node.js for SP2 fixture
+        # m5_pi_vertex 的 SP2 複核以 env_clear 並固定 PATH=/usr/bin:/bin 執行 node；runner 的 node 在 /usr/local/bin。
+        shell: bash
+        run: |
+          node_bin="$(command -v node)"
+          [ -x /usr/bin/node ] || sudo ln -s "$node_bin" /usr/bin/node
+          /usr/bin/node --version
       - name: Install mingw (windows cross-check 需要 rusqlite bundled 的 C 編譯器)
         run: |
           sudo apt-get update
@@ -64,6 +80,8 @@ jobs:
         run: cargo clippy -p thala-daemon --features test-support --all-targets -- -D warnings
       - name: test
         run: cargo test --workspace --no-fail-fast
+      - name: Disk space before the test-support build
+        run: df -h /
       - name: daemon test-support and Linux test execution count
         shell: bash
         run: |
@@ -92,8 +110,10 @@ jobs:
           worktree_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "worktree" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
           skills_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "skills" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
           monitor_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "monitor" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
-          if [[ -z "$uid_exe" || ! -x "$uid_exe" || -z "$uid_daemon_exe" || ! -x "$uid_daemon_exe" || -z "$trust_exe" || ! -x "$trust_exe" || -z "$worktree_exe" || ! -x "$worktree_exe" || -z "$skills_exe" || ! -x "$skills_exe" || -z "$monitor_exe" || ! -x "$monitor_exe" ]]; then
-            echo "Could not locate all root-mode integration-test executables (uid, uid_daemon, trust, worktree, skills, and monitor)"
+          # F-COP6 cross-job denial test lives in the thala_daemon lib unit-test binary (cred_grant::tests).
+          cred_grant_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "thala_daemon" and .profile.test == true and .executable != null) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
+          if [[ -z "$uid_exe" || ! -x "$uid_exe" || -z "$uid_daemon_exe" || ! -x "$uid_daemon_exe" || -z "$trust_exe" || ! -x "$trust_exe" || -z "$worktree_exe" || ! -x "$worktree_exe" || -z "$skills_exe" || ! -x "$skills_exe" || -z "$monitor_exe" || ! -x "$monitor_exe" || -z "$cred_grant_exe" || ! -x "$cred_grant_exe" ]]; then
+            echo "Could not locate all root-mode test executables (uid, uid_daemon, trust, worktree, skills, monitor, and thala_daemon lib cred_grant)"
             cat cargo-test-build.stderr
             exit 1
           fi
@@ -112,7 +132,10 @@ jobs:
           cat root-uid.list
           uid_expected=$(grep -Ec ': test$' root-uid.list || true)
           uid_daemon_list_status=0
-          "$uid_daemon_exe" --ignored --list > root-uid-daemon.list 2>&1 || uid_daemon_list_status=$?
+          # m5_iso4_daemon_loop_* 需要容器 fixture（/state、/claim 空白卷與容器的六項 capability），
+          # 由 WP14 容器驗收執行；runner 主機的 root 環境不符，列出與執行都排除它，計數仍相符。
+          uid_daemon_container_only=m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds
+          "$uid_daemon_exe" --ignored --skip "$uid_daemon_container_only" --list > root-uid-daemon.list 2>&1 || uid_daemon_list_status=$?
           cat root-uid-daemon.list
           uid_daemon_expected=$(grep -Ec ': test$' root-uid-daemon.list || true)
           trust_list_status=0
@@ -131,9 +154,13 @@ jobs:
           "$skills_exe" --ignored --list > root-skills.list 2>&1 || skills_list_status=$?
           cat root-skills.list
           skills_expected=$(grep -Ec ': test$' root-skills.list || true)
-          if (( uid_list_status != 0 || uid_daemon_list_status != 0 || trust_list_status != 0 || worktree_list_status != 0 || skills_list_status != 0 || monitor_list_status != 0 || uid_expected == 0 || uid_daemon_expected == 0 || trust_expected == 0 || worktree_expected == 0 || skills_expected == 0 || monitor_expected == 0 )); then
-            echo "Could not enumerate ignored root-mode tests (uid status=$uid_list_status count=$uid_expected; uid_daemon status=$uid_daemon_list_status count=$uid_daemon_expected; trust status=$trust_list_status count=$trust_expected; worktree status=$worktree_list_status count=$worktree_expected; skills status=$skills_list_status count=$skills_expected; monitor status=$monitor_list_status count=$monitor_expected)"
-            cat root-uid.list root-uid-daemon.list root-trust.list root-worktree.list root-skills.list root-monitor.list
+          cred_grant_list_status=0
+          "$cred_grant_exe" --ignored --list > root-cred-grant.list 2>&1 || cred_grant_list_status=$?
+          cat root-cred-grant.list
+          cred_grant_expected=$(grep -Ec ': test$' root-cred-grant.list || true)
+          if (( uid_list_status != 0 || uid_daemon_list_status != 0 || trust_list_status != 0 || worktree_list_status != 0 || skills_list_status != 0 || monitor_list_status != 0 || cred_grant_list_status != 0 || uid_expected == 0 || uid_daemon_expected == 0 || trust_expected == 0 || worktree_expected == 0 || skills_expected == 0 || monitor_expected == 0 || cred_grant_expected == 0 )); then
+            echo "Could not enumerate ignored root-mode tests (uid status=$uid_list_status count=$uid_expected; uid_daemon status=$uid_daemon_list_status count=$uid_daemon_expected; trust status=$trust_list_status count=$trust_expected; worktree status=$worktree_list_status count=$worktree_expected; skills status=$skills_list_status count=$skills_expected; monitor status=$monitor_list_status count=$monitor_expected; cred_grant status=$cred_grant_list_status count=$cred_grant_expected)"
+            cat root-uid.list root-uid-daemon.list root-trust.list root-worktree.list root-skills.list root-monitor.list root-cred-grant.list
             exit 1
           fi
 
@@ -143,7 +170,7 @@ jobs:
           uid_status=0
           timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --format pretty --test-threads=1 > root-uid.log 2>&1 || uid_status=$?
           uid_daemon_status=0
-          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_daemon_exe" --ignored --format pretty --test-threads=1 > root-uid-daemon.log 2>&1 || uid_daemon_status=$?
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_daemon_exe" --ignored --skip "$uid_daemon_container_only" --format pretty --test-threads=1 > root-uid-daemon.log 2>&1 || uid_daemon_status=$?
           trust_status=0
           timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$trust_exe" --ignored --format pretty --test-threads=1 > root-trust.log 2>&1 || trust_status=$?
           worktree_status=0
@@ -152,12 +179,15 @@ jobs:
           timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$skills_exe" --ignored --format pretty --test-threads=1 > root-skills.log 2>&1 || skills_status=$?
           monitor_status=0
           timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$monitor_exe" --ignored --format pretty --test-threads=1 > root-monitor.log 2>&1 || monitor_status=$?
+          cred_grant_status=0
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$cred_grant_exe" --ignored --format pretty --test-threads=1 > root-cred-grant.log 2>&1 || cred_grant_status=$?
           cat root-uid.log
           cat root-uid-daemon.log
           cat root-trust.log
           cat root-worktree.log
           cat root-skills.log
           cat root-monitor.log
+          cat root-cred-grant.log
           count_listed_results() {
             local list_file="$1"
             local log_file="$2"
@@ -177,15 +207,16 @@ jobs:
           worktree_count=$(count_listed_results root-worktree.list root-worktree.log)
           skills_count=$(count_listed_results root-skills.list root-skills.log)
           monitor_count=$(count_listed_results root-monitor.list root-monitor.log)
-          if (( uid_count != uid_expected || uid_daemon_count != uid_daemon_expected || trust_count != trust_expected || worktree_count != worktree_expected || skills_count != skills_expected || monitor_count != monitor_expected )); then
-            echo "Root-mode execution count mismatch: uid $uid_count/$uid_expected, uid_daemon $uid_daemon_count/$uid_daemon_expected, trust $trust_count/$trust_expected, worktree $worktree_count/$worktree_expected, skills $skills_count/$skills_expected, monitor $monitor_count/$monitor_expected"
+          cred_grant_count=$(count_listed_results root-cred-grant.list root-cred-grant.log)
+          if (( uid_count != uid_expected || uid_daemon_count != uid_daemon_expected || trust_count != trust_expected || worktree_count != worktree_expected || skills_count != skills_expected || monitor_count != monitor_expected || cred_grant_count != cred_grant_expected )); then
+            echo "Root-mode execution count mismatch: uid $uid_count/$uid_expected, uid_daemon $uid_daemon_count/$uid_daemon_expected, trust $trust_count/$trust_expected, worktree $worktree_count/$worktree_expected, skills $skills_count/$skills_expected, monitor $monitor_count/$monitor_expected, cred_grant $cred_grant_count/$cred_grant_expected"
             exit 1
           fi
-          if (( uid_status != 0 || uid_daemon_status != 0 || trust_status != 0 || worktree_status != 0 || skills_status != 0 || monitor_status != 0 )); then
-            echo "Root-mode tests failed: uid exit=$uid_status, uid_daemon exit=$uid_daemon_status, trust exit=$trust_status, worktree exit=$worktree_status, skills exit=$skills_status, monitor exit=$monitor_status"
+          if (( uid_status != 0 || uid_daemon_status != 0 || trust_status != 0 || worktree_status != 0 || skills_status != 0 || monitor_status != 0 || cred_grant_status != 0 )); then
+            echo "Root-mode tests failed: uid exit=$uid_status, uid_daemon exit=$uid_daemon_status, trust exit=$trust_status, worktree exit=$worktree_status, skills exit=$skills_status, monitor exit=$monitor_status, cred_grant exit=$cred_grant_status"
             exit 1
           fi
-          echo "Executed root-mode tests: $uid_count+$uid_daemon_count+$trust_count+$worktree_count+$skills_count+$monitor_count=$((uid_count + uid_daemon_count + trust_count + worktree_count + skills_count + monitor_count)) (matches --ignored --list)"
+          echo "Executed root-mode tests: $uid_count+$uid_daemon_count+$trust_count+$worktree_count+$skills_count+$monitor_count+$cred_grant_count=$((uid_count + uid_daemon_count + trust_count + worktree_count + skills_count + monitor_count + cred_grant_count)) (matches --ignored --list)"
       - name: crash points compile out without test-support
         shell: bash
         run: |
@@ -231,7 +262,7 @@ jobs:
   container:
     # M4 container job: build both image flavors and run the WP4a-1 image fixtures.
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90  # ci-release 約 25 分、ci-test 約 20 分，加上兩組 acceptance fixture
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -261,6 +292,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0  # F-CHD12 需要讀固定基準 commit（淺層 checkout 會缺）
       - name: Git version (>= 2.38)
         shell: bash
         run: |

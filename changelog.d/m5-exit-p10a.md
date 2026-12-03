@@ -1,0 +1,2 @@
+### Fixed
+- M5 出關整合修正包 P10a（docker 探針邊界；sol 第三輪審查）：探針樣本已交給記錄器卻因寫入過慢、用完期限或記錄器回錯而不送 SYN 時，本地埠照樣握到豁免時窗結束，不再提前釋放（A）；定期探針寫樣本改用 store 新增的有界寫入 `record_egress_samples_within`（300 ms），不經一般寫入的 120／600 秒重試、不長時間持有維護共享鎖，寫入失敗時不送封包並在 doctor 以既有 `DockerApiReachable` 留下不帶 `error:` 的提示（B）；bind 的資源或競爭故障改為整輪探測失敗，不再當成不可達而清除 `DockerApiReachable` 閘門，路由明確不可達才算（C）；evidence-draft 與 finalize 共用歷史範圍與分類，草稿補列歷史阻擋與揭露，摘要檔格式不變（D）。無 schema／migration、DoctorKind、`EgressVerdict` 變體、`.thala/gates` 或 protocol／wire 變更，M1～M4 測試期望不變（規格 §4.15a P10a、§13.5 第 83 列）。

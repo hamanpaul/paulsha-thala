@@ -70,6 +70,7 @@ pub(crate) fn manifest(expected_build: Option<BuildId>) -> InputManifest {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build,
+        child_inputs: BTreeMap::new(),
     }
 }
 
@@ -281,6 +282,8 @@ pub(crate) fn authorization(require_plan_review_on_risk: bool) -> Authorization 
         require_plan_review_on_risk,
         blocked_ask_after_secs: None,
         same_uid_opt_in: false,
+        measurement_freeze: None,
+        child_claim_allowance: None,
     }
 }
 

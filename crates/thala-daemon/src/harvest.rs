@@ -7,20 +7,22 @@ use rusqlite::OptionalExtension;
 use thala_domain::agent::{
     gate_verdict_from_exit, BuildLocationFacts, DiscoverySignalKind, HarnessKind, LoginState,
 };
+use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{
     LedgerEntry, LedgerKind, SettlementKey, Units, UsageRecord, UsageSourceKind,
 };
-use thala_domain::candidate::SubjectSurfaces;
 use thala_domain::candidate::{
     AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
 };
+use thala_domain::candidate::{SubjectSurfaces, Surface};
 use thala_domain::decision::DecisionOrigin;
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{
-    Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding, Provenance,
+    parse_quality_block, Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding,
+    Provenance, ReviewQualityRecord,
 };
-use thala_domain::ids::{DecisionId, EvidenceId, LedgerEntryId, Seq};
+use thala_domain::ids::{BuildId, DecisionId, EvidenceId, LedgerEntryId, Seq};
 use thala_domain::job::{
     CancelIntent, CancelReason, FailureClass, Job, JobOutcome, JobResult, JobResultBinding,
     JobStateKind, RediscoverFacts, RediscoverOutcome, RuntimeRecord, TerminalRecord,
@@ -32,6 +34,7 @@ use thala_domain::resource::{
 };
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::spec::VerificationKind;
+use thala_domain::workflow::{KindParams, SelectionContract, WorkflowKind};
 use thala_store::connection::Connection;
 use thala_store::write::{evidence_representable, HarvestRecord};
 
@@ -52,12 +55,13 @@ pub(crate) fn harvest_ready_jobs(
 ) -> io::Result<()> {
     let jobs =
         thala_store::facts::load_uncollected_launched_jobs(connection).map_err(store_error)?;
+    let mut pending_throttle = false;
     for job in jobs {
         // A stop request ends the harvest at a job boundary; uncollected jobs wait for the next Core.
         if crate::core_loop::stop_requested(&config.paths.state_dir) {
             break;
         }
-        if let Err(error) = harvest_job(
+        if let Err(error) = harvest_job_with_throttle_fence(
             connection,
             config,
             runtime_instance_id,
@@ -65,13 +69,17 @@ pub(crate) fn harvest_ready_jobs(
             process_tree,
             &job,
             now,
+            &mut pending_throttle,
         ) {
+            // A damaged job must not starve later terminals or Core cleanup.
+            // Throttle persistence failures keep their own durable Drain gate.
             eprintln!(
-                "harvest failed for {}@{}: {error}",
+                "Core could not harvest job {}@{}: {error}",
                 job.r#ref.job, job.r#ref.attempt
             );
         }
     }
+    throttle::retry_pending_throttle_fence(connection, config, now)?;
     Ok(())
 }
 
@@ -102,22 +110,13 @@ pub(crate) fn resume_planner_adoptions(
         let Some(plan) = planner_plan_output(&facts.claim.id, job, result)? else {
             continue;
         };
-        let adopted: Option<Option<String>> = connection
-            .query_row(
-                "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
-                rusqlite::params![plan.id.as_ref(), plan.revision],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(store_error)?;
-        // Even a completed adoption must match the planner's full output and
-        // the persisted decision. A conflicting revision stays visibly blocked.
-        adopt_planner_plan(connection, &facts, plan, git).map_err(store_error)?;
-        changed |= !matches!(adopted, Some(Some(_)));
+        // A pending review is a normal state. Only real content conflicts fail.
+        changed |= adopt_planner_plan(connection, &facts, plan, git).map_err(store_error)?;
     }
     Ok(changed)
 }
 
+#[cfg(all(test, unix))]
 fn harvest_job(
     connection: &Connection,
     config: &DaemonConfig,
@@ -126,6 +125,29 @@ fn harvest_job(
     process_tree: &dyn ProcessTreePort,
     job: &Job,
     now: u64,
+) -> io::Result<()> {
+    harvest_job_with_throttle_fence(
+        connection,
+        config,
+        runtime_instance_id,
+        git,
+        process_tree,
+        job,
+        now,
+        &mut false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn harvest_job_with_throttle_fence(
+    connection: &Connection,
+    config: &DaemonConfig,
+    runtime_instance_id: &str,
+    git: &thala_git::cli::GitCli,
+    process_tree: &dyn ProcessTreePort,
+    job: &Job,
+    now: u64,
+    pending_throttle: &mut bool,
 ) -> io::Result<()> {
     let runtime_dir = Path::new(&config.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
@@ -195,6 +217,29 @@ fn harvest_job(
     if !crate::uid_lease::collection_allowed(connection, config, &job.r#ref)? {
         return Ok(());
     }
+    // §13.4 agent 結束後檢查點（WP8-4）：程序樹已確認結束，且早於任何讀取 worktree 的 harvest 步驟。
+    // 寫入失敗只記 stderr：缺列由 BeforeHarvest 判定 fail-closed（§6.6 第 6 點）。
+    // 容器部署：Core 非 root，不讀 worktree；AgentExited 摘要由 root daemon 在程序樹結束點寫入。
+    let core_reads_worktree = config.deployment != crate::config::DeploymentKind::Container;
+    if let Some(worktree) = launch
+        .worktree_path
+        .as_deref()
+        .filter(|_| core_reads_worktree)
+    {
+        if let Err(error) = crate::worktree_digest::record_checkpoint(
+            connection,
+            &job.r#ref,
+            thala_domain::intervention::JobCheckpointKind::AgentExited,
+            Path::new(worktree),
+            Path::new(&config.paths.state_dir),
+            now,
+        ) {
+            eprintln!(
+                "[thala] agent-exited worktree digest failed for {}@{}: {error}",
+                job.r#ref.job, job.r#ref.attempt
+            );
+        }
+    }
     if terminal_malformed {
         terminal = None;
     }
@@ -215,11 +260,10 @@ fn harvest_job(
         .iter()
         .map(|path| comparable_worktree_path(path))
         .collect();
-    // The wrapper's repository-wide observation includes worktrees from other
-    // claims created after launch, including ones cleaned up after observation.
-    // Registrations already deleted before launch cannot authorize a recreated path.
-    // If a worktree was deleted by Thala after launch, it is only accepted if it is
-    // confirmed absent at harvest time; if it still exists, it was recreated by the job.
+    // The wrapper observes all claims in this repo. R30/R31: a registration live
+    // at exit observation stays authoritative even if Thala has since requested
+    // deletion but not yet removed the path. Earlier deletions still need the
+    // existing absence check; pre-launch deletions cannot authorize a recreated path.
     let mut cached_git_worktrees: Option<io::Result<BTreeSet<String>>> = None;
     let mut git_worktrees_error = None;
     let registered_worktrees = match registered_worktrees_for_job(connection, &job.r#ref, |path| {
@@ -298,7 +342,37 @@ fn harvest_job(
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
     }
 
+    // M5 R39: the frozen domain conversion intentionally erases gate payloads.
+    // Retain only the wrapper's diagnostic scope after terminal validation; it
+    // never participates in acceptance, build binding, or exit-based verdicts.
+    if matches!(
+        launch.kind,
+        thala_domain::job::LaunchKind::Gate {
+            runner: Some(thala_domain::agent::GateRunnerKind::CargoTest),
+            ..
+        }
+    ) {
+        if let JobOutcome::Completed { payload } = &mut result.outcome {
+            if let Some(scope) = terminal
+                .as_ref()
+                .and_then(|terminal| terminal.payload.as_ref())
+                .and_then(|payload| payload.get("gate_scope"))
+                .filter(|scope| scope.is_object())
+            {
+                *payload = serde_json::json!({"gate_scope": scope});
+            }
+        }
+    }
+
+    invalidate_selection_output(&facts, job, &launch, &mut result);
+    invalidate_unauthorized_closing_operations(&facts, job, &mut result);
     let mut evidence = build_evidence(&facts, job, &launch, &result);
+    fill_gate_findings(
+        evidence.as_mut(),
+        &launch,
+        &runtime_dir,
+        &config.inherited_env,
+    );
     if runtime.isolation == thala_domain::job::JobIsolation::SameUidOptIn
         && matches!(
             &launch.kind,
@@ -318,6 +392,20 @@ fn harvest_job(
         }
     }
     (result, evidence) = prepare_harvest_evidence(result, evidence);
+    // M5 first-review quality（§10.4 第 2～3 點）：每份 reviewer evidence 配一列 review_quality，
+    // 與 evidence 同一 harvest 交易寫入（HarvestRecord.quality）。quality 解析永不失敗（parse_quality_block
+    // 一律回 Missing），不影響 verdict；重放（AlreadyCollected）時 store 不寫列，避免 F-RQ5 多出列。
+    #[allow(unused_mut)]
+    let mut quality_record = evidence.as_ref().and_then(|evidence| {
+        build_reviewer_quality_record(
+            &facts.jobs,
+            job,
+            &launch,
+            &result,
+            evidence,
+            &config.quality_prompt_revision,
+        )
+    });
     // D-27：builder 的 harvest 會匯入 attempt 物件（寫共用 store）並可能更新 builder ref，都是 git 效果；
     // 閘門關閉時本輪不收取此 job，稍後重試（與 processes_cleared 為 false 的提前返回相同）。
     if job.persona == thala_domain::persona::Persona::Builder
@@ -325,7 +413,68 @@ fn harvest_job(
     {
         return Ok(());
     }
-    let (candidate, candidate_touched_paths) = builder_candidate_at_harvest(
+    // §13.4 harvest 讀 worktree 前一刻（WP8-4）：BeforeHarvest 摘要與 WorktreeChanged 判定。
+    // store 寫入失敗（含自動介入列）回傳 Err，harvest 下一輪重試，不在未判定時放行讀取。
+    // 容器部署只讀 root daemon 寫入的 AgentExited／BeforeHarvest 兩列；BeforeHarvest 尚未寫入時
+    // 本輪提前返回稍後重試（比照 processes_cleared 為 false）。
+    if launch.worktree_path.is_some() {
+        let verdicts = if core_reads_worktree {
+            let worktree = launch.worktree_path.as_deref().unwrap_or_default();
+            crate::worktree_digest::before_harvest(
+                connection,
+                &job.r#ref,
+                &job.claim,
+                Path::new(worktree),
+                Path::new(&config.paths.state_dir),
+                now,
+            )?
+        } else {
+            match m5_worktree_harvest::stored_verdicts(connection, &job.r#ref, &job.claim, now)? {
+                Some(verdicts) => verdicts,
+                None => return Ok(()),
+            }
+        };
+        for verdict in &verdicts {
+            eprintln!(
+                "[thala] worktree verdict for {}@{}: {verdict:?}",
+                job.r#ref.job, job.r#ref.attempt
+            );
+        }
+        if verdicts.iter().any(|verdict| {
+            matches!(
+                verdict,
+                thala_domain::intervention::WitnessVerdict::WorktreeChanged { .. }
+            )
+        }) {
+            // I-WSD：以既有 Sandbox recovery 持久化 suspect、阻擋 claim；在 candidate
+            // 匯入或 builder ref 更新前拒絕成果，並撤去先前組好的 reviewer/gate evidence。
+            result.outcome = JobOutcome::Failed(FailureClass::Sandbox);
+            evidence = None;
+            quality_record = None;
+        }
+    }
+    // §13.4 agent 結束後檢查點（WP8）：程序樹結束、candidate 匯入前，只讀 store 的
+    // BeforeAgent／AgentExited 兩列判定（列由 root daemon 寫入；Core 不執行探針）。非 Clean 標記失敗、清除成果。
+    // job suspect、claim 整張受阻與全域停派由 root daemon 在程序樹結束點依同一判定寫入的 `agent_exited` 隔離事故
+    // 承擔（review6 #1；容器收取以清除標記為前提，而清除標記只在事故落地後寫入），IsolationLeak doctor 由 store
+    // 重建（§9.1 第 6 點、F-ISO5、F-ISO10）。判定必須先於 builder_candidate_at_harvest：失敗結果不會被接受，
+    // 故不匯入物件、不移動 builder ref。
+    #[allow(unused_mut)]
+    let mut isolation_blocked = false;
+    #[cfg(unix)]
+    if config.deployment == crate::config::DeploymentKind::Container {
+        let verdict =
+            crate::harvest::m5_probe_harvest::run_agent_exited_isolation(connection, &job.r#ref);
+        if !matches!(verdict, thala_domain::trial::IsolationVerdict::Clean) {
+            result.outcome =
+                thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::Sandbox);
+            isolation_blocked = true;
+            evidence = None;
+            quality_record = None;
+        }
+    }
+    #[allow(unused_mut)]
+    let (mut candidate, mut candidate_touched_paths) = builder_candidate_at_harvest(
         connection,
         git,
         &config.paths,
@@ -336,7 +485,8 @@ fn harvest_job(
         terminal.as_ref(),
         &mut result,
     )?;
-    let planner_plan = planner_plan_output(&facts.claim.id, job, &result);
+    #[allow(unused_mut)]
+    let mut planner_plan = planner_plan_output(&facts.claim.id, job, &result);
     let (settle, release) = settlement_entries(connection, job)?;
     // Core must never traverse job HOME (0700, owned by a different UID).
     // Optional telemetry errors must not hold terminal collection or settlement hostage.
@@ -361,17 +511,46 @@ fn harvest_job(
         config.weekly_quota_ttl_secs,
         runtime.launched_unix,
     );
-    let capability = matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
+    #[allow(unused_mut)]
+    let mut capability = matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
         .then(|| {
             let current = facts.snapshots.get(&SnapshotKind::AgentCapability);
-            capability_after_job(
+            capability_after_job_checked(
                 current.map(|snapshot| &snapshot.body),
                 &job.agent_model,
                 &result.outcome,
                 now,
+                launch_source_verification(&launch) == LaunchSourceVerification::Real,
             )
         })
         .flatten();
+    if isolation_blocked {
+        candidate = None;
+        candidate_touched_paths = None;
+        evidence = None;
+        quality_record = None;
+        planner_plan = Ok(None);
+        capability = None;
+    }
+    let outcome = result.outcome.clone();
+    let terminal_markers = terminal
+        .as_ref()
+        .map(|record| record.failure_markers.clone())
+        .unwrap_or_default();
+    // Keep the launched, uncollected job as the durable retry record until all
+    // throttle effects are committed. A crash after harvest cannot lose them.
+    throttle::record_throttle_with_fence(
+        connection,
+        config,
+        &launch,
+        &outcome,
+        &terminal_markers,
+        terminal
+            .as_ref()
+            .and_then(|record| record.rate_limit_retry_after_secs),
+        now,
+        pending_throttle,
+    )?;
     let record = HarvestRecord {
         job: job.r#ref.clone(),
         result,
@@ -381,6 +560,7 @@ fn harvest_job(
         settle,
         release,
         quota,
+        quality: quality_record,
     };
     thala_store::write::harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage(
         connection,
@@ -411,6 +591,8 @@ fn harvest_job(
     if let Some(plan) = planner_plan? {
         // A committed harvest is replayed by resume_planner_adoptions. Propagate
         // adoption errors; Core must persist a blocked view before deriving again.
+        let facts = thala_store::facts::load_claim_facts(connection, &facts.claim.id)
+            .map_err(store_error)?;
         adopt_planner_plan(connection, &facts, plan, git).map_err(store_error)?;
     }
     Ok(())
@@ -604,7 +786,42 @@ fn builder_candidate_at_harvest(
         record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     }
-    let touched_paths = git.touched_paths(head, base).map_err(git_io)?;
+    // m5-owner-R58（issue #40）：integration_repair 的結果與 claim 既有 candidate 的 tree＋base 相同時，
+    // candidate id 由 (claim, tree, base) 決定，重複寫入會撞 candidates 的 UNIQUE 而令 harvest 每個 tick
+    // 失敗。沿用既有 candidate，這次 attempt 與「builder 沒有新 commit」同語意：記 CandidateNotRetained、
+    // 不寫新列也不建新 ref，job 照常收為 terminal 並計一次重試。
+    if let CandidateIdentity::Git {
+        tree: new_tree,
+        base: new_base,
+        ..
+    } = &identity
+    {
+        let already_held = facts.candidates.iter().any(|existing| {
+            matches!(
+                &existing.identity,
+                CandidateIdentity::Git { tree, base, .. } if tree == new_tree && base == new_base
+            )
+        });
+        if already_held {
+            record_candidate_not_retained(connection, job, head)?;
+            return Ok((None, None));
+        }
+    }
+    let comparison_base = match repair_comparison_base(
+        git,
+        facts,
+        &lineage.origin,
+        job.input.candidate_input.as_ref(),
+        head,
+    ) {
+        Ok(found) => found.unwrap_or_else(|| base.clone()),
+        Err(reason) => {
+            // 刻意的 fail-safe：查詢失敗時用原 base，範圍只會變大。
+            report_repair_base_failure(&job.claim, None, &reason);
+            base.clone()
+        }
+    };
+    let touched_paths = git.touched_paths(head, &comparison_base).map_err(git_io)?;
     let reference = format!("refs/heads/{branch}");
     if !ensure_builder_branch_ref(git, &reference, head)? {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
@@ -634,6 +851,96 @@ fn builder_candidate_at_harvest(
     Ok((Some(candidate), Some(touched_paths)))
 }
 
+/// 沿 lineage 往上找修補比較基準的層數上限（同時防循環）。
+const REPAIR_BASE_MAX_DEPTH: usize = 32;
+
+// 測試用診斷紀錄以 thread-local 保存：測試在各自的執行緒內同步呼叫 launch／harvest，
+// 不會被平行的其他測試消耗。
+#[cfg(feature = "test-support")]
+thread_local! {
+    pub static REPAIR_BASE_DIAGNOSTICS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 查詢失敗時的診斷：Core stderr 一行。每次收取或啟動嘗試印一次；持續失敗而重試時會再印（不去重）。
+/// reason 的換行與控制字元換成空白並截斷到 200 字元，確保實體輸出只有一行。
+pub(crate) fn report_repair_base_failure(
+    claim: &thala_domain::ids::ClaimId,
+    candidate: Option<&thala_domain::ids::CandidateId>,
+    reason: &str,
+) {
+    let reason = reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(200)
+        .collect::<String>();
+    let line = format!(
+        "[thala] 修補比較基準查詢失敗，改用較大的原 base 範圍（fail-safe）：claim={claim} candidate={} 原因={reason}",
+        candidate.map_or_else(|| "unknown".to_owned(), ToString::to_string)
+    );
+    eprintln!("{line}");
+    #[cfg(feature = "test-support")]
+    REPAIR_BASE_DIAGNOSTICS.with(|log| log.borrow_mut().push(line));
+}
+
+/// 衝突修補 candidate（含其後續 builder 產出）的檢查範圍比較基準（touched_paths、changed-crates）。
+/// 修補 builder 依指示把 target tip 合併進工作分支；若 ship candidate 的 expected_target commit 是
+/// `head` 的祖先，這張 claim 自己的變更就是「target → 解完後」的差異，繼承自 target 的內容不算進來。
+/// 從 `origin` 起沿受信任的 store 紀錄（lineage parent；JobOutput 則取該 job 的 input candidate）
+/// 往上找最近的 ConflictResolution 祖先，最多 `REPAIR_BASE_MAX_DEPTH` 層；遇到 Resync 即停
+/// （其 base 已是新 tip）。`Ok(None)`＝確定不適用（維持原 base）；`Err`＝Git 查詢失敗，
+/// 呼叫端刻意退回較大的原 base 範圍（只會多測，不會少測）。lineage 與 candidate 的 base 契約不變。
+pub(crate) fn repair_comparison_base(
+    git: &thala_git::cli::GitCli,
+    facts: &thala_domain::facts::ClaimFacts,
+    origin: &CandidateOrigin,
+    first_hop: Option<&thala_domain::ids::CandidateId>,
+    head: &thala_domain::ids::CommitId,
+) -> Result<Option<thala_domain::ids::CommitId>, String> {
+    let mut origin = origin.clone();
+    let mut hop = first_hop.cloned();
+    for _ in 0..REPAIR_BASE_MAX_DEPTH {
+        match &origin {
+            CandidateOrigin::ConflictResolution { ship_candidate, .. } => {
+                let Some(ship) = facts
+                    .ship_candidates
+                    .iter()
+                    .find(|ship| &ship.id == ship_candidate && ship.claim == facts.claim.id)
+                else {
+                    return Ok(None);
+                };
+                let target = &ship.expected_target.commit;
+                return git
+                    .commit_is_ancestor_checked(target, head, std::time::Duration::from_secs(30))
+                    .map(|is_ancestor| is_ancestor.then(|| target.clone()))
+                    .map_err(|error| error.to_string());
+            }
+            CandidateOrigin::Resync { .. } => return Ok(None),
+            _ => {}
+        }
+        let Some(id) = hop.take() else {
+            return Ok(None);
+        };
+        let Some(candidate) = facts
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == id && candidate.claim == facts.claim.id)
+        else {
+            return Ok(None);
+        };
+        origin = candidate.lineage.origin.clone();
+        hop = candidate.lineage.parent.clone().or_else(|| match &origin {
+            CandidateOrigin::JobOutput(job) => facts
+                .jobs
+                .iter()
+                .find(|record| &record.r#ref == job)
+                .and_then(|record| record.input.candidate_input.clone()),
+            _ => None,
+        });
+    }
+    Ok(None)
+}
+
 fn builder_candidate_lineage(
     facts: &thala_domain::facts::ClaimFacts,
     ship_candidate_input: Option<&thala_domain::ids::ShipCandidateId>,
@@ -649,13 +956,14 @@ fn builder_candidate_lineage(
         .ship_candidates
         .iter()
         .find(|ship| &ship.id == ship_candidate_id)?;
+    let parent = Some(ship.source.clone());
     if ship.conflict.is_some() {
         facts
             .candidates
             .iter()
             .any(|candidate| candidate.id == ship.source)
             .then(|| Lineage {
-                parent: Some(ship.source.clone()),
+                parent: parent.clone(),
                 origin: CandidateOrigin::ConflictResolution {
                     from: ship.source.clone(),
                     ship_candidate: ship.id.clone(),
@@ -663,7 +971,7 @@ fn builder_candidate_lineage(
             })
     } else {
         Some(Lineage {
-            parent: None,
+            parent,
             origin: CandidateOrigin::JobOutput(job.clone()),
         })
     }
@@ -726,8 +1034,13 @@ where
     // Exit observation bounds the terminal interval even if collection is delayed.
     let mut statement = connection
         .prepare(
-            "SELECT w.path, w.deleted_seq FROM worktrees w JOIN jobs j ON j.job_id = ?1 AND j.attempt = ?2
-             WHERE (w.deleted_seq IS NULL OR w.deleted_seq > COALESCE(j.launch_pending_seq,
+            "SELECT w.path, w.deleted_seq,
+                    (SELECT observed_seq FROM process_tree_exits WHERE job_id = j.job_id AND attempt = j.attempt)
+             FROM worktrees w JOIN jobs j ON j.job_id = ?1 AND j.attempt = ?2
+             JOIN claims current_claim ON current_claim.claim_id = j.claim_id
+             JOIN claims registered_claim ON registered_claim.claim_id = w.claim_id
+             WHERE registered_claim.repo = current_claim.repo
+               AND (w.deleted_seq IS NULL OR w.deleted_seq > COALESCE(j.launch_pending_seq,
                    (SELECT MIN(seq) FROM budget_ledger
                     WHERE job_id = j.job_id AND attempt = j.attempt AND kind = 'bind')))
                AND w.created_seq <= COALESCE(
@@ -737,16 +1050,27 @@ where
         .map_err(store_error)?;
     let rows = statement
         .query_map(rusqlite::params![job.job.as_ref(), job.attempt], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
         })
         .map_err(store_error)?;
 
     let mut live_paths = BTreeSet::new();
     let mut deleted_paths = Vec::new();
     for row in rows {
-        let (path, deleted_seq) = row.map_err(store_error)?;
+        let (path, deleted_seq, observed_seq) = row.map_err(store_error)?;
         let comparable = comparable_worktree_path(&path);
-        if deleted_seq.is_none() {
+        // Deleted requests physical cleanup; it does not prove the path is gone.
+        // A later request cannot invalidate a registration live at observation.
+        // Without a durable exit boundary, retain the existing presence check.
+        if deleted_seq.is_none()
+            || deleted_seq
+                .zip(observed_seq)
+                .is_some_and(|(deleted, observed)| deleted > observed)
+        {
             live_paths.insert(comparable);
         } else {
             deleted_paths.push((path, comparable));
@@ -840,6 +1164,31 @@ pub(crate) fn planner_output_doctor_entries(
 }
 
 fn adopt_planner_plan(
+    connection: &Connection,
+    facts: &thala_domain::facts::ClaimFacts,
+    plan: Plan,
+    git: &thala_git::cli::GitCli,
+) -> Result<bool, thala_store::connection::StoreError> {
+    let auth = facts
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&facts.authorization);
+    if !(plan.planning_risk.is_high() && auth.require_plan_review_on_risk) {
+        let adopted: Option<Option<String>> = connection
+            .query_row(
+                "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
+                rusqlite::params![plan.id.as_ref(), plan.revision],
+                |row| row.get(0),
+            )
+            .optional()?;
+        adopt_planner_plan_without_review(connection, facts, plan, git)?;
+        return Ok(!matches!(adopted, Some(Some(_))));
+    }
+    adopt_reviewed_planner_plan(connection, facts, plan, git)
+}
+
+// Keep the d138f8d adoption body verbatim for every plan that does not require review.
+fn adopt_planner_plan_without_review(
     connection: &Connection,
     facts: &thala_domain::facts::ClaimFacts,
     plan: Plan,
@@ -948,16 +1297,111 @@ fn adopt_planner_plan(
     }
 }
 
+fn adopt_reviewed_planner_plan(
+    connection: &Connection,
+    facts: &thala_domain::facts::ClaimFacts,
+    plan: Plan,
+    git: &thala_git::cli::GitCli,
+) -> Result<bool, thala_store::connection::StoreError> {
+    let existing_plan: Option<(String, String)> = connection
+        .query_row(
+            "SELECT claim_id, content_json FROM plans WHERE plan_id = ?1 AND revision = ?2",
+            rusqlite::params![plan.id.as_ref(), plan.revision],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((claim, content)) = existing_plan {
+        let existing: Plan = serde_json::from_str(&content)?;
+        if claim != plan.claim.as_ref() || existing != plan {
+            return Err(thala_store::connection::StoreError::InvalidData(
+                "planner plan id/revision 已存在但內容不一致".into(),
+            ));
+        }
+    } else {
+        thala_store::write::insert_plan(connection, &plan)?;
+    }
+    let id = DecisionId::from(format!(
+        "core-plan-{}",
+        &Digest::of(&(&plan.claim, &plan.id, plan.revision)).to_string()[..16]
+    ));
+    let adopted: Option<String> = connection.query_row(
+        "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
+        rusqlite::params![plan.id.as_ref(), plan.revision],
+        |row| row.get(0),
+    )?;
+    let review = if let Some(adopted) = &adopted {
+        let content: String = connection.query_row(
+            "SELECT content_json FROM decisions WHERE decision_id = ?1",
+            [adopted],
+            |row| row.get(0),
+        )?;
+        match serde_json::from_str::<DecisionKind>(&content)? {
+            DecisionKind::PlanAdopted {
+                plan: ref original,
+                revision,
+                plan_review,
+            } if original == &plan.id && revision == plan.revision => plan_review,
+            _ => {
+                return Err(thala_store::connection::StoreError::InvalidData(
+                    "planner adoption decision 與 plan 不一致".into(),
+                ))
+            }
+        }
+    } else {
+        let review = thala_domain::next_step::plan_review::latest_review(facts, &plan)
+            .filter(|e| matches!(e.verdict, EvidenceVerdict::Pass));
+        let auth = facts
+            .latest_authorization
+            .as_ref()
+            .unwrap_or(&facts.authorization);
+        if thala_domain::plan::validate_plan_review(&plan, auth, review).is_err() {
+            return Ok(false); // Saved, awaiting a separate review; not an adoption error.
+        }
+        review.map(|e| e.id.clone())
+    };
+    let on_target = |commit: &thala_domain::ids::CommitId| {
+        thala_domain::ports::GitHistoryPort::contains(
+            git,
+            &facts.claim.repo,
+            &facts.claim.target_branch,
+            commit,
+        )
+    };
+    thala_store::write::adopt_plan_with_review(
+        connection,
+        &plan,
+        &id,
+        review.as_ref(),
+        &on_target,
+    )?;
+    Ok(adopted.is_none())
+}
+
+/// M4 介面（M4 測試直接呼叫）：視為真 job，維持 M4 行為。
+#[cfg(test)]
 fn capability_after_job(
     current: Option<&SnapshotBody>,
     model: &thala_domain::authorization::AgentModel,
     outcome: &JobOutcome,
     now: u64,
 ) -> Option<SnapshotBody> {
+    capability_after_job_checked(current, model, outcome, now, true)
+}
+
+/// G1（11-09 編排者裁決）：copilot 沒有非互動登入查詢，登入證據改以真 job 收取為準。
+/// `real_job` 只用來擋 copilot 的 fake job；codex／claude／agy 維持 M4 行為；pi 照 M4 不從 job 結果推得。
+fn capability_after_job_checked(
+    current: Option<&SnapshotBody>,
+    model: &thala_domain::authorization::AgentModel,
+    outcome: &JobOutcome,
+    now: u64,
+    real_job: bool,
+) -> Option<SnapshotBody> {
     let harness = match model.harness.as_str() {
         "codex" => HarnessKind::Codex,
         "claude" => HarnessKind::Claude,
         "agy" => HarnessKind::Agy,
+        "copilot" if real_job => HarnessKind::Copilot,
         _ => return None,
     };
     let (available, mut discovered) = match current {
@@ -987,6 +1431,11 @@ fn capability_after_job(
         }
         JobOutcome::Completed { .. } => {
             record.signals.insert(DiscoverySignalKind::RealJobResult);
+            if harness == HarnessKind::Copilot {
+                record.cli_present = true;
+                record.login = LoginState::LoggedIn;
+                record.login_failure_valid_until_unix = None;
+            }
         }
         _ => return None,
     }
@@ -1005,6 +1454,42 @@ fn capability_after_job(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchSourceVerification {
+    Real,
+    Fake,
+    Unknown,
+}
+
+/// Fake CI harnesses are root-owned launch executables whose generated wrappers exec the
+/// immutable fake harness binary. Keep the persisted launch identity (`argv[0]`) as the source
+/// of truth; if that source cannot be read at harvest time, do not infer a real launch.
+fn launch_source_verification(
+    launch: &thala_domain::job::LaunchRecord,
+) -> LaunchSourceVerification {
+    if let Some(fake) = launch.env.get("THALA_FAKE_AS") {
+        return if fake == &launch.agent_model.harness {
+            LaunchSourceVerification::Fake
+        } else {
+            LaunchSourceVerification::Unknown
+        };
+    }
+    let Some(executable) = launch.argv.first() else {
+        return LaunchSourceVerification::Unknown;
+    };
+    let Ok(source) = read_limited_nofollow(Path::new(executable), 64 * 1024) else {
+        return LaunchSourceVerification::Unknown;
+    };
+    if source
+        .windows(b"/opt/harness/libexec/thala-fake-harness".len())
+        .any(|window| window == b"/opt/harness/libexec/thala-fake-harness")
+    {
+        LaunchSourceVerification::Fake
+    } else {
+        LaunchSourceVerification::Real
+    }
+}
+
 fn prepare_harvest_evidence(
     mut result: JobResult,
     mut evidence: Option<Evidence>,
@@ -1017,6 +1502,51 @@ fn prepare_harvest_evidence(
         evidence = None;
     }
     (result, evidence)
+}
+
+/// GS1（編排者 10-29）：selector／comparison job 的 reviewer payload 不合輸出契約（缺推薦欄位，或推薦的
+/// candidate 不在 seed_inputs、不是 pair 的一端）時判 OutputInvalid；build_evidence 因此不組 evidence。
+fn invalidate_selection_output(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    launch: &thala_domain::job::LaunchRecord,
+    result: &mut JobResult,
+) {
+    let JobOutcome::Completed { payload } = &result.outcome else {
+        return;
+    };
+    if matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
+        && job.persona == thala_domain::persona::Persona::Reviewer
+        && (matches!(selection_evidence_source(facts, job, payload), Some(None))
+            || (thala_domain::next_step::plan_review::plan_for_stage(facts, &job.stage).is_some()
+                && plan_review_evidence(facts, job, launch, result).is_none()))
+    {
+        result.outcome = JobOutcome::Failed(FailureClass::OutputInvalid);
+    }
+}
+
+/// M5 出關 P1（B-11）：planner 把有效授權以外的 closing op 寫進 plan 時，收取階段就判 OutputInvalid，
+/// 走既有 SemanticRepair 交回同一模型的 planner。否則要等 merge 之後才出現沒有回答入口的
+/// RejectOrAdjustAuthorization。payload 解析不了的情況維持 `planner_plan_output` 的既有路徑（B-05）；
+/// 有效授權取 latest 或 current，與 `adopt_planner_plan` 相同。
+fn invalidate_unauthorized_closing_operations(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    result: &mut JobResult,
+) {
+    let Ok(Some(plan)) = planner_plan_output(&facts.claim.id, job, result) else {
+        return;
+    };
+    let authorization = facts
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&facts.authorization);
+    if !plan
+        .required_closing_operations
+        .is_subset(&authorization.allowed_git_operations)
+    {
+        result.outcome = JobOutcome::Failed(FailureClass::OutputInvalid);
+    }
 }
 
 fn invalid_output_result(
@@ -1161,6 +1691,7 @@ fn harness_name(harness: thala_domain::agent::HarnessKind) -> &'static str {
         thala_domain::agent::HarnessKind::Claude => "claude",
         thala_domain::agent::HarnessKind::Agy => "agy",
         thala_domain::agent::HarnessKind::Pi => "pi",
+        thala_domain::agent::HarnessKind::Copilot => "copilot",
     }
 }
 
@@ -1209,7 +1740,7 @@ fn load_cancel_intent(
     }))
 }
 
-fn settlement_entries(
+pub(crate) fn settlement_entries(
     connection: &Connection,
     job: &Job,
 ) -> io::Result<(Option<LedgerEntry>, Option<LedgerEntry>)> {
@@ -1269,7 +1800,178 @@ fn settlement_entries(
     Ok((Some(settle), Some(release)))
 }
 
-fn build_evidence(
+fn fill_gate_findings(
+    evidence: Option<&mut Evidence>,
+    launch: &thala_domain::job::LaunchRecord,
+    runtime_dir: &Path,
+    environment: &BTreeMap<String, String>,
+) {
+    let Some(Evidence {
+        producer: EvidenceProducer::Gate { .. },
+        verdict: EvidenceVerdict::Fail { findings },
+        ..
+    }) = evidence
+    else {
+        return;
+    };
+    // Environment is captured at the binary entrypoint; library code never reads process env.
+    let mut scrub_environment = environment.clone();
+    scrub_environment.extend(launch.env.clone());
+    // Both streams are trusted runtime paths, but never follow a substituted symlink.
+    // Scan from the start: a later successful artifact must not hide an earlier failure.
+    // Bound memory per line; an oversized line is consumed without allocating its remainder.
+    use std::io::{BufRead, BufReader, Read};
+    for name in ["stdout.log", "stderr.log"] {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let Ok(file) = options.open(runtime_dir.join(name)) else {
+            continue;
+        };
+        let Ok(metadata) = file.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let mut reader = BufReader::new(file);
+        let mut bytes = Vec::new();
+        let mut panic_message = false;
+        let mut pem = crate::feedback::PemStream::default();
+        loop {
+            bytes.clear();
+            match Read::take(&mut reader, 64 * 1024).read_until(b'\n', &mut bytes) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let mut sensitive = pem.observe(&bytes);
+            if bytes.len() == 64 * 1024 && !bytes.ends_with(b"\n") {
+                // Discard text, but keep recognizing PEM markers across buffers and lines.
+                while let Ok(available) = reader.fill_buf() {
+                    if available.is_empty() {
+                        break;
+                    }
+                    let newline = available.iter().position(|byte| *byte == b'\n');
+                    let count = newline.map_or(available.len(), |index| index + 1);
+                    sensitive |= pem.observe(&available[..count]);
+                    reader.consume(count);
+                    if newline.is_some() {
+                        break;
+                    }
+                }
+            }
+            let line = String::from_utf8_lossy(&bytes);
+            let line = line.trim();
+            let scrubbed = if sensitive {
+                "[REDACTED]".to_owned()
+            } else {
+                crate::feedback::scrub(line, &scrub_environment)
+            };
+            let is_test = line.starts_with("test ") && line.ends_with(" FAILED");
+            let is_panic = line.contains("panicked at ");
+            let message = panic_message && !line.is_empty();
+            if is_test || is_panic || message {
+                let mut id = scrubbed;
+                crate::feedback::truncate(&mut id, 512);
+                let finding = Finding {
+                    id,
+                    disposition: thala_domain::evidence::FindingDisposition::Repair,
+                };
+                if !findings.contains(&finding) && findings.len() < 20 {
+                    findings.push(finding);
+                    if serde_json::to_vec(&findings).map_or(true, |bytes| bytes.len() > 2048) {
+                        findings.pop();
+                    }
+                }
+            }
+            if !line.is_empty() {
+                panic_message = is_panic && line.ends_with(':');
+            }
+        }
+    }
+}
+
+fn plan_review_evidence(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    launch: &thala_domain::job::LaunchRecord,
+    result: &JobResult,
+) -> Option<Evidence> {
+    use thala_domain::next_step::plan_review;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Payload {
+        #[serde(default)]
+        subject: Option<EvidenceSubject>,
+        verdict: String,
+        reason: String,
+    }
+    let plan = plan_review::plan_for_job(facts, job)?;
+    let (_, planner) = plan_review::plan_for_stage(facts, &job.stage)?;
+    if !matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
+        || !plan_review::independent(facts, &planner.agent_model, &job.agent_model)
+    {
+        return None;
+    }
+    let JobOutcome::Completed { payload } = &result.outcome else {
+        return None;
+    };
+    // Missing is optional; explicit null or any supplied non-matching subject remains invalid.
+    let supplied_subject = payload.get("subject");
+    if supplied_subject.is_some_and(serde_json::Value::is_null) {
+        return None;
+    }
+    let payload: Payload = serde_json::from_value(payload.clone()).ok()?;
+    let subject = payload
+        .subject
+        .unwrap_or_else(|| plan_review::subject(&plan));
+    if subject != plan_review::subject(&plan) || payload.reason.trim().is_empty() {
+        return None;
+    }
+    let verdict = match payload.verdict.as_str() {
+        "pass" => EvidenceVerdict::Pass,
+        "fail" => EvidenceVerdict::Fail {
+            findings: vec![Finding {
+                id: payload.reason,
+                disposition: thala_domain::evidence::FindingDisposition::Repair,
+            }],
+        },
+        _ => return None,
+    };
+    Evidence::new(
+        Evidence {
+            id: EvidenceId::from(format!(
+                "e-{}",
+                &Digest::of(&(&job.r#ref, &subject, result.terminal_exit)).to_string()[..16]
+            )),
+            claim: job.claim.clone(),
+            subject,
+            producer: EvidenceProducer::Reviewer {
+                round: job.r#ref.attempt,
+            },
+            criteria: BTreeSet::new(),
+            required_surfaces: BTreeMap::new(),
+            verdict,
+            origin: job.r#ref.clone(),
+            provenance: Provenance {
+                agent_model: job.agent_model.clone(),
+                persona: job.persona,
+                workflow_kind: facts.workflow.kind,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: true,
+        },
+        job.persona,
+    )
+    .ok()
+}
+
+pub(crate) fn build_evidence(
     facts: &thala_domain::facts::ClaimFacts,
     job: &Job,
     launch: &thala_domain::job::LaunchRecord,
@@ -1280,14 +1982,22 @@ fn build_evidence(
     {
         return None;
     }
+    if thala_domain::next_step::plan_review::plan_for_stage(facts, &job.stage).is_some() {
+        return plan_review_evidence(facts, job, launch, result);
+    }
     let (subject, candidate_origin, producer, required_surfaces, verdict) = match &launch.kind {
         thala_domain::job::LaunchKind::Gate { gate, .. } => {
             let (subject, surfaces, candidate_origin) = evidence_source(facts, job)?;
-            let required = facts
+            let mut required = facts
                 .gates
                 .iter()
                 .find(|definition| definition.identity() == *gate)
                 .map(|definition| definition.evidence_surfaces.clone())?;
+            // GS2（編排者 10-29）：ship candidate 的身分本身綁定 base，其 gate evidence 一律帶 Base 面
+            // （integration 適用性要求 IntegrationTree 與 Base；只記 gate 宣告的面會無界重派 integration gate）。
+            if matches!(subject, EvidenceSubject::ShipCandidate(_)) {
+                required.insert(Surface::Base);
+            }
             let required_surfaces = select_surfaces(&surfaces, &required)?;
             (
                 subject,
@@ -1304,15 +2014,22 @@ fn build_evidence(
                 JobOutcome::Completed { payload } => payload,
                 JobOutcome::Failed(_) => return None,
             };
-            let findings: Vec<Finding> =
-                serde_json::from_value(payload.get("findings")?.clone()).ok()?;
-            let (subject, surfaces, candidate_origin) = evidence_source(facts, job)?;
-            let required_surfaces = surfaces.surfaces.clone();
-            let verdict = if findings.is_empty() {
-                EvidenceVerdict::Pass
-            } else {
-                EvidenceVerdict::Fail { findings }
-            };
+            let (subject, candidate_origin, required_surfaces, verdict) =
+                if let Some(selection) = selection_evidence_source(facts, job, payload) {
+                    let (subject, required_surfaces, candidate_origin, verdict) = selection?;
+                    (subject, candidate_origin, required_surfaces, verdict)
+                } else {
+                    let findings: Vec<Finding> =
+                        serde_json::from_value(payload.get("findings")?.clone()).ok()?;
+                    let (subject, surfaces, candidate_origin) = evidence_source(facts, job)?;
+                    let required_surfaces = surfaces.surfaces.clone();
+                    let verdict = if findings.is_empty() {
+                        EvidenceVerdict::Pass
+                    } else {
+                        EvidenceVerdict::Fail { findings }
+                    };
+                    (subject, candidate_origin, required_surfaces, verdict)
+                };
             (
                 subject,
                 candidate_origin,
@@ -1325,8 +2042,22 @@ fn build_evidence(
         }
         _ => return None,
     };
-    let criteria = match &producer {
-        EvidenceProducer::Gate { identity } => facts
+    let criteria = match (&producer, selector_selection(facts, job)) {
+        // M2 §6.4 第 2 點：selector evidence 的 criteria 為 SelectionContract.criteria 中對得到 spec 驗收標準者；
+        // 對不到者略過（推導另記 SelectionCriterionUnmapped）。
+        (EvidenceProducer::Reviewer { .. }, Some(selection)) => selection
+            .criteria
+            .iter()
+            .filter(|criterion| {
+                facts
+                    .spec
+                    .acceptance_criteria
+                    .iter()
+                    .any(|spec_criterion| &spec_criterion.id == *criterion)
+            })
+            .cloned()
+            .collect(),
+        (EvidenceProducer::Gate { identity }, _) => facts
             .gates
             .iter()
             .find(|gate| gate.identity() == *identity)
@@ -1341,7 +2072,7 @@ fn build_evidence(
                     .map(|criterion| criterion.id.clone())
                     .collect()
             })?,
-        EvidenceProducer::Reviewer { .. } => {
+        (EvidenceProducer::Reviewer { .. }, None) => {
             let plan = facts.plan.as_ref()?;
             let stage = plan.stages.iter().find(|stage| {
                 stage.id == job.stage
@@ -1356,7 +2087,7 @@ fn build_evidence(
                     matches!(criterion.verification, VerificationKind::Review { .. })
                         && matches!(
                             plan.acceptance_mapping.get(&criterion.id),
-                            Some(AcceptanceProducer::Stage(stage_id)) if stage_id == &stage.id
+                            Some(AcceptanceProducer::Stage(stage_id)) if thala_domain::plan::review_stage_serves(&facts.workflow, stage_id, &stage.id)
                         )
                 })
                 .map(|criterion| criterion.id.clone())
@@ -1386,6 +2117,55 @@ fn build_evidence(
         accepted: true,
     };
     Evidence::new(value, job.persona).ok()
+}
+
+/// §10.4 第 2～3 點：從 reviewer 輸出的 quality 區塊解析並組建 review_quality 列。與 build_evidence
+/// 的 reviewer 分支同條件（Harness + Reviewer + Completed）；quality 解析永不失敗（一律回 Missing），
+/// 因此绝不改变 verdict 或让 harvest 失敗。builder 由受審 candidate 的 origin job 推得（查不到為
+/// None）。recorded_seq 由 store 寫入時分配，這裡填 0。
+fn build_reviewer_quality_record(
+    jobs: &[Job],
+    job: &Job,
+    launch: &thala_domain::job::LaunchRecord,
+    result: &JobResult,
+    evidence: &Evidence,
+    quality_prompt_revision: &str,
+) -> Option<ReviewQualityRecord> {
+    if !matches!(launch.kind, thala_domain::job::LaunchKind::Harness) {
+        return None;
+    }
+    if evidence.provenance.persona != thala_domain::persona::Persona::Reviewer {
+        return None;
+    }
+    let payload = match &result.outcome {
+        JobOutcome::Completed { payload } => payload,
+        _ => return None,
+    };
+    let capture = parse_quality_block(payload);
+    Some(ReviewQualityRecord {
+        evidence: evidence.id.clone(),
+        claim: evidence.claim.clone(),
+        stage: job.stage.clone(),
+        reviewer: evidence.provenance.agent_model.clone(),
+        builder: candidate_origin_builder(&evidence.provenance.candidate_origin, jobs),
+        capture,
+        prompt_revision: quality_prompt_revision.to_owned(),
+        recorded_seq: Seq(0),
+    })
+}
+
+/// 從 candidate origin job 的 JobRef 推得 builder agent＋model；在 jobs 查不到則為 None。
+fn candidate_origin_builder(
+    origin: &Option<thala_domain::candidate::CandidateOrigin>,
+    jobs: &[Job],
+) -> Option<AgentModel> {
+    match origin {
+        Some(thala_domain::candidate::CandidateOrigin::JobOutput(job_ref)) => jobs
+            .iter()
+            .find(|job| job.r#ref == *job_ref)
+            .map(|job| job.agent_model.clone()),
+        _ => None,
+    }
 }
 
 fn evidence_source(
@@ -1425,6 +2205,149 @@ fn evidence_source(
         ));
     }
     None
+}
+
+/// GS1（編排者 10-29）：selector／comparison job 以 `StageInput::Spec` 派出，候選 candidate 只經 seed_inputs
+/// 交給它（M2 §6.4 第 2、3 點），沒有 candidate／ship candidate 輸入。
+fn spec_input_job(job: &Job) -> bool {
+    job.input.candidate_input.is_none() && job.input.ship_candidate_input.is_none()
+}
+
+/// GS1：GenerateSelect 的 selector job（`SelectionContract.selector` stage）所屬的 selection 契約；其他 job 回 None。
+pub(crate) fn selector_selection<'a>(
+    facts: &'a thala_domain::facts::ClaimFacts,
+    job: &Job,
+) -> Option<&'a SelectionContract> {
+    match (&facts.workflow.kind, &facts.workflow.params) {
+        (WorkflowKind::GenerateSelect, KindParams::GenerateSelect { selection, .. })
+            if job.stage.0 == selection.selector && spec_input_job(job) =>
+        {
+            Some(selection)
+        }
+        _ => None,
+    }
+}
+
+/// GS1：selector job 的 seed（candidate id → BuildId）所指的 candidate；id 不在 seed_inputs 或 BuildId 不符回 None
+/// （與 `evidence_admissible` 的 selector 路徑同一比對）。
+pub(crate) fn selector_seed_candidate<'a>(
+    facts: &'a thala_domain::facts::ClaimFacts,
+    job: &Job,
+    id: &str,
+) -> Option<&'a Candidate> {
+    let build = job.input.seed_inputs.get(id)?;
+    facts.candidates.iter().find(|candidate| {
+        candidate.id.as_ref() == id && BuildId::of_candidate(&candidate.identity).0 == *build
+    })
+}
+
+/// GS1：CompareTournament 的 comparison job（plan 第一個輸出 Review 的 reviewer stage）seed 的 `left`／`right`
+/// 兩端 candidate；其他 job 回 None。seed 的 BuildId 對不到唯一 candidate（本 claim、現行 spec、已採信）的一端為 None。
+pub(crate) fn comparison_seed_pair<'a>(
+    facts: &'a thala_domain::facts::ClaimFacts,
+    job: &Job,
+) -> Option<[Option<&'a Candidate>; 2]> {
+    let stage = facts.plan.as_ref()?.stages.iter().find(|stage| {
+        stage.persona == thala_domain::persona::Persona::Reviewer
+            && stage.outputs.contains(&StageOutput::Review)
+    })?;
+    if !matches!(
+        (&facts.workflow.kind, &facts.workflow.params),
+        (
+            WorkflowKind::CompareTournament,
+            KindParams::CompareTournament { .. }
+        )
+    ) || job.stage != stage.id
+        || !spec_input_job(job)
+    {
+        return None;
+    }
+    let side = |key: &str| {
+        let build = job.input.seed_inputs.get(key)?;
+        let mut matches = facts.candidates.iter().filter(|candidate| {
+            candidate.claim == facts.claim.id
+                && candidate.spec_version == facts.spec.version
+                && candidate.accepted.is_some()
+                && BuildId::of_candidate(&candidate.identity).0 == *build
+        });
+        let candidate = matches.next()?;
+        matches.next().is_none().then_some(candidate)
+    };
+    Some([side("left"), side("right")])
+}
+
+/// GS1（編排者 10-29 輸出契約）：selector／comparison job 的 evidence 來源。selector 的 payload 帶
+/// `recommended: <CandidateId>` 且須在 seed_inputs 之內 → subject 為被推薦 candidate、verdict Pass；comparison 的
+/// payload 帶 `preferred: <CandidateId>` 且須是 seed 的 left／right 之一 → subject 為 CandidatePair、verdict
+/// Preferred。不是這兩種 job 回 None；payload 不合契約回 Some(None)，harvest 判 OutputInvalid。
+#[allow(clippy::type_complexity)]
+fn selection_evidence_source(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    payload: &serde_json::Value,
+) -> Option<
+    Option<(
+        EvidenceSubject,
+        BTreeMap<Surface, Digest>,
+        Option<CandidateOrigin>,
+        EvidenceVerdict,
+    )>,
+> {
+    let spec_digest = facts
+        .latest_spec
+        .as_ref()
+        .unwrap_or(&facts.spec)
+        .content_digest();
+    if selector_selection(facts, job).is_some() {
+        let recommended = payload
+            .get("recommended")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| selector_seed_candidate(facts, job, id));
+        return Some(recommended.map(|candidate| {
+            (
+                EvidenceSubject::Candidate(candidate.id.clone()),
+                candidate.surfaces(spec_digest).surfaces,
+                Some(candidate.lineage.origin.clone()),
+                EvidenceVerdict::Pass,
+            )
+        }));
+    }
+    let [left, right] = comparison_seed_pair(facts, job)?;
+    let preferred = payload.get("preferred").and_then(serde_json::Value::as_str);
+    Some(left.zip(right).and_then(|(left, right)| {
+        let winner = [left, right]
+            .into_iter()
+            .find(|candidate| Some(candidate.id.as_ref()) == preferred)?;
+        let subject = EvidenceSubject::candidate_pair(left.id.clone(), right.id.clone()).ok()?;
+        let (first, second) = if left.id < right.id {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        // 與 next_step 的 pair surfaces 同形：Spec，加上兩端皆為 Git 時依 pair 順序的 WorkDiff。
+        let mut surfaces = BTreeMap::from([(Surface::Spec, spec_digest)]);
+        if let (
+            CandidateIdentity::Git {
+                work_diff: first_diff,
+                ..
+            },
+            CandidateIdentity::Git {
+                work_diff: second_diff,
+                ..
+            },
+        ) = (&first.identity, &second.identity)
+        {
+            surfaces.insert(Surface::WorkDiff, Digest::of(&(first_diff, second_diff)));
+        }
+        Some((
+            subject,
+            surfaces,
+            None,
+            EvidenceVerdict::Preferred {
+                winner: winner.id.clone(),
+            },
+        ))
+    }))
 }
 
 fn select_surfaces(
@@ -2325,8 +3248,13 @@ fn quota_from_observation(
         {
             (QuotaWindowKind::FiveHour, 100)
         }
-        JobOutcome::Failed(FailureClass::RateLimited)
-            if markers.contains(&FailureMarker::RateLimited) =>
+        // F-COP4（審查 #3）：429 後卡住的 job 會被 wrapper 逾時，job 分類仍為 Timeout；
+        // 限流冷卻只看 marker，與 RateLimited 同一投影（classify_failure 不改）。
+        // 審查 #2：Timeout 投影冷卻只限 copilot；其他 harness 的 Timeout 維持 M4 行為（不投影）。
+        JobOutcome::Failed(FailureClass::RateLimited | FailureClass::Timeout)
+            if markers.contains(&FailureMarker::RateLimited)
+                && (matches!(outcome, JobOutcome::Failed(FailureClass::RateLimited))
+                    || previous.agent_model.harness == "copilot") =>
         {
             let mut updated = merge_quota_windows(previous, &[], observed_unix, weekly_ttl_secs);
             let retry = retry_after_secs.unwrap_or(3600);
@@ -2377,30 +3305,169 @@ mod tests {
     use thala_domain::authorization::AgentModel;
     use thala_domain::candidate::CandidateOrigin;
     use thala_domain::evidence::{EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance};
-    use thala_domain::ids::{CandidateId, ClaimId, JobId};
+    use thala_domain::evidence::{QualityCaptureKind, QualityMissingReason};
+    use thala_domain::ids::ReservationId;
+    use thala_domain::ids::{CandidateId, ClaimId, JobId, StageId};
     use thala_domain::job::JobRef;
+    use thala_domain::job::{InputManifest, LaunchKind, LaunchRecord};
+    use thala_domain::job::{JobState, Shell};
     use thala_domain::persona::Persona;
     use thala_domain::workflow::WorkflowKind;
+
+    fn m5_t0_pfix_worktree_observation_fixture() -> (Connection, LaunchRecord) {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("
+            CREATE TABLE claims(claim_id TEXT, repo TEXT);
+            CREATE TABLE jobs(job_id TEXT, attempt INTEGER, created_seq INTEGER,
+                              launch_pending_seq INTEGER, claim_id TEXT);
+            CREATE TABLE process_tree_exits(job_id TEXT, attempt INTEGER, observed_seq INTEGER);
+            CREATE TABLE budget_ledger(job_id TEXT, attempt INTEGER, kind TEXT, seq INTEGER);
+            CREATE TABLE sequence(name TEXT, next INTEGER);
+            CREATE TABLE worktrees(path TEXT, created_seq INTEGER, deleted_seq INTEGER, claim_id TEXT);
+            INSERT INTO claims VALUES('current-claim', 'example/current');
+            INSERT INTO claims VALUES('concurrent-claim', 'example/current');
+            INSERT INTO claims VALUES('other-repo-claim', 'example/other');
+            INSERT INTO jobs VALUES('current', 1, 10, 20, 'current-claim');
+            INSERT INTO process_tree_exits VALUES('current', 1, 30);
+            INSERT INTO budget_ledger VALUES('current', 1, 'bind', 20);
+            INSERT INTO sequence VALUES('facts', 100);
+        ").unwrap();
+        let (_, mut launch, _) = reviewer_scenario("current-claim", serde_json::Value::Null);
+        launch.job = JobRef {
+            job: JobId::from("current"),
+            attempt: 1,
+        };
+        launch.persona = Persona::Builder;
+        launch.launch_commit = Some("launch".into());
+        (connection, launch)
+    }
+
+    fn m5_t0_pfix_worktree_violation(
+        connection: &Connection,
+        launch: &LaunchRecord,
+        path: &str,
+    ) -> Option<FailureClass> {
+        let registered = registered_worktrees_for_job(connection, &launch.job, |path| {
+            Ok(Path::new(path).exists())
+        })
+        .unwrap();
+        let check = thala_domain::job::WorkspaceCheckFacts {
+            head_branch: None,
+            head_commit: Some("builder-output".into()),
+            head_descends_from_launch: true,
+            registered_branch: None,
+            // Match harvest's normalization of wrapper observations on Windows.
+            worktrees_after: BTreeSet::from([comparable_worktree_path(path)]),
+            seed_digests_after: BTreeMap::new(),
+        };
+        thala_domain::agent::workspace_violation(launch, Some(&check), &registered)
+    }
+
+    #[test]
+    fn m5_t0_pfix_concurrent_claim_worktree_registered_during_job_is_accepted() {
+        let (connection, launch) = m5_t0_pfix_worktree_observation_fixture();
+        connection
+            .execute(
+                "INSERT INTO worktrees VALUES(?1, 25, NULL, 'concurrent-claim')",
+                ["peer"],
+            )
+            .unwrap();
+        assert_eq!(
+            m5_t0_pfix_worktree_violation(&connection, &launch, "peer"),
+            None
+        );
+    }
+
+    #[test]
+    fn m5_t0_pfix_deleted_after_observation_still_present_at_harvest_is_accepted() {
+        let (connection, launch) = m5_t0_pfix_worktree_observation_fixture();
+        let worktree = tempfile::tempdir().unwrap();
+        let path = worktree.path().to_str().unwrap();
+        connection
+            .execute(
+                "INSERT INTO worktrees VALUES(?1, 25, 35, 'concurrent-claim')",
+                [path],
+            )
+            .unwrap();
+        assert!(
+            worktree.path().exists(),
+            "Deleted is persisted before physical removal"
+        );
+        assert_eq!(
+            m5_t0_pfix_worktree_violation(&connection, &launch, path),
+            None
+        );
+    }
+
+    #[test]
+    fn m5_t0_pfix_unregistered_worktree_is_branch_mutation() {
+        let (connection, launch) = m5_t0_pfix_worktree_observation_fixture();
+        assert_eq!(
+            m5_t0_pfix_worktree_violation(&connection, &launch, "unregistered"),
+            Some(FailureClass::BranchMutation)
+        );
+    }
+
+    #[test]
+    fn m5_t0_pfix_other_repo_registration_is_branch_mutation() {
+        let (connection, launch) = m5_t0_pfix_worktree_observation_fixture();
+        connection
+            .execute(
+                "INSERT INTO worktrees VALUES(?1, 25, NULL, 'other-repo-claim')",
+                ["peer"],
+            )
+            .unwrap();
+        assert_eq!(
+            m5_t0_pfix_worktree_violation(&connection, &launch, "peer"),
+            Some(FailureClass::BranchMutation)
+        );
+    }
+
+    #[test]
+    fn m5_t0_pfix_registration_after_observation_is_branch_mutation() {
+        let (connection, launch) = m5_t0_pfix_worktree_observation_fixture();
+        connection
+            .execute(
+                "INSERT INTO worktrees VALUES(?1, 31, NULL, 'concurrent-claim')",
+                ["peer"],
+            )
+            .unwrap();
+        assert_eq!(
+            m5_t0_pfix_worktree_violation(&connection, &launch, "peer"),
+            Some(FailureClass::BranchMutation)
+        );
+        // The same registration is valid for a later observation; harvest's current seq=99
+        // must never replace the durable exit observation at seq=30.
+        connection
+            .execute("UPDATE process_tree_exits SET observed_seq = 32", [])
+            .unwrap();
+        assert_eq!(
+            m5_t0_pfix_worktree_violation(&connection, &launch, "peer"),
+            None
+        );
+    }
 
     #[test]
     fn c6_subset_historical_worktree_recreated_after_launch_is_not_registered() {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("
-            CREATE TABLE jobs(job_id TEXT, attempt INTEGER, created_seq INTEGER, launch_pending_seq INTEGER);
+            CREATE TABLE claims(claim_id TEXT, repo TEXT);
+            CREATE TABLE jobs(job_id TEXT, attempt INTEGER, created_seq INTEGER, launch_pending_seq INTEGER, claim_id TEXT);
             CREATE TABLE process_tree_exits(job_id TEXT, attempt INTEGER, observed_seq INTEGER);
             CREATE TABLE budget_ledger(job_id TEXT, attempt INTEGER, kind TEXT, seq INTEGER);
             CREATE TABLE sequence(name TEXT, next INTEGER);
-            CREATE TABLE worktrees(path TEXT, created_seq INTEGER, deleted_seq INTEGER);
-            INSERT INTO jobs VALUES('current', 1, 10, 20);
+            CREATE TABLE worktrees(path TEXT, created_seq INTEGER, deleted_seq INTEGER, claim_id TEXT);
+            INSERT INTO claims VALUES('current-claim', 'example/current');
+            INSERT INTO jobs VALUES('current', 1, 10, 20, 'current-claim');
             INSERT INTO process_tree_exits VALUES('current', 1, 30);
             INSERT INTO budget_ledger VALUES('current', 1, 'bind', 20);
             INSERT INTO sequence VALUES('facts', 100);
-            INSERT INTO worktrees VALUES('historical-recreated', 2, 15);
-            INSERT INTO worktrees VALUES('deleted-while-ready', 11, 19);
-            INSERT INTO worktrees VALUES('overlapping', 12, NULL);
-            INSERT INTO worktrees VALUES('cleaned-after-observation', 22, 35);
-            INSERT INTO worktrees VALUES('cleaned-during-job', 21, 25);
-            INSERT INTO worktrees VALUES('created-after-observation', 31, NULL);
+            INSERT INTO worktrees VALUES('historical-recreated', 2, 15, 'current-claim');
+            INSERT INTO worktrees VALUES('deleted-while-ready', 11, 19, 'current-claim');
+            INSERT INTO worktrees VALUES('overlapping', 12, NULL, 'current-claim');
+            INSERT INTO worktrees VALUES('cleaned-after-observation', 22, 35, 'current-claim');
+            INSERT INTO worktrees VALUES('cleaned-during-job', 21, 25, 'current-claim');
+            INSERT INTO worktrees VALUES('created-after-observation', 31, NULL, 'current-claim');
         ").unwrap();
         let job = JobRef {
             job: JobId::from("current"),
@@ -2508,12 +3575,12 @@ mod tests {
             None
         );
 
-        // Counterexample 1: `cleaned-after-observation` still exists at harvest -> BranchMutation; absent -> accepted
+        // R31: registration live at exit observation is accepted even while cleanup is pending.
         let registered_after_present = registered_worktrees_for_job(&connection, &job, |p| {
             Ok(p == "cleaned-after-observation")
         })
         .unwrap();
-        assert!(!registered_after_present.contains("cleaned-after-observation"));
+        assert!(registered_after_present.contains("cleaned-after-observation"));
         let check_after = WorkspaceCheckFacts {
             head_branch: None,
             head_commit: None,
@@ -2528,7 +3595,7 @@ mod tests {
                 Some(&check_after),
                 &registered_after_present
             ),
-            Some(FailureClass::BranchMutation)
+            None
         );
         assert_eq!(
             thala_domain::agent::workspace_violation(
@@ -2564,7 +3631,7 @@ mod tests {
         );
         connection
             .execute(
-                "INSERT INTO worktrees VALUES('historical-recreated', 23, NULL)",
+                "INSERT INTO worktrees VALUES('historical-recreated', 23, NULL, 'current-claim')",
                 [],
             )
             .unwrap();
@@ -2707,6 +3774,7 @@ mod tests {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: Some(BuildId::of_candidate(&candidate.identity)),
+            child_inputs: BTreeMap::new(),
         };
         let job = Job {
             r#ref: job_ref.clone(),
@@ -2895,6 +3963,96 @@ mod tests {
         assert_eq!(updated.valid_until_unix, Some(1_030));
     }
 
+    #[test]
+    fn s17_1_timeout_with_rate_limit_marker_projects_cooldown_without_changing_class() {
+        // 審查 #3（F-COP4）：wrapper 逾時的 job 分類仍為 Timeout，但 429 marker 必須寫入限流冷卻；
+        // 沒有 429 marker 的逾時不得投影冷卻。
+        let previous = thala_domain::resource::SubscriptionAvailability {
+            subscription: "copilot".into(),
+            agent_model: AgentModel {
+                harness: "copilot".into(),
+                model: "mai-code-1.1-flash".into(),
+            },
+            weekly_remaining_pct: None,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        };
+        let mut rate_limited = BTreeSet::new();
+        rate_limited.insert(thala_domain::agent::FailureMarker::RateLimited);
+        let updated = quota_from_observation(
+            &previous,
+            &JobOutcome::Failed(FailureClass::Timeout),
+            &rate_limited,
+            1_000,
+            None,
+            21600,
+        )
+        .expect("429 marker on a timed-out job projects a cooldown");
+        assert_eq!(updated.rate_limited_retry_after_secs, Some(3600));
+        assert_eq!(updated.observed_unix, Some(1_000));
+        assert_eq!(updated.valid_until_unix, Some(4_600));
+
+        let mut unparseable = BTreeSet::new();
+        unparseable.insert(thala_domain::agent::FailureMarker::OutputUnparseable);
+        assert!(
+            quota_from_observation(
+                &previous,
+                &JobOutcome::Failed(FailureClass::Timeout),
+                &unparseable,
+                1_000,
+                None,
+                21600,
+            )
+            .is_none(),
+            "a plain timeout without a rate-limit marker must not cool the subscription"
+        );
+    }
+
+    #[test]
+    fn s17_1_timeout_with_rate_limit_marker_does_not_cool_non_copilot_harness() {
+        // 審查 #2：Timeout 的 429 冷卻投影只限 copilot；其他 harness 與 M4 行為相同（不寫冷卻）。
+        let previous = thala_domain::resource::SubscriptionAvailability {
+            subscription: "claude".into(),
+            agent_model: AgentModel {
+                harness: "claude".into(),
+                model: "claude-haiku-5-5".into(),
+            },
+            weekly_remaining_pct: None,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        };
+        let mut rate_limited = BTreeSet::new();
+        rate_limited.insert(thala_domain::agent::FailureMarker::RateLimited);
+        assert!(
+            quota_from_observation(
+                &previous,
+                &JobOutcome::Failed(FailureClass::Timeout),
+                &rate_limited,
+                1_000,
+                None,
+                21600,
+            )
+            .is_none(),
+            "a timeout on a non-copilot harness must not project a rate-limit cooldown"
+        );
+    }
+
     fn capability_fixture() -> (SnapshotBody, AgentModel) {
         let model = AgentModel {
             harness: "codex".into(),
@@ -2907,6 +4065,7 @@ mod tests {
                 available: vec![model.clone()],
                 discovered: vec![thala_domain::agent::DiscoveryRecord {
                     harness: HarnessKind::Codex,
+                    unavailable_reason: None,
                     cli_present: true,
                     version: Some("test".into()),
                     available_models: vec![model.model.clone()],
@@ -2920,6 +4079,233 @@ mod tests {
             },
             model,
         )
+    }
+
+    #[test]
+    fn capability_after_fake_copilot_job_does_not_create_real_job_evidence() {
+        let copilot = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+
+        assert!(capability_after_job_checked(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_000,
+            false,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn capability_after_container_fake_copilot_wrapper_does_not_create_real_job_evidence() {
+        use thala_domain::ids::{ClaimId, StageId};
+        use thala_domain::job::{JobIsolation, LaunchKind, LaunchRecord, Shell};
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("copilot");
+        // This is the immutable wrapper body produced by docker/generate-ci-harness-wrappers.py.
+        // It sets THALA_FAKE_AS only in the child process, after launch.env was persisted.
+        fs::write(
+            &executable,
+            "#!/bin/sh\nset -eu\nname=copilot\nexport THALA_FAKE_AS=\"$name\"\nexec /opt/harness/libexec/thala-fake-harness \"$@\"\n",
+        )
+        .unwrap();
+        let copilot = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: thala_domain::job::JobRef {
+                job: thala_domain::ids::JobId::from("fake-copilot-container"),
+                attempt: 1,
+            },
+            claim: ClaimId::from("fake-copilot-claim"),
+            stage: StageId::from("build"),
+            persona: thala_domain::persona::Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: copilot.clone(),
+            shell: Shell::Bash,
+            shell_program: "bash".into(),
+            stage_contract_digest: Digest::of(&"stage"),
+            input_manifest_digest: Digest::of(&"input"),
+            skill_list_digest: Digest::of(&"skills"),
+            materialized_skills: Vec::new(),
+            skill_mount: "skills".into(),
+            runtime_instance_id: "fake-copilot-instance".into(),
+            nonce: "fake-copilot-nonce".into(),
+            isolation: JobIsolation::UidSeparated,
+            worktree_path: None,
+            job_home: "home".into(),
+            argv: vec![executable.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+            uid_gid: Some((23000, 23000)),
+            timeout_secs: 60,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        };
+
+        assert_eq!(
+            launch_source_verification(&launch),
+            LaunchSourceVerification::Fake
+        );
+        assert!(capability_after_job_checked(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_000,
+            launch_source_verification(&launch) == LaunchSourceVerification::Real,
+        )
+        .is_none());
+
+        let real_executable = directory.path().join("real-copilot");
+        fs::write(&real_executable, "#!/bin/sh\nexec copilot \"$@\"\n").unwrap();
+        let mut real_source = launch.clone();
+        real_source.argv[0] = real_executable.to_string_lossy().into_owned();
+        assert_eq!(
+            launch_source_verification(&real_source),
+            LaunchSourceVerification::Real
+        );
+        let real_evidence = capability_after_job_checked(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_001,
+            launch_source_verification(&real_source) == LaunchSourceVerification::Real,
+        )
+        .expect("verified real Copilot job records capability evidence");
+        let SnapshotBody::AgentCapability { discovered, .. } = real_evidence else {
+            panic!("expected capability evidence");
+        };
+        let copilot_record = discovered
+            .iter()
+            .find(|record| record.harness == HarnessKind::Copilot)
+            .expect("verified Copilot discovery record");
+        assert_eq!(copilot_record.login, LoginState::LoggedIn);
+        assert!(copilot_record
+            .signals
+            .contains(&DiscoverySignalKind::RealJobResult));
+
+        let mut missing_source = launch.clone();
+        missing_source.argv[0] = directory
+            .path()
+            .join("removed-copilot-wrapper")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            launch_source_verification(&missing_source),
+            LaunchSourceVerification::Unknown
+        );
+        assert!(capability_after_job_checked(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_002,
+            launch_source_verification(&missing_source) == LaunchSourceVerification::Real,
+        )
+        .is_none());
+
+        let mut unreadable_source = launch;
+        unreadable_source.argv[0] = directory.path().to_string_lossy().into_owned();
+        assert_eq!(
+            launch_source_verification(&unreadable_source),
+            LaunchSourceVerification::Unknown
+        );
+        assert!(capability_after_job_checked(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_003,
+            launch_source_verification(&unreadable_source) == LaunchSourceVerification::Real,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn capability_after_real_copilot_job_sets_login_and_survives_discovery() {
+        let copilot = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+
+        let harvested = capability_after_job_checked(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_000,
+            true,
+        )
+        .expect("a real completed copilot job updates capability");
+        let SnapshotBody::AgentCapability { discovered, .. } = harvested else {
+            unreachable!("capability update preserves its body kind")
+        };
+        let previous = discovered
+            .into_iter()
+            .find(|record| record.harness == HarnessKind::Copilot)
+            .unwrap();
+        assert_eq!(previous.login, LoginState::LoggedIn);
+        assert!(previous
+            .signals
+            .contains(&DiscoverySignalKind::RealJobResult));
+
+        let mut fresh = crate::discovery::empty_discovery(HarnessKind::Copilot);
+        fresh.cli_present = true;
+        fresh.version = Some("1.0.92".into());
+        fresh.signals.insert(DiscoverySignalKind::CliVersion);
+        let merged = thala_domain::agent::merge_discovery(Some(&previous), fresh, 1_600);
+        assert_eq!(merged.login, LoginState::LoggedIn);
+        assert!(merged.signals.contains(&DiscoverySignalKind::RealJobResult));
+    }
+
+    #[test]
+    fn capability_after_real_auth_failure_downgrades_copilot_login() {
+        let copilot = AgentModel {
+            harness: "copilot".into(),
+            model: "mai-code-1.1-flash".into(),
+        };
+
+        let successful = capability_after_job_checked(
+            None,
+            &copilot,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            900,
+            true,
+        )
+        .expect("a real completed copilot job updates capability");
+        let updated = capability_after_job_checked(
+            Some(&successful),
+            &copilot,
+            &JobOutcome::Failed(FailureClass::Auth),
+            1_000,
+            true,
+        )
+        .expect("auth failure updates capability");
+        let SnapshotBody::AgentCapability { discovered, .. } = updated else {
+            unreachable!("capability update preserves its body kind")
+        };
+        assert_eq!(discovered[0].login, LoginState::LoggedOut);
+        assert!(discovered[0]
+            .signals
+            .contains(&DiscoverySignalKind::RealJobResult));
     }
 
     #[test]
@@ -3237,6 +4623,7 @@ mod tests {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         };
         let job = Job {
             r#ref: job_ref.clone(),
@@ -3465,6 +4852,7 @@ mod tests {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from("wp10-resume-reservation"),
             generation: 1,
@@ -3765,6 +5153,7 @@ mod tests {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         };
         let job = Job {
             r#ref: job_ref.clone(),
@@ -3828,6 +5217,32 @@ mod tests {
             },
             events: vec![(Seq(1), WorktreeEvent::Intended)],
         });
+        // 反例（隔離判定前移）：harvest 在 Leak／Diverged／Missing 時先把結果改為 Failed(Sandbox)，
+        // 之後的匯入不得產生 candidate，也不得在 Core repo 建立 builder ref。
+        let mut blocked = JobResult {
+            outcome: JobOutcome::Failed(FailureClass::Sandbox),
+            ..result.clone()
+        };
+        let (blocked_candidate, blocked_touched) = builder_candidate_at_harvest(
+            &connection,
+            &git_cli,
+            &config.paths,
+            30,
+            &facts,
+            &job,
+            &launch,
+            Some(&terminal),
+            &mut blocked,
+        )
+        .unwrap();
+        assert!(blocked_candidate.is_none() && blocked_touched.is_none());
+        assert!(
+            git_cli
+                .for_each_ref("refs/heads/thala/iso19")
+                .unwrap()
+                .is_empty(),
+            "失敗結果不得移動 builder ref"
+        );
         let (candidate, touched) = builder_candidate_at_harvest(
             &connection,
             &git_cli,
@@ -4426,4 +5841,2064 @@ mod tests {
             assert_eq!(fs::read_to_string(path).unwrap(), diagnostic);
         }
     }
+
+    /// 共同（F-RQ1／F-RQ8）：一座 reviewer + Harness 情境，供 quality 相關單元測試复用。
+    /// payload 直接喂給 JobResult 的 Completed 資料；evidence 以「含 findings 的 Fail」
+    /// 建模（findings 決定 verdict，quality 不影響）。
+    fn reviewer_scenario(
+        claim_id: &str,
+        payload: serde_json::Value,
+    ) -> (Job, LaunchRecord, JobResult) {
+        let claim = ClaimId::from(claim_id);
+        let job_ref = JobRef {
+            job: JobId::from("job-rq-scenario"),
+            attempt: 1,
+        };
+        let model = AgentModel {
+            harness: "codex".into(),
+            model: "m-r".into(),
+        };
+        let input = InputManifest {
+            skill_list_digest: Digest::of(&"input"),
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: Some(CandidateId::from("c0")),
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+            child_inputs: BTreeMap::new(),
+        };
+        let job = Job {
+            r#ref: job_ref.clone(),
+            claim: claim.clone(),
+            stage: StageId::from("review-1"),
+            persona: Persona::Reviewer,
+            agent_model: model.clone(),
+            shell: Shell::Bash,
+            stage_contract_digest: Digest::of(&"stage"),
+            input: input.clone(),
+            reservation: ReservationId::from("reservation-rq"),
+            generation: 1,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: job_ref.clone(),
+            claim: claim.clone(),
+            stage: job.stage.clone(),
+            persona: Persona::Reviewer,
+            kind: LaunchKind::Harness,
+            agent_model: model.clone(),
+            shell: Shell::Bash,
+            shell_program: "bash".into(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: Digest::of(&"input"),
+            skill_list_digest: Digest::of(&"input"),
+            materialized_skills: Vec::new(),
+            skill_mount: "skills".into(),
+            runtime_instance_id: "ri-rq".into(),
+            nonce: "nonce-rq".into(),
+            isolation: thala_domain::job::JobIsolation::SameUidOptIn,
+            worktree_path: None,
+            job_home: "home".into(),
+            argv: Vec::new(),
+            env: BTreeMap::new(),
+            uid_gid: None,
+            timeout_secs: 60,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: Some(BuildInputKind::CurrentCandidate),
+        };
+        let result: JobResult = serde_json::from_value(serde_json::json!({
+            "binding": {
+                "job": job_ref,
+                "stage_contract_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+                "input_manifest_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+                "runtime_instance_id": "ri-rq",
+                "resolved_agent_model": {"harness": "codex", "model": "m-r"},
+                "actual_build": null
+            },
+            "outcome": {"completed": {"payload": payload}},
+            "used_skills": [],
+            "result_seq": 0,
+            "terminal_exit": 0
+        }))
+        .expect("valid result");
+        (job, launch, result)
+    }
+
+    /// Build a valid reviewer evidence source for the quality fixtures. The candidate origin points
+    /// at a builder job which is intentionally absent from `facts.jobs`, so its quality builder is
+    /// correctly unresolved (`None`).
+    fn reviewer_facts(job: &mut Job, launch: &mut LaunchRecord) -> thala_domain::facts::ClaimFacts {
+        use thala_domain::plan::StageOutput;
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let mut facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("tree-rq", "T0")
+            .build();
+        let candidate = facts
+            .candidates
+            .first()
+            .expect("reviewer fixture has a candidate")
+            .id
+            .clone();
+        let stage = facts
+            .plan
+            .as_ref()
+            .and_then(|plan| {
+                plan.stages.iter().find(|stage| {
+                    stage.persona == Persona::Reviewer
+                        && stage.outputs.contains(&StageOutput::Review)
+                })
+            })
+            .expect("development fixture has a reviewer stage")
+            .clone();
+
+        job.claim = facts.claim.id.clone();
+        job.input.candidate_input = Some(candidate);
+        job.stage = stage.id.clone();
+        job.stage_contract_digest = stage.contract_digest();
+        launch.claim = job.claim.clone();
+        launch.stage = job.stage.clone();
+        launch.stage_contract_digest = job.stage_contract_digest;
+        launch.input_manifest_digest = Digest::of(&job.input);
+        facts.jobs.clear();
+        facts
+    }
+
+    #[test]
+    fn r23_missing_quality_keeps_verdict_unchanged() {
+        // 共同（F-RQ1）：相同 findings 分別搭配有 quality 與無 quality 的 payload；兩者皆經
+        // 真實 build_evidence 推導 verdict，避免用手工預設的 verdict 形成同義反覆斷言。
+        let (mut job, mut launch, result_without_quality) = reviewer_scenario(
+            "claim-r23",
+            serde_json::json!({
+                "findings": [{"id": "finding-1", "disposition": "repair"}]
+            }),
+        );
+        let facts = reviewer_facts(&mut job, &mut launch);
+        let mut result_with_quality = result_without_quality.clone();
+        let JobOutcome::Completed { payload } = &mut result_with_quality.outcome else {
+            panic!("reviewer scenario completes with a payload");
+        };
+        payload["quality"] = serde_json::json!({
+            "correctness": 5,
+            "maintainability": 4,
+            "scope_discipline": 3,
+            "test_change_quality": 2
+        });
+
+        let evidence_without_quality =
+            build_evidence(&facts, &job, &launch, &result_without_quality)
+                .expect("findings produce reviewer evidence without quality");
+        let evidence_with_quality = build_evidence(&facts, &job, &launch, &result_with_quality)
+            .expect("findings produce reviewer evidence with quality");
+        assert_eq!(
+            evidence_without_quality.verdict, evidence_with_quality.verdict,
+            "quality must not change the findings-derived verdict"
+        );
+        assert!(matches!(
+            &evidence_without_quality.verdict,
+            EvidenceVerdict::Fail { findings }
+                if findings.len() == 1 && findings[0].id == "finding-1"
+        ));
+
+        let record = build_reviewer_quality_record(
+            &facts.jobs,
+            &job,
+            &launch,
+            &result_without_quality,
+            &evidence_without_quality,
+            "m5-quality-1",
+        )
+        .expect("harvest records a review_quality row even without quality");
+        assert_eq!(
+            record.capture,
+            QualityCaptureKind::Missing {
+                reason: QualityMissingReason::Absent
+            }
+        );
+        assert_eq!(record.builder, None);
+        assert_eq!(record.prompt_revision, "m5-quality-1");
+
+        // 沒有 findings 的 payload 仍產生 Pass evidence；quality 缺漏不讓 harvest 回傳 None。
+        let (mut pass_job, mut pass_launch, pass_result) =
+            reviewer_scenario("claim-r23-pass", serde_json::json!({ "findings": [] }));
+        let pass_facts = reviewer_facts(&mut pass_job, &mut pass_launch);
+        let pass_evidence = build_evidence(&pass_facts, &pass_job, &pass_launch, &pass_result)
+            .expect("reviewer payload without findings still produces evidence");
+        assert_eq!(pass_evidence.verdict, EvidenceVerdict::Pass);
+        let pass_record = build_reviewer_quality_record(
+            &pass_facts.jobs,
+            &pass_job,
+            &pass_launch,
+            &pass_result,
+            &pass_evidence,
+            "m5-quality-1",
+        )
+        .expect("missing quality does not make harvest omit its quality record");
+        assert_eq!(
+            pass_record.capture,
+            QualityCaptureKind::Missing {
+                reason: QualityMissingReason::Absent
+            }
+        );
+    }
+
+    #[test]
+    fn r23_builder_bound_from_candidate_origin_job() {
+        let (mut reviewer_job, mut reviewer_launch, result) =
+            reviewer_scenario("claim-r23-builder", serde_json::json!({ "findings": [] }));
+        let mut facts = reviewer_facts(&mut reviewer_job, &mut reviewer_launch);
+        let mut evidence = build_evidence(&facts, &reviewer_job, &reviewer_launch, &result)
+            .expect("reviewer scenario produces evidence");
+
+        let builder_ref = JobRef {
+            job: JobId::from("job-r23-builder"),
+            attempt: 2,
+        };
+        let builder_model = AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-5-5".into(),
+        };
+        let mut builder_job = reviewer_job.clone();
+        builder_job.r#ref = builder_ref.clone();
+        builder_job.persona = Persona::Builder;
+        builder_job.agent_model = builder_model.clone();
+        facts.jobs.push(builder_job);
+        evidence.provenance.candidate_origin = Some(CandidateOrigin::JobOutput(builder_ref));
+
+        let record = build_reviewer_quality_record(
+            &facts.jobs,
+            &reviewer_job,
+            &reviewer_launch,
+            &result,
+            &evidence,
+            "m5-quality-1",
+        )
+        .expect("completed reviewer evidence records quality");
+        assert_eq!(record.builder, Some(builder_model));
+        assert_eq!(record.reviewer, reviewer_job.agent_model);
+        assert_ne!(record.builder, Some(record.reviewer.clone()));
+
+        let non_job_origins = [
+            CandidateOrigin::Imported,
+            CandidateOrigin::Resync {
+                from: CandidateId::from("candidate-parent"),
+                new_base: "base-commit".into(),
+            },
+            CandidateOrigin::ConflictResolution {
+                from: CandidateId::from("candidate-parent"),
+                ship_candidate: "ship-parent".into(),
+            },
+            CandidateOrigin::ChildOutput(ClaimId::from("claim-child")),
+            CandidateOrigin::Archive {
+                from: CandidateId::from("candidate-parent"),
+            },
+        ];
+        for origin in non_job_origins {
+            evidence.provenance.candidate_origin = Some(origin);
+            let record = build_reviewer_quality_record(
+                &facts.jobs,
+                &reviewer_job,
+                &reviewer_launch,
+                &result,
+                &evidence,
+                "m5-quality-1",
+            )
+            .expect("completed reviewer evidence records quality");
+            assert_eq!(record.builder, None);
+        }
+
+        for origin in [
+            Some(CandidateOrigin::JobOutput(JobRef {
+                job: JobId::from("missing-builder"),
+                attempt: 2,
+            })),
+            None,
+        ] {
+            evidence.provenance.candidate_origin = origin;
+            let record = build_reviewer_quality_record(
+                &facts.jobs,
+                &reviewer_job,
+                &reviewer_launch,
+                &result,
+                &evidence,
+                "m5-quality-1",
+            )
+            .expect("completed reviewer evidence records quality");
+            assert_eq!(record.builder, None);
+        }
+    }
+
+    #[test]
+    fn r23_quality_block_errors_are_recorded_not_fatal_in_harvest() {
+        // 共同（F-RQ8）：quality 區塊格式錯誤時，build_reviewer_quality_record 把對應 reason
+        // 寫入 capture，永不 panic、永不改變 verdict，harvest 因此不會失敗。
+        let cases: &[(&str, serde_json::Value, bool)] = &[
+            (
+                "malformed-non-integer",
+                serde_json::json!({
+                    "findings": [],
+                    "quality": {"correctness": "high", "maintainability": 2, "scope_discipline": 3, "test_change_quality": 1}
+                }),
+                true,
+            ),
+            (
+                "out-of-range",
+                serde_json::json!({
+                    "findings": [],
+                    "quality": {"correctness": 6, "maintainability": 2, "scope_discipline": 3, "test_change_quality": 1}
+                }),
+                true,
+            ),
+            (
+                "incomplete-three-dims",
+                serde_json::json!({
+                    "findings": [],
+                    "quality": {"correctness": 5, "maintainability": 4, "scope_discipline": 3}
+                }),
+                true,
+            ),
+            ("missing-key", serde_json::json!({"findings": []}), true),
+            (
+                "reported-four-dims",
+                serde_json::json!({
+                    "findings": [],
+                    "quality": {"correctness": 5, "maintainability": 4, "scope_discipline": 3, "test_change_quality": 1}
+                }),
+                false,
+            ),
+        ];
+        for (name, payload, is_missing) in cases {
+            let (mut job, mut launch, result) =
+                reviewer_scenario(&format!("claim-{name}"), payload.clone());
+            let facts = reviewer_facts(&mut job, &mut launch);
+            let evidence = build_evidence(&facts, &job, &launch, &result)
+                .unwrap_or_else(|| panic!("{name}: reviewer evidence must not fail"));
+            let record = build_reviewer_quality_record(
+                &facts.jobs,
+                &job,
+                &launch,
+                &result,
+                &evidence,
+                "m5-quality-1",
+            )
+            .unwrap_or_else(|| panic!("{name}: build_reviewer_quality_record must not fail"));
+            match &record.capture {
+                QualityCaptureKind::Missing { .. } => {
+                    assert!(*is_missing, "{name}: expected Missing")
+                }
+                QualityCaptureKind::Reported { .. } => {
+                    assert!(!*is_missing, "{name}: expected Reported")
+                }
+            }
+        }
+    }
+
+    /// GS1（編排者 10-29）：selector／comparison job 情境。development_m3 加三個已採信 candidate，workflow 改為
+    /// `kind`；job 走 `review` stage、以 `StageInput::Spec` 派出（無 candidate 輸入），seed_inputs 依 M2 §6.4：
+    /// selector 為全部 candidate 的 id → BuildId，comparison 為 id 排序最前兩個的 `left`／`right` → BuildId。
+    fn selection_scenario(
+        kind: WorkflowKind,
+        payload: serde_json::Value,
+    ) -> (
+        thala_domain::facts::ClaimFacts,
+        Vec<Candidate>,
+        Job,
+        LaunchRecord,
+        JobResult,
+    ) {
+        use thala_domain::ids::{AcceptanceCriterionId, BuildId};
+        use thala_domain::workflow::{ComparisonSchedule, KindParams, SelectionContract};
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let mut facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("tree-gs1-a", "T0")
+            .accepted_candidate("tree-gs1-b", "T0")
+            .accepted_candidate("tree-gs1-c", "T0")
+            .build();
+        facts.workflow.kind = kind;
+        facts.workflow.params = match kind {
+            WorkflowKind::GenerateSelect => KindParams::GenerateSelect {
+                generators: 3,
+                selection: SelectionContract {
+                    selector: "review".into(),
+                    criteria: vec![
+                        AcceptanceCriterionId::from("AC-2"),
+                        AcceptanceCriterionId::from("AC-unmapped"),
+                    ],
+                },
+            },
+            WorkflowKind::CompareTournament => KindParams::CompareTournament {
+                comparisons: ComparisonSchedule::RoundRobin,
+            },
+            other => panic!("selection scenario does not cover {other:?}"),
+        };
+        let mut candidates = facts.candidates.clone();
+        candidates.sort_by(|left, right| left.id.cmp(&right.id));
+        let build = |candidate: &Candidate| BuildId::of_candidate(&candidate.identity).0;
+        let seed_inputs = if kind == WorkflowKind::GenerateSelect {
+            candidates
+                .iter()
+                .map(|candidate| (candidate.id.0.clone(), build(candidate)))
+                .collect()
+        } else {
+            BTreeMap::from([
+                ("left".to_owned(), build(&candidates[0])),
+                ("right".to_owned(), build(&candidates[1])),
+            ])
+        };
+        let stage = facts
+            .plan
+            .as_ref()
+            .and_then(|plan| {
+                plan.stages
+                    .iter()
+                    .find(|stage| stage.id == StageId::from("review"))
+            })
+            .expect("development fixture has a review stage")
+            .clone();
+        let (mut job, mut launch, result) = reviewer_scenario("claim-gs1", payload);
+        job.claim = facts.claim.id.clone();
+        job.stage = stage.id.clone();
+        job.stage_contract_digest = stage.contract_digest();
+        job.input.candidate_input = None;
+        job.input.seed_inputs = seed_inputs;
+        launch.claim = job.claim.clone();
+        launch.stage = job.stage.clone();
+        launch.stage_contract_digest = job.stage_contract_digest;
+        launch.input_manifest_digest = job.input.digest();
+        launch.seed_digests = job.input.seed_inputs.clone();
+        launch.build_input = Some(BuildInputKind::NoCandidate);
+        facts.jobs.push(job.clone());
+        (facts, candidates, job, launch, result)
+    }
+
+    /// production 收取順序：先依輸出契約判 OutputInvalid，再組 evidence。
+    fn harvest_selection(
+        facts: &thala_domain::facts::ClaimFacts,
+        job: &Job,
+        launch: &LaunchRecord,
+        mut result: JobResult,
+    ) -> (JobResult, Option<Evidence>) {
+        invalidate_selection_output(facts, job, launch, &mut result);
+        let evidence = build_evidence(facts, job, launch, &result);
+        (result, evidence)
+    }
+
+    fn spec_digest(facts: &thala_domain::facts::ClaimFacts) -> Digest {
+        facts
+            .latest_spec
+            .as_ref()
+            .unwrap_or(&facts.spec)
+            .content_digest()
+    }
+
+    #[test]
+    fn gs1_selector_recommendation_in_seed_inputs_builds_admissible_selection_evidence() {
+        use thala_domain::evidence::{evidence_admissible, evidence_applicability, Applicability};
+        use thala_domain::ids::AcceptanceCriterionId;
+        use thala_domain::job::ResultAcceptance;
+
+        let (facts, candidates, job, launch, result) =
+            selection_scenario(WorkflowKind::GenerateSelect, serde_json::Value::Null);
+        let recommended = &candidates[1];
+        let mut result = result;
+        result.outcome = JobOutcome::Completed {
+            payload: serde_json::json!({"findings": [], "recommended": recommended.id}),
+        };
+
+        let (result, evidence) = harvest_selection(&facts, &job, &launch, result);
+        assert!(
+            matches!(result.outcome, JobOutcome::Completed { .. }),
+            "a recommendation inside seed_inputs keeps the result completed: {:?}",
+            result.outcome
+        );
+        let evidence = evidence.expect(
+            "selector job（StageInput::Spec、seed_inputs 列出候選）的推薦必須組出 selection evidence",
+        );
+        let subject = EvidenceSubject::Candidate(recommended.id.clone());
+        assert_eq!(evidence.subject, subject);
+        assert_eq!(evidence.verdict, EvidenceVerdict::Pass);
+        assert_eq!(
+            evidence.producer,
+            EvidenceProducer::Reviewer {
+                round: job.r#ref.attempt
+            }
+        );
+        assert_eq!(
+            evidence.criteria,
+            BTreeSet::from([AcceptanceCriterionId::from("AC-2")]),
+            "criteria 為 SelectionContract.criteria 中對得到 spec 驗收標準者（AC-unmapped 略過）"
+        );
+        assert_eq!(
+            evidence.provenance.candidate_origin,
+            Some(recommended.lineage.origin.clone())
+        );
+        assert!(evidence.accepted);
+        assert_eq!(
+            evidence_admissible(
+                &evidence,
+                &job,
+                &[(result.clone(), ResultAcceptance::Applied)],
+                &facts.gates,
+                &facts.candidates,
+            ),
+            Ok(()),
+            "store 收取時的 admission 必須接受 selector evidence"
+        );
+        assert_eq!(
+            evidence_applicability(
+                &evidence,
+                &subject,
+                &recommended.surfaces(spec_digest(&facts)),
+                &[],
+            ),
+            Applicability::Applicable,
+            "Core 的 selector evidence 判定以被推薦 candidate 的現行 surfaces 檢查"
+        );
+    }
+
+    #[test]
+    fn gs1_selector_recommendation_outside_seed_inputs_or_missing_is_output_invalid() {
+        let (facts, candidates, job, launch, result) =
+            selection_scenario(WorkflowKind::GenerateSelect, serde_json::Value::Null);
+        let mut narrowed_job = job.clone();
+        narrowed_job
+            .input
+            .seed_inputs
+            .remove(candidates[2].id.as_ref());
+        let cases = [
+            (
+                "recommended candidate not listed in seed_inputs",
+                &narrowed_job,
+                serde_json::json!({"findings": [], "recommended": candidates[2].id}),
+            ),
+            (
+                "recommended id is not a candidate",
+                &job,
+                serde_json::json!({"findings": [], "recommended": "candidate-unknown"}),
+            ),
+            (
+                "recommended field missing",
+                &job,
+                serde_json::json!({"findings": []}),
+            ),
+            (
+                "recommended is not a candidate id string",
+                &job,
+                serde_json::json!({"findings": [], "recommended": 7}),
+            ),
+            ("payload is not an object", &job, serde_json::Value::Null),
+        ];
+        for (name, job, payload) in cases {
+            let mut result = result.clone();
+            result.outcome = JobOutcome::Completed { payload };
+            let (result, evidence) = harvest_selection(&facts, job, &launch, result);
+            assert_eq!(
+                result.outcome,
+                JobOutcome::Failed(FailureClass::OutputInvalid),
+                "{name}: selector 輸出不合契約必須判 OutputInvalid"
+            );
+            assert!(evidence.is_none(), "{name}: OutputInvalid 不留 evidence");
+        }
+    }
+
+    #[test]
+    fn gs1_comparison_preferred_in_pair_builds_preferred_evidence_counted_by_domain() {
+        use thala_domain::evidence::evidence_admissible;
+        use thala_domain::job::ResultAcceptance;
+        use thala_domain::projection::{workflow_progress, WorkflowProgress};
+
+        let (mut facts, candidates, job, launch, result) =
+            selection_scenario(WorkflowKind::CompareTournament, serde_json::Value::Null);
+        let (left, right) = (&candidates[0], &candidates[1]);
+        let mut result = result;
+        result.outcome = JobOutcome::Completed {
+            payload: serde_json::json!({"findings": [], "preferred": right.id}),
+        };
+
+        let (result, evidence) = harvest_selection(&facts, &job, &launch, result);
+        assert!(
+            matches!(result.outcome, JobOutcome::Completed { .. }),
+            "a winner inside the pair keeps the result completed: {:?}",
+            result.outcome
+        );
+        let evidence = evidence.expect(
+            "comparison job（seed_inputs 為 left／right）的 preferred 必須組出 Preferred evidence",
+        );
+        assert_eq!(
+            evidence.subject,
+            EvidenceSubject::CandidatePair {
+                left: left.id.clone(),
+                right: right.id.clone(),
+            }
+        );
+        assert_eq!(
+            evidence.verdict,
+            EvidenceVerdict::Preferred {
+                winner: right.id.clone()
+            }
+        );
+        assert!(matches!(
+            evidence.producer,
+            EvidenceProducer::Reviewer { .. }
+        ));
+        assert!(evidence_representable(&evidence));
+        assert_eq!(
+            evidence_admissible(
+                &evidence,
+                &job,
+                &[(result.clone(), ResultAcceptance::Applied)],
+                &facts.gates,
+                &facts.candidates,
+            ),
+            Ok(()),
+            "store 收取時的 admission 必須接受 comparison evidence"
+        );
+
+        let done = |facts: &thala_domain::facts::ClaimFacts| match workflow_progress(
+            &facts.workflow,
+            facts,
+        ) {
+            WorkflowProgress::Comparisons { done, .. } => done,
+            other => panic!("compare tournament progress expected, got {other:?}"),
+        };
+        assert_eq!(done(&facts), 0);
+        facts.evidence.push(evidence);
+        assert_eq!(
+            done(&facts),
+            1,
+            "domain 的 preferred_winner 必須把 harvest 的 Preferred evidence 視為 applicable"
+        );
+    }
+
+    #[test]
+    fn gs1_comparison_preferred_outside_pair_or_missing_is_output_invalid() {
+        let (facts, candidates, job, launch, result) =
+            selection_scenario(WorkflowKind::CompareTournament, serde_json::Value::Null);
+        let mut one_sided_job = job.clone();
+        one_sided_job.input.seed_inputs.remove("right");
+        let cases = [
+            (
+                "preferred candidate outside the pair",
+                &job,
+                serde_json::json!({"findings": [], "preferred": candidates[2].id}),
+            ),
+            (
+                "preferred field missing",
+                &job,
+                serde_json::json!({"findings": []}),
+            ),
+            (
+                "preferred is not a candidate id string",
+                &job,
+                serde_json::json!({"findings": [], "preferred": ["left"]}),
+            ),
+            (
+                "seed_inputs lack the right side of the pair",
+                &one_sided_job,
+                serde_json::json!({"findings": [], "preferred": candidates[0].id}),
+            ),
+        ];
+        for (name, job, payload) in cases {
+            let mut result = result.clone();
+            result.outcome = JobOutcome::Completed { payload };
+            let (result, evidence) = harvest_selection(&facts, job, &launch, result);
+            assert_eq!(
+                result.outcome,
+                JobOutcome::Failed(FailureClass::OutputInvalid),
+                "{name}: comparison 輸出不合契約必須判 OutputInvalid"
+            );
+            assert!(evidence.is_none(), "{name}: OutputInvalid 不留 evidence");
+        }
+    }
+
+    #[test]
+    fn gs1_candidate_review_jobs_keep_the_findings_contract() {
+        // 帶 candidate 輸入的 review job 不是 selector／comparison：沒有推薦欄位也不判 OutputInvalid。
+        for kind in [
+            WorkflowKind::GenerateSelect,
+            WorkflowKind::CompareTournament,
+        ] {
+            let (facts, candidates, mut job, mut launch, result) =
+                selection_scenario(kind, serde_json::json!({"findings": []}));
+            job.input.candidate_input = Some(candidates[0].id.clone());
+            job.input.seed_inputs.clear();
+            launch.input_manifest_digest = job.input.digest();
+            launch.seed_digests.clear();
+            let (result, evidence) = harvest_selection(&facts, &job, &launch, result);
+            assert!(
+                matches!(result.outcome, JobOutcome::Completed { .. }),
+                "{kind:?}: candidate review job stays completed: {:?}",
+                result.outcome
+            );
+            let evidence = evidence.expect("candidate review job keeps its reviewer evidence");
+            assert_eq!(
+                evidence.subject,
+                EvidenceSubject::Candidate(candidates[0].id.clone())
+            );
+            assert_eq!(evidence.verdict, EvidenceVerdict::Pass);
+        }
+        let (mut job, mut launch, result) =
+            reviewer_scenario("claim-gs1-plain", serde_json::json!({"findings": []}));
+        let facts = reviewer_facts(&mut job, &mut launch);
+        let (result, evidence) = harvest_selection(&facts, &job, &launch, result);
+        assert!(matches!(result.outcome, JobOutcome::Completed { .. }));
+        assert_eq!(
+            evidence.expect("plain review evidence").verdict,
+            EvidenceVerdict::Pass
+        );
+    }
+
+    /// GS2（編排者 10-29）：gate job 情境。development_m3 加一個已採信 candidate，`gate_id` 的 gate 改為只宣告
+    /// `declared`；`ship` 時另建以 merge queue tip 為目標的 ship candidate 並以它為 job 輸入，否則以 candidate
+    /// 為輸入。job 以退出碼 0 完成。
+    fn gate_scenario(
+        stage_id: &str,
+        gate_id: &str,
+        declared: &[Surface],
+        ship: bool,
+    ) -> (
+        thala_domain::facts::ClaimFacts,
+        Job,
+        LaunchRecord,
+        JobResult,
+    ) {
+        use thala_domain::ids::TreeId;
+        use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let mut facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("tree-gs2", "T0")
+            .build();
+        let gate = facts
+            .gates
+            .iter_mut()
+            .find(|gate| gate.id.as_ref() == gate_id)
+            .expect("development fixture gate");
+        gate.evidence_surfaces = declared.iter().copied().collect();
+        let gate = gate.clone();
+        let candidate = facts.candidates[0].id.clone();
+        let (mut job, mut launch, result) = reviewer_scenario("claim-gs2", serde_json::Value::Null);
+        job.claim = facts.claim.id.clone();
+        job.stage = StageId::from(stage_id);
+        if ship {
+            let ship = ShipCandidate::new(
+                facts.claim.id.clone(),
+                candidate,
+                TargetTip {
+                    repo: facts.claim.repo.clone(),
+                    branch: facts.claim.target_branch.clone(),
+                    commit: facts.merge_queue.current_tip.clone(),
+                },
+                MergeStrategy::MergeCommit,
+                TreeId::from("integration-gs2"),
+                None,
+                Seq(facts.observed_seq.0 + 1),
+            );
+            job.input.candidate_input = None;
+            job.input.ship_candidate_input = Some(ship.id.clone());
+            facts.ship_candidates.push(ship);
+        } else {
+            job.input.candidate_input = Some(candidate);
+        }
+        launch.claim = job.claim.clone();
+        launch.stage = job.stage.clone();
+        launch.input_manifest_digest = job.input.digest();
+        launch.kind = LaunchKind::Gate {
+            gate: gate.identity(),
+            command: gate.how_to_execute.clone(),
+            required_environment: gate.required_environment.clone(),
+            runner: None,
+        };
+        (facts, job, launch, result)
+    }
+
+    #[test]
+    fn gs2_ship_gate_declaring_only_integration_tree_evidence_binds_base() {
+        use thala_domain::evidence::evidence_admissible;
+        use thala_domain::job::ResultAcceptance;
+
+        // ship candidate 的身分本身綁定 base：只宣告 IntegrationTree 的 ship gate，evidence 仍帶 Base 面，
+        // 兩面皆為 ship candidate 的現行面（`ship_eligibility` 的 integration 適用性要求兩者，缺 Base 會無界重派）。
+        let (facts, job, launch, result) = gate_scenario(
+            "integration-gate",
+            "integration",
+            &[Surface::IntegrationTree],
+            true,
+        );
+        let ship = &facts.ship_candidates[0];
+        let evidence = build_evidence(&facts, &job, &launch, &result)
+            .expect("completed ship gate result produces evidence");
+        assert_eq!(
+            evidence.subject,
+            EvidenceSubject::ShipCandidate(ship.id.clone())
+        );
+        assert_eq!(evidence.verdict, EvidenceVerdict::Pass);
+        let current = ship
+            .surfaces(&facts.candidates[0], spec_digest(&facts))
+            .surfaces;
+        assert_eq!(
+            evidence.required_surfaces,
+            BTreeMap::from([
+                (Surface::IntegrationTree, Digest::of(&ship.result_tree)),
+                (Surface::Base, Digest::of(&ship.expected_target.commit)),
+            ]),
+            "ship gate evidence 一律帶 Base 面，不依 gate 是否宣告 Base"
+        );
+        for surface in [Surface::IntegrationTree, Surface::Base] {
+            assert_eq!(
+                evidence.required_surfaces.get(&surface),
+                current.get(&surface),
+                "{surface:?} 必須是 ship candidate 的現行面"
+            );
+        }
+        assert_eq!(
+            evidence_admissible(
+                &evidence,
+                &job,
+                &[(result, ResultAcceptance::Applied)],
+                &facts.gates,
+                &facts.candidates,
+            ),
+            Ok(()),
+            "store 收取時的 admission 必須接受多帶 Base 的 ship gate evidence"
+        );
+    }
+
+    #[test]
+    fn gs2_candidate_gate_evidence_keeps_declared_surfaces_without_base() {
+        // 反例：subject 為 candidate 的 gate evidence 不補 Base，只記 gate 宣告的面。
+        let (facts, job, launch, result) = gate_scenario(
+            "unit-gate",
+            "unit",
+            &[Surface::WorkDiff, Surface::Spec],
+            false,
+        );
+        let candidate = &facts.candidates[0];
+        let evidence = build_evidence(&facts, &job, &launch, &result)
+            .expect("completed candidate gate result produces evidence");
+        assert_eq!(
+            evidence.subject,
+            EvidenceSubject::Candidate(candidate.id.clone())
+        );
+        assert_eq!(
+            evidence
+                .required_surfaces
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([Surface::WorkDiff, Surface::Spec]),
+            "candidate gate evidence 只記 gate 宣告的面"
+        );
+    }
+
+    #[test]
+    fn m5_fixpkg_c_gate_failure_findings_reach_builder_prompt_and_pass_clears_them() {
+        use thala_domain::job::JobState;
+        let (mut facts, gate_job, launch, mut result) = gate_scenario(
+            "unit-gate",
+            "unit",
+            &[Surface::WorkDiff, Surface::Spec],
+            false,
+        );
+        result.terminal_exit = Some(101);
+        let logs = tempfile::tempdir().unwrap();
+        fs::write(logs.path().join("stdout.log"), "test f_chd12_expectations ... FAILED\nthread 'f_chd12_expectations' panicked at fixture.rs:7:3:\nF-CHD12 missing allowance\nsecret detail never copied\n").unwrap();
+        fs::write(
+            logs.path().join("stderr.log"),
+            "thread 'other' panicked at fixture.rs:8:3: one-line failure\n",
+        )
+        .unwrap();
+        let mut evidence = build_evidence(&facts, &gate_job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+        let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
+            panic!("gate fails");
+        };
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.contains("test f_chd12_expectations ... FAILED")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.contains("F-CHD12 missing allowance")),
+            "{findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.id.contains("one-line failure")),
+            "{findings:?}"
+        );
+        assert!(!format!("{findings:?}").contains("secret detail never copied"));
+        let mut builder = gate_job.clone();
+        builder.r#ref = match &facts.candidates[0].lineage.origin {
+            CandidateOrigin::JobOutput(job) => job.clone(),
+            _ => panic!("job candidate"),
+        };
+        builder.stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.persona == Persona::Builder)
+            .unwrap()
+            .id
+            .clone();
+        builder.persona = Persona::Builder;
+        builder.state = JobState::Terminal { collected: true };
+        facts.jobs.push(builder.clone());
+        facts.evidence.push(evidence.clone());
+        let mut review = evidence.clone();
+        review.id = "fixpkg-review".into();
+        review.producer = EvidenceProducer::Reviewer { round: 1 };
+        review.verdict = EvidenceVerdict::Fail {
+            findings: vec![Finding {
+                id: "review: register exact allowance".into(),
+                disposition: thala_domain::evidence::FindingDisposition::Repair,
+            }],
+        };
+        facts.evidence.push(review);
+        fixpkg_seq_in_push_order(&mut facts);
+        let stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.id == builder.stage)
+            .unwrap();
+        let mut prompt = String::new();
+        crate::launch::r44_test_prompt(&mut prompt, &facts, stage);
+        assert!(prompt.contains("f_chd12_expectations"), "{prompt}");
+        assert!(prompt.contains("review: register exact allowance"));
+        assert!(prompt.contains(builder.r#ref.job.as_ref()));
+        // A passing rerun cannot retain any failure summary.
+        result.terminal_exit = Some(0);
+        let mut pass = build_evidence(&facts, &gate_job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut pass), &launch, logs.path(), &BTreeMap::new());
+        assert_eq!(pass.verdict, EvidenceVerdict::Pass);
+    }
+
+    /// M5 出關 P7：修復意見依同一 gate／reviewer 的最新 evidence 判定，正式 store 為每份 evidence 依寫入
+    /// 順序發 `evidence_seq`。fixture 依 push 順序補上序號，讓測試加入的 Fail 晚於 `accepted_candidate`
+    /// 預置的 Pass（缺序號時 next_step 改以 evidence id 排序，與時間無關）。
+    fn fixpkg_seq_in_push_order(facts: &mut thala_domain::facts::ClaimFacts) {
+        for (index, evidence) in facts.evidence.iter().enumerate() {
+            facts
+                .evidence_seq
+                .entry(evidence.id.clone())
+                .or_insert(Seq(index as u64 + 1));
+        }
+    }
+
+    fn fixpkg_repair_prompt(facts: &mut thala_domain::facts::ClaimFacts, job: &Job) -> String {
+        fixpkg_seq_in_push_order(facts);
+        let mut builder = job.clone();
+        builder.r#ref = match &facts.candidates[0].lineage.origin {
+            CandidateOrigin::JobOutput(job) => job.clone(),
+            _ => panic!("fixture requires original builder candidate"),
+        };
+        builder.stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.persona == Persona::Builder)
+            .unwrap()
+            .id
+            .clone();
+        builder.persona = Persona::Builder;
+        builder.state = thala_domain::job::JobState::Terminal { collected: true };
+        facts.jobs.push(builder.clone());
+        let stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.id == builder.stage)
+            .unwrap();
+        let mut prompt = String::new();
+        crate::launch::r44_test_prompt(&mut prompt, facts, stage);
+        prompt
+    }
+
+    fn fixpkg_long_pem_log(header_offset: usize, terminated: bool) -> String {
+        let begin = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let end = ["-----END ", "PRIVATE KEY-----"].concat();
+        let mut raw = "thread 'long_pem' panicked at ".to_owned();
+        let colon = header_offset.min(64 * 1024) - 1;
+        raw.push_str(&" ".repeat(colon - raw.len()));
+        raw.push(':');
+        raw.push_str(&" ".repeat(header_offset - raw.len()));
+        raw.push_str(&begin);
+        raw.push_str(&" ".repeat(8192));
+        raw.push_str("\ntest SYNTHETIC_PEM_BODY_SENTINEL ... FAILED\n");
+        // END crosses a later BufReader boundary inside another discarded tail.
+        if terminated {
+            let end_start = ((raw.len() + 64 * 1024) / 8192 + 1) * 8192 - 7;
+            raw.push_str(&" ".repeat(end_start - raw.len()));
+            raw.push_str(&end);
+            raw.push('\n');
+        }
+        raw.push_str("test after_pem ... FAILED\n");
+        raw
+    }
+
+    fn fixpkg_assert_long_pem_redacted(header_offset: usize, terminated: bool) {
+        let (mut facts, job, launch, mut result) =
+            gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+        result.terminal_exit = Some(101);
+        let logs = tempfile::tempdir().unwrap();
+        for stream in ["stdout.log", "stderr.log"] {
+            fs::write(
+                logs.path().join(stream),
+                fixpkg_long_pem_log(header_offset, terminated),
+            )
+            .unwrap();
+        }
+        let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+        let findings = serde_json::to_string(&evidence.verdict).unwrap();
+        facts.evidence.push(evidence);
+        let prompt = fixpkg_repair_prompt(&mut facts, &job);
+        for text in [&findings, &prompt] {
+            assert!(
+                !text.contains("SYNTHETIC_PEM_BODY_SENTINEL"),
+                "PEM body leaked at header offset {header_offset}, terminated={terminated}"
+            );
+            assert_eq!(
+                text.contains("after_pem"),
+                terminated,
+                "matching END must restore diagnostics; missing END must keep redacting"
+            );
+            assert!(text.contains("[REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_header_before_line_limit() {
+        fixpkg_assert_long_pem_redacted(64 * 1024 - 64, true);
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_header_after_line_limit() {
+        fixpkg_assert_long_pem_redacted(64 * 1024 + 16, true);
+        // Split every byte of BEGIN at a subsequent reader-buffer boundary.
+        for split in 1..["-----BEGIN ", "PRIVATE KEY-----"].concat().len() {
+            fixpkg_assert_long_pem_redacted(64 * 1024 + 8192 - split, true);
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_header_across_line_limit() {
+        for split in 1..["-----BEGIN ", "PRIVATE KEY-----"].concat().len() {
+            fixpkg_assert_long_pem_redacted(64 * 1024 - split, true);
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_pem_missing_end_keeps_discarded_header_state() {
+        for offset in [64 * 1024 - 64, 64 * 1024 - 4, 64 * 1024 + 16] {
+            fixpkg_assert_long_pem_redacted(offset, false);
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_scrub_tokens_truncated_in_discarded_tail() {
+        for prefix in ["sk-", "ghp_", "github_pat_", "AQ.", "AIza"] {
+            for offset in [40, 480, 64 * 1024 - 2, 64 * 1024 + 8] {
+                let (mut facts, job, launch, mut result) =
+                    gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+                result.terminal_exit = Some(101);
+                let logs = tempfile::tempdir().unwrap();
+                let mut raw = "thread 'long_token' panicked at ".to_owned();
+                raw.push_str(&" ".repeat(offset - raw.len()));
+                raw.push_str(prefix);
+                raw.push_str(&"Q".repeat(128 * 1024));
+                raw.push_str("\ntest after_token ... FAILED\n");
+                fs::write(logs.path().join("stdout.log"), raw).unwrap();
+                let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+                fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+                let findings = serde_json::to_string(&evidence.verdict).unwrap();
+                facts.evidence.push(evidence);
+                let prompt = fixpkg_repair_prompt(&mut facts, &job);
+                for text in [&findings, &prompt] {
+                    assert!(
+                        !text.contains(&format!("{prefix}QQQQ")),
+                        "usable token fragment leaked for {prefix} at {offset}"
+                    );
+                    assert!(text.contains("after_token"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_review_pem_entire_body_scrubbed_in_findings_and_prompt() {
+        let begin = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let end = ["-----END ", "PRIVATE KEY-----"].concat();
+        for newline in ["\n", "\\n", "\\r\\n"] {
+            for terminated in [false, true] {
+                let body = "SYNTHETIC_PEM_BODY_SENTINEL";
+                // Looks like diagnostics to ensure multiline stream parsing cannot leak it.
+                let pem = format!("{begin}{newline}test {body} ... FAILED{newline}thread '{body}' panicked at sentinel.rs:1:1:{newline}{}",
+                    if terminated { end.as_str() } else { "" });
+                let (mut facts, job, launch, mut result) =
+                    gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+                result.terminal_exit = Some(101);
+                let logs = tempfile::tempdir().unwrap();
+                fs::write(logs.path().join("stdout.log"), format!(
+                    "test pem_failure ... FAILED\nthread 'pem_failure' panicked at fixture.rs:1:2:\n{pem}\n")).unwrap();
+                let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+                fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+                let findings = serde_json::to_string(&evidence.verdict).unwrap();
+                assert!(findings.contains("pem_failure"));
+                assert!(!findings.contains(body), "PEM body leaked into findings");
+                // Reviewer findings are structured input, bypassing gate-log scrubbing.
+                let mut review = evidence.clone();
+                review.id = "pem-review".into();
+                review.producer = EvidenceProducer::Reviewer { round: 1 };
+                review.verdict = EvidenceVerdict::Fail {
+                    findings: vec![Finding {
+                        id: pem,
+                        disposition: thala_domain::evidence::FindingDisposition::Repair,
+                    }],
+                };
+                facts.evidence.extend([evidence, review]);
+                let prompt = fixpkg_repair_prompt(&mut facts, &job);
+                assert!(prompt.contains("pem_failure"));
+                assert!(
+                    !prompt.contains(body),
+                    "PEM body leaked into builder prompt"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_review_credentials_scrubbed_in_findings_and_prompt() {
+        let credentials = [
+            ["sk-", &"S".repeat(48)].concat(),
+            ["ghp_", &"H".repeat(40)].concat(),
+            ["github_pat_", &"P".repeat(82)].concat(),
+            ["AIza", &"A".repeat(35)].concat(),
+            ["AQ.", &"Q".repeat(80)].concat(),
+        ];
+        for credential in credentials {
+            let (mut facts, job, launch, mut result) =
+                gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+            result.terminal_exit = Some(101);
+            let logs = tempfile::tempdir().unwrap();
+            fs::write(
+                logs.path().join("stdout.log"),
+                format!("thread 'credential_failure' panicked at fixture.rs:1:2: {credential}\n"),
+            )
+            .unwrap();
+            let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+            fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+            assert!(
+                !serde_json::to_string(&evidence.verdict)
+                    .unwrap()
+                    .contains(&credential),
+                "credential leaked into findings"
+            );
+            let mut review = evidence.clone();
+            review.id = "credential-review".into();
+            review.producer = EvidenceProducer::Reviewer { round: 1 };
+            review.verdict = EvidenceVerdict::Fail {
+                findings: vec![Finding {
+                    id: format!("review: {credential}"),
+                    disposition: thala_domain::evidence::FindingDisposition::Repair,
+                }],
+            };
+            facts.evidence.extend([evidence, review]);
+            let prompt = fixpkg_repair_prompt(&mut facts, &job);
+            assert!(
+                !prompt.contains(&credential),
+                "credential leaked into builder prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_review_resync_and_ship_failures_reach_latest_builder_only() {
+        use thala_domain::candidate::{Candidate, CandidateIdentity, Lineage};
+        let (mut facts, job, launch, mut result) =
+            gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], true);
+        result.terminal_exit = Some(101);
+        let original = facts.candidates[0].clone();
+        let mut acceptance = original.accepted.clone().unwrap();
+        acceptance.by_job = None;
+        acceptance.by_operation = Some("resync-operation".into());
+        let child = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: "resync-tree".into(),
+                base: "resync-base".into(),
+                work_diff: "resync-diff".into(),
+            },
+            original.spec_version,
+            Lineage {
+                parent: Some(original.id.clone()),
+                origin: CandidateOrigin::Resync {
+                    from: original.id.clone(),
+                    new_base: "resync-base".into(),
+                },
+            },
+            Some(acceptance),
+        );
+        facts.candidates.push(child.clone());
+        facts.ship_candidates[0].source = child.id.clone();
+        let mut gate = build_evidence(&facts, &job, &launch, &result).unwrap();
+        let failure = |id: &str| EvidenceVerdict::Fail {
+            findings: vec![Finding {
+                id: id.into(),
+                disposition: thala_domain::evidence::FindingDisposition::Repair,
+            }],
+        };
+        gate.subject = EvidenceSubject::Candidate(child.id.clone());
+        gate.verdict = failure("resync-unit-failure");
+        let mut review = gate.clone();
+        review.id = "resync-review".into();
+        review.producer = EvidenceProducer::Reviewer { round: 1 };
+        review.verdict = failure("resync-review-failure");
+        let mut ship = gate.clone();
+        ship.id = "resync-ship".into();
+        ship.subject = EvidenceSubject::ShipCandidate(facts.ship_candidates[0].id.clone());
+        ship.verdict = failure("resync-ship-gate-failure");
+        facts.evidence.extend([gate, review, ship]);
+        let prompt = fixpkg_repair_prompt(&mut facts, &job);
+        for expected in [
+            "resync-unit-failure",
+            "resync-review-failure",
+            "resync-ship-gate-failure",
+        ] {
+            assert!(prompt.contains(expected), "missing {expected}");
+        }
+        let source_job = facts.jobs.last().unwrap().clone();
+        let builder_stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|s| s.id == source_job.stage)
+            .unwrap();
+        // M5 出關 P7（R73）：較新的 attempt 沒有產出 candidate（CandidateNotRetained）時，修復意見仍綁在
+        // 原 candidate 上，`builder attempt:` 標出產出該 candidate 的 attempt。
+        let mut unchanged = facts.clone();
+        let mut newer = source_job.clone();
+        newer.r#ref.attempt += 1;
+        unchanged.jobs.push(newer);
+        let mut prompt = String::new();
+        crate::launch::r44_test_prompt(&mut prompt, &unchanged, builder_stage);
+        for expected in [
+            "resync-unit-failure",
+            "resync-review-failure",
+            "resync-ship-gate-failure",
+        ] {
+            assert!(
+                prompt.contains(expected),
+                "unchanged attempt hid {expected}"
+            );
+        }
+        assert!(prompt.contains(&format!(
+            "builder attempt: {}@{}\n",
+            source_job.r#ref.job, source_job.r#ref.attempt
+        )));
+        for invalid in [
+            "other-claim",
+            "other-stage",
+            "newer-candidate",
+            "unaccepted",
+            "wrong-parent",
+            "cycle",
+            "imported",
+            "foreign-ship",
+        ] {
+            let mut bad = facts.clone();
+            match invalid {
+                "other-claim" => bad.candidates[0].claim = "foreign-claim".into(),
+                "other-stage" => {
+                    for j in &mut bad.jobs {
+                        j.stage = "foreign-stage".into();
+                    }
+                }
+                // 較新的 attempt 產出了自己的 candidate：舊 candidate 的 findings 不再帶入。
+                "newer-candidate" => {
+                    let mut newer = source_job.clone();
+                    newer.r#ref.attempt += 1;
+                    let mut acceptance = original.accepted.clone().unwrap();
+                    acceptance.by_job = Some(newer.r#ref.clone());
+                    bad.candidates.push(Candidate::new(
+                        bad.claim.id.clone(),
+                        CandidateIdentity::Git {
+                            tree: "newer-tree".into(),
+                            base: "newer-base".into(),
+                            work_diff: "newer-diff".into(),
+                        },
+                        original.spec_version,
+                        Lineage {
+                            parent: None,
+                            origin: CandidateOrigin::JobOutput(newer.r#ref.clone()),
+                        },
+                        Some(acceptance),
+                    ));
+                    bad.jobs.push(newer);
+                }
+                "unaccepted" => bad.candidates[1].accepted = None,
+                "wrong-parent" => {
+                    bad.candidates[1].lineage.parent = Some("unrelated-parent".into())
+                }
+                "cycle" => {
+                    let id = bad.candidates[1].id.clone();
+                    bad.candidates[1].lineage.parent = Some(id.clone());
+                    bad.candidates[1].lineage.origin = CandidateOrigin::Resync {
+                        from: id,
+                        new_base: "resync-base".into(),
+                    };
+                }
+                "imported" => bad.candidates[1].lineage.origin = CandidateOrigin::Imported,
+                "foreign-ship" => {
+                    bad.ship_candidates[0].claim = "foreign-claim".into();
+                }
+                _ => unreachable!(),
+            }
+            let stage = facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .stages
+                .iter()
+                .find(|s| s.id == source_job.stage)
+                .unwrap();
+            let mut prompt = String::new();
+            crate::launch::r44_test_prompt(&mut prompt, &bad, stage);
+            assert!(
+                !prompt.contains("resync-ship-gate-failure"),
+                "crossed {invalid}"
+            );
+            if invalid != "foreign-ship" {
+                assert!(!prompt.contains("resync-unit-failure"), "crossed {invalid}");
+            }
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_c_findings_are_bounded_scrubbed_and_nofollow() {
+        let (facts, job, mut launch, mut result) =
+            gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+        launch
+            .env
+            .insert("GH_TOKEN".into(), "synthetic-exact-secret".into());
+        result.terminal_exit = Some(101);
+        let logs = tempfile::tempdir().unwrap();
+        let pem = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let mut raw = format!("test sk-synthetic123 ghp_SYNTHETIC123 github_pat_SYNTHETIC123 synthetic-exact-secret ... FAILED\nthread 'x' panicked at file.rs:1:2:\n{pem}\n");
+        raw.push_str(
+            &(0..40)
+                .map(|i| format!("test many_{i}_{} ... FAILED\n", "長".repeat(100)))
+                .collect::<String>(),
+        );
+        fs::write(logs.path().join("stdout.log"), raw).unwrap();
+        let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+        let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
+            panic!("failed gate");
+        };
+        let json = serde_json::to_string(findings).unwrap();
+        assert!(!findings.is_empty());
+        assert!(
+            findings.len() <= 20 && json.len() <= 2048,
+            "{} {}",
+            findings.len(),
+            json.len()
+        );
+        for secret in [
+            "sk-synthetic123",
+            "ghp_SYNTHETIC123",
+            "github_pat_SYNTHETIC123",
+            "synthetic-exact-secret",
+            pem,
+        ] {
+            assert!(!json.contains(secret), "secret copied into findings");
+        }
+        assert!(json.contains("[REDACTED]"));
+        #[cfg(unix)]
+        {
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            fs::write(outside.path(), "test outside ... FAILED\n").unwrap();
+            fs::remove_file(logs.path().join("stdout.log")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), logs.path().join("stdout.log")).unwrap();
+            let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+            fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+            assert!(!format!("{:?}", evidence.verdict).contains("outside"));
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_c_preserves_early_failure_before_large_success_output() {
+        let (facts, job, launch, mut result) =
+            gate_scenario("unit-gate", "unit", &[Surface::WorkDiff], false);
+        result.terminal_exit = Some(101);
+        let logs = tempfile::tempdir().unwrap();
+        let output = format!("test early_failure ... FAILED\nthread 'early_failure' panicked at fixture.rs:1:2:\nearly panic message\n{}", "successful output\n".repeat(80_000));
+        fs::write(logs.path().join("stdout.log"), output).unwrap();
+        let mut evidence = build_evidence(&facts, &job, &launch, &result).unwrap();
+        fill_gate_findings(Some(&mut evidence), &launch, logs.path(), &BTreeMap::new());
+        let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
+            panic!("failed gate");
+        };
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.contains("test early_failure ... FAILED")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.contains("early panic message")),
+            "{findings:?}"
+        );
+    }
 }
+
+/// M5 WP8：I-WSD 的 store 判定（§6.6 第 6 點）；doctor 條目由 `isolation_run::store_derived_doctor_entries` 每輪從 store 推導，不再讀改寫共用 `daemon-doctor.json`。
+mod m5_worktree_harvest {
+    use std::collections::BTreeSet;
+    use std::io;
+
+    use thala_domain::ids::{ClaimId, NonEmptyString, Seq};
+    use thala_domain::intervention::{
+        detection_key_for, worktree_digest_verdict, InterventionActionKind, InterventionKind,
+        InterventionRecord, InterventionSourceKind, JobCheckpointKind, WitnessVerdict,
+    };
+    use thala_domain::job::JobRef;
+    use thala_domain::measurement::TAXONOMY_REVISION;
+
+    /// 本 Core 行程發出（或在答覆前接手）的 harvest 前摘要請求 `(job, attempt, request_seq)`。
+    static OWN_REQUESTS: std::sync::Mutex<BTreeSet<(String, u32, u32)>> =
+        std::sync::Mutex::new(BTreeSet::new());
+
+    /// rv5 #2：容器部署的 harvest 前 worktree 判定（Core 不讀 worktree）。
+    ///
+    /// 每次實際 harvest（含重試）都要一筆新的摘要答覆：最新請求已被採用或尚無請求 → 寫新請求並回 `None`（本輪提前返回，
+    /// 等 root daemon 重算）；請求尚待計算 → `None`；答覆 `done` → 與 `AgentExited` 基線比對；答覆 `failed` → 直接判
+    /// `WorktreeChanged`（拒收成果，不再等待）。判定後寫 `consumed`，下一次 harvest 需要新序號。
+    /// `WorktreeChanged` 並寫 `BreakGlass(DirectWorkspace)` 偵測列（`detection_key` 去重）。
+    pub(super) fn stored_verdicts(
+        connection: &rusqlite::Connection,
+        job: &JobRef,
+        claim: &ClaimId,
+        now: u64,
+    ) -> io::Result<Option<Vec<WitnessVerdict>>> {
+        let store =
+            |error: thala_store::connection::StoreError| io::Error::other(error.to_string());
+        let own = |seq: u32| (job.job.to_string(), job.attempt, seq);
+        let open = match thala_store::facts::latest_harvest_digest_request(connection, job)
+            .map_err(store)?
+        {
+            Some(seq)
+                if !thala_store::facts::harvest_digest_consumed(connection, job, seq)
+                    .map_err(store)? =>
+            {
+                Some(seq)
+            }
+            _ => None,
+        };
+        // 只接受本 Core 行程自己發出（或在答覆前接手）的請求：Core 暫停／重啟前留下、已被答覆卻未採用的答覆是舊摘要，
+        // 不得沿用——標記已採用（作廢）並改發新請求。
+        let adopted = open.filter(|seq| {
+            let mut mine = OWN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+            if mine.contains(&own(*seq)) {
+                return true;
+            }
+            let answered = thala_store::facts::harvest_digest_answer(connection, job, *seq)
+                .ok()
+                .flatten()
+                .is_some();
+            if !answered {
+                mine.insert(own(*seq));
+            }
+            !answered
+        });
+        let Some(request) = adopted else {
+            if let Some(stale) = open {
+                eprintln!(
+                    "[thala] discarding stale harvest digest answer {stale} for {}@{}",
+                    job.job, job.attempt
+                );
+                thala_store::write::consume_harvest_digest(connection, job, stale, now)
+                    .map_err(store)?;
+            }
+            let fresh =
+                thala_store::write::request_harvest_digest(connection, job, now).map_err(store)?;
+            OWN_REQUESTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(own(fresh));
+            return Ok(None);
+        };
+        let Some(answer) =
+            thala_store::facts::harvest_digest_answer(connection, job, request).map_err(store)?
+        else {
+            return Ok(None);
+        };
+        let mut rows: Vec<_> = thala_store::facts::load_worktree_digests(connection, Some(job))
+            .map_err(store)?
+            .into_iter()
+            .filter(|row| row.checkpoint == JobCheckpointKind::AgentExited)
+            .collect();
+        let verdicts = match answer {
+            Ok((head_commit, tree_digest)) => {
+                rows.push(thala_domain::intervention::WorktreeDigestRecord {
+                    job: job.clone(),
+                    checkpoint: JobCheckpointKind::BeforeHarvest,
+                    head_commit,
+                    tree_digest,
+                    recorded_unix: now,
+                    recorded_seq: Seq(0),
+                });
+                worktree_digest_verdict(&rows)
+            }
+            Err(detail) => {
+                eprintln!(
+                    "[thala] harvest digest request {request} failed for {}@{}: {detail}",
+                    job.job, job.attempt
+                );
+                vec![WitnessVerdict::WorktreeChanged {
+                    job: job.clone(),
+                    from: JobCheckpointKind::AgentExited,
+                    to: JobCheckpointKind::BeforeHarvest,
+                }]
+            }
+        };
+        for verdict in &verdicts {
+            if matches!(verdict, WitnessVerdict::WorktreeChanged { .. }) {
+                let record = InterventionRecord {
+                    id: String::new(),
+                    claim: Some(claim.clone()),
+                    freeze: None,
+                    taxonomy_revision: TAXONOMY_REVISION.into(),
+                    kind: InterventionKind::BreakGlass,
+                    source: InterventionSourceKind::DetectedByWitness,
+                    actions: BTreeSet::from([InterventionActionKind::DirectWorkspace]),
+                    detail: NonEmptyString::new(
+                        "worktree 摘要不一致：AgentExited 與 BeforeHarvest 不同或缺列（M5 §6.6 第 6 點）",
+                    )
+                    .map_err(|error| io::Error::other(error.to_string()))?,
+                    decision: None,
+                    op_id: None,
+                    signoff: None,
+                    detection_key: detection_key_for(verdict, 0, None), // WorktreeChanged 的鍵不含 witness epoch
+                    occurred_unix: now,
+                    recorded_unix: now,
+                    recorded_seq: Seq(0),
+                };
+                thala_store::write::record_intervention(connection, &record, None)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+            }
+        }
+        thala_store::write::consume_harvest_digest(connection, job, request, now).map_err(store)?;
+        Ok(Some(verdicts))
+    }
+}
+
+/// M5 WP8-3c：harvest 端 `AgentExited` 探針與隔離判定（規格 §9.1 第 2 點、§13.4「agent 結束後檢查點」）。
+///
+/// Core 在 harvest 交易開始前只讀 store 的 `BeforeAgent`／`AgentExited` 兩列（由 root daemon 寫入；
+/// Core 非 root，讀不到 0700 job HOME，故不執行探針），呼叫
+/// [`crate::isolation_run::job_isolation_verdict`] 比對：缺列 → `Missing`、不一致 → `Diverged`、兩側都
+/// 洩漏 → `Leak`、一致 → `Clean`。非 Clean 標記失敗、清除成果、衍生 IsolationLeak doctor，使 claim 進 blocked（§9.1 第 6 點、F-ISO5）。
+///
+/// 探針接沿用 `isolation_run`（unix-only 的 fork＋setuid＋pipe 模型），故整個子模組為 `#[cfg(unix)]`。
+#[cfg(unix)]
+pub(crate) mod m5_probe_harvest {
+    #[cfg(any(test, feature = "test-support"))]
+    use std::io;
+    #[cfg(any(test, feature = "test-support"))]
+    use std::path::Path;
+    #[cfg(test)]
+    use std::path::PathBuf;
+
+    #[cfg(any(test, feature = "test-support"))]
+    use thala_domain::intervention::JobCheckpointKind;
+    use thala_domain::job::JobRef;
+    #[cfg(any(test, feature = "test-support"))]
+    use thala_domain::trial::IsolationProbeRecord;
+    use thala_domain::trial::IsolationVerdict;
+
+    #[cfg(any(test, feature = "test-support"))]
+    use crate::config::DaemonConfig;
+    #[cfg(any(test, feature = "test-support"))]
+    use crate::isolation_run::{self, record_probe, ProbeError, ProbeSpec};
+
+    /// §13.4 agent 結束後檢查點（WP8）：harvest 交易開始前調用。
+    ///
+    /// 只讀 store 的 `BeforeAgent`／`AgentExited` 兩列（由 root daemon 寫入；Core 非 root，不執行探針、
+    /// 不遍歷 job HOME，缺列→`Missing`），呼叫 [`crate::isolation_run::job_isolation_verdict`] 判定；非 Clean 只記
+    /// stderr。rv5 #5：Core 不讀改寫共用 `daemon-doctor.json`；`IsolationLeak` 由 daemon 每輪以
+    /// `isolation_run::store_derived_doctor_entries` 從同一批 store 事實重建（§9.1 第 6 點、F-ISO5）。
+    pub(crate) fn run_agent_exited_isolation(
+        connection: &rusqlite::Connection,
+        job: &JobRef,
+    ) -> IsolationVerdict {
+        let verdict = crate::isolation_run::job_isolation_verdict(connection, job);
+        if !matches!(verdict, IsolationVerdict::Clean) {
+            eprintln!(
+                "[thala] agent-exited isolation verdict for {}@{}: {verdict:?}",
+                job.job, job.attempt
+            );
+        }
+        verdict
+    }
+
+    /// 組建 `AgentExited` 探針的 [`ProbeSpec`]（共用可信 manifest，並以 BeforeAgent 列歸因新成果）。
+    /// 無有效租約 UID（非容器模式）是輸入錯誤：返回 `Input`，harvest 不對它跑探針、不留下 Missing 噪音。
+    #[cfg(any(test, feature = "test-support"))]
+    fn agent_exited_spec(
+        connection: &rusqlite::Connection,
+        config: &DaemonConfig,
+        job: &JobRef,
+    ) -> Result<ProbeSpec, ProbeError> {
+        isolation_run::checkpoint_spec(connection, config, job, JobCheckpointKind::AgentExited)
+    }
+
+    /// 測試用接線（WP8-3c F-ISO10 端到端 fixture）：與 [`record_agent_exited_probe`] 同路徑，但可注入
+    /// 假探針的二進位且 `drop_privileges=false`（非 root 測試環境無法 setuid）；錯誤以 `io::Error` 回傳。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn run_agent_exited_probe_for_test(
+        connection: &rusqlite::Connection,
+        config: &DaemonConfig,
+        job: &JobRef,
+        binary: &Path,
+    ) -> io::Result<IsolationProbeRecord> {
+        let mut spec = agent_exited_spec(connection, config, job)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        spec.binary = binary.to_path_buf();
+        spec.drop_privileges = false;
+        record_probe(connection, job, JobCheckpointKind::AgentExited, &spec)
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::sync::Mutex;
+
+        use thala_domain::ids::JobId;
+
+        use crate::isolation_run::job_isolation_verdict;
+
+        /// 寫出可執行的假探針；與其他測試的 fork 競爭以 `SCRIPT_LOCK` 序列化，避免 ETXTBSY。
+        static SCRIPT_LOCK: Mutex<()> = Mutex::new(());
+
+        fn job_of(id: &str) -> JobRef {
+            JobRef {
+                job: JobId::from(id),
+                attempt: 1,
+            }
+        }
+
+        fn fake_probe(dir: &Path, body: &str) -> PathBuf {
+            let path = dir.join("fake-probe");
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake probe");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            path
+        }
+
+        /// 建一個含單一 job 列與對應租約的 in-memory store（`isolation_probes` 外鍵需要 jobs 列）。
+        fn seeded_connection() -> rusqlite::Connection {
+            let connection = thala_store::connection::open_in_memory().expect("store");
+            connection
+                .execute_batch(
+                    "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+                   VALUES ('spec-1', 1, '{}', 'd-spec', 1);
+             INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+               VALUES ('wf-1', 'classify_children', 1, '{}');
+             INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                target_branch, spec_id, spec_version, workflow_identity,
+                                authorization_version, created_seq)
+                   VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                           'wf-1', 1, 2);
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'launched', 1, 0,
+                           3);
+             INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-2', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-2', 0, 'launched', 1, 0,
+                           4);
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq,
+                                    processes_cleared_seq, released_seq)
+                   VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4, 8, NULL);
+             INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq,
+                                    processes_cleared_seq, released_seq)
+                   VALUES ('job-2:1', 'builder', 39998, 39998, 'job-2', 1, 4, 8, NULL);",
+                )
+                .expect("seed");
+            connection
+        }
+
+        fn probe_row(
+            connection: &rusqlite::Connection,
+            job: &JobRef,
+            checkpoint: JobCheckpointKind,
+            denied: u32,
+        ) {
+            thala_store::write::record_isolation_probe(
+                connection,
+                &IsolationProbeRecord {
+                    job: job.clone(),
+                    checkpoint,
+                    uid: 39999,
+                    attempts: 2,
+                    denied,
+                    leaked: Vec::new(),
+                    residue_found: 0,
+                },
+            )
+            .expect("probe row");
+        }
+
+        fn peer_config(root: &Path) -> DaemonConfig {
+            let mut paths = crate::config::runtime_paths_from(root, root);
+            paths.state_dir = root.join("state").display().to_string();
+            paths.job_home_root = root.join("homes").display().to_string();
+            paths.worktree_root = root.join("worktrees").display().to_string();
+            serde_json::from_value::<DaemonConfig>(serde_json::json!({
+                "paths": paths,
+                "repo_dir": root.join("repo"),
+                "harness_tables": [],
+                "persona_uids": {},
+                "core_uid": null,
+                "same_uid_execution_enabled": false,
+                "discovery_concurrency": 1,
+                "launch_quota_max_age_secs": 60,
+                "job_timeout_secs": {},
+                "gate_timeout_secs": 60,
+                "straggler_grace_secs": 0,
+                "kill_grace_secs": 1,
+                "retention_secs": 60,
+                "tick_interval_ms": 10,
+                "worktree_capacity": 2,
+                "job_git_identity": ["thala", "thala@example.invalid"],
+                "powershell_bin": "pwsh",
+                "inherited_env": {},
+                "toolchain_executables": {},
+                "deployment": "container"
+            }))
+            .expect("config")
+        }
+
+        fn digest_row(
+            connection: &rusqlite::Connection,
+            job: &JobRef,
+            checkpoint: JobCheckpointKind,
+            tree: &str,
+        ) {
+            thala_store::write::record_worktree_digest(
+                connection,
+                &thala_domain::intervention::WorktreeDigestRecord {
+                    job: job.clone(),
+                    checkpoint,
+                    head_commit: "a".repeat(40),
+                    tree_digest: tree.into(),
+                    recorded_unix: 10,
+                    recorded_seq: thala_domain::ids::Seq(0),
+                },
+            )
+            .expect("digest row");
+        }
+
+        fn changed(verdicts: &[thala_domain::intervention::WitnessVerdict]) -> bool {
+            verdicts.iter().any(|v| {
+                matches!(
+                    v,
+                    thala_domain::intervention::WitnessVerdict::WorktreeChanged { .. }
+                )
+            })
+        }
+
+        fn answer_ok(connection: &rusqlite::Connection, job: &JobRef, seq: u32, tree: &str) {
+            assert!(thala_store::write::answer_harvest_digest(
+                connection,
+                job,
+                seq,
+                Ok((&"a".repeat(40), tree)),
+                30
+            )
+            .expect("answer"));
+        }
+
+        /// rv5 #2：容器部署下 Core 只讀 store，且每次實際 harvest 都要新的答覆：
+        /// 無請求 → 寫請求並回 None（冪等）；答覆一致 → 空判定並標記已採用；重試 → 新序號、重算；答覆不同 → WorktreeChanged。
+        #[test]
+        fn m5_ws2b2_core_harvest_requests_fresh_digest_per_attempt() {
+            let connection = seeded_connection();
+            let claim = thala_domain::ids::ClaimId::from("claim-1");
+            let job = job_of("job-1");
+            let now = 20;
+            let gate = || {
+                super::super::m5_worktree_harvest::stored_verdicts(&connection, &job, &claim, now)
+                    .expect("gate")
+            };
+            digest_row(
+                &connection,
+                &job,
+                JobCheckpointKind::AgentExited,
+                &"1".repeat(64),
+            );
+
+            assert!(gate().is_none(), "尚無請求：寫請求並等待");
+            assert!(gate().is_none(), "請求尚待計算：繼續等待");
+            let requests = |c: &rusqlite::Connection| {
+                thala_store::facts::latest_harvest_digest_request(c, &job).unwrap()
+            };
+            assert_eq!(requests(&connection), Some(1), "等待期間不重複寫請求");
+
+            answer_ok(&connection, &job, 1, &"1".repeat(64));
+            let verdicts = gate().expect("答覆已到");
+            assert!(verdicts.is_empty(), "{verdicts:?}");
+            assert!(thala_store::facts::harvest_digest_consumed(&connection, &job, 1).unwrap());
+
+            // harvest 交易失敗後重試：舊答覆不得重用，須新序號。
+            assert!(gate().is_none(), "重試須等新的摘要");
+            assert_eq!(requests(&connection), Some(2));
+            answer_ok(&connection, &job, 2, &"2".repeat(64));
+            let verdicts = gate().expect("重試答覆已到");
+            assert!(changed(&verdicts), "摘要完成後改檔：{verdicts:?}");
+            let detections: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM interventions WHERE claim_id = 'claim-1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(detections, 1, "WorktreeChanged 須寫一列偵測列");
+        }
+
+        /// rv5 #2：Core 暫停／重啟前留下、已答覆卻未採用的答覆是舊摘要——不得沿用，須作廢並改發新請求。
+        #[test]
+        fn m5_ws2b2_stale_unconsumed_answer_from_previous_core_is_discarded() {
+            let connection = seeded_connection();
+            let claim = thala_domain::ids::ClaimId::from("claim-1");
+            let job = job_of("job-2");
+            digest_row(
+                &connection,
+                &job,
+                JobCheckpointKind::AgentExited,
+                &"1".repeat(64),
+            );
+            // 不經本行程的 gate 發出（模擬前一個 Core 行程的請求），答覆與基線相同。
+            // 行程內的 OWN_REQUESTS 以 (job, attempt, seq) 為鍵、跨測試共用：先燒掉前幾個序號，避開其他測試用過的 1～2。
+            for _ in 0..5 {
+                let seq = thala_store::write::request_harvest_digest(&connection, &job, 4).unwrap();
+                answer_ok(&connection, &job, seq, &"1".repeat(64));
+                thala_store::write::consume_harvest_digest(&connection, &job, seq, 4).unwrap();
+            }
+            let stale = thala_store::write::request_harvest_digest(&connection, &job, 5).unwrap();
+            answer_ok(&connection, &job, stale, &"1".repeat(64));
+
+            let gate = || {
+                super::super::m5_worktree_harvest::stored_verdicts(&connection, &job, &claim, 20)
+                    .expect("gate")
+            };
+            assert!(gate().is_none(), "舊答覆不得放行");
+            assert!(thala_store::facts::harvest_digest_consumed(&connection, &job, stale).unwrap());
+            assert_eq!(
+                thala_store::facts::latest_harvest_digest_request(&connection, &job).unwrap(),
+                Some(stale + 1)
+            );
+            answer_ok(&connection, &job, stale + 1, &"3".repeat(64));
+            assert!(
+                changed(&gate().expect("新答覆")),
+                "新答覆反映摘要完成後的改動"
+            );
+        }
+
+        /// rv5 #2：摘要計算失敗為持久化的明確狀態——直接判 WorktreeChanged（拒收成果），不再等待；缺 AgentExited 同判。
+        #[test]
+        fn m5_ws2b2_failed_digest_answer_is_worktree_changed_not_a_wait() {
+            let connection = seeded_connection();
+            let claim = thala_domain::ids::ClaimId::from("claim-1");
+            let (failed, no_baseline) = (job_of("job-1"), job_of("job-2"));
+            let gate = |job: &JobRef| {
+                super::super::m5_worktree_harvest::stored_verdicts(&connection, job, &claim, 20)
+                    .expect("gate")
+            };
+            digest_row(
+                &connection,
+                &failed,
+                JobCheckpointKind::AgentExited,
+                &"1".repeat(64),
+            );
+            assert!(gate(&failed).is_none());
+            assert!(thala_store::write::answer_harvest_digest(
+                &connection,
+                &failed,
+                1,
+                Err("I/O 錯誤：EACCES"),
+                30
+            )
+            .unwrap());
+            let verdicts = gate(&failed).expect("失敗答覆須立即判定");
+            assert!(changed(&verdicts), "{verdicts:?}");
+
+            assert!(gate(&no_baseline).is_none());
+            answer_ok(&connection, &no_baseline, 1, &"1".repeat(64));
+            let verdicts = gate(&no_baseline).expect("缺 AgentExited 基線");
+            assert!(changed(&verdicts), "{verdicts:?}");
+        }
+
+        /// Core 只讀 store：沒有 root daemon 寫的 AgentExited 列時判 Missing，且不自行執行探針補列。
+        /// rv5 #5：Core 不建立或改寫共用 `daemon-doctor.json`；同一個 Missing 由 store 推導的 doctor 呈現
+        /// （租約已寫 processes_cleared）。
+        #[test]
+        fn m5_iso10_core_harvest_reads_rows_only_missing_without_agent_exited() {
+            use thala_domain::projection::DoctorKind;
+            let root = tempfile::tempdir().expect("tempdir");
+            let config = peer_config(root.path());
+            let connection = seeded_connection();
+            probe_row(
+                &connection,
+                &job_of("job-1"),
+                JobCheckpointKind::BeforeAgent,
+                2,
+            );
+            let verdict = super::run_agent_exited_isolation(&connection, &job_of("job-1"));
+            assert!(
+                matches!(verdict, IsolationVerdict::Missing { .. }),
+                "{verdict:?}"
+            );
+            let rows: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM isolation_probes WHERE checkpoint = 'agent_exited'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(rows, 0);
+            assert!(
+                !Path::new(&config.paths.state_dir)
+                    .join("daemon-doctor.json")
+                    .exists(),
+                "Core 不得讀改寫共用 daemon-doctor.json"
+            );
+            let doctor = crate::isolation_run::store_derived_doctor_entries(&connection);
+            assert!(
+                doctor
+                    .iter()
+                    .any(|entry| entry.kind == DoctorKind::IsolationLeak
+                        && entry.job.as_ref() == Some(&job_of("job-1"))
+                        && entry.detail.contains("缺少隔離探針檢查點紀錄")),
+                "{doctor:?}"
+            );
+        }
+
+        /// F-ISO10（daemon 層，WP8-3c 的 harvest 前置接線）：agent 結束後經 harvest 接線 `run_agent_exited_probe_for_test`
+        /// 跑 AgentExited 探針（注入假探針、drop_privileges=false），與 BeforeAgent 列 `denied` 不同 → `Diverged`、
+        /// 一致 → `Clean`。
+        #[test]
+        fn m5_iso10_harvest_agent_exited_probe_runs_and_verdicts() {
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().expect("tempdir");
+            let config = peer_config(root.path());
+            let connection = seeded_connection();
+            for id in ["job-1", "job-2"] {
+                crate::isolation_run::tests::write_probe_launch(&config, &job_of(id));
+                // launch 前也保存探針目標；結束後不得用當下 peer 重建基線。
+                crate::isolation_run::before_agent_spec(&connection, &config, &job_of(id))
+                    .expect("before-agent targets");
+            }
+
+            // BeforeAgent 列由 launch 接線負責；本處以 store 直接寫入，模擬 agent 啟動前的基線。
+            // `isolation_probes` 是 append-only，故用兩筆獨立 job 分別驗證 Clean／Diverged。
+            probe_row(
+                &connection,
+                &job_of("job-1"),
+                JobCheckpointKind::BeforeAgent,
+                2,
+            );
+            probe_row(
+                &connection,
+                &job_of("job-2"),
+                JobCheckpointKind::BeforeAgent,
+                2,
+            );
+
+            // job-1：AgentExited（denied=2）與 BeforeAgent 一致 → Clean。
+            {
+                let body = r#"{"attempts":2,"denied":2,"leaked":[],"residue_found":0}"#;
+                let binary = fake_probe(root.path(), &format!("cat >/dev/null; echo '{body}'"));
+                let after = super::run_agent_exited_probe_for_test(
+                    &connection,
+                    &config,
+                    &job_of("job-1"),
+                    &binary,
+                )
+                .expect("agent-exited row");
+                assert_eq!(after.checkpoint, JobCheckpointKind::AgentExited);
+                assert_eq!(
+                    job_isolation_verdict(&connection, &job_of("job-1")),
+                    IsolationVerdict::Clean
+                );
+            }
+
+            // job-2：AgentExited（denied=1）與 BeforeAgent 不同 → Diverged（agent 期間 peer／自身權限被改）。
+            {
+                let body = r#"{"attempts":2,"denied":1,"leaked":[],"residue_found":0}"#;
+                let binary = fake_probe(root.path(), &format!("cat >/dev/null; echo '{body}'"));
+                let _after = super::run_agent_exited_probe_for_test(
+                    &connection,
+                    &config,
+                    &job_of("job-2"),
+                    &binary,
+                )
+                .expect("agent-exited row");
+                assert_eq!(
+                    job_isolation_verdict(&connection, &job_of("job-2")),
+                    IsolationVerdict::Diverged {
+                        job: job_of("job-2")
+                    }
+                );
+            }
+        }
+    }
+}
+
+mod throttle;
+
+pub(crate) use throttle::{
+    classified_provider, derive_throttle_state, provider_successes, provider_throttle_deadlines,
+    suspend_after_throttle,
+};
+
+#[cfg(all(test, unix))]
+pub(crate) use throttle::tests::{harvest_fixture, run_and_harvest_job, throttle_freeze};
+
+#[cfg(test)]
+#[path = "../tests/m5_r103_fix_lineage/harvest_lineage_tests.rs"]
+mod r103_lineage_tests;

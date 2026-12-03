@@ -1778,6 +1778,7 @@ fn add_repaired_candidate(facts: &mut ClaimFacts, tree: &str, base: &str) {
             memory_bundle: None,
 
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         },
         reservation: ReservationId::from("reservation-repair-b"),
         generation: 1,
@@ -1815,6 +1816,7 @@ fn add_repaired_candidate(facts: &mut ClaimFacts, tree: &str, base: &str) {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         },
         reservation: ReservationId::from("reservation-repair-review-b"),
         generation: 1,

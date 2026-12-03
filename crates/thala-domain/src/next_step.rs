@@ -47,6 +47,9 @@ use crate::workflow::{ComparisonSchedule, KindParams, WorkflowKind};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "plan_review.rs"]
+pub mod plan_review;
+
 const LINEAGE_REUSE: bool = true;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +74,7 @@ pub enum WaitingCondition {
     ExternalSnapshot(SnapshotKind),
     AgentCapacity,
     WorkspaceCapacity,
+    ParentIntegration(ClaimId), // M5 additive（§4.3a，m5-owner-64）：引數＝父 claim；子 claim 就緒後等待父整合
 }
 
 #[cfg(test)]
@@ -102,6 +106,18 @@ mod m4_d23_tests {
         let mut facts: ClaimFacts =
             serde_json::from_value(serde_json::to_value(external).expect("serialize test facts"))
                 .expect("decode test facts into current domain types");
+        facts.resources.provider_of_model = models
+            .iter()
+            .filter(|model| model.harness == "pi")
+            .map(|model| {
+                (
+                    model.clone(),
+                    crate::measurement::ProviderClassKind::Classified(
+                        crate::trial::ProviderKind::Anthropic,
+                    ),
+                )
+            })
+            .collect();
         facts.authorization.allowed_agent_models = models;
         facts.authorization.api_fallback = fallback;
         facts.resources.api_budget_remaining = Units(budget);
@@ -193,6 +209,7 @@ mod m4_d23_tests {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from("reservation"),
             generation: 1,
@@ -405,6 +422,7 @@ mod m4_d23_tests {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from("reservation"),
             generation: 1,
@@ -536,6 +554,12 @@ mod m4_d23_tests {
         facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
         facts.authorization.independence = IndependenceRequirement::DifferentAgentModel;
         facts.resources.api_budget_remaining = Units(500);
+        facts.resources.provider_of_model.insert(
+            pi.clone(),
+            crate::measurement::ProviderClassKind::Classified(
+                crate::trial::ProviderKind::Anthropic,
+            ),
+        );
         facts.budgets.push(
             Budget::new(
                 BudgetId::from("pi-independent-claim-budget"),
@@ -814,6 +838,7 @@ mod m3_wp1_selection_tests {
             ship_candidate_input: None,
             memory_bundle: None,
             expected_build: None,
+            child_inputs: BTreeMap::new(),
         };
         crate::job::Job {
             r#ref: JobRef {
@@ -1701,6 +1726,7 @@ pub enum NextAction {
     Blocked { reason: BlockedReason },
     AskMainAgent(Question),
     GitOperation(GitOperationIntent),
+    CreateChildClaim(crate::child_claim::ChildClaimIntent), // M5 additive（§4.3a）；產生由 WP16 接線
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1750,15 +1776,49 @@ pub enum BlockedReason {
     DefinitionUnresolved(Vec<DefinitionProblem>),
     JobRecoveryBlocked(FailureClass),
     InputManifestUnavailable,
-    AdversarialReviewExhausted { rounds: u32 },
+    AdversarialReviewExhausted {
+        rounds: u32,
+    },
     RetryExhausted(StageId),
     AuthorizationInsufficient(crate::git_operation::GitOperationKind),
     NoEligibleAgentModel,
     BudgetExhausted(BudgetScope),
     MergeResultMismatch(MergeReconciliation),
-    RequiredSkillInvalid { name: String },
-    RequiredSkillMissing { name: String },
-    NoLegalPath { diagnostics: Vec<Diagnostic> },
+    RequiredSkillInvalid {
+        name: String,
+    },
+    RequiredSkillMissing {
+        name: String,
+    },
+    NoLegalPath {
+        diagnostics: Vec<Diagnostic>,
+    },
+    // M5 additive（§4.3a；§1.3 的唯一例外）：子 claim 無法建立或失敗。
+    ChildClaim {
+        name: ChildName,
+        reason: crate::child_claim::ChildClaimRefusalReason,
+    },
+    // ISO-3 additive（比照 ChildClaim）：claim 有未裁決的隔離事故；kind 為 isolation_incidents.kind 字串。
+    IsolationIncident {
+        job: JobRef,
+        kind: String,
+    },
+}
+
+pub(crate) const CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON: &str =
+    "與 target 衝突、builder 未產生變更";
+
+/// 「衝突後 builder 未產生變更」的受阻原因：比照 `RetryExhausted`，嘗試次數只在授權版本變更時歸零，
+/// 回答 Approve 不會改變推導結果，所以不提供 `ResolveBlocked` 回答。
+pub(crate) fn is_conflict_builder_unchanged_block(reason: &BlockedReason) -> bool {
+    matches!(
+        reason,
+        BlockedReason::NoLegalPath { diagnostics }
+            if diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                Diagnostic::ResourcePolicy(text) if text == CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON
+            ))
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1978,6 +2038,8 @@ pub enum Producer {
     Git(GitOperationIntent),
     EnqueueMergeQueue,
     Close(DoneRecord),
+    CreateChild(ChildName), // M5 additive（§4.3a）；轉換時呼叫 child_spawn_evaluation（WP16）
+    WaitParentIntegration(ClaimId), // M5 additive（§4.3a，m5-owner-64）：子 claim 端等待分支產生（§11.2 第 8 點）
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2000,6 +2062,8 @@ pub enum AuthorizedProducer {
     Git(GitOperationIntent),
     EnqueueMergeQueue,
     Close(DoneRecord),
+    CreateChildClaim(crate::child_claim::ChildClaimIntent),
+    WaitParentIntegration(ClaimId), // M5 additive（§4.3a，m5-owner-64）：apply_authorization 原樣轉換
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2011,6 +2075,7 @@ pub enum ScheduledProducer {
     Git(GitOperationIntent),
     EnqueueMergeQueue,
     Close(DoneRecord),
+    CreateChildClaim(crate::child_claim::ChildClaimIntent),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2087,6 +2152,9 @@ pub fn derive_next_step(
         diagnostics.push(Diagnostic::DefinitionLowConfidence(
             definitions.low_confidence.clone(),
         ));
+    }
+    if !facts.unresolved_isolation_incidents.is_empty() {
+        return isolation_incident_blocked(facts, reconciled, definitions, criteria, diagnostics);
     }
     let mut effective_facts = current_facts.clone();
     if facts.authorization_latest_version > facts.claim.authorization_version {
@@ -2191,6 +2259,47 @@ pub fn derive_next_step(
     derivation
 }
 
+// ISO-3：未裁決的隔離事故是 stop-the-line。開放 claim 整張受阻，不跑 producer、授權、排程與 close
+// 推導（不派任何 stage 的 ReadyJob、不發 judgment）；trace 只留 reconcile 與 criteria。只有 owner 裁決
+// 能解除，ResolveBlocked 的回答清不掉事故，所以截止後也不轉成提問。同 job＋kind 只留一個，依偵測序。
+fn isolation_incident_blocked(
+    facts: &ClaimFacts,
+    reconciled: Reconciled,
+    definitions: DefinitionStatus,
+    criteria: Vec<AcceptanceCriterionEvaluation>,
+    diagnostics: Vec<Diagnostic>,
+) -> Derivation {
+    let mut actions = Vec::new();
+    for incident in &facts.unresolved_isolation_incidents {
+        let action = NextAction::Blocked {
+            reason: BlockedReason::IsolationIncident {
+                job: JobRef {
+                    job: incident.job.clone(),
+                    attempt: incident.attempt,
+                },
+                kind: incident.kind.clone(),
+            },
+        };
+        if !actions.contains(&action) {
+            actions.push(action);
+        }
+    }
+    let trace = DerivationTrace {
+        reconciled,
+        definitions,
+        criteria,
+        producers: Vec::new(),
+        authorized: Vec::new(),
+        removed: Vec::new(),
+        scheduled: Vec::new(),
+        judgments: Vec::new(),
+        queue_event: None,
+        derived_approval: None,
+    };
+    let first = actions.remove(0);
+    Derivation::Continue(NextStep::new(first, actions, diagnostics, trace))
+}
+
 // Project the authorization and scheduling decisions already made in this derivation.
 // Selection always comes from the scheduled result, including semantic reuse and waits.
 fn selection_traces_for(
@@ -2264,6 +2373,17 @@ fn selection_traces_for(
             }
         }
         trace.selected = selected;
+        let stage_definition = plan_review::stage_definition(facts, stage)
+            .unwrap_or_else(|| bootstrap_stage(stage.clone()));
+        let source = current_source_from_facts(facts);
+        trace.tier = m5_tier_selection_trace(
+            facts,
+            source.as_ref(),
+            &stage_definition,
+            &trace.excluded,
+            &trace.candidates,
+            trace.selected.as_ref(),
+        );
         trace.entered_api = trace
             .selected
             .as_ref()
@@ -2431,7 +2551,12 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     let mut retry_counted_jobs = BTreeSet::new();
     for result in &applied_results {
         if let JobOutcome::Failed(class) = result.outcome {
-            if matches!(class.recovery(), Recovery::Retry | Recovery::Semantic) {
+            if matches!(class.recovery(), Recovery::Retry | Recovery::Semantic)
+                || (class == FailureClass::Sandbox
+                    && facts
+                        .isolation_retried_attempts
+                        .contains(&result.binding.job))
+            {
                 if let Some(job) = facts
                     .jobs
                     .iter()
@@ -2480,6 +2605,9 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         .iter()
         .filter(|job| matches!(job.state, JobState::Launched(_)) && job.current)
         .filter(|job| {
+            if plan_review::plan_for_job(facts, job).is_some() {
+                return true;
+            }
             let Some(stage) = facts
                 .plan
                 .as_ref()
@@ -3023,13 +3151,7 @@ fn evaluate_criteria_with_diagnostics(
             usable.push(evidence);
         }
         let use_evidence_seq = evidence_order_sequence_complete(facts, &usable);
-        let latest =
-            latest_evidence_by_identity(facts, &usable, |evidence| match evidence.producer {
-                EvidenceProducer::Gate { identity } => format!("gate:{identity:?}"),
-                EvidenceProducer::Reviewer { .. } => {
-                    reviewer_evidence_identity(facts, evidence, Some(criterion))
-                }
-            });
+        let latest = latest_criterion_evidence(facts, Some(criterion), &usable);
         let required_reviews = match (&facts.workflow.kind, &facts.workflow.params) {
             (
                 WorkflowKind::CrossValidation,
@@ -3090,6 +3212,22 @@ fn evaluate_criteria_with_diagnostics(
         });
     }
     (evaluations, diagnostics)
+}
+
+/// 一個 criterion 的 evidence 依 gate identity 或 reviewer identity 分組，每組只取最新一份：同一個
+/// gate／reviewer 較新的 evidence 蓋過舊的（較新的 Pass 蓋過舊的 Fail，反之亦然）。criterion 判定
+/// （`evaluate_criteria_with_diagnostics`）與 builder 修復 prompt（M5 出關 P7）共用這一套規則；
+/// 呼叫端負責先篩出適用的 evidence。`criterion` 為 `None` 時（對不到目前 spec 驗收標準的
+/// evidence），reviewer identity 依 workflow 的 independence 決定。
+pub fn latest_criterion_evidence<'a>(
+    facts: &ClaimFacts,
+    criterion: Option<&crate::spec::AcceptanceCriterion>,
+    evidence: &[&'a Evidence],
+) -> Vec<&'a Evidence> {
+    latest_evidence_by_identity(facts, evidence, |evidence| match evidence.producer {
+        EvidenceProducer::Gate { identity } => format!("gate:{identity:?}"),
+        EvidenceProducer::Reviewer { .. } => reviewer_evidence_identity(facts, evidence, criterion),
+    })
 }
 
 fn reviewer_evidence_identity(
@@ -3231,8 +3369,11 @@ fn find_producers_with_trace(
     git: &dyn GitHistoryPort,
     judgment: &dyn JudgmentPort,
 ) -> ProducerTrace {
-    let mut trace =
-        find_producers_inner(facts, reconciled, definitions, evaluations, git, judgment);
+    let mut trace = if let Some(producers) = plan_review::producers(facts, reconciled) {
+        (producers, None, None, Vec::new(), Vec::new())
+    } else {
+        find_producers_inner(facts, reconciled, definitions, evaluations, git, judgment)
+    };
     let mut pending_kinds = facts
         .git_operations
         .iter()
@@ -3272,6 +3413,8 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                 .producers
                 .iter()
                 .filter(|role| role.output == crate::workflow::ProducerOutput::Candidate)
+                .flat_map(|role| crate::plan::producer_stage_ids(&facts.workflow, &role.name))
+                .filter_map(|id| plan.stages.iter().find(|stage| stage.id == id))
                 .collect::<Vec<_>>();
             let complete_roles = generator_roles
                 .iter()
@@ -3283,7 +3426,7 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                         facts
                             .jobs
                             .iter()
-                            .any(|job| &job.r#ref == origin && job.stage.0 == role.name)
+                            .any(|job| &job.r#ref == origin && job.stage == role.id)
                     })
                 })
                 .count();
@@ -3297,13 +3440,13 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                         facts
                             .jobs
                             .iter()
-                            .any(|job| &job.r#ref == origin && job.stage.0 == role.name)
+                            .any(|job| &job.r#ref == origin && job.stage == role.id)
                     })
                 }) {
-                    let stage = plan.stages.iter().find(|stage| stage.id.0 == role.name);
+                    let stage = plan.stages.iter().find(|stage| stage.id == role.id);
                     return Some((
                         vec![Producer::Stage {
-                            stage: StageId::from(role.name.as_str()),
+                            stage: role.id.clone(),
                             input: stage
                                 .and_then(|stage| stage.inputs.first())
                                 .cloned()
@@ -3703,11 +3846,22 @@ fn resync_required(
         .candidates
         .iter()
         .find(|candidate| &candidate.id == current_source)?;
-    let CandidateIdentity::Git { base, .. } = &candidate.identity else {
+    let CandidateIdentity::Git { tree, base, .. } = &candidate.identity else {
         return None;
     };
     if base == &tip.commit {
         return None;
+    }
+    if let CandidateOrigin::ConflictResolution { ship_candidate, .. } = &candidate.lineage.origin {
+        if facts.ship_candidates.iter().any(|ship| {
+            &ship.id == ship_candidate
+                && ship.claim == facts.claim.id
+                && &ship.expected_target == tip
+                && ship.conflict.is_some()
+                && preview.result_tree == *tree
+        }) {
+            return None;
+        }
     }
     // §6.5 (d)／§13.8 wp5-dev-08：授權不含 Resync 是「不產生 Resync」的前置條件，不是 Blocked——
     // 走 M1 既有路徑（ship candidate 在新 tip 重建、integration 重跑、review 依 surface 沿用）。
@@ -4061,6 +4215,51 @@ fn find_producers_inner(
         }
     }
 
+    // r7c (m5-owner-64): a spawned child whose parent did not declare its output has no legal
+    // close path. For a declared output, hold a ready child before Resync so a parent merge that
+    // advances the target cannot detach the child's accepted output from the parent's lineage.
+    if let Some(spawn) = facts.spawn_record.as_ref() {
+        match facts.parent_declares_child_output {
+            Some(false) => {
+                producers.push(Producer::Ask(Question::ResolveBlocked(
+                    BlockedReason::NoLegalPath {
+                        diagnostics: vec![Diagnostic::ResourcePolicy(
+                            "父 plan 未宣告本子 claim 的 ChildOutput".into(),
+                        )],
+                    },
+                )));
+                return (
+                    producers,
+                    queue_event,
+                    derived_approval,
+                    judgments,
+                    diagnostics,
+                );
+            }
+            Some(true) => {
+                let was_queued = facts.merge_queue.position.is_some();
+                let mut output_facts = facts.clone();
+                output_facts.merge_queue.position = None;
+                output_facts.merge_queue.is_head = false;
+                output_facts.merge_queue.ahead.clear();
+                if crate::child_claim::child_output_ready(&output_facts).is_some() {
+                    if was_queued {
+                        queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
+                    }
+                    producers.push(Producer::WaitParentIntegration(spawn.parent.clone()));
+                    return (
+                        producers,
+                        queue_event,
+                        derived_approval,
+                        judgments,
+                        diagnostics,
+                    );
+                }
+            }
+            None => {}
+        }
+    }
+
     if let Some(source_id) = reconciled.current_source.as_ref() {
         let source = facts
             .candidates
@@ -4191,15 +4390,14 @@ fn find_producers_inner(
             match &evaluation.verdict {
                 CriterionVerdict::Failed { evidence, .. } => {
                     integration_failed = true;
-                    if let Some(stage) = builder_stage(plan) {
-                        producers.push(Producer::Stage {
-                            stage: stage.id.clone(),
-                            input: StageInput::ShipCandidate,
-                            reason: ProduceReason::IntegrationRepair {
-                                evidence: evidence.clone(),
-                            },
-                        });
-                    }
+                    // owner R61（issue #38）＋M5 出關 P9：見 `integration_failure_producer`。
+                    producers.extend(integration_failure_producer(
+                        facts,
+                        reconciled,
+                        plan,
+                        evidence,
+                        mapped_stage(plan, &criterion.id),
+                    ));
                 }
                 CriterionVerdict::Missing => {
                     integration_missing = true;
@@ -4217,9 +4415,16 @@ fn find_producers_inner(
             }
         } else {
             ship_front_missing |= !git_snapshot;
-            producers.extend(producers_for_criterion(
-                facts, reconciled, plan, criterion, evaluation,
-            ));
+            let mapped = producers_for_criterion(facts, reconciled, plan, criterion, evaluation);
+            if spawned_child_mapping(facts, plan, &criterion.id) {
+                for producer in mapped {
+                    if !producers.contains(&producer) {
+                        producers.push(producer);
+                    }
+                }
+            } else {
+                producers.extend(mapped);
+            }
         }
     }
     if producers
@@ -4274,8 +4479,41 @@ fn find_producers_inner(
             diagnostics,
         );
     };
+
+    // r7c (m5-owner-64): a parent may enter or remain in the merge queue only after each spawned
+    // child output declared by its integrator is present in the current source's lineage.
+    if let Some(names) = spawned_integrator_child_names(facts, plan) {
+        if !parent_child_outputs_integrated(facts, source_id, &names) {
+            if facts.merge_queue.position.is_some() {
+                queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
+            }
+            for name in names {
+                for producer in m5_child_claim_producers_hook(facts, reconciled, plan, &name) {
+                    if !producers.contains(&producer) {
+                        producers.push(producer);
+                    }
+                }
+            }
+            return (
+                producers,
+                queue_event,
+                derived_approval,
+                judgments,
+                diagnostics,
+            );
+        }
+    }
+
     if facts.merge_queue.position.is_none() {
-        producers.push(Producer::EnqueueMergeQueue);
+        if let Some(spawn) = facts
+            .spawn_record
+            .as_ref()
+            .filter(|_| facts.parent_declares_child_output == Some(true))
+        {
+            producers.push(Producer::WaitParentIntegration(spawn.parent.clone()));
+        } else {
+            producers.push(Producer::EnqueueMergeQueue);
+        }
         return (
             producers,
             queue_event,
@@ -4302,13 +4540,23 @@ fn find_producers_inner(
         if !failed_operation.is_some_and(|operation| {
             rebuilt_ship_after_merge_failure(facts, operation, reconciled.active_ship.as_ref())
         }) {
-            queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
-            if let Some(producer) = form_ship_producer(facts, reconciled, git, source_id) {
-                producers.push(producer);
-            } else {
-                diagnostics.push(Diagnostic::ResourcePolicy(
-                    "current candidate commit is unavailable".into(),
-                ));
+            match form_ship_producer(facts, reconciled, git, source_id) {
+                Ok(producer) => {
+                    queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
+                    producers.push(producer);
+                }
+                Err(unavailable) => {
+                    // A failed git query is not a verdict: keep the queue position and retry.
+                    if !matches!(unavailable, ShipSourceUnavailable::QueryFailed(_)) {
+                        queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
+                    }
+                    note_ship_source_unavailable(
+                        unavailable,
+                        "current candidate commit is unavailable",
+                        &mut producers,
+                        &mut diagnostics,
+                    );
+                }
             }
             return (
                 producers,
@@ -4320,12 +4568,14 @@ fn find_producers_inner(
         }
     }
     if reconciled.target_moved_to.is_some() && reconciled.active_ship.is_none() {
-        if let Some(producer) = form_ship_producer(facts, reconciled, git, source_id) {
-            producers.push(producer);
-        } else {
-            diagnostics.push(Diagnostic::ResourcePolicy(
-                "current candidate commit is unavailable".into(),
-            ));
+        match form_ship_producer(facts, reconciled, git, source_id) {
+            Ok(producer) => producers.push(producer),
+            Err(unavailable) => note_ship_source_unavailable(
+                unavailable,
+                "current candidate commit is unavailable",
+                &mut producers,
+                &mut diagnostics,
+            ),
         }
         return (
             producers,
@@ -4336,12 +4586,14 @@ fn find_producers_inner(
         );
     }
     let Some(ship) = reconciled.active_ship.as_ref() else {
-        if let Some(producer) = form_ship_producer(facts, reconciled, git, source_id) {
-            producers.push(producer);
-        } else {
-            diagnostics.push(Diagnostic::ResourcePolicy(
-                "current candidate commit is unavailable".into(),
-            ));
+        match form_ship_producer(facts, reconciled, git, source_id) {
+            Ok(producer) => producers.push(producer),
+            Err(unavailable) => note_ship_source_unavailable(
+                unavailable,
+                "current candidate commit is unavailable",
+                &mut producers,
+                &mut diagnostics,
+            ),
         }
         return (
             producers,
@@ -4521,12 +4773,14 @@ fn find_producers_inner(
         }
 
         if conflict_scope_final_approval_matches(facts, ship, resolution) {
-            if let Some(producer) = form_ship_producer(facts, reconciled, git, &resolution.id) {
-                producers.push(producer);
-            } else {
-                diagnostics.push(Diagnostic::ResourcePolicy(
-                    "conflict resolution candidate commit is unavailable".into(),
-                ));
+            match form_ship_producer(facts, reconciled, git, &resolution.id) {
+                Ok(producer) => producers.push(producer),
+                Err(unavailable) => note_ship_source_unavailable(
+                    unavailable,
+                    "conflict resolution candidate commit is unavailable",
+                    &mut producers,
+                    &mut diagnostics,
+                ),
             }
             return (
                 producers,
@@ -4601,12 +4855,14 @@ fn find_producers_inner(
                     authorization_version: facts.authorization.version,
                 });
                 judgments.push(judgment);
-                if let Some(producer) = form_ship_producer(facts, reconciled, git, &resolution.id) {
-                    producers.push(producer);
-                } else {
-                    diagnostics.push(Diagnostic::ResourcePolicy(
-                        "conflict resolution candidate commit is unavailable".into(),
-                    ));
+                match form_ship_producer(facts, reconciled, git, &resolution.id) {
+                    Ok(producer) => producers.push(producer),
+                    Err(unavailable) => note_ship_source_unavailable(
+                        unavailable,
+                        "conflict resolution candidate commit is unavailable",
+                        &mut producers,
+                        &mut diagnostics,
+                    ),
                 }
             } else {
                 judgments.push(judgment);
@@ -4631,8 +4887,28 @@ fn find_producers_inner(
         );
     }
 
-    let source_commit =
-        source_identity(facts, source_id).and_then(|identity| git.commit_of_candidate(identity));
+    let source_commit = match source_identity(facts, source_id)
+        .map(|identity| git.commit_of_candidate_checked(identity))
+        .unwrap_or(Ok(None))
+    {
+        Ok(commit) => commit,
+        Err(error) => {
+            // A failed git query must not turn into a (spurious) final-approval question.
+            note_ship_source_unavailable(
+                ShipSourceUnavailable::QueryFailed(error),
+                "",
+                &mut producers,
+                &mut diagnostics,
+            );
+            return (
+                producers,
+                queue_event,
+                derived_approval,
+                judgments,
+                diagnostics,
+            );
+        }
+    };
     let Some(source_commit) = source_commit else {
         producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())));
         return (
@@ -4685,12 +4961,10 @@ fn find_producers_inner(
                         }
                     }
                     ShipBlocker::IntegrationEvidenceFailed(evidence) => {
-                        if let Some(stage) = builder_stage(plan) {
-                            producers.push(Producer::Stage {
-                                stage: stage.id.clone(),
-                                input: StageInput::ShipCandidate,
-                                reason: ProduceReason::IntegrationRepair { evidence },
-                            });
+                        // M5 出關 P10b（sol 審查 E）：與 criteria 迴圈的 integration Fail 分支相同。
+                        let producer = unmapped_gate_failure(facts, reconciled, plan, &evidence);
+                        if let Some(producer) = producer.filter(|p| !producers.contains(p)) {
+                            producers.push(producer);
                         }
                     }
                     ShipBlocker::CriterionNotSatisfied(id) => {
@@ -4753,6 +5027,53 @@ fn budget_ledger_for_stage_dispatch(
         .collect()
 }
 
+fn conflict_builder_unchanged_attempts(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    stage: &StageId,
+    input: &StageInput,
+) -> Option<u32> {
+    if !matches!(input, StageInput::ShipCandidate)
+        || !reconciled
+            .active_ship
+            .as_ref()
+            .is_some_and(|ship| ship.conflict.is_some())
+    {
+        return None;
+    }
+    let ship = reconciled.active_ship.as_ref()?;
+    let builder = plan_review::stage_definition(facts, stage)
+        .unwrap_or_else(|| bootstrap_stage(stage.clone()));
+    if builder.persona != Persona::Builder {
+        return None;
+    }
+    // 只算最新生效授權版本之後的嘗試：owner 以 revise-authorization 提交新版後歸零、可再試
+    // （與重試上限取最新授權同一時點：最新版本高於 claim 綁定版本即生效）。
+    let authorization_floor = facts.authorization_latest_seq;
+    let mut attempts = BTreeSet::new();
+    for decision in &facts.decisions {
+        let DecisionKind::CandidateNotRetained { job, .. } = &decision.kind else {
+            continue;
+        };
+        if authorization_floor.is_some_and(|floor| decision.seq <= floor) {
+            continue;
+        }
+        let Some(record) = facts.jobs.iter().find(|record| &record.r#ref == job) else {
+            continue;
+        };
+        if record.stage != *stage
+            || record.input.ship_candidate_input.as_ref() != Some(&ship.id)
+            || !facts.pending_results.iter().any(|result| {
+                &result.binding.job == job && matches!(result.outcome, JobOutcome::Completed { .. })
+            })
+        {
+            continue;
+        }
+        attempts.insert(job.clone());
+    }
+    Some(u32::try_from(attempts.len()).unwrap_or(u32::MAX))
+}
+
 pub(crate) fn apply_authorization(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
@@ -4760,11 +5081,11 @@ pub(crate) fn apply_authorization(
     judgment: &dyn JudgmentPort,
 ) -> Authorized {
     let mut kept = Vec::new();
+    let mut child_names = BTreeSet::new();
     let mut selection_context = BTreeMap::new();
     let mut removed = Vec::new();
     let mut judgments = Vec::new();
     let mut diagnostics = Vec::new();
-    let plan = facts.plan.as_ref();
     for producer in producers {
         match producer.clone() {
             Producer::Stage {
@@ -4797,9 +5118,7 @@ pub(crate) fn apply_authorization(
                         continue;
                     }
                 }
-                let stage_definition = plan
-                    .and_then(|plan| plan.stages.iter().find(|candidate| candidate.id == stage))
-                    .cloned()
+                let stage_definition = plan_review::stage_definition(facts, &stage)
                     .unwrap_or_else(|| bootstrap_stage(stage.clone()));
                 let local_gate_stage = is_gate_stage(&stage_definition);
                 let attempt = facts
@@ -4810,17 +5129,32 @@ pub(crate) fn apply_authorization(
                     .max()
                     .unwrap_or(0)
                     .saturating_add(1);
-                if reconciled.retry_counts.get(&stage).copied().unwrap_or(0)
-                    >= facts.authorization.retry_limit
+                let retry_exhausted = reconciled.retry_counts.get(&stage).copied().unwrap_or(0)
+                    >= facts.authorization.retry_limit;
+                let conflict_unchanged =
+                    conflict_builder_unchanged_attempts(facts, reconciled, &stage, &input);
+                if conflict_unchanged
+                    .is_some_and(|count| count >= 2 || (count > 0 && retry_exhausted))
                 {
+                    removed.push((
+                        producer,
+                        BlockedReason::NoLegalPath {
+                            diagnostics: vec![Diagnostic::ResourcePolicy(
+                                CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON.into(),
+                            )],
+                        },
+                    ));
+                    continue;
+                }
+                if retry_exhausted {
                     removed.push((producer, BlockedReason::RetryExhausted(stage)));
                     continue;
                 }
-                if let Some((class, _)) = latest_stage_failure(facts, &stage)
-                    .filter(|(class, _)| class.recovery() == Recovery::Blocked)
-                {
-                    removed.push((producer, BlockedReason::JobRecoveryBlocked(class)));
-                    continue;
+                if let Some((class, failed_attempt)) = latest_stage_failure(facts, &stage) {
+                    if stage_failure_recovery(facts, &class, &failed_attempt) == Recovery::Blocked {
+                        removed.push((producer, BlockedReason::JobRecoveryBlocked(class)));
+                        continue;
+                    }
                 }
                 if stage_definition.persona == Persona::Reviewer
                     && reconciled.adversarial_rounds >= facts.authorization.adversarial_review_limit
@@ -4856,6 +5190,9 @@ pub(crate) fn apply_authorization(
                     let mut candidates = Vec::new();
                     let mut excluded = Vec::new();
                     for model in &facts.authorization.allowed_agent_models {
+                        if crate::agent::harness_owner_disabled(facts, &model.harness) {
+                            continue;
+                        }
                         let exclusion = if reassign_from.as_ref() == Some(model) {
                             Some("Reassign：排除前次模型")
                         } else if semantic_model
@@ -4863,6 +5200,13 @@ pub(crate) fn apply_authorization(
                             .is_some_and(|previous| previous != model)
                         {
                             Some("SemanticRepair：沿用前次模型")
+                        } else if let Some(tier_reason) = m5_tier_exclusion(
+                            facts,
+                            reconciled.current_source.as_ref(),
+                            &stage_definition,
+                            model,
+                        ) {
+                            Some(tier_reason)
                         } else if !model_independent(facts, reconciled, &stage_definition, model) {
                             Some("未滿足獨立性要求")
                         } else {
@@ -4894,6 +5238,7 @@ pub(crate) fn apply_authorization(
                         .iter()
                         .filter(|model| {
                             model.harness != "pi"
+                                && !crate::agent::harness_owner_disabled(facts, &model.harness)
                                 && reassign_from.as_ref() != Some(*model)
                                 && semantic_model
                                     .as_ref()
@@ -5071,6 +5416,9 @@ pub(crate) fn apply_authorization(
             }
             Producer::WaitGit(operation) => kept.push(AuthorizedProducer::WaitGit(operation)),
             Producer::WaitQueueTurn => kept.push(AuthorizedProducer::WaitQueueTurn),
+            Producer::WaitParentIntegration(parent) => {
+                kept.push(AuthorizedProducer::WaitParentIntegration(parent))
+            }
             Producer::Ask(Question::ResolveBlocked(
                 reason @ BlockedReason::MergeResultMismatch(_),
             )) => {
@@ -5083,6 +5431,18 @@ pub(crate) fn apply_authorization(
             Producer::Ask(question) => kept.push(AuthorizedProducer::Ask(question)),
             Producer::EnqueueMergeQueue => kept.push(AuthorizedProducer::EnqueueMergeQueue),
             Producer::Close(record) => kept.push(AuthorizedProducer::Close(record)),
+            Producer::CreateChild(name) => {
+                if !child_names.insert(name.clone()) {
+                    continue;
+                }
+                match crate::child_claim::child_spawn_evaluation(facts, &name) {
+                    Ok(intent) => kept.push(AuthorizedProducer::CreateChildClaim(intent)),
+                    Err(reason) => removed.push((
+                        Producer::CreateChild(name.clone()),
+                        BlockedReason::ChildClaim { name, reason },
+                    )),
+                }
+            }
         }
     }
     Authorized {
@@ -5137,7 +5497,9 @@ pub(crate) fn schedule_resources(
                         removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
                         continue;
                     }
-                    if let Some(waiting) = resource_capacity_wait(facts, &agent_model) {
+                    if let Some(waiting) =
+                        resource_capacity_wait(facts, &agent_model, &mut diagnostics)
+                    {
                         waits.push(waiting);
                     } else {
                         scheduled.push(ScheduledProducer::ReadyJob(ReadyJob {
@@ -5194,20 +5556,16 @@ pub(crate) fn schedule_resources(
                     | AvailabilityDecision::TemporarilyUnavailable
                     | AvailabilityDecision::UnavailableDoctor => {
                         let persona = stage_persona(facts, &stage);
-                        let stage_definition = facts
-                            .plan
-                            .as_ref()
-                            .and_then(|plan| {
-                                plan.stages.iter().find(|candidate| candidate.id == stage)
-                            })
-                            .cloned()
+                        let stage_definition = plan_review::stage_definition(facts, &stage)
                             .unwrap_or_else(|| bootstrap_stage(stage.clone()));
                         if matches!(&reason, ProduceReason::SemanticRepair { .. }) {
                             removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
                         } else if let Some(alternative) =
                             next_available_model(facts, &agent_model, &stage_definition)
                         {
-                            if let Some(waiting) = resource_capacity_wait(facts, &alternative) {
+                            if let Some(waiting) =
+                                resource_capacity_wait(facts, &alternative, &mut diagnostics)
+                            {
                                 waits.push(waiting);
                             } else {
                                 scheduled.push(ScheduledProducer::ReadyJob(ReadyJob {
@@ -5239,7 +5597,9 @@ pub(crate) fn schedule_resources(
                                             )
                                     })
                             {
-                                if let Some(waiting) = resource_capacity_wait(facts, api) {
+                                if let Some(waiting) =
+                                    resource_capacity_wait(facts, api, &mut diagnostics)
+                                {
                                     waits.push(waiting);
                                 } else {
                                     scheduled.push(ScheduledProducer::ReadyJob(ReadyJob {
@@ -5275,7 +5635,7 @@ pub(crate) fn schedule_resources(
                                 .then_some(WaitingCondition::WorkspaceCapacity)
                         })
                 } else {
-                    resource_capacity_wait(facts, &agent_model)
+                    resource_capacity_wait(facts, &agent_model, &mut diagnostics)
                 };
                 if let Some(waiting) = capacity_wait {
                     waits.push(waiting);
@@ -5301,12 +5661,18 @@ pub(crate) fn schedule_resources(
             AuthorizedProducer::WaitQueueTurn => waits.push(WaitingCondition::MergeQueueTurn {
                 ahead: facts.merge_queue.ahead.clone(),
             }),
+            AuthorizedProducer::WaitParentIntegration(parent) => {
+                waits.push(WaitingCondition::ParentIntegration(parent))
+            }
             AuthorizedProducer::Ask(question) => scheduled.push(ScheduledProducer::Ask(question)),
             AuthorizedProducer::Git(intent) => scheduled.push(ScheduledProducer::Git(intent)),
             AuthorizedProducer::EnqueueMergeQueue => {
                 scheduled.push(ScheduledProducer::EnqueueMergeQueue)
             }
             AuthorizedProducer::Close(record) => scheduled.push(ScheduledProducer::Close(record)),
+            AuthorizedProducer::CreateChildClaim(intent) => {
+                scheduled.push(ScheduledProducer::CreateChildClaim(intent))
+            }
         }
     }
     Scheduled {
@@ -5374,6 +5740,9 @@ pub(crate) fn produce(
                 });
             }
             ScheduledProducer::Close(record) => close_after_candidate_refs = Some(record),
+            ScheduledProducer::CreateChildClaim(intent) => {
+                actions.push(NextAction::CreateChildClaim(intent))
+            }
         }
     }
     let candidate_ref_missing = close_after_candidate_refs.is_some()
@@ -5586,7 +5955,7 @@ fn reconciliation_commit(reconciliation: &MergeReconciliation) -> Option<CommitI
     }
 }
 
-fn successful_closing_operations<'a>(
+pub(crate) fn successful_closing_operations<'a>(
     facts: &'a ClaimFacts,
     ship_source: &CandidateId,
 ) -> Vec<&'a GitOperation> {
@@ -5702,7 +6071,7 @@ fn closing_intent(
     }
 }
 
-fn criteria_all_satisfied(
+pub(crate) fn criteria_all_satisfied(
     facts: &ClaimFacts,
     evaluations: &[AcceptanceCriterionEvaluation],
 ) -> bool {
@@ -5984,27 +6353,7 @@ fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<Finding
     };
     let mut dispositions = findings
         .iter()
-        .map(|finding| {
-            facts
-                .decisions
-                .iter()
-                .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
-                .filter_map(|decision| match &decision.kind {
-                    DecisionKind::FindingDispositionOverride {
-                        evidence: overridden,
-                        finding: finding_id,
-                        disposition,
-                    } if overridden == &evidence.id && finding_id == &finding.id => {
-                        Some((decision.seq, disposition.clone()))
-                    }
-                    _ => None,
-                })
-                .max_by_key(|(seq, _)| *seq)
-                .map_or_else(
-                    || finding.disposition.clone(),
-                    |(_, disposition)| disposition,
-                )
-        })
+        .map(|finding| effective_finding_disposition(facts, &evidence.id, finding))
         .collect::<Vec<_>>();
     dispositions.sort_by_key(|disposition| match disposition {
         FindingDisposition::Repair => 0,
@@ -6013,6 +6362,614 @@ fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<Finding
         FindingDisposition::Dismissed { .. } => 3,
     });
     dispositions
+}
+
+/// 套用本 claim 最新的 `FindingDispositionOverride` 之後，這筆 finding 目前的 disposition。
+fn effective_finding_disposition(
+    facts: &ClaimFacts,
+    evidence: &EvidenceId,
+    finding: &crate::evidence::Finding,
+) -> FindingDisposition {
+    facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .filter_map(|decision| match &decision.kind {
+            DecisionKind::FindingDispositionOverride {
+                evidence: overridden,
+                finding: finding_id,
+                disposition,
+            } if overridden == evidence && finding_id == &finding.id => {
+                Some((decision.seq, disposition.clone()))
+            }
+            _ => None,
+        })
+        .max_by_key(|(seq, _)| *seq)
+        .map_or_else(
+            || finding.disposition.clone(),
+            |(_, disposition)| disposition,
+        )
+}
+
+/// M5 出關 P1（B-06，issue #41）：以 Disposition 回答 `ApproveSpecChange` 時要覆寫的 finding——
+/// 套用既有 override 之後仍為 SpecIssue 的第一筆。多筆 spec_issue 逐筆回答。
+pub(crate) fn first_spec_issue_finding(
+    facts: &ClaimFacts,
+    evidence: &EvidenceId,
+) -> Option<String> {
+    let failed = facts.evidence.iter().find(|value| &value.id == evidence)?;
+    let EvidenceVerdict::Fail { findings } = &failed.verdict else {
+        return None;
+    };
+    findings
+        .iter()
+        .find(|finding| {
+            effective_finding_disposition(facts, evidence, finding) == FindingDisposition::SpecIssue
+        })
+        .map(|finding| finding.id.clone())
+}
+
+// ---- M5 掛點（規格 §13.4；WP0 預留空函式，各包實作本體，不改既有行為）----
+
+/// §13.4「子 claim 推導段」：`AcceptanceProducer::ChildClaim` 分支（WP16 實作）。
+fn m5_child_claim_producers_hook(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    plan: &Plan,
+    name: &ChildName,
+) -> Vec<Producer> {
+    use crate::child_claim::ChildClaimRefusalReason;
+
+    if let Some(child) = facts.children.iter().find(|child| &child.name == name) {
+        let spawned = facts
+            .child_spawns
+            .iter()
+            .any(|spawn| spawn.child == child.id);
+        let refusal = if spawned && matches!(&child.closure, Some(Closure::Reject { .. })) {
+            Some(ChildClaimRefusalReason::ChildNotDone {
+                child: child.id.clone(),
+            })
+        } else if !spawned
+            && (facts.authorization.measurement_freeze.is_some()
+                || facts.authorization.child_claim_allowance.is_some())
+        {
+            Some(ChildClaimRefusalReason::SpawnRecordMissing {
+                child: child.id.clone(),
+            })
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            return vec![Producer::Ask(Question::ResolveBlocked(
+                BlockedReason::ChildClaim {
+                    name: name.clone(),
+                    reason,
+                },
+            ))];
+        }
+        if spawned {
+            // r7c（m5-owner-64，§11.2 第 9 點 (a)）：多子輸入 (i)。integrator stage 宣告的每個子產出都就緒，
+            // 才對每個名稱推出相同的 integrator producer（呼叫端以 contains 去重）；部分就緒 → 等未就緒者。
+            let stage = integrator_stage(facts, plan);
+            let names = stage.map_or_else(
+                || vec![name.clone()],
+                |stage| integrator_child_names(stage, name),
+            );
+            let waiting = child_input_readiness(facts, &names)
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, readiness)| readiness.err())
+                .collect::<Vec<_>>();
+            if !waiting.is_empty() {
+                return vec![Producer::WaitChildren(waiting)];
+            }
+            let Some(stage) = stage else {
+                return vec![Producer::Stage {
+                    stage: planner_stage(facts).id,
+                    input: StageInput::Spec,
+                    reason: ProduceReason::Initial,
+                }];
+            };
+            return vec![Producer::Stage {
+                stage: stage.id.clone(),
+                input: StageInput::ChildOutput(names[0].clone()),
+                reason: stage_reason_for_facts(facts, reconciled, &stage.id),
+            }];
+        }
+        if child.closure.is_none() {
+            return vec![Producer::WaitChildren(vec![child.id.clone()])];
+        }
+        let Some(stage) = integrator_stage(facts, plan) else {
+            return vec![Producer::Stage {
+                stage: planner_stage(facts).id,
+                input: StageInput::Spec,
+                reason: ProduceReason::Initial,
+            }];
+        };
+        return vec![Producer::Stage {
+            stage: stage.id.clone(),
+            input: StageInput::ChildOutput(name.clone()),
+            reason: stage_reason_for_facts(facts, reconciled, &stage.id),
+        }];
+    }
+    if !facts
+        .workflow
+        .children
+        .iter()
+        .any(|child| &child.name == name)
+    {
+        return vec![Producer::Ask(Question::ResolveBlocked(
+            BlockedReason::ChildClaim {
+                name: name.clone(),
+                reason: ChildClaimRefusalReason::UndeclaredChild,
+            },
+        ))];
+    }
+    let declared_child_id = ClaimId::from(name.as_ref());
+    let deterministic_child_id = crate::child_claim::child_claim_id(&facts.claim.id, name);
+    let authorized = facts.decisions.iter().any(|decision| {
+        decision.claim.as_ref() == Some(&facts.claim.id)
+            && matches!(
+                &decision.kind,
+                DecisionKind::ChildClaimAuthorized { child, .. }
+                    if child == &declared_child_id || Some(child) == deterministic_child_id.as_ref()
+            )
+    });
+    let allowed = facts
+        .authorization
+        .child_claim_allowance
+        .as_ref()
+        .is_some_and(|allowance| allowance.allowed_children.contains(name));
+    if authorized || allowed {
+        vec![Producer::CreateChild(name.clone())]
+    } else {
+        vec![Producer::Ask(Question::ApproveChildClaim(name.clone()))]
+    }
+}
+
+/// r7c（(i)）：驗收標準對到有 spawn 列的子 claim 時，各名稱推出的 producer 相同，只留一個。
+fn spawned_child_mapping(
+    facts: &ClaimFacts,
+    plan: &Plan,
+    criterion: &AcceptanceCriterionId,
+) -> bool {
+    matches!(
+        plan.acceptance_mapping.get(criterion),
+        Some(AcceptanceProducer::ChildClaim(name))
+            if facts.child_spawns.iter().any(|spawn| &spawn.name == name)
+    )
+}
+
+/// r7c (m5-owner-64): names whose spawned child output the parent's integrator explicitly
+/// consumes and whose acceptance criterion is mapped to that child.
+fn spawned_integrator_child_names(facts: &ClaimFacts, plan: &Plan) -> Option<Vec<ChildName>> {
+    let stage = integrator_stage(facts, plan)?;
+    let declared = stage
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            StageInput::ChildOutput(name) => Some(name),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut names = plan
+        .acceptance_mapping
+        .values()
+        .filter_map(|producer| match producer {
+            AcceptanceProducer::ChildClaim(name)
+                if declared.contains(name)
+                    && facts.child_spawns.iter().any(|spawn| &spawn.name == name) =>
+            {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    (!names.is_empty()).then_some(names)
+}
+
+/// Return true only when every applicable child output occurs in the current source lineage.
+fn parent_child_outputs_integrated(
+    facts: &ClaimFacts,
+    source: &CandidateId,
+    names: &[ChildName],
+) -> bool {
+    names.iter().all(|name| {
+        let Some(spawn) = facts.child_spawns.iter().find(|spawn| &spawn.name == name) else {
+            return false;
+        };
+        let Some(child) = facts.children.iter().find(|child| child.id == spawn.child) else {
+            return false;
+        };
+        let output = match &child.closure {
+            None => facts.child_outputs.get(&child.id),
+            Some(Closure::Done(_)) => child.terminal_candidate.as_ref(),
+            Some(Closure::Reject { .. }) => None,
+        };
+        output.is_some_and(|output| {
+            crate::child_claim::child_output_integrated(facts, source, output)
+        })
+    })
+}
+
+/// r7c（(i)）：integrator stage 宣告的子產出名稱；`name` 不在宣告中時只有 `name`（N＝1 也走同一路徑）。
+fn integrator_child_names(stage: &Stage, name: &ChildName) -> Vec<ChildName> {
+    let declared = stage
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            StageInput::ChildOutput(declared) => Some(declared.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if declared.contains(name) {
+        declared
+    } else {
+        vec![name.clone()]
+    }
+}
+
+/// r7c（(i)）：`names` 中任一子 claim 有 spawn 列時為 Some（以 spawn 列為閘門，不以 N≥2）。每個名稱對到
+/// 子產出：未結案者取 `child_outputs`、已 Done 者取 terminal candidate；未就緒（含 reject、尚未建立）
+/// 為 Err(要等的子 claim)。
+fn child_input_readiness(
+    facts: &ClaimFacts,
+    names: &[ChildName],
+) -> Option<Vec<(ChildName, Result<CandidateId, ClaimId>)>> {
+    if !names
+        .iter()
+        .any(|name| facts.child_spawns.iter().any(|spawn| &spawn.name == name))
+    {
+        return None;
+    }
+    Some(
+        names
+            .iter()
+            .map(|name| {
+                let readiness = match facts.children.iter().find(|child| &child.name == name) {
+                    Some(child) => match &child.closure {
+                        None => facts.child_outputs.get(&child.id).cloned(),
+                        Some(Closure::Done(_)) => child.terminal_candidate.clone(),
+                        Some(Closure::Reject { .. }) => None,
+                    }
+                    .ok_or_else(|| child.id.clone()),
+                    None => Err(crate::child_claim::child_claim_id(&facts.claim.id, name)
+                        .unwrap_or_else(|| ClaimId::from(name.as_ref()))),
+                };
+                (name.clone(), readiness)
+            })
+            .collect(),
+    )
+}
+
+const TIER_REVIEWER_NOT_HIGHER: &str = "tier：reviewer 未高於 builder";
+const TIER_UNKNOWN: &str = "tier：tier 未知";
+const TIER_NO_HEADROOM: &str = "tier：無更高 tier 的可用 reviewer";
+
+/// §13.4「tier 過濾」：在獨立性判定之前排除不合格 tier（WP12）。回傳排除原因；`None` 表示通過。
+///
+/// `Disabled` 維持 M4。reviewer 且輸出含 `Review` 時，builder 取受審 candidate 的 origin job；
+/// 找不到 candidate 或 builder job 則 fail-closed（等同 `TierUnknown`，不推定同級）。
+/// builder stage 僅在授權、獨立且目前可用的 reviewer 中存在更高 tier 時放行。
+fn m5_tier_exclusion(
+    facts: &ClaimFacts,
+    source: Option<&CandidateId>,
+    stage: &Stage,
+    model: &AgentModel,
+) -> Option<&'static str> {
+    // R53: plan review requires an independent model, never reviewer > planner tier.
+    // independent() is still enforced by model_independent_for_stage and launch recheck.
+    if plan_review::plan_for_stage(facts, &stage.id).is_some() {
+        return None;
+    }
+    let rule = facts.resources.reviewer_tier_rule;
+    if rule == crate::capability::ReviewerTierRuleKind::Disabled {
+        return None;
+    }
+    if stage.persona == Persona::Builder {
+        let Some(tier_set) = facts.resources.capability_tiers.as_ref() else {
+            return Some(TIER_UNKNOWN);
+        };
+        if crate::capability::tier_of(tier_set, model).is_none() {
+            return Some(TIER_UNKNOWN);
+        }
+        let independence = match (&facts.workflow.kind, &facts.workflow.params) {
+            (WorkflowKind::CrossValidation, KindParams::CrossValidation { independence, .. }) => {
+                *independence
+            }
+            _ => facts.authorization.independence,
+        };
+        let reviewer_candidates = facts
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .filter(|reviewer| match independence {
+                IndependenceRequirement::None => true,
+                IndependenceRequirement::DifferentAgentModel => *reviewer != model,
+                IndependenceRequirement::DifferentHarness => reviewer.harness != model.harness,
+            })
+            .filter(|reviewer| m5_reviewer_model_available(facts, reviewer))
+            .cloned()
+            .collect::<Vec<_>>();
+        return if crate::capability::builder_keeps_reviewer_headroom(
+            rule,
+            facts.resources.capability_tiers.as_ref(),
+            model,
+            &reviewer_candidates,
+        ) {
+            None
+        } else {
+            Some(TIER_NO_HEADROOM)
+        };
+    }
+    if stage.persona != Persona::Reviewer || !stage.outputs.contains(&StageOutput::Review) {
+        return None;
+    }
+    let Some(builder) = m5_review_builder(facts, source) else {
+        return Some(TIER_UNKNOWN);
+    };
+    match crate::capability::reviewer_tier_verdict(
+        rule,
+        facts.resources.capability_tiers.as_ref(),
+        builder,
+        model,
+    ) {
+        crate::capability::ReviewerTierVerdict::Satisfied { .. }
+        | crate::capability::ReviewerTierVerdict::NotRequired => None,
+        crate::capability::ReviewerTierVerdict::ReviewerNotHigher { .. } => {
+            Some(TIER_REVIEWER_NOT_HIGHER)
+        }
+        crate::capability::ReviewerTierVerdict::TierUnknown { .. } => Some(TIER_UNKNOWN),
+    }
+}
+
+/// review stage 的 builder：受審 candidate 沿 lineage 追溯到的 origin job agent＋model。
+fn m5_review_builder<'a>(
+    facts: &'a ClaimFacts,
+    source: Option<&CandidateId>,
+) -> Option<&'a AgentModel> {
+    let source = source?;
+    let candidate = facts
+        .candidates
+        .iter()
+        .find(|candidate| &candidate.id == source)?;
+    let job_ref = candidate_builder_job(candidate, &facts.candidates)?;
+    facts
+        .jobs
+        .iter()
+        .find(|job| &job.r#ref == job_ref)
+        .map(|job| &job.agent_model)
+}
+
+/// §10.2 第 3 點：每次選模的 tier 紀錄，寫進 `FallbackTrace.tier`。`Disabled` 不寫（M4 相容）。
+/// builder stage 的 `downgraded_from` 只記錄被 headroom 排除、此刻可用且 tier 高於實際選中 builder 的候選；同 tier 取授權順序第一個。
+/// 選中者不存在或 tier 未知時沿用既有規則。不可用者（訂閱暫時不可用等，fallback 會記入 skipped）不是「為保留 reviewer 空間而跳過」，不得記為 `downgraded_from`。
+fn m5_tier_selection_trace(
+    facts: &ClaimFacts,
+    source: Option<&CandidateId>,
+    stage: &Stage,
+    excluded: &[(AgentModel, String)],
+    candidates: &[AgentModel],
+    selected: Option<&AgentModel>,
+) -> Option<crate::capability::TierSelectionTrace> {
+    use crate::capability::{ReviewerTierVerdict, TierSelectionTrace};
+    let rule = facts.resources.reviewer_tier_rule;
+    if rule == crate::capability::ReviewerTierRuleKind::Disabled {
+        return None;
+    }
+    let set = facts.resources.capability_tiers.as_ref();
+    let allowed = &facts.authorization.allowed_agent_models;
+    let tier_set_revision = set.map(|set| set.revision.clone()).unwrap_or_default();
+    if stage.persona == Persona::Builder {
+        let selected_builder = selected
+            .filter(|model| candidates.contains(model))
+            .and_then(|model| set.and_then(|set| crate::capability::tier_of(set, model)));
+        let downgraded_from = allowed
+            .iter()
+            .enumerate()
+            .filter(|(_, model)| {
+                excluded
+                    .iter()
+                    .any(|(out, reason)| out == *model && reason == TIER_NO_HEADROOM)
+            })
+            .filter(|(_, model)| m5_builder_currently_available(facts, model))
+            .filter_map(|(_, model)| {
+                let tier = set.and_then(|set| crate::capability::tier_of(set, model))?;
+                if selected_builder.is_some_and(|selected_tier| tier <= selected_tier) {
+                    return None;
+                }
+                Some((tier, model))
+            })
+            .fold(
+                None,
+                |best: Option<(crate::capability::CapabilityTierKind, &AgentModel)>,
+                 (tier, model)| {
+                    match best {
+                        Some((best_tier, _)) if best_tier >= tier => best,
+                        _ => Some((tier, model)),
+                    }
+                },
+            )
+            .map(|(_, model)| model.clone());
+        return Some(TierSelectionTrace {
+            tier_set_revision,
+            rule,
+            builder: None,
+            verdict_per_candidate: Vec::new(),
+            downgraded_from,
+        });
+    }
+    let review = stage.persona == Persona::Reviewer && stage.outputs.contains(&StageOutput::Review);
+    let builder = if review {
+        plan_review::plan_for_stage(facts, &stage.id)
+            .map(|(_, job)| &job.agent_model)
+            .or_else(|| m5_review_builder(facts, source))
+    } else {
+        None
+    };
+    let verdict_per_candidate = allowed
+        .iter()
+        .map(|model| {
+            let verdict = match (review, builder) {
+                (false, _) => ReviewerTierVerdict::NotRequired,
+                (true, Some(builder)) => {
+                    crate::capability::reviewer_tier_verdict(rule, set, builder, model)
+                }
+                (true, None) => ReviewerTierVerdict::TierUnknown {
+                    agent_model: model.clone(),
+                },
+            };
+            (model.clone(), verdict)
+        })
+        .collect();
+    Some(TierSelectionTrace {
+        tier_set_revision,
+        rule,
+        builder: builder.cloned(),
+        verdict_per_candidate,
+        downgraded_from: None,
+    })
+}
+
+/// `downgraded_from` 用的可用性：與 fallback 記入 skipped 的判定一致。有訂閱紀錄者需 Available／AvailableQuotaUnknown；
+/// 無訂閱紀錄者不會被記入 skipped，視為可用；pi 不走訂閱，依 API fallback 條件判定。
+fn m5_builder_currently_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
+    if model.harness == "pi" {
+        return m5_reviewer_model_available(facts, model);
+    }
+    match facts
+        .resources
+        .subscriptions
+        .iter()
+        .find(|subscription| &subscription.agent_model == model)
+    {
+        None => true,
+        Some(subscription) => matches!(
+            decide_availability(subscription),
+            AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+        ),
+    }
+}
+
+/// reviewer 可用性判定（builder headroom 檢查用）。
+///
+/// `pi` 不走訂閱，依 API fallback 與 quota 判定。非 `pi` 的 reviewer 若有訂閱紀錄，需
+/// `Available`／`AvailableQuotaUnknown` 才算可用；**無訂閱紀錄者視為可用**——discovery 尚未
+/// 寫入快照時不把它當成「不可用」，與主派工路徑（`next_step.rs:5224`「resource snapshot
+/// unavailable; treating agent as available」）及 `m5_builder_currently_available`（無快照
+/// 回 `true`）同語意。這樣 builder 在選模時才不會因 discovery 未落盤而誤判較高 tier reviewer
+/// 不可用、把合格 builder 跳過。
+fn m5_reviewer_model_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
+    if crate::agent::harness_owner_disabled(facts, &model.harness) {
+        return false;
+    }
+    if model.harness == "pi" {
+        return facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
+            && facts.resources.api_budget_remaining.0 > 0;
+    }
+    match facts
+        .resources
+        .subscriptions
+        .iter()
+        .find(|subscription| &subscription.agent_model == model)
+    {
+        None => true,
+        Some(subscription) => matches!(
+            decide_availability(subscription),
+            AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+        ),
+    }
+}
+
+#[cfg(test)]
+mod wp12_tier_trace_tests {
+    use super::{m5_tier_selection_trace, TIER_NO_HEADROOM};
+    use crate::authorization::AgentModel;
+    use crate::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+        ReviewerTierRuleKind,
+    };
+    use crate::facts::ClaimFacts;
+    use crate::ids::StageId;
+    use crate::persona::Persona;
+    use crate::plan::{Stage, StageInput, StageOutput};
+    use std::collections::BTreeSet;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn model(harness: &str, model: &str) -> AgentModel {
+        AgentModel {
+            harness: harness.into(),
+            model: model.into(),
+        }
+    }
+
+    #[test]
+    fn s16_downgraded_from_ignores_lower_tier_than_selected_builder() {
+        let tier1_excluded = model("claude", "tier1-builder");
+        let tier2_selected = model("pi", "tier2-builder");
+        let entry = |agent_model, tier| ModelCapabilityRecord {
+            agent_model,
+            tier,
+            evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "fixture-tier-trace".into(),
+        };
+        let encoded =
+            serde_json::to_value(ClaimFactsBuilder::new("tier-trace-selected-builder").build())
+                .expect("encode test facts");
+        let mut facts: ClaimFacts = serde_json::from_value(encoded).expect("decode test facts");
+        facts.authorization.allowed_agent_models =
+            vec![tier1_excluded.clone(), tier2_selected.clone()];
+        facts.resources.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        facts.resources.capability_tiers = Some(CapabilityTierSetRecord {
+            revision: "fixture-tier-trace".into(),
+            entries: vec![
+                entry(tier1_excluded.clone(), CapabilityTierKind::Tier1),
+                entry(tier2_selected.clone(), CapabilityTierKind::Tier2),
+            ],
+        });
+        let stage = Stage {
+            id: StageId::from("build"),
+            persona: Persona::Builder,
+            inputs: vec![StageInput::Spec],
+            outputs: vec![StageOutput::Candidate],
+            required_skill_digests: BTreeSet::new(),
+            required_skill_names: BTreeSet::new(),
+        };
+
+        let trace = m5_tier_selection_trace(
+            &facts,
+            None,
+            &stage,
+            &[(tier1_excluded, TIER_NO_HEADROOM.to_owned())],
+            std::slice::from_ref(&tier2_selected),
+            Some(&tier2_selected),
+        )
+        .expect("enabled tier selection records a trace");
+
+        assert_eq!(trace.downgraded_from, None);
+    }
+}
+
+/// §13.4「實際上限」：資源段（WP7 實作）。§8.2：實際上限＝min（設定，所有 active claim 授權最小值），
+/// 逐維計算。`ResourceFacts.concurrency_limits` 由 daemon 以設定與其他 active claim 授權的最小值收斂好，
+/// 本 claim 的授權在此再取一次最小值；None 時只看本 claim 授權。pi 的 provider 由 daemon 提供的
+/// model 對應判定，與 store 派工交易共用同一份輸入。
+fn m5_actual_limit_hook(
+    facts: &ClaimFacts,
+    model: &AgentModel,
+) -> (u32, Option<u32>, Option<(crate::trial::ProviderKind, u32)>) {
+    let provider =
+        crate::measurement::ProviderClassKind::for_model(model, &facts.resources.provider_of_model)
+            .and_then(crate::measurement::ProviderClassKind::provider);
+    let (global, per_subscription, per_provider) = crate::measurement::effective_concurrency_limit(
+        &[&facts.authorization],
+        facts.resources.concurrency_limits.as_ref(),
+        Some(model.harness.as_str()),
+        provider,
+    );
+    (global, per_subscription, provider.zip(per_provider))
 }
 
 fn producers_for_criterion(
@@ -6032,37 +6989,7 @@ fn producers_for_criterion(
     match mapping {
         AcceptanceProducer::GitSnapshot(_) => Vec::new(),
         AcceptanceProducer::ChildClaim(name) => {
-            if let Some(child) = facts.children.iter().find(|child| &child.name == name) {
-                if child.closure.is_none() {
-                    return vec![Producer::WaitChildren(vec![child.id.clone()])];
-                }
-                let Some(stage) = integrator_stage(facts, plan) else {
-                    return vec![Producer::Stage {
-                        stage: planner_stage(facts).id,
-                        input: StageInput::Spec,
-                        reason: ProduceReason::Initial,
-                    }];
-                };
-                return vec![Producer::Stage {
-                    stage: stage.id.clone(),
-                    input: StageInput::ChildOutput(name.clone()),
-                    reason: stage_reason_for_facts(facts, reconciled, &stage.id),
-                }];
-            }
-            let declared_child_id = ClaimId::from(name.as_ref());
-            let authorized = facts.decisions.iter().any(|decision| {
-                decision.claim.as_ref() == Some(&facts.claim.id)
-                    && matches!(
-                        &decision.kind,
-                        DecisionKind::ChildClaimAuthorized { child, .. }
-                            if child == &declared_child_id
-                    )
-            });
-            if authorized {
-                Vec::new()
-            } else {
-                vec![Producer::Ask(Question::ApproveChildClaim(name.clone()))]
-            }
+            m5_child_claim_producers_hook(facts, reconciled, plan, name)
         }
         AcceptanceProducer::Stage(stage_id) => {
             if let CriterionVerdict::Failed {
@@ -6084,7 +7011,10 @@ fn producers_for_criterion(
                         }];
                     }
                 }
-                if let Some(stage) = builder_stage(plan) {
+                // owner R61（issue #38）：builder 判斷不需修改之後，落到下方的 mapped gate stage 重跑。
+                if let Some(stage) = builder_stage(plan)
+                    .filter(|_| !gate_rerun_after_unchanged_builder(facts, plan, evidence))
+                {
                     return vec![Producer::Stage {
                         stage: stage.id.clone(),
                         input: StageInput::CurrentCandidate,
@@ -6099,6 +7029,32 @@ fn producers_for_criterion(
                     reason: ProduceReason::Initial,
                 }];
             };
+            let stage = if matches!(facts.workflow.params, KindParams::CrossValidation { .. })
+                && stage.outputs.contains(&StageOutput::Review)
+            {
+                let (inadmissible, _) = pending_result_evidence_admissibility(facts, reconciled);
+                let reviews = reviewer_evidence_for_current_criterion(
+                    facts,
+                    reconciled,
+                    criterion,
+                    &inadmissible,
+                );
+                crate::plan::producer_stage_ids(&facts.workflow, stage.id.as_ref())
+                    .iter()
+                    .filter_map(|id| plan.stages.iter().find(|stage| &stage.id == id))
+                    .find(|stage| {
+                        !reviews.iter().any(|e| {
+                            matches!(e.verdict, EvidenceVerdict::Pass)
+                                && facts
+                                    .jobs
+                                    .iter()
+                                    .any(|job| job.r#ref == e.origin && job.stage == stage.id)
+                        })
+                    })
+                    .unwrap_or(stage)
+            } else {
+                stage
+            };
             vec![Producer::Stage {
                 stage: stage.id.clone(),
                 input: preferred_stage_input(stage),
@@ -6108,21 +7064,90 @@ fn producers_for_criterion(
     }
 }
 
+/// integration gate 的 evidence 失敗時要派的 producer（owner R61／issue #38、M5 出關 P9、P10b）。
+/// criteria 迴圈的 integration Fail 分支（`gate_stage` 取 AC mapping）與 ship eligibility 的
+/// `IntegrationEvidenceFailed`（沒有對應 AC，`gate_stage` 依 evidence 的 gate identity 找）共用：
+/// 1. 有 active ship、`gate_stage` 存在，且 builder 判斷不需修改（`gate_rerun_after_unchanged_builder`）
+///    → 重跑同一個 ship 的 gate；
+/// 2. 否則派 builder：builder stage 仍有在跑的 job（含 process tree 已結束、harvest 尚未收取）時
+///    `AlreadyRunning`，等它收取；沒有才以 `IntegrationRepair` 派新的 attempt（受重試上限約束）。
+fn integration_failure_producer(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    plan: &Plan,
+    evidence: &EvidenceId,
+    gate_stage: Option<&Stage>,
+) -> Option<Producer> {
+    if let Some(stage) = gate_stage.filter(|_| {
+        reconciled.active_ship.is_some()
+            && gate_rerun_after_unchanged_builder(facts, plan, evidence)
+    }) {
+        return Some(Producer::Stage {
+            stage: stage.id.clone(),
+            input: StageInput::ShipCandidate,
+            reason: stage_reason_for_facts(facts, reconciled, &stage.id),
+        });
+    }
+    let stage = builder_stage(plan)?;
+    let reason = if stage_running_current(facts, reconciled, &stage.id) {
+        ProduceReason::AlreadyRunning
+    } else {
+        ProduceReason::IntegrationRepair {
+            evidence: evidence.clone(),
+        }
+    };
+    Some(Producer::Stage {
+        stage: stage.id.clone(),
+        input: StageInput::ShipCandidate,
+        reason,
+    })
+}
+
+/// M5 出關 P10b（sol 審查 E）：ship eligibility 的 `IntegrationEvidenceFailed`。plan 釘了 ship-required
+/// integration gate、卻沒有對應 integration AC 時才到達；gate stage 依失敗 evidence 的 gate identity
+/// 找（`integration_stage`），不依賴 AC mapping，其餘與 criteria 迴圈相同。
+fn unmapped_gate_failure(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    plan: &Plan,
+    evidence: &EvidenceId,
+) -> Option<Producer> {
+    let gate_stage = facts
+        .evidence
+        .iter()
+        .find(|item| &item.id == evidence)
+        .and_then(|failed| match &failed.producer {
+            EvidenceProducer::Gate { identity } => integration_stage(plan, facts, *identity),
+            _ => None,
+        });
+    integration_failure_producer(facts, reconciled, plan, evidence, gate_stage)
+}
+
+/// 該 stage 是否有 current、仍 Launched 且輸入仍有效的 job（`reconciled.running_current`）。
+/// process tree 已結束但 harvest 尚未收取的 job 仍在其中。
+fn stage_running_current(facts: &ClaimFacts, reconciled: &Reconciled, stage: &StageId) -> bool {
+    reconciled.running_current.iter().any(|reference| {
+        facts
+            .jobs
+            .iter()
+            .any(|job| job.r#ref == *reference && job.stage == *stage)
+    })
+}
+
 fn stage_reason_for_facts(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
     stage: &StageId,
 ) -> ProduceReason {
-    if reconciled.running_current.iter().any(|reference| {
-        facts
-            .jobs
-            .iter()
-            .any(|job| job.r#ref == *reference && job.stage == *stage)
-    }) {
+    if stage_running_current(facts, reconciled, stage) {
         return ProduceReason::AlreadyRunning;
     }
     let fallback = match latest_stage_failure(facts, stage) {
-        Some((class, _)) if class.recovery() == Recovery::Retry => ProduceReason::Retry,
+        Some((class, failed_attempt))
+            if stage_failure_recovery(facts, &class, &failed_attempt) == Recovery::Retry =>
+        {
+            ProduceReason::Retry
+        }
         Some((class, failed_attempt)) if class.recovery() == Recovery::Semantic => {
             ProduceReason::SemanticRepair { failed_attempt }
         }
@@ -6138,6 +7163,66 @@ fn stage_reason_for_facts(
     } else {
         fallback
     }
+}
+
+/// owner R61（issue #38）：gate 偶發失敗後，builder 判斷不需修改時改派 gate 重跑，不再派 builder。
+/// 三項全部成立才重跑：
+/// 1. 失敗的 evidence 由 Gate 產生；
+/// 2. builder stage 最新 attempt 已結束，最新結果依 harvest 的同一判定（`harvest_acceptance`，含 job 仍為
+///    current）是 Applied 且 Completed，並有該 attempt 的 `CandidateNotRetained`（沒有新 commit，或 #40 的
+///    相同 tree）；harvest 改判 Failed 或 HistoryOnly 的拒收輸出不算；
+/// 3. 該 decision 的序號大於這份 evidence 的 `evidence_seq`；查不到 evidence 序號時 fail-closed。
+///
+/// gate 再失敗會產生較新的 evidence，條件 3 失效而回到 builder；每次無變更仍計一次 build 重試，
+/// 所以 gate 最多跑 1＋retry_limit 次。
+fn gate_rerun_after_unchanged_builder(
+    facts: &ClaimFacts,
+    plan: &Plan,
+    evidence: &EvidenceId,
+) -> bool {
+    let Some(failed) = facts.evidence.iter().find(|value| &value.id == evidence) else {
+        return false;
+    };
+    if !matches!(failed.producer, EvidenceProducer::Gate { .. }) {
+        return false;
+    }
+    let Some(evidence_seq) = facts.evidence_seq.get(evidence) else {
+        return false;
+    };
+    let Some(builder) = builder_stage(plan) else {
+        return false;
+    };
+    let Some(latest) = facts
+        .jobs
+        .iter()
+        .filter(|job| job.stage == builder.id && job.persona == Persona::Builder)
+        .max_by_key(|job| job.r#ref.attempt)
+    else {
+        return false;
+    };
+    if !matches!(latest.state, JobState::Terminal { .. }) {
+        return false;
+    }
+    let applied_completed = facts
+        .pending_results
+        .iter()
+        .filter(|result| result.binding.job == latest.r#ref)
+        .max_by_key(|result| result.result_seq)
+        .is_some_and(|result| {
+            matches!(result.outcome, JobOutcome::Completed { .. })
+                && matches!(
+                    crate::agent::harvest_acceptance(latest, result),
+                    crate::job::ResultAcceptance::Applied
+                )
+        });
+    applied_completed
+        && facts.decisions.iter().any(|decision| {
+            decision.seq > *evidence_seq
+                && matches!(
+                    &decision.kind,
+                    DecisionKind::CandidateNotRetained { job, .. } if job == &latest.r#ref
+                )
+        })
 }
 
 fn latest_builder_output_not_retained(facts: &ClaimFacts, stage: &StageId) -> bool {
@@ -6218,6 +7303,19 @@ fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureC
     latest.3.map(|failure| (failure, latest.2))
 }
 
+fn stage_failure_recovery(
+    facts: &ClaimFacts,
+    class: &FailureClass,
+    failed_attempt: &JobRef,
+) -> Recovery {
+    if *class == FailureClass::Sandbox && facts.isolation_retried_attempts.contains(failed_attempt)
+    {
+        Recovery::Retry
+    } else {
+        class.recovery()
+    }
+}
+
 fn planner_stage(facts: &ClaimFacts) -> Stage {
     facts
         .plan
@@ -6250,6 +7348,9 @@ fn bootstrap_stage(id: StageId) -> Stage {
 ///   PlanStale）或沒有 planner stage → `bootstrap_stage`。
 /// - 其他 → None。
 pub fn stage_for_ready_job(facts: &ClaimFacts, stage_id: &StageId) -> Option<Stage> {
+    if let Some((plan, _)) = plan_review::plan_for_stage(facts, stage_id) {
+        return Some(plan_review::review_stage(&plan));
+    }
     let planning = stage_id.0 == StageId::PLANNING;
     let is_planner = |stage: &Stage| {
         stage.persona == Persona::Planner && stage.outputs.contains(&StageOutput::Plan)
@@ -6384,15 +7485,51 @@ fn source_identity<'a>(
         .map(|candidate| &candidate.identity)
 }
 
+/// Why a ship candidate cannot be formed from the current source right now.
+enum ShipSourceUnavailable {
+    /// The history query completed and found no commit for the candidate identity.
+    Missing,
+    /// The history query itself failed (git subprocess or parsing). No verdict about the
+    /// candidate; the next tick retries.
+    QueryFailed(String),
+}
+
+/// R102-F20: a failed query waits for the next tick (`WaitQueueTurn`, rendered as the existing
+/// merge-queue wait) with a diagnostic; only a completed query with no match keeps the
+/// deterministic "unavailable" diagnostic that can end in `NoLegalPath`.
+fn note_ship_source_unavailable(
+    unavailable: ShipSourceUnavailable,
+    missing_message: &str,
+    producers: &mut Vec<Producer>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match unavailable {
+        ShipSourceUnavailable::Missing => {
+            diagnostics.push(Diagnostic::ResourcePolicy(missing_message.into()));
+        }
+        ShipSourceUnavailable::QueryFailed(error) => {
+            diagnostics.push(Diagnostic::ResourcePolicy(format!(
+                "git history query failed; retrying on the next tick: {error}"
+            )));
+            producers.push(Producer::WaitQueueTurn);
+        }
+    }
+}
+
 fn form_ship_producer(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
     git: &dyn GitHistoryPort,
     source: &CandidateId,
-) -> Option<Producer> {
-    let source_commit =
-        source_identity(facts, source).and_then(|identity| git.commit_of_candidate(identity))?;
-    Some(Producer::Git(GitOperationIntent::FormShipCandidate {
+) -> Result<Producer, ShipSourceUnavailable> {
+    let source_commit = match source_identity(facts, source)
+        .map(|identity| git.commit_of_candidate_checked(identity))
+    {
+        Some(Ok(Some(commit))) => commit,
+        Some(Err(error)) => return Err(ShipSourceUnavailable::QueryFailed(error)),
+        Some(Ok(None)) | None => return Err(ShipSourceUnavailable::Missing),
+    };
+    Ok(Producer::Git(GitOperationIntent::FormShipCandidate {
         source: source.clone(),
         source_commit,
         target: TargetTip {
@@ -6425,7 +7562,16 @@ fn input_manifest(
             Digest::of("missing-skill-list"),
         ),
     };
+    // r7c（(i)）：spawned 子 claim 的子產出經 child_inputs（integrator stage 宣告的全部名稱），
+    // candidate_input＝None；無 spawn 列的 legacy 照舊取該子 claim 的 terminal candidate。
+    let child_inputs = match stage_input {
+        StageInput::ChildOutput(name) => {
+            child_input_readiness(facts, &integrator_child_names(stage, name))
+        }
+        StageInput::Spec | StageInput::CurrentCandidate | StageInput::ShipCandidate => None,
+    };
     let candidate_input = match stage_input {
+        StageInput::ChildOutput(_) if child_inputs.is_some() => None,
         StageInput::ChildOutput(name) => facts
             .children
             .iter()
@@ -6472,7 +7618,8 @@ fn input_manifest(
             }
         }),
     };
-    let seed_inputs = stage_seed_inputs(facts, stage);
+    let seed_inputs = plan_review::stage_seeds(facts, &stage.id)
+        .unwrap_or_else(|| stage_seed_inputs(facts, stage));
     let manifest = InputManifest {
         skill_list_digest: list_digest,
         required_skill_digests,
@@ -6481,6 +7628,11 @@ fn input_manifest(
         ship_candidate_input,
         memory_bundle: None,
         expected_build,
+        child_inputs: child_inputs
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, readiness)| Some((name, readiness.ok()?)))
+            .collect(),
     };
     let manifest = InputManifest::new(manifest, &list)?;
     crate::job::input_manifest_covers_stage_with_adopted(
@@ -6534,6 +7686,9 @@ fn stage_seed_inputs(facts: &ClaimFacts, stage: &Stage) -> BTreeMap<String, Dige
 }
 
 fn stage_persona(facts: &ClaimFacts, stage: &StageId) -> Persona {
+    if plan_review::plan_for_stage(facts, stage).is_some() {
+        return Persona::Reviewer;
+    }
     facts
         .plan
         .as_ref()
@@ -6581,6 +7736,14 @@ fn model_independent_for_stage(
     stage: &Stage,
     model: &AgentModel,
 ) -> bool {
+    if let Some((_, planner)) = plan_review::plan_for_stage(facts, &stage.id) {
+        return m5_tier_exclusion(facts, source, stage, model).is_none()
+            && plan_review::independent(facts, &planner.agent_model, model);
+    }
+    // pi API fallback 與 next_available_model 直接呼叫本函式、不經 model_independent。
+    if m5_tier_exclusion(facts, source, stage, model).is_some() {
+        return false;
+    }
     if !model_independent_for_facts(facts, source, stage.persona, model) {
         return false;
     }
@@ -6625,7 +7788,7 @@ fn model_independent_for_stage(
                     .plan
                     .as_ref()
                     .and_then(|plan| plan.acceptance_mapping.get(&criterion.id)),
-                Some(AcceptanceProducer::Stage(mapped_stage)) if mapped_stage == &stage.id
+                Some(AcceptanceProducer::Stage(mapped_stage)) if crate::plan::review_stage_serves(&facts.workflow, mapped_stage, &stage.id)
             )
         })
         .filter(|criterion| {
@@ -6781,6 +7944,7 @@ fn next_available_model(
         .allowed_agent_models
         .iter()
         .filter(|model| *model != unavailable)
+        .filter(|model| !crate::agent::harness_owner_disabled(facts, &model.harness))
         .filter(|model| {
             model_independent_for_stage(
                 facts,
@@ -7023,19 +8187,47 @@ fn candidate_depends_on_contract_violation(
     })
 }
 
-fn resource_capacity_wait(facts: &ClaimFacts, model: &AgentModel) -> Option<WaitingCondition> {
-    if facts.resources.running_jobs_global >= facts.authorization.max_concurrent_jobs_global {
+fn resource_capacity_wait(
+    facts: &ClaimFacts,
+    model: &AgentModel,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<WaitingCondition> {
+    if crate::measurement::ProviderClassKind::for_model(model, &facts.resources.provider_of_model)
+        .is_none()
+    {
+        diagnostics.push(Diagnostic::ResourcePolicy(format!(
+            "pi profile 缺失、重複或不合法：{}",
+            model.model
+        )));
         return Some(WaitingCondition::AgentCapacity);
     }
-    if facts
-        .resources
-        .running_jobs_per_subscription
-        .get(&model.harness)
-        .copied()
-        .unwrap_or(0)
-        >= facts.authorization.max_concurrent_jobs_per_subscription
-    {
+    let (global, per_subscription, per_provider) = m5_actual_limit_hook(facts, model);
+    if facts.resources.running_jobs_global >= global {
         return Some(WaitingCondition::AgentCapacity);
+    }
+    if let Some(limit) = per_subscription {
+        if facts
+            .resources
+            .running_jobs_per_subscription
+            .get(&model.harness)
+            .copied()
+            .unwrap_or(0)
+            >= limit
+        {
+            return Some(WaitingCondition::AgentCapacity);
+        }
+    }
+    if let Some((provider, limit)) = per_provider {
+        if facts
+            .resources
+            .running_jobs_per_provider
+            .get(&provider)
+            .copied()
+            .unwrap_or(0)
+            >= limit
+        {
+            return Some(WaitingCondition::AgentCapacity);
+        }
     }
     (facts.resources.workspace_capacity == 0).then_some(WaitingCondition::WorkspaceCapacity)
 }
@@ -7122,6 +8314,8 @@ mod wp7_tests {
                 BlockedReason::RequiredSkillInvalid { .. } => "required_skill_invalid",
                 BlockedReason::RequiredSkillMissing { .. } => "required_skill_missing",
                 BlockedReason::NoLegalPath { .. } => "no_legal_path",
+                BlockedReason::ChildClaim { .. } => "child_claim",
+                BlockedReason::IsolationIncident { .. } => "isolation_incident",
             }
         }
 
@@ -7242,6 +8436,89 @@ mod wp15_resource_tests {
     use thala_testkit::builders::ClaimFactsBuilder;
 
     #[test]
+    fn s12a_litellm_capacity_preserves_local_and_configured_limits() {
+        use crate::agent::{ApiEndpointKind, ApiProfileRecord};
+        use crate::budget::{BudgetUnitKind, Units};
+        let model = AgentModel {
+            harness: "pi".into(),
+            model: "litellm-model".into(),
+        };
+        let profiles = vec![ApiProfileRecord {
+            profile: "litellm".into(),
+            endpoint: ApiEndpointKind::LiteLlm,
+            base_url: "https://example.invalid".into(),
+            models: vec![model.model.clone()],
+            key_file: "pi/litellm".into(),
+            unit_kind: BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: BTreeMap::new(),
+        }];
+        let mut facts: ClaimFacts = serde_json::from_value(
+            serde_json::to_value(ClaimFactsBuilder::new("litellm-capacity").build()).unwrap(),
+        )
+        .unwrap();
+        facts.resources.workspace_capacity = 10;
+        facts.authorization.max_concurrent_jobs_global = 3;
+        facts.authorization.max_concurrent_jobs_per_subscription = 2;
+        facts.resources.provider_of_model = crate::measurement::provider_of(&model, &profiles)
+            .map(|class| (model.clone(), class))
+            .into_iter()
+            .collect();
+        for limits in [
+            None,
+            Some(crate::resource::ConcurrencyLimitRecord {
+                global: 3,
+                default_per_subscription: 2,
+                per_subscription: BTreeMap::new(),
+                per_provider: BTreeMap::from([(crate::trial::ProviderKind::Anthropic, 0)]),
+            }),
+        ] {
+            facts.resources.concurrency_limits = limits;
+            facts.resources.running_jobs_global = 1;
+            facts.resources.running_jobs_per_subscription = BTreeMap::from([("pi".into(), 1)]);
+            assert_eq!(
+                resource_capacity_wait(&facts, &model, &mut Vec::new()),
+                None,
+                "合法 LiteLLM 可派工"
+            );
+            facts.resources.running_jobs_global = 3;
+            assert_eq!(
+                resource_capacity_wait(&facts, &model, &mut Vec::new()),
+                Some(WaitingCondition::AgentCapacity)
+            );
+            facts.resources.running_jobs_global = 1;
+            facts
+                .resources
+                .running_jobs_per_subscription
+                .insert("pi".into(), 2);
+            assert_eq!(
+                resource_capacity_wait(&facts, &model, &mut Vec::new()),
+                Some(WaitingCondition::AgentCapacity)
+            );
+        }
+    }
+
+    #[test]
+    fn s12a_missing_pi_profile_is_diagnosed_and_fails_closed() {
+        let facts: ClaimFacts = serde_json::from_value(
+            serde_json::to_value(ClaimFactsBuilder::new("missing-profile").build()).unwrap(),
+        )
+        .unwrap();
+        let model = AgentModel {
+            harness: "pi".into(),
+            model: "missing".into(),
+        };
+        let mut diagnostics = Vec::new();
+        assert_eq!(
+            resource_capacity_wait(&facts, &model, &mut diagnostics),
+            Some(WaitingCondition::AgentCapacity)
+        );
+        assert!(diagnostics.iter().any(|diagnostic| matches!(diagnostic,
+            crate::next_step::Diagnostic::ResourcePolicy(message) if message.contains("profile") && message.contains("missing"))));
+    }
+
+    #[test]
     fn per_subscription_capacity_uses_the_harness_identity_key() {
         let encoded = serde_json::to_value(ClaimFactsBuilder::new("subscription-key").build())
             .expect("testkit facts serialize");
@@ -7271,7 +8548,7 @@ mod wp15_resource_tests {
         facts.resources.workspace_capacity = 10;
 
         assert_eq!(
-            resource_capacity_wait(&facts, &model),
+            resource_capacity_wait(&facts, &model, &mut Vec::new()),
             Some(WaitingCondition::AgentCapacity)
         );
     }
@@ -11609,6 +12886,158 @@ mod wp5_domain_rule_tests {
         }
     }
 
+    fn sandbox_failure_facts() -> (ClaimFacts, crate::job::Job) {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            1,
+        );
+        add_claim_budget(&mut facts);
+        facts.candidates.clear();
+        facts.evidence.clear();
+        facts.candidate_refs.clear();
+        facts.candidate_touched_paths.clear();
+        facts.pending_results.clear();
+        let mut job = facts
+            .jobs
+            .iter()
+            .find(|job| job.stage == StageId::from("build"))
+            .expect("accepted candidate fixture has its builder job")
+            .clone();
+        facts.jobs.retain(|candidate| candidate.r#ref == job.r#ref);
+        let runtime = crate::job::RuntimeEnvelope {
+            runtime_instance_id: "m5-sandbox-retry-runtime".into(),
+            pid: 31,
+            process_start_time: 32,
+            process_group_id: 31,
+            nonce: "m5-sandbox-retry-nonce".into(),
+        };
+        job.state = JobState::Terminal { collected: true };
+        job.last_runtime_envelope = Some(runtime.clone());
+        facts.jobs[0] = job.clone();
+        facts.pending_results.push(JobResult {
+            binding: crate::job::JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: runtime.runtime_instance_id,
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: None,
+            },
+            outcome: JobOutcome::Failed(FailureClass::Sandbox),
+            used_skills: Vec::new(),
+            result_seq: Seq(500),
+            terminal_exit: None,
+        });
+        (facts, job)
+    }
+
+    #[test]
+    fn m5_wp8_retry_resolved_sandbox_failure_dispatches_next_stage_attempt() {
+        let (mut facts, job) = sandbox_failure_facts();
+        facts.isolation_retried_attempts.insert(job.r#ref.clone());
+        let tip = facts.merge_queue.current_tip.clone();
+        let git = TestGit {
+            tip: Some(tip.clone()),
+            history: BTreeSet::from([tip]),
+            ..TestGit::default()
+        };
+
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("retry-resolved sandbox failure should remain open");
+        };
+        assert!(
+            step.trace.producers.iter().any(|producer| matches!(
+                producer,
+                Producer::Stage { stage, reason: ProduceReason::Retry, .. }
+                    if stage == &job.stage
+            )),
+            "sandbox retry should retain its stage and Retry reason: {step:#?}"
+        );
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(ready)
+                    if ready.stage == job.stage && ready.attempt == job.r#ref.attempt + 1
+            )),
+            "sandbox retry should dispatch the next same-stage attempt: {step:#?}"
+        );
+        assert!(
+            !step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::AskMainAgent(Question::ResolveBlocked(_))
+            )),
+            "retry-resolved sandbox failure must not ask ResolveBlocked: {step:#?}"
+        );
+    }
+
+    #[test]
+    fn m5_wp8_unresolved_sandbox_failure_remains_blocked() {
+        let (facts, job) = sandbox_failure_facts();
+        let tip = facts.merge_queue.current_tip.clone();
+        let git = TestGit {
+            tip: Some(tip.clone()),
+            history: BTreeSet::from([tip]),
+            ..TestGit::default()
+        };
+
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("unresolved sandbox failure should remain open");
+        };
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::JobRecoveryBlocked(FailureClass::Sandbox)
+                }
+            )),
+            "unresolved sandbox failure must remain blocked: {step:#?}"
+        );
+        assert!(
+            !step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(ready) if ready.stage == job.stage
+            )),
+            "unresolved sandbox failure must not dispatch another attempt: {step:#?}"
+        );
+    }
+
+    #[test]
+    fn m5_wp8_retry_resolved_sandbox_failure_obeys_attempt_limit() {
+        let (mut facts, job) = sandbox_failure_facts();
+        facts.isolation_retried_attempts.insert(job.r#ref.clone());
+        facts.authorization.retry_limit = 1;
+        let tip = facts.merge_queue.current_tip.clone();
+        let git = TestGit {
+            tip: Some(tip.clone()),
+            history: BTreeSet::from([tip]),
+            ..TestGit::default()
+        };
+
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("retry-exhausted sandbox failure should remain open");
+        };
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::RetryExhausted(stage)
+                } if stage == &job.stage
+            )),
+            "retry limit must retain the existing RetryExhausted behavior: {step:#?}"
+        );
+        assert!(
+            !step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(ready) if ready.stage == job.stage
+            )),
+            "retry-exhausted sandbox failure must not dispatch another attempt: {step:#?}"
+        );
+    }
+
     #[test]
     fn m3_wp10_builder_process_crash_retries_same_stage_attempt() {
         let mut facts = workflow_facts(
@@ -11848,5 +13277,312 @@ mod wp5_domain_rule_tests {
             "GenerateSelect must retain its existing builder producer: {:#?}",
             producer_trace.0
         );
+    }
+
+    fn wp16_spawn_record(
+        parent: &ClaimId,
+        child: &ClaimId,
+        name: &str,
+    ) -> crate::child_claim::ChildClaimSpawnRecord {
+        crate::child_claim::ChildClaimSpawnRecord {
+            child: child.clone(),
+            parent: parent.clone(),
+            name: crate::ids::ChildName::from(name),
+            source: crate::child_claim::ChildAuthorizationSourceKind::ParentAllowance,
+            decision: DecisionId::from("wp16-child-authorized"),
+            child_authorization_digest: Digest::of("wp16-child-authorization"),
+            parent_authorization_version: 1,
+            budget_units: Units(30),
+            parent_reservation: crate::ids::ReservationId::from(format!("hold:{child}")),
+            intent_digest: Digest::of("wp16-child-intent"),
+            recorded_unix: 1,
+            recorded_seq: Seq(1),
+        }
+    }
+
+    fn wp16_make_child_output_ready(facts: &mut ClaimFacts) {
+        let source = facts.candidates[0].id.clone();
+        let operation = OperationId::from("wp16-create-candidate-ref");
+        facts.plan.as_mut().unwrap().required_closing_operations =
+            BTreeSet::from([GitOperationKind::CreateCandidateRef]);
+        facts
+            .authorization
+            .allowed_git_operations
+            .insert(GitOperationKind::CreateCandidateRef);
+        facts
+            .candidate_refs
+            .push(crate::candidate::CandidateRefRecord {
+                claim: facts.claim.id.clone(),
+                candidate: source.clone(),
+                ref_name: "refs/thala/candidates/wp16".into(),
+                created_by: operation.clone(),
+                recycled_by: None,
+                retain_until_unix: None,
+            });
+        facts.git_operations.push(GitOperation {
+            id: operation,
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(CommitId::from("source-commit")),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree"))),
+            ship_candidate: None,
+            candidate: Some(source),
+            child_candidate: None,
+            requested_seq: Seq(300),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: Seq(301),
+            }),
+        });
+    }
+
+    fn wp16_parent_with_child_output(
+        integrated_children: usize,
+        queued: bool,
+    ) -> (ClaimFacts, TestGit) {
+        let (mut git, _, t0, _) = target_history();
+        git.tip = Some(t0.clone());
+        let mut facts = resync_facts();
+        facts.merge_queue.current_tip = t0.clone();
+        ship_candidate_with_gate_passes(&mut facts, &t0, None);
+        facts.merge_queue.position = queued.then_some(0);
+        facts.merge_queue.is_head = queued;
+        let child = ClaimId::from("parent+research");
+        let second_child = ClaimId::from("parent+analysis");
+        let research = crate::ids::ChildName::from("research");
+        let analysis = crate::ids::ChildName::from("analysis");
+        let research_output = CandidateId::from("research-output");
+        let analysis_output = CandidateId::from("analysis-output");
+        facts.child_spawns = vec![
+            wp16_spawn_record(&facts.claim.id, &child, "research"),
+            wp16_spawn_record(&facts.claim.id, &second_child, "analysis"),
+        ];
+        facts.children = vec![
+            crate::facts::ChildClaimFact {
+                id: child.clone(),
+                name: research.clone(),
+                closure: None,
+                terminal_candidate: None,
+            },
+            crate::facts::ChildClaimFact {
+                id: second_child.clone(),
+                name: analysis.clone(),
+                closure: None,
+                terminal_candidate: None,
+            },
+        ];
+        facts.child_outputs.insert(child, research_output.clone());
+        facts.child_outputs.insert(second_child, analysis_output);
+        let plan = facts.plan.as_mut().expect("development plan");
+        let integrator = plan
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == StageId::from("build"))
+            .expect("builder stage");
+        integrator
+            .inputs
+            .push(StageInput::ChildOutput(research.clone()));
+        integrator
+            .inputs
+            .push(StageInput::ChildOutput(analysis.clone()));
+        let first_criterion = facts.spec.acceptance_criteria[0].id.clone();
+        let second_criterion = facts.spec.acceptance_criteria[1].id.clone();
+        plan.acceptance_mapping.insert(
+            first_criterion,
+            AcceptanceProducer::ChildClaim(research.clone()),
+        );
+        plan.acceptance_mapping
+            .insert(second_criterion, AcceptanceProducer::ChildClaim(analysis));
+
+        if integrated_children > 0 {
+            let source = facts.candidates[0].id.clone();
+            let candidate = facts
+                .candidates
+                .iter_mut()
+                .find(|candidate| candidate.id == source)
+                .unwrap();
+            let CandidateOrigin::JobOutput(job_ref) = &candidate.lineage.origin else {
+                panic!("fixture candidate must be a JobOutput");
+            };
+            let job_ref = job_ref.clone();
+            let job = facts
+                .jobs
+                .iter_mut()
+                .find(|job| job.r#ref == job_ref)
+                .unwrap();
+            job.input.child_inputs.insert(research, research_output);
+            if integrated_children > 1 {
+                job.input.child_inputs.insert(
+                    crate::ids::ChildName::from("analysis"),
+                    CandidateId::from("analysis-output"),
+                );
+            }
+        }
+        (facts, git)
+    }
+
+    #[test]
+    fn m5_wp16_ready_child_does_not_resync_when_target_moves() {
+        let (git, _, _, t1) = target_history();
+        let mut facts = resync_facts();
+        facts.merge_queue.current_tip = t1.clone();
+        facts.merge_queue.position = None;
+        facts.merge_queue.is_head = false;
+        ship_candidate_with_gate_passes(&mut facts, &t1, None);
+        wp16_make_child_output_ready(&mut facts);
+        let child = ClaimId::from("parent+research");
+        facts.spawn_record = Some(wp16_spawn_record(
+            &ClaimId::from("parent"),
+            &child,
+            "research",
+        ));
+        facts.parent_declares_child_output = Some(true);
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("ready child remains open");
+        };
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Waiting(WaitingCondition::ParentIntegration(parent)) if parent == &ClaimId::from("parent")
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::Resync { .. })
+        )));
+    }
+
+    #[test]
+    fn m5_wp16_queued_child_leaves_merge_queue() {
+        let (mut git, _, _, t1) = target_history();
+        let mut facts = resync_facts();
+        facts.merge_queue.current_tip = t1.clone();
+        ship_candidate_with_gate_passes(&mut facts, &t1, None);
+        wp16_make_child_output_ready(&mut facts);
+        facts.merge_queue.position = Some(0);
+        facts.merge_queue.is_head = true;
+        let child = ClaimId::from("parent+research");
+        facts.spawn_record = Some(wp16_spawn_record(
+            &ClaimId::from("parent"),
+            &child,
+            "research",
+        ));
+        facts.parent_declares_child_output = Some(true);
+        git.tip = Some(t1);
+
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("queued child remains open");
+        };
+        assert_eq!(
+            step.trace.queue_event,
+            Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()))
+        );
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Waiting(WaitingCondition::ParentIntegration(parent)) if parent == &ClaimId::from("parent")
+        )));
+    }
+
+    #[test]
+    fn m5_wp16_parent_not_enqueued_until_all_child_outputs_integrated() {
+        let (facts, git) = wp16_parent_with_child_output(1, false);
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("parent remains open");
+        };
+        assert_ne!(
+            step.trace.queue_event,
+            Some(MergeQueueEvent::ClaimReady {
+                claim: facts.claim.id.clone(),
+                seq: facts.observed_seq,
+            })
+        );
+
+        let (all_integrated, git) = wp16_parent_with_child_output(2, false);
+        let Derivation::Continue(step) =
+            derive_next_step(&all_integrated, &git, &DeterministicFallback)
+        else {
+            panic!("fully integrated parent remains open for merge");
+        };
+        assert!(matches!(
+            step.trace.queue_event,
+            Some(MergeQueueEvent::ClaimReady { claim, .. }) if claim == all_integrated.claim.id
+        ));
+    }
+
+    #[test]
+    fn m5_wp16_queued_parent_leaves_queue_when_child_output_changes() {
+        let (facts, git) = wp16_parent_with_child_output(1, true);
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("parent remains open");
+        };
+        assert_eq!(
+            step.trace.queue_event,
+            Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()))
+        );
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::Merge(_))
+        )));
+    }
+
+    #[test]
+    fn m5_wp16_rejected_child_still_blocks_parent_child_not_done() {
+        let (mut facts, git) = wp16_parent_with_child_output(0, true);
+        facts.children[0].closure = Some(Closure::Reject {
+            reason: NonEmptyString::new("child failed").unwrap(),
+            decided_by: DecisionId::from("child-reject"),
+        });
+        facts.child_outputs.clear();
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("parent remains blocked");
+        };
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::ChildClaim {
+                    reason: crate::child_claim::ChildClaimRefusalReason::ChildNotDone { .. },
+                    ..
+                }
+            }
+        )));
+    }
+
+    #[test]
+    fn m5_wp16_child_with_undeclared_output_is_blocked_and_not_queued() {
+        let (mut git, _, _, t1) = target_history();
+        let mut facts = resync_facts();
+        facts.merge_queue.current_tip = t1.clone();
+        ship_candidate_with_gate_passes(&mut facts, &t1, None);
+        let child = ClaimId::from("parent+research");
+        facts.spawn_record = Some(wp16_spawn_record(
+            &ClaimId::from("parent"),
+            &child,
+            "research",
+        ));
+        facts.parent_declares_child_output = Some(false);
+        git.tip = Some(t1);
+
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("undeclared output blocks the child");
+        };
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked { reason: BlockedReason::NoLegalPath { diagnostics } }
+                if diagnostics == &vec![Diagnostic::ResourcePolicy("父 plan 未宣告本子 claim 的 ChildOutput".into())]
+        )));
+        assert!(!matches!(
+            step.trace.queue_event,
+            Some(MergeQueueEvent::ClaimReady { .. })
+        ));
     }
 }

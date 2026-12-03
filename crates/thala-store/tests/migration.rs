@@ -17,6 +17,7 @@ const M2_SQL: &str = include_str!("../migrations/0002_m2.sql");
 const M3_SQL: &str = include_str!("../migrations/0003_m2_evidence_guards.sql");
 const M4_SQL: &str = include_str!("../migrations/0004_m3.sql");
 const M5_SQL: &str = include_str!("../migrations/0005_m4.sql");
+const M6_SQL: &str = include_str!("../migrations/0006_m5.sql");
 const MISSING_SCHEMA_COMPAT_SQL: &str = include_str!("fixtures/0006_missing_schema_compat.sql");
 const BROKEN_0002_SQL: &str =
     "CREATE TABLE broken_extra (id INTEGER PRIMARY KEY);\nTHIS IS NOT SQL;\n";
@@ -215,11 +216,11 @@ fn seed_v1_with_cross_table_references(
 }
 
 #[test]
-fn empty_database_migrates_to_user_version_5() {
+fn empty_database_migrates_to_user_version_6() {
     let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
     assert_eq!(user_version(&conn), 0, "fresh database starts at version 0");
     migrate(&mut conn).expect("migrate empty database");
-    assert_eq!(user_version(&conn), 5);
+    assert_eq!(user_version(&conn), 6);
 }
 
 #[test]
@@ -254,7 +255,7 @@ fn v4_database_migrates_to_v5_preserving_rows() {
 
     migrate(&mut conn).expect("migrate v4 database to v5");
 
-    assert_eq!(user_version(&conn), 5);
+    assert_eq!(user_version(&conn), 6);
     assert_eq!(names_of(&conn, "table"), set_of(TABLES));
     assert_eq!(names_of(&conn, "trigger"), set_of(TRIGGERS));
     for (table, columns, expected_count, expected_digest) in rows_before {
@@ -297,21 +298,21 @@ fn v4_database_migrates_to_v5_preserving_rows() {
 fn migration_runner_rejects_database_newer_than_binary() {
     let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
     migrate(&mut conn).expect("migrate to current version");
-    conn.pragma_update(None, "user_version", 6)
+    conn.pragma_update(None, "user_version", 7)
         .expect("mark newer schema");
 
     let error = migrate_with(&mut conn, MIGRATIONS, None)
-        .expect_err("a v5 binary must refuse a v6 database");
+        .expect_err("a v6 binary must refuse a v7 database");
     assert!(matches!(
         error,
         StoreError::SchemaNewerThanBinary {
-            db: 6,
-            max_known: 5
+            db: 7,
+            max_known: 6
         }
     ));
     assert_eq!(
         user_version(&conn),
-        6,
+        7,
         "refusal must not change the schema version"
     );
 }
@@ -337,7 +338,7 @@ fn migrate_with_seed_checks_foreign_keys_after_seed_and_rolls_back() {
     assert!(matches!(
         error,
         StoreError::ForeignKeyCheck {
-            version: 5,
+            version: 6,
             violations: 1
         }
     ));
@@ -365,7 +366,7 @@ fn migrate_with_seed_runs_when_no_migration_is_applied() {
 
     migrate_with(&mut conn, MIGRATIONS, Some(&seed))
         .expect("seed callback runs in the migration transaction even at current version");
-    assert_eq!(user_version(&conn), 5);
+    assert_eq!(user_version(&conn), 6);
     assert_eq!(
         conn.query_row("SELECT count(*) FROM volume_identity", [], |row| row
             .get::<_, i64>(0))
@@ -423,7 +424,11 @@ fn declares_schema_compat(sql: &str, version: u32) -> bool {
 fn table_names_equal_schema_tables_constant() {
     let conn = open_in_memory().expect("open_in_memory");
     assert_eq!(names_of(&conn, "table"), set_of(TABLES));
-    assert_eq!(TABLES.len(), 54, "M1～M3 的 34 張表加上 0005 的 20 張表");
+    assert_eq!(
+        TABLES.len(),
+        92,
+        "M1～M3 的 34 張表、0005 的 20 張表加上 0006 的 38 張表"
+    );
 }
 
 #[test]
@@ -456,7 +461,7 @@ fn migrate_is_idempotent_on_already_migrated_database() {
     migrate(&mut conn).expect("first migrate");
     let before = names_of(&conn, "table");
     migrate(&mut conn).expect("second migrate must be a no-op");
-    assert_eq!(user_version(&conn), 5);
+    assert_eq!(user_version(&conn), 6);
     assert_eq!(names_of(&conn, "table"), before);
 }
 
@@ -493,8 +498,8 @@ fn failed_first_migration_rolls_back_everything() {
 }
 
 #[test]
-fn shipped_migration_list_is_exactly_0001_0002_0003_0004_0005() {
-    assert_eq!(MIGRATIONS.len(), 5);
+fn shipped_migration_list_is_exactly_0001_to_0006() {
+    assert_eq!(MIGRATIONS.len(), 6);
     assert_eq!(MIGRATIONS[0].0, 1);
     assert_eq!(MIGRATIONS[0].1, INIT_SQL);
     assert_eq!(MIGRATIONS[1].0, 2);
@@ -505,6 +510,8 @@ fn shipped_migration_list_is_exactly_0001_0002_0003_0004_0005() {
     assert_eq!(MIGRATIONS[3].1, M4_SQL);
     assert_eq!(MIGRATIONS[4].0, 5);
     assert_eq!(MIGRATIONS[4].1, M5_SQL);
+    assert_eq!(MIGRATIONS[5].0, 6);
+    assert_eq!(MIGRATIONS[5].1, M6_SQL);
 }
 
 #[test]

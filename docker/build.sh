@@ -14,6 +14,9 @@ usage() {
 usage: docker/build.sh --target prod|ci-release|ci-test --tag IMAGE [--test-support]
 
 Builds one M4 image flavor with the versions locked in docker/versions.env.
+All flavors vendor the build source Cargo.lock for every target into /opt/thala/cargo-vendor.
+The image records cargo-vendor-lock.sha256, cargo-vendor-files.sha256 and cargo-vendor.digest
+under /opt/thala; rebuilding a T1 RC updates this offline dependency set together with code.
 Optional prod vendor input (O-02 agy), read from the environment:
   THALA_AGY_FILE + THALA_AGY_SHA256   local executable (e.g. the owner's installed agy)
   THALA_AGY_URL  + THALA_AGY_SHA256   download
@@ -126,6 +129,7 @@ build_args=(
   --build-arg "CLAUDE_VERSION=$CLAUDE_VERSION"
   --build-arg "AGY_VERSION=$AGY_VERSION"
   --build-arg "PI_VERSION=$PI_VERSION"
+  --build-arg "COPILOT_VERSION=$COPILOT_VERSION"
   --build-arg "GH_VERSION=$GH_VERSION"
   --build-arg "GH_LINUX_AMD64_SHA256=$GH_LINUX_AMD64_SHA256"
   --build-arg "GIT_MIN_VERSION=$GIT_MIN_VERSION"

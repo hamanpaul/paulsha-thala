@@ -1,0 +1,317 @@
+{
+  "freeze_digest": "9c6c2e7a559535f7be3e484465819a2afb0d1775fce4865ca5e35a1e884e1d76",
+  "schema_version": 1,
+  "source_repo": "hamanpaul/paulsha-thala",
+  "rc_build_id": "0000000000000000000000000000000000000000000000000000000000000000",
+  "target_repo": "hamanpaul/paulsha-thala",
+  "trial_branch": "m5-trial",
+  "inject_branch": "m5-inject",
+  "evidence_branch": "m5-evidence",
+  "base_commit": "0000000000000000000000000000000000000000",
+  "issue_registry_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "taxonomy_revision": "m5-taxonomy-1",
+  "counted_kinds": [
+    "manual_retry",
+    "manual_agent_switch",
+    "takeover",
+    "manual_git_fix",
+    "data_supplement",
+    "break_glass",
+    "forced_reconcile",
+    "bypass_override",
+    "malfunction_decision"
+  ],
+  "min_cohort_items": 3,
+  "wall_limit_secs": 172800,
+  "wall_clock_policy": "exclude_final_approval_wait",
+  "suspension_clock": "exclude_suspended",
+  "approval_wait_cap_secs": 43200,
+  "deduction_total_cap_secs": 86400,
+  "mean_intervention_max_milli": 1000,
+  "zero_intervention_min_milli": 750,
+  "cost_ratio_max_milli": 1500,
+  "statistic": "nearest_rank",
+  "regression_window_secs": 0,
+  "parallel_window_secs": 1800,
+  "parallel_min_active_claims": 3,
+  "parallel_gap_tolerance_secs": 300,
+  "price_table_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "control_group_schema_revision": "m5-control-1",
+  "size_rule_revision": "m5-size-1",
+  "route_version": "no_copilot",
+  "tier_set_revision": "",
+  "tier_set_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "command_map": [
+    {
+      "command": "exec intake open",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec drain",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec drain",
+      "flag_names": [
+        "--reason",
+        "--reopen"
+      ],
+      "kinds": [
+        "manual_retry"
+      ]
+    },
+    {
+      "command": "exec cancel",
+      "flag_names": [],
+      "kinds": [
+        "manual_retry",
+        "takeover"
+      ]
+    },
+    {
+      "command": "exec doctor",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec intake",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec intervene unclassified",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec submit",
+      "flag_names": [],
+      "kinds": [
+        "submission"
+      ]
+    },
+    {
+      "command": "exec trial freeze",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec trial reservation",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec trial lane open",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec release install",
+      "flag_names": [],
+      "kinds": [
+        "manual_git_fix",
+        "bypass_override"
+      ]
+    },
+    {
+      "command": "exec release promote",
+      "flag_names": [],
+      "kinds": [
+        "manual_git_fix",
+        "bypass_override"
+      ]
+    },
+    {
+      "command": "exec release rollback",
+      "flag_names": [],
+      "kinds": [
+        "manual_git_fix",
+        "bypass_override"
+      ]
+    },
+    {
+      "command": "exec trial parallel-window",
+      "flag_names": [],
+      "kinds": []
+    },
+    {
+      "command": "exec report",
+      "flag_names": [
+        "--cohort"
+      ],
+      "kinds": []
+    },
+    {
+      "command": "exec report",
+      "flag_names": [
+        "--finalize"
+      ],
+      "kinds": []
+    },
+    {
+      "command": "exec report",
+      "flag_names": [
+        "--evidence-draft"
+      ],
+      "kinds": []
+    }
+  ],
+  "envelope": {
+    "tokens_per_job_p90": 80,
+    "tokens_per_job_p90_by_route": {
+      "pi:gemini-4-argon": 200,
+      "claude:claude-haiku-5-5": 80,
+      "claude:claude-sonnet-5-5": 80
+    },
+    "per_harness": [
+      {
+        "harness": "pi",
+        "model": "gemini-4-argon",
+        "profile": "google-vertex",
+        "limit": {
+          "unit": "kilo_tokens",
+          "value": 10000
+        }
+      },
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5",
+        "profile": null,
+        "limit": {
+          "unit": "weekly_quota_basis_points",
+          "value": 10000
+        }
+      },
+      {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5",
+        "profile": null,
+        "limit": {
+          "unit": "weekly_quota_basis_points",
+          "value": 10000
+        }
+      }
+    ],
+    "claude_kilo_tokens_per_basis_point": [
+      [
+        {
+          "harness": "claude",
+          "model": "claude-haiku-5-5"
+        },
+        1000
+      ],
+      [
+        {
+          "harness": "claude",
+          "model": "claude-sonnet-5-5"
+        },
+        1000
+      ]
+    ],
+    "per_claim_job_max": 24,
+    "warn_basis_points": 8000,
+    "suspend_basis_points": 10000,
+    "max_consecutive_429": 6,
+    "cooldown_secs": 300,
+    "throttle_suspend_secs": 7200
+  },
+  "lane_caps": {
+    "coverage": 6,
+    "fault_injection": 14
+  },
+  "skip_cap": 1,
+  "break_glass_readiness_threshold": 2,
+  "rc_subset_fixtures": [
+    "F-SEC2",
+    "F-EGR8",
+    "m5_wp18_probe_sampler_smoke"
+  ],
+  "follow_up_issue_authors": [
+    "fixture-owner"
+  ],
+  "follow_up_check_max_age_secs": 86400,
+  "break_glass_event_gap_secs": 1800,
+  "child_allowance_cap": null,
+  "judgment_outbound_revision": "m5-outbound-1",
+  "measurement_input": {
+    "schema_version": 1,
+    "tier_set": {
+      "revision": "m5-owner-63",
+      "entries": [
+        {
+          "agent_model": {
+            "harness": "claude",
+            "model": "claude-haiku-5-5"
+          },
+          "tier": "tier1",
+          "evidence_source": "owner_assignment",
+          "evidence_revision": "m5-owner-63"
+        },
+        {
+          "agent_model": {
+            "harness": "pi",
+            "model": "gemini-4-argon"
+          },
+          "tier": "tier2",
+          "evidence_source": "owner_assignment",
+          "evidence_revision": "m5-owner-63"
+        },
+        {
+          "agent_model": {
+            "harness": "claude",
+            "model": "claude-sonnet-5-5"
+          },
+          "tier": "tier3",
+          "evidence_source": "owner_assignment",
+          "evidence_revision": "m5-owner-63"
+        }
+      ]
+    },
+    "planners": [
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5"
+      },
+      {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5"
+      }
+    ],
+    "builders": [
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5"
+      },
+      {
+        "harness": "pi",
+        "model": "gemini-4-argon"
+      }
+    ],
+    "reviewers": [
+      {
+        "harness": "pi",
+        "model": "gemini-4-argon"
+      },
+      {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5"
+      }
+    ],
+    "required_routes": [
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5"
+      },
+      {
+        "harness": "pi",
+        "model": "gemini-4-argon"
+      },
+      {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5"
+      }
+    ]
+  }
+}

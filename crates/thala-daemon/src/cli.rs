@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cli_m5::ops::{audit_ops_receipts_scoped, load_ops_actions};
 use crate::config::{load_config, DaemonConfig};
 use clap::{Args, Parser, Subcommand};
 use rusqlite::OptionalExtension;
@@ -15,19 +16,26 @@ use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::decision::{decision_for_answer, AnswerRecord, AnswerRequest, DecisionOrigin};
 use thala_domain::forge::{ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason};
 use thala_domain::ids::{AcceptanceCriterionId, BudgetId, ClaimId, JobId, Seq, SpecId};
+use thala_domain::intervention::{
+    InterventionKind, InterventionSourceKind, OperatorActionRecord, WitnessVerdict,
+};
 use thala_domain::job::{
     InspectOutcome, JobIsolation, JobRef, JobState, LaunchRecord, ProcessTreeRef, RuntimeEnvelope,
     RuntimeRecord,
 };
+use thala_domain::measurement::RegisteredIssueRecord;
 use thala_domain::projection::{
     DoctorEntry, DoctorKind, DoctorView, MonitorError, MonitorProtocolVersion, MonitorQuery,
-    MonitorReply, MonitorRequest, StatusView, SubmitRecord,
+    MonitorReply, MonitorRequest, StatusView, SubmitPlacementRecord, SubmitRecord,
 };
 use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::spec::{AcceptanceCriterion, JevTypedFields, Spec, VerificationKind};
 use thala_domain::workflow::{Workflow, WorkflowKind};
-use thala_store::connection::{Connection, StoreConnectionReceipt};
+use thala_store::connection::{Connection, StoreConnectionReceipt, StoreError};
+use thala_store::facts::{
+    load_intervention_follow_ups, load_intervention_retractions, load_interventions, witness_check,
+};
 
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
     (
@@ -94,6 +102,20 @@ enum Commands {
             help = "內建固定 smoke 的 claim id；只在 --smoke 且沒有 --file 時使用"
         )]
         claim_id: Option<String>,
+        #[arg(
+            long,
+            value_name = "L",
+            conflicts_with_all = ["smoke", "revise_spec", "revise_authorization"],
+            help = "M5：在提交交易內掛上已開啟的 lane（lane_id）"
+        )]
+        lane: Option<String>,
+        #[arg(
+            long,
+            value_name = "B",
+            conflicts_with_all = ["smoke", "revise_spec", "revise_authorization"],
+            help = "M5：spec 輸入，已 done 的非 development claim；可重複"
+        )]
+        spec_input: Vec<String>,
         #[command(flatten)]
         output: OutputOptions,
     },
@@ -142,6 +164,10 @@ enum Commands {
     },
     #[command(about = "檢查持久狀態與本機資源")]
     Doctor {
+        #[command(subcommand)]
+        subcommand: Option<DoctorSubcommand>,
+        #[arg(long, help = "出關 cleanup 判定（唯讀）")]
+        exit_gate: bool,
         #[arg(long, value_name = "JOB@ATTEMPT", help = "只重查程序樹，不寫入資料")]
         confirm_absent: Option<String>,
         #[arg(long, value_name = "TEXT", help = "重查原因")]
@@ -164,6 +190,14 @@ enum Commands {
     },
     #[command(flatten)]
     M4(crate::cli_m4::M4Command),
+    #[command(flatten)]
+    M5(crate::cli_m5::M5Command),
+}
+
+#[derive(Debug, Subcommand)]
+enum DoctorSubcommand {
+    #[command(about = "壓縮已彙總的 mutation audit 明細")]
+    CompactAudit(crate::cli_m5::doctor_compact::CompactAuditArgs),
 }
 
 #[derive(Debug, Default, Args)]
@@ -266,6 +300,13 @@ fn run_with_output(
             return 2;
         }
     };
+    // 能力握手只證明這個 binary 會簽收。讀設定或開 store 會把壞掉的設定誤判成舊版。
+    if let Commands::M5(command) = &cli.command {
+        if let Some(token) = command.ops_receipt_capability_token() {
+            let _ = writeln!(stdout, "{token}");
+            return 0;
+        }
+    }
     let config_path = cli
         .config
         .or_else(|| config_from_environment.map(PathBuf::from));
@@ -346,6 +387,8 @@ fn handle_command(
             revise_authorization,
             smoke,
             claim_id,
+            lane,
+            spec_input,
             output,
         } => submit(
             config,
@@ -354,7 +397,9 @@ fn handle_command(
             revise_authorization,
             smoke,
             claim_id,
+            submit_placement(lane, spec_input)?,
             output.text,
+            environment,
         ),
         Commands::Status {
             claim,
@@ -413,11 +458,24 @@ fn handle_command(
             output,
         } => cancel(config, &claim, &reason, output.text),
         Commands::Doctor {
+            subcommand,
+            exit_gate,
             confirm_absent,
             reason,
             strict,
             output,
         } => {
+            if exit_gate {
+                if subcommand.is_some() || confirm_absent.is_some() || reason.is_some() || strict {
+                    return Err(CliError::Input(
+                        "--exit-gate 不可搭配 doctor 子命令、--confirm-absent、--reason 或 --strict",
+                    ));
+                }
+                return crate::cli_m5::exit_gate::run(config, output.text);
+            }
+            if let Some(DoctorSubcommand::CompactAudit(args)) = subcommand {
+                return crate::cli_m5::doctor_compact::run(&args, config, environment);
+            }
             if strict && (confirm_absent.is_some() || reason.is_some()) {
                 return Err(CliError::Input("--strict 不可搭配 --confirm-absent"));
             }
@@ -435,7 +493,15 @@ fn handle_command(
                 if strict && doctor_has_error_detail(&doctor.entries) {
                     return Err(CliError::Rejected("doctor --strict 發現 error 項目"));
                 }
-                add_live_doctor_counts(config, &mut doctor)?;
+                add_live_doctor_counts(config, environment, &mut doctor)?;
+                if strict
+                    && doctor
+                        .entries
+                        .iter()
+                        .any(|entry| entry.detail.starts_with("error: worktree scan:"))
+                {
+                    return Err(CliError::Rejected("doctor --strict 無法完成 worktree 檢查"));
+                }
                 if output.text {
                     Ok(render_doctor_text(&doctor))
                 } else {
@@ -444,6 +510,7 @@ fn handle_command(
             }
         }
         Commands::M4(command) => command.run(config, environment),
+        Commands::M5(command) => command.run(config, environment),
         Commands::Refresh {
             agents,
             skills,
@@ -503,7 +570,7 @@ fn submit_builtin_smoke(
     let workflow = built_in_workflow(&record.workflow)?;
     let connection = open_checked_state(config)?;
     thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
-        .map_err(map_business_write_error)?;
+        .map_err(map_submit_write_error)?;
     if text {
         Ok(format!("已提交 claim：{}", record.claim))
     } else {
@@ -605,12 +672,15 @@ fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitReco
             require_plan_review_on_risk: false,
             blocked_ask_after_secs: None,
             same_uid_opt_in: false,
+            measurement_freeze: None,
+            child_claim_allowance: None,
         },
         budget,
         workflow: WorkflowKind::SatisfyUntilDone,
     })
 }
 
+#[allow(clippy::too_many_arguments)] // clap 的 Submit 旗標逐一傳入；placement 只在新提交使用（clap 互斥）。
 fn submit(
     config: &DaemonConfig,
     file: Option<PathBuf>,
@@ -618,7 +688,9 @@ fn submit(
     revise_authorization_claim: Option<String>,
     smoke: bool,
     claim_id: Option<String>,
+    placement: SubmitPlacementRecord,
     text: bool,
+    environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
     if smoke && file.is_none() {
         let Some(claim_id) = claim_id else {
@@ -662,9 +734,19 @@ fn submit(
     if smoke {
         thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
     } else {
-        thala_store::write::submit_claim(&connection, &record, &workflow)
+        // §4.13 同步清單 6：placement 與登記清單在同一提交交易內套用 validate_submit_m5。無凍結、無 lane、
+        // 無 spec input 時與 M4 相同（`submit_claim` 即以預設 placement 與空清單委派此入口）。
+        let registry = submit_issue_registry(environment, &connection, &record, &placement)?;
+        thala_store::write::submit_claim_m5(
+            &connection,
+            &record,
+            &workflow,
+            &placement,
+            &registry,
+            unix_now(),
+        )
     }
-    .map_err(map_business_write_error)?;
+    .map_err(map_submit_write_error)?;
     if text {
         Ok(format!("已提交 claim：{}", record.claim))
     } else {
@@ -672,6 +754,92 @@ fn submit(
             "claim": record.claim,
             "訊息": "已提交",
         }))
+    }
+}
+
+/// M5 提交位置（命令表 `thala submit --file C [--lane L] [--spec-input B]…`）：spec input 的 claim id
+/// 格式錯或重複為用法錯；lane 是否存在、開啟、未超 cap 由提交交易判定（REFUSED）。
+fn submit_placement(
+    lane: Option<String>,
+    spec_inputs: Vec<String>,
+) -> Result<SubmitPlacementRecord, CliError> {
+    let mut seen = BTreeSet::new();
+    for input in &spec_inputs {
+        validate_claim_id(input)?;
+        if !seen.insert(input.as_str()) {
+            return Err(CliError::Input("--spec-input 不可重複"));
+        }
+    }
+    Ok(SubmitPlacementRecord {
+        lane,
+        spec_inputs: spec_inputs.into_iter().map(ClaimId::from).collect(),
+    })
+}
+
+/// J14 凍結包在容器內的位置：`$THALA_HOST_ROOT/config` 的唯讀 bind（§1.6 J14；實作期修訂，WP4 review7 #4）。
+const FREEZE_BUNDLE_DIR: &str = "/etc/thala/m5-exit";
+const FREEZE_ISSUE_REGISTRY_FILE: &str = "issues.json";
+
+/// 登記順序判定用的登記清單（§5.3 第 2 點）：只在凍結有效、提交不帶 lane 且授權綁該凍結時讀取。
+/// 來源是 J14 凍結包的 `/etc/thala/m5-exit/issues.json`（與 freeze install 同一載體；實作期修訂，WP4 review7 #4），
+/// 內容必須等於凍結的 `issue_registry_digest`；讀不到或不符時回空清單——store 只接受已有 `rc_defect_added`
+/// 事件的 issue（fail-closed）。
+fn submit_issue_registry(
+    environment: &BTreeMap<String, String>,
+    connection: &Connection,
+    record: &SubmitRecord,
+    placement: &SubmitPlacementRecord,
+) -> Result<Vec<RegisteredIssueRecord>, CliError> {
+    if placement.lane.is_some() {
+        return Ok(Vec::new());
+    }
+    let Some((freeze, _)) = thala_store::facts::load_active_measurement_freeze(connection)
+        .map_err(|_| CliError::Store)?
+    else {
+        return Ok(Vec::new());
+    };
+    if record.authorization.measurement_freeze != Some(freeze.freeze_digest) {
+        return Ok(Vec::new());
+    }
+    let path = freeze_bundle_dir(environment).join(FREEZE_ISSUE_REGISTRY_FILE);
+    Ok(fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<RegisteredIssueRecord>>(&bytes).ok())
+        .filter(|registry| {
+            thala_domain::digest::Digest::of(registry) == freeze.issue_registry_digest
+        })
+        .unwrap_or_else(|| {
+            eprintln!(
+                "凍結包登記清單 {} 讀不到或與 issue_registry_digest 不符；只接受 RC 缺陷 issue",
+                path.display()
+            );
+            Vec::new()
+        }))
+}
+
+/// 凍結包目錄；test-support 可以 `THALA_TEST_M5_EXIT_DIR` 換成暫存目錄，測試不讀真實的 `/etc/thala`。
+fn freeze_bundle_dir(environment: &BTreeMap<String, String>) -> PathBuf {
+    #[cfg(feature = "test-support")]
+    if let Some(dir) = environment
+        .get("THALA_TEST_M5_EXIT_DIR")
+        .filter(|dir| !dir.trim().is_empty())
+    {
+        return PathBuf::from(dir);
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = environment;
+    PathBuf::from(FREEZE_BUNDLE_DIR)
+}
+
+/// 提交的 store 錯誤：M5 提交規則（凍結、lane、登記順序、spec input、smoke）的拒絕為 `REFUSED`（退出 3），
+/// 細節先印到 stderr；其餘沿用 [`map_business_write_error`]。
+fn map_submit_write_error(error: StoreError) -> CliError {
+    match error {
+        StoreError::InvalidData(message) if message.starts_with("REFUSED") => {
+            eprintln!("{message}");
+            CliError::Rejected("REFUSED")
+        }
+        error => map_business_write_error(error),
     }
 }
 
@@ -1046,9 +1214,124 @@ fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
     }
 }
 
-fn add_live_doctor_counts(config: &DaemonConfig, doctor: &mut DoctorView) -> Result<(), CliError> {
+/// 由 store facts 推導 witness／稽核的 doctor 項目（§6.6 第 4 點、§6.5、§4.13）。只讀，不寫列。
+///
+/// `witness_check` 在同一 read transaction 內比對；break-glass 的 follow-up 缺漏以 `intervention_follow_ups`
+/// 判定，已由 owner 沖銷的 witness 自動列除外（與 `violates_direct_rescue` 同口徑）。
+/// 每個項目雖以 `error:` 開頭，但本函式由 `add_live_doctor_counts` 在 `doctor --strict` 拒絕判斷之後
+/// 才追加（strict 拒絕只查 `reject_strict_doctor_file` 的 M4 `daemon-doctor.json`，維持 upgrade-image /
+/// rollback-image 閘門行為）；這些 witness／break-glass 項目的定稿阻擋改由 `report`／`doctor --exit-gate`
+/// 負責，不納入 `doctor --strict` 的拒絕條件。
+///
+/// `ops_actions` 為 `None` 時不做 ops 簽收比對（無可讀的 ops.jsonl）。
+pub fn store_doctor_entries(
+    connection: &Connection,
+    ops_actions: Option<&[OperatorActionRecord]>,
+) -> Result<Vec<DoctorEntry>, StoreError> {
+    let mut entries = Vec::new();
+    for verdict in witness_check(connection)? {
+        let (kind, detail) = match verdict {
+            // ops 簽收比對另由下方 `ops_actions` 分支產生（需要 ops.jsonl 內容）。
+            WitnessVerdict::Consistent
+            | WitnessVerdict::WorktreeChanged { .. }
+            | WitnessVerdict::OpsReceiptMismatch { .. } => continue,
+            WitnessVerdict::Mismatch { table, .. } => (
+                DoctorKind::StateWitnessMismatch,
+                format!("error: state witness 不符：{table}"),
+            ),
+            WitnessVerdict::UnattestedMutation { table, row_id, .. } => (
+                DoctorKind::MutationUnattested,
+                format!("error: 未經 store 的可變表變更：{table} row_id={row_id}"),
+            ),
+            WitnessVerdict::TriggerSetDrift {
+                missing,
+                unexpected,
+            } => (
+                DoctorKind::TriggerSetDrift,
+                format!(
+                    "error: 稽核觸發器集合不符：missing={}, unexpected={}",
+                    missing.join(","),
+                    unexpected.join(",")
+                ),
+            ),
+        };
+        entries.push(DoctorEntry {
+            kind,
+            claim: None,
+            job: None,
+            detail,
+        });
+    }
+    if let Some(actions) = ops_actions {
+        // R60：與 report 同一稽核窗（生效凍結安裝時刻起）；窗外簽收不判 mismatch，無生效凍結時不分窗。
+        for verdict in audit_ops_receipts_scoped(actions, connection)?.mismatches {
+            if let WitnessVerdict::OpsReceiptMismatch { op_id } = verdict {
+                entries.push(DoctorEntry {
+                    kind: DoctorKind::OpsReceiptMismatch,
+                    claim: None,
+                    job: None,
+                    detail: format!("error: 已簽收的 ops 紀錄被改寫：op_id={op_id}"),
+                });
+            }
+        }
+    }
+    for (key, claim) in thala_store::merge_queue::load_closed_claims(connection)? {
+        entries.push(DoctorEntry {
+            kind: DoctorKind::MergeQueueClosedClaim,
+            claim: Some(claim),
+            job: None,
+            detail: format!(
+                "merge queue 內有已結案 claim；Core 對帳會自動清除（repo {}、目標分支 {}）",
+                key.repo, key.branch
+            ),
+        });
+    }
+    let followed: BTreeSet<String> = load_intervention_follow_ups(connection)?
+        .into_iter()
+        .map(|follow_up| follow_up.intervention)
+        .collect();
+    let retracted: BTreeSet<String> = load_intervention_retractions(connection)?
+        .into_iter()
+        .map(|retraction| retraction.intervention)
+        .collect();
+    for record in load_interventions(connection)? {
+        if record.kind != InterventionKind::BreakGlass
+            || followed.contains(&record.id)
+            || (record.source == InterventionSourceKind::DetectedByWitness
+                && retracted.contains(&record.id))
+        {
+            continue;
+        }
+        entries.push(DoctorEntry {
+            kind: DoctorKind::BreakGlassRecorded,
+            claim: record.claim.clone(),
+            job: None,
+            detail: format!("error: break-glass {} 尚未登記 follow-up issue", record.id),
+        });
+    }
+    Ok(entries)
+}
+
+/// 明示 `THALA_OPS_LOG` 時才載入 ops.jsonl 供簽收比對（host 經 stdin 交付者無檔案可比，不猜測路徑）。
+/// 讀取失敗視為空鏈：每筆已簽收 receipt 都判為不符（fail-closed）。
+fn doctor_ops_actions(environment: &BTreeMap<String, String>) -> Option<Vec<OperatorActionRecord>> {
+    let path = environment
+        .get("THALA_OPS_LOG")
+        .filter(|value| !value.trim().is_empty())?;
+    Some(load_ops_actions(Path::new(path)).unwrap_or_default())
+}
+
+pub(crate) fn add_live_doctor_counts(
+    config: &DaemonConfig,
+    environment: &BTreeMap<String, String>,
+    doctor: &mut DoctorView,
+) -> Result<(), CliError> {
     let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
         .map_err(|_| CliError::Store)?;
+    let ops_actions = doctor_ops_actions(environment);
+    doctor.entries.extend(
+        store_doctor_entries(&connection, ops_actions.as_deref()).map_err(|_| CliError::Store)?,
+    );
     let mut registered_paths = BTreeSet::new();
     let mut registered_branches = BTreeSet::new();
     {
@@ -1088,13 +1371,14 @@ fn add_live_doctor_counts(config: &DaemonConfig, doctor: &mut DoctorView) -> Res
             live_worktrees.insert(path_key(&canonical));
         }
     }
-    scan_worktree_directories(
+    scan_worktree_diagnostics(
         root,
         &canonical_root,
         &main_checkout,
         &main_git_metadata,
         &mut live_worktrees,
-    )?;
+        doctor,
+    );
     let orphan_worktrees = live_worktrees
         .iter()
         .filter(|path| !registered_paths.contains(*path))
@@ -1137,6 +1421,35 @@ fn add_live_doctor_counts(config: &DaemonConfig, doctor: &mut DoctorView) -> Res
     Ok(())
 }
 
+fn scan_worktree_diagnostics(
+    root: &Path,
+    canonical_root: &Path,
+    main_checkout: &Path,
+    main_git_metadata: &Path,
+    live_worktrees: &mut BTreeSet<String>,
+    doctor: &mut DoctorView,
+) {
+    if let Err(error) = scan_worktree_directories(
+        root,
+        canonical_root,
+        main_checkout,
+        main_git_metadata,
+        live_worktrees,
+    ) {
+        doctor.entries.push(DoctorEntry {
+            kind: DoctorKind::WorktreeIsolated,
+            claim: None,
+            job: None,
+            detail: match error {
+                CliError::IoAt { stage, detail } => {
+                    format!("error: worktree scan: {stage}: {detail}")
+                }
+                _ => "error: worktree scan: 無法完成檢查".into(),
+            },
+        });
+    }
+}
+
 fn scan_worktree_directories(
     root: &Path,
     canonical_root: &Path,
@@ -1144,8 +1457,11 @@ fn scan_worktree_directories(
     main_git_metadata: &Path,
     live_worktrees: &mut BTreeSet<String>,
 ) -> Result<(), CliError> {
-    if !root.is_dir() {
-        return Ok(());
+    match fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(CliError::Rejected("worktree_root 不是目錄")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_at("讀取 worktree_root")(error)),
     }
     if path_is_within(canonical_root, main_git_metadata) {
         return Ok(());
@@ -1494,6 +1810,7 @@ fn refresh_local_agent_snapshots(
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
         HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
     };
 
     let tables = config.harness_tables.clone();
@@ -1686,6 +2003,9 @@ fn status_budget_lines(
     if let Some(remaining) = fallback.api_budget_remaining {
         lines.push(format!("API 剩餘 {}", remaining.0));
     }
+    lines.extend(crate::cli_m5::tier::tier_trace_lines(
+        fallback.tier.as_ref(),
+    ));
     if let Some(refusal) = &fallback.refusal {
         lines.push(format!("拒絕：{refusal}"));
     }
@@ -1729,6 +2049,9 @@ fn render_status_text(status: &StatusView) -> String {
                 "投影已更新"
             },
         ));
+        if let Some(lane) = &claim.lane {
+            lines.push(format!("  lane：{lane}"));
+        }
         if claim.rendered.actions.is_empty() {
             lines.push("  下一步：尚無".to_owned());
         } else {
@@ -1756,6 +2079,17 @@ fn render_status_text(status: &StatusView) -> String {
         for line in status_budget_lines(claim.cost.as_ref(), claim.fallback.as_ref()) {
             lines.push(format!("  {line}"));
         }
+    }
+    for (repo, claims) in &status.runtime.active_claims_per_repo {
+        let jobs = status
+            .runtime
+            .active_jobs_per_repo
+            .get(repo)
+            .copied()
+            .unwrap_or(0);
+        lines.push(format!(
+            "repo {repo}：並行 claim {claims} 個，job {jobs} 個"
+        ));
     }
     for agent in &status.runtime.agents {
         let freshness = agent
@@ -1903,6 +2237,27 @@ fn doctor_kind_label(kind: DoctorKind) -> &'static str {
         DoctorKind::ApiBudgetExhausted => "API 預算耗盡",
         DoctorKind::StorageFault => "儲存故障",
         DoctorKind::ObjectImportRejected => "Git object 匯入遭拒",
+        DoctorKind::ShadowWriteFailed => "shadow 輸入寫入失敗",
+        DoctorKind::TierSetRejected => "tier 表遭拒",
+        DoctorKind::TierUnresolved => "tier 未定",
+        DoctorKind::HarnessConfigWriteFailed => "harness 設定檔寫入失敗",
+        DoctorKind::BreakGlassRecorded => "break-glass 尚未登記 follow-up issue",
+        DoctorKind::StateWitnessMismatch => "state witness 不符",
+        DoctorKind::TrialSuspended => "試跑包絡暫停中",
+        DoctorKind::IsolationLeak => "隔離探針發現洩漏或殘留",
+        DoctorKind::UnexpectedEgress => "白名單外連線",
+        DoctorKind::ProbeResultRejected => "探針輸出不合 schema",
+        DoctorKind::MutationUnattested => "可變表有未經 store API 的寫入",
+        DoctorKind::TriggerSetDrift => "觸發器集合不符",
+        DoctorKind::WorktreeChangedBeforeHarvest => "harvest 前 worktree 被改",
+        DoctorKind::OpsReceiptMismatch => "已簽收的 ops 紀錄被改寫",
+        DoctorKind::FollowUpIssueUnverified => "follow-up issue 未通過讀回",
+        DoctorKind::ChildClaimRefused => "子 claim 無法建立或未完成",
+        DoctorKind::JudgmentProviderDegraded => "判斷提供者降級",
+        DoctorKind::ChildHoldPending => "子 claim hold 尚未結算",
+        DoctorKind::JudgmentProxyRefused => "判斷提供者代理拒絕連線",
+        DoctorKind::ShadowPayloadRefused => "shadow 外送內容遭拒",
+        DoctorKind::MergeQueueClosedClaim => "merge queue 含已結案 claim",
     }
 }
 
@@ -1921,17 +2276,102 @@ fn age_label(observed_unix: u64) -> String {
     format!("{} 秒前觀測", unix_now().saturating_sub(observed_unix))
 }
 
-fn validate_claim_id(claim: &str) -> Result<(), CliError> {
-    if claim.is_empty()
-        || claim.len() > 128
-        || claim.starts_with('.')
-        || !claim
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
+pub(crate) fn validate_claim_id(claim: &str) -> Result<(), CliError> {
+    let valid_component = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    let valid_root = !claim.starts_with('.') && valid_component(claim);
+    let valid_child = claim.split_once('+').is_some_and(|(parent, name)| {
+        !name.contains('+')
+            && !parent.starts_with('.')
+            && valid_component(parent)
+            && (1..=64).contains(&name.len())
+            && valid_component(name)
+    });
+    if claim.len() > 128 || (!valid_root && !valid_child) {
         return Err(CliError::Input("claim id 格式不安全"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cc1d_claim_id_tests {
+    use super::*;
+
+    fn empty_state_config(root: &Path) -> DaemonConfig {
+        let paths = crate::config::runtime_paths_from(root, root);
+        serde_json::from_value(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root,
+            "harness_tables": [],
+            "deployment": "container",
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 2,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 3600,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        }))
+        .expect("test daemon config")
+    }
+
+    fn status_result(root: &Path, claim: &str) -> Result<String, CliError> {
+        let parsed = Cli::try_parse_from(["thala", "status", "--claim", claim])
+            .expect("status CLI arguments parse");
+        handle_command(&empty_state_config(root), parsed.command, &BTreeMap::new())
+    }
+
+    #[test]
+    fn cc1d_cli_status_accepts_child_claim_id_and_reaches_store_lookup() {
+        let root = tempfile::tempdir().expect("temporary state root");
+        for claim in [
+            "parent-claim+research".to_owned(),
+            format!("parent-claim+{}", "n".repeat(64)),
+            format!("{}+{}", "p".repeat(63), "n".repeat(64)),
+        ] {
+            let result = status_result(root.path(), &claim);
+            assert!(
+                matches!(result, Err(CliError::Store)),
+                "child claim should pass CLI validation and reach the missing-state store lookup; got {result:?} for {claim:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cc1d_cli_status_rejects_malformed_child_claim_ids() {
+        let root = tempfile::tempdir().expect("temporary state root");
+        for claim in [
+            "parent+name+again",
+            "+name",
+            "parent+",
+            "parent+research+",
+            "parent+bad/name",
+            "parent+bad name",
+            &format!("parent+{}", "n".repeat(65)),
+            &format!("{}+{}", "p".repeat(64), "n".repeat(64)),
+        ] {
+            assert!(
+                matches!(
+                    status_result(root.path(), claim),
+                    Err(CliError::Input("claim id 格式不安全"))
+                ),
+                "expected unsafe claim id rejection for {claim:?}"
+            );
+        }
+    }
 }
 
 fn read_json_file(path: &Path) -> Result<serde_json::Value, CliError> {
@@ -2291,6 +2731,7 @@ mod wp3_drain_cli_entry_tests {
             api_budget_remaining: None,
             api_estimate: Some(Units(1)),
             refusal: None,
+            tier: None,
         };
         let lines = super::status_budget_lines(None, Some(&trace));
         let text = lines.join("\n");
@@ -2341,6 +2782,7 @@ mod wp3_drain_cli_entry_tests {
             api_budget_remaining: Some(Units(100)),
             api_estimate: Some(Units(50)),
             refusal: None,
+            tier: None,
         };
         let text = super::status_budget_lines(Some(&cost), Some(&trace)).join("\n");
         assert!(
@@ -2354,6 +2796,75 @@ mod wp3_drain_cli_entry_tests {
         assert!(text.contains("選中 pi/model"), "{text}");
         assert!(text.contains("API 剩餘 100"), "{text}");
     }
+
+    #[test]
+    fn m5_status_budget_lines_include_tier_when_present() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::capability::{
+            CapabilityTierKind, ReviewerTierRuleKind, ReviewerTierVerdict, TierSelectionTrace,
+        };
+        use thala_domain::resource::FallbackTrace;
+
+        let trace = FallbackTrace {
+            candidates: Vec::new(),
+            excluded: Vec::new(),
+            reason: None,
+            skipped: Vec::new(),
+            selected: Some(AgentModel {
+                harness: "pi".into(),
+                model: "model".into(),
+            }),
+            entered_api: true,
+            api_budget_remaining: None,
+            api_estimate: None,
+            refusal: None,
+            tier: Some(TierSelectionTrace {
+                tier_set_revision: "m5-owner-63".to_owned(),
+                rule: ReviewerTierRuleKind::ReviewerAboveBuilder,
+                builder: Some(AgentModel {
+                    harness: "pi".into(),
+                    model: "gemini-4-argon".into(),
+                }),
+                verdict_per_candidate: vec![(
+                    AgentModel {
+                        harness: "claude".into(),
+                        model: "claude-haiku-5-5".into(),
+                    },
+                    ReviewerTierVerdict::ReviewerNotHigher {
+                        builder: CapabilityTierKind::Tier1,
+                        reviewer: CapabilityTierKind::Tier1,
+                    },
+                )],
+                downgraded_from: None,
+            }),
+        };
+        let text = super::status_budget_lines(None, Some(&trace)).join("\n");
+        assert!(
+            text.contains("tier 表 m5-owner-63（規則 reviewer_above_builder）"),
+            "{text}"
+        );
+        assert!(text.contains("builder pi/gemini-4-argon"), "{text}");
+        assert!(text.contains("未高於 builder Tier1≤Tier1"), "{text}");
+    }
+
+    #[test]
+    fn m5_status_budget_lines_omit_tier_when_absent() {
+        use thala_domain::resource::FallbackTrace;
+        let trace = FallbackTrace {
+            candidates: Vec::new(),
+            excluded: Vec::new(),
+            reason: None,
+            skipped: Vec::new(),
+            selected: None,
+            entered_api: false,
+            api_budget_remaining: None,
+            api_estimate: None,
+            refusal: None,
+            tier: None,
+        };
+        let text = super::status_budget_lines(None, Some(&trace)).join("\n");
+        assert!(!text.contains("tier 表"), "{text}");
+    }
 }
 
 #[cfg(test)]
@@ -2362,5 +2873,42 @@ mod wp7_inspect_tests {
     #[test]
     fn s17_1_inspect_job_cli_accepts_usage_trace_query() {
         assert!(Cli::try_parse_from(["thala", "inspect", "--claim", "c", "j@1", "--text"]).is_ok());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod p13_doctor_tests {
+    use super::*;
+    #[test]
+    fn doctor_permission_error_keeps_structured_report() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut doctor = DoctorView {
+            entries: Vec::new(),
+            thala_refs: Vec::new(),
+            volumes: Vec::new(),
+            worktree_bytes: None,
+            orphan_worktrees: 0,
+            residual_local_branches: 0,
+            temporary_refs: 0,
+            candidate_refs: 0,
+        };
+        scan_worktree_diagnostics(
+            &root,
+            &root,
+            &temp.path().join("main"),
+            &temp.path().join("main/.git"),
+            &mut BTreeSet::new(),
+            &mut doctor,
+        );
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(doctor.entries.len(), 1);
+        assert!(doctor.entries[0]
+            .detail
+            .starts_with("error: worktree scan:"));
+        assert!(serde_json::to_string(&doctor).unwrap().contains("error:"));
     }
 }

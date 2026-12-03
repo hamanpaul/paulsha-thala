@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
-use thala_domain::agent::HarnessKind;
+use thala_domain::agent::{api_profile_for_model, ApiEndpointKind, HarnessKind};
 use thala_domain::job::{
     CredentialGrantId, CredentialGrantRecord, CredentialGrantStateKind, JobRef, UidPoolKind,
 };
@@ -28,10 +28,16 @@ pub fn materialize(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     let Some(harness) = job_harness(connection, job)? else {
         return Ok(());
     };
-    let files = grant_files(config, harness);
+    let model = job_model(connection, job)?.unwrap_or_default();
+    let files = grant_files(config, harness, &model);
     if files.is_empty() {
         return Ok(());
     }
+    // For pi + Vertex the record stores the wrapper's fixed convention path, but the verified key
+    // lives under the profile's own `key_file` in the cache. Resolve the cache name separately so a
+    // non-default key_file (e.g. `pi/trial-vertex-key`) is still delivered where the wrapper reads it.
+    let cache_relative =
+        |relative: &str| credential_cache_relative(config, harness, &model, relative);
     let grants = thala_store::facts::load_credential_grants(connection, Some(job))
         .map_err(io::Error::other)?;
     let id = CredentialGrantId(format!("{}:{}:{}", job.job, job.attempt, grants.len()));
@@ -45,7 +51,7 @@ pub fn materialize(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     let mut lines = Vec::new();
     let mut missing = Vec::new();
     for relative in &record.files {
-        match read_cache_bytes(config, relative)? {
+        match read_cache_bytes(config, &cache_relative(relative))? {
             Some(bytes) => {
                 let destination = home.join(relative);
                 write_private_file(&home, &destination, &bytes, uid, gid)?;
@@ -187,38 +193,81 @@ pub fn retry_revoke(connection: &Connection, config: &DaemonConfig) -> io::Resul
 /// the `anthropic-workspace-id` header.
 const PI_WORKSPACE_ID_FILE: &str = "pi/workspace-id";
 
-fn grant_files(config: &DaemonConfig, harness: HarnessKind) -> Vec<String> {
-    let mut files = config
-        .harness_tables
-        .iter()
-        .find(|table| table.harness == harness)
-        .map(|table| table.credential_files.clone())
-        .unwrap_or_default();
-    if harness == HarnessKind::Pi {
-        for profile in &config.api_profiles {
-            if !profile.key_file.trim().is_empty() {
-                files.push(profile.key_file.clone());
+/// The pi wrapper always reads the Vertex key from this fixed path inside job HOME, regardless of
+/// the profile's declared `key_file`. Grant maps the selected Vertex key here (spec §9.4(4)～(5));
+/// the wrapper is never asked to read an arbitrary path (finding rv6-2a).
+const PI_VERTEX_CONVENTIONAL_FILE: &str = "pi/vertex-key";
+
+fn grant_files(config: &DaemonConfig, harness: HarnessKind, model: &str) -> Vec<String> {
+    let mut files = if harness == HarnessKind::Pi {
+        let Some(profile) = api_profile_for_model(&config.api_profiles, model) else {
+            return Vec::new();
+        };
+        let mut list = Vec::new();
+        match profile.endpoint {
+            // The pi wrapper reads the Vertex key from a fixed convention path. Map the selected
+            // key_file there so a non-default path (e.g. `pi/trial-vertex-key`) still reaches the
+            // wrapper. Fail closed: an unsafe key_file is not granted at all.
+            ApiEndpointKind::GoogleVertex => {
+                if key_file_safe(&profile.key_file) {
+                    list.push(PI_VERTEX_CONVENTIONAL_FILE.to_owned());
+                }
             }
+            ApiEndpointKind::Anthropic => {
+                if !profile.key_file.trim().is_empty() {
+                    list.push(profile.key_file.clone());
+                }
+                // m4-wp14-vendor-r1-rulings (6): optional, granted only when the source provides it, so
+                // workspace-scoped keys do not produce a CredentialNotCopied doctor entry.
+                if read_cache_bytes(config, PI_WORKSPACE_ID_FILE)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    list.push(PI_WORKSPACE_ID_FILE.to_owned());
+                }
+            }
+            _ => {}
         }
-        // m4-wp14-vendor-r1-rulings (6): optional, granted only when the source provides it, so
-        // workspace-scoped keys do not produce a CredentialNotCopied doctor entry.
-        if read_cache_bytes(config, PI_WORKSPACE_ID_FILE)
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            files.push(PI_WORKSPACE_ID_FILE.to_owned());
-        }
-    }
+        list
+    } else {
+        config
+            .harness_tables
+            .iter()
+            .find(|table| table.harness == harness)
+            .map(|table| table.credential_files.clone())
+            .unwrap_or_default()
+    };
     files.sort();
     files.dedup();
     files
         .into_iter()
         .filter(|file| {
             let path = Path::new(file);
-            !file.trim().is_empty() && !path.is_absolute() && !file.contains("..")
+            !file.trim().is_empty()
+                && !path.is_absolute()
+                && !file.contains("..")
+                && !credential_file_is_jev(file)
         })
         .collect()
+}
+
+fn credential_file_is_jev(path: &str) -> bool {
+    let mut normalized = Vec::new();
+    for component in path.split(['/', '\\']) {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if normalized.last().is_some_and(|previous| *previous != "..") {
+                    normalized.pop();
+                } else {
+                    normalized.push("..");
+                }
+            }
+            component => normalized.push(component),
+        }
+    }
+    normalized.first() == Some(&"jev") && normalized.len() > 1
 }
 
 fn read_cache_bytes(config: &DaemonConfig, relative: &str) -> io::Result<Option<Vec<u8>>> {
@@ -229,6 +278,39 @@ fn read_cache_bytes(config: &DaemonConfig, relative: &str) -> io::Result<Option<
         }
     }
     Ok(None)
+}
+
+/// Whether a profile `key_file` is a safe relative path that may be granted (not absolute, no
+/// `..`, only normal components). Mirrors the safety check in `agents/pi.rs::key_file_present`.
+fn key_file_safe(key_file: &str) -> bool {
+    let path = Path::new(key_file);
+    !key_file.trim().is_empty()
+        && !path.is_absolute()
+        && !key_file.contains("..")
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+/// For pi + Vertex the grant record stores the wrapper's fixed convention path (`pi/vertex-key`),
+/// but the verified key lives under the profile's own `key_file` in the cache. Resolve that cache
+/// name so the copy reads the right source while the destination stays the convention path. Any
+/// other harness/profile keeps the record path as the cache name.
+fn credential_cache_relative(
+    config: &DaemonConfig,
+    harness: HarnessKind,
+    model: &str,
+    home_relative: &str,
+) -> String {
+    if harness == HarnessKind::Pi {
+        if let Some(profile) = api_profile_for_model(&config.api_profiles, model) {
+            if profile.endpoint == ApiEndpointKind::GoogleVertex && key_file_safe(&profile.key_file)
+            {
+                return profile.key_file.clone();
+            }
+        }
+    }
+    home_relative.to_owned()
 }
 
 fn cache_names(relative: &str) -> Vec<String> {
@@ -469,6 +551,17 @@ fn job_harness(connection: &Connection, job: &JobRef) -> io::Result<Option<Harne
     .transpose()
 }
 
+fn job_model(connection: &Connection, job: &JobRef) -> io::Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT agent_model FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
 fn lease_pool(connection: &Connection, job: &JobRef) -> io::Result<Option<UidPoolKind>> {
     let pool: Option<String> = connection
         .query_row(
@@ -579,15 +672,19 @@ fn current_uid() -> Option<u32> {
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
+    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
     use std::path::Path;
+    use std::process::{Child, ChildStdout, Command, Stdio};
 
     use thala_domain::ids::JobId;
     use thala_domain::job::JobRef;
 
-    use super::{grant_files, materialize, PI_WORKSPACE_ID_FILE};
+    use super::{grant_files, materialize, PI_VERTEX_CONVENTIONAL_FILE, PI_WORKSPACE_ID_FILE};
     use crate::config::DaemonConfig;
     use thala_domain::agent::HarnessKind;
+    use thala_domain::budget::{BudgetUnitKind, Units};
 
     const SECRET: &[u8] = b"pi-key-bytes-not-for-launch-or-sqlite";
 
@@ -602,6 +699,18 @@ mod tests {
 
     fn fixture_for(
         harness: &str,
+    ) -> (
+        tempfile::TempDir,
+        DaemonConfig,
+        thala_store::connection::StoreConnectionReceipt,
+        JobRef,
+    ) {
+        fixture_for_model(harness, "model")
+    }
+
+    fn fixture_for_model(
+        harness: &str,
+        model: &str,
     ) -> (
         tempfile::TempDir,
         DaemonConfig,
@@ -643,7 +752,7 @@ mod tests {
             "deployment": "container",
             "api_profiles": [{
                 "profile": "pi",
-                "endpoint": "azure_open_ai",
+                "endpoint": "anthropic",
                 "base_url": "https://example.invalid",
                 "models": ["model"],
                 "key_file": "pi/key",
@@ -654,6 +763,9 @@ mod tests {
         }))
         .unwrap();
         config.paths.state_db = root.join("state.db").display().to_string();
+        // store 不讓 root 建立不存在的 state database；root-mode 的 F-COP6 測試也用這個夾具，
+        // 所以比照 tests/common/monitor.rs 先建立空檔，再由 open_path 初始化。
+        fs::File::create_new(&config.paths.state_db).unwrap();
         let connection =
             thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
         connection
@@ -671,7 +783,7 @@ mod tests {
                                   agent_model, shell, stage_contract_digest, input_manifest_digest,
                                   input_manifest_json, skill_list_digest, reservation_id,
                                   generation, state, is_current, terminal_collected, created_seq)
-                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', '{harness}', 'model', 'bash',
+                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', '{harness}', '{model}', 'bash',
                            'd-stage', 'd-manifest', '{{}}', 'd-skills', 'res-1', 0, 'launched', 1,
                            0, 3);
                  INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
@@ -686,20 +798,54 @@ mod tests {
     }
 
     #[test]
+    fn m5_wp14_cred_grant_never_grants_jev() {
+        let (_directory, mut config, _connection, _job) = fixture();
+        let harnesses = [
+            ("codex", HarnessKind::Codex),
+            ("claude", HarnessKind::Claude),
+            ("agy", HarnessKind::Agy),
+            ("pi", HarnessKind::Pi),
+            ("copilot", HarnessKind::Copilot),
+        ];
+        config.harness_tables = harnesses
+            .iter()
+            .map(|(name, _)| {
+                let mut table = crate::agents::load_harness_command_table(format!(
+                    "{}/harness/{name}.json",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .unwrap();
+                table.credential_files = vec!["jev/key".to_owned()];
+                table
+            })
+            .collect();
+        config.api_profiles[0].key_file = "jev/key".to_owned();
+
+        for (name, harness) in harnesses {
+            assert!(
+                !grant_files(&config, harness, "model")
+                    .iter()
+                    .any(|file| file == "jev/key"),
+                "{name} received the JEV credential"
+            );
+        }
+    }
+
+    #[test]
     fn m4_vendor_pi_workspace_id_is_granted_only_when_synced() {
         let (directory, config, connection, job) = fixture();
         let root = directory.path();
-        assert_eq!(grant_files(&config, HarnessKind::Pi), ["pi/key"]);
+        assert_eq!(grant_files(&config, HarnessKind::Pi, "model"), ["pi/key"]);
         materialize(&connection, &config, &job).unwrap();
         assert!(!root.join("homes/job-1@1/pi/workspace-id").exists());
 
         let cache = Path::new(&config.paths.credential_cache_dir).join(PI_WORKSPACE_ID_FILE);
         fs::write(&cache, b"wrkspc_fixture\n").unwrap();
         assert_eq!(
-            grant_files(&config, HarnessKind::Pi),
+            grant_files(&config, HarnessKind::Pi, "model"),
             ["pi/key", "pi/workspace-id"]
         );
-        assert!(grant_files(&config, HarnessKind::Codex).is_empty());
+        assert!(grant_files(&config, HarnessKind::Codex, "model").is_empty());
     }
 
     #[test]
@@ -941,5 +1087,577 @@ mod tests {
             SECRET
         );
         assert_eq!(fs::read(source).unwrap(), SECRET);
+    }
+
+    #[test]
+    fn s17_1_pi_grants_only_selected_profile_key() {
+        let (directory, mut config, connection, job) = fixture_for_model("pi", "gemini-4-argon");
+        let root = directory.path();
+        config.api_profiles = vec![
+            serde_json::from_value(serde_json::json!({
+                "profile": "anthropic",
+                "endpoint": "anthropic",
+                "base_url": "https://example.invalid",
+                "models": ["claude-haiku-5-5"],
+                "key_file": "pi/key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 1,
+                "budget_version": 1
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "profile": "google-vertex",
+                "endpoint": "google_vertex",
+                "base_url": "https://example.invalid",
+                "models": ["gemini-4-argon"],
+                "key_file": "pi/vertex-key",
+                "unit_kind": "kilo_tokens",
+                "reserve_units_per_job": 1,
+                "budget_version": 1
+            }))
+            .unwrap(),
+        ];
+        let cache_dir = Path::new(&config.paths.credential_cache_dir);
+        let vertex_key_file = cache_dir.join("pi/vertex-key");
+        fs::create_dir_all(vertex_key_file.parent().unwrap()).unwrap();
+        fs::write(&vertex_key_file, b"vertex-key-secret").unwrap();
+        let workspace_id_file = cache_dir.join(PI_WORKSPACE_ID_FILE);
+        fs::write(&workspace_id_file, b"wrkspc_fixture\n").unwrap();
+
+        // Job 1 selects gemini-4-argon
+        assert_eq!(
+            grant_files(&config, HarnessKind::Pi, "gemini-4-argon"),
+            ["pi/vertex-key"]
+        );
+
+        materialize(&connection, &config, &job).unwrap();
+
+        let home_argon = root.join("homes/job-1@1");
+        assert_eq!(
+            fs::read(home_argon.join("pi/vertex-key")).unwrap(),
+            b"vertex-key-secret"
+        );
+        assert!(
+            !home_argon.join("pi/key").exists(),
+            "pi/key must not be granted to a Vertex job"
+        );
+        assert!(
+            !home_argon.join("pi/workspace-id").exists(),
+            "pi/workspace-id must not be granted to a Vertex job"
+        );
+        assert_eq!(
+            super::grant_for(&connection, &job).unwrap().unwrap().files,
+            ["pi/vertex-key"]
+        );
+
+        // Job 2 selects claude-haiku-5-5
+        connection
+            .execute_batch(
+                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-2', 1, 'claim-1', 'stage-1', 'builder', 'pi', 'claude-haiku-5-5', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-2', 0, 'launched', 1, 0, 5);
+                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                   VALUES ('job-2:1', 'builder', 39998, 39998, 'job-2', 1, 6);",
+            )
+            .unwrap();
+        let job_claude = JobRef {
+            job: JobId::from("job-2"),
+            attempt: 1,
+        };
+
+        assert_eq!(
+            grant_files(&config, HarnessKind::Pi, "claude-haiku-5-5"),
+            ["pi/key", "pi/workspace-id"]
+        );
+
+        materialize(&connection, &config, &job_claude).unwrap();
+
+        let home_claude = root.join("homes/job-2@1");
+        assert_eq!(fs::read(home_claude.join("pi/key")).unwrap(), SECRET);
+        assert_eq!(
+            fs::read(home_claude.join("pi/workspace-id")).unwrap(),
+            b"wrkspc_fixture\n"
+        );
+        assert!(
+            !home_claude.join("pi/vertex-key").exists(),
+            "pi/vertex-key must not be granted to an Anthropic job"
+        );
+        assert_eq!(
+            super::grant_for(&connection, &job_claude)
+                .unwrap()
+                .unwrap()
+                .files,
+            ["pi/key", "pi/workspace-id"]
+        );
+
+        // Fail-closed for unknown model
+        assert!(grant_files(&config, HarnessKind::Pi, "unknown-model").is_empty());
+    }
+
+    fn vertex_profile(key_file: &str) -> thala_domain::agent::ApiProfileRecord {
+        thala_domain::agent::ApiProfileRecord {
+            profile: "google-vertex".into(),
+            endpoint: thala_domain::agent::ApiEndpointKind::GoogleVertex,
+            base_url: "https://example.invalid".into(),
+            models: vec!["gemini-4-argon".into()],
+            key_file: key_file.into(),
+            unit_kind: BudgetUnitKind::KiloTokens,
+            reserve_units_per_job: Units(10),
+            budget_version: 1,
+            provider_env: Default::default(),
+        }
+    }
+
+    #[test]
+    fn rv6_2a_pi_vertex_grants_selected_key_to_conventional_path() {
+        // A non-default key_file (`pi/trial-vertex-key`) must still be delivered where the pi
+        // wrapper reads it (`pi/vertex-key`), not at the profile's declared path (finding rv6-2a).
+        let (directory, mut config, connection, job) = fixture_for_model("pi", "gemini-4-argon");
+        let root = directory.path();
+        config.api_profiles = vec![vertex_profile("pi/trial-vertex-key")];
+
+        let cache = Path::new(&config.paths.credential_cache_dir);
+        fs::create_dir_all(cache.join("pi")).unwrap();
+        fs::write(cache.join("pi/trial-vertex-key"), b"trial-vertex-secret").unwrap();
+
+        // Grant maps to the wrapper's fixed convention path, never the profile key_file.
+        assert_eq!(
+            grant_files(&config, HarnessKind::Pi, "gemini-4-argon"),
+            [PI_VERTEX_CONVENTIONAL_FILE]
+        );
+
+        materialize(&connection, &config, &job).unwrap();
+
+        let home = root.join("homes/job-1@1");
+        assert_eq!(
+            fs::read(home.join(PI_VERTEX_CONVENTIONAL_FILE)).unwrap(),
+            b"trial-vertex-secret",
+            "wrapper convention path must hold the selected key bytes"
+        );
+        assert!(
+            !home.join("pi/trial-vertex-key").exists(),
+            "the profile key_file path must not be materialized in job HOME"
+        );
+    }
+
+    #[test]
+    fn rv6_2a_pi_vertex_default_key_file_is_unchanged() {
+        // The shipped default (`pi/vertex-key`) keeps working: cache source equals convention path.
+        let (directory, mut config, connection, job) = fixture_for_model("pi", "gemini-4-argon");
+        let root = directory.path();
+        config.api_profiles = vec![vertex_profile("pi/vertex-key")];
+
+        let cache = Path::new(&config.paths.credential_cache_dir);
+        fs::create_dir_all(cache.join("pi")).unwrap();
+        fs::write(cache.join("pi/vertex-key"), b"shipped-vertex-key").unwrap();
+
+        assert_eq!(
+            grant_files(&config, HarnessKind::Pi, "gemini-4-argon"),
+            [PI_VERTEX_CONVENTIONAL_FILE]
+        );
+        materialize(&connection, &config, &job).unwrap();
+        assert_eq!(
+            fs::read(root.join("homes/job-1@1/pi/vertex-key")).unwrap(),
+            b"shipped-vertex-key"
+        );
+    }
+
+    #[test]
+    fn rv6_2a_pi_vertex_rejects_unsafe_key_file_paths() {
+        for unsafe_key in ["../escape.json", "/etc/vertex.json", "pi/../../x"] {
+            let (directory, mut config, connection, job) =
+                fixture_for_model("pi", "gemini-4-argon");
+            config.api_profiles = vec![vertex_profile(unsafe_key)];
+
+            assert_eq!(
+                grant_files(&config, HarnessKind::Pi, "gemini-4-argon"),
+                Vec::<String>::new(),
+                "unsafe key_file {unsafe_key} must not be granted"
+            );
+            materialize(&connection, &config, &job).unwrap();
+            let home = directory.path().join("homes/job-1@1");
+            assert!(
+                !home.join(PI_VERTEX_CONVENTIONAL_FILE).exists(),
+                "unsafe key_file {unsafe_key} must not produce a wrapper key"
+            );
+        }
+    }
+
+    #[test]
+    fn rv6_2a_pi_vertex_nested_key_file_is_mapped_to_convention() {
+        // A nested but safe key_file (`pi/keys/trial.json`) also maps to the convention path.
+        let (directory, mut config, connection, job) = fixture_for_model("pi", "gemini-4-argon");
+        let root = directory.path();
+        config.api_profiles = vec![vertex_profile("pi/keys/trial.json")];
+
+        let cache = Path::new(&config.paths.credential_cache_dir);
+        fs::create_dir_all(cache.join("pi/keys")).unwrap();
+        fs::write(cache.join("pi/keys/trial.json"), b"nested-vertex-key").unwrap();
+
+        assert_eq!(
+            grant_files(&config, HarnessKind::Pi, "gemini-4-argon"),
+            [PI_VERTEX_CONVENTIONAL_FILE]
+        );
+        materialize(&connection, &config, &job).unwrap();
+        assert_eq!(
+            fs::read(root.join("homes/job-1@1/pi/vertex-key")).unwrap(),
+            b"nested-vertex-key"
+        );
+        assert!(!root.join("homes/job-1@1/pi/keys").exists());
+    }
+    fn copilot_credential_fixture() -> (
+        tempfile::TempDir,
+        DaemonConfig,
+        thala_store::connection::StoreConnectionReceipt,
+        JobRef,
+        JobRef,
+    ) {
+        let (directory, mut config, connection, claude_job) = fixture_for("claude");
+        config.harness_tables = vec![
+            serde_json::from_str(include_str!("../harness/claude.json")).unwrap(),
+            serde_json::from_str(include_str!("../harness/copilot.json")).unwrap(),
+            serde_json::from_str(include_str!("../harness/codex.json")).unwrap(),
+        ];
+        assert_eq!(
+            grant_files(&config, HarnessKind::Copilot, "mai-code-1.1-flash"),
+            vec!["copilot/token".to_string()]
+        );
+        assert!(
+            !grant_files(&config, HarnessKind::Claude, "claude-haiku-5-5")
+                .contains(&"copilot/token".to_string())
+        );
+        assert!(!grant_files(&config, HarnessKind::Codex, "test-model")
+            .contains(&"copilot/token".to_string()));
+        assert!(!grant_files(&config, HarnessKind::Pi, "gemini-4-argon")
+            .contains(&"copilot/token".to_string()));
+
+        let copilot_files = grant_files(&config, HarnessKind::Copilot, "mai-code-1.1-flash");
+        for forbidden in [
+            ".claude",
+            ".credentials.json",
+            "pi/key",
+            "forge",
+            "token.json",
+        ] {
+            assert!(
+                !copilot_files.iter().any(|file| file.contains(forbidden)),
+                "copilot grant_files must not include {forbidden}"
+            );
+        }
+
+        let cache_copilot = Path::new(&config.paths.credential_cache_dir).join("copilot/token");
+        fs::create_dir_all(cache_copilot.parent().unwrap()).unwrap();
+        fs::write(
+            &cache_copilot,
+            concat!("ghu_", "secret_copilot_token").as_bytes(),
+        )
+        .unwrap();
+
+        let cache_claude =
+            Path::new(&config.paths.credential_cache_dir).join(".claude/.credentials.json");
+        fs::create_dir_all(cache_claude.parent().unwrap()).unwrap();
+        fs::write(&cache_claude, b"claude_session_token").unwrap();
+
+        connection
+            .execute_batch(
+                "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                 VALUES ('job-2', 1, 'claim-1', 'stage-1', 'builder', 'copilot', 'mai-code-1.1-flash', 'bash',
+                         'd-stage', 'd-manifest', '{}', 'd-skills', 'res-2', 0, 'launched', 1,
+                         0, 5);
+                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                 VALUES ('job-2:1', 'builder', 39998, 39998, 'job-2', 1, 6);",
+            )
+            .unwrap();
+        let copilot_job = JobRef {
+            job: JobId::from("job-2"),
+            attempt: 1,
+        };
+
+        materialize(&connection, &config, &claude_job).unwrap();
+        materialize(&connection, &config, &copilot_job).unwrap();
+
+        (directory, config, connection, claude_job, copilot_job)
+    }
+
+    // Each reader stays alive between probes, including during grant revocation.
+    // No harness CLI, network, or real credential is used. The timeout also bounds
+    // a reader's lifetime if the parent fails before the Drop cleanup runs.
+    struct CredentialReader {
+        child: Child,
+        output: BufReader<ChildStdout>,
+    }
+
+    impl CredentialReader {
+        fn spawn(
+            home: &Path,
+            own_file: &str,
+            expected: &str,
+            peer_file: &Path,
+            identity: Option<(u32, u32)>,
+        ) -> Self {
+            let mut command = Command::new("python3");
+            command
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", home)
+                .env("EXPECTED_CREDENTIAL", expected)
+                .current_dir(home)
+                .args([
+                    "-u",
+                    "-c",
+                    r#"
+import json, os, pathlib, select, sys
+
+def read(path):
+    try:
+        return path.read_bytes(), 0
+    except OSError as error:
+        return None, error.errno
+
+own = pathlib.Path(os.environ['HOME']) / sys.argv[1]
+peer = pathlib.Path(sys.argv[2])
+while select.select([sys.stdin], [], [], 30)[0]:
+    if not sys.stdin.readline():
+        break
+    value, own_errno = read(own)
+    _, peer_errno = read(peer)
+    print(json.dumps({
+        'uid': os.geteuid(), 'gid': os.getegid(), 'pid': os.getpid(),
+        'own_matches': value == os.environ['EXPECTED_CREDENTIAL'].encode(),
+        'own_errno': own_errno, 'peer_errno': peer_errno,
+    }), flush=True)
+"#,
+                    own_file,
+                ])
+                .arg(peer_file)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            if let Some((uid, gid)) = identity {
+                command.uid(uid).gid(gid);
+            }
+            let mut child = command.spawn().expect("start credential reader");
+            let output = BufReader::new(child.stdout.take().unwrap());
+            Self { child, output }
+        }
+
+        fn probe(&mut self) -> serde_json::Value {
+            assert!(self.child.try_wait().unwrap().is_none(), "reader exited");
+            self.child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"probe\n")
+                .unwrap();
+            let mut line = String::new();
+            assert_ne!(
+                self.output.read_line(&mut line).unwrap(),
+                0,
+                "reader exited"
+            );
+            let report: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(report["pid"], self.child.id());
+            assert!(self.child.try_wait().unwrap().is_none(), "reader exited");
+            report
+        }
+    }
+
+    impl Drop for CredentialReader {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn s17c_copilot_credential_granted_only_to_copilot_job() {
+        let (directory, config, connection, claude_job, copilot_job) = copilot_credential_fixture();
+        let claude_home = directory.path().join("homes/job-1@1");
+        let copilot_home = directory.path().join("homes/job-2@1");
+
+        let copilot_token = copilot_home.join("copilot/token");
+        assert!(
+            copilot_token.is_file(),
+            "copilot token must exist in copilot home"
+        );
+        assert_eq!(
+            fs::read(&copilot_token).unwrap(),
+            concat!("ghu_", "secret_copilot_token").as_bytes()
+        );
+        let mode = fs::metadata(&copilot_token).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "copilot token file mode must be 0600");
+        // Job HOME and credential subdirectories gate peer reads: a degraded
+        // directory mode would expose the token even if the file itself is 0600.
+        for dir in [
+            claude_home.clone(),
+            claude_home.join(".claude"),
+            copilot_home.clone(),
+            copilot_home.join("copilot"),
+        ] {
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                dir_mode,
+                0o700,
+                "grant directory {} must be 0700",
+                dir.display()
+            );
+        }
+
+        assert!(
+            !claude_home.join("copilot").exists(),
+            "claude home must not contain copilot credentials"
+        );
+        assert!(
+            !copilot_home.join(".claude").exists(),
+            "copilot home must not contain claude credentials"
+        );
+
+        assert_eq!(
+            fs::read(claude_home.join(".claude/.credentials.json")).unwrap(),
+            b"claude_session_token"
+        );
+
+        // On an unprivileged runner these processes share the test UID. The
+        // separate root fixture below checks denial across the actual lease UIDs.
+        let identity = super::current_uid()
+            .filter(|uid| *uid == 0)
+            .map(|_| ((39999, 39999), (39998, 39998)));
+        if identity.is_some() {
+            super::set_mode(directory.path(), 0o711).unwrap();
+            super::set_mode(&directory.path().join("homes"), 0o711).unwrap();
+        }
+        let mut claude = CredentialReader::spawn(
+            &claude_home,
+            ".claude/.credentials.json",
+            "claude_session_token",
+            &copilot_token,
+            identity.map(|(claude, _)| claude),
+        );
+        let mut copilot = CredentialReader::spawn(
+            &copilot_home,
+            "copilot/token",
+            concat!("ghu_", "secret_copilot_token"),
+            &claude_home.join(".claude/.credentials.json"),
+            identity.map(|(_, copilot)| copilot),
+        );
+        assert_eq!(claude.probe()["own_matches"], true);
+        assert_eq!(copilot.probe()["own_matches"], true);
+        assert!(claude.child.try_wait().unwrap().is_none());
+
+        super::revoke(&connection, &config, &copilot_job).unwrap();
+        assert!(
+            !copilot_token.exists(),
+            "copilot token must be removed upon revoke"
+        );
+        assert_eq!(copilot.probe()["own_errno"], libc::ENOENT);
+        assert_eq!(claude.probe()["own_matches"], true);
+
+        super::revoke(&connection, &config, &claude_job).unwrap();
+        assert!(
+            !claude_home.join(".claude/.credentials.json").exists(),
+            "claude credentials must be removed upon revoke"
+        );
+        assert_eq!(claude.probe()["own_errno"], libc::ENOENT);
+    }
+
+    /// F-COP6 cross-job denial acceptance (WP11, no real harness/API involved).
+    /// Executed by the CI Linux root-mode step (`cred_grant` executable in
+    /// `.github/workflows/tests.yml`). Manual run as Linux root:
+    /// `--ignored --exact cred_grant::tests::s17c_copilot_credential_granted_only_to_copilot_job_parallel_uids --nocapture`
+    /// Non-root runs fail fast: lease-UID ownership cannot be established without root.
+    #[test]
+    #[ignore = "F-COP6 requires Linux root for two concurrent lease UIDs; run by the CI root-mode step"]
+    fn s17c_copilot_credential_granted_only_to_copilot_job_parallel_uids() {
+        use std::os::unix::fs::MetadataExt;
+
+        assert_eq!(
+            super::current_uid(),
+            Some(0),
+            "F-COP6 parallel-UID test must run as Linux root (CI root-mode step)"
+        );
+        let (directory, config, connection, claude_job, copilot_job) = copilot_credential_fixture();
+        // Do not let tempfile's 0700 parent mask a leaked job HOME/token.
+        super::set_mode(directory.path(), 0o711).unwrap();
+        super::set_mode(&directory.path().join("homes"), 0o711).unwrap();
+        let claude_home = directory.path().join("homes/job-1@1");
+        let copilot_home = directory.path().join("homes/job-2@1");
+        let claude_token = claude_home.join(".claude/.credentials.json");
+        let copilot_token = copilot_home.join("copilot/token");
+        for (token, uid) in [(&claude_token, 39999), (&copilot_token, 39998)] {
+            let metadata = fs::metadata(token).unwrap();
+            assert_eq!((metadata.uid(), metadata.gid()), (uid, uid));
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+        for (dir, uid) in [
+            (claude_home.clone(), 39999),
+            (claude_home.join(".claude"), 39999),
+            (copilot_home.clone(), 39998),
+            (copilot_home.join("copilot"), 39998),
+        ] {
+            let metadata = fs::metadata(&dir).unwrap();
+            assert_eq!(
+                (metadata.uid(), metadata.gid()),
+                (uid, uid),
+                "grant directory {} owner",
+                dir.display()
+            );
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o700,
+                "grant directory {} mode",
+                dir.display()
+            );
+        }
+        let mut claude = CredentialReader::spawn(
+            &claude_home,
+            ".claude/.credentials.json",
+            "claude_session_token",
+            &copilot_token,
+            Some((39999, 39999)),
+        );
+        let mut copilot = CredentialReader::spawn(
+            &copilot_home,
+            "copilot/token",
+            concat!("ghu_", "secret_copilot_token"),
+            &claude_token,
+            Some((39998, 39998)),
+        );
+        for (reader, uid) in [(&mut claude, 39999), (&mut copilot, 39998)] {
+            let report = reader.probe();
+            assert_eq!(report["uid"], uid);
+            assert_eq!(report["gid"], uid);
+            assert_eq!(report["own_matches"], true);
+            assert_eq!(report["peer_errno"], libc::EACCES);
+        }
+        assert!(claude.child.try_wait().unwrap().is_none());
+
+        // Negative control: the same live Claude process must detect an exposed
+        // Copilot token. Restoring through materialize must close that access.
+        super::set_mode(&copilot_home, 0o755).unwrap();
+        super::set_mode(&copilot_home.join("copilot"), 0o755).unwrap();
+        super::set_mode(&copilot_token, 0o644).unwrap();
+        assert_eq!(claude.probe()["peer_errno"], 0);
+        materialize(&connection, &config, &copilot_job).unwrap();
+        assert_eq!(claude.probe()["peer_errno"], libc::EACCES);
+        assert_eq!(copilot.probe()["own_matches"], true);
+        assert_eq!(
+            fs::metadata(&copilot_token).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        super::revoke(&connection, &config, &copilot_job).unwrap();
+        assert_eq!(copilot.probe()["own_errno"], libc::ENOENT);
+        assert_eq!(claude.probe()["peer_errno"], libc::EACCES);
+        assert_eq!(claude.probe()["own_matches"], true);
+        super::revoke(&connection, &config, &claude_job).unwrap();
+        assert_eq!(claude.probe()["own_errno"], libc::ENOENT);
+        assert!(!copilot_token.exists());
+        assert!(!claude_token.exists());
     }
 }

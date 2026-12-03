@@ -73,6 +73,7 @@ fn s9_skill_pinning() {
         memory_bundle: None,
 
         expected_build: None,
+        child_inputs: Default::default(),
     };
     assert!(matches!(
         InputManifest::new(manifest, &list),
@@ -268,6 +269,7 @@ fn s9_required_skill_invalid_rejected() {
         memory_bundle: None,
 
         expected_build: None,
+        child_inputs: Default::default(),
     };
     assert!(matches!(
         InputManifest::new(manifest, &list),
@@ -1365,6 +1367,7 @@ fn s9_m3_name_resolution_retires_old_digest_with_adopted_list() {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: Default::default(),
     };
     assert!(InputManifest::new(manifest, &latest).is_ok());
 
@@ -1395,6 +1398,7 @@ fn s9_m3_name_resolution_retires_old_digest_with_adopted_list() {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: Default::default(),
     };
     assert!(InputManifest::new(manifest, &latest_with_explicit).is_ok());
 }
@@ -1443,6 +1447,7 @@ fn s9_m3_explicit_pin_removed_fails_closed() {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: Default::default(),
     };
     assert!(matches!(
         InputManifest::new(manifest, &latest),

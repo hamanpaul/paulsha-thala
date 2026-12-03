@@ -133,6 +133,12 @@ pub(crate) fn run(
                 eprintln!("REFUSED {verdict:?}；請走 J8 image 升級");
                 return Err(CliError::Rejected("release 不相容；請走 J8 image 升級"));
             }
+            if crate::release::trial_freeze_blocks_migration(&connection, manifest.schema_version)
+                .map_err(|_| CliError::Store)?
+            {
+                eprintln!("REFUSED 試跑中（量測凍結有效）不接受需 migration 的 release（§5.7）");
+                return Err(CliError::Rejected("試跑中不接受需 migration 的 release"));
+            }
             request.release = Some(id);
         }
         ReleaseCommand::Rollback => request.kind = ReleaseRequestKind::Rollback,

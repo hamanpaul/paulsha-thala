@@ -56,10 +56,10 @@ def main():
             result = subprocess.run(command, env=environment, text=True, capture_output=True, timeout=30)
             assert result.returncode == 0, result.stderr
             with sqlite3.connect(database) as connection:
-                assert connection.execute('PRAGMA user_version').fetchone()[0] == 5
+                assert connection.execute('PRAGMA user_version').fetchone()[0] == 6
                 assert connection.execute('SELECT volume_set_key FROM volume_identity').fetchall() == [(key,)]
                 assert connection.execute("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL").fetchone()[0] == 1
-                assert connection.execute('SELECT count(*) FROM schema_compat').fetchone()[0] == 1
+                assert connection.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(5, 5, 5), (6, 6, 6)]
             assert database.stat().st_uid == os.geteuid()
             print('PASS F-VOL4 real Core retry:', 'CoreInitBeforeCommit' if crash else 'existing version 0')
             # A successful exec alone does not prove that the real Core can stay up:

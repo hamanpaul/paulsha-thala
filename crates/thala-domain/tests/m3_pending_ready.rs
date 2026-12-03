@@ -45,6 +45,8 @@ fn auth() -> Authorization {
         require_plan_review_on_risk: false,
         blocked_ask_after_secs: None,
         same_uid_opt_in: false,
+        measurement_freeze: None,
+        child_claim_allowance: None,
     }
 }
 
@@ -57,6 +59,7 @@ fn manifest() -> InputManifest {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: BTreeMap::new(),
     }
 }
 
@@ -148,6 +151,7 @@ fn m2_failed_review(
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: BTreeMap::new(),
     };
     let job_ref = JobRef {
         job: JobId::from("m2-selection-golden-failed-review"),
@@ -934,6 +938,7 @@ fn s7_2_pending_ready_waits_for_unconfirmed_older_attempt_before_launch() {
         launched_per_subscription: BTreeMap::from([("codex".into(), 1)]),
         live_worktrees: 0,
         reserved_worktrees: 0,
+        ..Default::default()
     };
     let mut available_capacity = auth();
     available_capacity.max_concurrent_jobs_per_subscription = 2;
@@ -1024,6 +1029,7 @@ fn s7_2_dispatch_and_launch_capacity_tables() {
         launched_per_subscription: BTreeMap::new(),
         live_worktrees: 0,
         reserved_worktrees: 0,
+        ..Default::default()
     };
     assert!(!dispatch_capacity_ok(
         &usage,
@@ -1050,6 +1056,7 @@ fn s7_2_dispatch_capacity_ok_table() {
         launched_per_subscription: BTreeMap::new(),
         live_worktrees: 0,
         reserved_worktrees: 0,
+        ..Default::default()
     };
     assert!(!dispatch_capacity_ok(
         &usage,
@@ -1077,6 +1084,7 @@ fn s7_2_launch_capacity_ok_table() {
         launched_per_subscription: BTreeMap::new(),
         live_worktrees: 0,
         reserved_worktrees: 0,
+        ..Default::default()
     };
     assert!(launch_capacity_ok(
         &usage,
@@ -1731,6 +1739,7 @@ proptest! {
             launched_per_subscription: BTreeMap::from([("codex".into(), launched_subscription)]),
             live_worktrees,
             reserved_worktrees,
+            ..Default::default()
         };
         let mut authorization = auth();
         authorization.max_concurrent_jobs_global = max_global;
@@ -1774,6 +1783,7 @@ proptest! {
             launched_per_subscription: BTreeMap::from([("codex".into(), launched_subscription)]),
             live_worktrees,
             reserved_worktrees,
+            ..Default::default()
         };
         let mut authorization = auth();
         authorization.max_concurrent_jobs_global = max_global;
@@ -2025,6 +2035,7 @@ mod launch_recheck_tests {
     fn discovery(harness: HarnessKind, models: &[&str], login: LoginState) -> DiscoveryRecord {
         DiscoveryRecord {
             harness,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("test".into()),
             available_models: models.iter().map(|model| (*model).into()).collect(),
@@ -2134,6 +2145,7 @@ mod launch_recheck_tests {
                 ship_candidate_input: None,
                 memory_bundle: None,
                 expected_build: None,
+                child_inputs: Default::default(),
             },
             reservation: ReservationId::from("reservation-launch-recheck"),
             generation: 1,

@@ -667,6 +667,7 @@ fn check_codex_quota_collection(root_mode: bool) {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
+        child_inputs: BTreeMap::new(),
     };
     launch.claim = facts.claim.id.clone();
     launch.stage = stage.id.clone();
@@ -1721,6 +1722,7 @@ mod m4_wp8 {
             .clone();
         let discovery = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("fake".into()),
             available_models: vec![model],
@@ -2559,6 +2561,271 @@ print(shm)
         }
     }
 
+    /// Keep the official root-daemon tick running until Core collects the job or leaves.
+    ///
+    /// `stored_verdicts` writes a new harvest-digest request only after Core starts. A tick that
+    /// already finished before that request exists cannot answer it.
+    fn pump_root_daemon_until_collected(
+        connection: &StoreConnectionReceipt,
+        config: &DaemonConfig,
+        job: &JobRef,
+        deadline: Instant,
+        mut core_alive: impl FnMut() -> bool,
+    ) -> bool {
+        loop {
+            let collected: bool = connection
+                .query_row(
+                    "SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=?2",
+                    rusqlite::params![job.job.as_ref(), job.attempt],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if collected {
+                return true;
+            }
+            if !core_alive() || Instant::now() >= deadline {
+                return false;
+            }
+            thala_daemon::uid_lease::tick(connection, config).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Collection wait used after the UID is already clear.
+    ///
+    /// Reaping ticks stop at `processes_cleared`. Core writes the harvest-digest request only
+    /// after that, so this wait keeps calling the root daemon until Core collects or leaves.
+    fn pump_held_lease_collection_wait(
+        connection: &StoreConnectionReceipt,
+        config: &DaemonConfig,
+        job: &JobRef,
+        deadline: Instant,
+        core_alive: impl FnMut() -> bool,
+    ) -> bool {
+        pump_root_daemon_until_collected(connection, config, job, deadline, core_alive)
+    }
+
+    #[test]
+    fn builder_roundtrip_collection_wait_answers_digest_requested_after_clearance() {
+        let root = tempfile::tempdir().unwrap();
+        let config = digest_wait_config(root.path());
+        fs::create_dir_all(&config.paths.state_dir).unwrap();
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let job = seed_cleared_builder(&connection);
+        let worktree = Path::new(&config.paths.worktree_root).join("claim-1/job-1/1");
+        fs::create_dir_all(worktree.join(".git")).unwrap();
+        let head = "a".repeat(40);
+        fs::write(worktree.join(".git/HEAD"), format!("{head}\n")).unwrap();
+        fs::write(worktree.join("f.txt"), b"v1").unwrap();
+        connection
+            .execute(
+                "INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq)
+                 VALUES('job-1@1','job-1',1,'claim-1',?1,5)",
+                [worktree.to_str().unwrap()],
+            )
+            .unwrap();
+        // Thread-local. A panic must not leave later tests on this worker scanning an empty pid list.
+        struct RestoreLivePids;
+        impl Drop for RestoreLivePids {
+            fn drop(&mut self) {
+                thala_daemon::uid_lease::test_set_live_pids(None);
+            }
+        }
+        let _restore_live_pids = RestoreLivePids;
+        thala_daemon::uid_lease::test_set_live_pids(Some(vec![]));
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(
+            thala_store::facts::latest_harvest_digest_request(&connection, &job)
+                .unwrap()
+                .is_none(),
+            "a tick before Core requests a digest must not invent one"
+        );
+        let seq = thala_store::write::request_harvest_digest(&connection, &job, 1).unwrap();
+        assert!(
+            thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+                .unwrap()
+                .is_none(),
+            "the clearance tick cannot answer a request Core has not written yet"
+        );
+        let mut answered = false;
+        let collected = pump_root_daemon_until_collected(
+            &connection,
+            &config,
+            &job,
+            Instant::now() + Duration::from_secs(3),
+            || {
+                let pending = thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+                    .unwrap()
+                    .is_none();
+                if !pending {
+                    answered = true;
+                }
+                pending
+            },
+        );
+        assert!(
+            answered,
+            "collection wait must keep ticking uid_lease while Core is alive"
+        );
+        assert!(
+            !collected,
+            "answering the digest must not collect the job by itself"
+        );
+        let (answered_head, _) = thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+            .unwrap()
+            .expect("answered")
+            .expect("done");
+        assert_eq!(answered_head, head);
+    }
+
+    #[test]
+    fn held_lease_collection_wait_answers_digest_requested_after_clearance() {
+        let root = tempfile::tempdir().unwrap();
+        let config = digest_wait_config(root.path());
+        fs::create_dir_all(&config.paths.state_dir).unwrap();
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let job = seed_cleared_builder(&connection);
+        let worktree = Path::new(&config.paths.worktree_root).join("claim-1/job-1/1");
+        fs::create_dir_all(worktree.join(".git")).unwrap();
+        let head = "b".repeat(40);
+        fs::write(worktree.join(".git/HEAD"), format!("{head}\n")).unwrap();
+        fs::write(worktree.join("f.txt"), b"v1").unwrap();
+        connection
+            .execute(
+                "INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq)
+                 VALUES('job-1@1','job-1',1,'claim-1',?1,5)",
+                [worktree.to_str().unwrap()],
+            )
+            .unwrap();
+        struct RestoreLivePids;
+        impl Drop for RestoreLivePids {
+            fn drop(&mut self) {
+                thala_daemon::uid_lease::test_set_live_pids(None);
+            }
+        }
+        let _restore_live_pids = RestoreLivePids;
+        thala_daemon::uid_lease::test_set_live_pids(Some(vec![]));
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(
+            thala_store::facts::latest_harvest_digest_request(&connection, &job)
+                .unwrap()
+                .is_none(),
+            "clearance ticks that finish before Core's request must not invent a digest"
+        );
+        let seq = thala_store::write::request_harvest_digest(&connection, &job, 1).unwrap();
+        assert!(
+            thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+                .unwrap()
+                .is_none(),
+            "the clearance tick cannot answer a request Core has not written yet"
+        );
+        let mut answered = false;
+        let collected = pump_held_lease_collection_wait(
+            &connection,
+            &config,
+            &job,
+            Instant::now() + Duration::from_secs(3),
+            || {
+                let pending = thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+                    .unwrap()
+                    .is_none();
+                if !pending {
+                    answered = true;
+                }
+                pending
+            },
+        );
+        assert!(
+            answered,
+            "held-lease collection wait must keep ticking uid_lease while Core is alive"
+        );
+        assert!(
+            !collected,
+            "answering the digest must not collect the job by itself"
+        );
+        let (answered_head, _) = thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+            .unwrap()
+            .expect("answered")
+            .expect("done");
+        assert_eq!(answered_head, head);
+    }
+
+    fn digest_wait_config(root: &Path) -> DaemonConfig {
+        let mut paths = thala_daemon::config::runtime_paths_from(root, root);
+        paths.state_dir = root.join("state").display().to_string();
+        paths.job_home_root = root.join("homes").display().to_string();
+        paths.job_tmp_root = root.join("tmp").display().to_string();
+        paths.attempt_objects_root = root.join("objects").display().to_string();
+        paths.candidate_test_root = root.join("candidate").display().to_string();
+        paths.worktree_root = root.join("worktrees").display().to_string();
+        paths.credential_cache_dir = root.join("cred-cache").display().to_string();
+        paths.credential_source_dir = root.join("cred-src").display().to_string();
+        paths.release_root = root.join("releases").display().to_string();
+        paths.release_probe_root = root.join("release-probe").display().to_string();
+        paths.import_quarantine_root = root.join("quarantine").display().to_string();
+        let mut config = serde_json::from_value::<DaemonConfig>(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root.join("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0,
+            "kill_grace_secs": 1,
+            "retention_secs": 60,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "container"
+        }))
+        .unwrap();
+        config.paths = paths;
+        config
+    }
+
+    fn seed_cleared_builder(connection: &StoreConnectionReceipt) -> JobRef {
+        connection
+            .execute_batch(
+                "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+                   VALUES ('spec-1', 1, '{}', 'd-spec', 1);
+                 INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+                   VALUES ('wf-1', 'classify_children', 1, '{}');
+                 INSERT INTO claims(claim_id, root_claim_id, parent_claim_id, issue_ref, repo,
+                                    target_branch, spec_id, spec_version, workflow_identity,
+                                    authorization_version, created_seq)
+                   VALUES ('claim-1', 'claim-1', NULL, NULL, 'org/repo', 'main', 'spec-1', 1,
+                           'wf-1', 1, 2);
+                 INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                  agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                  input_manifest_json, skill_list_digest, reservation_id,
+                                  generation, state, is_current, terminal_collected, created_seq)
+                   VALUES ('job-1', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                           'd-stage', 'd-manifest', '{}', 'd-skills', 'res-1', 0, 'terminal', 1,
+                           0, 3);
+                 INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                   VALUES ('job-1:1', 'builder', 39999, 39999, 'job-1', 1, 4);
+                 UPDATE jobs SET runtime_instance_id = 'runtime' WHERE job_id = 'job-1' AND attempt = 1;
+                 INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+                   VALUES ('job-1', 1, 'runtime', 'daemon', 'tree_exited', 5);",
+            )
+            .unwrap();
+        let job = JobRef {
+            job: "job-1".into(),
+            attempt: 1,
+        };
+        thala_store::write::mark_uid_processes_cleared(connection, &job).unwrap();
+        job
+    }
+
     fn builder_roundtrip(
         case: &str,
     ) -> (
@@ -2628,6 +2895,7 @@ print(shm)
             .as_secs();
         let discovery = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("fake".into()),
             available_models: vec![model],
@@ -2895,24 +3163,13 @@ print(shm)
                 assert!(Instant::now() < deadline, "UID reaping did not converge");
                 std::thread::sleep(Duration::from_millis(20));
             }
+            // Those ticks can finish before Core writes the harvest-digest request.
             let deadline = Instant::now() + Duration::from_secs(20);
-            loop {
-                let collected: bool = connection
-                    .query_row(
-                        "SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=?2",
-                        rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                if collected {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline && core.try_wait().unwrap().is_none(),
-                    "Core did not collect after UID cleared"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            let collected =
+                pump_held_lease_collection_wait(&connection, &config, &job.r#ref, deadline, || {
+                    core.try_wait().unwrap().is_none()
+                });
+            assert!(collected, "Core did not collect after UID cleared");
             let _ = core.kill();
             let _ = core.wait();
             thala_daemon::uid_lease::tick(&connection, &config).unwrap();
@@ -2929,6 +3186,7 @@ print(shm)
             let mut next_facts = builder_claim_facts("wp8-next", &head);
             let next_discovery = DiscoveryRecord {
                 harness: HarnessKind::Codex,
+                unavailable_reason: None,
                 cli_present: true,
                 version: Some("fake".into()),
                 available_models: vec![job.agent_model.model.clone()],
@@ -3079,23 +3337,15 @@ print(shm)
             common::TEST_CORE_GID,
         );
         let mut core = command.spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let collected = loop {
-            let collected: bool = connection
-                .query_row(
-                    "SELECT terminal_collected FROM jobs WHERE job_id=?1 AND attempt=?2",
-                    rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            if collected {
-                break true;
-            }
-            if core.try_wait().unwrap().is_some() || Instant::now() >= deadline {
-                break false;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        // The tick above cleared the UID before Core existed, so it could not answer the
+        // harvest-digest request stored_verdicts writes after startup.
+        let collected = pump_root_daemon_until_collected(
+            &connection,
+            &config,
+            &job.r#ref,
+            Instant::now() + Duration::from_secs(20),
+            || core.try_wait().unwrap().is_none(),
+        );
         let _ = core.kill();
         let _ = core.wait();
         assert!(
@@ -3286,6 +3536,7 @@ print(shm)
             let model = facts.authorization.allowed_agent_models[0].model.clone();
             let discovery = DiscoveryRecord {
                 harness: HarnessKind::Codex,
+                unavailable_reason: None,
                 cli_present: true,
                 version: Some("fake".into()),
                 available_models: vec![model],
@@ -3422,6 +3673,7 @@ print(shm)
             .insert(HarnessKind::Codex, shim.display().to_string());
         let discovery = DiscoveryRecord {
             harness: HarnessKind::Codex,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("fake".into()),
             available_models: vec![model.model.clone()],
@@ -3666,7 +3918,8 @@ mod m4_wp8_credentials {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
     use std::time::Duration;
-    use thala_domain::agent::HarnessKind;
+    use thala_domain::agent::{ApiEndpointKind, ApiProfileRecord, HarnessKind};
+    use thala_domain::budget::{BudgetUnitKind, Units};
     use thala_domain::job::{JobRef, LaunchKind, TerminalRecord};
 
     fn scan(path: &Path, secrets: &[&[u8]]) {
@@ -3727,6 +3980,19 @@ mod m4_wp8_credentials {
             .unwrap();
         table.credential_files = vec![relative.into()];
         let table = table.clone();
+        if harness == HarnessKind::Pi {
+            config.api_profiles.push(ApiProfileRecord {
+                profile: "pi-anthropic".into(),
+                endpoint: ApiEndpointKind::Anthropic,
+                base_url: "https://api.anthropic.com".into(),
+                models: vec!["fixture-model".into()],
+                key_file: relative.into(),
+                unit_kind: BudgetUnitKind::JobUnits,
+                reserve_units_per_job: Units(1),
+                budget_version: 1,
+                provider_env: BTreeMap::new(),
+            });
+        }
         thala_daemon::cred_grant::materialize(&connection, &config, &job).unwrap();
         let home = Path::new(&config.paths.job_home_root).join("wp8-credential@1");
         assert_eq!(fs::read(home.join(relative)).unwrap(), secret.as_bytes());
@@ -3762,7 +4028,13 @@ mod m4_wp8_credentials {
         fs::create_dir_all(&runtime_dir).unwrap();
         let prompt = runtime_dir.join("prompt.md");
         fs::write(&prompt, "fixture prompt").unwrap();
-        launch.argv = table.launch_argv.clone();
+        launch.argv = thala_daemon::launch::expand_provider_placeholder(
+            &table.launch_argv,
+            table.harness,
+            &launch.agent_model.model,
+            &config.api_profiles,
+        )
+        .unwrap();
         launch.argv = thala_daemon::launch::harness_launch_argv(
             &launch,
             &table,
@@ -3834,4 +4106,209 @@ mod m4_wp8_credentials {
     fn s17_1_pi_key_never_in_launch_json_or_sqlite() {
         credential_job(HarnessKind::Pi, "pi", "pi/key");
     }
+}
+
+/// 出貨映像把 `copilot-wrapper.sh` 裝成 copilot 執行檔。thala wrapper 比對 `argv[0]` 與
+/// `harness_executables`（兩邊 canonicalize）。`register_wrapper_executable` 為真時，
+/// 設定執行檔就是這支改寫過的 wrapper；否則維持 TestRuntime 的 fake binary，用來鎖住拒收。
+#[cfg(target_os = "linux")]
+struct CopilotUidPromptLaunch {
+    config: thala_daemon::config::DaemonConfig,
+    launch_path: PathBuf,
+    job_home: PathBuf,
+    runtime_dir: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_copilot_uid_prompt_launch(
+    runtime: &common::TestRuntime,
+    separate_uid: bool,
+    register_wrapper_executable: bool,
+) -> CopilotUidPromptLaunch {
+    use std::os::unix::fs::PermissionsExt;
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::job::{JobIsolation, LaunchKind};
+
+    const WRAPPER: &str = include_str!("../../../docker/harness/copilot-wrapper.sh");
+    const COPILOT_BIN_LINE: &str = "copilot_bin=/opt/harness/node_modules/.bin/copilot";
+    const PROMPT: &str = "copilot prompt body\nsecond line\n";
+
+    // 租約 UID 必須能走訪並執行這些檔案；runtime 根目錄的 root 模式權限不允許它進入，故另建 0755 目錄。
+    let fixture_dir = runtime.root.path().join("copilot-uid-fixture");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    std::fs::set_permissions(&fixture_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 記錄器只寫入 job HOME（由租約 UID 擁有），測試以 root 讀回。
+    let recorder = fixture_dir.join("copilot-recorder");
+    std::fs::write(
+        &recorder,
+        "#!/bin/sh\n[ \"$1\" = \"-p\" ] || exit 64\nprintf '%s' \"$2\" > \"$HOME/recorded-prompt\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        WRAPPER.matches(COPILOT_BIN_LINE).count(),
+        1,
+        "copilot-wrapper.sh must contain exactly one copilot_bin assignment to substitute"
+    );
+    let wrapper_source = WRAPPER.replace(
+        COPILOT_BIN_LINE,
+        &format!("copilot_bin='{}'", recorder.display()),
+    );
+    let wrapper_path = fixture_dir.join("copilot-wrapper.sh");
+    std::fs::write(&wrapper_path, wrapper_source).unwrap();
+    std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // job HOME 與 copilot 憑證檔交給租約 UID（非真憑證，僅供 wrapper 的存在與非空檢查）。
+    let job_home = PathBuf::from(&runtime.paths.job_home_root).join("copilot-uid@1");
+    let copilot_home = job_home.join("copilot");
+    std::fs::create_dir_all(&copilot_home).unwrap();
+    let token = copilot_home.join("token");
+    std::fs::write(&token, "fixture-copilot-token\n").unwrap();
+    for (path, mode) in [
+        (job_home.as_path(), 0o700),
+        (copilot_home.as_path(), 0o700),
+        (token.as_path(), 0o600),
+    ] {
+        if separate_uid {
+            thala_daemon::platform::unix::set_owner(
+                path,
+                common::TEST_JOB_UID,
+                common::TEST_JOB_GID,
+            )
+            .unwrap();
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    let mut config = common::daemon_config(runtime).unwrap();
+    let table = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == HarnessKind::Copilot)
+        .unwrap()
+        .clone();
+    if register_wrapper_executable {
+        config.harness_executables.insert(
+            HarnessKind::Copilot,
+            wrapper_path.to_str().unwrap().to_owned(),
+        );
+    }
+    let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join("copilot-uid-wrapper");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let prompt = runtime_dir.join("prompt.md");
+    std::fs::write(&prompt, PROMPT).unwrap();
+
+    let uid_gid = separate_uid.then_some((common::TEST_JOB_UID, common::TEST_JOB_GID));
+    let mut launch = common::launch_record(
+        runtime,
+        LaunchKind::Harness,
+        Vec::new(),
+        std::collections::BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+        uid_gid,
+    );
+    if separate_uid {
+        launch.isolation = JobIsolation::UidSeparated;
+    }
+    launch.job_home = job_home.display().to_string();
+    launch.agent_model.harness = "copilot".into();
+    launch.agent_model.model = "mai-code-1.1-flash".into();
+    launch.timeout_secs = 60;
+    // harness_launch_argv 展開的是 launch.argv 裡的命令模板，不是表本身。
+    // 出貨路徑先放入 table.launch_argv（含 -p {prompt}），再前置設定執行檔。
+    launch.argv = thala_daemon::launch::expand_provider_placeholder(
+        &table.launch_argv,
+        table.harness,
+        &launch.agent_model.model,
+        &config.api_profiles,
+    )
+    .unwrap();
+    launch.argv = thala_daemon::launch::harness_launch_argv(
+        &launch,
+        &table,
+        wrapper_path.to_str().unwrap(),
+        prompt.to_str().unwrap(),
+        false,
+    )
+    .unwrap();
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    CopilotUidPromptLaunch {
+        config,
+        launch_path,
+        job_home,
+        runtime_dir,
+    }
+}
+
+/// 審查 #1b：UidSeparated（root CI）的 copilot job 必須讀得到 prompt。
+/// 真 thala wrapper 以租約 UID 執行真 `copilot-wrapper.sh`（只把 copilot 執行檔替換成記錄器），
+/// prompt.md 由 thala 以 root 讀取後經 stdin 交付；記錄器收到的 `-p` 本文必須等於 prompt.md。
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and the CI persona users"]
+fn s17c_copilot_wrapper_delivers_prompt_under_uid_separation() {
+    const PROMPT: &str = "copilot prompt body\nsecond line\n";
+
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let prepared = prepare_copilot_uid_prompt_launch(&runtime, true, true);
+    let terminal = common::run_wrapper(&prepared.launch_path, &prepared.config).unwrap();
+    let diagnostic = common::wp7::runtime_directory_diagnostic(&prepared.runtime_dir);
+    assert_ne!(
+        terminal.exit_code,
+        Some(78),
+        "copilot job ended as config_invalid; {terminal:?}; {diagnostic}"
+    );
+    assert_eq!(terminal.exit_code, Some(0), "{terminal:?}; {diagnostic}");
+    assert_eq!(
+        std::fs::read_to_string(prepared.job_home.join("recorded-prompt")).unwrap(),
+        PROMPT,
+        "fake copilot must receive the prompt.md body as -p; {diagnostic}"
+    );
+}
+
+/// 同一支 wrapper 在不需 root 的同 UID 路徑也必須交付 prompt。設定執行檔必須是 wrapper 本身。
+#[cfg(target_os = "linux")]
+#[test]
+fn s17c_copilot_wrapper_registered_executable_delivers_prompt() {
+    const PROMPT: &str = "copilot prompt body\nsecond line\n";
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let prepared = prepare_copilot_uid_prompt_launch(&runtime, false, true);
+    let terminal = common::run_wrapper(&prepared.launch_path, &prepared.config).unwrap();
+    let diagnostic = common::wp7::runtime_directory_diagnostic(&prepared.runtime_dir);
+    assert_ne!(
+        terminal.exit_code,
+        Some(78),
+        "copilot job ended as config_invalid; {terminal:?}; {diagnostic}"
+    );
+    assert_eq!(terminal.exit_code, Some(0), "{terminal:?}; {diagnostic}");
+    assert_eq!(
+        std::fs::read_to_string(prepared.job_home.join("recorded-prompt")).unwrap(),
+        PROMPT,
+        "fake copilot must receive the prompt.md body as -p; {diagnostic}"
+    );
+}
+
+/// argv[0] 是 copilot wrapper、設定執行檔仍是 fake binary 時，必須維持 config_invalid（101）。
+#[cfg(target_os = "linux")]
+#[test]
+fn s17c_copilot_wrapper_unregistered_executable_is_config_invalid() {
+    use thala_domain::agent::FailureMarker;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let prepared = prepare_copilot_uid_prompt_launch(&runtime, false, false);
+    let terminal = common::run_wrapper(&prepared.launch_path, &prepared.config).unwrap();
+    let diagnostic = common::wp7::runtime_directory_diagnostic(&prepared.runtime_dir);
+    assert!(
+        terminal
+            .failure_markers
+            .contains(&FailureMarker::ConfigInvalid),
+        "{terminal:?}; {diagnostic}"
+    );
+    assert_eq!(terminal.exit_code, Some(101), "{terminal:?}; {diagnostic}");
+    assert!(
+        diagnostic.contains("does not match configured executable"),
+        "{diagnostic}"
+    );
+    assert!(!prepared.job_home.join("recorded-prompt").exists());
 }

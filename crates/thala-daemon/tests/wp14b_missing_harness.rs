@@ -64,7 +64,7 @@ fn x0_missing_agy_pi_keeps_discovery_and_other_harnesses_available() {
             config.toolchain_executables.clone(),
             2,
         );
-        let records = (0..4)
+        let records = (0..config.harness_tables.len())
             .map(|_| records.recv_timeout(Duration::from_secs(30)).unwrap())
             .collect::<Vec<_>>();
         for harness in &missing {
@@ -243,6 +243,7 @@ fn x0_missing_agy_pi_codex_and_claude_jobs_still_launch() {
         };
         let record = thala_domain::agent::DiscoveryRecord {
             harness,
+            unavailable_reason: None,
             cli_present: true,
             version: Some("fake-only".into()),
             available_models: vec![model.model.clone()],

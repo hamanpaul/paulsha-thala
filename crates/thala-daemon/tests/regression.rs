@@ -455,6 +455,7 @@ fn c3_1307_ready_fixture() -> (
         .clone();
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
+        unavailable_reason: None,
         cli_present: true,
         version: Some("fake-codex".into()),
         available_models: vec![model],
@@ -818,6 +819,23 @@ fn c3_1170_status_action_set_matches_admit_for_generated_facts() {
     common::wp13::run_status_admission_property();
 }
 
+/// Identity of the current daemon-doctor.json, which the daemon replaces (write to a temporary file,
+/// then rename) at the end of every loop iteration: a changed identity is one more completed loop.
+fn daemon_doctor_identity(path: &Path) -> Option<(u64, u128)> {
+    let metadata = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let file = std::os::unix::fs::MetadataExt::ino(&metadata);
+    #[cfg(not(unix))]
+    let file = 0;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((file, modified))
+}
+
 #[test]
 fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
     use std::thread;
@@ -1050,23 +1068,31 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
         "Codex A waits for its pre-launch re-read"
     );
 
-    let status_budget = Duration::from_millis(
-        std::env::var("THALA_TEST_STATUS_BUDGET_MS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(2_000),
-    );
-    let status_started = Instant::now();
+    // D-46: "not delayed by the stuck harness" is judged by event order, not by absolute
+    // wall-clock budgets (formerly 2 s for status and 3 s for cancel). The gated Codex `--version`
+    // command never finishes by itself (gate and sleep are 60 s); only the daemon's 10 s discovery
+    // table timeout ends it. A status or a daemon loop that waited for it could therefore complete
+    // only after `version_pid` has exited, however loaded the machine is. B's launch above is
+    // bounded by the same oracle.
+    let codex_command_stuck = || common::wp13::process_is_alive(version_pid);
+    // Status must also be answered by the live monitor (`degraded` is false): a monitor stalled
+    // behind discovery makes the CLI wait out its own monitor request timeout and fall back to a
+    // degraded store read, which this rejects without measuring time.
     let status = common::cli::run(&runtime, &config, &["status", "--json"]).unwrap();
     assert!(
         status.status.success(),
         "status failed while Codex discovery is blocked: {status:?}"
     );
     assert!(
-        status_started.elapsed() <= status_budget,
-        "status exceeded its injected budget"
+        codex_command_stuck(),
+        "status returned only after the stuck Codex command reached its table timeout"
     );
     let status_value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(
+        status_value["degraded"],
+        serde_json::Value::Bool(false),
+        "status fell back to a degraded read instead of a live monitor answer"
+    );
     let codex_status = status_value["runtime"]["agents"]
         .as_array()
         .unwrap()
@@ -1078,13 +1104,6 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
         "status identifies Codex observation freshness"
     );
 
-    let tick_gap_budget = Duration::from_millis(
-        std::env::var("THALA_TEST_TICK_GAP_BUDGET_MS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(3_000),
-    );
-    let cancel_started = Instant::now();
     let cancel = common::cli::run(
         &runtime,
         &config,
@@ -1112,7 +1131,17 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
             .join("runtime.json"),
     )
     .expect("running job has its runtime record");
-    let cancel_deadline = cancel_started + tick_gap_budget;
+    // "Processed by the next daemon loop" is counted in daemon loops, not milliseconds: every
+    // loop iteration ends by replacing daemon-doctor.json (a new file each time), and the cancel
+    // request is read and the tree killed (synchronously, with the configured kill grace) earlier
+    // in that same iteration. Once the request is durable (the CLI returned), the iteration then in
+    // progress may already be past its cancel read; the next one must kill the tree. So the tree
+    // has exited by the time a second replacement is seen. A missed replacement between polls only
+    // undercounts. Event order as for status: the tree must also exit while the Codex command is
+    // still stuck, which a daemon loop blocked behind that command cannot achieve.
+    let doctor_path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+    let mut doctor_identity = daemon_doctor_identity(&doctor_path);
+    let mut loops_after_request = 0_u32;
     loop {
         let observation =
             thala_daemon::platform::ProcessTreePort::probe(&process_tree, &running_record);
@@ -1121,13 +1150,21 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
         {
             break;
         }
+        let identity = daemon_doctor_identity(&doctor_path);
+        if identity != doctor_identity {
+            doctor_identity = identity;
+            loops_after_request += 1;
+        }
         assert!(
-            Instant::now() < cancel_deadline,
+            loops_after_request <= 2,
             "cancel was not processed by the next daemon loop"
         );
-        thread::sleep(Duration::from_millis(10));
+        assert!(
+            codex_command_stuck(),
+            "cancel was processed only after the stuck Codex command reached its table timeout"
+        );
+        thread::sleep(Duration::from_millis(1));
     }
-    assert!(cancel_started.elapsed() <= tick_gap_budget);
 
     fs::write(
         gate_dir.join("release"),
@@ -1256,6 +1293,19 @@ fn c3_1338_live_restart_always_has_exit() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
     config.tick_interval_ms = 10;
     config.worktree_capacity = 8;
+    // m5-owner-37：本測試需要兩個 Codex job 並行；兩張 active claim 的訂閱授權皆設為 8。
+    let mut authorization = thala_store::facts::load_claim_facts(&connection, &job.claim)
+        .unwrap()
+        .authorization;
+    authorization.version += 1;
+    authorization.max_concurrent_jobs_per_subscription = 8;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &job.claim,
+        authorization.version,
+        &authorization,
+    )
+    .unwrap();
     let scenario_path = config
         .inherited_env
         .get("THALA_FAKE_SCENARIO")

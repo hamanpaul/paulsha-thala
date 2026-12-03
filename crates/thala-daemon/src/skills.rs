@@ -264,9 +264,51 @@ pub fn materialize_skills(
     job: JobRef,
     snapshot: &SkillListSnapshot,
 ) -> Result<MaterializationReceipt, LaunchRefusal> {
+    materialize_skills_with_root_access(
+        skill_cache_root,
+        skills_root,
+        skill_mount,
+        job,
+        snapshot,
+        false,
+    )
+}
+
+/// Container launches keep the attempt root private until the active UID lease grants its group.
+pub(crate) fn materialize_skills_private(
+    skill_cache_root: &Path,
+    skills_root: &Path,
+    skill_mount: &Path,
+    job: JobRef,
+    snapshot: &SkillListSnapshot,
+) -> Result<MaterializationReceipt, LaunchRefusal> {
+    materialize_skills_with_root_access(
+        skill_cache_root,
+        skills_root,
+        skill_mount,
+        job,
+        snapshot,
+        true,
+    )
+}
+
+fn materialize_skills_with_root_access(
+    skill_cache_root: &Path,
+    skills_root: &Path,
+    skill_mount: &Path,
+    job: JobRef,
+    snapshot: &SkillListSnapshot,
+    private_root: bool,
+) -> Result<MaterializationReceipt, LaunchRefusal> {
     let existed = path_exists(skill_mount);
-    let result =
-        materialize_skills_inner(skill_cache_root, skills_root, skill_mount, &job, snapshot);
+    let result = materialize_skills_inner(
+        skill_cache_root,
+        skills_root,
+        skill_mount,
+        &job,
+        snapshot,
+        private_root,
+    );
     if result.is_err() && !existed {
         let _ = remove_readonly_tree(skill_mount);
     }
@@ -279,6 +321,7 @@ fn materialize_skills_inner(
     skill_mount: &Path,
     job: &JobRef,
     snapshot: &SkillListSnapshot,
+    private_root: bool,
 ) -> io::Result<MaterializationReceipt> {
     if path_exists(skill_mount) {
         return Err(io::Error::new(
@@ -286,8 +329,24 @@ fn materialize_skills_inner(
             "per-job skill mount already exists",
         ));
     }
-    // The new mount root's uid/gid records the identity that materializes its files.
-    fs::create_dir_all(skill_mount)?;
+    // Container launch starts private atomically; no peer UID can read the tree during copying.
+    if private_root {
+        if let Some(parent) = skill_mount.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700).create(skill_mount)?;
+            set_private_directory_mode(skill_mount)?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(skill_mount)?;
+    } else {
+        // The new mount root's uid/gid records the identity that materializes its files.
+        fs::create_dir_all(skill_mount)?;
+    }
 
     let mut skills = Vec::new();
     let mut names = BTreeSet::new();
@@ -340,7 +399,9 @@ fn materialize_skills_inner(
         skills.push((entry.name.clone(), entry.digest));
     }
     skills.sort_by(|left, right| left.0.cmp(&right.0));
-    make_tree_readonly(skill_mount)?;
+    if !private_root {
+        make_tree_readonly(skill_mount)?;
+    }
     Ok(MaterializationReceipt {
         job: job.clone(),
         skills,
@@ -977,6 +1038,10 @@ fn remove_readonly_tree(path: &Path) -> io::Result<()> {
         }
         fs::remove_file(path)
     }
+}
+
+pub(crate) fn remove_skill_mount(path: &Path) -> io::Result<()> {
+    remove_readonly_tree(path)
 }
 
 fn create_unique_directory(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
@@ -1752,6 +1817,38 @@ mod periodic_scan_tests {
             thala_domain::skill::validate_skill_directory(&facts).digest,
             first_digest
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m5_wp8_container_skill_mount_is_private_from_creation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("skills");
+        let skill = root.join("private-skill");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: private-skill\ndescription: private\n---\n",
+        )
+        .unwrap();
+        let cache = directory.path().join("cache");
+        let snapshot = scan_skill_root(&root, &cache, Seq(1)).unwrap();
+        let mount = directory.path().join("mount/job-1@1");
+        let job = thala_domain::job::JobRef {
+            job: thala_domain::ids::JobId::from("job-1"),
+            attempt: 1,
+        };
+
+        materialize_skills_private(&cache, &root, &mount, job, &snapshot).unwrap();
+
+        assert_eq!(
+            fs::metadata(&mount).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "container mount root must stay private until lease_apply authorizes its group"
+        );
+        assert!(mount.join("private-skill/SKILL.md").is_file());
     }
 
     /// F-SK7：entry 只解一層；巢狀越界 symlink 留在世代內且不進 cache／job；懸空 entry 仍進清單。

@@ -44,6 +44,11 @@ impl CoreHarvestFixture {
         Self::new(job_name, false, None, true, true, false, false, true)
     }
 
+    #[cfg(unix)]
+    pub fn reviewer_for_core_confirm4_root_store(job_name: &str) -> Self {
+        Self::new_with_core_owned_store(job_name, false, None, true, true, false, false, true, true)
+    }
+
     pub fn reviewer_without_expected_build(job_name: &str) -> Self {
         Self::new(job_name, false, None, false, true, false, false, false)
     }
@@ -110,8 +115,37 @@ impl CoreHarvestFixture {
         ship_required_gate: bool,
         core_confirm4: bool,
     ) -> Self {
+        Self::new_with_core_owned_store(
+            job_name,
+            gate_job,
+            gate_runner,
+            has_expected_build,
+            current,
+            use_ship_candidate,
+            ship_required_gate,
+            core_confirm4,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // Fixture variants keep their setup explicit at call sites.
+    fn new_with_core_owned_store(
+        job_name: &str,
+        gate_job: bool,
+        gate_runner: Option<GateRunnerKind>,
+        has_expected_build: bool,
+        current: bool,
+        use_ship_candidate: bool,
+        ship_required_gate: bool,
+        core_confirm4: bool,
+        root_store: bool,
+    ) -> Self {
         assert_safe_fixture_job_id(job_name);
-        let runtime = TestRuntime::new().expect("isolated harvest runtime");
+        let runtime = if root_store {
+            TestRuntime::new_root_mode().expect("root-mode harvest runtime")
+        } else {
+            TestRuntime::new().expect("isolated harvest runtime")
+        };
         let mut config = super::daemon_config(&runtime).expect("injected daemon config");
         if !gate_job {
             if let Some(table) = config
@@ -122,7 +156,11 @@ impl CoreHarvestFixture {
                 table.skill_usage_reporting = true;
             }
         }
-        let connection = super::launch::open_test_store(&runtime).expect("open fixture store");
+        let connection = if root_store {
+            open_store_as_core(&runtime).expect("initialize fixture store as Core UID")
+        } else {
+            super::launch::open_test_store(&runtime).expect("open fixture store")
+        };
         let runtime_instance_id = format!("ri-harvest-{job_name}");
         thala_store::write::record_runtime_instance(
             &connection,
@@ -298,6 +336,7 @@ impl CoreHarvestFixture {
                 Some(ship) => BuildId::of_integration_tree(&ship.result_tree),
                 None => BuildId::of_candidate(&candidate.identity),
             }),
+            child_inputs: BTreeMap::new(),
         };
         let stage_contract_digest = stage.contract_digest();
         let materialized_skills = facts
@@ -572,6 +611,12 @@ impl CoreHarvestFixture {
     }
 
     pub fn collect_with_real_core_capturing_stderr(&self) -> String {
+        self.collect_with_real_core_as(None)
+    }
+
+    /// Like [`Self::collect_with_real_core_capturing_stderr`], but Core runs as `run_as` (uid, gid)
+    /// with supplementary groups cleared. Used by root-only fixtures that need a non-root Core.
+    pub fn collect_with_real_core_as(&self, run_as: Option<(u32, u32)>) -> String {
         super::initialize_test_store(&self.config)
             .expect("initialize isolated test store before starting Core");
         let config_path = self
@@ -606,9 +651,19 @@ impl CoreHarvestFixture {
             .stderr(Stdio::from(stderr_file));
         // Core runs `git --version` at startup; see `core_loop::spawn_core` for the Windows PATH rule.
         super::add_git_to_command_path(&mut command);
+        #[cfg(unix)]
+        if let Some((uid, gid)) = run_as {
+            thala_daemon::platform::unix::apply_container_job_credentials(&mut command, uid, gid);
+        }
+        #[cfg(not(unix))]
+        let _ = run_as;
         let mut child = command
             .spawn()
             .expect("spawn real Core with captured diagnostics");
+        // 容器部署的 Core 讀不到 worktree：harvest 前摘要由 root daemon 答覆（rv5 #2）。測試以同進程的執行緒扮演。
+        let _responder = (self.config.deployment
+            == thala_daemon::config::DeploymentKind::Container)
+            .then(|| DigestResponder::spawn(&self.config, &self.job.r#ref));
         let state_dir = PathBuf::from(&self.config.paths.state_dir);
         let identity_path = state_dir.join("core-runtime.json");
         let stderr_text = || fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -791,10 +846,78 @@ fn tail_lines(text: &str, count: usize) -> String {
     lines[lines.len().saturating_sub(count)..].join("\n")
 }
 
+fn open_store_as_core(runtime: &TestRuntime) -> std::io::Result<StoreConnectionReceipt> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root = runtime.root.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o711))?;
+        let state = Path::new(&runtime.paths.state_dir);
+        thala_daemon::platform::unix::set_owner(state, super::TEST_CORE_UID, super::TEST_CORE_GID)?;
+        let database = PathBuf::from(&runtime.paths.state_db);
+        thala_daemon::platform::unix::run_as_uid(
+            super::TEST_CORE_UID,
+            super::TEST_CORE_GID,
+            move || {
+                thala_store::connection::open_path(&database)
+                    .map(drop)
+                    .map_err(std::io::Error::other)
+            },
+        )?;
+        super::launch::open_test_store(runtime)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = runtime;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Core-owned store fixture is Unix-only",
+        ))
+    }
+}
+
 fn assert_safe_fixture_job_id(value: &str) {
     assert!(!value.is_empty() && value.len() <= 128);
     assert!(!value.starts_with('.'));
     assert!(value
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)));
+}
+
+/// 測試用的 root daemon 替身：週期性對該 job 尚待答覆的 harvest 前摘要請求重新計算並答覆（與 `uid_lease::tick` 同函式）。
+pub struct DigestResponder {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl DigestResponder {
+    pub fn spawn(config: &DaemonConfig, job: &thala_domain::job::JobRef) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let (config, job) = (config.clone(), job.clone());
+        let handle = thread::spawn(move || {
+            let Ok(connection) =
+                thala_store::connection::open_path(Path::new(&config.paths.state_db))
+            else {
+                return;
+            };
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                thala_daemon::uid_lease::answer_harvest_digest_requests(&connection, &config, &job);
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for DigestResponder {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }

@@ -501,11 +501,22 @@ mod tests {
         let cache = directory.path().join("cache");
         let destination = directory.path().join("discovery-home");
         fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("codex.json"), b"codex").unwrap();
-        fs::write(source.join("claude.json"), b"claude").unwrap();
+        fs::write(source.join("codex.json"), b"codex-1").unwrap();
+        fs::write(source.join("claude.json"), b"claude-1").unwrap();
         sync_from_source(&source, &cache).unwrap();
 
-        let lease = cache_generation_lock().write().unwrap();
+        // The test plays the synchronizer: it holds the writer lease across a replacement and
+        // publishes generation 2 only after the reader has been started. The oracle is the
+        // event order seen in the copied bytes, not a wall-clock bound: a reader that copied
+        // without waiting for the lease observes generation 1 or the partial cache (codex-2
+        // without claude), while a reader that waited observes only complete generation 2.
+        // A poisoned lease (a panic elsewhere) is recovered, as the production paths do.
+        let lease = cache_generation_lock()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Partial replacement: generation 2 is half written when the reader starts.
+        fs::write(cache.join("codex.json"), b"codex-2").unwrap();
+        fs::remove_file(cache.join("claude.json")).unwrap();
         let (started_at, started) = mpsc::channel();
         let (finished_at, finished) = mpsc::channel();
         let cache_for_reader = cache.clone();
@@ -520,18 +531,31 @@ mod tests {
             finished_at.send(result).unwrap();
         });
         started.recv().unwrap();
-        assert!(finished.recv_timeout(Duration::from_millis(30)).is_err());
+        // While the writer lease is held the reader cannot finish. This window only gives a
+        // non-waiting reader time to observe the partial cache; it can never fail a correct
+        // reader, because a correct reader has nothing to send until the lease is dropped.
+        assert!(
+            finished.recv_timeout(Duration::from_millis(100)).is_err(),
+            "discovery copied credentials while a generation was being replaced"
+        );
+        fs::write(cache.join("claude.json"), b"claude-2").unwrap();
         drop(lease);
+        // Watchdog only: the result above is ordered by the lease, so this bound is not an
+        // oracle. Other tests' synchronizers may take the writer lease (with fsync) before
+        // this reader under load.
         finished
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap()
+            .recv_timeout(Duration::from_secs(60))
+            .expect("discovery copy did not finish after the generation was published")
             .unwrap();
         reader.join().unwrap();
 
-        assert_eq!(fs::read(destination.join("codex.json")).unwrap(), b"codex");
+        assert_eq!(
+            fs::read(destination.join("codex.json")).unwrap(),
+            b"codex-2"
+        );
         assert_eq!(
             fs::read(destination.join("claude.json")).unwrap(),
-            b"claude"
+            b"claude-2"
         );
     }
 }

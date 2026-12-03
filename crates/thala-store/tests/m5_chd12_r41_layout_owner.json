@@ -1,0 +1,8 @@
+{
+  "baseline": "e5a90d9",
+  "path": "crates/thala-daemon/src/layout.rs",
+  "helper": "tests::owner",
+  "authorization": "owner R41 2026-11-15; §13.5 第61列; WP T1-realrh; UID 隔離容器 gate 與 host 等價，tempdir 歸執行程序所有而非 checkout owner；原斷言完全保留。",
+  "before": "    fn owner() -> (u32, u32) {\n        let metadata = fs::metadata(\".\").unwrap();\n        (metadata.uid(), metadata.gid())\n    }",
+  "after": "    fn owner() -> (u32, u32) {\n        crate::platform::unix::current_uid_gid()\n    }"
+}

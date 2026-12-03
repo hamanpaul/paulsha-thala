@@ -552,6 +552,8 @@ fn authorization() -> Authorization {
         require_plan_review_on_risk: false,
         blocked_ask_after_secs: None,
         same_uid_opt_in: false,
+        measurement_freeze: None,
+        child_claim_allowance: None,
     }
 }
 
@@ -617,6 +619,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
         authorization,
         authorization_latest_version: 1,
         latest_authorization: None,
+        authorization_latest_seq: None,
         plan: Some(plan),
         workflow,
         gates: gate_facts,
@@ -649,6 +652,11 @@ fn scaffold(claim: &str) -> ClaimFacts {
             running_jobs_per_subscription: BTreeMap::new(),
             workspace_capacity: 2,
             subscription_reservations: Vec::new(),
+            concurrency_limits: None,
+            running_jobs_per_provider: Default::default(),
+            provider_of_model: Default::default(),
+            capability_tiers: None,
+            reviewer_tier_rule: Default::default(),
         },
         blocked_deadline_passed: false,
         current_runtime_instance_id: RUNTIME_INSTANCE.to_owned(),
@@ -662,6 +670,12 @@ fn scaffold(claim: &str) -> ClaimFacts {
         exited_process_trees: BTreeSet::new(),
         launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
+        child_spawns: Vec::new(),
+        spawn_record: None,
+        child_outputs: BTreeMap::new(),
+        parent_declares_child_output: None,
+        unresolved_isolation_incidents: Vec::new(),
+        isolation_retried_attempts: BTreeSet::new(),
     }
 }
 
@@ -952,6 +966,7 @@ impl ClaimFactsBuilder {
                 memory_bundle: None,
 
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from(format!("reservation-build-{}", self.candidate_count)),
             generation: 1,
@@ -1601,6 +1616,7 @@ fn assert_both_paths_inner(
     );
 
     // These caller-supplied inputs have no authoritative store row.
+    stored.resources.provider_of_model = expected.resources.provider_of_model.clone();
     stored.blocked_deadline_passed = expected.blocked_deadline_passed;
     stored.current_runtime_instance_id = expected.current_runtime_instance_id.clone();
     // The persisted target-tip snapshot remains a hint. Derivation reads the live Git tip from
@@ -2333,6 +2349,7 @@ mod tests {
             memory_bundle: None,
 
             expected_build: None,
+            child_inputs: Default::default(),
         };
         let job_ref = JobRef {
             job: JobId::from("unit-gate-failed"),
@@ -3940,6 +3957,7 @@ mod tests {
                 memory_bundle: None,
 
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from("resolution-review-reservation"),
             generation: 1,
@@ -4215,6 +4233,7 @@ mod tests {
                 memory_bundle: None,
 
                 expected_build: None,
+                child_inputs: BTreeMap::new(),
             },
             reservation: ReservationId::from("sim-resolution-review-reservation"),
             generation: 1,

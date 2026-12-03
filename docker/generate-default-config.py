@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """Generate the image-owned default DaemonConfig from shipped command tables."""
 
+import argparse
 import json
 import pathlib
-import sys
+import re
 
 # The single M4 pi API profile (provider Anthropic, model claude-haiku-5-5 for testing).
 PI_PROFILE = "anthropic"
 PI_API_BUDGET_KILO_TOKENS = 72000
 PI_RESERVE_KILO_TOKENS_PER_JOB = 200
+VERTEX_PROFILE = "google-vertex"
+API_PROFILE_NAMES = {PI_PROFILE, VERTEX_PROFILE}
+API_PROFILE_ENV_KEYS = {
+    PI_PROFILE: set(),
+    VERTEX_PROFILE: {"GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"},
+}
+U64_MAX = 0xFFFFFFFFFFFFFFFF
 
 # m4-wp14c-codex-sandbox-rulings: the container (cap-drop=ALL, no-new-privileges) cannot create
 # the user namespace codex's bubblewrap-based workspace-write sandbox needs, so every shell
@@ -18,24 +26,298 @@ PI_RESERVE_KILO_TOKENS_PER_JOB = 200
 CODEX_CONTAINER_SANDBOX = "danger-full-access"
 
 
-def container_harness_table(table):
+# m5-owner-63/-69: Tier3 remains reviewer-only. Codex luna is Tier2 only after
+# WP18 RC acceptance is registered (replaces m5-owner-62 exclusion).
+TIER_TABLE_REVISION = "m5-owner-63"
+CODEX_TIER_TABLE_REVISION = "m5-owner-69"
+
+
+def tier_entry(harness, model, tier, revision=TIER_TABLE_REVISION):
+    return {
+        "agent_model": {"harness": harness, "model": model},
+        "tier": tier,
+        "evidence_source": "owner_assignment",
+        "evidence_revision": revision,
+    }
+
+
+def codex_acceptance_valid(path):
+    """Host registration only; preflight additionally binds rc_build_id to T1 freeze."""
+    if path is None:
+        return False
+    try:
+        record = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    return (
+        all(record.get(key) == "Pass" for key in ("f_cdx4", "uid_recheck", "f_egr9"))
+        and all(isinstance(record.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", record[key])
+                for key in ("rc_build_id", "evidence_digest"))
+        and all(isinstance(record.get(key), str) and record[key].strip()
+                for key in ("registered_by", "registered_at"))
+    )
+
+
+EGRESS_HARNESSES = ("codex", "claude", "agy", "pi", "copilot")
+
+
+def load_egress_allowlist(path):
+    """Load and shape-check a harness -> hostnames JSON file (m5 D-5). No hostnames live here.
+
+    trial_sampler resolves each entry with an exact DNS lookup, so wildcards are rejected.
+    Raises ValueError with a message that never echoes file content beyond key names.
+    """
+    try:
+        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read file: {type(error).__name__}") from None
+    if not isinstance(value, dict):
+        raise ValueError("top level must be a JSON object")
+    result = {}
+    for harness, hosts in value.items():
+        if harness not in EGRESS_HARNESSES:
+            raise ValueError(f"unknown harness key: {harness!r}")
+        if not isinstance(hosts, list) or not hosts:
+            raise ValueError(f"{harness}: must be a non-empty array")
+        for host in hosts:
+            if (
+                not isinstance(host, str)
+                or re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", host) is None
+                or ".." in host
+            ):
+                raise ValueError(f"{harness}: invalid hostname entry")
+        result[harness] = list(hosts)
+    return result
+
+
+CONCURRENCY_KEYS = {"global", "default_per_subscription", "per_subscription", "per_provider"}
+PROVIDER_KEYS = {"anthropic", "google_vertex", "open_ai", "copilot", "github"}
+
+
+def _positive_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 0xFFFFFFFF
+
+
+def _credential_shaped(value):
+    patterns = (
+        r"sk-[A-Za-z0-9_-]{20,}",
+        r"ghp_[A-Za-z0-9]{30,}",
+        r"github_pat_[A-Za-z0-9_]{20,}",
+        r"AIza[A-Za-z0-9_-]{35}",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    )
+    return any(re.search(pattern, value) for pattern in patterns)
+
+
+def _parse_profile_units(raw, flag):
+    profile, separator, units = raw.partition("=")
+    if (
+        not separator
+        or profile not in API_PROFILE_NAMES
+        or len(units) > 20
+        or re.fullmatch(r"[0-9]+", units) is None
+    ):
+        raise ValueError(f"invalid {flag}; expected PROFILE=UNITS for a shipped API profile")
+    parsed = int(units)
+    if parsed > U64_MAX:
+        raise ValueError(f"invalid {flag}; units must fit an unsigned 64-bit integer")
+    return profile, parsed
+
+
+def _parse_provider_env(raw):
+    profile, separator, assignment = raw.partition(":")
+    key, equals, value = assignment.partition("=")
+    if not separator or not equals or profile not in API_PROFILE_NAMES:
+        raise ValueError("invalid --provider-env; expected PROFILE:KEY=VALUE for a shipped API profile")
+    if key not in API_PROFILE_ENV_KEYS[profile]:
+        raise ValueError("invalid --provider-env key for the selected API profile")
+    if not value or any(character in value for character in "\n\r\0"):
+        raise ValueError("invalid --provider-env value")
+    if _credential_shaped(value):
+        raise ValueError("invalid --provider-env value: credential-shaped values are not allowed")
+    return profile, key, value
+
+
+def load_concurrency_limits(path):
+    """Load and shape-check a ConcurrencyLimitRecord JSON file (config.rs: positive u32 limits)."""
+    try:
+        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read file: {type(error).__name__}") from None
+    if not isinstance(value, dict):
+        raise ValueError("top level must be a JSON object")
+    unknown = set(value) - CONCURRENCY_KEYS
+    if unknown:
+        raise ValueError(f"unknown key: {sorted(unknown)[0]!r}")
+    for key in ("global", "default_per_subscription"):
+        if not _positive_int(value.get(key)):
+            raise ValueError(f"{key}: must be a positive integer")
+    for key in ("per_subscription", "per_provider"):
+        table = value.get(key, {})
+        if not isinstance(table, dict):
+            raise ValueError(f"{key}: must be an object")
+        for name, limit in table.items():
+            if key == "per_provider" and name not in PROVIDER_KEYS:
+                raise ValueError(f"per_provider: unknown provider {name!r}")
+            if not _positive_int(limit):
+                raise ValueError(f"{key}.{name}: must be a positive integer")
+    return value
+
+
+# m5 §9.5 第 2 點／I-CP3：copilot 出貨表 identity_pointer=null、dispatch_enabled=false（Local 用，不改）。
+# 容器視圖只有 owner 明示 --copilot-enable 才翻開；dispatch_enabled=true 必須有 identity 指標，
+# 出貨表未定稿時帶入 crates/thala-daemon/src/agents/copilot.rs 的 COPILOT_IDENTITY_POINTER 候選值
+# （docs/m5-spikes.md SP3 第 5 點：真 JSONL 路徑由 F-COP8 實機輸出確認）。
+COPILOT_IDENTITY_POINTER = "assistant.message:/data/model"
+
+COPILOT_ENABLE_HELP = (
+    "容器視圖翻開 copilot 派工（dispatch_enabled=true，identity_pointer 未定稿時帶入候選 "
+    + COPILOT_IDENTITY_POINTER
+    + "）。前置：owner 已依 m5-owner-3a 啟用 copilot 非互動呼叫；用於 RC 上跑 F-COP8，"
+    "F-COP8 通過後 T1 凍結才可用 route_version=full。未給則維持出貨表停派。"
+    "discovery 回 owner_disabled 時 eligibility 與 launch recheck 仍拒派（F-COP2）。"
+    "出貨表本身不變。"
+)
+
+PI_ENABLE_HELP = (
+    "容器視圖翻開 pi 派工（dispatch_enabled=true）。依據：m4 §14.5 的 O-01 到位與 F-B7 實機證據"
+    "（anthropic profile）；google-vertex profile 另須 owner 填 provider_env 與 API budget（Q-A12），"
+    "實機驗收為 F-VTX8。未給則維持出貨表與映像預設停派。出貨表本身不變。"
+)
+
+
+def container_harness_table(table, codex_accepted=False, copilot_enabled=False, pi_enabled=False):
     """Return the container-deployment view of a shipped harness table."""
-    if table.get("harness") != "codex":
+    harness = table.get("harness")
+    if harness == "copilot":
+        if not copilot_enabled:
+            return table
+        pointer = table.get("identity_pointer") or COPILOT_IDENTITY_POINTER
+        return {**table, "dispatch_enabled": True, "identity_pointer": pointer}
+    if harness == "pi":
+        return {**table, "dispatch_enabled": True} if pi_enabled else table
+    if harness != "codex":
         return table
     argv = list(table["launch_argv"])
     index = argv.index("--sandbox")
     if argv[index + 1] != "workspace-write":
         raise SystemExit("codex launch_argv no longer carries --sandbox workspace-write")
     argv[index + 1] = CODEX_CONTAINER_SANDBOX
-    return {**table, "launch_argv": argv}
+    # WP10-0 confirmed Codex 0.162.1 accepts these depth flags after `exec`.
+    exec_index = argv.index("exec")
+    argv[exec_index + 1 : exec_index + 1] = [
+        "--disable",
+        "plugins",
+        "--disable",
+        "remote_plugin",
+        "--disable",
+        "apps",
+    ]
+    # m5-owner-5/-62 established fail-closed container stop; m5-owner-69 allows
+    # enabling only after WP18 evidence is accepted and registered.
+    return {**table, "launch_argv": argv, "dispatch_enabled": bool(codex_accepted)}
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: generate-default-config.py <harness-dir> <output>")
-
-    harness_dir = pathlib.Path(sys.argv[1])
-    output = pathlib.Path(sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("harness_dir", type=pathlib.Path)
+    parser.add_argument("output", type=pathlib.Path)
+    parser.add_argument("--measurement-input", type=pathlib.Path, help="typed frozen measurement input")
+    parser.add_argument("--measurement-policy", type=pathlib.Path, help="complete non-secret API profiles and budgets")
+    parser.add_argument("--codex-acceptance", type=pathlib.Path)
+    parser.add_argument("--copilot-enable", action="store_true", help=COPILOT_ENABLE_HELP)
+    parser.add_argument("--pi-enable", action="store_true", help=PI_ENABLE_HELP)
+    parser.add_argument("--egress-allowlist", type=pathlib.Path, metavar="FILE")
+    parser.add_argument("--concurrency-limits", type=pathlib.Path, metavar="FILE")
+    parser.add_argument("--owner-git-identity", action="append", default=[], metavar="EMAIL")
+    parser.add_argument("--repo-id", default="", metavar="ID")
+    parser.add_argument("--forge-repo", action="append", default=[], metavar="OWNER/REPO")
+    parser.add_argument("--forge-hourly-limit", type=int, default=20)
+    parser.add_argument("--forge-periodic-secs", type=int, default=3600)
+    parser.add_argument("--jev-monthly-cap", metavar="MICROS|unlimited")
+    parser.add_argument("--price-table-path", type=pathlib.Path, metavar="PATH")
+    parser.add_argument("--api-budget", action="append", default=[], metavar="PROFILE=KILOTOKENS")
+    parser.add_argument("--api-reserve", action="append", default=[], metavar="PROFILE=N")
+    parser.add_argument("--provider-env", action="append", default=[], metavar="PROFILE:KEY=VALUE")
+    args = parser.parse_args()
+    harness_dir = args.harness_dir
+    output = args.output
+    codex_accepted = codex_acceptance_valid(args.codex_acceptance)
+    egress_allowlist = None
+    if args.egress_allowlist is not None:
+        try:
+            egress_allowlist = load_egress_allowlist(args.egress_allowlist)
+        except ValueError as error:
+            parser.error(f"invalid egress allowlist: {error}")
+    concurrency_limits = None
+    if args.concurrency_limits is not None:
+        try:
+            concurrency_limits = load_concurrency_limits(args.concurrency_limits)
+        except ValueError as error:
+            parser.error(f"invalid concurrency limits: {error}")
+    for identity in args.owner_git_identity:
+        if re.fullmatch(r"[^@\s]+@[^@\s]+", identity) is None:
+            parser.error("invalid --owner-git-identity (expected an email address)")
+    if args.repo_id != "" and re.fullmatch(r"[A-Za-z0-9_.-]+", args.repo_id) is None:
+        parser.error("invalid --repo-id")
+    judgment_monthly_cap = 0
+    if args.jev_monthly_cap is not None:
+        if args.jev_monthly_cap == "unlimited":
+            judgment_monthly_cap = "unlimited"
+        elif len(args.jev_monthly_cap) <= 20 and re.fullmatch(r"[0-9]+", args.jev_monthly_cap):
+            judgment_monthly_cap = int(args.jev_monthly_cap)
+            if judgment_monthly_cap > U64_MAX:
+                parser.error("invalid --jev-monthly-cap; MICROS must fit an unsigned 64-bit integer")
+        else:
+            parser.error("invalid --jev-monthly-cap; expected MICROS or unlimited")
+    api_budget_limits = {PI_PROFILE: PI_API_BUDGET_KILO_TOKENS}
+    for raw in args.api_budget:
+        try:
+            profile, units = _parse_profile_units(raw, "--api-budget")
+        except ValueError as error:
+            parser.error(str(error))
+        api_budget_limits[profile] = units
+    api_reserves = {
+        PI_PROFILE: PI_RESERVE_KILO_TOKENS_PER_JOB,
+        VERTEX_PROFILE: PI_RESERVE_KILO_TOKENS_PER_JOB,
+    }
+    for raw in args.api_reserve:
+        try:
+            profile, units = _parse_profile_units(raw, "--api-reserve")
+        except ValueError as error:
+            parser.error(str(error))
+        api_reserves[profile] = units
+    provider_env = {profile: {} for profile in API_PROFILE_NAMES}
+    seen_provider_env = set()
+    for raw in args.provider_env:
+        try:
+            profile, key, value = _parse_provider_env(raw)
+        except ValueError as error:
+            parser.error(str(error))
+        if (profile, key) in seen_provider_env:
+            parser.error("duplicate --provider-env profile key")
+        seen_provider_env.add((profile, key))
+        provider_env[profile][key] = value
+    for repo_slug in args.forge_repo:
+        if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_slug) is None:
+            parser.error(f"invalid forge repo slug: {repo_slug!r}")
+    forge_repos = set(args.forge_repo)
+    if len(forge_repos) > 1:
+        parser.error("forge config supports only one distinct repository")
+    forge = None
+    if forge_repos:
+        if not 0 <= args.forge_hourly_limit <= 0xFFFFFFFF:
+            parser.error("--forge-hourly-limit must fit an unsigned 32-bit integer")
+        if not 0 <= args.forge_periodic_secs <= 0xFFFFFFFFFFFFFFFF:
+            parser.error("--forge-periodic-secs must fit an unsigned 64-bit integer")
+        forge = {
+            "repo_slug": next(iter(forge_repos)),
+            "token_file": "forge/token",
+            "hourly_request_limit": args.forge_hourly_limit,
+            "periodic_secs": args.forge_periodic_secs,
+        }
     # The container launch path leases from uid_pools; persona_uids alone is Local-only.
     # Use the same image-owned assignments that create-accounts.py consumes.
     uid_pairs = {}
@@ -48,10 +330,23 @@ def main() -> int:
         name: uid_pairs[f"THALA_{name.upper()}_UIDS"]
         for name in ("planner", "builder", "reviewer", "candidate_test")
     }
-    harness_tables = [
-        container_harness_table(json.loads((harness_dir / f"{name}.json").read_text(encoding="utf-8")))
-        for name in ("codex", "claude", "agy", "pi")
-    ]
+    harness_tables = []
+    for name in ("codex", "claude", "agy", "pi", "copilot"):
+        table_path = harness_dir / f"{name}.json"
+        try:
+            table_json = table_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise SystemExit(
+                f"generate-default-config: missing shipped harness table: {table_path}"
+            ) from None
+        harness_tables.append(
+            container_harness_table(
+                json.loads(table_json),
+                codex_accepted,
+                copilot_enabled=args.copilot_enable,
+                pi_enabled=args.pi_enable,
+            )
+        )
     config = {
         "paths": {
             "state_dir": "/state",
@@ -104,7 +399,59 @@ def main() -> int:
             "node": "/opt/node/bin/node",
         },
         "deployment": "container",
-        "repo_id": "",
+        # m5 §4.12／§9.3：容器預設開啟 /proc/net 取樣器（core_loop 每 tick 呼叫 sampler_tick）。
+        "egress_sampling": True,
+        # m5 §4.12／§4.11a／§10.5（r4、r5；m5-owner-14、-16、-22、-23、-24、-58）。
+        # 容器預設：shadow 錄製開啟；jev 列的 monthly_cost_cap_micros 預設 0＝不註冊，
+        # owner 填 "unlimited" 或正數後才啟用（WP14-0 裁決 3 (a)）。Local 設定不含此區塊。
+        "shadow_recording": True,
+        "judgment_providers": [
+            {
+                "provider_id": "jev",
+                "kind": "jev",
+                "model": "jev-latest",
+                "qualification": {
+                    "model_rev": "jev-latest",
+                    "criteria_rev": "m5-q-1",
+                    "schema_rev": "m5-outbound-1",
+                    "domain": "thala",
+                    "dataset_rev": "m5-dataset-1",
+                },
+                "question_revision": "m5-q-1",
+                "credential_file": "jev/key",
+                "points": [
+                    "sizing_and_usage_forecast",
+                    "agent_model_selection",
+                    "cost_control_option_evaluation",
+                    "model_capability_evidence",
+                ],
+                "timeout_ms": 20000,
+                "connect_timeout_ms": 5000,
+                "max_attempts": 2,
+                "max_calls_per_hour": 120,
+                "monthly_cost_cap_micros": judgment_monthly_cap,
+                "per_call_upper_bound_micros": 300,
+            },
+        ],
+        "shadow_routes": {
+            "sizing_and_usage_forecast": "jev",
+            "agent_model_selection": "jev",
+            "cost_control_option_evaluation": "jev",
+            "model_capability_evidence": "jev",
+        },
+        "judgment_proxy_port": 39443,
+        "shadow_queue_capacity": 1024,
+        "reviewer_tier_rule": "reviewer_above_builder",
+        "capability_tiers": {
+            "revision": CODEX_TIER_TABLE_REVISION if codex_accepted else TIER_TABLE_REVISION,
+            "entries": [
+                tier_entry("claude", "claude-haiku-5-5", "tier1"),
+                tier_entry("copilot", "mai-code-1.1-flash", "tier1"),
+                tier_entry("pi", "gemini-4-argon", "tier2"),
+                tier_entry("claude", "claude-sonnet-5-5", "tier3"),
+            ] + ([tier_entry("codex", "gpt-6-luna", "tier1", CODEX_TIER_TABLE_REVISION)] if codex_accepted else []),
+        },
+        "repo_id": args.repo_id,
         "discovery_interval_secs": 600,
         "skill_scan_interval_secs": 60,
         "credential_poll_secs": 30,
@@ -115,7 +462,7 @@ def main() -> int:
         # 100K prompt, USD 2.50 per million tokens) times the 1.1 inference_geo multiplier:
         # 200 / 2.75 = 72.7M tokens, rounded down to 72,000 kilo_tokens so it cannot overspend.
         # The owner may raise it later (docs/runbook/j2.md).
-        "api_budget_limits": {PI_PROFILE: PI_API_BUDGET_KILO_TOKENS},
+        "api_budget_limits": api_budget_limits,
         "api_profiles": [
             {
                 "profile": PI_PROFILE,
@@ -126,9 +473,22 @@ def main() -> int:
                 "models": ["claude-haiku-5-5"],
                 "key_file": "pi/key",
                 "unit_kind": "kilo_tokens",
-                "reserve_units_per_job": PI_RESERVE_KILO_TOKENS_PER_JOB,
+                "reserve_units_per_job": api_reserves[PI_PROFILE],
                 "budget_version": 1,
-            }
+            },
+            {
+                "profile": VERTEX_PROFILE,
+                "endpoint": "google_vertex",
+                # Recorded only: pi actual endpoint is determined by SDK (SP2 conclusion).
+                "base_url": "https://aiplatform.googleapis.com",
+                "models": ["gemini-4-argon"],
+                "key_file": "pi/vertex-key",
+                "unit_kind": "kilo_tokens",
+                # 待 owner 依 Q-A12 定案
+                "reserve_units_per_job": api_reserves[VERTEX_PROFILE],
+                "budget_version": 1,
+                "provider_env": provider_env[VERTEX_PROFILE],
+            },
         ],
         "docker_api_reachable_ack": False,
         "docker_probe_secs": 300,
@@ -137,7 +497,7 @@ def main() -> int:
         "storage_probe_secs": 30,
         "quota_reservation_pct": {"planner": 2, "builder": 5, "reviewer": 3},
         "weekly_quota_ttl_secs": 21600,
-        "forge": None,
+        "forge": forge,
         "disk": {
             "warn_bytes": 107374182400,
             "critical_bytes": 10737418240,
@@ -148,6 +508,32 @@ def main() -> int:
         "log_file_max_bytes": 52428800,
         "object_import_timeout_secs": 120,
     }
+    if args.measurement_input is not None:
+        if args.measurement_policy is None:
+            parser.error("--measurement-input requires --measurement-policy")
+        data = json.loads(args.measurement_input.read_text(encoding="utf-8"))
+        policy = json.loads(args.measurement_policy.read_text(encoding="utf-8"))
+        if data.get("schema_version") != 1:
+            parser.error("invalid measurement input schema")
+        config["capability_tiers"] = data["tier_set"]
+        config["api_profiles"] = policy["api_profiles"]
+        config["api_budget_limits"] = policy["api_budget_limits"]
+        for table in config["harness_tables"]:
+            models = [m["model"] for m in data["required_routes"] if m["harness"] == table["harness"]]
+            table["models"] = models
+            table["dispatch_enabled"] = bool(models)
+        if any(m["harness"] == "codex" for m in data["required_routes"]) and not codex_accepted:
+            parser.error("measurement Codex route requires acceptance")
+    elif args.measurement_policy is not None:
+        parser.error("--measurement-policy requires --measurement-input")
+    if egress_allowlist is not None:
+        config["egress_allowlist"] = egress_allowlist
+    if concurrency_limits is not None:
+        config["concurrency_limits"] = concurrency_limits
+    if args.price_table_path is not None:
+        config["price_table_path"] = str(args.price_table_path)
+    if args.owner_git_identity:
+        config["owner_git_identities"] = list(args.owner_git_identity)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return 0

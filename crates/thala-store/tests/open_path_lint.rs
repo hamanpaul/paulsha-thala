@@ -179,6 +179,24 @@ fn has_forbidden_open(source: &str) -> bool {
     source.contains("open_path(")
         || source.contains("Connection::open(")
         || source.contains("Connection::open_with_flags(")
+        // M5 §4.13 同步清單 2c（F-MUT8）：可寫開檔一律經 connection.rs（install_mutation_attest）。
+        || source.contains("Connection::open_in_memory(")
+        || source.contains("Connection::open_in_memory_with_flags(")
+        || source.contains("Connection::open_with_flags_and_vfs(")
+}
+
+#[test]
+fn m5_mut8_lint_rejects_in_memory_and_vfs_open_patterns() {
+    for source in [
+        "fn production() { let connection = rusqlite::Connection::open_in_memory(); }",
+        "fn production() { rusqlite::Connection::open_in_memory_with_flags(flags); }",
+        "fn production() { rusqlite::Connection::open_with_flags_and_vfs(path, flags, \"unix\"); }",
+    ] {
+        assert!(has_forbidden_open(source), "{source}");
+    }
+    let test_only =
+        "#[cfg(test)] mod tests { fn helper() { rusqlite::Connection::open_in_memory(); } }";
+    assert!(!has_forbidden_open(test_only));
 }
 
 #[test]

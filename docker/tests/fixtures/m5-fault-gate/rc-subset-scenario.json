@@ -1,0 +1,8 @@
+{
+  "freeze_status": "freeze=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee rc_build_id=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff trial_branch=m5-trial inject_branch=m5-inject evidence_branch=m5-evidence installed_unix=1700000000 rc_subset_fixtures=F-SEC2,F-EGR8,m5_wp18_probe_sampler_smoke",
+  "entry_rc": {
+    "F-SEC2": 0,
+    "F-EGR8": 0,
+    "m5_wp18_probe_sampler_smoke": 0
+  }
+}

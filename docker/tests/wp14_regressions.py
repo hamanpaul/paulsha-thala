@@ -6,11 +6,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -32,7 +35,324 @@ def load_harness():
     return module
 
 
+class FlushLog(StringIO):
+    """Record flush snapshots so a timeout diagnostic cannot stay buffered."""
+
+    def __init__(self):
+        super().__init__()
+        self.snapshots = []
+
+    def flush(self):
+        self.snapshots.append(self.getvalue())
+        super().flush()
+
+
+def _kill_pidfile(path):
+    try:
+        pid = int(Path(path).read_text().strip())
+    except (OSError, ValueError):
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _libtest_script(mode):
+    return f'''#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+pid_file = os.environ.get("WP14_PID_FILE")
+if pid_file:
+    Path(pid_file).write_text(str(os.getpid()))
+sys.stderr.write("last stderr line\\n")
+sys.stderr.flush()
+sys.stdout.write("running 1 test\\n")
+sys.stdout.write("test m3_uid_root_recovery ... ")
+sys.stdout.flush()
+mode = {mode!r}
+if mode == "hang":
+    time.sleep(8)
+    sys.exit(9)
+release = Path(os.environ["WP14_STREAM_RELEASE"])
+deadline = time.time() + 8
+while not release.exists():
+    if time.time() > deadline:
+        sys.exit(9)
+    time.sleep(0.05)
+sys.stdout.write("ok\\n")
+log = Path(sys.argv[sys.argv.index("--logfile") + 1])
+log.write_text("ok m3_uid_root_recovery\\n")
+sys.stdout.write(
+    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\\n")
+sys.stdout.flush()
+'''
+
+
+def _suite_fixture(root, mode):
+    executable = root / 'libtest'
+    executable.write_text(_libtest_script(mode))
+    executable.chmod(0o755)
+    manifest = root / 'artifacts.json'
+    manifest.write_text(json.dumps({'uid': str(executable)}))
+    passwd = root / 'passwd'
+    passwd.write_text('root:x:0:0::/:/bin/sh\nthala-core:x:23003:23003::/state:/bin/sh\n')
+    pid_file = root / 'pid'
+    release = root / 'release'
+
+    def suite_path(path):
+        if str(path) == '/wp14/artifacts.json':
+            return manifest
+        if str(path) == '/etc/passwd':
+            return passwd
+        return Path(path)
+
+    def names(_exe, *filters, required=True):
+        return [] if '--ignored' in filters else ['m3_uid_root_recovery']
+
+    return executable, pid_file, release, suite_path, names
+
+
 class EvidenceTests(unittest.TestCase):
+    def test_run_timeout_keeps_partial_stdout_and_stderr(self):
+        driver = load_driver()
+        timeout = subprocess.TimeoutExpired(
+            ['slow-command'], 3, output=b'partial stdout\n', stderr=b'partial stderr\n')
+        with patch.object(driver.subprocess, 'run', side_effect=timeout):
+            with self.assertRaises(AssertionError) as raised:
+                driver.run(['slow-command'], timeout=3)
+        self.assertIn('partial stdout', str(raised.exception))
+        self.assertIn('partial stderr', str(raised.exception))
+
+    def test_suite_outer_deadline_includes_libtest_and_diagnostic_margin(self):
+        driver = load_driver()
+        self.assertEqual(driver.LIBTEST_TIMEOUT_SECS, 1800)
+        self.assertGreaterEqual(driver.SUITE_OUTER_MARGIN_SECS, 300)
+        self.assertEqual(driver.SUITE_OUTER_TIMEOUT_SECS,
+                         driver.LIBTEST_TIMEOUT_SECS + driver.SUITE_OUTER_MARGIN_SECS)
+        self.assertGreater(driver.SUITE_OUTER_TIMEOUT_SECS, driver.LIBTEST_TIMEOUT_SECS)
+        runner = object.__new__(driver.Driver)
+        runner.suite = 'release-suite'
+        calls = []
+        runner.once = lambda *args, **kwargs: (
+            calls.append(kwargs) or subprocess.CompletedProcess(args, 0, '', ''))
+        with redirect_stdout(StringIO()):
+            runner.suite_case('c5')
+            runner.suite_case('uid', 'root')
+        self.assertEqual([call['timeout'] for call in calls],
+                         [driver.SUITE_OUTER_TIMEOUT_SECS, driver.SUITE_OUTER_TIMEOUT_SECS])
+        self.assertTrue(all(call['stream'] for call in calls))
+
+    def test_inside_suite_timeout_prints_running_test_and_process_snapshot(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _executable, pid_file, _release, suite_path, names = _suite_fixture(root, 'hang')
+            output, errors = FlushLog(), StringIO()
+            observed = {}
+            original_run = driver.run
+
+            def spy(args, **kwargs):
+                observed['timeout'] = kwargs.get('timeout')
+                observed['stream'] = kwargs.get('stream')
+                return original_run(args, **kwargs)
+
+            holder = {}
+
+            def invoke():
+                try:
+                    driver.inside_suite('uid', 'ordinary')
+                except AssertionError as raised:
+                    holder['failure'] = str(raised)
+                except BaseException as raised:
+                    holder['failure'] = f'unexpected {type(raised).__name__}: {raised}'
+
+            thread = threading.Thread(target=invoke)
+            try:
+                with patch.object(driver, 'Path', suite_path), \
+                        patch.object(driver.os, 'getuid', return_value=40000), \
+                        patch.object(driver, 'test_names', side_effect=names), \
+                        patch.object(driver, 'proc_snapshot',
+                                     return_value='pid=71 ppid=1 state=S comm=uid-test'), \
+                        patch.object(driver, 'LIBTEST_TIMEOUT_SECS', 1), \
+                        patch.dict(os.environ, {'WP14_PID_FILE': str(pid_file)}), \
+                        patch.object(driver, 'run', spy), \
+                        redirect_stdout(output), redirect_stderr(errors):
+                    thread.start()
+                    thread.join(12)
+            finally:
+                _kill_pidfile(pid_file)
+                if thread.is_alive():
+                    thread.join(2)
+            self.assertFalse(thread.is_alive(), 'libtest deadline did not stop the suite')
+            failure = holder.get('failure', '')
+            self.assertNotIn('unexpected', failure)
+            self.assertTrue(failure, 'timed out libtest unexpectedly passed')
+            self.assertEqual(observed.get('timeout'), 1)
+            self.assertTrue(observed.get('stream'))
+            self.assertNotEqual(observed.get('timeout'), driver.SUITE_OUTER_TIMEOUT_SECS)
+            progress = next((index for index, snap in enumerate(output.snapshots)
+                             if 'WP14 libtest m3_uid_root_recovery' in snap
+                             and 'WP14 timeout' not in snap), None)
+            diagnosed = next((index for index, snap in enumerate(output.snapshots)
+                              if 'WP14 timeout' in snap and 'pid=71' in snap), None)
+            self.assertIsNotNone(progress, output.getvalue())
+            self.assertIsNotNone(diagnosed, output.snapshots)
+            self.assertLess(progress, diagnosed)
+            self.assertIn('m3_uid_root_recovery', output.getvalue())
+            self.assertIn('pid=71', output.getvalue())
+            self.assertIn('partial stdout', failure)
+            self.assertIn('last stderr line', failure)
+            self.assertIn('running 1 test', failure)
+
+    def test_inside_suite_forwards_libtest_names_before_process_exits(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _executable, pid_file, release, suite_path, names = _suite_fixture(root, 'release')
+            output = FlushLog()
+            holder = {}
+
+            def invoke():
+                try:
+                    driver.inside_suite('uid', 'ordinary')
+                except BaseException as raised:
+                    holder['error'] = raised
+
+            thread = threading.Thread(target=invoke)
+            saw_progress = False
+            try:
+                with patch.object(driver, 'Path', suite_path), \
+                        patch.object(driver.os, 'getuid', return_value=40000), \
+                        patch.object(driver, 'test_names', side_effect=names), \
+                        patch.dict(os.environ, {
+                            'WP14_PID_FILE': str(pid_file),
+                            'WP14_STREAM_RELEASE': str(release),
+                        }), \
+                        redirect_stdout(output), redirect_stderr(StringIO()):
+                    thread.start()
+                    deadline = time.monotonic() + 3
+                    while (time.monotonic() < deadline
+                           and 'WP14 libtest m3_uid_root_recovery' not in output.getvalue()):
+                        time.sleep(0.05)
+                    saw_progress = ('WP14 libtest m3_uid_root_recovery' in output.getvalue()
+                                    and not release.exists())
+                    release.write_text('go')
+                    thread.join(8)
+            finally:
+                release.write_text('go')
+                _kill_pidfile(pid_file)
+                if thread.is_alive():
+                    thread.join(3)
+            self.assertTrue(saw_progress, output.getvalue())
+            self.assertFalse(thread.is_alive(), 'suite did not finish after the libtest released')
+            self.assertNotIn('error', holder, holder.get('error'))
+            self.assertIn('WP14 verified test bodies uid: 1/1', output.getvalue())
+
+    def test_stream_echoes_suite_diagnostics_before_child_exits(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / 'child.py'
+            release = root / 'release'
+            script.write_text(
+                'import os, sys, time\n'
+                'from pathlib import Path\n'
+                'print("WP14 timeout suite=uid selection=root '
+                'last_running_test=m3_uid_root_recovery", flush=True)\n'
+                'print("WP14 /proc process snapshot:\\npid=71 ppid=1 state=S comm=uid-test", flush=True)\n'
+                'release = Path(os.environ["WP14_STREAM_RELEASE"])\n'
+                'deadline = time.time() + 8\n'
+                'while not release.exists():\n'
+                '    if time.time() > deadline:\n'
+                '        sys.exit(9)\n'
+                '    time.sleep(0.05)\n'
+                'print("done", flush=True)\n')
+            output = FlushLog()
+            holder = {}
+
+            def invoke():
+                try:
+                    holder['result'] = driver.run(
+                        ['python3', str(script)], stream=True, timeout=8,
+                        env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                             'HOME': str(root),
+                             'WP14_STREAM_RELEASE': str(release)})
+                except BaseException as raised:
+                    holder['error'] = raised
+
+            thread = threading.Thread(target=invoke)
+            saw_diagnostics = False
+            try:
+                with redirect_stdout(output):
+                    thread.start()
+                    deadline = time.monotonic() + 3
+                    while time.monotonic() < deadline and 'pid=71' not in output.getvalue():
+                        time.sleep(0.05)
+                    text = output.getvalue()
+                    saw_diagnostics = (
+                        'WP14 timeout suite=uid selection=root '
+                        'last_running_test=m3_uid_root_recovery' in text
+                        and 'pid=71' in text and not release.exists())
+                    release.write_text('go')
+                    thread.join(8)
+            finally:
+                release.write_text('go')
+                if thread.is_alive():
+                    thread.join(3)
+            self.assertTrue(saw_diagnostics, output.getvalue())
+            self.assertFalse(thread.is_alive())
+            self.assertNotIn('error', holder, holder.get('error'))
+            self.assertEqual(holder['result'].returncode, 0)
+
+    def test_f_c8c1_waits_for_next_attempt_on_new_runtime(self):
+        driver = load_driver()
+        before = dict(job_id='job-1', attempt=1, runtime_instance_id='old-runtime')
+        attempts = [
+            {**before, 'claim_id': 'wp14-main', 'stage_id': 'build', 'state': 'launched'},
+            dict(job_id='job-1', attempt=2, runtime_instance_id='old-runtime',
+                 claim_id='wp14-main', stage_id='build', state='launched', created_seq=3),
+            dict(job_id='job-1', attempt=2, runtime_instance_id='new-runtime',
+                 claim_id='wp14-main', stage_id='build', state='launched', created_seq=3),
+        ]
+
+        class FakeRuntime:
+            def __init__(self, _driver, _case):
+                self.name = 'fake-wp14'
+                self.launch_reads = 0
+
+            def submit(self):
+                return before
+
+            def observe(self):
+                if self.launch_reads < 3:
+                    return {'instance': 'old-runtime', 'counts': {'jobs': 1}}
+                return {
+                    'instance': 'new-runtime',
+                    'counts': {'jobs': 1},
+                    'process_tree_exits': [dict(job_id='job-1', attempt=1,
+                                                reason='runtime_instance_changed', observed_seq=1)],
+                    'uid_leases': [dict(job_id='job-1', attempt=1,
+                                        processes_cleared_seq=2)],
+                }
+
+            def start(self):
+                pass
+
+            def launched(self):
+                self.launch_reads += 1
+                return attempts[min(self.launch_reads - 1, len(attempts) - 1)]
+
+            def finish(self, _job):
+                pass
+
+            def diagnostics(self):
+                pass
+
+        fake_driver = SimpleNamespace(dock=lambda *_args, **_kwargs: None)
+        with patch.object(driver, 'Runtime', FakeRuntime):
+            driver.lifecycle(fake_driver, 'F-C8C1')
+
     def test_ct6_requires_shipped_wrapper_applied_core_result_and_measured_artifact(self):
         driver = load_driver()
         tree = 'a' * 40
@@ -257,6 +577,189 @@ class EvidenceTests(unittest.TestCase):
             runner.suite_case('uid', 'root')
         self.assertEqual(calls[0][1]['user'], '40000:40000')
         self.assertEqual(calls[1][1]['user'], '0:0')
+
+    def test_uid_daemon_root_mounts_independent_blank_volumes(self):
+        driver = load_driver()
+        runner = object.__new__(driver.Driver)
+        runner.prefix = 'thala-wp14-fixture'
+        runner.suite = 'm3-suite'
+        runner.volumes = []
+        created = []
+        calls = []
+
+        def dock(*args, **_kwargs):
+            created.append(args)
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        def once(*args, **kwargs):
+            calls.append((args, kwargs))
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        runner.dock = dock
+        runner.once = once
+        with redirect_stdout(StringIO()):
+            runner.suite_case('uid_daemon', 'root', image='m3-suite')
+            runner.suite_case('uid', 'root')
+            runner.suite_case('c5')
+
+        label = 'thala-wp14-fixture-uid-daemon-root'
+        kinds = ('state', 'git', 'claim', 'releases')
+        self.assertEqual(created, [
+            ('volume', 'create', '--label', 'thala.installer-run=' + label, label + '-' + kind)
+            for kind in kinds])
+        mounts = list(calls[0][1].get('mounts') or ())
+        self.assertEqual(mounts, [
+            item for kind in kinds
+            for item in ('--mount', f'type=volume,src={label}-{kind},dst=/{kind}')])
+        self.assertNotIn('volume-set.json', repr(created) + repr(mounts))
+        self.assertEqual(runner.volumes, [label + '-' + kind for kind in kinds])
+        self.assertEqual(calls[0][1]['user'], '0:0')
+        self.assertEqual(calls[0][0][0], 'm3-suite')
+        self.assertEqual(calls[0][0][-2:], ('uid_daemon', 'root'))
+        self.assertEqual(list(calls[1][1].get('mounts') or ()), [])
+        self.assertEqual(list(calls[2][1].get('mounts') or ()), [])
+        self.assertEqual(calls[1][1]['user'], '0:0')
+        self.assertEqual(calls[2][1]['user'], '40000:40000')
+        self.assertEqual(len(created), 4)
+
+    def _run_uid_daemon_root_suite(self, driver, volumes, events, readonly=False):
+        manifest = volumes['/state'].parent / 'artifacts.json'
+        manifest.write_text(json.dumps({'uid_daemon': '/image/uid-daemon-test'}))
+
+        real_scratch = []
+        original_directory = tempfile.TemporaryDirectory
+
+        def suite_directory(*args, **kwargs):
+            directory = original_directory(*args, **kwargs)
+            real_scratch.append(Path(directory.name))
+            return directory
+
+        def mapped(path):
+            text = os.fspath(path)
+            # A real suite scratch directory may be beneath the gate's /claim
+            # TMPDIR. Keep only those exact allocated trees outside the mock.
+            actual = Path(text)
+            if any(actual == root or root in actual.parents for root in real_scratch):
+                return actual
+            if text == '/wp14/artifacts.json':
+                return manifest
+            if text in volumes:
+                return volumes[text]
+            for root, dest in volumes.items():
+                prefix = root + '/'
+                if text.startswith(prefix):
+                    return dest / text[len(prefix):]
+            return Path(text)
+
+        def fake_chown(path, uid, gid):
+            events.append(('chown', os.fspath(path), uid, gid))
+
+        def fake_run(args, **_kwargs):
+            argv = [str(arg) for arg in args]
+            if '--list' in argv:
+                events.append(('run', 'list'))
+                names = ('m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds: test\n'
+                         if '--ignored' in argv else
+                         'ordinary_case: test\n'
+                         'm5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds: test\n')
+                return subprocess.CompletedProcess(argv, 0, names, '')
+            events.append(('run', 'libtest'))
+            self.assertIn('--ignored', argv)
+            logfile = Path(argv[argv.index('--logfile') + 1])
+            logfile.write_text(
+                'ok m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds\n')
+            stdout = (
+                'running 1 test\n'
+                'test m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds ... ok\n'
+                '\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                '1 filtered out; finished in 0.01s\n')
+            return subprocess.CompletedProcess(argv, 0, stdout, '')
+
+        if readonly:
+            for path in volumes.values():
+                path.chmod(0o555)
+        try:
+            with patch.object(driver, 'Path', mapped), \
+                    patch.object(driver.os, 'getuid', return_value=0), \
+                    patch.object(driver.os, 'chown', fake_chown), \
+                    patch.object(driver, 'run', fake_run), \
+                    patch.object(driver.tempfile, 'TemporaryDirectory', suite_directory), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                driver.inside_suite('uid_daemon', 'root')
+        finally:
+            if readonly:
+                for path in volumes.values():
+                    path.chmod(0o755)
+
+    def test_m5_uid_root_suite_keeps_real_scratch_when_tmpdir_overlaps_mapped_root(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            volumes = {}
+            for name in ('state', 'git', 'claim', 'releases'):
+                path = base / name
+                path.mkdir()
+                volumes['/' + name] = path
+            job_tmp = base / 'job-tmp'
+            job_tmp.mkdir()
+            fake_tmp = base / 'mapped-job-tmp'
+            fake_tmp.mkdir()
+            # Model the real gate's /claim TMPDIR overlap without touching /claim.
+            volumes[str(job_tmp)] = fake_tmp
+            events = []
+            with patch.object(tempfile, 'tempdir', str(job_tmp)):
+                self._run_uid_daemon_root_suite(driver, volumes, events)
+            self.assertIn(('run', 'libtest'), events)
+            self.assertEqual(list(job_tmp.iterdir()), [])
+
+    def test_uid_daemon_root_suite_prepares_blank_volumes_without_marker(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            volumes = {}
+            for name in ('state', 'git', 'claim', 'releases'):
+                path = base / name
+                path.mkdir()
+                volumes['/' + name] = path
+            (volumes['/state'] / 'lost+found').mkdir()
+            events = []
+            self._run_uid_daemon_root_suite(driver, volumes, events)
+            self.assertEqual(events[0], ('chown', str(volumes['/state']), 23003, 23003))
+            self.assertIn(('run', 'libtest'), events)
+            self.assertLess(events.index(events[0]), events.index(('run', 'libtest')))
+            self.assertEqual(volumes['/state'].stat().st_mode & 0o777, 0o700)
+            for path in volumes.values():
+                self.assertFalse((path / 'volume-set.json').exists(), path)
+                self.assertFalse((path / '.wp14-writability-probe').exists(), path)
+            self.assertEqual({child.name for child in volumes['/state'].iterdir()}, {'lost+found'})
+
+    def test_uid_daemon_root_suite_rejects_nonblank_or_read_only_volumes(self):
+        driver = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            volumes = {}
+            for name in ('state', 'git', 'claim', 'releases'):
+                path = base / name
+                path.mkdir()
+                volumes['/' + name] = path
+            (volumes['/releases'] / 'current').mkdir()
+            events = []
+            with self.assertRaisesRegex(AssertionError, 'container volume is not blank'):
+                self._run_uid_daemon_root_suite(driver, volumes, events)
+            self.assertNotIn(('run', 'libtest'), events)
+            self.assertFalse((volumes['/state'] / 'volume-set.json').exists())
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            volumes = {('/' + name): (base / name) for name in ('state', 'git', 'claim', 'releases')}
+            for path in volumes.values():
+                path.mkdir()
+            events = []
+            with self.assertRaises(PermissionError):
+                self._run_uid_daemon_root_suite(driver, volumes, events, readonly=True)
+            self.assertNotIn(('run', 'libtest'), events)
+            for path in volumes.values():
+                self.assertFalse((path / 'volume-set.json').exists(), path)
 
     def test_lifecycle_boot_passes_harness_paths_to_daemon_process_environment(self):
         driver = load_driver()
@@ -683,7 +1186,7 @@ class C6Tests(unittest.TestCase):
 class UpgradeTests(unittest.TestCase):
     # Removing --resume-fresh (or the original installer label) breaks a real
     # thala-ctl up parser after the old container has already been removed.
-    def run_upgrade(self, fail_doctor=False, bad_labels=False):
+    def run_upgrade(self, fail_doctor=False, bad_labels=False, freeze='unknown', normalize_fail=False):
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory(prefix='thala-wp14-upgrade-') as directory:
             work = Path(directory)
@@ -717,6 +1220,21 @@ exec)
   if [[ "$*" == *'doctor --json'* ]]; then
     echo '{"entries":[{"kind":"release_rolled_back","detail":"Core health timeout or build mismatch"}]}'; exit 0
   fi
+  if [[ "$*" == *'trial freeze status'* ]]; then
+    count=$(cat "$TRACE.freeze-queries" 2>/dev/null || echo 0); echo $((count + 1)) > "$TRACE.freeze-queries"
+    mode="$FREEZE_STATUS"
+    case "$mode" in
+      none-then-active) if [[ "$count" -eq 0 ]]; then mode=none; else mode=active; fi;;
+      none-then-fail) if [[ "$count" -eq 0 ]]; then mode=none; else mode=fail; fi;;
+    esac
+    case "$mode" in
+      none) echo 'OK thala 命令完成'; echo '  none'; exit 0;;
+      fail) echo 'FAILED thala 命令失敗'; exit 3;;
+      unknown) echo OK; exit 0;;
+      *) echo 'OK thala 命令完成'; echo '  freeze=abc rc_build_id=def rc_subset_fixtures=F-SEC2'; exit 0;;
+    esac
+  fi
+  if [[ "$*" == *'drain --reason upgrade'* ]]; then echo 'opened=true'; fi
   echo OK;;
 *) echo OK;;
 esac
@@ -728,10 +1246,13 @@ set -eu
 printf 'docker %s\\n' "$*" >> "$TRACE"
 case "$1" in
 image)
+  if [[ "$*" == *thala.control-evidence* && "$BAD_LABELS" != 1 ]]; then echo m5-control-2; exit 0; fi
   if [[ "$BAD_LABELS" == 1 ]]; then echo '{}'; else
     echo '{"org.opencontainers.image.revision":"0123456789012345678901234567890123456789","thala.daemon-protocol":"1","thala.schema-range":"5..=5","thala.monitor-wire":"2","thala.flavor":"ci-release"}'
   fi;;
 run) echo '{"codex":"fixture-1","claude":"fixture-1"}';;
+exec)
+  if [[ "$*" == *' thala-normalize '* && "$NORMALIZE_FAIL" == 1 ]]; then echo 'cannot read or correct 1 shared object(s)'; exit 1; fi;;
 inspect)
   [[ "$*" == *--format* ]] || exit 1
   if [[ "$*" == *installer-run* ]]; then echo wp14-owner; else echo thala-ci-old; fi;;
@@ -746,7 +1267,8 @@ esac
                      'THALA_CTL': str(ctl), 'THALA_HOST_ROOT': str(work / 'host'),
                      'THALA_CONTAINER': 'thala-wp14-upgrade', 'REPO': str(root),
                      'TRACE': str(trace), 'FAIL_DOCTOR': str(int(fail_doctor)),
-                     'BAD_LABELS': str(int(bad_labels))})
+                     'BAD_LABELS': str(int(bad_labels)), 'FREEZE_STATUS': freeze,
+                     'NORMALIZE_FAIL': str(int(normalize_fail))})
             return result, trace.read_text().splitlines()
 
     def test_s17c_10_image_upgrade_full_flow_reuses_label_and_checks_doctor(self):
@@ -767,6 +1289,59 @@ esac
         self.assertNotIn('exec drain --reopen', trace)
         self.assertIn('release_rolled_back', result.stderr)
         self.assertIn('Core health timeout or build mismatch', result.stderr)
+
+    def test_m5_v8_image_upgrade_skips_rc_subset_only_without_active_freeze(self):
+        # 明確沒有 active 凍結（M4 的一般升級，F-DR4）：略過 rc-subset，升級照常完成並解除 Drain。
+        result, trace = self.run_upgrade(freeze='none')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('m5 rc-subset', trace)
+        self.assertIn('exec drain --reopen', trace)
+        self.assertIn('略過 rc-subset', result.stderr)
+        # 輸出無法判讀（不是 none）：照舊必跑 rc-subset，不得當成沒有凍結。
+        result, trace = self.run_upgrade(freeze='unknown')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('m5 rc-subset', trace)
+        self.assertLess(trace.index('exec doctor --strict'), trace.index('m5 rc-subset'))
+
+    def test_m5_v8_image_upgrade_requeries_freeze_after_doctor(self):
+        # 替換前查到 none、排空期間凍結被安裝：doctor 後重新查到 active，必須跑 rc-subset。
+        result, trace = self.run_upgrade(freeze='none-then-active')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('m5 rc-subset', trace)
+        self.assertLess(trace.index('exec doctor --strict'), trace.index('m5 rc-subset'))
+        self.assertNotIn('略過 rc-subset', result.stderr)
+        # 重新查詢失敗：不得當成沒有凍結，保留 Drain。
+        result, trace = self.run_upgrade(freeze='none-then-fail')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('無法確認試跑凍結狀態', result.stdout)
+        self.assertNotIn('m5 rc-subset', trace)
+        self.assertNotIn('exec drain --reopen', trace)
+
+    def test_m5_v8_image_upgrade_normalizes_shared_object_modes_before_stop(self):
+        # gc-readback 留下的 pack／info 檔權限會讓新容器的 daemon 拒絕啟動；停止舊容器前必須先正規化。
+        # repo 路徑由容器內的 daemon 設定決定（THALA_CONFIG）；腳本經 stdin 寫入容器暫存檔，核對 SHA-256 後才執行。
+        result, trace = self.run_upgrade()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        normalize = next(i for i, value in enumerate(trace)
+                         if value.startswith('docker exec -i --user thala-core ') and ' thala-normalize ' in value)
+        stop = next(i for i, value in enumerate(trace) if value.startswith('docker stop '))
+        self.assertLess(normalize, stop)
+        self.assertIn(' -e THALA_CONFIG=/etc/thala/daemon.json ', trace[normalize])
+        self.assertIn('sha256sum -c --status', trace[normalize])
+        self.assertRegex(trace[normalize], r' thala-normalize [0-9a-f]{64}$')
+        # 正規化失敗：不得停止容器。
+        result, trace = self.run_upgrade(normalize_fail=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('無法正規化受管 repo 的共用物件權限', result.stdout)
+        self.assertIn('cannot read or correct 1 shared object(s)', result.stdout)
+        self.assertFalse(any(value.startswith('docker stop ') for value in trace), trace)
+
+    def test_m5_v8_image_upgrade_refuses_before_stop_when_freeze_status_fails(self):
+        result, trace = self.run_upgrade(freeze='fail')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('無法核對凍結狀態', result.stdout)
+        self.assertFalse(any(value.startswith('docker stop ') for value in trace), trace)
+        self.assertNotIn('m5 rc-subset', trace)
 
     def test_s17c_10_image_upgrade_rejects_missing_contract_labels_before_stop(self):
         result, trace = self.run_upgrade(bad_labels=True)

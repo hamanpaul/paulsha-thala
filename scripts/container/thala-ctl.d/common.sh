@@ -17,6 +17,30 @@ thala_ctl_image_result() {
   done
 }
 
+# M5 §5.7 (f)：rc-subset 是「試跑凍結下的子集重跑」，清單來自 active 凍結。沒有 active 凍結時沒有清單可跑，
+# 一般（非試跑）的 image 升級／回滾不得因此失敗（M4 F-DR4）。
+# 參數是 `thala-ctl exec trial freeze status` 的輸出。只有明確回報 none 才回傳 0（略過）；
+# 有凍結或輸出無法判讀一律回傳 1（必須跑 rc-subset）。查詢本身失敗由呼叫端在動手前拒絕。
+thala_ctl_trial_freeze_absent() {
+  printf '%s\n' "$1" | grep -Eqx '[[:space:]]*none[[:space:]]*'
+}
+
+# v8：受管 repo 的共用物件（<repo_dir>/.git/objects）必須是一般檔 0444、目錄 0755，否則 daemon 的啟動檢查
+# 拒絕啟動。舊版 `m5 gc-readback` 以 root 執行 git gc 後只還原擁有者，會留下 0440／0640。替換容器
+# （upgrade-image／rollback-image）之前，在仍在執行的容器內以 Core 身分正規化；repo 路徑取自 daemon 設定。
+# 腳本經 stdin 寫入容器內的暫存檔，核對 SHA-256 後才執行：輸入被截斷或為空時雜湊不符，不會被當成成功。
+# 任何失敗都回非 0，呼叫端不得停止容器。
+thala_ctl_normalize_shared_objects() {
+  local script sum
+  script="$(dirname "${BASH_SOURCE[0]}")/normalize-shared-objects.py"
+  sum="$(sha256sum < "$script" | cut -d' ' -f1)" && [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || return 4
+  # shellcheck disable=SC2016
+  docker exec -i --user thala-core -e THALA_CONFIG=/etc/thala/daemon.json \
+    "${THALA_CONTAINER:-thala-runtime}" sh -c \
+    'set -eu; f=$(mktemp /tmp/thala-normalize.XXXXXXXX); trap '"'"'rm -f "$f"'"'"' EXIT; cat > "$f"; printf "%s  %s\n" "$1" "$f" | sha256sum -c --status; python3 -I "$f"' \
+    thala-normalize "$sum" < "$script"
+}
+
 thala_ctl_load_env() {
   if [[ -n "${THALA_HOST_ENV:-}" ]]; then
     set -a
@@ -107,11 +131,60 @@ thala_ctl_exec_raw() {
   thala_ctl_exec_user thala-core "$@"
 }
 
+# Envelope status and resume consume caller-provided control-group samples.
+thala_ctl_caller_stdin_required() {
+  local -a pos=()
+  local has_control_group_stdin=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --config)
+        shift
+        (( $# > 0 )) || return 1
+        shift
+        ;;
+      --config=*) shift ;;
+      --control-group-stdin) has_control_group_stdin=1; shift ;;
+      -*) shift ;;
+      *)
+        pos+=("$1")
+        shift
+        ;;
+    esac
+  done
+  [[ "${pos[0]:-}" == "trial" \
+    && "${pos[1]:-}" == "envelope" \
+    && ( "${pos[2]:-}" == "status" || "${pos[2]:-}" == "resume" ) \
+    && "$has_control_group_stdin" -eq 1 ]]
+}
+
 # 保留 100～105 作為命令已執行的收據；Docker 自身的退出 1 不會被誤認成 health=1。
 thala_ctl_exec_user() {
   local user="$1" status=0
   shift
-  docker exec --user "$user" "$THALA_CONTAINER" sh -c '
+  local -a command_args=("$@")
+  local -a exec_env=()
+  if [[ -n "${THALA_OP_ID:-}" ]]; then
+    exec_env+=(-e "THALA_OP_ID=${THALA_OP_ID}")
+  fi
+  local ops_fd
+  if thala_ctl_ops_stdin_required "$@"; then
+    # host owner 才能讀原檔；不掛入容器，也不接受 caller stdin／路徑覆寫。
+    thala_ctl_require THALA_HOST_ROOT
+    if ! exec {ops_fd}<"${THALA_HOST_ROOT}/audit/ops.jsonl"; then
+      printf 'REFUSED 無法讀取 host ops.jsonl\n' >&2
+      return 3
+    fi
+    exec_env+=(-i -e THALA_OPS_LOG=)
+    if [[ "${command_args[0]:-}" == "report" ]]; then
+      command_args+=(--ops-stdin)
+    fi
+  else
+    exec {ops_fd}<&0
+    if thala_ctl_caller_stdin_required "${command_args[@]}"; then
+      exec_env+=(-i)
+    fi
+  fi
+  docker exec "${exec_env[@]}" --user "$user" "$THALA_CONTAINER" sh -c '
     if [ -f /etc/thala/daemon.json ]; then
       THALA_CONFIG=/etc/thala/daemon.json
     else
@@ -121,7 +194,8 @@ thala_ctl_exec_user() {
     "$@"
     status=$?
     case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
-  ' thala-ctl thala "$@" || status=$?
+  ' thala-ctl thala "${command_args[@]}" <&"$ops_fd" || status=$?
+  exec {ops_fd}<&-
   if (( status >= 100 && status <= 105 )); then
     return "$((status - 100))"
   fi
@@ -287,4 +361,33 @@ thala_ctl_cap_ok() {
   local cap="${1:-}"
   cap="$(printf '%s' "$cap" | tr 'A-F' 'a-f' | sed 's/^0x//; s/^0*//')"
   [[ "${cap:-0}" == "eb" ]]
+}
+
+# v7 host evidence parser compatibility is independent of SQLite schema.
+thala_ctl_control_evidence_compatible() {
+  [[ "$1" == m5-control-2 ]] || { printf 'REFUSED image 不支援 m5-control-2 證據契約\n' >&2; return 3; }
+}
+
+# R101-F15d：upgrade-image／rollback-image 的 host 端操作紀錄（替換容器前寫入，整個操作成功才移除）。
+thala_ctl_image_op_file() { printf '%s\n' "$THALA_HOST_ROOT/audit/image-op-pending.json"; }
+thala_ctl_image_op() {
+  local action="$1"
+  shift
+  python3 "$(dirname "${BASH_SOURCE[0]}")/image-op-state.py" "$action" "$(thala_ctl_image_op_file)" "$@"
+}
+# 目前開著的 drain gate 的 opened_seq（沒有或讀不到則為空；讀取失敗不影響既有流程）。
+thala_ctl_image_op_open_drain_seq() {
+  local text=""
+  text="$("$1" exec drain status --json 2>/dev/null)" || return 0
+  python3 -c '
+import json, sys
+text = sys.argv[1]
+try:
+    gates = json.loads(text[text.index("{"):]).get("gates", [])
+except (ValueError, TypeError):
+    sys.exit(0)
+for gate in gates:
+    if gate.get("reason") == "drain" and gate.get("closed_seq") is None:
+        print(gate.get("opened_seq"))
+        break' "$text" || true
 }

@@ -43,11 +43,13 @@ if args[0]=='inspect':
     elif 'Running' in fmt: print('false' if (root/'stopped').exists() else 'true')
     else: print('new:image')
 elif args[0]=='stop': (root/'stopped').touch()
-elif args[0]=='image': print('old-id')
+elif args[0]=='image': print('m5-control-2' if 'thala.control-evidence' in ' '.join(args) else 'old-id')
 elif args[0]=='volume': print('rb-j8')
 elif args[0]=='rename': (root/args[1]).rename(root/args[2])
 elif args[0]=='rm': (root/args[-1]).unlink(missing_ok=True)
 elif args[0]=='run': print('restore details')
+# M5 v8：rollback 停止容器前的共用物件權限正規化（thala_ctl_normalize_shared_objects）；其他 exec 仍視為未預期。
+elif args[0]=='exec' and 'thala-normalize' in args: print('normalized=0')
 else: sys.exit(1)
 "#;
 const CTL: &str = r#"#!/usr/bin/env python3
@@ -63,7 +65,9 @@ elif args[0]=='up':
         print('FAILED up 需要 resume、原 label 與 key'); sys.exit(2)
     (root/'thala-runtime').write_text('replacement')
     if os.environ.get('FAIL')=='up': print('FAILED old image failed'); sys.exit(5)
-elif args[:4]==['exec','drain','--reason','upgrade']: pass
+elif args[:4]==['exec','drain','--reason','upgrade']: print('opened=true')
+elif args==['m5','rc-subset']: pass
+elif args==['exec','trial','freeze','status']: print('none')
 elif args[:3]==['exec','doctor','--strict']:
     if os.environ.get('FAIL')=='doctor': print('FAILED strict'); sys.exit(3)
 elif args[:3]==['exec','drain','--reopen']:
@@ -77,6 +81,20 @@ fn rollback(failure: &str, label: &str) -> (tempfile::TempDir, Output) {
     executable(&root.path().join("ctl"), CTL);
     fs::write(root.path().join("thala-runtime"), "original").unwrap();
     fs::write(root.path().join("image-upgrade.json"), r#"{"previous_image":"old:image","image":"new:image","backup":"before.sqlite","force":false}"#).unwrap();
+    fs::write(root.path().join("latest-state.db"), b"latest measurement").unwrap();
+    fs::write(root.path().join("ops-receipts.json"), b"latest receipt").unwrap();
+    if failure == "stopped" {
+        fs::write(root.path().join("ready-job"), "ready").unwrap();
+        let down = Command::new("bash")
+            .args(["-c", r#"source "$1/down.sh"; thala_ctl_exec_raw() { if [[ "$*" == *status* ]]; then echo '{"active_jobs":0,"pending_git_operations":0,"gates":[{"reason":"drain","origin":"down","closed_seq":null}]}'; else echo opened=true; fi; }; thala_ctl_ok() { echo "OK $*"; }; thala_ctl_down"#, "fixture"])
+            .arg(scripts().join("thala-ctl.d"))
+            .env("THALA_CONTAINER", "thala-runtime")
+            .env("THALA_HOST_ROOT", root.path())
+            .env("PATH", format!("{}:{}", root.path().display(), std::env::var("PATH").unwrap()))
+            .output().unwrap();
+        assert!(down.status.success(), "{}", combined(&down));
+        assert!(root.path().join("stopped").exists());
+    }
     let output = Command::new("bash")
         .arg(scripts().join("thala-ctl.d/rollback-image.sh"))
         .args(["old:image", "--accept-loss"])
@@ -114,6 +132,25 @@ fn s17c_9_j8_rollback_resumes_original_volumes_then_doctor_and_reopens() {
         "replacement"
     );
 }
+#[test]
+fn rollback_preserves_ops_receipts() {
+    let (root, out) = rollback("", "rb-j8");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(
+        fs::read(root.path().join("latest-state.db")).unwrap(),
+        b"latest measurement"
+    );
+    assert_eq!(
+        fs::read(root.path().join("ops-receipts.json")).unwrap(),
+        b"latest receipt"
+    );
+    let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+    assert!(
+        !calls.contains("docker run"),
+        "image rollback must not invoke disaster restore: {calls}"
+    );
+}
+
 #[test]
 fn s17c_9_j8_rollback_failed_old_image_restores_original_container() {
     let (root, out) = rollback("up", "rb-j8");
@@ -182,6 +219,11 @@ fn c9_j11_replace_has_one_truthful_conclusion_for_each_action() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join("bin")).unwrap();
     executable(&root.path().join("bin/thala-installer"), "#!/usr/bin/env bash\necho 'OK inner installer verdict'\necho journal-details\nexit \"$INSTALLER_RC\"\n");
+    // 假 docker 置於 PATH 前端並明確指定不存在的容器名：ops hook 不得連到真 docker／正式容器（A-02）。
+    executable(
+        &root.path().join("bin/docker"),
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"${DOCKER_LOG:?}\"\nexit 1\n",
+    );
     for (args, rc, needle) in [
         (vec!["replace", "status"], 0, "status"),
         (vec!["replace", "abort"], 0, "abort"),
@@ -194,7 +236,17 @@ fn c9_j11_replace_has_one_truthful_conclusion_for_each_action() {
         let out = Command::new("bash")
             .arg(scripts().join("thala-ctl"))
             .args(args)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    root.path().join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
             .env("THALA_HOST_ROOT", root.path())
+            .env("THALA_CONTAINER", "thala-hermetic-none")
+            .env("DOCKER_LOG", root.path().join("docker.log"))
             .env("INSTALLER_RC", rc.to_string())
             .env_remove("THALA_HOST_ENV")
             .output()
@@ -206,6 +258,8 @@ fn c9_j11_replace_has_one_truthful_conclusion_for_each_action() {
         assert!(lines[0].contains(needle), "{text}");
         assert!(text.contains("journal-details"));
     }
+    let docker_log = fs::read_to_string(root.path().join("docker.log")).unwrap_or_default();
+    assert!(!docker_log.contains("thala-runtime"), "{docker_log}");
 }
 #[test]
 fn j1_build_failure_preserves_diagnostic_tail() {
@@ -231,5 +285,32 @@ fn j1_build_failure_preserves_diagnostic_tail() {
         combined(&out).contains("compiler-error-evidence"),
         "{}",
         combined(&out)
+    );
+}
+
+#[test]
+fn rollback_after_normal_down_refuses_before_ready_job_can_launch() {
+    let (root, output) = rollback("stopped", "rb-j8");
+    let text = combined(&output);
+    assert_eq!(
+        fs::read_to_string(root.path().join("ready-job")).unwrap(),
+        "ready"
+    );
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(text.contains("維護 Drain"), "{text}");
+    let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+    for forbidden in [
+        "ctl up",
+        "docker start",
+        "docker rename",
+        "ctl exec doctor",
+        "ctl m5 rc-subset",
+        "--reopen",
+    ] {
+        assert!(!calls.contains(forbidden), "{calls}");
+    }
+    assert_eq!(
+        fs::read_to_string(root.path().join("thala-runtime")).unwrap(),
+        "original"
     );
 }

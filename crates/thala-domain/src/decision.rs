@@ -227,6 +227,20 @@ pub fn decision_for_answer(
                     name: name.clone(),
                 })
             }
+            // R101-C2（F9）：這兩種耗盡次數只增不減、推導不讀 `BlockedResolved`，Approve 只會多記一筆
+            // 無法前進的介入。已排入的 request（升級前或舊 view 送出）以「回答不適用」結清。
+            (
+                Q::ResolveBlocked(
+                    crate::next_step::BlockedReason::RetryExhausted(_)
+                    | crate::next_step::BlockedReason::AdversarialReviewExhausted { .. },
+                ),
+                AnswerRecord::Approve,
+            ) => Err(AnswerError::AnswerNotApplicable),
+            (Q::ResolveBlocked(reason), AnswerRecord::Approve)
+                if crate::next_step::is_conflict_builder_unchanged_block(reason) =>
+            {
+                Err(AnswerError::AnswerNotApplicable)
+            }
             (Q::ResolveBlocked(reason), AnswerRecord::Approve) => {
                 Ok(DecisionKind::BlockedResolved {
                     reason_resolved: blocked_reason_resolution(reason),
@@ -240,6 +254,20 @@ pub fn decision_for_answer(
                 finding: finding.clone(),
                 disposition: disposition.clone(),
             }),
+            // M5 出關 P1（B-06，issue #41）：spec_issue 以 Disposition 回答，覆寫該 evidence 中仍為
+            // SpecIssue 的第一筆 finding；回答本身是 SpecIssue 或已無 SpecIssue 時不寫 decision。
+            (Q::ApproveSpecChange { evidence }, AnswerRecord::Disposition { disposition }) => {
+                if *disposition == FindingDisposition::SpecIssue {
+                    return Err(AnswerError::AnswerNotApplicable);
+                }
+                let finding = crate::next_step::first_spec_issue_finding(facts, evidence)
+                    .ok_or(AnswerError::AnswerNotApplicable)?;
+                Ok(DecisionKind::FindingDispositionOverride {
+                    evidence: evidence.clone(),
+                    finding,
+                    disposition: disposition.clone(),
+                })
+            }
             (
                 Q::ApproveSpecChange { .. }
                 | Q::RejectOrAdjustAuthorization(_)

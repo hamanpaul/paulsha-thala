@@ -257,27 +257,52 @@ fn ensure_shared_objects(git_dir: &Path, core: (u32, u32)) -> io::Result<()> {
             Err(layout_error(&objects, "is a symlink"))
         }
         Ok(metadata) => {
+            let mut reconciled = 0;
+            let metadata = reconcile_shared_object_mode(&objects, metadata, core, &mut reconciled)?
+                .ok_or_else(|| layout_error(&objects, "disappeared during reconciliation"))?;
             reject_shared_object_node(&objects, &metadata, core)?;
             // Reconcile a mkdir/chown intent before the full tree check, just as for worktrees.
-            ensure_dir(&objects.join("pack"), Some(core), 0o755)?;
-            ensure_dir(&objects.join("info"), Some(core), 0o755)?;
-            validate_objects_tree(&objects, core)
+            for name in ["pack", "info"] {
+                let path = objects.join(name);
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) => {
+                        reconcile_shared_object_mode(&path, metadata, core, &mut reconciled)?;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                ensure_dir(&path, Some(core), 0o755)?;
+            }
+            validate_objects_tree(&objects, core, &mut reconciled)?;
+            if reconciled > 0 {
+                eprintln!("[thala] shared objects reconciled: {reconciled}");
+            }
+            Ok(())
         }
     }
 }
 
-fn validate_objects_tree(root: &Path, core: (u32, u32)) -> io::Result<()> {
+// Entries may vanish while a live Core keeps writing (thala-init restarts only the
+// daemon): Git renames temporary objects into place. A vanished entry is skipped.
+fn validate_objects_tree(root: &Path, core: (u32, u32), reconciled: &mut usize) -> io::Result<()> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(directory) = stack.pop() {
-        let metadata = fs::symlink_metadata(&directory)?;
-        reject_shared_object_node(&directory, &metadata, core)?;
-        if !metadata.file_type().is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(&directory)? {
-            let entry = entry?;
-            let path = entry.path();
-            let metadata = fs::symlink_metadata(&path)?;
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if directory != root && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let Some(metadata) = reconcile_shared_object_mode(&path, metadata, core, reconciled)?
+            else {
+                continue;
+            };
             reject_shared_object_node(&path, &metadata, core)?;
             if metadata.file_type().is_dir() {
                 stack.push(path);
@@ -285,6 +310,55 @@ fn validate_objects_tree(root: &Path, core: (u32, u32)) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// R105-F8: Core's own Git writes follow the repository's `core.sharedRepository=0640`
+/// and leave fanout directories 2750 and objects 0440. A Core-owned directory or regular
+/// file whose permission bits stay within the contract (setgid allowed on directories)
+/// grants no write to anyone else, so it is restored to 0755/0444. Every other node is
+/// returned unchanged for `reject_shared_object_node`. `None` means the node vanished.
+fn reconcile_shared_object_mode(
+    path: &Path,
+    metadata: fs::Metadata,
+    core: (u32, u32),
+    reconciled: &mut usize,
+) -> io::Result<Option<fs::Metadata>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() || !(file_type.is_dir() || file_type.is_file()) {
+            return Ok(Some(metadata));
+        }
+        if metadata.uid() != core.0 || metadata.gid() != core.1 {
+            return Ok(Some(metadata));
+        }
+        let (expected, allowed) = if file_type.is_dir() {
+            (0o755, 0o2755)
+        } else {
+            (0o444, 0o444)
+        };
+        let mode = metadata.permissions().mode() & 0o7777;
+        if mode == expected || mode & !allowed != 0 {
+            return Ok(Some(metadata));
+        }
+        match fs::set_permissions(path, fs::Permissions::from_mode(expected)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        *reconciled += 1;
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, core, reconciled);
+        Ok(Some(metadata))
+    }
 }
 
 fn reject_shared_object_node(
@@ -570,14 +644,158 @@ mod tests {
         assert_eq!(fs::metadata(&cache).unwrap().uid(), after_repair);
     }
 
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn off_contract_objects(objects: &Path) -> Vec<(String, u32)> {
+        let mut found = Vec::new();
+        let mut stack = vec![objects.to_path_buf()];
+        while let Some(directory) = stack.pop() {
+            if mode_of(&directory) != 0o755 {
+                found.push((directory.display().to_string(), mode_of(&directory)));
+            }
+            for entry in fs::read_dir(&directory).unwrap() {
+                let path = entry.unwrap().path();
+                if fs::symlink_metadata(&path).unwrap().is_dir() {
+                    stack.push(path);
+                } else if mode_of(&path) != 0o444 {
+                    found.push((path.display().to_string(), mode_of(&path)));
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn r105_f8_core_owned_stricter_shared_objects_are_reconciled_at_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let git = root.path();
+        for directory in ["objects", "objects/pack", "objects/info", "objects/ac"] {
+            fs::create_dir(git.join(directory)).unwrap();
+        }
+        fs::write(git.join("objects/ac/object"), b"object").unwrap();
+        fs::write(git.join("objects/pack/pack-1.pack"), b"pack").unwrap();
+        // The entry nodes themselves, a fanout directory, a loose object and a pack.
+        let nodes = [
+            ("objects/ac/object", 0o440),
+            ("objects/pack/pack-1.pack", 0o400),
+            ("objects/ac", 0o2750),
+            ("objects/pack", 0o2750),
+            ("objects/info", 0o750),
+            ("objects", 0o750),
+        ];
+        for (path, mode) in nodes {
+            fs::set_permissions(git.join(path), fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(mode_of(&git.join(path)), mode, "fixture mode for {path}");
+        }
+        super::ensure_shared_objects(git, owner()).unwrap();
+        assert_eq!(off_contract_objects(&git.join("objects")), Vec::new());
+    }
+
+    #[test]
+    fn r105_f8_reconciliation_never_relaxes_write_bits_or_symlinks() {
+        for (name, is_dir, mode) in [
+            ("ac", true, 0o775),
+            ("ac", true, 0o2775),
+            ("ac", true, 0o757),
+            ("object", false, 0o644),
+            ("object", false, 0o446),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let objects = root.path().join("objects");
+            fs::create_dir(&objects).unwrap();
+            let node = objects.join(name);
+            if is_dir {
+                fs::create_dir(&node).unwrap();
+            } else {
+                fs::write(&node, b"object").unwrap();
+            }
+            fs::set_permissions(&node, fs::Permissions::from_mode(mode)).unwrap();
+            let error = super::ensure_shared_objects(root.path(), owner()).unwrap_err();
+            assert!(
+                error.to_string().contains("object mode is"),
+                "{mode:o}: {error}"
+            );
+            assert_eq!(mode_of(&node), mode, "rejected node must stay untouched");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let objects = root.path().join("objects");
+        fs::create_dir(&objects).unwrap();
+        fs::write(objects.join("object"), b"object").unwrap();
+        fs::set_permissions(objects.join("object"), fs::Permissions::from_mode(0o440)).unwrap();
+        std::os::unix::fs::symlink(objects.join("object"), objects.join("link")).unwrap();
+        assert!(super::ensure_shared_objects(root.path(), owner())
+            .unwrap_err()
+            .to_string()
+            .contains("is a symlink"));
+    }
+
+    #[test]
+    fn r105_f8_vanished_node_is_skipped_during_reconciliation() {
+        let root = tempfile::tempdir().unwrap();
+        let object = root.path().join("object");
+        fs::write(&object, b"object").unwrap();
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o440)).unwrap();
+        let metadata = fs::symlink_metadata(&object).unwrap();
+        fs::remove_file(&object).unwrap();
+        let mut reconciled = 0;
+        let result =
+            super::reconcile_shared_object_mode(&object, metadata, owner(), &mut reconciled)
+                .unwrap();
+        assert!(result.is_none());
+        assert_eq!(reconciled, 0);
+    }
+
+    #[test]
+    fn r105_f8_commit_under_shared_repository_0640_passes_startup_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("HOME", root.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.sharedRepository", "0640"]);
+        fs::write(repo.join("file"), b"content").unwrap();
+        git(&["add", "file"]);
+        git(&[
+            "-c",
+            "user.name=thala-test",
+            "-c",
+            "user.email=thala-test@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "fixture",
+        ]);
+        let objects = repo.join(".git/objects");
+        // Precondition: Git itself produced the off-contract modes seen in F-INJ-03.
+        assert!(!off_contract_objects(&objects).is_empty());
+        super::ensure_shared_objects(&repo.join(".git"), owner()).unwrap();
+        assert_eq!(off_contract_objects(&objects), Vec::new());
+    }
+
     use super::{ensure_git_layout, validate_git_layout};
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
 
     fn owner() -> (u32, u32) {
-        let metadata = fs::metadata(".").unwrap();
-        (metadata.uid(), metadata.gid())
+        crate::platform::unix::current_uid_gid()
     }
 
     #[test]

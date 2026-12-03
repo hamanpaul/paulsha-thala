@@ -1,0 +1,1 @@
+- 依 R35 修正 M5 fixture 繼承 RC gate：注入與 GC 素材先移除並 commit 繼承的 JSON，target／T0 rehearsal 在 private index 取代整個 gate 集合；保留 fixture 自有 integration gate，新增 G18 前後真 tree regression。

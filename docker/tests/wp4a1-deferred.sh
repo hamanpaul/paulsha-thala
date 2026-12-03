@@ -76,6 +76,13 @@ import sys
 
 path = pathlib.Path(sys.argv[1])
 config = json.loads(path.read_text())
+# M4 容器回歸沿用 M4 的派工語意。M5 的預設設定在 codex 驗收（m5-owner-69）登記前會關掉 codex 派工，
+# 容器部署還會啟用 reviewer tier 規則（m5-owner-63）；這兩項由 M5 套件（m5_codex_rc、m5_tier_selection）另外測。
+# M4 fixture 以 codex fake 當 planner，所以這裡改回 M4 相容的 Disabled，並開啟 codex 派工。
+config['reviewer_tier_rule'] = 'disabled'
+for table in config.get('harness_tables', []):
+    if table['harness'] == 'codex':
+        table['dispatch_enabled'] = True
 if sys.argv[2] == 'yes':
     config['tick_interval_ms'] = 250
     # Explicit immutable test shim: job environments stay on the production whitelist.
@@ -396,8 +403,9 @@ fvol4_assert_core_committed() {
     --mount "type=volume,src=$state_volume,dst=/state" \
     --entrypoint python3 "$test_image" -c 'import sqlite3,sys
 db=sqlite3.connect("file:/state/state.db?mode=ro",uri=True)
-assert db.execute("PRAGMA user_version").fetchone()[0]==5
-for table in ("schema_compat","dispatch_gates","volume_identity"):
+assert db.execute("PRAGMA user_version").fetchone()[0]==6
+assert db.execute("SELECT version,min_reader,min_writer FROM schema_compat ORDER BY version").fetchall()==[(5,5,5),(6,6,6)]
+for table in ("dispatch_gates","volume_identity"):
     count=db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
     assert count==1,(table,count)
 assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason=\"intake_closed\" AND closed_seq IS NULL").fetchone()[0]==1
@@ -419,8 +427,8 @@ records = [json.loads((root / 'volume-set.json').read_text()) for root in roots]
 assert all(record['state'] == 'complete' for record in records), records
 assert len({record['key'] for record in records}) == 1, records
 db = sqlite3.connect('/state/state.db')
-assert db.execute('PRAGMA user_version').fetchone()[0] == 5
-assert db.execute('SELECT count(*) FROM schema_compat').fetchone()[0] == 1
+assert db.execute('PRAGMA user_version').fetchone()[0] == 6
+assert db.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(5, 5, 5), (6, 6, 6)]
 assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL").fetchone()[0] == 1
 assert db.execute('SELECT count(*) FROM volume_identity').fetchone()[0] == 1
 for table in ('release_records', 'image_builtin_releases', 'image_adoptions'):
@@ -1082,8 +1090,9 @@ db_path = pathlib.Path('/state/state.db')
 mode = stat.S_IMODE(db_path.stat().st_mode)
 assert (db_path.stat().st_uid, mode) == (23003, 0o600), (db_path.stat().st_uid, oct(mode))
 db = sqlite3.connect(db_path)
-assert db.execute('PRAGMA user_version').fetchone()[0] == 5
-for table in ('schema_compat', 'dispatch_gates', 'volume_identity', 'release_records', 'image_builtin_releases', 'image_adoptions'):
+assert db.execute('PRAGMA user_version').fetchone()[0] == 6
+assert db.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(5, 5, 5), (6, 6, 6)]
+for table in ('dispatch_gates', 'volume_identity', 'release_records', 'image_builtin_releases', 'image_adoptions'):
     count = db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
     assert count == 1, (table, count)
 assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL").fetchone()[0] == 1
@@ -2226,8 +2235,12 @@ if [[ "${WP4B_READY:-0}" == 1 && "${WP4A2_READY:-0}" == 1 ]]; then
   start_docker_api_listener "$bridge_gateway" wp4a1-img7-api
 
   # Case 1: Preflight check on host refuses with exit 3
+  # M5: preflight is an ops-recorded host command (command map kinds=[]), so the ops hook
+  # requires THALA_HOST_ROOT. Give it a throwaway host root; the refusal assertion is unchanged.
+  img7_host_root="$work_dir/wp4a1-img7-host-root"
+  mkdir -p "$img7_host_root"
   preflight_code=0
-  THALA_IMAGE="$release_image" THALA_DOCKER_NETWORK=bridge \
+  THALA_HOST_ROOT="$img7_host_root" THALA_IMAGE="$release_image" THALA_DOCKER_NETWORK=bridge \
     bash "$repo_root/scripts/container/thala-ctl" preflight >/dev/null 2>&1 || preflight_code=$?
   [[ "$preflight_code" == 3 ]] || { echo "F-IMG7 preflight expected exit 3, got $preflight_code" >&2; exit 1; }
 

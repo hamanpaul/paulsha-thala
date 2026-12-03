@@ -70,6 +70,16 @@ mod lifecycle {
             }
         }
         fn install(&self, mode: &str) -> ReleaseManifestRecord {
+            self.install_with_probe(mode, |binary| {
+                Command::new(binary).arg("--release-manifest").output()
+            })
+        }
+
+        fn install_with_probe(
+            &self,
+            mode: &str,
+            mut probe: impl FnMut(&Path) -> std::io::Result<std::process::Output>,
+        ) -> ReleaseManifestRecord {
             let binary = self.root.path().join(format!("core-{mode}"));
             release::write_fixture_release(
                 Path::new(env!("CARGO_BIN_EXE_thala-core")),
@@ -77,10 +87,7 @@ mod lifecycle {
                 mode,
             )
             .unwrap();
-            let output = Command::new(&binary)
-                .arg("--release-manifest")
-                .output()
-                .unwrap();
+            let output = super::common::skills::retry_text_file_busy(|| probe(&binary)).unwrap();
             assert!(
                 output.status.success(),
                 "{}",
@@ -90,12 +97,18 @@ mod lifecycle {
             let installed = Path::new(&self.config.paths.release_root)
                 .join(format!("build-{}", manifest.release.0));
             fs::create_dir(&installed).unwrap();
-            fs::copy(&binary, installed.join("thala-core")).unwrap();
-            fs::set_permissions(
-                installed.join("thala-core"),
-                fs::Permissions::from_mode(0o555),
-            )
-            .unwrap();
+            let installed_binary = installed.join("thala-core");
+            fs::copy(&binary, &installed_binary).unwrap();
+            let installed_output =
+                super::common::skills::retry_text_file_busy(|| probe(&installed_binary)).unwrap();
+            assert!(installed_output.status.success(), "{installed_output:?}");
+            let installed_manifest: ReleaseManifestRecord =
+                serde_json::from_slice(&installed_output.stdout).unwrap();
+            assert_eq!(
+                installed_manifest, manifest,
+                "installed release manifest differs from source"
+            );
+            fs::set_permissions(&installed_binary, fs::Permissions::from_mode(0o555)).unwrap();
             fs::write(
                 installed.join("manifest.json"),
                 serde_json::to_vec(&manifest).unwrap(),
@@ -197,6 +210,39 @@ mod lifecycle {
             }
         }
     }
+    #[test]
+    fn s17c_9_lifecycle_install_recovers_from_transient_etxtbsy() {
+        let f = Fixture::new();
+        let mut attempts = 0;
+        let manifest = f.install_with_probe("healthy5", |binary| {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(std::io::Error::from_raw_os_error(libc::ETXTBSY));
+            }
+            Command::new(binary).arg("--release-manifest").output()
+        });
+
+        assert_eq!(
+            attempts, 3,
+            "source probe retries once and installed probe runs once"
+        );
+        let installed_binary = Path::new(&f.config.paths.release_root)
+            .join(format!("build-{}", manifest.release.0))
+            .join("thala-core");
+        let output = Command::new(&installed_binary)
+            .arg("--release-manifest")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let installed_manifest: ReleaseManifestRecord =
+            serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(installed_manifest, manifest);
+        assert_eq!(
+            thala_store::facts::load_release_manifests(f.connection.as_ref().unwrap()).unwrap(),
+            vec![manifest]
+        );
+    }
+
     #[test]
     fn c8_d3_release_fixture_skills_do_not_include_runtime_artifacts() {
         let f = Fixture::new();
@@ -517,7 +563,7 @@ mod lifecycle {
         fs::write(&f.path, serde_json::to_vec(&f.config).unwrap()).unwrap();
         let old = f.install("loop5");
         f.seed(&old);
-        let new = f.install("loop6");
+        let new = f.install("loop7");
         thala_store::write::set_dispatch_gate(
             f.connection.as_ref().unwrap(),
             DispatchGateReason::Drain,
@@ -534,7 +580,7 @@ mod lifecycle {
             connection
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            7
         );
         assert_eq!(
             git.cli.resolve_ref("refs/heads/main").unwrap(),
@@ -622,7 +668,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
         let start = Instant::now();
         loop {
@@ -692,7 +738,7 @@ mod lifecycle {
         fs::write(&f.path, serde_json::to_vec(&f.config).unwrap()).unwrap();
         let old = f.install("healthy5");
         f.seed(&old);
-        let new = f.install("healthy6");
+        let new = f.install("healthy7");
         thala_store::write::set_dispatch_gate(
             f.connection.as_ref().unwrap(),
             DispatchGateReason::Drain,
@@ -712,7 +758,7 @@ mod lifecycle {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6, "the promotion committed the fixture migration");
+        assert_eq!(version, 7, "the promotion committed the fixture migration");
         for name in ["core-runtime.json", "core-tick.json"] {
             fs::remove_file(f.root.path().join(name)).unwrap();
         }
@@ -741,7 +787,7 @@ mod lifecycle {
         let mut f = Fixture::new();
         let old = f.install("healthy5");
         f.seed(&old);
-        let new = f.install("crash6");
+        let new = f.install("crash7");
         thala_store::write::set_dispatch_gate(
             f.connection.as_ref().unwrap(),
             DispatchGateReason::Drain,
@@ -760,7 +806,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
-            if version == 6 {
+            if version == 7 {
                 break;
             }
             assert!(start.elapsed() < Duration::from_secs(30));
@@ -782,7 +828,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
             f.connection
@@ -815,7 +861,7 @@ mod lifecycle {
         let mut f = Fixture::new();
         let old = f.install("healthy5");
         f.seed(&old);
-        let new = f.install("healthy6");
+        let new = f.install("healthy7");
         thala_store::write::set_dispatch_gate(
             f.connection.as_ref().unwrap(),
             DispatchGateReason::Drain,
@@ -865,7 +911,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
     }
 
@@ -874,7 +920,7 @@ mod lifecycle {
         let mut f = Fixture::new();
         let old = f.install("healthy5");
         f.seed(&old);
-        let new = f.install("fail6");
+        let new = f.install("fail7");
         thala_store::write::set_dispatch_gate(
             f.connection.as_ref().unwrap(),
             DispatchGateReason::Drain,
@@ -891,7 +937,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),
@@ -904,7 +950,7 @@ mod lifecycle {
         let mut f = Fixture::new();
         let old = f.install("healthy5");
         f.seed(&old);
-        let new = f.install("healthy6");
+        let new = f.install("healthy7");
         thala_store::write::set_dispatch_gate(
             f.connection.as_ref().unwrap(),
             DispatchGateReason::Drain,
@@ -1011,7 +1057,7 @@ mod lifecycle {
         let mut f = Fixture::new();
         let a = f.install("healthy5");
         f.seed(&a);
-        let b = f.install("healthy6");
+        let b = f.install("healthy7");
         let image_a = BuildId(Digest([1; 32]));
         let image_b = BuildId(Digest([2; 32]));
         release::consider_fixture_image(f.connection.as_ref().unwrap(), &f.config, &a, image_a)
@@ -1048,7 +1094,7 @@ mod lifecycle {
         assert_eq!(
             c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
             thala_store::facts::load_release_promotions(c)
@@ -1088,7 +1134,7 @@ mod lifecycle {
         assert_eq!(
             c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
             thala_store::facts::load_image_adoptions(c)
@@ -1214,7 +1260,7 @@ mod lifecycle {
         fs::set_permissions(f.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let old = f.install("healthy5");
         f.seed(&old);
-        let candidate = automatic.then(|| f.install("crash6"));
+        let candidate = automatic.then(|| f.install("crash7"));
         let backup = f.root.path().join("manual.sqlite");
         release::backup_database(Path::new(&f.config.paths.state_db), &backup).unwrap();
         let mut daemon = super::common::daemon::spawn_daemon(&runtime, &f.config).unwrap();
@@ -1297,7 +1343,7 @@ mod lifecycle {
                         records.last().unwrap().reason.as_deref(),
                         Some("restored_from_backup")
                     );
-                    assert_eq!(version, 5);
+                    assert_eq!(version, 6);
                     break;
                 }
                 // observe_release_promotions already released its shared maintenance lock.
@@ -1396,7 +1442,7 @@ mod lifecycle {
             );
             let old = f.install("healthy5");
             f.seed(&old);
-            let new = f.install(if rollback { "crash6" } else { "healthy6" });
+            let new = f.install(if rollback { "crash7" } else { "healthy7" });
             let mut daemon = super::common::daemon::spawn_daemon_with_env(
                 &runtime,
                 &f.config,
@@ -1514,7 +1560,7 @@ mod lifecycle {
                     assert_eq!(
                         c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                             .unwrap(),
-                        if rollback { 5 } else { 6 }
+                        if rollback { 6 } else { 7 }
                     );
                     assert_eq!(records.len(), 1, "replay must not create another promotion");
                     break;
@@ -1569,7 +1615,7 @@ mod lifecycle {
         let mut f = Fixture::new();
         let old = f.install("healthy5");
         f.seed(&old);
-        let new = f.install("tickcrash6");
+        let new = f.install("tickcrash7");
         thala_store::write::set_dispatch_gate(
             f.connection.as_ref().unwrap(),
             DispatchGateReason::Drain,
@@ -1678,7 +1724,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),
@@ -1690,7 +1736,7 @@ mod lifecycle {
         let mut f = Fixture::new();
         let old = f.install("healthy5");
         f.seed(&old);
-        let new = f.install("healthy6");
+        let new = f.install("healthy7");
         // A schema advance alone requires an explicit Drain, even with no active jobs.
         f.request(&new);
         let waiting = f.drive(PromotionStateKind::WaitingDrain);
@@ -1884,7 +1930,7 @@ mod lifecycle {
         );
         let old = f.install("healthy5");
         f.seed(&old);
-        let new = f.install("healthy6");
+        let new = f.install("healthy7");
         let mut daemon = super::common::daemon::spawn_daemon_with_env(
             &runtime,
             &f.config,
@@ -1984,7 +2030,7 @@ mod lifecycle {
                     connection
                         .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                         .unwrap(),
-                    5
+                    6
                 );
                 break;
             }
@@ -2041,7 +2087,7 @@ mod lifecycle {
         let mut f = Fixture::new();
         let old = f.install("healthy5");
         f.seed(&old);
-        let new = f.install("healthy6");
+        let new = f.install("healthy7");
         let backup = Path::new(&f.config.paths.state_dir).join("backups/migration-guard.sqlite");
         fs::create_dir_all(backup.parent().unwrap()).unwrap();
         fs::write(&backup, b"guard-backup").unwrap();
@@ -2107,7 +2153,7 @@ mod lifecycle {
         let status = wait_child(&mut old_core, Duration::from_secs(20), &old_stderr);
         assert!(
             !status.success(),
-            "schema-5 core must not pass a 5→6 promotion\n{}",
+            "schema-6 core must not pass a 6→7 promotion\n{}",
             fs::read_to_string(&old_stderr).unwrap_or_default()
         );
         let version = |path: &Path| {
@@ -2116,7 +2162,7 @@ mod lifecycle {
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap()
         };
-        assert_eq!(version(Path::new(&f.config.paths.state_db)), 5);
+        assert_eq!(version(Path::new(&f.config.paths.state_db)), 6);
 
         let new_stderr = f.root.path().join("new-core.stderr");
         let mut new_core = core_allow_migration(&new_binary, &f.path, "promo-bind", &new_stderr);
@@ -2124,10 +2170,10 @@ mod lifecycle {
         loop {
             assert!(
                 new_core.try_wait().unwrap().is_none(),
-                "schema-6 core exited before migration\n{}",
+                "schema-7 core exited before migration\n{}",
                 fs::read_to_string(&new_stderr).unwrap_or_default()
             );
-            if version(Path::new(&f.config.paths.state_db)) == 6 {
+            if version(Path::new(&f.config.paths.state_db)) == 7 {
                 break;
             }
             assert!(start.elapsed() < Duration::from_secs(30));
@@ -2154,7 +2200,7 @@ mod lifecycle {
             "idempotent --allow-migration exited\n{}",
             fs::read_to_string(&replay_stderr).unwrap_or_default()
         );
-        assert_eq!(version(Path::new(&f.config.paths.state_db)), 6);
+        assert_eq!(version(Path::new(&f.config.paths.state_db)), 7);
         fs::write(
             Path::new(&f.config.paths.state_dir).join("core-stop"),
             b"stop",
@@ -2176,7 +2222,7 @@ mod lifecycle {
             )
             .unwrap();
         assert_eq!(state, "switched");
-        assert_eq!(version(Path::new(&f.config.paths.state_db)), 6);
+        assert_eq!(version(Path::new(&f.config.paths.state_db)), 7);
     }
 
     fn file_identity(path: &Path) -> (u64, u64) {
@@ -2381,7 +2427,7 @@ mod lifecycle {
         let mut f = Fixture::new();
         let old = f.install("healthy5");
         f.seed(&old);
-        let new = f.install("crash6");
+        let new = f.install("crash7");
         thala_store::write::set_dispatch_gate(
             f.connection.as_ref().unwrap(),
             DispatchGateReason::Drain,
@@ -2398,7 +2444,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            7
         );
         // Make the byte comparison independent of the last normal writer closing its WAL.
         f.connection
@@ -2417,7 +2463,7 @@ mod lifecycle {
             connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),

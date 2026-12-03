@@ -1,0 +1,195 @@
+"""P13 regressions: local files and shell functions only, no Docker invocation."""
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+CTL = ROOT / 'scripts/container/thala-ctl.d'
+spec = importlib.util.spec_from_file_location('capture', CTL / 'capture-integrity.py')
+capture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(capture)
+
+
+def shell(script):
+    return subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=5)
+
+
+class P13(unittest.TestCase):
+    def test_rollback_rejects_incompatible_evidence_contract(self):
+        result = shell(f'source "{CTL}/common.sh"; thala_ctl_control_evidence_compatible old')
+        self.assertEqual(result.returncode, 3)
+
+    def test_watch_external_call_has_deadline(self):
+        start = time.monotonic()
+        result = shell(f'source "{CTL}/m5.sh"; THALA_M5_DEADLINE_SECS=0.1; slow() {{ sleep 2; }}; thala_ctl_m5_deadline slow')
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertLess(time.monotonic()-start, 1.5)
+
+    def test_deadline_does_not_emit_function_import_errors(self):
+        result = shell(f'''source "{CTL}/m5.sh"; source "{CTL}/sync-creds.sh"
+fixture() {{ printf 'payload'; return 7; }}
+thala_ctl_m5_deadline fixture''')
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(result.stdout, 'payload')
+        self.assertNotIn('error importing function definition', result.stderr)
+        self.assertNotIn('syntax error', result.stderr)
+
+    def test_deadline_target_can_call_heredoc_function(self):
+        result = shell(f'''source "{CTL}/common.sh"; source "{CTL}/m5.sh"; source "{CTL}/sync-creds.sh"
+caller() {{ thala_ctl_gib_bytes 1; }}
+thala_ctl_m5_deadline caller''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '1073741824')
+        self.assertNotIn('error importing function definition', result.stderr)
+
+    def test_deadline_still_times_out_with_heredoc_functions_loaded(self):
+        start = time.monotonic()
+        result = shell(f'''source "{CTL}/m5.sh"; source "{CTL}/sync-creds.sh"
+THALA_M5_DEADLINE_SECS=0.1; slow() {{ sleep 2; }}; thala_ctl_m5_deadline slow''')
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertLess(time.monotonic()-start, 1.5)
+        self.assertNotIn('error importing function definition', result.stderr)
+
+    def test_deadline_temp_files_live_in_private_dir_and_are_cleaned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = shell(f'''export TMPDIR="{tmp}"; source "{CTL}/m5.sh"; source "{CTL}/sync-creds.sh"
+fixture() {{ find "$TMPDIR" -mindepth 1 -printf '%y %m %P\\n'; }}
+thala_ctl_m5_deadline fixture''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = [line.split(' ', 2) for line in result.stdout.splitlines()]
+            dirs = [r for r in rows if r[0] == 'd' and '/' not in r[2]]
+            self.assertEqual(len(dirs), 1, result.stdout)
+            self.assertEqual(dirs[0][1], '700')
+            for kind, _mode, name in rows:
+                self.assertTrue(name == dirs[0][2] or name.startswith(dirs[0][2] + '/'), result.stdout)
+            self.assertGreaterEqual(len(rows), 3, result.stdout)
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_deadline_cleans_private_dir_on_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = shell(f'''export TMPDIR="{tmp}"; source "{CTL}/m5.sh"
+THALA_M5_DEADLINE_SECS=0.1; slow() {{ sleep 2; }}; thala_ctl_m5_deadline slow''')
+            self.assertEqual(result.returncode, 124, result.stderr)
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_deadline_ignores_predictable_sibling_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = Path(tmp) / 'victim'
+            victim.write_text('keep')
+            (Path(tmp) / 'FIXED.body').symlink_to(victim)
+            (Path(tmp) / 'FIXED.hd').write_text('evil\n')
+            result = shell(f'''export TMPDIR="{tmp}"; source "{CTL}/m5.sh"
+mktemp() {{ if [[ "$1" == -d ]]; then command mkdir -m 700 "$TMPDIR/FIXED"; else : > "$TMPDIR/FIXED"; fi
+  echo "$TMPDIR/FIXED"; }}
+fixture() {{ printf ok; }}
+thala_ctl_m5_deadline fixture''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, 'ok')
+            self.assertEqual(victim.read_text(), 'keep')
+            self.assertEqual((Path(tmp) / 'FIXED.hd').read_text(), 'evil\n')
+
+    def test_deadline_fails_fast_when_private_dir_unavailable(self):
+        result = shell(f'''source "{CTL}/m5.sh"; export TMPDIR=/nonexistent-dir
+fixture() {{ printf ran; }}
+thala_ctl_m5_deadline fixture''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+
+    def test_watch_low_disk_keeps_heartbeat(self):
+        result = shell(f'''source "{CTL}/m5.sh"
+thala_ctl_container_running() {{ return 0; }}
+thala_ctl_disk_guard_check() {{ return 3; }}
+thala_ctl_m5_host_disk_gate_open() {{ return 0; }}
+thala_ctl_m5_watch_low_disk
+printf 'heartbeat alive'
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('heartbeat alive', result.stdout)
+
+    def test_upgrade_ip_change_does_not_reopen_dispatch(self):
+        result = shell(f'''source "{CTL}/upgrade-image.sh"
+THALA_HOST_ROOT=/tmp/p13-fixture
+thala_ctl_egress_capture_complete() {{ return 1; }}
+thala_ctl_upgrade_capture_ready session && echo REOPENED
+''')
+        self.assertEqual(result.returncode, 3)
+        self.assertNotIn('REOPENED', result.stdout)
+
+    def fixture(self, root):
+        path = Path(root) / 'session.jsonl'
+        path.write_text('')
+        for source in ('conntrack', 'docker0'):
+            Path(str(path) + f'.{source}.stderr').write_text('')
+        capture.receipt('start', path, ['container', '172.17.0.2'], [os.getpid()])
+        return path
+
+    def test_capture_identity_change_invalidates_session(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            self.assertFalse(capture.receipt('check', path, ['different', '172.17.0.3']))
+            self.assertFalse(capture.receipt('seal', path, ['container', '172.17.0.2']))
+
+    def test_capture_loss_marker_survives_stop(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            Path(str(path)+'.docker0.stderr').write_text('packets dropped')
+            self.assertFalse(capture.receipt('check', path, ['container', '172.17.0.2']))
+            Path(str(path)+'.docker0.stderr').write_text('')
+            self.assertFalse(capture.receipt('seal', path, ['container', '172.17.0.2']))
+
+    def test_seal_without_drain_proof_is_permanently_invalid(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            self.assertFalse(capture.receipt('seal', path, ['container', '172.17.0.2']))
+            for source in ('conntrack', 'docker0'):
+                Path(str(path)+f'.{source}.drained').write_text('complete\n')
+            self.assertFalse(capture.receipt('seal', path, ['container', '172.17.0.2']))
+
+    def test_seal_does_not_certify_stop_tail(self):
+        import json
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            self.assertTrue(capture.receipt('check', path, ['container', '172.17.0.2']))
+            checked = json.loads(Path(str(path)+'.integrity.json').read_text())['checked_unix_ms']
+            for source in ('conntrack', 'docker0'):
+                Path(str(path)+f'.{source}.drained').write_text('complete\n')
+            time.sleep(0.02)
+            self.assertTrue(capture.receipt('seal', path, ['container', '172.17.0.2']))
+            data = json.loads(Path(str(path)+'.integrity.json').read_text())
+            self.assertEqual(data['ended_unix_ms'], checked)
+            self.assertEqual(data['checked_unix_ms'], checked)
+
+    def test_stop_requiring_kill_persists_invalid_receipt(self):
+        import json
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            state = Path(root) / '.state'
+            state.write_text('session=session\npids=101 102\n')
+            result = shell(f"""source "{CTL}/egress-capture.sh"
+THALA_HOST_ROOT='{root}'
+# stop uses audit/egress; point it at the isolated receipt fixture.
+mkdir -p '{root}/audit'
+ln -s '{root}' '{root}/audit/egress'
+thala_ctl_require() {{ :; }}
+thala_ctl_ok() {{ :; }}
+thala_ctl_failed() {{ exit 3; }}
+thala_ctl_egress_capture_ipv4_only() {{ return 0; }}
+thala_ctl_egress_pid_alive() {{ [[ ! -f '{root}/killed' ]]; }}
+thala_ctl_egress_capture_signal() {{ [[ "$1" != KILL ]] || touch '{root}/killed'; }}
+sleep() {{ :; }}
+thala_ctl_egress_integrity() {{ python3 '{CTL}/capture-integrity.py' "$1" "$2" container 172.17.0.2; }}
+thala_ctl_egress_capture_stop
+""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((Path(root)/'killed').exists())
+            data = json.loads(Path(str(path)+'.integrity.json').read_text())
+            self.assertTrue(data['invalid'])
+            self.assertFalse(capture.receipt('verify', path, []))
+
+
+if __name__ == '__main__':
+    unittest.main()

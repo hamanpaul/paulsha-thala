@@ -1771,6 +1771,65 @@ fn resync_child_candidate_round_trips_and_writes_candidate_ref_atomically() {
 }
 
 #[test]
+fn create_candidate_ref_result_keeps_existing_resync_creator_and_retention() {
+    let child = expected_resync_child_id();
+    let (connection, facts, resync, _) =
+        seeded_resync_operation_with_child(Some(child.clone()), Some(expected_resync_result()));
+    finish_child_resync(&connection, &facts, &resync);
+    connection
+        .execute(
+            "UPDATE candidate_refs SET retain_until_unix = 123456
+             WHERE candidate_id = ?1",
+            [child.as_ref()],
+        )
+        .unwrap();
+
+    let create = GitOperation {
+        id: OperationId::from("create-resync-child-ref-again"),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(CommitId::from("resynced-source-commit")),
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(expected_resync_result()),
+        ship_candidate: None,
+        candidate: Some(child.clone()),
+        child_candidate: None,
+        requested_seq: Seq(10_001),
+        result: None,
+    };
+    thala_store::write::insert_git_operation(&connection, &create).unwrap();
+    thala_store::write::record_git_operation_result(
+        &connection,
+        &create.id,
+        &GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: Seq(10_002),
+        },
+    )
+    .expect("existing live Resync ref is acknowledged without changing its creator");
+
+    let (count, created_by, retain_until, result_kind): (i64, String, Option<i64>, String) =
+        connection
+            .query_row(
+                "SELECT count(*), min(r.created_by), min(r.retain_until_unix),
+                        (SELECT result_kind FROM git_operations WHERE operation_id = ?2)
+                 FROM candidate_refs r WHERE r.claim_id = ?1 AND r.candidate_id = ?3",
+                rusqlite::params![facts.claim.id.as_ref(), create.id.as_ref(), child.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(created_by, resync.as_ref());
+    assert_eq!(retain_until, Some(123456));
+    assert_eq!(result_kind, "succeeded");
+}
+
+#[test]
 fn resync_child_id_mismatch_rolls_back_candidate_and_operation_result() {
     let (connection, facts, operation, _) = seeded_resync_operation_with_child(
         Some(CandidateId::from("wrong-child-id")),
@@ -3792,6 +3851,7 @@ fn c2_501_zero_churn_store_rows_stable() {
         expected_build: Some(thala_domain::ids::BuildId::of_candidate(
             &candidate.identity,
         )),
+        child_inputs: BTreeMap::new(),
     };
     let review_job = Job {
         r#ref: review_ref.clone(),
@@ -4116,6 +4176,7 @@ fn c4_1302_store_rejects_accepted_history_only_evidence() {
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: Some(expected),
+        child_inputs: BTreeMap::new(),
     };
     let job = Job {
         r#ref: job_ref.clone(),

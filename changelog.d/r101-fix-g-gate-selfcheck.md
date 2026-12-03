@@ -1,0 +1,1 @@
+- fix(m5): builder prompt 新增固定 `## Gate self-check` 段落（R101-G／F12）：列出 claim plan 釘住的 gate 與其 `how_to_execute`（與 gate runner 同源），要求交付前自我檢查，無關失敗不得擴大範圍。

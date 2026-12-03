@@ -62,6 +62,17 @@ pub fn record_exit_from_collection(
     .map_err(|error| io::Error::other(error.to_string()))
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn record_test_process_tree_exit(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    instance: &str,
+    reason: &str,
+) -> io::Result<()> {
+    thala_store::write::record_process_tree_exit(connection, job, instance, reason)
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
 /// Apply the daemon-owned effects of one rediscovery decision.
 #[allow(clippy::too_many_arguments)]
 pub fn record_outcome(

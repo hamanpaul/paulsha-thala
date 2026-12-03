@@ -45,6 +45,9 @@ pub(crate) fn run(
                 thala_store::connection::StoreError::ReleaseSwitchInProgress => {
                     CliError::Rejected("維護中")
                 }
+                thala_store::connection::StoreError::InvalidData(_) => {
+                    CliError::Input("包絡閘門須經 trial envelope resume 覆核")
+                }
                 _ => CliError::Store,
             })?;
             Ok("intake 已開放".to_owned())

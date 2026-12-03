@@ -54,6 +54,9 @@ use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
 
 use crate::connection::StoreError;
 
+pub(crate) mod m5;
+pub use m5::*;
+
 trait FromJson: Sized {
     fn from_json(source: &str) -> Result<Self, StoreError>;
 }
@@ -1031,6 +1034,53 @@ pub fn load_job_results(
     .collect()
 }
 
+/// One stored job result classification: (job, result_seq, acceptance is `applied`, raw `mismatch_json`).
+type StoredResultAcceptance = (JobRef, Seq, bool, Option<String>);
+
+/// Stored result classifications for a claim, in result order. The raw text is returned
+/// undecoded so a #1302 audit (M5 §7.5) can still count a row whose mismatch text does not decode.
+pub fn load_job_result_acceptances(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<StoredResultAcceptance>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT r.job_id, r.attempt, r.result_seq, r.acceptance, r.mismatch_json
+         FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt
+         WHERE j.claim_id = ?1 ORDER BY r.result_seq, r.job_id, r.attempt",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (job, attempt, result_seq, acceptance, mismatch) = row?;
+        let applied = match acceptance.as_str() {
+            "applied" => true,
+            "history_only" => false,
+            value => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 job result acceptance：{value}"
+                )))
+            }
+        };
+        Ok((
+            JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            seq(result_seq)?,
+            applied,
+            mismatch,
+        ))
+    })
+    .collect()
+}
+
 pub fn load_budgets(connection: &Connection, claim: &ClaimId) -> Result<Vec<Budget>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT budget_id, scope, claim_id, preparation_id, round_no, provider, limit_units FROM budgets WHERE claim_id = ?1 OR scope = 'api' ORDER BY budget_id",
@@ -1085,9 +1135,28 @@ pub fn load_ledger(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<LedgerEntry>, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT l.entry_id, l.budget_id, l.reservation_id, l.kind, l.amount, l.job_id, l.attempt, l.settlement_key, l.seq FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api' ORDER BY l.seq, l.entry_id",
+    // §13.5 第 10 列（m5-owner-23）：v6 起 UNION budget_holds（同 claim 條件、同排序；hold 列的 job 欄為 NULL）；
+    // 既有 job 類列的讀出結果逐列不變。schema < 6 沒有 budget_holds，沿用原查詢。
+    let has_holds: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'budget_holds')",
+        [],
+        |row| row.get(0),
     )?;
+    let mut statement = if has_holds {
+        connection.prepare(
+            "SELECT entry_id, budget_id, reservation_id, kind, amount, job_id, attempt, settlement_key, seq FROM (
+               SELECT l.entry_id, l.budget_id, l.reservation_id, l.kind, l.amount, l.job_id, l.attempt, l.settlement_key, l.seq
+               FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api'
+               UNION ALL
+               SELECT h.entry_id, h.budget_id, h.reservation_id, h.kind, h.amount, NULL, NULL, h.settlement_key, h.seq
+               FROM budget_holds h JOIN budgets b ON b.budget_id = h.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api')
+             ORDER BY seq, entry_id",
+        )?
+    } else {
+        connection.prepare(
+            "SELECT l.entry_id, l.budget_id, l.reservation_id, l.kind, l.amount, l.job_id, l.attempt, l.settlement_key, l.seq FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api' ORDER BY l.seq, l.entry_id",
+        )?
+    };
     let rows = statement.query_map([claim.as_ref()], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -1136,6 +1205,44 @@ pub fn load_claim_facts(connection: &Connection, id: &ClaimId) -> Result<ClaimFa
     let facts = load_claim_facts_in_transaction(&transaction, id)?;
     transaction.commit()?;
     Ok(facts)
+}
+
+/// Read the Core projection, its watermark and the comparison facts in one fixture snapshot.
+/// A live Core comparison also supplies its runtime id and quota TTL. Its persisted
+/// derivation time is reused so expiration cannot change the oracle between reads.
+/// Production dependencies do not enable `fixtures`.
+#[cfg(feature = "fixtures")]
+pub fn load_claim_facts_with_derived_view_for_fixture(
+    connection: &Connection,
+    id: &ClaimId,
+    runtime: Option<(&str, u64)>,
+) -> Result<(Seq, Option<DerivedViewRecord>, ClaimFacts), StoreError> {
+    let transaction = connection.unchecked_transaction()?;
+    let watermark: u64 = transaction.query_row(
+        "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+        [],
+        |row| row.get(0),
+    )?;
+    let view = load_derived_view(&transaction, id)?;
+    let facts = match runtime {
+        Some((instance, quota_ttl)) => {
+            if instance.is_empty() {
+                return Err(StoreError::InvalidData(
+                    "current runtime instance 不可為空".into(),
+                ));
+            }
+            load_claim_facts_with_runtime_and_quota_ttl_in_transaction(
+                &transaction,
+                id,
+                instance,
+                view.as_ref().map_or(0, |view| view.derived_unix),
+                quota_ttl,
+            )?
+        }
+        None => load_claim_facts_in_transaction(&transaction, id)?,
+    };
+    transaction.commit()?;
+    Ok((Seq(watermark), view, facts))
 }
 
 /// Load claim facts with the daemon-owned runtime facts required by M3 reconciliation.
@@ -1275,12 +1382,88 @@ pub fn load_slot_usage(connection: &Connection) -> Result<SlotUsage, StoreError>
     )?;
     Ok(SlotUsage {
         pending_ready_global,
+        pending_ready_per_provider: provider_counts(&pending_ready_per_subscription),
         pending_ready_per_subscription,
         launched_global,
+        launched_per_provider: provider_counts(&launched_per_subscription),
         launched_per_subscription,
         live_worktrees: checked_count(live_worktrees, "live worktree")?,
         reserved_worktrees: checked_count(reserved_worktrees, "reserved worktree")?,
     })
+}
+
+/// Recount providers in the dispatch transaction using the daemon's verified model mapping.
+/// An unresolved active pi job fails closed instead of silently disappearing from the count.
+pub(crate) fn load_slot_usage_with_providers(
+    connection: &Connection,
+    provider_of_model: &BTreeMap<AgentModel, thala_domain::measurement::ProviderClassKind>,
+) -> Result<Option<SlotUsage>, StoreError> {
+    let mut usage = load_slot_usage(connection)?;
+    usage.pending_ready_per_provider.clear();
+    usage.launched_per_provider.clear();
+    let mut statement = connection.prepare(
+        "SELECT agent_harness, agent_model, state, count(*) FROM jobs
+         WHERE (state = 'ready' AND is_current = 1)
+            OR (state = 'launched' AND terminal_collected = 0)
+         GROUP BY agent_harness, agent_model, state",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            AgentModel {
+                harness: row.get(0)?,
+                model: row.get(1)?,
+            },
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (model, state, count) = row?;
+        let Some(class) =
+            thala_domain::measurement::ProviderClassKind::for_model(&model, provider_of_model)
+        else {
+            return Ok(None);
+        };
+        let provider = class.provider();
+        if let Some(provider) = provider {
+            let counts = if state == "ready" {
+                &mut usage.pending_ready_per_provider
+            } else {
+                &mut usage.launched_per_provider
+            };
+            let entry = counts.entry(provider).or_default();
+            *entry = entry.saturating_add(checked_count(count, "provider job")?);
+        }
+    }
+    Ok(Some(usage))
+}
+
+/// §8.2 第 3 點（WP7）：store 端由 harness 對應 provider，與 `thala_domain::measurement::provider_of`
+/// 的 claude／codex／copilot 分支一致。此為無 profile 的既有觀測；派工交易改走上方 model 對應計數。
+pub(crate) fn store_provider_of_harness(
+    harness: &str,
+) -> Option<thala_domain::trial::ProviderKind> {
+    use thala_domain::trial::ProviderKind;
+    match harness {
+        "claude" => Some(ProviderKind::Anthropic),
+        "codex" => Some(ProviderKind::OpenAi),
+        "copilot" => Some(ProviderKind::Copilot),
+        _ => None,
+    }
+}
+
+/// 由逐 harness 計數彙總為逐 provider 計數（不計入的 harness 略過）。
+fn provider_counts(
+    per_subscription: &BTreeMap<String, u32>,
+) -> BTreeMap<thala_domain::trial::ProviderKind, u32> {
+    let mut counts = BTreeMap::new();
+    for (harness, count) in per_subscription {
+        if let Some(provider) = store_provider_of_harness(harness) {
+            let entry: &mut u32 = counts.entry(provider).or_insert(0);
+            *entry = entry.saturating_add(*count);
+        }
+    }
+    counts
 }
 
 fn count_job_groups(
@@ -1482,6 +1665,7 @@ fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
         HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
     }
 }
 
@@ -1583,6 +1767,41 @@ pub fn load_runtime_instance(
         })
     })
     .transpose()
+}
+
+/// Every recorded runtime instance with its creation sequence, oldest first. Each row after the
+/// first marks a C8 runtime instance change; Core or daemon restarts that keep the instance add
+/// no row.
+pub fn load_runtime_instances(
+    connection: &Connection,
+) -> Result<Vec<(RuntimeInstanceRecord, Seq)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT runtime_instance_id, source, epoch, created_unix, created_seq
+         FROM runtime_instances ORDER BY created_seq, runtime_instance_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (runtime_instance_id, source, epoch, created_unix, created_seq) = row?;
+        Ok((
+            RuntimeInstanceRecord {
+                runtime_instance_id,
+                source: decode(&format!("\"{source}\""))?,
+                epoch,
+                created_unix: u64::try_from(created_unix)
+                    .map_err(|_| StoreError::InvalidData("runtime instance 時間為負值".into()))?,
+            },
+            seq(created_seq)?,
+        ))
+    })
+    .collect()
 }
 
 /// Load Core's persisted monitor projection for one claim.
@@ -1874,6 +2093,7 @@ pub fn load_runtime_status(
             .collect(),
         scanned_unix,
     });
+    let (active_claims_per_repo, active_jobs_per_repo) = load_repo_concurrency(connection)?;
     Ok(RuntimeStatusView {
         runtime_instance_id: load_runtime_instance(connection)?
             .map(|instance| instance.runtime_instance_id),
@@ -1888,7 +2108,38 @@ pub fn load_runtime_status(
         volumes: Vec::new(),
         api_budgets: Vec::new(),
         forge: None,
+        active_claims_per_repo,
+        active_jobs_per_repo,
     })
+}
+
+type RepoCounts = BTreeMap<String, u32>;
+
+/// M5 §8.4 第 3 點：每 repo 的 active 根 claim 數與 active job 數（launched 且未收取的 builder／reviewer job；
+/// 子 claim 的 job 歸到根 claim）。唯讀，不改任何既有列。
+fn load_repo_concurrency(connection: &Connection) -> Result<(RepoCounts, RepoCounts), StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT c.repo, count(DISTINCT c.root_claim_id), count(*)
+         FROM jobs j JOIN claims c ON c.claim_id = j.claim_id
+         WHERE j.state = 'launched' AND j.terminal_collected = 0
+           AND j.persona IN ('builder', 'reviewer')
+         GROUP BY c.repo",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut claims = BTreeMap::new();
+    let mut jobs = BTreeMap::new();
+    for row in rows {
+        let (repo, claim_count, job_count) = row?;
+        claims.insert(repo.clone(), checked_count(claim_count, "active claim")?);
+        jobs.insert(repo, checked_count(job_count, "active job")?);
+    }
+    Ok((claims, jobs))
 }
 
 fn latest_skill_list(
@@ -2055,6 +2306,18 @@ pub(crate) fn load_claim_facts_in_transaction(
     connection: &Connection,
     id: &ClaimId,
 ) -> Result<ClaimFacts, StoreError> {
+    let mut facts = load_claim_facts_without_child_outputs(connection, id)?;
+    // §13.5 第 33 列（m5-owner-64）：只有 Core 建立的子 claim（spawn 列）參與；M1～M4 的 claim 恆為空。
+    facts.child_outputs = m5::load_child_outputs(connection, &facts.child_spawns)?;
+    Ok(facts)
+}
+
+/// Same as `load_claim_facts_in_transaction` without deriving `child_outputs`: child facts are
+/// loaded one level deep only (§13.5 row 33), so a child load never recurses into its own spawns.
+pub(crate) fn load_claim_facts_without_child_outputs(
+    connection: &Connection,
+    id: &ClaimId,
+) -> Result<ClaimFacts, StoreError> {
     // The first read pins a single WAL snapshot for every fact assembled below.
     let observed_seq: i64 = connection.query_row(
         "SELECT next - 1 FROM sequence WHERE name = 'facts'",
@@ -2085,6 +2348,20 @@ pub(crate) fn load_claim_facts_in_transaction(
                 Ok((latest, None))
             }
         })?;
+    let authorization_latest_seq = if authorization_latest_version > authorization.version {
+        connection
+            .query_row(
+                "SELECT created_seq FROM authorization WHERE claim_id = ?1 AND version = ?2",
+                params![id.as_ref(), authorization_latest_version],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|seq| u64::try_from(seq).map(Seq))
+            .transpose()
+            .map_err(|_| StoreError::InvalidData("authorization created_seq 超出範圍".into()))?
+    } else {
+        None
+    };
     let (spec_latest_version, latest_spec) = connection
         .query_row(
             "SELECT max(version) FROM specs WHERE spec_id = ?1",
@@ -2120,6 +2397,35 @@ pub(crate) fn load_claim_facts_in_transaction(
     let snapshots = load_latest_snapshots(connection, &claim, &git_operations)?;
     let queue = load_queue(connection, &claim, &snapshots)?;
     let children = load_children(connection, &claim, &workflow)?;
+    let child_spawns = m5::load_child_spawns(connection, id)?;
+    let spawn_record = if claim.parent.is_some() {
+        m5::load_spawn_record(connection, id)?
+    } else {
+        None
+    };
+    let parent_declares_child_output = match spawn_record.as_ref() {
+        Some(spawn) => {
+            let parent_plan_json: Option<String> = connection
+                .query_row(
+                    "SELECT content_json FROM plans WHERE claim_id = ?1 ORDER BY revision DESC LIMIT 1",
+                    [spawn.parent.as_ref()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Some(
+                parent_plan_json
+                    .as_deref()
+                    .and_then(|json| decode::<Plan>(json).ok())
+                    .is_some_and(|plan| {
+                        thala_domain::child_claim::plan_declares_child_output(&plan, &spawn.name)
+                    }),
+            )
+        }
+        None => None,
+    };
+    let unresolved_isolation_incidents =
+        m5::load_claim_unresolved_isolation_incidents(connection, id)?;
+    let isolation_retried_attempts = m5::load_claim_isolation_retried_attempts(connection, id)?;
     let gate_records = load_gate_records(connection)?;
     let gates = gate_records
         .iter()
@@ -2134,7 +2440,12 @@ pub(crate) fn load_claim_facts_in_transaction(
     let worktrees = load_worktrees(connection, id)?;
     let candidate_refs = load_candidate_refs(connection, id)?;
     let cleanup_candidate_references = load_cleanup_candidate_references(connection, id, &claim)?;
-    let resources = load_resources(connection, &authorization)?;
+    let mut resources = load_resources(connection, &authorization)?;
+    resources.concurrency_limits = active_concurrency_limits(
+        connection,
+        id,
+        [Some(&authorization), latest_authorization.as_ref()],
+    )?;
     let blocked_deadline_passed = authorization.blocked_ask_after_secs.is_none();
     // The schema has no daemon runtime authority. The empty value marks this external fact as
     // unavailable; adapters with the current runtime id supply it alongside the loaded facts.
@@ -2146,6 +2457,7 @@ pub(crate) fn load_claim_facts_in_transaction(
         latest_spec,
         authorization_latest_version,
         latest_authorization,
+        authorization_latest_seq,
         authorization,
         plan,
         workflow,
@@ -2176,12 +2488,19 @@ pub(crate) fn load_claim_facts_in_transaction(
         exited_process_trees: BTreeSet::new(),
         launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
+        child_spawns,
+        spawn_record,
+        child_outputs: BTreeMap::new(),
+        parent_declares_child_output,
+        unresolved_isolation_incidents,
+        isolation_retried_attempts,
     })
 }
 
 /// Collect references that can outlive the currently loaded claim's local job/child facts.
 /// This is intentionally separate from `jobs`: dispatch remains claim-scoped while cleanup sees
 /// current jobs in other claims and an accepted child output exposed to an open parent claim.
+/// M5（§13.5 row 33, m5-owner-64）: an integrator's `child_inputs` are references too.
 fn load_cleanup_candidate_references(
     connection: &Connection,
     claim_id: &ClaimId,
@@ -2200,7 +2519,14 @@ fn load_cleanup_candidate_references(
            ON s.ship_candidate_id = json_extract(j.input_manifest_json, '$.ship_candidate_input')
          WHERE j.claim_id <> ?1 AND j.is_current = 1
            AND NOT (j.state = 'terminal' AND j.terminal_collected = 1)
-           AND json_type(j.input_manifest_json, '$.ship_candidate_input') = 'text'",
+           AND json_type(j.input_manifest_json, '$.ship_candidate_input') = 'text'
+         UNION
+         SELECT input.value
+         FROM jobs j, json_each(j.input_manifest_json, '$.child_inputs') input
+         WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND NOT (j.state = 'terminal' AND j.terminal_collected = 1)
+           AND json_type(j.input_manifest_json, '$.child_inputs') = 'object'
+           AND input.type = 'text'",
     )?;
     for row in statement.query_map([claim_id.as_ref()], |row| row.get::<_, String>(0))? {
         references.insert(CandidateId::from(row?));
@@ -2660,6 +2986,63 @@ fn load_candidate_refs(
     .collect()
 }
 
+/// §8.2 第 2～3 點（WP7「由 store 先算好」，§14.6 待記）：其他 active claim（占 slot：current Ready
+/// 或 launched 未收取）最新授權的逐維最小值。各判定點再以自己的授權經 `effective_concurrency_limit`
+/// 取最小值，即 min（本 claim，所有其他 active claim）。沒有其他 active claim、或它們都不比本 claim
+/// 任一授權版本更嚴時為 None：各判定點只看本 claim 授權，M1～M4 的 facts 逐欄不變。
+fn active_concurrency_limits(
+    connection: &Connection,
+    claim: &ClaimId,
+    own: [Option<&Authorization>; 2],
+) -> Result<Option<thala_domain::resource::ConcurrencyLimitRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT a.content_json FROM authorization a
+         WHERE a.claim_id <> ?1
+           AND a.version = (SELECT max(b.version) FROM authorization b WHERE b.claim_id = a.claim_id)
+           AND a.claim_id IN (SELECT j.claim_id FROM jobs j
+             WHERE (j.state = 'ready' AND j.is_current = 1)
+                OR (j.state = 'launched' AND j.terminal_collected = 0))",
+    )?;
+    let others = statement
+        .query_map([claim.as_ref()], |row| row.get::<_, String>(0))?
+        .map(|row| decode::<Authorization>(&row?))
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let (Some(global), Some(per_subscription)) = (
+        others
+            .iter()
+            .map(|auth| auth.max_concurrent_jobs_global)
+            .min(),
+        others
+            .iter()
+            .map(|auth| auth.max_concurrent_jobs_per_subscription)
+            .min(),
+    ) else {
+        return Ok(None);
+    };
+    let own = own.into_iter().flatten().collect::<Vec<_>>();
+    let own_global = own
+        .iter()
+        .map(|auth| auth.max_concurrent_jobs_global)
+        .max()
+        .unwrap_or(0);
+    let own_per_subscription = own
+        .iter()
+        .map(|auth| auth.max_concurrent_jobs_per_subscription)
+        .max()
+        .unwrap_or(0);
+    Ok(
+        (global < own_global || per_subscription < own_per_subscription).then(|| {
+            thala_domain::resource::ConcurrencyLimitRecord {
+                global,
+                default_per_subscription: per_subscription,
+                per_subscription: BTreeMap::new(),
+                per_provider: BTreeMap::new(),
+            }
+        }),
+    )
+}
+
 fn load_resources(
     connection: &Connection,
     authorization: &Authorization,
@@ -2717,6 +3100,11 @@ fn load_resources(
             .max_concurrent_jobs_global
             .saturating_sub(active_worktrees),
         subscription_reservations,
+        concurrency_limits: None,
+        running_jobs_per_provider: Default::default(),
+        provider_of_model: Default::default(),
+        capability_tiers: None,
+        reviewer_tier_rule: Default::default(),
     })
 }
 
@@ -3302,6 +3690,68 @@ pub fn load_release_promotions(
         .collect()
 }
 
+/// Healthy promotions after a freeze: (build, effective facts sequence, display unix time).
+/// The request id is the daemon's persisted `promotion-<request_seq>` identity. An unlinked
+/// promotion has no recorded display time; never substitute its requested or install time.
+#[allow(clippy::type_complexity)]
+pub fn load_healthy_release_builds(
+    connection: &Connection,
+    after: Seq,
+) -> Result<Vec<(thala_domain::ids::BuildId, Seq, u64)>, StoreError> {
+    use thala_domain::release::PromotionStateKind;
+
+    let mut promotions: Vec<_> = load_release_promotions(connection)?
+        .into_iter()
+        .filter(|promotion| {
+            promotion.state == PromotionStateKind::Healthy && promotion.updated_seq > after
+        })
+        .collect();
+    promotions
+        .sort_by(|left, right| (left.updated_seq, &left.id).cmp(&(right.updated_seq, &right.id)));
+    let manifests = load_release_manifests(connection)?;
+    let builtins = load_image_builtin_releases(connection)?;
+    let mut times = connection.prepare(
+        "SELECT processed_unix FROM release_requests
+         WHERE 'promotion-' || request_seq = ?1 AND kind IN ('promote', 'rollback')",
+    )?;
+    promotions
+        .into_iter()
+        .map(|promotion| {
+            let source_tree = manifests
+                .iter()
+                .find(|manifest| manifest.release == promotion.to)
+                .and_then(|manifest| manifest.source_tree);
+            let build = match source_tree {
+                Some(build) => build,
+                None => {
+                    let images: BTreeSet<_> = builtins
+                        .iter()
+                        .filter(|(_, release, _)| release == &promotion.to)
+                        .map(|(image, _, _)| image)
+                        .collect();
+                    if images.len() != 1 {
+                        return Err(StoreError::InvalidData(
+                            "healthy release 缺少可判定的 build-id".into(),
+                        ));
+                    }
+                    serde_json::from_value(serde_json::Value::String(
+                        images.into_iter().next().expect("one image").clone(),
+                    ))?
+                }
+            };
+            let processed: Option<i64> = times
+                .query_row([promotion.id.0], |row| row.get(0))
+                .optional()?
+                .flatten();
+            let unix = processed
+                .map(|value| m5::unsigned(value, "release processed_unix"))
+                .transpose()?
+                .unwrap_or(0);
+            Ok((build, promotion.updated_seq, unix))
+        })
+        .collect()
+}
+
 /// Load built-in release mappings in the order the image identities were first seen.
 pub fn load_image_builtin_releases(
     connection: &Connection,
@@ -3642,6 +4092,503 @@ pub fn load_external_api_budget(
 fn sqlite_seq_from_record(seq: Seq) -> Result<i64, StoreError> {
     i64::try_from(seq.0)
         .map_err(|_| StoreError::InvalidData("sequence 超出 SQLite INTEGER 範圍".into()))
+}
+
+// ---- §4.13 同步清單 10、§10.3 第 5 點：judgment provider／shadow 的讀取（WP3）----
+
+/// shadow 查詢列形狀：`shadow_input_from_row` 的入參（§4.13 同步清單 10）。
+type ShadowInputRow = (
+    String,
+    String,
+    Option<String>,
+    Option<u32>,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+);
+
+fn shadow_input_from_row(
+    row: ShadowInputRow,
+) -> Result<thala_domain::capability::ShadowInputRecord, StoreError> {
+    let (id, claim, job, attempt, request, digest_text, actual, revision, unix, recorded) = row;
+    Ok(thala_domain::capability::ShadowInputRecord {
+        id,
+        claim: ClaimId::from(claim),
+        job: match (job, attempt) {
+            (Some(job), Some(attempt)) => Some(JobRef {
+                job: JobId::from(job),
+                attempt,
+            }),
+            _ => None,
+        },
+        request: decode(&request)?,
+        request_digest: digest(&digest_text)?,
+        actual: decode(&actual)?,
+        feature_schema_revision: revision,
+        recorded_unix: u64::try_from(unix)
+            .map_err(|_| StoreError::InvalidData("recorded_unix 為負值".into()))?,
+        recorded_seq: seq(recorded)?,
+    })
+}
+
+const SHADOW_INPUT_COLUMNS: &str =
+    "i.shadow_id, i.claim_id, i.job_id, i.attempt, i.request_json, i.request_digest,
+     i.actual_json, i.feature_schema_revision, i.recorded_unix, i.recorded_seq";
+
+#[allow(clippy::type_complexity)]
+fn shadow_input_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<(
+    String,
+    String,
+    Option<String>,
+    Option<u32>,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+)> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ))
+}
+
+/// 全部 shadow 輸入（依 recorded_seq）。
+pub fn load_shadow_inputs(
+    connection: &Connection,
+) -> Result<Vec<thala_domain::capability::ShadowInputRecord>, StoreError> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {SHADOW_INPUT_COLUMNS} FROM judgment_shadow_inputs i ORDER BY i.recorded_seq, i.shadow_id"
+    ))?;
+    let rows = statement
+        .query_map([], shadow_input_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter().map(shadow_input_from_row).collect()
+}
+
+/// 同步清單 10 ③：provider 尚未收斂的輸入（`judgment_shadow_inputs` 左接該 provider 的 `judgment_shadow_results`
+/// 為空者），依 recorded_seq 由舊到新，最多 `limit` 列。
+pub fn load_unconverged_shadow_inputs(
+    connection: &Connection,
+    provider_id: &str,
+    limit: u32,
+) -> Result<Vec<thala_domain::capability::ShadowInputRecord>, StoreError> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {SHADOW_INPUT_COLUMNS} FROM judgment_shadow_inputs i
+         LEFT JOIN judgment_shadow_results r ON r.shadow_id = i.shadow_id AND r.provider_id = ?1
+         WHERE r.shadow_id IS NULL ORDER BY i.recorded_seq, i.shadow_id LIMIT ?2"
+    ))?;
+    let rows = statement
+        .query_map(params![provider_id, limit], shadow_input_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter().map(shadow_input_from_row).collect()
+}
+
+/// F-JPV10：下一次連網嘗試的 attempt＝該 (shadow, provider) 已有連網列（attempt ≥ 1）數＋1。
+pub fn next_judgment_attempt(
+    connection: &Connection,
+    shadow: &str,
+    provider_id: &str,
+) -> Result<u32, StoreError> {
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM judgment_provider_calls WHERE shadow_id = ?1 AND provider_id = ?2 AND attempt >= 1",
+        params![shadow, provider_id],
+        |row| row.get(0),
+    )?;
+    u32::try_from(count + 1).map_err(|_| StoreError::InvalidData("attempt 溢位".into()))
+}
+
+/// UTC 日曆月起點（毫秒）。
+fn utc_month_start_ms(now_unix_ms: u64) -> u64 {
+    let days = i64::try_from(now_unix_ms / 86_400_000).unwrap_or(i64::MAX);
+    // Howard Hinnant 的 civil_from_days／days_from_civil（proleptic Gregorian）。
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (y, m) = if month <= 2 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * m + 2) / 5;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let first = era * 146_097 + doe - 719_468;
+    u64::try_from(first).unwrap_or(0) * 86_400_000
+}
+
+/// 同步清單 10 ⑥：(最近一小時 attempt ≥ 1 的列數, 本 UTC 月 `cost_micros` 合計)，供 `provider_call_allowed`。
+pub fn judgment_provider_usage(
+    connection: &Connection,
+    provider_id: &str,
+    now_unix_ms: u64,
+) -> Result<(u32, u64), StoreError> {
+    let hour_ago = i64::try_from(now_unix_ms.saturating_sub(3_600_000)).unwrap_or(i64::MAX);
+    let month_start = i64::try_from(utc_month_start_ms(now_unix_ms)).unwrap_or(i64::MAX);
+    let (calls, cost): (i64, i64) = connection.query_row(
+        "SELECT
+           (SELECT count(*) FROM judgment_provider_calls WHERE provider_id = ?1 AND attempt >= 1 AND started_unix_ms >= ?2),
+           (SELECT coalesce(sum(cost_micros), 0) FROM judgment_provider_calls WHERE provider_id = ?1 AND started_unix_ms >= ?3)",
+        params![provider_id, hour_ago, month_start],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((
+        u32::try_from(calls).unwrap_or(u32::MAX),
+        u64::try_from(cost).unwrap_or(0),
+    ))
+}
+
+/// 全部 provider 呼叫列（依 recorded_seq）。
+pub fn load_judgment_provider_calls(
+    connection: &Connection,
+) -> Result<Vec<thala_domain::judgment_provider::JudgmentProviderCallRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT call_id, provider_id, provider_kind, shadow_id, attempt, outcome, http_status, started_unix_ms,
+                finished_unix_ms, local_addr, proxy_event_id, endpoint_host, model, input_tokens, output_tokens,
+                cost_micros, cost_estimated, deferral, recorded_seq
+         FROM judgment_provider_calls ORDER BY recorded_seq, call_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            [
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+            ],
+            (row.get::<_, u32>(4)?, row.get::<_, Option<u16>>(6)?),
+            [
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i64>(15)?,
+                row.get::<_, i64>(16)?,
+                row.get::<_, i64>(18)?,
+            ],
+            [
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(17)?,
+            ],
+            (
+                row.get::<_, Option<i64>>(13)?,
+                row.get::<_, Option<i64>>(14)?,
+            ),
+        ))
+    })?;
+    rows.map(|row| {
+        let (
+            [call_id, provider_id, kind, shadow, outcome, endpoint_host, model],
+            (attempt, http_status),
+            [started, finished, cost, estimated, recorded],
+            [local_addr, proxy_event, deferral],
+            (input, output),
+        ) = row?;
+        let tag = |value: &str| serde_json::Value::String(value.to_owned());
+        let nonneg = |value: i64| {
+            u64::try_from(value)
+                .map_err(|_| StoreError::InvalidData("provider 呼叫數值為負".into()))
+        };
+        Ok(
+            thala_domain::judgment_provider::JudgmentProviderCallRecord {
+                call_id,
+                provider_id,
+                kind: serde_json::from_value(tag(&kind))?,
+                shadow,
+                attempt,
+                outcome: serde_json::from_value(tag(&outcome))?,
+                http_status,
+                started_unix_ms: nonneg(started)?,
+                finished_unix_ms: nonneg(finished)?,
+                local_addr,
+                proxy_event,
+                endpoint_host,
+                model,
+                input_tokens: input.map(nonneg).transpose()?,
+                output_tokens: output.map(nonneg).transpose()?,
+                cost_micros: nonneg(cost)?,
+                cost_estimated: estimated == 1,
+                deferral: deferral
+                    .map(|value| serde_json::from_value(tag(&value)))
+                    .transpose()?,
+                recorded_seq: seq(recorded)?,
+            },
+        )
+    })
+    .collect()
+}
+
+/// 全部代理事件（依 recorded_seq）。
+pub fn load_judgment_proxy_events(
+    connection: &Connection,
+) -> Result<Vec<thala_domain::judgment_provider::JudgmentProxyEventRecord>, StoreError> {
+    use thala_domain::judgment_provider::JudgmentProxyRefusalReason as Refusal;
+    let mut statement = connection.prepare(
+        "SELECT event_id, peer_addr, peer_uid, target, refusal, upstream_local_addr, upstream_remote_addr,
+                opened_unix_ms, closed_unix_ms, bytes_up, bytes_down, recorded_seq
+         FROM judgment_proxy_events ORDER BY recorded_seq, event_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            (
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<u32>>(2)?,
+            ),
+            [
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ],
+            [
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, i64>(11)?,
+            ],
+        ))
+    })?;
+    rows.map(|row| {
+        let (
+            (event_id, peer_addr, peer_uid),
+            [target, refusal, upstream_local, upstream_remote],
+            [opened, closed, up, down, recorded],
+        ) = row?;
+        let nonneg = |value: i64| {
+            u64::try_from(value).map_err(|_| StoreError::InvalidData("代理事件數值為負".into()))
+        };
+        let refusal = match refusal.as_deref() {
+            None => None,
+            Some("peer_uid_not_allowed") => Some(Refusal::PeerUidNotAllowed {
+                uid: peer_uid.unwrap_or_default(),
+            }),
+            Some("port_not_allowed") => Some(Refusal::PortNotAllowed {
+                port: target
+                    .as_deref()
+                    .and_then(|target| target.rsplit_once(':'))
+                    .and_then(|(_, port)| port.parse().ok())
+                    .unwrap_or_default(),
+            }),
+            Some(other) => Some(serde_json::from_value(serde_json::Value::String(
+                other.to_owned(),
+            ))?),
+        };
+        Ok(thala_domain::judgment_provider::JudgmentProxyEventRecord {
+            event_id,
+            peer_addr,
+            peer_uid,
+            target,
+            refusal,
+            upstream_local_addr: upstream_local,
+            upstream_remote_addr: upstream_remote,
+            opened_unix_ms: nonneg(opened)?,
+            closed_unix_ms: nonneg(closed)?,
+            bytes_up: nonneg(up)?,
+            bytes_down: nonneg(down)?,
+            recorded_seq: seq(recorded)?,
+        })
+    })
+    .collect()
+}
+
+/// 試跑期間 `judgment_provider_calls.cost_micros` 合計（報表 `judgment_provider_cost_micros`）。
+pub fn judgment_provider_cost_total(connection: &Connection) -> Result<u64, StoreError> {
+    let total: i64 = connection.query_row(
+        "SELECT coalesce(sum(cost_micros), 0) FROM judgment_provider_calls",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(total).unwrap_or(0))
+}
+
+/// §10.3 第 5 點 `thala shadow audit`：每個 shadow 決策點一列。`decisions_total`：AgentModelSelection＝派工
+/// （jobs）數、SizingAndUsageForecast＝claim 數、ModelCapabilityEvidence＝review_quality 列數、
+/// CostControlOptionEvaluation＝輸入數（多候選派工的次數不入庫）。`inputs_dropped` 與 `pending_by_deferral`
+/// 是 worker 的記憶體計數，store 無從得知，回 0／空，由呼叫端合併。不含任何「採用」欄位。
+pub fn load_shadow_audit(
+    connection: &Connection,
+) -> Result<Vec<thala_domain::capability::ShadowAuditView>, StoreError> {
+    load_shadow_audit_with_scope(connection, "")
+}
+
+/// Report-only scoped audit. The global reader remains the pending safety authority.
+pub fn load_shadow_audit_for_freeze(
+    connection: &Connection,
+    freeze: &thala_domain::digest::Digest,
+) -> Result<Vec<thala_domain::capability::ShadowAuditView>, StoreError> {
+    load_shadow_audit_with_scope(connection, &measurement_scope_cte(freeze))
+}
+
+fn load_shadow_audit_with_scope(
+    connection: &Connection,
+    scope: &str,
+) -> Result<Vec<thala_domain::capability::ShadowAuditView>, StoreError> {
+    use thala_domain::judgment::JudgmentPoint;
+    use thala_domain::judgment_provider::{JudgmentCallDeferralReason, JudgmentCallOutcomeKind};
+    let count = |sql: &str, point: &str| -> Result<u32, StoreError> {
+        let value: i64 =
+            connection.query_row(&format!("{scope}{sql}"), [point], |row| row.get(0))?;
+        Ok(u32::try_from(value).unwrap_or(u32::MAX))
+    };
+    let prepare = |sql: &str| connection.prepare(&format!("{scope}{sql}"));
+    let mut views = Vec::new();
+    for point in [
+        JudgmentPoint::SizingAndUsageForecast,
+        JudgmentPoint::AgentModelSelection,
+        JudgmentPoint::CostControlOptionEvaluation,
+        JudgmentPoint::ModelCapabilityEvidence,
+    ] {
+        let tag = match serde_json::to_value(point)? {
+            serde_json::Value::String(tag) => tag,
+            _ => return Err(StoreError::InvalidData("judgment point 標籤錯誤".into())),
+        };
+        let inputs = count(
+            "SELECT count(*) FROM judgment_shadow_inputs WHERE point = ?1",
+            &tag,
+        )?;
+        let decisions_total = match point {
+            JudgmentPoint::AgentModelSelection => {
+                count("SELECT count(*) FROM jobs WHERE ?1 IS NOT NULL", &tag)?
+            }
+            JudgmentPoint::SizingAndUsageForecast => {
+                count("SELECT count(*) FROM claims WHERE ?1 IS NOT NULL", &tag)?
+            }
+            JudgmentPoint::ModelCapabilityEvidence => count(
+                "SELECT count(*) FROM review_quality WHERE ?1 IS NOT NULL",
+                &tag,
+            )?,
+            _ => inputs,
+        };
+        let results = count(
+            "SELECT count(*) FROM judgment_shadow_results r JOIN judgment_shadow_inputs i USING(shadow_id) WHERE i.point = ?1",
+            &tag,
+        )?;
+        let agreements = count(
+            "SELECT count(*) FROM judgment_shadow_results r JOIN judgment_shadow_inputs i USING(shadow_id)
+             WHERE i.point = ?1 AND r.agrees = 1",
+            &tag,
+        )?;
+        let disagreements = count(
+            "SELECT count(*) FROM judgment_shadow_results r JOIN judgment_shadow_inputs i USING(shadow_id)
+             WHERE i.point = ?1 AND r.agrees = 0",
+            &tag,
+        )?;
+        let unavailable = count(
+            "SELECT count(*) FROM judgment_shadow_results r JOIN judgment_shadow_inputs i USING(shadow_id)
+             WHERE i.point = ?1 AND r.reply_kind <> 'answer'",
+            &tag,
+        )?;
+        let pending = count(
+            "SELECT count(*) FROM judgment_shadow_inputs i WHERE i.point = ?1
+               AND NOT EXISTS (SELECT 1 FROM judgment_shadow_results r WHERE r.shadow_id = i.shadow_id)",
+            &tag,
+        )?;
+        let mut missing_results: BTreeMap<JudgmentCallOutcomeKind, u32> = BTreeMap::new();
+        let mut expired_by_deferral: BTreeMap<JudgmentCallDeferralReason, u32> = BTreeMap::new();
+        let mut statement = prepare(
+            "SELECT c.outcome, c.deferral FROM judgment_shadow_results r
+             JOIN judgment_shadow_inputs i USING(shadow_id) JOIN judgment_provider_calls c ON c.call_id = r.final_call_id
+             WHERE i.point = ?1 AND r.reply_kind <> 'answer'",
+        )?;
+        let rows = statement.query_map([&tag], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (outcome, deferral) = row?;
+            let outcome: JudgmentCallOutcomeKind =
+                serde_json::from_value(serde_json::Value::String(outcome))?;
+            *missing_results.entry(outcome).or_default() += 1;
+            if let Some(deferral) = deferral {
+                let deferral: JudgmentCallDeferralReason =
+                    serde_json::from_value(serde_json::Value::String(deferral))?;
+                *expired_by_deferral.entry(deferral).or_default() += 1;
+            }
+        }
+        drop(statement);
+        let (calls, cost): (i64, i64) = connection.query_row(
+            &format!("{scope}SELECT count(*) FILTER (WHERE c.attempt >= 1), coalesce(sum(c.cost_micros), 0)
+             FROM judgment_provider_calls c JOIN judgment_shadow_inputs i USING(shadow_id) WHERE i.point = ?1"),
+            [&tag],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut statement = prepare(
+            "SELECT DISTINCT r.qualification_json FROM judgment_shadow_results r
+             JOIN judgment_shadow_inputs i USING(shadow_id) WHERE i.point = ?1 ORDER BY 1",
+        )?;
+        let keys = statement
+            .query_map([&tag], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        views.push(thala_domain::capability::ShadowAuditView {
+            point,
+            decisions_total,
+            inputs_recorded: inputs,
+            missing_inputs: decisions_total.saturating_sub(inputs),
+            results_recorded: results,
+            agreements,
+            disagreements,
+            unavailable,
+            missing_results,
+            pending_results: pending,
+            pending_by_deferral: BTreeMap::new(),
+            inputs_dropped: 0,
+            expired_by_deferral,
+            provider_calls: u32::try_from(calls).unwrap_or(u32::MAX),
+            provider_cost_micros: u64::try_from(cost).unwrap_or(0),
+            qualification_keys: keys
+                .iter()
+                .map(|key| decode::<QualificationKey>(key))
+                .collect::<Result<Vec<_>, _>>()?,
+        });
+    }
+    Ok(views)
+}
+
+/// A query-local projection; never changes the SQLite schema or connection state.
+pub fn measurement_scope_cte(freeze: &thala_domain::digest::Digest) -> String {
+    format!("WITH claims AS (SELECT c.* FROM main.claims c JOIN main.authorization a ON a.claim_id=c.claim_id
+        AND a.version=(SELECT max(version) FROM main.authorization WHERE claim_id=c.claim_id)
+        WHERE json_extract(a.content_json, '$.measurement_freeze')='{freeze}'),
+        jobs AS (SELECT j.* FROM main.jobs j JOIN claims c USING(claim_id)),
+        review_quality AS (SELECT q.* FROM main.review_quality q JOIN claims c USING(claim_id)),
+        judgment_shadow_inputs AS (SELECT i.* FROM main.judgment_shadow_inputs i JOIN claims c USING(claim_id)),
+        judgment_provider_calls AS (SELECT p.* FROM main.judgment_provider_calls p JOIN judgment_shadow_inputs i USING(shadow_id)) ")
+}
+
+pub fn judgment_provider_cost_for_freeze(
+    connection: &Connection,
+    freeze: &thala_domain::digest::Digest,
+) -> Result<u64, StoreError> {
+    let sql = format!(
+        "{} SELECT coalesce(sum(cost_micros),0) FROM judgment_provider_calls",
+        measurement_scope_cte(freeze)
+    );
+    let total: i64 = connection.query_row(&sql, [], |row| row.get(0))?;
+    Ok(u64::try_from(total).unwrap_or(0))
 }
 
 #[cfg(test)]

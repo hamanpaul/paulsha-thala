@@ -1,0 +1,51 @@
+{
+  "revision": "m5-t0-fake-price-1",
+  "effective_date": "2026-11-13",
+  "currency": "USD",
+  "entries": [
+    {
+      "agent_model": {
+        "harness": "pi",
+        "model": "gemini-4-argon"
+      },
+      "input_micros_per_mtok": 1,
+      "output_micros_per_mtok": 1,
+      "cache_read_micros_per_mtok": 1,
+      "cache_write_micros_per_mtok": 1,
+      "per_request_micros": null
+    },
+    {
+      "agent_model": {
+        "harness": "claude",
+        "model": "claude-haiku-5-5"
+      },
+      "input_micros_per_mtok": 1,
+      "output_micros_per_mtok": 1,
+      "cache_read_micros_per_mtok": 1,
+      "cache_write_micros_per_mtok": 1,
+      "per_request_micros": null
+    },
+    {
+      "agent_model": {
+        "harness": "claude",
+        "model": "claude-sonnet-5-5"
+      },
+      "input_micros_per_mtok": 1,
+      "output_micros_per_mtok": 1,
+      "cache_read_micros_per_mtok": 1,
+      "cache_write_micros_per_mtok": 1,
+      "per_request_micros": null
+    },
+    {
+      "agent_model": {
+        "harness": "local",
+        "model": "gate"
+      },
+      "input_micros_per_mtok": 0,
+      "output_micros_per_mtok": 0,
+      "cache_read_micros_per_mtok": 0,
+      "cache_write_micros_per_mtok": 0,
+      "per_request_micros": 0
+    }
+  ]
+}

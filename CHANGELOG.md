@@ -6,6 +6,9 @@
 
 ## [Unreleased]
 
+- M5 出關後續：CI 的 linux 工作釘在 ubuntu-24.04（與產品映像檔同版；ubuntu-latest 已是 26.04，其 curl 8.18.0 在 proxy CONNECT 被中止時不回報本機位址，F-JPX2 必然失敗）；`docs/m5-exit-report.md` 記錄 2026-12-03 併入 `main`、合併時的 CI 狀態與 owner 裁決，並補上交給 M6 的項目。
+- 修正啟動時的共用 object 檢查：略過 git 進行中的鎖檔（Core 擁有、檔名以 `.lock` 結尾、權限不超出 0644 的一般檔案，例如自動維護的 `objects/maintenance.lock`），其餘不合規的節點照舊拒絕。原本 daemon 若在 Core 執行 git 時重啟，有很低的機率因這個鎖檔而啟動失敗一次；在 git 2.47 以上（自動維護改為背景執行）較容易發生。
+- 測試：`r105_f8_commit_under_shared_repository_0640_passes_startup_layout` 的 git 呼叫關閉自動維護與自動 gc。git 2.47 起自動維護在背景執行，commit 返回後鎖檔還會存在一小段時間，測試走訪 objects 的輔助函式會撞到（以 git 2.56.1 實測 30 次失敗 2 次，修正後 60 次全過）。
 - CI：fault-gate 回歸夾具啟動替身行程後先等 argv[0] 就緒（`/proc/<pid>/cmdline` 在 exec 完成前短暫為空，身分檢查會間歇誤判，`m5_fault_gate_regressions_pass` 因此偶發失敗）；linux 工作加上清理 runner 磁碟的步驟（test-support 建置時連結器 SIGBUS）；出關報告 E3 補上根因更正。
 - CI 第四輪（linux test-support 與 root-mode 步驟，皆為測試夾具與 workflow，產品程式不變）：JEV 契約測試的假 curl 先讀完 stdin 再輸出（原本不讀就結束，`JevJudgmentPort` 寫金鑰標頭時偶發 EPIPE，呼叫被記成 TransportError，CPU 少的 runner 才常見）；F-JPX2 第三輪診斷的失敗訊息補上事件寫入時間、呼叫與 proxy 事件紀錄；`cred_grant` 測試夾具先建立空的 state database（store 不讓 root 建立不存在的 DB，F-COP6 root-mode 測試因此必定失敗）；root-mode 步驟的 `uid_daemon` 排除只能在 WP14 容器 fixture 執行的 `m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds`。
 - CI container：WP4a-1 F-IMG7 在主機執行 `thala-ctl preflight` 時補上拋棄式 `THALA_HOST_ROOT`（M5 起 preflight 是記入 ops 的 host 命令，ops hook 缺 host root 回 exit 4）；「Docker TCP 可連時拒絕並回 exit 3」的斷言不變，產品不變。

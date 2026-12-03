@@ -25,7 +25,10 @@ env:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    # 釘在與產品映像檔相同的 Ubuntu 24.04。ubuntu-latest 已是 26.04，其 curl 8.18.0 在 proxy CONNECT
+    # 被中止時不再回報本機位址（write-out 為 `:-1`），F-JPX2 的 proxy 拒絕歸屬因此必然失敗；產品面的
+    # 相容處理列在 docs/m5-exit-report.md 第 5 節，完成前不要改回 ubuntu-latest。
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0

@@ -814,12 +814,6 @@ fn s16_tier_trace_recorded_in_selection_trace() {
 
     let mut daemon = spawn_daemon_with_core_stderr(&runtime, &config)
         .expect("start real daemon with Core stderr log");
-    let core_log = Path::new(&runtime.paths.state_dir).join("core.log");
-    let log_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !core_log.is_file() && std::time::Instant::now() < log_deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(core_log.is_file(), "Core stderr log was not created");
     let (job_ref, trace) = tier_trace_for_claim_stage(
         &connection,
         &runtime,
@@ -1295,6 +1289,37 @@ fn s16_tier_trace_diagnostic_reports_terminal_job_without_candidate() {
         "{report}"
     );
 
+    // Missing Core logs must not prevent the remaining diagnostics from being assembled.
+    let missing_core_log = directory.path().join("missing-core.log");
+    let missing_core_stderr = read_core_stderr(&missing_core_log);
+    let missing_core_report = job_debug_report_with_logs(
+        &connection,
+        facts.claim.id.as_ref(),
+        "daemon diagnostic tail",
+        &missing_core_stderr,
+        &[directory.path()],
+    );
+    assert!(
+        missing_core_report.contains("result=failed/reason=output_invalid"),
+        "{missing_core_report}"
+    );
+    assert!(
+        missing_core_report.contains("launch_refused=true/reasons=[agent_model_ineligible]"),
+        "{missing_core_report}"
+    );
+    assert!(
+        missing_core_report.contains("daemon stderr tail:\ndaemon diagnostic tail"),
+        "{missing_core_report}"
+    );
+    assert!(
+        missing_core_report.contains("Core stderr tail:"),
+        "{missing_core_report}"
+    );
+    assert!(
+        missing_core_report.contains("Core stderr 不可讀取"),
+        "{missing_core_report}"
+    );
+
     // Scrub complete stderr lines before truncating the diagnostic tail. If the
     // tail starts inside a sensitive line, the marker can otherwise be cut off.
     let long_sensitive_line = format!("token={}\nfinal safe line", "x".repeat(5000));
@@ -1331,8 +1356,7 @@ fn job_debug_report(
 ) -> String {
     let daemon_stderr = common::daemon::stderr_text(daemon);
     let core_log = Path::new(&runtime.paths.state_dir).join("core.log");
-    let core_stderr = std::fs::read_to_string(&core_log)
-        .unwrap_or_else(|error| format!("<Core stderr 不可讀取：{error}>"));
+    let core_stderr = read_core_stderr(&core_log);
     job_debug_report_with_logs(
         connection,
         claim_id,
@@ -1345,6 +1369,11 @@ fn job_debug_report(
             &runtime.repo_dir,
         ],
     )
+}
+
+#[cfg(target_os = "linux")]
+fn read_core_stderr(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|error| format!("<Core stderr 不可讀取：{error}>"))
 }
 
 /// 啟動此測試專用 daemon 時安裝 stderr tee，Core 才會把實際 stderr 寫入 state_dir/core.log。

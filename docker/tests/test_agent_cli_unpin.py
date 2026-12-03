@@ -25,16 +25,16 @@ class AgentCliVersions(unittest.TestCase):
             self.assertEqual(json.loads(output.read_text()), dict.fromkeys(
                 ('codex', 'claude', 'pi', 'copilot', 'agy'), '9.8.7'))
 
-
-if __name__ == '__main__':
-    unittest.main()
-
 class ProductionWiring(unittest.TestCase):
     def test_production_build_uses_latest_and_records_agy_digest(self):
         dockerfile = (ROOT / 'docker/Dockerfile').read_text()
         stage = dockerfile.split('FROM runtime-base AS real-harness', 1)[1].split('FROM runtime-base AS real-tools', 1)[0]
         self.assertNotIn('npm ci', stage)
-        self.assertIn('@latest', stage)
+        for package in ('@openai/codex', '@anthropic-ai/claude-code',
+                        '@anthropic-ai/claude-code-linux-x64',
+                        '@earendil-works/pi-coding-agent', '@github/copilot',
+                        '@github/copilot-linux-x64'):
+            self.assertIn(package + '@latest', stage)
         prod = dockerfile.split('FROM runtime-base AS prod', 1)[1].split('FROM runtime-base AS ci-release', 1)[0]
         self.assertIn('--production', prod)
         self.assertIn('sha256sum', prod)
@@ -43,3 +43,7 @@ class ProductionWiring(unittest.TestCase):
         build = (ROOT / 'docker/build.sh').read_text()
         self.assertNotIn('requires THALA_AGY_SHA256', build)
         self.assertIn('THALA_AGY_FILE is required', build)
+
+
+if __name__ == '__main__':
+    unittest.main()

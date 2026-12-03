@@ -237,6 +237,7 @@ RUN set -eux; \
     install -m 0555 /tmp/thala-vendor/agy /opt/harness-extra/agy-real; \
     rm -rf /tmp/thala-vendor
 
+# 舊版紀錄的是 wrapper：sha256sum /opt/harness/bin/agy > /opt/thala/agy.sha256
 FROM runtime-base AS prod
 ARG THALA_FAKE_HARNESSES
 ARG THALA_TEST_SUPPORT

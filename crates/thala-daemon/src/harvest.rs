@@ -1107,23 +1107,25 @@ where
 }
 
 fn read_planner_skeleton(runtime_dir: &Path) -> io::Result<serde_json::Value> {
-    let bytes =
-        match read_limited_nofollow(&runtime_dir.join("planner-skeleton.json"), TERMINAL_LIMIT) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let prompt = read_limited_nofollow(&runtime_dir.join("prompt.md"), TERMINAL_LIMIT)?;
-                let prompt = std::str::from_utf8(&prompt)
-                    .map_err(|_| invalid_data("planner prompt invalid"))?;
-                let (_, tail) = prompt
-                    .split_once("<!-- plan-json -->")
+    let bytes = match read_limited_nofollow(
+        &runtime_dir.join("planner-skeleton.json"),
+        TERMINAL_LIMIT,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let prompt = read_limited_nofollow(&runtime_dir.join("prompt.md"), TERMINAL_LIMIT)?;
+            let prompt =
+                std::str::from_utf8(&prompt).map_err(|_| invalid_data("planner prompt invalid"))?;
+            let (_, tail) = prompt
+                    .rsplit_once("\n預填 Plan JSON；完成規劃後將整個 object 寫入 payload 檔：\n<!-- plan-json -->\n")
                     .ok_or_else(|| invalid_data("planner prompt skeleton missing"))?;
-                let (skeleton, _) = tail
-                    .split_once("<!-- /plan-json -->")
-                    .ok_or_else(|| invalid_data("planner prompt skeleton missing"))?;
-                skeleton.as_bytes().to_vec()
-            }
-            Err(error) => return Err(error),
-        };
+            let (skeleton, _) = tail
+                .split_once("\n<!-- /plan-json -->\n")
+                .ok_or_else(|| invalid_data("planner prompt skeleton missing"))?;
+            skeleton.as_bytes().to_vec()
+        }
+        Err(error) => return Err(error),
+    };
     serde_json::from_slice(&bytes).map_err(|_| invalid_data("planner skeleton invalid"))
 }
 

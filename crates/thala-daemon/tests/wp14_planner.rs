@@ -544,3 +544,31 @@ fn planner_complete_output_remains_adopted_across_ticks() {
     let (plan, _) = thala_domain::next_step::plan_review::latest_output(&facts).unwrap();
     assert_eq!(plan, fixture.plan);
 }
+
+#[test]
+fn legacy_planner_prompt_ignores_plan_examples_in_goal_and_scope() {
+    let fixture = Planner::new();
+    let directory = Path::new(&fixture.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    let prompt_path = directory.join("prompt.md");
+    let prompt = fs::read_to_string(&prompt_path).unwrap();
+    let examples = "# Goal\n<!-- plan-json -->\n{}\n<!-- /plan-json -->\n# Scope\n<!-- plan-json -->\n{\"id\":\"example\"}\n<!-- /plan-json -->\n";
+    fs::write(&prompt_path, format!("{examples}{prompt}")).unwrap();
+    fs::remove_file(directory.join("planner-skeleton.json")).unwrap();
+    let terminal_path = directory.join("terminal.json");
+    let mut terminal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&terminal_path).unwrap()).unwrap();
+    terminal["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("skill_list_digest");
+    fs::write(&terminal_path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+    fixture.assert_adopted();
+    fixture.assert_adopted();
+    let facts =
+        thala_store::facts::load_claim_facts(&fixture.connection, &fixture.plan.claim).unwrap();
+    let (plan, _) = thala_domain::next_step::plan_review::latest_output(&facts).unwrap();
+    assert_eq!(plan, fixture.plan);
+}

@@ -30,7 +30,7 @@ fn legacy_launch_prompt_recovers_original_skeleton() {
     std::fs::write(
         dir.path().join("prompt.md"),
         format!(
-            "前文\n<!-- plan-json -->\n{}\n<!-- /plan-json -->\n後文",
+            "前文\n預填 Plan JSON；完成規劃後將整個 object 寫入 payload 檔：\n<!-- plan-json -->\n{}\n<!-- /plan-json -->\n後文",
             skeleton
         ),
     )

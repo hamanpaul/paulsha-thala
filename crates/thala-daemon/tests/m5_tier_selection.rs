@@ -1287,6 +1287,31 @@ fn s16_tier_trace_diagnostic_reports_terminal_job_without_candidate() {
         !report.contains(&directory.path().display().to_string()),
         "{report}"
     );
+
+    // Scrub complete stderr lines before truncating the diagnostic tail. If the
+    // tail starts inside a sensitive line, the marker can otherwise be cut off.
+    let long_sensitive_line = format!("token={}\nfinal safe line", "x".repeat(5000));
+    let scrubbed_tail = diagnostic_tail(&scrub_diagnostic(&long_sensitive_line, &[]));
+    assert!(
+        !scrubbed_tail.contains(&"x".repeat(32)),
+        "sensitive value leaked from a truncated line: {scrubbed_tail}"
+    );
+    assert!(
+        scrubbed_tail.ends_with("final safe line"),
+        "{scrubbed_tail}"
+    );
+
+    let long_private_path = format!(
+        "{} {} suffix\nfinal safe line",
+        "p".repeat(5000),
+        directory.path().display()
+    );
+    let scrubbed_path_tail =
+        diagnostic_tail(&scrub_diagnostic(&long_private_path, &[directory.path()]));
+    assert!(
+        !scrubbed_path_tail.contains(&directory.path().display().to_string()),
+        "private path leaked from a truncated line: {scrubbed_path_tail}"
+    );
 }
 
 /// Job/dispatch diagnostics for failure messages (Linux fixture only).
@@ -1418,19 +1443,19 @@ fn job_debug_report_with_logs(
     out.push_str(&format!(
         "git_operations=[{}] view={view}\ndaemon stderr tail:\n{}\nCore stderr tail:\n{}",
         operations.unwrap_or_default(),
-        diagnostic_tail(daemon_stderr),
-        diagnostic_tail(core_stderr),
+        diagnostic_tail(&scrub_diagnostic(daemon_stderr, private_roots)),
+        diagnostic_tail(&scrub_diagnostic(core_stderr, private_roots)),
     ));
     scrub_diagnostic(&out, private_roots)
 }
 
 #[cfg(target_os = "linux")]
-fn diagnostic_tail(text: &str) -> &str {
+fn diagnostic_tail(text: &str) -> String {
     let mut start = text.len().saturating_sub(4096);
     while !text.is_char_boundary(start) {
         start += 1;
     }
-    &text[start..]
+    text[start..].to_owned()
 }
 
 #[cfg(target_os = "linux")]

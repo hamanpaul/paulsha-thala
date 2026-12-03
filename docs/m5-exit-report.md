@@ -91,7 +91,16 @@ owner 2026-12-03 裁決：不再追到全綠，上表未綠的項目列入 M6，
 | linux：`lifecycle::c8_d3_automatic_restore_with_periodic_workers_resumes_refresh` | 測試問題 | 60 秒到期時 promotion 仍是 Switched，候選 Core 才 crash 三次，還沒進到還原；那份 runner 特別慢（`release` 測試檔 1907 秒，其他 runner 是 1145、1249 秒）。本機同一測試 28 秒，綁單核 53 秒。列入 M6。 |
 | linux：`layout::tests::r105_f8_commit_under_shared_repository_0640_passes_startup_layout` | 產品問題，已修正 | 啟動時的共用 object 檢查把 git 自動維護的鎖檔 `objects/maintenance.lock`（0640）當成違規。runner 的 git 2.56.1 把自動維護放到背景，鎖檔留得較久；產品映像檔的 git 2.43.0 在 commit 進行中也看得到這個鎖檔（RC image 內連續 300 次 commit 的掃描中出現一次），所以 daemon 在 Core 執行 git 時重啟，有很低的機率啟動失敗一次，由 thala-init 重啟後恢復。修正：檢查略過 Core 擁有、檔名以 `.lock` 結尾、權限不超出 0644 的一般檔案，其餘照舊拒絕；規則寫回 `docs/m4-spec.md` 的共用 store 條文。 |
 
-linux 的 root-mode 與其後的步驟，到這個 PR 為止仍沒有在 runner 上執行過（前面的 test-support 步驟每次都有一個測試失敗）。
+加上鎖檔修正後的第二次 CI：linux 的 `test` 步驟通過（上一輪失敗的 `r105_f8…startup_layout` 與新增的兩個鎖檔測試都在這一步），container、policy 通過；另有兩個失敗：
+
+| 失敗的測試 | 判定 | 依據與處置 |
+|---|---|---|
+| windows：`m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch` | 測試問題 | 測試把 worker 的時鐘固定在每輪開始的時間，假 provider 的呼叫紀錄用即時時鐘；時間戳檢查只容許前後 1 秒，呼叫執行緒在負載下被延遲超過 1 秒時，紀錄被判無效、結果變成 MalformedReply。正式環境兩邊都用即時時鐘。這是從程式推得的機制，斷言沒有印出實際的結果值。列入 M6。 |
+| linux：`s16_tier_trace_recorded_in_selection_trace` | **根因未確認** | 預先放入的 build job 結束時沒有 candidate，之後的選模被拒絕；job 結束的原因沒有印出。runner 上四次執行失敗一次；在容器內以相同的 git 2.56.1 連跑 38 次、本機 24 次都通過，沒有找到產品缺陷的證據。owner 2026-12-03 裁決：加註後合併，列入 M6——先讓這個測試在失敗時印出 job 結束的原因。 |
+
+另外，以 git 2.56.1 在容器內連跑時，`r105_f8…startup_layout` 仍有 30 次中 2 次失敗：測試自己走訪 objects 的輔助函式撞到背景自動維護的鎖檔。這個測試的 git 呼叫已關閉自動維護，同條件 60 次全過。
+
+linux 的 root-mode 與其後的步驟，到這個 PR 為止仍沒有在 runner 上執行過（前面的 test-support 步驟每次都有一個測試失敗）。這一步在 runner 上要 50～80 分鐘，任何一個測試失敗就跳過其後九個步驟；把它拆開列入 M6。
 
 ## 附錄 A：T1 試跑問題回顧（截至 2026-11-17，歷史草稿原文）
 

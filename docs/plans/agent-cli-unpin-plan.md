@@ -14,3 +14,7 @@ owner 於 2026-12-03 核定做法 A：production 建置時取得最新版，agy 
 - [ ] 更新規格與 runbook，登記受影響既有測試。
 - [ ] 為每條 machine gate 驗收新增持久的自動化測試。
 - [ ] 執行 hygiene、unit 與 integration，提交 candidate。
+
+## 修復審查發現的證據
+
+`docker/tests/wp14b.py:103-116` 仍把 production 實際版本比對 CI lockfile 和固定 copilot 版本；`docker/tests/wp14b_cases.py:146-163` 將它用於 production F-IMG4。`crates/thala-daemon/tests/vendor_harness.rs:143-334` 仍要求預期 agy 雜湊、允許 URL 或缺席，與 `docker/build.sh:53-62` 的必填本機檔案政策衝突。`docker/tests/wp14b_regressions.py:564-590` 同樣保留舊輸入斷言。

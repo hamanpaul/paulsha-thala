@@ -91,7 +91,8 @@ def check_cancel_collection(results, requests):
     assert requests == [('claim_rejected',)], requests
 
 
-def check_versions(manifest, actual, lock, absent=(), locked_versions=None):
+def check_versions(manifest, actual, lock, absent=(), locked_versions=None,
+                   flavor="ci", agy_record=None, agy_actual=None):
     absent_set = set(absent) if isinstance(absent, (list, tuple, set)) else (set(absent.split(',')) if absent else set())
     assert absent_set <= {'agy', 'pi'}, ('only agy and pi may be absent', absent_set)
     expected_present = {'codex', 'claude', 'agy', 'pi', 'copilot'} - absent_set
@@ -100,6 +101,12 @@ def check_versions(manifest, actual, lock, absent=(), locked_versions=None):
     assert set(actual) == expected_present, (
         'actual binaries mismatch with absent label', set(actual), expected_present, absent_set)
     assert manifest == actual and all(manifest.values()), ('harness version drift', manifest, actual)
+    if flavor == 'prod':
+        assert not absent_set, ('production requires every harness', absent_set)
+        assert agy_record and re.fullmatch(r'[0-9a-f]{64}', agy_record), 'invalid agy digest'
+        assert agy_record == agy_actual, 'agy sha256 drift'
+        return
+    assert flavor == 'ci', ('unknown flavor', flavor)
     packages = lock['packages']
     dependencies = packages['']['dependencies']
     for name, package in (('codex', '@openai/codex'), ('claude', '@anthropic-ai/claude-code')):

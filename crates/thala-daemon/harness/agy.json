@@ -27,6 +27,6 @@
   "skill_support": "unknown",
   "skill_usage_reporting": false,
   "env_passthrough": ["NO_COLOR", "CI"],
-  "credential_files": [],
+  "credential_files": [".gemini/antigravity-cli/antigravity-oauth-token"],
   "dispatch_enabled": false
 }

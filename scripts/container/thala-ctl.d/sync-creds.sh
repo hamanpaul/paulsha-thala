@@ -25,6 +25,10 @@ thala_ctl_cred_source() {
 thala_ctl_cred_shape_check() {
   local harness="$1" src="$2"
   case "$harness" in
+    agy)
+      [[ -f "$src" && -r "$src" && ! -L "$src" && ! -L "${src%/*}" && -s "$src" ]] ||
+        thala_ctl_refused "agy 登入檔須為可讀且非空的一般檔"
+      ;;
     pi-vertex)
       if [[ ! -s "$src" ]]; then
         thala_ctl_refused "Vertex 憑證檔為空"
@@ -112,8 +116,9 @@ thala_ctl_sync_creds() {
   local dest_root="$THALA_HOST_ROOT/creds"
   thala_ctl_stable_dir "$dest_root" 0700
   chmod 0700 "$dest_root"
-  local -a names=(codex claude pi pi-vertex forge copilot)
+  local -a names=(codex claude pi pi-vertex forge copilot agy)
   declare -A primary=(
+    [agy]=".gemini/antigravity-cli/antigravity-oauth-token"
     [codex]="codex/auth.json"
     [claude]="claude/.credentials.json"
     [pi]="pi/key"
@@ -123,6 +128,7 @@ thala_ctl_sync_creds() {
     [jev]="jev/key"
   )
   declare -A alternate=(
+    [agy]="gemini/antigravity-cli/antigravity-oauth-token"
     [codex]=".codex/auth.json"
     [claude]=".claude/.credentials.json"
     [pi]=".pi/key"
@@ -140,10 +146,6 @@ thala_ctl_sync_creds() {
   )
   local name dest
   if [[ -n "$remove" ]]; then
-    if [[ "$remove" == "agy" ]]; then
-      thala_ctl_ok "agy 沒有 credential_files"
-      return 0
-    fi
     dest="$dest_root/${primary[$remove]:-}"
     if [[ -z "$dest" || "$dest" == "$dest_root/" ]]; then
       thala_ctl_usage "未知 harness $remove"
@@ -169,9 +171,6 @@ thala_ctl_sync_creds() {
     sync_all=1
   fi
   for name in "${harnesses[@]}"; do
-    if [[ "$name" == "agy" ]]; then
-      continue
-    fi
     if [[ -z "${primary[$name]:-}" ]]; then
       thala_ctl_usage "未知 harness $name"
     fi
@@ -188,8 +187,8 @@ thala_ctl_sync_creds() {
         thala_ctl_refused "copilot 憑證來源不存在"
       fi
       # jev 不在預設清單內，只會明確指定；缺來源時拒絕，避免回報假成功。
-      if [[ "$name" == jev ]]; then
-        thala_ctl_refused "jev 金鑰來源不存在"
+      if [[ "$name" == jev || ( "$name" == agy && "$sync_all" == 0 ) ]]; then
+        thala_ctl_refused "$name 憑證來源不存在"
       fi
       continue
     fi

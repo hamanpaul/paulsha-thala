@@ -1,0 +1,30 @@
+"""Production agent 版本紀錄不應依賴固定版本。"""
+import json
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+class AgentCliVersions(unittest.TestCase):
+    def test_records_changed_versions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            env = root / 'versions.env'
+            env.write_text('CODEX_VERSION=1.0.0\nCLAUDE_VERSION=1.0.0\nPI_VERSION=1.0.0\nCOPILOT_VERSION=1.0.0\nAGY_VERSION=1.0.0\n')
+            for name in ('codex', 'claude', 'pi', 'copilot', 'agy'):
+                binary = root / name
+                binary.write_text('#!/bin/sh\necho 9.8.7\n')
+                binary.chmod(0o755)
+            output = root / 'versions.json'
+            subprocess.run(['python3', str(ROOT / 'docker/generate-harness-versions.py'),
+                            '--versions-env', str(env), '--bin-dir', str(root),
+                            '--output', str(output), '--production'], check=True)
+            self.assertEqual(json.loads(output.read_text()), dict.fromkeys(
+                ('codex', 'claude', 'pi', 'copilot', 'agy'), '9.8.7'))
+
+
+if __name__ == '__main__':
+    unittest.main()

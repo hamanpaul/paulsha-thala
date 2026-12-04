@@ -1,0 +1,16 @@
+### Added
+
+- 兩個唯讀 CLI：`thala decision-queue` 與 `thala next-step --claim <CLAIM>`，輸出既有 monitor view 的 JSON；經 `thala-ctl exec` 呼叫時屬唯讀命令（issue 62 的一部分）。
+
+### Changed
+
+- ship candidate 的 integration gate 啟用 `thala-daemon/test-support` 測試（gate revision 2→3）；root-mode 與 Windows 測試仍由 GitHub CI 補驗。
+- CI：主機的 root-mode uid tests 步驟排除容器契約測試（`m4_wp8::`），這批測試由 container 工作在 image 內完整執行並核對數量。
+
+### Fixed
+
+- Core 讀取 facts 後、取代 Ready job 之前，該 job 已被啟動時，reconcile 不再因「只接受 Ready job」而失敗；改由下一輪重新推導，不重複派工。
+- agy 的額度用盡（Individual quota reached）判為週額度用盡並改派其他模型；單獨的 RESOURCE_EXHAUSTED 判為限流並等待。
+- claim 以 Done 結案後，寫入父子 claim 的終局 view；已結案的 view 不再因全域序號前進而顯示過期。
+
+（以上由 Thala 在 v0.0.1 正式環境中並行完成。）

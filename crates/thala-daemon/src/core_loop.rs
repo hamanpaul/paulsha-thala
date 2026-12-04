@@ -653,6 +653,40 @@ fn tick_elapsed(started: Instant, _config: &DaemonConfig) -> Duration {
     started.elapsed()
 }
 
+#[cfg(feature = "test-support")]
+type BeforeSupersedeHook = Box<dyn FnOnce(&Connection, &thala_domain::job::JobRef)>;
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static BEFORE_SUPERSEDE: std::cell::RefCell<Option<BeforeSupersedeHook>> = std::cell::RefCell::new(None);
+}
+
+/// 測試用入口：在 Core 準備 supersede 前執行一次注入的狀態變更。
+#[cfg(feature = "test-support")]
+pub fn process_claim_with_supersede_hook_for_test(
+    connection: &Connection,
+    config: &DaemonConfig,
+    git: &mut GitCli,
+    claim: &thala_domain::ids::ClaimId,
+    now: u64,
+    hook: impl FnOnce(&Connection, &thala_domain::job::JobRef) + 'static,
+) -> io::Result<()> {
+    BEFORE_SUPERSEDE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    let result = process_claim(
+        connection,
+        config,
+        "test-runtime",
+        JobIsolation::SameUidOptIn,
+        git,
+        claim,
+        now,
+    );
+    BEFORE_SUPERSEDE.with(|slot| {
+        slot.borrow_mut().take();
+    });
+    result
+}
+
 fn process_claim(
     connection: &Connection,
     config: &DaemonConfig,
@@ -722,6 +756,17 @@ fn process_claim(
     let mut step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => {
+            let mut closing = Vec::new();
+            if matches!(closure, thala_domain::closure::Closure::Done(_)) {
+                let mut statement = connection.prepare(
+                    "WITH RECURSIVE subtree(claim_id) AS (SELECT ?1 UNION ALL SELECT c.claim_id FROM claims c JOIN subtree s ON c.parent_claim_id = s.claim_id) SELECT c.claim_id FROM claims c JOIN subtree s ON c.claim_id = s.claim_id WHERE c.closure_kind IS NULL ORDER BY c.claim_id"
+                ).map_err(store_error)?;
+                closing = statement
+                    .query_map([claim.as_ref()], |row| row.get::<_, String>(0))
+                    .map_err(store_error)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(store_error)?;
+            }
             let closed = thala_store::write::close_claim_with_retention(
                 connection,
                 claim,
@@ -731,8 +776,11 @@ fn process_claim(
             );
             match closed {
                 Ok(()) => {
-                    if matches!(closure, thala_domain::closure::Closure::Done(_)) {
-                        persist_parent_close_view_after_retry(connection, claim, now)?;
+                    for id in closing {
+                        let id = thala_domain::ids::ClaimId::from(id);
+                        if let Err(error) = persist_terminal_view(connection, &id, now) {
+                            eprintln!("claim {id} 的終局 view 寫入失敗：{error}");
+                        }
                     }
                 }
                 Err(error) if matches!(closure, thala_domain::closure::Closure::Done(_)) => {
@@ -823,7 +871,18 @@ fn process_claim(
     }
     let reconciled = thala_domain::job::reconcile_pending_ready(&facts, &actions, &binding_actions);
     for old in &reconciled.supersede {
-        thala_store::write::supersede_ready_job(connection, old, now).map_err(store_error)?;
+        #[cfg(feature = "test-support")]
+        BEFORE_SUPERSEDE.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook(connection, old);
+            }
+        });
+        if !thala_store::write::supersede_ready_job_if_current(connection, old, now)
+            .map_err(store_error)?
+        {
+            // facts 已過期；下一輪重新推導，不能用舊結果派工。
+            return Ok(());
+        }
     }
     // A kept pending Ready row already is the job for its stage. Its effective ReadyJob only
     // carries the row's binding for the view, so dispatching it would add a second Ready row.
@@ -1972,21 +2031,12 @@ fn persist_parent_done_cascade_failure_view(
     Ok(())
 }
 
-/// A successful retry closes the claim before ordinary `Continue` projection runs. Refresh only
-/// the prior cascade-failure view so it cannot remain visible for a now-closed claim.
-fn persist_parent_close_view_after_retry(
+fn persist_terminal_view(
     connection: &Connection,
     claim: &thala_domain::ids::ClaimId,
     now: u64,
 ) -> io::Result<()> {
-    let prior = thala_store::facts::load_derived_view(connection, claim).map_err(store_error)?;
-    let Some(prior) = prior else { return Ok(()) };
-    if !prior
-        .rendered
-        .actions
-        .iter()
-        .any(|action| action.starts_with("目前受阻：父 claim 結案級聯失敗："))
-    {
+    if !claim_is_closed(connection, claim)? {
         return Ok(());
     }
     let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
@@ -10194,6 +10244,96 @@ mod cleanup {
                 })
                 .expect("parent merge intent");
             run_git_operation(connection, &mut fixture.cli, &approved, &merge).unwrap();
+        }
+
+        #[test]
+        fn done_persists_terminal_views_for_parent_and_child() {
+            let (mut fixture, connection, facts, form) = parent_with_child();
+            let child = ClaimId::from("wp16-parent+research");
+            let config = m4_fixture_config(&fixture, &facts);
+            std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+            std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+            advance_parent_to_merged(&mut fixture, &connection, &facts, &form);
+            let mut tips = TargetTipWatch::default();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            let views: Vec<_> = [&facts.claim.id, &child]
+                .iter()
+                .map(|id| {
+                    let view = thala_store::facts::load_derived_view(&connection, id)
+                        .unwrap()
+                        .expect("終局 view");
+                    assert!(view.closed);
+                    assert!(view.rendered.actions.is_empty());
+                    assert!(view.questions.is_empty());
+                    view
+                })
+                .collect();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            for view in views {
+                let after = thala_store::facts::load_derived_view(&connection, &view.claim)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(after.facts_seq, view.facts_seq);
+                assert_eq!(after.derived_unix, view.derived_unix);
+            }
+        }
+
+        #[test]
+        fn terminal_view_failure_does_not_stop_other_claims() {
+            let (mut fixture, connection, facts, form) = parent_with_child();
+            let mut other = ClaimFactsBuilder::new("zz-other").build();
+            for snapshot in other.snapshots.values_mut() {
+                *snapshot = thala_domain::snapshot::Snapshot::new(
+                    snapshot.kind,
+                    Seq(snapshot.observed_seq.0 + 100),
+                    snapshot.body.clone(),
+                )
+                .unwrap();
+            }
+            write_claim_facts_fixture(&connection, &other).unwrap();
+            let config = m4_fixture_config(&fixture, &facts);
+            std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+            std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+            advance_parent_to_merged(&mut fixture, &connection, &facts, &form);
+            connection.execute_batch("CREATE TEMP TRIGGER fail_terminal_view BEFORE INSERT ON derived_views WHEN NEW.claim_id = 'wp16-parent' BEGIN SELECT RAISE(ABORT, 'injected view failure'); END;").unwrap();
+            let mut tips = TargetTipWatch::default();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            assert!(
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+                    .unwrap()
+                    .claim
+                    .closure
+                    .is_some()
+            );
+            assert!(
+                thala_store::facts::load_derived_view(&connection, &other.claim.id)
+                    .unwrap()
+                    .is_some()
+            );
         }
 
         #[test]

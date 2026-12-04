@@ -851,7 +851,7 @@ fn claim_status(
         closed: view.closed,
         rendered: view.rendered,
         facts_seq: view.facts_seq,
-        view_stale: view.facts_seq.0 < current_seq,
+        view_stale: !view.closed && view.facts_seq.0 < current_seq,
         derived_unix: view.derived_unix,
         running_jobs,
         pending_launch,
@@ -1205,6 +1205,23 @@ mod tests {
         };
         persist_derived_view(&database, &view).expect("persist monitor view fixture");
         (root, database, claim, view)
+    }
+
+    #[test]
+    fn closed_view_remains_fresh_after_global_sequence_advances() {
+        let (root, database, claim, mut view) = fixture();
+        thala_store::write::cancel_claim(&database, &claim, "測試序號前進", 1_800_000_001, 0)
+            .unwrap();
+        let request = MonitorQuery::Status { claim: Some(claim) };
+        let query_status = || super::query(&database, &request, root.path(), root.path());
+        assert!(
+            matches!(query_status(), MonitorReply::Status(status) if status.claims[0].view_stale)
+        );
+        view.closed = true;
+        persist_derived_view(&database, &view).unwrap();
+        assert!(
+            matches!(query_status(), MonitorReply::Status(status) if !status.claims[0].view_stale)
+        );
     }
 
     #[test]

@@ -80,8 +80,8 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(
                 hashlib.sha256(output.read_bytes()).hexdigest(),
-                # 納入 agy harness 派工與登入檔設定後的無旗標基準。
-                "ffe6db48646b93a1aaa255b443733ce1b0794161f90ef092db9bbb94b9307d50",
+                # 納入 agy 額度與限流 markers 後的無旗標基準。
+                "eb4e22b6ea2d25eae024f2a3cf7ab0c3339fc2e839e7de53aaa294056acfcec0",
             )
             self.assertIsNone(json.loads(output.read_text(encoding="utf-8"))["forge"])
 

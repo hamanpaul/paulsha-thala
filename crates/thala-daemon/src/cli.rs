@@ -133,6 +133,19 @@ enum Commands {
         #[command(flatten)]
         output: OutputOptions,
     },
+    #[command(
+        about = "以 JSON 讀取待判斷問題佇列（claim 與問題）",
+        long_about = "以 JSON 陣列讀取 monitor decision queue；每項為 [claim, question]。"
+    )]
+    DecisionQueue,
+    #[command(
+        about = "以 JSON 讀取指定 claim 的下一步 view",
+        long_about = "以 JSON 讀取 monitor 下一步 view：claim、facts_seq、rendered、questions、progress、closed、derived_unix。"
+    )]
+    NextStep {
+        #[arg(long, value_name = "CLAIM", help = "claim id")]
+        claim: String,
+    },
     #[command(about = "讀取 job 的用量與派工選模紀錄")]
     Inspect {
         #[arg(long, value_name = "CLAIM")]
@@ -444,6 +457,16 @@ fn handle_command(
             } else {
                 json_output(&status)
             }
+        }
+        Commands::DecisionQueue => monitor_projection(config, MonitorQuery::DecisionQueue),
+        Commands::NextStep { claim } => {
+            validate_claim_id(&claim)?;
+            monitor_projection(
+                config,
+                MonitorQuery::NextStep {
+                    claim: ClaimId::from(claim),
+                },
+            )
         }
         Commands::Inspect { claim, job, output } => inspect_job(config, &claim, &job, output.text),
         Commands::Decide {
@@ -1034,6 +1057,35 @@ fn cancel(
             "claim": claim,
             "訊息": "已結案，取消要求已寫入",
         }))
+    }
+}
+
+fn monitor_projection(config: &DaemonConfig, query: MonitorQuery) -> Result<String, CliError> {
+    let request = MonitorRequest {
+        protocol: MonitorProtocolVersion(2),
+        query: query.clone(),
+    };
+    let reply = match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
+        Ok(reply) => reply,
+        Err(_) => {
+            let connection =
+                thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+                    .map_err(|_| CliError::Store)?;
+            crate::monitor::server::query(
+                &connection,
+                &query,
+                Path::new(&config.paths.state_dir),
+                Path::new(&config.paths.runtime_root),
+            )
+        }
+    };
+    match reply {
+        MonitorReply::DecisionQueue(view) => json_output(&view),
+        MonitorReply::NextStep(view) => json_output(&view),
+        MonitorReply::Error(MonitorError::NotFound) => {
+            Err(CliError::Rejected("找不到指定 claim 或下一步"))
+        }
+        _ => Err(CliError::Store),
     }
 }
 

@@ -41,7 +41,7 @@ if [[ "$target" == prod && "$test_support" == 1 ]]; then
 fi
 
 if [[ -n "${THALA_PI_URL:-}${THALA_PI_SHA256:-}" ]]; then
-  echo "THALA_PI_URL/THALA_PI_SHA256 are retired: pi is installed from docker/harness/package-lock.json" >&2
+  echo "THALA_PI_URL/THALA_PI_SHA256 are retired: production installs the current pi from npm at build time" >&2
   exit 2
 fi
 vendor_context=""

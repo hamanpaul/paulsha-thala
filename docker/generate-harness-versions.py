@@ -42,7 +42,7 @@ def main() -> int:
             if name == "copilot" and variable not in expected:
                 continue
             # agy is the only optional harness: O-02 vendor file absent (thala.harness-absent).
-            # pi is installed from docker/harness/package-lock.json like codex and claude.
+            # production 的 agent CLI 在建置時安裝當下最新版；CI 仍依 docker/harness/package-lock.json 的固定版本。
             if name != "agy" or args.production:
                 raise SystemExit(f"required harness binary missing: {bin_path}")
             continue

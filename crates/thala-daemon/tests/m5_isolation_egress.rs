@@ -1145,7 +1145,7 @@ fn m5_iso4_agent_exited_rejection_survives_doctor_rewrite_and_daemon_restart() {
             thala_daemon::monitor::client::request(
                 &config.paths.monitor_endpoint,
                 &MonitorRequest {
-                    protocol: MonitorProtocolVersion(2),
+                    protocol: MonitorProtocolVersion(3),
                     query: MonitorQuery::Doctor,
                 },
             ),

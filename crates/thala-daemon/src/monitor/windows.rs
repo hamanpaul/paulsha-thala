@@ -916,7 +916,7 @@ mod tests {
         let mut client = crate::platform::windows_pipe::open_client_pipe(&endpoint)
             .expect("connect active monitor client");
         let request = thala_domain::projection::MonitorRequest {
-            protocol: thala_domain::projection::MonitorProtocolVersion(2),
+            protocol: thala_domain::projection::MonitorProtocolVersion(3),
             query: thala_domain::projection::MonitorQuery::Events {
                 after: thala_domain::projection::MonitorCursor(0),
                 limit: 0,

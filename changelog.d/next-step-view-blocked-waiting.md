@@ -1,0 +1,2 @@
+- NextStepView 新增 additive、optional 欄位 `blocked_reasons`（同一次推導的 `NextAction::Blocked` 原因集合）與 `waiting_conditions`（同一次推導的 `NextAction::Waiting` 條件集合）；無受阻或等待時省略。monitor 的 status 與 next_step 回覆直接帶出，monitor 不新增推導邏輯。
+- monitor 協定版本由 2 提高為 3（`NextStepView` 帶 `deny_unknown_fields`，舊 client 無法解析新欄位）；舊版本請求收到 `ProtocolMismatch`。

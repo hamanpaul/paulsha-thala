@@ -30,6 +30,12 @@ pub struct NextStepView {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub selection_traces:
         std::collections::BTreeMap<crate::ids::StageId, crate::resource::FallbackTrace>,
+    /// 同一次推導中所有 `NextAction::Blocked` 的結構化原因；無受阻時省略（monitor 協定 3 起）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reasons: Option<Vec<BlockedReason>>,
+    /// 同一次推導中所有 `NextAction::Waiting` 的等待條件；無等待時省略（monitor 協定 3 起）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_conditions: Option<Vec<WaitingCondition>>,
 }
 
 pub type RequestedAction = Result<Box<NextAction>, NonEmptyString>;
@@ -110,7 +116,25 @@ pub enum WorkflowProgress {
 }
 
 pub fn next_step_view(step: &NextStep) -> NextStepView {
+    let blocked: Vec<BlockedReason> = step
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::Blocked { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    let waiting: Vec<WaitingCondition> = step
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::Waiting(condition) => Some(condition.clone()),
+            _ => None,
+        })
+        .collect();
     NextStepView {
+        blocked_reasons: (!blocked.is_empty()).then_some(blocked),
+        waiting_conditions: (!waiting.is_empty()).then_some(waiting),
         actions: step.actions().iter().map(action_label).collect(),
         selection_traces: step.selection_traces.clone(),
         action_attempts: step

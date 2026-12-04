@@ -245,6 +245,8 @@ fn persist_answerable_question(connection: &Connection, claim: &str) {
         rendered: NextStepView {
             actions: vec!["請主 agent 處理阻塞：job 輸入資料不可用".to_owned()],
             action_attempts: vec![None],
+            blocked_reasons: None,
+            waiting_conditions: None,
             selection_traces: BTreeMap::new(),
         },
         questions: vec![Question::ResolveBlocked(

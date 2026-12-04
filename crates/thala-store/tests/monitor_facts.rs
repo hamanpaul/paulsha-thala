@@ -32,6 +32,8 @@ fn derived_view(
             selection_traces: Default::default(),
             actions: actions.iter().map(|value| (*value).to_owned()).collect(),
             action_attempts: vec![None; actions.len()],
+            blocked_reasons: None,
+            waiting_conditions: None,
         },
         questions: Vec::new(),
         progress: WorkflowProgress::Criteria {

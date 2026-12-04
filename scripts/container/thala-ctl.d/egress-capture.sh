@@ -402,31 +402,42 @@ thala_ctl_egress_capture_spawn() {
     set -o pipefail
     pid_file="$1"; jsonl="$2"; token="$3"; session="$4"; source="$5"; container="$6"; shift 6
     stderr_fifo="$jsonl.$token.stderr.fifo"
+    pipeline_result="$jsonl.$token.pipeline.result"
+    filter_result="$jsonl.$token.filter.result"
     exec 2>>"$jsonl.$token.stderr"
     python3 -c '\''import os, sys; os.mkfifo(sys.argv[1])'\'' "$stderr_fifo"
     stop_capture() {
       trap "" TERM INT
       local pipeline_status=0 filter_status=0
-      wait "$pipeline_pid" || pipeline_status=$?
-      wait "$filter_pid" || filter_status=$?
+      wait "$pipeline_pid" || true
+      [[ -f "$pipeline_result" ]] && pipeline_status="$(<"$pipeline_result")" || pipeline_status=1
+      [[ "$pipeline_status" == 0 ]] || pipeline_status=1
+      wait "$filter_pid" || true
+      [[ -f "$filter_result" ]] && filter_status="$(<"$filter_result")" || filter_status=1
+      [[ "$filter_status" == 0 ]] || filter_status=1
       if [[ "$pipeline_status" -eq 0 && "$filter_status" -eq 0 ]]; then
         printf "complete\n" >"$jsonl.$token.drained"
       else
         printf "capture drain unproven\n" >&2
       fi
-      rm -f -- "$stderr_fifo"
+      rm -f -- "$stderr_fifo" "$pipeline_result" "$filter_result"
       exit 0
     }
     trap stop_capture TERM INT
-    (trap "" TERM INT; thala_ctl_egress_capture_filter_stderr "$jsonl.$token.stderr.pending" <"$stderr_fifo" >>"$jsonl.$token.stderr") &
+    (trap "" TERM INT; thala_ctl_egress_capture_filter_stderr "$jsonl.$token.stderr.pending" <"$stderr_fifo" >>"$jsonl.$token.stderr"; printf "%s\n" "$?" >"$filter_result") &
     filter_pid=$!
     printf "%s\n" "$$" >"$pid_file"
-    "$@" </dev/null 2>"$stderr_fifo" | thala_ctl_egress_capture_decode "$session" "$source" "$container" >>"$jsonl" &
+    # 由不受停止訊號中斷的子 shell 保存 pipefail 結果，避免 trap 重複 wait 失去狀態。
+    (
+      trap : TERM INT
+      "$@" </dev/null 2>"$stderr_fifo" | thala_ctl_egress_capture_decode "$session" "$source" "$container" >>"$jsonl"
+      printf "%s\n" "$?" >"$pipeline_result"
+    ) &
     pipeline_pid=$!
     wait "$pipeline_pid"
     status=$?
     wait "$filter_pid"
-    rm -f -- "$stderr_fifo"
+    rm -f -- "$stderr_fifo" "$pipeline_result" "$filter_result"
     # 正常 stop 經 TERM/INT trap 收尾；自行結束（即使 rc=0）代表擷取已中斷。
     printf "capture pipeline exited unexpectedly (status=%s)\n" "$status" >&2
     exit "$status"

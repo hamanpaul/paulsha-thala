@@ -919,6 +919,7 @@ fn question_is_offered(question: &Question) -> bool {
 
 fn question_label(question: &Question) -> String {
     match question {
+        Question::SplitPlan { .. } => "plan 的 sizing_not_green 且未授權拆分子 claim；請主 agent 拆分並撤回此 claim，或回答 approve 繼續原 plan（仍須通過適用的 plan review）".into(),
         Question::ResolveBlocked(BlockedReason::RetryExhausted(stage)) => format!(
             "目前受阻：job {stage} 已達重試上限；重試已耗盡，回答無法解除。\
              可撤回（`thala cancel`），或由 owner 以 `thala submit --revise-authorization` 調整授權的 retry_limit 後重新評估"

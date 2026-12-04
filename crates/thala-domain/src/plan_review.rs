@@ -48,6 +48,23 @@ pub fn subject(plan: &Plan) -> EvidenceSubject {
     }
 }
 
+pub fn sizing_resolution(plan: &Plan) -> String {
+    format!("sizing:{}@{}:{}", plan.id, plan.revision, Digest::of(plan))
+}
+
+pub fn sizing_needs_answer(facts: &ClaimFacts, plan: &Plan) -> bool {
+    let auth = facts
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&facts.authorization);
+    plan.planning_risk.sizing_not_green
+        && auth.child_claim_allowance.is_none()
+        && !facts.decisions.iter().any(|decision| {
+            decision.claim.as_ref() == Some(&facts.claim.id)
+                && matches!(&decision.kind, DecisionKind::BlockedResolved { reason_resolved } if reason_resolved == &sizing_resolution(plan))
+        })
+}
+
 fn seed(plan: &Plan) -> BTreeMap<String, Digest> {
     BTreeMap::from([(
         format!("plan:{}@{}", plan.id, plan.revision),
@@ -126,6 +143,16 @@ pub fn latest_review<'a>(facts: &'a ClaimFacts, plan: &Plan) -> Option<&'a Evide
 
 pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<Vec<Producer>> {
     let (plan, planner) = latest_output(facts)?;
+    if plan.spec_version == facts.spec.version
+        && plan.workflow == facts.workflow.identity()
+        && sizing_needs_answer(facts, &plan)
+    {
+        return Some(vec![Producer::Ask(Question::SplitPlan {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            digest: Digest::of(&plan),
+        })]);
+    }
     if !plan.planning_risk.is_high() || !facts.authorization.require_plan_review_on_risk
         || plan.spec_version != facts.spec.version || plan.workflow != facts.workflow.identity()
         || facts.decisions.iter().any(|d| matches!(&d.kind, DecisionKind::PlanAdopted { plan: id, revision, .. } if id == &plan.id && *revision == plan.revision))

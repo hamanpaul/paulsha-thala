@@ -738,6 +738,38 @@ fn m5_egr_capture_stop_drains_under_single_cpu_scheduling() {
     }
 }
 
+// 擷取來源在停止時回報失敗，不能以 decoder 成功結束冒充已排空。
+#[test]
+fn m5_egr_capture_stop_rejects_failed_source() {
+    let env = StubEnv::new();
+    create_executable(
+        &env.bin_dir.join("conntrack"),
+        r#"#!/usr/bin/env bash
+if [[ "$*" == *--version* ]]; then echo fixture; exit 0; fi
+exec python3 -c 'import signal, time
+signal.signal(signal.SIGTERM, lambda *_: exit(7))
+signal.signal(signal.SIGINT, lambda *_: exit(7))
+while True: time.sleep(1)'
+"#,
+    );
+    let started = env.run_ctl(&["m5", "egress-capture", "start"]);
+    assert!(started.status.success(), "{started:?}");
+    let dir = env.thala_host_root.join("audit/egress");
+    let state = fs::read_to_string(dir.join(".state")).unwrap();
+    let session = state
+        .lines()
+        .find_map(|line| line.strip_prefix("session="))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let stopped = env.run_ctl(&["m5", "egress-capture", "stop"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    let stderr = fs::read_to_string(dir.join(format!("{session}.jsonl.conntrack.stderr"))).unwrap();
+    assert!(stderr.contains("capture drain unproven"), "{stderr}");
+    assert!(!dir
+        .join(format!("{session}.jsonl.conntrack.drained"))
+        .exists());
+}
+
 #[test]
 fn m5_egr_capture_preserves_tshark_near_match_bytes_and_verdict_fails_closed() {
     for (name, diagnostic) in [

@@ -1,6 +1,10 @@
 policy_profile: flat
 policy_version: 1.0.19
 tier: shareable
+secret_scan:
+  allow:
+    # m5_tier_selection 的診斷測試以合成路徑 /home/fixture 驗證輸出會遮蔽家目錄；不是真實的個人路徑（dogfood 第一批 #73，2026-12-04）。
+    - "crates/thala-daemon/tests/m5_tier_selection.rs"
 code_paths:
   - ".project-policy.yml"
   - "VERSION"

@@ -118,9 +118,16 @@ jobs:
           monitor_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "monitor" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
           # F-COP6 cross-job denial test lives in the thala_daemon lib unit-test binary (cred_grant::tests).
           cred_grant_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "thala_daemon" and .profile.test == true and .executable != null) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
-          if [[ -z "$uid_exe" || ! -x "$uid_exe" || -z "$uid_daemon_exe" || ! -x "$uid_daemon_exe" || -z "$trust_exe" || ! -x "$trust_exe" || -z "$worktree_exe" || ! -x "$worktree_exe" || -z "$skills_exe" || ! -x "$skills_exe" || -z "$monitor_exe" || ! -x "$monitor_exe" || -z "$cred_grant_exe" || ! -x "$cred_grant_exe" ]]; then
-            echo "Could not locate all root-mode test executables (uid, uid_daemon, trust, worktree, skills, monitor, and thala_daemon lib cred_grant)"
+          # M4 WP8 與 F-ISO10 root-mode 測試透過 PROBE_BINARY（/opt/thala/bin/thala-isolation-probe）啟動隔離探針；
+          # 從同一次建置取得非 test 二進位（profile.test == false），安裝為 root:root 0555 供降權租約 UID 執行。
+          probe_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "thala-isolation-probe" and (.target.kind | index("bin")) and .profile.test == false and .executable != null) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
+          if [[ -z "$uid_exe" || ! -x "$uid_exe" || -z "$uid_daemon_exe" || ! -x "$uid_daemon_exe" || -z "$trust_exe" || ! -x "$trust_exe" || -z "$worktree_exe" || ! -x "$worktree_exe" || -z "$skills_exe" || ! -x "$skills_exe" || -z "$monitor_exe" || ! -x "$monitor_exe" || -z "$cred_grant_exe" || ! -x "$cred_grant_exe" || -z "$probe_exe" || ! -x "$probe_exe" ]]; then
+            echo "Could not locate all root-mode test executables and thala-isolation-probe (uid, uid_daemon, trust, worktree, skills, monitor, thala_daemon lib cred_grant, thala-isolation-probe)"
             cat cargo-test-build.stderr
+            exit 1
+          fi
+          if ! sudo install -d -o root -g root -m 0755 /opt/thala /opt/thala/bin || ! sudo install -o root -g root -m 0555 "$probe_exe" /opt/thala/bin/thala-isolation-probe; then
+            echo "Could not install thala-isolation-probe to /opt/thala/bin/thala-isolation-probe"
             exit 1
           fi
           sudo groupadd --gid 23003 thala-test-core

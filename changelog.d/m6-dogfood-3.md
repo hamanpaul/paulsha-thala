@@ -6,6 +6,7 @@
 
 - ship candidate 的 integration gate 啟用 `thala-daemon/test-support` 測試（gate revision 2→3）；root-mode 與 Windows 測試仍由 GitHub CI 補驗。
 - CI：主機的 root-mode uid tests 步驟排除容器契約測試（`m4_wp8::`），這批測試由 container 工作在 image 內完整執行並核對數量。
+- planner 的 plan 標記規模過大（sizing_not_green）而授權沒有子 claim 的拆分額度時，先詢問主 agent：自行拆分並撤回，或回答 approve 繼續原 plan；不再直接派出 plan review 與 build（issue 82 的第一部分）。
 
 ### Fixed
 

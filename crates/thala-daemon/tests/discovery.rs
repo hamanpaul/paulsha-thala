@@ -770,8 +770,11 @@ fn s11_12_agy_discover_reports_unknown_login_honestly() {
         .discover(&table, &runner, &[], std::path::Path::new(""));
 
     assert_eq!(record.login, LoginState::Unknown);
-    assert!(!table.dispatch_enabled);
-    assert!(record.available_models.is_empty());
+    // dogfood #77 起 agy 出貨表啟用派工並列出模型；discover 仍不從版本輸出猜登入狀態，
+    // 可用模型就是出貨表登錄的模型。
+    assert!(table.dispatch_enabled);
+    assert!(!table.models.is_empty());
+    assert_eq!(record.available_models, table.models);
 }
 
 struct OutcomeSequence(Mutex<VecDeque<CommandOutcome>>);
@@ -1153,7 +1156,8 @@ fn s8_2_dispatch_launch_argv_excludes_prompt_content_and_prompt_path() {
         .iter()
         .filter(|table| table.dispatch_enabled)
         .collect::<Vec<_>>();
-    assert_eq!(dispatch_tables.len(), 2);
+    // dogfood #77 起 agy 也可派工（codex、claude、agy）。
+    assert_eq!(dispatch_tables.len(), 3);
     for table in dispatch_tables {
         let mut launch = launch_record(
             &runtime,
@@ -1214,7 +1218,8 @@ fn s8_2_dispatch_launch_argv_excludes_prompt_content_and_prompt_path() {
                 "--add-dir",
                 skill_mount.as_str(),
             ],
-            HarnessKind::Agy => unreachable!("agy cannot dispatch"),
+            // 提示由 agy wrapper 從 stdin 讀入後接在 -p 之後，argv 不含提示內容或路徑。
+            HarnessKind::Agy => vec!["--model", model, "--output-format", "stream-json", "-p"],
         };
         assert_eq!(
             argv,
@@ -1228,11 +1233,15 @@ fn s8_2_non_dispatch_prompt_placeholder_expands_to_path_without_reading_file() {
     let runtime = TestRuntime::new().unwrap();
     let prompt_path = runtime.root.path().join("prompt-does-not-exist.md");
     let prompt_file = prompt_path.to_string_lossy().into_owned();
-    let table = harness_tables()
+    let mut table = harness_tables()
         .unwrap()
         .into_iter()
         .find(|table| table.harness == HarnessKind::Agy)
         .unwrap();
+    // dogfood #77 起出貨表已沒有「停派且以 {prompt} 傳路徑」的 harness；以 agy 表的副本模擬停派表，
+    // 保留原測試意圖：停派表的 {prompt} 只展開成路徑，不讀檔。
+    table.dispatch_enabled = false;
+    table.launch_argv = vec!["--model".into(), "{model}".into(), "{prompt}".into()];
     assert!(!table.dispatch_enabled);
     let mut launch = launch_record(
         &runtime,
@@ -2552,7 +2561,13 @@ fn e4_shipped_codex_and_claude_declare_materialized_skills_and_permission_flags(
                     .any(|pair| pair == ["--add-dir", "{skills}"]));
             }
             HarnessKind::Agy => {
-                assert!(!table.dispatch_enabled);
+                // dogfood #77：agy 可派工，身分取 stream-json 的 init 事件，只授予單一登入檔。
+                assert!(table.dispatch_enabled);
+                assert_eq!(table.identity_pointer.as_deref(), Some("/init/model"));
+                assert_eq!(
+                    table.credential_files,
+                    vec![".gemini/antigravity-cli/antigravity-oauth-token".to_owned()]
+                );
             }
         }
     }

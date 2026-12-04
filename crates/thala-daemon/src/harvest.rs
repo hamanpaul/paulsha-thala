@@ -1152,6 +1152,10 @@ fn complete_planner_owned_fields(
             .get(field)
             .ok_or_else(|| invalid_data("planner skeleton field missing"))?;
         match payload.get(field) {
+            // gate_pins 是集合：planner 只改了順序時不算不一致，改回骨架的順序。
+            Some(value) if field == "gate_pins" && same_gate_pin_set(value, expected) => {
+                payload.insert(field.to_owned(), expected.clone());
+            }
             Some(value) if value != expected => {
                 return Err(invalid_data("planner owned field mismatch"))
             }
@@ -1162,6 +1166,21 @@ fn complete_planner_owned_fields(
         }
     }
     Ok(())
+}
+
+fn same_gate_pin_set(value: &serde_json::Value, expected: &serde_json::Value) -> bool {
+    let (Some(value), Some(expected)) = (value.as_array(), expected.as_array()) else {
+        return false;
+    };
+    let canonical = |items: &Vec<serde_json::Value>| {
+        let mut keys = items
+            .iter()
+            .map(|item| item.to_string())
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    };
+    value.len() == expected.len() && canonical(value) == canonical(expected)
 }
 
 fn planner_plan_output(

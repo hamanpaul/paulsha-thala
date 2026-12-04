@@ -2,7 +2,7 @@
 
 ## 根因與證據
 
-`egress-capture.sh` 的主流程等待 pipeline，TERM／INT trap 又等待相同 PID；程序群組停止時，子行程可能先退出，Bash 的第一個 wait 已取走其狀態，trap 的 wait 因而無法取得成功狀態。原始位置為第 410、411、426 行；既有 dogfood 紀錄見 `m5-exit-report.md`。修正前執行 `cargo test -p thala-daemon --test m5_egress_capture_scripts m5_egr_capture_stop_drains_under_single_cpu_scheduling -- --nocapture`，單 CPU 重複停止時失敗，conntrack stderr 為 `capture drain unproven`。這證實競爭現象，但尚不能單憑此結果證明是哪一次 wait 取走狀態。
+`egress-capture.sh` 的主流程等待 pipeline，TERM／INT trap 又等待相同 PID；程序群組停止時，子行程可能先退出；推測 Bash 的第一個 wait 已取走其狀態，使 trap 的 wait 無法取得成功狀態。原始位置為第 410、411、426 行；既有 dogfood 紀錄見 `m5-exit-report.md`。修正前執行 `cargo test -p thala-daemon --test m5_egress_capture_scripts m5_egr_capture_stop_drains_under_single_cpu_scheduling -- --nocapture`，單 CPU 重複停止時失敗，conntrack stderr 為 `capture drain unproven`。這證實競爭現象，但未記錄各次 wait 的退出碼，無法確認是哪個子行程的狀態被取走。首次只保存 pipeline 結果的修正仍重現，加入 stderr 過濾程序結果保存後測試通過。
 
 ## 工作項目
 

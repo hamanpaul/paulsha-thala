@@ -65,7 +65,11 @@ pub(crate) fn revoke_cache(cache_dir: &Path) -> io::Result<()> {
 
 /// Container source paths use §3.3 names; the command tables describe paths inside HOME.
 pub(crate) fn credential_home_path(relative: &Path) -> PathBuf {
-    for (source, destination) in [("codex", ".codex"), ("claude", ".claude")] {
+    for (source, destination) in [
+        ("codex", ".codex"),
+        ("claude", ".claude"),
+        ("gemini", ".gemini"),
+    ] {
         if let Ok(suffix) = relative.strip_prefix(source) {
             return if suffix.as_os_str().is_empty() {
                 PathBuf::from(destination)
@@ -89,7 +93,11 @@ pub fn missing_config_source_files(
                 return true;
             };
             if config.deployment == crate::config::DeploymentKind::Container {
-                for (home, source) in [(".codex", "codex"), (".claude", "claude")] {
+                for (home, source) in [
+                    (".codex", "codex"),
+                    (".claude", "claude"),
+                    (".gemini", "gemini"),
+                ] {
                     if let Ok(suffix) = relative.strip_prefix(home) {
                         relative = Path::new(source).join(suffix);
                         break;

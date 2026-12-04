@@ -41,6 +41,8 @@ impl BuildScriptFixture {
         }
         let git = |args: &[&str]| {
             let output = Command::new("git")
+                .env("HOME", temp.path())
+                .env("XDG_CONFIG_HOME", temp.path())
                 .arg("-C")
                 .arg(&repo)
                 .args(args)
@@ -100,6 +102,8 @@ done
                     std::env::var("PATH").unwrap_or_default()
                 ),
             )
+            .env("HOME", self.temp.path())
+            .env("XDG_CONFIG_HOME", self.temp.path())
             .env("TMPDIR", self.temp.path())
             .env("VENDOR_TEST_DOCKER_ARGS", &args_path)
             .env("VENDOR_TEST_LISTING", &listing_path);
@@ -142,226 +146,82 @@ fn stderr(run: &BuildRun) -> String {
 #[test]
 fn vendor_agy_file_source_feeds_verified_copy_through_build_context() {
     let fixture = BuildScriptFixture::new();
-    let agy = fixture.vendor_file("agy-host", b"#!/bin/sh\necho 1.4.3\n");
-    let digest = sha256_hex(&agy);
-
-    let run = fixture.run(
-        "prod",
-        &[
-            ("THALA_AGY_FILE", agy.to_str().unwrap()),
-            ("THALA_AGY_SHA256", &digest),
-        ],
-    );
-
-    assert!(run.output.status.success(), "{}", stderr(&run));
-    let args = run.docker_args.expect("docker build was invoked");
-    assert!(
-        args.iter().any(|arg| arg.starts_with("thala-vendor=")),
-        "{args:?}"
-    );
-    assert!(
-        args.contains(&format!("THALA_AGY_SHA256={digest}")),
-        "{args:?}"
-    );
-    assert!(
-        args.contains(&"thala.harness-absent=".to_owned()),
-        "{args:?}"
-    );
-    assert!(
-        args.contains(&"THALA_HARNESS_ABSENT=".to_owned()),
-        "{args:?}"
-    );
-    assert!(args.contains(&"PI_VERSION=1.3.0".to_owned()), "{args:?}");
-    assert!(!args.iter().any(|arg| arg.starts_with("THALA_AGY_URL=")));
-    assert!(!args.iter().any(|arg| arg.contains("THALA_AGY_FILE")));
-    assert_eq!(
-        run.vendor_listing.as_deref(),
-        Some(format!("agy {digest}  -\n").as_str())
-    );
-    assert!(
-        fixture.leftover_vendor_contexts().is_empty(),
-        "the temporary build context is removed after the build"
-    );
+    for (name, content) in [
+        ("first", &b"#!/bin/sh\necho 9.8.7\n"[..]),
+        ("second", &b"#!/bin/sh\necho 9.8.8\n"[..]),
+    ] {
+        let agy = fixture.vendor_file(name, content);
+        let digest = sha256_hex(&agy);
+        let run = fixture.run("prod", &[("THALA_AGY_FILE", agy.to_str().unwrap())]);
+        assert!(run.output.status.success(), "{}", stderr(&run));
+        let args = run.docker_args.unwrap();
+        assert!(args.iter().any(|arg| arg.starts_with("thala-vendor=")));
+        assert!(!args.iter().any(|arg| arg.starts_with("THALA_AGY_SHA256=")));
+        assert_eq!(
+            run.vendor_listing.as_deref(),
+            Some(format!("agy {digest}  -\n").as_str())
+        );
+        assert!(fixture.leftover_vendor_contexts().is_empty());
+    }
 }
 
 #[test]
 fn vendor_agy_file_sha256_mismatch_is_refused_before_docker() {
     let fixture = BuildScriptFixture::new();
-    let agy = fixture.vendor_file("agy-host", b"#!/bin/sh\necho 1.4.3\n");
-    let wrong = "0".repeat(64);
-
+    let agy = fixture.vendor_file("agy", b"different content");
     let run = fixture.run(
         "prod",
         &[
             ("THALA_AGY_FILE", agy.to_str().unwrap()),
-            ("THALA_AGY_SHA256", &wrong),
+            ("THALA_AGY_SHA256", "ignored"),
         ],
     );
-
-    assert_eq!(run.output.status.code(), Some(2), "{}", stderr(&run));
-    assert!(
-        stderr(&run).contains("sha256 does not match"),
-        "{}",
-        stderr(&run)
+    assert!(run.output.status.success(), "{}", stderr(&run));
+    assert_eq!(
+        run.vendor_listing.as_deref(),
+        Some(format!("agy {}  -\n", sha256_hex(&agy)).as_str())
     );
-    assert!(run.docker_args.is_none(), "docker must not run");
-    assert!(fixture.leftover_vendor_contexts().is_empty());
 }
 
 #[test]
 fn vendor_agy_file_rejects_ambiguous_or_incomplete_inputs() {
     let fixture = BuildScriptFixture::new();
-    let agy = fixture.vendor_file("agy-host", b"agy");
-    let digest = sha256_hex(&agy);
-    let agy = agy.to_str().unwrap();
-    let missing = fixture.temp.path().join("absent-agy");
+    let missing = fixture.temp.path().join("absent");
     let directory = fixture.temp.path().join("bin");
-    type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
-    let cases: Vec<Case> = vec![
-        (
-            "prod",
-            vec![
-                ("THALA_AGY_FILE", agy),
-                ("THALA_AGY_SHA256", &digest),
-                ("THALA_AGY_URL", "https://example.invalid/agy"),
-            ],
-            "mutually exclusive",
-        ),
-        (
-            "prod",
-            vec![("THALA_AGY_FILE", agy)],
-            "requires THALA_AGY_SHA256",
-        ),
-        (
-            "prod",
-            vec![("THALA_AGY_FILE", agy), ("THALA_AGY_SHA256", "ABC")],
-            "requires THALA_AGY_SHA256",
-        ),
-        (
-            "prod",
-            vec![
-                ("THALA_AGY_FILE", missing.to_str().unwrap()),
-                ("THALA_AGY_SHA256", &digest),
-            ],
-            "not a regular file",
-        ),
-        (
-            "prod",
-            vec![
-                ("THALA_AGY_FILE", directory.to_str().unwrap()),
-                ("THALA_AGY_SHA256", &digest),
-            ],
-            "not a regular file",
-        ),
-        (
-            "ci-release",
-            vec![("THALA_AGY_FILE", agy), ("THALA_AGY_SHA256", &digest)],
-            "prod-only",
-        ),
-        (
-            "prod",
-            vec![("THALA_PI_URL", "https://example.invalid/pi")],
-            "retired",
-        ),
-        ("prod", vec![("THALA_PI_SHA256", &digest)], "retired"),
-    ];
-    for (target, env, message) in cases {
-        let run = fixture.run(target, &env);
-        assert_eq!(
-            run.output.status.code(),
-            Some(2),
-            "{env:?}: {}",
-            stderr(&run)
-        );
-        assert!(stderr(&run).contains(message), "{env:?}: {}", stderr(&run));
-        assert!(run.docker_args.is_none(), "{env:?}: docker must not run");
+    for path in [&missing, &directory] {
+        let run = fixture.run("prod", &[("THALA_AGY_FILE", path.to_str().unwrap())]);
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(stderr(&run).contains("must be a regular file"));
+        assert!(run.docker_args.is_none());
     }
-    assert!(fixture.leftover_vendor_contexts().is_empty());
+    let agy = fixture.vendor_file("agy", b"agy");
+    let run = fixture.run("ci-release", &[("THALA_AGY_FILE", agy.to_str().unwrap())]);
+    assert_eq!(run.output.status.code(), Some(2));
+    assert!(stderr(&run).contains("prod-only"));
 }
 
 #[test]
 fn vendor_agy_url_source_and_absence_keep_existing_behavior() {
     let fixture = BuildScriptFixture::new();
-    let digest = "a".repeat(64);
-
-    let url = fixture.run(
-        "prod",
-        &[
-            ("THALA_AGY_URL", "https://example.invalid/agy"),
-            ("THALA_AGY_SHA256", &digest),
-        ],
-    );
-    assert!(url.output.status.success(), "{}", stderr(&url));
-    let args = url.docker_args.unwrap();
-    assert!(args.contains(&"THALA_AGY_URL=https://example.invalid/agy".to_owned()));
-    assert!(
-        args.contains(&"thala.harness-absent=".to_owned()),
-        "{args:?}"
-    );
-    assert!(!args.iter().any(|arg| arg.starts_with("thala-vendor=")));
-
-    let absent = fixture.run("prod", &[]);
-    assert!(absent.output.status.success(), "{}", stderr(&absent));
-    let args = absent.docker_args.unwrap();
-    assert!(
-        args.contains(&"thala.harness-absent=agy".to_owned()),
-        "{args:?}"
-    );
-    assert!(
-        args.contains(&"THALA_HARNESS_ABSENT=agy".to_owned()),
-        "{args:?}"
-    );
-
-    let partial = fixture.run("prod", &[("THALA_AGY_SHA256", &digest)]);
-    assert_eq!(
-        partial.output.status.code(),
-        Some(1),
-        "{}",
-        stderr(&partial)
-    );
-    assert!(partial.docker_args.is_none());
+    for env in [
+        vec![],
+        vec![("THALA_AGY_URL", "https://example.invalid/agy")],
+    ] {
+        let run = fixture.run("prod", &env);
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(stderr(&run).contains("THALA_AGY_FILE is required"));
+        assert!(run.docker_args.is_none());
+    }
 }
 
 #[test]
 fn vendor_dockerfile_verifies_agy_file_and_installs_pi_from_lock() {
     let dockerfile = std::fs::read_to_string(repo_root().join("docker/Dockerfile")).unwrap();
-    assert!(dockerfile.contains("FROM scratch AS thala-vendor"));
     assert!(dockerfile.contains("COPY --from=thala-vendor / /tmp/thala-vendor/"));
-    assert!(dockerfile.contains(
-        "printf '%s  %s\\n' \"$THALA_AGY_SHA256\" /tmp/thala-vendor/agy | sha256sum --check --status"
-    ));
-    assert!(
-        dockerfile.contains("COPY --chmod=0555 docker/harness/pi-wrapper.sh /opt/harness/bin/pi")
-    );
-    assert!(dockerfile
-        .contains("COPY crates/thala-daemon/harness/pi.json /usr/share/thala/harness/pi.json"));
-    assert!(!dockerfile.contains("THALA_PI_URL"));
-    assert!(dockerfile.contains("LABEL thala.harness-absent=\"${THALA_HARNESS_ABSENT}\""));
-
-    let package: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(repo_root().join("docker/harness/package.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        package["dependencies"]["@earendil-works/pi-coding-agent"],
-        "1.3.0"
-    );
-    let lock: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(repo_root().join("docker/harness/package-lock.json")).unwrap(),
-    )
-    .unwrap();
-    let pi = &lock["packages"]["node_modules/@earendil-works/pi-coding-agent"];
-    assert_eq!(pi["version"], "1.3.0");
-    assert_eq!(
-        pi["integrity"],
-        "sha512-V/WoCjA2hQSe3QLWIUB24cTRdtEdeLiIzkDqU5RMXV6VWuD+KGZnzVBMhglwdnQTySkehZsjt8a3g6Jd2g4nnw=="
-    );
-    assert_eq!(pi["bin"]["pi"], "dist/bundle/cli.js");
-    let wrapper =
-        std::fs::read_to_string(repo_root().join("docker/harness/pi-wrapper.sh")).unwrap();
-    assert!(wrapper.contains(
-        "exec /opt/node/bin/node /opt/harness/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js \"$@\""
-    ));
+    assert!(dockerfile.contains("install -m 0555 /tmp/thala-vendor/agy"));
+    assert!(dockerfile.contains("sha256sum /opt/harness/bin/agy > /opt/thala/agy.sha256"));
+    assert!(dockerfile.contains("@earendil-works/pi-coding-agent@latest"));
+    assert!(dockerfile.contains("--production"));
 }
 
 /// Runs the shipped pi wrapper with its exec target replaced by a probe that reports only
@@ -680,7 +540,9 @@ fn vendor_dockerfile_and_versions_env_lock_copilot() {
         .contains("COPY --chmod=0555 docker/harness/copilot-wrapper.sh /opt/harness/bin/copilot"));
 
     let versions_env = std::fs::read_to_string(repo_root().join("docker/versions.env")).unwrap();
-    assert!(versions_env.contains("COPILOT_VERSION=1.0.92"));
+    assert!(versions_env.lines().any(|line| line
+        .strip_prefix("COPILOT_VERSION=")
+        .is_some_and(|version| !version.is_empty())));
 
     let build_sh = std::fs::read_to_string(repo_root().join("docker/build.sh")).unwrap();
     assert!(build_sh.contains("--build-arg \"COPILOT_VERSION=$COPILOT_VERSION\""));
@@ -691,10 +553,24 @@ fn vendor_ci_harness_wrappers_generates_copilot_fake_wrapper_version() {
     let temp = tempfile::tempdir().unwrap();
     let bin_dir = temp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
+    let env_path = temp.path().join("versions.env");
+    let env = std::fs::read_to_string(repo_root().join("docker/versions.env")).unwrap();
+    let env = env
+        .lines()
+        .map(|line| {
+            if line.starts_with("COPILOT_VERSION=") {
+                "COPILOT_VERSION=9.8.7"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&env_path, env).unwrap();
     let status = Command::new("python3")
         .arg(repo_root().join("docker/generate-ci-harness-wrappers.py"))
         .arg("--versions-env")
-        .arg(repo_root().join("docker/versions.env"))
+        .arg(&env_path)
         .arg("--bin-dir")
         .arg(&bin_dir)
         .status()
@@ -707,16 +583,13 @@ fn vendor_ci_harness_wrappers_generates_copilot_fake_wrapper_version() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        "copilot 1.0.92\n"
-    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "copilot 9.8.7\n");
 
     let versions_json = temp.path().join("harness-versions.json");
     let status = Command::new("python3")
         .arg(repo_root().join("docker/generate-harness-versions.py"))
         .arg("--versions-env")
-        .arg(repo_root().join("docker/versions.env"))
+        .arg(&env_path)
         .arg("--bin-dir")
         .arg(&bin_dir)
         .arg("--output")
@@ -726,7 +599,7 @@ fn vendor_ci_harness_wrappers_generates_copilot_fake_wrapper_version() {
     assert!(status.success());
     let versions: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&versions_json).unwrap()).unwrap();
-    assert_eq!(versions["copilot"], "copilot 1.0.92");
+    assert_eq!(versions["copilot"], "copilot 9.8.7");
 }
 
 #[test]

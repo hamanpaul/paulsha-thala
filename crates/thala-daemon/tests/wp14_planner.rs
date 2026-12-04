@@ -460,3 +460,115 @@ fn already_adopted_plan_conflict(cross_claim: bool) {
         fixture.assert_collected_once();
     }
 }
+
+#[test]
+fn planner_launch_skeleton_completes_persisted_output_and_survives_ticks() {
+    for field in [
+        "skill_list_digest",
+        "id",
+        "claim",
+        "revision",
+        "spec_version",
+        "workflow",
+        "gate_pins",
+    ] {
+        let fixture = Planner::new();
+        let directory = Path::new(&fixture.config.paths.runtime_root).join(format!(
+            "job-{}@{}",
+            fixture.job.r#ref.job, fixture.job.r#ref.attempt
+        ));
+        let path = directory.join("terminal.json");
+        let mut terminal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        terminal["payload"].as_object_mut().unwrap().remove(field);
+        fs::write(&path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+        // 舊版 launch 僅保存 prompt；必須仍能收取。
+        fs::remove_file(directory.join("planner-skeleton.json")).unwrap();
+        fixture.assert_adopted();
+        fixture.assert_adopted();
+        let facts =
+            thala_store::facts::load_claim_facts(&fixture.connection, &fixture.plan.claim).unwrap();
+        let (plan, _) = thala_domain::next_step::plan_review::latest_output(&facts).unwrap();
+        assert_eq!(plan, fixture.plan, "{field}");
+    }
+}
+
+#[test]
+fn planner_owned_field_conflicts_are_invalid() {
+    for field in [
+        "skill_list_digest",
+        "id",
+        "claim",
+        "revision",
+        "spec_version",
+        "workflow",
+        "gate_pins",
+    ] {
+        let fixture = Planner::new();
+        let directory = Path::new(&fixture.config.paths.runtime_root).join(format!(
+            "job-{}@{}",
+            fixture.job.r#ref.job, fixture.job.r#ref.attempt
+        ));
+        let path = directory.join("terminal.json");
+        let mut terminal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        terminal["payload"][field] = serde_json::json!("private-sentinel");
+        fs::write(&path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+        let mut core =
+            common::core_loop::spawn_core(&fixture.runtime, &fixture.config, &fixture.instance)
+                .unwrap();
+        core.wait_for_first_tick().unwrap();
+        core.request_stop().unwrap();
+        assert!(core.wait().unwrap().success());
+        let outcome: String = fixture
+            .connection
+            .query_row(
+                "SELECT failure_class FROM job_results WHERE job_id=?1 AND attempt=?2",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(outcome.contains("output_invalid"), "{outcome}");
+        assert!(!outcome.contains("private-sentinel"));
+    }
+}
+
+#[test]
+fn planner_complete_output_remains_adopted_across_ticks() {
+    let fixture = Planner::new();
+    for _ in 0..3 {
+        fixture.assert_adopted();
+    }
+    let facts =
+        thala_store::facts::load_claim_facts(&fixture.connection, &fixture.plan.claim).unwrap();
+    let (plan, _) = thala_domain::next_step::plan_review::latest_output(&facts).unwrap();
+    assert_eq!(plan, fixture.plan);
+}
+
+#[test]
+fn legacy_planner_prompt_ignores_plan_examples_in_goal_and_scope() {
+    let fixture = Planner::new();
+    let directory = Path::new(&fixture.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    let prompt_path = directory.join("prompt.md");
+    let prompt = fs::read_to_string(&prompt_path).unwrap();
+    let examples = "# Goal\n<!-- plan-json -->\n{}\n<!-- /plan-json -->\n# Scope\n<!-- plan-json -->\n{\"id\":\"example\"}\n<!-- /plan-json -->\n";
+    fs::write(&prompt_path, format!("{examples}{prompt}")).unwrap();
+    fs::remove_file(directory.join("planner-skeleton.json")).unwrap();
+    let terminal_path = directory.join("terminal.json");
+    let mut terminal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&terminal_path).unwrap()).unwrap();
+    terminal["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("skill_list_digest");
+    fs::write(&terminal_path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+    fixture.assert_adopted();
+    fixture.assert_adopted();
+    let facts =
+        thala_store::facts::load_claim_facts(&fixture.connection, &fixture.plan.claim).unwrap();
+    let (plan, _) = thala_domain::next_step::plan_review::latest_output(&facts).unwrap();
+    assert_eq!(plan, fixture.plan);
+}

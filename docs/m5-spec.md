@@ -1,3 +1,5 @@
+> owner 2026-12-03 裁決：production 建置時安裝五種 agent CLI 當下最新版；agy 複製建置主機當下執行檔，記錄實際版本及 SHA256。容器內不更新；升版以重建並替換 image，回復使用前一 image。CI image 維持固定版本以確保測試可重現。本裁決取代下文歷史鎖版規定。
+
 # paulsha-thala M5 實作規格（v0.3.10 計畫 · M5 Bootstrap MVP Qualification / Same-repo Parallelism）— r6 修訂稿
 
 > **r7（2026-10-26）**：owner 裁決 m5-owner-33～63 寫入（§14.3e）；受影響各列以「r7」標註。**r7b（同日）**：補錄 m5-owner-27～32；依 m5-owner-32／34 改寫 S-34、I-CP2、§9.5 第 2／7 點、F-COP3、F-COP9 與 WP11 列。**r7c（2026-10-29）**：owner 裁決 m5-owner-64（WP16 子 claim 結案 (c′)、integrator 多子輸入 (i)、子授權寫入守衛 (d7)）寫入 §0.4 C-17、§1.3、§4.3a、§4.15a WP16、§4.16、§4.17、§11.2、§12.2、§12.3、§13.1～§13.5、§14.3e、§14.6、§16；受影響各處以「r7c」或「m5-owner-64」標註。
@@ -6871,3 +6873,9 @@ R101 在拋棄式環境裝 v7 凍結、watch 運作中，以真 claude／pi／co
   - **J23 正例保留**：能讀 F10 且符合原相容／無 migration 契約的不同 source_tree build 可熱升級或相容回滾；freeze／input／digest 與既有 cohort 不變，在新 build 跑原 rc-subset、workload 與定稿。不新增 build 相等鎖、promotion 互斥或格式協商。
   - 具名驗收：F-F10-INPUT-BINDING、STORE-SNAPSHOT、CONTENT-COMPAT、NO-SCHEMA-CHANGE、OLD-DECODER、OLD-JEV-WORKER、J23-HOT-UPGRADE、REVISE-FREEZE、PREFLIGHT-TIER、DATA-REGEN、OFFLINE-FI、REPORT-ROUTES、ADAPTER-SYNC、HOST-CONTROL、FIXTURE-COVERAGE、NAMING-DEFAULTS。舊 binary、容器／真模型資格、typed regen、完整並行窗及 T4 驗收由編排者執行；本批聚焦測試不能代替它們。
 - **V8-F11（R105-F11，F10 binary 遇到舊格式生效凍結）**：r105 第六輪彩排依 PLAN 第 4 步（R101-F2／V8-UPG）在 v7 生效中 upgrade-image 到 F10 RC，v7 凍結沒有內嵌量測輸入（第 44 欄為 None），新 binary 的 Core 在每輪開頭的試跑暫停判定、daemon 的 launch 授權都因 `measurement_input` 回錯而整體失敗（`Core tick failed`、`daemon error` 後重啟），health 為 Unhealthy，rc-subset 的 `m5_wp18_probe_sampler_smoke` 因而失敗、升級進 rollback。修正：`is_legacy_freeze_without_input` 判定舊格式生效凍結；`launch_permitted` 對它回 false（launch gate 關閉，fail-closed 但不回錯）；provider 限流期限仍以舊凍結的包絡門檻計算、只略過名單驗證；試跑暫停判定直接略過（沒有 builder 名單可判定，launch 已關閉）。送件、授權修訂、J13、J14、報表等單項操作照舊拒絕舊格式凍結；J14 仍只接受內嵌輸入的新凍結。驗收：`r105_f11_legacy_freeze_without_input_keeps_core_and_daemon_paths_running`、`m5_trial_gate` 的 F10 legacy 斷言改為 launch gate 回 false，以及彩排 v7 生效中 upgrade-image 的 rc-subset 通過。
+
+### planner 輸出的 daemon 欄位
+
+planner 啟動時在 runtime 目錄的 `planner-skeleton.json` 保存與 prompt 相同的 Plan 骨架。舊版 launch 沒有此檔時，從該 job 保存的 `prompt.md` 最後一個 daemon 固定標題及 `plan-json` 區段還原原始骨架，避免 Goal／Scope 的同名範例干擾。收取時以該骨架補齊缺少的 `skill_list_digest`、`id`、`claim`、`revision`、`spec_version`、`workflow` 與 `gate_pins`；已有欄位與骨架不同則判為輸出無效，診斷不包含欄位值。補齊發生在持久化前，採納及 plan review 使用同一份結果。不得用目前 facts 重建骨架：已收取的結果會成為 prior，使 revision 遞增。
+
+驗證工作項目：為每條 machine gate 驗收新增持久的自動化測試。`planner_launch_skeleton_completes_persisted_output_and_survives_ticks` 逐欄驗證補齊後的持久化與 review 讀取；`planner_owned_field_conflicts_are_invalid` 驗證衝突無效且不洩漏值；`planner_complete_output_remains_adopted_across_ticks` 驗證完整輸出跨 tick 保持採納。收取流程先補齊 `JobResult`，再寫入 `HarvestRecord`；`plan_review::planner_outputs` 從 facts 中的結果讀取，因此採納與 review 讀到同一份內容。

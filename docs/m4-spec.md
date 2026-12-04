@@ -1,3 +1,5 @@
+> owner 2026-12-03 裁決：production 建置時安裝五種 agent CLI 當下最新版；agy 複製建置主機當下執行檔，記錄實際版本及 SHA256。容器內不更新；升版以重建並替換 image，回復使用前一 image。CI image 維持固定版本以確保測試可重現。本裁決取代下文歷史鎖版規定。
+
 # paulsha-thala M4 實作規格（v0.3.10 計畫 · M4 Single-container Docker Self-host Runtime）
 
 > **版本**：M4 規格 v0.3-r4 修訂稿（r3 經 astra 第 3 輪對抗審查 3 條逐條處置後的版本；r3 是 r2 經 astra 第 2 輪 5 條處置的版本，r2 是 v0.3 定稿草案經 astra 第 1 輪 16 條處置、併入 SP3 本機實測的版本；未經 owner 裁決）。**日期**：2026-10-15。**來源計畫版本**：`docs/refactor-plan-v0.3.10.txt`（v0.3.10；M4 列 L2137～L2182，M5 列 L2183～L2230，及 §17C、§17D、§17F、§19 等展開章節）。
@@ -2169,7 +2171,7 @@ VolumeSetKey VolumeSetRecord VolumeSetStateKind VolumeSetVerdict VolumeUsageReco
 10. 接 m3 §6.1.1 原序列：runtime instance 與 epoch 閘門（§5.4）、Core spawn（由 `/releases/current`，§9.6）、monitor、discovery、`daemon-ready.json`（additive 欄位 `release`、`schema_version`、`monitor_wire`；讀端沿用 m3-wp11-r6-rulings (b) 的「嚴格解析、忽略未知欄位」）。
 
 ### 5.3 健康判定（`thala health`；HEALTHCHECK 每 30 秒）
-`thala health` 的退出碼（C 稿 §3.9）：**1 unhealthy** ⇔ 任一成立：init 健康檔 `state` 為 `restarts_exhausted`；容器啟動超過 120 秒仍無 `daemon-ready.json`；monitor `Status` 5 秒內無回應；doctor 有 `CoreRestartsExhausted`（m3 L2540）、`ReleaseIncompatible` 或 `DockerApiReachable`；`DockerApiReachable` gate 未關閉；儲存故障閂（`/run/thala/storage-fault.json`，§11.2）持續超過 60 秒。**2 degraded** ⇔ 非 unhealthy 但有未關閉的 `Drain`／`DiskCritical`／`ReleaseSwitch`／`HostDiskLow` gate、任一刷新種類（含 `docker_api_probe`）逾期超過三個週期、儲存故障閂在 60 秒以內，或 doctor `ApiBudgetExhausted`。否則 **0**。docker HEALTHCHECK 只把 1 視為 unhealthy。health 只讀檔與 monitor，不寫任何狀態。
+`thala health` 的退出碼（C 稿 §3.9）：**1 unhealthy** ⇔ 任一成立：init 健康檔 `state` 為 `restarts_exhausted`；容器啟動超過 120 秒仍無 `daemon-ready.json`；monitor `Status` 5 秒內無回應；doctor 有 `CoreRestartsExhausted`（m3 L2540）、`ReleaseIncompatible` 或 `DockerApiReachable`；`DockerApiReachable` gate 未關閉；儲存故障閂（`/run/thala/storage-fault.json`，§11.2）持續超過 60 秒。**2 degraded** ⇔ 非 unhealthy 但有未關閉的 `Drain`／`DiskCritical`／`ReleaseSwitch`／`HostDiskLow` gate、設定的刷新種類（含 `docker_api_probe`）逾期超過三個週期、儲存故障閂在 60 秒以內，或 doctor `ApiBudgetExhausted`。forge 刷新成功或失敗時會寫入 `ForgeRefresh` 新鮮度紀錄；完全沒有此類紀錄時不納入逾期判定。有紀錄且最後成功時間存在時，以最後成功時間判定；有紀錄但沒有成功時間時，以 daemon 啟動時間作為首次刷新失敗的基準。只有 `periodic_secs` 大於零的 forge 設定會參與逾期判定，零代表停用定期刷新。否則 **0**。docker HEALTHCHECK 只把 1 視為 unhealthy。health 只讀檔與 monitor，不寫任何狀態。
 
 ### 5.4 runtime instance（T-02；L1805、L2807）
 - 來源：thala-init 每次**容器啟動**產生一次並注入（m3 §6.8 L2564 的優先序 (1)），daemon 重啟沿用同一環境值 → `runtime_instance_for` 沿用同 id（`crates/thala-domain/src/job.rs:752`）；容器重啟 → 新值 → 新 id。容器內 boot_id 與主機相同，不得作為判準（`crates/thala-daemon/src/bin/thala-daemon.rs:1043` 的 `BootEpoch` 路徑在容器模式**停用**：未注入即拒絕啟動）。
@@ -2496,7 +2498,7 @@ codex `--json` 的 command_execution 事件與 claude stream-json 的 Read 工�
 - 不論成敗，匯入結束後由 **daemon（root）** 刪除 attempt object 目錄（§8.1 條件 (5)；Core 對它只有 r-x、刪不掉，SP3 §1.5）。planner、reviewer、gate 等沒有要收取的 commit 的 job 不匯入，收取後直接刪除目錄。
 - **detached HEAD**（SP3 §1.2）：容器模式下 job 一律在 detached HEAD 上工作（與 M3 對 builder worktree 的要求一致：`harvest.rs:462` 要求登記的 worktree `detached` 且無 branch）；job 在共用 repo 建分支或寫 `refs/` 會 EACCES（fail-closed，屬預期）；分支 ref 只由 Core 在匯入後於 `:482` 建立。
 - **群組**（對抗審查 failure-7）：job 不需要任何共用群組。池 UID 的主群組是同號私有群組，降權沿用 `setgroups(0, NULL)`（`crates/thala-daemon/src/platform/unix.rs:70`）清空輔助群組，該行不改；candidate-test 能讀共用 store 是因為檔案 0444／目錄 0755，不是因為群組（F-ISO4、F-ISO14）。
-- 共用 store 的 pack 與 gc 只由 Core UID 執行（job 只能在自己的 attempt 目錄內 `repack`，其產物照常經匯入驗證）；job HOME 的 `.gitconfig` 維持 `gc.auto=0`（m3 §6.9.4 L2618）。
+- Thala 執行 git 時一律設定 `gc.auto=0` 與 `maintenance.auto=false`，停用自動 gc 與自動維護；共用 store 的 gc 經 M5 gc-readback 執行並還原權限。共用 store 的 pack 與 gc 只由 Core UID 執行（job 只能在自己的 attempt 目錄內 `repack`，其產物照常經匯入驗證）；job HOME 的 `.gitconfig` 維持 `gc.auto=0`（m3 §6.9.4 L2618）。
 - **驗證**（SP3 §1 已實測 (a)～(d) 成立，§0.11；WP8 的第一批提交為 F-ISO19、F-ISO13、F-ISO16、F-ISO12、F-ISO4）：(a) 帶兩個變數在 worktree 內 `git commit` 成功、新物件只出現在 attempt 目錄；(b) 匯入後 candidate-test UID 以 `GIT_DIR` 或 `safe.directory` 可 `git cat-file -p <commit>`、不可寫共用 store；(c) 對毀損物件、預植同名物件、懸空引用、`info/alternates`、FIFO 的匯入失敗；(d) 單次匯入耗時：300 MB 單檔約 6 秒、小 commit 毫秒級（SP3 §1.7 第 8 點，記 §14.6；不設硬門檻）。日後任一項被推翻 → 停工回報編排者（§13.1 契約不足即停工），**不得**改回 job 可寫的共用 store、不得略過匯入驗證、不得退回同 UID。未驗（SP3 §5）：偽造 `.idx` 讓 pack 內物件名稱說謊（`index-pack` 由內容重算名稱，預期同 c2b）；驗證到匯入之間的競態實驗（已由 UID 歸零前置消除）。
 - 不防：同一 attempt 內的改檔後復原等行為型規避（§2.3）。
 

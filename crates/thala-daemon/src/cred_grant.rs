@@ -1308,6 +1308,31 @@ mod tests {
         );
         assert!(!root.join("homes/job-1@1/pi/keys").exists());
     }
+    #[test]
+    fn agy_login_is_granted_only_to_agy_job() {
+        let relative = ".gemini/antigravity-cli/antigravity-oauth-token";
+        for harness in ["agy", "claude"] {
+            let (directory, mut config, connection, job) = fixture_for(harness);
+            config.harness_tables = vec![
+                serde_json::from_str(include_str!("../harness/agy.json")).unwrap(),
+                serde_json::from_str(include_str!("../harness/claude.json")).unwrap(),
+            ];
+            let source = Path::new(&config.paths.credential_cache_dir).join(relative);
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(&source, b"synthetic").unwrap();
+            materialize(&connection, &config, &job).unwrap();
+            let target = directory.path().join("homes/job-1@1").join(relative);
+            assert_eq!(target.exists(), harness == "agy");
+            if harness == "agy" {
+                assert_eq!(fs::read(&target).unwrap(), b"synthetic");
+                assert_eq!(
+                    fs::metadata(target).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+    }
+
     fn copilot_credential_fixture() -> (
         tempfile::TempDir,
         DaemonConfig,

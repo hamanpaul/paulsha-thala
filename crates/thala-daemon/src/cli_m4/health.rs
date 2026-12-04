@@ -282,11 +282,16 @@ fn refresh_overdue(
     [
         RefreshKind::AgentDiscovery,
         RefreshKind::CredentialPoll,
-        RefreshKind::ForgeRefresh,
         RefreshKind::DiskSample,
         RefreshKind::DockerApiProbe,
     ]
     .into_iter()
+    .chain(
+        records
+            .iter()
+            .any(|record| record.kind == RefreshKind::ForgeRefresh)
+            .then_some(RefreshKind::ForgeRefresh),
+    )
     .any(|kind| {
         let Some(period) = period_secs(config, kind) else {
             return false;
@@ -304,7 +309,11 @@ fn period_secs(config: &DaemonConfig, kind: RefreshKind) -> Option<u64> {
     match kind {
         RefreshKind::AgentDiscovery => Some(config.discovery_interval_secs),
         RefreshKind::CredentialPoll => Some(config.credential_poll_secs),
-        RefreshKind::ForgeRefresh => config.forge.as_ref().map(|forge| forge.periodic_secs),
+        RefreshKind::ForgeRefresh => config
+            .forge
+            .as_ref()
+            .map(|forge| forge.periodic_secs)
+            .filter(|period| *period > 0),
         RefreshKind::DiskSample => Some(DISK_SAMPLE_PERIOD_SECS),
         RefreshKind::DockerApiProbe
             if config.deployment == crate::config::DeploymentKind::Container =>
@@ -456,6 +465,213 @@ mod tests {
         assert!(!refresh_overdue(&config, &records, 1000, 1));
         config.deployment = crate::config::DeploymentKind::Container;
         assert!(refresh_overdue(&config, &records, 1000, 1));
+    }
+
+    #[test]
+    fn health_does_not_expire_forge_without_freshness_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.forge = Some(crate::config::ForgeAccessRecord {
+            repo_slug: "example/project".into(),
+            token_file: "forge-token".into(),
+            hourly_request_limit: 10,
+            periodic_secs: 100,
+        });
+        let records: Vec<_> = [
+            RefreshKind::AgentDiscovery,
+            RefreshKind::CredentialPoll,
+            RefreshKind::DiskSample,
+        ]
+        .into_iter()
+        .map(|kind| RefreshFreshnessRecord {
+            kind,
+            last_ok_unix: Some(1302),
+            last_error: None,
+        })
+        .collect();
+
+        assert!(!refresh_overdue(&config, &records, 1302, 1));
+    }
+
+    #[test]
+    fn health_does_not_use_daemon_start_as_forge_freshness_baseline() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.forge = Some(crate::config::ForgeAccessRecord {
+            repo_slug: "example/project".into(),
+            token_file: "forge-token".into(),
+            hourly_request_limit: 10,
+            periodic_secs: 3600,
+        });
+        let records: Vec<_> = [
+            RefreshKind::AgentDiscovery,
+            RefreshKind::CredentialPoll,
+            RefreshKind::DiskSample,
+        ]
+        .into_iter()
+        .map(|kind| RefreshFreshnessRecord {
+            kind,
+            last_ok_unix: Some(10_900),
+            last_error: None,
+        })
+        .collect();
+
+        // daemon 已啟動 3 小時以上，但尚無 forge 刷新紀錄不代表刷新停擺。
+        assert!(!refresh_overdue(&config, &records, 10_900, 100));
+    }
+
+    #[test]
+    fn health_ignores_forge_freshness_when_periodic_refresh_is_disabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.forge = Some(crate::config::ForgeAccessRecord {
+            repo_slug: "example/project".into(),
+            token_file: "forge-token".into(),
+            hourly_request_limit: 10,
+            periodic_secs: 0,
+        });
+        let records: Vec<_> = [
+            RefreshKind::AgentDiscovery,
+            RefreshKind::CredentialPoll,
+            RefreshKind::DiskSample,
+        ]
+        .into_iter()
+        .map(|kind| RefreshFreshnessRecord {
+            kind,
+            last_ok_unix: Some(1302),
+            last_error: None,
+        })
+        .chain([RefreshFreshnessRecord {
+            kind: RefreshKind::ForgeRefresh,
+            last_ok_unix: None,
+            last_error: Some("refresh failed".into()),
+        }])
+        .collect();
+
+        assert!(!refresh_overdue(&config, &records, 1302, 1));
+    }
+
+    #[test]
+    fn health_expires_forge_with_stale_freshness_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.forge = Some(crate::config::ForgeAccessRecord {
+            repo_slug: "example/project".into(),
+            token_file: "forge-token".into(),
+            hourly_request_limit: 10,
+            periodic_secs: 100,
+        });
+        let records: Vec<_> = [
+            RefreshKind::AgentDiscovery,
+            RefreshKind::CredentialPoll,
+            RefreshKind::DiskSample,
+        ]
+        .into_iter()
+        .map(|kind| RefreshFreshnessRecord {
+            kind,
+            last_ok_unix: Some(1302),
+            last_error: None,
+        })
+        .chain([RefreshFreshnessRecord {
+            kind: RefreshKind::ForgeRefresh,
+            last_ok_unix: Some(1),
+            last_error: None,
+        }])
+        .collect();
+
+        assert!(refresh_overdue(&config, &records, 1302, 1));
+    }
+
+    #[test]
+    fn health_uses_freshness_written_by_forge_service_and_detects_stoppage() {
+        use crate::github::{ForgeError, ForgeFetchRecord, ForgePort};
+        use thala_domain::forge::{ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason};
+        use thala_domain::ids::Seq;
+
+        struct FailedForge;
+        impl ForgePort for FailedForge {
+            fn fetch(
+                &self,
+                _key: &ForgeObjectKey,
+                _etag: Option<&str>,
+            ) -> Result<ForgeFetchRecord, ForgeError> {
+                Err(ForgeError::Timeout)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let connection = thala_store::connection::open_path(&database).unwrap();
+        thala_store::write::request_forge_refresh(
+            &connection,
+            &ForgeRefreshIntent {
+                key: ForgeObjectKey("provider:github".into()),
+                reason: ForgeRefreshReason::Periodic,
+                claim: None,
+                requested_seq: Seq(0),
+            },
+        )
+        .unwrap();
+        let access = crate::config::ForgeAccessRecord {
+            repo_slug: "example/project".into(),
+            token_file: "forge-token".into(),
+            hourly_request_limit: 10,
+            periodic_secs: 100,
+        };
+        crate::github::service_pending(&connection, &access, 1302, &FailedForge).unwrap();
+        let records = thala_store::facts::load_refresh_freshness(&connection).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, RefreshKind::ForgeRefresh);
+        assert_eq!(records[0].last_ok_unix, None);
+        assert_eq!(
+            records[0].last_error.as_deref(),
+            Some("forge refresh failed")
+        );
+
+        let mut config = config(directory.path());
+        config.paths.state_db = database.to_string_lossy().into_owned();
+        config.forge = Some(access);
+        assert!(refresh_overdue(&config, &records, 1302, 1));
+
+        struct SuccessfulForge;
+        impl ForgePort for SuccessfulForge {
+            fn fetch(
+                &self,
+                _key: &ForgeObjectKey,
+                _etag: Option<&str>,
+            ) -> Result<ForgeFetchRecord, ForgeError> {
+                Ok(ForgeFetchRecord {
+                    response: thala_domain::forge::ForgeResponseKind::NotFound,
+                    etag: None,
+                    body: None,
+                    issue: None,
+                    rate_limited: false,
+                })
+            }
+        }
+        let success_db = directory.path().join("successful.db");
+        let success_connection = thala_store::connection::open_path(&success_db).unwrap();
+        thala_store::write::request_forge_refresh(
+            &success_connection,
+            &ForgeRefreshIntent {
+                key: ForgeObjectKey("provider:github".into()),
+                reason: ForgeRefreshReason::Periodic,
+                claim: None,
+                requested_seq: Seq(0),
+            },
+        )
+        .unwrap();
+        crate::github::service_pending(
+            &success_connection,
+            config.forge.as_ref().unwrap(),
+            1303,
+            &SuccessfulForge,
+        )
+        .unwrap();
+        let successful = thala_store::facts::load_refresh_freshness(&success_connection).unwrap();
+        assert_eq!(successful[0].last_ok_unix, Some(1303));
+        assert_eq!(successful[0].last_error, None);
+        assert!(refresh_overdue(&config, &successful, 1604, 1));
     }
 
     fn config(root: &Path) -> DaemonConfig {

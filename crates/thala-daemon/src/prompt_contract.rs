@@ -13,7 +13,7 @@ use thala_domain::{
     workflow::{ProducerInput, ProducerOutput},
 };
 
-fn planner_skeleton(facts: &ClaimFacts) -> Plan {
+pub(super) fn planner_skeleton(facts: &ClaimFacts) -> Plan {
     let spec = facts.latest_spec.as_ref().unwrap_or(&facts.spec);
     let mut stages: Vec<_> = facts
         .workflow

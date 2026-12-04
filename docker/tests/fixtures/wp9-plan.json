@@ -13,11 +13,11 @@
   "claim": "wp9-e0",
   "gate_pins": [
     {
-      "gate": "unit",
+      "gate": "integration",
       "revision": 1
     },
     {
-      "gate": "integration",
+      "gate": "unit",
       "revision": 1
     }
   ],

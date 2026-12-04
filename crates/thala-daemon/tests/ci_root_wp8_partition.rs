@@ -27,7 +27,7 @@ fn partition_valid(workflow: &str, wp8: &str) -> bool {
 }
 
 #[test]
-fn 主機與容器測試分工及負例() {
+fn host_and_container_partition_and_negative_cases() {
     let workflow = include_str!("../../../.github/workflows/tests.yml");
     let wp8 = include_str!("../../../docker/tests/wp8.sh");
     assert!(partition_valid(workflow, wp8));

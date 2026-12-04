@@ -2880,7 +2880,24 @@ fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Ve
             .filter_map(json_value_as_error_text)
             .collect()
         }
-        HarnessKind::Agy => Vec::new(),
+        HarnessKind::Agy => {
+            if event.get("type").and_then(serde_json::Value::as_str) != Some("result")
+                || event.get("status").and_then(serde_json::Value::as_str) != Some("ERROR")
+            {
+                return Vec::new();
+            }
+            event
+                .get("error")
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| value.to_string())
+                })
+                .into_iter()
+                .collect()
+        }
         // 只取錯誤／警告事件的訊息。回答內文與 task summary 提到 429 不是限流。
         HarnessKind::Copilot => copilot_diagnostic_error_texts(event),
         HarnessKind::Pi => pi_assistant_message_end(event)

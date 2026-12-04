@@ -9,6 +9,14 @@
   },
   "markers": [
     [
+      "individual quota reached",
+      "weekly_quota_exhausted"
+    ],
+    [
+      "resource_exhausted",
+      "rate_limited"
+    ],
+    [
       "rate limited",
       "rate_limited"
     ],

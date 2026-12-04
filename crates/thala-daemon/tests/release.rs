@@ -2944,7 +2944,7 @@ fn c8_d3_monitor_maintenance_closes_idle_socket_and_reopens() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     let request = thala_domain::projection::MonitorRequest {
-        protocol: thala_domain::projection::MonitorProtocolVersion(2),
+        protocol: thala_domain::projection::MonitorProtocolVersion(3),
         query: thala_domain::projection::MonitorQuery::RuntimeStatus,
     };
     let mut bytes = serde_json::to_vec(&request).unwrap();
@@ -2964,7 +2964,7 @@ fn c8_d3_monitor_maintenance_closes_idle_socket_and_reopens() {
     let reply = thala_daemon::monitor::client::request(
         socket.to_str().unwrap(),
         &thala_domain::projection::MonitorRequest {
-            protocol: thala_domain::projection::MonitorProtocolVersion(2),
+            protocol: thala_domain::projection::MonitorProtocolVersion(3),
             query: thala_domain::projection::MonitorQuery::RuntimeStatus,
         },
     )

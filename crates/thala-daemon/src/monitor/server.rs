@@ -16,7 +16,7 @@ use thala_domain::projection::{
 };
 use thala_store::facts;
 
-const SUPPORTED_PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(2);
+const SUPPORTED_PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(3);
 const MAX_JSON_LINE: usize = 4 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1194,6 +1194,8 @@ mod tests {
                 selection_traces: Default::default(),
                 actions: vec!["已保存的下一步".to_owned()],
                 action_attempts: vec![None],
+                blocked_reasons: None,
+                waiting_conditions: None,
             },
             questions: Vec::new(),
             progress: WorkflowProgress::Criteria {

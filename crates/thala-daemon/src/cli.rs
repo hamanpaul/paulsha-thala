@@ -1062,7 +1062,7 @@ fn cancel(
 
 fn monitor_projection(config: &DaemonConfig, query: MonitorQuery) -> Result<String, CliError> {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: query.clone(),
     };
     let reply = match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
@@ -1113,7 +1113,7 @@ pub(crate) fn inspect_job(
         }),
     };
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: query.clone(),
     };
     let reply = match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
@@ -1179,7 +1179,7 @@ struct CoreRuntimeDocument {
 
 fn status_view(config: &DaemonConfig, claim: Option<&ClaimId>) -> Result<StatusView, CliError> {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::Status {
             claim: claim.cloned(),
         },
@@ -1243,7 +1243,7 @@ fn reject_strict_doctor_file(config: &DaemonConfig) -> Result<(), CliError> {
 
 fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::Doctor,
     };
     match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {

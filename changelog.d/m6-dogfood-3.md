@@ -1,6 +1,7 @@
 ### Added
 
 - 兩個唯讀 CLI：`thala decision-queue` 與 `thala next-step --claim <CLAIM>`，輸出既有 monitor view 的 JSON；經 `thala-ctl exec` 呼叫時屬唯讀命令（issue 62 的一部分）。
+- monitor 的下一步 view 新增結構化的 `blocked_reasons` 與 `waiting_conditions`（值來自 Core 同一次推導，沒有時省略）。monitor 協定版本由 2 提高為 3，舊版本的請求會收到 ProtocolMismatch；release 的 monitor_wire 同步提高為 3，舊 daemon 不能熱切換到新 release（issue 63 的第一部分）。
 
 ### Changed
 

@@ -129,7 +129,7 @@ fn s17_2_pi_refused_when_api_budget_insufficient_live_doctor_matches_fallback() 
             last = thala_daemon::monitor::client::request(
                 &config.paths.monitor_endpoint,
                 &MonitorRequest {
-                    protocol: MonitorProtocolVersion(2),
+                    protocol: MonitorProtocolVersion(3),
                     query: MonitorQuery::Doctor,
                 },
             )

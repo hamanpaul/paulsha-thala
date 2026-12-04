@@ -171,7 +171,7 @@ fn read_doctor(path: &Path, endpoint: &str) -> Result<Vec<DoctorEntry>, CliError
         crate::monitor::client::request(
             endpoint,
             &MonitorRequest {
-                protocol: MonitorProtocolVersion(2),
+                protocol: MonitorProtocolVersion(3),
                 query: MonitorQuery::Doctor,
             },
         )
@@ -326,7 +326,7 @@ fn period_secs(config: &DaemonConfig, kind: RefreshKind) -> Option<u64> {
 
 fn monitor_replied(config: &DaemonConfig) -> bool {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::Status { claim: None },
     };
     matches!(

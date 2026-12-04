@@ -171,7 +171,7 @@ mod linux_monitor {
         });
 
         let request_payload = MonitorRequest {
-            protocol: MonitorProtocolVersion(2),
+            protocol: MonitorProtocolVersion(3),
             query: MonitorQuery::Events {
                 after: MonitorCursor(7),
                 limit: 3,
@@ -363,7 +363,7 @@ mod windows_monitor {
                 after: fixture.baseline_cursor,
                 limit: 1_000,
             },
-            2,
+            3,
         );
         serde_json::to_writer(&mut client, &request).expect("write large Events request");
         client
@@ -453,7 +453,7 @@ fn s15_version_mismatch_rejected() {
     assert_eq!(
         mismatch,
         MonitorReply::Error(MonitorError::ProtocolMismatch {
-            supported: thala_domain::projection::MonitorProtocolVersion(2),
+            supported: thala_domain::projection::MonitorProtocolVersion(3),
         })
     );
     assert!(matches!(
@@ -482,7 +482,7 @@ fn s15_v1_request_is_rejected_by_protocol_v2_server() {
     assert_eq!(
         mismatch,
         MonitorReply::Error(MonitorError::ProtocolMismatch {
-            supported: thala_domain::projection::MonitorProtocolVersion(2),
+            supported: thala_domain::projection::MonitorProtocolVersion(3),
         })
     );
 }
@@ -716,7 +716,7 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
             after: malformed_fixture.baseline_cursor,
             limit: 0,
         },
-        2,
+        3,
     );
     let mut valid_line = serde_json::to_vec(&valid).expect("serialize next valid request");
     valid_line.push(b'\n');
@@ -771,7 +771,7 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
             after: oversized_fixture.baseline_cursor,
             limit: 0,
         },
-        2,
+        3,
     ))
     .expect("serialize request after oversized line");
     next_line.push(b'\n');
@@ -804,7 +804,7 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
         MonitorQuery::Subscribe {
             after: fixture.baseline_cursor,
         },
-        2,
+        3,
     ))
     .expect("serialize Subscribe request");
     subscribe.push(b'\n');
@@ -1282,7 +1282,7 @@ fn linux_monitor_connection_limit_drops_excess_clients_and_recovers_slots() {
             after: fixture.baseline_cursor,
             limit: 0,
         },
-        2,
+        3,
     );
     let mut held = Vec::new();
     let fill_deadline = Instant::now() + Duration::from_secs(5);
@@ -1371,7 +1371,7 @@ fn linux_monitor_shutdown_cancels_large_subscribe_replay() {
         MonitorQuery::Subscribe {
             after: fixture.baseline_cursor,
         },
-        2,
+        3,
     );
     serde_json::to_writer(reader.get_mut(), &request).expect("write subscribe request");
     reader
@@ -1568,4 +1568,56 @@ fn c3_1307_monitor_status_and_subscribe_remain_responsive() {
         .join()
         .expect("subscriber thread must not panic")
         .is_ok());
+}
+
+#[test]
+fn m5_status_and_next_step_carry_blocked_reasons_and_waiting_conditions() {
+    use thala_domain::next_step::{BlockedReason, WaitingCondition};
+
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    let connection = fixture.open_database();
+    let mut view = fixture.view.clone();
+    view.rendered.blocked_reasons = Some(vec![BlockedReason::SpecContradiction("矛盾".into())]);
+    view.rendered.waiting_conditions = Some(vec![WaitingCondition::AgentCapacity]);
+    thala_store::write::persist_derived_view(&connection, &view).expect("persist derived view");
+
+    assert_eq!(
+        fixture.request(MonitorQuery::NextStep {
+            claim: fixture.claim.clone()
+        }),
+        MonitorReply::NextStep(view.clone())
+    );
+    let MonitorReply::Status(status) = fixture.request(MonitorQuery::Status {
+        claim: Some(fixture.claim.clone()),
+    }) else {
+        panic!("status reply expected");
+    };
+    assert_eq!(status.claims[0].rendered, view.rendered);
+    assert_eq!(
+        status.claims[0].rendered.waiting_conditions,
+        Some(vec![WaitingCondition::AgentCapacity])
+    );
+}
+
+#[test]
+fn m5_protocol_two_request_is_rejected_by_protocol_three_server() {
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    let reply = thala_daemon::monitor::client::request(
+        &fixture.runtime.paths.monitor_endpoint,
+        &monitor_request(
+            MonitorQuery::NextStep {
+                claim: fixture.claim.clone(),
+            },
+            2,
+        ),
+    )
+    .expect("protocol mismatch is a reply");
+    assert_eq!(
+        reply,
+        MonitorReply::Error(MonitorError::ProtocolMismatch {
+            supported: thala_domain::projection::MonitorProtocolVersion(3),
+        })
+    );
 }

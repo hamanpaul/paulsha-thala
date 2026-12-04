@@ -640,7 +640,7 @@ fn c3_1307_long_job_does_not_block_control_plane() {
     let reply = thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(2),
+            protocol: MonitorProtocolVersion(3),
             query: MonitorQuery::Status {
                 claim: Some(second_job.claim.clone()),
             },

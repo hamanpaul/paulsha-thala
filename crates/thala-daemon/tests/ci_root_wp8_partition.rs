@@ -46,4 +46,12 @@ fn host_and_container_partition_and_negative_cases() {
             "--ignored --test-threads=1"
         )
     ));
+    assert!(!partition_valid(
+        &workflow.replace("uid_count != uid_expected", "uid_count == uid_expected"),
+        wp8
+    ));
+    assert!(!partition_valid(
+        workflow,
+        &wp8.replace("(expected, 0, 0, 0)", "(0, 0, 0, 0)")
+    ));
 }

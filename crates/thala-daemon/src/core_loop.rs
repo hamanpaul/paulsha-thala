@@ -823,7 +823,12 @@ fn process_claim(
     }
     let reconciled = thala_domain::job::reconcile_pending_ready(&facts, &actions, &binding_actions);
     for old in &reconciled.supersede {
-        thala_store::write::supersede_ready_job(connection, old, now).map_err(store_error)?;
+        if !thala_store::write::supersede_ready_job_if_current(connection, old, now)
+            .map_err(store_error)?
+        {
+            // facts 已過期；下一輪重新推導，不能用舊結果派工。
+            return Ok(());
+        }
     }
     // A kept pending Ready row already is the job for its stage. Its effective ReadyJob only
     // carries the row's binding for the view, so dispatching it would add a second Ready row.

@@ -301,10 +301,42 @@ pub fn derived_view_for(
             _ => None,
         })
         .collect();
+    let mut rendered = next_step_view(step);
+    for (action, label) in step.actions().iter().zip(&mut rendered.actions) {
+        let reason = match action {
+            NextAction::Blocked { reason }
+            | NextAction::AskMainAgent(Question::ResolveBlocked(reason)) => reason,
+            _ => continue,
+        };
+        let BlockedReason::RetryExhausted(stage) = reason else {
+            continue;
+        };
+        let latest = facts
+            .jobs
+            .iter()
+            .filter(|job| job.stage == *stage && job.persona == crate::persona::Persona::Planner)
+            .filter_map(|job| {
+                step.trace
+                    .reconciled
+                    .applied_results
+                    .iter()
+                    .find(|result| result.binding.job == job.r#ref)
+                    .map(|result| (job, result))
+            })
+            .max_by_key(|(job, _)| job.r#ref.attempt);
+        if latest.is_some_and(|(_, result)| {
+            matches!(
+                result.outcome,
+                crate::job::JobOutcome::Failed(crate::job::FailureClass::OutputInvalid)
+            )
+        }) {
+            *label = format!("planner 輸出無效；{label}");
+        }
+    }
     DerivedViewRecord {
         claim: facts.claim.id.clone(),
         facts_seq: facts.observed_seq,
-        rendered: next_step_view(step),
+        rendered,
         questions,
         progress: workflow_progress_with_trace(workflow, facts, &step.trace),
         closed: facts.claim.closure.is_some(),

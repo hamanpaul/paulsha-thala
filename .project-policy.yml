@@ -36,6 +36,12 @@ preflight:
       kind: tests
       argv: ["cargo", "test", "--workspace"]
       timeout_seconds: 1800
+    # 對應 CI linux 的 test-support 步驟（12-04 owner）：以 #![cfg(feature = "test-support")] 開頭的測試檔
+    # 只有開這個 feature 才會編譯執行。root-mode（需要 root 與 UID 池）與 Windows 測試不在 preflight 範圍。
+    - name: tests-test-support
+      kind: tests
+      argv: ["cargo", "test", "-p", "thala-daemon", "--features", "test-support", "--no-fail-fast"]
+      timeout_seconds: 5400
     - name: windows-check
       kind: validation
       argv: ["cargo", "check", "--workspace", "--all-targets", "--target", "x86_64-pc-windows-gnu"]

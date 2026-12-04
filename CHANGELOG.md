@@ -6,6 +6,9 @@
 
 ## [Unreleased]
 
+- CI 省分鐘（owner 12-04）：feature 分支只由 pull_request 觸發；Windows 只在 main 或 `ci:windows` label 時執行；test-support 失敗後不再跑 release 建置、mingw 下載與 Windows 交叉檢查。preflight 新增 test-support 測試。
+- dogfood 第一批後續（Thala 自行完成並合併）：planner 的 plan 格式錯誤在收取時判為輸出無效並重試，重試用盡時標明原因；CI 的 root-mode 步驟安裝同次建置的隔離探針到產品路徑（#85，v0.0.1 正式環境的第一張 claim，agy 擔任 builder）。
+
 ## [0.0.1] - 2026-12-04
 
 第一次發版（owner 2026-12-04 裁決）：M5 出關的 RC 加上 dogfood 第一批。功能符合重構計畫 §17B 的 Bootstrap MVP 定義；dogfood 的人工介入率尚未達到 P5 的量化門檻，因此版號放在 0.1 之前。

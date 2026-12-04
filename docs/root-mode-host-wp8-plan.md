@@ -6,6 +6,8 @@
 
 主機 root-mode 步驟執行 uid 中其餘 ignored 測試及其他既有 root-mode 測試；container 工作的 image 由 `docker/tests/wp8.sh` 列舉並執行全部 ignored `m4_wp8::` 測試，並核對結果數量。
 
+主機的 uid 列舉與執行都使用 `--ignored --skip m4_wp8::`，並以列舉結果核對執行數；容器則以 `m4_wp8:: --ignored` 列舉及執行，核對全部結果。既有其他測試的篩選條件維持不變。
+
 ## Tasks
 
 - 為每條 machine gate 驗收新增持久的自動化測試，包括主機與容器篩選、計數及負例。

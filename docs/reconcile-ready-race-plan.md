@@ -7,7 +7,7 @@
 ## 修法與 tasks
 
 - [x] 以交易內條件檢查辨識過期的 Ready facts；停止本次 claim 的後續派工，由下一輪重新讀取 facts。
-- [ ] 為每條 machine gate 驗收新增持久的自動化測試：固定在 Core 讀取 facts 後讓 job 離開 Ready，確認 reconcile 安全停止、保留 job 且不重複派工。現有測試僅直接涵蓋 domain 與 store，尚未固定真實 Core 的時序。
-- [ ] 執行格式、靜態檢查與測試，並記錄結果。
+- [x] 為每條 machine gate 驗收新增持久的自動化測試：以測試專用注入點固定 Core 讀取 facts 後、supersede 前的狀態變更，驗證本輪成功返回、下一輪重新推導，且保留 job、不重複派工。將 Core 呼叫暫時還原為原始寫入時，測試重現「supersede_ready_job 只接受 Ready job」。
+- [x] 執行回歸測試及指定檢查，並記錄結果。
 
 交易內重新確認 job 仍為 current Ready；若已改變，Core 停止使用該次推導並等待下一輪。這保留已啟動的 job，也避免根據過期 facts 建立新 job。

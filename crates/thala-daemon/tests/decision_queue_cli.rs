@@ -6,6 +6,20 @@ use common::monitor::Fixture;
 use thala_domain::projection::{MonitorQuery, MonitorReply};
 
 #[test]
+fn query_help_shows_host_examples() {
+    let fixture = Fixture::new();
+    let config = common::cli::config(&fixture.runtime).unwrap();
+    for (command, example) in [
+        ("decision-queue", "thala-ctl exec decision-queue"),
+        ("next-step", "thala-ctl exec next-step --claim <CLAIM>"),
+    ] {
+        let output = common::cli::run(&fixture.runtime, &config, &[command, "--help"]).unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(example));
+    }
+}
+
+#[test]
 fn monitor_queries_match_cli_and_do_not_change_facts() {
     let fixture = Fixture::new();
     let config = common::cli::config(&fixture.runtime).unwrap();

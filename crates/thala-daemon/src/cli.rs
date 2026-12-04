@@ -135,12 +135,12 @@ enum Commands {
     },
     #[command(
         about = "以 JSON 讀取待判斷問題佇列（claim 與問題）",
-        long_about = "以 JSON 陣列讀取 monitor decision queue；每項為 [claim, question]。"
+        long_about = "以 JSON 陣列讀取 monitor decision queue；每項為 [claim, question]。\n\nHost：thala-ctl exec decision-queue"
     )]
     DecisionQueue,
     #[command(
         about = "以 JSON 讀取指定 claim 的下一步 view",
-        long_about = "以 JSON 讀取 monitor 下一步 view：claim、facts_seq、rendered、questions、progress、closed、derived_unix。"
+        long_about = "以 JSON 讀取 monitor 下一步 view：claim、facts_seq、rendered、questions、progress、closed、derived_unix。\n\nHost：thala-ctl exec next-step --claim <CLAIM>"
     )]
     NextStep {
         #[arg(long, value_name = "CLAIM", help = "claim id")]

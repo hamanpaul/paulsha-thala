@@ -1,19 +1,23 @@
 name: Tests
 
 # Rust 測試 gate：Linux 跑 fmt / clippy / test，Windows runner 跑真實 cargo test（雙平台契約，計畫 §12、§18 M1）。
+# GitHub Actions 計費（12-04 owner）：feature 分支只由 pull_request 觸發，push 只留給 main，
+# 避免同一次推送跑兩份；Windows（計費 2 倍）只在 main 或 PR 帶 `ci:windows` label 時跑。
+# labeled 事件只用來在 PR 中途加上 `ci:windows` 時補跑 Windows，linux 與 container 在 labeled 事件時跳過。
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - main
-      - 'feature/**'
 
 permissions:
   contents: read
 
 # 同一分支或 PR 有新的推送時取消仍在跑的舊 run（Actions 計費；10-17 起改批次 push）。
+# labeled 事件另成一組，加 label 不會取消同一 PR 正在跑的完整 run。
 concurrency:
-  group: tests-${{ github.event.pull_request.number || github.ref }}
+  group: tests-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && format('-label-{0}', github.event.label.name) || '' }}
   cancel-in-progress: true
 
 env:
@@ -29,6 +33,7 @@ jobs:
     # 被中止時不再回報本機位址（write-out 為 `:-1`），F-JPX2 的 proxy 拒絕歸屬因此必然失敗；產品面的
     # 相容處理列在 docs/m5-exit-report.md 第 5 節，完成前不要改回 ubuntu-latest。
     runs-on: ubuntu-24.04
+    if: github.event.action != 'labeled'
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -71,10 +76,6 @@ jobs:
           node_bin="$(command -v node)"
           [ -x /usr/bin/node ] || sudo ln -s "$node_bin" /usr/bin/node
           /usr/bin/node --version
-      - name: Install mingw (windows cross-check 需要 rusqlite bundled 的 C 編譯器)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64-x86-64
       - name: linux 後續測試步驟條件檢查
         run: python3 scripts/tests/check_linux_test_workflow.py
       - name: fmt
@@ -99,6 +100,7 @@ jobs:
           fi
           echo "Executed platform tests: $count"
       - name: root-mode uid tests
+        # test-support 失敗後仍執行：只約 1 分鐘，root-mode 的回歸才不會被 test-support 的失敗遮住。
         if: ${{ !cancelled() }}
         # One test at a time with a per-executable timeout, so a hung test is named in its log.
         timeout-minutes: 60
@@ -231,7 +233,6 @@ jobs:
           fi
           echo "Executed root-mode tests: $uid_count+$uid_daemon_count+$trust_count+$worktree_count+$skills_count+$monitor_count+$cred_grant_count=$((uid_count + uid_daemon_count + trust_count + worktree_count + skills_count + monitor_count + cred_grant_count)) (matches --ignored --list)"
       - name: crash points compile out without test-support
-        if: ${{ !cancelled() }}
         shell: bash
         run: |
           cargo build -p thala-daemon --release --target-dir target/no-test-support
@@ -239,26 +240,27 @@ jobs:
           cargo test -p thala-daemon --features test-support --test envelope ci_crash_point_enabled_aborts_child_process -- --exact
           cargo test -p thala-daemon --features test-support --test envelope ci_crash_point_uses_snake_case_wire_name -- --exact
       - name: free Linux build artifacts before the Windows cross-checks
-        if: ${{ !cancelled() }}
         # Linux 測試已跑完；cross-check 用獨立的 target/x86_64-pc-windows-gnu，刪掉 host 的 debug 產物避免 runner 磁碟耗盡。
         run: |
           df -h /
           du -sh target/debug target/no-test-support 2>/dev/null || true
           rm -rf target/debug target/no-test-support
           df -h /
+      - name: Install mingw (windows cross-check 需要 rusqlite bundled 的 C 編譯器)
+        # Azure 套件鏡像下載 mingw 每次 32～64 分鐘（12-04 實測）；放在交叉檢查前，前面失敗時就不下載。
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
       - name: windows cross-check
-        if: ${{ !cancelled() }}
         run: cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
       - name: daemon test-support Windows cross-check
-        if: ${{ !cancelled() }}
         run: cargo check -p thala-daemon --features test-support --all-targets --target x86_64-pc-windows-gnu
       - name: windows-target clippy
-        if: ${{ !cancelled() }}
         run: cargo clippy -p thala-daemon --target x86_64-pc-windows-gnu --all-targets -- -D warnings
       - name: daemon test-support Windows-target clippy
-        if: ${{ !cancelled() }}
         run: cargo clippy -p thala-daemon --features test-support --all-targets --target x86_64-pc-windows-gnu -- -D warnings
       - name: thala-domain 禁字依賴檢查
+        # 前面失敗後仍執行：只是 cargo tree，幾秒內完成。
         if: ${{ !cancelled() }}
         run: |
           domain_tree=$(cargo tree -p thala-domain -e normal --target all) || exit $?
@@ -283,6 +285,7 @@ jobs:
   container:
     # M4 container job: build both image flavors and run the WP4a-1 image fixtures.
     runs-on: ubuntu-latest
+    if: github.event.action != 'labeled'
     timeout-minutes: 90  # ci-release 約 25 分、ci-test 約 20 分，加上兩組 acceptance fixture
     steps:
       - name: Checkout
@@ -310,6 +313,10 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    if: >-
+      github.event_name == 'push'
+      || (github.event.action == 'labeled' && github.event.label.name == 'ci:windows')
+      || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'ci:windows'))
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0

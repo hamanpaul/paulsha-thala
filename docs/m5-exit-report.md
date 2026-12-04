@@ -5,6 +5,7 @@
 **狀態：M5 出關 PASS（owner 2026-12-02 簽核）；2026-12-03 以 merge commit `da1e1316` 併入 `main`。** 原訂的生效前提是 `feature/m5-exit` 回 `main` 的 PR 之 GitHub CI 全綠；owner 於 2026-12-03 裁決不再追到全綠，未綠的項目列入 M6 後合併，見第 6 節。
 
 - **最終 RC**：commit `5481002c2770248dd7ac4e76caca37b4d5222903`（tree `10eb7c34`），build `078aa66d2471c55e0ab8294ffe86e91d7b20f2881c0428956ac8c3ee0421b323`，image `thala-rc:5481002`（`sha256:5b4c3e30…`）。涵蓋 R105-F8（V8-OBJMODE）、R105-F10（量測名單由凍結提供）、R105-F11（舊格式生效凍結只關 launch）。
+- **RC 標記（2026-12-04 補充）**：12-03 曾打 tag `m5-rc-5481002` 標記這個 RC；因 policy R-07 以最新 tag 比對 VERSION，所有 PR 都會失敗，owner 12-04 裁決刪除該 tag，改以 dogfood 第一批合併後的 `main` 打 `v0.0.1` 作為第一次發版。RC 的 commit 仍是上一行的 `5481002c`。
 - **量測凍結**：`69f849ed7054a5d2c3c5dfaf4b8ea78b70743d79ea17e9ae632a263c952ea710`（J14：2026-12-01 10:20 +08:00；J13 18 checks ready）。
 - **T1 v8**：2026-12-01 10:20～12-02 14:51。cohort 依登記序連續送出 8 張（#7、#8、#9、#13、#14、#18、#19、#20）：merged 7、withdrawn 1（#13）。coverage lane 3 張（s9、argon done；copilot withdrawn）。pair-run 5 組有效配對。
 - **T4**：drain、exit-gate、GC 讀回、預留對帳、restart_check、trial tip 推回 GitHub `m5-trial`（`c61b2b04`）、bypass audit、shadow audit、外連擷取收據、`m5 finalize`：`OK finalize manifest verified`（65 檔；manifest sha256 `310eb7de…af32d3`，report.json sha256 `d1f9c283…63262b`）；定稿 blockers 無、簽註缺口無、witness 全部 Consistent。

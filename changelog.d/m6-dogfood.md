@@ -15,3 +15,7 @@
 - 測試：`s16_tier_trace_recorded_in_selection_trace` 等不到 tier trace 時，失敗訊息列出 claim 各 job 的結果、launch 拒絕與原因，以及 daemon／Core stderr 末段（遮蔽祕密與家目錄路徑）。
 
 （以上由 Thala 在容器內自行完成並合併到 dogfood 分支：issue #73～#77、#79、#81，以及 #80 的第一部分。）
+
+### Release
+
+- 第一次發版 0.0.1：`VERSION` 由 0.1.0 改為 0.0.1；刪除 tag `m5-rc-5481002`（R-07 以最新 tag 比對 VERSION），合併後在 `main` 打 `v0.0.1`。

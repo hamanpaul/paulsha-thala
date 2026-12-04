@@ -654,8 +654,11 @@ fn tick_elapsed(started: Instant, _config: &DaemonConfig) -> Duration {
 }
 
 #[cfg(feature = "test-support")]
+type BeforeSupersedeHook = Box<dyn FnOnce(&Connection, &thala_domain::job::JobRef)>;
+
+#[cfg(feature = "test-support")]
 thread_local! {
-    static BEFORE_SUPERSEDE: std::cell::RefCell<Option<Box<dyn FnOnce(&Connection, &thala_domain::job::JobRef)>>> = std::cell::RefCell::new(None);
+    static BEFORE_SUPERSEDE: std::cell::RefCell<Option<BeforeSupersedeHook>> = std::cell::RefCell::new(None);
 }
 
 /// 測試用入口：在 Core 準備 supersede 前執行一次注入的狀態變更。

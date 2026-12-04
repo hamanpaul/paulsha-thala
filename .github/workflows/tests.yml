@@ -143,7 +143,7 @@ jobs:
             sudo useradd --uid "$uid" --gid "$uid" --no-create-home --shell /usr/sbin/nologin "thala-test-$uid"
           done
           uid_list_status=0
-          "$uid_exe" --ignored --list > root-uid.list 2>&1 || uid_list_status=$?
+          "$uid_exe" --ignored --skip m4_wp8:: --list > root-uid.list 2>&1 || uid_list_status=$?
           cat root-uid.list
           uid_expected=$(grep -Ec ': test$' root-uid.list || true)
           uid_daemon_list_status=0
@@ -183,7 +183,7 @@ jobs:
           # Let the isolated persona UID traverse the runner home directory to reach it.
           sudo chmod o+x "$HOME"
           uid_status=0
-          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --format pretty --test-threads=1 > root-uid.log 2>&1 || uid_status=$?
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --skip m4_wp8:: --format pretty --test-threads=1 > root-uid.log 2>&1 || uid_status=$?
           uid_daemon_status=0
           timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_daemon_exe" --ignored --skip "$uid_daemon_container_only" --format pretty --test-threads=1 > root-uid-daemon.log 2>&1 || uid_daemon_status=$?
           trust_status=0

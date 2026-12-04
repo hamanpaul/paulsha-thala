@@ -572,3 +572,117 @@ fn legacy_planner_prompt_ignores_plan_examples_in_goal_and_scope() {
     let (plan, _) = thala_domain::next_step::plan_review::latest_output(&facts).unwrap();
     assert_eq!(plan, fixture.plan);
 }
+
+#[test]
+fn planner_malformed_plan_is_output_invalid_and_retries() {
+    for kind in ["missing_done", "unknown", "wrong_type"] {
+        let fixture = Planner::new();
+        let path = Path::new(&fixture.config.paths.runtime_root)
+            .join(format!(
+                "job-{}@{}",
+                fixture.job.r#ref.job, fixture.job.r#ref.attempt
+            ))
+            .join("terminal.json");
+        let mut terminal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        match kind {
+            "missing_done" => terminal["payload"]["tasks"] = serde_json::json!([{"text": "test"}]),
+            "unknown" => terminal["payload"]["unexpected_field"] = serde_json::json!(true),
+            _ => terminal["payload"]["tasks"] = serde_json::json!("wrong type"),
+        }
+        fs::write(&path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+        let mut core =
+            common::core_loop::spawn_core(&fixture.runtime, &fixture.config, &fixture.instance)
+                .unwrap();
+        core.wait_for_first_tick().unwrap();
+        core.request_stop().unwrap();
+        assert!(core.wait().unwrap().success());
+        let failure: Option<String> = fixture
+            .connection
+            .query_row(
+                "SELECT failure_class FROM job_results WHERE job_id=?1 AND attempt=?2",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failure.as_deref(), Some("output_invalid"), "{kind}");
+        fixture.core_until(|_| {
+            thala_store::facts::load_jobs(&fixture.connection, &fixture.plan.claim)
+                .unwrap()
+                .iter()
+                .any(|job| job.persona == Persona::Planner && job.r#ref != fixture.job.r#ref)
+        });
+    }
+}
+
+#[test]
+fn planner_invalid_output_exhausts_retry_with_reason() {
+    let fixture = Planner::new();
+    let corrupt = |job: &Job| {
+        let path = Path::new(&fixture.config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+            .join("terminal.json");
+        let mut terminal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        terminal["payload"]["tasks"] = serde_json::json!([{"text": "test"}]);
+        fs::write(path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+    };
+    corrupt(&fixture.job);
+    fixture.core_until(|_| {
+        thala_store::facts::load_jobs(&fixture.connection, &fixture.plan.claim)
+            .unwrap()
+            .iter()
+            .any(|job| job.persona == Persona::Planner && job.r#ref != fixture.job.r#ref)
+    });
+    let retry = thala_store::facts::load_jobs(&fixture.connection, &fixture.plan.claim)
+        .unwrap()
+        .into_iter()
+        .find(|job| job.persona == Persona::Planner && job.r#ref != fixture.job.r#ref)
+        .unwrap();
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &fixture.config,
+        &fixture.connection,
+        &fixture.instance,
+        &retry,
+    )
+    .unwrap();
+    assert!(wrappers.remove(0).wait().unwrap().success());
+    thala_store::write::record_process_tree_exit(
+        &fixture.connection,
+        &retry.r#ref,
+        &fixture.instance,
+        "tree_exited",
+    )
+    .unwrap();
+    corrupt(&retry);
+    fixture.core_until(|view| {
+        view.rendered
+            .actions
+            .iter()
+            .any(|action| action.contains("重試上限"))
+    });
+    let view = thala_store::facts::load_derived_view(&fixture.connection, &fixture.plan.claim)
+        .unwrap()
+        .unwrap();
+    let rendered = view.rendered.actions.join(" ");
+    assert!(rendered.contains("planner 輸出無效"), "{rendered}");
+    assert!(rendered.contains("重試上限"), "{rendered}");
+    let jobs = thala_store::facts::load_jobs(&fixture.connection, &fixture.plan.claim).unwrap();
+    assert_eq!(
+        jobs.iter()
+            .filter(|job| job.persona == Persona::Planner)
+            .count(),
+        2
+    );
+    for job in [fixture.job, retry] {
+        let failure: Option<String> = fixture
+            .connection
+            .query_row(
+                "SELECT failure_class FROM job_results WHERE job_id=?1 AND attempt=?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failure.as_deref(), Some("output_invalid"));
+    }
+}

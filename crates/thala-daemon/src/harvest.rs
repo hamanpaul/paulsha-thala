@@ -372,12 +372,11 @@ fn harvest_job_with_throttle_fence(
         )
     {
         if let JobOutcome::Completed { payload } = &mut result.outcome {
-            if payload.is_object() {
-                let skeleton = read_planner_skeleton(&runtime_dir)?;
-                if complete_planner_owned_fields(payload, &skeleton).is_err() {
-                    result.outcome =
-                        JobOutcome::Failed(thala_domain::job::FailureClass::OutputInvalid);
-                }
+            let skeleton = read_planner_skeleton(&runtime_dir)?;
+            if complete_planner_owned_fields(payload, &skeleton).is_err()
+                || serde_json::from_value::<Plan>(payload.clone()).is_err()
+            {
+                result.outcome = JobOutcome::Failed(thala_domain::job::FailureClass::OutputInvalid);
             }
         }
     }
@@ -1621,7 +1620,7 @@ fn invalidate_selection_output(
 
 /// M5 出關 P1（B-11）：planner 把有效授權以外的 closing op 寫進 plan 時，收取階段就判 OutputInvalid，
 /// 走既有 SemanticRepair 交回同一模型的 planner。否則要等 merge 之後才出現沒有回答入口的
-/// RejectOrAdjustAuthorization。payload 解析不了的情況維持 `planner_plan_output` 的既有路徑（B-05）；
+/// RejectOrAdjustAuthorization。格式錯誤已在收取時判為輸出無效；
 /// 有效授權取 latest 或 current，與 `adopt_planner_plan` 相同。
 fn invalidate_unauthorized_closing_operations(
     facts: &thala_domain::facts::ClaimFacts,

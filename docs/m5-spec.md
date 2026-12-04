@@ -6879,3 +6879,5 @@ R101 在拋棄式環境裝 v7 凍結、watch 運作中，以真 claude／pi／co
 planner 啟動時在 runtime 目錄的 `planner-skeleton.json` 保存與 prompt 相同的 Plan 骨架。舊版 launch 沒有此檔時，從該 job 保存的 `prompt.md` 最後一個 daemon 固定標題及 `plan-json` 區段還原原始骨架，避免 Goal／Scope 的同名範例干擾。收取時以該骨架補齊缺少的 `skill_list_digest`、`id`、`claim`、`revision`、`spec_version`、`workflow` 與 `gate_pins`；已有欄位與骨架不同則判為輸出無效，診斷不包含欄位值。補齊發生在持久化前，採納及 plan review 使用同一份結果。不得用目前 facts 重建骨架：已收取的結果會成為 prior，使 revision 遞增。
 
 驗證工作項目：為每條 machine gate 驗收新增持久的自動化測試。`planner_launch_skeleton_completes_persisted_output_and_survives_ticks` 逐欄驗證補齊後的持久化與 review 讀取；`planner_owned_field_conflicts_are_invalid` 驗證衝突無效且不洩漏值；`planner_complete_output_remains_adopted_across_ticks` 驗證完整輸出跨 tick 保持採納。收取流程先補齊 `JobResult`，再寫入 `HarvestRecord`；`plan_review::planner_outputs` 從 facts 中的結果讀取，因此採納與 review 讀到同一份內容。
+
+收取 planner 輸出時，補齊 daemon 自有欄位後以 `Plan` 解析；缺少必要欄位、未知欄位或型別錯誤均判為 `Failed(OutputInvalid)`，依授權的 retry_limit 重試。升級前已因 plan 採納失敗受阻的 claim，請先 cancel 再重送；既有結果不自動復原。驗證工作項目：為每條 machine gate 驗收新增持久的自動化測試。

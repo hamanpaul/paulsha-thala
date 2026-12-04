@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- dogfood 第二、三批（Thala 在 v0.0.1 正式環境並行完成）：新增 `thala decision-queue`、`thala next-step` 唯讀 CLI；ship gate 執行 test-support 測試；修正 Core reconcile 的 Ready 競態、agy 額度用盡的辨識與改派、Done 結案後的終局 view；CI 主機 root-mode 步驟排除容器契約測試；plan 規模過大且不能拆子 claim 時先詢問主 agent。
+- dogfood 第二、三批（Thala 在 v0.0.1 正式環境並行完成）：新增 `thala decision-queue`、`thala next-step` 唯讀 CLI；ship gate 執行 test-support 測試；修正 Core reconcile 的 Ready 競態、agy 額度用盡的辨識與改派、Done 結案後的終局 view；CI 主機 root-mode 步驟排除容器契約測試；plan 規模過大且不能拆子 claim 時先詢問主 agent；修正外連擷取 stop 路徑的偶發誤判。
 - CI 省分鐘（owner 12-04）：feature 分支只由 pull_request 觸發；Windows 只在 main 或 `ci:windows` label 時執行；test-support 失敗後不再跑 release 建置、mingw 下載與 Windows 交叉檢查。preflight 新增 test-support 測試。
 - dogfood 第一批後續（Thala 自行完成並合併）：planner 的 plan 格式錯誤在收取時判為輸出無效並重試，重試用盡時標明原因；CI 的 root-mode 步驟安裝同次建置的隔離探針到產品路徑（#85，v0.0.1 正式環境的第一張 claim，agy 擔任 builder）。
 

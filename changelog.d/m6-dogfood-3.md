@@ -13,5 +13,6 @@
 - Core 讀取 facts 後、取代 Ready job 之前，該 job 已被啟動時，reconcile 不再因「只接受 Ready job」而失敗；改由下一輪重新推導，不重複派工。
 - agy 的額度用盡（Individual quota reached）判為週額度用盡並改派其他模型；單獨的 RESOURCE_EXHAUSTED 判為限流並等待。
 - claim 以 Done 結案後，寫入父子 claim 的終局 view；已結案的 view 不再因全域序號前進而顯示過期。
+- 外連擷取的 stop 路徑：主流程與訊號處理對同一個子行程重複等待，CPU 吃緊時會把已排空的擷取誤記為「capture drain unproven」；改為由子行程自行記錄結束狀態，無法證明排空時仍視為未完成。
 
 （以上由 Thala 在 v0.0.1 正式環境中並行完成。）

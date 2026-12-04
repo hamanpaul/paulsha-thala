@@ -8,8 +8,11 @@
 - 欄位加在 `NextStepView` 末端；`ClaimStatusView` 與 `DerivedViewRecord` 既有欄位順序不變。
 
 ## 協定版本提高的理由
-`NextStepView` 標有 `deny_unknown_fields`。新欄位出現在回覆時，舊版 client 會解碼失敗，因此 monitor 協定版本由 2 提高為 3（`MonitorProtocolVersion(3)`，client 與 server 同步）。舊版本（含 2）的請求收到 `MonitorError::ProtocolMismatch { supported: 3 }`。release manifest 的 `monitor_wire` 屬 release 相容軸，不在本變更範圍。
+`NextStepView` 標有 `deny_unknown_fields`。新欄位出現在回覆時，舊版 client 會解碼失敗，因此 monitor 協定版本由 2 提高為 3（`MonitorProtocolVersion(3)`，client 與 server 同步）。舊版本（含 2）的請求收到 `MonitorError::ProtocolMismatch { supported: 3 }`。
+
+新欄位也會寫入 SQLite 的 `derived_views`，舊 daemon 讀到非空欄位會因 `deny_unknown_fields` 解碼失敗。因此 release manifest 的 `monitor_wire`（`thala_daemon::release::MONITOR_WIRE`）同步由 2 提高為 3：新 release 對 `monitor_wire = 2` 的舊 daemon，`release_compat` 回 `RequiresImageUpgrade(MonitorWire { release: 3, daemon: 2 })`，不可熱切（依 m4-spec D-16、FM-24、§9.8）。
 
 ## 測試
-- `crates/thala-domain/tests/m5_next_step_view_reasons.rs`：欄位等於同一次推導的集合、無受阻或等待時省略、舊 JSON 相容。
+- `crates/thala-domain/tests/m5_next_step_view_reasons.rs`：受阻與等待 claim 皆以合成 ClaimFacts 執行 Core 推導後比對投影、無受阻或等待時省略、舊 JSON 相容。
 - `crates/thala-daemon/tests/monitor.rs`：status 與 next_step 回覆帶出欄位、協定 2 的請求收到 `ProtocolMismatch`。
+- `crates/thala-daemon/tests/m5_monitor_wire_release.rs`：新 release 對舊 daemon 回 `RequiresImageUpgrade(MonitorWire)`。

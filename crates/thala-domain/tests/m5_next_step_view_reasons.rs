@@ -5,13 +5,18 @@ mod common;
 
 use common::{continue_step, ensure_claim_budget};
 use thala_domain::budget::Units;
+use thala_domain::candidate::Surface;
 use thala_domain::git_operation::GitOperationKind;
+use thala_domain::ids::AcceptanceCriterionId;
 use thala_domain::ids::{ClaimId, CommitId};
 use thala_domain::next_step::{
     BlockedReason, DefinitionStatus, DerivationTrace, NextAction, NextStep, ReconcileSummary,
     WaitingCondition,
 };
+use thala_domain::plan::AcceptanceProducer;
 use thala_domain::projection::{next_step_view, NextStepView};
+use thala_domain::snapshot::SnapshotKind;
+use thala_domain::spec::{AcceptanceCriterion, VerificationKind};
 use thala_testkit::builders::{assert_both_paths, ClaimFactsBuilder};
 use thala_testkit::judgment_stub::JudgmentStub;
 
@@ -108,6 +113,51 @@ fn waiting_view_equals_the_same_derivation_waiting_set_and_round_trips() {
     assert_eq!(view.blocked_reasons, Some(vec![blocked]));
     let json = serde_json::to_string(&view).unwrap();
     assert_eq!(serde_json::from_str::<NextStepView>(&json).unwrap(), view);
+}
+
+#[test]
+fn waiting_claim_view_equals_the_same_derivation_waiting_set() {
+    let mut facts = ClaimFactsBuilder::scenario_a();
+    let criterion = AcceptanceCriterionId::from("AC-4");
+    facts.spec.acceptance_criteria.push(AcceptanceCriterion {
+        id: criterion.clone(),
+        statement: "pull request snapshot is available".into(),
+        verification: VerificationKind::GitSnapshot {
+            kind: SnapshotKind::PullRequest,
+        },
+        gherkin: Vec::new(),
+    });
+    facts.plan.as_mut().unwrap().acceptance_mapping.insert(
+        criterion,
+        AcceptanceProducer::GitSnapshot(SnapshotKind::PullRequest),
+    );
+    let spec_digest = facts.spec.content_digest();
+    for evidence in &mut facts.evidence {
+        if evidence.required_surfaces.contains_key(&Surface::Spec) {
+            evidence
+                .required_surfaces
+                .insert(Surface::Spec, spec_digest);
+        }
+    }
+    ensure_claim_budget(&mut facts);
+    let derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let step = continue_step(&derivation);
+    let expected: Vec<WaitingCondition> = step
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::Waiting(condition) => Some(condition.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        expected.contains(&WaitingCondition::ExternalSnapshot(
+            SnapshotKind::PullRequest
+        )),
+        "fixture 必須推導出等待條件：{expected:?}"
+    );
+    let view = next_step_view(step);
+    assert_eq!(view.waiting_conditions, Some(expected));
 }
 
 #[test]

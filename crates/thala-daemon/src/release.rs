@@ -20,7 +20,7 @@ use thala_store::connection::{StoreConnectionReceipt, StoreError};
 use thala_store::{facts, write};
 
 pub const DAEMON_PROTOCOL: u32 = 1;
-pub const MONITOR_WIRE: u32 = 2;
+pub const MONITOR_WIRE: u32 = 3;
 
 static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
 

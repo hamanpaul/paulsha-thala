@@ -572,3 +572,45 @@ fn legacy_planner_prompt_ignores_plan_examples_in_goal_and_scope() {
     let (plan, _) = thala_domain::next_step::plan_review::latest_output(&facts).unwrap();
     assert_eq!(plan, fixture.plan);
 }
+
+#[test]
+fn planner_malformed_plan_is_output_invalid_and_retries() {
+    for kind in ["missing_done", "unknown", "wrong_type"] {
+        let fixture = Planner::new();
+        let path = Path::new(&fixture.config.paths.runtime_root)
+            .join(format!(
+                "job-{}@{}",
+                fixture.job.r#ref.job, fixture.job.r#ref.attempt
+            ))
+            .join("terminal.json");
+        let mut terminal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        match kind {
+            "missing_done" => terminal["payload"]["tasks"] = serde_json::json!([{"text": "test"}]),
+            "unknown" => terminal["payload"]["unexpected_field"] = serde_json::json!(true),
+            _ => terminal["payload"]["tasks"] = serde_json::json!("wrong type"),
+        }
+        fs::write(&path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+        let mut core =
+            common::core_loop::spawn_core(&fixture.runtime, &fixture.config, &fixture.instance)
+                .unwrap();
+        core.wait_for_first_tick().unwrap();
+        core.request_stop().unwrap();
+        assert!(core.wait().unwrap().success());
+        let failure: Option<String> = fixture
+            .connection
+            .query_row(
+                "SELECT failure_class FROM job_results WHERE job_id=?1 AND attempt=?2",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failure.as_deref(), Some("output_invalid"), "{kind}");
+        fixture.core_until(|_| {
+            thala_store::facts::load_jobs(&fixture.connection, &fixture.plan.claim)
+                .unwrap()
+                .iter()
+                .any(|job| job.persona == Persona::Planner && job.r#ref != fixture.job.r#ref)
+        });
+    }
+}

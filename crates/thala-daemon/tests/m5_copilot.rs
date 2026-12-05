@@ -716,7 +716,7 @@ fn s11_12_copilot_wrapper_rejects_missing_empty_and_nonregular_tokens() {
     fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
     let rewritten = Command::new("sed")
         .arg(format!(
-            "s|/opt/harness/node_modules/.bin/copilot|{}|g",
+            "s|$harness_root/node_modules/.bin/copilot|{}|g",
             recorder.display()
         ))
         .arg(source)
@@ -787,7 +787,7 @@ exec "$FAKE_COPILOT_BIN" "$@"
     fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
     let rewritten = Command::new("sed")
         .arg(format!(
-            "s|/opt/harness/node_modules/.bin/copilot|{}|g",
+            "s|$harness_root/node_modules/.bin/copilot|{}|g",
             recorder.display()
         ))
         .arg(source)
@@ -881,7 +881,7 @@ fn s11_12_copilot_wrapper_rejects_prompt_over_single_argument_limit() {
     fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
     let rewritten = Command::new("sed")
         .arg(format!(
-            "s|/opt/harness/node_modules/.bin/copilot|{}|g",
+            "s|$harness_root/node_modules/.bin/copilot|{}|g",
             recorder.display()
         ))
         .arg(source)
@@ -941,7 +941,7 @@ printf '%s\0' "$@" > "$HOME/received-argv"
         .join("../../docker/harness/copilot-wrapper.sh");
     let rewritten = Command::new("sed")
         .arg(format!(
-            "s|/opt/harness/node_modules/.bin/copilot|{}|g",
+            "s|$harness_root/node_modules/.bin/copilot|{}|g",
             recorder.display()
         ))
         .arg(source)
@@ -1132,7 +1132,7 @@ printf 'copilot version-fixture 1.0.92\n'
     write_executable_without_write_fd(
         &wrapper,
         &fs::read_to_string(source).unwrap().replace(
-            "/opt/harness/node_modules/.bin/copilot",
+            "$harness_root/node_modules/.bin/copilot",
             cli.to_str().unwrap(),
         ),
     );

@@ -55,7 +55,7 @@ fn wrapper_delivers_prompt_and_complete_model_to_fake_agy() {
     fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     let wrapper = include_str!("../../../docker/harness/agy-wrapper.sh")
-        .replace("/opt/harness/bin/agy-real", fake.to_str().unwrap());
+        .replace("$bin_dir/agy-real", fake.to_str().unwrap());
     let script = dir.path().join("wrapper");
     fs::write(&script, wrapper).unwrap();
     let mut child = Command::new("sh")

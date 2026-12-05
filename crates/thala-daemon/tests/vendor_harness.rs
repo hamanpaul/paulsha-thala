@@ -250,7 +250,7 @@ fn run_pi_wrapper_output(home: &Path, extra_env: &[(&str, &str)]) -> Output {
     .unwrap();
     let wrapper =
         std::fs::read_to_string(repo_root().join("docker/harness/pi-wrapper.sh")).unwrap();
-    let exec_line = "exec /opt/node/bin/node /opt/harness/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js \"$@\"";
+    let exec_line = "exec \"${harness_root%/*}/node/bin/node\" \"$harness_root/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js\" \"$@\"";
     assert!(wrapper.contains(exec_line));
     let patched = temp.join("pi-wrapper.sh");
     // The probe was just written by this process. Exec'ing it directly fails with ETXTBSY

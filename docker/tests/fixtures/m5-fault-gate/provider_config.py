@@ -101,7 +101,7 @@ def install(value):
         " print('M5 INJ-05 ready '+job,flush=True)\n"
         " scenario.update(wait_for_release_file=value['control_release'],wait_timeout_ms=600000)")
     assert json.loads(CONFIG.read_text())['harness_executables']['pi'] == str(ROOT / 'pi')
-    endpoint = 'exec /opt/node/bin/node /opt/harness/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js "$@"'
+    endpoint = 'exec "${harness_root%/*}/node/bin/node" "$harness_root/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" "$@"'
     assert value['wrapper_source'].count(endpoint) == 1, 'WP9 wrapper endpoint changed'
     validator = value['wrapper_source'].replace(endpoint, 'exec /opt/harness/bin/pi "$@"')
     directory = ROOT / value['scenario'] / value['claim']

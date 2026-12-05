@@ -126,7 +126,7 @@ print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'ok',
     fs::write(
         &wrapper,
         include_str!("../../../docker/harness/agy-wrapper.sh")
-            .replace("/opt/harness/bin/agy-real", fake.to_str().unwrap()),
+            .replace("$bin_dir/agy-real", fake.to_str().unwrap()),
     )
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();

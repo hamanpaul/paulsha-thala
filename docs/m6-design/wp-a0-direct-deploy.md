@@ -386,6 +386,8 @@ wrapper 必須從自身實際檔案位置解析同一產物內的工具。若經
 
 現況依據為三個 wrapper 的第 4、34、119 行。
 
+**實作（A3-9b）**：三個 wrapper 開頭以 `readlink -f -- "$0"` 取得自身實際路徑（symlink 先解析），令 `bin_dir`＝其所在目錄、`harness_root`＝`bin_dir` 的上一層。agy 取 `$bin_dir/agy-real`；copilot 取 `$harness_root/node_modules/.bin/copilot`；pi 取 `${harness_root%/*}/node/bin/node`（`<prefix>/harness` 與 `<prefix>/node` 為兄弟目錄）與 `$harness_root/node_modules/...`。Docker 的 `/opt/harness`、`/opt/node` 即 `prefix=/opt`，布局不變；程式內不再含任何 `/opt` 固定路徑，也不讀 PATH 找工具，因此預設位置缺席或放著另一版本都不影響。回歸測試為 `crates/thala-daemon/tests/wrapper_relocatable.rs`（非預設前綴、另一版本在 PATH 與工作目錄、symlink 啟動）。經 daemon 實際接線確認真正 CLI identity 的第③項驗收屬 §12 A3-9b 的後續接線，不在本切片。
+
 共用產物保留可讓 harness 與 Node 相互定位的布局。Docker 將內容安裝至既有預設位置，直接部署將相同內容安裝至版本化 runtime。
 
 驗收必須包含：

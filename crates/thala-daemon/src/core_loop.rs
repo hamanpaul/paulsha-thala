@@ -2167,6 +2167,13 @@ fn facts_unavailable_projection(
         },
         closed: false,
         derived_unix: now,
+        repo: None,
+        workflow_identity: None,
+        workflow_kind: None,
+        target_branch: None,
+        issue: None,
+        parent: None,
+        root: None,
     }
 }
 

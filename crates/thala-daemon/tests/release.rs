@@ -668,7 +668,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         let start = Instant::now();
         loop {
@@ -832,7 +832,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             f.connection
@@ -915,7 +915,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
     }
 
@@ -941,7 +941,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),
@@ -1098,7 +1098,7 @@ mod lifecycle {
         assert_eq!(
             c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             thala_store::facts::load_release_promotions(c)
@@ -1138,7 +1138,7 @@ mod lifecycle {
         assert_eq!(
             c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             thala_store::facts::load_image_adoptions(c)
@@ -1347,7 +1347,7 @@ mod lifecycle {
                         records.last().unwrap().reason.as_deref(),
                         Some("restored_from_backup")
                     );
-                    assert_eq!(version, 6);
+                    assert_eq!(version, thala_store::migrate::MIGRATIONS.last().unwrap().0);
                     break;
                 }
                 // observe_release_promotions already released its shared maintenance lock.
@@ -1732,7 +1732,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),
@@ -2038,7 +2038,7 @@ mod lifecycle {
                     connection
                         .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                         .unwrap(),
-                    6
+                    thala_store::migrate::MIGRATIONS.last().unwrap().0
                 );
                 break;
             }
@@ -2170,7 +2170,10 @@ mod lifecycle {
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap()
         };
-        assert_eq!(version(Path::new(&f.config.paths.state_db)), 6);
+        assert_eq!(
+            version(Path::new(&f.config.paths.state_db)),
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
+        );
 
         let new_stderr = f.root.path().join("new-core.stderr");
         let mut new_core = core_allow_migration(&new_binary, &f.path, "promo-bind", &new_stderr);
@@ -2479,7 +2482,7 @@ mod lifecycle {
             connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),

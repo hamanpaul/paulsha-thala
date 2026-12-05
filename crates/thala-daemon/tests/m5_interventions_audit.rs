@@ -258,6 +258,13 @@ fn persist_answerable_question(connection: &Connection, claim: &str) {
         },
         closed: false,
         derived_unix: 1_800_000_000,
+        repo: None,
+        workflow_identity: None,
+        workflow_kind: None,
+        target_branch: None,
+        issue: None,
+        parent: None,
+        root: None,
     };
     thala_store::write::persist_derived_view(connection, &view).expect("persist open question");
 }

@@ -2047,6 +2047,14 @@ fn persist_terminal_view(
     view.questions.clear();
     view.progress = thala_domain::projection::workflow_progress(&facts.workflow, &facts);
     view.closed = facts.claim.closure.is_some();
+    // 終局 view 已載入完整 facts：身分欄位照 store 填入，與一般 view 同源。
+    view.repo = Some(facts.claim.repo.clone());
+    view.workflow_identity = Some(facts.claim.workflow.clone());
+    view.workflow_kind = Some(facts.workflow.kind);
+    view.target_branch = Some(facts.claim.target_branch.clone());
+    view.issue = facts.claim.issue.clone();
+    view.parent = facts.claim.parent.clone();
+    view.root = Some(facts.claim.root.clone());
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
     Ok(())
 }
@@ -2167,6 +2175,13 @@ fn facts_unavailable_projection(
         },
         closed: false,
         derived_unix: now,
+        repo: None,
+        workflow_identity: None,
+        workflow_kind: None,
+        target_branch: None,
+        issue: None,
+        parent: None,
+        root: None,
     }
 }
 
@@ -10292,6 +10307,44 @@ mod cleanup {
                 assert_eq!(after.facts_seq, view.facts_seq);
                 assert_eq!(after.derived_unix, view.derived_unix);
             }
+        }
+
+        #[test]
+        fn terminal_views_keep_claim_identity_for_parent_and_cascaded_child() {
+            let (mut fixture, connection, facts, form) = parent_with_child();
+            let child = ClaimId::from("wp16-parent+research");
+            let config = m4_fixture_config(&fixture, &facts);
+            std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+            std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+            advance_parent_to_merged(&mut fixture, &connection, &facts, &form);
+            let mut tips = TargetTipWatch::default();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            for id in [&facts.claim.id, &child] {
+                let view = thala_store::facts::load_derived_view(&connection, id)
+                    .unwrap()
+                    .expect("終局 view");
+                assert!(view.closed);
+                let stored = thala_store::facts::load_claim_facts(&connection, id).unwrap();
+                assert_eq!(view.repo, Some(stored.claim.repo.clone()));
+                assert_eq!(view.workflow_identity, Some(stored.claim.workflow.clone()));
+                assert_eq!(view.workflow_kind, Some(stored.workflow.kind));
+                assert_eq!(view.target_branch, Some(stored.claim.target_branch.clone()));
+                assert_eq!(view.issue, stored.claim.issue.clone());
+                assert_eq!(view.parent, stored.claim.parent.clone());
+                assert_eq!(view.root, Some(stored.claim.root.clone()));
+            }
+            let child_view = thala_store::facts::load_derived_view(&connection, &child)
+                .unwrap()
+                .unwrap();
+            assert_eq!(child_view.parent, Some(facts.claim.id.clone()));
         }
 
         #[test]

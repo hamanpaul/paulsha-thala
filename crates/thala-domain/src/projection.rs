@@ -8,7 +8,9 @@ use crate::decision::DecisionKind;
 use crate::digest::Digest;
 use crate::evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict};
 use crate::facts::ClaimFacts;
-use crate::ids::{CandidateId, ClaimId, DomainError, EvidenceId, NonEmptyString, Seq};
+use crate::ids::{
+    BranchName, CandidateId, ClaimId, DomainError, EvidenceId, NonEmptyString, RepoId, Seq,
+};
 use crate::job::{Job, JobIsolation, JobRef, JobResult, LaunchRefusal, RuntimeRecord};
 use crate::next_step::{
     self, BlockedReason, CriterionVerdict, GitOperationIntent, NextAction, NextStep, Question,
@@ -16,7 +18,7 @@ use crate::next_step::{
 };
 use crate::resource::AvailabilityDecision;
 use crate::spec::Spec;
-use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowKind};
+use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowIdentity, WorkflowKind};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -307,6 +309,22 @@ pub struct DerivedViewRecord {
     pub progress: WorkflowProgress,
     pub closed: bool,
     pub derived_unix: u64,
+    /// claim 身分（N1，additive）：取自 claims 表同名欄位，由 Core 寫入 view 時帶出；舊 view 沒有這些欄位時為 None，monitor 不推導。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<RepoId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_identity: Option<WorkflowIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_kind: Option<WorkflowKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<BranchName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    /// 沒有父 claim 時省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ClaimId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<ClaimId>,
 }
 
 pub fn derived_view_for(
@@ -365,6 +383,13 @@ pub fn derived_view_for(
         progress: workflow_progress_with_trace(workflow, facts, &step.trace),
         closed: facts.claim.closure.is_some(),
         derived_unix,
+        repo: Some(facts.claim.repo.clone()),
+        workflow_identity: Some(facts.claim.workflow.clone()),
+        workflow_kind: Some(workflow.kind),
+        target_branch: Some(facts.claim.target_branch.clone()),
+        issue: facts.claim.issue.clone(),
+        parent: facts.claim.parent.clone(),
+        root: Some(facts.claim.root.clone()),
     }
 }
 
@@ -452,6 +477,22 @@ pub struct ClaimStatusView {
     /// M5 additive（WP4-L1）：claim 掛的 lane_id（由 `claim_lanes` 讀出）；None 不序列化，M1～M4 的 status 輸出不變。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<String>,
+    /// claim 身分（N1，additive）：取自 claims 表同名欄位，由 Core 寫入 view 時帶出；舊 view 沒有這些欄位時為 None，monitor 不推導。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<RepoId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_identity: Option<WorkflowIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_kind: Option<WorkflowKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<BranchName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    /// 沒有父 claim 時省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ClaimId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<ClaimId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -193,3 +193,39 @@ fn legacy_json_without_new_fields_still_deserializes() {
     assert_eq!(view.blocked_reasons, None);
     assert_eq!(view.waiting_conditions, None);
 }
+
+#[test]
+fn n1_derived_view_carries_claim_identity_and_old_json_decodes() {
+    use thala_domain::projection::{derived_view_for, DerivedViewRecord};
+
+    let facts = ClaimFactsBuilder::development_m2().build();
+    let derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let step = continue_step(&derivation);
+    let view = derived_view_for(step, &facts, &facts.workflow, 7);
+    assert_eq!(view.repo.as_ref(), Some(&facts.claim.repo));
+    assert_eq!(view.workflow_identity.as_ref(), Some(&facts.claim.workflow));
+    assert_eq!(view.workflow_kind, Some(facts.workflow.kind));
+    assert_eq!(
+        view.target_branch.as_ref(),
+        Some(&facts.claim.target_branch)
+    );
+    assert_eq!(view.issue, facts.claim.issue);
+    assert_eq!(view.parent, facts.claim.parent);
+    assert_eq!(view.root.as_ref(), Some(&facts.claim.root));
+
+    let mut json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json.get("parent").is_none(), facts.claim.parent.is_none());
+    for key in [
+        "repo",
+        "workflow_identity",
+        "workflow_kind",
+        "target_branch",
+        "issue",
+        "parent",
+        "root",
+    ] {
+        json.as_object_mut().unwrap().remove(key);
+    }
+    let old: DerivedViewRecord = serde_json::from_value(json).unwrap();
+    assert!(old.repo.is_none() && old.root.is_none() && old.parent.is_none());
+}

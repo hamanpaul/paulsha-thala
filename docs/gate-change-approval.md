@@ -43,3 +43,10 @@ pin identity 為該 gate 在 plan 中的 `GatePin::identity()`。claim、spec �
 未核准的自我修改不會因此通過：沒有相符綁定時診斷照舊產生，證據不被採信、仍詢問；
 spec 版本、candidate、gate、pin identity 任一不同即不相符。Reject 行為不變。
 gate 變更的核准不取代最終核准：`FinalApproval` 的流程沒有改動，合併仍須最終核准。
+
+### lineage 重用證據時的核准對象
+
+證據若是從 lineage 祖先重用（`LINEAGE_REUSE`），自我修改檢查仍看證據原本的 subject，
+但核准查詢一律使用「目前驗收／詢問所綁定的 subject 的 source candidate」
+（`gate_implementation_diagnostic_for` 的 `approval_subject`）。因此祖先的核准不會放行子 candidate，
+子 candidate 自己的核准則能解除子的詢問。

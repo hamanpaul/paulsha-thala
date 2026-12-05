@@ -3147,7 +3147,7 @@ fn evaluate_criteria_with_diagnostics(
         for evidence in applicable {
             if matches!(evidence.producer, EvidenceProducer::Gate { .. }) {
                 if let Some(diagnostic) =
-                    gate_implementation_diagnostic(facts, &evidence.subject, evidence)
+                    gate_implementation_diagnostic_for(facts, &evidence.subject, evidence, &subject)
                 {
                     diagnostics.push(diagnostic);
                     continue;
@@ -3349,10 +3349,36 @@ fn gate_change_approved(
     })
 }
 
+/// 驗收／詢問所綁定的 source candidate（ship candidate 取其 source）。
+fn subject_source_candidate(facts: &ClaimFacts, subject: &EvidenceSubject) -> Option<CandidateId> {
+    match subject {
+        EvidenceSubject::Candidate(candidate) => Some(candidate.clone()),
+        EvidenceSubject::ShipCandidate(ship) => facts
+            .ship_candidates
+            .iter()
+            .find(|candidate| &candidate.id == ship)
+            .map(|candidate| candidate.source.clone()),
+        EvidenceSubject::Spec(_)
+        | EvidenceSubject::CandidatePair { .. }
+        | EvidenceSubject::Plan { .. } => None,
+    }
+}
+
 fn gate_implementation_diagnostic(
     facts: &ClaimFacts,
     subject: &EvidenceSubject,
     evidence: &Evidence,
+) -> Option<Diagnostic> {
+    gate_implementation_diagnostic_for(facts, subject, evidence, subject)
+}
+
+/// 自我修改檢查看證據原 subject；gate 變更核准則只查目前驗收 subject 的 source candidate，
+/// 因此 lineage 祖先的核准不會放行子 candidate，子 candidate 的核准也能解除子的問題。
+fn gate_implementation_diagnostic_for(
+    facts: &ClaimFacts,
+    subject: &EvidenceSubject,
+    evidence: &Evidence,
+    approval_subject: &EvidenceSubject,
 ) -> Option<Diagnostic> {
     let EvidenceProducer::Gate { identity } = evidence.producer else {
         return None;
@@ -3388,7 +3414,9 @@ fn gate_implementation_diagnostic(
     let path = gate_self_modification(gate, touched).err()?;
     // 已有綁定相符的 gate 變更核准時，這條自我修改不再成為診斷（證據判為有效、不再詢問）；
     // 核准綁定 claim、spec 版本、candidate、gate 與 pin identity，任一不同即不適用。
-    if gate_change_approved(facts, &candidate_id, &gate.id) {
+    let approval_candidate =
+        subject_source_candidate(facts, approval_subject).unwrap_or_else(|| candidate_id.clone());
+    if gate_change_approved(facts, &approval_candidate, &gate.id) {
         return None;
     }
     Some(Diagnostic::GateImplementationTouched {
@@ -4018,7 +4046,8 @@ fn gate_change_needs_approval(
         };
         evidence_applicability(evidence, applicability_subject, &current_surfaces, &pins)
             == Applicability::Applicable
-            && gate_implementation_diagnostic(facts, &evidence.subject, evidence).is_some()
+            && gate_implementation_diagnostic_for(facts, &evidence.subject, evidence, &subject)
+                .is_some()
     });
     touched.then(|| (gate.clone(), candidate))
 }
@@ -10390,6 +10419,67 @@ mod wp5_domain_rule_tests {
         // 診斷（證據不被採信）與詢問必須同步：核准時兩者同時消失。
         assert_eq!(touched, asked);
         asked
+    }
+
+    #[test]
+    fn lineage_reused_evidence_uses_current_subject_candidate_for_approval() {
+        let mut facts = self_modified_facts();
+        let parent = candidate(&facts);
+        let child = archive_child(&parent);
+        let pin = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .gate_pins
+            .iter()
+            .find(|pin| pin.gate == GateId::from("unit"))
+            .unwrap()
+            .clone();
+        let evidence = facts
+            .evidence
+            .iter()
+            .find(|evidence| matches!(evidence.producer, EvidenceProducer::Gate { .. }))
+            .unwrap()
+            .clone();
+        let parent_subject = EvidenceSubject::Candidate(parent.id.clone());
+        let child_subject = EvidenceSubject::Candidate(child.id.clone());
+        let version = facts.spec.version;
+        // 只有父核准：不放行子。
+        let d = approval_decision(&facts, version, &parent.id, "unit", &pin);
+        facts.decisions.push(d);
+        assert!(gate_implementation_diagnostic_for(
+            &facts,
+            &parent_subject,
+            &evidence,
+            &child_subject
+        )
+        .is_some());
+        assert!(gate_implementation_diagnostic_for(
+            &facts,
+            &parent_subject,
+            &evidence,
+            &parent_subject
+        )
+        .is_none());
+        // 子核准：解除子的問題。
+        facts.decisions.clear();
+        let mut d = approval_decision(&facts, version, &child.id, "unit", &pin);
+        d.id = crate::ids::DecisionId::from("approve-child");
+        facts.decisions.push(d);
+        assert!(gate_implementation_diagnostic_for(
+            &facts,
+            &parent_subject,
+            &evidence,
+            &child_subject
+        )
+        .is_none());
+        assert!(gate_implementation_diagnostic_for(
+            &facts,
+            &parent_subject,
+            &evidence,
+            &parent_subject
+        )
+        .is_some());
     }
 
     #[test]

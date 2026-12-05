@@ -1,0 +1,1 @@
+- 新增版本化調度策略資料（`thala_domain::scheduling`、`config/scheduling.json`）：模型能力、角色最低 tier（planner≥tier3、builder≥tier1、reviewer 嚴格高於 builder）、三個 profile、訂閱守門線與並行規則；可解析、確定性 digest、非法資料拒絕。尚未接到選模；範例值未核定，不作正式環境預設（M6 WP-B0）。

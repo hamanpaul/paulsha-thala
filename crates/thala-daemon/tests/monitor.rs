@@ -1693,6 +1693,92 @@ fn n1_status_carries_claim_identity_equal_to_store_and_omits_absent_parent() {
 }
 
 #[test]
+fn n1_child_claim_identity_flows_from_store_through_derived_view_to_status() {
+    use thala_domain::next_step::{derive_next_step, Derivation};
+    use thala_domain::ports::DeterministicFallback;
+
+    let fixture = Fixture::new();
+    let parent = fixture.claim.clone();
+    // 子 claim：非空 issue、parent 為 fixture claim、root 不等於自身。
+    let (child, _) = fixture.seed_claim_with("n1-child-claim", |facts| {
+        facts.claim.issue = Some("owner/repo#62".to_owned());
+        facts.claim.parent = Some(parent.clone());
+        facts.claim.root = parent.clone();
+    });
+    assert_ne!(child, parent);
+
+    let connection = fixture.open_database();
+    let (issue, db_parent, db_root, repo, branch, workflow): (
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+    ) = connection
+        .query_row(
+            "SELECT issue_ref, parent_claim_id, root_claim_id, repo, target_branch, workflow_identity
+             FROM claims WHERE claim_id = ?1",
+            [child.as_ref()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .expect("child claim row");
+    assert_eq!(issue.as_deref(), Some("owner/repo#62"));
+    assert_eq!(db_parent.as_deref(), Some(parent.as_ref()));
+    assert_eq!(db_root, parent.as_ref());
+
+    // 正式路徑：store 載入 facts → 推導 → derived_view_for → 持久化。
+    let facts = thala_store::facts::load_claim_facts(&connection, &child).expect("load facts");
+    let git =
+        thala_git::cli::GitCli::open(&fixture.runtime.repo_dir).expect("open isolated repository");
+    let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback) else {
+        panic!("child claim fixture must stay open");
+    };
+    let view = thala_domain::projection::derived_view_for(&step, &facts, &facts.workflow, 5);
+    thala_store::write::persist_derived_view(&connection, &view).expect("persist derived view");
+
+    let _server = fixture.start_server();
+    let MonitorReply::Status(status) = fixture.request(MonitorQuery::Status {
+        claim: Some(child.clone()),
+    }) else {
+        panic!("status reply expected");
+    };
+    let claim = &status.claims[0];
+    assert_eq!(
+        claim.repo.as_ref().map(|v| v.0.as_str()),
+        Some(repo.as_str())
+    );
+    assert_eq!(
+        serde_json::to_value(&claim.workflow_identity).unwrap(),
+        serde_json::json!(workflow)
+    );
+    assert_eq!(claim.workflow_kind, Some(facts.workflow.kind));
+    assert_eq!(
+        claim.target_branch.as_ref().map(|v| v.0.as_str()),
+        Some(branch.as_str())
+    );
+    assert_eq!(claim.issue, issue);
+    assert_eq!(
+        claim.parent.as_ref().map(AsRef::as_ref),
+        Some(parent.as_ref())
+    );
+    assert_eq!(
+        claim.root.as_ref().map(AsRef::as_ref),
+        Some(db_root.as_str())
+    );
+    assert_ne!(claim.root.as_ref(), Some(&child));
+}
+
+#[test]
 fn n1_protocol_three_request_reads_identity_fields_and_old_view_json_still_decodes() {
     let fixture = Fixture::new();
     let _server = fixture.start_server();

@@ -149,7 +149,17 @@ impl Fixture {
     }
 
     pub fn seed_claim(&self, claim_name: &str) -> (ClaimId, DerivedViewRecord) {
+        self.seed_claim_with(claim_name, |_| {})
+    }
+
+    /// 與 `seed_claim` 相同，但寫入前可調整 facts（例如設定 issue、parent、root）。
+    pub fn seed_claim_with(
+        &self,
+        claim_name: &str,
+        adjust: impl FnOnce(&mut thala_domain::facts::ClaimFacts),
+    ) -> (ClaimId, DerivedViewRecord) {
         let mut facts = ClaimFactsBuilder::new(claim_name).build();
+        adjust(&mut facts);
         // Snapshot identity is global. Give this monitor-only claim distinct observations while
         // keeping its plan's required skill set empty.
         facts.snapshots.remove(&SnapshotKind::GitTargetTip);

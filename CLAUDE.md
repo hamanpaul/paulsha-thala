@@ -19,6 +19,11 @@ policy_version: 1.0.19
 - 工具鏈：Rust stable（2021 edition）、`rusqlite`（不用 ORM）；`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 必須全綠；`cargo check --target x86_64-pc-windows-gnu` 必須通過（雙平台契約）。
 - 模型分工（owner 10-08 裁決；2026-10-16 `m4-adversary-model` 更新）：builder 依 JEV 路由（Codex `gpt-6-luna`／`gpt-6.1-sol`、agy／Claude Haiku 等，額度逼近上限時進 luna 模式拆分子任務）；reviewer 用 Claude Sonnet（或 agy／`gemini-4-argon`／Claude 退路）；對抗審查用 Codex `gpt-6.1-sol`。
 - 每個工作包在各自 worktree（`../paulsha-thala-worktrees/<pkg>`）實作，合併後立即刪除 worktree 與分支，不留孤兒（計畫 §17F）。
+- 設計原則（owner 2026-12-05）：DRY、KISS、YAGNI。適用於程式、測試、規格與流程，也適用於審查意見。
+  - DRY：動手前先找 repo 既有的工具、規則與文件（例如 `scripts/gates.sh`），能沿用就不另做。同一件事只寫在一個地方，其他地方引用它。
+  - KISS：遇到問題，先看能不能拿掉造成它的來源，其次才是加規則或機制。修正讓東西變長、變複雜時，停下來重新看範圍。
+  - YAGNI：只做目前的驗收條件或已裁決的範圍需要的。「也許用得到」的記入待辦，不寫進規格或程式。
+  - 審查：建議新增機制之前，先說明不加的具體代價；能用刪除、合併或引用既有做法解決的，優先那樣建議。
 
 ## 動工前
 - [ ] 確認當前分支不是 `main`

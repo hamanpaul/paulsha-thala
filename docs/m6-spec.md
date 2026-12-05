@@ -1,6 +1,6 @@
-# paulsha-thala M6 實作規格（v0.3.10 計畫 · M6 Replacement + Handoff / Consumer Migration）— r16
+# paulsha-thala M6 實作規格（v0.3.10 計畫 · M6 Replacement + Handoff / Consumer Migration）— r17
 
-> **狀態：r16（2026-12-05），定稿。r6（12-04）已併入 owner 當日六項裁決，對抗審查六輪後通過。r7 起依 owner 12-05 的指示加入工作線 G（§8A：成果整合與回 main）；這一節經五輪對抗審查後越寫越重，r12 依 owner「有考慮過 DRY KISS YAGNI 嗎」的提醒重寫成只留必要的內容，r13～r15 是之後各輪審查的修正（經過見 §13.8）。r16 併入 owner 12-05 對 §11 十三項的裁決，定稿。**
+> **狀態：r17（2026-12-05），定稿。r6（12-04）已併入 owner 當日六項裁決，對抗審查六輪後通過。r7 起依 owner 12-05 的指示加入工作線 G（§8A：成果整合與回 main）；這一節經五輪對抗審查後越寫越重，r12 依 owner「有考慮過 DRY KISS YAGNI 嗎」的提醒重寫成只留必要的內容，r13～r15 是之後各輪審查的修正（經過見 §13.8）。r16 併入 owner 12-05 對 §11 十三項的裁決，定稿；r17 併入 owner 同日對三份設計先行（WP-A0、WP-B0、WP-D1）待裁決事項的裁決。**
 > 本版所有盤點都是唯讀查證，沒有停止、停用或刪除任何舊系統的東西。
 > 標示「設計先行」的工作包，要先交出設計說明並通過審查，才進實作。
 > §3～§7 的表列出的是**工作線**；派給 Thala 之前，每一項都要拆成單一契約的 claim（§10.1）。
@@ -31,6 +31,7 @@
 | 2026-12-04 | 計畫文字三處不符照建議處置（見 0.3 的 1～3） | §0.3 |
 | 2026-12-04 | 額度可見性併入動態調度 | §4 |
 | 2026-12-05 | 把「GitHub CI 觸發過於頻繁、成果是否比照 M5 在出關時才開 PR 合併」這個題目加入本規格，並重新對抗審查 | §8A |
+| 2026-12-05 | 設計先行的待裁決事項：直接部署接受共用主機 PID 與網路 namespace、journald 保存外層日誌，#32 採合作式上限；動態調度的 planner 最低 tier3、builder 最低 tier1、reviewer 嚴格高於 builder，額度觀測重疊採保守扣除，重試上限每個 stage 各自計算；汰換 cortex **不建 fence（cortex 棄用）**、`hippo-adoption-bro-watch` 保留並改接 Thala、只服務 cortex 的維運入口依「Thala 有對應入口就改名改接，沒有就移除，Thala 修不到的到 hippo 開 issue」處理、未決的 legacy 工作有交付的補結案其餘拒絕 | §6、§0.3 第 12 項，各設計定稿 |
 | 2026-12-05 | §11 十三項全部裁決。其中三項與作者的建議不同：直接部署允許退為同 UID（第 3 項）、舊環境的保存物讀回驗證通過即移除（第 7 項）、agent job 的執行緒上限為 8（第 8 項） | §11 |
 | 2026-11-05 | 動態調度是 M6 第一項（m5-owner-70） | §4 |
 
@@ -49,6 +50,7 @@
 | 9 | §18 M6：同 repo 兩張 ready claim 做 merge queue smoke | 安裝期間只接受一張 smoke claim，其餘送件會被拒絕 | merge queue smoke 排在開放送件之後、宣告出關之前（§7.1） |
 | 10 | M4 出關報告：W-1（Windows 主機以真實 codex、claude 各跑一個 job 的五項證據）列為 **M6 前置** | 尚未完成；M6 的正式環境只有 Linux | owner 12-05 裁決：併入 M7 的 Windows 端到端驗證，M6 不做（§11 第 2 項） |
 | 11 | R10、R11 以 **PR** 作為主 agent 確認與合併的單位；§22.1 把 forge 的 target-tip 保護或 local merge push 列為未決 | 現行產品的單位是受管 repo 內的 ship candidate 與最終核准，不建立 GitHub PR，受管 repo 也不推送 | M6 維持現狀：成果由主 agent 匯出，回 GitHub 的節奏依 §8A；送上 forge 的產品化不在 M6（§9.5） |
+| 12 | 計畫 §19 C9（行 1658）：破壞性刪除前要有 **fence**＋第二次掃描＋writer-dead 確認 | 真實 cortex 沒有 replacement fence；owner 12-05 裁決「不修補，cortex棄用。」 | 不建 fence。刪除前的防護改為：停止並停用 cortex 的全部入口（含 2.1 的復活途徑）、第二次 scan 四項為零、確認 writer 無法復活（§6.1、§6.2）。停用與第二次 scan 之間若有入口未被停用而產生新工作，第二次 scan 會擋下；這是 owner 接受的取捨 |
 
 ## 1. 範圍、出關條件、明確不做
 
@@ -56,7 +58,7 @@
 
 計畫 §18 M6 的項目（逐條保留）加上 owner 裁決新增的兩條工作線：
 
-1. C9 replacement：fence、停止、第二次 authority scan、確認 writer 無法復活、刪除 legacy。
+1. C9 replacement：停止並停用 cortex 的全部入口（不建 fence，§0.3 第 12 項）、第二次 authority scan、確認 writer 無法復活、刪除 legacy。
 2. 安裝正式 Thala、乾淨的 SQLite、doctor、smoke claim、handoff marker。
 3. paulshaclaw 改接 thala monitor，移除對 cortex 的依賴。
 4. 同 repo 兩張 ready claim 的 merge queue smoke。
@@ -131,7 +133,7 @@ B 動態調度 ─────────────────────�
 | user 層 `conventions-manager`、`conventions-monitor` 與 timer | disabled、未執行 |
 | idk instance | 沒有單元檔；狀態目錄仍在 |
 
-`paulsha-hippo-dream` 執行的是 hippo 自己的程式，與 cortex 無關。`hippo-adoption-bro-watch` 也不是 cortex 的服務，但它執行的腳本放在 `~/.agents/state/` 底下，而這個目錄在下面的候選清單內。兩者都不在汰換範圍。
+`paulsha-hippo-dream` 執行的是 hippo 自己的程式，與 cortex 無關。`hippo-adoption-bro-watch` 也不是 cortex 的服務，但它執行的腳本放在 `~/.agents/state/` 底下，而這個目錄在下面的候選清單內。兩者都不在汰換範圍；`hippo-adoption-bro-watch` 依 owner 12-05 裁決保留並改接 Thala（§6.1）。
 
 **已知的復活途徑**（完整清單由 WP-D1 確認）
 
@@ -425,14 +427,16 @@ B 動態調度 ─────────────────────�
 - 允許清單的每一項都要附兩個證據：它屬於 cortex；沒有其他使用者。有其他使用者時只有兩種處置：遷移到不依賴 cortex 的做法，或經 owner 核准後退役那個使用入口（例如移除或改寫那個測試、腳本）。兩種都要在完成後證明它不再依賴待刪項目，才算「沒有其他使用者」。owner 接受風險不能代替這個前提。與其他程式共用的目錄只列其中屬於 cortex 的項目，不整個刪。
 - 判斷服務金鑰的來源要先搬到不屬於 cortex 的位置，並確認 Thala 的憑證同步與編排腳本都改讀新位置，才能把原來的環境檔列入允許清單。
 - 哪些位置是 authority，在 WP-D1 依 cortex 的程式確認。不得以檔案時間推論「沒有進行中的工作」。
-- fence 要涵蓋 2.1 的全部復活途徑，以及所有已知的建立與修改入口。
+- 不建 fence（owner 12-05：「不修補，cortex棄用。」；§0.3 第 12 項）。停止與停用要涵蓋 2.1 的全部復活途徑，以及所有已知的建立與修改入口；刪除前的防護是第二次 scan 與「writer 無法復活」的確認。
+- 只服務 cortex 的維運入口（canary、batch 與舊維運腳本），逐支確認 Thala 有沒有對應的入口：有就改名並改接 Thala；沒有就列入允許清單移除；Thala 做不到、屬於 hippo 的部分，到 hippo repo 開 issue（owner 12-05）。
+- `hippo-adoption-bro-watch` 保留並改接 Thala（owner 12-05）：它的腳本先搬出 `~/.agents/state/`，改為讀 Thala 的 monitor；監看對象由 WP-D1 定出、送 owner 確認。改接完成前，它不得阻擋其他項目的清理。
 - 第二次 scan 有任何一項不為零就停止並保留全部資料；沒有強制略過的選項。
 
 ### 6.2 十七步的責任與失敗處理
 
 | 步 | 內容 | 失敗時 |
 |---|---|---|
-| 1～9 | 取得鎖、建立 fence、驗證 fence、停止舊服務、等待確認、第二次 scan、驗證四項為零、確認 writer 無法復活 | 停止；保留全部舊資料；可以解除 fence 回到原狀 |
+| 1～9 | 取得鎖、停用 cortex 的全部入口並確認停用生效（原計畫的第 2、3 步建立與驗證 fence，依 §0.3 第 12 項改寫，步號不變）、停止舊服務、等待確認、第二次 scan、驗證四項為零、確認 writer 無法復活 | 停止；保留全部舊資料；可以重新啟用舊服務回到原狀 |
 | 10～11 | 依允許清單刪除、驗證不存在 | **不可回頭**。中斷後只能從 journal 記錄的位置繼續刪除與驗證，不得重新掃描後擴大範圍 |
 | 12～15 | 安裝 Thala（直接部署）、初始化乾淨的 DB、doctor、正式 smoke claim。第 14 步的 doctor 之後、第 15 步之前，執行 §8 表中「安裝後驗證」欄的各項檢查 | 從 journal 續跑。**已建立的正式 DB 不得重新初始化**；安裝或安裝後驗證失敗時維持不開放送件，修正後續跑同一步 |
 | 16～17 | 開放送件、釋放鎖 | — |

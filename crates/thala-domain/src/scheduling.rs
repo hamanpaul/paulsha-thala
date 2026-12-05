@@ -19,7 +19,7 @@ pub const BUILDER_FLOOR: CapabilityTierKind = CapabilityTierKind::Tier1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SchedulingModel {
+pub struct SchedulingModelRecord {
     pub agent_model: AgentModel,
     pub tier: CapabilityTierKind,
     pub evidence_source: CapabilityEvidenceKind,
@@ -29,7 +29,7 @@ pub struct SchedulingModel {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RoleMinTier {
+pub struct RoleMinTierRecord {
     pub planner: CapabilityTierKind,
     pub builder: CapabilityTierKind,
     pub reviewer: CapabilityTierKind,
@@ -38,14 +38,14 @@ pub struct RoleMinTier {
 /// 同 tier 且同樣合格時的規則（設計 §6）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SameTierOrder {
+pub enum SameTierOrderKind {
     HigherRemainingFirst,
     LeastRecentlySelectedFirst,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TierOrderPerRole {
+pub struct TierOrderPerRoleRecord {
     pub planner: Vec<CapabilityTierKind>,
     pub builder: Vec<CapabilityTierKind>,
     pub reviewer: Vec<CapabilityTierKind>,
@@ -53,22 +53,22 @@ pub struct TierOrderPerRole {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SchedulingProfile {
-    pub tier_order_per_role: TierOrderPerRole,
-    pub same_tier_order: SameTierOrder,
+pub struct SchedulingProfileRecord {
+    pub tier_order_per_role: TierOrderPerRoleRecord,
+    pub same_tier_order: SameTierOrderKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SchedulingProfiles {
-    pub fast: SchedulingProfile,
-    pub balanced: SchedulingProfile,
-    pub stable: SchedulingProfile,
+pub struct SchedulingProfilesRecord {
+    pub fast: SchedulingProfileRecord,
+    pub balanced: SchedulingProfileRecord,
+    pub stable: SchedulingProfileRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ConcurrencyRule {
+pub struct ConcurrencyRuleRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_gte_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,16 +78,16 @@ pub struct ConcurrencyRule {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SubscriptionPolicy {
+pub struct SubscriptionPolicyRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_used_pct: Option<u8>,
     #[serde(default)]
-    pub concurrency_rules: Vec<ConcurrencyRule>,
+    pub concurrency_rules: Vec<ConcurrencyRuleRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProfileName {
+pub enum ProfileNameKind {
     Fast,
     Balanced,
     Stable,
@@ -95,14 +95,14 @@ pub enum ProfileName {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SchedulingPolicy {
+pub struct SchedulingPolicyRecord {
     pub schema_version: u32,
     pub revision: String,
-    pub models: Vec<SchedulingModel>,
-    pub role_min_tier: RoleMinTier,
-    pub profiles: SchedulingProfiles,
-    pub subscriptions: BTreeMap<String, SubscriptionPolicy>,
-    pub active_profile: ProfileName,
+    pub models: Vec<SchedulingModelRecord>,
+    pub role_min_tier: RoleMinTierRecord,
+    pub profiles: SchedulingProfilesRecord,
+    pub subscriptions: BTreeMap<String, SubscriptionPolicyRecord>,
+    pub active_profile: ProfileNameKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -117,7 +117,7 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, SchedulingPolicyError> {
     Err(SchedulingPolicyError::Invalid(msg.into()))
 }
 
-impl SchedulingPolicy {
+impl SchedulingPolicyRecord {
     /// 解析並驗證；任何非法資料都回錯誤。
     pub fn parse(json: &str) -> Result<Self, SchedulingPolicyError> {
         let policy: Self =
@@ -131,11 +131,11 @@ impl SchedulingPolicy {
         Digest::of(self)
     }
 
-    pub fn active(&self) -> &SchedulingProfile {
+    pub fn active(&self) -> &SchedulingProfileRecord {
         match self.active_profile {
-            ProfileName::Fast => &self.profiles.fast,
-            ProfileName::Balanced => &self.profiles.balanced,
-            ProfileName::Stable => &self.profiles.stable,
+            ProfileNameKind::Fast => &self.profiles.fast,
+            ProfileNameKind::Balanced => &self.profiles.balanced,
+            ProfileNameKind::Stable => &self.profiles.stable,
         }
     }
 

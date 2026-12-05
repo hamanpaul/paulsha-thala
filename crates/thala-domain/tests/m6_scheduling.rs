@@ -1,4 +1,4 @@
-use thala_domain::scheduling::SchedulingPolicy;
+use thala_domain::scheduling::SchedulingPolicyRecord;
 
 type Edit = Box<dyn Fn(&mut serde_json::Value)>;
 
@@ -12,22 +12,22 @@ fn mutate(f: impl FnOnce(&mut serde_json::Value)) -> String {
 
 #[test]
 fn example_parses_and_all_three_profiles_resolve() {
-    let p = SchedulingPolicy::parse(EXAMPLE).unwrap();
+    let p = SchedulingPolicyRecord::parse(EXAMPLE).unwrap();
     for name in ["fast", "balanced", "stable"] {
         let json = mutate(|v| v["active_profile"] = name.into());
-        let q = SchedulingPolicy::parse(&json).unwrap();
+        let q = SchedulingPolicyRecord::parse(&json).unwrap();
         assert!(!q.active().tier_order_per_role.builder.is_empty());
     }
     assert_eq!(
         p.active_profile,
-        thala_domain::scheduling::ProfileName::Balanced
+        thala_domain::scheduling::ProfileNameKind::Balanced
     );
 }
 
 #[test]
 fn digest_is_deterministic_and_field_sensitive() {
-    let a = SchedulingPolicy::parse(EXAMPLE).unwrap().digest();
-    assert_eq!(a, SchedulingPolicy::parse(EXAMPLE).unwrap().digest());
+    let a = SchedulingPolicyRecord::parse(EXAMPLE).unwrap().digest();
+    assert_eq!(a, SchedulingPolicyRecord::parse(EXAMPLE).unwrap().digest());
     let edits: Vec<Edit> = vec![
         Box::new(|v| v["revision"] = "x".into()),
         Box::new(|v| v["active_profile"] = "fast".into()),
@@ -38,7 +38,7 @@ fn digest_is_deterministic_and_field_sensitive() {
         }),
     ];
     for e in edits {
-        let b = SchedulingPolicy::parse(&mutate(e)).unwrap().digest();
+        let b = SchedulingPolicyRecord::parse(&mutate(e)).unwrap().digest();
         assert_ne!(a, b);
     }
 }
@@ -103,7 +103,7 @@ fn invalid_inputs_are_rejected() {
         ),
     ];
     for (name, e) in bad {
-        assert!(SchedulingPolicy::parse(&mutate(e)).is_err(), "{name}");
+        assert!(SchedulingPolicyRecord::parse(&mutate(e)).is_err(), "{name}");
     }
 }
 
@@ -111,5 +111,5 @@ fn invalid_inputs_are_rejected() {
 fn builder_floor_below_tier1_is_unrepresentable_so_tier1_is_accepted() {
     // tier1 是最低等級，builder 下限即使設為 tier1 也合法；高於下限的值同樣合法。
     let json = mutate(|v| v["role_min_tier"]["builder"] = "tier1".into());
-    assert!(SchedulingPolicy::parse(&json).is_ok());
+    assert!(SchedulingPolicyRecord::parse(&json).is_ok());
 }

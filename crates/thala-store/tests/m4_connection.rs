@@ -76,17 +76,20 @@ fn s17c_9_daemon_and_cli_never_migrate() {
 
 #[test]
 fn s17c_9_store_refuses_newer_schema() {
+    let fixture = thala_store::migrate::fixture_schema_version();
+    let latest = MIGRATIONS.last().unwrap().0;
     let directory = tempdir().expect("temporary directory");
     let path = db_path(directory.path());
     create_database(&path, &MIGRATIONS[..5]);
     {
         let conn = Connection::open(&path).expect("mark fixture newer");
         conn.execute(
-            "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (7, 7, 7)",
-            [],
+            "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (?1, ?1, ?1)",
+            [fixture],
         )
         .expect("v7 compatibility row");
-        conn.pragma_update(None, "user_version", 7).expect("set v7");
+        conn.pragma_update(None, "user_version", fixture)
+            .expect("set v7");
         insert_promotion(&conn, "switched");
     }
 
@@ -96,9 +99,9 @@ fn s17c_9_store_refuses_newer_schema() {
         assert!(matches!(
             error,
             StoreError::SchemaNewerThanBinary {
-                db: 7,
+                db,
                 max_known: 5
-            }
+            } if db == fixture
         ));
     }
     let error = open_for_migration(&path, Some("promotion-test"), None)
@@ -106,26 +109,29 @@ fn s17c_9_store_refuses_newer_schema() {
     assert!(matches!(
         error,
         StoreError::SchemaNewerThanBinary {
-            db: 7,
-            max_known: 6
-        }
+            db,
+            max_known
+        } if db == fixture && max_known == latest
     ));
 
     let conn = Connection::open(&path).expect("inspect database after refusal");
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        7
+        i64::from(fixture)
     );
 }
 
 #[test]
 fn open_for_migration_without_guard_refuses_newer_schema() {
+    let fixture = thala_store::migrate::fixture_schema_version();
+    let latest = MIGRATIONS.last().unwrap().0;
     let directory = tempdir().expect("temporary directory");
     let path = db_path(directory.path());
     create_database(&path, &MIGRATIONS[..5]);
     let conn = Connection::open(&path).expect("mark fixture newer");
-    conn.pragma_update(None, "user_version", 7).expect("set v7");
+    conn.pragma_update(None, "user_version", fixture)
+        .expect("set v7");
     drop(conn);
 
     let error = open_for_migration(&path, None, None)
@@ -133,15 +139,15 @@ fn open_for_migration_without_guard_refuses_newer_schema() {
     assert!(matches!(
         error,
         StoreError::SchemaNewerThanBinary {
-            db: 7,
-            max_known: 6
-        }
+            db,
+            max_known
+        } if db == fixture && max_known == latest
     ));
     let conn = Connection::open(&path).expect("inspect database after refusal");
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        7
+        i64::from(fixture)
     );
 }
 

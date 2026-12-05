@@ -18,7 +18,6 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
 ];
 
 /// test-support release fixture 接在最後一個正式 migration 之後。
-#[cfg(feature = "test-support")]
 pub fn fixture_schema_version() -> u32 {
     MIGRATIONS.last().expect("至少需要一個正式 migration").0 + 1
 }

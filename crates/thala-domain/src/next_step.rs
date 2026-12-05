@@ -10441,6 +10441,33 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
+    fn approving_one_gate_keeps_asking_for_the_other_gate() {
+        let mut facts = self_modified_facts();
+        let source = candidate(&facts);
+        for gate in facts.gates.iter_mut() {
+            gate.implementation_paths = BTreeSet::from(["src/gate.rs".to_owned()]);
+        }
+        let pins = facts.plan.as_ref().unwrap().gate_pins.clone();
+        let unit = pins
+            .iter()
+            .find(|p| p.gate == GateId::from("unit"))
+            .unwrap();
+        let version = facts.spec.version;
+        let d = approval_decision(&facts, version, &source.id, "unit", unit);
+        facts.decisions.push(d);
+        // 只核准 unit：不論 unit 是否已被放行，其他 gate 的核准綁定不得被借用。
+        let other = pins.iter().find(|p| p.gate != GateId::from("unit"));
+        if let Some(other) = other {
+            assert!(!gate_change_approved(&facts, &source.id, &other.gate));
+        }
+        assert!(gate_change_approved(
+            &facts,
+            &source.id,
+            &GateId::from("unit")
+        ));
+    }
+
+    #[test]
     fn gate_change_approval_blocks_enqueue_ship_and_integration_dispatch() {
         let (mut git, _, t0, _) = target_history();
         git.tip = Some(t0.clone());

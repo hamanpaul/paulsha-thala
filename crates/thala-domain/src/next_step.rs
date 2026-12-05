@@ -3322,6 +3322,33 @@ fn reviewer_evidence_for_criterion<'a>(
         .collect()
 }
 
+/// 讀取 `BlockedResolved` 中的 gate 變更核准（比照 `sizing_needs_answer`）。
+/// 綁定以 plan 中該 gate 目前的 pin identity 重新計算，pin 改變即不相符。
+fn gate_change_approved(
+    facts: &ClaimFacts,
+    candidate: &CandidateId,
+    gate: &crate::ids::GateId,
+) -> bool {
+    let Some(pin) = facts
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.gate_pins.iter().find(|pin| &pin.gate == gate))
+    else {
+        return false;
+    };
+    let expected = crate::gate::gate_change_resolution(
+        &facts.claim.id,
+        facts.spec.version,
+        candidate,
+        gate,
+        &pin.identity(),
+    );
+    facts.decisions.iter().any(|decision| {
+        decision.claim.as_ref() == Some(&facts.claim.id)
+            && matches!(&decision.kind, DecisionKind::BlockedResolved { reason_resolved } if *reason_resolved == expected)
+    })
+}
+
 fn gate_implementation_diagnostic(
     facts: &ClaimFacts,
     subject: &EvidenceSubject,
@@ -3359,6 +3386,11 @@ fn gate_implementation_diagnostic(
         }
     }
     let path = gate_self_modification(gate, touched).err()?;
+    // 已有綁定相符的 gate 變更核准時，這條自我修改不再成為診斷（證據判為有效、不再詢問）；
+    // 核准綁定 claim、spec 版本、candidate、gate 與 pin identity，任一不同即不適用。
+    if gate_change_approved(facts, &candidate_id, &gate.id) {
+        return None;
+    }
     Some(Diagnostic::GateImplementationTouched {
         gate: gate.id.clone(),
         candidate: candidate_id,
@@ -10295,6 +10327,117 @@ mod wp5_domain_rule_tests {
             .0
             .iter()
             .all(|producer| matches!(producer, Producer::Ask(Question::ApproveGateChange { .. }))));
+    }
+
+    fn approval_decision(
+        facts: &ClaimFacts,
+        spec_version: u32,
+        candidate: &CandidateId,
+        gate: &str,
+        pin: &GatePin,
+    ) -> crate::decision::Decision {
+        crate::decision::Decision {
+            id: crate::ids::DecisionId::from(format!("approve-{gate}").as_str()),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::BlockedResolved {
+                reason_resolved: crate::gate::gate_change_resolution(
+                    &facts.claim.id,
+                    spec_version,
+                    candidate,
+                    &GateId::from(gate),
+                    &pin.identity(),
+                ),
+            },
+            seq: Seq(facts.observed_seq.0 + 1),
+        }
+    }
+
+    fn self_modified_facts() -> ClaimFacts {
+        let mut facts = development_candidate();
+        let source = candidate(&facts);
+        facts
+            .gates
+            .iter_mut()
+            .find(|gate| gate.id == GateId::from("unit"))
+            .unwrap()
+            .implementation_paths = BTreeSet::from(["src/gate.rs".to_owned()]);
+        facts.candidate_touched_paths.insert(
+            source.id.clone(),
+            BTreeSet::from(["src/gate.rs".to_owned()]),
+        );
+        facts
+    }
+
+    fn asks_gate_change(facts: &ClaimFacts) -> bool {
+        let reconciled = reconcile_from_facts(facts);
+        let (evaluations, diagnostics) =
+            evaluate_criteria_with_diagnostics(facts, &reconciled, &definitions_ok());
+        let touched = diagnostics
+            .iter()
+            .any(|item| matches!(item, Diagnostic::GateImplementationTouched { .. }));
+        let producers = find_producers_inner(
+            facts,
+            &reconciled,
+            &definitions_ok(),
+            &evaluations,
+            &TestGit::default(),
+            &DeterministicFallback,
+        );
+        let asked = producers
+            .0
+            .iter()
+            .any(|p| matches!(p, Producer::Ask(Question::ApproveGateChange { .. })));
+        // 診斷（證據不被採信）與詢問必須同步：核准時兩者同時消失。
+        assert_eq!(touched, asked);
+        asked
+    }
+
+    #[test]
+    fn matching_gate_change_approval_stops_asking_and_accepts_evidence() {
+        let mut facts = self_modified_facts();
+        assert!(asks_gate_change(&facts));
+        let source = candidate(&facts);
+        let pin = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .gate_pins
+            .iter()
+            .find(|pin| pin.gate == GateId::from("unit"))
+            .unwrap()
+            .clone();
+        let version = facts.spec.version;
+        // 綁定任一項不符：仍詢問。
+        for (v, c, g) in [
+            (version + 1, source.id.clone(), "unit"),
+            (version, CandidateId::from("other-candidate"), "unit"),
+            (version, source.id.clone(), "integration"),
+        ] {
+            let mut wrong = facts.clone();
+            let d = approval_decision(&wrong, v, &c, g, &pin);
+            wrong.decisions.push(d);
+            assert!(asks_gate_change(&wrong), "{v} {c} {g}");
+        }
+        // pin identity 不同：仍詢問。
+        let mut repinned = facts.clone();
+        let mut old_pin = pin.clone();
+        old_pin.revision = crate::ids::GateRevision(pin.revision.0 + 7);
+        let d = approval_decision(&repinned, version, &source.id, "unit", &old_pin);
+        repinned.decisions.push(d);
+        assert!(asks_gate_change(&repinned));
+        // 相符：不再詢問，證據有效；仍不會直接合併（最終核准另計）。
+        let d = approval_decision(&facts, version, &source.id, "unit", &pin);
+        facts.decisions.push(d);
+        assert!(!asks_gate_change(&facts));
+        let (mut git, _, t0, _) = target_history();
+        git.tip = Some(t0);
+        let derivation = derive_next_step(&facts, &git, &DeterministicFallback);
+        if let Derivation::Continue(step) = derivation {
+            assert!(step.actions().iter().all(|action| !matches!(
+                action,
+                NextAction::AskMainAgent(Question::ApproveGateChange { .. })
+            )));
+        }
     }
 
     #[test]

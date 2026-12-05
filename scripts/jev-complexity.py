@@ -6,7 +6,7 @@ jev-complexity.py --spec <spec.md> --id <pkg> --title <title> --brief-file <file
 - 以 TypeSafe System One（Jev）做一個 Score（複雜度五級）＋三個 Noul（M1 回歸風險／規格缺口風險／跨 crate）。
 - 判定：score ≥ ADVERSARIAL_SCORE 或任一 Noul ≥ ADVERSARIAL_NOUL → adversarial=true。
 - 輸出一行 `JEV_RESULT={json}`；任何失敗以非零 exit 結束（呼叫端視為複雜，fail-closed）。
-- API key 只從環境 TYPESAFE_API_KEY 讀；若環境沒有，退回讀 ~/.agents/core/runtime/cortex-manager.env 的同名變數。永不印出 key。
+- API key 只從明確交付的環境變數 TYPESAFE_API_KEY 讀；沒有交付就明確失敗（exit 2），不讀 cortex 的環境檔（M6 D1-11）。永不印出 key。
 """
 from __future__ import annotations
 
@@ -40,18 +40,7 @@ CONTEXT = (
 
 
 def load_key() -> str:
-    key = os.environ.get("TYPESAFE_API_KEY", "")
-    if key:
-        return key
-    env_file = Path.home() / ".agents/core/runtime/cortex-manager.env"
-    if env_file.exists():
-        for line in env_file.read_text(encoding="utf-8").splitlines():
-            if line.startswith("TYPESAFE_API_KEY="):
-                value = line.split("=", 1)[1].strip()
-                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                    value = value[1:-1]
-                return value
-    return ""
+    return os.environ.get("TYPESAFE_API_KEY", "")
 
 
 def spec_row(spec: Path, pkg_id: str) -> str:

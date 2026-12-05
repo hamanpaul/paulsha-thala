@@ -17,18 +17,26 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (6, include_str!("../migrations/0006_m5.sql")),
 ];
 
-/// Migrations registered in this binary, including the M4 release fixture only in test-support.
-/// Ordinary initialization uses `MIGRATIONS` (schema 6, real 0006); the test-support fixture
-/// registers schema 7, applied only by the guarded release migration entry.
+/// test-support release fixture 接在最後一個正式 migration 之後。
+#[cfg(feature = "test-support")]
+pub fn fixture_schema_version() -> u32 {
+    MIGRATIONS.last().expect("至少需要一個正式 migration").0 + 1
+}
+
+/// 回傳已註冊的 migration；test-support 額外包含 release fixture。
 pub fn registered_migrations() -> Vec<(u32, &'static str)> {
+    #[allow(unused_mut)]
+    let mut migrations = MIGRATIONS.to_vec();
     #[cfg(feature = "test-support")]
-    let fixtures: &[(u32, &str)] = &[(
-        7,
-        "INSERT INTO schema_compat(version,min_reader,min_writer) VALUES (7,7,7);",
-    )];
-    #[cfg(not(feature = "test-support"))]
-    let fixtures: &[(u32, &str)] = &[];
-    MIGRATIONS.iter().chain(fixtures).copied().collect()
+    {
+        static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let version = fixture_schema_version();
+        let sql = SQL.get_or_init(|| format!(
+            "INSERT INTO schema_compat(version,min_reader,min_writer) VALUES ({version},{version},{version});"
+        ));
+        migrations.push((version, sql.as_str()));
+    }
+    migrations
 }
 
 /// 套用 [`MIGRATIONS`] 到目前的版本。

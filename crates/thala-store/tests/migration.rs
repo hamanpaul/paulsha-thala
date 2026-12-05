@@ -296,9 +296,11 @@ fn v4_database_migrates_to_v5_preserving_rows() {
 
 #[test]
 fn migration_runner_rejects_database_newer_than_binary() {
+    let fixture = thala_store::migrate::fixture_schema_version();
+    let latest = MIGRATIONS.last().unwrap().0;
     let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
     migrate(&mut conn).expect("migrate to current version");
-    conn.pragma_update(None, "user_version", 7)
+    conn.pragma_update(None, "user_version", fixture)
         .expect("mark newer schema");
 
     let error = migrate_with(&mut conn, MIGRATIONS, None)
@@ -306,13 +308,13 @@ fn migration_runner_rejects_database_newer_than_binary() {
     assert!(matches!(
         error,
         StoreError::SchemaNewerThanBinary {
-            db: 7,
-            max_known: 6
-        }
+            db,
+            max_known
+        } if db == fixture && max_known == latest
     ));
     assert_eq!(
         user_version(&conn),
-        7,
+        i64::from(fixture),
         "refusal must not change the schema version"
     );
 }

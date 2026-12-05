@@ -580,7 +580,7 @@ mod lifecycle {
             connection
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            7
+            thala_store::migrate::fixture_schema_version()
         );
         assert_eq!(
             git.cli.resolve_ref("refs/heads/main").unwrap(),
@@ -668,7 +668,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         let start = Instant::now();
         loop {
@@ -758,7 +758,11 @@ mod lifecycle {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7, "the promotion committed the fixture migration");
+        assert_eq!(
+            version,
+            thala_store::migrate::fixture_schema_version(),
+            "the promotion committed the fixture migration"
+        );
         for name in ["core-runtime.json", "core-tick.json"] {
             fs::remove_file(f.root.path().join(name)).unwrap();
         }
@@ -806,7 +810,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
-            if version == 7 {
+            if version == thala_store::migrate::fixture_schema_version() {
                 break;
             }
             assert!(start.elapsed() < Duration::from_secs(30));
@@ -828,7 +832,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             f.connection
@@ -911,7 +915,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
     }
 
@@ -937,7 +941,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),
@@ -1094,7 +1098,7 @@ mod lifecycle {
         assert_eq!(
             c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             thala_store::facts::load_release_promotions(c)
@@ -1134,7 +1138,7 @@ mod lifecycle {
         assert_eq!(
             c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             thala_store::facts::load_image_adoptions(c)
@@ -1343,7 +1347,7 @@ mod lifecycle {
                         records.last().unwrap().reason.as_deref(),
                         Some("restored_from_backup")
                     );
-                    assert_eq!(version, 6);
+                    assert_eq!(version, thala_store::migrate::MIGRATIONS.last().unwrap().0);
                     break;
                 }
                 // observe_release_promotions already released its shared maintenance lock.
@@ -1560,7 +1564,11 @@ mod lifecycle {
                     assert_eq!(
                         c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                             .unwrap(),
-                        if rollback { 6 } else { 7 }
+                        if rollback {
+                            thala_store::migrate::MIGRATIONS.last().unwrap().0
+                        } else {
+                            thala_store::migrate::fixture_schema_version()
+                        }
                     );
                     assert_eq!(records.len(), 1, "replay must not create another promotion");
                     break;
@@ -1724,7 +1732,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),
@@ -2030,7 +2038,7 @@ mod lifecycle {
                     connection
                         .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                         .unwrap(),
-                    6
+                    thala_store::migrate::MIGRATIONS.last().unwrap().0
                 );
                 break;
             }
@@ -2162,7 +2170,10 @@ mod lifecycle {
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap()
         };
-        assert_eq!(version(Path::new(&f.config.paths.state_db)), 6);
+        assert_eq!(
+            version(Path::new(&f.config.paths.state_db)),
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
+        );
 
         let new_stderr = f.root.path().join("new-core.stderr");
         let mut new_core = core_allow_migration(&new_binary, &f.path, "promo-bind", &new_stderr);
@@ -2173,7 +2184,9 @@ mod lifecycle {
                 "schema-7 core exited before migration\n{}",
                 fs::read_to_string(&new_stderr).unwrap_or_default()
             );
-            if version(Path::new(&f.config.paths.state_db)) == 7 {
+            if version(Path::new(&f.config.paths.state_db))
+                == thala_store::migrate::fixture_schema_version()
+            {
                 break;
             }
             assert!(start.elapsed() < Duration::from_secs(30));
@@ -2200,7 +2213,10 @@ mod lifecycle {
             "idempotent --allow-migration exited\n{}",
             fs::read_to_string(&replay_stderr).unwrap_or_default()
         );
-        assert_eq!(version(Path::new(&f.config.paths.state_db)), 7);
+        assert_eq!(
+            version(Path::new(&f.config.paths.state_db)),
+            thala_store::migrate::fixture_schema_version()
+        );
         fs::write(
             Path::new(&f.config.paths.state_dir).join("core-stop"),
             b"stop",
@@ -2222,7 +2238,10 @@ mod lifecycle {
             )
             .unwrap();
         assert_eq!(state, "switched");
-        assert_eq!(version(Path::new(&f.config.paths.state_db)), 7);
+        assert_eq!(
+            version(Path::new(&f.config.paths.state_db)),
+            thala_store::migrate::fixture_schema_version()
+        );
     }
 
     fn file_identity(path: &Path) -> (u64, u64) {
@@ -2444,7 +2463,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            7
+            thala_store::migrate::fixture_schema_version()
         );
         // Make the byte comparison independent of the last normal writer closing its WAL.
         f.connection
@@ -2463,7 +2482,7 @@ mod lifecycle {
             connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),

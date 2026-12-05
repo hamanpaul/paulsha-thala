@@ -645,7 +645,14 @@ pub fn executable_manifest() -> io::Result<ReleaseManifestRecord> {
     let manifest = {
         let mut manifest = manifest;
         if let Some(fixture) = fixture_mode()? {
-            manifest.schema_version = if fixture.ends_with('7') { 7 } else { 6 };
+            manifest.schema_version = if fixture.ends_with('7') {
+                thala_store::migrate::fixture_schema_version()
+            } else {
+                thala_store::migrate::MIGRATIONS
+                    .last()
+                    .expect("至少需要一個正式 migration")
+                    .0
+            };
             if manifest.source_tree.is_none() {
                 manifest.source_tree = Some(BuildId(Digest([0x55; 32])));
             }
@@ -2274,7 +2281,7 @@ pub fn allow_migration(config: &DaemonConfig, id: &str) -> io::Result<()> {
         Ok(())
     };
     #[cfg(feature = "test-support")]
-    if running_schema == 7 {
+    if running_schema == thala_store::migrate::fixture_schema_version() {
         thala_store::connection::open_for_fixture_migration_with_prelude(
             database, id, &prelude, &seed,
         )
@@ -2895,13 +2902,15 @@ mod tests {
 
     #[test]
     fn migration_guard_binds_promotion_from_and_to_schema() {
+        let fixture = thala_store::migrate::fixture_schema_version();
+        let latest = thala_store::migrate::MIGRATIONS.last().unwrap().0;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_str().unwrap();
         let config = fixture_config(root);
         let connection =
             thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
-        release_row(&connection, "from-5", 6);
-        release_row(&connection, "to-6", 7);
+        release_row(&connection, "from-5", latest);
+        release_row(&connection, "to-6", fixture);
         release_row(&connection, "from-4", 5);
         switched_promotion(
             &connection,
@@ -2930,42 +2939,54 @@ mod tests {
         )
         .unwrap();
 
-        // Schema 6→7 is already Switched. An old Core whose schema equals the live database
+        // Schema latest→fixture is already Switched. An old Core whose schema equals the live database
         // must still be rejected; equality with the running binary is not the target binding.
-        assert_needs_migration(migration_guard(&connection, &config, "promo-5", 6), 6, 7);
+        assert_needs_migration(
+            migration_guard(&connection, &config, "promo-5", latest),
+            latest,
+            fixture,
+        );
         assert_eq!(
             connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            latest
         );
         assert_eq!(
-            migration_guard(&connection, &config, "promo-5", 7).unwrap(),
+            migration_guard(&connection, &config, "promo-5", fixture).unwrap(),
             MigrationDecision::Migrate
         );
         assert_needs_migration(
-            migration_guard(&connection, &config, "promo-bad-from", 7),
-            6,
-            7,
+            migration_guard(&connection, &config, "promo-bad-from", fixture),
+            latest,
+            fixture,
         );
 
-        connection.pragma_update(None, "user_version", 7).unwrap();
-        assert_needs_migration(migration_guard(&connection, &config, "promo-5", 6), 7, 7);
+        connection
+            .pragma_update(None, "user_version", fixture)
+            .unwrap();
+        assert_needs_migration(
+            migration_guard(&connection, &config, "promo-5", latest),
+            fixture,
+            fixture,
+        );
         assert_eq!(
-            migration_guard(&connection, &config, "promo-5", 7).unwrap(),
+            migration_guard(&connection, &config, "promo-5", fixture).unwrap(),
             MigrationDecision::AlreadyAtTarget
         );
     }
 
     #[test]
     fn migration_guard_refuses_while_trial_freeze_active() {
+        let fixture = thala_store::migrate::fixture_schema_version();
+        let latest = thala_store::migrate::MIGRATIONS.last().unwrap().0;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_str().unwrap();
         let config = fixture_config(root);
         let connection =
             thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
-        release_row(&connection, "from-5", 6);
-        release_row(&connection, "to-6", 7);
+        release_row(&connection, "from-5", latest);
+        release_row(&connection, "to-6", fixture);
         switched_promotion(
             &connection,
             &config,
@@ -2985,7 +3006,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            migration_guard(&connection, &config, "promo-5", 7).unwrap(),
+            migration_guard(&connection, &config, "promo-5", fixture).unwrap(),
             MigrationDecision::Migrate
         );
         connection
@@ -2997,12 +3018,14 @@ mod tests {
                     'cccccccccccccccccccccccccccccccccccccccc', '{}', 1, 1)",
             )
             .unwrap();
-        let error = migration_guard(&connection, &config, "promo-5", 7).unwrap_err();
+        let error = migration_guard(&connection, &config, "promo-5", fixture).unwrap_err();
         assert!(error.to_string().contains("REFUSED"), "{error}");
         // 已在目標 schema 時不是 migration，不受凍結影響。
-        connection.pragma_update(None, "user_version", 7).unwrap();
+        connection
+            .pragma_update(None, "user_version", fixture)
+            .unwrap();
         assert_eq!(
-            migration_guard(&connection, &config, "promo-5", 7).unwrap(),
+            migration_guard(&connection, &config, "promo-5", fixture).unwrap(),
             MigrationDecision::AlreadyAtTarget
         );
     }

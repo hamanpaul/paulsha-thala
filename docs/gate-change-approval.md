@@ -11,7 +11,7 @@ issue #31：gate 自我修改時 Core 產生 `Question::ApproveGateChange { gate
 
 沿用既有種類 `DecisionKind::BlockedResolved`，比照 sizing（`sizing:{plan}@{revision}:{digest}`）的先例，
 `reason_resolved` 放綁定字串。理由：`decisions.kind` 有固定 CHECK 白名單，SQLite 不能就地修改；
-新增種類須新增 migration 0007 並改動寫死 schema 版本的 release fixture，超出本張範圍。
+新增種類須新增正式 migration；release fixture 版本由最後一個正式 migration 推導。
 本張沒有修改 `crates/thala-store/migrations/` 與 `docs/m5-spec.md`，schema 版本不變。
 
 綁定字串由 `thala_domain::gate::gate_change_resolution` 產生（第二部分重用）：

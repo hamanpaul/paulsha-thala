@@ -10429,41 +10429,141 @@ mod wp5_domain_rule_tests {
         let d = approval_decision(&facts, version, &source.id, "unit", &pin);
         facts.decisions.push(d);
         assert!(!asks_gate_change(&facts));
+        // 既有的已接受證據被判為有效（Satisfied），不再有 GateImplementationTouched 診斷。
+        let reconciled = reconcile_from_facts(&facts);
+        let (evaluations, diagnostics) =
+            evaluate_criteria_with_diagnostics(&facts, &reconciled, &definitions_ok());
+        assert!(diagnostics
+            .iter()
+            .all(|item| !matches!(item, Diagnostic::GateImplementationTouched { .. })));
+        let ac1 = evaluations
+            .iter()
+            .find(|item| item.id == AcceptanceCriterionId::from("AC-1"))
+            .unwrap();
+        assert!(matches!(ac1.verdict, CriterionVerdict::Satisfied { .. }));
+        // 下一步推進到形成 ship candidate；不再詢問，也不會在沒有最終核准時合併。
         let (mut git, _, t0, _) = target_history();
         git.tip = Some(t0);
-        let derivation = derive_next_step(&facts, &git, &DeterministicFallback);
-        if let Derivation::Continue(step) = derivation {
-            assert!(step.actions().iter().all(|action| !matches!(
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("核准後仍應繼續推導，不得直接結案");
+        };
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::FormShipCandidate { .. })
+        )));
+        assert!(step.actions().iter().all(|action| !matches!(
+            action,
+            NextAction::AskMainAgent(Question::ApproveGateChange { .. })
+                | NextAction::GitOperation(GitOperationIntent::Merge(_))
+        )));
+        assert!(!facts
+            .decisions
+            .iter()
+            .any(|decision| matches!(decision.kind, DecisionKind::FinalApproval(_))));
+    }
+
+    /// 兩條 machine gate（unit／conventions）都有已接受證據，且 candidate 同時動到兩者的實作路徑。
+    fn two_gates_self_modified_facts() -> ClaimFacts {
+        let mut facts = self_modified_facts();
+        let source = candidate(&facts);
+        let unit_evidence = facts
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-1"))
+            })
+            .unwrap()
+            .clone();
+        let unit_surfaces = facts
+            .gates
+            .iter()
+            .find(|gate| gate.id == GateId::from("unit"))
+            .unwrap()
+            .evidence_surfaces
+            .clone();
+        // conventions 與 unit 同為 candidate 層級的 gate（不走 ship candidate）。
+        let conventions_gate = facts
+            .gates
+            .iter_mut()
+            .find(|gate| gate.id == GateId::from("conventions"))
+            .unwrap();
+        conventions_gate.evidence_surfaces = unit_surfaces;
+        let conventions = conventions_gate.identity();
+        let mut extra = unit_evidence;
+        extra.id = EvidenceId::from("ev-conventions-1");
+        extra.criteria = BTreeSet::from([AcceptanceCriterionId::from("AC-4")]);
+        extra.producer = EvidenceProducer::Gate {
+            identity: conventions,
+        };
+        facts.evidence.push(extra);
+        facts.candidate_touched_paths.insert(
+            source.id.clone(),
+            BTreeSet::from(["src/gate.rs".to_owned(), "scripts/gates.sh".to_owned()]),
+        );
+        facts
+    }
+
+    /// 回傳目前仍被詢問 ApproveGateChange 的 gate，以及下一步是否包含後續動作。
+    fn asked_gates(facts: &ClaimFacts) -> (BTreeSet<GateId>, bool) {
+        let (mut git, _, t0, _) = target_history();
+        git.tip = Some(t0);
+        let Derivation::Continue(step) = derive_next_step(facts, &git, &DeterministicFallback)
+        else {
+            panic!("推導應繼續");
+        };
+        let asked = step
+            .actions()
+            .iter()
+            .filter_map(|action| match action {
+                NextAction::AskMainAgent(Question::ApproveGateChange { gate, .. }) => {
+                    Some(gate.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let advanced = step.actions().iter().any(|action| {
+            matches!(
                 action,
-                NextAction::AskMainAgent(Question::ApproveGateChange { .. })
-            )));
-        }
+                NextAction::GitOperation(GitOperationIntent::FormShipCandidate { .. })
+            )
+        });
+        (asked, advanced)
     }
 
     #[test]
     fn approving_one_gate_keeps_asking_for_the_other_gate() {
-        let mut facts = self_modified_facts();
+        let mut facts = two_gates_self_modified_facts();
         let source = candidate(&facts);
-        for gate in facts.gates.iter_mut() {
-            gate.implementation_paths = BTreeSet::from(["src/gate.rs".to_owned()]);
-        }
-        let pins = facts.plan.as_ref().unwrap().gate_pins.clone();
-        let unit = pins
+        // 兩條都未核准：都詢問、不推進。
+        let (asked, advanced) = asked_gates(&facts);
+        assert_eq!(
+            asked,
+            BTreeSet::from([GateId::from("unit"), GateId::from("conventions")])
+        );
+        assert!(!advanced);
+        let unit = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .gate_pins
             .iter()
             .find(|p| p.gate == GateId::from("unit"))
-            .unwrap();
+            .unwrap()
+            .clone();
         let version = facts.spec.version;
-        let d = approval_decision(&facts, version, &source.id, "unit", unit);
+        let d = approval_decision(&facts, version, &source.id, "unit", &unit);
         facts.decisions.push(d);
-        // 只核准 unit：不論 unit 是否已被放行，其他 gate 的核准綁定不得被借用。
-        let other = pins.iter().find(|p| p.gate != GateId::from("unit"));
-        if let Some(other) = other {
-            assert!(!gate_change_approved(&facts, &source.id, &other.gate));
-        }
-        assert!(gate_change_approved(
+        // 只核准 unit：conventions 仍詢問並擋住後續。
+        let (asked, advanced) = asked_gates(&facts);
+        assert_eq!(asked, BTreeSet::from([GateId::from("conventions")]));
+        assert!(!advanced);
+        assert!(!gate_change_approved(
             &facts,
             &source.id,
-            &GateId::from("unit")
+            &GateId::from("conventions")
         ));
     }
 

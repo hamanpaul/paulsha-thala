@@ -3364,6 +3364,7 @@ fn subject_source_candidate(facts: &ClaimFacts, subject: &EvidenceSubject) -> Op
     }
 }
 
+#[cfg(test)]
 fn gate_implementation_diagnostic(
     facts: &ClaimFacts,
     subject: &EvidenceSubject,

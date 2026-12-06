@@ -34,6 +34,7 @@ pub enum EntryKind {
 
 /// 某個使用者的遷移或退役處置證據。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UserDisposition {
     pub user: String,
     #[serde(default)]
@@ -42,6 +43,7 @@ pub struct UserDisposition {
 
 /// §4.5 入口三欄位。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntrypointDisable {
     #[serde(default)]
     pub block_method: String,
@@ -53,12 +55,14 @@ pub struct EntrypointDisable {
 
 /// symlink 另記連結本身的身分與目標字串。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SymlinkIdentity {
     pub link_identity: String,
     pub target: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InventoryEntry {
     pub path: String,
     pub kind: EntryKind,
@@ -92,7 +96,7 @@ pub struct InventoryEntry {
 
 /// 掃描中找到、但無法歸入已知項目的事實；不得省略。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "finding", rename_all = "snake_case")]
+#[serde(tag = "finding", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Finding {
     UnknownPath { path: String },
     UnknownSchema { path: String },
@@ -100,6 +104,7 @@ pub enum Finding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InventoryDocument {
     pub schema_version: u32,
     #[serde(default)]
@@ -160,6 +165,15 @@ fn is_blank(s: &str) -> bool {
     s.trim().is_empty()
 }
 
+/// 等於或為任一共用父目錄的祖先（其下含保留目錄，不得當遞迴刪除捷徑）。
+fn is_shared_or_ancestor(path: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    let prefix = format!("{p}/");
+    SHARED_PARENTS
+        .iter()
+        .any(|s| *s == p || s.starts_with(&prefix))
+}
+
 fn is_unexpanded(path: &str) -> bool {
     path.contains(['*', '?', '[', ']', '{', '}'])
 }
@@ -196,7 +210,7 @@ pub fn validate_entry(entry: &InventoryEntry) -> Result<ExecutableEntry, Vec<Rej
     if !is_git && !is_blank(&entry.path) && !is_canonical(&entry.path) {
         why.push(Rejection::NonCanonicalPath);
     }
-    if SHARED_PARENTS.contains(&entry.path.trim_end_matches('/')) {
+    if is_shared_or_ancestor(&entry.path) {
         why.push(Rejection::SharedParent);
     }
     if is_unexpanded(&entry.path) {
@@ -232,7 +246,7 @@ pub fn validate_entry(entry: &InventoryEntry) -> Result<ExecutableEntry, Vec<Rej
                 if !is_canonical(c) {
                     why.push(Rejection::NonCanonicalPath);
                 }
-                if SHARED_PARENTS.contains(&c.as_str()) {
+                if is_shared_or_ancestor(c) {
                     why.push(Rejection::SharedParent);
                 }
                 if !c.starts_with(&prefix) {
@@ -414,10 +428,35 @@ mod tests {
             build_executable(&d),
             Err(InventoryError::UnsupportedSchema(99))
         );
-        // 未知 schema 的 JSON 欄位不被靜默忽略成可執行清單。
+        // 未知 schema 版本不被放行。
         let parsed: Result<InventoryDocument, _> =
             serde_json::from_str(r#"{"schema_version":2,"entries":[]}"#);
         assert!(build_executable(&parsed.unwrap()).is_err());
+    }
+
+    #[test]
+    fn unknown_json_keys_do_not_parse_into_an_inventory() {
+        for j in [
+            r#"{"schema_version":1,"entries":[],"finding":[{"finding":"unknown_path","path":"/a"}]}"#,
+            r#"{"schema_version":1,"findings":[{"finding":"unknown_path","path":"/a","x":1}]}"#,
+            r#"{"schema_version":1,"entries":[{"path":"~/x","kind":"file","entrypont":{}}]}"#,
+        ] {
+            assert!(serde_json::from_str::<InventoryDocument>(j).is_err(), "{j}");
+        }
+    }
+
+    #[test]
+    fn ancestor_of_shared_parent_is_rejected() {
+        let mut e = file("~/.agents/core");
+        e.kind = EntryKind::Directory;
+        e.children = vec!["~/.agents/core/x".into()];
+        assert!(validate_entry(&e)
+            .unwrap_err()
+            .contains(&Rejection::SharedParent));
+        let mut ok = file("~/.agents/corex");
+        ok.kind = EntryKind::Directory;
+        ok.children = vec!["~/.agents/corex/x".into()];
+        assert!(validate_entry(&ok).is_ok());
     }
 
     fn disable() -> EntrypointDisable {

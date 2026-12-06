@@ -733,6 +733,17 @@ mod tests {
         BTreeMap::from([("THALA_RUN_DIR".into(), run_dir.to_string_lossy().into())])
     }
 
+    // A2-2：run_dir() 缺值或空字串回預設值，有值回注入值。
+    #[test]
+    fn a2_2_run_dir_default_and_injected() {
+        let empty = BTreeMap::new();
+        assert_eq!(run_dir(&empty), PathBuf::from("/run/thala"));
+        let blank = BTreeMap::from([("THALA_RUN_DIR".to_string(), String::new())]);
+        assert_eq!(run_dir(&blank), PathBuf::from("/run/thala"));
+        let injected = Path::new("/synthetic-run/thala");
+        assert_eq!(run_dir(&environment(injected)), injected);
+    }
+
     // F-INIT6：exhausted 與逾時未 ready 為 unhealthy，且不寫檔。
     #[test]
     fn s17c_1_health_reports_unhealthy_on_exhausted_or_no_ready() {

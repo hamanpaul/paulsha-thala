@@ -28,8 +28,6 @@ pub enum EntryKind {
     File,
     Directory,
     Symlink,
-    /// 啟動入口（§4.5）：須有阻斷方式、適用身分與驗證方法。
-    Entrypoint,
     GitRef,
     Worktree,
 }
@@ -85,6 +83,7 @@ pub struct InventoryEntry {
     #[serde(default)]
     pub children: Vec<String>,
     #[serde(default)]
+    /// 入口角色（§4.5），與 `kind` 正交：有此欄位就須三欄位齊全，且仍套用該 kind 的檢查。
     pub entrypoint: Option<EntrypointDisable>,
     /// 相依且尚未完成的工作（例如 watcher 改接）；只讓該項暫不入列，不阻擋其他項目。
     #[serde(default)]
@@ -113,13 +112,23 @@ pub struct InventoryDocument {
 pub enum Rejection {
     MissingOwnership,
     NoUsers,
-    MissingUserDisposition { user: String },
+    MissingUserDisposition {
+        user: String,
+    },
     SharedParent,
     UnexpandedPath,
+    /// 路徑不是唯一標準形式（須 `~/` 開頭，無空元件、`.`、`..`）。
+    NonCanonicalPath,
+    /// directory 的子項目不在該目錄之下。
+    ChildOutsideDirectory,
     UnexpandedDirectory,
     MissingSymlinkIdentity,
-    MissingEntrypointField { field: &'static str },
-    MissingField { field: &'static str },
+    MissingEntrypointField {
+        field: &'static str,
+    },
+    MissingField {
+        field: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,13 +164,12 @@ fn is_unexpanded(path: &str) -> bool {
     path.contains(['*', '?', '[', ']', '{', '}'])
 }
 
-fn normalized(path: &str) -> &str {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        path
-    } else {
-        trimmed
-    }
+/// 標準形式：`~/` 開頭，其後各元件非空且不是 `.`、`..`；`$HOME` 與絕對路徑一律不合。
+fn is_canonical(path: &str) -> bool {
+    path.strip_prefix("~/").is_some_and(|rest| {
+        rest.split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
+    })
 }
 
 /// 逐項驗證；回傳全部拒絕原因。
@@ -183,7 +191,12 @@ pub fn validate_entry(entry: &InventoryEntry) -> Result<ExecutableEntry, Vec<Rej
             });
         }
     }
-    if SHARED_PARENTS.contains(&normalized(&entry.path)) {
+    // git ref 名稱不是檔案路徑，不套用路徑標準形式。
+    let is_git = matches!(entry.kind, EntryKind::GitRef);
+    if !is_git && !is_blank(&entry.path) && !is_canonical(&entry.path) {
+        why.push(Rejection::NonCanonicalPath);
+    }
+    if SHARED_PARENTS.contains(&entry.path.trim_end_matches('/')) {
         why.push(Rejection::SharedParent);
     }
     if is_unexpanded(&entry.path) {
@@ -210,10 +223,22 @@ pub fn validate_entry(entry: &InventoryEntry) -> Result<ExecutableEntry, Vec<Rej
         });
     }
     match entry.kind {
-        EntryKind::Directory
-            if entry.children.is_empty() || entry.children.iter().any(|c| is_unexpanded(c)) =>
-        {
-            why.push(Rejection::UnexpandedDirectory);
+        EntryKind::Directory => {
+            if entry.children.is_empty() || entry.children.iter().any(|c| is_unexpanded(c)) {
+                why.push(Rejection::UnexpandedDirectory);
+            }
+            let prefix = format!("{}/", entry.path);
+            for c in &entry.children {
+                if !is_canonical(c) {
+                    why.push(Rejection::NonCanonicalPath);
+                }
+                if SHARED_PARENTS.contains(&c.as_str()) {
+                    why.push(Rejection::SharedParent);
+                }
+                if !c.starts_with(&prefix) {
+                    why.push(Rejection::ChildOutsideDirectory);
+                }
+            }
         }
         EntryKind::Symlink => {
             let ok = entry
@@ -224,18 +249,6 @@ pub fn validate_entry(entry: &InventoryEntry) -> Result<ExecutableEntry, Vec<Rej
                 why.push(Rejection::MissingSymlinkIdentity);
             }
         }
-        EntryKind::Entrypoint => {
-            let e = entry.entrypoint.clone().unwrap_or_default();
-            for (field, value) in [
-                ("block_method", &e.block_method),
-                ("applicable_identities", &e.applicable_identities),
-                ("verify_method", &e.verify_method),
-            ] {
-                if is_blank(value) {
-                    why.push(Rejection::MissingEntrypointField { field });
-                }
-            }
-        }
         EntryKind::GitRef | EntryKind::Worktree
             if entry.git_item.as_deref().map_or(true, is_blank) =>
         {
@@ -243,6 +256,18 @@ pub fn validate_entry(entry: &InventoryEntry) -> Result<ExecutableEntry, Vec<Rej
         }
         _ => {}
     }
+    if let Some(e) = &entry.entrypoint {
+        for (field, value) in [
+            ("block_method", &e.block_method),
+            ("applicable_identities", &e.applicable_identities),
+            ("verify_method", &e.verify_method),
+        ] {
+            if is_blank(value) {
+                why.push(Rejection::MissingEntrypointField { field });
+            }
+        }
+    }
+    why.dedup();
     if why.is_empty() {
         Ok(ExecutableEntry(entry.clone()))
     } else {
@@ -313,31 +338,31 @@ mod tests {
 
     #[test]
     fn valid_entry_is_listed() {
-        let inv = build_executable(&doc(vec![file("/tmp/x/a.service")])).unwrap();
+        let inv = build_executable(&doc(vec![file("~/x/a.service")])).unwrap();
         assert_eq!(inv.entries.len(), 1);
     }
 
     #[test]
     fn missing_ownership_or_user_disposition_is_rejected() {
-        let mut a = file("/tmp/x/a");
+        let mut a = file("~/x/a");
         a.ownership_evidence = " ".into();
         assert!(validate_entry(&a)
             .unwrap_err()
             .contains(&Rejection::MissingOwnership));
-        let mut b = file("/tmp/x/b");
+        let mut b = file("~/x/b");
         b.users[0].evidence.clear();
         assert!(validate_entry(&b)
             .unwrap_err()
             .contains(&Rejection::MissingUserDisposition {
                 user: "systemd".into()
             }));
-        let mut c = file("/tmp/x/c");
+        let mut c = file("~/x/c");
         c.users.clear();
         assert!(validate_entry(&c)
             .unwrap_err()
             .contains(&Rejection::NoUsers));
         assert!(matches!(
-            build_executable(&doc(vec![a, file("/tmp/x/ok")])),
+            build_executable(&doc(vec![a, file("~/x/ok")])),
             Err(InventoryError::Rejected(r)) if r.len() == 1
         ));
     }
@@ -379,7 +404,7 @@ mod tests {
             Finding::UnknownSchema { path: "/b".into() },
             Finding::UnreadableAuthority { path: "/c".into() },
         ] {
-            let mut d = doc(vec![file("/tmp/x/a")]);
+            let mut d = doc(vec![file("~/x/a")]);
             d.findings.push(f.clone());
             assert_eq!(build_executable(&d), Err(InventoryError::Blocked(vec![f])));
         }
@@ -395,25 +420,82 @@ mod tests {
         assert!(build_executable(&parsed.unwrap()).is_err());
     }
 
+    fn disable() -> EntrypointDisable {
+        EntrypointDisable {
+            block_method: "mode 000".into(),
+            applicable_identities: "人工 shell".into(),
+            verify_method: "python -m 失敗".into(),
+        }
+    }
+
     #[test]
-    fn entrypoint_requires_block_identity_and_verification() {
-        let mut e = file("/usr/local/bin/cx");
-        e.kind = EntryKind::Entrypoint;
+    fn entrypoint_role_requires_three_fields_on_any_kind() {
+        let mut e = file("~/.local/bin/cx");
+        e.entrypoint = Some(EntrypointDisable::default());
         let why = validate_entry(&e).unwrap_err();
         for field in ["block_method", "applicable_identities", "verify_method"] {
             assert!(why.contains(&Rejection::MissingEntrypointField { field }));
         }
-        e.entrypoint = Some(EntrypointDisable {
-            block_method: "mode 000".into(),
-            applicable_identities: "人工 shell".into(),
-            verify_method: "python -m 失敗".into(),
-        });
+        e.entrypoint = Some(disable());
         assert!(validate_entry(&e).is_ok());
     }
 
     #[test]
+    fn entrypoint_directory_and_symlink_still_get_kind_checks() {
+        let mut d = file("~/x/pkg");
+        d.kind = EntryKind::Directory;
+        d.entrypoint = Some(disable());
+        assert!(validate_entry(&d)
+            .unwrap_err()
+            .contains(&Rejection::UnexpandedDirectory));
+        let mut s = file("~/.local/bin/cortex");
+        s.kind = EntryKind::Symlink;
+        s.entrypoint = Some(disable());
+        assert!(validate_entry(&s)
+            .unwrap_err()
+            .contains(&Rejection::MissingSymlinkIdentity));
+    }
+
+    #[test]
+    fn non_canonical_paths_cannot_bypass_shared_parent() {
+        for p in [
+            "~/.agents//state",
+            "~/.agents/./state",
+            "~/.agents/x/../state",
+            "$HOME/.agents/state",
+            "/home/u/.agents/state",
+            "~/.agents/state/",
+        ] {
+            assert!(
+                validate_entry(&file(p))
+                    .unwrap_err()
+                    .contains(&Rejection::NonCanonicalPath),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn directory_children_must_be_inside_and_not_shared() {
+        let mut d = file("~/.agents/state/cortex");
+        d.kind = EntryKind::Directory;
+        d.children = vec!["~/.agents/state".into()];
+        let why = validate_entry(&d).unwrap_err();
+        assert!(why.contains(&Rejection::SharedParent));
+        assert!(why.contains(&Rejection::ChildOutsideDirectory));
+        d.children = vec!["~/.agents/state/cortex2/q".into()];
+        assert!(validate_entry(&d)
+            .unwrap_err()
+            .contains(&Rejection::ChildOutsideDirectory));
+        d.children = vec!["~/.agents/state/cortex/../q".into()];
+        assert!(validate_entry(&d)
+            .unwrap_err()
+            .contains(&Rejection::NonCanonicalPath));
+    }
+
+    #[test]
     fn symlink_and_git_items_need_identity() {
-        let mut s = file("/tmp/x/link");
+        let mut s = file("~/x/link");
         s.kind = EntryKind::Symlink;
         assert!(validate_entry(&s)
             .unwrap_err()
@@ -432,10 +514,10 @@ mod tests {
 
     #[test]
     fn pending_watcher_dependency_does_not_block_independent_entries() {
-        let mut w = file("/tmp/x/hippo-adoption-bro-watch");
+        let mut w = file("~/x/hippo-adoption-bro-watch");
         w.pending_dependency = Some("watcher 改接 Thala 尚未完成".into());
         w.users.clear(); // 暫緩項目不因未完成的證據而擋住其他項目
-        let inv = build_executable(&doc(vec![w, file("/tmp/x/other")])).unwrap();
+        let inv = build_executable(&doc(vec![w, file("~/x/other")])).unwrap();
         assert_eq!(inv.entries.len(), 1);
         assert_eq!(inv.deferred.len(), 1);
     }

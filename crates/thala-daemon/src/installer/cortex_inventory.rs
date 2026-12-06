@@ -122,7 +122,7 @@ pub enum Rejection {
     },
     SharedParent,
     UnexpandedPath,
-    /// 路徑不是唯一標準形式（須 `~/` 開頭，無空元件、`.`、`..`）。
+    /// 路徑不是唯一標準形式（須 `~/` 或 `/` 開頭，無空元件、`.`、`..`）。
     NonCanonicalPath,
     /// directory 的子項目不在該目錄之下。
     ChildOutsideDirectory,
@@ -177,6 +177,16 @@ fn is_shared_or_ancestor(path: &str) -> bool {
         }
         _ => p,
     };
+    // HOME 本身或其祖先（/、/root、/home、/home/<user>、/Users/<user>）必含 ~/.agents。
+    if p.is_empty()
+        || p.starts_with('/')
+            && matches!(
+                p.split('/').skip(1).collect::<Vec<_>>().as_slice(),
+                ["root"] | ["home"] | ["home", _] | ["Users"] | ["Users", _]
+            )
+    {
+        return true;
+    }
     let prefix = format!("{p}/");
     SHARED_PARENTS
         .iter()
@@ -542,6 +552,17 @@ mod tests {
     fn home_expanded_absolute_path_cannot_bypass_shared_parent() {
         for p in ["/home/u/.agents/state", "/root/.agents"] {
             let why = validate_entry(&file(p)).unwrap_err();
+            assert!(why.contains(&Rejection::SharedParent), "{p}");
+        }
+    }
+
+    #[test]
+    fn home_and_its_ancestors_are_shared_parents() {
+        for p in ["/root", "/home", "/home/u", "/Users/u"] {
+            let mut d = file(p);
+            d.kind = EntryKind::Directory;
+            d.children = vec![format!("{p}/.agents/state/cortex/q")];
+            let why = validate_entry(&d).unwrap_err();
             assert!(why.contains(&Rejection::SharedParent), "{p}");
         }
     }

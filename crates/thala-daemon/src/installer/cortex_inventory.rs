@@ -237,7 +237,7 @@ pub fn validate_entry(entry: &InventoryEntry) -> Result<ExecutableEntry, Vec<Rej
             }
         }
         EntryKind::GitRef | EntryKind::Worktree
-            if entry.git_item.as_deref().is_none_or(is_blank) =>
+            if entry.git_item.as_deref().map_or(true, is_blank) =>
         {
             why.push(Rejection::MissingField { field: "git_item" });
         }

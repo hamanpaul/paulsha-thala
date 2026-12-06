@@ -1,5 +1,6 @@
 //! A2-1（m6 設計 §3.5／§12）：設定產生器的路徑由部署前綴推導；容器預設逐欄不變。
 //! 只用暫存目錄與合成前綴，不讀真實 HOME 狀態。
+#![cfg(unix)]
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};

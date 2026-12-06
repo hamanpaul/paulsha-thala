@@ -1,0 +1,1 @@
+- test：cortex_inventory 測試改用不在 /home 之下的合成前綴，避免 R-21 結構性規則命中；m6_a2_path_derivation 測試檔加上 `#![cfg(unix)]`（#103、#102）。

@@ -56,15 +56,26 @@ fn non_default_prefixes_move_every_derived_path() {
     for path in &data_paths {
         assert!(path.starts_with(&format!("{data}/")), "{path}");
     }
-    let mut program_paths = vec![config["inherited_env"]["RUSTUP_HOME"].as_str().unwrap().to_string()];
+    let mut program_paths = vec![config["inherited_env"]["RUSTUP_HOME"]
+        .as_str()
+        .unwrap()
+        .to_string()];
     for name in ["cargo", "rustc", "node"] {
-        program_paths.push(config["toolchain_executables"][name].as_str().unwrap().to_string());
+        program_paths.push(
+            config["toolchain_executables"][name]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
     }
     for path in &program_paths {
         assert!(path.starts_with(&format!("{program}/")), "{path}");
     }
     let path_env = config["inherited_env"]["PATH"].as_str().unwrap();
-    for entry in path_env.split(':').filter(|e| !e.starts_with("/usr") && *e != "/bin") {
+    for entry in path_env
+        .split(':')
+        .filter(|e| !e.starts_with("/usr") && *e != "/bin")
+    {
         assert!(entry.starts_with(&format!("{program}/")), "{entry}");
     }
     assert!(!path_env.contains("/opt/"));

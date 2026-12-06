@@ -233,6 +233,9 @@ def main() -> int:
     parser.add_argument("--concurrency-limits", type=pathlib.Path, metavar="FILE")
     parser.add_argument("--owner-git-identity", action="append", default=[], metavar="EMAIL")
     parser.add_argument("--repo-id", default="", metavar="ID")
+    # m6 A2-1：路徑一律由這兩個前綴推導；預設值即容器布局（輸出與引入前逐欄相同）。
+    parser.add_argument("--root-prefix", default="", metavar="DIR", help="prefix for state/claim/run/release/repo paths")
+    parser.add_argument("--program-prefix", default="/opt", metavar="DIR", help="prefix for harness, node, rust and thala program trees")
     parser.add_argument("--forge-repo", action="append", default=[], metavar="OWNER/REPO")
     parser.add_argument("--forge-hourly-limit", type=int, default=20)
     parser.add_argument("--forge-periodic-secs", type=int, default=3600)
@@ -347,29 +350,34 @@ def main() -> int:
                 pi_enabled=args.pi_enable,
             )
         )
+    root = args.root_prefix.rstrip("/")
+    prog = args.program_prefix.rstrip("/")
+    for label, value in (("--root-prefix", root), ("--program-prefix", prog)):
+        if value and not value.startswith("/"):
+            parser.error(f"{label} must be an absolute path")
     config = {
         "paths": {
-            "state_dir": "/state",
-            "state_db": "/state/state.db",
-            "runtime_root": "/claim/runtime",
-            "worktree_root": "/claim/worktrees",
-            "isolation_root": "/claim/isolation",
-            "job_home_root": "/claim/job-homes",
-            "skill_mount_root": "/claim/skill-mounts",
-            "skills_root": "/skills/current",
-            "skill_cache_root": "/claim/skill-cache",
-            "credential_source_home": "/run/thala-cred-src",
-            "monitor_endpoint": "/state/monitor.sock",
-            "release_root": "/releases",
-            "credential_source_dir": "/run/thala-cred-src",
-            "credential_cache_dir": "/run/thala/cred",
-            "candidate_test_root": "/claim/candidate-test",
-            "job_tmp_root": "/claim/tmp",
-            "attempt_objects_root": "/claim/attempt-objects",
-            "release_probe_root": "/claim/release-probe",
-            "import_quarantine_root": "/git/.thala-import",
+            "state_dir": f"{root}/state",
+            "state_db": f"{root}/state/state.db",
+            "runtime_root": f"{root}/claim/runtime",
+            "worktree_root": f"{root}/claim/worktrees",
+            "isolation_root": f"{root}/claim/isolation",
+            "job_home_root": f"{root}/claim/job-homes",
+            "skill_mount_root": f"{root}/claim/skill-mounts",
+            "skills_root": f"{root}/skills/current",
+            "skill_cache_root": f"{root}/claim/skill-cache",
+            "credential_source_home": f"{root}/run/thala-cred-src",
+            "monitor_endpoint": f"{root}/state/monitor.sock",
+            "release_root": f"{root}/releases",
+            "credential_source_dir": f"{root}/run/thala-cred-src",
+            "credential_cache_dir": f"{root}/run/thala/cred",
+            "candidate_test_root": f"{root}/claim/candidate-test",
+            "job_tmp_root": f"{root}/claim/tmp",
+            "attempt_objects_root": f"{root}/claim/attempt-objects",
+            "release_probe_root": f"{root}/claim/release-probe",
+            "import_quarantine_root": f"{root}/git/.thala-import",
         },
-        "repo_dir": "/git/repo",
+        "repo_dir": f"{root}/git/repo",
         "harness_tables": harness_tables,
         "harness_executables": {},
         "persona_uids": {name: uid_pools[name][0] for name in ("planner", "builder", "reviewer")},
@@ -388,15 +396,15 @@ def main() -> int:
         "job_git_identity": ["Thala Agent", "agent@localhost"],
         "powershell_bin": "/usr/bin/pwsh",
         "inherited_env": {
-            "PATH": "/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/local/bin:/usr/bin:/bin",
-            "RUSTUP_HOME": "/opt/rust/rustup",
+            "PATH": f"{prog}/harness/bin:{prog}/node/bin:{prog}/rust/cargo/bin:{prog}/thala/bin:/usr/local/bin:/usr/bin:/bin",
+            "RUSTUP_HOME": f"{prog}/rust/rustup",
         },
         "toolchain_executables": {
-            "cargo": "/opt/rust/cargo/bin/cargo",
-            "rustc": "/opt/rust/cargo/bin/rustc",
+            "cargo": f"{prog}/rust/cargo/bin/cargo",
+            "rustc": f"{prog}/rust/cargo/bin/rustc",
             "git": "/usr/bin/git",
             "python3": "/usr/bin/python3",
-            "node": "/opt/node/bin/node",
+            "node": f"{prog}/node/bin/node",
         },
         "deployment": "container",
         # m5 §4.12／§9.3：容器預設開啟 /proc/net 取樣器（core_loop 每 tick 呼叫 sampler_tick）。

@@ -651,6 +651,53 @@ mod tests {
         }
     }
 
+    /// 以 `/bin/sh` 寫出可執行檔，測試行程自己不持有該檔的寫入描述元：
+    /// 否則其他執行緒此刻 fork 的子行程會暫時繼承它，立刻執行時得到 ETXTBSY（#101）。
+    #[cfg(unix)]
+    fn write_executable_without_write_fd(path: &Path, content: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
+                "write-executable",
+            ])
+            .arg(path)
+            .arg(content)
+            .env_clear()
+            .status()
+            .expect("spawn executable writer");
+        assert!(status.success(), "write executable: {status}");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod executable");
+    }
+
+    /// 並行 fork 壓力下反覆「寫出後立刻執行」，不得出現 ETXTBSY（#101）。
+    #[test]
+    #[cfg(unix)]
+    fn write_then_exec_survives_concurrent_forks() {
+        let temp = tempfile::tempdir().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let forkers: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = std::process::Command::new("/bin/true").status();
+                    }
+                })
+            })
+            .collect();
+        for i in 0..300 {
+            let script = temp.path().join(format!("stub{i}.sh"));
+            write_executable_without_write_fd(&script, "#!/bin/sh\nexit 0\n");
+            let status = std::process::Command::new(&script).status().unwrap();
+            assert!(status.success());
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for f in forkers {
+            f.join().unwrap();
+        }
+    }
+
     #[test]
     #[cfg(unix)]
     fn s11_12_copilot_prompt_never_in_argv() {
@@ -677,8 +724,7 @@ mod tests {
             "#!/bin/sh\nfor arg in \"$@\"; do echo \"$arg\" >> \"{}\"; done\nexit 0\n",
             record_file.display()
         );
-        fs::write(&stub_script, script_content).unwrap();
-        fs::set_permissions(&stub_script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_without_write_fd(&stub_script, &script_content);
 
         let status = std::process::Command::new(&stub_script)
             .args(&argv)

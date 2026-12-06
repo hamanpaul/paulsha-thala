@@ -168,6 +168,15 @@ fn is_blank(s: &str) -> bool {
 /// 等於或為任一共用父目錄的祖先（其下含保留目錄，不得當遞迴刪除捷徑）。
 fn is_shared_or_ancestor(path: &str) -> bool {
     let p = path.trim_end_matches('/');
+    // 絕對路徑若含 `.agents` 元件，視同 HOME 展開後的形式，換回 `~` 再比對，避免繞過。
+    let folded;
+    let p = match p.starts_with('/').then(|| p.find("/.agents")).flatten() {
+        Some(i) if p[i + 8..].is_empty() || p[i + 8..].starts_with('/') => {
+            folded = format!("~{}", &p[i..]);
+            folded.as_str()
+        }
+        _ => p,
+    };
     let prefix = format!("{p}/");
     SHARED_PARENTS
         .iter()
@@ -178,12 +187,15 @@ fn is_unexpanded(path: &str) -> bool {
     path.contains(['*', '?', '[', ']', '{', '}'])
 }
 
-/// 標準形式：`~/` 開頭，其後各元件非空且不是 `.`、`..`；`$HOME` 與絕對路徑一律不合。
+/// 標準形式：`~/` 或 `/` 開頭，其後各元件非空且不是 `.`、`..`、無結尾斜線；`$HOME` 不合。
+/// 設計 §5.3／§5.4／§6.4 的 system unit、/opt、/var/lib、/tmp worktree 皆為絕對路徑。
 fn is_canonical(path: &str) -> bool {
-    path.strip_prefix("~/").is_some_and(|rest| {
-        rest.split('/')
-            .all(|c| !c.is_empty() && c != "." && c != "..")
-    })
+    path.strip_prefix("~/")
+        .or_else(|| path.strip_prefix('/'))
+        .is_some_and(|rest| {
+            rest.split('/')
+                .all(|c| !c.is_empty() && c != "." && c != "..")
+        })
 }
 
 /// 逐項驗證；回傳全部拒絕原因。
@@ -502,13 +514,40 @@ mod tests {
             "~/.agents/./state",
             "~/.agents/x/../state",
             "$HOME/.agents/state",
-            "/home/u/.agents/state",
+            "/opt//cortex",
+            "/opt/cortex/",
+            "/opt/./cortex",
             "~/.agents/state/",
         ] {
             assert!(
                 validate_entry(&file(p))
                     .unwrap_err()
                     .contains(&Rejection::NonCanonicalPath),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_system_paths_are_listable() {
+        let u = file("/etc/systemd/system/cortex-manager.service");
+        assert!(validate_entry(&u).is_ok());
+        let mut d = file("/opt/cortex");
+        d.kind = EntryKind::Directory;
+        d.children = vec!["/opt/cortex/bin".into()];
+        assert!(validate_entry(&d).is_ok());
+    }
+
+    #[test]
+    fn home_expanded_absolute_path_cannot_bypass_shared_parent() {
+        for p in [
+            "/home/u/.agents/state",
+            "/root/.agents",
+            "/home/u/.agents/core/other",
+        ] {
+            let why = validate_entry(&file(p)).unwrap_err();
+            assert!(
+                why.contains(&Rejection::SharedParent) == (p != "/home/u/.agents/core/other"),
                 "{p}"
             );
         }

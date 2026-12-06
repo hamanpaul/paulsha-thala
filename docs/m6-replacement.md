@@ -10,7 +10,7 @@
 `users`（每個使用者須有 `evidence`）、`expected_identity`、`git_item`、`delete_preconditions`、
 `removal_step`、`absence_check`；symlink 另有 `symlink`（連結身分與目標）；directory 另有 `children`
 （經審查的子項目清冊）；任何 kind 均可帶選填的 `entrypoint` 角色欄位（與 kind 正交；有此欄位即須 `block_method`、`applicable_identities`、`verify_method` 三欄齊全，並仍套用該 kind 的檢查）。
-路徑唯一標準形式：非 git_ref 的 `path` 與 `children` 只接受 `~/` 開頭、無空元件、`.`、`..` 的寫法（`$HOME`、絕對路徑、結尾斜線皆拒絕）；children 必須位於 `path` 之下，且不得為共用父目錄。
+路徑唯一標準形式：非 git_ref 的 `path` 與 `children` 只接受 `~/` 或 `/` 開頭、無空元件、`.`、`..` 的寫法（`$HOME`、結尾斜線皆拒絕；system unit、`/opt/cortex` 等絕對路徑可入列）。含 `/.agents` 元件的絕對路徑視為 HOME 展開形式，仍受共用父目錄檢查；children 必須位於 `path` 之下，且不得為共用父目錄。
 不建 fence（owner 2026-12-05 裁決），入口停用以這三欄記錄。
 
 ## 入列規則（`validate_entry`／`build_executable`）

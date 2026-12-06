@@ -28,7 +28,7 @@ const MAX_REPLY_BYTES: usize = 64 * 1024;
 const JUDGMENT_UID: u32 = 23_013;
 const JUDGMENT_GID: u32 = 23_013;
 const JUDGMENT_BODY_DIR: &str = "/run/thala/judgment";
-const JUDGMENT_KEY_PATH: &str = "/run/thala/cred/jev/key";
+const JUDGMENT_KEY_RELATIVE_PATH: &str = "jev/key";
 const JUDGMENT_CURL_PATH: &str = "curl";
 const JUDGMENT_CHILD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 #[cfg(feature = "test-support")]
@@ -43,6 +43,11 @@ pub(crate) fn body_dir_for(config: &DaemonConfig) -> PathBuf {
             || PathBuf::from(JUDGMENT_BODY_DIR),
             |parent| parent.join("judgment"),
         )
+}
+
+/// 金鑰物化後的路徑：`credential_cache_dir` 之下（預設＝`/run/thala/cred/jev/key`）。
+pub(crate) fn key_path_for(config: &DaemonConfig) -> PathBuf {
+    Path::new(&config.paths.credential_cache_dir).join(JUDGMENT_KEY_RELATIVE_PATH)
 }
 
 /// 由 root daemon 建立並驗證 body 目錄：真目錄（不跟隨符號連結）、擁有者＝daemon 有效 UID、
@@ -117,7 +122,7 @@ impl JevJudgmentPort {
             proxy_port: config.judgment_proxy_port,
             uid: Some((JUDGMENT_UID, JUDGMENT_GID)),
             body_dir: body_dir_for(config),
-            key_path: PathBuf::from(JUDGMENT_KEY_PATH),
+            key_path: key_path_for(config),
             curl_path: PathBuf::from(JUDGMENT_CURL_PATH),
             extra_args: Vec::new(),
         }
@@ -1043,6 +1048,32 @@ fn request_body(
 
 #[cfg(test)]
 mod tests {
+    /// 以容器預設 golden 設定為底，供各模組的路徑推導測試改寫 `paths`。
+    fn golden_config(overrides: &[(&str, &str)]) -> crate::config::DaemonConfig {
+        let mut raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/default-config.golden.json"
+        ))
+        .expect("golden");
+        for (key, value) in overrides {
+            raw["paths"][*key] = serde_json::json!(value);
+        }
+        serde_json::from_value(raw).expect("config")
+    }
+
+    #[test]
+    fn m6_a2_key_path_follows_credential_cache_dir() {
+        let default = golden_config(&[]);
+        assert_eq!(
+            key_path_for(&default),
+            std::path::PathBuf::from("/run/thala/cred/jev/key")
+        );
+        let custom = golden_config(&[("credential_cache_dir", "/synthetic-root/cache/cred")]);
+        assert_eq!(
+            key_path_for(&custom),
+            std::path::PathBuf::from("/synthetic-root/cache/cred/jev/key")
+        );
+    }
+
     use std::collections::BTreeSet;
 
     use serde_json::{json, Value};
@@ -1055,7 +1086,7 @@ mod tests {
     };
     use thala_domain::persona::Persona;
 
-    use super::{classify, curl_argv, endpoint_url, parse_write_out, request_body};
+    use super::{classify, curl_argv, endpoint_url, key_path_for, parse_write_out, request_body};
 
     fn record() -> JudgmentProviderRecord {
         JudgmentProviderRecord {

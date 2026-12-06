@@ -2389,3 +2389,29 @@ fn fake_cargo_emitting_artifacts(
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
     cargo
 }
+
+#[test]
+fn a3_13_cargo_test_parallelism_cap_defaults_keeps_and_rejects() {
+    use thala_daemon::gate_runner::{split_cargo_test_args, with_parallelism_defaults};
+    // 缺少時補 8。
+    let (mut build, mut test) = split_cargo_test_args("cargo test --tests").unwrap();
+    with_parallelism_defaults(&mut build, &mut test);
+    assert_eq!(build, ["--tests", "-j", "8"]);
+    assert_eq!(test, ["--test-threads", "8"]);
+    // 顯式 1～8 保留。
+    let (mut build, mut test) =
+        split_cargo_test_args("cargo test --tests -j 2 -- --test-threads 1").unwrap();
+    with_parallelism_defaults(&mut build, &mut test);
+    assert_eq!(build, ["--tests", "-j", "2"]);
+    assert_eq!(test, ["--test-threads", "1"]);
+    let (_, test) = split_cargo_test_args("cargo test --tests -- --test-threads 8").unwrap();
+    assert_eq!(test, ["--test-threads", "8"]);
+    // 超過 8 在驗證時拒絕。
+    for command in [
+        "cargo test --tests -j 9",
+        "cargo test --tests --jobs 16",
+        "cargo test --tests -- --test-threads 9",
+    ] {
+        assert!(split_cargo_test_args(command).is_err(), "{command}");
+    }
+}

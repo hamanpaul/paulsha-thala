@@ -339,6 +339,25 @@ finally:
 sys.exit(status)
 "#;
 
+/// 合作式併行上限（A3-13(a)，owner 2026-12-05）：agent job 環境與可信 CargoTest gate 的
+/// 編譯、測試併行數最多 8；缺少時補 8。
+pub const PARALLELISM_CAP: u32 = 8;
+
+/// 可信 CargoTest gate 缺少併行參數時補上上限值；顯式的 1～8 保留（超過 8 已在
+/// [`split_cargo_test_args`] 拒絕）。
+pub fn with_parallelism_defaults(build: &mut Vec<String>, test: &mut Vec<String>) {
+    let cap = PARALLELISM_CAP.to_string();
+    if !build
+        .iter()
+        .any(|word| matches!(word.as_str(), "-j" | "--jobs"))
+    {
+        build.extend(["-j".to_owned(), cap.clone()]);
+    }
+    if !test.iter().any(|word| word == "--test-threads") {
+        test.extend(["--test-threads".to_owned(), cap]);
+    }
+}
+
 /// Split the only supported CargoTest command form without invoking a shell.
 pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>), String> {
     if command.chars().any(|character| {
@@ -399,9 +418,15 @@ pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>)
                 return Err(format!("invalid value for {word}"));
             }
             if matches!(word.as_str(), "-j" | "--jobs")
-                && value.parse::<u32>().ok().filter(|jobs| *jobs > 0).is_none()
+                && value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|jobs| (1..=PARALLELISM_CAP).contains(jobs))
+                    .is_none()
             {
-                return Err(format!("invalid positive job count for {word}"));
+                return Err(format!(
+                    "job count for {word} must be 1..={PARALLELISM_CAP}"
+                ));
             }
             build.extend([word.clone(), value.clone()]);
             index += 1;
@@ -471,10 +496,10 @@ pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>)
                     if value
                         .parse::<u32>()
                         .ok()
-                        .filter(|count| *count > 0)
+                        .filter(|count| (1..=PARALLELISM_CAP).contains(count))
                         .is_none() =>
                 {
-                    return Err("invalid --test-threads value".into())
+                    return Err(format!("--test-threads must be 1..={PARALLELISM_CAP}"))
                 }
                 "--color" if !["auto", "always", "never"].contains(&value.as_str()) => {
                     return Err("invalid --color value".into())
@@ -514,23 +539,29 @@ pub fn validate_cargo_test_definition(command: &str, environment: &str) -> Resul
     Ok(())
 }
 
-/// Container 部署下 cargo 子程序共用的環境設定（R39(1)），非 Container 部署回傳空。
+/// cargo 子程序共用的環境設定：兩種部署都固定 `CARGO_BUILD_JOBS`、`RUST_TEST_THREADS`
+/// 為 [`PARALLELISM_CAP`]；Container 部署另加 R39(1) 的 incremental 與 debug 設定。
 /// CargoTest gate 經 [`container_cargo_environment`] 套用；agent job 與沒有 runner 的
 /// shell gate 自 P12（R96）起經 wrapper 的 `configure_child` 套用同一組鍵值。
 pub(crate) fn container_cargo_pairs(
     deployment: crate::config::DeploymentKind,
 ) -> Vec<(String, String)> {
-    if deployment != crate::config::DeploymentKind::Container {
-        return Vec::new();
+    let mut pairs = Vec::new();
+    if deployment == crate::config::DeploymentKind::Container {
+        pairs.extend(
+            [
+                "CARGO_INCREMENTAL",
+                "CARGO_PROFILE_DEV_DEBUG",
+                "CARGO_PROFILE_TEST_DEBUG",
+            ]
+            .map(|key| (key.to_owned(), "0".to_owned())),
+        );
     }
-    [
-        "CARGO_INCREMENTAL",
-        "CARGO_PROFILE_DEV_DEBUG",
-        "CARGO_PROFILE_TEST_DEBUG",
-    ]
-    .into_iter()
-    .map(|key| (key.to_owned(), "0".to_owned()))
-    .collect()
+    pairs.extend(
+        ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"]
+            .map(|key| (key.to_owned(), PARALLELISM_CAP.to_string())),
+    );
+    pairs
 }
 
 fn container_cargo_environment(
@@ -538,15 +569,13 @@ fn container_cargo_environment(
     deployment: crate::config::DeploymentKind,
     test_executable: bool,
 ) {
-    if deployment == crate::config::DeploymentKind::Container {
-        command.envs(container_cargo_pairs(deployment));
-        if test_executable {
-            // Test-created repositories must own their object namespace. The
-            // parent job and Cargo no-run build retain the attempt context.
-            command
-                .env_remove("GIT_OBJECT_DIRECTORY")
-                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
-        }
+    command.envs(container_cargo_pairs(deployment));
+    if deployment == crate::config::DeploymentKind::Container && test_executable {
+        // Test-created repositories must own their object namespace. The
+        // parent job and Cargo no-run build retain the attempt context.
+        command
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
     }
 }
 
@@ -723,7 +752,7 @@ fn run_cargo_test(
     stdout_log: &mut File,
     stderr_log: &mut File,
 ) -> io::Result<GateRunResult> {
-    let (mut build_args, test_args) = match split_cargo_test_args(command_text) {
+    let (mut build_args, mut test_args) = match split_cargo_test_args(command_text) {
         Ok(parts) => parts,
         Err(error) => {
             gate_diagnostic(
@@ -757,6 +786,7 @@ fn run_cargo_test(
         } => required_environment,
         _ => unreachable!(),
     };
+    with_parallelism_defaults(&mut build_args, &mut test_args);
     if scope::changed_crates(required_environment) {
         validate_cargo_test_definition(command_text, required_environment)
             .map_err(invalid_input)?;

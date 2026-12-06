@@ -118,13 +118,13 @@ fn setup_conflict_with_files(
 
     let mut config = m4_fixture_config(&repo, &a);
     config.same_uid_execution_enabled = true;
-    // changed-crates 的範圍計算由真正的 gate wrapper 以直接 toolchain 執行（cargo test 設定 CARGO）。
+    // changed-crates 的範圍計算由真正的 gate wrapper 以直接 toolchain 執行。
+    // 執行期 CARGO 優先（cargo test 會設定）；gate 直接執行測試執行檔且環境已清空時，改用編譯期的 cargo 路徑。
     config.gate_timeout_secs = 600;
-    if let Some(cargo) = std::env::var_os("CARGO") {
-        config
-            .toolchain_executables
-            .insert("cargo".into(), cargo.to_string_lossy().into_owned());
-    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    config
+        .toolchain_executables
+        .insert("cargo".into(), cargo.to_string_lossy().into_owned());
     config
         .inherited_env
         .insert("PATH".into(), "/usr/bin:/bin".into());

@@ -5,7 +5,7 @@
 
 ## 清單格式（schema_version = 1）
 
-`InventoryDocument { schema_version, entries, findings }`。每個 entry 的欄位：
+`InventoryDocumentRecord { schema_version, entries, findings }`。每個 entry 的欄位：
 `path`、`kind`（file／directory／symlink／git_ref／worktree）、`ownership_evidence`、
 `users`（每個使用者須有 `evidence`）、`expected_identity`、`git_item`、`delete_preconditions`、
 `removal_step`、`absence_check`；symlink 另有 `symlink`（連結身分與目標）；directory 另有 `children`

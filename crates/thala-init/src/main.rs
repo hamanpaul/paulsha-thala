@@ -1245,15 +1245,19 @@ mod linux {
                 Some(value) => std::env::set_var("THALA_RUN_DIR", value),
                 None => std::env::remove_var("THALA_RUN_DIR"),
             }
+            fs::create_dir_all(run_dir).unwrap();
             let script = fixture_daemon(run_dir, "fake-daemon-a2-2-probe.sh");
-            let mut health = prepare_run_dir(run_dir).unwrap();
+            // run 目錄與 daemon 執行檔都走注入解析，實際啟動只用解析結果。
+            let paths = resolve_init_paths(Some(run_dir.into()), Some(script.clone().into()));
+            assert_eq!(paths.run_dir, run_dir);
+            assert_eq!(paths.daemon_path, script);
+            let mut health = prepare_run_dir(&paths.run_dir).unwrap();
             let (signal_tx, signal_rx) = mpsc::channel();
-            let worker_run_dir = run_dir.to_path_buf();
             let supervisor = thread::spawn(move || {
                 supervise_with(
-                    &worker_run_dir,
+                    &paths.run_dir,
                     &mut health,
-                    &script,
+                    &paths.daemon_path,
                     Some(OsString::from("/synthetic-etc/injected.json")),
                     SupervisorPolicy::for_test(),
                     move || signal_rx.try_recv().ok(),

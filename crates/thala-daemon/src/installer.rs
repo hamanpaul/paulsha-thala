@@ -66,6 +66,8 @@ pub use host::run_fake_legacy;
 #[cfg(all(unix, feature = "test-support"))]
 pub use host::run_fixture_cli;
 #[cfg(all(unix, feature = "test-support"))]
+mod rooted;
+#[cfg(all(unix, feature = "test-support"))]
 #[path = "installer/fixture.rs"]
 mod fixture;
 #[cfg(all(unix, feature = "test-support"))]

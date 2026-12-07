@@ -160,7 +160,7 @@ fn engine<'a>(state: &Path, legacy: &'a dyn LegacyAdapterPort, target: &'a Targe
     Engine {
         state: state.into(),
         legacy_root: state.parent().unwrap().join("legacy"),
-        legacy_identity: super::fixture::rooted::Root::open(
+        legacy_identity: super::rooted::Root::open(
             &state.parent().unwrap().join("legacy"),
         )
         .unwrap()
@@ -253,7 +253,7 @@ fn c9_r1_claim_created_before_fence_detected_by_second_scan_stop() {
     run.first_scan = Some(legacy.authority_scan().unwrap());
     fixture_mutate(&root, "intake", false).unwrap();
     run.target = Some(
-        super::fixture::rooted::Root::open(&root)
+        super::rooted::Root::open(&root)
             .unwrap()
             .identity(&root)
             .unwrap(),
@@ -893,7 +893,7 @@ fn c9_completed_journal_skips_root_verification_and_does_not_fence() {
     let (dir, _legacy, target, root) = setup();
     let state = dir.path().join("installer");
     fs::create_dir_all(&state).unwrap();
-    let identity = super::fixture::rooted::Root::open(&root)
+    let identity = super::rooted::Root::open(&root)
         .unwrap()
         .identity(&root)
         .unwrap();
@@ -937,7 +937,7 @@ fn c9_aborted_journal_abort_skips_root_verification() {
     let (dir, _legacy, target, root) = setup();
     let state = dir.path().join("installer");
     fs::create_dir_all(&state).unwrap();
-    let identity = super::fixture::rooted::Root::open(&root)
+    let identity = super::rooted::Root::open(&root)
         .unwrap()
         .identity(&root)
         .unwrap();

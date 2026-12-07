@@ -10941,7 +10941,7 @@ mod fallback {
             authorization.api_fallback,
             api_dispatch_estimate(config, &ready.agent_model),
             &thala_domain::resource::QuotaDemandFacts::new(
-                thala_domain::resource::default_reservation_quota_pct(ready.persona),
+                facts.resources.reservation_quota_pct_for(ready.persona),
             ),
         )
     }
@@ -11003,7 +11003,9 @@ mod m5_concurrency {
             facts,
             &config.api_profiles,
             configured_limits(config).as_ref(),
-        )
+        )?;
+        facts.resources.reservation_quota_pct = config.quota_reservation_pct.clone();
+        Ok(())
     }
 
     pub(super) fn apply_with_limits(

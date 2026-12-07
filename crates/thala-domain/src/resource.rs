@@ -166,6 +166,20 @@ pub struct ResourceFacts {
     pub capability_tiers: Option<crate::capability::CapabilityTierSetRecord>, // §4.10
     #[serde(default)]
     pub reviewer_tier_rule: crate::capability::ReviewerTierRuleKind, // §4.10；預設 Disabled（M4 相容）
+    /// daemon 設定的 per-persona 預留比例 Q；缺項時退回 `default_reservation_quota_pct`。
+    /// 選模與交易預留都從同一份設定取 Q，避免兩端結論不一致。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reservation_quota_pct: BTreeMap<crate::persona::Persona, u8>,
+}
+
+impl ResourceFacts {
+    /// 該 persona 本次預留的 Q：設定值優先，缺項用預設。
+    pub fn reservation_quota_pct_for(&self, persona: crate::persona::Persona) -> u8 {
+        self.reservation_quota_pct
+            .get(&persona)
+            .copied()
+            .unwrap_or_else(|| default_reservation_quota_pct(persona))
+    }
 }
 
 /// Merges the newest weekly and five-hour observations into the current availability.

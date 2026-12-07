@@ -2417,7 +2417,7 @@ fn selection_traces_for(
                     subscription,
                     &facts.resources.subscription_reservations,
                     &crate::resource::QuotaDemandFacts::new(
-                        crate::resource::default_reservation_quota_pct(stage_persona(facts, stage)),
+                        facts.resources.reservation_quota_pct_for(stage_persona(facts, stage)),
                     ),
                 )
                 .0;
@@ -5362,9 +5362,7 @@ pub(crate) fn apply_authorization(
                         facts.authorization.api_fallback,
                         Units(0),
                         &crate::resource::QuotaDemandFacts::new(
-                            crate::resource::default_reservation_quota_pct(
-                                stage_definition.persona,
-                            ),
+                            facts.resources.reservation_quota_pct_for(stage_definition.persona),
                         ),
                     );
                     context.candidates = candidates;
@@ -5674,9 +5672,7 @@ pub(crate) fn schedule_resources(
                         subscription,
                         &facts.resources.subscription_reservations,
                         &crate::resource::QuotaDemandFacts::new(
-                            crate::resource::default_reservation_quota_pct(stage_persona(
-                                facts, &stage,
-                            )),
+                            facts.resources.reservation_quota_pct_for(stage_persona(facts, &stage)),
                         ),
                     )
                     .0;

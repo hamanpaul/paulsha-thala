@@ -71,6 +71,7 @@ fn facts(
         provider_of_model: Default::default(),
         capability_tiers: None,
         reviewer_tier_rule: Default::default(),
+        reservation_quota_pct: Default::default(),
     }
 }
 
@@ -303,4 +304,32 @@ fn same_inputs_give_same_result() {
             first
         );
     }
+}
+
+#[test]
+fn configured_reservation_quota_is_the_single_source_for_selection() {
+    use thala_domain::persona::Persona;
+    let observed = availability("s1", "m1", Some(30));
+    let mut resources = facts(vec![observed.clone()], Vec::new());
+    // 無設定：退回預設（builder Q=5），R=30 剩 25，選中。
+    let default_q = resources.reservation_quota_pct_for(Persona::Builder);
+    assert_eq!(default_q, 5);
+    let trace = select(
+        &resources,
+        &[model("m1")],
+        &QuotaDemandFacts::new(default_q),
+    );
+    assert_eq!(trace.selected, Some(model("m1")));
+
+    // 設定 builder Q=25：選模取設定值，剩 5 < 10 被排除；交易預留用同一個 Q 同樣拒絕。
+    resources.reservation_quota_pct.insert(Persona::Builder, 25);
+    let q = resources.reservation_quota_pct_for(Persona::Builder);
+    assert_eq!(q, 25);
+    let demand = QuotaDemandFacts::new(q);
+    let trace = select(&resources, &[model("m1")], &demand);
+    assert_eq!(trace.selected, None);
+    assert!(matches!(
+        subscription_reservation_check("s1", &[], &observed, 3, &demand),
+        Err(SubscriptionReservationError::QuotaRefused { .. })
+    ));
 }

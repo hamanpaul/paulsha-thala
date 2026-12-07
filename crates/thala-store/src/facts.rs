@@ -3105,6 +3105,7 @@ fn load_resources(
         provider_of_model: Default::default(),
         capability_tiers: None,
         reviewer_tier_rule: Default::default(),
+        reservation_quota_pct: Default::default(),
     })
 }
 

@@ -172,7 +172,11 @@ impl Root {
             .map_err(error)?;
         serde_json::from_slice(&bytes).map_err(|e| InstallerError::Adapter(e.to_string()))
     }
-    pub(in crate::installer) fn write(&self, path: &str, bytes: &[u8]) -> Result<(), InstallerError> {
+    pub(in crate::installer) fn write(
+        &self,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<(), InstallerError> {
         let mut file = self.file(Path::new(path), true)?;
         file.set_len(0).map_err(error)?;
         file.write_all(bytes).map_err(error)?;
@@ -248,7 +252,10 @@ impl Root {
         self.validate(&file.metadata().map_err(error)?)?;
         Ok(file)
     }
-    pub(in crate::installer) fn entries(&self, path: &str) -> Result<Vec<OsString>, InstallerError> {
+    pub(in crate::installer) fn entries(
+        &self,
+        path: &str,
+    ) -> Result<Vec<OsString>, InstallerError> {
         let file = self.dir(Path::new(path))?;
         fs::read_dir(anchor(&file))
             .map_err(error)?

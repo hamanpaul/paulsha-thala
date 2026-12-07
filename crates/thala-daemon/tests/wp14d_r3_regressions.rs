@@ -321,10 +321,10 @@ mod installer {
         },
     };
 
-    #[path = "../src/installer/rooted.rs"]
-    mod rooted;
     #[path = "../src/installer/fixture.rs"]
     mod fixture;
+    #[path = "../src/installer/rooted.rs"]
+    mod rooted;
     use fixture::*;
     #[path = "../src/installer/host.rs"]
     mod host;

@@ -3,9 +3,9 @@ use super::host::{checked_path, unix_now};
 fn io_error(error: impl std::fmt::Display) -> InstallerError {
     InstallerError::Adapter(error.to_string())
 }
+use super::rooted::Root;
 use super::*;
 use clap::{Parser, Subcommand};
-use super::rooted::Root;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};

@@ -160,12 +160,10 @@ fn engine<'a>(state: &Path, legacy: &'a dyn LegacyAdapterPort, target: &'a Targe
     Engine {
         state: state.into(),
         legacy_root: state.parent().unwrap().join("legacy"),
-        legacy_identity: super::rooted::Root::open(
-            &state.parent().unwrap().join("legacy"),
-        )
-        .unwrap()
-        .identity(&state.parent().unwrap().join("legacy"))
-        .unwrap(),
+        legacy_identity: super::rooted::Root::open(&state.parent().unwrap().join("legacy"))
+            .unwrap()
+            .identity(&state.parent().unwrap().join("legacy"))
+            .unwrap(),
         legacy,
         target,
         sleep: fast_sleep,

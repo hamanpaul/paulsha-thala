@@ -10,3 +10,5 @@
 
 - 既有測試 `f_pi6_fallback_trace_selected_matches_next_step_derivation` 改變：改前以 `fallback_trace`（Q=0）對照推導；改後以 `fallback_trace_with_demand` 帶入與推導相同 persona 的 Q。理由：推導依 persona 帶入 Q，Q=0 時在 R-S 落於 [10,10+Q) 會與推導分歧，造成間歇失敗。
   - `m5_chd12_allowed.json` 已登記該 proptest 條目。
+
+- 修正：`next_available_model`（主模型被跳過後的退路選模）與 `m5_builder_currently_available`／`m5_reviewer_model_available` 改用 `decide_availability_with_quota_gate`（含既有預留與該 persona 的 Q），不再選中交易預留會拒絕的同訂閱模型；新增測試 `b4_fallback_quota_gate_tests`（未修改既有斷言）。

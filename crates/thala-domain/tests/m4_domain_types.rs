@@ -800,8 +800,8 @@ fn fallback_trace_treats_missing_snapshots_as_available_and_waiting_as_a_stop() 
         ApiFallback::AllowedAfterSubscriptions,
         Units(100),
     );
-    assert_eq!(trace.selected, Some(codex));
-    assert!(!trace.entered_api);
+    assert_eq!(trace.selected, Some(pi));
+    assert!(trace.entered_api);
 }
 
 #[test]

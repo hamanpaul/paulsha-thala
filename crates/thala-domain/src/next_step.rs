@@ -2349,7 +2349,12 @@ fn selection_traces_for(
                 .iter()
                 .find(|sub| sub.agent_model == model)
             {
-                let decision = decide_availability(subscription);
+                let decision = crate::resource::decide_availability_with_quota_gate(
+                    subscription,
+                    &facts.resources.subscription_reservations,
+                    &crate::resource::QuotaDemand::default(),
+                )
+                .0;
                 let waiting = matches!(decision, AvailabilityDecision::WaitingOnly { .. });
                 let available = matches!(
                     decision,
@@ -5594,7 +5599,12 @@ pub(crate) fn schedule_resources(
                     // Local gates do not depend on harness discovery or quota.
                 } else if let Some((_, subscription)) = matched.first() {
                     subscription_name = Some(subscription.subscription.clone());
-                    availability = decide_availability(subscription);
+                    availability = crate::resource::decide_availability_with_quota_gate(
+                        subscription,
+                        &facts.resources.subscription_reservations,
+                        &crate::resource::QuotaDemand::default(),
+                    )
+                    .0;
                 } else {
                     diagnostics.push(Diagnostic::ResourcePolicy(
                         "resource snapshot unavailable; treating agent as available".into(),

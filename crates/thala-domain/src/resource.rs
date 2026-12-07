@@ -477,6 +477,29 @@ pub fn subscription_reservation_check(
     }
 }
 
+/// 可用性判斷加上共用的週額度門檻：`decide_availability` 判為可用、但預留後會被門檻拒絕的訂閱，
+/// 改為 `SkipToNext`。週額度 unknown 時維持 `AvailableQuotaUnknown`，不做數值比較。
+pub fn decide_availability_with_quota_gate(
+    obs: &SubscriptionAvailability,
+    reservations: &[SubscriptionReservationRecord],
+    demand: &QuotaDemand<'_>,
+) -> (AvailabilityDecision, QuotaGate) {
+    let decision = decide_availability(obs);
+    if decision != AvailabilityDecision::Available {
+        return (decision, QuotaGate::Allowed);
+    }
+    let gate = quota_reservation_gate(
+        &obs.subscription,
+        obs.weekly_remaining_pct,
+        reservations,
+        demand,
+    );
+    match gate {
+        QuotaGate::Refused(_) => (AvailabilityDecision::SkipToNext, gate),
+        _ => (decision, gate),
+    }
+}
+
 /// 沿用舊簽章的入口：不帶本次預留需求（Q=0、G 未設定），已開放預留仍會扣除。
 pub fn fallback_trace(
     order: &[AgentModel],
@@ -535,19 +558,15 @@ pub fn fallback_trace_with_demand(
             .iter()
             .find(|subscription| &subscription.agent_model == agent_model)
         {
-            let mut decision = decide_availability(subscription);
-            if decision == AvailabilityDecision::Available {
-                if let QuotaGate::Refused(refusal) = quota_reservation_gate(
-                    &subscription.subscription,
-                    subscription.weekly_remaining_pct,
-                    &resources.subscription_reservations,
-                    demand,
-                ) {
-                    trace
-                        .quota_gate_notes
-                        .push((agent_model.clone(), refusal.to_string()));
-                    decision = AvailabilityDecision::SkipToNext;
-                }
+            let (decision, gate) = decide_availability_with_quota_gate(
+                subscription,
+                &resources.subscription_reservations,
+                demand,
+            );
+            if let QuotaGate::Refused(refusal) = &gate {
+                trace
+                    .quota_gate_notes
+                    .push((agent_model.clone(), refusal.to_string()));
             }
             match decision {
                 AvailabilityDecision::Available => {

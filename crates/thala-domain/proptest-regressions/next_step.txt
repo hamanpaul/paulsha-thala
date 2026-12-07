@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 669b9cb08ab6f5f2ff2e48f18582b35525e2201e96612fd5d319bccc8cfed640 # shrinks to has_snapshot = true, quota = 10, five_hour_exhausted = false, waiting = false, credential_ok = true, cli_present = true, reservation_count = 1, reservation_quota_pct = 1, reservation_slot = false, reservation_released = false, api_allowed = false, budget = 0

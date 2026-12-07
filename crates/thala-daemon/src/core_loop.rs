@@ -10935,11 +10935,14 @@ mod fallback {
             .latest_authorization
             .as_ref()
             .unwrap_or(&facts.authorization);
-        thala_domain::resource::fallback_trace(
+        thala_domain::resource::fallback_trace_with_demand(
             &authorization.allowed_agent_models,
             &facts.resources,
             authorization.api_fallback,
             api_dispatch_estimate(config, &ready.agent_model),
+            &thala_domain::resource::QuotaDemandFacts::new(
+                thala_domain::resource::default_reservation_quota_pct(ready.persona),
+            ),
         )
     }
 

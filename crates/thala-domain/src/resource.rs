@@ -85,7 +85,7 @@ pub enum SubscriptionReservationError {
     #[error("訂閱 {subscription} 週額度預留被拒：{refusal}")]
     QuotaRefused {
         subscription: String,
-        refusal: QuotaRefusal,
+        refusal: QuotaRefusalReason,
     },
 }
 
@@ -312,15 +312,24 @@ pub const QUOTA_RESERVE_FLOOR_PCT: i64 = 10;
 /// 週額度 unknown 時寫進 trace 的標記（設計 §5.2）。
 pub const QUOTA_UNKNOWN_NOTE: &str = "quota_unknown：本次未評估數值守門線";
 
+/// 各 persona 預設的預留比例 Q；選模與交易預留共用同一來源（設計 §5.3 第 3 點）。
+pub fn default_reservation_quota_pct(persona: crate::persona::Persona) -> u8 {
+    match persona {
+        crate::persona::Persona::Planner => 2,
+        crate::persona::Persona::Builder => 5,
+        crate::persona::Persona::Reviewer => 3,
+    }
+}
+
 /// 一次新預留的需求。`release` 為預覽重選時先投影釋放的舊 JobRef。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct QuotaDemand<'a> {
+pub struct QuotaDemandFacts<'a> {
     pub quota_pct: u8,
     pub max_used_pct: Option<u8>,
     pub release: Option<&'a JobRef>,
 }
 
-impl<'a> QuotaDemand<'a> {
+impl<'a> QuotaDemandFacts<'a> {
     pub fn new(quota_pct: u8) -> Self {
         Self {
             quota_pct,
@@ -339,7 +348,7 @@ pub enum QuotaRefusalKind {
 
 /// 拒絕原因：保留 R、S、Q、G 的原始數值，不經飽和運算。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuotaRefusal {
+pub struct QuotaRefusalReason {
     pub kind: QuotaRefusalKind,
     pub remaining_pct: u8,
     pub reserved_pct: u64,
@@ -349,7 +358,7 @@ pub struct QuotaRefusal {
     pub used_after_pct: i64,
 }
 
-impl std::fmt::Display for QuotaRefusal {
+impl std::fmt::Display for QuotaRefusalReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let guard = self
             .max_used_pct
@@ -371,11 +380,11 @@ impl std::fmt::Display for QuotaRefusal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum QuotaGate {
+pub enum QuotaGateOutcome {
     Allowed,
     /// 週額度 unknown：不做任何需要 R 的數值比較（含 G），維持可用。
     QuotaUnknown,
-    Refused(QuotaRefusal),
+    Refused(QuotaRefusalReason),
 }
 
 fn open_reservations<'a>(
@@ -399,10 +408,10 @@ pub fn quota_reservation_gate(
     subscription: &str,
     remaining_pct: Option<u8>,
     active: &[SubscriptionReservationRecord],
-    demand: &QuotaDemand<'_>,
-) -> QuotaGate {
+    demand: &QuotaDemandFacts<'_>,
+) -> QuotaGateOutcome {
     let Some(remaining) = remaining_pct else {
-        return QuotaGate::QuotaUnknown;
+        return QuotaGateOutcome::QuotaUnknown;
     };
     let reserved: u64 = open_reservations(subscription, active, demand.release)
         .map(|reservation| u64::from(reservation.quota_pct))
@@ -421,8 +430,8 @@ pub fn quota_reservation_gate(
         None
     };
     match kind {
-        None => QuotaGate::Allowed,
-        Some(kind) => QuotaGate::Refused(QuotaRefusal {
+        None => QuotaGateOutcome::Allowed,
+        Some(kind) => QuotaGateOutcome::Refused(QuotaRefusalReason {
             kind,
             remaining_pct: remaining,
             reserved_pct: reserved,
@@ -447,7 +456,7 @@ pub fn subscription_reservation_ok(
         active,
         observed,
         limit,
-        &QuotaDemand::new(quota_pct),
+        &QuotaDemandFacts::new(quota_pct),
     )
 }
 
@@ -457,7 +466,7 @@ pub fn subscription_reservation_check(
     active: &[SubscriptionReservationRecord],
     observed: &SubscriptionAvailability,
     limit: u32,
-    demand: &QuotaDemand<'_>,
+    demand: &QuotaDemandFacts<'_>,
 ) -> Result<(), SubscriptionReservationError> {
     let slots = open_reservations(subscription, active, demand.release)
         .filter(|reservation| reservation.slot)
@@ -469,11 +478,11 @@ pub fn subscription_reservation_check(
         });
     }
     match quota_reservation_gate(subscription, observed.weekly_remaining_pct, active, demand) {
-        QuotaGate::Refused(refusal) => Err(SubscriptionReservationError::QuotaRefused {
+        QuotaGateOutcome::Refused(refusal) => Err(SubscriptionReservationError::QuotaRefused {
             subscription: subscription.to_owned(),
             refusal,
         }),
-        QuotaGate::Allowed | QuotaGate::QuotaUnknown => Ok(()),
+        QuotaGateOutcome::Allowed | QuotaGateOutcome::QuotaUnknown => Ok(()),
     }
 }
 
@@ -482,11 +491,11 @@ pub fn subscription_reservation_check(
 pub fn decide_availability_with_quota_gate(
     obs: &SubscriptionAvailability,
     reservations: &[SubscriptionReservationRecord],
-    demand: &QuotaDemand<'_>,
-) -> (AvailabilityDecision, QuotaGate) {
+    demand: &QuotaDemandFacts<'_>,
+) -> (AvailabilityDecision, QuotaGateOutcome) {
     let decision = decide_availability(obs);
     if decision != AvailabilityDecision::Available {
-        return (decision, QuotaGate::Allowed);
+        return (decision, QuotaGateOutcome::Allowed);
     }
     let gate = quota_reservation_gate(
         &obs.subscription,
@@ -495,7 +504,7 @@ pub fn decide_availability_with_quota_gate(
         demand,
     );
     match gate {
-        QuotaGate::Refused(_) => (AvailabilityDecision::SkipToNext, gate),
+        QuotaGateOutcome::Refused(_) => (AvailabilityDecision::SkipToNext, gate),
         _ => (decision, gate),
     }
 }
@@ -512,7 +521,7 @@ pub fn fallback_trace(
         resources,
         api_fallback,
         estimate,
-        &QuotaDemand::default(),
+        &QuotaDemandFacts::default(),
     )
 }
 
@@ -522,7 +531,7 @@ pub fn fallback_trace_with_demand(
     resources: &ResourceFacts,
     api_fallback: ApiFallback,
     estimate: Units,
-    demand: &QuotaDemand<'_>,
+    demand: &QuotaDemandFacts<'_>,
 ) -> FallbackTrace {
     let mut trace = FallbackTrace {
         candidates: order.to_vec(),
@@ -563,7 +572,7 @@ pub fn fallback_trace_with_demand(
                 &resources.subscription_reservations,
                 demand,
             );
-            if let QuotaGate::Refused(refusal) = &gate {
+            if let QuotaGateOutcome::Refused(refusal) = &gate {
                 trace
                     .quota_gate_notes
                     .push((agent_model.clone(), refusal.to_string()));

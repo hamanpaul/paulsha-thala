@@ -4097,17 +4097,14 @@ fn subscription_reservation_for_job(
             weekly_observed_unix: None,
             five_hour_observed_unix: None,
         });
-    let quota_pct = configured_quota_pct.unwrap_or(match job.persona {
-        thala_domain::persona::Persona::Planner => 2,
-        thala_domain::persona::Persona::Builder => 5,
-        thala_domain::persona::Persona::Reviewer => 3,
-    });
+    let quota_pct = configured_quota_pct
+        .unwrap_or_else(|| thala_domain::resource::default_reservation_quota_pct(job.persona));
     match thala_domain::resource::subscription_reservation_check(
         &subscription,
         &active,
         &observed,
         per_subscription_limit,
-        &thala_domain::resource::QuotaDemand::new(quota_pct),
+        &thala_domain::resource::QuotaDemandFacts::new(quota_pct),
     ) {
         Ok(()) => Ok(Ok((subscription, quota_pct))),
         Err(error) => Ok(Err(subscription_refusal_text(
@@ -10067,7 +10064,7 @@ mod r102_fix_f21_refusal_tests {
         let text = subscription_refusal_text(
             &SubscriptionReservationError::QuotaRefused {
                 subscription: "claude".into(),
-                refusal: thala_domain::resource::QuotaRefusal {
+                refusal: thala_domain::resource::QuotaRefusalReason {
                     kind: thala_domain::resource::QuotaRefusalKind::BelowReserveFloor,
                     remaining_pct: 11,
                     reserved_pct: 5,

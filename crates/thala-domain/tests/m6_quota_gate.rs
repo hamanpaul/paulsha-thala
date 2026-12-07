@@ -7,7 +7,7 @@ use thala_domain::ids::{JobId, Seq};
 use thala_domain::job::JobRef;
 use thala_domain::resource::{
     fallback_trace_with_demand, quota_reservation_gate, subscription_reservation_check,
-    AvailabilityDecision, QuotaDemand, QuotaGate, QuotaRefusalKind, ResourceFacts,
+    AvailabilityDecision, QuotaDemandFacts, QuotaGateOutcome, QuotaRefusalKind, ResourceFacts,
     SubscriptionAvailability, SubscriptionReservationError, SubscriptionReservationRecord,
     QUOTA_UNKNOWN_NOTE,
 };
@@ -77,7 +77,7 @@ fn facts(
 fn select(
     resources: &ResourceFacts,
     order: &[AgentModel],
-    demand: &QuotaDemand<'_>,
+    demand: &QuotaDemandFacts<'_>,
 ) -> thala_domain::resource::FallbackTrace {
     fallback_trace_with_demand(order, resources, ApiFallback::Forbidden, Units(0), demand)
 }
@@ -86,9 +86,10 @@ fn select(
 fn design_example_r20_s6_q5_is_refused_by_selection_and_reservation() {
     let active = vec![reserved("s1", "a", 6)];
     let observed = availability("s1", "m1", Some(20));
-    let demand = QuotaDemand::new(5);
+    let demand = QuotaDemandFacts::new(5);
 
-    let QuotaGate::Refused(refusal) = quota_reservation_gate("s1", Some(20), &active, &demand)
+    let QuotaGateOutcome::Refused(refusal) =
+        quota_reservation_gate("s1", Some(20), &active, &demand)
     else {
         panic!("應拒絕");
     };
@@ -130,8 +131,8 @@ fn design_example_r20_s6_q5_is_refused_by_selection_and_reservation() {
 #[test]
 fn shortfall_is_not_hidden_by_saturating_subtraction() {
     let active = vec![reserved("s1", "a", 6)];
-    let QuotaGate::Refused(refusal) =
-        quota_reservation_gate("s1", Some(3), &active, &QuotaDemand::new(5))
+    let QuotaGateOutcome::Refused(refusal) =
+        quota_reservation_gate("s1", Some(3), &active, &QuotaDemandFacts::new(5))
     else {
         panic!("應拒絕");
     };
@@ -146,8 +147,8 @@ fn shortfall_is_not_hidden_by_saturating_subtraction() {
 fn boundary_exactly_ten_percent_remaining_is_allowed() {
     let active = vec![reserved("s1", "a", 5)];
     assert_eq!(
-        quota_reservation_gate("s1", Some(20), &active, &QuotaDemand::new(5)),
-        QuotaGate::Allowed
+        quota_reservation_gate("s1", Some(20), &active, &QuotaDemandFacts::new(5)),
+        QuotaGateOutcome::Allowed
     );
 }
 
@@ -171,13 +172,13 @@ fn reservations_aggregate_by_subscription_once_each_without_own_q() {
         ],
         active.clone(),
     );
-    let demand = QuotaDemand::new(5);
+    let demand = QuotaDemandFacts::new(5);
     for name in ["m1", "m2"] {
         let trace = select(&resources, &[model(name)], &demand);
         assert_eq!(trace.selected, Some(model(name)));
     }
-    let QuotaGate::Refused(refusal) =
-        quota_reservation_gate("s1", Some(21), &active, &QuotaDemand::new(5))
+    let QuotaGateOutcome::Refused(refusal) =
+        quota_reservation_gate("s1", Some(21), &active, &QuotaDemandFacts::new(5))
     else {
         panic!("21-7-5=9 應拒絕");
     };
@@ -185,38 +186,39 @@ fn reservations_aggregate_by_subscription_once_each_without_own_q() {
     assert_eq!(refusal.remaining_after_pct, 9);
     // 檢查既有預留（Q=0）時不加入自己的 Q。
     assert_eq!(
-        quota_reservation_gate("s1", Some(17), &active, &QuotaDemand::new(0)),
-        QuotaGate::Allowed
+        quota_reservation_gate("s1", Some(17), &active, &QuotaDemandFacts::new(0)),
+        QuotaGateOutcome::Allowed
     );
 }
 
 #[test]
 fn release_projection_drops_the_old_job_before_adding_the_new_demand() {
     let active = vec![reserved("s1", "old", 8), reserved("s1", "other", 2)];
-    let without_release = QuotaDemand::new(5);
+    let without_release = QuotaDemandFacts::new(5);
     assert!(matches!(
         quota_reservation_gate("s1", Some(24), &active, &without_release),
-        QuotaGate::Refused(_)
+        QuotaGateOutcome::Refused(_)
     ));
     let old = job("old");
-    let with_release = QuotaDemand {
+    let with_release = QuotaDemandFacts {
         release: Some(&old),
-        ..QuotaDemand::new(5)
+        ..QuotaDemandFacts::new(5)
     };
     assert_eq!(
         quota_reservation_gate("s1", Some(24), &active, &with_release),
-        QuotaGate::Allowed
+        QuotaGateOutcome::Allowed
     );
 }
 
 #[test]
 fn guard_line_refuses_when_used_after_equals_g() {
     // R=50、S=0、Q=5：預留後用量 55。
-    let guard = |g| QuotaDemand {
+    let guard = |g| QuotaDemandFacts {
         max_used_pct: Some(g),
-        ..QuotaDemand::new(5)
+        ..QuotaDemandFacts::new(5)
     };
-    let QuotaGate::Refused(refusal) = quota_reservation_gate("s1", Some(50), &[], &guard(55))
+    let QuotaGateOutcome::Refused(refusal) =
+        quota_reservation_gate("s1", Some(50), &[], &guard(55))
     else {
         panic!("用量等於 G 應拒絕");
     };
@@ -224,7 +226,7 @@ fn guard_line_refuses_when_used_after_equals_g() {
     assert_eq!(refusal.max_used_pct, Some(55));
     assert_eq!(
         quota_reservation_gate("s1", Some(50), &[], &guard(56)),
-        QuotaGate::Allowed
+        QuotaGateOutcome::Allowed
     );
     let resources = facts(vec![availability("s1", "m1", Some(50))], Vec::new());
     assert_eq!(
@@ -239,14 +241,14 @@ fn guard_line_refuses_when_used_after_equals_g() {
 
 #[test]
 fn unknown_quota_skips_every_numeric_comparison_and_is_marked() {
-    let demand = QuotaDemand {
+    let demand = QuotaDemandFacts {
         max_used_pct: Some(1),
-        ..QuotaDemand::new(100)
+        ..QuotaDemandFacts::new(100)
     };
     let active = vec![reserved("s1", "a", 90)];
     assert_eq!(
         quota_reservation_gate("s1", None, &active, &demand),
-        QuotaGate::QuotaUnknown
+        QuotaGateOutcome::QuotaUnknown
     );
     let observed = availability("s1", "m1", None);
     assert_eq!(
@@ -269,7 +271,7 @@ fn smaller_slot_limit_only_rejects_the_new_reservation() {
     let active = vec![reserved("s1", "a", 1), reserved("s1", "b", 1)];
     let before = active.clone();
     let observed = availability("s1", "m1", Some(80));
-    let demand = QuotaDemand::new(1);
+    let demand = QuotaDemandFacts::new(1);
     assert_eq!(
         subscription_reservation_check("s1", &active, &observed, 3, &demand),
         Ok(())
@@ -285,15 +287,15 @@ fn smaller_slot_limit_only_rejects_the_new_reservation() {
     assert_eq!(active, before);
     assert!(active.iter().all(|r| r.released_seq.is_none()));
     assert_eq!(
-        quota_reservation_gate("s1", Some(80), &active, &QuotaDemand::new(0)),
-        QuotaGate::Allowed
+        quota_reservation_gate("s1", Some(80), &active, &QuotaDemandFacts::new(0)),
+        QuotaGateOutcome::Allowed
     );
 }
 
 #[test]
 fn same_inputs_give_same_result() {
     let active = vec![reserved("s1", "a", 6)];
-    let demand = QuotaDemand::new(5);
+    let demand = QuotaDemandFacts::new(5);
     let first = quota_reservation_gate("s1", Some(20), &active, &demand);
     for _ in 0..3 {
         assert_eq!(

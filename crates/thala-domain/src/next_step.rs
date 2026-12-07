@@ -721,6 +721,49 @@ mod m4_d23_tests {
             .any(|(_, reason)| { reason == &BlockedReason::NoEligibleAgentModel }));
     }
 
+    /// 設計 §5.3 第 3 點：選模加入一次本次角色的 Q，與交易預留同一來源。
+    #[test]
+    fn m6_selection_applies_persona_quota_demand_like_the_reservation() {
+        let codex = model("codex", "codex-model");
+        let pi = model("pi", "api-model");
+        let run = |remaining: u8, reserved: u8| {
+            let mut facts = facts(
+                vec![codex.clone(), pi.clone()],
+                ApiFallback::AllowedAfterSubscriptions,
+                500,
+            );
+            facts.resources.subscriptions[0].weekly_remaining_pct = Some(remaining);
+            facts.resources.subscription_reservations = vec![SubscriptionReservationRecord {
+                subscription: "codex-sub".into(),
+                job: JobRef {
+                    job: JobId::from("reservation-0"),
+                    attempt: 1,
+                },
+                slot: true,
+                quota_pct: reserved,
+                reserved_seq: Seq(1),
+                released_seq: None,
+            }];
+            authorize_and_schedule(&facts, ProduceReason::Initial)
+                .scheduled
+                .iter()
+                .find_map(|item| match item {
+                    ScheduledProducer::ReadyJob(job) => {
+                        Some((job.agent_model.clone(), job.persona))
+                    }
+                    _ => None,
+                })
+        };
+        let (_, persona) = run(100, 0).expect("無預留時可排程");
+        let quota = crate::resource::default_reservation_quota_pct(persona);
+        // R - S - Q = 9 < 10：選模排除該訂閱（交易預留同樣拒絕）。
+        let (refused, _) = run(10 + 6 + quota - 1, 6).expect("改走 pi");
+        assert_eq!(refused, pi);
+        // R - S - Q = 10：恰好在下限，選模與交易預留都允許。
+        let (allowed, _) = run(10 + 6 + quota, 6).expect("仍選訂閱");
+        assert_eq!(allowed, codex);
+    }
+
     proptest! {
         #[test]
         fn f_pi6_fallback_trace_selected_matches_next_step_derivation(
@@ -2352,7 +2395,9 @@ fn selection_traces_for(
                 let decision = crate::resource::decide_availability_with_quota_gate(
                     subscription,
                     &facts.resources.subscription_reservations,
-                    &crate::resource::QuotaDemand::default(),
+                    &crate::resource::QuotaDemandFacts::new(
+                        crate::resource::default_reservation_quota_pct(stage_persona(facts, stage)),
+                    ),
                 )
                 .0;
                 let waiting = matches!(decision, AvailabilityDecision::WaitingOnly { .. });
@@ -5290,11 +5335,16 @@ pub(crate) fn apply_authorization(
                             candidates.push(model.clone());
                         }
                     }
-                    let mut context = crate::resource::fallback_trace(
+                    let mut context = crate::resource::fallback_trace_with_demand(
                         &[],
                         &facts.resources,
                         facts.authorization.api_fallback,
                         Units(0),
+                        &crate::resource::QuotaDemandFacts::new(
+                            crate::resource::default_reservation_quota_pct(
+                                stage_definition.persona,
+                            ),
+                        ),
                     );
                     context.candidates = candidates;
                     context.excluded = excluded;
@@ -5602,7 +5652,11 @@ pub(crate) fn schedule_resources(
                     availability = crate::resource::decide_availability_with_quota_gate(
                         subscription,
                         &facts.resources.subscription_reservations,
-                        &crate::resource::QuotaDemand::default(),
+                        &crate::resource::QuotaDemandFacts::new(
+                            crate::resource::default_reservation_quota_pct(stage_persona(
+                                facts, &stage,
+                            )),
+                        ),
                     )
                     .0;
                 } else {

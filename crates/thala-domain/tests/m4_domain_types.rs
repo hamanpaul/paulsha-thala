@@ -693,7 +693,7 @@ fn subscription_reservation_reports_slot_and_weekly_quota_limits() {
         subscription_reservation_ok("s1", &quota, &observed, 4, 3),
         Err(SubscriptionReservationError::QuotaRefused {
             subscription: "s1".into(),
-            refusal: thala_domain::resource::QuotaRefusal {
+            refusal: thala_domain::resource::QuotaRefusalReason {
                 kind: thala_domain::resource::QuotaRefusalKind::BelowReserveFloor,
                 remaining_pct: 15,
                 reserved_pct: 3,

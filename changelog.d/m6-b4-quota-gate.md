@@ -1,6 +1,7 @@
 - 新增共用週額度門檻 `quota_reservation_gate`（thala-domain）：預留後剩餘 = R - S - Q、預留後用量 = 100 - 預留後剩餘，允許條件為預留後剩餘 >= 10 且 G 未設定或預留後用量 < G；以寬整數計算、不用飽和減法，拒絕原因保留 R、S、Q、G 原始數值。週額度 unknown 時不做任何數值比較（含 G），維持可用並在 trace 標示 `quota_unknown` 與「本次未評估數值守門線」。
-- 選模（`fallback_trace_with_demand`，`fallback_trace` 為不帶需求的相容入口）與交易預留（`subscription_reservation_check`，write.rs 呼叫；`subscription_reservation_ok` 為相容入口）都呼叫它；S 依訂閱身分彙總、每個開放預留只計一次，可先投影釋放指定舊 JobRef。呼叫端本張一律傳 G 未設定。`FallbackTrace` 新增 `quota_gate_notes`（可缺）。
+- 選模（`fallback_trace_with_demand`，`fallback_trace` 為不帶需求的相容入口）與交易預留（`subscription_reservation_check`，write.rs 呼叫；`subscription_reservation_ok` 為相容入口）都呼叫它；S 依訂閱身分彙總、每個開放預留只計一次，可先投影釋放指定舊 JobRef。呼叫端本張一律傳 G 未設定。`next_step` 的主要選模（`decide_availability` 呼叫處）與其 trace 重建改走 `decide_availability_with_quota_gate`，使 `fallback_trace` 與推導保持一致（Q 為 0，角色預留 Q 仍由交易預留加入）。`FallbackTrace` 新增 `quota_gate_notes`（可缺）。
 - 既有測試期望變更：
   - `thala-domain/tests/m4_domain_types.rs` `subscription_reservation_reports_slot_and_weekly_quota_limits`：改前 `Err(QuotaReservedBelowThreshold { subscription })`；改後 `Err(QuotaRefused { subscription, refusal })`（refusal 帶 R=15、S=3、Q=3、預留後剩餘 9）。理由：拒絕原因須保留原始數值；是否拒絕的結果不變。
+  - `thala-domain/tests/m4_domain_types.rs` `fallback_trace_treats_missing_snapshots_as_available_and_waiting_as_a_stop` 末段（R=15、同訂閱開放預留 S=10、Q=0）：改前 `selected == Some(codex)` 且 `!entered_api`；改後 `selected == Some(pi)` 且 `entered_api`。理由：預留後剩餘 5% 低於 10%，交易預留會拒絕該訂閱，選模不應再選中它（本張修正的不一致）。
   - `thala-store/src/write.rs` `weekly_threshold_refusal_names_subscription_remaining_threshold_and_times`：只改錯誤值的建構（同上新變體），斷言不變。
   - 其餘測試檔因 `FallbackTrace` 新增欄位，僅在 struct 字面值補 `quota_gate_notes: Vec::new()`，斷言不變。

@@ -14,6 +14,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use thala_daemon::release::{DAEMON_PROTOCOL, MONITOR_WIRE};
+
 fn dockerfile_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../docker/Dockerfile")
@@ -116,8 +118,10 @@ fn verify_builtin_release_includes_isolation_probe() {
     fs::create_dir_all(&bin_dir).expect("create bin dir");
 
     let core_path = bin_dir.join("thala-core");
-    let fake_core = "#!/bin/sh\nif [ \"$1\" = --release-manifest ]; then printf '%s\\n' '{\"schema_version\":6,\"daemon_protocol\":1,\"monitor_wire\":2,\"envelope_format\":1,\"terminal_contract\":1,\"stage_contract\":1}'; exit 0; fi\nprintf '%s\\n' '{\"build_flavor\":\"release\",\"source_tree\":\"1234567890abcdef1234567890abcdef12345678\"}'\n";
-    fs::write(&core_path, fake_core).expect("write fake thala-core");
+    let fake_core = format!(
+        "#!/bin/sh\nif [ \"$1\" = --release-manifest ]; then printf '%s\\n' '{{\"schema_version\":6,\"daemon_protocol\":{DAEMON_PROTOCOL},\"monitor_wire\":{MONITOR_WIRE},\"envelope_format\":1,\"terminal_contract\":1,\"stage_contract\":1}}'; exit 0; fi\nprintf '%s\\n' '{{\"build_flavor\":\"release\",\"source_tree\":\"1234567890abcdef1234567890abcdef12345678\"}}'\n"
+    );
+    fs::write(&core_path, &fake_core).expect("write fake thala-core");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -170,9 +174,19 @@ fn verify_builtin_release_includes_isolation_probe() {
         generator.contains(&format!("SCHEMA_VERSION = {real_schema}\n")),
         "產生器的 SCHEMA_VERSION 要跟 thala_store::migrate::MIGRATIONS 同步"
     );
+    // 協定常數是 image 建置常數（M4 spec 4.6／9.2），腳本內的字面值要與 Rust 端同步。
+    // 把 MONITOR_WIRE 暫改成 4 時，此斷言會失敗。
+    assert!(
+        generator.contains(&format!("daemon_protocol={DAEMON_PROTOCOL}")),
+        "產生器的 daemon_protocol 要跟 thala_daemon::release::DAEMON_PROTOCOL（{DAEMON_PROTOCOL}）同步"
+    );
+    assert!(
+        generator.contains(&format!("monitor_wire={MONITOR_WIRE}")),
+        "產生器的 monitor_wire 要跟 thala_daemon::release::MONITOR_WIRE（{MONITOR_WIRE}）同步"
+    );
     // test-support 的 thala-core 自報 schema 含 fixture 7；內建 release 仍須是一般初始化的版本。
     let fake_test_support = format!(
-        "#!/bin/sh\nif [ \"$1\" = --release-manifest ]; then printf '%s\\n' '{{\"schema_version\":{},\"daemon_protocol\":1,\"monitor_wire\":2,\"envelope_format\":1,\"terminal_contract\":1,\"stage_contract\":1}}'; exit 0; fi\nprintf '%s\\n' '{{\"build_flavor\":\"test_support\",\"source_tree\":\"1234567890abcdef1234567890abcdef12345678\"}}'\n",
+        "#!/bin/sh\nif [ \"$1\" = --release-manifest ]; then printf '%s\\n' '{{\"schema_version\":{},\"daemon_protocol\":{DAEMON_PROTOCOL},\"monitor_wire\":{MONITOR_WIRE},\"envelope_format\":1,\"terminal_contract\":1,\"stage_contract\":1}}'; exit 0; fi\nprintf '%s\\n' '{{\"build_flavor\":\"test_support\",\"source_tree\":\"1234567890abcdef1234567890abcdef12345678\"}}'\n",
         real_schema + 1
     );
     let test_support_root = tempfile::tempdir().expect("create tempdir");

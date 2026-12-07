@@ -738,7 +738,7 @@ docker() {
                 root = Path(directory)
                 (root / 'bin').mkdir()
                 binary = root / 'bin/thala-core'
-                binary.write_text('#!/bin/sh\nif [ "$1" = --release-manifest ]; then printf \'%s\\n\' \'{"schema_version":6,"daemon_protocol":1,"monitor_wire":2,"envelope_format":1,"terminal_contract":1,"stage_contract":1}\'; exit 0; fi\nprintf \'%s\\n\' \'{\"build_flavor\":\"release\",\"source_tree\":\"' + revision + '\"}\'\n')
+                binary.write_text('#!/bin/sh\nif [ "$1" = --release-manifest ]; then printf \'%s\\n\' \'{"schema_version":6,"daemon_protocol":1,"monitor_wire":3,"envelope_format":1,"terminal_contract":1,"stage_contract":1}\'; exit 0; fi\nprintf \'%s\\n\' \'{\"build_flavor\":\"release\",\"source_tree\":\"' + revision + '\"}\'\n')
                 binary.chmod(0o555)
                 (root / 'harness-versions.json').write_text('{}')
                 with patch('sys.argv', ['generator', directory]):
@@ -915,7 +915,7 @@ docker() {
                 root = Path(directory)
                 (root / 'bin').mkdir()
                 binary = root / 'bin/thala-core'
-                binary.write_text('#!/bin/sh\nif [ "$1" = --release-manifest ]; then printf \'%s\\n\' \'{"schema_version":6,"daemon_protocol":1,"monitor_wire":2,"envelope_format":1,"terminal_contract":1,"stage_contract":1}\'; exit 0; fi\nprintf \'%s\\n\' \'{"build_flavor":"' + flavor + '","source_tree":"unknown"}\'\n')
+                binary.write_text('#!/bin/sh\nif [ "$1" = --release-manifest ]; then printf \'%s\\n\' \'{"schema_version":6,"daemon_protocol":1,"monitor_wire":3,"envelope_format":1,"terminal_contract":1,"stage_contract":1}\'; exit 0; fi\nprintf \'%s\\n\' \'{"build_flavor":"' + flavor + '","source_tree":"unknown"}\'\n')
                 binary.chmod(0o555)
                 (root / 'harness-versions.json').write_text('{}')
                 with patch('sys.argv', ['generator', directory]):
@@ -924,7 +924,7 @@ docker() {
                 self.assertEqual(manifest['binary_sha256'], hashlib.sha256(binary.read_bytes()).hexdigest())
                 self.assertIsNone(manifest['source_tree'])
                 self.assertEqual(manifest['daemon_protocol'], 1)
-                self.assertEqual(manifest['monitor_wire'], 2)
+                self.assertEqual(manifest['monitor_wire'], 3)
                 self.assertEqual(manifest['build_flavor'], flavor)
                 self.assertRegex((root / 'builtin-release/image-build-id').read_text(), r'^[0-9a-f]{64}\n$')
                 # Builtin contains metadata only; the product must use bin/thala-core.

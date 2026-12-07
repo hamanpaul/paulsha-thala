@@ -164,7 +164,7 @@ else:
 # of the CLI/monitor SUPPORTED_PROTOCOL (2). These are image build constants.
 manifest = dict(format_version=1, release=digest[:16], source_tree=source_tree,
                 binary_sha256=digest, schema_version=SCHEMA_VERSION, daemon_protocol=1,
-                monitor_wire=2, envelope_format=1, terminal_contract=1,
+                monitor_wire=3, envelope_format=1, terminal_contract=1,
                 stage_contract=1, build_flavor=info['build_flavor'])
 for key in ('daemon_protocol', 'monitor_wire', 'envelope_format', 'terminal_contract', 'stage_contract'):
     if key in released and released[key] != manifest[key]:

@@ -5290,6 +5290,7 @@ pub(crate) fn apply_authorization(
                         &facts.resources,
                         facts.authorization.api_fallback,
                         Units(0),
+                        &crate::resource::QuotaDemand::default(),
                     );
                     context.candidates = candidates;
                     context.excluded = excluded;

@@ -82,8 +82,11 @@ pub struct SubscriptionReservationRecord {
 pub enum SubscriptionReservationError {
     #[error("訂閱 {subscription} 的並行 slot 已滿（上限 {limit}）")]
     SlotsFull { subscription: String, limit: u32 },
-    #[error("訂閱 {subscription} 扣除預留後週額度低於 10%")]
-    QuotaReservedBelowThreshold { subscription: String },
+    #[error("訂閱 {subscription} 週額度預留被拒：{refusal}")]
+    QuotaRefused {
+        subscription: String,
+        refusal: QuotaRefusal,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +117,9 @@ pub struct FallbackTrace {
     /// M5 additive（§4.10）：tier 選模紀錄。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<crate::capability::TierSelectionTrace>,
+    /// 選模時週額度守門的說明：被預留門檻排除（含 R、S、Q、G 原始數值）或 quota_unknown。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_gate_notes: Vec<(AgentModel, String)>,
 }
 
 pub fn decide_availability(obs: &SubscriptionAvailability) -> AvailabilityDecision {
@@ -300,21 +306,141 @@ pub fn effective_weekly_remaining(
     })
 }
 
+/// 週額度剩餘的下限：預留後剩餘必須至少這麼多個百分點。
+pub const QUOTA_RESERVE_FLOOR_PCT: i64 = 10;
+
+/// 週額度 unknown 時寫進 trace 的標記（設計 §5.2）。
+pub const QUOTA_UNKNOWN_NOTE: &str = "quota_unknown：本次未評估數值守門線";
+
+/// 一次新預留的需求。`release` 為預覽重選時先投影釋放的舊 JobRef。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QuotaDemand<'a> {
+    pub quota_pct: u8,
+    pub max_used_pct: Option<u8>,
+    pub release: Option<&'a JobRef>,
+}
+
+impl<'a> QuotaDemand<'a> {
+    pub fn new(quota_pct: u8) -> Self {
+        Self {
+            quota_pct,
+            max_used_pct: None,
+            release: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaRefusalKind {
+    BelowReserveFloor,
+    GuardLineReached,
+}
+
+/// 拒絕原因：保留 R、S、Q、G 的原始數值，不經飽和運算。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaRefusal {
+    pub kind: QuotaRefusalKind,
+    pub remaining_pct: u8,
+    pub reserved_pct: u64,
+    pub quota_pct: u8,
+    pub max_used_pct: Option<u8>,
+    pub remaining_after_pct: i64,
+    pub used_after_pct: i64,
+}
+
+impl std::fmt::Display for QuotaRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self
+            .max_used_pct
+            .map_or_else(|| "未設定".to_owned(), |g| format!("{g}%"));
+        let why = match self.kind {
+            QuotaRefusalKind::BelowReserveFloor => "預留後剩餘低於 10%",
+            QuotaRefusalKind::GuardLineReached => "預留後用量達到守門線",
+        };
+        write!(
+            f,
+            "{why}（R={}%、S={}%、Q={}%、G={guard}；預留後剩餘 {}%、預留後用量 {}%）",
+            self.remaining_pct,
+            self.reserved_pct,
+            self.quota_pct,
+            self.remaining_after_pct,
+            self.used_after_pct
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuotaGate {
+    Allowed,
+    /// 週額度 unknown：不做任何需要 R 的數值比較（含 G），維持可用。
+    QuotaUnknown,
+    Refused(QuotaRefusal),
+}
+
+fn open_reservations<'a>(
+    subscription: &'a str,
+    active: &'a [SubscriptionReservationRecord],
+    release: Option<&'a JobRef>,
+) -> impl Iterator<Item = &'a SubscriptionReservationRecord> {
+    active.iter().filter(move |reservation| {
+        reservation.subscription == subscription
+            && reservation.released_seq.is_none()
+            && release != Some(&reservation.job)
+    })
+}
+
+/// 選模與交易預留共用的唯一週額度門檻（設計 §5.1～§5.3）。
+///
+/// 預留後剩餘 = R - S - Q；預留後用量 = 100 - 預留後剩餘。允許條件：預留後剩餘 >= 10，
+/// 且 G 未設定或預留後用量 < G。S 依訂閱身分彙總每個開放預留一次，不含本次 Q；
+/// `demand.release` 指定的舊 JobRef 先投影釋放。純函式，不讀時鐘、環境或全域狀態。
+pub fn quota_reservation_gate(
+    subscription: &str,
+    remaining_pct: Option<u8>,
+    active: &[SubscriptionReservationRecord],
+    demand: &QuotaDemand<'_>,
+) -> QuotaGate {
+    let Some(remaining) = remaining_pct else {
+        return QuotaGate::QuotaUnknown;
+    };
+    let reserved: u64 = open_reservations(subscription, active, demand.release)
+        .map(|reservation| u64::from(reservation.quota_pct))
+        .sum();
+    let remaining_after = i128::from(remaining) - i128::from(reserved) - i128::from(demand.quota_pct);
+    let used_after = 100 - remaining_after;
+    let kind = if remaining_after < i128::from(QUOTA_RESERVE_FLOOR_PCT) {
+        Some(QuotaRefusalKind::BelowReserveFloor)
+    } else if demand
+        .max_used_pct
+        .is_some_and(|guard| used_after >= i128::from(guard))
+    {
+        Some(QuotaRefusalKind::GuardLineReached)
+    } else {
+        None
+    };
+    match kind {
+        None => QuotaGate::Allowed,
+        Some(kind) => QuotaGate::Refused(QuotaRefusal {
+            kind,
+            remaining_pct: remaining,
+            reserved_pct: reserved,
+            quota_pct: demand.quota_pct,
+            max_used_pct: demand.max_used_pct,
+            remaining_after_pct: remaining_after as i64,
+            used_after_pct: used_after as i64,
+        }),
+    }
+}
+
 pub fn subscription_reservation_ok(
     subscription: &str,
     active: &[SubscriptionReservationRecord],
     observed: &SubscriptionAvailability,
     limit: u32,
-    quota_pct: u8,
+    demand: &QuotaDemand<'_>,
 ) -> Result<(), SubscriptionReservationError> {
-    let matching: Vec<_> = active
-        .iter()
-        .filter(|reservation| {
-            reservation.subscription == subscription && reservation.released_seq.is_none()
-        })
-        .collect();
-    let slots = matching
-        .iter()
+    let slots = open_reservations(subscription, active, demand.release)
         .filter(|reservation| reservation.slot)
         .count() as u32;
     if slots >= limit {
@@ -323,14 +449,13 @@ pub fn subscription_reservation_ok(
             limit,
         });
     }
-    if effective_weekly_remaining(observed, active)
-        .is_some_and(|remaining| remaining.saturating_sub(quota_pct) < 10)
-    {
-        return Err(SubscriptionReservationError::QuotaReservedBelowThreshold {
+    match quota_reservation_gate(subscription, observed.weekly_remaining_pct, active, demand) {
+        QuotaGate::Refused(refusal) => Err(SubscriptionReservationError::QuotaRefused {
             subscription: subscription.to_owned(),
-        });
+            refusal,
+        }),
+        QuotaGate::Allowed | QuotaGate::QuotaUnknown => Ok(()),
     }
-    Ok(())
 }
 
 pub fn fallback_trace(
@@ -338,6 +463,7 @@ pub fn fallback_trace(
     resources: &ResourceFacts,
     api_fallback: ApiFallback,
     estimate: Units,
+    demand: &QuotaDemand<'_>,
 ) -> FallbackTrace {
     let mut trace = FallbackTrace {
         candidates: order.to_vec(),
@@ -350,6 +476,7 @@ pub fn fallback_trace(
         api_estimate: Some(estimate),
         refusal: None,
         tier: None,
+        quota_gate_notes: Vec::new(),
     };
 
     for agent_model in order {
@@ -372,9 +499,29 @@ pub fn fallback_trace(
             .iter()
             .find(|subscription| &subscription.agent_model == agent_model)
         {
-            let decision = decide_availability(subscription);
+            let mut decision = decide_availability(subscription);
+            if decision == AvailabilityDecision::Available {
+                if let QuotaGate::Refused(refusal) = quota_reservation_gate(
+                    &subscription.subscription,
+                    subscription.weekly_remaining_pct,
+                    &resources.subscription_reservations,
+                    demand,
+                ) {
+                    trace
+                        .quota_gate_notes
+                        .push((agent_model.clone(), refusal.to_string()));
+                    decision = AvailabilityDecision::SkipToNext;
+                }
+            }
             match decision {
-                AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown => {
+                AvailabilityDecision::Available => {
+                    trace.selected = Some(agent_model.clone());
+                    return trace;
+                }
+                AvailabilityDecision::AvailableQuotaUnknown => {
+                    trace
+                        .quota_gate_notes
+                        .push((agent_model.clone(), QUOTA_UNKNOWN_NOTE.to_owned()));
                     trace.selected = Some(agent_model.clone());
                     return trace;
                 }

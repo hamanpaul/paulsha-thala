@@ -7,3 +7,5 @@
   - `thala-domain/tests/invalidation_matrix.rs` `s12_4_freshness_class_correctness_requires_recheck`：週額度輸入改前 12、改後 16（快照變數 `quota_12` 改名 `quota_16`），其餘斷言不變。理由：選模現在扣除 builder Q=5，12% 預留後剩 7% 低於 10%，該訂閱會被排除；16% 仍可用，保留「可用→不可用」的測試意圖。
   - 型別命名改為符合 naming lint 的後綴：`QuotaDemandFacts`、`QuotaRefusalReason`、`QuotaGateOutcome`；上列測試中出現的舊名同步更名，斷言不變。
   - 其餘測試檔因 `FallbackTrace` 新增欄位，僅在 struct 字面值補 `quota_gate_notes: Vec::new()`，斷言不變。
+
+- 既有測試 `f_pi6_fallback_trace_selected_matches_next_step_derivation` 改變：改前以 `fallback_trace`（Q=0）對照推導；改後以 `fallback_trace_with_demand` 帶入與推導相同 persona 的 Q。理由：推導依 persona 帶入 Q，Q=0 時在 R-S 落於 [10,10+Q) 會與推導分歧，造成間歇失敗。

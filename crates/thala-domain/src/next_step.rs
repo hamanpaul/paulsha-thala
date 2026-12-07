@@ -816,11 +816,32 @@ mod m4_d23_tests {
                 ScheduledProducer::ReadyJob(job) => Some(job.agent_model.clone()),
                 _ => None,
             });
-            let trace = fallback_trace(
+            // 推導依 stage persona 帶入 Q；以無預留且額度充足的基準排程取得同一 persona。
+            let mut baseline = facts.clone();
+            baseline.resources.subscription_reservations.clear();
+            if let Some(sub) = baseline.resources.subscriptions.first_mut() {
+                sub.weekly_remaining_pct = Some(100);
+                sub.five_hour_exhausted = false;
+                sub.rate_limited_retry_after_secs = None;
+                sub.credential_ok = true;
+                sub.cli_present = true;
+            }
+            let persona = authorize_and_schedule(&baseline, ProduceReason::Initial)
+                .scheduled
+                .iter()
+                .find_map(|item| match item {
+                    ScheduledProducer::ReadyJob(job) => Some(job.persona),
+                    _ => None,
+                })
+                .unwrap_or(Persona::Planner);
+            let trace = crate::resource::fallback_trace_with_demand(
                 &[codex, pi],
                 &facts.resources,
                 fallback,
                 Units(100),
+                &crate::resource::QuotaDemandFacts::new(
+                    crate::resource::default_reservation_quota_pct(persona),
+                ),
             );
             prop_assert_eq!(trace.selected.clone(), derived);
             if waiting && has_snapshot && credential_ok && cli_present {

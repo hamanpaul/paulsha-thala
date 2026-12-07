@@ -4102,7 +4102,7 @@ fn subscription_reservation_for_job(
         thala_domain::persona::Persona::Builder => 5,
         thala_domain::persona::Persona::Reviewer => 3,
     });
-    match thala_domain::resource::subscription_reservation_ok(
+    match thala_domain::resource::subscription_reservation_check(
         &subscription,
         &active,
         &observed,

@@ -2784,6 +2784,7 @@ mod wp3_drain_cli_entry_tests {
             api_estimate: Some(Units(1)),
             refusal: None,
             tier: None,
+            quota_gate_notes: Vec::new(),
         };
         let lines = super::status_budget_lines(None, Some(&trace));
         let text = lines.join("\n");
@@ -2835,6 +2836,7 @@ mod wp3_drain_cli_entry_tests {
             api_estimate: Some(Units(50)),
             refusal: None,
             tier: None,
+            quota_gate_notes: Vec::new(),
         };
         let text = super::status_budget_lines(Some(&cost), Some(&trace)).join("\n");
         assert!(
@@ -2889,6 +2891,7 @@ mod wp3_drain_cli_entry_tests {
                 )],
                 downgraded_from: None,
             }),
+            quota_gate_notes: Vec::new(),
         };
         let text = super::status_budget_lines(None, Some(&trace)).join("\n");
         assert!(
@@ -2913,6 +2916,7 @@ mod wp3_drain_cli_entry_tests {
             api_estimate: None,
             refusal: None,
             tier: None,
+            quota_gate_notes: Vec::new(),
         };
         let text = super::status_budget_lines(None, Some(&trace)).join("\n");
         assert!(!text.contains("tier 表"), "{text}");

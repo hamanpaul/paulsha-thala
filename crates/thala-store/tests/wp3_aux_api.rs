@@ -242,6 +242,7 @@ fn m4_wp3_cost_view_and_selection_trace_use_persisted_usage() {
         api_estimate: None,
         refusal: None,
         tier: None,
+        quota_gate_notes: Vec::new(),
     };
     record_job_selection_trace(&connection, &record.job.r#ref, &trace).unwrap();
     assert_eq!(

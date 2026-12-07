@@ -407,7 +407,8 @@ pub fn quota_reservation_gate(
     let reserved: u64 = open_reservations(subscription, active, demand.release)
         .map(|reservation| u64::from(reservation.quota_pct))
         .sum();
-    let remaining_after = i128::from(remaining) - i128::from(reserved) - i128::from(demand.quota_pct);
+    let remaining_after =
+        i128::from(remaining) - i128::from(reserved) - i128::from(demand.quota_pct);
     let used_after = 100 - remaining_after;
     let kind = if remaining_after < i128::from(QUOTA_RESERVE_FLOOR_PCT) {
         Some(QuotaRefusalKind::BelowReserveFloor)
@@ -433,7 +434,25 @@ pub fn quota_reservation_gate(
     }
 }
 
+/// 沿用舊簽章的入口：只帶 Q，G 未設定、不投影釋放。
 pub fn subscription_reservation_ok(
+    subscription: &str,
+    active: &[SubscriptionReservationRecord],
+    observed: &SubscriptionAvailability,
+    limit: u32,
+    quota_pct: u8,
+) -> Result<(), SubscriptionReservationError> {
+    subscription_reservation_check(
+        subscription,
+        active,
+        observed,
+        limit,
+        &QuotaDemand::new(quota_pct),
+    )
+}
+
+/// 交易預留的檢查：slot 上限之後呼叫共用的週額度門檻。
+pub fn subscription_reservation_check(
     subscription: &str,
     active: &[SubscriptionReservationRecord],
     observed: &SubscriptionAvailability,
@@ -458,7 +477,24 @@ pub fn subscription_reservation_ok(
     }
 }
 
+/// 沿用舊簽章的入口：不帶本次預留需求（Q=0、G 未設定），已開放預留仍會扣除。
 pub fn fallback_trace(
+    order: &[AgentModel],
+    resources: &ResourceFacts,
+    api_fallback: ApiFallback,
+    estimate: Units,
+) -> FallbackTrace {
+    fallback_trace_with_demand(
+        order,
+        resources,
+        api_fallback,
+        estimate,
+        &QuotaDemand::default(),
+    )
+}
+
+/// 選模：可用性之外，再以共用的週額度門檻排除「預留後會被交易預留拒絕」的訂閱。
+pub fn fallback_trace_with_demand(
     order: &[AgentModel],
     resources: &ResourceFacts,
     api_fallback: ApiFallback,

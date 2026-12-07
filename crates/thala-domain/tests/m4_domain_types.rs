@@ -691,8 +691,17 @@ fn subscription_reservation_reports_slot_and_weekly_quota_limits() {
     let quota = [reservation("s1", 3, false)];
     assert_eq!(
         subscription_reservation_ok("s1", &quota, &observed, 4, 3),
-        Err(SubscriptionReservationError::QuotaReservedBelowThreshold {
+        Err(SubscriptionReservationError::QuotaRefused {
             subscription: "s1".into(),
+            refusal: thala_domain::resource::QuotaRefusal {
+                kind: thala_domain::resource::QuotaRefusalKind::BelowReserveFloor,
+                remaining_pct: 15,
+                reserved_pct: 3,
+                quota_pct: 3,
+                max_used_pct: None,
+                remaining_after_pct: 9,
+                used_after_pct: 91,
+            },
         })
     );
 }

@@ -10940,7 +10940,6 @@ mod fallback {
             &facts.resources,
             authorization.api_fallback,
             api_dispatch_estimate(config, &ready.agent_model),
-            &thala_domain::resource::QuotaDemand::default(),
         )
     }
 

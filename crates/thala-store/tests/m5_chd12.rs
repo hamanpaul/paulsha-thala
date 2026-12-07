@@ -4642,6 +4642,10 @@ proptest::proptest! {\n\
         condition_changed_names,
         vec![
             (
+                "crates/thala-daemon/src/installer/rooted.rs",
+                "c9_adapter_refuses_in_directory_symlink_and_hardlink"
+            ),
+            (
                 "crates/thala-daemon/tests/capacity.rs",
                 "c6_eight_claims_parallel_tick_budget"
             ),

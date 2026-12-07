@@ -88,5 +88,8 @@ fn non_default_prefixes_move_every_derived_path() {
         assert!(entry.starts_with(&format!("{program}/")), "{entry}");
     }
     assert!(!path_env.contains("/opt/"));
-    assert!(!config.to_string().contains("/opt/"), "整份輸出殘留預設程式根目錄");
+    assert!(
+        !config.to_string().contains("/opt/"),
+        "整份輸出殘留預設程式根目錄"
+    );
 }

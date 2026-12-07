@@ -36,7 +36,7 @@ use crate::plan::{
     Plan, PlanValidation, Stage, StageInput, StageOutput,
 };
 use crate::ports::{GitHistoryPort, JudgmentPort, MergePreview};
-use crate::resource::{decide_availability, AvailabilityDecision};
+use crate::resource::AvailabilityDecision;
 use crate::ship_candidate::{
     resolution_within_hunks, ship_eligibility, MergeStrategy, ResolutionSurface, ShipBinding,
     ShipBlocker, ShipCandidate, ShipEligibility, TargetTip,
@@ -5715,7 +5715,7 @@ pub(crate) fn schedule_resources(
                         if matches!(&reason, ProduceReason::SemanticRepair { .. }) {
                             removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
                         } else if let Some(alternative) =
-                            next_available_model(facts, &agent_model, &stage_definition)
+                            next_available_model(facts, &agent_model, &stage_definition, persona)
                         {
                             if let Some(waiting) =
                                 resource_capacity_wait(facts, &alternative, &mut diagnostics)
@@ -7000,11 +7000,29 @@ fn m5_builder_currently_available(facts: &ClaimFacts, model: &AgentModel) -> boo
         .find(|subscription| &subscription.agent_model == model)
     {
         None => true,
-        Some(subscription) => matches!(
-            decide_availability(subscription),
-            AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
-        ),
+        Some(subscription) => {
+            subscription_gated_available(facts, subscription, crate::persona::Persona::Builder)
+        }
     }
+}
+
+/// 與 fallback／交易預留共用的可用性：含既有預留與該 persona 的預留比例 Q 之週額度門檻。
+fn subscription_gated_available(
+    facts: &ClaimFacts,
+    subscription: &crate::resource::SubscriptionAvailability,
+    persona: crate::persona::Persona,
+) -> bool {
+    matches!(
+        crate::resource::decide_availability_with_quota_gate(
+            subscription,
+            &facts.resources.subscription_reservations,
+            &crate::resource::QuotaDemandFacts::new(
+                facts.resources.reservation_quota_pct_for(persona),
+            ),
+        )
+        .0,
+        AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+    )
 }
 
 /// reviewer 可用性判定（builder headroom 檢查用）。
@@ -7030,10 +7048,9 @@ fn m5_reviewer_model_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
         .find(|subscription| &subscription.agent_model == model)
     {
         None => true,
-        Some(subscription) => matches!(
-            decide_availability(subscription),
-            AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
-        ),
+        Some(subscription) => {
+            subscription_gated_available(facts, subscription, crate::persona::Persona::Reviewer)
+        }
     }
 }
 
@@ -7103,6 +7120,97 @@ mod wp12_tier_trace_tests {
         .expect("enabled tier selection records a trace");
 
         assert_eq!(trace.downgraded_from, None);
+    }
+}
+
+#[cfg(test)]
+mod b4_fallback_quota_gate_tests {
+    use super::{
+        m5_builder_currently_available, next_available_model, subscription_gated_available,
+    };
+    use crate::authorization::AgentModel;
+    use crate::facts::ClaimFacts;
+    use crate::ids::{JobId, Seq, StageId};
+    use crate::job::JobRef;
+    use crate::persona::Persona;
+    use crate::plan::{Stage, StageInput, StageOutput};
+    use crate::resource::{SubscriptionAvailability, SubscriptionReservationRecord};
+    use std::collections::BTreeSet;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn model(name: &str) -> AgentModel {
+        AgentModel {
+            harness: "codex".into(),
+            model: name.into(),
+        }
+    }
+
+    fn sub(name: &str) -> SubscriptionAvailability {
+        SubscriptionAvailability {
+            subscription: "s1".into(),
+            agent_model: model(name),
+            weekly_remaining_pct: Some(20),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+            weekly_observed_unix: None,
+            five_hour_observed_unix: None,
+        }
+    }
+
+    /// R=20、S=6、builder Q=5 → 預留後剩餘 9 < 10：同訂閱的替代模型也不可被選。
+    #[test]
+    fn same_subscription_alternative_is_not_selected_when_reservation_would_be_refused() {
+        let encoded = serde_json::to_value(ClaimFactsBuilder::new("b4-alt-gate").build())
+            .expect("encode test facts");
+        let mut facts: ClaimFacts = serde_json::from_value(encoded).expect("decode test facts");
+        facts.authorization.allowed_agent_models = vec![model("m1"), model("m2")];
+        facts.resources.subscriptions = vec![sub("m1"), sub("m2")];
+        facts.resources.subscription_reservations = vec![SubscriptionReservationRecord {
+            subscription: "s1".into(),
+            job: JobRef {
+                job: JobId("other".into()),
+                attempt: 1,
+            },
+            slot: true,
+            quota_pct: 6,
+            reserved_seq: Seq(1),
+            released_seq: None,
+        }];
+        facts
+            .resources
+            .reservation_quota_pct
+            .insert(Persona::Builder, 5);
+        let stage = Stage {
+            id: StageId::from("build"),
+            persona: Persona::Builder,
+            inputs: vec![StageInput::Spec],
+            outputs: vec![StageOutput::Candidate],
+            required_skill_digests: BTreeSet::new(),
+            required_skill_names: BTreeSet::new(),
+        };
+
+        assert_eq!(
+            next_available_model(&facts, &model("m1"), &stage, Persona::Builder),
+            None
+        );
+        assert!(!subscription_gated_available(
+            &facts,
+            &facts.resources.subscriptions[1],
+            Persona::Builder
+        ));
+        assert!(!m5_builder_currently_available(&facts, &model("m2")));
+
+        facts.resources.subscription_reservations.clear();
+        assert_eq!(
+            next_available_model(&facts, &model("m1"), &stage, Persona::Builder),
+            Some(model("m2"))
+        );
     }
 }
 
@@ -8092,6 +8200,7 @@ fn next_available_model(
     facts: &ClaimFacts,
     unavailable: &AgentModel,
     stage: &Stage,
+    persona: crate::persona::Persona,
 ) -> Option<AgentModel> {
     facts
         .authorization
@@ -8114,11 +8223,7 @@ fn next_available_model(
                 .iter()
                 .find(|subscription| &subscription.agent_model == *model)
                 .is_some_and(|subscription| {
-                    matches!(
-                        decide_availability(subscription),
-                        AvailabilityDecision::Available
-                            | AvailabilityDecision::AvailableQuotaUnknown
-                    )
+                    subscription_gated_available(facts, subscription, persona)
                 })
         })
         .cloned()

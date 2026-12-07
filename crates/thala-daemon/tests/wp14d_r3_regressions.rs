@@ -323,6 +323,8 @@ mod installer {
 
     #[path = "../src/installer/fixture.rs"]
     mod fixture;
+    #[path = "../src/installer/rooted.rs"]
+    mod rooted;
     use fixture::*;
     #[path = "../src/installer/host.rs"]
     mod host;
@@ -413,7 +415,7 @@ mod installer {
         CLOCK.set(Duration::ZERO);
         let mut engine = Engine {
             state: state.clone(),
-            legacy_identity: fixture::rooted::Root::open(&legacy_root)
+            legacy_identity: rooted::Root::open(&legacy_root)
                 .unwrap()
                 .identity(&legacy_root)
                 .unwrap(),

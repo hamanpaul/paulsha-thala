@@ -45,8 +45,14 @@ pub struct RuntimePaths {
     pub release_probe_root: String,
     #[serde(default = "default_import_quarantine_root")]
     pub import_quarantine_root: String,
+    // A2：Thala 程式根目錄（daemon、probe、builtin release、vendor 的共同前綴）；缺欄即採容器預設值。
+    #[serde(default = "default_program_root")]
+    pub program_root: String,
 }
 
+fn default_program_root() -> String {
+    "/opt/thala".into()
+}
 fn default_release_root() -> String {
     "/releases".into()
 }
@@ -378,6 +384,7 @@ impl RuntimePaths {
             ("skill_cache_root", &self.skill_cache_root),
             ("credential_source_home", &self.credential_source_home),
             ("monitor_endpoint", &self.monitor_endpoint),
+            ("program_root", &self.program_root),
         ];
         for (name, value) in paths {
             if value.trim().is_empty() {
@@ -670,6 +677,7 @@ pub fn runtime_paths_from(home: &Path, data_root: &Path) -> RuntimePaths {
         attempt_objects_root: default_attempt_objects_root(),
         release_probe_root: default_release_probe_root(),
         import_quarantine_root: default_import_quarantine_root(),
+        program_root: default_program_root(),
     }
 }
 
@@ -799,6 +807,23 @@ mod tests {
         let config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
         assert_eq!(config.concurrency_limits, None);
         assert_eq!(config.repo_dir, "/repo/thala-test");
+    }
+
+    #[test]
+    fn program_root_missing_in_legacy_paths_gets_container_default() {
+        let mut raw = legacy_config_json();
+        raw["paths"].as_object_mut().unwrap().remove("program_root");
+        let config: DaemonConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(config.paths.program_root, "/opt/thala");
+        config.paths.validate().unwrap();
+    }
+
+    #[test]
+    fn program_root_empty_is_rejected_like_other_paths() {
+        let mut paths = runtime_paths_from(Path::new("/synthetic/h"), Path::new("/synthetic/d"));
+        paths.program_root = " ".into();
+        let error = paths.validate().unwrap_err();
+        assert!(error.to_string().contains("paths.program_root"));
     }
 
     #[test]

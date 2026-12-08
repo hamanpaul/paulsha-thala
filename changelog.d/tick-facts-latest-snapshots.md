@@ -1,0 +1,1 @@
+- fix(store): `load_claim_facts` 的 `load_latest_snapshots` 改為每個 kind 只讀取並解析最後會被採用的那一列（走 `snapshots_kind_seq` 索引），成本不再隨 snapshot 總數成長；選中的列仍經 `load_snapshot` 驗證 id 與 digest（#105）。

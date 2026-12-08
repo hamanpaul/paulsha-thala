@@ -474,7 +474,7 @@ fn run_tick_with_timing(
     // owner R62：candidate ref 到期回收是 Core 每個 tick 的獨立清理步驟，不屬 worktree 清理；
     // 它逐 ref 記錄錯誤、不回傳 Err，所以與下方 `cleanup::run` 互不阻擋。
     cleanup::recycle_expired_candidate_refs(connection, git, now);
-    cleanup::run(connection, config, runtime_instance_id, now)?;
+    cleanup::run(connection, config)?;
     for claim in &open_claims {
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
@@ -9441,19 +9441,15 @@ mod cleanup {
     pub fn run_for_test(
         connection: &Connection,
         config: &DaemonConfig,
-        runtime_instance_id: &str,
-        now_unix: u64,
+        _runtime_instance_id: &str,
+        _now_unix: u64,
     ) -> io::Result<()> {
-        run(connection, config, runtime_instance_id, now_unix)
+        // 保留舊簽章只為不動既有測試呼叫端；清理已不需要 runtime 資源。
+        run(connection, config)
     }
 
     /// Apply Core-owned Git operations after the daemon has durably retired and removed a worktree.
-    pub(super) fn run(
-        connection: &Connection,
-        config: &DaemonConfig,
-        runtime_instance_id: &str,
-        now_unix: u64,
-    ) -> io::Result<()> {
+    pub(super) fn run(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
         let claims = {
             let mut statement = connection
                 .prepare(
@@ -9471,12 +9467,7 @@ mod cleanup {
         reconcile_pending_candidate_refs(connection, &mut git)?;
         for claim in claims {
             let claim = thala_domain::ids::ClaimId::from(claim);
-            let facts = match thala_store::facts::load_claim_facts_with_runtime(
-                connection,
-                &claim,
-                runtime_instance_id,
-                now_unix,
-            ) {
+            let facts = match thala_store::facts::load_claim_facts(connection, &claim) {
                 Ok(facts) => facts,
                 Err(error) => {
                     eprintln!("Core could not load worktree cleanup facts for {claim}: {error}");

@@ -20,7 +20,11 @@ fn generate(extra: &[&str]) -> Value {
         .args(extra)
         .output()
         .unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap()
 }
 
@@ -34,19 +38,44 @@ fn table<'a>(config: &'a Value, name: &str) -> &'a Value {
 }
 
 fn strs(value: &Value) -> Vec<&str> {
-    value.as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect()
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect()
 }
 
 const CLAUDE_ARGV: &[&str] = &[
-    "-p", "--model", "{model}", "--output-format", "stream-json", "--verbose",
-    "--permission-mode", "acceptEdits", "--add-dir", "{skills}",
-    "--disallowedTools", "ScheduleWakeup,CronCreate,CronDelete,CronList,Monitor",
+    "-p",
+    "--model",
+    "{model}",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--permission-mode",
+    "acceptEdits",
+    "--add-dir",
+    "{skills}",
+    "--disallowedTools",
+    "ScheduleWakeup,CronCreate,CronDelete,CronList,Monitor",
 ];
 const COPILOT_ARGV: &[&str] = &[
-    "-p", "{prompt}", "--allow-all-tools", "--no-ask-user", "--no-auto-update",
-    "--output-format", "json", "--no-custom-instructions", "--disable-builtin-mcps",
-    "--secret-env-vars", "COPILOT_GITHUB_TOKEN", "--model", "{model}",
-    "--reasoning-effort", "max",
+    "-p",
+    "{prompt}",
+    "--allow-all-tools",
+    "--no-ask-user",
+    "--no-auto-update",
+    "--output-format",
+    "json",
+    "--no-custom-instructions",
+    "--disable-builtin-mcps",
+    "--secret-env-vars",
+    "COPILOT_GITHUB_TOKEN",
+    "--model",
+    "{model}",
+    "--reasoning-effort",
+    "max",
 ];
 
 #[test]
@@ -64,7 +93,10 @@ fn generated_tables_match_approved_models_and_argv() {
             ["gpt-6-luna", "gpt-6-astra", "gpt-6.1-terra", "gpt-6.1-sol"]
         );
         let copilot = table(&config, "copilot");
-        assert_eq!(strs(&copilot["models"]), ["mai-code-1.1-flash", "mai-code-2"]);
+        assert_eq!(
+            strs(&copilot["models"]),
+            ["mai-code-1.1-flash", "mai-code-2"]
+        );
         assert_eq!(strs(&copilot["launch_argv"]), COPILOT_ARGV);
         assert_eq!(copilot["dispatch_enabled"], enabled);
         if enabled {

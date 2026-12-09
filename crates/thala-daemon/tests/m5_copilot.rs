@@ -1275,7 +1275,10 @@ fn s11_12_sp3_spike_records_the_shipped_copilot_decisions() {
         table["credential_files"],
         serde_json::json!(["copilot/token"])
     );
-    assert_eq!(table["models"], serde_json::json!(["mai-code-1.1-flash", "mai-code-2"]));
+    assert_eq!(
+        table["models"],
+        serde_json::json!(["mai-code-1.1-flash", "mai-code-2"])
+    );
 
     for recorded in [
         "1.0.92",
@@ -1362,7 +1365,10 @@ fn s11_12_copilot_image_default_includes_disabled_shipped_table() {
         .find(|table| table["harness"] == "copilot")
         .expect("image default must include shipped Copilot table");
     assert_eq!(copilot["dispatch_enabled"], false);
-    assert_eq!(copilot["models"], json!(["mai-code-1.1-flash", "mai-code-2"]));
+    assert_eq!(
+        copilot["models"],
+        json!(["mai-code-1.1-flash", "mai-code-2"])
+    );
     assert_eq!(copilot["credential_files"], json!(["copilot/token"]));
 }
 

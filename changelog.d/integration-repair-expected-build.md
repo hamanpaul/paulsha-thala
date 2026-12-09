@@ -1,0 +1,1 @@
+- fix(domain): integration gate 失敗後的 IntegrationRepair builder，其 expected_build 改為 source candidate 的樹（僅 stage inputs 含 ShipCandidate 且無衝突時才用合併樹，與 worktree temp_ref 共用同一判斷），target 前進時修復成果不再被判成 history_only（#110）。

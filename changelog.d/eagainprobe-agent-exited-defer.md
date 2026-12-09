@@ -1,0 +1,1 @@
+- fix(daemon): 主機暫時無法建立行程或執行緒（EAGAIN）時，agent 結束時的 AgentExited 探針不再記成隔離事故；該租約本輪暫緩並留一筆 doctor，同一輪其他租約照常回收，下一個 tick 重跑探針（owner 2026-12-07 裁決 #96）。外洩、殘留、拒收與其他錯誤仍 fail-closed。`ProbeError::Spawn` 只代表建立行程／執行緒，`try_wait` 失敗改為 `ProbeError::Wait`；順帶修正 eagainlease 測試的 Windows 編譯錯誤。

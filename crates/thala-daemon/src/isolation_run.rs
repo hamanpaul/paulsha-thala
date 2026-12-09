@@ -77,8 +77,10 @@ impl ProbeSpec {
 /// 探針執行失敗的分類；`Rejected` 對應 doctor `ProbeResultRejected`，其餘為探針缺失（fail-closed）。
 #[derive(Debug)]
 pub(crate) enum ProbeError {
-    /// 無法啟動（binary 不存在、降權失敗等）。
+    /// 無法建立行程或執行緒（binary 不存在、降權失敗、EAGAIN 等）；只代表這兩個具名呼叫點。
     Spawn(std::io::Error),
+    /// 等待探針結束時 `try_wait` 失敗（不是建立行程／執行緒，仍 fail-closed 記事故）。
+    Wait(std::io::Error),
     /// 超過整體逾時；探針已被殺。
     Timeout,
     /// 輸出不合 schema：超過 64 KiB、非 JSON、多行、未知欄位、計數不一致等。
@@ -91,10 +93,30 @@ pub(crate) enum ProbeError {
     Store(thala_store::connection::StoreError),
 }
 
+impl ProbeError {
+    /// 探針的行程或執行緒建立因 EAGAIN 失敗（主機資源暫缺，決議 #96）；其餘一律不算。
+    pub(crate) fn is_resource_unavailable(&self) -> bool {
+        matches!(self, Self::Spawn(e) if crate::platform::unix::is_process_creation_unavailable(e))
+    }
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    // 以執行緒為界：同一測試行程內並行的其他測試不得吃掉注入。
+    static FAIL_NEXT_PROBE_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 測試注入：下一次探針的行程建立（spawn）回 EAGAIN（一次性）。
+#[cfg(feature = "test-support")]
+pub fn fail_next_probe_spawn_for_test() {
+    FAIL_NEXT_PROBE_SPAWN.with(|flag| flag.set(true));
+}
+
 impl fmt::Display for ProbeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Spawn(e) => write!(f, "探針無法啟動：{e}"),
+            Self::Wait(e) => write!(f, "等待探針結束失敗：{e}"),
             Self::Timeout => write!(f, "探針逾時（{}ms）", PROBE_TIMEOUT.as_millis()),
             Self::Rejected(detail) => write!(f, "探針輸出被拒收：{detail}"),
             Self::Exited(code) => write!(f, "探針非零結束：{code:?}"),
@@ -144,14 +166,23 @@ fn run_probe_batch(spec: &ProbeSpec, batch: &ProbeInput) -> Result<ProbeOutput, 
     if spec.drop_privileges {
         crate::platform::unix::apply_container_job_credentials(&mut command, spec.uid, spec.gid);
     }
+    #[cfg(feature = "test-support")]
+    if FAIL_NEXT_PROBE_SPAWN.with(|flag| flag.replace(false)) {
+        return Err(ProbeError::Spawn(io::Error::from_raw_os_error(
+            libc::EAGAIN,
+        )));
+    }
     let mut child = command.spawn().map_err(ProbeError::Spawn)?;
     let deadline = Instant::now() + spec.timeout;
 
     // 寫入在獨立執行緒進行：探針可能不讀 stdin 就結束；寫入失敗不影響判定（由輸出與退出碼決定）。
     if let Some(mut stdin) = child.stdin.take() {
-        thread::spawn(move || {
+        if let Err(e) = thread::Builder::new().spawn(move || {
             let _ = stdin.write_all(&input);
-        });
+        }) {
+            kill_probe(&mut child);
+            return Err(ProbeError::Spawn(e));
+        }
     }
     let Some(stdout) = child.stdout.take() else {
         kill_probe(&mut child);
@@ -159,14 +190,17 @@ fn run_probe_batch(spec: &ProbeSpec, batch: &ProbeInput) -> Result<ProbeOutput, 
     };
     // 讀取上限 64 KiB＋1：多讀一個位元組即可判定超長，不必等探針把輸出讀完。
     let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
+    if let Err(e) = thread::Builder::new().spawn(move || {
         let mut bytes = Vec::new();
         let read = stdout
             .take(MAX_WIRE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map(|_| bytes);
         let _ = sender.send(read);
-    });
+    }) {
+        kill_probe(&mut child);
+        return Err(ProbeError::Spawn(e));
+    }
     let bytes = match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(e)) => {
@@ -215,7 +249,7 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, ProbeE
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {}
-            Err(e) => return Err(ProbeError::Spawn(e)),
+            Err(e) => return Err(ProbeError::Wait(e)),
         }
         if Instant::now() >= deadline {
             return Err(ProbeError::Timeout);
@@ -3110,5 +3144,38 @@ echo "{\"attempts\":$n,\"denied\":$((peers - k)),\"leaked\":[$leaks],\"residue_f
         let output = run_probe(&spec).expect("合法輸入不得誤拒");
         assert_eq!(output.attempts, expected);
         assert_eq!(output.denied, expected - 1);
+    }
+
+    /// 決議 #96：只有 spawn／執行緒建立的 EAGAIN 判為資源暫缺；其他 errno、無 errno、其他分支都不算。
+    #[test]
+    fn probe_eagain_is_resource_unavailable_but_other_errors_are_not() {
+        let eagain = || io::Error::from_raw_os_error(libc::EAGAIN);
+        assert!(ProbeError::Spawn(eagain()).is_resource_unavailable());
+        for errno in [libc::ENOENT, libc::EPERM, libc::ENOMEM, libc::EACCES] {
+            assert!(
+                !ProbeError::Spawn(io::Error::from_raw_os_error(errno)).is_resource_unavailable()
+            );
+        }
+        assert!(
+            !ProbeError::Spawn(io::Error::other("Resource temporarily unavailable"))
+                .is_resource_unavailable()
+        );
+        assert!(!ProbeError::Wait(eagain()).is_resource_unavailable());
+        assert!(!ProbeError::Timeout.is_resource_unavailable());
+    }
+
+    #[test]
+    fn injected_spawn_eagain_is_reported_as_spawn_error_once() {
+        let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let binary = fake_probe(
+            root.path(),
+            r#"cat >/dev/null; echo '{"attempts":0,"denied":0,"leaked":[],"residue_found":0}'"#,
+        );
+        let spec = spec_with(binary, Duration::from_secs(5));
+        fail_next_probe_spawn_for_test();
+        let error = run_probe(&spec).unwrap_err();
+        assert!(error.is_resource_unavailable(), "{error}");
+        assert!(run_probe(&spec).is_ok(), "注入只生效一次");
     }
 }

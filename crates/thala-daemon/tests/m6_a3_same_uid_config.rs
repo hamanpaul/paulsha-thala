@@ -93,7 +93,11 @@ fn same_uid_config_has_every_section_3_4_field() {
 fn same_uid_config_loads_without_local_fallback_rewrite() {
     let (_t, output, config) = generate("/synthetic-s3/data", "/synthetic-r3/run");
     let loaded = thala_daemon::config::load_config(&output).expect("same-uid config loads");
-    for key in ["credential_source_dir", "credential_cache_dir", "job_tmp_root"] {
+    for key in [
+        "credential_source_dir",
+        "credential_cache_dir",
+        "job_tmp_root",
+    ] {
         let generated = config["paths"][key].as_str().unwrap();
         let actual = match key {
             "credential_source_dir" => &loaded.paths.credential_source_dir,
@@ -114,8 +118,18 @@ fn same_uid_flags_are_rejected_when_incomplete_relative_or_combined() {
     let cases: Vec<Vec<&str>> = vec![
         vec!["--same-uid-root", "/synthetic-s/d"],
         vec!["--same-uid-run", "/synthetic-r/d"],
-        vec!["--same-uid-root", "rel/d", "--same-uid-run", "/synthetic-r/d"],
-        vec!["--same-uid-root", "/synthetic-s/d", "--same-uid-run", "rel/d"],
+        vec![
+            "--same-uid-root",
+            "rel/d",
+            "--same-uid-run",
+            "/synthetic-r/d",
+        ],
+        vec![
+            "--same-uid-root",
+            "/synthetic-s/d",
+            "--same-uid-run",
+            "rel/d",
+        ],
         vec![
             "--same-uid-root",
             "/synthetic-s/d",

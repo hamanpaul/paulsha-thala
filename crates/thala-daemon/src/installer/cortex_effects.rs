@@ -423,6 +423,9 @@ fn scan_quota(root: &Path, pending: &mut Vec<PendingEffectRecord>) -> Result<(),
 fn registry_job_ids(root: &Path) -> Result<BTreeSet<String>, CortexScanError> {
     let jp = root.join("jobs.json");
     let v = read_json_object(&jp)?;
+    if v.get("schema_version").and_then(Value::as_u64) != Some(2) {
+        return err(&jp, "schema_version 必須是 2");
+    }
     let Some(jobs) = v.get("jobs").and_then(Value::as_array) else {
         return err(&jp, "缺少 list 欄位 jobs");
     };

@@ -266,7 +266,7 @@ fn job_spec_unmatched() {
     put(
         &r.coord,
         "jobs.json",
-        &json!({"jobs": [{"job_id": "j1"}]}).to_string(),
+        &json!({"schema_version": 2, "jobs": [{"job_id": "j1"}]}).to_string(),
     );
     put(&r.coord, "job-specs/p/a.json", &spec("j1"));
     put(&r.coord, "job-specs/p/b.json", &spec("j2"));
@@ -399,7 +399,11 @@ fn errors_job_spec() {
     let r = roots();
     put(&r.coord, "job-specs/p/a.json", &spec("j1"));
     assert_err(&r, "jobs.json");
-    put(&r.coord, "jobs.json", "{}");
+    put(&r.coord, "jobs.json", r#"{"jobs":[]}"#);
+    assert_err(&r, "schema_version");
+    put(&r.coord, "jobs.json", r#"{"schema_version":1,"jobs":[]}"#);
+    assert_err(&r, "schema_version");
+    put(&r.coord, "jobs.json", r#"{"schema_version":2}"#);
     assert_err(&r, "jobs");
     put(
         &r.coord,
@@ -416,7 +420,7 @@ fn errors_job_spec() {
 #[test]
 fn scan_is_read_only() {
     let r = roots();
-    put(&r.coord, "jobs.json", &json!({"jobs": []}).to_string());
+    put(&r.coord, "jobs.json", &json!({"schema_version": 2, "jobs": []}).to_string());
     put(
         &r.coord,
         "delivery-journal.json",

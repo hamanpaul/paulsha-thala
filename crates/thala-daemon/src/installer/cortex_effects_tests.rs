@@ -420,7 +420,11 @@ fn errors_job_spec() {
 #[test]
 fn scan_is_read_only() {
     let r = roots();
-    put(&r.coord, "jobs.json", &json!({"schema_version": 2, "jobs": []}).to_string());
+    put(
+        &r.coord,
+        "jobs.json",
+        &json!({"schema_version": 2, "jobs": []}).to_string(),
+    );
     put(
         &r.coord,
         "delivery-journal.json",

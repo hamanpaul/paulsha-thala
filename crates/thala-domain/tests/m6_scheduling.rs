@@ -87,10 +87,7 @@ fn invalid_inputs_are_rejected() {
         ),
         (
             "zero slots",
-            Box::new(|v| {
-                v["subscriptions"]["claude"]["concurrency_rules"][0]["slots"] =
-                    0.into()
-            }),
+            Box::new(|v| v["subscriptions"]["claude"]["concurrency_rules"][0]["slots"] = 0.into()),
         ),
         (
             "unknown profile",

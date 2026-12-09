@@ -1425,6 +1425,7 @@ pub(super) fn daemon_config(
             tools
         },
         deployment: thala_daemon::config::DeploymentKind::Local,
+        managed_release: false,
         repo_id: String::new(),
         discovery_interval_secs: 600,
         skill_scan_interval_secs: 60,

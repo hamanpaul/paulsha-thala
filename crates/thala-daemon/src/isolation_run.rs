@@ -100,14 +100,14 @@ impl ProbeError {
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     // 以執行緒為界：同一測試行程內並行的其他測試不得吃掉注入。
     static FAIL_NEXT_PROBE_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// 測試注入：下一次探針的行程建立（spawn）回 EAGAIN（一次性）。
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn fail_next_probe_spawn_for_test() {
     FAIL_NEXT_PROBE_SPAWN.with(|flag| flag.set(true));
 }
@@ -166,7 +166,7 @@ fn run_probe_batch(spec: &ProbeSpec, batch: &ProbeInput) -> Result<ProbeOutput, 
     if spec.drop_privileges {
         crate::platform::unix::apply_container_job_credentials(&mut command, spec.uid, spec.gid);
     }
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     if FAIL_NEXT_PROBE_SPAWN.with(|flag| flag.replace(false)) {
         return Err(ProbeError::Spawn(io::Error::from_raw_os_error(
             libc::EAGAIN,

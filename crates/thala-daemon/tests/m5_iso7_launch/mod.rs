@@ -1778,3 +1778,72 @@ fn m5_iso12_frozen_before_agent_retry_recovers_after_sampler() {
 fn m5_iso12_frozen_agent_exited_retry_recovers_after_sampler() {
     assert_frozen_sampler_incident_retry_recovers(true);
 }
+
+/// 決議 #96：lease_apply 的 fork 呼叫點遇 EAGAIN（主機暫時無法建立行程）→ 不記隔離事故、不全域停派、
+/// 本輪不再啟動新 job、留一筆含 job／attempt／EAGAIN／呼叫點的 doctor；租約保留，不消耗 attempt；下一輪不注入時
+/// 兩個 job 都正常 launch。
+#[test]
+fn m6_eagainlease_fork_eagain_holds_round_without_incident_then_relaunches() {
+    let fixture = Iso7::new(DeploymentKind::Container, &[CLAIM_A, CLAIM_B]);
+    let _guards = fixture.guards();
+    let a = fixture.job(CLAIM_A, 1).r#ref;
+    let b = fixture.job(CLAIM_B, 1).r#ref;
+
+    thala_daemon::uid_lease::fail_next_lease_fork_for_test();
+    let first = StopLineProcessTree::new();
+    let doctor = fixture.tick(&first).unwrap();
+
+    assert_eq!(first.spawn_count(), 0, "本輪不再啟動新 job：{doctor:?}");
+    assert!(fixture.incidents().is_empty(), "EAGAIN 不寫隔離事故");
+    assert!(fixture.unresolved().is_empty(), "沒有全域停派");
+    let entry = doctor
+        .iter()
+        .find(|entry| entry.job.as_ref() == Some(&a))
+        .unwrap_or_else(|| panic!("缺少 doctor：{doctor:?}"));
+    for needle in [
+        a.job.as_ref(),
+        "@1",
+        "EAGAIN",
+        "lease_apply",
+        "Resource temporarily unavailable",
+    ] {
+        assert!(entry.detail.contains(needle), "doctor 缺 {needle}：{}", entry.detail);
+    }
+    assert!(!fixture.pending(&a) && fixture.archived(&a));
+    assert!(fixture.lease(&a).is_some(), "租約保留到下次使用");
+    assert!(
+        doctor.iter().all(|entry| entry.job.as_ref() != Some(&b)),
+        "B 本輪不準備：{doctor:?}"
+    );
+    assert_eq!(fixture.job(CLAIM_A, 1).r#ref, a, "同一 attempt，不消耗 retry");
+
+    let lease_uid = fixture.lease(&a);
+    let second = StopLineProcessTree::new();
+    fixture.tick(&second).unwrap();
+    assert_eq!(second.spawn_count(), 2, "下一輪 A、B 都正常 launch");
+    assert!(fixture.incidents().is_empty());
+    assert_eq!(fixture.lease(&a), lease_uid, "重做沿用同一租約");
+    assert!(fixture.lease(&b).is_some());
+}
+
+/// 決議 #96：重做時 lease_apply 因非 EAGAIN 的原因失敗（UID 有存活程序）→ 照舊記 lease_unsafe 事故並停派。
+#[test]
+fn m6_eagainlease_redo_failure_for_other_reason_records_lease_unsafe() {
+    let fixture = Iso7::new(DeploymentKind::Container, &[CLAIM_A, CLAIM_B]);
+    let _guards = fixture.guards();
+    let a = fixture.job(CLAIM_A, 1).r#ref;
+
+    thala_daemon::uid_lease::fail_next_lease_fork_for_test();
+    let first = StopLineProcessTree::new();
+    fixture.tick(&first).unwrap();
+    assert!(fixture.incidents().is_empty());
+
+    thala_daemon::uid_lease::test_set_live_pids(Some(vec![4_242]));
+    let second = StopLineProcessTree::new();
+    let doctor = fixture.tick(&second).unwrap();
+    thala_daemon::uid_lease::test_set_live_pids(None);
+
+    assert_eq!(second.spawn_count(), 0, "{doctor:?}");
+    assert_refused_and_halted(&fixture, "redo", "launch_prepare", "lease_unsafe");
+    assert!(fixture.incidents().iter().all(|incident| incident.1 == a));
+}

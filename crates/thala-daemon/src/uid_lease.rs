@@ -44,6 +44,50 @@ const BUILD_CACHE_RECLAIM_DIR: &str = "build-cache-reclaim";
 static BUILD_CACHE_RECLAIM_SEQUENCE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// fork 這個具名呼叫點因 EAGAIN 失敗（主機暫時無法建立行程）。以型別保留原始 errno 錯誤，供 launch 區分
+/// 「fork 暫缺」與 lease_apply 其他子步驟碰巧回的 errno 11（後者仍照舊 fail-closed）。
+#[derive(Debug)]
+pub struct LeaseForkUnavailable(pub io::Error);
+
+impl std::fmt::Display for LeaseForkUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "setgid 目錄設定的 fork 失敗：{}", self.0)
+    }
+}
+
+impl std::error::Error for LeaseForkUnavailable {}
+
+/// `error` 是否為 [`LeaseForkUnavailable`]（lease_apply 的 fork 呼叫點 EAGAIN）。
+pub fn is_lease_fork_unavailable(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<LeaseForkUnavailable>())
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+thread_local! {
+    // 以執行緒為界：同一測試行程內並行的其他測試不得吃掉注入。
+    static FAIL_NEXT_LEASE_FORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 測試注入：下一次 lease_apply 的 fork 呼叫點回 EAGAIN（一次性）。
+#[cfg(all(unix, feature = "test-support"))]
+pub fn fail_next_lease_fork_for_test() {
+    FAIL_NEXT_LEASE_FORK.with(|flag| flag.set(true));
+}
+
+/// lease_apply 中唯一會建立行程的呼叫點（setgid 目錄權限經 `run_as_uid` fork）。
+fn set_attempt_group_mode(path: &Path) -> io::Result<()> {
+    #[cfg(all(unix, feature = "test-support"))]
+    if FAIL_NEXT_LEASE_FORK.with(|flag| flag.replace(false)) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            LeaseForkUnavailable(io::Error::from_raw_os_error(libc::EAGAIN)),
+        ));
+    }
+    set_mode(path, 0o2750)
+}
+
 /// In container mode, create the attempt directories for the durable launch transaction's lease.
 pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
     if config.deployment != DeploymentKind::Container {
@@ -86,7 +130,7 @@ pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     fs::create_dir_all(&attempt_objects)?;
     let core_gid = config.core_uid.map(|(_, gid)| gid).unwrap_or(gid);
     best_effort_owner(&attempt_objects, uid, core_gid)?;
-    set_mode(&attempt_objects, 0o2750)?;
+    set_attempt_group_mode(&attempt_objects)?;
     prepare_object_directories(&attempt_objects, uid, core_gid)?;
     set_worktree_identity(connection, config, job, uid, core_gid)?;
     let home = Path::new(&config.paths.job_home_root).join(&key);
@@ -1944,6 +1988,14 @@ fn set_group_directory_mode(path: &Path, mode: u32) -> io::Result<()> {
     // Parent credentials, running jobs, capabilities and the C6 path stay unchanged.
     crate::platform::unix::run_as_uid(0, gid, || {
         directory.set_permissions(fs::Permissions::from_mode(mode))
+    })
+    .map_err(|error| {
+        // run_as_uid 只有 fork 失敗會保留 errno；EAGAIN 在此標成 fork 暫缺，其他錯誤原樣回傳。
+        if crate::platform::unix::is_process_creation_unavailable(&error) {
+            io::Error::new(io::ErrorKind::WouldBlock, LeaseForkUnavailable(error))
+        } else {
+            error
+        }
     })?;
     if directory.metadata()?.mode() & 0o7777 != mode {
         return Err(io::Error::new(
@@ -4675,4 +4727,19 @@ mod tests {
             assert!(returned_failures(&entries).is_empty(), "{entries:?}");
         }
     }
+
+    /// 決議 #96：只有 fork 呼叫點的 EAGAIN 會帶型別標記；其他來源的 errno 11 不被豁免。
+    #[test]
+    fn lease_fork_marker_is_typed_and_not_derived_from_errno_or_message() {
+        let marked = io::Error::new(
+            io::ErrorKind::WouldBlock,
+            LeaseForkUnavailable(io::Error::from_raw_os_error(libc::EAGAIN)),
+        );
+        assert!(is_lease_fork_unavailable(&marked));
+        assert!(marked.to_string().contains("Resource temporarily unavailable"));
+        let plain = io::Error::from_raw_os_error(libc::EAGAIN);
+        assert!(!is_lease_fork_unavailable(&plain));
+        assert!(!is_lease_fork_unavailable(&io::Error::other(plain.to_string())));
+    }
+
 }

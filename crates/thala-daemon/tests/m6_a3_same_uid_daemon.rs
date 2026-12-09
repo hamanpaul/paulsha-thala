@@ -194,16 +194,41 @@ fn m6_a3_3_same_uid_generated_config_starts_non_root_daemon_without_credentials(
         "{disabled:?}"
     );
 
-    // 判斷服務沒有物化金鑰：任何位置都沒有 judgment 金鑰檔，也沒有代理程序監聽（provider 表為空）。
-    let state = Path::new(&config.paths.state_dir);
-    for root in [state, Path::new(&config.paths.credential_cache_dir)] {
-        for entry in walk(root) {
-            let name = entry.to_string_lossy().to_lowercase();
-            assert!(
-                !(name.contains("judgment") && name.contains("key")),
-                "判斷金鑰不應被物化：{entry:?}"
-            );
+    // 判斷服務沒有物化金鑰：來源放一把合成金鑰讓檢查有鑑別力，
+    // 但 provider 表為空，快取目錄不得出現 jev/key。
+    assert_eq!(
+        Path::new(&config.paths.credential_source_dir),
+        source.as_path()
+    );
+    let key_source = source.join("jev");
+    fs::create_dir_all(&key_source).unwrap();
+    fs::write(key_source.join("key"), "synthetic-key-0123456789abcdef\n").unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !Path::new(&config.paths.credential_cache_dir)
+            .join("jev/key")
+            .exists(),
+        "判斷金鑰不應被物化"
+    );
+    // 沒有 proxy：daemon 的子行程中沒有 thala-judgment-proxy。
+    let daemon_pid = daemon.0.child().id().to_string();
+    for entry in fs::read_dir("/proc").unwrap().flatten() {
+        let dir = entry.path();
+        let Ok(stat) = fs::read_to_string(dir.join("stat")) else {
+            continue;
+        };
+        let ppid = stat
+            .rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().nth(1));
+        if ppid != Some(daemon_pid.as_str()) {
+            continue;
         }
+        let cmdline = fs::read(dir.join("cmdline")).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&cmdline).contains("thala-judgment-proxy"),
+            "不應啟動判斷服務 proxy"
+        );
     }
 
     // 各 harness 不被判定為可派工：daemon 持久化的 discovery 中沒有「CLI 存在且已登入」者。
@@ -230,22 +255,4 @@ fn m6_a3_3_same_uid_generated_config_starts_non_root_daemon_without_credentials(
         .state;
     assert_eq!(*state_now, thala_domain::job::JobState::Ready);
     drop(daemon);
-}
-
-fn walk(root: &Path) -> Vec<std::path::PathBuf> {
-    let mut found = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(path) = pending.pop() {
-        let Ok(read) = fs::read_dir(&path) else {
-            continue;
-        };
-        for entry in read.flatten() {
-            let path = entry.path();
-            found.push(path.clone());
-            if path.is_dir() {
-                pending.push(path);
-            }
-        }
-    }
-    found
 }

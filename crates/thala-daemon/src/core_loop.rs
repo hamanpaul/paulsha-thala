@@ -1418,17 +1418,16 @@ fn derive_core_step_with_gate(
     let Derivation::Continue(step) = &initial else {
         return initial;
     };
-    // Exit evidence allows retries in the domain, but a planner's successful
-    // result may still be awaiting this tick's harvest and plan adoption. Keep
-    // only that stage waiting until collection; do not reorder the tick phases.
+    // Exit evidence allows retries in the domain, but a job's successful result
+    // may still be awaiting this tick's harvest (planner: plan adoption; builder
+    // or reviewer: candidate／evidence). For every persona keep only that stage
+    // waiting until collection (#111); do not reorder the tick phases.
     let mut actions = step.actions().to_vec();
     let mut awaiting_collection = false;
     for action in &mut actions {
         if let NextAction::ReadyJob(ready) = action {
             if let Some(job) = facts.jobs.iter().find(|job| {
                 job.current
-                    && (job.persona == thala_domain::persona::Persona::Planner
-                        || thala_domain::next_step::plan_review::plan_for_job(facts, job).is_some())
                     && job.stage == ready.stage
                     && matches!(
                         job.state,
@@ -11378,3 +11377,8 @@ mod m5_r102_f20_tests;
 #[cfg(test)]
 #[path = "../tests/m5_v8_merge_queue/core_loop_tests.rs"]
 mod m5_v8_merge_queue_tests;
+
+/// #111：任何 persona 的 stage 在 current job 結果尚未收集時都只等待，不建立新 attempt。
+#[cfg(test)]
+#[path = "../tests/m5_await_collect/core_loop_tests.rs"]
+mod m5_await_collect_tests;

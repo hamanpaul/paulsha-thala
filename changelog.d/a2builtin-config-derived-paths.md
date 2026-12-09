@@ -1,0 +1,1 @@
+- builtin release 的 releases 目錄、builtin-release 與 thala-core 來源改由設定推導（`paths.release_root`、`<program_root>/builtin-release`、`<program_root>/bin/thala-core`），三個使用處共用 `builtin_paths`；builtin manifest 讀不到、格式錯誤或與 Core 自報不符時拒絕，錯誤訊息含 manifest 路徑與原因。種入時機與條件不變，容器預設值不變。

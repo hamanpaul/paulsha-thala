@@ -466,6 +466,8 @@ def main() -> int:
         "credential_poll_secs": 30,
         "discovery_uid": uid_pairs["THALA_DISCOVERY_UID"][0],
         "forge_uid": uid_pairs["THALA_FORGE_UID"][0],
+        "judgment_uid": uid_pairs["THALA_JUDGMENT_UID"][0],
+        "judgment_proxy_uid": uid_pairs["THALA_JUDGMENT_PROXY_UID"][0],
         # pi API budget (T-23 unit: kilo_tokens), m4-wp14-vendor-rulings: the owner set
         # USD 200 per month. Converted at Haiku 5.5's highest per-token price (output above a
         # 100K prompt, USD 2.50 per million tokens) times the 1.1 inference_geo multiplier:

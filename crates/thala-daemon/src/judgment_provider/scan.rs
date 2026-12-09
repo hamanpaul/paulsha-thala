@@ -319,6 +319,7 @@ mod tests {
         serde_json::from_value(raw).expect("config")
     }
 
+    #[cfg(unix)]
     #[test]
     fn m6_a2_scan_prefixes_cover_configured_roots() {
         let keys = [

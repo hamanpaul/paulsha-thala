@@ -24,9 +24,6 @@ use super::worker::{spawn_shadow_worker, WorkerEnv};
 use super::{build_provider_table, SecretScanContext};
 use crate::config::DaemonConfig;
 
-/// 服務 UID（`docker/uids.env`；單元測試核對）。
-const JUDGMENT_UID: u32 = 23_013;
-const JUDGMENT_PROXY_UID: u32 = 23_014;
 /// 代理單一連線上限秒數：略大於 provider `timeout_ms` 上限（60 秒）。
 const PROXY_MAX_CONN_SECS: u64 = 70;
 /// 代理二進位檔名；daemon 以自身所在目錄解析（bin 負責讀 `current_exe`）。
@@ -167,6 +164,9 @@ fn start_proxy(
     shared: &Arc<Mutex<Shared>>,
     stop: &Arc<AtomicBool>,
 ) -> io::Result<ProxyHandle> {
+    let uids = config
+        .judgment_uids()
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let state_db = PathBuf::from(&config.paths.state_db);
     let factory = Arc::new(move || {
         thala_store::connection::open_checked(&state_db, &crate::cli::current_schema_range(), true)
@@ -183,8 +183,8 @@ fn start_proxy(
     spawn_proxy_supervisor(
         binary,
         config.judgment_proxy_port,
-        JUDGMENT_UID,
-        JUDGMENT_PROXY_UID,
+        uids.judgment.0,
+        uids.proxy.0,
         PROXY_MAX_CONN_SECS,
         factory,
         doctor,
@@ -360,17 +360,49 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    /// 產生器輸出的判斷服務 UID 必須等於 `docker/uids.env`，且容器預設值與之一致。
+    #[cfg(unix)]
     #[test]
     fn m5_wp14_service_uids_match_uids_env() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("daemon.json");
+        let result = std::process::Command::new("python3")
+            .arg(root.join("docker/generate-default-config.py"))
+            .arg(root.join("crates/thala-daemon/harness"))
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let generated: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
         let env = include_str!("../../../../docker/uids.env");
-        for (name, value) in [
-            ("THALA_JUDGMENT_UID", super::JUDGMENT_UID),
-            ("THALA_JUDGMENT_PROXY_UID", super::JUDGMENT_PROXY_UID),
-        ] {
-            assert!(
-                env.lines().any(|line| line == format!("{name}={value}")),
-                "{name}"
-            );
-        }
+        let from_env = |name: &str| -> u32 {
+            env.lines()
+                .find_map(|line| line.strip_prefix(&format!("{name}=")))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let judgment = from_env("THALA_JUDGMENT_UID");
+        let proxy = from_env("THALA_JUDGMENT_PROXY_UID");
+        assert_eq!(
+            generated["judgment_uid"],
+            serde_json::json!([judgment, judgment])
+        );
+        assert_eq!(
+            generated["judgment_proxy_uid"],
+            serde_json::json!([proxy, proxy])
+        );
+        let container = crate::config::resolve_judgment_uids(
+            crate::config::DeploymentKind::Container,
+            true,
+            None,
+            None,
+            (0, 0),
+        )
+        .unwrap();
+        assert_eq!(container.judgment, (judgment, judgment));
+        assert_eq!(container.proxy, (proxy, proxy));
     }
 }

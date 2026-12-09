@@ -597,6 +597,14 @@
     }
   ],
   "judgment_proxy_port": 39443,
+  "judgment_proxy_uid": [
+    23014,
+    23014
+  ],
+  "judgment_uid": [
+    23013,
+    23013
+  ],
   "kill_grace_secs": 10,
   "launch_quota_max_age_secs": 3600,
   "log_file_max_bytes": 52428800,

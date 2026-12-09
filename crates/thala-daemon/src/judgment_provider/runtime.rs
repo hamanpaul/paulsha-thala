@@ -64,8 +64,15 @@ impl JudgmentRuntimeReceipt {
         }
         let table = build_provider_table(&config);
         let registered = !table.ports.is_empty();
+        let mut startup = table.doctor_entries();
+        if !registered && startup.is_empty() {
+            // 沒有任何可用 provider：不啟動代理、不物化金鑰，並讓 doctor 說明判斷服務停用及原因。
+            startup.push(runtime_doctor(
+                "判斷服務停用：未設定任何 judgment provider，不啟動代理、不物化金鑰".to_owned(),
+            ));
+        }
         let shared = Arc::new(Mutex::new(Shared {
-            startup: table.doctor_entries(),
+            startup,
             ..Shared::default()
         }));
         drop(table);

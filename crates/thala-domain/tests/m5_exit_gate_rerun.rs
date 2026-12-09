@@ -16,12 +16,12 @@ use thala_domain::evidence::{
 };
 use thala_domain::facts::ClaimFacts;
 use thala_domain::ids::{
-    AcceptanceCriterionId, BudgetId, CandidateId, CommitId, DecisionId, EvidenceId, JobId,
-    NonEmptyString, ReservationId, Seq, ShipCandidateId, StageId,
+    AcceptanceCriterionId, BudgetId, BuildId, CandidateId, CommitId, DecisionId, EvidenceId, JobId,
+    NonEmptyString, ReservationId, Seq, ShipCandidateId, StageId, TreeId,
 };
 use thala_domain::job::{
-    FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
-    RuntimeEnvelope, Shell,
+    accept_job_result, FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult,
+    JobResultBinding, JobState, ResultAcceptance, RuntimeEnvelope, Shell,
 };
 use thala_domain::next_step::{
     derive_next_step, BlockedReason, CriterionVerdict, Derivation, GitOperationIntent, NextAction,
@@ -1543,5 +1543,157 @@ fn m5_exit_p11_both_ship_gates_fail_dispatch_one_builder_then_rerun_both() {
         ready,
         vec![StageId::from(HYGIENE_GATE), StageId::from(INTEGRATION_GATE)],
         "{rerun:#?}"
+    );
+}
+
+// #110：integration gate 在 ship candidate 上失敗、target 已前進（ship 樹 ≠ source candidate 樹）、
+// ship 無衝突時，Core 派出的 IntegrationRepair builder 的 worktree 起點是 source candidate 的樹，
+// expected_build 必須與它一致；integration gate stage 仍用合併後的樹。
+fn issue110_advanced_fixture(claim: &str) -> (ClaimFacts, SimGit, ShipCandidate, EvidenceId) {
+    let (mut facts, git, ship) = integration_fixture(claim);
+    let advanced = ShipCandidate::new(
+        ship.claim.clone(),
+        ship.source.clone(),
+        ship.expected_target.clone(),
+        MergeStrategy::MergeCommit,
+        TreeId::from("issue110-advanced-merged-tree"),
+        None,
+        ship.created_seq,
+    );
+    facts.ship_candidates.clear();
+    facts.ship_candidates.push(advanced.clone());
+    let failed = add_integration_evidence(
+        &mut facts,
+        &advanced,
+        "issue110-integration-fail",
+        1,
+        flaky_gate_failure(),
+    );
+    (facts, git, advanced, failed)
+}
+
+fn issue110_source_tree(facts: &ClaimFacts) -> TreeId {
+    match &facts.candidates[0].identity {
+        CandidateIdentity::Git { tree, .. } => tree.clone(),
+        CandidateIdentity::Blob { .. } => unreachable!("fixture candidate is git"),
+    }
+}
+
+#[test]
+fn issue110_repair_builder_expected_build_is_source_tree_and_binding_applies() {
+    let (facts, git, ship, failed) = issue110_advanced_fixture("claim-issue110-repair");
+    let source_tree = issue110_source_tree(&facts);
+    assert_ne!(source_tree, ship.result_tree, "target 已前進");
+
+    let step = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    assert!(step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        Producer::Stage {
+            stage,
+            input: StageInput::ShipCandidate,
+            reason: ProduceReason::IntegrationRepair { evidence },
+        } if stage == &StageId::from(BUILD) && evidence == &failed
+    )));
+    let ready = step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::ReadyJob(job) if job.stage == StageId::from(BUILD) => Some(job.clone()),
+            _ => None,
+        })
+        .expect("Core 派出 IntegrationRepair builder job");
+    assert_eq!(
+        ready.input.expected_build,
+        Some(BuildId::of_candidate(&facts.candidates[0].identity))
+    );
+
+    // 以 ReadyJob 組出已結束的 Job，wrapper 回報 launch tree＝source candidate 樹。
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: facts.current_runtime_instance_id.clone(),
+        pid: 1,
+        process_start_time: 1,
+        process_group_id: 1,
+        nonce: "issue110".into(),
+    };
+    let job_ref = JobRef {
+        job: JobId::from("job-issue110-repair"),
+        attempt: ready.attempt,
+    };
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: ready.stage.clone(),
+        persona: ready.persona,
+        agent_model: ready.agent_model.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: ready.stage_contract_digest,
+        input: ready.input.clone(),
+        reservation: ReservationId::from("issue110-reservation"),
+        generation: 1,
+        state: JobState::Terminal { collected: false },
+        last_runtime_envelope: Some(envelope.clone()),
+        current: true,
+    };
+    let result_with = |actual_build| JobResult {
+        binding: JobResultBinding {
+            job: job_ref.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id: envelope.runtime_instance_id.clone(),
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 1),
+        terminal_exit: Some(0),
+    };
+    assert_eq!(
+        accept_job_result(
+            &job,
+            &result_with(Some(BuildId::of_integration_tree(&source_tree)))
+        ),
+        ResultAcceptance::Applied
+    );
+    // 反向：以合併後的樹當 expected_build 時（修正前的行為）會是 HistoryOnly。
+    assert!(matches!(
+        accept_job_result(
+            &job,
+            &result_with(Some(BuildId::of_integration_tree(&ship.result_tree)))
+        ),
+        ResultAcceptance::HistoryOnly(_)
+    ));
+}
+
+#[test]
+fn issue110_integration_gate_stage_still_expects_merged_tree_after_failure() {
+    let (mut facts, git, ship, _failed) = issue110_advanced_fixture("claim-issue110-gate");
+    // builder 判斷不需修改後，Core 改派同一個 ship 的 integration gate。
+    let decision_seq = facts.observed_seq.0 + 1_000;
+    add_unchanged_builder_attempt(&mut facts, 2, None, Some(ship.id.clone()), decision_seq);
+    let step = continue_step(assert_both_paths_with_git(
+        &facts,
+        &git,
+        &DeterministicFallback,
+    ));
+    let gate = step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::ReadyJob(job) if job.stage == StageId::from(INTEGRATION_GATE) => {
+                Some(job.clone())
+            }
+            _ => None,
+        })
+        .expect("integration gate 重跑");
+    assert_eq!(
+        gate.input.expected_build,
+        Some(BuildId::of_integration_tree(&ship.result_tree))
     );
 }

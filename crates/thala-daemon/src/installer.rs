@@ -54,6 +54,11 @@ pub enum InstallerError {
     OutsideRoot,
 }
 
+/// cortex 未收斂外部效果只讀掃描（M6 D1-2）。
+pub mod cortex_effects;
+#[cfg(test)]
+#[path = "installer/cortex_effects_tests.rs"]
+mod cortex_effects_tests;
 /// cortex 固定盤點與清單契約（只含格式與驗證，無 I/O）。
 pub mod cortex_inventory;
 /// cortex 未決工作只讀掃描器（M6 D1-2）。

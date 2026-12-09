@@ -1502,6 +1502,25 @@ def not_counted_record():
                 claim=INJECT01, exit_gate={"fail": {"reasons": ["precondition 未滿足"]}})
 
 
+class AlignCapabilityTiersTests(unittest.TestCase):
+    """b0tier：預設 tier 表改由 scheduling.json 推導後，align 仍須得到 fixture 凍結的 tier_set。"""
+
+    def test_default_generator_output_aligns_to_frozen_tier_set(self):
+        spec = importlib.util.spec_from_file_location("m5_fault_gate_align", FAULT_GATE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        generator = FAULT_GATE.parents[1] / "generate-default-config.py"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = subprocess.run([sys.executable, "-I", str(generator), str(FAULT_GATE.parents[2] / "crates" / "thala-daemon" / "harness"), str(output)],
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+        module.align_capability_tiers(config)
+        frozen = module._fixture("freeze-template.json")["measurement_input"]["tier_set"]
+        self.assertEqual(config["capability_tiers"], frozen)
+
+
 class FaultGateInj12HostTests(unittest.TestCase):
     """F-INJ-12 host side: PASS only after INJ-02 queued and INJ-01 stayed NOT_COUNTED."""
 

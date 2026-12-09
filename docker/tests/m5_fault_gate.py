@@ -1083,19 +1083,13 @@ def _fixture(name: str):
 def align_capability_tiers(config: dict) -> None:
     """R105-F10：J14 要求 daemon 的 capability_tiers 等於凍結名單的 tier 表（與正式 regen 同源）。
 
-    image 預設設定的 tier 表涵蓋一般派工的所有模型；測試容器只保留 fixture 量測名單內的列，
-    revision 與 tier 值沿用 image 預設，不另造資料。"""
-    roles = _fixture("freeze-template.json")["measurement_input"]
-    union = {(m["harness"], m["model"]) for key in ("planners", "builders", "reviewers")
-             for m in roles[key]}
+    直接採用 fixture 凍結的 tier_set（與產生器 --measurement-input 覆寫路徑同源），
+    不依賴 image 預設 tier 表；預設表改由 scheduling.json 推導後，不再含 M5 凍結名單的模型與 revision。"""
     tiers = config.get("capability_tiers")
     if not isinstance(tiers, dict) or "entries" not in tiers:
         return  # 單元測試的替身設定沒有 tier 表；真實 image 預設設定一律帶完整 tier 表。
-    entries = [e for e in tiers["entries"]
-               if (e["agent_model"]["harness"], e["agent_model"]["model"]) in union]
-    if {(e["agent_model"]["harness"], e["agent_model"]["model"]) for e in entries} != union:
-        raise _Failure("image 預設 tier 表缺少 fixture 量測名單的模型")
-    config["capability_tiers"] = {"revision": tiers["revision"], "entries": entries}
+    frozen = _fixture("freeze-template.json")["measurement_input"]["tier_set"]
+    config["capability_tiers"] = json.loads(json.dumps(frozen))
 
 
 def _json_body(body: str):

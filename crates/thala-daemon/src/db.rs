@@ -1266,4 +1266,74 @@ mod tests {
             ));
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn builtin_owner_covers_container_isolated_missing_fields_and_non_root() {
+        use crate::config::DeploymentKind::{Container, Local};
+        use crate::release_seed::builtin_owner_for;
+        let current = (24100, 24100);
+        let config = |deployment, core: bool, personas: bool| {
+            let mut config = managed_fixture(Some(true), b"synthetic core binary").config;
+            config.deployment = deployment;
+            config.core_uid = core.then_some((23004, 23004));
+            config.persona_uids = if personas {
+                [(thala_domain::persona::Persona::Builder, (23001, 23001))].into()
+            } else {
+                Default::default()
+            };
+            config
+        };
+        assert_eq!(
+            builtin_owner_for(&config(Container, false, false), false, current),
+            (0, 0)
+        );
+        assert_eq!(
+            builtin_owner_for(&config(Local, true, true), true, current),
+            (0, 0)
+        );
+        for (core, personas, root) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert_eq!(
+                builtin_owner_for(&config(Local, core, personas), root, current),
+                current
+            );
+        }
+    }
+
+    /// 需要 root：只在主機第 14 步與 CI 執行；非 root 時明確跳過。
+    #[cfg(unix)]
+    #[test]
+    fn managed_release_uid_isolated_local_seeds_root_owned_with_state_marker() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if !crate::platform::unix::is_root() {
+            eprintln!("skip: requires root (UID isolation owner (0, 0))");
+            return;
+        }
+        let mut fixture = managed_fixture(Some(true), b"synthetic core binary");
+        fixture.config.core_uid = Some((0, 0));
+        fixture.config.persona_uids =
+            [(thala_domain::persona::Persona::Builder, (23001, 23001))].into();
+        std::fs::set_permissions(
+            &fixture.config.paths.state_dir,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        run_open_or_init(&fixture).unwrap();
+
+        let releases = Path::new(&fixture.config.paths.release_root);
+        let build = releases.join(std::fs::read_link(releases.join("current")).unwrap());
+        for name in ["", "thala-core", "manifest.json"] {
+            let metadata = std::fs::metadata(build.join(name)).unwrap();
+            assert_eq!((metadata.uid(), metadata.gid()), (0, 0), "{name}");
+        }
+        assert_eq!(adoption_count(&fixture.config), 1);
+        assert!(Path::new(&fixture.config.paths.state_dir)
+            .join("volume-set.json")
+            .is_file());
+        std::fs::set_permissions(&build, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }

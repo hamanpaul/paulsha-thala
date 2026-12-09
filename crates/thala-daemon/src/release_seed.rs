@@ -46,21 +46,33 @@ pub fn seed_builtin(config: &DaemonConfig) -> io::Result<(ReleaseManifestRecord,
 fn builtin_owner(config: &DaemonConfig) -> io::Result<Option<(u32, u32)>> {
     #[cfg(unix)]
     {
-        use crate::config::DeploymentKind;
-        let isolated = config.deployment == DeploymentKind::Container
-            || (crate::platform::unix::is_root()
-                && config.core_uid.is_some()
-                && !config.persona_uids.is_empty());
-        Ok(Some(if isolated {
-            (0, 0)
-        } else {
-            crate::platform::unix::current_uid_gid()
-        }))
+        Ok(Some(builtin_owner_for(
+            config,
+            crate::platform::unix::is_root(),
+            crate::platform::unix::current_uid_gid(),
+        )))
     }
     #[cfg(not(unix))]
     {
         let _ = config;
         Ok(None)
+    }
+}
+
+/// 擁有者判定的純函式：`root` 與 `current` 由呼叫端傳入以便測試。
+#[cfg(unix)]
+pub(crate) fn builtin_owner_for(
+    config: &DaemonConfig,
+    root: bool,
+    current: (u32, u32),
+) -> (u32, u32) {
+    use crate::config::DeploymentKind;
+    let isolated = config.deployment == DeploymentKind::Container
+        || (root && config.core_uid.is_some() && !config.persona_uids.is_empty());
+    if isolated {
+        (0, 0)
+    } else {
+        current
     }
 }
 

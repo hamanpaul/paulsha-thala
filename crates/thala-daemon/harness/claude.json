@@ -20,9 +20,9 @@
     ["output unparseable", "output_unparseable"],
     ["capacity unavailable", "capacity_unavailable"]
   ],
-  "models": ["claude-haiku-5-5", "claude-sonnet-5-5"],
+  "models": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
   "model_aliases": [],
-  "launch_argv": ["-p", "--model", "{model}", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits", "--add-dir", "{skills}"],
+  "launch_argv": ["-p", "--model", "{model}", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits", "--add-dir", "{skills}", "--disallowedTools", "ScheduleWakeup,CronCreate,CronDelete,CronList,Monitor"],
   "identity_pointer": "assistant:/message/model",
   "skill_support": "materialized_directory",
   "skill_usage_reporting": true,

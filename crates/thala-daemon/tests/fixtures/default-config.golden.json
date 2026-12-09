@@ -209,7 +209,9 @@
       "model_aliases": [],
       "models": [
         "gpt-6-luna",
-        "gpt-6-astra"
+        "gpt-6-astra",
+        "gpt-6.1-terra",
+        "gpt-6.1-sol"
       ],
       "skill_support": "materialized_directory",
       "skill_usage_reporting": true,
@@ -246,7 +248,9 @@
         "--permission-mode",
         "acceptEdits",
         "--add-dir",
-        "{skills}"
+        "{skills}",
+        "--disallowedTools",
+        "ScheduleWakeup,CronCreate,CronDelete,CronList,Monitor"
       ],
       "markers": [
         [
@@ -301,7 +305,8 @@
       "model_aliases": [],
       "models": [
         "claude-haiku-5-5",
-        "claude-sonnet-5-5"
+        "claude-sonnet-5-5",
+        "claude-opus-5-5"
       ],
       "skill_support": "materialized_directory",
       "skill_usage_reporting": true,
@@ -522,7 +527,9 @@
         "--secret-env-vars",
         "COPILOT_GITHUB_TOKEN",
         "--model",
-        "{model}"
+        "{model}",
+        "--reasoning-effort",
+        "max"
       ],
       "markers": [
         [
@@ -548,7 +555,8 @@
       ],
       "model_aliases": [],
       "models": [
-        "mai-code-1.1-flash"
+        "mai-code-1.1-flash",
+        "mai-code-2"
       ],
       "skill_support": "unknown",
       "skill_usage_reporting": false,

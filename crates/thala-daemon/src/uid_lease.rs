@@ -47,21 +47,21 @@ static BUILD_CACHE_RECLAIM_SEQUENCE: std::sync::atomic::AtomicU64 =
 /// fork 這個具名呼叫點因 EAGAIN 失敗（主機暫時無法建立行程）。以型別保留原始 errno 錯誤，供 launch 區分
 /// 「fork 暫缺」與 lease_apply 其他子步驟碰巧回的 errno 11（後者仍照舊 fail-closed）。
 #[derive(Debug)]
-pub struct LeaseForkUnavailable(pub io::Error);
+pub struct LeaseForkUnavailableError(pub io::Error);
 
-impl std::fmt::Display for LeaseForkUnavailable {
+impl std::fmt::Display for LeaseForkUnavailableError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "setgid 目錄設定的 fork 失敗：{}", self.0)
     }
 }
 
-impl std::error::Error for LeaseForkUnavailable {}
+impl std::error::Error for LeaseForkUnavailableError {}
 
-/// `error` 是否為 [`LeaseForkUnavailable`]（lease_apply 的 fork 呼叫點 EAGAIN）。
+/// `error` 是否為 [`LeaseForkUnavailableError`]（lease_apply 的 fork 呼叫點 EAGAIN）。
 pub fn is_lease_fork_unavailable(error: &io::Error) -> bool {
     error
         .get_ref()
-        .is_some_and(|inner| inner.is::<LeaseForkUnavailable>())
+        .is_some_and(|inner| inner.is::<LeaseForkUnavailableError>())
 }
 
 #[cfg(all(unix, feature = "test-support"))]
@@ -82,7 +82,7 @@ fn set_attempt_group_mode(path: &Path) -> io::Result<()> {
     if FAIL_NEXT_LEASE_FORK.with(|flag| flag.replace(false)) {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            LeaseForkUnavailable(io::Error::from_raw_os_error(libc::EAGAIN)),
+            LeaseForkUnavailableError(io::Error::from_raw_os_error(libc::EAGAIN)),
         ));
     }
     set_mode(path, 0o2750)
@@ -1992,7 +1992,7 @@ fn set_group_directory_mode(path: &Path, mode: u32) -> io::Result<()> {
     .map_err(|error| {
         // run_as_uid 只有 fork 失敗會保留 errno；EAGAIN 在此標成 fork 暫缺，其他錯誤原樣回傳。
         if crate::platform::unix::is_process_creation_unavailable(&error) {
-            io::Error::new(io::ErrorKind::WouldBlock, LeaseForkUnavailable(error))
+            io::Error::new(io::ErrorKind::WouldBlock, LeaseForkUnavailableError(error))
         } else {
             error
         }
@@ -4733,13 +4733,16 @@ mod tests {
     fn lease_fork_marker_is_typed_and_not_derived_from_errno_or_message() {
         let marked = io::Error::new(
             io::ErrorKind::WouldBlock,
-            LeaseForkUnavailable(io::Error::from_raw_os_error(libc::EAGAIN)),
+            LeaseForkUnavailableError(io::Error::from_raw_os_error(libc::EAGAIN)),
         );
         assert!(is_lease_fork_unavailable(&marked));
-        assert!(marked.to_string().contains("Resource temporarily unavailable"));
+        assert!(marked
+            .to_string()
+            .contains("Resource temporarily unavailable"));
         let plain = io::Error::from_raw_os_error(libc::EAGAIN);
         assert!(!is_lease_fork_unavailable(&plain));
-        assert!(!is_lease_fork_unavailable(&io::Error::other(plain.to_string())));
+        assert!(!is_lease_fork_unavailable(&io::Error::other(
+            plain.to_string()
+        )));
     }
-
 }

@@ -1807,7 +1807,11 @@ fn m6_eagainlease_fork_eagain_holds_round_without_incident_then_relaunches() {
         "lease_apply",
         "Resource temporarily unavailable",
     ] {
-        assert!(entry.detail.contains(needle), "doctor 缺 {needle}：{}", entry.detail);
+        assert!(
+            entry.detail.contains(needle),
+            "doctor 缺 {needle}：{}",
+            entry.detail
+        );
     }
     assert!(!fixture.pending(&a) && fixture.archived(&a));
     assert!(fixture.lease(&a).is_some(), "租約保留到下次使用");
@@ -1815,7 +1819,11 @@ fn m6_eagainlease_fork_eagain_holds_round_without_incident_then_relaunches() {
         doctor.iter().all(|entry| entry.job.as_ref() != Some(&b)),
         "B 本輪不準備：{doctor:?}"
     );
-    assert_eq!(fixture.job(CLAIM_A, 1).r#ref, a, "同一 attempt，不消耗 retry");
+    assert_eq!(
+        fixture.job(CLAIM_A, 1).r#ref,
+        a,
+        "同一 attempt，不消耗 retry"
+    );
 
     let lease_uid = fixture.lease(&a);
     let second = StopLineProcessTree::new();

@@ -236,6 +236,9 @@ def main() -> int:
     # m6 A2-1：路徑一律由這兩個前綴推導；預設值即容器布局（輸出與引入前逐欄相同）。
     parser.add_argument("--root-prefix", default="", metavar="DIR", help="prefix for state/claim/run/release/repo paths")
     parser.add_argument("--program-prefix", default="/opt", metavar="DIR", help="prefix for harness, node, rust and thala program trees")
+    # m6 A3-3（設計 §3.4）：同 UID 模式，資料根目錄 S 與暫存根目錄 R 須同時明列。
+    parser.add_argument("--same-uid-root", metavar="S", help="同 UID 模式的資料根目錄（絕對路徑，須與 --same-uid-run 併用）")
+    parser.add_argument("--same-uid-run", metavar="R", help="同 UID 模式的暫存根目錄（絕對路徑，須與 --same-uid-root 併用）")
     parser.add_argument("--forge-repo", action="append", default=[], metavar="OWNER/REPO")
     parser.add_argument("--forge-hourly-limit", type=int, default=20)
     parser.add_argument("--forge-periodic-secs", type=int, default=3600)
@@ -247,6 +250,15 @@ def main() -> int:
     args = parser.parse_args()
     harness_dir = args.harness_dir
     output = args.output
+    same_uid = args.same_uid_root is not None or args.same_uid_run is not None
+    if same_uid:
+        if args.same_uid_root is None or args.same_uid_run is None:
+            parser.error("--same-uid-root and --same-uid-run must be given together")
+        for label, value in (("--same-uid-root", args.same_uid_root), ("--same-uid-run", args.same_uid_run)):
+            if not value.startswith("/"):
+                parser.error(f"{label} must be an absolute path")
+        if args.codex_acceptance is not None:
+            parser.error("--same-uid-root cannot be combined with --codex-acceptance")
     codex_accepted = codex_acceptance_valid(args.codex_acceptance)
     egress_allowlist = None
     if args.egress_allowlist is not None:
@@ -323,16 +335,19 @@ def main() -> int:
         }
     # The container launch path leases from uid_pools; persona_uids alone is Local-only.
     # Use the same image-owned assignments that create-accounts.py consumes.
+    # 同 UID 模式不讀 UID 配置檔：UID 欄位一律為 None／空表。
     uid_pairs = {}
-    for raw_line in pathlib.Path(__file__).with_name("uids.env").read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if line and not line.startswith("#"):
-            key, value = line.split("=", 1)
-            uid_pairs[key] = [[int(uid), int(uid)] for uid in value.split()]
-    uid_pools = {
-        name: uid_pairs[f"THALA_{name.upper()}_UIDS"]
-        for name in ("planner", "builder", "reviewer", "candidate_test")
-    }
+    uid_pools = {}
+    if not same_uid:
+        for raw_line in pathlib.Path(__file__).with_name("uids.env").read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if line and not line.startswith("#"):
+                key, value = line.split("=", 1)
+                uid_pairs[key] = [[int(uid), int(uid)] for uid in value.split()]
+        uid_pools = {
+            name: uid_pairs[f"THALA_{name.upper()}_UIDS"]
+            for name in ("planner", "builder", "reviewer", "candidate_test")
+        }
     harness_tables = []
     for name in ("codex", "claude", "agy", "pi", "copilot"):
         table_path = harness_dir / f"{name}.json"
@@ -350,7 +365,7 @@ def main() -> int:
                 pi_enabled=args.pi_enable,
             )
         )
-    root = args.root_prefix.rstrip("/")
+    root = args.same_uid_root.rstrip("/") if same_uid else args.root_prefix.rstrip("/")
     prog = args.program_prefix.rstrip("/")
     for label, value in (("--root-prefix", root), ("--program-prefix", prog)):
         if value and not value.startswith("/"):
@@ -381,10 +396,10 @@ def main() -> int:
         "repo_dir": f"{root}/git/repo",
         "harness_tables": harness_tables,
         "harness_executables": {},
-        "persona_uids": {name: uid_pools[name][0] for name in ("planner", "builder", "reviewer")},
+        "persona_uids": {} if same_uid else {name: uid_pools[name][0] for name in ("planner", "builder", "reviewer")},
         "uid_pools": uid_pools,
-        "core_uid": uid_pairs["THALA_CORE_UID"][0],
-        "same_uid_execution_enabled": False,
+        "core_uid": None if same_uid else uid_pairs["THALA_CORE_UID"][0],
+        "same_uid_execution_enabled": same_uid,
         "discovery_concurrency": 3,
         "launch_quota_max_age_secs": 3600,
         "job_timeout_secs": {"planner": 900, "builder": 3600, "reviewer": 1800},
@@ -407,7 +422,7 @@ def main() -> int:
             "python3": "/usr/bin/python3",
             "node": f"{prog}/node/bin/node",
         },
-        "deployment": "container",
+        "deployment": "local" if same_uid else "container",
         # m5 §4.12／§9.3：容器預設開啟 /proc/net 取樣器（core_loop 每 tick 呼叫 sampler_tick）。
         "egress_sampling": True,
         # m5 §4.12／§4.11a／§10.5（r4、r5；m5-owner-14、-16、-22、-23、-24、-58）。
@@ -464,10 +479,10 @@ def main() -> int:
         "discovery_interval_secs": 600,
         "skill_scan_interval_secs": 60,
         "credential_poll_secs": 30,
-        "discovery_uid": uid_pairs["THALA_DISCOVERY_UID"][0],
-        "forge_uid": uid_pairs["THALA_FORGE_UID"][0],
-        "judgment_uid": uid_pairs["THALA_JUDGMENT_UID"][0],
-        "judgment_proxy_uid": uid_pairs["THALA_JUDGMENT_PROXY_UID"][0],
+        "discovery_uid": None if same_uid else uid_pairs["THALA_DISCOVERY_UID"][0],
+        "forge_uid": None if same_uid else uid_pairs["THALA_FORGE_UID"][0],
+        "judgment_uid": None if same_uid else uid_pairs["THALA_JUDGMENT_UID"][0],
+        "judgment_proxy_uid": None if same_uid else uid_pairs["THALA_JUDGMENT_PROXY_UID"][0],
         # pi API budget (T-23 unit: kilo_tokens), m4-wp14-vendor-rulings: the owner set
         # USD 200 per month. Converted at Haiku 5.5's highest per-token price (output above a
         # 100K prompt, USD 2.50 per million tokens) times the 1.1 inference_geo multiplier:
@@ -503,7 +518,7 @@ def main() -> int:
         ],
         "docker_api_reachable_ack": False,
         "docker_probe_secs": 300,
-        "release_probe_uid": uid_pairs["THALA_RELEASE_PROBE_UID"][0],
+        "release_probe_uid": None if same_uid else uid_pairs["THALA_RELEASE_PROBE_UID"][0],
         "release_probe_timeout_secs": 10,
         "storage_probe_secs": 30,
         "quota_reservation_pct": {"planner": 2, "builder": 5, "reviewer": 3},
@@ -519,6 +534,12 @@ def main() -> int:
         "log_file_max_bytes": 52428800,
         "object_import_timeout_secs": 120,
     }
+    if same_uid:
+        # 設計 §3.4：憑證來源與快取明列，避免觸發 load_config 的 Local 預設改寫；不啟用 provider。
+        config["paths"]["credential_source_home"] = f"{root}/credential-source"
+        config["paths"]["credential_source_dir"] = f"{root}/credential-source"
+        config["paths"]["credential_cache_dir"] = f"{args.same_uid_run.rstrip('/')}/cred"
+        config["judgment_providers"] = []
     if args.measurement_input is not None:
         if args.measurement_policy is None:
             parser.error("--measurement-input requires --measurement-policy")

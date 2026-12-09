@@ -330,7 +330,7 @@ fn default_docker_probe_secs() -> u64 {
     300
 }
 /// 容器 image 內的判斷服務帳號（`docker/uids.env`；單元測試核對產生器輸出）。
-const CONTAINER_JUDGMENT_UID: (u32, u32) = (23_013, 23_013);
+pub const CONTAINER_JUDGMENT_UID: (u32, u32) = (23_013, 23_013);
 const CONTAINER_JUDGMENT_PROXY_UID: (u32, u32) = (23_014, 23_014);
 
 /// 判斷服務與代理實際使用的帳號。
@@ -392,6 +392,12 @@ impl DaemonConfig {
     pub fn configured_judgment_uid(&self) -> Option<(u32, u32)> {
         self.judgment_uid
             .or((self.deployment == DeploymentKind::Container).then_some(CONTAINER_JUDGMENT_UID))
+    }
+
+    /// 外連判定用的判斷服務 UID；未設定時用不可能存在的 UID，避免誤對到 root。
+    pub fn egress_judgment_uid(&self) -> u32 {
+        self.configured_judgment_uid()
+            .map_or(u32::MAX, |(uid, _)| uid)
     }
 
     /// 判斷代理 UID／GID（規則同 [`Self::configured_judgment_uid`]）。
@@ -1513,5 +1519,19 @@ mod tests {
         assert!(config
             .service_uid_set()
             .is_superset(&[23_013, 23_014].into()));
+    }
+
+    #[test]
+    fn m6_a3_egress_judgment_uid_follows_config_for_report_paths() {
+        // finalize、evidence-draft 與 egress 摘要共用這個 UID，三者才會算出相同判定。
+        let mut config = valid_config();
+        config.deployment = super::DeploymentKind::Local;
+        config.judgment_uid = None;
+        assert_eq!(config.egress_judgment_uid(), u32::MAX);
+        config.judgment_uid = Some((31_001, 31_001));
+        assert_eq!(config.egress_judgment_uid(), 31_001);
+        config.judgment_uid = None;
+        config.deployment = super::DeploymentKind::Container;
+        assert_eq!(config.egress_judgment_uid(), 23_013);
     }
 }

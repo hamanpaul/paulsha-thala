@@ -344,10 +344,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         &proxy_events,
         &provider_hosts,
         &daemon_hosts,
-        // 未設定判斷服務 UID 時用不可能存在的 UID，避免誤對到 root。
-        config
-            .configured_judgment_uid()
-            .map_or(u32::MAX, |(uid, _)| uid),
+        config.egress_judgment_uid(),
         &windows,
         &service_uids,
     )

@@ -335,7 +335,7 @@ const CONTAINER_JUDGMENT_PROXY_UID: (u32, u32) = (23_014, 23_014);
 
 /// 判斷服務與代理實際使用的帳號。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JudgmentUids {
+pub struct JudgmentUidRecord {
     pub judgment: (u32, u32),
     pub proxy: (u32, u32),
 }
@@ -348,7 +348,7 @@ pub fn resolve_judgment_uids(
     judgment_uid: Option<(u32, u32)>,
     judgment_proxy_uid: Option<(u32, u32)>,
     process_uid: (u32, u32),
-) -> Result<JudgmentUids, String> {
+) -> Result<JudgmentUidRecord, String> {
     let pick = |value: Option<(u32, u32)>, container: (u32, u32), name: &str| match value {
         Some(value) => Ok(value),
         None => match deployment {
@@ -359,7 +359,7 @@ pub fn resolve_judgment_uids(
             DeploymentKind::Local => Ok(process_uid),
         },
     };
-    Ok(JudgmentUids {
+    Ok(JudgmentUidRecord {
         judgment: pick(judgment_uid, CONTAINER_JUDGMENT_UID, "judgment_uid")?,
         proxy: pick(
             judgment_proxy_uid,
@@ -371,7 +371,7 @@ pub fn resolve_judgment_uids(
 
 impl DaemonConfig {
     /// 以目前程序身分決定判斷服務 UID（見 [`resolve_judgment_uids`]）。
-    pub fn judgment_uids(&self) -> Result<JudgmentUids, String> {
+    pub fn judgment_uids(&self) -> Result<JudgmentUidRecord, String> {
         #[cfg(unix)]
         let (root, process) = (
             crate::platform::unix::is_root(),

@@ -120,6 +120,7 @@ COPY --chown=0:0 --chmod=0444 docker/codex/requirements.toml /etc/codex/requirem
 # claude CLI 的 managed settings（Linux 最高優先序）：關閉遙測等非必要外連（M5 出關 P6 F2）。
 COPY --chown=0:0 --chmod=0444 docker/claude/managed-settings.json /etc/claude-code/managed-settings.json
 COPY docker/generate-default-config.py /usr/share/thala/generate-default-config.py
+COPY config/scheduling.json /usr/share/thala/scheduling.json
 COPY docker/generate-harness-versions.py /usr/share/thala/generate-harness-versions.py
 COPY docker/generate-ci-harness-wrappers.py /usr/share/thala/generate-ci-harness-wrappers.py
 COPY docker/ci-fake-gh /usr/share/thala/ci-fake-gh

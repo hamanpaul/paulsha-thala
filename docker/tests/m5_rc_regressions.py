@@ -65,6 +65,54 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertEqual(custom_config["forge"]["hourly_request_limit"], 7)
             self.assertEqual(custom_config["forge"]["periodic_secs"], 900)
 
+    def test_b0tier_default_capability_tiers_derive_from_scheduling_json(self):
+        policy = json.loads((ROOT / "config" / "scheduling.json").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            tiers = json.loads(output.read_text(encoding="utf-8"))["capability_tiers"]
+        self.assertEqual(tiers["revision"], policy["revision"])
+        self.assertEqual(
+            [(e["agent_model"], e["tier"], e["evidence_source"], e["evidence_revision"])
+             for e in tiers["entries"]],
+            [(m["agent_model"], m["tier"], m["evidence_source"], m["evidence_revision"])
+             for m in policy["models"]])
+
+    def test_b0tier_scheduling_policy_flag_changes_default_tiers(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            policy = Path(temp_dir) / "scheduling.json"
+            policy.write_text(json.dumps({"revision": "synthetic-r9", "models": [{
+                "agent_model": {"harness": "claude", "model": "claude-haiku-5-5"},
+                "tier": "tier2", "evidence_source": "owner_assignment",
+                "evidence_revision": "synthetic-e1", "personas": ["builder"]}]}), encoding="utf-8")
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output, "--scheduling-policy", str(policy))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            tiers = json.loads(output.read_text(encoding="utf-8"))["capability_tiers"]
+        self.assertEqual(tiers, {"revision": "synthetic-r9", "entries": [{
+            "agent_model": {"harness": "claude", "model": "claude-haiku-5-5"},
+            "tier": "tier2", "evidence_source": "owner_assignment",
+            "evidence_revision": "synthetic-e1"}]})
+
+    def test_b0tier_measurement_input_overrides_capability_tiers_with_frozen_tier_set(self):
+        frozen = {"revision": "synthetic-frozen", "entries": [{
+            "agent_model": {"harness": "claude", "model": "claude-haiku-5-5"},
+            "tier": "tier1", "evidence_source": "owner_assignment",
+            "evidence_revision": "synthetic-frozen"}]}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data = Path(temp_dir) / "input.json"
+            data.write_text(json.dumps({"schema_version": 1, "tier_set": frozen, "required_routes": [
+                {"harness": "claude", "model": "claude-haiku-5-5"}]}), encoding="utf-8")
+            policy = Path(temp_dir) / "policy.json"
+            policy.write_text(json.dumps({"api_profiles": [], "api_budget_limits": []}), encoding="utf-8")
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(
+                output, "--measurement-input", str(data), "--measurement-policy", str(policy))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(config["capability_tiers"], frozen)
+
     def test_m5_wp18_generate_config_forge_rejects_bad_slug(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "daemon.json"
@@ -80,8 +128,8 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(
                 hashlib.sha256(output.read_bytes()).hexdigest(),
-                # 納入 agy 額度與限流 markers 及 paths.program_root 後的無旗標基準；A3-1 再加入 judgment_uid、judgment_proxy_uid；harness 表對齊正式設定（claude-opus-5-5、codex 模型階梯、mai-code-2、launch_argv）。
-                "4195bc4fac0ae8d4ff4dbfbd0b8c223ecaed4391d9aa2e055555d5199636ebe0",
+                # 納入 agy 額度與限流 markers 及 paths.program_root 後的無旗標基準；A3-1 再加入 judgment_uid、judgment_proxy_uid；harness 表對齊正式設定（claude-opus-5-5、codex 模型階梯、mai-code-2、launch_argv）；capability_tiers 改由 config/scheduling.json（owner-2026-12-07-r1）推導。
+                "7aa812e043e3dfa751dddc8e001c755a9bdecd921725e71333b3d5ef2302c951",
             )
             self.assertIsNone(json.loads(output.read_text(encoding="utf-8"))["forge"])
 

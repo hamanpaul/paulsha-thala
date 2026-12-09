@@ -10,6 +10,8 @@
 !docker/versions.env
 !docker/uids.env
 !docker/generate-default-config.py
+!config/
+!config/scheduling.json
 !docker/generate-harness-versions.py
 !docker/generate-ci-harness-wrappers.py
 !docker/create-accounts.py

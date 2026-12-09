@@ -27,7 +27,7 @@ fn temp_repository() -> (tempfile::TempDir, GitCli, CommitId) {
     std::fs::write(dir.join("README.md"), "await collect\n").unwrap();
     run(&["add", "--all"]);
     run(&["commit", "--quiet", "-m", "target"]);
-    let mut git = GitCli::open(dir).expect("open temporary Git repository");
+    let git = GitCli::open(dir).expect("open temporary Git repository");
     let head = git.head_commit(dir).unwrap().expect("target commit exists");
     (repository, git, head)
 }

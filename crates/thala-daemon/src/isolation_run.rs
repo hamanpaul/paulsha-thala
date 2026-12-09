@@ -34,8 +34,58 @@ use crate::probe_wire::{
     self, PeerSpec, PeerSurface, ProbeInput, ProbeOutput, SelfDirSpec, MAX_WIRE_BYTES,
 };
 
-/// 探針的固定安裝路徑（`docker/Dockerfile` 的 `/opt/thala/bin`，§13.5 第 16 列）。
+/// 容器部署（`paths.program_root` 預設 `/opt/thala`）的探針安裝路徑（`docker/Dockerfile`，§13.5 第 16 列）。
+/// 正式路徑改由 [`probe_binary_for`] 自 `paths.program_root` 推導；預設值時兩者相同。
 pub(crate) const PROBE_BINARY: &str = "/opt/thala/bin/thala-isolation-probe";
+
+/// 自 `paths.program_root` 推導正式探針路徑：`<program_root>/bin/thala-isolation-probe`。
+pub(crate) fn probe_binary_for(program_root: &str) -> PathBuf {
+    Path::new(program_root)
+        .join("bin")
+        .join("thala-isolation-probe")
+}
+
+/// 正式探針路徑的身分檢查（純函式；owner 2026-12-07 裁決「驗擁有者與權限」）：
+/// 必須是一般檔案、不是符號連結、由 root（uid 0）擁有、群組與其他人不可寫。
+/// 不符回傳說明哪一項不符的訊息。
+pub(crate) fn check_probe_identity(
+    is_regular_file: bool,
+    is_symlink: bool,
+    owner_uid: u32,
+    mode: u32,
+) -> Result<(), String> {
+    if is_symlink {
+        return Err("探針路徑是符號連結".to_string());
+    }
+    if !is_regular_file {
+        return Err("探針路徑不是一般檔案".to_string());
+    }
+    if owner_uid != 0 {
+        return Err(format!("探針不是由 root 擁有（uid {owner_uid}）"));
+    }
+    if mode & 0o020 != 0 {
+        return Err(format!("探針群組可寫（mode {:o}）", mode & 0o7777));
+    }
+    if mode & 0o002 != 0 {
+        return Err(format!("探針其他人可寫（mode {:o}）", mode & 0o7777));
+    }
+    Ok(())
+}
+
+/// 以 lstat 讀取實際檔案並套用 [`check_probe_identity`]；讀不到中繼資料也拒絕。
+fn verify_probe_identity(path: &Path) -> Result<(), ProbeError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        ProbeError::Identity(format!("{}：無法讀取探針中繼資料：{error}", path.display()))
+    })?;
+    check_probe_identity(
+        metadata.file_type().is_file(),
+        metadata.file_type().is_symlink(),
+        metadata.uid(),
+        metadata.permissions().mode(),
+    )
+    .map_err(|detail| ProbeError::Identity(format!("{}：{detail}", path.display())))
+}
 
 // 測試把正式探針換成假二進位。未設定時 configured_probe_binary 維持正式路徑與降權。
 #[cfg(any(test, feature = "test-support"))]
@@ -48,7 +98,7 @@ thread_local! {
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 一次探針執行的參數。`binary`、`drop_privileges`、`timeout` 可由測試注入；
-/// 正式路徑只用 [`ProbeSpec::for_lease`]。
+/// 正式路徑只用 [`ProbeSpec::for_lease`]。`drop_privileges=true` 即正式路徑：執行前驗證探針身分。
 #[derive(Debug, Clone)]
 pub(crate) struct ProbeSpec {
     pub(crate) binary: PathBuf,
@@ -61,10 +111,10 @@ pub(crate) struct ProbeSpec {
 }
 
 impl ProbeSpec {
-    /// 正式路徑：以租約 UID／GID 降權執行固定路徑的探針，逾時 2 秒。
-    pub(crate) fn for_lease(uid: u32, gid: u32, input: ProbeInput) -> Self {
+    /// 正式路徑：以租約 UID／GID 降權執行 `<program_root>/bin/thala-isolation-probe`，逾時 2 秒。
+    pub(crate) fn for_lease(program_root: &str, uid: u32, gid: u32, input: ProbeInput) -> Self {
         Self {
-            binary: PathBuf::from(PROBE_BINARY),
+            binary: probe_binary_for(program_root),
             uid,
             gid,
             drop_privileges: true,
@@ -89,6 +139,9 @@ pub(crate) enum ProbeError {
     Exited(Option<i32>),
     /// 輸入無法編碼（不送出）。
     Input(String),
+    /// 正式探針路徑身分不符（符號連結、非一般檔案、非 root 擁有、群組或其他人可寫）；
+    /// 不執行探針，fail-closed，且不是可重試的資源不足。
+    Identity(String),
     /// 寫入 `isolation_probes` 失敗。
     Store(thala_store::connection::StoreError),
 }
@@ -121,6 +174,7 @@ impl fmt::Display for ProbeError {
             Self::Rejected(detail) => write!(f, "探針輸出被拒收：{detail}"),
             Self::Exited(code) => write!(f, "探針非零結束：{code:?}"),
             Self::Input(detail) => write!(f, "探針輸入無法編碼：{detail}"),
+            Self::Identity(detail) => write!(f, "探針身分檢查不符，拒絕執行：{detail}"),
             Self::Store(e) => write!(f, "探針結果寫入失敗：{e}"),
         }
     }
@@ -155,6 +209,10 @@ pub(crate) fn run_probe(spec: &ProbeSpec) -> Result<ProbeOutput, ProbeError> {
 /// 單次探針呼叫（單框，受 [`probe_wire::MAX_INPUT_BYTES`] 限制）。
 fn run_probe_batch(spec: &ProbeSpec, batch: &ProbeInput) -> Result<ProbeOutput, ProbeError> {
     let input = probe_wire::encode_input(batch).map_err(|e| ProbeError::Input(e.to_string()))?;
+    // 只對正式路徑（會降權者）驗證身分；測試覆寫的假二進位不檢查。
+    if spec.drop_privileges {
+        verify_probe_identity(&spec.binary)?;
+    }
     let mut command = Command::new(&spec.binary);
     command
         .env_clear()
@@ -378,7 +436,7 @@ fn checkpoint_spec_in(
     // 重用的 peer 清單雖然已驗證，AgentExited 的 expected_names 仍可能增長。
     // 每次都檢查完整輸入（含分批可行性）；超量回報實際長度與上限，不截斷成不完整的探針證據。
     probe_wire::plan_batches(&input).map_err(|error| ProbeError::Input(error.to_string()))?;
-    let (binary, drop_privileges) = configured_probe_binary();
+    let (binary, drop_privileges) = configured_probe_binary(&config.paths.program_root);
     Ok(ProbeSpec {
         binary,
         uid,
@@ -389,13 +447,13 @@ fn checkpoint_spec_in(
     })
 }
 
-/// 正式路徑固定為 [`PROBE_BINARY`] 並降權。測試覆寫只換二進位並略過 setuid。
-fn configured_probe_binary() -> (PathBuf, bool) {
+/// 正式路徑由 `program_root` 推導（[`probe_binary_for`]）並降權。測試覆寫只換二進位並略過 setuid。
+fn configured_probe_binary(program_root: &str) -> (PathBuf, bool) {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(binary) = PROBE_BINARY_OVERRIDE.with(|slot| slot.borrow().clone()) {
         return (binary, false);
     }
-    (PathBuf::from(PROBE_BINARY), true)
+    (probe_binary_for(program_root), true)
 }
 
 /// §9.1(2)：比較的是 launch 前的 root 視角清單，不是兩次各自的 active peer 集合。
@@ -1267,6 +1325,79 @@ pub(crate) mod tests {
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake probe");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
         path
+    }
+
+    // a2probeid：需要 root 的情境（root 擁有的真實探針）只在主機第 14 步與 CI 執行；
+    // 以下全是純函式或不需 root 的測試。
+    #[test]
+    fn a2probeid_probe_binary_derives_from_program_root() {
+        assert_eq!(
+            probe_binary_for("/opt/thala"),
+            PathBuf::from(PROBE_BINARY),
+            "預設 program_root 必須與 PROBE_BINARY 相同"
+        );
+        assert_eq!(
+            probe_binary_for("/srv/prog"),
+            PathBuf::from("/srv/prog/bin/thala-isolation-probe")
+        );
+    }
+
+    #[test]
+    fn a2probeid_identity_accepts_root_owned_regular_not_group_other_writable() {
+        assert!(check_probe_identity(true, false, 0, 0o100755).is_ok());
+        assert!(check_probe_identity(true, false, 0, 0o100555).is_ok());
+    }
+
+    #[test]
+    fn a2probeid_identity_rejects_each_mismatch() {
+        let symlink = check_probe_identity(false, true, 0, 0o120755).unwrap_err();
+        assert!(symlink.contains("符號連結"), "{symlink}");
+        let not_file = check_probe_identity(false, false, 0, 0o40755).unwrap_err();
+        assert!(not_file.contains("一般檔案"), "{not_file}");
+        let owner = check_probe_identity(true, false, 1000, 0o100755).unwrap_err();
+        assert!(owner.contains("root"), "{owner}");
+        let group = check_probe_identity(true, false, 0, 0o100775).unwrap_err();
+        assert!(group.contains("群組"), "{group}");
+        let other = check_probe_identity(true, false, 0, 0o100757).unwrap_err();
+        assert!(other.contains("其他人"), "{other}");
+    }
+
+    #[test]
+    fn a2probeid_official_path_mismatch_refuses_without_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let program_root = dir.path().to_string_lossy().into_owned();
+        // 路徑不存在：不執行探針，回 Identity（fail-closed，非資源不足）。
+        let spec = ProbeSpec::for_lease(
+            &program_root,
+            39999,
+            39999,
+            ProbeInput {
+                peers: Vec::new(),
+                self_dirs: Vec::new(),
+            },
+        );
+        assert!(spec.drop_privileges);
+        let error = run_probe(&spec).unwrap_err();
+        assert!(matches!(error, ProbeError::Identity(_)), "{error}");
+        assert!(!error.is_resource_unavailable());
+        assert!(error.to_string().contains("thala-isolation-probe"));
+        // 符號連結：即使目標合格也拒絕。
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let target = dir.path().join("real");
+        fs::write(&target, "x").unwrap();
+        std::os::unix::fs::symlink(&target, bin.join("thala-isolation-probe")).unwrap();
+        let error = run_probe(&spec).unwrap_err();
+        assert!(error.to_string().contains("符號連結"), "{error}");
+    }
+
+    #[test]
+    fn a2probeid_override_skips_identity_check() {
+        let dir = tempfile::tempdir().unwrap();
+        // 測試覆寫（drop_privileges=false）不驗身分：不存在的路徑走一般 spawn 失敗。
+        let spec = spec_with(dir.path().join("missing"), Duration::from_secs(1));
+        let error = run_probe(&spec).unwrap_err();
+        assert!(matches!(error, ProbeError::Spawn(_)), "{error}");
     }
 
     fn spec_with(binary: PathBuf, timeout: Duration) -> ProbeSpec {

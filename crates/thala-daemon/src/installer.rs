@@ -56,6 +56,11 @@ pub enum InstallerError {
 
 /// cortex 固定盤點與清單契約（只含格式與驗證，無 I/O）。
 pub mod cortex_inventory;
+/// cortex 未決工作只讀掃描器（M6 D1-2）。
+pub mod cortex_scan;
+#[cfg(test)]
+#[path = "installer/cortex_scan_tests.rs"]
+mod cortex_scan_tests;
 #[cfg(all(unix, feature = "test-support"))]
 #[path = "installer/host.rs"]
 mod host;

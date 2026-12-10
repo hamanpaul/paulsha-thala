@@ -367,7 +367,7 @@ fn run_core_init(
     local_core_executable: Option<&Path>,
     _environment: &std::collections::BTreeMap<String, String>,
 ) -> io::Result<()> {
-    let executable = if config.deployment == DeploymentKind::Container {
+    let executable = if config.seeds_builtin_release() {
         Path::new(&config.paths.release_root)
             .join("current")
             .join("thala-core")
@@ -1186,6 +1186,37 @@ mod tests {
         thala_store::facts::load_image_adoptions(&connection)
             .unwrap()
             .len()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_init_runs_current_core_and_rejects_missing_current() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = managed_fixture(Some(true), b"synthetic core binary");
+        let current = Path::new(&fixture.config.paths.release_root).join("current");
+        std::fs::create_dir_all(&current).unwrap();
+        let marker = fixture.directory.path().join("executed");
+        let core = current.join("thala-core");
+        std::fs::write(
+            &core,
+            format!("#!/bin/sh\nprintf executed > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let invoke = || {
+            run_core_init(
+                &fixture.config,
+                &fixture.directory.path().join("config"),
+                &fixture.key,
+                Some(Path::new("missing-local-core")),
+                &std::collections::BTreeMap::new(),
+            )
+        };
+        invoke().unwrap();
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "executed");
+        std::fs::remove_file(core).unwrap();
+        let error = invoke().unwrap_err();
+        assert!(error.to_string().contains("Core"), "{error}");
     }
 
     #[cfg(unix)]

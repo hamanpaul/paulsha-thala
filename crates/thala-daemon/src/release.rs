@@ -1419,9 +1419,16 @@ fn core_command(config: &DaemonConfig, config_path: &Path, executable: &Path) ->
         .arg("--config")
         .arg(config_path);
     #[cfg(unix)]
-    if config.deployment == DeploymentKind::Container {
+    {
         use std::os::unix::process::CommandExt;
-        if let Some((uid, gid)) = config.core_uid {
+        let owner = if config.deployment == DeploymentKind::Container {
+            config.core_uid
+        } else if config.seeds_builtin_release() {
+            crate::db::initialization_owner(config).ok().flatten()
+        } else {
+            None
+        };
+        if let Some((uid, gid)) = owner {
             command.uid(uid).gid(gid);
         }
     }

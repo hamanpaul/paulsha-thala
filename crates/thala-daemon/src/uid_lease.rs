@@ -2546,30 +2546,18 @@ mod tests {
         );
         let mut sent = Vec::new();
         for process in &processes {
-            signal_checked_at(
-                path,
-                42,
-                &group,
-                process,
-                |pid| Ok(pid),
-                |handle| {
-                    sent.push(handle);
-                    Ok(())
-                },
-            )
+            signal_checked_at(path, 42, &group, process, Ok, |handle| {
+                sent.push(handle);
+                Ok(())
+            })
             .unwrap();
         }
         assert_eq!(sent, vec![1]);
         for (uid, start, cg) in [(42, 11, "/a/b/c"), (43, 10, "/a/b/c"), (42, 10, "/else")] {
             write(1, uid, 'S', start, Some(cg));
-            signal_checked_at(
-                path,
-                42,
-                &group,
-                &processes[0],
-                |pid| Ok(pid),
-                |_| panic!("不應送訊號"),
-            )
+            signal_checked_at(path, 42, &group, &processes[0], Ok, |_| {
+                panic!("不應送訊號")
+            })
             .unwrap();
         }
         write(1, 42, 'S', 10, Some("/a/b/c"));

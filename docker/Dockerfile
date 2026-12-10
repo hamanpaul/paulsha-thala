@@ -76,19 +76,16 @@ ARG PI_VERSION
 ARG COPILOT_VERSION
 ARG GH_VERSION
 ARG GIT_MIN_VERSION
-ARG THALA_BUILD_SOURCE_TREE
 ARG THALA_FAKE_HARNESSES
 ARG THALA_TEST_SUPPORT
-LABEL org.opencontainers.image.revision="${THALA_BUILD_SOURCE_TREE}" \
-      thala.flavor="unset" \
+LABEL thala.flavor="unset" \
       thala.daemon-protocol="2" \
       thala.schema-range="5..=5" \
       thala.control-evidence="m5-control-2" \
       thala.monitor-wire="2"
 ENV PATH=/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     RUSTUP_HOME=/opt/rust/rustup \
-    CARGO_HOME=/opt/rust/cargo \
-    THALA_BUILD_SOURCE_TREE=${THALA_BUILD_SOURCE_TREE}
+    CARGO_HOME=/opt/rust/cargo
 # Bootstrap HTTPS trust from the digest-locked Rust builder image. Every apt
 # request, including the CA package, then uses the pinned Ubuntu snapshot.
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
@@ -109,6 +106,9 @@ RUN set -eux; \
     git_version="$(git --version | sed -E 's/^git version ([0-9]+\.[0-9]+).*/\1/')"; \
     git_major="${git_version%%.*}"; git_minor="${git_version#*.}"; \
     if [ "$git_major" -lt 2 ] || { [ "$git_major" -eq 2 ] && [ "$git_minor" -lt "${GIT_MIN_VERSION#*.}" ]; }; then echo "git >= ${GIT_MIN_VERSION} required, got ${git_version}" >&2; exit 1; fi
+ARG THALA_BUILD_SOURCE_TREE
+LABEL org.opencontainers.image.revision="${THALA_BUILD_SOURCE_TREE}"
+ENV THALA_BUILD_SOURCE_TREE=${THALA_BUILD_SOURCE_TREE}
 COPY --from=builder /usr/local/rustup /opt/rust/rustup
 COPY --from=builder /usr/local/cargo /opt/rust/cargo
 # Shared by prod, ci-release and ci-test; root-owned and read-only for every job UID.

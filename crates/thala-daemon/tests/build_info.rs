@@ -397,3 +397,48 @@ fn s17c_1_build_script_marks_dirty_tree_unknown_even_with_external_revision() {
         "{docker_args}"
     );
 }
+
+#[test]
+fn runtime_base_revision_follows_package_install_and_reaches_targets() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dockerfile = std::fs::read_to_string(root.join("docker/Dockerfile")).unwrap();
+    let mut stages = std::collections::BTreeMap::new();
+    let mut current = "";
+    for line in dockerfile.lines() {
+        if let Some(from) = line.strip_prefix("FROM ") {
+            if let Some((parent, name)) = from.split_once(" AS ") {
+                current = name.trim();
+                stages.insert(current, (parent.trim(), String::new()));
+            }
+        } else if let Some((_, body)) = stages.get_mut(current) {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    let (_, runtime) = stages.get("runtime-base").unwrap();
+    let install = runtime.find("apt-get install").unwrap();
+    let run = runtime[..install].rfind("\nRUN ").unwrap();
+    let run_end = runtime[install..]
+        .lines()
+        .scan(install, |offset, line| {
+            let end = *offset + line.len();
+            *offset = end + 1;
+            Some((end, line))
+        })
+        .find(|(_, line)| !line.trim_end().ends_with('\\'))
+        .unwrap()
+        .0;
+    assert!(run < install);
+    assert!(runtime.find("THALA_BUILD_SOURCE_TREE").unwrap() > run_end);
+    assert!(runtime.contains("org.opencontainers.image.revision=\"${THALA_BUILD_SOURCE_TREE}\""));
+    assert!(runtime.contains("THALA_BUILD_SOURCE_TREE=${THALA_BUILD_SOURCE_TREE}"));
+    for target in ["prod", "ci-release", "ci-test"] {
+        let (parent, body) = stages.get(target).unwrap();
+        assert_eq!(*parent, "runtime-base", "{target}");
+        assert!(
+            !body.contains("org.opencontainers.image.revision="),
+            "{target}"
+        );
+        assert!(!body.contains("THALA_BUILD_SOURCE_TREE="), "{target}");
+    }
+}

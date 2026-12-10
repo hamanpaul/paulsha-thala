@@ -251,9 +251,27 @@ fn run_wrapper_command() -> io::Result<()> {
     Ok(())
 }
 
+fn validate_local_core_uid(config: &DaemonConfig, root: bool) -> io::Result<()> {
+    if config.deployment == thala_daemon::config::DeploymentKind::Local
+        && root
+        && !config.persona_uids.is_empty()
+        && config.core_uid.is_none()
+    {
+        return Err(invalid_data(
+            "Local 部署以 root 執行且設定 persona_uids 時必須設定 core_uid",
+        ));
+    }
+    Ok(())
+}
+
 fn run_daemon() -> io::Result<()> {
     let config_path = config_path_from_args()?;
     let mut config = load_config(&config_path)?;
+    #[cfg(unix)]
+    let root = thala_daemon::platform::unix::is_root();
+    #[cfg(not(unix))]
+    let root = false;
+    validate_local_core_uid(&config, root)?;
     if let Some(log_file) = log_file_from_args() {
         thala_daemon::retention::install_log_file(&log_file, config.log_file_max_bytes)?;
     }
@@ -3022,6 +3040,33 @@ mod tests {
         }
         #[cfg(not(windows))]
         let _ = command;
+    }
+
+    #[test]
+    fn local_root_personas_require_core_uid_before_initialization() {
+        use thala_daemon::config::DeploymentKind::{Container, Local};
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = periodic_config(directory.path());
+        config.deployment = Local;
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (23001, 23001));
+        for managed in [false, true] {
+            config.managed_release = managed;
+            let error = super::validate_local_core_uid(&config, true).unwrap_err();
+            assert!(error.to_string().contains("core_uid"));
+        }
+        assert!(super::validate_local_core_uid(&config, false).is_ok());
+        config.core_uid = Some((23002, 23002));
+        assert!(super::validate_local_core_uid(&config, true).is_ok());
+        config.core_uid = None;
+        config.persona_uids.clear();
+        assert!(super::validate_local_core_uid(&config, true).is_ok());
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (23001, 23001));
+        config.deployment = Container;
+        assert!(super::validate_local_core_uid(&config, true).is_ok());
     }
 
     #[test]

@@ -49,6 +49,9 @@ fn ensure_local_state(path: &Path, core: (u32, u32)) -> io::Result<()> {
 
 /// Startup step 4 (§5.2): retain the non-bare repository layout selected by O-24.
 pub fn ensure_missing(config: &DaemonConfig) -> io::Result<()> {
+    if let Some(core) = crate::db::managed_local_uid(config)? {
+        return ensure_managed_local_state(Path::new(&config.paths.state_dir), core);
+    }
     if config.deployment != DeploymentKind::Container {
         return Ok(());
     }
@@ -56,6 +59,11 @@ pub fn ensure_missing(config: &DaemonConfig) -> io::Result<()> {
         io::Error::new(io::ErrorKind::InvalidData, "container Core UID is required")
     })?;
     ensure_container_layout(config, core)
+}
+
+fn ensure_managed_local_state(state: &Path, core: (u32, u32)) -> io::Result<()> {
+    ensure_dir(state, Some(core), 0o700)?;
+    ensure_dir(&state.join("backups"), Some(core), 0o700)
 }
 
 fn ensure_container_layout(config: &DaemonConfig, core: (u32, u32)) -> io::Result<()> {
@@ -625,6 +633,63 @@ fn layout_error(path: &Path, detail: &str) -> io::Error {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn managed_local_state_validates_without_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        super::ensure_managed_local_state(&state, owner()).unwrap();
+        super::ensure_managed_local_state(&state, owner()).unwrap();
+        let backups = state.join("backups");
+        assert_eq!(mode_of(&backups), 0o700);
+        fs::remove_dir(&backups).unwrap();
+        let target = root.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let before = fs::symlink_metadata(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &backups).unwrap();
+        let error = super::ensure_managed_local_state(&state, owner())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&backups.display().to_string()));
+        assert!(error.contains("real directory"));
+        assert!(fs::symlink_metadata(&backups)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::symlink_metadata(&target).unwrap().mode(), before.mode());
+        assert_eq!(fs::symlink_metadata(&target).unwrap().uid(), before.uid());
+        fs::remove_file(&backups).unwrap();
+        fs::write(&backups, b"data").unwrap();
+        let before = fs::symlink_metadata(&backups).unwrap();
+        assert!(super::ensure_managed_local_state(&state, owner())
+            .unwrap_err()
+            .to_string()
+            .contains(&backups.display().to_string()));
+        assert_eq!(
+            fs::symlink_metadata(&backups).unwrap().mode(),
+            before.mode()
+        );
+        assert_eq!(fs::symlink_metadata(&backups).unwrap().uid(), before.uid());
+        fs::remove_file(&backups).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::ensure_managed_local_state(&state, owner())
+            .unwrap_err()
+            .to_string()
+            .contains("mode"));
+        assert_eq!(mode_of(&state), 0o755);
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let before = fs::symlink_metadata(&state).unwrap();
+        assert!(
+            super::ensure_managed_local_state(&state, (owner().0.wrapping_add(1), owner().1))
+                .unwrap_err()
+                .to_string()
+                .contains("owner")
+        );
+        assert_eq!(fs::symlink_metadata(&state).unwrap().uid(), before.uid());
+        assert_eq!(mode_of(&state), 0o700);
+    }
+
     #[test]
     fn s11_6_missing_shared_pack_and_info_are_created() {
         let root = tempfile::tempdir().unwrap();

@@ -2667,6 +2667,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn managed_local_core_command_uses_execution_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("identity");
+        fs::write(&executable, "#!/bin/sh\n/usr/bin/id -u\n/usr/bin/id -g\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        let run = |config: &DaemonConfig| {
+            let output = core_command(config, Path::new("fixture"), &executable)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let current = crate::platform::unix::current_uid_gid();
+        assert_eq!(run(&config), format!("{}\n{}\n", current.0, current.1));
+        if crate::platform::unix::is_root() {
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            config.core_uid = Some((23003, 23004));
+            config
+                .persona_uids
+                .insert(thala_domain::persona::Persona::Builder, (23001, 23002));
+            assert_eq!(run(&config), "23003\n23004\n");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn c8_d_core_lock_probe_refuses_symlink_and_nonregular_files() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = core_lock_config(directory.path());

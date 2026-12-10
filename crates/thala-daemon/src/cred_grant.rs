@@ -935,6 +935,86 @@ mod tests {
     }
 
     #[test]
+    fn local_candidate_and_unsafe_parent_are_rejected() {
+        let (directory, mut config, connection, job) = fixture();
+        config.deployment = DeploymentKind::Local;
+        connection
+            .execute("UPDATE uid_leases SET pool='candidate_test'", [])
+            .unwrap();
+        materialize(&connection, &config, &job).unwrap();
+        assert!(super::grant_for(&connection, &job).unwrap().is_none());
+        connection
+            .execute("UPDATE uid_leases SET pool='builder'", [])
+            .unwrap();
+        let home = directory.path().join("homes/job-1@1");
+        fs::create_dir_all(&home).unwrap();
+        let outside = directory.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("pi")).unwrap();
+        assert!(materialize(&connection, &config, &job).is_err());
+        assert!(!outside.join("key").exists());
+    }
+
+    #[test]
+    fn local_refreshed_credential_is_not_written_back() {
+        let (directory, mut config, connection, job) = fixture();
+        config.deployment = DeploymentKind::Local;
+        materialize(&connection, &config, &job).unwrap();
+        fs::write(
+            directory.path().join("homes/job-1@1/pi/key"),
+            b"synthetic-refresh",
+        )
+        .unwrap();
+        super::revoke(&connection, &config, &job).unwrap();
+        assert_eq!(
+            super::grant_for(&connection, &job)
+                .unwrap()
+                .unwrap()
+                .refreshed_in_attempt,
+            Some(true)
+        );
+        assert_eq!(
+            fs::read(directory.path().join("cache/pi/key")).unwrap(),
+            SECRET
+        );
+        let doctor = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+        assert!(fs::read_to_string(&doctor)
+            .unwrap()
+            .contains("credential_refreshed_in_attempt"));
+        for path in [
+            directory.path().join("state.db"),
+            directory.path().join("state.db-wal"),
+            doctor,
+        ] {
+            if path.exists() {
+                let bytes = fs::read(path).unwrap();
+                assert!(!bytes.windows(SECRET.len()).any(|window| window == SECRET));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "需要 Linux root 與 CI 池帳號；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_lease_owns_granted_files() {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(super::current_uid(), Some(0));
+        let (directory, mut config, connection, job) = fixture();
+        config.deployment = DeploymentKind::Local;
+        materialize(&connection, &config, &job).unwrap();
+        let parent = directory.path().join("homes/job-1@1/pi");
+        let key = parent.join("key");
+        let file_metadata = fs::metadata(&key).unwrap();
+        let dir_metadata = fs::metadata(&parent).unwrap();
+        assert_eq!(file_metadata.uid(), 39999);
+        assert_eq!(dir_metadata.uid(), 39999);
+        assert_eq!(file_metadata.mode() & 0o777, 0o600);
+        assert_eq!(dir_metadata.mode() & 0o777, 0o700);
+        super::revoke(&connection, &config, &job).unwrap();
+        assert!(!key.exists());
+        assert!(!super::digest_path(&config, &job).exists());
+    }
+
+    #[test]
     fn local_lease_materializes_credential() {
         let (directory, mut config, connection, job) = fixture();
         config.deployment = DeploymentKind::Local;

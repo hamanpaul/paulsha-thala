@@ -2852,7 +2852,9 @@ mod tests {
         let mut config = core_lock_config(directory.path());
         config.managed_release = true;
         config.paths.release_root = directory.path().to_string_lossy().into_owned();
-        let digest = Digest::of(b"fixture binary");
+        let fixture = directory.path().join("fixture");
+        fs::write(&fixture, b"fixture binary").unwrap();
+        let digest = sha256(&fixture).unwrap();
         let id = ReleaseId(digest.to_string()[..16].into());
         let release = release_dir(&config, &id).unwrap();
         fs::create_dir(&release).unwrap();

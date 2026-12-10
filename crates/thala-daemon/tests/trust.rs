@@ -2415,3 +2415,76 @@ fn a3_13_cargo_test_parallelism_cap_defaults_keeps_and_rejects() {
         assert!(split_cargo_test_args(command).is_err(), "{command}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires root and the CI persona users"]
+fn managed_local_uid_git_layout_preserves_objects_and_rejects_replacements() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.managed_release = true;
+    let git = runtime.repo_dir.join(".git");
+    let worktrees = git.join("worktrees");
+    let backups = Path::new(&runtime.paths.state_dir).join("backups");
+    fs::remove_dir_all(&worktrees).unwrap();
+    if backups.exists() {
+        fs::remove_dir_all(&backups).unwrap();
+    }
+    let objects = git.join("objects");
+    let before = fs::symlink_metadata(&objects).unwrap();
+    for _ in 0..2 {
+        thala_daemon::layout::ensure_missing(&config).unwrap();
+    }
+    for (path, mode) in [(&worktrees, 0o755), (&backups, 0o700)] {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        assert_eq!(
+            (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
+            (common::TEST_CORE_UID, common::TEST_CORE_GID, mode)
+        );
+    }
+    assert!(worktrees.join(".keep/locked").is_file());
+    let after = fs::symlink_metadata(&objects).unwrap();
+    assert_eq!(
+        (before.uid(), before.gid(), before.mode()),
+        (after.uid(), after.gid(), after.mode())
+    );
+    let refs = git.join("refs");
+    fs::set_permissions(&refs, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(thala_daemon::layout::ensure_missing(&config)
+        .unwrap_err()
+        .to_string()
+        .contains("refs"));
+    assert_eq!(fs::metadata(&refs).unwrap().mode() & 0o7777, 0o775);
+    fs::set_permissions(&refs, fs::Permissions::from_mode(0o750)).unwrap();
+    let hooks = git.join("hooks");
+    thala_daemon::platform::unix::set_owner(&hooks, common::TEST_JOB_UID, common::TEST_JOB_GID)
+        .unwrap();
+    assert!(thala_daemon::layout::ensure_missing(&config)
+        .unwrap_err()
+        .to_string()
+        .contains("hooks"));
+    assert_eq!(fs::metadata(&hooks).unwrap().uid(), common::TEST_JOB_UID);
+    thala_daemon::platform::unix::set_owner(&hooks, common::TEST_CORE_UID, common::TEST_CORE_GID)
+        .unwrap();
+    fs::remove_dir(&backups).unwrap();
+    let target = runtime.root.path().join("backup-target");
+    fs::create_dir(&target).unwrap();
+    symlink(&target, &backups).unwrap();
+    assert!(thala_daemon::layout::ensure_missing(&config)
+        .unwrap_err()
+        .to_string()
+        .contains("backups"));
+    assert!(fs::symlink_metadata(&backups)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    config.managed_release = false;
+    fs::set_permissions(&refs, fs::Permissions::from_mode(0o775)).unwrap();
+    thala_daemon::layout::ensure_missing(&config).unwrap();
+    assert_eq!(fs::metadata(&refs).unwrap().mode() & 0o7777, 0o775);
+    assert!(fs::symlink_metadata(&backups)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}

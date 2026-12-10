@@ -108,7 +108,37 @@ fn managed_local_daemon_initializes_and_runs_selected_core_then_refuses_missing_
         fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
         fs::canonicalize(releases.join("current/thala-core")).unwrap()
     );
+    let args = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let args: Vec<_> = args.split(|byte| *byte == 0).collect();
+    assert!(args
+        .windows(2)
+        .any(|pair| pair[0] == b"--daemon-protocol" && pair[1] == b"1"));
+    assert!(thala_daemon::release::current_compatible(&config));
     drop(daemon);
+    let installed_manifest = releases.join("current/manifest.json");
+    fs::set_permissions(&installed_manifest, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut incompatible = manifest.clone();
+    incompatible.daemon_protocol = 999;
+    fs::write(
+        &installed_manifest,
+        serde_json::to_vec(&incompatible).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&installed_manifest, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(!thala_daemon::release::current_compatible(&config));
+    let mut refused = spawn();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = refused.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon 未拒絕不相容的 release");
+        thread::sleep(Duration::from_millis(25));
+    }
+    fs::set_permissions(&installed_manifest, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&installed_manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::set_permissions(&installed_manifest, fs::Permissions::from_mode(0o444)).unwrap();
     fs::remove_file(releases.join("current")).unwrap();
     let mut daemon = spawn();
     let deadline = Instant::now() + Duration::from_secs(15);

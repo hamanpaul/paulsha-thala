@@ -1020,7 +1020,12 @@ pub(crate) fn runtime_facts(
 }
 fn install_builtin_image(config: &DaemonConfig) -> io::Result<(ReleaseManifestRecord, BuildId)> {
     let paths = crate::release_seed::builtin_paths(config);
-    crate::release_seed::install_image(&paths.releases, &paths.builtin, &paths.core, Some((0, 0)))
+    crate::release_seed::install_image(
+        &paths.releases,
+        &paths.builtin,
+        &paths.core,
+        crate::release_seed::builtin_owner(config)?,
+    )
 }
 fn terminal(state: PromotionStateKind) -> bool {
     matches!(
@@ -1146,6 +1151,9 @@ fn consider_image(
             {
                 return Ok(());
             }
+        }
+        if config.deployment == DeploymentKind::Local {
+            return Err(invalid("current release missing or incompatible"));
         }
     }
     if active_promotion(connection)?.is_none() {
@@ -2676,6 +2684,34 @@ mod tests {
         assert!(!current_compatible(&config));
         let mut command = Command::new("unused");
         assert!(prepare_core(&config, &mut command).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_startup_preserves_pending_promotion_without_probe_uid() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.paths.release_root = directory.path().to_string_lossy().into_owned();
+        config.managed_release = true;
+        config.release_probe_uid = None;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        release_row(&connection, "to", 6);
+        create_promotion(
+            &connection,
+            &config,
+            PromotionId("resume".into()),
+            ReleaseId("to".into()),
+            Digest::of(b"fixture"),
+            "fixture".into(),
+        )
+        .unwrap();
+        startup(&config, &connection).unwrap();
+        assert!(owns_core(&connection).unwrap());
+        config.deployment = DeploymentKind::Container;
+        assert!(startup(&config, &connection)
+            .unwrap_err()
+            .to_string()
+            .contains("release_probe_uid required"));
     }
 
     #[cfg(unix)]

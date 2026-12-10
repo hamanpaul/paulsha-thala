@@ -43,7 +43,7 @@ pub fn seed_builtin(config: &DaemonConfig) -> io::Result<(ReleaseManifestRecord,
 
 /// builtin release 的擁有者：容器與 UID 隔離（root 且 core_uid、persona_uids 齊全）為 (0, 0)；
 /// 同 UID 模式為執行 UID／GID（目錄與檔案仍去除寫入位元，見 `validate_release_directory`）。
-fn builtin_owner(config: &DaemonConfig) -> io::Result<Option<(u32, u32)>> {
+pub(crate) fn builtin_owner(config: &DaemonConfig) -> io::Result<Option<(u32, u32)>> {
     #[cfg(unix)]
     {
         Ok(Some(builtin_owner_for(

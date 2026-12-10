@@ -1992,16 +1992,18 @@ mod direct_process {
         result.sort_by_key(|p| p.pid);
         Ok(result)
     }
-    pub(super) fn signal_checked_at(
+    pub(super) fn signal_checked_at<H>(
         root: &Path,
         uid: u32,
         group: &Path,
         process: &Process,
-        mut signal: impl FnMut(u32) -> io::Result<()>,
+        mut open: impl FnMut(u32) -> io::Result<H>,
+        mut signal: impl FnMut(H) -> io::Result<()>,
     ) -> io::Result<()> {
         if process.class != ProcessClass::Inside {
             return Ok(());
         }
+        let handle = open(process.pid)?;
         let Ok((uids, state, start)) = identity(root, process.pid) else {
             return Ok(());
         };
@@ -2014,7 +2016,30 @@ mod direct_process {
         {
             return Ok(());
         }
-        signal(process.pid)
+        signal(handle)
+    }
+
+    pub(super) fn signal_process(
+        root: &Path,
+        uid: u32,
+        group: &Path,
+        process: &Process,
+    ) -> io::Result<()> {
+        use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
+        signal_checked_at(
+            root,
+            uid,
+            group,
+            process,
+            |pid| {
+                let pid = i32::try_from(pid)
+                    .ok()
+                    .and_then(Pid::from_raw)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PID 超出範圍"))?;
+                pidfd_open(pid, PidfdFlags::empty()).map_err(Into::into)
+            },
+            |fd| pidfd_send_signal(fd, Signal::KILL).map_err(Into::into),
+        )
     }
 }
 #[cfg(all(test, target_os = "linux"))]
@@ -2521,17 +2546,49 @@ mod tests {
         );
         let mut sent = Vec::new();
         for process in &processes {
-            signal_checked_at(path, 42, &group, process, |pid| {
-                sent.push(pid);
-                Ok(())
-            })
+            signal_checked_at(
+                path,
+                42,
+                &group,
+                process,
+                |pid| Ok(pid),
+                |handle| {
+                    sent.push(handle);
+                    Ok(())
+                },
+            )
             .unwrap();
         }
         assert_eq!(sent, vec![1]);
-        for (uid, start, cg) in [(42, 11, "/a/b"), (43, 10, "/a/b"), (42, 10, "/else")] {
+        for (uid, start, cg) in [(42, 11, "/a/b/c"), (43, 10, "/a/b/c"), (42, 10, "/else")] {
             write(1, uid, 'S', start, Some(cg));
-            signal_checked_at(path, 42, &group, &processes[0], |_| panic!("不應送訊號")).unwrap();
+            signal_checked_at(
+                path,
+                42,
+                &group,
+                &processes[0],
+                |pid| Ok(pid),
+                |_| panic!("不應送訊號"),
+            )
+            .unwrap();
         }
+        write(1, 42, 'S', 10, Some("/a/b/c"));
+        let mut sent_handle = None;
+        signal_checked_at(
+            path,
+            42,
+            &group,
+            &processes[0],
+            |_| Ok(1234),
+            |handle| {
+                // 核對完成後 PID 已被重用；訊號仍只交給先前取得的 handle。
+                write(1, 99, 'S', 99, Some("/else"));
+                sent_handle = Some(handle);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sent_handle, Some(1234));
     }
 
     fn config_at(root: &Path) -> DaemonConfig {

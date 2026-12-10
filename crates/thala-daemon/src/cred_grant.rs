@@ -1,4 +1,4 @@
-//! 逐 attempt 的憑證授予（規格 §8.4）。容器模式才把快取檔複製到 job HOME。
+//! 逐 attempt 的憑證授予（規格 §8.4），依租約與授予紀錄處理。
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -12,13 +12,10 @@ use thala_domain::job::{
 };
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 
-use crate::config::{DaemonConfig, DeploymentKind};
+use crate::config::DaemonConfig;
 
 /// launch 準備時把授予的憑證物化到 job HOME（§13.5）。
 pub fn materialize(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
-    if config.deployment != DeploymentKind::Container {
-        return Ok(());
-    }
     if lease_pool(connection, job)?.is_some_and(|pool| pool == UidPoolKind::CandidateTest) {
         return Ok(());
     }
@@ -81,9 +78,6 @@ pub fn materialize(connection: &Connection, config: &DaemonConfig, job: &JobRef)
 
 /// 收取交易提交後撤銷授予（§13.5）。刪除失敗保持 materialized，下一輪再試。
 pub fn revoke(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
-    if config.deployment != DeploymentKind::Container {
-        return Ok(());
-    }
     let Some(record) = grant_for(connection, job)? else {
         return Ok(());
     };
@@ -173,9 +167,6 @@ pub(crate) fn revoked(connection: &Connection, job: &JobRef) -> io::Result<bool>
 
 /// 已收取但撤銷未完成的授予，在租約 tick 再試一次。
 pub fn retry_revoke(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
-    if config.deployment != DeploymentKind::Container {
-        return Ok(());
-    }
     let grants = thala_store::facts::load_credential_grants(connection, None)
         .map_err(|error| io::Error::other(error.to_string()))?;
     for grant in grants {
@@ -682,7 +673,7 @@ mod tests {
     use thala_domain::job::JobRef;
 
     use super::{grant_files, materialize, PI_VERTEX_CONVENTIONAL_FILE, PI_WORKSPACE_ID_FILE};
-    use crate::config::DaemonConfig;
+    use crate::config::{DaemonConfig, DeploymentKind};
     use thala_domain::agent::HarnessKind;
     use thala_domain::budget::{BudgetUnitKind, Units};
 
@@ -882,6 +873,79 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn local_without_lease_leaves_no_grant_or_files() {
+        let (directory, mut config, connection, job) = fixture();
+        config.deployment = DeploymentKind::Local;
+        connection.execute("DELETE FROM uid_leases", []).unwrap();
+        materialize(&connection, &config, &job).unwrap();
+        super::revoke(&connection, &config, &job).unwrap();
+        super::retry_revoke(&connection, &config).unwrap();
+        assert!(super::grant_for(&connection, &job).unwrap().is_none());
+        assert!(!directory.path().join("homes").exists());
+        assert!(!directory.path().join("grants").exists());
+    }
+
+    #[test]
+    fn local_revoke_retries_after_removal_failure() {
+        let (directory, mut config, connection, job) = fixture();
+        config.deployment = DeploymentKind::Local;
+        materialize(&connection, &config, &job).unwrap();
+        let key = directory.path().join("homes/job-1@1/pi/key");
+        fs::remove_file(&key).unwrap();
+        fs::create_dir(&key).unwrap();
+        fs::write(key.join("child"), b"fixture").unwrap();
+        connection
+            .execute_batch("INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,acceptance) VALUES('job-1',1,6,'{}','completed','applied'); UPDATE jobs SET terminal_collected=1, state='terminal';")
+            .unwrap();
+        super::revoke(&connection, &config, &job).unwrap();
+        assert_eq!(
+            super::grant_for(&connection, &job).unwrap().unwrap().state,
+            thala_domain::job::CredentialGrantStateKind::Materialized
+        );
+        let doctor =
+            fs::read_to_string(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
+                .unwrap();
+        assert!(doctor.contains("credential_revoke_failed"));
+        fs::remove_dir_all(&key).unwrap();
+        super::retry_revoke(&connection, &config).unwrap();
+        assert!(super::revoked(&connection, &job).unwrap());
+        assert!(!super::digest_path(&config, &job).exists());
+    }
+
+    #[test]
+    fn local_core_defers_revoke_until_retry() {
+        let (directory, mut config, connection, job) = fixture();
+        let uid = super::current_uid().unwrap();
+        if uid == 0 {
+            return;
+        }
+        config.deployment = DeploymentKind::Local;
+        materialize(&connection, &config, &job).unwrap();
+        connection
+            .execute_batch("INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,acceptance) VALUES('job-1',1,6,'{}','completed','applied'); UPDATE jobs SET terminal_collected=1, state='terminal';")
+            .unwrap();
+        config.core_uid = Some((uid, uid));
+        super::revoke(&connection, &config, &job).unwrap();
+        assert!(directory.path().join("homes/job-1@1/pi/key").exists());
+        assert!(!super::revoked(&connection, &job).unwrap());
+        config.core_uid = None;
+        super::retry_revoke(&connection, &config).unwrap();
+        assert!(super::revoked(&connection, &job).unwrap());
+    }
+
+    #[test]
+    fn local_lease_materializes_credential() {
+        let (directory, mut config, connection, job) = fixture();
+        config.deployment = DeploymentKind::Local;
+        materialize(&connection, &config, &job).unwrap();
+        assert!(super::grant_for(&connection, &job).unwrap().is_some());
+        assert_eq!(
+            fs::read(directory.path().join("homes/job-1@1/pi/key")).unwrap(),
+            SECRET
+        );
+    }
+
     #[test]
     fn s17c_5_materialized_grant_rebuilt_after_abandoned_home() {
         let (directory, config, connection, job) = fixture();

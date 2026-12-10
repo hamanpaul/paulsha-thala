@@ -2796,7 +2796,7 @@ fn spawn_core(
             instance,
         ]);
     }
-    if test_core.is_none() && config.deployment == thala_daemon::config::DeploymentKind::Container {
+    if test_core.is_none() && config.seeds_builtin_release() {
         command.args([
             "--daemon-protocol",
             &thala_daemon::release::DAEMON_PROTOCOL.to_string(),

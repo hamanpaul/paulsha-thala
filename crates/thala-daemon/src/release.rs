@@ -1084,7 +1084,7 @@ fn create_promotion(
 }
 
 pub fn startup(config: &DaemonConfig, connection: &Connection) -> io::Result<()> {
-    if config.deployment != DeploymentKind::Container {
+    if !config.seeds_builtin_release() {
         return Ok(());
     }
     let root = Path::new(&config.paths.release_root);
@@ -1097,12 +1097,14 @@ pub fn startup(config: &DaemonConfig, connection: &Connection) -> io::Result<()>
             fs::remove_dir_all(entry.path())?;
         }
     }
-    reap_probe(
-        config
-            .release_probe_uid
-            .ok_or_else(|| invalid("release_probe_uid required"))?
-            .0,
-    )?;
+    if config.deployment == DeploymentKind::Container {
+        reap_probe(
+            config
+                .release_probe_uid
+                .ok_or_else(|| invalid("release_probe_uid required"))?
+                .0,
+        )?;
+    }
     if active_promotion(connection)?.is_some() {
         return Ok(());
     }
@@ -1333,7 +1335,7 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
 }
 
 pub fn current_compatible(config: &DaemonConfig) -> bool {
-    if config.deployment == DeploymentKind::Local {
+    if !config.seeds_builtin_release() {
         return true;
     }
     let check = (|| {
@@ -1368,7 +1370,7 @@ pub fn core_build() -> io::Result<Option<BuildId>> {
 
 /// Validate the exact immutable current release against its stored manifest immediately before spawn.
 pub fn prepare_core(config: &DaemonConfig, command: &mut Command) -> io::Result<()> {
-    if config.deployment != DeploymentKind::Container {
+    if !config.seeds_builtin_release() {
         return Ok(());
     }
     command.args(["--daemon-protocol", &DAEMON_PROTOCOL.to_string()]);
@@ -2663,6 +2665,17 @@ mod tests {
     fn core_lock_config(directory: &Path) -> DaemonConfig {
         let root = directory.to_str().unwrap();
         serde_json::from_value(serde_json::json!({"paths":{"state_dir":root,"state_db":format!("{root}/state.db"),"runtime_root":root,"worktree_root":root,"isolation_root":root,"job_home_root":root,"skill_mount_root":root,"skills_root":root,"skill_cache_root":root,"credential_source_home":root,"monitor_endpoint":root},"repo_dir":root,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":1,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":1,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{}})).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_requires_a_compatible_current_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        assert!(!current_compatible(&config));
+        let mut command = Command::new("unused");
+        assert!(prepare_core(&config, &mut command).is_err());
     }
 
     #[cfg(unix)]

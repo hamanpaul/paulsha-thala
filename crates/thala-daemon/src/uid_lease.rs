@@ -2579,6 +2579,35 @@ mod tests {
         assert_eq!(sent_handle, Some(1234));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_process_rechecks_identity_after_open() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("12");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("status"), "State: S\nUid: 42 42 42 42\n").unwrap();
+        fs::write(
+            dir.join("stat"),
+            format!("12 (test) S {} 10", vec!["0"; 18].join(" ")),
+        )
+        .unwrap();
+        fs::write(dir.join("cgroup"), "0::/a/b\n").unwrap();
+        let group = Path::new("/a/b");
+        let processes = classify_processes_at(root.path(), 42, group).unwrap();
+        signal_checked_at(
+            root.path(),
+            42,
+            group,
+            &processes[0],
+            |_| {
+                fs::write(dir.join("status"), "State: S\nUid: 43 43 43 43\n")?;
+                Ok(())
+            },
+            |_| panic!("程序身分變更後不得送訊號"),
+        )
+        .unwrap();
+    }
+
     fn config_at(root: &Path) -> DaemonConfig {
         let mut paths = crate::config::runtime_paths_from(root, root);
         paths.state_dir = root.join("state").display().to_string();

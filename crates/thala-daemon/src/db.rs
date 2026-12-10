@@ -312,7 +312,7 @@ pub(crate) fn managed_local_uid(config: &DaemonConfig) -> io::Result<Option<(u32
     managed_local_uid_with_root(config, root)
 }
 
-fn managed_local_uid_with_root(
+pub(crate) fn managed_local_uid_with_root(
     config: &DaemonConfig,
     root: bool,
 ) -> io::Result<Option<(u32, u32)>> {

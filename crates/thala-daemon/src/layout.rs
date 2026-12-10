@@ -49,7 +49,19 @@ fn ensure_local_state(path: &Path, core: (u32, u32)) -> io::Result<()> {
 
 /// Startup step 4 (§5.2): retain the non-bare repository layout selected by O-24.
 pub fn ensure_missing(config: &DaemonConfig) -> io::Result<()> {
-    if let Some(core) = crate::db::managed_local_uid(config)? {
+    ensure_missing_with_owner(config, crate::db::managed_local_uid(config)?)
+}
+
+#[cfg(test)]
+fn ensure_missing_with_root(config: &DaemonConfig, root: bool) -> io::Result<()> {
+    ensure_missing_with_owner(
+        config,
+        crate::db::managed_local_uid_with_root(config, root)?,
+    )
+}
+
+fn ensure_missing_with_owner(config: &DaemonConfig, owner: Option<(u32, u32)>) -> io::Result<()> {
+    if let Some(core) = owner {
         return ensure_managed_local_state(Path::new(&config.paths.state_dir), core);
     }
     if config.deployment != DeploymentKind::Container {
@@ -660,7 +672,26 @@ mod tests {
                 )
             })
             .collect();
-        super::ensure_managed_local_state(&state, owner()).unwrap();
+        let mut config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": crate::config::runtime_paths_from(root.path(), root.path()),
+            "repo_dir": root.path().join("repo"),
+            "harness_tables": [], "persona_uids": {},
+            "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600, "job_timeout_secs": {},
+            "gate_timeout_secs": 1, "straggler_grace_secs": 1, "kill_grace_secs": 1,
+            "retention_secs": 1, "tick_interval_ms": 10, "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {},
+            "deployment": "local", "managed_release": true
+        }))
+        .unwrap();
+        config.paths.state_dir = state.to_string_lossy().into_owned();
+        config.core_uid = Some(owner());
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, owner());
+        super::ensure_missing_with_root(&config, true).unwrap();
+        assert_eq!(mode_of(&state.join("backups")), 0o700);
         let after: Vec<_> = paths
             .iter()
             .map(|path| {

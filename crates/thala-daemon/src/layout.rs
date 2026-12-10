@@ -52,7 +52,7 @@ pub fn ensure_missing(config: &DaemonConfig) -> io::Result<()> {
     ensure_missing_with_owner(config, crate::db::managed_local_uid(config)?)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn ensure_missing_with_root(config: &DaemonConfig, root: bool) -> io::Result<()> {
     ensure_missing_with_owner(
         config,

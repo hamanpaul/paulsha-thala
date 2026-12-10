@@ -688,6 +688,32 @@ mod tests {
         fixture_for("pi")
     }
 
+    fn fixture_deployment(
+        deployment: DeploymentKind,
+    ) -> (
+        tempfile::TempDir,
+        DaemonConfig,
+        thala_store::connection::StoreConnectionReceipt,
+        JobRef,
+    ) {
+        let (directory, mut config, connection, job) = fixture();
+        config.deployment = deployment;
+        (directory, config, connection, job)
+    }
+
+    fn assert_no_secret(directory: &tempfile::TempDir, config: &DaemonConfig) {
+        for path in [
+            directory.path().join("state.db"),
+            directory.path().join("state.db-wal"),
+            Path::new(&config.paths.state_dir).join("daemon-doctor.json"),
+        ] {
+            if path.exists() {
+                let bytes = fs::read(path).unwrap();
+                assert!(!bytes.windows(SECRET.len()).any(|window| window == SECRET));
+            }
+        }
+    }
+
     fn fixture_for(
         harness: &str,
     ) -> (
@@ -874,6 +900,23 @@ mod tests {
         }
     }
     #[test]
+    fn local_missing_cache_records_credential_not_copied() {
+        let (directory, config, connection, job) = fixture_deployment(DeploymentKind::Local);
+        fs::remove_file(directory.path().join("cache/pi/key")).unwrap();
+        materialize(&connection, &config, &job).unwrap();
+        assert_eq!(
+            super::grant_for(&connection, &job).unwrap().unwrap().state,
+            thala_domain::job::CredentialGrantStateKind::Materialized
+        );
+        assert!(!directory.path().join("homes/job-1@1/pi/key").exists());
+        let doctor =
+            fs::read_to_string(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
+                .unwrap();
+        assert!(doctor.contains("credential_not_copied"));
+        assert_no_secret(&directory, &config);
+    }
+
+    #[test]
     fn local_without_lease_leaves_no_grant_or_files() {
         let (directory, mut config, connection, job) = fixture();
         config.deployment = DeploymentKind::Local;
@@ -1028,122 +1071,163 @@ mod tests {
 
     #[test]
     fn s17c_5_materialized_grant_rebuilt_after_abandoned_home() {
-        let (directory, config, connection, job) = fixture();
-        materialize(&connection, &config, &job).unwrap();
-        let home = directory.path().join("homes/job-1@1");
-        fs::remove_dir_all(&home).unwrap();
-        materialize(&connection, &config, &job).unwrap();
-        assert_eq!(fs::read(home.join("pi/key")).unwrap(), SECRET);
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            let (directory, config, connection, job) = fixture_deployment(deployment);
+            materialize(&connection, &config, &job).unwrap();
+            let home = directory.path().join("homes/job-1@1");
+            fs::remove_dir_all(&home).unwrap();
+            materialize(&connection, &config, &job).unwrap();
+            assert_eq!(fs::read(home.join("pi/key")).unwrap(), SECRET);
+
+            if deployment == DeploymentKind::Local {
+                assert_no_secret(&directory, &config);
+            }
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn s17c_5_materialize_rejects_symlink_parent() {
-        let (directory, config, connection, job) = fixture();
-        let home = directory.path().join("homes/job-1@1");
-        fs::create_dir_all(&home).unwrap();
-        let outside = directory.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, home.join("pi")).unwrap();
-        assert!(materialize(&connection, &config, &job).is_err());
-        assert!(!outside.join("key").exists());
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            let (directory, config, connection, job) = fixture_deployment(deployment);
+            let home = directory.path().join("homes/job-1@1");
+            fs::create_dir_all(&home).unwrap();
+            let outside = directory.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, home.join("pi")).unwrap();
+            assert!(materialize(&connection, &config, &job).is_err());
+            assert!(!outside.join("key").exists());
+
+            if deployment == DeploymentKind::Local {
+                assert_no_secret(&directory, &config);
+            }
+        }
     }
 
     #[test]
     fn s17c_5_credential_revoked_at_harvest_and_reconciled_after_crash() {
-        let (directory, config, connection, job) = fixture();
-        thala_store::write::create_credential_grant(
-            &connection,
-            &thala_domain::job::CredentialGrantId("partial-grant".into()),
-            &job,
-            thala_domain::agent::HarnessKind::Pi,
-            &["pi/key".into()],
-        )
-        .unwrap();
-        let partial = directory.path().join("homes/job-1@1/pi/key");
-        fs::create_dir_all(partial.parent().unwrap()).unwrap();
-        fs::write(&partial, SECRET).unwrap();
-        connection
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            let (directory, config, connection, job) = fixture_deployment(deployment);
+            thala_store::write::create_credential_grant(
+                &connection,
+                &thala_domain::job::CredentialGrantId("partial-grant".into()),
+                &job,
+                thala_domain::agent::HarnessKind::Pi,
+                &["pi/key".into()],
+            )
+            .unwrap();
+            let partial = directory.path().join("homes/job-1@1/pi/key");
+            fs::create_dir_all(partial.parent().unwrap()).unwrap();
+            fs::write(&partial, SECRET).unwrap();
+            connection
             .execute_batch(
                 "INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,acceptance)
             VALUES('job-1',1,6,'{}','completed','applied');
             UPDATE jobs SET terminal_collected=1, state='terminal';",
             )
             .unwrap();
-        super::retry_revoke(&connection, &config).unwrap();
-        assert!(!directory.path().join("homes/job-1@1/pi/key").exists());
-        assert_eq!(
-            super::grant_for(&connection, &job).unwrap().unwrap().state,
-            thala_domain::job::CredentialGrantStateKind::Revoked
-        );
+            super::retry_revoke(&connection, &config).unwrap();
+            assert!(!directory.path().join("homes/job-1@1/pi/key").exists());
+            assert_eq!(
+                super::grant_for(&connection, &job).unwrap().unwrap().state,
+                thala_domain::job::CredentialGrantStateKind::Revoked
+            );
+
+            if deployment == DeploymentKind::Local {
+                assert_no_secret(&directory, &config);
+            }
+        }
     }
 
     #[test]
     fn s17c_5_credential_refreshed_in_attempt_detected_not_written_back() {
-        let (directory, config, connection, job) = fixture();
-        materialize(&connection, &config, &job).unwrap();
-        fs::write(
-            directory.path().join("homes/job-1@1/pi/key"),
-            b"refreshed-key",
-        )
-        .unwrap();
-        super::revoke(&connection, &config, &job).unwrap();
-        let record = super::grant_for(&connection, &job).unwrap().unwrap();
-        assert_eq!(record.refreshed_in_attempt, Some(true));
-        assert_eq!(
-            fs::read(directory.path().join("cache/pi/key")).unwrap(),
-            SECRET
-        );
-        let doctor =
-            fs::read_to_string(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
-                .unwrap();
-        assert!(doctor.contains("credential_refreshed_in_attempt"));
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            let (directory, config, connection, job) = fixture_deployment(deployment);
+            materialize(&connection, &config, &job).unwrap();
+            fs::write(
+                directory.path().join("homes/job-1@1/pi/key"),
+                b"refreshed-key",
+            )
+            .unwrap();
+            super::revoke(&connection, &config, &job).unwrap();
+            let record = super::grant_for(&connection, &job).unwrap().unwrap();
+            assert_eq!(record.refreshed_in_attempt, Some(true));
+            assert_eq!(
+                fs::read(directory.path().join("cache/pi/key")).unwrap(),
+                SECRET
+            );
+            let doctor =
+                fs::read_to_string(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
+                    .unwrap();
+            assert!(doctor.contains("credential_refreshed_in_attempt"));
+
+            if deployment == DeploymentKind::Local {
+                assert_no_secret(&directory, &config);
+            }
+        }
     }
 
     #[test]
     fn s17c_5_revoke_records_false_with_digest_and_none_after_tmpfs_loss() {
-        for lost in [false, true] {
-            let (_directory, config, connection, job) = fixture();
-            materialize(&connection, &config, &job).unwrap();
-            if lost {
-                fs::remove_file(super::digest_path(&config, &job)).unwrap();
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            for lost in [false, true] {
+                let (directory, config, connection, job) = fixture_deployment(deployment);
+                materialize(&connection, &config, &job).unwrap();
+                if lost {
+                    fs::remove_file(super::digest_path(&config, &job)).unwrap();
+                }
+                super::revoke(&connection, &config, &job).unwrap();
+                assert_eq!(
+                    super::grant_for(&connection, &job)
+                        .unwrap()
+                        .unwrap()
+                        .refreshed_in_attempt,
+                    if lost { None } else { Some(false) }
+                );
+                if deployment == DeploymentKind::Local {
+                    assert_no_secret(&directory, &config);
+                }
             }
-            super::revoke(&connection, &config, &job).unwrap();
-            assert_eq!(
-                super::grant_for(&connection, &job)
-                    .unwrap()
-                    .unwrap()
-                    .refreshed_in_attempt,
-                if lost { None } else { Some(false) }
-            );
         }
     }
 
     #[test]
     fn s17d_1_candidate_test_receives_no_credentials() {
-        let (directory, config, connection, job) = fixture();
-        connection
-            .execute("UPDATE uid_leases SET pool='candidate_test'", [])
-            .unwrap();
-        materialize(&connection, &config, &job).unwrap();
-        assert!(super::grant_for(&connection, &job).unwrap().is_none());
-        assert!(!directory.path().join("homes/job-1@1/pi/key").exists());
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            let (directory, config, connection, job) = fixture_deployment(deployment);
+            connection
+                .execute("UPDATE uid_leases SET pool='candidate_test'", [])
+                .unwrap();
+            materialize(&connection, &config, &job).unwrap();
+            assert!(super::grant_for(&connection, &job).unwrap().is_none());
+            assert!(!directory.path().join("homes/job-1@1/pi/key").exists());
+
+            if deployment == DeploymentKind::Local {
+                assert_no_secret(&directory, &config);
+            }
+        }
     }
 
     #[test]
     fn s17c_5_revoke_never_follows_a_job_replaced_credential_parent() {
-        use std::os::unix::fs::symlink;
-        let (directory, config, connection, job) = fixture();
-        materialize(&connection, &config, &job).unwrap();
-        let outside = directory.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("key"), b"must survive").unwrap();
-        let parent = directory.path().join("homes/job-1@1/pi");
-        fs::remove_dir_all(&parent).unwrap();
-        symlink(&outside, &parent).unwrap();
-        super::revoke(&connection, &config, &job).unwrap();
-        assert_eq!(fs::read(outside.join("key")).unwrap(), b"must survive");
-        assert!(parent.symlink_metadata().is_err());
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            use std::os::unix::fs::symlink;
+            let (directory, config, connection, job) = fixture_deployment(deployment);
+            materialize(&connection, &config, &job).unwrap();
+            let outside = directory.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("key"), b"must survive").unwrap();
+            let parent = directory.path().join("homes/job-1@1/pi");
+            fs::remove_dir_all(&parent).unwrap();
+            symlink(&outside, &parent).unwrap();
+            super::revoke(&connection, &config, &job).unwrap();
+            assert_eq!(fs::read(outside.join("key")).unwrap(), b"must survive");
+            assert!(parent.symlink_metadata().is_err());
+
+            if deployment == DeploymentKind::Local {
+                assert_no_secret(&directory, &config);
+            }
+        }
     }
 
     #[test]

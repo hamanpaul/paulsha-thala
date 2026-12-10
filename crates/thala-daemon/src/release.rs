@@ -1145,14 +1145,17 @@ fn consider_image(
                 .map_err(store)?
                 .into_iter()
                 .any(|stored| stored == m);
-            if registered
-                && release_compat(&m, &runtime_facts(connection, config)?)
+            if registered {
+                if release_compat(&m, &runtime_facts(connection, config)?)
                     == ReleaseCompatVerdict::HotSwitch
-            {
-                return Ok(());
+                {
+                    return Ok(());
+                }
+                if config.deployment == DeploymentKind::Local && config.seeds_builtin_release() {
+                    return Err(invalid("current release missing or incompatible"));
+                }
             }
-        }
-        if config.deployment == DeploymentKind::Local {
+        } else if config.deployment == DeploymentKind::Local && config.seeds_builtin_release() {
             return Err(invalid("current release missing or incompatible"));
         }
     }

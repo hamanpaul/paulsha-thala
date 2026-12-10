@@ -23,6 +23,8 @@ use thala_domain::agent::{DiscoverySignalKind, LoginState};
 use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
 use thala_domain::job::LaunchRecord;
+use thala_domain::persona::Persona;
+use thala_domain::scheduling::SchedulingPolicyRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +114,47 @@ pub struct HarnessCommandTable {
     /// Job config files declared by the shipped table. Absent JSON stays valid.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_files: Vec<HarnessConfigFileRecord>,
+}
+
+/// 策略模型未列於 adapter 的支援宣告。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedulingExclusionKind {
+    UnsupportedModel,
+}
+
+/// 計算指定角色的策略候選，並回報未宣告支援的模型。
+pub fn scheduling_candidates(
+    policy: &SchedulingPolicyRecord,
+    tables: &[HarnessCommandTable],
+    persona: Persona,
+) -> (Vec<AgentModel>, Vec<(AgentModel, SchedulingExclusionKind)>) {
+    let mut candidates = Vec::new();
+    let mut excluded = Vec::new();
+    for model in policy
+        .models
+        .iter()
+        .filter(|model| model.personas.contains(&persona))
+    {
+        let supported = tables.iter().any(|table| {
+            let harness = match table.harness {
+                HarnessKind::Claude => "claude",
+                HarnessKind::Codex => "codex",
+                HarnessKind::Agy => "agy",
+                HarnessKind::Pi => "pi",
+                HarnessKind::Copilot => "copilot",
+            };
+            model.agent_model.harness == harness && table.models.contains(&model.agent_model.model)
+        });
+        if supported {
+            candidates.push(model.agent_model.clone());
+        } else {
+            excluded.push((
+                model.agent_model.clone(),
+                SchedulingExclusionKind::UnsupportedModel,
+            ));
+        }
+    }
+    (candidates, excluded)
 }
 
 /// M5（規格 §4.12；S-31）出貨表 additive：job 設定檔。daemon 以 root 寫入 root 擁有、0444 的檔案，
@@ -853,6 +896,52 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn scheduling_candidates_intersect_shipped_support_and_roles() {
+        let policy = thala_domain::scheduling::SchedulingPolicyRecord::parse(include_str!(
+            "../../../../config/scheduling.json"
+        ))
+        .unwrap();
+        let mut tables: Vec<_> = ["claude", "codex", "agy", "copilot", "pi"]
+            .iter()
+            .map(|name| shipped_table(name))
+            .collect();
+        tables
+            .iter_mut()
+            .for_each(|table| table.dispatch_enabled = false);
+        let original = tables.clone();
+        let (candidates, excluded) = scheduling_candidates(&policy, &tables, Persona::Planner);
+        let names: BTreeSet<_> = candidates
+            .iter()
+            .map(|model| model.model.as_str())
+            .collect();
+        assert_eq!(names, BTreeSet::from(["claude-opus-5-5", "gpt-6.1-sol"]));
+        assert!(excluded.is_empty());
+        let (builders, excluded) = scheduling_candidates(&policy, &tables, Persona::Builder);
+        assert!(builders.iter().all(|model| model.harness != "pi"));
+        assert_eq!(
+            excluded
+                .iter()
+                .filter(|(model, reason)| model.harness == "pi"
+                    && *reason == SchedulingExclusionKind::UnsupportedModel)
+                .count(),
+            2
+        );
+        assert_eq!(tables, original);
+        tables
+            .iter_mut()
+            .find(|table| table.harness == HarnessKind::Claude)
+            .unwrap()
+            .models
+            .clear();
+        let (candidates, excluded) = scheduling_candidates(&policy, &tables, Persona::Planner);
+        assert!(candidates.iter().all(|model| model.harness != "claude"));
+        assert!(excluded
+            .iter()
+            .any(|(model, reason)| model.model == "claude-opus-5-5"
+                && *reason == SchedulingExclusionKind::UnsupportedModel));
     }
 
     fn pi_argv_with_provider(provider: &str) -> Vec<String> {

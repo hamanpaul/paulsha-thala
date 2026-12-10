@@ -12,6 +12,7 @@ use thala_domain::job::{LaunchRecord, UidPoolKind};
 use thala_domain::judgment::JudgmentPoint;
 use thala_domain::persona::Persona;
 use thala_domain::resource::ConcurrencyLimitRecord;
+use thala_domain::scheduling::SchedulingPolicyRecord;
 
 /// All daemon paths are supplied by the caller; library code never consults HOME.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +218,9 @@ pub struct DaemonConfig {
     // 容器預設值由 docker/generate-default-config.py 寫入（WP12-10）。
     #[serde(default)]
     pub capability_tiers: Option<CapabilityTierSetRecord>,
+    /// 可選的調度策略；缺少時維持既有行為。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduling_policy: Option<SchedulingPolicyRecord>,
     #[serde(default)]
     pub reviewer_tier_rule: ReviewerTierRuleKind,
     /// M5 judgment shadow 開關；容器預設值由預設設定產生器提供。
@@ -568,6 +572,11 @@ impl DaemonConfig {
         self.validate_windows_toolchain_paths(&[])?;
         if let Some(reason) = api_profiles_config_error(&self.api_profiles) {
             return Err(invalid_config(reason));
+        }
+        if let Some(policy) = &self.scheduling_policy {
+            policy
+                .validate()
+                .map_err(|error| invalid_config(error.to_string()))?;
         }
         if let Some(tiers) = &self.capability_tiers {
             validate_capability_tiers(tiers)?;
@@ -1320,6 +1329,35 @@ mod tests {
         let path = directory.join("daemon.json");
         std::fs::write(&path, serde_json::to_vec(raw).unwrap()).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduling_policy_loads_validates_and_preserves_legacy() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut raw = legacy_config_json();
+        let path = write_config_file(directory.path(), &raw);
+        let legacy = load_config(&path).unwrap();
+        assert!(legacy.scheduling_policy.is_none());
+        assert!(serde_json::to_value(&legacy)
+            .unwrap()
+            .get("scheduling_policy")
+            .is_none());
+        let policy: Value =
+            serde_json::from_str(include_str!("../../../config/scheduling.json")).unwrap();
+        raw["scheduling_policy"] = policy;
+        let path = write_config_file(directory.path(), &raw);
+        let loaded = load_config(&path).unwrap();
+        assert_eq!(
+            loaded.scheduling_policy.unwrap().revision,
+            "owner-2026-12-07-r1"
+        );
+        raw["scheduling_policy"]["revision"] = json!("");
+        let path = write_config_file(directory.path(), &raw);
+        assert_eq!(
+            load_config(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

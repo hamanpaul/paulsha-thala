@@ -1462,6 +1462,7 @@ pub(super) fn daemon_config(
         concurrency_limits: None,
         quality_prompt_revision: "test".to_owned(),
         capability_tiers: None,
+        scheduling_policy: None,
         reviewer_tier_rule: Default::default(),
         shadow_recording: false,
         judgment_providers: Vec::new(),

@@ -2684,14 +2684,31 @@ mod tests {
         };
         let current = crate::platform::unix::current_uid_gid();
         assert_eq!(run(&config), format!("{}\n{}\n", current.0, current.1));
-        if crate::platform::unix::is_root() {
-            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
-            config.core_uid = Some((23003, 23004));
-            config
-                .persona_uids
-                .insert(thala_domain::persona::Persona::Builder, (23001, 23002));
-            assert_eq!(run(&config), "23003\n23004\n");
-        }
+    }
+
+    // CI root-mode 先建立專屬帳號；主機第 14 步須先確認 UID 與 GID 專屬。
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "需要 root 與已確認專屬的 CI Core UID/GID 23003"]
+    fn managed_local_core_command_uses_isolated_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(crate::platform::unix::is_root());
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let executable = directory.path().join("identity");
+        fs::write(&executable, "#!/bin/sh\n/usr/bin/id -u\n/usr/bin/id -g\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        config.core_uid = Some((23003, 23003));
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (23001, 23004));
+        let output = core_command(&config, Path::new("fixture"), &executable)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "23003\n23003\n");
     }
 
     #[cfg(unix)]

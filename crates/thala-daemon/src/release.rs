@@ -1515,6 +1515,14 @@ fn core_lock_free(config: &DaemonConfig) -> io::Result<bool> {
             None
         },
     )?;
+    #[cfg(unix)]
+    if config.seeds_builtin_release() && crate::db::initialization_owner(config)?.is_none() {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        if (metadata.uid(), metadata.gid()) != crate::platform::unix::current_uid_gid() {
+            return Err(invalid("core.lock owner mismatch"));
+        }
+    }
     #[cfg(not(unix))]
     let file = OpenOptions::new()
         .read(true)
@@ -2125,8 +2133,9 @@ fn repair_restored_sidecars(config: &DaemonConfig) -> io::Result<()> {
                     use std::os::unix::fs::MetadataExt;
                     let metadata = fs::symlink_metadata(&path)?;
                     if (metadata.uid(), metadata.gid()) != crate::platform::unix::current_uid_gid()
+                        || metadata.mode() & 0o7777 != 0o600
                     {
-                        return Err(invalid("database sidecar owner mismatch"));
+                        return Err(invalid("database sidecar owner or mode mismatch"));
                     }
                 }
                 mode(&path, 0o600)?;
@@ -2701,6 +2710,12 @@ mod tests {
         fs::set_permissions(db, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(validate_restored_owner(&config).is_ok());
         let sidecar = suffix(db, "-wal");
+        fs::write(&sidecar, b"fixture").unwrap();
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(repair_restored_sidecars(&config).is_err());
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(repair_restored_sidecars(&config).is_ok());
+        fs::remove_file(&sidecar).unwrap();
         symlink(db, &sidecar).unwrap();
         assert!(repair_restored_sidecars(&config).is_err());
     }

@@ -2824,6 +2824,111 @@
       },
       "before_tokens": "# [ test ] fn c5_container_image_default_config_codex_argv_is_danger_full_access ( ) { let temp = tempfile : : tempdir ( ) . unwrap ( ) ; let output = temp . path ( ) . join ( \"daemon.json\" ) ; let root = std : : path : : Path : : new ( env ! ( \"CARGO_MANIFEST_DIR\" ) ) . join ( \"../..\" ) ; let result = Command : : new ( \"python3\" ) . arg ( root . join ( \"docker/generate-default-config.py\" ) ) . arg ( root . join ( \"crates/thala-daemon/harness\" ) ) . arg ( & output ) . output ( ) . unwrap ( ) ; assert ! ( result . status . success ( ) , \"{}\" , String : : from_utf8_lossy ( & result . stderr ) ) ; let config = thala_daemon : : config : : load_config ( & output ) . expect ( \"default config loads\" ) ; assert_eq ! ( config . deployment , DeploymentKind : : Container ) ; let table = config . harness_tables . iter ( ) . find ( | t | t . harness = = HarnessKind : : Codex ) . unwrap ( ) ; assert ! ( table . launch_argv . iter ( ) . any ( | a | a = = \"danger-full-access\" ) ) ; assert ! ( ! table . launch_argv . iter ( ) . any ( | a | a = = \"workspace-write\" ) ) ; let ( argv , _home ) = render_codex_argv ( table ) ; assert_eq ! ( sandbox_value ( & argv ) , [ \"danger-full-access\" ] , \"{argv:?}\" ) ; assert ! ( ! argv . iter ( ) . any ( | a | a . contains ( \"workspace-write\" ) ) ) ; assert ! ( ! argv . iter ( ) . any ( | a | a . contains ( \"dangerously-bypass\" ) ) ) ; assert_eq ! ( argv . last ( ) . map ( String : : as_str ) , Some ( \"-\" ) ) ; let shipped = common : : discovery : : harness_tables ( ) . unwrap ( ) ; for other in config . harness_tables . iter ( ) . filter ( | t | t . harness ! = HarnessKind : : Codex ) { let original = shipped . iter ( ) . find ( | t | t . harness = = other . harness ) . unwrap ( ) ; assert_eq ! ( other . launch_argv , original . launch_argv ) ; } }",
       "after_tokens": "# [ cfg ( target_os = \"linux\" ) ] # [ test ] fn c5_container_image_default_config_codex_argv_is_danger_full_access ( ) { use std : : process : : Command ; use thala_daemon : : config : : DeploymentKind ; let temp = tempfile : : tempdir ( ) . unwrap ( ) ; let output = temp . path ( ) . join ( \"daemon.json\" ) ; let root = std : : path : : Path : : new ( env ! ( \"CARGO_MANIFEST_DIR\" ) ) . join ( \"../..\" ) ; let result = Command : : new ( \"python3\" ) . arg ( root . join ( \"docker/generate-default-config.py\" ) ) . arg ( root . join ( \"crates/thala-daemon/harness\" ) ) . arg ( & output ) . output ( ) . unwrap ( ) ; assert ! ( result . status . success ( ) , \"{}\" , String : : from_utf8_lossy ( & result . stderr ) ) ; let config = thala_daemon : : config : : load_config ( & output ) . expect ( \"default config loads\" ) ; assert_eq ! ( config . deployment , DeploymentKind : : Container ) ; let table = config . harness_tables . iter ( ) . find ( | t | t . harness = = HarnessKind : : Codex ) . unwrap ( ) ; assert ! ( table . launch_argv . iter ( ) . any ( | a | a = = \"danger-full-access\" ) ) ; assert ! ( ! table . launch_argv . iter ( ) . any ( | a | a = = \"workspace-write\" ) ) ; let ( argv , _home ) = render_codex_argv ( table ) ; assert_eq ! ( sandbox_value ( & argv ) , [ \"danger-full-access\" ] , \"{argv:?}\" ) ; assert ! ( ! argv . iter ( ) . any ( | a | a . contains ( \"workspace-write\" ) ) ) ; assert ! ( ! argv . iter ( ) . any ( | a | a . contains ( \"dangerously-bypass\" ) ) ) ; assert_eq ! ( argv . last ( ) . map ( String : : as_str ) , Some ( \"-\" ) ) ; let shipped = common : : discovery : : harness_tables ( ) . unwrap ( ) ; for other in config . harness_tables . iter ( ) . filter ( | t | t . harness ! = HarnessKind : : Codex ) { let original = shipped . iter ( ) . find ( | t | t . harness = = other . harness ) . unwrap ( ) ; assert_eq ! ( other . launch_argv , original . launch_argv ) ; } }"
+    },
+    {
+      "path": "crates/thala-daemon/src/cred_grant.rs",
+      "unit": "tests::s17c_5_credential_refreshed_in_attempt_detected_not_written_back",
+      "candidate_path": "crates/thala-daemon/src/cred_grant.rs",
+      "candidate_unit": "tests::s17c_5_credential_refreshed_in_attempt_detected_not_written_back",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "A3-6 Local UID 2026-12-10；collection=[[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]],[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]]]"
+      },
+      "before_tokens": "# [ test ] fn s17c_5_credential_refreshed_in_attempt_detected_not_written_back ( ) { let ( directory , config , connection , job ) = fixture ( ) ; materialize ( & connection , & config , & job ) . unwrap ( ) ; fs : : write ( directory . path ( ) . join ( \"homes/job-1@1/pi/key\" ) , b\"refreshed-key\" , ) . unwrap ( ) ; super : : revoke ( & connection , & config , & job ) . unwrap ( ) ; let record = super : : grant_for ( & connection , & job ) . unwrap ( ) . unwrap ( ) ; assert_eq ! ( record . refreshed_in_attempt , Some ( true ) ) ; assert_eq ! ( fs : : read ( directory . path ( ) . join ( \"cache/pi/key\" ) ) . unwrap ( ) , SECRET ) ; let doctor = fs : : read_to_string ( Path : : new ( & config . paths . state_dir ) . join ( \"daemon-doctor.json\" ) ) . unwrap ( ) ; assert ! ( doctor . contains ( \"credential_refreshed_in_attempt\" ) ) ; }",
+      "after_tokens": "# [ test ] fn s17c_5_credential_refreshed_in_attempt_detected_not_written_back ( ) { for deployment in [ DeploymentKind : : Container , DeploymentKind : : Local ] { let ( directory , config , connection , job ) = fixture_deployment ( deployment ) ; materialize ( & connection , & config , & job ) . unwrap ( ) ; fs : : write ( directory . path ( ) . join ( \"homes/job-1@1/pi/key\" ) , b\"refreshed-key\" , ) . unwrap ( ) ; super : : revoke ( & connection , & config , & job ) . unwrap ( ) ; let record = super : : grant_for ( & connection , & job ) . unwrap ( ) . unwrap ( ) ; assert_eq ! ( record . refreshed_in_attempt , Some ( true ) ) ; assert_eq ! ( fs : : read ( directory . path ( ) . join ( \"cache/pi/key\" ) ) . unwrap ( ) , SECRET ) ; let doctor = fs : : read_to_string ( Path : : new ( & config . paths . state_dir ) . join ( \"daemon-doctor.json\" ) ) . unwrap ( ) ; assert ! ( doctor . contains ( \"credential_refreshed_in_attempt\" ) ) ; if deployment = = DeploymentKind : : Local { assert_no_secret ( & directory , & config ) ; } } }"
+    },
+    {
+      "path": "crates/thala-daemon/src/cred_grant.rs",
+      "unit": "tests::s17c_5_credential_revoked_at_harvest_and_reconciled_after_crash",
+      "candidate_path": "crates/thala-daemon/src/cred_grant.rs",
+      "candidate_unit": "tests::s17c_5_credential_revoked_at_harvest_and_reconciled_after_crash",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "A3-6 Local UID 2026-12-10；collection=[[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]],[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]]]"
+      },
+      "before_tokens": "# [ test ] fn s17c_5_credential_revoked_at_harvest_and_reconciled_after_crash ( ) { let ( directory , config , connection , job ) = fixture ( ) ; thala_store : : write : : create_credential_grant ( & connection , & thala_domain : : job : : CredentialGrantId ( \"partial-grant\" . into ( ) ) , & job , thala_domain : : agent : : HarnessKind : : Pi , & [ \"pi/key\" . into ( ) ] , ) . unwrap ( ) ; let partial = directory . path ( ) . join ( \"homes/job-1@1/pi/key\" ) ; fs : : create_dir_all ( partial . parent ( ) . unwrap ( ) ) . unwrap ( ) ; fs : : write ( & partial , SECRET ) . unwrap ( ) ; connection . execute_batch ( \"INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,acceptance)\n            VALUES('job-1',1,6,'{}','completed','applied');\n            UPDATE jobs SET terminal_collected=1, state='terminal';\" , ) . unwrap ( ) ; super : : retry_revoke ( & connection , & config ) . unwrap ( ) ; assert ! ( ! directory . path ( ) . join ( \"homes/job-1@1/pi/key\" ) . exists ( ) ) ; assert_eq ! ( super : : grant_for ( & connection , & job ) . unwrap ( ) . unwrap ( ) . state , thala_domain : : job : : CredentialGrantStateKind : : Revoked ) ; }",
+      "after_tokens": "# [ test ] fn s17c_5_credential_revoked_at_harvest_and_reconciled_after_crash ( ) { for deployment in [ DeploymentKind : : Container , DeploymentKind : : Local ] { let ( directory , config , connection , job ) = fixture_deployment ( deployment ) ; thala_store : : write : : create_credential_grant ( & connection , & thala_domain : : job : : CredentialGrantId ( \"partial-grant\" . into ( ) ) , & job , thala_domain : : agent : : HarnessKind : : Pi , & [ \"pi/key\" . into ( ) ] , ) . unwrap ( ) ; let partial = directory . path ( ) . join ( \"homes/job-1@1/pi/key\" ) ; fs : : create_dir_all ( partial . parent ( ) . unwrap ( ) ) . unwrap ( ) ; fs : : write ( & partial , SECRET ) . unwrap ( ) ; connection . execute_batch ( \"INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,acceptance)\n            VALUES('job-1',1,6,'{}','completed','applied');\n            UPDATE jobs SET terminal_collected=1, state='terminal';\" , ) . unwrap ( ) ; super : : retry_revoke ( & connection , & config ) . unwrap ( ) ; assert ! ( ! directory . path ( ) . join ( \"homes/job-1@1/pi/key\" ) . exists ( ) ) ; assert_eq ! ( super : : grant_for ( & connection , & job ) . unwrap ( ) . unwrap ( ) . state , thala_domain : : job : : CredentialGrantStateKind : : Revoked ) ; if deployment = = DeploymentKind : : Local { assert_no_secret ( & directory , & config ) ; } } }"
+    },
+    {
+      "path": "crates/thala-daemon/src/cred_grant.rs",
+      "unit": "tests::s17c_5_materialize_rejects_symlink_parent",
+      "candidate_path": "crates/thala-daemon/src/cred_grant.rs",
+      "candidate_unit": "tests::s17c_5_materialize_rejects_symlink_parent",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "A3-6 Local UID 2026-12-10；collection=[[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]],[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]]]"
+      },
+      "before_tokens": "# [ cfg ( unix ) ] # [ test ] fn s17c_5_materialize_rejects_symlink_parent ( ) { let ( directory , config , connection , job ) = fixture ( ) ; let home = directory . path ( ) . join ( \"homes/job-1@1\" ) ; fs : : create_dir_all ( & home ) . unwrap ( ) ; let outside = directory . path ( ) . join ( \"outside\" ) ; fs : : create_dir ( & outside ) . unwrap ( ) ; std : : os : : unix : : fs : : symlink ( & outside , home . join ( \"pi\" ) ) . unwrap ( ) ; assert ! ( materialize ( & connection , & config , & job ) . is_err ( ) ) ; assert ! ( ! outside . join ( \"key\" ) . exists ( ) ) ; }",
+      "after_tokens": "# [ cfg ( unix ) ] # [ test ] fn s17c_5_materialize_rejects_symlink_parent ( ) { for deployment in [ DeploymentKind : : Container , DeploymentKind : : Local ] { let ( directory , config , connection , job ) = fixture_deployment ( deployment ) ; let home = directory . path ( ) . join ( \"homes/job-1@1\" ) ; fs : : create_dir_all ( & home ) . unwrap ( ) ; let outside = directory . path ( ) . join ( \"outside\" ) ; fs : : create_dir ( & outside ) . unwrap ( ) ; std : : os : : unix : : fs : : symlink ( & outside , home . join ( \"pi\" ) ) . unwrap ( ) ; assert ! ( materialize ( & connection , & config , & job ) . is_err ( ) ) ; assert ! ( ! outside . join ( \"key\" ) . exists ( ) ) ; if deployment = = DeploymentKind : : Local { assert_no_secret ( & directory , & config ) ; } } }"
+    },
+    {
+      "path": "crates/thala-daemon/src/cred_grant.rs",
+      "unit": "tests::s17c_5_materialized_grant_rebuilt_after_abandoned_home",
+      "candidate_path": "crates/thala-daemon/src/cred_grant.rs",
+      "candidate_unit": "tests::s17c_5_materialized_grant_rebuilt_after_abandoned_home",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "A3-6 Local UID 2026-12-10；collection=[[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]],[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]]]"
+      },
+      "before_tokens": "# [ test ] fn s17c_5_materialized_grant_rebuilt_after_abandoned_home ( ) { let ( directory , config , connection , job ) = fixture ( ) ; materialize ( & connection , & config , & job ) . unwrap ( ) ; let home = directory . path ( ) . join ( \"homes/job-1@1\" ) ; fs : : remove_dir_all ( & home ) . unwrap ( ) ; materialize ( & connection , & config , & job ) . unwrap ( ) ; assert_eq ! ( fs : : read ( home . join ( \"pi/key\" ) ) . unwrap ( ) , SECRET ) ; }",
+      "after_tokens": "# [ test ] fn s17c_5_materialized_grant_rebuilt_after_abandoned_home ( ) { for deployment in [ DeploymentKind : : Container , DeploymentKind : : Local ] { let ( directory , config , connection , job ) = fixture_deployment ( deployment ) ; materialize ( & connection , & config , & job ) . unwrap ( ) ; let home = directory . path ( ) . join ( \"homes/job-1@1\" ) ; fs : : remove_dir_all ( & home ) . unwrap ( ) ; materialize ( & connection , & config , & job ) . unwrap ( ) ; assert_eq ! ( fs : : read ( home . join ( \"pi/key\" ) ) . unwrap ( ) , SECRET ) ; if deployment = = DeploymentKind : : Local { assert_no_secret ( & directory , & config ) ; } } }"
+    },
+    {
+      "path": "crates/thala-daemon/src/cred_grant.rs",
+      "unit": "tests::s17c_5_revoke_never_follows_a_job_replaced_credential_parent",
+      "candidate_path": "crates/thala-daemon/src/cred_grant.rs",
+      "candidate_unit": "tests::s17c_5_revoke_never_follows_a_job_replaced_credential_parent",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "A3-6 Local UID 2026-12-10；collection=[[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]],[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]]]"
+      },
+      "before_tokens": "# [ test ] fn s17c_5_revoke_never_follows_a_job_replaced_credential_parent ( ) { use std : : os : : unix : : fs : : symlink ; let ( directory , config , connection , job ) = fixture ( ) ; materialize ( & connection , & config , & job ) . unwrap ( ) ; let outside = directory . path ( ) . join ( \"outside\" ) ; fs : : create_dir ( & outside ) . unwrap ( ) ; fs : : write ( outside . join ( \"key\" ) , b\"must survive\" ) . unwrap ( ) ; let parent = directory . path ( ) . join ( \"homes/job-1@1/pi\" ) ; fs : : remove_dir_all ( & parent ) . unwrap ( ) ; symlink ( & outside , & parent ) . unwrap ( ) ; super : : revoke ( & connection , & config , & job ) . unwrap ( ) ; assert_eq ! ( fs : : read ( outside . join ( \"key\" ) ) . unwrap ( ) , b\"must survive\" ) ; assert ! ( parent . symlink_metadata ( ) . is_err ( ) ) ; }",
+      "after_tokens": "# [ test ] fn s17c_5_revoke_never_follows_a_job_replaced_credential_parent ( ) { for deployment in [ DeploymentKind : : Container , DeploymentKind : : Local ] { use std : : os : : unix : : fs : : symlink ; let ( directory , config , connection , job ) = fixture_deployment ( deployment ) ; materialize ( & connection , & config , & job ) . unwrap ( ) ; let outside = directory . path ( ) . join ( \"outside\" ) ; fs : : create_dir ( & outside ) . unwrap ( ) ; fs : : write ( outside . join ( \"key\" ) , b\"must survive\" ) . unwrap ( ) ; let parent = directory . path ( ) . join ( \"homes/job-1@1/pi\" ) ; fs : : remove_dir_all ( & parent ) . unwrap ( ) ; symlink ( & outside , & parent ) . unwrap ( ) ; super : : revoke ( & connection , & config , & job ) . unwrap ( ) ; assert_eq ! ( fs : : read ( outside . join ( \"key\" ) ) . unwrap ( ) , b\"must survive\" ) ; assert ! ( parent . symlink_metadata ( ) . is_err ( ) ) ; if deployment = = DeploymentKind : : Local { assert_no_secret ( & directory , & config ) ; } } }"
+    },
+    {
+      "path": "crates/thala-daemon/src/cred_grant.rs",
+      "unit": "tests::s17c_5_revoke_records_false_with_digest_and_none_after_tmpfs_loss",
+      "candidate_path": "crates/thala-daemon/src/cred_grant.rs",
+      "candidate_unit": "tests::s17c_5_revoke_records_false_with_digest_and_none_after_tmpfs_loss",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "A3-6 Local UID 2026-12-10；collection=[[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]],[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]]]"
+      },
+      "before_tokens": "# [ test ] fn s17c_5_revoke_records_false_with_digest_and_none_after_tmpfs_loss ( ) { for lost in [ false , true ] { let ( _directory , config , connection , job ) = fixture ( ) ; materialize ( & connection , & config , & job ) . unwrap ( ) ; if lost { fs : : remove_file ( super : : digest_path ( & config , & job ) ) . unwrap ( ) ; } super : : revoke ( & connection , & config , & job ) . unwrap ( ) ; assert_eq ! ( super : : grant_for ( & connection , & job ) . unwrap ( ) . unwrap ( ) . refreshed_in_attempt , if lost { None } else { Some ( false ) } ) ; } }",
+      "after_tokens": "# [ test ] fn s17c_5_revoke_records_false_with_digest_and_none_after_tmpfs_loss ( ) { for deployment in [ DeploymentKind : : Container , DeploymentKind : : Local ] { for lost in [ false , true ] { let ( directory , config , connection , job ) = fixture_deployment ( deployment ) ; materialize ( & connection , & config , & job ) . unwrap ( ) ; if lost { fs : : remove_file ( super : : digest_path ( & config , & job ) ) . unwrap ( ) ; } super : : revoke ( & connection , & config , & job ) . unwrap ( ) ; assert_eq ! ( super : : grant_for ( & connection , & job ) . unwrap ( ) . unwrap ( ) . refreshed_in_attempt , if lost { None } else { Some ( false ) } ) ; if deployment = = DeploymentKind : : Local { assert_no_secret ( & directory , & config ) ; } } } }"
+    },
+    {
+      "path": "crates/thala-daemon/src/cred_grant.rs",
+      "unit": "tests::s17d_1_candidate_test_receives_no_credentials",
+      "candidate_path": "crates/thala-daemon/src/cred_grant.rs",
+      "candidate_unit": "tests::s17d_1_candidate_test_receives_no_credentials",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "A3-6 Local UID 2026-12-10；collection=[[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]],[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"cred_grant\",[]],[\"crates/thala-daemon/src/cred_grant.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix))]\"]]]]]"
+      },
+      "before_tokens": "# [ test ] fn s17d_1_candidate_test_receives_no_credentials ( ) { let ( directory , config , connection , job ) = fixture ( ) ; connection . execute ( \"UPDATE uid_leases SET pool='candidate_test'\" , [ ] ) . unwrap ( ) ; materialize ( & connection , & config , & job ) . unwrap ( ) ; assert ! ( super : : grant_for ( & connection , & job ) . unwrap ( ) . is_none ( ) ) ; assert ! ( ! directory . path ( ) . join ( \"homes/job-1@1/pi/key\" ) . exists ( ) ) ; }",
+      "after_tokens": "# [ test ] fn s17d_1_candidate_test_receives_no_credentials ( ) { for deployment in [ DeploymentKind : : Container , DeploymentKind : : Local ] { let ( directory , config , connection , job ) = fixture_deployment ( deployment ) ; connection . execute ( \"UPDATE uid_leases SET pool='candidate_test'\" , [ ] ) . unwrap ( ) ; materialize ( & connection , & config , & job ) . unwrap ( ) ; assert ! ( super : : grant_for ( & connection , & job ) . unwrap ( ) . is_none ( ) ) ; assert ! ( ! directory . path ( ) . join ( \"homes/job-1@1/pi/key\" ) . exists ( ) ) ; if deployment = = DeploymentKind : : Local { assert_no_secret ( & directory , & config ) ; } } }"
     }
   ]
 }

@@ -145,3 +145,47 @@ fn same_uid_flags_are_rejected_when_incomplete_relative_or_combined() {
         assert!(!output.exists(), "{extra:?}");
     }
 }
+
+#[test]
+fn managed_release_requires_same_uid_and_preserves_other_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("managed.json");
+    let root = "/synthetic-managed/data";
+    let run_root = "/synthetic-managed/run";
+    let (_baseline_temp, _baseline_output, baseline) = generate(root, run_root);
+    assert!(baseline.get("managed_release").is_none());
+    let result = run(
+        &output,
+        &[
+            "--same-uid-root",
+            root,
+            "--same-uid-run",
+            run_root,
+            "--managed-release",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut managed: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+    assert_eq!(
+        managed.as_object_mut().unwrap().remove("managed_release"),
+        Some(json!(true))
+    );
+    assert_eq!(managed, baseline);
+    let loaded = thala_daemon::config::load_config(&output).unwrap();
+    assert!(loaded.seeds_builtin_release());
+
+    let rejected = temp.path().join("rejected.json");
+    let result = run(&rejected, &["--managed-release"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--same-uid"));
+    assert!(!rejected.exists());
+
+    let container = temp.path().join("container.json");
+    assert!(run(&container, &[]).status.success());
+    let value: Value = serde_json::from_slice(&std::fs::read(container).unwrap()).unwrap();
+    assert!(value.get("managed_release").is_none());
+}

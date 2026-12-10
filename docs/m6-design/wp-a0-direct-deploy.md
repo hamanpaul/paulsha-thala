@@ -69,6 +69,8 @@ A1 依本次主 agent 指示，將限制的強制程度交 owner 裁決。數字
 | `Local`＋同 UID | daemon、Core 與 job 使用同一個非 root UID。 | 使用獨立布局，不執行 UID 全域掃除。 |
 | `Container`＋UID 隔離 | 沿用 root daemon 與租約池。 | 條件不足時拒絕啟動，不退為同 UID。 |
 
+正式直接部署以產生器 `--managed-release` 輸出 `managed_release: true`，種入 builtin 並讓 Core 從 release 執行；開發與測試用的 Local 不設。
+
 root 啟動器發現 UID 隔離條件不足時，先選定碰撞範圍外的非 root 執行帳號，再以完整的同 UID 設定啟動 runtime。不得讓同 UID job 繼承 root。
 
 無 root 權限的安裝使用目前的非 root UID。安裝器必須先驗證其設定、資料與 run 目錄可用。

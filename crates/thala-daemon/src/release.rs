@@ -930,8 +930,8 @@ fn manifest(config: &DaemonConfig, id: &ReleaseId) -> io::Result<ReleaseManifest
     let path = release_dir(config, id)?;
     crate::release_seed::verify_installed(
         &path,
-        if config.deployment == DeploymentKind::Container {
-            Some((0, 0))
+        if config.seeds_builtin_release() {
+            crate::release_seed::builtin_owner(config)?
         } else {
             None
         },
@@ -1488,13 +1488,13 @@ fn runtime_matches(
         // /proc/PID/exe uses a ptrace access check: the container's root daemon
         // has DAC_OVERRIDE but intentionally lacks SYS_PTRACE. Measure as the
         // Core UID, retaining the exact live-executable digest check.
-        let digest = if config.deployment == DeploymentKind::Container {
-            config
-                .core_uid
-                .ok_or_else(|| invalid("container Core UID missing"))
-                .and_then(|(uid, gid)| {
+        let digest = if config.seeds_builtin_release() {
+            crate::db::initialization_owner(config).and_then(|owner| match owner {
+                Some((uid, gid)) => {
                     crate::platform::unix::run_as_uid(uid, gid, || sha256(&executable))
-                })
+                }
+                None => sha256(&executable),
+            })
         } else {
             sha256(&executable)
         };
@@ -1509,8 +1509,8 @@ fn core_lock_free(config: &DaemonConfig) -> io::Result<bool> {
     #[cfg(unix)]
     let file = crate::platform::unix::open_release_core_lock(
         &path,
-        if config.deployment == DeploymentKind::Container {
-            config.core_uid
+        if config.seeds_builtin_release() {
+            crate::db::initialization_owner(config)?
         } else {
             None
         },
@@ -2092,11 +2092,13 @@ pub fn daemon_schema_range() -> SchemaRangeRecord {
 }
 fn validate_restored_owner(config: &DaemonConfig) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if config.deployment == DeploymentKind::Container {
+    if config.seeds_builtin_release() {
         use std::os::unix::fs::MetadataExt;
+        let owner = crate::db::initialization_owner(config)?
+            .unwrap_or_else(crate::platform::unix::current_uid_gid);
         let metadata = fs::symlink_metadata(&config.paths.state_db)?;
         if !metadata.is_file()
-            || config.core_uid.map(|c| c.0) != Some(metadata.uid())
+            || (metadata.uid(), metadata.gid()) != owner
             || metadata.mode() & 0o7777 != 0o600
         {
             return Err(invalid(
@@ -2109,17 +2111,24 @@ fn validate_restored_owner(config: &DaemonConfig) -> io::Result<()> {
 }
 fn repair_restored_sidecars(config: &DaemonConfig) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if config.deployment == DeploymentKind::Container {
-        let (uid, gid) = config
-            .core_uid
-            .ok_or_else(|| invalid("Core UID required"))?;
+    if config.seeds_builtin_release() {
+        let owner = crate::db::initialization_owner(config)?;
         for tail in ["-wal", "-shm", "-journal"] {
             let path = suffix(Path::new(&config.paths.state_db), tail);
             if path.try_exists()? {
                 if !fs::symlink_metadata(&path)?.is_file() {
                     return Err(invalid("database sidecar is not a regular file"));
                 }
-                crate::platform::unix::set_owner(&path, uid, gid)?;
+                if let Some((uid, gid)) = owner {
+                    crate::platform::unix::set_owner(&path, uid, gid)?;
+                } else {
+                    use std::os::unix::fs::MetadataExt;
+                    let metadata = fs::symlink_metadata(&path)?;
+                    if (metadata.uid(), metadata.gid()) != crate::platform::unix::current_uid_gid()
+                    {
+                        return Err(invalid("database sidecar owner mismatch"));
+                    }
+                }
                 mode(&path, 0o600)?;
             }
         }
@@ -2676,6 +2685,24 @@ mod tests {
     fn core_lock_config(directory: &Path) -> DaemonConfig {
         let root = directory.to_str().unwrap();
         serde_json::from_value(serde_json::json!({"paths":{"state_dir":root,"state_db":format!("{root}/state.db"),"runtime_root":root,"worktree_root":root,"isolation_root":root,"job_home_root":root,"skill_mount_root":root,"skills_root":root,"skill_cache_root":root,"credential_source_home":root,"monitor_endpoint":root},"repo_dir":root,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":1,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":1,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{}})).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_restored_files_require_safe_identity_and_type() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        let db = Path::new(&config.paths.state_db);
+        fs::write(db, b"fixture").unwrap();
+        fs::set_permissions(db, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(validate_restored_owner(&config).is_err());
+        fs::set_permissions(db, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(validate_restored_owner(&config).is_ok());
+        let sidecar = suffix(db, "-wal");
+        symlink(db, &sidecar).unwrap();
+        assert!(repair_restored_sidecars(&config).is_err());
     }
 
     #[cfg(unix)]

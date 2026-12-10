@@ -115,30 +115,20 @@ fn managed_local_daemon_initializes_and_runs_selected_core_then_refuses_missing_
         .any(|pair| pair[0] == b"--daemon-protocol" && pair[1] == b"1"));
     assert!(thala_daemon::release::current_compatible(&config));
     drop(daemon);
-    let installed_manifest = releases.join("current/manifest.json");
-    fs::set_permissions(&installed_manifest, fs::Permissions::from_mode(0o644)).unwrap();
-    let mut incompatible = manifest.clone();
-    incompatible.daemon_protocol = 999;
-    fs::write(
-        &installed_manifest,
-        serde_json::to_vec(&incompatible).unwrap(),
-    )
-    .unwrap();
-    fs::set_permissions(&installed_manifest, fs::Permissions::from_mode(0o444)).unwrap();
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+    connection.pragma_update(None, "user_version", 7).unwrap();
     assert!(!thala_daemon::release::current_compatible(&config));
-    let mut refused = spawn();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(status) = refused.try_wait().unwrap() {
-            assert!(!status.success());
-            break;
-        }
-        assert!(Instant::now() < deadline, "daemon 未拒絕不相容的 release");
-        thread::sleep(Duration::from_millis(25));
-    }
-    fs::set_permissions(&installed_manifest, fs::Permissions::from_mode(0o644)).unwrap();
-    fs::write(&installed_manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    fs::set_permissions(&installed_manifest, fs::Permissions::from_mode(0o444)).unwrap();
+    let error = thala_daemon::release::startup(&config, &connection).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("current release missing or incompatible"),
+        "{error}"
+    );
+    connection.pragma_update(None, "user_version", 6).unwrap();
+    assert!(thala_daemon::release::current_compatible(&config));
+    thala_daemon::release::startup(&config, &connection).unwrap();
+    drop(connection);
     fs::remove_file(releases.join("current")).unwrap();
     let mut daemon = spawn();
     let deadline = Instant::now() + Duration::from_secs(15);

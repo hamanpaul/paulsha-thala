@@ -2123,8 +2123,13 @@ fn repair_restored_sidecars(config: &DaemonConfig) -> io::Result<()> {
         let owner = crate::db::initialization_owner(config)?;
         for tail in ["-wal", "-shm", "-journal"] {
             let path = suffix(Path::new(&config.paths.state_db), tail);
-            if path.try_exists()? {
-                if !fs::symlink_metadata(&path)?.is_file() {
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            {
+                if !metadata.is_file() {
                     return Err(invalid("database sidecar is not a regular file"));
                 }
                 if let Some((uid, gid)) = owner {
@@ -2717,6 +2722,63 @@ mod tests {
         assert!(repair_restored_sidecars(&config).is_ok());
         fs::remove_file(&sidecar).unwrap();
         symlink(db, &sidecar).unwrap();
+        assert!(repair_restored_sidecars(&config).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_manifest_and_lock_enforce_owner_and_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        config.paths.release_root = directory.path().to_string_lossy().into_owned();
+        let fixture = directory.path().join("fixture");
+        fs::write(&fixture, b"fixture binary").unwrap();
+        let digest = sha256(&fixture).unwrap();
+        let id = ReleaseId(digest.to_string()[..16].into());
+        let release = release_dir(&config, &id).unwrap();
+        fs::create_dir(&release).unwrap();
+        let record = ReleaseManifestRecord {
+            format_version: 1,
+            release: id.clone(),
+            source_tree: None,
+            binary_sha256: digest,
+            schema_version: 5,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        let binary = release.join("thala-core");
+        let manifest_path = release.join("manifest.json");
+        fs::write(&binary, b"fixture binary").unwrap();
+        fs::write(&manifest_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::set_permissions(&release, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(manifest(&config, &id).is_ok());
+        for path in [&release, &manifest_path] {
+            let original = fs::metadata(path).unwrap().permissions();
+            let mut writable = original.clone();
+            writable.set_mode(original.mode() | 0o200);
+            fs::set_permissions(path, writable).unwrap();
+            assert!(manifest(&config, &id).is_err());
+            fs::set_permissions(path, original).unwrap();
+        }
+        assert!(core_lock_free(&config).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_rejects_dangling_restored_sidecar() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        let sidecar = suffix(Path::new(&config.paths.state_db), "-wal");
+        std::os::unix::fs::symlink(directory.path().join("missing"), sidecar).unwrap();
         assert!(repair_restored_sidecars(&config).is_err());
     }
 

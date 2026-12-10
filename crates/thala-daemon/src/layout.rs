@@ -634,6 +634,50 @@ fn layout_error(path: &Path, detail: &str) -> io::Error {
 #[cfg(all(test, unix))]
 mod tests {
     #[test]
+    fn managed_local_state_leaves_repository_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let objects = root.path().join("repo/.git/objects");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(&objects).unwrap();
+        let object = objects.join("object");
+        fs::write(&object, b"object").unwrap();
+        let paths = [
+            objects.parent().unwrap(),
+            objects.as_path(),
+            object.as_path(),
+        ];
+        let before: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let metadata = fs::symlink_metadata(path).unwrap();
+                (
+                    metadata.mode(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.ino(),
+                )
+            })
+            .collect();
+        super::ensure_managed_local_state(&state, owner()).unwrap();
+        let after: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let metadata = fs::symlink_metadata(path).unwrap();
+                (
+                    metadata.mode(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.ino(),
+                )
+            })
+            .collect();
+        assert_eq!(before, after);
+        assert_eq!(fs::read(&object).unwrap(), b"object");
+    }
+
+    #[test]
     fn managed_local_state_validates_without_repair() {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state");

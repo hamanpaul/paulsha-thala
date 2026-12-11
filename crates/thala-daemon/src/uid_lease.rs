@@ -1696,7 +1696,25 @@ fn worktree_owned_by_uid(config: &DaemonConfig, uid: u32) -> bool {
     }
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static TEST_RESIDUAL: std::cell::RefCell<Option<(PathBuf, PathBuf)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+fn test_set_residual_root(root: Option<PathBuf>, owned: Option<PathBuf>) {
+    TEST_RESIDUAL.with_borrow_mut(|value| *value = root.zip(owned));
+}
+
 fn residual_count(uid: u32) -> u32 {
+    #[cfg(all(test, unix))]
+    if let Some((root, _)) = TEST_RESIDUAL.with_borrow(Clone::clone) {
+        return if cleanup_owned_paths(&[&root], uid, 100_000, Duration::from_secs(5)).is_ok() {
+            0
+        } else {
+            u32::MAX
+        };
+    }
     if fake_pid_override().is_some() {
         return 0;
     }
@@ -1758,8 +1776,16 @@ fn cleanup_owned_paths(
                     // writable filesystem. The other writable mounts have their own roots.
                     continue;
                 }
+                #[cfg(test)]
+                let owner = TEST_RESIDUAL.with_borrow(|value| match value {
+                    Some((_, owned)) if path == *owned => uid,
+                    Some(_) => uid.wrapping_add(1),
+                    None => metadata.uid(),
+                });
+                #[cfg(not(test))]
+                let owner = metadata.uid();
                 if after_children {
-                    if path != *root && metadata.uid() == uid {
+                    if path != *root && owner == uid {
                         fs::remove_dir(&path)?;
                     }
                     continue;
@@ -1775,7 +1801,7 @@ fn cleanup_owned_paths(
                         }
                         stack.push((entry?.path(), false));
                     }
-                } else if metadata.uid() == uid {
+                } else if owner == uid {
                     fs::remove_file(&path)?;
                 }
             }
@@ -3016,10 +3042,19 @@ mod tests {
         record_exit(&connection);
         let home = Path::new(&config.paths.job_home_root).join("job-1@1");
         fs::create_dir_all(&home).unwrap();
+        let residual = root.path().join("residual");
+        fs::create_dir(&residual).unwrap();
+        let leased = residual.join("leased");
+        let foreign = residual.join("foreign");
+        fs::write(&leased, "leased").unwrap();
+        fs::write(&foreign, "foreign").unwrap();
+        test_set_residual_root(Some(residual.clone()), Some(leased.clone()));
         test_set_live_pids(Some(vec![]));
         assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
             .detail
             .contains("部署外程序"));
+        assert!(leased.exists());
+        assert!(foreign.exists());
         assert!(home.exists());
         fs::remove_dir_all(pid).unwrap();
         tick_local_at(&connection, &config, &proc_root).unwrap();
@@ -3028,6 +3063,9 @@ mod tests {
         tick_local_at(&connection, &config, &proc_root).unwrap();
         test_set_live_pids(None);
         assert!(!home.exists());
+        assert!(!leased.exists());
+        assert!(foreign.exists());
+        test_set_residual_root(None, None);
         assert!(thala_store::facts::load_uid_leases(&connection, false)
             .unwrap()
             .is_empty());

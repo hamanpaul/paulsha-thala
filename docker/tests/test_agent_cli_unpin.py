@@ -31,10 +31,12 @@ class ProductionWiring(unittest.TestCase):
         stage = dockerfile.split('FROM runtime-base AS real-harness', 1)[1].split('FROM runtime-base AS real-tools', 1)[0]
         self.assertNotIn('npm ci', stage)
         for package in ('@openai/codex', '@anthropic-ai/claude-code',
-                        '@anthropic-ai/claude-code-linux-x64',
                         '@earendil-works/pi-coding-agent', '@github/copilot',
-                        '@github/copilot-linux-x64'):
+                        '@github/copilot-linux-${npm_arch}',
+                        '@anthropic-ai/claude-code-linux-${npm_arch}'):
             self.assertIn(package + '@latest', stage)
+        self.assertIn('amd64) npm_arch=x64', stage)
+        self.assertIn('arm64) npm_arch=arm64', stage)
         prod = dockerfile.split('FROM runtime-base AS prod', 1)[1].split('FROM runtime-base AS ci-release', 1)[0]
         self.assertIn('--production', prod)
         self.assertIn('sha256sum', prod)

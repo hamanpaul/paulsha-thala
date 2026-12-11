@@ -64,11 +64,17 @@ fn managed_local_daemon_initializes_and_runs_selected_core_then_refuses_missing_
     .unwrap();
     let config_path = runtime.root.path().join("daemon.json");
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let targets = serde_json::json!({"unix": [runtime.root.path().join("closed.sock")], "tcp": [closed_port.to_string()]}).to_string();
     let spawn = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
         cmd.arg("--config")
             .arg(&config_path)
             .env_clear()
+            .env("THALA_TEST_DOCKER_PROBE_TARGETS", &targets)
             .envs(&config.inherited_env)
             .stdin(Stdio::null())
             .stdout(Stdio::null());

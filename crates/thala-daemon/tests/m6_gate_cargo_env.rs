@@ -233,3 +233,151 @@ fn cargo_environment_proxy_manifest_and_package_cases() {
         }
     }
 }
+
+#[test]
+fn real_cargo_test_runtime_environment_matches_gate() {
+    use std::{collections::BTreeSet, process::Command};
+
+    // 這些是目前刻意不補的 cargo、rustup 與動態連結器環境。
+    const ALLOWED: &[&str] = &[
+        "CARGO_PKG_*",
+        "LD_LIBRARY_PATH",
+        "RUSTUP_*",
+        "RUST_RECURSION_COUNT",
+        "SSL_CERT_*",
+    ];
+    let runtime = common::TestRuntime::new().unwrap();
+    let root = &runtime.repo_dir;
+    let package = root.join("pkga");
+    let dependency = root.join("dependency");
+    for dir in [
+        package.join("src"),
+        package.join("tests"),
+        dependency.join("src"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pkga\", \"dependency\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(package.join("Cargo.toml"), "[package]\nname = \"pkg-a\"\nversion = \"1.2.3-beta.1\"\nedition = \"2021\"\n[dependencies]\ndependency = { path = \"../dependency\" }\n").unwrap();
+    fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname = \"dependency\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        package.join("src/lib.rs"),
+        "pub fn value() -> u8 { dependency::value() }\n",
+    )
+    .unwrap();
+    fs::write(
+        dependency.join("src/lib.rs"),
+        "pub fn value() -> u8 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(package.join("build.rs"), "fn main() { println!(\"cargo:rustc-env=FROM_BUILD_RS=yes\"); println!(\"cargo:rustc-link-search=native={}\", std::env::var(\"OUT_DIR\").unwrap()); }\n").unwrap();
+    fs::write(
+        package.join("tests/environment.rs"),
+        r#"
+#[test]
+fn capture() {
+    assert_eq!(pkg_a::value(), 1);
+    let mut lines = vec![std::env::current_dir().unwrap().to_string_lossy().into_owned()];
+    for (key, value) in std::env::vars() { lines.push(format!("{key}={value}")); }
+    std::fs::write(std::env::var("ENV_OUTPUT").unwrap(), lines.join("\n")).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    let git = thala_git::cli::GitCli::open(root.clone()).unwrap();
+    let baseline = git.tracked_file_baseline(root).unwrap();
+    let runtime_dir = runtime.root.path().join("real-cargo-job");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
+        .unwrap();
+    let direct_output = runtime.root.path().join("direct-env");
+    let gate_output = runtime.root.path().join("gate-env");
+    let mut launch = common::launch_record(
+        &runtime,
+        LaunchKind::Gate {
+            gate: GateIdentity(Digest::of(&"real-cargo-env")),
+            command: "cargo test -p pkg-a --test environment".into(),
+            required_environment: format!("ENV_OUTPUT={}", gate_output.display()),
+            runner: Some(GateRunnerKind::CargoTest),
+        },
+        Vec::new(),
+        BTreeMap::new(),
+        None,
+    );
+    launch.worktree_path = Some(root.to_string_lossy().into_owned());
+    launch.checkout_baseline_digest = Some(Digest::of(&baseline));
+    launch.timeout_secs = 120;
+    let (cargo, rustc) = common::direct_rust_toolchain().expect("需要真實 cargo 與 rustc");
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config
+        .toolchain_executables
+        .insert("cargo".into(), cargo.to_string_lossy().into_owned());
+    config
+        .toolchain_executables
+        .insert("rustc".into(), rustc.to_string_lossy().into_owned());
+    let mut direct = Command::new(&cargo);
+    thala_daemon::wrapper::test_configure_job_environment(&mut direct, &launch, &config).unwrap();
+    direct.env("ENV_OUTPUT", &direct_output);
+    let basic: BTreeSet<_> = direct
+        .get_envs()
+        .filter_map(|(key, value)| value.map(|_| key.to_string_lossy().into_owned()))
+        .collect();
+    let result = direct
+        .args(["test", "-p", "pkg-a", "--test", "environment"])
+        .current_dir(root)
+        .output()
+        .expect("無法執行真實 cargo");
+    assert!(
+        result.status.success(),
+        "真實 cargo test 失敗: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let (exit, _, _, _, _, _) = common::run_gate(&launch, &config, &runtime_dir).unwrap();
+    assert_eq!(exit, Some(0), "{}", common::gate_diagnostics(&runtime_dir));
+    let parse = |path: &std::path::Path| {
+        let contents = fs::read_to_string(path).unwrap();
+        let mut lines = contents.lines();
+        let cwd = lines.next().unwrap().to_owned();
+        let vars: BTreeMap<String, String> = lines
+            .map(|line| {
+                let (key, value) = line.split_once('=').unwrap();
+                (key.to_owned(), value.to_owned())
+            })
+            .collect();
+        (cwd, vars)
+    };
+    let (direct_cwd, direct_env) = parse(&direct_output);
+    let (gate_cwd, gate_env) = parse(&gate_output);
+    assert_eq!(direct_cwd, gate_cwd);
+    let allowed = |key: &str| {
+        ALLOWED.iter().any(|entry| {
+            entry
+                .strip_suffix('*')
+                .map_or(key == *entry, |prefix| key.starts_with(prefix))
+        })
+    };
+    let differences: Vec<_> = direct_env
+        .iter()
+        .filter(|(key, value)| {
+            !basic.contains(*key) && !allowed(key) && gate_env.get(*key) != Some(*value)
+        })
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "cargo 執行期環境差異的鍵：{differences:?}"
+    );
+    assert_eq!(
+        direct_env.get("FROM_BUILD_RS").map(String::as_str),
+        Some("yes")
+    );
+    assert!(direct_env.contains_key("CARGO"));
+}

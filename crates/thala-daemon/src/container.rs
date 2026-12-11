@@ -84,8 +84,17 @@ mod managed_probe {
         deadline: Instant,
         record: &mut ProbeRecorder<'_>,
     ) -> io::Result<bool> {
+        probe_with_unix(targets, deadline, record, &mut unix_socket_connect::connect)
+    }
+
+    pub(super) fn probe_with_unix(
+        targets: &Targets,
+        deadline: Instant,
+        record: &mut ProbeRecorder<'_>,
+        connect: &mut dyn FnMut(&Path, Instant) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         for path in &targets.unix {
-            if unix_socket_connect::connect(path, deadline)? {
+            if connect(path, deadline)? {
                 return Ok(true);
             }
         }
@@ -1747,6 +1756,56 @@ mod managed_probe_tests {
         config.managed_release = false;
         config.deployment = super::DeploymentKind::Container;
         assert!(super::is_managed(&config));
+    }
+
+    #[test]
+    fn injected_unix_connect_errors_and_blocked_poll_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let targets = Targets {
+            unix: vec![dir.path().join("socket")],
+            tcp: vec![],
+        };
+        for errno in [libc::EAGAIN, libc::EIO] {
+            let result = probe_with_unix(
+                &targets,
+                Instant::now() + Duration::from_secs(1),
+                &mut |_| Ok(()),
+                &mut |path, deadline| {
+                    super::unix_socket_connect::connect_with(
+                        path,
+                        deadline,
+                        &mut || Err(std::io::Error::from_raw_os_error(errno)),
+                        &mut |_| unreachable!(),
+                    )
+                },
+            );
+            assert_eq!(result.as_ref().unwrap_err().raw_os_error(), Some(errno));
+            assert!(startup_decision(false, Some(result), true).is_err());
+        }
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(40);
+        let result = probe_with_unix(
+            &targets,
+            deadline,
+            &mut |_| Ok(()),
+            &mut |path, deadline| {
+                super::unix_socket_connect::connect_with(
+                    path,
+                    deadline,
+                    &mut || Err(std::io::Error::from_raw_os_error(libc::EINPROGRESS)),
+                    &mut |timeout| {
+                        std::thread::sleep(timeout);
+                        Ok(false)
+                    },
+                )
+            },
+        );
+        assert_eq!(
+            result.as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(startup_decision(false, Some(result), true).is_err());
     }
 
     #[test]

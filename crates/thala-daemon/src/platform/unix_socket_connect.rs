@@ -3,12 +3,63 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<bool> {
+    connect_impl(
+        path,
+        deadline,
+        &mut |fd, addr, len| {
+            // SAFETY: fd 與位址由 connect_impl 建立並保持有效。
+            let rc = unsafe { libc::connect(fd, (addr as *const libc::sockaddr_un).cast(), len) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        },
+        &mut |fd, timeout| {
+            let millis = timeout.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: pollfd 指向一個有效且可寫的 pollfd。
+            let rc = unsafe { libc::poll(&mut pollfd, 1, millis) };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(rc > 0)
+            }
+        },
+    )
+}
+
+#[cfg(test)]
+pub(super) fn connect_with(
+    path: &Path,
+    deadline: Instant,
+    connect: &mut dyn FnMut() -> io::Result<()>,
+    poll: &mut dyn FnMut(Duration) -> io::Result<bool>,
+) -> io::Result<bool> {
+    connect_impl(
+        path,
+        deadline,
+        &mut |_, _, _| connect(),
+        &mut |_, timeout| poll(timeout),
+    )
+}
+
+fn connect_impl(
+    path: &Path,
+    deadline: Instant,
+    connect: &mut dyn FnMut(RawFd, &libc::sockaddr_un, libc::socklen_t) -> io::Result<()>,
+    poll: &mut dyn FnMut(RawFd, Duration) -> io::Result<bool>,
+) -> io::Result<bool> {
     let bytes = path.as_os_str().as_bytes();
     // SAFETY: sockaddr_un 的全零值可作為初始化的空位址。
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -44,18 +95,10 @@ pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<bool> {
                 "Unix connect timed out",
             ));
         }
-        // SAFETY: addr 已初始化，長度涵蓋路徑與終止字元，fd 有效。
-        let rc = unsafe {
-            libc::connect(
-                fd.as_raw_fd(),
-                (&addr as *const libc::sockaddr_un).cast(),
-                len,
-            )
+        let error = match connect(fd.as_raw_fd(), &addr, len) {
+            Ok(()) => return Ok(true),
+            Err(error) => error,
         };
-        if rc == 0 {
-            return Ok(true);
-        }
-        let error = io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::EINTR) => continue,
             Some(libc::ENOENT | libc::ECONNREFUSED | libc::EACCES | libc::EPERM) => {
@@ -73,26 +116,11 @@ pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<bool> {
                 "Unix connect timed out",
             ));
         }
-        let millis = remaining
-            .as_millis()
-            .saturating_add(1)
-            .min(i32::MAX as u128) as i32;
-        let mut pollfd = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: pollfd 指向一個有效且可寫的 pollfd。
-        let rc = unsafe { libc::poll(&mut pollfd, 1, millis) };
-        if rc == 0 {
-            continue;
-        }
-        if rc < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
+        match poll(fd.as_raw_fd(), remaining) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
         let mut result: libc::c_int = 0;
         let mut len = std::mem::size_of_val(&result) as libc::socklen_t;

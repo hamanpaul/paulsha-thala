@@ -352,7 +352,7 @@ fn launch_validation_failures(
     config: &DaemonConfig,
 ) -> Vec<String> {
     let mut failures = Vec::new();
-    if config.deployment == crate::config::DeploymentKind::Container
+    if uses_attempt_object_context(launch, config.deployment)
         && !container_uid_allowed(launch.isolation, launch.uid_gid, config.core_uid)
     {
         failures.push("UID separation is required for every container job".into());
@@ -940,9 +940,8 @@ pub(crate) fn configure_job_environment(
     if let Some((uid, gid)) = launch.uid_gid {
         #[cfg(unix)]
         {
-            if config.deployment == crate::config::DeploymentKind::Container {
-                // Container jobs clear supplementary groups. Local keeps the jobs
-                // group so M3 tests can still write shared objects.
+            if uses_attempt_object_context(launch, config.deployment) {
+                // 容器與持有租約的 Local job 必須清除輔助群組；M3 persona 維持原行為。
                 crate::platform::unix::apply_container_job_credentials(command, uid, gid);
             } else {
                 use std::os::unix::process::CommandExt;
@@ -2021,6 +2020,112 @@ mod launch_validation_tests {
             super::measured_head_tree(&launch, DeploymentKind::Container, &git, &repo, 5).is_err(),
             "unsafe attempt object trees must fail closed"
         );
+    }
+
+    #[cfg(unix)]
+    fn lease_test_config(root: &Path) -> crate::config::DaemonConfig {
+        serde_json::from_value(serde_json::json!({
+            "paths": crate::config::runtime_paths_from(root, root), "repo_dir": root,
+            "harness_tables": [], "persona_uids": {}, "core_uid": [23003, 23003],
+            "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60, "job_timeout_secs": {}, "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0, "kill_grace_secs": 1, "retention_secs": 60,
+            "tick_interval_ms": 10, "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {}, "deployment": "local"
+        }))
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_attempt_identity_validation() {
+        use thala_domain::job::JobIsolation::UidSeparated;
+        let root = tempfile::tempdir().unwrap();
+        let config = lease_test_config(root.path());
+        let mut launch = g20_launch(root.path());
+        launch.isolation = UidSeparated;
+        launch.env.insert(
+            "GIT_OBJECT_DIRECTORY".into(),
+            root.path().display().to_string(),
+        );
+        let rejected = |launch: &_| {
+            super::launch_validation_failures(launch, root.path(), &[], &config)
+                .iter()
+                .any(|failure| {
+                    failure.contains("UID separation is required for every container job")
+                })
+        };
+        for identity in [(0, 0), (23003, 23003), (24100, 23004)] {
+            launch.uid_gid = Some(identity);
+            assert!(rejected(&launch), "{identity:?}");
+        }
+        launch.uid_gid = Some((24100, 24100));
+        assert!(!rejected(&launch));
+        launch.uid_gid = Some((24100, 23004));
+        launch.env.clear();
+        assert!(!rejected(&launch));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_local_lease_credentials() {
+        use thala_domain::job::JobIsolation::UidSeparated;
+        let root = tempfile::tempdir().unwrap();
+        let config = lease_test_config(root.path());
+        let mut launch = g20_launch(root.path());
+        launch.isolation = UidSeparated;
+        let root_user = crate::platform::unix::is_root();
+        let identity = if root_user {
+            (24100, 24100)
+        } else {
+            crate::platform::unix::current_uid_gid()
+        };
+        launch.uid_gid = Some(identity);
+        launch.env.insert(
+            "GIT_OBJECT_DIRECTORY".into(),
+            root.path().display().to_string(),
+        );
+        let mut command =
+            std::process::Command::new(if root_user { "/bin/cat" } else { "/bin/true" });
+        if root_user {
+            command.arg("/proc/self/status");
+        }
+        super::configure_job_environment(&mut command, &launch, &config, &[]).unwrap();
+        if root_user {
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            let status = String::from_utf8(output.stdout).unwrap();
+            let groups = status
+                .lines()
+                .find(|line| line.starts_with("Groups:"))
+                .unwrap();
+            assert_eq!(groups.trim(), "Groups:");
+            let gid = status
+                .lines()
+                .find(|line| line.starts_with("Gid:"))
+                .unwrap();
+            assert!(gid.split_whitespace().skip(1).all(|value| value == "24100"));
+        } else {
+            assert!(command.status().is_err());
+            launch.env.clear();
+            let mut command = std::process::Command::new("/bin/true");
+            super::configure_job_environment(&mut command, &launch, &config, &[]).unwrap();
+            assert!(command.status().unwrap().success());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_lease_credentials_fail_closed() {
+        check_local_lease_credentials();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "需要 Linux root 與 CI 池帳號；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_lease_credentials_root() {
+        assert!(crate::platform::unix::is_root());
+        check_local_lease_credentials();
     }
 
     #[cfg(target_os = "linux")]

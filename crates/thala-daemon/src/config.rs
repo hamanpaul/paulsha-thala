@@ -957,6 +957,8 @@ mod tests {
             .is_none());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(load_config(&path).unwrap().job_task_limit, None);
         let mut positive = raw.clone();
         positive["job_task_limit"] = json!(16);
         assert!(serde_json::from_value::<DaemonConfig>(positive).is_ok());

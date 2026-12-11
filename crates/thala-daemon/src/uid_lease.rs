@@ -2809,6 +2809,9 @@ mod tests {
         let connection = thala_store::connection::open_in_memory().unwrap();
         let job = seed(&connection, 1);
         record_exit(&connection);
+        connection.execute_batch("INSERT INTO credential_grants VALUES ('grant', 'job-1', 1, 'codex', '[]', 'materialized', NULL, 5)").unwrap();
+        let retained = root.path().join("retained");
+        fs::write(&retained, "data").unwrap();
         let lease = thala_store::facts::load_uid_leases(&connection, false)
             .unwrap()
             .remove(0);
@@ -2840,6 +2843,19 @@ mod tests {
                 .contains("Local 清理尚未接線")
         );
         assert!(processes_cleared(&connection, &job).unwrap());
+        assert!(retained.exists());
+        for (table, expected) in [
+            ("credential_grants", 1),
+            ("isolation_probes", 0),
+            ("isolation_incidents", 0),
+        ] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, expected);
+        }
         assert_eq!(
             thala_store::facts::load_uid_leases(&connection, false)
                 .unwrap()

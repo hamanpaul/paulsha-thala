@@ -242,7 +242,7 @@ fn tick_local_at(
         let reason = if !identity_safe {
             "租約不在池內或與受保護身分重疊".to_owned()
         } else {
-            local_hold_reason(proc_root, lease.uid)
+            local_hold_reason(connection, config, proc_root, &lease)?
         };
         entries.push(DoctorEntry {
             kind: DoctorKind::UidLeaseHeld,
@@ -255,26 +255,72 @@ fn tick_local_at(
 }
 
 #[cfg(target_os = "linux")]
-fn local_hold_reason(proc_root: &Path, uid: u32) -> String {
+fn local_hold_reason(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_root: &Path,
+    lease: &thala_domain::job::UidLeaseRecord,
+) -> io::Result<String> {
+    local_recover_at(
+        connection,
+        config,
+        proc_root,
+        lease,
+        direct_process::signal_process,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn local_recover_at(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_root: &Path,
+    lease: &thala_domain::job::UidLeaseRecord,
+    mut signal: impl FnMut(&Path, u32, &Path, &direct_process::Process) -> io::Result<()>,
+) -> io::Result<String> {
     use direct_process::{classify_processes_at, deployment_cgroup_at, ProcessClass};
     let Some(group) = deployment_cgroup_at(proc_root) else {
-        return "無法取得部署 cgroup".to_owned();
+        return Ok("無法取得部署 cgroup".to_owned());
     };
-    match classify_processes_at(proc_root, uid, &group) {
-        Err(error) => format!("無法掃描程序：{error}"),
-        Ok(processes) => match processes
-            .iter()
-            .find(|process| process.class == ProcessClass::Outside)
-        {
-            Some(process) => format!("部署外程序 PID {}", process.pid),
-            None => "Local 回收尚未接線".to_owned(),
-        },
+    let processes = match classify_processes_at(proc_root, lease.uid, &group) {
+        Ok(processes) => processes,
+        Err(error) => return Ok(format!("無法掃描程序：{error}")),
+    };
+    if let Some(process) = processes.iter().find(|p| p.class == ProcessClass::Outside) {
+        return Ok(format!("部署外程序 PID {}", process.pid));
     }
+    let tree_exit = tree_exit_recorded(connection, &lease.job)?;
+    if !tree_exit || processes.is_empty() {
+        clear_grace(&lease.job);
+    } else if grace_elapsed(&lease.job, config.straggler_grace_secs) {
+        for process in processes.iter().filter(|p| p.class == ProcessClass::Inside) {
+            if let Err(error) = signal(proc_root, lease.uid, &group, process) {
+                return Ok(format!("等待程序結束，送訊號失敗：{error}"));
+            }
+        }
+    }
+    if tree_exit && processes.is_empty() && lease.processes_cleared_seq.is_none() {
+        record_agent_exited_digest_at_tree_exit(connection, config, &lease.job);
+        thala_store::write::mark_uid_processes_cleared(connection, &lease.job)
+            .map_err(io::Error::other)?;
+    }
+    if !processes.is_empty() {
+        return Ok("Local 清理尚未接線；等待程序結束".to_owned());
+    }
+    if !tree_exit {
+        return Ok("Local 清理尚未接線；等待程序樹退出".to_owned());
+    }
+    Ok("Local 清理尚未接線".to_owned())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn local_hold_reason(_proc_root: &Path, _uid: u32) -> String {
-    "無法取得部署 cgroup".to_owned()
+fn local_hold_reason(
+    _connection: &Connection,
+    _config: &DaemonConfig,
+    _proc_root: &Path,
+    _lease: &thala_domain::job::UidLeaseRecord,
+) -> io::Result<String> {
+    Ok("無法取得部署 cgroup".to_owned())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1947,7 +1993,6 @@ mod direct_process {
         Outside,
         Zombie,
     }
-    #[allow(dead_code)]
     #[derive(Debug)]
     pub(super) struct Process {
         pub(super) pid: u32,
@@ -2048,7 +2093,6 @@ mod direct_process {
         result.sort_by_key(|p| p.pid);
         Ok(result)
     }
-    #[allow(dead_code)]
     pub(super) fn signal_checked_at<H>(
         root: &Path,
         uid: u32,
@@ -2076,7 +2120,6 @@ mod direct_process {
         signal(handle)
     }
 
-    #[allow(dead_code)]
     pub(super) fn signal_process(
         root: &Path,
         uid: u32,
@@ -2742,6 +2785,63 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn local_recovery_waits_signals_and_marks_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let pid = proc_root.join("123");
+        fs::create_dir(&pid).unwrap();
+        fs::write(
+            pid.join("status"),
+            "State: S\nUid: 39999 39999 39999 39999\n",
+        )
+        .unwrap();
+        fs::write(
+            pid.join("stat"),
+            format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
+        )
+        .unwrap();
+        fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config.straggler_grace_secs = 3600;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 1);
+        record_exit(&connection);
+        let lease = thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .remove(0);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut signal = |root: &Path, uid, group: &Path, process: &direct_process::Process| {
+            direct_process::signal_checked_at(root, uid, group, process, Ok, |pid| {
+                sent.borrow_mut().push(pid);
+                Ok(())
+            })
+        };
+        local_recover_at(&connection, &config, &proc_root, &lease, &mut signal).unwrap();
+        assert!(sent.borrow().is_empty());
+        config.straggler_grace_secs = 0;
+        local_recover_at(&connection, &config, &proc_root, &lease, &mut signal).unwrap();
+        assert_eq!(*sent.borrow(), vec![123]);
+        assert!(!processes_cleared(&connection, &job).unwrap());
+        fs::remove_dir_all(pid).unwrap();
+        assert!(
+            local_recover_at(&connection, &config, &proc_root, &lease, &mut signal)
+                .unwrap()
+                .contains("Local 清理尚未接線")
+        );
+        assert!(processes_cleared(&connection, &job).unwrap());
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn local_tick_rejects_each_unsafe_lease_identity() {
         let root = tempfile::tempdir().unwrap();
         let proc_root = root.path().join("proc");
@@ -2769,7 +2869,7 @@ mod tests {
         let job = seed(&connection, 1);
         assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
             .detail
-            .contains("Local 回收尚未接線"));
+            .contains("Local 清理尚未接線"));
 
         for case in 0..9 {
             let mut current = config.clone();
@@ -2900,7 +3000,7 @@ mod tests {
         fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
         let held = tick_local_at(&connection, &config, &proc_root).unwrap();
         assert_eq!(held[0].kind, DoctorKind::UidLeaseHeld);
-        assert!(held[0].detail.contains("Local 回收尚未接線"));
+        assert!(held[0].detail.contains("Local 清理尚未接線"));
         assert!(!processes_cleared(&connection, &job).unwrap());
         assert!(pid.exists());
         for table in ["isolation_probes", "isolation_incidents"] {

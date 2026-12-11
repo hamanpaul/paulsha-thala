@@ -374,23 +374,27 @@ fn managed_local_needs_probe(deployment: DeploymentKind, managed: bool, root: bo
 }
 
 #[cfg(target_os = "linux")]
-fn managed_local_probe() -> io::Result<bool> {
+fn managed_local_probe(
+    #[cfg(feature = "test-support")] override_targets: Option<std::ffi::OsString>,
+) -> io::Result<bool> {
     const ROOTLESS_SOCKET_ROOT: &str = "/run/user";
     #[cfg(feature = "test-support")]
     let targets = {
-        let value = std::env::var("THALA_TEST_DOCKER_PROBE_TARGETS");
-        match value {
-            Ok(value) => managed_probe::targets_with_override(
-                std::path::Path::new(ROOTLESS_SOCKET_ROOT),
-                Some(&value),
-            ),
-            Err(std::env::VarError::NotPresent) => managed_probe::targets_with_override(
-                std::path::Path::new(ROOTLESS_SOCKET_ROOT),
-                None,
-            ),
-            Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
-        }
-    }?;
+        let value = override_targets
+            .map(|value| {
+                value.into_string().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Docker API probe targets are not valid Unicode",
+                    )
+                })
+            })
+            .transpose()?;
+        managed_probe::targets_with_override(
+            std::path::Path::new(ROOTLESS_SOCKET_ROOT),
+            value.as_deref(),
+        )?
+    };
     #[cfg(not(feature = "test-support"))]
     let targets = managed_probe::production_targets(std::path::Path::new(ROOTLESS_SOCKET_ROOT))?;
     let mut parked = Vec::new();
@@ -403,7 +407,13 @@ fn managed_local_probe() -> io::Result<bool> {
 }
 
 /// Container startup steps 1–2 (M4 §5.2).
-pub fn preflight(config: &DaemonConfig, runtime_instance_id_present: bool) -> io::Result<()> {
+pub fn preflight(
+    config: &DaemonConfig,
+    runtime_instance_id_present: bool,
+    #[cfg(all(target_os = "linux", feature = "test-support"))] override_targets: Option<
+        std::ffi::OsString,
+    >,
+) -> io::Result<()> {
     let _ = ACTIVE_CONFIG.set(config.clone());
     if config.deployment != DeploymentKind::Container {
         #[cfg(target_os = "linux")]
@@ -412,7 +422,16 @@ pub fn preflight(config: &DaemonConfig, runtime_instance_id_present: bool) -> io
             is_managed(config),
             crate::platform::unix::is_root(),
         ) {
-            let result = run_bounded_probe(managed_local_probe, PROBE_DEADLINE).map_err(|error| {
+            let result = run_bounded_probe(
+                move || {
+                    managed_local_probe(
+                        #[cfg(feature = "test-support")]
+                        override_targets,
+                    )
+                },
+                PROBE_DEADLINE,
+            )
+            .map_err(|error| {
                 io::Error::new(error.kind(), format!("Docker API probe failed: {error}"))
             });
             return managed_probe::startup_decision(

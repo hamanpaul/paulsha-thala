@@ -296,7 +296,21 @@ fn run_daemon() -> io::Result<()> {
     let runtime_instance_id_present =
         std::env::var_os("THALA_RUNTIME_INSTANCE_ID").is_some_and(|value| !value.is_empty());
     let mut startup_doctor_entries = Vec::new();
-    if let Err(error) = thala_daemon::container::preflight(&config, runtime_instance_id_present) {
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    let docker_probe_targets = if config.deployment == thala_daemon::config::DeploymentKind::Local
+        && config.seeds_builtin_release()
+        && !root
+    {
+        std::env::var_os("THALA_TEST_DOCKER_PROBE_TARGETS")
+    } else {
+        None
+    };
+    if let Err(error) = thala_daemon::container::preflight(
+        &config,
+        runtime_instance_id_present,
+        #[cfg(all(target_os = "linux", feature = "test-support"))]
+        docker_probe_targets,
+    ) {
         startup_doctor_entries.push(thala_domain::projection::DoctorEntry {
             kind: thala_domain::projection::DoctorKind::UidSeparationUnavailable,
             claim: None,

@@ -1,0 +1,1 @@
+- 新增選填的 job_task_limit 設定，限制租用 UID 的 job 行程與執行緒數。

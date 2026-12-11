@@ -2888,6 +2888,48 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn local_answers_harvest_before_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        record_exit(&connection);
+        thala_store::write::mark_uid_processes_cleared(&connection, &job).unwrap();
+        let worktree = Path::new(&config.paths.worktree_root).join("claim-1/job-1/1");
+        fs::create_dir_all(worktree.join(".git")).unwrap();
+        fs::write(worktree.join(".git/HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+        connection.execute("INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq) VALUES('job-1@1','job-1',1,'claim-1',?1,5)", [worktree.to_str().unwrap()]).unwrap();
+        let home = Path::new(&config.paths.job_home_root).join("job-1@1");
+        fs::create_dir_all(&home).unwrap();
+        let seq = thala_store::write::request_harvest_digest(&connection, &job, 1).unwrap();
+        let held = tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert!(held
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::UidLeaseHeld));
+        assert!(
+            thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+        assert!(home.exists());
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn local_recovery_waits_signals_and_marks_cleared() {
         use std::os::unix::fs::MetadataExt;
 

@@ -229,6 +229,7 @@ fn tick_local_at(
     let leases = thala_store::facts::load_uid_leases(connection, false)
         .map_err(|error| io::Error::other(error.to_string()))?;
     let mut entries = Vec::new();
+    let has_leases = !leases.is_empty();
     for lease in leases {
         let identity_safe = config
             .uid_pools
@@ -242,7 +243,10 @@ fn tick_local_at(
         let reason = if !identity_safe {
             "租約不在池內或與受保護身分重疊".to_owned()
         } else {
-            local_hold_reason(connection, config, proc_root, &lease)?
+            match local_hold_reason(connection, config, proc_root, &lease, &mut entries)? {
+                Some(reason) => reason,
+                None => continue,
+            }
         };
         entries.push(DoctorEntry {
             kind: DoctorKind::UidLeaseHeld,
@@ -250,6 +254,9 @@ fn tick_local_at(
             job: Some(lease.job),
             detail: format!("UID {}：{}", lease.uid, reason),
         });
+    }
+    if has_leases {
+        crate::cred_grant::retry_revoke(connection, config)?;
     }
     Ok(entries)
 }
@@ -260,12 +267,14 @@ fn local_hold_reason(
     config: &DaemonConfig,
     proc_root: &Path,
     lease: &thala_domain::job::UidLeaseRecord,
-) -> io::Result<String> {
+    doctor: &mut Vec<DoctorEntry>,
+) -> io::Result<Option<String>> {
     local_recover_at(
         connection,
         config,
         proc_root,
         lease,
+        doctor,
         direct_process::signal_process,
     )
 }
@@ -276,18 +285,19 @@ fn local_recover_at(
     config: &DaemonConfig,
     proc_root: &Path,
     lease: &thala_domain::job::UidLeaseRecord,
+    doctor: &mut Vec<DoctorEntry>,
     mut signal: impl FnMut(&Path, u32, &Path, &direct_process::Process) -> io::Result<()>,
-) -> io::Result<String> {
+) -> io::Result<Option<String>> {
     use direct_process::{classify_processes_at, deployment_cgroup_at, ProcessClass};
     let Some(group) = deployment_cgroup_at(proc_root) else {
-        return Ok("無法取得部署 cgroup".to_owned());
+        return Ok(Some("無法取得部署 cgroup".to_owned()));
     };
     let processes = match classify_processes_at(proc_root, lease.uid, &group) {
         Ok(processes) => processes,
-        Err(error) => return Ok(format!("無法掃描程序：{error}")),
+        Err(error) => return Ok(Some(format!("無法掃描程序：{error}"))),
     };
     if let Some(process) = processes.iter().find(|p| p.class == ProcessClass::Outside) {
-        return Ok(format!("部署外程序 PID {}", process.pid));
+        return Ok(Some(format!("部署外程序 PID {}", process.pid)));
     }
     let tree_exit = tree_exit_recorded(connection, &lease.job)?;
     if !tree_exit || processes.is_empty() {
@@ -295,7 +305,7 @@ fn local_recover_at(
     } else if grace_elapsed(&lease.job, config.straggler_grace_secs) {
         for process in processes.iter().filter(|p| p.class == ProcessClass::Inside) {
             if let Err(error) = signal(proc_root, lease.uid, &group, process) {
-                return Ok(format!("等待程序結束，送訊號失敗：{error}"));
+                return Ok(Some(format!("等待程序結束，送訊號失敗：{error}")));
             }
         }
     }
@@ -305,12 +315,21 @@ fn local_recover_at(
             .map_err(io::Error::other)?;
     }
     if !processes.is_empty() {
-        return Ok("Local 清理尚未接線；等待程序結束".to_owned());
+        return Ok(Some("等待程序結束".to_owned()));
     }
     if !tree_exit {
-        return Ok("Local 清理尚未接線；等待程序樹退出".to_owned());
+        return Ok(Some("等待程序樹退出".to_owned()));
     }
-    Ok("Local 清理尚未接線".to_owned())
+    if lease.processes_cleared_seq.is_some() && !job_collected(connection, &lease.job)? {
+        answer_harvest_digest_requests(connection, config, &lease.job);
+    }
+    if !job_collected(connection, &lease.job)? || !processes_cleared(connection, &lease.job)? {
+        return Ok(Some("等待收取或程序清除".to_owned()));
+    }
+    match cleanup_lease(connection, config, lease, doctor, true) {
+        Ok(reason) => Ok(reason),
+        Err(error) => Ok(Some(format!("清理失敗：{error}"))),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -319,8 +338,9 @@ fn local_hold_reason(
     _config: &DaemonConfig,
     _proc_root: &Path,
     _lease: &thala_domain::job::UidLeaseRecord,
-) -> io::Result<String> {
-    Ok("無法取得部署 cgroup".to_owned())
+    _doctor: &mut Vec<DoctorEntry>,
+) -> io::Result<Option<String>> {
+    Ok(Some("無法取得部署 cgroup".to_owned()))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -433,10 +453,22 @@ fn recover_one(
     if !tree_exit || !job_collected(connection, job)? || !processes_cleared(connection, job)? {
         return Ok(());
     }
+    let _ = cleanup_lease(connection, config, lease, doctor, false)?;
+    Ok(())
+}
+
+fn cleanup_lease(
+    connection: &Connection,
+    config: &DaemonConfig,
+    lease: &thala_domain::job::UidLeaseRecord,
+    doctor: &mut Vec<DoctorEntry>,
+    local: bool,
+) -> io::Result<Option<String>> {
+    let job = &lease.job;
     crate::cred_grant::revoke(connection, config, job)?;
     if !crate::cred_grant::revoked(connection, job)? {
         record_lease_held(config, job, "憑證撤銷尚未完成");
-        return Ok(());
+        return Ok(Some("憑證撤銷尚未完成".to_owned()));
     }
     let harness_config_root = crate::harness_config::config_root_for(config, job);
     match fs::symlink_metadata(&harness_config_root) {
@@ -449,6 +481,9 @@ fn recover_one(
                     Some(job),
                     format!("harness-config 根目錄清理失敗：{error}"),
                 );
+                if local {
+                    return Ok(Some(format!("harness-config 根目錄清理失敗：{error}")));
+                }
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -460,6 +495,9 @@ fn recover_one(
                 Some(job),
                 format!("harness-config 根目錄清理失敗：{error}"),
             );
+            if local {
+                return Ok(Some(format!("harness-config 根目錄清理失敗：{error}")));
+            }
         }
     }
     // P12（R96）：job 已收取，worktree 摘要都已算完；先把 builder 的建置快取搬出 worktree 再刪，
@@ -488,11 +526,11 @@ fn recover_one(
     }
     if cleanup_pending(config, lease, &key) {
         record_lease_held(config, job, "可寫路徑或殘留尚未清完，租約保持");
-        return Ok(());
+        return Ok(Some("可寫路徑或殘留尚未清完".to_owned()));
     }
     thala_store::write::release_uid_lease(connection, job, "cleanup complete")
         .map_err(|error| io::Error::other(error.to_string()))?;
-    Ok(())
+    Ok(None)
 }
 
 /// ISO-4：一個從未 launch（runtime 欄位全 NULL）、帶尚未清理隔離事故的 attempt，是未啟動事故清理的單位。
@@ -2785,6 +2823,71 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn local_collected_lease_cleans_and_releases() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        seed(&connection, 1);
+        record_exit(&connection);
+        let home = Path::new(&config.paths.job_home_root).join("job-1@1");
+        fs::create_dir_all(&home).unwrap();
+        test_set_live_pids(Some(vec![]));
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        test_set_live_pids(None);
+        assert!(!home.exists());
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_harness_cleanup_failure_holds_until_fixed() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 1);
+        record_exit(&connection);
+        let harness = crate::harness_config::config_root_for(&config, &job);
+        fs::create_dir_all(harness.parent().unwrap()).unwrap();
+        fs::write(&harness, b"block").unwrap();
+        test_set_live_pids(Some(vec![]));
+        let held = tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert!(held
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::UidLeaseHeld
+                && entry.detail.contains("harness-config")));
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::remove_file(harness).unwrap();
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        test_set_live_pids(None);
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn local_recovery_waits_signals_and_marks_cleared() {
         use std::os::unix::fs::MetadataExt;
 
@@ -2805,7 +2908,7 @@ mod tests {
         config.deployment = DeploymentKind::Local;
         config.straggler_grace_secs = 3600;
         let connection = thala_store::connection::open_in_memory().unwrap();
-        let job = seed(&connection, 1);
+        let job = seed(&connection, 0);
         record_exit(&connection);
         connection.execute_batch("INSERT INTO credential_grants VALUES ('grant', 'job-1', 1, 'codex', '[]', 'materialized', NULL, 5)").unwrap();
         let retained_dir = Path::new(&config.paths.job_tmp_root).join("job-1@1");
@@ -2837,26 +2940,54 @@ mod tests {
                 Ok(())
             })
         };
-        local_recover_at(&connection, &config, &proc_root, &lease, &mut signal).unwrap();
+        local_recover_at(
+            &connection,
+            &config,
+            &proc_root,
+            &lease,
+            &mut Vec::new(),
+            &mut signal,
+        )
+        .unwrap();
         assert!(sent.borrow().is_empty());
         fs::write(pid.join("cgroup"), "0::/foreign").unwrap();
         config.straggler_grace_secs = 0;
-        assert!(
-            local_recover_at(&connection, &config, &proc_root, &lease, &mut signal)
-                .unwrap()
-                .contains("部署外程序")
-        );
+        assert!(local_recover_at(
+            &connection,
+            &config,
+            &proc_root,
+            &lease,
+            &mut Vec::new(),
+            &mut signal
+        )
+        .unwrap()
+        .unwrap()
+        .contains("部署外程序"));
         assert!(sent.borrow().is_empty());
         fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
-        local_recover_at(&connection, &config, &proc_root, &lease, &mut signal).unwrap();
+        local_recover_at(
+            &connection,
+            &config,
+            &proc_root,
+            &lease,
+            &mut Vec::new(),
+            &mut signal,
+        )
+        .unwrap();
         assert_eq!(*sent.borrow(), vec![123]);
         assert!(!processes_cleared(&connection, &job).unwrap());
         fs::remove_dir_all(pid).unwrap();
-        assert!(
-            local_recover_at(&connection, &config, &proc_root, &lease, &mut signal)
-                .unwrap()
-                .contains("Local 清理尚未接線")
-        );
+        assert!(local_recover_at(
+            &connection,
+            &config,
+            &proc_root,
+            &lease,
+            &mut Vec::new(),
+            &mut signal
+        )
+        .unwrap()
+        .unwrap()
+        .contains("等待收取"));
         assert!(processes_cleared(&connection, &job).unwrap());
         assert_eq!(fs::metadata(&retained).unwrap().uid(), lease.uid);
         assert_eq!(fs::read(&retained).unwrap(), b"data");
@@ -2903,10 +3034,10 @@ mod tests {
             .uid_pools
             .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
         let connection = thala_store::connection::open_in_memory().unwrap();
-        let job = seed(&connection, 1);
+        let job = seed(&connection, 0);
         assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
             .detail
-            .contains("Local 清理尚未接線"));
+            .contains("等待程序結束"));
 
         for case in 0..9 {
             let mut current = config.clone();
@@ -2992,7 +3123,7 @@ mod tests {
         assert!(tick_local_at(&connection, &config, &proc_root)
             .unwrap()
             .is_empty());
-        let job = seed(&connection, 1);
+        let job = seed(&connection, 0);
         connection.execute_batch("INSERT INTO credential_grants VALUES ('grant', 'job-1', 1, 'codex', '[]', 'materialized', NULL, 5)").unwrap();
         let held = tick_local_at(&connection, &config, &proc_root).unwrap();
         assert!(held[0].detail.contains("39999"));
@@ -3037,7 +3168,7 @@ mod tests {
         fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
         let held = tick_local_at(&connection, &config, &proc_root).unwrap();
         assert_eq!(held[0].kind, DoctorKind::UidLeaseHeld);
-        assert!(held[0].detail.contains("Local 清理尚未接線"));
+        assert!(held[0].detail.contains("等待程序結束"));
         assert!(!processes_cleared(&connection, &job).unwrap());
         assert!(pid.exists());
         for table in ["isolation_probes", "isolation_incidents"] {

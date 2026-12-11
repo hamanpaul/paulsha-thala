@@ -2433,6 +2433,10 @@ fn managed_local_uid_git_layout_preserves_objects_and_rejects_replacements() {
     }
     let objects = git.join("objects");
     let before = fs::symlink_metadata(&objects).unwrap();
+    let object = objects.join("layout-test-object");
+    fs::write(&object, b"synthetic object").unwrap();
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o644)).unwrap();
+    let object_before = fs::symlink_metadata(&object).unwrap();
     for _ in 0..2 {
         thala_daemon::layout::ensure_missing(&config).unwrap();
     }
@@ -2448,6 +2452,15 @@ fn managed_local_uid_git_layout_preserves_objects_and_rejects_replacements() {
     assert_eq!(
         (before.uid(), before.gid(), before.mode()),
         (after.uid(), after.gid(), after.mode())
+    );
+    let object_after = fs::symlink_metadata(&object).unwrap();
+    assert_eq!(
+        (
+            object_before.uid(),
+            object_before.gid(),
+            object_before.mode()
+        ),
+        (object_after.uid(), object_after.gid(), object_after.mode())
     );
     let refs = git.join("refs");
     fs::set_permissions(&refs, fs::Permissions::from_mode(0o775)).unwrap();

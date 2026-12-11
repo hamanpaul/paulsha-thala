@@ -177,6 +177,19 @@ fn verify_builtin_release_includes_isolation_probe() {
         "內建 release 的 schema_version 必須等於 MIGRATIONS 的最新版本"
     );
     assert!(!generator.contains("SCHEMA_VERSION"));
+    for line in generator
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+    {
+        for name in ["schema_version", "migration_target"] {
+            if let Some((_, value)) = line.split_once(&format!("{name}=")) {
+                assert!(
+                    !value.trim_start().starts_with(|c: char| c.is_ascii_digit()),
+                    "schema 版本不得寫死：{line}"
+                );
+            }
+        }
+    }
     // 協定常數是 image 建置常數（M4 spec 4.6／9.2），腳本內的字面值要與 Rust 端同步。
     // 把 MONITOR_WIRE 暫改成 4 時，此斷言會失敗。
     assert!(

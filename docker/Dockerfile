@@ -152,6 +152,9 @@ try:
         raise ValueError('schema_contract 欄位格式錯誤')
     if type(target) is not int or any(type(schema_range[k]) is not int for k in fields[:-1]) or (schema_range['migrates_to'] is not None and type(schema_range['migrates_to']) is not int):
         raise ValueError('schema_contract 版本格式錯誤')
+    versions = [target] + [schema_range[k] for k in fields if schema_range[k] is not None]
+    if any(value < 0 or value > (1 << 32) - 1 for value in versions):
+        raise ValueError('schema_contract 版本超出 u32 範圍')
     if schema_range['readable_min'] > schema_range['readable_max'] or schema_range['writable_min'] > schema_range['writable_max']:
         raise ValueError('schema_contract 範圍格式錯誤')
     if not schema_range['writable_min'] <= target <= schema_range['writable_max']:

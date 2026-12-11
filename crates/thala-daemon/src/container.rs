@@ -1725,4 +1725,42 @@ mod managed_probe_tests {
         )
         .unwrap());
     }
+    #[test]
+    fn managed_config_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut config: super::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": {"state_dir":path,"state_db":path,"runtime_root":path,"worktree_root":path,
+                "isolation_root":path,"job_home_root":path,"skill_mount_root":path,"skills_root":path,
+                "skill_cache_root":path,"credential_source_home":path,"monitor_endpoint":path},
+            "repo_dir":path,"harness_tables":[],"persona_uids":{},"core_uid":null,
+            "same_uid_execution_enabled":false,"discovery_concurrency":1,"launch_quota_max_age_secs":0,
+            "job_timeout_secs":{},"gate_timeout_secs":0,"straggler_grace_secs":0,"kill_grace_secs":0,
+            "retention_secs":0,"tick_interval_ms":1,"worktree_capacity":1,
+            "job_git_identity":["Test","test@example.invalid"],"powershell_bin":"pwsh",
+            "inherited_env":{},"toolchain_executables":{}
+        })).unwrap();
+        config.deployment = super::DeploymentKind::Local;
+        assert!(!super::is_managed(&config));
+        config.managed_release = true;
+        assert!(super::is_managed(&config));
+        config.managed_release = false;
+        config.deployment = super::DeploymentKind::Container;
+        assert!(super::is_managed(&config));
+    }
+
+    #[test]
+    fn unexpected_unix_error_is_not_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let targets = Targets {
+            unix: vec![dir.path().join("x".repeat(200))],
+            tcp: vec![],
+        };
+        assert!(probe(
+            &targets,
+            Instant::now() + Duration::from_secs(1),
+            &mut |_| Ok(())
+        )
+        .is_err());
+    }
 }

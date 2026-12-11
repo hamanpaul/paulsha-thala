@@ -836,6 +836,7 @@ struct ProbeState {
     /// 執行緒消失）。有值時 doctor 留一筆不帶 `error:` 的提示；`reachable` 與閘門維持前值。下一輪有結果時清除。
     last_failure: Option<String>,
     managed_pending_failure: Option<String>,
+    managed_pending_gate: Option<bool>,
     managed_gate_open: bool,
     managed_write_failure: bool,
 }
@@ -1020,11 +1021,21 @@ where
         Ok(())
     }
     write_failure(connection, state, ack)?;
+    if let Some(value) = state.managed_pending_gate {
+        if let Err(error) = crate::gates::set_gate(connection, "DockerApiReachable", value) {
+            state.managed_write_failure = true;
+            return Err(error);
+        }
+        state.managed_pending_gate = None;
+        state.managed_write_failure = false;
+        state.managed_gate_open = value;
+    }
     let old_failure = state.last_failure.take();
-    let old_pending = state.pending.as_ref().map(|pending| pending.started);
+    let old_count = state.unavailable_count;
     let result = probe_tick_linux_with_state(seconds, ack, state, probe);
     if state.last_failure.is_none()
-        && state.pending.as_ref().map(|pending| pending.started) == old_pending
+        && state.unavailable_count == old_count
+        && !matches!(result, Ok(Some(_)))
     {
         state.last_failure = old_failure;
     } else if let Some(reason) = state.last_failure.as_ref() {
@@ -1032,7 +1043,13 @@ where
     }
     let gate = result?;
     if let Some(value) = gate {
-        crate::gates::set_gate(connection, "DockerApiReachable", value)?;
+        state.managed_pending_gate = Some(value);
+        if let Err(error) = crate::gates::set_gate(connection, "DockerApiReachable", value) {
+            state.managed_write_failure = true;
+            return Err(error);
+        }
+        state.managed_pending_gate = None;
+        state.managed_write_failure = false;
         state.managed_gate_open = value;
     }
     write_failure(connection, state, ack)
@@ -1225,6 +1242,64 @@ mod tests {
     /// 釋放關掉另一個測試仍在斷言的 socket（P10a）。
     #[cfg(target_os = "linux")]
     static HELD_SOCKETS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn managed_local_failure_remains_visible_while_next_probe_is_pending() {
+        let db = thala_store::connection::open_in_memory().unwrap();
+        let mut state = ProbeState::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err(io::Error::other("previous failure"))).unwrap();
+        state.pending = Some(PendingProbe {
+            started: Instant::now(),
+            receiver: rx,
+            deadline_reported: false,
+        });
+        state.last_probe = Some(Instant::now());
+        managed_local_tick(&db, 300, false, &mut state, || Ok(false)).unwrap();
+        state.last_probe = Some(Instant::now() - Duration::from_secs(301));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        managed_local_tick(&db, 300, false, &mut state, move || {
+            let _ = wait.recv();
+            Ok(false)
+        })
+        .unwrap();
+        let detail = managed_local_doctor(&state, false).unwrap().detail;
+        assert!(detail.contains("launch stopped") && detail.contains("previous failure"));
+        drop(release);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn managed_local_reachable_gate_write_is_retried() {
+        let db = thala_store::connection::open_in_memory().unwrap();
+        let bad = rusqlite::Connection::open_in_memory().unwrap();
+        let mut state = ProbeState::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(true)).unwrap();
+        state.pending = Some(PendingProbe {
+            started: Instant::now(),
+            receiver: rx,
+            deadline_reported: false,
+        });
+        state.last_probe = Some(Instant::now());
+        assert!(managed_local_tick(&bad, 300, false, &mut state, || Ok(false)).is_err());
+        let detail = managed_local_doctor(&state, false).unwrap().detail;
+        assert!(
+            detail.starts_with("error:")
+                && detail.contains("write failed")
+                && detail.contains("retry")
+                && !detail.contains("launch stopped")
+                && !detail.contains("container")
+        );
+        managed_local_tick(&db, 300, false, &mut state, || Ok(false)).unwrap();
+        let open: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason='docker_api_reachable' AND closed_seq IS NULL)", [], |r| r.get(0)).unwrap();
+        assert!(open);
+        assert!(managed_local_doctor(&state, false)
+            .unwrap()
+            .detail
+            .contains("launch stopped"));
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

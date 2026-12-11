@@ -379,5 +379,8 @@ fn capture() {
         direct_env.get("FROM_BUILD_RS").map(String::as_str),
         Some("yes")
     );
-    assert!(direct_env.contains_key("CARGO"));
+    assert!(
+        direct_env.contains_key("CARGO") && direct_env.get("CARGO") == gate_env.get("CARGO"),
+        "cargo 執行期環境差異的鍵：CARGO"
+    );
 }

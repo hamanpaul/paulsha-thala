@@ -30,14 +30,12 @@ mod probe_socket;
 mod unix_socket_connect;
 
 /// 受管部署沿用 release 的唯一判定。
-#[allow(dead_code)]
+#[cfg(target_os = "linux")]
 pub(crate) fn is_managed(config: &DaemonConfig) -> bool {
     config.seeds_builtin_release()
 }
 
-// 由後續 a3dockerwire 接線。
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 mod managed_probe {
     use super::*;
     use std::net::{Ipv6Addr, SocketAddr};
@@ -46,6 +44,32 @@ mod managed_probe {
     pub(super) struct Targets {
         pub unix: Vec<PathBuf>,
         pub tcp: Vec<SocketAddr>,
+    }
+
+    // 測試覆寫格式：{"unix":["/path/socket"],"tcp":["127.0.0.1:12345"]}。
+    #[cfg(feature = "test-support")]
+    pub(super) fn targets_with_override(root: &Path, value: Option<&str>) -> io::Result<Targets> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct TestTargets {
+            unix: Vec<PathBuf>,
+            tcp: Vec<SocketAddr>,
+        }
+        match value {
+            Some(value) => {
+                let targets: TestTargets = serde_json::from_str(value).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Docker API probe targets: {error}"),
+                    )
+                })?;
+                Ok(Targets {
+                    unix: targets.unix,
+                    tcp: targets.tcp,
+                })
+            }
+            None => production_targets(root),
+        }
     }
 
     pub(super) fn production_targets(root: &Path) -> io::Result<Targets> {
@@ -344,10 +368,59 @@ fn flush_probe_evidence(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn managed_local_needs_probe(deployment: DeploymentKind, managed: bool, root: bool) -> bool {
+    deployment == DeploymentKind::Local && managed && !root
+}
+
+#[cfg(target_os = "linux")]
+fn managed_local_probe() -> io::Result<bool> {
+    const ROOTLESS_SOCKET_ROOT: &str = "/run/user";
+    #[cfg(feature = "test-support")]
+    let targets = {
+        let value = std::env::var("THALA_TEST_DOCKER_PROBE_TARGETS");
+        match value {
+            Ok(value) => managed_probe::targets_with_override(
+                std::path::Path::new(ROOTLESS_SOCKET_ROOT),
+                Some(&value),
+            ),
+            Err(std::env::VarError::NotPresent) => managed_probe::targets_with_override(
+                std::path::Path::new(ROOTLESS_SOCKET_ROOT),
+                None,
+            ),
+            Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+        }
+    }?;
+    #[cfg(not(feature = "test-support"))]
+    let targets = managed_probe::production_targets(std::path::Path::new(ROOTLESS_SOCKET_ROOT))?;
+    let mut parked = Vec::new();
+    let result = managed_probe::probe(&targets, Instant::now() + PROBE_DEADLINE, &mut |sample| {
+        parked.push(sample.clone());
+        Ok(())
+    });
+    park_probe_evidence(&PROBE_EVIDENCE, parked);
+    result
+}
+
 /// Container startup steps 1–2 (M4 §5.2).
 pub fn preflight(config: &DaemonConfig, runtime_instance_id_present: bool) -> io::Result<()> {
     let _ = ACTIVE_CONFIG.set(config.clone());
     if config.deployment != DeploymentKind::Container {
+        #[cfg(target_os = "linux")]
+        if managed_local_needs_probe(
+            config.deployment,
+            is_managed(config),
+            crate::platform::unix::is_root(),
+        ) {
+            let result = run_bounded_probe(managed_local_probe, PROBE_DEADLINE).map_err(|error| {
+                io::Error::new(error.kind(), format!("Docker API probe failed: {error}"))
+            });
+            return managed_probe::startup_decision(
+                false,
+                Some(result),
+                config.docker_api_reachable_ack,
+            );
+        }
         return Ok(());
     }
     #[cfg(target_os = "linux")]
@@ -1613,6 +1686,45 @@ mod tests {
 mod managed_probe_tests {
     use super::managed_probe::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn managed_local_preflight_selection() {
+        use super::{managed_local_needs_probe, DeploymentKind};
+        assert!(managed_local_needs_probe(
+            DeploymentKind::Local,
+            true,
+            false
+        ));
+        assert!(!managed_local_needs_probe(
+            DeploymentKind::Local,
+            true,
+            true
+        ));
+        assert!(!managed_local_needs_probe(
+            DeploymentKind::Local,
+            false,
+            false
+        ));
+        assert!(!managed_local_needs_probe(
+            DeploymentKind::Container,
+            true,
+            false
+        ));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn test_targets_replace_production_and_reject_invalid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = r#"{"unix":["/synthetic/socket"],"tcp":["127.0.0.1:12345"]}"#;
+        let targets = targets_with_override(dir.path(), Some(json)).unwrap();
+        assert_eq!(
+            targets.unix,
+            vec![std::path::PathBuf::from("/synthetic/socket")]
+        );
+        assert_eq!(targets.tcp.len(), 1);
+        assert!(targets_with_override(dir.path(), Some("invalid")).is_err());
+    }
 
     #[test]
     fn unavailable_socket_and_startup_decision() {

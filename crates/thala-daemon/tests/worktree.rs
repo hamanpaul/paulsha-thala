@@ -4168,6 +4168,8 @@ fn linux_root_preparation_protects_shared_objects() {
         let runtime_dir = PathBuf::from(&runtime.paths.runtime_root)
             .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
         fs::create_dir_all(&runtime_dir).unwrap();
+        thala_daemon::platform::unix::set_owner(&runtime_dir, 0, common::TEST_CORE_GID).unwrap();
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o750)).unwrap();
         thala_daemon::worktree::ensure_worktree_created(
             &config,
             &seeded_connection(&job),

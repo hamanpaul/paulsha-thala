@@ -2821,7 +2821,15 @@ mod tests {
         };
         local_recover_at(&connection, &config, &proc_root, &lease, &mut signal).unwrap();
         assert!(sent.borrow().is_empty());
+        fs::write(pid.join("cgroup"), "0::/foreign").unwrap();
         config.straggler_grace_secs = 0;
+        assert!(
+            local_recover_at(&connection, &config, &proc_root, &lease, &mut signal)
+                .unwrap()
+                .contains("部署外程序")
+        );
+        assert!(sent.borrow().is_empty());
+        fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
         local_recover_at(&connection, &config, &proc_root, &lease, &mut signal).unwrap();
         assert_eq!(*sent.borrow(), vec![123]);
         assert!(!processes_cleared(&connection, &job).unwrap());

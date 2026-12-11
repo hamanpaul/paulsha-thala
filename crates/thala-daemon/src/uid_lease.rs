@@ -2786,17 +2786,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn local_recovery_waits_signals_and_marks_cleared() {
+        use std::os::unix::fs::MetadataExt;
+
         let root = tempfile::tempdir().unwrap();
         let proc_root = root.path().join("proc");
         fs::create_dir_all(proc_root.join("self")).unwrap();
         fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
         let pid = proc_root.join("123");
         fs::create_dir(&pid).unwrap();
-        fs::write(
-            pid.join("status"),
-            "State: S\nUid: 39999 39999 39999 39999\n",
-        )
-        .unwrap();
+
         fs::write(
             pid.join("stat"),
             format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
@@ -2810,8 +2808,25 @@ mod tests {
         let job = seed(&connection, 1);
         record_exit(&connection);
         connection.execute_batch("INSERT INTO credential_grants VALUES ('grant', 'job-1', 1, 'codex', '[]', 'materialized', NULL, 5)").unwrap();
-        let retained = root.path().join("retained");
+        let retained_dir = Path::new(&config.paths.job_tmp_root).join("job-1@1");
+        fs::create_dir_all(&retained_dir).unwrap();
+        let retained = retained_dir.join("retained");
         fs::write(&retained, "data").unwrap();
+        let uid = fs::metadata(&retained).unwrap().uid();
+        connection
+            .execute("UPDATE uid_leases SET uid = ?1, gid = ?1", [uid])
+            .unwrap();
+        fs::write(
+            pid.join("status"),
+            format!("State: S\nUid: {uid} {uid} {uid} {uid}\n"),
+        )
+        .unwrap();
+        let grant = || {
+            connection.query_row("SELECT grant_id, job_id, attempt, harness, files_json, state, refreshed_in_attempt, seq FROM credential_grants", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?, row.get::<_, Option<i64>>(6)?, row.get::<_, i64>(7)?))
+            }).unwrap()
+        };
+        let original_grant = grant();
         let lease = thala_store::facts::load_uid_leases(&connection, false)
             .unwrap()
             .remove(0);
@@ -2843,12 +2858,10 @@ mod tests {
                 .contains("Local 清理尚未接線")
         );
         assert!(processes_cleared(&connection, &job).unwrap());
-        assert!(retained.exists());
-        for (table, expected) in [
-            ("credential_grants", 1),
-            ("isolation_probes", 0),
-            ("isolation_incidents", 0),
-        ] {
+        assert_eq!(fs::metadata(&retained).unwrap().uid(), lease.uid);
+        assert_eq!(fs::read(&retained).unwrap(), b"data");
+        assert_eq!(grant(), original_grant);
+        for (table, expected) in [("isolation_probes", 0), ("isolation_incidents", 0)] {
             let count: i64 = connection
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
                     row.get(0)

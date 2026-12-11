@@ -2930,6 +2930,49 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn local_cleanup_errors_and_pending_hold_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        seed(&connection, 1);
+        record_exit(&connection);
+        let homes = Path::new(&config.paths.job_home_root);
+        fs::write(homes, b"block").unwrap();
+        test_set_live_pids(Some(vec![]));
+        let held = tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert!(held.iter().any(
+            |entry| entry.kind == DoctorKind::UidLeaseHeld && entry.detail.contains("清理失敗")
+        ));
+        fs::remove_file(homes).unwrap();
+        let worktrees = Path::new(&config.paths.worktree_root);
+        fs::write(worktrees, b"block").unwrap();
+        let held = tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert!(held
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::UidLeaseHeld && entry.detail.contains("殘留")));
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::remove_file(worktrees).unwrap();
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        test_set_live_pids(None);
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn local_recovery_waits_signals_and_marks_cleared() {
         use std::os::unix::fs::MetadataExt;
 

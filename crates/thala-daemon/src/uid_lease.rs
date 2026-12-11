@@ -1,4 +1,4 @@
-//! UID 租約（規格 §8.1）。容器模式才啟用；Local 部署維持 M3。
+//! UID 租約（規格 §8.1）；Local 回收目前只判定保留條件。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -200,8 +200,8 @@ pub fn reconcile(connection: &Connection, config: &DaemonConfig) -> io::Result<V
 
 /// 主迴圈的分層回收：退出列之後才 SIGKILL，歸零後才寫 cleared，收取且清理完成才釋放。
 pub fn tick(connection: &Connection, config: &DaemonConfig) -> io::Result<Vec<DoctorEntry>> {
-    if config.deployment != DeploymentKind::Container {
-        return Ok(Vec::new());
+    if config.deployment == DeploymentKind::Local {
+        return tick_local_at(connection, config, Path::new("/proc"));
     }
     // P12：清理失敗的紀錄除了直接寫 daemon-doctor.json，也放進回傳值；正式主迴圈每輪以回傳的
     // entries 整份重寫 doctor，只靠直接寫檔的紀錄會在同一輪被蓋掉。
@@ -219,6 +219,62 @@ pub fn tick(connection: &Connection, config: &DaemonConfig) -> io::Result<Vec<Do
     )?);
     crate::cred_grant::retry_revoke(connection, config)?;
     Ok(doctor_entries)
+}
+
+fn tick_local_at(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_root: &Path,
+) -> io::Result<Vec<DoctorEntry>> {
+    let leases = thala_store::facts::load_uid_leases(connection, false)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let mut entries = Vec::new();
+    for lease in leases {
+        let identity_safe = config
+            .uid_pools
+            .get(&lease.pool)
+            .is_some_and(|pool| pool.contains(&(lease.uid, lease.gid)))
+            && lease_identity_safe(config, lease.uid, lease.gid)
+            && ![config.judgment_uid, config.judgment_proxy_uid]
+                .into_iter()
+                .flatten()
+                .any(|(uid, _)| uid == lease.uid);
+        let reason = if !identity_safe {
+            "租約不在池內或與受保護身分重疊".to_owned()
+        } else {
+            local_hold_reason(proc_root, lease.uid)
+        };
+        entries.push(DoctorEntry {
+            kind: DoctorKind::UidLeaseHeld,
+            claim: claim_for(config, &lease.job),
+            job: Some(lease.job),
+            detail: format!("UID {}：{}", lease.uid, reason),
+        });
+    }
+    Ok(entries)
+}
+
+#[cfg(target_os = "linux")]
+fn local_hold_reason(proc_root: &Path, uid: u32) -> String {
+    use direct_process::{classify_processes_at, deployment_cgroup_at, ProcessClass};
+    let Some(group) = deployment_cgroup_at(proc_root) else {
+        return "無法取得部署 cgroup".to_owned();
+    };
+    match classify_processes_at(proc_root, uid, &group) {
+        Err(error) => format!("無法掃描程序：{error}"),
+        Ok(processes) => match processes
+            .iter()
+            .find(|process| process.class == ProcessClass::Outside)
+        {
+            Some(process) => format!("部署外程序 PID {}", process.pid),
+            None => "Local 回收尚未接線".to_owned(),
+        },
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn local_hold_reason(_proc_root: &Path, _uid: u32) -> String {
+    "無法取得部署 cgroup".to_owned()
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1882,7 +1938,6 @@ fn scan_proc_uids_reading(
 
 // 直接部署回收的準備函式；接線由後續工作處理。
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 mod direct_process {
     use super::*;
 
@@ -1892,6 +1947,7 @@ mod direct_process {
         Outside,
         Zombie,
     }
+    #[allow(dead_code)]
     #[derive(Debug)]
     pub(super) struct Process {
         pub(super) pid: u32,
@@ -1992,6 +2048,7 @@ mod direct_process {
         result.sort_by_key(|p| p.pid);
         Ok(result)
     }
+    #[allow(dead_code)]
     pub(super) fn signal_checked_at<H>(
         root: &Path,
         uid: u32,
@@ -2019,6 +2076,7 @@ mod direct_process {
         signal(handle)
     }
 
+    #[allow(dead_code)]
     pub(super) fn signal_process(
         root: &Path,
         uid: u32,
@@ -2680,6 +2738,89 @@ mod tests {
                    VALUES ('job-1', 1, 'runtime', 'daemon', 'tree_exited', 5);",
             )
             .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_tick_holds_lease_without_reclamation() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        assert!(tick_local_at(&connection, &config, &proc_root)
+            .unwrap()
+            .is_empty());
+        let job = seed(&connection, 1);
+        connection.execute_batch("INSERT INTO credential_grants VALUES ('grant', 'job-1', 1, 'codex', '[]', 'materialized', NULL, 5)").unwrap();
+        let held = tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert!(held[0].detail.contains("39999"));
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        for protected in 0..2 {
+            config.judgment_uid = (protected == 0).then_some((39999, 39999));
+            config.judgment_proxy_uid = (protected == 1).then_some((39999, 39999));
+            assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
+                .detail
+                .contains("身分"));
+        }
+        config.judgment_uid = None;
+        config.judgment_proxy_uid = None;
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        for value in [None, Some("1::/other"), Some("0::/")] {
+            if let Some(value) = value {
+                fs::write(proc_root.join("self/cgroup"), value).unwrap();
+            }
+            assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
+                .detail
+                .contains("cgroup"));
+        }
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let pid = proc_root.join("123");
+        fs::create_dir(&pid).unwrap();
+        fs::write(
+            pid.join("status"),
+            "State: S\nUid: 39999 39999 39999 39999\n",
+        )
+        .unwrap();
+        fs::write(
+            pid.join("stat"),
+            format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
+        )
+        .unwrap();
+        fs::write(pid.join("cgroup"), "0::/foreign").unwrap();
+        assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
+            .detail
+            .contains("123"));
+        fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
+        let held = tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert_eq!(held[0].kind, DoctorKind::UidLeaseHeld);
+        assert!(held[0].detail.contains("Local 回收尚未接線"));
+        assert!(!processes_cleared(&connection, &job).unwrap());
+        assert!(pid.exists());
+        for table in ["isolation_probes", "isolation_incidents"] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        let state: String = connection
+            .query_row(
+                "SELECT state FROM credential_grants WHERE grant_id = 'grant'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "materialized");
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

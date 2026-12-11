@@ -2742,6 +2742,110 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn local_tick_rejects_each_unsafe_lease_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let pid = proc_root.join("123");
+        fs::create_dir(&pid).unwrap();
+        fs::write(
+            pid.join("status"),
+            "State: S\nUid: 39999 39999 39999 39999\n",
+        )
+        .unwrap();
+        fs::write(
+            pid.join("stat"),
+            format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
+        )
+        .unwrap();
+        fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 1);
+        assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
+            .detail
+            .contains("Local 回收尚未接線"));
+
+        for case in 0..9 {
+            let mut current = config.clone();
+            let (uid, gid) = match case {
+                0 => {
+                    current.uid_pools.clear();
+                    (39999, 39999)
+                }
+                1 => {
+                    current.uid_pools.insert(UidPoolKind::Builder, vec![(0, 0)]);
+                    (0, 0)
+                }
+                2 => {
+                    current
+                        .uid_pools
+                        .insert(UidPoolKind::Builder, vec![(39999, 39998)]);
+                    (39999, 39998)
+                }
+                3 => {
+                    current.core_uid = Some((39999, 39999));
+                    (39999, 39999)
+                }
+                4 => {
+                    current.discovery_uid = Some((39999, 39999));
+                    (39999, 39999)
+                }
+                5 => {
+                    current.forge_uid = Some((39999, 39999));
+                    (39999, 39999)
+                }
+                6 => {
+                    current.release_probe_uid = Some((39999, 39999));
+                    (39999, 39999)
+                }
+                7 => {
+                    current.judgment_uid = Some((39999, 39999));
+                    (39999, 39999)
+                }
+                8 => {
+                    current.judgment_proxy_uid = Some((39999, 39999));
+                    (39999, 39999)
+                }
+                _ => unreachable!(),
+            };
+            connection
+                .execute("UPDATE uid_leases SET uid = ?1, gid = ?2", (uid, gid))
+                .unwrap();
+            let held = tick_local_at(&connection, &current, &proc_root).unwrap();
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].kind, DoctorKind::UidLeaseHeld);
+            assert!(
+                held[0].detail.contains("租約不在池內或與受保護身分重疊"),
+                "case {case}: {}",
+                held[0].detail
+            );
+            assert!(!processes_cleared(&connection, &job).unwrap());
+            assert!(pid.join("status").exists());
+            assert_eq!(
+                thala_store::facts::load_uid_leases(&connection, false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            for table in ["isolation_probes", "isolation_incidents"] {
+                let count: i64 = connection
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn local_tick_holds_lease_without_reclamation() {
         let root = tempfile::tempdir().unwrap();
         let proc_root = root.path().join("proc");

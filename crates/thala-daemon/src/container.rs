@@ -1626,4 +1626,103 @@ mod managed_probe_tests {
     fn startupup_error_with_ack() -> bool {
         startup_decision(false, Some(Err(std::io::Error::other("failed"))), true).is_err()
     }
+    #[test]
+    fn unix_listeners_and_rootless_targets() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("users");
+        std::fs::create_dir_all(root.join("1")).unwrap();
+        std::fs::create_dir_all(root.join("2")).unwrap();
+        let path = root.join("2/docker.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let targets = production_targets(&root).unwrap();
+        assert_eq!(targets.unix.len(), 4);
+        assert_eq!(targets.tcp.len(), 4);
+        let selected = Targets {
+            unix: targets.unix[2..].to_vec(),
+            tcp: vec![],
+        };
+        let deadline = || Instant::now() + Duration::from_secs(1);
+        assert!(probe(&selected, deadline(), &mut |_| Ok(())).unwrap());
+        drop(listener);
+        assert!(!probe(&selected, deadline(), &mut |_| Ok(())).unwrap());
+        assert_eq!(
+            production_targets(&dir.path().join("missing"))
+                .unwrap()
+                .unix
+                .len(),
+            2
+        );
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(production_targets(&file).is_err());
+    }
+
+    #[test]
+    fn tcp_loopback_and_record_failure() {
+        use std::net::TcpListener;
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = TcpListener::bind(address).expect("IPv4 與 IPv6 loopback 必須可用");
+            listener.set_nonblocking(true).unwrap();
+            let target = listener.local_addr().unwrap();
+            let targets = Targets {
+                unix: vec![],
+                tcp: vec![target],
+            };
+            let deadline = || Instant::now() + Duration::from_secs(1);
+            assert!(
+                probe(&targets, deadline(), &mut |_| Err(std::io::Error::other(
+                    "record failed"
+                )))
+                .is_err()
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert!(probe(&targets, deadline(), &mut |_| Ok(())).unwrap());
+            drop(listener);
+            assert!(!probe(&targets, deadline(), &mut |_| Ok(())).unwrap());
+        }
+    }
+
+    #[test]
+    fn decision_and_deadline_fail_closed() {
+        assert!(startup_decision(true, None, false).is_ok());
+        assert!(startup_decision(false, Some(Ok(true)), true).is_ok());
+        assert!(startup_decision(false, None, true).is_err());
+        let targets = Targets {
+            unix: vec![std::path::PathBuf::from("/nonexistent/synthetic.sock")],
+            tcp: vec![],
+        };
+        let result = probe(&targets, Instant::now(), &mut |_| Ok(()));
+        assert_eq!(
+            result.as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(startup_decision(false, Some(result), true).is_err());
+    }
+
+    #[test]
+    fn socket_permissions_are_checked_as_non_root() {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        if super::daemon_uid() == Some(0) {
+            eprintln!("root 身分略過 mode 000 socket 測試");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let _listener = UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+        let targets = Targets {
+            unix: vec![path],
+            tcp: vec![],
+        };
+        assert!(!probe(
+            &targets,
+            Instant::now() + Duration::from_secs(1),
+            &mut |_| Ok(())
+        )
+        .unwrap());
+    }
 }

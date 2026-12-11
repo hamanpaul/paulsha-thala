@@ -25,6 +25,99 @@ use std::time::Instant;
 #[path = "platform/unix_probe_socket.rs"]
 mod probe_socket;
 
+#[cfg(target_os = "linux")]
+#[path = "platform/unix_socket_connect.rs"]
+mod unix_socket_connect;
+
+/// 受管部署沿用 release 的唯一判定。
+#[allow(dead_code)]
+pub(crate) fn is_managed(config: &DaemonConfig) -> bool {
+    config.seeds_builtin_release()
+}
+
+// 由後續 a3dockerwire 接線。
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+mod managed_probe {
+    use super::*;
+    use std::net::{Ipv6Addr, SocketAddr};
+    use std::path::{Path, PathBuf};
+
+    pub(super) struct Targets {
+        pub unix: Vec<PathBuf>,
+        pub tcp: Vec<SocketAddr>,
+    }
+
+    pub(super) fn production_targets(root: &Path) -> io::Result<Targets> {
+        let mut unix = vec![
+            PathBuf::from("/var/run/docker.sock"),
+            PathBuf::from("/run/docker.sock"),
+        ];
+        match std::fs::read_dir(root) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if entry.file_type()?.is_dir() {
+                        unix.push(entry.path().join("docker.sock"));
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let tcp = [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]
+        .into_iter()
+        .flat_map(|ip| {
+            thala_domain::trial::DOCKER_API_PORTS
+                .into_iter()
+                .map(move |port| SocketAddr::new(ip, port))
+        })
+        .collect();
+        Ok(Targets { unix, tcp })
+    }
+
+    pub(super) fn probe(
+        targets: &Targets,
+        deadline: Instant,
+        record: &mut ProbeRecorder<'_>,
+    ) -> io::Result<bool> {
+        for path in &targets.unix {
+            if unix_socket_connect::connect(path, deadline)? {
+                return Ok(true);
+            }
+        }
+        for addr in &targets.tcp {
+            if tcp_targets_reachable_on(&[addr.ip()], &[addr.port()], deadline, record)? {
+                return Ok(true);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Docker API probe timed out",
+            ));
+        }
+        Ok(false)
+    }
+
+    pub(super) fn startup_decision(
+        root: bool,
+        result: Option<io::Result<bool>>,
+        ack: bool,
+    ) -> io::Result<()> {
+        if root {
+            return Ok(());
+        }
+        match result.ok_or_else(|| io::Error::other("Docker API probe result missing"))?? {
+            true if !ack => Err(io::Error::other("Docker API reachable")),
+            _ => Ok(()),
+        }
+    }
+}
+
 static ACTIVE_CONFIG: OnceLock<DaemonConfig> = OnceLock::new();
 
 /// docker API 探針一輪的期限（毫秒）。外連判定以它界定探針 DNS 時窗的長度（R83）。
@@ -1504,5 +1597,33 @@ mod tests {
         );
         assert!(!unreachable.unwrap(), "路由回報不可達才算不可達");
         assert_eq!(recorded, 0);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod managed_probe_tests {
+    use super::managed_probe::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn unavailable_socket_and_startup_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let targets = Targets {
+            unix: vec![dir.path().join("missing")],
+            tcp: vec![],
+        };
+        let result = probe(
+            &targets,
+            Instant::now() + Duration::from_secs(1),
+            &mut |_| Ok(()),
+        );
+        assert!(!result.as_ref().unwrap());
+        assert!(startup_decision(false, Some(result), false).is_ok());
+        assert!(startup_decision(false, Some(Ok(true)), false).is_err());
+        assert!(startupup_error_with_ack());
+    }
+
+    fn startupup_error_with_ack() -> bool {
+        startup_decision(false, Some(Err(std::io::Error::other("failed"))), true).is_err()
     }
 }

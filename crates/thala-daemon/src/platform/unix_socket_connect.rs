@@ -10,6 +10,7 @@ use std::time::Instant;
 
 pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<bool> {
     let bytes = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un 的全零值可作為初始化的空位址。
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
         return Err(io::Error::new(
@@ -21,6 +22,7 @@ pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<bool> {
     for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
         *dst = *src as libc::c_char;
     }
+    // SAFETY: 參數為有效的 socket 類型與旗標。
     let raw = unsafe {
         libc::socket(
             libc::AF_UNIX,
@@ -31,6 +33,7 @@ pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<bool> {
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: 成功的 socket 呼叫回傳唯一擁有的有效 fd。
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     let len =
         (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
@@ -41,6 +44,7 @@ pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<bool> {
                 "Unix connect timed out",
             ));
         }
+        // SAFETY: addr 已初始化，長度涵蓋路徑與終止字元，fd 有效。
         let rc = unsafe {
             libc::connect(
                 fd.as_raw_fd(),
@@ -78,6 +82,7 @@ pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<bool> {
             events: libc::POLLOUT,
             revents: 0,
         };
+        // SAFETY: pollfd 指向一個有效且可寫的 pollfd。
         let rc = unsafe { libc::poll(&mut pollfd, 1, millis) };
         if rc == 0 {
             continue;
@@ -91,6 +96,7 @@ pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<bool> {
         }
         let mut result: libc::c_int = 0;
         let mut len = std::mem::size_of_val(&result) as libc::socklen_t;
+        // SAFETY: result 與 len 指向大小正確的可寫緩衝區，fd 有效。
         if unsafe {
             libc::getsockopt(
                 fd.as_raw_fd(),

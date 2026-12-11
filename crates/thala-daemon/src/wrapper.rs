@@ -940,6 +940,12 @@ pub(crate) fn configure_job_environment(
     if let Some((uid, gid)) = launch.uid_gid {
         #[cfg(unix)]
         {
+            if let Some(limit) = config.job_task_limit {
+                // 上限以 job 執行的 UID 計算。容器 pids 上限與直接部署的 TasksMax 不變；
+                // 每 job 上限乘以並行數，加 daemon 與 Core 保留量，不得超過 runtime 上限，
+                // 此數值關係由部署設定決定。
+                crate::platform::unix::configure_job_task_limit(command, limit);
+            }
             if uses_attempt_object_context(launch, config.deployment) {
                 // 容器與持有租約的 Local job 必須清除輔助群組；M3 persona 維持原行為。
                 crate::platform::unix::apply_container_job_credentials(command, uid, gid);
@@ -948,10 +954,20 @@ pub(crate) fn configure_job_environment(
                 command.uid(uid).gid(gid);
             }
         }
+        // Windows 不設定 RLIMIT_NPROC。
         #[cfg(not(unix))]
         let _ = (uid, gid, config);
     }
     Ok(())
+}
+
+#[cfg(all(feature = "test-support", unix))]
+pub fn test_configure_job_environment(
+    command: &mut Command,
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+) -> io::Result<()> {
+    configure_job_environment(command, launch, config, &[])
 }
 
 // R34 image contract; host deployments never consult this path.

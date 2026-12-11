@@ -1062,6 +1062,19 @@ fn managed_local_doctor(
     state: &ProbeState,
     ack: bool,
 ) -> Option<thala_domain::projection::DoctorEntry> {
+    if state.managed_write_failure && state.managed_pending_gate == Some(false) {
+        let status = if state.managed_gate_open {
+            "launch stopped; "
+        } else {
+            ""
+        };
+        return Some(thala_domain::projection::DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::DockerApiReachable,
+            claim: None,
+            job: None,
+            detail: format!("error: {status}dispatch gate close write failed; retry next tick (Docker API unavailable)"),
+        });
+    }
     let reason = state
         .last_failure
         .as_deref()
@@ -1242,6 +1255,46 @@ mod tests {
     /// 釋放關掉另一個測試仍在斷言的 socket（P10a）。
     #[cfg(target_os = "linux")]
     static HELD_SOCKETS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn managed_local_close_write_failure_is_reported_and_retried() {
+        let db = thala_store::connection::open_in_memory().unwrap();
+        let bad = rusqlite::Connection::open_in_memory().unwrap();
+        let mut state = ProbeState::default();
+        for (round, result) in [Err(io::Error::other("probe failed")), Ok(false), Ok(false)]
+            .into_iter()
+            .enumerate()
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(result).unwrap();
+            state.pending = Some(PendingProbe {
+                started: Instant::now(),
+                receiver: rx,
+                deadline_reported: false,
+            });
+            state.last_probe = Some(Instant::now());
+            let connection = if round == 2 { &bad } else { &db };
+            assert_eq!(
+                managed_local_tick(connection, 300, false, &mut state, || Ok(false)).is_err(),
+                round == 2
+            );
+        }
+        let detail = managed_local_doctor(&state, false).unwrap().detail;
+        assert!(
+            detail.starts_with("error:")
+                && detail.contains("write failed")
+                && detail.contains("retry")
+                && detail.contains("launch stopped")
+                && !detail.contains("container")
+        );
+        let open: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason='docker_api_reachable' AND closed_seq IS NULL)", [], |r| r.get(0)).unwrap();
+        assert!(open);
+        managed_local_tick(&db, 300, false, &mut state, || Ok(false)).unwrap();
+        let open: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason='docker_api_reachable' AND closed_seq IS NULL)", [], |r| r.get(0)).unwrap();
+        assert!(!open);
+        assert!(managed_local_doctor(&state, false).is_none());
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

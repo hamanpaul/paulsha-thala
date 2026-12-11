@@ -7546,8 +7546,6 @@ pub(crate) mod m5_probe_harvest {
     use std::io;
     #[cfg(any(test, feature = "test-support"))]
     use std::path::Path;
-    #[cfg(test)]
-    use std::path::PathBuf;
 
     #[cfg(any(test, feature = "test-support"))]
     use thala_domain::intervention::JobCheckpointKind;
@@ -7612,30 +7610,18 @@ pub(crate) mod m5_probe_harvest {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
-        use std::sync::Mutex;
 
         use thala_domain::ids::JobId;
 
         use crate::isolation_run::job_isolation_verdict;
-
-        /// 寫出可執行的假探針；與其他測試的 fork 競爭以 `SCRIPT_LOCK` 序列化，避免 ETXTBSY。
-        static SCRIPT_LOCK: Mutex<()> = Mutex::new(());
+        use crate::isolation_run::tests::{fake_probe, SCRIPT_LOCK};
 
         fn job_of(id: &str) -> JobRef {
             JobRef {
                 job: JobId::from(id),
                 attempt: 1,
             }
-        }
-
-        fn fake_probe(dir: &Path, body: &str) -> PathBuf {
-            let path = dir.join("fake-probe");
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake probe");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-            path
         }
 
         /// 建一個含單一 job 列與對應租約的 in-memory store（`isolation_probes` 外鍵需要 jobs 列）。

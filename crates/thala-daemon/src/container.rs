@@ -1025,7 +1025,6 @@ where
     let result = probe_tick_linux_with_state(seconds, ack, state, probe);
     if state.last_failure.is_none()
         && state.pending.as_ref().map(|pending| pending.started) == old_pending
-        && old_pending.is_some()
     {
         state.last_failure = old_failure;
     } else if let Some(reason) = state.last_failure.as_ref() {
@@ -1250,6 +1249,91 @@ mod tests {
         assert!(detail.starts_with("error:"));
         assert!(detail.contains("launch stopped"));
         assert!(!detail.contains("container"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn managed_local_failure_modes_retry_ack_and_recovery() {
+        for mode in 0..3 {
+            let db = thala_store::connection::open_in_memory().unwrap();
+            let mut state = ProbeState::default();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            if mode == 0 {
+                sender.send(Err(io::Error::other("record failed"))).unwrap();
+            }
+            let _sender = if mode == 2 {
+                drop(sender);
+                None
+            } else {
+                Some(sender)
+            };
+            state.pending = Some(PendingProbe {
+                started: if mode == 1 {
+                    Instant::now() - PROBE_DEADLINE
+                } else {
+                    Instant::now()
+                },
+                receiver,
+                deadline_reported: false,
+            });
+            state.last_probe = Some(Instant::now());
+            managed_local_tick(&db, 300, false, &mut state, || Ok(false)).unwrap();
+            let (error, last_ok): (Option<String>, Option<u64>) = db.query_row("SELECT last_error, last_ok_unix FROM refresh_freshness WHERE kind='docker_api_probe'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert!(error.is_some());
+            assert!(last_ok.is_none());
+            let detail = managed_local_doctor(&state, false).unwrap().detail;
+            assert!(
+                detail.starts_with("error:")
+                    && detail.contains("launch stopped")
+                    && !detail.contains("container")
+            );
+            db.execute_batch("CREATE TRIGGER fail_repeat BEFORE UPDATE ON refresh_freshness BEGIN SELECT RAISE(ABORT, 'repeated write'); END;").unwrap();
+            managed_local_tick(&db, 300, false, &mut state, || Ok(false)).unwrap();
+            db.execute_batch("DROP TRIGGER fail_repeat").unwrap();
+            for round in 0..2 {
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(Ok(false)).unwrap();
+                state.pending = Some(PendingProbe {
+                    started: Instant::now(),
+                    receiver: rx,
+                    deadline_reported: false,
+                });
+                managed_local_tick(&db, 300, false, &mut state, || Ok(false)).unwrap();
+                let open: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason='docker_api_reachable' AND closed_seq IS NULL)", [], |r| r.get(0)).unwrap();
+                assert_eq!(open, round == 0);
+            }
+        }
+        for ack in [false, true] {
+            let db = thala_store::connection::open_in_memory().unwrap();
+            let bad = rusqlite::Connection::open_in_memory().unwrap();
+            let mut state = ProbeState::default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Err(io::Error::other("synthetic"))).unwrap();
+            state.pending = Some(PendingProbe {
+                started: Instant::now(),
+                receiver: rx,
+                deadline_reported: false,
+            });
+            state.last_probe = Some(Instant::now());
+            assert!(managed_local_tick(&bad, 300, ack, &mut state, || Ok(false)).is_err());
+            let detail = managed_local_doctor(&state, ack).unwrap().detail;
+            assert!(
+                detail.starts_with("error:")
+                    && !detail.contains("launch stopped")
+                    && !detail.contains("container")
+            );
+            assert!(detail.contains(if ack { "acknowledged" } else { "write failed" }));
+            managed_local_tick(&db, 300, ack, &mut state, || Ok(false)).unwrap();
+            let (open, error): (bool, Option<String>) = db.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason='docker_api_reachable' AND closed_seq IS NULL), last_error FROM refresh_freshness WHERE kind='docker_api_probe'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(open, !ack);
+            assert_eq!(error.as_deref(), Some("synthetic"));
+            let detail = managed_local_doctor(&state, ack).unwrap().detail;
+            assert!(detail.contains(if ack {
+                "acknowledged"
+            } else {
+                "launch stopped"
+            }));
+        }
     }
 
     #[test]

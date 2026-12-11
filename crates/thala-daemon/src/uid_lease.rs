@@ -255,8 +255,20 @@ fn tick_local_at(
             detail: format!("UID {}：{}", lease.uid, reason),
         });
     }
-    if has_leases {
-        crate::cred_grant::retry_revoke(connection, config)?;
+    if !has_leases {
+        return Ok(entries);
+    }
+    if let Err(error) = crate::cred_grant::retry_revoke(connection, config) {
+        let remaining = thala_store::facts::load_uid_leases(connection, false)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        for lease in remaining {
+            entries.push(DoctorEntry {
+                kind: DoctorKind::UidLeaseHeld,
+                claim: claim_for(config, &lease.job),
+                job: Some(lease.job),
+                detail: format!("UID {}：憑證撤銷重試失敗：{error}", lease.uid),
+            });
+        }
     }
     Ok(entries)
 }
@@ -313,6 +325,7 @@ fn local_recover_at(
         record_agent_exited_digest_at_tree_exit(connection, config, &lease.job);
         thala_store::write::mark_uid_processes_cleared(connection, &lease.job)
             .map_err(io::Error::other)?;
+        return Ok(Some("等待收取或程序清除".to_owned()));
     }
     if !processes.is_empty() {
         return Ok(Some("等待程序結束".to_owned()));
@@ -2867,6 +2880,7 @@ mod tests {
         fs::create_dir_all(harness.parent().unwrap()).unwrap();
         fs::write(&harness, b"block").unwrap();
         test_set_live_pids(Some(vec![]));
+        tick_local_at(&connection, &config, &proc_root).unwrap();
         let held = tick_local_at(&connection, &config, &proc_root).unwrap();
         assert!(held
             .iter()
@@ -2946,6 +2960,7 @@ mod tests {
         let homes = Path::new(&config.paths.job_home_root);
         fs::write(homes, b"block").unwrap();
         test_set_live_pids(Some(vec![]));
+        tick_local_at(&connection, &config, &proc_root).unwrap();
         let held = tick_local_at(&connection, &config, &proc_root).unwrap();
         assert!(held.iter().any(
             |entry| entry.kind == DoctorKind::UidLeaseHeld && entry.detail.contains("清理失敗")
@@ -2966,6 +2981,53 @@ mod tests {
         fs::remove_file(worktrees).unwrap();
         tick_local_at(&connection, &config, &proc_root).unwrap();
         test_set_live_pids(None);
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_foreign_process_keeps_residue_until_next_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let pid = proc_root.join("123");
+        fs::create_dir(&pid).unwrap();
+        fs::write(
+            pid.join("status"),
+            "State: S\nUid: 39999 39999 39999 39999\n",
+        )
+        .unwrap();
+        fs::write(
+            pid.join("stat"),
+            format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
+        )
+        .unwrap();
+        fs::write(pid.join("cgroup"), "0::/foreign").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 1);
+        record_exit(&connection);
+        let home = Path::new(&config.paths.job_home_root).join("job-1@1");
+        fs::create_dir_all(&home).unwrap();
+        test_set_live_pids(Some(vec![]));
+        assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
+            .detail
+            .contains("部署外程序"));
+        assert!(home.exists());
+        fs::remove_dir_all(pid).unwrap();
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert!(processes_cleared(&connection, &job).unwrap());
+        assert!(home.exists());
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        test_set_live_pids(None);
+        assert!(!home.exists());
         assert!(thala_store::facts::load_uid_leases(&connection, false)
             .unwrap()
             .is_empty());

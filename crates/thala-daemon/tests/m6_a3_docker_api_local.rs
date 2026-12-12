@@ -119,3 +119,108 @@ fn managed_local_probes_daemon_identity() {
     }
     drop(unix);
 }
+
+#[test]
+fn managed_local_periodic_probe_opens_gate() {
+    if thala_daemon::platform::unix::is_root() {
+        return;
+    }
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.managed_release = true;
+    config.docker_probe_secs = 1;
+    config.core_uid = None;
+    config.persona_uids.clear();
+    let program = runtime.root.path().join("program");
+    let releases = runtime.root.path().join("releases");
+    config.paths.program_root = program.to_string_lossy().into_owned();
+    config.paths.release_root = releases.to_string_lossy().into_owned();
+    fs::create_dir_all(&releases).unwrap();
+    fs::create_dir_all(program.join("bin")).unwrap();
+    fs::create_dir_all(program.join("builtin-release")).unwrap();
+    let binary = fs::read(env!("CARGO_BIN_EXE_thala-core")).unwrap();
+    let sha = Digest(Sha256::digest(&binary).into());
+    fs::write(program.join("bin/thala-core"), binary).unwrap();
+    fs::set_permissions(
+        program.join("bin/thala-core"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let manifest = ReleaseManifestRecord {
+        format_version: 1,
+        release: ReleaseId(sha.to_string()[..16].into()),
+        source_tree: Some(BuildId(Digest([7; 32]))),
+        binary_sha256: sha,
+        schema_version: 6,
+        daemon_protocol: 1,
+        monitor_wire: 3,
+        envelope_format: 1,
+        terminal_contract: 1,
+        stage_contract: 1,
+        build_flavor: BuildFlavorKind::Release,
+    };
+    fs::write(
+        program.join("builtin-release/manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        program.join("builtin-release/image-build-id"),
+        Digest([7; 32]).to_string(),
+    )
+    .unwrap();
+    let config_path = runtime.root.path().join("daemon.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let socket = runtime.root.path().join("periodic.sock");
+    let targets = serde_json::json!({"unix": [socket], "tcp": []});
+    let mut command = Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
+    command
+        .arg("--config")
+        .arg(&config_path)
+        .env_clear()
+        .envs(&config.inherited_env)
+        .env("THALA_TEST_DOCKER_PROBE_TARGETS", targets.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    for table in &config.harness_tables {
+        command.env(
+            &table.executable_env,
+            &config.harness_executables[&table.harness],
+        );
+    }
+    let child = common::daemon::spawn_with_stderr_log(&mut command, &runtime).unwrap();
+    let mut daemon = common::daemon::DaemonProcess::new(child, Path::new(&config.paths.state_dir));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !Path::new(&config.paths.state_dir)
+        .join("core-runtime.json")
+        .exists()
+    {
+        assert!(
+            daemon.try_wait().unwrap().is_none(),
+            "daemon 提前結束: {}",
+            common::daemon::stderr_text(&daemon)
+        );
+        assert!(Instant::now() < deadline, "daemon 啟動逾時");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    loop {
+        let opened = rusqlite::Connection::open_with_flags(&config.paths.state_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|db| db.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason = 'docker_api_reachable' AND closed_seq IS NULL)", [], |row| row.get::<_, bool>(0)))
+            .unwrap_or(false);
+        if opened {
+            break;
+        }
+        assert!(
+            daemon.try_wait().unwrap().is_none(),
+            "daemon 提前結束: {}",
+            common::daemon::stderr_text(&daemon)
+        );
+        assert!(
+            Instant::now() < deadline,
+            "週期探測未開啟 gate: {}",
+            common::daemon::stderr_text(&daemon)
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}

@@ -45,6 +45,17 @@ use crate::platform::ProcessTreePort;
 const TERMINAL_LIMIT: usize = 16 * 1024 * 1024;
 const STDOUT_LIMIT: usize = 16 * 1024 * 1024;
 
+fn core_reads_worktree(
+    connection: &Connection,
+    deployment: crate::config::DeploymentKind,
+    job: &thala_domain::job::JobRef,
+) -> io::Result<bool> {
+    if deployment == crate::config::DeploymentKind::Container {
+        return Ok(false);
+    }
+    Ok(crate::uid_lease::active_lease_identity(connection, job)?.is_none())
+}
+
 pub(crate) fn harvest_ready_jobs(
     connection: &Connection,
     config: &DaemonConfig,
@@ -219,8 +230,8 @@ fn harvest_job_with_throttle_fence(
     }
     // §13.4 agent 結束後檢查點（WP8-4）：程序樹已確認結束，且早於任何讀取 worktree 的 harvest 步驟。
     // 寫入失敗只記 stderr：缺列由 BeforeHarvest 判定 fail-closed（§6.6 第 6 點）。
-    // 容器部署：Core 非 root，不讀 worktree；AgentExited 摘要由 root daemon 在程序樹結束點寫入。
-    let core_reads_worktree = config.deployment != crate::config::DeploymentKind::Container;
+    // 容器或持有租約時，摘要由 root daemon 寫入。
+    let core_reads_worktree = core_reads_worktree(connection, config.deployment, &job.r#ref)?;
     if let Some(worktree) = launch
         .worktree_path
         .as_deref()
@@ -431,7 +442,7 @@ fn harvest_job_with_throttle_fence(
     }
     // §13.4 harvest 讀 worktree 前一刻（WP8-4）：BeforeHarvest 摘要與 WorktreeChanged 判定。
     // store 寫入失敗（含自動介入列）回傳 Err，harvest 下一輪重試，不在未判定時放行讀取。
-    // 容器部署只讀 root daemon 寫入的 AgentExited／BeforeHarvest 兩列；BeforeHarvest 尚未寫入時
+    // 容器或持有租約時只讀 root daemon 寫入的 AgentExited／BeforeHarvest 兩列；BeforeHarvest 尚未寫入時
     // 本輪提前返回稍後重試（比照 processes_cleared 為 false）。
     if launch.worktree_path.is_some() {
         let verdicts = if core_reads_worktree {
@@ -7661,6 +7672,41 @@ pub(crate) mod m5_probe_harvest {
                 )
                 .expect("seed");
             connection
+        }
+
+        #[test]
+        fn local_lease_controls_core_worktree_access() {
+            use crate::config::DeploymentKind;
+            let connection = seeded_connection();
+            let leased = job_of("job-1");
+            let absent = job_of("absent");
+            assert!(!super::super::core_reads_worktree(
+                &connection,
+                DeploymentKind::Container,
+                &leased
+            )
+            .unwrap());
+            assert!(!super::super::core_reads_worktree(
+                &connection,
+                DeploymentKind::Container,
+                &absent
+            )
+            .unwrap());
+            assert!(!super::super::core_reads_worktree(
+                &connection,
+                DeploymentKind::Local,
+                &leased
+            )
+            .unwrap());
+            assert!(
+                super::super::core_reads_worktree(&connection, DeploymentKind::Local, &absent)
+                    .unwrap()
+            );
+            connection.execute_batch("DROP TABLE uid_leases").unwrap();
+            assert!(
+                super::super::core_reads_worktree(&connection, DeploymentKind::Local, &leased)
+                    .is_err()
+            );
         }
 
         fn probe_row(

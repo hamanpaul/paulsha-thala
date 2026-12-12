@@ -6181,7 +6181,7 @@ mod tests {
                 .unwrap();
             let mut job = Job {
                 r#ref: JobRef {
-                    job: JobId::from("wp7-collect"),
+                    job: JobId::from("wp7-builder"),
                     attempt: 1,
                 },
                 claim: facts.claim.id.clone(),
@@ -6312,7 +6312,7 @@ mod tests {
                 isolation: JobIsolation::UidSeparated,
                 launched_unix: 1000,
             };
-            let dir = root.path().join("job-wp7-collect@1");
+            let dir = root.path().join("job-wp7-builder@1");
             fs::create_dir_all(&dir).unwrap();
             crate::envelope_io::write_json_atomic(dir.join("launch.json"), &launch).unwrap();
             crate::envelope_io::write_json_atomic(dir.join("runtime.json"), &runtime).unwrap();
@@ -6385,7 +6385,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-                let dir = root.path().join("job-wp7-collect@1");
+                let dir = root.path().join("job-wp7-builder@1");
                 crate::envelope_io::write_json_atomic(dir.join("launch.json"), &launch).unwrap();
                 forward_wrapper_quota(&dir, &launch, 1000);
                 let mut terminal: TerminalRecord =

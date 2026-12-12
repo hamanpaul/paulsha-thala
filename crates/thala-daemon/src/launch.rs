@@ -1385,11 +1385,7 @@ fn launch_one_inner(
         }
         prompt.push_str("job 可用資源限本 job home、checkout（如有）、上列 skills 及已交付的 inputs；不要讀 host HOME、憑證或 Core 的 repo／狀態。容器的 cargo 使用 image 內建 vendor，已配置 offline；不要連網下載依賴。\n");
         append_child_outputs_prompt(&mut prompt, &child_outputs);
-        if config.deployment == crate::config::DeploymentKind::Container
-            && stage.persona == thala_domain::persona::Persona::Builder
-        {
-            prompt.push_str(CONTAINER_BUILDER_REPACK_HINT);
-        }
+        append_repack_hint(&mut prompt, leased, stage.persona);
         if stage.persona == thala_domain::persona::Persona::Planner {
             let skeleton = serde_json::to_vec(&prompt_contract::planner_skeleton(initial_facts))
                 .map_err(|_| invalid_data("planner skeleton serialization failed"))?;
@@ -1420,9 +1416,7 @@ fn launch_one_inner(
             selected_profile,
         )?
     } else {
-        let mut environment = job_launch_environment(&config.inherited_env);
-        apply_provider_environment(&mut environment, selected_profile)?;
-        environment
+        local_job_environment(config, &job.r#ref, &job_home_text, selected_profile, leased)?
     };
     let kind = gate_kind.unwrap_or(LaunchKind::Harness);
     if let LaunchKind::Gate {
@@ -2829,6 +2823,60 @@ pub(crate) fn container_job_environment(
         .expect("without a selected API profile there is no provider environment to refuse")
 }
 
+fn append_repack_hint(prompt: &mut String, leased: bool, persona: thala_domain::persona::Persona) {
+    if leased && persona == thala_domain::persona::Persona::Builder {
+        prompt.push_str(CONTAINER_BUILDER_REPACK_HINT);
+    }
+}
+
+fn attempt_job_environment(
+    config: &crate::config::DaemonConfig,
+    job: &JobRef,
+    home: &str,
+) -> BTreeMap<String, String> {
+    let key = format!("{}@{}", job.job, job.attempt);
+    let tmp = if Path::new(home).starts_with(&config.paths.candidate_test_root) {
+        Path::new(&config.paths.candidate_test_root)
+            .join(&key)
+            .join("tmp")
+    } else {
+        Path::new(&config.paths.job_tmp_root).join(&key)
+    };
+    BTreeMap::from([
+        ("TMPDIR".to_owned(), tmp.display().to_string()),
+        (
+            "GIT_OBJECT_DIRECTORY".to_owned(),
+            Path::new(&config.paths.attempt_objects_root)
+                .join(&key)
+                .display()
+                .to_string(),
+        ),
+        (
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(),
+            Path::new(&config.repo_dir)
+                .join(".git")
+                .join("objects")
+                .display()
+                .to_string(),
+        ),
+    ])
+}
+
+fn local_job_environment(
+    config: &crate::config::DaemonConfig,
+    job: &JobRef,
+    home: &str,
+    profile: Option<&ApiProfileRecord>,
+    leased: bool,
+) -> io::Result<BTreeMap<String, String>> {
+    let mut environment = job_launch_environment(&config.inherited_env);
+    apply_provider_environment(&mut environment, profile)?;
+    if leased {
+        environment.extend(attempt_job_environment(config, job, home));
+    }
+    Ok(environment)
+}
+
 /// `profile` 是 pi 選定 model 的 API profile（非 pi 或無 profile 為 None）；其 `provider_env` 只接受
 /// `provider_env_allowed` 內、且不以 THALA_ 開頭的鍵（wrapper 會拒絕 launch.env 的 THALA_*）。
 fn container_job_environment_for_table(
@@ -2839,7 +2887,6 @@ fn container_job_environment_for_table(
     table: Option<&crate::agents::HarnessCommandTable>,
     profile: Option<&ApiProfileRecord>,
 ) -> io::Result<BTreeMap<String, String>> {
-    let key = format!("{}@{}", job.job, job.attempt);
     let mut environment = BTreeMap::new();
     let path = config
         .inherited_env
@@ -2856,14 +2903,7 @@ fn container_job_environment_for_table(
     environment.insert("HOME".to_owned(), home.to_owned());
     environment.insert("USER".to_owned(), uid.to_string());
     environment.insert("LOGNAME".to_owned(), uid.to_string());
-    let tmp = if Path::new(home).starts_with(&config.paths.candidate_test_root) {
-        Path::new(&config.paths.candidate_test_root)
-            .join(&key)
-            .join("tmp")
-    } else {
-        Path::new(&config.paths.job_tmp_root).join(&key)
-    };
-    environment.insert("TMPDIR".to_owned(), tmp.display().to_string());
+    environment.extend(attempt_job_environment(config, job, home));
     environment.insert("XDG_CONFIG_HOME".to_owned(), format!("{home}/.config"));
     environment.insert("XDG_CACHE_HOME".to_owned(), format!("{home}/.cache"));
     environment.insert("XDG_DATA_HOME".to_owned(), format!("{home}/.local/share"));
@@ -2872,16 +2912,6 @@ fn container_job_environment_for_table(
     environment.insert("RUSTUP_HOME".to_owned(), "/opt/rust/rustup".to_owned());
     environment.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
     environment.insert("GIT_CONFIG_GLOBAL".to_owned(), format!("{home}/.gitconfig"));
-    let attempt = Path::new(&config.paths.attempt_objects_root).join(&key);
-    environment.insert(
-        "GIT_OBJECT_DIRECTORY".to_owned(),
-        attempt.display().to_string(),
-    );
-    let alternates = Path::new(&config.repo_dir).join(".git").join("objects");
-    environment.insert(
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(),
-        alternates.display().to_string(),
-    );
     environment.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
     if let Some(table) = table {
         for key in &table.env_passthrough {
@@ -4660,6 +4690,60 @@ mod pi_provider_launch_tests {
     fn has_pair(argv: &[String], flag: &str, value: &str) -> bool {
         argv.windows(2)
             .any(|pair| pair[0] == flag && pair[1] == value)
+    }
+
+    #[test]
+    fn leased_local_environment_matches_container_and_preserves_unleased_values() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = pi_config(root.path());
+        config
+            .inherited_env
+            .insert("TMPDIR".into(), "inherited-tmp".into());
+        config
+            .inherited_env
+            .insert("GIT_OBJECT_DIRECTORY".into(), "inherited-objects".into());
+        let job = pi_job();
+        let home =
+            Path::new(&config.paths.job_home_root).join(format!("{}@{}", job.job, job.attempt));
+        let home = home.to_string_lossy();
+        let container =
+            container_job_environment_for_table(&config, &job, &home, 0, None, None).unwrap();
+        let leased = super::local_job_environment(&config, &job, &home, None, true).unwrap();
+        for key in [
+            "TMPDIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            assert_eq!(leased.get(key), container.get(key));
+        }
+        let ordinary = super::local_job_environment(&config, &job, &home, None, false).unwrap();
+        assert_eq!(ordinary.get("TMPDIR").unwrap(), "inherited-tmp");
+        assert_eq!(
+            ordinary.get("GIT_OBJECT_DIRECTORY").unwrap(),
+            "inherited-objects"
+        );
+        assert!(!ordinary.contains_key("GIT_ALTERNATE_OBJECT_DIRECTORIES"));
+        config.inherited_env.clear();
+        let ordinary = super::local_job_environment(&config, &job, &home, None, false).unwrap();
+        for key in [
+            "TMPDIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            assert!(!ordinary.contains_key(key));
+        }
+    }
+
+    #[test]
+    fn repack_hint_requires_leased_builder() {
+        let mut prompt = String::new();
+        super::append_repack_hint(&mut prompt, true, Persona::Builder);
+        assert!(prompt.contains(super::CONTAINER_BUILDER_REPACK_HINT));
+        prompt.clear();
+        super::append_repack_hint(&mut prompt, false, Persona::Builder);
+        assert!(prompt.is_empty());
+        super::append_repack_hint(&mut prompt, true, Persona::Reviewer);
+        assert!(prompt.is_empty());
     }
 
     #[test]

@@ -6264,7 +6264,10 @@ mod tests {
                 process_group_id: 99999999,
                 nonce: "wp7-nonce".into(),
             };
-            write::launch_job(&connection, &job.r#ref, &envelope, 1000).unwrap();
+            connection.execute(
+                "UPDATE jobs SET state = 'launched', runtime_instance_id = ?1, pid = ?2, process_start_time = ?3, process_group_id = ?4, nonce = ?5, launched_unix = 1000 WHERE job_id = ?6 AND attempt = ?7",
+                rusqlite::params![envelope.runtime_instance_id, envelope.pid, envelope.process_start_time, envelope.process_group_id, envelope.nonce, job.r#ref.job.as_ref(), job.r#ref.attempt],
+            ).unwrap();
             write::record_process_tree_exit(&connection, &job.r#ref, "wp7-runtime", "tree_exited")
                 .unwrap();
             job.state = JobState::Launched(envelope.clone());

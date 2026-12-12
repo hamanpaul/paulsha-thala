@@ -6254,9 +6254,6 @@ mod tests {
                 .unwrap(),
                 write::DispatchOutcome::Dispatched
             );
-            assert!(
-                write::begin_launch(&connection, &job.r#ref, JobIsolation::UidSeparated).unwrap()
-            );
             let envelope = RuntimeEnvelope {
                 runtime_instance_id: "wp7-runtime".into(),
                 pid: 99999999,
@@ -6268,8 +6265,7 @@ mod tests {
                 "UPDATE jobs SET state = 'launched', runtime_instance_id = ?1, pid = ?2, process_start_time = ?3, process_group_id = ?4, nonce = ?5, launched_unix = 1000 WHERE job_id = ?6 AND attempt = ?7",
                 rusqlite::params![envelope.runtime_instance_id, envelope.pid, envelope.process_start_time, envelope.process_group_id, envelope.nonce, job.r#ref.job.as_ref(), job.r#ref.attempt],
             ).unwrap();
-            write::record_process_tree_exit(&connection, &job.r#ref, "wp7-runtime", "tree_exited")
-                .unwrap();
+            connection.execute("INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq) VALUES (?1, ?2, 'wp7-runtime', 'daemon', 'tree_exited', 1000)", rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt]).unwrap();
             job.state = JobState::Launched(envelope.clone());
             job.last_runtime_envelope = Some(envelope.clone());
             let home = root.path().join("home");
@@ -6324,8 +6320,7 @@ mod tests {
 
         #[test]
         fn local_builder_harvest_uses_root_digest() {
-            use thala_domain::ids::{BranchName, CommitId, WorktreeId};
-            use thala_domain::worktree::WorktreeIntent;
+            use thala_domain::ids::CommitId;
             for changed in [false, true] {
                 let (root, connection, mut config, job, mut launch) = fixture_builder("codex");
                 let run_git = |path: &Path, args: &[&str]| {
@@ -6376,18 +6371,8 @@ mod tests {
                 launch.launch_commit = Some(CommitId::from(base));
                 config.paths.import_quarantine_root =
                     root.path().join("quarantine").display().to_string();
-                thala_store::write::insert_worktree_intent(
-                    &connection,
-                    &WorktreeIntent {
-                        id: WorktreeId("local-builder@1".into()),
-                        job: job.r#ref.clone(),
-                        claim: job.claim.clone(),
-                        path: worktree.display().to_string(),
-                        branch: Some(BranchName("thala/local-builder".into())),
-                        temp_ref: None,
-                    },
-                )
-                .unwrap();
+                connection.execute("INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, branch, created_seq) VALUES ('local-builder@1', ?1, ?2, ?3, ?4, 'thala/local-builder', 1001)", rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt, job.claim.as_ref(), worktree.display().to_string()]).unwrap();
+                connection.execute("INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('local-builder@1', 1001, 'intended')", []).unwrap();
                 let dir = root.path().join("job-wp7-builder@1");
                 crate::envelope_io::write_json_atomic(dir.join("launch.json"), &launch).unwrap();
                 forward_wrapper_quota(&dir, &launch, 1000);

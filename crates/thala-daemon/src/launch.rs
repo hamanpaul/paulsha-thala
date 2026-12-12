@@ -5661,6 +5661,36 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_local_without_lease_keeps_grant() {
+        let (_temp, config, connection, job) = abandoned_fixture(true);
+        let key = abandoned_grant(&config, &connection, &job);
+        connection.execute("DELETE FROM uid_leases", []).unwrap();
+        let home = key.parent().unwrap().parent().unwrap();
+        super::isolate_unlaunched(&connection, &config, &job, &[home]).unwrap();
+        assert!(!crate::cred_grant::revoked(&connection, &job.r#ref).unwrap());
+        let archived = fs::read_dir(&config.paths.isolation_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(archived.join("pi/key").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_local_lease_query_failure_does_not_archive() {
+        let (temp, config, connection, job) = abandoned_fixture(false);
+        let path = temp.path().join("preparation");
+        fs::create_dir_all(&path).unwrap();
+        connection.execute("DROP TABLE uid_leases", []).unwrap();
+        assert!(super::isolate_unlaunched(&connection, &config, &job, &[&path]).is_err());
+        assert!(path.exists());
+        assert!(!Path::new(&config.paths.isolation_root).exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "需要 Linux root 與 CI 池帳號；只在主機第 14 步與 CI root-mode 步驟執行"]

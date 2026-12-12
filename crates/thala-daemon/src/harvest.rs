@@ -5992,6 +5992,107 @@ mod tests {
         }
 
         #[test]
+        fn local_harvest_digest_responses_and_unleased_path() {
+            for (leased, changed) in [(true, false), (true, true), (false, false)] {
+                let (root, connection, config, job, mut launch) = fixture("codex");
+                let worktree = root.path().join("worktree");
+                fs::create_dir_all(worktree.join(".git")).unwrap();
+                fs::write(worktree.join(".git/HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+                fs::write(worktree.join("output"), b"result").unwrap();
+                launch.worktree_path = Some(worktree.display().to_string());
+                let dir = root.path().join("job-wp7-collect@1");
+                crate::envelope_io::write_json_atomic(dir.join("launch.json"), &launch).unwrap();
+                forward_wrapper_quota(&dir, &launch, 1000);
+                let mut terminal: TerminalRecord =
+                    crate::envelope_io::read_json(dir.join("terminal.json")).unwrap();
+                terminal.workspace_check = Some(thala_domain::job::WorkspaceCheckFacts {
+                    head_branch: None,
+                    head_commit: None,
+                    head_descends_from_launch: true,
+                    registered_branch: None,
+                    worktrees_after: BTreeSet::new(),
+                    seed_digests_after: BTreeMap::new(),
+                });
+                crate::envelope_io::write_json_atomic(dir.join("terminal.json"), &terminal)
+                    .unwrap();
+                if leased {
+                    connection.execute(
+                        "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq) VALUES ('local-test:1', 'builder', 39999, 39999, ?1, 1, 4)",
+                        [job.r#ref.job.as_ref()],
+                    ).unwrap();
+                    thala_store::write::mark_uid_processes_cleared(&connection, &job.r#ref)
+                        .unwrap();
+                    crate::worktree_digest::record_checkpoint(
+                        &connection,
+                        &job.r#ref,
+                        thala_domain::intervention::JobCheckpointKind::AgentExited,
+                        &worktree,
+                        root.path(),
+                        2999,
+                    )
+                    .unwrap();
+                }
+                let git = thala_git::cli::GitCli::open(root.path()).unwrap();
+                let process = crate::platform::unix::process_tree_port(BTreeMap::new());
+                harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3000)
+                    .unwrap();
+                let request =
+                    thala_store::facts::latest_harvest_digest_request(&connection, &job.r#ref)
+                        .unwrap();
+                if leased {
+                    assert_eq!(request, Some(1));
+                    assert!(
+                        thala_store::facts::load_job_results(&connection, &job.claim)
+                            .unwrap()
+                            .is_empty()
+                    );
+                    if changed {
+                        fs::write(worktree.join("output"), b"changed").unwrap();
+                    }
+                    crate::worktree_digest::answer_harvest_request(
+                        &connection,
+                        &job.r#ref,
+                        1,
+                        Ok(&worktree),
+                        root.path(),
+                        3001,
+                    )
+                    .unwrap();
+                    harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3002)
+                        .unwrap();
+                } else {
+                    assert_eq!(request, None);
+                    let count: i64 = connection.query_row(
+                        "SELECT count(*) FROM worktree_digests WHERE checkpoint IN ('agent_exited', 'before_harvest')",
+                        [], |row| row.get(0)).unwrap();
+                    assert_eq!(count, 2);
+                }
+                let results =
+                    thala_store::facts::load_job_results(&connection, &job.claim).unwrap();
+                let result = results
+                    .iter()
+                    .find(|result| result.binding.job == job.r#ref)
+                    .unwrap();
+                if changed {
+                    assert!(matches!(
+                        result.outcome,
+                        JobOutcome::Failed(FailureClass::Sandbox)
+                    ));
+                    let detections: i64 = connection
+                        .query_row("SELECT count(*) FROM interventions", [], |row| row.get(0))
+                        .unwrap();
+                    assert_eq!(detections, 1);
+                } else {
+                    assert!(
+                        matches!(result.outcome, JobOutcome::Completed { .. }),
+                        "{:?}",
+                        result.outcome
+                    );
+                }
+            }
+        }
+
+        #[test]
         fn s11_6_unreadable_stdout_is_diagnosed_once_without_blocking_harvest() {
             let (root, connection, config, job, _) = fixture("codex");
             let stdout = root.path().join("job-wp7-collect@1/stdout.log");

@@ -782,6 +782,48 @@ fn provider_deadline_pending(
     Ok(deadlines.get(&provider).is_some_and(|until| now < *until))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static LOCAL_UID_LEASE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// 測試時啟用 Local UID 租約條件，離開作用域時還原。
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn override_local_uid_lease_for_test(enabled: Option<bool>) -> impl Drop {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LOCAL_UID_LEASE_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    Guard(LOCAL_UID_LEASE_OVERRIDE.with(|slot| slot.replace(enabled)))
+}
+
+fn local_uid_lease_applies(config: &crate::config::DaemonConfig, isolation: JobIsolation) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if LOCAL_UID_LEASE_OVERRIDE.with(std::cell::Cell::get) == Some(true) {
+        return config.deployment == crate::config::DeploymentKind::Local
+            && isolation == JobIsolation::UidSeparated
+            && config.uid_pools.values().any(|pool| !pool.is_empty());
+    }
+    let _ = (config, isolation);
+    false
+}
+
+fn launch_lease_identity(
+    connection: &Connection,
+    job: &JobRef,
+    leased: bool,
+) -> io::Result<Option<(u32, u32)>> {
+    if leased {
+        return crate::uid_lease::active_lease_identity(connection, job)?
+            .map(Some)
+            .ok_or_else(|| io::Error::other("找不到現役 UID 租約"));
+    }
+    Ok(None)
+}
+
 /// §9.7：在與 `begin_launch` 同一筆 `BEGIN IMMEDIATE` 內重查 provider deadline。
 /// deadline 未到則回滾，不寫 `launch_pending`、不 spawn。
 fn authorize_launch(
@@ -789,6 +831,7 @@ fn authorize_launch(
     config: &crate::config::DaemonConfig,
     job: &Job,
     isolation: JobIsolation,
+    leased: bool,
 ) -> io::Result<LaunchAuthorization> {
     let now = unix_now();
     let authorization =
@@ -824,7 +867,7 @@ fn authorize_launch(
         drop(authorization);
         return Ok(LaunchAuthorization::Deferred);
     }
-    let started = if config.deployment == crate::config::DeploymentKind::Container {
+    let started = if leased {
         let local_gate = job.agent_model == thala_domain::authorization::AgentModel::local_gate();
         let pool_kind = thala_domain::job::uid_pool_for(job.persona, local_gate);
         let pool = config
@@ -1583,7 +1626,9 @@ fn launch_one_inner(
         )?;
         return Ok(LaunchStep::Continue);
     }
-    match authorize_launch(connection, config, job, isolation)? {
+    let leased = config.deployment == crate::config::DeploymentKind::Container
+        || local_uid_lease_applies(config, isolation);
+    match authorize_launch(connection, config, job, isolation, leased)? {
         LaunchAuthorization::Started => {}
         LaunchAuthorization::Deferred | LaunchAuthorization::NotStarted => {
             isolate_unlaunched(
@@ -1677,11 +1722,7 @@ fn launch_one_inner(
             doctor_entries,
         ));
     }
-    let lease = if config.deployment == crate::config::DeploymentKind::Container {
-        crate::uid_lease::active_lease_identity(connection, &job.r#ref)?
-    } else {
-        None
-    };
+    let lease = launch_lease_identity(connection, &job.r#ref, leased)?;
     let config_lease = if container_root_owner(0).0 == 0 {
         lease
     } else {
@@ -5744,6 +5785,35 @@ mod tests {
             })
             .collect();
         assert_eq!(isolated_files, vec![preexisting.to_owned()]);
+    }
+
+    #[test]
+    fn local_uid_lease_decision_matrix() {
+        use thala_domain::job::{JobIsolation, UidPoolKind};
+        let temp = tempfile::tempdir().unwrap();
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
+                for populated in [false, true] {
+                    for enabled in [false, true] {
+                        let mut config = test_config(temp.path(), deployment);
+                        config.uid_pools.clear();
+                        if populated {
+                            config
+                                .uid_pools
+                                .insert(UidPoolKind::Planner, vec![(39_971, 39_971)]);
+                        }
+                        let _guard = super::override_local_uid_lease_for_test(Some(enabled));
+                        assert_eq!(
+                            super::local_uid_lease_applies(&config, isolation),
+                            enabled
+                                && deployment == DeploymentKind::Local
+                                && isolation == JobIsolation::UidSeparated
+                                && populated
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

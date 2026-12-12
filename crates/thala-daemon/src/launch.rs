@@ -5788,6 +5788,21 @@ mod tests {
     }
 
     #[test]
+    fn leased_launch_requires_active_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let connection = thala_store::connection::open_path(&temp.path().join("state.db")).unwrap();
+        let job = JobRef {
+            job: JobId::from("missing-lease"),
+            attempt: 1,
+        };
+        assert!(super::launch_lease_identity(&connection, &job, true).is_err());
+        assert_eq!(
+            super::launch_lease_identity(&connection, &job, false).unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn local_uid_lease_decision_matrix() {
         use thala_domain::job::{JobIsolation, UidPoolKind};
         let temp = tempfile::tempdir().unwrap();

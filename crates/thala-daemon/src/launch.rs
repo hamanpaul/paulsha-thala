@@ -3315,7 +3315,9 @@ fn isolate_unlaunched(
     job: &Job,
     paths: &[&Path],
 ) -> io::Result<()> {
-    if config.deployment == crate::config::DeploymentKind::Container {
+    let protect = config.deployment == crate::config::DeploymentKind::Container
+        || crate::uid_lease::active_lease_identity(connection, &job.r#ref)?.is_some();
+    if protect {
         crate::cred_grant::revoke(connection, config, &job.r#ref)?;
         if !crate::cred_grant::revoked(connection, &job.r#ref)? {
             return Err(io::Error::other(
@@ -3340,7 +3342,7 @@ fn isolate_unlaunched(
     let candidate = Path::new(&config.paths.candidate_test_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     let mut isolated = paths.to_vec();
-    if config.deployment == crate::config::DeploymentKind::Container
+    if protect
         && job.agent_model == thala_domain::authorization::AgentModel::local_gate()
         && candidate.exists()
     {
@@ -5533,6 +5535,151 @@ mod tests {
             last_runtime_envelope: None,
             current: true,
         }
+    }
+
+    #[cfg(unix)]
+    fn abandoned_fixture(
+        lease: bool,
+    ) -> (
+        tempfile::TempDir,
+        DaemonConfig,
+        thala_store::connection::StoreConnectionReceipt,
+        Job,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = test_config(temp.path(), DeploymentKind::Local);
+        config.api_profiles = serde_json::from_value(serde_json::json!([{
+            "profile": "pi", "endpoint": "anthropic", "base_url": "https://example.invalid",
+            "models": ["model"], "key_file": "pi/key", "unit_kind": "kilo_tokens",
+            "reserve_units_per_job": 1, "budget_version": 1
+        }]))
+        .unwrap();
+        fs::create_dir_all(Path::new(&config.paths.state_db).parent().unwrap()).unwrap();
+        fs::File::create(&config.paths.state_db).unwrap();
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let mut job = sample_job();
+        job.r#ref.job = JobId::from("job-1");
+        job.r#ref.attempt = 1;
+        job.agent_model.harness = "pi".into();
+        job.agent_model.model = "model".into();
+        connection.execute_batch("INSERT INTO specs(spec_id,version,content_json,content_digest,created_seq) VALUES('s',1,'{}','d',1);
+            INSERT INTO workflows(workflow_identity,kind,version,definition_json) VALUES('w','classify_children',1,'{}');
+            INSERT INTO claims(claim_id,root_claim_id,repo,target_branch,spec_id,spec_version,workflow_identity,authorization_version,created_seq) VALUES('c','c','org/repo','main','s',1,'w',1,2);
+            INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,generation,state,is_current,terminal_collected,created_seq) VALUES('job-1',1,'c','s','builder','pi','model','bash','d','d','{}','d','r',0,'launched',1,0,3);").unwrap();
+        if lease {
+            connection.execute_batch("INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq) VALUES('l','builder',24100,24100,'job-1',1,4)").unwrap();
+        }
+        (temp, config, connection, job)
+    }
+
+    #[cfg(unix)]
+    fn abandoned_grant(
+        config: &DaemonConfig,
+        connection: &rusqlite::Connection,
+        job: &Job,
+    ) -> std::path::PathBuf {
+        let cache = Path::new(&config.paths.credential_cache_dir).join("pi/key");
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::write(cache, b"synthetic").unwrap();
+        crate::cred_grant::materialize(connection, config, &job.r#ref).unwrap();
+        Path::new(&config.paths.job_home_root).join("job-1@1/pi/key")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_local_lease_revokes_and_protects() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, config, connection, job) = abandoned_fixture(true);
+        let key = abandoned_grant(&config, &connection, &job);
+        let home = key.parent().unwrap().parent().unwrap();
+        let config_root = config_root_for(&config, &job.r#ref);
+        fs::create_dir_all(&config_root).unwrap();
+        super::isolate_unlaunched(&connection, &config, &job, &[home]).unwrap();
+        assert!(crate::cred_grant::revoked(&connection, &job.r#ref).unwrap());
+        assert!(!key.exists());
+        assert!(!config_root.exists());
+        let archived = fs::read_dir(&config.paths.isolation_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(!archived.join("pi/key").exists());
+        assert_eq!(
+            fs::metadata(archived).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_local_lease_revoke_failure_does_not_archive() {
+        let (_temp, config, connection, job) = abandoned_fixture(true);
+        let key = abandoned_grant(&config, &connection, &job);
+        fs::remove_file(&key).unwrap();
+        fs::create_dir(&key).unwrap();
+        fs::write(key.join("child"), b"fixture").unwrap();
+        let home = key.parent().unwrap().parent().unwrap();
+        assert!(super::isolate_unlaunched(&connection, &config, &job, &[home]).is_err());
+        assert!(home.exists());
+        assert!(!Path::new(&config.paths.isolation_root).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_local_candidate_follows_lease() {
+        use std::os::unix::fs::PermissionsExt;
+        for lease in [true, false] {
+            let (temp, config, connection, mut job) = abandoned_fixture(lease);
+            job.agent_model = AgentModel::local_gate();
+            if lease {
+                connection
+                    .execute("UPDATE uid_leases SET pool='candidate_test'", [])
+                    .unwrap();
+            }
+            let candidate = Path::new(&config.paths.candidate_test_root).join("job-1@1");
+            let path = temp.path().join("preparation");
+            fs::create_dir_all(&candidate).unwrap();
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            super::isolate_unlaunched(&connection, &config, &job, &[&path]).unwrap();
+            assert_eq!(candidate.exists(), !lease);
+            let entries: Vec<_> = fs::read_dir(&config.paths.isolation_root)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(entries.len(), if lease { 2 } else { 1 });
+            let prep = entries
+                .iter()
+                .find(|entry| entry.file_name().unwrap().to_string_lossy().contains("-0-"))
+                .unwrap();
+            assert_eq!(
+                fs::metadata(prep).unwrap().permissions().mode() & 0o777,
+                if lease { 0o700 } else { 0o755 }
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "需要 Linux root 與 CI 池帳號；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn abandoned_local_lease_root_reclaims_home() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (temp, config, connection, job) = abandoned_fixture(true);
+        let home = temp.path().join("preparation");
+        fs::create_dir_all(&home).unwrap();
+        crate::uid_lease::own_private_tree(&home, 24100, 24100).unwrap();
+        super::isolate_unlaunched(&connection, &config, &job, &[&home]).unwrap();
+        let archived = fs::read_dir(&config.paths.isolation_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let metadata = fs::metadata(archived).unwrap();
+        assert_eq!((metadata.uid(), metadata.gid()), (0, 0));
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
     }
 
     // F-CDX6 `m5_codex_config_write_failure_refuses_launch`（Linux）：

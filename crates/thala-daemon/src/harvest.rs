@@ -5951,6 +5951,47 @@ mod tests {
         include!("../tests/common/m4_wp7.rs");
 
         #[test]
+        fn local_leased_harvest_waits_for_root_digest() {
+            let (root, connection, config, job, mut launch) = fixture("codex");
+            let worktree = root.path().join("worktree");
+            fs::create_dir(&worktree).unwrap();
+            launch.worktree_path = Some(worktree.display().to_string());
+            crate::envelope_io::write_json_atomic(
+                root.path().join("job-wp7-collect@1/launch.json"),
+                &launch,
+            )
+            .unwrap();
+            connection.execute(
+                "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq) VALUES ('local-test:1', 'builder', 39999, 39999, ?1, 1, 4)",
+                [job.r#ref.job.as_ref()],
+            ).unwrap();
+            thala_store::write::mark_uid_processes_cleared(&connection, &job.r#ref).unwrap();
+            let git = thala_git::cli::GitCli::open(root.path()).unwrap();
+            let process = crate::platform::unix::process_tree_port(BTreeMap::new());
+            harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3000).unwrap();
+            assert_eq!(
+                thala_store::facts::latest_harvest_digest_request(&connection, &job.r#ref).unwrap(),
+                Some(1)
+            );
+            let count: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM worktree_digests WHERE checkpoint = 'agent_exited'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+            let collected: i64 = connection
+                .query_row(
+                    "SELECT terminal_collected FROM jobs WHERE job_id = ?1",
+                    [job.r#ref.job.as_ref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(collected, 0);
+        }
+
+        #[test]
         fn s11_6_unreadable_stdout_is_diagnosed_once_without_blocking_harvest() {
             let (root, connection, config, job, _) = fixture("codex");
             let stdout = root.path().join("job-wp7-collect@1/stdout.log");

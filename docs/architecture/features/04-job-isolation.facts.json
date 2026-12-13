@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -35,15 +35,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 156,
-          "end_line": 210,
-          "excerpt_sha256": "174deb1d4183fe7d83cd35c947fe398ab57fb2f86a7f5d05c2705292355bb650",
-          "claim": "launch_ready_jobs 掃描並啟動所有就緒 job。"
+          "line": 182,
+          "end_line": 217,
+          "excerpt_sha256": "be4878e794f2df1476d9cae358bdf76e0a645f5be2ae9c013be937c2ce82fda6",
+          "claim": "launch_ready_jobs 先確認沒有未裁決的隔離事故且 launch gate 開啟，再掃描並啟動所有就緒 job。"
         },
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 658,
-          "end_line": 725,
+          "line": 665,
+          "end_line": 732,
           "excerpt_sha256": "6e5c356e03fbcea823d1519fa209ba5d52acb8aa67453bd268beadbe41566a1b",
           "claim": "launch_one 執行單一 attempt 的完整隔離啟動步驟。"
         }
@@ -181,8 +181,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 1165,
-          "end_line": 1213,
+          "line": 1180,
+          "end_line": 1228,
           "excerpt_sha256": "dd9c7e2fed58c262bc3ae19686aaaa9aa129b4c51ca7e61e3d4623538b082a57",
           "claim": "寫入啟動授權與 Launched 狀態轉移。"
         },
@@ -249,15 +249,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 738,
-          "end_line": 810,
+          "line": 745,
+          "end_line": 817,
           "excerpt_sha256": "35d467dbb5acbe0c0077b33da97d21b1cf229134d4532348eca9a6e084efcf1c",
           "claim": "authorize_launch 執行啟動前隔離 probe驗證。"
         },
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 1939,
-          "end_line": 1985,
+          "line": 1950,
+          "end_line": 1996,
           "excerpt_sha256": "4eb8fc0b4387f8cdc1851eeaa641a7638125f0e668afdc071f6e415c80157bc3",
           "claim": "refuse_for_isolation 處理隔離 probe失敗並阻擋啟動。"
         }

@@ -10,7 +10,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
     }
   },
   "participants": [
@@ -27,13 +27,13 @@
         },
         {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
-          "line": 109,
-          "end_line": 124
+          "line": 113,
+          "end_line": 134
         },
         {
           "path": "scripts/container/thala-ctl.d/rollback-image.sh",
-          "line": 113,
-          "end_line": 128
+          "line": 116,
+          "end_line": 131
         }
       ]
     },
@@ -180,7 +180,7 @@
       "y": 328,
       "label": "停止、移除舊容器並以新映像重建",
       "variant": "default",
-      "note": "doctor 或 rc-subset 失敗會回報錯誤，提示人工 rollback-image"
+      "note": "doctor 失敗（或有 active 試跑凍結時 rc-subset 失敗）會回報錯誤，提示人工 rollback-image"
     },
     {
       "id": "s04-spawn-daemon",

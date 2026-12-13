@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -98,8 +98,8 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6157,
-          "end_line": 6189,
+          "line": 6246,
+          "end_line": 6278,
           "excerpt_sha256": "5fb3025ee4c1fbb74f16edb0320619f943175697c83036f75482c6176e1e6480",
           "claim": "None 不檢查獨立性；其餘分別比較完整 AgentModel 或 harness。"
         }
@@ -123,9 +123,9 @@
         },
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 1388,
-          "end_line": 1445,
-          "excerpt_sha256": "e797973fba1d6e455821c812dd98881990c18da939b57c865a6885e452b678f5",
+          "line": 1586,
+          "end_line": 1643,
+          "excerpt_sha256": "553b3409ee9772ae365c9778da6d00f8a9065b3925ccfeb2ae2f21d42f969f22",
           "claim": "prepare_harvest_evidence 解析並封裝驗證證據。"
         }
       ]
@@ -148,8 +148,8 @@
         },
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 650,
-          "end_line": 710,
+          "line": 666,
+          "end_line": 726,
           "excerpt_sha256": "b898cf61a1c7fa4fd26b0c368cd16b53907e9a316363502ae9bf47bf3aa5e654",
           "claim": "builder_candidate_at_harvest 建立對應的 Candidate 紀錄。"
         }
@@ -166,8 +166,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 1698,
-          "end_line": 1755,
+          "line": 1896,
+          "end_line": 1953,
           "excerpt_sha256": "215ee39793406e1a555e08fc6a526274a92c430fe5c18e56ed94a15ff425f5de",
           "claim": "fill_gate_findings 整理 gate 測試診斷並寫入 store。"
         },
@@ -226,8 +226,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 650,
-          "end_line": 710,
+          "line": 666,
+          "end_line": 726,
           "excerpt_sha256": "b898cf61a1c7fa4fd26b0c368cd16b53907e9a316363502ae9bf47bf3aa5e654",
           "claim": "建立 candidate 分支 ref 並落盤 Candidate。"
         }
@@ -292,8 +292,8 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6157,
-          "end_line": 6189,
+          "line": 6246,
+          "end_line": 6278,
           "excerpt_sha256": "5fb3025ee4c1fbb74f16edb0320619f943175697c83036f75482c6176e1e6480",
           "claim": "None 不檢查獨立性；其餘分別比較完整 AgentModel 或 harness。"
         }
@@ -310,8 +310,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 1698,
-          "end_line": 1755,
+          "line": 1896,
+          "end_line": 1953,
           "excerpt_sha256": "215ee39793406e1a555e08fc6a526274a92c430fe5c18e56ed94a15ff425f5de",
           "claim": "解析審查與 gate 發現的問題項目。"
         }
@@ -327,9 +327,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 1388,
-          "end_line": 1445,
-          "excerpt_sha256": "e797973fba1d6e455821c812dd98881990c18da939b57c865a6885e452b678f5",
+          "line": 1586,
+          "end_line": 1643,
+          "excerpt_sha256": "553b3409ee9772ae365c9778da6d00f8a9065b3925ccfeb2ae2f21d42f969f22",
           "claim": "落盤驗證 Evidence 供下一輪推導。"
         }
       ],

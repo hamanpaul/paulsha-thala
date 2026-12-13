@@ -2,7 +2,7 @@
 
 本目錄收納 `thala` 的 **11 張功能頁**，與上一層的 [架構總覽](../architecture.html) 透過頂部導覽列互相切換。每張功能頁均包含三份成對檔案：
 
-- `<NN>-<slug>.facts.json`：釘在原始碼 revision `7d6012bad65f7b051d3d4280ade2e2cbc18da084` 的事實來源（參與者、逐步呼叫序列、原始碼行號與 `excerpt_sha256`、已知不確定）。
+- `<NN>-<slug>.facts.json`：釘在原始碼 revision `4316f601c3c3fb32796a71db4db081db32f2eb39` 的事實來源（參與者、逐步呼叫序列、原始碼行號與 `excerpt_sha256`、已知不確定）。
 - `<NN>-<slug>.json`：由事實層投影出的 Archify `sequence` IR。
 - `<NN>-<slug>.html`：Archify `showcase` 交付並注入功能導覽列與事實檢視抽屜的獨立 HTML。
 

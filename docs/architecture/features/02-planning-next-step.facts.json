@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -43,15 +43,15 @@
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 357,
-          "end_line": 410,
-          "excerpt_sha256": "89502fcb2d7140b7a8d9740002164c2b916a7dd40db60a30d31bb38241235556",
+          "line": 386,
+          "end_line": 445,
+          "excerpt_sha256": "129340c81ea28399ffb2e01ac14a522db7ad27bd0bbb5b3a5641ed41aa231c02",
           "claim": "run_tick 遍歷開放 claim 推進狀態。"
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 1315,
-          "end_line": 1326,
+          "line": 1350,
+          "end_line": 1361,
           "excerpt_sha256": "6108b6d5b5fe48cda47f6694772fc586595a121f8e0e51503027340e9e27998f",
           "claim": "Core 主線固定傳入 DeterministicFallback 呼叫 derive_next_step。"
         }
@@ -68,10 +68,10 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 1203,
-          "end_line": 1262,
-          "excerpt_sha256": "4b9989bae722f2927cbcbc87a5776af63446e05bbc21e3a7faa93623d7eae401",
-          "claim": "load_claim_facts 組裝單一 claim 的完整事實結構。"
+          "line": 1248,
+          "end_line": 1281,
+          "excerpt_sha256": "4898e362e33ed097703a3e7330b75ed12b86a0cd2061b7b5b2e736799f8b2411",
+          "claim": "load_claim_facts_with_runtime 在單一讀交易內組裝單一 claim 的完整事實（含 runtime 與額度觀測）。"
         },
         {
           "path": "crates/thala-store/src/write.rs",
@@ -132,8 +132,8 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 2097,
-          "end_line": 2113,
+          "line": 2113,
+          "end_line": 2129,
           "excerpt_sha256": "dfc2263bf0741ad27e8ad85e9ac2e62716f30235b3992c42c20e8ef2549d90ef",
           "claim": "derive_next_step 依 ClaimFacts 與 ports 推導本輪動作。"
         }
@@ -189,15 +189,15 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6415,
-          "end_line": 6450,
+          "line": 6504,
+          "end_line": 6539,
           "excerpt_sha256": "830d05971b0aa05ac6ed7bc7e66a2b5b25e7863415cb7ea1a324a878af36267c",
           "claim": "已授權或 allowance 涵蓋才推導 CreateChild，否則提出 Question::ApproveChildClaim。"
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 920,
-          "end_line": 926,
+          "line": 955,
+          "end_line": 961,
           "excerpt_sha256": "05b0b486407dbb404e327b3292bb70ad5fe86fbfd9453e45a2654844168f99f9",
           "claim": "Core 執行 NextAction::CreateChildClaim 派發子單。"
         }
@@ -215,9 +215,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 357,
-          "end_line": 410,
-          "excerpt_sha256": "89502fcb2d7140b7a8d9740002164c2b916a7dd40db60a30d31bb38241235556",
+          "line": 386,
+          "end_line": 445,
+          "excerpt_sha256": "129340c81ea28399ffb2e01ac14a522db7ad27bd0bbb5b3a5641ed41aa231c02",
           "claim": "每輪 tick 載入開放中的 claim。"
         }
       ],
@@ -233,9 +233,9 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 1203,
-          "end_line": 1262,
-          "excerpt_sha256": "4b9989bae722f2927cbcbc87a5776af63446e05bbc21e3a7faa93623d7eae401",
+          "line": 1248,
+          "end_line": 1281,
+          "excerpt_sha256": "4898e362e33ed097703a3e7330b75ed12b86a0cd2061b7b5b2e736799f8b2411",
           "claim": "回傳組裝完成的 ClaimFacts。"
         }
       ],
@@ -293,15 +293,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 1315,
-          "end_line": 1326,
+          "line": 1350,
+          "end_line": 1361,
           "excerpt_sha256": "6108b6d5b5fe48cda47f6694772fc586595a121f8e0e51503027340e9e27998f",
           "claim": "Core 呼叫 derive_next_step 並固定傳入 DeterministicFallback。"
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 2097,
-          "end_line": 2113,
+          "line": 2113,
+          "end_line": 2129,
           "excerpt_sha256": "dfc2263bf0741ad27e8ad85e9ac2e62716f30235b3992c42c20e8ef2549d90ef",
           "claim": "以純函數推導本輪可執行動作與等待／阻擋狀態。"
         }
@@ -360,8 +360,8 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6415,
-          "end_line": 6450,
+          "line": 6504,
+          "end_line": 6539,
           "excerpt_sha256": "830d05971b0aa05ac6ed7bc7e66a2b5b25e7863415cb7ea1a324a878af36267c",
           "claim": "allowance 未涵蓋時改提 Question::ApproveChildClaim 請 Owner 核准。"
         }

@@ -10,7 +10,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
     }
   },
   "participants": [
@@ -22,13 +22,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 319,
-          "end_line": 365
+          "line": 326,
+          "end_line": 372
         },
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 564,
-          "end_line": 615
+          "line": 571,
+          "end_line": 622
         }
       ]
     },
@@ -45,8 +45,8 @@
         },
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 1007,
-          "end_line": 1051
+          "line": 1040,
+          "end_line": 1084
         }
       ]
     },
@@ -95,7 +95,7 @@
       "id": "agent-clis",
       "type": "external",
       "label": "Agent CLI",
-      "sublabel": "支援 5 家（agy 選配）",
+      "sublabel": "支援 5 家（建置取最新版）",
       "sources": [
         {
           "path": "crates/thala-daemon/harness/copilot.json",
@@ -110,7 +110,7 @@
         {
           "path": "crates/thala-daemon/harness/agy.json",
           "line": 1,
-          "end_line": 32
+          "end_line": 87
         }
       ]
     },
@@ -122,8 +122,8 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 915,
-          "end_line": 967
+          "line": 948,
+          "end_line": 1000
         },
         {
           "path": "crates/thala-store/src/facts.rs",
@@ -200,7 +200,7 @@
       "from": "wrapper-adapter",
       "to": "agent-clis",
       "y": 580,
-      "label": "在租用 persona UID 下啟動容器內已安裝的目標 Agent CLI（agy 選配）",
+      "label": "在租用 persona UID 下啟動容器內已安裝的目標 Agent CLI",
       "variant": "default"
     },
     {

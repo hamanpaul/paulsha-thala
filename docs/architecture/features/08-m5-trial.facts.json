@@ -9,13 +9,13 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
   },
   "diagram_type": "sequence",
   "scope": {
     "includes": [
       "安裝全系統唯一 active 的量測凍結（MeasurementFreezeRecord），鎖定路由版本、價格表、issue 名冊與對照組（pair-run）樣本。",
-      "試跑期間由 Core 主迴圈每輪監看帳戶用量包絡（trial_envelope）與對照組保留額度，並結合 egress_sampling=true 時 ≥2 秒節流之容器內 /proc/net 取樣與宿主機 conntrack＋tshark 外連擷取雜湊鏈。",
+      "試跑期間由 Core 主迴圈每輪監看帳戶用量包絡（trial_envelope）與對照組保留額度，並結合 egress_sampling=true 時由 Core 取樣執行緒每 2 秒執行的容器內 /proc/net 取樣與宿主機 conntrack＋tshark 外連擷取雜湊鏈。",
       "試跑完成時透過 m5-finalize.py 與 thala report 檢查 SHA-256 manifest 完整性，拒絕重複定稿，並產出定稿報告。"
     ],
     "excludes": [
@@ -41,9 +41,9 @@
         },
         {
           "path": "scripts/container/thala-ctl.d/m5-finalize.py",
-          "line": 25,
-          "end_line": 99,
-          "excerpt_sha256": "f1b47c83542bd991cf11e3a4d0032f98987188465f4db5cd6031dad939f06634",
+          "line": 52,
+          "end_line": 135,
+          "excerpt_sha256": "f167e53305885adb85e62bd4cf55ca3043f39f0e88f4d2d82f5dcde228680331",
           "claim": "m5-finalize.py 協調試跑收尾與定稿驗證。"
         }
       ]
@@ -60,15 +60,15 @@
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_freeze.rs",
           "line": 84,
-          "end_line": 136,
-          "excerpt_sha256": "cbdba993f8e9059a411b6dca096e3ee612804e85c1b8fbbee433a085fa9b8472",
+          "end_line": 149,
+          "excerpt_sha256": "ed05cfc7f35618fe10995fa00ddf37946fb2d304cfe488add812c5a0ecf001ed",
           "claim": "trial_freeze::install 執行完整前置驗證並寫入凍結。"
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 33,
-          "end_line": 80,
-          "excerpt_sha256": "fe82fef3b2b9b896a3f362474ae39a419a2fa7bd8fa859cc844146e4c24b0e36",
+          "line": 35,
+          "end_line": 81,
+          "excerpt_sha256": "105899bb9b9e29662310b5e4b6916e5aa83c7abb9bb7360448a2346836883166",
           "claim": "MeasurementFreezeRecord 定義量測凍結契約。"
         }
       ]
@@ -91,8 +91,8 @@
         },
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
-          "line": 532,
-          "end_line": 600,
+          "line": 542,
+          "end_line": 610,
           "excerpt_sha256": "dbc196ecf779daf322d2154542b29fadc270bf915cfc0e79a0b61acb49c1925d",
           "claim": "observe_frozen 評估凍結期間的用量上限與gate反應。"
         }
@@ -104,20 +104,20 @@
       "type": "security",
       "sublabel": "/proc/net＋tshark 鏈",
       "overview_component": "container-ops",
-      "responsibility": "宿主機以 conntrack＋tshark 記錄外連封包雜湊鏈（capture-chain.py），容器內由 Core 在 egress_sampling=true 時以 ≥2 秒節流取樣 /proc/net（不依賴 active freeze），並交叉核對白名單主機與擷取連續性。",
+      "responsibility": "宿主機以 conntrack＋tshark 記錄外連封包雜湊鏈（capture-chain.py），容器內由 Core 的取樣執行緒在 egress_sampling=true 時每 2 秒取樣 /proc/net（不依賴 active freeze），並交叉核對白名單主機與擷取連續性。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 75,
-          "end_line": 125,
-          "excerpt_sha256": "128a7a51abbc786e8554c5421945a22a15417c3cddd468cacbd64208a1b4913b",
-          "claim": "sample_once 取樣容器內 /proc/net 連線紀錄。"
+          "line": 74,
+          "end_line": 114,
+          "excerpt_sha256": "001d5411d58c477bcd478b1480e1481e94bfa23260174dbc520c65bfa6a5a9f9",
+          "claim": "sample_once 依 active 租約把 /proc/net 連線列歸屬到 job 並寫入一批樣本。"
         },
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 417,
-          "end_line": 480,
+          "line": 691,
+          "end_line": 754,
           "excerpt_sha256": "382e4a470ab77d06d673c0d4d1a85e828b757a3e2d151e4d255da0d4dbd9da9a",
           "claim": "CaptureChainView 驗證宿主外連擷取鏈的連續與完整性。"
         },
@@ -127,6 +127,13 @@
           "end_line": 99,
           "excerpt_sha256": "8180611b17f2de3fe3a309bb742061621b1d1ddf34ac3928868ddad3500109f2",
           "claim": "宿主機執行外連擷取並維護雜湊鏈。"
+        },
+        {
+          "path": "crates/thala-daemon/src/sampler_worker.rs",
+          "line": 1,
+          "end_line": 9,
+          "excerpt_sha256": "e496cb4feade67804e7560a5d22c2a2ca483583aacd3178a7fa342d0efeb4153",
+          "claim": "Core 行程內的取樣執行緒以自己的 store 連線每 2 秒取樣 /proc/net。"
         }
       ]
     },
@@ -148,8 +155,8 @@
         },
         {
           "path": "scripts/container/thala-ctl.d/m5-finalize.py",
-          "line": 16,
-          "end_line": 32,
+          "line": 43,
+          "end_line": 59,
           "excerpt_sha256": "40479d69bd46b37fde3cc787d9d5283a2e30257c098966e27dd3558daeb2ae2f",
           "claim": "宿主讀回檔案並比對 SHA-256 manifest，拒絕已存在的定稿輸出。"
         }
@@ -166,17 +173,24 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 244,
-          "end_line": 315,
-          "excerpt_sha256": "8b1b3b21c8960d4497de5b7b682e6f9a4fed9b54a31bfa67b55e4cebcfbb471c",
-          "claim": "install_measurement_freeze 與 open_measurement_lane 寫入交易。"
+          "line": 254,
+          "end_line": 320,
+          "excerpt_sha256": "a11d6f57f499988e409da9aab5009fed3671a9be4baad5822684299b767ba2c7",
+          "claim": "install_measurement_freeze 在 IMMEDIATE 交易內寫入唯一 active 量測凍結。"
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 522,
-          "end_line": 585,
+          "line": 666,
+          "end_line": 729,
           "excerpt_sha256": "35be80633ec429fe951bfa92af350a7fecb8c9f68a60634c02795e33f2220e95",
           "claim": "ControlSampleRecord 與對照組證據契約驗證。"
+        },
+        {
+          "path": "crates/thala-store/src/write/m5.rs",
+          "line": 343,
+          "end_line": 395,
+          "excerpt_sha256": "94c0f77581962f56f135ce72913f1634d9b821f21cb4fede12e8f7d32030281a",
+          "claim": "open_measurement_lane 只在 active 凍結下開啟量測 lane。"
         }
       ]
     }
@@ -193,8 +207,8 @@
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_freeze.rs",
           "line": 84,
-          "end_line": 136,
-          "excerpt_sha256": "cbdba993f8e9059a411b6dca096e3ee612804e85c1b8fbbee433a085fa9b8472",
+          "end_line": 149,
+          "excerpt_sha256": "ed05cfc7f35618fe10995fa00ddf37946fb2d304cfe488add812c5a0ecf001ed",
           "claim": "驗證所有凍結前置條件並安裝。"
         }
       ],
@@ -210,9 +224,9 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 244,
-          "end_line": 315,
-          "excerpt_sha256": "8b1b3b21c8960d4497de5b7b682e6f9a4fed9b54a31bfa67b55e4cebcfbb471c",
+          "line": 254,
+          "end_line": 320,
+          "excerpt_sha256": "a11d6f57f499988e409da9aab5009fed3671a9be4baad5822684299b767ba2c7",
           "claim": "寫入唯一 active 量測凍結紀錄。"
         }
       ]
@@ -227,9 +241,9 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 33,
-          "end_line": 80,
-          "excerpt_sha256": "fe82fef3b2b9b896a3f362474ae39a419a2fa7bd8fa859cc844146e4c24b0e36",
+          "line": 35,
+          "end_line": 81,
+          "excerpt_sha256": "105899bb9b9e29662310b5e4b6916e5aa83c7abb9bb7360448a2346836883166",
           "claim": "以 freeze_digest 約束量測期間所有工作。"
         }
       ]
@@ -238,7 +252,7 @@
       "id": "s04-capture-egress",
       "from": "host-m5-ctl",
       "to": "egress-sampler",
-      "label": "宿主機啟動 conntrack＋tshark 外連擷取鏈，Core 以 ≥2 秒節流取樣 /proc/net",
+      "label": "宿主機啟動 conntrack＋tshark 外連擷取鏈，Core 取樣執行緒每 2 秒取樣 /proc/net",
       "phase": "2. 試跑期間包絡監看與外連封包擷取",
       "basis": "observed",
       "evidence": [
@@ -250,11 +264,11 @@
           "claim": "宿主機啟動外連擷取鏈。"
         },
         {
-          "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 185,
-          "end_line": 204,
-          "excerpt_sha256": "542640f188c4d8318dc1ae1a2c0326bbcd3f67dbe8149a13d8ed3ab07eab1e92",
-          "claim": "egress_sampling=true 時由 Core 節流每 ≥2 秒取樣 /proc/net。"
+          "path": "crates/thala-daemon/src/sampler_worker.rs",
+          "line": 1,
+          "end_line": 9,
+          "excerpt_sha256": "e496cb4feade67804e7560a5d22c2a2ca483583aacd3178a7fa342d0efeb4153",
+          "claim": "egress_sampling=true 時，Core 行程內的取樣執行緒每 2 秒取樣 /proc/net；包絡觀測仍只在 Core tick 內執行。"
         }
       ]
     },
@@ -268,8 +282,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 417,
-          "end_line": 480,
+          "line": 691,
+          "end_line": 754,
           "excerpt_sha256": "382e4a470ab77d06d673c0d4d1a85e828b757a3e2d151e4d255da0d4dbd9da9a",
           "claim": "核對擷取鏈完整性與時間窗覆蓋。"
         }
@@ -285,15 +299,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
-          "line": 532,
-          "end_line": 600,
+          "line": 542,
+          "end_line": 610,
           "excerpt_sha256": "dbc196ecf779daf322d2154542b29fadc270bf915cfc0e79a0b61acb49c1925d",
           "claim": "觀測包絡並在超限時自動關閘停派。"
         },
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
-          "line": 938,
-          "end_line": 1015,
+          "line": 949,
+          "end_line": 1026,
           "excerpt_sha256": "c8bb885e71db82a355ebab35d339a01bc1c363fafd7b5eb516cc001938ad411b",
           "claim": "計算對照組配對保留額度。"
         }
@@ -310,9 +324,9 @@
       "evidence": [
         {
           "path": "scripts/container/thala-ctl.d/m5-finalize.py",
-          "line": 25,
-          "end_line": 99,
-          "excerpt_sha256": "f1b47c83542bd991cf11e3a4d0032f98987188465f4db5cd6031dad939f06634",
+          "line": 52,
+          "end_line": 135,
+          "excerpt_sha256": "f167e53305885adb85e62bd4cf55ca3043f39f0e88f4d2d82f5dcde228680331",
           "claim": "執行 m5-finalize 啟動最終定稿流程。"
         }
       ]
@@ -352,8 +366,8 @@
         },
         {
           "path": "scripts/container/thala-ctl.d/m5-finalize.py",
-          "line": 16,
-          "end_line": 32,
+          "line": 43,
+          "end_line": 59,
           "excerpt_sha256": "40479d69bd46b37fde3cc787d9d5283a2e30257c098966e27dd3558daeb2ae2f",
           "claim": "宿主讀回檔案並比對 SHA-256 manifest，拒絕已存在的定稿輸出。"
         }

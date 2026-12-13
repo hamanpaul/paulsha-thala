@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -92,8 +92,8 @@
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 323,
-          "end_line": 375,
+          "line": 467,
+          "end_line": 519,
           "excerpt_sha256": "1ff696f07c949e8a261bd956c7961fcc107f325ee2179b570a964d37791b00d7",
           "claim": "validate_submit_m5 驗證凍結期間的送件約束。"
         }
@@ -135,8 +135,8 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 160,
-          "end_line": 220,
+          "line": 159,
+          "end_line": 219,
           "excerpt_sha256": "a61ae9026f3f50f04ecb9cf5389bf9c38b0c98d04b4adaed644d0a12c800a2fa",
           "claim": "submit_claim_m5 在交易內寫入 claim 與量測分類紀錄。"
         },
@@ -160,15 +160,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 468,
-          "end_line": 515,
+          "line": 475,
+          "end_line": 522,
           "excerpt_sha256": "68aa4975d25ec277147fcee8a434c92ca963542047e7f7106cdeca1dcf1cdea1",
           "claim": "service_pending 處理待抓取的 GitHub issue 佇列。"
         },
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 793,
-          "end_line": 835,
+          "line": 813,
+          "end_line": 855,
           "excerpt_sha256": "2dcbad0fff137579e4fcf99b4f9f34290ff816425eca7bd8bee95b873c4c0af0",
           "claim": "service_issue_request 驗證並儲存遠端 issue 快照。"
         }
@@ -221,8 +221,8 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 323,
-          "end_line": 375,
+          "line": 467,
+          "end_line": 519,
           "excerpt_sha256": "1ff696f07c949e8a261bd956c7961fcc107f325ee2179b570a964d37791b00d7",
           "claim": "驗證量測凍結下的目標分支與名冊規則。"
         }
@@ -239,8 +239,8 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 160,
-          "end_line": 220,
+          "line": 159,
+          "end_line": 219,
           "excerpt_sha256": "a61ae9026f3f50f04ecb9cf5389bf9c38b0c98d04b4adaed644d0a12c800a2fa",
           "claim": "啟動寫入交易執行送件落盤。"
         }
@@ -308,8 +308,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 468,
-          "end_line": 515,
+          "line": 475,
+          "end_line": 522,
           "excerpt_sha256": "68aa4975d25ec277147fcee8a434c92ca963542047e7f7106cdeca1dcf1cdea1",
           "claim": "背景排程服務待抓取的 GitHub issue 請求。"
         }
@@ -326,8 +326,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 793,
-          "end_line": 835,
+          "line": 813,
+          "end_line": 855,
           "excerpt_sha256": "2dcbad0fff137579e4fcf99b4f9f34290ff816425eca7bd8bee95b873c4c0af0",
           "claim": "驗證回傳欄位並寫入 Snapshot。"
         }

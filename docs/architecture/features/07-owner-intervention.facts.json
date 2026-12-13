@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -110,8 +110,8 @@
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 107,
-          "end_line": 116,
+          "line": 250,
+          "end_line": 259,
           "excerpt_sha256": "8edca9decd2a7ec2dfc337d3eaa3cdaf8779458eb6a7fafa696739ba8e64641f",
           "claim": "OwnerSignoffRecord 存於 signoffs.json，不入 DB。"
         }
@@ -185,15 +185,15 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 8645,
-          "end_line": 8686,
+          "line": 8753,
+          "end_line": 8794,
           "excerpt_sha256": "602cd7379accd4e62dee72a3a09ef7276a33dcda76e017e67e13fa295ac80c83",
           "claim": "request_answer 在交易內追加待處理的 AnswerRequest。"
         },
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 780,
-          "end_line": 865,
+          "line": 814,
+          "end_line": 899,
           "excerpt_sha256": "33e4f533d63f72f91e1ed0730ba7086772a481b5d73f63b8f99925c1e58e51ac",
           "claim": "record_intervention 寫入受稽核的介入紀錄。"
         }
@@ -218,8 +218,8 @@
         },
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 413,
-          "end_line": 460,
+          "line": 455,
+          "end_line": 502,
           "excerpt_sha256": "3239ff0cea30d8397245a45dcc045de0b28b4f39bc0292ada22ebf9143293d0e",
           "claim": "record_approval_wait 與 start_suspension 記錄等待區間。"
         }
@@ -296,15 +296,15 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 8645,
-          "end_line": 8686,
+          "line": 8753,
+          "end_line": 8794,
           "excerpt_sha256": "602cd7379accd4e62dee72a3a09ef7276a33dcda76e017e67e13fa295ac80c83",
           "claim": "request_answer 追加 answer_requests。"
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 107,
-          "end_line": 116,
+          "line": 250,
+          "end_line": 259,
           "excerpt_sha256": "8edca9decd2a7ec2dfc337d3eaa3cdaf8779458eb6a7fafa696739ba8e64641f",
           "claim": "owner 簽註存於 signoffs.json，不入 DB。"
         }
@@ -356,8 +356,8 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 780,
-          "end_line": 865,
+          "line": 814,
+          "end_line": 899,
           "excerpt_sha256": "33e4f533d63f72f91e1ed0730ba7086772a481b5d73f63b8f99925c1e58e51ac",
           "claim": "寫入介入紀錄與後續追蹤請求。"
         }

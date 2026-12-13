@@ -10,7 +10,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
     }
   },
   "participants": [
@@ -27,8 +27,8 @@
         },
         {
           "path": "scripts/container/thala-ctl.d/m5-finalize.py",
-          "line": 25,
-          "end_line": 99
+          "line": 52,
+          "end_line": 135
         }
       ]
     },
@@ -41,12 +41,12 @@
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_freeze.rs",
           "line": 84,
-          "end_line": 136
+          "end_line": 149
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 33,
-          "end_line": 80
+          "line": 35,
+          "end_line": 81
         }
       ]
     },
@@ -63,8 +63,8 @@
         },
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
-          "line": 532,
-          "end_line": 600
+          "line": 542,
+          "end_line": 610
         }
       ]
     },
@@ -76,13 +76,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 75,
-          "end_line": 125
+          "line": 74,
+          "end_line": 114
         },
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 417,
-          "end_line": 480
+          "line": 691,
+          "end_line": 754
         },
         {
           "path": "scripts/container/thala-ctl.d/capture-chain.py",
@@ -104,8 +104,8 @@
         },
         {
           "path": "scripts/container/thala-ctl.d/m5-finalize.py",
-          "line": 16,
-          "end_line": 32
+          "line": 43,
+          "end_line": 59
         }
       ]
     },
@@ -117,13 +117,18 @@
       "sources": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 244,
-          "end_line": 315
+          "line": 254,
+          "end_line": 320
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 522,
-          "end_line": 585
+          "line": 666,
+          "end_line": 729
+        },
+        {
+          "path": "crates/thala-store/src/write/m5.rs",
+          "line": 343,
+          "end_line": 395
         }
       ]
     }
@@ -176,7 +181,7 @@
       "from": "host-m5-ctl",
       "to": "egress-sampler",
       "y": 406,
-      "label": "宿主機啟動 conntrack＋tshark 外連擷取鏈，Core 以 ≥2 秒節流取樣 /proc/net",
+      "label": "宿主機啟動 conntrack＋tshark 外連擷取鏈，Core 取樣執行緒每 2 秒取樣 /proc/net",
       "variant": "default"
     },
     {

@@ -3,7 +3,7 @@
   "document_type": "architecture-facts",
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
   },
   "scope": {
     "name": "thala 功能架構總覽：從 User／Main Agent 派出一張單（1）出發，完整串聯六大 Workflow 展開（2）、單拆分（Child Claim）、Decision 判斷層與 JEV 旁路、Persona×Skill 組合（3）、資源調派與額度控管（4）、UID 沙箱隔離執行（5）、收割審查與結算（6）到合併出貨（7）",
@@ -70,15 +70,15 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6415,
-          "end_line": 6450,
+          "line": 6504,
+          "end_line": 6539,
           "excerpt_sha256": "830d05971b0aa05ac6ed7bc7e66a2b5b25e7863415cb7ea1a324a878af36267c",
           "claim": "父授權涵蓋時推導 CreateChild，未涵蓋則提出 Question::ApproveChildClaim。"
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 920,
-          "end_line": 926,
+          "line": 955,
+          "end_line": 961,
           "excerpt_sha256": "05b0b486407dbb404e327b3292bb70ad5fe86fbfd9453e45a2654844168f99f9",
           "claim": "Core 執行 NextAction::CreateChildClaim 派發子單建立。"
         },
@@ -108,10 +108,10 @@
         },
         {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
-          "line": 109,
-          "end_line": 124,
-          "excerpt_sha256": "20ec8675309f25b19ea29942939bd27349e92ff08b1425258f1d9cc17ea44afc",
-          "claim": "upgrade-image 停止、移除並重建容器；驗證失敗提示人工 rollback-image。"
+          "line": 113,
+          "end_line": 134,
+          "excerpt_sha256": "ff6d1dc756a2930d41514d66fecd7e33422f8f608ef1938ff8d563a660c11ccf",
+          "claim": "upgrade-image 停止、移除並重建容器；doctor 失敗提示人工 rollback-image，有 active 試跑凍結時才再跑 rc-subset。"
         },
         {
           "path": "scripts/container/thala-ctl.d/capture-chain.py",
@@ -195,37 +195,37 @@
       "id": "external-agents",
       "label": "容器內 Agent CLI（支援 5 家）",
       "type": "external",
-      "sublabel": "/opt/harness/bin（agy 選配／獨立 HOME）",
-      "responsibility": "支援五家 AI Agent CLI（claude、codex、copilot、pi、agy）：正式容器映像統一將其安裝於 /opt/harness/bin/，實際安裝依映像建置輸入決定（其中 agy 為建置選配，prod 映像須提供 THALA_AGY_FILE 或 THALA_AGY_URL 並驗證 THALA_AGY_SHA256 才會納入，兩者皆未提供則省略；不執行 host binary 亦不掛載 host $HOME），依容器內隨附命令表於租用 persona UID 與每 attempt 獨立 0700 job HOME（僅物化該家短效憑證）下由 stdin 接收 prompt 並在隔離 worktree 內執行規劃、實作或審查。",
+      "sublabel": "/opt/harness/bin（建置取最新版／獨立 HOME）",
+      "responsibility": "支援五家 AI Agent CLI（claude、codex、copilot、pi、agy）：正式容器映像在建置時以 npm 安裝 codex、claude、pi、copilot 的當下最新版，agy 則必須由 THALA_AGY_FILE 提供 host 目前的執行檔並記錄其 SHA-256，統一放在 /opt/harness/bin/ 並記錄實際版本（CI 映像使用固定版本的假 harness）；執行期不執行 host 上的程式、不掛載 host $HOME，依容器內隨附命令表於租用 persona UID 與每 attempt 獨立 0700 job HOME（僅物化該家短效憑證）下由 stdin 接收 prompt 並在隔離 worktree 內執行規劃、實作或審查。",
       "basis": "observed",
       "evidence": [
         {
           "path": "docker/Dockerfile",
-          "line": 260,
-          "end_line": 278,
-          "excerpt_sha256": "8c97bbaafe887f0412768e5defcb01b6114ddf75a8dcaedd9400f321bba62831",
-          "claim": "正式映像將 harness CLI（含可選 agy）統一複製到 /opt/harness/bin/ 並設為唯讀。"
+          "line": 255,
+          "end_line": 266,
+          "excerpt_sha256": "c57e2defcab45aa5768f0c92ff50007540e1f355c78343a0e082822cf1dd97bf",
+          "claim": "正式映像把 npm 安裝的 harness CLI、gh 與 host 提供的 agy（以 wrapper 包裝）放進 /opt/harness/bin/，記錄 agy 的 SHA-256 並設為唯讀。"
         },
         {
           "path": "docker/build.sh",
-          "line": 20,
-          "end_line": 24,
-          "excerpt_sha256": "71148d23499265d513966e899f1cf2ba5fd7e7f3f7e39407a26dbb6e82b339dc",
-          "claim": "prod 映像支援 THALA_AGY_FILE 或 THALA_AGY_URL 搭配 THALA_AGY_SHA256；兩者皆未提供則省略 agy。"
+          "line": 52,
+          "end_line": 63,
+          "excerpt_sha256": "2ab83700cbb28e397396397df9356cc94b7cad9594ec1670f5334bf2272a9daf",
+          "claim": "prod 映像必須提供 THALA_AGY_FILE（host 目前的 agy 執行檔）；非 prod 映像不接受這個輸入。"
         },
         {
           "path": "docker/generate-harness-versions.py",
-          "line": 35,
-          "end_line": 49,
-          "excerpt_sha256": "3834a9b979393d352e29e584e2e992240899e4651995992414cdd4971a6f5da8",
-          "claim": "generate-harness-versions.py 允許 agy 缺席（選配）並檢查必要 harness。"
+          "line": 39,
+          "end_line": 68,
+          "excerpt_sha256": "a94a75da155d92a570a7c2530e3c547a7c934d79141b9cfb32e3097605433193",
+          "claim": "production 要求每家 harness（含 agy）都存在並記錄實際版本；只有非 production 才比對 versions.env 的鎖定版本。"
         },
         {
-          "path": "docker/build.sh",
-          "line": 56,
-          "end_line": 88,
-          "excerpt_sha256": "4b53453763f5bf0e096faa2706b0c8b06248e5ba44242ee80435d36fc6cfd2ce",
-          "claim": "build.sh 驗證 THALA_AGY_FILE／THALA_AGY_URL 與 SHA-256 並將未提供的 agy 記入 harness-absent。"
+          "path": "docker/Dockerfile",
+          "line": 216,
+          "end_line": 223,
+          "excerpt_sha256": "b96211761bd2230eefc100c17df6e5890d74bb296c2389f050202cb232699946",
+          "claim": "real-harness 階段以 npm 安裝 codex、claude、pi、copilot 的當下最新版（@latest）。"
         },
         {
           "path": "crates/thala-daemon/src/platform/unix.rs",
@@ -260,8 +260,8 @@
         },
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 1007,
-          "end_line": 1051,
+          "line": 1040,
+          "end_line": 1084,
           "excerpt_sha256": "8038d395df956fa7f8461f11e5342e84bea4f5ca6850ee3812ebdffd897f3e47",
           "claim": "endpoint_for 解析並驗證 GitHub API endpoint。"
         }
@@ -298,8 +298,8 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6157,
-          "end_line": 6189,
+          "line": 6246,
+          "end_line": 6278,
           "excerpt_sha256": "5fb3025ee4c1fbb74f16edb0320619f943175697c83036f75482c6176e1e6480",
           "claim": "None 不檢查獨立性；其餘分別比較完整 AgentModel 或 harness。"
         }
@@ -346,8 +346,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 255,
-          "end_line": 296,
+          "line": 262,
+          "end_line": 303,
           "excerpt_sha256": "db2a18af2e3ced2584df69ac9ab48c293bba6a7735e80b5e1334d1a0e09f1fcb",
           "claim": "launch_ready_jobs 領取 ReadyJob 執行隔離啟動。"
         },
@@ -367,8 +367,8 @@
         },
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 820,
-          "end_line": 833,
+          "line": 827,
+          "end_line": 840,
           "excerpt_sha256": "4dfe61b77fde94db18177ceb78b027ed68ff94179a4c0c8775cf0c2297ee4b9f",
           "claim": "容器部署依 uid_pool_for 為本地 gate 選擇 candidate_test UID 池。"
         }
@@ -379,42 +379,42 @@
       "label": "Core 取樣與評測包絡（評測選用）",
       "type": "security",
       "sublabel": "/proc/net(≥2s)＋trial_envelope 寫 gate",
-      "responsibility": "執行於 core UID 主迴圈呼叫鏈（core_loop.rs → trial_sampler::sampler_tick）：當 egress_sampling=true 時以 ≥2 秒節流取樣容器 /proc/net 寫入 /state（不依賴 active freeze）；接著呼叫 trial_envelope::daemon_envelope_tick，僅於安裝唯一 active MeasurementFreezeRecord 時執行評測包絡觀測，超限時寫入 IntakeClosed／Drain 持久 gate 並暫停計時（日常磁碟與容器 probe gate 則由 root daemon 寫入 /state，啟動前再由 root launch 交易核對 launch_gate_open_tx）。",
+      "responsibility": "執行於 Core 行程：egress_sampling=true 時，Core 另起取樣執行緒，以自己的連線每 2 秒取樣容器 /proc/net 寫入 /state（不依賴 active freeze；執行緒停擺時由主迴圈的 sampler_tick 接手）；主迴圈（core_loop.rs → trial_sampler::sampler_tick）接著呼叫 trial_envelope::daemon_envelope_tick，僅於安裝唯一 active MeasurementFreezeRecord 時執行評測包絡觀測，超限時寫入 IntakeClosed／Drain 持久 gate 並暫停計時（日常磁碟與容器 probe gate 則由 root daemon 寫入 /state，啟動前再由 root launch 交易核對 launch_gate_open_tx）。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 164,
-          "end_line": 166,
+          "line": 172,
+          "end_line": 174,
           "excerpt_sha256": "dedfb6e151a4fcbf78329abe15f4eb08ca004c081a92d363ffd724340b3dd166",
           "claim": "Core 主迴圈每輪呼叫 m5_trial_sampler_tick 進入取樣與包絡觀測。"
         },
         {
-          "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 187,
-          "end_line": 224,
-          "excerpt_sha256": "021303418cd899f9700e2d5f0617e9f7c61e9f071df9a83c7e697477d319f0ca",
-          "claim": "egress_sampling=true 時以 ≥2 秒節流取樣 /proc/net，接著呼叫 observe_envelope_tick 驅動包絡觀測。"
+          "path": "crates/thala-daemon/src/sampler_worker.rs",
+          "line": 1,
+          "end_line": 9,
+          "excerpt_sha256": "e496cb4feade67804e7560a5d22c2a2ca483583aacd3178a7fa342d0efeb4153",
+          "claim": "egress_sampling=true 時 Core 行程另起取樣執行緒，以自己的 store 連線每 2 秒取樣 /proc/net；包絡觀測仍只在 Core tick 內執行。"
         },
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
-          "line": 552,
-          "end_line": 570,
+          "line": 562,
+          "end_line": 580,
           "excerpt_sha256": "3647d45b4dd42316d8d88529be01ce9d240265d842016f0c66e814f49c8af549",
           "claim": "observe_frozen 僅在存在 active measurement freeze 時執行包絡觀測。"
         },
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 1464,
-          "end_line": 1472,
+          "line": 1738,
+          "end_line": 1746,
           "excerpt_sha256": "ce9e443944fc0dcc066b1d507003d5f986bf67b2385187b5fb7d45498875df45",
           "claim": "observe_envelope_tick 直接呼叫 trial_envelope::daemon_envelope_tick。"
         },
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 244,
-          "end_line": 277,
-          "excerpt_sha256": "78e28b194deffb68e4568cf79045127f2a69946b75d53704680b94b71395ea70",
+          "line": 254,
+          "end_line": 266,
+          "excerpt_sha256": "f394ee406d4e874c50d9637084ad5159ed8328a1b8aeead776f9af46bce88cd2",
           "claim": "在 IMMEDIATE 交易內拒絕第二筆 active 量測凍結。"
         }
       ]
@@ -437,9 +437,9 @@
         {
           "path": "crates/thala-git/src/git_env.rs",
           "line": 33,
-          "end_line": 77,
-          "excerpt_sha256": "021c55ee81c4a27d956b7b3a0924ecef4ac89f989bd0c0d4ce83d780a9f51c13",
-          "claim": "isolated_git_command 清除繼承環境並鎖定安全 hooks。"
+          "end_line": 78,
+          "excerpt_sha256": "2d24faab7f6ffa9cdc70beb9f9ad9966503ccc8c8d302829020dd3a12a274ca1",
+          "claim": "isolated_git_command 清除繼承環境、鎖定安全 hooks，並關閉自動 gc 與 maintenance。"
         },
         {
           "path": "crates/thala-daemon/src/objects_import.rs",
@@ -481,15 +481,15 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 4561,
-          "end_line": 4578,
+          "line": 4588,
+          "end_line": 4605,
           "excerpt_sha256": "77786a4893c7724a9776531394e98f0d0ceafe48e24f5f022c027e53d705faf2",
           "claim": "沒有 active ShipCandidate 時先要求形成出貨候選。"
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 4895,
-          "end_line": 4906,
+          "line": 4922,
+          "end_line": 4933,
           "excerpt_sha256": "4d6877ba150623025278d13febb9ac14dbf5580792893a0edacb53b1f74a1c95",
           "claim": "缺少或需要更新簽核時提出帶 ShipCandidate ID 的 FinalApproval 問題。"
         }
@@ -543,8 +543,8 @@
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 107,
-          "end_line": 116,
+          "line": 250,
+          "end_line": 259,
           "excerpt_sha256": "8edca9decd2a7ec2dfc337d3eaa3cdaf8779458eb6a7fafa696739ba8e64641f",
           "claim": "OwnerSignoffRecord 另存 signoffs.json、不入 DB。"
         },
@@ -598,8 +598,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 1315,
-          "end_line": 1326,
+          "line": 1350,
+          "end_line": 1361,
           "excerpt_sha256": "6108b6d5b5fe48cda47f6694772fc586595a121f8e0e51503027340e9e27998f",
           "claim": "core_loop 傳入 DeterministicFallback 呼叫 derive_next_step。"
         },
@@ -712,15 +712,15 @@
         },
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 1240,
-          "end_line": 1262,
+          "line": 1259,
+          "end_line": 1281,
           "excerpt_sha256": "03ea4b9a20001c97f63ed2392a16074fe8dcb26bdb18f80871362c4a640ba22e",
           "claim": "load_claim_facts 在單一讀交易組裝完整 ClaimFacts。"
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 582,
-          "end_line": 615,
+          "line": 617,
+          "end_line": 650,
           "excerpt_sha256": "5ba14b5f943329077eef102f3f551b555915eee9171ee938e8b731432e349ec6",
           "claim": "witness_scan_tick 定期掃描並核對狀態見證。"
         }
@@ -854,8 +854,8 @@
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 59,
-          "end_line": 83,
+          "line": 60,
+          "end_line": 84,
           "excerpt_sha256": "96b586189530163a326980a0f59682f7e84b1bffe4e4f8b8550eda1288d29320",
           "claim": "thala-core 持有 core.lock 並以 SQLite /state 為單一狀態權威。"
         }
@@ -943,8 +943,8 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 1343,
-          "end_line": 1373,
+          "line": 1377,
+          "end_line": 1407,
           "excerpt_sha256": "e0d5542de24aa3ddb5615d5449d0614204ac87e316b790ed22463c1d8171ddb5",
           "claim": "將 ops.jsonl 雜湊鏈收據同步對帳進容器狀態。"
         }
@@ -960,17 +960,17 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 164,
-          "end_line": 166,
+          "line": 172,
+          "end_line": 174,
           "excerpt_sha256": "dedfb6e151a4fcbf78329abe15f4eb08ca004c081a92d363ffd724340b3dd166",
           "claim": "Core 主迴圈每輪呼叫 m5_trial_sampler_tick 進入取樣與包絡觀測。"
         },
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 206,
-          "end_line": 224,
+          "line": 460,
+          "end_line": 478,
           "excerpt_sha256": "36fa81a761ed817ab73214669e43de7090742aa8d36621dbce1eefa7e043cc9b",
-          "claim": "sampler_tick 執行 ≥2 秒節流 /proc/net 取樣並呼叫 observe_envelope_tick。"
+          "claim": "sampler_tick 在取樣執行緒不在時由 tick 側以 2 秒節流取樣 /proc/net，再呼叫 observe_envelope_tick。"
         }
       ]
     },
@@ -1035,8 +1035,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 920,
-          "end_line": 926,
+          "line": 955,
+          "end_line": 961,
           "excerpt_sha256": "05b0b486407dbb404e327b3292bb70ad5fe86fbfd9453e45a2654844168f99f9",
           "claim": "推導 CreateChildClaim 拆出子單並於完工後 FanIn 匯聚。"
         }
@@ -1067,8 +1067,8 @@
       "evidence": [
         {
           "path": "scripts/container/thala-ctl.d/common.sh",
-          "line": 137,
-          "end_line": 179,
+          "line": 161,
+          "end_line": 203,
           "excerpt_sha256": "d5a3d5b1157990460337ec60fb1210e50551d52bb6d8416706b73db15806746f",
           "claim": "thala-ctl 啟動容器交由 tini 與 thala-init 監督。"
         }
@@ -1166,22 +1166,22 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 3574,
-          "end_line": 3592,
+          "line": 3614,
+          "end_line": 3632,
           "excerpt_sha256": "26b4051c59c9eb03a4999fa7ee0b935a37590cf5c15795a5a3bbe0e307c65e81",
           "claim": "派工函式在 IMMEDIATE 交易內執行。"
         },
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 3729,
-          "end_line": 3751,
+          "line": 3769,
+          "end_line": 3791,
           "excerpt_sha256": "0830d73cf1d76ed622257564ea2f0e7b81dd0426e942d62221d62f996556e7de",
           "claim": "同一交易插入 Ready Job 並寫入 Estimate／Reserve 帳本分錄。"
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 2125,
-          "end_line": 2132,
+          "line": 2160,
+          "end_line": 2167,
           "excerpt_sha256": "f8dc1e2687a6d4788c99f796a6fc5b6786fcadfcf0377d89c2bfdd0700326feb",
           "claim": "Core 派工前先檢查 gates::dispatch_open，任一非 IntakeClosed 持久 gate 開啟即停派。"
         }
@@ -1197,15 +1197,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 187,
-          "end_line": 224,
-          "excerpt_sha256": "021303418cd899f9700e2d5f0617e9f7c61e9f071df9a83c7e697477d319f0ca",
-          "claim": "寫入 ≥2 秒節流的 /proc/net 取樣並觸發包絡觀測。"
+          "line": 350,
+          "end_line": 383,
+          "excerpt_sha256": "ddc913003dcb6a0aa9f0a75f4c0403b744b9d0b9aab2da9f7e93dcdc3002ad44",
+          "claim": "取樣執行緒與 tick 共用 2 秒節流，同一個窗只寫入一批 /proc/net 樣本。"
         },
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
-          "line": 552,
-          "end_line": 570,
+          "line": 562,
+          "end_line": 580,
           "excerpt_sha256": "3647d45b4dd42316d8d88529be01ce9d240265d842016f0c66e814f49c8af549",
           "claim": "有 active freeze 且超限時寫入 IntakeClosed／Drain 持久 gate。"
         }
@@ -1363,22 +1363,22 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 2489,
-          "end_line": 2527,
+          "line": 2524,
+          "end_line": 2562,
           "excerpt_sha256": "202e5e55f66a6d9a2a08017a84b9953c923aed7d927f4c5b06c54e2cfdaff8ea",
           "claim": "交易內記錄 ShipCandidate 與 GitOperation 結果。"
         },
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 7619,
-          "end_line": 7643,
+          "line": 7717,
+          "end_line": 7741,
           "excerpt_sha256": "5929cd31d439654bb1bd417e9d7559dea062831665a4f635b5d6bfb7616cd353",
           "claim": "將 MergeReceipt 的 commit、tree 與 strategy 轉為持久化欄位。"
         },
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 7686,
-          "end_line": 7705,
+          "line": 7784,
+          "end_line": 7803,
           "excerpt_sha256": "34e4d48ffbc201ed5e49b28a1b3179e357877e10ce1b115dbf5ef427be6a481c",
           "claim": "更新 git_operations 的收據與完成序號。"
         }
@@ -1460,8 +1460,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 255,
-          "end_line": 296,
+          "line": 262,
+          "end_line": 303,
           "excerpt_sha256": "db2a18af2e3ced2584df69ac9ab48c293bba6a7735e80b5e1334d1a0e09f1fcb",
           "claim": "daemon 從 /state 領取 ReadyJob 執行隔離啟動。"
         },

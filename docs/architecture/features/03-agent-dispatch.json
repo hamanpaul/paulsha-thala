@@ -10,7 +10,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
     }
   },
   "participants": [
@@ -22,13 +22,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 233,
-          "end_line": 290
+          "line": 242,
+          "end_line": 299
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 1305,
-          "end_line": 1350
+          "line": 1340,
+          "end_line": 1385
         }
       ]
     },
@@ -104,8 +104,8 @@
         },
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 1340,
-          "end_line": 1390
+          "line": 1359,
+          "end_line": 1409
         }
       ]
     }

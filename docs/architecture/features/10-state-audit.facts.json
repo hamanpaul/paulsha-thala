@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -116,8 +116,8 @@
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 582,
-          "end_line": 615,
+          "line": 617,
+          "end_line": 650,
           "excerpt_sha256": "5ba14b5f943329077eef102f3f551b555915eee9171ee938e8b731432e349ec6",
           "claim": "witness_scan_tick 定期掃描並核對狀態見證。"
         }
@@ -257,8 +257,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 582,
-          "end_line": 615,
+          "line": 617,
+          "end_line": 650,
           "excerpt_sha256": "5ba14b5f943329077eef102f3f551b555915eee9171ee938e8b731432e349ec6",
           "claim": "週期執行狀態見證掃描。"
         },
@@ -282,8 +282,8 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 1041,
-          "end_line": 1096,
+          "line": 1075,
+          "end_line": 1130,
           "excerpt_sha256": "7ffabfd91703273b7eb65a44a2d178d636af80030ad4e8a8c86b8682385e72ac",
           "claim": "confirm_witness_baseline 確認見證基準一致。"
         }

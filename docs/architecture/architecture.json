@@ -8,7 +8,7 @@
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
-      "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084",
+      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39",
       "provider": "github"
     }
   },
@@ -57,13 +57,13 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6415,
-          "end_line": 6450
+          "line": 6504,
+          "end_line": 6539
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 920,
-          "end_line": 926
+          "line": 955,
+          "end_line": 961
         }
       ],
       "pos": [
@@ -88,8 +88,8 @@
         },
         {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
-          "line": 109,
-          "end_line": 124
+          "line": 113,
+          "end_line": 134
         },
         {
           "path": "scripts/container/thala-ctl.d/capture-chain.py",
@@ -172,22 +172,22 @@
       "id": "external-agents",
       "type": "external",
       "label": "容器內 Agent CLI（支援 5 家）",
-      "sublabel": "/opt/harness/bin（agy 選配／獨立 HOME）",
+      "sublabel": "/opt/harness/bin（建置取最新版／獨立 HOME）",
       "sources": [
         {
           "path": "docker/Dockerfile",
-          "line": 260,
-          "end_line": 278
+          "line": 255,
+          "end_line": 266
         },
         {
           "path": "docker/build.sh",
-          "line": 20,
-          "end_line": 24
+          "line": 52,
+          "end_line": 63
         },
         {
           "path": "docker/generate-harness-versions.py",
-          "line": 35,
-          "end_line": 49
+          "line": 39,
+          "end_line": 68
         }
       ],
       "pos": [
@@ -212,8 +212,8 @@
         },
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 1007,
-          "end_line": 1051
+          "line": 1040,
+          "end_line": 1084
         }
       ],
       "pos": [
@@ -295,8 +295,8 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 255,
-          "end_line": 296
+          "line": 262,
+          "end_line": 303
         },
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
@@ -326,18 +326,18 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 164,
-          "end_line": 166
+          "line": 172,
+          "end_line": 174
         },
         {
-          "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 187,
-          "end_line": 224
+          "path": "crates/thala-daemon/src/sampler_worker.rs",
+          "line": 1,
+          "end_line": 9
         },
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
-          "line": 552,
-          "end_line": 570
+          "line": 562,
+          "end_line": 580
         }
       ],
       "pos": [
@@ -363,7 +363,7 @@
         {
           "path": "crates/thala-git/src/git_env.rs",
           "line": 33,
-          "end_line": 77
+          "end_line": 78
         },
         {
           "path": "crates/thala-daemon/src/objects_import.rs",
@@ -455,8 +455,8 @@
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 107,
-          "end_line": 116
+          "line": 250,
+          "end_line": 259
         },
         {
           "path": "crates/thala-domain/src/intervention.rs",
@@ -512,8 +512,8 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 1315,
-          "end_line": 1326
+          "line": 1350,
+          "end_line": 1361
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
@@ -610,13 +610,13 @@
         },
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 1240,
-          "end_line": 1262
+          "line": 1259,
+          "end_line": 1281
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 582,
-          "end_line": 615
+          "line": 617,
+          "end_line": 650
         }
       ],
       "pos": [
@@ -624,7 +624,7 @@
         380
       ],
       "size": [
-        1040,
+        985,
         54
       ]
     },
@@ -991,7 +991,7 @@
       "to": "monitor-doctor",
       "label": "唯讀快照",
       "variant": "dashed",
-      "fromSide": "right",
+      "fromSide": "top",
       "toSide": "bottom"
     },
     {

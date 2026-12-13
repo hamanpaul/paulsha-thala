@@ -28,8 +28,8 @@ def documents():
     return REVIEW.load(ARCH / "facts.json"), REVIEW.load(ARCH / "architecture.json")
 
 
-SOURCE_REVISION = "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
-ARCHIFY_REVISION = "208acba8d412335185b2056fedf54b3405df43fb"  # tt-a1i/archify v3.2.0
+SOURCE_REVISION = "4316f601c3c3fb32796a71db4db081db32f2eb39"
+ARCHIFY_REVISION = "9045d28304f325409b5170198633bb653fc203b9"  # tt-a1i/archify v3.3.5
 EXPECTED_FEATURES = [
     "01-work-intake",
     "02-planning-next-step",
@@ -50,7 +50,7 @@ def test_pinned_facts_match_projection():
     assert result["ok"] and result["source_revision"] == SOURCE_REVISION
     toolchain = REVIEW.load(ARCH / "toolchain.json")
     assert toolchain["schema_version"] == 2
-    assert (toolchain["archify_revision"], toolchain["archify_version"]) == (ARCHIFY_REVISION, "3.2.0")
+    assert (toolchain["archify_revision"], toolchain["archify_version"]) == (ARCHIFY_REVISION, "3.3.5")
     overview = toolchain["pages"]["overview"]
     assert overview["source_revision"] == SOURCE_REVISION and overview["diagram_type"] == "architecture"
     assert set(overview["sha256"]) == {"facts", "ir", "delivery", "html"}

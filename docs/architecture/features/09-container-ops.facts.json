@@ -9,13 +9,13 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "7d6012bad65f7b051d3d4280ade2e2cbc18da084"
+    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
   },
   "diagram_type": "sequence",
   "scope": {
     "includes": [
       "宿主機 thala-ctl 的 build、upgrade-image、rollback-image 與變更前 ops.jsonl 雜湊鏈記錄。",
-      "映像升級先 Drain、備份 DB，再停止／移除／重建容器；doctor 或 rc-subset 失敗提示人工 rollback-image。映像退版保留最新 state volume，災難 DB 還原是另一操作。",
+      "映像升級先 Drain、正規化共用物件權限、備份 DB，再停止／移除／重建容器；doctor 失敗（或有 active 試跑凍結時 rc-subset 失敗）提示人工 rollback-image。映像退版保留最新 state volume，災難 DB 還原是另一操作。",
       "容器內 tini → thala-init 退避監督、thala-daemon 重啟後的舊租約清場與週期性磁碟守衛（回收建置快取與空間不足關閘）。",
       "容器內 release 晉升另以 ReleasePromotionRecord 管理 Core：健康檢查失敗進入 RollingBack，切回前一 release；有備份時核對雜湊與排空條件後嘗試還原 DB。"
     ],
@@ -42,15 +42,15 @@
         },
         {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
-          "line": 109,
-          "end_line": 124,
-          "excerpt_sha256": "20ec8675309f25b19ea29942939bd27349e92ff08b1425258f1d9cc17ea44afc",
-          "claim": "upgrade-image 停止、移除、重建容器；doctor／rc-subset 失敗提示人工 rollback-image。"
+          "line": 113,
+          "end_line": 134,
+          "excerpt_sha256": "ff6d1dc756a2930d41514d66fecd7e33422f8f608ef1938ff8d563a660c11ccf",
+          "claim": "upgrade-image 停止、移除、重建容器；doctor 失敗提示人工 rollback-image，有 active 試跑凍結時才再跑 rc-subset。"
         },
         {
           "path": "scripts/container/thala-ctl.d/rollback-image.sh",
-          "line": 113,
-          "end_line": 128,
+          "line": 116,
+          "end_line": 131,
           "excerpt_sha256": "ac8d0b1e85e45061d7bd52debb7d05369277ecbdbed89d222fbacbc1c35a0c26",
           "claim": "rollback-image 保留最新 state volume；DB 災難還原另行處理。"
         }
@@ -233,9 +233,9 @@
         {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
           "line": 74,
-          "end_line": 86,
-          "excerpt_sha256": "a6d2613bda4b13b536483d25306e216fbfcb6a830640b2d79d708e6bcae00936",
-          "claim": "一般 upgrade-image 等待 Drain；--force 不等待，仍建立 DB 備份。"
+          "end_line": 90,
+          "excerpt_sha256": "0204519a6fa7c9d55ec7a0737c1a996b9e72b52d4bf079be76886a21f9454c4a",
+          "claim": "一般 upgrade-image 等待 Drain；--force 只關閉派工閘門、不等待；停止容器前先正規化共用物件權限並建立 DB 備份。"
         }
       ]
     },
@@ -249,13 +249,13 @@
       "evidence": [
         {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
-          "line": 109,
-          "end_line": 124,
-          "excerpt_sha256": "20ec8675309f25b19ea29942939bd27349e92ff08b1425258f1d9cc17ea44afc",
+          "line": 113,
+          "end_line": 134,
+          "excerpt_sha256": "ff6d1dc756a2930d41514d66fecd7e33422f8f608ef1938ff8d563a660c11ccf",
           "claim": "停止與移除舊容器，再啟動新映像；驗證失敗不自動執行映像退版。"
         }
       ],
-      "note": "doctor 或 rc-subset 失敗會回報錯誤，提示人工 rollback-image"
+      "note": "doctor 失敗（或有 active 試跑凍結時 rc-subset 失敗）會回報錯誤，提示人工 rollback-image"
     },
     {
       "id": "s04-spawn-daemon",

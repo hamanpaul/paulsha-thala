@@ -1521,6 +1521,33 @@ fn windows_s11_6_non_root_runs_same_uid_with_diagnostic() {
     assert!(observed.readable, "same-UID inspection became unreadable");
 }
 
+#[cfg(target_os = "linux")]
+mod local_root {
+    fn require_deployment_cgroup() {
+        let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        assert!(
+            cgroup
+                .lines()
+                .any(|line| line.strip_prefix("0::").is_some_and(|path| path != "/")),
+            "需要非根 cgroup v2"
+        );
+    }
+
+    #[test]
+    #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_straggler_killed_then_lease_released() {
+        require_deployment_cgroup();
+        super::m4_wp8::straggler_test(thala_daemon::config::DeploymentKind::Local);
+    }
+
+    #[test]
+    #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_residue_removed_before_lease_release() {
+        require_deployment_cgroup();
+        super::m4_wp8::residual_test(thala_daemon::config::DeploymentKind::Local);
+    }
+}
+
 // M4 WP8: these are enumerated and executed by the existing uid executable in CI's root step.
 #[cfg(target_os = "linux")]
 mod m4_wp8 {
@@ -1559,13 +1586,19 @@ mod m4_wp8 {
     }
 
     fn setup() -> (common::TestRuntime, DaemonConfig, StoreConnectionReceipt) {
+        setup_deployment(DeploymentKind::Container)
+    }
+
+    fn setup_deployment(
+        deployment: DeploymentKind,
+    ) -> (common::TestRuntime, DaemonConfig, StoreConnectionReceipt) {
         assert!(
             thala_daemon::platform::unix::is_root(),
             "run through CI root-mode step"
         );
         let runtime = common::TestRuntime::new_root_mode().unwrap();
         let mut config = common::daemon_config(&runtime).unwrap();
-        config.deployment = DeploymentKind::Container;
+        config.deployment = deployment;
         config.same_uid_execution_enabled = false;
         config.straggler_grace_secs = 0;
         // These fixtures report skill usage through the shipped harness protocol.
@@ -2175,7 +2208,37 @@ finally:
     #[test]
     #[ignore = "requires root and CI UID pools"]
     fn s11_6_uid_release_requires_no_residual_files_in_shared_writable_dirs() {
-        let (_runtime, config, connection) = setup();
+        residual_test(DeploymentKind::Container);
+    }
+
+    struct ResidualCleanup {
+        paths: Vec<std::path::PathBuf>,
+        mq_name: String,
+        shmid: Option<i32>,
+        created: bool,
+    }
+
+    impl Drop for ResidualCleanup {
+        fn drop(&mut self) {
+            for path in &self.paths {
+                let _ = fs::remove_file(path);
+            }
+            if !self.created {
+                return;
+            }
+            let mut cleanup = Command::new("python3");
+            cleanup.env_clear().args(["-c", "import ctypes,sys; l=ctypes.CDLL(None); l.mq_unlink(sys.argv[1].encode()); l.shmctl(int(sys.argv[2]),0,None) if int(sys.argv[2]) >= 0 else None", &self.mq_name, &self.shmid.unwrap_or(-1).to_string()]);
+            thala_daemon::platform::unix::apply_container_job_credentials(
+                &mut cleanup,
+                24100,
+                24100,
+            );
+            let _ = cleanup.status();
+        }
+    }
+
+    pub(super) fn residual_test(deployment: DeploymentKind) {
+        let (_runtime, config, connection) = setup_deployment(deployment);
         let job = seed(&connection, 1, 24100, "builder");
         thala_daemon::uid_lease::lease_apply(&connection, &config, &job).unwrap();
         let unique = format!("wp8-{}", std::process::id());
@@ -2183,18 +2246,41 @@ finally:
             Path::new("/tmp").join(&unique),
             Path::new("/dev/shm").join(&unique),
         ];
+        let socket_path = Path::new("/tmp").join(format!("{unique}.sock"));
+        let mq_name = format!("/{unique}");
+        let foreign = Path::new("/tmp").join(format!("{unique}.foreign"));
+        let mut cleanup = ResidualCleanup {
+            paths: Vec::new(),
+            mq_name: mq_name.clone(),
+            shmid: None,
+            created: false,
+        };
+        if matches!(deployment, DeploymentKind::Local) {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&foreign)
+                .unwrap()
+                .write_all(b"unrelated")
+                .unwrap();
+            cleanup.paths.push(foreign.clone());
+        }
         for path in &leftovers {
             assert!(run_as(24100, || {
-                fs::write(path, b"residual")?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)?;
                 Ok(true)
             }));
+            cleanup.paths.push(path.clone());
         }
-        let socket_path = Path::new("/tmp").join(format!("{unique}.sock"));
         assert!(run_as(24100, || {
             let _socket = std::os::unix::net::UnixListener::bind(&socket_path)?;
             Ok(true)
         }));
-        let mq_name = format!("/{unique}");
+        cleanup.paths.push(socket_path.clone());
         let mut ipc = Command::new("python3");
         ipc.env_clear().args([
             "-c",
@@ -2211,7 +2297,10 @@ if shm < 0:
     raise OSError(ctypes.get_errno(), 'shmget')
 lib.shmat.restype = ctypes.c_void_p
 address = lib.shmat(shm, None, 0)
-assert address != ctypes.c_void_p(-1).value, ctypes.get_errno()
+if address == ctypes.c_void_p(-1).value:
+    lib.shmctl(shm, 0, None)
+    lib.mq_unlink(name)
+    raise OSError(ctypes.get_errno(), 'shmat')
 ctypes.memmove(address, b'prior-attempt-canary', 20)
 lib.shmdt(ctypes.c_void_p(address))
 print(shm)
@@ -2230,6 +2319,20 @@ print(shm)
             .trim()
             .parse::<i32>()
             .unwrap();
+        cleanup.shmid = Some(shmid);
+        cleanup.created = true;
+        if matches!(deployment, DeploymentKind::Local) {
+            thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+            assert!(thala_daemon::uid_lease::processes_cleared(&connection, &job).unwrap());
+            assert_eq!(
+                thala_store::facts::load_uid_leases(&connection, false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(leftovers.iter().all(|path| path.exists()) && socket_path.exists());
+            assert!(Path::new("/dev/mqueue").join(&unique).exists());
+        }
         let result = thala_daemon::uid_lease::tick(&connection, &config);
         let files_removed = leftovers.iter().all(|path| !path.exists()) && !socket_path.exists();
         let mq_removed = !Path::new("/dev/mqueue").join(&unique).exists();
@@ -2244,6 +2347,9 @@ print(shm)
         thala_daemon::platform::unix::apply_container_job_credentials(&mut cleanup, 24100, 24100);
         assert!(cleanup.status().unwrap().success());
         result.unwrap();
+        if matches!(deployment, DeploymentKind::Local) {
+            assert_eq!(fs::read(&foreign).unwrap(), b"unrelated");
+        }
         assert!(files_removed, "file or AF_UNIX residue survived release");
         assert!(mq_removed, "POSIX mq survived release");
         assert!(shm_removed, "SysV shm survived release");
@@ -2431,7 +2537,11 @@ print(shm)
     #[test]
     #[ignore = "requires root and CI UID pools"]
     fn s11_6_uid_lease_not_reused_while_process_with_uid_alive() {
-        let (_runtime, mut config, connection) = setup();
+        straggler_test(DeploymentKind::Container);
+    }
+
+    pub(super) fn straggler_test(deployment: DeploymentKind) {
+        let (_runtime, mut config, connection) = setup_deployment(deployment);
         let job = seed(&connection, 1, 24100, "builder");
         thala_daemon::uid_lease::lease_apply(&connection, &config, &job).unwrap();
         let mut command = Command::new("/usr/bin/setsid");
@@ -2460,8 +2570,28 @@ print(shm)
         );
         // The test process plays the tini/init parent here; the dedicated UID reaper must not
         // wait for another parent's child. A production orphan is adopted by tini instead.
-        let _ = child.wait();
+        let status = child.wait().unwrap();
+        if matches!(deployment, DeploymentKind::Local) {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(9));
+            assert_eq!(
+                thala_store::facts::load_uid_leases(&connection, false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
         thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        if matches!(deployment, DeploymentKind::Local) {
+            assert!(thala_daemon::uid_lease::processes_cleared(&connection, &job).unwrap());
+            assert_eq!(
+                thala_store::facts::load_uid_leases(&connection, false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        }
         assert!(thala_store::facts::load_uid_leases(&connection, false)
             .unwrap()
             .is_empty());

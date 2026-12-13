@@ -2975,6 +2975,66 @@ print(shm)
         job
     }
 
+    struct LeaseCheckingTree<'a> {
+        inner: common::launch::TestProcessTree,
+        connection: &'a StoreConnectionReceipt,
+        job: &'a JobRef,
+        local: bool,
+        checked: std::cell::Cell<bool>,
+    }
+
+    impl thala_daemon::platform::ProcessTreePort for LeaseCheckingTree<'_> {
+        fn spawn_wrapper(
+            &self,
+            launch_path: &str,
+            config_path: &str,
+            launch: &thala_domain::job::LaunchRecord,
+        ) -> Result<std::process::Child, thala_daemon::platform::LaunchError> {
+            if self.local {
+                let leases = thala_store::facts::load_uid_leases(self.connection, false).unwrap();
+                let lease = leases.iter().find(|lease| lease.job == *self.job).unwrap();
+                assert_eq!(lease.pool, UidPoolKind::Builder);
+                let recorded: thala_domain::job::LaunchRecord =
+                    thala_daemon::envelope_io::read_json(launch_path).unwrap();
+                assert_eq!(recorded.uid_gid, Some((lease.uid, lease.gid)));
+                assert_eq!(launch.uid_gid, recorded.uid_gid);
+                self.checked.set(true);
+            }
+            self.inner.spawn_wrapper(launch_path, config_path, launch)
+        }
+
+        fn probe(
+            &self,
+            runtime: &thala_domain::job::RuntimeRecord,
+        ) -> thala_domain::job::ProcessFacts {
+            self.inner.probe(runtime)
+        }
+
+        fn nonce_process_exists(
+            &self,
+            nonce: &str,
+            launch: &thala_domain::job::LaunchRecord,
+        ) -> Option<bool> {
+            self.inner.nonce_process_exists(nonce, launch)
+        }
+
+        fn kill_tree(
+            &self,
+            runtime: &thala_domain::job::RuntimeRecord,
+            grace_secs: u64,
+        ) -> Result<(), thala_daemon::platform::LaunchError> {
+            self.inner.kill_tree(runtime, grace_secs)
+        }
+
+        fn kill_by_nonce(
+            &self,
+            launch: &thala_domain::job::LaunchRecord,
+            grace_secs: u64,
+        ) -> Result<(), thala_daemon::platform::LaunchError> {
+            self.inner.kill_by_nonce(launch, grace_secs)
+        }
+    }
+
     fn builder_roundtrip(
         case: &str,
     ) -> (
@@ -3189,6 +3249,13 @@ print(shm)
         } else {
             common::launch::TestProcessTree::new()
         };
+        let process_tree = LeaseCheckingTree {
+            inner: process_tree,
+            connection: &connection,
+            job: &job.r#ref,
+            local,
+            checked: std::cell::Cell::new(false),
+        };
         thala_daemon::launch::launch_ready_jobs(
             &config,
             &connection,
@@ -3200,6 +3267,9 @@ print(shm)
             &process_tree,
         )
         .unwrap();
+        if local {
+            assert!(process_tree.checked.get());
+        }
         if let Some(attacker) = attacker {
             let output = attacker.wait_with_output().unwrap();
             assert!(output.status.success());

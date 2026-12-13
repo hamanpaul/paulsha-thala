@@ -2341,11 +2341,12 @@ print(shm)
             .lines()
             .skip(1)
             .any(|line| line.split_whitespace().nth(1) == Some(shmid.to_string().as_str()));
-        // Clean the isolated test UID's IPC even if a broken reaper made this assertion fail.
-        let mut cleanup = Command::new("python3");
-        cleanup.env_clear().args(["-c", "import ctypes,sys; l=ctypes.CDLL(None); l.mq_unlink(sys.argv[1].encode()); l.shmctl(int(sys.argv[2]),0,None)", &mq_name, &shmid.to_string()]);
-        thala_daemon::platform::unix::apply_container_job_credentials(&mut cleanup, 24100, 24100);
-        assert!(cleanup.status().unwrap().success());
+        if shm_removed {
+            cleanup.shmid = None;
+        }
+        if mq_removed && shm_removed {
+            cleanup.created = false;
+        }
         result.unwrap();
         if matches!(deployment, DeploymentKind::Local) {
             assert_eq!(fs::read(&foreign).unwrap(), b"unrelated");

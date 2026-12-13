@@ -397,7 +397,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn c9_ctl_target_done_reject_and_invalid_authority() {
         let root = tempfile::tempdir().unwrap();
         let ctl = root.path().join("ctl");
@@ -440,7 +439,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn c9_ctl_target_smoke_query_timeout_terminates_subprocess() {
         let root = tempfile::tempdir().unwrap();
         let ctl = root.path().join("ctl");

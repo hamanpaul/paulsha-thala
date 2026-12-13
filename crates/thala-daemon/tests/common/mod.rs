@@ -1789,11 +1789,6 @@ fn configure_root_mode(layout: RootModeLayout<'_>) -> io::Result<()> {
     fs::create_dir_all(&placeholder)?;
     fs::write(placeholder.join("locked"), b"keep\n")?;
     set_tree_owner_mode(&git_dir, TEST_CORE_UID, TEST_CORE_GID, 0o750, 0o640)?;
-    fs::set_permissions(&placeholder, fs::Permissions::from_mode(0o755))?;
-    fs::set_permissions(
-        placeholder.join("locked"),
-        fs::Permissions::from_mode(0o644),
-    )?;
     fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o711))
         .map_err(|error| root_mode_operation_error("chmod", &git_dir, error))?;
     let objects = git_dir.join("objects");
@@ -1824,6 +1819,13 @@ fn configure_root_mode(layout: RootModeLayout<'_>) -> io::Result<()> {
         }
     }
 
+    fs::set_permissions(git_dir.join("worktrees"), fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&placeholder, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(
+        placeholder.join("locked"),
+        fs::Permissions::from_mode(0o644),
+    )?;
+
     for path in [job_homes.join("job-test"), skill_mounts.join("job-test")] {
         fs::create_dir_all(&path)
             .map_err(|error| root_mode_operation_error("create_dir_all", &path, error))?;
@@ -1840,6 +1842,29 @@ fn configure_root_mode(layout: RootModeLayout<'_>) -> io::Result<()> {
     fs::set_permissions(&worktree, fs::Permissions::from_mode(0o2750))
         .map_err(|error| root_mode_operation_error("chmod", &worktree, error))?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+#[ignore = "需要 root 與隔離的測試身分"]
+fn root_mode_worktrees_matches_layout_permissions() {
+    use std::os::unix::fs::MetadataExt;
+
+    let runtime = TestRuntime::new_root_mode().unwrap();
+    let git_dir = runtime.repo_dir.join(".git");
+    for (name, mode) in [
+        ("worktrees", 0o755),
+        ("worktrees/.keep", 0o755),
+        ("worktrees/.keep/locked", 0o644),
+    ] {
+        let metadata = fs::symlink_metadata(git_dir.join(name)).unwrap();
+        assert_eq!(
+            (metadata.uid(), metadata.gid()),
+            (TEST_CORE_UID, TEST_CORE_GID),
+            "{name}"
+        );
+        assert_eq!(metadata.mode() & 0o7777, mode, "{name}");
+    }
 }
 
 #[cfg(unix)]

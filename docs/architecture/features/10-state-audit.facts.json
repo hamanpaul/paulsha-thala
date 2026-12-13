@@ -1,0 +1,342 @@
+{
+  "schema_version": 1,
+  "document_type": "feature-facts",
+  "feature": {
+    "id": "10-state-audit",
+    "order": 10,
+    "title": "狀態與稽核",
+    "summary": "以 SQLite /state 作為全系統單一狀態權威，透過 WAL、FOREIGN KEY、只增不改觸發器、StateWitness 見證掃描與唯讀 Monitor 檢查資料一致性。"
+  },
+  "repository": {
+    "url": "https://github.com/hamanpaul/paulsha-thala",
+    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+  },
+  "diagram_type": "sequence",
+  "scope": {
+    "includes": [
+      "連線開啟守衛（open_checked）：驗證共享維護鎖、effective UID、schema 相容範圍，並在需要遷移時回 `SchemaNeedsMigration`，不會自動進行正向遷移。",
+      "IMMEDIATE 寫入交易、不可變稽核觸發器與變更見證（install_mutation_attest／witness_scan_tick）。",
+      "Monitor 唯讀快照＋增量事件訂閱，以及當 monitor 忙碌時 CLI 直接唯讀查詢 SQLite 的 fallback 機制。"
+    ],
+    "excludes": [
+      "容器外宿主機 ops.jsonl 雜湊鏈的產生腳本，另見 09 容器營運與升級。"
+    ]
+  },
+  "participants": [
+    {
+      "id": "writers",
+      "label": "寫入端",
+      "type": "backend",
+      "sublabel": "Core／Daemon／CLI 交易",
+      "overview_component": "planning-next-step",
+      "responsibility": "受控的狀態寫入者（thala-core、thala-daemon 與 thala CLI）：所有狀態變更皆須透過 store::write 的 IMMEDIATE 交易提交。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 74,
+          "end_line": 135,
+          "excerpt_sha256": "ac18d93a93991121b8210b016097664b247b266ec8e2fb3057e8cf2e340e9eb3",
+          "claim": "寫入端安裝 busy_handler 並追蹤交易執行。"
+        },
+        {
+          "path": "crates/thala-store/src/connection.rs",
+          "line": 143,
+          "end_line": 205,
+          "excerpt_sha256": "9cded109a3227c7f5f7a058dfdeff6ad3efd158ffefa97a99f2fc2cfea0b2a07",
+          "claim": "install_mutation_attest 為受控連線安裝變更見證。"
+        }
+      ]
+    },
+    {
+      "id": "conn-guard",
+      "label": "連線與遷移守衛",
+      "type": "security",
+      "sublabel": "connection＋migrate",
+      "overview_component": "state-audit",
+      "responsibility": "開啟資料庫時取得共享維護鎖，依 effective UID 檢查鎖檔權限並核對 schema；需要遷移時回 SchemaNeedsMigration，不自動遷移。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/connection.rs",
+          "line": 218,
+          "end_line": 275,
+          "excerpt_sha256": "e845c0ad24958f6ff2665e7952dd7ad46a971817d9448d3fe20d219879cb8f8a",
+          "claim": "open_checked 驗證維護鎖、UID 與 schema 相容性。"
+        },
+        {
+          "path": "crates/thala-store/src/migrate.rs",
+          "line": 35,
+          "end_line": 115,
+          "excerpt_sha256": "e78783a9a6a041b79064023834b35cb5616778102a44eb277dbd3927489f732a",
+          "claim": "apply_migrations 執行已註冊的 schema 遷移並檢查外鍵。"
+        }
+      ]
+    },
+    {
+      "id": "sqlite-db",
+      "label": "SQLite /state",
+      "type": "database",
+      "sublabel": "WAL＋FK＋只增不改觸發器",
+      "overview_component": "state-audit",
+      "responsibility": "全系統單一狀態權威：所有核心事實與事件均以 append-only 或受控狀態列儲存，並由 SQLite 觸發器阻擋非法竄改或刪除。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/schema.rs",
+          "line": 6,
+          "end_line": 65,
+          "excerpt_sha256": "4e18d461cf25cee02b2a676838de70a635bb2fc171d509ba4edded0194767b4f",
+          "claim": "SCHEMA 定義核心資料表與不可變約束。"
+        },
+        {
+          "path": "crates/thala-store/src/connection.rs",
+          "line": 728,
+          "end_line": 765,
+          "excerpt_sha256": "1b7eac663d488360a70821edccacc0e4c2911dfec7bd5ca752bb6b14998bd242",
+          "claim": "configure 對檔案型資料庫啟用 WAL，並開啟與核對 foreign_keys。"
+        }
+      ]
+    },
+    {
+      "id": "witness-audit",
+      "label": "一致性見證稽核",
+      "type": "security",
+      "sublabel": "StateWitness＋MutationAudit",
+      "overview_component": "state-audit",
+      "responsibility": "週期性執行 witness_scan_tick，比對資料庫關鍵表指紋與受控交易見證，偵測任何繞過正常寫入路徑的異常異動。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-domain/src/intervention.rs",
+          "line": 233,
+          "end_line": 325,
+          "excerpt_sha256": "db939515e618a5f6825606714272049ccc13cbc90b7c68acc1ceea52513f5c95",
+          "claim": "StateWitnessRecord 與 MutationAuditRecord 結構定義。"
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 617,
+          "end_line": 650,
+          "excerpt_sha256": "5ba14b5f943329077eef102f3f551b555915eee9171ee938e8b731432e349ec6",
+          "claim": "witness_scan_tick 定期掃描並核對狀態見證。"
+        }
+      ]
+    },
+    {
+      "id": "monitor-srv",
+      "label": "Monitor／Doctor",
+      "type": "backend",
+      "sublabel": "唯讀快照與事件訂閱",
+      "overview_component": "monitor-doctor",
+      "responsibility": "以 open_read_only 唯讀連線提供一致性快照與增量事件流（events_after_snapshot），並彙整全系統健康診斷（doctor_view）。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/monitor/server.rs",
+          "line": 235,
+          "end_line": 295,
+          "excerpt_sha256": "a9467f464ee0f9cf672c4ef21685333dafd8b9b5d3c54d09b9343c2eddaaaa3e",
+          "claim": "serve_connection 處理唯讀查詢與訂閱連線。"
+        },
+        {
+          "path": "crates/thala-daemon/src/monitor/server.rs",
+          "line": 583,
+          "end_line": 645,
+          "excerpt_sha256": "add452f4d3f3e867520d6e68c8c64783056a744905f029823939a5e4bc31ba77",
+          "claim": "events_after_snapshot 提供快照後的有序增量事件。"
+        },
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 1192,
+          "end_line": 1245,
+          "excerpt_sha256": "6bd1b500e9550e9676f85077478c68117d1ccd2db3149e0bf512220443b49cdf",
+          "claim": "doctor_view 彙整資料庫、容器與外部整合診斷。"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "s01-open-checked",
+      "from": "writers",
+      "to": "conn-guard",
+      "label": "取共享維護鎖並核對 UID 與 schema",
+      "phase": "1. 開啟連線、共享維護鎖與 Schema 遷移驗證",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/connection.rs",
+          "line": 218,
+          "end_line": 275,
+          "excerpt_sha256": "e845c0ad24958f6ff2665e7952dd7ad46a971817d9448d3fe20d219879cb8f8a",
+          "claim": "open_checked 驗證連線權限與 schema。"
+        },
+        {
+          "path": "crates/thala-store/src/connection.rs",
+          "line": 554,
+          "end_line": 605,
+          "excerpt_sha256": "963b25df4def7ceb238a7046e5174d1898ec9dd2ffff6abbc2e629b36cc158d7",
+          "claim": "lock_maintenance_shared 取得共享維護鎖。"
+        }
+      ]
+    },
+    {
+      "id": "s02-configure-sqlite",
+      "from": "conn-guard",
+      "to": "sqlite-db",
+      "label": "啟用 WAL 模式、FOREIGN KEY 約束、busy_handler 與變更見證鉤子",
+      "phase": "1. 開啟連線、共享維護鎖與 Schema 遷移驗證",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/connection.rs",
+          "line": 728,
+          "end_line": 765,
+          "excerpt_sha256": "1b7eac663d488360a70821edccacc0e4c2911dfec7bd5ca752bb6b14998bd242",
+          "claim": "設定 WAL 與驗證外鍵啟用。"
+        },
+        {
+          "path": "crates/thala-store/src/migrate.rs",
+          "line": 86,
+          "end_line": 155,
+          "excerpt_sha256": "6e13bcd8be332735690f011aee93017742476f7e421d4ed707cd23a363adde54",
+          "claim": "套用遷移並確認零外鍵違規。"
+        }
+      ]
+    },
+    {
+      "id": "s03-write-tx",
+      "from": "writers",
+      "to": "sqlite-db",
+      "label": "以 IMMEDIATE 交易追加事件、事實與狀態轉移，由觸發器阻擋未授權覆寫",
+      "phase": "2. IMMEDIATE 交易寫入與不可變稽核軌跡",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/schema.rs",
+          "line": 6,
+          "end_line": 65,
+          "excerpt_sha256": "4e18d461cf25cee02b2a676838de70a635bb2fc171d509ba4edded0194767b4f",
+          "claim": "資料表定義與不可變觸發器保護。"
+        },
+        {
+          "path": "crates/thala-store/src/connection.rs",
+          "line": 143,
+          "end_line": 205,
+          "excerpt_sha256": "9cded109a3227c7f5f7a058dfdeff6ad3efd158ffefa97a99f2fc2cfea0b2a07",
+          "claim": "記錄受控交易的變更見證。"
+        }
+      ],
+      "note": "所有狀態變更皆落盤於 /state SQLite，不依賴外部快取或雙重狀態來源"
+    },
+    {
+      "id": "s04-tx-committed",
+      "from": "sqlite-db",
+      "to": "writers",
+      "label": "回傳遞增序號（seq）與交易收據",
+      "phase": "2. IMMEDIATE 交易寫入與不可變稽核軌跡",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 133,
+          "end_line": 155,
+          "excerpt_sha256": "ffbf343aba15219ff257d26695aff6acc0bd20aa66e3bdd74148ab80e3b8800e",
+          "claim": "每筆事實與事件皆帶單調遞增 seq。"
+        }
+      ]
+    },
+    {
+      "id": "s05-witness-scan",
+      "from": "witness-audit",
+      "to": "sqlite-db",
+      "label": "Core 週期執行 witness_scan_tick 比對狀態指紋與授權變更紀錄",
+      "phase": "3. 狀態見證掃描與唯讀 Monitor／Doctor 查詢",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 617,
+          "end_line": 650,
+          "excerpt_sha256": "5ba14b5f943329077eef102f3f551b555915eee9171ee938e8b731432e349ec6",
+          "claim": "週期執行狀態見證掃描。"
+        },
+        {
+          "path": "crates/thala-domain/src/intervention.rs",
+          "line": 233,
+          "end_line": 305,
+          "excerpt_sha256": "3cea06f595fbb6f905acc5d1933f4871c3eee411a0db997e43d4625f47de4576",
+          "claim": "定義 StateWitnessRecord 與異常分類。"
+        }
+      ],
+      "condition": "若發現繞過受控交易的異常資料庫異動，立即記錄 WitnessMismatch 並告警"
+    },
+    {
+      "id": "s06-witness-verdict",
+      "from": "sqlite-db",
+      "to": "witness-audit",
+      "label": "確認狀態一致性與雜湊鏈連續無缺漏",
+      "phase": "3. 狀態見證掃描與唯讀 Monitor／Doctor 查詢",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/write/m5.rs",
+          "line": 1075,
+          "end_line": 1130,
+          "excerpt_sha256": "7ffabfd91703273b7eb65a44a2d178d636af80030ad4e8a8c86b8682385e72ac",
+          "claim": "confirm_witness_baseline 確認見證基準一致。"
+        }
+      ]
+    },
+    {
+      "id": "s07-monitor-query",
+      "from": "monitor-srv",
+      "to": "sqlite-db",
+      "label": "以 open_read_only 唯讀連線查詢快照、訂閱後續事件或彙整 doctor 診斷",
+      "phase": "3. 狀態見證掃描與唯讀 Monitor／Doctor 查詢",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/connection.rs",
+          "line": 486,
+          "end_line": 530,
+          "excerpt_sha256": "9f265d41f795a47bcbc7dfa48d39e93c1d32a96f5dde131cd707201162e53df1",
+          "claim": "open_read_only 建立唯讀資料庫連線。"
+        },
+        {
+          "path": "crates/thala-daemon/src/monitor/server.rs",
+          "line": 583,
+          "end_line": 645,
+          "excerpt_sha256": "add452f4d3f3e867520d6e68c8c64783056a744905f029823939a5e4bc31ba77",
+          "claim": "讀取快照後的增量事件。"
+        }
+      ]
+    },
+    {
+      "id": "s08-monitor-reply",
+      "from": "sqlite-db",
+      "to": "monitor-srv",
+      "label": "回傳一致性快照與健康診斷（即便 monitor 忙碌，CLI 亦可直接唯讀查詢 fallback）",
+      "phase": "3. 狀態見證掃描與唯讀 Monitor／Doctor 查詢",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 1128,
+          "end_line": 1170,
+          "excerpt_sha256": "b7badf86d36d0005c5ee730b4a8cec6a77cd880423090cdb133c482d5c42c70c",
+          "claim": "status_fallback 在 monitor 無法連線時直接唯讀查詢 SQLite。"
+        }
+      ]
+    }
+  ],
+  "unknowns": [
+    {
+      "id": "sqlite-wal-checkpoint-timing",
+      "question": "WAL checkpoint 與備份排空時機受執行期寫入頻率與資料庫大小影響。",
+      "impact": "版本切換時由 release::Maintenance 取得獨占維護鎖，確保備份與還原期間無並行寫入。"
+    }
+  ],
+  "conflicts": []
+}

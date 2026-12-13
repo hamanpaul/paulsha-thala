@@ -1,0 +1,244 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "thala｜02 規劃與下一步決策",
+    "subtitle": "Core loop 每輪讀 ClaimFacts，依送件已綁定的六大 Workflow 驗證 Persona×Skill、傳入 DeterministicFallback 經 derive_next_step 推導本輪行動，並把關子單拆分授權與 FanIn 匯聚。",
+    "locale": "zh-TW",
+    "output": "docs/architecture/features/02-planning-next-step.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/hamanpaul/paulsha-thala",
+      "provider": "github",
+      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+    }
+  },
+  "participants": [
+    {
+      "id": "core-loop",
+      "type": "backend",
+      "label": "Core Loop",
+      "sublabel": "已綁定 6 Workflow 驅動",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/workflow.rs",
+          "line": 10,
+          "end_line": 32
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 386,
+          "end_line": 445
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 1350,
+          "end_line": 1361
+        }
+      ]
+    },
+    {
+      "id": "facts-loader",
+      "type": "database",
+      "label": "SQLite /state",
+      "sublabel": "ClaimFacts 與寫入",
+      "sources": [
+        {
+          "path": "crates/thala-store/src/facts.rs",
+          "line": 1248,
+          "end_line": 1281
+        },
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 185,
+          "end_line": 215
+        }
+      ]
+    },
+    {
+      "id": "persona-skill",
+      "type": "backend",
+      "label": "Persona×Skill",
+      "sublabel": "角色與技能雜湊驗證",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/persona.rs",
+          "line": 3,
+          "end_line": 15
+        },
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 199,
+          "end_line": 218
+        },
+        {
+          "path": "crates/thala-domain/src/plan.rs",
+          "line": 410,
+          "end_line": 470
+        }
+      ]
+    },
+    {
+      "id": "next-step-engine",
+      "type": "backend",
+      "label": "NextStep 引擎",
+      "sublabel": "derive_next_step 純函數",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 1688,
+          "end_line": 1730
+        },
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 2113,
+          "end_line": 2129
+        }
+      ]
+    },
+    {
+      "id": "decision-judgment",
+      "type": "security",
+      "label": "Decision 判斷層",
+      "sublabel": "promote 三路／退路契約",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 12,
+          "end_line": 33
+        },
+        {
+          "path": "crates/thala-domain/src/judgment.rs",
+          "line": 96,
+          "end_line": 128
+        },
+        {
+          "path": "crates/thala-daemon/src/judgment_provider/mod.rs",
+          "line": 35,
+          "end_line": 55
+        }
+      ]
+    },
+    {
+      "id": "child-splitter",
+      "type": "backend",
+      "label": "單拆分引擎",
+      "sublabel": "CreateChildClaim／FanIn",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/child_claim.rs",
+          "line": 19,
+          "end_line": 55
+        },
+        {
+          "path": "crates/thala-domain/src/next_step.rs",
+          "line": 6504,
+          "end_line": 6539
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 955,
+          "end_line": 961
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 318,
+      "label": "1. 讀取事實與既有綁定 Workflow"
+    },
+    {
+      "from": 332,
+      "to": 718,
+      "label": "2. 驗證 Persona × Skill、決策退路與推導行動"
+    },
+    {
+      "from": 732,
+      "to": 936,
+      "label": "3. 拆單授權把關（Child Claim）與 FanIn 落盤"
+    }
+  ],
+  "messages": [
+    {
+      "id": "s01-tick-start",
+      "from": "core-loop",
+      "to": "facts-loader",
+      "y": 176,
+      "label": "每輪 tick 載入開放 claim 的 ClaimFacts",
+      "variant": "default",
+      "note": "全自動迴圈：不保存跨輪記憶體狀態，每次皆從 SQLite 重建"
+    },
+    {
+      "id": "s02-return-facts",
+      "from": "facts-loader",
+      "to": "core-loop",
+      "y": 270,
+      "label": "回傳 ClaimFacts 與送件已綁定 Workflow",
+      "variant": "default",
+      "note": "含 Spec、Authorization、已綁定 WorkflowKind、Plan、子單、Evidence、Budget"
+    },
+    {
+      "id": "s03-check-plan",
+      "from": "core-loop",
+      "to": "persona-skill",
+      "y": 348,
+      "label": "驗證 Plan 與 required_skills",
+      "variant": "default"
+    },
+    {
+      "id": "s04-plan-verdict",
+      "from": "persona-skill",
+      "to": "next-step-engine",
+      "y": 406,
+      "label": "傳入已驗證的 Stage、Persona 與 Skill 契約",
+      "variant": "default",
+      "note": "條件：若高風險或複審退回，觸發 PlanReview 或升級請求"
+    },
+    {
+      "id": "s05-derive-call",
+      "from": "core-loop",
+      "to": "next-step-engine",
+      "y": 484,
+      "label": "傳入 DeterministicFallback 呼叫 derive_next_step",
+      "variant": "default"
+    },
+    {
+      "id": "s06-promote-judgment",
+      "from": "next-step-engine",
+      "to": "decision-judgment",
+      "y": 542,
+      "label": "遇決策點時經 promote 分流（4 點退路或 AskMainAgent）",
+      "variant": "default",
+      "note": "DeterministicFallback 固定回 Unavailable；workflow.rs 的 TaskClass 映射尚未接入 Core 執行路徑"
+    },
+    {
+      "id": "s07-derive-result",
+      "from": "next-step-engine",
+      "to": "core-loop",
+      "y": 636,
+      "label": "回傳動作向量與等待／阻擋狀態",
+      "variant": "default",
+      "note": "NextAction：ReadyJob、Waiting、Blocked、CreateChildClaim、GitOperation、AskMainAgent"
+    },
+    {
+      "id": "s08-spawn-child",
+      "from": "core-loop",
+      "to": "child-splitter",
+      "y": 748,
+      "label": "核對拆單授權或提出 ApproveChildClaim",
+      "variant": "default",
+      "note": "條件：父 child_claim_allowance 涵蓋才自動拆單（深度上限 1），否則請 Owner 核准"
+    },
+    {
+      "id": "s09-commit-step",
+      "from": "child-splitter",
+      "to": "facts-loader",
+      "y": 842,
+      "label": "寫入子單與父 hold 預留（完工後 FanIn 匯聚）",
+      "variant": "default",
+      "note": "非 SatisfyUntilDone 子單完工進 Waiting(ParentIntegration)，隨父單 merge 結案"
+    }
+  ]
+}

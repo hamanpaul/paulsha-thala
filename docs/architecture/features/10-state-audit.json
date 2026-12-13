@@ -1,0 +1,198 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "thala｜10 狀態與稽核",
+    "subtitle": "以 SQLite /state 作為全系統單一狀態權威，透過 WAL、FOREIGN KEY、只增不改觸發器、StateWitness 見證掃描與唯讀 Monitor 檢查資料一致性。",
+    "locale": "zh-TW",
+    "output": "docs/architecture/features/10-state-audit.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/hamanpaul/paulsha-thala",
+      "provider": "github",
+      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+    }
+  },
+  "participants": [
+    {
+      "id": "writers",
+      "type": "backend",
+      "label": "寫入端",
+      "sublabel": "Core／Daemon／CLI 交易",
+      "sources": [
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 74,
+          "end_line": 135
+        },
+        {
+          "path": "crates/thala-store/src/connection.rs",
+          "line": 143,
+          "end_line": 205
+        }
+      ]
+    },
+    {
+      "id": "conn-guard",
+      "type": "security",
+      "label": "連線與遷移守衛",
+      "sublabel": "connection＋migrate",
+      "sources": [
+        {
+          "path": "crates/thala-store/src/connection.rs",
+          "line": 218,
+          "end_line": 275
+        },
+        {
+          "path": "crates/thala-store/src/migrate.rs",
+          "line": 35,
+          "end_line": 115
+        }
+      ]
+    },
+    {
+      "id": "sqlite-db",
+      "type": "database",
+      "label": "SQLite /state",
+      "sublabel": "WAL＋FK＋只增不改觸發器",
+      "sources": [
+        {
+          "path": "crates/thala-store/src/schema.rs",
+          "line": 6,
+          "end_line": 65
+        },
+        {
+          "path": "crates/thala-store/src/connection.rs",
+          "line": 728,
+          "end_line": 765
+        }
+      ]
+    },
+    {
+      "id": "witness-audit",
+      "type": "security",
+      "label": "一致性見證稽核",
+      "sublabel": "StateWitness＋MutationAudit",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/intervention.rs",
+          "line": 233,
+          "end_line": 325
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 617,
+          "end_line": 650
+        }
+      ]
+    },
+    {
+      "id": "monitor-srv",
+      "type": "backend",
+      "label": "Monitor／Doctor",
+      "sublabel": "唯讀快照與事件訂閱",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/monitor/server.rs",
+          "line": 235,
+          "end_line": 295
+        },
+        {
+          "path": "crates/thala-daemon/src/monitor/server.rs",
+          "line": 583,
+          "end_line": 645
+        },
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 1192,
+          "end_line": 1245
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 282,
+      "label": "1. 開啟連線、共享維護鎖與 Schema 遷移驗證"
+    },
+    {
+      "from": 296,
+      "to": 454,
+      "label": "2. IMMEDIATE 交易寫入與不可變稽核軌跡"
+    },
+    {
+      "from": 468,
+      "to": 742,
+      "label": "3. 狀態見證掃描與唯讀 Monitor／Doctor 查詢"
+    }
+  ],
+  "messages": [
+    {
+      "id": "s01-open-checked",
+      "from": "writers",
+      "to": "conn-guard",
+      "y": 176,
+      "label": "取共享維護鎖並核對 UID 與 schema",
+      "variant": "default"
+    },
+    {
+      "id": "s02-configure-sqlite",
+      "from": "conn-guard",
+      "to": "sqlite-db",
+      "y": 234,
+      "label": "啟用 WAL 模式、FOREIGN KEY 約束、busy_handler 與變更見證鉤子",
+      "variant": "default"
+    },
+    {
+      "id": "s03-write-tx",
+      "from": "writers",
+      "to": "sqlite-db",
+      "y": 312,
+      "label": "以 IMMEDIATE 交易追加事件、事實與狀態轉移，由觸發器阻擋未授權覆寫",
+      "variant": "default",
+      "note": "所有狀態變更皆落盤於 /state SQLite，不依賴外部快取或雙重狀態來源"
+    },
+    {
+      "id": "s04-tx-committed",
+      "from": "sqlite-db",
+      "to": "writers",
+      "y": 406,
+      "label": "回傳遞增序號（seq）與交易收據",
+      "variant": "default"
+    },
+    {
+      "id": "s05-witness-scan",
+      "from": "witness-audit",
+      "to": "sqlite-db",
+      "y": 484,
+      "label": "Core 週期執行 witness_scan_tick 比對狀態指紋與授權變更紀錄",
+      "variant": "default",
+      "note": "條件：若發現繞過受控交易的異常資料庫異動，立即記錄 WitnessMismatch 並告警"
+    },
+    {
+      "id": "s06-witness-verdict",
+      "from": "sqlite-db",
+      "to": "witness-audit",
+      "y": 578,
+      "label": "確認狀態一致性與雜湊鏈連續無缺漏",
+      "variant": "default"
+    },
+    {
+      "id": "s07-monitor-query",
+      "from": "monitor-srv",
+      "to": "sqlite-db",
+      "y": 636,
+      "label": "以 open_read_only 唯讀連線查詢快照、訂閱後續事件或彙整 doctor 診斷",
+      "variant": "default"
+    },
+    {
+      "id": "s08-monitor-reply",
+      "from": "sqlite-db",
+      "to": "monitor-srv",
+      "y": 694,
+      "label": "回傳一致性快照與健康診斷（即便 monitor 忙碌，CLI 亦可直接唯讀查詢 fallback）",
+      "variant": "default"
+    }
+  ]
+}

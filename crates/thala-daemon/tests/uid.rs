@@ -2563,6 +2563,12 @@ print(shm)
                 .len(),
             1
         );
+        if matches!(deployment, DeploymentKind::Local) {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "grace 期間 straggler 必須持續執行"
+            );
+        }
         config.straggler_grace_secs = 0;
         thala_daemon::uid_lease::tick(&connection, &config).unwrap();
         assert!(

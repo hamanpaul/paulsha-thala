@@ -749,3 +749,120 @@ mod real_process_inventory_tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod inventory_failure_tests {
+    use super::*;
+    use crate::deployment::{
+        judge_exclusivity, CandidateRangeFacts, ExclusivityVerdict, InventoryFacts,
+    };
+    use std::fs;
+
+    #[test]
+    fn mappings_and_processes_fail_closed_and_affect_judgment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proc");
+        let pid = root.join("123");
+        fs::create_dir_all(&pid).unwrap();
+        let subuid = tmp.path().join("subuid");
+        let subgid = tmp.path().join("subgid");
+        let mut facts = DeploymentFacts {
+            uid_gids: [(23001, [23004].into_iter().collect())]
+                .into_iter()
+                .collect(),
+            gids: [23004].into_iter().collect(),
+            cgroup: Some("/ours".into()),
+        };
+        fs::write(pid.join("uid_map"), "0 0 4294967295\n").unwrap();
+        fs::write(pid.join("gid_map"), "0 0 4294967295\n").unwrap();
+        fs::write(pid.join("cgroup"), "0::/external\n").unwrap();
+        let containers = || collect_container_mappings(&facts, &root, &subuid, &subgid);
+        assert_eq!(containers(), InventorySourceOutcome::Complete(vec![]));
+        fs::write(&subuid, "x:100000:65536\nx:23000:10\n").unwrap();
+        let collision = containers();
+        assert!(
+            matches!(&collision, InventorySourceOutcome::Complete(r) if r.len() == 1 && !r[0].ours)
+        );
+        fs::write(&subuid, "bad\n").unwrap();
+        assert_eq!(
+            containers(),
+            InventorySourceOutcome::Incomplete(IncompleteReason::UnrecognizedContainerMapping)
+        );
+        fs::remove_file(&subuid).unwrap();
+        fs::write(pid.join("uid_map"), "0 23001 1\n").unwrap();
+        assert!(
+            matches!(containers(), InventorySourceOutcome::Complete(r) if r.len() == 1 && !r[0].ours)
+        );
+        facts.cgroup = None;
+        assert!(matches!(
+            collect_container_mappings(&facts, &root, &subuid, &subgid),
+            InventorySourceOutcome::Incomplete(IncompleteReason::Other(_))
+        ));
+        fs::write(
+            pid.join("status"),
+            "State:\tS\nUid:\t1 1 1 1\nGid:\t1 1 1 1\nGroups:\t23004\n",
+        )
+        .unwrap();
+        fs::write(
+            pid.join("stat"),
+            "123 (test) S 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 42\n",
+        )
+        .unwrap();
+        let unproven = collect_processes(&facts, &root);
+        assert!(matches!(
+            unproven,
+            InventorySourceOutcome::Incomplete(IncompleteReason::Other(_))
+        ));
+        facts.cgroup = Some("/ours".into());
+        let processes = collect_processes(&facts, &root);
+        assert!(
+            matches!(&processes, InventorySourceOutcome::Complete(r) if r.len() == 1 && !r[0].ours)
+        );
+        fs::write(
+            pid.join("status"),
+            "State:\tZ\nUid:\t23001 23001 23001 23001\nGid:\t1 1 1 1\nGroups:\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            collect_processes(&facts, &root),
+            InventorySourceOutcome::Incomplete(IncompleteReason::Other(_))
+        ));
+        fs::write(pid.join("status"), "State:\tS\nGid:\t1 1 1 1\nGroups:\n").unwrap();
+        assert!(matches!(
+            collect_processes(&facts, &root),
+            InventorySourceOutcome::Incomplete(IncompleteReason::Other(_))
+        ));
+        fs::remove_file(pid.join("status")).unwrap();
+        assert_eq!(
+            collect_processes(&facts, &root),
+            InventorySourceOutcome::Complete(vec![])
+        );
+        let verdict = |containers, processes| {
+            judge_exclusivity(
+                CandidateRangeFacts::new(23000, 23010).unwrap(),
+                &InventoryFacts {
+                    nss: InventorySourceOutcome::Complete(vec![]),
+                    install_records: InventorySourceOutcome::Complete(vec![]),
+                    containers,
+                    processes,
+                    file_owners: InventorySourceOutcome::Complete(vec![]),
+                },
+            )
+        };
+        assert!(matches!(
+            verdict(collision, InventorySourceOutcome::Complete(vec![])),
+            ExclusivityVerdict::Collision { .. }
+        ));
+        assert!(matches!(
+            verdict(InventorySourceOutcome::Complete(vec![]), unproven),
+            ExclusivityVerdict::Unproven { .. }
+        ));
+        assert_eq!(
+            verdict(
+                InventorySourceOutcome::Complete(vec![]),
+                InventorySourceOutcome::Complete(vec![])
+            ),
+            ExclusivityVerdict::Exclusive
+        );
+    }
+}

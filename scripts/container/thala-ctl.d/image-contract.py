@@ -71,7 +71,7 @@ def main(args):
     for key, expected in labels.items():
         actual = value(supplied, key)
         if actual != expected:
-            errors.append(f'{key}: label={actual} binary={expected}')
+            errors.append(f'{key}: label={show(actual)} binary={expected}')
     if len(data) == 3:
         for key, expected in (('daemon_protocol', protocol), ('monitor_wire', wire), ('schema_version', target)):
             actual = value(data[2], key)

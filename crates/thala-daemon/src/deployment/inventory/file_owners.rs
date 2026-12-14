@@ -223,6 +223,7 @@ pub fn collect_file_owners(
         let mut records = Vec::new();
         for root in &roots {
             let mut stack = vec![root.clone()];
+            let mut root_device = None;
             while let Some(path) = stack.pop() {
                 if Instant::now() >= deadline {
                     return Err(IncompleteReason::Timeout);
@@ -237,6 +238,14 @@ pub fn collect_file_owners(
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(file_io_error(e)),
                 };
+                // 掛載清單是主要邊界；不同 st_dev 可偵測未列入清單的掛載。
+                if let Some(dev) = root_device {
+                    if meta.dev() != dev {
+                        return Err(invalid("偵測到未列入清單的掛載"));
+                    }
+                } else {
+                    root_device = Some(meta.dev());
+                }
                 let kind = if meta.file_type().is_symlink() {
                     "symlink"
                 } else if meta.is_dir() {
@@ -279,6 +288,9 @@ pub fn collect_file_owners(
                     }
                 }
             }
+        }
+        if Instant::now() >= deadline {
+            return Err(IncompleteReason::Timeout);
         }
         Ok(records)
     };
@@ -326,5 +338,214 @@ mod tests {
         assert!(records.iter().any(|r| r.label.contains("file")));
         assert!(records.iter().any(|r| r.label.contains("link")));
         assert!(!records.iter().any(|r| r.label.contains("target")));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod mount_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    use std::time::Duration;
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+    fn mount(id: u32, parent: u32, path: &Path, kind: &str) -> String {
+        format!(
+            "{id} {parent} 0:1 / {} rw - {kind} source rw\n",
+            path.display().to_string().replace(' ', "\\040")
+        )
+    }
+    fn scan(
+        mounts: &FileOwnerMounts,
+        own: &[PathBuf],
+        uid: u32,
+        gid: u32,
+    ) -> InventorySourceOutcome {
+        collect_file_owners(
+            mounts,
+            own,
+            &BTreeSet::from([uid]),
+            &BTreeSet::from([gid]),
+            deadline(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn mount_boundaries_escapes_and_owned_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("with space");
+        let nested = base.join("nested");
+        let virtual_root = base.join("virtual");
+        let owned = base.join("owned");
+        for path in [&nested, &virtual_root, &owned] {
+            fs::create_dir_all(path).unwrap();
+        }
+        for path in [&nested, &virtual_root, &owned] {
+            fs::write(path.join("marker"), b"x").unwrap();
+        }
+        let info = format!(
+            "{}{}{}",
+            mount(1, 0, &base, "ext4"),
+            mount(2, 1, &nested, "tmpfs"),
+            mount(3, 1, &virtual_root, "proc")
+        );
+        let mounts = file_owner_mounts(&info, None, deadline()).unwrap();
+        let meta = fs::metadata(&base).unwrap();
+        let InventorySourceOutcome::Complete(records) =
+            scan(&mounts, &[owned], meta.uid(), meta.gid())
+        else {
+            panic!("不完整")
+        };
+        assert_eq!(
+            records
+                .iter()
+                .filter(
+                    |r| r.label.contains("nested/marker") && matches!(r.kind, ResourceKind::Uid(_))
+                )
+                .count(),
+            1
+        );
+        assert!(!records
+            .iter()
+            .any(|r| r.label.contains("virtual") || r.label.contains("owned")));
+        assert!(records.iter().all(|r| !r.ours));
+        let none = scan(
+            &mounts,
+            &[],
+            meta.uid().wrapping_add(1),
+            meta.gid().wrapping_add(1),
+        );
+        assert_eq!(none, InventorySourceOutcome::Complete(vec![]));
+    }
+    #[test]
+    fn incomplete_mounts_and_offline_fstab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let line = mount(1, 0, root, "ext4");
+        assert!(matches!(
+            file_owner_mounts(&(line.clone() + &line), None, deadline()),
+            Err(IncompleteReason::Other(_))
+        ));
+        assert_eq!(
+            file_owner_mounts(
+                &line,
+                Some("# comment\nnone none swap sw 0 0\nsource /missing ext4 noauto,nofail 0 0\n"),
+                deadline()
+            )
+            .unwrap_err(),
+            IncompleteReason::OfflineStorage
+        );
+        assert!(file_owner_mounts(
+            &line,
+            Some("# comment\nnone none swap sw 0 0\n"),
+            deadline()
+        )
+        .is_ok());
+        assert_eq!(
+            file_owner_mounts(&mount(2, 0, root, "autofs"), None, deadline()).unwrap_err(),
+            IncompleteReason::OfflineStorage
+        );
+        let sub = root.join("sub");
+        let shadowed = format!(
+            "{}{}",
+            mount(1, 0, root, "ext4"),
+            mount(2, 99, &sub, "ext4")
+        );
+        assert!(matches!(
+            file_owner_mounts(&shadowed, None, deadline()),
+            Err(IncompleteReason::Other(_))
+        ));
+    }
+    #[test]
+    fn invalid_owned_roots_timeout_and_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FileOwnerMounts::from_roots(vec![tmp.path().into()]).unwrap();
+        for own in [PathBuf::from("/"), PathBuf::from("relative")] {
+            assert!(collect_file_owners(
+                &mounts,
+                &[own],
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                deadline()
+            )
+            .is_err());
+        }
+        assert_eq!(
+            collect_file_owners(
+                &mounts,
+                &[],
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                Instant::now()
+            )
+            .unwrap(),
+            InventorySourceOutcome::Incomplete(IncompleteReason::Timeout)
+        );
+        let restricted = tmp.path().join("restricted");
+        fs::create_dir(&restricted).unwrap();
+        fs::set_permissions(&restricted, fs::Permissions::from_mode(0)).unwrap();
+        // root 可略過目錄權限，因此只在非 root 驗證。
+        if !crate::platform::unix::is_root() {
+            assert_eq!(
+                scan(&mounts, &[], 0, 0),
+                InventorySourceOutcome::Incomplete(IncompleteReason::PermissionDenied)
+            );
+        }
+        fs::set_permissions(restricted, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[test]
+    #[ignore = "需要 Linux root 與 CI 帳號 23001／23003／23004；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn root_external_files_are_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let link = tmp.path().join("link");
+        let target = other.path().join("target");
+        fs::write(&file, b"unchanged").unwrap();
+        fs::write(&target, b"target").unwrap();
+        std::os::unix::fs::chown(&file, Some(23001), Some(23004)).unwrap();
+        std::os::unix::fs::chown(&target, Some(23003), Some(23003)).unwrap();
+        symlink(&target, &link).unwrap();
+        std::os::unix::fs::lchown(&link, Some(23001), Some(23004)).unwrap();
+        let before = fs::symlink_metadata(&file).unwrap();
+        let mounts =
+            FileOwnerMounts::from_roots(vec![tmp.path().into(), other.path().into()]).unwrap();
+        let InventorySourceOutcome::Complete(records) = scan(&mounts, &[], 23001, 23004) else {
+            panic!("不完整")
+        };
+        assert!(records
+            .iter()
+            .any(|r| r.label.ends_with("/file") && !r.ours));
+        assert!(records
+            .iter()
+            .any(|r| r.label.ends_with("/link") && !r.ours));
+        assert!(!records.iter().any(|r| r.label.ends_with("/target")));
+        let after = fs::symlink_metadata(&file).unwrap();
+        assert_eq!(
+            (
+                before.uid(),
+                before.gid(),
+                before.mode(),
+                before.mtime(),
+                before.mtime_nsec()
+            ),
+            (
+                after.uid(),
+                after.gid(),
+                after.mode(),
+                after.mtime(),
+                after.mtime_nsec()
+            )
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"unchanged");
+        let owned = tmp.path().join("owned");
+        fs::create_dir(&owned).unwrap();
+        fs::rename(&file, owned.join("file")).unwrap();
+        let InventorySourceOutcome::Complete(records) = scan(&mounts, &[owned], 23001, 23004)
+        else {
+            panic!("不完整")
+        };
+        assert!(!records.iter().any(|r| r.label.ends_with("/file")));
     }
 }

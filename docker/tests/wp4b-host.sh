@@ -184,7 +184,17 @@ INSTALLER
   }
   docker() {
     case "$1" in
-      build) echo 'docker build output';;
+      build)
+        local arg dest="" previous=""
+        for arg in "$@"; do
+          if [[ "$previous" == --output ]]; then dest="${arg#*dest=}"; fi
+          previous="$arg"
+        done
+        if [[ -n "$dest" ]]; then
+          printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}' > "$dest/build-info.json"
+        else
+          echo 'docker build output'
+        fi;;
       inspect) return 1;;
       image)
         if [[ "$*" == *flavor* ]]; then echo ci-release;

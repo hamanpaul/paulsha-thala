@@ -236,7 +236,7 @@ pub fn collect_file_owners(
     }
     let scan = || -> Result<Vec<ResourceRecord>, IncompleteReason> {
         let mut records = Vec::new();
-        for root in &roots {
+        'roots: for root in &roots {
             if owned.iter().any(|own| root.starts_with(own)) {
                 continue;
             }
@@ -250,12 +250,18 @@ pub fn collect_file_owners(
                 if Instant::now() >= deadline {
                     return Err(IncompleteReason::Timeout);
                 }
-                directory = open_directory(&fd_path(&directory).join(component.as_os_str()))
-                    .map_err(file_io_error)?;
+                directory = match open_directory(&fd_path(&directory).join(component.as_os_str())) {
+                    Ok(directory) => directory,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue 'roots,
+                    Err(e) => return Err(file_io_error(e)),
+                };
             }
             let (root_meta, parent, opened) = if let Some(name) = root.file_name() {
-                let meta =
-                    fs::symlink_metadata(fd_path(&directory).join(name)).map_err(file_io_error)?;
+                let meta = match fs::symlink_metadata(fd_path(&directory).join(name)) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue 'roots,
+                    Err(e) => return Err(file_io_error(e)),
+                };
                 (meta, Some(Arc::new(directory)), None)
             } else {
                 let meta = directory.metadata().map_err(file_io_error)?;
@@ -411,6 +417,34 @@ mod mount_tests {
     use super::*;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use std::time::Duration;
+
+    #[test]
+    fn vanished_mount_roots_and_ancestors_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("a-live");
+        let missing = tmp.path().join("b-missing");
+        let parent = tmp.path().join("c-parent");
+        fs::create_dir(&live).unwrap();
+        fs::create_dir(&missing).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(parent.join("root")).unwrap();
+        fs::write(live.join("marker"), b"x").unwrap();
+        let mounts = FileOwnerMountFacts::from_roots(vec![
+            live.clone(),
+            missing.clone(),
+            parent.join("root"),
+        ])
+        .unwrap();
+        fs::remove_dir(missing).unwrap();
+        fs::remove_dir(parent.join("root")).unwrap();
+        fs::remove_dir(parent).unwrap();
+        let meta = fs::metadata(&live).unwrap();
+        let InventorySourceOutcome::Complete(records) = scan(&mounts, &[], meta.uid(), meta.gid())
+        else {
+            panic!("消失的掛載根不應使盤點不完整");
+        };
+        assert!(records.iter().any(|r| r.label.ends_with("/marker")));
+    }
 
     fn deadline() -> Instant {
         Instant::now() + Duration::from_secs(10)

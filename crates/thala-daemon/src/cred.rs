@@ -240,6 +240,25 @@ pub(crate) fn copy_cached_files(
     Ok(())
 }
 
+/// 在同一快取世代中選取並複製 launch 所需的憑證。
+pub(crate) fn copy_cached_credentials(
+    cache: &Path,
+    home: &Path,
+    files: &[String],
+    include_workspace: bool,
+    job: thala_domain::job::JobRef,
+    owner: Option<(u32, u32)>,
+) -> io::Result<Vec<thala_domain::projection::DoctorEntry>> {
+    let _guard = cache_generation_lock()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut selected = files.to_vec();
+    if include_workspace && cache.join("pi/workspace-id").is_file() {
+        selected.push("pi/workspace-id".into());
+    }
+    crate::skills::copy_credentials(cache, home, &selected, job, owner)
+}
+
 fn clear_cache(cache_dir: &Path) -> io::Result<()> {
     match fs::symlink_metadata(cache_dir) {
         Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(cache_dir),
@@ -390,6 +409,49 @@ mod tests {
     use std::fs;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn launch_copy_waits_for_complete_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let home = temp.path().join("job");
+        fs::create_dir_all(cache.join("pi")).unwrap();
+        fs::write(cache.join("pi/key"), b"first").unwrap();
+        let guard = cache_generation_lock()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let cache_copy = cache.clone();
+        let home_copy = home.clone();
+        let reader = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = super::copy_cached_credentials(
+                &cache_copy,
+                &home_copy,
+                &["pi/key".into()],
+                true,
+                thala_domain::job::JobRef {
+                    job: "job-test".into(),
+                    attempt: 1,
+                },
+                None,
+            );
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        fs::write(cache.join("pi/workspace-id"), b"second").unwrap();
+        drop(guard);
+        assert!(done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        reader.join().unwrap();
+        assert_eq!(fs::read(home.join("pi/key")).unwrap(), b"first");
+        assert_eq!(fs::read(home.join("pi/workspace-id")).unwrap(), b"second");
+    }
 
     #[test]
     fn managed_local_dedicated_source_and_delivery() {

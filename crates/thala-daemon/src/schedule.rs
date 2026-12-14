@@ -16,6 +16,9 @@ use crate::config::DaemonConfig;
 
 #[derive(Default)]
 struct ScheduleState {
+    started_unix: Option<u64>,
+    login_required_bindings: BTreeMap<HarnessKind, Digest>,
+    login_required_cleared: BTreeSet<HarnessKind>,
     last_discovery_unix: Option<u64>,
     last_credential_poll_unix: Option<u64>,
     credential_polls: u64,
@@ -28,6 +31,78 @@ struct ScheduleState {
 }
 
 static SCHEDULE_STATE: OnceLock<Mutex<ScheduleState>> = OnceLock::new();
+
+/// 回傳登入失敗是否已因憑證更新或 daemon 重啟而解除。
+pub fn login_required_cleared(harness: HarnessKind) -> bool {
+    SCHEDULE_STATE
+        .get_or_init(|| Mutex::new(ScheduleState::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .login_required_cleared
+        .contains(&harness)
+}
+
+fn update_login_required(
+    records: &BTreeMap<HarnessKind, u64>,
+    started: u64,
+    bindings: &mut BTreeMap<HarnessKind, Digest>,
+    cleared: &mut BTreeSet<HarnessKind>,
+    versions: &BTreeMap<HarnessKind, Option<Digest>>,
+) {
+    bindings.retain(|harness, _| records.contains_key(harness));
+    cleared.retain(|harness| records.contains_key(harness));
+    for (&harness, &observed) in records {
+        if cleared.contains(&harness) {
+            continue;
+        }
+        match bindings.get(&harness) {
+            None if observed < started => {
+                cleared.insert(harness);
+            }
+            None => {
+                if let Some(Some(version)) = versions.get(&harness) {
+                    bindings.insert(harness, *version);
+                }
+            }
+            Some(bound) => {
+                if versions
+                    .get(&harness)
+                    .and_then(|v| v.as_ref())
+                    .is_some_and(|version| version != bound)
+                {
+                    cleared.insert(harness);
+                }
+            }
+        }
+    }
+}
+
+fn harness_credential_version(
+    config: &DaemonConfig,
+    harness: HarnessKind,
+) -> io::Result<Option<Digest>> {
+    let Some(table) = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == harness)
+    else {
+        return Ok(None);
+    };
+    if table.credential_files.is_empty() {
+        return Ok(None);
+    }
+    let mut files = Vec::new();
+    for file in &table.credential_files {
+        let Some(content) =
+            crate::cred::read_cached(Path::new(&config.paths.credential_cache_dir), file)?
+        else {
+            return Ok(None);
+        };
+        files.push((file, Digest::of(&content)));
+    }
+    files.sort();
+    Ok(Some(Digest::of(&files)))
+}
 
 /// A source change remains outstanding until a discovery using the new cache is actually queued.
 /// Pending tasks still own their old HOME, so their result cannot acknowledge the new generation.
@@ -227,6 +302,7 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
         pending,
     } = context;
     let mut due = BTreeSet::new();
+    let started = *state.started_unix.get_or_insert(now_unix);
     let poll_due = state.last_credential_poll_unix.map_or(true, |previous| {
         now_unix.saturating_sub(previous) >= config.credential_poll_secs.max(1)
     });
@@ -359,6 +435,39 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
     }
     match thala_store::facts::load_runtime_agent_observations(connection) {
         Ok((records, quotas)) => {
+            if poll_due {
+                let failures: BTreeMap<_, _> = records
+                    .iter()
+                    .filter(|record| {
+                        thala_domain::agent::supports_login_required(record.harness)
+                            && thala_domain::agent::is_login_required(record)
+                    })
+                    .map(|record| (record.harness, record.observed_unix))
+                    .collect();
+                let mut versions = BTreeMap::new();
+                for (&harness, &observed) in &failures {
+                    if !state.login_required_cleared.contains(&harness)
+                        && (state.login_required_bindings.contains_key(&harness)
+                            || observed >= started)
+                    {
+                        match harness_credential_version(config, harness) {
+                            Ok(version) => {
+                                versions.insert(harness, version);
+                            }
+                            Err(_) => eprintln!("credential cache read failed for {harness:?}"),
+                        }
+                    }
+                }
+                let previous = state.login_required_cleared.clone();
+                update_login_required(
+                    &failures,
+                    started,
+                    &mut state.login_required_bindings,
+                    &mut state.login_required_cleared,
+                    &versions,
+                );
+                due.extend(state.login_required_cleared.difference(&previous).copied());
+            }
             let mut deadlines = BTreeSet::new();
             for record in &records {
                 if !crate::discovery::rediscovery_due(std::slice::from_ref(record), &[], now_unix)
@@ -672,6 +781,51 @@ fn inode(_metadata: &fs::Metadata) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_required_version_rules() {
+        let h = HarnessKind::Codex;
+        let a = Digest::of(&b"a");
+        let b = Digest::of(&b"b");
+        let mut bindings = BTreeMap::new();
+        let mut cleared = BTreeSet::new();
+        let records = BTreeMap::from([(h, 100)]);
+        update_login_required(
+            &records,
+            100,
+            &mut bindings,
+            &mut cleared,
+            &BTreeMap::from([(h, Some(a))]),
+        );
+        assert!(bindings.contains_key(&h));
+        assert!(!cleared.contains(&h));
+        update_login_required(
+            &records,
+            100,
+            &mut bindings,
+            &mut cleared,
+            &BTreeMap::from([(h, None)]),
+        );
+        assert!(!cleared.contains(&h));
+        update_login_required(
+            &records,
+            100,
+            &mut bindings,
+            &mut cleared,
+            &BTreeMap::from([(h, Some(b))]),
+        );
+        assert!(cleared.contains(&h));
+        update_login_required(
+            &BTreeMap::new(),
+            100,
+            &mut bindings,
+            &mut cleared,
+            &BTreeMap::new(),
+        );
+        assert!(bindings.is_empty() && cleared.is_empty());
+        update_login_required(&records, 101, &mut bindings, &mut cleared, &BTreeMap::new());
+        assert!(cleared.contains(&h));
+    }
 
     fn config(root: &Path) -> DaemonConfig {
         let home = root.join("home");

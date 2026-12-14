@@ -454,6 +454,27 @@ mod tests {
     }
 
     #[test]
+    fn launch_cache_reports_missing_and_omits_absent_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let home = temp.path().join("job");
+        fs::create_dir_all(&cache).unwrap();
+        let job = thala_domain::job::JobRef {
+            job: "job-test".into(),
+            attempt: 1,
+        };
+        let doctor =
+            super::copy_cached_credentials(&cache, &home, &["pi/key".into()], true, job, None)
+                .unwrap();
+        assert_eq!(doctor.len(), 1);
+        assert_eq!(
+            doctor[0].kind,
+            thala_domain::projection::DoctorKind::CredentialNotCopied
+        );
+        assert!(!home.join("pi/workspace-id").exists());
+    }
+
+    #[test]
     fn managed_local_dedicated_source_and_delivery() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

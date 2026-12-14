@@ -489,21 +489,24 @@ mod tests {
     }
 
     #[test]
-    fn m5_harness_config_local_deployment_writes_nothing() {
+    fn m5_harness_config_local_deployment_writes_config() {
         let temp = tempfile::tempdir().unwrap();
         let config = test_config(temp.path(), DeploymentKind::Local);
+        fs::create_dir_all(&config.paths.runtime_root).unwrap();
         let table = codex_table();
         let job = sample_job();
         let job_home = temp.path().join("home");
 
         let result = write_job_config_files(&config, &table, &job, &job_home, None).unwrap();
-        assert!(result.is_none());
-        let parent = Path::new(&config.paths.runtime_root).join("harness-config");
-        assert!(
-            !parent.exists(),
-            "local deployment must not create the harness-config parent"
+        let root = std::path::absolute(config_root_for(&config, &job)).unwrap();
+        assert_eq!(
+            result,
+            Some(("CODEX_HOME".into(), root.display().to_string()))
         );
-        assert!(!config_root_for(&config, &job).exists());
+        assert_eq!(
+            fs::read_to_string(root.join("config.toml")).unwrap(),
+            table.config_files[0].contents
+        );
     }
 
     #[test]

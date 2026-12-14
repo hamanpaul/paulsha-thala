@@ -176,6 +176,7 @@
         {
           "contents": "[features]\nplugins = false\nremote_plugin = false\napps = false\nhooks = false\nplugin_sharing = false\n",
           "deployments": [
+            "local",
             "container"
           ],
           "env_pointer": "CODEX_HOME",

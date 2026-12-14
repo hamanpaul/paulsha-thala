@@ -169,7 +169,7 @@ pub struct HarnessConfigFileRecord {
     #[serde(default)]
     pub env_pointer: Option<String>, // 指向設定根目錄的環境變數名（SP1）
     #[serde(default)]
-    pub deployments: Vec<crate::config::DeploymentKind>, // 空＝所有部署；codex 只列 Container
+    pub deployments: Vec<crate::config::DeploymentKind>, // 空＝所有部署；codex 列 Local 與 Container
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

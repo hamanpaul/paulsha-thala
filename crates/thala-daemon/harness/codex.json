@@ -37,7 +37,7 @@
       "path": "config.toml",
       "contents": "[features]\nplugins = false\nremote_plugin = false\napps = false\nhooks = false\nplugin_sharing = false\n",
       "env_pointer": "CODEX_HOME",
-      "deployments": ["container"]
+      "deployments": ["local", "container"]
     }
   ]
 }

@@ -335,6 +335,13 @@ fn s17c_1_build_script_marks_dirty_tree_unknown_even_with_external_revision() {
         docker_dir.join("versions.env"),
     )
     .unwrap();
+    let contract = repo.join("scripts/container/thala-ctl.d");
+    std::fs::create_dir_all(&contract).unwrap();
+    std::fs::copy(
+        root.join("scripts/container/thala-ctl.d/image-contract.py"),
+        contract.join("image-contract.py"),
+    )
+    .unwrap();
     let git = |args: &[&str]| {
         let output = Command::new("git")
             .arg("-C")
@@ -364,7 +371,12 @@ fn s17c_1_build_script_marks_dirty_tree_unknown_even_with_external_revision() {
     let fake_docker = fake_bin.join("docker");
     std::fs::write(
         &fake_docker,
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$WP4A1_DOCKER_ARGS\"\n",
+        r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in type=local,dest=*) dest="${arg#type=local,dest=}"; printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}' > "$dest/build-info.json"; exit 0;; esac
+done
+printf '%s\n' "$@" > "$WP4A1_DOCKER_ARGS"
+"#,
     )
     .unwrap();
     std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();

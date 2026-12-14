@@ -45,8 +45,10 @@ if [[ -n "${THALA_PI_URL:-}${THALA_PI_SHA256:-}" ]]; then
   exit 2
 fi
 vendor_context=""
+build_info_dir=""
 cleanup_vendor_context() {
   if [[ -n "$vendor_context" ]]; then rm -rf -- "$vendor_context"; fi
+  if [[ -n "$build_info_dir" ]]; then rm -rf -- "$build_info_dir"; fi
 }
 trap cleanup_vendor_context EXIT
 harness_absent=""
@@ -128,6 +130,16 @@ fi
 if [[ "$target" == prod ]]; then
   build_args+=(--no-cache-filter real-harness)
 fi
+
+build_info_target=release-build-info
+if [[ "$target" == ci-test ]]; then build_info_target=test-build-info; fi
+build_info_dir="$(mktemp -d "${TMPDIR:-/tmp}/thala-build-info.XXXXXX")"
+docker build --platform "$platform" --file "$script_dir/Dockerfile" --target "$build_info_target" \
+  --output "type=local,dest=$build_info_dir" "${build_args[@]}" "$repo_root"
+labels="$(python3 -I "$repo_root/scripts/container/thala-ctl.d/image-contract.py" labels "$(cat "$build_info_dir/build-info.json")")"
+while IFS= read -r label; do
+  build_args+=(--label "$label")
+done <<< "$labels"
 
 docker build --platform "$platform" --file "$script_dir/Dockerfile" --target "$target" --tag "$tag" \
   "${build_args[@]}" "$repo_root"

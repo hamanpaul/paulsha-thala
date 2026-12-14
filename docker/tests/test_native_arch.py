@@ -26,7 +26,12 @@ class NativeArchitecture(unittest.TestCase):
             for arch, expected in (('x86_64', 'linux/amd64'), ('aarch64', 'linux/arm64'), ('other', None)):
                 (path / 'uname').write_text('#!/bin/sh\nprintf "%s\\n" ' + arch + '\n')
                 (path / 'uname').chmod(0o755)
-                (path / 'docker').write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+                (path / 'docker').write_text("""#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in type=local,dest=*) dest="${arg#type=local,dest=}"; printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}' > "$dest/build-info.json"; exit 0;; esac
+done
+printf '%s\\n' \"$@\"
+""")
                 (path / 'docker').chmod(0o755)
                 env = dict(os.environ, PATH=str(path) + ':/usr/bin:/bin', THALA_AGY_FILE='', THALA_PI_URL='', THALA_PI_SHA256='', THALA_BUILD_SOURCE_TREE='')
                 result = subprocess.run(['bash', str(ROOT / 'docker/build.sh'), '--target', 'ci-release', '--tag', 'test'], env=env, text=True, capture_output=True)

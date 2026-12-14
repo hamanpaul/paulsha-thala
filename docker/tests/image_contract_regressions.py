@@ -1,4 +1,7 @@
 import json
+import os
+import shutil
+import tempfile
 import pathlib
 import subprocess
 import sys
@@ -86,6 +89,70 @@ class ImageContractTests(unittest.TestCase):
             self.assertIn(key, result.stderr)
         del info['daemon_protocol']
         self.assertEqual(invoke('verify', labels, info).returncode, 3)
+
+
+class BuildScriptTests(unittest.TestCase):
+    def test_build_exports_contract_and_rejects_failures(self):
+        root = TOOL.parents[3]
+        with tempfile.TemporaryDirectory() as directory:
+            temp = pathlib.Path(directory)
+            repo = temp / 'repo'
+            for name in ('docker/build.sh', 'docker/versions.env', 'scripts/container/thala-ctl.d/image-contract.py'):
+                destination = repo / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(root / name, destination)
+            def git(*args):
+                subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, env=env)
+            env = dict(os.environ, HOME=str(temp), XDG_CONFIG_HOME=str(temp), TMPDIR=str(temp),
+                       PATH=str(temp) + ':/usr/bin:/bin', THALA_AGY_FILE='', THALA_PI_URL='',
+                       THALA_PI_SHA256='', THALA_BUILD_SOURCE_TREE='', LOG=str(temp / 'calls'), INFO=str(temp / 'info'))
+            git('init', '-q'); git('config', 'user.name', 'test'); git('config', 'user.email', 'test@example.invalid')
+            git('add', '.'); git('commit', '-qm', 'fixture')
+            docker = temp / 'docker'
+            docker.write_text(r"""#!/usr/bin/python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+with open(os.environ['LOG'], 'a') as out: out.write(json.dumps(args) + '\n')
+if '--output' in args:
+    if os.environ.get('FAIL_EXPORT'): sys.exit(9)
+    dest = args[args.index('--output') + 1].split('dest=', 1)[1]
+    pathlib.Path(dest, 'build-info.json').write_text(pathlib.Path(os.environ['INFO']).read_text())
+""")
+            docker.chmod(0o755)
+            agy = temp / 'agy'; agy.write_text('fixture')
+            for target in ('prod', 'ci-release', 'ci-test'):
+                info = build_info()
+                if target == 'ci-test': info['schema_contract']['range']['writable_max'] = 7
+                (temp / 'info').write_text(json.dumps(info))
+                (temp / 'calls').write_text('')
+                current = dict(env, THALA_AGY_FILE=str(agy) if target == 'prod' else '')
+                result = subprocess.run(['bash', str(repo / 'docker/build.sh'), '--target', target, '--tag', 'fixture'], env=current, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [json.loads(line) for line in (temp / 'calls').read_text().splitlines()]
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0][calls[0].index('--target') + 1], 'test-build-info' if target == 'ci-test' else 'release-build-info')
+                dest = calls[0][calls[0].index('--output') + 1].split('dest=', 1)[1]
+                self.assertFalse(pathlib.Path(dest).exists())
+                labels = [calls[1][i + 1] for i, arg in enumerate(calls[1]) if arg == '--label']
+                self.assertIn('thala.daemon-protocol=1', labels)
+                self.assertIn('thala.monitor-wire=3', labels)
+                self.assertIn('thala.schema-range=5..=' + ('7' if target == 'ci-test' else '6'), labels)
+            for mode in ('missing', 'invalid', 'export'):
+                info = build_info()
+                if mode == 'missing': del info['monitor_wire']
+                (temp / 'info').write_text('invalid' if mode == 'invalid' else json.dumps(info))
+                (temp / 'calls').write_text('')
+                result = subprocess.run(['bash', str(repo / 'docker/build.sh'), '--target', 'ci-release', '--tag', 'fixture'], env=dict(env, FAIL_EXPORT='1' if mode == 'export' else ''), capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(len((temp / 'calls').read_text().splitlines()), 1)
+
+    def test_dockerfile_contract_sources(self):
+        text = (TOOL.parents[3] / 'docker/Dockerfile').read_text()
+        for name in ('daemon-protocol', 'monitor-wire', 'schema-range'):
+            self.assertNotIn('thala.' + name + '=', text)
+        for stage, path in (('builder', '/workspace/target/release/thala-daemon'), ('test-builder', '/workspace/target/test-support/release/thala-daemon')):
+            self.assertIn(path + ' --build-info', text)
+            self.assertIn('COPY --from=' + stage + ' ' + path, text)
 
 
 if __name__ == '__main__':

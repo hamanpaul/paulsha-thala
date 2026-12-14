@@ -228,15 +228,42 @@ fn tick_local_at(
     proc_root: &Path,
 ) -> io::Result<Vec<DoctorEntry>> {
     #[cfg(target_os = "linux")]
+    return tick_local_with_signal(
+        connection,
+        config,
+        proc_root,
+        direct_process::signal_process,
+    );
+    #[cfg(not(target_os = "linux"))]
+    tick_local_with_cleanup(connection, config, proc_root, &mut LocalUnlaunchedCleanup)
+}
+
+#[cfg(target_os = "linux")]
+fn tick_local_with_signal<F>(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_root: &Path,
+    signal: F,
+) -> io::Result<Vec<DoctorEntry>>
+where
+    F: FnMut(&Path, u32, &Path, &direct_process::Process) -> io::Result<()>,
+{
     let mut cleanup = LocalUnlaunchedCleanup {
         connection,
         config,
         proc_root,
-        signal: direct_process::signal_process,
+        signal,
     };
-    #[cfg(not(target_os = "linux"))]
-    let mut cleanup = LocalUnlaunchedCleanup;
-    let mut entries = clean_unlaunched_incidents(connection, &mut cleanup, unix_now())?;
+    tick_local_with_cleanup(connection, config, proc_root, &mut cleanup)
+}
+
+fn tick_local_with_cleanup(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_root: &Path,
+    cleanup: &mut dyn UnlaunchedCleanup,
+) -> io::Result<Vec<DoctorEntry>> {
+    let mut entries = clean_unlaunched_incidents(connection, cleanup, unix_now())?;
     let leases = thala_store::facts::load_uid_leases(connection, false)
         .map_err(|error| io::Error::other(error.to_string()))?;
     let has_leases = !leases.is_empty();
@@ -4967,7 +4994,8 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn local_tick_cleans_resolved_unlaunched_incident() {
+        fn local_tick_preserves_scene_and_syncs_suspension() {
+            use thala_domain::trial::SuspensionCauseKind;
             let directory = tempfile::tempdir().unwrap();
             let proc_root = directory.path().join("proc");
             fs::create_dir_all(proc_root.join("self")).unwrap();
@@ -4977,30 +5005,89 @@ mod tests {
             config
                 .uid_pools
                 .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = suspension_fixture(directory.path(), true);
             let job = seed_unlaunched(&connection);
             let id = incident(&connection, &job, "launch_prepare");
+            let paths = [
+                &config.paths.job_home_root,
+                &config.paths.job_tmp_root,
+                &config.paths.attempt_objects_root,
+                &config.paths.candidate_test_root,
+            ]
+            .map(|root| Path::new(root).join("job-1@1"));
+            let archive = Path::new(&config.paths.isolation_root).join("archive");
+            for path in paths.iter().chain(std::iter::once(&archive)) {
+                fs::create_dir_all(path).unwrap();
+                fs::write(path.join("marker"), b"scene").unwrap();
+            }
             test_set_live_pids(Some(vec![]));
-            tick_local_at(&connection, &config, &proc_root).unwrap();
+            let mut calls = 0;
+            tick_local_with_signal(&connection, &config, &proc_root, |_, _, _, _| {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(calls, 0);
+            assert!(paths
+                .iter()
+                .chain(std::iter::once(&archive))
+                .all(|p| p.join("marker").is_file()));
             assert!(lease_held(&connection));
             assert!(cleaned(&connection).is_empty());
+            let freeze = crate::harvest::throttle_freeze();
+            let spans =
+                thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                    .unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].1, SuspensionCauseKind::IsolationIncident);
+            assert_eq!(spans[0].3, None);
+            // launch 封存後 HOME 不再位於 live 路徑。
+            fs::remove_dir_all(&paths[0]).unwrap();
             resolve(&connection, &id);
-            let entries = tick_local_at(&connection, &config, &proc_root).unwrap();
+            let entries = tick_local_with_signal(&connection, &config, &proc_root, |_, _, _, _| {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(calls, 0);
             assert!(!lease_held(&connection));
             assert_eq!(cleaned(&connection).len(), 1);
             assert_eq!(tree_exit_rows(&connection), 0);
+            assert!(paths.iter().all(|p| !p.exists()));
+            assert!(archive.join("marker").is_file());
             assert!(!entries.iter().any(|entry| entry.job.as_ref() == Some(&job)));
+            let spans =
+                thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                    .unwrap();
+            assert!(spans[0].3.is_some());
             test_set_live_pids(None);
         }
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn local_tick_retries_when_process_cleanup_fails() {
+        fn local_tick_without_leases_closes_incident_suspension() {
+            let directory = tempfile::tempdir().unwrap();
+            let connection = suspension_fixture(directory.path(), true);
+            sync_isolation_incident_suspension(&connection, true, 1_100).unwrap();
+            let freeze = crate::harvest::throttle_freeze();
+            let mut config = config_at(directory.path());
+            config.deployment = DeploymentKind::Local;
+            tick_local_at(&connection, &config, directory.path()).unwrap();
+            let spans =
+                thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                    .unwrap();
+            assert_eq!(spans.len(), 1);
+            assert!(spans[0].3.is_some());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn local_tick_rescans_after_successful_signal() {
             let directory = tempfile::tempdir().unwrap();
             let proc_root = directory.path().join("proc");
             fs::create_dir_all(proc_root.join("self")).unwrap();
             fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
-            let pid = proc_root.join("4294967295");
+            let pid = proc_root.join("123");
             fs::create_dir(&pid).unwrap();
             fs::write(
                 pid.join("status"),
@@ -5009,7 +5096,7 @@ mod tests {
             .unwrap();
             fs::write(
                 pid.join("stat"),
-                format!("4294967295 (test) S {} 10", vec!["0"; 18].join(" ")),
+                format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
             )
             .unwrap();
             fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
@@ -5023,7 +5110,14 @@ mod tests {
             let id = incident(&connection, &job, "launch_prepare");
             resolve(&connection, &id);
             test_set_live_pids(Some(vec![]));
-            let entries = tick_local_at(&connection, &config, &proc_root).unwrap();
+            let mut sent = Vec::new();
+            let entries =
+                tick_local_with_signal(&connection, &config, &proc_root, |_, _, _, process| {
+                    sent.push(process.pid);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(sent, vec![123]);
             assert!(lease_held(&connection));
             assert!(cleaned(&connection).is_empty());
             assert!(entries
@@ -5032,7 +5126,9 @@ mod tests {
                     && entry.detail.contains("終止租約 UID 的程序")
                     && entry.detail.contains("已持有")));
             fs::remove_dir_all(pid).unwrap();
-            let entries = tick_local_at(&connection, &config, &proc_root).unwrap();
+            let entries =
+                tick_local_with_signal(&connection, &config, &proc_root, |_, _, _, _| Ok(()))
+                    .unwrap();
             assert!(!lease_held(&connection));
             assert_eq!(cleaned(&connection).len(), 1);
             assert!(!entries.iter().any(|entry| entry.job.as_ref() == Some(&job)));

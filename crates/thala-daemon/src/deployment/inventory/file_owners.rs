@@ -188,8 +188,8 @@ pub fn file_owner_mounts(
         if Instant::now() >= deadline {
             return Err(IncompleteReason::Timeout);
         }
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let fields: Vec<_> = line.split_whitespace().collect();
@@ -555,6 +555,13 @@ mod mount_tests {
             meta.gid().wrapping_add(1),
         );
         assert_eq!(none, InventorySourceOutcome::Complete(vec![]));
+    }
+    #[test]
+    fn fstab_preserves_hash_in_mountpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("disk#1");
+        let fstab = format!("source {} ext4 defaults 0 0\n", path.display());
+        assert!(file_owner_mounts(&mount(1, 0, &path, "ext4"), Some(&fstab), deadline()).is_ok());
     }
     #[test]
     fn incomplete_mounts_and_offline_fstab() {

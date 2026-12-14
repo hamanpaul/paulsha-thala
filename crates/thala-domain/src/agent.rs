@@ -229,6 +229,52 @@ pub struct DiscoveryRecord {
     pub unavailable_reason: Option<UnavailableReasonKind>,
 }
 
+pub fn supports_login_required(harness: HarnessKind) -> bool {
+    matches!(harness, HarnessKind::Codex | HarnessKind::Claude)
+}
+
+pub fn is_login_required(record: &DiscoveryRecord) -> bool {
+    record.unavailable_reason == Some(UnavailableReasonKind::LoginRequired)
+}
+
+pub fn mark_login_required(record: &mut DiscoveryRecord, now: u64) {
+    if !supports_login_required(record.harness) {
+        return;
+    }
+    record.login = LoginState::LoggedOut;
+    record.login_failure_valid_until_unix = None;
+    record.observed_unix = now;
+    if record.unavailable_reason != Some(UnavailableReasonKind::OwnerDisabled) {
+        record.unavailable_reason = Some(UnavailableReasonKind::LoginRequired);
+    }
+}
+
+pub fn preserve_login_required(
+    previous: Option<&DiscoveryRecord>,
+    merged: &mut DiscoveryRecord,
+    cleared: bool,
+) {
+    if !cleared
+        && previous.is_some_and(is_login_required)
+        && merged.unavailable_reason != Some(UnavailableReasonKind::OwnerDisabled)
+    {
+        merged.login = LoginState::LoggedOut;
+        merged.unavailable_reason = Some(UnavailableReasonKind::LoginRequired);
+        merged.login_failure_valid_until_unix = None;
+    }
+}
+
+pub fn login_required_doctor_entries(
+    records: &[DiscoveryRecord],
+) -> Vec<crate::projection::DoctorEntry> {
+    records.iter().filter(|record| is_login_required(record)).map(|record| crate::projection::DoctorEntry {
+        kind: crate::projection::DoctorKind::AgentUnavailable,
+        claim: None,
+        job: None,
+        detail: format!("{}：真實 job 認證失敗，已停止派給此訂閱；請重新登入並執行 sync-creds（Local：更新憑證來源），憑證內容更新後自動解除；daemon 重啟也會解除，下一次失敗再標記", record.harness.as_str()),
+    }).collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaReading {
@@ -1301,5 +1347,141 @@ mod m5_agent_tests {
         );
         assert_eq!(api_profile_for_model(&profiles, "shared"), None);
         assert_eq!(api_profile_for_model(&profiles, "missing"), None);
+    }
+}
+
+#[cfg(test)]
+mod login_required_tests {
+    use super::*;
+    use crate::projection::DoctorKind;
+
+    fn record(harness: HarnessKind, login: LoginState) -> DiscoveryRecord {
+        DiscoveryRecord {
+            harness,
+            cli_present: true,
+            version: Some("1".into()),
+            available_models: vec!["model".into()],
+            login,
+            quota_readable: false,
+            skill_support: SkillSupport::Unknown,
+            signals: BTreeSet::new(),
+            observed_unix: 1,
+            login_failure_valid_until_unix: None,
+            unavailable_reason: None,
+        }
+    }
+
+    #[test]
+    fn login_required_contract() {
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Copilot,
+            HarnessKind::Pi,
+        ] {
+            assert_eq!(
+                supports_login_required(harness),
+                matches!(harness, HarnessKind::Codex | HarnessKind::Claude)
+            );
+            let mut item = record(harness, LoginState::LoggedIn);
+            let before = item.clone();
+            mark_login_required(&mut item, 42);
+            if !supports_login_required(harness) {
+                assert_eq!(item, before);
+                continue;
+            }
+            assert!(is_login_required(&item));
+            assert_eq!(
+                (
+                    item.login,
+                    item.login_failure_valid_until_unix,
+                    item.observed_unix
+                ),
+                (LoginState::LoggedOut, None, 42)
+            );
+            for now in [0, 42, u64::MAX] {
+                assert_eq!(
+                    merge_discovery(None, item.clone(), now).login,
+                    LoginState::LoggedOut
+                );
+            }
+            for login in [
+                LoginState::LoggedIn,
+                LoginState::Unknown,
+                LoginState::LoggedOut,
+            ] {
+                let mut fresh = record(harness, login);
+                fresh.login_failure_valid_until_unix = Some(100);
+                let original = fresh.clone();
+                preserve_login_required(Some(&item), &mut fresh, false);
+                assert!(is_login_required(&fresh));
+                assert_eq!(
+                    (fresh.login, fresh.login_failure_valid_until_unix),
+                    (LoginState::LoggedOut, None)
+                );
+                assert_eq!(
+                    (
+                        &fresh.version,
+                        &fresh.available_models,
+                        &fresh.signals,
+                        fresh.observed_unix
+                    ),
+                    (
+                        &original.version,
+                        &original.available_models,
+                        &original.signals,
+                        original.observed_unix
+                    )
+                );
+                let mut cleared = original.clone();
+                preserve_login_required(Some(&item), &mut cleared, true);
+                assert_eq!(cleared, original);
+                assert_eq!(
+                    merge_discovery(Some(&item), cleared.clone(), 200),
+                    merge_discovery(None, cleared, 200)
+                );
+            }
+            let entries = login_required_doctor_entries(&[item.clone()]);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].kind, DoctorKind::AgentUnavailable);
+            assert!(entries[0].claim.is_none() && entries[0].job.is_none());
+            assert!(entries[0].detail.contains(harness.as_str()));
+            assert!(
+                !entries[0].detail.starts_with("error:")
+                    && !entries[0].detail.starts_with("warning:")
+            );
+            let mut disabled = record(harness, LoginState::Unknown);
+            disabled.unavailable_reason = Some(UnavailableReasonKind::OwnerDisabled);
+            preserve_login_required(Some(&item), &mut disabled, false);
+            assert_eq!(
+                disabled.unavailable_reason,
+                Some(UnavailableReasonKind::OwnerDisabled)
+            );
+            mark_login_required(&mut disabled, 43);
+            assert_eq!(
+                (
+                    disabled.unavailable_reason,
+                    disabled.login,
+                    disabled.login_failure_valid_until_unix
+                ),
+                (
+                    Some(UnavailableReasonKind::OwnerDisabled),
+                    LoginState::LoggedOut,
+                    None
+                )
+            );
+        }
+        let mut ordinary = record(HarnessKind::Agy, LoginState::LoggedOut);
+        ordinary.login_failure_valid_until_unix = Some(3600);
+        assert!(login_required_doctor_entries(&[ordinary.clone()]).is_empty());
+        let mut fresh = record(HarnessKind::Agy, LoginState::LoggedIn);
+        let original = fresh.clone();
+        preserve_login_required(Some(&ordinary), &mut fresh, false);
+        assert_eq!(fresh, original);
+        assert_eq!(
+            merge_discovery(None, ordinary, 3601).login,
+            LoginState::Unknown
+        );
     }
 }

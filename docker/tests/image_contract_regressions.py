@@ -117,6 +117,22 @@ if '--output' in args:
     if os.environ.get('FAIL_EXPORT'): sys.exit(9)
     dest = args[args.index('--output') + 1].split('dest=', 1)[1]
     pathlib.Path(dest, 'build-info.json').write_text(pathlib.Path(os.environ['INFO']).read_text())
+elif args[0] == 'build':
+    pathlib.Path(args[args.index('--iidfile') + 1]).write_text('sha256:fixture')
+    labels = dict(args[i + 1].split('=', 1) for i, arg in enumerate(args) if arg == '--label')
+    pathlib.Path(os.environ['LOG'] + '.labels').write_text(json.dumps(labels))
+elif args[:2] == ['image', 'inspect']:
+    if os.environ.get('FAIL_INSPECT'): sys.exit(9)
+    print('invalid' if os.environ.get('BAD_INSPECT') else pathlib.Path(os.environ['LOG'] + '.labels').read_text())
+elif args[0] == 'run':
+    if os.environ.get('FAIL_RUN'): sys.exit(9)
+    if os.environ.get('BAD_RUN'): print('invalid')
+    elif '--build-info' in args:
+        info = json.loads(pathlib.Path(os.environ['INFO']).read_text())
+        if os.environ.get('BAD_BINARY'): info['monitor_wire'] = 4
+        print(json.dumps(info))
+    else:
+        print(json.dumps({'daemon_protocol': 1, 'monitor_wire': 4 if os.environ.get('BAD_MANIFEST') else 3, 'schema_version': 6}))
 """)
             docker.chmod(0o755)
             agy = temp / 'agy'; agy.write_text('fixture')
@@ -129,7 +145,10 @@ if '--output' in args:
                 result = subprocess.run(['bash', str(repo / 'docker/build.sh'), '--target', target, '--tag', 'fixture'], env=current, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = [json.loads(line) for line in (temp / 'calls').read_text().splitlines()]
-                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(calls), 6)
+                self.assertNotIn('--tag', calls[1])
+                self.assertEqual(calls[-1], ['tag', 'sha256:fixture', 'fixture'])
+                self.assertEqual(calls[2][:2], ['image', 'inspect'])
                 self.assertEqual(calls[0][calls[0].index('--target') + 1], 'test-build-info' if target == 'ci-test' else 'release-build-info')
                 dest = calls[0][calls[0].index('--output') + 1].split('dest=', 1)[1]
                 self.assertFalse(pathlib.Path(dest).exists())
@@ -137,6 +156,18 @@ if '--output' in args:
                 self.assertIn('thala.daemon-protocol=1', labels)
                 self.assertIn('thala.monitor-wire=3', labels)
                 self.assertIn('thala.schema-range=5..=' + ('7' if target == 'ci-test' else '6'), labels)
+            for mode in ('BAD_BINARY', 'BAD_MANIFEST', 'FAIL_INSPECT', 'BAD_INSPECT', 'FAIL_RUN', 'BAD_RUN'):
+                (temp / 'info').write_text(json.dumps(build_info()))
+                (temp / 'calls').write_text('')
+                result = subprocess.run(['bash', str(repo / 'docker/build.sh'), '--target', 'ci-release', '--tag', 'fixture'], env=dict(env, **{mode: '1'}), capture_output=True, text=True)
+                self.assertEqual(result.returncode, 3, (mode, result.stderr))
+                self.assertTrue(result.stderr)
+                if mode == 'BAD_BINARY':
+                    self.assertIn('thala.monitor-wire', result.stderr)
+                    self.assertIn('3', result.stderr)
+                    self.assertIn('4', result.stderr)
+                calls = [json.loads(line) for line in (temp / 'calls').read_text().splitlines()]
+                self.assertFalse(any(call[0] == 'tag' for call in calls))
             for mode in ('missing', 'invalid', 'export'):
                 info = build_info()
                 if mode == 'missing': del info['monitor_wire']

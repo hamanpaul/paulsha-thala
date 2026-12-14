@@ -87,12 +87,12 @@ struct Mount {
 
 /// 盤點根及包含不走訪掛載點的完整邊界。
 #[derive(Debug, Clone)]
-pub struct FileOwnerMounts {
+pub struct FileOwnerMountFacts {
     roots: Vec<PathBuf>,
     boundaries: BTreeSet<PathBuf>,
 }
 
-impl FileOwnerMounts {
+impl FileOwnerMountFacts {
     /// 測試支援直接指定掛載根，不判定離線儲存。
     pub fn from_roots(roots: Vec<PathBuf>) -> Result<Self, IncompleteReason> {
         let roots: Vec<_> = roots
@@ -111,7 +111,7 @@ pub fn file_owner_mounts(
     mountinfo: &str,
     fstab: Option<&str>,
     deadline: Instant,
-) -> Result<FileOwnerMounts, IncompleteReason> {
+) -> Result<FileOwnerMountFacts, IncompleteReason> {
     let mut mounts = Vec::new();
     let mut paths = BTreeSet::new();
     let mut ids = BTreeSet::new();
@@ -146,6 +146,9 @@ pub fn file_owner_mounts(
             path,
             kind: kind.into(),
         });
+    }
+    if mounts.is_empty() {
+        return Err(invalid("mountinfo 沒有掛載紀錄"));
     }
     // 以 parent ID 驗證巢狀掛載是否仍在可見祖先之下；被較晚祖先遮蔽則拒絕。
     let parents: BTreeMap<_, _> = mounts.iter().map(|m| (m.id, m.parent)).collect();
@@ -193,7 +196,7 @@ pub fn file_owner_mounts(
             return Err(IncompleteReason::OfflineStorage);
         }
     }
-    Ok(FileOwnerMounts {
+    Ok(FileOwnerMountFacts {
         boundaries: paths,
         roots: mounts
             .into_iter()
@@ -205,7 +208,7 @@ pub fn file_owner_mounts(
 
 /// 逐一盤點注入的掛載根；設定錯誤以 Err 回報。
 pub fn collect_file_owners(
-    mounts: &FileOwnerMounts,
+    mounts: &FileOwnerMountFacts,
     own_roots: &[PathBuf],
     uids: &BTreeSet<u32>,
     gids: &BTreeSet<u32>,
@@ -325,7 +328,7 @@ mod tests {
         symlink(outside.path().join("target"), root.path().join("link")).unwrap();
         let meta = fs::symlink_metadata(root.path()).unwrap();
         let result = collect_file_owners(
-            &FileOwnerMounts::from_roots(vec![root.path().to_path_buf()]).unwrap(),
+            &FileOwnerMountFacts::from_roots(vec![root.path().to_path_buf()]).unwrap(),
             &[],
             &BTreeSet::from([meta.uid()]),
             &BTreeSet::new(),
@@ -357,7 +360,7 @@ mod mount_tests {
         )
     }
     fn scan(
-        mounts: &FileOwnerMounts,
+        mounts: &FileOwnerMountFacts,
         own: &[PathBuf],
         uid: u32,
         gid: u32,
@@ -422,6 +425,10 @@ mod mount_tests {
     fn incomplete_mounts_and_offline_fstab() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        assert!(matches!(
+            file_owner_mounts("", None, deadline()),
+            Err(IncompleteReason::Other(_))
+        ));
         let line = mount(1, 0, root, "ext4");
         assert!(matches!(
             file_owner_mounts(&(line.clone() + &line), None, deadline()),
@@ -460,7 +467,7 @@ mod mount_tests {
     #[test]
     fn invalid_owned_roots_timeout_and_permissions() {
         let tmp = tempfile::tempdir().unwrap();
-        let mounts = FileOwnerMounts::from_roots(vec![tmp.path().into()]).unwrap();
+        let mounts = FileOwnerMountFacts::from_roots(vec![tmp.path().into()]).unwrap();
         for own in [PathBuf::from("/"), PathBuf::from("relative")] {
             assert!(collect_file_owners(
                 &mounts,
@@ -484,7 +491,7 @@ mod mount_tests {
         );
         let restricted = tmp.path().join("restricted");
         fs::create_dir(&restricted).unwrap();
-        fs::set_permissions(&restricted, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o0)).unwrap();
         // root 可略過目錄權限，因此只在非 root 驗證。
         if !crate::platform::unix::is_root() {
             assert_eq!(
@@ -510,7 +517,7 @@ mod mount_tests {
         std::os::unix::fs::lchown(&link, Some(23001), Some(23004)).unwrap();
         let before = fs::symlink_metadata(&file).unwrap();
         let mounts =
-            FileOwnerMounts::from_roots(vec![tmp.path().into(), other.path().into()]).unwrap();
+            FileOwnerMountFacts::from_roots(vec![tmp.path().into(), other.path().into()]).unwrap();
         let InventorySourceOutcome::Complete(records) = scan(&mounts, &[], 23001, 23004) else {
             panic!("不完整")
         };

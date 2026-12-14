@@ -49,15 +49,15 @@ pub fn credential_discovery_pending() -> bool {
         .is_empty()
 }
 
-/// Confirmed source/cache revocation remains authoritative even if a free login command fails.
-/// Local harnesses may authenticate without a file source. Only a previously observed source
-/// can be revoked there; container harnesses always require their declared source files.
+/// 來源或快取遭撤銷時，即使免費登入指令失敗仍維持撤銷。
+/// 非受管 Local 僅撤銷曾觀察到的來源；受管部署（Container 或
+/// managed_release 為真的 Local）一律要求宣告的來源檔案。
 pub fn credential_source_missing(config: &DaemonConfig, harness: HarnessKind) -> bool {
     config.harness_tables.iter().any(|table| {
         table.harness == harness
             && !table.credential_files.is_empty()
             && !crate::cred::missing_config_source_files(config, &table.credential_files).is_empty()
-            && (config.deployment == crate::config::DeploymentKind::Container
+            && (config.seeds_builtin_release()
                 || load_credential_sources(config)
                     .map_or(true, |sources| sources.contains_key(&harness)))
     })
@@ -73,11 +73,10 @@ fn load_credential_sources(config: &DaemonConfig) -> io::Result<BTreeMap<Harness
     }
 }
 
-/// Persist only positive, per-harness observations, keeping them after source/cache removal.
-/// These are metadata fingerprints, never credential content or content digests. A fresh daemon
-/// can distinguish revocation from Local's never-configured source without depending on tmpfs.
+/// 只記錄非受管 Local 曾觀察到的來源，以區分撤銷與從未設定。
+/// 受管部署（Container 或 managed_release 為真的 Local）不需要此紀錄。
 fn record_credential_sources(config: &DaemonConfig) -> io::Result<()> {
-    if config.deployment == crate::config::DeploymentKind::Container {
+    if config.seeds_builtin_release() {
         return Ok(());
     }
     let mut sources = load_credential_sources(config)?;
@@ -252,12 +251,10 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
                     &fingerprint,
                     content.as_ref(),
                 ),
-                None if config.deployment == crate::config::DeploymentKind::Container => {
-                    initial_credential_source_changed(
-                        source,
-                        Path::new(&config.paths.credential_cache_dir),
-                    )?
-                }
+                None if config.seeds_builtin_release() => initial_credential_source_changed(
+                    source,
+                    Path::new(&config.paths.credential_cache_dir),
+                )?,
                 None => {
                     source_fingerprint(config, source, true, true)?
                         != source_fingerprint(
@@ -446,15 +443,15 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
     Ok(due.into_iter().collect())
 }
 
-/// Local sources may be a user's HOME. Never walk that directory: only declared credentials
-/// participate in polling and cache synchronization, so unrelated files and symlinks are untouched.
+/// 非受管 Local 的來源可能是使用者 HOME，只輪詢宣告的檔案。
+/// 受管部署（Container 或 managed_release 為真的 Local）輪詢整個專用來源。
 fn source_fingerprint(
     config: &DaemonConfig,
     root: &Path,
     content: bool,
     content_only: bool,
 ) -> io::Result<Digest> {
-    if config.deployment == crate::config::DeploymentKind::Container {
+    if config.seeds_builtin_release() {
         return if content_only {
             credential_contents_fingerprint(root)
         } else {
@@ -704,6 +701,72 @@ mod tests {
             "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn managed_local_poll_revokes_and_restores_without_observation_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.managed_release = true;
+        config.credential_poll_secs = 1;
+        let source = Path::new(&config.paths.credential_source_dir);
+        let auth = source.join("codex/auth.json");
+        fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        fs::write(&auth, b"synthetic-a").unwrap();
+        crate::cred::sync_config(&config).unwrap();
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("test.db")).unwrap();
+        let mut state = ScheduleState::default();
+        assert!(tick_state(
+            TickContext {
+                connection: &connection,
+                config: &config,
+                now_unix: 100,
+                pending: &BTreeSet::new()
+            },
+            &mut state
+        )
+        .unwrap()
+        .is_empty());
+        fs::remove_file(&auth).unwrap();
+        fs::create_dir_all(source.join(".codex")).unwrap();
+        fs::write(source.join(".codex/auth.json"), b"synthetic-home").unwrap();
+        assert!(credential_source_missing(&config, HarnessKind::Codex));
+        fs::remove_file(source.join(".codex/auth.json")).unwrap();
+        tick_state(
+            TickContext {
+                connection: &connection,
+                config: &config,
+                now_unix: 101,
+                pending: &BTreeSet::new(),
+            },
+            &mut state,
+        )
+        .unwrap();
+        assert!(state.revoked_credentials.contains(&HarnessKind::Codex));
+        assert!(!Path::new(&config.paths.credential_cache_dir)
+            .join(".codex/auth.json")
+            .is_file());
+        fs::write(&auth, b"synthetic-b").unwrap();
+        tick_state(
+            TickContext {
+                connection: &connection,
+                config: &config,
+                now_unix: 102,
+                pending: &BTreeSet::new(),
+            },
+            &mut state,
+        )
+        .unwrap();
+        assert!(!state.revoked_credentials.contains(&HarnessKind::Codex));
+        assert!(
+            fs::read(Path::new(&config.paths.credential_cache_dir).join(".codex/auth.json"))
+                .unwrap()
+                == b"synthetic-b"
+        );
+        assert!(!Path::new(&config.paths.state_dir)
+            .join(CREDENTIAL_SOURCE_FINGERPRINTS)
+            .exists());
     }
 
     #[test]

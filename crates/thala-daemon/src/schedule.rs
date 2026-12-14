@@ -881,7 +881,25 @@ mod tests {
                 .login_required_bindings
                 .contains_key(&HarnessKind::Codex));
             assert!(!state.login_required_cleared.contains(&HarnessKind::Codex));
+            assert!(record.login_failure_valid_until_unix.is_none());
+            assert!(tick(&mut state, 100).is_empty());
+            let state_dir = Path::new(&config.paths.state_dir);
+            let entries = || -> BTreeSet<_> {
+                fs::read_dir(state_dir)
+                    .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+                    .unwrap_or_default()
+            };
+            let before = entries();
+            fs::write(&source, b"temporary").unwrap();
+            crate::cred::sync_config(&config).unwrap();
+            tick(&mut state, 100);
+            assert!(!state.login_required_cleared.contains(&HarnessKind::Codex));
             fs::write(&source, b"first").unwrap();
+            crate::cred::sync_config(&config).unwrap();
+            let replacement = source.with_extension("replacement");
+            fs::write(&replacement, b"first").unwrap();
+            fs::remove_file(&source).unwrap();
+            fs::rename(replacement, &source).unwrap();
             tick(&mut state, 101);
             assert!(!state.login_required_cleared.contains(&HarnessKind::Codex));
             fs::remove_file(&source).unwrap();
@@ -890,6 +908,7 @@ mod tests {
             fs::write(&source, b"second").unwrap();
             assert!(tick(&mut state, 103).contains(&HarnessKind::Codex));
             assert!(state.login_required_cleared.contains(&HarnessKind::Codex));
+            fs::remove_file(&source).unwrap();
             let mut restarted = ScheduleState::default();
             assert!(tick(&mut restarted, 104).contains(&HarnessKind::Codex));
             assert!(restarted
@@ -902,7 +921,78 @@ mod tests {
             tick(&mut state, 105);
             assert!(state.login_required_bindings.is_empty());
             assert!(state.login_required_cleared.is_empty());
+            assert!(entries() == before);
         }
+    }
+
+    #[test]
+    fn login_required_versions_isolate_harnesses_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        let cache = Path::new(&config.paths.credential_cache_dir);
+        let codex = config
+            .harness_tables
+            .iter_mut()
+            .find(|t| t.harness == HarnessKind::Codex)
+            .unwrap();
+        codex.credential_files = vec!["one".into(), "two".into()];
+        let claude = config
+            .harness_tables
+            .iter_mut()
+            .find(|t| t.harness == HarnessKind::Claude)
+            .unwrap();
+        claude.credential_files = vec!["three".into()];
+        fs::write(cache.join("one"), b"a").unwrap();
+        assert!(harness_credential_version(&config, HarnessKind::Codex)
+            .unwrap()
+            .is_none());
+        fs::write(cache.join("two"), b"b").unwrap();
+        fs::write(cache.join("three"), b"c").unwrap();
+        let first = harness_credential_version(&config, HarnessKind::Codex)
+            .unwrap()
+            .unwrap();
+        let other = harness_credential_version(&config, HarnessKind::Claude)
+            .unwrap()
+            .unwrap();
+        fs::write(cache.join("two"), b"changed").unwrap();
+        assert!(
+            harness_credential_version(&config, HarnessKind::Codex)
+                .unwrap()
+                .unwrap()
+                != first
+        );
+        assert!(
+            harness_credential_version(&config, HarnessKind::Claude)
+                .unwrap()
+                .unwrap()
+                == other
+        );
+        fs::remove_file(cache.join("two")).unwrap();
+        fs::create_dir(cache.join("two")).unwrap();
+        assert!(harness_credential_version(&config, HarnessKind::Codex).is_err());
+        let mut bindings = BTreeMap::new();
+        let mut cleared = BTreeSet::new();
+        let records = BTreeMap::from([(HarnessKind::Codex, 100)]);
+        update_login_required(&records, 100, &mut bindings, &mut cleared, &BTreeMap::new());
+        assert!(bindings.is_empty() && cleared.is_empty());
+        bindings.insert(HarnessKind::Codex, first);
+        update_login_required(&records, 100, &mut bindings, &mut cleared, &BTreeMap::new());
+        assert!(bindings.contains_key(&HarnessKind::Codex) && cleared.is_empty());
+    }
+
+    #[test]
+    fn login_required_public_query_uses_global_state() {
+        let mutex = SCHEDULE_STATE.get_or_init(|| Mutex::new(ScheduleState::default()));
+        {
+            let mut state = mutex.lock().unwrap();
+            state.login_required_cleared.insert(HarnessKind::Codex);
+        }
+        assert!(login_required_cleared(HarnessKind::Codex));
+        {
+            let mut state = mutex.lock().unwrap();
+            state.login_required_cleared.remove(&HarnessKind::Codex);
+        }
+        assert!(!login_required_cleared(HarnessKind::Codex));
     }
 
     fn config(root: &Path) -> DaemonConfig {

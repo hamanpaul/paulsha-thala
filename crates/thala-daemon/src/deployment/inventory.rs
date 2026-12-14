@@ -77,42 +77,67 @@ pub fn getent_lookup(
     id: u32,
     deadline: Instant,
 ) -> Result<Option<String>, IncompleteReason> {
-    let mut child = Command::new("/usr/bin/getent")
-        .arg(db)
-        .arg(id.to_string())
+    let mut command = Command::new("/usr/bin/getent");
+    command.arg(db).arg(id.to_string());
+    lookup_command(&mut command, deadline)
+}
+
+fn lookup_command(
+    command: &mut Command,
+    deadline: Instant,
+) -> Result<Option<String>, IncompleteReason> {
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| IncompleteReason::Other("無法啟動 getent".into()))?;
     let mut stdout = child.stdout.take().expect("stdout 已設定為管線");
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let status = loop {
+    if crate::platform::unix::release_probe_nonblocking(&stdout).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(IncompleteReason::Other("getent 輸出讀取失敗".into()));
+    }
+    let mut bytes = Vec::new();
+    let mut eof = false;
+    let mut status = None;
+    loop {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = reader.join();
             return Err(IncompleteReason::Timeout);
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(
-                Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
-            ),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(IncompleteReason::Other("getent 等待失敗".into()));
+        if !eof {
+            let mut buffer = [0; 4096];
+            match stdout.read(&mut buffer) {
+                Ok(0) => eof = true,
+                Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(IncompleteReason::Other("getent 輸出讀取失敗".into()));
+                }
             }
         }
-    };
-    let bytes = reader
-        .join()
-        .map_err(|_| IncompleteReason::Other("getent 輸出讀取失敗".into()))?
-        .map_err(|_| IncompleteReason::Other("getent 輸出讀取失敗".into()))?;
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(value) => status = value,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(IncompleteReason::Other("getent 等待失敗".into()));
+                }
+            }
+        }
+        if eof && status.is_some() {
+            break;
+        }
+        std::thread::sleep(
+            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    let status = status.expect("已取得子程序狀態");
     match status.code() {
         Some(2) => Ok(None),
         Some(0) => String::from_utf8(bytes)
@@ -171,6 +196,17 @@ pub fn collect_install_records(root: &Path, own: &Path) -> InventorySourceOutcom
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn lookup_deadline_covers_running_child_and_inherited_stdout() {
+        for script in ["exec sleep 5", "sleep 5 & exit 0"] {
+            let start = Instant::now();
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(script);
+            let result = lookup_command(&mut command, start + Duration::from_millis(150));
+            assert_eq!(result, Err(IncompleteReason::Timeout));
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+    }
     #[test]
     fn nss_and_records() {
         let facts = DeploymentFacts {

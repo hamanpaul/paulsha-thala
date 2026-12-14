@@ -240,18 +240,29 @@ pub fn collect_file_owners(
             if owned.iter().any(|own| root.starts_with(own)) {
                 continue;
             }
-            // 每個元件都從已開啟的父目錄開啟，禁止跟隨連結。
+            // 祖先從已開啟的父目錄開啟；最後元件以 metadata 檢查，不跟隨連結。
             let mut directory = open_directory(Path::new("/")).map_err(file_io_error)?;
-            for component in root.components().skip(1) {
+            let mut components = root.components().skip(1).peekable();
+            while let Some(component) = components.next() {
+                if components.peek().is_none() {
+                    break;
+                }
                 if Instant::now() >= deadline {
                     return Err(IncompleteReason::Timeout);
                 }
                 directory = open_directory(&fd_path(&directory).join(component.as_os_str()))
                     .map_err(file_io_error)?;
             }
-            let root_meta = directory.metadata().map_err(file_io_error)?;
+            let (root_meta, parent, opened) = if let Some(name) = root.file_name() {
+                let meta =
+                    fs::symlink_metadata(fd_path(&directory).join(name)).map_err(file_io_error)?;
+                (meta, Some(Arc::new(directory)), None)
+            } else {
+                let meta = directory.metadata().map_err(file_io_error)?;
+                (meta, None, Some(directory))
+            };
             let root_device = root_meta.dev();
-            let mut stack = vec![(root.clone(), None, Some(directory))];
+            let mut stack = vec![(root.clone(), parent, opened)];
             while let Some((path, parent, opened)) = stack.pop() {
                 if Instant::now() >= deadline {
                     return Err(IncompleteReason::Timeout);
@@ -409,6 +420,36 @@ mod mount_tests {
             "{id} {parent} 0:1 / {} rw - {kind} source rw\n",
             path.display().to_string().replace(' ', "\\040")
         )
+    }
+    #[test]
+    fn regular_file_mount_is_reported_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mounted-file");
+        fs::write(&path, b"data").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let mounts = file_owner_mounts(&mount(1, 0, &path, "ext4"), None, deadline()).unwrap();
+        let InventorySourceOutcome::Complete(records) = scan(&mounts, &[], meta.uid(), meta.gid())
+        else {
+            panic!("單檔掛載盤點不完整");
+        };
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| matches!(r.kind, ResourceKind::Uid(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| matches!(r.kind, ResourceKind::Gid(_)))
+                .count(),
+            1
+        );
+        assert!(records
+            .iter()
+            .all(|r| !r.ours && r.label.contains("mounted-file")));
     }
     #[test]
     fn rejects_symlink_in_mount_root_ancestors() {

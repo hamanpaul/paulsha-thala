@@ -269,7 +269,7 @@ fn m5_iso4_rediscover_archives_unstarted_preparation_of_incident_attempt() {
     assert!(!runtime.exists(), "runtime 目錄必須封存");
 }
 
-/// 反例：沒有事故的 attempt、以及 Local 部署，rediscover 維持原路徑（candidate-test 目錄不在其判定範圍）。
+/// 反例：沒有事故，或 Local 事故 attempt 沒有租約，即使其他 attempt 有租約也不封存。
 #[test]
 fn m5_iso4_rediscover_leaves_attempts_without_incident_and_local_deployment_unchanged() {
     let without_incident = GateAttempt::new(DeploymentKind::Container);
@@ -277,10 +277,32 @@ fn m5_iso4_rediscover_leaves_attempts_without_incident_and_local_deployment_unch
     let local = GateAttempt::new(DeploymentKind::Local);
     local.record_incident();
     local.clear_pending();
+    local.connection.execute("UPDATE uid_leases SET job_id = (SELECT job_id FROM jobs WHERE job_id != ?1 LIMIT 1), attempt = (SELECT attempt FROM jobs WHERE job_id != ?1 LIMIT 1) WHERE job_id = ?1", [local.job.job.as_ref()]).unwrap();
+    assert!(!local.lease_held());
+    assert_eq!(
+        thala_store::facts::load_uid_leases(&local.connection, false)
+            .unwrap()
+            .len(),
+        1
+    );
     for (label, attempt) in [("沒有事故", &without_incident), ("Local", &local)] {
         attempt.rediscover();
         assert!(attempt.candidate().join("home/scene").is_file(), "{label}");
         assert!(attempt.archives().is_empty(), "{label}");
+    }
+}
+
+/// Local 事故 attempt 持有租約時，重啟須補封存並清除 launch 中登記。
+#[test]
+fn m5_iso4_rediscover_recovers_local_incident_with_lease() {
+    for pending_cleared in [false, true] {
+        let attempt = GateAttempt::new(DeploymentKind::Local);
+        attempt.record_incident();
+        if pending_cleared {
+            attempt.clear_pending();
+        }
+        let doctor = attempt.rediscover();
+        attempt.assert_recovered("Local 持有租約", &doctor);
     }
 }
 

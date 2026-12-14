@@ -275,6 +275,59 @@ mod tests {
     }
 
     #[test]
+    fn collected_records_determine_exclusivity() {
+        use crate::deployment::{
+            judge_exclusivity, CandidateRangeFacts, ExclusivityVerdict, InventoryFacts,
+        };
+        let facts = DeploymentFacts {
+            uid_gids: [(10, [20].into_iter().collect())].into_iter().collect(),
+            gids: [20].into_iter().collect(),
+            cgroup: None,
+        };
+        let nss = collect_nss(
+            &facts,
+            Instant::now() + Duration::from_secs(5),
+            |db, _, _| {
+                Ok(Some(
+                    if db == "passwd" {
+                        "x:x:10:20::/:/bin/false"
+                    } else {
+                        "x:x:20:"
+                    }
+                    .into(),
+                ))
+            },
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let own = tmp.path().join("own");
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(own.join("deployment.json"), b"test").unwrap();
+        let verdict = |install_records| {
+            judge_exclusivity(
+                CandidateRangeFacts::new(10, 20).unwrap(),
+                &InventoryFacts {
+                    nss: nss.clone(),
+                    install_records,
+                    containers: InventorySourceOutcome::Complete(vec![]),
+                    processes: InventorySourceOutcome::Complete(vec![]),
+                    file_owners: InventorySourceOutcome::Complete(vec![]),
+                },
+            )
+        };
+        assert_eq!(
+            verdict(collect_install_records(tmp.path(), &own)),
+            ExclusivityVerdict::Exclusive
+        );
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("deployment.json"), b"test").unwrap();
+        assert!(matches!(
+            verdict(collect_install_records(tmp.path(), &own)),
+            ExclusivityVerdict::Unproven { .. }
+        ));
+    }
+
+    #[test]
     fn record_directories() {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();

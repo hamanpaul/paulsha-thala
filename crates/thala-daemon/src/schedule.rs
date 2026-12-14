@@ -875,12 +875,17 @@ mod tests {
                 )
                 .unwrap()
             };
-            let mut state = ScheduleState::default();
+            let mutex = SCHEDULE_STATE.get_or_init(|| Mutex::new(ScheduleState::default()));
+            let mut state = mutex.lock().unwrap();
+            *state = ScheduleState::default();
             assert!(tick(&mut state, 100).is_empty());
             assert!(state
                 .login_required_bindings
                 .contains_key(&HarnessKind::Codex));
             assert!(!state.login_required_cleared.contains(&HarnessKind::Codex));
+            drop(state);
+            assert!(!login_required_cleared(HarnessKind::Codex));
+            let mut state = mutex.lock().unwrap();
             assert!(record.login_failure_valid_until_unix.is_none());
             assert!(tick(&mut state, 100).is_empty());
             let state_dir = Path::new(&config.paths.state_dir);
@@ -908,6 +913,9 @@ mod tests {
             fs::write(&source, b"second").unwrap();
             assert!(tick(&mut state, 103).contains(&HarnessKind::Codex));
             assert!(state.login_required_cleared.contains(&HarnessKind::Codex));
+            drop(state);
+            assert!(login_required_cleared(HarnessKind::Codex));
+            let mut state = mutex.lock().unwrap();
             fs::remove_file(&source).unwrap();
             let mut restarted = ScheduleState::default();
             assert!(tick(&mut restarted, 104).contains(&HarnessKind::Codex));
@@ -922,6 +930,7 @@ mod tests {
             assert!(state.login_required_bindings.is_empty());
             assert!(state.login_required_cleared.is_empty());
             assert!(entries() == before);
+            *state = ScheduleState::default();
         }
     }
 
@@ -978,21 +987,6 @@ mod tests {
         bindings.insert(HarnessKind::Codex, first);
         update_login_required(&records, 100, &mut bindings, &mut cleared, &BTreeMap::new());
         assert!(bindings.contains_key(&HarnessKind::Codex) && cleared.is_empty());
-    }
-
-    #[test]
-    fn login_required_public_query_uses_global_state() {
-        let mutex = SCHEDULE_STATE.get_or_init(|| Mutex::new(ScheduleState::default()));
-        {
-            let mut state = mutex.lock().unwrap();
-            state.login_required_cleared.insert(HarnessKind::Codex);
-        }
-        assert!(login_required_cleared(HarnessKind::Codex));
-        {
-            let mut state = mutex.lock().unwrap();
-            state.login_required_cleared.remove(&HarnessKind::Codex);
-        }
-        assert!(!login_required_cleared(HarnessKind::Codex));
     }
 
     fn config(root: &Path) -> DaemonConfig {

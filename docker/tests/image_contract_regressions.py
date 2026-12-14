@@ -151,8 +151,11 @@ if '--output' in args:
         for name in ('daemon-protocol', 'monitor-wire', 'schema-range'):
             self.assertNotIn('thala.' + name + '=', text)
         for stage, path in (('builder', '/workspace/target/release/thala-daemon'), ('test-builder', '/workspace/target/test-support/release/thala-daemon')):
-            self.assertIn(path + ' --build-info', text)
-            self.assertIn('COPY --from=' + stage + ' ' + path, text)
+            source = 'release-info-source' if stage == 'builder' else 'test-info-source'
+            export = 'release-build-info' if stage == 'builder' else 'test-build-info'
+            self.assertIn('FROM ' + stage + ' AS ' + source + '\nRUN ' + path + ' --build-info > /build-info.json', text)
+            self.assertIn('FROM scratch AS ' + export + '\nCOPY --from=' + source + ' /build-info.json /build-info.json', text)
+            self.assertIn('COPY --from=' + stage + ' ' + path + ' /opt/thala/bin/thala-daemon', text)
 
 
 if __name__ == '__main__':

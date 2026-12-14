@@ -4995,6 +4995,52 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         #[test]
+        fn local_tick_retries_when_process_cleanup_fails() {
+            let directory = tempfile::tempdir().unwrap();
+            let proc_root = directory.path().join("proc");
+            fs::create_dir_all(proc_root.join("self")).unwrap();
+            fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+            let pid = proc_root.join("4294967295");
+            fs::create_dir(&pid).unwrap();
+            fs::write(
+                pid.join("status"),
+                "State: S\nUid: 39999 39999 39999 39999\n",
+            )
+            .unwrap();
+            fs::write(
+                pid.join("stat"),
+                format!("4294967295 (test) S {} 10", vec!["0"; 18].join(" ")),
+            )
+            .unwrap();
+            fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
+            let mut config = config_at(directory.path());
+            config.deployment = DeploymentKind::Local;
+            config
+                .uid_pools
+                .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed_unlaunched(&connection);
+            let id = incident(&connection, &job, "launch_prepare");
+            resolve(&connection, &id);
+            test_set_live_pids(Some(vec![]));
+            let entries = tick_local_at(&connection, &config, &proc_root).unwrap();
+            assert!(lease_held(&connection));
+            assert!(cleaned(&connection).is_empty());
+            assert!(entries
+                .iter()
+                .any(|entry| entry.detail.starts_with(UNLAUNCHED_HOLD_PREFIX)
+                    && entry.detail.contains("終止租約 UID 的程序")
+                    && entry.detail.contains("已持有")));
+            fs::remove_dir_all(pid).unwrap();
+            let entries = tick_local_at(&connection, &config, &proc_root).unwrap();
+            assert!(!lease_held(&connection));
+            assert_eq!(cleaned(&connection).len(), 1);
+            assert!(!entries.iter().any(|entry| entry.job.as_ref() == Some(&job)));
+            test_set_live_pids(None);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
         fn local_unlaunched_cleanup_scopes_signals_and_delegates() {
             let dir = tempfile::tempdir().unwrap();
             let proc_root = dir.path().join("proc");

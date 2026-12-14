@@ -193,9 +193,9 @@ pub fn launch_ready_jobs_with_runtime_timeout(
     let Some(isolation) = isolation else {
         return Ok(Vec::new());
     };
-    // ISO-7 全域停派：容器模式下有任何未裁決的隔離事故時，本輪不 launch 任何 job（含 local gate 的
+    // ISO-7 全域停派：容器或 Local UID 租約模式有任何未裁決的隔離事故時，本輪不 launch 任何 job（含 local gate 的
     // candidate gate）；讀取失敗不當空集合。harvest、cancel 與 UID 清理不經本函式，照常進行。
-    if isolation_halt_applies(config)
+    if isolation_halt_applies(config, isolation)
         && !thala_store::facts::load_unresolved_isolation_incidents(connection)
             .map_err(store_io)?
             .is_empty()
@@ -314,9 +314,10 @@ pub fn launch_ready_jobs_with_runtime_timeout(
     Ok(refresh.into_iter().collect())
 }
 
-/// ISO-7：全域停派與隔離事故只在容器部署生效；Local 部署維持 M1～M4 行為。
-fn isolation_halt_applies(config: &crate::config::DaemonConfig) -> bool {
+/// ISO-7：容器與 Local UID 租約模式發生隔離事故時全域停派。
+fn isolation_halt_applies(config: &crate::config::DaemonConfig, isolation: JobIsolation) -> bool {
     config.deployment == crate::config::DeploymentKind::Container
+        || local_uid_lease_applies(config, isolation)
 }
 
 fn daemon_shutdown_requested() -> bool {
@@ -838,7 +839,7 @@ fn authorize_launch(
         rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
             .map_err(store_io)?;
     // ISO-7：與 begin_launch 同一筆交易重查全域停派；讀取失敗即拒絕授權，不當空集合。
-    if isolation_halt_applies(config) {
+    if isolation_halt_applies(config, isolation) {
         let halted = match thala_store::facts::load_unresolved_isolation_incidents(&authorization) {
             Ok(incidents) => !incidents.is_empty(),
             Err(error) => {
@@ -1164,8 +1165,7 @@ fn launch_one_inner(
     };
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
-    let leased = config.deployment == crate::config::DeploymentKind::Container
-        || local_uid_lease_applies(config, isolation);
+    let leased = isolation_halt_applies(config, isolation);
     let owner = if leased {
         // Preparation remains inaccessible to every pool UID until the durable lease is known.
         Some(container_root_owner(0))
@@ -1762,7 +1762,7 @@ fn launch_one_inner(
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterLaunchJson);
 
     // §9.3 第 2 點（WP8-8）：每個有 harness 的 launch job 都把白名單解析寫入 store（gate／Local job 無 harness，不寫）。
-    // 紀錄寫入失敗 fail-closed：走既有 launch 拒絕路徑，不 spawn。ISO-7：容器模式下另記隔離事故
+    // 紀錄寫入失敗 fail-closed：走既有 launch 拒絕路徑，不 spawn。ISO-7：租約模式下另記隔離事故
     // （本 attempt 缺少外連判定所需的白名單證據，kind=missing）。
     let allowlist_record =
         record_launch_allowlist(connection, config, &job.r#ref, &job.agent_model);
@@ -1771,7 +1771,7 @@ fn launch_one_inner(
             "[thala] egress allowlist record failed for {}@{}: {error}",
             job.r#ref.job, job.r#ref.attempt
         );
-        if isolation_halt_applies(config) {
+        if isolation_halt_applies(config, isolation) {
             return Ok(refuse_for_isolation(
                 connection,
                 config,
@@ -6466,6 +6466,40 @@ mod tests {
             super::launch_lease_identity(&connection, &job, false).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn isolation_halt_lease_decision_matrix() {
+        use thala_domain::job::{JobIsolation, UidPoolKind};
+        let temp = tempfile::tempdir().unwrap();
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
+                for populated in [false, true] {
+                    for enabled in [None, Some(false), Some(true)] {
+                        let mut config = test_config(temp.path(), deployment);
+                        config.uid_pools.clear();
+                        if populated {
+                            config
+                                .uid_pools
+                                .insert(UidPoolKind::Planner, vec![(39_971, 39_971)]);
+                        }
+                        let _guard = super::override_local_uid_lease_for_test(enabled);
+                        let halted = super::isolation_halt_applies(&config, isolation);
+                        assert_eq!(
+                            halted,
+                            deployment == DeploymentKind::Container
+                                || super::local_uid_lease_applies(&config, isolation)
+                        );
+                        if enabled == Some(true) && deployment == DeploymentKind::Local {
+                            assert_eq!(
+                                halted,
+                                isolation == JobIsolation::UidSeparated && populated
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

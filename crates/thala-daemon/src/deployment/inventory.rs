@@ -493,13 +493,12 @@ fn mapping(start: u32, count: u32, facts: &DeploymentFacts, uid: bool) -> Option
     matches.then_some(ResourceKind::Mapping { start, end })
 }
 
-fn group_ours(facts: &DeploymentFacts, path: &Path) -> Result<bool, IncompleteReason> {
+fn group_ours(facts: &DeploymentFacts, text: &str) -> Result<bool, IncompleteReason> {
     let group = facts
         .cgroup
         .as_ref()
         .ok_or_else(|| IncompleteReason::Other("無法判定部署 cgroup".into()))?;
-    let text = std::fs::read_to_string(path).map_err(inventory_error)?;
-    let process = crate::uid_lease::direct_process::parse_cgroup(&text)
+    let process = crate::uid_lease::direct_process::parse_cgroup(text)
         .ok_or_else(|| IncompleteReason::Other("無法判定程序 cgroup".into()))?;
     Ok(crate::uid_lease::direct_process::cgroup_contains(
         group, &process,
@@ -548,7 +547,8 @@ pub fn collect_container_mappings(
                 if found.is_empty() {
                     return Ok(vec![]);
                 }
-                let ours = group_ours(facts, &dir.join("cgroup"))?;
+                let text = std::fs::read_to_string(dir.join("cgroup")).map_err(inventory_error)?;
+                let ours = group_ours(facts, &text)?;
                 Ok(found
                     .into_iter()
                     .map(|kind| {
@@ -672,11 +672,12 @@ pub fn collect_processes(facts: &DeploymentFacts, proc_root: &Path) -> Inventory
                 .and_then(|(_, s)| s.split_whitespace().nth(19))
                 .and_then(|s| s.parse::<u64>().ok())
                 .ok_or_else(|| IncompleteReason::Other("程序 stat 格式錯誤".into()))?;
-            let ours = match group_ours(facts, &dir.join("cgroup")) {
-                Ok(v) => v,
-                Err(IncompleteReason::Other(_)) if !dir.exists() => continue,
-                Err(e) => return Err(e),
+            let text = match std::fs::read_to_string(dir.join("cgroup")) {
+                Ok(text) => text,
+                Err(e) if crate::isolation_run::proc_entry_vanished(&e) => continue,
+                Err(e) => return Err(inventory_error(e)),
             };
+            let ours = group_ours(facts, &text)?;
             for (is_uid, id) in found {
                 let kind = if is_uid {
                     ResourceKind::Uid(id)
@@ -864,5 +865,117 @@ mod inventory_failure_tests {
             ),
             ExclusivityVerdict::Exclusive
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod repair_tests {
+    use super::*;
+    use crate::deployment::{
+        judge_exclusivity, CandidateRangeFacts, ExclusivityVerdict, InventoryFacts,
+    };
+    use std::fs;
+
+    #[test]
+    fn independent_paths_and_cgroup_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proc");
+        let pid = root.join("123");
+        fs::create_dir_all(&pid).unwrap();
+        let mut facts = DeploymentFacts {
+            uid_gids: [(23001, [23004].into_iter().collect())]
+                .into_iter()
+                .collect(),
+            gids: [23004].into_iter().collect(),
+            cgroup: Some("/ours".into()),
+        };
+        let subuid = tmp.path().join("subuid");
+        let subgid = tmp.path().join("subgid");
+        let maps =
+            |facts: &DeploymentFacts| collect_container_mappings(facts, &root, &subuid, &subgid);
+        fs::write(pid.join("uid_map"), "0 0 4294967295\n").unwrap();
+        fs::write(pid.join("gid_map"), "0 0 4294967295\n").unwrap();
+        fs::write(pid.join("cgroup"), "0::/ours/child\n").unwrap();
+        for file in ["uid_map", "gid_map"] {
+            for invalid in ["bad\n", "0 23001 0\n"] {
+                fs::write(pid.join(file), invalid).unwrap();
+                assert_eq!(
+                    maps(&facts),
+                    InventorySourceOutcome::Incomplete(
+                        IncompleteReason::UnrecognizedContainerMapping
+                    )
+                );
+            }
+            fs::write(pid.join(file), "0 100000 5\n").unwrap();
+            assert_eq!(maps(&facts), InventorySourceOutcome::Complete(vec![]));
+            fs::write(pid.join(file), "0 0 4294967295\n").unwrap();
+        }
+        fs::write(pid.join("uid_map"), "0 23001 1\n").unwrap();
+        let ours_maps = maps(&facts);
+        assert!(
+            matches!(&ours_maps, InventorySourceOutcome::Complete(r) if r.len() == 1 && r[0].ours)
+        );
+        fs::write(
+            pid.join("stat"),
+            "123 (test) S 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 42\n",
+        )
+        .unwrap();
+        for (status, expected) in [
+            (
+                "State: S\nUid: 1 23001 1 1\nGid: 1 1 1 1\nGroups:\n",
+                ResourceKind::Uid(23001),
+            ),
+            (
+                "State: S\nUid: 1 1 1 1\nGid: 1 23004 1 1\nGroups:\n",
+                ResourceKind::Gid(23004),
+            ),
+            (
+                "State: S\nUid: 1 1 1 1\nGid: 1 1 1 1\nGroups: 23004\n",
+                ResourceKind::Gid(23004),
+            ),
+        ] {
+            fs::write(pid.join("status"), status).unwrap();
+            assert!(
+                matches!(collect_processes(&facts, &root), InventorySourceOutcome::Complete(r) if r.len() == 1 && r[0].kind == expected && r[0].ours && r[0].label.contains("123") && r[0].label.contains("42"))
+            );
+        }
+        let ours_processes = collect_processes(&facts, &root);
+        let verdict = judge_exclusivity(
+            CandidateRangeFacts::new(23000, 23010).unwrap(),
+            &InventoryFacts {
+                nss: InventorySourceOutcome::Complete(vec![]),
+                install_records: InventorySourceOutcome::Complete(vec![]),
+                containers: ours_maps,
+                processes: ours_processes,
+                file_owners: InventorySourceOutcome::Complete(vec![]),
+            },
+        );
+        assert_eq!(verdict, ExclusivityVerdict::Exclusive);
+        facts.cgroup = None;
+        fs::write(
+            pid.join("status"),
+            "State: S\nUid: 1 1 1 1\nGid: 1 1 1 1\nGroups:\n",
+        )
+        .unwrap();
+        assert_eq!(
+            collect_processes(&facts, &root),
+            InventorySourceOutcome::Complete(vec![])
+        );
+        facts.cgroup = Some("/ours".into());
+        fs::write(
+            pid.join("status"),
+            "State: S\nUid: 23001 23001 23001 23001\nGid: 1 1 1 1\nGroups:\n",
+        )
+        .unwrap();
+        fs::remove_file(pid.join("cgroup")).unwrap();
+        assert_eq!(
+            collect_processes(&facts, &root),
+            InventorySourceOutcome::Complete(vec![])
+        );
+        fs::create_dir(pid.join("cgroup")).unwrap();
+        assert!(matches!(
+            collect_processes(&facts, &root),
+            InventorySourceOutcome::Incomplete(IncompleteReason::Other(_))
+        ));
     }
 }

@@ -1909,10 +1909,9 @@ fn refresh_local_agent_snapshots(
         .into_iter()
         .map(|(harness, record)| {
             let previous = previous.iter().find(|record| record.harness == harness);
-            (
-                harness,
-                thala_domain::agent::merge_discovery(previous, record, now),
-            )
+            let mut merged = thala_domain::agent::merge_discovery(previous, record, now);
+            thala_domain::agent::preserve_login_required(previous, &mut merged, false);
+            (harness, merged)
         })
         .collect::<BTreeMap<_, _>>();
     let available = merged

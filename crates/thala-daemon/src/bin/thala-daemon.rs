@@ -2447,6 +2447,14 @@ fn drain_discovery(
             record.login_failure_valid_until_unix = merged.login_failure_valid_until_unix;
         }
         let harness = merged.harness;
+        thala_domain::agent::preserve_login_required(
+            durable.get(&harness),
+            &mut merged,
+            thala_daemon::schedule::login_required_cleared(harness),
+        );
+        record.login = merged.login;
+        record.unavailable_reason = merged.unavailable_reason;
+        record.login_failure_valid_until_unix = merged.login_failure_valid_until_unix;
         if let Some(error) = refresh_error {
             errors.insert(harness, error);
         } else {

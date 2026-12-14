@@ -1533,8 +1533,12 @@ fn capability_after_job_checked(
     };
     match outcome {
         JobOutcome::Failed(FailureClass::Auth) => {
-            record.login = LoginState::LoggedOut;
-            record.login_failure_valid_until_unix = Some(now.saturating_add(3600));
+            if thala_domain::agent::supports_login_required(harness) {
+                thala_domain::agent::mark_login_required(record, now);
+            } else {
+                record.login = LoginState::LoggedOut;
+                record.login_failure_valid_until_unix = Some(now.saturating_add(3600));
+            }
         }
         JobOutcome::Completed { .. } => {
             record.signals.insert(DiscoverySignalKind::RealJobResult);
@@ -4455,6 +4459,78 @@ mod tests {
     }
 
     #[test]
+    fn auth_failure_preserves_supported_harnesses_and_expires_agy() {
+        for (name, harness) in [
+            ("codex", HarnessKind::Codex),
+            ("claude", HarnessKind::Claude),
+            ("agy", HarnessKind::Agy),
+        ] {
+            let (mut current, mut model) = capability_fixture();
+            model.harness = name.into();
+            if let SnapshotBody::AgentCapability {
+                available,
+                discovered,
+            } = &mut current
+            {
+                available[0] = model.clone();
+                available.push(AgentModel {
+                    harness: name.into(),
+                    model: "another".into(),
+                });
+                discovered[0].harness = harness;
+            }
+            let SnapshotBody::AgentCapability {
+                available,
+                discovered,
+            } = capability_after_job(
+                Some(&current),
+                &model,
+                &JobOutcome::Failed(FailureClass::Auth),
+                1000,
+            )
+            .unwrap()
+            else {
+                unreachable!()
+            };
+            assert!(available.is_empty());
+            let previous = &discovered[0];
+            assert_eq!(previous.login, LoginState::LoggedOut);
+            if harness == HarnessKind::Agy {
+                assert_eq!(previous.login_failure_valid_until_unix, Some(4600));
+                assert_eq!(previous.unavailable_reason, None);
+                let fresh = crate::discovery::empty_discovery(harness);
+                assert_eq!(
+                    thala_domain::agent::merge_discovery(Some(previous), fresh, 4600).login,
+                    LoginState::Unknown
+                );
+            } else {
+                assert!(thala_domain::agent::is_login_required(previous));
+                assert_eq!(previous.login_failure_valid_until_unix, None);
+                for cleared in [false, true] {
+                    let mut fresh = crate::discovery::empty_discovery(harness);
+                    fresh.login = LoginState::LoggedIn;
+                    let mut merged =
+                        thala_domain::agent::merge_discovery(Some(previous), fresh, 5000);
+                    thala_domain::agent::preserve_login_required(
+                        Some(previous),
+                        &mut merged,
+                        cleared,
+                    );
+                    assert_eq!(thala_domain::agent::is_login_required(&merged), !cleared);
+                    assert_eq!(
+                        merged.login,
+                        if cleared {
+                            LoginState::LoggedIn
+                        } else {
+                            LoginState::LoggedOut
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn f_a9_auth_harvest_marks_harness_logged_out_for_one_hour() {
         let (current, model) = capability_fixture();
         let updated = capability_after_job(
@@ -4473,7 +4549,9 @@ mod tests {
         };
         assert!(available.is_empty());
         assert_eq!(discovered[0].login, LoginState::LoggedOut);
-        assert_eq!(discovered[0].login_failure_valid_until_unix, Some(4_600));
+        // 測試名稱沿用基準。
+        assert_eq!(discovered[0].login_failure_valid_until_unix, None);
+        assert!(thala_domain::agent::is_login_required(&discovered[0]));
     }
 
     #[test]

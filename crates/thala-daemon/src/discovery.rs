@@ -2848,6 +2848,14 @@ fn record_event_failure_markers(
 fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Vec<String> {
     match harness {
         HarnessKind::Codex => {
+            if event.get("type").and_then(serde_json::Value::as_str) == Some("turn.failed") {
+                return event
+                    .pointer("/error/message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect();
+            }
             let item = event.get("item");
             if event.get("type").and_then(serde_json::Value::as_str) != Some("item.completed")
                 || item
@@ -3764,6 +3772,105 @@ mod tests {
                 model: "claude-haiku-5-5".into(),
             })
         );
+    }
+
+    #[test]
+    fn b0auth_real_harness_failure_markers() {
+        use thala_domain::agent::{classify_failure, HarnessFailureFacts};
+        use thala_domain::job::FailureClass;
+        let tables = crate::agents::load_harness_command_tables(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness"
+        ))
+        .unwrap();
+        let codex = &tables
+            .iter()
+            .find(|t| t.harness == HarnessKind::Codex)
+            .unwrap()
+            .markers;
+        let claude = &tables
+            .iter()
+            .find(|t| t.harness == HarnessKind::Claude)
+            .unwrap()
+            .markers;
+        let messages = [
+            "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
+            "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
+            "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.",
+            "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.",
+            "Your access token could not be refreshed. Please log out and sign in again.",
+        ];
+        for message in messages {
+            let event =
+                serde_json::json!({"type":"turn.failed","error":{"message":message}}).to_string();
+            let markers = parse_failure_markers(HarnessKind::Codex, event.as_bytes(), b"", codex);
+            assert!(markers.contains(&FailureMarker::AuthRequired));
+            assert_eq!(
+                classify_failure(&HarnessFailureFacts {
+                    exit_code: Some(1),
+                    timed_out: false,
+                    killed_without_terminal: false,
+                    markers
+                }),
+                Some(FailureClass::Auth)
+            );
+            assert!(
+                parse_failure_markers(HarnessKind::Codex, b"", message.as_bytes(), codex)
+                    .contains(&FailureMarker::AuthRequired)
+            );
+        }
+        for event in [
+            serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":messages[0]}}),
+            serde_json::json!({"type":"item.completed","item":{"type":"command_execution","aggregated_output":messages[0]}}),
+            serde_json::json!({"type":"error","message":messages[0]}),
+        ] {
+            assert!(!parse_failure_markers(
+                HarnessKind::Codex,
+                event.to_string().as_bytes(),
+                b"",
+                codex
+            )
+            .contains(&FailureMarker::AuthRequired));
+        }
+        assert!(parse_failure_markers(
+            HarnessKind::Codex,
+            br#"{"type":"turn.completed"}"#,
+            b"",
+            codex
+        )
+        .is_empty());
+        for status in [serde_json::json!(401), serde_json::json!("401")] {
+            let event =
+                serde_json::json!({"type":"result","is_error":true,"api_error_status":status});
+            assert!(parse_failure_markers(
+                HarnessKind::Claude,
+                event.to_string().as_bytes(),
+                b"",
+                claude
+            )
+            .contains(&FailureMarker::AuthRequired));
+        }
+        for event in [
+            serde_json::json!({"type":"result","is_error":false,"api_error_status":401}),
+            serde_json::json!({"type":"assistant","message":{"content":"401"}}),
+            serde_json::json!({"type":"result","is_error":true,"result":"4010"}),
+        ] {
+            assert!(!parse_failure_markers(
+                HarnessKind::Claude,
+                event.to_string().as_bytes(),
+                b"",
+                claude
+            )
+            .contains(&FailureMarker::AuthRequired));
+        }
+        // turn.failed 的其他既有 marker 也會依原有規則分類，這是預期的行為擴充。
+        assert!(parse_failure_markers(
+            HarnessKind::Codex,
+            br#"{"type":"turn.failed","error":{"message":"rate_limit_exceeded"}}"#,
+            b"",
+            codex
+        )
+        .contains(&FailureMarker::RateLimited));
     }
 
     #[test]

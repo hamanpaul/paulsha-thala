@@ -16,6 +16,7 @@
     ["five-hour quota exhausted", "five_hour_exhausted"],
     ["authentication required", "auth_required"],
     ["auth required", "auth_required"],
+    ["access token could not be refreshed", "auth_required"],
     ["sandbox denied", "sandbox_denied"],
     ["config invalid", "config_invalid"],
     ["model unavailable", "model_unavailable"],

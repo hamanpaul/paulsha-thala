@@ -115,7 +115,7 @@ pub fn file_owner_mounts(
     deadline: Instant,
 ) -> Result<FileOwnerMountFacts, IncompleteReason> {
     let mut mounts = Vec::new();
-    let mut paths = BTreeSet::new();
+    let mut paths = BTreeMap::new();
     let mut ids = BTreeSet::new();
     for line in mountinfo.lines() {
         if Instant::now() >= deadline {
@@ -139,9 +139,20 @@ pub fn file_owner_mounts(
             .parse()
             .map_err(|_| invalid("parent ID 格式錯誤"))?;
         let path = unescape(fields[4])?;
-        if !ids.insert(id) || !paths.insert(path.clone()) {
+        if !ids.insert(id) {
             return Err(invalid("掛載點被遮蔽"));
         }
+        if let Some(&index) = paths.get(&path) {
+            let previous: &Mount = &mounts[index];
+            if previous.kind != "autofs" || parent != previous.id {
+                return Err(invalid("掛載點被遮蔽"));
+            }
+            // 每個路徑只允許一組 autofs 與觸發後的掛載。
+            if mounts.iter().filter(|m: &&Mount| m.path == path).count() != 1 {
+                return Err(invalid("掛載點被遮蔽"));
+            }
+        }
+        paths.insert(path.clone(), mounts.len());
         mounts.push(Mount {
             id,
             parent,
@@ -154,8 +165,10 @@ pub fn file_owner_mounts(
     }
     // 以 parent ID 驗證巢狀掛載是否仍在可見祖先之下；被較晚祖先遮蔽則拒絕。
     let parents: BTreeMap<_, _> = mounts.iter().map(|m| (m.id, m.parent)).collect();
-    for mount in &mounts {
-        for ancestor in &mounts {
+    for &index in paths.values() {
+        let mount = &mounts[index];
+        for &ancestor_index in paths.values() {
+            let ancestor = &mounts[ancestor_index];
             if Instant::now() >= deadline {
                 return Err(IncompleteReason::Timeout);
             }
@@ -200,16 +213,17 @@ pub fn file_owner_mounts(
             continue;
         }
         // 設計 §3.6 第 234 行：離線儲存不能證明專屬，nofail/noauto 亦同。
-        if !paths.contains(&unescape(fields[1])?) {
+        if !paths.contains_key(&unescape(fields[1])?) {
             return Err(IncompleteReason::OfflineStorage);
         }
     }
     let result = FileOwnerMountFacts {
-        boundaries: paths,
-        roots: mounts
-            .into_iter()
+        boundaries: paths.keys().cloned().collect(),
+        roots: paths
+            .values()
+            .map(|&index| &mounts[index])
             .filter(|m| m.kind != "autofs" && !VIRTUAL_FILESYSTEMS.contains(&m.kind.as_str()))
-            .map(|m| m.path)
+            .map(|m| m.path.clone())
             .collect(),
     };
     if Instant::now() >= deadline {
@@ -597,6 +611,69 @@ mod mount_tests {
         let fstab = format!("source {} ext4 defaults 0 0\n", path.display());
         assert!(file_owner_mounts(&mount(1, 0, &path, "ext4"), Some(&fstab), deadline()).is_ok());
     }
+    #[test]
+    fn triggered_automounts_and_duplicate_mounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mounted");
+        fs::create_dir(&path).unwrap();
+        let marker = path.join("marker");
+        fs::write(&marker, b"x").unwrap();
+        let meta = fs::metadata(&marker).unwrap();
+        let auto = mount(44, 1, &path, "autofs");
+        let disk = mount(141, 44, &path, "ext4");
+        let info = format!("{}{}{}", mount(1, 0, tmp.path(), "ext4"), auto, disk);
+        let fstab = format!("source {} ext4 defaults 0 0\n", path.display());
+        let facts = file_owner_mounts(&info, Some(&fstab), deadline()).unwrap();
+        let InventorySourceOutcome::Complete(records) = scan(&facts, &[], meta.uid(), meta.gid())
+        else {
+            panic!("觸發後的掛載應能盤點");
+        };
+        for kind in [ResourceKind::Uid(meta.uid()), ResourceKind::Gid(meta.gid())] {
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|r| r.label.ends_with("/marker") && r.kind == kind)
+                    .count(),
+                1
+            );
+        }
+        let sub = path.join("sub");
+        let with_child = format!("{}{}", info, mount(142, 141, &sub, "ext4"));
+        assert!(file_owner_mounts(&with_child, None, deadline()).is_ok());
+        for invalid_info in [
+            format!("{}{}", auto, mount(141, 1, &path, "ext4")),
+            format!(
+                "{}{}",
+                mount(1, 0, &path, "ext4"),
+                mount(2, 1, &path, "ext4")
+            ),
+            format!("{}{}{}", auto, disk, mount(142, 141, &path, "ext4")),
+        ] {
+            assert!(matches!(
+                file_owner_mounts(&invalid_info, None, deadline()),
+                Err(IncompleteReason::Other(_))
+            ));
+        }
+        assert_eq!(
+            file_owner_mounts(&auto, None, deadline()).unwrap_err(),
+            IncompleteReason::OfflineStorage
+        );
+    }
+
+    #[test]
+    fn triggered_virtual_automount_is_not_a_walk_root() {
+        let path = Path::new("/proc/sys/fs/binfmt_misc");
+        let info = format!(
+            "{}{}{}",
+            mount(1, 0, Path::new("/"), "ext4"),
+            mount(44, 1, path, "autofs"),
+            mount(141, 44, path, "binfmt_misc")
+        );
+        let facts = file_owner_mounts(&info, None, deadline()).unwrap();
+        assert!(!facts.roots.contains(&path.to_path_buf()));
+        assert!(facts.boundaries.contains(path));
+    }
+
     #[test]
     fn incomplete_mounts_and_offline_fstab() {
         let tmp = tempfile::tempdir().unwrap();

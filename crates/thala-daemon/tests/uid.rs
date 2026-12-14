@@ -1533,6 +1533,117 @@ mod local_root {
         );
     }
 
+    #[test]
+    #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_unlaunched_incident_retry_cleans_and_releases() {
+        require_deployment_cgroup();
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+        use thala_daemon::config::DeploymentKind;
+        use thala_domain::job::JobRef;
+
+        let (_runtime, config, connection) = super::m4_wp8::setup_deployment(DeploymentKind::Local);
+        connection
+            .execute_batch(
+                "INSERT INTO specs(spec_id,version,content_json,content_digest,created_seq)
+               VALUES('spec-1',1,'{}','spec',1);
+             INSERT INTO workflows(workflow_identity,kind,version,definition_json)
+               VALUES('wf-1','classify_children',1,'{}');
+             INSERT INTO claims(claim_id,root_claim_id,repo,target_branch,spec_id,spec_version,
+                                workflow_identity,authorization_version,created_seq)
+               VALUES('claim-1','claim-1','org/repo','main','spec-1',1,'wf-1',1,2);
+             INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,
+                              shell,stage_contract_digest,input_manifest_digest,input_manifest_json,
+                              skill_list_digest,reservation_id,generation,state,is_current,
+                              terminal_collected,created_seq)
+               VALUES('job-1',1,'claim-1','stage-1','builder','codex','model','bash','stage',
+                      'input','{}','skills','res-1',0,'ready',1,0,3);
+             INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq)
+               VALUES('job-1:1','builder',24100,24100,'job-1',1,4);",
+            )
+            .unwrap();
+        let job = JobRef {
+            job: "job-1".into(),
+            attempt: 1,
+        };
+        let incident = thala_store::write::record_isolation_incident(
+            &connection,
+            &job,
+            &"claim-1".into(),
+            "launch_prepare",
+            "lease_unsafe",
+            "test",
+            20,
+        )
+        .unwrap();
+        let paths = [
+            &config.paths.job_tmp_root,
+            &config.paths.attempt_objects_root,
+        ]
+        .map(|root| std::path::Path::new(root).join("job-1@1"));
+        for path in &paths {
+            std::fs::create_dir_all(path).unwrap();
+            thala_daemon::platform::unix::set_owner(path, 24100, 24100).unwrap();
+            std::fs::write(path.join("marker"), b"scene").unwrap();
+        }
+        let mut command = Command::new("/bin/sleep");
+        command
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        thala_daemon::platform::unix::apply_container_job_credentials(&mut command, 24100, 24100);
+        let mut child = command.spawn().unwrap();
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(paths.iter().all(|p| p.join("marker").is_file()));
+        let count = || -> i64 {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM isolation_incident_cleanups",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(count(), 0);
+        thala_store::write::resolve_isolation_incident(
+            &connection,
+            &incident,
+            "retry",
+            "owner retry",
+            30,
+            60,
+        )
+        .unwrap();
+        let mut status = None;
+        for _ in 0..3 {
+            thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+            if status.is_none() {
+                status = child.try_wait().unwrap();
+            }
+            if thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(status.expect("程序仍在執行").signal(), Some(9));
+        assert_eq!(count(), 1);
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+        assert!(paths.iter().all(|p| !p.exists()));
+    }
+
     #[cfg(feature = "test-support")]
     #[test]
     #[ignore = "需要 Linux root、CI 池帳號與 Core；只在主機第 14 步與 CI root-mode 步驟執行"]
@@ -1601,7 +1712,7 @@ mod m4_wp8 {
         setup_deployment(DeploymentKind::Container)
     }
 
-    fn setup_deployment(
+    pub(super) fn setup_deployment(
         deployment: DeploymentKind,
     ) -> (common::TestRuntime, DaemonConfig, StoreConnectionReceipt) {
         assert!(

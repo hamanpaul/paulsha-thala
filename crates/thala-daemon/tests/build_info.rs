@@ -375,6 +375,16 @@ fn s17c_1_build_script_marks_dirty_tree_unknown_even_with_external_revision() {
 for arg in "$@"; do
   case "$arg" in type=local,dest=*) dest="${arg#type=local,dest=}"; printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}' > "$dest/build-info.json"; exit 0;; esac
 done
+case "$1" in
+  image) printf '%s\n' '{"thala.daemon-protocol":"1","thala.monitor-wire":"3","thala.schema-range":"5..=6"}'; exit 0;;
+  run) case "$*" in *--build-info*) printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}';; *) printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_version":6}';; esac; exit 0;;
+  tag) exit 0;;
+esac
+previous=""
+for arg in "$@"; do
+  if [ "$previous" = --iidfile ]; then printf 'sha256:fixture\n' > "$arg"; fi
+  previous="$arg"
+done
 printf '%s\n' "$@" > "$WP4A1_DOCKER_ARGS"
 "#,
     )

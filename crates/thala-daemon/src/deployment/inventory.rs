@@ -1,5 +1,6 @@
 //! 本部署以設定的 UID 與主要 GID 對回 NSS；空成員群組視為本部署。
-//! 本切片尚未接線；b1b 處理容器與程序，b2 處理檔案，b3 負責接線。
+//! 容器對映與程序以部署 cgroup 對回；保留對映一律屬於外部。
+//! 本切片尚未接線；b2 處理檔案，b3 負責接線。
 #![cfg(target_os = "linux")]
 
 use super::{IncompleteReason, InventorySourceOutcome, ResourceKind, ResourceRecord};
@@ -417,5 +418,334 @@ mod tests {
         assert!(records
             .iter()
             .any(|r| r.kind == ResourceKind::Uid(23001) && !r.ours));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod process_inventory_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn mapping_and_process_are_reconciled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc = tmp.path().join("proc");
+        let pid = proc.join("123");
+        fs::create_dir_all(&pid).unwrap();
+        fs::write(pid.join("uid_map"), "0 23001 1\n").unwrap();
+        fs::write(pid.join("gid_map"), "0 0 4294967295\n").unwrap();
+        fs::write(pid.join("cgroup"), "0::/deployment/child\n").unwrap();
+        fs::write(pid.join("status"), "State:\tS\nUid:\t23001 23001 23001 23001\nGid:\t23004 23004 23004 23004\nGroups:\t23004\n").unwrap();
+        fs::write(
+            pid.join("stat"),
+            "123 (test) S 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 42\n",
+        )
+        .unwrap();
+        let facts = DeploymentFacts {
+            uid_gids: [(23001, [23004].into_iter().collect())]
+                .into_iter()
+                .collect(),
+            gids: [23004].into_iter().collect(),
+            cgroup: Some("/deployment".into()),
+        };
+        let mappings = collect_container_mappings(
+            &facts,
+            &proc,
+            &tmp.path().join("subuid"),
+            &tmp.path().join("subgid"),
+        );
+        assert!(
+            matches!(mappings, InventorySourceOutcome::Complete(ref r) if r.len() == 1 && r[0].ours)
+        );
+        let processes = collect_processes(&facts, &proc);
+        assert!(
+            matches!(processes, InventorySourceOutcome::Complete(ref r) if r.iter().any(|x| x.ours && x.label.contains("123") && x.label.contains("42")))
+        );
+    }
+}
+
+fn inventory_error(e: io::Error) -> IncompleteReason {
+    if e.kind() == io::ErrorKind::PermissionDenied {
+        IncompleteReason::PermissionDenied
+    } else {
+        IncompleteReason::Other(format!("盤點讀取失敗：{}", e.kind()))
+    }
+}
+
+fn process_dirs(root: &Path) -> Result<Vec<PathBuf>, IncompleteReason> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(inventory_error)? {
+        let entry = entry.map_err(inventory_error)?;
+        if entry.file_name().to_string_lossy().parse::<u32>().is_ok() {
+            paths.push(entry.path());
+        }
+    }
+    Ok(paths)
+}
+
+fn mapping(start: u32, count: u32, facts: &DeploymentFacts, uid: bool) -> Option<ResourceKind> {
+    let end = start.saturating_add(count - 1);
+    let matches = if uid {
+        facts.uid_gids.keys().any(|id| (start..=end).contains(id))
+    } else {
+        facts.gids.iter().any(|id| (start..=end).contains(id))
+    };
+    matches.then_some(ResourceKind::Mapping { start, end })
+}
+
+fn group_ours(facts: &DeploymentFacts, path: &Path) -> Result<bool, IncompleteReason> {
+    let group = facts
+        .cgroup
+        .as_ref()
+        .ok_or_else(|| IncompleteReason::Other("無法判定部署 cgroup".into()))?;
+    let text = std::fs::read_to_string(path).map_err(inventory_error)?;
+    let process = crate::uid_lease::direct_process::parse_cgroup(&text)
+        .ok_or_else(|| IncompleteReason::Other("無法判定程序 cgroup".into()))?;
+    Ok(crate::uid_lease::direct_process::cgroup_contains(
+        group, &process,
+    ))
+}
+
+/// 收集執行中的對映及保留的 subuid／subgid。
+pub fn collect_container_mappings(
+    facts: &DeploymentFacts,
+    proc_root: &Path,
+    subuid: &Path,
+    subgid: &Path,
+) -> InventorySourceOutcome {
+    fn scan(
+        facts: &DeploymentFacts,
+        proc_root: &Path,
+        subuid: &Path,
+        subgid: &Path,
+    ) -> Result<Vec<ResourceRecord>, IncompleteReason> {
+        let mut records = Vec::new();
+        for dir in process_dirs(proc_root)? {
+            let result = (|| -> Result<Vec<ResourceRecord>, IncompleteReason> {
+                let mut found = Vec::new();
+                for (file, uid) in [("uid_map", true), ("gid_map", false)] {
+                    let text = std::fs::read_to_string(dir.join(file)).map_err(inventory_error)?;
+                    if text.trim().is_empty() {
+                        return Err(IncompleteReason::UnrecognizedContainerMapping);
+                    }
+                    for line in text.lines() {
+                        let nums: Vec<u32> = line
+                            .split_whitespace()
+                            .map(str::parse)
+                            .collect::<Result<_, _>>()
+                            .map_err(|_| IncompleteReason::UnrecognizedContainerMapping)?;
+                        if nums.len() != 3 || nums[2] == 0 {
+                            return Err(IncompleteReason::UnrecognizedContainerMapping);
+                        }
+                        if nums == [0, 0, u32::MAX] {
+                            continue;
+                        }
+                        if let Some(kind) = mapping(nums[1], nums[2], facts, uid) {
+                            found.push(kind);
+                        }
+                    }
+                }
+                if found.is_empty() {
+                    return Ok(vec![]);
+                }
+                let ours = group_ours(facts, &dir.join("cgroup"))?;
+                Ok(found
+                    .into_iter()
+                    .map(|kind| {
+                        ResourceRecord::new(
+                            kind,
+                            format!("程序 {} 對映", dir.file_name().unwrap().to_string_lossy()),
+                            ours,
+                        )
+                    })
+                    .collect())
+            })();
+            match result {
+                Ok(items) => records.extend(items),
+                Err(IncompleteReason::Other(ref s)) if !dir.exists() && !s.is_empty() => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        for (path, uid) in [(subuid, true), (subgid, false)] {
+            let text = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(inventory_error(e)),
+            };
+            for line in text.lines() {
+                let fields: Vec<_> = line.split(':').collect();
+                if fields.len() != 3 || fields[0].is_empty() {
+                    return Err(IncompleteReason::UnrecognizedContainerMapping);
+                }
+                let start: u32 = fields[1]
+                    .parse()
+                    .map_err(|_| IncompleteReason::UnrecognizedContainerMapping)?;
+                let count: u32 = fields[2]
+                    .parse()
+                    .map_err(|_| IncompleteReason::UnrecognizedContainerMapping)?;
+                if count == 0 {
+                    return Err(IncompleteReason::UnrecognizedContainerMapping);
+                }
+                if let Some(kind) = mapping(start, count, facts, uid) {
+                    records.push(ResourceRecord::new(kind, "保留容器對映", false));
+                }
+            }
+        }
+        Ok(records)
+    }
+    match scan(facts, proc_root, subuid, subgid) {
+        Ok(r) => InventorySourceOutcome::Complete(r),
+        Err(e) => InventorySourceOutcome::Incomplete(e),
+    }
+}
+
+/// 收集符合設定識別碼的程序與其 identity。
+pub fn collect_processes(facts: &DeploymentFacts, proc_root: &Path) -> InventorySourceOutcome {
+    fn scan(facts: &DeploymentFacts, root: &Path) -> Result<Vec<ResourceRecord>, IncompleteReason> {
+        let mut records = Vec::new();
+        for dir in process_dirs(root)? {
+            let result = (|| -> io::Result<(String, String)> {
+                Ok((
+                    std::fs::read_to_string(dir.join("status"))?,
+                    std::fs::read_to_string(dir.join("stat"))?,
+                ))
+            })();
+            let (status, stat) = match result {
+                Ok(v) => v,
+                Err(e) if crate::isolation_run::proc_entry_vanished(&e) => continue,
+                Err(e) => return Err(inventory_error(e)),
+            };
+            let mut uid = None;
+            let mut gid = None;
+            let mut groups = None;
+            let mut state = None;
+            for line in status.lines() {
+                if let Some((key, value)) = line.split_once(':') {
+                    match key {
+                        "Uid" | "Gid" | "Groups" => {
+                            let values: Vec<u32> = value
+                                .split_whitespace()
+                                .map(str::parse)
+                                .collect::<Result<_, _>>()
+                                .map_err(|_| {
+                                    IncompleteReason::Other("程序 status 格式錯誤".into())
+                                })?;
+                            if key != "Groups" && values.len() != 4 {
+                                return Err(IncompleteReason::Other("程序 status 格式錯誤".into()));
+                            }
+                            match key {
+                                "Uid" => uid = Some(values),
+                                "Gid" => gid = Some(values),
+                                _ => groups = Some(values),
+                            }
+                        }
+                        "State" => state = value.split_whitespace().next(),
+                        _ => {}
+                    }
+                }
+            }
+            let bad = || IncompleteReason::Other("程序 status 格式錯誤".into());
+            let mut found = BTreeSet::new();
+            for id in uid.ok_or_else(bad)? {
+                if facts.uid_gids.contains_key(&id) {
+                    found.insert((true, id));
+                }
+            }
+            for id in gid
+                .ok_or_else(bad)?
+                .into_iter()
+                .chain(groups.ok_or_else(bad)?)
+            {
+                if facts.gids.contains(&id) {
+                    found.insert((false, id));
+                }
+            }
+            let state = state.ok_or_else(bad)?;
+            if found.is_empty() {
+                continue;
+            }
+            if state == "Z" {
+                return Err(IncompleteReason::Other("殭屍程序無法對回".into()));
+            }
+            let start = stat
+                .rsplit_once(')')
+                .and_then(|(_, s)| s.split_whitespace().nth(19))
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| IncompleteReason::Other("程序 stat 格式錯誤".into()))?;
+            let ours = match group_ours(facts, &dir.join("cgroup")) {
+                Ok(v) => v,
+                Err(IncompleteReason::Other(_)) if !dir.exists() => continue,
+                Err(e) => return Err(e),
+            };
+            for (is_uid, id) in found {
+                let kind = if is_uid {
+                    ResourceKind::Uid(id)
+                } else {
+                    ResourceKind::Gid(id)
+                };
+                records.push(ResourceRecord::new(
+                    kind,
+                    format!(
+                        "程序 {} start time {start}",
+                        dir.file_name().unwrap().to_string_lossy()
+                    ),
+                    ours,
+                ));
+            }
+        }
+        Ok(records)
+    }
+    match scan(facts, proc_root) {
+        Ok(r) => InventorySourceOutcome::Complete(r),
+        Err(e) => InventorySourceOutcome::Incomplete(e),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod real_process_inventory_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    #[ignore = "需要 Linux root、CI 帳號 23001／群組 23004 與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn real_proc_cgroup_identity() {
+        let group = crate::uid_lease::direct_process::deployment_cgroup_at(Path::new("/proc"))
+            .expect("需要非根 cgroup v2");
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .uid(23001)
+            .gid(23004)
+            .spawn()
+            .unwrap();
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let pid = child.id();
+        let _ = &mut child;
+        let _reap = Reap(child);
+        let mut facts = DeploymentFacts {
+            uid_gids: [(23001, [23004].into_iter().collect())]
+                .into_iter()
+                .collect(),
+            gids: [23004].into_iter().collect(),
+            cgroup: Some(group),
+        };
+        for ours in [true, false] {
+            if !ours {
+                facts.cgroup = Some("/nonexistent-thala-test-cgroup".into());
+            }
+            let InventorySourceOutcome::Complete(records) =
+                collect_processes(&facts, Path::new("/proc"))
+            else {
+                panic!("程序盤點不完整")
+            };
+            assert!(records.iter().any(|r| r.kind == ResourceKind::Uid(23001)
+                && r.ours == ours
+                && r.label.contains(&format!("程序 {pid} "))));
+        }
     }
 }

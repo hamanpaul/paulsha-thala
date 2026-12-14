@@ -2,8 +2,10 @@ use super::{IncompleteReason, InventorySourceOutcome, ResourceKind, ResourceReco
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 // 核心虛擬檔案系統不代表持久檔案；其他類型仍須盤點。
@@ -235,9 +237,22 @@ pub fn collect_file_owners(
     let scan = || -> Result<Vec<ResourceRecord>, IncompleteReason> {
         let mut records = Vec::new();
         for root in &roots {
-            let mut stack = vec![root.clone()];
-            let mut root_device = None;
-            while let Some(path) = stack.pop() {
+            if owned.iter().any(|own| root.starts_with(own)) {
+                continue;
+            }
+            // 每個元件都從已開啟的父目錄開啟，禁止跟隨連結。
+            let mut directory = open_directory(Path::new("/")).map_err(file_io_error)?;
+            for component in root.components().skip(1) {
+                if Instant::now() >= deadline {
+                    return Err(IncompleteReason::Timeout);
+                }
+                directory = open_directory(&fd_path(&directory).join(component.as_os_str()))
+                    .map_err(file_io_error)?;
+            }
+            let root_meta = directory.metadata().map_err(file_io_error)?;
+            let root_device = root_meta.dev();
+            let mut stack = vec![(root.clone(), None, Some(directory))];
+            while let Some((path, parent, opened)) = stack.pop() {
                 if Instant::now() >= deadline {
                     return Err(IncompleteReason::Timeout);
                 }
@@ -246,18 +261,20 @@ pub fn collect_file_owners(
                 {
                     continue;
                 }
-                let meta = match fs::symlink_metadata(&path) {
-                    Ok(m) => m,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(file_io_error(e)),
-                };
-                // 掛載清單是主要邊界；不同 st_dev 可偵測未列入清單的掛載。
-                if let Some(dev) = root_device {
-                    if meta.dev() != dev {
-                        return Err(invalid("偵測到未列入清單的掛載"));
-                    }
+                let access = parent.as_ref().map(|p: &Arc<fs::File>| {
+                    fd_path(p).join(path.file_name().expect("子項必有名稱"))
+                });
+                let meta = if let Some(directory) = &opened {
+                    directory.metadata().map_err(file_io_error)?
                 } else {
-                    root_device = Some(meta.dev());
+                    match fs::symlink_metadata(access.as_ref().expect("子項必有父目錄")) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(file_io_error(e)),
+                    }
+                };
+                if meta.dev() != root_device {
+                    return Err(invalid("偵測到未列入清單的掛載"));
                 }
                 let kind = if meta.file_type().is_symlink() {
                     "symlink"
@@ -284,17 +301,30 @@ pub fn collect_file_owners(
                     ));
                 }
                 if meta.is_dir() {
-                    let entries = match fs::read_dir(&path) {
-                        Ok(e) => e,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                        Err(e) => return Err(file_io_error(e)),
+                    let directory = match opened {
+                        Some(d) => d,
+                        None => match open_directory(access.as_ref().expect("子項必有路徑")) {
+                            Ok(d) => d,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(file_io_error(e)),
+                        },
                     };
+                    let actual = directory.metadata().map_err(file_io_error)?;
+                    if (meta.dev(), meta.ino()) != (actual.dev(), actual.ino()) {
+                        return Err(invalid("走訪期間目錄已變更"));
+                    }
+                    let entries = fs::read_dir(fd_path(&directory)).map_err(file_io_error)?;
+                    let directory = Arc::new(directory);
                     for entry in entries {
                         if Instant::now() >= deadline {
                             return Err(IncompleteReason::Timeout);
                         }
                         match entry {
-                            Ok(e) => stack.push(e.path()),
+                            Ok(e) => stack.push((
+                                path.join(e.file_name()),
+                                Some(directory.clone()),
+                                None,
+                            )),
                             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                             Err(e) => return Err(file_io_error(e)),
                         }
@@ -312,6 +342,17 @@ pub fn collect_file_owners(
         Ok(records) => InventorySourceOutcome::Complete(records),
         Err(reason) => InventorySourceOutcome::Incomplete(reason),
     })
+}
+
+fn fd_path(directory: &fs::File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+}
+
+fn open_directory(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
 }
 
 fn file_io_error(error: io::Error) -> IncompleteReason {
@@ -368,6 +409,32 @@ mod mount_tests {
             "{id} {parent} 0:1 / {} rw - {kind} source rw\n",
             path.display().to_string().replace(' ', "\\040")
         )
+    }
+    #[test]
+    fn rejects_symlink_in_mount_root_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(outside.path().join("sub")).unwrap();
+        fs::write(outside.path().join("sub/marker"), b"x").unwrap();
+        symlink(outside.path(), tmp.path().join("alias")).unwrap();
+        let mounts = FileOwnerMountFacts::from_roots(vec![tmp.path().join("alias/sub")]).unwrap();
+        assert!(matches!(
+            scan(&mounts, &[], 0, 0),
+            InventorySourceOutcome::Incomplete(_)
+        ));
+    }
+    #[test]
+    fn replaced_directory_symlink_cannot_be_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let child = tmp.path().join("child");
+        fs::create_dir(&child).unwrap();
+        let parent = open_directory(tmp.path()).unwrap();
+        let access = fd_path(&parent).join("child");
+        assert!(fs::symlink_metadata(&access).unwrap().is_dir());
+        fs::rename(&child, tmp.path().join("old")).unwrap();
+        symlink(outside.path(), &child).unwrap();
+        assert!(open_directory(&access).is_err());
     }
     #[test]
     fn mount_validation_respects_deadline() {

@@ -153,13 +153,19 @@ pub fn file_owner_mounts(
     // 以 parent ID 驗證巢狀掛載是否仍在可見祖先之下；被較晚祖先遮蔽則拒絕。
     let parents: BTreeMap<_, _> = mounts.iter().map(|m| (m.id, m.parent)).collect();
     for mount in &mounts {
-        for ancestor in mounts
-            .iter()
-            .filter(|a| a.path != mount.path && mount.path.starts_with(&a.path))
-        {
+        for ancestor in &mounts {
+            if Instant::now() >= deadline {
+                return Err(IncompleteReason::Timeout);
+            }
+            if ancestor.path == mount.path || !mount.path.starts_with(&ancestor.path) {
+                continue;
+            }
             let mut current = mount.parent;
             let mut seen = BTreeSet::new();
             while current != ancestor.id && seen.insert(current) {
+                if Instant::now() >= deadline {
+                    return Err(IncompleteReason::Timeout);
+                }
                 match parents.get(&current) {
                     Some(parent) => current = *parent,
                     None => break,
@@ -196,14 +202,18 @@ pub fn file_owner_mounts(
             return Err(IncompleteReason::OfflineStorage);
         }
     }
-    Ok(FileOwnerMountFacts {
+    let result = FileOwnerMountFacts {
         boundaries: paths,
         roots: mounts
             .into_iter()
             .filter(|m| m.kind != "autofs" && !VIRTUAL_FILESYSTEMS.contains(&m.kind.as_str()))
             .map(|m| m.path)
             .collect(),
-    })
+    };
+    if Instant::now() >= deadline {
+        return Err(IncompleteReason::Timeout);
+    }
+    Ok(result)
 }
 
 /// 逐一盤點注入的掛載根；設定錯誤以 Err 回報。
@@ -358,6 +368,23 @@ mod mount_tests {
             "{id} {parent} 0:1 / {} rw - {kind} source rw\n",
             path.display().to_string().replace(' ', "\\040")
         )
+    }
+    #[test]
+    fn mount_validation_respects_deadline() {
+        let mut info = mount(1, 0, Path::new("/synthetic"), "ext4");
+        for id in 2..=15_001 {
+            info.push_str(&mount(
+                id,
+                1,
+                &PathBuf::from(format!("/synthetic/m{id}")),
+                "ext4",
+            ));
+        }
+        let start = Instant::now();
+        assert_eq!(
+            file_owner_mounts(&info, None, start + Duration::from_secs(1)).unwrap_err(),
+            IncompleteReason::Timeout
+        );
     }
     fn scan(
         mounts: &FileOwnerMountFacts,

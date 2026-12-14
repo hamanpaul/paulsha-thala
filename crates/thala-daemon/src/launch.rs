@@ -6675,6 +6675,235 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_pi_credentials_come_from_cache() {
+        use crate::platform::{LaunchError, ProcessTreePort};
+        use std::cell::RefCell;
+        use std::process::Child;
+        use std::time::Duration;
+        use thala_domain::agent::HarnessKind;
+        use thala_domain::budget::{
+            Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units,
+        };
+        use thala_domain::ids::{BudgetId, LedgerEntryId, Seq};
+        use thala_domain::job::{
+            JobIsolation, LaunchRecord, ProcessFacts, RuntimeRecord, UidPoolKind,
+        };
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        struct Capture(
+            RefCell<Option<LaunchRecord>>,
+            std::path::PathBuf,
+            RefCell<Option<bool>>,
+            bool,
+            bool,
+        );
+        impl ProcessTreePort for Capture {
+            fn spawn_wrapper(
+                &self,
+                _: &str,
+                _: &str,
+                launch: &LaunchRecord,
+            ) -> Result<Child, LaunchError> {
+                *self.0.borrow_mut() = Some(launch.clone());
+                let key = if self.3 { "pi/vertex-key" } else { "pi/key" };
+                let expected_workspace = self.4.then_some(b"cache".as_slice());
+                *self.2.borrow_mut() = Some(
+                    fs::read(self.1.join(key)).ok().as_deref() == Some(b"cache")
+                        && fs::read(self.1.join("pi/workspace-id")).ok().as_deref()
+                            == expected_workspace
+                        && (!self.3 || !self.1.join("pi/custom-key").exists()),
+                );
+                Err(LaunchError::Spawn("synthetic".into()))
+            }
+            fn probe(&self, _: &RuntimeRecord) -> ProcessFacts {
+                panic!("unexpected probe")
+            }
+            fn nonce_process_exists(&self, _: &str, _: &LaunchRecord) -> Option<bool> {
+                panic!("unexpected probe")
+            }
+            fn kill_tree(&self, _: &RuntimeRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("unexpected kill")
+            }
+            fn kill_by_nonce(&self, _: &LaunchRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("unexpected kill")
+            }
+        }
+        for (vertex, workspace_cached) in [(false, false), (false, true), (true, false)] {
+            let enabled = false;
+            let isolation = JobIsolation::SameUidOptIn;
+            let inaccessible = false;
+            let pools = BTreeMap::from([(UidPoolKind::Planner, vec![(39_971, 39_971)])]);
+            let temp = tempfile::tempdir().unwrap();
+            let mut config = test_config(temp.path(), DeploymentKind::Local);
+            config.managed_release = true;
+            let (uid, gid) = crate::platform::unix::current_uid_gid();
+            config.core_uid = Some((uid, gid));
+            config.persona_uids.insert(
+                Persona::Planner,
+                if inaccessible {
+                    (39_970, 39_970)
+                } else {
+                    (uid, gid)
+                },
+            );
+            config.uid_pools = pools;
+            config
+                .inherited_env
+                .insert("PATH".into(), "/usr/bin:/bin".into());
+            config.harness_executables.insert(
+                HarnessKind::Pi,
+                temp.path().join("codex").display().to_string(),
+            );
+            let mut table: crate::agents::HarnessCommandTable =
+                serde_json::from_str(include_str!("../harness/pi.json")).unwrap();
+            table.dispatch_enabled = true;
+            table.skill_support = thala_domain::agent::SkillSupport::Unknown;
+            table.skill_usage_reporting = false;
+            let key = if vertex { "pi/custom-key" } else { "pi/key" };
+            config.api_profiles = serde_json::from_value(serde_json::json!([{
+                "profile": "test", "endpoint": if vertex { "google_vertex" } else { "anthropic" },
+                "base_url": "https://example.invalid", "models": ["model"], "key_file": key,
+                "unit_kind": "kilo_tokens", "reserve_units_per_job": 1, "budget_version": 1
+            }]))
+            .unwrap();
+            config.harness_tables = vec![table.clone()];
+            for (root, bytes) in [
+                (&config.paths.credential_source_home, b"source".as_slice()),
+                (&config.paths.credential_cache_dir, b"cache".as_slice()),
+            ] {
+                let path = Path::new(root).join(key);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+
+            fs::write(
+                Path::new(&config.paths.credential_source_home).join("pi/workspace-id"),
+                b"source",
+            )
+            .unwrap();
+            if workspace_cached {
+                fs::write(
+                    Path::new(&config.paths.credential_cache_dir).join("pi/workspace-id"),
+                    b"cache",
+                )
+                .unwrap();
+            }
+
+            let connection =
+                thala_store::connection::open_path(&temp.path().join("state.db")).expect("store");
+            let mut facts = ClaimFactsBuilder::new("claim-cdx6-launch").build();
+            let plan = facts.plan.as_mut().expect("plan");
+            let skill_list_digest = plan.skill_list_digest;
+            let stage = &mut plan.stages[0];
+            stage.persona = Persona::Planner;
+            let job = Job {
+                r#ref: JobRef {
+                    job: JobId::from("job-cdx6-launch"),
+                    attempt: 1,
+                },
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: Persona::Planner,
+                agent_model: AgentModel {
+                    harness: "pi".into(),
+                    model: "model".into(),
+                },
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: InputManifest {
+                    child_inputs: Default::default(),
+                    skill_list_digest,
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                },
+                reservation: ReservationId::from("res-cdx6-launch"),
+                generation: 1,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            facts.authorization.same_uid_opt_in = true;
+            facts.authorization.max_concurrent_jobs_global = 8;
+            facts.authorization.max_concurrent_jobs_per_subscription = 8;
+            if !facts
+                .authorization
+                .allowed_agent_models
+                .contains(&job.agent_model)
+            {
+                facts
+                    .authorization
+                    .allowed_agent_models
+                    .push(job.agent_model.clone());
+            }
+            facts.budgets.push(
+                Budget::new(
+                    BudgetId::from("budget-cdx6-launch"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(10),
+                )
+                .expect("budget"),
+            );
+            facts.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from("reserve-cdx6-launch"),
+                budget: BudgetId::from("budget-cdx6-launch"),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Reserve,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(1),
+            });
+            facts.jobs.push(job);
+            let facts = write_claim_facts_fixture(&connection, &facts).expect("persist fixture");
+            let job = facts.jobs.last().expect("job").clone();
+
+            let _owner_guard = super::override_container_root_owner_for_test(Some((uid, gid)));
+            let _lease_guard = super::override_local_uid_lease_for_test(Some(enabled));
+            let process_tree = Capture(
+                RefCell::new(None),
+                Path::new(&config.paths.job_home_root).join("job-cdx6-launch@1"),
+                RefCell::new(None),
+                vertex,
+                workspace_cached,
+            );
+            let mut wrappers = Vec::new();
+            let mut doctor = Vec::new();
+            let _result = super::launch_one_inner(
+                &config,
+                &connection,
+                "runtime-cdx6",
+                isolation,
+                &job,
+                &facts,
+                Some(&table),
+                &mut doctor,
+                &mut wrappers,
+                &process_tree,
+                Duration::from_millis(1),
+            );
+            let spawned = process_tree.0.borrow().is_some();
+            assert_eq!(
+                spawned,
+                enabled || !inaccessible,
+                "spawn: {spawned}, result: {_result:?}, doctor: {doctor:?}"
+            );
+            if spawned {
+                assert_eq!(*process_tree.2.borrow(), Some(true));
+                let grants =
+                    thala_store::facts::load_credential_grants(&connection, Some(&job.r#ref))
+                        .unwrap();
+                assert_eq!(!grants.is_empty(), enabled);
+            }
+        }
+    }
+
     #[test]
     fn leased_launch_requires_active_identity() {
         let temp = tempfile::tempdir().unwrap();

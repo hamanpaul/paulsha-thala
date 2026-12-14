@@ -36,14 +36,15 @@ where
         if Instant::now() >= deadline {
             return InventorySourceOutcome::Incomplete(IncompleteReason::Timeout);
         }
-        let line = match lookup(db, id, deadline) {
+        let result = lookup(db, id, deadline);
+        if Instant::now() >= deadline {
+            return InventorySourceOutcome::Incomplete(IncompleteReason::Timeout);
+        }
+        let line = match result {
             Ok(Some(line)) => line,
             Ok(None) => continue,
             Err(e) => return InventorySourceOutcome::Incomplete(e),
         };
-        if Instant::now() >= deadline {
-            return InventorySourceOutcome::Incomplete(IncompleteReason::Timeout);
-        }
         let fields: Vec<_> = line.trim_end_matches('\n').split(':').collect();
         let expected = if db == "passwd" { 7 } else { 4 };
         if fields.len() != expected

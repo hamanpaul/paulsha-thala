@@ -2473,6 +2473,74 @@ fn s11_12_container_refresh_agents_requires_daemon_and_never_executes_in_cli() {
 }
 
 #[test]
+fn managed_local_refresh_agents_requires_daemon() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::cli::config(&runtime).unwrap();
+    common::cli::configure_fake_discovery(&runtime, &mut config, &serde_json::json!({})).unwrap();
+    config.managed_release = true;
+    let output = common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"]).unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daemon 未就緒"));
+    assert!(common::discovery::argv_log(&runtime).unwrap().is_empty());
+}
+
+#[test]
+fn managed_local_refresh_agents_waits_for_daemon_success() {
+    use thala_domain::release::RefreshKind;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::cli::config(&runtime).unwrap();
+    common::cli::configure_fake_discovery(&runtime, &mut config, &serde_json::json!({})).unwrap();
+    config.managed_release = true;
+    common::initialize_test_store(&config).unwrap();
+    fs::write(
+        Path::new(&config.paths.state_dir).join("daemon-ready.json"),
+        b"{}",
+    )
+    .unwrap();
+    let writer = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    thread::scope(|scope| {
+        let child = scope.spawn(|| {
+            common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"]).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let requested = loop {
+            if thala_store::facts::load_refresh_freshness(&writer)
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row.kind == RefreshKind::AgentDiscovery
+                        && row.last_error.as_deref() == Some("manual agent refresh requested")
+                })
+            {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        if requested {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            thala_store::write::record_refresh_freshness(
+                &writer,
+                RefreshKind::AgentDiscovery,
+                now,
+                None,
+            )
+            .unwrap();
+        }
+        let output = child.join().unwrap();
+        assert!(requested, "CLI 未送出刷新請求：{output:?}");
+        assert!(output.status.success(), "{output:?}");
+        assert!(common::discovery::argv_log(&runtime).unwrap().is_empty());
+    });
+}
+
+#[test]
 fn m5_r101_c2_decide_rejects_stale_view_exhausted_blocked_question() {
     use thala_domain::ids::StageId;
     use thala_domain::next_step::{BlockedReason, Question};

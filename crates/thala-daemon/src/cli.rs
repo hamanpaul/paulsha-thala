@@ -1789,7 +1789,8 @@ fn refresh_agent_snapshots(
     if config.harness_tables.is_empty() {
         return Err(CliError::Input("設定檔沒有 agent command table"));
     }
-    if config.deployment == crate::config::DeploymentKind::Local {
+    if config.deployment == crate::config::DeploymentKind::Local && !config.seeds_builtin_release()
+    {
         return refresh_local_agent_snapshots(config, connection, environment);
     }
     let requested_unix = unix_now();
@@ -1848,7 +1849,7 @@ fn refresh_agent_snapshots(
     }
 }
 
-/// Local refresh retains the M3 CLI path; container credentials remain daemon-owned.
+/// 非受管 Local 保留 M3 CLI 刷新路徑；受管部署由 daemon 處理認證。
 fn refresh_local_agent_snapshots(
     config: &DaemonConfig,
     connection: &Connection,

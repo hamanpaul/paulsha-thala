@@ -417,17 +417,18 @@ fn managed_probe_identity(config: &DaemonConfig, root: bool) -> io::Result<Probe
 // 由 a3dockerrootprobe-b 接線。
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
-fn managed_uid_probe<'a>(
-    targets: &'a managed_probe::Targets,
+fn managed_uid_probe(
+    targets: &managed_probe::Targets,
     deadline: Instant,
     record: &mut ProbeRecorder<'_>,
     identity: (u32, u32),
-    run: impl FnOnce(u32, u32, Box<dyn FnOnce() -> io::Result<bool> + 'a>) -> io::Result<bool>,
+    run: impl FnOnce(u32, u32, Box<dyn FnOnce() -> io::Result<bool>>) -> io::Result<bool>,
 ) -> io::Result<bool> {
     if !targets.unix.is_empty() {
         // fork 的子程序只連 socket 並回傳結果；不可輸出、取鎖、存取狀態或 panic。
+        let paths = targets.unix.clone();
         let operation = move || {
-            for path in &targets.unix {
+            for path in &paths {
                 if unix_socket_connect::connect(path, deadline)? {
                     return Ok(true);
                 }

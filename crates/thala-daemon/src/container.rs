@@ -377,6 +377,78 @@ fn managed_local_needs_probe(deployment: DeploymentKind, managed: bool, root: bo
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeIdentity {
+    None,
+    Daemon,
+    Uid(u32, u32),
+}
+
+// 由 a3dockerrootprobe-b 接線。
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+fn managed_probe_identity(config: &DaemonConfig, root: bool) -> io::Result<ProbeIdentity> {
+    let managed = is_managed(config);
+    if managed_local_needs_probe(config.deployment, managed, root) {
+        return Ok(ProbeIdentity::Daemon);
+    }
+    if config.deployment != DeploymentKind::Local || !managed || !root {
+        return Ok(ProbeIdentity::None);
+    }
+    let (uid, gid) = config
+        .release_probe_uid
+        .ok_or_else(|| io::Error::other("release_probe_uid required"))?;
+    if uid == 0
+        || gid == 0
+        || config.core_uid.is_some_and(|c| c.0 == uid)
+        || config.persona_uids.values().any(|c| c.0 == uid)
+        || config.discovery_uid.is_some_and(|c| c.0 == uid)
+        || config.forge_uid.is_some_and(|c| c.0 == uid)
+        || config.uid_pools.values().flatten().any(|c| c.0 == uid)
+    {
+        return Err(io::Error::other(
+            "release_probe_uid identity must be separate",
+        ));
+    }
+    Ok(ProbeIdentity::Uid(uid, gid))
+}
+
+// 由 a3dockerrootprobe-b 接線。
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+fn managed_uid_probe<'a>(
+    targets: &'a managed_probe::Targets,
+    deadline: Instant,
+    record: &mut ProbeRecorder<'_>,
+    identity: (u32, u32),
+    run: impl FnOnce(u32, u32, Box<dyn FnOnce() -> io::Result<bool> + 'a>) -> io::Result<bool>,
+) -> io::Result<bool> {
+    if !targets.unix.is_empty() {
+        // fork 的子程序只連 socket 並回傳結果；不可輸出、取鎖、存取狀態或 panic。
+        let operation = move || {
+            for path in &targets.unix {
+                if unix_socket_connect::connect(path, deadline)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if run(identity.0, identity.1, Box::new(operation))? {
+            return Ok(true);
+        }
+    }
+    managed_probe::probe(
+        &managed_probe::Targets {
+            unix: vec![],
+            tcp: targets.tcp.clone(),
+        },
+        deadline,
+        record,
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn managed_local_targets(
     #[cfg(feature = "test-support")] override_targets: Option<std::ffi::OsString>,
 ) -> io::Result<managed_probe::Targets> {
@@ -2340,5 +2412,189 @@ mod managed_probe_tests {
             &mut |_| Ok(())
         )
         .is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod managed_root_probe_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::net::TcpListener;
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+    fn config() -> DaemonConfig {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().to_str().unwrap();
+        let mut config: DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": {"state_dir":p,"state_db":p,"runtime_root":p,"worktree_root":p,"isolation_root":p,"job_home_root":p,"skill_mount_root":p,"skills_root":p,"skill_cache_root":p,"credential_source_home":p,"monitor_endpoint":p},
+            "repo_dir":p,"harness_tables":[],"persona_uids":{},"core_uid":null,
+            "same_uid_execution_enabled":false,"discovery_concurrency":1,"launch_quota_max_age_secs":0,
+            "job_timeout_secs":{},"gate_timeout_secs":0,"straggler_grace_secs":0,"kill_grace_secs":0,
+            "retention_secs":0,"tick_interval_ms":1,"worktree_capacity":1,
+            "job_git_identity":["Test","test@example.invalid"],"powershell_bin":"pwsh",
+            "inherited_env":{},"toolchain_executables":{}
+        })).unwrap();
+        config.deployment = DeploymentKind::Local;
+        config.managed_release = true;
+        config.release_probe_uid = Some((23012, 23012));
+        config
+    }
+
+    #[test]
+    fn identity_matrix() {
+        let mut c = config();
+        assert_eq!(
+            managed_probe_identity(&c, false).unwrap(),
+            ProbeIdentity::Daemon
+        );
+        assert_eq!(
+            managed_probe_identity(&c, true).unwrap(),
+            ProbeIdentity::Uid(23012, 23012)
+        );
+        c.deployment = DeploymentKind::Container;
+        for root in [false, true] {
+            assert_eq!(
+                managed_probe_identity(&c, root).unwrap(),
+                ProbeIdentity::None
+            );
+        }
+        c.deployment = DeploymentKind::Local;
+        c.managed_release = false;
+        assert_eq!(
+            managed_probe_identity(&c, true).unwrap(),
+            ProbeIdentity::None
+        );
+        c.managed_release = true;
+        for pair in [None, Some((0, 1)), Some((1, 0))] {
+            c.release_probe_uid = pair;
+            assert!(!managed_probe_identity(&c, true)
+                .unwrap_err()
+                .to_string()
+                .is_empty());
+        }
+        c.release_probe_uid = Some((23012, 23012));
+        for field in 0..5 {
+            let mut c = config();
+            match field {
+                0 => c.core_uid = Some((23012, 1)),
+                1 => {
+                    c.persona_uids
+                        .insert(thala_domain::persona::Persona::Builder, (23012, 1));
+                }
+                2 => c.discovery_uid = Some((23012, 1)),
+                3 => c.forge_uid = Some((23012, 1)),
+                _ => {
+                    c.uid_pools
+                        .insert(thala_domain::job::UidPoolKind::Builder, vec![(23012, 1)]);
+                }
+            }
+            assert!(!managed_probe_identity(&c, true)
+                .unwrap_err()
+                .to_string()
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn uid_probe_routes_unix_and_tcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let _unix = UnixListener::bind(&path).unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let calls = Cell::new(0);
+        let records = Cell::new(0);
+        let run = |uid, gid, op: Box<dyn FnOnce() -> io::Result<bool> + '_>| {
+            assert_eq!((uid, gid), (23012, 23012));
+            calls.set(calls.get() + 1);
+            op()
+        };
+        let mut record = |_: &EgressSampleRecord| {
+            records.set(records.get() + 1);
+            Ok(())
+        };
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        let targets = managed_probe::Targets {
+            unix: vec![path],
+            tcp: vec![addr],
+        };
+        assert!(managed_uid_probe(&targets, deadline(), &mut record, (23012, 23012), run).unwrap());
+        assert_eq!((calls.get(), records.get()), (1, 0));
+        let targets = managed_probe::Targets {
+            unix: vec![dir.path().join("missing")],
+            tcp: vec![addr],
+        };
+        assert!(managed_uid_probe(&targets, deadline(), &mut record, (23012, 23012), run).unwrap());
+        assert!(records.get() > 0);
+        drop(tcp);
+        assert!(
+            !managed_uid_probe(&targets, deadline(), &mut record, (23012, 23012), run).unwrap()
+        );
+        let before = records.get();
+        assert!(managed_uid_probe(
+            &targets,
+            deadline(),
+            &mut record,
+            (23012, 23012),
+            |_, _, _| Err(io::Error::other("failed"))
+        )
+        .is_err());
+        assert_eq!(records.get(), before);
+        let targets = managed_probe::Targets {
+            unix: vec![],
+            tcp: vec![addr],
+        };
+        let before = calls.get();
+        assert!(
+            !managed_uid_probe(&targets, deadline(), &mut record, (23012, 23012), run).unwrap()
+        );
+        assert_eq!(calls.get(), before);
+        assert!(
+            managed_uid_probe(&targets, Instant::now(), &mut record, (23012, 23012), run).is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "需要 Linux root；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn root_uid_socket_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("socket");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let targets = managed_probe::Targets {
+            unix: vec![path.clone()],
+            tcp: vec![],
+        };
+        let run = crate::platform::unix::run_as_uid;
+        let probe = || {
+            managed_uid_probe(
+                &targets,
+                Instant::now() + Duration::from_secs(2),
+                &mut |_| Ok(()),
+                (23012, 23012),
+                run,
+            )
+            .unwrap()
+        };
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let gid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Groups:"))
+            .unwrap()
+            .split_whitespace()
+            .filter_map(|g| g.parse::<u32>().ok())
+            .find(|g| *g != 23012)
+            .unwrap_or(0);
+        std::os::unix::fs::chown(&path, None, Some(gid)).unwrap();
+        for (mode, expected) in [(0o666, true), (0o600, false), (0o660, false)] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(probe(), expected);
+        }
+        assert!(managed_probe::probe(
+            &targets,
+            Instant::now() + Duration::from_secs(2),
+            &mut |_| Ok(())
+        )
+        .unwrap());
     }
 }

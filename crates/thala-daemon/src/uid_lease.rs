@@ -227,9 +227,18 @@ fn tick_local_at(
     config: &DaemonConfig,
     proc_root: &Path,
 ) -> io::Result<Vec<DoctorEntry>> {
+    #[cfg(target_os = "linux")]
+    let mut cleanup = LocalUnlaunchedCleanup {
+        connection,
+        config,
+        proc_root,
+        signal: direct_process::signal_process,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut cleanup = LocalUnlaunchedCleanup;
+    let mut entries = clean_unlaunched_incidents(connection, &mut cleanup, unix_now())?;
     let leases = thala_store::facts::load_uid_leases(connection, false)
         .map_err(|error| io::Error::other(error.to_string()))?;
-    let mut entries = Vec::new();
     let has_leases = !leases.is_empty();
     for lease in leases {
         let identity_safe = config
@@ -834,9 +843,8 @@ impl UnlaunchedCleanup for RootUnlaunchedCleanup<'_> {
     }
 }
 
-/// Local 未啟動清理由 a3localincident-b2 接線。
+/// Local 未啟動清理。
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 struct LocalUnlaunchedCleanup<'a, F> {
     connection: &'a Connection,
     config: &'a DaemonConfig,
@@ -890,9 +898,8 @@ where
     }
 }
 
-/// 非 Linux 無法驗證部署 cgroup；由 a3localincident-b2 接線。
+/// 非 Linux 無法驗證部署 cgroup。
 #[cfg(not(target_os = "linux"))]
-#[allow(dead_code)]
 struct LocalUnlaunchedCleanup;
 
 #[cfg(not(target_os = "linux"))]
@@ -4956,6 +4963,34 @@ mod tests {
             now: u64,
         ) -> Vec<DoctorEntry> {
             clean_unlaunched_incidents(connection, cleanup, now).unwrap()
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn local_tick_cleans_resolved_unlaunched_incident() {
+            let directory = tempfile::tempdir().unwrap();
+            let proc_root = directory.path().join("proc");
+            fs::create_dir_all(proc_root.join("self")).unwrap();
+            fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+            let mut config = config_at(directory.path());
+            config.deployment = DeploymentKind::Local;
+            config
+                .uid_pools
+                .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed_unlaunched(&connection);
+            let id = incident(&connection, &job, "launch_prepare");
+            test_set_live_pids(Some(vec![]));
+            tick_local_at(&connection, &config, &proc_root).unwrap();
+            assert!(lease_held(&connection));
+            assert!(cleaned(&connection).is_empty());
+            resolve(&connection, &id);
+            let entries = tick_local_at(&connection, &config, &proc_root).unwrap();
+            assert!(!lease_held(&connection));
+            assert_eq!(cleaned(&connection).len(), 1);
+            assert_eq!(tree_exit_rows(&connection), 0);
+            assert!(!entries.iter().any(|entry| entry.job.as_ref() == Some(&job)));
+            test_set_live_pids(None);
         }
 
         #[cfg(target_os = "linux")]

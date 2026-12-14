@@ -15,6 +15,29 @@ use thala_store::connection::{open_checked, StoreError};
 
 use crate::config::{DaemonConfig, DeploymentKind};
 
+pub(crate) fn managed_missing_marker_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "缺少 volume-set.json；受管 Local UID 不沿用 M3 相容資料庫",
+    )
+}
+
+fn verify_local_missing_marker(connection: &rusqlite::Connection, managed: bool) -> io::Result<()> {
+    if managed {
+        return Err(managed_missing_marker_error());
+    }
+    if thala_store::facts::load_volume_identity(connection)
+        .map_err(store_io)?
+        .is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Local state.db has volume_identity but /state/volume-set.json is missing",
+        ));
+    }
+    Ok(())
+}
+
 /// Startup step 5 (§5.2): initialize only an initializing volume set.
 pub fn open_or_init(
     config: &DaemonConfig,
@@ -29,27 +52,7 @@ pub fn open_or_init(
         VolumeSetVerdict::ResumeInit { key } => key.clone(),
         VolumeSetVerdict::Ready => {
             verify_core_database_ownership(config, false)?;
-            let connection = open_checked(database, &crate::cli::current_schema_range(), true)
-                .map_err(store_io)?;
-            if config.deployment == DeploymentKind::Container {
-                verify_identity(
-                    &connection,
-                    &crate::volume::read_state_key(&config.paths.state_dir)?,
-                )?;
-            } else if let Some(key) = crate::volume::read_local_state_key(
-                Path::new(&config.paths.state_dir),
-                initialization_owner(config)?,
-            )? {
-                verify_identity(&connection, &key)?;
-            } else if thala_store::facts::load_volume_identity(&connection)
-                .map_err(store_io)?
-                .is_some()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Local state.db has volume_identity but /state/volume-set.json is missing",
-                ));
-            }
+            verify_ready_identity(config, managed_local_uid(config)?.is_some())?;
             return Ok(());
         }
         VolumeSetVerdict::Refuse { detail } => {
@@ -103,6 +106,37 @@ pub fn open_or_init(
         )?;
     }
     Ok(())
+}
+
+fn verify_ready_identity(config: &DaemonConfig, managed: bool) -> io::Result<()> {
+    let local_key = if config.deployment == DeploymentKind::Container {
+        None
+    } else {
+        let key = crate::volume::read_local_state_key(
+            Path::new(&config.paths.state_dir),
+            initialization_owner(config)?,
+        )?;
+        if managed && key.is_none() {
+            return Err(managed_missing_marker_error());
+        }
+        key
+    };
+    let connection = open_checked(
+        Path::new(&config.paths.state_db),
+        &crate::cli::current_schema_range(),
+        true,
+    )
+    .map_err(store_io)?;
+    if config.deployment == DeploymentKind::Container {
+        verify_identity(
+            &connection,
+            &crate::volume::read_state_key(&config.paths.state_dir)?,
+        )
+    } else if let Some(key) = local_key {
+        verify_identity(&connection, &key)
+    } else {
+        verify_local_missing_marker(&connection, false)
+    }
 }
 
 fn verify_core_database_ownership(config: &DaemonConfig, allow_missing: bool) -> io::Result<()> {
@@ -613,6 +647,31 @@ mod tests {
     use rusqlite::Transaction;
     use thala_domain::release::VolumeSetKey;
     use thala_store::connection::StoreError;
+
+    #[test]
+    fn managed_local_ready_requires_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("state.db")).unwrap();
+        let error = super::verify_local_missing_marker(&connection, true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("volume-set.json"));
+        super::verify_local_missing_marker(&connection, false).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_ready_missing_marker_rejects_zero_version_before_open() {
+        let fixture = managed_fixture(Some(false), b"synthetic core binary");
+        let config = &fixture.config;
+        std::fs::remove_file(Path::new(&config.paths.state_dir).join("volume-set.json")).unwrap();
+        let connection = rusqlite::Connection::open(&config.paths.state_db).unwrap();
+        connection.pragma_update(None, "user_version", 0).unwrap();
+        drop(connection);
+        let error = super::verify_ready_identity(config, true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("volume-set.json"));
+    }
 
     #[cfg(unix)]
     #[test]

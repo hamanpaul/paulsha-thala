@@ -377,7 +377,6 @@ fn managed_local_needs_probe(deployment: DeploymentKind, managed: bool, root: bo
 }
 
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 enum ProbeIdentity {
     None,
@@ -385,9 +384,7 @@ enum ProbeIdentity {
     Uid(u32, u32),
 }
 
-// 由 a3dockerrootprobe-b 接線。
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 fn managed_probe_identity(config: &DaemonConfig, root: bool) -> io::Result<ProbeIdentity> {
     let managed = is_managed(config);
     if managed_local_needs_probe(config.deployment, managed, root) {
@@ -414,9 +411,7 @@ fn managed_probe_identity(config: &DaemonConfig, root: bool) -> io::Result<Probe
     Ok(ProbeIdentity::Uid(uid, gid))
 }
 
-// 由 a3dockerrootprobe-b 接線。
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 fn managed_uid_probe(
     targets: &managed_probe::Targets,
     deadline: Instant,
@@ -504,30 +499,52 @@ pub fn preflight(
     let _ = ACTIVE_CONFIG.set(config.clone());
     if config.deployment != DeploymentKind::Container {
         #[cfg(target_os = "linux")]
-        if managed_local_needs_probe(
-            config.deployment,
-            is_managed(config),
-            crate::platform::unix::is_root(),
-        ) {
-            #[cfg(feature = "test-support")]
-            let _ = MANAGED_PROBE_TARGETS.set(override_targets.clone());
-            let result = run_bounded_probe(
-                move || {
-                    managed_local_probe(
-                        #[cfg(feature = "test-support")]
-                        override_targets,
-                    )
-                },
-                PROBE_DEADLINE,
-            )
-            .map_err(|error| {
-                io::Error::new(error.kind(), format!("Docker API probe failed: {error}"))
-            });
-            return managed_probe::startup_decision(
-                false,
-                Some(result),
-                config.docker_api_reachable_ack,
-            );
+        {
+            let identity = managed_probe_identity(config, crate::platform::unix::is_root())
+                .map_err(|error| {
+                    io::Error::new(error.kind(), format!("Docker API probe failed: {error}"))
+                })?;
+            if identity != ProbeIdentity::None {
+                #[cfg(feature = "test-support")]
+                let _ = MANAGED_PROBE_TARGETS.set(override_targets.clone());
+                let result = run_bounded_probe(
+                    move || match identity {
+                        ProbeIdentity::Daemon => managed_local_probe(
+                            #[cfg(feature = "test-support")]
+                            override_targets,
+                        ),
+                        ProbeIdentity::Uid(uid, gid) => {
+                            let targets = managed_local_targets(
+                                #[cfg(feature = "test-support")]
+                                override_targets,
+                            )?;
+                            let mut parked = Vec::new();
+                            let result = managed_uid_probe(
+                                &targets,
+                                Instant::now() + PROBE_DEADLINE,
+                                &mut |sample| {
+                                    parked.push(sample.clone());
+                                    Ok(())
+                                },
+                                (uid, gid),
+                                crate::platform::unix::run_as_uid,
+                            );
+                            park_probe_evidence(&PROBE_EVIDENCE, parked);
+                            result
+                        }
+                        ProbeIdentity::None => unreachable!(),
+                    },
+                    PROBE_DEADLINE,
+                )
+                .map_err(|error| {
+                    io::Error::new(error.kind(), format!("Docker API probe failed: {error}"))
+                });
+                return managed_probe::startup_decision(
+                    false,
+                    Some(result),
+                    config.docker_api_reachable_ack,
+                );
+            }
         }
         return Ok(());
     }
@@ -572,13 +589,11 @@ pub fn probe_tick(connection: &Connection) -> io::Result<()> {
         }
     }
     #[cfg(target_os = "linux")]
-    if let Some(config) = ACTIVE_CONFIG.get().filter(|config| {
-        managed_local_needs_probe(
-            config.deployment,
-            is_managed(config),
-            crate::platform::unix::is_root(),
-        )
-    }) {
+    if let Some(config) = ACTIVE_CONFIG
+        .get()
+        .filter(|config| config.deployment == DeploymentKind::Local && is_managed(config))
+    {
+        let identity = managed_probe_identity(config, crate::platform::unix::is_root());
         let result = (|| {
             let probe_state =
                 PROBE_STATE.get_or_init(|| std::sync::Mutex::new(ProbeState::default()));
@@ -596,11 +611,22 @@ pub fn probe_tick(connection: &Connection) -> io::Result<()> {
                         #[cfg(feature = "test-support")]
                         MANAGED_PROBE_TARGETS.get().cloned().flatten(),
                     )?;
-                    managed_probe::probe(
-                        &targets,
-                        Instant::now() + PROBE_DEADLINE,
-                        &mut store_recorder(&state_db),
-                    )
+                    match identity {
+                        Ok(ProbeIdentity::Daemon) => managed_probe::probe(
+                            &targets,
+                            Instant::now() + PROBE_DEADLINE,
+                            &mut store_recorder(&state_db),
+                        ),
+                        Ok(ProbeIdentity::Uid(uid, gid)) => managed_uid_probe(
+                            &targets,
+                            Instant::now() + PROBE_DEADLINE,
+                            &mut store_recorder(&state_db),
+                            (uid, gid),
+                            crate::platform::unix::run_as_uid,
+                        ),
+                        Ok(ProbeIdentity::None) => Ok(false),
+                        Err(error) => Err(error),
+                    }
                 },
             )
         })();
@@ -982,10 +1008,9 @@ pub fn doctor_entry() -> Option<thala_domain::projection::DoctorEntry> {
     let config = ACTIVE_CONFIG.get()?;
     #[cfg(target_os = "linux")]
     {
-        if managed_local_needs_probe(
-            config.deployment,
-            is_managed(config),
-            crate::platform::unix::is_root(),
+        if matches!(
+            managed_probe_identity(config, crate::platform::unix::is_root()),
+            Ok(ProbeIdentity::Daemon | ProbeIdentity::Uid(_, _))
         ) {
             let state = PROBE_STATE.get()?.lock().ok()?;
             return managed_local_doctor(&state, config.docker_api_reachable_ack);

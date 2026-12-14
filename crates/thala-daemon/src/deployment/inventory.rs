@@ -661,6 +661,12 @@ pub fn collect_processes(facts: &DeploymentFacts, proc_root: &Path) -> Inventory
                 }
             }
             let state = state.ok_or_else(bad)?;
+            if !matches!(
+                state,
+                "R" | "S" | "D" | "Z" | "T" | "t" | "X" | "x" | "K" | "W" | "P" | "I"
+            ) {
+                return Err(bad());
+            }
             if found.is_empty() {
                 continue;
             }
@@ -758,6 +764,50 @@ mod inventory_failure_tests {
         judge_exclusivity, CandidateRangeFacts, ExclusivityVerdict, InventoryFacts,
     };
     use std::fs;
+
+    #[test]
+    fn invalid_process_states_are_unproven() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proc");
+        let pid = root.join("123");
+        fs::create_dir_all(&pid).unwrap();
+        fs::write(
+            pid.join("stat"),
+            "123 (test) S 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 42\n",
+        )
+        .unwrap();
+        fs::write(pid.join("cgroup"), "0::/ours\n").unwrap();
+        let facts = DeploymentFacts {
+            uid_gids: [(23001, [23004].into_iter().collect())]
+                .into_iter()
+                .collect(),
+            gids: [23004].into_iter().collect(),
+            cgroup: Some("/ours".into()),
+        };
+        for state in ["garbage", "ZZ", "Q"] {
+            fs::write(
+                pid.join("status"),
+                format!("State: {state}\nUid: 23001 23001 23001 23001\nGid: 1 1 1 1\nGroups:\n"),
+            )
+            .unwrap();
+            let processes = collect_processes(&facts, &root);
+            assert!(matches!(
+                processes,
+                InventorySourceOutcome::Incomplete(IncompleteReason::Other(_))
+            ));
+            let verdict = judge_exclusivity(
+                CandidateRangeFacts::new(23000, 23010).unwrap(),
+                &InventoryFacts {
+                    nss: InventorySourceOutcome::Complete(vec![]),
+                    install_records: InventorySourceOutcome::Complete(vec![]),
+                    containers: InventorySourceOutcome::Complete(vec![]),
+                    processes,
+                    file_owners: InventorySourceOutcome::Complete(vec![]),
+                },
+            );
+            assert!(matches!(verdict, ExclusivityVerdict::Unproven { .. }));
+        }
+    }
 
     #[test]
     fn mappings_and_processes_fail_closed_and_affect_judgment() {

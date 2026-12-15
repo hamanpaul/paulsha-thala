@@ -347,6 +347,10 @@ mod tests {
             let path = directory.join(name);
             let mut db = rusqlite::Connection::open(&path).unwrap();
             thala_store::migrate::migrate_with(&mut db, migrations, None).unwrap();
+            let version: u32 = db
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, migrations.last().unwrap().0);
             drop(db);
             thala_store::connection::open_checked(&path, &super::t0_schema_range(), true).unwrap();
         }

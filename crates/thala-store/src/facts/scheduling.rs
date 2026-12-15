@@ -93,3 +93,43 @@ pub fn load_active_scheduling_policy(
         })
         .transpose()
 }
+
+/// 依序號及選用的 claim 篩選調度事件。
+pub fn load_scheduling_events(
+    conn: &Connection,
+    after: Option<Seq>,
+    claim: Option<&ClaimId>,
+) -> Result<Vec<thala_domain::scheduling::SchedulingEventRecord>, StoreError> {
+    let after = after
+        .map(|s| i64::try_from(s.0).map_err(|e| StoreError::InvalidData(e.to_string())))
+        .transpose()?;
+    let mut stmt = conn.prepare("SELECT kind, input_digest, reason, claim_id, job_id, attempt, successor_job_id, successor_attempt, policy_digest, profile, authorization_version, detail_json, recorded_unix, recorded_seq FROM scheduling_events WHERE (?1 IS NULL OR recorded_seq > ?1) AND (?2 IS NULL OR claim_id = ?2) ORDER BY recorded_seq")?;
+    let mut rows = stmt.query(params![after, claim.map(|c| &c.0)])?;
+    let mut events = Vec::new();
+    while let Some(row) = rows.next()? {
+        let job: Option<String> = row.get(4)?;
+        let attempt: Option<u32> = row.get(5)?;
+        let successor: Option<String> = row.get(6)?;
+        let successor_attempt: Option<u32> = row.get(7)?;
+        let detail: String = row.get(11)?;
+        let intent: thala_domain::scheduling::SchedulingEventIntent = serde_json::from_value(
+            serde_json::json!({
+                "kind": row.get::<_, String>(0)?, "input_digest": row.get::<_, String>(1)?,
+                "reason": row.get::<_, String>(2)?, "claim": row.get::<_, Option<String>>(3)?,
+                "job": job.zip(attempt).map(|(job, attempt)| serde_json::json!({"job": job, "attempt": attempt})),
+                "successor": successor.zip(successor_attempt).map(|(job, attempt)| serde_json::json!({"job": job, "attempt": attempt})),
+                "policy_digest": row.get::<_, Option<String>>(8)?, "profile": row.get::<_, Option<String>>(9)?,
+                "authorization_version": row.get::<_, Option<u32>>(10)?, "detail": serde_json::from_str::<serde_json::Value>(&detail)?,
+            }),
+        )?;
+        intent
+            .validate()
+            .map_err(|e| StoreError::InvalidData(e.to_string()))?;
+        events.push(thala_domain::scheduling::SchedulingEventRecord {
+            intent,
+            recorded_unix: row.get(12)?,
+            recorded_seq: Seq(row.get(13)?),
+        });
+    }
+    Ok(events)
+}

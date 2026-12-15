@@ -310,3 +310,30 @@ fn snapshots_detect_changed_row_contents() {
         );
     }
 }
+
+#[test]
+fn scheduling_events_round_trip_and_rollback() {
+    use thala_domain::scheduling::{SchedulingEventIntent, SchedulingEventKind};
+    let mut conn = open_in_memory().unwrap();
+    let event = SchedulingEventIntent {
+        kind: SchedulingEventKind::SelectionAsked,
+        input_digest: thala_domain::digest::Digest::of(&"輸入"),
+        reason: NonEmptyString::new("原因").unwrap(),
+        claim: Some("missing".into()),
+        job: None,
+        successor: None,
+        policy_digest: None,
+        profile: None,
+        authorization_version: None,
+        detail: serde_json::json!({}),
+    };
+    assert!(write::record_scheduling_event(&conn, &event, 1).is_err());
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    assert!(write::record_scheduling_event_tx(&tx, &event, 1).is_err());
+    tx.rollback().unwrap();
+    assert!(facts::load_scheduling_events(&conn, None, None)
+        .unwrap()
+        .is_empty());
+}

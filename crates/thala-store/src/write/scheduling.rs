@@ -128,3 +128,51 @@ fn insert_scheduling_event(
         u64::try_from(seq).map_err(|e| StoreError::InvalidData(e.to_string()))?
     )))
 }
+
+/// 在既有交易中記錄一般調度事件。
+pub fn record_scheduling_event_tx(
+    tx: &Transaction<'_>,
+    intent: &SchedulingEventIntent,
+    now_unix: u64,
+) -> Result<SchedulingEventOutcome, StoreError> {
+    if intent.kind == SchedulingEventKind::PolicyActivated {
+        return Err(m5::refused("策略啟用必須使用啟用操作"));
+    }
+    insert_scheduling_event(tx, intent, now_unix, || {
+        if let Some(claim) = &intent.claim {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM claims WHERE claim_id = ?1)",
+                [&claim.0],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Err(m5::refused("claim 不存在"));
+            }
+            for job in [&intent.job, &intent.successor].into_iter().flatten() {
+                let belongs: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2 AND claim_id = ?3)", params![job.job.0, job.attempt, claim.0], |r| r.get(0))?;
+                if !belongs {
+                    return Err(m5::refused("job 不屬於 claim"));
+                }
+            }
+            if let Some(version) = intent.authorization_version {
+                let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM authorization WHERE claim_id = ?1 AND version = ?2)", params![claim.0, version], |r| r.get(0))?;
+                if !exists {
+                    return Err(m5::refused("授權版本不存在"));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// 在獨立交易中記錄一般調度事件。
+pub fn record_scheduling_event(
+    conn: &rusqlite::Connection,
+    intent: &SchedulingEventIntent,
+    now_unix: u64,
+) -> Result<SchedulingEventOutcome, StoreError> {
+    immediate(conn, |tx| {
+        require_no_release_switch(tx)?;
+        record_scheduling_event_tx(tx, intent, now_unix)
+    })
+}

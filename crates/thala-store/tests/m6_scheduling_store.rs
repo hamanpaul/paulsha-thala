@@ -176,3 +176,39 @@ fn concurrent_activation_accepts_only_one_expected_sequence() {
     assert!(facts::witness_check(&conn).unwrap().is_empty());
     assert!(facts::mutation_audit_findings(&conn).unwrap().is_empty());
 }
+
+#[test]
+fn release_switch_blocks_scheduling_writes() {
+    use thala_domain::release::DispatchGateReason;
+    let conn = open_in_memory().unwrap();
+    let policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
+    write::set_dispatch_gate(
+        &conn,
+        DispatchGateReason::ReleaseSwitch,
+        "測試",
+        "切換中",
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        write::record_scheduling_policy_version(&conn, &policy, 2),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    assert!(matches!(
+        write::activate_scheduling_policy(
+            &conn,
+            &policy.revision,
+            ProfileNameKind::Fast,
+            None,
+            &NonEmptyString::new("測試").unwrap(),
+            2
+        ),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM scheduling_events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}

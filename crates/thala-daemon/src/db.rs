@@ -867,7 +867,7 @@ mod tests {
             connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(connection.query_row("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL", [], |row| row.get::<_, u32>(0)).unwrap(), 1);
     }
@@ -961,7 +961,10 @@ mod tests {
         let user_version: u32 = receipt
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(user_version, 6);
+        assert_eq!(
+            user_version,
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
+        );
         let gate_count: u32 = receipt
             .query_row(
                 "SELECT count(*) FROM dispatch_gates WHERE reason = 'intake_closed' AND closed_seq IS NULL",
@@ -1386,7 +1389,7 @@ mod tests {
             release: thala_domain::release::ReleaseId(sha.to_string()[..16].to_owned()),
             source_tree: Some(thala_domain::ids::BuildId(Digest([7; 32]))),
             binary_sha256: sha,
-            schema_version: 6,
+            schema_version: thala_store::migrate::MIGRATIONS.last().unwrap().0,
             daemon_protocol: 1,
             monitor_wire: 3,
             envelope_format: 1,

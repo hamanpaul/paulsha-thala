@@ -2529,10 +2529,10 @@ mod tests {
         let connection =
             thala_store::connection::open_path(std::path::Path::new(&config.paths.state_db))
                 .unwrap();
-        let manifest = ReleaseManifestRecord {
+        let mut manifest = ReleaseManifestRecord {
             format_version: 1,
             release: ReleaseId("builtin".into()),
-            source_tree: None,
+            source_tree: Some(BuildId(Digest::of(b"source"))),
             binary_sha256: Digest::of(&"builtin"),
             schema_version: thala_store::migrate::MIGRATIONS.last().unwrap().0,
             daemon_protocol: DAEMON_PROTOCOL,
@@ -2543,10 +2543,20 @@ mod tests {
             build_flavor: BuildFlavorKind::Release,
         };
         let facts = runtime_facts(&connection, &config).unwrap();
-        assert!(!matches!(
+        assert_eq!(
             release_compat(&manifest, &facts),
-            ReleaseCompatVerdict::RequiresImageUpgrade(_)
-        ));
+            ReleaseCompatVerdict::HotSwitch
+        );
+        manifest.schema_version = facts.daemon_schema_max + 1;
+        assert_eq!(
+            release_compat(&manifest, &facts),
+            ReleaseCompatVerdict::RequiresImageUpgrade(vec![
+                ReleaseIncompatReason::SchemaBeyondDaemonRange {
+                    release: manifest.schema_version,
+                    daemon_max: facts.daemon_schema_max,
+                },
+            ])
+        );
     }
 
     #[cfg(target_os = "linux")]

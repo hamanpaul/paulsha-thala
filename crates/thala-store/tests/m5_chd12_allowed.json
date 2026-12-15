@@ -1436,10 +1436,10 @@
       ],
       "authorization": {
         "source": "ruling",
-        "locator": "authorized_by=編排者追認 2026-11-06（WP8, 1393da480ceaece1170e13b3fcf100752c23cf40; WP8, 2b14e454e69b58f55812c87e5ae9d5b2488959ce; WP8, a6b5643a47c1909a8b7a5a8c361cb0d17c17734b; WP2, 5072c780abc315093f6b2726b2faac34d3293bd7; WP2, f0dd300127e28e08cc3dd661cd8235a45b1bf7c7）；§13.5 第12列、§14.6 WP8-03；分類(a)：trigger cases 與 schema 清單均加入 M5_CASES，count 最終74；原每個 UPDATE/DELETE trigger 恰一測試的等值斷言保留；collection=[[[[\"crates/thala-store/tests/immutability.rs\",\"root\",\"\",[]]]],[[[\"crates/thala-store/tests/immutability.rs\",\"root\",\"\",[]]]]]"
+        "locator": "authorized_by=dogfood-b1-b0store-e 卡片（主控）；collection=[[[[\"crates/thala-store/tests/immutability.rs\",\"root\",\"\",[]]]],[[[\"crates/thala-store/tests/immutability.rs\",\"root\",\"\",[]]]]]"
       },
       "before_tokens": "# [ test ] fn cases_cover_every_update_or_delete_trigger_exactly_once ( ) { let mut seen : Vec < & str > = CASES . iter ( ) . chain ( M4_CASES ) . map ( | case | case . trigger ) . collect ( ) ; seen . sort_unstable ( ) ; let before = seen . len ( ) ; seen . dedup ( ) ; assert_eq ! ( seen . len ( ) , before , \"duplicate trigger case\" ) ; let covered : BTreeSet < & str > = CASES . iter ( ) . chain ( M4_CASES ) . map ( | case | case . trigger ) . collect ( ) ; let expected : BTreeSet < & str > = IMMUTABLE_TRIGGERS . iter ( ) . copied ( ) . collect ( ) ; assert_eq ! ( covered , expected ) ; }",
-      "after_tokens": "# [ test ] fn cases_cover_every_update_or_delete_trigger_exactly_once ( ) { let mut seen : Vec < & str > = CASES . iter ( ) . chain ( M4_CASES ) . map ( | case | case . trigger ) . chain ( M5_CASES . iter ( ) . map ( | case | case . 0 ) ) . collect ( ) ; seen . sort_unstable ( ) ; let before = seen . len ( ) ; seen . dedup ( ) ; assert_eq ! ( seen . len ( ) , before , \"duplicate trigger case\" ) ; let covered : BTreeSet < & str > = CASES . iter ( ) . chain ( M4_CASES ) . map ( | case | case . trigger ) . chain ( M5_CASES . iter ( ) . map ( | case | case . 0 ) ) . collect ( ) ; let expected : BTreeSet < & str > = IMMUTABLE_TRIGGERS . iter ( ) . copied ( ) . collect ( ) ; assert_eq ! ( covered , expected ) ; assert_eq ! ( M5_CASES . len ( ) , 74 ) ; }"
+      "after_tokens": "# [ test ] fn cases_cover_every_update_or_delete_trigger_exactly_once ( ) { let mut seen : Vec < & str > = CASES . iter ( ) . chain ( M4_CASES ) . map ( | case | case . trigger ) . chain ( M5_CASES . iter ( ) . map ( | case | case . 0 ) ) . chain ( M6_CASES . iter ( ) . map ( | case | case . 0 ) ) . collect ( ) ; seen . sort_unstable ( ) ; let before = seen . len ( ) ; seen . dedup ( ) ; assert_eq ! ( seen . len ( ) , before , \"duplicate trigger case\" ) ; let covered : BTreeSet < & str > = CASES . iter ( ) . chain ( M4_CASES ) . map ( | case | case . trigger ) . chain ( M5_CASES . iter ( ) . map ( | case | case . 0 ) ) . chain ( M6_CASES . iter ( ) . map ( | case | case . 0 ) ) . collect ( ) ; let expected : BTreeSet < & str > = IMMUTABLE_TRIGGERS . iter ( ) . copied ( ) . collect ( ) ; assert_eq ! ( covered , expected ) ; assert_eq ! ( M5_CASES . len ( ) , 74 ) ; }"
     },
     {
       "path": "crates/thala-store/tests/immutability.rs",
@@ -1761,17 +1761,17 @@
       "path": "crates/thala-store/tests/migration.rs",
       "unit": "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005",
       "candidate_path": "crates/thala-store/tests/migration.rs",
-      "candidate_unit": "shipped_migration_list_is_exactly_0001_to_0006",
+      "candidate_unit": "shipped_migration_list_is_exactly_0001_to_0007",
       "kinds": [
         "expectation",
         "rename"
       ],
       "authorization": {
         "source": "ruling",
-        "locator": "authorized_by=編排者追認 2026-11-06（WP2, f0dd300127e28e08cc3dd661cd8235a45b1bf7c7）；§13.5 第12列；分類(b)：shipped migration list 測試改名0001_to_0006，長度5→6；新增 MIGRATIONS[5] version6／M6_SQL 等值斷言；collection=[[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]],[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]]]"
+        "locator": "authorized_by=dogfood-b1-b0store-e 卡片（主控）；collection=[[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]],[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]]]"
       },
       "before_tokens": "# [ test ] fn shipped_migration_list_is_exactly_0001_0002_0003_0004_0005 ( ) { assert_eq ! ( MIGRATIONS . len ( ) , 5 ) ; assert_eq ! ( MIGRATIONS [ 0 ] . 0 , 1 ) ; assert_eq ! ( MIGRATIONS [ 0 ] . 1 , INIT_SQL ) ; assert_eq ! ( MIGRATIONS [ 1 ] . 0 , 2 ) ; assert_eq ! ( MIGRATIONS [ 1 ] . 1 , M2_SQL ) ; assert_eq ! ( MIGRATIONS [ 2 ] . 0 , 3 ) ; assert_eq ! ( MIGRATIONS [ 2 ] . 1 , M3_SQL ) ; assert_eq ! ( MIGRATIONS [ 3 ] . 0 , 4 ) ; assert_eq ! ( MIGRATIONS [ 3 ] . 1 , M4_SQL ) ; assert_eq ! ( MIGRATIONS [ 4 ] . 0 , 5 ) ; assert_eq ! ( MIGRATIONS [ 4 ] . 1 , M5_SQL ) ; }",
-      "after_tokens": "# [ test ] fn shipped_migration_list_is_exactly_0001_to_0006 ( ) { assert_eq ! ( MIGRATIONS . len ( ) , 6 ) ; assert_eq ! ( MIGRATIONS [ 0 ] . 0 , 1 ) ; assert_eq ! ( MIGRATIONS [ 0 ] . 1 , INIT_SQL ) ; assert_eq ! ( MIGRATIONS [ 1 ] . 0 , 2 ) ; assert_eq ! ( MIGRATIONS [ 1 ] . 1 , M2_SQL ) ; assert_eq ! ( MIGRATIONS [ 2 ] . 0 , 3 ) ; assert_eq ! ( MIGRATIONS [ 2 ] . 1 , M3_SQL ) ; assert_eq ! ( MIGRATIONS [ 3 ] . 0 , 4 ) ; assert_eq ! ( MIGRATIONS [ 3 ] . 1 , M4_SQL ) ; assert_eq ! ( MIGRATIONS [ 4 ] . 0 , 5 ) ; assert_eq ! ( MIGRATIONS [ 4 ] . 1 , M5_SQL ) ; assert_eq ! ( MIGRATIONS [ 5 ] . 0 , 6 ) ; assert_eq ! ( MIGRATIONS [ 5 ] . 1 , M6_SQL ) ; }"
+      "after_tokens": "# [ test ] fn shipped_migration_list_is_exactly_0001_to_0007 ( ) { assert_eq ! ( MIGRATIONS . len ( ) , 7 ) ; assert_eq ! ( MIGRATIONS [ 0 ] . 0 , 1 ) ; assert_eq ! ( MIGRATIONS [ 0 ] . 1 , INIT_SQL ) ; assert_eq ! ( MIGRATIONS [ 1 ] . 0 , 2 ) ; assert_eq ! ( MIGRATIONS [ 1 ] . 1 , M2_SQL ) ; assert_eq ! ( MIGRATIONS [ 2 ] . 0 , 3 ) ; assert_eq ! ( MIGRATIONS [ 2 ] . 1 , M3_SQL ) ; assert_eq ! ( MIGRATIONS [ 3 ] . 0 , 4 ) ; assert_eq ! ( MIGRATIONS [ 3 ] . 1 , M4_SQL ) ; assert_eq ! ( MIGRATIONS [ 4 ] . 0 , 5 ) ; assert_eq ! ( MIGRATIONS [ 4 ] . 1 , M5_SQL ) ; assert_eq ! ( MIGRATIONS [ 5 ] . 0 , 6 ) ; assert_eq ! ( MIGRATIONS [ 5 ] . 1 , M6_SQL ) ; assert_eq ! ( MIGRATIONS [ 6 ] , ( 7 , include_str ! ( \"../migrations/0007_m6.sql\" ) ) ) ; }"
     },
     {
       "path": "crates/thala-store/tests/migration.rs",
@@ -1783,10 +1783,10 @@
       ],
       "authorization": {
         "source": "ruling",
-        "locator": "authorized_by=編排者追認 2026-11-06（WP8, 1393da480ceaece1170e13b3fcf100752c23cf40; WP8, 2b14e454e69b58f55812c87e5ae9d5b2488959ce; WP8, a6b5643a47c1909a8b7a5a8c361cb0d17c17734b; WP2, f0dd300127e28e08cc3dd661cd8235a45b1bf7c7）；§13.5 第12列、§14.6 WP8-03；分類(b)：精確 schema 表數54→92，包含0006最終38表；TABLES 與 sqlite_master 等值斷言保留；collection=[[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]],[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]]]"
+        "locator": "authorized_by=dogfood-b1-b0store-e 卡片（主控）；collection=[[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]],[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]]]"
       },
       "before_tokens": "# [ test ] fn table_names_equal_schema_tables_constant ( ) { let conn = open_in_memory ( ) . expect ( \"open_in_memory\" ) ; assert_eq ! ( names_of ( & conn , \"table\" ) , set_of ( TABLES ) ) ; assert_eq ! ( TABLES . len ( ) , 54 , \"M1～M3 的 34 張表加上 0005 的 20 張表\" ) ; }",
-      "after_tokens": "# [ test ] fn table_names_equal_schema_tables_constant ( ) { let conn = open_in_memory ( ) . expect ( \"open_in_memory\" ) ; assert_eq ! ( names_of ( & conn , \"table\" ) , set_of ( TABLES ) ) ; assert_eq ! ( TABLES . len ( ) , 92 , \"M1～M3 的 34 張表、0005 的 20 張表加上 0006 的 38 張表\" ) ; }"
+      "after_tokens": "# [ test ] fn table_names_equal_schema_tables_constant ( ) { let conn = open_in_memory ( ) . expect ( \"open_in_memory\" ) ; assert_eq ! ( names_of ( & conn , \"table\" ) , set_of ( TABLES ) ) ; assert_eq ! ( TABLES . len ( ) , 94 , \"M1～M3 的 34 張表、0005 的 20 張表、0006 的 38 張表及 0007 的 2 張表\" ) ; }"
     },
     {
       "path": "crates/thala-store/tests/migration.rs",

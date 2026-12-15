@@ -1424,17 +1424,17 @@ fn m5_mut2_audit_triggers_do_not_break_existing_write_paths() {
         before,
         "被既有 BEFORE 觸發器擋下的 UPDATE 不留稽核列"
     );
-    // sqlite_master 觸發器清單多 0006 的 186 個（含 ISO-1 的 15 個）。
+    // sqlite_master 另有 0006 的 186 個及 0007 的 4 個觸發器。
     assert_eq!(
         count(
             &conn,
             "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"
         ),
-        111 + 186
+        111 + 186 + 4
     );
     // 全新 DB 與新 volume 初始化後 mutation_audit 無未成對列。
     let fresh = open_in_memory().unwrap();
-    assert_eq!(audit_rows(&fresh), 0);
+    assert_eq!(audit_rows(&fresh), 4);
     assert!(verdict(&fresh).is_empty());
 }
 

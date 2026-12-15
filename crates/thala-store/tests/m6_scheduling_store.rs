@@ -126,3 +126,53 @@ fn version_validation_tampering_and_activation_sequence() {
         Err(thala_store::connection::StoreError::InvalidData(_))
     ));
 }
+
+#[test]
+fn concurrent_activation_accepts_only_one_expected_sequence() {
+    use std::sync::{Arc, Barrier};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    let a = SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    let mut b = a.clone();
+    b.revision = "第二版".into();
+    write::record_scheduling_policy_version(&conn, &a, 1).unwrap();
+    write::record_scheduling_policy_version(&conn, &b, 1).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let threads: Vec<_> = [a.revision, b.revision]
+        .into_iter()
+        .map(|revision| {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let conn = thala_store::connection::open_path(&path).unwrap();
+                barrier.wait();
+                write::activate_scheduling_policy(
+                    &conn,
+                    &revision,
+                    ProfileNameKind::Fast,
+                    None,
+                    &NonEmptyString::new("並行測試").unwrap(),
+                    2,
+                )
+            })
+        })
+        .collect();
+    let outcomes: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|v| matches!(v, Ok(SchedulingEventOutcome::Inserted(_))))
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|v| matches!(v, Err(thala_store::connection::StoreError::InvalidData(_))))
+            .count(),
+        1
+    );
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+    assert!(facts::mutation_audit_findings(&conn).unwrap().is_empty());
+}

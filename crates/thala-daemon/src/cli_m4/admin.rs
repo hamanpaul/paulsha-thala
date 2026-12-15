@@ -494,6 +494,23 @@ mod tests {
             (code, stdout.as_str(), stderr.as_str()),
             (0, "OK 設定可載入\n", "")
         );
+        let pi = config
+            .harness_tables
+            .iter_mut()
+            .find(|table| table.harness == HarnessKind::Pi)
+            .unwrap();
+        pi.dispatch_enabled = false;
+        pi.launch_argv.clear();
+        let (code, stdout, stderr) = invoke(&config);
+        assert_eq!(code, 0);
+        assert!(stderr.is_empty());
+        let mut lines = stdout.lines();
+        assert_eq!(lines.next(), Some("OK 設定可載入"));
+        assert!(lines
+            .next()
+            .is_some_and(|line| line.contains("WARN") && line.contains("pi")));
+        assert_eq!(lines.next(), None);
+
         for table in &mut config.harness_tables {
             match table.harness {
                 HarnessKind::Copilot => {

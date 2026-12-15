@@ -1,6 +1,6 @@
 //! 不可變性 trigger 名稱常數（規格 §2.3「V1 trigger 名稱常數（測試輔助）」）。
 //!
-//! `IMMUTABLE_TRIGGERS`：所有在 UPDATE／DELETE 時 RAISE(ABORT) 的守護 trigger（含 V1／V4／V5／V8 標記者）。
+//! `IMMUTABLE_TRIGGERS`：所有在 UPDATE／DELETE 時 RAISE(ABORT) 的守護 trigger（含 V1／V4／V5／V8 標記者及 M6 調度表）。
 //! `INSERT_GUARD_TRIGGERS`：V4／C4／P4／G13 與 worktree 的 BEFORE INSERT trigger。
 //! 兩者加上 [`MUTATION_AUDIT_TRIGGERS`] 三者之和必須等於 `schema::TRIGGERS`；`tests/immutability.rs` 斷言此事。
 
@@ -173,6 +173,10 @@ pub const IMMUTABLE_TRIGGERS: &[&str] = &[
     "isolation_incident_resolutions_no_delete",
     "isolation_incident_cleanups_immutable",
     "isolation_incident_cleanups_no_delete",
+    "scheduling_policy_versions_immutable",
+    "scheduling_policy_versions_no_delete",
+    "scheduling_events_immutable",
+    "scheduling_events_no_delete",
 ];
 
 /// BEFORE INSERT 守護 trigger。

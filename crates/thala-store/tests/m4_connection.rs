@@ -200,7 +200,7 @@ fn open_for_migration_guard_accepts_switched_state_unit_case() {
         receipt
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        6
+        i64::from(MIGRATIONS.last().unwrap().0)
     );
     assert!(matches!(
         try_lock_maintenance_exclusive(&path),

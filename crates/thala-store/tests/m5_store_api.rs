@@ -1266,9 +1266,9 @@ fn m5_mut8_attest_helper_covers_every_writable_open_path() {
     // open_checked（寫入）
     let range = thala_domain::release::SchemaRangeRecord {
         readable_min: 6,
-        readable_max: 6,
+        readable_max: thala_store::migrate::MIGRATIONS.last().unwrap().0,
         writable_min: 6,
-        writable_max: 6,
+        writable_max: thala_store::migrate::MIGRATIONS.last().unwrap().0,
         migrates_to: None,
     };
     let writer = thala_store::connection::open_checked(&path, &range, true).unwrap();
@@ -4945,7 +4945,7 @@ mod m5_report_facts {
                 release: release.clone(),
                 source_tree: build,
                 binary_sha256: digest,
-                schema_version: 6,
+                schema_version: thala_store::migrate::MIGRATIONS.last().unwrap().0,
                 daemon_protocol: 1,
                 monitor_wire: 1,
                 envelope_format: 1,

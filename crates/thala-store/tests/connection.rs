@@ -8,6 +8,7 @@ use thala_store::connection::open_for_restore;
 use thala_store::connection::{
     open_in_memory, open_path, open_read_only, try_lock_maintenance_exclusive, StoreError,
 };
+use thala_store::migrate::MIGRATIONS;
 
 fn pragma_i64(conn: &Connection, name: &str) -> i64 {
     conn.pragma_query_value(None, name, |row| row.get(0))
@@ -63,7 +64,10 @@ fn legacy_alter_table_is_off() {
 #[test]
 fn foreign_keys_on_after_migrate() {
     let conn = open_in_memory().expect("open_in_memory");
-    assert_eq!(pragma_i64(&conn, "user_version"), 6);
+    assert_eq!(
+        pragma_i64(&conn, "user_version"),
+        i64::from(MIGRATIONS.last().unwrap().0)
+    );
     assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
 }
 
@@ -120,7 +124,10 @@ fn reopening_an_existing_file_keeps_schema_version() {
     let path = dir.path().join("thala.db");
     drop(open_path(&path).expect("first open"));
     let conn = open_path(&path).expect("reopen must succeed and be idempotent");
-    assert_eq!(pragma_i64(&conn, "user_version"), 6);
+    assert_eq!(
+        pragma_i64(&conn, "user_version"),
+        i64::from(MIGRATIONS.last().unwrap().0)
+    );
 }
 
 #[test]
@@ -130,7 +137,10 @@ fn read_only_connection_does_not_migrate_or_allow_writes() {
     drop(open_path(&path).expect("create and migrate state db"));
 
     let conn = open_read_only(&path).expect("open existing database read-only");
-    assert_eq!(pragma_i64(&conn, "user_version"), 6);
+    assert_eq!(
+        pragma_i64(&conn, "user_version"),
+        i64::from(MIGRATIONS.last().unwrap().0)
+    );
     assert_eq!(pragma_i64(&conn, "query_only"), 1);
     let error = conn
         .execute(

@@ -4691,7 +4691,7 @@ proptest::proptest! {\n\
         vec![
             (
                 "crates/thala-store/tests/migration.rs",
-                "empty_database_migrates_to_user_version_6"
+                "empty_database_migrates_to_latest_user_version"
             ),
             (
                 "crates/thala-store/tests/migration.rs",
@@ -5261,7 +5261,7 @@ fn live_allowance_deviations() -> (
     let mut renames = HashMap::new();
     renames.insert(
         "empty_database_migrates_to_user_version_5",
-        "empty_database_migrates_to_user_version_6",
+        "empty_database_migrates_to_latest_user_version",
     );
     renames.insert(
         "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005",
@@ -5448,7 +5448,7 @@ fn m5_chd12_m1_to_m4_tests_unchanged_after_next_step_changes() {
     let mut renames = HashMap::new();
     renames.insert(
         "empty_database_migrates_to_user_version_5",
-        "empty_database_migrates_to_user_version_6",
+        "empty_database_migrates_to_latest_user_version",
     );
     renames.insert(
         "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005",

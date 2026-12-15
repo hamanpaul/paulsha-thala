@@ -216,11 +216,11 @@ fn seed_v1_with_cross_table_references(
 }
 
 #[test]
-fn empty_database_migrates_to_user_version_6() {
+fn empty_database_migrates_to_latest_user_version() {
     let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
     assert_eq!(user_version(&conn), 0, "fresh database starts at version 0");
     migrate(&mut conn).expect("migrate empty database");
-    assert_eq!(user_version(&conn), 6);
+    assert_eq!(user_version(&conn), i64::from(MIGRATIONS.last().unwrap().0));
 }
 
 #[test]
@@ -255,7 +255,7 @@ fn v4_database_migrates_to_v5_preserving_rows() {
 
     migrate(&mut conn).expect("migrate v4 database to v5");
 
-    assert_eq!(user_version(&conn), 6);
+    assert_eq!(user_version(&conn), i64::from(MIGRATIONS.last().unwrap().0));
     assert_eq!(names_of(&conn, "table"), set_of(TABLES));
     assert_eq!(names_of(&conn, "trigger"), set_of(TRIGGERS));
     for (table, columns, expected_count, expected_digest) in rows_before {
@@ -340,9 +340,9 @@ fn migrate_with_seed_checks_foreign_keys_after_seed_and_rolls_back() {
     assert!(matches!(
         error,
         StoreError::ForeignKeyCheck {
-            version: 6,
+            version,
             violations: 1
-        }
+        } if version == MIGRATIONS.last().unwrap().0
     ));
     assert_eq!(user_version(&conn), 0, "schema and seed roll back together");
     assert!(names_of(&conn, "table").is_empty());
@@ -368,7 +368,7 @@ fn migrate_with_seed_runs_when_no_migration_is_applied() {
 
     migrate_with(&mut conn, MIGRATIONS, Some(&seed))
         .expect("seed callback runs in the migration transaction even at current version");
-    assert_eq!(user_version(&conn), 6);
+    assert_eq!(user_version(&conn), i64::from(MIGRATIONS.last().unwrap().0));
     assert_eq!(
         conn.query_row("SELECT count(*) FROM volume_identity", [], |row| row
             .get::<_, i64>(0))
@@ -463,7 +463,7 @@ fn migrate_is_idempotent_on_already_migrated_database() {
     migrate(&mut conn).expect("first migrate");
     let before = names_of(&conn, "table");
     migrate(&mut conn).expect("second migrate must be a no-op");
-    assert_eq!(user_version(&conn), 6);
+    assert_eq!(user_version(&conn), i64::from(MIGRATIONS.last().unwrap().0));
     assert_eq!(names_of(&conn, "table"), before);
 }
 

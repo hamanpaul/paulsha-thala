@@ -1658,6 +1658,13 @@ mod local_root {
 
     #[test]
     #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_candidate_daemon_uses_isolated_state_and_socket() {
+        require_deployment_cgroup();
+        super::m4_wp8::candidate_daemon_isolated(thala_daemon::config::DeploymentKind::Local);
+    }
+
+    #[test]
+    #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
     fn local_straggler_killed_then_lease_released() {
         require_deployment_cgroup();
         super::m4_wp8::straggler_test(thala_daemon::config::DeploymentKind::Local);
@@ -1944,7 +1951,11 @@ mod m4_wp8 {
     #[test]
     #[ignore = "requires root, CI UID pools, and Unix sockets"]
     fn s17d_1_candidate_daemon_uses_isolated_state_and_socket() {
-        let (runtime, mut config, connection) = setup();
+        candidate_daemon_isolated(DeploymentKind::Container);
+    }
+
+    pub(super) fn candidate_daemon_isolated(deployment: DeploymentKind) {
+        let (runtime, mut config, connection) = setup_deployment(deployment);
         fs::create_dir_all(runtime.repo_dir.join("fixture_pkg")).unwrap();
         fs::write(
             runtime.repo_dir.join("fixture_pkg/__init__.py"),
@@ -2054,6 +2065,12 @@ finally:
         }
         let directory = Path::new(&config.paths.runtime_root)
             .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let launch: thala_domain::job::LaunchRecord =
+            thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
+        let candidate_root = Path::new(&config.paths.candidate_test_root)
+            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+        assert_eq!(Path::new(&launch.job_home), candidate_root.join("home"));
+        assert_eq!(Path::new(&launch.env["TMPDIR"]), candidate_root.join("tmp"));
         let terminal: TerminalRecord =
             thala_daemon::envelope_io::read_json(directory.join("terminal.json")).unwrap();
         assert_eq!(
@@ -3407,7 +3424,7 @@ print(shm)
                 thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
             assert_eq!(launch.uid_gid, Some((lease.uid, lease.gid)));
             let credential = Path::new(&launch.job_home).join(".codex/auth.json");
-            assert!(fs::read(credential).unwrap() == b"grant-fixture");
+            assert!(fs::read(&credential).unwrap() == b"grant-fixture");
             let grants =
                 thala_store::facts::load_credential_grants(&connection, Some(&job.r#ref)).unwrap();
             assert_eq!(grants.len(), 1);
@@ -3415,6 +3432,50 @@ print(shm)
                 grants[0].state,
                 thala_domain::job::CredentialGrantStateKind::Materialized
             );
+            let root = std::path::absolute(thala_daemon::harness_config::config_root_for(
+                &config, &job.r#ref,
+            ))
+            .unwrap();
+            assert_eq!(Path::new(&launch.env["CODEX_HOME"]), root);
+            let config_path = root.join("config.toml");
+            let meta = fs::symlink_metadata(&config_path).unwrap();
+            assert!(meta.is_file());
+            assert_eq!(
+                (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+                (0, 0, 0o444)
+            );
+            let codex = config
+                .harness_tables
+                .iter()
+                .find(|table| table.harness == HarnessKind::Codex)
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(&config_path).unwrap(),
+                codex.config_files[0].contents
+            );
+            let meta = fs::symlink_metadata(&root).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!((meta.uid(), meta.gid()), (0, lease.gid));
+            assert_ne!(meta.mode() & 0o1000, 0);
+            let auth = root.join("auth.json");
+            assert!(fs::symlink_metadata(&auth)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read_link(&auth).unwrap(), credential);
+            thala_daemon::platform::unix::run_as_uid(lease.uid, lease.gid, move || {
+                assert_eq!(fs::read(auth)?, b"grant-fixture");
+                assert_eq!(
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(config_path)
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+                Ok(true)
+            })
+            .unwrap();
         }
         if case == "spawn-fail" {
             let grants =

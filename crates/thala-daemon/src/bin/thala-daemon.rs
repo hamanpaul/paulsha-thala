@@ -3049,6 +3049,54 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn discovery_refresh_error_preserves_login_after_missing_credentials_override() {
+        use thala_domain::agent::{
+            DiscoveryRecord, DiscoverySignalKind, HarnessKind, LoginState, SkillSupport,
+            UnavailableReasonKind,
+        };
+
+        for harness in [HarnessKind::Codex, HarnessKind::Claude] {
+            let mut previous = DiscoveryRecord {
+                harness,
+                unavailable_reason: None,
+                cli_present: true,
+                version: Some("1".into()),
+                available_models: vec![],
+                login: LoginState::LoggedIn,
+                quota_readable: false,
+                skill_support: SkillSupport::Unknown,
+                signals: std::collections::BTreeSet::from([
+                    DiscoverySignalKind::CliVersion,
+                    DiscoverySignalKind::LoginStatus,
+                ]),
+                observed_unix: 1000,
+                login_failure_valid_until_unix: None,
+            };
+            thala_domain::agent::mark_login_required(&mut previous, 1000);
+            let mut record = previous.clone();
+            record.unavailable_reason = None;
+            record.login = LoginState::LoggedIn;
+            record.signals = std::collections::BTreeSet::from([DiscoverySignalKind::LoginStatus]);
+            let (mut merged, error) =
+                super::merge_daemon_discovery(Some(&previous), record.clone(), 5000);
+            assert!(error.is_some());
+            // 模擬 refresh_error 且憑證來源缺檔時的覆寫。
+            merged.login = LoginState::LoggedOut;
+            merged.login_failure_valid_until_unix = Some(8600);
+            record.login = merged.login;
+            record.login_failure_valid_until_unix = merged.login_failure_valid_until_unix;
+            super::preserve_discovery_login(Some(&previous), &mut merged, &mut record, false);
+            for result in [&merged, &record] {
+                assert_eq!(result.login, LoginState::LoggedOut);
+                assert_eq!(
+                    result.unavailable_reason,
+                    Some(UnavailableReasonKind::LoginRequired)
+                );
+                assert_eq!(result.login_failure_valid_until_unix, None);
+            }
+        }
+    }
+    #[test]
     fn discovery_preserves_login_after_overrides_and_syncs_record() {
         use thala_domain::agent::{HarnessKind, LoginState};
         for harness in [HarnessKind::Codex, HarnessKind::Claude, HarnessKind::Agy] {

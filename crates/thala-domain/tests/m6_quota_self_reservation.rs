@@ -186,7 +186,25 @@ fn semantic_repair_keeps_pending_ready_with_own_reservation() {
         .resources
         .subscription_reservations
         .push(reserve(pending.r#ref.clone(), 3));
-    let actual = derived_actions(&facts);
+    let derivation = thala_domain::next_step::derive_next_step(
+        &facts,
+        &facts_git_for_test(&facts),
+        &thala_domain::ports::DeterministicFallback,
+    );
+    let Derivation::Continue(step) = derivation else {
+        panic!("expected semantic repair")
+    };
+    assert!(
+        step.trace
+            .producers
+            .iter()
+            .any(|p| matches!(p, Producer::Stage {
+        reason: ProduceReason::SemanticRepair { failed_attempt }, ..
+    } if failed_attempt == &failed_ref)),
+        "{:?}",
+        step.trace.producers
+    );
+    let actual = step.actions().to_vec();
     assert!(
         actual
             .iter()

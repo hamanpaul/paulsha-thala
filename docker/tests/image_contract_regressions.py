@@ -132,6 +132,10 @@ elif args[0] == 'run':
         if os.environ.get('BAD_BINARY'): info['monitor_wire'] = 4
         print(json.dumps(info))
     else:
+        if os.environ.get('FAIL_MANIFEST'): sys.exit(9)
+        if os.environ.get('BAD_MANIFEST_JSON'):
+            print('invalid')
+            sys.exit(0)
         print(json.dumps({'daemon_protocol': 1, 'monitor_wire': 4 if os.environ.get('BAD_MANIFEST') else 3, 'schema_version': 6}))
 """)
             docker.chmod(0o755)
@@ -156,7 +160,7 @@ elif args[0] == 'run':
                 self.assertIn('thala.daemon-protocol=1', labels)
                 self.assertIn('thala.monitor-wire=3', labels)
                 self.assertIn('thala.schema-range=5..=' + ('7' if target == 'ci-test' else '6'), labels)
-            for mode in ('BAD_BINARY', 'BAD_MANIFEST', 'FAIL_INSPECT', 'BAD_INSPECT', 'FAIL_RUN', 'BAD_RUN'):
+            for mode in ('BAD_BINARY', 'BAD_MANIFEST', 'FAIL_INSPECT', 'BAD_INSPECT', 'FAIL_RUN', 'BAD_RUN', 'FAIL_MANIFEST', 'BAD_MANIFEST_JSON'):
                 (temp / 'info').write_text(json.dumps(build_info()))
                 (temp / 'calls').write_text('')
                 result = subprocess.run(['bash', str(repo / 'docker/build.sh'), '--target', 'ci-release', '--tag', 'fixture'], env=dict(env, **{mode: '1'}), capture_output=True, text=True)

@@ -2416,11 +2416,7 @@ fn selection_traces_for(
                 let decision = crate::resource::decide_availability_with_quota_gate(
                     subscription,
                     &facts.resources.subscription_reservations,
-                    &crate::resource::QuotaDemandFacts::new(
-                        facts
-                            .resources
-                            .reservation_quota_pct_for(stage_persona(facts, stage)),
-                    ),
+                    &stage_quota_demand(facts, stage, stage_persona(facts, stage)),
                 )
                 .0;
                 let waiting = matches!(decision, AvailabilityDecision::WaitingOnly { .. });
@@ -5363,11 +5359,7 @@ pub(crate) fn apply_authorization(
                         &facts.resources,
                         facts.authorization.api_fallback,
                         Units(0),
-                        &crate::resource::QuotaDemandFacts::new(
-                            facts
-                                .resources
-                                .reservation_quota_pct_for(stage_definition.persona),
-                        ),
+                        &stage_quota_demand(facts, &stage, stage_definition.persona),
                     );
                     context.candidates = candidates;
                     context.excluded = excluded;
@@ -5675,11 +5667,7 @@ pub(crate) fn schedule_resources(
                     availability = crate::resource::decide_availability_with_quota_gate(
                         subscription,
                         &facts.resources.subscription_reservations,
-                        &crate::resource::QuotaDemandFacts::new(
-                            facts
-                                .resources
-                                .reservation_quota_pct_for(stage_persona(facts, &stage)),
-                        ),
+                        &stage_quota_demand(facts, &stage, stage_persona(facts, &stage)),
                     )
                     .0;
                 } else {
@@ -7007,6 +6995,29 @@ fn m5_builder_currently_available(facts: &ClaimFacts, model: &AgentModel) -> boo
 }
 
 /// 與 fallback／交易預留共用的可用性：含既有預留與該 persona 的預留比例 Q 之週額度門檻。
+// 與 reconcile_pending_ready 的排序一致：同 stage 多筆時選 attempt 最小者，
+// attempt 相同時以 JobRef 決定順序。
+fn stage_quota_demand<'a>(
+    facts: &'a ClaimFacts,
+    stage: &StageId,
+    persona: Persona,
+) -> crate::resource::QuotaDemandFacts<'a> {
+    let mut demand =
+        crate::resource::QuotaDemandFacts::new(facts.resources.reservation_quota_pct_for(persona));
+    demand.release = facts
+        .jobs
+        .iter()
+        .filter(|job| job.current && job.state == JobState::Ready && &job.stage == stage)
+        .min_by(|a, b| {
+            a.r#ref
+                .attempt
+                .cmp(&b.r#ref.attempt)
+                .then_with(|| a.r#ref.cmp(&b.r#ref))
+        })
+        .map(|job| &job.r#ref);
+    demand
+}
+
 fn subscription_gated_available(
     facts: &ClaimFacts,
     subscription: &crate::resource::SubscriptionAvailability,
@@ -8223,7 +8234,16 @@ fn next_available_model(
                 .iter()
                 .find(|subscription| &subscription.agent_model == *model)
                 .is_some_and(|subscription| {
-                    subscription_gated_available(facts, subscription, persona)
+                    matches!(
+                        crate::resource::decide_availability_with_quota_gate(
+                            subscription,
+                            &facts.resources.subscription_reservations,
+                            &stage_quota_demand(facts, &stage.id, persona)
+                        )
+                        .0,
+                        AvailabilityDecision::Available
+                            | AvailabilityDecision::AvailableQuotaUnknown
+                    )
                 })
         })
         .cloned()

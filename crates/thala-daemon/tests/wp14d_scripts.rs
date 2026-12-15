@@ -43,10 +43,14 @@ if args[0]=='inspect':
     elif 'Running' in fmt: print('false' if (root/'stopped').exists() else 'true')
     else: print('new:image')
 elif args[0]=='stop': (root/'stopped').touch()
-elif args[0]=='image': print('m5-control-2' if 'thala.control-evidence' in ' '.join(args) else 'old-id')
+elif args[0]=='image':
+    if 'thala.control-evidence' in ' '.join(args): print('m5-control-2')
+    elif 'json .Config.Labels' in ' '.join(args): print('{"thala.daemon-protocol":"1","thala.monitor-wire":"2","thala.schema-range":"5..=5"}')
+    else: print('old-id')
 elif args[0]=='volume': print('rb-j8')
 elif args[0]=='rename': (root/args[1]).rename(root/args[2])
 elif args[0]=='rm': (root/args[-1]).unlink(missing_ok=True)
+elif args[0]=='run' and '--entrypoint' in args and args[args.index('--entrypoint')+1]=='/opt/thala/bin/thala-daemon' and '--build-info' in args: print('{"daemon_protocol":1,"monitor_wire":2,"schema_contract":{"range":{"readable_min":5,"readable_max":5,"writable_min":5,"writable_max":5},"migration_target":5}}')
 elif args[0]=='run': print('restore details')
 # M5 v8：rollback 停止容器前的共用物件權限正規化（thala_ctl_normalize_shared_objects）；其他 exec 仍視為未預期。
 elif args[0]=='exec' and 'thala-normalize' in args: print('normalized=0')

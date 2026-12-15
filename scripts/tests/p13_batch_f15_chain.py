@@ -53,7 +53,7 @@ docker() {{
     rm) rm -rf "$d/$name";;
     stop) [[ -d "$d/$name" ]] && echo false > "$d/$name/running"; return 0;;
     start) [[ -d "$d/$name" ]] || return 1; echo true > "$d/$name/running";;
-    run) echo '{{}}';;
+    run) if [[ "$*" == *'--entrypoint /opt/thala/bin/thala-daemon'* && "$*" == *--build-info* ]]; then echo '{{"daemon_protocol":1,"monitor_wire":1,"schema_contract":{{"range":{{"readable_min":0,"readable_max":6,"writable_min":0,"writable_max":6}},"migration_target":6}}}}'; else echo '{{}}'; fi;;
     *) return 0;;
   esac
 }}

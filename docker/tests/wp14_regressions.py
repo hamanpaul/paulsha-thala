@@ -1250,7 +1250,7 @@ image)
   if [[ "$BAD_LABELS" == 1 ]]; then echo '{}'; else
     echo '{"org.opencontainers.image.revision":"0123456789012345678901234567890123456789","thala.daemon-protocol":"1","thala.schema-range":"5..=5","thala.monitor-wire":"2","thala.flavor":"ci-release"}'
   fi;;
-run) echo '{"codex":"fixture-1","claude":"fixture-1"}';;
+run) if [[ "$*" == *'--entrypoint /opt/thala/bin/thala-daemon'* && "$*" == *--build-info* ]]; then echo '{"daemon_protocol":1,"monitor_wire":2,"schema_contract":{"range":{"readable_min":5,"readable_max":5,"writable_min":5,"writable_max":5},"migration_target":5}}'; else echo '{"codex":"fixture-1","claude":"fixture-1"}'; fi;;
 exec)
   if [[ "$*" == *' thala-normalize '* && "$NORMALIZE_FAIL" == 1 ]]; then echo 'cannot read or correct 1 shared object(s)'; exit 1; fi;;
 inspect)

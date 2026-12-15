@@ -25,6 +25,8 @@ ctl() {{
 docker() {{
  case "$*" in
   *control-evidence*) echo m5-control-2;;
+  *json*.Config.Labels*) echo '{{"thala.daemon-protocol":"1","thala.monitor-wire":"1","thala.schema-range":"0..=6"}}';;
+  run*'--entrypoint /opt/thala/bin/thala-daemon'*--build-info*) echo '{{"daemon_protocol":1,"monitor_wire":1,"schema_contract":{{"range":{{"readable_min":0,"readable_max":6,"writable_min":0,"writable_max":6}},"migration_target":6}}}}';;
   *installer-run*) echo fixture;;
   *State.Running*) echo true;;
   'inspect fixture-rollback-previous') return 1;;
@@ -377,6 +379,7 @@ docker() {{
   *json*.Config.Labels*) echo '{labels}';;
   *installer-run*) echo fixture;;
   *Config.Image*) echo old;;
+  run*'--entrypoint /opt/thala/bin/thala-daemon'*--build-info*) echo '{{"daemon_protocol":1,"monitor_wire":1,"schema_contract":{{"range":{{"readable_min":0,"readable_max":6,"writable_min":0,"writable_max":6}},"migration_target":6}}}}';;
   run*) echo '{{}}';;
   *) return 0;;
  esac

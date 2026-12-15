@@ -6921,7 +6921,7 @@ fn m5_tier_selection_trace(
                     .iter()
                     .any(|(out, reason)| out == *model && reason == TIER_NO_HEADROOM)
             })
-            .filter(|(_, model)| m5_builder_currently_available(facts, model))
+            .filter(|(_, model)| m5_builder_currently_available(facts, &stage.id, model))
             .filter_map(|(_, model)| {
                 let tier = set.and_then(|set| crate::capability::tier_of(set, model))?;
                 if selected_builder.is_some_and(|selected_tier| tier <= selected_tier) {
@@ -6982,7 +6982,7 @@ fn m5_tier_selection_trace(
 
 /// `downgraded_from` 用的可用性：與 fallback 記入 skipped 的判定一致。有訂閱紀錄者需 Available／AvailableQuotaUnknown；
 /// 無訂閱紀錄者不會被記入 skipped，視為可用；pi 不走訂閱，依 API fallback 條件判定。
-fn m5_builder_currently_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
+fn m5_builder_currently_available(facts: &ClaimFacts, stage: &StageId, model: &AgentModel) -> bool {
     if model.harness == "pi" {
         return m5_reviewer_model_available(facts, model);
     }
@@ -6994,7 +6994,15 @@ fn m5_builder_currently_available(facts: &ClaimFacts, model: &AgentModel) -> boo
     {
         None => true,
         Some(subscription) => {
-            subscription_gated_available(facts, subscription, crate::persona::Persona::Builder)
+            matches!(
+                crate::resource::decide_availability_with_quota_gate(
+                    subscription,
+                    &facts.resources.subscription_reservations,
+                    &stage_quota_demand(facts, stage, Persona::Builder),
+                )
+                .0,
+                AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+            )
         }
     }
 }
@@ -7225,7 +7233,11 @@ mod b4_fallback_quota_gate_tests {
             &facts.resources.subscriptions[1],
             Persona::Builder
         ));
-        assert!(!m5_builder_currently_available(&facts, &model("m2")));
+        assert!(!m5_builder_currently_available(
+            &facts,
+            &"build".into(),
+            &model("m2")
+        ));
 
         facts.resources.subscription_reservations.clear();
         assert_eq!(

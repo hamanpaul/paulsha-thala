@@ -371,3 +371,70 @@ proptest::proptest! {
         proptest::prop_assert_eq!(without, derived_actions(&facts));
     }
 }
+
+#[test]
+fn builder_tier_trace_excludes_own_reservation() {
+    use thala_domain::authorization::ApiFallback;
+    use thala_domain::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+        ReviewerTierRuleKind,
+    };
+    let (mut facts, ready) = pending_ready_facts();
+    let high = model();
+    let low = AgentModel {
+        harness: "agy".into(),
+        model: "low".into(),
+    };
+    let reviewer = AgentModel {
+        harness: "pi".into(),
+        model: "reviewer".into(),
+    };
+    facts.authorization.allowed_agent_models = vec![high.clone(), low.clone(), reviewer.clone()];
+    facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+    facts.resources.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    facts.resources.capability_tiers = Some(CapabilityTierSetRecord {
+        revision: "test".into(),
+        entries: [
+            (high.clone(), CapabilityTierKind::Tier3),
+            (low, CapabilityTierKind::Tier1),
+            (reviewer, CapabilityTierKind::Tier2),
+        ]
+        .into_iter()
+        .map(|(agent_model, tier)| ModelCapabilityRecord {
+            agent_model,
+            tier,
+            evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "test".into(),
+        })
+        .collect(),
+    });
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(14);
+    facts
+        .resources
+        .reservation_quota_pct
+        .insert(ready.persona, 3);
+    let trace = |facts: &thala_domain::facts::ClaimFacts| {
+        let thala_domain::next_step::Derivation::Continue(step) =
+            thala_domain::next_step::derive_next_step(
+                facts,
+                &facts_git_for_test(facts),
+                &thala_domain::ports::DeterministicFallback,
+            )
+        else {
+            panic!("expected step")
+        };
+        step.selection_traces
+            .get(&ready.stage)
+            .unwrap()
+            .tier
+            .clone()
+            .unwrap()
+    };
+    let without = trace(&facts);
+    assert_eq!(without.downgraded_from, Some(high));
+    facts
+        .resources
+        .subscription_reservations
+        .push(reserve(facts.jobs.last().unwrap().r#ref.clone(), 3));
+    assert_eq!(trace(&facts), without);
+}

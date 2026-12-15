@@ -4695,7 +4695,7 @@ proptest::proptest! {\n\
             ),
             (
                 "crates/thala-store/tests/migration.rs",
-                "shipped_migration_list_is_exactly_0001_to_0006"
+                "shipped_migration_list_is_exactly_0001_to_0007"
             ),
         ]
     );
@@ -5265,7 +5265,7 @@ fn live_allowance_deviations() -> (
     );
     renames.insert(
         "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005",
-        "shipped_migration_list_is_exactly_0001_to_0006",
+        "shipped_migration_list_is_exactly_0001_to_0007",
     );
     let result = scan_worktree_sources(
         &manifest_repository_root(),
@@ -5452,7 +5452,7 @@ fn m5_chd12_m1_to_m4_tests_unchanged_after_next_step_changes() {
     );
     renames.insert(
         "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005",
-        "shipped_migration_list_is_exactly_0001_to_0006",
+        "shipped_migration_list_is_exactly_0001_to_0007",
     );
     let scan =
         verify_worktree_test_expectations(&root, F_CHD12_BASELINE_REVISION, &renames, &document)

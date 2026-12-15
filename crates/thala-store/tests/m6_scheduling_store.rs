@@ -3,7 +3,12 @@ use thala_domain::scheduling::{ProfileNameKind, SchedulingEventOutcome, Scheduli
 use thala_store::{connection::open_in_memory, facts, write};
 
 fn snapshot(conn: &rusqlite::Connection, table: &str) -> (Vec<String>, (i64, Option<i64>)) {
-    let sql = format!("SELECT json_array(*) FROM {table} ORDER BY recorded_seq");
+    let columns = match table {
+        "scheduling_policy_versions" => "revision, policy_digest, schema_version, content_json, recorded_unix, recorded_seq",
+        "scheduling_events" => "kind, input_digest, reason, claim_id, job_id, attempt, successor_job_id, successor_attempt, policy_digest, profile, authorization_version, detail_json, recorded_unix, recorded_seq",
+        _ => panic!("未知的調度資料表"),
+    };
+    let sql = format!("SELECT json_array({columns}) FROM {table} ORDER BY recorded_seq");
     let rows = conn
         .prepare(&sql)
         .unwrap()
@@ -262,4 +267,46 @@ fn activation_rejects_same_key_with_different_optional_content() {
         matches!(write::activate_scheduling_policy(&conn, &policy.revision, ProfileNameKind::Fast, None, &reason, 3), Err(thala_store::connection::StoreError::InvalidData(message)) if message.starts_with("REFUSED："))
     );
     assert_eq!(before, snapshot(&conn, "scheduling_events"));
+}
+
+#[test]
+fn snapshots_detect_changed_row_contents() {
+    let conn = open_in_memory().unwrap();
+    let policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
+    write::activate_scheduling_policy(
+        &conn,
+        &policy.revision,
+        ProfileNameKind::Fast,
+        None,
+        &NonEmptyString::new("測試").unwrap(),
+        2,
+    )
+    .unwrap();
+    for (table, trigger, column, value) in [
+        (
+            "scheduling_policy_versions",
+            "scheduling_policy_versions_immutable",
+            "content_json",
+            "{}",
+        ),
+        (
+            "scheduling_events",
+            "scheduling_events_immutable",
+            "detail_json",
+            "{}",
+        ),
+    ] {
+        let before = snapshot(&conn, table);
+        conn.execute_batch(&format!("DROP TRIGGER {trigger}"))
+            .unwrap();
+        conn.execute(&format!("UPDATE {table} SET {column} = ?1"), [value])
+            .unwrap();
+        assert_ne!(
+            before,
+            snapshot(&conn, table),
+            "{table} 的內容變更應反映於快照"
+        );
+    }
 }

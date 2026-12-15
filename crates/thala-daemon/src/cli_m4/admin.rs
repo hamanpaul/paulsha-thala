@@ -20,7 +20,7 @@ pub(crate) struct AdminArgs {
 
 #[derive(Debug, Subcommand)]
 enum AdminCommand {
-    /// 確認目前設定可載入。CLI 在分派前已驗證；到達這裡即通過。
+    /// 檢查設定可載入，並驗證各 harness 的派工設定。
     CheckConfig,
     /// 修正容器布局的擁有者與權限。只接受 `--repair`。
     InitLayout {
@@ -53,7 +53,38 @@ pub(crate) fn run(
     _environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
     match &args.command {
-        AdminCommand::CheckConfig => Ok("OK 設定可載入".to_owned()),
+        AdminCommand::CheckConfig => {
+            let mut errors = Vec::new();
+            let mut warnings = Vec::new();
+            for table in &config.harness_tables {
+                if crate::agents::harness_table_free_commands_valid(table) {
+                    continue;
+                }
+                let name = format!("{:?}", table.harness).to_ascii_lowercase();
+                let reason = if table.harness == thala_domain::agent::HarnessKind::Copilot
+                    && table.dispatch_enabled
+                    && table.identity_pointer.is_none()
+                {
+                    "缺少 identity_pointer"
+                } else {
+                    "launch_argv／commands 靜態檢查未通過"
+                };
+                if table.dispatch_enabled {
+                    errors.push(format!("{name}：{reason}"));
+                } else {
+                    warnings.push(format!("WARN {name}：{reason}"));
+                }
+            }
+            if !errors.is_empty() {
+                return Err(CliError::ConfigRejected(errors.join("\n")));
+            }
+            let mut output = "OK 設定可載入".to_owned();
+            for warning in warnings {
+                output.push('\n');
+                output.push_str(&warning);
+            }
+            Ok(output)
+        }
         AdminCommand::InitLayout { repair } => init_layout(config, *repair),
         AdminCommand::Claims => claims(config),
     }
@@ -347,6 +378,86 @@ mod tests {
             "deployment": "local"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn check_config_validates_all_harness_tables() {
+        use thala_domain::agent::HarnessKind;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.harness_tables = crate::agents::load_harness_command_tables(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness"
+        ))
+        .unwrap();
+        let check = |config: &DaemonConfig| {
+            run(
+                &AdminArgs {
+                    command: AdminCommand::CheckConfig,
+                },
+                config,
+                &BTreeMap::new(),
+            )
+        };
+        assert_eq!(check(&config).unwrap(), "OK 設定可載入");
+
+        let copilot = config
+            .harness_tables
+            .iter_mut()
+            .find(|t| t.harness == HarnessKind::Copilot)
+            .unwrap();
+        copilot.dispatch_enabled = true;
+        copilot.identity_pointer = None;
+        let error = format!("{:?}", check(&config).unwrap_err());
+        assert!(
+            error.contains("copilot") && error.contains("identity_pointer"),
+            "{error}"
+        );
+
+        let codex = config
+            .harness_tables
+            .iter_mut()
+            .find(|t| t.harness == HarnessKind::Codex)
+            .unwrap();
+        codex.dispatch_enabled = true;
+        codex.launch_argv = vec!["invalid".into()];
+        let error = format!("{:?}", check(&config).unwrap_err());
+        assert!(
+            error.contains("codex") && error.contains("copilot"),
+            "{error}"
+        );
+        assert_eq!(error.matches("靜態檢查").count(), 1);
+
+        let copilot = config
+            .harness_tables
+            .iter_mut()
+            .find(|t| t.harness == HarnessKind::Copilot)
+            .unwrap();
+        copilot.dispatch_enabled = false;
+        let error = format!("{:?}", check(&config).unwrap_err());
+        assert!(error.contains("codex"), "{error}");
+        let codex = config
+            .harness_tables
+            .iter_mut()
+            .find(|t| t.harness == HarnessKind::Codex)
+            .unwrap();
+        codex.dispatch_enabled = false;
+        let pi = config
+            .harness_tables
+            .iter_mut()
+            .find(|t| t.harness == HarnessKind::Pi)
+            .unwrap();
+        pi.dispatch_enabled = false;
+        pi.launch_argv.clear();
+        let output = check(&config).unwrap();
+        assert_eq!(output.lines().next(), Some("OK 設定可載入"));
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains("WARN") && line.contains("pi")),
+            "{output}"
+        );
     }
 
     #[test]

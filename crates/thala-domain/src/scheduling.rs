@@ -7,6 +7,8 @@
 use crate::authorization::AgentModel;
 use crate::capability::{CapabilityEvidenceKind, CapabilityTierKind};
 use crate::digest::Digest;
+use crate::ids::{ClaimId, NonEmptyString, Seq};
+use crate::job::JobRef;
 use crate::persona::Persona;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,6 +105,112 @@ pub struct SchedulingPolicyRecord {
     pub profiles: SchedulingProfilesRecord,
     pub subscriptions: BTreeMap<String, SubscriptionPolicyRecord>,
     pub active_profile: ProfileNameKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulingPolicyVersionRecord {
+    pub revision: String,
+    pub policy_digest: Digest,
+    pub schema_version: u32,
+    pub policy: SchedulingPolicyRecord,
+    pub recorded_unix: u64,
+    pub recorded_seq: Seq,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchedulingEventKind {
+    PolicyActivated,
+    AuthorizationRestored,
+    AuthorizationRestoreSkipped,
+    Reselected,
+    SelectionWaiting,
+    SelectionAsked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulingEventIntent {
+    pub kind: SchedulingEventKind,
+    pub input_digest: Digest,
+    pub reason: NonEmptyString,
+    pub claim: Option<ClaimId>,
+    pub job: Option<JobRef>,
+    pub successor: Option<JobRef>,
+    pub policy_digest: Option<Digest>,
+    pub profile: Option<ProfileNameKind>,
+    pub authorization_version: Option<u32>,
+    pub detail: serde_json::Value,
+}
+
+impl SchedulingEventIntent {
+    pub fn validate(&self) -> Result<(), SchedulingPolicyError> {
+        use SchedulingEventKind::*;
+        if !self.detail.is_object() {
+            return invalid("事件 detail 必須是 JSON 物件");
+        }
+        let valid = match self.kind {
+            PolicyActivated => {
+                self.policy_digest.is_some()
+                    && self.profile.is_some()
+                    && self.claim.is_none()
+                    && self.job.is_none()
+                    && self.successor.is_none()
+                    && self.authorization_version.is_none()
+            }
+            AuthorizationRestored | AuthorizationRestoreSkipped => {
+                self.claim.is_some()
+                    && self.authorization_version.is_some()
+                    && self.job.is_none()
+                    && self.successor.is_none()
+            }
+            Reselected => {
+                self.claim.is_some()
+                    && self.job.is_some()
+                    && self.successor.is_some()
+                    && self.job != self.successor
+            }
+            SelectionWaiting | SelectionAsked => self.claim.is_some() && self.successor.is_none(),
+        };
+        if !valid {
+            return invalid("調度事件欄位與種類不符");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulingEventRecord {
+    pub intent: SchedulingEventIntent,
+    pub recorded_unix: u64,
+    pub recorded_seq: Seq,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SchedulingEventOutcome {
+    Inserted(Seq),
+    Duplicate(Seq),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulingActivationRecord {
+    pub version: SchedulingPolicyVersionRecord,
+    pub profile: ProfileNameKind,
+    pub activated_seq: Seq,
+    pub previous_activated_seq: Option<Seq>,
+    pub reason: NonEmptyString,
+}
+
+/// 以預期啟用序號區分不同切換操作，同一請求則維持相同 digest。
+pub fn scheduling_activation_input_digest(
+    policy_digest: Digest,
+    profile: ProfileNameKind,
+    expected_active_seq: Option<Seq>,
+) -> Digest {
+    Digest::of(&(policy_digest, profile, expected_active_seq))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -222,5 +330,182 @@ impl SchedulingPolicyRecord {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::JobId;
+    use serde_json::json;
+
+    fn event(kind: SchedulingEventKind) -> SchedulingEventIntent {
+        SchedulingEventIntent {
+            kind,
+            input_digest: Digest::of(&"input"),
+            reason: NonEmptyString::new("原因").unwrap(),
+            claim: None,
+            job: None,
+            successor: None,
+            policy_digest: None,
+            profile: None,
+            authorization_version: None,
+            detail: json!({}),
+        }
+    }
+    fn job(id: &str) -> JobRef {
+        JobRef {
+            job: JobId(id.into()),
+            attempt: 1,
+        }
+    }
+
+    #[test]
+    fn event_validation_covers_each_kind() {
+        use SchedulingEventKind::*;
+        for kind in [
+            PolicyActivated,
+            AuthorizationRestored,
+            AuthorizationRestoreSkipped,
+            Reselected,
+            SelectionWaiting,
+            SelectionAsked,
+        ] {
+            let mut e = event(kind);
+            assert!(e.validate().is_err());
+            match kind {
+                PolicyActivated => {
+                    e.policy_digest = Some(Digest::of(&"policy"));
+                    assert!(e.validate().is_err());
+                    e.profile = Some(ProfileNameKind::Fast);
+                }
+                AuthorizationRestored | AuthorizationRestoreSkipped => {
+                    e.claim = Some(ClaimId("claim".into()));
+                    assert!(e.validate().is_err());
+                    e.authorization_version = Some(1);
+                }
+                Reselected => {
+                    e.claim = Some(ClaimId("claim".into()));
+                    assert!(e.validate().is_err());
+                    e.job = Some(job("a"));
+                    assert!(e.validate().is_err());
+                    e.successor = Some(job("b"));
+                }
+                SelectionWaiting | SelectionAsked => {
+                    e.claim = Some(ClaimId("claim".into()));
+                    e.job = Some(job("a"));
+                }
+            }
+            assert!(e.validate().is_ok());
+            if kind != PolicyActivated {
+                e.policy_digest = Some(Digest::of(&"policy"));
+                assert!(e.validate().is_ok());
+            }
+            let mut bad = e.clone();
+            bad.detail = json!([]);
+            assert!(bad.validate().is_err());
+            match kind {
+                PolicyActivated => {
+                    for field in 0..4 {
+                        let mut bad = e.clone();
+                        match field {
+                            0 => bad.claim = Some(ClaimId("claim".into())),
+                            1 => bad.job = Some(job("a")),
+                            2 => bad.successor = Some(job("b")),
+                            _ => bad.authorization_version = Some(1),
+                        };
+                        assert!(bad.validate().is_err());
+                    }
+                }
+                AuthorizationRestored | AuthorizationRestoreSkipped => {
+                    let mut bad = e.clone();
+                    bad.job = Some(job("a"));
+                    assert!(bad.validate().is_err());
+                    bad.job = None;
+                    bad.successor = Some(job("b"));
+                    assert!(bad.validate().is_err());
+                }
+                Reselected => {
+                    let mut bad = e.clone();
+                    bad.successor = bad.job.clone();
+                    assert!(bad.validate().is_err());
+                }
+                SelectionWaiting | SelectionAsked => {
+                    let mut bad = e.clone();
+                    bad.successor = Some(job("b"));
+                    assert!(bad.validate().is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kind_names_and_activation_digest() {
+        use SchedulingEventKind::*;
+        for (kind, name) in [
+            (PolicyActivated, "policy_activated"),
+            (AuthorizationRestored, "authorization_restored"),
+            (AuthorizationRestoreSkipped, "authorization_restore_skipped"),
+            (Reselected, "reselected"),
+            (SelectionWaiting, "selection_waiting"),
+            (SelectionAsked, "selection_asked"),
+        ] {
+            let s = serde_json::to_value(kind).unwrap();
+            assert_eq!(s, name);
+            assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        }
+        for (p, name) in [
+            (ProfileNameKind::Fast, "fast"),
+            (ProfileNameKind::Balanced, "balanced"),
+            (ProfileNameKind::Stable, "stable"),
+        ] {
+            assert_eq!(serde_json::to_value(p).unwrap(), name);
+        }
+        let a = Digest::of(&"a");
+        let b = Digest::of(&"b");
+        let first = scheduling_activation_input_digest(a, ProfileNameKind::Fast, None);
+        assert_eq!(
+            first,
+            scheduling_activation_input_digest(a, ProfileNameKind::Fast, None)
+        );
+        assert_ne!(
+            first,
+            scheduling_activation_input_digest(a, ProfileNameKind::Balanced, None)
+        );
+        assert_ne!(
+            first,
+            scheduling_activation_input_digest(b, ProfileNameKind::Fast, None)
+        );
+        assert_ne!(
+            first,
+            scheduling_activation_input_digest(a, ProfileNameKind::Fast, Some(Seq(1)))
+        );
+        assert_ne!(
+            scheduling_activation_input_digest(a, ProfileNameKind::Fast, Some(Seq(1))),
+            scheduling_activation_input_digest(a, ProfileNameKind::Fast, Some(Seq(2)))
+        );
+    }
+
+    #[test]
+    fn records_round_trip() {
+        let policy =
+            SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+        let version = SchedulingPolicyVersionRecord {
+            revision: policy.revision.clone(),
+            policy_digest: policy.digest(),
+            schema_version: policy.schema_version,
+            policy,
+            recorded_unix: 1,
+            recorded_seq: Seq(2),
+        };
+        let encoded = serde_json::to_string(&version).unwrap();
+        assert_eq!(version, serde_json::from_str(&encoded).unwrap());
+        let record = SchedulingEventRecord {
+            intent: event(SchedulingEventKind::SelectionAsked),
+            recorded_unix: 1,
+            recorded_seq: Seq(2),
+        };
+        let encoded = serde_json::to_string(&record).unwrap();
+        assert_eq!(record, serde_json::from_str(&encoded).unwrap());
     }
 }

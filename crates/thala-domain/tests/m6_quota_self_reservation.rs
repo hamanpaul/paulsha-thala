@@ -116,6 +116,96 @@ fn pending_ready_facts() -> (thala_domain::facts::ClaimFacts, ReadyJob) {
 }
 
 #[test]
+fn semantic_repair_keeps_pending_ready_with_own_reservation() {
+    use thala_domain::job::{
+        FailureClass, JobOutcome, JobResult, JobResultBinding, RuntimeEnvelope,
+    };
+    use thala_domain::next_step::{Derivation, ProduceReason, Producer};
+
+    let (mut facts, _) = pending_ready_facts();
+    facts.ledger.clear();
+    let failed = facts.jobs.last_mut().unwrap();
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: facts.current_runtime_instance_id.clone(),
+        pid: 1,
+        process_start_time: 1,
+        process_group_id: 1,
+        nonce: "failed".into(),
+    };
+    failed.state = JobState::Terminal { collected: true };
+    failed.last_runtime_envelope = Some(envelope.clone());
+    let failed_ref = failed.r#ref.clone();
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: failed_ref.clone(),
+            stage_contract_digest: failed.stage_contract_digest,
+            input_manifest_digest: failed.input.digest(),
+            runtime_instance_id: envelope.runtime_instance_id,
+            resolved_agent_model: failed.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Failed(FailureClass::OutputInvalid),
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 1),
+        terminal_exit: None,
+    });
+    let step = match thala_domain::next_step::derive_next_step(
+        &facts,
+        &facts_git_for_test(&facts),
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        Derivation::Continue(step) => step,
+        _ => panic!("expected semantic repair"),
+    };
+    assert!(step.trace.producers.iter().any(|p| matches!(p, Producer::Stage { reason: ProduceReason::SemanticRepair { failed_attempt }, .. } if failed_attempt == &failed_ref)), "{:?}", step.trace.producers);
+    let ready = step
+        .actions()
+        .iter()
+        .find_map(|a| match a {
+            NextAction::ReadyJob(r) => Some(r.clone()),
+            _ => None,
+        })
+        .expect("repair ready job");
+    let mut pending = facts.jobs.last().unwrap().clone();
+    pending.r#ref = JobRef {
+        job: JobId::from("semantic-pending"),
+        attempt: ready.attempt,
+    };
+    pending.state = JobState::Ready;
+    pending.last_runtime_envelope = None;
+    pending.input = ready.input.clone();
+    pending.stage_contract_digest = ready.stage_contract_digest;
+    facts.jobs.last_mut().unwrap().current = false;
+    facts.jobs.push(pending.clone());
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(14);
+    facts
+        .resources
+        .reservation_quota_pct
+        .insert(ready.persona, 3);
+    facts
+        .resources
+        .subscription_reservations
+        .push(reserve(pending.r#ref.clone(), 3));
+    let actual = derived_actions(&facts);
+    assert!(
+        actual
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(r) if ready_binding_eq(&pending, r))),
+        "{actual:?}"
+    );
+    let binding = derived_actions(&capacity_neutral_facts(&facts));
+    assert!(
+        binding
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(r) if ready_binding_eq(&pending, r))),
+        "{binding:?}"
+    );
+    let outcome = reconcile_pending_ready(&facts, &actual, &binding);
+    assert_eq!(outcome.keep_pending, vec![pending.r#ref]);
+    assert!(outcome.supersede.is_empty());
+}
+
+#[test]
 fn pending_ready_does_not_count_its_own_quota_twice() {
     let (mut facts, expected) = pending_ready_facts();
     facts.resources.subscriptions[0].weekly_remaining_pct = Some(14);
@@ -221,6 +311,7 @@ fn another_claim_job_at_same_stage_remains_counted() {
 #[test]
 fn launched_job_reservation_remains_counted() {
     let (mut facts, ready) = pending_ready_facts();
+    facts.ledger.clear();
     facts
         .resources
         .reservation_quota_pct
@@ -234,12 +325,17 @@ fn launched_job_reservation_remains_counted() {
         process_group_id: 1,
         nonce: "nonce".into(),
     });
+    job.stage = "other-stage".into();
     let reference = job.r#ref.clone();
     facts
         .resources
         .subscription_reservations
         .push(reserve(reference, 3));
     assert!(!derived_actions(&facts)
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(r) if r.stage == ready.stage)));
+    facts.resources.subscription_reservations.clear();
+    assert!(derived_actions(&facts)
         .iter()
         .any(|a| matches!(a, NextAction::ReadyJob(r) if r.stage == ready.stage)));
 }

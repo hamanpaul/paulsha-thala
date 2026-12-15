@@ -1169,7 +1169,7 @@ fn launch_one_inner(
         ));
     }
     let runtime_owner = if isolation == JobIsolation::UidSeparated {
-        // Baseline 與 launch 輸入由 root 擁有，並允許 Core 讀取。
+        // Local 與 Container 的 baseline 均由 root 寫入，目錄須由 root 擁有並允許 Core 讀取。
         config.core_uid.map(|(_, gid)| container_root_owner(gid))
     } else {
         None

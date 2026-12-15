@@ -199,6 +199,26 @@ fn other_reservations_remain_counted_and_initial_binding_is_preserved() {
 }
 
 #[test]
+fn another_claim_job_at_same_stage_remains_counted() {
+    let (mut facts, ready) = pending_ready_facts();
+    facts
+        .resources
+        .reservation_quota_pct
+        .insert(ready.persona, 3);
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(14);
+    let mut other = facts.jobs.pop().unwrap();
+    other.claim = "other-claim".into();
+    facts
+        .resources
+        .subscription_reservations
+        .push(reserve(other.r#ref.clone(), 3));
+    facts.jobs.push(other);
+    assert!(!derived_actions(&facts)
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(r) if r.stage == ready.stage)));
+}
+
+#[test]
 fn launched_job_reservation_remains_counted() {
     let (mut facts, ready) = pending_ready_facts();
     facts

@@ -5152,7 +5152,12 @@ fn budget_ledger_for_stage_dispatch(
     let current_stage_reservations = facts
         .jobs
         .iter()
-        .filter(|job| job.current && job.state == JobState::Ready && &job.stage == stage)
+        .filter(|job| {
+            job.claim == facts.claim.id
+                && job.current
+                && job.state == JobState::Ready
+                && &job.stage == stage
+        })
         .map(|job| job.reservation.clone())
         .collect::<BTreeSet<_>>();
     facts
@@ -6994,7 +6999,6 @@ fn m5_builder_currently_available(facts: &ClaimFacts, model: &AgentModel) -> boo
     }
 }
 
-/// 與 fallback／交易預留共用的可用性：含既有預留與該 persona 的預留比例 Q 之週額度門檻。
 // 與 reconcile_pending_ready 的排序一致：同 stage 多筆時選 attempt 最小者，
 // attempt 相同時以 JobRef 決定順序。
 fn stage_quota_demand<'a>(
@@ -7007,7 +7011,12 @@ fn stage_quota_demand<'a>(
     demand.release = facts
         .jobs
         .iter()
-        .filter(|job| job.current && job.state == JobState::Ready && &job.stage == stage)
+        .filter(|job| {
+            job.claim == facts.claim.id
+                && job.current
+                && job.state == JobState::Ready
+                && &job.stage == stage
+        })
         .min_by(|a, b| {
             a.r#ref
                 .attempt
@@ -7018,6 +7027,7 @@ fn stage_quota_demand<'a>(
     demand
 }
 
+/// 與 fallback／交易預留共用的可用性：含既有預留與該 persona 的預留比例 Q 之週額度門檻。
 fn subscription_gated_available(
     facts: &ClaimFacts,
     subscription: &crate::resource::SubscriptionAvailability,

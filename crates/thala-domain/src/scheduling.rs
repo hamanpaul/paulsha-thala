@@ -397,6 +397,27 @@ mod tests {
                 }
             }
             assert!(e.validate().is_ok());
+            let required_fields: &[&str] = match kind {
+                PolicyActivated => &["policy_digest", "profile"],
+                AuthorizationRestored | AuthorizationRestoreSkipped => {
+                    &["claim", "authorization_version"]
+                }
+                Reselected => &["claim", "job", "successor"],
+                SelectionWaiting | SelectionAsked => &["claim"],
+            };
+            for field in required_fields {
+                let mut missing = e.clone();
+                match *field {
+                    "policy_digest" => missing.policy_digest = None,
+                    "profile" => missing.profile = None,
+                    "claim" => missing.claim = None,
+                    "authorization_version" => missing.authorization_version = None,
+                    "job" => missing.job = None,
+                    "successor" => missing.successor = None,
+                    _ => unreachable!(),
+                }
+                assert!(missing.validate().is_err(), "{kind:?} 缺少 {field}");
+            }
             if kind != PolicyActivated {
                 e.policy_digest = Some(Digest::of(&"policy"));
                 assert!(e.validate().is_ok());

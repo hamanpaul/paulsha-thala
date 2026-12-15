@@ -570,9 +570,10 @@ fn container_cargo_environment(
     test_executable: bool,
 ) {
     command.envs(container_cargo_pairs(deployment));
-    if deployment == crate::config::DeploymentKind::Container && test_executable {
-        // Test-created repositories must own their object namespace. The
-        // parent job and Cargo no-run build retain the attempt context.
+    if test_executable {
+        // 測試執行檔自建的 repository 一律擁有自己的 object namespace。
+        // Container 與 Local UID 租約的 launch.env 帶有 attempt context；
+        // 同 UID 沒有這些鍵，移除不生效。build 等其他子程序保留原環境。
         command
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");

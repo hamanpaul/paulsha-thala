@@ -60,6 +60,8 @@ use crate::merge_queue;
 mod m5;
 use crate::seq::next_seq;
 pub use m5::*;
+mod scheduling;
+pub use scheduling::*;
 
 /// 無進度期限：等待寫鎖時，其他連線在這段時間內都沒有提交，才視為卡死並回傳 BUSY。
 /// 高負載下單筆交易（持鎖期間的 fsync 與排程）可停滯數十秒，30 秒會誤判為卡死。

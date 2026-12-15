@@ -56,6 +56,8 @@ use crate::connection::StoreError;
 
 pub(crate) mod m5;
 pub use m5::*;
+mod scheduling;
+pub use scheduling::*;
 
 trait FromJson: Sized {
     fn from_json(source: &str) -> Result<Self, StoreError>;

@@ -1830,6 +1830,21 @@ const M6_CASES: &[(&str, &str, bool, &str)] = &[
 ];
 
 #[test]
+fn m6_immutable_triggers_each_fire_on_real_update_or_delete() {
+    for (trigger, table, is_update, needle) in M6_CASES {
+        let conn = seeded();
+        let column = insert_generic_row(&conn, table);
+        let action = if *is_update {
+            format!("UPDATE {table} SET {column} = {column};")
+        } else {
+            format!("DELETE FROM {table};")
+        };
+        let error = conn.execute_batch(&action).expect_err(trigger);
+        assert_constraint(&error, needle);
+    }
+}
+
+#[test]
 fn cases_cover_every_update_or_delete_trigger_exactly_once() {
     let mut seen: Vec<&str> = CASES
         .iter()

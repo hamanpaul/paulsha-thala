@@ -15,7 +15,7 @@ use thala_domain::agent::{
 use thala_domain::authorization::AgentModel;
 use thala_domain::capability::CapabilityTierSetRecord;
 use thala_domain::judgment_provider::JEV_ENDPOINT_HOST;
-use thala_domain::release::SchemaRangeRecord;
+
 use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::snapshot::SnapshotBody;
 use thala_domain::trial::EgressSampleRecord;
@@ -142,13 +142,7 @@ pub fn seed(db: &Path, input: &Value) -> Result<Value, String> {
     {
         return Err("T0 J13 不可偽造 job 結果或 job attempt 證據".into());
     }
-    let range = SchemaRangeRecord {
-        readable_min: 6,
-        readable_max: 6,
-        writable_min: 6,
-        writable_max: 6,
-        migrates_to: None,
-    };
+    let range = crate::m5_t0_evidence::t0_schema_range();
     let connection =
         thala_store::connection::open_checked(db, &range, true).map_err(store_error)?;
     thala_store::write::record_capability_tier_set(&connection, &tiers, now / 1000)

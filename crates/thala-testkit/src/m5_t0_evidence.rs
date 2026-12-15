@@ -178,6 +178,20 @@ fn observations(jobs: &[Value], resolutions: &Value, installed: u64) -> Result<V
     )
 }
 
+pub(crate) fn t0_schema_range() -> SchemaRangeRecord {
+    let latest = thala_store::migrate::MIGRATIONS
+        .last()
+        .expect("migration 必須存在")
+        .0;
+    SchemaRangeRecord {
+        readable_min: 6,
+        readable_max: latest,
+        writable_min: 6,
+        writable_max: latest,
+        migrates_to: None,
+    }
+}
+
 /// Persist only exactly the source-marked material freshly derived from the existing jobs.
 /// All validation precedes writes; store APIs preserve witness/mutation attestations.
 pub fn seed(db: &Path, input: &Value) -> Result<Value, String> {
@@ -192,13 +206,7 @@ pub fn seed(db: &Path, input: &Value) -> Result<Value, String> {
             .map_err(|_| "T0 probes invalid")?;
     let samples: Vec<EgressSampleRecord> = serde_json::from_value(input["egress_samples"].clone())
         .map_err(|_| "T0 samples invalid")?;
-    let range = SchemaRangeRecord {
-        readable_min: 6,
-        readable_max: 6,
-        writable_min: 6,
-        writable_max: 6,
-        migrates_to: None,
-    };
+    let range = t0_schema_range();
     let connection =
         thala_store::connection::open_checked(db, &range, true).map_err(store_error)?;
     seed_isolation_probes(&connection, &probes)?;
@@ -326,6 +334,39 @@ mod tests {
             ],
             json!([{"job": job, "harness": "claude", "hosts": ["api.anthropic.com"], "ips": []}]),
         )
+    }
+
+    #[test]
+    fn schema_range_opens_v6_and_latest_database() {
+        let directory = std::env::temp_dir().join(format!("thala-t0-range-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, migrations) in [
+            ("v6", &thala_store::migrate::MIGRATIONS[..6]),
+            ("latest", thala_store::migrate::MIGRATIONS),
+        ] {
+            let path = directory.join(name);
+            let mut db = rusqlite::Connection::open(&path).unwrap();
+            thala_store::migrate::migrate_with(&mut db, migrations, None).unwrap();
+            drop(db);
+            thala_store::connection::open_checked(&path, &super::t0_schema_range(), true).unwrap();
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn t0_schema_range_tracks_latest_migration() {
+        let range = super::t0_schema_range();
+        let latest = thala_store::migrate::MIGRATIONS.last().unwrap().0;
+        assert_eq!(
+            (
+                range.readable_min,
+                range.readable_max,
+                range.writable_min,
+                range.writable_max,
+                range.migrates_to
+            ),
+            (6, latest, 6, latest, None)
+        );
     }
 
     #[test]
@@ -471,13 +512,7 @@ mod tests {
     }
 
     fn open_test_database(db: &Path) -> thala_store::connection::StoreConnectionReceipt {
-        let range = SchemaRangeRecord {
-            readable_min: 6,
-            readable_max: 6,
-            writable_min: 6,
-            writable_max: 6,
-            migrates_to: None,
-        };
+        let range = super::t0_schema_range();
         thala_store::connection::open_checked(db, &range, true).unwrap()
     }
 }

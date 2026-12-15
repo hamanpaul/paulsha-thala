@@ -50,13 +50,7 @@ pub(crate) fn run(
             let _lock = acquire_daemon_lock(Path::new(&config.paths.state_dir))?;
             let connection = thala_store::connection::open_checked(
                 Path::new(&config.paths.state_db),
-                &SchemaRangeRecord {
-                    readable_min: 6,
-                    readable_max: 6,
-                    writable_min: 6,
-                    writable_max: 6,
-                    migrates_to: None,
-                },
+                &adopt_schema_range(),
                 false,
             )
             .map_err(|_| CliError::Store)?;
@@ -81,6 +75,20 @@ pub(crate) fn run(
             adopt_with_authority(&connection, &roots, discard, config.core_uid)?;
             Ok("volume 身分已重新採用".to_owned())
         }
+    }
+}
+
+fn adopt_schema_range() -> SchemaRangeRecord {
+    let latest = thala_store::migrate::MIGRATIONS
+        .last()
+        .expect("migration 必須存在")
+        .0;
+    SchemaRangeRecord {
+        readable_min: 6,
+        readable_max: latest,
+        writable_min: 6,
+        writable_max: latest,
+        migrates_to: None,
     }
 }
 
@@ -154,6 +162,38 @@ mod tests {
     use std::path::PathBuf;
     use thala_domain::projection::VolumeKind;
     use thala_domain::release::{VolumeSetKey, VolumeSetRecord, VolumeSetStateKind};
+
+    #[test]
+    fn schema_range_opens_v6_and_latest_database() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, migrations) in [
+            ("v6", &thala_store::migrate::MIGRATIONS[..6]),
+            ("latest", thala_store::migrate::MIGRATIONS),
+        ] {
+            let path = directory.path().join(name);
+            let mut db = rusqlite::Connection::open(&path).unwrap();
+            thala_store::migrate::migrate_with(&mut db, migrations, None).unwrap();
+            drop(db);
+            thala_store::connection::open_checked(&path, &super::adopt_schema_range(), false)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn adopt_schema_range_tracks_latest_migration() {
+        let range = super::adopt_schema_range();
+        let latest = thala_store::migrate::MIGRATIONS.last().unwrap().0;
+        assert_eq!(
+            (
+                range.readable_min,
+                range.readable_max,
+                range.writable_min,
+                range.writable_max,
+                range.migrates_to
+            ),
+            (6, latest, 6, latest, None)
+        );
+    }
 
     #[test]
     fn s17c_4_volume_adopt_refuses_discard_with_uncollected_jobs() {

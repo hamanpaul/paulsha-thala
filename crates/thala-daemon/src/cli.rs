@@ -291,7 +291,7 @@ pub fn run(
     )
 }
 
-fn run_with_output(
+pub(crate) fn run_with_output(
     arguments: impl IntoIterator<Item = OsString>,
     config_from_environment: Option<OsString>,
     environment: BTreeMap<String, String>,

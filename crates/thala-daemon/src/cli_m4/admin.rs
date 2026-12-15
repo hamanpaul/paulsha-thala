@@ -461,6 +461,65 @@ mod tests {
     }
 
     #[test]
+    fn check_config_cli_reports_each_invalid_dispatch_table() {
+        use thala_domain::agent::HarnessKind;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.harness_tables = crate::agents::load_harness_command_tables(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness"
+        ))
+        .unwrap();
+        let path = directory.path().join("daemon.json");
+        let invoke = |config: &DaemonConfig| {
+            std::fs::write(&path, serde_json::to_vec(config).unwrap()).unwrap();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = crate::cli::run_with_output(
+                ["admin".into(), "check-config".into()],
+                Some(path.as_os_str().to_owned()),
+                BTreeMap::new(),
+                &mut stdout,
+                &mut stderr,
+            );
+            (
+                code,
+                String::from_utf8(stdout).unwrap(),
+                String::from_utf8(stderr).unwrap(),
+            )
+        };
+        let (code, stdout, stderr) = invoke(&config);
+        assert_eq!(
+            (code, stdout.as_str(), stderr.as_str()),
+            (0, "OK 設定可載入\n", "")
+        );
+        for table in &mut config.harness_tables {
+            match table.harness {
+                HarnessKind::Copilot => {
+                    table.dispatch_enabled = true;
+                    table.identity_pointer = None;
+                }
+                HarnessKind::Codex => {
+                    table.dispatch_enabled = true;
+                    table.launch_argv.clear();
+                }
+                _ => {}
+            }
+        }
+        let (code, stdout, stderr) = invoke(&config);
+        assert_eq!(code, 3, "{stderr}");
+        assert!(stdout.is_empty());
+        assert_eq!(stderr.lines().count(), 2);
+        assert!(stderr
+            .lines()
+            .any(|line| line.contains("copilot") && line.contains("identity_pointer")));
+        assert!(stderr
+            .lines()
+            .any(|line| line.contains("codex") && line.contains("靜態檢查")));
+    }
+
+    #[test]
     fn init_layout_without_repair_is_refused() {
         let directory = tempfile::tempdir().unwrap();
         let config = config(directory.path());

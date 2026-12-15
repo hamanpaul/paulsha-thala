@@ -147,3 +147,93 @@ fn pending_ready_does_not_count_its_own_quota_twice() {
     assert_eq!(outcome.keep_pending, vec![job.r#ref]);
     assert!(outcome.supersede.is_empty());
 }
+
+fn reserve(job: JobRef, pct: u8) -> SubscriptionReservationRecord {
+    SubscriptionReservationRecord {
+        subscription: "codex".into(),
+        job,
+        slot: true,
+        quota_pct: pct,
+        reserved_seq: Seq(1),
+        released_seq: None,
+    }
+}
+
+#[test]
+fn other_reservations_remain_counted_and_initial_binding_is_preserved() {
+    let (mut facts, ready) = pending_ready_facts();
+    facts
+        .resources
+        .reservation_quota_pct
+        .insert(ready.persona, 3);
+    let own = facts.jobs.last().unwrap().r#ref.clone();
+    let other = JobRef {
+        job: JobId::from("other-claim"),
+        attempt: 1,
+    };
+    facts.resources.subscription_reservations =
+        vec![reserve(own.clone(), 3), reserve(other.clone(), 3)];
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(16);
+    assert!(derived_actions(&facts).iter().any(
+        |a| matches!(a, NextAction::ReadyJob(r) if ready_binding_eq(facts.jobs.last().unwrap(), r))
+    ));
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(14);
+    assert!(!derived_actions(&facts)
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(r) if r.stage == ready.stage)));
+    facts.resources.subscription_reservations = vec![reserve(other, 3)];
+    assert!(!derived_actions(&facts)
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(r) if r.stage == ready.stage)));
+    let mut other_stage = facts.jobs.last().unwrap().clone();
+    other_stage.stage = "other-stage".into();
+    other_stage.r#ref = JobRef {
+        job: JobId::from("other-stage"),
+        attempt: 1,
+    };
+    facts.resources.subscription_reservations = vec![reserve(other_stage.r#ref.clone(), 3)];
+    facts.jobs.push(other_stage);
+    assert!(!derived_actions(&facts)
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(r) if r.stage == ready.stage)));
+}
+
+#[test]
+fn launched_job_reservation_remains_counted() {
+    let (mut facts, ready) = pending_ready_facts();
+    facts
+        .resources
+        .reservation_quota_pct
+        .insert(ready.persona, 3);
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(14);
+    let job = facts.jobs.last_mut().unwrap();
+    job.state = JobState::Launched(thala_domain::job::RuntimeEnvelope {
+        runtime_instance_id: "runtime".into(),
+        pid: 1,
+        process_start_time: 1,
+        process_group_id: 1,
+        nonce: "nonce".into(),
+    });
+    let reference = job.r#ref.clone();
+    facts
+        .resources
+        .subscription_reservations
+        .push(reserve(reference, 3));
+    assert!(!derived_actions(&facts)
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(r) if r.stage == ready.stage)));
+}
+
+proptest::proptest! {
+    #[test]
+    fn own_reservation_does_not_change_actions(r in 0u8..=100, q in 0u8..=20, other in 0u8..=30) {
+        let (mut facts, ready) = pending_ready_facts();
+        facts.resources.subscriptions[0].weekly_remaining_pct = Some(r);
+        facts.resources.reservation_quota_pct.insert(ready.persona, q);
+        let own = facts.jobs.last().unwrap().r#ref.clone();
+        facts.resources.subscription_reservations.push(reserve(JobRef { job: JobId::from("other"), attempt: 1 }, other));
+        let without = derived_actions(&facts);
+        facts.resources.subscription_reservations.push(reserve(own, q));
+        proptest::prop_assert_eq!(without, derived_actions(&facts));
+    }
+}

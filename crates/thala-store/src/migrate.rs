@@ -109,7 +109,7 @@ fn apply_migrations(
                 max_known,
             });
         }
-        // §4.13 開檔點表：`before ≥ 6` 時另於 prelude 前 `install(false)`，讓 0007 起 migration 對受稽核表的 DML 也成對。
+        // §4.13 開檔點表：初始版本 ≥ 6 時於 prelude 前安裝，讓 prelude 的受稽核寫入成對。
         if current >= 6 {
             crate::connection::install_mutation_attest(tx, false)?;
         }
@@ -119,6 +119,14 @@ fn apply_migrations(
         for &(version, sql) in migrations {
             if version <= current {
                 continue;
+            }
+            let audit_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'mutation_audit')",
+                [],
+                |row| row.get(0),
+            )?;
+            if audit_exists {
+                crate::connection::install_mutation_attest(tx, false)?;
             }
             tx.execute_batch(sql)
                 .map_err(|source| StoreError::Migration { version, source })?;
@@ -131,8 +139,8 @@ fn apply_migrations(
             }
             tx.pragma_update(None, "user_version", version)?;
         }
-        // §13.4「TEMP 稽核觸發器」：migration 迴圈後、seed 前。schema < 6（只套到 0005 的測試清單）時
-        // main 尚無 mutation_audit，只能以 require_all=false 略過；schema ≥ 6 一律要求 84 個全裝。
+        // §13.4「TEMP 稽核觸發器」：迴圈後、seed 前再次安裝；schema < 6 時略過，
+        // schema ≥ 6 時要求所有受稽核表的觸發器全裝。
         let migrated: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         crate::connection::install_mutation_attest(tx, migrated >= 6)?;
         if let Some(seed) = seed {

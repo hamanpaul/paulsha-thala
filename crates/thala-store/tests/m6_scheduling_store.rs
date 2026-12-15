@@ -523,3 +523,89 @@ fn scheduling_preserves_existing_selection_trace() {
     assert!(facts::witness_check(&conn).unwrap().is_empty());
     assert!(facts::mutation_audit_findings(&conn).unwrap().is_empty());
 }
+
+#[test]
+fn event_kind_fields_are_independently_rejected() {
+    use thala_domain::{job::JobRef, scheduling::SchedulingEventKind::*};
+    let conn = open_in_memory().unwrap();
+    event_fixture(&conn);
+    conn.execute("INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,generation,state,is_current,terminal_collected,created_seq) SELECT 'l',attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,generation,state,is_current,terminal_collected,7 FROM jobs WHERE job_id = 'j'", []).unwrap();
+    write::witness_bump(&conn, "jobs", 1).unwrap();
+    let job = JobRef {
+        job: "j".into(),
+        attempt: 1,
+    };
+    let successor = JobRef {
+        job: "l".into(),
+        attempt: 1,
+    };
+    for kind in [
+        AuthorizationRestored,
+        AuthorizationRestoreSkipped,
+        Reselected,
+        SelectionWaiting,
+        SelectionAsked,
+    ] {
+        let mut valid = asked("a");
+        valid.kind = kind;
+        match kind {
+            AuthorizationRestored | AuthorizationRestoreSkipped => {
+                valid.authorization_version = Some(1)
+            }
+            Reselected => {
+                valid.job = Some(job.clone());
+                valid.successor = Some(successor.clone());
+            }
+            SelectionWaiting | SelectionAsked => {}
+            PolicyActivated => unreachable!(),
+        }
+        assert!(valid.validate().is_ok(), "{kind:?}");
+        assert!(matches!(
+            write::record_scheduling_event(&conn, &valid, 1).unwrap(),
+            SchedulingEventOutcome::Inserted(_)
+        ));
+        let mut cases = Vec::new();
+        let mut missing_claim = valid.clone();
+        missing_claim.claim = None;
+        cases.push(("claim", missing_claim));
+        match kind {
+            AuthorizationRestored | AuthorizationRestoreSkipped => {
+                let mut missing = valid.clone();
+                missing.authorization_version = None;
+                cases.push(("authorization_version", missing));
+                let mut extra = valid.clone();
+                extra.job = Some(job.clone());
+                cases.push(("job", extra));
+                let mut extra = valid.clone();
+                extra.successor = Some(successor.clone());
+                cases.push(("successor", extra));
+            }
+            Reselected => {
+                let mut missing = valid.clone();
+                missing.job = None;
+                cases.push(("job", missing));
+                let mut missing = valid.clone();
+                missing.successor = None;
+                cases.push(("successor", missing));
+            }
+            SelectionWaiting | SelectionAsked => {
+                let mut extra = valid.clone();
+                extra.successor = Some(successor.clone());
+                cases.push(("successor", extra));
+            }
+            PolicyActivated => unreachable!(),
+        }
+        for (field, invalid) in cases {
+            let before = snapshot(&conn, "scheduling_events");
+            assert!(
+                write::record_scheduling_event(&conn, &invalid, 2).is_err(),
+                "{kind:?} {field}"
+            );
+            assert_eq!(
+                snapshot(&conn, "scheduling_events"),
+                before,
+                "{kind:?} {field}"
+            );
+        }
+    }
+}

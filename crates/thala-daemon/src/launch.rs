@@ -7074,7 +7074,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_config_probe_hook_injects_codex_home_for_container_only() {
+    fn m5_config_probe_hook_injects_codex_home_for_leased_jobs() {
         let temp = tempfile::tempdir().unwrap();
         let container_config =
             test_config(&temp.path().join("container"), DeploymentKind::Container);

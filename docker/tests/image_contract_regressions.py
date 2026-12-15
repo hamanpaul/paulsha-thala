@@ -346,7 +346,8 @@ elif a[0] == 'inspect':
     if len(a) == 2 and a[1].endswith('-rollback-previous'):
         sys.exit(0 if os.environ['MODE'] == 'resume' else 1)
     query = ' '.join(a)
-    print('fixture-run' if 'installer-run' in query else 'true' if 'State.Running' in query else 'container-id')
+    preserved = a[-1].endswith('-rollback-previous')
+    print('fixture-run' if 'installer-run' in query else ('false' if preserved else 'true') if 'State.Running' in query else 'old:image' if 'Config.Image' in query else 'old-id' if preserved else 'new-id')
 elif a[0] == 'volume': print('fixture-run')
 elif a[0] in ('stop', 'rename', 'rm'): (root / 'container').write_text(a[0])
 """)
@@ -367,6 +368,15 @@ print('OK volume_set=fixture state=complete' if a[0] == 'volume-key' else 'OK')
                     state = host / 'image-upgrade.json'
                     state.write_text(json.dumps({'previous_image': 'different:image' if mode == 'other' else 'old:image', 'backup': 'fixture'}))
                     prior = state.read_bytes()
+                    pending = host / 'audit/image-op-pending.json'
+                    if mode == 'resume':
+                        pending.parent.mkdir()
+                        pending.write_text(json.dumps({'version': 1, 'operation': 'rollback-image', 'target_image': 'old:image',
+                                                       'old_container_id': 'old-id', 'new_container_id': 'new-id',
+                                                       'capture_at_start': True, 'previous_session': 'session'}))
+                        egress = host / 'audit/egress'; egress.mkdir()
+                        (egress / '.chain-pending.json').write_text(json.dumps({'previous_session': 'session'}))
+                    prior_pending = pending.read_bytes() if pending.exists() else None
                     current = labels.copy(); info = build_info()
                     if mode in ('legacy', 'other'):
                         current.update({'thala.daemon-protocol': '2', 'thala.monitor-wire': '2', 'thala.schema-range': '5..=5'})
@@ -387,7 +397,7 @@ print('OK volume_set=fixture state=complete' if a[0] == 'volume-key' else 'OK')
                         for call in calls:
                             self.assertFalse(call[1:2] in (['stop'], ['rm'], ['rename'], ['up']) or 'drain' in call or '--backup-to' in call, call)
                         self.assertEqual(state.read_bytes(), prior)
-                        self.assertFalse((host / 'audit/image-op-pending.json').exists())
+                        self.assertEqual(pending.read_bytes() if pending.exists() else None, prior_pending)
                         self.assertEqual((host / 'container').read_text(), 'original')
                     if mode == 'legacy':
                         self.assertIn('WARN', result.stderr)

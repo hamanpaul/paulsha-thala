@@ -1169,14 +1169,8 @@ fn launch_one_inner(
         ));
     }
     let runtime_owner = if isolation == JobIsolation::UidSeparated {
-        config.core_uid.map(|(uid, gid)| {
-            if config.deployment == crate::config::DeploymentKind::Container {
-                // Baselines and launch inputs remain root-owned and Core-readable.
-                container_root_owner(gid)
-            } else {
-                (uid, gid)
-            }
-        })
+        // Baseline 與 launch 輸入由 root 擁有，並允許 Core 讀取。
+        config.core_uid.map(|(_, gid)| container_root_owner(gid))
     } else {
         None
     };

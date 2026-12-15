@@ -326,5 +326,77 @@ print('OK')
                             for value in (mode, current[mode], labels[mode]): self.assertIn(value, result.stderr)
 
 
+class RollbackContractTests(unittest.TestCase):
+    def test_rollback_contract_before_side_effects(self):
+        labels = {'thala.daemon-protocol': '1', 'thala.monitor-wire': '3', 'thala.schema-range': '5..=6'}
+        cases = [('legacy', 0), ('other', 3), ('mismatch', 3), ('partial', 3),
+                 ('ok', 0), ('run-fail', 4), ('resume', 3)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            docker = root / 'docker'
+            docker.write_text(r"""#!/usr/bin/python3
+import json, os, pathlib, sys
+a = sys.argv[1:]; root = pathlib.Path(os.environ['THALA_HOST_ROOT'])
+with (root / 'calls').open('a') as f: f.write(json.dumps(['docker'] + a) + '\n')
+if a[0] == 'image': print('m5-control-2' if 'thala.control-evidence' in ' '.join(a) else os.environ['LABELS'])
+elif a[0] == 'run':
+    if os.environ['MODE'] == 'run-fail': sys.exit(1)
+    print(os.environ['INFO'])
+elif a[0] == 'inspect':
+    if len(a) == 2 and a[1].endswith('-rollback-previous'):
+        sys.exit(0 if os.environ['MODE'] == 'resume' else 1)
+    query = ' '.join(a)
+    print('fixture-run' if 'installer-run' in query else 'true' if 'State.Running' in query else 'container-id')
+elif a[0] == 'volume': print('fixture-run')
+elif a[0] in ('stop', 'rename', 'rm'): (root / 'container').write_text(a[0])
+""")
+            docker.chmod(0o755)
+            ctl = root / 'ctl'
+            ctl.write_text(r"""#!/usr/bin/python3
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ['THALA_HOST_ROOT']); a = sys.argv[1:]
+with (root / 'calls').open('a') as f: f.write(json.dumps(['ctl'] + a) + '\n')
+if a[0] == 'up': (root / 'container').write_text('replacement')
+print('OK volume_set=fixture state=complete' if a[0] == 'volume-key' else 'OK')
+""")
+            ctl.chmod(0o755)
+            for mode, expected in cases:
+                with self.subTest(mode=mode):
+                    host = root / mode; host.mkdir()
+                    (host / 'container').write_text('original')
+                    state = host / 'image-upgrade.json'
+                    state.write_text(json.dumps({'previous_image': 'different:image' if mode == 'other' else 'old:image', 'backup': 'fixture'}))
+                    prior = state.read_bytes()
+                    current = labels.copy(); info = build_info()
+                    if mode in ('legacy', 'other'):
+                        current.update({'thala.daemon-protocol': '2', 'thala.monitor-wire': '2', 'thala.schema-range': '5..=5'})
+                        info = {'build_flavor': 'prod', 'schema_contract': build_info()['schema_contract'], 'source_tree': 'ab' * 20}
+                    if mode in ('mismatch', 'resume'): info['monitor_wire'] = 2
+                    if mode == 'partial': del info['monitor_wire']
+                    env = dict(os.environ, HOME=str(root), THALA_HOST_ROOT=str(host), THALA_CTL=str(ctl),
+                               PATH=str(root) + ':/usr/bin:/bin', LABELS=json.dumps(current), INFO=json.dumps(info), MODE=mode)
+                    env.pop('THALA_HOST_ENV', None)
+                    result = subprocess.run(['bash', str(TOOL.with_name('rollback-image.sh')), 'old:image'], env=env, capture_output=True, text=True)
+                    calls = [json.loads(line) for line in (host / 'calls').read_text().splitlines()] if (host / 'calls').exists() else []
+                    self.assertEqual(result.returncode, expected, (result.stdout, result.stderr, calls))
+                    if expected == 0:
+                        self.assertTrue(any(c[:3] == ['ctl', 'exec', 'drain'] for c in calls))
+                        self.assertTrue(any(c[:2] == ['docker', 'stop'] for c in calls))
+                        self.assertTrue(any(c[:2] == ['ctl', 'up'] for c in calls))
+                    else:
+                        for call in calls:
+                            self.assertFalse(call[1:2] in (['stop'], ['rm'], ['rename'], ['up']) or 'drain' in call or '--backup-to' in call, call)
+                        self.assertEqual(state.read_bytes(), prior)
+                        self.assertFalse((host / 'audit/image-op-pending.json').exists())
+                        self.assertEqual((host / 'container').read_text(), 'original')
+                    if mode == 'legacy':
+                        self.assertIn('WARN', result.stderr)
+                        self.assertIn('未核對協定 label', result.stderr)
+                    else: self.assertNotIn('WARN', result.stderr)
+                    if mode == 'other': self.assertIn('舊 image 與備份紀錄不符', result.stdout)
+                    if mode == 'mismatch':
+                        for value in ('thala.monitor-wire', '2', '3'): self.assertIn(value, result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

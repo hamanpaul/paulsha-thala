@@ -35,6 +35,67 @@ m5_codex_rc = importlib.util.module_from_spec(codex_spec)
 codex_spec.loader.exec_module(m5_codex_rc)
 
 
+class SchemaFallbackRegressions(unittest.TestCase):
+    def test_shell_schema_checks_fallback(self):
+        source = (ROOT / "docker/tests/wp4a1-deferred.sh").read_text()
+        blocks = re.findall(r"try:\n    target\s*=.*?assert db\.execute\([^\n]*schema_compat ORDER BY version[^\n]*", source, re.S)
+        self.assertEqual(len(blocks), 3)
+        with tempfile.TemporaryDirectory() as directory, sqlite3.connect(":memory:") as db:
+            db.execute("CREATE TABLE schema_compat (version INTEGER, min_reader INTEGER, min_writer INTEGER)")
+            db.executemany("INSERT INTO schema_compat VALUES (?, ?, ?)", [(5, 5, 5), (6, 6, 6)])
+            db.execute("PRAGMA user_version=6")
+            manifest = Path(directory) / "manifest.json"
+            for block in blocks:
+                block = block.replace('/opt/thala/builtin-release/manifest.json', str(manifest))
+                for contents in ('{"schema_version": 6}', '{"schema_version": "bad"}'):
+                    manifest.write_text(contents)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        exec(block, {"db": db, "json": json, "pathlib": __import__("pathlib")})
+                manifest.write_text('{"schema_version": 7}')
+                with self.assertRaises(AssertionError):
+                    exec(block, {"db": db, "json": json, "pathlib": __import__("pathlib")})
+
+    def test_daemon_build_info_fallback(self):
+        spec = importlib.util.spec_from_file_location("core_init", ROOT / "docker/tests/wp4a2-core-init.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as directory:
+            daemon = Path(directory) / "daemon"
+            daemon.write_text("#!/bin/sh\necho '{\"schema_contract\":{\"migration_target\":7}}'\n")
+            daemon.chmod(0o700)
+            self.assertEqual(module.daemon_target(daemon), 7)
+            daemon.unlink()
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertIsNone(module.daemon_target(daemon))
+            self.assertIn("一致性", output.getvalue())
+
+    def test_manifest_target_and_fallback(self):
+        spec = importlib.util.spec_from_file_location("wp14_schema", ROOT / "docker/tests/wp14.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as directory, sqlite3.connect(":memory:") as db:
+            manifest = Path(directory) / "manifest.json"
+            db.execute("CREATE TABLE schema_compat (version INTEGER, min_reader INTEGER, min_writer INTEGER)")
+            db.executemany("INSERT INTO schema_compat VALUES (?, ?, ?)", [(5, 5, 5), (6, 6, 6)])
+            db.execute("PRAGMA user_version=6")
+            manifest.write_text('{"schema_version": 6}')
+            module.assert_schema(db, manifest)
+            manifest.write_text('{"schema_version": 7}')
+            with self.assertRaises(AssertionError):
+                module.assert_schema(db, manifest)
+            for content in (None, '{"schema_version": "6"}', '{'):
+                if content is None:
+                    manifest.unlink()
+                else:
+                    manifest.write_text(content)
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    module.assert_schema(db, manifest)
+                self.assertIn("一致性", output.getvalue())
+            db.execute("DELETE FROM schema_compat WHERE version=5")
+            with self.assertRaises(AssertionError):
+                module.assert_schema(db, manifest)
+
+
 class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
     def run_generator(self, output, *flags):
         return subprocess.run(
@@ -1318,9 +1379,7 @@ class Int14ReadySchemaRegressions(unittest.TestCase):
 
     容器啟動後的等待只看 stdout 是否為 READY。argparse 若拒絕 int14-ready，
     探針根本不會讀 state.db，120 秒內沒有任何 READY，stderr 又被等待迴圈收掉。
-    真正的初始化契約是 PRAGMA user_version=6，以及 schema_compat 恰好
-    (5,5,5)、(6,6,6) 兩列（0005 與 0006 各一列，與 user_version 同一交易提交）。
-    只數 version=6 會把半套或更新的 schema 誤判成已就緒。
+    初始化完成時版本與 image 自報目標一致，且相容版本連續。
     """
 
     def module(self):
@@ -1360,38 +1419,44 @@ class Int14ReadySchemaRegressions(unittest.TestCase):
         self.assertIn("container root", result.stderr)
         self.assertNotEqual(result.returncode, 0)
 
-    def test_m5_wp18_int14_ready_requires_user_version_6_and_both_schema_rows(self):
+    def test_int14_schema_targets_and_manifest(self):
         github = self.module()
-        self.assertEqual(github.INT14_SCHEMA_ROWS, ((5, 5, 5), (6, 6, 6)))
-        with tempfile.TemporaryDirectory(prefix="m5-int14-ready-") as temp:
-            missing = Path(temp) / "missing.db"
-            self.assertEqual(github.read_int14_schema_status(missing), "WAIT")
-            self.assertFalse(missing.exists())
-
+        with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "state.db"
+            manifest = Path(temp) / "manifest.json"
+            manifest.write_text('{"schema_version": 6}')
+            missing = Path(temp) / "missing.db"
+            self.assertEqual(github.read_int14_schema_status(missing, manifest), "WAIT")
+            self.assertFalse(missing.exists())
             connection = sqlite3.connect(path)
-            self.assertEqual(github.int14_schema_status(connection), "WAIT")
+            self.assertEqual(github.int14_schema_status(connection, 6), "WAIT")
+            connection.execute("CREATE TABLE schema_compat (version INTEGER, min_reader INTEGER, min_writer INTEGER)")
+            connection.execute("INSERT INTO schema_compat VALUES (6, 6, 6)")
             connection.execute("PRAGMA user_version=6")
-            connection.execute(
-                "CREATE TABLE schema_compat ("
-                "version INTEGER PRIMARY KEY, min_reader INTEGER NOT NULL, "
-                "min_writer INTEGER NOT NULL)")
-            connection.execute(
-                "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (6, 6, 6)")
-            self.assertEqual(github.int14_schema_status(connection), "WAIT")
-            connection.execute(
-                "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (5, 5, 5)")
-            self.assertEqual(github.int14_schema_status(connection), "READY")
+            self.assertEqual(github.int14_schema_status(connection, 6), "WAIT")
+            connection.execute("INSERT INTO schema_compat VALUES (5, 5, 5)")
+            self.assertEqual(github.int14_schema_status(connection, 6), "READY")
+            connection.commit()
+            self.assertEqual(github.read_int14_schema_status(path, manifest), "READY")
             connection.execute("PRAGMA user_version=5")
-            self.assertEqual(github.int14_schema_status(connection), "WAIT")
+            self.assertEqual(github.int14_schema_status(connection, 6), "WAIT")
             connection.execute("PRAGMA user_version=6")
-            connection.execute(
-                "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (7, 7, 7)")
-            self.assertEqual(github.int14_schema_status(connection), "WAIT")
-            connection.execute("DELETE FROM schema_compat WHERE version=7")
+            self.assertEqual(github.int14_schema_status(connection, 7), "WAIT")
+            connection.execute("INSERT INTO schema_compat VALUES (7, 7, 7)")
+            self.assertEqual(github.int14_schema_status(connection, 6), "WAIT")
+            connection.execute("PRAGMA user_version=7")
+            self.assertEqual(github.int14_schema_status(connection, 7), "READY")
+            connection.execute("DELETE FROM schema_compat WHERE version=6")
+            self.assertEqual(github.int14_schema_status(connection, 7), "WAIT")
+            connection.execute("INSERT INTO schema_compat VALUES (6, 6, 6)")
             connection.commit()
             connection.close()
-            self.assertEqual(github.read_int14_schema_status(path), "READY")
+            manifest.write_text('{"schema_version": 7}')
+            self.assertEqual(github.read_int14_schema_status(path, manifest), "READY")
+            manifest.unlink()
+            self.assertEqual(github.read_int14_schema_status(path, manifest), "WAIT")
+            manifest.write_text('{"schema_version": "7"}')
+            self.assertEqual(github.read_int14_schema_status(path, manifest), "WAIT")
 
     def test_m5_wp18_int14_ready_timeout_keeps_probe_status(self):
         github = self.module()

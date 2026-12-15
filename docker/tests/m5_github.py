@@ -196,9 +196,6 @@ connection.close()
 INT14_FIXTURE_ISSUE = 424242
 INT14_TOKEN = b'm5-int14-fake-forge-token'
 INT14_STATE_DB = '/state/state.db'
-# 0005 inserts (5, 5, 5) and 0006 inserts (6, 6, 6). The release migrator sets
-# PRAGMA user_version to 6 in that same transaction. ci-release has no schema 7.
-INT14_SCHEMA_ROWS = ((5, 5, 5), (6, 6, 6))
 INSIDE_ACTIONS = (
     'prepare', 'ready', 'home', 'job-scan', 'locate', 'seed', 'mutation-prepare',
     'int14-seed', 'int14-ready', 'int14-status', 'int14-verify',
@@ -418,40 +415,40 @@ def run_int14_probe(mode, *args, input=None):
     return result.stdout.decode().strip()
 
 
-def int14_schema_status(connection):
-    """READY only when this connection sees a committed M5 release schema.
-
-    A version=6 count is not enough. Init writes schema_compat (5, 5, 5) and
-    (6, 6, 6) and then sets user_version to 6 in one transaction. A missing
-    table means init has not finished and stays WAIT. Any other schema stays WAIT.
-    """
+def int14_schema_status(connection, target):
+    """依 image 的目標版本檢查完整且已提交的 schema。"""
     try:
-        user_version = connection.execute('PRAGMA user_version').fetchone()[0]
+        version = connection.execute('PRAGMA user_version').fetchone()[0]
         rows = connection.execute(
             'SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version'
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.Error:
         return 'WAIT'
-    observed = tuple(tuple(row) for row in rows)
-    if user_version == 6 and observed == INT14_SCHEMA_ROWS:
-        return 'READY'
-    return 'WAIT'
+    expected = [(v, v, v) for v in range(5, target + 1)]
+    return 'READY' if version == target and rows == expected else 'WAIT'
 
 
-def read_int14_schema_status(path=None):
-    """Read the release schema marker. A missing database is WAIT, not an error.
+def read_int14_schema_status(path=None, manifest=None):
+    """讀取 image 目標與既有資料庫；失敗時維持 WAIT。
 
-    URI mode=rw does not create the file. Callers that are still waiting for
-    thala-init must not leave an empty database behind.
+    URI mode=rw 不會建立檔案，避免初始化前的探針留下空資料庫。
     """
-    target = INT14_STATE_DB if path is None else path
-    uri = 'file:' + Path(target).as_posix() + '?mode=rw'
+    manifest = Path(manifest or '/opt/thala/builtin-release/manifest.json')
+    try:
+        target = json.loads(manifest.read_text())['schema_version']
+        if type(target) is not int or target < 5:
+            raise ValueError('schema_version 必須是至少為 5 的整數')
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f'無法讀取 builtin manifest schema_version: {error}', file=sys.stderr)
+        return 'WAIT'
+    database = INT14_STATE_DB if path is None else path
+    uri = 'file:' + Path(database).as_posix() + '?mode=rw'
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=10)
     except sqlite3.Error:
         return 'WAIT'
     try:
-        return int14_schema_status(connection)
+        return int14_schema_status(connection, target)
     finally:
         connection.close()
 
@@ -507,8 +504,6 @@ def inside(action, group=None):
         return
     if action in ('int14-seed', 'int14-ready', 'int14-status', 'int14-verify'):
         require(os.geteuid() == 0, 'F-INT14 database probe requires container root')
-        # Ready is in-process. The old python -c branch only counted version=6
-        # and never ran: argparse rejected --inside int14-ready before inside().
         if action == 'int14-ready':
             print(read_int14_schema_status())
             return

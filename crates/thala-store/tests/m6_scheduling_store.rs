@@ -465,5 +465,61 @@ fn event_transaction_witness_and_direct_insert() {
     assert!(facts::witness_check(&conn).unwrap().is_empty());
     assert!(facts::mutation_audit_findings(&conn).unwrap().is_empty());
     conn.execute("INSERT INTO scheduling_events(kind,input_digest,reason,claim_id,detail_json,recorded_unix,recorded_seq) VALUES ('selection_asked',?1,'direct','a','{}',1,999)", [event.input_digest.to_string()]).unwrap();
-    assert!(format!("{:?}", facts::witness_check(&conn).unwrap()).contains("scheduling_events"));
+    assert!(facts::witness_check(&conn).unwrap().iter().any(|v| matches!(v, thala_domain::intervention::WitnessVerdict::Mismatch { table, kind: thala_domain::intervention::WitnessMismatchKind::RowsAdded, .. } if table == "scheduling_events")));
+}
+
+#[test]
+fn scheduling_preserves_existing_selection_trace() {
+    use thala_domain::{job::JobRef, resource::FallbackTrace};
+    let conn = open_in_memory().unwrap();
+    event_fixture(&conn);
+    let job = JobRef {
+        job: "j".into(),
+        attempt: 1,
+    };
+    let trace = FallbackTrace {
+        candidates: vec![],
+        excluded: vec![],
+        reason: None,
+        skipped: vec![],
+        selected: None,
+        entered_api: false,
+        api_budget_remaining: None,
+        api_estimate: None,
+        refusal: None,
+        tier: None,
+        quota_gate_notes: vec![],
+    };
+    write::record_job_selection_trace(&conn, &job, &trace).unwrap();
+    let before = facts::load_job_selection_trace(&conn, &job).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM job_selection_traces", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
+    write::activate_scheduling_policy(
+        &conn,
+        &policy.revision,
+        ProfileNameKind::Fast,
+        None,
+        &NonEmptyString::new("啟用").unwrap(),
+        2,
+    )
+    .unwrap();
+    write::record_scheduling_event(&conn, &asked("a"), 3).unwrap();
+    assert_eq!(
+        facts::load_job_selection_trace(&conn, &job).unwrap(),
+        before
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM job_selection_traces", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        count
+    );
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+    assert!(facts::mutation_audit_findings(&conn).unwrap().is_empty());
 }

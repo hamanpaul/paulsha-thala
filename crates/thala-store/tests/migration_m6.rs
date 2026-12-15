@@ -25,6 +25,12 @@ fn fresh_install_has_m6_schema_and_attested_witness_baselines() {
             )
             .unwrap();
         assert!(exists);
+        let rows: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
         let baseline: (i64, i64) = conn
             .query_row(
                 "SELECT expected_rows, rowid_gap FROM state_witness WHERE table_name = ?1",

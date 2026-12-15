@@ -1310,7 +1310,8 @@ fn measure_worktree(
     })
 }
 
-fn uses_attempt_object_context(
+/// 判斷是否使用 Container 或持有租約的 Local job object context。
+pub(crate) fn uses_attempt_object_context(
     launch: &LaunchRecord,
     deployment: crate::config::DeploymentKind,
 ) -> bool {
@@ -1950,6 +1951,31 @@ mod launch_validation_tests {
             "argv":[],"env":{},"uid_gid":null,"timeout_secs":1,"launch_commit":null,
             "worktrees_before":[],"seed_digests":{},"checkout_baseline_digest":null
         })).unwrap()
+    }
+
+    #[test]
+    fn attempt_object_context_matches_deployment_and_isolation() {
+        use crate::config::DeploymentKind::{Container, Local};
+        use thala_domain::job::JobIsolation::{SameUidOptIn, UidSeparated};
+
+        let mut launch = g20_launch(Path::new("/fixture"));
+        assert!(super::uses_attempt_object_context(&launch, Container));
+        launch.isolation = UidSeparated;
+        launch
+            .env
+            .insert("GIT_OBJECT_DIRECTORY".into(), "objects".into());
+        assert!(super::uses_attempt_object_context(&launch, Local));
+        launch
+            .env
+            .insert("GIT_OBJECT_DIRECTORY".into(), String::new());
+        assert!(!super::uses_attempt_object_context(&launch, Local));
+        launch.env.remove("GIT_OBJECT_DIRECTORY");
+        assert!(!super::uses_attempt_object_context(&launch, Local));
+        launch.isolation = SameUidOptIn;
+        launch
+            .env
+            .insert("GIT_OBJECT_DIRECTORY".into(), "objects".into());
+        assert!(!super::uses_attempt_object_context(&launch, Local));
     }
 
     #[cfg(target_os = "linux")]

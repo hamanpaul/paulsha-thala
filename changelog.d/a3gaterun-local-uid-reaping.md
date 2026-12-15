@@ -1,0 +1,1 @@
+- 修正持有 UID 租約的 Local CargoTest 執行期間回收已收養的殭屍程序。

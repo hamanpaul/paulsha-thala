@@ -55,9 +55,10 @@ pub fn activate_scheduling_policy(
                 .to_string();
         let profile = crate::facts::m5::tag!(profile)?;
         let detail = serde_json::json!({"previous_activated_seq": expected_active_seq}).to_string();
-        let existing: Option<(i64, String, String, String)> = tx.query_row("SELECT recorded_seq, policy_digest, profile, detail_json FROM scheduling_events WHERE kind = 'policy_activated' AND input_digest = ?1 AND reason = ?2", params![input, reason.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
-        if let Some((seq, digest, old_profile, old_detail)) = existing {
-            if digest != version.policy_digest.to_string()
+        let existing: Option<(i64, String, String, String, bool)> = tx.query_row("SELECT recorded_seq, policy_digest, profile, detail_json, (claim_id IS NULL AND job_id IS NULL AND attempt IS NULL AND successor_job_id IS NULL AND successor_attempt IS NULL AND authorization_version IS NULL) FROM scheduling_events WHERE kind = 'policy_activated' AND input_digest = ?1 AND reason = ?2", params![input, reason.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?;
+        if let Some((seq, digest, old_profile, old_detail, empty_fields)) = existing {
+            if !empty_fields
+                || digest != version.policy_digest.to_string()
                 || old_profile != profile
                 || serde_json::from_str::<serde_json::Value>(&old_detail)?
                     != serde_json::from_str::<serde_json::Value>(&detail)?

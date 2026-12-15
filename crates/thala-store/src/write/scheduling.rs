@@ -2,8 +2,8 @@
 use super::*;
 use crate::facts;
 use thala_domain::scheduling::{
-    scheduling_activation_input_digest, ProfileNameKind, SchedulingEventOutcome,
-    SchedulingPolicyRecord,
+    scheduling_activation_input_digest, ProfileNameKind, SchedulingEventIntent,
+    SchedulingEventKind, SchedulingEventOutcome, SchedulingPolicyRecord,
 };
 
 /// 保存不可覆寫的調度策略版本。
@@ -50,63 +50,79 @@ pub fn activate_scheduling_policy(
         require_no_release_switch(tx)?;
         let version = facts::load_scheduling_policy_version(tx, revision)?
             .ok_or_else(|| m5::refused("調度策略版本不存在"))?;
-        let input =
-            scheduling_activation_input_digest(version.policy_digest, profile, expected_active_seq)
-                .to_string();
-        let profile = crate::facts::m5::tag!(profile)?;
-        let detail = serde_json::json!({"previous_activated_seq": expected_active_seq}).to_string();
-        let existing: Option<(i64, String, String, String, bool)> = tx.query_row("SELECT recorded_seq, policy_digest, profile, detail_json, (claim_id IS NULL AND job_id IS NULL AND attempt IS NULL AND successor_job_id IS NULL AND successor_attempt IS NULL AND authorization_version IS NULL) FROM scheduling_events WHERE kind = 'policy_activated' AND input_digest = ?1 AND reason = ?2", params![input, reason.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?;
-        if let Some((seq, digest, old_profile, old_detail, empty_fields)) = existing {
-            if !empty_fields
-                || digest != version.policy_digest.to_string()
-                || old_profile != profile
-                || serde_json::from_str::<serde_json::Value>(&old_detail)?
-                    != serde_json::from_str::<serde_json::Value>(&detail)?
-            {
-                return Err(m5::refused("調度事件主鍵內容不符"));
+        let intent = SchedulingEventIntent {
+            kind: SchedulingEventKind::PolicyActivated,
+            input_digest: scheduling_activation_input_digest(
+                version.policy_digest,
+                profile,
+                expected_active_seq,
+            ),
+            reason: reason.clone(),
+            claim: None,
+            job: None,
+            successor: None,
+            policy_digest: Some(version.policy_digest),
+            profile: Some(profile),
+            authorization_version: None,
+            detail: serde_json::json!({"previous_activated_seq": expected_active_seq}),
+        };
+        insert_scheduling_event(tx, &intent, now_unix, || {
+            let current: Option<i64> = tx.query_row(
+                "SELECT max(recorded_seq) FROM scheduling_events WHERE kind = 'policy_activated'",
+                [],
+                |r| r.get(0),
+            )?;
+            let current = current
+                .map(|s| {
+                    u64::try_from(s)
+                        .map(Seq)
+                        .map_err(|e| StoreError::InvalidData(e.to_string()))
+                })
+                .transpose()?;
+            if current != expected_active_seq {
+                return Err(m5::refused("策略已被其他操作切換"));
             }
-            return Ok(SchedulingEventOutcome::Duplicate(Seq(u64::try_from(seq)
-                .map_err(|e| {
-                StoreError::InvalidData(e.to_string())
-            })?)));
-        }
-        let current: Option<i64> = tx.query_row(
-            "SELECT max(recorded_seq) FROM scheduling_events WHERE kind = 'policy_activated'",
-            [],
-            |r| r.get(0),
-        )?;
-        let current = current
-            .map(|s| {
-                u64::try_from(s)
-                    .map(Seq)
-                    .map_err(|e| StoreError::InvalidData(e.to_string()))
-            })
-            .transpose()?;
-        if current != expected_active_seq {
-            return Err(m5::refused("策略已被其他操作切換"));
-        }
-        insert_activation(
-            tx,
-            &input,
-            reason,
-            &version.policy_digest.to_string(),
-            &profile,
-            &detail,
-            now_unix,
-        )
+            Ok(())
+        })
     })
 }
-fn insert_activation(
+
+// 同一交易內先比對主鍵內容，再執行插入前檢查與更新 witness。
+fn insert_scheduling_event(
     tx: &Transaction<'_>,
-    input: &str,
-    reason: &NonEmptyString,
-    digest: &str,
-    profile: &str,
-    detail: &str,
+    intent: &SchedulingEventIntent,
     now: u64,
+    before_insert: impl FnOnce() -> Result<(), StoreError>,
 ) -> Result<SchedulingEventOutcome, StoreError> {
+    intent.validate().map_err(m5::refused)?;
+    let kind = crate::facts::m5::tag!(intent.kind)?;
+    let input = intent.input_digest.to_string();
+    let value = serde_json::to_value(intent)?;
+    let claim = value["claim"].as_str();
+    let job = value["job"]["job"].as_str();
+    let attempt = value["job"]["attempt"].as_u64();
+    let successor = value["successor"]["job"].as_str();
+    let successor_attempt = value["successor"]["attempt"].as_u64();
+    let digest = value["policy_digest"].as_str();
+    let profile = value["profile"].as_str();
+    let detail = intent.detail.to_string();
+    let existing: Option<(i64, String)> = tx.query_row(
+        "SELECT recorded_seq, json_object('claim', claim_id, 'job', job_id, 'attempt', attempt, 'successor', successor_job_id, 'successor_attempt', successor_attempt, 'policy_digest', policy_digest, 'profile', profile, 'authorization_version', authorization_version, 'detail', json(detail_json)) FROM scheduling_events WHERE kind = ?1 AND input_digest = ?2 AND reason = ?3",
+        params![kind, input, intent.reason.as_str()], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    if let Some((seq, stored)) = existing {
+        let expected = serde_json::json!({"claim": claim, "job": job, "attempt": attempt, "successor": successor, "successor_attempt": successor_attempt, "policy_digest": digest, "profile": profile, "authorization_version": intent.authorization_version, "detail": intent.detail});
+        if serde_json::from_str::<serde_json::Value>(&stored)? != expected {
+            return Err(m5::refused("調度事件主鍵內容不符"));
+        }
+        return Ok(SchedulingEventOutcome::Duplicate(Seq(u64::try_from(seq)
+            .map_err(|e| {
+            StoreError::InvalidData(e.to_string())
+        })?)));
+    }
+    before_insert()?;
     let seq = allocate_seq(tx)?;
-    let n = tx.execute("INSERT INTO scheduling_events(kind, input_digest, reason, policy_digest, profile, detail_json, recorded_unix, recorded_seq) VALUES ('policy_activated', ?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![input, reason.as_str(), digest, profile, detail, sqlite_units(now, "recorded_unix")?, seq])?;
+    let n = tx.execute("INSERT INTO scheduling_events(kind, input_digest, reason, claim_id, job_id, attempt, successor_job_id, successor_attempt, policy_digest, profile, authorization_version, detail_json, recorded_unix, recorded_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)", params![kind, input, intent.reason.as_str(), claim, job, attempt, successor, successor_attempt, digest, profile, intent.authorization_version, detail, sqlite_units(now, "recorded_unix")?, seq])?;
     witness_bump(tx, "scheduling_events", n)?;
     Ok(SchedulingEventOutcome::Inserted(Seq(
         u64::try_from(seq).map_err(|e| StoreError::InvalidData(e.to_string()))?

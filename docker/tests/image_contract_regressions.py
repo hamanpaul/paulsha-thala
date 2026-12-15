@@ -193,5 +193,68 @@ elif args[0] == 'run':
             self.assertIn('COPY --from=' + stage + ' ' + path + ' /opt/thala/bin/thala-daemon', text)
 
 
+class ShellContractTests(unittest.TestCase):
+    def test_contract_cases(self):
+        labels = {'thala.daemon-protocol': '1', 'thala.monitor-wire': '3', 'thala.schema-range': '5..=6'}
+        old_labels = dict(zip(labels, ('2', '2', '5..=5')))
+        old = {'build_flavor': 'release', 'schema_contract': {'range': {'writable_min': 5, 'writable_max': 6}}, 'source_tree': 'fixture'}
+        cases = [('ok', labels, build_info(), 'image', 0)]
+        for key, value in labels.items():
+            changed = labels.copy(); changed[key] = 'wrong'
+            cases.append((key, changed, build_info(), 'image', 3))
+        missing = labels.copy(); del missing['thala.monitor-wire']
+        info = build_info(); del info['schema_contract']
+        partial = dict(old, daemon_protocol=1)
+        cases += [('null', None, build_info(), 'image', 3), ('missing', missing, build_info(), 'image', 3),
+                  ('schema', labels, info, 'image', 3), ('old', old_labels, old, 'image', 0),
+                  ('other', old_labels, old, 'other', 3), ('absent', old_labels, old, None, 3),
+                  ('partial', old_labels, partial, 'image', 3), ('array', old_labels, [], 'image', 3),
+                  ('invalid', old_labels, 'INVALID', 'image', 3), ('inspect', labels, build_info(), 'image', 4),
+                  ('run', labels, build_info(), 'image', 4)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for name in ('home', 'host', 'bin'): (root / name).mkdir()
+            docker = root / 'bin/docker'
+            docker.write_text(r"""#!/usr/bin/python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ['CALLS'], 'a') as f: f.write(json.dumps(args) + '\n')
+if args[:2] == ['image', 'inspect']:
+    if os.environ['MODE'] == 'inspect': sys.exit(1)
+    print(os.environ['LABELS'])
+elif args[0] == 'run':
+    if os.environ['MODE'] == 'run': sys.exit(1)
+    print(os.environ['INFO'])
+else: sys.exit(9)
+""")
+            docker.chmod(0o755)
+            for name, current_labels, current_info, previous, expected in cases:
+                with self.subTest(name=name):
+                    calls = root / 'calls'; calls.write_text('')
+                    env = dict(os.environ, HOME=str(root / 'home'), THALA_HOST_ROOT=str(root / 'host'),
+                               PATH=str(root / 'bin') + ':/usr/bin:/bin', CALLS=str(calls), MODE=name,
+                               LABELS=json.dumps(current_labels), INFO=current_info if current_info == 'INVALID' else json.dumps(current_info))
+                    args = ['bash', '-c', 'source "$1"; shift; thala_ctl_verify_image_contract "$@"', 'bash', str(TOOL.with_name('common.sh')), 'image']
+                    if previous is not None: args.append(previous)
+                    result = subprocess.run(args, env=env, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertEqual(result.stdout, '')
+                    logged = [json.loads(line) for line in calls.read_text().splitlines()]
+                    self.assertEqual(logged[0], ['image', 'inspect', '--format', '{{json .Config.Labels}}', 'image'])
+                    if name != 'inspect':
+                        self.assertEqual(logged[1], ['run', '--rm', '--network', 'none', '--read-only', '--entrypoint', '/opt/thala/bin/thala-daemon', 'image', '--build-info'])
+                    self.assertEqual(len(logged), 1 if name == 'inspect' else 2)
+                    self.assertEqual(list((root / 'home').iterdir()), [])
+                    self.assertEqual(list((root / 'host').iterdir()), [])
+                    if expected == 3: self.assertTrue(result.stderr.startswith('REFUSED'), result.stderr)
+                    if expected == 4: self.assertTrue(result.stderr.startswith('FAILED'), result.stderr)
+                    if name == 'old':
+                        self.assertEqual(len(result.stderr.splitlines()), 1)
+                        for value in ('WARN', 'image', '2', '5..=5'): self.assertIn(value, result.stderr)
+                    else: self.assertNotIn('WARN', result.stderr)
+                    if name in labels:
+                        for value in (name, 'wrong', labels[name]): self.assertIn(value, result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -489,6 +489,7 @@ fn scheduling_preserves_existing_selection_trace() {
         refusal: None,
         tier: None,
         quota_gate_notes: vec![],
+        scheduling: None,
     };
     write::record_job_selection_trace(&conn, &job, &trace).unwrap();
     let before = facts::load_job_selection_trace(&conn, &job).unwrap();

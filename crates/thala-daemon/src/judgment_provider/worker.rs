@@ -1363,6 +1363,7 @@ mod tests {
                 refusal: None,
                 tier: None,
                 quota_gate_notes: Vec::new(),
+                scheduling: None,
             };
             connection
                 .execute(
@@ -3352,6 +3353,7 @@ mod tests {
             refusal: None,
             tier: None,
             quota_gate_notes: Vec::new(),
+            scheduling: None,
         };
         connection
             .execute(

@@ -601,6 +601,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
         .collect();
     let authorization = authorization();
     ClaimFacts {
+        scheduling: None,
         claim: Claim {
             id: claim_id.clone(),
             issue: None,

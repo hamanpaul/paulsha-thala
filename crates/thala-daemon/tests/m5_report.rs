@@ -3759,6 +3759,7 @@ fn m5_rpt10_throttle_suspension_and_side_metrics_in_appendix() {
             refusal: None,
             tier: None,
             quota_gate_notes: Vec::new(),
+            scheduling: None,
         },
     )
     .unwrap();

@@ -175,3 +175,70 @@ fn selection_contract_uses_activation_and_checks_eligibility() {
         Err(vec![SelectionReasonKind::AdapterUnsupported])
     );
 }
+
+#[test]
+fn optional_scheduling_fields_preserve_old_json_and_round_trip() {
+    use thala_domain::facts::ClaimFacts;
+    use thala_domain::ids::Seq;
+    use thala_domain::resource::FallbackTrace;
+    use thala_domain::scheduling::{
+        ProfileNameKind, SchedulingSelectionTrace, SelectionPolicyRef, SelectionReasonKind,
+        SelectionReasonRecord,
+    };
+    let policy = SchedulingPolicyRecord::parse(EXAMPLE).unwrap();
+    let trace = SchedulingSelectionTrace {
+        policy: SelectionPolicyRef {
+            revision: policy.revision.clone(),
+            policy_digest: policy.digest(),
+            profile: ProfileNameKind::Fast,
+            activated_seq: Seq(2),
+        },
+        reasons: vec![SelectionReasonRecord {
+            agent_model: None,
+            subscription: None,
+            kind: SelectionReasonKind::QuotaUnknownGuardNotEvaluated,
+            detail: Some("R=unknown".into()),
+        }],
+        order: vec![],
+    };
+    let facts = thala_testkit::builders::ClaimFactsBuilder::new("selection-serde").build();
+    let json = serde_json::to_value(&facts).unwrap();
+    assert!(json.get("scheduling").is_none());
+    let mut decoded: ClaimFacts = serde_json::from_value(json).unwrap();
+    assert!(decoded.scheduling.is_none());
+    let activation = thala_domain::scheduling::SchedulingActivationRecord {
+        version: thala_domain::scheduling::SchedulingPolicyVersionRecord {
+            revision: policy.revision.clone(),
+            policy_digest: policy.digest(),
+            schema_version: policy.schema_version,
+            policy,
+            recorded_unix: 1,
+            recorded_seq: Seq(1),
+        },
+        profile: ProfileNameKind::Fast,
+        activated_seq: Seq(2),
+        previous_activated_seq: None,
+        reason: thala_domain::ids::NonEmptyString::new("測試").unwrap(),
+    };
+    decoded.scheduling = Some(thala_domain::scheduling::SchedulingSelectionFacts::new(
+        activation,
+        vec![],
+        vec![],
+    ));
+    assert_eq!(
+        decoded,
+        serde_json::from_str(&serde_json::to_string(&decoded).unwrap()).unwrap()
+    );
+    let old = serde_json::json!({"skipped":[],"selected":null,"entered_api":false,"api_budget_remaining":null,"api_estimate":null,"refusal":null});
+    let mut fallback: FallbackTrace = serde_json::from_value(old).unwrap();
+    assert!(fallback.scheduling.is_none());
+    assert!(serde_json::to_value(&fallback)
+        .unwrap()
+        .get("scheduling")
+        .is_none());
+    fallback.scheduling = Some(trace);
+    assert_eq!(
+        fallback,
+        serde_json::from_str(&serde_json::to_string(&fallback).unwrap()).unwrap()
+    );
+}

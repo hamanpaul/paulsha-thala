@@ -2102,6 +2102,15 @@ fn load_claim_facts_for_tick(
     fallback::apply_api_budget_config(connection, &mut facts, config)?;
     m5_concurrency::apply(connection, &mut facts, config)?;
     crate::tier_set::apply_tier_facts(connection, &mut facts, config)?;
+    facts.scheduling = thala_store::facts::load_active_scheduling_policy(connection)
+        .map_err(store_error)?
+        .map(|activation| {
+            thala_domain::scheduling::SchedulingSelectionFacts::new(
+                activation,
+                crate::agents::adapter_supported_models(&config.harness_tables),
+                crate::agents::dispatch_disabled_harnesses(&config.harness_tables),
+            )
+        });
     Ok(facts)
 }
 
@@ -9365,6 +9374,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(q_rows, 1);
+    }
+
+    #[test]
+    fn scheduling_facts_follow_activation_for_tick() {
+        use thala_domain::ids::NonEmptyString;
+        use thala_domain::scheduling::{ProfileNameKind, SchedulingPolicyRecord};
+        let (connection, persisted, config, _) = core_api_fixture("scheduling-facts", 50, 100);
+        let load = || {
+            load_claim_facts_for_tick(&connection, &persisted.claim.id, "runtime", 10, &config)
+                .unwrap()
+                .scheduling
+        };
+        assert!(load().is_none());
+        let policy =
+            SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+        thala_store::write::record_scheduling_policy_version(&connection, &policy, 1).unwrap();
+        let reason = NonEmptyString::new("測試").unwrap();
+        thala_store::write::activate_scheduling_policy(
+            &connection,
+            &policy.revision,
+            ProfileNameKind::Fast,
+            None,
+            &reason,
+            2,
+        )
+        .unwrap();
+        let first = load().unwrap();
+        let activation = thala_store::facts::load_active_scheduling_policy(&connection)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.revision, policy.revision);
+        assert_eq!(first.policy_digest, policy.digest());
+        assert_eq!(first.profile, ProfileNameKind::Fast);
+        assert_eq!(first.activated_seq, activation.activated_seq);
+        assert_eq!(
+            first.adapter_supported,
+            crate::agents::adapter_supported_models(&config.harness_tables)
+        );
+        assert_eq!(
+            first.dispatch_disabled_harnesses,
+            crate::agents::dispatch_disabled_harnesses(&config.harness_tables)
+        );
+        thala_store::write::activate_scheduling_policy(
+            &connection,
+            &policy.revision,
+            ProfileNameKind::Stable,
+            Some(first.activated_seq),
+            &reason,
+            3,
+        )
+        .unwrap();
+        let second = load().unwrap();
+        assert_eq!(second.profile, ProfileNameKind::Stable);
+        assert!(second.activated_seq > first.activated_seq);
     }
 
     #[test]

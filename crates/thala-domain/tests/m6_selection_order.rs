@@ -122,8 +122,9 @@ fn policy_and_availability_are_deterministic() {
 fn guard_boundary_and_unknown() {
     let mut facts = setup();
     let m = model("claude", "claude-sonnet-5-5");
-    facts.authorization.allowed_agent_models = vec![m.clone()];
-    facts.resources.subscriptions = vec![obs(m, Some(20))];
+    let codex = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![m.clone(), codex.clone()];
+    facts.resources.subscriptions = vec![obs(m, Some(20)), obs(codex, Some(100))];
     let s = stage(Persona::Builder);
     let get = |f: &_| {
         scheduling_candidates(f, &s, s.persona, &ProduceReason::Initial)
@@ -132,6 +133,10 @@ fn guard_boundary_and_unknown() {
             .remove(0)
     };
     let c = get(&facts);
+    let candidates = scheduling_candidates(&facts, &s, s.persona, &ProduceReason::Initial)
+        .unwrap()
+        .0;
+    assert!(candidates[1].eligible);
     assert!(!c.eligible);
     let r = c
         .reasons
@@ -264,4 +269,128 @@ fn repair_and_reassign_keep_the_requested_model_constraint() {
         .reasons
         .iter()
         .any(|r| r.kind == Kind::SemanticRepairKeepsModel));
+}
+
+#[test]
+fn owner_disabled_and_tier_headroom_exclude_candidates() {
+    use thala_domain::agent::{
+        DiscoveryRecord, HarnessKind, LoginState, SkillSupport, UnavailableReasonKind,
+    };
+    use thala_domain::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+        ReviewerTierRuleKind,
+    };
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+    let mut facts = setup();
+    let m = model("claude", "claude-sonnet-5-5");
+    facts.authorization.allowed_agent_models = vec![m.clone()];
+    let s = stage(Persona::Builder);
+    facts.snapshots.insert(
+        SnapshotKind::AgentCapability,
+        Snapshot::new(
+            SnapshotKind::AgentCapability,
+            Seq(10),
+            SnapshotBody::AgentCapability {
+                available: vec![],
+                discovered: vec![DiscoveryRecord {
+                    harness: HarnessKind::Claude,
+                    cli_present: false,
+                    version: None,
+                    available_models: vec![],
+                    login: LoginState::Unknown,
+                    quota_readable: false,
+                    skill_support: SkillSupport::Unknown,
+                    signals: BTreeSet::new(),
+                    observed_unix: 10,
+                    login_failure_valid_until_unix: None,
+                    unavailable_reason: Some(UnavailableReasonKind::OwnerDisabled),
+                }],
+            },
+        )
+        .unwrap(),
+    );
+    let c = scheduling_candidates(&facts, &s, s.persona, &ProduceReason::Initial)
+        .unwrap()
+        .0
+        .remove(0);
+    assert!(!c.eligible && c.reasons.iter().any(|r| r.kind == Kind::OwnerDisabled));
+    facts.snapshots.remove(&SnapshotKind::AgentCapability);
+    facts.resources.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    facts.resources.capability_tiers = Some(CapabilityTierSetRecord {
+        revision: "test".into(),
+        entries: vec![ModelCapabilityRecord {
+            agent_model: m,
+            tier: CapabilityTierKind::Tier2,
+            evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "test".into(),
+        }],
+    });
+    let c = scheduling_candidates(&facts, &s, s.persona, &ProduceReason::Initial)
+        .unwrap()
+        .0
+        .remove(0);
+    assert!(
+        !c.eligible
+            && c.reasons
+                .iter()
+                .any(|r| r.kind == Kind::ReviewerHeadroomMissing)
+    );
+}
+
+#[test]
+fn review_independence_and_tier_reasons_exclude_candidates() {
+    use thala_domain::authorization::IndependenceRequirement;
+    use thala_domain::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+        ReviewerTierRuleKind,
+    };
+    use thala_domain::plan::StageOutput;
+    let mut facts = ClaimFactsBuilder::new("review-selection")
+        .accepted_candidate("tree-tier", "T0")
+        .build();
+    facts.scheduling = setup().scheduling;
+    let builder = model("claude", "claude-sonnet-5-5");
+    let reviewer = model("codex", "gpt-6.1-terra");
+    for job in &mut facts.jobs {
+        if job.persona == Persona::Builder {
+            job.agent_model = builder.clone();
+        }
+    }
+    facts.authorization.allowed_agent_models = vec![builder.clone(), reviewer.clone()];
+    facts.authorization.independence = IndependenceRequirement::DifferentAgentModel;
+    let mut s = stage(Persona::Reviewer);
+    s.outputs.push(StageOutput::Review);
+    let candidates = scheduling_candidates(&facts, &s, s.persona, &ProduceReason::Initial)
+        .unwrap()
+        .0;
+    assert!(
+        !candidates[0].eligible
+            && candidates[0]
+                .reasons
+                .iter()
+                .any(|r| r.kind == Kind::NotIndependent)
+    );
+    facts.resources.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    facts.resources.capability_tiers = Some(CapabilityTierSetRecord {
+        revision: "test".into(),
+        entries: [builder, reviewer]
+            .into_iter()
+            .map(|agent_model| ModelCapabilityRecord {
+                agent_model,
+                tier: CapabilityTierKind::Tier2,
+                evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+                evidence_revision: "test".into(),
+            })
+            .collect(),
+    });
+    let candidates = scheduling_candidates(&facts, &s, s.persona, &ProduceReason::Initial)
+        .unwrap()
+        .0;
+    assert!(
+        !candidates[1].eligible
+            && candidates[1]
+                .reasons
+                .iter()
+                .any(|r| r.kind == Kind::ReviewerNotHigher)
+    );
 }

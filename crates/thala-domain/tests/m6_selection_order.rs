@@ -201,3 +201,67 @@ fn availability_reasons_and_tier_headroom() {
         .iter()
         .any(|r| r.kind == Kind::TierUnknown));
 }
+
+#[test]
+fn repair_and_reassign_keep_the_requested_model_constraint() {
+    use std::collections::BTreeMap;
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::{JobId, ReservationId};
+    use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+    let mut facts = setup();
+    let previous = model("claude", "claude-sonnet-5-5");
+    let other = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![previous.clone(), other];
+    let s = stage(Persona::Builder);
+    let job_ref = JobRef {
+        job: JobId("previous".into()),
+        attempt: 1,
+    };
+    facts.jobs.push(Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: s.id.clone(),
+        persona: s.persona,
+        agent_model: previous,
+        shell: Shell::Bash,
+        stage_contract_digest: Digest([0; 32]),
+        input: InputManifest {
+            skill_list_digest: Digest([0; 32]),
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+            child_inputs: BTreeMap::new(),
+        },
+        reservation: ReservationId("reservation".into()),
+        generation: 1,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: false,
+    });
+    let reassign = scheduling_candidates(&facts, &s, s.persona, &ProduceReason::Reassign)
+        .unwrap()
+        .0;
+    assert!(reassign[0]
+        .reasons
+        .iter()
+        .any(|r| r.kind == Kind::ReassignExcludesPrevious));
+    assert!(reassign[1].eligible);
+    let repair = scheduling_candidates(
+        &facts,
+        &s,
+        s.persona,
+        &ProduceReason::SemanticRepair {
+            failed_attempt: job_ref,
+        },
+    )
+    .unwrap()
+    .0;
+    assert!(repair[0].eligible);
+    assert!(repair[1]
+        .reasons
+        .iter()
+        .any(|r| r.kind == Kind::SemanticRepairKeepsModel));
+}

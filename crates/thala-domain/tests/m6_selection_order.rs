@@ -730,3 +730,156 @@ fn planner_judgment_cannot_adopt_excluded_model() {
         .any(|r| r.kind == Kind::JudgmentOutputNotCandidate));
     assert!(reasons.iter().any(|r| r.kind == Kind::JudgmentFallback));
 }
+
+fn failed_review_facts(
+    previous: AgentModel,
+    failure: thala_domain::job::FailureClass,
+) -> thala_domain::facts::ClaimFacts {
+    use std::collections::BTreeMap;
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::{BudgetId, JobId, ReservationId};
+    use thala_domain::job::{
+        InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
+        RuntimeEnvelope, Shell,
+    };
+    let mut facts = ClaimFactsBuilder::new("policy-repair")
+        .accepted_candidate("tree-repair", "T0")
+        .build();
+    facts.scheduling = setup().scheduling;
+    facts.evidence.retain(|e| {
+        !e.criteria
+            .contains(&thala_domain::ids::AcceptanceCriterionId::from("AC-2"))
+    });
+    facts.authorization.independence = thala_domain::authorization::IndependenceRequirement::None;
+    facts.authorization.allowed_agent_models =
+        vec![model("codex", "gpt-6.1-terra"), previous.clone()];
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|s| s.id == StageId::from("review"))
+        .unwrap()
+        .clone();
+    let input = InputManifest {
+        skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+        required_skill_digests: BTreeSet::new(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: Some(facts.candidates[0].id.clone()),
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+        child_inputs: BTreeMap::new(),
+    };
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: facts.current_runtime_instance_id.clone(),
+        pid: 100,
+        process_start_time: 10,
+        process_group_id: 100,
+        nonce: "failed".into(),
+    };
+    let job_ref = JobRef {
+        job: JobId::from("failed-review"),
+        attempt: 1,
+    };
+    facts.jobs.push(Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: stage.persona,
+        agent_model: previous.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: stage.contract_digest(),
+        input: input.clone(),
+        reservation: ReservationId::from("failed-reservation"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(envelope.clone()),
+        current: true,
+    });
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job_ref,
+            stage_contract_digest: stage.contract_digest(),
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: envelope.runtime_instance_id,
+            resolved_agent_model: previous,
+            actual_build: None,
+        },
+        outcome: JobOutcome::Failed(failure),
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 1),
+        terminal_exit: None,
+    });
+    facts
+}
+
+#[test]
+fn d5_semantic_and_unknown_keep_original_model_at_derivation() {
+    use thala_domain::job::FailureClass;
+    use thala_domain::next_step::NextAction;
+    let previous = model("claude", "claude-sonnet-5-5");
+    for failure in [FailureClass::OutputInvalid, FailureClass::Unknown] {
+        let step = derive(&failed_review_facts(previous.clone(), failure));
+        assert!(
+            step.actions()
+                .iter()
+                .any(|a| matches!(a, NextAction::ReadyJob(job) if job.agent_model == previous)),
+            "{:?}",
+            step.actions()
+        );
+        assert!(step
+            .selection_traces
+            .values()
+            .any(|t| matches!(t.reason, Some(ProduceReason::SemanticRepair { .. }))));
+    }
+}
+
+#[test]
+fn semantic_repair_rejects_ineligible_original_including_pi() {
+    use thala_domain::job::FailureClass;
+    use thala_domain::next_step::{BlockedReason, NextAction};
+    for previous in [
+        model("claude", "claude-haiku-5-5"),
+        model("pi", "claude-haiku-5-5"),
+    ] {
+        let mut facts = failed_review_facts(previous.clone(), FailureClass::OutputInvalid);
+        facts.authorization.api_fallback =
+            thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions;
+        facts.resources.api_budget_remaining = thala_domain::budget::Units(100);
+        let step = derive(&facts);
+        assert!(
+            step.actions().iter().any(|a| matches!(
+                a,
+                NextAction::Blocked {
+                    reason: BlockedReason::NoEligibleAgentModel
+                }
+            )),
+            "{:?}",
+            step.actions()
+        );
+        assert!(!step
+            .actions()
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(_))));
+        assert!(
+            step.selection_traces.values().any(|t| {
+                t.scheduling.as_ref().unwrap().reasons.iter().any(|r| {
+                    r.agent_model.as_ref() == Some(&previous) && r.kind == Kind::RoleMismatch
+                })
+            }),
+            "{:?}",
+            step.selection_traces
+        );
+    }
+}

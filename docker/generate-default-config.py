@@ -421,7 +421,7 @@ def main() -> int:
         "discovery_concurrency": 3,
         "launch_quota_max_age_secs": 3600,
         "job_timeout_secs": {"planner": 900, "builder": 3600, "reviewer": 1800},
-        "gate_timeout_secs": 3600,
+        "gate_timeout_secs": 7200,
         "straggler_grace_secs": 10,
         "kill_grace_secs": 10,
         "retention_secs": 3600,

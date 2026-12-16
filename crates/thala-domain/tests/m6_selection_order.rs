@@ -152,3 +152,52 @@ fn guard_boundary_and_unknown() {
         .iter()
         .any(|r| r.kind == Kind::QuotaUnknownGuardNotEvaluated));
 }
+
+#[test]
+fn availability_reasons_and_tier_headroom() {
+    use thala_domain::capability::ReviewerTierRuleKind;
+    let mut facts = setup();
+    let m = model("claude", "claude-sonnet-5-5");
+    facts.authorization.allowed_agent_models = vec![m.clone()];
+    facts.resources.subscriptions = vec![obs(m, Some(9))];
+    let s = stage(Persona::Builder);
+    let get = |f: &_| {
+        scheduling_candidates(f, &s, s.persona, &ProduceReason::Initial)
+            .unwrap()
+            .0
+            .remove(0)
+    };
+    assert!(get(&facts)
+        .reasons
+        .iter()
+        .any(|r| r.kind == Kind::WeeklyQuotaLow));
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(12);
+    assert!(get(&facts)
+        .reasons
+        .iter()
+        .any(|r| r.kind == Kind::ReserveFloorRefused));
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(100);
+    facts.resources.subscriptions[0].five_hour_exhausted = true;
+    assert!(get(&facts)
+        .reasons
+        .iter()
+        .any(|r| r.kind == Kind::FiveHourExhausted));
+    facts.resources.subscriptions[0].five_hour_exhausted = false;
+    facts.resources.subscriptions[0].credential_ok = false;
+    assert!(get(&facts)
+        .reasons
+        .iter()
+        .any(|r| r.kind == Kind::SubscriptionDoctorUnavailable));
+    facts.resources.subscriptions[0].credential_ok = true;
+    facts.resources.subscriptions[0].rate_limited_retry_after_secs = Some(42);
+    assert!(get(&facts)
+        .reasons
+        .iter()
+        .any(|r| r.kind == Kind::RateLimited));
+    facts.resources.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    facts.resources.capability_tiers = None;
+    assert!(get(&facts)
+        .reasons
+        .iter()
+        .any(|r| r.kind == Kind::TierUnknown));
+}

@@ -8018,7 +8018,7 @@ fn api_lane_pi(
 
 /// 策略啟用時，依授權順序計算訂閱候選；呼叫端決定何時採用結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SchedulingCandidate {
+pub struct SchedulingCandidateRecord {
     pub agent_model: AgentModel,
     pub eligible: bool,
     pub availability: AvailabilityDecision,
@@ -8033,7 +8033,7 @@ pub fn scheduling_candidates(
     persona: Persona,
     reason: &ProduceReason,
 ) -> Option<(
-    Vec<SchedulingCandidate>,
+    Vec<SchedulingCandidateRecord>,
     Vec<crate::scheduling::SelectionReasonRecord>,
 )> {
     use crate::resource::{QuotaGateOutcome, QuotaRefusalKind};
@@ -8151,7 +8151,7 @@ pub fn scheduling_candidates(
         let eligible = reasons
             .iter()
             .all(|r| r.kind == Kind::QuotaUnknownGuardNotEvaluated);
-        candidates.push(SchedulingCandidate {
+        candidates.push(SchedulingCandidateRecord {
             agent_model: model.clone(),
             eligible,
             availability,

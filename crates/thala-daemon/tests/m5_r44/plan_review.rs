@@ -1362,13 +1362,13 @@ fn d7_allowance_unmarked_plan_preserves_routing() {
         else {
             panic!("open claim")
         };
-        assert!(!step.actions().iter().any(|a| match a {
+        assert!(!step.actions().iter().any(|a| matches!(
+            a,
             NextAction::AskMainAgent(
                 thala_domain::next_step::Question::SplitPlan { .. }
-                | thala_domain::next_step::Question::ApproveChildClaim(_),
-            ) => true,
-            _ => false,
-        }));
+                    | thala_domain::next_step::Question::ApproveChildClaim(_)
+            )
+        )));
         tick(&mut repo, &connection, &facts, &config);
         let jobs = thala_store::facts::load_jobs(&connection, &facts.claim.id).unwrap();
         assert_eq!(

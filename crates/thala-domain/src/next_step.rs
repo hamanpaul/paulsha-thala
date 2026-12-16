@@ -5677,6 +5677,57 @@ pub(crate) fn apply_authorization(
                         eligible.clear();
                     }
                 }
+                // api_deferred_subscription_first 與 api_no_subscription_applicable
+                // 只描述一般選模，語意修復沿用既有模型路徑。
+                if facts.scheduling.is_some()
+                    && !local_gate_stage
+                    && !matches!(
+                        reason,
+                        ProduceReason::SemanticRepair { .. } | ProduceReason::AlreadyRunning
+                    )
+                {
+                    use crate::scheduling::{SelectionReasonKind as Kind, SelectionReasonRecord};
+                    let pi = facts
+                        .authorization
+                        .allowed_agent_models
+                        .iter()
+                        .find(|model| model.harness == "pi");
+                    if let Some(trace) = selection_context
+                        .get_mut(&stage)
+                        .and_then(|context| context.scheduling.as_mut())
+                    {
+                        let kind = if !eligible.is_empty()
+                            && !waiting_candidate
+                            && eligible[0].harness != "pi"
+                            && pi.is_some()
+                        {
+                            Some(Kind::ApiDeferredSubscriptionFirst)
+                        } else if eligible.first().is_some_and(|model| model.harness == "pi") {
+                            Some(Kind::ApiNoSubscriptionApplicable)
+                        } else if eligible.is_empty()
+                            && (pi.is_none()
+                                || facts.authorization.api_fallback
+                                    != ApiFallback::AllowedAfterSubscriptions)
+                        {
+                            Some(Kind::ApiNotAuthorized)
+                        } else if eligible.is_empty()
+                            && pi.is_some()
+                            && facts.resources.api_budget_remaining.0 == 0
+                        {
+                            Some(Kind::ApiBudgetInsufficient)
+                        } else {
+                            None
+                        };
+                        if let Some(kind) = kind {
+                            trace.reasons.push(SelectionReasonRecord {
+                                agent_model: pi.cloned(),
+                                subscription: None,
+                                kind,
+                                detail: None,
+                            });
+                        }
+                    }
+                }
                 if eligible.is_empty() {
                     removed.push((producer, BlockedReason::NoEligibleAgentModel));
                     continue;

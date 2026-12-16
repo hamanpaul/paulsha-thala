@@ -1524,3 +1524,78 @@ fn derived_ready_excludes_own_reservation_from_order_and_reconciles() {
     facts.jobs.clear();
     assert_eq!(selected(&facts), b);
 }
+
+#[test]
+fn api_is_last_and_explains_its_decision() {
+    use thala_domain::authorization::ApiFallback;
+    use thala_domain::budget::Units;
+    use thala_domain::next_step::{BlockedReason, NextAction, WaitingCondition};
+    let mut facts = derived_facts();
+    let subscription = model("claude", "claude-sonnet-5-5");
+    let pi = model("pi", "claude-sonnet-5-5");
+    facts.authorization.allowed_agent_models = vec![subscription.clone(), pi.clone()];
+    facts.resources.provider_of_model.insert(
+        pi.clone(),
+        thala_domain::measurement::ProviderClassKind::Unclassified,
+    );
+    facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+    facts.resources.api_budget_remaining = Units(100);
+    facts.resources.subscriptions = vec![obs(subscription.clone(), Some(80))];
+    let has_reason = |step: &thala_domain::next_step::NextStep, kind| {
+        step.selection_traces.values().any(|t| {
+            t.scheduling
+                .as_ref()
+                .unwrap()
+                .reasons
+                .iter()
+                .any(|r| r.kind == kind)
+        })
+    };
+    let step = derive(&facts);
+    assert!(step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(j) if j.agent_model == subscription)));
+    assert!(has_reason(&step, Kind::ApiDeferredSubscriptionFirst));
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(5);
+    let step = derive(&facts);
+    assert!(
+        step.actions()
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(j) if j.agent_model == pi)),
+        "{step:#?}"
+    );
+    assert!(has_reason(&step, Kind::ApiNoSubscriptionApplicable));
+    assert!(has_reason(&step, Kind::WeeklyQuotaLow));
+    facts.resources.api_budget_remaining = Units(0);
+    let step = derive(&facts);
+    assert!(step.actions().iter().any(|a| matches!(
+        a,
+        NextAction::Blocked {
+            reason: BlockedReason::NoEligibleAgentModel,
+            ..
+        }
+    )));
+    assert!(has_reason(&step, Kind::ApiBudgetInsufficient));
+    facts.resources.api_budget_remaining = Units(100);
+    facts
+        .scheduling
+        .as_mut()
+        .unwrap()
+        .adapter_supported
+        .retain(|m| m != &pi);
+    assert!(has_reason(&derive(&facts), Kind::AdapterUnsupported));
+    facts
+        .scheduling
+        .as_mut()
+        .unwrap()
+        .adapter_supported
+        .push(pi);
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(80);
+    facts.resources.subscriptions[0].rate_limited_retry_after_secs = Some(30);
+    let step = derive(&facts);
+    assert!(step.actions().iter().any(|a| matches!(
+        a,
+        NextAction::Waiting(WaitingCondition::RateLimitRetryAfter { .. })
+    )));
+}

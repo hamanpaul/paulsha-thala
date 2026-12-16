@@ -215,6 +215,18 @@ const CAPABILITY_SETUID: u64 = 1 << 7;
 #[cfg(target_os = "linux")]
 const PROBE_DEADLINE: Duration = Duration::from_millis(DOCKER_PROBE_DEADLINE_MS);
 #[cfg(target_os = "linux")]
+const DOCKER_PROBE_RESOLVER_TIMEOUT_SECS: u64 = 1;
+#[cfg(target_os = "linux")]
+const DOCKER_PROBE_RESOLVER_ATTEMPTS: u64 = 5;
+// glibc 預設等待 5 秒超過探針期限；重試總時間須超過期限，避免 DNS 延遲被誤認為查無此名。
+#[cfg(target_os = "linux")]
+const _: () = assert!(
+    DOCKER_PROBE_RESOLVER_ATTEMPTS * DOCKER_PROBE_RESOLVER_TIMEOUT_SECS * 1000
+        > DOCKER_PROBE_DEADLINE_MS
+);
+#[cfg(target_os = "linux")]
+const DOCKER_PROBE_PREFLIGHT_GRACE: Duration = Duration::from_millis(1_000);
+#[cfg(target_os = "linux")]
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[cfg(any(target_os = "linux", test))]
@@ -691,7 +703,8 @@ fn preflight_linux(
         ));
     }
     // R83：preflight 時 store 尚未開啟，樣本先暫存，由第一輪 probe_tick 補寫。
-    let docker_api_reachable = run_bounded_probe(docker_api_reachable_parked, PROBE_DEADLINE)?;
+    let docker_api_reachable =
+        run_preflight_docker_probe(docker_api_reachable_parked, PROBE_DEADLINE)?;
     if docker_api_reachable && !config.docker_api_reachable_ack {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -786,9 +799,36 @@ fn resolve_host_docker_internal(
     deadline: Instant,
     record: &mut ProbeRecorder<'_>,
 ) -> io::Result<Vec<IpAddr>> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
+    resolve_host_docker_internal_with_command(
+        deadline,
+        record,
+        &mut docker_probe_resolver_command(),
+    )
+}
 
+#[cfg(target_os = "linux")]
+fn docker_probe_resolver_command() -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/getent");
+    command.args(["ahosts", "host.docker.internal"]);
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_host_docker_internal_with_command(
+    deadline: Instant,
+    record: &mut ProbeRecorder<'_>,
+    command: &mut std::process::Command,
+) -> io::Result<Vec<IpAddr>> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    command.env(
+        "RES_OPTIONS",
+        format!(
+            "timeout:{} attempts:{}",
+            DOCKER_PROBE_RESOLVER_TIMEOUT_SECS, DOCKER_PROBE_RESOLVER_ATTEMPTS
+        ),
+    );
     if Instant::now() >= deadline {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -804,8 +844,7 @@ fn resolve_host_docker_internal(
             "Docker API probe exceeded its deadline after recording DNS evidence",
         ));
     }
-    let mut child = Command::new("/usr/bin/getent")
-        .args(["ahosts", "host.docker.internal"])
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
@@ -951,6 +990,14 @@ fn tcp_targets_reachable_with(
         }
     }
     Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn run_preflight_docker_probe<F>(probe: F, deadline: Duration) -> io::Result<bool>
+where
+    F: FnOnce() -> io::Result<bool> + Send + 'static,
+{
+    run_bounded_probe(probe, deadline + DOCKER_PROBE_PREFLIGHT_GRACE)
 }
 
 #[cfg(target_os = "linux")]
@@ -1909,6 +1956,105 @@ mod tests {
             matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
             "超過送出上限不得送出 SYN"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn docker_probe_resolver_command_and_environment() {
+        let mut command = docker_probe_resolver_command();
+        assert_eq!(command.get_program(), "/usr/bin/getent");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["ahosts", "host.docker.internal"]
+        );
+        let mut record = |_: &EgressSampleRecord| Ok(());
+        let _ =
+            resolve_host_docker_internal_with_command(Instant::now(), &mut record, &mut command);
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(key, _)| *key == "RES_OPTIONS")
+                .unwrap()
+                .1
+                .unwrap(),
+            "timeout:1 attempts:5"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn docker_probe_resolver_results_and_deadline() {
+        use std::process::Command;
+        let count = std::cell::Cell::new(0);
+        let mut record = |_: &EgressSampleRecord| {
+            count.set(count.get() + 1);
+            Ok(())
+        };
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "[ \"$RES_OPTIONS\" = 'timeout:1 attempts:5' ] || exit 2; printf '192.0.2.10 STREAM host.docker.internal\\n192.0.2.10 DGRAM\\n'"]);
+        let addresses = resolve_host_docker_internal_with_command(
+            Instant::now() + Duration::from_secs(2),
+            &mut record,
+            &mut command,
+        )
+        .unwrap();
+        assert_eq!(addresses, vec!["192.0.2.10".parse::<IpAddr>().unwrap()]);
+        assert_eq!(count.get(), 1);
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 2"]);
+        assert!(resolve_host_docker_internal_with_command(
+            Instant::now() + Duration::from_secs(2),
+            &mut record,
+            &mut command
+        )
+        .unwrap()
+        .is_empty());
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exec sleep 30"]);
+        let start = Instant::now();
+        let error = resolve_host_docker_internal_with_command(
+            start + Duration::from_millis(300),
+            &mut record,
+            &mut command,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error
+            .to_string()
+            .contains("DNS resolution exceeded its deadline"));
+        assert!(start.elapsed() < Duration::from_millis(1300));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn docker_probe_preflight_grace_preserves_inner_error_and_bounds_stall() {
+        let base = Duration::from_millis(200);
+        let error = run_preflight_docker_probe(
+            || {
+                thread::sleep(Duration::from_millis(250));
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Docker API probe DNS resolution exceeded its deadline",
+                ))
+            },
+            base,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("DNS resolution exceeded its deadline"));
+        let start = Instant::now();
+        let error = run_preflight_docker_probe(
+            || {
+                thread::sleep(Duration::from_secs(3));
+                Ok(false)
+            },
+            base,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "Docker API probe exceeded its deadline");
+        assert!(start.elapsed() < base + DOCKER_PROBE_PREFLIGHT_GRACE + Duration::from_millis(500));
     }
 
     /// sol 審查 F4：DNS 樣本寫入用掉本輪期限時不啟動 getent，本輪回 TimedOut（與 TCP 路徑相同）。

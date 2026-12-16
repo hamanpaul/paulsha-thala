@@ -6979,6 +6979,15 @@ fn m5_tier_exclusion(
                 IndependenceRequirement::DifferentAgentModel => *reviewer != model,
                 IndependenceRequirement::DifferentHarness => reviewer.harness != model.harness,
             })
+            .filter(|reviewer| {
+                facts.scheduling.as_ref().is_none_or(|policy| {
+                    crate::scheduling::policy_eligibility(policy, Persona::Reviewer, reviewer)
+                        .is_ok()
+                        && !policy
+                            .dispatch_disabled_harnesses
+                            .contains(&reviewer.harness)
+                })
+            })
             .filter(|reviewer| m5_reviewer_model_available(facts, reviewer))
             .cloned()
             .collect::<Vec<_>>();
@@ -7183,13 +7192,16 @@ fn subscription_gated_available(
     subscription: &crate::resource::SubscriptionAvailability,
     persona: crate::persona::Persona,
 ) -> bool {
+    let mut demand =
+        crate::resource::QuotaDemandFacts::new(facts.resources.reservation_quota_pct_for(persona));
+    if let Some(policy) = &facts.scheduling {
+        demand.max_used_pct = policy.guard_line(&subscription.subscription);
+    }
     matches!(
         crate::resource::decide_availability_with_quota_gate(
             subscription,
             &facts.resources.subscription_reservations,
-            &crate::resource::QuotaDemandFacts::new(
-                facts.resources.reservation_quota_pct_for(persona),
-            ),
+            &demand,
         )
         .0,
         AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown

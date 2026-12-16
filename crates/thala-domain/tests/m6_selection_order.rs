@@ -941,3 +941,47 @@ fn judgment_adoption_and_fallback_are_recorded() {
             .any(|r| r.kind == kind)));
     }
 }
+
+#[test]
+fn reviewer_guard_line_removes_builder_headroom() {
+    use thala_domain::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind as Tier, CapabilityTierSetRecord,
+        ModelCapabilityRecord, ReviewerTierRuleKind,
+    };
+    let mut facts = setup();
+    let sonnet = model("claude", "claude-sonnet-5-5");
+    let luna = model("codex", "gpt-6-luna");
+    let opus = model("claude", "claude-opus-5-5");
+    facts.authorization.allowed_agent_models = vec![sonnet.clone(), luna.clone(), opus.clone()];
+    facts.resources.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    facts.resources.capability_tiers = Some(CapabilityTierSetRecord {
+        revision: "test".into(),
+        entries: [
+            (sonnet.clone(), Tier::Tier2),
+            (luna.clone(), Tier::Tier1),
+            (opus.clone(), Tier::Tier3),
+        ]
+        .into_iter()
+        .map(|(agent_model, tier)| ModelCapabilityRecord {
+            agent_model,
+            tier,
+            evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+            evidence_revision: "test".into(),
+        })
+        .collect(),
+    });
+    facts.resources.subscriptions = vec![
+        obs(sonnet, Some(100)),
+        obs(luna, Some(100)),
+        obs(opus, Some(15)),
+    ];
+    let s = stage(Persona::Builder);
+    let candidates = scheduling_candidates(&facts, &s, s.persona, &ProduceReason::Initial)
+        .unwrap()
+        .0;
+    assert!(candidates[0]
+        .reasons
+        .iter()
+        .any(|r| r.kind == Kind::ReviewerHeadroomMissing));
+    assert!(candidates[1].eligible);
+}

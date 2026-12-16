@@ -124,3 +124,106 @@ fn direct_stdin_matches_container_rules() {
         );
     }
 }
+
+#[test]
+fn deployment_help_and_rejections() {
+    let f = direct_ctl::Fixture::new();
+    let direct = f.run(&["--help"]);
+    assert_eq!(String::from_utf8(direct.stdout).unwrap(), "OK thala-ctl <子命令>\n子命令：build preflight up down restart reload init-reset exec health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor restore-backup upgrade-runtime rollback-runtime\n");
+    let expected = "OK thala-ctl <子命令>\n子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image\n";
+    for deployment in [None, Some("container")] {
+        let mut c = f.command(&["--help"]);
+        if let Some(v) = deployment {
+            c.env("THALA_DEPLOYMENT", v);
+        } else {
+            c.env_remove("THALA_DEPLOYMENT");
+        }
+        assert_eq!(
+            String::from_utf8(c.output().unwrap().stdout).unwrap(),
+            expected
+        );
+    }
+    for cmd in [
+        "exec-root",
+        "replace",
+        "advance-target",
+        "m5",
+        "upgrade-image",
+        "rollback-image",
+    ] {
+        let o = f.run(&[cmd]);
+        assert_eq!(o.status.code(), Some(2), "{cmd}");
+        assert!(String::from_utf8_lossy(&o.stdout).starts_with("FAILED"));
+    }
+    let o = f
+        .command(&["upgrade-runtime"])
+        .env("THALA_DEPLOYMENT", "container")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!f.tmp.path().join("audit/ops.jsonl").exists());
+    for (name, value) in [
+        ("THALA_DEPLOYMENT", "bad"),
+        ("THALA_DIRECT_UNIT", ""),
+        ("THALA_DIRECT_UNIT", "thala-BAD.service"),
+        ("THALA_DIRECT_RUN_DIR", "relative"),
+        ("THALA_DIRECT_RUNTIMES", "relative"),
+        ("THALA_DIRECT_CONFIG", "/nonexistent/config"),
+    ] {
+        assert_eq!(
+            f.command(&["up"])
+                .env(name, value)
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(2),
+            "{name}"
+        );
+    }
+    assert_eq!(f.run(&["up"]).status.code(), Some(2));
+}
+
+#[test]
+fn disk_guard_and_receipts() {
+    use std::fs;
+    let f = direct_ctl::Fixture::new();
+    let low = f
+        .command(&["disk-guard"])
+        .env("THALA_TEST_FREE_BYTES", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        low.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&low.stdout)
+    );
+    assert!(f.calls().contains("drain --reason host-disk"));
+    let high = f
+        .command(&["disk-guard"])
+        .env("THALA_TEST_FREE_BYTES", "999999999999")
+        .output()
+        .unwrap();
+    assert_eq!(high.status.code(), Some(0));
+    assert!(f.calls().contains("drain --reopen --reason host-disk"));
+    let o = f.run(&["exec", "submit", "--smoke"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    assert!(f.calls().contains("ops receipt --op"));
+    assert!(f.tmp.path().join("audit/ops.jsonl").exists());
+    direct_ctl::executable(
+        &f.tmp.path().join("fakebin/systemctl"),
+        "#!/bin/sh\necho 'Environment=THALA_CONFIG=/nonexistent/config'\n",
+    );
+    let o = f.run(&["exec", "submit", "--smoke"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(!fs::read_to_string(f.tmp.path().join("audit/ops.pending"))
+        .unwrap()
+        .is_empty());
+    assert!(!f.tmp.path().join("docker").exists());
+}

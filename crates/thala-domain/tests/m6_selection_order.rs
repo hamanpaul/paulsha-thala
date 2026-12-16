@@ -948,7 +948,7 @@ fn reviewer_guard_line_removes_builder_headroom() {
         CapabilityEvidenceKind, CapabilityTierKind as Tier, CapabilityTierSetRecord,
         ModelCapabilityRecord, ReviewerTierRuleKind,
     };
-    let mut facts = setup();
+    let mut facts = derived_facts();
     let sonnet = model("claude", "claude-sonnet-5-5");
     let luna = model("codex", "gpt-6-luna");
     let opus = model("claude", "claude-opus-5-5");
@@ -971,8 +971,8 @@ fn reviewer_guard_line_removes_builder_headroom() {
         .collect(),
     });
     facts.resources.subscriptions = vec![
-        obs(sonnet, Some(100)),
-        obs(luna, Some(100)),
+        obs(sonnet.clone(), Some(100)),
+        obs(luna.clone(), Some(100)),
         obs(opus, Some(15)),
     ];
     let s = stage(Persona::Builder);
@@ -984,4 +984,9 @@ fn reviewer_guard_line_removes_builder_headroom() {
         .iter()
         .any(|r| r.kind == Kind::ReviewerHeadroomMissing));
     assert!(candidates[1].eligible);
+    let step = derive(&facts);
+    assert!(step.actions().iter().any(|action| matches!(action,
+        thala_domain::next_step::NextAction::ReadyJob(job) if job.agent_model == luna)));
+    assert!(!step.actions().iter().any(|action| matches!(action,
+        thala_domain::next_step::NextAction::ReadyJob(job) if job.agent_model == sonnet)));
 }

@@ -383,4 +383,54 @@ mod tests {
             );
         } // root 擁有的目錄允許 ID 0，無法測出擁有者不符。
     }
+    #[test]
+    fn configured_ids_and_path_validation() {
+        use thala_domain::{job::UidPoolKind, persona::Persona};
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path().to_str().unwrap());
+        for persona in Persona::all() {
+            cfg.persona_uids.insert(*persona, (23001, 23004));
+        }
+        let facts = deployment_facts(&cfg, None).unwrap();
+        assert_eq!(
+            facts.uid_gids.keys().copied().collect::<Vec<_>>(),
+            vec![23001, 23003, 23012]
+        );
+        assert_eq!(
+            facts.gids.iter().copied().collect::<Vec<_>>(),
+            vec![23003, 23004, 23012]
+        );
+        cfg.uid_pools
+            .insert(UidPoolKind::Builder, vec![(24000, 24001)]);
+        cfg.discovery_uid = Some((25000, 25001));
+        let facts = deployment_facts(&cfg, None).unwrap();
+        assert!(facts.uid_gids.contains_key(&24000) && facts.gids.contains(&25001));
+        cfg.uid_pools.insert(UidPoolKind::Builder, vec![(1, 0)]);
+        assert!(deployment_facts(&cfg, None)
+            .unwrap_err()
+            .to_string()
+            .contains("uid_pools"));
+        cfg.uid_pools.clear();
+        cfg.release_probe_uid = Some((0, 1));
+        assert!(deployment_facts(&cfg, None)
+            .unwrap_err()
+            .to_string()
+            .contains("release_probe_uid"));
+        cfg.release_probe_uid = None;
+        cfg.persona_uids.insert(Persona::Builder, (1, 0));
+        assert!(deployment_facts(&cfg, None)
+            .unwrap_err()
+            .to_string()
+            .contains("persona_uids"));
+        cfg.paths.state_dir = "relative".into();
+        assert!(owned_roots(&cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("state_dir"));
+        cfg.paths.state_dir = format!("{}/a/../normalized", dir.path().display());
+        assert!(owned_roots(&cfg)
+            .unwrap()
+            .iter()
+            .any(|(_, path)| path == &dir.path().join("normalized")));
+    }
 }

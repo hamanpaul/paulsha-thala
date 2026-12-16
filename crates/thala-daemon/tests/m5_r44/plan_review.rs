@@ -1420,3 +1420,60 @@ fn d7_sizing_repair_prompt_preserves_risk_and_explains_gap() {
     assert_eq!(revised.revision, 2);
     assert_eq!(revised.planning_risk, plan.planning_risk);
 }
+
+#[test]
+fn d7_sizing_question_explains_missing_declarations() {
+    for mode in 0..3 {
+        let (mut repo, _, mut facts, mut plan, config) = d7_declared_fixture();
+        facts.workflow.children.clear();
+        if mode == 1 {
+            facts
+                .workflow
+                .children
+                .push(thala_domain::workflow::ChildClaimDeclaration {
+                    name: "bad/name".into(),
+                    workflow: facts.workflow.identity(),
+                    spec_template: "{}".into(),
+                });
+        }
+        if mode == 2 {
+            facts.authorization.child_claim_allowance = None;
+        }
+        facts.claim.workflow = facts.workflow.identity();
+        plan.workflow = facts.workflow.identity();
+        plan.planning_risk.sizing_not_green = true;
+        facts.pending_results[0].outcome = JobOutcome::Completed {
+            payload: serde_json::to_value(&plan).unwrap(),
+        };
+        let Derivation::Continue(step) =
+            derive_core_step(&facts, &mut repo.cli, &config.harness_tables)
+        else {
+            panic!("open claim")
+        };
+        let view = thala_domain::projection::derived_view_for(&step, &facts, &facts.workflow, 0);
+        let label = view
+            .rendered
+            .actions
+            .iter()
+            .find(|s| s.contains("approve"))
+            .unwrap();
+        if mode == 2 {
+            assert_eq!(label, "plan 的 sizing_not_green 且未授權拆分子 claim；請主 agent 拆分並撤回此 claim，或回答 approve 繼續原 plan（仍須通過適用的 plan review）");
+        } else {
+            for expected in [
+                "child_claim_allowance",
+                "workflow.children",
+                "allowed_children",
+                "逐項核准",
+                "approve 繼續原 plan",
+            ] {
+                assert!(label.contains(expected), "{label}");
+            }
+            if mode == 0 {
+                assert!(label.contains("workflow.children 為空"));
+            } else {
+                assert!(label.contains("bad/name：名稱不合法"));
+            }
+        }
+    }
+}

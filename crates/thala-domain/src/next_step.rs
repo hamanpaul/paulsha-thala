@@ -2535,13 +2535,14 @@ fn selection_traces_for(
                 .order
                 .iter()
                 .position(|entry| &entry.agent_model == model)
+                .filter(|&index| scheduling.order.len() == 1 || index + 1 < scheduling.order.len())
             {
                 use crate::scheduling::{SameTierOrderKind, SelectionReasonKind as Kind};
                 let current = &scheduling.order[index];
                 let next = scheduling.order.get(index + 1);
                 let kind = match next {
                     None if scheduling.order.len() == 1 => Kind::SingleCandidate,
-                    None => Kind::StableTieBreak,
+                    None => Kind::SingleCandidate,
                     Some(other)
                         if current.tier_rank != other.tier_rank || current.tier != other.tier =>
                     {

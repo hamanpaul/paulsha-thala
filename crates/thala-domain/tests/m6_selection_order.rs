@@ -885,6 +885,79 @@ fn semantic_repair_rejects_ineligible_original_including_pi() {
 }
 
 #[test]
+fn adopted_last_candidate_does_not_claim_stable_tie() {
+    use thala_domain::judgment::{JudgmentPoint, JudgmentReply, JudgmentRequest, QualificationKey};
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
+    use thala_domain::ports::JudgmentPort;
+    struct Reply(JudgmentReply);
+    impl JudgmentPort for Reply {
+        fn ask(&self, _: &JudgmentRequest) -> JudgmentReply {
+            self.0.clone()
+        }
+    }
+    let mut facts = derived_facts();
+    let first = model("claude", "claude-sonnet-5-5");
+    let last = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![first.clone(), last.clone()];
+    let mut earlier = obs(first.clone(), Some(80));
+    earlier.weekly_reset_unix = Some(100);
+    let mut later = obs(last.clone(), Some(80));
+    later.weekly_reset_unix = Some(200);
+    facts.resources.subscriptions = vec![earlier, later];
+    let key = QualificationKey {
+        model_rev: "m".into(),
+        criteria_rev: "c".into(),
+        schema_rev: "s".into(),
+        domain: "agent-model-selection".into(),
+        dataset_rev: "d".into(),
+    };
+    facts
+        .authorization
+        .auto_adopt_judgment
+        .insert(JudgmentPoint::AgentModelSelection, key.clone());
+    let reply = Reply(JudgmentReply::Answer {
+        value: serde_json::to_value(&last).unwrap(),
+        qualification: key,
+    });
+    let Derivation::Continue(step) = derive_next_step(
+        &facts,
+        &thala_testkit::builders::facts_git_for_test(&facts),
+        &reply,
+    ) else {
+        panic!("意外結束")
+    };
+    assert!(step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(job) if job.agent_model == last)));
+    let trace = step
+        .selection_traces
+        .values()
+        .find_map(|t| {
+            t.scheduling
+                .as_ref()
+                .filter(|s| s.order.iter().any(|r| r.agent_model == last))
+        })
+        .unwrap();
+    assert_eq!(
+        trace
+            .order
+            .iter()
+            .map(|r| &r.agent_model)
+            .collect::<Vec<_>>(),
+        vec![&first, &last]
+    );
+    assert!(trace
+        .reasons
+        .iter()
+        .any(|r| r.agent_model.as_ref() == Some(&last) && r.kind == Kind::JudgmentAdopted));
+    assert!(!trace
+        .reasons
+        .iter()
+        .any(|r| r.agent_model.as_ref() == Some(&last) && r.kind == Kind::StableTieBreak));
+}
+
+#[test]
 fn judgment_adoption_and_fallback_are_recorded() {
     use thala_domain::judgment::{JudgmentPoint, JudgmentReply, JudgmentRequest, QualificationKey};
     use thala_domain::next_step::{derive_next_step, Derivation, NextAction};

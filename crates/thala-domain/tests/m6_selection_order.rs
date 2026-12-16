@@ -1058,3 +1058,120 @@ fn ordering_uses_policy_keys_and_is_independent_of_input_order() {
         order_candidates(selection, Persona::Builder, &reversed)
     );
 }
+
+#[test]
+fn ordering_rotation_unlisted_tiers_and_stable_ties() {
+    use thala_domain::capability::CapabilityTierKind as Tier;
+    use thala_domain::scheduling::{order_candidates, CandidateOrderFacts};
+    let mut facts = setup();
+    let selection = facts.scheduling.as_mut().unwrap();
+    selection.profile = ProfileNameKind::Stable;
+    let make = |name: &str, tier, seq| CandidateOrderFacts {
+        agent_model: model("claude", name),
+        tier,
+        subscription: Some("claude".into()),
+        expiry_unix: None,
+        effective_remaining_pct: None,
+        last_selected_seq: seq,
+    };
+    let items = vec![
+        make("z", Tier::Tier2, Some(Seq(2))),
+        make("b", Tier::Tier2, None),
+        make("a", Tier::Tier2, None),
+        make("early", Tier::Tier2, Some(Seq(1))),
+        make("unlisted1", Tier::Tier1, None),
+        make("unlisted4", Tier::Tier4, None),
+    ];
+    let ordered = order_candidates(selection, Persona::Reviewer, &items);
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|r| r.agent_model.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b", "early", "z", "unlisted4", "unlisted1"]
+    );
+}
+
+#[test]
+fn order_facts_exclude_current_ready_reservation() {
+    use thala_domain::ids::{JobId, ReservationId};
+    use thala_domain::job::{Job, JobRef, JobState, Shell};
+    use thala_domain::resource::SubscriptionReservationRecord;
+    use thala_domain::scheduling::candidate_order_facts;
+    let mut facts = setup();
+    let s = stage(Persona::Builder);
+    let m = model("claude", "claude-sonnet-5-5");
+    let mut observation = obs(m.clone(), Some(20));
+    observation.weekly_reset_unix = Some(123);
+    observation.valid_until_unix = Some(1);
+    facts.resources.subscriptions.push(observation);
+    let own = JobRef {
+        job: JobId::from("own"),
+        attempt: 1,
+    };
+    facts.jobs.push(Job {
+        r#ref: own.clone(),
+        claim: facts.claim.id.clone(),
+        stage: s.id.clone(),
+        persona: s.persona,
+        agent_model: m.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: s.contract_digest(),
+        input: thala_domain::job::InputManifest {
+            skill_list_digest: thala_domain::digest::Digest([0; 32]),
+            required_skill_digests: Default::default(),
+            seed_inputs: Default::default(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+            child_inputs: Default::default(),
+        },
+        reservation: ReservationId::from("own-reservation"),
+        generation: 0,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    });
+    let reservation =
+        |job, quota_pct, reserved_seq, released_seq: Option<u64>| SubscriptionReservationRecord {
+            subscription: "claude".into(),
+            job,
+            slot: true,
+            quota_pct,
+            reserved_seq: Seq(reserved_seq),
+            released_seq: released_seq.map(Seq),
+        };
+    facts.resources.subscription_reservations = vec![
+        reservation(own, 80, 99, None),
+        reservation(
+            JobRef {
+                job: JobId::from("other"),
+                attempt: 1,
+            },
+            30,
+            3,
+            None,
+        ),
+        reservation(
+            JobRef {
+                job: JobId::from("released"),
+                attempt: 1,
+            },
+            50,
+            5,
+            Some(Seq(6).0),
+        ),
+    ];
+    let calculated = candidate_order_facts(&facts, &s, s.persona, &m).unwrap();
+    assert_eq!(calculated.effective_remaining_pct, Some(-10));
+    assert_eq!(calculated.last_selected_seq, Some(Seq(5)));
+    assert_eq!(calculated.expiry_unix, Some(123));
+    facts.resources.subscriptions[0].weekly_remaining_pct = None;
+    assert_eq!(
+        candidate_order_facts(&facts, &s, s.persona, &m)
+            .unwrap()
+            .effective_remaining_pct,
+        None
+    );
+}

@@ -4,14 +4,18 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 pub fn ctl(deployment: &str, args: &[&str]) -> Output {
+    let tmp = tempfile::tempdir().unwrap();
     Command::new("bash")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../scripts/container/thala-ctl"
         ))
         .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("USER", "test")
         .env("THALA_DEPLOYMENT", deployment)
-        .env_remove("THALA_HOST_ENV")
         .output()
         .unwrap()
 }

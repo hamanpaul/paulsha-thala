@@ -163,6 +163,12 @@ fn declaration_and_reference_rules() {
         seq: Seq(1),
     });
     assert_eq!(sizing_child_gap(&facts, &plan), None);
+    plan.revision += 1;
+    assert_eq!(
+        sizing_child_gap(&facts, &plan),
+        Some(SizingChildGapKind::PlanOmitsReference)
+    );
+    plan.revision -= 1;
     facts.decisions.clear();
     plan.planning_risk.sizing_not_green = false;
     assert_eq!(sizing_child_gap(&facts, &plan), None);

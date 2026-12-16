@@ -524,6 +524,10 @@ pub struct ClaimStatusView {
     pub parent: Option<ClaimId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<ClaimId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure: Option<crate::closure::Closure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -10,3 +10,9 @@ Monitor 協定維持版本 3。`runtime_status` 與 `status.runtime` 的 `db_ide
 4. 處理事件後、保存 cursor 前當掉：重新連線後重播，依冪等處理避免重複效果。
 
 新增欄位為可選且可省略，consumer 必須容忍新增的回覆欄位；請求與既有欄位的語意不變，因此不提高協定版本。
+
+## 結案資訊
+
+`status` 的 `closure` 與 `closure_unix` 直接取自 claims 表，與其他狀態位於同一讀取快照。未結案時兩欄均省略；舊資料的結案時間為 NULL 時只省略 `closure_unix`。`closure` 為 done 時含 DoneRecord；reject 時含 reason 與 decided_by。CLI cancel 表示為 reject，且 decided_by 以 `cancel-` 開頭。
+
+consumer 應以 `closure` 有無判斷是否結案。`closed` 與 `view_stale` 仍是 view 的提示，可能落後權威資料。這些欄位均為可選的新增欄位，既有欄位與請求語意不變，因此不提高協定版本。

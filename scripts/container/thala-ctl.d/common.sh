@@ -195,7 +195,11 @@ thala_ctl_exec_user() {
     local -a direct_env=("THALA_CONFIG=$THALA_DIRECT_CONFIG" "THALA_RUN_DIR=$THALA_DIRECT_RUN_DIR" "PATH=$THALA_DIRECT_RUNTIMES/current/thala/bin:/usr/local/bin:/usr/bin:/bin" "LANG=C.UTF-8" "HOME=${HOME:-}" "USER=${USER:-}")
     [[ -z "${THALA_OP_ID:-}" ]] || direct_env+=("THALA_OP_ID=$THALA_OP_ID")
     if thala_ctl_ops_stdin_required "$@"; then direct_env+=("THALA_OPS_LOG="); fi
-    env -i "${direct_env[@]}" "$program_root/bin/thala" "${command_args[@]}" <&"$ops_fd" || status=$?
+    if thala_ctl_ops_stdin_required "$@" || thala_ctl_caller_stdin_required "$@"; then
+      env -i "${direct_env[@]}" "$program_root/bin/thala" "${command_args[@]}" <&"$ops_fd" || status=$?
+    else
+      env -i "${direct_env[@]}" "$program_root/bin/thala" "${command_args[@]}" </dev/null || status=$?
+    fi
     exec {ops_fd}<&-
     case "$status" in 0|1|2|3|4|5) return "$status";; *) return 4;; esac
   fi

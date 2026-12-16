@@ -6,7 +6,11 @@ THALA_CTL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=thala-ctl.d/common.sh
 . "$THALA_CTL_DIR/thala-ctl.d/common.sh"
 for thala_ctl_file in "$THALA_CTL_DIR"/thala-ctl.d/*.sh; do
-  thala_ctl_base="$(basename "$thala_ctl_file")"
+  if [[ "${thala_ctl_file##*/}" == "direct.sh" ]]; then
+    thala_ctl_base="direct.sh"
+  else
+    thala_ctl_base="$(basename "$thala_ctl_file")"
+  fi
   if [[ "$thala_ctl_base" == "common.sh" ]]; then
     continue
   fi

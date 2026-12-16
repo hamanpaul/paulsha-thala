@@ -265,6 +265,48 @@ fn direct_exit_codes_and_ack() {
 }
 
 #[test]
+fn container_basename_calls_match_baseline() {
+    let f = direct_ctl::Fixture::new();
+    let root = f.tmp.path();
+    direct_ctl::executable(&root.join("fakebin/basename"), &format!("#!/bin/sh\nprintf '%s\\n' \"${{1##*/}}\" >> '{}/basename-calls'\nexec /usr/bin/basename \"$@\"\n", root.display()));
+    let output = f
+        .command(&["--help"])
+        .env("THALA_DEPLOYMENT", "container")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let calls = std::fs::read_to_string(root.join("basename-calls")).unwrap();
+    // 基準 6b6a5764 的載入紀錄；新增 direct.sh 不得增加外部呼叫。
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        vec![
+            "advance-target.sh",
+            "build.sh",
+            "common.sh",
+            "disk-guard.sh",
+            "doctor.sh",
+            "down.sh",
+            "egress-capture.sh",
+            "exec.sh",
+            "health.sh",
+            "m5-pair-run.sh",
+            "m5.sh",
+            "ops-log.sh",
+            "preflight.sh",
+            "replace.sh",
+            "restore-backup.sh",
+            "rollback-image.sh",
+            "seed-repo.sh",
+            "sync-creds.sh",
+            "sync-skills.sh",
+            "up.sh",
+            "upgrade-image.sh",
+            "volume-key.sh"
+        ]
+    );
+}
+
+#[test]
 fn container_exec_unchanged_and_inactive_disk_guard() {
     let f = direct_ctl::Fixture::new();
     let mut outputs = Vec::new();

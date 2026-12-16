@@ -123,6 +123,11 @@ fn selection_contract_uses_activation_and_checks_eligibility() {
     };
     let policy = SchedulingPolicyRecord::parse(EXAMPLE).unwrap();
     assert_eq!(policy.profile(ProfileNameKind::Balanced), policy.active());
+    assert_eq!(policy.profile(ProfileNameKind::Fast), &policy.profiles.fast);
+    assert_eq!(
+        policy.profile(ProfileNameKind::Stable),
+        &policy.profiles.stable
+    );
     let activation = SchedulingActivationRecord {
         version: SchedulingPolicyVersionRecord {
             revision: policy.revision.clone(),
@@ -147,6 +152,7 @@ fn selection_contract_uses_activation_and_checks_eligibility() {
     assert_eq!(facts.active_profile_record(), &policy.profiles.fast);
     assert_eq!(facts.guard_line("claude"), Some(85));
     assert_eq!(facts.guard_line("missing"), None);
+    assert!(facts.adapter_supported.windows(2).all(|w| w[0] < w[1]));
     let model = |h: &str, m: &str| AgentModel {
         harness: h.into(),
         model: m.into(),
@@ -169,6 +175,48 @@ fn selection_contract_uses_activation_and_checks_eligibility() {
             SelectionReasonKind::RoleMismatch,
             SelectionReasonKind::BelowRoleMinTier
         ])
+    );
+    assert_eq!(
+        policy_eligibility(
+            &facts,
+            Persona::Reviewer,
+            &model("claude", "claude-haiku-5-5")
+        ),
+        Err(vec![
+            SelectionReasonKind::RoleMismatch,
+            SelectionReasonKind::BelowRoleMinTier
+        ])
+    );
+    assert_eq!(
+        policy_eligibility(&facts, Persona::Reviewer, &model("pi", "claude-haiku-5-5")),
+        Err(vec![
+            SelectionReasonKind::RoleMismatch,
+            SelectionReasonKind::BelowRoleMinTier,
+            SelectionReasonKind::AdapterUnsupported
+        ])
+    );
+    let unknown = model("unknown", "unknown");
+    let mut modified = facts.clone();
+    modified.adapter_supported.push(unknown.clone());
+    assert_eq!(
+        policy_eligibility(&modified, Persona::Builder, &unknown),
+        Err(vec![SelectionReasonKind::TierUnknown])
+    );
+    modified
+        .policy
+        .models
+        .iter_mut()
+        .find(|m| m.agent_model == model("claude", "claude-sonnet-5-5"))
+        .unwrap()
+        .personas
+        .push(Persona::Planner);
+    assert_eq!(
+        policy_eligibility(
+            &modified,
+            Persona::Planner,
+            &model("claude", "claude-sonnet-5-5")
+        ),
+        Err(vec![SelectionReasonKind::BelowRoleMinTier])
     );
     assert_eq!(
         policy_eligibility(&facts, Persona::Builder, &model("pi", "claude-sonnet-5-5")),

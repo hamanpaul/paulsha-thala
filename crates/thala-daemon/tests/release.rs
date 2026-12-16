@@ -1205,6 +1205,98 @@ mod lifecycle {
     }
 
     #[test]
+    fn image_failure_stops_automatic_retry() {
+        use thala_domain::{digest::Digest, ids::BuildId};
+        let mut f = Fixture::new();
+        let a = f.install("healthy5");
+        f.seed(&a);
+        let b = f.install("crash5");
+        let image_a = BuildId(Digest([1; 32]));
+        let image_b = BuildId(Digest([2; 32]));
+        release::consider_fixture_image(f.connection.as_ref().unwrap(), &f.config, &a, image_a)
+            .unwrap();
+        release::consider_fixture_image(f.connection.as_ref().unwrap(), &f.config, &b, image_b)
+            .unwrap();
+        f.drive(PromotionStateKind::RolledBack);
+        let c = f.connection.as_ref().unwrap();
+        let count = thala_store::facts::load_release_promotions(c)
+            .unwrap()
+            .len();
+        let gates: i64 = c
+            .query_row(
+                "SELECT count(*) FROM dispatch_gates WHERE reason='release_switch'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for _ in 0..3 {
+            release::consider_fixture_image(c, &f.config, &b, image_b).unwrap();
+        }
+        assert_eq!(
+            thala_store::facts::load_release_promotions(c)
+                .unwrap()
+                .len(),
+            count
+        );
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM dispatch_gates WHERE reason='release_switch'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            gates
+        );
+        let detail = release::doctor_entry(c).unwrap().unwrap().detail;
+        assert!(detail.contains("停止自動重試"));
+        assert!(
+            detail.contains("rollback-image")
+                && detail.contains("rollback-runtime")
+                && detail.contains("adopt-image")
+        );
+    }
+
+    #[test]
+    fn image_retry_guard_respects_explicit_request_and_adoption_sequence() {
+        use thala_domain::{digest::Digest, ids::BuildId};
+        let f = Fixture::new();
+        let a = f.install("healthy5");
+        f.seed(&a);
+        let b = f.install("healthy5-b");
+        let image_a = BuildId(Digest([1; 32]));
+        let image_b = BuildId(Digest([2; 32]));
+        let c = f.connection.as_ref().unwrap();
+        release::consider_fixture_image(c, &f.config, &a, image_a).unwrap();
+        release::consider_fixture_image(c, &f.config, &b, image_b).unwrap();
+        c.execute("UPDATE release_promotions SET state='refused'", [])
+            .unwrap();
+        release::consider_fixture_image(c, &f.config, &b, image_b).unwrap();
+        assert_eq!(
+            thala_store::facts::load_release_promotions(c)
+                .unwrap()
+                .len(),
+            1
+        );
+        release::consider_fixture_image_explicit(c, &f.config, &b, image_b).unwrap();
+        assert_eq!(
+            thala_store::facts::load_release_promotions(c)
+                .unwrap()
+                .len(),
+            2
+        );
+        c.execute("UPDATE release_promotions SET state='refused'", [])
+            .unwrap();
+        thala_store::write::record_image_adoption(c, &image_a, &a.release, None).unwrap();
+        release::consider_fixture_image(c, &f.config, &b, image_b).unwrap();
+        assert_eq!(
+            thala_store::facts::load_release_promotions(c)
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
     fn s17c_9_image_return_a_b_a_reevaluates_current() {
         use thala_domain::{digest::Digest, ids::BuildId};
         let mut f = Fixture::new();

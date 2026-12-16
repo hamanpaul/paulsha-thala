@@ -185,7 +185,9 @@ for item in shlex.split(sys.argv[1].removeprefix("Environment=")):
  if item.startswith("THALA_CONFIG="):
   print(item[len("THALA_CONFIG="):]); break' "$environment")" || return 1
     [[ -n "$actual" ]] || return 1
-    [[ "$(realpath -e -- "$actual" 2>/dev/null)" == "$(realpath -e -- "$THALA_DIRECT_CONFIG" 2>/dev/null)" ]]
+    actual="$(realpath -e -- "$actual" 2>/dev/null)" || return 1
+    expected="$(realpath -e -- "$THALA_DIRECT_CONFIG" 2>/dev/null)" || return 1
+    [[ "$actual" == "$expected" ]]
     return $?
   fi
   expected="${THALA_HOST_ROOT%/}/config"

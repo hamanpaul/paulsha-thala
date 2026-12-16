@@ -1348,3 +1348,71 @@ fn derived_judgment_receives_order_and_trace_roundtrips() {
     let decoded: thala_domain::resource::FallbackTrace = serde_json::from_str(&json).unwrap();
     assert_eq!(*trace, decoded);
 }
+
+#[test]
+fn derived_ready_excludes_own_reservation_from_order_and_reconciles() {
+    use thala_domain::ids::{JobId, ReservationId};
+    use thala_domain::job::{
+        capacity_neutral_facts, ready_binding_eq, reconcile_pending_ready, Job, JobRef, JobState,
+        Shell,
+    };
+    use thala_domain::next_step::NextAction;
+    use thala_domain::resource::SubscriptionReservationRecord;
+    let mut facts = derived_facts();
+    facts.plan = None;
+    let a = model("claude", "claude-opus-5-5");
+    let b = model("codex", "gpt-6.1-sol");
+    facts.authorization.allowed_agent_models = vec![a.clone(), b.clone()];
+    facts.resources.subscriptions = vec![obs(a.clone(), Some(82)), obs(b.clone(), Some(80))];
+    let initial = derive(&facts)
+        .actions()
+        .iter()
+        .find_map(|a| match a {
+            NextAction::ReadyJob(job) => Some(job.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(initial.agent_model, a);
+    let job_ref = JobRef {
+        job: JobId::from("pending-order"),
+        attempt: initial.attempt,
+    };
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: initial.stage.clone(),
+        persona: initial.persona,
+        agent_model: a.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: initial.stage_contract_digest,
+        input: initial.input.clone(),
+        reservation: ReservationId::from("pending-order-reservation"),
+        generation: 0,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    };
+    facts.jobs.push(job.clone());
+    facts
+        .resources
+        .subscription_reservations
+        .push(SubscriptionReservationRecord {
+            subscription: "claude".into(),
+            job: job_ref.clone(),
+            slot: true,
+            quota_pct: 5,
+            reserved_seq: Seq(1),
+            released_seq: None,
+        });
+    let step = derive(&facts);
+    assert!(step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(ready) if ready_binding_eq(&job, ready))));
+    let binding = derive(&capacity_neutral_facts(&facts));
+    let reconciliation = reconcile_pending_ready(&facts, step.actions(), binding.actions());
+    assert_eq!(reconciliation.keep_pending, vec![job_ref]);
+    assert!(reconciliation.supersede.is_empty());
+    facts.jobs.clear();
+    assert_eq!(selected(&facts), b);
+}

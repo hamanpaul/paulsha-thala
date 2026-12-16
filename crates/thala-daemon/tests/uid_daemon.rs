@@ -1580,6 +1580,8 @@ fn managed_root_docker_socket_uses_release_probe_uid() {
 #[test]
 #[ignore = "需要 Linux root；只在主機第 14 步與 CI root-mode 步驟執行"]
 fn managed_root_uid_exclusivity_rejects_collisions_before_layout() {
+    use std::os::unix::fs::PermissionsExt;
+
     for bad_owner in [false, true] {
         let runtime = common::TestRuntime::new_root_mode().unwrap();
         let mut config = common::daemon_config(&runtime).unwrap();
@@ -1595,6 +1597,18 @@ fn managed_root_uid_exclusivity_rejects_collisions_before_layout() {
         let targets =
             serde_json::json!({"unix": [runtime.root.path().join("missing.sock")], "tcp": []})
                 .to_string();
+        let database = Path::new(&runtime.paths.state_db).to_path_buf();
+        thala_daemon::platform::unix::run_as_uid(
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID,
+            move || {
+                thala_store::connection::open_path(&database)
+                    .map(|_| ())
+                    .map_err(|error| io::Error::other(error.to_string()))
+            },
+        )
+        .expect("Core UID must initialize its state database");
+        fs::set_permissions(&runtime.paths.state_db, fs::Permissions::from_mode(0o600)).unwrap();
         let mut daemon = RunningDaemon(
             common::daemon::spawn_daemon_with_env(
                 &runtime,

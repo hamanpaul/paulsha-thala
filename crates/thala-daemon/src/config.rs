@@ -612,8 +612,21 @@ impl DaemonConfig {
                 "monitor_consumer.endpoint must be an absolute path without parent components",
             ));
         }
-        let state = Path::new(&self.paths.state_dir);
-        if endpoint == Path::new(&self.paths.monitor_endpoint) || endpoint.starts_with(state) {
+        let normalize = |path: &Path| {
+            let mut result = PathBuf::new();
+            for component in path.components() {
+                match component {
+                    Component::ParentDir => {
+                        result.pop();
+                    }
+                    other => result.push(other.as_os_str()),
+                }
+            }
+            result
+        };
+        let state = normalize(Path::new(&self.paths.state_dir));
+        let main = normalize(Path::new(&self.paths.monitor_endpoint));
+        if normalize(endpoint) == main || normalize(endpoint).starts_with(state) {
             return Err(invalid_config(
                 "monitor_consumer.endpoint conflicts with monitor endpoint or state directory",
             ));
@@ -1229,7 +1242,10 @@ mod tests {
     #[test]
     fn monitor_consumer_missing_preserves_serialization() {
         let raw = legacy_config_json();
-        let config: DaemonConfig = serde_json::from_value(raw).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let config = load_config(&path).unwrap();
         assert!(serde_json::to_value(config)
             .unwrap()
             .get("monitor_consumer")
@@ -1252,6 +1268,13 @@ mod tests {
         let restored: DaemonConfig =
             serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
         assert_eq!(restored.monitor_consumer, Some(record));
+        config.paths.state_dir = "/synthetic/other/../state".into();
+        config.monitor_consumer = Some(MonitorConsumerRecord {
+            endpoint: "/synthetic/state/consumer.sock".into(),
+            gid: 1003,
+        });
+        assert!(config.validate().is_err());
+        config.paths.state_dir = "/synthetic/state".into();
         for (endpoint, gid) in [
             ("relative.sock", 1003),
             ("/synthetic/main.sock", 1003),

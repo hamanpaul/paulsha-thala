@@ -117,6 +117,14 @@ impl Default for DiskWatermarkRecord {
     }
 }
 
+/// 唯讀 monitor consumer 的入口與授權群組。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonitorConsumerRecord {
+    pub endpoint: String,
+    pub gid: u32,
+}
+
 /// Fully injected daemon settings. Environment discovery belongs to bin main.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,6 +137,8 @@ pub struct DaemonConfig {
     pub harness_executables: BTreeMap<HarnessKind, String>,
     pub persona_uids: BTreeMap<Persona, (u32, u32)>,
     pub core_uid: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_consumer: Option<MonitorConsumerRecord>,
     pub same_uid_execution_enabled: bool,
     pub discovery_concurrency: u32,
     pub launch_quota_max_age_secs: u64,
@@ -549,6 +559,9 @@ impl DaemonConfig {
 
     pub fn validate(&self) -> io::Result<()> {
         self.paths.validate()?;
+        if let Some(consumer) = &self.monitor_consumer {
+            self.validate_monitor_consumer(consumer)?;
+        }
         if self.job_task_limit == Some(0) {
             return Err(invalid_config("job_task_limit must be positive"));
         }
@@ -588,6 +601,34 @@ impl DaemonConfig {
             validate_capability_tiers(tiers)?;
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn validate_monitor_consumer(&self, consumer: &MonitorConsumerRecord) -> io::Result<()> {
+        use std::path::Component;
+        let endpoint = Path::new(&consumer.endpoint);
+        if !endpoint.is_absolute() || endpoint.components().any(|c| c == Component::ParentDir) {
+            return Err(invalid_config(
+                "monitor_consumer.endpoint must be an absolute path without parent components",
+            ));
+        }
+        let state = Path::new(&self.paths.state_dir);
+        if endpoint == Path::new(&self.paths.monitor_endpoint) || endpoint.starts_with(state) {
+            return Err(invalid_config(
+                "monitor_consumer.endpoint conflicts with monitor endpoint or state directory",
+            ));
+        }
+        if consumer.gid == 0 || self.core_uid.is_some_and(|(_, gid)| gid == consumer.gid) {
+            return Err(invalid_config(
+                "monitor_consumer.gid must differ from root and core gid",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn validate_monitor_consumer(&self, _consumer: &MonitorConsumerRecord) -> io::Result<()> {
+        Err(invalid_config("monitor_consumer is only supported on unix"))
     }
 
     pub(crate) fn validate_for_launch(&self, launch: &LaunchRecord) -> io::Result<()> {
@@ -1183,6 +1224,59 @@ mod tests {
             "toolchain_executables": {}
         }))
         .expect("valid daemon configuration fixture")
+    }
+
+    #[test]
+    fn monitor_consumer_missing_preserves_serialization() {
+        let raw = legacy_config_json();
+        let config: DaemonConfig = serde_json::from_value(raw).unwrap();
+        assert!(serde_json::to_value(config)
+            .unwrap()
+            .get("monitor_consumer")
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn monitor_consumer_validates_and_round_trips() {
+        let mut config = valid_config();
+        config.paths.state_dir = "/synthetic/state".into();
+        config.paths.monitor_endpoint = "/synthetic/main.sock".into();
+        config.core_uid = Some((1001, 1002));
+        let record = MonitorConsumerRecord {
+            endpoint: "/synthetic/run/consumer.sock".into(),
+            gid: 1003,
+        };
+        config.monitor_consumer = Some(record.clone());
+        config.validate().unwrap();
+        let restored: DaemonConfig =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(restored.monitor_consumer, Some(record));
+        for (endpoint, gid) in [
+            ("relative.sock", 1003),
+            ("/synthetic/main.sock", 1003),
+            ("/synthetic/state/consumer.sock", 1003),
+            ("/synthetic/run/../state/consumer.sock", 1003),
+            ("/synthetic/run/consumer.sock", 0),
+            ("/synthetic/run/consumer.sock", 1002),
+        ] {
+            config.monitor_consumer = Some(MonitorConsumerRecord {
+                endpoint: endpoint.into(),
+                gid,
+            });
+            assert!(config.validate().is_err(), "endpoint={endpoint}, gid={gid}");
+        }
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn monitor_consumer_is_rejected_on_non_unix() {
+        let mut config = valid_config();
+        config.monitor_consumer = Some(MonitorConsumerRecord {
+            endpoint: "consumer".into(),
+            gid: 1003,
+        });
+        assert!(config.validate().is_err());
     }
 
     fn api_profile(

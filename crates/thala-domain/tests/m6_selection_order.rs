@@ -638,3 +638,95 @@ fn waiting_first_blocks_and_waiting_second_is_excluded() {
         .any(|reason| reason.agent_model.as_ref() == Some(&second)
             && reason.kind == Kind::RateLimited)));
 }
+
+#[test]
+fn planner_policy_filters_role_and_tier_at_derivation() {
+    use thala_domain::next_step::NextAction;
+    let mut facts = derived_facts();
+    facts.plan = None;
+    let sonnet = model("claude", "claude-sonnet-5-5");
+    let opus = model("claude", "claude-opus-5-5");
+    facts.authorization.allowed_agent_models = vec![sonnet.clone(), opus.clone()];
+    let step = derive(&facts);
+    assert!(step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(job) if job.agent_model == opus)));
+    let reasons = &step
+        .selection_traces
+        .values()
+        .next()
+        .unwrap()
+        .scheduling
+        .as_ref()
+        .unwrap()
+        .reasons;
+    for kind in [Kind::RoleMismatch, Kind::BelowRoleMinTier] {
+        assert!(reasons
+            .iter()
+            .any(|r| r.agent_model.as_ref() == Some(&sonnet) && r.kind == kind));
+    }
+    assert!(reasons.iter().any(|r| r.kind == Kind::SingleCandidate));
+}
+
+#[test]
+fn planner_judgment_cannot_adopt_excluded_model() {
+    use thala_domain::judgment::{JudgmentPoint, JudgmentReply, JudgmentRequest, QualificationKey};
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
+    use thala_domain::ports::JudgmentPort;
+    struct Answer(QualificationKey);
+    impl JudgmentPort for Answer {
+        fn ask(&self, request: &JudgmentRequest) -> JudgmentReply {
+            assert!(
+                matches!(&request.input, thala_domain::judgment::JudgmentInput::AgentSelection { eligible, .. } if eligible.len() == 2)
+            );
+            JudgmentReply::Answer {
+                value: serde_json::json!({"harness":"claude", "model":"claude-sonnet-5-5"}),
+                qualification: self.0.clone(),
+            }
+        }
+    }
+    let mut facts = derived_facts();
+    facts.plan = None;
+    let opus = model("claude", "claude-opus-5-5");
+    facts.authorization.allowed_agent_models = vec![
+        model("claude", "claude-sonnet-5-5"),
+        opus.clone(),
+        model("codex", "gpt-6.1-sol"),
+    ];
+    let key = QualificationKey {
+        model_rev: "m".into(),
+        criteria_rev: "c".into(),
+        schema_rev: "s".into(),
+        domain: "agent-model-selection".into(),
+        dataset_rev: "d".into(),
+    };
+    facts
+        .authorization
+        .auto_adopt_judgment
+        .insert(JudgmentPoint::AgentModelSelection, key.clone());
+    let Derivation::Continue(step) = derive_next_step(
+        &facts,
+        &thala_testkit::builders::facts_git_for_test(&facts),
+        &Answer(key),
+    ) else {
+        panic!("意外結束")
+    };
+    assert!(step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(job) if job.agent_model == opus)));
+    let reasons = &step
+        .selection_traces
+        .values()
+        .next()
+        .unwrap()
+        .scheduling
+        .as_ref()
+        .unwrap()
+        .reasons;
+    assert!(reasons
+        .iter()
+        .any(|r| r.kind == Kind::JudgmentOutputNotCandidate));
+    assert!(reasons.iter().any(|r| r.kind == Kind::JudgmentFallback));
+}

@@ -1175,3 +1175,24 @@ fn order_facts_exclude_current_ready_reservation() {
         None
     );
 }
+
+#[test]
+fn subscription_without_observation_still_precedes_api() {
+    use thala_domain::capability::CapabilityTierKind as Tier;
+    use thala_domain::scheduling::{order_candidates, CandidateOrderFacts};
+    let facts = setup();
+    let make = |harness: &str| CandidateOrderFacts {
+        agent_model: model(harness, "model"),
+        tier: Tier::Tier2,
+        subscription: None,
+        expiry_unix: None,
+        effective_remaining_pct: None,
+        last_selected_seq: None,
+    };
+    let result = order_candidates(
+        facts.scheduling.as_ref().unwrap(),
+        Persona::Builder,
+        &[make("pi"), make("claude")],
+    );
+    assert_eq!(result[0].agent_model.harness, "claude");
+}

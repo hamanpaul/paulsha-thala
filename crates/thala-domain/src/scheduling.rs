@@ -384,9 +384,8 @@ pub fn order_candidates(
     let rank = |tier| tiers.iter().position(|t| *t == tier).unwrap_or(tiers.len()) as u32;
     let mut sorted: Vec<_> = inputs.iter().collect();
     sorted.sort_by(|a, b| {
-        a.subscription
-            .is_none()
-            .cmp(&b.subscription.is_none())
+        (a.agent_model.harness == "pi")
+            .cmp(&(b.agent_model.harness == "pi"))
             .then_with(|| rank(a.tier).cmp(&rank(b.tier)))
             .then_with(|| b.tier.cmp(&a.tier))
             .then_with(|| {

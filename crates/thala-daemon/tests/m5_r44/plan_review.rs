@@ -1385,3 +1385,38 @@ fn d7_allowance_unmarked_plan_preserves_routing() {
         }
     }
 }
+
+#[test]
+fn d7_sizing_repair_prompt_preserves_risk_and_explains_gap() {
+    let (mut repo, _, mut facts, mut plan, config) = d7_declared_fixture();
+    plan.planning_risk.sizing_not_green = true;
+    facts.pending_results[0].outcome = JobOutcome::Completed {
+        payload: serde_json::to_value(&plan).unwrap(),
+    };
+    let connection =
+        thala_store::connection::open_path(&repo.dir.path().join("d7-prompt.db")).unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    tick(&mut repo, &connection, &facts, &config);
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let job = loaded
+        .jobs
+        .iter()
+        .find(|j| j.persona == Persona::Planner && j.r#ref.attempt == 2)
+        .unwrap();
+    let stage = thala_domain::next_step::stage_for_ready_job(&loaded, &job.stage).unwrap();
+    let mut prompt = String::new();
+    crate::launch::r44_test_prompt(&mut prompt, &loaded, &stage);
+    assert!(prompt.contains("acceptance_mapping 沒有對到 workflow.children 的可用宣告"));
+    assert!(prompt.contains("research"));
+    assert!(prompt.contains("allowed_children"));
+    let json = prompt
+        .split("<!-- plan-json -->\n")
+        .nth(1)
+        .unwrap()
+        .split("\n<!-- /plan-json -->")
+        .next()
+        .unwrap();
+    let revised: Plan = serde_json::from_str(json).unwrap();
+    assert_eq!(revised.revision, 2);
+    assert_eq!(revised.planning_risk, plan.planning_risk);
+}

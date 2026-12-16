@@ -147,12 +147,18 @@ pub(super) fn planner_skeleton(facts: &ClaimFacts) -> Plan {
     let rejected_risk = prior
         .as_ref()
         .filter(|plan| {
-            thala_domain::next_step::plan_review::latest_review(facts, plan).is_some_and(|e| {
-                matches!(
-                    e.verdict,
-                    thala_domain::evidence::EvidenceVerdict::Fail { .. }
+            thala_domain::next_step::plan_review::sizing_child_gap(facts, plan)
+                == Some(
+                    thala_domain::next_step::plan_review::SizingChildGapKind::PlanOmitsReference,
                 )
-            })
+                || thala_domain::next_step::plan_review::latest_review(facts, plan).is_some_and(
+                    |e| {
+                        matches!(
+                            e.verdict,
+                            thala_domain::evidence::EvidenceVerdict::Fail { .. }
+                        )
+                    },
+                )
         })
         .map(|plan| plan.planning_risk.clone());
     Plan {
@@ -447,6 +453,29 @@ pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
     }
     if stage.persona == Persona::Planner {
         if let Some((plan, _)) = thala_domain::next_step::plan_review::latest_output(facts) {
+            if thala_domain::next_step::plan_review::sizing_child_gap(facts, &plan)
+                == Some(
+                    thala_domain::next_step::plan_review::SizingChildGapKind::PlanOmitsReference,
+                )
+            {
+                let usable: Vec<_> = facts.workflow.children.iter().filter(|child| {
+                    let mut isolated = facts.clone();
+                    isolated.workflow.children = vec![(*child).clone()];
+                    thala_domain::next_step::plan_review::sizing_child_gap(&isolated, &plan)
+                        == Some(thala_domain::next_step::plan_review::SizingChildGapKind::PlanOmitsReference)
+                }).map(|child| &child.name).collect();
+                let authorization = facts
+                    .latest_authorization
+                    .as_ref()
+                    .unwrap_or(&facts.authorization);
+                let allowed = &authorization
+                    .child_claim_allowance
+                    .as_ref()
+                    .expect("sizing gap requires allowance")
+                    .allowed_children;
+                prompt.push_str("\n上一版 Plan 標記 sizing_not_green，授權允許子 claim，但 acceptance_mapping 沒有對到 workflow.children 的可用宣告，Core 不採納。沿用同一 Plan id 修訂下一 revision，把要拆出的驗收標準對到 child_claim（名稱只能取可用宣告）；需要整合子產出的 stage 在 inputs 加 child_output。不在 allowed_children 的名稱會在採納後由主 agent 逐項核准。planning_risk 仍須如實評估，不得為求採納隱藏 sizing_not_green。\n");
+                prompt.push_str(&serde_json::to_string_pretty(&serde_json::json!({"plan": plan, "usable_children": usable, "allowed_children": allowed})).expect("sizing repair serializes"));
+            }
             if let Some(review) = thala_domain::next_step::plan_review::latest_review(facts, &plan)
                 .filter(|e| {
                     matches!(

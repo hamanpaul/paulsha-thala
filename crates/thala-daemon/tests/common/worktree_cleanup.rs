@@ -598,9 +598,11 @@ fn install_ready_builder_fixture_with_seed_inputs(
             seq: Seq(facts.observed_seq.0 + 2),
         },
     ]);
-    facts.jobs.push(job.clone());
     thala_testkit::builders::write_claim_facts_fixture(connection, facts)
         .map_err(|error| io::Error::other(error.to_string()))?;
+    thala_store::write::insert_job(connection, &job)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    facts.jobs.push(job.clone());
     Ok(job)
 }
 

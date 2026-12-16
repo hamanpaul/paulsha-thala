@@ -38,18 +38,12 @@ pub fn write_claim_facts_fixture_with_gate_records(
         thala_store::write::insert_spec(connection, latest)?;
     }
     thala_store::write::insert_workflow(connection, &materialized.workflow)?;
-    thala_store::write::insert_claim(connection, &materialized.claim)?;
-    thala_store::write::insert_authorization_version(
+    thala_store::write::insert_claim_with_authorization_for_fixture(
         connection,
-        &materialized.claim.id,
-        materialized.claim.authorization_version,
+        &materialized.claim,
         &materialized.authorization,
+        materialized.latest_authorization.as_ref(),
     )?;
-    if let Some(latest) = &materialized.latest_authorization {
-        if latest.version != materialized.authorization.version {
-            thala_store::write::insert_authorization(connection, &materialized.claim.id, latest)?;
-        }
-    }
     for snapshot in materialized.snapshots.values() {
         thala_store::write::insert_snapshot_without_sequence_advance(connection, snapshot)?;
     }

@@ -1567,6 +1567,10 @@ fn api_is_last_and_explains_its_decision() {
     );
     assert!(has_reason(&step, Kind::ApiNoSubscriptionApplicable));
     assert!(has_reason(&step, Kind::WeeklyQuotaLow));
+    facts.authorization.api_fallback = ApiFallback::Forbidden;
+    let step = derive(&facts);
+    assert!(has_reason(&step, Kind::ApiNotAuthorized));
+    facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
     facts.resources.api_budget_remaining = Units(0);
     let step = derive(&facts);
     assert!(step.actions().iter().any(|a| matches!(

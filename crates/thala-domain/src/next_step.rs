@@ -5639,7 +5639,63 @@ pub(crate) fn apply_authorization(
                     && !local_gate_stage
                     && !matches!(&reason, ProduceReason::SemanticRepair { .. })
                 {
-                    if let Some(api) = api_lane_pi(
+                    if let Some(policy) = facts.scheduling.as_ref() {
+                        if facts.authorization.api_fallback
+                            == ApiFallback::AllowedAfterSubscriptions
+                            && facts.resources.api_budget_remaining.0 > 0
+                        {
+                            for api in
+                                facts
+                                    .authorization
+                                    .allowed_agent_models
+                                    .iter()
+                                    .filter(|model| {
+                                        model.harness == "pi"
+                                            && reassign_from.as_ref() != Some(*model)
+                                            && model_independent(
+                                                facts,
+                                                reconciled,
+                                                &stage_definition,
+                                                model,
+                                            )
+                                    })
+                            {
+                                match crate::scheduling::policy_eligibility(
+                                    policy,
+                                    stage_definition.persona,
+                                    api,
+                                ) {
+                                    Ok(_) => {
+                                        eligible.push(api.clone());
+                                        break;
+                                    }
+                                    Err(kinds) => {
+                                        if let Some(context) = selection_context.get_mut(&stage) {
+                                            for kind in kinds {
+                                                context.excluded.push((
+                                                    api.clone(),
+                                                    format!(
+                                                        "策略：{}",
+                                                        scheduling_exclusion_description(kind)
+                                                    ),
+                                                ));
+                                                if let Some(trace) = context.scheduling.as_mut() {
+                                                    trace.reasons.push(
+                                                        crate::scheduling::SelectionReasonRecord {
+                                                            agent_model: Some(api.clone()),
+                                                            subscription: None,
+                                                            kind,
+                                                            detail: None,
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(api) = api_lane_pi(
                         facts,
                         reconciled,
                         &stage_definition,
@@ -5720,7 +5776,11 @@ pub(crate) fn apply_authorization(
                         };
                         if let Some(kind) = kind {
                             trace.reasons.push(SelectionReasonRecord {
-                                agent_model: pi.cloned(),
+                                agent_model: if kind == Kind::ApiNoSubscriptionApplicable {
+                                    eligible.first().cloned()
+                                } else {
+                                    pi.cloned()
+                                },
                                 subscription: None,
                                 kind,
                                 detail: None,

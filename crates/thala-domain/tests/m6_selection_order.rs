@@ -1603,3 +1603,47 @@ fn api_is_last_and_explains_its_decision() {
         NextAction::Waiting(WaitingCondition::RateLimitRetryAfter { .. })
     )));
 }
+
+#[test]
+fn api_skips_unsupported_pi_and_selects_later_supported_pi() {
+    use thala_domain::authorization::ApiFallback;
+    use thala_domain::budget::Units;
+    use thala_domain::next_step::NextAction;
+
+    let mut facts = derived_facts();
+    let subscription = model("claude", "claude-sonnet-5-5");
+    let unsupported = model("pi", "claude-sonnet-5-5");
+    let supported = model("pi", "claude-haiku-5-5");
+    facts.authorization.allowed_agent_models =
+        vec![subscription.clone(), unsupported.clone(), supported.clone()];
+    facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+    facts.resources.api_budget_remaining = Units(100);
+    facts.resources.subscriptions = vec![obs(subscription, Some(5))];
+    for pi in [&unsupported, &supported] {
+        facts.resources.provider_of_model.insert(
+            pi.clone(),
+            thala_domain::measurement::ProviderClassKind::Unclassified,
+        );
+    }
+    facts
+        .scheduling
+        .as_mut()
+        .unwrap()
+        .adapter_supported
+        .retain(|m| m != &unsupported);
+    let step = derive(&facts);
+    assert!(
+        step.actions()
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(j) if j.agent_model == supported)),
+        "{step:#?}"
+    );
+    assert!(step.selection_traces.values().any(|trace| trace
+        .scheduling
+        .as_ref()
+        .unwrap()
+        .reasons
+        .iter()
+        .any(|reason| reason.agent_model.as_ref() == Some(&unsupported)
+            && reason.kind == Kind::AdapterUnsupported)));
+}

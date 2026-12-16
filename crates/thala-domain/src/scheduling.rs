@@ -318,6 +318,109 @@ pub struct CandidateOrderRecord {
     pub last_selected_seq: Option<Seq>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateOrderFacts {
+    pub agent_model: AgentModel,
+    pub tier: CapabilityTierKind,
+    pub subscription: Option<String>,
+    pub expiry_unix: Option<u64>,
+    pub effective_remaining_pct: Option<i64>,
+    pub last_selected_seq: Option<Seq>,
+}
+
+/// 根據目前 stage 的投影建立單一合格候選的排序輸入。
+pub fn candidate_order_facts(
+    facts: &crate::facts::ClaimFacts,
+    stage: &crate::plan::Stage,
+    persona: Persona,
+    model: &AgentModel,
+) -> Result<CandidateOrderFacts, Vec<SelectionReasonKind>> {
+    let selection = facts.scheduling.as_ref().expect("排序需要啟用的策略");
+    let tier = policy_eligibility(selection, persona, model)?;
+    let subscription = facts
+        .resources
+        .subscriptions
+        .iter()
+        .find(|s| &s.agent_model == model);
+    let release = crate::next_step::stage_quota_demand(facts, &stage.id, persona).release;
+    let reservations = facts
+        .resources
+        .subscription_reservations
+        .iter()
+        .filter(|r| {
+            subscription.is_some_and(|s| r.subscription == s.subscription)
+                && Some(&r.job) != release
+        });
+    let reserved: i64 = reservations
+        .clone()
+        .filter(|r| r.released_seq.is_none())
+        .map(|r| i64::from(r.quota_pct))
+        .sum();
+    Ok(CandidateOrderFacts {
+        agent_model: model.clone(),
+        tier,
+        subscription: subscription.map(|s| s.subscription.clone()),
+        expiry_unix: subscription.and_then(|s| s.weekly_reset_unix),
+        effective_remaining_pct: subscription
+            .and_then(|s| s.weekly_remaining_pct)
+            .map(|r| i64::from(r) - reserved),
+        last_selected_seq: reservations.map(|r| r.reserved_seq).max(),
+    })
+}
+
+/// 依策略排序合格候選；完全同分時以模型識別決定順序。
+pub fn order_candidates(
+    selection: &SchedulingSelectionFacts,
+    persona: Persona,
+    inputs: &[CandidateOrderFacts],
+) -> Vec<CandidateOrderRecord> {
+    use std::cmp::Reverse;
+    let profile = selection.active_profile_record();
+    let tiers = match persona {
+        Persona::Planner => &profile.tier_order_per_role.planner,
+        Persona::Builder => &profile.tier_order_per_role.builder,
+        Persona::Reviewer => &profile.tier_order_per_role.reviewer,
+    };
+    let rank = |tier| tiers.iter().position(|t| *t == tier).unwrap_or(tiers.len()) as u32;
+    let mut sorted: Vec<_> = inputs.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.subscription
+            .is_none()
+            .cmp(&b.subscription.is_none())
+            .then_with(|| rank(a.tier).cmp(&rank(b.tier)))
+            .then_with(|| b.tier.cmp(&a.tier))
+            .then_with(|| {
+                (a.expiry_unix.is_none(), a.expiry_unix)
+                    .cmp(&(b.expiry_unix.is_none(), b.expiry_unix))
+            })
+            .then_with(|| match profile.same_tier_order {
+                SameTierOrderKind::HigherRemainingFirst => (
+                    a.effective_remaining_pct.is_none(),
+                    Reverse(a.effective_remaining_pct),
+                )
+                    .cmp(&(
+                        b.effective_remaining_pct.is_none(),
+                        Reverse(b.effective_remaining_pct),
+                    )),
+                SameTierOrderKind::LeastRecentlySelectedFirst => {
+                    a.last_selected_seq.cmp(&b.last_selected_seq)
+                }
+            })
+            .then_with(|| a.agent_model.cmp(&b.agent_model))
+    });
+    sorted
+        .into_iter()
+        .map(|c| CandidateOrderRecord {
+            agent_model: c.agent_model.clone(),
+            tier: c.tier,
+            tier_rank: rank(c.tier),
+            expiry_unix: c.expiry_unix,
+            effective_remaining_pct: c.effective_remaining_pct,
+            last_selected_seq: c.last_selected_seq,
+        })
+        .collect()
+}
+
 pub fn policy_eligibility(
     selection: &SchedulingSelectionFacts,
     persona: Persona,

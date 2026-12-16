@@ -990,3 +990,71 @@ fn reviewer_guard_line_removes_builder_headroom() {
     assert!(!step.actions().iter().any(|action| matches!(action,
         thala_domain::next_step::NextAction::ReadyJob(job) if job.agent_model == sonnet)));
 }
+
+#[test]
+fn ordering_uses_policy_keys_and_is_independent_of_input_order() {
+    use thala_domain::capability::CapabilityTierKind as Tier;
+    use thala_domain::scheduling::{order_candidates, CandidateOrderFacts};
+    let facts = setup();
+    let selection = facts.scheduling.as_ref().unwrap();
+    let make = |name: &str, tier, subscription: Option<&str>, expiry, remaining, seq| {
+        CandidateOrderFacts {
+            agent_model: model(
+                if subscription.is_some() {
+                    "claude"
+                } else {
+                    "pi"
+                },
+                name,
+            ),
+            tier,
+            subscription: subscription.map(str::to_owned),
+            expiry_unix: expiry,
+            effective_remaining_pct: remaining,
+            last_selected_seq: seq,
+        }
+    };
+    let inputs = vec![
+        make("api", Tier::Tier2, None, Some(1), Some(100), None),
+        make(
+            "late",
+            Tier::Tier2,
+            Some("claude"),
+            Some(20),
+            Some(100),
+            None,
+        ),
+        make("low", Tier::Tier2, Some("claude"), Some(10), Some(20), None),
+        make(
+            "high",
+            Tier::Tier2,
+            Some("claude"),
+            Some(10),
+            Some(30),
+            None,
+        ),
+        make("unknown", Tier::Tier2, Some("claude"), None, None, None),
+        make(
+            "tier1",
+            Tier::Tier1,
+            Some("claude"),
+            Some(1),
+            Some(100),
+            None,
+        ),
+    ];
+    let ordered = order_candidates(selection, Persona::Builder, &inputs);
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|r| r.agent_model.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["high", "low", "late", "unknown", "tier1", "api"]
+    );
+    let mut reversed = inputs;
+    reversed.reverse();
+    assert_eq!(
+        ordered,
+        order_candidates(selection, Persona::Builder, &reversed)
+    );
+}

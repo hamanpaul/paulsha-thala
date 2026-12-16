@@ -401,6 +401,17 @@ mod tests {
     }
 
     #[test]
+    fn accepted_docker_api_does_not_make_health_unhealthy() {
+        let entry = DoctorEntry {
+            kind: DoctorKind::DockerApiReachable,
+            claim: None,
+            job: None,
+            detail: "accepted: owner accepted".into(),
+        };
+        assert_eq!(unhealthy_doctor(&[entry]), None);
+    }
+
+    #[test]
     fn s17c_1_health_private_doctor_without_monitor_is_unhealthy() {
         for reply in [
             Err(std::io::ErrorKind::ConnectionRefused.into()),

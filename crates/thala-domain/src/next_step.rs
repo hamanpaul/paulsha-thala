@@ -5384,6 +5384,13 @@ pub(crate) fn apply_authorization(
                                 .flat_map(|candidate| candidate.reasons)
                                 .collect::<Vec<_>>();
                             reasons.extend(unauthorized);
+                            for entry in &reasons {
+                                if let Some(model) = &entry.agent_model {
+                                    if entry.kind != crate::scheduling::SelectionReasonKind::QuotaUnknownGuardNotEvaluated {
+                                        context.excluded.push((model.clone(), format!("策略：{:?}", entry.kind)));
+                                    }
+                                }
+                            }
                             context.scheduling =
                                 Some(crate::scheduling::SchedulingSelectionTrace {
                                     policy: crate::scheduling::SelectionPolicyRef {
@@ -5562,6 +5569,36 @@ pub(crate) fn apply_authorization(
                             "agent model judgment value was invalid; deterministic fallback used"
                                 .into(),
                         ));
+                        if let Some(trace) = selection_context
+                            .get_mut(&stage)
+                            .and_then(|context| context.scheduling.as_mut())
+                        {
+                            trace.reasons.push(crate::scheduling::SelectionReasonRecord { agent_model: None, subscription: None, kind: crate::scheduling::SelectionReasonKind::JudgmentOutputNotCandidate, detail: None });
+                        }
+                    }
+                    if let Some(trace) = selection_context
+                        .get_mut(&stage)
+                        .and_then(|context| context.scheduling.as_mut())
+                    {
+                        let kind = match &outcome {
+                            JudgmentOutcome::Adopted => {
+                                crate::scheduling::SelectionReasonKind::JudgmentAdopted
+                            }
+                            JudgmentOutcome::Fallback => {
+                                crate::scheduling::SelectionReasonKind::JudgmentFallback
+                            }
+                            JudgmentOutcome::AskMainAgent(_) => {
+                                crate::scheduling::SelectionReasonKind::JudgmentAskMainAgent
+                            }
+                        };
+                        trace
+                            .reasons
+                            .push(crate::scheduling::SelectionReasonRecord {
+                                agent_model: selected.clone(),
+                                subscription: None,
+                                kind,
+                                detail: None,
+                            });
                     }
                     judgments.push(judgment_record(
                         request,

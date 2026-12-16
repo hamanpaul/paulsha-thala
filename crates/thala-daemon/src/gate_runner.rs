@@ -540,14 +540,13 @@ pub fn validate_cargo_test_definition(command: &str, environment: &str) -> Resul
 }
 
 /// cargo 子程序共用的環境設定：兩種部署都固定 `CARGO_BUILD_JOBS`、`RUST_TEST_THREADS`
-/// 為 [`PARALLELISM_CAP`]；Container 部署另加 R39(1) 的 incremental 與 debug 設定。
+/// 為 [`PARALLELISM_CAP`]；incremental 與 debug 關閉只套用 UID 隔離
+/// （Container 或持有租約的 Local，owner 2026-12-16 裁決）；同 UID 與 Windows Local 保留。
 /// CargoTest gate 經 [`container_cargo_environment`] 套用；agent job 與沒有 runner 的
 /// shell gate 自 P12（R96）起經 wrapper 的 `configure_child` 套用同一組鍵值。
-pub(crate) fn container_cargo_pairs(
-    deployment: crate::config::DeploymentKind,
-) -> Vec<(String, String)> {
+pub(crate) fn container_cargo_pairs(uid_isolated: bool) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
-    if deployment == crate::config::DeploymentKind::Container {
+    if uid_isolated {
         pairs.extend(
             [
                 "CARGO_INCREMENTAL",
@@ -564,12 +563,8 @@ pub(crate) fn container_cargo_pairs(
     pairs
 }
 
-fn container_cargo_environment(
-    command: &mut Command,
-    deployment: crate::config::DeploymentKind,
-    test_executable: bool,
-) {
-    command.envs(container_cargo_pairs(deployment));
+fn container_cargo_environment(command: &mut Command, uid_isolated: bool, test_executable: bool) {
+    command.envs(container_cargo_pairs(uid_isolated));
     if test_executable {
         // 測試執行檔自建的 repository 一律擁有自己的 object namespace。
         // Container 與 Local UID 租約的 launch.env 帶有 attempt context；
@@ -822,7 +817,11 @@ fn run_cargo_test(
         .args(&build_args)
         .current_dir(&worktree);
     configure_command(&mut build, launch, config, required_env)?;
-    container_cargo_environment(&mut build, config.deployment, false);
+    container_cargo_environment(
+        &mut build,
+        crate::wrapper::uses_attempt_object_context(launch, config.deployment),
+        false,
+    );
     let (build_exit, timed_out, output, mut stragglers_killed) = run_capture(
         build,
         launch,
@@ -1033,7 +1032,11 @@ fn run_cargo_test(
             let mut command = Command::new(rustc);
             command.args(["--print", "sysroot"]).current_dir(&worktree);
             configure_command(&mut command, launch, config, required_env)?;
-            container_cargo_environment(&mut command, config.deployment, false);
+            container_cargo_environment(
+                &mut command,
+                crate::wrapper::uses_attempt_object_context(launch, config.deployment),
+                false,
+            );
             let (exit, timed_out, output, killed) = run_capture(
                 command,
                 launch,
@@ -1125,7 +1128,11 @@ fn run_cargo_test(
         test.args(&test_args)
             .current_dir(package_dir.as_deref().unwrap_or(&worktree));
         configure_command(&mut test, launch, config, required_env)?;
-        container_cargo_environment(&mut test, config.deployment, true);
+        container_cargo_environment(
+            &mut test,
+            crate::wrapper::uses_attempt_object_context(launch, config.deployment),
+            true,
+        );
         if let (Some(directory), Some(manifest)) = (&package_dir, manifest) {
             test.env("CARGO", &cargo_for_tests)
                 .env("CARGO_MANIFEST_DIR", directory)

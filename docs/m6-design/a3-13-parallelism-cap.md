@@ -4,7 +4,7 @@
 
 ## 實作
 
-- `gate_runner::container_cargo_pairs` 兩種部署都回傳 `CARGO_BUILD_JOBS=8`、`RUST_TEST_THREADS=8`；Container 另保留原有 incremental 與 debug 三個鍵。wrapper 的 `job_environment_values` 最後才合併這組值，`launch.env` 蓋不掉。
+- `gate_runner::container_cargo_pairs` 兩種部署都回傳 `CARGO_BUILD_JOBS=8`、`RUST_TEST_THREADS=8`；UID 隔離（Container，或持有租約的 Local，即 `wrapper::uses_attempt_object_context` 為真）另加 incremental 與 debug 三個鍵（值 0；owner 2026-12-16 裁決），Local 同 UID 與 Windows Local 不加。wrapper 的 `job_environment_values` 最後才合併這組值，`launch.env` 蓋不掉。
 - CargoTest gate：`split_cargo_test_args` 將 `-j`／`--jobs`、`--test-threads` 超過 8 於驗證時拒絕；執行前 `with_parallelism_defaults` 在缺少時補 8，顯式 1～8 保留。gate 子程序同樣套用上述環境。
 - 設計寫「待查」處以程式為準：設計引用的行號已因後續修改位移，以函式名稱為準。
 
@@ -21,5 +21,5 @@
 
 ## 持久測試
 
-- `wrapper.rs`：`m5_exit_p12_container_agent_environment_is_whitelist_plus_cargo_settings`、`m5_exit_p12_local_agent_environment_unchanged`（兩部署皆為 8，`launch.env` 無法覆寫）。
+- `wrapper.rs`：`m5_exit_p12_container_agent_environment_is_whitelist_plus_cargo_settings`、`m5_exit_p12_local_agent_environment_by_isolation`（兩部署皆為 8，`launch.env` 無法覆寫）。
 - `tests/trust.rs`：`a3_13_cargo_test_parallelism_cap_defaults_keeps_and_rejects`。

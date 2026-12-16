@@ -3,9 +3,18 @@ thala_ctl_disk_guard_check() {
   critical="$(thala_ctl_gib_bytes "${THALA_HOST_DISK_CRITICAL_GIB:-100}")" || thala_ctl_usage "磁碟門檻無效"
   hysteresis="$(thala_ctl_gib_bytes "${THALA_HOST_DISK_HYSTERESIS_GIB:-20}")" || thala_ctl_usage "磁碟滯後無效"
   local -a paths=()
-  while IFS= read -r path; do
-    [[ -n "$path" ]] && paths+=("$path")
-  done < <(thala_ctl_disk_paths)
+  if thala_ctl_is_direct; then
+    local sampled_paths
+    sampled_paths="$(thala_ctl_disk_paths)" || thala_ctl_failed "無法取得磁碟取樣路徑"
+    [[ -n "$sampled_paths" ]] || thala_ctl_failed "無法取得磁碟取樣路徑"
+    while IFS= read -r path; do
+      [[ -n "$path" ]] && paths+=("$path")
+    done <<< "$sampled_paths"
+  else
+    while IFS= read -r path; do
+      [[ -n "$path" ]] && paths+=("$path")
+    done < <(thala_ctl_disk_paths)
+  fi
   local -a frees=()
   for path in "${paths[@]+"${paths[@]}"}"; do
     free="$(thala_disk_free_bytes "$path")"

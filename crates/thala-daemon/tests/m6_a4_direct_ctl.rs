@@ -296,3 +296,30 @@ fn container_exec_unchanged_and_inactive_disk_guard() {
     assert_eq!(o.status.code(), Some(3));
     assert!(!f.calls().contains("drain"));
 }
+
+#[test]
+fn disk_guard_rejects_incomplete_direct_samples() {
+    use std::fs;
+    for missing_key in [true, false] {
+        let f = direct_ctl::Fixture::new();
+        let root = f.tmp.path();
+        if missing_key {
+            fs::write(root.join("daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}"}},"repo_dir":"{0}"}}"#, root.display())).unwrap();
+        } else {
+            direct_ctl::executable(&root.join("fakebin/findmnt"), &format!("#!/bin/sh\nprintf '%s\\n' x >> '{0}/findmnt-count'\n[ \"$(wc -l < '{0}/findmnt-count')\" -lt 3 ] || exit 1\necho /\n", root.display()));
+        }
+        let output = f
+            .command(&["disk-guard"])
+            .env("THALA_TEST_FREE_BYTES", "999999999999")
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(4),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).starts_with("FAILED"));
+        assert!(!f.calls().contains("drain --reopen"));
+    }
+}

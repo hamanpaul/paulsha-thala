@@ -367,11 +367,16 @@ thala_ctl_disk_paths() {
     return 0
   fi
   if thala_ctl_is_direct; then
-    local key path
+    local key path mount
+    local -a mounts=()
     for key in paths.state_dir repo_dir paths.runtime_root paths.release_root; do
       path="$(thala_ctl_config_value "$key")" || return 1
-      findmnt -n -o TARGET -T "$path" || return 1
-    done | awk '!seen[$0]++'
+      [[ -n "$path" ]] || return 1
+      mount="$(findmnt -n -o TARGET -T "$path")" || return 1
+      [[ -n "$mount" ]] || return 1
+      mounts+=("$mount")
+    done
+    printf '%s\n' "${mounts[@]}" | awk '!seen[$0]++'
     return
   fi
   findmnt -n -t 9p -o TARGET 2>/dev/null || true

@@ -5387,7 +5387,7 @@ pub(crate) fn apply_authorization(
                             for entry in &reasons {
                                 if let Some(model) = &entry.agent_model {
                                     if entry.kind != crate::scheduling::SelectionReasonKind::QuotaUnknownGuardNotEvaluated {
-                                        context.excluded.push((model.clone(), format!("策略：{:?}", entry.kind)));
+                                        context.excluded.push((model.clone(), format!("策略：{}", scheduling_exclusion_description(entry.kind))));
                                     }
                                 }
                             }
@@ -5501,18 +5501,23 @@ pub(crate) fn apply_authorization(
                     if let Err(kinds) =
                         crate::scheduling::policy_eligibility(policy, stage_definition.persona, api)
                     {
-                        if let Some(trace) = selection_context
-                            .get_mut(&stage)
-                            .and_then(|context| context.scheduling.as_mut())
-                        {
-                            trace.reasons.extend(kinds.into_iter().map(|kind| {
-                                crate::scheduling::SelectionReasonRecord {
-                                    agent_model: Some(api.clone()),
-                                    subscription: None,
-                                    kind,
-                                    detail: None,
+                        if let Some(context) = selection_context.get_mut(&stage) {
+                            for kind in kinds {
+                                context.excluded.push((
+                                    api.clone(),
+                                    format!("策略：{}", scheduling_exclusion_description(kind)),
+                                ));
+                                if let Some(trace) = context.scheduling.as_mut() {
+                                    trace
+                                        .reasons
+                                        .push(crate::scheduling::SelectionReasonRecord {
+                                            agent_model: Some(api.clone()),
+                                            subscription: None,
+                                            kind,
+                                            detail: None,
+                                        });
                                 }
-                            }));
+                            }
                         }
                         eligible.clear();
                     }
@@ -8315,6 +8320,31 @@ pub fn scheduling_candidates(
         })
         .collect();
     Some((candidates, unauthorized))
+}
+
+fn scheduling_exclusion_description(kind: crate::scheduling::SelectionReasonKind) -> &'static str {
+    use crate::scheduling::SelectionReasonKind as Kind;
+    match kind {
+        Kind::NotAuthorized => "未授權",
+        Kind::RoleMismatch => "角色不符",
+        Kind::BelowRoleMinTier => "低於角色最低 tier",
+        Kind::TierUnknown => "tier 未知",
+        Kind::AdapterUnsupported => "adapter 不支援",
+        Kind::OwnerDisabled => "owner 停用",
+        Kind::DispatchDisabled => "派工停用",
+        Kind::NotIndependent => "未滿足獨立性",
+        Kind::ReassignExcludesPrevious => "改派排除前次模型",
+        Kind::SemanticRepairKeepsModel => "語意修復保留原模型",
+        Kind::ReviewerHeadroomMissing => "缺少 reviewer 保留",
+        Kind::ReviewerNotHigher => "reviewer tier 不夠高",
+        Kind::WeeklyQuotaLow => "週額度不足",
+        Kind::FiveHourExhausted => "5h 額度耗盡",
+        Kind::SubscriptionDoctorUnavailable => "訂閱不可用",
+        Kind::ReserveFloorRefused => "預留額度不足",
+        Kind::GuardLineReached => "已達守門線",
+        Kind::RateLimited => "速率限制",
+        _ => "不符合策略",
+    }
 }
 
 fn model_independent(

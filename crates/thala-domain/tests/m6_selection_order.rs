@@ -516,3 +516,108 @@ fn policy_exclusion_is_visible_in_existing_trace() {
         .iter()
         .any(|(m, reason)| m == &unsupported && reason == "策略：adapter 不支援")));
 }
+
+fn derived_facts() -> thala_domain::facts::ClaimFacts {
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::BudgetId;
+    let mut facts = ClaimFactsBuilder::new("policy-entry")
+        .queue_position(0, &[])
+        .build();
+    facts.scheduling = setup().scheduling;
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    facts
+}
+
+fn derive(facts: &thala_domain::facts::ClaimFacts) -> thala_domain::next_step::NextStep {
+    use thala_domain::next_step::{derive_next_step, Derivation};
+    use thala_domain::ports::DeterministicFallback;
+    use thala_testkit::builders::facts_git_for_test;
+    let Derivation::Continue(step) =
+        derive_next_step(facts, &facts_git_for_test(facts), &DeterministicFallback)
+    else {
+        panic!("意外結束")
+    };
+    step
+}
+
+#[test]
+fn no_policy_preserves_trace_and_selection() {
+    let mut facts = derived_facts();
+    let chosen = model("claude", "claude-sonnet-5-5");
+    facts.authorization.allowed_agent_models = vec![chosen.clone()];
+    facts.scheduling = None;
+    let step = derive(&facts);
+    assert!(step
+        .selection_traces
+        .values()
+        .all(|trace| trace.scheduling.is_none()));
+    assert!(step.actions().iter().any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(job) if job.agent_model == chosen)));
+}
+
+#[test]
+fn guard_line_selects_next_authorized_model() {
+    use thala_domain::next_step::NextAction;
+    let mut facts = derived_facts();
+    let first = model("claude", "claude-sonnet-5-5");
+    let second = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![first.clone(), second.clone()];
+    facts.resources.subscriptions =
+        vec![obs(first.clone(), Some(15)), obs(second.clone(), Some(80))];
+    let step = derive(&facts);
+    assert!(step
+        .actions()
+        .iter()
+        .any(|action| matches!(action, NextAction::ReadyJob(job) if job.agent_model == second)));
+    assert!(step.selection_traces.values().any(|trace| trace
+        .scheduling
+        .as_ref()
+        .unwrap()
+        .reasons
+        .iter()
+        .any(|reason| reason.agent_model.as_ref() == Some(&first)
+            && reason.kind == Kind::GuardLineReached)));
+}
+
+#[test]
+fn waiting_first_blocks_and_waiting_second_is_excluded() {
+    use thala_domain::next_step::{NextAction, WaitingCondition};
+    let mut facts = derived_facts();
+    let first = model("claude", "claude-sonnet-5-5");
+    let second = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![first.clone(), second.clone()];
+    let mut limited = obs(first.clone(), Some(80));
+    limited.rate_limited_retry_after_secs = Some(30);
+    facts.resources.subscriptions = vec![limited, obs(second.clone(), Some(80))];
+    let step = derive(&facts);
+    assert!(step.actions().iter().any(|a| matches!(
+        a,
+        NextAction::Waiting(WaitingCondition::RateLimitRetryAfter { .. })
+    )));
+    assert!(!step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(_))));
+    facts.resources.subscriptions[0].rate_limited_retry_after_secs = None;
+    facts.resources.subscriptions[1].rate_limited_retry_after_secs = Some(30);
+    let step = derive(&facts);
+    assert!(step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(job) if job.agent_model == first)));
+    assert!(step.selection_traces.values().any(|trace| trace
+        .scheduling
+        .as_ref()
+        .unwrap()
+        .reasons
+        .iter()
+        .any(|reason| reason.agent_model.as_ref() == Some(&second)
+            && reason.kind == Kind::RateLimited)));
+}

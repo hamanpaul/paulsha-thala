@@ -1,6 +1,6 @@
 //! 本部署以設定的 UID 與主要 GID 對回 NSS；空成員群組視為本部署。
 //! 容器對映與程序以部署 cgroup 對回；保留對映一律屬於外部。
-//! 本切片尚未接線；b2 處理檔案，b3 負責接線。
+//! 每次啟動只做第 1～4 類加擁有根檢查，全掃只在安裝時（owner 2026-12-16 Q21 (b)）；本張未接線，接線在 b3。
 #![cfg(target_os = "linux")]
 
 use super::{IncompleteReason, InventorySourceOutcome, ResourceKind, ResourceRecord};
@@ -1032,3 +1032,6 @@ mod repair_tests {
 
 mod file_owners;
 pub use file_owners::*;
+
+mod startup;
+pub use startup::*;

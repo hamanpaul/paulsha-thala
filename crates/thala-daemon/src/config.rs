@@ -624,8 +624,15 @@ impl DaemonConfig {
             }
             result
         };
-        let state = normalize(Path::new(&self.paths.state_dir));
-        let main = normalize(Path::new(&self.paths.monitor_endpoint));
+        let state = Path::new(&self.paths.state_dir);
+        let main = Path::new(&self.paths.monitor_endpoint);
+        if !state.is_absolute() || !main.is_absolute() {
+            return Err(invalid_config(
+                "monitor consumer requires absolute state directory and monitor endpoint paths",
+            ));
+        }
+        let state = normalize(state);
+        let main = normalize(main);
         if normalize(endpoint) == main || normalize(endpoint).starts_with(state) {
             return Err(invalid_config(
                 "monitor_consumer.endpoint conflicts with monitor endpoint or state directory",
@@ -1289,6 +1296,24 @@ mod tests {
             });
             assert!(config.validate().is_err(), "endpoint={endpoint}, gid={gid}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn monitor_consumer_rejects_relative_comparison_paths() {
+        let mut config = valid_config();
+        let dir = tempfile::tempdir().unwrap();
+        config.paths.state_dir = dir.path().join("state").display().to_string();
+        config.paths.monitor_endpoint = dir.path().join("main.sock").display().to_string();
+        config.monitor_consumer = Some(MonitorConsumerRecord {
+            endpoint: dir.path().join("consumer.sock").display().to_string(),
+            gid: 1003,
+        });
+        config.paths.state_dir = "state".into();
+        assert!(config.validate().is_err());
+        config.paths.state_dir = dir.path().join("state").display().to_string();
+        config.paths.monitor_endpoint = "state/monitor.sock".into();
+        assert!(config.validate().is_err());
     }
 
     #[cfg(not(unix))]

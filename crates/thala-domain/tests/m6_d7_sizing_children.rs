@@ -61,8 +61,7 @@ fn output(facts: &mut ClaimFacts, plan: &Plan) {
     let model = facts
         .authorization
         .allowed_agent_models
-        .iter()
-        .next()
+        .first()
         .unwrap()
         .clone();
     let job = Job {

@@ -1991,7 +1991,7 @@ fn persist_planner_adoption_failure_view(
     connection: &Connection,
     claim: &thala_domain::ids::ClaimId,
     now: u64,
-    error: &io::Error,
+    error: &crate::harvest::PlannerAdoptionFailure,
 ) -> io::Result<()> {
     let message = format!("目前受阻：planner plan 採納失敗：{error}");
     eprintln!("claim {claim}：{message}");

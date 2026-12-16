@@ -1131,3 +1131,73 @@ fn d7_allowance_without_child_declaration_cannot_build() {
         }
     }
 }
+
+#[test]
+fn d7_allowance_without_declaration_answer_is_bound_to_digest() {
+    for require_review in [false, true] {
+        let (mut repo, _, mut facts, mut plan, config) = fixture_with(true, |facts| {
+            facts.authorization.require_plan_review_on_risk = require_review;
+            facts.authorization.child_claim_allowance =
+                Some(thala_domain::child_claim::ChildClaimAllowanceRecord {
+                    allowed_children: BTreeSet::new(),
+                    budget_units_per_child: Units(30),
+                    total_budget_units: Units(90),
+                    max_children: 4,
+                });
+        });
+        plan.planning_risk.sizing_not_green = true;
+        facts.pending_results[0].outcome = JobOutcome::Completed {
+            payload: serde_json::to_value(&plan).unwrap(),
+        };
+        let Derivation::Continue(step) =
+            derive_core_step(&facts, &mut repo.cli, &config.harness_tables)
+        else {
+            panic!("open claim")
+        };
+        let question = step
+            .actions()
+            .iter()
+            .find_map(|a| match a {
+                NextAction::AskMainAgent(
+                    q @ thala_domain::next_step::Question::SplitPlan { .. },
+                ) => Some(q.clone()),
+                _ => None,
+            })
+            .expect("split question");
+        let kind = thala_domain::decision::decision_for_answer(
+            &question,
+            &thala_domain::decision::AnswerRecord::Approve,
+            &facts,
+        )
+        .unwrap();
+        facts.decisions.push(thala_domain::decision::Decision {
+            id: "d7-answer".into(),
+            claim: Some(facts.claim.id.clone()),
+            kind,
+            seq: Seq(200),
+        });
+        let connection =
+            thala_store::connection::open_path(&repo.dir.path().join("d7-answer.db")).unwrap();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        tick(&mut repo, &connection, &facts, &config);
+        if require_review {
+            assert_eq!(counts(&connection), (0, 0));
+            reviewer(&connection, &facts);
+        } else {
+            assert_eq!(counts(&connection), (1, 1));
+        }
+        plan.revision += 1;
+        facts.pending_results[0].outcome = JobOutcome::Completed {
+            payload: serde_json::to_value(&plan).unwrap(),
+        };
+        let Derivation::Continue(step) =
+            derive_core_step(&facts, &mut repo.cli, &config.harness_tables)
+        else {
+            panic!("open claim")
+        };
+        assert!(step.actions().iter().any(|a| matches!(
+            a,
+            NextAction::AskMainAgent(thala_domain::next_step::Question::SplitPlan { .. })
+        )));
+    }
+}

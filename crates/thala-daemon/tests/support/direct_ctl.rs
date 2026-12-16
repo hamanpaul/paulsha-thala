@@ -41,6 +41,13 @@ impl Fixture {
             ),
         );
         executable(&root.join("fakebin/systemctl"), &format!("#!/bin/sh\ncase \"$*\" in *show*) echo 'Environment=THALA_CONFIG={0}/daemon.json';; esac\nexit 0\n", root.display()));
+        executable(
+            &root.join("fakebin/findmnt"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}/mounts'\necho /\n",
+                root.display()
+            ),
+        );
         Self { tmp }
     }
     pub fn command(&self, args: &[&str]) -> Command {

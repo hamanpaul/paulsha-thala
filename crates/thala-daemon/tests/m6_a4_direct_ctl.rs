@@ -200,6 +200,11 @@ fn disk_guard_and_receipts() {
         String::from_utf8_lossy(&low.stdout)
     );
     assert!(f.calls().contains("drain --reason host-disk"));
+    let mounts = fs::read_to_string(f.tmp.path().join("mounts")).unwrap();
+    assert_eq!(mounts.lines().count(), 4);
+    assert!(mounts
+        .lines()
+        .all(|line| line.ends_with(f.tmp.path().to_str().unwrap())));
     let high = f
         .command(&["disk-guard"])
         .env("THALA_TEST_FREE_BYTES", "999999999999")

@@ -281,6 +281,173 @@ mod tests {
             .contains("discovery_uid"));
     }
     #[test]
+    fn owned_roots_lists_every_field_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path().to_str().unwrap());
+        cfg.paths.state_dir = dir.path().join("state_dir").to_string_lossy().into_owned();
+        cfg.paths.runtime_root = dir
+            .path()
+            .join("runtime_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.worktree_root = dir
+            .path()
+            .join("worktree_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.isolation_root = dir
+            .path()
+            .join("isolation_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.job_home_root = dir
+            .path()
+            .join("job_home_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.skill_mount_root = dir
+            .path()
+            .join("skill_mount_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.skill_cache_root = dir
+            .path()
+            .join("skill_cache_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.credential_source_home = dir
+            .path()
+            .join("credential_source_home")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.release_root = dir
+            .path()
+            .join("release_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.credential_source_dir = dir
+            .path()
+            .join("credential_source_dir")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.credential_cache_dir = dir
+            .path()
+            .join("credential_cache_dir")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.candidate_test_root = dir
+            .path()
+            .join("candidate_test_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.job_tmp_root = dir
+            .path()
+            .join("job_tmp_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.attempt_objects_root = dir
+            .path()
+            .join("attempt_objects_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.release_probe_root = dir
+            .path()
+            .join("release_probe_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.import_quarantine_root = dir
+            .path()
+            .join("import_quarantine_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.program_root = dir
+            .path()
+            .join("program_root")
+            .to_string_lossy()
+            .into_owned();
+        cfg.paths.skills_root = dir
+            .path()
+            .join("skills/current")
+            .to_string_lossy()
+            .into_owned();
+        cfg.repo_dir = dir.path().join("repo").to_string_lossy().into_owned();
+        let expected = vec![
+            ("state_dir".to_string(), dir.path().join("state_dir")),
+            ("runtime_root".to_string(), dir.path().join("runtime_root")),
+            (
+                "worktree_root".to_string(),
+                dir.path().join("worktree_root"),
+            ),
+            (
+                "isolation_root".to_string(),
+                dir.path().join("isolation_root"),
+            ),
+            (
+                "job_home_root".to_string(),
+                dir.path().join("job_home_root"),
+            ),
+            (
+                "skill_mount_root".to_string(),
+                dir.path().join("skill_mount_root"),
+            ),
+            (
+                "skill_cache_root".to_string(),
+                dir.path().join("skill_cache_root"),
+            ),
+            (
+                "credential_source_home".to_string(),
+                dir.path().join("credential_source_home"),
+            ),
+            ("release_root".to_string(), dir.path().join("release_root")),
+            (
+                "credential_source_dir".to_string(),
+                dir.path().join("credential_source_dir"),
+            ),
+            (
+                "credential_cache_dir".to_string(),
+                dir.path().join("credential_cache_dir"),
+            ),
+            (
+                "candidate_test_root".to_string(),
+                dir.path().join("candidate_test_root"),
+            ),
+            ("job_tmp_root".to_string(), dir.path().join("job_tmp_root")),
+            (
+                "attempt_objects_root".to_string(),
+                dir.path().join("attempt_objects_root"),
+            ),
+            (
+                "release_probe_root".to_string(),
+                dir.path().join("release_probe_root"),
+            ),
+            (
+                "import_quarantine_root".to_string(),
+                dir.path().join("import_quarantine_root"),
+            ),
+            ("program_root".to_string(), dir.path().join("program_root")),
+            ("skills_root".to_string(), dir.path().join("skills")),
+            ("repo_dir".to_string(), dir.path().join("repo")),
+        ];
+        let roots = owned_roots(&cfg).unwrap();
+        assert_eq!(
+            roots.iter().cloned().collect::<BTreeSet<_>>(),
+            expected.into_iter().collect()
+        );
+        assert!(!roots
+            .iter()
+            .any(|(_, p)| p == Path::new(&cfg.paths.skills_root)));
+        cfg.repo_dir = cfg.paths.state_dir.clone();
+        let roots = owned_roots(&cfg).unwrap();
+        assert_eq!(roots.len(), 18);
+        assert_eq!(
+            roots
+                .iter()
+                .filter(|(_, p)| p == Path::new(&cfg.repo_dir))
+                .count(),
+            1
+        );
+    }
+    #[test]
     fn roots_and_composition() {
         use crate::deployment::InventorySourceKind;
         use std::os::unix::fs::{symlink, MetadataExt};
@@ -296,10 +463,14 @@ mod tests {
         facts.uid_gids.entry(23001).or_default().insert(23004);
         facts.gids.insert(23004);
         let roots = vec![("test_root".to_string(), dir.path().to_path_buf())];
-        assert!(matches!(
+        let label = format!("test_root {}", dir.path().display());
+        assert_eq!(
             collect_owned_roots(&roots, &facts),
-            InventorySourceOutcome::Complete(_)
-        ));
+            InventorySourceOutcome::Complete(vec![
+                ResourceRecord::new(ResourceKind::Uid(metadata.uid()), &label, true),
+                ResourceRecord::new(ResourceKind::Gid(metadata.gid()), &label, true),
+            ])
+        );
         assert_eq!(
             collect_owned_roots(
                 &[("root".into(), PathBuf::from("/"))],
@@ -344,7 +515,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(verdict, ExclusivityVerdict::Exclusive);
-        assert!(queries.contains(&("passwd".into(), 23001)));
+        let expected: Vec<_> = facts
+            .uid_gids
+            .keys()
+            .map(|id| ("passwd".to_string(), *id))
+            .chain(facts.gids.iter().map(|id| ("group".to_string(), *id)))
+            .collect();
+        assert_eq!(queries, expected);
         let collision = |_: &str, id, _: Instant| {
             if id == 23001 {
                 Ok(Some("test:x:23001:1:test:/tmp:/bin/false".into()))

@@ -227,3 +227,67 @@ fn disk_guard_and_receipts() {
         .is_empty());
     assert!(!f.tmp.path().join("docker").exists());
 }
+
+#[test]
+fn direct_exit_codes_and_ack() {
+    let f = direct_ctl::Fixture::new();
+    let bin = f.tmp.path().join("program/bin/thala");
+    for (code, expected, verdict) in [
+        (0, 0, "OK"),
+        (1, 4, "FAILED"),
+        (3, 3, "REFUSED"),
+        (5, 5, "FAILED"),
+    ] {
+        direct_ctl::executable(&bin, &format!("#!/bin/sh\nexit {code}\n"));
+        let o = f.run(&["exec", "status", "--runtime"]);
+        assert_eq!(o.status.code(), Some(expected));
+        assert!(String::from_utf8_lossy(&o.stdout).starts_with(verdict));
+    }
+    std::fs::remove_file(bin).unwrap();
+    assert_eq!(f.run(&["exec", "status"]).status.code(), Some(4));
+    let script = ". scripts/container/thala-ctl.d/common.sh; . scripts/container/thala-ctl.d/direct.sh; thala_ctl_ack_docker_api";
+    let output = std::process::Command::new("bash")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .args(["-c", script])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("THALA_DEPLOYMENT", "direct")
+        .env("THALA_DIRECT_CONFIG", f.tmp.path().join("daemon.json"))
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, b"true\n");
+    assert!(!f.tmp.path().join("docker").exists());
+}
+
+#[test]
+fn container_exec_unchanged_and_inactive_disk_guard() {
+    let f = direct_ctl::Fixture::new();
+    let mut outputs = Vec::new();
+    for deployment in [None, Some("container")] {
+        let mut c = f.command(&["exec", "status", "--runtime"]);
+        if let Some(v) = deployment {
+            c.env("THALA_DEPLOYMENT", v);
+        } else {
+            c.env_remove("THALA_DEPLOYMENT");
+        }
+        let o = c.output().unwrap();
+        outputs.push((o.status.code(), o.stdout));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    let calls = std::fs::read_to_string(f.tmp.path().join("docker")).unwrap();
+    let lines: Vec<_> = calls.lines().collect();
+    assert_eq!(lines.len() % 2, 0);
+    assert_eq!(&lines[..lines.len() / 2], &lines[lines.len() / 2..]);
+    assert!(lines[0].starts_with("exec "));
+    direct_ctl::executable(
+        &f.tmp.path().join("fakebin/systemctl"),
+        "#!/bin/sh\nexit 3\n",
+    );
+    let o = f
+        .command(&["disk-guard"])
+        .env("THALA_TEST_FREE_BYTES", "1")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    assert!(!f.calls().contains("drain"));
+}

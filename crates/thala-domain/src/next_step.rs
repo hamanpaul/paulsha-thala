@@ -5976,7 +5976,7 @@ pub(crate) fn schedule_resources(
                                     .iter()
                                     .find(|model| {
                                         model.harness == "pi"
-                                            && policy.is_none_or(|p| {
+                                            && policy.map_or(true, |p| {
                                                 crate::scheduling::policy_eligibility(
                                                     p, persona, model,
                                                 )
@@ -7087,7 +7087,7 @@ fn m5_tier_exclusion(
                 IndependenceRequirement::DifferentHarness => reviewer.harness != model.harness,
             })
             .filter(|reviewer| {
-                facts.scheduling.as_ref().is_none_or(|policy| {
+                facts.scheduling.as_ref().map_or(true, |policy| {
                     crate::scheduling::policy_eligibility(policy, Persona::Reviewer, reviewer)
                         .is_ok()
                         && !policy

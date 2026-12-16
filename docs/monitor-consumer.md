@@ -9,4 +9,4 @@ Monitor 協定維持版本 3。`runtime_status` 與 `status.runtime` 的 `db_ide
 3. DB 或 runtime 身分與保存值不同：視同 cursor 失效，重新取得狀態與接續位置；不得用舊 DB 的 cursor 查新 DB。
 4. 處理事件後、保存 cursor 前當掉：重新連線後重播，依冪等處理避免重複效果。
 
-新增欄位為可選且可省略，既有版本 3 consumer 可忽略它，沒有改變請求或既有欄位的語意，因此不提高協定版本。
+新增欄位為可選且可省略，consumer 必須容忍新增的回覆欄位；請求與既有欄位的語意不變，因此不提高協定版本。

@@ -1387,6 +1387,25 @@ fn d7_allowance_unmarked_plan_preserves_routing() {
 }
 
 #[test]
+fn d7_review_fail_prompt_does_not_report_sizing_gap() {
+    let (mut repo, connection, facts, plan, config) = fixture(true);
+    tick(&mut repo, &connection, &facts, &config);
+    collect_review(&connection, &facts, &plan, "fail");
+    tick(&mut repo, &connection, &facts, &config);
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let job = loaded
+        .jobs
+        .iter()
+        .find(|j| j.persona == Persona::Planner && j.r#ref.attempt == 2)
+        .expect("Fail must return to planner");
+    let stage = thala_domain::next_step::stage_for_ready_job(&loaded, &job.stage).unwrap();
+    let mut prompt = String::new();
+    crate::launch::r44_test_prompt(&mut prompt, &loaded, &stage);
+    assert!(prompt.contains("R44 review reason"));
+    assert!(!prompt.contains("acceptance_mapping 沒有對到 workflow.children 的可用宣告"));
+}
+
+#[test]
 fn d7_sizing_repair_prompt_preserves_risk_and_explains_gap() {
     let (mut repo, _, mut facts, mut plan, config) = d7_declared_fixture();
     plan.planning_risk.sizing_not_green = true;

@@ -1273,7 +1273,7 @@ fn adopt_planner_plan(
     plan: Plan,
     git: &thala_git::cli::GitCli,
 ) -> Result<bool, thala_store::connection::StoreError> {
-    if thala_domain::next_step::plan_review::sizing_needs_answer(facts, &plan) {
+    if thala_domain::next_step::plan_review::sizing_blocks_adoption(facts, &plan) {
         return Ok(false);
     }
     let auth = facts

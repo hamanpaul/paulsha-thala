@@ -198,6 +198,12 @@ pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<V
             digest: Digest::of(&plan),
         })]);
     }
+    if plan.spec_version == facts.spec.version
+        && plan.workflow == facts.workflow.identity()
+        && sizing_child_gap(facts, &plan) == Some(SizingChildGapKind::PlanOmitsReference)
+    {
+        return Some(repair(facts, reconciled, planner));
+    }
     if !plan.planning_risk.is_high() || !facts.authorization.require_plan_review_on_risk
         || plan.spec_version != facts.spec.version || plan.workflow != facts.workflow.identity()
         || facts.decisions.iter().any(|d| matches!(&d.kind, DecisionKind::PlanAdopted { plan: id, revision, .. } if id == &plan.id && *revision == plan.revision))
@@ -205,45 +211,7 @@ pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<V
     let failed = latest_review(facts, &plan)
         .is_some_and(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }));
     if failed {
-        // Semantic failure returns to the same planner. Count rejected planner attempts from evidence,
-        // not from a mutable counter, and stop at the existing authorization retry limit.
-        let failures = planner_outputs(facts)
-            .iter()
-            .filter(|(output, job, _)| {
-                job.stage == planner.stage
-                    && latest_review(facts, output)
-                        .is_some_and(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }))
-            })
-            .map(|(_, job, _)| job.r#ref.clone())
-            .collect::<BTreeSet<_>>()
-            .len();
-        let retries = reconciled
-            .retry_counts
-            .get(&planner.stage)
-            .copied()
-            .unwrap_or(0) as usize;
-        if failures.saturating_add(retries) >= facts.authorization.retry_limit as usize {
-            return Some(vec![Producer::Ask(Question::ResolveBlocked(
-                BlockedReason::RetryExhausted(planner.stage.clone()),
-            ))]);
-        }
-        let reason = if reconciled.running_current.iter().any(|r| {
-            facts
-                .jobs
-                .iter()
-                .any(|j| j.r#ref == *r && j.stage == planner.stage)
-        }) {
-            ProduceReason::AlreadyRunning
-        } else {
-            ProduceReason::SemanticRepair {
-                failed_attempt: planner.r#ref.clone(),
-            }
-        };
-        return Some(vec![Producer::Stage {
-            stage: planner.stage.clone(),
-            input: StageInput::Spec,
-            reason,
-        }]);
+        return Some(repair(facts, reconciled, planner));
     }
     let stage = review_stage(&plan);
     Some(vec![Producer::Stage {
@@ -251,6 +219,48 @@ pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<V
         stage: stage.id,
         input: StageInput::Spec,
     }])
+}
+
+fn repair(facts: &ClaimFacts, reconciled: &Reconciled, planner: &Job) -> Vec<Producer> {
+    let failures = planner_outputs(facts)
+        .iter()
+        .filter(|(output, job, _)| {
+            job.stage == planner.stage
+                && (latest_review(facts, output)
+                    .is_some_and(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }))
+                    || sizing_child_gap(facts, output)
+                        == Some(SizingChildGapKind::PlanOmitsReference))
+        })
+        .map(|(_, job, _)| job.r#ref.clone())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let retries = reconciled
+        .retry_counts
+        .get(&planner.stage)
+        .copied()
+        .unwrap_or(0) as usize;
+    if failures.saturating_add(retries) >= facts.authorization.retry_limit as usize {
+        return vec![Producer::Ask(Question::ResolveBlocked(
+            BlockedReason::RetryExhausted(planner.stage.clone()),
+        ))];
+    }
+    let reason = if reconciled.running_current.iter().any(|r| {
+        facts
+            .jobs
+            .iter()
+            .any(|j| j.r#ref == *r && j.stage == planner.stage)
+    }) {
+        ProduceReason::AlreadyRunning
+    } else {
+        ProduceReason::SemanticRepair {
+            failed_attempt: planner.r#ref.clone(),
+        }
+    };
+    vec![Producer::Stage {
+        stage: planner.stage.clone(),
+        input: StageInput::Spec,
+        reason,
+    }]
 }
 
 pub(super) fn stage_seeds(facts: &ClaimFacts, stage: &StageId) -> Option<BTreeMap<String, Digest>> {

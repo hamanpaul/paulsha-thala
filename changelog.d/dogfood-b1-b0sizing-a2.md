@@ -1,0 +1,1 @@
+- 修正 sizing 過大時漏引子 claim 的 plan 修訂與採納阻擋。

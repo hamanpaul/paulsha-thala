@@ -5369,6 +5369,34 @@ pub(crate) fn apply_authorization(
                     context.candidates = candidates;
                     context.excluded = excluded;
                     context.reason = Some(reason.clone());
+                    if reason != ProduceReason::AlreadyRunning {
+                        if let (Some(policy), Some((candidates, unauthorized))) = (
+                            facts.scheduling.as_ref(),
+                            scheduling_candidates(
+                                facts,
+                                &stage_definition,
+                                stage_definition.persona,
+                                &reason,
+                            ),
+                        ) {
+                            let mut reasons = candidates
+                                .into_iter()
+                                .flat_map(|candidate| candidate.reasons)
+                                .collect::<Vec<_>>();
+                            reasons.extend(unauthorized);
+                            context.scheduling =
+                                Some(crate::scheduling::SchedulingSelectionTrace {
+                                    policy: crate::scheduling::SelectionPolicyRef {
+                                        revision: policy.revision.clone(),
+                                        policy_digest: policy.policy_digest,
+                                        profile: policy.profile,
+                                        activated_seq: policy.activated_seq,
+                                    },
+                                    reasons,
+                                    order: Vec::new(),
+                                });
+                        }
+                    }
                     selection_context.insert(stage.clone(), context);
                 }
                 let mut eligible = if local_gate_stage {

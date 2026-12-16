@@ -394,3 +394,36 @@ fn review_independence_and_tier_reasons_exclude_candidates() {
                 .any(|r| r.kind == Kind::ReviewerNotHigher)
     );
 }
+
+#[test]
+fn active_policy_is_recorded_in_selection_trace() {
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::BudgetId;
+    use thala_domain::next_step::{derive_next_step, Derivation};
+    use thala_domain::ports::DeterministicFallback;
+    use thala_testkit::builders::facts_git_for_test;
+    let mut facts = ClaimFactsBuilder::new("policy-trace")
+        .queue_position(0, &[])
+        .build();
+    facts.scheduling = setup().scheduling;
+    facts.authorization.allowed_agent_models = vec![model("claude", "claude-opus-5-5")];
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    let Derivation::Continue(step) =
+        derive_next_step(&facts, &facts_git_for_test(&facts), &DeterministicFallback)
+    else {
+        panic!("意外結束")
+    };
+    assert!(!step.selection_traces.is_empty());
+    assert!(step
+        .selection_traces
+        .values()
+        .all(|trace| trace.scheduling.is_some()));
+}

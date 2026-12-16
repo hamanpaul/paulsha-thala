@@ -543,6 +543,22 @@ impl RuntimePaths {
 }
 
 impl DaemonConfig {
+    /// 標示受管 Local 同 UID 模式由 owner 接受的隔離差異。
+    pub fn same_uid_doctor_entry(
+        &self,
+        isolation: Option<thala_domain::job::JobIsolation>,
+    ) -> Option<thala_domain::projection::DoctorEntry> {
+        (self.deployment == DeploymentKind::Local
+            && self.seeds_builtin_release()
+            && isolation == Some(thala_domain::job::JobIsolation::SameUidOptIn))
+        .then(|| thala_domain::projection::DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::UidSeparationUnavailable,
+            claim: None,
+            job: None,
+            detail: "accepted: 直接部署，隔離模式＝同 UID；owner 已接受的同 UID 隔離差異：daemon、Core、agent job 與 consumer 使用同一帳號，job 可讀取該帳號的憑證並修改正式狀態；consumer 在 OS 層可直接讀 DB，唯讀由 consumer 入口保證（Q30 Q-D）；A-R4（必要三項除外）、A-R9、A-R10、A-R12 的隔離不適用（A-R2）；系統層 harness 政策檔改用逐 job 使用者層設定；必要三項另行處置，Docker API 見 DockerApiReachable 項。".into(),
+        })
+    }
+
     /// 壞的並行上限沿用設定類 doctor 項，提醒修正設定並重啟 daemon。
     pub fn concurrency_limits_doctor_entry(&self) -> Option<thala_domain::projection::DoctorEntry> {
         // 解析失敗已正規化為 global=0；缺欄與 null 則仍為 None。
@@ -1120,6 +1136,48 @@ mod tests {
             per_subscription: BTreeMap::new(),
             per_provider: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn managed_local_same_uid_doctor_conditions() {
+        use thala_domain::job::JobIsolation;
+        use thala_domain::projection::DoctorKind;
+        let mut config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        config.deployment = DeploymentKind::Local;
+        config.managed_release = true;
+        let entry = config
+            .same_uid_doctor_entry(Some(JobIsolation::SameUidOptIn))
+            .unwrap();
+        assert_eq!(entry.kind, DoctorKind::UidSeparationUnavailable);
+        assert!(entry.claim.is_none() && entry.job.is_none());
+        for text in [
+            "accepted:",
+            "同 UID",
+            "consumer",
+            "owner",
+            "A-R4",
+            "A-R9",
+            "A-R10",
+            "A-R12",
+            "A-R2",
+            "DockerApiReachable",
+            "Q30",
+        ] {
+            assert!(entry.detail.contains(text), "missing {text}");
+        }
+        assert!(entry.detail.starts_with("accepted:"));
+        assert!(config
+            .same_uid_doctor_entry(Some(JobIsolation::UidSeparated))
+            .is_none());
+        assert!(config.same_uid_doctor_entry(None).is_none());
+        config.managed_release = false;
+        assert!(config
+            .same_uid_doctor_entry(Some(JobIsolation::SameUidOptIn))
+            .is_none());
+        config.deployment = DeploymentKind::Container;
+        assert!(config
+            .same_uid_doctor_entry(Some(JobIsolation::SameUidOptIn))
+            .is_none());
     }
 
     #[test]

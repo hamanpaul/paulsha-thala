@@ -1196,3 +1196,37 @@ fn subscription_without_observation_still_precedes_api() {
     );
     assert_eq!(result[0].agent_model.harness, "claude");
 }
+
+#[test]
+fn derived_selection_uses_expiry_order_and_records_it() {
+    use thala_domain::next_step::NextAction;
+    let mut facts = derived_facts();
+    facts.plan = None;
+    let late = model("claude", "claude-opus-5-5");
+    let early = model("codex", "gpt-6.1-sol");
+    facts.authorization.allowed_agent_models = vec![late.clone(), early.clone()];
+    let mut a = obs(late, Some(80));
+    let mut b = obs(early.clone(), Some(80));
+    a.weekly_reset_unix = Some(200);
+    b.weekly_reset_unix = Some(100);
+    facts.resources.subscriptions = vec![a, b];
+    let step = derive(&facts);
+    assert!(step
+        .actions()
+        .iter()
+        .any(|action| matches!(action, NextAction::ReadyJob(job) if job.agent_model == early)));
+    let trace = step
+        .selection_traces
+        .values()
+        .next()
+        .unwrap()
+        .scheduling
+        .as_ref()
+        .unwrap();
+    assert_eq!(trace.order[0].agent_model, early);
+    assert!(trace
+        .reasons
+        .iter()
+        .any(|reason| reason.kind == Kind::ExpiryFirst
+            && reason.agent_model.as_ref() == Some(&early)));
+}

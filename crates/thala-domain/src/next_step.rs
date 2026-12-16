@@ -2467,7 +2467,15 @@ fn selection_traces_for(
                 }
                 _ => None,
             });
-        let mut order = chosen.cloned().into_iter().collect::<Vec<_>>();
+        let mut order = if let Some(scheduling) = &trace.scheduling {
+            scheduling
+                .order
+                .iter()
+                .map(|entry| entry.agent_model.clone())
+                .collect::<Vec<_>>()
+        } else {
+            chosen.cloned().into_iter().collect::<Vec<_>>()
+        };
         order.extend(
             trace
                 .candidates
@@ -2516,6 +2524,60 @@ fn selection_traces_for(
             }
             if matches!(trace.reason, Some(ProduceReason::SemanticRepair { .. })) {
                 break;
+            }
+        }
+        if let (Some(scheduling), Some(model), Some(policy)) = (
+            trace.scheduling.as_mut(),
+            selected.as_ref(),
+            facts.scheduling.as_ref(),
+        ) {
+            if let Some(index) = scheduling
+                .order
+                .iter()
+                .position(|entry| &entry.agent_model == model)
+            {
+                use crate::scheduling::{SameTierOrderKind, SelectionReasonKind as Kind};
+                let current = &scheduling.order[index];
+                let next = scheduling.order.get(index + 1);
+                let kind = match next {
+                    None if scheduling.order.len() == 1 => Kind::SingleCandidate,
+                    None => Kind::StableTieBreak,
+                    Some(other)
+                        if current.tier_rank != other.tier_rank || current.tier != other.tier =>
+                    {
+                        Kind::TierPreference
+                    }
+                    Some(other) if current.expiry_unix != other.expiry_unix => Kind::ExpiryFirst,
+                    Some(other)
+                        if policy.active_profile_record().same_tier_order
+                            == SameTierOrderKind::HigherRemainingFirst
+                            && current.effective_remaining_pct != other.effective_remaining_pct =>
+                    {
+                        Kind::HigherRemainingFirst
+                    }
+                    Some(other)
+                        if policy.active_profile_record().same_tier_order
+                            == SameTierOrderKind::LeastRecentlySelectedFirst
+                            && current.last_selected_seq != other.last_selected_seq =>
+                    {
+                        Kind::LeastRecentlySelectedFirst
+                    }
+                    _ => Kind::StableTieBreak,
+                };
+                if !scheduling
+                    .reasons
+                    .iter()
+                    .any(|entry| entry.agent_model.as_ref() == Some(model) && entry.kind == kind)
+                {
+                    scheduling
+                        .reasons
+                        .push(crate::scheduling::SelectionReasonRecord {
+                            agent_model: Some(model.clone()),
+                            subscription: None,
+                            kind,
+                            detail: None,
+                        });
+                }
             }
         }
         trace.selected = selected;
@@ -5451,6 +5513,18 @@ pub(crate) fn apply_authorization(
                                 &reason,
                             ),
                         ) {
+                            let inputs = candidates.iter().filter(|candidate| candidate.reasons.iter().all(|reason| matches!(reason.kind, crate::scheduling::SelectionReasonKind::QuotaUnknownGuardNotEvaluated | crate::scheduling::SelectionReasonKind::RateLimited)))
+                                .filter_map(|candidate| crate::scheduling::candidate_order_facts(facts, &stage_definition, stage_definition.persona, &candidate.agent_model).ok())
+                                .collect::<Vec<_>>();
+                            let order = if matches!(reason, ProduceReason::SemanticRepair { .. }) {
+                                Vec::new()
+                            } else {
+                                crate::scheduling::order_candidates(
+                                    policy,
+                                    stage_definition.persona,
+                                    &inputs,
+                                )
+                            };
                             let mut reasons = candidates
                                 .into_iter()
                                 .flat_map(|candidate| candidate.reasons)
@@ -5472,7 +5546,7 @@ pub(crate) fn apply_authorization(
                                         activated_seq: policy.activated_seq,
                                     },
                                     reasons,
-                                    order: Vec::new(),
+                                    order,
                                 });
                         }
                     }
@@ -5499,13 +5573,20 @@ pub(crate) fn apply_authorization(
                 };
                 let mut waiting_candidate = false;
                 if !local_gate_stage && reason != ProduceReason::AlreadyRunning {
-                    if let Some((candidates, _)) = scheduling_candidates(
+                    if let Some((mut candidates, _)) = scheduling_candidates(
                         facts,
                         &stage_definition,
                         stage_definition.persona,
                         &reason,
                     ) {
                         use crate::scheduling::SelectionReasonKind as Kind;
+                        sort_scheduling_candidates(
+                            facts,
+                            &stage_definition,
+                            stage_definition.persona,
+                            &reason,
+                            &mut candidates,
+                        );
                         let first = candidates.iter().find(|candidate| {
                             candidate.reasons.iter().all(|reason| {
                                 matches!(
@@ -5941,7 +6022,14 @@ pub(crate) fn schedule_resources(
                             removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
                         } else if let Some(alternative) = if policy.is_some() {
                             scheduling_candidates(facts, &stage_definition, persona, &reason)
-                                .and_then(|(candidates, _)| {
+                                .and_then(|(mut candidates, _)| {
+                                    sort_scheduling_candidates(
+                                        facts,
+                                        &stage_definition,
+                                        persona,
+                                        &reason,
+                                        &mut candidates,
+                                    );
                                     candidates.into_iter().find(|candidate| {
                                         candidate.agent_model != agent_model && candidate.eligible
                                     })
@@ -8439,6 +8527,48 @@ pub fn scheduling_candidates(
         })
         .collect();
     Some((candidates, unauthorized))
+}
+
+fn sort_scheduling_candidates(
+    facts: &ClaimFacts,
+    stage: &Stage,
+    persona: Persona,
+    reason: &ProduceReason,
+    candidates: &mut [SchedulingCandidateRecord],
+) {
+    use crate::scheduling::SelectionReasonKind as Kind;
+    let Some(scheduling) = facts.scheduling.as_ref() else {
+        return;
+    };
+    if !matches!(reason, ProduceReason::SemanticRepair { .. }) {
+        let inputs = candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.reasons.iter().all(|reason| {
+                    matches!(
+                        reason.kind,
+                        Kind::QuotaUnknownGuardNotEvaluated | Kind::RateLimited
+                    )
+                })
+            })
+            .filter_map(|candidate| {
+                crate::scheduling::candidate_order_facts(
+                    facts,
+                    stage,
+                    persona,
+                    &candidate.agent_model,
+                )
+                .ok()
+            })
+            .collect::<Vec<_>>();
+        let order = crate::scheduling::order_candidates(scheduling, persona, &inputs);
+        candidates.sort_by_key(|candidate| {
+            order
+                .iter()
+                .position(|entry| entry.agent_model == candidate.agent_model)
+                .unwrap_or(usize::MAX)
+        });
+    }
 }
 
 fn scheduling_exclusion_description(kind: crate::scheduling::SelectionReasonKind) -> &'static str {

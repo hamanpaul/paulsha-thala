@@ -1263,8 +1263,10 @@ mod lifecycle {
         let a = f.install("healthy5");
         f.seed(&a);
         let b = f.install("healthy5-b");
+        let x = f.install("healthy5-x");
         let image_a = BuildId(Digest([1; 32]));
         let image_b = BuildId(Digest([2; 32]));
+        let image_x = BuildId(Digest([3; 32]));
         let c = f.connection.as_ref().unwrap();
         release::consider_fixture_image(c, &f.config, &a, image_a).unwrap();
         release::consider_fixture_image(c, &f.config, &b, image_b).unwrap();
@@ -1277,12 +1279,21 @@ mod lifecycle {
                 .len(),
             1
         );
-        release::consider_fixture_image_explicit(c, &f.config, &b, image_b).unwrap();
+        release::consider_fixture_image(c, &f.config, &x, image_x).unwrap();
         assert_eq!(
             thala_store::facts::load_release_promotions(c)
                 .unwrap()
                 .len(),
             2
+        );
+        c.execute("UPDATE release_promotions SET state='refused'", [])
+            .unwrap();
+        release::consider_fixture_image_explicit(c, &f.config, &b, image_b).unwrap();
+        assert_eq!(
+            thala_store::facts::load_release_promotions(c)
+                .unwrap()
+                .len(),
+            3
         );
         c.execute("UPDATE release_promotions SET state='refused'", [])
             .unwrap();
@@ -1292,7 +1303,7 @@ mod lifecycle {
             thala_store::facts::load_release_promotions(c)
                 .unwrap()
                 .len(),
-            3
+            4
         );
     }
 

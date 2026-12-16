@@ -5418,6 +5418,40 @@ pub(crate) fn apply_authorization(
                         .cloned()
                         .collect::<Vec<_>>()
                 };
+                let mut waiting_candidate = false;
+                if !local_gate_stage && reason != ProduceReason::AlreadyRunning {
+                    if let Some((candidates, _)) = scheduling_candidates(
+                        facts,
+                        &stage_definition,
+                        stage_definition.persona,
+                        &reason,
+                    ) {
+                        use crate::scheduling::SelectionReasonKind as Kind;
+                        let first = candidates.iter().find(|candidate| {
+                            candidate.reasons.iter().all(|reason| {
+                                matches!(
+                                    reason.kind,
+                                    Kind::QuotaUnknownGuardNotEvaluated | Kind::RateLimited
+                                )
+                            })
+                        });
+                        if let Some(candidate) = first.filter(|candidate| {
+                            matches!(
+                                candidate.availability,
+                                AvailabilityDecision::WaitingOnly { .. }
+                            )
+                        }) {
+                            eligible = vec![candidate.agent_model.clone()];
+                            waiting_candidate = true;
+                        } else {
+                            eligible = candidates
+                                .iter()
+                                .filter(|candidate| candidate.eligible)
+                                .map(|candidate| candidate.agent_model.clone())
+                                .collect();
+                        }
+                    }
+                }
                 // A valid SemanticRepair may reuse the exact model from its referenced failed
                 // attempt, including Pi. A missing reference must not open the generic Pi lane.
                 if eligible.is_empty()
@@ -5453,6 +5487,29 @@ pub(crate) fn apply_authorization(
                         eligible.push(api);
                     }
                 }
+                if let (Some(policy), Some(api)) = (
+                    facts.scheduling.as_ref(),
+                    eligible.first().filter(|m| m.harness == "pi"),
+                ) {
+                    if let Err(kinds) =
+                        crate::scheduling::policy_eligibility(policy, stage_definition.persona, api)
+                    {
+                        if let Some(trace) = selection_context
+                            .get_mut(&stage)
+                            .and_then(|context| context.scheduling.as_mut())
+                        {
+                            trace.reasons.extend(kinds.into_iter().map(|kind| {
+                                crate::scheduling::SelectionReasonRecord {
+                                    agent_model: Some(api.clone()),
+                                    subscription: None,
+                                    kind,
+                                    detail: None,
+                                }
+                            }));
+                        }
+                        eligible.clear();
+                    }
+                }
                 if eligible.is_empty() {
                     removed.push((producer, BlockedReason::NoEligibleAgentModel));
                     continue;
@@ -5460,6 +5517,21 @@ pub(crate) fn apply_authorization(
                 let agent_model = if local_gate_stage {
                     AgentModel::local_gate()
                 } else if eligible.len() == 1 {
+                    if !waiting_candidate {
+                        if let Some(trace) = selection_context
+                            .get_mut(&stage)
+                            .and_then(|context| context.scheduling.as_mut())
+                        {
+                            trace
+                                .reasons
+                                .push(crate::scheduling::SelectionReasonRecord {
+                                    agent_model: Some(eligible[0].clone()),
+                                    subscription: None,
+                                    kind: crate::scheduling::SelectionReasonKind::SingleCandidate,
+                                    detail: None,
+                                });
+                        }
+                    }
                     eligible.remove(0)
                 } else {
                     let request = JudgmentRequest {

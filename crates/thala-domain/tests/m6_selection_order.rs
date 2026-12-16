@@ -427,3 +427,52 @@ fn active_policy_is_recorded_in_selection_trace() {
         .values()
         .all(|trace| trace.scheduling.is_some()));
 }
+
+#[test]
+fn policy_rejects_unsupported_adapter_in_derived_selection() {
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::BudgetId;
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
+    use thala_domain::ports::DeterministicFallback;
+    use thala_testkit::builders::facts_git_for_test;
+    let mut facts = ClaimFactsBuilder::new("policy-adapter")
+        .queue_position(0, &[])
+        .build();
+    facts.scheduling = setup().scheduling;
+    let unsupported = model("claude", "claude-sonnet-5-5");
+    let supported = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![unsupported.clone(), supported.clone()];
+    facts
+        .scheduling
+        .as_mut()
+        .unwrap()
+        .adapter_supported
+        .retain(|m| m != &unsupported);
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    let Derivation::Continue(step) =
+        derive_next_step(&facts, &facts_git_for_test(&facts), &DeterministicFallback)
+    else {
+        panic!("意外結束")
+    };
+    assert!(step
+        .actions()
+        .iter()
+        .any(|action| matches!(action, NextAction::ReadyJob(job) if job.agent_model == supported)));
+    assert!(step.selection_traces.values().any(|trace| trace
+        .scheduling
+        .as_ref()
+        .unwrap()
+        .reasons
+        .iter()
+        .any(
+            |r| r.kind == Kind::AdapterUnsupported && r.agent_model.as_ref() == Some(&unsupported)
+        )));
+}

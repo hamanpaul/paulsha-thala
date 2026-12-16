@@ -2467,15 +2467,16 @@ fn selection_traces_for(
                 }
                 _ => None,
             });
-        let mut order = if let Some(scheduling) = &trace.scheduling {
-            scheduling
-                .order
-                .iter()
-                .map(|entry| entry.agent_model.clone())
-                .collect::<Vec<_>>()
-        } else {
-            chosen.cloned().into_iter().collect::<Vec<_>>()
-        };
+        let mut order =
+            if let Some(scheduling) = trace.scheduling.as_ref().filter(|s| !s.order.is_empty()) {
+                scheduling
+                    .order
+                    .iter()
+                    .map(|entry| entry.agent_model.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                chosen.cloned().into_iter().collect::<Vec<_>>()
+            };
         order.extend(
             trace
                 .candidates

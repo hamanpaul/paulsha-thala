@@ -825,6 +825,41 @@ fn failed_review_facts(
 }
 
 #[test]
+fn semantic_repair_wait_preserves_skipped_trace() {
+    use thala_domain::job::FailureClass;
+    use thala_domain::next_step::{NextAction, WaitingCondition};
+    use thala_domain::resource::AvailabilityDecision;
+
+    let previous = model("claude", "claude-sonnet-5-5");
+    let mut facts = failed_review_facts(previous.clone(), FailureClass::OutputInvalid);
+    let mut subscription = obs(previous.clone(), Some(80));
+    subscription.rate_limited_retry_after_secs = Some(30);
+    subscription.weekly_reset_unix = Some(1234);
+    facts.resources.subscriptions = vec![subscription];
+    let step = derive(&facts);
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::Waiting(WaitingCondition::RateLimitRetryAfter { .. })
+    )));
+    let trace = step
+        .selection_traces
+        .values()
+        .find(|trace| matches!(trace.reason, Some(ProduceReason::SemanticRepair { .. })))
+        .unwrap();
+    assert_eq!(trace.skipped.len(), 1);
+    let skipped = &trace.skipped[0];
+    assert_eq!(skipped.agent_model, previous);
+    assert_eq!(skipped.subscription, "claude");
+    assert_eq!(skipped.reset_unix, Some(1234));
+    assert_eq!(
+        skipped.decision,
+        AvailabilityDecision::WaitingOnly {
+            retry_after_secs: Some(30)
+        }
+    );
+}
+
+#[test]
 fn d5_semantic_and_unknown_keep_original_model_at_derivation() {
     use thala_domain::job::FailureClass;
     use thala_domain::next_step::NextAction;

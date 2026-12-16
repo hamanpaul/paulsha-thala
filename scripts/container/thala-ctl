@@ -18,6 +18,10 @@ unset thala_ctl_file thala_ctl_base
 thala_ctl_load_env
 
 thala_ctl_main_help() {
+  if thala_ctl_is_direct; then
+    printf '%s\n' 'OK thala-ctl <子命令>' '子命令：build preflight up down restart reload init-reset exec health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor restore-backup upgrade-runtime rollback-runtime'
+    return
+  fi
   cat <<'EOF'
 OK thala-ctl <子命令>
 子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image
@@ -38,7 +42,26 @@ thala_ctl_wp11_stub() {
 main() {
   local cmd="${1:-help}"
   shift || true
+  case "${THALA_DEPLOYMENT:-container}" in
+    container) case "$cmd" in upgrade-runtime|rollback-runtime) thala_ctl_usage "$cmd 不適用於容器部署";; esac ;;
+    direct)
+      case "$cmd" in
+        exec-root|replace|advance-target|m5|upgrade-image|rollback-image) thala_ctl_usage "$cmd 不適用於直接部署（同 UID）" ;;
+        help|-h|--help|build) ;;
+        *) thala_ctl_direct_require_env ;;
+      esac ;;
+    *) thala_ctl_usage "THALA_DEPLOYMENT 無效" ;;
+  esac
   thala_ctl_ops_hook "$cmd" "$@"
+  if thala_ctl_is_direct; then
+    case "$cmd" in
+      help|-h|--help|build|exec|disk-guard) ;;
+      *)
+        local direct_fn="thala_ctl_direct_${cmd//-/_}"
+        if declare -F "$direct_fn" >/dev/null 2>&1; then "$direct_fn" "$@"; else thala_ctl_usage "$cmd 直接部署尚未提供"; fi
+        return ;;
+    esac
+  fi
   case "$cmd" in
     help|-h|--help) thala_ctl_main_help ;;
     build) thala_ctl_build "$@" ;;
@@ -135,7 +158,7 @@ thala_ctl_append_stderr() {
 
 # Image transitions: sole verdict is the first line, inner output indented below.
 case "${1:-}" in
-  upgrade-image|rollback-image)
+  upgrade-image|rollback-image|upgrade-runtime|rollback-runtime)
     case "$thala_ctl_status:${thala_ctl_output%%$'\n'*}" in
       0:OK*|3:REFUSED*|[245]:FAILED*)
         printf '%s\n' "${thala_ctl_output%%$'\n'*}"

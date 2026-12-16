@@ -596,7 +596,24 @@ fn waiting_first_blocks_and_waiting_second_is_excluded() {
     let mut limited = obs(first.clone(), Some(80));
     limited.rate_limited_retry_after_secs = Some(30);
     facts.resources.subscriptions = vec![limited, obs(second.clone(), Some(80))];
-    let step = derive(&facts);
+    struct NoJudgment;
+    impl thala_domain::ports::JudgmentPort for NoJudgment {
+        fn ask(
+            &self,
+            _: &thala_domain::judgment::JudgmentRequest,
+        ) -> thala_domain::judgment::JudgmentReply {
+            panic!("冷卻時不應呼叫判斷")
+        }
+    }
+    let thala_domain::next_step::Derivation::Continue(step) =
+        thala_domain::next_step::derive_next_step(
+            &facts,
+            &thala_testkit::builders::facts_git_for_test(&facts),
+            &NoJudgment,
+        )
+    else {
+        panic!("意外結束")
+    };
     assert!(step.actions().iter().any(|a| matches!(
         a,
         NextAction::Waiting(WaitingCondition::RateLimitRetryAfter { .. })

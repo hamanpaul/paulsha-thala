@@ -110,3 +110,68 @@ fn builder_floor_below_tier1_is_unrepresentable_so_tier1_is_accepted() {
     let json = mutate(|v| v["role_min_tier"]["builder"] = "tier1".into());
     assert!(SchedulingPolicyRecord::parse(&json).is_ok());
 }
+
+#[test]
+fn selection_contract_uses_activation_and_checks_eligibility() {
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::capability::CapabilityTierKind;
+    use thala_domain::ids::{NonEmptyString, Seq};
+    use thala_domain::persona::Persona;
+    use thala_domain::scheduling::{
+        policy_eligibility, ProfileNameKind, SchedulingActivationRecord,
+        SchedulingPolicyVersionRecord, SchedulingSelectionFacts, SelectionReasonKind,
+    };
+    let policy = SchedulingPolicyRecord::parse(EXAMPLE).unwrap();
+    assert_eq!(policy.profile(ProfileNameKind::Balanced), policy.active());
+    let activation = SchedulingActivationRecord {
+        version: SchedulingPolicyVersionRecord {
+            revision: policy.revision.clone(),
+            policy_digest: policy.digest(),
+            schema_version: policy.schema_version,
+            policy: policy.clone(),
+            recorded_unix: 1,
+            recorded_seq: Seq(1),
+        },
+        profile: ProfileNameKind::Fast,
+        activated_seq: Seq(2),
+        previous_activated_seq: None,
+        reason: NonEmptyString::new("測試").unwrap(),
+    };
+    let supported = policy
+        .models
+        .iter()
+        .filter(|m| m.agent_model.harness != "pi")
+        .map(|m| m.agent_model.clone())
+        .collect();
+    let facts = SchedulingSelectionFacts::new(activation, supported, vec![]);
+    assert_eq!(facts.active_profile_record(), &policy.profiles.fast);
+    assert_eq!(facts.guard_line("claude"), Some(85));
+    assert_eq!(facts.guard_line("missing"), None);
+    let model = |h: &str, m: &str| AgentModel {
+        harness: h.into(),
+        model: m.into(),
+    };
+    assert_eq!(
+        policy_eligibility(
+            &facts,
+            Persona::Planner,
+            &model("claude", "claude-opus-5-5")
+        ),
+        Ok(CapabilityTierKind::Tier3)
+    );
+    assert_eq!(
+        policy_eligibility(
+            &facts,
+            Persona::Planner,
+            &model("claude", "claude-sonnet-5-5")
+        ),
+        Err(vec![
+            SelectionReasonKind::RoleMismatch,
+            SelectionReasonKind::BelowRoleMinTier
+        ])
+    );
+    assert_eq!(
+        policy_eligibility(&facts, Persona::Builder, &model("pi", "claude-sonnet-5-5")),
+        Err(vec![SelectionReasonKind::AdapterUnsupported])
+    );
+}

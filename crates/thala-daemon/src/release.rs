@@ -1193,7 +1193,7 @@ fn image_retry_stopped(connection: &Connection, release: &ReleaseId) -> io::Resu
                     p.state,
                     PromotionStateKind::RolledBack | PromotionStateKind::Refused
                 )
-                && last_adoption.is_none_or(|seq| p.requested_seq.0 > seq.0)
+                && last_adoption.map_or(true, |seq| p.requested_seq.0 > seq.0)
         }))
 }
 /// Accept queued requests one at a time. Promotion ids derived from request sequence make replay safe.

@@ -165,6 +165,7 @@ thala_ctl_caller_stdin_required() {
 thala_ctl_exec_user() {
   local user="$1" status=0
   shift
+  if thala_ctl_is_direct && [[ "$user" != thala-core ]]; then return 4; fi
   local -a command_args=("$@")
   local -a exec_env=()
   if [[ -n "${THALA_OP_ID:-}" ]]; then
@@ -189,7 +190,6 @@ thala_ctl_exec_user() {
     fi
   fi
   if thala_ctl_is_direct; then
-    if [[ "$user" != thala-core ]]; then exec {ops_fd}<&-; return 4; fi
     local program_root
     program_root="$(thala_ctl_config_value paths.program_root)" || { exec {ops_fd}<&-; return 4; }
     local -a direct_env=("THALA_CONFIG=$THALA_DIRECT_CONFIG" "THALA_RUN_DIR=$THALA_DIRECT_RUN_DIR" "PATH=$THALA_DIRECT_RUNTIMES/current/thala/bin:/usr/local/bin:/usr/bin:/bin" "LANG=C.UTF-8" "HOME=${HOME:-}" "USER=${USER:-}")

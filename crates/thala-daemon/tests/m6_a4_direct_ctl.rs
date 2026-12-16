@@ -65,6 +65,26 @@ fn direct_exec_uses_configured_program_and_environment() {
 }
 
 #[test]
+fn direct_rejects_other_users_before_opening_ops_input() {
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    for host_root in [Some(tmp.path()), None] {
+        let mut command = Command::new("bash");
+        command
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .args(["-c", ". scripts/container/thala-ctl.d/common.sh; . scripts/container/thala-ctl.d/direct.sh; . scripts/container/thala-ctl.d/ops-log.sh; thala_ctl_exec_user thala-local intervene unclassified"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("THALA_DEPLOYMENT", "direct");
+        if let Some(root) = host_root {
+            command.env("THALA_HOST_ROOT", root);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(4));
+    }
+}
+
+#[test]
 fn direct_stdin_matches_container_rules() {
     use std::fs;
     use std::io::Write;

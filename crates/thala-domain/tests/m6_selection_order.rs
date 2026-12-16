@@ -1605,6 +1605,50 @@ fn api_is_last_and_explains_its_decision() {
 }
 
 #[test]
+fn api_ignores_waiting_subscription_that_fails_quota_checks() {
+    use thala_domain::authorization::ApiFallback;
+    use thala_domain::budget::Units;
+    use thala_domain::next_step::NextAction;
+    let mut facts = derived_facts();
+    let subscription = model("claude", "claude-sonnet-5-5");
+    let pi = model("pi", "claude-sonnet-5-5");
+    facts.authorization.allowed_agent_models = vec![subscription.clone(), pi.clone()];
+    facts.resources.provider_of_model.insert(
+        pi.clone(),
+        thala_domain::measurement::ProviderClassKind::Unclassified,
+    );
+    facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+    facts.resources.api_budget_remaining = Units(100);
+    for (remaining, expected) in [(5, Kind::WeeklyQuotaLow), (15, Kind::GuardLineReached)] {
+        let mut observation = obs(subscription.clone(), Some(remaining));
+        observation.rate_limited_retry_after_secs = Some(30);
+        facts.resources.subscriptions = vec![observation];
+        let step = derive(&facts);
+        assert!(
+            step.actions()
+                .iter()
+                .any(|a| matches!(a, NextAction::ReadyJob(j) if j.agent_model == pi)),
+            "{step:#?}"
+        );
+        let reasons = &step
+            .selection_traces
+            .values()
+            .next()
+            .unwrap()
+            .scheduling
+            .as_ref()
+            .unwrap()
+            .reasons;
+        assert!(reasons
+            .iter()
+            .any(|r| r.kind == Kind::ApiNoSubscriptionApplicable));
+        assert!(reasons
+            .iter()
+            .any(|r| r.agent_model.as_ref() == Some(&subscription) && r.kind == expected));
+    }
+}
+
+#[test]
 fn api_skips_unsupported_pi_and_selects_later_supported_pi() {
     use thala_domain::authorization::ApiFallback;
     use thala_domain::budget::Units;

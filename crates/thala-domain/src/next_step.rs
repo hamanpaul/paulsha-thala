@@ -8577,11 +8577,21 @@ pub fn scheduling_candidates(
         let (availability, diagnostic) = if let Some(subscription) = subscription {
             let mut demand = stage_quota_demand(facts, &stage.id, persona);
             demand.max_used_pct = scheduling.guard_line(&subscription.subscription);
-            let (decision, gate) = crate::resource::decide_availability_with_quota_gate(
+            let (mut decision, mut gate) = crate::resource::decide_availability_with_quota_gate(
                 subscription,
                 &facts.resources.subscription_reservations,
                 &demand,
             );
+            let waiting = decision.clone();
+            if matches!(waiting, AvailabilityDecision::WaitingOnly { .. }) {
+                let mut without_rate_limit = subscription.clone();
+                without_rate_limit.rate_limited_retry_after_secs = None;
+                (decision, gate) = crate::resource::decide_availability_with_quota_gate(
+                    &without_rate_limit,
+                    &facts.resources.subscription_reservations,
+                    &demand,
+                );
+            }
             match (&decision, gate) {
                 (AvailabilityDecision::AvailableQuotaUnknown, _) => {
                     add(Kind::QuotaUnknownGuardNotEvaluated, None)
@@ -8602,6 +8612,15 @@ pub fn scheduling_candidates(
                 }
                 (AvailabilityDecision::WaitingOnly { .. }, _) => add(Kind::RateLimited, None),
                 _ => {}
+            }
+            if matches!(waiting, AvailabilityDecision::WaitingOnly { .. })
+                && matches!(
+                    decision,
+                    AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+                )
+            {
+                add(Kind::RateLimited, None);
+                decision = waiting;
             }
             (decision, None)
         } else {

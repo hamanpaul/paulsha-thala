@@ -1873,6 +1873,18 @@ pub fn events_after(
             |row| row.get::<_, Option<i64>>(0),
         )
         .map_err(|_| MonitorError::Malformed)?;
+    let high_water: i64 = connection
+        .query_row(
+            "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'notifications'), 0)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| MonitorError::Malformed)?;
+    if after.0 > high_water {
+        return Err(MonitorError::CursorExpired {
+            oldest: MonitorCursor(oldest.unwrap_or_else(|| high_water.saturating_add(1))),
+        });
+    }
     if let Some(oldest) = oldest {
         if after.0 < oldest.saturating_sub(1) {
             return Err(MonitorError::CursorExpired {
@@ -1880,13 +1892,6 @@ pub fn events_after(
             });
         }
     } else {
-        let high_water: i64 = connection
-            .query_row(
-                "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'notifications'), 0)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|_| MonitorError::Malformed)?;
         let newer_exists: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM notifications WHERE notification_seq > ?1)",

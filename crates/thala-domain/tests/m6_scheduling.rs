@@ -290,3 +290,48 @@ fn optional_scheduling_fields_preserve_old_json_and_round_trip() {
         serde_json::from_str(&serde_json::to_string(&fallback).unwrap()).unwrap()
     );
 }
+
+#[test]
+fn selection_reason_names_are_snake_case() {
+    use thala_domain::scheduling::SelectionReasonKind::*;
+    for kind in [
+        NotAuthorized,
+        RoleMismatch,
+        BelowRoleMinTier,
+        TierUnknown,
+        AdapterUnsupported,
+        OwnerDisabled,
+        DispatchDisabled,
+        NotIndependent,
+        ReassignExcludesPrevious,
+        SemanticRepairKeepsModel,
+        ReviewerHeadroomMissing,
+        ReviewerNotHigher,
+        WeeklyQuotaLow,
+        FiveHourExhausted,
+        SubscriptionDoctorUnavailable,
+        ReserveFloorRefused,
+        GuardLineReached,
+        QuotaUnknownGuardNotEvaluated,
+        RateLimited,
+        TierPreference,
+        ExpiryFirst,
+        HigherRemainingFirst,
+        LeastRecentlySelectedFirst,
+        StableTieBreak,
+        SingleCandidate,
+        JudgmentAdopted,
+        JudgmentFallback,
+        JudgmentOutputNotCandidate,
+        JudgmentAskMainAgent,
+        ApiDeferredSubscriptionFirst,
+        ApiNoSubscriptionApplicable,
+        ApiNotAuthorized,
+        ApiBudgetInsufficient,
+    ] {
+        let value = serde_json::to_value(kind).unwrap();
+        let name = value.as_str().unwrap();
+        assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        assert_eq!(kind, serde_json::from_value(value).unwrap());
+    }
+}

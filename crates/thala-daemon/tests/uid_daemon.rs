@@ -1575,3 +1575,74 @@ fn managed_root_docker_socket_uses_release_probe_uid() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "需要 Linux root；只在主機第 14 步與 CI root-mode 步驟執行"]
+fn managed_root_uid_exclusivity_rejects_collisions_before_layout() {
+    for bad_owner in [false, true] {
+        let runtime = common::TestRuntime::new_root_mode().unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        config.managed_release = true;
+        config.release_probe_uid = Some((23012, 23012));
+        if bad_owner {
+            std::os::unix::fs::chown(&config.paths.job_tmp_root, Some(23999), Some(23999)).unwrap();
+        } else {
+            for uid in config.persona_uids.values_mut() {
+                *uid = (23001, 23001);
+            }
+        }
+        let targets =
+            serde_json::json!({"unix": [runtime.root.path().join("missing.sock")], "tcp": []})
+                .to_string();
+        let mut daemon = RunningDaemon(
+            common::daemon::spawn_daemon_with_env(
+                &runtime,
+                &config,
+                &[("THALA_TEST_DOCKER_PROBE_TARGETS", &targets)],
+            )
+            .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = daemon.0.try_wait().unwrap() {
+                let stderr = common::daemon::stderr_text(&daemon.0);
+                assert!(
+                    !status.success() && stderr.contains("UID 專屬性"),
+                    "{status}: {stderr}"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "daemon 未在期限內結束");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let entries: Vec<thala_domain::projection::DoctorEntry> = serde_json::from_slice(
+            &fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json")).unwrap(),
+        )
+        .unwrap();
+        let detail = &entries
+            .iter()
+            .find(|entry| {
+                entry.kind == thala_domain::projection::DoctorKind::UidSeparationUnavailable
+            })
+            .unwrap()
+            .detail;
+        assert!(detail.starts_with("UID 專屬性"));
+        if bad_owner {
+            assert!(
+                detail.contains("擁有根目錄") && detail.contains("job_tmp_root"),
+                "{detail}"
+            );
+            assert_eq!(
+                fs::metadata(&config.paths.job_tmp_root).unwrap().uid(),
+                23999
+            );
+            assert_eq!(
+                fs::metadata(&config.paths.job_tmp_root).unwrap().gid(),
+                23999
+            );
+        } else {
+            assert!(detail.contains("帳號"), "{detail}");
+        }
+    }
+}

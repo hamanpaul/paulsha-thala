@@ -134,9 +134,9 @@ impl From<PlannerPlanError> for io::Error {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlannerAdoptionCause {
-    ParseFailed,
-    ValidationFailed,
-    AdoptionFailed,
+    Parse,
+    Validation,
+    Adoption,
 }
 
 #[derive(Debug)]
@@ -148,6 +148,8 @@ pub(crate) struct PlannerAdoptionFailure {
 
 impl std::fmt::Display for PlannerAdoptionFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 保留分類與 job，供後續投影使用；此處維持既有文字。
+        let _ = (&self.job, self.cause);
         self.detail.fmt(f)
     }
 }
@@ -165,8 +167,8 @@ impl From<PlannerPlanError> for PlannerAdoptionFailure {
         let cause = match error.code {
             PlannerPlanErrorCode::PayloadMissing
             | PlannerPlanErrorCode::PayloadNotObject
-            | PlannerPlanErrorCode::PlanParseFailed => PlannerAdoptionCause::ParseFailed,
-            PlannerPlanErrorCode::PlanClaimMismatch => PlannerAdoptionCause::ValidationFailed,
+            | PlannerPlanErrorCode::PlanParseFailed => PlannerAdoptionCause::Parse,
+            PlannerPlanErrorCode::PlanClaimMismatch => PlannerAdoptionCause::Validation,
         };
         Self {
             job: Some(error.job.clone()),
@@ -185,7 +187,7 @@ pub(crate) fn resume_planner_adoptions(
     let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(|error| {
         PlannerAdoptionFailure {
             job: None,
-            cause: PlannerAdoptionCause::AdoptionFailed,
+            cause: PlannerAdoptionCause::Adoption,
             detail: store_error(error),
         }
     })?;
@@ -213,7 +215,7 @@ pub(crate) fn resume_planner_adoptions(
         changed |= adopt_planner_plan(connection, &facts, plan, git).map_err(|error| {
             PlannerAdoptionFailure {
                 job: Some(job.r#ref.clone()),
-                cause: PlannerAdoptionCause::AdoptionFailed,
+                cause: PlannerAdoptionCause::Adoption,
                 detail: store_error(error),
             }
         })?;
@@ -3542,22 +3544,22 @@ mod tests {
         for (code, cause, reason) in [
             (
                 PlannerPlanErrorCode::PayloadMissing,
-                PlannerAdoptionCause::ParseFailed,
+                PlannerAdoptionCause::Parse,
                 "payload_missing",
             ),
             (
                 PlannerPlanErrorCode::PayloadNotObject,
-                PlannerAdoptionCause::ParseFailed,
+                PlannerAdoptionCause::Parse,
                 "payload_not_object",
             ),
             (
                 PlannerPlanErrorCode::PlanParseFailed,
-                PlannerAdoptionCause::ParseFailed,
+                PlannerAdoptionCause::Parse,
                 "plan_parse_failed",
             ),
             (
                 PlannerPlanErrorCode::PlanClaimMismatch,
-                PlannerAdoptionCause::ValidationFailed,
+                PlannerAdoptionCause::Validation,
                 "plan_claim_mismatch",
             ),
         ] {
@@ -3589,7 +3591,7 @@ mod tests {
         let git = thala_git::cli::GitCli::open(dir.path()).unwrap();
         let failure =
             resume_planner_adoptions(&connection, &git, &ClaimId::from("missing")).unwrap_err();
-        assert_eq!(failure.cause, PlannerAdoptionCause::AdoptionFailed);
+        assert_eq!(failure.cause, PlannerAdoptionCause::Adoption);
         assert_eq!(failure.job, None);
         let message = failure.to_string();
         let error: io::Error = failure.into();
@@ -5263,7 +5265,7 @@ mod tests {
             .unwrap();
 
         let failure = resume_planner_adoptions(&connection, &git_cli, &facts.claim.id).unwrap_err();
-        assert_eq!(failure.cause, PlannerAdoptionCause::AdoptionFailed);
+        assert_eq!(failure.cause, PlannerAdoptionCause::Adoption);
         assert_eq!(failure.job, Some(persisted_job.r#ref.clone()));
         let message = failure.to_string();
         let error: io::Error = failure.into();

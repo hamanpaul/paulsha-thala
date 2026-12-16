@@ -182,6 +182,78 @@ mod m4_d23_tests {
         scheduled
     }
 
+    #[test]
+    fn scheduling_fallback_respects_policy() {
+        use crate::scheduling::{
+            ProfileNameKind, SchedulingActivationRecord, SchedulingPolicyRecord,
+            SchedulingPolicyVersionRecord, SchedulingSelectionFacts,
+        };
+        let first = model("claude", "claude-sonnet-5-5");
+        let wrong_role = model("claude", "claude-opus-5-5");
+        let unsupported = model("codex", "gpt-6.1-terra");
+        let valid = model("codex", "gpt-6-luna");
+        let mut facts = facts(
+            vec![
+                first.clone(),
+                wrong_role.clone(),
+                unsupported.clone(),
+                valid.clone(),
+            ],
+            ApiFallback::Forbidden,
+            0,
+        );
+        facts.plan.as_mut().unwrap().stages[0].persona = Persona::Builder;
+        let authorized = apply_authorization(
+            &facts,
+            &reconcile_from_facts(&facts),
+            vec![producer(&facts, ProduceReason::Initial)],
+            &DeterministicFallback,
+        );
+        let mut producer = authorized.kept.into_iter().next().unwrap();
+        if let AuthorizedProducer::Stage { agent_model, .. } = &mut producer {
+            *agent_model = first.clone();
+        } else {
+            panic!("預期 stage");
+        }
+        let policy =
+            SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+        let supported = vec![first.clone(), wrong_role.clone(), valid.clone()];
+        facts.scheduling = Some(SchedulingSelectionFacts::new(
+            SchedulingActivationRecord {
+                version: SchedulingPolicyVersionRecord {
+                    revision: policy.revision.clone(),
+                    policy_digest: policy.digest(),
+                    schema_version: policy.schema_version,
+                    policy,
+                    recorded_unix: 1,
+                    recorded_seq: Seq(1),
+                },
+                profile: ProfileNameKind::Balanced,
+                activated_seq: Seq(2),
+                previous_activated_seq: None,
+                reason: crate::ids::NonEmptyString::new("測試").unwrap(),
+            },
+            supported,
+            vec![],
+        ));
+        let template = facts.resources.subscriptions[0].clone();
+        facts.resources.subscriptions = [first, wrong_role, unsupported, valid.clone()]
+            .into_iter()
+            .map(|m| {
+                let mut s = template.clone();
+                s.subscription = m.harness.clone();
+                s.agent_model = m;
+                s
+            })
+            .collect();
+        facts.resources.subscriptions[0].five_hour_exhausted = true;
+        let result = schedule_resources(&facts, vec![producer]);
+        assert!(result
+            .scheduled
+            .iter()
+            .any(|p| matches!(p, ScheduledProducer::ReadyJob(job) if job.agent_model == valid)));
+    }
+
     fn semantic_repair_facts(
         models: Vec<AgentModel>,
         fallback: ApiFallback,
@@ -5774,9 +5846,22 @@ pub(crate) fn schedule_resources(
                     }
                 }
                 let gate_stage = agent_model == AgentModel::local_gate();
+                let policy = facts
+                    .scheduling
+                    .as_ref()
+                    .filter(|_| !gate_stage && reason != ProduceReason::AlreadyRunning);
                 if !gate_stage && agent_model.harness == "pi" {
                     if facts.authorization.api_fallback != ApiFallback::AllowedAfterSubscriptions
                         || facts.resources.api_budget_remaining.0 == 0
+                        || policy.is_some_and(|p| {
+                            crate::scheduling::policy_eligibility(
+                                p,
+                                stage_persona(facts, &stage),
+                                &agent_model,
+                            )
+                            .is_err()
+                                || p.dispatch_disabled_harnesses.contains(&agent_model.harness)
+                        })
                     {
                         removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
                         continue;
@@ -5811,10 +5896,15 @@ pub(crate) fn schedule_resources(
                     // Local gates do not depend on harness discovery or quota.
                 } else if let Some((_, subscription)) = matched.first() {
                     subscription_name = Some(subscription.subscription.clone());
+                    let mut demand =
+                        stage_quota_demand(facts, &stage, stage_persona(facts, &stage));
+                    if let Some(policy) = policy {
+                        demand.max_used_pct = policy.guard_line(&subscription.subscription);
+                    }
                     availability = crate::resource::decide_availability_with_quota_gate(
                         subscription,
                         &facts.resources.subscription_reservations,
-                        &stage_quota_demand(facts, &stage, stage_persona(facts, &stage)),
+                        &demand,
                     )
                     .0;
                 } else {
@@ -5849,9 +5939,17 @@ pub(crate) fn schedule_resources(
                             .unwrap_or_else(|| bootstrap_stage(stage.clone()));
                         if matches!(&reason, ProduceReason::SemanticRepair { .. }) {
                             removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
-                        } else if let Some(alternative) =
+                        } else if let Some(alternative) = if policy.is_some() {
+                            scheduling_candidates(facts, &stage_definition, persona, &reason)
+                                .and_then(|(candidates, _)| {
+                                    candidates.into_iter().find(|candidate| {
+                                        candidate.agent_model != agent_model && candidate.eligible
+                                    })
+                                })
+                                .map(|candidate| candidate.agent_model)
+                        } else {
                             next_available_model(facts, &agent_model, &stage_definition, persona)
-                        {
+                        } {
                             if let Some(waiting) =
                                 resource_capacity_wait(facts, &alternative, &mut diagnostics)
                             {
@@ -5878,6 +5976,15 @@ pub(crate) fn schedule_resources(
                                     .iter()
                                     .find(|model| {
                                         model.harness == "pi"
+                                            && policy.is_none_or(|p| {
+                                                crate::scheduling::policy_eligibility(
+                                                    p, persona, model,
+                                                )
+                                                .is_ok()
+                                                    && !p
+                                                        .dispatch_disabled_harnesses
+                                                        .contains(&model.harness)
+                                            })
                                             && model_independent_for_stage(
                                                 facts,
                                                 current_source_from_facts(facts).as_ref(),

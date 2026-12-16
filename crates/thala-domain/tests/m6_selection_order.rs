@@ -883,3 +883,61 @@ fn semantic_repair_rejects_ineligible_original_including_pi() {
         );
     }
 }
+
+#[test]
+fn judgment_adoption_and_fallback_are_recorded() {
+    use thala_domain::judgment::{JudgmentPoint, JudgmentReply, JudgmentRequest, QualificationKey};
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
+    use thala_domain::ports::JudgmentPort;
+    struct Reply(JudgmentReply);
+    impl JudgmentPort for Reply {
+        fn ask(&self, _: &JudgmentRequest) -> JudgmentReply {
+            self.0.clone()
+        }
+    }
+    let mut facts = derived_facts();
+    let first = model("claude", "claude-sonnet-5-5");
+    let second = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![first.clone(), second.clone()];
+    let key = QualificationKey {
+        model_rev: "m".into(),
+        criteria_rev: "c".into(),
+        schema_rev: "s".into(),
+        domain: "agent-model-selection".into(),
+        dataset_rev: "d".into(),
+    };
+    facts
+        .authorization
+        .auto_adopt_judgment
+        .insert(JudgmentPoint::AgentModelSelection, key.clone());
+    for (reply, selected, kind) in [
+        (
+            JudgmentReply::Answer {
+                value: serde_json::to_value(&second).unwrap(),
+                qualification: key,
+            },
+            second,
+            Kind::JudgmentAdopted,
+        ),
+        (JudgmentReply::Unavailable, first, Kind::JudgmentFallback),
+    ] {
+        let Derivation::Continue(step) = derive_next_step(
+            &facts,
+            &thala_testkit::builders::facts_git_for_test(&facts),
+            &Reply(reply),
+        ) else {
+            panic!("意外結束")
+        };
+        assert!(step
+            .actions()
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(job) if job.agent_model == selected)));
+        assert!(step.selection_traces.values().any(|t| t
+            .scheduling
+            .as_ref()
+            .unwrap()
+            .reasons
+            .iter()
+            .any(|r| r.kind == kind)));
+    }
+}

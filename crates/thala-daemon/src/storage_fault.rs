@@ -376,6 +376,7 @@ pub fn fault_path(config: &DaemonConfig) -> Option<PathBuf> {
 /// 將有效的 Local 執行目錄傳給 Core。
 pub fn configure_core_run_dir(command: &mut std::process::Command, config: &DaemonConfig) {
     if config.deployment == DeploymentKind::Local {
+        command.env_remove("THALA_RUN_DIR");
         if let Some(value) = std::env::var_os("THALA_RUN_DIR") {
             if fault_path_for(config.deployment, Some(&value)).is_some() {
                 command.env("THALA_RUN_DIR", value);

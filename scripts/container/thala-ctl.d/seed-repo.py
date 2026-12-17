@@ -3,6 +3,10 @@ import json, os, pathlib, subprocess, sys
 def git(*args):
     return subprocess.check_output(["git", *map(str, args)], stderr=subprocess.STDOUT, text=True).strip()
 
+def disable_maintenance(dest):
+    git("-C", dest, "config", "gc.auto", "0")
+    git("-C", dest, "config", "maintenance.auto", "false")
+
 direct = len(sys.argv) > 4
 config_path = pathlib.Path(sys.argv[4] if direct else "/etc/thala/daemon.json")
 if not direct and not config_path.is_file():
@@ -29,6 +33,8 @@ if dest.exists() and any(dest.iterdir()):
     existing = git("-c", f"safe.directory={dest}", "-C", dest, "rev-parse", "HEAD")
     if existing != wanted[0]:
         raise SystemExit(3)
+    if direct:
+        disable_maintenance(dest)
     print(f"repo={dest} SAME")
     raise SystemExit(0)
 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -36,8 +42,7 @@ git("clone", "--no-hardlinks", "--", remote, dest)
 if git("-c", f"safe.directory={dest}", "-C", dest, "rev-parse", "HEAD") != wanted[0]:
     raise SystemExit(3)
 if direct:
-    git("-C", dest, "config", "gc.auto", "0")
-    git("-C", dest, "config", "maintenance.auto", "false")
+    disable_maintenance(dest)
 # 不追蹤工作樹中的符號連結。
 for directory, directories, files in os.walk(dest, followlinks=False):
     if not direct:

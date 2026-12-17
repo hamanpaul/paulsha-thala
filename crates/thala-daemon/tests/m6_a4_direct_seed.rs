@@ -111,7 +111,14 @@ fn direct_seed_sources_and_refusals() {
         0o755
     );
     assert!(!f.tmp.path().join("docker").exists());
+    git(&dest, &["config", "gc.auto", "1"]);
+    git(&dest, &["config", "maintenance.auto", "true"]);
     assert!(String::from_utf8_lossy(&run(&f, &bundle, &["--if-same"]).stdout).contains("SAME"));
+    assert_eq!(git(&dest, &["config", "--get", "gc.auto"]), "0");
+    assert_eq!(
+        git(&dest, &["config", "--get", "maintenance.auto"]),
+        "false"
+    );
     assert_eq!(run(&f, &bundle, &[]).status.code(), Some(3));
     git(
         &src,

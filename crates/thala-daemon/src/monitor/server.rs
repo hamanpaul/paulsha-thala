@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use thala_domain::ids::ClaimId;
 use thala_domain::job::{JobIsolation, JobRef, JobState, RuntimeRecord};
 use thala_domain::projection::{
@@ -947,69 +947,79 @@ fn claim_status(
 }
 
 fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> MonitorReply {
-    let reply = match target {
-        InspectTarget::Job(job_ref) => {
-            let jobs = match facts::load_jobs(connection, claim) {
-                Ok(jobs) => jobs,
+    let reply =
+        match target {
+            InspectTarget::Job(job_ref) => {
+                let jobs = match facts::load_jobs(connection, claim) {
+                    Ok(jobs) => jobs,
+                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                };
+                let Some(job) = jobs.into_iter().find(|job| job.r#ref == *job_ref) else {
+                    return MonitorReply::Error(MonitorError::NotFound);
+                };
+                let results = match facts::load_job_results(connection, claim) {
+                    Ok(results) => results
+                        .into_iter()
+                        .filter(|result| result.binding.job == *job_ref)
+                        .collect(),
+                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                };
+                // ISO-3：suspect 取自全部事故歷史（含已裁決），不取 ClaimFacts 的未裁決清單。
+                let isolation_suspect = match facts::load_isolation_incidents(connection) {
+                    Ok(incidents) => incidents.iter().any(|incident| incident.1 == *job_ref),
+                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                };
+                let terminal_unix = match connection.query_row(
+                "SELECT terminal_unix FROM job_result_clock WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job_ref.job.as_ref(), job_ref.attempt],
+                |row| row.get::<_, u64>(0),
+            ).optional() {
+                Ok(value) => value,
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
-            let Some(job) = jobs.into_iter().find(|job| job.r#ref == *job_ref) else {
-                return MonitorReply::Error(MonitorError::NotFound);
-            };
-            let results = match facts::load_job_results(connection, claim) {
-                Ok(results) => results
+                InspectView::Job {
+                    job,
+                    runtime: None,
+                    results,
+                    usage: None,
+                    trace: None,
+                    isolation_suspect,
+                    terminal_unix,
+                }
+            }
+            InspectTarget::Candidate(candidate_id) => {
+                let candidates = match facts::load_candidates(connection, claim) {
+                    Ok(candidates) => candidates,
+                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                };
+                let Some(candidate) = candidates
                     .into_iter()
-                    .filter(|result| result.binding.job == *job_ref)
-                    .collect(),
-                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            };
-            // ISO-3：suspect 取自全部事故歷史（含已裁決），不取 ClaimFacts 的未裁決清單。
-            let isolation_suspect = match facts::load_isolation_incidents(connection) {
-                Ok(incidents) => incidents.iter().any(|incident| incident.1 == *job_ref),
-                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            };
-            InspectView::Job {
-                job,
-                runtime: None,
-                results,
-                usage: None,
-                trace: None,
-                isolation_suspect,
+                    .find(|candidate| candidate.id == *candidate_id)
+                else {
+                    return MonitorReply::Error(MonitorError::NotFound);
+                };
+                match serde_json::to_value(candidate) {
+                    Ok(value) => InspectView::Candidate(value),
+                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                }
             }
-        }
-        InspectTarget::Candidate(candidate_id) => {
-            let candidates = match facts::load_candidates(connection, claim) {
-                Ok(candidates) => candidates,
-                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            };
-            let Some(candidate) = candidates
-                .into_iter()
-                .find(|candidate| candidate.id == *candidate_id)
-            else {
-                return MonitorReply::Error(MonitorError::NotFound);
-            };
-            match serde_json::to_value(candidate) {
-                Ok(value) => InspectView::Candidate(value),
-                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+            InspectTarget::Evidence(evidence_id) => {
+                let evidence = match facts::load_evidence(connection, claim) {
+                    Ok(evidence) => evidence,
+                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                };
+                let Some(evidence) = evidence
+                    .into_iter()
+                    .find(|evidence| evidence.id == *evidence_id)
+                else {
+                    return MonitorReply::Error(MonitorError::NotFound);
+                };
+                match serde_json::to_value(evidence) {
+                    Ok(value) => InspectView::Evidence(value),
+                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                }
             }
-        }
-        InspectTarget::Evidence(evidence_id) => {
-            let evidence = match facts::load_evidence(connection, claim) {
-                Ok(evidence) => evidence,
-                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            };
-            let Some(evidence) = evidence
-                .into_iter()
-                .find(|evidence| evidence.id == *evidence_id)
-            else {
-                return MonitorReply::Error(MonitorError::NotFound);
-            };
-            match serde_json::to_value(evidence) {
-                Ok(value) => InspectView::Evidence(value),
-                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            }
-        }
-    };
+        };
     MonitorReply::Inspect(reply)
 }
 

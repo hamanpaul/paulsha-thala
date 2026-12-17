@@ -486,6 +486,8 @@ pub enum InspectView {
         /// ISO-3：此 attempt 有任何隔離事故（不論是否已裁決）即為 true；與 claim 受阻（未裁決事故）分開推導。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         isolation_suspect: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_unix: Option<u64>,
     },
     Candidate(serde_json::Value),
     Evidence(serde_json::Value),

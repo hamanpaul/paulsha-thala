@@ -1358,6 +1358,7 @@ mod lifecycle {
         )
         .unwrap();
         f.config.paths.program_root = program.to_string_lossy().into_owned();
+        assert!(!release::current_compatible(&f.config));
         release::startup(&f.config, c).unwrap();
         let promotions = thala_store::facts::load_release_promotions(c).unwrap();
         assert_eq!(promotions.len(), 2);

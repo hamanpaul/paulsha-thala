@@ -45,8 +45,11 @@ thala_ctl_direct_restore_backup() {
     inactive:3|failed:3|inactive:0|failed:0) ;;
     *) echo 'FAILED 無法確認服務已停止' >&2; return 4 ;;
   esac
-  root="${THALA_RESTORE_PROGRAM_ROOT:-}"
-  if [[ -z "$root" ]]; then root=$(thala_ctl_config_value paths.program_root) || { echo 'FAILED 無法讀取程式根目錄' >&2; return 4; }; fi
+  if [[ ${THALA_RESTORE_PROGRAM_ROOT+x} ]]; then
+    root="$THALA_RESTORE_PROGRAM_ROOT"
+  else
+    root=$(thala_ctl_config_value paths.program_root) || { echo 'FAILED 無法讀取程式根目錄' >&2; return 4; }
+  fi
   if [[ "$root" != /* || ! -x "$root/bin/thala" || ! -f "$root/bin/thala" ]]; then
     echo 'REFUSED 還原程式根目錄無效' >&2; return 3
   fi

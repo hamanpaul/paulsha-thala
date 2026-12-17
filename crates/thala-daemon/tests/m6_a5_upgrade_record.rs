@@ -8,10 +8,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 
 fn call(f: &direct_ctl::Fixture, args: &[&str]) -> Output {
+    call_with_umask(f, args, "0022")
+}
+
+fn call_with_umask(f: &direct_ctl::Fixture, args: &[&str], mask: &str) -> Output {
     Command::new("bash")
         .arg("-c")
-        .arg("source \"$1\"; shift; thala_ctl_runtime_upgrade_record \"$@\"")
+        .arg("umask \"$1\"; shift; source \"$1\"; shift; thala_ctl_runtime_upgrade_record \"$@\"")
         .arg("test")
+        .arg(mask)
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../scripts/container/thala-ctl.d/direct.sh"
@@ -22,6 +27,27 @@ fn call(f: &direct_ctl::Fixture, args: &[&str]) -> Output {
         .env("THALA_DIRECT_CONFIG", f.tmp.path().join("daemon.json"))
         .output()
         .unwrap()
+}
+
+#[test]
+fn restrictive_umask_still_writes_readable_record() {
+    let f = direct_ctl::Fixture::new();
+    let result = call_with_umask(
+        &f,
+        &[
+            "write", "old", "new", "image", "id", "backup", "release", "true", "42", "false", "1",
+        ],
+        "0777",
+    );
+    assert!(result.status.success());
+    let path = f.tmp.path().join("runtime-upgrade.json");
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let result = call_with_umask(&f, &["get", "runtime"], "0777");
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"new\n");
 }
 
 #[test]

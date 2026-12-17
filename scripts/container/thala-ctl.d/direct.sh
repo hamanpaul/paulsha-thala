@@ -153,6 +153,7 @@ try:
             values[i] = int(values[i])
         fd, tmp = tempfile.mkstemp(prefix='.runtime-upgrade.', dir=os.path.dirname(path))
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            os.fchmod(f.fileno(), 0o600)
             json.dump(dict(zip(keys, values)), f, ensure_ascii=False, indent=2)
             f.write('\n')
         os.replace(tmp, path)

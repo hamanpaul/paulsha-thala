@@ -718,46 +718,46 @@ fn bounded_recent_closures(
     limit: u32,
 ) -> Result<MonitorReply, MonitorError> {
     use thala_domain::projection::ClosureCursorView;
-    let mut closures = Vec::new();
-    let mut cursor = before;
-    let mut has_more = false;
-    for _ in 0..limit.min(100) {
-        let mut rows =
-            facts::recent_closures(connection, cursor, 1).map_err(|_| MonitorError::Malformed)?;
-        let Some(row) = rows.pop() else { break };
-        let next_cursor = ClosureCursorView {
-            closure_unix: row.closure_unix.unwrap_or(0),
-            closure_seq: row.closure_seq,
+    let limit = limit.min(100);
+    if limit == 0 {
+        return Ok(MonitorReply::RecentClosures {
+            closures: Vec::new(),
+            next: None,
+        });
+    }
+    let mut closures = facts::recent_closures(connection, before, limit + 1)
+        .map_err(|_| MonitorError::Malformed)?;
+    let mut has_more = closures.len() > limit as usize;
+    if has_more {
+        closures.pop();
+    }
+    loop {
+        let next = if has_more {
+            closures.last().map(|row| ClosureCursorView {
+                closure_unix: row.closure_unix.unwrap_or(0),
+                closure_seq: row.closure_seq,
+            })
+        } else {
+            None
         };
-        closures.push(row);
         let reply = MonitorReply::RecentClosures {
             closures: closures.clone(),
-            next: Some(next_cursor),
+            next,
         };
         if serde_json::to_vec(&reply)
             .map_err(|_| MonitorError::Malformed)?
             .len()
             .saturating_add(1)
-            > MAX_JSON_LINE
+            <= MAX_JSON_LINE
         {
-            closures.pop();
-            if closures.is_empty() {
-                return Err(MonitorError::Malformed);
-            }
-            has_more = true;
-            break;
+            return Ok(reply);
         }
-        cursor = Some(next_cursor);
+        closures.pop();
+        if closures.is_empty() {
+            return Err(MonitorError::Malformed);
+        }
+        has_more = true;
     }
-    if !closures.is_empty() && !has_more {
-        has_more = !facts::recent_closures(connection, cursor, 1)
-            .map_err(|_| MonitorError::Malformed)?
-            .is_empty();
-    }
-    Ok(MonitorReply::RecentClosures {
-        closures,
-        next: if has_more { cursor } else { None },
-    })
 }
 
 fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> MonitorReply {

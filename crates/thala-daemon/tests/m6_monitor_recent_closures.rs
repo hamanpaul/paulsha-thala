@@ -128,3 +128,51 @@ fn limit_and_json_size() {
         MonitorReply::Error(thala_domain::projection::MonitorError::Malformed)
     ));
 }
+
+#[test]
+fn final_page_fits_without_next_at_json_boundary() {
+    for count in [1, 2] {
+        let fixture = Fixture::new();
+        let _server = fixture.start_server();
+        let db = fixture.open_database();
+        let mut ids = Vec::new();
+        for i in 0..count {
+            let (id, _) = fixture.seed_claim(&format!("boundary-{i}"));
+            thala_store::write::cancel_claim(&db, &id, "x", i + 1, 60).unwrap();
+            ids.push(id);
+        }
+        let query = || MonitorQuery::RecentClosures {
+            limit: 100,
+            before: None,
+        };
+        let baseline = fixture.request(query());
+        let size = serde_json::to_vec(&baseline).unwrap().len() + 1;
+        let reason = "x".repeat(1 + 4 * 1024 * 1024 - size);
+        let payload: String = db
+            .query_row(
+                "SELECT closure_json FROM claims WHERE claim_id = ?1",
+                [ids[0].as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        payload["reason"] = reason.into();
+        db.execute_batch("DROP TRIGGER claims_closure_immutable")
+            .unwrap();
+        db.execute(
+            "UPDATE claims SET closure_json = ?1 WHERE claim_id = ?2",
+            rusqlite::params![payload.to_string(), ids[0].as_ref()],
+        )
+        .unwrap();
+        let reply = fixture.request(query());
+        assert_eq!(
+            serde_json::to_vec(&reply).unwrap().len() + 1,
+            4 * 1024 * 1024
+        );
+        let MonitorReply::RecentClosures { closures, next } = reply else {
+            panic!("final page")
+        };
+        assert_eq!(closures.len(), count as usize);
+        assert!(next.is_none());
+    }
+}

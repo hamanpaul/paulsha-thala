@@ -254,6 +254,7 @@ def main() -> int:
     # m6 A3-3（設計 §3.4）：同 UID 模式，資料根目錄 S 與暫存根目錄 R 須同時明列。
     parser.add_argument("--same-uid-root", metavar="S", help="同 UID 模式的資料根目錄（絕對路徑，須與 --same-uid-run 併用）")
     parser.add_argument("--same-uid-run", metavar="R", help="同 UID 模式的暫存根目錄（絕對路徑，須與 --same-uid-root 併用）")
+    parser.add_argument("--docker-api-reachable-ack", action="store_true", help="owner 明確接受 agent job 可經 Docker 取得主機 root 等效權限（owner 2026-12-16 Q31）；須與同 UID 旗標併用")
     parser.add_argument("--managed-release", action="store_true", help="正式直接部署啟用 managed release，須與同 UID 旗標併用")
     parser.add_argument("--forge-repo", action="append", default=[], metavar="OWNER/REPO")
     parser.add_argument("--forge-hourly-limit", type=int, default=20)
@@ -267,6 +268,8 @@ def main() -> int:
     harness_dir = args.harness_dir
     output = args.output
     same_uid = args.same_uid_root is not None or args.same_uid_run is not None
+    if args.docker_api_reachable_ack and not same_uid:
+        parser.error("--docker-api-reachable-ack requires --same-uid-root and --same-uid-run")
     if args.managed_release and not same_uid:
         parser.error("--managed-release requires --same-uid-root and --same-uid-run")
     if same_uid:
@@ -547,6 +550,9 @@ def main() -> int:
     if args.managed_release:
         config["managed_release"] = True
     if same_uid:
+        # 主機上的 /proc/net 取樣涵蓋整個主機；同 UID 部署不跑 M5 試跑。
+        config["egress_sampling"] = False
+        config["docker_api_reachable_ack"] = args.docker_api_reachable_ack
         # 設計 §3.4：憑證來源與快取明列，避免觸發 load_config 的 Local 預設改寫；不啟用 provider。
         config["paths"]["credential_source_home"] = f"{root}/credential-source"
         config["paths"]["credential_source_dir"] = f"{root}/credential-source"

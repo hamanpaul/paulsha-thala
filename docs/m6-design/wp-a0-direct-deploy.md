@@ -1,12 +1,82 @@
-# M6 WP-A0：直接部署設計草案 r3
+# M6 WP-A0：直接部署設計草案 r4
 
 > 本文件是 M6 規格（`docs/m6-spec.md`）§3.2 要求的「設計先行」定稿，經對抗審查通過並已併入 owner 2026-12-05 的裁決（見文末）。審查紀錄在編排目錄。文中以 `~` 表示操作者家目錄，`<編排目錄>` 表示主 agent 的編排目錄，`../paulsha-cortex/` 表示與本 repo 同層的 cortex repo。
+
+## 0. r4 修訂（owner 2026-12-16）
+
+### 0.1 前提與裁決
+
+本節與後文衝突時以本節為準。Q25：交接在 gb10；Q30：正式直接部署採非 root 同 UID，consumer 可讀 DB 為接受的差異。UID 隔離保留為可選模式，完整重驗移 M7（Q32）。Q31：以 owner 帳號（uid 1000）執行，設定 `docker_api_reachable_ack=true`；owner 明確接受 job 可經 Docker 取得主機 root 等效權限，doctor 標為 owner 已接受、`doctor --strict` 通過，unit 加 `NoNewPrivileges`，專屬帳號加固留 M7。Q33：A-INT 在 gb10 主機以獨立 instance、獨立 user unit 與真實 harness 彩排；Q34：a3dockerct 移 M7。Q23 更正：退回以升級前自動備份還原，放棄換版後資料，整套重裝為最後手段。Q13：正式記憶體上限 36g，`--memory-swap` 同值，不另給 swap；pids 上限 4096。Q12 的 `job_task_limit=400` 只作用於租約 UID，同 UID 無作用。
+
+### 0.2 gb10 主機限制
+
+12-16 唯讀查證：`kernel.apparmor_restrict_unprivileged_userns=1`，user unit 不能使用需要 mount namespace 的 `ProtectSystem`、`PrivateTmp`、`TemporaryFileSystem`、`LogNamespace`；`CapabilityBoundingSet` 在非 root 下無意義。可用 `RuntimeDirectory`（`/run/user/<uid>`，tmpfs、0700）、`MemoryMax`、`TasksMax` 與 `NoNewPrivileges`；`user@1000` 已委派 cpu、memory、pids，`Linger=yes` 使 unit 開機自動起。主機沒有 tini，須隨 runtime 帶入；主機與 image 均為 Ubuntu 24.04，glibc 相容。主機沒有 `/etc/codex`、`/etc/claude-code`，非 root 無法安裝系統層 harness 政策檔，改用逐 job 使用者層設定（a3harnesscfg）；job 可覆寫，為接受的差異。`NoNewPrivileges` 阻擋 job 透過 setuid（sudo、su）提權，但擋不住 `systemd-run --user` 等 IPC 途徑。
+
+### 0.3 同 UID 正式布局
+
+instance 預設 `default`，主控可調。
+
+| 名稱 | 位置與內容 |
+|---|---|
+| P 程式 | `~/.local/share/thala/<instance>/runtimes/<build-id>/`，含 `thala/`、`harness/`、`node/`、`rust/`、`bin/tini`；`current` 為符號連結。 |
+| C 設定 | `~/.config/thala/<instance>/`：`daemon.json`（0600）；D1-8 寫入 `deployment.json`（instance、S、R、P、mode=`same-uid`，A4 不依賴）；build-id 與 image digest 以 `P/current/export.json` 為準。`ctl.env`（0600）由 `scripts/direct/ctl-env.py` 寫入，鍵為 `THALA_DEPLOYMENT`、`THALA_HOST_ROOT`、`THALA_DIRECT_CONFIG`、`THALA_DIRECT_UNIT`、`THALA_DIRECT_RUN_DIR`、`THALA_DIRECT_RUNTIMES`。 |
+| S 資料 | `~/.local/share/thala/<instance>/data/`（0700）。 |
+| R 暫存 | `/run/user/<uid>/thala-<instance>`，user unit 的 `RuntimeDirectory`，tmpfs、0700。 |
+| installer state | `~/.local/state/thala-installer/<instance>/`，保存交接 journal 與 kernel lock；位置固定，在刪除清單與正式 DB 之外。 |
+
+產生器使用 `--same-uid-root S --same-uid-run R --managed-release --program-prefix P/current`；gate 逾時 7200、`judgment_providers` 為空。關閉 `egress_sampling` 與 ack 旗標屬 sameuidgen 卡。
+
+### 0.4 user unit
+
+unit 路徑為 `~/.config/systemd/user/thala-<instance>.service`。
+
+| 項目 | 設定 |
+|---|---|
+| 啟動 | `ExecStart=P/current/bin/tini -s -- P/current/thala/bin/thala-init`；Environment 含 `THALA_CONFIG=C/daemon.json`、`THALA_RUN_DIR=%t/thala-<instance>`、`THALA_DAEMON_BIN=P/current/thala/bin/thala-daemon`、`PATH`、`LANG`；thala-init 已支援兩個 THALA 執行路徑變數。 |
+| 暫存與監管 | `RuntimeDirectory=thala-<instance>`、`RuntimeDirectoryMode=0700`、`RuntimeDirectoryPreserve=no`；`KillMode=control-group`、`Restart=on-failure`、`TimeoutStopSec` 大於 thala-init 的 daemon 停止上限 50 秒。 |
+| 上限與權限 | `MemoryMax=36G`、`MemorySwapMax=0`、`TasksMax=4096`、`NoNewPrivileges=yes`。 |
+| 日誌 | `StandardOutput=journal`、`StandardError=journal`、`LogRateLimitIntervalSec=0`、`LogRateLimitBurst=0`；user unit 是否生效須實測。外層輸出進 user journal，以 `journalctl --user -u thala-<instance>` 讀取；不建需 root 的 journald namespace，user unit 也不支援 `LogNamespace`。容器 50 MiB×5 對照不適用。 |
+| 啟用 | `WantedBy=default.target`。 |
+| 禁用選項 | 不使用 `ProtectSystem`、`PrivateTmp`、`TemporaryFileSystem`、`LogNamespace` 或非 root 無意義的 `CapabilityBoundingSet`。 |
+
+A3-10 驗收：① daemon 重啟保留 instance 與 job；② `systemctl --user stop`、`restart` 清空 cgroup，換 instance 並清除舊 run 內容；③ init 及子程序輸出出現在 user journal，容量門檻內突發訊息沒有缺漏（實測不成立時記為接受的差異）。測試在拋棄式 systemd 容器內建立非 root 使用者並開 linger（Q20），或在 gb10 以獨立 instance 實跑，不碰正式 user unit。
+
+### 0.5 操作入口對照
+
+| 入口 | 同 UID 行為 |
+|---|---|
+| build | 共用，產生 image，亦為 runtime 匯出來源。 |
+| preflight | 主機前置檢查：linger、user@ 的 memory 與 pids controller、R 為 tmpfs 且 0700、git／python3／gcc、依裁決檢查 Docker API、S 可用空間。 |
+| up --fresh | 僅 S/state 不存在時首次安裝：匯出 runtime、建立 S 布局、安裝啟用 unit 並 `systemctl --user start`；`daemon.json` 由 runbook 或 D1-8 預先以產生器產生，up 不產生設定。 |
+| up／down／restart | up 執行 start 並等健康；down 先 `drain --wait` 再 stop，`--crash` 先 `systemctl --user kill -s KILL` 再 stop；忙碌或逾時不強停。restart 依序 drain、stop、start。 |
+| reload／init-reset | `systemctl --user kill -s HUP --kill-whom=main`，由 tini 轉給 thala-init。 |
+| exec | 同 UID 直接執行 `P/current/thala/bin/thala`，帶 `THALA_CONFIG`、`THALA_RUN_DIR`；exec-root、advance-target、m5 回不適用。 |
+| health／doctor／logs | health 直接執行並帶 `THALA_RUN_DIR=R`（Local storage fault 輸出屬 A4-3b）；doctor 直接執行，分類隔離模式及 owner 已接受項目；logs 使用 `journalctl --user -u` 加應用程式日誌檔。 |
+| sync-creds／sync-skills | 從操作者 HOME 依列名原子替換至 `S/credential-source`，0600，排除 jev/key；skills 使用 `S/skills` 世代目錄與原子切換。 |
+| seed-repo | 同 UID 在 `S/git/repo` 建立非 bare 布局並設 `gc.auto=0`；同 UID 的 daemon `layout::ensure_missing` 不建 repo。 |
+| volume-key／disk-guard／restore-backup | 分別讀 `S/state/volume-set.json`、取樣 S 所在檔案系統、服務停止時直接執行還原。 |
+| 升降級／replace | `upgrade-image`、`rollback-image` 改為 `upgrade-runtime`、`rollback-runtime`；replace 為 D 線專用 installer。 |
+
+### 0.6 同 UID 的升級與退回
+
+`upgrade-runtime`：
+
+1. 從新 image 匯出到 `P/<新 build-id>`，不覆寫現役，核對 digest、build-info 的 schema 契約與 harness 版本表；直接部署只接受 prod flavor image，容器 `upgrade-image` 另接受 ci-release。
+2. `drain --reason upgrade --wait` 並記錄 gate 歸屬（#44）。以現役 Core 備份到 `S/state/backups/runtime-upgrade-<ts>.sqlite`，將 previous、new、backup 寫入 `C/runtime-upgrade.json`，避免還原 DB 時覆蓋。
+3. `systemctl --user stop` 並確認 cgroup 清空，切換 `P/current`；升級不重產 daemon.json 與 unit，需變更時依 runbook 手動處理。
+4. start，由 daemon 依新 builtin release 判定相容性並 migration；執行 doctor、health，只解除本次建立的 drain（#44），非 M5 部署不被 M5 檢查擋住（#70）。
+
+`rollback-runtime`：stop，以舊 runtime 的 `thala volume restore-backup <備份> --accept-loss` 還原，將 `P/current` 指回舊版，start、doctor；放棄換版後寫入的資料。腳本不直接改 `S/releases/current`：舊 daemon 啟動時以 image-builtin promotion 改回，腳本啟動後驗證（a5rt-c；daemon 測試在 prombackoff107）。備份損壞時最後手段為整套重裝，先以 git bundle 匯出受管 repo。
+
+### 0.7 對 claim 的影響
+
+A3-10 拆為 a3direct-export（runtime 匯出，含 tini）與 a3direct-unit（user unit 與安裝腳本）；A3-11 由 a3sameuid-sec 驗收同 UID 適用項，root 部分移 M7；A3-12 之二為 doctoraccept-a（ack 標為 owner 已接受）。新增 doctoraccept-b（同 UID 隔離模式的 owner 已接受項目）、localvendor（受管 Local 的 Cargo vendor）、sameuidgen（產生器同 UID 預設）。a3uidexcl-b3x、a3dockerct、A2-4、A3-1 剩餘、root 啟動器、system unit、UID 矩陣與 UID 彩排移 M7。A4 約 5～6 張，不處理 root、exec-root 與 system unit；A-INT 只彩排一種直接模式（同 UID，加容器部署）。
 
 ## 1. 設計範圍與查證基準
 
 本設計涵蓋 M6 規格 §3.2 的八項交付內容。
 
-Docker 與直接部署都要支援。預設使用直接部署。直接部署優先使用 UID 隔離，條件不足時退為非 root 的同 UID 模式。依據為 `docs/m6-spec.md:247–270、649`。
+Docker 與直接部署都要支援。預設使用直接部署。正式環境採非 root 同 UID（owner 2026-12-16）；UID 隔離為可選模式，完整重驗在 M7。依據為 `docs/m6-spec.md:247–270、649`。
 
 本版只修訂第 2 輪審查的 A1、A7、A8 及其驗收對照。A2～A6 沿用 r2 已獲第二輪審查確認的處置。文中的「新增」「改為」「必須」均描述待實作行為。
 
@@ -71,9 +141,9 @@ A1 依本次主 agent 指示，將限制的強制程度交 owner 裁決。數字
 
 正式直接部署以產生器 `--managed-release` 輸出 `managed_release: true`，種入 builtin 並讓 Core 從 release 執行；開發與測試用的 Local 不設。
 
-root 啟動器發現 UID 隔離條件不足時，先選定碰撞範圍外的非 root 執行帳號，再以完整的同 UID 設定啟動 runtime。不得讓同 UID job 繼承 root。
+root 啟動器移 M7；其設計為發現 UID 隔離條件不足時，先選定碰撞範圍外的非 root 執行帳號，再以完整的同 UID 設定啟動 runtime。不得讓同 UID job 繼承 root。
 
-無 root 權限的安裝使用目前的非 root UID。安裝器必須先驗證其設定、資料與 run 目錄可用。
+正式路徑以目前的非 root UID 安裝與啟動。安裝器必須先驗證其設定、資料與 run 目錄可用。
 
 同 UID 模式保留兩層控制：
 
@@ -261,15 +331,15 @@ Docker 產生器保留現有路徑預設。Local 正式設定必須明列所有�
 
 | M4 條件 | 直接部署措施 | 負面測試 |
 |---|---|---|
-| 唯讀 rootfs | `ProtectSystem=strict`，只開放設定推導的可寫位置。 | `direct_readonly_system_paths`：job 寫程式、工具鏈及系統路徑失敗。 |
-| `/run/thala`、`/tmp` 使用 tmpfs | run 使用已驗證 tmpfs 上的共用 `RuntimeDirectory=`；`/tmp` 使用 `TemporaryFileSystem=`。 | `direct_private_runtime_storage`：主機與服務看到同一份 run 資料，兩者均驗證 tmpfs，並確認跨部署權限及整體重啟清理。 |
-| drop 全部能力後加回六項 | bounding set 只含 `DAC_OVERRIDE`、`SETUID`、`SETGID`、`CHOWN`、`FOWNER`、`KILL`。 | `direct_capability_boundary`：逐項移除後對應操作失敗，額外能力也被拒絕。 |
+| 唯讀 rootfs | UID 隔離 system unit（M7）使用 `ProtectSystem=strict`，只開放設定推導的可寫位置。 | `direct_readonly_system_paths`：job 寫程式、工具鏈及系統路徑失敗。 |
+| `/run/thala`、`/tmp` 使用 tmpfs | run 使用已驗證 tmpfs 上的共用 `RuntimeDirectory=`；`/tmp` 使用 `TemporaryFileSystem=`（UID 隔離 system unit，M7）。 | `direct_private_runtime_storage`：主機與服務看到同一份 run 資料，兩者均驗證 tmpfs，並確認跨部署權限及整體重啟清理。 |
+| drop 全部能力後加回六項 | UID 隔離 system unit（M7）的 bounding set 只含 `DAC_OVERRIDE`、`SETUID`、`SETGID`、`CHOWN`、`FOWNER`、`KILL`。 | `direct_capability_boundary`：逐項移除後對應操作失敗，額外能力也被拒絕。 |
 | `no-new-privileges` | 設定 `NoNewPrivileges=yes`，驗證 job 繼承結果。 | `direct_setuid_cannot_elevate`：setuid fixture 無法取得 root。 |
 | 禁止四項能力 | 不給 `SYS_PTRACE`、`DAC_READ_SEARCH`、`SYS_ADMIN`、`SETPCAP`。 | `direct_forbidden_capabilities`：掛載、任意 ptrace 與能力擴張失敗。 |
 | 不使用 privileged | 不接受解除能力限制的 root 啟動模式。 | `direct_unbounded_root_refused`：未限縮 root 能力時不得宣稱 UID 隔離就緒。 |
 | 不使用 host PID namespace | 暫採主機 PID namespace，以 UID、cgroup 與 identity 限制操作。 | `direct_foreign_process_untouched`：取消及回收不影響外部程序，差異另送 §13。 |
 | 不掛 Docker socket | 遮蔽 rootful、rootless 與設定列出的 socket。 | `direct_docker_unix_socket_denied`：實際 job 身分連線失敗。 |
-| 不掛 host HOME | UID 模式使用 `ProtectHome=yes`，同步只匯入列名內容。 | `direct_operator_home_denied`：job 無法讀取模擬操作者 HOME。 |
+| 不掛 host HOME | UID 隔離 system unit（M7）使用 `ProtectHome=yes`，同步只匯入列名內容。 | `direct_operator_home_denied`：job 無法讀取模擬操作者 HOME。 |
 | `/proc` 不得 hidepid | 保留 identity 與 UID 掃描需要的可見性。 | `direct_proc_scan_incomplete_blocks`：資料不完整時不能判定程序已清空。 |
 | 只依 stat、status、cmdline 辨識 | 沿用既有 identity 判定及 M5 探針拒讀測試。 | `direct_pid_reuse_rejected`：PID 重用不能視為原 job。 |
 | daemon 以 `DAC_OVERRIDE` 管理 Core 狀態 | Core 狀態目錄 0700，daemon 保留必要能力。 | `direct_state_access_roles`：daemon 可管理，job UID 不可讀 DB。 |
@@ -293,7 +363,7 @@ run 目錄的接線依序執行：
 5. unit 只將 `/tmp` 設為私有 tmpfs，不以 `TemporaryFileSystem=` 覆蓋 run 目錄。
 6. 整體服務停止時移除受管 run 目錄；daemon 單獨重啟時保留。
 
-無 root 安裝沿用 user unit 的 `RuntimeDirectory=`，或明列的受管 `R`。兩者都必須驗證底層 tmpfs、目錄權限與主機入口可見性；不符合時拒絕宣稱安裝就緒。
+同 UID 正式路徑使用 user unit 的 `RuntimeDirectory=`；必須驗證底層 tmpfs、目錄權限與主機入口可見性，不符合時拒絕宣稱安裝就緒。
 
 其他暫存條件如下：
 
@@ -309,7 +379,7 @@ A7 成立。`TemporaryFileSystem=` 會建立服務的私有檔案系統 namespac
 
 現有 `rotate_log_file` 只保存一份 `.1`。它不負責 Docker 的外層 stdout、stderr 五份輪替，見 `D/retention.rs:672–686` 與 `CTL/common.sh:99–101`。
 
-直接部署將 init 及其子程序的外層輸出接到本部署獨立的 journald namespace。unit 明列 `StandardOutput=journal`、`StandardError=journal` 與 `LogNamespace=thala-<instance>`。
+以下 journald namespace 僅適用 UID 隔離的 system unit（M7）；同 UID user unit 使用 user journal，依 §0.4。system unit 將 init 及其子程序的外層輸出接到本部署獨立的 journald namespace，並明列 `StandardOutput=journal`、`StandardError=journal` 與 `LogNamespace=thala-<instance>`。
 
 本部署的 journald namespace 設定包含：
 
@@ -342,18 +412,14 @@ A8 成立。journald 預設會依服務限流並丟棄超額訊息，unit 也能
 
 ### 4.3 同 UID 模式的適用規則
 
-同 UID 模式的 A-R4、A-R9、A-R10、A-R12 隔離要求不適用，依據為 `docs/m6-spec.md:248`。
+同 UID 的 UID 隔離要求不適用，正式路徑依以下處置：
 
-以下要求仍適用：
-
-- job 不以 root 執行。
-- Docker API 檢查與阻擋不能標為不適用。
-- 判斷服務金鑰不得交給 job。
+- job 不以 root 執行，unit 設 `NoNewPrivileges=yes`；其 IPC 限制見 §0.2。
+- Docker API 依 Q31 設 `docker_api_reachable_ack=true`，doctor 標為 owner 已接受，`doctor --strict` 通過；專屬帳號加固移 M7。
+- 判斷金鑰不交付 job：provider 停用，同 UID 憑證來源不得含 jev/key。
 - 證據缺漏、identity 不符與 schema 不相容仍然阻擋。
 
-同 UID 模式使用 §3.4 的獨立來源、快取、設定與 run 目錄。provider 停用不得藉由放寬判斷金鑰權限解除。
-
-本模式必須能啟動 daemon 並提供 doctor。它不取得 UID 隔離或動態調度的驗收證據。
+系統層 harness 政策檔改為逐 job 使用者層設定，job 可覆寫，為接受的差異。布局與限制見 §0.2、§0.3；本模式不取得 UID 隔離或動態調度的驗收證據。
 
 ### 4.4 尚未取得完整等效性的項目
 
@@ -847,7 +913,7 @@ metadata 不符或等待逾時時，不替換 runtime。
 
 非預設前綴驗收必須包含 §5.2 的 wrapper 測試。全域預設工具存在時，也不能改執行另一份 runtime。
 
-UID 彩排不得退為同 UID 後仍計入 X7。同 UID 另跑碰撞退路場次，使用安裝器實際產生的設定。
+同 UID 彩排計入 X7（owner 12-16 Q32）；UID 彩排移 M7；A-INT 直接部署彩排在 gb10 主機以獨立 instance 執行（Q33）。
 
 root 與系統保護測試只在拋棄式環境執行。不得使用正式主機作測試夾具。
 
@@ -947,13 +1013,14 @@ doctor 至少輸出：
 | UID 隔離成立 | `直接部署；隔離模式：UID 隔離` |
 | 退為同 UID | `直接部署；隔離模式：同 UID；原因：<原因>` |
 | 同 UID 的隔離豁免 | `不適用：owner 已接受的同 UID 隔離差異` |
+| owner 已接受的差異 | doctor 明細以 `accepted:` 開頭，文字輸出顯示 owner 已接受；`doctor --strict` 不拒絕。 |
 | 必要檢查失敗 | `失敗：<原因>` |
 | 尚未完成查證 | `待查：<原因>` |
 | 尚待差異或方案裁決 | `待裁決：<項目>` |
 
 同 UID 模式顯示 degraded。UID 專用檢查不得顯示通過。
 
-Docker API、判斷金鑰保護及證據一致性不得標為不適用。必要檢查失敗或待查時保留相關 launch 阻擋。
+Docker API 在同 UID 下依 Q31 歸為 owner 已接受；判斷金鑰保護及證據一致性不得標為不適用。必要檢查失敗或待查時保留相關 launch 阻擋。
 
 ## 12. 拆成 claim 的建議
 
@@ -977,9 +1044,9 @@ Docker API、判斷金鑰保護及證據一致性不得標為不適用。必要�
 | A3-8 候選與 harness 執行域 | `D/launch.rs`、`D/gate_runner.rs`、`D/harness_config.rs`、`harness/codex.json`、`T/uid.rs`。 | ① candidate 使用獨立 HOME、state、socket，不能接觸正式可寫狀態。<br>② 同份出貨 JSON 在 Local UID、Container 都產生預期設定。<br>③ 實際 launch 環境具有正確 `CODEX_HOME` 與 auth 接線。 |
 | A3-9a 共用產物與 schema metadata | `docker/Dockerfile`、`docker/build.sh`、daemon 入口、打包回歸測試。 | ① 雙部署使用相同 binary digest。<br>② schema metadata 來自該 binary，移除寫死 label。<br>③ label、產物、builtin 契約矛盾時拒絕。<br>④ 正式產物不含 test-support 或憑證。 |
 | A3-9b wrapper 可搬移 | 三個 `docker/harness/*-wrapper.sh`、打包回歸測試。 | ① 預設工具位置不存在仍可執行。<br>② 預設位置放另一版本時仍執行指定產物。<br>③ 經 daemon 接線驗證真正 CLI identity。 |
-| A3-10 直接部署監管 | direct unit、安裝腳本、journald 設定、監管整合測試。 | ① daemon 重啟保留 instance 與 job。<br>② 整體停止清空 cgroup，重啟換 instance 並清除舊 run 內容。<br>③ init 及子程序輸出接到本部署日誌，namespace 與 unit 均停用限流。 |
-| A3-11 系統安全條件 | direct unit、`D/deployment.rs`、root 負面測試。 | ① 唯讀、禁止提權、能力及資源限制實際生效。<br>② 主機與服務驗證 run 為共用 tmpfs，`/tmp` 為服務私有 tmpfs。<br>③ 憑證子目錄、暫存與 IPC 不暴露其他部署資源。 |
-| A3-12 Docker API 防護 | `D/container.rs`、direct 安裝腳本、API 負面測試。 | ① Unix、IPv4、IPv6、非預設埠的本機 fixture 不可達。<br>② 退路 UID 也受檢查。<br>③ 探測或證據錯誤不能顯示通過。 |
+| A3-10 直接部署監管 | a3direct-export：runtime 匯出與 tini；a3direct-unit：user unit、安裝腳本及監管整合測試。 | 同 UID 的 daemon 重啟、整體停止與重啟、user journal 驗收及測試環境依 §0.4；原 UID system unit 版移 M7。 |
+| A3-11 系統安全條件 | a3sameuid-sec：user unit、`D/deployment.rs` 與同 UID 適用項測試。 | 驗證非 root、NoNewPrivileges、資源限制及 §0.4 的 run 布局；原 UID 隔離與 root 驗收移 M7。 |
+| A3-12 Docker API 防護 | doctoraccept-a：doctor 與 ack 測試；a3dockerct 移 M7。 | 同 UID 依 Q31 將 Docker API ack 顯示為 owner 已接受，strict 通過；原 UID 阻擋及負面測試移 M7。 |
 | A3-13(a) 合作式上限 | `D/gate_runner.rs`、`D/wrapper.rs`、job 回歸測試、gate 回歸測試。 | ① 實際 job 的兩個環境值固定為 8，合併來源不能改掉。<br>② 可信 gate 的參數缺少時補 8、顯式 1～8 保留（例如 `--test-threads 1`）、超過 8 拒絕。<br>③ 未覆寫時，實測 Cargo 編譯工作及 libtest 測試工作的併行數。<br>④ Container、Local UID、Local 同 UID 都通過；agent 刻意覆寫依共同限制與審查處理。 |
 | A3-13(b1) 硬性 CPU 配額，僅選 (b) 時新增 | 新增 `D/cgroup.rs`、`D/platform/unix.rs`、`D/uid_lease.rs`、cgroup 整合測試。 | ① 沿用 (a) 的環境與 gate 接線，job 執行前已加入 `cpu.max=800000 100000` 的 cgroup。<br>② 顯式要求 16 及並行命令時仍受 CPU 頻寬限制，後代不能修改或逃出。<br>③ daemon 重接、取消與回收正確，不誤清其他 job。 |
 | A3-13(b2) cgroup 部署接線，僅選 (b) 時新增 | direct unit、direct 安裝腳本、`CTL/common.sh`、部署整合測試。 | ① Local 與 Container 都取得本部署專用的 CPU controller 子樹。<br>② 不使用 privileged 或可寫的整個主機 cgroup 掛載。<br>③ 同 UID 無委派或無受保護管理入口時，daemon 可診斷但拒絕派工。 |
@@ -992,7 +1059,7 @@ Docker API、判斷金鑰保護及證據一致性不得標為不適用。必要�
 | A5-2 runtime 升降級 | 共用操作腳本、`CTL/upgrade-image.sh`、`rollback-image.sh`、操作回歸及端到端測試。 | ① 共用等待與 schema 判斷，矛盾 metadata 在停止前拒絕。<br>② 舊版不支援時還原相符備份，非 M5 不被 M5 專屬檢查擋住。<br>③ 無其他阻擋時升級後可實際派工。<br>④ 不解除其他 gate 或 identity 已變的 Drain。 |
 | A5-3 備份回收 | `D/release.rs`、`T/release.rs`。 | ① 實際 migration 只回收已識別備份。<br>② 非備份檔、symlink 及被引用備份保留。 |
 | A6-1 CI 接線 | `tests.yml`、既有 fixture driver、direct driver、workflow 測試。 | ① 各部署在適當環境執行。<br>② 必要測試列舉與結果一致，沒有忽略。 |
-| A-INT 雙部署彩排 | direct runbook、容器 runbook、雙部署端到端 driver。 | ① 同一產物各完成安裝與 smoke。<br>② 各完成實際 migration、升級及退回。<br>③ 保存健康恢復、恢復派工及 identity 證據。 |
+| A-INT 雙部署彩排 | direct runbook、容器 runbook、雙部署端到端 driver。 | gb10 主機使用獨立 instance、獨立 user unit 與真實 harness 彩排同 UID 及容器部署；各完成安裝、smoke、migration、升級與退回，保存健康恢復、恢復派工及 identity 證據。UID 彩排移 M7。 |
 
 選 (a) 時，A3-13 到合作式方案的實測完成為止。選 (b) 時，沿用相同環境與 gate 修改，再完成 b1、b2；不得把 (a) 的證據當成 CPU 配額證據。
 
@@ -1047,3 +1114,15 @@ A1 要裁決的是強制程度及其適用條件，數字維持 8。同 UID 退�
 3. UID 隔離的直接部署接受共用主機網路，以部署身分限定的主機規則與真實 job 的負面測試限制。
 4. 外層日誌接受 §4.2 的 journald 保存方式。
 
+
+## owner 裁決（2026-12-16）
+
+- Q25：交接在 gb10。
+- Q30：正式直接部署採非 root 同 UID，接受 consumer 可讀 DB。
+- Q31：owner uid 1000、Docker API ack 與 doctor 已接受；NoNewPrivileges，專屬帳號加固移 M7。
+- Q32：UID 隔離完整重驗與 UID 彩排移 M7，同 UID 彩排計入 X7。
+- Q33：gb10 以獨立 instance、user unit 與真實 harness 進行 A-INT。
+- Q34：a3dockerct 移 M7。
+- Q23 更正：退回還原升級前自動備份，放棄換版後資料；整套重裝為最後手段。
+- Q13：記憶體 36g、不另給 swap，pids 4096。
+- Q12：job_task_limit=400 僅作用於租約 UID，同 UID 無作用。

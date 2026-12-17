@@ -53,7 +53,9 @@ use std::process::Output;
 fn boot_fixture() -> Fixture {
     let f = Fixture::new();
     let p = f.tmp.path();
-    fs::write(p.join("daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}/S/state","credential_source_dir":"{0}/S/credentials","state_db":"{0}/S/state/state.db","runtime_root":"{0}/S/claim/runtime","release_root":"{0}/S/releases"}},"repo_dir":"{0}/S/git/repo","docker_api_reachable_ack":true}}"#, p.display())).unwrap();
+    fs::create_dir(p.join("C")).unwrap();
+    fs::write(p.join("C/daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}/S/state","credential_source_dir":"{0}/S/credentials","state_db":"{0}/S/state/state.db","runtime_root":"{0}/S/claim/runtime","release_root":"{0}/S/releases"}},"repo_dir":"{0}/S/git/repo","docker_api_reachable_ack":true}}"#, p.display())).unwrap();
+    fs::set_permissions(p.join("C/daemon.json"), fs::Permissions::from_mode(0o600)).unwrap();
     executable(
         &p.join("fakebin/findmnt"),
         "#!/bin/sh\nfor arg do path=$arg; done\ntest -e \"$path\" || exit 1\necho /\n",
@@ -62,7 +64,7 @@ fn boot_fixture() -> Fixture {
         &p.join("fakebin/docker"),
         "#!/bin/sh\necho sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
     );
-    executable(&p.join("fakebin/systemctl"), &format!("#!/bin/sh\necho systemctl \"$*\" >> '{0}/events'\ncase \"$2\" in cat) test -f '{0}/installed';; is-active) exit 1;; start) echo '{{\"key\":\"actual\",\"state\":\"ready\"}}' > '{0}/S/state/volume-set.json';; show) echo 'Environment=THALA_CONFIG={0}/daemon.json';; esac\n", p.display()));
+    executable(&p.join("fakebin/systemctl"), &format!("#!/bin/sh\necho systemctl \"$*\" >> '{0}/events'\ncase \"$2\" in cat) test -f '{0}/installed';; is-active) exit 1;; start) echo '{{\"key\":\"actual\",\"state\":\"ready\"}}' > '{0}/S/state/volume-set.json';; show) echo 'Environment=THALA_CONFIG={0}/C/daemon.json';; esac\n", p.display()));
     executable(
         &p.join("program/bin/thala"),
         &format!(
@@ -100,7 +102,7 @@ if (p/'fail-unit').exists(): sys.exit(1)
 fn boot_run(f: &Fixture, args: &[&str], image: bool) -> Output {
     let p = f.tmp.path();
     let mut c = f.command(args);
-    c.env("THALA_DIRECT_EXPORT_SCRIPT", p.join("export.py")).env("THALA_DIRECT_UNIT_SCRIPT", p.join("unit.py")).env("THALA_PREFLIGHT_PROBE", "euid=1000\nlinger=yes\ncontrollers=memory,pids\nrun_fs=tmpfs\nrun_owner=yes\nrun_mode=0700\ntools=ok\nstate_fs=ext4\ndocker_api=unreachable").env("THALA_TEST_FREE_BYTES", "999999999999").env("THALA_HEALTH_TIMEOUT_SECS", "1");
+    c.env("THALA_HOST_ROOT", p.join("C")).env("THALA_DIRECT_CONFIG", p.join("C/daemon.json")).env("THALA_DIRECT_EXPORT_SCRIPT", p.join("export.py")).env("THALA_DIRECT_UNIT_SCRIPT", p.join("unit.py")).env("THALA_PREFLIGHT_PROBE", "euid=1000\nlinger=yes\ncontrollers=memory,pids\nrun_fs=tmpfs\nrun_owner=yes\nrun_mode=0700\ntools=ok\nstate_fs=ext4\ndocker_api=unreachable").env("THALA_TEST_FREE_BYTES", "999999999999").env("THALA_HEALTH_TIMEOUT_SECS", "1");
     if image {
         c.env("THALA_IMAGE", "image");
     }

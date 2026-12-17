@@ -20,7 +20,7 @@ thala_ctl_direct_require_env() {
   for name in THALA_HOST_ROOT THALA_DIRECT_RUNTIMES THALA_DIRECT_RUN_DIR THALA_DIRECT_CONFIG; do
     [[ "${!name:-}" == /* ]] || thala_ctl_usage "${name} 必須為絕對路徑"
   done
-  [[ -f "$THALA_DIRECT_CONFIG" ]] || thala_ctl_usage "THALA_DIRECT_CONFIG 必須為一般檔"
+  [[ -f "$THALA_DIRECT_CONFIG" ]] || thala_ctl_refused "THALA_DIRECT_CONFIG 必須為一般檔；請先執行 python3 -I docker/generate-default-config.py <harness 目錄> <C/daemon.json> --same-uid-root S --same-uid-run R --managed-release --program-prefix P/current --docker-api-reachable-ack，並加上部署選項"
   [[ "${THALA_DIRECT_UNIT:-}" =~ ^thala-[a-z0-9][a-z0-9-]{0,31}\.service$ ]] || thala_ctl_usage "THALA_DIRECT_UNIT 無效"
 }
 
@@ -51,6 +51,14 @@ thala_ctl_direct_export_script() {
     printf '%s\n' "$THALA_DIRECT_EXPORT_SCRIPT"
   else
     printf '%s/../../direct/export-runtime.py\n' "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  fi
+}
+
+thala_ctl_direct_unit_script() {
+  if [[ -n "${THALA_DIRECT_UNIT_SCRIPT:-}" ]]; then
+    printf '%s\n' "$THALA_DIRECT_UNIT_SCRIPT"
+  else
+    printf '%s/../../direct/user-unit.py\n' "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   fi
 }
 

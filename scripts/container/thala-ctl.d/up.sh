@@ -173,6 +173,45 @@ thala_ctl_restart() {
   fi
 }
 
+# 首次直接部署的各步驟各自可重跑；不覆寫既有設定或 unit。
+thala_ctl_direct_up_bootstrap() {
+  local current build script instance
+  if [[ ! -e "$THALA_DIRECT_RUNTIMES/current" && ! -L "$THALA_DIRECT_RUNTIMES/current" ]]; then
+    [[ -n "${THALA_IMAGE:-}" ]] || thala_ctl_refused "缺少 THALA_IMAGE，無法匯出 runtime"
+    build="$(thala_ctl_runtime_export "$THALA_IMAGE")" || thala_ctl_failed "runtime 匯出失敗"
+    thala_ctl_runtime_switch "$build" >/dev/null || thala_ctl_failed "runtime 切換失敗"
+  else
+    current="$(thala_ctl_runtime_current)" || thala_ctl_refused "current runtime 無效"
+    if [[ -n "${THALA_IMAGE:-}" ]]; then
+      build="$(thala_ctl_runtime_build_id "$THALA_IMAGE")" || thala_ctl_failed "無法讀取 image build-id"
+      [[ "$current" == "$build" ]] || thala_ctl_refused "runtime 與 THALA_IMAGE 不同；換版請用 upgrade-runtime"
+    fi
+  fi
+  python3 -I - "$THALA_DIRECT_CONFIG" <<'PYCODE' || thala_ctl_refused "S 目錄無效或無法建立"
+import json, os, stat, sys
+try:
+    with open(sys.argv[1], encoding='utf-8') as f:
+        paths = json.load(f)['paths']
+    state = paths['state_dir']
+    for path in (state, os.path.join(state, 'backups'), paths['credential_source_dir']):
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise ValueError('目錄必須是絕對路徑')
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        info = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError('目錄擁有者或權限不符')
+except (OSError, ValueError, KeyError, TypeError) as e:
+    print(str(e), file=sys.stderr)
+    raise SystemExit(1)
+PYCODE
+  if ! thala_ctl_direct_systemctl cat "$THALA_DIRECT_UNIT" >/dev/null 2>&1; then
+    instance="${THALA_DIRECT_UNIT#thala-}"
+    instance="${instance%.service}"
+    script="$(thala_ctl_direct_unit_script)" || thala_ctl_failed "無法定位 unit 安裝腳本"
+    python3 -I "$script" install --instance "$instance" --runtimes-dir "$THALA_DIRECT_RUNTIMES" --config "$THALA_DIRECT_CONFIG" --enable || thala_ctl_failed "unit 安裝失敗"
+  fi
+}
+
 thala_ctl_direct_up() {
   if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     printf 'OK up --fresh|--resume-fresh [--intake-closed] [--installer-run ID] [--expect-volume-key KEY]\n'
@@ -195,6 +234,7 @@ thala_ctl_direct_up() {
     shift
   done
   [[ -n "$mode" ]] || thala_ctl_usage "up 需要 --fresh 或 --resume-fresh"
+  [[ "$mode" != --fresh ]] || thala_ctl_direct_up_bootstrap
   thala_ctl_direct_systemctl cat "$THALA_DIRECT_UNIT" >/dev/null 2>&1 || thala_ctl_refused "unit 尚未安裝；首次安裝請使用 up --fresh（a4ctl-boot）或 scripts/direct/user-unit.py install"
   thala_ctl_direct_preflight_check
   thala_ctl_disk_guard_check

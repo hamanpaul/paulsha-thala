@@ -378,7 +378,7 @@ pub fn validate_entry(
                         )
                 }
                 ContainerKind::RepoUntracked => {
-                    !relative.split('/').any(|p| p == ".git")
+                    !entry.path.split('/').any(|p| p == ".git")
                         && matches!(entry.kind, EntryKind::File | EntryKind::Directory)
                 }
             };
@@ -771,6 +771,17 @@ mod tests {
         let parsed: InventoryDocumentRecord = serde_json::from_value(v).unwrap();
         assert!(build_executable(&parsed).is_ok());
     }
+    #[test]
+    fn repo_container_root_cannot_contain_git_component() {
+        let mut e = file("~/projects/repo/.git/nested/runtime/handoff");
+        e.container = Some(ContainerRecord {
+            kind: ContainerKind::RepoUntracked,
+            root: "~/projects/repo/.git/nested".into(),
+            name: "handoff".into(),
+        });
+        assert!(build_executable(&doc(vec![e])).is_err());
+    }
+
     #[test]
     fn containers_and_protected_paths_are_guarded() {
         let root = "~/projects/paulshaclaw/.venv";

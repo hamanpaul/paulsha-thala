@@ -1,4 +1,4 @@
-# M6 WP-D1：cortex 汰換與正式安裝設計（r7）
+# M6 WP-D1：cortex 汰換與正式安裝設計（r8）
 
 > 本文件是 M6 規格（`docs/m6-spec.md`）§6.5 要求的「設計先行」定稿，經對抗審查通過並已併入 owner 2026-12-05 的裁決（見文末）。審查紀錄在編排目錄。文中以 `~` 表示操作者家目錄，`<編排目錄>` 表示主 agent 的編排目錄，`../paulsha-cortex/` 表示與本 repo 同層的 cortex repo。
 
@@ -6,7 +6,9 @@
 
 本設計以目前工作目錄的 `docs/m6-spec.md` r18 為準，尤其是 §0.2、§0.3 第 12 項、§1.1、§2.1、§6.1 與 §6.2。
 
-r7 修訂（owner 2026-12-16）：交接主機為 gb10（Q25），9900X 留給 serialwrap，不在範圍。正式直接部署採非 root 同 UID，由 owner 帳號（UID 1000）執行並使用 user 層 systemd（Q30～Q32）；A-INT 在 gb10 為獨立 instance。§3～§6 的盤點與候選清單沿用另一台主機的 r1～r6 查證；gb10 差異見 §11 與規格 §2.1，依 gb10 改寫屬 D 線後續卡。
+r7 修訂（owner 2026-12-16）：交接主機為 gb10（Q25），9900X 留給 serialwrap，不在範圍。正式直接部署採非 root 同 UID，由 owner 帳號（UID 1000）執行並使用 user 層 systemd（Q30～Q32）；A-INT 在 gb10 為獨立 instance。§3～§7 的盤點修訂進度與證據界線見下方 r8 修訂。
+
+r8 修訂（12-17）：§3～§7 改為 gb10 實況，依 12-16 唯讀盤點、主控補查與 12-17 查證；另一台主機的主機事實在各節以「另一台主機（r1～r6）」保留出處，契約文字不變。本次完成 §3～§4，§5～§7 由同一修訂的第二張文件卡完成。
 
 r6 以 [r5](<編排目錄>/m6/design/WP-D1-r5.md) 為基稿，只處理[第 5 輪審查](<編排目錄>/m6/design/WP-D1-review5.md)的 D7～D10 與「可以刪的」。owner 2026-12-05 的四項裁決維持不變。
 
@@ -49,13 +51,13 @@ r6 重新查證的範圍包括：
 
 - `T`：目前的 Thala worktree。
 - `P`：`../../paulshaclaw`。
-- `C`：`~/.local/share/pipx/venvs/paulsha-cortex/lib/python3.12/site-packages/paulsha_cortex`。
+- `C`：`~/projects/paulshaclaw/.venv/lib/python3.12/site-packages/paulsha_cortex`。
 - `J0`：`~/.agents/coordinator/jobs.json`。
 - `Jc`：`~/.agents/coordinator-cortex/jobs.json`。
 - `Ji/<instance>`：`~/.agents/instances/<instance>/coordinator/jobs.json`。
 - `Jc/jobs/927`：該 JSON 的 `/jobs/927`，不是檔案行號。
 
-r1 已比對 `C` 與 cortex checkout 的七個相關程式檔，結果位元組相同：`config/runtime.py`、`config/paths.py`、`trust_root/registry.py`、`coordinator/registry.py`、`coordinator/claim.py`、`coordinator/work_bridge.py`、`control/client.py`。以下沿用其行號；其他執行副本仍須分開確認。[r1 查證紀錄](<編排目錄>/m6/design/WP-D1-r1.md:38)
+另一台主機（r1～r6）：r1 已比對當時的 `C` 與 cortex checkout 的七個相關程式檔，結果位元組相同：`config/runtime.py`、`config/paths.py`、`trust_root/registry.py`、`coordinator/registry.py`、`coordinator/claim.py`、`coordinator/work_bridge.py`、`control/client.py`。gb10 的執行副本與備份原始碼版本不同，以下 gb10 行號以執行副本為準。[r1 查證紀錄](<編排目錄>/m6/design/WP-D1-r1.md:38)
 
 ## 2. 設計決定
 
@@ -82,77 +84,44 @@ r1 已比對 `C` 與 cortex checkout 的七個相關程式檔，結果位元組�
 
 ### 3.1 路徑解析本身也是 authority
 
-cortex 不只有固定的 `~/.agents/coordinator`。
+gb10 的執行副本 `C` 為 0.1.10，於 08-29 安裝；`~/projects/paulsha-cortex-backup-20261021` 原始碼與它經 `diff -rq` 比對不同版。`C/config/runtime.py:14` 定義根鍵，`:66` 讀取 `<instance>-manager.env`。兩個 cortex 程序的 PSC 值以雜湊比對確認，未輸出原值：
 
-`C/config/runtime.py:53–134` 依序讀取：
+| 變數 | gb10 解析值 | 證據 |
+|---|---|---|
+| `PSC_INSTANCE` | `cortex` | 程序環境 |
+| `PSC_AGENTS_ROOT` | `~/.agents` | 程序環境 |
+| `PSC_CONTROL_ROOT` | `~/.agents/control/cortex` | 程序環境 |
+| `PSC_COORDINATOR_ROOT` | `~/.agents/coordinator` | 未設定，預設 |
+| `PSC_SPECS_ROOT` | `~/.agents/specs` | 未設定，預設；manager 的 `--specs-dir` 同路徑 |
+| `PSC_MONITOR_STATE_ROOT` | `~/.agents/monitor` | 程序環境 |
+| `PSC_PROJECT_CONFIG_ROOT` | `~/.agents/config/paulsha` | 程序環境 |
+| `PSC_RUN_ROOT` | `~/.agents/run/cortex` | 程序環境 |
+| `PSC_REPO_ROOT` | `~/projects/paulshaclaw` | 程序環境 |
+| `PSC_WORKTREE_ROOT` | `~/projects/paulshaclaw-worktrees` | 未設定；`C/config/paths.py:506–512` sibling 規則 |
 
-1. 程序的路徑覆寫變數。
-2. 程序的 `PSC_AGENTS_ROOT`。
-3. 所選 instance 的 `<instance>-manager.env`。
-4. 預設的 `~/.agents`。
+psc、cockpit、cost 環境沒有 PSC_*，依 `runtime.py:66` 讀取 `cortex-manager.env`；內容未讀，推定同一組根，遷移後不再使用 cortex。adapter 必須取得每個入口的實際解析結果，不能只掃預設路徑；覆寫 control 或 agents 根可改變 queue，故須依 §4.5 阻斷執行來源並停止已載入的投遞程序。
 
-`PSC_INSTANCE` 預設是 `cortex`。相關變數包括：
-
-```text
-PSC_INSTANCE
-PSC_AGENTS_ROOT
-PSC_CONTROL_ROOT
-PSC_COORDINATOR_ROOT
-PSC_SPECS_ROOT
-PSC_MONITOR_STATE_ROOT
-PSC_PROJECT_CONFIG_ROOT
-PSC_RUN_ROOT
-PSC_REPO_ROOT
-PSC_WORKTREE_ROOT
-```
-
-adapter 必須取得每個入口的實際解析結果。它不能只掃預設路徑。實際覆寫值仍待交接前查證。
-
-程序可以直接用 `PSC_CONTROL_ROOT` 指定 queue 根，也可以用 `PSC_AGENTS_ROOT` 改變衍生路徑。因此，限制舊 authority 的寫入權限，不能單獨證明投遞入口已停用；§4.5 必須同時阻斷執行來源並停止已載入程式的投遞程序。[覆寫優先序](../paulsha-cortex/paulsha_cortex/config/runtime.py:98)
+另一台主機（r1～r6）：原四層解析與七個檔案位元組比對見 r1 查證紀錄。
 
 ### 3.2 authority 清單
 
-| authority 或輸入 | 位置與用途 | 建立、修改者及證據 |
-|---|---|---|
-| Job、Slice、workflow run | `<coordinator>/jobs.json` | `JobRegistry`；`C/coordinator/registry.py:512–513,2385–2395,2838–2865`。 |
-| claim 的工作來源綁定 | `<monitor>/work-items.snapshot.json` 內的來源與 ownership | claim loader 從 snapshot 建立 authority；`C/coordinator/claim.py:1125–1164`。 |
-| 工作來源原件 | 受管 repo 的 spec、OpenSpec、todo，以及已保存的 provider 資料 | 依 snapshot 的來源逐筆追溯；monitor 投影不能單獨證明結案。`C/coordinator/claim.py:1167–1188`。 |
-| git 操作與交付進度 | `<coordinator>/delivery-journal.json` | manager、work action 與 work bridge；`C/coordinator/work_bridge.py:2289–2350,3104–3122`。 |
-| 尚未消費的控制命令 | `<control>/requests/*.json` | `submit_request` 原子投遞；`C/control/client.py:37–40`。 |
-| 控制結果、程序鎖與投影 | `<control>/done`、`status.json`、`activity.json`、`manager.lock` | 路徑契約見 `C/control/constants.py:19–40`；不能代替 jobs 與交付 authority。 |
-| builder、reviewer、gate 的交付入口 | `commit-spool`、`review-verdicts`、job spec、prompt、gate ledger 與 exit 檔 | manager 與各 job principal；`C/trust_root/registry.py:2487–2551` 及各 spool 登記。 |
-| 額度與派工資格 | quota reservations、qualification index、receipts、admission decisions | manager 與 operator；`C/trust_root/registry.py:1690–1744,1822–1850`。 |
-| 執行設定 | instance bootstrap、project config、model identities、systemd 設定與 drop-in | operator、installer、manager；`C/trust_root/registry.py:1667–1688,1808–1813`。 |
-| 程序與復活來源 | systemd、timer、launcher、CLI、維運腳本及 job template | 詳見第 4 節。 |
-| Git 登記與 ref | 每個受管 repo 的 common git dir | 建立者證據來自 jobs、workflow 與 reclaim 紀錄；不能由 ref 前綴判斷。 |
+gb10 依 §3.1 解析 coordinator、control、monitor、specs、project config、run 與 repo 根。`J0` 的 jobs、slices、workflows 是工作 authority；`delivery-journal.json` 與 commit-spool 記錄交付效果，control requests 是尚未消費的命令。monitor snapshot、status 與 runtime handoff 是投影，不能單獨證明結案。工作來源須追溯 repo spec、OpenSpec、todo 與 provider；程序、排程及 Git 登記也須核對。
 
-掃描器沿用 cortex 的 `trust_root/registry.py` 資產登記檢查漏項。它不能直接 import cortex 執行盤點，因為載入 `JobRegistry` 可能清理暫存檔。副作用見 `C/coordinator/registry.py:2404–2405,2480–2495`。
+掃描器直接唯讀檢查，不能 import cortex 執行盤點，以免載入 registry 產生副作用。另一台主機（r1～r6）：原 authority 資產登記與行號見 r6。
 
 ### 3.3 已找到的 authority 根目錄
 
-r2 使用 `json.loads(path.read_text())` 讀取七份 registry。程式只輸出集合筆數與狀態分布，沒有載入 cortex 模組。
+主控補查與 12-17 查證以 `json.load` 只輸出筆數與身分欄位：
 
-| registry | workflow `ongoing` | slice 狀態 |
-|---|---:|---|
-| `J0` | 47 | `needs_human=1` |
-| `Jc` | 14 | 無 slice |
-| `Ji/conventions` | 0 | `failed=25`、`reviewing=2` |
-| `Ji/hippo-issue-41` | 4 | 無 slice |
-| `Ji/hippo-issues-18-41` | 5 | 無 slice |
-| `Ji/hippo-open-issues` | 9 | 無 slice |
-| `Ji/idk-open-issues` | 17 | `failed=8`、`needs_human=5` |
+| registry | gb10 現況 |
+|---|---|
+| `J0` | 唯一 registry；659,193 B、最後寫入 10-29、schema 2；頂層鍵 `jobs`、`slices`、`workflows`、`reclaim_resets`、`legacy_records`、`seq`。jobs 144（exited 109、failed 35，無 dispatched 或 running），slices 0、reclaim_resets 0、legacy_records 4；workflows 5（superseded 3、done 1、ongoing 1）。 |
 
-七份 registry 的 `schema_version` 都是 2。合計有：
+五個 run 分屬兩個工作身分：一個有 1 個附 completion 的 done 與 2 個附 work-abandon 證據的 superseded；另一個是 cockpit-jobs-three-axis，包含 ongoing `workflow-50c108cca6becb446bd3`（current_phase `verify`）及 1 個附 work-abandon 證據的 superseded。job 已退出不代表工作已結案，superseded 也不等於 reject。
 
-- 96 筆 `ongoing` workflow。
-- 274 筆 `superseded` workflow。
-- 13 筆 `done` workflow。
-- 41 筆 slice。
-- 3,190 筆 job；該次讀到的 job 都是 `exited` 或 `failed`。
+**gb10 不存在的根**：`~/.agents/coordinator-cortex`、`~/.agents/instances/*`、`/var/lib/cortex*`、`/opt/cortex` 不傳入掃描器。`crates/thala-daemon/src/installer/cortex_scan.rs:608` 的 `scan_cortex_root` 對不存在的 jobs.json 回無法讀取錯誤；`cortex_writers.rs:300` 的 `scan_legacy_roots` 逐一掃描呼叫端給的根。adapter 每次掃描另行確認這些根缺席，出現即阻擋。
 
-這些是紀錄筆數，不是待裁決的 claim 數量。
-
-**job 已退出不代表工作已結案。** `failed` slice 仍可重新進入 build。`superseded` 也不等於 `reject`。相關轉移與 abandon 寫入見 `C/coordinator/registry.py:121–146,6833–6858`。
+另一台主機（r1～r6）：七份 registry 的盤點見 r2。
 
 #### 3.3.1 按工作身分整理世代
 
@@ -188,7 +157,7 @@ r2 使用 `json.loads(path.read_text())` 讀取七份 registry。程式只輸出
 
 #### 3.3.2 已確認的歷史 run 例子
 
-r2 從 `Jc/workflows` 讀到 `ship-preflight-evidence` 的兩筆紀錄：
+另一台主機（r1～r6）：r2 從 `Jc/workflows` 讀到 `ship-preflight-evidence` 的兩筆紀錄：
 
 | run | 狀態與欄位 |
 |---|---|
@@ -233,6 +202,17 @@ abandon 的限制另見 `cli.py:69–72`、`work_actions.py:1848–1851` 與 `re
 
 沿用工作世代整理，不要求所有缺拒絕證據的歷史 superseded 逐筆再請 owner 決定。96 筆 ongoing、274 筆 superseded 與 41 筆 slice，不直接轉成同等數量的裁決要求。
 
+##### gb10：cockpit-jobs-three-axis（Q27）
+
+owner 12-16 Q27 原話：「cortex 那個沒結案的 workflow cockpit-jobs-three-axis：結案放棄」。`paulshaclaw#322` 與 PR #329 不動。唯讀查證：PR #329 於 2026-08-29 09:07 UTC merged，head 為 `feature/322-cockpit-jobs-three-axis`；issue #322 於 08-26 closed。此 run 有 1 筆 pr_refs、1 筆 issue_refs、0 筆 openspec_refs，completion_record_path 為 null，沒有通過的 ship 步與 active job。
+
+- `cortex work abandon`：`C/coordinator/registry.py:2772–2806` 的 admission 拒絕非空 pr_refs（2805 只允許 pre-delivery），此 run 不能使用。
+- `cortex work retire-delivered`：`C/coordinator/work_actions.py:3592,3698` 先以 provider 證明每個 PR terminal；`C/coordinator/registry.py:2835–2876` 要求 ongoing、無 active job、pr_refs 非空。這是唯一 admission 成立的正式入口，將 run 改為 superseded，寫出 `evidence/work-retire-delivered/<run_id>-<digest>.json`（schema `cortex-work-retire-delivered/v1`）並發布 abandoned outcome。
+- 命令形式為 `.venv/bin/cortex work retire-delivered cockpit-jobs-three-axis --repo <擁有者>/paulshaclaw --expected-run-id workflow-50c108cca6becb446bd3 --actor <actor> --reason <reason>`（`C/coordinator/cli.py:200–212,222,616`），或 `.venv/bin/cortex recover work cockpit-jobs-three-axis retire-delivered`（`C/porcelain/recover.py:56–73,119,168`）。兩者均以 control request 交 manager daemon 執行，必須在交接第 2 步停用入口前、manager 仍執行時使用 .venv 0.1.10 console；pipx 是不同的 0.1.9。對舊系統寫入依規格 §1.5 由 owner 執行當批再簽核。以上只唯讀查程式，未執行 cortex 命令。
+- §3.3.1 一般判定表不變：retirement evidence 單獨存在仍未決，現行掃描器 `RetireOnly` 會在第 7 步阻擋。`close-delivered`、`recover-superseded` 依 r6 已排除。
+
+owner 12-17 Q35 裁決：交接第 2 步前經 manager 執行 retire-delivered，執行當批再簽核；掃描器只對該 `run_id` 與該份 retirement 證據雜湊依 Q27 投影為拒絕，未套用的綁定列出由呼叫端阻擋。實作屬 d1q27bind 卡，不改一般判定表。
+
 ### 3.4 四個零的讀取契約
 
 `LegacyScanRecord` 已有四個輸出欄位：
@@ -254,108 +234,51 @@ abandon 的限制另見 `cli.py:69–72`、`work_actions.py:1848–1851` 與 `re
 6. 對無法讀取、格式損壞或版本不支援回傳錯誤。
 7. 不以檔案時間、空的 status 或服務表象補成零。
 
-`/var/lib/cortex` 的 authority 尚未完成讀取。因此目前不能產生可通過的完整 scan。
+gb10 現況（metadata）：未結案工作 1 件（Q27 處置前）；active attempt 0；control/cortex/requests 0 個、planning-transactions 0、workflow-report-transactions 0。commit-spool 有 25 個目錄（08-29，其中 24 個為 `dr-x------`），delivery-journal.json 為 20,006 B（08-29）；內容未讀，由 D1-2 掃描器判定，不以時間推論 pending effects。live writer 包括 monitor、manager wrapper 與 manager daemon，manager.lock 被持有，兩個 user 單元 active。仍在寫入的投影是 control/cortex/status.json、monitor/work-items.snapshot.json、monitor/github-issue-sync.json 與 `~/projects/paulshaclaw/runtime/handoff/*.json`。
+
+另一台主機（r1～r6）：`/var/lib/cortex` authority 尚未完成讀取。
 
 ## 4. 程式使用者、修改入口與復活途徑
 
 ### 4.1 服務與套件
 
-下表沿用 r1 的單元檔安全欄位與套件 `METADATA` 證據。未讀取 `Environment=` 的值。[盤點依據](<編排目錄>/m6/design/WP-D1-r1.md:160)
+| 入口或套件 | gb10 現況及處置 |
+|---|---|
+| user cortex manager／monitor 與 timer | `cortex-manager.service` disabled 但由 enabled timer 帶起而 active；timer `OnBootSec=2min`、`OnUnitActiveSec=300`；`cortex-monitor.service` enabled、active。wants 分別為 `timers.target.wants/cortex-manager.timer` 與 `default.target.wants/cortex-monitor.service`。依 §4.5 停用。 |
+| 兩份 cortex 套件 | `~/projects/paulshaclaw/.venv` 的 0.1.10 為執行副本；pipx `~/.local/share/pipx/venvs/paulsha-cortex` 為 0.1.9，`~/.local/bin/cortex` 是其 console symlink，沒有服務使用。 |
 
-| 入口或使用者 | 證據 | 處置 |
-|---|---|---|
-| user cortex manager／monitor | `~/.config/systemd/user/cortex-*.service`；另有 runtime-pin 與 release drop-in | 納入停止、停用與刪除。 |
-| user hippo manager／monitor | `hippo-*.service.d/zzz-release-runtime.conf:1–7` 指向 cortex pipx runtime | 納入 C9；這些是 cortex instance，不因名稱為 hippo 而保留。 |
-| user conventions manager／monitor | service 的 `ExecStart` 使用 cortex pipx；讀取 `conventions*.env` | 納入 C9。 |
-| user manager timers | cortex、hippo、conventions 的 timer 都有 `OnBootSec=2min`、`OnUnitActiveSec=300` | 停用 timer 與觸發連結。 |
-| demo manager／timer | `demo-manager.service:9–14` 指向 `/tmp/cortex-venv-review/.../service-manager.sh` | 實際 runtime 與 authority 待查。 |
-| system manager／monitor | `/etc/systemd/system/cortex-manager.service:14–35`、`cortex-monitor.service:19–44` | 納入 C9；使用 `/opt/cortex/etc/cortex-manager.env`。 |
-| system job templates | 八個 `cortex-…job…@.service` 指向 `/opt/cortex/bin/cortex-job-shim` | 停用全部實例；確認沒有 transient job。 |
-| system egress proxy | `cortex-egress-proxy.service:38–46,190–194` | 納入 C9。 |
-| 獨立 cortex pipx 套件 | `paulsha_cortex-0.1.14.dist-info/METADATA` | 使用入口完成處置後移除。 |
-| paulshaclaw pipx 內的 cortex 副本 | `venvs/paulshaclaw/.../paulsha_cortex-0.1.10.dist-info/METADATA` | WP-C9 更新實際安裝環境。 |
+單元 `Restart=on-failure`、`RestartSec=10`、`StartLimitBurst=5/300s`，WorkingDirectory 為 `~/projects/paulshaclaw`，EnvironmentFile 為 `-%h/.agents/core/runtime/cortex.env` 與 `cortex-manager.env`，ExecStart 直接執行 .venv 的 paulsha_cortex。linger=yes，user manager 開機即啟動。gb10 全部以 owner 帳號（uid 1000）的 user manager 執行，沒有 cortex-* 系統帳號。
 
-r1 列出的 enabled symlink 包括：
-
-```text
-~/.config/systemd/user/default.target.wants/hippo-manager.service
-~/.config/systemd/user/default.target.wants/hippo-monitor.service
-```
-
-這證明存在登入觸發入口，不證明服務現在正在執行。
-
-r6 重新讀取 system unit 的 `User`、`Group` 與 restart 欄位，確認以下執行身分：
-
-| 工作 | 執行身分 | 依據 |
-|---|---|---|
-| manager、monitor | `cortex-manager` | `cortex-manager.service:14–15`、`cortex-monitor.service:19–20`。 |
-| builder job | `cortex-builder` | `cortex-job@.service:31–32`；JIT 與 read-only 範本使用同一身分。 |
-| reviewer job | `cortex-reviewer-planner` | `cortex-reviewer-job@.service:31–32`；JIT 範本使用同一身分。 |
-| gate job | `cortex-gate` | `cortex-gate-job@.service:34–35`；JIT 範本使用同一身分。 |
-| egress proxy | `cortex-egress` | `cortex-egress-proxy.service:38–39`。 |
-
-user unit、人工 shell、paulshaclaw 與其他 scheduler 的實際 UID、群組及程序身分，交接前仍須逐入口核對，不能只套用 system unit 的身分。
+hippo、conventions、demo、idk instance、system manager／monitor、job 範本與 egress proxy 在 gb10 不存在；沒有 drop-in、alias、範本實例、transient 與 system 單元。owner crontab、`/etc/crontab`、`/etc/cron.d` 沒有 cortex；其他使用者 spool 需 root，待查。shell rc、autostart、agent CLI hooks 沒有 cortex 或 psc 啟動行。另一台主機（r1～r6）：原 system principal 與服務盤點見 r1、r6。
 
 ### 4.2 paulshaclaw
 
-| 使用者 | 現況證據 | 遷移與驗收 |
-|---|---|---|
-| cockpit | `P/paulshaclaw/cockpit/app.py:8` import cortex control client | WP-C6 改讀 Thala monitor；無 cortex 套件也能載入。 |
-| bot | `P/paulshaclaw/bot/listener.py:17,224–241` 建立 cortex coordinator | WP-C7 改為 Thala consumer。 |
-| dispatch | `P/paulshaclaw/core/daemon.py:385–388` 建立 job | WP-C8 停用；零請求、零舊服務啟動。 |
-| manager tick | 規格 §5.2 列出的 daemon 與 cockpit 入口 | WP-C8 停用；逐入口測試。 |
-| `psc` CLI | `P/paulshaclaw/cli.py:19–48` 轉送 cortex CLI | WP-C9 移除轉送。 |
-| launcher fallback | `P/paulshaclaw/launcher/supervisor.py:230–283,431` 自行啟動 monitor／manager | 移除復活邏輯。 |
-| `scripts/start.sh` | `:261–303,559` 安裝服務並 fallback 啟動程序 | 移除安裝與啟動 cortex 的路徑。 |
-| cutover 腳本 | 規格 §2.2、§5.2 列為安裝入口 | 移除 cortex 安裝步驟，或依核准的退役範圍移除入口。 |
-| release 檢查 | `P/scripts/release-artifacts.sh:99` import cortex | 改成新的 consumer 檢查。 |
-| import 檢查器 | `P/scripts/check_import_surface.py:10–31` 仍允許 cortex import | 更新規則，防止重新引入。 |
-| 已安裝的 paulshaclaw | r1 在 pipx 環境找到四個 import 使用者與 cortex 0.1.10 | 驗證實際安裝物。 |
+gb10 checkout `46bf454a`，12-17 核對：psc launcher、cost、cockpit 自 12-14 起在 tmux 執行；bot、core daemon 未執行。安裝為 repo .venv 的 paulshaclaw 0.2.7 editable 與 cortex 0.1.10 非 editable，非 pipx；`~/.local/bin/psc` 指向 .venv/bin/psc，屬 paulshaclaw，保留。
+
+| 使用者或入口 | gb10 證據與遷移 |
+|---|---|
+| cockpit | `cockpit/app.py:8,914–923` import control client 並 submit tick；WP-C6 改讀，WP-C8 停用寫入。 |
+| bot | `bot/listener.py:17,229`；WP-C7 遷移，WP-C8 停用寫入。 |
+| core daemon | `core/daemon.py:14,359,420` 建 job 與 submit tick；WP-C8 停用。 |
+| launcher | `launcher/supervisor.py:230,232,322,431,438` 的 ensure、`PSC_MANAGER_DISABLED` 與 fallback；WP-C9 移除。 |
+| CLI | `cli.py:22–49` 轉送 cortex；WP-C9 移除。 |
+| start | `scripts/start.sh:245,261,270,284,303,325,559,615` 安裝、啟動與讀 manager env；WP-C9 移除。 |
+| cutover | `scripts/cutover-to-planes.sh:47–48,55,115` 從 GitHub pipx 安裝、安裝服務與啟用；WP-C9 移除。 |
+| release／import | `scripts/release-artifacts.sh:99`、`scripts/check_import_surface.py:10–31`；更新檢查。 |
+
+WP-C6～C10 尚未部署；Q26 依規格遷移，交接日先停 psc 或設 `PSC_MANAGER_DISABLED=1` 再動 cortex，已載入舊程式的 cockpit 仍須停止（§4.5 R7）。另一台主機（r1～r6）：原 pipx 安裝與行號見 r1。
 
 ### 4.3 金鑰來源的使用者
 
-| 使用者 | 證據 | 處置 |
-|---|---|---|
-| Thala 選模腳本 | `T/scripts/jev-complexity.py:43–50` | 移除 cortex env fallback，只接受明確交付的 `TYPESAFE_API_KEY`。 |
-| 評估 router | 下列八支腳本的 `:40–46` | 改成相同的明確輸入契約。 |
-| Thala 憑證來源建置腳本 | `~/ops/thala-m5/m5-cred-src-build.sh:22–28` 讀 cortex env 並寫出 `jev/key` | 移除 cortex 來源讀取；改接 WP-A0 核定的獨立來源。 |
-| cortex canary helper | `~/.agents/log/quota-enforce-canary-20260930/cx.sh:8–11` | 依 §4.4 對照表改名改接；不保留舊 env 讀取。 |
-| 舊 system 維運腳本 | `~/.claude/jobs/9fd00ba1/tmp/w3.sh` 等讀取 `/opt/cortex/etc/cortex-manager.env` | 依 §4.4 逐支改接或移除。 |
+gb10 的 `scripts/jev-complexity.py:42–43` 已只讀 `TYPESAFE_API_KEY`（D1-11，`1c99a489f` 為受管分支祖先）。判斷金鑰位於 `~/thala-host/creds/jev/key`（108 B、0600、12-11，以唯讀 bind 掛入容器），來源待查，列於 §11；不讀取或輸出金鑰內容。`m5-cred-src-build.sh`、八支 router、`thala-model-eval`、canary helper 與 §4.4.3 的 A、B、M 舊 system 維運腳本在 gb10 不存在。
 
-r2 只讀確認了憑證建置腳本的程式內容，沒有執行它，也沒有讀取它引用的認證資料。[程式依據](<編排目錄>/m5-cred-src-build.sh:22)
-
-八支評估 router 是：
-
-```text
-thala-model-eval/v1/tools/jev-router.py
-thala-model-eval/v1/tools/jev-router-v2.py
-thala-model-eval/v1/tools/jev-router-v2-grok.py
-thala-model-eval/v1/tools/jev-router-v2-luna.py
-thala-model-eval/v1/tools/jev-router-v2-luna-r2.py
-thala-model-eval/v1/tools/jev-router-v2-grokbuilder.py
-thala-model-eval/v1/tools/jev-router-v2-grokbuilder-r2.py
-thala-model-eval/v1/tools/jev-router-v2-grokbuilder-r3.py
-```
-
-遷移步驟如下：
-
-1. 由 WP-A0 決定憑證來源根目錄。
-2. 沿用既有 `credential_source_dir/jev/key` 契約。
-3. 將判斷服務金鑰移交到該來源。
-4. 改接 `m5-cred-src-build.sh`，使後續執行不再讀取 cortex env。
-5. 讓 Thala 憑證同步直接讀取獨立來源。
-6. 讓編排入口從該來源交付 `TYPESAFE_API_KEY`。
-7. 移除各腳本對 cortex env 的 fallback。
-8. 在原 cortex env 不存在的隔離環境驗證建置、同步與全部讀取者。
-9. 登記驗證結果後，才讓原 env 進入允許清單。
-
-Thala 已有 `jev/key` 的來源、快取與物化程式，不新增金鑰服務或憑證格式。[同步程式](scripts/container/thala-ctl.d/sync-creds.sh:119)、[物化程式](crates/thala-daemon/src/judgment_provider/runtime.rs:218)
-
-驗收只記錄來源身分、權限與成功結果，不輸出金鑰、金鑰雜湊或環境值。
+另一台主機（r1～r6）：原金鑰來源腳本與八支 router 的盤點見 r2；憑證來源與同步契約仍依規格執行。
 
 ### 4.4 hippo watcher 與其他使用者
 
 #### 4.4.1 `hippo-adoption-bro-watch` 保留並改接 Thala
+
+gb10 不適用（主控已確認（12-17））：沒有該 unit，也沒有 `~/.agents/state/hippo-adoption-bro-watch-*`。另一台主機（r1～r6）：以下保留 owner 12-05 裁決與紀錄。
 
 既有腳本位於：
 
@@ -397,13 +320,11 @@ Hippo 直接 session 的成果仍由該 session 交付並附證據，不由 watc
 
 #### 4.4.2 明確保留的其他使用者
 
-| 使用者 | 處置 |
-|---|---|
-| `paulsha-hippo-dream` | 保留；service 的 `ExecStart:16` 執行 `paulsha_hippo.cli dream run`，使用 memory root。 |
-| hippo repo 的測試 | `tests/test_lifecycle_phases_vocabulary.py:35–41` 是禁止 cortex 依賴的檢查，保留。 |
-| patchmud repo 的測試 | `tests/test_execution_profile.py:187–204` 是禁止 cortex import 的 AST 檢查，保留。 |
+gb10 的 hippo repo `tests/test_lifecycle_phases_vocabulary.py:41` 是禁止依賴 cortex 的檢查，保留；patchmud 沒有命中。另一台主機（r1～r6）：其他保留使用者見 r6。
 
 #### 4.4.3 維運入口逐支對照
+
+gb10 沒有表列的 54 支腳本；另一台主機（r1～r6）的表格保留作紀錄。
 
 依 owner 裁決，以實際用途判斷對應入口。有對應就改名改接；沒有就移除。只找到名稱相近的命令，不等於有相同操作。
 
@@ -510,6 +431,22 @@ Linux 目錄搜尋權限不足會回 `EACCES`；檔案 execute bit 不等於 Pyt
 | paulshaclaw | 部署 WP-C8／WP-C9 的停用結果，停止仍載入舊程式的程序，再以更新後程式啟動保留的 consumer。 | 實際 bot、cockpit、daemon、launcher 與 `psc` 身分。 | 驗證無 cortex import／轉送、零舊 request、零舊服務啟動；同時核對實際安裝物。 |
 | 人工維運腳本 | 按 §4.4 改接或退役，停用舊腳本的讀取／執行來源，並停止已載入的舊程序。 | 各 canary、batch、redeploy、權限修復與還原入口的實際執行身分。 | 逐支對照清冊；直接以 `bash`／Python 指定舊檔、已載入 function 與背景程序均須受前述處置涵蓋。 |
 | 登入與開機 | 停用具名 wants、timer、alias、transient unit 及其他 scheduler，必要時使用既有 systemd mask 阻止交接期間啟動。 | user／system service manager 與各 scheduler 的執行身分。 | 核對連結、有效單元狀態與排程，完成程序觀察窗；交接後依 X9 驗證重新登入與重開機。 |
+
+#### gb10 停用清冊
+
+| 入口 | 實際程式副本或啟動來源 | 阻斷方式 | 適用身分 | 驗證方法 |
+|---|---|---|---|---|
+| R1 monitor | cortex-monitor.service，enabled、Restart=on-failure、linger | `systemctl --user disable --now`，移除 wants 並依 §7.2 記錄；執行副本 package 設 mode 000。linger 保持 yes；單元停用、wants 移除、程式不可讀三層阻斷。 | owner user manager | UnitFileState disabled、ActiveState inactive、wants 不存在、.venv python import 失敗、觀察窗無重啟；交接後依 X9 重開機驗證。 |
+| R2 manager | cortex-manager.timer 觸發 cortex-manager.service | 先 disable --now timer 並移除 wants，再停 service；只停 service 會在 300 秒內復活。 | owner user manager | timer 與 service inactive、timer disabled；觀察 max(2×300, 30)=600 秒無觸發。 |
+| R3 launcher fallback | `supervisor.py:230–283,431,438` | 前置 WP-C9 已部署且不含 ensure_cortex 與 paulsha_cortex，主 agent 停止舊 psc、cost、cockpit；package mode 000 令 fallback 失敗。只設 PSC_MANAGER_DISABLED=1 擋不住已載入的 cockpit。 | owner | 內容檢查、舊程序不存在、import 失敗。 |
+| R4 start | `scripts/start.sh:261,270,284,303,559,615` | WP-C9 移除 cortex 安裝及 fallback；package mode 000。 | owner | 內容檢查及 import 失敗。 |
+| R5 cutover | `scripts/cutover-to-planes.sh:47–48,55,115` | WP-C9 移除；GitHub pipx 重裝不受本機 mode 000 影響，交接期間只由主 agent 經 installer 操作。 | owner 可信任維運身分 | 內容檢查。 |
+| R6 console | `~/.local/bin/cortex` 指向 pipx 0.1.9；`.venv/bin/cortex` 0.1.10；`cli.py:22–49` 轉送 | 兩個 console 檔與兩份 site-packages/paulsha_cortex 設 mode 000，symlink 留至第 10 步；WP-C9 移除轉送。 | owner | 兩 console 非 0 且無新 request；兩 venv 的 `python -m paulsha_cortex.cli` 與直接 import `paulsha_cortex.control.client` 失敗。 |
+| R7 建立與修改 | cockpit `app.py:914–923`、core `daemon.py:359,420`、bot `listener.py:17,229` | WP-C8 停用；已載入 control client 的舊 cockpit 可直接寫 requests，改權限擋不住，必須停止程序，前置同 R3。 | owner | 內容檢查、舊程序不存在、第二次 scan 的 control request 為零。 |
+
+第 2、3 步 gb10 順序：前置檢查（內容與舊程序）→ timer → manager service → monitor → 四個程式副本 mode 000 → 依 PID 與啟動時間停止命令列含 paulsha_cortex 的殘留程序 → 逐入口驗證。system 層、job 範本、egress proxy 不適用；第 2 步不移除單元檔、不 mask，刪除單元檔屬第 10 步。
+
+源碼備份 `~/projects/paulsha-cortex-backup-20261021` 有 17 個未提交修改與 1 個 stash，不在自動入口；owner 12-17 Q36 裁決保留，列為 owner 接受的保留項，不改權限、不入列、不停用。R6 只處理兩個 console 與兩份 site-packages。另一台主機（r1～r6）：上方通則與原候選入口保留作紀錄。
 
 每個具名入口都必須在清冊記錄上表三個欄位，另綁定實際程式副本、程序身分與啟動來源。類別層級的「已停用」不能代替逐入口證據。
 
@@ -1545,6 +1482,8 @@ Hippo 本體事項依裁決送 Hippo issue，不轉成 cortex 修補或 M6 多 r
 這項確認不阻擋其他項目清理。沒有符合既有完成契約之正式入口的 legacy 結案例外，仍須附 §3.3.3 的逐工作資料回報，但不重新提出「是否繼續執行」的選項。
 
 smoke 授權接線、多根目錄綁定、連結刪除語意與歷史 run 投影，均沿用既有規格與本設計，不另交 owner 選擇。
+
+gb10 沒有此 watcher，本節在 gb10 不適用，保留作紀錄（主控已確認（12-17））。
 
 ## 14. 審查處置（第 1 輪）
 

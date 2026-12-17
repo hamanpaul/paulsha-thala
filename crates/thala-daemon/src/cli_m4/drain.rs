@@ -23,6 +23,8 @@ pub(crate) struct DrainArgs {
     timeout: Option<u64>,
     #[arg(long, conflicts_with = "wait")]
     reopen: bool,
+    #[arg(long, requires = "reopen")]
+    expect_seq: Option<i64>,
     #[command(subcommand)]
     command: Option<DrainCommand>,
 }
@@ -79,7 +81,12 @@ pub(crate) fn run(
     _environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
     if let Some(DrainCommand::Status { json }) = args.command {
-        if args.reason.is_some() || args.wait || args.reopen || args.timeout.is_some() {
+        if args.reason.is_some()
+            || args.wait
+            || args.reopen
+            || args.expect_seq.is_some()
+            || args.timeout.is_some()
+        {
             return Err(CliError::Input("drain status 不可搭配其他 drain 旗標"));
         }
         let connection = open_database(config)?;
@@ -97,6 +104,11 @@ pub(crate) fn run(
         return Err(CliError::Input("--timeout 只能搭配 --wait"));
     }
 
+    if args.expect_seq.is_some()
+        && (!args.reopen || !matches!(args.reason, None | Some(DrainReason::Operator)))
+    {
+        return Err(CliError::Input("--expect-seq 僅可搭配預設 operator 重開"));
+    }
     let reason = args.reason.unwrap_or(DrainReason::Operator);
     let connection = open_database(config)?;
     if args.reopen {
@@ -120,6 +132,30 @@ pub(crate) fn run(
                     false,
                 )
                 .map_err(map_gate_error)?;
+            }
+            DrainReason::Operator if args.expect_seq.is_some() => {
+                thala_store::write::close_drain_gate_checked_seq(
+                    &connection,
+                    args.expect_seq.unwrap(),
+                )
+                .map_err(|error| match error {
+                    thala_store::connection::StoreError::InvalidData(message)
+                        if message == "gate 身分不符" =>
+                    {
+                        CliError::Rejected("gate 身分不符")
+                    }
+                    thala_store::connection::StoreError::InvalidData(message)
+                        if message.contains("trial envelope") =>
+                    {
+                        CliError::Input("包絡閘門須經 trial envelope resume 覆核")
+                    }
+                    thala_store::connection::StoreError::InvalidData(message)
+                        if message.contains("origin=down") =>
+                    {
+                        CliError::Input("origin=down 的 Drain gate 必須以 --reason down 重開")
+                    }
+                    other => map_gate_error(other),
+                })?;
             }
             DrainReason::Operator => {
                 let origin: Option<String> = connection
@@ -167,7 +203,7 @@ pub(crate) fn run(
             runtime.runtime_instance_id
         ));
     }
-    let opened = thala_store::write::set_dispatch_gate_checked_changed(
+    let opened_seq = thala_store::write::set_dispatch_gate_checked_opened(
         &connection,
         reason.gate(),
         origin,
@@ -176,8 +212,12 @@ pub(crate) fn run(
     )
     .map_err(map_gate_error)?;
 
+    let opened = opened_seq.is_some();
+    let sequence_line = opened_seq.map_or_else(String::new, |seq| format!("opened_seq={seq}\n"));
     if !args.wait {
-        return Ok(format!("opened={opened}\n排空閘門：{origin}"));
+        return Ok(format!(
+            "opened={opened}\n{sequence_line}排空閘門：{origin}"
+        ));
     }
 
     let started = Instant::now();
@@ -185,7 +225,7 @@ pub(crate) fn run(
         let status = drain_status(&connection)?;
         if status.active_jobs == 0 && status.pending_git_operations == 0 {
             return Ok(format!(
-                "opened={opened}\n排空完成：active_jobs=0、pending_git_operations=0"
+                "opened={opened}\n{sequence_line}排空完成：active_jobs=0、pending_git_operations=0"
             ));
         }
         if args
@@ -352,6 +392,34 @@ mod tests {
     use thala_store::write::{set_dispatch_gate, set_dispatch_gate_checked};
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
+    #[test]
+    fn drain_open_reports_its_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let db = open_path(&path).unwrap();
+        let config = test_config(dir.path(), &path);
+        let args = DrainArgs {
+            reason: None,
+            wait: false,
+            timeout: None,
+            reopen: false,
+            expect_seq: None,
+            command: None,
+        };
+        let output = run(&args, &config, &BTreeMap::new()).unwrap();
+        let seq: i64 = db
+            .query_row(
+                "SELECT opened_seq FROM dispatch_gates WHERE reason='drain' AND closed_seq IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(output.starts_with(&format!("opened=true\nopened_seq={seq}\n")));
+        let second = run(&args, &config, &BTreeMap::new()).unwrap();
+        assert!(second.starts_with("opened=false\n"));
+        assert!(!second.contains("opened_seq="));
+    }
+
     fn test_config(root: &Path, database: &Path) -> DaemonConfig {
         let root = root.to_string_lossy().into_owned();
         let database = database.to_string_lossy().into_owned();
@@ -488,6 +556,7 @@ mod tests {
                 wait: true,
                 timeout: Some(5),
                 reopen: false,
+                expect_seq: None,
                 command: None,
             },
             &config,
@@ -496,10 +565,8 @@ mod tests {
         .expect("drain should wait until jobs and Git operations finish");
         updater.join().expect("join fixture updater");
 
-        assert_eq!(
-            result,
-            "opened=true\n排空完成：active_jobs=0、pending_git_operations=0"
-        );
+        assert!(result.starts_with("opened=true\nopened_seq="));
+        assert!(result.ends_with("排空完成：active_jobs=0、pending_git_operations=0"));
         assert!(started.elapsed() >= Duration::from_millis(450));
     }
 
@@ -518,6 +585,7 @@ mod tests {
                 wait: true,
                 timeout: Some(0),
                 reopen: false,
+                expect_seq: None,
                 command: None,
             },
             &test_config(directory.path(), &database),
@@ -554,6 +622,7 @@ mod tests {
                 wait: false,
                 timeout: None,
                 reopen: false,
+                expect_seq: None,
                 command: None,
             },
             &config,
@@ -568,6 +637,7 @@ mod tests {
                 wait: false,
                 timeout: None,
                 reopen: false,
+                expect_seq: None,
                 command: None,
             },
             &config,
@@ -619,6 +689,7 @@ mod tests {
                 wait: false,
                 timeout: None,
                 reopen: true,
+                expect_seq: None,
                 command: None,
             },
             &config,
@@ -686,6 +757,7 @@ mod tests {
                 wait: false,
                 timeout: None,
                 reopen: true,
+                expect_seq: None,
                 command: None,
             },
             &config,
@@ -749,6 +821,7 @@ mod tests {
                 wait: false,
                 timeout: None,
                 reopen: true,
+                expect_seq: None,
                 command: None,
             },
             &config,
@@ -781,6 +854,7 @@ mod tests {
                 wait: false,
                 timeout: None,
                 reopen: false,
+                expect_seq: None,
                 command: None,
             },
             &config,

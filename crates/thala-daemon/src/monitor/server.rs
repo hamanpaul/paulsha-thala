@@ -712,6 +712,54 @@ fn query_with_snapshot_hooks(
     augment_runtime_files(reply, request, state_dir, runtime_root)
 }
 
+fn bounded_recent_closures(
+    connection: &Connection,
+    before: Option<thala_domain::projection::ClosureCursorView>,
+    limit: u32,
+) -> Result<MonitorReply, MonitorError> {
+    use thala_domain::projection::ClosureCursorView;
+    let mut closures = Vec::new();
+    let mut cursor = before;
+    let mut has_more = false;
+    for _ in 0..limit.min(100) {
+        let mut rows =
+            facts::recent_closures(connection, cursor, 1).map_err(|_| MonitorError::Malformed)?;
+        let Some(row) = rows.pop() else { break };
+        let next_cursor = ClosureCursorView {
+            closure_unix: row.closure_unix.unwrap_or(0),
+            closure_seq: row.closure_seq,
+        };
+        closures.push(row);
+        let reply = MonitorReply::RecentClosures {
+            closures: closures.clone(),
+            next: Some(next_cursor),
+        };
+        if serde_json::to_vec(&reply)
+            .map_err(|_| MonitorError::Malformed)?
+            .len()
+            .saturating_add(1)
+            > MAX_JSON_LINE
+        {
+            closures.pop();
+            if closures.is_empty() {
+                return Err(MonitorError::Malformed);
+            }
+            has_more = true;
+            break;
+        }
+        cursor = Some(next_cursor);
+    }
+    if !closures.is_empty() && !has_more {
+        has_more = !facts::recent_closures(connection, cursor, 1)
+            .map_err(|_| MonitorError::Malformed)?
+            .is_empty();
+    }
+    Ok(MonitorReply::RecentClosures {
+        closures,
+        next: if has_more { cursor } else { None },
+    })
+}
+
 fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> MonitorReply {
     match request {
         MonitorQuery::Status { claim } => status(connection, claim.as_ref()),
@@ -751,6 +799,9 @@ fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> Monitor
                 Ok((events, next)) => MonitorReply::Events { events, next },
                 Err(error) => MonitorReply::Error(monitor_error(error)),
             }
+        }
+        MonitorQuery::RecentClosures { limit, before } => {
+            bounded_recent_closures(connection, *before, *limit).unwrap_or_else(MonitorReply::Error)
         }
         MonitorQuery::Subscribe { .. } => MonitorReply::Error(MonitorError::Malformed),
         MonitorQuery::RuntimeStatus => runtime_status(connection),

@@ -16,3 +16,9 @@ Monitor 協定維持版本 3。`runtime_status` 與 `status.runtime` 的 `db_ide
 `status` 的 `closure` 與 `closure_unix` 直接取自 claims 表，與其他狀態位於同一讀取快照。未結案時兩欄均省略；舊資料的結案時間為 NULL 時只省略 `closure_unix`。`closure` 為 done 時含 DoneRecord；reject 時含 reason 與 decided_by。CLI cancel 表示為 reject，且 decided_by 以 `cancel-` 開頭。
 
 consumer 應以 `closure` 有無判斷是否結案。`closed` 與 `view_stale` 仍是 view 的提示，可能落後權威資料。這些欄位均為可選的新增欄位，既有欄位與請求語意不變，因此不提高協定版本。
+
+## 最近結案
+
+`recent_closures` 以 `limit` 與可選的 `before` 查詢 claims 表的結案摘要，與其他查詢相同使用單一讀取快照；未結案的 claim 不列入。依 `closure_unix` 遞減排列，NULL 當作 0，同時間依 `closure_seq` 遞減。`limit` 上限為 100，0 回空頁。回覆大小受 4 MiB JSON 行限制；若需要續頁，`next` 是最後一筆的 `(closure_unix, closure_seq)`，原樣傳入下一次的 `before`；沒有下一頁時省略。單筆無法容納時回傳 `Malformed`。
+
+consumer 可在啟動時以 `recent_closures` 補齊結案資料，之後以 `events` 的 `claim_closed` 通知觸發重新查詢。不同頁各自使用快照；翻頁期間新結案若排序在已讀 cursor 之前，需重新查詢首頁才能看到。

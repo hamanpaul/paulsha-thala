@@ -58,7 +58,7 @@ const CTL: &str = r#"#!/usr/bin/env python3
 import os,sys
 from pathlib import Path
 root=Path(os.environ['THALA_HOST_ROOT']); args=sys.argv[1:]
-with open(root/'calls','a') as f: f.write('ctl '+ ' '.join(args)+'\n')
+with open(root/'calls','a') as f: f.write('ctl '+ ' '.join(args)+' image='+os.environ.get('THALA_IMAGE','')+'\n')
 if args[0] in ('preflight','disk-guard'):
     if os.environ.get('FAIL')=='preflight': print('FAILED preflight'); sys.exit(4)
 elif args[0]=='volume-key': print('OK volume_set=vk-j8 state=complete')
@@ -146,6 +146,21 @@ fn restores_backup_before_replacing_container() {
         calls.contains("volume restore-backup /state/backups/before.sqlite --accept-loss"),
         "{calls}"
     );
+    let restore_call = calls
+        .lines()
+        .find(|line| line.contains("volume restore-backup"))
+        .unwrap();
+    assert!(
+        restore_call
+            .contains("old:image volume restore-backup /state/backups/before.sqlite --accept-loss"),
+        "{restore_call}"
+    );
+    assert!(
+        calls
+            .lines()
+            .any(|line| line.starts_with("ctl up ") && line.ends_with("image=old:image")),
+        "{calls}"
+    );
     assert!(!root.path().join("image-upgrade.json").exists());
     let expected = [
         "ctl exec drain --reason",
@@ -177,6 +192,10 @@ fn refused_inputs_do_not_stop_container() {
             "capture",
             vec!["old:image", "--accept-loss", "--restore-backup"],
         ),
+        (
+            "pending",
+            vec!["old:image", "--accept-loss", "--restore-backup"],
+        ),
     ] {
         let (root, output) = rollback_args(failure, "rb-j8", &args);
         assert_eq!(output.status.code(), Some(3), "{}", combined(&output));
@@ -198,14 +217,17 @@ fn failed_restore_or_start_never_revives_original() {
         );
         if failure == "restore" {
             assert!(!calls.contains("docker rename"), "{calls}");
+            assert!(!calls.contains("ctl up "), "{calls}");
         }
     }
 }
 
 #[test]
 fn stopped_container_requires_restore_mode() {
-    let (_, output) = rollback("stopped", "rb-j8");
+    let (root, output) = rollback("stopped", "rb-j8");
     assert!(output.status.success(), "{}", combined(&output));
+    let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+    assert!(!calls.contains("ctl exec drain --reason"), "{calls}");
     let (_, output) = rollback_args("stopped", "rb-j8", &["old:image", "--accept-loss"]);
     assert_eq!(output.status.code(), Some(3), "{}", combined(&output));
 }

@@ -420,6 +420,117 @@ mod tests {
         assert!(!second.contains("opened_seq="));
     }
 
+    #[test]
+    fn drain_expect_seq_rejects_other_reasons() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let config = test_config(dir.path(), &path);
+        for reason in [DrainReason::Down, DrainReason::HostDisk] {
+            let args = DrainArgs {
+                reason: Some(reason),
+                wait: false,
+                timeout: None,
+                reopen: true,
+                expect_seq: Some(1),
+                command: None,
+            };
+            assert!(matches!(
+                run(&args, &config, &BTreeMap::new()),
+                Err(CliError::Input(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn drain_wait_keeps_original_sequence_after_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let claim = seed_database(&path);
+        let db = open_path(&path).unwrap();
+        insert_active_job(&db, &claim, "runtime-drain");
+        drop(db);
+        let updater_path = path.clone();
+        let updater = thread::spawn(move || {
+            let db = open_path(&updater_path).unwrap();
+            let first = loop {
+                let seq: Option<i64> = db.query_row("SELECT opened_seq FROM dispatch_gates WHERE reason='drain' AND closed_seq IS NULL", [], |r| r.get(0)).optional().unwrap();
+                if let Some(seq) = seq {
+                    break seq;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            set_dispatch_gate(&db, DispatchGateReason::Drain, "operator", "test", false).unwrap();
+            set_dispatch_gate(&db, DispatchGateReason::Drain, "operator", "test", true).unwrap();
+            let second: i64 = db.query_row("SELECT opened_seq FROM dispatch_gates WHERE reason='drain' AND closed_seq IS NULL", [], |r| r.get(0)).unwrap();
+            assert_ne!(first, second);
+            db.execute(
+                "UPDATE jobs SET state='terminal' WHERE job_id='drain-running' AND attempt=1",
+                [],
+            )
+            .unwrap();
+            first
+        });
+        let args = DrainArgs {
+            reason: None,
+            wait: true,
+            timeout: Some(5),
+            reopen: false,
+            expect_seq: None,
+            command: None,
+        };
+        let output = run(&args, &test_config(dir.path(), &path), &BTreeMap::new()).unwrap();
+        let first = updater.join().unwrap();
+        assert!(output.starts_with(&format!("opened=true\nopened_seq={first}\n")));
+    }
+
+    #[test]
+    fn drain_reopen_checks_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        seed_database(&path);
+        let db = open_path(&path).unwrap();
+        let pid = std::process::id();
+        let start = crate::platform::process_start_time(pid).unwrap();
+        db.execute("INSERT INTO runtime_instances(runtime_instance_id, source, epoch, created_unix, created_seq) VALUES ('runtime-current', 'injected', 'epoch-current', 1, 100)", []).unwrap();
+        let seq = thala_store::write::set_dispatch_gate_checked_opened(
+            &db,
+            DispatchGateReason::Drain,
+            "operator",
+            "test",
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        std::fs::write(dir.path().join("core-runtime.json"), serde_json::json!({"runtime_instance_id":"runtime-current", "pid":pid, "process_start_time":start}).to_string()).unwrap();
+        let config = test_config(dir.path(), &path);
+        let mut args = DrainArgs {
+            reason: None,
+            wait: false,
+            timeout: None,
+            reopen: true,
+            expect_seq: Some(seq + 1),
+            command: None,
+        };
+        assert!(matches!(
+            run(&args, &config, &BTreeMap::new()),
+            Err(CliError::Rejected("gate 身分不符"))
+        ));
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM dispatch_gates WHERE closed_seq IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        args.expect_seq = Some(seq);
+        run(&args, &config, &BTreeMap::new()).unwrap();
+        assert!(matches!(
+            run(&args, &config, &BTreeMap::new()),
+            Err(CliError::Rejected("gate 身分不符"))
+        ));
+    }
+
     fn test_config(root: &Path, database: &Path) -> DaemonConfig {
         let root = root.to_string_lossy().into_owned();
         let database = database.to_string_lossy().into_owned();

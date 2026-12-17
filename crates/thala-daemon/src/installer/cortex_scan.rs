@@ -97,6 +97,14 @@ pub struct CortexUndecidedRecord {
     pub basis: String,
 }
 
+/// owner 對特定 run 與證據的裁決綁定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CortexOwnerRulingRecord {
+    pub ruling: String,
+    pub run_id: String,
+    pub retire_evidence_sha256: String,
+}
+
 /// 一個 authority 根的掃描結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CortexScanView {
@@ -106,6 +114,8 @@ pub struct CortexScanView {
     pub reject_works: usize,
     pub undecided: Vec<CortexUndecidedRecord>,
     pub active_attempt_job_ids: Vec<String>,
+    pub owner_rulings_applied: Vec<CortexOwnerRulingRecord>,
+    pub owner_rulings_unused: Vec<CortexOwnerRulingRecord>,
 }
 
 impl CortexScanView {
@@ -281,7 +291,7 @@ fn parse_run(path: &Path, w: &Value) -> Result<Run, CortexScanError> {
 /// 單一 run 的結案證據判定。
 enum RunEvidence {
     Abandon,
-    RetireOnly,
+    RetireOnly(Vec<String>),
     None,
     Invalid(String),
 }
@@ -370,7 +380,7 @@ fn check_abandon(root: &Path, name: &str, run: &Run) -> Result<(), String> {
     Ok(())
 }
 
-fn check_retire(root: &Path, name: &str, run: &Run) -> Result<(), String> {
+fn check_retire(root: &Path, name: &str, run: &Run) -> Result<String, String> {
     let p = root.join("evidence").join(RETIRE_DIR).join(name);
     let label = format!("{RETIRE_DIR}/{name}");
     let v = read_json_object(&p, &label)?;
@@ -381,12 +391,13 @@ fn check_retire(root: &Path, name: &str, run: &Run) -> Result<(), String> {
     {
         return Err(format!("{label} 的 schema 不符"));
     }
-    check_binding(&v, run, &label)
+    check_binding(&v, run, &label)?;
+    Ok(canonical_json_hash(&v))
 }
 
 /// 回傳 (結案證據判定, 流程證據筆數)。
 fn run_evidence(root: &Path, run: &Run) -> (RunEvidence, usize) {
-    let (mut abandon, mut retire, mut flow) = (false, false, 0usize);
+    let (mut abandon, mut retire, mut flow) = (false, Vec::new(), 0usize);
     let mut invalid: Option<String> = None;
     for r in &run.evidence_refs {
         let Some((dir, name)) = split_ref(r) else {
@@ -395,7 +406,7 @@ fn run_evidence(root: &Path, run: &Run) -> (RunEvidence, usize) {
         };
         let res = match dir.as_str() {
             ABANDON_DIR => check_abandon(root, &name, run).map(|()| abandon = true),
-            RETIRE_DIR => check_retire(root, &name, run).map(|()| retire = true),
+            RETIRE_DIR => check_retire(root, &name, run).map(|hash| retire.push(hash)),
             _ => {
                 flow += 1;
                 continue;
@@ -409,8 +420,8 @@ fn run_evidence(root: &Path, run: &Run) -> (RunEvidence, usize) {
         RunEvidence::Abandon
     } else if let Some(e) = invalid {
         RunEvidence::Invalid(e)
-    } else if retire {
-        RunEvidence::RetireOnly
+    } else if !retire.is_empty() {
+        RunEvidence::RetireOnly(retire)
     } else {
         RunEvidence::None
     };
@@ -481,7 +492,12 @@ enum Projection {
     Undecided(CortexUndecidedRecord),
 }
 
-fn project_work(root: &Path, runs: &[&Run]) -> Projection {
+fn project_work(
+    root: &Path,
+    runs: &[&Run],
+    rulings: &mut Vec<CortexOwnerRulingRecord>,
+    applied: &mut Vec<CortexOwnerRulingRecord>,
+) -> Projection {
     let ongoing: Vec<String> = runs
         .iter()
         .filter(|r| r.status == "ongoing")
@@ -519,7 +535,7 @@ fn project_work(root: &Path, runs: &[&Run]) -> Projection {
                 RunEvidence::Invalid(e) => {
                     (3, CortexUndecidedReason::PredecessorEvidenceInvalid, e)
                 }
-                RunEvidence::RetireOnly => (
+                RunEvidence::RetireOnly(_) => (
                     2,
                     CortexUndecidedReason::PredecessorRetireOnly,
                     "前代只有 retire-delivered 證據".into(),
@@ -568,10 +584,19 @@ fn project_work(root: &Path, runs: &[&Run]) -> Projection {
             }
             return Projection::Reject;
         }
-        RunEvidence::RetireOnly => (
-            CortexUndecidedReason::RetireOnly,
-            "只有 retire-delivered 證據，不是完成證據".to_string(),
-        ),
+        RunEvidence::RetireOnly(hashes) => {
+            if let Some(index) = rulings
+                .iter()
+                .position(|r| r.run_id == last.run_id && hashes.contains(&r.retire_evidence_sha256))
+            {
+                applied.push(rulings.remove(index));
+                return Projection::Reject;
+            }
+            (
+                CortexUndecidedReason::RetireOnly,
+                "只有 retire-delivered 證據，不是完成證據".to_string(),
+            )
+        }
         RunEvidence::None => (
             CortexUndecidedReason::NoEvidence,
             "沒有結案證據".to_string(),
@@ -606,6 +631,27 @@ fn completion_names(root: &Path) -> Result<Vec<String>, CortexScanError> {
 
 /// 掃描一個 authority 根（coordinator 目錄）。
 pub fn scan_cortex_root(root: &Path) -> Result<CortexScanView, CortexScanError> {
+    scan_cortex_root_with_rulings(root, &[])
+}
+
+/// 帶入逐筆 owner 裁決並稽核實際套用的綁定。
+pub fn scan_cortex_root_with_rulings(
+    root: &Path,
+    rulings: &[CortexOwnerRulingRecord],
+) -> Result<CortexScanView, CortexScanError> {
+    let mut seen = std::collections::HashSet::new();
+    for r in rulings {
+        if r.run_id.is_empty()
+            || r.retire_evidence_sha256.len() != 64
+            || !r
+                .retire_evidence_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !seen.insert(&r.run_id)
+        {
+            return err(root, "owner 裁決綁定格式錯誤或 run_id 重複");
+        }
+    }
     let jp = root.join("jobs.json");
     let bytes = fs::read(&jp).map_err(|e| CortexScanError {
         path: jp.clone(),
@@ -646,6 +692,8 @@ pub fn scan_cortex_root(root: &Path) -> Result<CortexScanView, CortexScanError> 
         reject_works: 0,
         undecided: Vec::new(),
         active_attempt_job_ids: Vec::new(),
+        owner_rulings_applied: Vec::new(),
+        owner_rulings_unused: rulings.to_vec(),
     };
 
     for j in jobs {
@@ -672,13 +720,20 @@ pub fn scan_cortex_root(root: &Path) -> Result<CortexScanView, CortexScanError> 
         }
     }
     for (_, g) in &groups {
-        match project_work(root, g) {
+        match project_work(
+            root,
+            g,
+            &mut view.owner_rulings_unused,
+            &mut view.owner_rulings_applied,
+        ) {
             Projection::Done => view.done_works += 1,
             Projection::Reject => view.reject_works += 1,
             Projection::Undecided(u) => view.undecided.push(u),
         }
     }
 
+    view.owner_rulings_applied
+        .sort_by(|a, b| a.run_id.cmp(&b.run_id));
     let names = completion_names(root)?;
     for s in slices {
         let sid = str_field(&jp, s, "slice", "slice_id")?;

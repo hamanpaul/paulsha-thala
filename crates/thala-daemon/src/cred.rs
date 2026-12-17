@@ -487,6 +487,59 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn same_uid_sync_rejects_before_changing_cache() {
+        if crate::platform::unix::is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("source");
+        let cache = root.join("cache");
+        fs::create_dir_all(source.join("jev")).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(source.join("jev/key"), b"synthetic").unwrap();
+        fs::write(source.join("other"), b"new").unwrap();
+        fs::write(cache.join("existing"), b"old").unwrap();
+        let mut paths = crate::config::runtime_paths_from(&source, root);
+        paths.credential_source_dir = source.to_string_lossy().into_owned();
+        paths.credential_cache_dir = cache.to_string_lossy().into_owned();
+        let tables = crate::agents::load_harness_command_tables(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness"
+        ))
+        .unwrap();
+        let mut config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": paths, "repo_dir": root, "harness_tables": tables,
+            "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
+            "discovery_concurrency": 2, "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 1,
+            "kill_grace_secs": 1, "retention_secs": 3600, "tick_interval_ms": 10,
+            "worktree_capacity": 2, "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
+        }))
+        .unwrap();
+        config.managed_release = true;
+        let error = super::sync_config(&config).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(cache.join("existing")).unwrap(), b"old");
+        assert!(!cache.join("other").exists());
+        assert!(!cache.join("jev").exists());
+        fs::remove_dir_all(source.join("jev")).unwrap();
+        super::sync_config(&config).unwrap();
+        assert_eq!(fs::read(cache.join("other")).unwrap(), b"new");
+        fs::create_dir(source.join("jev")).unwrap();
+        fs::write(source.join("jev/key"), b"synthetic").unwrap();
+        config.deployment = crate::config::DeploymentKind::Container;
+        super::sync_config(&config).unwrap();
+        assert!(cache.join("jev/key").is_file());
+        config.deployment = crate::config::DeploymentKind::Local;
+        config.managed_release = false;
+        super::sync_config(&config).unwrap();
+        assert!(!cache.join("jev").exists());
+    }
+
     #[test]
     fn launch_copy_waits_for_complete_generation() {
         let temp = tempfile::tempdir().unwrap();

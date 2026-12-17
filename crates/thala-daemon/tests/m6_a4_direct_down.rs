@@ -14,7 +14,7 @@ fn fixture() -> Fixture {
     fs::write(p.join("daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}","state_db":"{0}/state.db","runtime_root":"{0}","release_root":"{0}"}},"repo_dir":"{0}","docker_api_reachable_ack":true}}"#, p.display())).unwrap();
     executable(
         &p.join("fakebin/systemctl"),
-        &format!("#!/bin/sh\necho \"$*\" >> '{0}/systemctl'\ncase \"$2\" in show) case \"$4\" in ActiveState) echo inactive;; *) echo /unit;; esac;; is-active) echo inactive; exit 3;; stop) test ! -e '{0}/stop-fail';; esac\n", p.display()),
+        &format!("#!/bin/sh\necho \"$*\" >> '{0}/systemctl'\ncase \"$2\" in kill) test ! -e '{0}/kill-fail';; show) test ! -e '{0}/slow-show' || sleep 2; case \"$4\" in ActiveState) echo inactive;; *) echo /unit;; esac;; is-active) echo inactive; exit 3;; stop) test ! -e '{0}/slow-stop' || sleep 2; test ! -e '{0}/stop-fail';; esac\n", p.display()),
     );
     executable(&p.join("program/bin/thala"), &format!("#!/bin/sh\necho \"$*\" >> '{0}/calls'\ncase \"$*\" in 'drain --reason down') echo opened=true; test ! -e '{0}/drain-fail';; 'drain status --json') if test -e '{0}/busy'; then echo '{{\"active_jobs\":1}}'; elif test -e '{0}/release'; then echo '{{\"gates\":[{{\"reason\":\"release_switch\",\"closed_seq\":null}}]}}'; else echo '{{}}'; fi;; esac\n", p.display()));
     f
@@ -85,4 +85,25 @@ fn crash_kills_before_stop_and_restart_starts() {
     assert!(o.status.success(), "{}", output(&o));
     assert!(system(&f).contains("--user start"));
     assert!(f.calls().contains("health"));
+}
+
+#[test]
+fn crash_continues_after_kill_failure() {
+    let f = fixture();
+    fs::write(f.tmp.path().join("kill-fail"), "").unwrap();
+    let o = run(&f, &["down", "--crash"]);
+    assert!(o.status.success(), "{}", output(&o));
+    assert!(system(&f).contains("--user stop"));
+    assert!(output(&o).contains("kill"));
+}
+
+#[test]
+fn stop_deadline_includes_stop_and_queries() {
+    for marker in ["slow-stop", "slow-show"] {
+        let f = fixture();
+        fs::write(f.tmp.path().join(marker), "").unwrap();
+        let o = run(&f, &["down"]);
+        assert_eq!(o.status.code(), Some(5), "{marker}: {}", output(&o));
+        assert!(f.calls().contains("drain --reopen --reason down"));
+    }
 }

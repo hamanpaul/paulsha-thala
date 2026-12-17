@@ -96,11 +96,13 @@ thala_ctl_direct_down() {
   thala_ctl_down_drain "$crash"
   if (( crash )); then
     if ! thala_ctl_direct_systemctl kill -s KILL "$THALA_DIRECT_UNIT" >/dev/null 2>&1; then
-      if (( opened )); then thala_ctl_exec_raw drain --reopen --reason down >/dev/null || true; fi
-      thala_ctl_failed "將以 C8-C 語意處理執行中 job；systemctl kill 失敗"
+      printf 'systemctl kill 失敗；繼續確認停止結果\n' >&2
     fi
   fi
-  if ! thala_ctl_direct_systemctl stop "$THALA_DIRECT_UNIT" >/dev/null 2>&1 || ! thala_ctl_direct_wait_stopped; then
+  local timeout="${THALA_STOP_TIMEOUT_SECS:-120}" stop_deadline
+  [[ "$timeout" =~ ^[0-9]+$ ]] || thala_ctl_timeout "停止 unit 逾時設定無效"
+  stop_deadline=$((SECONDS + timeout))
+  if ! thala_ctl_direct_systemctl_until stop "$THALA_DIRECT_UNIT" >/dev/null 2>&1 || ! thala_ctl_direct_wait_stopped; then
     if (( opened )); then thala_ctl_exec_raw drain --reopen --reason down >/dev/null || true; fi
     if (( crash )); then thala_ctl_timeout "將以 C8-C 語意處理執行中 job；停止 unit 失敗或逾時"; fi
     thala_ctl_timeout "停止 unit 失敗或逾時"

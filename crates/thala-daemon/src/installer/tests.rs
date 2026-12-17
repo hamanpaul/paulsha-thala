@@ -820,7 +820,8 @@ fn c9_disable_and_reenable_entrypoints_called_once_per_step() {
         })
     );
     assert_eq!(&*recorded.calls.borrow(), &["scan", "fence", "probes"]);
-    assert!(e.abort().unwrap().aborted);
+    let mut run = e.abort().unwrap();
+    assert!(run.aborted);
     assert_eq!(
         recorded
             .calls
@@ -830,11 +831,11 @@ fn c9_disable_and_reenable_entrypoints_called_once_per_step() {
             .count(),
         1
     );
-    let mut run = fresh_run();
+    run.aborted = false;
     run.deletion_started = true;
     run.stopped = Some(InstallerStopReason::InstallFailed);
     e.save(&mut run).unwrap();
-    assert!(e.abort().is_err());
+    assert!(e.abort().unwrap_err().to_string().contains("刪除已開始"));
     assert_eq!(
         recorded
             .calls

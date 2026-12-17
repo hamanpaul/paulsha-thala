@@ -100,7 +100,7 @@ impl FixtureLegacy {
 }
 
 impl LegacyAdapterPort for FixtureLegacy {
-    fn establish_fence(&self) -> Result<(), InstallerError> {
+    fn disable_entrypoints(&self) -> Result<(), InstallerError> {
         let _lock = self.lock()?;
         self.touch("fence")
     }
@@ -192,7 +192,7 @@ impl LegacyAdapterPort for FixtureLegacy {
         }
         Ok(true)
     }
-    fn lift_fence_and_reenable(&self) -> Result<(), InstallerError> {
+    fn reenable_entrypoints(&self) -> Result<(), InstallerError> {
         let _lock = self.lock()?;
         self.unlink("stop")?;
         self.unlink("restart-seen")?;

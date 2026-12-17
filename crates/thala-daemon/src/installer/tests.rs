@@ -269,7 +269,7 @@ fn c9_r1_claim_created_before_fence_detected_by_second_scan_stop() {
 #[test]
 fn c9_r1_claim_create_after_fence_fails_closed() {
     let (_dir, legacy, _target, root) = setup();
-    legacy.establish_fence().unwrap();
+    legacy.disable_entrypoints().unwrap();
     let before = digest(&root);
     for surface in ["intake", "control", "scheduler", "writer"] {
         assert!(!fixture_mutate(&root, surface, false).unwrap());
@@ -279,7 +279,7 @@ fn c9_r1_claim_create_after_fence_fails_closed() {
 #[test]
 fn c9_r2_writer_restart_after_fence_blocked_and_delete_refused() {
     let (dir, legacy, target, root) = setup();
-    legacy.establish_fence().unwrap();
+    legacy.disable_entrypoints().unwrap();
     assert!(!fixture_mutate(&root, "scheduler", false).unwrap());
     fs::write(root.join("supervisor-enabled"), b"1").unwrap();
     fs::write(root.join("supervisor-resists-stop"), b"1").unwrap();
@@ -395,7 +395,7 @@ fn c9_adapter_refuses_path_outside_declared_root() {
     fs::write(outside.join("keep"), b"unchanged").unwrap();
     fs::remove_dir_all(root.join("workspace")).unwrap();
     std::os::unix::fs::symlink(&outside, root.join("workspace")).unwrap();
-    legacy.establish_fence().unwrap();
+    legacy.disable_entrypoints().unwrap();
     legacy.stop_and_disable().unwrap();
     assert!(matches!(
         legacy.remove_all(),
@@ -742,9 +742,9 @@ impl Recorded<'_> {
     }
 }
 impl LegacyAdapterPort for Recorded<'_> {
-    fn establish_fence(&self) -> Result<(), InstallerError> {
+    fn disable_entrypoints(&self) -> Result<(), InstallerError> {
         self.call("fence")?;
-        self.legacy.establish_fence()
+        self.legacy.disable_entrypoints()
     }
     fn probe_surfaces(&self) -> Result<Vec<(String, bool)>, InstallerError> {
         self.call("probes")?;
@@ -791,13 +791,59 @@ impl LegacyAdapterPort for Recorded<'_> {
         self.call("absent")?;
         self.legacy.verify_absent()
     }
-    fn lift_fence_and_reenable(&self) -> Result<(), InstallerError> {
+    fn reenable_entrypoints(&self) -> Result<(), InstallerError> {
         self.call("lift")?;
-        self.legacy.lift_fence_and_reenable()
+        self.legacy.reenable_entrypoints()
     }
     fn restart_period_secs(&self) -> u64 {
         self.legacy.restart_period_secs()
     }
+}
+
+#[test]
+fn c9_disable_and_reenable_entrypoints_called_once_per_step() {
+    let (dir, legacy, target, root) = setup();
+    let state = dir.path().join("installer");
+    fs::write(root.join("bypass-control"), b"1").unwrap();
+    let recorded = Recorded {
+        legacy: &legacy,
+        state: state.clone(),
+        calls: RefCell::default(),
+        fault: None,
+    };
+    let mut e = engine(&state, &recorded, &target);
+    let run = e.execute(false, false).unwrap();
+    assert_eq!(
+        run.stopped,
+        Some(InstallerStopReason::FenceIneffective {
+            surface: "control".into()
+        })
+    );
+    assert_eq!(&*recorded.calls.borrow(), &["scan", "fence", "probes"]);
+    assert!(e.abort().unwrap().aborted);
+    assert_eq!(
+        recorded
+            .calls
+            .borrow()
+            .iter()
+            .filter(|c| **c == "lift")
+            .count(),
+        1
+    );
+    let mut run = fresh_run();
+    run.deletion_started = true;
+    run.stopped = Some(InstallerStopReason::InstallFailed);
+    e.save(&mut run).unwrap();
+    assert!(e.abort().is_err());
+    assert_eq!(
+        recorded
+            .calls
+            .borrow()
+            .iter()
+            .filter(|c| **c == "lift")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -856,7 +902,7 @@ fn c9_adapter_refuses_path_outside_declared_root_surface_symlinks() {
         } else {
             fs::remove_dir(root.join(format!("runtime/{surface}"))).unwrap();
             std::os::unix::fs::symlink(&outside, root.join(format!("runtime/{surface}"))).unwrap();
-            legacy.establish_fence().unwrap();
+            legacy.disable_entrypoints().unwrap();
             let process_root = root.clone();
             let (result_tx, result_rx) = std::sync::mpsc::channel();
             let process = std::thread::spawn(move || {

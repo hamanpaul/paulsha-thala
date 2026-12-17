@@ -26,3 +26,7 @@ consumer 可在啟動時以 `recent_closures` 補齊結案資料，之後以 `ev
 ### Job 結果入庫時間
 
 Job inspect 的選用欄位 `terminal_unix` 是 Core 收取結果並入庫時，以 daemon 時鐘記錄的 Unix 秒數；它不是 agent 實際退出時間。只有資料庫有 state witness 時才寫入，沒有對應紀錄時省略。`runtime.launched_unix` 則記錄執行啟動時間，兩者用途不同。
+
+### 終態通知的 job
+
+`job_terminal_collected` 通知可能包含 `job`（job ID 與 attempt）；舊通知或找不到結果時會省略。查詢以同一 claim 的 `job_results` 中不超過通知 `facts_seq` 的最大 `result_seq` 反查。這依賴每次收取交易只寫入一筆 `job_results`，且結果與通知在同一交易寫入。通知仍只是提示，不是 authority；消費者應查詢持久事實確認狀態。

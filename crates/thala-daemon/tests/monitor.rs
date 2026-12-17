@@ -222,6 +222,7 @@ mod linux_monitor {
                 kind: NotificationKind::ClaimSubmitted,
                 facts_seq: Seq(9),
                 created_at_core: Some(1_800_000_000),
+                job: None,
             };
             send_retry_reply(&mut retry, &MonitorReply::Event(event.clone()));
             drop(retry);

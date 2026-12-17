@@ -391,10 +391,13 @@ fn owner_ruling_binds_valid_retire_evidence() {
     write_doc(t.path(), &doc(vec![run.clone()], vec![], vec![]));
     let baseline = scan_cortex_root(t.path()).unwrap();
     assert_eq!(codes(&baseline), ["retire_only"]);
-    let view = scan_cortex_root_with_rulings(t.path(), &[ruling.clone()]).unwrap();
+    let view = scan_cortex_root_with_rulings(t.path(), std::slice::from_ref(&ruling)).unwrap();
     assert_eq!(view.reject_works, 1);
     assert!(view.undecided.is_empty());
-    assert_eq!(view.owner_rulings_applied, [ruling.clone()]);
+    assert_eq!(
+        view.owner_rulings_applied.as_slice(),
+        std::slice::from_ref(&ruling)
+    );
     for changed in [
         CortexOwnerRulingRecord {
             run_id: "other".into(),
@@ -405,7 +408,7 @@ fn owner_ruling_binds_valid_retire_evidence() {
             ..ruling.clone()
         },
     ] {
-        let view = scan_cortex_root_with_rulings(t.path(), &[changed.clone()]).unwrap();
+        let view = scan_cortex_root_with_rulings(t.path(), std::slice::from_ref(&changed)).unwrap();
         assert_eq!(codes(&view), ["retire_only"]);
         assert_eq!(view.owner_rulings_unused, [changed]);
     }
@@ -435,8 +438,12 @@ fn owner_ruling_binds_valid_retire_evidence() {
     ] {
         write_doc(t.path(), &doc(runs, vec![], vec![]));
         let plain = scan_cortex_root(t.path()).unwrap();
-        let mut bound = scan_cortex_root_with_rulings(t.path(), &[ruling.clone()]).unwrap();
-        assert_eq!(bound.owner_rulings_unused, [ruling.clone()]);
+        let mut bound =
+            scan_cortex_root_with_rulings(t.path(), std::slice::from_ref(&ruling)).unwrap();
+        assert_eq!(
+            bound.owner_rulings_unused.as_slice(),
+            std::slice::from_ref(&ruling)
+        );
         bound.owner_rulings_unused.clear();
         assert_eq!(plain, bound);
     }

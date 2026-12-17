@@ -2387,6 +2387,66 @@ mod cc1d_claim_id_tests {
         .expect("test daemon config")
     }
 
+    #[test]
+    fn smoke_record_matches_builtin_and_only_changes_uid_authorization() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = empty_state_config(root.path());
+        for repo in ["", "example"] {
+            config.repo_id = repo.into();
+            let builtin =
+                serde_json::to_value(builtin_smoke_record(&config, "claim-1").unwrap()).unwrap();
+            let mut opted_in =
+                serde_json::to_value(smoke_submit_record(repo, "claim-1", true).unwrap()).unwrap();
+            let ordinary =
+                serde_json::to_value(smoke_submit_record(repo, "claim-1", false).unwrap()).unwrap();
+            assert_eq!(builtin, ordinary);
+            assert_eq!(opted_in["authorization"]["same_uid_opt_in"], true);
+            opted_in["authorization"]
+                .as_object_mut()
+                .unwrap()
+                .remove("same_uid_opt_in");
+            assert_eq!(opted_in, ordinary);
+        }
+    }
+
+    #[cfg(all(unix, feature = "test-support"))]
+    #[test]
+    fn prepared_smoke_record_is_idempotent_in_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = crate::installer::smoke_submit::prepare_smoke_submit(
+            dir.path(),
+            "repo",
+            "claim-1",
+            true,
+        )
+        .unwrap();
+        let record: SubmitRecord =
+            serde_json::from_slice(&std::fs::read(prepared.path).unwrap()).unwrap();
+        let workflow = built_in_workflow(&record.workflow).unwrap();
+        let connection = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+        thala_store::write::set_dispatch_gate(
+            &connection,
+            thala_domain::release::DispatchGateReason::IntakeClosed,
+            "installer",
+            "test",
+            true,
+        )
+        .unwrap();
+        thala_store::write::submit_smoke_claim(&connection, &record, &workflow).unwrap();
+        thala_store::write::submit_smoke_claim(&connection, &record, &workflow).unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM claims", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(record.authorization.same_uid_opt_in);
+        let mut changed = record.clone();
+        changed.authorization.same_uid_opt_in = false;
+        assert!(thala_store::write::submit_smoke_claim(&connection, &changed, &workflow).is_err());
+    }
+
     fn status_result(root: &Path, claim: &str) -> Result<String, CliError> {
         let parsed = Cli::try_parse_from(["thala", "status", "--claim", claim])
             .expect("status CLI arguments parse");

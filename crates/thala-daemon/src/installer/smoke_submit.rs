@@ -6,7 +6,7 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-pub struct PreparedSmokeSubmit {
+pub struct PreparedSmokeSubmitRecord {
     pub path: PathBuf,
     pub sha256: String,
 }
@@ -32,6 +32,8 @@ fn read_file(path: &Path) -> Result<Vec<u8>, InstallerError> {
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+
+pub use PreparedSmokeSubmitRecord as PreparedSmokeSubmit;
 
 pub fn prepare_smoke_submit(
     state: &Path,
@@ -73,7 +75,7 @@ pub fn prepare_smoke_submit(
             "smoke 提交內容與既有檔案不符".into(),
         ));
     }
-    Ok(PreparedSmokeSubmit {
+    Ok(PreparedSmokeSubmitRecord {
         path,
         sha256: digest(&bytes),
     })

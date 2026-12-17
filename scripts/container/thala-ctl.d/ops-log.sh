@@ -605,8 +605,12 @@ PY
   local op_id="${captured%%$'\n'*}"
   local head="${captured#*$'\n'}"
   head="${head%%$'\n'*}"
-  # 追加後立刻簽收。沒有能力 token 則記待簽並繼續；其他失敗不執行原命令。
-  thala_ctl_ops_receipt_or_defer "$op_id" "$head"
+  # 直接還原必須先檢查服務及指定的程式根目錄，且不能呼叫預設 runtime。
+  if thala_ctl_is_direct && [[ "$cmd" == restore-backup ]]; then
+    thala_ctl_ops_append_pending "$op_id" "$head"
+  else
+    thala_ctl_ops_receipt_or_defer "$op_id" "$head"
+  fi
 
   # 3. 對 exec 類命令以環境變數帶入 THALA_OP_ID
   if [[ "$cmd" == "exec" || "$cmd" == "exec-root" ]]; then

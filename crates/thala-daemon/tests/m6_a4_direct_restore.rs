@@ -58,7 +58,7 @@ fn restore_states_and_arguments() {
     }
     system(&f, "unknown", 1);
     assert!(status(&f, &["restore-backup", "a.sqlite"], 4).contains("FAILED"));
-    assert!(!f.calls().contains("volume restore-backup"));
+    assert!(f.calls().is_empty(), "unexpected thala calls: {}", f.calls());
     for state in ["failed", "inactive"] {
         system(&f, state, if state == "failed" { 3 } else { 0 });
         assert!(status(&f, &["restore-backup", "a.sqlite"], 0).contains("OK"));
@@ -82,7 +82,7 @@ fn restore_binary_environment_and_pointer() {
             .unwrap();
         assert_eq!(out.status.code(), Some(3));
     }
-    assert!(!f.calls().contains("volume restore-backup"));
+    assert!(f.calls().is_empty(), "unexpected thala calls: {}", f.calls());
     assert!(!root.join("args").exists());
     let run = |code: &str| {
         f.command(&["restore-backup", "a.sqlite", "--accept-loss"])
@@ -109,5 +109,5 @@ fn restore_binary_environment_and_pointer() {
         fs::read_link(root.join("current")).unwrap().to_str(),
         Some("release-a")
     );
-    assert!(!f.calls().contains("volume restore-backup"));
+    assert!(f.calls().is_empty(), "unexpected thala calls: {}", f.calls());
 }

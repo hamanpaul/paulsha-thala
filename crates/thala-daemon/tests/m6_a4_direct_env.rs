@@ -124,6 +124,44 @@ fn write_check_and_help() {
 }
 
 #[test]
+fn write_enforces_private_permissions() {
+    let f = Fixture::new();
+    let output = Command::new("sh")
+        .args(["-c", "umask 777; exec python3 -I \"$@\"", "sh"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/direct/ctl-env.py"
+        ))
+        .args(["write", "--config"])
+        .arg(&f.config)
+        .arg("--runtimes-dir")
+        .arg(&f.runtimes)
+        .arg("--systemctl")
+        .arg(&f.systemctl)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::metadata(f.env()).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    fs::set_permissions(f.env(), fs::Permissions::from_mode(0o644)).unwrap();
+    let modified = fs::metadata(f.env()).unwrap().modified().unwrap();
+    let output = f.run("write", &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("權限"));
+    assert_eq!(fs::metadata(f.env()).unwrap().modified().unwrap(), modified);
+    assert_eq!(
+        fs::metadata(f.env()).unwrap().permissions().mode() & 0o7777,
+        0o644
+    );
+}
+
+#[test]
 fn rejects_inconsistent_inputs() {
     let f = Fixture::new();
     let program = format!("{}/current/thala", f.runtimes.display());

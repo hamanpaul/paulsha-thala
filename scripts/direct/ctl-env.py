@@ -83,6 +83,8 @@ def main():
         try:
             with open(output, "rb") as existing:
                 matches = existing.read() == content
+                if args.command == "write" and matches and stat.S_IMODE(os.fstat(existing.fileno()).st_mode) != 0o600:
+                    fail("env 檔權限不符，必須為 0600")
         except FileNotFoundError:
             matches = False
         if args.command == "check":
@@ -93,6 +95,7 @@ def main():
             fd, temporary = tempfile.mkstemp(prefix=".ctl-env-", dir=directory)
             try:
                 with os.fdopen(fd, "wb") as target:
+                    os.fchmod(target.fileno(), 0o600)
                     target.write(content)
                 os.replace(temporary, output)
             finally:

@@ -52,6 +52,10 @@ fn restore_states_and_arguments() {
         system(&f, state, 0);
         assert!(status(&f, &["restore-backup", "a.sqlite"], 3).contains("REFUSED"));
     }
+    for state in ["activating", "deactivating"] {
+        system(&f, state, 3);
+        assert!(status(&f, &["restore-backup", "a.sqlite"], 3).contains("REFUSED"));
+    }
     system(&f, "unknown", 1);
     assert!(status(&f, &["restore-backup", "a.sqlite"], 4).contains("FAILED"));
     assert!(!f.calls().contains("volume restore-backup"));

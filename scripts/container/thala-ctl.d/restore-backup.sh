@@ -41,7 +41,7 @@ thala_ctl_direct_restore_backup() {
   fi
   state=$(thala_ctl_direct_systemctl is-active "$THALA_DIRECT_UNIT" 2>/dev/null) || status=$?
   case "$state:$status" in
-    active:0|activating:0|reloading:0|deactivating:0) echo 'REFUSED 服務仍在執行；請先停止' >&2; return 3 ;;
+    active:0|active:3|activating:0|activating:3|reloading:0|reloading:3|deactivating:0|deactivating:3) echo 'REFUSED 服務仍在執行；請先停止' >&2; return 3 ;;
     inactive:3|failed:3|inactive:0|failed:0) ;;
     *) echo 'FAILED 無法確認服務已停止' >&2; return 4 ;;
   esac

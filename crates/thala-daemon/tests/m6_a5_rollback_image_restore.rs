@@ -46,7 +46,9 @@ elif args[0]=='run' and 'cat' in args: print('{"release":"0123456789abcdef"}')
 elif args[0]=='run':
     if os.environ.get('FAIL')=='restore': sys.exit(4)
     print('restore details')
-elif args[0]=='exec' and 'release' in args: print('{"current":"0123456789abcdef","promotion":null}'); sys.exit(100)
+elif args[0]=='exec' and 'release' in args:
+    if os.environ.get('FAIL')=='settle': print('{"current":"different","promotion":"refused"}'); sys.exit(100)
+    print('{"current":"0123456789abcdef","promotion":null}'); sys.exit(100)
 elif args[0]=='exec' and 'status' in args: print('{"gates":[]}'); sys.exit(100)
 # M5 v8：rollback 停止容器前的共用物件權限正規化（thala_ctl_normalize_shared_objects）；其他 exec 仍視為未預期。
 elif args[0]=='exec' and 'thala-normalize' in args: print('normalized=0')
@@ -137,6 +139,25 @@ fn restores_backup_before_replacing_container() {
         "{calls}"
     );
     assert!(!root.path().join("image-upgrade.json").exists());
+    let expected = [
+        "ctl exec drain --reason",
+        "docker stop",
+        "volume restore-backup",
+        "docker rename",
+        "ctl up",
+        "release status",
+        "ctl exec doctor --strict",
+        "ctl exec drain --reopen",
+        "docker rm thala-runtime-rollback-previous",
+    ];
+    let mut pos = 0;
+    for part in expected {
+        pos += calls[pos..]
+            .find(part)
+            .unwrap_or_else(|| panic!("缺少 {part}: {calls}"))
+            + part.len();
+    }
+    assert!(calls.contains("-e USER=operator"), "{calls}");
 }
 
 #[test]
@@ -158,7 +179,7 @@ fn refused_inputs_do_not_stop_container() {
 
 #[test]
 fn failed_restore_or_start_never_revives_original() {
-    for failure in ["restore", "up"] {
+    for failure in ["restore", "up", "settle"] {
         let (root, output) = rollback(failure, "rb-j8");
         assert_eq!(output.status.code(), Some(4), "{}", combined(&output));
         let calls = fs::read_to_string(root.path().join("calls")).unwrap();

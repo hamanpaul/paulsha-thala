@@ -53,7 +53,11 @@ use std::process::Output;
 fn boot_fixture() -> Fixture {
     let f = Fixture::new();
     let p = f.tmp.path();
-    fs::write(p.join("daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}/S/state","credential_source_dir":"{0}/S/credentials","state_db":"{0}/S/state/state.db","runtime_root":"{0}","release_root":"{0}"}},"repo_dir":"{0}","docker_api_reachable_ack":true}}"#, p.display())).unwrap();
+    fs::write(p.join("daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}/S/state","credential_source_dir":"{0}/S/credentials","state_db":"{0}/S/state/state.db","runtime_root":"{0}/S/claim/runtime","release_root":"{0}/S/releases"}},"repo_dir":"{0}/S/git/repo","docker_api_reachable_ack":true}}"#, p.display())).unwrap();
+    executable(
+        &p.join("fakebin/findmnt"),
+        "#!/bin/sh\nfor arg do path=$arg; done\ntest -e \"$path\" || exit 1\necho /\n",
+    );
     executable(
         &p.join("fakebin/docker"),
         "#!/bin/sh\necho sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
@@ -132,7 +136,14 @@ fn fresh_bootstrap_sequence_and_idempotence() {
     .collect();
     assert!(positions.windows(2).all(|w| w[0] < w[1]), "{e}");
     assert!(e.contains("--enable"));
-    for d in ["S/state", "S/state/backups", "S/credentials"] {
+    for d in [
+        "S/state",
+        "S/state/backups",
+        "S/credentials",
+        "S/claim/runtime",
+        "S/releases",
+        "S/git/repo",
+    ] {
         assert_eq!(
             fs::metadata(f.tmp.path().join(d))
                 .unwrap()

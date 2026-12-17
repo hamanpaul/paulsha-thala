@@ -191,9 +191,11 @@ thala_ctl_direct_up_bootstrap() {
 import json, os, stat, sys
 try:
     with open(sys.argv[1], encoding='utf-8') as f:
-        paths = json.load(f)['paths']
+        config = json.load(f)
+    paths = config['paths']
     state = paths['state_dir']
-    for path in (state, os.path.join(state, 'backups'), paths['credential_source_dir']):
+    for path in (state, os.path.join(state, 'backups'), paths['credential_source_dir'],
+                 config['repo_dir'], paths['runtime_root'], paths['release_root']):
         if not isinstance(path, str) or not os.path.isabs(path):
             raise ValueError('目錄必須是絕對路徑')
         os.makedirs(path, mode=0o700, exist_ok=True)

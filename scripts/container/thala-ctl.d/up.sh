@@ -205,7 +205,7 @@ thala_ctl_direct_up() {
   if [[ "$mode" == --fresh ]]; then
     [[ ! -e "$state_db" && ! -e "$marker" && "$active" == 0 ]] || thala_ctl_refused "部署已有狀態或 unit 已啟動"
   else
-    if [[ -e "$THALA_HOST_ROOT/installer-run" ]]; then
+    if [[ -n "$run_label" && -e "$THALA_HOST_ROOT/installer-run" ]]; then
       [[ "$(cat -- "$THALA_HOST_ROOT/installer-run")" == "$run_label" ]] || thala_ctl_refused "installer-run 不符"
     fi
     if [[ -n "$expect" && -e "$marker" ]]; then

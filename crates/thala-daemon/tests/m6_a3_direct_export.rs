@@ -64,7 +64,12 @@ for field, bad in [('flavor','ci-test'),('build','debug'),('revision','wrong'),(
     if field == 'revision': info['source_tree']=bad
     fixtures()
     if field == 'digest': write(image/'opt/thala/cargo-vendor.digest','0'*64+'  cargo-vendor-files.sha256\n')
+    log.write_text('')
     assert_fail(export())
+    calls = log.read_text().splitlines()
+    if field != 'flavor':
+        assert len([x for x in calls if x.startswith('create ')]) == 1
+        assert calls.count('rm container-1') == 1
     labels['thala.flavor']='prod'; info['build_flavor']='release'; info['source_tree']='abc'
     write(image/'opt/thala/cargo-vendor.digest',hashlib.sha256(files.encode()).hexdigest()+'  cargo-vendor-files.sha256\n')
 fixtures(); log.write_text('')

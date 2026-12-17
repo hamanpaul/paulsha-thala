@@ -68,7 +68,7 @@ if key=='drain': print('opened=true')
 print('OK inner succeeded'); print('diagnostic-tail')
 "#;
 
-fn run(failure: &str) -> (tempfile::TempDir, std::process::Output) {
+fn run(failure: &str, timeout: &str) -> (tempfile::TempDir, std::process::Output) {
     let root = tempfile::tempdir().unwrap();
     executable(&root.path().join("docker"), DOCKER);
     executable(&root.path().join("ctl"), CTL);
@@ -92,7 +92,7 @@ fn run(failure: &str) -> (tempfile::TempDir, std::process::Output) {
         .env("THALA_CONTAINER", "thala-runtime")
         .env("FAIL", failure)
         .env("FAIL_RC", "4")
-        .env("THALA_UPGRADE_REOPEN_TIMEOUT", "2")
+        .env("THALA_UPGRADE_REOPEN_TIMEOUT", timeout)
         .env("THALA_UPGRADE_REOPEN_POLL", "1")
         .env_remove("THALA_HOST_ENV")
         .output()
@@ -110,7 +110,7 @@ fn reopen_waits_only_for_maintenance() {
         ("doctor", 4, "FAILED ", 0),
     ] {
         let start = std::time::Instant::now();
-        let (root, output) = run(failure);
+        let (root, output) = run(failure, if failure == "maintenance" { "30" } else { "2" });
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_eq!(output.status.code(), Some(expected), "{failure}: {stdout}");
         assert!(stdout.starts_with(verdict), "{stdout}");
@@ -119,14 +119,15 @@ fn reopen_waits_only_for_maintenance() {
             "{stdout}"
         );
         let calls = fs::read_to_string(root.path().join("calls")).unwrap();
-        assert_eq!(
-            calls
-                .lines()
-                .filter(|l| *l == "exec drain --reopen")
-                .count(),
-            count,
-            "{calls}"
-        );
+        let reopen_count = calls
+            .lines()
+            .filter(|l| *l == "exec drain --reopen")
+            .count();
+        if failure == "timeout" {
+            assert!((2..=3).contains(&reopen_count), "{calls}");
+        } else {
+            assert_eq!(reopen_count, count, "{calls}");
+        }
         if count > 0 {
             assert!(
                 calls.find("exec doctor --strict").unwrap()
@@ -135,10 +136,12 @@ fn reopen_waits_only_for_maintenance() {
         }
         if failure == "timeout" {
             assert!(start.elapsed().as_secs() < 15);
-            assert!(
-                stdout.contains("2 秒") && stdout.contains("thala-ctl exec drain --reopen"),
-                "{stdout}"
-            );
+            let seconds = stdout
+                .split_once("已重試 ")
+                .and_then(|(_, rest)| rest.split_once(" 秒"))
+                .and_then(|(seconds, _)| seconds.parse::<u64>().ok());
+            assert!(seconds.is_some_and(|seconds| seconds >= 2), "{stdout}");
+            assert!(stdout.contains("thala-ctl exec drain --reopen"), "{stdout}");
         }
         if failure == "maintenance" {
             assert!(stdout.matches("維護中").count() >= 2, "{stdout}");

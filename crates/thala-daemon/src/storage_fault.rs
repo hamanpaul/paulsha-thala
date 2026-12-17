@@ -375,7 +375,7 @@ pub fn configure_core_run_dir(command: &mut std::process::Command, config: &Daem
     if config.deployment == DeploymentKind::Local {
         command.env_remove("THALA_RUN_DIR");
         if let Some(value) = &config.run_dir {
-            if fault_path_for(config.deployment, Some(&value)).is_some() {
+            if fault_path_for(config.deployment, Some(value)).is_some() {
                 command.env("THALA_RUN_DIR", value);
             }
         }

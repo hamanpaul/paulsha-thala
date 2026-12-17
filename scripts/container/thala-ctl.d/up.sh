@@ -241,3 +241,19 @@ thala_ctl_direct_up() {
   [[ -z "$expect" || "$key" == "$expect" ]] || thala_ctl_refused "volume-set key 不符"
   thala_ctl_ok "unit=${THALA_DIRECT_UNIT} volume_set=${key} state=${state}"
 }
+
+thala_ctl_direct_restart() {
+  if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+    printf 'OK restart [--crash]\n'
+    return 0
+  fi
+  local crash=()
+  if [[ "${1:-}" == --crash && $# == 1 ]]; then crash=(--crash)
+  elif (($#)); then thala_ctl_usage "restart 未知參數 $1"; fi
+  thala_ctl_direct_down "${crash[@]}"
+  if [[ -f "$THALA_HOST_ROOT/installer-run" ]]; then
+    thala_ctl_direct_up --resume-fresh --installer-run "$(cat -- "$THALA_HOST_ROOT/installer-run")"
+  else
+    thala_ctl_direct_up --resume-fresh
+  fi
+}

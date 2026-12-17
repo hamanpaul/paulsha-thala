@@ -97,9 +97,17 @@ fn rollback_args(failure: &str, label: &str, args: &[&str]) -> (tempfile::TempDi
         assert!(down.status.success(), "{}", combined(&down));
         assert!(root.path().join("stopped").exists());
     }
-    if failure == "capture" {
+    if failure == "capture" || failure == "pending" {
         fs::create_dir_all(root.path().join("audit/egress")).unwrap();
-        fs::write(root.path().join("audit/egress/.state"), "session=x").unwrap();
+        fs::write(
+            root.path().join(if failure == "capture" {
+                "audit/egress/.state"
+            } else {
+                "audit/egress/.chain-pending.json"
+            }),
+            "session=x",
+        )
+        .unwrap();
     }
     let output = Command::new("bash")
         .arg(scripts().join("thala-ctl.d/rollback-image.sh"))
@@ -179,7 +187,7 @@ fn refused_inputs_do_not_stop_container() {
 
 #[test]
 fn failed_restore_or_start_never_revives_original() {
-    for failure in ["restore", "up", "settle"] {
+    for failure in ["restore", "up", "settle", "doctor", "reopen"] {
         let (root, output) = rollback(failure, "rb-j8");
         assert_eq!(output.status.code(), Some(4), "{}", combined(&output));
         let calls = fs::read_to_string(root.path().join("calls")).unwrap();

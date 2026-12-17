@@ -93,6 +93,19 @@ fn direct_seed_sources_and_refusals() {
         .output()
         .unwrap();
     assert!(find.stdout.is_empty());
+    println!("gc.auto: {}", git(&dest, &["config", "--get", "gc.auto"]));
+    println!(
+        "非 0444 的 objects 一般檔：{}",
+        String::from_utf8_lossy(&find.stdout)
+    );
+    assert_eq!(
+        fs::metadata(dest.join(".git/config"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
     assert_eq!(
         fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
         0o755
@@ -126,6 +139,9 @@ fn direct_seed_sources_and_refusals() {
     let link = f.tmp.path().join("link");
     symlink(f.tmp.path(), &link).unwrap();
     config(&f, &link.join("unsafe"));
+    assert_eq!(run(&f, &src, &[]).status.code(), Some(3));
+    assert!(!f.tmp.path().join("unsafe").exists());
+    config(&f, &f.tmp.path().join("nested/../unsafe"));
     assert_eq!(run(&f, &src, &[]).status.code(), Some(3));
     assert!(!f.tmp.path().join("unsafe").exists());
     config(&f, Path::new("relative"));

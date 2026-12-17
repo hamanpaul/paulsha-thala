@@ -86,6 +86,11 @@ mod fixture;
 #[cfg(all(unix, feature = "test-support"))]
 mod rooted;
 #[cfg(all(unix, feature = "test-support"))]
+pub mod smoke_submit;
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/smoke_submit_tests.rs"]
+mod smoke_submit_tests;
+#[cfg(all(unix, feature = "test-support"))]
 use fixture::*;
 #[cfg(all(test, unix, feature = "test-support"))]
 use host::*;

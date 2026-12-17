@@ -582,16 +582,7 @@ fn submit_builtin_smoke(
     text: bool,
 ) -> Result<String, CliError> {
     let record = builtin_smoke_record(config, claim)?;
-    if thala_domain::projection::validate_submit(&record).is_err()
-        || record.spec.validate().is_err()
-        || record.authorization.validate().is_err()
-        || record.budget.scope != BudgetScope::Claim
-        || !matches!(&record.budget.owner, BudgetOwner::Claim(owner) if owner == &record.claim)
-    {
-        return Err(CliError::Input(
-            "提交資料不符合 claim、spec、授權或 budget 規則",
-        ));
-    }
+    validate_submit_record(&record)?;
     let workflow = built_in_workflow(&record.workflow)?;
     let connection = open_checked_state(config)?;
     thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
@@ -606,13 +597,35 @@ fn submit_builtin_smoke(
     }
 }
 
+pub(crate) fn validate_submit_record(record: &SubmitRecord) -> Result<(), CliError> {
+    if thala_domain::projection::validate_submit(record).is_err()
+        || record.spec.validate().is_err()
+        || record.authorization.validate().is_err()
+        || record.budget.scope != BudgetScope::Claim
+        || !matches!(&record.budget.owner, BudgetOwner::Claim(owner) if owner == &record.claim)
+    {
+        return Err(CliError::Input(
+            "提交資料不符合 claim、spec、授權或 budget 規則",
+        ));
+    }
+    Ok(())
+}
+
 fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitRecord, CliError> {
+    smoke_submit_record(&config.repo_id, claim, false)
+}
+
+pub(crate) fn smoke_submit_record(
+    repo_id: &str,
+    claim: &str,
+    same_uid_opt_in: bool,
+) -> Result<SubmitRecord, CliError> {
     validate_claim_id(claim)?;
     let claim_id = ClaimId::from(claim);
-    let repo = if config.repo_id.is_empty() {
+    let repo = if repo_id.is_empty() {
         "installer-smoke".to_owned()
     } else {
-        config.repo_id.clone()
+        repo_id.to_owned()
     };
     let budget = Budget::new(
         BudgetId::from("installer-smoke"),
@@ -696,7 +709,7 @@ fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitReco
             cancel_running_on_tighten: false,
             require_plan_review_on_risk: false,
             blocked_ask_after_secs: None,
-            same_uid_opt_in: false,
+            same_uid_opt_in,
             measurement_freeze: None,
             child_claim_allowance: None,
         },
@@ -744,16 +757,7 @@ fn submit(
     if record.spec.acceptance_criteria.is_empty() {
         return Err(CliError::Input("spec 必須至少包含一項驗收標準"));
     }
-    if thala_domain::projection::validate_submit(&record).is_err()
-        || record.spec.validate().is_err()
-        || record.authorization.validate().is_err()
-        || record.budget.scope != BudgetScope::Claim
-        || !matches!(&record.budget.owner, BudgetOwner::Claim(owner) if owner == &record.claim)
-    {
-        return Err(CliError::Input(
-            "提交資料不符合 claim、spec、授權或 budget 規則",
-        ));
-    }
+    validate_submit_record(&record)?;
     let workflow = built_in_workflow(&record.workflow)?;
     let connection = open_checked_state(config)?;
     if smoke {

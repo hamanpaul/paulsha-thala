@@ -2,6 +2,66 @@
   "baseline": "e5a90d9",
   "entries": [
     {
+      "path": "crates/thala-daemon/src/installer/tests.rs",
+      "unit": "c9_adapter_refuses_path_outside_declared_root",
+      "candidate_path": "crates/thala-daemon/src/installer/tests.rs",
+      "candidate_unit": "c9_adapter_refuses_path_outside_declared_root",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "authorized_by=dogfood-b1-d1disable-a 卡片（主控）; collection=[[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"installer\",[]],[\"crates/thala-daemon/src/installer.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix,feature=\\\"test-support\\\"))]\"]]]],[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"installer\",[]],[\"crates/thala-daemon/src/installer.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix,feature=\\\"test-support\\\"))]\"]]]]]"
+      },
+      "before_tokens": "# [ test ] fn c9_adapter_refuses_path_outside_declared_root ( ) { let ( dir , legacy , _target , root ) = setup ( ) ; let outside = dir . path ( ) . join ( \"outside\" ) ; fs : : create_dir ( & outside ) . unwrap ( ) ; fs : : write ( outside . join ( \"keep\" ) , b\"unchanged\" ) . unwrap ( ) ; fs : : remove_dir_all ( root . join ( \"workspace\" ) ) . unwrap ( ) ; std : : os : : unix : : fs : : symlink ( & outside , root . join ( \"workspace\" ) ) . unwrap ( ) ; legacy . establish_fence ( ) . unwrap ( ) ; legacy . stop_and_disable ( ) . unwrap ( ) ; assert ! ( matches ! ( legacy . remove_all ( ) , Err ( InstallerError : : OutsideRoot ) ) ) ; assert_eq ! ( fs : : read ( outside . join ( \"keep\" ) ) . unwrap ( ) , b\"unchanged\" ) ; assert ! ( root . join ( \"state\" ) . exists ( ) ) ; }",
+      "after_tokens": "# [ test ] fn c9_adapter_refuses_path_outside_declared_root ( ) { let ( dir , legacy , _target , root ) = setup ( ) ; let outside = dir . path ( ) . join ( \"outside\" ) ; fs : : create_dir ( & outside ) . unwrap ( ) ; fs : : write ( outside . join ( \"keep\" ) , b\"unchanged\" ) . unwrap ( ) ; fs : : remove_dir_all ( root . join ( \"workspace\" ) ) . unwrap ( ) ; std : : os : : unix : : fs : : symlink ( & outside , root . join ( \"workspace\" ) ) . unwrap ( ) ; legacy . disable_entrypoints ( ) . unwrap ( ) ; legacy . stop_and_disable ( ) . unwrap ( ) ; assert ! ( matches ! ( legacy . remove_all ( ) , Err ( InstallerError : : OutsideRoot ) ) ) ; assert_eq ! ( fs : : read ( outside . join ( \"keep\" ) ) . unwrap ( ) , b\"unchanged\" ) ; assert ! ( root . join ( \"state\" ) . exists ( ) ) ; }"
+    },
+    {
+      "path": "crates/thala-daemon/src/installer/tests.rs",
+      "unit": "c9_adapter_refuses_path_outside_declared_root_surface_symlinks",
+      "candidate_path": "crates/thala-daemon/src/installer/tests.rs",
+      "candidate_unit": "c9_adapter_refuses_path_outside_declared_root_surface_symlinks",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "authorized_by=dogfood-b1-d1disable-a 卡片（主控）; collection=[[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"installer\",[]],[\"crates/thala-daemon/src/installer.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix,feature=\\\"test-support\\\"))]\"]]]],[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"installer\",[]],[\"crates/thala-daemon/src/installer.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix,feature=\\\"test-support\\\"))]\"]]]]]"
+      },
+      "before_tokens": "# [ test ] fn c9_adapter_refuses_path_outside_declared_root_surface_symlinks ( ) { for surface in [ \"intake\" , \"control\" , \"writer\" ] { let ( dir , legacy , _target , root ) = setup ( ) ; let outside = dir . path ( ) . join ( \"outside\" ) ; fs : : create_dir ( & outside ) . unwrap ( ) ; fs : : write ( outside . join ( \"sentinel\" ) , b\"outside bytes\" ) . unwrap ( ) ; if surface = = \"writer\" { std : : os : : unix : : fs : : symlink ( outside . join ( \"sentinel\" ) , root . join ( \"workspace/writer\" ) ) . unwrap ( ) ; assert ! ( matches ! ( fixture_mutate ( & root , surface , false ) , Err ( InstallerError : : OutsideRoot ) ) ) ; } else { fs : : remove_dir ( root . join ( format ! ( \"runtime/{surface}\" ) ) ) . unwrap ( ) ; std : : os : : unix : : fs : : symlink ( & outside , root . join ( format ! ( \"runtime/{surface}\" ) ) ) . unwrap ( ) ; legacy . establish_fence ( ) . unwrap ( ) ; let process_root = root . clone ( ) ; let ( result_tx , result_rx ) = std : : sync : : mpsc : : channel ( ) ; let process = std : : thread : : spawn ( move | | { result_tx . send ( super : : fixture : : process_loop ( & process_root , true , Path : : new ( \"/bin/true\" ) , ) ) . unwrap ( ) ; } ) ; let result = result_rx . recv_timeout ( Duration : : from_secs ( 30 ) ) ; fs : : write ( root . join ( \"stop\" ) , b\"true\" ) . unwrap ( ) ; process . join ( ) . unwrap ( ) ; assert ! ( matches ! ( result , Ok ( Err ( InstallerError : : OutsideRoot ) ) ) , \"{surface}: {result:?}\" ) ; } assert_eq ! ( fs : : read ( outside . join ( \"sentinel\" ) ) . unwrap ( ) , b\"outside bytes\" ) ; } }",
+      "after_tokens": "# [ test ] fn c9_adapter_refuses_path_outside_declared_root_surface_symlinks ( ) { for surface in [ \"intake\" , \"control\" , \"writer\" ] { let ( dir , legacy , _target , root ) = setup ( ) ; let outside = dir . path ( ) . join ( \"outside\" ) ; fs : : create_dir ( & outside ) . unwrap ( ) ; fs : : write ( outside . join ( \"sentinel\" ) , b\"outside bytes\" ) . unwrap ( ) ; if surface = = \"writer\" { std : : os : : unix : : fs : : symlink ( outside . join ( \"sentinel\" ) , root . join ( \"workspace/writer\" ) ) . unwrap ( ) ; assert ! ( matches ! ( fixture_mutate ( & root , surface , false ) , Err ( InstallerError : : OutsideRoot ) ) ) ; } else { fs : : remove_dir ( root . join ( format ! ( \"runtime/{surface}\" ) ) ) . unwrap ( ) ; std : : os : : unix : : fs : : symlink ( & outside , root . join ( format ! ( \"runtime/{surface}\" ) ) ) . unwrap ( ) ; legacy . disable_entrypoints ( ) . unwrap ( ) ; let process_root = root . clone ( ) ; let ( result_tx , result_rx ) = std : : sync : : mpsc : : channel ( ) ; let process = std : : thread : : spawn ( move | | { result_tx . send ( super : : fixture : : process_loop ( & process_root , true , Path : : new ( \"/bin/true\" ) , ) ) . unwrap ( ) ; } ) ; let result = result_rx . recv_timeout ( Duration : : from_secs ( 30 ) ) ; fs : : write ( root . join ( \"stop\" ) , b\"true\" ) . unwrap ( ) ; process . join ( ) . unwrap ( ) ; assert ! ( matches ! ( result , Ok ( Err ( InstallerError : : OutsideRoot ) ) ) , \"{surface}: {result:?}\" ) ; } assert_eq ! ( fs : : read ( outside . join ( \"sentinel\" ) ) . unwrap ( ) , b\"outside bytes\" ) ; } }"
+    },
+    {
+      "path": "crates/thala-daemon/src/installer/tests.rs",
+      "unit": "c9_r1_claim_create_after_fence_fails_closed",
+      "candidate_path": "crates/thala-daemon/src/installer/tests.rs",
+      "candidate_unit": "c9_r1_claim_create_after_fence_fails_closed",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "authorized_by=dogfood-b1-d1disable-a 卡片（主控）; collection=[[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"installer\",[]],[\"crates/thala-daemon/src/installer.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix,feature=\\\"test-support\\\"))]\"]]]],[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"installer\",[]],[\"crates/thala-daemon/src/installer.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix,feature=\\\"test-support\\\"))]\"]]]]]"
+      },
+      "before_tokens": "# [ test ] fn c9_r1_claim_create_after_fence_fails_closed ( ) { let ( _dir , legacy , _target , root ) = setup ( ) ; legacy . establish_fence ( ) . unwrap ( ) ; let before = digest ( & root ) ; for surface in [ \"intake\" , \"control\" , \"scheduler\" , \"writer\" ] { assert ! ( ! fixture_mutate ( & root , surface , false ) . unwrap ( ) ) ; } assert_eq ! ( digest ( & root ) , before ) ; }",
+      "after_tokens": "# [ test ] fn c9_r1_claim_create_after_fence_fails_closed ( ) { let ( _dir , legacy , _target , root ) = setup ( ) ; legacy . disable_entrypoints ( ) . unwrap ( ) ; let before = digest ( & root ) ; for surface in [ \"intake\" , \"control\" , \"scheduler\" , \"writer\" ] { assert ! ( ! fixture_mutate ( & root , surface , false ) . unwrap ( ) ) ; } assert_eq ! ( digest ( & root ) , before ) ; }"
+    },
+    {
+      "path": "crates/thala-daemon/src/installer/tests.rs",
+      "unit": "c9_r2_writer_restart_after_fence_blocked_and_delete_refused",
+      "candidate_path": "crates/thala-daemon/src/installer/tests.rs",
+      "candidate_unit": "c9_r2_writer_restart_after_fence_blocked_and_delete_refused",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "authorized_by=dogfood-b1-d1disable-a 卡片（主控）; collection=[[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"installer\",[]],[\"crates/thala-daemon/src/installer.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix,feature=\\\"test-support\\\"))]\"]]]],[[[\"crates/thala-daemon/src/lib.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/src/lib.rs\",\"mod\",\"installer\",[]],[\"crates/thala-daemon/src/installer.rs\",\"mod\",\"tests\",[\"#[cfg(all(test,unix,feature=\\\"test-support\\\"))]\"]]]]]"
+      },
+      "before_tokens": "# [ test ] fn c9_r2_writer_restart_after_fence_blocked_and_delete_refused ( ) { let ( dir , legacy , target , root ) = setup ( ) ; legacy . establish_fence ( ) . unwrap ( ) ; assert ! ( ! fixture_mutate ( & root , \"scheduler\" , false ) . unwrap ( ) ) ; fs : : write ( root . join ( \"supervisor-enabled\" ) , b\"1\" ) . unwrap ( ) ; fs : : write ( root . join ( \"supervisor-resists-stop\" ) , b\"1\" ) . unwrap ( ) ; let run = engine ( & dir . path ( ) . join ( \"installer\" ) , & legacy , & target ) . execute ( false , false ) . unwrap ( ) ; assert ! ( matches ! ( run . stopped , Some ( InstallerStopReason : : WriterCanRestart { . . } ) ) ) ; assert ! ( ! run . deletion_started ) ; }",
+      "after_tokens": "# [ test ] fn c9_r2_writer_restart_after_fence_blocked_and_delete_refused ( ) { let ( dir , legacy , target , root ) = setup ( ) ; legacy . disable_entrypoints ( ) . unwrap ( ) ; assert ! ( ! fixture_mutate ( & root , \"scheduler\" , false ) . unwrap ( ) ) ; fs : : write ( root . join ( \"supervisor-enabled\" ) , b\"1\" ) . unwrap ( ) ; fs : : write ( root . join ( \"supervisor-resists-stop\" ) , b\"1\" ) . unwrap ( ) ; let run = engine ( & dir . path ( ) . join ( \"installer\" ) , & legacy , & target ) . execute ( false , false ) . unwrap ( ) ; assert ! ( matches ! ( run . stopped , Some ( InstallerStopReason : : WriterCanRestart { . . } ) ) ) ; assert ! ( ! run . deletion_started ) ; }"
+    },
+    {
       "path": "crates/thala-daemon/src/cli_m4/drain.rs",
       "unit": "tests::s17c_10_drain_reopen_refused_before_reconcile",
       "candidate_path": "crates/thala-daemon/src/cli_m4/drain.rs",

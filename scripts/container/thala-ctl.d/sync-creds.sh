@@ -1,4 +1,4 @@
-# 來源優先 §3.3 布局，否則 dotted HOME。目的地是 $THALA_HOST_ROOT/creds 的 §3.3 路徑。
+# 來源優先 §3.3 布局，否則 dotted HOME。
 thala_ctl_cred_copy() {
   local src="$1" dest="$2" dir tmp
   dir="$(dirname "$dest")"
@@ -89,6 +89,16 @@ thala_ctl_cred_check_copilot() {
 }
 
 thala_ctl_sync_creds() {
+  thala_ctl_sync_creds_to container "$@"
+}
+
+thala_ctl_direct_sync_creds() {
+  thala_ctl_sync_creds_to direct "$@"
+}
+
+thala_ctl_sync_creds_to() {
+  local deployment="$1"
+  shift
   local -a harnesses=() remove=""
   local sync_all=0
   while (($# > 0)); do
@@ -113,7 +123,22 @@ thala_ctl_sync_creds() {
   done
   thala_ctl_require THALA_HOST_ROOT
   thala_ctl_disk_guard_check
-  local dest_root="$THALA_HOST_ROOT/creds"
+  local dest_root="$THALA_HOST_ROOT/creds" name
+  if [[ "$deployment" == direct ]]; then
+    dest_root="$(thala_ctl_config_value paths.credential_source_dir)" || thala_ctl_refused "缺少 credential_source_dir"
+    [[ "$dest_root" == /* ]] || thala_ctl_refused "credential_source_dir 必須為絕對路徑"
+    if [[ -z "$remove" ]]; then
+      for name in "${harnesses[@]}"; do
+        [[ "$name" != jev ]] || thala_ctl_refused "直接部署不交付 jev 金鑰"
+      done
+      [[ ! -e "$dest_root/jev/key" && ! -L "$dest_root/jev/key" ]] || thala_ctl_refused "請先執行 thala-ctl sync-creds --remove jev"
+      thala_ctl_require THALA_CREDENTIAL_SOURCE
+      local source_resolved dest_resolved
+      source_resolved="$(realpath -m -- "$THALA_CREDENTIAL_SOURCE")" || thala_ctl_refused "憑證來源路徑無效"
+      dest_resolved="$(realpath -m -- "$dest_root")" || thala_ctl_refused "憑證目的地路徑無效"
+      [[ "$dest_resolved" != "$source_resolved" && "$dest_resolved" != "$source_resolved"/* && "$source_resolved" != / ]] || thala_ctl_refused "憑證目的地不可位於來源目錄內"
+    fi
+  fi
   thala_ctl_stable_dir "$dest_root" 0700
   chmod 0700 "$dest_root"
   local -a names=(codex claude pi pi-vertex forge copilot agy)

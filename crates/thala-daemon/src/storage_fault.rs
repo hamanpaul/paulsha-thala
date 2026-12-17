@@ -352,10 +352,36 @@ pub fn read_record(path: &Path) -> io::Result<Option<StorageFaultRecord>> {
     }
 }
 
-/// 本部署的故障檔路徑：容器模式為 `/run/thala/storage-fault.json`；Local 部署沒有 `/run/thala`
-/// tmpfs，只用行程內閂。
+/// 依部署種類與執行目錄決定故障檔位置。
+pub fn fault_path_for(
+    deployment: DeploymentKind,
+    run_dir: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if deployment == DeploymentKind::Container {
+        return (deployment == DeploymentKind::Container)
+            .then(|| PathBuf::from(STORAGE_FAULT_PATH));
+    }
+    let path = Path::new(run_dir?);
+    path.is_absolute().then(|| path.join("storage-fault.json"))
+}
+
+/// 讀取本行程環境，決定本部署的故障檔位置。
 pub fn fault_path(config: &DaemonConfig) -> Option<PathBuf> {
-    (config.deployment == DeploymentKind::Container).then(|| PathBuf::from(STORAGE_FAULT_PATH))
+    fault_path_for(
+        config.deployment,
+        std::env::var_os("THALA_RUN_DIR").as_deref(),
+    )
+}
+
+/// 將有效的 Local 執行目錄傳給 Core。
+pub fn configure_core_run_dir(command: &mut std::process::Command, config: &DaemonConfig) {
+    if config.deployment == DeploymentKind::Local {
+        if let Some(value) = std::env::var_os("THALA_RUN_DIR") {
+            if fault_path_for(config.deployment, Some(&value)).is_some() {
+                command.env("THALA_RUN_DIR", value);
+            }
+        }
+    }
 }
 
 /// 寫入探測的目錄：state 區與 claim 區（runtime 目錄所在的 volume）。

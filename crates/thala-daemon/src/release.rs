@@ -1471,6 +1471,7 @@ fn core_command(config: &DaemonConfig, config_path: &Path, executable: &Path) ->
         .envs(&config.inherited_env)
         .arg("--config")
         .arg(config_path);
+    crate::storage_fault::configure_core_run_dir(&mut command, config);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

@@ -489,6 +489,7 @@ fn run_core_init(
         .arg("--volume-set-key")
         .arg(&key.0)
         .env("THALA_CONFIG", config_path);
+    crate::storage_fault::configure_core_run_dir(&mut command, config);
     #[cfg(feature = "test-support")]
     for name in [
         "THALA_CRASH_POINT",

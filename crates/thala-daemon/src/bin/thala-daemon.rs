@@ -2989,6 +2989,7 @@ fn spawn_core(
         command.env(key, value);
     }
     command.env("THALA_CONFIG", config_path);
+    thala_daemon::storage_fault::configure_core_run_dir(&mut command, config);
     #[cfg(unix)]
     if trust == TrustMode::UidSeparated {
         use std::os::unix::process::CommandExt;

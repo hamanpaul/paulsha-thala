@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+# a0doc-r4 §0.3 的直接部署位置與 thala-ctl 設定：
+# THALA_DEPLOYMENT：部署種類 direct。
+# THALA_HOST_ROOT：設定目錄 C，也是操作紀錄位置。
+# THALA_DIRECT_CONFIG：C/daemon.json，對應 unit 的 THALA_CONFIG。
+# THALA_DIRECT_UNIT：instance 的 user unit。
+# THALA_DIRECT_RUN_DIR：R，對應 unit 的 THALA_RUN_DIR 與 credential_cache_dir。
+# THALA_DIRECT_RUNTIMES：runtime 目錄 P，對應 program_root 的 P/current/thala。
+import argparse
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def fail(message):
+    raise ValueError(message)
+
+
+def build(args, uid):
+    if uid == 0:
+        fail("不可使用 root 執行")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", args.instance):
+        fail("instance 格式不符")
+    for name, path in (("config", args.config), ("runtimes-dir", args.runtimes_dir)):
+        if not re.fullmatch(r"/[A-Za-z0-9._/@+-]+", path):
+            fail(name + " 路徑格式不符")
+    run_dir = f"/run/user/{uid}/thala-{args.instance}"
+    unit = f"thala-{args.instance}.service"
+    with open(args.config, encoding="utf-8") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+            fail("daemon.json 擁有者或權限不符")
+        config = json.load(source)
+    for key, expected in (("deployment", "local"), ("same_uid_execution_enabled", True), ("managed_release", True)):
+        if type(config.get(key)) is not type(expected) or config.get(key) != expected:
+            fail("daemon.json " + key + " 不符")
+    paths = config.get("paths")
+    if not isinstance(paths, dict):
+        fail("daemon.json paths 不符")
+    for key, expected in (("program_root", args.runtimes_dir + "/current/thala"), ("credential_cache_dir", run_dir + "/cred")):
+        if paths.get(key) != expected:
+            fail("daemon.json paths." + key + " 不符")
+    result = subprocess.run([args.systemctl, "--user", "show", "-p", "LoadState", "-p", "Environment", unit], capture_output=True, text=True, check=False)
+    if result.returncode:
+        fail("systemctl 查詢失敗: " + result.stderr.strip())
+    properties = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    state = properties.get("LoadState")
+    if state == "not-found":
+        print("unit 尚未安裝，略過 Environment 檢查", file=sys.stderr)
+    elif state == "loaded":
+        environment = {}
+        for item in shlex.split(properties.get("Environment", "")):
+            if "=" in item:
+                key, value = item.split("=", 1)
+                environment[key] = value
+        for key, expected in (("THALA_CONFIG", args.config), ("THALA_RUN_DIR", run_dir)):
+            if environment.get(key) != expected:
+                fail("unit Environment " + key + " 不符")
+    else:
+        fail("unit LoadState 無效: " + str(state))
+    return (f"THALA_DEPLOYMENT=direct\nTHALA_HOST_ROOT={os.path.dirname(args.config)}\n"
+            f"THALA_DIRECT_CONFIG={args.config}\nTHALA_DIRECT_UNIT={unit}\n"
+            f"THALA_DIRECT_RUN_DIR={run_dir}\nTHALA_DIRECT_RUNTIMES={args.runtimes_dir}\n")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=("write", "check"))
+    parser.add_argument("--instance", default="default")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--runtimes-dir", required=True)
+    parser.add_argument("--output")
+    parser.add_argument("--systemctl", default="systemctl")
+    args = parser.parse_args()
+    try:
+        content = build(args, os.geteuid()).encode()
+        output = args.output or os.path.join(os.path.dirname(args.config), "ctl.env")
+        try:
+            with open(output, "rb") as existing:
+                matches = existing.read() == content
+        except FileNotFoundError:
+            matches = False
+        if args.command == "check":
+            if not matches:
+                fail("env 檔內容不符")
+        elif not matches:
+            directory = os.path.dirname(os.path.abspath(output))
+            fd, temporary = tempfile.mkstemp(prefix=".ctl-env-", dir=directory)
+            try:
+                with os.fdopen(fd, "wb") as target:
+                    target.write(content)
+                os.replace(temporary, output)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

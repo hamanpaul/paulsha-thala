@@ -851,6 +851,18 @@ mod tests {
     }
 
     #[test]
+    fn noncanonical_protected_path_rejects_document() {
+        let mut d = doc(vec![file("~/unrelated/item")]);
+        d.protected_paths = vec!["~/x/../keep".into()];
+        match build_executable(&d) {
+            Err(InventoryError::Rejected(paths)) => assert!(paths.iter().any(|(path, reasons)| {
+                path == "~/x/../keep" && reasons.contains(&RejectionReason::NonCanonicalPath)
+            })),
+            result => panic!("預期拒絕非標準保留路徑：{result:?}"),
+        }
+    }
+
+    #[test]
     fn new_kinds_and_legacy_json() {
         let mut e = file("~/x/socket");
         e.kind = EntryKind::Socket;

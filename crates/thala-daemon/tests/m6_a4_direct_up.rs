@@ -107,6 +107,8 @@ fn resume_checks_installer_and_existing_key_before_start() {
     let o = run(&f, &["up", "--resume-fresh", "--installer-run", "one"]);
     assert!(o.status.success(), "{}", result(&o));
     assert_eq!(starts(&f), 1);
+    let o = run(&f, &["up", "--resume-fresh"]);
+    assert!(o.status.success(), "{}", result(&o));
 }
 #[test]
 fn active_resume_waits_and_post_start_key_is_checked() {

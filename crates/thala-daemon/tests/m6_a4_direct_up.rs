@@ -85,6 +85,7 @@ fn fresh_refuses_existing_deployment_or_missing_unit() {
         fs::write(f.tmp.path().join(file), "").unwrap();
         let o = run(&f, &["up", "--fresh"]);
         assert_eq!(o.status.code(), Some(3), "{}: {}", file, result(&o));
+        assert!(result(&o).contains("部署已有狀態或 unit 已啟動"));
         assert_eq!(starts(&f), 0);
     }
 }

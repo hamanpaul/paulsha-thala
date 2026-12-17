@@ -74,6 +74,7 @@ PY
   }
   note='Drain 非本次開啟，保留'
   if [[ "$owned" == true ]]; then
+    rc=0
     output=$("$ctl" exec drain --reopen --expect-seq "$seq" 2>&1) || {
       rc=$?
       if [[ "$rc" == 3 ]]; then

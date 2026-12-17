@@ -266,6 +266,17 @@ fn drain_owned_by_others_or_changed_is_preserved() {
 }
 
 #[test]
+fn entry_success_handles_owned_drain() {
+    let (_, out) = run_with_entry("success", true);
+    assert!(
+        out.status.success(),
+        "{} {}",
+        text(&out),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn entry_preserves_doctor_json_on_stderr() {
     let (_, out) = run_with_entry("doctor", true);
     assert_eq!(out.status.code(), Some(4), "{}", text(&out));

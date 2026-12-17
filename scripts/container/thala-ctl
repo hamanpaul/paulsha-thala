@@ -171,7 +171,11 @@ case "${1:-}" in
         fi ;;
       *) thala_ctl_image_result "$thala_ctl_status" 'image 命令結束' "$thala_ctl_output" "$thala_ctl_stderr" ;;
     esac
-    thala_ctl_append_stderr
+    if [[ "${1:-}" == upgrade-runtime ]]; then
+      [[ -z "$thala_ctl_stderr" ]] || printf '%s\n' "$thala_ctl_stderr" >&2
+    else
+      thala_ctl_append_stderr
+    fi
     exit "$thala_ctl_status"
     ;;
 esac

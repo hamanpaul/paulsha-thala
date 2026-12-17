@@ -17,34 +17,6 @@ fn fresh_without_runtime_or_image_is_refused() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("THALA_IMAGE"));
 }
 
-#[test]
-fn existing_runtime_refuses_insecure_state_before_install() {
-    use std::fs;
-    use std::os::unix::fs::{symlink, PermissionsExt};
-    let f = Fixture::new();
-    let root = f.tmp.path();
-    fs::create_dir_all(root.join("runtimes/img-aaaaaaaaaaaaaaaa")).unwrap();
-    symlink("img-aaaaaaaaaaaaaaaa", root.join("runtimes/current")).unwrap();
-    fs::create_dir(root.join("state")).unwrap();
-    fs::set_permissions(root.join("state"), fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(
-        root.join("daemon.json"),
-        format!(
-            r#"{{"paths":{{"state_dir":"{0}/state","credential_source_dir":"{0}/creds"}}}}"#,
-            root.display()
-        ),
-    )
-    .unwrap();
-    let output = f.run(&["up", "--fresh"]);
-    assert_eq!(
-        output.status.code(),
-        Some(3),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    assert!(!root.join("creds").exists());
-}
-
 use direct_ctl::executable;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -201,4 +173,58 @@ fn mismatch_and_resume_do_not_install() {
     assert!(!events(&f).contains("export-script"));
     assert!(!events(&f).contains("unit-script"));
     assert!(!events(&f).contains("start"));
+}
+
+#[test]
+fn existing_runtime_refuses_insecure_state_before_install() {
+    for foreign_owner in [false, true] {
+        let f = boot_fixture();
+        let p = f.tmp.path();
+        fs::create_dir_all(p.join("runtimes/img-aaaaaaaaaaaaaaaa")).unwrap();
+        std::os::unix::fs::symlink("img-aaaaaaaaaaaaaaaa", p.join("runtimes/current")).unwrap();
+        fs::create_dir_all(p.join("S/state")).unwrap();
+        fs::set_permissions(
+            p.join("S/state"),
+            fs::Permissions::from_mode(if foreign_owner { 0o700 } else { 0o755 }),
+        )
+        .unwrap();
+        if foreign_owner {
+            // 模擬 stat 回傳不同擁有者，不需 root 或讀取真實使用者目錄。
+            executable(
+                &p.join("fakebin/python3"),
+                r##"#!/bin/sh
+if [ "$1" = -I ] && [ "$2" = - ]; then
+  shift 2
+  exec /usr/bin/python3 -I -c 'import os, sys
+original = os.stat
+def foreign(path, *args, **kwargs):
+    result = original(path, *args, **kwargs)
+    if os.fspath(path) == os.environ["TEST_FOREIGN_DIR"]:
+        values = list(result); values[4] = os.geteuid() + 1
+        return os.stat_result(values)
+    return result
+os.stat = foreign
+exec(compile(sys.stdin.read(), "<stdin>", "exec"))' "$@"
+fi
+exec /usr/bin/python3 "$@"
+"##,
+            );
+        }
+        let mut c = f.command(&["up", "--fresh"]);
+        c.env("THALA_HOST_ROOT", p.join("C"))
+            .env("THALA_DIRECT_CONFIG", p.join("C/daemon.json"))
+            .env("THALA_DIRECT_EXPORT_SCRIPT", p.join("export.py"))
+            .env("THALA_DIRECT_UNIT_SCRIPT", p.join("unit.py"))
+            .env("TEST_FOREIGN_DIR", p.join("S/state"));
+        let o = c.output().unwrap();
+        assert_eq!(o.status.code(), Some(3), "{}", output(&o));
+        assert!(
+            output(&o).contains("目錄擁有者或權限不符"),
+            "{}",
+            output(&o)
+        );
+        assert!(output(&o).contains("REFUSED"), "{}", output(&o));
+        assert!(!events(&f).contains("unit-script"));
+        assert!(!events(&f).contains("systemctl --user start"));
+    }
 }

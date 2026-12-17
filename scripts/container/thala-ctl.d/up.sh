@@ -189,6 +189,7 @@ thala_ctl_direct_up_bootstrap() {
   fi
   python3 -I - "$THALA_DIRECT_CONFIG" <<'PYCODE' || thala_ctl_refused "S 目錄無效或無法建立"
 import json, os, stat, sys
+os.umask(0o077)
 try:
     with open(sys.argv[1], encoding='utf-8') as f:
         config = json.load(f)

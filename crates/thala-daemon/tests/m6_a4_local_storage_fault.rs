@@ -35,8 +35,8 @@ fn local_fault_and_core_environment() {
     use std::{ffi::OsStr, io, thread, time::Duration};
     use thala_daemon::{release, storage_fault};
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("THALA_RUN_DIR", dir.path());
     let mut config = config(dir.path());
+    config.run_dir = Some(dir.path().as_os_str().to_owned());
     let command = release::test_core_command(&config, Path::new("config"), Path::new("core"));
     assert!(command
         .get_envs()
@@ -63,7 +63,6 @@ fn local_fault_and_core_environment() {
     storage_fault::probe_tick(&db, &config).unwrap();
     assert!(!path.exists());
     assert!(storage_fault::launch_allowed(&config));
-    std::env::remove_var("THALA_RUN_DIR");
 }
 
 #[test]

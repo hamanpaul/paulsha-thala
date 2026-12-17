@@ -367,17 +367,14 @@ pub fn fault_path_for(
 
 /// 讀取本行程環境，決定本部署的故障檔位置。
 pub fn fault_path(config: &DaemonConfig) -> Option<PathBuf> {
-    fault_path_for(
-        config.deployment,
-        std::env::var_os("THALA_RUN_DIR").as_deref(),
-    )
+    fault_path_for(config.deployment, config.run_dir.as_deref())
 }
 
 /// 將有效的 Local 執行目錄傳給 Core。
 pub fn configure_core_run_dir(command: &mut std::process::Command, config: &DaemonConfig) {
     if config.deployment == DeploymentKind::Local {
         command.env_remove("THALA_RUN_DIR");
-        if let Some(value) = std::env::var_os("THALA_RUN_DIR") {
+        if let Some(value) = &config.run_dir {
             if fault_path_for(config.deployment, Some(&value)).is_some() {
                 command.env("THALA_RUN_DIR", value);
             }

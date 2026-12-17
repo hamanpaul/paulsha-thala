@@ -1,7 +1,13 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use thala_daemon::config::load_config;
+use thala_daemon::config::{load_config as load_config_file, DaemonConfig};
+
+fn load_config(path: impl AsRef<std::path::Path>) -> std::io::Result<DaemonConfig> {
+    let mut config = load_config_file(path)?;
+    config.run_dir = std::env::var_os("THALA_RUN_DIR");
+    Ok(config)
+}
 use thala_domain::job::JobIsolation;
 use thala_domain::release::VolumeSetKey;
 

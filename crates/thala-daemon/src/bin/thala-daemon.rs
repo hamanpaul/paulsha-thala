@@ -356,6 +356,7 @@ fn startup_uid_exclusivity_result(
 fn run_daemon() -> io::Result<()> {
     let config_path = config_path_from_args()?;
     let mut config = load_config(&config_path)?;
+    config.run_dir = std::env::var_os("THALA_RUN_DIR");
     #[cfg(unix)]
     let root = thala_daemon::platform::unix::is_root();
     #[cfg(not(unix))]

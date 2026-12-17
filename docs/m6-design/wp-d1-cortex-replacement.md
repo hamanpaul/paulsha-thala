@@ -1,10 +1,12 @@
-# M6 WP-D1：cortex 汰換與正式安裝設計（r6）
+# M6 WP-D1：cortex 汰換與正式安裝設計（r7）
 
 > 本文件是 M6 規格（`docs/m6-spec.md`）§6.5 要求的「設計先行」定稿，經對抗審查通過並已併入 owner 2026-12-05 的裁決（見文末）。審查紀錄在編排目錄。文中以 `~` 表示操作者家目錄，`<編排目錄>` 表示主 agent 的編排目錄，`../paulsha-cortex/` 表示與本 repo 同層的 cortex repo。
 
 ## 1. 適用範圍與證據界線
 
-本設計以目前工作目錄的 `docs/m6-spec.md` r17 為準，尤其是 §0.2、§0.3 第 12 項、§1.1、§2.1、§6.1 與 §6.2。
+本設計以目前工作目錄的 `docs/m6-spec.md` r18 為準，尤其是 §0.2、§0.3 第 12 項、§1.1、§2.1、§6.1 與 §6.2。
+
+r7 修訂（owner 2026-12-16）：交接主機為 gb10（Q25），9900X 留給 serialwrap，不在範圍。正式直接部署採非 root 同 UID，由 owner 帳號（UID 1000）執行並使用 user 層 systemd（Q30～Q32）；A-INT 在 gb10 為獨立 instance。§3～§6 的盤點與候選清單沿用另一台主機的 r1～r6 查證；gb10 差異見 §11 與規格 §2.1，依 gb10 改寫屬 D 線後續卡。
 
 r6 以 [r5](<編排目錄>/m6/design/WP-D1-r5.md) 為基稿，只處理[第 5 輪審查](<編排目錄>/m6/design/WP-D1-review5.md)的 D7～D10 與「可以刪的」。owner 2026-12-05 的四項裁決維持不變。
 
@@ -556,7 +558,7 @@ symlink 項目另記錄連結本身的身分與目標字串。目錄項目包含
 1. 完成全部入列項目的歸屬與使用者查證。
 2. 固定清單內容與 digest。
 3. 把清單 digest、installer source tree 與部署身分寫入 journal。
-4. 讓 owner 的逐步簽核綁定這份清單。
+4. 讓 owner 對最終固定清單的簽核綁定這份清單。
 
 第 2～4 步停用會移除或替換的連結及入口，必須在首次停用前完成上述清單綁定。停用的意圖與結果按 §7.2 記錄；這些項目仍由第 10～11 步核對。
 
@@ -1136,7 +1138,7 @@ installer state 必須：
 
 journal 記錄：
 
-- 逐步 owner 簽核。
+- owner 對最終固定清單與交接日開始時間的兩筆簽核（Q37）。
 - 允許清單與 Git 清單 digest。
 - 各項操作的意圖與完成結果，包含第 2～4 步停用造成的具名入口、權限變更與連結移除。
 - 停用前的原始資料、服務狀態與 abort 恢復結果。
@@ -1183,16 +1185,15 @@ M6 改為：
 
 ### 8.1 WP-A0 提供的接點
 
-WP-D1 不另定安裝布局。它消費 WP-A0 的以下結果：
+WP-D1 消費 WP-A0 r4 的同 UID 入口與布局，consumer 與 Core 同 UID（Q30 Q-D）：
 
-- 程式、設定、狀態、repo、job、release 與 runtime 路徑。
-- 憑證來源與快取路徑。
-- 服務名稱與 supervisor。
-- 部署身分與 DB 身分。
-- UID 範圍與隔離模式。
-- 安裝、健康檢查、管理、備份、還原與憑證同步入口。
-- owner 與唯讀 consumer 的不同連線權限。
+- P：`~/.local/share/thala/<instance>/runtimes/<build-id>/` 與 `current`。
+- C：`~/.config/thala/<instance>/`，包含 `daemon.json`（0600）與 `deployment.json`。
+- S：`~/.local/share/thala/<instance>/data/`，包含 `credential-source`；`sync-creds` 排除 jev/key。
+- R：`/run/user/<uid>/thala-<instance>`。
+- installer state：`~/.local/state/thala-installer/<instance>/`，位置固定，位於刪除清單與正式 DB 之外。
 
+主機前置檢查後，自固定候選 image 匯出 runtime，核對 digest、build identity 與正式標記；產生同 UID 設定（gate 逾時 7200、provider 停用），建立 S 布局、安裝 user unit。首次啟動關閉 intake，並在同一交易寫入 `IntakeClosed`；之後 seed-repo（同 UID 時 daemon 不建 repo）、驗證 DB、執行 doctor 與同 UID smoke，再開放送件。
 既有容器 `CtlTarget` 繼續使用。直接部署新增 `InstallTargetPort` 實作，共用 smoke 的格式、固定身分與結果驗證；提交內容必須依 §8.4 綁定部署模式。
 
 現有 `CtlTarget::install` 走 `up --fresh/--resume-fresh`。`initialize_clean_state` 實際只執行 health。直接部署不能照搬 Docker 命令。[程式依據](crates/thala-daemon/src/installer/target.rs:211)
@@ -1212,7 +1213,7 @@ WP-D1 不另定安裝布局。它消費 WP-A0 的以下結果：
 9. 將 consumer 改指向新正式部署；切換期間顯示不可用。
 10. 讀回驗證通過後，移除舊保存物與 volume。
 
-第 10 項遵守規格 §11 第 7 項，不增加一次 owner 確認。當批與逐步簽核仍按規格登記。
+第 10 項遵守規格 §11 第 7 項，不增加一次 owner 確認。依 owner 12-17 Q37，journal 只登記最終固定清單與交接日開始時間兩筆簽核；D5 唯讀演練不需簽核。
 
 保存物不匯入新的正式 DB。此流程不建立永久 legacy archive。
 
@@ -1243,10 +1244,10 @@ WP-D1 不另定安裝布局。它消費 WP-A0 的以下結果：
 2. 沿用既有 `smoke-<installer_run_label>` 固定 claim ID。
 3. 以既有 smoke 內容為基礎，產生完整 `SubmitRecord`。
 4. 固定 claim ID、repo、target branch、spec、authorization、budget 與 workflow。
-5. UID 隔離模式使用 `same_uid_opt_in=false`。
-6. 已依 A-R2 與規格 §11 第 3 項採用同 UID 模式時，使用 `same_uid_opt_in=true`。
+5. UID 隔離可選模式（M7）使用 `same_uid_opt_in=false`。
+6. 正式環境只走同 UID 模式，使用 `same_uid_opt_in=true`。
 7. 將部署模式、完整提交內容及其 digest 持久化到同一 installer state，並由 journal 綁定。
-8. 完成第 15 步簽核後，才以固定檔案執行 `submit --smoke --file`。
+8. 第 15 步的提交準備完成後，才以固定檔案執行 `submit --smoke --file`。
 
 同 UID 授權只作用於這張固定 smoke claim。spec、budget 與其他授權沿用既有 smoke 契約，不藉此擴張工作範圍。
 
@@ -1256,13 +1257,13 @@ WP-D1 不另定安裝布局。它消費 WP-A0 的以下結果：
 
 既有 `submit_smoke_claim` 已接受同一 ID、同內容的重送。只有 claim 數為一且提交內容相符時，才視為冪等成功；其他內容仍被拒絕。[程式依據](crates/thala-store/src/write.rs:1916)
 
-驗收在既有直接部署 smoke 測試加入 UID 隔離與同 UID 兩個情境。兩者都要走到真實 claim 結案；同 UID 情境不能只檢查提交成功。這遵守 A-R1，且不把 UID 專屬隔離驗收套到同 UID 模式。
+M6 驗收只要求同 UID 情境走到真實 claim 結案，不能只檢查提交成功；UID 隔離情境移至 M7。
 
 省略這份提交契約，會讓規格允許的同 UID 部署在 legacy 已刪除後無法派工，最終卡在 smoke 逾時。
 
 ## 9. 交接日十七步
 
-下表是唯一交接流程。每一步開始前，journal 都須有 owner 對該步的簽核。
+下表是唯一交接流程。依 owner 12-17 Q37，journal 須先有 owner 對最終固定清單與交接日開始時間的兩筆簽核；之後由主 agent 與 installer 依中止條件自動進行，條件成立時停下等 owner。D5 唯讀演練不需簽核。十七步均由 owner 帳號執行，不需 root；舊 Thala 為 gb10 的容器 `thala-runtime`，使用 docker 群組即可。
 
 | 步 | 動作與完成條件 |
 |---|---|
@@ -1277,11 +1278,11 @@ WP-D1 不另定安裝布局。它消費 WP-A0 的以下結果：
 | 9 | 驗證全部已知復活入口與程式讀取／搜尋路徑仍失效；完成足夠長的程序觀察窗，確認 writer 無法復活。 |
 | 10 | 先持久化不可回頭的進度，再依固定清單移除 Git 項目、程式、設定與狀態；先前停用已移除的項目按 §7.4 核對紀錄與缺席。 |
 | 11 | 分別驗證路徑、連結本身、worktree metadata、ref 與復活入口不存在，包含第 2～4 步已移除的具名連結。 |
-| 12 | 使用 WP-A0 的直接部署入口安裝固定候選版本；保持 intake 關閉。 |
+| 12 | 以 WP-A0 r4 的同 UID 入口安裝固定候選版本：匯出 runtime、產生設定、安裝 user unit、首次啟動、seed-repo；以 owner 帳號執行，不需 root，intake 關閉。 |
 | 13 | 驗證唯一的乾淨正式 DB；不重新初始化。 |
-| 14 | 執行 doctor，確認隔離模式、權限、憑證接點與部署身分；接著完成規格 §8 的安裝後驗證。 |
+| 14 | 執行 doctor，確認預期隔離模式為同 UID、權限、憑證接點與部署身分；同 UID 模式、Docker API 的 `docker_api_reachable_ack=true` 與 consumer 可讀 DB 歸為 owner 已接受，不算失敗，`doctor --strict` 只拒絕 error。接著完成規格 §8 的安裝後驗證；#43 驗證同 UID 布局的物件權限。 |
 | 15 | 依 §8.4 固定並提交完整 smoke 內容，等待真實 claim 結案；滿足規格 §7.2 後寫入 handoff marker。 |
-| 16 | 開放送件；consumer 只取得唯讀權限，owner 保有回答與最終核准權限。 |
+| 16 | 開放送件；consumer 唯讀屬協定層（Q30 Q-D），不需建群組；owner 保有回答與最終核准權限。 |
 | 17 | 記錄完成並釋放鎖。 |
 
 第 2、3 步取代原計畫的建立與驗證 fence，步號不變。入口漏停用而在第 6 步前產生的新工作，必須由第二次 scan 擋下；第 6 步後仍須維持停用，不宣稱具備交易內 fence 的保證。
@@ -1291,7 +1292,7 @@ WP-D1 不另定安裝布局。它消費 WP-A0 的以下結果：
 第 17 步之後：
 
 1. 執行同 repo 兩張 ready claim 的 merge queue smoke。
-2. 執行重新登入與重開機的 cortex 復活驗證。
+2. 執行重新登入與重開機驗證：Thala 的 user unit 經 linger 自動起來，cortex 沒有起來。
 3. 將結果登記為 X3 與 X9 證據。
 4. 不重新執行安裝或初始化 DB。
 
@@ -1322,7 +1323,7 @@ WP-D1 不另定安裝布局。它消費 WP-A0 的以下結果：
 | `c9_multi_root_binding_changed_refused` | 清單或部署身分改變時拒絕；state 只對實際刪除範圍做重疊檢查。 |
 | `c9_single_production_lock` | 不同 CLI state 參數仍不能同時操作同一正式交接。 |
 | `c9_direct_install_resume_preserves_db` | DB 建立前後及 journal 寫入前後中斷，始終保留同一 DB。 |
-| `c9_direct_smoke_idempotent` | UID 隔離與同 UID 都能完成 smoke；提交回覆遺失後仍只有原 claim，且內容或模式漂移會被拒絕。 |
+| `c9_direct_smoke_idempotent` | M6 只驗同 UID smoke，UID 隔離情境移 M7；提交回覆遺失後仍只有原 claim，且內容或模式漂移會被拒絕。 |
 | `c9_old_thala_retirement` | drain 仍可寫入時拒絕；缺物件或 evidence 時拒絕讀回通過。 |
 | `c9_old_thala_readback_then_remove` | 讀回失敗不移除；成功後自動移除保存物與 volume。 |
 | `c9_installer_artifact_boundary` | 一般 release 無真實 adapter；專用產物有正式 adapter 且無 fixture／注入入口。 |
@@ -1367,21 +1368,23 @@ watcher 另驗證：
 
 ## 11. 交接前必須補完的查證
 
-1. 取得各入口實際解析的 authority 路徑，並完成 §4.5 的阻斷方式、適用身分與驗證方法清冊。
-2. 完成 `/var/lib/cortex*` 與 `/opt/cortex` 的逐項歸屬與使用者盤點。
-3. 完成 `m5-cred-src-build.sh` 的具體改接與隔離驗收。
-4. 完成 watcher 腳本與通知狀態搬出、舊實作停止及舊相依解除的證據；正式 Thala claim 的目標確認與改接驗收單獨追蹤。
-5. 完成八支 router、`jev-complexity.py` 與其他金鑰使用者的改接。
-6. 完成 pipx 兩份 cortex 副本、原始碼、runtime pin 與 demo runtime 的處置，確認直接 Python 及根覆寫不能繞過停用。
-7. 補齊全部 unit instance、drop-in、wants、alias、其他 scheduler 及已存活的獨立投遞程序。
-8. 按 §3.3 整理 workflow 世代與 41 筆 slice；依「有交付補結案、其餘拒絕」完成處置並讀回證據，沒有符合完成契約之入口的例外明確回報。
-9. 對照交付 journal、交易與 spool，證明未對帳操作為零。
-10. 補齊 cortex worktree 登記與其餘 ref 的逐項證據。
-11. 對 conventions、embedebuguide 與歷史 registry 所列其他 repo 完成建立者追查。
-12. 完成 §4.4 維運對照表的逐項改接或移除，包含 `final-e2e.sh`、`watch-reject.sh`；確認備份、quarantine、scratch 與維運產物沒有留下復原入口。
-13. 取得舊 Thala 的實際容器、volume、掛載與 restart policy 清單。
-14. 在有主機可見性的環境完成 WP-D5 唯讀演練。
-15. 重新送審最終固定清單。
+1. 取得各入口實際解析的 authority 路徑，並完成 §4.5 的阻斷方式、適用身分與驗證方法清冊。 gb10（12-16）：大致完成：systemd 兩個程序的 PSC_* 根已以雜湊比對確認；psc、cockpit、cost 實際解析的根待確認。
+2. 完成 `/var/lib/cortex*` 與 `/opt/cortex` 的逐項歸屬與使用者盤點。 gb10（12-16）：不適用：`/var/lib/cortex*`、`/opt/cortex` 不存在。
+3. 完成 `m5-cred-src-build.sh` 的具體改接與隔離驗收。 gb10（12-16）：不適用：`m5-cred-src-build.sh` 不存在；`~/thala-host/creds/jev/key` 的來源待查。
+4. 完成 watcher 腳本與通知狀態搬出、舊實作停止及舊相依解除的證據；正式 Thala claim 的目標確認與改接驗收單獨追蹤。 gb10（12-16）：沒有 `hippo-adoption-bro-watch`，不適用。
+5. 完成八支 router、`jev-complexity.py` 與其他金鑰使用者的改接。 gb10（12-16）：router 不存在；`jev-complexity.py` 已完成（D1-11）。
+6. 完成 pipx 兩份 cortex 副本、原始碼、runtime pin 與 demo runtime 的處置，確認直接 Python 及根覆寫不能繞過停用。 gb10（12-16）：清單已列出：pipx 0.1.9 與 `~/.local/bin/cortex`、paulshaclaw `.venv` 的 0.1.10 與 `.venv/bin/cortex`、`~/projects/paulsha-cortex-backup-20261021`、`~/projects/cortex-runtime/bin/agy`；處置未做。
+7. 補齊全部 unit instance、drop-in、wants、alias、其他 scheduler 及已存活的獨立投遞程序。 gb10（12-16）：完成：3 個 user 單元與 2 個 wants，沒有 drop-in、alias、system 單元、crontab、autostart、rc、agent hooks；linger=yes。其他使用者的 cron spool 需 root，未查。
+8. 按 §3.3 整理 workflow 世代與 41 筆 slice；依「有交付補結案、其餘拒絕」完成處置並讀回證據，沒有符合完成契約之入口的例外明確回報。 gb10（12-16）：已讀 jobs.json：jobs 144、slices 0、workflows 5，其中 ongoing 1（cockpit-jobs-three-axis），依 Q27 結案放棄。
+9. 對照交付 journal、交易與 spool，證明未對帳操作為零。 gb10（12-16）：部分完成，只有 metadata：delivery-journal 08-29、commit-spool 25 檔、交易 0、control requests 0。
+10. 補齊 cortex worktree 登記與其餘 ref 的逐項證據。 gb10（12-16）：清單完成，建立者證據未查：paulshaclaw 有 5 個 worktree 登記、7 個非 main 分支、2 個 refs/cortex/mirror、1 個 stash、63 個 wf-* 獨立 clone；health-integrator 有 1 個 refs/cortex/mirror。
+11. 對 conventions、embedebuguide 與歷史 registry 所列其他 repo 完成建立者追查。 gb10（12-16）：完成（gb10 範圍）。
+12. 完成 §4.4 維運對照表的逐項改接或移除，包含 `final-e2e.sh`、`watch-reject.sh`；確認備份、quarantine、scratch 與維運產物沒有留下復原入口。 gb10（12-16）：完成（gb10 範圍）。
+13. 取得舊 Thala 的實際容器、volume、掛載與 restart policy 清單。 gb10（12-16）：完成：thala-runtime、4 個 volume、unless-stopped、3 個唯讀 bind。
+14. 在有主機可見性的環境完成 WP-D5 唯讀演練。 gb10（12-16）：未做。
+15. 重新送審最終固定清單。 gb10（12-16）：未做。
+
+待定：63 個 `wf-*` clone 與 `paulshaclaw/runtime/handoff/` 不在 §6.3 的登記／ref／目錄契約內，清理規則待定；paulshaclaw `.venv` 的處置方式（套件流程或逐項刪除）待定。盤點紀錄：`GB10-CORTEX-INVENTORY-20261216`。
 
 Hippo 本體事項依裁決送 Hippo issue，不轉成 cortex 修補或 M6 多 repo 功能。
 
@@ -1411,7 +1414,7 @@ Hippo 本體事項依裁決送 Hippo issue，不轉成 cortex 修補或 M6 多 r
 
 ### D1-3：停用全部 legacy 入口與確認停用生效
 
-- **目標**：依 r17 改寫第 2、3 步，停用全部已知建立、修改及復活入口；不修補 cortex。
+- **目標**：依 r17 改寫第 2、3 步，停用全部已知建立、修改及復活入口；不修補 cortex。gb10 只有 user 層，privileged 程序驗證不適用（Q25）。
 - **影響檔案**：`installer.rs`、`installer/host.rs`、既有交接步驟型別與測試；正式停用操作沿用 D1-4b 的 adapter。
 - **驗收**：
   1. fence 接點及必要條件改為入口停用，沒有假 fence 成功紀錄，也不向任何 cortex 副本部署修補。
@@ -1434,7 +1437,7 @@ Hippo 本體事項依裁決送 Hippo issue，不轉成 cortex 修補或 M6 多 r
 - **目標**：接上入口停用、service 管理、shutdown、固定清單與不存在驗證。
 - **影響檔案**：新增 `installer/cortex.rs`、adapter 測試。
 - **驗收**：
-  1. 按 §4.5 停用程式讀取／搜尋路徑、服務與投遞程序；一般 UID 與 privileged 程序分別驗證，不明狀態使流程停止。
+  1. 按 §4.5 停用程式讀取／搜尋路徑、服務與投遞程序；按實際身分驗證，不明狀態使流程停止；gb10 只有 user 層，privileged 程序驗證不適用（Q25）。
   2. shared parent 與清單外項目不變；路徑身分或使用者證據失效時不擴大刪除。
   3. 連結、venv 內容與套件登記按具名項目處理；第 2～4 步操作共用 journal，支援第 10 步前恢復原權限及服務狀態。
   4. watcher 尚未完成新的監看功能，不阻擋無相依項目清理。
@@ -1471,12 +1474,12 @@ Hippo 本體事項依裁決送 Hippo issue，不轉成 cortex 修補或 M6 多 r
 
 ### D1-8：直接部署 target
 
-- **目標**：消費 WP-A0 的入口與布局，實作 `InstallTargetPort`。
+- **目標**：消費 WP-A0 r4 的同 UID 入口與布局，實作 `InstallTargetPort`。
 - **影響檔案**：新增 `installer/direct_target.rs`、`installer/target.rs`、直接部署測試。
 - **驗收**：
-  1. 不呼叫 Docker 專用安裝命令。
-  2. 保留 WP-A0 的隔離、憑證與 consumer 權限契約。
-  3. 依實際部署模式產生 §8.4 的完整 smoke 提交內容。
+  1. 以 owner 帳號執行同 UID 安裝，不需 UID 分支或 root 能力；不呼叫 Docker 專用安裝命令，只有匯出 runtime 時讀取 image。
+  2. 使用 §8.1 的布局、憑證與協定層 consumer 唯讀契約，完成設定、user unit、首次啟動及 seed-repo。
+  3. 產生 §8.4 的完整 smoke 提交內容，只走 `same_uid_opt_in=true`。
   4. 安裝與 resume 核對同一部署身分。
 
 ### D1-9：正式 DB 與 smoke 續跑
@@ -1487,7 +1490,7 @@ Hippo 本體事項依裁決送 Hippo issue，不轉成 cortex 修補或 M6 多 r
   1. DB 建立後的中斷不重新初始化。
   2. 不明 DB 與不同部署身分一律拒絕。
   3. 提交回覆遺失後重送原內容，仍只有原 smoke claim。
-  4. UID 隔離與同 UID 都能完成 smoke；模式或內容漂移時停止。
+  4. 同 UID 能完成 smoke；模式或內容漂移時停止。
 
 ### D1-10：舊 Thala 退役
 
@@ -1519,7 +1522,7 @@ Hippo 本體事項依裁決送 Hippo issue，不轉成 cortex 修補或 M6 多 r
 - **驗收**：
   1. 真實多根目錄 fixture、合法 symlink 與拋棄式舊 Thala 走完十七步；無 legacy fence 時仍按 §4.5、第二次 scan 與 writer 無法復活驗收。
   2. 中途故障仍使用同一 journal、鎖與固定清單。
-  3. 兩種直接部署隔離模式都依序完成 doctor、安裝後驗證、真實 smoke 與 marker。
+  3. 直接部署（同 UID）依序完成 doctor、安裝後驗證、真實 smoke 與 marker。
   4. 清理後的 paulshaclaw 與保留使用者不再依賴已刪 cortex 項目。
 
 ## 13. owner 裁決（2026-12-05）

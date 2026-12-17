@@ -14,7 +14,7 @@ fn fixture() -> Fixture {
     fs::write(p.join("daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}","state_db":"{0}/state.db","runtime_root":"{0}","release_root":"{0}"}},"repo_dir":"{0}","docker_api_reachable_ack":true}}"#, p.display())).unwrap();
     executable(
         &p.join("fakebin/systemctl"),
-        &format!("#!/bin/sh\necho \"$*\" >> '{0}/systemctl'\ncase \"$2\" in kill) test ! -e '{0}/kill-fail';; show) test ! -e '{0}/slow-show' || sleep 2; case \"$4\" in ActiveState) echo inactive;; *) echo /unit;; esac;; is-active) echo inactive; exit 3;; stop) test ! -e '{0}/slow-stop' || sleep 2; test ! -e '{0}/stop-fail';; esac\n", p.display()),
+        &format!("#!/bin/sh\necho \"$*\" >> '{0}/systemctl'\ncase \"$2\" in kill) test ! -e '{0}/slow-kill' || sleep 2; test ! -e '{0}/kill-fail';; show) test ! -e '{0}/slow-show' || sleep 2; case \"$4\" in ActiveState) echo inactive;; *) echo /unit;; esac;; is-active) echo inactive; exit 3;; stop) test ! -e '{0}/slow-stop' || sleep 2; test ! -e '{0}/stop-fail';; esac\n", p.display()),
     );
     executable(&p.join("program/bin/thala"), &format!("#!/bin/sh\necho \"$*\" >> '{0}/calls'\ncase \"$*\" in 'drain --reason down') echo opened=true; test ! -e '{0}/drain-fail';; 'drain status --json') if test -e '{0}/busy'; then echo '{{\"active_jobs\":1}}'; elif test -e '{0}/release'; then echo '{{\"gates\":[{{\"reason\":\"release_switch\",\"closed_seq\":null}}]}}'; else echo '{{}}'; fi;; esac\n", p.display()));
     f
@@ -106,4 +106,15 @@ fn stop_deadline_includes_stop_and_queries() {
         assert_eq!(o.status.code(), Some(5), "{marker}: {}", output(&o));
         assert!(f.calls().contains("drain --reopen --reason down"));
     }
+}
+
+#[test]
+fn crash_slow_kill_obeys_stop_deadline_and_reopens() {
+    let f = fixture();
+    fs::write(f.tmp.path().join("slow-kill"), "").unwrap();
+    let o = run(&f, &["down", "--crash"]);
+    assert_eq!(o.status.code(), Some(5), "{}", output(&o));
+    assert!(output(&o).contains("C8-C"));
+    assert!(f.calls().contains("drain --reopen --reason down"));
+    assert!(!system(&f).contains("--user stop"));
 }

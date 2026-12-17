@@ -13,7 +13,7 @@ fn fixture() -> Fixture {
     let p = f.tmp.path();
     fs::write(p.join("daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}","state_db":"{0}/state.db","runtime_root":"{0}","release_root":"{0}"}},"repo_dir":"{0}","docker_api_reachable_ack":true}}"#, p.display())).unwrap();
     executable(&p.join("fakebin/systemctl"), &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{0}/systemctl'\ncase \"$2\" in cat) test ! -e '{0}/missing';; is-active) test -e '{0}/active';; start) test ! -e '{0}/create-marker' || echo '{{\"key\":\"actual\",\"state\":\"ready\"}}' > '{0}/volume-set.json';; esac\n", p.display()));
-    executable(&p.join("program/bin/thala"), &format!("#!/bin/sh\necho \"$*\" >> '{0}/calls'\nif [ \"$1\" = health ]; then\n n=0; test ! -f '{0}/count' || n=$(cat '{0}/count'); n=$((n+1)); echo $n > '{0}/count'\n test ! -e '{0}/always-fail' || exit 1\n test $n -gt 2 || test ! -e '{0}/delayed' || exit 1\n exit 2\nfi\nexit 0\n", p.display()));
+    executable(&p.join("program/bin/thala"), &format!("#!/bin/sh\necho \"$*\" >> '{0}/calls'\nif [ \"$1\" = health ]; then\n n=0; test ! -f '{0}/count' || n=$(cat '{0}/count'); n=$((n+1)); echo $n > '{0}/count'\n test ! -e '{0}/always-fail' || exit 1\n test $n -gt 2 || test ! -e '{0}/delayed' || exit 1\n test ! -e '{0}/delayed' || exit 2\n exit 0\nfi\nexit 0\n", p.display()));
     f
 }
 fn run(f: &Fixture, args: &[&str]) -> Output {

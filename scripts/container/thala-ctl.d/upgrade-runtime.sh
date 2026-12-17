@@ -40,6 +40,11 @@ PY
   output=$("$ctl" "${drain[@]}" 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '排空失敗；未停止服務' "$output"; return "$rc"; }
   # 只接受開啟結果緊接的序號，不能從事後狀態推測歸屬。
   local first second
+  # thala-ctl exec 先印結論，原始輸出縮排兩格。
+  if [[ "$output" == OK*$'\n'* ]]; then
+    output=${output#*$'\n'}
+    output=$(printf '%s\n' "$output" | sed 's/^  //')
+  fi
   first=${output%%$'\n'*}
   if [[ "$first" == opened=true && "$output" == *$'\n'* ]]; then
     second=${output#*$'\n'}; second=${second%%$'\n'*}

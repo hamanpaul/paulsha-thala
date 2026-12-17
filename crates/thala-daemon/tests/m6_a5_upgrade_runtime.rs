@@ -63,7 +63,7 @@ echo "$*" >> "$LOG"
 case "$*" in
 'disk-guard') echo checked;;
 'exec trial freeze status') if [ "$CASE" = freeze ]; then echo active; else echo none; fi;;
-'exec drain --reason upgrade'*) [ "$CASE" != drain ] || exit 5; if [ "$CASE" = replaced_during_wait ]; then touch "$MARK"; fi; if [ "$CASE" = unowned ]; then echo opened=false; else printf "opened=true\nopened_seq=7\n"; fi;;
+'exec drain --reason upgrade'*) [ "$CASE" != drain ] || exit 5; if [ "$CASE" = replaced_during_wait ]; then touch "$MARK"; fi; if [ "$CASE" = unowned ]; then printf "OK 命令完成\n  opened=false\n"; else printf "OK 命令完成\n  opened=true\n  opened_seq=7\n"; fi;;
 'exec drain --reopen --expect-seq 7') if [ "$CASE" = changed ] || [ "$CASE" = replaced_during_wait ]; then echo REFUSED; exit 3; fi;;
 'exec drain status --json') n=7; if { [ "$CASE" = changed ] || [ "$CASE" = replaced_during_wait ]; } && [ -f "$MARK" ]; then n=8; fi; touch "$MARK"; echo "{\"gates\":[{\"reason\":\"drain\",\"closed_seq\":null,\"opened_seq\":$n}]}";;
 'up --resume-fresh') [ "$CASE" != up ] || exit 4;;

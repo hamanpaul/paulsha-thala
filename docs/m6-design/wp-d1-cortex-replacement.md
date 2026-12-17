@@ -107,7 +107,23 @@ psc、cockpit、cost 環境沒有 PSC_*，依 `runtime.py:66` 讀取 `cortex-man
 
 gb10 依 §3.1 解析 coordinator、control、monitor、specs、project config、run 與 repo 根。`J0` 的 jobs、slices、workflows 是工作 authority；`delivery-journal.json` 與 commit-spool 記錄交付效果，control requests 是尚未消費的命令。monitor snapshot、status 與 runtime handoff 是投影，不能單獨證明結案。工作來源須追溯 repo spec、OpenSpec、todo 與 provider；程序、排程及 Git 登記也須核對。
 
-掃描器直接唯讀檢查，不能 import cortex 執行盤點，以免載入 registry 產生副作用。另一台主機（r1～r6）：原 authority 資產登記與行號見 r6。
+盤點範圍仍包含下列 authority 與輸入；位置依 §3.1 的 gb10 解析根判定，未列出實際查證結果者不得推定存在或不存在。
+
+| authority 或輸入 | 位置與用途 |
+|---|---|
+| Job、Slice、workflow run | `<coordinator>/jobs.json`；gb10 的 `J0` 現況見 §3.3。 |
+| claim 的工作來源綁定 | `<monitor>/work-items.snapshot.json` 的來源與 ownership。 |
+| 工作來源原件 | 受管 repo 的 spec、OpenSpec、todo 與已保存的 provider 資料，依 snapshot 逐筆追溯。 |
+| git 操作與交付進度 | `<coordinator>/delivery-journal.json`；gb10 的檔案與內容查證狀態見 §3.4。 |
+| 尚未消費的控制命令 | `<control>/requests/*.json`；gb10 現況見 §3.4。 |
+| 控制結果、程序鎖與投影 | `<control>/done`、`status.json`、`activity.json`、`manager.lock`；不能代替 jobs 與交付 authority。 |
+| builder、reviewer、gate 的交付入口 | commit-spool、review-verdicts、job spec、prompt、gate ledger 與 exit 檔；gb10 commit-spool 的查證狀態見 §3.4。 |
+| 額度與派工資格 | quota reservations、qualification index、receipts、admission decisions。 |
+| 執行設定 | instance bootstrap、project config、model identities、systemd 設定與 drop-in；gb10 服務現況見 §4.1。 |
+| 程序與復活來源 | systemd、timer、launcher、CLI、維運腳本及 job template；gb10 現況見第 4 節。 |
+| Git 登記與 ref | 每個受管 repo 的 common git dir；建立者證據來自 jobs、workflow 與 reclaim 紀錄，不能由 ref 前綴判斷。 |
+
+掃描器沿用 cortex 的 `trust_root/registry.py` 資產登記檢查漏項，並直接唯讀檢查，不能 import cortex 執行盤點，以免載入 `JobRegistry` 清理暫存檔而產生副作用。另一台主機（r1～r6）：原 authority 資產登記、建立修改者與程式行號見 r6；這些行號不作為 gb10 執行副本的行號。
 
 ### 3.3 已找到的 authority 根目錄
 

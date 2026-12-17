@@ -131,3 +131,33 @@ fn direct_seed_sources_and_refusals() {
     config(&f, Path::new("relative"));
     assert_eq!(run(&f, &src, &[]).status.code(), Some(3));
 }
+
+#[test]
+fn container_receives_shared_python_on_stdin() {
+    let f = Fixture::new();
+    let root = f.tmp.path();
+    fs::create_dir(root.join("config")).unwrap();
+    direct_ctl::executable(&root.join("fakebin/docker"), &format!("#!/bin/sh\ncase \"$1\" in volume) exit 0;; run) printf '%s\\n' \"$@\" > '{0}/args'; cat > '{0}/stdin'; echo 'repo=/git/repo CLONED';; esac\n", root.display()));
+    let out = f
+        .command(&["seed-repo", "https://example.invalid/repo", "--if-same"])
+        .env("THALA_DEPLOYMENT", "container")
+        .env("THALA_IMAGE", "test-image")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        fs::read(root.join("stdin")).unwrap(),
+        fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/container/thala-ctl.d/seed-repo.py"
+        ))
+        .unwrap()
+    );
+    let args = fs::read_to_string(root.join("args")).unwrap();
+    assert!(args.contains("test-image\n-\n1\n0\nhttps://example.invalid/repo\n"));
+    assert!(args.contains("type=volume,src=thala-git,dst=/git"));
+}

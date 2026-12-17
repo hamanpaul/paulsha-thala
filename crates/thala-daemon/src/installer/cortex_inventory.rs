@@ -30,6 +30,8 @@ pub enum EntryKind {
     Symlink,
     GitRef,
     Worktree,
+    Socket,
+    EmptyDirectory,
 }
 
 /// 某個使用者的遷移或退役處置證據。
@@ -59,6 +61,21 @@ pub struct EntrypointDisableRecord {
 pub struct SymlinkIdentityRecord {
     pub link_identity: String,
     pub target: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerKind {
+    VenvPackage,
+    RepoUntracked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerRecord {
+    pub kind: ContainerKind,
+    pub root: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +109,10 @@ pub struct InventoryEntryRecord {
     /// 相依且尚未完成的工作（例如 watcher 改接）；只讓該項暫不入列，不阻擋其他項目。
     #[serde(default)]
     pub pending_dependency: Option<String>,
+    #[serde(default)]
+    pub container: Option<ContainerRecord>,
+    #[serde(default)]
+    pub vanishes_on_stop: bool,
 }
 
 /// 掃描中找到、但無法歸入已知項目的事實；不得省略。
@@ -111,6 +132,8 @@ pub struct InventoryDocumentRecord {
     pub entries: Vec<InventoryEntryRecord>,
     #[serde(default)]
     pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +144,11 @@ pub enum RejectionReason {
         user: String,
     },
     SharedParent,
+    ProtectedPath,
+    OutsideContainer,
+    ContainerRootTargeted,
+    InvalidContainerKind,
+    InvalidEntryFields,
     UnexpandedPath,
     /// 路徑不是唯一標準形式（須 `~/` 或 `/` 開頭，無空元件、`.`、`..`）。
     NonCanonicalPath,
@@ -166,7 +194,7 @@ fn is_blank(s: &str) -> bool {
 }
 
 /// 等於或為任一共用父目錄的祖先（其下含保留目錄，不得當遞迴刪除捷徑）。
-fn is_shared_or_ancestor(path: &str) -> bool {
+pub fn is_shared_or_ancestor(path: &str) -> bool {
     let p = path.trim_end_matches('/');
     // 絕對路徑若含 `.agents` 元件，視同 HOME 展開後的形式，換回 `~` 再比對，避免繞過。
     let folded;
@@ -199,13 +227,28 @@ fn is_unexpanded(path: &str) -> bool {
 
 /// 標準形式：`~/` 或 `/` 開頭，其後各元件非空且不是 `.`、`..`、無結尾斜線；`$HOME` 不合。
 /// 設計 §5.3／§5.4／§6.4 的 system unit、/opt、/var/lib、/tmp worktree 皆為絕對路徑。
-fn is_canonical(path: &str) -> bool {
+pub fn is_canonical(path: &str) -> bool {
     path.strip_prefix("~/")
         .or_else(|| path.strip_prefix('/'))
         .is_some_and(|rest| {
             rest.split('/')
                 .all(|c| !c.is_empty() && c != "." && c != "..")
         })
+}
+
+/// 等於或為指定保留路徑的祖先，亦包含既定共用父目錄。
+pub fn is_protected_or_ancestor(path: &str, protected_paths: &[String]) -> bool {
+    is_shared_or_ancestor(path)
+        || protected_paths
+            .iter()
+            .any(|p| is_equal_or_ancestor(path, p))
+}
+
+fn is_equal_or_ancestor(path: &str, target: &str) -> bool {
+    path == target
+        || target
+            .strip_prefix(path)
+            .is_some_and(|s| s.starts_with('/'))
 }
 
 /// 逐項驗證；回傳全部拒絕原因。
@@ -294,6 +337,56 @@ pub fn validate_entry(
         }
         _ => {}
     }
+    if entry.vanishes_on_stop && !matches!(entry.kind, EntryKind::File | EntryKind::Socket) {
+        why.push(RejectionReason::InvalidEntryFields);
+    }
+    if (entry.kind == EntryKind::Socket && (!entry.children.is_empty() || entry.symlink.is_some()))
+        || (entry.kind == EntryKind::EmptyDirectory && !entry.children.is_empty())
+    {
+        why.push(RejectionReason::InvalidEntryFields);
+    }
+    if let Some(container) = &entry.container {
+        if !is_canonical(&container.root) || is_unexpanded(&container.root) {
+            why.push(RejectionReason::NonCanonicalPath);
+        }
+        if is_blank(&container.name) {
+            why.push(RejectionReason::MissingField {
+                field: "container.name",
+            });
+        }
+        if entry.path == container.root {
+            why.push(RejectionReason::ContainerRootTargeted);
+        } else if !entry
+            .path
+            .strip_prefix(&container.root)
+            .is_some_and(|s| s.starts_with('/'))
+        {
+            why.push(RejectionReason::OutsideContainer);
+        } else {
+            let relative = &entry.path[container.root.len() + 1..];
+            let valid = match container.kind {
+                ContainerKind::VenvPackage => {
+                    let parts: Vec<_> = relative.split('/').collect();
+                    (relative.starts_with("bin/")
+                        || (parts.len() >= 4
+                            && parts[0] == "lib"
+                            && parts[1].starts_with("python")
+                            && parts[2] == "site-packages"))
+                        && matches!(
+                            entry.kind,
+                            EntryKind::File | EntryKind::Directory | EntryKind::Symlink
+                        )
+                }
+                ContainerKind::RepoUntracked => {
+                    !relative.split('/').any(|p| p == ".git")
+                        && matches!(entry.kind, EntryKind::File | EntryKind::Directory)
+                }
+            };
+            if !valid {
+                why.push(RejectionReason::InvalidContainerKind);
+            }
+        }
+    }
     if let Some(e) = &entry.entrypoint {
         for (field, value) in [
             ("block_method", &e.block_method),
@@ -324,10 +417,52 @@ pub fn build_executable(
     if !doc.findings.is_empty() {
         return Err(InventoryError::Blocked(doc.findings.clone()));
     }
+    let mut invalid_paths = Vec::new();
+    for path in &doc.protected_paths {
+        let mut reasons = Vec::new();
+        if !is_canonical(path) {
+            reasons.push(RejectionReason::NonCanonicalPath);
+        }
+        if is_unexpanded(path) {
+            reasons.push(RejectionReason::UnexpandedPath);
+        }
+        if !reasons.is_empty() {
+            invalid_paths.push((path.clone(), reasons));
+        }
+    }
+    if !invalid_paths.is_empty() {
+        return Err(InventoryError::Rejected(invalid_paths));
+    }
+    let roots: Vec<_> = doc
+        .entries
+        .iter()
+        .filter_map(|e| e.container.as_ref().map(|c| c.root.as_str()))
+        .collect();
     let mut entries = Vec::new();
     let mut deferred = Vec::new();
     let mut rejected = Vec::new();
     for entry in &doc.entries {
+        let mut cross = Vec::new();
+        if std::iter::once(&entry.path)
+            .chain(entry.children.iter())
+            .any(|p| {
+                doc.protected_paths
+                    .iter()
+                    .any(|protected| is_equal_or_ancestor(p, protected))
+            })
+        {
+            cross.push(RejectionReason::ProtectedPath);
+        }
+        if std::iter::once(&entry.path)
+            .chain(entry.children.iter())
+            .any(|p| roots.iter().any(|root| is_equal_or_ancestor(p, root)))
+        {
+            cross.push(RejectionReason::ContainerRootTargeted);
+        }
+        if !cross.is_empty() {
+            rejected.push((entry.path.clone(), cross));
+            continue;
+        }
         if let Some(dep) = entry.pending_dependency.as_deref().filter(|d| !is_blank(d)) {
             deferred.push((entry.path.clone(), dep.to_string()));
             continue;
@@ -366,6 +501,8 @@ mod tests {
             children: vec![],
             entrypoint: None,
             pending_dependency: None,
+            container: None,
+            vanishes_on_stop: false,
         }
     }
     fn doc(entries: Vec<InventoryEntryRecord>) -> InventoryDocumentRecord {
@@ -373,6 +510,7 @@ mod tests {
             schema_version: INVENTORY_SCHEMA_VERSION,
             entries,
             findings: vec![],
+            protected_paths: vec![],
         }
     }
 
@@ -619,5 +757,122 @@ mod tests {
         let inv = build_executable(&doc(vec![w, file("~/x/other")])).unwrap();
         assert_eq!(inv.entries.len(), 1);
         assert_eq!(inv.deferred.len(), 1);
+    }
+    #[test]
+    fn extended_inventory_contract() {
+        let base = serde_json::to_value(doc(vec![file("~/projects/paulshaclaw/.venv/bin/cortex")]))
+            .unwrap();
+        let mut v = base.clone();
+        v["protected_paths"] = serde_json::json!(["~/projects/paulshaclaw/.venv/bin/cortex"]);
+        let parsed: InventoryDocumentRecord = serde_json::from_value(v).unwrap();
+        assert!(build_executable(&parsed).is_err());
+        let mut v = base;
+        v["entries"][0]["container"] = serde_json::json!({"kind":"venv_package", "root":"~/projects/paulshaclaw/.venv", "name":"paulsha_cortex 0.1.10"});
+        let parsed: InventoryDocumentRecord = serde_json::from_value(v).unwrap();
+        assert!(build_executable(&parsed).is_ok());
+    }
+    #[test]
+    fn containers_and_protected_paths_are_guarded() {
+        let root = "~/projects/paulshaclaw/.venv";
+        let container = ContainerRecord {
+            kind: ContainerKind::VenvPackage,
+            root: root.into(),
+            name: "paulsha_cortex 0.1.10".into(),
+        };
+        for suffix in [
+            "bin/cortex",
+            "lib/python3.12/site-packages/paulsha_cortex",
+            "lib/python3.12/site-packages/paulsha_cortex-0.1.10.dist-info",
+        ] {
+            let mut e = file(&format!("{root}/{suffix}"));
+            e.container = Some(container.clone());
+            if !suffix.starts_with("bin/") {
+                e.kind = EntryKind::Directory;
+                e.children = vec![format!("{}/child", e.path)];
+            }
+            assert!(build_executable(&doc(vec![e])).is_ok());
+        }
+        for path in [root, "~/outside", "~/projects/paulshaclaw/.venv/pyvenv.cfg"] {
+            let mut e = file(path);
+            e.container = Some(container.clone());
+            assert!(build_executable(&doc(vec![e])).is_err(), "{path}");
+        }
+        let mut e = file(&format!("{root}/bin/cortex"));
+        e.kind = EntryKind::Socket;
+        e.container = Some(container.clone());
+        assert!(build_executable(&doc(vec![e])).is_err());
+        let mut e = file(&format!("{root}/bin/cortex"));
+        e.container = Some(container);
+        assert!(build_executable(&doc(vec![e, file("~/projects/paulshaclaw")])).is_err());
+        let repo = ContainerRecord {
+            kind: ContainerKind::RepoUntracked,
+            root: "~/projects/paulshaclaw".into(),
+            name: "handoff".into(),
+        };
+        let mut e = file("~/projects/paulshaclaw/runtime/handoff");
+        e.kind = EntryKind::Directory;
+        e.children = vec![format!("{}/item", e.path)];
+        e.container = Some(repo.clone());
+        assert!(build_executable(&doc(vec![e])).is_ok());
+        for path in [
+            "~/projects/paulshaclaw",
+            "~/projects/paulshaclaw/.git/config",
+        ] {
+            let mut e = file(path);
+            e.container = Some(repo.clone());
+            assert!(build_executable(&doc(vec![e])).is_err());
+        }
+        for path in ["~/x", "~/x/keep"] {
+            let mut d = doc(vec![file(path)]);
+            d.protected_paths = vec!["~/x/keep".into()];
+            assert!(build_executable(&d).is_err());
+        }
+        let mut e = file("~/x/dir");
+        e.kind = EntryKind::Directory;
+        e.children = vec!["~/x/dir/keep".into()];
+        let mut d = doc(vec![e]);
+        d.protected_paths = vec!["~/x/dir/keep/item".into()];
+        assert!(build_executable(&d).is_err());
+        d.protected_paths = vec!["~/elsewhere".into()];
+        assert!(build_executable(&d).is_ok());
+        d.protected_paths = vec!["~/bad/*".into()];
+        assert!(build_executable(&d).is_err());
+    }
+
+    #[test]
+    fn new_kinds_and_legacy_json() {
+        let mut e = file("~/x/socket");
+        e.kind = EntryKind::Socket;
+        e.vanishes_on_stop = true;
+        assert!(validate_entry(&e).is_ok());
+        e.children.push("~/x/socket/child".into());
+        assert!(validate_entry(&e).is_err());
+        e.children.clear();
+        e.symlink = Some(SymlinkIdentityRecord {
+            link_identity: "id".into(),
+            target: "target".into(),
+        });
+        assert!(validate_entry(&e).is_err());
+        let mut e = file("~/x/empty");
+        e.kind = EntryKind::EmptyDirectory;
+        assert!(validate_entry(&e).is_ok());
+        e.children.push("~/x/empty/child".into());
+        assert!(validate_entry(&e).is_err());
+        e.kind = EntryKind::Directory;
+        e.children.clear();
+        assert!(validate_entry(&e).is_err());
+        e.children.push("~/x/empty/child".into());
+        e.vanishes_on_stop = true;
+        assert!(validate_entry(&e).is_err());
+        let mut v = serde_json::to_value(doc(vec![file("~/x/legacy")])).unwrap();
+        v.as_object_mut().unwrap().remove("protected_paths");
+        let item = v["entries"][0].as_object_mut().unwrap();
+        item.remove("container");
+        item.remove("vanishes_on_stop");
+        let parsed: InventoryDocumentRecord = serde_json::from_value(v.clone()).unwrap();
+        assert!(build_executable(&parsed).is_ok());
+        v["entries"][0]["container"] =
+            serde_json::json!({"kind":"repo_untracked", "root":"~/x", "name":"x", "unknown":true});
+        assert!(serde_json::from_value::<InventoryDocumentRecord>(v).is_err());
     }
 }

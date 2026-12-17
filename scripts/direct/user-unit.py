@@ -33,10 +33,18 @@ def build(args, uid):
     for name, value in [('runtimes-dir', args.runtimes_dir), ('config', args.config)]:
         if not re.fullmatch(r'/[A-Za-z0-9._/@+-]+', value):
             raise ValueError(name + ' 路徑格式不符')
-    if not re.fullmatch(r'(?:[1-9][0-9]*[KMGT]?|infinity)', args.memory_max):
-        raise ValueError('memory-max 格式不符')
-    if not re.fullmatch(r'(?:[1-9][0-9]*|infinity)', args.tasks_max):
-        raise ValueError('tasks-max 格式不符')
+    for name, value, suffixes in [('memory-max', args.memory_max, 'KMGT'),
+                                  ('tasks-max', args.tasks_max, '')]:
+        if value == 'infinity':
+            continue
+        match = re.fullmatch(r'([1-9][0-9]*)([' + suffixes + r']?)' if suffixes
+                             else r'([1-9][0-9]*)()', value)
+        if not match:
+            raise ValueError(name + ' 格式不符')
+        number, suffix = match.groups()
+        # UINT64_MAX 是 systemd 的 infinity 保留值。
+        if len(number) > 20 or int(number) * (1024 ** (suffixes.index(suffix) + 1) if suffix else 1) >= 2**64 - 1:
+            raise ValueError(name + ' 超出範圍')
     prefix = args.runtimes_dir + '/current'
     if not (Path(prefix) / 'export.json').is_file():
         raise ValueError('runtime 缺少 export.json')

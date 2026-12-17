@@ -33,14 +33,42 @@ def call(command='render', extra=(), instance='demo', runtimes=p, cfg=config):
  return subprocess.run([sys.executable,'-I',str(script),command,'--instance',instance,'--runtimes-dir',str(runtimes),'--config',str(cfg),'--unit-dir',str(units),'--host-root',str(host),'--systemctl',str(systemctl),*extra],capture_output=True,text=True)
 def ok(r): assert r.returncode==0, r.stderr; return r.stdout
 def bad(r): assert r.returncode!=0, r.stdout
-render=ok(call()); sections={}; current=None
-for line in render.splitlines():
- if line.startswith('['): current=line; sections[current]=[]
- elif line: sections[current].append(line.split('=',1)[0])
-assert sections=={'[Unit]':['Description'],'[Service]':['Type','ExecStart','Environment','Environment','Environment','Environment','Environment','RuntimeDirectory','RuntimeDirectoryMode','RuntimeDirectoryPreserve','KillMode','Restart','RestartSec','TimeoutStopSec','MemoryMax','MemorySwapMax','TasksMax','NoNewPrivileges','StandardOutput','StandardError','LogRateLimitIntervalSec','LogRateLimitBurst'],'[Install]':['WantedBy']}
-for s in ['tini -s --','THALA_RUN_DIR=%t/thala-demo','MemoryMax=36G','MemorySwapMax=0','TasksMax=4096','NoNewPrivileges=yes']: assert s in render
-assert 'MemoryMax=2T' in ok(call(extra=['--memory-max','2T','--tasks-max','infinity']))
-for args in [['--memory-max','0'],['--memory-max','1 GB'],['--tasks-max','1G'],['--tasks-max','0']]: bad(call(extra=args))
+render=ok(call())
+prefix=str(p)+'/current'
+expected=f"""[Unit]
+Description=Thala demo (direct, same UID)
+
+[Service]
+Type=simple
+ExecStart={prefix}/bin/tini -s -- {prefix}/thala/bin/thala-init
+Environment=THALA_CONFIG={config}
+Environment=THALA_RUN_DIR=%t/thala-demo
+Environment=THALA_DAEMON_BIN={prefix}/thala/bin/thala-daemon
+Environment=PATH={prefix}/thala/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+RuntimeDirectory=thala-demo
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+KillMode=control-group
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+MemoryMax=36G
+MemorySwapMax=0
+TasksMax=4096
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+LogRateLimitIntervalSec=0
+LogRateLimitBurst=0
+
+[Install]
+WantedBy=default.target
+"""
+assert render==expected
+assert ok(call(extra=['--memory-max','2T','--tasks-max','infinity']))==expected.replace('MemoryMax=36G','MemoryMax=2T').replace('TasksMax=4096','TasksMax=infinity')
+for args in [['--memory-max','0'],['--memory-max','1 GB'],['--tasks-max','1G'],['--tasks-max','0'],['--memory-max','9'*100+'T'],['--memory-max','18446744073709551615'],['--tasks-max','9'*100],['--tasks-max','18446744073709551615']]:
+ bad(call('install',extra=args)); assert not list(units.iterdir()) and not log.exists()
 for name in ['Demo','bad_name','a'*33]: bad(call(instance=name))
 for path in ['/bad path','/bad%path']: bad(call(runtimes=path)); bad(call(cfg=path))
 for key,value in [('deployment','container'),('core_uid',123),('same_uid_execution_enabled',False),('managed_release',False),('persona_uids',{'x':1})]:

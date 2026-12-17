@@ -191,15 +191,19 @@ PYCODE
 
 # 等待 unit 停止且其 cgroup 不再有行程，供停止、升級及退回共用。
 thala_ctl_direct_wait_stopped() {
-  local timeout="${THALA_STOP_TIMEOUT_SECS:-120}" deadline state group root="${THALA_TEST_CGROUP_ROOT:-/sys/fs/cgroup}"
+  local timeout="${THALA_STOP_TIMEOUT_SECS:-120}" deadline state group processes root="${THALA_TEST_CGROUP_ROOT:-/sys/fs/cgroup}"
   [[ "$timeout" =~ ^[0-9]+$ ]] || return 1
   deadline=$((SECONDS + timeout))
   while :; do
     state="$(thala_ctl_direct_systemctl show -p ActiveState --value "$THALA_DIRECT_UNIT")" || return 1
     group="$(thala_ctl_direct_systemctl show -p ControlGroup --value "$THALA_DIRECT_UNIT")" || return 1
     if [[ "$state" != active && "$state" != deactivating && -n "$state" ]]; then
-      if [[ -z "$group" || ( "$group" == /* && "$group" != *..* && ! -e "$root$group/cgroup.procs" ) ]]; then return 0; fi
-      if [[ "$group" == /* && "$group" != *..* && -r "$root$group/cgroup.procs"  ]] && ! grep -q . "$root$group/cgroup.procs"; then return 0; fi
+      if [[ -z "$group" ]]; then return 0; fi
+      if [[ "$group" == /* && "$group" != *..* ]]; then
+        if [[ ! -d "$root$group" ]]; then return 0; fi
+        processes="$(cat -- "$root$group/cgroup.procs")" || return 1
+        [[ -z "$processes" ]] && return 0
+      fi
     fi
     (( SECONDS < deadline )) || return 1
     sleep 1

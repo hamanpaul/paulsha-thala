@@ -3,6 +3,13 @@
 # thala_ctl_direct_require_env：驗證直接部署所需的設定，失敗時退出 2。
 # thala_ctl_config_value <點分隔鍵>：從目前部署的 daemon 設定讀取值。
 # thala_ctl_direct_systemctl <參數...>：以 user 層 systemctl 執行。
+# thala_ctl_direct_export_script：印出匯出腳本路徑，成功回傳 0。
+# thala_ctl_runtime_build_id <image>：印出映像 build-id；失敗回傳非 0。
+# thala_ctl_runtime_export <image>：匯出並印出 build-id；失敗回傳非 0。
+# thala_ctl_runtime_current：印出 current 的相對目標；無效時回傳非 0。
+# thala_ctl_runtime_validate <build-id>：驗證匯出所需檔案；失敗回傳非 0。
+# thala_ctl_runtime_switch <build-id>：印出先前目標，回傳切換腳本的退出碼。
+# thala_ctl_runtime_builtin_release <build-id>：印出 release；無效時回傳非 0。
 thala_ctl_is_direct() { [[ "${THALA_DEPLOYMENT:-container}" == direct ]]; }
 
 thala_ctl_direct_require_env() {
@@ -35,3 +42,87 @@ PY
 }
 
 thala_ctl_direct_systemctl() { systemctl --user "$@"; }
+
+thala_ctl_direct_export_script() {
+  if [[ -n "${THALA_DIRECT_EXPORT_SCRIPT:-}" ]]; then
+    printf '%s\n' "$THALA_DIRECT_EXPORT_SCRIPT"
+  else
+    printf '%s/../../direct/export-runtime.py\n' "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  fi
+}
+
+thala_ctl_runtime_build_id() {
+  local id
+  id=$(docker image inspect --format '{{.Id}}' "$1") || return
+  [[ "$id" =~ ^sha256:([0-9a-f]{64})$ ]] || { echo 'image Id 格式不符' >&2; return 1; }
+  printf 'img-%s\n' "${BASH_REMATCH[1]:0:16}"
+}
+
+thala_ctl_runtime_export() {
+  local id build output script
+  id=$(docker image inspect --format '{{.Id}}' "$1") || return
+  [[ "$id" =~ ^sha256:([0-9a-f]{64})$ ]] || { echo 'image Id 格式不符' >&2; return 1; }
+  build="img-${BASH_REMATCH[1]:0:16}"
+  script=$(thala_ctl_direct_export_script) || return
+  # 保留結尾換行，才能檢查完整 stdout。
+  output=$(python3 -I "$script" export --image "$1" --runtimes-dir "$THALA_DIRECT_RUNTIMES"; rc=$?; printf '\001'; exit "$rc") || return
+  output=${output%$'\001'}
+  [[ "$output" == *$'\n' && "${output%$'\n'}" != *$'\n'* && "${output%$'\n'}" != */ ]] || { echo '匯出 stdout 必須恰好一行路徑' >&2; return 1; }
+  output=${output%$'\n'}
+  [[ "${output##*/}" == "$build" ]] || { echo '匯出路徑的 build-id 不符' >&2; return 1; }
+  python3 -I - "$THALA_DIRECT_RUNTIMES/$build/export.json" "$id" <<'PYCODE' || return
+import json, sys
+try:
+    with open(sys.argv[1], encoding='utf-8') as f:
+        assert json.load(f)['Id'] == sys.argv[2]
+except (OSError, ValueError, KeyError, TypeError, AssertionError):
+    print('export.json 的 Id 不符或無法讀取', file=sys.stderr)
+    raise SystemExit(1)
+PYCODE
+  printf '%s\n' "$build"
+}
+
+thala_ctl_runtime_current() {
+  local target
+  [[ -L "$THALA_DIRECT_RUNTIMES/current" ]] || return 1
+  target=$(readlink -- "$THALA_DIRECT_RUNTIMES/current") || return
+  [[ -n "$target" && "$target" != */* && "$target" != . && "$target" != .. ]] || return 1
+  printf '%s\n' "$target"
+}
+
+thala_ctl_runtime_validate() {
+  local dir="$THALA_DIRECT_RUNTIMES/$1" file
+  [[ "$1" =~ ^img-[0-9a-f]{16}$ ]] || return 1
+  for file in export.json thala/bin/thala thala/bin/thala-core thala/builtin-release/manifest.json thala/harness-versions.json; do
+    [[ -f "$dir/$file" ]] || return 1
+  done
+  python3 -I - "$dir/export.json" <<'PYCODE'
+import json, sys
+try:
+    with open(sys.argv[1], encoding='utf-8') as f:
+        json.load(f)
+except (OSError, ValueError):
+    raise SystemExit(1)
+PYCODE
+}
+
+thala_ctl_runtime_switch() {
+  local script
+  script=$(thala_ctl_direct_export_script) || return
+  python3 -I "$script" switch-current --runtimes-dir "$THALA_DIRECT_RUNTIMES" "$1"
+}
+
+thala_ctl_runtime_builtin_release() {
+  [[ "$1" =~ ^img-[0-9a-f]{16}$ ]] || return 1
+  python3 -I - "$THALA_DIRECT_RUNTIMES/$1/thala/builtin-release/manifest.json" <<'PYCODE'
+import json, re, sys
+try:
+    with open(sys.argv[1], encoding='utf-8') as f:
+        release = json.load(f)['release']
+    if not isinstance(release, str) or not re.fullmatch(r'[0-9a-f]{16}', release):
+        raise ValueError()
+    print(release)
+except (OSError, ValueError, KeyError, TypeError):
+    raise SystemExit(1)
+PYCODE
+}

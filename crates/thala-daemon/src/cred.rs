@@ -527,6 +527,20 @@ mod tests {
         assert!(!cache.join("other").exists());
         assert!(!cache.join("jev").exists());
         fs::remove_dir_all(source.join("jev")).unwrap();
+        fs::write(source.join("jev"), b"synthetic").unwrap();
+        assert_eq!(
+            super::sync_config(&config).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(cache.join("existing")).unwrap(), b"old");
+        fs::remove_file(source.join("jev")).unwrap();
+        std::os::unix::fs::symlink(source.join("absent"), source.join("jev")).unwrap();
+        assert_eq!(
+            super::sync_config(&config).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(cache.join("existing")).unwrap(), b"old");
+        fs::remove_file(source.join("jev")).unwrap();
         super::sync_config(&config).unwrap();
         assert_eq!(fs::read(cache.join("other")).unwrap(), b"new");
         fs::create_dir(source.join("jev")).unwrap();

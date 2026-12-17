@@ -43,7 +43,9 @@ elif args[0]=='rename': (root/args[1]).rename(root/args[2])
 elif args[0]=='rm': (root/args[-1]).unlink(missing_ok=True)
 elif args[0]=='run' and '--entrypoint' in args and args[args.index('--entrypoint')+1]=='/opt/thala/bin/thala-daemon' and '--build-info' in args: print('{"daemon_protocol":1,"monitor_wire":2,"schema_contract":{"range":{"readable_min":5,"readable_max":5,"writable_min":5,"writable_max":5},"migration_target":5}}')
 elif args[0]=='run' and 'cat' in args: print('{"release":"0123456789abcdef"}')
-elif args[0]=='run': print('restore details')
+elif args[0]=='run':
+    if os.environ.get('FAIL')=='restore': sys.exit(4)
+    print('restore details')
 elif args[0]=='exec' and 'release' in args: print('{"current":"0123456789abcdef","promotion":null}'); sys.exit(100)
 elif args[0]=='exec' and 'status' in args: print('{"gates":[]}'); sys.exit(100)
 # M5 v8：rollback 停止容器前的共用物件權限正規化（thala_ctl_normalize_shared_objects）；其他 exec 仍視為未預期。
@@ -73,7 +75,7 @@ elif args[:3]==['exec','drain','--reopen']:
 else: print('unexpected ctl '+str(args)); sys.exit(9)
 print('OK inner')
 "#;
-fn rollback(failure: &str, label: &str) -> (tempfile::TempDir, Output) {
+fn rollback_args(failure: &str, label: &str, args: &[&str]) -> (tempfile::TempDir, Output) {
     let root = tempfile::tempdir().unwrap();
     executable(&root.path().join("docker"), DOCKER);
     executable(&root.path().join("ctl"), CTL);
@@ -93,9 +95,13 @@ fn rollback(failure: &str, label: &str) -> (tempfile::TempDir, Output) {
         assert!(down.status.success(), "{}", combined(&down));
         assert!(root.path().join("stopped").exists());
     }
+    if failure == "capture" {
+        fs::create_dir_all(root.path().join("audit/egress")).unwrap();
+        fs::write(root.path().join("audit/egress/.state"), "session=x").unwrap();
+    }
     let output = Command::new("bash")
         .arg(scripts().join("thala-ctl.d/rollback-image.sh"))
-        .args(["old:image", "--accept-loss", "--restore-backup"])
+        .args(args)
         .env(
             "PATH",
             format!(
@@ -114,6 +120,13 @@ fn rollback(failure: &str, label: &str) -> (tempfile::TempDir, Output) {
         .unwrap();
     (root, output)
 }
+fn rollback(failure: &str, label: &str) -> (tempfile::TempDir, Output) {
+    rollback_args(
+        failure,
+        label,
+        &["old:image", "--accept-loss", "--restore-backup"],
+    )
+}
 #[test]
 fn restores_backup_before_replacing_container() {
     let (root, out) = rollback("", "rb-j8");
@@ -124,4 +137,46 @@ fn restores_backup_before_replacing_container() {
         "{calls}"
     );
     assert!(!root.path().join("image-upgrade.json").exists());
+}
+
+#[test]
+fn refused_inputs_do_not_stop_container() {
+    for (failure, args) in [
+        ("", vec!["old:image", "--restore-backup"]),
+        ("", vec!["other:image", "--accept-loss", "--restore-backup"]),
+        (
+            "capture",
+            vec!["old:image", "--accept-loss", "--restore-backup"],
+        ),
+    ] {
+        let (root, output) = rollback_args(failure, "rb-j8", &args);
+        assert_eq!(output.status.code(), Some(3), "{}", combined(&output));
+        let calls = fs::read_to_string(root.path().join("calls")).unwrap_or_default();
+        assert!(!calls.contains("docker stop"), "{calls}");
+    }
+}
+
+#[test]
+fn failed_restore_or_start_never_revives_original() {
+    for failure in ["restore", "up"] {
+        let (root, output) = rollback(failure, "rb-j8");
+        assert_eq!(output.status.code(), Some(4), "{}", combined(&output));
+        let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+        assert!(!calls.contains("docker start"), "{calls}");
+        assert!(
+            !calls.contains("docker rename thala-runtime-rollback-previous thala-runtime"),
+            "{calls}"
+        );
+        if failure == "restore" {
+            assert!(!calls.contains("docker rename"), "{calls}");
+        }
+    }
+}
+
+#[test]
+fn stopped_container_requires_restore_mode() {
+    let (_, output) = rollback("stopped", "rb-j8");
+    assert!(output.status.success(), "{}", combined(&output));
+    let (_, output) = rollback_args("stopped", "rb-j8", &["old:image", "--accept-loss"]);
+    assert_eq!(output.status.code(), Some(3), "{}", combined(&output));
 }

@@ -36,6 +36,12 @@ pub fn plan_removal(
     if !Path::new(home).is_absolute() {
         return Err("HOME 必須是絕對路徑".into());
     }
+    if entries
+        .iter()
+        .any(|item| item.entry().kind == EntryKind::GitRef)
+    {
+        return Err("Git ref 必須由 git 操作處理".into());
+    }
     let paths: HashSet<_> = entries
         .iter()
         .map(|item| expand(&item.entry().path, home))

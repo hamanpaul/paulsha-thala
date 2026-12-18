@@ -329,3 +329,11 @@ fn gb10_plan_order_and_anchors() {
         .iter()
         .all(|s| !plan.iter().any(|other| other.path == s.anchor)));
 }
+
+#[test]
+fn git_ref_cannot_be_planned_as_a_file() {
+    let mut git_ref = entry("refs/heads/cortex", EntryKind::GitRef);
+    git_ref.git_item = Some("repo@oid".into());
+    let valid = validate_entry(&git_ref).unwrap();
+    assert!(plan_removal(&[valid], "/synthetic", &[]).is_err());
+}

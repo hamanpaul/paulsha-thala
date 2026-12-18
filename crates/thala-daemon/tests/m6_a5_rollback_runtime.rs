@@ -77,6 +77,8 @@ thala_ctl_direct_wait_stopped() {{ echo stopped >> "$LOG"; }}
 thala_ctl_runtime_switch() {{ echo switch >> "$LOG"; ln -sfn "$1" "$THALA_DIRECT_RUNTIMES/current"; }}
 thala_ctl_wait_release_settled() {{ echo "settled $*" >> "$LOG"; [[ "$CASE" != settle-fail ]]; }}
 if [[ "$CASE" == force ]]; then thala_ctl_direct_rollback_runtime --force; else thala_ctl_direct_rollback_runtime; fi
+rc=$?
+if [[ "$CASE" == retry ]]; then thala_ctl_direct_rollback_runtime; else exit "$rc"; fi
 "#,
         env!("CARGO_MANIFEST_DIR").to_owned() + "/../.."
     );
@@ -193,4 +195,13 @@ fn rollback_failures_do_not_reopen() {
             assert!(!log.contains("up --resume-fresh"));
         }
     }
+}
+
+#[test]
+fn consumed_record_refuses_repeated_rollback() {
+    let (f, out) = run("retry");
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("REFUSED"));
+    let log = fs::read_to_string(f.tmp.path().join("log")).unwrap();
+    assert_eq!(log.matches("restore-backup b.sqlite").count(), 1);
 }

@@ -664,19 +664,16 @@ mod in_directory_surface {
     }
     #[test]
     fn inventory_many_files_under_fd_limit() {
-        const CHILD: &str = "THALA_INVENTORY_FD_LIMIT_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg("ulimit -n 128; exec \"$1\" --exact installer::rooted::in_directory_surface::inventory_many_files_under_fd_limit")
-                .arg("sh")
-                .arg(std::env::current_exe().unwrap())
-                .env(CHILD, "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("ulimit -n 128; exec /proc/$PPID/exe --ignored --exact installer::rooted::in_directory_surface::inventory_fd_limit_child")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[test]
+    #[ignore = "由 inventory_many_files_under_fd_limit 在限制描述符數量的子程序執行"]
+    fn inventory_fd_limit_child() {
         let (temp, root) = root_with_workspace();
         let tree = temp.path().join("workspace/tree");
         fs::create_dir(&tree).unwrap();

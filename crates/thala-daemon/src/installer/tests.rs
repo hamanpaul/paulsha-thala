@@ -1448,6 +1448,9 @@ struct RecoveryTarget<'a> {
     state: PathBuf,
 }
 impl InstallTargetPort for RecoveryTarget<'_> {
+    fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(Some("deployment".into()))
+    }
     fn prepare_smoke(&self, p: &InstallProgressRecord) -> Result<Option<String>, InstallerError> {
         let prepared = super::smoke_submit::prepare_smoke_submit(
             &self.state,
@@ -1557,6 +1560,7 @@ fn direct_smoke_recovers_after_submit_before_journal() {
     assert_eq!(status.signal(), Some(libc::SIGABRT));
     let run: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
     let progress = run.install_progress.as_ref().unwrap();
+    assert_eq!(progress.deployment_sha256.as_deref(), Some("deployment"));
     let hash = progress.smoke_submit_sha256.clone().unwrap();
     assert!(!progress.smoke_submitted);
     let path = state.join("smoke-submit.json");

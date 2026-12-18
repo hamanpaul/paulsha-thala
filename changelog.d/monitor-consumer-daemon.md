@@ -1,0 +1,1 @@
+- 設定 consumer 端點時啟動唯讀 monitor，並在 daemon 關閉時一併停止。

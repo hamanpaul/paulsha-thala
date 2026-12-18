@@ -86,8 +86,7 @@ pub(crate) fn serve(
     )
 }
 
-// 由 monconsumer-b 接線至 daemon。
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn serve_consumer(
     endpoint: &str,
     state_db: &str,

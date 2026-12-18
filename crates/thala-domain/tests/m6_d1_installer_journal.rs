@@ -133,6 +133,32 @@ fn signoffs() {
     assert!(r.judge_signoffs(11).is_err());
 }
 #[test]
+fn signoffs_missing_fixed_and_duplicate_start_report_all_errors() {
+    let mut r = replacement();
+    let start = OwnerSignoffRecord::StartTime {
+        start_unix: 11,
+        recorded_unix: 0,
+    };
+    r.signoffs.push(start.clone());
+    assert!(r
+        .judge_signoffs(11)
+        .unwrap_err()
+        .contains("固定清單簽核須恰好一筆"));
+    r.signoffs.push(start);
+    let error = r.judge_signoffs(10).unwrap_err();
+    assert!(error.contains("固定清單簽核須恰好一筆"));
+    assert!(error.contains("開始時間簽核須恰好一筆"));
+    assert!(error.contains("尚未到交接開始時間"));
+    r.signoffs.push(OwnerSignoffRecord::FixedList {
+        fixed_list_sha256: "b".repeat(64),
+        recorded_unix: 0,
+    });
+    let error = r.judge_signoffs(10).unwrap_err();
+    assert!(error.contains("固定清單 digest 不符"));
+    assert!(error.contains("開始時間簽核須恰好一筆"));
+    assert!(error.contains("尚未到交接開始時間"));
+}
+#[test]
 fn resume_transitions() {
     use InstallerStepEvent as E;
     use InstallerStepKind as S;

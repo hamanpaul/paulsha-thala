@@ -362,6 +362,21 @@ pub fn restore(
             _ => {}
         }
     }
+    // 已完成的 mode 恢復也須核對身分，避免續跑時啟動已替換的副本。
+    for copy in &copies {
+        let entry = inventory
+            .entries
+            .iter()
+            .find(|e| e.id == copy.id)
+            .ok_or("缺少入口")?;
+        let DisableEntryKind::ProgramCopy { path, .. } = &entry.kind else {
+            return Err("恢復類型錯誤".into());
+        };
+        let observed = host.copy(path)?;
+        if format!("{}:{}", observed.device, observed.inode) != copy.identity {
+            return Err(format!("副本身分改變：{}", copy.id));
+        }
+    }
     units.reverse();
     for step in cortex_disable::restore_plan(&units, &copies) {
         let (id, name) = match &step {

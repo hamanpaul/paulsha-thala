@@ -551,6 +551,20 @@ fn c9_cortex_entrypoints_disabled_gb10_order_and_restore_resume() {
 }
 
 #[test]
+fn restore_resume_rejects_replaced_completed_copy_before_enabling_units() {
+    let (inventory, probes, mut host) = sample();
+    let mut journal = MemoryDisableJournalRecord::default();
+    execute_disable(&inventory, &mut host, &mut journal, &probes).unwrap();
+    host.fail_at = Some(host.changes.len() + 5);
+    assert!(restore(&inventory, &mut host, &mut journal).is_err());
+    assert!(journal.completed("copy0", "restore_mode").unwrap());
+    host.copies.get_mut("~/copy0").unwrap().inode += 1;
+    let changes = host.changes.clone();
+    assert!(restore(&inventory, &mut host, &mut journal).is_err());
+    assert_eq!(host.changes, changes);
+}
+
+#[test]
 fn preflight_blocks_content_and_old_process_without_mutation() {
     let (inventory, probes, mut host) = sample();
     let mut journal = MemoryDisableJournalRecord::default();

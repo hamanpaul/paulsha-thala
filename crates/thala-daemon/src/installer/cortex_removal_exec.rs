@@ -82,10 +82,22 @@ impl TrackedFilesPort for GitTrackedFilesPort {
 pub fn verify_absent_items(paths: &[std::path::PathBuf]) -> Vec<Result<bool, String>> {
     paths
         .iter()
-        .map(|path| match std::fs::symlink_metadata(path) {
-            Ok(_) => Ok(false),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(e.to_string()),
+        .map(|path| {
+            if !path.is_absolute() {
+                return Err("路徑必須是絕對路徑".into());
+            }
+            let mut anchor = path.parent().ok_or("路徑缺少錨點")?;
+            loop {
+                if let Ok(root) = super::rooted::Root::open(anchor) {
+                    let relative = path.strip_prefix(anchor).map_err(|e| e.to_string())?;
+                    let relative = relative.to_str().ok_or("路徑不是 UTF-8")?;
+                    return root
+                        .observe(relative, false)
+                        .map(|entry| entry.is_none())
+                        .map_err(|e| e.to_string());
+                }
+                anchor = anchor.parent().ok_or("無法開啟錨點")?;
+            }
         })
         .collect()
 }

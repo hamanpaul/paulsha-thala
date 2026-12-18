@@ -104,3 +104,13 @@ fn absence_checks_the_symlink_itself() {
     std::fs::remove_file(&link).unwrap();
     assert_eq!(verify_absent_items(&[link])[0], Ok(true));
 }
+
+#[test]
+fn absence_rejects_symlink_in_parent() {
+    use super::cortex_removal_exec::verify_absent_items;
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("target")).unwrap();
+    symlink("target", temp.path().join("link")).unwrap();
+    assert!(verify_absent_items(&[temp.path().join("link/missing")])[0].is_err());
+}

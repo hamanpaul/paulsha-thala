@@ -396,3 +396,38 @@ fn git_port_observes_prunable_worktree_and_independent_clone() {
     run(&clone, &["stash", "push", "-u", "-q"]);
     assert_eq!(port.stash_count(&clone).unwrap(), 1);
 }
+
+#[test]
+fn symbolic_ref_is_refused_and_target_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["commit", "--allow-empty", "-qm", "fixture"]);
+    run(&["branch", "protected"]);
+    let oid = run(&["rev-parse", "refs/heads/protected"]);
+    run(&["symbolic-ref", "refs/heads/listed", "refs/heads/protected"]);
+    assert!(CommandGitPort
+        .ref_oid(dir.path(), "refs/heads/listed")
+        .is_err());
+    assert!(CommandGitPort
+        .delete_ref(dir.path(), "refs/heads/listed", &oid)
+        .is_err());
+    assert_eq!(run(&["rev-parse", "refs/heads/protected"]), oid);
+}

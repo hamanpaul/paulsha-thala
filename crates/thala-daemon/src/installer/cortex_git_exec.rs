@@ -135,6 +135,12 @@ impl GitPort for CommandGitPort {
         if !valid_ref(name) || !command(repo, &["check-ref-format", name])?.status.success() {
             return Err("ref 名稱錯誤".into());
         }
+        let symbolic = command(repo, &["symbolic-ref", "-q", name])?;
+        match symbolic.status.code() {
+            Some(0) => return Err("拒絕 symbolic ref".into()),
+            Some(1) => (),
+            _ => return Err("Git ref 觀察失敗".into()),
+        }
         let refs = output(
             repo,
             &["for-each-ref", "--format=%(refname) %(objectname)", name],
@@ -156,7 +162,10 @@ impl GitPort for CommandGitPort {
         {
             return Err("ref 或 OID 錯誤".into());
         }
-        let output = command(repo, &["update-ref", "-d", name, old_oid])?;
+        if self.ref_oid(repo, name)?.as_deref() != Some(old_oid) {
+            return Err("ref 已變動".into());
+        }
+        let output = command(repo, &["update-ref", "--no-deref", "-d", name, old_oid])?;
         if output.status.success() {
             Ok(())
         } else {

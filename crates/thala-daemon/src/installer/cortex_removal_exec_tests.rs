@@ -92,3 +92,15 @@ fn tracked_files_treats_pathspec_metacharacters_literally() {
     );
     assert_eq!(fs::read(repo.join(".git/index")).unwrap(), before);
 }
+
+#[test]
+fn absence_checks_the_symlink_itself() {
+    use super::cortex_removal_exec::verify_absent_items;
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let link = temp.path().join("link");
+    symlink(temp.path().join("missing"), &link).unwrap();
+    assert_eq!(verify_absent_items(&[link.clone()])[0], Ok(false));
+    std::fs::remove_file(&link).unwrap();
+    assert_eq!(verify_absent_items(&[link])[0], Ok(true));
+}

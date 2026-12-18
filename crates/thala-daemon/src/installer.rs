@@ -74,6 +74,11 @@ pub mod cortex_git;
 mod cortex_git_tests;
 /// cortex 固定盤點與清單契約（只含格式與驗證，無 I/O）。
 pub mod cortex_inventory;
+/// cortex 移除計畫與判定（純函式）。
+pub mod cortex_removal;
+#[cfg(test)]
+#[path = "installer/cortex_removal_tests.rs"]
+mod cortex_removal_tests;
 /// cortex 未決工作只讀掃描器（M6 D1-2）。
 pub mod cortex_scan;
 #[cfg(test)]

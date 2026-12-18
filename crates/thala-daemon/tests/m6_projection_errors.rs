@@ -37,6 +37,69 @@ fn monitor_forwards_projection_errors() {
 }
 
 #[test]
+fn monitor_omits_errors_for_core_derived_view() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    use thala_domain::projection::{MonitorQuery, MonitorReply};
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    let fixture = common::monitor::Fixture::new();
+    let mut facts = ClaimFactsBuilder::new("projection-normal").build();
+    for snapshot in facts.snapshots.values_mut() {
+        *snapshot = thala_domain::snapshot::Snapshot::new(
+            snapshot.kind,
+            thala_domain::ids::Seq(snapshot.observed_seq.0 + 100),
+            snapshot.body.clone(),
+        )
+        .unwrap();
+    }
+    let connection = fixture.open_database();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let config = common::daemon_config(&fixture.runtime).unwrap();
+    let mut core =
+        common::core_loop::spawn_core(&fixture.runtime, &config, "projection-normal").unwrap();
+    core.wait_for_runtime_identity().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", core.stderr_diagnostics());
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().unwrap();
+    assert!(core.wait().unwrap().success());
+    let _server = fixture.start_server();
+    let next = fixture.request(MonitorQuery::NextStep {
+        claim: facts.claim.id.clone(),
+    });
+    let MonitorReply::NextStep(view) = next else {
+        panic!("expected next step")
+    };
+    assert!(serde_json::to_value(&view.rendered)
+        .unwrap()
+        .get("projection_errors")
+        .is_none());
+    let MonitorReply::Status(status) = fixture.request(MonitorQuery::Status { claim: None }) else {
+        panic!("expected status")
+    };
+    let view = status
+        .claims
+        .iter()
+        .find(|view| view.claim == facts.claim.id)
+        .unwrap();
+    assert!(serde_json::to_value(&view.rendered)
+        .unwrap()
+        .get("projection_errors")
+        .is_none());
+}
+
+#[test]
 fn facts_load_failure_records_error() {
     use std::{
         thread,

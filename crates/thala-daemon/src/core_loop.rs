@@ -10402,6 +10402,36 @@ mod cleanup {
                 .unwrap()
                 .get("projection_errors")
                 .is_none());
+            use thala_domain::projection::{MonitorQuery, MonitorReply};
+            let query = |request| {
+                crate::monitor::server::query(
+                    &connection,
+                    &request,
+                    std::path::Path::new(&config.paths.state_dir),
+                    std::path::Path::new(&config.paths.runtime_root),
+                )
+            };
+            let MonitorReply::NextStep(next) = query(MonitorQuery::NextStep {
+                claim: facts.claim.id.clone(),
+            }) else {
+                panic!("expected next step")
+            };
+            assert!(serde_json::to_value(next.rendered)
+                .unwrap()
+                .get("projection_errors")
+                .is_none());
+            let MonitorReply::Status(status) = query(MonitorQuery::Status { claim: None }) else {
+                panic!("expected status")
+            };
+            let item = status
+                .claims
+                .iter()
+                .find(|item| item.claim == facts.claim.id)
+                .unwrap();
+            assert!(serde_json::to_value(&item.rendered)
+                .unwrap()
+                .get("projection_errors")
+                .is_none());
         }
 
         #[test]

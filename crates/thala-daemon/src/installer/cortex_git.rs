@@ -31,6 +31,7 @@ pub struct GitWorktreeRecord {
     pub metadata: String,
     pub head_oid: String,
     pub prunable: bool,
+    pub evidence: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +107,9 @@ pub fn validate(record: &GitRecord, protected: &[String]) -> Result<(), &'static
     if record.schema_version != 1 {
         return Err("schema 版本錯誤");
     }
+    if protected.iter().any(|p| !path(p)) {
+        return Err("保留路徑錯誤");
+    }
     let mut ids = HashSet::new();
     let mut refs = HashSet::new();
     let mut trees = HashSet::new();
@@ -150,6 +154,7 @@ pub fn validate(record: &GitRecord, protected: &[String]) -> Result<(), &'static
             || w.metadata == ".."
             || !oid(&w.head_oid)
             || !w.prunable
+            || !text(&w.evidence)
         {
             return Err("worktree 欄位錯誤");
         }

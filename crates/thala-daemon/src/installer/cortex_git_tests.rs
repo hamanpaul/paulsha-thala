@@ -46,6 +46,7 @@ fn fixture() -> (GitRecord, GitFacts) {
                 metadata: "worktree".into(),
                 head_oid: oid.clone(),
                 prunable: true,
+                evidence: "cortex 狀態紀錄".into(),
             }],
             clones: vec![GitCloneRecord {
                 id: "c".into(),
@@ -182,4 +183,35 @@ fn mirror_slug_and_strict_format() {
     let mut json = serde_json::to_value(&r).unwrap();
     json["refs"][0]["unknown"] = true.into();
     assert!(serde_json::from_value::<GitRecord>(json).is_err());
+}
+
+#[test]
+fn worktree_requires_creator_evidence() {
+    let (record, facts) = fixture();
+    let mut value = serde_json::to_value(&record).unwrap();
+    value["worktrees"][0]["evidence"] = "  ".into();
+    let parsed: GitRecord = serde_json::from_value(value).unwrap();
+    assert!(plan(&parsed, &facts, &[]).is_err());
+    let mut value = serde_json::to_value(&record).unwrap();
+    value["worktrees"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("evidence");
+    assert!(serde_json::from_value::<GitRecord>(value).is_err());
+}
+
+#[test]
+fn noncanonical_protected_paths_stop_plan() {
+    let (record, facts) = fixture();
+    for protected in [
+        "/tmp/other/../clone/keep",
+        "/tmp//clone/keep",
+        "/tmp/clone/keep/",
+        "/tmp/*/keep",
+    ] {
+        assert!(
+            plan(&record, &facts, &[protected.into()]).is_err(),
+            "{protected}"
+        );
+    }
 }

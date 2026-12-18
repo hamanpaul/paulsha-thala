@@ -73,7 +73,11 @@ printf 'old-program user=%s args=%s\n' "$USER" "$*" >> "$LOG"
  echo "$*" >> "$LOG"
  case "$*" in
  'restore-backup '*) echo "restore-root=$THALA_RESTORE_PROGRAM_ROOT user=$USER" >> "$LOG"; exec bash "$REAL_CTL" "$@";;
- 'up --resume-fresh') if [ "$CASE" != bad-release ]; then ln -sfn build-1234567890abcdef "$RELEASE/current"; fi;;
+ 'up --resume-fresh') if [ "$CASE" != bad-release ]; then
+   printf 'before-daemon %s %s\n' "$(readlink "$RELEASE/current")" "$(stat -c %i "$RELEASE/current")" >> "$LOG"
+   ln -sfn build-1234567890abcdef "$RELEASE/current"
+   printf 'after-daemon %s %s\n' "$(readlink "$RELEASE/current")" "$(stat -c %i "$RELEASE/current")" >> "$LOG"
+ fi;;
  'exec drain status --json') echo '{"gates":[{"reason":"drain","origin":"upgrade","closed_seq":null,"opened_seq":9}]}' ;;
  esac
 "##,
@@ -93,6 +97,11 @@ if [[ "$CASE" == retry ]]; then thala_ctl_direct_rollback_runtime; else exit "$r
 "#,
         env!("CARGO_MANIFEST_DIR").to_owned() + "/../.."
     );
+    let before_runtime = fs::read_link(runtimes.join("current")).unwrap();
+    let before_release = fs::read_link(root.join("release/current")).unwrap();
+    let before_record = fs::read(root.join("runtime-upgrade.json")).ok();
+    let before_backup = fs::read(root.join("backups/b.sqlite")).ok();
+    let before_db = fs::read(root.join("state.db")).unwrap();
     let output = Command::new("bash")
         .arg("-c")
         .arg(script)
@@ -118,6 +127,25 @@ if [[ "$CASE" == retry ]]; then thala_ctl_direct_rollback_runtime; else exit "$r
         .env("CASE", case)
         .output()
         .unwrap();
+    if matches!(
+        case,
+        "missing-record" | "missing-runtime" | "missing-backup" | "third" | "old-active"
+    ) {
+        assert_eq!(
+            fs::read_link(runtimes.join("current")).unwrap(),
+            before_runtime
+        );
+        assert_eq!(
+            fs::read_link(root.join("release/current")).unwrap(),
+            before_release
+        );
+        assert_eq!(
+            fs::read(root.join("runtime-upgrade.json")).ok(),
+            before_record
+        );
+        assert_eq!(fs::read(root.join("backups/b.sqlite")).ok(), before_backup);
+        assert_eq!(fs::read(root.join("state.db")).unwrap(), before_db);
+    }
     (f, output)
 }
 
@@ -141,6 +169,20 @@ fn rollback_success_and_safety() {
             "{log}"
         );
         assert!(!f.calls().contains("volume restore-backup"));
+        let before = log
+            .lines()
+            .find(|line| line.starts_with("before-daemon "))
+            .unwrap();
+        let after = log
+            .lines()
+            .find(|line| line.starts_with("after-daemon "))
+            .unwrap();
+        assert!(before.contains("build-new"));
+        assert!(after.contains("build-1234567890abcdef"));
+        assert_ne!(
+            before.split_whitespace().last(),
+            after.split_whitespace().last()
+        );
         assert!(log.contains(&format!(
             "restore-root={}/runtimes/{OLD}/thala user=operator",
             f.tmp.path().display()

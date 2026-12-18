@@ -4,7 +4,7 @@ use super::cortex_inventory::{
     SymlinkIdentityRecord, UserDispositionRecord,
 };
 use super::cortex_removal::{
-    judge_removal, plan_removal, RemovalIdentityRecord, RemovalJudgmentRecord,
+    judge_removal, plan_removal, RemovalActionRecord, RemovalIdentityRecord, RemovalJudgmentRecord,
     RemovalObservationRecord,
 };
 
@@ -78,7 +78,11 @@ fn order_and_anchor() {
     ];
     let plan = plan_removal(&entries, "/synthetic", &["~/venv".into()]).unwrap();
     assert_eq!(plan[0].entry.path, "~/venv/link");
-    assert_eq!(plan[1].restore_mode, Some(0o700));
+    assert_eq!(
+        plan[1].action,
+        RemovalActionRecord::RestoreMode { mode: 0o700 }
+    );
+    assert_eq!(plan[2].action, RemovalActionRecord::Remove);
     assert!(plan
         .iter()
         .all(|step| step.anchor == std::path::Path::new("/synthetic")));

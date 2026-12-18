@@ -11,7 +11,14 @@ pub struct RemovalStepRecord {
     pub path: PathBuf,
     pub anchor: PathBuf,
     pub entry: InventoryEntryRecord,
-    pub restore_mode: Option<u32>,
+    pub action: RemovalActionRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalActionRecord {
+    RestoreMode { mode: u32 },
+    Remove,
 }
 
 /// 從已驗證清冊建立刪除順序；停用紀錄以清冊原始路徑表示。
@@ -63,7 +70,10 @@ pub fn plan_removal(
             path,
             anchor,
             entry: entry.clone(),
-            restore_mode,
+            action: match restore_mode {
+                Some(mode) => RemovalActionRecord::RestoreMode { mode },
+                None => RemovalActionRecord::Remove,
+            },
         });
     }
     fn rank(kind: EntryKind) -> u8 {
@@ -84,7 +94,15 @@ pub fn plan_removal(
             .then_with(|| rank(a.entry.kind).cmp(&rank(b.entry.kind)))
             .then_with(|| a.path.cmp(&b.path))
     });
-    Ok(plan)
+    let mut steps = Vec::new();
+    for mut step in plan {
+        if matches!(step.action, RemovalActionRecord::RestoreMode { .. }) {
+            steps.push(step.clone());
+            step.action = RemovalActionRecord::Remove;
+        }
+        steps.push(step);
+    }
+    Ok(steps)
 }
 
 /// 盤點時取得的型別化身分，不解析清冊中的自由文字。
@@ -172,7 +190,13 @@ pub fn judge_removal(
         let allowed: HashSet<_> = entry
             .children
             .iter()
-            .filter_map(|s| Path::new(s).file_name())
+            .filter_map(|child| {
+                Path::new(child)
+                    .strip_prefix(&entry.path)
+                    .ok()
+                    .and_then(|relative| relative.components().next())
+                    .map(|component| component.as_os_str())
+            })
             .collect();
         if children.iter().any(|child| {
             kind == EntryKind::EmptyDirectory || !allowed.contains(std::ffi::OsStr::new(child))

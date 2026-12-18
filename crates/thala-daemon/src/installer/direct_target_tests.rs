@@ -24,6 +24,7 @@ fn fixture(root: &Path) -> BTreeMap<String, String> {
         .unwrap(),
     )
     .unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
     let env = root.join("ctl.env");
     fs::write(&env, format!("THALA_DEPLOYMENT=direct\nTHALA_HOST_ROOT={}\nTHALA_DIRECT_CONFIG={}\nTHALA_DIRECT_UNIT=thala-test.service\nTHALA_DIRECT_RUN_DIR={}\nTHALA_DIRECT_RUNTIMES={}\n", root.display(), config.display(), root.join("run").display(), root.join("runtimes").display())).unwrap();
     fs::set_permissions(&env, fs::Permissions::from_mode(0o600)).unwrap();
@@ -168,6 +169,26 @@ esac
         serde_json::to_vec(&super::host::fresh_run()).unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn rejects_insecure_config_and_crlf_before_invoking_ctl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut env = fixture(root);
+    fake_ctl(root, &mut env);
+    let config = root.join("daemon.json");
+    for mode in [0o644, 0o666] {
+        fs::set_permissions(&config, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(DirectTarget::from_environment(root, &env).is_err());
+        assert!(!root.join("calls").exists());
+    }
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let path = root.join("ctl.env");
+    let content = fs::read_to_string(&path).unwrap().replace('\n', "\r\n");
+    fs::write(path, content).unwrap();
+    assert!(DirectTarget::from_environment(root, &env).is_err());
+    assert!(!root.join("calls").exists());
 }
 
 #[test]

@@ -53,6 +53,9 @@ impl DirectTarget {
         }
         let mut text = String::new();
         file.read_to_string(&mut text).map_err(|_| fail())?;
+        if text.contains('\r') {
+            return Err(fail());
+        }
         let mut values = BTreeMap::new();
         for line in text.lines() {
             let (key, value) = line.split_once('=').ok_or_else(fail)?;
@@ -102,8 +105,19 @@ impl DirectTarget {
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             })
             .ok_or_else(fail)?;
-        let config: serde_json::Value =
-            super::host::read_json(Path::new(values["THALA_DIRECT_CONFIG"])).map_err(|_| fail())?;
+        let config_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(values["THALA_DIRECT_CONFIG"])
+            .map_err(|_| fail())?;
+        let meta = config_file.metadata().map_err(|_| fail())?;
+        if !meta.is_file()
+            || meta.mode() & 0o7777 != 0o600
+            || meta.uid() != crate::platform::unix::current_uid_gid().0
+        {
+            return Err(fail());
+        }
+        let config: serde_json::Value = serde_json::from_reader(config_file).map_err(|_| fail())?;
         if config
             .get("same_uid_execution_enabled")
             .and_then(|v| v.as_bool())

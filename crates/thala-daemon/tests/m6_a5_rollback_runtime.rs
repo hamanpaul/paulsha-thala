@@ -76,6 +76,7 @@ thala_ctl_direct_systemctl() {{ echo "systemctl $*" >> "$LOG"; if [[ "$1" == is-
 thala_ctl_direct_wait_stopped() {{ echo stopped >> "$LOG"; }}
 thala_ctl_runtime_switch() {{ echo switch >> "$LOG"; ln -sfn "$1" "$THALA_DIRECT_RUNTIMES/current"; }}
 thala_ctl_wait_release_settled() {{ echo "settled $*" >> "$LOG"; [[ "$CASE" != settle-fail ]]; }}
+if [[ "$CASE" == consume-fail ]]; then eval "$(declare -f thala_ctl_runtime_upgrade_record | sed '1s/thala_ctl_runtime_upgrade_record/thala_ctl_runtime_upgrade_record_original/')"; thala_ctl_runtime_upgrade_record() {{ [[ "$1" != consume ]] || return 1; thala_ctl_runtime_upgrade_record_original "$@"; }}; fi
 if [[ "$CASE" == force ]]; then thala_ctl_direct_rollback_runtime --force; else thala_ctl_direct_rollback_runtime; fi
 rc=$?
 if [[ "$CASE" == retry ]]; then thala_ctl_direct_rollback_runtime; else exit "$rc"; fi
@@ -204,4 +205,12 @@ fn consumed_record_refuses_repeated_rollback() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("REFUSED"));
     let log = fs::read_to_string(f.tmp.path().join("log")).unwrap();
     assert_eq!(log.matches("restore-backup b.sqlite").count(), 1);
+}
+
+#[test]
+fn failed_record_consumption_keeps_drain_closed() {
+    let (f, out) = run("consume-fail");
+    assert_eq!(out.status.code(), Some(4));
+    let log = fs::read_to_string(f.tmp.path().join("log")).unwrap();
+    assert!(!log.contains("--reopen"), "{log}");
 }

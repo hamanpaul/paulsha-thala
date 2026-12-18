@@ -322,7 +322,7 @@ impl Root {
                 &parent,
                 &name,
                 Path::new(path),
-                Some(allowed_children),
+                Some((allowed_children, device, inode)),
                 &mut changed,
                 &mut removals,
             )?;
@@ -355,7 +355,7 @@ impl Root {
         parent: &File,
         name: &OsStr,
         display: &Path,
-        allowed: Option<&[String]>,
+        allowed: Option<(&[String], u64, u64)>,
         changed: &mut Vec<String>,
         removals: &mut Vec<(File, OsString, bool, u64, u64)>,
     ) -> Result<(), InstallerError> {
@@ -367,6 +367,11 @@ impl Root {
             .map_err(error)?;
         let m = file.metadata().map_err(error)?;
         self.validate(&m)?;
+        if let Some((_, device, inode)) = allowed {
+            if !m.is_dir() || m.dev() != device || m.ino() != inode {
+                return Err(InstallerError::OutsideRoot);
+            }
+        }
         if m.is_dir() {
             if m.mode() & 0o700 != 0o700 {
                 fs::set_permissions(
@@ -385,7 +390,7 @@ impl Root {
                 .map_err(error)?
                 .map(|e| e.map(|e| e.file_name()).map_err(error))
                 .collect::<Result<Vec<_>, _>>()?;
-            if let Some(allowed) = allowed {
+            if let Some((allowed, _, _)) = allowed {
                 if entries
                     .iter()
                     .any(|name| !allowed.iter().any(|item| name == OsStr::new(item)))
@@ -672,7 +677,7 @@ mod in_directory_surface {
         fs::create_dir(&tree).unwrap();
         fs::create_dir(tree.join("locked")).unwrap();
         fs::write(tree.join("locked/file"), b"x").unwrap();
-        fs::set_permissions(tree.join("locked"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(tree.join("locked"), fs::Permissions::from_mode(0o0)).unwrap();
         let m = fs::metadata(&tree).unwrap();
         assert!(root
             .remove_inventory_dir("workspace/tree", m.dev(), m.ino(), &[])
@@ -685,5 +690,80 @@ mod in_directory_surface {
         )
         .unwrap();
         assert!(!tree.exists());
+    }
+    #[test]
+    fn inventory_refuses_unsafe_children_without_deletion() {
+        use std::os::unix::net::UnixListener;
+        for kind in ["symlink", "hardlink", "socket"] {
+            let (temp, root) = root_with_workspace();
+            let ws = temp.path().join("workspace");
+            let tree = ws.join("tree");
+            fs::create_dir(&tree).unwrap();
+            fs::create_dir(tree.join("locked")).unwrap();
+            fs::write(tree.join("locked/keep"), b"keep").unwrap();
+            let bad = tree.join("locked/bad");
+            let _listener = match kind {
+                "symlink" => {
+                    symlink("keep", &bad).unwrap();
+                    None
+                }
+                "hardlink" => {
+                    fs::hard_link(tree.join("locked/keep"), &bad).unwrap();
+                    None
+                }
+                _ => Some(UnixListener::bind(&bad).unwrap()),
+            };
+            fs::set_permissions(tree.join("locked"), fs::Permissions::from_mode(0o500)).unwrap();
+            let m = fs::metadata(&tree).unwrap();
+            let err = root
+                .remove_inventory_dir("workspace/tree", m.dev(), m.ino(), &["locked".into()])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("workspace/tree/locked"), "{err}");
+            assert!(tree.join("locked/keep").exists());
+            assert!(fs::symlink_metadata(&bad).is_ok());
+        }
+    }
+
+    #[test]
+    fn inventory_identity_and_socket_rejections() {
+        use std::os::unix::net::UnixListener;
+        let (temp, root) = root_with_workspace();
+        let ws = temp.path().join("workspace");
+        let socket = ws.join("socket");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let m = fs::symlink_metadata(&socket).unwrap();
+        assert!(matches!(
+            root.unlink_socket("workspace/socket", m.dev() + 1, m.ino()),
+            Err(InstallerError::OutsideRoot)
+        ));
+        fs::write(ws.join("file"), b"x").unwrap();
+        assert!(matches!(
+            root.unlink_socket("workspace/file", m.dev(), m.ino()),
+            Err(InstallerError::OutsideRoot)
+        ));
+        symlink(&socket, ws.join("link")).unwrap();
+        assert!(matches!(
+            root.unlink_socket("workspace/link", m.dev(), m.ino()),
+            Err(InstallerError::OutsideRoot)
+        ));
+        fs::create_dir(ws.join("tree")).unwrap();
+        let d = fs::metadata(ws.join("tree")).unwrap();
+        for (dev, ino) in [(d.dev() + 1, d.ino()), (d.dev(), d.ino() + 1)] {
+            assert!(matches!(
+                root.remove_inventory_dir("workspace/tree", dev, ino, &[]),
+                Err(InstallerError::OutsideRoot)
+            ));
+        }
+        symlink(&ws, temp.path().join("alias")).unwrap();
+        assert!(root
+            .remove_inventory_dir("alias/tree", d.dev(), d.ino(), &[])
+            .is_err());
+        assert!(root
+            .unlink_socket("alias/socket", m.dev(), m.ino())
+            .is_err());
+        assert!(socket.exists());
+        assert!(ws.join("tree").exists());
+        assert!(ws.join("file").exists());
     }
 }

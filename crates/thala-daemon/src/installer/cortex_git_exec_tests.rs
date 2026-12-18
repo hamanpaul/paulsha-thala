@@ -246,3 +246,67 @@ fn git_ref_batch_rejects_changed_oid_before_deleting_anything() {
     assert_eq!(run(&["rev-parse", "refs/heads/first"]), oid);
     assert_eq!(run(&["rev-parse", "refs/heads/second"]), oid);
 }
+
+#[test]
+fn completed_ref_resume_rejects_recreated_ref() {
+    use super::cortex_git::{GitRecord, GitRefRecord};
+    use super::cortex_git_exec::execute_git;
+    use super::cortex_removal::RemovalActionRecord;
+    use super::cortex_removal_exec::{MemoryRemovalJournalRecord, RemovalJournalPort};
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["commit", "--allow-empty", "-qm", "fixture"]);
+    run(&["branch", "first"]);
+    run(&["branch", "second"]);
+    let oid = run(&["rev-parse", "HEAD"]);
+    let record = GitRecord {
+        schema_version: 1,
+        refs: ["first", "second"]
+            .iter()
+            .map(|name| GitRefRecord {
+                id: (*name).into(),
+                common_dir: dir.path().join(".git").to_str().unwrap().into(),
+                repo_slug: "fixture".into(),
+                ref_name: format!("refs/heads/{name}"),
+                oid: oid.clone(),
+                evidence: "fixture".into(),
+            })
+            .collect(),
+        worktrees: vec![],
+        clones: vec![],
+    };
+    let mut journal = MemoryRemovalJournalRecord::default();
+    let action = RemovalActionRecord::Remove;
+    journal
+        .record_intent("git:delete_ref:first", &action)
+        .unwrap();
+    run(&["update-ref", "-d", "refs/heads/first", &oid]);
+    journal
+        .record_completed("git:delete_ref:first", &action)
+        .unwrap();
+    run(&["update-ref", "refs/heads/first", &oid]);
+    assert!(execute_git(&CommandGitPort, &record, &[], &mut journal).is_err());
+    assert_eq!(run(&["rev-parse", "refs/heads/second"]), oid);
+    run(&["update-ref", "-d", "refs/heads/first", &oid]);
+    execute_git(&CommandGitPort, &record, &[], &mut journal).unwrap();
+    assert!(CommandGitPort
+        .ref_oid(dir.path(), "refs/heads/second")
+        .unwrap()
+        .is_none());
+}

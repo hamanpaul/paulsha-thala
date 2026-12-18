@@ -106,3 +106,54 @@ fn main_reachability_excludes_listed_branch() {
         1
     );
 }
+
+#[test]
+fn verification_reports_each_category_separately() {
+    use super::cortex_git::{GitCloneRecord, GitRecord, GitRefRecord, GitWorktreeRecord};
+    use super::cortex_git_exec::verify_git_absent;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let record = GitRecord {
+        schema_version: 1,
+        refs: vec![GitRefRecord {
+            id: "r".into(),
+            common_dir: root.into(),
+            repo_slug: "fixture".into(),
+            ref_name: "refs/heads/missing".into(),
+            oid: "1".repeat(40),
+            evidence: "fixture".into(),
+        }],
+        worktrees: vec![GitWorktreeRecord {
+            id: "w".into(),
+            common_dir: root.into(),
+            path: format!("{root}/tree"),
+            metadata: "gone".into(),
+            head_oid: "1".repeat(40),
+            prunable: true,
+            evidence: "fixture".into(),
+        }],
+        clones: vec![GitCloneRecord {
+            id: "c".into(),
+            path: format!("{root}/clone"),
+            common_dir: root.into(),
+            jobs_path: format!("{root}/jobs"),
+            field: "worktree".into(),
+            value: format!("{root}/clone"),
+        }],
+    };
+    let result = verify_git_absent(&CommandGitPort, &record);
+    assert_eq!(result.refs[0].as_ref().unwrap(), &true);
+    assert_eq!(result.worktrees[0].as_ref().unwrap(), &true);
+    assert_eq!(result.clones[0].as_ref().unwrap(), &true);
+    std::fs::create_dir(dir.path().join("clone")).unwrap();
+    assert!(!verify_git_absent(&CommandGitPort, &record).clones[0]
+        .as_ref()
+        .unwrap());
+}

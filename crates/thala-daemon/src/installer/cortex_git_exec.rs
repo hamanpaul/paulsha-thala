@@ -160,3 +160,41 @@ impl GitPort for CommandGitPort {
         }
     }
 }
+
+/// 各類固定清單項目的缺席驗證結果，依清單順序排列。
+pub struct GitVerificationRecord {
+    pub refs: Vec<Result<bool, String>>,
+    pub worktrees: Vec<Result<bool, String>>,
+    pub clones: Vec<Result<bool, String>>,
+}
+
+/// 分別驗證 ref、登記 metadata 與 clone 目錄。
+pub fn verify_git_absent(
+    port: &dyn GitPort,
+    record: &super::cortex_git::GitRecord,
+) -> GitVerificationRecord {
+    use super::cortex_removal_exec::verify_absent_items;
+    let refs = record
+        .refs
+        .iter()
+        .map(|r| {
+            port.ref_oid(Path::new(&r.common_dir), &r.ref_name)
+                .map(|oid| oid.is_none())
+        })
+        .collect();
+    let worktrees = record
+        .worktrees
+        .iter()
+        .map(|w| Path::new(&w.common_dir).join("worktrees").join(&w.metadata))
+        .collect::<Vec<_>>();
+    let clones = record
+        .clones
+        .iter()
+        .map(|c| Path::new(&c.path).to_path_buf())
+        .collect::<Vec<_>>();
+    GitVerificationRecord {
+        refs,
+        worktrees: verify_absent_items(&worktrees),
+        clones: verify_absent_items(&clones),
+    }
+}

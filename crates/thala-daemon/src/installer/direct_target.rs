@@ -24,14 +24,16 @@ struct DirectDeploymentRecord {
     mode: String,
 }
 
-pub struct DirectTarget {
+pub struct DirectTargetRecord {
     ctl: CtlTarget,
     state: PathBuf,
     repo_id: String,
     record: DirectDeploymentRecord,
 }
 
-impl DirectTarget {
+pub use DirectTargetRecord as DirectTarget;
+
+impl DirectTargetRecord {
     pub fn from_environment(
         state: &Path,
         environment: &BTreeMap<String, String>,
@@ -220,7 +222,7 @@ impl DirectTarget {
         Ok(())
     }
 }
-impl InstallTargetPort for DirectTarget {
+impl InstallTargetPort for DirectTargetRecord {
     fn install(&self, p: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
         self.deployment_identity()?;
         self.ctl.install(p)

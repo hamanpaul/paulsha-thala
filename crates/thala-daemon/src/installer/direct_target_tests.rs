@@ -115,3 +115,189 @@ fn deployment_identity_and_smoke_are_stable_and_detect_changes() {
         .to_string()
         .contains("部署身分不符"));
 }
+
+#[test]
+fn rejects_shell_syntax_before_invoking_ctl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut env = fixture(root);
+    env.insert(
+        "THALA_CTL".into(),
+        root.join("missing-ctl").display().to_string(),
+    );
+    let path = root.join("ctl.env");
+    let good = fs::read_to_string(&path).unwrap();
+    for bad in [
+        good.replace("thala-test.service", "thala-$(true).service"),
+        good.replace("thala-test.service", "thala-Test.service"),
+        good.replace("/runtimes", "/$(true)"),
+        good.replace("/run\n", "/run;true\n"),
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert!(DirectTarget::from_environment(root, &env).is_err());
+    }
+}
+
+fn fake_ctl(root: &Path, env: &mut BTreeMap<String, String>) {
+    let ctl = root.join("ctl");
+    let script = r##"#!/bin/sh
+printf '%s|%s|%s\n' "$THALA_HOST_ENV" "${THALA_IMAGE-unset}" "$*" >> "${0%/*}/calls"
+case "$*" in
+  'volume-key --help') echo 'volume_set=' ;;
+  'exec --help') echo 'admin claims submit --smoke --claim-id' ;;
+  'volume-key') echo 'volume_set=key1' ;;
+  'exec admin claims') echo '[{"id":"smoke","closure":"done"}]' ;;
+esac
+"##;
+    let status = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
+            "writer",
+        ])
+        .arg(&ctl)
+        .arg(script)
+        .env_clear()
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::set_permissions(&ctl, fs::Permissions::from_mode(0o700)).unwrap();
+    env.insert("THALA_CTL".into(), ctl.display().to_string());
+    fs::write(
+        root.join("journal.json"),
+        serde_json::to_vec(&super::host::fresh_run()).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn direct_target_routes_commands_and_checks_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut env = fixture(root);
+    fake_ctl(root, &mut env);
+    env.insert("THALA_IMAGE".into(), "test-image".into());
+    let target = DirectTarget::from_environment(root, &env).unwrap();
+    let mut p = progress();
+    assert_eq!(target.install(&p).unwrap().0, "key1");
+    let identity_path = root.join("deployment.json");
+    let identity = fs::read(&identity_path).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&identity).unwrap();
+    assert_eq!(
+        fs::metadata(&identity_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({"version":1,"instance":"test","unit":"thala-test.service","config":root.join("daemon.json"),"host_root":root,"run_dir":root.join("run"),"runtimes":root.join("runtimes"),"state_dir":root.join("state"),"state_db":root.join("state.db"),"mode":"same-uid"})
+    );
+    p.container_started = true;
+    p.volume_set_key = Some(super::VolumeSetKey("key1".into()));
+    assert_eq!(target.install(&p).unwrap().0, "key1");
+    assert_eq!(fs::read(&identity_path).unwrap(), identity);
+    target.seed_repo().unwrap();
+    target.initialize_clean_state().unwrap();
+    assert!(!target.doctor_clean().unwrap());
+    assert!(target.health().unwrap());
+    target.submit_smoke(&p).unwrap();
+    let smoke = root.join("smoke-submit.json");
+    let bytes = fs::read(&smoke).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["authorization"]["same_uid_opt_in"], true);
+    assert_eq!(json["repo"], "repo");
+    target.submit_smoke(&p).unwrap();
+    target
+        .submit_smoke_timeout(&p, std::time::Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(fs::read(&smoke).unwrap(), bytes);
+    assert!(target.smoke_done(&p).unwrap());
+    assert!(target
+        .smoke_done_timeout(&p, std::time::Duration::from_secs(2))
+        .unwrap());
+    target.enable_intake().unwrap();
+    let calls_path = root.join("calls");
+    let calls = fs::read_to_string(&calls_path).unwrap();
+    assert!(calls.contains("up --fresh --intake-closed --installer-run run"));
+    assert!(calls.contains(
+        "up --resume-fresh --intake-closed --installer-run run --expect-volume-key key1"
+    ));
+    assert!(calls.contains(&format!("exec submit --smoke --file {}", smoke.display())));
+    for line in calls.lines() {
+        assert!(line.starts_with(&format!("{}|test-image|", root.join("ctl.env").display())));
+    }
+    for forbidden in [
+        "exec-root",
+        "replace",
+        "advance-target",
+        " m5",
+        "upgrade-image",
+        "rollback-image",
+        "docker",
+        "--claim-id",
+    ] {
+        // help output mentions the contract, not its arguments.
+        assert!(!calls.contains(forbidden), "{forbidden}");
+    }
+    fs::write(&smoke, b"changed").unwrap();
+    assert!(target.submit_smoke(&p).is_err());
+    assert_eq!(fs::read_to_string(&calls_path).unwrap(), calls);
+    for field in ["state_dir", "mode"] {
+        let mut changed = value.clone();
+        changed[field] = serde_json::json!("changed");
+        fs::write(&identity_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(target
+            .install(&p)
+            .unwrap_err()
+            .to_string()
+            .contains("部署身分不符"));
+        assert_eq!(fs::read_to_string(&calls_path).unwrap(), calls);
+    }
+    fs::write(&identity_path, identity).unwrap();
+    env.remove("THALA_IMAGE");
+    let target = DirectTarget::from_environment(root, &env).unwrap();
+    target.health().unwrap();
+    assert!(fs::read_to_string(calls_path)
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .contains("|unset|health"));
+}
+
+#[test]
+fn direct_submit_timeout_stops_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut env = fixture(root);
+    fake_ctl(root, &mut env);
+    let ctl = root.join("slow");
+    let script = "#!/bin/sh\necho $$ > \"${0%/*}/pid\"\nexec sleep 30\n";
+    let status = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
+            "writer",
+        ])
+        .arg(&ctl)
+        .arg(script)
+        .env_clear()
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::set_permissions(&ctl, fs::Permissions::from_mode(0o700)).unwrap();
+    env.insert("THALA_CTL".into(), ctl.display().to_string());
+    let target = DirectTarget::from_environment(root, &env).unwrap();
+    let start = std::time::Instant::now();
+    assert!(target
+        .submit_smoke_timeout(&progress(), std::time::Duration::from_millis(100))
+        .unwrap_err()
+        .to_string()
+        .contains("逾時"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    assert!(!std::process::Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .status()
+        .unwrap()
+        .success());
+}

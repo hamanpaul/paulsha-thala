@@ -81,12 +81,26 @@ impl DirectTarget {
             "THALA_DIRECT_RUNTIMES",
         ] {
             checked_path(Path::new(values[key])).map_err(|_| fail())?;
+            let value = values[key];
+            if value.len() < 2
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._@+-".contains(&b))
+            {
+                return Err(fail());
+            }
         }
         let unit = values["THALA_DIRECT_UNIT"];
         let instance = unit
             .strip_prefix("thala-")
             .and_then(|s| s.strip_suffix(".service"))
-            .filter(|s| !s.is_empty() && !s.contains('/'))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 32
+                    && (s.as_bytes()[0].is_ascii_lowercase() || s.as_bytes()[0].is_ascii_digit())
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
             .ok_or_else(fail)?;
         let config: serde_json::Value =
             super::host::read_json(Path::new(values["THALA_DIRECT_CONFIG"])).map_err(|_| fail())?;

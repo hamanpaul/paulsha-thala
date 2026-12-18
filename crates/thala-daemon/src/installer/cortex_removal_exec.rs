@@ -182,10 +182,19 @@ pub(in crate::installer) fn execute_removal(
     use super::rooted::{Root, RootedEntryKind, SymlinkIdentity};
     use std::path::Path;
     for step in steps {
-        let root = Root::open(&step.anchor).map_err(|e| e.to_string())?;
+        let mut anchor = step.anchor.as_path();
+        let root = loop {
+            match Root::open(anchor) {
+                Ok(root) => break root,
+                Err(error) => match anchor.parent() {
+                    Some(parent) => anchor = parent,
+                    None => return Err(error.to_string()),
+                },
+            }
+        };
         let relative = step
             .path
-            .strip_prefix(&step.anchor)
+            .strip_prefix(anchor)
             .map_err(|e| e.to_string())?
             .to_str()
             .ok_or("路徑不是 UTF-8")?;

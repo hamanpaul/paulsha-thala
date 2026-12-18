@@ -205,3 +205,35 @@ fn completed_removal_rejects_reappearing_item() {
     .is_err());
     assert_eq!(std::fs::read(path).unwrap(), b"x");
 }
+
+#[test]
+fn completed_nested_item_with_removed_anchor_can_resume() {
+    use super::cortex_removal::{RemovalIdentityRecord, RemovalStepRecord};
+    use super::cortex_removal_exec::{execute_removal, GitTrackedFilesPort};
+    use std::collections::HashMap;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("outer/sub/file");
+    let entry =
+        serde_json::from_value(serde_json::json!({"path": path.to_str().unwrap(), "kind": "file"}))
+            .unwrap();
+    let step = RemovalStepRecord {
+        id: "nested".into(),
+        anchor: temp.path().join("outer/sub"),
+        path,
+        entry,
+        action: RemovalActionRecord::Remove,
+    };
+    let mut journal = MemoryRemovalJournalRecord::default();
+    journal.record_intent("nested", &step.action).unwrap();
+    journal.record_completed("nested", &step.action).unwrap();
+    let identities: HashMap<String, RemovalIdentityRecord> = HashMap::new();
+    execute_removal(
+        &[step],
+        &identities,
+        &mut journal,
+        &GitTrackedFilesPort,
+        true,
+        temp.path().to_str().unwrap(),
+    )
+    .unwrap();
+}

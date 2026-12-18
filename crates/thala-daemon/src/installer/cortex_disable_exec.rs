@@ -122,18 +122,32 @@ pub fn verify_disabled(
     host: &mut impl HostOpsPort,
     probes: &HashMap<String, (String, String)>,
 ) -> Result<super::cortex_disable::DisableEvaluation, String> {
+    Ok(observe_disabled(inventory, host, probes)?.0)
+}
+
+fn observe_disabled(
+    inventory: &super::cortex_disable::DisableInventoryRecord,
+    host: &mut impl HostOpsPort,
+    probes: &HashMap<String, (String, String)>,
+) -> Result<
+    (
+        super::cortex_disable::DisableEvaluation,
+        Vec<HostProcessRecord>,
+    ),
+    String,
+> {
     use super::cortex_disable::{self, CopyFacts, DisableEntryKind, DisableFacts, ProcessRecord};
     cortex_disable::validate_disable_inventory(inventory).map_err(|e| format!("{e:?}"))?;
+    let processes = host.processes()?;
     let mut facts = DisableFacts {
         units: HashMap::new(),
         copies: HashMap::new(),
-        processes: host
-            .processes()?
-            .into_iter()
+        processes: processes
+            .iter()
             .map(|p| ProcessRecord {
                 pid: p.pid,
                 started_unix: p.started_unix,
-                command_line: p.command_line,
+                command_line: p.command_line.clone(),
             })
             .collect(),
         content_hits: HashMap::new(),
@@ -172,7 +186,9 @@ pub fn verify_disabled(
             }
         }
     }
-    cortex_disable::evaluate_disable(inventory, &facts).map_err(|e| format!("{e:?}"))
+    let evaluation =
+        cortex_disable::evaluate_disable(inventory, &facts).map_err(|e| format!("{e:?}"))?;
+    Ok((evaluation, processes))
 }
 
 /// 完成唯讀前置後依計畫停用入口。
@@ -184,7 +200,7 @@ pub fn execute_disable(
 ) -> Result<(), String> {
     use super::cortex_disable::{self, DisableEntryKind, DisableStepRecord};
     let plan = cortex_disable::disable_plan(inventory).map_err(|e| format!("{e:?}"))?;
-    let evaluation = verify_disabled(inventory, host, probes)?;
+    let (evaluation, processes) = observe_disabled(inventory, host, probes)?;
     if !evaluation.blockers.is_empty() {
         return Err(format!("前置檢查失敗：{:?}", evaluation.blockers));
     }
@@ -261,13 +277,18 @@ pub fn execute_disable(
                 journal.record_result(&id, "restrict", format!("{:?}", after))?;
             }
             DisableStepRecord::StopCortexProcesses => {
-                let processes = host.processes()?;
+                let current = host.processes()?;
                 for selected in &evaluation.stop_processes {
                     if let Some(process) = processes.iter().find(|p| {
                         p.pid == selected.pid
                             && p.started_unix == selected.started_unix
                             && p.command_line == selected.command_line
                     }) {
+                        if !current.iter().any(|p| {
+                            p.pid == process.pid && p.started_ticks == process.started_ticks
+                        }) {
+                            continue;
+                        }
                         let id = format!("{}:{}", process.pid, process.started_ticks);
                         if journal.completed(&id, "stop_process")? {
                             continue;

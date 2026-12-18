@@ -115,3 +115,62 @@ pub trait HostOpsPort {
         mode: u32,
     ) -> Result<u32, String>;
 }
+
+/// 蒐集主機事實，並以清冊的判定函式驗證入口。
+pub fn verify_disabled(
+    inventory: &super::cortex_disable::DisableInventoryRecord,
+    host: &mut impl HostOpsPort,
+    probes: &HashMap<String, (String, String)>,
+) -> Result<super::cortex_disable::DisableEvaluation, String> {
+    use super::cortex_disable::{self, CopyFacts, DisableEntryKind, DisableFacts, ProcessRecord};
+    cortex_disable::validate_disable_inventory(inventory).map_err(|e| format!("{e:?}"))?;
+    let mut facts = DisableFacts {
+        units: HashMap::new(),
+        copies: HashMap::new(),
+        processes: host
+            .processes()?
+            .into_iter()
+            .map(|p| ProcessRecord {
+                pid: p.pid,
+                started_unix: p.started_unix,
+                command_line: p.command_line,
+            })
+            .collect(),
+        content_hits: HashMap::new(),
+    };
+    for check in &inventory.content_checks {
+        facts.content_hits.insert(
+            check.path.clone(),
+            host.content_hits(&check.path, &check.forbidden)?,
+        );
+    }
+    for entry in &inventory.entries {
+        match &entry.kind {
+            DisableEntryKind::UserTimer { unit, wants, .. } => {
+                facts
+                    .units
+                    .insert(unit.clone(), host.unit(unit, Some(wants))?.facts);
+            }
+            DisableEntryKind::UserService { unit, wants } => {
+                facts
+                    .units
+                    .insert(unit.clone(), host.unit(unit, wants.as_deref())?.facts);
+            }
+            DisableEntryKind::ProgramCopy { path, .. } => {
+                let (python, module) = probes
+                    .get(path)
+                    .ok_or_else(|| format!("缺少匯入探測：{path}"))?;
+                let copy = host.copy(path)?;
+                facts.copies.insert(
+                    path.clone(),
+                    CopyFacts {
+                        mode: copy.mode,
+                        identity: format!("{}:{}", copy.device, copy.inode),
+                        import_succeeds: host.import_succeeds(python, module)?,
+                    },
+                );
+            }
+        }
+    }
+    cortex_disable::evaluate_disable(inventory, &facts).map_err(|e| format!("{e:?}"))
+}

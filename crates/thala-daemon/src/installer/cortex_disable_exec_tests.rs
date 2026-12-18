@@ -58,3 +58,52 @@ fn unit_observation_exposes_main_pid() {
     };
     assert_eq!(observation.main_pid, 42);
 }
+
+#[test]
+fn verification_rejects_invalid_inventory_before_host_access() {
+    let inventory = super::cortex_disable::DisableInventoryRecord {
+        schema_version: 0,
+        entries: vec![],
+        protected_paths: vec![],
+        content_checks: vec![],
+        legacy_command_fragments: vec![],
+        migrated_since_unix: 0,
+        cortex_command_marker: "cortex".into(),
+    };
+    let mut host = EmptyHost;
+    assert!(verify_disabled(&inventory, &mut host, &Default::default()).is_err());
+}
+
+struct EmptyHost;
+impl HostOpsPort for EmptyHost {
+    fn unit(&mut self, _: &str, _: Option<&str>) -> Result<HostUnitRecord, String> {
+        panic!("unexpected host access")
+    }
+    fn stop_disable(&mut self, _: &str) -> Result<(), String> {
+        panic!("unexpected host access")
+    }
+    fn enable(&mut self, _: &str) -> Result<(), String> {
+        panic!("unexpected host access")
+    }
+    fn start(&mut self, _: &str) -> Result<(), String> {
+        panic!("unexpected host access")
+    }
+    fn processes(&mut self) -> Result<Vec<HostProcessRecord>, String> {
+        panic!("unexpected host access")
+    }
+    fn stop_process(&mut self, _: u32, _: u64) -> Result<(), String> {
+        panic!("unexpected host access")
+    }
+    fn import_succeeds(&mut self, _: &str, _: &str) -> Result<bool, String> {
+        panic!("unexpected host access")
+    }
+    fn content_hits(&mut self, _: &str, _: &[String]) -> Result<Vec<String>, String> {
+        panic!("unexpected host access")
+    }
+    fn copy(&mut self, _: &str) -> Result<HostCopyRecord, String> {
+        panic!("unexpected host access")
+    }
+    fn set_copy_mode(&mut self, _: &str, _: u64, _: u64, _: u32) -> Result<u32, String> {
+        panic!("unexpected host access")
+    }
+}

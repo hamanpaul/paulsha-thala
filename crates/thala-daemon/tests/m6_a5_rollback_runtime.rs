@@ -45,9 +45,12 @@ fn run(case: &str) -> (direct_ctl::Fixture, std::process::Output) {
     fs::write(root.join("runtime-upgrade.json"), format!(r#"{{"previous_runtime":"{OLD}","runtime":"{NEW}","image":"i","image_id":"i","backup":"b.sqlite","previous_release":"r","drain_owned":{},"drain_opened_seq":7,"force":false,"created_unix":1}}"#, case != "unowned")).unwrap();
     let db = rusqlite::Connection::open(root.join("state.db")).unwrap();
     db.execute_batch("CREATE TABLE dispatch_gates (reason TEXT, origin TEXT, opened_seq INTEGER, closed_seq INTEGER); INSERT INTO dispatch_gates VALUES ('drain', 'upgrade', 9, NULL);").unwrap();
+    if case == "other-origin" {
+        db.execute("UPDATE dispatch_gates SET origin='operator'", [])
+            .unwrap();
+    }
     match case {
         "missing-record" => fs::remove_file(root.join("runtime-upgrade.json")).unwrap(),
-        "missing-runtime" => fs::remove_file(old.join("export.json")).unwrap_or(()),
         "missing-backup" => fs::remove_file(root.join("backups/b.sqlite")).unwrap(),
         _ => (),
     }
@@ -73,7 +76,7 @@ thala_ctl_direct_systemctl() {{ echo "systemctl $*" >> "$LOG"; if [[ "$1" == is-
 thala_ctl_direct_wait_stopped() {{ echo stopped >> "$LOG"; }}
 thala_ctl_runtime_switch() {{ echo switch >> "$LOG"; ln -sfn "$1" "$THALA_DIRECT_RUNTIMES/current"; }}
 thala_ctl_wait_release_settled() {{ echo "settled $*" >> "$LOG"; [[ "$CASE" != settle-fail ]]; }}
-thala_ctl_direct_rollback_runtime
+if [[ "$CASE" == force ]]; then thala_ctl_direct_rollback_runtime --force; else thala_ctl_direct_rollback_runtime; fi
 "#,
         env!("CARGO_MANIFEST_DIR").to_owned() + "/../.."
     );
@@ -98,7 +101,7 @@ thala_ctl_direct_rollback_runtime
 
 #[test]
 fn rollback_success_and_safety() {
-    for case in ["active", "stopped", "unowned"] {
+    for case in ["active", "stopped", "unowned", "other-origin", "force"] {
         let (f, out) = run(case);
         assert!(
             out.status.success(),
@@ -119,7 +122,31 @@ fn rollback_success_and_safety() {
             log.contains("exec drain --reason upgrade"),
             case != "stopped"
         );
-        assert_eq!(log.contains("exec drain --reopen"), case != "unowned");
+        assert_eq!(
+            log.contains("exec drain --reopen"),
+            case != "unowned" && case != "other-origin"
+        );
+        if case == "force" {
+            assert!(!log.contains("--wait"));
+        }
+        if case != "stopped" {
+            let mut offset = 0;
+            for step in [
+                "exec drain --reason upgrade",
+                "systemctl stop",
+                "stopped",
+                "restore-backup b.sqlite",
+                "switch",
+                "up --resume-fresh",
+                "settled 1234567890abcdef",
+                "exec doctor --strict",
+            ] {
+                offset += log[offset..]
+                    .find(step)
+                    .unwrap_or_else(|| panic!("缺少 {step}: {log}"))
+                    + step.len();
+            }
+        }
         assert!(!f.tmp.path().join("runtime-upgrade.json").exists());
     }
 }

@@ -118,7 +118,7 @@ B 動態調度 ─────────────────────�
 
 ### 1.5 操作與簽核規則
 
-- 依 owner 12-17 Q37、Q38，交接（舊系統 cortex 的停止、停用、刪除）只需 owner 簽核兩個點：最終固定清單（停用與刪除的每一項，含 Q27 的 retire-delivered 與掃描綁定）及交接日開始時間。之後由主 agent 與 installer 依固定清單、journal 與中止條件自動執行；掃描不為零、清單或部署身分漂移、journal 不符或發生隔離事故時停下等 owner。WP-D5 唯讀演練不需簽核。正式環境的建 image、drain／reopen、改 gate 定義（經 claim 合併）與一般維運寫入由主 agent 自決並事後回報；正式容器換版只請 owner 確認一次時間，換版前先通知 Serialwrap。隔離事故由 owner 裁決，合併到 main 只在 owner 明確指示時做。原本每一步當批簽核的規則適用於規格階段的唯讀盤點，現由本條取代。
+- 依 owner 12-17 Q37、Q38，交接（舊系統 cortex 的停止、停用、刪除）只需 owner 簽核兩個點：最終固定清單（停用與刪除的每一項，含 Q27 的 retire-delivered 與掃描綁定）及交接日開始時間。之後由主 agent 與 installer 依固定清單、journal 與中止條件自動執行；掃描不為零、清單或部署身分漂移、journal 不符或發生隔離事故時停下等 owner。WP-D5 唯讀演練不需簽核。正式環境的建 image、drain／reopen、改 gate 定義（經 claim 合併）與一般維運寫入由主 agent 自決並事後回報；正式容器換版只請 owner 確認一次時間，換版前先通知 Serialwrap。隔離事故由 owner 裁決，合併到 main 只在 owner 明確指示時做。規格階段唯讀盤點時訂定的原簽核規則由本條取代。
 - thala repo 內的工作由 Thala 以 claim 執行，主 agent 審閱與核准。paulshaclaw 與交接日的操作由主 agent 執行。
 - 成果的整合、驗證、推送與開 PR 的規則見 §8A。文件與程式一起提交到整合分支。
 

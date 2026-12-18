@@ -360,6 +360,14 @@ fn local_recover_at(
     }
     if tree_exit && processes.is_empty() && lease.processes_cleared_seq.is_none() {
         record_agent_exited_digest_at_tree_exit(connection, config, &lease.job);
+        if let Err(error) = restore_lease_object_group(config, lease) {
+            record_lease_held(
+                config,
+                &lease.job,
+                &format!("修復 attempt object 群組失敗：{error}"),
+            );
+            return Ok(Some("等待收取或程序清除".to_owned()));
+        }
         thala_store::write::mark_uid_processes_cleared(connection, &lease.job)
             .map_err(io::Error::other)?;
         return Ok(Some("等待收取或程序清除".to_owned()));
@@ -482,6 +490,14 @@ fn recover_one(
             return Ok(());
         }
         record_agent_exited_digest_at_tree_exit(connection, config, job);
+        if let Err(error) = restore_lease_object_group(config, lease) {
+            record_lease_held(
+                config,
+                job,
+                &format!("修復 attempt object 群組失敗：{error}"),
+            );
+            return Ok(());
+        }
         thala_store::write::mark_uid_processes_cleared(connection, job)
             .map_err(io::Error::other)?;
     } else if tree_exit
@@ -1723,6 +1739,61 @@ fn prepare_object_directories(root: &Path, uid: u32, gid: u32) -> io::Result<()>
     Ok(())
 }
 
+fn restore_lease_object_group(
+    config: &DaemonConfig,
+    lease: &thala_domain::job::UidLeaseRecord,
+) -> io::Result<()> {
+    let root = Path::new(&config.paths.attempt_objects_root).join(attempt_key(&lease.job));
+    let gid = config.core_uid.map(|(_, gid)| gid).unwrap_or(lease.gid);
+    restore_attempt_object_group(&root, lease.uid, gid)
+}
+
+fn restore_attempt_object_group(root: &Path, uid: u32, core_gid: u32) -> io::Result<()> {
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(metadata) if !metadata.is_dir() => return Ok(()),
+        Ok(_) => {}
+    }
+    for name in (0..=255)
+        .map(|byte| format!("{byte:02x}"))
+        .chain(["pack".to_owned(), "info".to_owned()])
+    {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&path)?;
+                best_effort_owner(&path, uid, core_gid)?;
+            }
+            Err(error) => return Err(error),
+            Ok(metadata) if !metadata.is_dir() => continue,
+            Ok(_) =>
+            {
+                #[cfg(unix)]
+                if current_uid() == Some(0) {
+                    std::os::unix::fs::lchown(&path, None, Some(core_gid))?;
+                }
+            }
+        }
+        set_mode(&path, 0o2750)?;
+        for entry in fs::read_dir(&path)? {
+            let child = entry?.path();
+            let metadata = fs::symlink_metadata(&child)?;
+            if metadata.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if current_uid() == Some(0) {
+                        std::os::unix::fs::lchown(&child, None, Some(core_gid))?;
+                    }
+                    set_mode(&child, (metadata.permissions().mode() & 0o700) | 0o440)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) fn own_private_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     own_private_tree_mode(path, uid, gid, 0o2750)
@@ -2425,7 +2496,7 @@ fn remove_child(path: &Path) -> io::Result<()> {
 fn write_job_gitconfig(config: &DaemonConfig, home: &Path) -> io::Result<()> {
     let (name, email) = &config.job_git_identity;
     let body = format!(
-        "[user]\n\tname = {name}\n\temail = {email}\n[gc]\n\tauto = 0\n[commit]\n\tgpgsign = false\n[safe]\n\tdirectory = {}\n",
+        "[user]\n\tname = {name}\n\temail = {email}\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[commit]\n\tgpgsign = false\n[safe]\n\tdirectory = {}\n",
         config.repo_dir
     );
     let path = home.join(".gitconfig");
@@ -2570,6 +2641,59 @@ fn claim_for(_config: &DaemonConfig, _job: &JobRef) -> Option<ClaimId> {
 mod tests {
     use super::*;
     use thala_domain::ids::JobId;
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_repacked_objects_and_preserve_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("objects");
+        assert!(restore_attempt_object_group(&root, 0, 0).is_ok());
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("ab")).unwrap();
+        fs::set_permissions(root.join("ab"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::write(root.join("ab/object"), b"object").unwrap();
+        fs::set_permissions(root.join("ab/object"), fs::Permissions::from_mode(0o400)).unwrap();
+        let target = temp.path().join("target");
+        fs::write(&target, b"target").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, root.join("ff")).unwrap();
+        let link_mode = fs::symlink_metadata(root.join("ff"))
+            .unwrap()
+            .permissions()
+            .mode();
+        for _ in 0..2 {
+            restore_attempt_object_group(&root, 0, 0).unwrap();
+        }
+        for name in (0..=254)
+            .map(|n| format!("{n:02x}"))
+            .chain(["pack".into(), "info".into()])
+        {
+            assert_eq!(
+                fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o7777,
+                0o2750
+            );
+        }
+        assert_eq!(
+            fs::metadata(root.join("ab/object"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o440
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("ff"))
+                .unwrap()
+                .permissions()
+                .mode(),
+            link_mode
+        );
+        assert_eq!(
+            fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     #[cfg(unix)]
     fn suspension_fixture(

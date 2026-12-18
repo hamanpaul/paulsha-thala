@@ -38,6 +38,17 @@ pub struct NextStepView {
     /// 同一次推導中所有 `NextAction::Waiting` 的等待條件；無等待時省略（monitor 協定 3 起）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_conditions: Option<Vec<WaitingCondition>>,
+    /// Core 寫入特殊 view 時的投影錯誤。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_errors: Option<Vec<ProjectionError>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionError {
+    pub code: String,
+    pub job: Option<JobRef>,
+    pub cause_code: Option<String>,
+    pub detail: String,
 }
 
 pub type RequestedAction = Result<Box<NextAction>, NonEmptyString>;
@@ -135,6 +146,7 @@ pub fn next_step_view(step: &NextStep) -> NextStepView {
         })
         .collect();
     NextStepView {
+        projection_errors: None,
         blocked_reasons: (!blocked.is_empty()).then_some(blocked),
         waiting_conditions: (!waiting.is_empty()).then_some(waiting),
         actions: step.actions().iter().map(action_label).collect(),

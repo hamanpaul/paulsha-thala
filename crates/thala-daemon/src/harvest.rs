@@ -148,8 +148,6 @@ pub(crate) struct PlannerAdoptionFailure {
 
 impl std::fmt::Display for PlannerAdoptionFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // 保留分類與 job，供後續投影使用；此處維持既有文字。
-        let _ = (&self.job, self.cause);
         self.detail.fmt(f)
     }
 }

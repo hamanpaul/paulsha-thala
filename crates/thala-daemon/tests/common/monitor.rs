@@ -272,6 +272,7 @@ pub fn derived_view(claim: ClaimId, facts_seq: u64) -> DerivedViewRecord {
             action_attempts: vec![None],
             blocked_reasons: None,
             waiting_conditions: None,
+            projection_errors: None,
         },
         questions: vec![Question::FinalApproval(ShipCandidateId::from(
             "ship-monitor",

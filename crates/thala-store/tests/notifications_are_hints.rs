@@ -86,6 +86,7 @@ fn v7_delete_notifications_leaves_query_unchanged_m3() {
                 action_attempts: vec![None],
                 blocked_reasons: None,
                 waiting_conditions: None,
+                projection_errors: None,
             },
             questions: Vec::new(),
             progress: WorkflowProgress::Criteria {

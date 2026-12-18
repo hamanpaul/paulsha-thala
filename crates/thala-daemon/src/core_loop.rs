@@ -1978,11 +1978,17 @@ fn persist_facts_unavailable_view(
     error: &io::Error,
 ) -> io::Result<()> {
     eprintln!("狀態資料無法載入，見 doctor：claim {claim}: {error}");
-    let view = facts_unavailable_projection(
+    let mut view = facts_unavailable_projection(
         claim.clone(),
         current_facts_seq(connection).unwrap_or(Seq(0)),
         now,
     );
+    view.rendered.projection_errors = Some(vec![thala_domain::projection::ProjectionError {
+        code: "facts_unavailable".into(),
+        job: None,
+        cause_code: None,
+        detail: "狀態資料無法載入，見 doctor".into(),
+    }]);
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
     Ok(())
 }
@@ -1996,8 +2002,22 @@ fn persist_planner_adoption_failure_view(
     let message = format!("目前受阻：planner plan 採納失敗：{error}");
     eprintln!("claim {claim}：{message}");
     let mut view = facts_unavailable_projection(claim.clone(), current_facts_seq(connection)?, now);
-    // Reuse the existing fail-closed projection and store format. The rendered
-    // action carries the actual cause so status/monitor can expose the failure.
+    let cause = match error.cause {
+        crate::harvest::PlannerAdoptionCause::Parse => "parse_failed",
+        crate::harvest::PlannerAdoptionCause::Validation => "validation_failed",
+        crate::harvest::PlannerAdoptionCause::Adoption => "adoption_failed",
+    };
+    view.rendered.projection_errors = Some(vec![thala_domain::projection::ProjectionError {
+        code: "planner_adoption_failed".into(),
+        job: error.job.clone(),
+        cause_code: Some(cause.into()),
+        detail: format!("planner plan 採納失敗：{cause}"),
+    }]);
+    view.rendered.blocked_reasons = Some(vec![BlockedReason::NoLegalPath {
+        diagnostics: vec![thala_domain::next_step::Diagnostic::ResourcePolicy(
+            message.clone(),
+        )],
+    }]);
     view.rendered.actions = vec![message];
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
     Ok(())
@@ -2025,6 +2045,17 @@ fn persist_parent_done_cascade_failure_view(
     let message = format!("目前受阻：父 claim 結案級聯失敗：{error}");
     eprintln!("claim {claim}：{message}");
     let mut view = facts_unavailable_projection(claim.clone(), current_facts_seq(connection)?, now);
+    view.rendered.projection_errors = Some(vec![thala_domain::projection::ProjectionError {
+        code: "parent_done_cascade_failed".into(),
+        job: None,
+        cause_code: None,
+        detail: message.clone(),
+    }]);
+    view.rendered.blocked_reasons = Some(vec![BlockedReason::NoLegalPath {
+        diagnostics: vec![thala_domain::next_step::Diagnostic::ResourcePolicy(
+            message.clone(),
+        )],
+    }]);
     view.rendered.actions = vec![message];
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
     Ok(())
@@ -2046,6 +2077,7 @@ fn persist_terminal_view(
         selection_traces: std::collections::BTreeMap::new(),
         blocked_reasons: None,
         waiting_conditions: None,
+        projection_errors: None,
     };
     view.questions.clear();
     view.progress = thala_domain::projection::workflow_progress(&facts.workflow, &facts);
@@ -10403,6 +10435,7 @@ mod cleanup {
                             selection_traces: Default::default(),
                             blocked_reasons: None,
                             waiting_conditions: None,
+                            projection_errors: None,
                         }
                     );
                     if tick == 0 {

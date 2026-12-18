@@ -92,6 +92,11 @@ pub mod cortex_effects;
 mod cortex_effects_tests;
 /// cortex Git 清理清單與判定（純函式）。
 pub mod cortex_git;
+#[cfg(all(unix, feature = "test-support"))]
+pub mod cortex_git_exec;
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/cortex_git_exec_tests.rs"]
+mod cortex_git_exec_tests;
 #[cfg(test)]
 #[path = "installer/cortex_git_tests.rs"]
 mod cortex_git_tests;

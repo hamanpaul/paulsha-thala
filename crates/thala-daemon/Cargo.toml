@@ -52,7 +52,7 @@ clap.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.5", features = ["process"] }
+rustix = { version = "1.1.5", features = ["param", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

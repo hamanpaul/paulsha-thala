@@ -619,7 +619,7 @@ impl HostOpsPort for SystemHostOpsPort {
     fn processes(&mut self) -> Result<Vec<HostProcessRecord>, String> {
         let boot =
             parse_boot_time(&std::fs::read_to_string("/proc/stat").map_err(|e| e.to_string())?)?;
-        let hz = crate::platform::unix::clock_ticks_per_second().map_err(|e| e.to_string())?;
+        let hz = rustix::param::clock_ticks_per_second();
         let mut records = Vec::new();
         for entry in std::fs::read_dir("/proc").map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;

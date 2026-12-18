@@ -646,7 +646,8 @@ impl HostOpsPort for SystemHostOpsPort {
                 }
                 Err(e) => return Err(e.to_string()),
             };
-            if Self::process_identity(pid)? != Some((state, ticks, uid)) {
+            if !matches!(Self::process_identity(pid)?, Some((next_state, next_ticks, next_uid)) if next_state != 'Z' && next_ticks == ticks && next_uid == uid)
+            {
                 continue;
             }
             let command_line = String::from_utf8_lossy(&command)

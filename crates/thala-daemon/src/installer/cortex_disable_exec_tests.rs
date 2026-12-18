@@ -799,3 +799,112 @@ fn system_process_stat_parses_parentheses_and_boot_time() {
     assert_eq!(parse_boot_time("cpu 1 2\nbtime 1000\n").unwrap(), 1000);
     assert_eq!(unix_start_time(1000, 250, 100).unwrap(), 1002);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_host_checks_units_copies_and_process_identity() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let systemctl = root.join("systemctl");
+    let log = root.join("calls");
+    std::fs::write(&systemctl, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$2\" = show ]; then printf 'MainPID=123\\nActiveState=active\\nUnitFileState=enabled\\n'; fi\n", log.display())).unwrap();
+    std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut host = SystemHostOpsPort::new(&systemctl, root, vec![root.to_path_buf()]);
+    let unit = host.unit("example.service", Some("~/missing")).unwrap();
+    assert_eq!(unit.main_pid, 123);
+    assert_eq!(unit.facts.unit_file_state, "enabled");
+    assert_eq!(unit.facts.wants_exists, Some(false));
+    host.stop_disable("example.service").unwrap();
+    host.enable("example.service").unwrap();
+    host.start("example.service").unwrap();
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(calls.contains("--user disable --now -- example.service"));
+    assert!(calls.contains("--user enable -- example.service"));
+    assert!(calls.contains("--user start -- example.service"));
+    std::fs::write(root.join("copy"), "abc forbidden").unwrap();
+    let copy = host.copy("~/copy").unwrap();
+    assert_eq!(
+        host.content_hits("~/copy", &["forbidden".into()]).unwrap(),
+        ["forbidden"]
+    );
+    assert!(host.copy("/outside").is_err());
+    let previous = host
+        .set_copy_mode("~/copy", copy.device, copy.inode, 0)
+        .unwrap();
+    assert_eq!(host.copy("~/copy").unwrap().mode, 0);
+    host.set_copy_mode("~/copy", copy.device, copy.inode, previous)
+        .unwrap();
+    let mut child = Command::new("python3")
+        .args([
+            "-c",
+            "import time; time.sleep(60)",
+            "paulsha_cortex.monitor",
+        ])
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let process = host
+        .processes()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.pid == pid)
+        .unwrap();
+    assert!(host.stop_process(pid, process.started_ticks + 1).is_err());
+    assert!(child.try_wait().unwrap().is_none());
+    host.stop_process(pid, process.started_ticks).unwrap();
+    assert!(!host.processes().unwrap().iter().any(|p| p.pid == pid));
+    child.wait().unwrap();
+    assert!(host
+        .import_succeeds("~/missing-python", "sample.cli")
+        .is_err());
+    assert!(host.import_succeeds("python3", "sample;bad").is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_host_import_probe_checks_venv_submodule() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("略過：root 可繞過 mode 000 的讀取限制");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let python = Command::new("python3").args(["-c", "import os,sys; print(os.path.realpath(sys.executable)); print(f'{sys.version_info.major}.{sys.version_info.minor}')"]).output().unwrap();
+    assert!(python.status.success());
+    let output = String::from_utf8(python.stdout).unwrap();
+    let mut lines = output.lines();
+    let executable = std::path::Path::new(lines.next().unwrap());
+    let version = lines.next().unwrap();
+    let venv = temp.path().join("venv");
+    std::fs::create_dir_all(venv.join("bin")).unwrap();
+    std::fs::write(
+        venv.join("pyvenv.cfg"),
+        format!(
+            "home = {}\ninclude-system-site-packages = false\n",
+            executable.parent().unwrap().display()
+        ),
+    )
+    .unwrap();
+    symlink(executable, venv.join("bin/python")).unwrap();
+    let package = venv.join(format!("lib/python{version}/site-packages/example_probe"));
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("__init__.py"), "").unwrap();
+    std::fs::write(package.join("cli.py"), "").unwrap();
+    let python = venv.join("bin/python");
+    let mut host = SystemHostOpsPort::new("systemctl", temp.path(), vec![venv]);
+    let path = package.to_str().unwrap();
+    let python = python.to_str().unwrap();
+    let copy = host.copy(path).unwrap();
+    assert!(host.import_succeeds(python, "example_probe.cli").unwrap());
+    let mode = host
+        .set_copy_mode(path, copy.device, copy.inode, 0)
+        .unwrap();
+    assert!(!host.import_succeeds(python, "example_probe.cli").unwrap());
+    assert!(host.import_succeeds(python, "example_probe").unwrap());
+    host.set_copy_mode(path, copy.device, copy.inode, mode)
+        .unwrap();
+    assert!(host.import_succeeds(python, "example_probe.cli").unwrap());
+}

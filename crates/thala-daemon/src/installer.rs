@@ -62,6 +62,9 @@ pub mod cortex_disable;
 #[cfg(test)]
 #[path = "installer/cortex_disable_tests.rs"]
 mod cortex_disable_tests;
+// 停用操作使用與 rooted 相同的條件編譯。
+
+/// cortex 停用操作編排。
 #[cfg(all(unix, feature = "test-support"))]
 pub mod cortex_disable_exec;
 #[cfg(all(test, unix, feature = "test-support"))]

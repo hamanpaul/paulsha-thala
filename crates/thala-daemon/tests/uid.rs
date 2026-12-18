@@ -3309,7 +3309,7 @@ print(shm)
             _ => panic!("unknown WP8 case"),
         };
         let before_commit = if case == "repack-before-commit" {
-            r#"set -e; printf initial > initial.txt && git add initial.txt && git commit -q -m initial && for dir in "$GIT_OBJECT_DIRECTORY"/[0-9a-f][0-9a-f]; do [ -d "$dir" ] || continue; for object in "$dir"/*; do [ -f "$object" ] || continue; printf '%s%s\n' "${dir##*/}" "${object##*/}"; done; done > "$HOME/loose-objects" && git pack-objects "$GIT_OBJECT_DIRECTORY/pack/pack" < "$HOME/loose-objects" && git prune-packed && packs=0 && for pack in "$GIT_OBJECT_DIRECTORY"/pack/*.pack; do if [ -f "$pack" ]; then packs=$((packs + 1)); fi; done && dirs=0 && for dir in "$GIT_OBJECT_DIRECTORY"/[0-9a-f][0-9a-f]; do if [ -d "$dir" ]; then dirs=$((dirs + 1)); fi; done && printf '%s %s\n' "$packs" "$dirs" > "$HOME/pack-evidence" && "#
+            r#"set -e; printf initial > initial.txt && git add initial.txt && git commit -q -m initial && for dir in "$GIT_OBJECT_DIRECTORY"/[0-9a-f][0-9a-f]; do [ -d "$dir" ] || continue; for object in "$dir"/*; do [ -f "$object" ] || continue; printf '%s%s\n' "${dir##*/}" "${object##*/}"; done; done > "$HOME/loose-objects" && git pack-objects "$GIT_OBJECT_DIRECTORY/pack/pack" < "$HOME/loose-objects" && git prune-packed && ! mkdir "$GIT_OBJECT_DIRECTORY/unexpected" 2>/dev/null && ! rmdir "$GIT_OBJECT_DIRECTORY/00" 2>/dev/null && git repack -d && packs=0 && for pack in "$GIT_OBJECT_DIRECTORY"/pack/*.pack; do if [ -f "$pack" ]; then packs=$((packs + 1)); fi; done && dirs=0 && for dir in "$GIT_OBJECT_DIRECTORY"/[0-9a-f][0-9a-f]; do if [ -d "$dir" ]; then dirs=$((dirs + 1)); fi; done && printf '%s %s\n' "$packs" "$dirs" > "$HOME/pack-evidence" && "#
         } else {
             ""
         };

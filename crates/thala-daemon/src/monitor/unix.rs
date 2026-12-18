@@ -175,27 +175,38 @@ fn prepare_consumer_directory(
     match fs::symlink_metadata(parent) {
         Ok(metadata) => validate_consumer_directory(&metadata, expected_uid, gid),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o750)
-                .create(parent)?;
-            lchown(
-                parent,
-                if crate::platform::unix::current_uid_gid().0 == 0 {
-                    Some(expected_uid)
-                } else {
-                    None
-                },
-                Some(gid),
-            )
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("set consumer directory group to consumer gid: {error}"),
+            let mut missing = Vec::new();
+            let mut directory = parent;
+            while directory != ancestor {
+                missing.push(directory);
+                directory = directory.parent().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "consumer endpoint has no existing ancestor",
+                    )
+                })?;
+            }
+            for directory in missing.into_iter().rev() {
+                fs::DirBuilder::new().mode(0o750).create(directory)?;
+                lchown(
+                    directory,
+                    if crate::platform::unix::current_uid_gid().0 == 0 {
+                        Some(expected_uid)
+                    } else {
+                        None
+                    },
+                    Some(gid),
                 )
-            })?;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o750))?;
-            validate_consumer_directory(&fs::symlink_metadata(parent)?, expected_uid, gid)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("set consumer directory group to consumer gid: {error}"),
+                    )
+                })?;
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o750))?;
+                validate_consumer_directory(&fs::symlink_metadata(directory)?, expected_uid, gid)?;
+            }
+            Ok(())
         }
         Err(error) => Err(error),
     }
@@ -396,6 +407,27 @@ mod consumer_tests {
     }
 
     #[test]
+    #[ignore = "需要 root 才能設定不同的群組"]
+    fn consumer_creates_all_missing_directories_with_consumer_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let (uid, daemon_gid) = crate::platform::unix::current_uid_gid();
+        assert_eq!(uid, 0, "此測試需要 root");
+        let gid = daemon_gid.wrapping_add(1);
+        let ancestor = temp.path().join("missing");
+        let parent = ancestor.join("consumer");
+        prepare_consumer_directory(&parent, &state, uid, gid).unwrap();
+        for directory in [&ancestor, &parent] {
+            let metadata = fs::metadata(directory).unwrap();
+            assert_eq!(
+                (metadata.uid(), metadata.gid(), metadata.mode() & 0o777),
+                (uid, gid, 0o750)
+            );
+        }
+    }
+
+    #[test]
     fn consumer_and_main_sockets_have_independent_permissions_and_cleanup() {
         let temp = tempfile::tempdir().unwrap();
         let state = temp.path().join("state");
@@ -425,12 +457,23 @@ mod consumer_tests {
                 }
             }));
         }
+        let (uid, _) = crate::platform::unix::current_uid_gid();
+        let mut ready = false;
         for _ in 0..200 {
-            if consumer.exists() && main.exists() {
+            let matches = |path: &Path, mode| {
+                fs::metadata(path).is_ok_and(|metadata| {
+                    metadata.uid() == uid
+                        && metadata.gid() == gid
+                        && metadata.mode() & 0o777 == mode
+                })
+            };
+            if matches(&consumer, 0o660) && matches(&main, 0o600) {
+                ready = true;
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
+        assert!(ready, "monitor sockets 未在期限內準備完成");
         assert_eq!(
             fs::metadata(consumer.parent().unwrap()).unwrap().mode() & 0o777,
             0o750

@@ -237,3 +237,147 @@ fn completed_nested_item_with_removed_anchor_can_resume() {
     )
     .unwrap();
 }
+
+fn executable(
+    path: &std::path::Path,
+    kind: &str,
+    children: Vec<String>,
+) -> super::cortex_inventory::ExecutableEntryView {
+    let entry = serde_json::from_value(serde_json::json!({
+        "path": path.to_str().unwrap(), "kind": kind, "children": children,
+        "ownership_evidence": "owned", "users": [{"user": "owner", "evidence": "ok"}],
+        "expected_identity": "fixed", "delete_preconditions": "ok", "removal_step": "10", "absence_check": "ok"
+    })).unwrap();
+    super::cortex_inventory::validate_entry(&entry).unwrap()
+}
+
+#[test]
+fn c9_partial_delete_resume_fixed_manifest() {
+    use super::cortex_removal::{plan_removal, RemovalIdentityRecord};
+    use super::cortex_removal_exec::{execute_inventory, verify_absent_items, GitTrackedFilesPort};
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("outer");
+    let file = dir.join("sub/file");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"x").unwrap();
+    let entries = vec![
+        executable(
+            &dir,
+            "directory",
+            vec![dir.join("sub").to_str().unwrap().into()],
+        ),
+        executable(&file, "file", vec![]),
+    ];
+    let home = temp.path().to_str().unwrap();
+    let steps = plan_removal(&entries, home, &[]).unwrap();
+    let identities = steps
+        .iter()
+        .map(|s| {
+            let m = std::fs::symlink_metadata(&s.path).unwrap();
+            (
+                s.id.clone(),
+                RemovalIdentityRecord {
+                    device: m.dev(),
+                    inode: m.ino(),
+                },
+            )
+        })
+        .collect();
+    let mut journal = MemoryRemovalJournalRecord::default();
+    execute_inventory(
+        &entries,
+        &[],
+        &identities,
+        &mut journal,
+        &GitTrackedFilesPort,
+        true,
+        home,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_absent_items(&[dir.clone(), file.clone()]),
+        vec![Ok(true), Ok(true)]
+    );
+    execute_inventory(
+        &entries,
+        &[],
+        &identities,
+        &mut journal,
+        &GitTrackedFilesPort,
+        true,
+        home,
+    )
+    .unwrap();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"again").unwrap();
+    assert!(execute_inventory(
+        &entries,
+        &[],
+        &identities,
+        &mut journal,
+        &GitTrackedFilesPort,
+        true,
+        home
+    )
+    .is_err());
+    assert_eq!(std::fs::read(file).unwrap(), b"again");
+}
+
+#[test]
+fn journal_failure_prevents_mutation_and_later_steps() {
+    use super::cortex_removal::{plan_removal, RemovalIdentityRecord};
+    use super::cortex_removal_exec::{execute_inventory, GitTrackedFilesPort};
+    use std::os::unix::fs::MetadataExt;
+    struct FailingJournal;
+    impl RemovalJournalPort for FailingJournal {
+        fn intent(&self, _: &str, _: &RemovalActionRecord) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn completed(&self, _: &str, _: &RemovalActionRecord) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn record_intent(&mut self, _: &str, _: &RemovalActionRecord) -> Result<(), String> {
+            Err("interrupted".into())
+        }
+        fn record_completed(&mut self, _: &str, _: &RemovalActionRecord) -> Result<(), String> {
+            panic!("no intent")
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    std::fs::write(&a, b"a").unwrap();
+    std::fs::write(&b, b"b").unwrap();
+    let entries = vec![
+        executable(&a, "file", vec![]),
+        executable(&b, "file", vec![]),
+    ];
+    let home = temp.path().to_str().unwrap();
+    let identities = plan_removal(&entries, home, &[])
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let m = std::fs::metadata(&s.path).unwrap();
+            (
+                s.id.clone(),
+                RemovalIdentityRecord {
+                    device: m.dev(),
+                    inode: m.ino(),
+                },
+            )
+        })
+        .collect();
+    assert!(execute_inventory(
+        &entries,
+        &[],
+        &identities,
+        &mut FailingJournal,
+        &GitTrackedFilesPort,
+        true,
+        home
+    )
+    .is_err());
+    assert_eq!(std::fs::read(a).unwrap(), b"a");
+    assert_eq!(std::fs::read(b).unwrap(), b"b");
+}

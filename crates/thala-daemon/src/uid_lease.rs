@@ -3907,7 +3907,13 @@ mod tests {
                 (24100, 24100, 0o700)
             );
         }
-        let meta = fs::metadata(Path::new(&config.paths.attempt_objects_root).join(&key)).unwrap();
+        let objects = Path::new(&config.paths.attempt_objects_root).join(&key);
+        let meta = fs::metadata(&objects).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid(), meta.permissions().mode() & 0o7777),
+            (23003, 23003, 0o751)
+        );
+        let meta = fs::metadata(objects.join("00")).unwrap();
         assert_eq!(
             (meta.uid(), meta.gid(), meta.permissions().mode() & 0o7777),
             (24100, 23003, 0o2750)

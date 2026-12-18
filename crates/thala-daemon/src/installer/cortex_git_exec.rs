@@ -212,7 +212,78 @@ pub fn verify_git_absent(
     }
 }
 
-/// 執行僅含 ref 的固定清單；其他種類尚未支援時拒絕整批。
+/// 讀取登記事實，並保留 rooted 目錄身分供刪除時核對。
+fn worktree_facts(
+    port: &dyn GitPort,
+    item: &super::cortex_git::GitWorktreeRecord,
+) -> Result<
+    (
+        super::cortex_git::GitWorktreeFacts,
+        super::rooted::RootedEntryFacts,
+    ),
+    String,
+> {
+    use super::rooted::{Root, RootedEntryKind};
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let anchor = Path::new(&item.common_dir).join("worktrees");
+    let root = Root::open(&anchor).map_err(|e| e.to_string())?;
+    let dir = root
+        .observe(&item.metadata, true)
+        .map_err(|e| e.to_string())?
+        .ok_or("登記不存在")?;
+    if dir.kind != RootedEntryKind::Directory {
+        return Err("登記不是目錄".into());
+    }
+    let read = |name: &str| -> Result<String, String> {
+        let relative = format!("{}/{name}", item.metadata);
+        let expected = root
+            .observe(&relative, false)
+            .map_err(|e| e.to_string())?
+            .ok_or("登記檔案不存在")?;
+        if expected.kind != RootedEntryKind::File {
+            return Err("登記檔案種類錯誤".into());
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(anchor.join(&relative))
+            .map_err(|e| e.to_string())?;
+        let actual = file.metadata().map_err(|e| e.to_string())?;
+        if actual.dev() != expected.device || actual.ino() != expected.inode {
+            return Err("登記檔案已變動".into());
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(|e| e.to_string())?;
+        Ok(text.trim_end_matches('\n').to_owned())
+    };
+    let gitdir = read("gitdir")?;
+    let head = read("HEAD")?;
+    let trees = port.worktrees(Path::new(&item.common_dir))?;
+    let expected_path = format!("worktree {}", item.path);
+    let listed = trees.iter().any(|tree| {
+        tree.lines().any(|line| line == expected_path)
+            && tree
+                .lines()
+                .any(|line| line == format!("HEAD {}", item.head_oid))
+            && tree.lines().any(|line| line.starts_with("prunable "))
+    });
+    let missing =
+        super::cortex_removal_exec::verify_absent_items(&[Path::new(&item.path).to_path_buf()])
+            .pop()
+            .ok_or("缺少路徑觀察")??;
+    Ok((
+        super::cortex_git::GitWorktreeFacts {
+            id: item.id.clone(),
+            head_oid: Some(head),
+            identity_matches: Some(listed && gitdir == format!("{}/.git", item.path)),
+            directory_exists: Some(!missing),
+        },
+        dir,
+    ))
+}
+
+/// 依固定清單執行條件式 Git 清理。
 pub fn execute_git(
     port: &dyn GitPort,
     record: &super::cortex_git::GitRecord,
@@ -221,8 +292,9 @@ pub fn execute_git(
 ) -> Result<(), String> {
     use super::cortex_git::{plan, GitFacts, GitOperationKind, GitRefFacts};
     use super::cortex_removal::RemovalActionRecord;
-    if !record.worktrees.is_empty() || !record.clones.is_empty() {
-        return Err("尚未支援 worktree 或 clone 清單".into());
+    use super::rooted::Root;
+    if !record.clones.is_empty() {
+        return Err("尚未支援 clone 清單".into());
     }
     let action = RemovalActionRecord::Remove;
     let mut refs = Vec::new();
@@ -250,13 +322,90 @@ pub fn execute_git(
             checked_out: Some(checked_out),
         });
     }
+    let mut worktrees = Vec::new();
+    let mut directories = std::collections::HashMap::new();
+    for item in &record.worktrees {
+        let id = format!("git:remove_metadata:{}", item.id);
+        let path = Path::new(&item.common_dir)
+            .join("worktrees")
+            .join(&item.metadata);
+        let absent = super::cortex_removal_exec::verify_absent_items(&[path])
+            .pop()
+            .ok_or("缺少登記觀察")??;
+        let intent = journal.intent(&id, &action)?;
+        if absent && intent {
+            worktrees.push(super::cortex_git::GitWorktreeFacts {
+                id: item.id.clone(),
+                head_oid: Some(item.head_oid.clone()),
+                identity_matches: Some(true),
+                directory_exists: Some(false),
+            });
+        } else {
+            if journal.completed(&id, &action)? {
+                return Err("已完成的登記再次出現".into());
+            }
+            let (facts, directory) = worktree_facts(port, item)?;
+            directories.insert(item.id.clone(), directory);
+            worktrees.push(facts);
+        }
+    }
     let facts = GitFacts {
         refs,
-        worktrees: vec![],
+        worktrees,
         clones: vec![],
     };
     let operations = plan(record, &facts, protected).map_err(str::to_owned)?;
     for operation in operations {
+        if operation.kind == GitOperationKind::RemoveMetadata {
+            let item = record
+                .worktrees
+                .iter()
+                .find(|item| item.id == operation.id)
+                .ok_or("登記不存在")?;
+            let id = format!("git:remove_metadata:{}", item.id);
+            if !directories.contains_key(&item.id) {
+                let path = Path::new(&item.common_dir)
+                    .join("worktrees")
+                    .join(&item.metadata);
+                if !super::cortex_removal_exec::verify_absent_items(&[path])
+                    .pop()
+                    .ok_or("缺少登記觀察")??
+                {
+                    return Err("已刪除的登記再次出現".into());
+                }
+                if !journal.completed(&id, &action)? {
+                    journal.record_completed(&id, &action)?;
+                }
+                continue;
+            }
+            let (current, directory) = worktree_facts(port, item)?;
+            let expected = directories.get(&item.id).ok_or("缺少登記身分")?;
+            if current.head_oid.as_deref() != Some(&item.head_oid)
+                || current.identity_matches != Some(true)
+                || current.directory_exists != Some(false)
+                || directory.device != expected.device
+                || directory.inode != expected.inode
+                || directory.children != expected.children
+            {
+                return Err("登記已變動".into());
+            }
+            let names = directory
+                .children
+                .ok_or("缺少目錄項目")?
+                .into_iter()
+                .map(|name| {
+                    name.into_string()
+                        .map_err(|_| "子項目不是 UTF-8".to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let root = Root::open(&Path::new(&item.common_dir).join("worktrees"))
+                .map_err(|e| e.to_string())?;
+            journal.record_intent(&id, &action)?;
+            root.remove_inventory_dir(&item.metadata, expected.device, expected.inode, &names)
+                .map_err(|e| e.to_string())?;
+            journal.record_completed(&id, &action)?;
+            continue;
+        }
         if operation.kind != GitOperationKind::DeleteRef {
             continue;
         }

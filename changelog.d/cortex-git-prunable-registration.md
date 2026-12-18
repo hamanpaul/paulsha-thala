@@ -1,0 +1,1 @@
+- Git 清理支援核對並移除指定的 prunable worktree 登記。

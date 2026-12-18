@@ -766,4 +766,106 @@ mod in_directory_surface {
         assert!(ws.join("tree").exists());
         assert!(ws.join("file").exists());
     }
+    #[test]
+    fn inventory_permissions_and_allowlist_preserve_other_objects() {
+        let (temp, root) = root_with_workspace();
+        let ws = temp.path().join("workspace");
+        let tree = ws.join("tree");
+        let sibling_dir = ws.join("sibling");
+        let sibling_file = ws.join("sibling-file");
+        fs::create_dir(&tree).unwrap();
+        fs::create_dir(tree.join("read-search")).unwrap();
+        fs::create_dir(tree.join("no-access")).unwrap();
+        fs::write(tree.join("read-search/readonly"), b"readonly").unwrap();
+        fs::set_permissions(
+            tree.join("read-search/readonly"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        fs::set_permissions(tree.join("read-search"), fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(tree.join("no-access"), fs::Permissions::from_mode(0)).unwrap();
+        fs::create_dir(&sibling_dir).unwrap();
+        fs::write(sibling_dir.join("contents"), b"directory contents").unwrap();
+        fs::write(&sibling_file, b"sibling contents").unwrap();
+        fs::set_permissions(&sibling_dir, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(&sibling_file, fs::Permissions::from_mode(0o640)).unwrap();
+        let modes = [
+            &temp.path(),
+            &ws.as_path(),
+            &sibling_dir.as_path(),
+            &sibling_file.as_path(),
+        ]
+        .map(|p| fs::metadata(p).unwrap().mode() & 0o7777);
+        let identity = fs::metadata(&tree).unwrap();
+        assert!(root
+            .remove_inventory_dir(
+                "workspace/tree",
+                identity.dev(),
+                identity.ino(),
+                &["read-search".into()]
+            )
+            .is_err());
+        assert_eq!(
+            fs::read(tree.join("read-search/readonly")).unwrap(),
+            b"readonly"
+        );
+        assert_eq!(
+            fs::metadata(tree.join("read-search")).unwrap().mode() & 0o7777,
+            0o500
+        );
+        assert_eq!(
+            fs::metadata(tree.join("no-access")).unwrap().mode() & 0o7777,
+            0
+        );
+        assert_eq!(
+            fs::metadata(tree.join("read-search/readonly"))
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o400
+        );
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), 2);
+        assert_eq!(
+            [
+                &temp.path(),
+                &ws.as_path(),
+                &sibling_dir.as_path(),
+                &sibling_file.as_path()
+            ]
+            .map(|p| fs::metadata(p).unwrap().mode() & 0o7777),
+            modes
+        );
+        assert_eq!(fs::read(&sibling_file).unwrap(), b"sibling contents");
+        assert_eq!(
+            fs::read(sibling_dir.join("contents")).unwrap(),
+            b"directory contents"
+        );
+        root.remove_inventory_dir(
+            "workspace/tree",
+            identity.dev(),
+            identity.ino(),
+            &[
+                "read-search".into(),
+                "no-access".into(),
+                "already-removed".into(),
+            ],
+        )
+        .unwrap();
+        assert!(!tree.exists());
+        assert_eq!(
+            [
+                &temp.path(),
+                &ws.as_path(),
+                &sibling_dir.as_path(),
+                &sibling_file.as_path()
+            ]
+            .map(|p| fs::metadata(p).unwrap().mode() & 0o7777),
+            modes
+        );
+        assert_eq!(fs::read(&sibling_file).unwrap(), b"sibling contents");
+        assert_eq!(
+            fs::read(sibling_dir.join("contents")).unwrap(),
+            b"directory contents"
+        );
+    }
 }

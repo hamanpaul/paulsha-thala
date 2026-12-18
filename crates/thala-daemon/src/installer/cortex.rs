@@ -99,23 +99,23 @@ impl<H: HostOpsPort, W: WriterProbePort, J: DisableJournalPort> LegacyAdapterPor
                         .unit(unit, Some(wants))
                         .map_err(InstallerError::Adapter)?
                         .facts;
-                    f.unit_file_state != "disabled"
-                        || f.wants_exists
-                            .ok_or_else(|| InstallerError::Adapter("缺少 wants 狀態".into()))?
-                        || f.active_state != "inactive"
+                    let wants_exists = f
+                        .wants_exists
+                        .ok_or_else(|| InstallerError::Adapter("缺少 wants 狀態".into()))?;
+                    f.unit_file_state != "disabled" || wants_exists || f.active_state != "inactive"
                 }
                 DisableEntryKind::UserService { unit, wants } => {
                     let f = host
                         .unit(unit, wants.as_deref())
                         .map_err(InstallerError::Adapter)?
                         .facts;
-                    f.unit_file_state != "disabled"
-                        || if wants.is_some() {
-                            f.wants_exists
-                                .ok_or_else(|| InstallerError::Adapter("缺少 wants 狀態".into()))?
-                        } else {
-                            false
-                        }
+                    let wants_exists = if wants.is_some() {
+                        f.wants_exists
+                            .ok_or_else(|| InstallerError::Adapter("缺少 wants 狀態".into()))?
+                    } else {
+                        false
+                    };
+                    f.unit_file_state != "disabled" || wants_exists
                 }
                 DisableEntryKind::ProgramCopy { path, .. } => {
                     host.copy(path).map_err(InstallerError::Adapter)?.mode & 0o7777 != 0

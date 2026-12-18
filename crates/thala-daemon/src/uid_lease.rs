@@ -2765,6 +2765,12 @@ mod tests {
             fs::metadata(target).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        fs::remove_file(root.join("ff")).unwrap();
+        restore_attempt_object_group(&root, 0, 0).unwrap();
+        assert_eq!(
+            fs::metadata(root.join("ff")).unwrap().permissions().mode() & 0o7777,
+            0o2750
+        );
     }
 
     #[cfg(unix)]

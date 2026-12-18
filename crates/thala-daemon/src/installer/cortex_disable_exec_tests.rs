@@ -2,8 +2,8 @@ use super::cortex_disable_exec::*;
 
 #[test]
 fn memory_journal_preserves_original_intent_and_completion() {
-    let mut journal = MemoryDisableJournal::default();
-    let original = DisableOriginal::Copy {
+    let mut journal = MemoryDisableJournalRecord::default();
+    let original = DisableOriginalRecord::Copy {
         device: 1,
         inode: 2,
         mode: 0o755,
@@ -15,7 +15,7 @@ fn memory_journal_preserves_original_intent_and_completion() {
         .record_intent(
             "copy",
             "restrict",
-            DisableOriginal::Copy {
+            DisableOriginalRecord::Copy {
                 device: 1,
                 inode: 2,
                 mode: 0,

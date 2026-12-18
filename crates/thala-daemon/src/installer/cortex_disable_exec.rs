@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 /// 操作前觀察到的原狀。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DisableOriginal {
+pub enum DisableOriginalRecord {
     /// user unit 原狀。
     Unit { enabled: bool, active: bool },
     /// 程式副本身分與權限。
@@ -18,30 +18,30 @@ pub trait DisableJournalPort {
         &mut self,
         id: &str,
         step: &str,
-        original: DisableOriginal,
+        original: DisableOriginalRecord,
     ) -> Result<(), String>;
     fn record_result(&mut self, id: &str, step: &str, observation: String) -> Result<(), String>;
     fn completed(&self, id: &str, step: &str) -> Result<bool, String>;
-    fn original(&self, id: &str, step: &str) -> Result<Option<DisableOriginal>, String>;
+    fn original(&self, id: &str, step: &str) -> Result<Option<DisableOriginalRecord>, String>;
 }
 
 #[derive(Default)]
 struct JournalEntry {
-    original: Option<DisableOriginal>,
+    original: Option<DisableOriginalRecord>,
     result: Option<String>,
 }
 
 /// 供測試及組裝使用的記憶體 journal。
 #[derive(Default)]
-pub struct MemoryDisableJournal {
+pub struct MemoryDisableJournalRecord {
     entries: HashMap<(String, String), JournalEntry>,
 }
-impl DisableJournalPort for MemoryDisableJournal {
+impl DisableJournalPort for MemoryDisableJournalRecord {
     fn record_intent(
         &mut self,
         id: &str,
         step: &str,
-        original: DisableOriginal,
+        original: DisableOriginalRecord,
     ) -> Result<(), String> {
         let entry = self.entries.entry((id.into(), step.into())).or_default();
         entry.original.get_or_insert(original);
@@ -61,7 +61,7 @@ impl DisableJournalPort for MemoryDisableJournal {
             .get(&(id.into(), step.into()))
             .is_some_and(|entry| entry.result.is_some()))
     }
-    fn original(&self, id: &str, step: &str) -> Result<Option<DisableOriginal>, String> {
+    fn original(&self, id: &str, step: &str) -> Result<Option<DisableOriginalRecord>, String> {
         Ok(self
             .entries
             .get(&(id.into(), step.into()))

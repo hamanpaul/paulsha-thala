@@ -780,3 +780,35 @@ fn completed_restore_does_not_skip_remove() {
         .completed(&restore.id, &RemovalActionRecord::Remove)
         .unwrap());
 }
+
+#[test]
+fn changed_symlink_identity_or_target_stops() {
+    use super::cortex_removal_exec::{execute_inventory, GitTrackedFilesPort};
+    use std::os::unix::fs::symlink;
+    for changed_identity in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("link");
+        symlink("original", &link).unwrap();
+        let entry = serde_json::from_value(serde_json::json!({"path":link.to_str().unwrap(), "kind":"symlink", "symlink":{"link_identity":"fixed", "target":if changed_identity {"original"} else {"different"}}, "ownership_evidence":"owned", "users":[{"user":"owner","evidence":"ok"}], "expected_identity":"fixed", "delete_preconditions":"ok", "removal_step":"10", "absence_check":"ok"})).unwrap();
+        let entries = vec![super::cortex_inventory::validate_entry(&entry).unwrap()];
+        let home = temp.path().to_str().unwrap();
+        let mut identities = identities_for(&entries, home, &[]);
+        if changed_identity {
+            identities.values_mut().next().unwrap().inode ^= 1;
+        }
+        assert!(execute_inventory(
+            &entries,
+            &[],
+            &identities,
+            &mut MemoryRemovalJournalRecord::default(),
+            &GitTrackedFilesPort,
+            true,
+            home
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            std::path::Path::new("original")
+        );
+    }
+}

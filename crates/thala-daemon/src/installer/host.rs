@@ -182,6 +182,9 @@ pub(super) struct Engine<'a> {
 impl Engine<'_> {
     fn crash(&self, point: &str) {
         if self.kill_point.as_deref() == Some(point) {
+            #[cfg(test)]
+            panic!("故障點：{point}");
+            #[cfg(not(test))]
             std::process::abort();
         }
     }

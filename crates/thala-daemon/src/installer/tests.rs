@@ -1509,28 +1509,7 @@ impl InstallTargetPort for RecoveryTarget<'_> {
 
 #[test]
 fn direct_smoke_recovers_after_submit_before_journal() {
-    use std::os::unix::{fs::MetadataExt, process::ExitStatusExt};
-    if let Some(base) = std::env::var_os("THALA_RECOVERY_TEST_DIR") {
-        let base = PathBuf::from(base);
-        let state = base.join("installer");
-        let legacy = FixtureLegacy::open(&base.join("legacy")).unwrap();
-        let target = Target::new();
-        fs::copy(
-            base.join("installation.json"),
-            target.root.path().join("installation.json"),
-        )
-        .unwrap();
-        let direct = RecoveryTarget {
-            inner: &target,
-            state: state.clone(),
-        };
-        let mut e = engine(&state, &legacy, &target);
-        e.target = &direct;
-        e.kill_point = Some("15_after_submit_before_journal".into());
-        let run = read_json(&state.join("journal.json")).unwrap();
-        let _ = e.step(run);
-        panic!("故障點未觸發");
-    }
+    use std::os::unix::fs::MetadataExt;
     let (dir, legacy, target, _) = setup();
     let state = dir.path().join("installer");
     let direct = RecoveryTarget {
@@ -1544,20 +1523,10 @@ fn direct_smoke_recovers_after_submit_before_journal() {
         run = e.step(run).unwrap();
     }
     e.save(&mut run).unwrap();
-    fs::copy(
-        target.root.path().join("installation.json"),
-        dir.path().join("installation.json"),
-    )
-    .unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "installer::tests::direct_smoke_recovers_after_submit_before_journal",
-        ])
-        .env("THALA_RECOVERY_TEST_DIR", dir.path())
-        .status()
-        .unwrap();
-    assert_eq!(status.signal(), Some(libc::SIGABRT));
+    e.kill_point = Some("15_after_submit_before_journal".into());
+    let interruption = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.step(run)));
+    assert!(interruption.is_err(), "故障點未觸發");
+    e.kill_point = None;
     let run: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
     let progress = run.install_progress.as_ref().unwrap();
     assert_eq!(progress.deployment_sha256.as_deref(), Some("deployment"));

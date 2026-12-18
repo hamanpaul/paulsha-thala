@@ -45,3 +45,16 @@ fn process_observation_retains_ticks_and_unix_time() {
     assert_eq!(process.started_ticks, 12345);
     assert_eq!(process.started_unix, 1700000000);
 }
+
+#[test]
+fn unit_observation_exposes_main_pid() {
+    let observation = HostUnitRecord {
+        facts: super::cortex_disable::UnitFacts {
+            unit_file_state: "enabled".into(),
+            active_state: "active".into(),
+            wants_exists: Some(true),
+        },
+        main_pid: 42,
+    };
+    assert_eq!(observation.main_pid, 42);
+}

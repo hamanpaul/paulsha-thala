@@ -87,13 +87,16 @@ pub struct HostCopyRecord {
     pub mode: u32,
 }
 
+/// user unit 的狀態與主要程序。
+#[derive(Clone, Debug)]
+pub struct HostUnitRecord {
+    pub facts: super::cortex_disable::UnitFacts,
+    pub main_pid: u32,
+}
+
 /// 執行停用及恢復所需的主機操作。
 pub trait HostOpsPort {
-    fn unit(
-        &mut self,
-        unit: &str,
-        wants: Option<&str>,
-    ) -> Result<super::cortex_disable::UnitFacts, String>;
+    fn unit(&mut self, unit: &str, wants: Option<&str>) -> Result<HostUnitRecord, String>;
     fn stop_disable(&mut self, unit: &str) -> Result<(), String>;
     fn enable(&mut self, unit: &str) -> Result<(), String>;
     fn start(&mut self, unit: &str) -> Result<(), String>;

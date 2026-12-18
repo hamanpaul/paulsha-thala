@@ -783,7 +783,7 @@ mod in_directory_surface {
         )
         .unwrap();
         fs::set_permissions(tree.join("read-search"), fs::Permissions::from_mode(0o500)).unwrap();
-        fs::set_permissions(tree.join("no-access"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(tree.join("no-access"), fs::Permissions::from_mode(0o0)).unwrap();
         fs::create_dir(&sibling_dir).unwrap();
         fs::write(sibling_dir.join("contents"), b"directory contents").unwrap();
         fs::write(&sibling_file, b"sibling contents").unwrap();

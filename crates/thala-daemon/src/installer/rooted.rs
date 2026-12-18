@@ -1069,6 +1069,35 @@ mod in_directory_surface {
         );
     }
     #[test]
+    fn empty_directory_symlink_is_observed_and_not_removed() {
+        let (temp, root) = root_with_workspace();
+        let ws = temp.path().join("workspace");
+        fs::create_dir(ws.join("target")).unwrap();
+        symlink("target", ws.join("directory-link")).unwrap();
+        let identity = fs::symlink_metadata(ws.join("directory-link")).unwrap();
+        let facts = root
+            .observe("workspace/directory-link", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(facts.kind, RootedEntryKind::Symlink);
+        assert_eq!(facts.symlink_target, Some(OsString::from("target")));
+        assert_eq!(facts.children, None);
+        assert!(matches!(
+            root.rmdir_empty("workspace/directory-link", identity.dev(), identity.ino()),
+            Err(InstallerError::OutsideRoot)
+        ));
+        assert_eq!(
+            fs::read_link(ws.join("directory-link")).unwrap(),
+            Path::new("target")
+        );
+        assert!(fs::symlink_metadata(ws.join("directory-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fs::metadata(ws.join("target")).unwrap().is_dir());
+        assert_eq!(fs::read_dir(ws.join("target")).unwrap().count(), 0);
+    }
+    #[test]
     fn observation_and_checked_removals() {
         use std::os::unix::net::UnixListener;
         let (temp, root) = root_with_workspace();

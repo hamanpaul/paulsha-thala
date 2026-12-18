@@ -9,7 +9,7 @@ fn direct_target_requires_host_environment() {
 
 use super::{InstallProgressRecord, InstallTargetPort};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use thala_domain::ids::ClaimId;
 
@@ -203,6 +203,7 @@ fn direct_target_routes_commands_and_checks_identity() {
     assert_eq!(target.install(&p).unwrap().0, "key1");
     let identity_path = root.join("deployment.json");
     let identity = fs::read(&identity_path).unwrap();
+    let identity_inode = fs::metadata(&identity_path).unwrap().ino();
     let value: serde_json::Value = serde_json::from_slice(&identity).unwrap();
     assert_eq!(
         fs::metadata(&identity_path).unwrap().permissions().mode() & 0o777,
@@ -216,6 +217,7 @@ fn direct_target_routes_commands_and_checks_identity() {
     p.volume_set_key = Some(super::VolumeSetKey("key1".into()));
     assert_eq!(target.install(&p).unwrap().0, "key1");
     assert_eq!(fs::read(&identity_path).unwrap(), identity);
+    assert_eq!(fs::metadata(&identity_path).unwrap().ino(), identity_inode);
     target.seed_repo().unwrap();
     target.initialize_clean_state().unwrap();
     assert!(!target.doctor_clean().unwrap());

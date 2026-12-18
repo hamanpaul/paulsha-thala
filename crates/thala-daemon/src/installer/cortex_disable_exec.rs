@@ -231,12 +231,8 @@ pub fn execute_disable(
                 )?;
                 host.stop_disable(unit)?;
                 let after = host.unit(unit, wants)?;
-                if !matches!(
-                    after.facts.unit_file_state.as_str(),
-                    "disabled" | "static" | "indirect" | "masked"
-                ) || after.facts.active_state != "inactive"
-                    || after.facts.wants_exists.unwrap_or(false)
-                {
+                let result = verify_disabled(inventory, host, probes)?;
+                if !result.entries.iter().any(|(entry, ok)| entry == &id && *ok) {
                     return Err(format!("單元停用驗證失敗：{id}"));
                 }
                 journal.record_result(&id, "disable", format!("{:?}", after.facts))?;

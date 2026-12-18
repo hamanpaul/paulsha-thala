@@ -9,6 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 pub(in crate::installer) struct Root {
     directory: File,
@@ -310,6 +311,7 @@ impl Root {
         allowed_children: &[String],
     ) -> Result<(), InstallerError> {
         let (parent, name) = self.parent(Path::new(path))?;
+        let parent = Rc::new(parent);
         let mut changed = Vec::new();
         let result = (|| {
             let target = anchor(&parent).join(&name);
@@ -352,12 +354,12 @@ impl Root {
 
     fn inventory_preflight(
         &self,
-        parent: &File,
+        parent: &Rc<File>,
         name: &OsStr,
         display: &Path,
         allowed: Option<(&[String], u64, u64)>,
         changed: &mut Vec<String>,
-        removals: &mut Vec<(File, OsString, bool, u64, u64)>,
+        removals: &mut Vec<(Rc<File>, OsString, bool, u64, u64)>,
     ) -> Result<(), InstallerError> {
         let path = anchor(parent).join(name);
         let file = OpenOptions::new()
@@ -381,7 +383,7 @@ impl Root {
                 .map_err(error)?;
                 changed.push(display.to_string_lossy().into_owned());
             }
-            let child = directory(&path)?;
+            let child = Rc::new(directory(&path)?);
             let opened = child.metadata().map_err(error)?;
             if opened.dev() != m.dev() || opened.ino() != m.ino() {
                 return Err(InstallerError::OutsideRoot);
@@ -410,7 +412,7 @@ impl Root {
             }
         }
         removals.push((
-            parent.try_clone().map_err(error)?,
+            Rc::clone(parent),
             name.to_owned(),
             m.is_dir(),
             m.dev(),
@@ -659,6 +661,33 @@ mod in_directory_surface {
             .success());
         assert!(root.mode("workspace/fifo").is_err());
         assert!(root.set_mode("workspace/fifo", dev, ino, 0).is_err());
+    }
+    #[test]
+    fn inventory_many_files_under_fd_limit() {
+        const CHILD: &str = "THALA_INVENTORY_FD_LIMIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("ulimit -n 128; exec \"$1\" --exact installer::rooted::in_directory_surface::inventory_many_files_under_fd_limit")
+                .arg("sh")
+                .arg(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (temp, root) = root_with_workspace();
+        let tree = temp.path().join("workspace/tree");
+        fs::create_dir(&tree).unwrap();
+        let names: Vec<String> = (0..200).map(|i| format!("file-{i}")).collect();
+        for name in &names {
+            fs::write(tree.join(name), b"data").unwrap();
+        }
+        let m = fs::metadata(&tree).unwrap();
+        root.remove_inventory_dir("workspace/tree", m.dev(), m.ino(), &names)
+            .unwrap();
+        assert!(!tree.exists());
     }
     #[test]
     fn inventory_socket_and_directory_contract() {

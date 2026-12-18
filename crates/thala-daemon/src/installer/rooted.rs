@@ -9,7 +9,6 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::rc::Rc;
 
 pub(in crate::installer) struct Root {
     directory: File,
@@ -311,7 +310,6 @@ impl Root {
         allowed_children: &[String],
     ) -> Result<(), InstallerError> {
         let (parent, name) = self.parent(Path::new(path))?;
-        let parent = Rc::new(parent);
         let mut changed = Vec::new();
         let result = (|| {
             let target = anchor(&parent).join(&name);
@@ -326,16 +324,28 @@ impl Root {
                 Path::new(path),
                 Some((allowed_children, device, inode)),
                 &mut changed,
+                &mut Vec::new(),
                 &mut removals,
             )?;
-            for (parent, name, directory, device, inode) in removals {
-                let item = anchor(&parent).join(name);
+            for (components, is_directory) in removals {
+                let mut current = parent.try_clone().map_err(error)?;
+                for (name, device, inode) in &components[..components.len() - 1] {
+                    let next = directory(&anchor(&current).join(name))?;
+                    let m = next.metadata().map_err(error)?;
+                    self.validate(&m)?;
+                    if m.dev() != *device || m.ino() != *inode {
+                        return Err(InstallerError::OutsideRoot);
+                    }
+                    current = next;
+                }
+                let (name, device, inode) = components.last().ok_or(InstallerError::OutsideRoot)?;
+                let item = anchor(&current).join(name);
                 let m = fs::symlink_metadata(&item).map_err(error)?;
                 self.validate(&m)?;
-                if m.dev() != device || m.ino() != inode || m.is_dir() != directory {
+                if m.dev() != *device || m.ino() != *inode || m.is_dir() != is_directory {
                     return Err(InstallerError::OutsideRoot);
                 }
-                if directory {
+                if is_directory {
                     fs::remove_dir(item).map_err(error)?;
                 } else {
                     fs::remove_file(item).map_err(error)?;
@@ -354,12 +364,13 @@ impl Root {
 
     fn inventory_preflight(
         &self,
-        parent: &Rc<File>,
+        parent: &File,
         name: &OsStr,
         display: &Path,
         allowed: Option<(&[String], u64, u64)>,
         changed: &mut Vec<String>,
-        removals: &mut Vec<(Rc<File>, OsString, bool, u64, u64)>,
+        components: &mut Vec<(OsString, u64, u64)>,
+        removals: &mut Vec<(Vec<(OsString, u64, u64)>, bool)>,
     ) -> Result<(), InstallerError> {
         let path = anchor(parent).join(name);
         let file = OpenOptions::new()
@@ -374,6 +385,7 @@ impl Root {
                 return Err(InstallerError::OutsideRoot);
             }
         }
+        components.push((name.to_owned(), m.dev(), m.ino()));
         if m.is_dir() {
             if m.mode() & 0o700 != 0o700 {
                 fs::set_permissions(
@@ -383,7 +395,7 @@ impl Root {
                 .map_err(error)?;
                 changed.push(display.to_string_lossy().into_owned());
             }
-            let child = Rc::new(directory(&path)?);
+            let child = directory(&path)?;
             let opened = child.metadata().map_err(error)?;
             if opened.dev() != m.dev() || opened.ino() != m.ino() {
                 return Err(InstallerError::OutsideRoot);
@@ -407,17 +419,13 @@ impl Root {
                     &display.join(&entry),
                     None,
                     changed,
+                    components,
                     removals,
                 )?;
             }
         }
-        removals.push((
-            Rc::clone(parent),
-            name.to_owned(),
-            m.is_dir(),
-            m.dev(),
-            m.ino(),
-        ));
+        removals.push((components.clone(), m.is_dir()));
+        components.pop();
         Ok(())
     }
     fn dir(&self, path: &Path) -> Result<File, InstallerError> {
@@ -680,6 +688,31 @@ mod in_directory_surface {
         let names: Vec<String> = (0..200).map(|i| format!("file-{i}")).collect();
         for name in &names {
             fs::write(tree.join(name), b"data").unwrap();
+        }
+        let m = fs::metadata(&tree).unwrap();
+        root.remove_inventory_dir("workspace/tree", m.dev(), m.ino(), &names)
+            .unwrap();
+        assert!(!tree.exists());
+    }
+    #[test]
+    fn inventory_many_directories_under_fd_limit() {
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("ulimit -n 128; exec /proc/$PPID/exe --ignored --exact installer::rooted::in_directory_surface::inventory_directories_fd_limit_child")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[test]
+    #[ignore = "由 inventory_many_directories_under_fd_limit 執行"]
+    fn inventory_directories_fd_limit_child() {
+        let (temp, root) = root_with_workspace();
+        let tree = temp.path().join("workspace/tree");
+        fs::create_dir(&tree).unwrap();
+        let names: Vec<String> = (0..200).map(|i| format!("dir-{i}")).collect();
+        for name in &names {
+            fs::create_dir(tree.join(name)).unwrap();
+            fs::write(tree.join(name).join("file"), b"data").unwrap();
         }
         let m = fs::metadata(&tree).unwrap();
         root.remove_inventory_dir("workspace/tree", m.dev(), m.ino(), &names)

@@ -61,3 +61,34 @@ fn disabled_path_outside_inventory_is_rejected_before_mutation() {
     assert!(validate_disabled_paths(&[], "/tmp/example", &["~/../escape".into()]).is_err());
     assert!(validate_disabled_paths(&[], "/tmp/example", &[]).is_ok());
 }
+
+#[test]
+fn tracked_files_treats_pathspec_metacharacters_literally() {
+    use super::cortex_removal_exec::{GitTrackedFilesPort, TrackedFilesPort};
+    use std::{fs, path::Path, process::Command};
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .arg(repo)
+        .status()
+        .unwrap()
+        .success());
+    fs::create_dir(repo.join(":(exclude)*")).unwrap();
+    fs::write(repo.join(":(exclude)*/file"), b"x").unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["add", "--", ":(literal):(exclude)*/file"])
+        .status()
+        .unwrap()
+        .success());
+    let before = fs::read(repo.join(".git/index")).unwrap();
+    assert_eq!(
+        GitTrackedFilesPort
+            .tracked_files(repo, Path::new(":(exclude)*"))
+            .unwrap(),
+        1
+    );
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), before);
+}

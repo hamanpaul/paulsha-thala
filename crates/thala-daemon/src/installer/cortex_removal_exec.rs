@@ -68,6 +68,7 @@ impl TrackedFilesPort for GitTrackedFilesPort {
             .args(["ls-files", "-z", "--"])
             .arg(relative)
             .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .output()
             .map_err(|e| e.to_string())?;
         if !output.status.success() {

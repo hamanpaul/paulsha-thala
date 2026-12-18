@@ -100,7 +100,10 @@ fn absence_checks_the_symlink_itself() {
     let temp = tempfile::tempdir().unwrap();
     let link = temp.path().join("link");
     symlink(temp.path().join("missing"), &link).unwrap();
-    assert_eq!(verify_absent_items(&[link.clone()])[0], Ok(false));
+    assert_eq!(
+        verify_absent_items(std::slice::from_ref(&link))[0],
+        Ok(false)
+    );
     std::fs::remove_file(&link).unwrap();
     assert_eq!(verify_absent_items(&[link])[0], Ok(true));
 }
@@ -144,7 +147,7 @@ fn removal_records_intent_and_completion() {
     )]);
     let mut journal = MemoryRemovalJournalRecord::default();
     execute_removal(
-        &[step],
+        std::slice::from_ref(&step),
         &identities,
         &mut journal,
         &GitTrackedFilesPort,
@@ -159,4 +162,46 @@ fn removal_records_intent_and_completion() {
     assert!(journal
         .completed("item", &RemovalActionRecord::Remove)
         .unwrap());
+}
+
+#[test]
+fn completed_removal_rejects_reappearing_item() {
+    use super::cortex_removal::{RemovalIdentityRecord, RemovalStepRecord};
+    use super::cortex_removal_exec::{execute_removal, GitTrackedFilesPort};
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("item");
+    std::fs::write(&path, b"x").unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let entry =
+        serde_json::from_value(serde_json::json!({"path": path.to_str().unwrap(), "kind": "file"}))
+            .unwrap();
+    let step = RemovalStepRecord {
+        id: "item".into(),
+        path: path.clone(),
+        anchor: temp.path().into(),
+        entry,
+        action: RemovalActionRecord::Remove,
+    };
+    let identities = HashMap::from([(
+        "item".into(),
+        RemovalIdentityRecord {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+    )]);
+    let mut journal = MemoryRemovalJournalRecord::default();
+    journal.record_intent("item", &step.action).unwrap();
+    journal.record_completed("item", &step.action).unwrap();
+    assert!(execute_removal(
+        &[step],
+        &identities,
+        &mut journal,
+        &GitTrackedFilesPort,
+        true,
+        temp.path().to_str().unwrap()
+    )
+    .is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"x");
 }

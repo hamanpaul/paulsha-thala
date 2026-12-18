@@ -85,7 +85,7 @@ fn set_attempt_group_mode(path: &Path) -> io::Result<()> {
             LeaseForkUnavailableError(io::Error::from_raw_os_error(libc::EAGAIN)),
         ));
     }
-    set_mode(path, 0o2750)
+    set_mode(path, 0o751)
 }
 
 /// 為持有租約的 attempt 建立目錄並交付身分。
@@ -130,7 +130,14 @@ pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     let attempt_objects = Path::new(&config.paths.attempt_objects_root).join(&key);
     fs::create_dir_all(&attempt_objects)?;
     let core_gid = config.core_uid.map(|(_, gid)| gid).unwrap_or(gid);
-    best_effort_owner(&attempt_objects, uid, core_gid)?;
+    if let Some((core_uid, _)) = config.core_uid {
+        best_effort_owner(&attempt_objects, core_uid, core_gid)?;
+    } else {
+        #[cfg(unix)]
+        if current_uid() == Some(0) {
+            std::os::unix::fs::lchown(&attempt_objects, None, Some(core_gid))?;
+        }
+    }
     set_attempt_group_mode(&attempt_objects)?;
     prepare_object_directories(&attempt_objects, uid, core_gid)?;
     set_worktree_identity(connection, config, job, uid, core_gid)?;
@@ -3825,6 +3832,18 @@ mod tests {
         }
         assert!(!home.join(".gitconfig").exists());
         assert!(collection_allowed(&connection, &config, &job).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attempt_object_root_allows_traversal_without_lease_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        set_attempt_group_mode(root.path()).unwrap();
+        assert_eq!(
+            fs::metadata(root.path()).unwrap().permissions().mode() & 0o7777,
+            0o751
+        );
     }
 
     #[cfg(unix)]

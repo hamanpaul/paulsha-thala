@@ -3811,7 +3811,7 @@ print(shm)
                 .collect();
             assert_eq!(counts.len(), 2);
             assert!(counts[0] >= 1, "{evidence}");
-            assert!(counts[1] < 256, "{evidence}");
+            assert_eq!(counts[1], 256, "{evidence}");
         }
         let (uid, gid) = launch.uid_gid.unwrap();
         assert_eq!(uid, gid);

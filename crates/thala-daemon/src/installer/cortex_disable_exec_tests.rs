@@ -908,3 +908,109 @@ fn system_host_import_probe_checks_venv_submodule() {
         .unwrap();
     assert!(host.import_succeeds(python, "example_probe.cli").unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_host_executes_and_restores_four_copies() {
+    use super::cortex_disable::*;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("略過：root 可繞過 mode 000 的讀取限制");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let query = Command::new("python3").args(["-c", "import os,sys; print(os.path.realpath(sys.executable)); print(f'{sys.version_info.major}.{sys.version_info.minor}')"]).output().unwrap();
+    assert!(query.status.success());
+    let output = String::from_utf8(query.stdout).unwrap();
+    let mut lines = output.lines();
+    let executable = std::path::Path::new(lines.next().unwrap());
+    let version = lines.next().unwrap();
+    let mut roots = Vec::new();
+    let mut entries = Vec::new();
+    let mut probes = std::collections::HashMap::new();
+    for n in 0..2 {
+        let venv = temp.path().join(format!("venv{n}"));
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::write(
+            venv.join("pyvenv.cfg"),
+            format!(
+                "home = {}\ninclude-system-site-packages = false\n",
+                executable.parent().unwrap().display()
+            ),
+        )
+        .unwrap();
+        symlink(executable, venv.join("bin/python")).unwrap();
+        let package = venv.join(format!("lib/python{version}/site-packages/example_probe"));
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("__init__.py"), "").unwrap();
+        std::fs::write(package.join("cli.py"), "").unwrap();
+        let binary = venv.join("bin/cortex");
+        std::fs::write(&binary, "test").unwrap();
+        let python = venv.join("bin/python").to_str().unwrap().to_owned();
+        for (i, path) in [package, binary].into_iter().enumerate() {
+            let path = path.to_str().unwrap().to_owned();
+            probes.insert(path.clone(), (python.clone(), "example_probe.cli".into()));
+            entries.push(DisableEntryRecord {
+                id: format!("copy{n}-{i}"),
+                entrypoint: super::cortex_inventory::EntrypointDisableRecord {
+                    block_method: "mode".into(),
+                    applicable_identities: "user".into(),
+                    verify_method: "import".into(),
+                },
+                kind: DisableEntryKind::ProgramCopy {
+                    path,
+                    directory: i == 0,
+                },
+            });
+        }
+        roots.push(venv);
+    }
+    let marker = format!("paulsha_cortex.monitor-{}", std::process::id());
+    let mut child = Command::new("python3")
+        .args(["-c", "import time; time.sleep(60)", &marker])
+        .spawn()
+        .unwrap();
+    let inventory = DisableInventoryRecord {
+        schema_version: 1,
+        entries,
+        protected_paths: vec![],
+        content_checks: vec![],
+        legacy_command_fragments: vec![],
+        migrated_since_unix: 0,
+        cortex_command_marker: marker,
+    };
+    let mut host = SystemHostOpsPort::new("systemctl", temp.path(), roots);
+    let mut journal = MemoryDisableJournalRecord::default();
+    let originals: Vec<_> = inventory
+        .entries
+        .iter()
+        .map(|entry| match &entry.kind {
+            DisableEntryKind::ProgramCopy { path, .. } => host.copy(path).unwrap().mode,
+            _ => unreachable!(),
+        })
+        .collect();
+    let result = execute_disable(&inventory, &mut host, &mut journal, &probes);
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result.unwrap();
+    assert!(!host
+        .processes()
+        .unwrap()
+        .iter()
+        .any(|p| p.pid == child.id()));
+    child.wait().unwrap();
+    for entry in &inventory.entries {
+        if let DisableEntryKind::ProgramCopy { path, .. } = &entry.kind {
+            assert_eq!(host.copy(path).unwrap().mode, 0);
+        }
+    }
+    restore(&inventory, &mut host, &mut journal).unwrap();
+    for (entry, mode) in inventory.entries.iter().zip(originals) {
+        if let DisableEntryKind::ProgramCopy { path, .. } = &entry.kind {
+            assert_eq!(host.copy(path).unwrap().mode, mode);
+        }
+    }
+}

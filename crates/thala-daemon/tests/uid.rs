@@ -3309,11 +3309,11 @@ print(shm)
             _ => panic!("unknown WP8 case"),
         };
         let before_commit = if case == "repack-before-commit" {
-            "git repack -a -d -l && "
+            r#"set -e; printf initial > initial.txt && git add initial.txt && git commit -q -m initial && for dir in "$GIT_OBJECT_DIRECTORY"/[0-9a-f][0-9a-f]; do [ -d "$dir" ] || continue; for object in "$dir"/*; do [ -f "$object" ] || continue; printf '%s%s\n' "${dir##*/}" "${object##*/}"; done; done > "$HOME/loose-objects" && git pack-objects "$GIT_OBJECT_DIRECTORY/pack/pack" < "$HOME/loose-objects" && git prune-packed && packs=0 && for pack in "$GIT_OBJECT_DIRECTORY"/pack/*.pack; do if [ -f "$pack" ]; then packs=$((packs + 1)); fi; done && dirs=0 && for dir in "$GIT_OBJECT_DIRECTORY"/[0-9a-f][0-9a-f]; do if [ -d "$dir" ]; then dirs=$((dirs + 1)); fi; done && printf '%s %s\n' "$packs" "$dirs" > "$HOME/pack-evidence" && "#
         } else {
             ""
         };
-        let action = format!("alias.wp8=!{before_commit}cat /proc/self/status > \"$HOME/status.txt\"; printf first > first.txt; printf second > second.txt; git add first.txt second.txt && git commit -q -m wp8{mutation}");
+        let action = format!("alias.wp8=!{before_commit}cat /proc/self/status > \"$HOME/status.txt\" && printf first > first.txt && printf second > second.txt && git add first.txt second.txt && git commit -q -m wp8{mutation}");
         let scenario = runtime
             .write_scenario(&serde_json::json!({
                 "paid_call":false,"model":model,"skill_usage_reported":true,"codex_thread_id":"wp8-builder-thread",
@@ -3802,6 +3802,17 @@ print(shm)
             common::wp7::runtime_directory_diagnostic(&directory)
         );
         let status = fs::read_to_string(Path::new(&launch.job_home).join("status.txt")).unwrap();
+        if case == "repack-before-commit" {
+            let evidence =
+                fs::read_to_string(Path::new(&launch.job_home).join("pack-evidence")).unwrap();
+            let counts: Vec<usize> = evidence
+                .split_whitespace()
+                .map(|value| value.parse().unwrap())
+                .collect();
+            assert_eq!(counts.len(), 2);
+            assert!(counts[0] >= 1, "{evidence}");
+            assert!(counts[1] < 256, "{evidence}");
+        }
         let (uid, gid) = launch.uid_gid.unwrap();
         assert_eq!(uid, gid);
         assert_eq!(

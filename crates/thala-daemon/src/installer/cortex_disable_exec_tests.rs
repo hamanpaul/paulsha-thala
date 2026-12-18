@@ -913,7 +913,7 @@ fn system_host_import_probe_checks_venv_submodule() {
 #[test]
 fn system_host_executes_and_restores_four_copies() {
     use super::cortex_disable::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::process::Command;
     if rustix::process::geteuid().is_root() {
         eprintln!("略過：root 可繞過 mode 000 的讀取限制");
@@ -927,7 +927,71 @@ fn system_host_executes_and_restores_four_copies() {
     let executable = std::path::Path::new(lines.next().unwrap());
     let version = lines.next().unwrap();
     let mut roots = Vec::new();
-    let mut entries = Vec::new();
+    let metadata = || super::cortex_inventory::EntrypointDisableRecord {
+        block_method: "stop".into(),
+        applicable_identities: "user".into(),
+        verify_method: "check".into(),
+    };
+    let mut entries = vec![
+        DisableEntryRecord {
+            id: "timer".into(),
+            entrypoint: metadata(),
+            kind: DisableEntryKind::UserTimer {
+                unit: "manager.timer".into(),
+                wants: "~/timer-wants".into(),
+                service: "manager.service".into(),
+            },
+        },
+        DisableEntryRecord {
+            id: "service".into(),
+            entrypoint: metadata(),
+            kind: DisableEntryKind::UserService {
+                unit: "manager.service".into(),
+                wants: Some("~/service-wants".into()),
+            },
+        },
+    ];
+    let systemctl = temp.path().join("systemctl");
+    let calls = temp.path().join("calls");
+    for unit in ["manager.timer", "manager.service"] {
+        std::fs::write(temp.path().join(format!("{unit}.enabled")), "").unwrap();
+        std::fs::write(temp.path().join(format!("{unit}.active")), "").unwrap();
+    }
+    symlink("manager.timer", temp.path().join("timer-wants")).unwrap();
+    symlink("manager.service", temp.path().join("service-wants")).unwrap();
+    std::fs::write(
+        &systemctl,
+        format!(
+            r#"#!/bin/sh
+root='{root}'
+printf '%s\n' "$*" >> "$root/calls"
+case "$2" in
+  show) unit="$7" ;;
+  disable) unit="$5" ;;
+  enable|start) unit="$4" ;;
+  *) exit 1 ;;
+esac
+case "$unit" in
+  manager.timer) wants="$root/timer-wants" ;;
+  manager.service) wants="$root/service-wants" ;;
+  *) exit 1 ;;
+esac
+case "$2" in
+  show)
+    enabled=disabled; active=inactive
+    [ ! -f "$root/$unit.enabled" ] || enabled=enabled
+    [ ! -f "$root/$unit.active" ] || active=active
+    printf 'UnitFileState=%s\nActiveState=%s\nMainPID=0\n' "$enabled" "$active" ;;
+  disable) rm -f "$root/$unit.enabled" "$root/$unit.active" "$wants" ;;
+  enable) touch "$root/$unit.enabled"; ln -s "$unit" "$wants" ;;
+  start) touch "$root/$unit.active" ;;
+esac
+"#,
+            root = temp.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut probes = std::collections::HashMap::new();
     for n in 0..2 {
         let venv = temp.path().join(format!("venv{n}"));
@@ -980,14 +1044,14 @@ fn system_host_executes_and_restores_four_copies() {
         migrated_since_unix: 0,
         cortex_command_marker: marker,
     };
-    let mut host = SystemHostOpsPort::new("systemctl", temp.path(), roots);
+    let mut host = SystemHostOpsPort::new(&systemctl, temp.path(), roots);
     let mut journal = MemoryDisableJournalRecord::default();
     let originals: Vec<_> = inventory
         .entries
         .iter()
-        .map(|entry| match &entry.kind {
-            DisableEntryKind::ProgramCopy { path, .. } => host.copy(path).unwrap().mode,
-            _ => unreachable!(),
+        .filter_map(|entry| match &entry.kind {
+            DisableEntryKind::ProgramCopy { path, .. } => Some(host.copy(path).unwrap().mode),
+            _ => None,
         })
         .collect();
     let result = execute_disable(&inventory, &mut host, &mut journal, &probes);
@@ -1007,12 +1071,42 @@ fn system_host_executes_and_restores_four_copies() {
             assert_eq!(host.copy(path).unwrap().mode, 0);
         }
     }
+    for wants in ["timer-wants", "service-wants"] {
+        assert!(std::fs::symlink_metadata(temp.path().join(wants)).is_err());
+    }
     restore(&inventory, &mut host, &mut journal).unwrap();
-    for (entry, mode) in inventory.entries.iter().zip(originals) {
+    for (entry, mode) in inventory
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, DisableEntryKind::ProgramCopy { .. }))
+        .zip(originals)
+    {
         if let DisableEntryKind::ProgramCopy { path, .. } = &entry.kind {
             assert_eq!(host.copy(path).unwrap().mode, mode);
         }
     }
+    for wants in ["timer-wants", "service-wants"] {
+        assert!(std::fs::symlink_metadata(temp.path().join(wants))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+    let calls = std::fs::read_to_string(calls).unwrap();
+    let changes: Vec<_> = calls
+        .lines()
+        .filter(|line| !line.starts_with("--user show "))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            "--user disable --now -- manager.timer",
+            "--user disable --now -- manager.service",
+            "--user enable -- manager.timer",
+            "--user enable -- manager.service",
+            "--user start -- manager.timer",
+            "--user start -- manager.service",
+        ]
+    );
 }
 
 #[cfg(target_os = "linux")]

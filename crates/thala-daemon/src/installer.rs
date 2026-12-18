@@ -59,6 +59,11 @@ pub enum InstallerError {
 
 /// cortex 停用清冊與計畫（純函式）。
 pub mod cortex_disable;
+#[cfg(all(unix, feature = "test-support"))]
+pub mod cortex_disable_exec;
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/cortex_disable_exec_tests.rs"]
+mod cortex_disable_exec_tests;
 #[cfg(test)]
 #[path = "installer/cortex_disable_tests.rs"]
 mod cortex_disable_tests;

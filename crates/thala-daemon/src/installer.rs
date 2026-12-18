@@ -57,6 +57,12 @@ pub enum InstallerError {
     OutsideRoot,
 }
 
+#[cfg(all(unix, feature = "test-support"))]
+pub mod cortex;
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/cortex_tests.rs"]
+mod cortex_tests;
+
 /// cortex 停用清冊與計畫（純函式）。
 pub mod cortex_disable;
 #[cfg(test)]

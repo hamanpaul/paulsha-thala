@@ -1350,3 +1350,58 @@ fn digest_target_journals_before_effects_and_rejects_changed_content() {
         Some("smoke")
     );
 }
+
+#[test]
+fn digest_target_resume_rejects_changed_deployment_without_effects() {
+    let (dir, legacy, target, _) = setup();
+    let state = dir.path().join("installer");
+    let direct = DigestTarget {
+        inner: &target,
+        deployment: RefCell::new("deployment".into()),
+        smoke: RefCell::new("smoke".into()),
+        state: state.clone(),
+    };
+    let mut e = engine(&state, &legacy, &target);
+    e.target = &direct;
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::InstallThala {
+        run = e.step(run).unwrap();
+    }
+    let mut progress = InstallProgressRecord {
+        installer_run_label: "run".into(),
+        container_started: false,
+        volume_set_key: None,
+        repo_seeded: false,
+        healthy: false,
+        smoke_claim: None,
+        smoke_submitted: false,
+        smoke_done: false,
+        deployment_sha256: Some("previous".into()),
+        smoke_submit_sha256: None,
+    };
+    progress.deployment_sha256 = Some("previous".into());
+    run.install_progress = Some(progress);
+    let result = e.step(run).unwrap();
+    assert!(result.stopped.is_some());
+    assert!(target.calls.borrow().is_empty());
+}
+
+#[test]
+fn direct_dispatch_rejects_invalid_environment_before_install_but_dry_run_works() {
+    let (dir, _, _, root) = setup();
+    let state = dir.path().join("installer");
+    let mut env = BTreeMap::new();
+    env.insert("THALA_DEPLOYMENT".into(), "direct".into());
+    env.insert(
+        "THALA_HOST_ENV".into(),
+        dir.path().join("missing").to_string_lossy().into(),
+    );
+    let command = |dry_run| Command::Run {
+        legacy: "fixture".into(),
+        legacy_root: root.clone(),
+        dry_run,
+    };
+    assert!(super::host::dispatch(command(false), &state, &env, dir.path()).is_err());
+    assert!(!state.join("journal.json").exists());
+    assert!(super::host::dispatch(command(true), &state, &env, dir.path()).is_ok());
+}

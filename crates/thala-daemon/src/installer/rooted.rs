@@ -10,6 +10,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+struct InventoryPreflight {
+    changed: Vec<String>,
+    components: Vec<(OsString, u64, u64)>,
+    removals: Vec<(Vec<(OsString, u64, u64)>, bool)>,
+}
 pub(in crate::installer) struct Root {
     directory: File,
     device: u64,
@@ -310,24 +315,25 @@ impl Root {
         allowed_children: &[String],
     ) -> Result<(), InstallerError> {
         let (parent, name) = self.parent(Path::new(path))?;
-        let mut changed = Vec::new();
+        let mut state = InventoryPreflight {
+            changed: Vec::new(),
+            components: Vec::new(),
+            removals: Vec::new(),
+        };
         let result = (|| {
             let target = anchor(&parent).join(&name);
             let m = fs::symlink_metadata(&target).map_err(error)?;
             if !m.is_dir() || m.dev() != self.device || m.dev() != device || m.ino() != inode {
                 return Err(InstallerError::OutsideRoot);
             }
-            let mut removals = Vec::new();
             self.inventory_preflight(
                 &parent,
                 &name,
                 Path::new(path),
                 Some((allowed_children, device, inode)),
-                &mut changed,
-                &mut Vec::new(),
-                &mut removals,
+                &mut state,
             )?;
-            for (components, is_directory) in removals {
+            for (components, is_directory) in &state.removals {
                 let mut current = parent.try_clone().map_err(error)?;
                 for (name, device, inode) in &components[..components.len() - 1] {
                     let next = directory(&anchor(&current).join(name))?;
@@ -342,10 +348,10 @@ impl Root {
                 let item = anchor(&current).join(name);
                 let m = fs::symlink_metadata(&item).map_err(error)?;
                 self.validate(&m)?;
-                if m.dev() != *device || m.ino() != *inode || m.is_dir() != is_directory {
+                if m.dev() != *device || m.ino() != *inode || m.is_dir() != *is_directory {
                     return Err(InstallerError::OutsideRoot);
                 }
-                if is_directory {
+                if *is_directory {
                     fs::remove_dir(item).map_err(error)?;
                 } else {
                     fs::remove_file(item).map_err(error)?;
@@ -354,10 +360,13 @@ impl Root {
             parent.sync_all().map_err(error)
         })();
         result.map_err(|e| {
-            if changed.is_empty() {
+            if state.changed.is_empty() {
                 e
             } else {
-                InstallerError::Adapter(format!("{e}; 已補權限的目錄：{}", changed.join(", ")))
+                InstallerError::Adapter(format!(
+                    "{e}; 已補權限的目錄：{}",
+                    state.changed.join(", ")
+                ))
             }
         })
     }
@@ -368,9 +377,7 @@ impl Root {
         name: &OsStr,
         display: &Path,
         allowed: Option<(&[String], u64, u64)>,
-        changed: &mut Vec<String>,
-        components: &mut Vec<(OsString, u64, u64)>,
-        removals: &mut Vec<(Vec<(OsString, u64, u64)>, bool)>,
+        state: &mut InventoryPreflight,
     ) -> Result<(), InstallerError> {
         let path = anchor(parent).join(name);
         let file = OpenOptions::new()
@@ -385,7 +392,7 @@ impl Root {
                 return Err(InstallerError::OutsideRoot);
             }
         }
-        components.push((name.to_owned(), m.dev(), m.ino()));
+        state.components.push((name.to_owned(), m.dev(), m.ino()));
         if m.is_dir() {
             if m.mode() & 0o700 != 0o700 {
                 fs::set_permissions(
@@ -393,7 +400,7 @@ impl Root {
                     fs::Permissions::from_mode((m.mode() & 0o7777) | 0o700),
                 )
                 .map_err(error)?;
-                changed.push(display.to_string_lossy().into_owned());
+                state.changed.push(display.to_string_lossy().into_owned());
             }
             let child = directory(&path)?;
             let opened = child.metadata().map_err(error)?;
@@ -413,19 +420,11 @@ impl Root {
                 }
             }
             for entry in entries {
-                self.inventory_preflight(
-                    &child,
-                    &entry,
-                    &display.join(&entry),
-                    None,
-                    changed,
-                    components,
-                    removals,
-                )?;
+                self.inventory_preflight(&child, &entry, &display.join(&entry), None, state)?;
             }
         }
-        removals.push((components.clone(), m.is_dir()));
-        components.pop();
+        state.removals.push((state.components.clone(), m.is_dir()));
+        state.components.pop();
         Ok(())
     }
     fn dir(&self, path: &Path) -> Result<File, InstallerError> {

@@ -77,9 +77,9 @@ fn order_and_anchor() {
         validate_entry(&link).unwrap(),
     ];
     let plan = plan_removal(&entries, "/synthetic", &["~/venv".into()]).unwrap();
-    assert_eq!(plan[0].entry.path, "~/venv/link");
+    assert_eq!(plan[0].entry.path, "~/venv");
     assert_eq!(
-        plan[1].action,
+        plan[0].action,
         RemovalActionRecord::RestoreMode { mode: 0o700 }
     );
     assert_eq!(plan[2].action, RemovalActionRecord::Remove);
@@ -174,4 +174,158 @@ fn symlink_target_and_tracked_files() {
         judge(&file, &obs, false, false, false).unwrap(),
         RemovalJudgmentRecord::Stop(_)
     ));
+}
+
+#[test]
+fn nested_disabled_directories_restore_before_descendants() {
+    let mut outer = entry("~/outer", EntryKind::Directory);
+    outer.children = vec!["~/outer/inner".into()];
+    let mut inner = entry("~/outer/inner", EntryKind::Directory);
+    inner.children = vec!["~/outer/inner/file".into()];
+    let file = entry("~/outer/inner/file", EntryKind::File);
+    let entries: Vec<_> = [&outer, &inner, &file]
+        .into_iter()
+        .map(|e| validate_entry(e).unwrap())
+        .collect();
+    let plan = plan_removal(
+        &entries,
+        "/synthetic",
+        &[outer.path.clone(), inner.path.clone(), file.path.clone()],
+    )
+    .unwrap();
+    let steps: Vec<_> = plan
+        .iter()
+        .map(|s| (s.entry.path.as_str(), &s.action))
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            ("~/outer", &RemovalActionRecord::RestoreMode { mode: 0o700 }),
+            (
+                "~/outer/inner",
+                &RemovalActionRecord::RestoreMode { mode: 0o700 }
+            ),
+            (
+                "~/outer/inner/file",
+                &RemovalActionRecord::RestoreMode { mode: 0o600 }
+            ),
+            ("~/outer/inner/file", &RemovalActionRecord::Remove),
+            ("~/outer/inner", &RemovalActionRecord::Remove),
+            ("~/outer", &RemovalActionRecord::Remove),
+        ]
+    );
+}
+
+#[test]
+fn additional_judgment_cases() {
+    let mut file = entry("~/file", EntryKind::File);
+    let mut obs = observation(EntryKind::File);
+    obs.device = Some(9);
+    assert!(matches!(
+        judge(&file, &obs, false, false, false).unwrap(),
+        RemovalJudgmentRecord::Stop(_)
+    ));
+    obs.device = Some(1);
+    obs.kind = Some(EntryKind::Socket);
+    assert!(matches!(
+        judge(&file, &obs, false, false, false).unwrap(),
+        RemovalJudgmentRecord::Stop(_)
+    ));
+    obs.kind = Some(EntryKind::File);
+    assert!(matches!(
+        judge(&file, &obs, false, true, false).unwrap(),
+        RemovalJudgmentRecord::Stop(_)
+    ));
+    obs.exists = false;
+    file.vanishes_on_stop = true;
+    assert_eq!(
+        judge(&file, &obs, false, false, true).unwrap(),
+        RemovalJudgmentRecord::Completed
+    );
+    assert!(matches!(
+        judge(&file, &obs, false, false, false).unwrap(),
+        RemovalJudgmentRecord::Stop(_)
+    ));
+    let dir = entry("~/empty", EntryKind::EmptyDirectory);
+    let mut obs = observation(EntryKind::EmptyDirectory);
+    assert!(judge(&dir, &obs, false, false, false).is_err());
+    obs.children = Some(vec!["unexpected".into()]);
+    assert!(matches!(
+        judge(&dir, &obs, false, false, false).unwrap(),
+        RemovalJudgmentRecord::Stop(_)
+    ));
+}
+
+#[test]
+fn gb10_plan_order_and_anchors() {
+    let mut items = Vec::new();
+    for path in [
+        "~/project/.venv/bin/cortex",
+        "~/project/.venv/lib/python3/site-packages/cortex",
+        "~/project/.venv/lib/python3/site-packages/cortex.dist-info",
+        "~/copies/one",
+        "~/copies/two",
+        "~/copies/three",
+        "~/copies/four",
+        "~/runtime/handoff",
+    ] {
+        items.push(entry(path, EntryKind::File));
+    }
+    for path in [
+        "~/.local/bin/cortex",
+        "~/pipx/venv/bin/python",
+        "~/pipx/venv/bin/python3",
+    ] {
+        let mut item = entry(path, EntryKind::Symlink);
+        item.symlink = Some(SymlinkIdentityRecord {
+            link_identity: "id".into(),
+            target: "target".into(),
+        });
+        items.push(item);
+    }
+    for (path, children) in [
+        (
+            "~/pipx/venv",
+            vec!["~/pipx/venv/bin/python", "~/pipx/venv/bin/python3"],
+        ),
+        ("~/coordinator", vec!["~/coordinator/item"]),
+        ("~/control/cortex", vec!["~/control/cortex/manager.lock"]),
+        ("~/run/cortex", vec!["~/run/cortex/monitor.sock"]),
+    ] {
+        let mut item = entry(path, EntryKind::Directory);
+        item.children = children.into_iter().map(str::to_owned).collect();
+        items.push(item);
+    }
+    items.push(entry("~/run/cortex/monitor.sock", EntryKind::Socket));
+    items.push(entry("~/specs", EntryKind::EmptyDirectory));
+    let entries: Vec<_> = items.iter().map(|e| validate_entry(e).unwrap()).collect();
+    let disabled: Vec<_> = (1..=4)
+        .map(|n| format!("~/copies/{}", ["one", "two", "three", "four"][n - 1]))
+        .collect();
+    let plan = plan_removal(&entries, "/synthetic", &disabled).unwrap();
+    println!("{plan:#?}");
+    let pos = |path: &str, action: RemovalActionRecord| {
+        plan.iter()
+            .position(|s| s.entry.path == path && s.action == action)
+            .unwrap()
+    };
+    for path in ["~/pipx/venv/bin/python", "~/pipx/venv/bin/python3"] {
+        assert!(
+            pos(path, RemovalActionRecord::Remove)
+                < pos("~/pipx/venv", RemovalActionRecord::Remove)
+        );
+    }
+    assert!(
+        pos("~/run/cortex/monitor.sock", RemovalActionRecord::Remove)
+            < pos("~/run/cortex", RemovalActionRecord::Remove)
+    );
+    for path in &disabled {
+        assert!(
+            pos(path, RemovalActionRecord::RestoreMode { mode: 0o600 })
+                < pos(path, RemovalActionRecord::Remove)
+        );
+    }
+    assert!(plan
+        .iter()
+        .all(|s| !plan.iter().any(|other| other.path == s.anchor)));
 }

@@ -94,10 +94,29 @@ pub fn plan_removal(
             .then_with(|| rank(a.entry.kind).cmp(&rank(b.entry.kind)))
             .then_with(|| a.path.cmp(&b.path))
     });
-    let mut steps = Vec::new();
+    let mut steps: Vec<_> = plan
+        .iter()
+        .filter(|step| {
+            matches!(step.action, RemovalActionRecord::RestoreMode { .. })
+                && matches!(
+                    step.entry.kind,
+                    EntryKind::Directory | EntryKind::EmptyDirectory
+                )
+        })
+        .cloned()
+        .collect();
+    steps.sort_by(|a, b| {
+        a.path
+            .components()
+            .count()
+            .cmp(&b.path.components().count())
+            .then_with(|| a.path.cmp(&b.path))
+    });
     for mut step in plan {
         if matches!(step.action, RemovalActionRecord::RestoreMode { .. }) {
-            steps.push(step.clone());
+            if step.entry.kind == EntryKind::File {
+                steps.push(step.clone());
+            }
             step.action = RemovalActionRecord::Remove;
         }
         steps.push(step);

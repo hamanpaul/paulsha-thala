@@ -381,3 +381,74 @@ fn journal_failure_prevents_mutation_and_later_steps() {
     assert_eq!(std::fs::read(a).unwrap(), b"a");
     assert_eq!(std::fs::read(b).unwrap(), b"b");
 }
+
+#[test]
+fn c9_venv_subinventory_removed_exactly() {
+    use super::cortex_removal::{plan_removal, RemovalIdentityRecord};
+    use super::cortex_removal_exec::{execute_inventory, GitTrackedFilesPort};
+    use std::os::unix::fs::{symlink, MetadataExt};
+    let temp = tempfile::tempdir().unwrap();
+    let venv = temp.path().join("venv");
+    let site = venv.join("site-packages");
+    let package = site.join("paulsha_cortex");
+    let dist = site.join("cortex.dist-info");
+    let bin = venv.join("bin");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::create_dir_all(&dist).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(package.join("module"), b"x").unwrap();
+    std::fs::write(dist.join("metadata"), b"x").unwrap();
+    std::fs::write(site.join("other"), b"other").unwrap();
+    std::fs::write(site.join("keep.pth"), b"pth").unwrap();
+    std::fs::write(bin.join("cortex"), b"cortex").unwrap();
+    std::fs::write(bin.join("psc"), b"psc").unwrap();
+    symlink("python3", bin.join("python")).unwrap();
+    let entries = vec![
+        executable(
+            &package,
+            "directory",
+            vec![package.join("module").to_str().unwrap().into()],
+        ),
+        executable(
+            &dist,
+            "directory",
+            vec![dist.join("metadata").to_str().unwrap().into()],
+        ),
+        executable(&bin.join("cortex"), "file", vec![]),
+    ];
+    let home = temp.path().to_str().unwrap();
+    let identities = plan_removal(&entries, home, &[])
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let m = std::fs::symlink_metadata(&s.path).unwrap();
+            (
+                s.id.clone(),
+                RemovalIdentityRecord {
+                    device: m.dev(),
+                    inode: m.ino(),
+                },
+            )
+        })
+        .collect();
+    execute_inventory(
+        &entries,
+        &[],
+        &identities,
+        &mut MemoryRemovalJournalRecord::default(),
+        &GitTrackedFilesPort,
+        true,
+        home,
+    )
+    .unwrap();
+    assert!(!package.exists());
+    assert!(!dist.exists());
+    assert!(!bin.join("cortex").exists());
+    assert_eq!(std::fs::read(site.join("other")).unwrap(), b"other");
+    assert_eq!(std::fs::read(site.join("keep.pth")).unwrap(), b"pth");
+    assert_eq!(std::fs::read(bin.join("psc")).unwrap(), b"psc");
+    assert_eq!(
+        std::fs::read_link(bin.join("python")).unwrap(),
+        std::path::Path::new("python3")
+    );
+}

@@ -270,6 +270,10 @@ pub fn execute_disable(
                 if (after.device, after.inode) != (device, inode) || after.mode & 0o7777 != 0 {
                     return Err(format!("副本停用驗證失敗：{id}"));
                 }
+                let result = verify_disabled(inventory, host, probes)?;
+                if !result.entries.iter().any(|(entry, ok)| entry == &id && *ok) {
+                    return Err(format!("副本停用驗證失敗：{id}"));
+                }
                 journal.record_result(&id, "restrict", format!("{:?}", after))?;
             }
             DisableStepRecord::StopCortexProcesses => {

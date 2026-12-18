@@ -360,6 +360,7 @@ struct TestHost {
     changes: Vec<String>,
     hits: bool,
     missing_wants: bool,
+    import_succeeds: bool,
     fail_at: Option<usize>,
 }
 impl TestHost {
@@ -414,7 +415,7 @@ impl HostOpsPort for TestHost {
         Ok(())
     }
     fn import_succeeds(&mut self, _: &str, _: &str) -> Result<bool, String> {
-        Ok(false)
+        Ok(self.import_succeeds)
     }
     fn content_hits(&mut self, _: &str, _: &[String]) -> Result<Vec<String>, String> {
         Ok(if self.hits {
@@ -440,6 +441,25 @@ impl HostOpsPort for TestHost {
         copy.mode = mode;
         Ok(old)
     }
+}
+
+#[test]
+fn import_after_restrict_keeps_intent_unfinished_and_stops_execution() {
+    let (inventory, probes, mut host) = sample();
+    host.import_succeeds = true;
+    let mut journal = MemoryDisableJournalRecord::default();
+    assert!(execute_disable(&inventory, &mut host, &mut journal, &probes).is_err());
+    assert_eq!(
+        host.changes,
+        [
+            "disable:timer",
+            "disable:manager",
+            "disable:monitor",
+            "mode:~/copy0:0"
+        ]
+    );
+    assert!(journal.original("copy0", "restrict").unwrap().is_some());
+    assert!(!journal.completed("copy0", "restrict").unwrap());
 }
 
 #[test]

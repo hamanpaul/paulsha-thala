@@ -46,6 +46,26 @@ pub(in crate::installer) struct SymlinkIdentity {
     pub(in crate::installer) device: u64,
     pub(in crate::installer) inode: u64,
 }
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::installer) enum RootedEntryKind {
+    File,
+    Directory,
+    Symlink,
+    Socket,
+    Other,
+}
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::installer) struct RootedEntryFacts {
+    pub(in crate::installer) kind: RootedEntryKind,
+    pub(in crate::installer) device: u64,
+    pub(in crate::installer) inode: u64,
+    pub(in crate::installer) nlink: u64,
+    pub(in crate::installer) mode: u32,
+    pub(in crate::installer) symlink_target: Option<OsString>,
+    pub(in crate::installer) children: Option<Vec<OsString>>,
+}
 impl Root {
     pub(in crate::installer) fn open(path: &Path) -> Result<Self, InstallerError> {
         if !path.is_absolute() {
@@ -252,6 +272,127 @@ impl Root {
             let _ = fs::remove_file(temp_path);
         }
         result
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::installer) fn observe(
+        &self,
+        path: &str,
+        list_children: bool,
+    ) -> Result<Option<RootedEntryFacts>, InstallerError> {
+        let mut names = Vec::new();
+        for component in Path::new(path).components() {
+            match component {
+                Component::Normal(name) => names.push(name),
+                _ => return Err(InstallerError::OutsideRoot),
+            }
+        }
+        let name = names.pop().ok_or(InstallerError::OutsideRoot)?;
+        let mut parent = self.directory.try_clone().map_err(error)?;
+        for name in names {
+            let next = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(anchor(&parent).join(name));
+            parent = match next {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(error(e)),
+            };
+            self.validate(&parent.metadata().map_err(error)?)?;
+        }
+        let path = anchor(&parent).join(name);
+        let m = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(error(e)),
+        };
+        let kind = if m.is_file() {
+            RootedEntryKind::File
+        } else if m.is_dir() {
+            RootedEntryKind::Directory
+        } else if m.file_type().is_symlink() {
+            RootedEntryKind::Symlink
+        } else if m.file_type().is_socket() {
+            RootedEntryKind::Socket
+        } else {
+            RootedEntryKind::Other
+        };
+        let symlink_target = if kind == RootedEntryKind::Symlink {
+            Some(fs::read_link(&path).map_err(error)?.into_os_string())
+        } else {
+            None
+        };
+        let children = if list_children && kind == RootedEntryKind::Directory {
+            let result = (|| -> std::io::Result<Option<Vec<OsString>>> {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&path)?;
+                let opened = file.metadata()?;
+                if opened.dev() != m.dev() || opened.ino() != m.ino() {
+                    return Ok(None);
+                }
+                let mut entries = fs::read_dir(anchor(&file))?
+                    .map(|e| e.map(|e| e.file_name()))
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                entries.sort();
+                Ok(Some(entries))
+            })();
+            match result {
+                Ok(Some(entries)) => Some(entries),
+                Ok(None) => return Err(InstallerError::OutsideRoot),
+                Err(e) if e.raw_os_error() == Some(libc::EACCES) => None,
+                Err(e) => return Err(error(e)),
+            }
+        } else {
+            None
+        };
+        Ok(Some(RootedEntryFacts {
+            kind,
+            device: m.dev(),
+            inode: m.ino(),
+            nlink: m.nlink(),
+            mode: m.mode() & 0o7777,
+            symlink_target,
+            children,
+        }))
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::installer) fn rmdir_empty(
+        &self,
+        path: &str,
+        device: u64,
+        inode: u64,
+    ) -> Result<(), InstallerError> {
+        let (parent, name) = self.parent(Path::new(path))?;
+        let path = anchor(&parent).join(name);
+        let m = fs::symlink_metadata(&path).map_err(error)?;
+        if !m.is_dir() || m.dev() != self.device || m.dev() != device || m.ino() != inode {
+            return Err(InstallerError::OutsideRoot);
+        }
+        fs::remove_dir(path).map_err(error)?;
+        parent.sync_all().map_err(error)
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::installer) fn unlink_file(
+        &self,
+        path: &str,
+        device: u64,
+        inode: u64,
+    ) -> Result<(), InstallerError> {
+        let (parent, name) = self.parent(Path::new(path))?;
+        let path = anchor(&parent).join(name);
+        let m = fs::symlink_metadata(&path).map_err(error)?;
+        if !m.is_file()
+            || m.nlink() != 1
+            || m.dev() != self.device
+            || m.dev() != device
+            || m.ino() != inode
+        {
+            return Err(InstallerError::OutsideRoot);
+        }
+        fs::remove_file(path).map_err(error)?;
+        parent.sync_all().map_err(error)
     }
     pub(in crate::installer) fn unlink(&self, path: &str) -> Result<(), InstallerError> {
         if !self.exists(path)? {
@@ -926,5 +1067,96 @@ mod in_directory_surface {
             fs::read(sibling_dir.join("contents")).unwrap(),
             b"directory contents"
         );
+    }
+    #[test]
+    fn observation_and_checked_removals() {
+        use std::os::unix::net::UnixListener;
+        let (temp, root) = root_with_workspace();
+        let ws = temp.path().join("workspace");
+        fs::write(ws.join("file"), b"data").unwrap();
+        fs::set_permissions(ws.join("file"), fs::Permissions::from_mode(0o640)).unwrap();
+        fs::hard_link(ws.join("file"), ws.join("hard")).unwrap();
+        symlink("missing-target", ws.join("link")).unwrap();
+        let _socket = UnixListener::bind(ws.join("socket")).unwrap();
+        let f = root.observe("workspace/file", false).unwrap().unwrap();
+        assert_eq!((f.kind, f.nlink, f.mode), (RootedEntryKind::File, 2, 0o640));
+        let link = root.observe("workspace/link", true).unwrap().unwrap();
+        assert_eq!(link.kind, RootedEntryKind::Symlink);
+        assert_eq!(link.symlink_target, Some(OsString::from("missing-target")));
+        assert_eq!(
+            root.observe("workspace/socket", false)
+                .unwrap()
+                .unwrap()
+                .kind,
+            RootedEntryKind::Socket
+        );
+        let d = root.observe("workspace", true).unwrap().unwrap();
+        assert_eq!(d.kind, RootedEntryKind::Directory);
+        assert_eq!(
+            d.children.unwrap(),
+            ["file", "hard", "link", "socket"].map(OsString::from)
+        );
+        assert!(root.observe("workspace/missing", true).unwrap().is_none());
+        assert!(root.observe("missing/child", true).unwrap().is_none());
+        symlink(&ws, temp.path().join("alias")).unwrap();
+        assert!(matches!(
+            root.observe("alias/file", false),
+            Err(InstallerError::OutsideRoot)
+        ));
+        fs::create_dir(ws.join("locked")).unwrap();
+        fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0)).unwrap();
+        let locked = root.observe("workspace/locked", true).unwrap().unwrap();
+        assert_eq!(locked.mode, 0);
+        if fs::read_dir(ws.join("locked")).is_err() {
+            assert_eq!(locked.children, None);
+        }
+        fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(ws.join("empty")).unwrap();
+        fs::create_dir(ws.join("nonempty")).unwrap();
+        fs::write(ws.join("nonempty/item"), b"x").unwrap();
+        let d = fs::symlink_metadata(ws.join("empty")).unwrap();
+        for (dev, ino) in [(d.dev() + 1, d.ino()), (d.dev(), d.ino() + 1)] {
+            assert!(matches!(
+                root.rmdir_empty("workspace/empty", dev, ino),
+                Err(InstallerError::OutsideRoot)
+            ));
+        }
+        for name in ["link", "file"] {
+            let m = fs::symlink_metadata(ws.join(name)).unwrap();
+            assert!(matches!(
+                root.rmdir_empty(&format!("workspace/{name}"), m.dev(), m.ino()),
+                Err(InstallerError::OutsideRoot)
+            ));
+        }
+        let m = fs::metadata(ws.join("nonempty")).unwrap();
+        assert!(root
+            .rmdir_empty("workspace/nonempty", m.dev(), m.ino())
+            .is_err());
+        assert!(root.rmdir_empty("alias/empty", d.dev(), d.ino()).is_err());
+        assert!(ws.join("nonempty/item").exists());
+        fs::write(ws.join("single"), b"x").unwrap();
+        let f = fs::metadata(ws.join("single")).unwrap();
+        for (dev, ino) in [(f.dev() + 1, f.ino()), (f.dev(), f.ino() + 1)] {
+            assert!(matches!(
+                root.unlink_file("workspace/single", dev, ino),
+                Err(InstallerError::OutsideRoot)
+            ));
+        }
+        for name in ["hard", "link", "empty", "socket"] {
+            let m = fs::symlink_metadata(ws.join(name)).unwrap();
+            assert!(matches!(
+                root.unlink_file(&format!("workspace/{name}"), m.dev(), m.ino()),
+                Err(InstallerError::OutsideRoot)
+            ));
+            assert!(fs::symlink_metadata(ws.join(name)).is_ok());
+        }
+        assert!(root.unlink_file("alias/single", f.dev(), f.ino()).is_err());
+        assert_eq!(fs::read(ws.join("single")).unwrap(), b"x");
+        root.unlink_file("workspace/single", f.dev(), f.ino())
+            .unwrap();
+        root.rmdir_empty("workspace/empty", d.dev(), d.ino())
+            .unwrap();
+        assert!(!ws.join("single").exists());
+        assert!(!ws.join("empty").exists());
     }
 }

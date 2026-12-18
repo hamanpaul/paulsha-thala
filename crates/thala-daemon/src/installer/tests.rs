@@ -1578,3 +1578,41 @@ fn direct_smoke_recovers_after_submit_before_journal() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0], entries[1]);
 }
+
+#[test]
+fn resume_rejects_direct_journal_with_container_target() {
+    let (dir, legacy, target, root) = setup();
+    let state = dir.path().join("installer");
+    let mut e = engine(&state, &legacy, &target);
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::InstallThala {
+        run = e.step(run).unwrap();
+    }
+    run.install_progress = Some(InstallProgressRecord {
+        installer_run_label: "run".into(),
+        container_started: true,
+        volume_set_key: None,
+        repo_seeded: false,
+        healthy: false,
+        smoke_claim: None,
+        smoke_submitted: false,
+        smoke_done: false,
+        deployment_sha256: Some("direct-digest".into()),
+        smoke_submit_sha256: None,
+    });
+    atomic_json(&state.join("journal.json"), &run).unwrap();
+    let before = fs::read(state.join("journal.json")).unwrap();
+    let error = super::host::dispatch(
+        Command::Run {
+            legacy: "fixture".into(),
+            legacy_root: root,
+            dry_run: false,
+        },
+        &state,
+        &BTreeMap::new(),
+        dir.path(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("部署身分與 journal 不符"));
+    assert_eq!(fs::read(state.join("journal.json")).unwrap(), before);
+}

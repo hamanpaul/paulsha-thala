@@ -124,54 +124,81 @@ B 動態調度 ─────────────────────�
 
 ## 2. 現況盤點（2026-12-04，唯讀）
 
-### 2.1 舊系統 cortex
+2.1、2.2 為 2026-12-16 gb10 盤點；其餘仍為 12-04 查證。
+
+### 2.1 舊系統 cortex（2026-12-16 gb10 盤點）
+
+M6 交接在 gb10，停用並清除 cortex，直接部署的 Thala 成為正式環境（owner 12-16 Q25）。9900X 留給 serialwrap，不在 M6 範圍；原 12-04 盤點是在另一台主機做的。
 
 **服務與程序**
 
 | 項目 | 狀態 |
 |---|---|
-| user 層 `cortex-manager`、`cortex-monitor`、`cortex-manager.timer` | inactive、disabled |
-| system 層 `cortex-manager`、`cortex-monitor`、`cortex-egress-proxy`，以及各 `cortex-*-job@` 範本單元 | inactive、disabled；單元檔仍在 |
-| user 層 `hippo-manager`、`hippo-monitor`（cortex 引擎，管理 hippo repo） | **enabled、active**；持續更新狀態檔 |
-| user 層 `conventions-manager`、`conventions-monitor` 與 timer | disabled、未執行 |
-| idk instance | 沒有單元檔；狀態目錄仍在 |
+| user 層 `cortex-monitor.service` | enabled、active；開機後 9 秒啟動，`Restart=on-failure`、`RestartSec=10` |
+| user 層 `cortex-manager.timer` | enabled、active；`OnBootSec=2min`、`OnUnitActiveSec=300`；帶起 disabled 但持續執行的 `cortex-manager.service` |
+| user manager | `Linger=yes`，開機即啟動，enabled 的 cortex 單元開機後會啟動 |
+| 執行版本 | 兩個服務執行 `~/projects/paulshaclaw/.venv` 的 cortex 0.1.10，工作目錄為 paulshaclaw repo，環境檔為 `~/.agents/core/runtime/cortex.env` 與 `cortex-manager.env`；pipx 的 0.1.9 沒有服務使用 |
+| 其他 | system 層 cortex 單元、job 範本、egress proxy、`/opt/cortex`、`/var/lib/cortex*`、`cortex-*` 系統帳號及 hippo、conventions、demo、idk instance 均不存在 |
 
-`paulsha-hippo-dream` 執行的是 hippo 自己的程式，與 cortex 無關。`hippo-adoption-bro-watch` 也不是 cortex 的服務，但它執行的腳本放在 `~/.agents/state/` 底下，而這個目錄在下面的候選清單內。兩者都不在汰換範圍；`hippo-adoption-bro-watch` 依 owner 12-05 裁決保留並改接 Thala（§6.1）。
+`hippo-adoption-bro-watch` 在 gb10 不存在；owner 12-05「保留並改接 Thala」的對象在另一台主機，gb10 交接不適用。
+
+**寫入狀態與工作**
+
+cortex 持續寫入投影：`~/.agents/control/cortex/status.json` 約每 1～2 分鐘、`~/.agents/monitor/work-items.snapshot.json` 約每分鐘，另有 `github-issue-sync.json` 與 paulshaclaw repo 內未追蹤也未 ignore 的 `runtime/handoff/*.json` 九個檔。authority 的 `~/.agents/coordinator/jobs.json` 最後寫入 10-29，`delivery-journal.json` 最後寫入 08-29，本次開機後均未變動；`control/cortex/requests` 為零。jobs 有 144 筆（exited 109、failed 35）、slices 為零、workflows 有五筆（superseded 3、done 1、ongoing 1）。ongoing 的 `cockpit-jobs-three-axis` 自 10-28 停在 verify、needs human，依 owner 12-16 Q27 結案放棄；paulshaclaw#322 與 PR #329 不動。
 
 **已知的復活途徑**（完整清單由 WP-D1 確認）
 
-1. `hippo-manager`、`hippo-monitor` 是 enabled，登入後自動啟動，失敗時自動重啟。
-2. paulshaclaw 的 launcher fallback（`paulshaclaw/launcher/supervisor.py`）：偵測不到 cortex monitor 或 manager 的鎖時，會自己啟動它們。
-3. paulshaclaw 的腳本：`scripts/start.sh` 的 `ensure_cortex_services` 會安裝並啟動 cortex 服務；`scripts/cutover-to-planes.sh` 會以 pipx 安裝 cortex 並安裝服務單元。
+1. R1：`cortex-monitor.service` enabled，失敗自動重啟，加上 linger 可於開機復活。
+2. R2：`cortex-manager.timer` 會在五分鐘內重新帶起 manager；必須先停 timer，不能只停 service。
+3. R3：`paulshaclaw/launcher/supervisor.py` 的 `ensure_cortex`（230～283 行）在每次 psc 啟動時檢查 monitor、manager 的鎖，缺少時由 venv 啟動；`PSC_MANAGER_DISABLED=1` 可跳過。psc 正在執行，重開會重新拉起 cortex。
+4. R4：`scripts/start.sh` 的 `ensure_cortex_services` 會重建 user 單元並背景啟動。
+5. R5：`scripts/cutover-to-planes.sh` 會以 pipx 安裝 cortex 並 enable 單元。
+6. R6：`~/.local/bin/cortex` 指向 pipx 0.1.9，paulshaclaw `.venv/bin/cortex` 為 0.1.10，psc 亦可轉送 cortex CLI。
+7. R7：cockpit 的 manager tick 寫入入口隨 cockpit 執行而有效；`core/daemon.py` 的 dispatch 與 `/manager tick` 未執行。
+
+crontab、shell rc、登入自動啟動與 agent CLI hooks 均沒有 cortex。
 
 **狀態與安裝物（刪除範圍的候選清單）**
 
 | 位置 | 內容 |
 |---|---|
-| `~/.agents/instances/` 下五個 instance | control、coordinator、monitor 狀態；其中 `hippo-open-issues` 仍在寫入 |
-| `~/.agents/` 下的 control、coordinator、coordinator-cortex、monitor、run、state | 控制面與執行期狀態。**與 paulshaclaw 共用**：`state` 之下另有 paulshaclaw 自己的狀態與 hippo 的監看腳本；其餘各目錄的歸屬尚未逐項確認 |
-| `~/.agents/core/runtime` | 各 instance 的環境檔與備份。**cortex-manager 的環境檔同時是判斷服務金鑰的來源**（見下表） |
-| `~/.agents/runtime-pins` | 多個 `cortex-<commit>-<date>` 版本目錄 |
-| `~/.agents/specs` | manager 讀取的 spec 目錄 |
-| `/var/lib/cortex*`（六個目錄）、`/opt/cortex` | system 層的狀態與安裝物，root 擁有 |
-| user 與 system 層的 cortex、hippo-manager、hippo-monitor、conventions 單元檔與 drop-in | 服務定義 |
-| pipx 套件 `paulsha-cortex` | hippo instance 目前執行的程式 |
-| cortex 的 checkout 與 worktree 目錄（五個） | 原始碼與工作樹 |
-| cortex 在各受管 repo 建立的 worktree 登記與分支 | 尚未盤點（§6.3） |
+| user 層三個 cortex 單元檔及 `default.target.wants`、`timers.target.wants` 兩個連結 | 服務與 timer 定義 |
+| `~/.agents/control/cortex/`、`~/.agents/coordinator/`、`~/.agents/monitor/`、`~/.agents/run/cortex/`、`~/.agents/specs/` | 狀態與執行資料；coordinator 含 paulshaclaw 審查沙箱，specs 為空 |
+| `~/.agents/config/paulsha/` | `project-cortex.yaml` 與 `model-identities.yaml`，歸屬待確認 |
+| `~/.agents/core/runtime/` | `cortex.env`、`cortex-manager.env`；金鑰依賴待確認 |
+| pipx `paulsha-cortex` 0.1.9、`~/.local/bin/cortex` | pipx 安裝物與 console |
+| paulshaclaw `.venv` 的 `site-packages/paulsha_cortex*`、`.venv/bin/cortex` | cortex 0.1.10；不可刪整個 venv，`~/.local/bin/psc` 屬 paulshaclaw，不刪 |
+| `~/projects/paulsha-cortex-backup-20261021`、`~/projects/cortex-runtime/` | 0.1.10 安裝來源及 `cortex.env` 引用的 agy |
+| `~/projects/paulshaclaw-worktrees/`、paulshaclaw `runtime/handoff/` | 新候選：63 個 `wf-*` 獨立 clone（1.7G，並非 worktree 登記）與 runtime 投影 |
+| `refs/cortex/mirror` refs、worktree 登記與分支 | 新候選：paulshaclaw 有兩個 mirror ref、`~/prj_pri/health-integrator` 有一個；paulshaclaw 除主 checkout 外有五個 worktree 登記（三個 prunable）及七個非 main 本地分支，建立者證據待對照 jobs.json |
 
-`~/.agents` 下與 cortex 無關的目錄（skills、memory 等）不在範圍內。
+新候選的清理規則待 D 線定案，git 清理仍依 §6.3 證明建立者。原清單的 `~/.agents/instances/`、`coordinator-cortex/`、`runtime-pins/`、`/var/lib/cortex*`、`/opt/cortex`、system 層單元與 drop-in 在 gb10 均不存在。保留 `~/.agents/state/`（全是 paulshaclaw）、共用的 `log/`、`backups/`、`skills/` 與 `AGENTS.md`。
 
-**cortex 的其他使用者**（12-04 補查，不保證完整；完整清單由 WP-D1 確認）
+**cortex 的其他使用者**（完整清單由 WP-D1 確認）
 
 | 使用者 | 依賴 |
 |---|---|
-| Thala 的憑證來源建置腳本（編排用，不在 repo 內） | 從 cortex-manager 的環境檔讀取判斷服務的金鑰，產生 Thala 的憑證來源 |
-| 編排用的選模與評估腳本（含已凍結的評估工具） | 同一個環境檔的金鑰 |
-| hippo、patchmud 兩個 repo 的測試 | 各有一個測試 import cortex 套件 |
-| hippo 的監看 timer | 腳本放在 `~/.agents/state/` 底下 |
-| paulshaclaw | 見 2.2；它自己的狀態也放在 `~/.agents/state/` |
+| paulshaclaw | 正在執行，見 §2.2 |
+| Thala 判斷金鑰 | `~/thala-host/creds/jev/key`，產生來源未查；未讀取 `cortex-manager.env` 內容，不知是否含該金鑰。列入允許清單前須證明 Thala 的 `sync-creds` 不依賴 cortex 環境檔（§6.1） |
+| Thala `scripts/jev-complexity.py` | D1-11 已改為只讀 `TYPESAFE_API_KEY`，不讀 cortex env |
+| hippo repo | 一個禁止依賴 cortex 的測試，保留；patchmud 沒有命中 |
+| 原表其他使用者 | 憑證來源建置腳本、八支 eval router、hippo-adoption-bro-watch、canary、batch 與舊維運腳本在 gb10 均不存在 |
 
 候選清單上的位置，在確認「沒有其他使用者，或使用者已遷移」之前，不得列入允許清單。
+
+**與原盤點（12-04，另一台主機）的差異**
+
+| 項目 | 原盤點 | gb10 |
+|---|---|---|
+| 執行中的 instance | hippo | cortex 本身 |
+| 執行程式 | pipx 0.1.14 | paulshaclaw venv 0.1.10 |
+| system 層 | 11 個單元、`/opt/cortex`、六個 `/var/lib/cortex*` | 均不存在 |
+| `~/.agents` | 有 instances、coordinator-cortex、runtime-pins | 均不存在 |
+| 環境檔 | 21 個 | 兩個 |
+| 原始碼 | 主 checkout 與五個 worktree checkout | 一份 backup |
+| 受管 workspace | 多個 | 只有 paulshaclaw |
+| 其他使用者 | 原表列出多個 | 原表其他使用者不存在，paulshaclaw 正在執行 |
+| 新候選 | 未列 | 63 個獨立 clone、handoff、三個 mirror ref，以及待查建立者的登記與分支，見上表 |
 
 ### 2.2 paulshaclaw 對 cortex 的依賴
 
@@ -198,18 +225,20 @@ B 動態調度 ─────────────────────�
 | `scripts/cutover-to-planes.sh` | 以 pipx 安裝 cortex、安裝並啟用服務單元 |
 | `scripts/release-artifacts.sh` | 發行檢查中 import `paulsha_cortex` |
 
+gb10 實況（12-16）：psc launcher、cockpit、cost 自 12-14 起在 tmux 執行；launcher fallback 位於 `paulshaclaw/launcher/supervisor.py` 的 `ensure_cortex`，可用 `PSC_MANAGER_DISABLED=1` 跳過；cockpit 的 manager tick 入口有效，telegram bot 與 core daemon 未執行。依 owner Q26 照規格遷移，§5.2 WP-C6～C10 在交接日前部署到 gb10 的 paulshaclaw；交接日先停 psc 或設 `PSC_MANAGER_DISABLED=1`，再停用 cortex。
+
 ### 2.3 Thala 的部署
 
 | 項目 | 現況 |
 |---|---|
 | 部署種類 | 設定有 `DeploymentKind`：`Local`（預設值，M3 的行為）與 `Container`。產品程式中依部署種類分支的地方約 120 處，分佈在 16 個檔案 |
-| 隔離模式 | `Local`：daemon 以 root 執行、設定了 core 與各 persona 的 UID、共用 repo 的布局檢查通過時為 UID 隔離；否則依設定退為同 UID 或只觀察。`Container`：只有 UID 隔離或拒絕啟動 |
+| 隔離模式 | `Local`：daemon 以 root 執行、設定了 core 與各 persona 的 UID、共用 repo 的布局檢查通過時為 UID 隔離；否則依設定退為同 UID 或只觀察。`Container`：只有 UID 隔離或拒絕啟動。受管 Local 以非 root 執行、以產生器的 `--same-uid-root`、`--same-uid-run`、`--managed-release` 旗標產生設定時為同 UID，可以啟動並種入 builtin；root 不得以同 UID 執行。M6 正式直接部署採此模式（owner 12-16），consumer 唯讀靠協定層 |
 | 容器的安全條件 | M4 規格 §3.6：唯讀根目錄、禁止提權、能力集合限縮、PID 與網路邊界、資源限制、掛載清單 |
 | UID 的回收 | 依 UID 掃描整個可見的 `/proc` 並終止該 UID 的行程，清理該 UID 在全域暫存位置的檔案（`uid_lease.rs`） |
 | 寫死的路徑 | `/opt/thala/bin/thala-core`、`/opt/thala/bin/thala-daemon`、`/opt/thala/bin/thala-isolation-probe`、`/opt/thala/builtin-release`、`/opt/thala/cargo-vendor`、`/opt/thala/daemon.default.json`、`/opt/rust/rustup`、`/etc/thala/daemon.json`、`/run/thala` 之下數處 |
 | 行程監管 | 容器的進入點是 `tini -s -- thala-init`：`tini` 是 PID 1，負責收取孤兒行程；`thala-init` 負責啟動 daemon、重啟退避與停止 |
 | 操作入口 | `scripts/container/thala-ctl`，所有子命令都以 docker 為前提 |
-| 正式環境 | 單一容器 `thala-release:0.0.1`，M5 一路升級沿用的 DB |
+| 正式環境 | gb10 容器 `thala-runtime`（12-16 盤點時 image 為 `thala-m6:ab56a5cb`），使用 `thala-state`、`thala-git`、`thala-claim`、`thala-releases` 四個 volume |
 | 主機上的 root-mode 測試 | #85 的探針修正後，CI 的主機 root-mode 步驟仍有 12 個失敗。根因已查明：那 12 個是容器契約測試（把部署設為 `Container`），wrapper 在容器部署下要求 image 內的 `/opt/thala/cargo-vendor`，主機上沒有。這批測試本來就由 CI 的 container 工作在 image 內執行並通過 |
 
 ### 2.4 Thala 的選模與額度
@@ -433,27 +462,27 @@ B 動態調度 ─────────────────────�
 ### 6.1 規則
 
 - 交接日只有一個流程：計畫 §19.1 的十七步，由 installer 執行，**一份 journal、一把 replacement 鎖**，順序不得調換。§7 不另外安裝。
-- 安裝目標是直接部署的正式環境。installer 的安裝步驟要支援直接部署（與 §3 一起設計）。
+- 安裝目標是 gb10 的直接部署正式環境（非 root 同 UID，以 owner 帳號 uid 1000 執行，user 層 systemd 加 linger；owner 12-16 Q25、Q30～Q32）。9900X 留給 serialwrap，不在 M6 交接範圍。installer 的安裝步驟要支援直接部署（與 §3 一起設計）。
 - installer 的執行引擎與真實 adapter 必須在交接日使用的版本中可用（現在的 release 版不含）。接線方式由 WP-D1 提出：例如專用的 installer 產物，由 owner 在交接日明確啟用。
 - 刪除只依**允許清單**。清單由 2.1 的候選清單整理而成，寫進 adapter 的設定並送審；清單外的路徑一律不碰。
 - 允許清單的每一項都要附兩個證據：它屬於 cortex；沒有其他使用者。有其他使用者時只有兩種處置：遷移到不依賴 cortex 的做法，或經 owner 核准後退役那個使用入口（例如移除或改寫那個測試、腳本）。兩種都要在完成後證明它不再依賴待刪項目，才算「沒有其他使用者」。owner 接受風險不能代替這個前提。與其他程式共用的目錄只列其中屬於 cortex 的項目，不整個刪。
-- 判斷服務金鑰的來源要先搬到不屬於 cortex 的位置，並確認 Thala 的憑證同步與編排腳本都改讀新位置，才能把原來的環境檔列入允許清單。
+- gb10 判斷金鑰位於 `~/thala-host/creds/jev/key`，產生來源待查，`cortex-manager.env` 是否含該金鑰未查。判斷服務金鑰的來源要先搬到不屬於 cortex 的位置，並確認 Thala 的憑證同步與編排腳本都改讀新位置，才能把原來的環境檔列入允許清單。
 - 哪些位置是 authority，在 WP-D1 依 cortex 的程式確認。不得以檔案時間推論「沒有進行中的工作」。
 - 不建 fence（owner 12-05：「不修補，cortex棄用。」；§0.3 第 12 項）。停止與停用要涵蓋 2.1 的全部復活途徑，以及所有已知的建立與修改入口；刪除前的防護是第二次 scan 與「writer 無法復活」的確認。
 - 只服務 cortex 的維運入口（canary、batch 與舊維運腳本），逐支確認 Thala 有沒有對應的入口：有就改名並改接 Thala；沒有就列入允許清單移除；Thala 做不到、屬於 hippo 的部分，到 hippo repo 開 issue（owner 12-05）。
-- `hippo-adoption-bro-watch` 保留並改接 Thala（owner 12-05）：它的腳本先搬出 `~/.agents/state/`，改為讀 Thala 的 monitor；監看對象由 WP-D1 定出、送 owner 確認。改接完成前，它不得阻擋其他項目的清理。
+- `hippo-adoption-bro-watch` 保留並改接 Thala（owner 12-05）：它的腳本先搬出 `~/.agents/state/`，改為讀 Thala 的 monitor；監看對象由 WP-D1 定出、送 owner 確認。改接完成前，它不得阻擋其他項目的清理。gb10 沒有此 watcher，本條在 gb10 不適用。
 - 第二次 scan 有任何一項不為零就停止並保留全部資料；沒有強制略過的選項。
 
 ### 6.2 十七步的責任與失敗處理
 
 | 步 | 內容 | 失敗時 |
 |---|---|---|
-| 1～9 | 取得鎖、停用 cortex 的全部入口並確認停用生效（原計畫的第 2、3 步建立與驗證 fence，依 §0.3 第 12 項改寫，步號不變）、停止舊服務、等待確認、第二次 scan、驗證四項為零、確認 writer 無法復活 | 停止；保留全部舊資料；可以重新啟用舊服務回到原狀 |
+| 1～9 | 取得鎖、停用 cortex 的全部入口並確認停用生效（原計畫的第 2、3 步建立與驗證 fence，依 §0.3 第 12 項改寫，步號不變）、停止舊服務、等待確認、第二次 scan、驗證四項為零、確認 writer 無法復活。gb10 先停 psc 或設 `PSC_MANAGER_DISABLED=1`，先停 user 層 `cortex-manager.timer`，再停 `cortex-manager.service` 與 `cortex-monitor.service`，處理 linger 下的開機復活；撤銷兩個 cortex console 與 paulshaclaw venv 內套件的讀取。沒有 system 層與 privileged 程序 | 停止；保留全部舊資料；可以重新啟用舊服務回到原狀 |
 | 10～11 | 依允許清單刪除、驗證不存在 | **不可回頭**。中斷後只能從 journal 記錄的位置繼續刪除與驗證，不得重新掃描後擴大範圍 |
-| 12～15 | 安裝 Thala（直接部署）、初始化乾淨的 DB、doctor、正式 smoke claim。第 14 步的 doctor 之後、第 15 步之前，執行 §8 表中「安裝後驗證」欄的各項檢查 | 從 journal 續跑。**已建立的正式 DB 不得重新初始化**；安裝或安裝後驗證失敗時維持不開放送件，修正後續跑同一步 |
+| 12～15 | 安裝 Thala（直接部署）、初始化乾淨的 DB、doctor、正式 smoke claim。直接部署為非 root 同 UID（user unit），十七步全以 owner 帳號執行、不需 root；第 14 步 doctor 預期隔離模式為同 UID，owner 已接受的差異（同 UID 模式、Docker API 的 ack、consumer 可讀 DB）不算失敗，`doctor --strict` 只拒絕 error；第 15 步 smoke 使用 `same_uid_opt_in=true`。第 14 步的 doctor 之後、第 15 步之前，執行 §8 表中「安裝後驗證」欄的各項檢查 | 從 journal 續跑。**已建立的正式 DB 不得重新初始化**；安裝或安裝後驗證失敗時維持不開放送件，修正後續跑同一步 |
 | 16～17 | 開放送件、釋放鎖 | — |
 
-第 10 步之前，舊的 Thala 容器必須已依 §6.4 退役。每一步開始前要有 owner 對該步的簽核紀錄。
+第 10 步之前，舊的 Thala 容器必須已依 §6.4 退役。每一步開始前要有 owner 對該步的簽核紀錄。交接後重開機驗證須確認 Thala 的 user unit 經 linger 自動起來，cortex 沒有起來。
 
 ### 6.3 git 的清理契約
 
@@ -465,6 +494,8 @@ cortex 在各受管 repo 留下的 worktree 登記與分支不會隨目錄刪除
 - X3 分別驗證三件事：目錄不存在、worktree 登記已移除、清單上的 ref 已移除。
 
 ### 6.4 舊 Thala 環境的退役與保存
+
+gb10 的舊 Thala 環境為容器 `thala-runtime`（`RestartPolicy=unless-stopped`）及四個 volume：`thala-state`、`thala-git`、`thala-claim`、`thala-releases`；另有 `~/thala-host` 下 creds、config、skills 三個唯讀 bind。主機沒有其他 Thala 安裝物或 unit；docker 群組即可操作，不需 sudo。第 4 步取消自動啟動以 `docker update --restart=no` 執行後停止容器。
 
 現有的 Thala 容器在交接日之前是 dogfood 環境。「停止派工」不夠：drain 之下 submit、decide、cancel 仍被接受，Core 仍會推導與收取。
 

@@ -44,8 +44,9 @@ fn gb10_plan_and_validation() {
     let steps = disable_plan(&inventory).unwrap();
     println!("{steps:#?}");
     assert_eq!(
-        &steps[1..9],
-        &[
+        steps,
+        vec![
+            DisableStepRecord::ContentCheck(inventory.content_checks[0].path.clone()),
             DisableStepRecord::LegacyProcesses,
             DisableStepRecord::StopDisable("timer".into()),
             DisableStepRecord::StopDisable("manager".into()),
@@ -53,10 +54,17 @@ fn gb10_plan_and_validation() {
             DisableStepRecord::Restrict("venv-package".into()),
             DisableStepRecord::Restrict("venv-bin".into()),
             DisableStepRecord::Restrict("pipx-package".into()),
-            DisableStepRecord::Restrict("pipx-bin".into())
+            DisableStepRecord::Restrict("pipx-bin".into()),
+            DisableStepRecord::StopCortexProcesses,
+            DisableStepRecord::Verify("monitor".into()),
+            DisableStepRecord::Verify("timer".into()),
+            DisableStepRecord::Verify("manager".into()),
+            DisableStepRecord::Verify("venv-package".into()),
+            DisableStepRecord::Verify("venv-bin".into()),
+            DisableStepRecord::Verify("pipx-package".into()),
+            DisableStepRecord::Verify("pipx-bin".into()),
         ]
     );
-    assert_eq!(steps[9], DisableStepRecord::StopCortexProcesses);
     for path in [
         "~/projects/paulshaclaw/.venv",
         "~/projects/paulshaclaw/.venv/bin/psc",
@@ -88,6 +96,33 @@ fn gb10_plan_and_validation() {
     let mut value = serde_json::to_value(sample()).unwrap();
     value["entries"][0]["kind"]["kind"] = "unknown".into();
     assert!(serde_json::from_value::<DisableInventoryRecord>(value).is_err());
+}
+
+#[test]
+fn shared_service_follows_all_timers() {
+    let mut inventory = sample();
+    let mut timer = inventory.entries[1].clone();
+    timer.id = "timer-b".into();
+    if let DisableEntryKind::UserTimer { unit, .. } = &mut timer.kind {
+        *unit = "other.timer".into();
+    }
+    inventory.entries.push(timer);
+    let steps = disable_plan(&inventory).unwrap();
+    let position = |id: &str| {
+        steps
+            .iter()
+            .position(|s| *s == DisableStepRecord::StopDisable(id.into()))
+            .unwrap()
+    };
+    assert!(position("timer") < position("manager"));
+    assert!(position("timer-b") < position("manager"));
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|s| **s == DisableStepRecord::StopDisable("manager".into()))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -181,6 +216,17 @@ fn facts_block_and_restore() {
     assert!(!evaluate_disable(&inventory, &facts).unwrap().entries[3].1);
     facts.copies.remove(path);
     assert!(evaluate_disable(&inventory, &facts).is_err());
+    let missing_unit = facts.units.remove("cortex-monitor.service").unwrap();
+    assert!(evaluate_disable(&inventory, &facts).is_err());
+    facts
+        .units
+        .insert("cortex-monitor.service".into(), missing_unit);
+    facts
+        .units
+        .get_mut("cortex-monitor.service")
+        .unwrap()
+        .wants_exists = None;
+    assert!(evaluate_disable(&inventory, &facts).is_err());
     let units = [
         OriginalUnitRecord {
             id: "timer".into(),
@@ -198,28 +244,50 @@ fn facts_block_and_restore() {
             active: true,
         },
     ];
-    let steps = restore_plan(
-        &units,
-        &[OriginalCopyRecord {
-            id: "copy".into(),
-            mode: 0o755,
-            identity: "id".into(),
-        }],
-    );
-    assert!(matches!(steps[0], RestoreStepRecord::RestoreMode { .. }));
+    let mut units = units.to_vec();
+    units.push(OriginalUnitRecord {
+        id: "inactive".into(),
+        enabled: false,
+        active: false,
+    });
+    let copies: Vec<_> = ["venv-package", "venv-bin", "pipx-package", "pipx-bin"]
+        .iter()
+        .enumerate()
+        .map(|(i, id)| OriginalCopyRecord {
+            id: (*id).into(),
+            mode: 0o700 + i as u32,
+            identity: format!("identity-{i}"),
+        })
+        .collect();
+    let steps = restore_plan(&units, &copies);
     assert_eq!(
-        steps
-            .iter()
-            .filter(|s| matches!(s, RestoreStepRecord::Enable(_)))
-            .count(),
-        2
+        steps,
+        vec![
+            RestoreStepRecord::RestoreMode {
+                id: "pipx-bin".into(),
+                mode: 0o703,
+                identity: "identity-3".into()
+            },
+            RestoreStepRecord::RestoreMode {
+                id: "pipx-package".into(),
+                mode: 0o702,
+                identity: "identity-2".into()
+            },
+            RestoreStepRecord::RestoreMode {
+                id: "venv-bin".into(),
+                mode: 0o701,
+                identity: "identity-1".into()
+            },
+            RestoreStepRecord::RestoreMode {
+                id: "venv-package".into(),
+                mode: 0o700,
+                identity: "identity-0".into()
+            },
+            RestoreStepRecord::Enable("monitor".into()),
+            RestoreStepRecord::Enable("timer".into()),
+            RestoreStepRecord::Start("monitor".into()),
+            RestoreStepRecord::Start("manager".into()),
+            RestoreStepRecord::Start("timer".into()),
+        ]
     );
-    assert_eq!(
-        steps
-            .iter()
-            .filter(|s| matches!(s, RestoreStepRecord::Start(_)))
-            .count(),
-        3
-    );
-    assert!(!steps.contains(&RestoreStepRecord::Enable("manager".into())));
 }

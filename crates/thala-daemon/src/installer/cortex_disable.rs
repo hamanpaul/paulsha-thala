@@ -135,9 +135,12 @@ pub fn disable_plan(
     steps.push(DisableStepRecord::LegacyProcesses);
     let mut emitted = HashSet::new();
     for e in &inventory.entries {
-        if let DisableEntryKind::UserTimer { service, .. } = &e.kind {
+        if matches!(e.kind, DisableEntryKind::UserTimer { .. }) {
             steps.push(DisableStepRecord::StopDisable(e.id.clone()));
-            emitted.insert(&e.id);
+        }
+    }
+    for e in &inventory.entries {
+        if let DisableEntryKind::UserTimer { service, .. } = &e.kind {
             if let Some(s) = inventory.entries.iter().find(|s| matches!(&s.kind, DisableEntryKind::UserService { unit, .. } if unit == service)) { if emitted.insert(&s.id) { steps.push(DisableStepRecord::StopDisable(s.id.clone())); } }
         }
     }

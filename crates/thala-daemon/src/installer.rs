@@ -106,14 +106,16 @@ pub mod cortex_writers;
 #[cfg(test)]
 #[path = "installer/cortex_writers_tests.rs"]
 mod cortex_writers_tests;
-#[cfg(all(unix, feature = "test-support"))]
-#[path = "installer/host.rs"]
-mod host;
 /// 舊環境退役計畫與判定（純函式）。
+#[rustfmt::skip]
 pub mod retire;
+#[rustfmt::skip]
 #[cfg(test)]
 #[path = "installer/retire_tests.rs"]
 mod retire_tests;
+#[cfg(all(unix, feature = "test-support"))]
+#[path = "installer/host.rs"]
+mod host;
 #[cfg(all(unix, feature = "test-support"))]
 pub use host::run_cli;
 #[cfg(all(unix, feature = "test-support"))]

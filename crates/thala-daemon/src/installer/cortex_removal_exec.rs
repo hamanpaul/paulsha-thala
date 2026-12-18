@@ -146,8 +146,30 @@ pub fn validate_disabled_paths(
     Ok(())
 }
 
+/// 驗證停用路徑後，從固定清冊建立計畫並執行。
+pub fn execute_inventory(
+    entries: &[super::cortex_inventory::ExecutableEntryView],
+    disabled: &[String],
+    identities: &HashMap<String, super::cortex_removal::RemovalIdentityRecord>,
+    journal: &mut dyn RemovalJournalPort,
+    tracked: &dyn TrackedFilesPort,
+    shutdown_confirmed: bool,
+    home: &str,
+) -> Result<(), String> {
+    validate_disabled_paths(entries, home, disabled)?;
+    let steps = super::cortex_removal::plan_removal(entries, home, disabled)?;
+    execute_removal(
+        &steps,
+        identities,
+        journal,
+        tracked,
+        shutdown_confirmed,
+        home,
+    )
+}
+
 /// 依固定清冊順序執行，任一操作失敗即停止。
-pub fn execute_removal(
+pub(in crate::installer) fn execute_removal(
     steps: &[super::cortex_removal::RemovalStepRecord],
     identities: &HashMap<String, super::cortex_removal::RemovalIdentityRecord>,
     journal: &mut dyn RemovalJournalPort,
@@ -188,6 +210,10 @@ pub fn execute_removal(
                     )
             );
             if !kind_matches || facts.device != expected.device || facts.inode != expected.inode {
+                return Err("種類或身分改變".into());
+            }
+            let (device, inode, _) = root.mode(relative).map_err(|e| e.to_string())?;
+            if device != expected.device || inode != expected.inode {
                 return Err("種類或身分改變".into());
             }
             journal.record_intent(&step.id, &step.action)?;

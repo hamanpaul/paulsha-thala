@@ -46,7 +46,6 @@ pub(in crate::installer) struct SymlinkIdentity {
     pub(in crate::installer) device: u64,
     pub(in crate::installer) inode: u64,
 }
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::installer) enum RootedEntryKind {
     File,
@@ -55,7 +54,6 @@ pub(in crate::installer) enum RootedEntryKind {
     Socket,
     Other,
 }
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::installer) struct RootedEntryFacts {
     pub(in crate::installer) kind: RootedEntryKind,
@@ -147,12 +145,10 @@ impl Root {
         self.validate(&metadata)?;
         Ok((file, metadata))
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::installer) fn mode(&self, path: &str) -> Result<(u64, u64, u32), InstallerError> {
         let (_, metadata) = self.mode_file(path)?;
         Ok((metadata.dev(), metadata.ino(), metadata.mode() & 0o7777))
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::installer) fn set_mode(
         &self,
         path: &str,
@@ -273,7 +269,6 @@ impl Root {
         }
         result
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::installer) fn observe(
         &self,
         path: &str,
@@ -357,7 +352,6 @@ impl Root {
             children,
         }))
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::installer) fn rmdir_empty(
         &self,
         path: &str,
@@ -373,7 +367,6 @@ impl Root {
         fs::remove_dir(path).map_err(error)?;
         parent.sync_all().map_err(error)
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::installer) fn unlink_file(
         &self,
         path: &str,
@@ -404,7 +397,6 @@ impl Root {
     }
     /// 只刪除清單內合法 symlink 本身（設計 §5.8 契約 2～6）：不開啟、走訪或刪除連結指向的物件。
     /// 一般讀寫與遞迴刪除仍拒絕 symlink；本操作是唯一的例外，且只接受型別化的連結身分。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::installer) fn unlink_symlink(
         &self,
         path: &str,
@@ -427,7 +419,6 @@ impl Root {
         fs::remove_file(&link).map_err(error)?;
         parent.sync_all().map_err(error)
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::installer) fn unlink_socket(
         &self,
         path: &str,
@@ -448,7 +439,6 @@ impl Root {
         parent.sync_all().map_err(error)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::installer) fn remove_inventory_dir(
         &self,
         path: &str,

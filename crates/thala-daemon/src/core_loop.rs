@@ -10351,6 +10351,60 @@ mod cleanup {
         }
 
         #[test]
+        fn projection_errors_follow_cascade_failure_and_terminal_retry() {
+            let (mut fixture, connection, facts, form) = parent_with_child();
+            let config = m4_fixture_config(&fixture, &facts);
+            std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+            std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+            advance_parent_to_merged(&mut fixture, &connection, &facts, &form);
+            connection.execute_batch("CREATE TEMP TRIGGER projection_fail_child BEFORE UPDATE OF closure_kind ON claims WHEN OLD.claim_id = 'wp16-parent+research' AND NEW.closure_kind IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected child cascade failure'); END;").unwrap();
+            let mut tips = TargetTipWatch::default();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            let view = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+                .unwrap()
+                .unwrap();
+            let errors = view.rendered.projection_errors.as_ref().unwrap();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].code, "parent_done_cascade_failed");
+            assert_eq!(
+                view.rendered.blocked_reasons,
+                Some(vec![thala_domain::next_step::BlockedReason::NoLegalPath {
+                    diagnostics: vec![thala_domain::next_step::Diagnostic::ResourcePolicy(
+                        view.rendered.actions[0].clone()
+                    )]
+                }])
+            );
+            connection
+                .execute_batch("DROP TRIGGER projection_fail_child;")
+                .unwrap();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            let terminal = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+                .unwrap()
+                .unwrap();
+            assert!(terminal.closed);
+            assert!(serde_json::to_value(&terminal.rendered)
+                .unwrap()
+                .get("projection_errors")
+                .is_none());
+        }
+
+        #[test]
         fn done_persists_terminal_views_for_parent_and_child() {
             let (mut fixture, connection, facts, form) = parent_with_child();
             let child = ClaimId::from("wp16-parent+research");

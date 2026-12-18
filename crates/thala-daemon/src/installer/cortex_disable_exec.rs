@@ -174,3 +174,240 @@ pub fn verify_disabled(
     }
     cortex_disable::evaluate_disable(inventory, &facts).map_err(|e| format!("{e:?}"))
 }
+
+/// 完成唯讀前置後依計畫停用入口。
+pub fn execute_disable(
+    inventory: &super::cortex_disable::DisableInventoryRecord,
+    host: &mut impl HostOpsPort,
+    journal: &mut impl DisableJournalPort,
+    probes: &HashMap<String, (String, String)>,
+) -> Result<(), String> {
+    use super::cortex_disable::{self, DisableEntryKind, DisableStepRecord};
+    let plan = cortex_disable::disable_plan(inventory).map_err(|e| format!("{e:?}"))?;
+    let evaluation = verify_disabled(inventory, host, probes)?;
+    if !evaluation.blockers.is_empty() {
+        return Err(format!("前置檢查失敗：{:?}", evaluation.blockers));
+    }
+    for step in plan {
+        match step {
+            DisableStepRecord::StopDisable(id) => {
+                if journal.completed(&id, "disable")? {
+                    continue;
+                }
+                let entry = inventory
+                    .entries
+                    .iter()
+                    .find(|e| e.id == id)
+                    .ok_or("缺少入口")?;
+                let (unit, wants) = match &entry.kind {
+                    DisableEntryKind::UserTimer { unit, wants, .. } => (unit, Some(wants.as_str())),
+                    DisableEntryKind::UserService { unit, wants } => (unit, wants.as_deref()),
+                    _ => return Err("單元類型錯誤".into()),
+                };
+                let before = host.unit(unit, wants)?;
+                journal.record_intent(
+                    &id,
+                    "disable",
+                    DisableOriginalRecord::Unit {
+                        enabled: before.facts.unit_file_state == "enabled",
+                        active: before.facts.active_state == "active",
+                    },
+                )?;
+                host.stop_disable(unit)?;
+                let after = host.unit(unit, wants)?;
+                if !matches!(
+                    after.facts.unit_file_state.as_str(),
+                    "disabled" | "static" | "indirect" | "masked"
+                ) || after.facts.active_state != "inactive"
+                    || after.facts.wants_exists.unwrap_or(false)
+                {
+                    return Err(format!("單元停用驗證失敗：{id}"));
+                }
+                journal.record_result(&id, "disable", format!("{:?}", after.facts))?;
+            }
+            DisableStepRecord::Restrict(id) => {
+                let entry = inventory
+                    .entries
+                    .iter()
+                    .find(|e| e.id == id)
+                    .ok_or("缺少入口")?;
+                let DisableEntryKind::ProgramCopy { path, .. } = &entry.kind else {
+                    return Err("副本類型錯誤".into());
+                };
+                let current = host.copy(path)?;
+                let original =
+                    journal
+                        .original(&id, "restrict")?
+                        .unwrap_or(DisableOriginalRecord::Copy {
+                            device: current.device,
+                            inode: current.inode,
+                            mode: current.mode,
+                        });
+                let DisableOriginalRecord::Copy { device, inode, .. } = original else {
+                    return Err("副本原狀錯誤".into());
+                };
+                if (current.device, current.inode) != (device, inode) {
+                    return Err(format!("副本身分改變：{id}"));
+                }
+                if journal.completed(&id, "restrict")? {
+                    continue;
+                }
+                journal.record_intent(&id, "restrict", original)?;
+                host.set_copy_mode(path, device, inode, 0)?;
+                let after = host.copy(path)?;
+                if (after.device, after.inode) != (device, inode) || after.mode & 0o7777 != 0 {
+                    return Err(format!("副本停用驗證失敗：{id}"));
+                }
+                journal.record_result(&id, "restrict", format!("{:?}", after))?;
+            }
+            DisableStepRecord::StopCortexProcesses => {
+                let processes = host.processes()?;
+                for selected in &evaluation.stop_processes {
+                    if let Some(process) = processes.iter().find(|p| {
+                        p.pid == selected.pid
+                            && p.started_unix == selected.started_unix
+                            && p.command_line == selected.command_line
+                    }) {
+                        let id = format!("{}:{}", process.pid, process.started_ticks);
+                        if journal.completed(&id, "stop_process")? {
+                            continue;
+                        }
+                        journal.record_intent(&id, "stop_process", DisableOriginalRecord::None)?;
+                        host.stop_process(process.pid, process.started_ticks)?;
+                        if host.processes()?.iter().any(|p| {
+                            p.pid == process.pid && p.started_ticks == process.started_ticks
+                        }) {
+                            return Err(format!("程序仍在執行：{id}"));
+                        }
+                        journal.record_result(&id, "stop_process", "已停止".into())?;
+                    }
+                }
+            }
+            DisableStepRecord::Verify(id) => {
+                let result = verify_disabled(inventory, host, probes)?;
+                if !result.blockers.is_empty()
+                    || !result.stop_processes.is_empty()
+                    || !result.entries.iter().any(|(entry, ok)| entry == &id && *ok)
+                {
+                    return Err(format!("入口驗證失敗：{id}"));
+                }
+            }
+            DisableStepRecord::ContentCheck(_) | DisableStepRecord::LegacyProcesses => {}
+        }
+    }
+    Ok(())
+}
+
+/// 在刪除開始前依 journal 原狀恢復入口。
+pub fn restore(
+    inventory: &super::cortex_disable::DisableInventoryRecord,
+    host: &mut impl HostOpsPort,
+    journal: &mut impl DisableJournalPort,
+) -> Result<(), String> {
+    use super::cortex_disable::{
+        self, DisableEntryKind, OriginalCopyRecord, OriginalUnitRecord, RestoreStepRecord,
+    };
+    cortex_disable::validate_disable_inventory(inventory).map_err(|e| format!("{e:?}"))?;
+    let mut units = Vec::new();
+    let mut copies = Vec::new();
+    // restore_plan 反轉輸入；以停用計畫順序保存原狀。
+    for step in cortex_disable::disable_plan(inventory).map_err(|e| format!("{e:?}"))? {
+        match step {
+            cortex_disable::DisableStepRecord::StopDisable(id) => {
+                if let Some(DisableOriginalRecord::Unit { enabled, active }) =
+                    journal.original(&id, "disable")?
+                {
+                    units.push(OriginalUnitRecord {
+                        id,
+                        enabled,
+                        active,
+                    });
+                }
+            }
+            cortex_disable::DisableStepRecord::Restrict(id) => {
+                if let Some(DisableOriginalRecord::Copy {
+                    device,
+                    inode,
+                    mode,
+                }) = journal.original(&id, "restrict")?
+                {
+                    copies.push(OriginalCopyRecord {
+                        id,
+                        mode,
+                        identity: format!("{device}:{inode}"),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    units.reverse();
+    for step in cortex_disable::restore_plan(&units, &copies) {
+        let (id, name) = match &step {
+            RestoreStepRecord::RestoreMode { id, .. } => (id, "restore_mode"),
+            RestoreStepRecord::Enable(id) => (id, "enable"),
+            RestoreStepRecord::Start(id) => (id, "start"),
+        };
+        if journal.completed(id, name)? {
+            continue;
+        }
+        let entry = inventory
+            .entries
+            .iter()
+            .find(|e| &e.id == id)
+            .ok_or("缺少入口")?;
+        match (&step, &entry.kind) {
+            (
+                RestoreStepRecord::RestoreMode { mode, identity, .. },
+                DisableEntryKind::ProgramCopy { path, .. },
+            ) => {
+                let before = host.copy(path)?;
+                if format!("{}:{}", before.device, before.inode) != *identity {
+                    return Err(format!("副本身分改變：{id}"));
+                }
+                journal.record_intent(id, name, DisableOriginalRecord::None)?;
+                host.set_copy_mode(path, before.device, before.inode, *mode)?;
+                let after = host.copy(path)?;
+                if (after.device, after.inode, after.mode) != (before.device, before.inode, *mode) {
+                    return Err(format!("副本恢復驗證失敗：{id}"));
+                }
+                journal.record_result(id, name, format!("{after:?}"))?;
+            }
+            (
+                RestoreStepRecord::Enable(_) | RestoreStepRecord::Start(_),
+                DisableEntryKind::UserTimer { unit, wants, .. },
+            ) => restore_unit(host, journal, id, name, unit, Some(wants))?,
+            (
+                RestoreStepRecord::Enable(_) | RestoreStepRecord::Start(_),
+                DisableEntryKind::UserService { unit, wants },
+            ) => restore_unit(host, journal, id, name, unit, wants.as_deref())?,
+            _ => return Err("恢復類型錯誤".into()),
+        }
+    }
+    Ok(())
+}
+
+fn restore_unit(
+    host: &mut impl HostOpsPort,
+    journal: &mut impl DisableJournalPort,
+    id: &str,
+    step: &str,
+    unit: &str,
+    wants: Option<&str>,
+) -> Result<(), String> {
+    journal.record_intent(id, step, DisableOriginalRecord::None)?;
+    if step == "enable" {
+        host.enable(unit)?;
+    } else {
+        host.start(unit)?;
+    }
+    let after = host.unit(unit, wants)?;
+    if (step == "enable"
+        && (after.facts.unit_file_state != "enabled"
+            || wants.is_some() && after.facts.wants_exists != Some(true)))
+        || (step == "start" && after.facts.active_state != "active")
+    {
+        return Err(format!("單元恢復驗證失敗：{id}"));
+    }
+    journal.record_result(id, step, format!("{:?}", after.facts))
+}

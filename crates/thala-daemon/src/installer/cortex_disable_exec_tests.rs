@@ -107,3 +107,139 @@ impl HostOpsPort for EmptyHost {
         panic!("unexpected host access")
     }
 }
+
+#[test]
+fn execution_and_restore_reject_invalid_inventory() {
+    let inventory = super::cortex_disable::DisableInventoryRecord {
+        schema_version: 0,
+        entries: vec![],
+        protected_paths: vec![],
+        content_checks: vec![],
+        legacy_command_fragments: vec![],
+        migrated_since_unix: 0,
+        cortex_command_marker: "cortex".into(),
+    };
+    let mut host = EmptyHost;
+    let mut journal = MemoryDisableJournalRecord::default();
+    assert!(execute_disable(&inventory, &mut host, &mut journal, &Default::default()).is_err());
+    assert!(restore(&inventory, &mut host, &mut journal).is_err());
+}
+
+#[derive(Default)]
+struct CopyHost {
+    mode: u32,
+    inode: u64,
+    changes: Vec<u32>,
+    hits: bool,
+}
+impl HostOpsPort for CopyHost {
+    fn unit(&mut self, _: &str, _: Option<&str>) -> Result<HostUnitRecord, String> {
+        Err("unexpected unit".into())
+    }
+    fn stop_disable(&mut self, _: &str) -> Result<(), String> {
+        Err("unexpected unit".into())
+    }
+    fn enable(&mut self, _: &str) -> Result<(), String> {
+        Err("unexpected unit".into())
+    }
+    fn start(&mut self, _: &str) -> Result<(), String> {
+        Err("unexpected unit".into())
+    }
+    fn processes(&mut self) -> Result<Vec<HostProcessRecord>, String> {
+        Ok(vec![])
+    }
+    fn stop_process(&mut self, _: u32, _: u64) -> Result<(), String> {
+        Err("unexpected process".into())
+    }
+    fn import_succeeds(&mut self, _: &str, _: &str) -> Result<bool, String> {
+        Ok(self.mode != 0)
+    }
+    fn content_hits(&mut self, _: &str, _: &[String]) -> Result<Vec<String>, String> {
+        Ok(if self.hits {
+            vec!["old".into()]
+        } else {
+            vec![]
+        })
+    }
+    fn copy(&mut self, _: &str) -> Result<HostCopyRecord, String> {
+        Ok(HostCopyRecord {
+            device: 1,
+            inode: self.inode,
+            mode: self.mode,
+        })
+    }
+    fn set_copy_mode(
+        &mut self,
+        _: &str,
+        device: u64,
+        inode: u64,
+        mode: u32,
+    ) -> Result<u32, String> {
+        if (device, inode) != (1, self.inode) {
+            return Err("identity".into());
+        }
+        let old = self.mode;
+        self.mode = mode;
+        self.changes.push(mode);
+        Ok(old)
+    }
+}
+
+#[test]
+fn copy_execution_resume_restore_and_drift() {
+    use super::cortex_disable::*;
+    let inventory = DisableInventoryRecord {
+        schema_version: 1,
+        entries: vec![DisableEntryRecord {
+            id: "copy".into(),
+            entrypoint: super::cortex_inventory::EntrypointDisableRecord {
+                block_method: "mode".into(),
+                applicable_identities: "user".into(),
+                verify_method: "mode".into(),
+            },
+            kind: DisableEntryKind::ProgramCopy {
+                path: "~/copy".into(),
+                directory: false,
+            },
+        }],
+        protected_paths: vec![],
+        content_checks: vec![ContentCheckRecord {
+            path: "~/script".into(),
+            forbidden: vec!["old".into()],
+        }],
+        legacy_command_fragments: vec![],
+        migrated_since_unix: 1,
+        cortex_command_marker: "cortex".into(),
+    };
+    let probes = [("~/copy".into(), ("python".into(), "module".into()))]
+        .into_iter()
+        .collect();
+    let mut host = CopyHost {
+        mode: 0o755,
+        inode: 2,
+        hits: true,
+        ..Default::default()
+    };
+    let mut journal = MemoryDisableJournalRecord::default();
+    assert!(execute_disable(&inventory, &mut host, &mut journal, &probes).is_err());
+    assert!(host.changes.is_empty());
+    host.hits = false;
+    execute_disable(&inventory, &mut host, &mut journal, &probes).unwrap();
+    execute_disable(&inventory, &mut host, &mut journal, &probes).unwrap();
+    assert_eq!(host.changes, vec![0]);
+    assert_eq!(
+        journal.original("copy", "restrict").unwrap(),
+        Some(DisableOriginalRecord::Copy {
+            device: 1,
+            inode: 2,
+            mode: 0o755
+        })
+    );
+    host.inode = 3;
+    assert!(execute_disable(&inventory, &mut host, &mut journal, &probes).is_err());
+    assert!(restore(&inventory, &mut host, &mut journal).is_err());
+    host.inode = 2;
+    restore(&inventory, &mut host, &mut journal).unwrap();
+    restore(&inventory, &mut host, &mut journal).unwrap();
+    assert_eq!(host.changes, vec![0, 0o755]);
+}

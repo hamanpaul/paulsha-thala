@@ -20,7 +20,13 @@ fn run(case: &str) -> (direct_ctl::Fixture, std::process::Output) {
     fs::create_dir_all(root.join("backups")).unwrap();
     fs::create_dir_all(root.join("release")).unwrap();
     fs::write(old.join("bin/thala-core"), "").unwrap();
-    fs::write(old.join("bin/thala"), "").unwrap();
+    direct_ctl::executable(
+        &old.join("bin/thala"),
+        r##"#!/bin/sh
+printf 'old-program user=%s args=%s\n' "$USER" "$*" >> "$LOG"
+[ "$CASE" != restore-fail ]
+"##,
+    );
     fs::write(old.join("harness-versions.json"), "{}").unwrap();
     fs::write(
         old.join("builtin-release/manifest.json"),
@@ -41,7 +47,7 @@ fn run(case: &str) -> (direct_ctl::Fixture, std::process::Output) {
     )
     .unwrap();
     symlink("build-new", root.join("release/current")).unwrap();
-    fs::write(root.join("daemon.json"), format!(r#"{{"paths":{{"state_dir":"{0}","state_db":"{0}/state.db","release_root":"{0}/release"}}}}"#, root.display())).unwrap();
+    fs::write(root.join("daemon.json"), format!(r#"{{"paths":{{"state_dir":"{0}","state_db":"{0}/state.db","release_root":"{0}/release","program_root":"{0}/program"}}}}"#, root.display())).unwrap();
     fs::write(root.join("runtime-upgrade.json"), format!(r#"{{"previous_runtime":"{OLD}","runtime":"{NEW}","image":"i","image_id":"i","backup":"b.sqlite","previous_release":"r","drain_owned":{},"drain_opened_seq":7,"force":false,"created_unix":1}}"#, case != "unowned")).unwrap();
     let db = rusqlite::Connection::open(root.join("state.db")).unwrap();
     db.execute_batch("CREATE TABLE dispatch_gates (reason TEXT, origin TEXT, opened_seq INTEGER, closed_seq INTEGER); INSERT INTO dispatch_gates VALUES ('drain', 'upgrade', 9, NULL);").unwrap();
@@ -58,11 +64,15 @@ fn run(case: &str) -> (direct_ctl::Fixture, std::process::Output) {
         fs::remove_file(runtimes.join(OLD).join("export.json")).unwrap();
     }
     direct_ctl::executable(
+        &root.join("fakebin/systemctl"),
+        "#!/bin/sh\necho inactive\nexit 3\n",
+    );
+    direct_ctl::executable(
         &root.join("ctl"),
         r##"#!/bin/sh
  echo "$*" >> "$LOG"
  case "$*" in
- 'restore-backup '*) echo "restore-root=$THALA_RESTORE_PROGRAM_ROOT user=$USER" >> "$LOG"; [ "$CASE" != restore-fail ] || exit 4;;
+ 'restore-backup '*) echo "restore-root=$THALA_RESTORE_PROGRAM_ROOT user=$USER" >> "$LOG"; exec bash "$REAL_CTL" "$@";;
  'up --resume-fresh') if [ "$CASE" != bad-release ]; then ln -sfn build-1234567890abcdef "$RELEASE/current"; fi;;
  'exec drain status --json') echo '{"gates":[{"reason":"drain","origin":"upgrade","closed_seq":null,"opened_seq":9}]}' ;;
  esac
@@ -87,7 +97,16 @@ if [[ "$CASE" == retry ]]; then thala_ctl_direct_rollback_runtime; else exit "$r
         .arg("-c")
         .arg(script)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", format!("{}/fakebin:/usr/bin:/bin", root.display()))
+        .env("THALA_HOST_ROOT", root)
+        .env("THALA_DIRECT_RUN_DIR", root.join("run"))
+        .env(
+            "REAL_CTL",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/container/thala-ctl"
+            ),
+        )
         .env("HOME", root)
         .env("THALA_CTL", root.join("ctl"))
         .env("THALA_DIRECT_RUNTIMES", &runtimes)
@@ -117,6 +136,11 @@ fn rollback_success_and_safety() {
             log.contains("restore-backup b.sqlite --accept-loss"),
             "{log}"
         );
+        assert!(
+            log.contains("old-program user=operator args=volume restore-backup"),
+            "{log}"
+        );
+        assert!(!f.calls().contains("volume restore-backup"));
         assert!(log.contains(&format!(
             "restore-root={}/runtimes/{OLD}/thala user=operator",
             f.tmp.path().display()

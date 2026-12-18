@@ -29,6 +29,8 @@ fn command(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
         .arg(repo)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .output()
         .map_err(|e| e.to_string())
 }

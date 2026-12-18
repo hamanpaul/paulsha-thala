@@ -310,3 +310,75 @@ fn completed_ref_resume_rejects_recreated_ref() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn git_port_observes_prunable_worktree_and_independent_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let tree = dir.path().join("tree");
+    let clone = dir.path().join("clone");
+    std::fs::create_dir(&repo).unwrap();
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run(&repo, &["init", "-q"]);
+    run(&repo, &["commit", "--allow-empty", "-qm", "fixture"]);
+    let oid = run(&repo, &["rev-parse", "HEAD"]);
+    run(
+        &repo,
+        &["worktree", "add", "--detach", tree.to_str().unwrap()],
+    );
+    std::fs::remove_dir_all(&tree).unwrap();
+    run(
+        &repo,
+        &[
+            "clone",
+            "--no-hardlinks",
+            "-q",
+            repo.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    let port = CommandGitPort;
+    let trees = port.worktrees(&repo).unwrap();
+    let registration = trees
+        .iter()
+        .find(|entry| {
+            entry
+                .lines()
+                .any(|line| line.strip_prefix("worktree ") == tree.to_str())
+        })
+        .unwrap();
+    assert!(registration
+        .lines()
+        .any(|line| line.starts_with("prunable ")));
+    assert!(registration
+        .lines()
+        .any(|line| line == format!("HEAD {oid}")));
+    assert_eq!(port.heads(&clone).unwrap().len(), 1);
+    assert_eq!(port.clone_unreachable_count(&clone, &oid).unwrap(), 0);
+    assert!(port.status_empty(&clone).unwrap());
+    std::fs::write(clone.join("untracked"), "fixture").unwrap();
+    assert!(!port.status_empty(&clone).unwrap());
+    run(&clone, &["stash", "push", "-u", "-q"]);
+    assert_eq!(port.stash_count(&clone).unwrap(), 1);
+}

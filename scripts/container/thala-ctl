@@ -6,7 +6,7 @@ THALA_CTL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=thala-ctl.d/common.sh
 . "$THALA_CTL_DIR/thala-ctl.d/common.sh"
 for thala_ctl_file in "$THALA_CTL_DIR"/thala-ctl.d/*.sh; do
-  if [[ "${thala_ctl_file##*/}" == "direct.sh" || "${thala_ctl_file##*/}" == "upgrade-runtime.sh" ]]; then
+  if [[ "${thala_ctl_file##*/}" == "direct.sh" || "${thala_ctl_file##*/}" == "upgrade-runtime.sh" || "${thala_ctl_file##*/}" == "rollback-runtime.sh" ]]; then
     thala_ctl_base="${thala_ctl_file##*/}"
   else
     thala_ctl_base="$(basename "$thala_ctl_file")"

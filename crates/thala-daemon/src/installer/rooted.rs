@@ -1104,7 +1104,7 @@ mod in_directory_surface {
             Err(InstallerError::OutsideRoot)
         ));
         fs::create_dir(ws.join("locked")).unwrap();
-        fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0o0)).unwrap();
         let locked = root.observe("workspace/locked", true).unwrap().unwrap();
         assert_eq!(locked.mode, 0);
         if fs::read_dir(ws.join("locked")).is_err() {

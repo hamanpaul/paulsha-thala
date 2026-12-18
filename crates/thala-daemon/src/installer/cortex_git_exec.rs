@@ -6,6 +6,17 @@ use std::process::Command;
 pub trait GitPort {
     fn ref_oid(&self, repo: &Path, name: &str) -> Result<Option<String>, String>;
     fn delete_ref(&self, repo: &Path, name: &str, old_oid: &str) -> Result<(), String>;
+    fn worktrees(&self, repo: &Path) -> Result<Vec<String>, String>;
+    fn heads(&self, repo: &Path) -> Result<Vec<(String, String)>, String>;
+    fn status_empty(&self, repo: &Path) -> Result<bool, String>;
+    fn stash_count(&self, repo: &Path) -> Result<usize, String>;
+    fn clone_unreachable_count(&self, repo: &Path, oid: &str) -> Result<usize, String>;
+    fn main_unreachable_count(
+        &self,
+        repo: &Path,
+        oid: &str,
+        excluded: &[String],
+    ) -> Result<usize, String>;
 }
 
 /// 使用 Git 命令列實作的 adapter。
@@ -22,11 +33,94 @@ fn command(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
         .map_err(|e| e.to_string())
 }
 
+fn valid_oid(oid: &str) -> bool {
+    oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn valid_ref(name: &str) -> bool {
     name.starts_with("refs/") && !name.starts_with("refs/-")
 }
 
+fn output(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let result = command(repo, args)?;
+    if !result.status.success() {
+        return Err("Git 觀察失敗".into());
+    }
+    String::from_utf8(result.stdout).map_err(|e| e.to_string())
+}
+
+fn count(repo: &Path, args: &[&str]) -> Result<usize, String> {
+    output(repo, args)?
+        .trim()
+        .parse()
+        .map_err(|_| "Git 計數錯誤".into())
+}
+
 impl GitPort for CommandGitPort {
+    fn worktrees(&self, repo: &Path) -> Result<Vec<String>, String> {
+        Ok(output(repo, &["worktree", "list", "--porcelain"])?
+            .split("\n\n")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn heads(&self, repo: &Path) -> Result<Vec<(String, String)>, String> {
+        output(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads/",
+            ],
+        )?
+        .lines()
+        .map(|line| {
+            let (name, oid) = line.split_once(' ').ok_or("head 格式錯誤")?;
+            Ok((name.to_owned(), oid.to_owned()))
+        })
+        .collect()
+    }
+
+    fn status_empty(&self, repo: &Path) -> Result<bool, String> {
+        Ok(output(repo, &["status", "--porcelain"])?.is_empty())
+    }
+
+    fn stash_count(&self, repo: &Path) -> Result<usize, String> {
+        Ok(output(repo, &["stash", "list", "--format=%H"])?
+            .lines()
+            .count())
+    }
+
+    fn clone_unreachable_count(&self, repo: &Path, oid: &str) -> Result<usize, String> {
+        if !valid_oid(oid) {
+            return Err("OID 錯誤".into());
+        }
+        count(repo, &["rev-list", "--count", oid, "--not", "--remotes"])
+    }
+
+    fn main_unreachable_count(
+        &self,
+        repo: &Path,
+        oid: &str,
+        excluded: &[String],
+    ) -> Result<usize, String> {
+        if !valid_oid(oid) || excluded.iter().any(|name| !valid_ref(name)) {
+            return Err("ref 或 OID 錯誤".into());
+        }
+        output(repo, &["cat-file", "-e", oid])?;
+        let exclusions: Vec<String> = excluded
+            .iter()
+            .map(|name| format!("--exclude={name}"))
+            .collect();
+        let mut args = vec!["rev-list", "--count", oid, "--not"];
+        for group in ["--branches", "--remotes", "--tags"] {
+            args.extend(exclusions.iter().map(String::as_str));
+            args.push(group);
+        }
+        count(repo, &args)
+    }
+
     fn ref_oid(&self, repo: &Path, name: &str) -> Result<Option<String>, String> {
         if !valid_ref(name) {
             return Err("ref 名稱錯誤".into());

@@ -58,12 +58,27 @@ pub enum CloneVerdict {
 #[derive(Debug, Clone)]
 pub struct CloneFacts {
     pub path_fields: Option<Vec<String>>,
-    pub heads: Option<Vec<bool>>,
+    pub heads: Option<Vec<CloneHeadFacts>>,
     pub status_empty: Option<bool>,
     pub stash_count: Option<usize>,
 }
+#[derive(Debug, Clone)]
+pub struct CloneHeadFacts {
+    pub ref_name: String,
+    pub oid: String,
+    pub sources: Option<Vec<CloneReachabilityFacts>>,
+}
+#[derive(Debug, Clone)]
+pub enum CloneReachabilityFacts {
+    MainRef(String),
+    RemoteRef(String),
+}
 /// 缺少任一觀察事實時拒絕判定。
-pub fn judge_clone(f: &CloneFacts) -> Result<CloneVerdict, &'static str> {
+pub fn judge_clone(
+    f: &CloneFacts,
+    record: &GitRecord,
+    common_dir: &str,
+) -> Result<CloneVerdict, &'static str> {
     let (Some(fields), Some(heads), Some(clean), Some(stashes)) =
         (&f.path_fields, &f.heads, f.status_empty, f.stash_count)
     else {
@@ -78,7 +93,42 @@ pub fn judge_clone(f: &CloneFacts) -> Result<CloneVerdict, &'static str> {
     }) {
         reasons.push(CloneReason::MissingEvidence);
     }
-    if heads.iter().any(|v| !v) {
+    let mut names = HashSet::new();
+    let mut unreachable = false;
+    for head in heads {
+        if !head.ref_name.starts_with("refs/heads/")
+            || head.ref_name.len() <= "refs/heads/".len()
+            || !oid(&head.oid)
+            || !names.insert(&head.ref_name)
+        {
+            return Err("head 身分錯誤");
+        }
+        let sources = head.sources.as_ref().ok_or("缺少 head 可達性觀察")?;
+        let mut reachable = false;
+        for source in sources {
+            match source {
+                CloneReachabilityFacts::MainRef(name)
+                    if name.starts_with("refs/") && name.len() > 5 =>
+                {
+                    if !record
+                        .refs
+                        .iter()
+                        .any(|r| r.common_dir == common_dir && r.ref_name == *name)
+                    {
+                        reachable = true;
+                    }
+                }
+                CloneReachabilityFacts::RemoteRef(name)
+                    if name.starts_with("refs/remotes/") && name.len() > "refs/remotes/".len() =>
+                {
+                    reachable = true
+                }
+                _ => return Err("可達來源錯誤"),
+            }
+        }
+        unreachable |= !reachable;
+    }
+    if unreachable {
         reasons.push(CloneReason::UnreachableHead);
     }
     if !clean {
@@ -250,7 +300,9 @@ pub fn plan(
     }
     for c in &record.clones {
         let matches: Vec<_> = facts.clones.iter().filter(|f| f.id == c.id).collect();
-        if matches.len() != 1 || judge_clone(&matches[0].facts)? != CloneVerdict::Eligible {
+        if matches.len() != 1
+            || judge_clone(&matches[0].facts, record, &c.common_dir)? != CloneVerdict::Eligible
+        {
             return Err("clone 不符合條件");
         }
     }

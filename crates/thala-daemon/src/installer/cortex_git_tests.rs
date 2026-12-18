@@ -1,20 +1,35 @@
 use super::cortex_git::*;
 
+fn head(reachable: bool) -> CloneHeadFacts {
+    CloneHeadFacts {
+        ref_name: "refs/heads/topic".into(),
+        oid: "a".repeat(40),
+        sources: Some(if reachable {
+            vec![CloneReachabilityFacts::MainRef("refs/heads/main".into())]
+        } else {
+            vec![]
+        }),
+    }
+}
+
 #[test]
 fn c9_clone_retained_unless_all_conditions() {
     let mut facts = CloneFacts {
         path_fields: Some(vec!["worktree".into()]),
-        heads: Some(vec![true]),
+        heads: Some(vec![head(true)]),
         status_empty: Some(true),
         stash_count: Some(0),
     };
-    assert_eq!(judge_clone(&facts).unwrap(), CloneVerdict::Eligible);
+    assert_eq!(
+        judge_clone(&facts, &fixture().0, "/tmp/repo/.git").unwrap(),
+        CloneVerdict::Eligible
+    );
     facts.path_fields = Some(vec![]);
-    facts.heads = Some(vec![false]);
+    facts.heads = Some(vec![head(false)]);
     facts.status_empty = Some(false);
     facts.stash_count = Some(1);
     assert_eq!(
-        judge_clone(&facts).unwrap(),
+        judge_clone(&facts, &fixture().0, "/tmp/repo/.git").unwrap(),
         CloneVerdict::Retain(vec![
             CloneReason::MissingEvidence,
             CloneReason::UnreachableHead,
@@ -23,7 +38,7 @@ fn c9_clone_retained_unless_all_conditions() {
         ])
     );
     facts.status_empty = None;
-    assert!(judge_clone(&facts).is_err());
+    assert!(judge_clone(&facts, &fixture().0, "/tmp/repo/.git").is_err());
 }
 
 fn fixture() -> (GitRecord, GitFacts) {
@@ -73,7 +88,7 @@ fn fixture() -> (GitRecord, GitFacts) {
                 id: "c".into(),
                 facts: CloneFacts {
                     path_fields: Some(vec!["worktree".into()]),
-                    heads: Some(vec![true]),
+                    heads: Some(vec![head(true)]),
                     status_empty: Some(true),
                     stash_count: Some(0),
                 },
@@ -142,7 +157,7 @@ fn clone_conditions_and_missing_facts() {
             f.path_fields = Some(vec![]);
         }
         if mask & 2 != 0 {
-            f.heads = Some(vec![false]);
+            f.heads = Some(vec![head(false)]);
         }
         if mask & 4 != 0 {
             f.status_empty = Some(false);
@@ -150,7 +165,7 @@ fn clone_conditions_and_missing_facts() {
         if mask & 8 != 0 {
             f.stash_count = Some(1);
         }
-        let result = judge_clone(&f).unwrap();
+        let result = judge_clone(&f, &fixture().0, "/tmp/repo/.git").unwrap();
         if mask == 0 {
             assert_eq!(result, CloneVerdict::Eligible);
         } else if let CloneVerdict::Retain(reasons) = result {
@@ -161,13 +176,13 @@ fn clone_conditions_and_missing_facts() {
     }
     let mut f = base.clone();
     f.path_fields = None;
-    assert!(judge_clone(&f).is_err());
+    assert!(judge_clone(&f, &fixture().0, "/tmp/repo/.git").is_err());
     f = base.clone();
     f.heads = None;
-    assert!(judge_clone(&f).is_err());
+    assert!(judge_clone(&f, &fixture().0, "/tmp/repo/.git").is_err());
     f = base.clone();
     f.stash_count = None;
-    assert!(judge_clone(&f).is_err());
+    assert!(judge_clone(&f, &fixture().0, "/tmp/repo/.git").is_err());
 }
 #[test]
 fn mirror_slug_and_strict_format() {
@@ -214,4 +229,39 @@ fn noncanonical_protected_paths_stop_plan() {
             "{protected}"
         );
     }
+}
+
+#[test]
+fn clone_reachability_excludes_deleted_refs_and_requires_each_observation() {
+    let (record, mut facts) = fixture();
+    let head = CloneHeadFacts {
+        ref_name: "refs/heads/topic".into(),
+        oid: "a".repeat(40),
+        sources: Some(vec![CloneReachabilityFacts::MainRef(
+            "refs/heads/topic".into(),
+        )]),
+    };
+    facts.clones[0].facts.heads = Some(vec![head.clone()]);
+    assert!(plan(&record, &facts, &[]).is_err());
+    facts.clones[0].facts.heads.as_mut().unwrap()[0].sources =
+        Some(vec![CloneReachabilityFacts::MainRef(
+            "refs/heads/main".into(),
+        )]);
+    assert!(plan(&record, &facts, &[]).is_ok());
+    facts.clones[0].facts.heads.as_mut().unwrap()[0].sources =
+        Some(vec![CloneReachabilityFacts::RemoteRef(
+            "refs/remotes/origin/main".into(),
+        )]);
+    assert!(plan(&record, &facts, &[]).is_ok());
+    facts.clones[0]
+        .facts
+        .heads
+        .as_mut()
+        .unwrap()
+        .push(CloneHeadFacts {
+            ref_name: "refs/heads/other".into(),
+            sources: None,
+            ..head
+        });
+    assert!(plan(&record, &facts, &[]).is_err());
 }

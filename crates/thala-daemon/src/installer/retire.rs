@@ -223,6 +223,11 @@ pub fn select_readback_samples(
             .then_with(|| a.claim_id.cmp(&b.claim_id))
             .then_with(|| a.ship_ref.cmp(&b.ship_ref))
     });
+    let count = if sorted.iter().any(|c| c.ship_ref.is_some()) {
+        count.max(1)
+    } else {
+        count
+    };
     let mut samples = sorted.iter().take(count).cloned().collect::<Vec<_>>();
     if !samples.is_empty() && !samples.iter().any(|c| c.ship_ref.is_some()) {
         if let Some(ship) = sorted.iter().find(|c| c.ship_ref.is_some()) {

@@ -115,6 +115,16 @@ fn preservation_checks() {
     }
 }
 #[test]
+fn zero_count_still_reads_a_ship_claim() {
+    let candidates = vec![ReadbackCandidateRecord {
+        claim_id: "claim".into(),
+        ship_ref: Some("ship".into()),
+    }];
+    let samples = select_readback_samples(&candidates, "run-id", 0);
+    assert_eq!(samples, candidates);
+    assert!(!judge_readback(&samples, &[]).passed);
+}
+#[test]
 fn readback_and_gates() {
     let candidates: Vec<_> = (0..20)
         .map(|i| ReadbackCandidateRecord {

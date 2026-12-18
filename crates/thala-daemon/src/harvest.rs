@@ -176,19 +176,35 @@ impl From<PlannerPlanError> for PlannerAdoptionFailure {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum PlannerResumeError {
+    Facts(io::Error),
+    Adoption(PlannerAdoptionFailure),
+}
+
+impl std::fmt::Display for PlannerResumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Facts(error) => error.fmt(f),
+            Self::Adoption(error) => error.fmt(f),
+        }
+    }
+}
+
+impl From<PlannerPlanError> for PlannerResumeError {
+    fn from(error: PlannerPlanError) -> Self {
+        Self::Adoption(error.into())
+    }
+}
+
 /// Replay planner adoption after a harvest committed but a later plan write was interrupted.
 pub(crate) fn resume_planner_adoptions(
     connection: &Connection,
     git: &thala_git::cli::GitCli,
     claim: &thala_domain::ids::ClaimId,
-) -> Result<bool, PlannerAdoptionFailure> {
-    let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(|error| {
-        PlannerAdoptionFailure {
-            job: None,
-            cause: PlannerAdoptionCause::Adoption,
-            detail: store_error(error),
-        }
-    })?;
+) -> Result<bool, PlannerResumeError> {
+    let facts = thala_store::facts::load_claim_facts(connection, claim)
+        .map_err(|error| PlannerResumeError::Facts(store_error(error)))?;
     let mut changed = false;
     for job in &facts.jobs {
         if job.persona != thala_domain::persona::Persona::Planner
@@ -211,11 +227,11 @@ pub(crate) fn resume_planner_adoptions(
         };
         // A pending review is a normal state. Only real content conflicts fail.
         changed |= adopt_planner_plan(connection, &facts, plan, git).map_err(|error| {
-            PlannerAdoptionFailure {
+            PlannerResumeError::Adoption(PlannerAdoptionFailure {
                 job: Some(job.r#ref.clone()),
                 cause: PlannerAdoptionCause::Adoption,
                 detail: store_error(error),
-            }
+            })
         })?;
     }
     Ok(changed)
@@ -3589,12 +3605,7 @@ mod tests {
         let git = thala_git::cli::GitCli::open(dir.path()).unwrap();
         let failure =
             resume_planner_adoptions(&connection, &git, &ClaimId::from("missing")).unwrap_err();
-        assert_eq!(failure.cause, PlannerAdoptionCause::Adoption);
-        assert_eq!(failure.job, None);
-        let message = failure.to_string();
-        let error: io::Error = failure.into();
-        assert_eq!(error.kind(), io::ErrorKind::Other);
-        assert_eq!(error.to_string(), message);
+        assert!(matches!(failure, PlannerResumeError::Facts(_)));
     }
 
     fn m5_t0_pfix_worktree_observation_fixture() -> (Connection, LaunchRecord) {
@@ -5263,6 +5274,9 @@ mod tests {
             .unwrap();
 
         let failure = resume_planner_adoptions(&connection, &git_cli, &facts.claim.id).unwrap_err();
+        let PlannerResumeError::Adoption(failure) = failure else {
+            panic!("expected adoption failure")
+        };
         assert_eq!(failure.cause, PlannerAdoptionCause::Adoption);
         assert_eq!(failure.job, Some(persisted_job.r#ref.clone()));
         let message = failure.to_string();

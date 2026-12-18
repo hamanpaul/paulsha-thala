@@ -132,6 +132,17 @@ fn facts_load_failure_records_error() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     };
+    let first_derived_unix = view.derived_unix;
+    let view = loop {
+        let view = thala_store::facts::load_derived_view(&connection, &claim)
+            .unwrap()
+            .unwrap();
+        if view.derived_unix > first_derived_unix {
+            break view;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    };
     let errors = view.rendered.projection_errors.unwrap();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].code, "facts_unavailable");

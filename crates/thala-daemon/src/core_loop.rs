@@ -480,7 +480,14 @@ fn run_tick_with_timing(
             return Ok(());
         }
         if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
-            persist_planner_adoption_failure_view(connection, &claim.id, now, &error)?;
+            match error {
+                crate::harvest::PlannerResumeError::Facts(error) => {
+                    persist_facts_unavailable_view(connection, &claim.id, now, &error)?
+                }
+                crate::harvest::PlannerResumeError::Adoption(error) => {
+                    persist_planner_adoption_failure_view(connection, &claim.id, now, &error)?
+                }
+            }
         }
     }
     Ok(())
@@ -718,7 +725,14 @@ fn process_claim(
     let adopted = match crate::harvest::resume_planner_adoptions(connection, git, claim) {
         Ok(adopted) => adopted,
         Err(error) => {
-            persist_planner_adoption_failure_view(connection, claim, now, &error)?;
+            match error {
+                crate::harvest::PlannerResumeError::Facts(error) => {
+                    persist_facts_unavailable_view(connection, claim, now, &error)?
+                }
+                crate::harvest::PlannerResumeError::Adoption(error) => {
+                    persist_planner_adoption_failure_view(connection, claim, now, &error)?
+                }
+            }
             return Ok(());
         }
     };

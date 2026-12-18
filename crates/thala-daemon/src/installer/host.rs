@@ -440,10 +440,26 @@ impl Engine<'_> {
                             smoke_claim: None,
                             smoke_submitted: false,
                             smoke_done: false,
+                            deployment_sha256: None,
+                            smoke_submit_sha256: None,
                         });
                         self.save(&mut run)?;
                     }
                     let mut progress = run.install_progress.clone().expect("created above");
+                    let identity = self.target.deployment_identity()?;
+                    if progress.deployment_sha256.is_some()
+                        && progress.deployment_sha256 != identity
+                    {
+                        return Err(InstallerError::Adapter("部署身分與 journal 不符".into()));
+                    }
+                    if progress.deployment_sha256.is_none() && identity.is_some() {
+                        if progress.container_started {
+                            return Err(InstallerError::Adapter("部署身分與 journal 不符".into()));
+                        }
+                        progress.deployment_sha256 = identity;
+                        run.install_progress = Some(progress.clone());
+                        self.save(&mut run)?;
+                    }
                     // Revalidate ownership/key even when container_started was already journaled.
                     let key = self.target.install(&progress)?;
                     self.crash("12a_after_start_before_journal");
@@ -502,6 +518,19 @@ impl Engine<'_> {
                         self.save(&mut run)?;
                     }
                     self.crash("15_after_claim_id");
+                    let digest = self.target.prepare_smoke(&progress)?;
+                    if progress.smoke_submit_sha256.is_some()
+                        && progress.smoke_submit_sha256 != digest
+                    {
+                        return Err(InstallerError::Adapter(
+                            "smoke 提交內容與 journal 不符".into(),
+                        ));
+                    }
+                    if progress.smoke_submit_sha256.is_none() && digest.is_some() {
+                        progress.smoke_submit_sha256 = digest;
+                        run.install_progress = Some(progress.clone());
+                        self.save(&mut run)?;
+                    }
                     // One monotonic deadline for the whole step, started before submission.
                     let deadline = (self.now)() + Duration::from_secs(SMOKE_DEADLINE_SECONDS);
                     if !progress.smoke_submitted {
@@ -827,12 +856,30 @@ fn dispatch_with_target(
             }
             let legacy = FixtureLegacy::open(&root)?;
             let target = CtlTarget::from_environment(&state, environment)?;
+            let direct = if !dry
+                && target_override.is_none()
+                && environment
+                    .get("THALA_DEPLOYMENT")
+                    .is_some_and(|v| v == "direct")
+            {
+                Some(super::direct_target::DirectTarget::from_environment(
+                    &state,
+                    environment,
+                )?)
+            } else {
+                None
+            };
+            let selected: &dyn InstallTargetPort = target_override.unwrap_or_else(|| {
+                direct
+                    .as_ref()
+                    .map_or(&target as &dyn InstallTargetPort, |d| d)
+            });
             let mut engine = Engine {
                 state: state.clone(),
                 legacy_identity: legacy.identity(&root)?,
                 legacy_root: root,
                 legacy: &legacy,
-                target: target_override.unwrap_or(&target),
+                target: selected,
                 sleep: std::thread::sleep,
                 now: monotonic_now,
                 kill_seq: environment
@@ -848,10 +895,31 @@ fn dispatch_with_target(
                     let recorded: InstallerRunRecord = read_json(&journal)?;
                     if journal_binds_root(&recorded) {
                         engine.verify_target(&recorded)?;
+                        if let Some(progress) = &recorded.install_progress {
+                            if progress.deployment_sha256.is_some()
+                                && progress.deployment_sha256 != selected.deployment_identity()?
+                            {
+                                return Err(InstallerError::Adapter(
+                                    "部署身分與 journal 不符".into(),
+                                ));
+                            }
+                            if progress.container_started
+                                && progress.deployment_sha256.is_none()
+                                && direct.is_some()
+                            {
+                                return Err(InstallerError::Adapter(
+                                    "部署身分與 journal 不符".into(),
+                                ));
+                            }
+                        }
                     }
                 }
                 if target_override.is_none() && !dry {
-                    target.require_contract()?;
+                    if let Some(direct) = &direct {
+                        direct.require_contract()?;
+                    } else {
+                        target.require_contract()?;
+                    }
                 }
                 engine.execute_locked(recover, dry)
             }

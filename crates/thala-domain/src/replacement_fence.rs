@@ -135,6 +135,10 @@ pub struct InstallProgressRecord {
     pub smoke_claim: Option<ClaimId>,
     pub smoke_submitted: bool,
     pub smoke_done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoke_submit_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

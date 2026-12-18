@@ -40,6 +40,8 @@ fn progress() -> InstallProgressRecord {
         smoke_claim: Some(ClaimId::from("smoke")),
         smoke_submitted: false,
         smoke_done: false,
+        deployment_sha256: None,
+        smoke_submit_sha256: None,
     }
 }
 #[test]

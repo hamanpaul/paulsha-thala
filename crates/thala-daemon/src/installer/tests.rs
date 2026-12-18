@@ -565,6 +565,8 @@ fn c9_resume_after_kill_in_step_12_reaches_step_16_file_target() {
             smoke_claim: None,
             smoke_submitted: false,
             smoke_done: false,
+            deployment_sha256: None,
+            smoke_submit_sha256: None,
         };
         run.install_progress = Some(p.clone());
         e.save(&mut run).unwrap();
@@ -1236,4 +1238,115 @@ fn c9_adapter_refuses_internal_symlink_and_hardlink() {
             assert_eq!(fs::read(&sentinel).unwrap(), b"outside bytes");
         }
     }
+}
+
+#[test]
+fn deployment_identity_defaults_preserve_old_journal() {
+    let json = r#"{"installer_run_label":"old","container_started":false,"volume_set_key":null,"repo_seeded":false,"healthy":false,"smoke_claim":null,"smoke_submitted":false,"smoke_done":false}"#;
+    let progress: InstallProgressRecord = serde_json::from_str(json).unwrap();
+    assert_eq!(progress.deployment_sha256, None);
+    assert_eq!(progress.smoke_submit_sha256, None);
+    let serialized = serde_json::to_value(progress).unwrap();
+    assert!(serialized.get("deployment_sha256").is_none());
+    assert!(serialized.get("smoke_submit_sha256").is_none());
+}
+
+struct DigestTarget<'a> {
+    inner: &'a Target,
+    deployment: RefCell<String>,
+    smoke: RefCell<String>,
+    state: PathBuf,
+}
+impl InstallTargetPort for DigestTarget<'_> {
+    fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(Some(self.deployment.borrow().clone()))
+    }
+    fn prepare_smoke(&self, _: &InstallProgressRecord) -> Result<Option<String>, InstallerError> {
+        Ok(Some(self.smoke.borrow().clone()))
+    }
+    fn install(&self, p: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
+        let run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        assert_eq!(
+            run.install_progress.unwrap().deployment_sha256,
+            p.deployment_sha256
+        );
+        self.inner.install(p)
+    }
+    fn seed_repo(&self) -> Result<(), InstallerError> {
+        self.inner.seed_repo()
+    }
+    fn initialize_clean_state(&self) -> Result<(), InstallerError> {
+        self.inner.initialize_clean_state()
+    }
+    fn doctor_clean(&self) -> Result<bool, InstallerError> {
+        self.inner.doctor_clean()
+    }
+    fn health(&self) -> Result<bool, InstallerError> {
+        self.inner.health()
+    }
+    fn submit_smoke(&self, p: &InstallProgressRecord) -> Result<(), InstallerError> {
+        let run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        assert_eq!(
+            run.install_progress.unwrap().smoke_submit_sha256,
+            p.smoke_submit_sha256
+        );
+        self.inner.submit_smoke(p)
+    }
+    fn smoke_done(&self, p: &InstallProgressRecord) -> Result<bool, InstallerError> {
+        self.inner.smoke_done(p)
+    }
+    fn enable_intake(&self) -> Result<(), InstallerError> {
+        self.inner.enable_intake()
+    }
+}
+
+#[test]
+fn digest_target_journals_before_effects_and_rejects_changed_content() {
+    let (dir, legacy, target, _) = setup();
+    let state = dir.path().join("installer");
+    let direct = DigestTarget {
+        inner: &target,
+        deployment: RefCell::new("deployment".into()),
+        smoke: RefCell::new("smoke".into()),
+        state: state.clone(),
+    };
+    let mut e = engine(&state, &legacy, &target);
+    e.target = &direct;
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::InstallThala {
+        run = e.step(run).unwrap();
+    }
+    run = e.step(run).unwrap();
+    assert_eq!(
+        run.install_progress
+            .as_ref()
+            .unwrap()
+            .deployment_sha256
+            .as_deref(),
+        Some("deployment")
+    );
+    while run.step != InstallerStepKind::ProductionSmoke {
+        run = e.step(run).unwrap();
+    }
+    let mut mismatched = run.clone();
+    mismatched
+        .install_progress
+        .as_mut()
+        .unwrap()
+        .smoke_submit_sha256 = Some("different".into());
+    let stopped = e.step(mismatched).unwrap();
+    assert!(stopped.stopped.is_some());
+    assert!(!target
+        .calls
+        .borrow()
+        .iter()
+        .any(|c| c == "submit_smoke" || c == "enable"));
+    let done = e.step(run).unwrap();
+    assert_eq!(
+        done.install_progress
+            .unwrap()
+            .smoke_submit_sha256
+            .as_deref(),
+        Some("smoke")
+    );
 }

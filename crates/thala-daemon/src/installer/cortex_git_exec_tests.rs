@@ -188,3 +188,61 @@ fn ref_oid_rejects_revision_expressions() {
         assert!(CommandGitPort.ref_oid(dir.path(), name).is_err(), "{name}");
     }
 }
+
+#[test]
+fn git_ref_batch_rejects_changed_oid_before_deleting_anything() {
+    use super::cortex_git::{GitRecord, GitRefRecord};
+    use super::cortex_git_exec::execute_git;
+    use super::cortex_removal_exec::MemoryRemovalJournalRecord;
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["commit", "--allow-empty", "-qm", "fixture"]);
+    run(&["branch", "first"]);
+    run(&["branch", "second"]);
+    let oid = run(&["rev-parse", "HEAD"]);
+    let record = GitRecord {
+        schema_version: 1,
+        refs: ["first", "second"]
+            .iter()
+            .map(|name| GitRefRecord {
+                id: (*name).into(),
+                common_dir: dir.path().join(".git").to_str().unwrap().into(),
+                repo_slug: "fixture".into(),
+                ref_name: format!("refs/heads/{name}"),
+                oid: if *name == "second" {
+                    "1".repeat(40)
+                } else {
+                    oid.clone()
+                },
+                evidence: "fixture".into(),
+            })
+            .collect(),
+        worktrees: vec![],
+        clones: vec![],
+    };
+    assert!(execute_git(
+        &CommandGitPort,
+        &record,
+        &[],
+        &mut MemoryRemovalJournalRecord::default()
+    )
+    .is_err());
+    assert_eq!(run(&["rev-parse", "refs/heads/first"]), oid);
+    assert_eq!(run(&["rev-parse", "refs/heads/second"]), oid);
+}

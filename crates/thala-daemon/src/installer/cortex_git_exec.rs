@@ -200,3 +200,75 @@ pub fn verify_git_absent(
         clones: verify_absent_items(&clones),
     }
 }
+
+/// 執行僅含 ref 的固定清單；其他種類尚未支援時拒絕整批。
+pub fn execute_git(
+    port: &dyn GitPort,
+    record: &super::cortex_git::GitRecord,
+    protected: &[String],
+    journal: &mut dyn super::cortex_removal_exec::RemovalJournalPort,
+) -> Result<(), String> {
+    use super::cortex_git::{plan, GitFacts, GitOperationKind, GitRefFacts};
+    use super::cortex_removal::RemovalActionRecord;
+    if !record.worktrees.is_empty() || !record.clones.is_empty() {
+        return Err("尚未支援 worktree 或 clone 清單".into());
+    }
+    let action = RemovalActionRecord::Remove;
+    let mut refs = Vec::new();
+    for item in &record.refs {
+        let repo = Path::new(&item.common_dir);
+        let actual = port.ref_oid(repo, &item.ref_name)?;
+        let id = format!("git:delete_ref:{}", item.id);
+        let intent = journal.intent(&id, &action)?;
+        let completed = journal.completed(&id, &action)?;
+        if completed && actual.is_some() {
+            return Err("已刪除的 ref 再次出現".into());
+        }
+        let oid = if actual.is_none() && intent {
+            Some(item.oid.clone())
+        } else {
+            actual
+        };
+        let checked_out = port.worktrees(repo)?.iter().any(|tree| {
+            tree.lines()
+                .any(|line| line.strip_prefix("branch ") == Some(&item.ref_name))
+        });
+        refs.push(GitRefFacts {
+            id: item.id.clone(),
+            oid,
+            checked_out: Some(checked_out),
+        });
+    }
+    let facts = GitFacts {
+        refs,
+        worktrees: vec![],
+        clones: vec![],
+    };
+    let operations = plan(record, &facts, protected).map_err(str::to_owned)?;
+    for operation in operations {
+        if operation.kind != GitOperationKind::DeleteRef {
+            continue;
+        }
+        let item = record
+            .refs
+            .iter()
+            .find(|item| item.id == operation.id)
+            .ok_or("ref 不存在")?;
+        let id = format!("git:delete_ref:{}", item.id);
+        if journal.completed(&id, &action)? {
+            continue;
+        }
+        let previous_intent = journal.intent(&id, &action)?;
+        let actual = port.ref_oid(Path::new(&item.common_dir), &item.ref_name)?;
+        match actual.as_deref() {
+            Some(oid) if oid == item.oid => {
+                journal.record_intent(&id, &action)?;
+                port.delete_ref(Path::new(&item.common_dir), &item.ref_name, &item.oid)?;
+            }
+            None if previous_intent => (),
+            _ => return Err("ref 已變動".into()),
+        }
+        journal.record_completed(&id, &action)?;
+    }
+    Ok(())
+}

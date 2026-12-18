@@ -157,3 +157,34 @@ fn verification_reports_each_category_separately() {
         .as_ref()
         .unwrap());
 }
+
+#[test]
+fn ref_oid_rejects_revision_expressions() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["commit", "--allow-empty", "-qm", "fixture"],
+        vec!["branch", "fixture"],
+    ] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .status()
+            .unwrap()
+            .success());
+    }
+    for name in [
+        "refs/heads/fixture~0",
+        "refs/heads/fixture^{}",
+        "refs/heads/fixture@{0}",
+    ] {
+        assert!(CommandGitPort.ref_oid(dir.path(), name).is_err(), "{name}");
+    }
+}

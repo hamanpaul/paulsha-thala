@@ -116,7 +116,7 @@ thala_ctl_up_body() {
       docker volume create --label "thala.installer-run=${run_label}" "$volume" >/dev/null
     fi
   done < <(thala_ctl_volumes)
-  for volume in skills config; do thala_ctl_stable_dir "$THALA_HOST_ROOT/$volume"; done
+  for volume in skills config monitor-consumer; do thala_ctl_stable_dir "$THALA_HOST_ROOT/$volume"; done
   thala_ctl_stable_dir "$THALA_HOST_ROOT/creds" 0700
   chmod 0700 "$THALA_HOST_ROOT/creds"
   if docker inspect "$THALA_CONTAINER" >/dev/null 2>&1; then

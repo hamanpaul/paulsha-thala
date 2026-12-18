@@ -1183,6 +1183,41 @@ class C6Tests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == 'posix', 'host thala-ctl requires bash on Linux')
+class ConsumerMountTests(unittest.TestCase):
+    def test_mount_and_up_directory_safety(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory(prefix="thala-consumer-") as directory:
+            host = Path(directory) / "host"
+            host.mkdir()
+            script = r'''set -eu
+source "$REPO/scripts/container/thala-ctl.d/common.sh"
+source "$REPO/scripts/container/thala-ctl.d/up.sh"
+thala_ctl_preflight_check() { :; }
+thala_ctl_disk_guard_check() { :; }
+thala_ctl_refuse_9p() { :; }
+thala_ctl_refuse_test_image() { :; }
+thala_ctl_volumes() { :; }
+thala_ctl_wait_healthy() { :; }
+thala_ctl_read_volume_key() { printf 'key\ncomplete\n'; }
+docker() { if [[ "$1" == inspect ]]; then return 1; fi; return 0; }
+thala_ctl_mount_args
+printf '%s\n' "${THALA_CTL_MOUNT_ARGS[@]}"
+thala_ctl_up_body --fresh --installer-run fixture
+'''
+            env = {"PATH": os.environ["PATH"], "REPO": str(root),
+                   "THALA_HOST_ROOT": str(host), "THALA_IMAGE": "fixture",
+                   "THALA_CONTAINER": "fixture"}
+            result = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"type=bind,src={host}/monitor-consumer,dst=/run/thala-consumer", result.stdout.splitlines())
+            self.assertEqual((host / "monitor-consumer").stat().st_mode & 0o777, 0o755)
+            (host / "monitor-consumer").rmdir()
+            (host / "monitor-consumer").symlink_to(host / "skills", target_is_directory=True)
+            result = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("symlink", result.stdout + result.stderr)
+
+
 class UpgradeTests(unittest.TestCase):
     # Removing --resume-fresh (or the original installer label) breaks a real
     # thala-ctl up parser after the old container has already been removed.

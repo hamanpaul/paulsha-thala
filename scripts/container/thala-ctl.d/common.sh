@@ -115,6 +115,7 @@ thala_ctl_mount_args() {
     --mount "type=volume,src=thala-git,dst=/git"
     --mount "type=volume,src=thala-claim,dst=/claim"
     --mount "type=volume,src=thala-releases,dst=/releases"
+    --mount "type=bind,src=${THALA_HOST_ROOT}/monitor-consumer,dst=/run/thala-consumer"
     --mount "type=bind,src=${THALA_HOST_ROOT}/skills,dst=/skills,readonly"
     --mount "type=bind,src=${THALA_HOST_ROOT}/creds,dst=/run/thala-cred-src,readonly"
     --mount "type=bind,src=${THALA_HOST_ROOT}/config,dst=/etc/thala,readonly"

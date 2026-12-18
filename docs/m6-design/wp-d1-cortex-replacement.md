@@ -8,7 +8,7 @@
 
 r7 修訂（owner 2026-12-16）：交接主機為 gb10（Q25），9900X 留給 serialwrap，不在範圍。正式直接部署採非 root 同 UID，由 owner 帳號（UID 1000）執行並使用 user 層 systemd（Q30～Q32）；A-INT 在 gb10 為獨立 instance。§3～§7 的盤點修訂進度與證據界線見下方 r8 修訂。
 
-r8 修訂（12-17）：§3～§7 改為 gb10 實況，依 12-16 唯讀盤點、主控補查與 12-17 查證；另一台主機的主機事實在各節以「另一台主機（r1～r6）」保留出處，契約文字不變。本次完成 §3～§4，§5～§7 由同一修訂的第二張文件卡完成。
+r8 修訂（12-17）：§3～§7 改為 gb10 實況，依 12-16 唯讀盤點、主控補查與 12-17 查證；另一台主機的主機事實在各節以「另一台主機（r1～r6）」保留出處，契約文字不變。本次已完成 §3～§7。
 
 r6 以 [r5](<編排目錄>/m6/design/WP-D1-r5.md) 為基稿，只處理[第 5 輪審查](<編排目錄>/m6/design/WP-D1-review5.md)的 D7～D10 與「可以刪的」。owner 2026-12-05 的四項裁決維持不變。
 
@@ -506,12 +506,14 @@ kind
 
 symlink 項目另記錄連結本身的身分與目標字串。目錄項目包含經審查的子項目清冊。adapter 不得把共用父目錄當成遞迴刪除捷徑。
 
+**gb10 需要的清單欄位。** 文件層 `protected_paths` 固定保留路徑；子清冊的 `container` 區分 `venv_package` 與 `repo_untracked`，種類另支援 `socket` 與 `empty_directory`，`vanishes_on_stop` 記錄停止時可能自行消失的項目。目錄子項目核對採「可少不可多」：依 journal 可解釋的缺席可接受，新增子項目則停止。第 2 步設為 mode 000 的項目，刪除前依停用紀錄恢復擁有者權限並核對身分。`d1adapter-fmt` 實作欄位與格式，`d1adapter-a` 實作刪除計畫及子清冊核對，`d1adapter-b` 實作權限恢復與精確刪除、續跑。
+
 第 10 步之前：
 
 1. 完成全部入列項目的歸屬與使用者查證。
 2. 固定清單內容與 digest。
 3. 把清單 digest、installer source tree 與部署身分寫入 journal。
-4. 讓 owner 對最終固定清單的簽核綁定這份清單。
+4. 讓 owner 對最終固定清單的一次簽核綁定這份清單（Q37）。
 
 第 2～4 步停用會移除或替換的連結及入口，必須在首次停用前完成上述清單綁定。停用的意圖與結果按 §7.2 記錄；這些項目仍由第 10～11 步核對。
 
@@ -530,6 +532,22 @@ watcher 的未完成工作依 §4.4.1 單獨記錄，不阻擋無相依項目的
 - 只能續做原清單中尚未完成的項目。
 
 ### 5.2 user 單元候選
+
+**gb10（r8）**
+
+gb10 的使用者均為 user 層 systemd；依 §4.1 的 unit、timer 指向與 12-16 盤點確認歸屬。入列前須完成停止、停用、writer 消失與復活探測。
+
+| 相對於 `~/.config/systemd/user/` | 證據與處置 |
+|---|---|
+| `cortex-manager.service` | manager 服務檔，08-27。 |
+| `cortex-manager.timer` | manager timer，08-27。 |
+| `cortex-monitor.service` | monitor 服務檔，08-27。 |
+| `default.target.wants/cortex-monitor.service` | 08-21 啟動連結；第 2 步 disable 移除，依 §7.2 記錄。 |
+| `timers.target.wants/cortex-manager.timer` | 08-21 啟動連結；第 2 步 disable 移除，依 §7.2 記錄。 |
+
+gb10 沒有 drop-in；hippo、conventions、demo 單元及其連結在 gb10 不存在，屬另一台主機 r1 紀錄。`/run/user/1000/systemd/units/invocation:*` 是 systemd 執行期連結，不入列。兩個 wants 父目錄保留。
+
+另一台主機（r1～r6）紀錄，gb10 不適用。
 
 以下每列都是獨立項目。歸屬來自 §4.1 的 `ExecStart`、timer 指向與 drop-in。使用者是 systemd。入列條件是停止、停用、writer 消失與復活探測通過。
 
@@ -559,6 +577,12 @@ watcher 的未完成工作依 §4.4.1 單獨記錄，不阻擋無相依項目的
 
 ### 5.3 system 單元候選
 
+**gb10（r8）**
+
+gb10 不存在 system 層 cortex 單元；全部操作使用 owner 帳號與 user 層 systemd，不需 root。另一台主機 r1 的 system 單元紀錄不適用於 gb10。
+
+另一台主機（r1～r6）紀錄，gb10 不適用。
+
 根目錄是 `/etc/systemd/system/`。r1 已由檔名與 `ExecStart` 確認以下十一個檔案：
 
 ```text
@@ -578,6 +602,34 @@ cortex-gate-job-jit@.service
 每個範本的實例、drop-in、alias 與 wants 連結仍須具名列出。無法存取 systemd bus 時，不得把「只看到範本檔」解讀為「沒有實例」。
 
 ### 5.4 程式與狀態候選
+
+**gb10（r8）**
+
+12-16 盤點與 12-17 查證只讀檔名及 metadata。下列均須固定身分與子清冊、完成 §3 工作結案及停止相關 writer；各列另有前置如下。
+
+| 路徑 | 歸屬證據與使用者 | 入列前置 |
+|---|---|---|
+| `~/.local/share/pipx/venvs/paulsha-cortex/` | pipx 0.1.9；沒有服務使用，CLI 使用該 venv；`pipx_metadata.json` 在內隨目錄刪除 | CLI 停用；凍結時展開子項與連結，12-17 查證未涵蓋此目錄。 |
+| `~/.local/bin/cortex` | 08-26 symlink 指向上述 venv 的 `bin/cortex`；CLI 使用 | CLI 停用，依 §5.8 unlink。 |
+| `~/projects/paulshaclaw/.venv` 的 cortex 子清冊 | 0.1.10 套件與 console；paulshaclaw import 使用 | WP-C6～C10 遷移已部署且不再 import cortex。 |
+| `~/projects/paulshaclaw/runtime/handoff/` | cortex 的 handoff manifest，manager 寫入、coordinator 讀取 | cortex 停止；遷移後 cockpit 改讀 Thala monitor。 |
+| `~/.agents/coordinator/` | jobs、delivery journal、evidence 等為 cortex 工作狀態；cortex 與 paulshaclaw 路徑解析使用 | 工作結案，遷移後 paulshaclaw 不再讀寫；固定子清冊。 |
+| `~/.agents/control/cortex/` | status、lock、requests、done 為 cortex control；cortex 與 paulshaclaw 路徑解析使用 | writer 停止，遷移後 paulshaclaw 不再讀寫。 |
+| `~/.agents/monitor/work-items.snapshot.json`、`~/.agents/monitor/github-issue-sync.json` | cortex monitor 的 snapshot 與同步狀態；monitor 使用 | monitor 與讀取者遷移或停止。 |
+| `~/.agents/run/cortex/` | 僅有 `project-monitor.sock`，monitor 使用 | monitor 停止；socket 設 `vanishes_on_stop`，正常結束可能自行刪除（`monitor/server.py:272–284`），依停用紀錄驗證。 |
+| `~/.agents/specs/` | 空目錄；cortex 與 paulshaclaw 路徑解析使用 | 遷移後 paulshaclaw 不再讀寫；列為 `empty_directory`。 |
+| `~/.agents/config/paulsha/project-cortex.yaml` | cortex 專案設定；cortex 使用 | 停用後確認無保留使用者。 |
+| `~/.agents/log/manager.log` | cortex manager log；manager 使用 | manager 停止，保留共用 log 父目錄。 |
+
+`coordinator/` 頂層包含 `jobs.json`、`delivery-journal.json`、`not-claimable.json`、`planning-probe-cache.json`、`commit-spool/`、`coverage-shadow/`、`engineering-outcomes/`、`evidence/`、`logs/`、`planning-transactions/`、`review-sandboxes/`、`workflow-manifests/`、`workflow-report-transactions/`。`commit-spool` 下 24 個目錄為 `dr-x------`，刪除前補擁有者寫入權限並記錄；`review-sandboxes/debug-eKKuzq` 是 cortex reviewer 建立的 paulshaclaw clone，無 symlink 或 hardlink。候選目錄在同一 device。paulshaclaw `config/paths.py:100–101,145–146,149–150` 將 coordinator、control、specs 指向同一 agents 根，故上述遷移前置不可省略。
+
+**.venv 子清冊（主控已確認（12-17））。** `container=venv_package` 的容器為 `~/projects/paulshaclaw/.venv`，只列 `lib/python3.12/site-packages/paulsha_cortex/`（22 個頂層子項，11M）、`lib/python3.12/site-packages/paulsha_cortex-0.1.10.dist-info/`（8 個檔）及 `bin/cortex`（一般檔、198 B、nlink 1）。`RECORD` 除套件與 dist-info 外只列 `../../../bin/cortex`；三者無 symlink 與 hardlink。保留整個 venv、`.venv/bin/psc`、`~/.local/bin/psc`、`__editable__.paulshaclaw-0.2.7.pth` 與其他套件；不用 pip 或 pipx 卸載流程。
+
+**runtime/handoff（主控已確認（12-17））。** `container=repo_untracked` 只列 `runtime/handoff/`；`git status` 顯示整個 `runtime/` 為未追蹤且未 ignore，其中僅 13 個 `wf-*.json`，9 個仍被改寫，最新為 12-17 02:43。執行副本 `coordinator/autonomy.py:26` 的預設路徑相對 unit WorkingDirectory；`manager.py:201–212,2359` 寫入，`completion.py:584`、`autonomy.py:497`、`manager_daemon.py:408` 讀取。paulshaclaw 原始碼不含 .venv 僅在 `cockpit/app.py:408` 註解及 `cockpit/models.py:245` 提示提及，並不讀寫；WP-C6 遷移後 cockpit 讀 Thala monitor。清空後空的 `runtime/` 不入列，Git 不顯示空目錄。
+
+不入列並保留：`~/projects/cortex-runtime/bin/agy` 雖由 `cortex.env` 引用，其他使用者待查；`~/projects/paulsha-cortex-backup-20261021` 是源碼備份，owner Q36 接受保留，見 §5.7；`~/.agents/config/paulsha/model-identities.yaml` 歸屬待查；`~/.agents/log/bro-hook.log` 為共用 log。清單外一律保留。
+
+另一台主機（r1～r6）紀錄，gb10 不適用。
 
 | 路徑 | 歸屬證據與使用者 | 入列前置 |
 |---|---|---|
@@ -621,6 +673,17 @@ r1 在上述 quarantine 找到 `idk-manager.env` 與三個舊 unit。它們是�
 
 ### 5.5 環境檔候選
 
+**gb10（r8）**
+
+| 路徑 | 歸屬證據與使用者 | 入列前置 |
+|---|---|---|
+| `~/.agents/core/runtime/cortex.env` | unit 的 EnvironmentFile，602 B；cortex 使用，內容未讀 | §4.3 金鑰來源證明完成。 |
+| `~/.agents/core/runtime/cortex-manager.env` | manager 的 EnvironmentFile，1152 B；manager 使用，內容未讀 | §4.3 金鑰來源證明完成。 |
+
+來源證明未完成時各項設為 `pending_dependency` 暫緩，不阻擋其他無相依項目；不得刪除共用父目錄。
+
+另一台主機（r1～r6）紀錄，gb10 不適用。
+
 根目錄是 `~/.agents/core/runtime/`。以下只採用檔名證據：
 
 ```text
@@ -662,6 +725,12 @@ demo-agent-telegram.env
 依據是 `demo-agent-cost.service:7–9` 與 `demo-agent-telegram.service:9–13`。不得刪整個 `core/runtime`。[r1 紀錄](<編排目錄>/m6/design/WP-D1-r1.md:433)
 
 ### 5.6 runtime pins
+
+**gb10（r8）**
+
+gb10 沒有 runtime pin；另一台主機 r1 的 pin 盤點不適用。
+
+另一台主機（r1～r6）紀錄，gb10 不適用。
 
 r1 列舉到 36 個 `cortex-*` pin。根目錄是 `~/.agents/runtime-pins/`：
 
@@ -710,6 +779,28 @@ worktree 登記與 drop-in 提供其中多數的歸屬證據。watcher 原本使
 
 ### 5.7 明確保留的共用項目
 
+**gb10（r8）**
+
+下列均為 `protected_paths`，不得將父目錄當成遞迴刪除捷徑：
+
+```text
+~/.agents/                       ~/.agents/state/
+~/.agents/run/                   ~/.agents/core/runtime/
+~/.agents/config/                ~/.agents/config/paulsha/
+~/.agents/log/                   ~/.agents/control/
+~/.agents/monitor/               ~/.config/systemd/user/
+~/.config/systemd/user/default.target.wants/
+~/.config/systemd/user/timers.target.wants/
+~/.local/bin/                    ~/.local/share/pipx/
+~/.local/share/pipx/shared/      ~/projects/paulshaclaw/
+~/projects/paulshaclaw/.venv/    ~/projects/paulshaclaw/.venv/bin/psc
+~/.local/bin/psc                 ~/projects/paulshaclaw-worktrees/
+```
+
+另保留 `~/.agents/AGENTS.md`、`backups/`、`skills/`、全部 `state/`（屬 paulshaclaw）、`log/cost.log`、`log/dream.log` 與 §5.4 的未入列項目。`~/projects/paulsha-cortex-backup-20261021` 的 main 等於 origin/main，含 1 個 stash 與 17 個未提交修改；依 owner 12-17 Q36 接受保留，交接報告及 doctor 均照列。
+
+另一台主機（r1～r6）紀錄，gb10 不適用。
+
 下列父目錄不進入遞迴刪除清單：
 
 ```text
@@ -745,6 +836,14 @@ run/telegram.ready
 
 ### 5.8 合法 symlink 的刪除語意
 
+**gb10（r8）**
+
+gb10 的 `~/.local/bin/cortex` 指向 pipx venv 的 `bin/cortex`；venv 內亦有連結，例如 `bin/python`。凍結時展開 venv 子清冊並將每個 symlink 獨立列入，先逐項 unlink，再刪一般檔與目錄。`~/.local/bin/psc` 保留。`~/.agents` 僅有的 `AGENTS.md`、`skills/serialwrap` 兩個 symlink 均保留。
+
+每個待刪連結記錄身分與原始目標字串；父路徑以 directory descriptor 與 `O_NOFOLLOW` 核對，末元件以不跟隨連結的 metadata 與 readlink 核對後 unlink，只刪連結，不走訪目標。種類、身分或目標改變、或出現清冊外連結即停止。第 11 步驗證連結本身不存在。pipx 登記位於 venv 內，隨清冊刪除，不呼叫套件卸載流程。
+
+另一台主機（r1～r6）紀錄，gb10 不適用。
+
 審查 D3 成立。`rooted.rs` 的 `validate` 拒絕 symlink，`unlink` 先經過會套用檢查的 `exists`，遞迴刪除也套用相同限制。[路徑檢查](crates/thala-daemon/src/installer/rooted.rs:95)、[刪除操作](crates/thala-daemon/src/installer/rooted.rs:204)
 
 r2 的 `ls -ld` 確認：
@@ -779,6 +878,27 @@ console link、venv 內容與 pipx 登記各有具名清單項目。正式 adapt
 
 ### 6.1 查證方法與結果
 
+**gb10（r8）**
+
+主控已確認（12-17）的 clone 入列規則：在 `~/projects/paulshaclaw-worktrees/` 的獨立 `wf-*` clone，必須同時滿足 (a) `jobs.json` 的 worktree 或 workflow 路徑欄位與 clone 路徑相等，證明建立者；(b) 所有本地 branch head 可由 paulshaclaw 主 repo 的 ref 或遠端追蹤 ref 到達，沒有未推送 commit；(c) 工作樹乾淨且沒有 stash。任一不成立就保留並列入報告。第 10 步再核對三條件，不能擴大刪除。
+
+12-17 唯讀使用 `git worktree list --porcelain`、`git for-each-ref`、`git stash list`、`GIT_OPTIONAL_LOCKS=0 git status --porcelain` 與 `git log`；`jobs.json` 只比對路徑與分支欄位。paulshaclaw common dir 為 `~/projects/paulshaclaw/.git`：6 個 worktree 登記、8 個 local branch、2 個 `refs/cortex`、1 筆 stash、11 個 tag、108 個遠端追蹤 ref。63 個 `wf-*` 為獨立 clone，並非 worktree 登記；origin 指向 GitHub 的 paulshaclaw，均有 `refs/cortex/base`（`coordinator/job_workspace.py:132` 的 BASE_REF），無 symlink 或 hardlink。另有一個登記 `cockpit-jobs-closeout-todo`。
+
+試算：46 個有路徑證據（`workflow_repo_root` 46、`worktree` 28、`workflow_input_root` 25，均為路徑相等，彼此重疊）；17 個沒有。46 個中 20 個有未追蹤 planning 副本，1 個 `wf-72ebb1c905-tdd-red-23-a6269ce3` 的 feature/322 head `622649a` 不可到達；無 clone 有 stash。因此 25 個可入列（worktree-isolation 21、ship 3、subagent-build 1），38 個保留。這只是試算，固定清單須重新核對並逐一具名。
+
+| 保留項目 | 理由 |
+|---|---|
+| `feature/330-finalize-closeout-todo`、`chore/330-finalize-closeout-todo`、`debug/preflight-6be`、`tmp/preflight-322`、`feature/unify-vllm-model-name` | jobs 無建立者證據。 |
+| `~/projects/paulshaclaw-verify-candidate`、`~/projects/paulshaclaw-worktrees/cockpit-jobs-closeout-todo`、`/tmp/paulshaclaw-candidate-322`、`/tmp/paulshaclaw-candidate-6be-debug-kmOoEf`、`/tmp/paulshaclaw-preflight-322` | 5 個非主 checkout 登記無建立者證據；後三者 prunable 也不代表可刪。 |
+| stash | jobs 無建立者證據，不刪。 |
+| 17 個 clone | 無路徑建立者證據。 |
+| 20 個 clone | 有未追蹤檔：`docs/superpowers/` 的 cockpit-jobs-three-axis 系列、`reports/`、`openspec/changes/` 目錄副本。 |
+| 1 個 clone | `wf-72ebb1c905-tdd-red-23-a6269ce3` 有不可到達的 head。 |
+
+health-integrator 的 15 個 prunable 登記指向另一台主機路徑，沒有 cortex 建立者證據，保留。hippo、conventions、patchmud 等其他 repo 沒有 `refs/cortex`；cortex 備份 checkout 非受管 repo，也沒有 `refs/cortex`。
+
+另一台主機（r1～r6）紀錄，gb10 不適用。
+
 r1 對各 repo 執行：
 
 ```bash
@@ -802,6 +922,20 @@ git -C <repo> for-each-ref --format='%(refname) %(objectname)'
 registry 證明某個 job 使用過分支，不一定證明目前的 worktree 登記由 cortex 建立。正式清單還須比對建立紀錄與 Git common dir。
 
 ### 6.2 其他 repo 的具名 ref 候選
+
+**gb10（r8）**
+
+| repo／完整 ref | 盤點 OID | 建立者證據與可到達性 |
+|---|---|---|
+| paulshaclaw `refs/heads/feature/322-cockpit-jobs-three-axis` | `c16ffd8a03ef02c35edc1161a4b1adaabbb933ef` | jobs 的 branch 欄位；提交可由 main 與 origin 追蹤 ref 到達，不計待刪 ref。 |
+| paulshaclaw `refs/heads/feature/330-cockpit-jobs-three-axis-closeout` | `07bf3da8172b37a03848cc31ddc3fdd30ed6bb6c` | jobs 的 branch 欄位；提交可由 main 與 origin 追蹤 ref 到達，不計待刪 ref。 |
+| paulshaclaw `refs/cortex/mirror/6a2c582701ada651/default` | `df3719ce1c49dd8ff215003deb1b489bd7778877` | monitor 11-23 fetch；12 個提交本機無其他 ref 到達，GitHub main 有，可再 fetch。 |
+| paulshaclaw `refs/cortex/mirror/6a2c582701ada651/pull/329` | `c16ffd8a03ef02c35edc1161a4b1adaabbb933ef` | 同一 monitor namespace；提交可由 main 與 origin 追蹤 ref 到達。 |
+| health-integrator `refs/cortex/mirror/e7582d6508737353/default` | `9b642d63f5c8c26c38fdfd507a4ab03c9af6128a` | 08-26 盤點；namespace 符合 repo slug 雜湊；12-17 未重查，可到達性須在入列前查證。 |
+
+執行副本 `monitor/git_mirror.py:127–130` 使用 `refs/cortex/mirror/` 加 repo slug SHA-256 前 16 個十六進位字元；`<擁有者>/paulshaclaw` 與 `<擁有者>/health-integrator` 分別符合表中雜湊。health-integrator 盤點位置為 `~/prj_pri/health-integrator`。所有 ref 須於固定清單時重新核對證據及 OID。
+
+另一台主機（r1～r6）紀錄，gb10 不適用。
 
 以下保留 r4 的 ref、OID 與 registry 關聯快照。刪除前必須重新核對 OID。
 
@@ -845,6 +979,8 @@ refs/cortex/mirror/399c3322f6c56e15/default
 兩者也有 `evidence/worktree-reclaim/` 紀錄。正式清單須把紀錄與完整 ref 綁定。mirror ref 仍須核對 repo hash 與建立紀錄。
 
 ### 6.3 cortex repo 的 ref 候選
+
+另一台主機（r1～r6）紀錄，gb10 不適用。
 
 以下保留 r1 的 73 個 registry 關聯 ref。每列依序為完整 ref、盤點 OID、job 索引。它們仍須補齊使用者與建立者證據。
 
@@ -928,6 +1064,8 @@ r1 另記錄 cortex repo 有 52 個 `refs/cortex`、2 個 `refs/archive`、2 個
 
 ### 6.4 worktree 登記與 source checkout
 
+另一台主機（r1～r6）紀錄，gb10 不適用。
+
 r1 以 `git rev-parse --git-common-dir` 確認以下 checkout 共用 cortex 的 `.git`：
 
 | 位置，相對於 `~/prj_pri/` | 盤點 HEAD |
@@ -982,6 +1120,8 @@ r1 的命令將九筆都標為 `prunable`，原因是原目錄不存在。這只
 
 不能使用沒有範圍限制的 `git worktree prune`。remote ref、tag 與 stash 必須各自有清單與證據，才能刪除。
 
+gb10 的 clone 在第 10 步重新核對 §6.1 三條件，任一改變即停止。monitor 停止前 mirror ref 的 OID 可能變動；固定清單在 WP-D5 唯讀演練後重產並簽核。不能執行無範圍的 `git worktree prune`，不刪 stash；remote ref 與 tag 必須各自有清單與證據才能刪除。
+
 第 11 步分別驗證：
 
 1. 目錄不存在。
@@ -1017,6 +1157,8 @@ r4 查證的 `installer.rs:57–75` 只在 `test-support` 編入引擎與 fixtur
 
 ### 7.2 真實 adapter
 
+依 Q37，owner 只簽核最終固定清單與交接日開始時間；D5 唯讀演練不需簽核。之後主 agent 與 installer 依中止條件自動進行，條件成立時停下等 owner。
+
 新增 `installer/cortex.rs`，沿用 `LegacyAdapterPort`。原 fence 接點改名並改成停用語意；host、第 2、3 步及測試一併更新，不以假 fence 成功回覆保留舊契約。
 
 | 方法 | 真實行為 |
@@ -1030,6 +1172,8 @@ r4 查證的 `installer.rs:57–75` 只在 `test-support` 編入引擎與 fixtur
 | `remove_all` | 只處理已凍結的允許清單與 Git 清單，並核對先前停用已移除項目的紀錄。 |
 | `verify_absent` | 逐項驗證路徑、metadata、ref 與復活來源；停用已移除的連結仍須驗證缺席。 |
 | `reenable_entrypoints`，取代 `lift_fence_and_reenable` | 只在第 10 步之前，依 journal 恢復本次停用前的入口、權限、連結與服務狀態，再記錄 abort 完成。 |
+
+gb10 的停用由 `d1disable-b`／`d1disable-c` 實作，清單格式由 `d1adapter-fmt`、刪除計畫與執行由 `d1adapter-a`／`d1adapter-b`、Git 由 `d1git-a`／`d1git-b`、組裝由 `d1adapter-c1`／`d1adapter-c2` 實作，對應上表各方法。timer 的 `OnUnitActiveSec=300`、`OnBootSec=120`，service `RestartSec=10`，故 `restart_period_secs=300`，觀察窗為 600 秒。全部使用 owner 帳號及 user 層 systemd。
 
 `restart_period_secs` 必須涵蓋已知 restart 與 timer 週期。r1 的 manager timer 證據是 300 秒，不能只填 service 的 `RestartSec=10`。觀察窗沿用 `max(2 × period, 30 秒)`。[規格依據](docs/m4-spec.md:2974)
 
@@ -1065,6 +1209,8 @@ r3 的唯讀查證依據如下：
 ### 7.3 一份 journal、一把鎖與多根目錄綁定
 
 審查 D2 成立。原 host 每一步都呼叫 `verify_target`。`current_target` 直接 canonicalize `legacy_root`，再透過 `fixture::rooted::Root` 核對根目錄身分。CLI 初始化另要求根目錄與 installer state 不包含彼此。[逐步核對](crates/thala-daemon/src/installer/host.rs:371)、[根目錄綁定](crates/thala-daemon/src/installer/host.rs:582)、[重疊檢查](crates/thala-daemon/src/installer/host.rs:821)
+
+gb10 的根為 `~/.agents`、`~/.config/systemd/user`、`~/.local/bin`、`~/.local/share/pipx/venvs`、`~/projects/paulshaclaw`（含 `.git`、`.venv`、`runtime`）、`~/projects/paulshaclaw-worktrees` 與 health-integrator（只有 ref）。installer state 依 §8.1 位於 `~/.local/state/thala-installer/<instance>/`，在所有刪除項目與正式 DB 之外。
 
 正式接線作以下最小調整：
 
@@ -1116,6 +1262,8 @@ M6 改為：
 6. 從第 10 步未完成項目繼續。
 7. 完成後執行第 11 步。
 8. 不恢復 legacy，也不重新發現並擴大清單。
+
+第 2 步設為 mode 000 的項目，在刪除前核對身分並依原 journal 停用紀錄恢復擁有者權限；中斷後先核對已記錄的權限狀態再續跑。`commit-spool` 的 24 個唯讀目錄同樣先記錄意圖、補擁有者寫入權限，續跑時核對已記錄狀態，不將其他權限變動視為合法。
 
 各項刪除前先持久化意圖，刪除並完成必要的持久化後再記錄結果。停用會移除的具名連結也遵守這個順序。
 
@@ -1337,7 +1485,7 @@ watcher 另驗證：
 14. 在有主機可見性的環境完成 WP-D5 唯讀演練。 gb10（12-16）：未做。
 15. 重新送審最終固定清單。 gb10（12-16）：未做。
 
-待定：63 個 `wf-*` clone 與 `paulshaclaw/runtime/handoff/` 不在 §6.3 的登記／ref／目錄契約內，清理規則待定；paulshaclaw `.venv` 的處置方式（套件流程或逐項刪除）待定。盤點紀錄：`GB10-CORTEX-INVENTORY-20261216`。
+已定：63 個 `wf-*` clone 的入列規則見 §6.1；`paulshaclaw/runtime/handoff/` 與 `.venv` 子清冊的逐項處置見 §5.4。盤點紀錄：`GB10-CORTEX-INVENTORY-20261216`。
 
 Hippo 本體事項依裁決送 Hippo issue，不轉成 cortex 修補或 M6 多 repo 功能。
 

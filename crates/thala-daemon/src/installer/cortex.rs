@@ -29,6 +29,7 @@ pub struct CortexAdapterConfigRecord {
 }
 
 /// 停用作業的可替換介面；還原後重新停用須由呼叫端建立新 journal 範圍。
+#[allow(dead_code)] // D1-6 接線前僅供測試建構。
 pub(crate) struct CortexLegacy<H, W, J> {
     pub config: CortexAdapterConfigRecord,
     pub host: RefCell<H>,

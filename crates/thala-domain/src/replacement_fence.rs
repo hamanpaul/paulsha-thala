@@ -158,7 +158,184 @@ pub struct InstallerRunRecord {
     pub aborted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<InstallerTargetRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<InstallerReplacementRecord>,
     pub journal_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallerBindingRecord {
+    pub adapter_kind: String,
+    pub fixed_list_sha256: String,
+    pub source_tree: String,
+    pub host_id: String,
+    pub owner_uid: u32,
+    pub home: String,
+    pub state_dir: String,
+    pub deployment_sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallerItemScopeKind {
+    Disable,
+    Removal,
+    Git,
+    Retire,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallerItemKey {
+    pub scope: InstallerItemScopeKind,
+    pub id: String,
+    pub step: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallerItemRecord {
+    pub key: InstallerItemKey,
+    pub original: Option<serde_json::Value>,
+    pub observation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum OwnerSignoffRecord {
+    FixedList {
+        fixed_list_sha256: String,
+        recorded_unix: i64,
+    },
+    StartTime {
+        start_unix: i64,
+        recorded_unix: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallerReplacementRecord {
+    pub binding: InstallerBindingRecord,
+    pub items: Vec<InstallerItemRecord>,
+    pub signoffs: Vec<OwnerSignoffRecord>,
+    pub resume_removal: bool,
+}
+
+impl InstallerReplacementRecord {
+    pub fn record_item_intent(
+        &mut self,
+        key: InstallerItemKey,
+        original: Option<serde_json::Value>,
+    ) -> Result<(), String> {
+        if !self.item_intended(&key) {
+            self.items.push(InstallerItemRecord {
+                key,
+                original,
+                observation: None,
+            });
+        }
+        Ok(())
+    }
+    pub fn record_item_result(
+        &mut self,
+        key: &InstallerItemKey,
+        observation: String,
+    ) -> Result<(), String> {
+        let item = self
+            .items
+            .iter_mut()
+            .find(|item| &item.key == key)
+            .ok_or_else(|| "缺少項目意圖".to_string())?;
+        match &item.observation {
+            Some(existing) if existing != &observation => Err("項目結果不可改寫".into()),
+            Some(_) => Ok(()),
+            None => {
+                item.observation = Some(observation);
+                Ok(())
+            }
+        }
+    }
+    pub fn item_intended(&self, key: &InstallerItemKey) -> bool {
+        self.items.iter().any(|item| &item.key == key)
+    }
+    pub fn item_completed(&self, key: &InstallerItemKey) -> bool {
+        self.items
+            .iter()
+            .any(|item| &item.key == key && item.observation.is_some())
+    }
+    pub fn item_original(&self, key: &InstallerItemKey) -> Option<&serde_json::Value> {
+        self.items
+            .iter()
+            .find(|item| &item.key == key)
+            .and_then(|item| item.original.as_ref())
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        let mut keys = BTreeSet::new();
+        if self.items.iter().any(|item| !keys.insert(&item.key)) {
+            return Err("項目 key 重複".into());
+        }
+        for value in [
+            &self.binding.fixed_list_sha256,
+            &self.binding.deployment_sha256,
+        ] {
+            if value.len() != 64
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err("digest 格式錯誤".into());
+            }
+        }
+        if [
+            &self.binding.adapter_kind,
+            &self.binding.source_tree,
+            &self.binding.host_id,
+            &self.binding.home,
+            &self.binding.state_dir,
+        ]
+        .iter()
+        .any(|value| value.is_empty())
+        {
+            return Err("binding 欄位不可為空".into());
+        }
+        Ok(())
+    }
+    pub fn judge_signoffs(&self, now_unix: i64) -> Result<(), String> {
+        let mut fixed = 0;
+        let mut starts = 0;
+        let mut errors = Vec::new();
+        for signoff in &self.signoffs {
+            match signoff {
+                OwnerSignoffRecord::FixedList {
+                    fixed_list_sha256, ..
+                } => {
+                    fixed += 1;
+                    if fixed_list_sha256 != &self.binding.fixed_list_sha256 {
+                        errors.push("固定清單 digest 不符");
+                    }
+                }
+                OwnerSignoffRecord::StartTime { start_unix, .. } => {
+                    starts += 1;
+                    if now_unix < *start_unix {
+                        errors.push("尚未到交接開始時間");
+                    }
+                }
+            }
+        }
+        if fixed != 1 {
+            errors.push("固定清單簽核須恰好一筆");
+        }
+        if starts != 1 {
+            errors.push("開始時間簽核須恰好一筆");
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("；"))
+        }
+    }
 }
 
 /// Legacy root bound to a run before any legacy side effect (§4.9).
@@ -212,6 +389,21 @@ pub fn installer_next(
     if let Some(reason) = &run.stopped {
         return (next, InstallerStepOutcome::Stop(reason.clone()));
     }
+    let resume = run.deletion_started
+        && run
+            .replacement
+            .as_ref()
+            .is_some_and(|replacement| replacement.resume_removal);
+    if resume
+        && matches!(
+            event,
+            InstallerStepEvent::Scanned(_)
+                | InstallerStepEvent::FenceEstablished
+                | InstallerStepEvent::LegacyStopped
+        )
+    {
+        return (next, InstallerStepOutcome::Advance(run.step));
+    }
     let mut advance = |step| {
         next.step = step;
         next.journal_seq = next.journal_seq.saturating_add(1);
@@ -238,7 +430,11 @@ pub fn installer_next(
             advance(InstallerStepKind::VerifyFenceEffective)
         }
         (InstallerStepKind::VerifyFenceEffective, InstallerStepEvent::StepSucceeded) => {
-            advance(InstallerStepKind::StopLegacy)
+            advance(if resume {
+                InstallerStepKind::AwaitShutdownAck
+            } else {
+                InstallerStepKind::StopLegacy
+            })
         }
         (
             InstallerStepKind::VerifyFenceEffective,
@@ -263,7 +459,11 @@ pub fn installer_next(
         (
             InstallerStepKind::AwaitShutdownAck,
             InstallerStepEvent::ShutdownAcked { acknowledged: true },
-        ) => advance(InstallerStepKind::AuthorityScan),
+        ) => advance(if resume {
+            InstallerStepKind::VerifyNoAutoRestart
+        } else {
+            InstallerStepKind::AuthorityScan
+        }),
         (
             InstallerStepKind::AwaitShutdownAck,
             InstallerStepEvent::ShutdownAcked {
@@ -311,6 +511,9 @@ pub fn installer_next(
                 can_restart: false, ..
             },
         ) => InstallerStepOutcome::Advance(run.step),
+        (InstallerStepKind::VerifyNoAutoRestart, InstallerStepEvent::StepSucceeded) if resume => {
+            advance(InstallerStepKind::RemoveLegacy)
+        }
         (InstallerStepKind::VerifyNoAutoRestart, InstallerStepEvent::StepSucceeded) => {
             let (fence, result) = fence_apply(&run.fence, &FenceEvent::RequestDestructiveDelete);
             next.fence = fence;

@@ -145,3 +145,176 @@ pub fn validate_disabled_paths(
     }
     Ok(())
 }
+
+/// 依固定清冊順序執行，任一操作失敗即停止。
+pub fn execute_removal(
+    steps: &[super::cortex_removal::RemovalStepRecord],
+    identities: &HashMap<String, super::cortex_removal::RemovalIdentityRecord>,
+    journal: &mut dyn RemovalJournalPort,
+    tracked: &dyn TrackedFilesPort,
+    shutdown_confirmed: bool,
+    home: &str,
+) -> Result<(), String> {
+    use super::cortex_inventory::{ContainerKind, EntryKind};
+    use super::cortex_removal::{judge_removal, RemovalJudgmentRecord, RemovalObservationRecord};
+    use super::rooted::{Root, RootedEntryKind, SymlinkIdentity};
+    use std::path::Path;
+    for step in steps {
+        let root = Root::open(&step.anchor).map_err(|e| e.to_string())?;
+        let relative = step
+            .path
+            .strip_prefix(&step.anchor)
+            .map_err(|e| e.to_string())?
+            .to_str()
+            .ok_or("路徑不是 UTF-8")?;
+        let intent = journal.intent(&step.id, &step.action)?;
+        let completed = journal.completed(&step.id, &step.action)?;
+        let facts = root
+            .observe(relative, matches!(step.action, RemovalActionRecord::Remove))
+            .map_err(|e| e.to_string())?;
+        let expected = identities.get(&step.id);
+        if let RemovalActionRecord::RestoreMode { mode } = step.action {
+            if completed {
+                continue;
+            }
+            let facts = facts.ok_or("恢復權限項目不存在")?;
+            let expected = expected.ok_or("缺少預期身分")?;
+            let kind_matches = matches!(
+                (step.entry.kind, facts.kind),
+                (EntryKind::File, RootedEntryKind::File)
+                    | (
+                        EntryKind::Directory | EntryKind::EmptyDirectory,
+                        RootedEntryKind::Directory
+                    )
+            );
+            if !kind_matches || facts.device != expected.device || facts.inode != expected.inode {
+                return Err("種類或身分改變".into());
+            }
+            journal.record_intent(&step.id, &step.action)?;
+            root.set_mode(relative, expected.device, expected.inode, mode)
+                .map_err(|e| e.to_string())?;
+            journal.record_completed(&step.id, &step.action)?;
+            continue;
+        }
+        let mut observation = RemovalObservationRecord {
+            exists: facts.is_some(),
+            kind: None,
+            device: None,
+            inode: None,
+            nlink: None,
+            mode: None,
+            symlink_target: None,
+            children: None,
+            tracked_files: None,
+        };
+        if let Some(facts) = facts {
+            observation.kind = Some(match facts.kind {
+                RootedEntryKind::File => EntryKind::File,
+                RootedEntryKind::Directory
+                    if step.entry.kind == EntryKind::EmptyDirectory
+                        && facts.children.as_ref().is_some_and(Vec::is_empty) =>
+                {
+                    EntryKind::EmptyDirectory
+                }
+                RootedEntryKind::Directory => EntryKind::Directory,
+                RootedEntryKind::Symlink => EntryKind::Symlink,
+                RootedEntryKind::Socket => EntryKind::Socket,
+                RootedEntryKind::Other => return Err("不支援的種類".into()),
+            });
+            observation.device = Some(facts.device);
+            observation.inode = Some(facts.inode);
+            observation.nlink = Some(facts.nlink);
+            observation.mode = Some(facts.mode);
+            observation.symlink_target = facts
+                .symlink_target
+                .map(|s| {
+                    s.into_string()
+                        .map_err(|_| "symlink 目標不是 UTF-8".to_string())
+                })
+                .transpose()?;
+            observation.children = facts
+                .children
+                .map(|v| {
+                    v.into_iter()
+                        .map(|s| s.into_string().map_err(|_| "子項目不是 UTF-8".to_string()))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?;
+            if let Some(container) = &step.entry.container {
+                if container.kind == ContainerKind::RepoUntracked {
+                    let repo = container.root.strip_prefix("~/").map_or_else(
+                        || Path::new(&container.root).to_path_buf(),
+                        |p| Path::new(home).join(p),
+                    );
+                    let relative = step.path.strip_prefix(&repo).map_err(|e| e.to_string())?;
+                    observation.tracked_files = Some(tracked.tracked_files(&repo, relative)?);
+                }
+            }
+        }
+        match judge_removal(
+            &step.entry,
+            expected,
+            &observation,
+            intent,
+            completed,
+            shutdown_confirmed,
+            home,
+        )? {
+            RemovalJudgmentRecord::Stop(reason) => return Err(reason),
+            RemovalJudgmentRecord::Completed => {
+                if !completed {
+                    if !intent {
+                        journal.record_intent(&step.id, &step.action)?;
+                    }
+                    journal.record_completed(&step.id, &step.action)?;
+                }
+                continue;
+            }
+            RemovalJudgmentRecord::Continue => (),
+        }
+        let expected = expected.ok_or("缺少預期身分")?;
+        journal.record_intent(&step.id, &step.action)?;
+        let result = match step.entry.kind {
+            EntryKind::File => root.unlink_file(relative, expected.device, expected.inode),
+            EntryKind::EmptyDirectory => {
+                root.rmdir_empty(relative, expected.device, expected.inode)
+            }
+            EntryKind::Socket => root.unlink_socket(relative, expected.device, expected.inode),
+            EntryKind::Symlink => root.unlink_symlink(
+                relative,
+                SymlinkIdentity {
+                    device: expected.device,
+                    inode: expected.inode,
+                },
+                std::ffi::OsStr::new(
+                    observation
+                        .symlink_target
+                        .as_deref()
+                        .ok_or("缺少 symlink 目標")?,
+                ),
+            ),
+            EntryKind::Directory => {
+                let children = step
+                    .entry
+                    .children
+                    .iter()
+                    .filter_map(|child| {
+                        Path::new(child)
+                            .strip_prefix(&step.entry.path)
+                            .ok()?
+                            .components()
+                            .next()?
+                            .as_os_str()
+                            .to_str()
+                            .map(str::to_owned)
+                    })
+                    .collect::<Vec<_>>();
+                root.remove_inventory_dir(relative, expected.device, expected.inode, &children)
+            }
+            _ => return Err("此種類不能刪除".into()),
+        };
+        result.map_err(|e| e.to_string())?;
+        journal.record_completed(&step.id, &step.action)?;
+    }
+    Ok(())
+}

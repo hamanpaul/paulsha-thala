@@ -114,3 +114,49 @@ fn absence_rejects_symlink_in_parent() {
     symlink("target", temp.path().join("link")).unwrap();
     assert!(verify_absent_items(&[temp.path().join("link/missing")])[0].is_err());
 }
+
+#[test]
+fn removal_records_intent_and_completion() {
+    use super::cortex_removal::{RemovalIdentityRecord, RemovalStepRecord};
+    use super::cortex_removal_exec::{execute_removal, GitTrackedFilesPort};
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("item");
+    std::fs::write(&path, b"x").unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let entry =
+        serde_json::from_value(serde_json::json!({"path": path.to_str().unwrap(), "kind": "file"}))
+            .unwrap();
+    let step = RemovalStepRecord {
+        id: "item".into(),
+        path: path.clone(),
+        anchor: temp.path().into(),
+        entry,
+        action: RemovalActionRecord::Remove,
+    };
+    let identities = HashMap::from([(
+        "item".to_owned(),
+        RemovalIdentityRecord {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+    )]);
+    let mut journal = MemoryRemovalJournalRecord::default();
+    execute_removal(
+        &[step],
+        &identities,
+        &mut journal,
+        &GitTrackedFilesPort,
+        true,
+        temp.path().to_str().unwrap(),
+    )
+    .unwrap();
+    assert!(!path.exists());
+    assert!(journal
+        .intent("item", &RemovalActionRecord::Remove)
+        .unwrap());
+    assert!(journal
+        .completed("item", &RemovalActionRecord::Remove)
+        .unwrap());
+}

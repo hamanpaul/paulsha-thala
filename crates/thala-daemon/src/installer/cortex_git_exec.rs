@@ -109,13 +109,21 @@ impl GitPort for CommandGitPort {
             return Err("ref 或 OID 錯誤".into());
         }
         output(repo, &["cat-file", "-e", oid])?;
-        let exclusions: Vec<String> = excluded
-            .iter()
-            .map(|name| format!("--exclude={name}"))
-            .collect();
         let mut args = vec!["rev-list", "--count", oid, "--not"];
-        for group in ["--branches", "--remotes", "--tags"] {
-            args.extend(exclusions.iter().map(String::as_str));
+        let exclusions: Vec<Vec<String>> = ["refs/heads/", "refs/remotes/", "refs/tags/"]
+            .iter()
+            .map(|prefix| {
+                excluded
+                    .iter()
+                    .filter_map(|name| name.strip_prefix(prefix).map(|n| format!("--exclude={n}")))
+                    .collect()
+            })
+            .collect();
+        for (group, patterns) in ["--branches", "--remotes", "--tags"]
+            .iter()
+            .zip(&exclusions)
+        {
+            args.extend(patterns.iter().map(String::as_str));
             args.push(group);
         }
         count(repo, &args)

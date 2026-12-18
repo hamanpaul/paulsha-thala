@@ -74,3 +74,35 @@ fn git_port_observes_worktrees_heads_status_and_stash() {
     run(&["stash", "push", "-u", "-q"]);
     assert_eq!(port.stash_count(dir.path()).unwrap(), 1);
 }
+
+#[test]
+fn main_reachability_excludes_listed_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["commit", "--allow-empty", "-qm", "base"]);
+    run(&["checkout", "-qb", "doomed"]);
+    run(&["commit", "--allow-empty", "-qm", "unique"]);
+    let oid = run(&["rev-parse", "HEAD"]);
+    assert_eq!(
+        CommandGitPort
+            .main_unreachable_count(dir.path(), &oid, &["refs/heads/doomed".into()])
+            .unwrap(),
+        1
+    );
+}

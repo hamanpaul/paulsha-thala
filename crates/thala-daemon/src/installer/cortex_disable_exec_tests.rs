@@ -789,3 +789,13 @@ fn later_failed_intents_prevent_corresponding_mutations() {
             .any(|event| event.starts_with(&format!("intent:{id}:{step}:"))));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_process_stat_parses_parentheses_and_boot_time() {
+    use super::cortex_disable_exec::{parse_boot_time, parse_process_stat, unix_start_time};
+    let stat = "42 (a tricky ) name) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 250 20";
+    assert_eq!(parse_process_stat(stat).unwrap(), ('S', 250));
+    assert_eq!(parse_boot_time("cpu 1 2\nbtime 1000\n").unwrap(), 1000);
+    assert_eq!(unix_start_time(1000, 250, 100).unwrap(), 1002);
+}

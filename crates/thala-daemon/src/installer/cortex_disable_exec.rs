@@ -447,3 +447,310 @@ fn restore_unit(
     }
     journal.record_result(id, step, format!("{:?}", after.facts))
 }
+
+#[cfg(target_os = "linux")]
+pub(super) fn parse_process_stat(stat: &str) -> Result<(char, u64), String> {
+    let tail = stat.rsplit_once(')').ok_or("程序 stat 格式錯誤")?.1;
+    let fields: Vec<_> = tail.split_whitespace().collect();
+    let state = fields
+        .first()
+        .and_then(|s| s.chars().next())
+        .ok_or("缺少程序狀態")?;
+    let ticks = fields
+        .get(19)
+        .ok_or("缺少程序啟動時間")?
+        .parse()
+        .map_err(|_| "程序啟動時間錯誤")?;
+    Ok((state, ticks))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn parse_boot_time(stat: &str) -> Result<i64, String> {
+    let mut lines = stat.lines().filter_map(|line| line.strip_prefix("btime "));
+    let value = lines
+        .next()
+        .ok_or("缺少開機時間")?
+        .trim()
+        .parse()
+        .map_err(|_| "開機時間錯誤")?;
+    if lines.next().is_some() {
+        return Err("重複開機時間".into());
+    }
+    Ok(value)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn unix_start_time(boot: i64, ticks: u64, frequency: u64) -> Result<i64, String> {
+    let seconds = ticks
+        .checked_div(frequency)
+        .and_then(|v| i64::try_from(v).ok())
+        .ok_or("時鐘頻率錯誤")?;
+    boot.checked_add(seconds)
+        .ok_or_else(|| "啟動時間溢位".into())
+}
+
+/// Linux 主機操作；只允許在指定根目錄內調整副本權限。
+#[cfg(target_os = "linux")]
+pub struct SystemHostOpsPort {
+    systemctl: std::path::PathBuf,
+    home: std::path::PathBuf,
+    roots: Vec<std::path::PathBuf>,
+    observed: HashMap<(u32, u64), u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl SystemHostOpsPort {
+    pub fn new(
+        systemctl: impl Into<std::path::PathBuf>,
+        home: impl Into<std::path::PathBuf>,
+        roots: Vec<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            systemctl: systemctl.into(),
+            home: home.into(),
+            roots,
+            observed: HashMap::new(),
+        }
+    }
+    fn expand(&self, path: &str) -> std::path::PathBuf {
+        path.strip_prefix("~/")
+            .map_or_else(|| path.into(), |p| self.home.join(p))
+    }
+    fn rooted(&self, path: &str) -> Result<(super::rooted::Root, String), String> {
+        let path = self.expand(path);
+        for root in &self.roots {
+            let root = self.expand(root.to_str().ok_or("根目錄不是 UTF-8")?);
+            if let Ok(relative) = path.strip_prefix(&root) {
+                let relative = relative.to_str().ok_or("路徑不是 UTF-8")?;
+                let opened = super::rooted::Root::open(&root).map_err(|e| format!("{e:?}"))?;
+                return Ok((opened, relative.to_owned()));
+            }
+        }
+        Err("副本不在允許的根目錄內".into())
+    }
+    fn systemctl(&self, args: &[&str]) -> Result<std::process::Output, String> {
+        let output = std::process::Command::new(&self.systemctl)
+            .arg("--user")
+            .args(args)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(format!("systemctl 失敗：{}", output.status));
+        }
+        Ok(output)
+    }
+    fn process_identity(pid: u32) -> Result<Option<(char, u64, u32)>, String> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let result = (|| -> std::io::Result<_> {
+            Ok((
+                std::fs::read_to_string(dir.join("stat"))?,
+                std::fs::metadata(&dir)?.uid(),
+            ))
+        })();
+        match result {
+            Ok((stat, uid)) => {
+                let (state, ticks) = parse_process_stat(&stat)?;
+                Ok(Some((state, ticks, uid)))
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl HostOpsPort for SystemHostOpsPort {
+    fn unit(&mut self, unit: &str, wants: Option<&str>) -> Result<HostUnitRecord, String> {
+        let output = self.systemctl(&[
+            "show",
+            "--property=UnitFileState",
+            "--property=ActiveState",
+            "--property=MainPID",
+            "--",
+            unit,
+        ])?;
+        let text = std::str::from_utf8(&output.stdout).map_err(|e| e.to_string())?;
+        let mut fields = HashMap::new();
+        for line in text.lines() {
+            let (k, v) = line.split_once('=').ok_or("systemctl 輸出錯誤")?;
+            if fields.insert(k, v).is_some() {
+                return Err("systemctl 欄位重複".into());
+            }
+        }
+        let get = |k| {
+            fields
+                .get(k)
+                .copied()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("缺少 systemctl 欄位：{k}"))
+        };
+        let wants_exists = wants
+            .map(|p| match std::fs::symlink_metadata(self.expand(p)) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e.to_string()),
+            })
+            .transpose()?;
+        Ok(HostUnitRecord {
+            facts: super::cortex_disable::UnitFacts {
+                unit_file_state: get("UnitFileState")?.into(),
+                active_state: get("ActiveState")?.into(),
+                wants_exists,
+            },
+            main_pid: get("MainPID")?.parse().map_err(|_| "MainPID 格式錯誤")?,
+        })
+    }
+    fn stop_disable(&mut self, unit: &str) -> Result<(), String> {
+        self.systemctl(&["disable", "--now", "--", unit])
+            .map(|_| ())
+    }
+    fn enable(&mut self, unit: &str) -> Result<(), String> {
+        self.systemctl(&["enable", "--", unit]).map(|_| ())
+    }
+    fn start(&mut self, unit: &str) -> Result<(), String> {
+        self.systemctl(&["start", "--", unit]).map(|_| ())
+    }
+    fn processes(&mut self) -> Result<Vec<HostProcessRecord>, String> {
+        let boot =
+            parse_boot_time(&std::fs::read_to_string("/proc/stat").map_err(|e| e.to_string())?)?;
+        let hz = crate::platform::unix::clock_ticks_per_second().map_err(|e| e.to_string())?;
+        let mut records = Vec::new();
+        for entry in std::fs::read_dir("/proc").map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Some((state, ticks, uid)) = Self::process_identity(pid)? else {
+                continue;
+            };
+            if state == 'Z' {
+                continue;
+            }
+            let command = match std::fs::read(entry.path().join("cmdline")) {
+                Ok(v) => v,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            if Self::process_identity(pid)? != Some((state, ticks, uid)) {
+                continue;
+            }
+            let command_line = String::from_utf8_lossy(&command)
+                .replace('\0', " ")
+                .trim()
+                .to_string();
+            records.push(HostProcessRecord {
+                pid,
+                uid,
+                command_line,
+                started_ticks: ticks,
+                started_unix: unix_start_time(boot, ticks, hz)?,
+            });
+        }
+        self.observed = records
+            .iter()
+            .map(|p| ((p.pid, p.started_ticks), p.uid))
+            .collect();
+        Ok(records)
+    }
+    fn stop_process(&mut self, pid: u32, started_ticks: u64) -> Result<(), String> {
+        let Some((state, ticks, uid)) = Self::process_identity(pid)? else {
+            return Ok(());
+        };
+        let expected = self
+            .observed
+            .get(&(pid, started_ticks))
+            .ok_or("程序未經觀察")?;
+        if ticks != started_ticks || uid != *expected {
+            return Err("程序身分已改變".into());
+        }
+        if state == 'Z' {
+            return Ok(());
+        }
+        crate::platform::unix::kill_release_process(pid).map_err(|e| e.to_string())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match Self::process_identity(pid)? {
+                None => return Ok(()),
+                Some((state, ticks, _)) if state == 'Z' || ticks != started_ticks => return Ok(()),
+                _ => {}
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("程序停止逾時".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    fn import_succeeds(&mut self, python: &str, module: &str) -> Result<bool, String> {
+        if !module.split('.').all(|part| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+                && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+        }) {
+            return Err("模組名稱錯誤".into());
+        }
+        let status = std::process::Command::new(self.expand(python))
+            .args([
+                "-I",
+                "-c",
+                "import importlib, sys; importlib.import_module(sys.argv[1])",
+                module,
+            ])
+            .status()
+            .map_err(|e| e.to_string())?;
+        Ok(status.success())
+    }
+    fn content_hits(&mut self, path: &str, forbidden: &[String]) -> Result<Vec<String>, String> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut content = String::new();
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.expand(path))
+            .map_err(|e| e.to_string())?
+            .read_to_string(&mut content)
+            .map_err(|e| e.to_string())?;
+        Ok(forbidden
+            .iter()
+            .filter(|s| content.contains(s.as_str()))
+            .cloned()
+            .collect())
+    }
+    fn copy(&mut self, path: &str) -> Result<HostCopyRecord, String> {
+        let (root, relative) = self.rooted(path)?;
+        let (device, inode, mode) = root.mode(&relative).map_err(|e| format!("{e:?}"))?;
+        Ok(HostCopyRecord {
+            device,
+            inode,
+            mode,
+        })
+    }
+    fn set_copy_mode(
+        &mut self,
+        path: &str,
+        device: u64,
+        inode: u64,
+        mode: u32,
+    ) -> Result<u32, String> {
+        let (root, relative) = self.rooted(path)?;
+        root.set_mode(&relative, device, inode, mode)
+            .map_err(|e| format!("{e:?}"))
+    }
+}

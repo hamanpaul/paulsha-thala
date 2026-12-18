@@ -1594,3 +1594,13 @@ mod process_creation_unavailable_tests {
         assert!(!is_process_creation_unavailable(&io::Error::other(message)));
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub(crate) fn clock_ticks_per_second() -> std::io::Result<u64> {
+    // SAFETY: sysconf 以固定的唯讀查詢取得系統時鐘頻率，沒有指標參數。
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    u64::try_from(ticks)
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(std::io::Error::last_os_error)
+}

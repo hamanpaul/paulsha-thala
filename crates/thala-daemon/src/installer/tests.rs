@@ -1405,3 +1405,172 @@ fn direct_dispatch_rejects_invalid_environment_before_install_but_dry_run_works(
     assert!(!state.join("journal.json").exists());
     assert!(super::host::dispatch(command(true), &state, &env, dir.path()).is_ok());
 }
+
+#[test]
+fn dry_run_accepts_existing_direct_journal() {
+    let (dir, legacy, target, root) = setup();
+    let state = dir.path().join("installer");
+    fs::create_dir_all(&state).unwrap();
+    let mut e = engine(&state, &legacy, &target);
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::InstallThala {
+        run = e.step(run).unwrap();
+    }
+    run.install_progress = Some(InstallProgressRecord {
+        installer_run_label: "run".into(),
+        container_started: false,
+        volume_set_key: None,
+        repo_seeded: false,
+        healthy: false,
+        smoke_claim: None,
+        smoke_submitted: false,
+        smoke_done: false,
+        deployment_sha256: Some("digest".into()),
+        smoke_submit_sha256: None,
+    });
+    atomic_json(&state.join("journal.json"), &run).unwrap();
+    let env = BTreeMap::from([("THALA_DEPLOYMENT".into(), "direct".into())]);
+    assert!(super::host::dispatch(
+        Command::Run {
+            legacy: "fixture".into(),
+            legacy_root: root,
+            dry_run: true
+        },
+        &state,
+        &env,
+        dir.path()
+    )
+    .is_ok());
+}
+
+struct RecoveryTarget<'a> {
+    inner: &'a Target,
+    state: PathBuf,
+}
+impl InstallTargetPort for RecoveryTarget<'_> {
+    fn prepare_smoke(&self, p: &InstallProgressRecord) -> Result<Option<String>, InstallerError> {
+        let prepared = super::smoke_submit::prepare_smoke_submit(
+            &self.state,
+            "repo",
+            p.smoke_claim.as_ref().unwrap().as_ref(),
+            true,
+        )?;
+        if let Some(expected) = &p.smoke_submit_sha256 {
+            super::smoke_submit::verify_smoke_submit(&self.state, expected)?;
+        }
+        Ok(Some(prepared.sha256))
+    }
+    fn install(&self, p: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
+        self.inner.install(p)
+    }
+    fn seed_repo(&self) -> Result<(), InstallerError> {
+        self.inner.seed_repo()
+    }
+    fn initialize_clean_state(&self) -> Result<(), InstallerError> {
+        self.inner.initialize_clean_state()
+    }
+    fn doctor_clean(&self) -> Result<bool, InstallerError> {
+        self.inner.doctor_clean()
+    }
+    fn health(&self) -> Result<bool, InstallerError> {
+        self.inner.health()
+    }
+    fn submit_smoke(&self, p: &InstallProgressRecord) -> Result<(), InstallerError> {
+        use std::io::Write;
+        let journal: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        assert_eq!(
+            journal.install_progress.unwrap().smoke_submit_sha256,
+            p.smoke_submit_sha256
+        );
+        let bytes = fs::read(self.state.join("smoke-submit.json")).unwrap();
+        let mut log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.state.join("submissions"))
+            .unwrap();
+        writeln!(
+            log,
+            "{}",
+            String::from_utf8(bytes).unwrap().replace('\n', "")
+        )
+        .unwrap();
+        self.inner.submit_smoke(p)
+    }
+    fn smoke_done(&self, p: &InstallProgressRecord) -> Result<bool, InstallerError> {
+        self.inner.smoke_done(p)
+    }
+    fn enable_intake(&self) -> Result<(), InstallerError> {
+        self.inner.enable_intake()
+    }
+}
+
+#[test]
+fn direct_smoke_recovers_after_submit_before_journal() {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(base) = std::env::var_os("THALA_RECOVERY_TEST_DIR") {
+        let base = PathBuf::from(base);
+        let state = base.join("installer");
+        let legacy = FixtureLegacy::open(&base.join("legacy")).unwrap();
+        let target = Target::new();
+        fs::copy(
+            base.join("installation.json"),
+            target.root.path().join("installation.json"),
+        )
+        .unwrap();
+        let direct = RecoveryTarget {
+            inner: &target,
+            state: state.clone(),
+        };
+        let mut e = engine(&state, &legacy, &target);
+        e.target = &direct;
+        e.kill_point = Some("15_after_submit_before_journal".into());
+        let run = read_json(&state.join("journal.json")).unwrap();
+        let _ = e.step(run);
+        panic!("故障點未觸發");
+    }
+    let (dir, legacy, target, _) = setup();
+    let state = dir.path().join("installer");
+    let direct = RecoveryTarget {
+        inner: &target,
+        state: state.clone(),
+    };
+    let mut e = engine(&state, &legacy, &target);
+    e.target = &direct;
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::ProductionSmoke {
+        run = e.step(run).unwrap();
+    }
+    e.save(&mut run).unwrap();
+    fs::copy(
+        target.root.path().join("installation.json"),
+        dir.path().join("installation.json"),
+    )
+    .unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "installer::tests::direct_smoke_recovers_after_submit_before_journal",
+        ])
+        .env("THALA_RECOVERY_TEST_DIR", dir.path())
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    let run: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
+    let progress = run.install_progress.as_ref().unwrap();
+    let hash = progress.smoke_submit_sha256.clone().unwrap();
+    assert!(!progress.smoke_submitted);
+    let path = state.join("smoke-submit.json");
+    let before = fs::read(&path).unwrap();
+    let inode = fs::metadata(&path).unwrap().ino();
+    let done = e.step(run).unwrap();
+    assert_eq!(
+        done.install_progress.unwrap().smoke_submit_sha256,
+        Some(hash)
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    let log = fs::read_to_string(state.join("submissions")).unwrap();
+    let entries: Vec<_> = log.lines().collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0], entries[1]);
+}

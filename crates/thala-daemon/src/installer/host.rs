@@ -896,7 +896,8 @@ fn dispatch_with_target(
                     if journal_binds_root(&recorded) {
                         engine.verify_target(&recorded)?;
                         if let Some(progress) = &recorded.install_progress {
-                            if progress.deployment_sha256.is_some()
+                            if !dry
+                                && progress.deployment_sha256.is_some()
                                 && progress.deployment_sha256 != selected.deployment_identity()?
                             {
                                 return Err(InstallerError::Adapter(

@@ -2642,6 +2642,78 @@ mod tests {
     use super::*;
     use thala_domain::ids::JobId;
 
+    #[cfg(target_os = "linux")]
+    fn assert_restore_failure_retries(local: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = config_at(temp.path());
+        let proc_root = temp.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        if local {
+            config.deployment = DeploymentKind::Local;
+        }
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        record_exit(&connection);
+        let objects = Path::new(&config.paths.attempt_objects_root);
+        fs::write(objects, b"block directory traversal").unwrap();
+        let lease = thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .remove(0);
+        test_set_live_pids(Some(vec![]));
+        let run = || {
+            if local {
+                local_recover_at(
+                    &connection,
+                    &config,
+                    &proc_root,
+                    &lease,
+                    &mut Vec::new(),
+                    |_, _, _, _| Ok(()),
+                )
+                .unwrap();
+            } else {
+                recover_one(&connection, &config, &lease, &mut Vec::new()).unwrap();
+            }
+        };
+        run();
+        let (cleared, released): (Option<i64>, Option<i64>) = connection.query_row(
+            "SELECT processes_cleared_seq, released_seq FROM uid_leases WHERE lease_id = 'job-1:1'", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert!(cleared.is_none());
+        assert!(released.is_none());
+        let entries: Vec<DoctorEntry> = serde_json::from_slice(
+            &fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::UidLeaseHeld
+                && entry.job.as_ref() == Some(&job)
+                && entry.detail.contains("修復 attempt object 群組失敗")));
+        fs::remove_file(objects).unwrap();
+        fs::create_dir_all(objects.join(attempt_key(&job))).unwrap();
+        run();
+        assert!(processes_cleared(&connection, &job).unwrap());
+        let lease = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+        assert_eq!(lease.len(), 1);
+        assert!(objects.join(attempt_key(&job)).join("00").is_dir());
+        test_set_live_pids(None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn container_restore_failure_keeps_lease_and_retries() {
+        assert_restore_failure_retries(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_restore_failure_keeps_lease_and_retries() {
+        assert_restore_failure_retries(true);
+    }
+
     #[cfg(unix)]
     #[test]
     fn restore_repacked_objects_and_preserve_symlinks() {

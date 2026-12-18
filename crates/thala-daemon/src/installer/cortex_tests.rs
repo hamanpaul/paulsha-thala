@@ -8,7 +8,7 @@ use super::{
     LegacyAdapterPort,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
 };
 
@@ -16,10 +16,30 @@ use std::{
 struct FakeHost {
     mode: u32,
     processes: Vec<HostProcessRecord>,
+    unit_enabled: bool,
+    wants: bool,
+    timer_active: bool,
 }
 impl HostOpsPort for FakeHost {
     fn unit(&mut self, _: &str, _: Option<&str>) -> Result<HostUnitRecord, String> {
-        Err("unexpected".into())
+        Ok(HostUnitRecord {
+            facts: super::cortex_disable::UnitFacts {
+                unit_file_state: if self.unit_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+                .into(),
+                active_state: if self.timer_active {
+                    "active"
+                } else {
+                    "inactive"
+                }
+                .into(),
+                wants_exists: Some(self.wants),
+            },
+            main_pid: 0,
+        })
     }
     fn stop_disable(&mut self, _: &str) -> Result<(), String> {
         Err("unexpected".into())
@@ -55,7 +75,10 @@ impl HostOpsPort for FakeHost {
         Ok(old)
     }
 }
-struct FakeWriter;
+#[derive(Default)]
+struct FakeWriter {
+    remaining: Cell<usize>,
+}
 impl WriterProbePort for FakeWriter {
     fn inode_of(&self, _: &Path) -> Result<Option<u64>, String> {
         Ok(None)
@@ -64,10 +87,16 @@ impl WriterProbePort for FakeWriter {
         Ok(String::new())
     }
     fn list_pids(&self) -> Result<Vec<u32>, String> {
-        Ok(vec![])
+        let n = self.remaining.get();
+        if n > 0 {
+            self.remaining.set(n.saturating_sub(1));
+            Ok(vec![42])
+        } else {
+            Ok(vec![])
+        }
     }
     fn cmdline(&self, _: u32) -> Result<Option<Vec<u8>>, String> {
-        Ok(None)
+        Ok(Some(b"paulsha_cortex.cli".to_vec()))
     }
     fn list_units(&self, _: bool) -> Result<String, String> {
         Ok(String::new())
@@ -122,8 +151,9 @@ fn adapter() -> CortexLegacy<FakeHost, FakeWriter, MemoryDisableJournalRecord> {
         host: RefCell::new(FakeHost {
             mode: 0o755,
             processes: vec![],
+            ..Default::default()
         }),
-        writer: FakeWriter,
+        writer: FakeWriter::default(),
         journal: RefCell::new(MemoryDisableJournalRecord::default()),
     }
 }
@@ -171,4 +201,70 @@ fn observation_window_is_ten_minutes() {
             .is_none()
     );
     assert_eq!(elapsed, std::time::Duration::from_secs(600));
+}
+
+#[test]
+fn unit_restart_sources_block_delete() {
+    let mut a = adapter();
+    a.host.borrow_mut().mode = 0;
+    let entrypoint = EntrypointDisableRecord {
+        block_method: "disable".into(),
+        applicable_identities: "user".into(),
+        verify_method: "unit".into(),
+    };
+    a.config.disable_inventory.entries.push(DisableEntryRecord {
+        id: "timer".into(),
+        entrypoint: entrypoint.clone(),
+        kind: DisableEntryKind::UserTimer {
+            unit: "manager.timer".into(),
+            wants: "~/timer".into(),
+            service: "manager.service".into(),
+        },
+    });
+    a.config.disable_inventory.entries.push(DisableEntryRecord {
+        id: "monitor".into(),
+        entrypoint,
+        kind: DisableEntryKind::UserService {
+            unit: "monitor.service".into(),
+            wants: Some("~/monitor".into()),
+        },
+    });
+    for (enabled, wants, active) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        {
+            let mut host = a.host.borrow_mut();
+            host.unit_enabled = enabled;
+            host.wants = wants;
+            host.timer_active = active;
+        }
+        assert!(a
+            .writers_can_restart()
+            .unwrap()
+            .iter()
+            .any(|(_, active)| *active));
+    }
+    {
+        let mut host = a.host.borrow_mut();
+        host.unit_enabled = false;
+        host.wants = false;
+        host.timer_active = false;
+    }
+    assert!(a
+        .writers_can_restart()
+        .unwrap()
+        .iter()
+        .all(|(_, active)| !*active));
+}
+#[test]
+fn shutdown_polls_until_clear_or_deadline() {
+    let a = adapter();
+    a.writer.remaining.set(1);
+    assert!(a.shutdown_acknowledged(1).unwrap());
+    a.writer.remaining.set(usize::MAX);
+    let started = std::time::Instant::now();
+    assert!(!a.shutdown_acknowledged(1).unwrap());
+    assert!(started.elapsed() < std::time::Duration::from_millis(1150));
 }

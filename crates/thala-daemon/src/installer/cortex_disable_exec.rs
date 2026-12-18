@@ -719,12 +719,37 @@ impl HostOpsPort for SystemHostOpsPort {
     }
     fn content_hits(&mut self, path: &str, forbidden: &[String]) -> Result<Vec<String>, String> {
         use std::io::Read;
+        use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
+        use std::path::Component;
+        let path = self.expand(path);
+        let mut components = path.components();
+        if components.next() != Some(Component::RootDir) {
+            return Err("內容檢查路徑必須為絕對路徑".into());
+        }
+        let names = components
+            .map(|component| match component {
+                Component::Normal(name) => Ok(name),
+                _ => Err("內容檢查路徑無效"),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (name, parents) = names.split_last().ok_or("內容檢查路徑無效")?;
+        let mut directory = std::fs::File::open("/").map_err(|e| e.to_string())?;
+        for parent in parents {
+            let anchored =
+                std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+            directory = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(anchored.join(parent))
+                .map_err(|e| e.to_string())?;
+        }
+        let anchored = std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
         let mut content = String::new();
         std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.expand(path))
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(anchored.join(name))
             .map_err(|e| e.to_string())?
             .read_to_string(&mut content)
             .map_err(|e| e.to_string())?;

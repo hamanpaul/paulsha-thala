@@ -1014,3 +1014,22 @@ fn system_host_executes_and_restores_four_copies() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_content_check_rejects_symlink_components() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("real")).unwrap();
+    std::fs::write(temp.path().join("real/check"), "forbidden").unwrap();
+    symlink("real", temp.path().join("link")).unwrap();
+    symlink("real/check", temp.path().join("file-link")).unwrap();
+    let mut host = SystemHostOpsPort::new("systemctl", temp.path(), vec![]);
+    let forbidden = vec!["forbidden".to_string()];
+    assert_eq!(
+        host.content_hits("~/real/check", &forbidden).unwrap(),
+        forbidden
+    );
+    assert!(host.content_hits("~/link/check", &forbidden).is_err());
+    assert!(host.content_hits("~/file-link", &forbidden).is_err());
+}

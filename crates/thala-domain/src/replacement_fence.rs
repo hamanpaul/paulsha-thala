@@ -394,15 +394,24 @@ pub fn installer_next(
             .replacement
             .as_ref()
             .is_some_and(|replacement| replacement.resume_removal);
-    if resume
-        && matches!(
-            event,
-            InstallerStepEvent::Scanned(_)
-                | InstallerStepEvent::FenceEstablished
-                | InstallerStepEvent::LegacyStopped
-        )
-    {
-        return (next, InstallerStepOutcome::Advance(run.step));
+    if resume && run.step < InstallerStepKind::RemoveLegacy {
+        let allowed = matches!(event, InstallerStepEvent::StepFailed { .. })
+            || matches!(
+                (run.step, event),
+                (
+                    InstallerStepKind::VerifyFenceEffective,
+                    InstallerStepEvent::StepSucceeded | InstallerStepEvent::FenceProbe { .. }
+                ) | (
+                    InstallerStepKind::AwaitShutdownAck,
+                    InstallerStepEvent::ShutdownAcked { .. }
+                ) | (
+                    InstallerStepKind::VerifyNoAutoRestart,
+                    InstallerStepEvent::StepSucceeded | InstallerStepEvent::AutoRestartProbe { .. }
+                )
+            );
+        if !allowed {
+            return (next, InstallerStepOutcome::Advance(run.step));
+        }
     }
     let mut advance = |step| {
         next.step = step;

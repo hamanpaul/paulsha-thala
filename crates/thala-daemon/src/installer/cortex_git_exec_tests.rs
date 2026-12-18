@@ -506,3 +506,77 @@ fn execute_removes_only_listed_prunable_registration() {
     assert!(!metadata.exists());
     execute_git(&CommandGitPort, &record, &[], &mut journal).unwrap();
 }
+
+#[test]
+fn changed_ref_stops_mixed_batch_before_removing_worktree_metadata() {
+    use super::cortex_git::{GitRecord, GitRefRecord, GitWorktreeRecord};
+    use super::cortex_git_exec::execute_git;
+    use super::cortex_removal_exec::MemoryRemovalJournalRecord;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let tree = dir.path().join("tree");
+    std::fs::create_dir(&repo).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["commit", "--allow-empty", "-qm", "first"]);
+    run(&["branch", "first"]);
+    run(&["branch", "second"]);
+    let oid = run(&["rev-parse", "HEAD"]);
+    run(&["worktree", "add", "--detach", tree.to_str().unwrap()]);
+    std::fs::remove_dir_all(&tree).unwrap();
+    let common = repo.join(".git").to_str().unwrap().to_owned();
+    let record = GitRecord {
+        schema_version: 1,
+        refs: ["first", "second"]
+            .iter()
+            .map(|name| GitRefRecord {
+                id: (*name).into(),
+                common_dir: common.clone(),
+                repo_slug: "fixture".into(),
+                ref_name: format!("refs/heads/{name}"),
+                oid: oid.clone(),
+                evidence: "fixture".into(),
+            })
+            .collect(),
+        worktrees: vec![GitWorktreeRecord {
+            id: "tree".into(),
+            common_dir: common,
+            path: tree.to_str().unwrap().into(),
+            metadata: "tree".into(),
+            head_oid: oid.clone(),
+            prunable: true,
+            evidence: "fixture".into(),
+        }],
+        clones: vec![],
+    };
+    run(&["commit", "--allow-empty", "-qm", "second"]);
+    let new_oid = run(&["rev-parse", "HEAD"]);
+    run(&["update-ref", "refs/heads/second", &new_oid]);
+    assert!(execute_git(
+        &CommandGitPort,
+        &record,
+        &[],
+        &mut MemoryRemovalJournalRecord::default()
+    )
+    .is_err());
+    assert_eq!(run(&["rev-parse", "refs/heads/first"]), oid);
+    assert_eq!(run(&["rev-parse", "refs/heads/second"]), new_oid);
+    assert!(repo.join(".git/worktrees/tree").is_dir());
+}

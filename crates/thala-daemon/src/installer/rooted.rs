@@ -10,10 +10,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+type InventoryComponents = Vec<(OsString, u64, u64)>;
 struct InventoryPreflight {
     changed: Vec<String>,
-    components: Vec<(OsString, u64, u64)>,
-    removals: Vec<(Vec<(OsString, u64, u64)>, bool)>,
+    components: InventoryComponents,
+    removals: Vec<(InventoryComponents, bool)>,
 }
 pub(in crate::installer) struct Root {
     directory: File,

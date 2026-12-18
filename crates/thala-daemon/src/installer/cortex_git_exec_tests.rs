@@ -6,6 +6,8 @@ fn git_port_reads_and_conditionally_deletes_ref() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
         let output = Command::new("git")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .arg("-C")
             .arg(dir.path())
             .args(args)
@@ -49,6 +51,8 @@ fn git_port_observes_worktrees_heads_status_and_stash() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
         let output = Command::new("git")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .arg("-C")
             .arg(dir.path())
             .args(args)
@@ -80,6 +84,8 @@ fn main_reachability_excludes_listed_branch() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
         let output = Command::new("git")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .arg("-C")
             .arg(dir.path())
             .args(args)
@@ -114,6 +120,8 @@ fn verification_reports_each_category_separately() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap();
     let output = Command::new("git")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .arg("-C")
         .arg(root)
         .args(["init", "-q"])
@@ -167,6 +175,8 @@ fn ref_oid_rejects_revision_expressions() {
         vec!["branch", "fixture"],
     ] {
         assert!(Command::new("git")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .arg("-C")
             .arg(dir.path())
             .args(args)
@@ -197,6 +207,8 @@ fn git_ref_batch_rejects_changed_oid_before_deleting_anything() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
         let out = Command::new("git")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .arg("-C")
             .arg(dir.path())
             .args(args)
@@ -256,6 +268,8 @@ fn completed_ref_resume_rejects_recreated_ref() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
         let out = Command::new("git")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .arg("-C")
             .arg(dir.path())
             .args(args)
@@ -320,11 +334,11 @@ fn git_port_observes_prunable_worktree_and_independent_clone() {
     std::fs::create_dir(&repo).unwrap();
     let run = |cwd: &std::path::Path, args: &[&str]| {
         let out = Command::new("git")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .arg("-C")
             .arg(cwd)
             .args(args)
-            .env_remove("GIT_OBJECT_DIRECTORY")
-            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "fixture")

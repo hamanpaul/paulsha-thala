@@ -200,6 +200,8 @@ fn resume_transitions() {
         S::AuthorityScan,
         S::EstablishFence,
         S::StopLegacy,
+        S::RemoveLegacy,
+        S::VerifyAbsent,
     ] {
         for event in [
             E::Scanned(scan.clone()),

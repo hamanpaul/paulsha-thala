@@ -394,6 +394,9 @@ pub fn installer_next(
             .replacement
             .as_ref()
             .is_some_and(|replacement| replacement.resume_removal);
+    if resume && matches!(event, InstallerStepEvent::Scanned(_)) {
+        return (next, InstallerStepOutcome::Advance(run.step));
+    }
     if resume && run.step < InstallerStepKind::RemoveLegacy {
         let allowed = matches!(event, InstallerStepEvent::StepFailed { .. })
             || matches!(

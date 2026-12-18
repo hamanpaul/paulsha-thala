@@ -245,7 +245,9 @@ fn copy_execution_resume_restore_and_drift() {
 }
 
 use super::cortex_disable::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 fn sample() -> (
     DisableInventoryRecord,
@@ -354,6 +356,7 @@ fn sample() -> (
 
 #[derive(Default)]
 struct TestHost {
+    events: Rc<RefCell<Vec<String>>>,
     units: HashMap<String, HostUnitRecord>,
     copies: HashMap<String, HostCopyRecord>,
     processes: Vec<HostProcessRecord>,
@@ -365,6 +368,7 @@ struct TestHost {
 }
 impl TestHost {
     fn change(&mut self, value: String) -> Result<(), String> {
+        self.events.borrow_mut().push(format!("change:{value}"));
         if self.fail_at == Some(self.changes.len()) {
             self.fail_at = None;
             return Err("interrupted".into());
@@ -374,7 +378,10 @@ impl TestHost {
     }
 }
 impl HostOpsPort for TestHost {
-    fn unit(&mut self, unit: &str, _: Option<&str>) -> Result<HostUnitRecord, String> {
+    fn unit(&mut self, unit: &str, wants: Option<&str>) -> Result<HostUnitRecord, String> {
+        self.events
+            .borrow_mut()
+            .push(format!("unit:{unit}:{wants:?}"));
         Ok(self.units[unit].clone())
     }
     fn stop_disable(&mut self, unit: &str) -> Result<(), String> {
@@ -406,6 +413,7 @@ impl HostOpsPort for TestHost {
         Ok(())
     }
     fn processes(&mut self) -> Result<Vec<HostProcessRecord>, String> {
+        self.events.borrow_mut().push("processes".into());
         Ok(self.processes.clone())
     }
     fn stop_process(&mut self, pid: u32, ticks: u64) -> Result<(), String> {
@@ -414,10 +422,16 @@ impl HostOpsPort for TestHost {
             .retain(|p| (p.pid, p.started_ticks) != (pid, ticks));
         Ok(())
     }
-    fn import_succeeds(&mut self, _: &str, _: &str) -> Result<bool, String> {
+    fn import_succeeds(&mut self, python: &str, module: &str) -> Result<bool, String> {
+        self.events
+            .borrow_mut()
+            .push(format!("import:{python}:{module}"));
         Ok(self.import_succeeds)
     }
-    fn content_hits(&mut self, _: &str, _: &[String]) -> Result<Vec<String>, String> {
+    fn content_hits(&mut self, path: &str, forbidden: &[String]) -> Result<Vec<String>, String> {
+        self.events
+            .borrow_mut()
+            .push(format!("content:{path}:{forbidden:?}"));
         Ok(if self.hits {
             vec!["old".into()]
         } else {
@@ -425,6 +439,7 @@ impl HostOpsPort for TestHost {
         })
     }
     fn copy(&mut self, path: &str) -> Result<HostCopyRecord, String> {
+        self.events.borrow_mut().push(format!("copy:{path}"));
         Ok(self.copies[path].clone())
     }
     fn set_copy_mode(
@@ -434,6 +449,9 @@ impl HostOpsPort for TestHost {
         inode: u64,
         mode: u32,
     ) -> Result<u32, String> {
+        self.events
+            .borrow_mut()
+            .push(format!("identity:{path}:{device}:{inode}:{mode}"));
         self.change(format!("mode:{path}:{mode}"))?;
         let copy = self.copies.get_mut(path).unwrap();
         assert_eq!((copy.device, copy.inode), (device, inode));
@@ -576,4 +594,184 @@ fn verification_returns_entry_results_and_rejects_missing_facts() {
     assert!(evaluation.entries.iter().all(|(_, ok)| !ok));
     host.units.get_mut("timer").unwrap().facts.wants_exists = None;
     assert!(verify_disabled(&inventory, &mut host, &probes).is_err());
+}
+
+#[test]
+fn every_operation_records_intent_observation_and_result() {
+    let (inventory, probes, mut host) = sample();
+    let mut journal = EventJournal::new(host.events.clone());
+    execute_disable(&inventory, &mut host, &mut journal, &probes).unwrap();
+    restore(&inventory, &mut host, &mut journal).unwrap();
+    assert_event_order(&host.events.borrow());
+}
+
+struct EventJournal {
+    inner: MemoryDisableJournalRecord,
+    events: Rc<RefCell<Vec<String>>>,
+    reject: Option<(String, String)>,
+}
+impl EventJournal {
+    fn new(events: Rc<RefCell<Vec<String>>>) -> Self {
+        Self {
+            inner: MemoryDisableJournalRecord::default(),
+            events,
+            reject: None,
+        }
+    }
+}
+impl DisableJournalPort for EventJournal {
+    fn record_intent(
+        &mut self,
+        id: &str,
+        step: &str,
+        original: DisableOriginalRecord,
+    ) -> Result<(), String> {
+        self.events
+            .borrow_mut()
+            .push(format!("intent:{id}:{step}:{original:?}"));
+        if self
+            .reject
+            .as_ref()
+            .is_some_and(|(i, s)| i == id && s == step)
+        {
+            return Err("intent failed".into());
+        }
+        self.inner.record_intent(id, step, original)
+    }
+    fn record_result(&mut self, id: &str, step: &str, observation: String) -> Result<(), String> {
+        self.events
+            .borrow_mut()
+            .push(format!("result:{id}:{step}:{observation}"));
+        self.inner.record_result(id, step, observation)
+    }
+    fn completed(&self, id: &str, step: &str) -> Result<bool, String> {
+        self.inner.completed(id, step)
+    }
+    fn original(&self, id: &str, step: &str) -> Result<Option<DisableOriginalRecord>, String> {
+        self.inner.original(id, step)
+    }
+}
+
+fn assert_event_order(events: &[String]) {
+    let operations = [
+        ("timer", "disable", "disable:timer", "unit:timer:"),
+        ("manager", "disable", "disable:manager", "unit:manager:"),
+        ("monitor", "disable", "disable:monitor", "unit:monitor:"),
+        ("copy0", "restrict", "mode:~/copy0:0", "copy:~/copy0"),
+        ("copy1", "restrict", "mode:~/copy1:0", "copy:~/copy1"),
+        ("copy2", "restrict", "mode:~/copy2:0", "copy:~/copy2"),
+        ("copy3", "restrict", "mode:~/copy3:0", "copy:~/copy3"),
+        ("42:12", "stop_process", "stop:42:12", "processes"),
+        ("copy3", "restore_mode", "mode:~/copy3:493", "copy:~/copy3"),
+        ("copy2", "restore_mode", "mode:~/copy2:493", "copy:~/copy2"),
+        ("copy1", "restore_mode", "mode:~/copy1:493", "copy:~/copy1"),
+        ("copy0", "restore_mode", "mode:~/copy0:493", "copy:~/copy0"),
+        ("timer", "enable", "enable:timer", "unit:timer:"),
+        ("monitor", "enable", "enable:monitor", "unit:monitor:"),
+        ("timer", "start", "start:timer", "unit:timer:"),
+        ("manager", "start", "start:manager", "unit:manager:"),
+        ("monitor", "start", "start:monitor", "unit:monitor:"),
+    ];
+    let mut previous = 0;
+    for (id, step, change, observation) in operations {
+        let intent = events
+            .iter()
+            .position(|e| e.starts_with(&format!("intent:{id}:{step}:")))
+            .unwrap();
+        let mutation = events
+            .iter()
+            .position(|e| e == &format!("change:{change}"))
+            .unwrap();
+        let result = events
+            .iter()
+            .position(|e| e.starts_with(&format!("result:{id}:{step}:")))
+            .unwrap();
+        assert!(
+            previous <= intent && intent < mutation && mutation < result,
+            "{id} {step}"
+        );
+        assert!(
+            events[mutation + 1..result]
+                .iter()
+                .any(|e| e.starts_with(observation)),
+            "{id} {step}"
+        );
+        previous = result;
+    }
+    let first = events
+        .iter()
+        .position(|e| e.starts_with("intent:"))
+        .unwrap();
+    for prefix in [
+        "processes",
+        "content:~/script:",
+        "unit:timer:",
+        "unit:manager:",
+        "unit:monitor:",
+        "copy:~/copy0",
+        "copy:~/copy1",
+        "copy:~/copy2",
+        "copy:~/copy3",
+        "import:python:module",
+    ] {
+        assert!(
+            events[..first].iter().any(|e| e.starts_with(prefix)),
+            "{prefix}"
+        );
+    }
+    let stop_result = events
+        .iter()
+        .position(|e| e.starts_with("result:42:12:stop_process:"))
+        .unwrap();
+    let restore_intent = events
+        .iter()
+        .position(|e| e.starts_with("intent:copy3:restore_mode:"))
+        .unwrap();
+    for prefix in [
+        "processes",
+        "content:~/script:",
+        "unit:timer:",
+        "copy:~/copy3",
+        "import:python:module",
+    ] {
+        assert!(
+            events[stop_result + 1..restore_intent]
+                .iter()
+                .any(|e| e.starts_with(prefix)),
+            "{prefix}"
+        );
+    }
+}
+
+#[test]
+fn later_failed_intents_prevent_corresponding_mutations() {
+    for (id, step, change, restoring) in [
+        ("copy2", "restrict", "mode:~/copy2:0", false),
+        ("42:12", "stop_process", "stop:42:12", false),
+        ("copy2", "restore_mode", "mode:~/copy2:493", true),
+        ("monitor", "enable", "enable:monitor", true),
+        ("manager", "start", "start:manager", true),
+    ] {
+        let (inventory, probes, mut host) = sample();
+        let mut journal = EventJournal::new(host.events.clone());
+        if restoring {
+            execute_disable(&inventory, &mut host, &mut journal, &probes).unwrap();
+        }
+        journal.reject = Some((id.into(), step.into()));
+        let result = if restoring {
+            restore(&inventory, &mut host, &mut journal)
+        } else {
+            execute_disable(&inventory, &mut host, &mut journal, &probes)
+        };
+        assert!(result.is_err(), "{id} {step}");
+        assert!(
+            !host.changes.iter().any(|event| event == change),
+            "{id} {step}"
+        );
+        assert!(host
+            .events
+            .borrow()
+            .iter()
+            .any(|event| event.starts_with(&format!("intent:{id}:{step}:"))));
+    }
 }

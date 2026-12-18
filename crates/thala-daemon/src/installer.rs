@@ -67,6 +67,11 @@ pub mod cortex_effects;
 #[cfg(test)]
 #[path = "installer/cortex_effects_tests.rs"]
 mod cortex_effects_tests;
+/// cortex Git 清理清單與判定（純函式）。
+pub mod cortex_git;
+#[cfg(test)]
+#[path = "installer/cortex_git_tests.rs"]
+mod cortex_git_tests;
 /// cortex 固定盤點與清單契約（只含格式與驗證，無 I/O）。
 pub mod cortex_inventory;
 /// cortex 未決工作只讀掃描器（M6 D1-2）。

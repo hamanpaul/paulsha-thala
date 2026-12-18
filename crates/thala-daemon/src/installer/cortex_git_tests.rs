@@ -1,0 +1,132 @@
+use super::cortex_git::*;
+
+#[test]
+fn c9_clone_retained_unless_all_conditions() {
+    let mut facts = CloneFacts {
+        path_fields: Some(vec!["worktree".into()]),
+        heads: Some(vec![true]),
+        status_empty: Some(true),
+        stash_count: Some(0),
+    };
+    assert_eq!(judge_clone(&facts).unwrap(), CloneVerdict::Eligible);
+    facts.path_fields = Some(vec![]);
+    facts.heads = Some(vec![false]);
+    facts.status_empty = Some(false);
+    facts.stash_count = Some(1);
+    assert_eq!(
+        judge_clone(&facts).unwrap(),
+        CloneVerdict::Retain(vec![
+            CloneReason::MissingEvidence,
+            CloneReason::UnreachableHead,
+            CloneReason::Dirty,
+            CloneReason::Stash
+        ])
+    );
+    facts.status_empty = None;
+    assert!(judge_clone(&facts).is_err());
+}
+
+fn fixture() -> (GitRecord, GitFacts) {
+    let oid = "a".repeat(40);
+    (
+        GitRecord {
+            schema_version: 1,
+            refs: vec![GitRefRecord {
+                id: "r".into(),
+                common_dir: "/tmp/repo/.git".into(),
+                repo_slug: "example/repo".into(),
+                ref_name: "refs/heads/topic".into(),
+                oid: oid.clone(),
+                evidence: "job".into(),
+            }],
+            worktrees: vec![GitWorktreeRecord {
+                id: "w".into(),
+                common_dir: "/tmp/repo/.git".into(),
+                path: "/tmp/worktree".into(),
+                metadata: "worktree".into(),
+                head_oid: oid.clone(),
+                prunable: true,
+            }],
+            clones: vec![GitCloneRecord {
+                id: "c".into(),
+                path: "/tmp/clone".into(),
+                common_dir: "/tmp/repo/.git".into(),
+                jobs_path: "/tmp/jobs.json".into(),
+                field: "worktree".into(),
+                value: "/tmp/clone".into(),
+            }],
+        },
+        GitFacts {
+            refs: vec![GitRefFacts {
+                id: "r".into(),
+                oid: Some(oid.clone()),
+                checked_out: Some(false),
+            }],
+            worktrees: vec![GitWorktreeFacts {
+                id: "w".into(),
+                head_oid: Some(oid),
+                identity_matches: Some(true),
+                directory_exists: Some(false),
+            }],
+            clones: vec![GitCloneFacts {
+                id: "c".into(),
+                facts: CloneFacts {
+                    path_fields: Some(vec!["worktree".into()]),
+                    heads: Some(vec![true]),
+                    status_empty: Some(true),
+                    stash_count: Some(0),
+                },
+            }],
+        },
+    )
+}
+
+#[test]
+fn c9_git_oid_changed_refused() {
+    let (r, mut f) = fixture();
+    f.refs[0].oid = Some("b".repeat(40));
+    assert!(plan(&r, &f, &[]).is_err());
+    f.refs[0].oid = Some("a".repeat(40));
+    f.refs[0].checked_out = Some(true);
+    assert!(plan(&r, &f, &[]).is_err());
+    f.refs[0].checked_out = Some(false);
+    f.worktrees[0].directory_exists = Some(true);
+    assert!(plan(&r, &f, &[]).is_err());
+}
+#[test]
+fn c9_git_metadata_removed_exactly() {
+    let (r, f) = fixture();
+    let ops = plan(&r, &f, &[]).unwrap();
+    assert_eq!(
+        ops.iter().map(|o| &o.kind).collect::<Vec<_>>(),
+        vec![
+            &GitOperationKind::VerifyOid,
+            &GitOperationKind::VerifyOid,
+            &GitOperationKind::VerifyWorktree,
+            &GitOperationKind::RemoveMetadata,
+            &GitOperationKind::DeleteRef,
+            &GitOperationKind::DeleteClone
+        ]
+    );
+    assert_eq!(ops[3].id, "w");
+    assert_eq!(ops[4].old_oid, Some("a".repeat(40)));
+}
+#[test]
+fn invalid_refs_are_refused() {
+    let (mut r, _) = fixture();
+    for name in [
+        "HEAD",
+        "refs/heads/main",
+        "refs/remotes/origin/main",
+        "refs/tags/v1",
+        "refs/stash",
+        "refs/heads/*",
+        "refs/cortex/mirror/0000000000000000/default",
+    ] {
+        r.refs[0].ref_name = name.into();
+        assert!(validate(&r, &[]).is_err(), "{name}");
+    }
+    r.refs[0].ref_name = "refs/heads/topic".into();
+    r.refs[0].oid = "z".repeat(40);
+    assert!(validate(&r, &[]).is_err());
+}

@@ -36,3 +36,55 @@ impl RemovalJournalPort for MemoryRemovalJournalRecord {
         Ok(())
     }
 }
+
+/// 查詢清冊路徑下目前已追蹤的檔案數。
+pub trait TrackedFilesPort {
+    fn tracked_files(
+        &self,
+        repo: &std::path::Path,
+        relative: &std::path::Path,
+    ) -> Result<u64, String>;
+}
+
+/// 使用不取得選擇性鎖的 Git 查詢。
+pub struct GitTrackedFilesPort;
+impl TrackedFilesPort for GitTrackedFilesPort {
+    fn tracked_files(
+        &self,
+        repo: &std::path::Path,
+        relative: &std::path::Path,
+    ) -> Result<u64, String> {
+        use std::path::Component;
+        if relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+            || relative.as_os_str().is_empty()
+        {
+            return Err("無效的 repo 相對路徑".into());
+        }
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["ls-files", "-z", "--"])
+            .arg(relative)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err("git ls-files 失敗".into());
+        }
+        Ok(output.stdout.iter().filter(|byte| **byte == 0).count() as u64)
+    }
+}
+
+/// 逐項檢查連結本身；查詢錯誤不視為缺席。
+pub fn verify_absent_items(paths: &[std::path::PathBuf]) -> Vec<Result<bool, String>> {
+    paths
+        .iter()
+        .map(|path| match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e.to_string()),
+        })
+        .collect()
+}

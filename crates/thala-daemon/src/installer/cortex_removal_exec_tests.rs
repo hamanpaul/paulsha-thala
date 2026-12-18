@@ -14,3 +14,42 @@ fn restoration_and_removal_have_distinct_journal_entries() {
     assert!(!journal.intent("item", &remove).unwrap());
     assert!(journal.record_completed("item", &remove).is_err());
 }
+
+#[test]
+fn tracked_files_and_absence_are_observed() {
+    use super::cortex_removal_exec::{verify_absent_items, GitTrackedFilesPort, TrackedFilesPort};
+    use std::fs;
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .arg(repo)
+        .status()
+        .unwrap()
+        .success());
+    fs::create_dir(repo.join("runtime")).unwrap();
+    fs::write(repo.join("runtime/file"), b"x").unwrap();
+    assert_eq!(
+        GitTrackedFilesPort
+            .tracked_files(repo, std::path::Path::new("runtime"))
+            .unwrap(),
+        0
+    );
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["add", "runtime/file"])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        GitTrackedFilesPort
+            .tracked_files(repo, std::path::Path::new("runtime"))
+            .unwrap(),
+        1
+    );
+    let results = verify_absent_items(&[repo.join("runtime/file"), repo.join("missing")]);
+    assert_eq!(results[0].as_ref().unwrap(), &false);
+    assert_eq!(results[1].as_ref().unwrap(), &true);
+}

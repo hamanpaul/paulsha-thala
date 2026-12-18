@@ -3300,10 +3300,20 @@ print(shm)
                 r#"; object=$(git rev-parse HEAD:first.txt); prefix=$(printf %.2s "$object"); suffix=${object#??}; rm "$GIT_OBJECT_DIRECTORY/$prefix/$suffix""#
             }
             "repack" => repack_attempt_command(),
-            "valid" | "wrapper-dead" | "terminal-straggler" | "spawn-fail" | "prep-attack" => "",
+            "valid"
+            | "wrapper-dead"
+            | "terminal-straggler"
+            | "spawn-fail"
+            | "prep-attack"
+            | "repack-before-commit" => "",
             _ => panic!("unknown WP8 case"),
         };
-        let action = format!("alias.wp8=!cat /proc/self/status > \"$HOME/status.txt\"; printf first > first.txt; printf second > second.txt; git add first.txt second.txt && git commit -q -m wp8{mutation}");
+        let before_commit = if case == "repack-before-commit" {
+            "git repack -a -d -l && "
+        } else {
+            ""
+        };
+        let action = format!("alias.wp8=!{before_commit}cat /proc/self/status > \"$HOME/status.txt\"; printf first > first.txt; printf second > second.txt; git add first.txt second.txt && git commit -q -m wp8{mutation}");
         let scenario = runtime
             .write_scenario(&serde_json::json!({
                 "paid_call":false,"model":model,"skill_usage_reported":true,"codex_thread_id":"wp8-builder-thread",
@@ -4388,6 +4398,34 @@ print(shm)
         for case in ["corrupt", "dangling", "preplant", "repack"] {
             let _ = builder_roundtrip(case);
         }
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn repack_before_commit_is_collected_and_core_reads_tree() {
+        let (runtime, config, _connection, commit) = builder_roundtrip("repack-before-commit");
+        let home = runtime.root.path().join("core-reader-home");
+        fs::create_dir(&home).unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            format!("[safe]\n directory = {}\n", config.repo_dir),
+        )
+        .unwrap();
+        mode(&home, 0o755);
+        assert!(run_as(common::TEST_CORE_UID, || {
+            Ok(Command::new("git")
+                .env_clear()
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args([
+                    "-C",
+                    &config.repo_dir,
+                    "rev-parse",
+                    &format!("{}^{{tree}}", commit.as_ref()),
+                ])
+                .status()?
+                .success())
+        }));
     }
 
     #[test]

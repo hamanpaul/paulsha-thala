@@ -2696,6 +2696,55 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn job_gitconfig_disables_automatic_maintenance() {
+        use std::process::Command;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let repo = temp.path().join("repo");
+        let objects = temp.path().join("objects");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&objects).unwrap();
+        let config = config_at(temp.path());
+        write_job_gitconfig(&config, &home).unwrap();
+        let text = fs::read_to_string(home.join(".gitconfig")).unwrap();
+        assert!(text.contains("[gc]\n\tauto = 0"));
+        assert!(text.contains("[maintenance]\n\tauto = false"));
+        prepare_object_directories(&objects, 0, 0).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_OBJECT_DIRECTORY", &objects)
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        for i in 0..3 {
+            fs::write(repo.join("file"), i.to_string()).unwrap();
+            git(&["add", "file"]);
+            git(&["commit", "-q", "-m", "test"]);
+        }
+        git(&["gc", "--auto"]);
+        assert_eq!(
+            (0..=255)
+                .filter(|n| objects.join(format!("{n:02x}")).is_dir())
+                .count(),
+            256
+        );
+    }
+
+    #[cfg(unix)]
     fn suspension_fixture(
         root: &Path,
         install_freeze: bool,

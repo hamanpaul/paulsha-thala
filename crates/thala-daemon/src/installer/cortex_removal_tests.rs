@@ -337,3 +337,11 @@ fn git_ref_cannot_be_planned_as_a_file() {
     let valid = validate_entry(&git_ref).unwrap();
     assert!(plan_removal(&[valid], "/synthetic", &[]).is_err());
 }
+
+#[test]
+fn worktree_cannot_be_planned_as_a_file() {
+    let mut worktree = entry("~/old-worktree", EntryKind::Worktree);
+    worktree.git_item = Some("repo@oid".into());
+    let valid = validate_entry(&worktree).unwrap();
+    assert!(plan_removal(&[valid], "/synthetic", &[]).is_err());
+}

@@ -38,9 +38,9 @@ pub fn plan_removal(
     }
     if entries
         .iter()
-        .any(|item| item.entry().kind == EntryKind::GitRef)
+        .any(|item| matches!(item.entry().kind, EntryKind::GitRef | EntryKind::Worktree))
     {
-        return Err("Git ref 必須由 git 操作處理".into());
+        return Err("Git ref 與 worktree 必須由 git 操作處理".into());
     }
     let paths: HashSet<_> = entries
         .iter()

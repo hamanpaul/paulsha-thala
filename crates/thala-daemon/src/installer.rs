@@ -99,6 +99,11 @@ mod cortex_git_tests;
 pub mod cortex_inventory;
 /// cortex 移除計畫與判定（純函式）。
 pub mod cortex_removal;
+#[cfg(all(unix, feature = "test-support"))]
+pub mod cortex_removal_exec;
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/cortex_removal_exec_tests.rs"]
+mod cortex_removal_exec_tests;
 #[cfg(test)]
 #[path = "installer/cortex_removal_tests.rs"]
 mod cortex_removal_tests;

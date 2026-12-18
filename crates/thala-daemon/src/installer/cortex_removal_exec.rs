@@ -88,3 +88,47 @@ pub fn verify_absent_items(paths: &[std::path::PathBuf]) -> Vec<Result<bool, Str
         })
         .collect()
 }
+
+/// 驗證停用路徑屬於固定清冊，必須在任何變更前呼叫。
+pub fn validate_disabled_paths(
+    entries: &[super::cortex_inventory::ExecutableEntryView],
+    home: &str,
+    disabled: &[String],
+) -> Result<(), String> {
+    use super::cortex_inventory::EntryKind;
+    use std::path::{Component, Path, PathBuf};
+    let expand = |value: &str| -> Result<PathBuf, String> {
+        let path = match value.strip_prefix("~/") {
+            Some(rest) => Path::new(home).join(rest),
+            None => PathBuf::from(value),
+        };
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| !matches!(part, Component::RootDir | Component::Normal(_)))
+            || value
+                .split('/')
+                .any(|part| part == "." || part == ".." || part.is_empty())
+                && !value.starts_with('/')
+        {
+            return Err("停用路徑無效".into());
+        }
+        Ok(path)
+    };
+    for path in disabled {
+        let path = expand(path)?;
+        let mut covered = false;
+        for item in entries {
+            let entry = item.entry();
+            let base = expand(&entry.path)?;
+            if path == base || (entry.kind == EntryKind::Directory && path.starts_with(&base)) {
+                covered = true;
+                break;
+            }
+        }
+        if !covered {
+            return Err("停用路徑不在清冊內".into());
+        }
+    }
+    Ok(())
+}

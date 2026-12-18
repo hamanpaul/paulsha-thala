@@ -53,3 +53,11 @@ fn tracked_files_and_absence_are_observed() {
     assert_eq!(results[0].as_ref().unwrap(), &false);
     assert_eq!(results[1].as_ref().unwrap(), &true);
 }
+
+#[test]
+fn disabled_path_outside_inventory_is_rejected_before_mutation() {
+    use super::cortex_removal_exec::validate_disabled_paths;
+    assert!(validate_disabled_paths(&[], "/tmp/example", &["~/unknown".into()]).is_err());
+    assert!(validate_disabled_paths(&[], "/tmp/example", &["~/../escape".into()]).is_err());
+    assert!(validate_disabled_paths(&[], "/tmp/example", &[]).is_ok());
+}

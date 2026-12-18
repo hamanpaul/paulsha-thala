@@ -130,3 +130,56 @@ fn invalid_refs_are_refused() {
     r.refs[0].oid = "z".repeat(40);
     assert!(validate(&r, &[]).is_err());
 }
+
+#[test]
+fn clone_conditions_and_missing_facts() {
+    let (_, facts) = fixture();
+    let base = &facts.clones[0].facts;
+    for mask in 0..16 {
+        let mut f = base.clone();
+        if mask & 1 != 0 {
+            f.path_fields = Some(vec![]);
+        }
+        if mask & 2 != 0 {
+            f.heads = Some(vec![false]);
+        }
+        if mask & 4 != 0 {
+            f.status_empty = Some(false);
+        }
+        if mask & 8 != 0 {
+            f.stash_count = Some(1);
+        }
+        let result = judge_clone(&f).unwrap();
+        if mask == 0 {
+            assert_eq!(result, CloneVerdict::Eligible);
+        } else if let CloneVerdict::Retain(reasons) = result {
+            assert_eq!(reasons.len(), (mask as u32).count_ones() as usize);
+        } else {
+            panic!("必須保留");
+        }
+    }
+    let mut f = base.clone();
+    f.path_fields = None;
+    assert!(judge_clone(&f).is_err());
+    f = base.clone();
+    f.heads = None;
+    assert!(judge_clone(&f).is_err());
+    f = base.clone();
+    f.stash_count = None;
+    assert!(judge_clone(&f).is_err());
+}
+#[test]
+fn mirror_slug_and_strict_format() {
+    let (mut r, _) = fixture();
+    for (slug, hash) in [
+        ("hamanpaul/paulshaclaw", "6a2c582701ada651"),
+        ("hamanpaul/health-integrator", "e7582d6508737353"),
+    ] {
+        r.refs[0].repo_slug = slug.into();
+        r.refs[0].ref_name = format!("refs/cortex/mirror/{hash}/default");
+        assert!(validate(&r, &[]).is_ok());
+    }
+    let mut json = serde_json::to_value(&r).unwrap();
+    json["refs"][0]["unknown"] = true.into();
+    assert!(serde_json::from_value::<GitRecord>(json).is_err());
+}

@@ -19,6 +19,8 @@ struct FakeHost {
     unit_enabled: bool,
     wants: bool,
     timer_active: bool,
+    copies: std::collections::HashMap<String, u32>,
+    imports: Vec<(String, String)>,
 }
 impl HostOpsPort for FakeHost {
     fn unit(&mut self, _: &str, _: Option<&str>) -> Result<HostUnitRecord, String> {
@@ -56,20 +58,32 @@ impl HostOpsPort for FakeHost {
     fn stop_process(&mut self, _: u32, _: u64) -> Result<(), String> {
         Err("unexpected".into())
     }
-    fn import_succeeds(&mut self, _: &str, _: &str) -> Result<bool, String> {
+    fn import_succeeds(&mut self, python: &str, module: &str) -> Result<bool, String> {
+        self.imports.push((python.into(), module.into()));
+        if !self.copies.is_empty() {
+            let root = python.strip_suffix("/bin/python").unwrap();
+            return Ok(self.copies.iter().any(|(path, mode)| {
+                path.starts_with(root) && path.contains("site-packages") && *mode != 0
+            }));
+        }
         Ok(self.mode != 0)
     }
     fn content_hits(&mut self, _: &str, _: &[String]) -> Result<Vec<String>, String> {
         Ok(vec![])
     }
-    fn copy(&mut self, _: &str) -> Result<HostCopyRecord, String> {
+    fn copy(&mut self, path: &str) -> Result<HostCopyRecord, String> {
         Ok(HostCopyRecord {
             device: 1,
             inode: 2,
-            mode: self.mode,
+            mode: self.copies.get(path).copied().unwrap_or(self.mode),
         })
     }
-    fn set_copy_mode(&mut self, _: &str, _: u64, _: u64, mode: u32) -> Result<u32, String> {
+    fn set_copy_mode(&mut self, path: &str, _: u64, _: u64, mode: u32) -> Result<u32, String> {
+        if let Some(value) = self.copies.get_mut(path) {
+            let old = *value;
+            *value = mode;
+            return Ok(old);
+        }
         let old = self.mode;
         self.mode = mode;
         Ok(old)
@@ -79,6 +93,7 @@ impl HostOpsPort for FakeHost {
 struct FakeWriter {
     remaining: Cell<usize>,
     delay_ms: u64,
+    unit_calls: Cell<usize>,
 }
 impl WriterProbePort for FakeWriter {
     fn inode_of(&self, _: &Path) -> Result<Option<u64>, String> {
@@ -101,6 +116,7 @@ impl WriterProbePort for FakeWriter {
         Ok(Some(b"paulsha_cortex.cli".to_vec()))
     }
     fn list_units(&self, _: bool) -> Result<String, String> {
+        self.unit_calls.set(self.unit_calls.get() + 1);
         Ok(String::new())
     }
 }
@@ -277,4 +293,59 @@ fn shutdown_rejects_empty_result_after_deadline() {
     a.writer.delay_ms = 600;
     a.writer.remaining.set(1);
     assert!(!a.shutdown_acknowledged(1).unwrap());
+}
+
+#[test]
+fn shutdown_does_not_start_systemd_probe_after_deadline() {
+    let mut a = adapter();
+    a.writer.delay_ms = 1100;
+    assert!(!a.shutdown_acknowledged(1).unwrap());
+    assert_eq!(a.writer.unit_calls.get(), 0);
+}
+
+#[test]
+fn gb10_probes_verify_both_modules_in_inventory_order() {
+    let mut a = adapter();
+    a.config.probes = CortexAdapterConfigRecord::gb10_probes();
+    a.config.disable_inventory.entries.clear();
+    for (id, root) in [
+        ("venv", "~/projects/paulshaclaw/.venv"),
+        ("pipx", "~/.local/share/pipx/venvs/paulsha-cortex"),
+    ] {
+        for (suffix, directory, module) in [
+            (
+                "lib/python3.12/site-packages/paulsha_cortex",
+                true,
+                "paulsha_cortex.control.client",
+            ),
+            ("bin/cortex", false, "paulsha_cortex.cli"),
+        ] {
+            let path = format!("{root}/{suffix}");
+            assert_eq!(
+                a.config.probes.get(&path),
+                Some(&(format!("{root}/bin/python"), module.into()))
+            );
+            a.host.borrow_mut().copies.insert(path.clone(), 0o755);
+            a.config.disable_inventory.entries.push(DisableEntryRecord {
+                id: format!("{id}-{suffix}"),
+                entrypoint: EntrypointDisableRecord {
+                    block_method: "mode".into(),
+                    applicable_identities: "user".into(),
+                    verify_method: "import".into(),
+                },
+                kind: DisableEntryKind::ProgramCopy { path, directory },
+            });
+        }
+    }
+    assert_eq!(a.config.probes.len(), 4);
+    a.disable_entrypoints().unwrap();
+    assert!(a
+        .probe_surfaces()
+        .unwrap()
+        .iter()
+        .all(|(_, disabled)| *disabled));
+    let host = a.host.borrow();
+    for probe in a.config.probes.values() {
+        assert!(host.imports.contains(probe));
+    }
 }

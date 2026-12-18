@@ -28,6 +28,29 @@ pub struct CortexAdapterConfigRecord {
     pub restart_period_secs: u64,
 }
 
+impl CortexAdapterConfigRecord {
+    /// gb10 兩個 venv 的副本匯入探測，清冊須先列套件目錄再列 console。
+    pub fn gb10_probes() -> HashMap<String, (String, String)> {
+        let mut probes = HashMap::new();
+        for root in [
+            "~/projects/paulshaclaw/.venv",
+            "~/.local/share/pipx/venvs/paulsha-cortex",
+        ] {
+            let python = format!("{root}/bin/python");
+            for (suffix, module) in [
+                (
+                    "lib/python3.12/site-packages/paulsha_cortex",
+                    "paulsha_cortex.control.client",
+                ),
+                ("bin/cortex", "paulsha_cortex.cli"),
+            ] {
+                probes.insert(format!("{root}/{suffix}"), (python.clone(), module.into()));
+            }
+        }
+        probes
+    }
+}
+
 /// 停用作業的可替換介面；還原後重新停用須由呼叫端建立新 journal 範圍。
 #[allow(dead_code)] // D1-6 接線前僅供測試建構。
 pub(crate) struct CortexLegacy<H, W, J> {
@@ -79,6 +102,9 @@ impl<H: HostOpsPort, W: WriterProbePort, J: DisableJournalPort> LegacyAdapterPor
             }
             let processes = detect_process_writers(&self.writer)
                 .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
             let units = detect_systemd_writers(&self.writer)
                 .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
             if Instant::now() >= deadline {

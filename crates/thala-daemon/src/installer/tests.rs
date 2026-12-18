@@ -1506,7 +1506,7 @@ impl InstallTargetPort for RecoveryTarget<'_> {
 
 #[test]
 fn direct_smoke_recovers_after_submit_before_journal() {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::{fs::MetadataExt, process::ExitStatusExt};
     if let Some(base) = std::env::var_os("THALA_RECOVERY_TEST_DIR") {
         let base = PathBuf::from(base);
         let state = base.join("installer");
@@ -1554,7 +1554,7 @@ fn direct_smoke_recovers_after_submit_before_journal() {
         .env("THALA_RECOVERY_TEST_DIR", dir.path())
         .status()
         .unwrap();
-    assert!(!status.success());
+    assert_eq!(status.signal(), Some(libc::SIGABRT));
     let run: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
     let progress = run.install_progress.as_ref().unwrap();
     let hash = progress.smoke_submit_sha256.clone().unwrap();

@@ -597,7 +597,8 @@ def run_acceptance(options, runner=None):
     host_root = Path(root_context.name)
     config_dir = host_root / "config"
     try:
-        for directory in (config_dir, host_root / "creds", host_root / "skills", host_root / "skill-source"):
+        for directory in (config_dir, host_root / "creds", host_root / "skills",
+                          host_root / "skill-source", host_root / "monitor-consumer"):
             directory.mkdir(parents=True, exist_ok=True)
         image_doc = json.loads(runner.run(["docker", "image", "inspect", "--format", "{{json .}}", options.image]))
         labels = image_doc.get("Config", {}).get("Labels") or {}
@@ -859,6 +860,13 @@ class FakeExecutor:
     def run(self, argv, env=None, check=True, input=None):
         args = [str(a) for a in argv]
         self.calls.append(args)
+        if args[:2] == ["docker", "run"]:
+            for index, arg in enumerate(args[:-1]):
+                if arg != "--mount":
+                    continue
+                fields = dict(field.split("=", 1) for field in args[index + 1].split(",") if "=" in field)
+                if fields.get("type") == "bind" and not Path(fields["src"]).exists():
+                    raise DriverFailure("bind source does not exist: " + fields["src"])
         if env and env.get("THALA_HOST_ROOT"):
             self.host_root = Path(env["THALA_HOST_ROOT"])
         if args[:2] == ["bash", "-c"] and "thala_ctl_egress_capture_complete" in args[2]:

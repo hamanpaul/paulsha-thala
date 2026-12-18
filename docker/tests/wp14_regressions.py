@@ -1218,6 +1218,7 @@ thala_ctl_up_body --fresh --installer-run fixture
             self.assertIn("symlink", result.stdout + result.stderr)
 
 
+@unittest.skipUnless(os.name == 'posix', 'host thala-ctl requires bash on Linux')
 class UpgradeTests(unittest.TestCase):
     # Removing --resume-fresh (or the original installer label) breaks a real
     # thala-ctl up parser after the old container has already been removed.

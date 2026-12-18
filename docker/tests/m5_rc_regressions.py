@@ -841,6 +841,14 @@ class CodexRcRegressions(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    def test_fake_executor_rejects_missing_bind_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "missing"
+            runner = m5_codex_rc.FakeExecutor()
+            with self.assertRaises(m5_codex_rc.DriverFailure):
+                runner.run(["docker", "run", "--mount",
+                            f"type=bind,src={source},dst=/fixture", "fixture"])
+
     def test_m5_wp18_codex_rc_host_root_not_under_out(self):
         module = self._load_codex_rc("m5_codex_rc_hostroot_test")
         with tempfile.TemporaryDirectory() as temp_dir:

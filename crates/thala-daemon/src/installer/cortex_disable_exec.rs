@@ -68,3 +68,47 @@ impl DisableJournalPort for MemoryDisableJournalRecord {
             .and_then(|entry| entry.original.clone()))
     }
 }
+
+/// 程序的觀察結果；停止前須再次核對原始啟動 ticks。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostProcessRecord {
+    pub pid: u32,
+    pub uid: u32,
+    pub command_line: String,
+    pub started_ticks: u64,
+    pub started_unix: i64,
+}
+
+/// 副本的檔案系統身分與權限。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostCopyRecord {
+    pub device: u64,
+    pub inode: u64,
+    pub mode: u32,
+}
+
+/// 執行停用及恢復所需的主機操作。
+pub trait HostOpsPort {
+    fn unit(
+        &mut self,
+        unit: &str,
+        wants: Option<&str>,
+    ) -> Result<super::cortex_disable::UnitFacts, String>;
+    fn stop_disable(&mut self, unit: &str) -> Result<(), String>;
+    fn enable(&mut self, unit: &str) -> Result<(), String>;
+    fn start(&mut self, unit: &str) -> Result<(), String>;
+    fn processes(&mut self) -> Result<Vec<HostProcessRecord>, String>;
+    /// 必須在送出訊號前核對 pid 的啟動 ticks。
+    fn stop_process(&mut self, pid: u32, started_ticks: u64) -> Result<(), String>;
+    fn import_succeeds(&mut self, python: &str, module: &str) -> Result<bool, String>;
+    fn content_hits(&mut self, path: &str, forbidden: &[String]) -> Result<Vec<String>, String>;
+    fn copy(&mut self, path: &str) -> Result<HostCopyRecord, String>;
+    /// 核對身分後設定權限，回傳變更前的 mode。
+    fn set_copy_mode(
+        &mut self,
+        path: &str,
+        device: u64,
+        inode: u64,
+        mode: u32,
+    ) -> Result<u32, String>;
+}

@@ -32,3 +32,16 @@ fn memory_journal_preserves_original_intent_and_completion() {
         .unwrap();
     assert!(journal.completed("copy", "restrict").unwrap());
 }
+
+#[test]
+fn process_observation_retains_ticks_and_unix_time() {
+    let process = HostProcessRecord {
+        pid: 42,
+        uid: 1000,
+        command_line: "cortex".into(),
+        started_ticks: 12345,
+        started_unix: 1700000000,
+    };
+    assert_eq!(process.started_ticks, 12345);
+    assert_eq!(process.started_unix, 1700000000);
+}

@@ -452,3 +452,256 @@ fn c9_venv_subinventory_removed_exactly() {
         std::path::Path::new("python3")
     );
 }
+
+fn identities_for(
+    entries: &[super::cortex_inventory::ExecutableEntryView],
+    home: &str,
+    disabled: &[String],
+) -> std::collections::HashMap<String, super::cortex_removal::RemovalIdentityRecord> {
+    use std::os::unix::fs::MetadataExt;
+    super::cortex_removal::plan_removal(entries, home, disabled)
+        .unwrap()
+        .iter()
+        .map(|step| {
+            let m = std::fs::symlink_metadata(&step.path).unwrap();
+            (
+                step.id.clone(),
+                super::cortex_removal::RemovalIdentityRecord {
+                    device: m.dev(),
+                    inode: m.ino(),
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn interruption_after_intent_and_after_operation_resumes() {
+    use super::cortex_removal_exec::{execute_inventory, verify_absent_items, GitTrackedFilesPort};
+    struct Interrupted {
+        inner: MemoryRemovalJournalRecord,
+        after_operation: bool,
+        fired: bool,
+    }
+    impl RemovalJournalPort for Interrupted {
+        fn intent(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
+            self.inner.intent(id, action)
+        }
+        fn completed(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
+            self.inner.completed(id, action)
+        }
+        fn record_intent(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String> {
+            self.inner.record_intent(id, action)?;
+            if !self.after_operation && !self.fired {
+                self.fired = true;
+                return Err("interrupted".into());
+            }
+            Ok(())
+        }
+        fn record_completed(
+            &mut self,
+            id: &str,
+            action: &RemovalActionRecord,
+        ) -> Result<(), String> {
+            if self.after_operation && !self.fired {
+                self.fired = true;
+                return Err("interrupted".into());
+            }
+            self.inner.record_completed(id, action)
+        }
+    }
+    for after_operation in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = [temp.path().join("a"), temp.path().join("b")];
+        for path in &paths {
+            std::fs::write(path, b"data").unwrap();
+        }
+        let entries: Vec<_> = paths
+            .iter()
+            .map(|p| executable(p, "file", vec![]))
+            .collect();
+        let home = temp.path().to_str().unwrap();
+        let identities = identities_for(&entries, home, &[]);
+        let mut journal = Interrupted {
+            inner: MemoryRemovalJournalRecord::default(),
+            after_operation,
+            fired: false,
+        };
+        assert!(execute_inventory(
+            &entries,
+            &[],
+            &identities,
+            &mut journal,
+            &GitTrackedFilesPort,
+            true,
+            home
+        )
+        .is_err());
+        assert_eq!(paths[0].exists(), !after_operation);
+        assert!(paths[1].exists());
+        execute_inventory(
+            &entries,
+            &[],
+            &identities,
+            &mut journal,
+            &GitTrackedFilesPort,
+            true,
+            home,
+        )
+        .unwrap();
+        assert_eq!(verify_absent_items(&paths), vec![Ok(true), Ok(true)]);
+    }
+}
+
+#[test]
+fn c9_shared_parent_preserved() {
+    use super::cortex_removal_exec::{execute_inventory, GitTrackedFilesPort};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let coordinator = base.join("coordinator");
+    let readonly = coordinator.join("spool");
+    let control = base.join("control/cortex");
+    let socket = base.join("run/cortex/socket");
+    let specs = base.join("specs");
+    std::fs::create_dir_all(&readonly).unwrap();
+    std::fs::write(readonly.join("file"), b"x").unwrap();
+    std::fs::set_permissions(
+        readonly.join("file"),
+        std::fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::create_dir_all(&control).unwrap();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    std::fs::create_dir(&specs).unwrap();
+    std::fs::write(base.join("state"), b"keep").unwrap();
+    std::fs::write(base.join("log"), b"keep").unwrap();
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let entries = vec![
+        executable(
+            &coordinator,
+            "directory",
+            vec![readonly.to_str().unwrap().into()],
+        ),
+        executable(&control, "empty_directory", vec![]),
+        executable(&socket, "socket", vec![]),
+        executable(&specs, "empty_directory", vec![]),
+    ];
+    let home = base.to_str().unwrap();
+    let identities = identities_for(&entries, home, &[]);
+    execute_inventory(
+        &entries,
+        &[],
+        &identities,
+        &mut MemoryRemovalJournalRecord::default(),
+        &GitTrackedFilesPort,
+        true,
+        home,
+    )
+    .unwrap();
+    for path in [&coordinator, &control, &socket, &specs] {
+        assert!(!path.exists());
+    }
+    assert_eq!(std::fs::read(base.join("state")).unwrap(), b"keep");
+    assert_eq!(std::fs::read(base.join("log")).unwrap(), b"keep");
+    assert!(base.join("control").is_dir());
+    assert!(base.join("run/cortex").is_dir());
+}
+
+#[test]
+fn c9_repo_untracked_dir_removed_only_when_untracked() {
+    use super::cortex_removal_exec::{execute_inventory, GitTrackedFilesPort};
+    use std::{fs, process::Command};
+    for tracked in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(repo)
+            .status()
+            .unwrap()
+            .success());
+        let runtime = repo.join("runtime");
+        fs::create_dir_all(runtime.join("handoff")).unwrap();
+        fs::write(runtime.join("handoff/file"), b"data").unwrap();
+        fs::write(repo.join("keep"), b"keep").unwrap();
+        if tracked {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["add", "runtime/handoff/file"])
+                .status()
+                .unwrap()
+                .success());
+        }
+        let entry = serde_json::from_value(serde_json::json!({"path": runtime.to_str().unwrap(), "kind": "directory", "children": [runtime.join("handoff").to_str().unwrap()], "container": {"kind":"repo_untracked", "root":repo.to_str().unwrap(), "name":"repo"}, "ownership_evidence":"owned", "users":[{"user":"owner","evidence":"ok"}], "expected_identity":"fixed", "delete_preconditions":"ok", "removal_step":"10", "absence_check":"ok"})).unwrap();
+        let entries = vec![super::cortex_inventory::validate_entry(&entry).unwrap()];
+        let home = repo.to_str().unwrap();
+        let identities = identities_for(&entries, home, &[]);
+        let result = execute_inventory(
+            &entries,
+            &[],
+            &identities,
+            &mut MemoryRemovalJournalRecord::default(),
+            &GitTrackedFilesPort,
+            true,
+            home,
+        );
+        assert_eq!(result.is_err(), tracked);
+        assert_eq!(runtime.exists(), tracked);
+        if tracked {
+            assert_eq!(fs::read(runtime.join("handoff/file")).unwrap(), b"data");
+        }
+        assert_eq!(fs::read(repo.join("keep")).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn disabled_items_restore_then_remove_and_reject_outside_path() {
+    use super::cortex_removal_exec::{execute_inventory, GitTrackedFilesPort};
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("dir");
+    let file = temp.path().join("file");
+    let nested = dir.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("data"), b"x").unwrap();
+    std::fs::write(&file, b"x").unwrap();
+    let entries = vec![
+        executable(&dir, "directory", vec![nested.to_str().unwrap().into()]),
+        executable(&file, "file", vec![]),
+    ];
+    let home = temp.path().to_str().unwrap();
+    let disabled: Vec<String> = [&dir, &file, &nested]
+        .iter()
+        .map(|p| p.to_str().unwrap().into())
+        .collect();
+    let identities = identities_for(&entries, home, &disabled);
+    for path in [&nested, &file, &dir] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+    }
+    let mut journal = MemoryRemovalJournalRecord::default();
+    assert!(execute_inventory(
+        &entries,
+        &[temp.path().join("outside").to_str().unwrap().into()],
+        &identities,
+        &mut journal,
+        &GitTrackedFilesPort,
+        true,
+        home
+    )
+    .is_err());
+    assert!(dir.exists() && file.exists());
+    execute_inventory(
+        &entries,
+        &disabled,
+        &identities,
+        &mut journal,
+        &GitTrackedFilesPort,
+        true,
+        home,
+    )
+    .unwrap();
+    assert!(!dir.exists() && !file.exists());
+}

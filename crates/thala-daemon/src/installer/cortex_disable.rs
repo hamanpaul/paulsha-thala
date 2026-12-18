@@ -25,7 +25,6 @@ pub struct ContentCheckRecord {
 pub struct DisableEntryRecord {
     pub id: String,
     pub entrypoint: EntrypointDisableRecord,
-    #[serde(flatten)]
     pub kind: DisableEntryKind,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

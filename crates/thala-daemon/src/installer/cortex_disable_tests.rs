@@ -39,6 +39,8 @@ fn sample() -> DisableInventoryRecord {
 #[test]
 fn gb10_plan_and_validation() {
     let inventory = sample();
+    let roundtrip = serde_json::to_string(&inventory).unwrap();
+    assert!(serde_json::from_str::<DisableInventoryRecord>(&roundtrip).is_ok());
     let steps = disable_plan(&inventory).unwrap();
     println!("{steps:#?}");
     assert_eq!(
@@ -84,7 +86,7 @@ fn gb10_plan_and_validation() {
     bad.entries[0].entrypoint.verify_method.clear();
     assert!(validate_disable_inventory(&bad).is_err());
     let mut value = serde_json::to_value(sample()).unwrap();
-    value["entries"][0]["kind"] = "unknown".into();
+    value["entries"][0]["kind"]["kind"] = "unknown".into();
     assert!(serde_json::from_value::<DisableInventoryRecord>(value).is_err());
 }
 

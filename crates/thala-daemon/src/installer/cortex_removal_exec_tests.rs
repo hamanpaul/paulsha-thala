@@ -705,3 +705,78 @@ fn disabled_items_restore_then_remove_and_reject_outside_path() {
     .unwrap();
     assert!(!dir.exists() && !file.exists());
 }
+
+#[test]
+fn inventory_rejects_new_child_and_hardlink_before_deletion() {
+    use super::cortex_removal_exec::{execute_inventory, GitTrackedFilesPort};
+    for hardlink in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, b"data").unwrap();
+        let entries = vec![executable(
+            &dir,
+            "directory",
+            vec![file.to_str().unwrap().into()],
+        )];
+        let home = temp.path().to_str().unwrap();
+        let identities = identities_for(&entries, home, &[]);
+        if hardlink {
+            std::fs::hard_link(&file, temp.path().join("other")).unwrap();
+        } else {
+            std::fs::write(dir.join("unexpected"), b"x").unwrap();
+        }
+        assert!(execute_inventory(
+            &entries,
+            &[],
+            &identities,
+            &mut MemoryRemovalJournalRecord::default(),
+            &GitTrackedFilesPort,
+            true,
+            home
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"data");
+        assert!(dir.exists());
+    }
+}
+
+#[test]
+fn completed_restore_does_not_skip_remove() {
+    use super::cortex_removal::{plan_removal, RemovalActionRecord};
+    use super::cortex_removal_exec::{execute_inventory, GitTrackedFilesPort};
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let entries = vec![executable(&file, "file", vec![])];
+    let home = temp.path().to_str().unwrap();
+    let disabled = vec![file.to_str().unwrap().to_owned()];
+    let identities = identities_for(&entries, home, &disabled);
+    let steps = plan_removal(&entries, home, &disabled).unwrap();
+    let restore = steps
+        .iter()
+        .find(|s| matches!(s.action, RemovalActionRecord::RestoreMode { .. }))
+        .unwrap();
+    let mut journal = MemoryRemovalJournalRecord::default();
+    journal.record_intent(&restore.id, &restore.action).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    journal
+        .record_completed(&restore.id, &restore.action)
+        .unwrap();
+    execute_inventory(
+        &entries,
+        &disabled,
+        &identities,
+        &mut journal,
+        &GitTrackedFilesPort,
+        true,
+        home,
+    )
+    .unwrap();
+    assert!(!file.exists());
+    assert!(journal
+        .completed(&restore.id, &RemovalActionRecord::Remove)
+        .unwrap());
+}

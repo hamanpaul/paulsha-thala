@@ -3812,6 +3812,15 @@ print(shm)
             assert_eq!(counts.len(), 2);
             assert!(counts[0] >= 1, "{evidence}");
             assert_eq!(counts[1], 256, "{evidence}");
+            let attempt = Path::new(&config.paths.attempt_objects_root)
+                .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+            let metadata = fs::metadata(&attempt).unwrap();
+            assert_eq!(metadata.uid(), common::TEST_CORE_UID);
+            assert_eq!(metadata.gid(), common::TEST_CORE_GID);
+            assert_eq!(metadata.mode() & 0o7777, 0o751);
+            assert!(run_as(24300, || Ok(
+                fs::read_dir(attempt.join("00")).is_err()
+            )));
         }
         let (uid, gid) = launch.uid_gid.unwrap();
         assert_eq!(uid, gid);

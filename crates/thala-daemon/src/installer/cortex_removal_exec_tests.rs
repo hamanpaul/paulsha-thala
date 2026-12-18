@@ -679,7 +679,7 @@ fn disabled_items_restore_then_remove_and_reject_outside_path() {
         .collect();
     let identities = identities_for(&entries, home, &disabled);
     for path in [&nested, &file, &dir] {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o0)).unwrap();
     }
     let mut journal = MemoryRemovalJournalRecord::default();
     assert!(execute_inventory(

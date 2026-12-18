@@ -57,6 +57,11 @@ pub enum InstallerError {
     OutsideRoot,
 }
 
+/// cortex 停用清冊與計畫（純函式）。
+pub mod cortex_disable;
+#[cfg(test)]
+#[path = "installer/cortex_disable_tests.rs"]
+mod cortex_disable_tests;
 /// cortex 未收斂外部效果只讀掃描（M6 D1-2）。
 pub mod cortex_effects;
 #[cfg(test)]

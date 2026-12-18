@@ -78,6 +78,7 @@ impl HostOpsPort for FakeHost {
 #[derive(Default)]
 struct FakeWriter {
     remaining: Cell<usize>,
+    delay_ms: u64,
 }
 impl WriterProbePort for FakeWriter {
     fn inode_of(&self, _: &Path) -> Result<Option<u64>, String> {
@@ -87,6 +88,7 @@ impl WriterProbePort for FakeWriter {
         Ok(String::new())
     }
     fn list_pids(&self) -> Result<Vec<u32>, String> {
+        std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
         let n = self.remaining.get();
         if n > 0 {
             self.remaining.set(n.saturating_sub(1));
@@ -188,7 +190,7 @@ fn process_restart_sources_and_unwired_methods() {
     assert!(a.authority_scan().is_err());
     assert!(a.remove_all().is_err());
     assert!(a.verify_absent().is_err());
-    assert!(a.shutdown_acknowledged(0).unwrap());
+    assert!(!a.shutdown_acknowledged(0).unwrap());
 }
 #[test]
 fn observation_window_is_ten_minutes() {
@@ -267,4 +269,12 @@ fn shutdown_polls_until_clear_or_deadline() {
     let started = std::time::Instant::now();
     assert!(!a.shutdown_acknowledged(1).unwrap());
     assert!(started.elapsed() < std::time::Duration::from_millis(1150));
+}
+
+#[test]
+fn shutdown_rejects_empty_result_after_deadline() {
+    let mut a = adapter();
+    a.writer.delay_ms = 600;
+    a.writer.remaining.set(1);
+    assert!(!a.shutdown_acknowledged(1).unwrap());
 }

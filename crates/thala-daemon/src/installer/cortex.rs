@@ -29,7 +29,7 @@ pub struct CortexAdapterConfigRecord {
 }
 
 /// 停用作業的可替換介面；還原後重新停用須由呼叫端建立新 journal 範圍。
-pub struct CortexLegacy<H, W, J> {
+pub(crate) struct CortexLegacy<H, W, J> {
     pub config: CortexAdapterConfigRecord,
     pub host: RefCell<H>,
     pub writer: W,
@@ -72,10 +72,17 @@ impl<H: HostOpsPort, W: WriterProbePort, J: DisableJournalPort> LegacyAdapterPor
             .checked_add(Duration::from_secs(timeout_secs))
             .ok_or_else(|| InstallerError::Adapter("期限溢位".into()))?;
         loop {
+            // 同步探測若本身卡住，無法在此強制中斷。
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
             let processes = detect_process_writers(&self.writer)
                 .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
             let units = detect_systemd_writers(&self.writer)
                 .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
             if processes.is_empty() && units.is_empty() {
                 return Ok(true);
             }

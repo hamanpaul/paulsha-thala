@@ -231,7 +231,7 @@ impl<
                         .git
                         .clones
                         .iter()
-                        .any(|c| c.id == *id && PathBuf::from(&c.path) == path)
+                        .any(|c| c.id == *id && std::path::Path::new(&c.path) == path)
                 {
                     return Err(InstallerError::Adapter("Git clone 清冊不一致".into()));
                 }

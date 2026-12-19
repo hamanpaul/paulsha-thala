@@ -28,10 +28,15 @@ struct Host {
     claims: Vec<ReadbackCandidateRecord>,
     volumes: Vec<String>,
     removed: bool,
+    fail_volume: bool,
+    events: Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
 }
 impl Host {
     fn call(&mut self, name: &str) {
         self.calls.push(name.into());
+        if let Some(events) = &self.events {
+            events.borrow_mut().push(format!("host:{name}"));
+        }
     }
 }
 fn file(path: &str) -> PreservedFileRecord {
@@ -125,6 +130,9 @@ impl RetireHostPort for Host {
     }
     fn remove_volume(&mut self, name: &str) -> Result<(), String> {
         self.call(&format!("remove:{name}"));
+        if self.fail_volume {
+            return Err("中斷".into());
+        }
         Ok(())
     }
 }
@@ -236,7 +244,19 @@ fn persistent_journal_resumes_readback() {
             signoffs: vec![],
             resume_removal: false,
         });
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let save_events = events.clone();
         let mut save = |run: &InstallerRunRecord| {
+            let item = run.replacement.as_ref().unwrap().items.last().unwrap();
+            save_events.borrow_mut().push(format!(
+                "{}:{}",
+                if item.observation.is_some() {
+                    "result"
+                } else {
+                    "intent"
+                },
+                item.key.step
+            ));
             std::fs::write(&path, serde_json::to_vec(run).unwrap()).map_err(|e| e.to_string())
         };
         let plan = retire_plan("container", &[]).unwrap();
@@ -244,6 +264,7 @@ fn persistent_journal_resumes_readback() {
             claims: claims(),
             fail_after: Some(failure),
             volumes: vec!["a".into()],
+            events: Some(events.clone()),
             ..Default::default()
         };
         {
@@ -297,9 +318,54 @@ fn persistent_journal_resumes_readback() {
             let mut journal = RetireReplacementJournal::new(&mut run, &mut save).unwrap();
             retire_before_irreversible(&mut host, &mut journal, &plan, "changed", 0).unwrap();
             assert!(host.calls.is_empty());
+            host.fail_volume = true;
+            assert!(
+                retire_irreversible(&mut host, &mut journal, &plan, &["a".into()], true).is_err()
+            );
+        }
+        let mut run: InstallerRunRecord =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        host.fail_volume = false;
+        host.calls.clear();
+        {
+            let mut journal = RetireReplacementJournal::new(&mut run, &mut save).unwrap();
             assert_eq!(
                 retire_irreversible(&mut host, &mut journal, &plan, &["a".into()], true).unwrap(),
                 vec!["a"]
+            );
+        }
+        assert!(!host
+            .calls
+            .iter()
+            .any(|c| c == "running" || c == "remove_container"));
+        let events = events.borrow();
+        for (step, operation) in [
+            ("close_writes", "close"),
+            ("confirm_zeros", "facts"),
+            ("preserve", "preserve"),
+            ("readback", "read:"),
+            ("disable_restart", "restart"),
+            ("stop_container", "stop"),
+            ("confirm_stopped", "running"),
+            ("switch_consumers", "switch"),
+            ("remove_container", "remove_container"),
+            ("remove_volumes", "remove:a"),
+        ] {
+            let intent = events
+                .iter()
+                .position(|e| e == &format!("intent:{step}"))
+                .unwrap();
+            let operation = events
+                .iter()
+                .position(|e| e.starts_with(&format!("host:{operation}")))
+                .unwrap();
+            let result = events
+                .iter()
+                .position(|e| e == &format!("result:{step}"))
+                .unwrap();
+            assert!(
+                intent < operation && operation < result,
+                "{step}: {events:?}"
             );
         }
         let items = &run.replacement.unwrap().items;

@@ -274,6 +274,7 @@ impl Engine<'_> {
         recover: bool,
         dry_run: bool,
     ) -> Result<InstallerRunRecord, InstallerError> {
+        self.verify_state()?;
         let journal = self.state.join("journal.json");
         let prior = if journal.try_exists().map_err(io_error)? {
             Some(read_json::<InstallerRunRecord>(&journal)?)

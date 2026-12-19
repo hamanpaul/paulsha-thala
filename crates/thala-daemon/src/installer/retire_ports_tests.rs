@@ -15,6 +15,8 @@ fn port(dir: &std::path::Path, script: &str) -> DockerRetireHostPort {
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
     DockerRetireHostPort {
         environment: std::collections::BTreeMap::new(),
+        inventory_cache: None,
+        bundle_cache: None,
         config: RetireConfigRecord {
             docker,
             git: "/usr/bin/git".into(),
@@ -270,10 +272,7 @@ fn consumer_errors_stop_before_next_link_and_readback_is_unavailable() {
         ship_ref: None,
     };
     assert!(p.preserve(0).is_err());
-    assert_eq!(
-        p.readback(&candidate, &manifest).unwrap_err(),
-        "保存與讀回由 d1retire-b2c 實作"
-    );
+    assert!(p.readback(&candidate, &manifest).is_err());
     let mut p = port(dir.path(), "#!/bin/sh\nexit 0\n");
     assert_eq!(p.restart_policy().unwrap(), None);
 }
@@ -448,4 +447,69 @@ fn preserve_creates_distinct_private_snapshots() {
     }
     assert_eq!(first.retain_until_unix, 42);
     assert!(!first.bundle_refs.is_empty());
+}
+
+#[test]
+fn readback_verifies_saved_claim() {
+    use super::retire::*;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.sqlite");
+    let conn = thala_store::connection::open_path(&db).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO claims(claim_id,root_claim_id,repo,target_branch,spec_id,spec_version,workflow_identity,authorization_version,created_seq,closure_kind,closure_json,closure_seq) VALUES ('c','c','repo','main','s',1,'w',1,1,'reject','{\"reason\":\"test\"}',2);").unwrap();
+    drop(conn);
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ],
+        vec!["bundle", "create", "../repo.bundle", "--all"],
+    ] {
+        assert!(std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let inventory = r#"{"intake_closed":true,"intake_gate":null,"release_switch_open":false,"open_claims":[],"active_attempts":[],"unreconciled_git_operations":[],"merge_queue_entries":[],"closed_claims":[{"claim_id":"c","closure_kind":"reject","ship_ref":null,"merge_commit":null,"evidence_count":0}],"candidate_refs":[],"ship_refs":[],"git_refs":[],"min_retain_until_unix":null}"#;
+    let mut p = port(
+        dir.path(),
+        &format!("#!/bin/sh\nprintf '%s' '{}'\n", inventory),
+    );
+    let record = |path: &std::path::Path| {
+        use sha2::{Digest, Sha256};
+        let data = std::fs::read(path).unwrap();
+        PreservedFileRecord {
+            path: path.to_str().unwrap().into(),
+            sha256: format!("{:x}", Sha256::digest(&data)),
+            bytes: data.len() as u64,
+        }
+    };
+    let manifest = PreservationManifestRecord {
+        db_backup: record(&db),
+        git_bundle: record(&dir.path().join("repo.bundle")),
+        container_config: record(&db),
+        bundle_refs: vec![],
+        evidence_files: vec![],
+        retain_until_unix: 0,
+    };
+    let sample = ReadbackCandidateRecord {
+        claim_id: "c".into(),
+        ship_ref: None,
+    };
+    let result = p.readback(&sample, &manifest).unwrap();
+    assert!(result.evidence_ok && result.candidate_ok);
 }

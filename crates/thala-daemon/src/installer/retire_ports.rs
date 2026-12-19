@@ -38,6 +38,8 @@ pub(crate) struct RetireConfigRecord {
 pub(crate) struct DockerRetireHostPort {
     pub config: RetireConfigRecord,
     pub environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    pub inventory_cache: Option<RetireInventoryRecord>,
+    pub bundle_cache: Option<(String, PathBuf)>,
 }
 impl DockerRetireHostPort {
     fn docker(&self, kind: &str, args: &[&str]) -> Result<Option<String>, String> {
@@ -324,10 +326,102 @@ impl RetireHostPort for DockerRetireHostPort {
     }
     fn readback(
         &mut self,
-        _: &ReadbackCandidateRecord,
-        _: &PreservationManifestRecord,
+        sample: &ReadbackCandidateRecord,
+        manifest: &PreservationManifestRecord,
     ) -> Result<ReadbackResultRecord, String> {
-        Err("保存與讀回由 d1retire-b2c 實作".into())
+        for file in [&manifest.db_backup, &manifest.git_bundle] {
+            if preserved_file(Path::new(&file.path))? != *file {
+                return Err("保存物雜湊或大小不符".into());
+            }
+        }
+        if self.inventory_cache.is_none() {
+            self.inventory_cache = Some(self.inventory()?);
+        }
+        let expected = self.inventory_cache.as_ref().and_then(|i| {
+            i.closed_claims
+                .iter()
+                .find(|c| c.claim_id == sample.claim_id)
+        });
+        let db = rusqlite::Connection::open_with_flags(
+            &manifest.db_backup.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| e.to_string())?;
+        use rusqlite::OptionalExtension;
+        let row: Option<(Option<String>, u64)> = db.query_row("SELECT closure_kind, (SELECT count(*) FROM evidence WHERE claim_id=claims.claim_id) FROM claims WHERE claim_id=?1", [&sample.claim_id], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())?;
+        let evidence_ok = match (&row, expected) {
+            (Some((Some(kind), count)), Some(e)) => {
+                !kind.trim().is_empty() && *count == e.evidence_count
+            }
+            _ => false,
+        };
+        let merge = expected.and_then(|e| e.merge_commit.clone());
+        let repo = if let Some((bundle, repo)) = &self.bundle_cache {
+            if bundle != &manifest.git_bundle.path {
+                return Err("bundle 與快取不符".into());
+            }
+            repo.clone()
+        } else {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let parent = Path::new(&manifest.git_bundle.path)
+                .parent()
+                .ok_or("bundle 路徑錯誤")?;
+            let repo = loop {
+                let path = parent.join(format!(
+                    "readback-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                if !path.exists() {
+                    break path;
+                }
+            };
+            let result = self.git(&[
+                "clone",
+                "--bare",
+                "--quiet",
+                &manifest.git_bundle.path,
+                repo.to_str().ok_or("路徑格式錯誤")?,
+            ])?;
+            if !result.status.success() {
+                return Err("git bundle 讀回失敗".into());
+            }
+            self.bundle_cache = Some((manifest.git_bundle.path.clone(), repo.clone()));
+            repo
+        };
+        let candidate_prefix = format!("refs/thala/candidates/{}/", sample.claim_id);
+        let ship_prefix = format!("refs/thala/ship/{}/", sample.claim_id);
+        let mut candidate_ok = expected.is_some()
+            && sample
+                .ship_ref
+                .as_ref()
+                .is_none_or(|r| manifest.bundle_refs.iter().any(|item| &item.ref_name == r));
+        for oid in manifest
+            .bundle_refs
+            .iter()
+            .filter(|r| {
+                r.ref_name.starts_with(&candidate_prefix) || r.ref_name.starts_with(&ship_prefix)
+            })
+            .map(|r| &r.oid)
+            .chain(merge.iter())
+        {
+            let commit = format!("{oid}^{{commit}}");
+            let result = self.git(&[
+                "-C",
+                repo.to_str().ok_or("路徑格式錯誤")?,
+                "cat-file",
+                "-e",
+                &commit,
+            ])?;
+            if !result.status.success() {
+                candidate_ok = false;
+            }
+        }
+        Ok(ReadbackResultRecord {
+            claim_id: sample.claim_id.clone(),
+            candidate_ok,
+            evidence_ok,
+        })
     }
     fn set_restart_no(&mut self) -> Result<(), String> {
         self.docker(

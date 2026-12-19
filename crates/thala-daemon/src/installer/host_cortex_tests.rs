@@ -118,3 +118,48 @@ fn recover_preserves_replacement_items_and_signoffs() {
         serde_json::to_value(replacement).unwrap()
     );
 }
+
+#[test]
+fn file_journal_persists_scoped_items_across_instances() {
+    use super::cortex_removal::RemovalActionRecord;
+    use super::cortex_removal_exec::RemovalJournalPort;
+    use super::replacement_journal::FileReplacementJournal;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("journal.json");
+    let mut run = fresh_run();
+    run.replacement = Some(InstallerReplacementRecord {
+        binding: InstallerBindingRecord {
+            adapter_kind: "cortex".into(),
+            fixed_list_sha256: "a".repeat(64),
+            source_tree: "tree".into(),
+            host_id: "host".into(),
+            owner_uid: 42,
+            home: "/synthetic/user".into(),
+            state_dir: "/synthetic/state".into(),
+            deployment_sha256: "b".repeat(64),
+        },
+        items: vec![],
+        signoffs: vec![],
+        resume_removal: false,
+    });
+    atomic_json(&path, &run).unwrap();
+    let mut first = FileReplacementJournal::new(path.clone());
+    first
+        .record_intent("git:ref:one", &RemovalActionRecord::Remove)
+        .unwrap();
+    let mut second = FileReplacementJournal::new(path.clone());
+    second
+        .record_completed("git:ref:one", &RemovalActionRecord::Remove)
+        .unwrap();
+    second
+        .record_intent("file:one", &RemovalActionRecord::Remove)
+        .unwrap();
+    let saved: InstallerRunRecord = read_json(&path).unwrap();
+    let items = saved.replacement.unwrap().items;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].key.scope, InstallerItemScopeKind::Git);
+    assert_eq!(items[1].key.scope, InstallerItemScopeKind::Removal);
+    assert!(first
+        .completed("git:ref:one", &RemovalActionRecord::Remove)
+        .unwrap());
+}

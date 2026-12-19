@@ -1,6 +1,7 @@
 //! Exercise the private host engine with a virtual monotonic clock and costly queries.
 #![cfg(all(unix, feature = "test-support"))]
 #![allow(dead_code)]
+use thala_daemon::platform;
 #[path = "."]
 mod installer {
     use thala_daemon::installer::{InstallTargetPort, InstallerError, LegacyAdapterPort};
@@ -13,6 +14,14 @@ mod installer {
     #[path = "../src/installer/rooted.rs"]
     mod rooted;
     use fixture::*;
+    use thala_daemon::installer::{
+        cortex_disable, cortex_disable_exec, cortex_git, cortex_git_exec, cortex_inventory,
+        cortex_removal, cortex_removal_exec, cortex_writers,
+    };
+    #[path = "../src/installer/cortex.rs"]
+    mod cortex;
+    #[path = "../src/installer/replacement_journal.rs"]
+    mod replacement_journal;
     use thala_daemon::installer::direct_target;
     #[path = "../src/installer/host.rs"]
     mod host;
@@ -80,11 +89,13 @@ mod installer {
             let mut engine = Engine {
                 state: state.clone(),
                 formal: None,
-                legacy_identity: rooted::Root::open(&legacy_root)
-                    .unwrap()
-                    .identity(&legacy_root)
-                    .unwrap(),
-                legacy_root,
+                legacy_identity: Some(
+                    rooted::Root::open(&legacy_root)
+                        .unwrap()
+                        .identity(&legacy_root)
+                        .unwrap(),
+                ),
+                legacy_root: Some(legacy_root),
                 legacy: &legacy,
                 target: &target,
                 sleep,
@@ -95,7 +106,7 @@ mod installer {
             };
             let mut run = fresh_run();
             run.step = InstallerStepKind::ProductionSmoke;
-            run.target = Some(engine.legacy_identity.clone());
+            run.target = engine.legacy_identity.clone();
             run.install_progress = Some(InstallProgressRecord {
                 installer_run_label: "wp14d".into(),
                 volume_set_key: Some(VolumeSetKey("wp14d".into())),
@@ -203,11 +214,13 @@ mod installer {
         let mut engine = Engine {
             state: state.clone(),
             formal: None,
-            legacy_identity: rooted::Root::open(&legacy_root)
-                .unwrap()
-                .identity(&legacy_root)
-                .unwrap(),
-            legacy_root,
+            legacy_identity: Some(
+                rooted::Root::open(&legacy_root)
+                    .unwrap()
+                    .identity(&legacy_root)
+                    .unwrap(),
+            ),
+            legacy_root: Some(legacy_root),
             legacy: &legacy,
             target: &target,
             sleep,
@@ -218,7 +231,7 @@ mod installer {
         };
         let mut run = fresh_run();
         run.step = InstallerStepKind::ProductionSmoke;
-        run.target = Some(engine.legacy_identity.clone());
+        run.target = engine.legacy_identity.clone();
         run.install_progress = Some(InstallProgressRecord {
             installer_run_label: "wp14d".into(),
             volume_set_key: Some(VolumeSetKey("wp14d".into())),
@@ -304,11 +317,13 @@ mod installer {
         let mut engine = Engine {
             state: state.clone(),
             formal: None,
-            legacy_identity: rooted::Root::open(&legacy_root)
-                .unwrap()
-                .identity(&legacy_root)
-                .unwrap(),
-            legacy_root,
+            legacy_identity: Some(
+                rooted::Root::open(&legacy_root)
+                    .unwrap()
+                    .identity(&legacy_root)
+                    .unwrap(),
+            ),
+            legacy_root: Some(legacy_root),
             legacy: &legacy,
             target: &target,
             sleep,
@@ -319,7 +334,7 @@ mod installer {
         };
         let mut run = fresh_run();
         run.step = InstallerStepKind::ProductionSmoke;
-        run.target = Some(engine.legacy_identity.clone());
+        run.target = engine.legacy_identity.clone();
         run.install_progress = Some(InstallProgressRecord {
             installer_run_label: "wp14d".into(),
             volume_set_key: Some(VolumeSetKey("wp14d".into())),
@@ -375,11 +390,13 @@ mod installer {
         let mut engine = Engine {
             state: state.clone(),
             formal: None,
-            legacy_identity: rooted::Root::open(&legacy_root)
-                .unwrap()
-                .identity(&legacy_root)
-                .unwrap(),
-            legacy_root,
+            legacy_identity: Some(
+                rooted::Root::open(&legacy_root)
+                    .unwrap()
+                    .identity(&legacy_root)
+                    .unwrap(),
+            ),
+            legacy_root: Some(legacy_root),
             legacy: &legacy,
             target: &target,
             sleep,
@@ -390,7 +407,7 @@ mod installer {
         };
         let mut run = fresh_run();
         run.step = InstallerStepKind::ProductionSmoke;
-        run.target = Some(engine.legacy_identity.clone());
+        run.target = engine.legacy_identity.clone();
         run.install_progress = Some(InstallProgressRecord {
             installer_run_label: "wp14d".into(),
             volume_set_key: Some(VolumeSetKey("wp14d".into())),

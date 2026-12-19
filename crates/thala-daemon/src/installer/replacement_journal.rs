@@ -146,30 +146,51 @@ impl FileReplacementJournal {
 }
 
 impl DisableJournalPort for FileReplacementJournal {
-    fn record_intent(&mut self, id: &str, step: &str, original: DisableOriginalRecord) -> Result<(), String> {
-        self.with_journal(InstallerItemScopeKind::Disable, |journal| DisableJournalPort::record_intent(journal, id, step, original))
+    fn record_intent(
+        &mut self,
+        id: &str,
+        step: &str,
+        original: DisableOriginalRecord,
+    ) -> Result<(), String> {
+        self.with_journal(InstallerItemScopeKind::Disable, |journal| {
+            DisableJournalPort::record_intent(journal, id, step, original)
+        })
     }
     fn record_result(&mut self, id: &str, step: &str, observation: String) -> Result<(), String> {
-        self.with_journal(InstallerItemScopeKind::Disable, |journal| DisableJournalPort::record_result(journal, id, step, observation))
+        self.with_journal(InstallerItemScopeKind::Disable, |journal| {
+            DisableJournalPort::record_result(journal, id, step, observation)
+        })
     }
     fn completed(&self, id: &str, step: &str) -> Result<bool, String> {
-        self.with_journal(InstallerItemScopeKind::Disable, |journal| DisableJournalPort::completed(journal, id, step))
+        self.with_journal(InstallerItemScopeKind::Disable, |journal| {
+            DisableJournalPort::completed(journal, id, step)
+        })
     }
     fn original(&self, id: &str, step: &str) -> Result<Option<DisableOriginalRecord>, String> {
-        self.with_journal(InstallerItemScopeKind::Disable, |journal| DisableJournalPort::original(journal, id, step))
+        self.with_journal(InstallerItemScopeKind::Disable, |journal| {
+            DisableJournalPort::original(journal, id, step)
+        })
     }
 }
 impl RemovalJournalPort for FileReplacementJournal {
     fn intent(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
-        self.with_journal(Self::removal_scope(id), |journal| RemovalJournalPort::intent(journal, id, action))
+        self.with_journal(Self::removal_scope(id), |journal| {
+            RemovalJournalPort::intent(journal, id, action)
+        })
     }
     fn completed(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
-        self.with_journal(Self::removal_scope(id), |journal| RemovalJournalPort::completed(journal, id, action))
+        self.with_journal(Self::removal_scope(id), |journal| {
+            RemovalJournalPort::completed(journal, id, action)
+        })
     }
     fn record_intent(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String> {
-        self.with_journal(Self::removal_scope(id), |journal| RemovalJournalPort::record_intent(journal, id, action))
+        self.with_journal(Self::removal_scope(id), |journal| {
+            RemovalJournalPort::record_intent(journal, id, action)
+        })
     }
     fn record_completed(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String> {
-        self.with_journal(Self::removal_scope(id), |journal| RemovalJournalPort::record_completed(journal, id, action))
+        self.with_journal(Self::removal_scope(id), |journal| {
+            RemovalJournalPort::record_completed(journal, id, action)
+        })
     }
 }

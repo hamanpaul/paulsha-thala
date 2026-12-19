@@ -957,7 +957,7 @@ fn run_cli_inner(
         println!(
             "{}",
             if cfg!(feature = "test-support") {
-                "fixture\ncortex"
+                "fixture"
             } else {
                 "M4 無正式 legacy adapter（M6）"
             }

@@ -562,3 +562,39 @@ fn removal_requires_stopped_writers_and_frozen_identity() {
     assert_eq!(std::fs::read(&retained).unwrap(), b"keep");
     assert!(a.verify_absent().unwrap());
 }
+
+#[test]
+fn worktree_path_must_be_absent_after_registration_disappears() {
+    use super::cortex_inventory::{EntryKind, InventoryEntryRecord, UserDispositionRecord};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worktree");
+    std::fs::create_dir(&path).unwrap();
+    let mut a = adapter();
+    a.host.borrow_mut().mode = 0;
+    a.config.home = dir.path().to_path_buf();
+    a.config.inventory.entries.push(InventoryEntryRecord {
+        path: "~/worktree".into(),
+        kind: EntryKind::Worktree,
+        ownership_evidence: "evidence".into(),
+        users: vec![UserDispositionRecord {
+            user: "systemd".into(),
+            evidence: "disabled".into(),
+        }],
+        expected_identity: "fixed".into(),
+        git_item: Some("worktree".into()),
+        delete_preconditions: "stopped".into(),
+        removal_step: "10".into(),
+        absence_check: "stat".into(),
+        symlink: None,
+        children: vec![],
+        entrypoint: None,
+        pending_dependency: None,
+        container: None,
+        vanishes_on_stop: false,
+    });
+    assert!(!a.verify_absent().unwrap());
+    std::fs::remove_dir(&path).unwrap();
+    assert!(a.verify_absent().unwrap());
+    std::fs::create_dir(&path).unwrap();
+    assert!(!a.verify_absent().unwrap());
+}

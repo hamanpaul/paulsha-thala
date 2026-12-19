@@ -307,7 +307,7 @@ impl<
         let paths: Vec<_> = inventory
             .entries
             .iter()
-            .filter(|item| !matches!(item.entry().kind, EntryKind::GitRef | EntryKind::Worktree))
+            .filter(|item| !matches!(item.entry().kind, EntryKind::GitRef))
             .map(|item| {
                 let path = &item.entry().path;
                 path.strip_prefix("~/")

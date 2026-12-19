@@ -705,3 +705,346 @@ fn cortex_recover_retains_disable_journal_from_injected_ports() {
     assert!(!replacement.resume_removal);
     assert_eq!(changes.get(), 1);
 }
+
+// 此測試透過假 port 製造停用後的故障，不接觸真實主機程序或服務。
+#[test]
+#[cfg(unix)]
+fn cortex_injected_ports_complete_formal_replacement() {
+    use super::cortex::CortexLegacy;
+    use super::cortex_disable_exec::{
+        HostCopyRecord, HostOpsPort, HostProcessRecord, HostUnitRecord,
+    };
+    use super::cortex_effects::ControlRef;
+    use super::cortex_git_exec::GitPort;
+    use super::cortex_removal_exec::TrackedFilesPort;
+    use super::cortex_writers::{CortexAuthorityRef, WriterProbePort};
+    use super::replacement_journal::FileReplacementJournal;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    struct Host {
+        mode: Rc<Cell<u32>>,
+        changes: Rc<Cell<usize>>,
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl HostOpsPort for Host {
+        fn unit(&mut self, _: &str, _: Option<&str>) -> Result<HostUnitRecord, String> {
+            panic!("unexpected unit")
+        }
+        fn stop_disable(&mut self, _: &str) -> Result<(), String> {
+            panic!("unexpected unit")
+        }
+        fn enable(&mut self, _: &str) -> Result<(), String> {
+            panic!("unexpected unit")
+        }
+        fn start(&mut self, _: &str) -> Result<(), String> {
+            panic!("unexpected unit")
+        }
+        fn processes(&mut self) -> Result<Vec<HostProcessRecord>, String> {
+            Ok(vec![])
+        }
+        fn stop_process(&mut self, _: u32, _: u64) -> Result<(), String> {
+            panic!("unexpected process")
+        }
+        fn import_succeeds(&mut self, _: &str, _: &str) -> Result<bool, String> {
+            Ok(self.mode.get() != 0)
+        }
+        fn content_hits(&mut self, _: &str, _: &[String]) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn copy(&mut self, _: &str) -> Result<HostCopyRecord, String> {
+            Ok(HostCopyRecord {
+                device: 1,
+                inode: 2,
+                mode: self.mode.get(),
+            })
+        }
+        fn set_copy_mode(&mut self, _: &str, _: u64, _: u64, mode: u32) -> Result<u32, String> {
+            self.events.borrow_mut().push("disable");
+            self.changes.set(self.changes.get() + 1);
+            Ok(self.mode.replace(mode))
+        }
+    }
+    struct Writer {
+        calls: Rc<Cell<usize>>,
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl WriterProbePort for Writer {
+        fn inode_of(&self, _: &Path) -> Result<Option<u64>, String> {
+            Ok(None)
+        }
+        fn proc_locks(&self) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn list_pids(&self) -> Result<Vec<u32>, String> {
+            self.events.borrow_mut().push("scan");
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            if n == usize::MAX {
+                Err("synthetic fault".into())
+            } else {
+                Ok(vec![])
+            }
+        }
+        fn cmdline(&self, _: u32) -> Result<Option<Vec<u8>>, String> {
+            panic!("unexpected process")
+        }
+        fn list_units(&self, _: bool) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+    struct Git {
+        exists: Rc<Cell<bool>>,
+        events: Rc<RefCell<Vec<&'static str>>>,
+        copy: PathBuf,
+    }
+    impl GitPort for Git {
+        fn ref_oid(&self, _: &Path, _: &str) -> Result<Option<String>, String> {
+            if !self.exists.get() {
+                assert!(!self.copy.exists());
+                self.events.borrow_mut().push("verify");
+            }
+            Ok(self.exists.get().then(|| "a".repeat(40)))
+        }
+        fn delete_ref(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
+            self.events.borrow_mut().push("git");
+            self.exists.set(false);
+            Ok(())
+        }
+        fn worktrees(&self, _: &Path) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn heads(&self, _: &Path) -> Result<Vec<(String, String)>, String> {
+            Ok(vec![])
+        }
+        fn status_empty(&self, _: &Path) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn retained_refs(&self, _: &Path, _: &[String]) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn stash_count(&self, _: &Path) -> Result<usize, String> {
+            Ok(0)
+        }
+        fn clone_unreachable_count(&self, _: &Path, _: &str) -> Result<usize, String> {
+            Ok(0)
+        }
+        fn main_unreachable_count(&self, _: &Path, _: &str, _: &[String]) -> Result<usize, String> {
+            Ok(0)
+        }
+    }
+    struct Tracked;
+    impl TrackedFilesPort for Tracked {
+        fn tracked_files(&self, _: &Path, _: &Path) -> Result<u64, String> {
+            Ok(0)
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let coordinator = temp.path().join("coordinator");
+    fs::create_dir(&coordinator).unwrap();
+    fs::write(
+        coordinator.join("jobs.json"),
+        r#"{"schema_version":2,"jobs":[],"slices":[],"workflows":[],"legacy_records":{}}"#,
+    )
+    .unwrap();
+    let mut config = sample_config();
+    config.adapter.home = temp.path().join("resident");
+    config.adapter.authority_roots = vec![CortexAuthorityRef {
+        coordinator,
+        control: ControlRef::None,
+    }];
+    config.adapter.disable_inventory.entries = serde_json::from_value(serde_json::json!([{
+        "id":"copy", "entrypoint":{"block_method":"mode","applicable_identities":"user","verify_method":"import"},
+        "kind":{"kind":"program_copy","path":"~/copy","directory":false}
+    }])).unwrap();
+    config.adapter.probes.insert(
+        "~/copy".into(),
+        ("~/venv/bin/python".into(), "cortex".into()),
+    );
+    use super::cortex_git::GitRefRecord;
+    use super::cortex_inventory::{
+        build_executable, EntryKind, InventoryEntryRecord, UserDispositionRecord,
+    };
+    use super::cortex_removal::{plan_removal, RemovalIdentityRecord};
+    use std::os::unix::fs::MetadataExt;
+    fs::create_dir_all(&config.adapter.home).unwrap();
+    let copy = config.adapter.home.join("copy");
+    fs::write(&copy, b"synthetic").unwrap();
+    let entry = |path: &str, kind, git_item: Option<&str>| InventoryEntryRecord {
+        path: path.into(),
+        kind,
+        ownership_evidence: "evidence".into(),
+        users: vec![UserDispositionRecord {
+            user: "test".into(),
+            evidence: "disabled".into(),
+        }],
+        expected_identity: "fixed".into(),
+        git_item: git_item.map(str::to_owned),
+        delete_preconditions: "stopped".into(),
+        removal_step: "10".into(),
+        absence_check: "stat".into(),
+        symlink: None,
+        children: vec![],
+        entrypoint: None,
+        pending_dependency: None,
+        container: None,
+        vanishes_on_stop: false,
+    };
+    config.adapter.inventory.entries = vec![
+        entry("~/copy", EntryKind::File, None),
+        entry("refs/heads/old", EntryKind::GitRef, Some("ref")),
+    ];
+    config.adapter.git.refs.push(GitRefRecord {
+        id: "ref".into(),
+        common_dir: temp.path().join("repo").to_string_lossy().into_owned(),
+        repo_slug: "test".into(),
+        ref_name: "refs/heads/old".into(),
+        oid: "a".repeat(40),
+        evidence: "test".into(),
+    });
+    let inventory = build_executable(&config.adapter.inventory).unwrap();
+    let entries: Vec<_> = inventory
+        .entries
+        .into_iter()
+        .filter(|e| e.entry().git_item.is_none())
+        .collect();
+    let steps = plan_removal(
+        &entries,
+        config.adapter.home.to_str().unwrap(),
+        &["~/copy".into()],
+    )
+    .unwrap();
+    let metadata = fs::metadata(&copy).unwrap();
+    config.adapter.identities.insert(
+        steps[0].id.clone(),
+        RemovalIdentityRecord {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+    );
+    let state = config
+        .adapter
+        .home
+        .join(".local/state/thala-installer/test");
+    fs::create_dir_all(&state).unwrap();
+    let config_path = temp.path().join("config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let (_, digest) = host::read_cortex_config(&config_path).unwrap();
+    let signoffs = vec![
+        OwnerSignoffRecord::FixedList {
+            fixed_list_sha256: digest,
+            recorded_unix: 0,
+        },
+        OwnerSignoffRecord::StartTime {
+            start_unix: 0,
+            recorded_unix: 0,
+        },
+    ];
+    atomic_json(&state.join("signoffs.json"), &signoffs).unwrap();
+    let machine = temp.path().join("machine-id");
+    fs::write(&machine, "test-host\n").unwrap();
+    let env = [("THALA_DEPLOYMENT".into(), "direct".into())]
+        .into_iter()
+        .collect();
+    let mode = Rc::new(Cell::new(0o755));
+    let changes = Rc::new(Cell::new(0));
+    let calls = Rc::new(Cell::new(0));
+    let exists = Rc::new(Cell::new(true));
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let factory =
+        |config: CortexInstallConfigRecord, journal: &Path| -> Box<dyn LegacyAdapterPort> {
+            Box::new(CortexLegacy {
+                config: config.adapter,
+                host: RefCell::new(Host {
+                    mode: mode.clone(),
+                    changes: changes.clone(),
+                    events: events.clone(),
+                }),
+                writer: Writer {
+                    calls: calls.clone(),
+                    events: events.clone(),
+                },
+                journal: RefCell::new(FileReplacementJournal::new(journal.into())),
+                git: Git {
+                    exists: exists.clone(),
+                    events: events.clone(),
+                    copy: copy.clone(),
+                },
+                tracked: Tracked,
+                removal_journal: RefCell::new(FileReplacementJournal::new(journal.into())),
+            })
+        };
+    let dispatch = |recover| {
+        host::dispatch_cortex(
+            &state,
+            &env,
+            temp.path(),
+            &config_path,
+            recover,
+            false,
+            false,
+            Some(&SuccessfulTarget),
+            &machine,
+            42,
+            &factory,
+        )
+    };
+    assert_eq!(dispatch(false).unwrap(), 0);
+    let after: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
+    let replacement = after.replacement.unwrap();
+    assert!(!copy.exists());
+    assert!(!exists.get());
+    let events = events.borrow();
+    let index = |name| events.iter().position(|event| *event == name).unwrap();
+    let disable = index("disable");
+    let git = index("git");
+    assert!(events[disable + 1..git].contains(&"scan"));
+    assert!(index("git") < index("verify"));
+    let scopes: Vec<_> = replacement
+        .items
+        .iter()
+        .map(|item| item.key.scope)
+        .collect();
+    assert!(scopes.contains(&InstallerItemScopeKind::Disable));
+    assert!(scopes.contains(&InstallerItemScopeKind::Git));
+    assert!(scopes.contains(&InstallerItemScopeKind::Removal));
+    let index = |scope| scopes.iter().position(|item| *item == scope).unwrap();
+    assert!(index(InstallerItemScopeKind::Disable) < index(InstallerItemScopeKind::Git));
+    assert!(index(InstallerItemScopeKind::Git) < index(InstallerItemScopeKind::Removal));
+    assert!(replacement
+        .items
+        .iter()
+        .all(|item| item.observation.is_some()));
+}
+
+#[cfg(unix)]
+struct SuccessfulTarget;
+#[cfg(unix)]
+impl InstallTargetPort for SuccessfulTarget {
+    fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(Some("b".repeat(64)))
+    }
+    fn install(&self, _: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
+        Ok(VolumeSetKey("test".into()))
+    }
+    fn seed_repo(&self) -> Result<(), InstallerError> {
+        Ok(())
+    }
+    fn initialize_clean_state(&self) -> Result<(), InstallerError> {
+        Ok(())
+    }
+    fn doctor_clean(&self) -> Result<bool, InstallerError> {
+        Ok(true)
+    }
+    fn health(&self) -> Result<bool, InstallerError> {
+        Ok(true)
+    }
+    fn submit_smoke(&self, _: &InstallProgressRecord) -> Result<(), InstallerError> {
+        Ok(())
+    }
+    fn smoke_done(&self, _: &InstallProgressRecord) -> Result<bool, InstallerError> {
+        Ok(true)
+    }
+    fn enable_intake(&self) -> Result<(), InstallerError> {
+        Ok(())
+    }
+}

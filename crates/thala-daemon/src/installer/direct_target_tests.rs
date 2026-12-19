@@ -357,6 +357,11 @@ fn install_identifies_direct_state_before_invoking_ctl() {
     fs::write(root.join("state.db"), "").unwrap();
     assert!(target.install(&progress()).is_err());
     assert_eq!(fs::read(root.join("calls")).unwrap(), calls);
+    fs::remove_file(root.join("state.db")).unwrap();
+    fs::create_dir(root.join("state")).unwrap();
+    fs::write(root.join("state/volume-set.json"), "").unwrap();
+    assert!(target.install(&progress()).is_err());
+    assert_eq!(fs::read(root.join("calls")).unwrap(), calls);
 }
 
 #[test]
@@ -382,6 +387,11 @@ fn verify_direct_clean_state_rejects_mismatches_without_writes() {
 {"db_identity":"db1"}"#,
     )
     .unwrap();
+    for invalid in [r#"{}"#, r#"{"db_identity":null}"#] {
+        fs::write(root.join("status.json"), invalid).unwrap();
+        assert!(target.db_identity().is_err());
+    }
+    fs::write(root.join("status.json"), r#"{"db_identity":"db1"}"#).unwrap();
     let inventory = |text: &str| fs::write(root.join("inventory.json"), text).unwrap();
     inventory(r#"{"intake_closed":true,"open_claims":[],"closed_claims":[{"claim_id":"smoke"}]}"#);
     target.verify_clean_state(&p).unwrap();

@@ -1,1 +1,1 @@
-直接部署續接時，若既有狀態缺少 installer-run，或指定的 installer-run 不存在，啟動前即拒絕。
+直接部署依目標狀態判定首次安裝或續接，拒絕不明 installer-run，並記錄與驗證 DB 身分、關閉送件及 claim 集合。

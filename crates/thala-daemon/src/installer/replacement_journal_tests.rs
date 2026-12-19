@@ -102,3 +102,165 @@ fn rejects_missing_replacement_and_propagates_save_error() {
         Some(DisableOriginalRecord::None)
     );
 }
+
+use super::cortex_disable_exec::*;
+#[derive(Default)]
+struct CopyHost {
+    mode: u32,
+    inode: u64,
+    changes: Vec<u32>,
+    hits: bool,
+}
+impl HostOpsPort for CopyHost {
+    fn unit(&mut self, _: &str, _: Option<&str>) -> Result<HostUnitRecord, String> {
+        Err("unexpected unit".into())
+    }
+    fn stop_disable(&mut self, _: &str) -> Result<(), String> {
+        Err("unexpected unit".into())
+    }
+    fn enable(&mut self, _: &str) -> Result<(), String> {
+        Err("unexpected unit".into())
+    }
+    fn start(&mut self, _: &str) -> Result<(), String> {
+        Err("unexpected unit".into())
+    }
+    fn processes(&mut self) -> Result<Vec<HostProcessRecord>, String> {
+        Ok(vec![])
+    }
+    fn stop_process(&mut self, _: u32, _: u64) -> Result<(), String> {
+        Err("unexpected process".into())
+    }
+    fn import_succeeds(&mut self, _: &str, _: &str) -> Result<bool, String> {
+        Ok(self.mode != 0)
+    }
+    fn content_hits(&mut self, _: &str, _: &[String]) -> Result<Vec<String>, String> {
+        Ok(if self.hits {
+            vec!["old".into()]
+        } else {
+            vec![]
+        })
+    }
+    fn copy(&mut self, _: &str) -> Result<HostCopyRecord, String> {
+        Ok(HostCopyRecord {
+            device: 1,
+            inode: self.inode,
+            mode: self.mode,
+        })
+    }
+    fn set_copy_mode(
+        &mut self,
+        _: &str,
+        device: u64,
+        inode: u64,
+        mode: u32,
+    ) -> Result<u32, String> {
+        if (device, inode) != (1, self.inode) {
+            return Err("identity".into());
+        }
+        let old = self.mode;
+        self.mode = mode;
+        self.changes.push(mode);
+        Ok(old)
+    }
+}
+
+#[test]
+fn executors_match_memory_journals() {
+    use super::cortex_disable::*;
+    use super::cortex_removal::{RemovalIdentityRecord, RemovalStepRecord};
+    use super::cortex_removal_exec::{
+        execute_removal, GitTrackedFilesPort, MemoryRemovalJournalRecord,
+    };
+    use std::os::unix::fs::MetadataExt;
+    let inventory = DisableInventoryRecord {
+        schema_version: 1,
+        entries: vec![DisableEntryRecord {
+            id: "copy".into(),
+            entrypoint: super::cortex_inventory::EntrypointDisableRecord {
+                block_method: "mode".into(),
+                applicable_identities: "user".into(),
+                verify_method: "mode".into(),
+            },
+            kind: DisableEntryKind::ProgramCopy {
+                path: "~/copy".into(),
+                directory: false,
+            },
+        }],
+        protected_paths: vec![],
+        content_checks: vec![],
+        legacy_command_fragments: vec![],
+        migrated_since_unix: 1,
+        cortex_command_marker: "cortex".into(),
+    };
+    let probes = [("~/copy".into(), ("python".into(), "module".into()))]
+        .into_iter()
+        .collect();
+    let mut first = CopyHost {
+        mode: 0o755,
+        inode: 2,
+        ..Default::default()
+    };
+    let mut second = CopyHost {
+        mode: 0o755,
+        inode: 2,
+        ..Default::default()
+    };
+    let mut memory = MemoryDisableJournalRecord::default();
+    let mut run = fixture_run();
+    let mut save = |_: &_| Ok(());
+    let mut journal =
+        ReplacementJournal::new(&mut run, InstallerItemScopeKind::Disable, &mut save).unwrap();
+    assert_eq!(
+        execute_disable(&inventory, &mut first, &mut memory, &probes),
+        execute_disable(&inventory, &mut second, &mut journal, &probes)
+    );
+    assert_eq!(first.changes, second.changes);
+    assert_eq!(
+        memory.original("copy", "restrict"),
+        journal.original("copy", "restrict")
+    );
+    assert_eq!(
+        DisableJournalPort::completed(&memory, "copy", "restrict"),
+        DisableJournalPort::completed(&journal, "copy", "restrict")
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let mut memory = MemoryRemovalJournalRecord::default();
+    let mut journal =
+        ReplacementJournal::new(&mut run, InstallerItemScopeKind::Removal, &mut save).unwrap();
+    for j in [&mut memory as &mut dyn RemovalJournalPort, &mut journal] {
+        let path = temp.path().join("item");
+        std::fs::write(&path, b"x").unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let entry = serde_json::from_value(
+            serde_json::json!({"path": path.to_str().unwrap(), "kind": "file"}),
+        )
+        .unwrap();
+        let step = RemovalStepRecord {
+            id: "item".into(),
+            path: path.clone(),
+            anchor: temp.path().into(),
+            entry,
+            action: RemovalActionRecord::Remove,
+        };
+        let identities = [(
+            "item".to_owned(),
+            RemovalIdentityRecord {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+        )]
+        .into_iter()
+        .collect();
+        execute_removal(
+            &[step],
+            &identities,
+            j,
+            &GitTrackedFilesPort,
+            true,
+            temp.path().to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(!path.exists());
+        assert!(j.completed("item", &RemovalActionRecord::Remove).unwrap());
+    }
+}

@@ -133,6 +133,11 @@ mod retire_tests;
 #[path = "installer/host.rs"]
 mod host;
 #[cfg(all(unix, feature = "test-support"))]
+mod replacement_journal;
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/replacement_journal_tests.rs"]
+mod replacement_journal_tests;
+#[cfg(all(unix, feature = "test-support"))]
 pub use host::run_cli;
 #[cfg(all(unix, feature = "test-support"))]
 pub use host::run_fake_legacy;

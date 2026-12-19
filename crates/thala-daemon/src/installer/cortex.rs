@@ -11,7 +11,8 @@ use super::cortex_disable_exec::{
 use super::cortex_git::GitRecord;
 use super::cortex_inventory::InventoryDocumentRecord;
 use super::cortex_writers::{
-    detect_process_writers, detect_systemd_writers, CortexAuthorityRef, WriterProbePort,
+    detect_process_writers, detect_systemd_writers, scan_legacy_roots, CortexAuthorityRef,
+    WriterProbePort,
 };
 use super::{InstallerError, LegacyAdapterPort};
 use thala_domain::replacement_fence::LegacyScanRecord;
@@ -121,7 +122,23 @@ impl<H: HostOpsPort, W: WriterProbePort, J: DisableJournalPort> LegacyAdapterPor
         }
     }
     fn authority_scan(&self) -> Result<LegacyScanRecord, InstallerError> {
-        Err(InstallerError::Adapter("由 d1adapter-c2 接線".into()))
+        for (path, absent) in
+            self.config
+                .absent_roots
+                .iter()
+                .zip(super::cortex_removal_exec::verify_absent_items(
+                    &self.config.absent_roots,
+                ))
+        {
+            if !absent.map_err(InstallerError::Adapter)? {
+                return Err(InstallerError::Adapter(format!(
+                    "預期不存在的根已出現: {}",
+                    path.display()
+                )));
+            }
+        }
+        scan_legacy_roots(&self.writer, &self.config.authority_roots)
+            .map_err(|e| InstallerError::Adapter(format!("{e:?}")))
     }
     fn writers_can_restart(&self) -> Result<Vec<(String, bool)>, InstallerError> {
         let mut host = self.host.borrow_mut();

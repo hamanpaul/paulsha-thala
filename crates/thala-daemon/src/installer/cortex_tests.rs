@@ -349,3 +349,12 @@ fn gb10_probes_verify_both_modules_in_inventory_order() {
         assert!(host.imports.contains(probe));
     }
 }
+
+#[test]
+fn expected_absent_root_refuses_scan() {
+    let mut a = adapter();
+    let dir = tempfile::tempdir().unwrap();
+    a.config.absent_roots.push(dir.path().to_path_buf());
+    let error = format!("{:?}", a.authority_scan().unwrap_err());
+    assert!(error.contains("預期不存在"), "{error}");
+}

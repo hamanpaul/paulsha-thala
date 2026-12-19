@@ -202,6 +202,7 @@ impl RetireHostPort for DockerRetireHostPort {
             )?
             .ok_or("容器不存在")?;
         let source = format!("{}:{backup}", self.config.container);
+        write_private(&db_path, &[])?;
         self.docker(
             "cp",
             &["cp", &source, db_path.to_str().ok_or("路徑格式錯誤")?],

@@ -418,7 +418,8 @@ fn preserve_creates_distinct_private_snapshots() {
     git(&["bundle", "create", bundle.to_str().unwrap(), "--all"]);
     let db = dir.path().join("fixture.sqlite");
     drop(thala_store::connection::open_path(&db).unwrap());
-    let script = format!("#!/bin/sh\ncase \"$1\" in\n exec) if [ \"$3\" = core ] && [ \"$4\" = -e ]; then exit 0; else /bin/cat '{}'; fi;;\n cp) /bin/cp '{}' \"$3\";;\n inspect) printf '[]';;\n *) exit 1;;\nesac\n", bundle.display(), db.display());
+    let log = dir.path().join("args");
+    let script = format!("#!/bin/sh\nprintf '%s\\n' '---' >> '{}'\nprintf '%s\\n' \"$@\" >> '{}'\ncase \"$1\" in\n exec) if [ \"$3\" = core ] && [ \"$4\" = -e ]; then exit 0; else /bin/cat '{}'; fi;;\n cp) /bin/cp '{}' \"$3\";;\n inspect) printf '[]';;\n *) exit 1;;\nesac\n", log.display(), log.display(), bundle.display(), db.display());
     let mut p = port(dir.path(), &script);
     let first = p.preserve(42).unwrap();
     let second = p.preserve(42).unwrap();
@@ -447,6 +448,14 @@ fn preserve_creates_distinct_private_snapshots() {
     }
     assert_eq!(first.retain_until_unix, 42);
     assert!(!first.bundle_refs.is_empty());
+    let name = snapshot.file_name().unwrap().to_str().unwrap();
+    let backup = format!("/state/backups/{name}.sqlite");
+    let args = std::fs::read_to_string(log).unwrap();
+    assert!(args.contains(&format!("---\nexec\n--user\ncore\n-e\nTHALA_CONFIG=/config\nold\n/core\n--backup-to\n{backup}\n---\ncp\nold:{backup}\n{}\n", first.db_backup.path)));
+    assert!(args.contains("---\nexec\n--user\ncore\nold\ngit\n-C\n/repo\nbundle\ncreate\n-\n--all\n---\ninspect\n--type\ncontainer\nold\n"));
+    let script = format!("#!/bin/sh\nif [ \"$1\" = exec ]; then printf '%064d' 0; elif [ \"$1\" = cp ]; then /bin/cp '{}' \"$3\"; else exit 1; fi\n", db.display());
+    std::fs::write(&p.config.docker, script).unwrap();
+    assert!(p.preserve(42).unwrap_err().contains("sha256"));
 }
 
 #[test]

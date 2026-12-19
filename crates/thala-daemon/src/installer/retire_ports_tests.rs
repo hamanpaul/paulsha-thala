@@ -138,7 +138,7 @@ fn scenario_inventory_and_all_docker_arguments() {
         "git_refs":[{"ref_name":"refs/z","oid":"zid"},{"ref_name":"refs/s","oid":"sid"}],"min_retain_until_unix":42
     });
     std::fs::write(&scenario, inventory.to_string()).unwrap();
-    let script = format!("#!/bin/sh\nprintf '%s\\n' '---' \"$@\" >> '{}'\n/usr/bin/env | /usr/bin/cut -d= -f1 | /usr/bin/sort >> '{}'\nif [ \"$1\" = exec ] && [ \"$8\" = admin ]; then /bin/cat '{}'; elif [ \"$1\" = inspect ]; then if [ \"$3\" = '{{{{.State.Running}}}}' ]; then printf false; else printf no; fi; elif [ \"$1\" = volume ] && [ \"$2\" = ls ]; then printf 'v1\\nv2\\n'; fi\n", log.display(), dir.path().join("env").display(), scenario.display());
+    let script = format!("#!/bin/sh\nprintf '%s\\n' '---' \"$@\" >> '{}'\n/usr/bin/env | /usr/bin/cut -d= -f1 | /usr/bin/sort >> '{}'\nif [ \"$1\" = exec ] && [ \"$8\" = admin ]; then /bin/cat '{}'; elif [ \"$1\" = inspect ]; then if [ \"$5\" = '{{{{.State.Running}}}}' ]; then printf false; else printf no; fi; elif [ \"$1\" = volume ] && [ \"$2\" = ls ]; then printf 'v1\\nv2\\n'; fi\n", log.display(), dir.path().join("env").display(), scenario.display());
     let mut p = port(dir.path(), &script);
     p.close_intake().unwrap();
     assert_eq!(
@@ -182,7 +182,7 @@ fn scenario_inventory_and_all_docker_arguments() {
     p.remove_volume("v1").unwrap();
     let inv =
         "---\nexec\n--user\ncore\n-e\nTHALA_CONFIG=/config\nold\n/cli\nadmin\nretire-inventory\n";
-    let expected = format!("---\nexec\n--user\ncore\n-e\nTHALA_CONFIG=/config\nold\n/cli\nintake\nclose\n{}---\nupdate\n--restart=no\nold\n---\nstop\n--time\n12\nold\n---\ninspect\n--format\n{{{{.State.Running}}}}\nold\n---\ninspect\n--format\n{{{{.HostConfig.RestartPolicy.Name}}}}\nold\n---\nrm\nold\n---\nvolume\nls\n--format\n{{{{.Name}}}}\n---\nvolume\nrm\nv1\n", inv.repeat(4));
+    let expected = format!("---\nexec\n--user\ncore\n-e\nTHALA_CONFIG=/config\nold\n/cli\nintake\nclose\n{}---\nupdate\n--restart=no\nold\n---\nstop\n--time\n12\nold\n---\ninspect\n--type\ncontainer\n--format\n{{{{.State.Running}}}}\nold\n---\ninspect\n--type\ncontainer\n--format\n{{{{.HostConfig.RestartPolicy.Name}}}}\nold\n---\nrm\nold\n---\nvolume\nls\n--format\n{{{{.Name}}}}\n---\nvolume\nrm\nv1\n", inv.repeat(4));
     assert_eq!(std::fs::read_to_string(&log).unwrap(), expected);
     let env = std::fs::read_to_string(dir.path().join("env")).unwrap();
     for name in env.lines() {
@@ -287,7 +287,7 @@ fn irreversible_removes_only_fixed_existing_volumes_and_resumes_missing_containe
         if missing {
             std::fs::write(&scenario, "yes").unwrap();
         }
-        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -f '{}' ] && {{ [ \"$1\" = inspect ] || [ \"$1\" = rm ]; }}; then printf 'No such container' >&2; exit 1; fi\nif [ \"$1\" = inspect ]; then if [ \"$3\" = '{{{{.State.Running}}}}' ]; then printf false; else printf no; fi; elif [ \"$1\" = volume ] && [ \"$2\" = ls ]; then printf 'fixed\\nextra\\n'; fi\n", log.display(), scenario.display());
+        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -f '{}' ] && {{ [ \"$1\" = inspect ] || [ \"$1\" = rm ]; }}; then printf 'No such container' >&2; exit 1; fi\nif [ \"$1\" = inspect ]; then if [ \"$5\" = '{{{{.State.Running}}}}' ]; then printf false; else printf no; fi; elif [ \"$1\" = volume ] && [ \"$2\" = ls ]; then printf 'fixed\\nextra\\n'; fi\n", log.display(), scenario.display());
         let mut p = port(dir.path(), &script);
         let mut j = RetireMemoryJournalRecord::default();
         let file = |path| serde_json::json!({"path":path,"sha256":"a".repeat(64),"bytes":1});
@@ -325,7 +325,7 @@ fn irreversible_removes_only_fixed_existing_volumes_and_resumes_missing_containe
             .unwrap(),
             vec!["fixed"]
         );
-        assert_eq!(std::fs::read_to_string(log).unwrap(), "inspect --format {{.State.Running}} old\ninspect --format {{.HostConfig.RestartPolicy.Name}} old\nrm old\nvolume ls --format {{.Name}}\nvolume rm fixed\n");
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "inspect --type container --format {{.State.Running}} old\ninspect --type container --format {{.HostConfig.RestartPolicy.Name}} old\nrm old\nvolume ls --format {{.Name}}\nvolume rm fixed\n");
     }
 }
 
@@ -348,4 +348,21 @@ fn docker_environment_is_isolated() {
     .collect();
     p.close_intake().unwrap();
     assert_eq!(std::fs::read_to_string(output).unwrap(), "DOCKER_CONFIG=/synthetic/config\nDOCKER_CONTEXT=synthetic-context\nDOCKER_HOST=synthetic-host\nHOME=/synthetic/home\nLC_CTYPE=C.UTF-8\nPATH=/synthetic/bin\n");
+}
+
+#[test]
+fn inspect_selects_container_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("inspect-args");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf false\n",
+        log.display()
+    );
+    let mut p = port(dir.path(), &script);
+    p.container_running().unwrap();
+    p.restart_policy().unwrap();
+    let args = std::fs::read_to_string(log).unwrap();
+    assert!(args
+        .lines()
+        .all(|line| line.starts_with("inspect --type container ")));
 }

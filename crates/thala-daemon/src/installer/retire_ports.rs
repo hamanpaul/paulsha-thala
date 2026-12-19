@@ -204,6 +204,8 @@ impl RetireHostPort for DockerRetireHostPort {
                 "inspect running",
                 &[
                     "inspect",
+                    "--type",
+                    "container",
                     "--format",
                     "{{.State.Running}}",
                     &self.config.container,
@@ -224,6 +226,8 @@ impl RetireHostPort for DockerRetireHostPort {
                 "inspect restart",
                 &[
                     "inspect",
+                    "--type",
+                    "container",
                     "--format",
                     "{{.HostConfig.RestartPolicy.Name}}",
                     &self.config.container,

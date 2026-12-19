@@ -110,8 +110,8 @@ fn recover_preserves_replacement_items_and_signoffs() {
     let mut engine = Engine {
         state: state.clone(),
         formal: Some(binding),
-        legacy_root: root.clone(),
-        legacy_identity: legacy.identity(&root).unwrap(),
+        legacy_root: None,
+        legacy_identity: None,
         legacy: &legacy,
         target: &target,
         sleep: |_| {},
@@ -283,8 +283,8 @@ fn formal_resume_and_abort_reject_changed_binding() {
         let mut engine = Engine {
             state: state.clone(),
             formal: Some(binding),
-            legacy_root: root.clone(),
-            legacy_identity: legacy.identity(&root).unwrap(),
+            legacy_root: None,
+            legacy_identity: None,
             legacy: &legacy,
             target: &target,
             sleep: |_| {},

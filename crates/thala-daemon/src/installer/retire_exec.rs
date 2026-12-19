@@ -337,13 +337,13 @@ pub fn retire_irreversible(
             continue;
         }
         journal.record_intent(name)?;
-        let running = port.container_running()?.ok_or("容器狀態不明")?;
-        let policy = port.restart_policy()?.ok_or("重新啟動策略不明")?;
-        if running || policy != "no" {
-            return Err("容器尚未停止或重新啟動策略不符".into());
-        }
         match step.kind {
             RetireStepKind::RemoveContainer => {
+                let running = port.container_running()?.ok_or("容器狀態不明")?;
+                let policy = port.restart_policy()?.ok_or("重新啟動策略不明")?;
+                if running || policy != "no" {
+                    return Err("容器尚未停止或重新啟動策略不符".into());
+                }
                 if !preservation.passed || !readback.passed {
                     return Err("保存或讀回核對失敗".into());
                 }
@@ -355,8 +355,8 @@ pub fn retire_irreversible(
                 let targets = judge_volume_removal(
                     fixed_volumes,
                     &existing,
-                    running,
-                    &policy,
+                    false,
+                    "no",
                     &readback,
                     &preservation,
                 )?;

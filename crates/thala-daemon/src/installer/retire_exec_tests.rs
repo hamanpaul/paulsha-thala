@@ -27,6 +27,7 @@ struct Host {
     reads: usize,
     claims: Vec<ReadbackCandidateRecord>,
     volumes: Vec<String>,
+    removed: bool,
 }
 impl Host {
     fn call(&mut self, name: &str) {
@@ -105,10 +106,10 @@ impl RetireHostPort for Host {
     }
     fn container_running(&mut self) -> Result<Option<bool>, String> {
         self.call("running");
-        Ok(Some(self.running))
+        Ok((!self.removed).then_some(self.running))
     }
     fn restart_policy(&mut self) -> Result<Option<String>, String> {
-        Ok(Some("no".into()))
+        Ok((!self.removed).then(|| "no".into()))
     }
     fn switch_consumers(&mut self) -> Result<(), String> {
         self.call("switch");
@@ -116,6 +117,7 @@ impl RetireHostPort for Host {
     }
     fn remove_container(&mut self) -> Result<(), String> {
         self.call("remove_container");
+        self.removed = true;
         Ok(())
     }
     fn existing_volumes(&mut self) -> Result<Vec<String>, String> {
@@ -215,66 +217,141 @@ fn persistent_journal_resumes_readback() {
         InstallerBindingRecord, InstallerItemScopeKind, InstallerReplacementRecord,
         InstallerRunRecord,
     };
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("run.json");
-    let mut run = super::host::fresh_run();
-    run.replacement = Some(InstallerReplacementRecord {
-        binding: InstallerBindingRecord {
-            adapter_kind: String::new(),
-            fixed_list_sha256: String::new(),
-            source_tree: String::new(),
-            host_id: String::new(),
-            owner_uid: 0,
-            home: String::new(),
-            state_dir: String::new(),
-            deployment_sha256: String::new(),
-        },
-        items: vec![],
-        signoffs: vec![],
-        resume_removal: false,
-    });
-    let mut save = |run: &InstallerRunRecord| {
-        std::fs::write(&path, serde_json::to_vec(run).unwrap()).map_err(|e| e.to_string())
-    };
+    for failure in [2, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.json");
+        let mut run = super::host::fresh_run();
+        run.replacement = Some(InstallerReplacementRecord {
+            binding: InstallerBindingRecord {
+                adapter_kind: String::new(),
+                fixed_list_sha256: String::new(),
+                source_tree: String::new(),
+                host_id: String::new(),
+                owner_uid: 0,
+                home: String::new(),
+                state_dir: String::new(),
+                deployment_sha256: String::new(),
+            },
+            items: vec![],
+            signoffs: vec![],
+            resume_removal: false,
+        });
+        let mut save = |run: &InstallerRunRecord| {
+            std::fs::write(&path, serde_json::to_vec(run).unwrap()).map_err(|e| e.to_string())
+        };
+        let plan = retire_plan("container", &[]).unwrap();
+        let mut host = Host {
+            claims: claims(),
+            fail_after: Some(failure),
+            volumes: vec!["a".into()],
+            ..Default::default()
+        };
+        {
+            let mut journal = RetireReplacementJournal::new(&mut run, &mut save).unwrap();
+            assert!(
+                retire_before_irreversible(&mut host, &mut journal, &plan, "first", 3).is_err()
+            );
+        }
+        let mut run: InstallerRunRecord =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(
+            run.replacement
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .find(|i| i.key.step == "preserve")
+                .unwrap()
+                .observation
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+        let expected: Vec<String> = saved["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| format!("read:{}", s["claim_id"].as_str().unwrap()))
+            .collect();
+        host.calls.clear();
+        host.claims.clear();
+        host.fail_after = None;
+        {
+            let mut journal = RetireReplacementJournal::new(&mut run, &mut save).unwrap();
+            assert!(!journal.completed("readback").unwrap());
+            retire_before_irreversible(&mut host, &mut journal, &plan, "changed", 0).unwrap();
+        }
+        assert!(!host.calls.iter().any(|c| c == "preserve" || c == "claims"));
+        assert_eq!(
+            host.calls
+                .iter()
+                .filter(|c| c.starts_with("read:"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let mut run: InstallerRunRecord =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        host.calls.clear();
+        {
+            let mut journal = RetireReplacementJournal::new(&mut run, &mut save).unwrap();
+            retire_before_irreversible(&mut host, &mut journal, &plan, "changed", 0).unwrap();
+            assert!(host.calls.is_empty());
+            assert_eq!(
+                retire_irreversible(&mut host, &mut journal, &plan, &["a".into()], true).unwrap(),
+                vec!["a"]
+            );
+        }
+        let items = &run.replacement.unwrap().items;
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| i.key.step.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "close_writes",
+                "confirm_zeros",
+                "preserve",
+                "readback",
+                "disable_restart",
+                "stop_container",
+                "confirm_stopped",
+                "switch_consumers",
+                "remove_container",
+                "remove_volumes"
+            ]
+        );
+        assert_eq!(items.len(), 10);
+        assert!(items
+            .iter()
+            .all(|i| i.key.scope == InstallerItemScopeKind::Retire
+                && i.key.id == "retire"
+                && i.observation.is_some()));
+    }
+}
+
+#[test]
+fn empty_saved_ship_samples_are_rejected() {
     let plan = retire_plan("container", &[]).unwrap();
     let mut host = Host {
         claims: claims(),
-        fail_after: Some(2),
-        volumes: vec!["a".into()],
+        fail_after: Some(1),
         ..Default::default()
     };
-    {
-        let mut journal = RetireReplacementJournal::new(&mut run, &mut save).unwrap();
-        assert!(retire_before_irreversible(&mut host, &mut journal, &plan, "first", 3).is_err());
+    let mut journal = RetireMemoryJournalRecord::default();
+    assert!(retire_before_irreversible(&mut host, &mut journal, &plan, "seed", 3).is_err());
+    let mut saved = journal.result("preserve").unwrap().unwrap();
+    saved["samples"] = serde_json::json!([]);
+    let mut tampered = RetireMemoryJournalRecord::default();
+    for step in ["close_writes", "confirm_zeros"] {
+        tampered.record_intent(step).unwrap();
+        tampered
+            .record_result(step, journal.result(step).unwrap().unwrap())
+            .unwrap();
     }
-    let mut run: InstallerRunRecord =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    tampered.record_intent("preserve").unwrap();
+    tampered.record_result("preserve", saved).unwrap();
     host.calls.clear();
-    host.claims.clear();
-    host.fail_after = None;
-    {
-        let mut journal = RetireReplacementJournal::new(&mut run, &mut save).unwrap();
-        assert!(!journal.completed("readback").unwrap());
-        retire_before_irreversible(&mut host, &mut journal, &plan, "changed", 0).unwrap();
-    }
-    assert!(!host.calls.iter().any(|c| c == "preserve" || c == "claims"));
-    let mut run: InstallerRunRecord =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    host.calls.clear();
-    {
-        let mut journal = RetireReplacementJournal::new(&mut run, &mut save).unwrap();
-        retire_before_irreversible(&mut host, &mut journal, &plan, "changed", 0).unwrap();
-        assert!(host.calls.is_empty());
-        assert_eq!(
-            retire_irreversible(&mut host, &mut journal, &plan, &["a".into()], true).unwrap(),
-            vec!["a"]
-        );
-    }
-    let items = &run.replacement.unwrap().items;
-    assert_eq!(items.len(), 10);
-    assert!(items
-        .iter()
-        .all(|i| i.key.scope == InstallerItemScopeKind::Retire
-            && i.key.id == "retire"
-            && i.observation.is_some()));
+    assert!(retire_before_irreversible(&mut host, &mut tampered, &plan, "seed", 3).is_err());
+    assert!(host.calls.is_empty());
 }

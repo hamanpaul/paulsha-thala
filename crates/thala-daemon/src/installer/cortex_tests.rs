@@ -648,3 +648,46 @@ fn clone_mismatch_stops_before_any_mutation() {
         .intent("git:delete_clone:clone", &RemovalActionRecord::Remove)
         .unwrap());
 }
+
+#[test]
+fn removal_refuses_unconfirmed_shutdown_without_mutation() {
+    use super::cortex_removal::RemovalActionRecord;
+    use super::cortex_removal_exec::RemovalJournalPort;
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path().join("keep");
+    std::fs::write(&keep, "keep").unwrap();
+    let mut a = adapter();
+    a.host.borrow_mut().mode = 0;
+    a.config.home = dir.path().to_path_buf();
+    a.config
+        .inventory
+        .entries
+        .push(super::cortex_inventory::InventoryEntryRecord {
+            path: "~/keep".into(),
+            kind: super::cortex_inventory::EntryKind::File,
+            ownership_evidence: "evidence".into(),
+            users: vec![super::cortex_inventory::UserDispositionRecord {
+                user: "systemd".into(),
+                evidence: "disabled".into(),
+            }],
+            expected_identity: "fixed".into(),
+            git_item: None,
+            delete_preconditions: "stopped".into(),
+            removal_step: "10".into(),
+            absence_check: "stat".into(),
+            symlink: None,
+            children: vec![],
+            entrypoint: None,
+            pending_dependency: None,
+            container: None,
+            vanishes_on_stop: false,
+        });
+    a.writer.remaining.set(usize::MAX);
+    assert!(a.remove_all().is_err());
+    assert_eq!(std::fs::read(keep).unwrap(), b"keep");
+    assert!(!a
+        .removal_journal
+        .borrow()
+        .intent("git:delete_clone:clone", &RemovalActionRecord::Remove)
+        .unwrap());
+}

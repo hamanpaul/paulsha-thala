@@ -55,8 +55,10 @@ impl RemovalJournalPort for MemoryRemovalJournalRecord {
         action: &RemovalActionRecord,
         original: serde_json::Value,
     ) -> Result<(), String> {
-        if !self.entries.contains_key(&key(id, action)) {
-            self.entries.insert(key(id, action), false);
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.entries.entry(key(id, action))
+        {
+            entry.insert(false);
             self.originals.insert(key(id, action), original);
         }
         Ok(())

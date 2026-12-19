@@ -87,6 +87,14 @@ fn c9_replacement_install_rejects_fixture_without_legacy_root_or_state() {
 
 #[cfg(all(unix, feature = "replacement-install", not(feature = "test-support")))]
 #[test]
+fn c9_replacement_install_compiles_out_crash_branches() {
+    let host = include_str!("../src/installer/host.rs");
+    assert!(host.contains("#[cfg(feature = \"test-support\")]\n        if self.kill_point"));
+    assert!(host.contains("#[cfg(feature = \"test-support\")]\n        if self.kill_seq"));
+}
+
+#[cfg(all(unix, feature = "replacement-install", not(feature = "test-support")))]
+#[test]
 fn c9_replacement_install_has_no_test_marker_or_kill_injection() {
     let exe = env!("CARGO_BIN_EXE_thala-installer");
     let bytes = std::fs::read(exe).unwrap();

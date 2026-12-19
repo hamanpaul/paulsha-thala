@@ -283,12 +283,17 @@ pub(super) struct Engine<'a> {
     pub(super) target: &'a dyn InstallTargetPort,
     pub(super) sleep: fn(Duration),
     pub(super) now: fn() -> Duration,
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub(super) kill_seq: Option<u64>,
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub(super) kill_point: Option<String>,
     pub(super) out: Box<dyn Write + 'a>,
 }
 impl Engine<'_> {
     fn crash(&self, point: &str) {
+        #[cfg(not(feature = "test-support"))]
+        let _ = point;
+        #[cfg(feature = "test-support")]
         if self.kill_point.as_deref() == Some(point) {
             #[cfg(test)]
             panic!("故障點：{point}");
@@ -312,6 +317,7 @@ impl Engine<'_> {
             .ok_or_else(|| io_error("journal seq overflow"))?;
         atomic_json(&self.state.join("journal.json"), run)?;
         // Only the test-support binary has crash injection. The journal is durable before it can fire.
+        #[cfg(feature = "test-support")]
         if self.kill_seq == Some(run.journal_seq) {
             std::process::abort();
         }

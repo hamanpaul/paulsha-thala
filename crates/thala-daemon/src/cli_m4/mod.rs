@@ -17,6 +17,7 @@ pub mod intake;
 pub mod release;
 pub mod restore;
 pub mod retention;
+mod retire_inventory;
 pub mod setup;
 pub mod volume;
 

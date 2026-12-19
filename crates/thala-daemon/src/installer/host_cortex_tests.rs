@@ -84,7 +84,7 @@ fn recover_preserves_replacement_items_and_signoffs() {
         binding: binding.clone(),
         items: vec![],
         signoffs,
-        resume_removal: false,
+        resume_removal: true,
     };
     let key = InstallerItemKey {
         scope: InstallerItemScopeKind::Disable,
@@ -113,6 +113,7 @@ fn recover_preserves_replacement_items_and_signoffs() {
     prior.replacement = Some(replacement.clone());
     engine.save(&mut prior).unwrap();
     let run = engine.execute(true, false).unwrap();
+    replacement.resume_removal = false;
     assert_eq!(
         serde_json::to_value(run.replacement.unwrap()).unwrap(),
         serde_json::to_value(replacement).unwrap()

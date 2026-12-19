@@ -287,11 +287,12 @@ impl Engine<'_> {
             }
         }
         let replacement = if let Some(binding) = &self.formal {
-            let value = if let Some(previous) = prior
+            let value = if let Some(mut previous) = prior
                 .as_ref()
                 .filter(|run| recover && !run.aborted)
                 .and_then(|run| run.replacement.clone())
             {
+                previous.resume_removal = false;
                 previous
             } else {
                 let path = self.state.join("signoffs.json");

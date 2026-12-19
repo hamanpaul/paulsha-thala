@@ -193,3 +193,72 @@ fn signoff_writes_once_per_kind() {
         2
     );
 }
+
+#[test]
+fn formal_signoff_judgment_precedes_legacy_operations() {
+    let cases = [
+        vec![],
+        vec![OwnerSignoffRecord::FixedList {
+            fixed_list_sha256: "a".repeat(64),
+            recorded_unix: 0,
+        }],
+        vec![OwnerSignoffRecord::StartTime {
+            start_unix: 0,
+            recorded_unix: 0,
+        }],
+        vec![
+            OwnerSignoffRecord::FixedList {
+                fixed_list_sha256: "b".repeat(64),
+                recorded_unix: 0,
+            },
+            OwnerSignoffRecord::StartTime {
+                start_unix: 0,
+                recorded_unix: 0,
+            },
+        ],
+        vec![
+            OwnerSignoffRecord::FixedList {
+                fixed_list_sha256: "a".repeat(64),
+                recorded_unix: 0,
+            },
+            OwnerSignoffRecord::StartTime {
+                start_unix: i64::MAX,
+                recorded_unix: 0,
+            },
+        ],
+    ];
+    for signoffs in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("legacy");
+        fixture_init(&root).unwrap();
+        let legacy = FixtureLegacy::open(&root).unwrap();
+        let target = Target;
+        let state = temp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        atomic_json(&state.join("signoffs.json"), &signoffs).unwrap();
+        let before = fs::read(root.join("state/authority.json")).unwrap();
+        let mut e = engine(&state, &root, &legacy, &target);
+        assert!(e.execute(false, false).is_err());
+        assert!(!state.join("journal.json").exists());
+        assert_eq!(fs::read(root.join("state/authority.json")).unwrap(), before);
+        assert!(!root.join("fence").exists());
+    }
+}
+#[test]
+fn formal_run_records_binding_and_signoffs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("legacy");
+    fixture_init(&root).unwrap();
+    let legacy = FixtureLegacy::open(&root).unwrap();
+    let target = Target;
+    let state = temp.path().join("state");
+    fs::create_dir(&state).unwrap();
+    signed(&state);
+    let mut e = engine(&state, &root, &legacy, &target);
+    let run = e.execute(false, false).unwrap();
+    let replacement = run.replacement.unwrap();
+    assert_eq!(replacement.binding, binding(&state));
+    assert_eq!(replacement.signoffs.len(), 2);
+    assert!(replacement.items.is_empty());
+    assert_ne!(run.step, InstallerStepKind::AcquireLock);
+}

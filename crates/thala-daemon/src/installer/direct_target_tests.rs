@@ -353,6 +353,9 @@ fn install_identifies_direct_state_before_invoking_ctl() {
     let calls = fs::read(root.join("calls")).unwrap();
     assert!(target.install(&progress()).is_err());
     assert_eq!(fs::read(root.join("calls")).unwrap(), calls);
+    fs::write(root.join("installer-run"), "run\n\n").unwrap();
+    assert!(target.install(&progress()).is_err());
+    assert_eq!(fs::read(root.join("calls")).unwrap(), calls);
     fs::remove_file(root.join("installer-run")).unwrap();
     fs::write(root.join("state.db"), "").unwrap();
     assert!(target.install(&progress()).is_err());

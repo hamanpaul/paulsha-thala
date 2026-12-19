@@ -302,7 +302,12 @@ impl InstallTargetPort for DirectTargetRecord {
     fn install(&self, p: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
         let label_path = Path::new(&self.record.host_root).join("installer-run");
         let mode = match fs::read_to_string(label_path) {
-            Ok(label) if label.trim_end_matches('\n') == p.installer_run_label => "--resume-fresh",
+            Ok(label)
+                if label == p.installer_run_label
+                    || label.strip_suffix('\n') == Some(p.installer_run_label.as_str()) =>
+            {
+                "--resume-fresh"
+            }
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
                     && !Path::new(&self.record.state_db).exists()

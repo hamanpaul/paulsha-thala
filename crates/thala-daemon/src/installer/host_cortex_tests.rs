@@ -303,3 +303,66 @@ fn cortex_system_ports_can_be_constructed_without_calls() {
     let temp = tempfile::tempdir().unwrap();
     let _legacy = host::system_cortex_legacy(sample_config(), &temp.path().join("journal.json"));
 }
+
+#[test]
+fn cortex_cli_requires_the_matching_source() {
+    use super::host::Cli;
+    use clap::Parser;
+    for args in [
+        vec![
+            "installer",
+            "run",
+            "--legacy",
+            "cortex",
+            "--config",
+            "/tmp/config",
+        ],
+        vec![
+            "installer",
+            "run",
+            "--legacy",
+            "fixture",
+            "--legacy-root",
+            "/tmp/fixture",
+        ],
+        vec![
+            "installer",
+            "resume",
+            "--recover",
+            "--config",
+            "/tmp/config",
+        ],
+        vec!["installer", "abort", "--config", "/tmp/config"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_ok());
+    }
+    for args in [
+        vec![
+            "installer",
+            "run",
+            "--legacy",
+            "cortex",
+            "--legacy-root",
+            "/tmp/fixture",
+        ],
+        vec![
+            "installer",
+            "run",
+            "--legacy",
+            "fixture",
+            "--config",
+            "/tmp/config",
+        ],
+        vec!["installer", "resume", "--recover"],
+        vec![
+            "installer",
+            "abort",
+            "--config",
+            "/tmp/config",
+            "--legacy-root",
+            "/tmp/fixture",
+        ],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+}

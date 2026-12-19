@@ -856,22 +856,40 @@ pub(super) struct Cli {
 #[derive(Subcommand)]
 pub(super) enum Command {
     Run {
-        #[arg(long)]
+        #[arg(long, value_parser = ["fixture", "cortex"])]
         legacy: String,
-        #[arg(long)]
-        legacy_root: PathBuf,
+        #[arg(long, required_if_eq("legacy", "fixture"), conflicts_with = "config")]
+        legacy_root: Option<PathBuf>,
+        #[arg(
+            long,
+            required_if_eq("legacy", "cortex"),
+            conflicts_with = "legacy_root"
+        )]
+        config: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
     },
     Resume {
         #[arg(long, required = true)]
         recover: bool,
-        #[arg(long)]
-        legacy_root: PathBuf,
+        #[arg(long, required_unless_present = "config", conflicts_with = "config")]
+        legacy_root: Option<PathBuf>,
+        #[arg(
+            long,
+            required_unless_present = "legacy_root",
+            conflicts_with = "legacy_root"
+        )]
+        config: Option<PathBuf>,
     },
     Abort {
-        #[arg(long)]
-        legacy_root: PathBuf,
+        #[arg(long, required_unless_present = "config", conflicts_with = "config")]
+        legacy_root: Option<PathBuf>,
+        #[arg(
+            long,
+            required_unless_present = "legacy_root",
+            conflicts_with = "legacy_root"
+        )]
+        config: Option<PathBuf>,
     },
     Signoff {
         #[arg(long, conflicts_with = "start_unix", required_unless_present = "start_unix", value_parser = parse_digest)]
@@ -1036,18 +1054,38 @@ fn dispatch_with_target(
             Command::Run {
                 legacy,
                 legacy_root,
+                config: _,
                 dry_run,
             } => {
                 if legacy != "fixture" {
                     return Err(InstallerError::Adapter("M4 只接受 fixture".into()));
                 }
-                (legacy_root, false, dry_run, false)
+                (
+                    legacy_root.ok_or_else(|| io_error("缺少 legacy-root"))?,
+                    false,
+                    dry_run,
+                    false,
+                )
             }
             Command::Resume {
                 recover,
                 legacy_root,
-            } => (legacy_root, recover, false, false),
-            Command::Abort { legacy_root } => (legacy_root, false, false, true),
+                config: _,
+            } => (
+                legacy_root.ok_or_else(|| io_error("缺少 legacy-root"))?,
+                recover,
+                false,
+                false,
+            ),
+            Command::Abort {
+                legacy_root,
+                config: _,
+            } => (
+                legacy_root.ok_or_else(|| io_error("缺少 legacy-root"))?,
+                false,
+                false,
+                true,
+            ),
             Command::Status | Command::Signoff { .. } => unreachable!(),
         };
         let root = if root.is_absolute() {

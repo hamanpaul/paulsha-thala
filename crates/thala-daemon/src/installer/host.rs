@@ -122,6 +122,39 @@ pub(super) fn cortex_binding(
         deployment_sha256,
     })
 }
+#[cfg(feature = "test-support")]
+#[allow(dead_code)]
+pub(super) fn system_cortex_legacy(
+    config: super::cortex::CortexInstallConfigRecord,
+    journal: &Path,
+) -> super::cortex::CortexLegacy<
+    super::cortex_disable_exec::SystemHostOpsPort,
+    super::cortex_writers::SystemProbePort,
+    super::replacement_journal::FileReplacementJournal,
+    super::cortex_git_exec::CommandGitPort,
+    super::cortex_removal_exec::GitTrackedFilesPort,
+    super::replacement_journal::FileReplacementJournal,
+> {
+    use std::cell::RefCell;
+    let host = super::cortex_disable_exec::SystemHostOpsPort::new(
+        config.systemctl,
+        config.adapter.home.clone(),
+        config.copy_roots,
+    );
+    super::cortex::CortexLegacy {
+        config: config.adapter,
+        host: RefCell::new(host),
+        writer: super::cortex_writers::SystemProbePort,
+        journal: RefCell::new(super::replacement_journal::FileReplacementJournal::new(
+            journal.to_path_buf(),
+        )),
+        git: super::cortex_git_exec::CommandGitPort,
+        tracked: super::cortex_removal_exec::GitTrackedFilesPort,
+        removal_journal: RefCell::new(super::replacement_journal::FileReplacementJournal::new(
+            journal.to_path_buf(),
+        )),
+    }
+}
 pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), InstallerError> {
     checked_path(path)?;
     let parent = path.parent().ok_or(InstallerError::OutsideRoot)?;

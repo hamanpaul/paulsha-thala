@@ -6,8 +6,7 @@ use thala_domain::replacement_fence::{
 };
 struct Target;
 
-#[test]
-fn cortex_config_rejects_unknown_fields() {
+fn sample_config() -> CortexInstallConfigRecord {
     let value = serde_json::json!({
         "instance": "test", "systemctl": "/synthetic/systemctl", "copy_roots": [],
         "adapter": {
@@ -19,7 +18,12 @@ fn cortex_config_rejects_unknown_fields() {
             "restart_period_secs": 1
         }
     });
-    let config: CortexInstallConfigRecord = serde_json::from_value(value.clone()).unwrap();
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn cortex_config_rejects_unknown_fields() {
+    let config = sample_config();
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("config.json");
     let bytes = format!("{}\n  ", serde_json::to_string(&config).unwrap());
@@ -292,4 +296,10 @@ fn formal_resume_and_abort_reject_changed_binding() {
         assert!(engine.execute(true, false).is_err());
         assert!(engine.abort().is_err());
     }
+}
+
+#[test]
+fn cortex_system_ports_can_be_constructed_without_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let _legacy = host::system_cortex_legacy(sample_config(), &temp.path().join("journal.json"));
 }

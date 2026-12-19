@@ -96,3 +96,25 @@ fn docker_argv_and_inventory_conversion() {
     assert!(args.contains("update\n--restart=no\nold\n"));
     assert!(args.ends_with("stop\n--time\n12\nold\n"));
 }
+
+#[test]
+fn docker_errors_and_unrecognized_output_are_not_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = port(dir.path(), "#!/bin/sh\nprintf 'unknown'\n");
+    assert_eq!(p.container_running().unwrap(), None);
+    assert_eq!(p.restart_policy().unwrap().as_deref(), Some("unknown"));
+    assert!(p.facts().is_err());
+    let mut p = port(
+        dir.path(),
+        "#!/bin/sh\nprintf 'permission denied' >&2\nexit 1\n",
+    );
+    assert!(p
+        .remove_container()
+        .unwrap_err()
+        .contains("permission denied"));
+    assert!(p
+        .remove_volume("v")
+        .unwrap_err()
+        .contains("permission denied"));
+    assert!(p.preserve(0).unwrap_err().contains("d1retire-b2c"));
+}

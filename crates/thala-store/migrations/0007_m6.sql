@@ -49,7 +49,7 @@ CREATE TABLE planner_output_diagnostics (
   job_id TEXT NOT NULL,
   attempt INTEGER NOT NULL,
   path TEXT NOT NULL CHECK (
-    length(path) <= 256 AND
+    length(path) <= 256 AND instr(path, char(0)) = 0 AND
     (path = '' OR (substr(path, 1, 1) = '/' AND
       path NOT GLOB '*[^A-Za-z0-9_~/-]*' AND
       replace(replace(path, '~0', ''), '~1', '') NOT GLOB '*~*'))

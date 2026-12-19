@@ -11,6 +11,7 @@ fn diagnostic_paths_are_checked_by_database() {
     for path in [
         "tasks",
         "/bad space",
+        "/bad\0hidden",
         "/bad\\name",
         "/bad~2",
         "/bad~",

@@ -4692,6 +4692,32 @@ pub fn judgment_provider_cost_for_freeze(
     Ok(u64::try_from(total).unwrap_or(0))
 }
 
+/// 讀取單一 planner attempt 的輸出診斷路徑。
+pub fn planner_output_diagnostic(
+    connection: &Connection,
+    job: &JobRef,
+) -> Result<Option<String>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT path FROM planner_output_diagnostics WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// 讀取指定 stage 最新已收取 planner attempt 的診斷；若該次沒有診斷則回傳 None。
+pub fn latest_planner_output_diagnostic(
+    connection: &Connection,
+    claim: &ClaimId,
+    stage: &StageId,
+) -> Result<Option<String>, StoreError> {
+    Ok(connection.query_row(
+        "SELECT d.path FROM jobs j JOIN job_results r ON r.job_id = j.job_id AND r.attempt = j.attempt LEFT JOIN planner_output_diagnostics d ON d.job_id = j.job_id AND d.attempt = j.attempt WHERE j.claim_id = ?1 AND j.stage_id = ?2 AND j.persona = 'planner' ORDER BY r.result_seq DESC LIMIT 1",
+        params![claim.as_ref(), stage.as_ref()], |row| row.get::<_, Option<String>>(0),
+    ).optional()?.flatten())
+}
+
 #[cfg(test)]
 mod tests {
     use super::load_claim_facts;
@@ -4726,30 +4752,4 @@ mod tests {
             "expected the load_spec identity error, got {error:?}"
         );
     }
-}
-
-/// 讀取單一 planner attempt 的輸出診斷路徑。
-pub fn planner_output_diagnostic(
-    connection: &Connection,
-    job: &JobRef,
-) -> Result<Option<String>, StoreError> {
-    Ok(connection
-        .query_row(
-            "SELECT path FROM planner_output_diagnostics WHERE job_id = ?1 AND attempt = ?2",
-            params![job.job.as_ref(), job.attempt],
-            |row| row.get(0),
-        )
-        .optional()?)
-}
-
-/// 讀取指定 stage 最新已收取 planner attempt 的診斷；若該次沒有診斷則回傳 None。
-pub fn latest_planner_output_diagnostic(
-    connection: &Connection,
-    claim: &ClaimId,
-    stage: &StageId,
-) -> Result<Option<String>, StoreError> {
-    Ok(connection.query_row(
-        "SELECT d.path FROM jobs j JOIN job_results r ON r.job_id = j.job_id AND r.attempt = j.attempt LEFT JOIN planner_output_diagnostics d ON d.job_id = j.job_id AND d.attempt = j.attempt WHERE j.claim_id = ?1 AND j.stage_id = ?2 AND j.persona = 'planner' ORDER BY r.result_seq DESC LIMIT 1",
-        params![claim.as_ref(), stage.as_ref()], |row| row.get::<_, Option<String>>(0),
-    ).optional()?.flatten())
 }

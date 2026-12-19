@@ -796,11 +796,6 @@ fn record_candidate_not_retained(
     thala_store::write::insert_decision(connection, &decision).map_err(store_error)
 }
 
-/// Validate the builder's detached HEAD again at collection time, then persist its commit through
-/// a Core-owned branch ref and an accepted job-output candidate. A builder that left no new commit
-/// records `CandidateNotRetained` instead.
-// M4 WP0b：匯入掛點需要 paths 與逾時（§13.6 第 27 列）；參數數量超過 clippy 門檻屬預期。
-#[allow(clippy::too_many_arguments)]
 // 每個 JSON 值及結束符號單獨一行，讓 serde 的行號對應至該值或物件。
 fn planner_invalid_path(value: &serde_json::Value) -> Option<String> {
     fn emit(
@@ -890,6 +885,11 @@ fn planner_invalid_path(value: &serde_json::Value) -> Option<String> {
     Some(safe)
 }
 
+/// Validate the builder's detached HEAD again at collection time, then persist its commit through
+/// a Core-owned branch ref and an accepted job-output candidate. A builder that left no new commit
+/// records `CandidateNotRetained` instead.
+// M4 WP0b：匯入掛點需要 paths 與逾時（§13.6 第 27 列）；參數數量超過 clippy 門檻屬預期。
+#[allow(clippy::too_many_arguments)]
 fn builder_candidate_at_harvest(
     connection: &Connection,
     git: &thala_git::cli::GitCli,

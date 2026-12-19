@@ -222,3 +222,74 @@ fn cortex_binding_uses_injected_host_identity_and_exact_state_path() {
     )
     .is_err());
 }
+
+#[test]
+fn formal_resume_and_abort_reject_changed_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("legacy");
+    fixture_init(&root).unwrap();
+    let legacy = FixtureLegacy::open(&root).unwrap();
+    let state = temp.path().join("state");
+    fs::create_dir(&state).unwrap();
+    let binding = InstallerBindingRecord {
+        adapter_kind: "cortex".into(),
+        fixed_list_sha256: "a".repeat(64),
+        source_tree: "tree".into(),
+        host_id: "host".into(),
+        owner_uid: 42,
+        home: "/synthetic/user".into(),
+        state_dir: state.to_string_lossy().into_owned(),
+        deployment_sha256: "b".repeat(64),
+    };
+    let mut prior = fresh_run();
+    prior.replacement = Some(InstallerReplacementRecord {
+        binding: binding.clone(),
+        items: vec![],
+        signoffs: vec![],
+        resume_removal: false,
+    });
+    atomic_json(&state.join("journal.json"), &prior).unwrap();
+    let mut variants = Vec::new();
+    let mut changed = binding.clone();
+    changed.adapter_kind = "fixture".into();
+    variants.push(changed);
+    let mut changed = binding.clone();
+    changed.fixed_list_sha256 = "c".repeat(64);
+    variants.push(changed);
+    let mut changed = binding.clone();
+    changed.source_tree = "other".into();
+    variants.push(changed);
+    let mut changed = binding.clone();
+    changed.host_id = "other".into();
+    variants.push(changed);
+    let mut changed = binding.clone();
+    changed.owner_uid += 1;
+    variants.push(changed);
+    let mut changed = binding.clone();
+    changed.home = "/synthetic/other".into();
+    variants.push(changed);
+    let mut changed = binding.clone();
+    changed.state_dir = temp.path().join("other").to_string_lossy().into_owned();
+    variants.push(changed);
+    let mut changed = binding;
+    changed.deployment_sha256 = "d".repeat(64);
+    variants.push(changed);
+    for binding in variants {
+        let target = Target;
+        let mut engine = Engine {
+            state: state.clone(),
+            formal: Some(binding),
+            legacy_root: root.clone(),
+            legacy_identity: legacy.identity(&root).unwrap(),
+            legacy: &legacy,
+            target: &target,
+            sleep: |_| {},
+            now: || Duration::ZERO,
+            kill_seq: None,
+            kill_point: None,
+            out: Box::new(io::sink()),
+        };
+        assert!(engine.execute(true, false).is_err());
+        assert!(engine.abort().is_err());
+    }
+}

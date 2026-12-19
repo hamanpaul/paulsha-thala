@@ -680,3 +680,86 @@ fn c9_git_metadata_removed_exactly() {
     assert!(repo.join(".git/worktrees/other").is_dir());
     assert!(other.is_dir());
 }
+
+#[test]
+fn clone_execution_rechecks_clean_reachable_and_stash() {
+    use super::cortex_git::{GitCloneRecord, GitRecord};
+    use super::cortex_git_exec::execute_git;
+    use super::cortex_removal_exec::MemoryRemovalJournalRecord;
+    for change in ["clean", "dirty", "commit", "stash"] {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let clone = dir.path().join("clone");
+        std::fs::create_dir(&main).unwrap();
+        let run = |repo: &std::path::Path, args: &[&str]| {
+            let result = Command::new("git")
+                .env_remove("GIT_OBJECT_DIRECTORY")
+                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "fixture")
+                .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+                .env("GIT_COMMITTER_NAME", "fixture")
+                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        run(&main, &["init", "-q"]);
+        run(&main, &["commit", "--allow-empty", "-qm", "base"]);
+        run(
+            dir.path(),
+            &[
+                "clone",
+                "--no-hardlinks",
+                "-q",
+                main.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        let jobs = dir.path().join("jobs.json");
+        std::fs::write(
+            &jobs,
+            serde_json::json!({"jobs": [{"worktree": clone.to_str().unwrap()}]}).to_string(),
+        )
+        .unwrap();
+        let record = GitRecord {
+            schema_version: 1,
+            refs: vec![],
+            worktrees: vec![],
+            clones: vec![GitCloneRecord {
+                id: "clone".into(),
+                path: clone.to_str().unwrap().into(),
+                common_dir: main.join(".git").to_str().unwrap().into(),
+                jobs_path: jobs.to_str().unwrap().into(),
+                field: "worktree".into(),
+                value: clone.to_str().unwrap().into(),
+            }],
+        };
+        match change {
+            "dirty" => std::fs::write(clone.join("new"), "data").unwrap(),
+            "commit" => run(&clone, &["commit", "--allow-empty", "-qm", "new"]),
+            "stash" => {
+                std::fs::write(clone.join("new"), "data").unwrap();
+                run(&clone, &["stash", "push", "-u", "-q"]);
+            }
+            _ => (),
+        }
+        let result = execute_git(
+            &CommandGitPort,
+            &record,
+            &[],
+            &mut MemoryRemovalJournalRecord::default(),
+        );
+        assert_eq!(result.is_ok(), change == "clean", "{change}: {result:?}");
+        assert_eq!(clone.exists(), change != "clean");
+    }
+}

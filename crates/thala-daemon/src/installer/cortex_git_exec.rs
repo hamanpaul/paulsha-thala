@@ -283,6 +283,67 @@ fn worktree_facts(
     ))
 }
 
+fn clone_facts(
+    port: &dyn GitPort,
+    record: &super::cortex_git::GitRecord,
+    item: &super::cortex_git::GitCloneRecord,
+) -> Result<super::cortex_git::CloneFacts, String> {
+    use super::cortex_git::{CloneFacts, CloneHeadFacts, CloneReachabilityFacts};
+    fn has_field(value: &serde_json::Value, field: &str, expected: &str) -> bool {
+        match value {
+            serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+                (key == field && value.as_str() == Some(expected))
+                    || has_field(value, field, expected)
+            }),
+            serde_json::Value::Array(values) => {
+                values.iter().any(|v| has_field(v, field, expected))
+            }
+            _ => false,
+        }
+    }
+    let bytes = std::fs::read(&item.jobs_path).map_err(|e| e.to_string())?;
+    let jobs: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let fields = if has_field(&jobs, &item.field, &item.value) {
+        vec![item.field.clone()]
+    } else {
+        vec![]
+    };
+    let excluded: Vec<_> = record
+        .refs
+        .iter()
+        .filter(|r| r.common_dir == item.common_dir)
+        .map(|r| r.ref_name.clone())
+        .collect();
+    let mut heads = Vec::new();
+    for (ref_name, oid) in port.heads(Path::new(&item.path))? {
+        let mut sources = Vec::new();
+        if port.clone_unreachable_count(Path::new(&item.path), &oid)? == 0 {
+            sources.push(CloneReachabilityFacts::RemoteRef(
+                "refs/remotes/observed".into(),
+            ));
+        }
+        if matches!(
+            port.main_unreachable_count(Path::new(&item.common_dir), &oid, &excluded),
+            Ok(0)
+        ) {
+            sources.push(CloneReachabilityFacts::MainRef(
+                "refs/heads/observed".into(),
+            ));
+        }
+        heads.push(CloneHeadFacts {
+            ref_name,
+            oid,
+            sources: Some(sources),
+        });
+    }
+    Ok(CloneFacts {
+        path_fields: Some(fields),
+        heads: Some(heads),
+        status_empty: Some(port.status_empty(Path::new(&item.path))?),
+        stash_count: Some(port.stash_count(Path::new(&item.path))?),
+    })
+}
+
 /// 依固定清單執行條件式 Git 清理。
 pub fn execute_git(
     port: &dyn GitPort,
@@ -293,9 +354,6 @@ pub fn execute_git(
     use super::cortex_git::{plan, GitFacts, GitOperationKind, GitRefFacts};
     use super::cortex_removal::RemovalActionRecord;
     use super::rooted::Root;
-    if !record.clones.is_empty() {
-        return Err("尚未支援 clone 清單".into());
-    }
     let action = RemovalActionRecord::Remove;
     let mut refs = Vec::new();
     for item in &record.refs {
@@ -349,13 +407,120 @@ pub fn execute_git(
             worktrees.push(facts);
         }
     }
+    let mut clones = Vec::new();
+    let mut clone_directories = std::collections::HashMap::new();
+    for item in &record.clones {
+        let path = Path::new(&item.path);
+        let parent = path.parent().ok_or("clone 路徑錯誤")?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("clone 路徑錯誤")?;
+        let root = Root::open(parent).map_err(|e| e.to_string())?;
+        let observed = root.observe(name, true).map_err(|e| e.to_string())?;
+        let id = format!("git:delete_clone:{}", item.id);
+        let facts = if let Some(directory) = observed {
+            if journal.completed(&id, &action)? {
+                return Err("已刪除的 clone 再次出現".into());
+            }
+            if directory.kind != super::rooted::RootedEntryKind::Directory {
+                return Err("clone 不是目錄".into());
+            }
+            clone_directories.insert(item.id.clone(), directory);
+            clone_facts(port, record, item)?
+        } else if journal.intent(&id, &action)? {
+            super::cortex_git::CloneFacts {
+                path_fields: Some(vec![item.field.clone()]),
+                heads: Some(vec![]),
+                status_empty: Some(true),
+                stash_count: Some(0),
+            }
+        } else {
+            return Err("clone 不存在".into());
+        };
+        clones.push(super::cortex_git::GitCloneFacts {
+            id: item.id.clone(),
+            facts,
+        });
+    }
     let facts = GitFacts {
         refs,
         worktrees,
-        clones: vec![],
+        clones,
     };
     let operations = plan(record, &facts, protected).map_err(str::to_owned)?;
     for operation in operations {
+        if operation.kind == GitOperationKind::DeleteClone {
+            let item = record
+                .clones
+                .iter()
+                .find(|item| item.id == operation.id)
+                .ok_or("clone 不存在")?;
+            let id = format!("git:delete_clone:{}", item.id);
+            let path = Path::new(&item.path);
+            let root =
+                Root::open(path.parent().ok_or("clone 路徑錯誤")?).map_err(|e| e.to_string())?;
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or("clone 路徑錯誤")?;
+            let Some(expected) = clone_directories.get(&item.id) else {
+                if root
+                    .observe(name, true)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+                {
+                    return Err("已刪除的 clone 再次出現".into());
+                }
+                if !journal.completed(&id, &action)? {
+                    journal.record_completed(&id, &action)?;
+                }
+                continue;
+            };
+            let current = clone_facts(port, record, item)?;
+            if super::cortex_git::judge_clone(&current, record, &item.common_dir)
+                .map_err(str::to_owned)?
+                != super::cortex_git::CloneVerdict::Eligible
+            {
+                return Err("clone 已變動".into());
+            }
+            let before = facts
+                .clones
+                .iter()
+                .find(|c| c.id == item.id)
+                .ok_or("缺少 clone 事實")?;
+            let before_heads = before.facts.heads.as_ref().ok_or("缺少 head")?;
+            let current_heads = current.heads.as_ref().ok_or("缺少 head")?;
+            if before_heads.len() != current_heads.len()
+                || before_heads
+                    .iter()
+                    .zip(current_heads)
+                    .any(|(a, b)| a.ref_name != b.ref_name || a.oid != b.oid)
+            {
+                return Err("clone head 已變動".into());
+            }
+            let directory = root
+                .observe(name, true)
+                .map_err(|e| e.to_string())?
+                .ok_or("clone 不存在")?;
+            if directory.device != expected.device
+                || directory.inode != expected.inode
+                || directory.children != expected.children
+            {
+                return Err("clone 目錄已變動".into());
+            }
+            let names = directory
+                .children
+                .ok_or("缺少目錄項目")?
+                .into_iter()
+                .map(|n| n.into_string().map_err(|_| "子項目不是 UTF-8".to_owned()))
+                .collect::<Result<Vec<_>, _>>()?;
+            journal.record_intent(&id, &action)?;
+            root.remove_inventory_dir(name, expected.device, expected.inode, &names)
+                .map_err(|e| e.to_string())?;
+            journal.record_completed(&id, &action)?;
+            continue;
+        }
         if operation.kind == GitOperationKind::RemoveMetadata {
             let item = record
                 .worktrees

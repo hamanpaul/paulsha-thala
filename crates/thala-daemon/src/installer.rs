@@ -173,6 +173,10 @@ mod tests;
 #[path = "installer/host_formal_tests.rs"]
 mod host_formal_tests;
 
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/host_cortex_tests.rs"]
+mod host_cortex_tests;
+
 #[cfg(all(unix, not(feature = "test-support")))]
 /// Release builds physically contain no legacy adapter or installer I/O engine.
 pub fn run_cli(

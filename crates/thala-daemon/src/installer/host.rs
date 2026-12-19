@@ -287,17 +287,25 @@ impl Engine<'_> {
             }
         }
         let replacement = if let Some(binding) = &self.formal {
-            let path = self.state.join("signoffs.json");
-            let signoffs = if path.try_exists().map_err(io_error)? {
-                read_json(&path)?
+            let value = if let Some(previous) = prior
+                .as_ref()
+                .filter(|run| recover && !run.aborted)
+                .and_then(|run| run.replacement.clone())
+            {
+                previous
             } else {
-                Vec::new()
-            };
-            let value = InstallerReplacementRecord {
-                binding: binding.clone(),
-                items: Vec::new(),
-                signoffs,
-                resume_removal: false,
+                let path = self.state.join("signoffs.json");
+                let signoffs = if path.try_exists().map_err(io_error)? {
+                    read_json(&path)?
+                } else {
+                    Vec::new()
+                };
+                InstallerReplacementRecord {
+                    binding: binding.clone(),
+                    items: Vec::new(),
+                    signoffs,
+                    resume_removal: false,
+                }
             };
             value.validate().map_err(io_error)?;
             value.judge_signoffs(unix_now() as i64).map_err(io_error)?;

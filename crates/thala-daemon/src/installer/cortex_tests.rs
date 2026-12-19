@@ -598,3 +598,53 @@ fn worktree_path_must_be_absent_after_registration_disappears() {
     std::fs::create_dir(&path).unwrap();
     assert!(!a.verify_absent().unwrap());
 }
+
+#[test]
+fn clone_mismatch_stops_before_any_mutation() {
+    use super::cortex_git::GitCloneRecord;
+    use super::cortex_inventory::{EntryKind, InventoryEntryRecord, UserDispositionRecord};
+    use super::cortex_removal::RemovalActionRecord;
+    use super::cortex_removal_exec::RemovalJournalPort;
+    let dir = tempfile::tempdir().unwrap();
+    let clone = dir.path().join("clone");
+    std::fs::create_dir(&clone).unwrap();
+    std::fs::write(clone.join("keep"), "keep").unwrap();
+    let mut a = adapter();
+    a.host.borrow_mut().mode = 0;
+    a.config.home = dir.path().to_path_buf();
+    a.config.inventory.entries.push(InventoryEntryRecord {
+        path: "~/clone".into(),
+        kind: EntryKind::Directory,
+        ownership_evidence: "evidence".into(),
+        users: vec![UserDispositionRecord {
+            user: "systemd".into(),
+            evidence: "disabled".into(),
+        }],
+        expected_identity: "fixed".into(),
+        git_item: Some("wrong".into()),
+        delete_preconditions: "stopped".into(),
+        removal_step: "10".into(),
+        absence_check: "stat".into(),
+        symlink: None,
+        children: vec!["~/clone/keep".into()],
+        entrypoint: None,
+        pending_dependency: None,
+        container: None,
+        vanishes_on_stop: false,
+    });
+    a.config.git.clones.push(GitCloneRecord {
+        id: "clone".into(),
+        path: clone.to_string_lossy().into_owned(),
+        common_dir: dir.path().join("repo/.git").to_string_lossy().into_owned(),
+        jobs_path: dir.path().join("jobs.json").to_string_lossy().into_owned(),
+        field: "worktree".into(),
+        value: clone.to_string_lossy().into_owned(),
+    });
+    assert!(a.remove_all().is_err());
+    assert_eq!(std::fs::read(clone.join("keep")).unwrap(), b"keep");
+    assert!(!a
+        .removal_journal
+        .borrow()
+        .intent("git:delete_clone:clone", &RemovalActionRecord::Remove)
+        .unwrap());
+}

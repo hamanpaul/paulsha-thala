@@ -224,16 +224,32 @@ impl<
                     .path
                     .strip_prefix("~/")
                     .map_or_else(|| PathBuf::from(&entry.path), |p| self.config.home.join(p));
-                if entry.kind != EntryKind::Directory
-                    || !clones.insert(id.clone())
-                    || !self
+                let matches = match entry.kind {
+                    EntryKind::Directory => {
+                        clones.insert(id.clone())
+                            && self
+                                .config
+                                .git
+                                .clones
+                                .iter()
+                                .any(|c| c.id == *id && std::path::Path::new(&c.path) == path)
+                    }
+                    EntryKind::GitRef => self
                         .config
                         .git
-                        .clones
+                        .refs
                         .iter()
-                        .any(|c| c.id == *id && std::path::Path::new(&c.path) == path)
-                {
-                    return Err(InstallerError::Adapter("Git clone 清冊不一致".into()));
+                        .any(|r| r.id == *id && r.ref_name == entry.path),
+                    EntryKind::Worktree => self
+                        .config
+                        .git
+                        .worktrees
+                        .iter()
+                        .any(|w| w.id == *id && std::path::Path::new(&w.path) == path),
+                    _ => false,
+                };
+                if !matches {
+                    return Err(InstallerError::Adapter("Git 清冊不一致".into()));
                 }
             } else {
                 entries.push(item);
@@ -291,6 +307,7 @@ impl<
         let paths: Vec<_> = inventory
             .entries
             .iter()
+            .filter(|item| !matches!(item.entry().kind, EntryKind::GitRef | EntryKind::Worktree))
             .map(|item| {
                 let path = &item.entry().path;
                 path.strip_prefix("~/")

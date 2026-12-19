@@ -386,3 +386,115 @@ fn remove_empty_inventory_after_shutdown() {
     a.config.disable_inventory.entries.clear();
     assert!(a.remove_all().is_ok());
 }
+
+#[test]
+fn git_ref_inventory_is_verified_by_git_not_filesystem() {
+    use super::cortex_git::GitRefRecord;
+    use super::cortex_inventory::{EntryKind, InventoryEntryRecord, UserDispositionRecord};
+    struct FakeGit;
+    impl super::cortex_git_exec::GitPort for FakeGit {
+        fn ref_oid(&self, _: &Path, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("1".repeat(40)))
+        }
+        fn delete_ref(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn worktrees(&self, _: &Path) -> Result<Vec<String>, String> {
+            unreachable!()
+        }
+        fn heads(&self, _: &Path) -> Result<Vec<(String, String)>, String> {
+            unreachable!()
+        }
+        fn status_empty(&self, _: &Path) -> Result<bool, String> {
+            unreachable!()
+        }
+        fn retained_refs(&self, _: &Path, _: &[String]) -> Result<Vec<String>, String> {
+            unreachable!()
+        }
+        fn stash_count(&self, _: &Path) -> Result<usize, String> {
+            unreachable!()
+        }
+        fn clone_unreachable_count(&self, _: &Path, _: &str) -> Result<usize, String> {
+            unreachable!()
+        }
+        fn main_unreachable_count(&self, _: &Path, _: &str, _: &[String]) -> Result<usize, String> {
+            unreachable!()
+        }
+    }
+    let base = adapter();
+    let mut a = CortexLegacy {
+        config: base.config,
+        host: base.host,
+        writer: base.writer,
+        journal: base.journal,
+        git: FakeGit,
+        tracked: base.tracked,
+        removal_journal: base.removal_journal,
+    };
+    a.host.borrow_mut().mode = 0;
+    a.config.inventory.entries.push(InventoryEntryRecord {
+        path: "refs/heads/feature/x".into(),
+        kind: EntryKind::GitRef,
+        ownership_evidence: "evidence".into(),
+        users: vec![UserDispositionRecord {
+            user: "systemd".into(),
+            evidence: "disabled".into(),
+        }],
+        expected_identity: "oid".into(),
+        git_item: Some("ref".into()),
+        delete_preconditions: "stopped".into(),
+        removal_step: "10".into(),
+        absence_check: "git".into(),
+        symlink: None,
+        children: vec![],
+        entrypoint: None,
+        pending_dependency: None,
+        container: None,
+        vanishes_on_stop: false,
+    });
+    a.config.git.refs.push(GitRefRecord {
+        id: "ref".into(),
+        common_dir: "/synthetic/repo".into(),
+        repo_slug: "test".into(),
+        ref_name: "refs/heads/feature/x".into(),
+        oid: "1".repeat(40),
+        evidence: "evidence".into(),
+    });
+    assert!(!a.verify_absent().unwrap());
+}
+
+#[test]
+fn authority_scan_refuses_unknown_registry_and_counts_ongoing() {
+    use super::cortex_effects::ControlRef;
+    use super::cortex_writers::CortexAuthorityRef;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = dir.path().join("coordinator");
+    let control = dir.path().join("control/cortex");
+    std::fs::create_dir_all(&coordinator).unwrap();
+    std::fs::create_dir_all(&control).unwrap();
+    let jobs = coordinator.join("jobs.json");
+    let mut doc =
+        json!({"schema_version":2,"jobs":[],"slices":[],"workflows":[],"legacy_records":{}});
+    std::fs::write(&jobs, doc.to_string()).unwrap();
+    let mut a = adapter();
+    a.config.authority_roots.push(CortexAuthorityRef {
+        coordinator,
+        control: ControlRef::Dir(control),
+    });
+    a.config.absent_roots.push(dir.path().join("unexpected"));
+    let scan = a.authority_scan().unwrap();
+    assert!(scan.non_terminal_claims.is_empty());
+    assert_eq!((scan.active_attempts, scan.pending_effects), (0, 0));
+    assert!(scan.live_writers.is_empty());
+    doc["workflows"] = json!([{ "run_id":"r1", "work_id":"w", "repo":"demo", "claim_key":"claim:v1:x", "source_revision":"1", "workspace_root":"/srv/demo", "combo":"feature-oneshot", "current_phase":"build", "steps":[], "issue_refs":[], "openspec_refs":[], "pr_refs":[], "attempts":{}, "evidence_refs":[], "facets":[], "gate_status":"pending", "created_at":"t", "updated_at":"t" }]);
+    std::fs::write(&jobs, doc.to_string()).unwrap();
+    assert_eq!(a.authority_scan().unwrap().non_terminal_claims.len(), 1);
+    for bad in ["{", "{\"schema_version\":1}"] {
+        std::fs::write(&jobs, bad).unwrap();
+        assert!(a.authority_scan().is_err());
+    }
+    std::fs::write(&jobs, doc.to_string()).unwrap();
+    std::fs::create_dir(&a.config.absent_roots[0]).unwrap();
+    assert!(a.authority_scan().is_err());
+}

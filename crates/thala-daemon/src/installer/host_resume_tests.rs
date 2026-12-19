@@ -562,9 +562,10 @@ impl LegacyAdapterPort for PanicLegacy {
     }
 }
 
-struct IdTarget;
+struct IdTarget(PathBuf);
 impl InstallTargetPort for IdTarget {
     fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
+        fs::write(&self.0, "deployment").unwrap();
         Ok(Some("b".repeat(64)))
     }
     fn install(&self, _: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
@@ -616,6 +617,8 @@ fn dispatch_rejects_state_path_mismatch_before_creating_anything() {
         .into_iter()
         .collect();
     let factory = |_, _: &Path| -> Box<dyn LegacyAdapterPort> { Box::new(PanicLegacy) };
+    let deployment_file = temp.path().join("deployment.json");
+    let target = IdTarget(deployment_file.clone());
     // 絕對路徑與相對路徑（以 current_dir 補成絕對）都不得建立任何東西。
     for (state, current) in [
         (temp.path().join("wrong/state"), temp.path().to_path_buf()),
@@ -634,7 +637,7 @@ fn dispatch_rejects_state_path_mismatch_before_creating_anything() {
             false,
             false,
             false,
-            Some(&IdTarget),
+            Some(&target),
             &machine,
             42,
             &factory,
@@ -642,6 +645,7 @@ fn dispatch_rejects_state_path_mismatch_before_creating_anything() {
         assert!(result.is_err());
         assert!(!created.exists());
         assert!(!created.parent().unwrap().exists());
+        assert!(!deployment_file.exists());
     }
     assert!(!temp.path().join("resident").exists());
 }

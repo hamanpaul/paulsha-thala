@@ -1281,6 +1281,19 @@ pub(super) fn dispatch_cortex(
         current_dir.join(state)
     };
     let state = checked_path(&state)?;
+    let mut binding = cortex_binding(
+        digest,
+        option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown"),
+        machine_id,
+        owner_uid,
+        &config.adapter.home,
+        &config.instance,
+        String::new(),
+    )?;
+    // 鎖前以字面路徑核對：路徑不符時不得建立任何目錄或檔案。
+    if state != Path::new(&binding.state_dir) {
+        return Err(io_error("state 路徑與綁定不符"));
+    }
     let direct = if target_override.is_none() {
         Some(super::direct_target::DirectTarget::from_environment(
             &state,
@@ -1293,22 +1306,9 @@ pub(super) fn dispatch_cortex(
         Some(target) => target,
         None => direct.as_ref().unwrap(),
     };
-    let deployment = target
+    binding.deployment_sha256 = target
         .deployment_identity()?
         .ok_or_else(|| io_error("缺少部署身分"))?;
-    let binding = cortex_binding(
-        digest,
-        option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown"),
-        machine_id,
-        owner_uid,
-        &config.adapter.home,
-        &config.instance,
-        deployment,
-    )?;
-    // 鎖前以字面路徑核對：路徑不符時不得建立任何目錄或檔案。
-    if state != Path::new(&binding.state_dir) {
-        return Err(io_error("state 路徑與綁定不符"));
-    }
     with_state_lock(&state, |_| {
         let legacy = factory(config, &state.join("journal.json"));
         let mut engine = Engine {

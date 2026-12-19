@@ -23,14 +23,18 @@ pub trait GitPort {
 pub struct CommandGitPort;
 
 fn command(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("git")
-        .arg("--no-optional-locks")
+    let mut cmd = Command::new("git");
+    // Git 環境變數可能覆寫 repo、worktree、index 或設定，須先隔離。
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.arg("--no-optional-locks")
         .arg("-C")
         .arg(repo)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .output()
         .map_err(|e| e.to_string())
 }

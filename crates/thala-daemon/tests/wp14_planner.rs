@@ -730,5 +730,67 @@ fn planner_output_diagnostics_locate_invalid_fields() {
                 .as_deref(),
             Some(expected)
         );
+        let result = thala_store::facts::load_job_results(&fixture.connection, &fixture.plan.claim)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.binding.job == fixture.job.r#ref)
+            .unwrap();
+        let record = thala_store::write::HarvestRecord {
+            job: fixture.job.r#ref.clone(),
+            result,
+            isolation: thala_domain::job::JobIsolation::SameUidOptIn,
+            candidate: None,
+            evidence: None,
+            settle: None,
+            release: None,
+            quota: None,
+            quality: None,
+        };
+        assert_eq!(
+            thala_store::write::harvest_job_result_with_diagnostic(
+                &fixture.connection,
+                &record,
+                None,
+                None,
+                (None, Some("/different")),
+                0,
+                || {},
+            )
+            .unwrap(),
+            thala_store::write::HarvestOutcome::AlreadyCollected
+        );
+        assert_eq!(
+            thala_store::facts::planner_output_diagnostic(&fixture.connection, &fixture.job.r#ref)
+                .unwrap()
+                .as_deref(),
+            Some(expected)
+        );
     }
+}
+
+#[test]
+fn planner_diagnostic_write_failure_rolls_back_result() {
+    let fixture = Planner::new();
+    let path = Path::new(&fixture.config.paths.runtime_root)
+        .join(format!(
+            "job-{}@{}",
+            fixture.job.r#ref.job, fixture.job.r#ref.attempt
+        ))
+        .join("terminal.json");
+    let mut terminal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    terminal["payload"]["tasks"] = serde_json::json!([{ "text": "task" }]);
+    fs::write(path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+    fixture.connection.execute_batch("CREATE TRIGGER reject_planner_diagnostic BEFORE INSERT ON planner_output_diagnostics BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+    let mut core =
+        common::core_loop::spawn_core(&fixture.runtime, &fixture.config, &fixture.instance)
+            .unwrap();
+    core.wait_for_first_tick().unwrap();
+    core.request_stop().unwrap();
+    assert!(core.wait().unwrap().success());
+    let counts: (i64, i64) = fixture.connection.query_row(
+        "SELECT (SELECT count(*) FROM job_results WHERE job_id=?1 AND attempt=?2), (SELECT count(*) FROM planner_output_diagnostics WHERE job_id=?1 AND attempt=?2)",
+        rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(counts, (0, 0));
 }

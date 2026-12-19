@@ -4713,7 +4713,7 @@ pub fn latest_planner_output_diagnostic(
     stage: &StageId,
 ) -> Result<Option<String>, StoreError> {
     Ok(connection.query_row(
-        "SELECT d.path FROM jobs j JOIN job_results r ON r.job_id = j.job_id AND r.attempt = j.attempt LEFT JOIN planner_output_diagnostics d ON d.job_id = j.job_id AND d.attempt = j.attempt WHERE j.claim_id = ?1 AND j.stage_id = ?2 AND j.persona = 'planner' ORDER BY r.result_seq DESC LIMIT 1",
+        "SELECT d.path FROM jobs j JOIN job_results r ON r.job_id = j.job_id AND r.attempt = j.attempt LEFT JOIN planner_output_diagnostics d ON d.job_id = j.job_id AND d.attempt = j.attempt WHERE j.claim_id = ?1 AND j.stage_id = ?2 AND j.persona = 'planner' AND j.terminal_collected = 1 ORDER BY r.result_seq DESC LIMIT 1",
         params![claim.as_ref(), stage.as_ref()], |row| row.get::<_, Option<String>>(0),
     ).optional()?.flatten())
 }

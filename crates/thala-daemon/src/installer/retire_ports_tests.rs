@@ -422,7 +422,9 @@ fn preserve_creates_distinct_private_snapshots() {
     let script = format!("#!/bin/sh\nprintf '%s\\n' '---' >> '{}'\nprintf '%s\\n' \"$@\" >> '{}'\ncase \"$1\" in\n exec) if [ \"$3\" = core ] && [ \"$4\" = -e ]; then exit 0; else /bin/cat '{}'; fi;;\n cp) /bin/cp '{}' \"$3\";;\n inspect) printf '[]';;\n *) exit 1;;\nesac\n", log.display(), log.display(), bundle.display(), db.display());
     let mut p = port(dir.path(), &script);
     let first = p.preserve(42).unwrap();
+    let before = std::fs::read(&first.db_backup.path).unwrap();
     let second = p.preserve(42).unwrap();
+    assert_eq!(before, std::fs::read(&first.db_backup.path).unwrap());
     assert_ne!(first.db_backup.path, second.db_backup.path);
     let snapshot = std::path::Path::new(&first.db_backup.path)
         .parent()
@@ -447,7 +449,37 @@ fn preserve_creates_distinct_private_snapshots() {
         );
     }
     assert_eq!(first.retain_until_unix, 42);
-    assert!(!first.bundle_refs.is_empty());
+    use sha2::{Digest, Sha256};
+    for file in [&first.db_backup, &first.git_bundle, &first.container_config] {
+        let data = std::fs::read(&file.path).unwrap();
+        assert_eq!(file.bytes, data.len() as u64);
+        assert_eq!(file.sha256, format!("{:x}", Sha256::digest(&data)));
+    }
+    let recorded: super::retire::PreservationManifestRecord =
+        serde_json::from_slice(&std::fs::read(snapshot.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(recorded, first);
+    let output = std::process::Command::new("/usr/bin/git")
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&repo)
+        .args(["bundle", "list-heads", bundle.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let mut refs: Vec<_> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, name)| name.starts_with("refs/"))
+        .map(|(oid, name)| super::retire::PreservedRefRecord {
+            ref_name: name.into(),
+            oid: oid.into(),
+        })
+        .collect();
+    refs.sort_by(|a, b| a.ref_name.cmp(&b.ref_name));
+    assert_eq!(first.bundle_refs, refs);
+    assert!(super::retire::judge_preservation(&first, &refs, &[], 42).passed);
     let name = snapshot.file_name().unwrap().to_str().unwrap();
     let backup = format!("/state/backups/{name}.sqlite");
     let args = std::fs::read_to_string(log).unwrap();
@@ -465,6 +497,7 @@ fn readback_verifies_saved_claim() {
     let db = dir.path().join("state.sqlite");
     let conn = thala_store::connection::open_path(&db).unwrap();
     conn.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO claims(claim_id,root_claim_id,repo,target_branch,spec_id,spec_version,workflow_identity,authorization_version,created_seq,closure_kind,closure_json,closure_seq) VALUES ('c','c','repo','main','s',1,'w',1,1,'reject','{\"reason\":\"test\"}',2);").unwrap();
+    conn.execute_batch("INSERT INTO evidence(evidence_id,claim_id,subject_kind,subject_id,producer_kind,gate_identity,origin_job_id,origin_attempt,criteria_json,required_surfaces_json,verdict,provenance_json,created_seq) VALUES ('e','c','candidate','x','gate','g','j',1,'{}','{}','pass','{}',3);").unwrap();
     drop(conn);
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
@@ -480,6 +513,8 @@ fn readback_verifies_saved_claim() {
             "-qm",
             "fixture",
         ],
+        vec!["update-ref", "refs/thala/candidates/c/one", "HEAD"],
+        vec!["update-ref", "refs/thala/ship/c/one", "HEAD"],
         vec!["bundle", "create", "../repo.bundle", "--all"],
     ] {
         assert!(std::process::Command::new("/usr/bin/git")
@@ -493,7 +528,17 @@ fn readback_verifies_saved_claim() {
             .unwrap()
             .success());
     }
-    let inventory = r#"{"intake_closed":true,"intake_gate":null,"release_switch_open":false,"open_claims":[],"active_attempts":[],"unreconciled_git_operations":[],"merge_queue_entries":[],"closed_claims":[{"claim_id":"c","closure_kind":"reject","ship_ref":null,"merge_commit":null,"evidence_count":0}],"candidate_refs":[],"ship_refs":[],"git_refs":[],"min_retain_until_unix":null}"#;
+    let output = std::process::Command::new("/usr/bin/git")
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let oid = String::from_utf8(output.stdout).unwrap().trim().to_string();
+    let inventory = serde_json::json!({"intake_closed":true,"intake_gate":null,"release_switch_open":false,"open_claims":[],"active_attempts":[],"unreconciled_git_operations":[],"merge_queue_entries":[],"closed_claims":[{"claim_id":"c","closure_kind":"reject","ship_ref":"refs/thala/ship/c/one","merge_commit":oid,"evidence_count":1}],"candidate_refs":[],"ship_refs":[],"git_refs":[],"min_retain_until_unix":null}).to_string();
     let mut p = port(
         dir.path(),
         &format!("#!/bin/sh\nprintf '%s' '{}'\n", inventory),
@@ -511,17 +556,23 @@ fn readback_verifies_saved_claim() {
         db_backup: record(&db),
         git_bundle: record(&dir.path().join("repo.bundle")),
         container_config: record(&db),
-        bundle_refs: vec![],
+        bundle_refs: ["refs/thala/candidates/c/one", "refs/thala/ship/c/one"]
+            .into_iter()
+            .map(|name| PreservedRefRecord {
+                ref_name: name.into(),
+                oid: oid.clone(),
+            })
+            .collect(),
         evidence_files: vec![],
         retain_until_unix: 0,
     };
     let sample = ReadbackCandidateRecord {
         claim_id: "c".into(),
-        ship_ref: None,
+        ship_ref: Some("refs/thala/ship/c/one".into()),
     };
     let result = p.readback(&sample, &manifest).unwrap();
     assert!(result.evidence_ok && result.candidate_ok);
-    p.inventory_cache.as_mut().unwrap().closed_claims[0].evidence_count = 1;
+    p.inventory_cache.as_mut().unwrap().closed_claims[0].evidence_count = 2;
     assert!(!p.readback(&sample, &manifest).unwrap().evidence_ok);
     let mut missing_ship = sample.clone();
     missing_ship.ship_ref = Some("refs/thala/ship/c/missing".into());
@@ -551,4 +602,95 @@ fn docker_saved_stdout_is_directed_to_a_file() {
     let path = dir.path().join("output");
     assert!(p.docker_to_file("test", &[], &path).unwrap().is_some());
     assert_eq!(std::fs::read(path).unwrap(), b"\0\xffdata");
+}
+
+#[test]
+fn docker_retirement_resumes_same_preservation_after_second_readback_failure() {
+    use super::retire::retire_plan;
+    use super::retire_exec::{
+        retire_before_irreversible, RetireJournalPort, RetireMemoryJournalRecord,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fixture.sqlite");
+    let conn = thala_store::connection::open_path(&db).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO claims(claim_id,root_claim_id,repo,target_branch,spec_id,spec_version,workflow_identity,authorization_version,created_seq,closure_kind,closure_json,closure_seq) VALUES ('a','a','repo','main','s',1,'w',1,1,'reject','{\"reason\":\"test\"}',2),('b','b','repo','main','s',1,'w',1,3,'reject','{\"reason\":\"test\"}',4);").unwrap();
+    drop(conn);
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "fixture",
+    ]);
+    let oid = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/thala/candidates/a/one", "HEAD"]);
+    git(&["update-ref", "refs/thala/candidates/b/one", "HEAD"]);
+    let bundle = dir.path().join("fixture.bundle");
+    git(&["bundle", "create", bundle.to_str().unwrap(), "--all"]);
+    let inventory = serde_json::json!({"intake_closed":true,"intake_gate":null,"release_switch_open":false,"open_claims":[],"active_attempts":[],"unreconciled_git_operations":[],"merge_queue_entries":[],"closed_claims":[{"claim_id":"a","closure_kind":"reject","ship_ref":null,"merge_commit":null,"evidence_count":0},{"claim_id":"b","closure_kind":"reject","ship_ref":null,"merge_commit":null,"evidence_count":0}],"candidate_refs":[],"ship_refs":[],"git_refs":[],"min_retain_until_unix":42}).to_string();
+    let inventory_file = dir.path().join("inventory");
+    std::fs::write(&inventory_file, inventory).unwrap();
+    let log = dir.path().join("log");
+    let script = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n exec) if [ \"$8\" = admin ]; then /bin/cat '{}'; elif [ \"$8\" = --backup-to ] || [ \"$8\" = intake ]; then :; else /bin/cat '{}'; fi;;\n cp) /bin/cp '{}' \"$3\";;\n inspect) if [ \"$4\" = --format ]; then printf false; else printf '[]'; fi;;\n *) :;;\nesac\n", log.display(), inventory_file.display(), bundle.display(), db.display());
+    let mut p = port(dir.path(), &script);
+    let wrapper = dir.path().join("git");
+    let counter = dir.path().join("counter");
+    let script = format!("#!/bin/sh\nif [ \"$3\" = cat-file ]; then if [ -f '{}' ] && [ ! -f '{}.failed' ]; then /usr/bin/touch '{}.failed'; exit 1; fi; /usr/bin/touch '{}'; fi\nexec /usr/bin/git \"$@\"\n", counter.display(), counter.display(), counter.display(), counter.display());
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    p.config.git = wrapper;
+    let mut journal = RetireMemoryJournalRecord::default();
+    let plan = retire_plan("old", &[]).unwrap();
+    assert!(retire_before_irreversible(&mut p, &mut journal, &plan, "seed", 2).is_err());
+    let saved = journal.result("preserve").unwrap().unwrap();
+    assert_eq!(saved["samples"].as_array().unwrap().len(), 2);
+    let before = std::fs::read_to_string(&log).unwrap();
+    assert!(!before.lines().any(|s| s.starts_with("stop ")));
+    retire_before_irreversible(&mut p, &mut journal, &plan, "different", 2).unwrap();
+    assert_eq!(journal.result("preserve").unwrap().unwrap(), saved);
+    assert_eq!(
+        journal.result("readback").unwrap().unwrap()["samples"],
+        saved["samples"]
+    );
+    for step in [
+        "close_writes",
+        "confirm_zeros",
+        "preserve",
+        "readback",
+        "disable_restart",
+        "stop_container",
+        "confirm_stopped",
+        "switch_consumers",
+    ] {
+        assert!(journal.completed(step).unwrap());
+    }
+    let after = std::fs::read_to_string(&log).unwrap();
+    for needle in ["--backup-to", "cp old:", "bundle create"] {
+        assert_eq!(before.matches(needle).count(), 1);
+        assert_eq!(after.matches(needle).count(), 1);
+    }
+    assert_eq!(oid.len(), 40);
 }

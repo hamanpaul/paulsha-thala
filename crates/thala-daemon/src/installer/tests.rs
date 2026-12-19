@@ -1262,12 +1262,16 @@ fn deployment_identity_defaults_preserve_old_journal() {
 }
 
 struct DigestTarget<'a> {
+    db: RefCell<Option<String>>,
     inner: &'a Target,
     deployment: RefCell<String>,
     smoke: RefCell<String>,
     state: PathBuf,
 }
 impl InstallTargetPort for DigestTarget<'_> {
+    fn db_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(self.db.borrow().clone())
+    }
     fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
         Ok(Some(self.deployment.borrow().clone()))
     }
@@ -1315,6 +1319,7 @@ fn digest_target_journals_before_effects_and_rejects_changed_content() {
     let (dir, legacy, target, _) = setup();
     let state = dir.path().join("installer");
     let direct = DigestTarget {
+        db: RefCell::new(None),
         inner: &target,
         deployment: RefCell::new("deployment".into()),
         smoke: RefCell::new("smoke".into()),
@@ -1366,6 +1371,7 @@ fn digest_target_resume_rejects_changed_deployment_without_effects() {
     let (dir, legacy, target, _) = setup();
     let state = dir.path().join("installer");
     let direct = DigestTarget {
+        db: RefCell::new(None),
         inner: &target,
         deployment: RefCell::new("deployment".into()),
         smoke: RefCell::new("smoke".into()),
@@ -1600,4 +1606,57 @@ fn resume_rejects_direct_journal_with_container_target() {
     .unwrap_err();
     assert!(error.to_string().contains("部署身分與 journal 不符"));
     assert_eq!(fs::read(state.join("journal.json")).unwrap(), before);
+}
+
+#[test]
+fn db_identity_is_recorded_after_recovered_install_and_detects_change() {
+    let (dir, legacy, target, _) = setup();
+    let state = dir.path().join("installer");
+    let direct = DigestTarget {
+        db: RefCell::new(Some("db-one".into())),
+        inner: &target,
+        deployment: RefCell::new("deployment".into()),
+        smoke: RefCell::new("smoke".into()),
+        state: state.clone(),
+    };
+    let mut e = engine(&state, &legacy, &target);
+    e.target = &direct;
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::InstallThala {
+        run = e.step(run).unwrap();
+    }
+    let p = InstallProgressRecord {
+        installer_run_label: run.id.0.clone(),
+        container_started: false,
+        volume_set_key: None,
+        repo_seeded: false,
+        healthy: false,
+        smoke_claim: None,
+        smoke_submitted: false,
+        smoke_done: false,
+        deployment_sha256: Some("deployment".into()),
+        db_identity: None,
+        smoke_submit_sha256: None,
+    };
+    run.install_progress = Some(p.clone());
+    e.save(&mut run).unwrap();
+    direct.install(&p).unwrap();
+    run.recovered_from = Some(run.id.clone());
+    let mut done = e.step(run).unwrap();
+    assert_eq!(
+        done.install_progress
+            .as_ref()
+            .unwrap()
+            .db_identity
+            .as_deref(),
+        Some("db-one")
+    );
+    done.step = InstallerStepKind::InstallThala;
+    *direct.db.borrow_mut() = Some("db-two".into());
+    let stopped = e.step(done).unwrap();
+    assert!(stopped.stopped.is_some());
+    assert_eq!(
+        stopped.install_progress.unwrap().db_identity.as_deref(),
+        Some("db-one")
+    );
 }

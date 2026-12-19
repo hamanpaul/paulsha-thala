@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,6 +51,11 @@ impl DockerRetireHostPort {
         if !self.config.docker.is_absolute() || !self.config.preserve_dir.is_absolute() {
             return Err("docker 與保存目錄必須為絕對路徑".into());
         }
+        let mut cmd = self.docker_command(args);
+        let output = cmd.output().map_err(|e| format!("docker {kind}: {e}"))?;
+        self.docker_result(kind, output)
+    }
+    fn docker_command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(&self.config.docker);
         cmd.args(args).env_clear();
         for key in [
@@ -64,7 +69,13 @@ impl DockerRetireHostPort {
                 cmd.env(key, value);
             }
         }
-        let output = cmd.output().map_err(|e| format!("docker {kind}: {e}"))?;
+        cmd
+    }
+    fn docker_result(
+        &self,
+        kind: &str,
+        output: std::process::Output,
+    ) -> Result<Option<Vec<u8>>, String> {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if ["No such container", "No such object", "No such volume"]
@@ -79,6 +90,29 @@ impl DockerRetireHostPort {
             ));
         }
         Ok(Some(output.stdout))
+    }
+    pub(super) fn docker_to_file(
+        &self,
+        kind: &str,
+        args: &[&str],
+        path: &Path,
+    ) -> Result<Option<()>, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if !self.config.docker.is_absolute() || !self.config.preserve_dir.is_absolute() {
+            return Err("docker 與保存目錄必須為絕對路徑".into());
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        let output = self
+            .docker_command(args)
+            .stdout(Stdio::from(file))
+            .output()
+            .map_err(|e| format!("docker {kind}: {e}"))?;
+        Ok(self.docker_result(kind, output)?.map(|_| ()))
     }
     fn git(&self, args: &[&str]) -> Result<std::process::Output, String> {
         if !self.config.git.is_absolute() {
@@ -219,25 +253,24 @@ impl RetireHostPort for DockerRetireHostPort {
                 return Err("DB 備份 sha256 不符".into());
             }
         }
-        let bundle = self
-            .docker_bytes(
+        self.docker_to_file(
+            "bundle",
+            &[
+                "exec",
+                "--user",
+                &self.config.exec_user,
+                &self.config.container,
+                "git",
+                "-C",
+                &self.config.repo_dir,
                 "bundle",
-                &[
-                    "exec",
-                    "--user",
-                    &self.config.exec_user,
-                    &self.config.container,
-                    "git",
-                    "-C",
-                    &self.config.repo_dir,
-                    "bundle",
-                    "create",
-                    "-",
-                    "--all",
-                ],
-            )?
-            .ok_or("容器不存在")?;
-        write_private(&bundle_path, &bundle)?;
+                "create",
+                "-",
+                "--all",
+            ],
+            &bundle_path,
+        )?
+        .ok_or("容器不存在")?;
         let listed = self.git(&[
             "bundle",
             "list-heads",
@@ -259,13 +292,12 @@ impl RetireHostPort for DockerRetireHostPort {
             }
         }
         bundle_refs.sort_by(|a, b| a.ref_name.cmp(&b.ref_name));
-        let config = self
-            .docker_bytes(
-                "inspect",
-                &["inspect", "--type", "container", &self.config.container],
-            )?
-            .ok_or("容器不存在")?;
-        write_private(&config_path, &config)?;
+        self.docker_to_file(
+            "inspect",
+            &["inspect", "--type", "container", &self.config.container],
+            &config_path,
+        )?
+        .ok_or("容器不存在")?;
         let manifest = PreservationManifestRecord {
             db_backup,
             git_bundle: preserved_file(&bundle_path)?,

@@ -539,3 +539,16 @@ fn readback_verifies_saved_claim() {
     invalid_bundle.db_backup = record(&db);
     assert!(p.readback(&sample, &invalid_bundle).is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn docker_saved_stdout_is_directed_to_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = port(
+        dir.path(),
+        "#!/bin/sh\n[ -f /proc/self/fd/1 ] || exit 7\nprintf '\\000\\377data'\n",
+    );
+    let path = dir.path().join("output");
+    assert!(p.docker_to_file("test", &[], &path).unwrap().is_some());
+    assert_eq!(std::fs::read(path).unwrap(), b"\0\xffdata");
+}

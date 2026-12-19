@@ -433,22 +433,26 @@ mod consumer_tests {
         fs::create_dir(&state).unwrap();
         let consumer = temp.path().join("consumer/socket");
         let main = temp.path().join("main/socket");
+        let state_db = temp.path().join("state.db").to_string_lossy().into_owned();
+        let runtime_root = temp.path().join("runtime").to_string_lossy().into_owned();
         let stop = Arc::new(AtomicBool::new(false));
         let (_, gid) = crate::platform::unix::current_uid_gid();
         let mut workers = Vec::new();
         for (endpoint, is_consumer) in [(consumer.clone(), true), (main.clone(), false)] {
             let stop = Arc::clone(&stop);
             let state = state.to_string_lossy().into_owned();
+            let state_db = state_db.clone();
+            let runtime_root = runtime_root.clone();
             workers.push(thread::spawn(move || {
                 let endpoint = endpoint.to_string_lossy();
                 if is_consumer {
-                    serve_consumer(&endpoint, "unused", &state, "unused", None, gid, stop)
+                    serve_consumer(&endpoint, &state_db, &state, &runtime_root, None, gid, stop)
                 } else {
                     serve(
                         &endpoint,
-                        "unused",
+                        &state_db,
                         &state,
-                        "unused",
+                        &runtime_root,
                         None,
                         stop,
                         ServeLimits::default(),
@@ -485,10 +489,13 @@ mod consumer_tests {
         );
         assert_eq!(fs::metadata(&main).unwrap().mode() & 0o777, 0o600);
         UnixStream::connect(&consumer).unwrap();
+        thread::sleep(Duration::from_millis(200));
         stop.store(true, Ordering::Release);
         for worker in workers {
             worker.join().unwrap().unwrap();
         }
         assert!(!consumer.exists());
+        assert!(!Path::new("unused").exists());
+        assert!(!Path::new("unused.maint").exists());
     }
 }

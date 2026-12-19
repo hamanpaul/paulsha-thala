@@ -1,4 +1,5 @@
 //! Cortex 交接設定與停用介面。
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,6 +25,8 @@ use super::{InstallerError, LegacyAdapterPort};
 use thala_domain::replacement_fence::LegacyScanRecord;
 
 /// 交接時凍結的清冊與探測設定。
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CortexAdapterConfigRecord {
     pub home: PathBuf,
     pub disable_inventory: DisableInventoryRecord,
@@ -34,6 +37,16 @@ pub struct CortexAdapterConfigRecord {
     pub identities: HashMap<String, RemovalIdentityRecord>,
     pub git: GitRecord,
     pub restart_period_secs: u64,
+}
+
+/// 正式替換使用的凍結設定。
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CortexInstallConfigRecord {
+    pub instance: String,
+    pub systemctl: PathBuf,
+    pub copy_roots: Vec<PathBuf>,
+    pub adapter: CortexAdapterConfigRecord,
 }
 
 impl CortexAdapterConfigRecord {

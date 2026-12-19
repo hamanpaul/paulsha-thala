@@ -1,9 +1,29 @@
+use super::cortex::CortexInstallConfigRecord;
 use super::*;
 use thala_domain::replacement_fence::{
     InstallerBindingRecord, InstallerItemKey, InstallerItemScopeKind, InstallerReplacementRecord,
     OwnerSignoffRecord,
 };
 struct Target;
+
+#[test]
+fn cortex_config_rejects_unknown_fields() {
+    let value = serde_json::json!({
+        "instance": "test", "systemctl": "/synthetic/systemctl", "copy_roots": [],
+        "adapter": {
+            "home": "/synthetic/owner",
+            "disable_inventory": {"schema_version": 1, "entries": [], "protected_paths": [], "content_checks": [], "legacy_command_fragments": [], "migrated_since_unix": 0, "cortex_command_marker": "cortex"},
+            "probes": {}, "authority_roots": [{"coordinator": "/synthetic/root", "control": "None"}],
+            "absent_roots": [], "inventory": {"schema_version": 1}, "identities": {},
+            "git": {"schema_version": 1, "refs": [], "worktrees": [], "clones": []},
+            "restart_period_secs": 1
+        }
+    });
+    let config: CortexInstallConfigRecord = serde_json::from_value(value.clone()).unwrap();
+    let mut invalid = serde_json::to_value(config).unwrap();
+    invalid["unexpected"] = true.into();
+    assert!(serde_json::from_value::<CortexInstallConfigRecord>(invalid).is_err());
+}
 impl InstallTargetPort for Target {
     fn install(&self, _: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
         Err(InstallerError::Adapter("stop".into()))

@@ -32,7 +32,8 @@ const SYSTEM_UNITS: &[&str] = &[
 const USER_UNIT_SUFFIXES: &[&str] = &["-manager.service", "-manager.timer", "-monitor.service"];
 
 /// 一個 authority 根：coordinator 目錄加上 control 宣告。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CortexAuthorityRef {
     pub coordinator: PathBuf,
     pub control: ControlRef,

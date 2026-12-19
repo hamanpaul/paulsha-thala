@@ -698,6 +698,10 @@ fn planner_output_diagnostics_locate_invalid_fields() {
             serde_json::json!([{ "text": "a", "done": false }, { "text": 123, "done": false }]),
             "/tasks/1/text",
         ),
+        (
+            serde_json::json!([{ "text": "secret-value", "done": false, "bad secret-name": "secret-value" }]),
+            "/tasks/0",
+        ),
     ] {
         let fixture = Planner::new();
         let path = Path::new(&fixture.config.paths.runtime_root)
@@ -716,6 +720,10 @@ fn planner_output_diagnostics_locate_invalid_fields() {
         core.wait_for_first_tick().unwrap();
         core.request_stop().unwrap();
         assert!(core.wait().unwrap().success());
+        let stderr = core.stderr_diagnostics();
+        assert!(!stderr.contains("secret-value"));
+        assert!(!stderr.contains("bad secret-name"));
+        assert!(stderr.contains(expected));
         assert_eq!(
             thala_store::facts::planner_output_diagnostic(&fixture.connection, &fixture.job.r#ref)
                 .unwrap()

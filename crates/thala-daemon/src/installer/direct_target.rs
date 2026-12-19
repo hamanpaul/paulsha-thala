@@ -246,8 +246,26 @@ impl InstallTargetPort for DirectTargetRecord {
         Ok(Some(prepared.sha256))
     }
     fn install(&self, p: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
+        let label_path = Path::new(&self.record.host_root).join("installer-run");
+        let mode = match fs::read_to_string(label_path) {
+            Ok(label) if label.trim_end_matches('\n') == p.installer_run_label => "--resume-fresh",
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !Path::new(&self.record.state_db).exists()
+                    && !Path::new(&self.record.state_dir)
+                        .join("volume-set.json")
+                        .exists() =>
+            {
+                "--fresh"
+            }
+            _ => {
+                return Err(InstallerError::Adapter(
+                    "不明 DB 或其他 installer run 的部署".into(),
+                ))
+            }
+        };
         self.deployment_identity()?;
-        self.ctl.install(p)
+        self.ctl.install_mode(p, mode)
     }
     fn seed_repo(&self) -> Result<(), InstallerError> {
         self.ctl.seed_repo()

@@ -217,6 +217,7 @@ fn direct_target_routes_commands_and_checks_identity() {
     );
     p.container_started = true;
     p.volume_set_key = Some(super::VolumeSetKey("key1".into()));
+    fs::write(root.join("installer-run"), "run\n").unwrap();
     assert_eq!(target.install(&p).unwrap().0, "key1");
     assert_eq!(fs::read(&identity_path).unwrap(), identity);
     assert_eq!(fs::metadata(&identity_path).unwrap().ino(), identity_inode);
@@ -325,4 +326,32 @@ fn direct_submit_timeout_stops_child() {
         .status()
         .unwrap()
         .success());
+}
+
+#[test]
+fn install_identifies_direct_state_before_invoking_ctl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut env = fixture(root);
+    fake_ctl(root, &mut env);
+    let target = DirectTarget::from_environment(root, &env).unwrap();
+    let mut run = super::host::fresh_run();
+    run.recovered_from = Some(run.id.clone());
+    fs::write(root.join("journal.json"), serde_json::to_vec(&run).unwrap()).unwrap();
+    target.install(&progress()).unwrap();
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    assert!(calls.contains("up --fresh --intake-closed --installer-run run"));
+    fs::write(root.join("installer-run"), "run\n").unwrap();
+    target.install(&progress()).unwrap();
+    assert!(fs::read_to_string(root.join("calls"))
+        .unwrap()
+        .contains("up --resume-fresh --intake-closed --installer-run run"));
+    fs::write(root.join("installer-run"), "other\n").unwrap();
+    let calls = fs::read(root.join("calls")).unwrap();
+    assert!(target.install(&progress()).is_err());
+    assert_eq!(fs::read(root.join("calls")).unwrap(), calls);
+    fs::remove_file(root.join("installer-run")).unwrap();
+    fs::write(root.join("state.db"), "").unwrap();
+    assert!(target.install(&progress()).is_err());
+    assert_eq!(fs::read(root.join("calls")).unwrap(), calls);
 }

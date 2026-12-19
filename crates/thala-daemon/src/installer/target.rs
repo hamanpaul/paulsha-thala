@@ -208,6 +208,30 @@ impl CtlTarget {
             })
             .collect()
     }
+    pub(in crate::installer) fn install_mode(
+        &self,
+        progress: &InstallProgressRecord,
+        mode: &str,
+    ) -> Result<VolumeSetKey, InstallerError> {
+        let mut args = vec![
+            "up",
+            mode,
+            "--intake-closed",
+            "--installer-run",
+            &progress.installer_run_label,
+        ];
+        if let Some(key) = &progress.volume_set_key {
+            args.extend(["--expect-volume-key", &key.0]);
+        }
+        self.command(&args)?;
+        let output = self.command(&["volume-key"])?;
+        let key = output
+            .split_whitespace()
+            .find_map(|p| p.strip_prefix("volume_set="))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| InstallerError::Adapter("volume-key 輸出缺少 volume_set=".into()))?;
+        Ok(VolumeSetKey(key.into()))
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -225,25 +249,7 @@ impl InstallTargetPort for CtlTarget {
         } else {
             "--fresh"
         };
-        let mut args = vec![
-            "up",
-            mode,
-            "--intake-closed",
-            "--installer-run",
-            &progress.installer_run_label,
-        ];
-        if let Some(key) = &progress.volume_set_key {
-            args.extend(["--expect-volume-key", &key.0]);
-        }
-        self.command(&args)?;
-        let output = self.command(&["volume-key"])?;
-        // §3.5 defines key + state, but no machine representation yet. Never guess from arbitrary output.
-        let key = output
-            .split_whitespace()
-            .find_map(|p| p.strip_prefix("volume_set="))
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| InstallerError::Adapter("volume-key 輸出缺少 volume_set=".into()))?;
-        Ok(VolumeSetKey(key.into()))
+        self.install_mode(progress, mode)
     }
     fn seed_repo(&self) -> Result<(), InstallerError> {
         let bundle = self.state.join("fixture.bundle");

@@ -34,7 +34,9 @@ fn print_build_info() {
     #[cfg(feature = "test-support")]
     let info = serde_json::json!({"build_flavor":"test_support", "source_tree":source_tree,
         "build_marker":std::str::from_utf8(THALA_TEST_SUPPORT_BUILD_MARKER).expect("ASCII build marker")});
-    #[cfg(not(feature = "test-support"))]
+    #[cfg(all(not(feature = "test-support"), not(feature = "replacement-install")))]
     let info = serde_json::json!({"build_flavor":"release", "source_tree":source_tree});
+    #[cfg(all(feature = "replacement-install", not(feature = "test-support")))]
+    let info = serde_json::json!({"build_flavor":"replacement_install", "source_tree":source_tree});
     println!("{info}");
 }

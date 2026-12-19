@@ -1,6 +1,7 @@
 //! 以 directory descriptor 錨定的 installer I/O。D1-4b 的正式 adapter 與 fixture 引用同一份 helper。
 //! Fixture I/O anchored to open directory descriptors. No user component is followed as a symlink.
 //! /proc/self/fd is the trusted descriptor namespace on the Linux C9 host, not a fixture path.
+#![allow(dead_code)]
 use super::*;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};

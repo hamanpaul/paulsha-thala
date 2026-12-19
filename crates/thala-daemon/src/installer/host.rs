@@ -19,6 +19,24 @@ pub(super) use thala_domain::replacement_fence::{
 pub(super) fn io_error(error: impl std::fmt::Display) -> InstallerError {
     InstallerError::Journal(error.to_string())
 }
+#[cfg(feature = "test-support")]
+fn installer_kill_seq(environment: &BTreeMap<String, String>) -> Option<u64> {
+    environment
+        .get("THALA_INSTALLER_KILL_SEQ")
+        .and_then(|value| value.parse().ok())
+}
+#[cfg(feature = "test-support")]
+fn installer_kill_point(environment: &BTreeMap<String, String>) -> Option<String> {
+    environment.get("THALA_INSTALLER_KILL_POINT").cloned()
+}
+#[cfg(all(feature = "replacement-install", not(feature = "test-support")))]
+fn installer_kill_seq(_environment: &BTreeMap<String, String>) -> Option<u64> {
+    None
+}
+#[cfg(all(feature = "replacement-install", not(feature = "test-support")))]
+fn installer_kill_point(_environment: &BTreeMap<String, String>) -> Option<String> {
+    None
+}
 pub(super) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -72,7 +90,7 @@ fn read_json_bytes(path: &Path) -> Result<Vec<u8>, InstallerError> {
     file.read_to_end(&mut bytes).map_err(io_error)?;
     Ok(bytes)
 }
-#[cfg(feature = "test-support")]
+#[cfg(any(feature = "test-support", feature = "replacement-install"))]
 #[allow(dead_code)]
 pub(super) fn read_cortex_config(
     path: &Path,
@@ -82,7 +100,7 @@ pub(super) fn read_cortex_config(
     let config = serde_json::from_slice(&bytes).map_err(io_error)?;
     Ok((config, format!("{:x}", Sha256::digest(&bytes))))
 }
-#[cfg(feature = "test-support")]
+#[cfg(any(feature = "test-support", feature = "replacement-install"))]
 #[allow(dead_code)]
 pub(super) fn cortex_binding(
     fixed_list_sha256: String,
@@ -122,7 +140,7 @@ pub(super) fn cortex_binding(
         deployment_sha256,
     })
 }
-#[cfg(feature = "test-support")]
+#[cfg(any(feature = "test-support", feature = "replacement-install"))]
 #[allow(dead_code)]
 pub(super) fn system_cortex_legacy(
     config: super::cortex::CortexInstallConfigRecord,
@@ -347,6 +365,7 @@ impl Engine<'_> {
         Ok(run)
     }
     #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub(super) fn execute(
         &mut self,
         recover: bool,
@@ -809,6 +828,7 @@ impl Engine<'_> {
         Ok(())
     }
     #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub(super) fn abort(&self) -> Result<InstallerRunRecord, InstallerError> {
         self.verify_state()?;
         with_state_lock(&self.state, |_| self.abort_locked())
@@ -943,6 +963,7 @@ pub fn run_cli(
 
 /// Test-support process harness: exercises the candidate engine with an injected target port.
 /// The installed executable always uses CtlTarget and its prerequisite check.
+#[cfg(feature = "test-support")]
 pub fn run_fixture_cli(
     arguments: Vec<OsString>,
     environment: BTreeMap<String, String>,
@@ -960,7 +981,7 @@ fn run_cli_inner(
     if arguments.get(1).and_then(|s| s.to_str()) == Some("--build-info") {
         println!(
             "{}",
-            serde_json::json!({"build_flavor": if cfg!(feature="test-support") { "test_support" } else { "release" },
+            serde_json::json!({"build_flavor": if cfg!(feature="test-support") { "test_support" } else if cfg!(feature="replacement-install") { "replacement_install" } else { "release" },
             "source_tree": option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown")})
         );
         return 0;
@@ -971,6 +992,8 @@ fn run_cli_inner(
             "{}",
             if cfg!(feature = "test-support") {
                 "fixture"
+            } else if cfg!(feature = "replacement-install") {
+                "cortex"
             } else {
                 "M4 無正式 legacy adapter（M6）"
             }
@@ -981,7 +1004,15 @@ fn run_cli_inner(
         eprintln!("缺少子命令");
         return 2;
     };
-    if !cfg!(feature = "test-support") && !matches!(command, Command::Status) {
+    #[cfg(all(feature = "replacement-install", not(feature = "test-support")))]
+    if matches!(command, Command::Run { ref legacy, .. } if legacy != "cortex") {
+        eprintln!("此產物只支援 cortex");
+        return 2;
+    }
+    if !cfg!(feature = "test-support")
+        && !cfg!(feature = "replacement-install")
+        && !matches!(command, Command::Status)
+    {
         eprintln!("M4 無正式 legacy adapter（M6）");
         return 2;
     }
@@ -1007,6 +1038,7 @@ fn run_cli_inner(
     }
 }
 #[cfg(test)]
+#[cfg(feature = "test-support")]
 pub(super) fn dispatch(
     command: Command,
     state: &Path,
@@ -1065,7 +1097,7 @@ fn dispatch_with_target(
             Ok(0)
         });
     }
-    #[cfg(feature = "test-support")]
+    #[cfg(any(feature = "test-support", feature = "replacement-install"))]
     {
         let cortex = match &command {
             Command::Run {
@@ -1087,6 +1119,7 @@ fn dispatch_with_target(
         };
         if let Some((config, recover, dry, abort)) = cortex {
             let config = config.ok_or_else(|| io_error("缺少 config"))?;
+            #[cfg(feature = "test-support")]
             return dispatch_cortex(
                 state,
                 environment,
@@ -1100,149 +1133,166 @@ fn dispatch_with_target(
                 crate::platform::unix::current_uid_gid().0,
                 &|config, journal| Box::new(system_cortex_legacy(config, journal)),
             );
+            #[cfg(all(feature = "replacement-install", not(feature = "test-support")))]
+            return dispatch_cortex_system(
+                state,
+                environment,
+                current_dir,
+                config,
+                recover,
+                dry,
+                abort,
+                target_override,
+            );
         }
-        let (root, recover, dry, abort) = match command {
-            Command::Run {
-                legacy,
-                legacy_root,
-                config: _,
-                dry_run,
-            } => {
-                if legacy != "fixture" {
-                    return Err(InstallerError::Adapter("M4 只接受 fixture".into()));
+        #[cfg(feature = "test-support")]
+        {
+            let (root, recover, dry, abort) = match command {
+                Command::Run {
+                    legacy,
+                    legacy_root,
+                    config: _,
+                    dry_run,
+                } => {
+                    if legacy != "fixture" {
+                        return Err(InstallerError::Adapter("M4 只接受 fixture".into()));
+                    }
+                    (
+                        legacy_root.ok_or_else(|| io_error("缺少 legacy-root"))?,
+                        false,
+                        dry_run,
+                        false,
+                    )
                 }
-                (
+                Command::Resume {
+                    recover,
+                    legacy_root,
+                    config: _,
+                } => (
+                    legacy_root.ok_or_else(|| io_error("缺少 legacy-root"))?,
+                    recover,
+                    false,
+                    false,
+                ),
+                Command::Abort {
+                    legacy_root,
+                    config: _,
+                } => (
                     legacy_root.ok_or_else(|| io_error("缺少 legacy-root"))?,
                     false,
-                    dry_run,
                     false,
-                )
-            }
-            Command::Resume {
-                recover,
-                legacy_root,
-                config: _,
-            } => (
-                legacy_root.ok_or_else(|| io_error("缺少 legacy-root"))?,
-                recover,
-                false,
-                false,
-            ),
-            Command::Abort {
-                legacy_root,
-                config: _,
-            } => (
-                legacy_root.ok_or_else(|| io_error("缺少 legacy-root"))?,
-                false,
-                false,
-                true,
-            ),
-            Command::Status | Command::Signoff { .. } => unreachable!(),
-        };
-        let root = if root.is_absolute() {
-            root
-        } else {
-            current_dir.join(root)
-        };
-        let state = checked_path(state)?;
-        // Read terminal state under the lock before touching the legacy root. A completed
-        // resume or repeated abort remains valid even after that root was removed.
-        let result = with_state_lock(&state, |_| {
-            let journal = state.join("journal.json");
-            if journal.try_exists().map_err(io_error)? {
-                let recorded: InstallerRunRecord = read_json(&journal)?;
-                if !journal_binds_root(&recorded) {
-                    if abort && recorded.aborted || !abort && !recorded.aborted {
-                        return Ok(recorded);
-                    }
-                    if abort {
-                        return Err(InstallerError::Adapter("abort 只適用於 Stop".into()));
-                    }
-                }
-            }
-            let root = fs::canonicalize(checked_path(&root)?).map_err(io_error)?;
-            if root.starts_with(&state) || state.starts_with(&root) {
-                return Err(InstallerError::OutsideRoot);
-            }
-            let legacy = FixtureLegacy::open(&root)?;
-            let target = CtlTarget::from_environment(&state, environment)?;
-            let direct = if !dry
-                && target_override.is_none()
-                && environment
-                    .get("THALA_DEPLOYMENT")
-                    .is_some_and(|v| v == "direct")
-            {
-                Some(super::direct_target::DirectTarget::from_environment(
-                    &state,
-                    environment,
-                )?)
-            } else {
-                None
+                    true,
+                ),
+                Command::Status | Command::Signoff { .. } => unreachable!(),
             };
-            let selected: &dyn InstallTargetPort = target_override.unwrap_or_else(|| {
-                direct
-                    .as_ref()
-                    .map_or(&target as &dyn InstallTargetPort, |d| d)
-            });
-            let mut engine = Engine {
-                state: state.clone(),
-                formal: None,
-                legacy_identity: Some(legacy.identity(&root)?),
-                legacy_root: Some(root),
-                legacy: &legacy,
-                target: selected,
-                sleep: std::thread::sleep,
-                now: monotonic_now,
-                kill_seq: environment
-                    .get("THALA_INSTALLER_KILL_SEQ")
-                    .and_then(|s| s.parse().ok()),
-                kill_point: environment.get("THALA_INSTALLER_KILL_POINT").cloned(),
-                out: Box::new(io::stdout()),
-            };
-            if abort {
-                engine.abort_locked()
+            let root = if root.is_absolute() {
+                root
             } else {
+                current_dir.join(root)
+            };
+            let state = checked_path(state)?;
+            // Read terminal state under the lock before touching the legacy root. A completed
+            // resume or repeated abort remains valid even after that root was removed.
+            let result = with_state_lock(&state, |_| {
+                let journal = state.join("journal.json");
                 if journal.try_exists().map_err(io_error)? {
                     let recorded: InstallerRunRecord = read_json(&journal)?;
-                    if journal_binds_root(&recorded) {
-                        engine.verify_target(&recorded)?;
-                        if let Some(progress) = &recorded.install_progress {
-                            if !dry
-                                && progress.deployment_sha256.is_some()
-                                && progress.deployment_sha256 != selected.deployment_identity()?
-                            {
-                                return Err(InstallerError::Adapter(
-                                    "部署身分與 journal 不符".into(),
-                                ));
-                            }
-                            if progress.container_started
-                                && progress.deployment_sha256.is_none()
-                                && direct.is_some()
-                            {
-                                return Err(InstallerError::Adapter(
-                                    "部署身分與 journal 不符".into(),
-                                ));
-                            }
+                    if !journal_binds_root(&recorded) {
+                        if abort && recorded.aborted || !abort && !recorded.aborted {
+                            return Ok(recorded);
+                        }
+                        if abort {
+                            return Err(InstallerError::Adapter("abort 只適用於 Stop".into()));
                         }
                     }
                 }
-                if target_override.is_none() && !dry {
-                    if let Some(direct) = &direct {
-                        direct.require_contract()?;
-                    } else {
-                        target.require_contract()?;
-                    }
+                let root = fs::canonicalize(checked_path(&root)?).map_err(io_error)?;
+                if root.starts_with(&state) || state.starts_with(&root) {
+                    return Err(InstallerError::OutsideRoot);
                 }
-                engine.execute_locked(recover, dry)
-            }
-        })?;
-        Ok(if result.stopped.is_some() && !result.aborted {
-            3
-        } else {
-            0
-        })
+                let legacy = FixtureLegacy::open(&root)?;
+                let target = CtlTarget::from_environment(&state, environment)?;
+                let direct = if !dry
+                    && target_override.is_none()
+                    && environment
+                        .get("THALA_DEPLOYMENT")
+                        .is_some_and(|v| v == "direct")
+                {
+                    Some(super::direct_target::DirectTarget::from_environment(
+                        &state,
+                        environment,
+                    )?)
+                } else {
+                    None
+                };
+                let selected: &dyn InstallTargetPort = target_override.unwrap_or_else(|| {
+                    direct
+                        .as_ref()
+                        .map_or(&target as &dyn InstallTargetPort, |d| d)
+                });
+                let mut engine = Engine {
+                    state: state.clone(),
+                    formal: None,
+                    legacy_identity: Some(legacy.identity(&root)?),
+                    legacy_root: Some(root),
+                    legacy: &legacy,
+                    target: selected,
+                    sleep: std::thread::sleep,
+                    now: monotonic_now,
+                    kill_seq: installer_kill_seq(environment),
+                    kill_point: installer_kill_point(environment),
+                    out: Box::new(io::stdout()),
+                };
+                if abort {
+                    engine.abort_locked()
+                } else {
+                    if journal.try_exists().map_err(io_error)? {
+                        let recorded: InstallerRunRecord = read_json(&journal)?;
+                        if journal_binds_root(&recorded) {
+                            engine.verify_target(&recorded)?;
+                            if let Some(progress) = &recorded.install_progress {
+                                if !dry
+                                    && progress.deployment_sha256.is_some()
+                                    && progress.deployment_sha256
+                                        != selected.deployment_identity()?
+                                {
+                                    return Err(InstallerError::Adapter(
+                                        "部署身分與 journal 不符".into(),
+                                    ));
+                                }
+                                if progress.container_started
+                                    && progress.deployment_sha256.is_none()
+                                    && direct.is_some()
+                                {
+                                    return Err(InstallerError::Adapter(
+                                        "部署身分與 journal 不符".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if target_override.is_none() && !dry {
+                        if let Some(direct) = &direct {
+                            direct.require_contract()?;
+                        } else {
+                            target.require_contract()?;
+                        }
+                    }
+                    engine.execute_locked(recover, dry)
+                }
+            })?;
+            Ok(if result.stopped.is_some() && !result.aborted {
+                3
+            } else {
+                0
+            })
+        }
+        #[cfg(all(feature = "replacement-install", not(feature = "test-support")))]
+        {
+            Err(InstallerError::Adapter("此產物只支援 cortex".into()))
+        }
     }
-    #[cfg(not(feature = "test-support"))]
+    #[cfg(not(any(feature = "test-support", feature = "replacement-install")))]
     {
         let _ = state;
         Err(InstallerError::Adapter(
@@ -1251,9 +1301,9 @@ fn dispatch_with_target(
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(feature = "test-support", feature = "replacement-install"))]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn dispatch_cortex(
+fn dispatch_cortex_inner(
     state: &Path,
     environment: &BTreeMap<String, String>,
     current_dir: &Path,
@@ -1320,10 +1370,8 @@ pub(super) fn dispatch_cortex(
             target,
             sleep: std::thread::sleep,
             now: monotonic_now,
-            kill_seq: environment
-                .get("THALA_INSTALLER_KILL_SEQ")
-                .and_then(|s| s.parse().ok()),
-            kill_point: environment.get("THALA_INSTALLER_KILL_POINT").cloned(),
+            kill_seq: installer_kill_seq(environment),
+            kill_point: installer_kill_point(environment),
             out: Box::new(io::stdout()),
         };
         engine.verify_state()?;
@@ -1346,9 +1394,67 @@ pub(super) fn dispatch_cortex(
 }
 
 #[cfg(feature = "test-support")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_cortex(
+    state: &Path,
+    environment: &BTreeMap<String, String>,
+    current_dir: &Path,
+    config_path: &Path,
+    recover: bool,
+    dry: bool,
+    abort: bool,
+    target_override: Option<&dyn InstallTargetPort>,
+    machine_id: &Path,
+    owner_uid: u32,
+    factory: &dyn Fn(super::cortex::CortexInstallConfigRecord, &Path) -> Box<dyn LegacyAdapterPort>,
+) -> Result<u8, InstallerError> {
+    dispatch_cortex_inner(
+        state,
+        environment,
+        current_dir,
+        config_path,
+        recover,
+        dry,
+        abort,
+        target_override,
+        machine_id,
+        owner_uid,
+        factory,
+    )
+}
+
+#[cfg(all(feature = "replacement-install", not(feature = "test-support")))]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_cortex_system(
+    state: &Path,
+    environment: &BTreeMap<String, String>,
+    current_dir: &Path,
+    config_path: &Path,
+    recover: bool,
+    dry: bool,
+    abort: bool,
+    target_override: Option<&dyn InstallTargetPort>,
+) -> Result<u8, InstallerError> {
+    dispatch_cortex_inner(
+        state,
+        environment,
+        current_dir,
+        config_path,
+        recover,
+        dry,
+        abort,
+        target_override,
+        Path::new("/etc/machine-id"),
+        crate::platform::unix::current_uid_gid().0,
+        &|config, journal| Box::new(system_cortex_legacy(config, journal)),
+    )
+}
+
+#[cfg(any(feature = "test-support", feature = "replacement-install"))]
 #[path = "target.rs"]
 pub(super) mod target;
-#[cfg(feature = "test-support")]
+#[cfg(any(feature = "test-support", feature = "replacement-install"))]
+#[allow(unused_imports)]
 pub(super) use target::CtlTarget;
 #[cfg(feature = "test-support")]
 pub fn run_fake_legacy(arguments: Vec<OsString>, current_dir: PathBuf, executable: PathBuf) -> u8 {

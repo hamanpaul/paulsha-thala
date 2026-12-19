@@ -46,7 +46,7 @@ fn journal_roundtrip_and_scopes() {
         DisableJournalPort::record_intent(&mut j, "same", "remove", original.clone()).unwrap();
         DisableJournalPort::record_intent(&mut j, "same", "remove", DisableOriginalRecord::None)
             .unwrap();
-        assert_eq!(j.original("same", "remove").unwrap(), Some(original));
+        assert_eq!(DisableJournalPort::original(&j, "same", "remove").unwrap(), Some(original));
         assert!(j.record_result("missing", "x", "x".into()).is_err());
         j.record_result("same", "remove", "done".into()).unwrap();
         assert!(DisableJournalPort::completed(&j, "same", "remove").unwrap());
@@ -77,7 +77,7 @@ fn journal_roundtrip_and_scopes() {
         ReplacementJournal::new(&mut loaded, InstallerItemScopeKind::Disable, &mut noop).unwrap();
     assert!(DisableJournalPort::completed(&j, "same", "remove").unwrap());
     assert_eq!(
-        j.original("same", "remove").unwrap(),
+        DisableJournalPort::original(&j, "same", "remove").unwrap(),
         Some(DisableOriginalRecord::Unit {
             enabled: true,
             active: false
@@ -98,7 +98,7 @@ fn rejects_missing_replacement_and_propagates_save_error() {
         Err("save failed".into())
     );
     assert_eq!(
-        j.original("x", "y").unwrap(),
+        DisableJournalPort::original(&j, "x", "y").unwrap(),
         Some(DisableOriginalRecord::None)
     );
 }
@@ -216,8 +216,8 @@ fn executors_match_memory_journals() {
     );
     assert_eq!(first.changes, second.changes);
     assert_eq!(
-        memory.original("copy", "restrict"),
-        journal.original("copy", "restrict")
+        DisableJournalPort::original(&memory, "copy", "restrict"),
+        DisableJournalPort::original(&journal, "copy", "restrict")
     );
     assert_eq!(
         DisableJournalPort::completed(&memory, "copy", "restrict"),
@@ -284,7 +284,7 @@ fn persistence_observes_each_write_and_rejections_do_not_persist() {
         DisableJournalPort::record_intent(&mut j, "item", "stop", original.clone()).unwrap();
         assert_eq!(snapshots.borrow().len(), 1);
         assert_eq!(snapshots.borrow()[0].replacement.as_ref().unwrap().item_original(&key(InstallerItemScopeKind::Disable, "stop")), Some(&serde_json::to_value(&original).unwrap()));
-        assert_eq!(j.original("item", "stop").unwrap(), Some(original));
+        assert_eq!(DisableJournalPort::original(&j, "item", "stop").unwrap(), Some(original));
         assert!(!DisableJournalPort::completed(&j, "item", "stop").unwrap());
         assert!(j.record_result("missing", "stop", "done".into()).is_err());
         assert_eq!(snapshots.borrow().len(), 1);

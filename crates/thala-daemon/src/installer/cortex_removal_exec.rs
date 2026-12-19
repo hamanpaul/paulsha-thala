@@ -8,12 +8,26 @@ pub trait RemovalJournalPort {
     fn completed(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String>;
     fn record_intent(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String>;
     fn record_completed(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String>;
+    /// 記錄意圖並保存刪除前的目錄身分；已有意圖時保留第一次的值。
+    fn record_intent_original(
+        &mut self,
+        id: &str,
+        action: &RemovalActionRecord,
+        original: serde_json::Value,
+    ) -> Result<(), String>;
+    /// 讀回意圖時保存的原始身分；舊版寫入的意圖沒有此值。
+    fn original(
+        &self,
+        id: &str,
+        action: &RemovalActionRecord,
+    ) -> Result<Option<serde_json::Value>, String>;
 }
 
 /// 測試用記憶體 journal；恢復權限與刪除各有獨立紀錄。
 #[derive(Default)]
 pub struct MemoryRemovalJournalRecord {
     entries: HashMap<(String, bool), bool>,
+    originals: HashMap<(String, bool), serde_json::Value>,
 }
 
 fn key(id: &str, action: &RemovalActionRecord) -> (String, bool) {
@@ -34,6 +48,25 @@ impl RemovalJournalPort for MemoryRemovalJournalRecord {
     fn record_completed(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String> {
         *self.entries.get_mut(&key(id, action)).ok_or("缺少意圖")? = true;
         Ok(())
+    }
+    fn record_intent_original(
+        &mut self,
+        id: &str,
+        action: &RemovalActionRecord,
+        original: serde_json::Value,
+    ) -> Result<(), String> {
+        if !self.entries.contains_key(&key(id, action)) {
+            self.entries.insert(key(id, action), false);
+            self.originals.insert(key(id, action), original);
+        }
+        Ok(())
+    }
+    fn original(
+        &self,
+        id: &str,
+        action: &RemovalActionRecord,
+    ) -> Result<Option<serde_json::Value>, String> {
+        Ok(self.originals.get(&key(id, action)).cloned())
     }
 }
 

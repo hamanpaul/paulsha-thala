@@ -111,6 +111,24 @@ impl RemovalJournalPort for ReplacementJournal<'_> {
     fn record_completed(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String> {
         self.write_result(&self.key(id, removal_step(action)), "completed".into())
     }
+    fn record_intent_original(
+        &mut self,
+        id: &str,
+        action: &RemovalActionRecord,
+        original: serde_json::Value,
+    ) -> Result<(), String> {
+        self.write_intent(self.key(id, removal_step(action)), Some(original))
+    }
+    fn original(
+        &self,
+        id: &str,
+        action: &RemovalActionRecord,
+    ) -> Result<Option<serde_json::Value>, String> {
+        Ok(self
+            .replacement()
+            .item_original(&self.key(id, removal_step(action)))
+            .cloned())
+    }
 }
 
 /// 從同一份持久 journal 讀取與更新操作紀錄。
@@ -191,6 +209,25 @@ impl RemovalJournalPort for FileReplacementJournal {
     fn record_completed(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String> {
         self.with_journal(Self::removal_scope(id), |journal| {
             RemovalJournalPort::record_completed(journal, id, action)
+        })
+    }
+    fn record_intent_original(
+        &mut self,
+        id: &str,
+        action: &RemovalActionRecord,
+        original: serde_json::Value,
+    ) -> Result<(), String> {
+        self.with_journal(Self::removal_scope(id), |journal| {
+            RemovalJournalPort::record_intent_original(journal, id, action, original)
+        })
+    }
+    fn original(
+        &self,
+        id: &str,
+        action: &RemovalActionRecord,
+    ) -> Result<Option<serde_json::Value>, String> {
+        self.with_journal(Self::removal_scope(id), |journal| {
+            RemovalJournalPort::original(journal, id, action)
         })
     }
 }

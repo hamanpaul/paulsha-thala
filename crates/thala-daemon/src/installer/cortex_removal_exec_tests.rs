@@ -343,6 +343,23 @@ fn journal_failure_prevents_mutation_and_later_steps() {
         fn record_completed(&mut self, _: &str, _: &RemovalActionRecord) -> Result<(), String> {
             panic!("no intent")
         }
+        fn record_intent_original(
+            &mut self,
+            id: &str,
+            action: &RemovalActionRecord,
+            original: serde_json::Value,
+        ) -> Result<(), String> {
+            let _ = (id, action, original);
+            Err("interrupted".into())
+        }
+        fn original(
+            &self,
+            id: &str,
+            action: &RemovalActionRecord,
+        ) -> Result<Option<serde_json::Value>, String> {
+            let _ = (id, action);
+            Ok(None)
+        }
     }
     let temp = tempfile::tempdir().unwrap();
     let a = temp.path().join("a");
@@ -508,6 +525,26 @@ fn interruption_after_intent_and_after_operation_resumes() {
                 return Err("interrupted".into());
             }
             self.inner.record_completed(id, action)
+        }
+        fn record_intent_original(
+            &mut self,
+            id: &str,
+            action: &RemovalActionRecord,
+            original: serde_json::Value,
+        ) -> Result<(), String> {
+            self.inner.record_intent_original(id, action, original)?;
+            if !self.after_operation && !self.fired {
+                self.fired = true;
+                return Err("interrupted".into());
+            }
+            Ok(())
+        }
+        fn original(
+            &self,
+            id: &str,
+            action: &RemovalActionRecord,
+        ) -> Result<Option<serde_json::Value>, String> {
+            self.inner.original(id, action)
         }
     }
     for after_operation in [false, true] {

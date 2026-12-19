@@ -303,6 +303,17 @@ fn worktree_facts(
     ))
 }
 
+fn synthetic_clone_facts(
+    item: &super::cortex_git::GitCloneRecord,
+) -> super::cortex_git::CloneFacts {
+    super::cortex_git::CloneFacts {
+        path_fields: Some(vec![item.field.clone()]),
+        heads: Some(vec![]),
+        status_empty: Some(true),
+        stash_count: Some(0),
+    }
+}
+
 fn clone_facts(
     port: &dyn GitPort,
     record: &super::cortex_git::GitRecord,
@@ -376,6 +387,62 @@ fn clone_facts(
     })
 }
 
+/// 刪除目錄前持久化的身分：device、inode 與子項目名稱清單。
+fn directory_original(device: u64, inode: u64, names: &[String]) -> serde_json::Value {
+    serde_json::json!({
+        "device": device,
+        "inode": inode,
+        "children": names,
+    })
+}
+
+/// 續跑刪到一半的目錄：以 journal 保存的 original 核對身分，再以原清單續刪。
+fn resume_directory_removal(
+    root: &super::rooted::Root,
+    name: &str,
+    id: &str,
+    journal: &mut dyn super::cortex_removal_exec::RemovalJournalPort,
+) -> Result<(), String> {
+    use super::cortex_removal::RemovalActionRecord;
+    let action = RemovalActionRecord::Remove;
+    let original = journal
+        .original(id, &action)?
+        .ok_or("目錄刪除意圖缺少原始身分，不續刪")?;
+    let field = |key: &str| original.get(key).and_then(serde_json::Value::as_u64);
+    let (device, inode) = (
+        field("device").ok_or("原始身分缺少 device")?,
+        field("inode").ok_or("原始身分缺少 inode")?,
+    );
+    let listed = original
+        .get("children")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("原始身分缺少子項目清單")?
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("原始子項目清單不是字串")?;
+    let directory = root
+        .observe(name, true)
+        .map_err(|e| e.to_string())?
+        .ok_or("目錄不存在")?;
+    if directory.kind != super::rooted::RootedEntryKind::Directory
+        || directory.device != device
+        || directory.inode != inode
+    {
+        return Err("目錄身分與原紀錄不同".into());
+    }
+    for child in directory.children.ok_or("缺少目錄項目")? {
+        let child = child
+            .into_string()
+            .map_err(|_| "子項目不是 UTF-8".to_owned())?;
+        if !listed.contains(&child) {
+            return Err("目錄出現原清單外的子項目".into());
+        }
+    }
+    root.remove_inventory_dir(name, device, inode, &listed)
+        .map_err(|e| e.to_string())
+}
+
 /// 依固定清單執行條件式 Git 清理。
 pub fn execute_git(
     port: &dyn GitPort,
@@ -414,6 +481,7 @@ pub fn execute_git(
     }
     let mut worktrees = Vec::new();
     let mut directories = std::collections::HashMap::new();
+    let mut resuming_metadata = std::collections::HashSet::new();
     for item in &record.worktrees {
         let id = format!("git:remove_metadata:{}", item.id);
         let path = Path::new(&item.common_dir)
@@ -423,7 +491,11 @@ pub fn execute_git(
             .pop()
             .ok_or("缺少登記觀察")??;
         let intent = journal.intent(&id, &action)?;
-        if absent && intent {
+        let half_removed = !absent && intent && !journal.completed(&id, &action)?;
+        if half_removed {
+            resuming_metadata.insert(item.id.clone());
+        }
+        if (absent && intent) || half_removed {
             worktrees.push(super::cortex_git::GitWorktreeFacts {
                 id: item.id.clone(),
                 head_oid: Some(item.head_oid.clone()),
@@ -441,6 +513,7 @@ pub fn execute_git(
     }
     let mut clones = Vec::new();
     let mut clone_directories = std::collections::HashMap::new();
+    let mut resuming_clones = std::collections::HashSet::new();
     for item in &record.clones {
         let path = Path::new(&item.path);
         let parent = path.parent().ok_or("clone 路徑錯誤")?;
@@ -458,8 +531,14 @@ pub fn execute_git(
             if directory.kind != super::rooted::RootedEntryKind::Directory {
                 return Err("clone 不是目錄".into());
             }
-            clone_directories.insert(item.id.clone(), directory);
-            clone_facts(port, record, item)?
+            if journal.intent(&id, &action)? {
+                // 目錄刪到一半：不對半刪目錄執行 git，給合成事實，刪除階段以 original 核對。
+                resuming_clones.insert(item.id.clone());
+                synthetic_clone_facts(item)
+            } else {
+                clone_directories.insert(item.id.clone(), directory);
+                clone_facts(port, record, item)?
+            }
         } else if journal.intent(&id, &action)? {
             super::cortex_git::CloneFacts {
                 path_fields: Some(vec![item.field.clone()]),
@@ -496,6 +575,11 @@ pub fn execute_git(
                 .file_name()
                 .and_then(|s| s.to_str())
                 .ok_or("clone 路徑錯誤")?;
+            if resuming_clones.contains(&item.id) {
+                resume_directory_removal(&root, name, &id, journal)?;
+                journal.record_completed(&id, &action)?;
+                continue;
+            }
             let Some(expected) = clone_directories.get(&item.id) else {
                 if root
                     .observe(name, true)
@@ -547,7 +631,11 @@ pub fn execute_git(
                 .into_iter()
                 .map(|n| n.into_string().map_err(|_| "子項目不是 UTF-8".to_owned()))
                 .collect::<Result<Vec<_>, _>>()?;
-            journal.record_intent(&id, &action)?;
+            journal.record_intent_original(
+                &id,
+                &action,
+                directory_original(expected.device, expected.inode, &names),
+            )?;
             root.remove_inventory_dir(name, expected.device, expected.inode, &names)
                 .map_err(|e| e.to_string())?;
             journal.record_completed(&id, &action)?;
@@ -560,6 +648,13 @@ pub fn execute_git(
                 .find(|item| item.id == operation.id)
                 .ok_or("登記不存在")?;
             let id = format!("git:remove_metadata:{}", item.id);
+            if resuming_metadata.contains(&item.id) {
+                let root = Root::open(&Path::new(&item.common_dir).join("worktrees"))
+                    .map_err(|e| e.to_string())?;
+                resume_directory_removal(&root, &item.metadata, &id, journal)?;
+                journal.record_completed(&id, &action)?;
+                continue;
+            }
             if !directories.contains_key(&item.id) {
                 let path = Path::new(&item.common_dir)
                     .join("worktrees")
@@ -597,7 +692,11 @@ pub fn execute_git(
                 .collect::<Result<Vec<_>, _>>()?;
             let root = Root::open(&Path::new(&item.common_dir).join("worktrees"))
                 .map_err(|e| e.to_string())?;
-            journal.record_intent(&id, &action)?;
+            journal.record_intent_original(
+                &id,
+                &action,
+                directory_original(expected.device, expected.inode, &names),
+            )?;
             root.remove_inventory_dir(&item.metadata, expected.device, expected.inode, &names)
                 .map_err(|e| e.to_string())?;
             journal.record_completed(&id, &action)?;

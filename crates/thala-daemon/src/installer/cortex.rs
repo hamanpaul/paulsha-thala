@@ -9,7 +9,9 @@ use super::cortex_disable_exec::{
     execute_disable, restore, verify_disabled, DisableJournalPort, HostOpsPort,
 };
 use super::cortex_git::GitRecord;
+use super::cortex_git_exec::{verify_git_absent, GitPort};
 use super::cortex_inventory::InventoryDocumentRecord;
+use super::cortex_removal_exec::{verify_absent_items, RemovalJournalPort, TrackedFilesPort};
 use super::cortex_writers::{
     detect_process_writers, detect_systemd_writers, scan_legacy_roots, CortexAuthorityRef,
     WriterProbePort,
@@ -54,15 +56,24 @@ impl CortexAdapterConfigRecord {
 
 /// 停用作業的可替換介面；還原後重新停用須由呼叫端建立新 journal 範圍。
 #[allow(dead_code)] // D1-6 接線前僅供測試建構。
-pub(crate) struct CortexLegacy<H, W, J> {
+pub(crate) struct CortexLegacy<H, W, J, G, T, R> {
     pub config: CortexAdapterConfigRecord,
     pub host: RefCell<H>,
     pub writer: W,
     pub journal: RefCell<J>,
+    pub git: G,
+    pub tracked: T,
+    pub removal_journal: RefCell<R>,
 }
 
-impl<H: HostOpsPort, W: WriterProbePort, J: DisableJournalPort> LegacyAdapterPort
-    for CortexLegacy<H, W, J>
+impl<
+        H: HostOpsPort,
+        W: WriterProbePort,
+        J: DisableJournalPort,
+        G: GitPort,
+        T: TrackedFilesPort,
+        R: RemovalJournalPort,
+    > LegacyAdapterPort for CortexLegacy<H, W, J, G, T, R>
 {
     fn disable_entrypoints(&self) -> Result<(), InstallerError> {
         execute_disable(
@@ -192,7 +203,31 @@ impl<H: HostOpsPort, W: WriterProbePort, J: DisableJournalPort> LegacyAdapterPor
         Err(InstallerError::Adapter("由 d1adapter-c2 接線".into()))
     }
     fn verify_absent(&self) -> Result<bool, InstallerError> {
-        Err(InstallerError::Adapter("由 d1adapter-c2 接線".into()))
+        let inventory = super::cortex_inventory::build_executable(&self.config.inventory)
+            .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
+        let paths: Vec<_> = inventory
+            .entries
+            .iter()
+            .map(|item| {
+                let path = &item.entry().path;
+                path.strip_prefix("~/")
+                    .map_or_else(|| PathBuf::from(path), |p| self.config.home.join(p))
+            })
+            .collect();
+        let git = verify_git_absent(&self.git, &self.config.git);
+        let mut absent = true;
+        for result in verify_absent_items(&paths)
+            .into_iter()
+            .chain(git.refs)
+            .chain(git.worktrees)
+            .chain(git.clones)
+        {
+            absent &= result.map_err(InstallerError::Adapter)?;
+        }
+        for (_, can_restart) in self.writers_can_restart()? {
+            absent &= !can_restart;
+        }
+        Ok(absent)
     }
     fn reenable_entrypoints(&self) -> Result<(), InstallerError> {
         restore(

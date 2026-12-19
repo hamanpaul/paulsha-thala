@@ -3,7 +3,9 @@ use super::{
     cortex_disable::{DisableEntryKind, DisableEntryRecord, DisableInventoryRecord},
     cortex_disable_exec::*,
     cortex_git::GitRecord,
+    cortex_git_exec::CommandGitPort,
     cortex_inventory::{EntrypointDisableRecord, InventoryDocumentRecord},
+    cortex_removal_exec::{GitTrackedFilesPort, MemoryRemovalJournalRecord},
     cortex_writers::WriterProbePort,
     LegacyAdapterPort,
 };
@@ -120,7 +122,14 @@ impl WriterProbePort for FakeWriter {
         Ok(String::new())
     }
 }
-fn adapter() -> CortexLegacy<FakeHost, FakeWriter, MemoryDisableJournalRecord> {
+fn adapter() -> CortexLegacy<
+    FakeHost,
+    FakeWriter,
+    MemoryDisableJournalRecord,
+    CommandGitPort,
+    GitTrackedFilesPort,
+    MemoryRemovalJournalRecord,
+> {
     CortexLegacy {
         config: CortexAdapterConfigRecord {
             home: PathBuf::from("/synthetic"),
@@ -173,6 +182,9 @@ fn adapter() -> CortexLegacy<FakeHost, FakeWriter, MemoryDisableJournalRecord> {
         }),
         writer: FakeWriter::default(),
         journal: RefCell::new(MemoryDisableJournalRecord::default()),
+        git: CommandGitPort,
+        tracked: GitTrackedFilesPort,
+        removal_journal: RefCell::new(MemoryRemovalJournalRecord::default()),
     }
 }
 #[test]
@@ -205,7 +217,7 @@ fn process_restart_sources_and_unwired_methods() {
     }
     assert!(a.authority_scan().is_err());
     assert!(a.remove_all().is_err());
-    assert!(a.verify_absent().is_err());
+    assert!(!a.verify_absent().unwrap());
     assert!(!a.shutdown_acknowledged(0).unwrap());
 }
 #[test]
@@ -357,4 +369,11 @@ fn expected_absent_root_refuses_scan() {
     a.config.absent_roots.push(dir.path().to_path_buf());
     let error = format!("{:?}", a.authority_scan().unwrap_err());
     assert!(error.contains("預期不存在"), "{error}");
+}
+
+#[test]
+fn empty_inventory_is_absent_after_disabling() {
+    let a = adapter();
+    a.host.borrow_mut().mode = 0;
+    assert!(a.verify_absent().unwrap());
 }

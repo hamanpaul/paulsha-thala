@@ -171,3 +171,54 @@ fn file_journal_persists_scoped_items_across_instances() {
         .completed("git:ref:one", &RemovalActionRecord::Remove)
         .unwrap());
 }
+
+#[test]
+fn cortex_binding_uses_injected_host_identity_and_exact_state_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let machine_id = temp.path().join("machine-id");
+    fs::write(&machine_id, "  synthetic-host\n").unwrap();
+    let home = temp.path().join("resident");
+    let binding = host::cortex_binding(
+        "a".repeat(64),
+        "source-tree",
+        &machine_id,
+        42,
+        &home,
+        "instance",
+        "b".repeat(64),
+    )
+    .unwrap();
+    assert_eq!(binding.adapter_kind, "cortex");
+    assert_eq!(binding.fixed_list_sha256, "a".repeat(64));
+    assert_eq!(binding.source_tree, "source-tree");
+    assert_eq!(binding.host_id, "synthetic-host");
+    assert_eq!(binding.owner_uid, 42);
+    assert_eq!(binding.home, home.to_str().unwrap());
+    assert_eq!(
+        binding.state_dir,
+        home.join(".local/state/thala-installer/instance")
+            .to_str()
+            .unwrap()
+    );
+    assert_eq!(binding.deployment_sha256, "b".repeat(64));
+    assert!(host::cortex_binding(
+        "a".repeat(64),
+        "tree",
+        &temp.path().join("missing"),
+        42,
+        &home,
+        "instance",
+        "b".repeat(64)
+    )
+    .is_err());
+    assert!(host::cortex_binding(
+        "a".repeat(64),
+        "tree",
+        &machine_id,
+        42,
+        &home,
+        "../escape",
+        "b".repeat(64)
+    )
+    .is_err());
+}

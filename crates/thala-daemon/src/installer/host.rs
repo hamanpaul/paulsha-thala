@@ -82,6 +82,46 @@ pub(super) fn read_cortex_config(
     let config = serde_json::from_slice(&bytes).map_err(io_error)?;
     Ok((config, format!("{:x}", Sha256::digest(&bytes))))
 }
+#[cfg(feature = "test-support")]
+#[allow(dead_code)]
+pub(super) fn cortex_binding(
+    fixed_list_sha256: String,
+    source_tree: &str,
+    machine_id: &Path,
+    owner_uid: u32,
+    home: &Path,
+    instance: &str,
+    deployment_sha256: String,
+) -> Result<InstallerBindingRecord, InstallerError> {
+    let mut components = Path::new(instance).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(io_error("instance 必須是單一目錄名稱"));
+    }
+    checked_path(home)?;
+    let host_id = fs::read_to_string(machine_id).map_err(io_error)?;
+    let host_id = host_id.trim();
+    if host_id.is_empty() {
+        return Err(io_error("machine-id 不可為空"));
+    }
+    let state_dir = home.join(".local/state/thala-installer").join(instance);
+    let path_string = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| io_error("路徑不是 UTF-8"))
+    };
+    Ok(InstallerBindingRecord {
+        adapter_kind: "cortex".into(),
+        fixed_list_sha256,
+        source_tree: source_tree.into(),
+        host_id: host_id.into(),
+        owner_uid,
+        home: path_string(home)?,
+        state_dir: path_string(&state_dir)?,
+        deployment_sha256,
+    })
+}
 pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), InstallerError> {
     checked_path(path)?;
     let parent = path.parent().ok_or(InstallerError::OutsideRoot)?;

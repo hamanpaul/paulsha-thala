@@ -686,7 +686,7 @@ fn clone_execution_rechecks_clean_reachable_and_stash() {
     use super::cortex_git::{GitCloneRecord, GitRecord};
     use super::cortex_git_exec::execute_git;
     use super::cortex_removal_exec::MemoryRemovalJournalRecord;
-    for change in ["clean", "dirty", "commit", "stash"] {
+    for change in ["clean", "dirty", "commit", "stash", "reachable"] {
         let dir = tempfile::tempdir().unwrap();
         let main = dir.path().join("main");
         let clone = dir.path().join("clone");
@@ -744,21 +744,92 @@ fn clone_execution_rechecks_clean_reachable_and_stash() {
                 value: clone.to_str().unwrap().into(),
             }],
         };
-        match change {
-            "dirty" => std::fs::write(clone.join("new"), "data").unwrap(),
-            "commit" => run(&clone, &["commit", "--allow-empty", "-qm", "new"]),
-            "stash" => {
-                std::fs::write(clone.join("new"), "data").unwrap();
-                run(&clone, &["stash", "push", "-u", "-q"]);
-            }
-            _ => (),
+        struct ChangeBeforeSecondObservation<'a> {
+            calls: std::cell::Cell<usize>,
+            change: &'a str,
+            main: &'a std::path::Path,
         }
+        impl GitPort for ChangeBeforeSecondObservation<'_> {
+            fn ref_oid(&self, p: &std::path::Path, n: &str) -> Result<Option<String>, String> {
+                CommandGitPort.ref_oid(p, n)
+            }
+            fn delete_ref(&self, p: &std::path::Path, n: &str, o: &str) -> Result<(), String> {
+                CommandGitPort.delete_ref(p, n, o)
+            }
+            fn worktrees(&self, p: &std::path::Path) -> Result<Vec<String>, String> {
+                CommandGitPort.worktrees(p)
+            }
+            fn heads(&self, p: &std::path::Path) -> Result<Vec<(String, String)>, String> {
+                let calls = self.calls.get() + 1;
+                self.calls.set(calls);
+                if calls == 2 {
+                    let run = |repo: &std::path::Path, args: &[&str]| {
+                        let status = Command::new("git")
+                            .env_remove("GIT_OBJECT_DIRECTORY")
+                            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                            .arg("-C")
+                            .arg(repo)
+                            .args(args)
+                            .env("GIT_CONFIG_NOSYSTEM", "1")
+                            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                            .env("GIT_AUTHOR_NAME", "fixture")
+                            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+                            .env("GIT_COMMITTER_NAME", "fixture")
+                            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+                            .status()
+                            .unwrap();
+                        assert!(status.success());
+                    };
+                    match self.change {
+                        "dirty" => std::fs::write(p.join("new"), "data").unwrap(),
+                        "commit" => run(p, &["commit", "--allow-empty", "-qm", "new"]),
+                        "stash" => {
+                            std::fs::write(p.join("new"), "data").unwrap();
+                            run(p, &["stash", "push", "-u", "-q"]);
+                        }
+                        "reachable" => {
+                            run(self.main, &["commit", "--allow-empty", "-qm", "new"]);
+                            run(p, &["pull", "-q", "--ff-only"]);
+                        }
+                        _ => (),
+                    }
+                }
+                CommandGitPort.heads(p)
+            }
+            fn status_empty(&self, p: &std::path::Path) -> Result<bool, String> {
+                CommandGitPort.status_empty(p)
+            }
+            fn stash_count(&self, p: &std::path::Path) -> Result<usize, String> {
+                CommandGitPort.stash_count(p)
+            }
+            fn clone_unreachable_count(
+                &self,
+                p: &std::path::Path,
+                o: &str,
+            ) -> Result<usize, String> {
+                CommandGitPort.clone_unreachable_count(p, o)
+            }
+            fn main_unreachable_count(
+                &self,
+                p: &std::path::Path,
+                o: &str,
+                e: &[String],
+            ) -> Result<usize, String> {
+                CommandGitPort.main_unreachable_count(p, o, e)
+            }
+        }
+        let port = ChangeBeforeSecondObservation {
+            calls: std::cell::Cell::new(0),
+            change,
+            main: &main,
+        };
         let result = execute_git(
-            &CommandGitPort,
+            &port,
             &record,
             &[],
             &mut MemoryRemovalJournalRecord::default(),
         );
+        assert_eq!(port.calls.get(), 2);
         assert_eq!(result.is_ok(), change == "clean", "{change}: {result:?}");
         assert_eq!(clone.exists(), change != "clean");
     }

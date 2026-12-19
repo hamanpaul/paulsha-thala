@@ -850,7 +850,7 @@ pub(super) fn observe_restart(
 }
 
 #[derive(Parser)]
-#[command(name = "thala-installer", about = "C9 host installer（M4 僅 fixture）")]
+#[command(name = "thala-installer", about = "C9 host installer")]
 pub(super) struct Cli {
     #[arg(long)]
     list_adapters: bool,
@@ -957,7 +957,7 @@ fn run_cli_inner(
         println!(
             "{}",
             if cfg!(feature = "test-support") {
-                "fixture"
+                "fixture\ncortex"
             } else {
                 "M4 無正式 legacy adapter（M6）"
             }
@@ -1054,6 +1054,40 @@ fn dispatch_with_target(
     }
     #[cfg(feature = "test-support")]
     {
+        let cortex = match &command {
+            Command::Run {
+                legacy,
+                config,
+                dry_run,
+                ..
+            } if legacy == "cortex" => Some((config.as_ref(), false, *dry_run, false)),
+            Command::Resume {
+                config: Some(config),
+                recover,
+                ..
+            } => Some((Some(config), *recover, false, false)),
+            Command::Abort {
+                config: Some(config),
+                ..
+            } => Some((Some(config), false, false, true)),
+            _ => None,
+        };
+        if let Some((config, recover, dry, abort)) = cortex {
+            let config = config.ok_or_else(|| io_error("缺少 config"))?;
+            return dispatch_cortex(
+                state,
+                environment,
+                current_dir,
+                config,
+                recover,
+                dry,
+                abort,
+                target_override,
+                Path::new("/etc/machine-id"),
+                crate::platform::unix::current_uid_gid().0,
+                &|config, journal| Box::new(system_cortex_legacy(config, journal)),
+            );
+        }
         let (root, recover, dry, abort) = match command {
             Command::Run {
                 legacy,
@@ -1202,6 +1236,91 @@ fn dispatch_with_target(
             "M4 無正式 legacy adapter（M6）".into(),
         ))
     }
+}
+
+#[cfg(feature = "test-support")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_cortex(
+    state: &Path,
+    environment: &BTreeMap<String, String>,
+    current_dir: &Path,
+    config_path: &Path,
+    recover: bool,
+    dry: bool,
+    abort: bool,
+    target_override: Option<&dyn InstallTargetPort>,
+    machine_id: &Path,
+    owner_uid: u32,
+    factory: &dyn Fn(super::cortex::CortexInstallConfigRecord, &Path) -> Box<dyn LegacyAdapterPort>,
+) -> Result<u8, InstallerError> {
+    if environment.get("THALA_DEPLOYMENT").map(String::as_str) != Some("direct") {
+        return Err(io_error("cortex 必須使用 direct 部署"));
+    }
+    let config_path = if config_path.is_absolute() {
+        config_path.to_path_buf()
+    } else {
+        current_dir.join(config_path)
+    };
+    let (config, digest) = read_cortex_config(&config_path)?;
+    let state = checked_path(state)?;
+    let direct = if target_override.is_none() {
+        Some(super::direct_target::DirectTarget::from_environment(
+            &state,
+            environment,
+        )?)
+    } else {
+        None
+    };
+    let target: &dyn InstallTargetPort = match target_override {
+        Some(target) => target,
+        None => direct.as_ref().unwrap(),
+    };
+    let deployment = target
+        .deployment_identity()?
+        .ok_or_else(|| io_error("缺少部署身分"))?;
+    let binding = cortex_binding(
+        digest,
+        option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown"),
+        machine_id,
+        owner_uid,
+        &config.adapter.home,
+        &config.instance,
+        deployment,
+    )?;
+    with_state_lock(&state, |_| {
+        let legacy = factory(config, &state.join("journal.json"));
+        let mut engine = Engine {
+            state: state.clone(),
+            formal: Some(binding),
+            legacy_root: None,
+            legacy_identity: None,
+            legacy: legacy.as_ref(),
+            target,
+            sleep: std::thread::sleep,
+            now: monotonic_now,
+            kill_seq: environment
+                .get("THALA_INSTALLER_KILL_SEQ")
+                .and_then(|s| s.parse().ok()),
+            kill_point: environment.get("THALA_INSTALLER_KILL_POINT").cloned(),
+            out: Box::new(io::stdout()),
+        };
+        engine.verify_state()?;
+        if let Some(direct) = &direct {
+            if !dry && !abort {
+                direct.require_contract()?;
+            }
+        }
+        let run = if abort {
+            engine.abort_locked()?
+        } else {
+            engine.execute_locked(recover, dry)?
+        };
+        Ok(if run.stopped.is_some() && !run.aborted {
+            3
+        } else {
+            0
+        })
+    })
 }
 
 #[cfg(feature = "test-support")]

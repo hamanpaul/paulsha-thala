@@ -366,3 +366,123 @@ fn cortex_cli_requires_the_matching_source() {
         assert!(Cli::try_parse_from(args).is_err());
     }
 }
+
+#[test]
+fn cortex_dispatch_rejects_non_direct_deployment() {
+    let temp = tempfile::tempdir().unwrap();
+    let result = host::dispatch(
+        host::Command::Run {
+            legacy: "cortex".into(),
+            legacy_root: None,
+            config: Some(temp.path().join("config.json")),
+            dry_run: false,
+        },
+        temp.path(),
+        &Default::default(),
+        temp.path(),
+    );
+    assert!(result.unwrap_err().to_string().contains("direct"));
+}
+
+struct IdentityTarget;
+impl InstallTargetPort for IdentityTarget {
+    fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(Some("b".repeat(64)))
+    }
+    fn install(&self, _: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
+        panic!("unexpected target call")
+    }
+    fn seed_repo(&self) -> Result<(), InstallerError> {
+        panic!("unexpected target call")
+    }
+    fn initialize_clean_state(&self) -> Result<(), InstallerError> {
+        panic!("unexpected target call")
+    }
+    fn doctor_clean(&self) -> Result<bool, InstallerError> {
+        panic!("unexpected target call")
+    }
+    fn health(&self) -> Result<bool, InstallerError> {
+        panic!("unexpected target call")
+    }
+    fn submit_smoke(&self, _: &InstallProgressRecord) -> Result<(), InstallerError> {
+        panic!("unexpected target call")
+    }
+    fn smoke_done(&self, _: &InstallProgressRecord) -> Result<bool, InstallerError> {
+        panic!("unexpected target call")
+    }
+    fn enable_intake(&self) -> Result<(), InstallerError> {
+        panic!("unexpected target call")
+    }
+}
+
+struct NoCalls;
+impl LegacyAdapterPort for NoCalls {
+    fn disable_entrypoints(&self) -> Result<(), InstallerError> {
+        panic!("unexpected port call")
+    }
+    fn probe_surfaces(&self) -> Result<Vec<(String, bool)>, InstallerError> {
+        panic!("unexpected port call")
+    }
+    fn stop_and_disable(&self) -> Result<(), InstallerError> {
+        panic!("unexpected port call")
+    }
+    fn shutdown_acknowledged(&self, _: u64) -> Result<bool, InstallerError> {
+        panic!("unexpected port call")
+    }
+    fn authority_scan(&self) -> Result<LegacyScanRecord, InstallerError> {
+        panic!("unexpected port call")
+    }
+    fn writers_can_restart(&self) -> Result<Vec<(String, bool)>, InstallerError> {
+        panic!("unexpected port call")
+    }
+    fn remove_all(&self) -> Result<(), InstallerError> {
+        panic!("unexpected port call")
+    }
+    fn verify_absent(&self) -> Result<bool, InstallerError> {
+        panic!("unexpected port call")
+    }
+    fn reenable_entrypoints(&self) -> Result<(), InstallerError> {
+        panic!("unexpected port call")
+    }
+    fn restart_period_secs(&self) -> u64 {
+        panic!("unexpected port call")
+    }
+}
+
+#[test]
+fn cortex_dispatch_rejects_wrong_state_and_missing_signoffs_before_port_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = sample_config();
+    config.adapter.home = temp.path().join("resident");
+    let state = config
+        .adapter
+        .home
+        .join(".local/state/thala-installer/test");
+    fs::create_dir_all(&state).unwrap();
+    let wrong_state = temp.path().join("wrong");
+    fs::create_dir(&wrong_state).unwrap();
+    let path = temp.path().join("config.json");
+    fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let machine = temp.path().join("machine-id");
+    fs::write(&machine, "test-host\n").unwrap();
+    let env = [("THALA_DEPLOYMENT".into(), "direct".into())]
+        .into_iter()
+        .collect();
+    let factory = |_, _: &Path| -> Box<dyn LegacyAdapterPort> { Box::new(NoCalls) };
+    for candidate in [&wrong_state, &state] {
+        let result = host::dispatch_cortex(
+            candidate,
+            &env,
+            temp.path(),
+            &path,
+            false,
+            false,
+            false,
+            Some(&IdentityTarget),
+            &machine,
+            42,
+            &factory,
+        );
+        assert!(result.is_err());
+    }
+}

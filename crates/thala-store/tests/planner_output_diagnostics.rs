@@ -20,3 +20,24 @@ fn diagnostic_paths_are_checked_by_database() {
         assert!(conn.execute("INSERT INTO planner_output_diagnostics(job_id,attempt,path,recorded_seq) VALUES ('invalid',1,?1,100)", [path]).is_err(), "accepted {path:?}");
     }
 }
+
+#[test]
+fn diagnostic_is_read_by_job_and_attempt() {
+    let conn = connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    conn.execute(
+        "INSERT INTO planner_output_diagnostics VALUES ('job-1', 1, '/tasks/3/done', 7)",
+        [],
+    )
+    .unwrap();
+    let job = thala_domain::job::JobRef {
+        job: "job-1".into(),
+        attempt: 1,
+    };
+    assert_eq!(
+        thala_store::facts::planner_output_diagnostic(&conn, &job)
+            .unwrap()
+            .as_deref(),
+        Some("/tasks/3/done")
+    );
+}

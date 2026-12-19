@@ -202,6 +202,18 @@ fn scenario_inventory_and_all_docker_arguments() {
     missing["git_refs"] = serde_json::json!([]);
     std::fs::write(&scenario, missing.to_string()).unwrap();
     assert!(p.expected_refs().unwrap_err().contains("缺少 git ref"));
+    let mut without_minimum = inventory.clone();
+    without_minimum["min_retain_until_unix"] = serde_json::Value::Null;
+    std::fs::write(&scenario, without_minimum.to_string()).unwrap();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    let before = now();
+    let minimum = p.min_retain_until_unix().unwrap();
+    assert!((before..=now()).contains(&minimum));
     std::fs::write(&scenario, "invalid").unwrap();
     assert!(p.facts().unwrap_err().contains("inventory 格式錯誤"));
 }

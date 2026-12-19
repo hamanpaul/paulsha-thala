@@ -333,3 +333,72 @@ fn doctor_redacts_unlocatable_planner_output_and_closed_claim() {
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap().unwrap();
 }
+
+#[test]
+fn retry_prompt_uses_only_latest_collected_attempt_in_its_stage() {
+    for scenario in ["completed", "failed_without_diagnostic", "other_stage"] {
+        let fixture = Planner::new();
+        let terminal_path = Path::new(&fixture.config.paths.runtime_root)
+            .join(format!(
+                "job-{}@{}",
+                fixture.job.r#ref.job, fixture.job.r#ref.attempt
+            ))
+            .join("terminal.json");
+        let mut terminal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&terminal_path).unwrap()).unwrap();
+        terminal["payload"]["tasks"] = serde_json::json!([{"text": "test"}]);
+        fs::write(terminal_path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+        fixture.core_until(|_| {
+            thala_store::facts::load_jobs(&fixture.connection, &fixture.plan.claim)
+                .unwrap()
+                .iter()
+                .any(|job| job.persona == Persona::Planner && job.r#ref != fixture.job.r#ref)
+        });
+        let retry = thala_store::facts::load_jobs(&fixture.connection, &fixture.plan.claim)
+            .unwrap()
+            .into_iter()
+            .find(|job| job.persona == Persona::Planner && job.r#ref != fixture.job.r#ref)
+            .unwrap();
+        let db = &fixture.connection;
+        let original = fixture.job.r#ref.job.as_ref();
+        let stage = if scenario == "other_stage" {
+            "synthetic-other-stage"
+        } else {
+            fixture.job.stage.as_ref()
+        };
+        db.execute("INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,generation,state,is_current,terminal_collected,created_seq) SELECT 'synthetic-newer',1,claim_id,?1,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,generation,'terminal',0,1,created_seq+100000 FROM jobs WHERE job_id=?2 AND attempt=?3", rusqlite::params![stage, original, fixture.job.r#ref.attempt]).unwrap();
+        let (outcome, failure) = if scenario == "completed" {
+            ("completed", None)
+        } else {
+            ("failed", Some("output_invalid"))
+        };
+        db.execute("INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,payload_json,failure_class,used_skills_json,acceptance) SELECT 'synthetic-newer',1,result_seq+100000,json_set(binding_json,'$.job.job','synthetic-newer','$.job.attempt',1),?1,CASE WHEN ?1='completed' THEN '{}' ELSE NULL END,?2,used_skills_json,acceptance FROM job_results WHERE job_id=?3 AND attempt=?4", rusqlite::params![outcome, failure, original, fixture.job.r#ref.attempt]).unwrap();
+        if scenario == "other_stage" {
+            db.execute(
+                "DELETE FROM planner_output_diagnostics WHERE job_id=?1 AND attempt=?2",
+                rusqlite::params![original, fixture.job.r#ref.attempt],
+            )
+            .unwrap();
+            db.execute("INSERT INTO planner_output_diagnostics(job_id,attempt,path,recorded_seq) VALUES('synthetic-newer',1,'/other_stage',100000)", []).unwrap();
+        }
+        let mut wrappers = common::core_loop::launch_fake_ready_job(
+            &fixture.config,
+            db,
+            &fixture.instance,
+            &retry,
+        )
+        .unwrap();
+        assert!(wrappers.remove(0).wait().unwrap().success());
+        let prompt = fs::read_to_string(
+            Path::new(&fixture.config.paths.runtime_root)
+                .join(format!("job-{}@{}", retry.r#ref.job, retry.r#ref.attempt))
+                .join("prompt.md"),
+        )
+        .unwrap();
+        assert!(
+            !prompt.contains("# PlannerOutputInvalid"),
+            "{scenario}: {prompt}"
+        );
+        assert!(!prompt.contains("/other_stage"), "{scenario}: {prompt}");
+    }
+}

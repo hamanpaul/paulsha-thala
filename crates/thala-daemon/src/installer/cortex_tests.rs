@@ -498,3 +498,67 @@ fn authority_scan_refuses_unknown_registry_and_counts_ongoing() {
     std::fs::create_dir(&a.config.absent_roots[0]).unwrap();
     assert!(a.authority_scan().is_err());
 }
+
+#[test]
+fn removal_requires_stopped_writers_and_frozen_identity() {
+    use super::cortex_inventory::{
+        build_executable, EntryKind, InventoryEntryRecord, UserDispositionRecord,
+    };
+    use super::cortex_removal::{plan_removal, RemovalIdentityRecord};
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("item");
+    let retained = dir.path().join("retained");
+    std::fs::write(&file, "data").unwrap();
+    std::fs::write(&retained, "keep").unwrap();
+    let mut a = adapter();
+    a.config.home = dir.path().to_path_buf();
+    a.config.disable_inventory.entries.clear();
+    a.config.inventory.entries.push(InventoryEntryRecord {
+        path: "~/item".into(),
+        kind: EntryKind::File,
+        ownership_evidence: "evidence".into(),
+        users: vec![UserDispositionRecord {
+            user: "systemd".into(),
+            evidence: "disabled".into(),
+        }],
+        expected_identity: "fixed".into(),
+        git_item: None,
+        delete_preconditions: "stopped".into(),
+        removal_step: "10".into(),
+        absence_check: "stat".into(),
+        symlink: None,
+        children: vec![],
+        entrypoint: None,
+        pending_dependency: None,
+        container: None,
+        vanishes_on_stop: false,
+    });
+    assert!(a.remove_all().is_err());
+    assert!(file.exists());
+    let executable = build_executable(&a.config.inventory).unwrap();
+    let steps = plan_removal(&executable.entries, dir.path().to_str().unwrap(), &[]).unwrap();
+    let metadata = std::fs::metadata(&file).unwrap();
+    a.config.identities.insert(
+        steps[0].id.clone(),
+        RemovalIdentityRecord {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+    );
+    a.host.borrow_mut().processes.push(HostProcessRecord {
+        pid: 42,
+        uid: 1,
+        command_line: "paulsha_cortex".into(),
+        started_ticks: 1,
+        started_unix: 1,
+    });
+    assert!(a.remove_all().is_err());
+    assert!(file.exists());
+    a.host.borrow_mut().processes.clear();
+    assert!(!a.verify_absent().unwrap());
+    a.remove_all().unwrap();
+    assert!(!file.exists());
+    assert_eq!(std::fs::read(&retained).unwrap(), b"keep");
+    assert!(a.verify_absent().unwrap());
+}

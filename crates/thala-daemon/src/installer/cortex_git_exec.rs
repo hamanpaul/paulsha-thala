@@ -36,6 +36,8 @@ fn command(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
         .arg(repo)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()
         .map_err(|e| e.to_string())
 }

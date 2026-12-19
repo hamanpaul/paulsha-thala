@@ -2,6 +2,30 @@ use super::cortex_git_exec::{CommandGitPort, GitPort};
 use std::process::Command;
 
 #[test]
+fn git_port_ignores_external_git_config() {
+    if std::env::var_os("THALA_GIT_CONFIG_TEST_CHILD").is_some() {
+        git_port_reads_and_conditionally_deletes_ref();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".gitconfig"), "[invalid\n").unwrap();
+    let xdg = dir.path().join("xdg");
+    std::fs::create_dir_all(xdg.join("git")).unwrap();
+    std::fs::write(xdg.join("git/config"), "[invalid\n").unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "installer::cortex_git_exec_tests::git_port_ignores_external_git_config",
+        ])
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", xdg)
+        .env("THALA_GIT_CONFIG_TEST_CHILD", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
 fn git_port_ignores_inherited_repository_selection() {
     if let Some(path) = std::env::var_os("THALA_GIT_FIXTURE_REPO") {
         let repo = std::path::Path::new(&path);

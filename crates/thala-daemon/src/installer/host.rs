@@ -895,7 +895,12 @@ pub(super) enum Command {
     Run {
         #[arg(long, value_parser = ["fixture", "cortex"])]
         legacy: String,
-        #[arg(long, required_if_eq("legacy", "fixture"), conflicts_with = "config")]
+        // replacement-install 不接受 fixture：此處不要求 --legacy-root，交由 run_cli_inner 回拒絕訊息。
+        #[cfg_attr(
+            feature = "test-support",
+            arg(long, required_if_eq("legacy", "fixture"), conflicts_with = "config")
+        )]
+        #[cfg_attr(not(feature = "test-support"), arg(long, conflicts_with = "config"))]
         legacy_root: Option<PathBuf>,
         #[arg(
             long,

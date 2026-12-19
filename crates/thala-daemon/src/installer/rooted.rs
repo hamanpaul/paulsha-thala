@@ -612,7 +612,7 @@ impl Root {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod in_directory_surface {
     use super::*;
 

@@ -379,7 +379,7 @@ fn reap_descendants(child: &std::process::Child) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod tests {
     use super::*;
     #[cfg(unix)]

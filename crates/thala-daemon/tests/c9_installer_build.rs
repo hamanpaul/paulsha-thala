@@ -71,6 +71,22 @@ fn c9_replacement_install_rejects_fixture_without_state() {
 
 #[cfg(all(unix, feature = "replacement-install", not(feature = "test-support")))]
 #[test]
+fn c9_replacement_install_rejects_fixture_without_legacy_root_or_state() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_thala-installer"))
+        .args(["run", "--legacy", "fixture"])
+        .env_clear()
+        .env("THALA_INSTALLER_STATE", &state)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("此產物只支援 cortex"));
+    assert!(!state.exists());
+}
+
+#[cfg(all(unix, feature = "replacement-install", not(feature = "test-support")))]
+#[test]
 fn c9_replacement_install_has_no_test_marker_or_kill_injection() {
     let exe = env!("CARGO_BIN_EXE_thala-installer");
     let bytes = std::fs::read(exe).unwrap();

@@ -433,6 +433,7 @@ mod tests {
             smoke_submitted: true,
             smoke_done: false,
             deployment_sha256: None,
+            db_identity: None,
             smoke_submit_sha256: None,
         };
         let set = |text| std::fs::write(root.path().join("claims.json"), text).unwrap();
@@ -475,6 +476,7 @@ mod tests {
             smoke_submitted: true,
             smoke_done: false,
             deployment_sha256: None,
+            db_identity: None,
             smoke_submit_sha256: None,
         };
         let start = std::time::Instant::now();

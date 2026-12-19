@@ -41,6 +41,7 @@ fn progress() -> InstallProgressRecord {
         smoke_submitted: false,
         smoke_done: false,
         deployment_sha256: None,
+        db_identity: None,
         smoke_submit_sha256: None,
     }
 }
@@ -354,4 +355,11 @@ fn install_identifies_direct_state_before_invoking_ctl() {
     fs::write(root.join("state.db"), "").unwrap();
     assert!(target.install(&progress()).is_err());
     assert_eq!(fs::read(root.join("calls")).unwrap(), calls);
+}
+
+#[test]
+fn old_progress_without_db_identity_is_readable() {
+    let value = serde_json::to_value(progress()).unwrap();
+    let parsed: InstallProgressRecord = serde_json::from_value(value).unwrap();
+    assert_eq!(parsed.db_identity, None);
 }

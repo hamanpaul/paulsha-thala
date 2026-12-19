@@ -569,6 +569,7 @@ fn c9_resume_after_kill_in_step_12_reaches_step_16_file_target() {
             smoke_submitted: false,
             smoke_done: false,
             deployment_sha256: None,
+            db_identity: None,
             smoke_submit_sha256: None,
         };
         run.install_progress = Some(p.clone());
@@ -1386,6 +1387,7 @@ fn digest_target_resume_rejects_changed_deployment_without_effects() {
         smoke_submitted: false,
         smoke_done: false,
         deployment_sha256: Some("previous".into()),
+        db_identity: None,
         smoke_submit_sha256: None,
     };
     progress.deployment_sha256 = Some("previous".into());
@@ -1436,6 +1438,7 @@ fn dry_run_accepts_existing_direct_journal() {
         smoke_submitted: false,
         smoke_done: false,
         deployment_sha256: Some("digest".into()),
+        db_identity: None,
         smoke_submit_sha256: None,
     });
     atomic_json(&state.join("journal.json"), &run).unwrap();
@@ -1578,6 +1581,7 @@ fn resume_rejects_direct_journal_with_container_target() {
         smoke_submitted: false,
         smoke_done: false,
         deployment_sha256: Some("direct-digest".into()),
+        db_identity: None,
         smoke_submit_sha256: None,
     });
     atomic_json(&state.join("journal.json"), &run).unwrap();

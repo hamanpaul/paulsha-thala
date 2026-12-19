@@ -455,6 +455,7 @@ mod installer {
             smoke_submitted: false,
             smoke_done: false,
             deployment_sha256: None,
+            db_identity: None,
             smoke_submit_sha256: None,
         });
 

@@ -237,3 +237,99 @@ fn retry_prompt_reports_invalid_planner_path() {
     assert!(prompt.contains("# PlannerOutputInvalid"), "{prompt}");
     assert!(prompt.contains("/tasks/0/done"), "{prompt}");
 }
+
+#[test]
+fn doctor_redacts_unlocatable_planner_output_and_closed_claim() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use thala_domain::projection::{MonitorQuery, MonitorReply};
+    let fixture = Planner::new();
+    let directory = Path::new(&fixture.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    let path = directory.join("terminal.json");
+    let mut terminal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    terminal["payload"]["private marker!"] = serde_json::json!("sensitive-marker-value");
+    fs::write(path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+    fixture.core_until(|_| {
+        thala_store::facts::load_jobs(&fixture.connection, &fixture.plan.claim)
+            .unwrap()
+            .iter()
+            .any(|job| job.persona == Persona::Planner && job.r#ref != fixture.job.r#ref)
+    });
+    let retry = thala_store::facts::load_jobs(&fixture.connection, &fixture.plan.claim)
+        .unwrap()
+        .into_iter()
+        .find(|job| job.persona == Persona::Planner && job.r#ref != fixture.job.r#ref)
+        .unwrap();
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &fixture.config,
+        &fixture.connection,
+        &fixture.instance,
+        &retry,
+    )
+    .unwrap();
+    assert!(wrappers.remove(0).wait().unwrap().success());
+    let prompt = fs::read_to_string(
+        Path::new(&fixture.config.paths.runtime_root)
+            .join(format!("job-{}@{}", retry.r#ref.job, retry.r#ref.attempt))
+            .join("prompt.md"),
+    )
+    .unwrap();
+    assert!(prompt.contains("# PlannerOutputInvalid"));
+    assert!(prompt.contains("無法定位"));
+    assert!(!prompt.contains("private marker!"));
+    assert!(!prompt.contains("sensitive-marker-value"));
+    let paths = fixture.runtime.paths.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_server = Arc::clone(&stop);
+    let server_paths = paths.clone();
+    let server = thread::spawn(move || {
+        thala_daemon::monitor::server::serve(
+            &server_paths.monitor_endpoint,
+            &server_paths.state_db,
+            &server_paths.state_dir,
+            &server_paths.runtime_root,
+            None,
+            stop_server,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !Path::new(&paths.monitor_endpoint).exists() {
+        assert!(Instant::now() < deadline && !server.is_finished());
+        thread::sleep(Duration::from_millis(10));
+    }
+    let reply = common::monitor::request(&paths.monitor_endpoint, MonitorQuery::Doctor);
+    let MonitorReply::Doctor(view) = reply else {
+        panic!("doctor 查詢失敗")
+    };
+    let diagnostic = view
+        .entries
+        .iter()
+        .find(|entry| {
+            entry.job.as_ref() == Some(&fixture.job.r#ref)
+                && entry.detail.contains("planner 輸出無效")
+        })
+        .unwrap();
+    assert!(diagnostic.detail.contains("無法定位"));
+    let rendered = serde_json::to_string(&view).unwrap();
+    assert!(!rendered.contains("private marker!"));
+    assert!(!rendered.contains("sensitive-marker-value"));
+    fixture.connection.execute("UPDATE claims SET closure_kind='reject', closure_json='{\"reason\":\"test\",\"decided_by\":\"test\"}', closure_seq=999999 WHERE claim_id=?1", [fixture.plan.claim.as_ref()]).unwrap();
+    let MonitorReply::Doctor(view) =
+        common::monitor::request(&paths.monitor_endpoint, MonitorQuery::Doctor)
+    else {
+        panic!("doctor 查詢失敗")
+    };
+    assert!(!view
+        .entries
+        .iter()
+        .any(|entry| entry.job.as_ref() == Some(&fixture.job.r#ref)
+            && entry.detail.contains("planner 輸出無效")));
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap().unwrap();
+}

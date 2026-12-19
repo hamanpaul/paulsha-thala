@@ -228,6 +228,60 @@ impl DirectTargetRecord {
     }
 }
 impl InstallTargetPort for DirectTargetRecord {
+    fn db_identity(&self) -> Result<Option<String>, InstallerError> {
+        let output = self.ctl.command(&["exec", "status", "--runtime"])?;
+        let json = output.find('{').map(|i| &output[i..]).unwrap_or(&output);
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| InstallerError::Adapter(e.to_string()))?;
+        let identity = value
+            .get("db_identity")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| InstallerError::Adapter("缺少 DB 身分".into()))?;
+        Ok(Some(identity.into()))
+    }
+    fn verify_clean_state(&self, p: &InstallProgressRecord) -> Result<(), InstallerError> {
+        let fail = || InstallerError::Adapter("DB 狀態驗證失敗".into());
+        if !self.health()? {
+            return Err(fail());
+        }
+        let output = self.ctl.command(&["volume-key"])?;
+        let key = output
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("volume_set="));
+        if key.is_none() || key != p.volume_set_key.as_ref().map(|k| k.0.as_str()) {
+            return Err(fail());
+        }
+        let identity = self.db_identity()?;
+        if p.db_identity.is_none() || identity != p.db_identity {
+            return Err(fail());
+        }
+        let output = self.ctl.command(&["exec", "admin", "retire-inventory"])?;
+        let json = output.find('{').map(|i| &output[i..]).unwrap_or(&output);
+        let value: serde_json::Value = serde_json::from_str(json).map_err(|_| fail())?;
+        if value.get("intake_closed").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(fail());
+        }
+        let open = value
+            .get("open_claims")
+            .and_then(|v| v.as_array())
+            .ok_or_else(fail)?;
+        let closed = value
+            .get("closed_claims")
+            .and_then(|v| v.as_array())
+            .ok_or_else(fail)?;
+        let smoke = p.smoke_claim.as_ref().map(|c| c.as_ref());
+        for id in open.iter().map(|v| v.as_str()).chain(
+            closed
+                .iter()
+                .map(|v| v.get("claim_id").and_then(|v| v.as_str())),
+        ) {
+            if id.is_none() || id != smoke {
+                return Err(fail());
+            }
+        }
+        Ok(())
+    }
     fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
         Ok(Some(DirectTargetRecord::deployment_identity(self)?))
     }

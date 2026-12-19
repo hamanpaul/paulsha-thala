@@ -646,13 +646,30 @@ impl Engine<'_> {
                             return Err(InstallerError::Adapter("health 失敗".into()));
                         }
                         progress.healthy = true;
-                        run.install_progress = Some(progress);
+                        run.install_progress = Some(progress.clone());
                         self.save(&mut run)?;
+                    }
+                    if let Some(identity) = self.target.db_identity()? {
+                        if let Some(prior) = &progress.db_identity {
+                            if prior != &identity {
+                                return Err(InstallerError::Adapter(
+                                    "DB 身分與 journal 不符".into(),
+                                ));
+                            }
+                        } else {
+                            progress.db_identity = Some(identity);
+                            run.install_progress = Some(progress);
+                            self.save(&mut run)?;
+                        }
                     }
                     E::StepSucceeded
                 }
                 S::InitializeSqlite => {
-                    self.target.initialize_clean_state()?;
+                    let progress = run
+                        .install_progress
+                        .as_ref()
+                        .ok_or_else(|| InstallerError::Adapter("缺少 install progress".into()))?;
+                    self.target.verify_clean_state(progress)?;
                     self.crash("13_after_initialize");
                     E::StepSucceeded
                 }

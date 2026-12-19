@@ -151,6 +151,8 @@ case "$*" in
   'exec --help') echo 'admin claims submit --smoke --claim-id' ;;
   'volume-key') echo 'volume_set=key1' ;;
   'exec admin claims') echo '[{"id":"smoke","closure":"done"}]' ;;
+  'exec status --runtime') cat "${0%/*}/status.json" ;;
+  'exec admin retire-inventory') cat "${0%/*}/inventory.json" ;;
 esac
 "##;
     let status = std::process::Command::new("/bin/sh")
@@ -362,4 +364,45 @@ fn old_progress_without_db_identity_is_readable() {
     let value = serde_json::to_value(progress()).unwrap();
     let parsed: InstallProgressRecord = serde_json::from_value(value).unwrap();
     assert_eq!(parsed.db_identity, None);
+}
+
+#[test]
+fn verify_direct_clean_state_rejects_mismatches_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut env = fixture(root);
+    fake_ctl(root, &mut env);
+    let target = DirectTarget::from_environment(root, &env).unwrap();
+    let mut p = progress();
+    p.volume_set_key = Some(super::VolumeSetKey("key1".into()));
+    p.db_identity = Some("db1".into());
+    fs::write(
+        root.join("status.json"),
+        r#"OK thala 命令完成
+{"db_identity":"db1"}"#,
+    )
+    .unwrap();
+    let inventory = |text: &str| fs::write(root.join("inventory.json"), text).unwrap();
+    inventory(r#"{"intake_closed":true,"open_claims":[],"closed_claims":[{"claim_id":"smoke"}]}"#);
+    target.verify_clean_state(&p).unwrap();
+    let mut wrong = p.clone();
+    wrong.volume_set_key = Some(super::VolumeSetKey("wrong".into()));
+    assert!(target.verify_clean_state(&wrong).is_err());
+    wrong = p.clone();
+    wrong.db_identity = Some("wrong".into());
+    assert!(target.verify_clean_state(&wrong).is_err());
+    inventory(r#"{"intake_closed":false,"open_claims":[],"closed_claims":[]}"#);
+    assert!(target.verify_clean_state(&p).is_err());
+    inventory(r#"{"intake_closed":true,"open_claims":["other"],"closed_claims":[]}"#);
+    assert!(target.verify_clean_state(&p).is_err());
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    for line in calls.lines() {
+        assert!(
+            line.ends_with("|health")
+                || line.ends_with("|volume-key")
+                || line.ends_with("|exec status --runtime")
+                || line.ends_with("|exec admin retire-inventory"),
+            "{line}"
+        );
+    }
 }

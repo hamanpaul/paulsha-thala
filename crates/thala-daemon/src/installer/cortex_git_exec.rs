@@ -9,6 +9,7 @@ pub trait GitPort {
     fn worktrees(&self, repo: &Path) -> Result<Vec<String>, String>;
     fn heads(&self, repo: &Path) -> Result<Vec<(String, String)>, String>;
     fn status_empty(&self, repo: &Path) -> Result<bool, String>;
+    fn retained_refs(&self, repo: &Path, excluded: &[String]) -> Result<Vec<String>, String>;
     fn stash_count(&self, repo: &Path) -> Result<usize, String>;
     fn clone_unreachable_count(&self, repo: &Path, oid: &str) -> Result<usize, String>;
     fn main_unreachable_count(
@@ -89,7 +90,24 @@ impl GitPort for CommandGitPort {
     }
 
     fn status_empty(&self, repo: &Path) -> Result<bool, String> {
-        Ok(output(repo, &["status", "--porcelain"])?.is_empty())
+        Ok(output(repo, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
+    }
+
+    fn retained_refs(&self, repo: &Path, excluded: &[String]) -> Result<Vec<String>, String> {
+        Ok(output(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads/",
+                "refs/remotes/",
+                "refs/tags/",
+            ],
+        )?
+        .lines()
+        .filter(|name| !excluded.iter().any(|item| item == name))
+        .map(str::to_owned)
+        .collect())
     }
 
     fn stash_count(&self, repo: &Path) -> Result<usize, String> {
@@ -330,9 +348,21 @@ fn clone_facts(
             port.main_unreachable_count(Path::new(&item.common_dir), &oid, &excluded),
             Ok(0)
         ) {
-            sources.push(CloneReachabilityFacts::MainRef(
-                "refs/heads/observed".into(),
-            ));
+            let retained = port.retained_refs(Path::new(&item.common_dir), &excluded)?;
+            for name in &retained {
+                let others: Vec<_> = excluded
+                    .iter()
+                    .chain(retained.iter().filter(|other| *other != name))
+                    .cloned()
+                    .collect();
+                if matches!(
+                    port.main_unreachable_count(Path::new(&item.common_dir), &oid, &others),
+                    Ok(0)
+                ) {
+                    sources.push(CloneReachabilityFacts::MainRef(name.clone()));
+                    break;
+                }
+            }
         }
         heads.push(CloneHeadFacts {
             ref_name,

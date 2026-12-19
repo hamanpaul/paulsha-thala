@@ -755,10 +755,18 @@ fn c9_git_metadata_removed_exactly() {
 
 #[test]
 fn clone_execution_rechecks_clean_reachable_and_stash() {
-    use super::cortex_git::{GitCloneRecord, GitRecord};
+    use super::cortex_git::{GitCloneRecord, GitRecord, GitRefRecord};
     use super::cortex_git_exec::execute_git;
     use super::cortex_removal_exec::MemoryRemovalJournalRecord;
-    for change in ["clean", "dirty", "commit", "stash", "reachable"] {
+    for change in [
+        "clean",
+        "dirty",
+        "hidden_dirty",
+        "commit",
+        "stash",
+        "reachable",
+        "main_only",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let main = dir.path().join("main");
         let clone = dir.path().join("clone");
@@ -797,6 +805,14 @@ fn clone_execution_rechecks_clean_reachable_and_stash() {
                 clone.to_str().unwrap(),
             ],
         );
+        if change == "hidden_dirty" {
+            run(&clone, &["config", "status.showUntrackedFiles", "no"]);
+            std::fs::write(clone.join("new"), "data").unwrap();
+        }
+        if change == "main_only" {
+            run(&main, &["branch", "observed"]);
+            run(&clone, &["remote", "remove", "origin"]);
+        }
         let jobs = dir.path().join("jobs.json");
         std::fs::write(
             &jobs,
@@ -805,7 +821,21 @@ fn clone_execution_rechecks_clean_reachable_and_stash() {
         .unwrap();
         let record = GitRecord {
             schema_version: 1,
-            refs: vec![],
+            refs: if change == "main_only" {
+                vec![GitRefRecord {
+                    id: "observed".into(),
+                    common_dir: main.join(".git").to_str().unwrap().into(),
+                    repo_slug: "fixture".into(),
+                    ref_name: "refs/heads/observed".into(),
+                    oid: CommandGitPort
+                        .ref_oid(&main, "refs/heads/observed")
+                        .unwrap()
+                        .unwrap(),
+                    evidence: "fixture".into(),
+                }]
+            } else {
+                vec![]
+            },
             worktrees: vec![],
             clones: vec![GitCloneRecord {
                 id: "clone".into(),
@@ -868,6 +898,13 @@ fn clone_execution_rechecks_clean_reachable_and_stash() {
                 }
                 CommandGitPort.heads(p)
             }
+            fn retained_refs(
+                &self,
+                p: &std::path::Path,
+                e: &[String],
+            ) -> Result<Vec<String>, String> {
+                CommandGitPort.retained_refs(p, e)
+            }
             fn status_empty(&self, p: &std::path::Path) -> Result<bool, String> {
                 CommandGitPort.status_empty(p)
             }
@@ -901,8 +938,19 @@ fn clone_execution_rechecks_clean_reachable_and_stash() {
             &[],
             &mut MemoryRemovalJournalRecord::default(),
         );
-        assert_eq!(port.calls.get(), 2);
-        assert_eq!(result.is_ok(), change == "clean", "{change}: {result:?}");
-        assert_eq!(clone.exists(), change != "clean");
+        assert_eq!(
+            port.calls.get(),
+            if change == "hidden_dirty" { 1 } else { 2 },
+            "{change}: {result:?}"
+        );
+        assert_eq!(
+            result.is_ok(),
+            matches!(change, "clean" | "main_only"),
+            "{change}: {result:?}"
+        );
+        assert_eq!(clone.exists(), !matches!(change, "clean" | "main_only"));
+        if change == "hidden_dirty" {
+            assert_eq!(std::fs::read(clone.join("new")).unwrap(), b"data");
+        }
     }
 }

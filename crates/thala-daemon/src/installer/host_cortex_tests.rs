@@ -486,3 +486,222 @@ fn cortex_dispatch_rejects_wrong_state_and_missing_signoffs_before_port_calls() 
         assert!(result.is_err());
     }
 }
+
+// 此測試透過假 port 製造停用後的故障，不接觸真實主機程序或服務。
+#[test]
+#[cfg(unix)]
+fn cortex_recover_retains_disable_journal_from_injected_ports() {
+    use super::cortex::CortexLegacy;
+    use super::cortex_disable_exec::{
+        HostCopyRecord, HostOpsPort, HostProcessRecord, HostUnitRecord,
+    };
+    use super::cortex_effects::ControlRef;
+    use super::cortex_git_exec::GitPort;
+    use super::cortex_removal_exec::TrackedFilesPort;
+    use super::cortex_writers::{CortexAuthorityRef, WriterProbePort};
+    use super::replacement_journal::FileReplacementJournal;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    struct Host {
+        mode: Rc<Cell<u32>>,
+        changes: Rc<Cell<usize>>,
+    }
+    impl HostOpsPort for Host {
+        fn unit(&mut self, _: &str, _: Option<&str>) -> Result<HostUnitRecord, String> {
+            panic!("unexpected unit")
+        }
+        fn stop_disable(&mut self, _: &str) -> Result<(), String> {
+            panic!("unexpected unit")
+        }
+        fn enable(&mut self, _: &str) -> Result<(), String> {
+            panic!("unexpected unit")
+        }
+        fn start(&mut self, _: &str) -> Result<(), String> {
+            panic!("unexpected unit")
+        }
+        fn processes(&mut self) -> Result<Vec<HostProcessRecord>, String> {
+            Ok(vec![])
+        }
+        fn stop_process(&mut self, _: u32, _: u64) -> Result<(), String> {
+            panic!("unexpected process")
+        }
+        fn import_succeeds(&mut self, _: &str, _: &str) -> Result<bool, String> {
+            Ok(self.mode.get() != 0)
+        }
+        fn content_hits(&mut self, _: &str, _: &[String]) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn copy(&mut self, _: &str) -> Result<HostCopyRecord, String> {
+            Ok(HostCopyRecord {
+                device: 1,
+                inode: 2,
+                mode: self.mode.get(),
+            })
+        }
+        fn set_copy_mode(&mut self, _: &str, _: u64, _: u64, mode: u32) -> Result<u32, String> {
+            self.changes.set(self.changes.get() + 1);
+            Ok(self.mode.replace(mode))
+        }
+    }
+    struct Writer {
+        calls: Rc<Cell<usize>>,
+    }
+    impl WriterProbePort for Writer {
+        fn inode_of(&self, _: &Path) -> Result<Option<u64>, String> {
+            Ok(None)
+        }
+        fn proc_locks(&self) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn list_pids(&self) -> Result<Vec<u32>, String> {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            if n == 2 {
+                Err("synthetic fault".into())
+            } else {
+                Ok(vec![])
+            }
+        }
+        fn cmdline(&self, _: u32) -> Result<Option<Vec<u8>>, String> {
+            panic!("unexpected process")
+        }
+        fn list_units(&self, _: bool) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+    struct Git;
+    impl GitPort for Git {
+        fn ref_oid(&self, _: &Path, _: &str) -> Result<Option<String>, String> {
+            panic!("unexpected git")
+        }
+        fn delete_ref(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
+            panic!("unexpected git")
+        }
+        fn worktrees(&self, _: &Path) -> Result<Vec<String>, String> {
+            panic!("unexpected git")
+        }
+        fn heads(&self, _: &Path) -> Result<Vec<(String, String)>, String> {
+            panic!("unexpected git")
+        }
+        fn status_empty(&self, _: &Path) -> Result<bool, String> {
+            panic!("unexpected git")
+        }
+        fn retained_refs(&self, _: &Path, _: &[String]) -> Result<Vec<String>, String> {
+            panic!("unexpected git")
+        }
+        fn stash_count(&self, _: &Path) -> Result<usize, String> {
+            panic!("unexpected git")
+        }
+        fn clone_unreachable_count(&self, _: &Path, _: &str) -> Result<usize, String> {
+            panic!("unexpected git")
+        }
+        fn main_unreachable_count(&self, _: &Path, _: &str, _: &[String]) -> Result<usize, String> {
+            panic!("unexpected git")
+        }
+    }
+    struct Tracked;
+    impl TrackedFilesPort for Tracked {
+        fn tracked_files(&self, _: &Path, _: &Path) -> Result<u64, String> {
+            panic!("unexpected tracked files")
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let coordinator = temp.path().join("coordinator");
+    fs::create_dir(&coordinator).unwrap();
+    fs::write(
+        coordinator.join("jobs.json"),
+        r#"{"schema_version":2,"jobs":[],"slices":[],"workflows":[],"legacy_records":{}}"#,
+    )
+    .unwrap();
+    let mut config = sample_config();
+    config.adapter.home = temp.path().join("resident");
+    config.adapter.authority_roots = vec![CortexAuthorityRef {
+        coordinator,
+        control: ControlRef::None,
+    }];
+    config.adapter.disable_inventory.entries = serde_json::from_value(serde_json::json!([{
+        "id":"copy", "entrypoint":{"block_method":"mode","applicable_identities":"user","verify_method":"import"},
+        "kind":{"kind":"program_copy","path":"~/copy","directory":true}
+    }])).unwrap();
+    config.adapter.probes.insert(
+        "~/copy".into(),
+        ("~/venv/bin/python".into(), "cortex".into()),
+    );
+    let state = config
+        .adapter
+        .home
+        .join(".local/state/thala-installer/test");
+    fs::create_dir_all(&state).unwrap();
+    let config_path = temp.path().join("config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let (_, digest) = host::read_cortex_config(&config_path).unwrap();
+    let signoffs = vec![
+        OwnerSignoffRecord::FixedList {
+            fixed_list_sha256: digest,
+            recorded_unix: 0,
+        },
+        OwnerSignoffRecord::StartTime {
+            start_unix: 0,
+            recorded_unix: 0,
+        },
+    ];
+    atomic_json(&state.join("signoffs.json"), &signoffs).unwrap();
+    let machine = temp.path().join("machine-id");
+    fs::write(&machine, "test-host\n").unwrap();
+    let env = [("THALA_DEPLOYMENT".into(), "direct".into())]
+        .into_iter()
+        .collect();
+    let mode = Rc::new(Cell::new(0o755));
+    let changes = Rc::new(Cell::new(0));
+    let calls = Rc::new(Cell::new(0));
+    let factory =
+        |config: CortexInstallConfigRecord, journal: &Path| -> Box<dyn LegacyAdapterPort> {
+            Box::new(CortexLegacy {
+                config: config.adapter,
+                host: RefCell::new(Host {
+                    mode: mode.clone(),
+                    changes: changes.clone(),
+                }),
+                writer: Writer {
+                    calls: calls.clone(),
+                },
+                journal: RefCell::new(FileReplacementJournal::new(journal.into())),
+                git: Git,
+                tracked: Tracked,
+                removal_journal: RefCell::new(FileReplacementJournal::new(journal.into())),
+            })
+        };
+    let dispatch = |recover| {
+        host::dispatch_cortex(
+            &state,
+            &env,
+            temp.path(),
+            &config_path,
+            recover,
+            false,
+            false,
+            Some(&IdentityTarget),
+            &machine,
+            42,
+            &factory,
+        )
+    };
+    assert_eq!(dispatch(false).unwrap(), 3);
+    let before: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
+    let prior = before.replacement.unwrap();
+    assert!(!prior.items.is_empty());
+    assert_eq!(changes.get(), 1);
+    assert_eq!(dispatch(true).unwrap(), 3);
+    let after: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
+    let replacement = after.replacement.unwrap();
+    assert_eq!(
+        serde_json::to_value(&replacement.items).unwrap(),
+        serde_json::to_value(&prior.items).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&replacement.signoffs).unwrap(),
+        serde_json::to_value(&signoffs).unwrap()
+    );
+    assert!(!replacement.resume_removal);
+    assert_eq!(changes.get(), 1);
+}

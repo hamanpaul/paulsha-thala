@@ -392,10 +392,9 @@ impl RetireHostPort for DockerRetireHostPort {
         let candidate_prefix = format!("refs/thala/candidates/{}/", sample.claim_id);
         let ship_prefix = format!("refs/thala/ship/{}/", sample.claim_id);
         let mut candidate_ok = expected.is_some()
-            && sample
-                .ship_ref
-                .as_ref()
-                .is_none_or(|r| manifest.bundle_refs.iter().any(|item| &item.ref_name == r));
+            && sample.ship_ref.as_ref().map_or(true, |r| {
+                manifest.bundle_refs.iter().any(|item| &item.ref_name == r)
+            });
         for oid in manifest
             .bundle_refs
             .iter()

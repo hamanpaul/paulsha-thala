@@ -512,4 +512,21 @@ fn readback_verifies_saved_claim() {
     };
     let result = p.readback(&sample, &manifest).unwrap();
     assert!(result.evidence_ok && result.candidate_ok);
+    p.inventory_cache.as_mut().unwrap().closed_claims[0].evidence_count = 1;
+    assert!(!p.readback(&sample, &manifest).unwrap().evidence_ok);
+    let mut missing_ship = sample.clone();
+    missing_ship.ship_ref = Some("refs/thala/ship/c/missing".into());
+    assert!(!p.readback(&missing_ship, &manifest).unwrap().candidate_ok);
+    let mut missing_object = manifest.clone();
+    missing_object.bundle_refs.push(PreservedRefRecord {
+        ref_name: "refs/thala/candidates/c/missing".into(),
+        oid: "0".repeat(40),
+    });
+    assert!(!p.readback(&sample, &missing_object).unwrap().candidate_ok);
+    std::fs::write(&db, b"changed").unwrap();
+    assert!(p.readback(&sample, &manifest).is_err());
+    std::fs::write(dir.path().join("repo.bundle"), b"changed").unwrap();
+    let mut invalid_bundle = manifest.clone();
+    invalid_bundle.db_backup = record(&db);
+    assert!(p.readback(&sample, &invalid_bundle).is_err());
 }

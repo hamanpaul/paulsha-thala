@@ -13,7 +13,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use thala_domain::ids::ClaimId;
 
-fn fixture(root: &Path) -> BTreeMap<String, String> {
+pub(super) fn fixture(root: &Path) -> BTreeMap<String, String> {
     let config = root.join("daemon.json");
     fs::write(
         &config,
@@ -142,7 +142,7 @@ fn rejects_shell_syntax_before_invoking_ctl() {
     }
 }
 
-fn fake_ctl(root: &Path, env: &mut BTreeMap<String, String>) {
+pub(super) fn fake_ctl(root: &Path, env: &mut BTreeMap<String, String>) {
     let ctl = root.join("ctl");
     let script = r##"#!/bin/sh
 printf '%s|%s|%s\n' "$THALA_HOST_ENV" "${THALA_IMAGE-unset}" "$*" >> "${0%/*}/calls"

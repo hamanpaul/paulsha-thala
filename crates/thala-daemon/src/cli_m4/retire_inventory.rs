@@ -136,14 +136,69 @@ pub(crate) fn run(config: &DaemonConfig) -> Result<String, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn test_config(root: &Path, database: &Path) -> DaemonConfig {
+        let root = root.to_string_lossy().into_owned();
+        let database = database.to_string_lossy().into_owned();
+        serde_json::from_value(serde_json::json!({
+            "paths": {
+                "state_dir": root,
+                "state_db": database,
+                "runtime_root": root,
+                "worktree_root": root,
+                "isolation_root": root,
+                "job_home_root": root,
+                "skill_mount_root": root,
+                "skills_root": root,
+                "skill_cache_root": root,
+                "credential_source_home": root,
+                "monitor_endpoint": root
+            },
+            "repo_dir": root,
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        }))
+        .expect("deserialize minimal daemon config")
+    }
+
     #[test]
     fn empty_inventory_is_round_trip_and_rejects_unknown_fields() {
         let dir = tempfile::tempdir().unwrap();
-        let db = thala_store::connection::open_path(&dir.path().join("state.sqlite")).unwrap();
-        let record = inventory(&db, vec![]).unwrap();
-        let json = serde_json::to_value(&record).unwrap();
-        assert_eq!(json["open_claims"], serde_json::json!([]));
-        assert_eq!(json["min_retain_until_unix"], serde_json::Value::Null);
+        let path = dir.path().join("state.sqlite");
+        drop(thala_store::connection::open_path(&path).unwrap());
+        assert!(std::process::Command::new("git")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        let json: serde_json::Value =
+            serde_json::from_str(&run(&test_config(dir.path(), &path)).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "intake_closed":false,"intake_gate":null,"release_switch_open":false,
+                "open_claims":[],"active_attempts":[],"unreconciled_git_operations":[],"merge_queue_entries":[],
+                "closed_claims":[],"candidate_refs":[],"ship_refs":[],"git_refs":[],"min_retain_until_unix":null
+            })
+        );
+        let record: RetireInventoryRecord = serde_json::from_value(json.clone()).unwrap();
         let parsed: RetireInventoryRecord = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(record, parsed);
         let mut unknown = json;
@@ -194,5 +249,79 @@ mod tests {
               "git_refs":[{"ref_name":"refs/thala/ship/a","oid":"abc"}],"min_retain_until_unix":99
             })
         );
+    }
+    #[test]
+    fn run_reads_migrated_database_and_real_git_refs() {
+        use sha2::{Digest, Sha256};
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("state.sqlite");
+        let db = thala_store::connection::open_path(&path).unwrap();
+        db.execute_batch(r#"
+          PRAGMA foreign_keys=OFF;
+          INSERT INTO claims(claim_id,root_claim_id,repo,target_branch,spec_id,spec_version,workflow_identity,authorization_version,created_seq,closure_kind,closure_json,closure_seq) VALUES
+          ('open','open','repo','main','s',1,'w',1,1,NULL,NULL,NULL),
+          ('b','b','repo','main','s',1,'w',1,1,'done','{"done":{"merge_commit":"abc"}}',2),
+          ('a','a','repo','main','s',1,'w',1,1,'reject','{"reason":"test"}',2);
+          INSERT INTO dispatch_gates VALUES('gate','intake_closed','operator','closed',1,NULL);
+          INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,state,is_current,terminal_collected,launch_pending_seq,created_seq) VALUES
+          ('z',1,'open','s','builder','h','m','bash','x','x','{}','x','r','terminal',0,0,NULL,1),
+          ('a',1,'open','s','builder','h','m','bash','x','x','{}','x','r','launched',0,0,NULL,1),
+          ('b',1,'open','s','builder','h','m','bash','x','x','{}','x','r','ready',0,0,7,1),
+          ('skip',1,'open','s','builder','h','m','bash','x','x','{}','x','r','terminal',0,1,NULL,1);
+          INSERT INTO git_operations(operation_id,claim_id,kind,requested_seq,result_kind,completed_seq) VALUES('op','open','archive',1,NULL,NULL),('done','open','archive',1,'succeeded',2);
+          INSERT INTO merge_queue VALUES('repo','main','open',7);
+          INSERT INTO ship_refs VALUES('s1','a','refs/thala/ship/a',1,NULL),('s2','b','refs/thala/ship/b',1,2);
+          INSERT INTO candidate_refs VALUES('refs/thala/candidates/a/c1','a','c1','op',NULL,10),('refs/thala/candidates/b/c2','b','c2','op','done',99);
+          INSERT INTO evidence(evidence_id,claim_id,subject_kind,subject_id,producer_kind,gate_identity,origin_job_id,origin_attempt,criteria_json,required_surfaces_json,verdict,provenance_json,created_seq) VALUES
+          ('e1','b','spec','s','gate','g','z',1,'{}','{}','pass','{}',1),('e2','b','spec','s','gate','g','z',1,'{}','{}','pass','{}',1);
+        "#).unwrap();
+        drop(db);
+        assert!(Command::new("git")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(root.join("blob"), b"fixture").unwrap();
+        let output = Command::new("git")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .args(["hash-object", "-w", "blob"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let oid = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        assert!(Command::new("git")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .args(["update-ref", "refs/thala/ship/a", &oid])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        let before = Sha256::digest(std::fs::read(&path).unwrap());
+        let json = run(&test_config(root, &path)).unwrap();
+        let after = Sha256::digest(std::fs::read(&path).unwrap());
+        assert_eq!(before, after);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "intake_closed":true,"intake_gate":{"origin":"operator","detail":"closed","opened_seq":1},"release_switch_open":false,
+                "open_claims":["open"],"active_attempts":[{"job_id":"a","attempt":1,"claim_id":"open","state":"launched"},{"job_id":"b","attempt":1,"claim_id":"open","state":"ready"},{"job_id":"z","attempt":1,"claim_id":"open","state":"terminal"}],
+                "unreconciled_git_operations":[{"operation_id":"op","kind":"archive","claim_id":"open"}],"merge_queue_entries":[{"repo":"repo","target_branch":"main","claim_id":"open","ready_seq":7}],
+                "closed_claims":[{"claim_id":"a","closure_kind":"reject","ship_ref":"refs/thala/ship/a","merge_commit":null,"evidence_count":0},{"claim_id":"b","closure_kind":"done","ship_ref":null,"merge_commit":"abc","evidence_count":2}],
+                "candidate_refs":[{"ref_name":"refs/thala/candidates/a/c1","claim_id":"a","candidate_id":"c1","retain_until_unix":10,"live":true},{"ref_name":"refs/thala/candidates/b/c2","claim_id":"b","candidate_id":"c2","retain_until_unix":99,"live":false}],
+                "ship_refs":[{"ref_name":"refs/thala/ship/a","claim_id":"a","ship_candidate_id":"s1","live":true},{"ref_name":"refs/thala/ship/b","claim_id":"b","ship_candidate_id":"s2","live":false}],
+                "git_refs":[{"ref_name":"refs/thala/ship/a","oid":oid}],"min_retain_until_unix":99
+            })
+        );
+        let record: RetireInventoryRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_value(record).unwrap(), value);
     }
 }

@@ -38,10 +38,10 @@ pub trait RetireJournalPort {
     fn result(&self, step: &str) -> Result<Option<Value>, String>;
 }
 #[derive(Default)]
-pub struct RetireMemoryJournal {
+pub struct RetireMemoryJournalRecord {
     items: BTreeMap<String, Option<Value>>,
 }
-impl RetireJournalPort for RetireMemoryJournal {
+impl RetireJournalPort for RetireMemoryJournalRecord {
     fn intent(&self, s: &str) -> Result<bool, String> {
         Ok(self.items.contains_key(s))
     }

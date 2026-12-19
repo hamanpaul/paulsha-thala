@@ -42,3 +42,21 @@ fn diagnostic_is_read_by_job_and_attempt() {
         Some("/tasks/3/done")
     );
 }
+
+#[test]
+fn version_six_upgrades_with_empty_diagnostics() {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    thala_store::migrate::migrate_with(&mut conn, &thala_store::migrate::MIGRATIONS[..6], None)
+        .unwrap();
+    let before: i64 = conn
+        .query_row("SELECT count(*) FROM job_results", [], |r| r.get(0))
+        .unwrap();
+    thala_store::migrate::migrate(&mut conn).unwrap();
+    let (results, diagnostics): (i64, i64) = conn.query_row("SELECT (SELECT count(*) FROM job_results), (SELECT count(*) FROM planner_output_diagnostics)", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((results, diagnostics), (before, 0));
+    assert_eq!(
+        conn.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
+            .unwrap(),
+        7
+    );
+}

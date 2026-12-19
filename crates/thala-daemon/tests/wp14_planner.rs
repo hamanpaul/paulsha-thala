@@ -794,3 +794,45 @@ fn planner_diagnostic_write_failure_rolls_back_result() {
     ).unwrap();
     assert_eq!(counts, (0, 0));
 }
+
+#[test]
+fn planner_unsafe_field_names_are_never_reported() {
+    for name in [
+        "marker\"name".to_owned(),
+        "marker\nname".to_owned(),
+        "marker`name".to_owned(),
+        format!("marker{}", "x".repeat(300)),
+    ] {
+        let fixture = Planner::new();
+        let path = Path::new(&fixture.config.paths.runtime_root)
+            .join(format!(
+                "job-{}@{}",
+                fixture.job.r#ref.job, fixture.job.r#ref.attempt
+            ))
+            .join("terminal.json");
+        let mut terminal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut task = serde_json::json!({"text":"payload-secret", "done":false});
+        task.as_object_mut()
+            .unwrap()
+            .insert(name.clone(), serde_json::json!("payload-secret"));
+        terminal["payload"]["tasks"] = serde_json::json!([task]);
+        fs::write(path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+        let mut core =
+            common::core_loop::spawn_core(&fixture.runtime, &fixture.config, &fixture.instance)
+                .unwrap();
+        core.wait_for_first_tick().unwrap();
+        core.request_stop().unwrap();
+        assert!(core.wait().unwrap().success());
+        let stderr = core.stderr_diagnostics();
+        assert!(stderr.contains("/tasks/0"));
+        assert!(!stderr.contains("marker"));
+        assert!(!stderr.contains("payload-secret"));
+        assert_eq!(
+            thala_store::facts::planner_output_diagnostic(&fixture.connection, &fixture.job.r#ref)
+                .unwrap()
+                .as_deref(),
+            Some("/tasks/0")
+        );
+    }
+}

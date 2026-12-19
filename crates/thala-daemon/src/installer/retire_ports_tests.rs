@@ -17,6 +17,8 @@ fn port(dir: &std::path::Path, script: &str) -> DockerRetireHostPort {
         environment: std::collections::BTreeMap::new(),
         config: RetireConfigRecord {
             docker,
+            git: "/usr/bin/git".into(),
+            backup_dir: "/state/backups".into(),
             container: "old".into(),
             volumes: vec![],
             exec_user: "core".into(),
@@ -365,4 +367,18 @@ fn inspect_selects_container_type() {
     assert!(args
         .lines()
         .all(|line| line.starts_with("inspect --type container ")));
+}
+
+#[test]
+fn config_accepts_backup_and_git_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = port(dir.path(), "#!/bin/sh\nexit 0\n");
+    let mut value = serde_json::to_value(&p.config).unwrap();
+    value["backup_dir"] = serde_json::json!("/state/backups");
+    value["git"] = serde_json::json!("/usr/bin/git");
+    let config: RetireConfigRecord = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        serde_json::to_value(config).unwrap()["backup_dir"],
+        "/state/backups"
+    );
 }

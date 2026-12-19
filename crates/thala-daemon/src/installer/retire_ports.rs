@@ -20,6 +20,8 @@ pub(crate) struct ConsumerLinkRecord {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RetireConfigRecord {
     pub docker: PathBuf,
+    pub git: PathBuf,
+    pub backup_dir: String,
     pub container: String,
     pub volumes: Vec<String>,
     pub exec_user: String,

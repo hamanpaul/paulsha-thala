@@ -167,6 +167,7 @@ fn adapter() -> CortexLegacy<
                 findings: vec![],
                 protected_paths: vec![],
             },
+            identities: Default::default(),
             git: GitRecord {
                 schema_version: 1,
                 refs: vec![],
@@ -376,4 +377,12 @@ fn empty_inventory_is_absent_after_disabling() {
     let a = adapter();
     a.host.borrow_mut().mode = 0;
     assert!(a.verify_absent().unwrap());
+}
+
+#[test]
+fn remove_empty_inventory_after_shutdown() {
+    let mut a = adapter();
+    a.host.borrow_mut().mode = 0;
+    a.config.disable_inventory.entries.clear();
+    assert!(a.remove_all().is_ok());
 }

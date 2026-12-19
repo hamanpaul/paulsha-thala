@@ -1166,6 +1166,61 @@ fn doctor(connection: &Connection) -> MonitorReply {
                 Ok(entries) => view.entries.extend(entries),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             }
+            for claim in match facts::load_open_claims(connection) {
+                Ok(claims) => claims,
+                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+            } {
+                let jobs = match facts::load_jobs(connection, &claim.id) {
+                    Ok(jobs) => jobs,
+                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                };
+                let results = match facts::load_job_results(connection, &claim.id) {
+                    Ok(results) => results,
+                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                };
+                let latest = jobs
+                    .iter()
+                    .filter(|job| {
+                        job.persona == thala_domain::persona::Persona::Planner
+                            && matches!(
+                                job.state,
+                                thala_domain::job::JobState::Terminal { collected: true }
+                            )
+                    })
+                    .filter_map(|job| {
+                        results
+                            .iter()
+                            .find(|result| result.binding.job == job.r#ref)
+                            .map(|result| (job, result))
+                    })
+                    .max_by_key(|(_, result)| result.result_seq);
+                if let Some((job, result)) = latest {
+                    if matches!(
+                        result.outcome,
+                        thala_domain::job::JobOutcome::Failed(
+                            thala_domain::job::FailureClass::OutputInvalid
+                        )
+                    ) {
+                        match facts::planner_output_diagnostic(connection, &job.r#ref) {
+                            Ok(Some(path)) => view.entries.push(DoctorEntry {
+                                kind: DoctorKind::JobUndetermined,
+                                claim: Some(claim.id.clone()),
+                                job: Some(job.r#ref.clone()),
+                                detail: format!(
+                                    "planner 輸出無效；出錯欄位 path: {}",
+                                    if path.is_empty() {
+                                        "無法定位"
+                                    } else {
+                                        &path
+                                    }
+                                ),
+                            }),
+                            Ok(None) => {}
+                            Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                        }
+                    }
+                }
+            }
             match facts::load_runtime_agent_observations(connection) {
                 Ok((records, _)) => view
                     .entries

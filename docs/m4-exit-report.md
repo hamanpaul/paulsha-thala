@@ -76,7 +76,7 @@
   - r18 實跑時因 codex 週額度已用完，codex job 失敗、後續案例連帶失敗，但 `output_scan` PASS。r18 驅動的完整實跑待 codex 額度重置後補跑（列為出關後待補證據，不影響 X 判定的產品證據）。
 - **真實實跑揭露並已修正的產品缺陷**：
   1. 容器 `/claim/skill-cache` 擁有者錯誤（原為 root，Core 寫不進導致 `skill_list` snapshot 永不產生；已改為 Core UID 0755，並對既有 `root:root 0755` 真目錄設唯一單層 `chown` 升級例外）。
-  2. planner 格式錯誤在收取時判為 `OutputInvalid`，依授權重試；升級前已因 plan 採納失敗受阻的 claim 請先 cancel 再重送，不會自動復原。
+  2. planner 格式錯誤在收取時判為 `OutputInvalid`，依授權重試；升級前已因 plan 採納失敗受阻的 claim 請先 cancel 再重送，不會自動復原。 收取交易同時保存淨化後的 JSON pointer，不保存欄位值或不合規欄位名稱；空字串表示無法定位。doctor 只顯示 open claim 最新已收取 planner attempt 的診斷；重試 prompt 只顯示該 stage 最新已收取 attempt 的診斷，較新 attempt 沒有診斷時不回溯。
   3. codex 在容器內因 bubblewrap（`bwrap`）無法建立 user namespace 而失敗（容器部署改用 `--sandbox danger-full-access`，local 部署維持 `--sandbox workspace-write`＋`--add-dir {home}`，見 §5 第 1 項）。
 
 ---

@@ -193,4 +193,45 @@ mod tests {
             Err(CliError::Rejected("維護中"))
         ));
     }
+
+    #[test]
+    fn close_rejects_new_claim_submission() {
+        use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+        use thala_domain::ids::BudgetId;
+        use thala_domain::projection::SubmitRecord;
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let db = thala_store::connection::open_path(&path).unwrap();
+        run(
+            &IntakeArgs {
+                command: IntakeCommand::Close,
+            },
+            &test_config(dir.path(), &path),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let facts = ClaimFactsBuilder::development_m3().build();
+        let record = SubmitRecord {
+            claim: facts.claim.id.clone(),
+            issue: None,
+            repo: facts.claim.repo.to_string(),
+            target_branch: facts.claim.target_branch.to_string(),
+            spec: facts.spec.clone(),
+            authorization: facts.authorization.clone(),
+            budget: Budget::new(
+                BudgetId::from("submit-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(20),
+            )
+            .unwrap(),
+            workflow: facts.workflow.kind,
+        };
+        assert!(matches!(
+            thala_store::write::submit_claim(&db, &record, &facts.workflow),
+            Err(thala_store::connection::StoreError::IntakeClosed)
+        ));
+    }
 }

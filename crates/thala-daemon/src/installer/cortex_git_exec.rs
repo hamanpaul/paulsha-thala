@@ -25,12 +25,8 @@ pub struct CommandGitPort;
 
 fn command(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     let mut cmd = Command::new("git");
-    // Git 環境變數可能覆寫 repo、worktree、index 或設定，須先隔離。
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("GIT_") {
-            cmd.env_remove(key);
-        }
-    }
+    // 清空繼承環境，避免 Git 的 repo、index 與設定遭外部覆寫。
+    cmd.env_clear();
     cmd.arg("--no-optional-locks")
         .arg("-C")
         .arg(repo)

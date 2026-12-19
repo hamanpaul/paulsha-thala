@@ -55,6 +55,10 @@ pub(super) fn checked_path(path: &Path) -> Result<PathBuf, InstallerError> {
     Ok(path)
 }
 pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, InstallerError> {
+    let bytes = read_json_bytes(path)?;
+    serde_json::from_slice(&bytes).map_err(io_error)
+}
+fn read_json_bytes(path: &Path) -> Result<Vec<u8>, InstallerError> {
     checked_path(path)?;
     let mut file = OpenOptions::new()
         .read(true)
@@ -66,7 +70,17 @@ pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Installer
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(io_error)?;
-    serde_json::from_slice(&bytes).map_err(io_error)
+    Ok(bytes)
+}
+#[cfg(feature = "test-support")]
+#[allow(dead_code)]
+pub(super) fn read_cortex_config(
+    path: &Path,
+) -> Result<(super::cortex::CortexInstallConfigRecord, String), InstallerError> {
+    use sha2::{Digest, Sha256};
+    let bytes = read_json_bytes(path)?;
+    let config = serde_json::from_slice(&bytes).map_err(io_error)?;
+    Ok((config, format!("{:x}", Sha256::digest(&bytes))))
 }
 pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), InstallerError> {
     checked_path(path)?;

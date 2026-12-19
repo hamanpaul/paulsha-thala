@@ -20,6 +20,13 @@ fn cortex_config_rejects_unknown_fields() {
         }
     });
     let config: CortexInstallConfigRecord = serde_json::from_value(value.clone()).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.json");
+    let bytes = format!("{}\n  ", serde_json::to_string(&config).unwrap());
+    fs::write(&path, &bytes).unwrap();
+    let (_, digest) = host::read_cortex_config(&path).unwrap();
+    use sha2::{Digest, Sha256};
+    assert_eq!(digest, format!("{:x}", Sha256::digest(bytes.as_bytes())));
     let mut invalid = serde_json::to_value(config).unwrap();
     invalid["unexpected"] = true.into();
     assert!(serde_json::from_value::<CortexInstallConfigRecord>(invalid).is_err());

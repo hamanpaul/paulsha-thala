@@ -259,8 +259,8 @@ fn monotonic_now() -> Duration {
 pub(super) struct Engine<'a> {
     pub(super) state: PathBuf,
     pub(super) formal: Option<InstallerBindingRecord>,
-    pub(super) legacy_root: PathBuf,
-    pub(super) legacy_identity: thala_domain::replacement_fence::InstallerTargetRecord,
+    pub(super) legacy_root: Option<PathBuf>,
+    pub(super) legacy_identity: Option<thala_domain::replacement_fence::InstallerTargetRecord>,
     pub(super) legacy: &'a dyn LegacyAdapterPort,
     pub(super) target: &'a dyn InstallTargetPort,
     pub(super) sleep: fn(Duration),
@@ -759,9 +759,13 @@ impl Engine<'_> {
     pub(super) fn current_target(
         &self,
     ) -> Result<thala_domain::replacement_fence::InstallerTargetRecord, InstallerError> {
-        let root = fs::canonicalize(checked_path(&self.legacy_root)?).map_err(io_error)?;
+        let root = self
+            .legacy_root
+            .as_ref()
+            .ok_or_else(|| io_error("缺少 fixture 根目錄"))?;
+        let root = fs::canonicalize(checked_path(root)?).map_err(io_error)?;
         let current = super::rooted::Root::open(&root)?.identity(&root)?;
-        if current != self.legacy_identity {
+        if Some(&current) != self.legacy_identity.as_ref() {
             return Err(InstallerError::Journal("legacy 根目錄已被替換".into()));
         }
         Ok(current)
@@ -1136,8 +1140,8 @@ fn dispatch_with_target(
             let mut engine = Engine {
                 state: state.clone(),
                 formal: None,
-                legacy_identity: legacy.identity(&root)?,
-                legacy_root: root,
+                legacy_identity: Some(legacy.identity(&root)?),
+                legacy_root: Some(root),
                 legacy: &legacy,
                 target: selected,
                 sleep: std::thread::sleep,

@@ -691,3 +691,287 @@ fn removal_refuses_unconfirmed_shutdown_without_mutation() {
         .intent("git:delete_clone:clone", &RemovalActionRecord::Remove)
         .unwrap());
 }
+
+#[test]
+fn git_ref_inventory_rejects_missing_and_mismatched_records() {
+    use super::cortex_git::GitRefRecord;
+    use super::cortex_inventory::{EntryKind, InventoryEntryRecord, UserDispositionRecord};
+    struct FakeGit;
+    impl super::cortex_git_exec::GitPort for FakeGit {
+        fn ref_oid(&self, _: &Path, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("1".repeat(40)))
+        }
+        fn delete_ref(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn worktrees(&self, _: &Path) -> Result<Vec<String>, String> {
+            unreachable!()
+        }
+        fn heads(&self, _: &Path) -> Result<Vec<(String, String)>, String> {
+            unreachable!()
+        }
+        fn status_empty(&self, _: &Path) -> Result<bool, String> {
+            unreachable!()
+        }
+        fn retained_refs(&self, _: &Path, _: &[String]) -> Result<Vec<String>, String> {
+            unreachable!()
+        }
+        fn stash_count(&self, _: &Path) -> Result<usize, String> {
+            unreachable!()
+        }
+        fn clone_unreachable_count(&self, _: &Path, _: &str) -> Result<usize, String> {
+            unreachable!()
+        }
+        fn main_unreachable_count(&self, _: &Path, _: &str, _: &[String]) -> Result<usize, String> {
+            unreachable!()
+        }
+    }
+    let base = adapter();
+    let mut a = CortexLegacy {
+        config: base.config,
+        host: base.host,
+        writer: base.writer,
+        journal: base.journal,
+        git: FakeGit,
+        tracked: base.tracked,
+        removal_journal: base.removal_journal,
+    };
+    a.host.borrow_mut().mode = 0;
+    a.config.inventory.entries.push(InventoryEntryRecord {
+        path: "refs/heads/feature/x".into(),
+        kind: EntryKind::GitRef,
+        ownership_evidence: "evidence".into(),
+        users: vec![UserDispositionRecord {
+            user: "systemd".into(),
+            evidence: "disabled".into(),
+        }],
+        expected_identity: "oid".into(),
+        git_item: Some("ref".into()),
+        delete_preconditions: "stopped".into(),
+        removal_step: "10".into(),
+        absence_check: "git".into(),
+        symlink: None,
+        children: vec![],
+        entrypoint: None,
+        pending_dependency: None,
+        container: None,
+        vanishes_on_stop: false,
+    });
+    a.config.git.refs.push(GitRefRecord {
+        id: "ref".into(),
+        common_dir: "/synthetic/repo".into(),
+        repo_slug: "test".into(),
+        ref_name: "refs/heads/feature/x".into(),
+        oid: "1".repeat(40),
+        evidence: "evidence".into(),
+    });
+    a.config.git.refs.clear();
+    assert!(a.verify_absent().is_err());
+    a.config.git.refs.push(GitRefRecord {
+        id: "ref".into(),
+        common_dir: "/synthetic/repo".into(),
+        repo_slug: "test".into(),
+        ref_name: "refs/heads/other".into(),
+        oid: "1".repeat(40),
+        evidence: "evidence".into(),
+    });
+    assert!(a.verify_absent().is_err());
+}
+
+#[test]
+fn mixed_git_and_inventory_removal_preserves_unlisted_items() {
+    use super::cortex_git::{GitCloneRecord, GitRefRecord};
+    use super::cortex_git_exec::GitPort;
+    use super::cortex_inventory::{
+        build_executable, EntryKind, InventoryEntryRecord, UserDispositionRecord,
+    };
+    use super::cortex_removal::{plan_removal, RemovalActionRecord, RemovalIdentityRecord};
+    use super::cortex_removal_exec::RemovalJournalPort;
+    use std::os::unix::fs::MetadataExt;
+    #[derive(Default)]
+    struct OrderedJournal {
+        inner: MemoryRemovalJournalRecord,
+        events: Vec<String>,
+    }
+    impl RemovalJournalPort for OrderedJournal {
+        fn intent(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
+            self.inner.intent(id, action)
+        }
+        fn completed(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
+            self.inner.completed(id, action)
+        }
+        fn record_intent(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String> {
+            self.events.push(id.into());
+            self.inner.record_intent(id, action)
+        }
+        fn record_completed(
+            &mut self,
+            id: &str,
+            action: &RemovalActionRecord,
+        ) -> Result<(), String> {
+            self.inner.record_completed(id, action)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main");
+    let clone = dir.path().join("clone");
+    std::fs::create_dir(&main).unwrap();
+    let run = |repo: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&main, &["init", "-q"]);
+    run(&main, &["commit", "--allow-empty", "-qm", "base"]);
+    run(&main, &["branch", "remove-me"]);
+    run(&main, &["branch", "retain-me"]);
+    run(
+        dir.path(),
+        &[
+            "clone",
+            "--no-hardlinks",
+            "-q",
+            main.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    let coordinator = dir.path().join("coordinator");
+    let control = dir.path().join("control/cortex");
+    std::fs::create_dir_all(&coordinator).unwrap();
+    std::fs::create_dir_all(&control).unwrap();
+    let jobs = coordinator.join("jobs.json");
+    std::fs::write(&jobs, serde_json::json!({"schema_version":2,"jobs":[{"worktree":clone.to_str().unwrap()}],"slices":[],"workflows":[],"legacy_records":{}}).to_string()).unwrap();
+    let venv = dir.path().join("venv");
+    std::fs::create_dir(&venv).unwrap();
+    let file = venv.join("cortex");
+    std::fs::write(&file, "data").unwrap();
+    let retained = dir.path().join("retained");
+    std::fs::write(&retained, "keep").unwrap();
+    let base = adapter();
+    let mut a = CortexLegacy {
+        config: base.config,
+        host: base.host,
+        writer: base.writer,
+        journal: base.journal,
+        git: base.git,
+        tracked: base.tracked,
+        removal_journal: RefCell::new(OrderedJournal::default()),
+    };
+    a.config.home = dir.path().to_path_buf();
+    a.config.disable_inventory.entries.clear();
+    let entry =
+        |path: &str, kind, git_item: Option<&str>, children: Vec<String>| InventoryEntryRecord {
+            path: path.into(),
+            kind,
+            ownership_evidence: "evidence".into(),
+            users: vec![UserDispositionRecord {
+                user: "systemd".into(),
+                evidence: "disabled".into(),
+            }],
+            expected_identity: "fixed".into(),
+            git_item: git_item.map(str::to_owned),
+            delete_preconditions: "stopped".into(),
+            removal_step: "10".into(),
+            absence_check: "stat".into(),
+            symlink: None,
+            children,
+            entrypoint: None,
+            pending_dependency: None,
+            container: None,
+            vanishes_on_stop: false,
+        };
+    a.config.inventory.entries = vec![
+        entry(
+            "~/clone",
+            EntryKind::Directory,
+            Some("clone"),
+            vec!["~/clone/.git".into()],
+        ),
+        entry(
+            "refs/heads/remove-me",
+            EntryKind::GitRef,
+            Some("ref"),
+            vec![],
+        ),
+        entry("~/venv/cortex", EntryKind::File, None, vec![]),
+    ];
+    a.config.git.refs.push(GitRefRecord {
+        id: "ref".into(),
+        common_dir: main.join(".git").to_str().unwrap().into(),
+        repo_slug: "fixture".into(),
+        ref_name: "refs/heads/remove-me".into(),
+        oid: CommandGitPort
+            .ref_oid(&main, "refs/heads/remove-me")
+            .unwrap()
+            .unwrap(),
+        evidence: "fixture".into(),
+    });
+    a.config.git.clones.push(GitCloneRecord {
+        id: "clone".into(),
+        path: clone.to_str().unwrap().into(),
+        common_dir: main.join(".git").to_str().unwrap().into(),
+        jobs_path: jobs.to_str().unwrap().into(),
+        field: "worktree".into(),
+        value: clone.to_str().unwrap().into(),
+    });
+    let inventory = build_executable(&a.config.inventory).unwrap();
+    let entries: Vec<_> = inventory
+        .entries
+        .into_iter()
+        .filter(|item| item.entry().git_item.is_none())
+        .collect();
+    let steps = plan_removal(&entries, dir.path().to_str().unwrap(), &[]).unwrap();
+    let metadata = std::fs::metadata(&file).unwrap();
+    a.config.identities.insert(
+        steps[0].id.clone(),
+        RemovalIdentityRecord {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+    );
+    a.remove_all().unwrap();
+    assert!(a.verify_absent().unwrap());
+    assert!(!clone.exists() && !file.exists());
+    assert_eq!(std::fs::read(retained).unwrap(), b"keep");
+    assert!(CommandGitPort
+        .ref_oid(&main, "refs/heads/retain-me")
+        .unwrap()
+        .is_some());
+    let journal = a.removal_journal.borrow();
+    let clone_index = journal
+        .events
+        .iter()
+        .position(|id| id == "git:delete_clone:clone")
+        .unwrap();
+    let item_index = journal
+        .events
+        .iter()
+        .position(|id| id == &steps[0].id)
+        .unwrap();
+    assert!(clone_index < item_index);
+    assert_eq!(
+        journal
+            .events
+            .iter()
+            .filter(|id| *id == "git:delete_clone:clone")
+            .count(),
+        1
+    );
+}

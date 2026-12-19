@@ -304,6 +304,20 @@ impl<
     fn verify_absent(&self) -> Result<bool, InstallerError> {
         let inventory = super::cortex_inventory::build_executable(&self.config.inventory)
             .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
+        for item in &inventory.entries {
+            let entry = item.entry();
+            if matches!(entry.kind, EntryKind::GitRef)
+                && !entry.git_item.as_ref().is_some_and(|id| {
+                    self.config
+                        .git
+                        .refs
+                        .iter()
+                        .any(|r| r.id == *id && r.ref_name == entry.path)
+                })
+            {
+                return Err(InstallerError::Adapter("Git 清冊不一致".into()));
+            }
+        }
         let paths: Vec<_> = inventory
             .entries
             .iter()

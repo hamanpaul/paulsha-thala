@@ -48,12 +48,25 @@ fn version_six_upgrades_with_empty_diagnostics() {
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
     thala_store::migrate::migrate_with(&mut conn, &thala_store::migrate::MIGRATIONS[..6], None)
         .unwrap();
-    let before: i64 = conn
-        .query_row("SELECT count(*) FROM job_results", [], |r| r.get(0))
-        .unwrap();
+    let facts = thala_testkit::builders::ClaimFactsBuilder::new("migration-claim")
+        .accepted_candidate("tree", "base")
+        .build();
+    thala_testkit::builders::write_claim_facts_fixture(&conn, &facts).unwrap();
+    fn results(conn: &rusqlite::Connection) -> Vec<(String, i64, i64, String)> {
+        conn.prepare("SELECT job_id, attempt, result_seq, outcome FROM job_results ORDER BY job_id, attempt, result_seq")
+            .unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap().collect::<Result<_, _>>().unwrap()
+    }
+    let before = results(&conn);
+    assert!(!before.is_empty());
     thala_store::migrate::migrate(&mut conn).unwrap();
-    let (results, diagnostics): (i64, i64) = conn.query_row("SELECT (SELECT count(*) FROM job_results), (SELECT count(*) FROM planner_output_diagnostics)", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    assert_eq!((results, diagnostics), (before, 0));
+    assert_eq!(results(&conn), before);
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM planner_output_diagnostics", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
     assert_eq!(
         conn.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),

@@ -730,6 +730,16 @@ fn planner_output_diagnostics_locate_invalid_fields() {
                 .as_deref(),
             Some(expected)
         );
+        assert_eq!(
+            thala_store::facts::latest_planner_output_diagnostic(
+                &fixture.connection,
+                &fixture.plan.claim,
+                &fixture.job.stage
+            )
+            .unwrap()
+            .as_deref(),
+            Some(expected)
+        );
         let result = thala_store::facts::load_job_results(&fixture.connection, &fixture.plan.claim)
             .unwrap()
             .into_iter()

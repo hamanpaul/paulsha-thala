@@ -119,7 +119,7 @@ fn docker_errors_and_unrecognized_output_are_not_success() {
         .remove_volume("v")
         .unwrap_err()
         .contains("permission denied"));
-    assert!(p.preserve(0).unwrap_err().contains("d1retire-b2c"));
+    assert!(p.preserve(0).unwrap_err().contains("permission denied"));
 }
 
 #[test]
@@ -269,7 +269,7 @@ fn consumer_errors_stop_before_next_link_and_readback_is_unavailable() {
         claim_id: "c".into(),
         ship_ref: None,
     };
-    assert_eq!(p.preserve(0).unwrap_err(), "保存與讀回由 d1retire-b2c 實作");
+    assert!(p.preserve(0).is_err());
     assert_eq!(
         p.readback(&candidate, &manifest).unwrap_err(),
         "保存與讀回由 d1retire-b2c 實作"
@@ -381,4 +381,71 @@ fn config_accepts_backup_and_git_paths() {
         serde_json::to_value(config).unwrap()["backup_dir"],
         "/state/backups"
     );
+}
+
+#[test]
+fn preserve_creates_distinct_private_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "fixture",
+    ]);
+    let bundle = dir.path().join("fixture.bundle");
+    git(&["bundle", "create", bundle.to_str().unwrap(), "--all"]);
+    let db = dir.path().join("fixture.sqlite");
+    drop(thala_store::connection::open_path(&db).unwrap());
+    let script = format!("#!/bin/sh\ncase \"$1\" in\n exec) if [ \"$3\" = core ] && [ \"$4\" = -e ]; then exit 0; else /bin/cat '{}'; fi;;\n cp) /bin/cp '{}' \"$3\";;\n inspect) printf '[]';;\n *) exit 1;;\nesac\n", bundle.display(), db.display());
+    let mut p = port(dir.path(), &script);
+    let first = p.preserve(42).unwrap();
+    let second = p.preserve(42).unwrap();
+    assert_ne!(first.db_backup.path, second.db_backup.path);
+    let snapshot = std::path::Path::new(&first.db_backup.path)
+        .parent()
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(snapshot).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for name in [
+        "state.sqlite",
+        "repo.bundle",
+        "container.json",
+        "manifest.json",
+    ] {
+        assert_eq!(
+            std::fs::metadata(snapshot.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    assert_eq!(first.retain_until_unix, 42);
+    assert!(!first.bundle_refs.is_empty());
 }

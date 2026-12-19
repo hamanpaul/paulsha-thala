@@ -4,7 +4,9 @@ use super::retire::*;
 use super::retire_exec::RetireHostPort;
 use crate::cli_m4::retire_inventory::RetireInventoryRecord;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,6 +41,11 @@ pub(crate) struct DockerRetireHostPort {
 }
 impl DockerRetireHostPort {
     fn docker(&self, kind: &str, args: &[&str]) -> Result<Option<String>, String> {
+        self.docker_bytes(kind, args)?
+            .map(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()))
+            .transpose()
+    }
+    fn docker_bytes(&self, kind: &str, args: &[&str]) -> Result<Option<Vec<u8>>, String> {
         if !self.config.docker.is_absolute() || !self.config.preserve_dir.is_absolute() {
             return Err("docker 與保存目錄必須為絕對路徑".into());
         }
@@ -69,9 +76,23 @@ impl DockerRetireHostPort {
                 stderr.chars().take(512).collect::<String>()
             ));
         }
-        String::from_utf8(output.stdout)
-            .map(Some)
-            .map_err(|e| format!("docker {kind}: {e}"))
+        Ok(Some(output.stdout))
+    }
+    fn git(&self, args: &[&str]) -> Result<std::process::Output, String> {
+        if !self.config.git.is_absolute() {
+            return Err("git 必須為絕對路徑".into());
+        }
+        let mut cmd = Command::new(&self.config.git);
+        cmd.args(args)
+            .env_clear()
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for key in ["PATH", "HOME"] {
+            if let Some(value) = self.environment.get(std::ffi::OsStr::new(key)) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.output().map_err(|e| format!("git: {e}"))
     }
     fn inventory(&self) -> Result<RetireInventoryRecord, String> {
         let env = format!("THALA_CONFIG={}", self.config.daemon_config);
@@ -124,8 +145,137 @@ impl RetireHostPort for DockerRetireHostPort {
             merge_queue_entries: Some(i.merge_queue_entries.len() as u64),
         })
     }
-    fn preserve(&mut self, _: i64) -> Result<PreservationManifestRecord, String> {
-        Err("保存與讀回由 d1retire-b2c 實作".into())
+    fn preserve(&mut self, retain_until_unix: i64) -> Result<PreservationManifestRecord, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if !self.config.preserve_dir.is_absolute() {
+            return Err("保存目錄必須為絕對路徑".into());
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.config.preserve_dir)
+            .map_err(|e| e.to_string())?;
+        let dir = loop {
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_nanos();
+            let name = format!(
+                "retire-{time}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let dir = self.config.preserve_dir.join(name);
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        let db_path = dir.join("state.sqlite");
+        let bundle_path = dir.join("repo.bundle");
+        let config_path = dir.join("container.json");
+        let name = dir.file_name().ok_or("保存目錄名稱錯誤")?.to_string_lossy();
+        let backup = format!(
+            "{}/{}.sqlite",
+            self.config.backup_dir.trim_end_matches('/'),
+            name
+        );
+        let env = format!("THALA_CONFIG={}", self.config.daemon_config);
+        let output = self
+            .docker(
+                "backup",
+                &[
+                    "exec",
+                    "--user",
+                    &self.config.exec_user,
+                    "-e",
+                    &env,
+                    &self.config.container,
+                    &self.config.core_bin,
+                    "--backup-to",
+                    &backup,
+                ],
+            )?
+            .ok_or("容器不存在")?;
+        let source = format!("{}:{backup}", self.config.container);
+        self.docker(
+            "cp",
+            &["cp", &source, db_path.to_str().ok_or("路徑格式錯誤")?],
+        )?
+        .ok_or("容器不存在")?;
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+        let db_backup = preserved_file(&db_path)?;
+        for token in output
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .filter(|s| s.len() == 64)
+        {
+            if !token.eq_ignore_ascii_case(&db_backup.sha256) {
+                return Err("DB 備份 sha256 不符".into());
+            }
+        }
+        let bundle = self
+            .docker_bytes(
+                "bundle",
+                &[
+                    "exec",
+                    "--user",
+                    &self.config.exec_user,
+                    &self.config.container,
+                    "git",
+                    "-C",
+                    &self.config.repo_dir,
+                    "bundle",
+                    "create",
+                    "-",
+                    "--all",
+                ],
+            )?
+            .ok_or("容器不存在")?;
+        write_private(&bundle_path, &bundle)?;
+        let listed = self.git(&[
+            "bundle",
+            "list-heads",
+            bundle_path.to_str().ok_or("路徑格式錯誤")?,
+        ])?;
+        if !listed.status.success() {
+            return Err("git bundle list-heads 失敗".into());
+        }
+        let listed = String::from_utf8(listed.stdout).map_err(|e| e.to_string())?;
+        let mut bundle_refs = Vec::new();
+        for line in listed.lines() {
+            if let Some((oid, name)) = line.split_once(' ') {
+                if name.starts_with("refs/") {
+                    bundle_refs.push(PreservedRefRecord {
+                        ref_name: name.into(),
+                        oid: oid.into(),
+                    });
+                }
+            }
+        }
+        bundle_refs.sort_by(|a, b| a.ref_name.cmp(&b.ref_name));
+        let config = self
+            .docker_bytes(
+                "inspect",
+                &["inspect", "--type", "container", &self.config.container],
+            )?
+            .ok_or("容器不存在")?;
+        write_private(&config_path, &config)?;
+        let manifest = PreservationManifestRecord {
+            db_backup,
+            git_bundle: preserved_file(&bundle_path)?,
+            container_config: preserved_file(&config_path)?,
+            bundle_refs,
+            evidence_files: vec![],
+            retain_until_unix,
+        };
+        write_private(
+            &dir.join("manifest.json"),
+            &serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
+        )?;
+        Ok(manifest)
     }
     fn expected_refs(&mut self) -> Result<Vec<PreservedRefRecord>, String> {
         let i = self.inventory()?;
@@ -294,4 +444,24 @@ impl RetireHostPort for DockerRetireHostPort {
         self.docker("volume rm", &["volume", "rm", name])?;
         Ok(())
     }
+}
+
+fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    f.write_all(data).map_err(|e| e.to_string())
+}
+fn preserved_file(path: &Path) -> Result<PreservedFileRecord, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(PreservedFileRecord {
+        path: path.to_str().ok_or("路徑格式錯誤")?.into(),
+        sha256: format!("{:x}", Sha256::digest(&data)),
+        bytes: data.len() as u64,
+    })
 }

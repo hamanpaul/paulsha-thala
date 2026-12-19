@@ -1963,10 +1963,10 @@
       ],
       "authorization": {
         "source": "ruling",
-        "locator": "authorized_by=dogfood-b1-b0store-e 卡片（主控）；WP-b0store-e（114eceee165b0f4e23d0c2159c663851642476a7）；collection=[[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]],[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]]]"
+        "locator": "authorized_by=dogfood-b1-planpath80-a 卡片（主控）；WP-b0store-e（114eceee165b0f4e23d0c2159c663851642476a7）；collection=[[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]],[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]]]"
       },
       "before_tokens": "# [ test ] fn table_names_equal_schema_tables_constant ( ) { let conn = open_in_memory ( ) . expect ( \"open_in_memory\" ) ; assert_eq ! ( names_of ( & conn , \"table\" ) , set_of ( TABLES ) ) ; assert_eq ! ( TABLES . len ( ) , 54 , \"M1～M3 的 34 張表加上 0005 的 20 張表\" ) ; }",
-      "after_tokens": "# [ test ] fn table_names_equal_schema_tables_constant ( ) { let conn = open_in_memory ( ) . expect ( \"open_in_memory\" ) ; assert_eq ! ( names_of ( & conn , \"table\" ) , set_of ( TABLES ) ) ; assert_eq ! ( TABLES . len ( ) , 94 , \"M1～M3 的 34 張表、0005 的 20 張表、0006 的 38 張表及 0007 的 2 張表\" ) ; }"
+      "after_tokens": "# [ test ] fn table_names_equal_schema_tables_constant ( ) { let conn = open_in_memory ( ) . expect ( \"open_in_memory\" ) ; assert_eq ! ( names_of ( & conn , \"table\" ) , set_of ( TABLES ) ) ; assert_eq ! ( TABLES . len ( ) , 95 , \"M1～M3 的 34 張表、0005 的 20 張表、0006 的 38 張表及 0007 的 3 張表\" ) ; }"
     },
     {
       "path": "crates/thala-store/tests/migration.rs",

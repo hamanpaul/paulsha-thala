@@ -485,6 +485,7 @@ fn harvest_job_with_throttle_fence(
         }
     }
 
+    let mut planner_diagnostic = None;
     // 啟動時保存的骨架與該 job 實際收到的相同；收取後的 facts 已包含輸出，不能重新產生。
     if job.persona == thala_domain::persona::Persona::Planner
         && matches!(
@@ -494,9 +495,13 @@ fn harvest_job_with_throttle_fence(
     {
         if let JobOutcome::Completed { payload } = &mut result.outcome {
             let skeleton = read_planner_skeleton(&runtime_dir)?;
-            if complete_planner_owned_fields(payload, &skeleton).is_err()
-                || serde_json::from_value::<Plan>(payload.clone()).is_err()
-            {
+            let path = if complete_planner_owned_fields(payload, &skeleton).is_err() {
+                Some(String::new())
+            } else {
+                planner_invalid_path(payload)
+            };
+            if let Some(path) = path {
+                planner_diagnostic = Some(path);
                 result.outcome = JobOutcome::Failed(thala_domain::job::FailureClass::OutputInvalid);
             }
         }
@@ -699,16 +704,28 @@ fn harvest_job_with_throttle_fence(
         quota,
         quality: quality_record,
     };
-    thala_store::write::harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage(
+    thala_store::write::harvest_job_result_with_diagnostic(
         connection,
         &record,
         capability.as_ref(),
         candidate_touched_paths,
-        usage.as_ref(),
+        (usage.as_ref(), planner_diagnostic.as_deref()),
         now,
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
     .map_err(store_error)?;
+    if let Some(path) = planner_diagnostic {
+        eprintln!(
+            "planner 輸出無效：job {} attempt {} path {}",
+            job.r#ref.job,
+            job.r#ref.attempt,
+            if path.is_empty() {
+                "無法定位"
+            } else {
+                &path
+            }
+        );
+    }
     // Only the successful collector diagnoses an optional read failure. Retried transactions
     // cannot repeat it, and Core's existing log keeps diagnostics out of libtest's result lines.
     if let Some(error) = stdout_error {
@@ -784,6 +801,95 @@ fn record_candidate_not_retained(
 /// records `CandidateNotRetained` instead.
 // M4 WP0b：匯入掛點需要 paths 與逾時（§13.6 第 27 列）；參數數量超過 clippy 門檻屬預期。
 #[allow(clippy::too_many_arguments)]
+// 每個 JSON 值及結束符號單獨一行，讓 serde 的行號對應至該值或物件。
+fn planner_invalid_path(value: &serde_json::Value) -> Option<String> {
+    fn emit(
+        value: &serde_json::Value,
+        path: &str,
+        lines: &mut Vec<String>,
+        paths: &mut Vec<String>,
+    ) {
+        let mut push = |line: String, pointer: String| {
+            lines.push(line);
+            paths.push(pointer);
+        };
+        match value {
+            serde_json::Value::Object(map) => {
+                push("{".into(), path.into());
+                for (index, (key, child)) in map.iter().enumerate() {
+                    let pointer = format!("{}/{}", path, key.replace('~', "~0").replace('/', "~1"));
+                    lines.push(format!(
+                        "{}:",
+                        serde_json::to_string(key).expect("JSON key")
+                    ));
+                    paths.push(pointer.clone());
+                    emit(child, &pointer, lines, paths);
+                    if index + 1 != map.len() {
+                        lines.push(",".into());
+                        paths.push(path.into());
+                    }
+                }
+                lines.push("}".into());
+                paths.push(path.into());
+            }
+            serde_json::Value::Array(items) => {
+                push("[".into(), path.into());
+                for (index, child) in items.iter().enumerate() {
+                    let pointer = format!("{path}/{index}");
+                    emit(child, &pointer, lines, paths);
+                    if index + 1 != items.len() {
+                        lines.push(",".into());
+                        paths.push(path.into());
+                    }
+                }
+                lines.push("]".into());
+                paths.push(path.into());
+            }
+            _ => push(
+                serde_json::to_string(value).expect("JSON value"),
+                path.into(),
+            ),
+        }
+    }
+    let mut lines = Vec::new();
+    let mut paths = Vec::new();
+    emit(value, "", &mut lines, &mut paths);
+    let error = serde_json::from_str::<Plan>(&lines.join("\n")).err()?;
+    let mut path = paths
+        .get(error.line().saturating_sub(1))
+        .cloned()
+        .unwrap_or_default();
+    let message = error.to_string();
+    if let Some(field) = message
+        .strip_prefix("missing field `")
+        .and_then(|s| s.split('`').next())
+    {
+        path.push('/');
+        path.push_str(field);
+    }
+    let mut safe = String::new();
+    for segment in path.split('/').skip(1) {
+        let mut chars = segment.bytes();
+        let mut valid = true;
+        while let Some(c) = chars.next() {
+            if !(c.is_ascii_alphanumeric()
+                || c == b'_'
+                || c == b'-'
+                || (c == b'~' && matches!(chars.next(), Some(b'0' | b'1'))))
+            {
+                valid = false;
+                break;
+            }
+        }
+        if !valid || safe.len() + segment.len() + 1 > 256 {
+            break;
+        }
+        safe.push('/');
+        safe.push_str(segment);
+    }
+    Some(safe)
+}
+
 fn builder_candidate_at_harvest(
     connection: &Connection,
     git: &thala_git::cli::GitCli,

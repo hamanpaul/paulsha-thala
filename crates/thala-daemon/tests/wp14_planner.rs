@@ -686,3 +686,41 @@ fn planner_invalid_output_exhausts_retry_with_reason() {
         assert_eq!(failure.as_deref(), Some("output_invalid"));
     }
 }
+
+#[test]
+fn planner_output_diagnostics_locate_invalid_fields() {
+    for (tasks, expected) in [
+        (
+            serde_json::json!([{ "text": "a", "done": false }, { "text": "b", "done": false }, { "text": "c", "done": false }, { "text": "secret-value" }]),
+            "/tasks/3/done",
+        ),
+        (
+            serde_json::json!([{ "text": "a", "done": false }, { "text": 123, "done": false }]),
+            "/tasks/1/text",
+        ),
+    ] {
+        let fixture = Planner::new();
+        let path = Path::new(&fixture.config.paths.runtime_root)
+            .join(format!(
+                "job-{}@{}",
+                fixture.job.r#ref.job, fixture.job.r#ref.attempt
+            ))
+            .join("terminal.json");
+        let mut terminal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        terminal["payload"]["tasks"] = tasks;
+        fs::write(&path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+        let mut core =
+            common::core_loop::spawn_core(&fixture.runtime, &fixture.config, &fixture.instance)
+                .unwrap();
+        core.wait_for_first_tick().unwrap();
+        core.request_stop().unwrap();
+        assert!(core.wait().unwrap().success());
+        assert_eq!(
+            thala_store::facts::planner_output_diagnostic(&fixture.connection, &fixture.job.r#ref)
+                .unwrap()
+                .as_deref(),
+            Some(expected)
+        );
+    }
+}

@@ -8083,6 +8083,31 @@ pub fn harvest_job_result_with_capability_before_commit_and_touched_paths_and_us
 where
     F: FnOnce(),
 {
+    harvest_job_result_with_diagnostic(
+        connection,
+        record,
+        capability,
+        candidate_touched_paths,
+        (usage, None),
+        now_unix,
+        before_commit,
+    )
+}
+
+/// 收取時與結果原子保存經淨化的 planner 輸出診斷。
+pub fn harvest_job_result_with_diagnostic<F>(
+    connection: &rusqlite::Connection,
+    record: &HarvestRecord,
+    capability: Option<&SnapshotBody>,
+    candidate_touched_paths: Option<BTreeSet<String>>,
+    usage_and_path: (Option<&thala_domain::budget::UsageRecord>, Option<&str>),
+    now_unix: u64,
+    before_commit: F,
+) -> Result<HarvestOutcome, StoreError>
+where
+    F: FnOnce(),
+{
+    let (usage, diagnostic_path) = usage_and_path;
     immediate(connection, move |tx| {
         let claim_text: String = tx.query_row(
             "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
@@ -8163,6 +8188,13 @@ where
             &acceptance,
             Some(record.isolation),
         )?;
+
+        if let Some(path) = diagnostic_path {
+            tx.execute(
+                "INSERT INTO planner_output_diagnostics(job_id, attempt, path, recorded_seq) VALUES (?1, ?2, ?3, ?4)",
+                params![record.job.job.as_ref(), record.job.attempt, path, sqlite_seq(result.result_seq)?],
+            )?;
+        }
 
         if let Some(candidate) = &record.candidate {
             if candidate.claim != claim {

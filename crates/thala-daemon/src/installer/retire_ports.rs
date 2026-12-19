@@ -33,6 +33,7 @@ pub(crate) struct RetireConfigRecord {
 }
 pub(crate) struct DockerRetireHostPort {
     pub config: RetireConfigRecord,
+    pub environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 }
 impl DockerRetireHostPort {
     fn docker(&self, kind: &str, args: &[&str]) -> Result<Option<String>, String> {
@@ -48,7 +49,7 @@ impl DockerRetireHostPort {
             "DOCKER_CONTEXT",
             "DOCKER_CONFIG",
         ] {
-            if let Some(value) = std::env::var_os(key) {
+            if let Some(value) = self.environment.get(std::ffi::OsStr::new(key)) {
                 cmd.env(key, value);
             }
         }

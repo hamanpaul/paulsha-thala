@@ -14,6 +14,7 @@ fn port(dir: &std::path::Path, script: &str) -> DockerRetireHostPort {
     std::fs::write(&docker, script).unwrap();
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
     DockerRetireHostPort {
+        environment: std::collections::BTreeMap::new(),
         config: RetireConfigRecord {
             docker,
             container: "old".into(),
@@ -330,31 +331,21 @@ fn irreversible_removes_only_fixed_existing_volumes_and_resumes_missing_containe
 
 #[test]
 fn docker_environment_is_isolated() {
-    const MARKER: &str = "THALA_TEST_RETIRE_ENV_CHILD";
-    if std::env::var_os(MARKER).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "installer::retire_ports_tests::docker_environment_is_isolated",
-                "--nocapture",
-            ])
-            .env_clear()
-            .env(MARKER, "1")
-            .env("PATH", "/synthetic/bin")
-            .env("HOME", "/synthetic/home")
-            .env("DOCKER_HOST", "synthetic-host")
-            .env("DOCKER_CONTEXT", "synthetic-context")
-            .env("DOCKER_CONFIG", "/synthetic/config")
-            .env("UNRELATED_SECRET", "synthetic-value")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("environment");
     let script = format!("#!/usr/bin/python3\nimport os\nwith open({:?}, 'w') as f:\n for k in sorted(os.environ):\n  f.write(k + '=' + os.environ[k] + '\\n')\n", output.to_str().unwrap());
     let mut p = port(dir.path(), &script);
+    p.environment = [
+        ("PATH", "/synthetic/bin"),
+        ("HOME", "/synthetic/home"),
+        ("DOCKER_HOST", "synthetic-host"),
+        ("DOCKER_CONTEXT", "synthetic-context"),
+        ("DOCKER_CONFIG", "/synthetic/config"),
+        ("UNRELATED_SECRET", "synthetic-value"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect();
     p.close_intake().unwrap();
     assert_eq!(std::fs::read_to_string(output).unwrap(), "DOCKER_CONFIG=/synthetic/config\nDOCKER_CONTEXT=synthetic-context\nDOCKER_HOST=synthetic-host\nHOME=/synthetic/home\nLC_CTYPE=C.UTF-8\nPATH=/synthetic/bin\n");
 }

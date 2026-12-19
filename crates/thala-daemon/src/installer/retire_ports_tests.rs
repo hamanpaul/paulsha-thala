@@ -118,3 +118,200 @@ fn docker_errors_and_unrecognized_output_are_not_success() {
         .contains("permission denied"));
     assert!(p.preserve(0).unwrap_err().contains("d1retire-b2c"));
 }
+
+#[test]
+fn scenario_inventory_and_all_docker_arguments() {
+    use super::retire::*;
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = dir.path().join("scenario");
+    let log = dir.path().join("log");
+    let inventory = serde_json::json!({
+        "intake_closed":true,"intake_gate":null,"release_switch_open":false,
+        "open_claims":["a","b"],
+        "active_attempts":[{"job_id":"j","attempt":1,"claim_id":"a","state":"ready"}],
+        "unreconciled_git_operations":[{"operation_id":"o","kind":"k","claim_id":"a"}],
+        "merge_queue_entries":[{"repo":"r","target_branch":"main","claim_id":"a","ready_seq":1}],
+        "closed_claims":[{"claim_id":"c","closure_kind":"done","ship_ref":"refs/s","merge_commit":null,"evidence_count":1}],
+        "candidate_refs":[{"ref_name":"refs/z","claim_id":"c","candidate_id":"x","retain_until_unix":42,"live":true},{"ref_name":"refs/dead","claim_id":"c","candidate_id":"y","retain_until_unix":null,"live":false}],
+        "ship_refs":[{"ref_name":"refs/s","claim_id":"c","ship_candidate_id":"s","live":true}],
+        "git_refs":[{"ref_name":"refs/z","oid":"zid"},{"ref_name":"refs/s","oid":"sid"}],"min_retain_until_unix":42
+    });
+    std::fs::write(&scenario, inventory.to_string()).unwrap();
+    let script = format!("#!/bin/sh\nprintf '%s\\n' '---' \"$@\" >> '{}'\n/usr/bin/env | /usr/bin/cut -d= -f1 | /usr/bin/sort >> '{}'\nif [ \"$1\" = exec ] && [ \"$8\" = admin ]; then /bin/cat '{}'; elif [ \"$1\" = inspect ]; then if [ \"$3\" = '{{{{.State.Running}}}}' ]; then printf false; else printf no; fi; elif [ \"$1\" = volume ] && [ \"$2\" = ls ]; then printf 'v1\\nv2\\n'; fi\n", log.display(), dir.path().join("env").display(), scenario.display());
+    let mut p = port(dir.path(), &script);
+    p.close_intake().unwrap();
+    assert_eq!(
+        p.facts().unwrap(),
+        RetireFactsRecord {
+            intake_closed: Some(true),
+            open_claims: Some(2),
+            active_attempts: Some(1),
+            unreconciled_git_operations: Some(1),
+            merge_queue_entries: Some(1)
+        }
+    );
+    assert_eq!(
+        p.expected_refs().unwrap(),
+        vec![
+            PreservedRefRecord {
+                ref_name: "refs/s".into(),
+                oid: "sid".into()
+            },
+            PreservedRefRecord {
+                ref_name: "refs/z".into(),
+                oid: "zid".into()
+            }
+        ]
+    );
+    assert_eq!(
+        p.closed_claims().unwrap(),
+        vec![ReadbackCandidateRecord {
+            claim_id: "c".into(),
+            ship_ref: Some("refs/s".into())
+        }]
+    );
+    assert_eq!(p.min_retain_until_unix().unwrap(), 42);
+    assert!(p.expected_evidence().unwrap().is_empty());
+    p.set_restart_no().unwrap();
+    p.stop_container().unwrap();
+    assert_eq!(p.container_running().unwrap(), Some(false));
+    assert_eq!(p.restart_policy().unwrap().as_deref(), Some("no"));
+    p.remove_container().unwrap();
+    assert_eq!(p.existing_volumes().unwrap(), vec!["v1", "v2"]);
+    p.remove_volume("v1").unwrap();
+    let inv =
+        "---\nexec\n--user\ncore\n-e\nTHALA_CONFIG=/config\nold\n/cli\nadmin\nretire-inventory\n";
+    let expected = format!("---\nexec\n--user\ncore\n-e\nTHALA_CONFIG=/config\nold\n/cli\nintake\nclose\n{}---\nupdate\n--restart=no\nold\n---\nstop\n--time\n12\nold\n---\ninspect\n--format\n{{{{.State.Running}}}}\nold\n---\ninspect\n--format\n{{{{.HostConfig.RestartPolicy.Name}}}}\nold\n---\nrm\nold\n---\nvolume\nls\n--format\n{{{{.Name}}}}\n---\nvolume\nrm\nv1\n", inv.repeat(4));
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), expected);
+    let env = std::fs::read_to_string(dir.path().join("env")).unwrap();
+    for name in env.lines() {
+        assert!(
+            [
+                "PATH",
+                "HOME",
+                "DOCKER_HOST",
+                "DOCKER_CONTEXT",
+                "DOCKER_CONFIG",
+                "PWD"
+            ]
+            .contains(&name),
+            "unexpected env: {name}"
+        );
+    }
+    let mut missing = inventory.clone();
+    missing["git_refs"] = serde_json::json!([]);
+    std::fs::write(&scenario, missing.to_string()).unwrap();
+    assert!(p.expected_refs().unwrap_err().contains("缺少 git ref"));
+    std::fs::write(&scenario, "invalid").unwrap();
+    assert!(p.facts().unwrap_err().contains("inventory 格式錯誤"));
+}
+
+#[test]
+fn consumer_errors_stop_before_next_link_and_readback_is_unavailable() {
+    use super::retire::*;
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = port(dir.path(), "#!/bin/sh\nexit 99\n");
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    symlink("old", &second).unwrap();
+    p.config.consumer_links = vec![
+        ConsumerLinkRecord {
+            path: first.clone(),
+            from: "old".into(),
+            to: "new".into(),
+        },
+        ConsumerLinkRecord {
+            path: second.clone(),
+            from: "old".into(),
+            to: "new".into(),
+        },
+    ];
+    assert!(p.switch_consumers().is_err());
+    assert_eq!(
+        std::fs::read_link(&second).unwrap(),
+        std::path::Path::new("old")
+    );
+    std::fs::write(&first, "regular").unwrap();
+    assert!(p.switch_consumers().is_err());
+    assert_eq!(
+        std::fs::read_link(&second).unwrap(),
+        std::path::Path::new("old")
+    );
+    let f = PreservedFileRecord {
+        path: "x".into(),
+        sha256: "a".repeat(64),
+        bytes: 1,
+    };
+    let manifest = PreservationManifestRecord {
+        db_backup: f.clone(),
+        git_bundle: f.clone(),
+        container_config: f,
+        bundle_refs: vec![],
+        evidence_files: vec![],
+        retain_until_unix: 0,
+    };
+    let candidate = ReadbackCandidateRecord {
+        claim_id: "c".into(),
+        ship_ref: None,
+    };
+    assert_eq!(p.preserve(0).unwrap_err(), "保存與讀回由 d1retire-b2c 實作");
+    assert_eq!(
+        p.readback(&candidate, &manifest).unwrap_err(),
+        "保存與讀回由 d1retire-b2c 實作"
+    );
+    let mut p = port(dir.path(), "#!/bin/sh\nexit 0\n");
+    assert_eq!(p.restart_policy().unwrap(), None);
+}
+
+#[test]
+fn irreversible_removes_only_fixed_existing_volumes_and_resumes_missing_container() {
+    use super::retire::*;
+    use super::retire_exec::*;
+    for missing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let scenario = dir.path().join("missing");
+        if missing {
+            std::fs::write(&scenario, "yes").unwrap();
+        }
+        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -f '{}' ] && {{ [ \"$1\" = inspect ] || [ \"$1\" = rm ]; }}; then printf 'No such container' >&2; exit 1; fi\nif [ \"$1\" = inspect ]; then if [ \"$3\" = '{{{{.State.Running}}}}' ]; then printf false; else printf no; fi; elif [ \"$1\" = volume ] && [ \"$2\" = ls ]; then printf 'fixed\\nextra\\n'; fi\n", log.display(), scenario.display());
+        let mut p = port(dir.path(), &script);
+        let mut j = RetireMemoryJournalRecord::default();
+        let file = |path| serde_json::json!({"path":path,"sha256":"a".repeat(64),"bytes":1});
+        let saved = serde_json::json!({"manifest":{"db_backup":file("db"),"git_bundle":file("bundle"),"container_config":file("config"),"bundle_refs":[],"evidence_files":[],"retain_until_unix":10},"expected_refs":[],"expected_evidence":[],"min_retain_until_unix":10,"closed_claims":[],"samples":[]});
+        for step in [
+            "close_writes",
+            "confirm_zeros",
+            "preserve",
+            "readback",
+            "disable_restart",
+            "stop_container",
+            "confirm_stopped",
+            "switch_consumers",
+        ] {
+            j.record_intent(step).unwrap();
+            let value = match step {
+                "preserve" => saved.clone(),
+                "readback" => serde_json::json!({"samples":[],"results":[]}),
+                _ => serde_json::Value::Null,
+            };
+            j.record_result(step, value).unwrap();
+        }
+        if missing {
+            j.record_intent("remove_container").unwrap();
+        }
+        let fixed = vec!["fixed".to_string(), "absent".to_string()];
+        assert_eq!(
+            retire_irreversible(
+                &mut p,
+                &mut j,
+                &retire_plan("old", &fixed).unwrap(),
+                &fixed,
+                true
+            )
+            .unwrap(),
+            vec!["fixed"]
+        );
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "inspect --format {{.State.Running}} old\ninspect --format {{.HostConfig.RestartPolicy.Name}} old\nrm old\nvolume ls --format {{.Name}}\nvolume rm fixed\n");
+    }
+}

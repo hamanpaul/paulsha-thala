@@ -891,6 +891,7 @@ fn cortex_injected_ports_complete_formal_replacement() {
         pending_dependency: None,
         container: None,
         vanishes_on_stop: false,
+        rewritten_until_stop: false,
     };
     config.adapter.inventory.entries = vec![
         entry("~/copy", EntryKind::File, None),

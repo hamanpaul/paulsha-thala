@@ -246,7 +246,8 @@ fn is_cortex_unit(name: &str, user: bool) -> bool {
         || name.starts_with("cortex-gate-job@"))
         && name.ends_with(".service");
     if user {
-        job || USER_UNIT_SUFFIXES.iter().any(|s| name.ends_with(s))
+        job || ((name.starts_with("cortex-") || name.starts_with("hippo-"))
+            && USER_UNIT_SUFFIXES.iter().any(|s| name.ends_with(s)))
     } else {
         job || SYSTEM_UNITS.contains(&name)
     }

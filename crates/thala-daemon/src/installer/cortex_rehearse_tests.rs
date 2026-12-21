@@ -536,3 +536,61 @@ fn cli_reports_success_and_refuses_missing_config() {
     assert!(String::from_utf8_lossy(&missing.stderr).starts_with("REFUSED"));
     assert!(missing.stdout.is_empty());
 }
+
+#[test]
+fn writers_agree_on_missing_items_and_marker_process() {
+    use super::cortex_disable_exec::{HostCopyRecord, HostProcessRecord, HostUnitRecord};
+    struct SyntheticHost(String);
+    impl HostOpsPort for SyntheticHost {
+        fn unit(&mut self, _: &str, _: Option<&str>) -> Result<HostUnitRecord, String> {
+            Ok(HostUnitRecord { facts: super::cortex_disable::UnitFacts {
+                unit_file_state: "not-found".into(), active_state: "inactive".into(), wants_exists: None,
+            }, main_pid: 0 })
+        }
+        fn processes(&mut self) -> Result<Vec<HostProcessRecord>, String> {
+            Ok(vec![HostProcessRecord { pid: 123, uid: 1, command_line: self.0.clone(), started_ticks: 1, started_unix: 1 }])
+        }
+        fn copy(&mut self, _: &str) -> Result<HostCopyRecord, String> { Err("不存在的副本不應讀取".into()) }
+        fn stop_disable(&mut self, _: &str) -> Result<(), String> { unreachable!() }
+        fn enable(&mut self, _: &str) -> Result<(), String> { unreachable!() }
+        fn start(&mut self, _: &str) -> Result<(), String> { unreachable!() }
+        fn stop_process(&mut self, _: u32, _: u64) -> Result<(), String> { unreachable!() }
+        fn import_succeeds(&mut self, _: &str, _: &str) -> Result<bool, String> { Ok(false) }
+        fn content_hits(&mut self, _: &str, _: &[String]) -> Result<Vec<String>, String> { Ok(vec![]) }
+        fn set_copy_mode(&mut self, _: &str, _: u64, _: u64, _: u32) -> Result<u32, String> { unreachable!() }
+    }
+    let fixture = Fixture::new();
+    std::fs::remove_dir_all(fixture.home.join("prog")).unwrap();
+    let (config, digest) = super::host::read_cortex_config(&fixture.config).unwrap();
+    let mut host = SyntheticHost(config.adapter.disable_inventory.cortex_command_marker.clone());
+    let expected = super::cortex::writers_can_restart(&config.adapter.disable_inventory, &config.adapter.home, &mut host).unwrap();
+    assert_eq!(expected, [("service".into(), false), ("copy".into(), false), ("pid:123".into(), true)]);
+    let mut retire = super::retire_ports::DockerRetireHostPort { config: config.retire.clone(), environment: BTreeMap::new(), inventory_cache: None, bundle_cache: None };
+    let report = super::cortex_rehearse::rehearse(&config, &digest, &mut host, &QuietWriter, &super::cortex_git_exec::CommandGitPort, &super::cortex_removal_exec::GitTrackedFilesPort, &mut retire);
+    let actual: Vec<_> = report["writers"]["entries"].as_array().unwrap().iter().map(|e| (e["id"].as_str().unwrap().to_owned(), e["can_restart"].as_bool().unwrap())).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn rewritten_file_is_reported_without_removal_blocker() {
+    let fixture = Fixture::new();
+    let (mut config, digest) = super::host::read_cortex_config(&fixture.config).unwrap();
+    let entry = config.adapter.inventory.entries.iter_mut().find(|e| e.path == "~/items/file").unwrap();
+    entry.rewritten_until_stop = true;
+    let executable = super::cortex_inventory::validate_entry(entry).unwrap();
+    let home = config.adapter.home.to_str().unwrap();
+    let id = super::cortex_removal::plan_removal(&[executable], home, &[]).unwrap()[0].id.clone();
+    use std::os::unix::fs::MetadataExt;
+    let path = fixture.home.join("items/file");
+    let metadata = std::fs::metadata(&path).unwrap();
+    config.adapter.identities.insert(id, super::cortex_removal::RemovalIdentityRecord { device: metadata.dev(), inode: metadata.ino() });
+    let replacement = fixture.home.join("replacement");
+    std::fs::write(&replacement, b"updated").unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+    let mut host = SystemHostOpsPort::new(config.systemctl.clone(), config.adapter.home.clone(), config.copy_roots.clone());
+    let mut retire = super::retire_ports::DockerRetireHostPort { config: config.retire.clone(), environment: BTreeMap::new(), inventory_cache: None, bundle_cache: None };
+    let report = super::cortex_rehearse::rehearse(&config, &digest, &mut host, &QuietWriter, &super::cortex_git_exec::CommandGitPort, &super::cortex_removal_exec::GitTrackedFilesPort, &mut retire);
+    let step = report["removal"]["steps"].as_array().unwrap().iter().find(|s| s["path"].as_str().unwrap().ends_with("items/file")).unwrap();
+    assert_eq!(step["judgment"], "rewritten_until_stop：writer 停止後接受");
+    assert!(!blocking(&report).iter().any(|b| b.starts_with("removal: ") && b.contains("items/file")));
+}

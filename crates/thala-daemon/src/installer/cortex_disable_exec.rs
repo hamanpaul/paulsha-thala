@@ -607,7 +607,9 @@ impl HostOpsPort for SystemHostOpsPort {
                 active_state: get("ActiveState")?.into(),
                 wants_exists,
             },
-            main_pid: get("MainPID")?.parse().map_err(|_| "MainPID 格式錯誤")?,
+            main_pid: fields
+                .get("MainPID")
+                .map_or(Ok(0), |v| v.parse().map_err(|_| "MainPID 格式錯誤"))?,
         })
     }
     fn stop_disable(&mut self, unit: &str) -> Result<(), String> {

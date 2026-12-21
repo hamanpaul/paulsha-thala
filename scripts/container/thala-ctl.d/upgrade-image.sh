@@ -115,7 +115,7 @@ PY
   docker rm "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo "FAILED 移除已停止容器失敗${chain_hint}"; return 4; }
   output=$(THALA_IMAGE="$image" "$ctl" up --resume-fresh --installer-run "$run_label" 2>&1) || { rc=$?; thala_ctl_image_result "$rc" "新 image 啟動失敗；備份=$backup${chain_hint}" "$output"; return "$rc"; }
   thala_ctl_image_op set new_container_id "$(docker inspect --format '{{.Id}}' "${THALA_CONTAINER:-thala-runtime}" 2>/dev/null || true)" || true
-  output=$("$ctl" exec doctor --strict 2>&1) || {
+  output=$(thala_ctl_doctor_strict_settle) || {
     rc=$?
     # Strict can fail before rendering its report. Fetch the read-only doctor
     # view separately; this exposes kind/detail, never credential file contents.

@@ -849,3 +849,42 @@ fn changed_symlink_identity_or_target_stops() {
         );
     }
 }
+
+#[test]
+fn rewritten_file_is_removed_after_shutdown() {
+    use super::cortex_removal::{plan_removal, RemovalIdentityRecord};
+    use super::cortex_removal_exec::{execute_inventory, GitTrackedFilesPort};
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    std::fs::write(&path, b"first").unwrap();
+    let mut item = executable(&path, "file", vec![]).entry().clone();
+    item.rewritten_until_stop = true;
+    let entries = vec![super::cortex_inventory::validate_entry(&item).unwrap()];
+    let home = temp.path().to_str().unwrap();
+    let steps = plan_removal(&entries, home, &[]).unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let identities = [(
+        steps[0].id.clone(),
+        RemovalIdentityRecord {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+    )]
+    .into_iter()
+    .collect();
+    let replacement = temp.path().join("replacement");
+    std::fs::write(&replacement, b"second").unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+    execute_inventory(
+        &entries,
+        &[],
+        &identities,
+        &mut MemoryRemovalJournalRecord::default(),
+        &GitTrackedFilesPort,
+        true,
+        home,
+    )
+    .unwrap();
+    assert!(!path.exists());
+}

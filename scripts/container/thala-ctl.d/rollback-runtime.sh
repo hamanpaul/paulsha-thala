@@ -35,7 +35,7 @@ thala_ctl_direct_rollback_runtime() {
   output=$("$ctl" up --resume-fresh 2>&1) || { thala_ctl_image_result 4 "啟動失敗；$note" "$output"; return 4; }
   output=$(thala_ctl_wait_release_settled "$builtin" 2>&1) || { thala_ctl_image_result 4 "release 未收斂；$note" "$output"; return 4; }
   [[ "$(readlink -- "$release_root/current")" == "build-$builtin" ]] || { echo "FAILED release 指標不符；$note"; return 4; }
-  output=$("$ctl" exec doctor --strict 2>&1) || { thala_ctl_image_result 4 "doctor 失敗；$note" "$output"; return 4; }
+  output=$(thala_ctl_doctor_strict_settle) || { thala_ctl_image_result 4 "doctor 失敗；$note" "$output"; return 4; }
   thala_ctl_runtime_upgrade_record consume || { echo 'FAILED 無法封存升級紀錄；人工檢查 Drain 與紀錄，依 runbook 處置，最後手段為整套重裝'; return 4; }
   note='Drain 保留'
   if [[ "$owned" == true ]]; then

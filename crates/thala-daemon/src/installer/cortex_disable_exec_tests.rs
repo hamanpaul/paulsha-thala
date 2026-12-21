@@ -1147,3 +1147,25 @@ fn missing_unit_load_state_accepts_empty_file_state() {
     std::fs::write(&script, "#!/bin/sh\nprintf 'LoadState=loaded\\nUnitFileState=\\nActiveState=inactive\\nMainPID=0\\n'\n").unwrap();
     assert!(host.unit("fixture.service", None).is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn timer_without_main_pid_and_invalid_main_pid() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("systemctl");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'UnitFileState=disabled\\nActiveState=inactive\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut host = SystemHostOpsPort::new(&script, temp.path(), vec![]);
+    assert_eq!(host.unit("cortex-manager.timer", None).unwrap().main_pid, 0);
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'UnitFileState=disabled\\nActiveState=inactive\\nMainPID=invalid\\n'\n",
+    )
+    .unwrap();
+    assert!(host.unit("cortex-manager.timer", None).is_err());
+}

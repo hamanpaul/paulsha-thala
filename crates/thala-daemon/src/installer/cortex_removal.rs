@@ -186,7 +186,10 @@ pub fn judge_removal(
     let device = observation.device.ok_or("缺少 device")?;
     let inode = observation.inode.ok_or("缺少 inode")?;
     observation.mode.ok_or("缺少 mode")?;
-    if kind != entry.kind || device != expected.device || inode != expected.inode {
+    if kind != entry.kind
+        || device != expected.device
+        || (inode != expected.inode && !(entry.rewritten_until_stop && shutdown_confirmed))
+    {
         return Ok(RemovalJudgmentRecord::Stop("種類或身分改變".into()));
     }
     if kind == EntryKind::File && observation.nlink.ok_or("缺少 nlink")? != 1 {

@@ -114,6 +114,42 @@ impl DockerRetireHostPort {
             .map_err(|e| format!("docker {kind}: {e}"))?;
         Ok(self.docker_result(kind, output)?.map(|_| ()))
     }
+    fn change_consumers(&self, restore: bool) -> Result<(), String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        for link in &self.config.consumer_links {
+            let (source, destination) = if restore {
+                (&link.to, &link.from)
+            } else {
+                (&link.from, &link.to)
+            };
+            let target = std::fs::read_link(&link.path)
+                .map_err(|e| format!("讀取 consumer symlink 失敗：{e}"))?;
+            if target == *destination {
+                continue;
+            }
+            if target != *source {
+                return Err("consumer symlink 目標不符".into());
+            }
+            let dir = link.path.parent().ok_or("consumer 路徑缺少目錄")?;
+            let tmp = loop {
+                let p = dir.join(format!(
+                    ".thala-retire-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::os::unix::fs::symlink(destination, &p) {
+                    Ok(()) => break p,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e.to_string()),
+                }
+            };
+            if let Err(e) = std::fs::rename(&tmp, &link.path) {
+                let _ = std::fs::remove_file(tmp);
+                return Err(e.to_string());
+            }
+        }
+        Ok(())
+    }
     fn git(&self, args: &[&str]) -> Result<std::process::Output, String> {
         if !self.config.git.is_absolute() {
             return Err("git 必須為絕對路徑".into());
@@ -521,34 +557,54 @@ impl RetireHostPort for DockerRetireHostPort {
         )
     }
     fn switch_consumers(&mut self) -> Result<(), String> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        for link in &self.config.consumer_links {
-            let target = std::fs::read_link(&link.path)
-                .map_err(|e| format!("讀取 consumer symlink 失敗：{e}"))?;
-            if target == link.to {
-                continue;
-            }
-            if target != link.from {
-                return Err("consumer symlink 目標不符".into());
-            }
-            let dir = link.path.parent().ok_or("consumer 路徑缺少目錄")?;
-            let tmp = loop {
-                let p = dir.join(format!(
-                    ".thala-retire-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Ordering::Relaxed)
-                ));
-                match std::os::unix::fs::symlink(&link.to, &p) {
-                    Ok(()) => break p,
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(e.to_string()),
-                }
-            };
-            if let Err(e) = std::fs::rename(&tmp, &link.path) {
-                let _ = std::fs::remove_file(tmp);
-                return Err(e.to_string());
-            }
+        self.change_consumers(false)
+    }
+    fn restore_consumers(&mut self) -> Result<(), String> {
+        self.change_consumers(true)
+    }
+    fn restore_restart_policy(&mut self, policy: &str) -> Result<(), String> {
+        let valid = matches!(policy, "no" | "always" | "unless-stopped" | "on-failure")
+            || policy.strip_prefix("on-failure:").is_some_and(|n| {
+                !n.is_empty()
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                    && n.bytes().any(|b| b != b'0')
+            });
+        if !valid {
+            return Err("重新啟動策略無效".into());
         }
+        self.docker(
+            "update",
+            &[
+                "update",
+                &format!("--restart={policy}"),
+                &self.config.container,
+            ],
+        )?
+        .ok_or("容器不存在")?;
+        Ok(())
+    }
+    fn start_container(&mut self) -> Result<(), String> {
+        self.docker("start", &["start", &self.config.container])?
+            .ok_or("容器不存在")?;
+        Ok(())
+    }
+    fn reopen_intake(&mut self) -> Result<(), String> {
+        let env = format!("THALA_CONFIG={}", self.config.daemon_config);
+        self.docker(
+            "intake open",
+            &[
+                "exec",
+                "--user",
+                &self.config.exec_user,
+                "-e",
+                &env,
+                &self.config.container,
+                &self.config.thala_cli,
+                "intake",
+                "open",
+            ],
+        )?
+        .ok_or("容器不存在")?;
         Ok(())
     }
     fn remove_container(&mut self) -> Result<(), String> {

@@ -697,3 +697,55 @@ fn docker_retirement_resumes_same_preservation_after_second_readback_failure() {
     }
     assert_eq!(oid.len(), 40);
 }
+
+#[test]
+fn restore_commands_and_consumer_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args");
+    let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n", log.display());
+    let mut p = port(dir.path(), &script);
+    for policy in [
+        "no",
+        "always",
+        "unless-stopped",
+        "on-failure",
+        "on-failure:3",
+    ] {
+        p.restore_restart_policy(policy).unwrap();
+    }
+    let before = std::fs::read_to_string(&log).unwrap();
+    for policy in ["", "on-failure:0", "on-failure:-1", "always ", "no;true"] {
+        assert!(p.restore_restart_policy(policy).is_err());
+    }
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), before);
+    p.start_container().unwrap();
+    p.reopen_intake().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        concat!(
+            "update\n--restart=no\nold\n",
+            "update\n--restart=always\nold\n",
+            "update\n--restart=unless-stopped\nold\n",
+            "update\n--restart=on-failure\nold\n",
+            "update\n--restart=on-failure:3\nold\n",
+            "start\nold\n",
+            "exec\n--user\ncore\n-e\nTHALA_CONFIG=/config\nold\n/cli\nintake\nopen\n"
+        )
+    );
+    let link = dir.path().join("link");
+    symlink("new", &link).unwrap();
+    p.config.consumer_links.push(ConsumerLinkRecord {
+        path: link.clone(),
+        from: "old".into(),
+        to: "new".into(),
+    });
+    p.restore_consumers().unwrap();
+    p.restore_consumers().unwrap();
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::Path::new("old")
+    );
+    std::fs::remove_file(&link).unwrap();
+    symlink("other", &link).unwrap();
+    assert!(p.restore_consumers().is_err());
+}

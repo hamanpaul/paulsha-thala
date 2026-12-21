@@ -26,6 +26,10 @@ pub trait RetireHostPort {
     fn container_running(&mut self) -> Result<Option<bool>, String>;
     fn restart_policy(&mut self) -> Result<Option<String>, String>;
     fn switch_consumers(&mut self) -> Result<(), String>;
+    fn restore_restart_policy(&mut self, policy: &str) -> Result<(), String>;
+    fn start_container(&mut self) -> Result<(), String>;
+    fn restore_consumers(&mut self) -> Result<(), String>;
+    fn reopen_intake(&mut self) -> Result<(), String>;
     fn remove_container(&mut self) -> Result<(), String>;
     fn existing_volumes(&mut self) -> Result<Vec<String>, String>;
     fn remove_volume(&mut self, name: &str) -> Result<(), String>;
@@ -208,10 +212,23 @@ pub fn retire_before_irreversible(
     sample_count: usize,
 ) -> Result<(), String> {
     checked_plan(plan)?;
+    if journal.completed("restored")? {
+        return Err("退役已恢復，需新的 run".into());
+    }
     for step in &plan[..8] {
         let name = step_name(step.kind);
         if journal.completed(name)? {
             continue;
+        }
+        if step.kind == RetireStepKind::CloseWrites && !journal.completed("intake_original")? {
+            let closed = port.facts()?.intake_closed.ok_or("intake 原狀不明")?;
+            journal.record_intent("intake_original")?;
+            journal.record_result("intake_original", json!({"intake_closed": closed}))?;
+        }
+        if step.kind == RetireStepKind::DisableRestart && !journal.completed("restart_original")? {
+            let policy = port.restart_policy()?.ok_or("重新啟動策略原狀不明")?;
+            journal.record_intent("restart_original")?;
+            journal.record_result("restart_original", json!({"policy": policy}))?;
         }
         journal.record_intent(name)?;
         let value = match step.kind {
@@ -298,6 +315,60 @@ pub fn retire_before_irreversible(
             _ => unreachable!(),
         };
         journal.record_result(name, value)?;
+    }
+    Ok(())
+}
+pub fn retire_restore(
+    port: &mut impl RetireHostPort,
+    journal: &mut impl RetireJournalPort,
+    plan: &[RetireStepRecord],
+) -> Result<(), String> {
+    checked_plan(plan)?;
+    if journal.intent("remove_container")? || journal.intent("remove_volumes")? {
+        return Err("不可回頭階段已開始".into());
+    }
+    if journal.intent("disable_restart")? && !journal.completed("restore_restart")? {
+        let original = journal
+            .result("restart_original")?
+            .ok_or("缺少 restart 原狀")?;
+        let policy = original
+            .get("policy")
+            .and_then(Value::as_str)
+            .ok_or("restart 原狀無效")?;
+        journal.record_intent("restore_restart")?;
+        port.restore_restart_policy(policy)?;
+        journal.record_result("restore_restart", Value::Null)?;
+    }
+    if journal.intent("stop_container")? && !journal.completed("start_container")? {
+        journal.record_intent("start_container")?;
+        port.start_container()?;
+        if port.container_running()? != Some(true) {
+            return Err("容器尚未啟動或狀態不明".into());
+        }
+        journal.record_result("start_container", Value::Null)?;
+    }
+    if journal.intent("switch_consumers")? && !journal.completed("restore_consumers")? {
+        journal.record_intent("restore_consumers")?;
+        port.restore_consumers()?;
+        journal.record_result("restore_consumers", Value::Null)?;
+    }
+    if journal.intent("close_writes")? {
+        let original = journal
+            .result("intake_original")?
+            .ok_or("缺少 intake 原狀")?;
+        let closed = original
+            .get("intake_closed")
+            .and_then(Value::as_bool)
+            .ok_or("intake 原狀無效")?;
+        if !closed && !journal.completed("reopen_intake")? {
+            journal.record_intent("reopen_intake")?;
+            port.reopen_intake()?;
+            journal.record_result("reopen_intake", Value::Null)?;
+        }
+    }
+    if !journal.completed("restored")? {
+        journal.record_intent("restored")?;
+        journal.record_result("restored", Value::Null)?;
     }
     Ok(())
 }

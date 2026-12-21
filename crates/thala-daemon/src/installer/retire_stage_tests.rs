@@ -217,6 +217,18 @@ impl RetireHostPort for Host {
     fn restart_policy(&mut self) -> Result<Option<String>, String> {
         Ok((!self.removed).then(|| "no".into()))
     }
+    fn restore_restart_policy(&mut self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn start_container(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn restore_consumers(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn reopen_intake(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn switch_consumers(&mut self) -> Result<(), String> {
         self.call("switch");
         Ok(())
@@ -351,12 +363,12 @@ fn stage_orders_operations_and_recovers_partial_removal() {
     adapter.inner.fail_stop = false;
     adapter.reenable_entrypoints().unwrap();
     adapter.stop_and_disable().unwrap();
-    assert!(adapter.reenable_entrypoints().is_err());
     assert!(!adapter.verify_absent().unwrap());
     assert_eq!(
         &events.borrow()[2..],
         &[
             "inner:stop",
+            "host:facts",
             "host:close",
             "host:facts",
             "host:preserve",
@@ -371,6 +383,7 @@ fn stage_orders_operations_and_recovers_partial_removal() {
     assert!(adapter.remove_all().is_err());
     adapter.port.borrow_mut().fail_volume = false;
     adapter.remove_all().unwrap();
+    assert!(adapter.reenable_entrypoints().is_err());
     let log = events.borrow();
     assert_eq!(
         log.iter().filter(|s| *s == "host:remove_container").count(),
@@ -465,6 +478,18 @@ impl RetireHostPort for SharedHost {
     }
     fn restart_policy(&mut self) -> Result<Option<String>, String> {
         self.0.borrow_mut().restart_policy()
+    }
+    fn restore_restart_policy(&mut self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn start_container(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn restore_consumers(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn reopen_intake(&mut self) -> Result<(), String> {
+        Ok(())
     }
     fn switch_consumers(&mut self) -> Result<(), String> {
         self.0.borrow_mut().switch_consumers()
@@ -569,7 +594,7 @@ fn dispatch_retire_journal_survives_engine_saves_and_recovery() {
         .iter()
         .filter(|i| i.key.scope == InstallerItemScopeKind::Retire)
         .collect();
-    assert_eq!(retire.len(), 10);
+    assert_eq!(retire.len(), 12);
     assert!(retire
         .iter()
         .filter(|i| i.key.step != "remove_volumes")
@@ -590,7 +615,7 @@ fn dispatch_retire_journal_survives_engine_saves_and_recovery() {
             .iter()
             .filter(|i| i.key.scope == InstallerItemScopeKind::Retire && i.observation.is_some())
             .count(),
-        10
+        12
     );
     let log = events.borrow();
     for event in ["host:close", "host:preserve", "host:remove_container"] {

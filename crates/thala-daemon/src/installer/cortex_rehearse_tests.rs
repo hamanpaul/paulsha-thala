@@ -255,7 +255,7 @@ impl Fixture {
         );
         script(
             &tools.join("python"),
-            &format!("printf '%s\\n' \"$*\" >> '{}'\n", log("python")),
+            &format!("printf '%s\\n' \"$*\" >> '{}'\necho 'noise on stdout'\n", log("python")),
         );
         let inventory = r#"{"intake_closed":false,"intake_gate":null,"release_switch_open":true,"open_claims":[],"active_attempts":[],"unreconciled_git_operations":[],"merge_queue_entries":[],"closed_claims":[],"candidate_refs":[],"ship_refs":[],"git_refs":[],"min_retain_until_unix":null}"#;
         script(
@@ -465,6 +465,26 @@ fn drift_is_reported_in_removal_and_git() {
     assert!(mismatches.iter().any(|m| m.as_str().unwrap().contains("refs/rehearse/test")), "{mismatches:?}");
     assert!(blocking(&report).iter().any(|b| b.starts_with("removal: ")));
     assert!(blocking(&report).iter().any(|b| b.starts_with("git: ")));
+}
+
+#[test]
+fn restore_mode_steps_are_judged_like_removal_steps() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.home.join("prog/extra"), b"new").unwrap();
+    std::fs::hard_link(fixture.home.join("items/file"), fixture.home.join("items/alias")).unwrap();
+    let report = fixture.report();
+    let steps = report["removal"]["steps"].as_array().unwrap();
+    let judged = |prefix: &str, suffix: &str| {
+        steps.iter().any(|s| {
+            s["action"].as_str().unwrap().starts_with(prefix)
+                && s["path"].as_str().unwrap().ends_with(suffix)
+                && s["judgment"].as_str().unwrap().starts_with("stop")
+        })
+    };
+    assert!(judged("restore_mode", "/prog"), "{steps:?}");
+    assert!(judged("remove", "/prog"), "{steps:?}");
+    assert!(judged("remove", "items/file"), "{steps:?}");
+    assert!(blocking(&report).iter().any(|b| b.starts_with("removal: ") && b.contains("/prog")));
 }
 
 #[test]

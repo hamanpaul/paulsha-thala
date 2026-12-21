@@ -714,6 +714,7 @@ impl HostOpsPort for SystemHostOpsPort {
                 "import importlib, sys; importlib.import_module(sys.argv[1])",
                 module,
             ])
+            .stdout(std::process::Stdio::null())
             .status()
             .map_err(|e| e.to_string())?;
         Ok(status.success())

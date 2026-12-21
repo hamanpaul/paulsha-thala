@@ -265,20 +265,7 @@ fn removal(config: &CortexInstallConfigRecord, tracked: &dyn TrackedFilesPort) -
         let expected = adapter.identities.get(&step.id);
         let judged: Result<String, String> = (|| {
             let (root, relative) = open_step(step)?;
-            let facts = root
-                .observe(&relative, matches!(step.action, RemovalActionRecord::Remove))
-                .map_err(|e| e.to_string())?;
-            if matches!(step.action, RemovalActionRecord::RestoreMode { .. }) {
-                let facts = facts.ok_or("恢復權限項目不存在")?;
-                let expected = expected.ok_or("缺少預期身分")?;
-                return Ok(
-                    if facts.device == expected.device && facts.inode == expected.inode {
-                        "continue".into()
-                    } else {
-                        "stop: 種類或身分改變".into()
-                    },
-                );
-            }
+            let facts = root.observe(&relative, true).map_err(|e| e.to_string())?;
             let observation = observe_removal(step, facts, tracked, &home)?;
             Ok(
                 match judge_removal(&step.entry, expected, &observation, false, false, false, &home)? {

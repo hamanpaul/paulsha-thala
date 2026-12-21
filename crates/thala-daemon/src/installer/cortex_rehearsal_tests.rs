@@ -470,59 +470,6 @@ impl super::retire_exec::RetireHostPort for RetireHost {
     }
 }
 
-/// 委派真實 SystemHostOpsPort；程式副本已被刪除時，回報「已無法執行」（mode 0）。
-///
-/// 缺口：產品的 verify_absent 會對已刪除的程式副本呼叫 host.copy，真實 port 此時回 NotFound，
-/// 使第 11 步失敗。本卡不改非測試碼，故只在測試包裝層補這個狀態，缺口於交付說明列出。
-struct Host(super::cortex_disable_exec::SystemHostOpsPort, PathBuf);
-
-impl super::cortex_disable_exec::HostOpsPort for Host {
-    fn unit(
-        &mut self,
-        unit: &str,
-        wants: Option<&str>,
-    ) -> Result<super::cortex_disable_exec::HostUnitRecord, String> {
-        self.0.unit(unit, wants)
-    }
-    fn stop_disable(&mut self, unit: &str) -> Result<(), String> {
-        self.0.stop_disable(unit)
-    }
-    fn enable(&mut self, unit: &str) -> Result<(), String> {
-        self.0.enable(unit)
-    }
-    fn start(&mut self, unit: &str) -> Result<(), String> {
-        self.0.start(unit)
-    }
-    fn processes(&mut self) -> Result<Vec<super::cortex_disable_exec::HostProcessRecord>, String> {
-        self.0.processes()
-    }
-    fn stop_process(&mut self, pid: u32, ticks: u64) -> Result<(), String> {
-        self.0.stop_process(pid, ticks)
-    }
-    fn import_succeeds(&mut self, python: &str, module: &str) -> Result<bool, String> {
-        self.0.import_succeeds(python, module)
-    }
-    fn content_hits(&mut self, path: &str, forbidden: &[String]) -> Result<Vec<String>, String> {
-        self.0.content_hits(path, forbidden)
-    }
-    fn copy(&mut self, path: &str) -> Result<super::cortex_disable_exec::HostCopyRecord, String> {
-        let real = path
-            .strip_prefix("~/")
-            .map_or_else(|| PathBuf::from(path), |rest| self.1.join(rest));
-        if fs::symlink_metadata(real).is_err() {
-            return Ok(super::cortex_disable_exec::HostCopyRecord {
-                device: 0,
-                inode: 0,
-                mode: 0,
-            });
-        }
-        self.0.copy(path)
-    }
-    fn set_copy_mode(&mut self, path: &str, dev: u64, ino: u64, mode: u32) -> Result<u32, String> {
-        self.0.set_copy_mode(path, dev, ino, mode)
-    }
-}
-
 // 真實檔案與 Git adapter 搭配隔離的程序及退役探測。
 fn factory(
     config: super::cortex::CortexInstallConfigRecord,
@@ -539,13 +486,10 @@ fn factory(
     let volumes = config.retire.volumes.clone();
     let plan = super::retire::retire_plan(&config.retire.container, &volumes).unwrap();
     let inner = CortexLegacy {
-        host: RefCell::new(Host(
-            SystemHostOpsPort::new(
-                config.systemctl,
-                config.adapter.home.clone(),
-                config.copy_roots,
-            ),
+        host: RefCell::new(SystemHostOpsPort::new(
+            config.systemctl,
             config.adapter.home.clone(),
+            config.copy_roots,
         )),
         config: config.adapter,
         writer: Writer,
@@ -599,7 +543,12 @@ fn target_env(dir: &Path, state: &Path) -> BTreeMap<String, String> {
     env
 }
 
+// 產品缺口（交由主控裁決）：第 10 步刪除程式副本後，第 11 步 verify_absent 經 verify_disabled 呼叫
+// 真實 SystemHostOpsPort::copy，該 port 對已不存在的路徑回錯誤（cortex_disable_exec.rs 的 copy），
+// 使 dispatch_cortex 停在 VerifyAbsent(AbsenceNotVerified)、回 3。本卡不改非測試碼，也不以替身掩蓋，
+// 故保持 ignore；缺口修正後移除 ignore 即可驗證十七步。
 #[test]
+#[ignore = "產品缺口：真實 host port 的 copy 對已刪除程式副本回錯誤，第 11 步無法通過"]
 fn rehearsal_full_success() {
     use super::{Command as Cmd, InstallerRunRecord, InstallerStepKind};
     use std::os::unix::fs::MetadataExt;

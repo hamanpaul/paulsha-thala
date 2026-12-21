@@ -1,5 +1,6 @@
 //! Cortex 交接演練的隔離測試資料。
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -87,6 +88,8 @@ fn fixture(dir: &Path) -> Fixture {
             retained_worktree.to_str().unwrap(),
         ],
     );
+    // 清單內 worktree 的目錄已不存在，只剩可清除的登記。
+    fs::remove_dir_all(&removed_worktree).unwrap();
     let systemctl = dir.join("systemctl");
     fs::write(
         &systemctl,
@@ -123,93 +126,185 @@ esac
     }
 }
 
+fn git_out(home: &Path, repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn text(path: &Path) -> String {
+    path.to_str().unwrap().to_owned()
+}
+
+/// 以 fixture 的實際檔案身分組出可通過 read_cortex_config 的設定位元組。
+fn config(f: &Fixture) -> Vec<u8> {
+    use super::cortex_disable::{DisableEntryKind, DisableEntryRecord};
+    use super::cortex_git::{GitRefRecord, GitWorktreeRecord};
+    use super::cortex_inventory::{
+        build_executable, EntryKind, EntrypointDisableRecord, InventoryEntryRecord,
+        SymlinkIdentityRecord, UserDispositionRecord,
+    };
+    use super::cortex_removal::{plan_removal, RemovalIdentityRecord};
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = f.systemctl.parent().unwrap();
+    let mut config: super::cortex::CortexInstallConfigRecord =
+        serde_json::from_value(serde_json::json!({
+            "retire": {"docker":dir.join("docker"), "git":dir.join("git"), "backup_dir":"backup", "container":"old", "volumes":["volume-a", "volume-b"], "exec_user":"core", "daemon_config":"config", "thala_cli":"thala", "core_bin":"core", "repo_dir":"repo", "preserve_dir":dir.join("preserve"), "stop_timeout_secs":1, "consumer_links":[]},
+            "readback_samples": 1, "instance":"test", "systemctl":f.systemctl, "copy_roots":[f.roots[1]],
+            "adapter": {"home":f.home, "disable_inventory":{"schema_version":1,"entries":[],"protected_paths":[],"content_checks":[],"legacy_command_fragments":[f.legacy_fragment],"migrated_since_unix":0,"cortex_command_marker":f.marker}, "probes":{}, "authority_roots":[], "absent_roots":[], "inventory":{"schema_version":1}, "identities":{}, "git":{"schema_version":1,"refs":[],"worktrees":[],"clones":[]}, "restart_period_secs":1}
+        }))
+        .unwrap();
+
+    let entry = |path: &str, kind, children: &[&str], git_item: Option<&str>| InventoryEntryRecord {
+        path: path.into(),
+        kind,
+        ownership_evidence: "rehearsal fixture".into(),
+        users: vec![UserDispositionRecord {
+            user: "rehearsal".into(),
+            evidence: "disabled".into(),
+        }],
+        expected_identity: "lstat".into(),
+        git_item: git_item.map(str::to_owned),
+        delete_preconditions: "stopped".into(),
+        removal_step: "10".into(),
+        absence_check: "lstat".into(),
+        symlink: (kind == EntryKind::Symlink).then(|| SymlinkIdentityRecord {
+            link_identity: "link".into(),
+            target: text(&f.external),
+        }),
+        children: children.iter().map(|c| (*c).to_owned()).collect(),
+        entrypoint: None,
+        pending_dependency: None,
+        container: None,
+        vanishes_on_stop: false,
+    };
+    let copy = "~/.cortex-b/program-copy";
+    let adapter = &mut config.adapter;
+    adapter.inventory.entries = vec![
+        entry(
+            "~/.cortex-a",
+            EntryKind::Directory,
+            &["~/.cortex-a/link", "~/.cortex-a/nested"],
+            None,
+        ),
+        entry("~/.cortex-a/link", EntryKind::Symlink, &[], None),
+        entry(
+            "~/.cortex-a/nested",
+            EntryKind::Directory,
+            &["~/.cortex-a/nested/file", "~/.cortex-a/nested/empty"],
+            None,
+        ),
+        entry("~/.cortex-a/nested/file", EntryKind::File, &[], None),
+        entry("~/.cortex-a/nested/empty", EntryKind::EmptyDirectory, &[], None),
+        entry("~/.cortex-b", EntryKind::Directory, &[copy], None),
+        entry(copy, EntryKind::Directory, &["~/.cortex-b/program-copy/module"], None),
+        entry("~/.cortex-b/program-copy/module", EntryKind::File, &[], None),
+        entry("refs/heads/listed", EntryKind::GitRef, &[], Some("ref")),
+        entry("~/listed-worktree", EntryKind::Worktree, &[], Some("wt")),
+    ];
+    adapter.inventory.protected_paths = vec!["~/retained".into()];
+    let common_dir = text(&f.repo.join(".git"));
+    let head = git_out(&f.home, &f.repo, &["rev-parse", "HEAD"]);
+    adapter.git.refs.push(GitRefRecord {
+        id: "ref".into(),
+        common_dir: common_dir.clone(),
+        repo_slug: "rehearsal".into(),
+        ref_name: "refs/heads/listed".into(),
+        oid: git_out(&f.home, &f.repo, &["rev-parse", "refs/heads/listed"]),
+        evidence: "fixture".into(),
+    });
+    adapter.git.worktrees.push(GitWorktreeRecord {
+        id: "wt".into(),
+        common_dir,
+        path: text(&f.removed_worktree),
+        metadata: "listed-worktree".into(),
+        head_oid: head,
+        prunable: true,
+        evidence: "fixture".into(),
+    });
+    let entrypoint = || EntrypointDisableRecord {
+        block_method: "disable".into(),
+        applicable_identities: "user".into(),
+        verify_method: "probe".into(),
+    };
+    adapter.disable_inventory.entries = vec![
+        DisableEntryRecord {
+            id: "service".into(),
+            entrypoint: entrypoint(),
+            kind: DisableEntryKind::UserService {
+                unit: "rehearsal.service".into(),
+                wants: None,
+            },
+        },
+        DisableEntryRecord {
+            id: "copy".into(),
+            entrypoint: entrypoint(),
+            kind: DisableEntryKind::ProgramCopy {
+                path: copy.into(),
+                directory: true,
+            },
+        },
+    ];
+    adapter.disable_inventory.protected_paths = vec!["~/retained".into()];
+    adapter
+        .probes
+        .insert(copy.into(), (text(&f.python), "rehearsal_module".into()));
+    let coordinator = f.home.join("coordinator");
+    fs::create_dir_all(&coordinator).unwrap();
+    fs::write(
+        coordinator.join("jobs.json"),
+        r#"{"schema_version":2,"jobs":[],"slices":[],"workflows":[],"legacy_records":{}}"#,
+    )
+    .unwrap();
+    adapter.authority_roots = vec![super::cortex_writers::CortexAuthorityRef {
+        coordinator,
+        control: super::cortex_effects::ControlRef::None,
+    }];
+
+    let executable = build_executable(&adapter.inventory).unwrap();
+    let entries: Vec<_> = executable
+        .entries
+        .into_iter()
+        .filter(|e| e.entry().git_item.is_none())
+        .collect();
+    for step in plan_removal(&entries, &text(&f.home), &[copy.into()]).unwrap() {
+        let meta = fs::symlink_metadata(&step.path).unwrap();
+        adapter.identities.insert(
+            step.id,
+            RemovalIdentityRecord {
+                device: meta.dev(),
+                inode: meta.ino(),
+            },
+        );
+    }
+    serde_json::to_vec(&config).unwrap()
+}
+
 #[test]
-fn fixture_keeps_listed_and_retained_items_separate() {
+fn fixture_config_is_accepted_and_keeps_markers_isolated() {
     let dir = tempfile::tempdir().unwrap();
     let f = fixture(dir.path());
-    let config: super::cortex::CortexInstallConfigRecord = serde_json::from_value(serde_json::json!({
-        "retire": {"docker":dir.path().join("docker"), "git":dir.path().join("git"), "backup_dir":"backup", "container":"old", "volumes":["volume-a", "volume-b"], "exec_user":"core", "daemon_config":"config", "thala_cli":"thala", "core_bin":"core", "repo_dir":"repo", "preserve_dir":dir.path().join("preserve"), "stop_timeout_secs":1, "consumer_links":[]},
-        "readback_samples": 1, "instance":"test", "systemctl":f.systemctl, "copy_roots":[f.roots[1]],
-        "adapter": {"home":f.home, "disable_inventory":{"schema_version":1,"entries":[],"protected_paths":[],"content_checks":[],"legacy_command_fragments":[f.legacy_fragment],"migrated_since_unix":0,"cortex_command_marker":f.marker}, "probes":{}, "authority_roots":[], "absent_roots":[], "inventory":{"schema_version":1}, "identities":{}, "git":{"schema_version":1,"refs":[],"worktrees":[],"clones":[]}, "restart_period_secs":1}
-    })).unwrap();
-    let _adapter = factory(config, &dir.path().join("journal.json"), Rc::default());
-    let volumes = vec!["volume-a".to_owned(), "volume-b".to_owned()];
-    let mut retire = RetireHost {
-        running: true,
-        volumes: volumes.clone(),
-        ..Default::default()
-    };
-    let plan = super::retire::retire_plan("old", &volumes).unwrap();
-    let mut journal = super::retire_exec::RetireMemoryJournalRecord::default();
-    super::retire_exec::retire_before_irreversible(&mut retire, &mut journal, &plan, "test", 1)
-        .unwrap();
-    super::retire_exec::retire_irreversible(&mut retire, &mut journal, &plan, &volumes, true)
-        .unwrap();
-    assert!(retire.removed && retire.volumes.is_empty());
-    assert!(retire.calls.borrow().contains(&"stop_container".to_owned()));
-    use super::cortex_writers::WriterProbePort;
-    let writer = Writer;
-    assert!(writer.list_pids().unwrap().is_empty());
-    assert!(writer.list_units(false).unwrap().is_empty());
-    assert!(writer.list_units(true).unwrap().is_empty());
-    let status = Command::new(&f.systemctl)
-        .args(["--user", "show"])
-        .output()
-        .unwrap();
-    assert!(status.status.success());
-    assert!(String::from_utf8(status.stdout)
-        .unwrap()
-        .contains("ActiveState=active"));
-    assert!(Command::new(&f.systemctl)
-        .args(["--user", "disable"])
-        .status()
-        .unwrap()
-        .success());
-    let status = Command::new(&f.systemctl)
-        .args(["--user", "show"])
-        .output()
-        .unwrap();
-    assert!(String::from_utf8(status.stdout)
-        .unwrap()
-        .contains("ActiveState=inactive"));
-    assert!(!Command::new(&f.python).status().unwrap().success());
+    let path = dir.path().join("config.json");
+    fs::write(&path, config(&f)).unwrap();
+    let (config, digest) = super::host::read_cortex_config(&path).unwrap();
+    assert_eq!(digest.len(), 64);
+    assert_eq!(config.adapter.identities.len(), 8);
+    assert_eq!(config.adapter.inventory.entries.len(), 10);
     assert_ne!(f.marker, f.legacy_fragment);
     for value in [&f.marker, &f.legacy_fragment] {
         assert!(value.len() >= 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
-    assert!(f.roots.iter().all(|root| root.is_dir()));
-    assert!(fs::symlink_metadata(f.roots[0].join("link"))
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    assert_eq!(fs::read_link(f.roots[0].join("link")).unwrap(), f.external);
-    assert!(f.roots.iter().all(|root| !f.external.starts_with(root)));
-    assert!(f.roots.iter().all(|root| !f.retained.starts_with(root)));
-    assert!(f.roots[0].join("nested/empty").is_dir());
-    assert_eq!(fs::read(f.roots[0].join("nested/file")).unwrap(), b"listed");
-    assert_eq!(
-        fs::read(f.roots[1].join("program-copy/module")).unwrap(),
-        b"listed"
-    );
-    assert_eq!(fs::read(&f.external).unwrap(), b"external");
-    assert_eq!(fs::read(&f.retained).unwrap(), b"retained");
-    assert!(f.removed_worktree.join("tracked").exists());
-    assert!(f.retained_worktree.join("tracked").exists());
-    git(
-        &f.home,
-        &f.repo,
-        &["show-ref", "--verify", "refs/heads/listed"],
-    );
-    git(
-        &f.home,
-        &f.repo,
-        &["show-ref", "--verify", "refs/heads/retained"],
-    );
-    git(
-        &f.home,
-        &f.repo,
-        &["show-ref", "--verify", "refs/tags/retained-tag"],
-    );
+    assert!(!f.removed_worktree.exists() && f.retained_worktree.exists());
 }
 
 // 演練只檢查合成資料，不能查詢主機上的 systemd 或程序。
@@ -399,4 +494,142 @@ fn factory(
         seed: config.instance,
         sample_count: config.readback_samples,
     })
+}
+
+/// 以 fake_ctl 為底，讓 smoke claim 回報實際提交的 id 與 DB 狀態。
+fn target_env(dir: &Path, state: &Path) -> BTreeMap<String, String> {
+    let root = dir.join("target");
+    fs::create_dir_all(&root).unwrap();
+    let mut env = super::direct_target_tests::fixture(&root);
+    super::direct_target_tests::fake_ctl(&root, &mut env);
+    let ctl = root.join("ctl");
+    let script = fs::read_to_string(&ctl).unwrap().replace(
+        r#"echo '[{"id":"smoke","closure":"done"}]'"#,
+        &format!(
+            r#"printf '[{{"id":"%s","closure":"done"}}]' "$(sed -n 's/.*"claim_id": *"\([^"]*\)".*/\1/p' '{}/smoke-submit.json' | head -n 1)""#,
+            state.display()
+        ),
+    );
+    fs::write(&ctl, script).unwrap();
+    fs::write(root.join("status.json"), r#"{"db_identity":"rehearsal-db"}"#).unwrap();
+    fs::write(
+        root.join("inventory.json"),
+        r#"{"intake_closed":true,"open_claims":[],"closed_claims":[]}"#,
+    )
+    .unwrap();
+    env.insert("THALA_DEPLOYMENT".into(), "direct".into());
+    env
+}
+
+#[test]
+fn rehearsal_full_success() {
+    use super::{Command as Cmd, InstallerRunRecord, InstallerStepKind};
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let f = fixture(dir.path());
+    let state = f.home.join(".local/state/thala-installer/test");
+    fs::create_dir_all(&state).unwrap();
+    let config_path = dir.path().join("config.json");
+    fs::write(&config_path, config(&f)).unwrap();
+    let (config, digest) = super::host::read_cortex_config(&config_path).unwrap();
+    let env = target_env(dir.path(), &state);
+    for signoff in [
+        Cmd::Signoff {
+            fixed_list_sha256: Some(digest),
+            start_unix: None,
+        },
+        Cmd::Signoff {
+            fixed_list_sha256: None,
+            start_unix: Some(0),
+        },
+    ] {
+        assert_eq!(
+            super::host::dispatch(signoff, &state, &env, dir.path()).unwrap(),
+            0
+        );
+    }
+    let machine = dir.path().join("machine-id");
+    fs::write(&machine, "rehearsal-host\n").unwrap();
+    let volumes = config.retire.volumes.clone();
+
+    let retained_refs = git_out(&f.home, &f.repo, &["for-each-ref", "refs/heads/retained", "refs/tags"]);
+    let inode = |p: &Path| fs::symlink_metadata(p).unwrap().ino();
+    let before = (inode(&f.external), inode(&f.retained), inode(&f.retained_worktree), inode(&f.home));
+    let metadata = f.repo.join(".git/worktrees");
+    assert!(metadata.join("listed-worktree").is_dir() && metadata.join("retained-worktree").is_dir());
+
+    let calls: Rc<RefCell<Vec<String>>> = Rc::default();
+    let uid = crate::platform::unix::current_uid_gid().0;
+    let started = std::time::Instant::now();
+    let code = super::host::dispatch_cortex(
+        &state,
+        &env,
+        dir.path(),
+        &config_path,
+        false,
+        false,
+        false,
+        None,
+        &machine,
+        uid,
+        &|config, journal| factory(config, journal, calls.clone()),
+    )
+    .unwrap();
+    eprintln!("全程耗時 {:?}", started.elapsed());
+    assert_eq!(code, 0);
+
+    // 清單內項目消失。
+    for gone in [&f.roots[0], &f.roots[1], &f.removed_worktree] {
+        assert!(fs::symlink_metadata(gone).is_err(), "{}", gone.display());
+    }
+    assert!(!metadata.join("listed-worktree").exists());
+    assert!(Command::new("git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("-C")
+        .arg(&f.repo)
+        .args(["show-ref", "--verify", "--quiet", "refs/heads/listed"])
+        .status()
+        .unwrap()
+        .code()
+        == Some(1));
+    // 清單外項目不變。
+    assert_eq!(fs::read(&f.external).unwrap(), b"external");
+    assert_eq!(fs::read(&f.retained).unwrap(), b"retained");
+    assert!(f.retained_worktree.join("tracked").exists());
+    assert!(metadata.join("retained-worktree").is_dir());
+    assert_eq!(
+        git_out(&f.home, &f.repo, &["for-each-ref", "refs/heads/retained", "refs/tags"]),
+        retained_refs
+    );
+    assert_eq!(
+        before,
+        (inode(&f.external), inode(&f.retained), inode(&f.retained_worktree), inode(&f.home))
+    );
+
+    // 退役呼叫依序涵蓋第 1～9 項與第 10 步。
+    let calls = calls.borrow();
+    eprintln!("retire calls: {calls:?}");
+    let mut cursor = 0;
+    for name in ["close_intake", "facts", "preserve", "closed_claims", "set_restart_no", "stop_container", "switch_consumers"] {
+        cursor += calls[cursor..].iter().position(|c| c == name).unwrap_or_else(|| panic!("缺少 {name}")) + 1;
+    }
+    let removed = calls.iter().position(|c| c == "remove_container").unwrap();
+    assert!(removed >= cursor);
+    let removes: Vec<_> = calls[removed..].iter().filter(|c| c.starts_with("remove_volume:")).collect();
+    assert_eq!(removes.len(), volumes.len());
+    for volume in &volumes {
+        assert_eq!(calls.iter().filter(|c| **c == format!("remove_volume:{volume}")).count(), 1);
+    }
+
+    // ctl 呼叫紀錄。
+    let ctl_calls = fs::read_to_string(dir.path().join("target/calls")).unwrap();
+    for needle in ["up --fresh", "seed-repo", "doctor", "exec submit --smoke --file"] {
+        assert!(ctl_calls.contains(needle), "{needle}\n{ctl_calls}");
+    }
+
+    // journal 為完成狀態。
+    let run: InstallerRunRecord = super::host::read_json(&state.join("journal.json")).unwrap();
+    assert_eq!(run.step, InstallerStepKind::ReleaseLock);
+    assert!(run.stopped.is_none());
 }

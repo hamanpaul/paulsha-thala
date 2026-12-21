@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +45,19 @@ pub(in crate::installer) struct HandoffMarkerRecord {
     image_digest: Option<String>,
     binary_digest: Option<String>,
     evidence_manifest_sha256: String,
+}
+
+fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "不是一般檔案"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -119,7 +134,7 @@ pub(in crate::installer) fn read_marker(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     }
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = read_regular_file(&path).map_err(|e| e.to_string())?;
     let marker: HandoffMarkerRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if marker.schema_version != 1
         || (marker.image_digest.is_none() && marker.binary_digest.is_none())
@@ -167,7 +182,7 @@ pub(in crate::installer) fn verify_evidence(
     if metadata.file_type().is_symlink() {
         return Err(vec![fail("manifest", "證據清單不可為 symlink".into())]);
     }
-    let bytes = fs::read(manifest).map_err(|e| vec![fail("manifest", e.to_string())])?;
+    let bytes = read_regular_file(&manifest).map_err(|e| vec![fail("manifest", e.to_string())])?;
     let record: HandoffEvidenceRecord =
         serde_json::from_slice(&bytes).map_err(|e| vec![fail("manifest", e.to_string())])?;
     let mut errors = Vec::new();
@@ -214,7 +229,7 @@ pub(in crate::installer) fn verify_evidence(
         if invalid {
             errors.push(fail(&entry.condition, "證據路徑無效或不存在".into()));
         } else {
-            match fs::read(&path) {
+            match read_regular_file(&path) {
                 Ok(data) if format!("{:x}", Sha256::digest(&data)) == entry.sha256 => (),
                 Ok(_) => errors.push(fail(&entry.condition, "證據 digest 不符".into())),
                 Err(e) => errors.push(fail(&entry.condition, e.to_string())),

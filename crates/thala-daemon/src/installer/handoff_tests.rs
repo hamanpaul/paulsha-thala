@@ -187,6 +187,26 @@ fn handoff_cli_read_only() {
             .collect::<Vec<_>>();
         assert_eq!(before, after);
     }
+    fs::remove_file(&marker_path).unwrap();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&marker_path)
+        .status()
+        .unwrap()
+        .success());
+    let output = std::process::Command::new("timeout")
+        .arg("3")
+        .arg(fs::read_link("/proc/self/exe").unwrap())
+        .args([
+            "--exact",
+            "installer::handoff_tests::handoff_cli_read_only",
+            "--nocapture",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!output.stderr.is_empty());
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
     #[cfg(unix)]
     {
         fs::remove_file(&marker_path).unwrap();
@@ -260,4 +280,37 @@ fn every_x13_entry_requires_matching_artifact() {
         .unwrap_err()
         .iter()
         .any(|error| error.condition == "X13"));
+}
+
+#[cfg(unix)]
+#[test]
+fn evidence_rejects_fifo_and_collects_other_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(dir.path().join("fifo"))
+        .status()
+        .unwrap()
+        .success());
+    let entries = ["X2", "X4"].map(|condition| serde_json::json!({"condition":condition,"evidence_path":if condition == "X2" { "fifo" } else { "missing" },"sha256":"invalid","registrant":"agent","recorded_at":"time"}));
+    fs::write(
+        dir.path().join("handoff-evidence.json"),
+        serde_json::to_vec(&serde_json::json!({"schema_version":1,"entries":entries})).unwrap(),
+    )
+    .unwrap();
+    let errors = verify_evidence(dir.path(), "artifact").unwrap_err();
+    for condition in ["X2", "X4", "MVP"] {
+        assert!(errors
+            .iter()
+            .any(|error| error.condition == condition && !error.reason.is_empty()));
+    }
+    fs::remove_file(dir.path().join("handoff-evidence.json")).unwrap();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(dir.path().join("handoff-evidence.json"))
+        .status()
+        .unwrap()
+        .success());
+    assert!(verify_evidence(dir.path(), "artifact")
+        .unwrap_err()
+        .iter()
+        .any(|error| error.condition == "manifest"));
 }

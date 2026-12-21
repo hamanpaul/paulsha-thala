@@ -169,7 +169,7 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
                             .git
                             .clones
                             .iter()
-                            .any(|c| c.id == *id && Path::new(&c.path) == path)
+                            .any(|c| c.id == *id && expand(&c.path, home) == path)
                 }
                 EntryKind::GitRef => config
                     .adapter
@@ -182,7 +182,7 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
                     .git
                     .worktrees
                     .iter()
-                    .any(|w| w.id == *id && Path::new(&w.path) == path),
+                    .any(|w| w.id == *id && expand(&w.path, home) == path),
                 _ => false,
             };
             if !matches {

@@ -115,3 +115,53 @@ fn freezes_inventory_deterministically_and_refuses_mismatches() {
     assert!(freeze(&draft, &bad).is_err());
     assert!(!bad.exists());
 }
+
+#[test]
+fn freezes_git_paths_under_home_and_checks_observed_oids() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("owner");
+    std::fs::create_dir(&home).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new("git").env_clear().env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "test").env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "test").env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .args(args).current_dir(&home).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    run(&["init", "-q", "repo"]);
+    run(&["-C", "repo", "commit", "--allow-empty", "-qm", "fixture"]);
+    run(&["-C", "repo", "update-ref", "refs/cortex/test", "HEAD"]);
+    run(&["-C", "repo", "worktree", "add", "--detach", "../tree"]);
+    let oid = run(&["-C", "repo", "rev-parse", "HEAD"]);
+    let entry = |path: &str, kind: &str, id: &str| serde_json::json!({
+        "path":path,"kind":kind,"git_item":id,"ownership_evidence":"test",
+        "users":[{"user":"test","evidence":"test"}],"expected_identity":"test",
+        "delete_preconditions":"test","removal_step":"10","absence_check":"test"
+    });
+    let mut config = serde_json::json!({
+        "retire":{"docker":"/synthetic/docker","git":"/synthetic/git","backup_dir":"backup","container":"old","volumes":["old"],"exec_user":"core","daemon_config":"config","thala_cli":"thala","core_bin":"core","repo_dir":"repo","preserve_dir":"/synthetic/preserve","stop_timeout_secs":1,"consumer_links":[]},
+        "readback_samples":1,"instance":"test","systemctl":"/synthetic/systemctl","copy_roots":[],
+        "adapter":{"home":home,"disable_inventory":{"schema_version":1,"entries":[],"protected_paths":[],"content_checks":[],"legacy_command_fragments":[],"migrated_since_unix":0,"cortex_command_marker":"cortex"},"probes":{},"authority_roots":[],"absent_roots":[],
+        "inventory":{"schema_version":1,"entries":[entry("~/repo","directory","clone"),entry("~/tree","worktree","tree"),entry("refs/cortex/test","git_ref","ref")]},"identities":{},
+        "git":{"schema_version":1,"refs":[{"id":"ref","common_dir":"~/repo/.git","repo_slug":"repo","ref_name":"refs/cortex/test","oid":"","evidence":"test"}],"worktrees":[{"id":"tree","common_dir":"~/repo/.git","path":"~/tree","metadata":"tree","head_oid":"","prunable":true,"evidence":"test"}],"clones":[{"id":"clone","path":"~/repo","common_dir":"~/repo/.git","jobs_path":"~/jobs","field":"worktree","value":"~/repo"}]},"restart_period_secs":1}
+    });
+    let draft = dir.path().join("draft");
+    let out = dir.path().join("out");
+    std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
+    freeze(&draft, &out).unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(result["adapter"]["git"]["refs"][0]["oid"], oid);
+    assert_eq!(result["adapter"]["git"]["worktrees"][0]["head_oid"], oid);
+    for field in ["refs", "worktrees"] {
+        let key = if field == "refs" { "oid" } else { "head_oid" };
+        config["adapter"]["git"][field][0][key] = serde_json::json!("0000000000000000000000000000000000000000");
+        std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
+        let rejected = dir.path().join(format!("bad-{field}"));
+        assert!(freeze(&draft, &rejected).is_err());
+        assert!(!rejected.exists());
+        config["adapter"]["git"][field][0][key] = serde_json::json!("");
+    }
+}

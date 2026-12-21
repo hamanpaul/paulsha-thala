@@ -150,7 +150,7 @@ pub(in crate::installer) fn verify_evidence(
     let absolute_state = if state_dir.is_absolute() {
         state_dir.to_path_buf()
     } else {
-        std::env::current_dir()
+        fs::canonicalize(".")
             .map_err(|e| vec![fail("manifest", e.to_string())])?
             .join(state_dir)
     };

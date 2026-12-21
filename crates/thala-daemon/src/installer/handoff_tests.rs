@@ -89,9 +89,10 @@ fn marker_validates_schema_and_digest_presence() {
     assert!(serde_json::from_value::<super::handoff::HandoffMarkerRecord>(marker).is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn handoff_cli_read_only() {
-    if let Some(root) = std::env::var_os("THALA_HANDOFF_TEST_ROOT") {
+    if let Ok(root) = fs::read_to_string("handoff-test-root") {
         let root = std::path::PathBuf::from(root);
         let state = root.join(".local/state/thala-installer/test");
         let args = vec![
@@ -121,6 +122,11 @@ fn handoff_cli_read_only() {
         serde_json::to_vec(&config).unwrap(),
     )
     .unwrap();
+    fs::write(
+        dir.path().join("handoff-test-root"),
+        dir.path().to_str().unwrap(),
+    )
+    .unwrap();
     let marker_path = state.join("handoff-marker.json");
     let marker = serde_json::json!({"schema_version":1,"written_at":"2026-01-01T00:00:00Z","installer_run_label":"run","db_identity":"db","thala_version":"1","image_digest":null,"binary_digest":"a".repeat(64),"evidence_manifest_sha256":"b".repeat(64)});
     let mut invalid_time = marker.clone();
@@ -144,13 +150,13 @@ fn handoff_cli_read_only() {
                 (e.file_name(), fs::read(e.path()).unwrap())
             })
             .collect::<Vec<_>>();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(fs::read_link("/proc/self/exe").unwrap())
             .args([
                 "--exact",
                 "installer::handoff_tests::handoff_cli_read_only",
                 "--nocapture",
             ])
-            .env("THALA_HANDOFF_TEST_ROOT", dir.path())
+            .current_dir(dir.path())
             .output()
             .unwrap();
         assert_eq!(
@@ -186,13 +192,13 @@ fn handoff_cli_read_only() {
         fs::remove_file(&marker_path).unwrap();
         std::os::unix::fs::symlink("missing-marker", &marker_path).unwrap();
         let before = fs::read_link(&marker_path).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(fs::read_link("/proc/self/exe").unwrap())
             .args([
                 "--exact",
                 "installer::handoff_tests::handoff_cli_read_only",
                 "--nocapture",
             ])
-            .env("THALA_HANDOFF_TEST_ROOT", dir.path())
+            .current_dir(dir.path())
             .output()
             .unwrap();
         assert_eq!(

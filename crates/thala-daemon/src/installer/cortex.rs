@@ -86,6 +86,69 @@ pub(crate) struct CortexLegacy<H, W, J, G, T, R> {
     pub removal_journal: RefCell<R>,
 }
 
+pub(in crate::installer) fn writers_can_restart(
+    disable_inventory: &DisableInventoryRecord,
+    home: &std::path::Path,
+    host: &mut impl HostOpsPort,
+) -> Result<Vec<(String, bool)>, InstallerError> {
+    let mut result = Vec::new();
+    for entry in &disable_inventory.entries {
+        let value = match &entry.kind {
+            DisableEntryKind::UserTimer { unit, wants, .. } => {
+                let f = host
+                    .unit(unit, Some(wants))
+                    .map_err(InstallerError::Adapter)?
+                    .facts;
+                let wants_exists = f
+                    .wants_exists
+                    .ok_or_else(|| InstallerError::Adapter("缺少 wants 狀態".into()))?;
+                !matches!(f.unit_file_state.as_str(), "disabled" | "not-found")
+                    || wants_exists
+                    || f.active_state != "inactive"
+            }
+            DisableEntryKind::UserService { unit, wants } => {
+                let f = host
+                    .unit(unit, wants.as_deref())
+                    .map_err(InstallerError::Adapter)?
+                    .facts;
+                let wants_exists = if wants.is_some() {
+                    f.wants_exists
+                        .ok_or_else(|| InstallerError::Adapter("缺少 wants 狀態".into()))?
+                } else {
+                    false
+                };
+                !matches!(f.unit_file_state.as_str(), "disabled" | "not-found") || wants_exists
+            }
+            DisableEntryKind::ProgramCopy { path, .. } => {
+                let expanded = path.strip_prefix("~/").map_or_else(
+                    || std::path::PathBuf::from(path),
+                    |relative| home.join(relative),
+                );
+                let absent = verify_absent_items(&[expanded])
+                    .remove(0)
+                    .map_err(InstallerError::Adapter)?;
+                !absent && host.copy(path).map_err(InstallerError::Adapter)?.mode & 0o7777 != 0
+            }
+        };
+        result.push((entry.id.clone(), value));
+    }
+    for process in host.processes().map_err(InstallerError::Adapter)? {
+        let old = process.started_unix < disable_inventory.migrated_since_unix
+            && disable_inventory
+                .legacy_command_fragments
+                .iter()
+                .any(|fragment| process.command_line.contains(fragment));
+        if old
+            || process
+                .command_line
+                .contains(&disable_inventory.cortex_command_marker)
+        {
+            result.push((format!("pid:{}", process.pid), true));
+        }
+    }
+    Ok(result)
+}
+
 impl<
         H: HostOpsPort,
         W: WriterProbePort,
@@ -172,65 +235,11 @@ impl<
             .map_err(|e| InstallerError::Adapter(format!("{e:?}")))
     }
     fn writers_can_restart(&self) -> Result<Vec<(String, bool)>, InstallerError> {
-        let mut host = self.host.borrow_mut();
-        let mut result = Vec::new();
-        for entry in &self.config.disable_inventory.entries {
-            let value = match &entry.kind {
-                DisableEntryKind::UserTimer { unit, wants, .. } => {
-                    let f = host
-                        .unit(unit, Some(wants))
-                        .map_err(InstallerError::Adapter)?
-                        .facts;
-                    let wants_exists = f
-                        .wants_exists
-                        .ok_or_else(|| InstallerError::Adapter("缺少 wants 狀態".into()))?;
-                    !matches!(f.unit_file_state.as_str(), "disabled" | "not-found")
-                        || wants_exists
-                        || f.active_state != "inactive"
-                }
-                DisableEntryKind::UserService { unit, wants } => {
-                    let f = host
-                        .unit(unit, wants.as_deref())
-                        .map_err(InstallerError::Adapter)?
-                        .facts;
-                    let wants_exists = if wants.is_some() {
-                        f.wants_exists
-                            .ok_or_else(|| InstallerError::Adapter("缺少 wants 狀態".into()))?
-                    } else {
-                        false
-                    };
-                    !matches!(f.unit_file_state.as_str(), "disabled" | "not-found") || wants_exists
-                }
-                DisableEntryKind::ProgramCopy { path, .. } => {
-                    let expanded = path.strip_prefix("~/").map_or_else(
-                        || std::path::PathBuf::from(path),
-                        |relative| self.config.home.join(relative),
-                    );
-                    let absent = verify_absent_items(&[expanded])
-                        .remove(0)
-                        .map_err(InstallerError::Adapter)?;
-                    !absent && host.copy(path).map_err(InstallerError::Adapter)?.mode & 0o7777 != 0
-                }
-            };
-            result.push((entry.id.clone(), value));
-        }
-        for process in host.processes().map_err(InstallerError::Adapter)? {
-            let old = process.started_unix < self.config.disable_inventory.migrated_since_unix
-                && self
-                    .config
-                    .disable_inventory
-                    .legacy_command_fragments
-                    .iter()
-                    .any(|fragment| process.command_line.contains(fragment));
-            if old
-                || process
-                    .command_line
-                    .contains(&self.config.disable_inventory.cortex_command_marker)
-            {
-                result.push((format!("pid:{}", process.pid), true));
-            }
-        }
-        Ok(result)
+        writers_can_restart(
+            &self.config.disable_inventory,
+            &self.config.home,
+            &mut *self.host.borrow_mut(),
+        )
     }
     fn remove_all(&self) -> Result<(), InstallerError> {
         if self

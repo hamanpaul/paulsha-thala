@@ -1,7 +1,6 @@
 //! Cortex 交接演練的隔離測試資料。
 // SystemHostOpsPort 只在 Linux 提供。
 #![cfg(target_os = "linux")]
-use super::cortex_disable_exec::HostOpsPort;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;

@@ -763,6 +763,27 @@ fn restore_docker_commands_reject_missing_container() {
 }
 
 #[test]
+fn restore_consumers_rejects_missing_container_without_changing_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("link");
+    symlink("new", &link).unwrap();
+    let mut p = port(
+        dir.path(),
+        "#!/bin/sh\nprintf 'No such container' >&2\nexit 1\n",
+    );
+    p.config.consumer_links.push(ConsumerLinkRecord {
+        path: link.clone(),
+        from: "old".into(),
+        to: "new".into(),
+    });
+    assert!(p.restore_consumers().is_err());
+    assert_eq!(
+        std::fs::read_link(link).unwrap(),
+        std::path::Path::new("new")
+    );
+}
+
+#[test]
 fn restart_policy_keeps_retry_limit() {
     let dir = tempfile::tempdir().unwrap();
     let mut p = port(

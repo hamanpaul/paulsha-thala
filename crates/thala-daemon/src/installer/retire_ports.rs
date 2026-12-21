@@ -580,6 +580,11 @@ impl RetireHostPort for DockerRetireHostPort {
         self.change_consumers(false)
     }
     fn restore_consumers(&mut self) -> Result<(), String> {
+        self.docker(
+            "inspect",
+            &["inspect", "--type", "container", &self.config.container],
+        )?
+        .ok_or("容器不存在")?;
         self.change_consumers(true)
     }
     fn restore_restart_policy(&mut self, policy: &str) -> Result<(), String> {

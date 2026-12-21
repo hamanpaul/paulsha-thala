@@ -115,6 +115,9 @@ mod cortex_git_exec_tests;
 mod cortex_git_tests;
 /// cortex 固定盤點與清單契約（只含格式與驗證，無 I/O）。
 pub mod cortex_inventory;
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/cortex_rehearse_tests.rs"]
+mod cortex_rehearse_tests;
 /// cortex 移除計畫與判定（純函式）。
 pub mod cortex_removal;
 #[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]

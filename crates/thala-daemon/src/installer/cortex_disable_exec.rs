@@ -709,6 +709,7 @@ impl HostOpsPort for SystemHostOpsPort {
         let status = std::process::Command::new(self.expand(python))
             .args([
                 "-I",
+                "-B",
                 "-c",
                 "import importlib, sys; importlib.import_module(sys.argv[1])",
                 module,

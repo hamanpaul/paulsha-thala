@@ -1159,6 +1159,13 @@ fn run_cli_inner(
             } else {
                 current_dir.join(state)
             };
+            let state = checked_path(&state).map_err(|e| e.to_string())?;
+            let mut components = Path::new(&config.instance).components();
+            if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                || components.next().is_some()
+            {
+                return Err("instance 必須是單一目錄名稱".into());
+            }
             let expected = config
                 .adapter
                 .home

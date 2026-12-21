@@ -160,7 +160,7 @@ fn config(f: &Fixture) -> Vec<u8> {
     let mut config: super::cortex::CortexInstallConfigRecord =
         serde_json::from_value(serde_json::json!({
             "retire": {"docker":dir.join("docker"), "git":dir.join("git"), "backup_dir":"backup", "container":"old", "volumes":["volume-a", "volume-b"], "exec_user":"core", "daemon_config":"config", "thala_cli":"thala", "core_bin":"core", "repo_dir":"repo", "preserve_dir":dir.join("preserve"), "stop_timeout_secs":1, "consumer_links":[]},
-            "readback_samples": 1, "instance":"test", "systemctl":f.systemctl, "copy_roots":[f.roots[1]],
+            "readback_samples": 1, "instance":"test", "systemctl":f.systemctl, "copy_roots":[f.home],
             "adapter": {"home":f.home, "disable_inventory":{"schema_version":1,"entries":[],"protected_paths":[],"content_checks":[],"legacy_command_fragments":[f.legacy_fragment],"migrated_since_unix":0,"cortex_command_marker":f.marker}, "probes":{}, "authority_roots":[], "absent_roots":[], "inventory":{"schema_version":1}, "identities":{}, "git":{"schema_version":1,"refs":[],"worktrees":[],"clones":[]}, "restart_period_secs":1}
         }))
         .unwrap();

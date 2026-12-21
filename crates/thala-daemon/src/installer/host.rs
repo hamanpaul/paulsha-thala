@@ -97,7 +97,11 @@ pub(super) fn read_cortex_config(
 ) -> Result<(super::cortex::CortexInstallConfigRecord, String), InstallerError> {
     use sha2::{Digest, Sha256};
     let bytes = read_json_bytes(path)?;
-    let config = serde_json::from_slice(&bytes).map_err(io_error)?;
+    let config: super::cortex::CortexInstallConfigRecord =
+        serde_json::from_slice(&bytes).map_err(io_error)?;
+    if config.readback_samples == 0 || config.retire.volumes.is_empty() {
+        return Err(io_error("讀回樣本數與退役 volume 清單不可為空"));
+    }
     Ok((config, format!("{:x}", Sha256::digest(&bytes))))
 }
 #[cfg(any(feature = "test-support", feature = "replacement-install"))]

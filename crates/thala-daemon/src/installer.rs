@@ -145,6 +145,9 @@ mod retire_ports;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/retire_ports_tests.rs"]
 mod retire_ports_tests;
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/retire_stage_tests.rs"]
+mod retire_stage_tests;
 #[rustfmt::skip]
 #[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 mod replacement_journal;

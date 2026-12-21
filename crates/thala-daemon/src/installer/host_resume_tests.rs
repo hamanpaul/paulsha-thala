@@ -598,6 +598,7 @@ impl InstallTargetPort for IdTarget {
 fn dispatch_rejects_state_path_mismatch_before_creating_anything() {
     let temp = tempfile::tempdir().unwrap();
     let config: CortexInstallConfigRecord = serde_json::from_value(serde_json::json!({
+        "retire": {"docker":"/synthetic/docker", "git":"/synthetic/git", "backup_dir":"backup", "container":"old", "volumes":["old"], "exec_user":"core", "daemon_config":"config", "thala_cli":"thala", "core_bin":"core", "repo_dir":"repo", "preserve_dir":"/synthetic/preserve", "stop_timeout_secs":1, "consumer_links":[]}, "readback_samples": 1,
         "instance": "test", "systemctl": "/synthetic/systemctl", "copy_roots": [],
         "adapter": {
             "home": temp.path().join("resident"),

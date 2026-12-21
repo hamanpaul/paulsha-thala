@@ -111,6 +111,26 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
             _ => (),
         }
     }
+    let normalize = |value: &mut String| -> Result<(), InstallerError> {
+        *value = expand(value, home)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| io_error("Git 路徑不是 UTF-8"))?;
+        Ok(())
+    };
+    for r in &mut config.adapter.git.refs {
+        normalize(&mut r.common_dir)?;
+    }
+    for w in &mut config.adapter.git.worktrees {
+        normalize(&mut w.common_dir)?;
+        normalize(&mut w.path)?;
+    }
+    for c in &mut config.adapter.git.clones {
+        normalize(&mut c.path)?;
+        normalize(&mut c.common_dir)?;
+        normalize(&mut c.jobs_path)?;
+        normalize(&mut c.value)?;
+    }
     for r in &mut config.adapter.git.refs {
         let dir = expand(&r.common_dir, home);
         checked_path(&dir)?;

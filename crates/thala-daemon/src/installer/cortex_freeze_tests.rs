@@ -204,6 +204,14 @@ fn freezes_git_paths_under_home_and_checks_observed_oids() {
     let result: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
     assert_eq!(result["adapter"]["git"]["refs"][0]["oid"], oid);
     assert_eq!(result["adapter"]["git"]["worktrees"][0]["head_oid"], oid);
+    let git = &result["adapter"]["git"];
+    assert_eq!(git["refs"][0]["common_dir"], home.join("repo/.git").to_str().unwrap());
+    assert_eq!(git["worktrees"][0]["common_dir"], home.join("repo/.git").to_str().unwrap());
+    assert_eq!(git["worktrees"][0]["path"], home.join("tree").to_str().unwrap());
+    assert_eq!(git["clones"][0]["path"], home.join("repo").to_str().unwrap());
+    assert_eq!(git["clones"][0]["value"], git["clones"][0]["path"]);
+    assert_eq!(git["clones"][0]["common_dir"], home.join("repo/.git").to_str().unwrap());
+    assert_eq!(git["clones"][0]["jobs_path"], home.join("jobs").to_str().unwrap());
     for field in ["refs", "worktrees"] {
         let key = if field == "refs" { "oid" } else { "head_oid" };
         config["adapter"]["git"][field][0][key] = serde_json::json!("0000000000000000000000000000000000000000");

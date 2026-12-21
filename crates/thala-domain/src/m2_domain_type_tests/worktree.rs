@@ -302,3 +302,47 @@ fn m2_worktree_intent_binds_builder_branch_read_only_and_ship_ref() {
         Some("refs/thala/ship/claim/ship".into())
     );
 }
+
+#[test]
+fn superseded_unlaunched_builder_worktree_can_be_recycled() {
+    let record = worktree_record()
+        .apply(Seq(1), WorktreeEvent::Intended)
+        .unwrap()
+        .apply(Seq(2), WorktreeEvent::Created)
+        .unwrap();
+    let mut facts = crate::facts::tests::test_claim_facts();
+    let mut builder = job(Persona::Builder, None);
+    let envelope = builder.last_runtime_envelope.take().unwrap();
+    builder.current = false;
+    builder.state = JobState::Ready;
+    facts.jobs = vec![builder];
+    facts.candidates.clear();
+    facts.decisions.clear();
+    assert_eq!(
+        worktree_cleanup(&record, &worktree_condition(&facts, &record)),
+        WorktreeOutcome::Delete
+    );
+    facts.jobs[0].current = true;
+    assert!(matches!(
+        worktree_cleanup(&record, &worktree_condition(&facts, &record)),
+        WorktreeOutcome::Keep { .. }
+    ));
+    facts.jobs[0].current = false;
+    facts.launch_pending_jobs.insert(record.intent.job.clone());
+    assert!(matches!(
+        worktree_cleanup(&record, &worktree_condition(&facts, &record)),
+        WorktreeOutcome::Keep { .. }
+    ));
+    facts.launch_pending_jobs.clear();
+    facts.jobs[0].last_runtime_envelope = Some(envelope);
+    assert!(matches!(
+        worktree_cleanup(&record, &worktree_condition(&facts, &record)),
+        WorktreeOutcome::Keep { .. }
+    ));
+    facts.jobs[0].last_runtime_envelope = None;
+    facts.jobs[0].state = JobState::Terminal { collected: false };
+    assert!(matches!(
+        worktree_cleanup(&record, &worktree_condition(&facts, &record)),
+        WorktreeOutcome::Keep { .. }
+    ));
+}

@@ -100,6 +100,11 @@ fn fixture(dir: &Path) -> Fixture {
 fn fixture_keeps_listed_and_retained_items_separate() {
     let dir = tempfile::tempdir().unwrap();
     let f = fixture(dir.path());
+    use super::cortex_writers::WriterProbePort;
+    let writer = Writer;
+    assert!(writer.list_pids().unwrap().is_empty());
+    assert!(writer.list_units(false).unwrap().is_empty());
+    assert!(writer.list_units(true).unwrap().is_empty());
     assert_ne!(f.marker, f.legacy_fragment);
     for value in [&f.marker, &f.legacy_fragment] {
         assert!(value.len() >= 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()));
@@ -137,4 +142,25 @@ fn fixture_keeps_listed_and_retained_items_separate() {
         &f.repo,
         &["show-ref", "--verify", "refs/tags/retained-tag"],
     );
+}
+
+// 演練只檢查合成資料，不能查詢主機上的 systemd 或程序。
+struct Writer;
+
+impl super::cortex_writers::WriterProbePort for Writer {
+    fn inode_of(&self, _: &Path) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
+    fn proc_locks(&self) -> Result<String, String> {
+        Ok(String::new())
+    }
+    fn list_pids(&self) -> Result<Vec<u32>, String> {
+        Ok(vec![])
+    }
+    fn cmdline(&self, _: u32) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+    fn list_units(&self, _: bool) -> Result<String, String> {
+        Ok(String::new())
+    }
 }

@@ -91,16 +91,18 @@ pub mod cortex_disable_exec;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/cortex_disable_exec_tests.rs"]
 mod cortex_disable_exec_tests;
+#[rustfmt::skip]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
+pub mod cortex_freeze;
+#[rustfmt::skip]
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/cortex_freeze_tests.rs"]
+mod cortex_freeze_tests;
 /// cortex 未收斂外部效果只讀掃描（M6 D1-2）。
 pub mod cortex_effects;
 #[cfg(test)]
 #[path = "installer/cortex_effects_tests.rs"]
 mod cortex_effects_tests;
-#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
-pub mod cortex_freeze;
-#[cfg(all(test, unix, feature = "test-support"))]
-#[path = "installer/cortex_freeze_tests.rs"]
-mod cortex_freeze_tests;
 /// cortex Git 清理清單與判定（純函式）。
 pub mod cortex_git;
 #[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]

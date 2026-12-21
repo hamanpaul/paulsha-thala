@@ -11,7 +11,7 @@ fn rejects_missing_draft_without_output() {
 #[test]
 fn freezes_inventory_deterministically_and_refuses_mismatches() {
     use sha2::{Digest, Sha256};
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("owner");
     std::fs::create_dir(&home).unwrap();
@@ -48,6 +48,9 @@ fn freezes_inventory_deterministically_and_refuses_mismatches() {
         result["adapter"]["inventory"]["entries"][2]["symlink"]["target"],
         "file"
     );
+    let link_meta = std::fs::symlink_metadata(home.join("items/link")).unwrap();
+    assert_eq!(result["adapter"]["inventory"]["entries"][2]["symlink"]["link_identity"],
+        format!("dev:{}:ino:{}", link_meta.dev(), link_meta.ino()));
     assert_eq!(
         result["adapter"]["identities"].as_object().unwrap().len(),
         3
@@ -69,6 +72,27 @@ fn freezes_inventory_deterministically_and_refuses_mismatches() {
     let escaped_out = dir.path().join("output-alias/frozen");
     assert!(freeze(&draft, &escaped_out).is_err());
     assert!(!home.join("frozen").exists());
+    let mut invalid = config.clone();
+    invalid["adapter"]["inventory"]["entries"][1]["kind"] = serde_json::json!("directory");
+    std::fs::write(&draft, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert!(freeze(&draft, &escaped).is_err());
+    assert!(!escaped.exists());
+    invalid = config.clone();
+    invalid["adapter"]["inventory"]["entries"][0]["kind"] = serde_json::json!("empty_directory");
+    std::fs::write(&draft, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert!(freeze(&draft, &escaped).is_err());
+    assert!(!escaped.exists());
+    invalid = config.clone();
+    invalid["adapter"]["identities"]["unknown"] = serde_json::json!({"device": 0, "inode": 0});
+    std::fs::write(&draft, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert!(freeze(&draft, &escaped).is_err());
+    assert!(!escaped.exists());
+    invalid = result.clone();
+    let key = invalid["adapter"]["identities"].as_object().unwrap().keys().next().unwrap().clone();
+    invalid["adapter"]["identities"][key]["inode"] = serde_json::json!(0);
+    std::fs::write(&draft, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert!(freeze(&draft, &escaped).is_err());
+    assert!(!escaped.exists());
     config["adapter"]["inventory"]["entries"][0]["git_item"] = serde_json::json!("missing-clone");
     std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
     let missing_clone = dir.path().join("missing-clone");

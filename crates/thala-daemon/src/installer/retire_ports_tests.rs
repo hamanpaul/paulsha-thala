@@ -382,6 +382,7 @@ fn config_accepts_backup_and_git_paths() {
     );
 }
 
+#[cfg(all(test, unix))]
 #[test]
 fn preserve_creates_distinct_private_snapshots() {
     let dir = tempfile::tempdir().unwrap();
@@ -490,6 +491,7 @@ fn preserve_creates_distinct_private_snapshots() {
     assert!(p.preserve(42).unwrap_err().contains("sha256"));
 }
 
+#[cfg(all(test, unix))]
 #[test]
 fn readback_verifies_saved_claim() {
     use super::retire::*;
@@ -604,6 +606,7 @@ fn docker_saved_stdout_is_directed_to_a_file() {
     assert_eq!(std::fs::read(path).unwrap(), b"\0\xffdata");
 }
 
+#[cfg(all(test, unix))]
 #[test]
 fn docker_retirement_resumes_same_preservation_after_second_readback_failure() {
     use super::retire::retire_plan;

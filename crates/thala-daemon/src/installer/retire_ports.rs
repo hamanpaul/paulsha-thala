@@ -375,11 +375,8 @@ impl RetireHostPort for DockerRetireHostPort {
                 .iter()
                 .find(|c| c.claim_id == sample.claim_id)
         });
-        let db = rusqlite::Connection::open_with_flags(
-            &manifest.db_backup.path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(|e| e.to_string())?;
+        let db = thala_store::connection::open_read_only(Path::new(&manifest.db_backup.path))
+            .map_err(|e| e.to_string())?;
         use rusqlite::OptionalExtension;
         let row: Option<(Option<String>, u64)> = db.query_row("SELECT closure_kind, (SELECT count(*) FROM evidence WHERE claim_id=claims.claim_id) FROM claims WHERE claim_id=?1", [&sample.claim_id], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())?;
         let evidence_ok = match (&row, expected) {

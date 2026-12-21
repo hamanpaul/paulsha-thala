@@ -4274,6 +4274,78 @@ fn superseded_unlaunched_worktree_is_reconciled() {
 }
 
 #[test]
+fn superseded_repair_worktree_releases_workspace_capacity() {
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction, WaitingCondition};
+    use thala_domain::ports::DeterministicFallback;
+
+    let (runtime, config, connection, mut job) = common::worktree_cleanup::ready_builder_fixture();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let mut authorization = facts.authorization;
+    authorization.version += 1;
+    authorization.max_concurrent_jobs_global = 1;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &job.claim,
+        authorization.version,
+        &authorization,
+    )
+    .unwrap();
+    connection
+        .execute(
+            "UPDATE claims SET authorization_version = ?1 WHERE claim_id = ?2",
+            rusqlite::params![authorization.version, job.claim.as_ref()],
+        )
+        .unwrap();
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_000).unwrap();
+    job.r#ref.attempt = 2;
+    thala_store::write::insert_job(&connection, &job).unwrap();
+    let path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let commit = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    git.worktree_add(&path, &commit, None).unwrap();
+    let intent = intent(&job, &path);
+    thala_store::write::insert_worktree_intent(&connection, &intent).unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Created,
+    )
+    .unwrap();
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
+    let derive = || {
+        let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+        let git = thala_testkit::builders::facts_git_for_test(&facts);
+        let next = derive_next_step(&facts, &git, &DeterministicFallback);
+        (facts.resources.workspace_capacity, next)
+    };
+    let (capacity, before) = derive();
+    assert_eq!(capacity, 0);
+    assert!(
+        matches!(&before, Derivation::Continue(step) if step.actions().contains(&NextAction::Waiting(WaitingCondition::WorkspaceCapacity))),
+        "{before:?}"
+    );
+    common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_002).unwrap();
+    let deleted: Option<i64> = connection
+        .query_row(
+            "SELECT deleted_seq FROM worktrees WHERE worktree_id = ?1",
+            [&intent.id.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(deleted.is_some());
+    let (capacity, after) = derive();
+    assert_eq!(capacity, 1);
+    assert!(
+        !matches!(&after, Derivation::Continue(step) if step.actions().contains(&NextAction::Waiting(WaitingCondition::WorkspaceCapacity))),
+        "{after:?}"
+    );
+}
+
+#[test]
 fn legacy_superseded_unlaunched_worktree_is_reconciled_on_first_pass() {
     let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
     let path = Path::new(&config.paths.worktree_root)

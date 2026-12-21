@@ -190,7 +190,10 @@ fn adapter() -> CortexLegacy<
 }
 #[test]
 fn disable_probe_restore_and_restart_copy() {
-    let a = adapter();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("copy")).unwrap();
+    let mut a = adapter();
+    a.config.home = dir.path().to_path_buf();
     assert!(a.writers_can_restart().unwrap()[0].1);
     a.disable_entrypoints().unwrap();
     assert!(a.probe_surfaces().unwrap().iter().all(|(_, v)| *v));

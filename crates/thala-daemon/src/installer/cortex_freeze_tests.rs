@@ -191,3 +191,19 @@ fn freezes_git_paths_under_home_and_checks_observed_oids() {
         config["adapter"]["git"][field][0][key] = serde_json::json!("");
     }
 }
+
+#[test]
+fn freeze_cli_requires_all_arguments() {
+    use clap::Parser;
+    use super::host::Cli;
+    for args in [
+        vec!["thala-installer", "freeze"],
+        vec!["thala-installer", "freeze", "--legacy", "cortex", "--draft", "draft"],
+        vec!["thala-installer", "freeze", "--legacy", "cortex", "--out", "out"],
+        vec!["thala-installer", "freeze", "--draft", "draft", "--out", "out"],
+        vec!["thala-installer", "freeze", "--legacy", "other", "--draft", "draft", "--out", "out"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+    assert!(Cli::try_parse_from(["thala-installer", "freeze", "--legacy", "cortex", "--draft", "draft", "--out", "out"]).is_ok());
+}

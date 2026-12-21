@@ -4241,6 +4241,26 @@ fn superseded_unlaunched_worktree_is_reconciled() {
     )
     .is_err());
     thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_000).unwrap();
+    for update in [
+        "UPDATE jobs SET pid = 123 WHERE job_id = ?1 AND attempt = ?2",
+        "UPDATE jobs SET state = 'launched' WHERE job_id = ?1 AND attempt = ?2",
+    ] {
+        connection.execute_batch("SAVEPOINT trigger_case").unwrap();
+        connection
+            .execute(
+                update,
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            )
+            .unwrap();
+        let error = connection.execute("INSERT INTO worktree_events(worktree_id, seq, kind) VALUES (?1, 9223372036854775807, 'deleted')", [&intent.id.0]).unwrap_err();
+        assert!(
+            error.to_string().contains("CandidateNotRetained"),
+            "{error}"
+        );
+        connection
+            .execute_batch("ROLLBACK TO trigger_case; RELEASE trigger_case")
+            .unwrap();
+    }
     common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_001).unwrap();
     let deleted: Option<i64> = connection
         .query_row(

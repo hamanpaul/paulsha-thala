@@ -109,6 +109,15 @@ fn fixture_keeps_listed_and_retained_items_separate() {
         .unwrap()
         .file_type()
         .is_symlink());
+    assert_eq!(fs::read_link(f.roots[0].join("link")).unwrap(), f.external);
+    assert!(f.roots.iter().all(|root| !f.external.starts_with(root)));
+    assert!(f.roots.iter().all(|root| !f.retained.starts_with(root)));
+    assert!(f.roots[0].join("nested/empty").is_dir());
+    assert_eq!(fs::read(f.roots[0].join("nested/file")).unwrap(), b"listed");
+    assert_eq!(
+        fs::read(f.roots[1].join("program-copy/module")).unwrap(),
+        b"listed"
+    );
     assert_eq!(fs::read(&f.external).unwrap(), b"external");
     assert_eq!(fs::read(&f.retained).unwrap(), b"retained");
     assert!(f.removed_worktree.join("tracked").exists());

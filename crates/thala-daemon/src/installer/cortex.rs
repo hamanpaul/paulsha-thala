@@ -299,6 +299,8 @@ impl<
         }
         let mut journal = self.removal_journal.borrow_mut();
         let disable_journal = self.journal.borrow();
+        let mut named = std::collections::HashSet::new();
+        let mut removed = std::collections::HashSet::new();
         for entry in &self.config.disable_inventory.entries {
             let wants = match &entry.kind {
                 DisableEntryKind::UserTimer { wants, .. } => Some(wants),
@@ -306,51 +308,56 @@ impl<
                 _ => None,
             };
             let Some(wants) = wants else { continue };
-            let completed = disable_journal
+            named.insert(wants);
+            if disable_journal
                 .completed(&entry.id, "disable")
+                .map_err(InstallerError::Adapter)?
+            {
+                removed.insert(wants);
+            }
+        }
+        for step in steps.iter().filter(|step| {
+            named.contains(&step.entry.path)
+                && matches!(
+                    step.action,
+                    super::cortex_removal::RemovalActionRecord::Remove
+                )
+        }) {
+            let completed = removed.contains(&step.entry.path);
+            let action = &step.action;
+            if completed && step.entry.kind != EntryKind::Symlink {
+                return Err(InstallerError::Adapter("停用連結種類不是 symlink".into()));
+            }
+            let absent = verify_absent_items(std::slice::from_ref(&step.path))
+                .into_iter()
+                .next()
+                .expect("單一路徑必有觀察結果")
                 .map_err(InstallerError::Adapter)?;
-            for step in steps.iter().filter(|step| {
-                step.entry.path == *wants
-                    && matches!(
-                        step.action,
-                        super::cortex_removal::RemovalActionRecord::Remove
-                    )
-            }) {
-                let action = &step.action;
-                if completed && step.entry.kind != EntryKind::Symlink {
-                    return Err(InstallerError::Adapter("停用連結種類不是 symlink".into()));
+            if completed {
+                if !absent {
+                    return Err(InstallerError::Adapter("停用已移除的連結重新出現".into()));
                 }
-                let absent = verify_absent_items(std::slice::from_ref(&step.path))
-                    .into_iter()
-                    .next()
-                    .expect("單一路徑必有觀察結果")
-                    .map_err(InstallerError::Adapter)?;
-                if completed {
-                    if !absent {
-                        return Err(InstallerError::Adapter("停用已移除的連結重新出現".into()));
-                    }
-                    if !journal
-                        .completed(&step.id, action)
-                        .map_err(InstallerError::Adapter)?
-                    {
-                        journal
-                            .record_intent(&step.id, action)
-                            .map_err(InstallerError::Adapter)?;
-                        journal
-                            .record_completed(&step.id, action)
-                            .map_err(InstallerError::Adapter)?;
-                    }
-                } else if absent
-                    && !step.entry.vanishes_on_stop
-                    && !journal
-                        .intent(&step.id, action)
-                        .map_err(InstallerError::Adapter)?
-                    && !journal
-                        .completed(&step.id, action)
-                        .map_err(InstallerError::Adapter)?
+                if !journal
+                    .completed(&step.id, action)
+                    .map_err(InstallerError::Adapter)?
                 {
-                    return Err(InstallerError::Adapter("項目意外消失".into()));
+                    journal
+                        .record_intent(&step.id, action)
+                        .map_err(InstallerError::Adapter)?;
+                    journal
+                        .record_completed(&step.id, action)
+                        .map_err(InstallerError::Adapter)?;
                 }
+            } else if absent
+                && !step.entry.vanishes_on_stop
+                && !journal
+                    .intent(&step.id, action)
+                    .map_err(InstallerError::Adapter)?
+                && !journal
+                    .completed(&step.id, action)
+                    .map_err(InstallerError::Adapter)?
+            {
+                return Err(InstallerError::Adapter("項目意外消失".into()));
             }
         }
         execute_git(

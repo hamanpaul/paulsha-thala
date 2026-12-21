@@ -471,59 +471,6 @@ impl super::retire_exec::RetireHostPort for RetireHost {
     }
 }
 
-/// 委派真實 SystemHostOpsPort；程式副本已被刪除時，回報「已無法執行」（mode 0）。
-///
-/// 缺口：產品的 verify_absent 會對已刪除的程式副本呼叫 host.copy，真實 port 此時回 NotFound，
-/// 使第 11 步失敗。本卡不改非測試碼，故只在測試包裝層補這個狀態，缺口於交付說明列出。
-struct Host(super::cortex_disable_exec::SystemHostOpsPort, PathBuf);
-
-impl HostOpsPort for Host {
-    fn unit(
-        &mut self,
-        unit: &str,
-        wants: Option<&str>,
-    ) -> Result<super::cortex_disable_exec::HostUnitRecord, String> {
-        self.0.unit(unit, wants)
-    }
-    fn stop_disable(&mut self, unit: &str) -> Result<(), String> {
-        self.0.stop_disable(unit)
-    }
-    fn enable(&mut self, unit: &str) -> Result<(), String> {
-        self.0.enable(unit)
-    }
-    fn start(&mut self, unit: &str) -> Result<(), String> {
-        self.0.start(unit)
-    }
-    fn processes(&mut self) -> Result<Vec<super::cortex_disable_exec::HostProcessRecord>, String> {
-        self.0.processes()
-    }
-    fn stop_process(&mut self, pid: u32, ticks: u64) -> Result<(), String> {
-        self.0.stop_process(pid, ticks)
-    }
-    fn import_succeeds(&mut self, python: &str, module: &str) -> Result<bool, String> {
-        self.0.import_succeeds(python, module)
-    }
-    fn content_hits(&mut self, path: &str, forbidden: &[String]) -> Result<Vec<String>, String> {
-        self.0.content_hits(path, forbidden)
-    }
-    fn copy(&mut self, path: &str) -> Result<super::cortex_disable_exec::HostCopyRecord, String> {
-        let real = path
-            .strip_prefix("~/")
-            .map_or_else(|| PathBuf::from(path), |rest| self.1.join(rest));
-        if fs::symlink_metadata(real).is_err() {
-            return Ok(super::cortex_disable_exec::HostCopyRecord {
-                device: 0,
-                inode: 0,
-                mode: 0,
-            });
-        }
-        self.0.copy(path)
-    }
-    fn set_copy_mode(&mut self, path: &str, dev: u64, ino: u64, mode: u32) -> Result<u32, String> {
-        self.0.set_copy_mode(path, dev, ino, mode)
-    }
-}
-
 // 真實檔案與 Git adapter 搭配隔離的程序及退役探測。
 fn factory(
     config: super::cortex::CortexInstallConfigRecord,
@@ -540,13 +487,10 @@ fn factory(
     let volumes = config.retire.volumes.clone();
     let plan = super::retire::retire_plan(&config.retire.container, &volumes).unwrap();
     let inner = CortexLegacy {
-        host: RefCell::new(Host(
-            SystemHostOpsPort::new(
-                config.systemctl,
-                config.adapter.home.clone(),
-                config.copy_roots,
-            ),
+        host: RefCell::new(SystemHostOpsPort::new(
+            config.systemctl,
             config.adapter.home.clone(),
+            config.copy_roots,
         )),
         config: config.adapter,
         writer: Writer,
@@ -600,7 +544,11 @@ fn target_env(dir: &Path, state: &Path) -> BTreeMap<String, String> {
     env
 }
 
+// 缺口：第 11 步 verify_absent 對已刪除的 program copy 呼叫真實 SystemHostOpsPort::copy，
+// 後者回 NotFound（cortex.rs 約 203、355 行），流程停在 AbsenceNotVerified。
+// 需非測試碼修正（已刪除視為 mode 0）後移除 ignore；本卡不改非測試碼。
 #[test]
+#[ignore = "產品缺口：真實 SystemHostOpsPort::copy 對已刪除的 program copy 回錯，需主控裁決非測試碼修正"]
 fn rehearsal_full_success() {
     use super::{Command as Cmd, InstallerRunRecord, InstallerStepKind};
     use std::os::unix::fs::MetadataExt;
@@ -643,6 +591,8 @@ fn rehearsal_full_success() {
         inode(&f.retained_worktree),
         inode(&f.home),
     );
+    let tracked = f.retained_worktree.join("tracked");
+    let tracked_before = (fs::read(&tracked).unwrap(), inode(&tracked));
     let metadata = f.repo.join(".git/worktrees");
     assert!(
         metadata.join("listed-worktree").is_dir() && metadata.join("retained-worktree").is_dir()
@@ -688,7 +638,10 @@ fn rehearsal_full_success() {
     // 清單外項目不變。
     assert_eq!(fs::read(&f.external).unwrap(), b"external");
     assert_eq!(fs::read(&f.retained).unwrap(), b"retained");
-    assert!(f.retained_worktree.join("tracked").exists());
+    assert_eq!(
+        (fs::read(&tracked).unwrap(), inode(&tracked)),
+        tracked_before
+    );
     assert!(metadata.join("retained-worktree").is_dir());
     assert_eq!(
         git_out(

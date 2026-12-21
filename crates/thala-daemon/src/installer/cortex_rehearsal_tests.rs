@@ -287,6 +287,7 @@ fn config(f: &Fixture) -> Vec<u8> {
     adapter.authority_roots = vec![super::cortex_writers::CortexAuthorityRef {
         coordinator,
         control: super::cortex_effects::ControlRef::None,
+        owner_rulings: Vec::new(),
     }];
 
     let executable = build_executable(&adapter.inventory).unwrap();
@@ -543,12 +544,7 @@ fn target_env(dir: &Path, state: &Path) -> BTreeMap<String, String> {
     env
 }
 
-// 產品缺口（交由主控裁決）：第 10 步刪除程式副本後，第 11 步 verify_absent 經 verify_disabled 呼叫
-// 真實 SystemHostOpsPort::copy，該 port 對已不存在的路徑回錯誤（cortex_disable_exec.rs 的 copy），
-// 使 dispatch_cortex 停在 VerifyAbsent(AbsenceNotVerified)、回 3。本卡不改非測試碼，也不以替身掩蓋，
-// 故保持 ignore；缺口修正後移除 ignore 即可驗證十七步。
 #[test]
-#[ignore = "產品缺口：真實 host port 的 copy 對已刪除程式副本回錯誤，第 11 步無法通過"]
 fn rehearsal_full_success() {
     use super::{Command as Cmd, InstallerRunRecord, InstallerStepKind};
     use std::os::unix::fs::MetadataExt;

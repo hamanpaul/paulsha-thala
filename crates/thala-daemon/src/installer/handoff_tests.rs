@@ -240,3 +240,24 @@ fn evidence_rejects_symlinked_state_and_ancestor() {
             .any(|error| error.condition == "manifest" && !error.reason.is_empty()));
     }
 }
+
+#[test]
+fn every_x13_entry_requires_matching_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("evidence"), b"evidence").unwrap();
+    let digest = format!("{:x}", Sha256::digest(b"evidence"));
+    let mut entries: Vec<_> = ["MVP", "X2", "X4", "X5", "X6", "X7", "X12", "X13"]
+        .iter()
+        .map(|condition| serde_json::json!({"condition":condition,"evidence_path":"evidence","sha256":digest,"registrant":"agent","recorded_at":"2026-01-01T00:00:00Z","artifact_sha256":"expected"}))
+        .collect();
+    entries.push(serde_json::json!({"condition":"X13","evidence_path":"evidence","sha256":digest,"registrant":"agent","recorded_at":"2026-01-01T00:00:00Z","artifact_sha256":"wrong"}));
+    fs::write(
+        dir.path().join("handoff-evidence.json"),
+        serde_json::to_vec(&serde_json::json!({"schema_version":1,"entries":entries})).unwrap(),
+    )
+    .unwrap();
+    assert!(verify_evidence(dir.path(), "expected")
+        .unwrap_err()
+        .iter()
+        .any(|error| error.condition == "X13"));
+}

@@ -4274,6 +4274,44 @@ fn superseded_unlaunched_worktree_is_reconciled() {
 }
 
 #[test]
+fn legacy_superseded_unlaunched_worktree_is_reconciled_on_first_pass() {
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let commit = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    git.worktree_add(&path, &commit, None).unwrap();
+    let intent = intent(&job, &path);
+    thala_store::write::insert_worktree_intent(&connection, &intent).unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Created,
+    )
+    .unwrap();
+    // 模擬舊版留下的資料，不呼叫目前的 supersede 流程。
+    connection
+        .execute(
+            "UPDATE jobs SET is_current = 0 WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+        )
+        .unwrap();
+    common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_001).unwrap();
+    let deleted: Option<i64> = connection
+        .query_row(
+            "SELECT deleted_seq FROM worktrees WHERE worktree_id = ?1",
+            [&intent.id.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(deleted.is_some());
+    assert!(!path.exists());
+}
+
+#[test]
 fn superseded_pending_worktree_remains_live() {
     let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
     let path = Path::new(&config.paths.worktree_root)

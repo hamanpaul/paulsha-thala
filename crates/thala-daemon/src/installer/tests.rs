@@ -1774,6 +1774,18 @@ fn c9_direct_smoke_store_ctl_helper() {
             ))
             .unwrap();
             thala_store::write::submit_smoke_claim(&connection, &record, &workflow).unwrap();
+            if root.join("complete-after-submit").exists() {
+                let count: i64 = connection
+                    .query_row("SELECT count(*) FROM claims", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(count, 1);
+                connection
+                    .execute(
+                        "UPDATE claims SET closure_kind='done', closure_json='{}', closure_seq=1",
+                        [],
+                    )
+                    .unwrap();
+            }
         }
         "claims" => {
             let mut statement = connection
@@ -1793,7 +1805,7 @@ fn c9_direct_smoke_store_ctl_helper() {
 
 #[test]
 fn c9_direct_smoke_idempotent() {
-    let (dir, legacy, target, _) = setup();
+    let (dir, legacy, target, legacy_root) = setup();
     let state = dir.path().join("installer");
     fs::create_dir_all(&state).unwrap();
     let mut env = super::direct_target_tests::fixture(&state);
@@ -1859,23 +1871,48 @@ if [ "$action" = claims ]; then cat "$root/claims.json"; fi
     fs::write(state.join("smoke-submit.json"), &original).unwrap();
     let deployment = fs::read(state.join("deployment.json")).unwrap();
     fs::write(state.join("deployment.json"), b"modified").unwrap();
-    assert!(direct.deployment_identity().is_err());
+    let mut recovery = run.clone();
+    e.save(&mut recovery).unwrap();
+    env.insert("THALA_DEPLOYMENT".into(), "direct".into());
+    let error = super::host::dispatch(
+        Command::Resume {
+            recover: true,
+            legacy_root: Some(legacy_root),
+            config: None,
+        },
+        &state,
+        &env,
+        dir.path(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("部署身分"));
     assert_eq!(count(), 1);
     assert_eq!(
         calls_before,
         fs::read_to_string(state.join("calls")).unwrap()
     );
     fs::write(state.join("deployment.json"), deployment).unwrap();
-    connection
-        .execute(
-            "UPDATE claims SET closure_kind='done', closure_json='{}', closure_seq=1",
-            [],
-        )
-        .unwrap();
+    fs::write(state.join("complete-after-submit"), b"done").unwrap();
+    let mut retry = run.clone();
     let result = e.step(run).unwrap();
     assert!(result.install_progress.unwrap().smoke_done);
     assert_eq!(count(), 1);
     assert_eq!(original, fs::read(state.join("smoke-submit.json")).unwrap());
+    connection.execute("INSERT INTO claims (claim_id, root_claim_id, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq) SELECT 'other', 'other', repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq FROM claims LIMIT 1", []).unwrap();
+    assert_eq!(count(), 2);
+    let progress = retry.install_progress.as_mut().unwrap();
+    progress.smoke_submitted = true;
+    assert!(direct
+        .smoke_done(progress)
+        .unwrap_err()
+        .to_string()
+        .contains("smoke 以外"));
+    assert!(e.step(retry).unwrap().stopped.is_some());
+    assert!(!fs::read_to_string(state.join("calls"))
+        .unwrap()
+        .contains("exec intake open"));
+    let gates: i64 = connection.query_row("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(gates, 1);
     assert_eq!(
         fs::read_to_string(state.join("calls"))
             .unwrap()

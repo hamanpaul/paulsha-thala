@@ -1,7 +1,7 @@
 //! Cortex 交接演練的隔離測試資料。
 // SystemHostOpsPort 只在 Linux 提供。
 #![cfg(target_os = "linux")]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -96,14 +96,18 @@ fn fixture(dir: &Path) -> Fixture {
     fs::write(
         &systemctl,
         r##"#!/bin/sh
+echo "$@" >> "${0%/*}/systemctl.log"
 case "$2" in
   show)
-    if [ -f "${0%/*}/service-disabled" ]; then
-      printf 'UnitFileState=disabled\nActiveState=inactive\nMainPID=0\n'
-    else
+    # restart-flag 由測試在第 9 步建立，模擬入口被重新啟用。
+    if [ -f "${0%/*}/restart-flag" ] || [ ! -f "${0%/*}/service-disabled" ]; then
       printf 'UnitFileState=enabled\nActiveState=active\nMainPID=0\n'
+    else
+      printf 'UnitFileState=disabled\nActiveState=inactive\nMainPID=0\n'
     fi ;;
   disable) : > "${0%/*}/service-disabled" ;;
+  enable) rm -f "${0%/*}/service-disabled" ;;
+  start) : ;;
   *) exit 1 ;;
 esac
 "##,
@@ -354,18 +358,23 @@ struct RetireHost {
     calls: Rc<RefCell<Vec<String>>>,
     running: bool,
     removed: bool,
+    // intake 目前是否關閉；facts 回報此狀態，abort 才會依原狀重新開啟。
+    intake_closed: bool,
     volumes: Vec<String>,
+    // 設為真時，對指定 volume 的下一次 remove_volume 回 Err 並清除旗標。
+    fault: Option<(String, Rc<Cell<bool>>)>,
 }
 
 impl super::retire_exec::RetireHostPort for RetireHost {
     fn close_intake(&mut self) -> Result<(), String> {
         self.calls.borrow_mut().push("close_intake".into());
+        self.intake_closed = true;
         Ok(())
     }
     fn facts(&mut self) -> Result<super::retire::RetireFactsRecord, String> {
         self.calls.borrow_mut().push("facts".into());
         Ok(super::retire::RetireFactsRecord {
-            intake_closed: Some(true),
+            intake_closed: Some(self.intake_closed),
             open_claims: Some(0),
             active_attempts: Some(0),
             unreconciled_git_operations: Some(0),
@@ -456,6 +465,7 @@ impl super::retire_exec::RetireHostPort for RetireHost {
     }
     fn reopen_intake(&mut self) -> Result<(), String> {
         self.calls.borrow_mut().push("reopen_intake".into());
+        self.intake_closed = false;
         Ok(())
     }
     fn remove_container(&mut self) -> Result<(), String> {
@@ -470,6 +480,11 @@ impl super::retire_exec::RetireHostPort for RetireHost {
         self.calls
             .borrow_mut()
             .push(format!("remove_volume:{name}"));
+        if let Some((target, flag)) = &self.fault {
+            if target == name && flag.replace(false) {
+                return Err("故障注入：remove_volume".into());
+            }
+        }
         self.volumes.retain(|volume| volume != name);
         Ok(())
     }
@@ -480,6 +495,7 @@ fn factory(
     config: super::cortex::CortexInstallConfigRecord,
     journal: &Path,
     calls: Rc<RefCell<Vec<String>>>,
+    fault: Rc<Cell<bool>>,
 ) -> Box<dyn super::LegacyAdapterPort> {
     use super::cortex::CortexLegacy;
     use super::cortex_disable_exec::SystemHostOpsPort;
@@ -508,6 +524,7 @@ fn factory(
         port: RefCell::new(RetireHost {
             calls,
             running: true,
+            fault: volumes.first().map(|v| (v.clone(), fault)),
             volumes: volumes.clone(),
             ..Default::default()
         }),
@@ -620,7 +637,7 @@ fn rehearsal_full_success() {
         None,
         &machine,
         uid,
-        &|config, journal| factory(config, journal, calls.clone()),
+        &|config, journal| factory(config, journal, calls.clone(), Rc::default()),
     )
     .unwrap();
     eprintln!("全程耗時 {:?}", started.elapsed());
@@ -725,6 +742,361 @@ fn rehearsal_full_success() {
 
     // journal 為完成狀態。
     let run: InstallerRunRecord = super::host::read_json(&state.join("journal.json")).unwrap();
+    assert_eq!(run.step, InstallerStepKind::ReleaseLock);
+    assert!(run.stopped.is_none());
+}
+
+// ---- 之三 b：第 10 步故障續跑、第 9 步停止後 abort、交付程序替身 ----
+
+type Snapshot = BTreeMap<PathBuf, (u64, u32, Vec<u8>)>;
+
+/// 遞迴記錄 inode、權限位元與內容（symlink 記錄連結目標，不跟隨）。
+fn snapshot(paths: &[&Path]) -> Snapshot {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    fn walk(path: &Path, out: &mut Snapshot) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        let body = if meta.file_type().is_symlink() {
+            fs::read_link(path).unwrap().as_os_str().as_bytes().to_vec()
+        } else if meta.is_file() {
+            fs::read(path).unwrap()
+        } else {
+            Vec::new()
+        };
+        out.insert(path.to_path_buf(), (meta.ino(), meta.mode(), body));
+        if meta.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                walk(&entry.unwrap().path(), out);
+            }
+        }
+    }
+    let mut out = Snapshot::new();
+    for path in paths {
+        walk(path, &mut out);
+    }
+    out
+}
+
+/// 清單外項目：不屬於 cortex 清冊，任何步驟都不得更動。
+fn outside_paths(f: &Fixture) -> Vec<PathBuf> {
+    vec![
+        f.external.clone(),
+        f.retained.clone(),
+        f.repo.join("tracked"),
+        f.retained_worktree.join("tracked"),
+        f.repo.join(".git/refs/heads/retained"),
+        f.repo.join(".git/refs/tags/retained-tag"),
+    ]
+}
+
+/// 已簽核的演練環境：每個測試各自一個暫存目錄。
+struct Rehearsal {
+    dir: tempfile::TempDir,
+    f: Fixture,
+    state: PathBuf,
+    config_path: PathBuf,
+    env: BTreeMap<String, String>,
+    machine: PathBuf,
+    uid: u32,
+}
+
+impl Rehearsal {
+    fn new() -> Self {
+        use super::Command as Cmd;
+        let dir = tempfile::tempdir().unwrap();
+        let f = fixture(dir.path());
+        let state = f.home.join(".local/state/thala-installer/test");
+        fs::create_dir_all(&state).unwrap();
+        let config_path = dir.path().join("config.json");
+        fs::write(&config_path, config(&f)).unwrap();
+        let (_, digest) = super::host::read_cortex_config(&config_path).unwrap();
+        let env = target_env(dir.path(), &state);
+        for signoff in [
+            Cmd::Signoff {
+                fixed_list_sha256: Some(digest),
+                start_unix: None,
+            },
+            Cmd::Signoff {
+                fixed_list_sha256: None,
+                start_unix: Some(0),
+            },
+        ] {
+            assert_eq!(
+                super::host::dispatch(signoff, &state, &env, dir.path()).unwrap(),
+                0
+            );
+        }
+        let machine = dir.path().join("machine-id");
+        fs::write(&machine, "rehearsal-host\n").unwrap();
+        Self {
+            dir,
+            f,
+            state,
+            config_path,
+            env,
+            machine,
+            uid: crate::platform::unix::current_uid_gid().0,
+        }
+    }
+
+    fn dispatch(
+        &self,
+        recover: bool,
+        abort: bool,
+        calls: &Rc<RefCell<Vec<String>>>,
+        fault: &Rc<Cell<bool>>,
+    ) -> Result<u8, super::InstallerError> {
+        super::host::dispatch_cortex(
+            &self.state,
+            &self.env,
+            self.dir.path(),
+            &self.config_path,
+            recover,
+            false,
+            abort,
+            None,
+            &self.machine,
+            self.uid,
+            &|config, journal| factory(config, journal, calls.clone(), fault.clone()),
+        )
+    }
+
+    fn journal(&self) -> super::InstallerRunRecord {
+        super::host::read_json(&self.state.join("journal.json")).unwrap()
+    }
+
+    fn journal_bytes(&self) -> String {
+        fs::read_to_string(self.state.join("journal.json")).unwrap()
+    }
+}
+
+fn count(calls: &Rc<RefCell<Vec<String>>>, name: &str) -> usize {
+    calls.borrow().iter().filter(|c| *c == name).count()
+}
+
+// 缺口（需主控裁決，不改非測試碼）：第 10 步 inner.remove_all 已刪除 program copy 後，
+// recover 從第 3 步重跑 probe_surfaces，host.copy 對已不存在的路徑回 ENOENT，
+// 續跑以 FenceIneffective { surface: "unknown" } 停止，無法走完十七步。
+// 重現：取消 ignore 執行本測試，步驟 ④ 的 recover 回 3。①～③ 已通過。
+#[test]
+#[ignore = "等待主控裁決：第 10 步部分刪除後 recover 重驗 probe_surfaces 對已刪除的 program copy 回 ENOENT"]
+fn rehearsal_step10_fault_then_recover() {
+    use super::InstallerStepKind;
+    let r = Rehearsal::new();
+    let f = &r.f;
+    let calls: Rc<RefCell<Vec<String>>> = Rc::default();
+    let fault = Rc::new(Cell::new(true));
+    let outside = outside_paths(f);
+    let outside: Vec<&Path> = outside.iter().map(PathBuf::as_path).collect();
+    let before = snapshot(&outside);
+
+    // 第 10 步：第一個固定 volume 的第一次 remove_volume 失敗。
+    let first = r.dispatch(false, false, &calls, &fault);
+    assert!(!matches!(first, Ok(0)), "{first:?}");
+    assert!(!fault.get(), "故障旗標應已被消耗");
+    let run = r.journal();
+    assert!(run.deletion_started);
+    assert_eq!(run.step, InstallerStepKind::RemoveLegacy);
+    let run_id = run.id.0.clone();
+    let frozen = r.journal_bytes();
+
+    // ① 刪除已開始，abort 被拒絕且 journal 不變。
+    let aborted = r.dispatch(false, true, &calls, &fault);
+    assert!(!matches!(aborted, Ok(0)), "{aborted:?}");
+    assert_eq!(r.journal_bytes(), frozen);
+
+    // ② 不帶 recover 的新 run 不接手、不前進。
+    let fresh = r.dispatch(false, false, &calls, &fault);
+    assert!(!matches!(fresh, Ok(0)), "{fresh:?}");
+    let run = r.journal();
+    assert_eq!(
+        (run.id.0.clone(), run.step),
+        (run_id.clone(), InstallerStepKind::RemoveLegacy)
+    );
+
+    let after_fresh = r.journal_bytes();
+
+    // ③ 改動 config 一個位元組（仍可解析、digest 不同）後 recover 被拒絕。
+    let original = fs::read(&r.config_path).unwrap();
+    let needle = b"rehearsal fixture";
+    let at = original
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .unwrap()
+        + needle.len()
+        - 1;
+    let mut changed = original.clone();
+    changed[at] = b'X';
+    fs::write(&r.config_path, &changed).unwrap();
+    let (_, changed_digest) = super::host::read_cortex_config(&r.config_path).unwrap();
+    fs::write(&r.config_path, &original).unwrap();
+    let (_, original_digest) = super::host::read_cortex_config(&r.config_path).unwrap();
+    assert_ne!(changed_digest, original_digest);
+    fs::write(&r.config_path, &changed).unwrap();
+    let tampered = r.dispatch(true, false, &calls, &fault);
+    assert!(!matches!(tampered, Ok(0)), "{tampered:?}");
+    let run = r.journal();
+    assert_eq!(
+        (run.id.0.clone(), run.step),
+        (run_id.clone(), InstallerStepKind::RemoveLegacy)
+    );
+    assert_eq!(r.journal_bytes(), after_fresh);
+
+    // ④ 還原 config、解除故障後 recover 走完十七步。
+    fs::write(&r.config_path, &original).unwrap();
+    fault.set(false);
+    assert_eq!(r.dispatch(true, false, &calls, &fault).unwrap(), 0);
+
+    for gone in [&f.roots[0], &f.roots[1], &f.removed_worktree] {
+        assert!(fs::symlink_metadata(gone).is_err(), "{}", gone.display());
+    }
+    assert!(!f.repo.join(".git/refs/heads/listed").exists());
+    assert_eq!(snapshot(&outside), before);
+
+    assert_eq!(count(&calls, "remove_container"), 1);
+    let volumes = ["volume-a", "volume-b"];
+    assert_eq!(count(&calls, &format!("remove_volume:{}", volumes[0])), 2);
+    assert_eq!(count(&calls, &format!("remove_volume:{}", volumes[1])), 1);
+
+    let run = r.journal();
+    assert_eq!(run.id.0, run_id);
+    assert_eq!(run.step, InstallerStepKind::ReleaseLock);
+    assert!(run.stopped.is_none());
+}
+
+#[test]
+fn rehearsal_step9_stop_then_abort() {
+    use super::{InstallerStepKind, InstallerStopReason};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let r = Rehearsal::new();
+    let f = &r.f;
+    let calls: Rc<RefCell<Vec<String>>> = Rc::default();
+    let fault = Rc::new(Cell::new(false));
+    let dir = r.dir.path();
+    let copy = f.roots[1].join("program-copy");
+    let mut watched: Vec<PathBuf> = f.roots.to_vec();
+    watched.extend(outside_paths(f));
+    watched.push(f.repo.join(".git/refs/heads/listed"));
+    let watched: Vec<&Path> = watched.iter().map(PathBuf::as_path).collect();
+    let before = snapshot(&watched);
+
+    // 注入 (b)：等 journal 進入第 9 步才建立旗標；假 systemctl 見旗標回 enabled／active。
+    // 第 9 步觀察窗至少 30 秒，等待上限 20 秒；旗標只在第 9 步建立，
+    // 因此其他步驟看不到入口被重新啟用。
+    let done = Arc::new(AtomicBool::new(false));
+    let injector = {
+        let (done, state, flag) = (
+            done.clone(),
+            r.state.join("journal.json"),
+            dir.join("restart-flag"),
+        );
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !done.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                if let Ok(run) = super::host::read_json::<super::InstallerRunRecord>(&state) {
+                    if run.step == InstallerStepKind::VerifyNoAutoRestart {
+                        fs::write(&flag, b"").unwrap();
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        })
+    };
+    let stopped = r.dispatch(false, false, &calls, &fault);
+    done.store(true, Ordering::SeqCst);
+    injector.join().unwrap();
+    assert!(!matches!(stopped, Ok(0)), "{stopped:?}");
+    let run = r.journal();
+    assert!(matches!(
+        run.stopped,
+        Some(InstallerStopReason::WriterCanRestart { .. })
+    ));
+    assert_eq!(run.step, InstallerStepKind::VerifyNoAutoRestart);
+    assert!(!run.deletion_started);
+    assert!(!run.aborted);
+
+    // abort：依 retire_restore 的順序恢復，再恢復入口。
+    let log_path = dir.join("systemctl.log");
+    let mark = calls.borrow().len();
+    assert_eq!(r.dispatch(false, true, &calls, &fault).unwrap(), 0);
+    let restored: Vec<String> = calls.borrow()[mark..].to_vec();
+    assert_eq!(
+        restored,
+        [
+            "restore_restart_policy",
+            "start_container",
+            "container_running",
+            "restore_consumers",
+            "reopen_intake"
+        ]
+    );
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("--user enable -- rehearsal.service"), "{log}");
+    assert!(log.contains("--user start -- rehearsal.service"), "{log}");
+    assert_eq!(snapshot(&watched), before);
+    assert_eq!(
+        fs::read(copy.join("module")).unwrap(),
+        b"listed",
+        "program copy 內容"
+    );
+    assert!(r.journal().aborted);
+
+    // 再次 abort：結果相同，且不再有任何恢復呼叫。
+    let calls_after = calls.borrow().clone();
+    assert_eq!(r.dispatch(false, true, &calls, &fault).unwrap(), 0);
+    assert_eq!(*calls.borrow(), calls_after);
+    assert_eq!(fs::read_to_string(&log_path).unwrap(), log);
+    assert_eq!(snapshot(&watched), before);
+    assert!(r.journal().aborted);
+}
+
+/// 結束時一定 kill 並回收測試自己 spawn 的程序。
+struct Children(Vec<std::process::Child>);
+
+impl Drop for Children {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn rehearsal_stops_only_marked_process() {
+    use super::InstallerStepKind;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let r = Rehearsal::new();
+    let calls: Rc<RefCell<Vec<String>>> = Rc::default();
+    let fault = Rc::new(Cell::new(false));
+    // 命令列只帶隨機字串；read 為內建指令，不產生孫程序。
+    let spawn = |tag: &str| {
+        Command::new("sh")
+            .args(["-c", "read _", tag])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+    let mut children = Children(Vec::new());
+    children.0.push(spawn(&r.f.marker));
+    children.0.push(spawn(&super::host::nonce()));
+
+    assert_eq!(r.dispatch(false, false, &calls, &fault).unwrap(), 0);
+    assert!(
+        children.0[0].try_wait().unwrap().is_some(),
+        "含 marker 的程序應已結束"
+    );
+    assert!(
+        children.0[1].try_wait().unwrap().is_none(),
+        "其他程序應仍存活"
+    );
+    let run = r.journal();
     assert_eq!(run.step, InstallerStepKind::ReleaseLock);
     assert!(run.stopped.is_none());
 }

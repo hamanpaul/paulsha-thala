@@ -1,0 +1,123 @@
+//! Cortex 交接演練的隔離測試資料。
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Fixture {
+    home: PathBuf,
+    roots: [PathBuf; 2],
+    external: PathBuf,
+    retained: PathBuf,
+    repo: PathBuf,
+    removed_worktree: PathBuf,
+    retained_worktree: PathBuf,
+}
+
+fn git(home: &Path, repo: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn fixture(dir: &Path) -> Fixture {
+    let home = dir.join("resident");
+    let roots = [home.join(".cortex-a"), home.join(".cortex-b")];
+    fs::create_dir_all(roots[0].join("nested/empty")).unwrap();
+    fs::create_dir_all(roots[1].join("program-copy")).unwrap();
+    fs::write(roots[0].join("nested/file"), b"listed").unwrap();
+    fs::write(roots[1].join("program-copy/module"), b"listed").unwrap();
+    let external = home.join("external");
+    fs::write(&external, b"external").unwrap();
+    symlink(&external, roots[0].join("link")).unwrap();
+    let retained = home.join("retained");
+    fs::write(&retained, b"retained").unwrap();
+    let repo = home.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&home, &repo, &["init", "-q"]);
+    fs::write(repo.join("tracked"), b"tracked").unwrap();
+    git(&home, &repo, &["add", "tracked"]);
+    git(&home, &repo, &["commit", "-qm", "fixture"]);
+    git(&home, &repo, &["branch", "listed"]);
+    git(&home, &repo, &["branch", "retained"]);
+    git(&home, &repo, &["tag", "retained-tag"]);
+    let removed_worktree = home.join("listed-worktree");
+    let retained_worktree = home.join("retained-worktree");
+    git(
+        &home,
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            removed_worktree.to_str().unwrap(),
+        ],
+    );
+    git(
+        &home,
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            retained_worktree.to_str().unwrap(),
+        ],
+    );
+    Fixture {
+        home,
+        roots,
+        external,
+        retained,
+        repo,
+        removed_worktree,
+        retained_worktree,
+    }
+}
+
+#[test]
+fn fixture_keeps_listed_and_retained_items_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = fixture(dir.path());
+    assert!(f.roots.iter().all(|root| root.is_dir()));
+    assert!(fs::symlink_metadata(f.roots[0].join("link"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(&f.external).unwrap(), b"external");
+    assert_eq!(fs::read(&f.retained).unwrap(), b"retained");
+    assert!(f.removed_worktree.join("tracked").exists());
+    assert!(f.retained_worktree.join("tracked").exists());
+    git(
+        &f.home,
+        &f.repo,
+        &["show-ref", "--verify", "refs/heads/listed"],
+    );
+    git(
+        &f.home,
+        &f.repo,
+        &["show-ref", "--verify", "refs/heads/retained"],
+    );
+    git(
+        &f.home,
+        &f.repo,
+        &["show-ref", "--verify", "refs/tags/retained-tag"],
+    );
+}

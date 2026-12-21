@@ -100,6 +100,20 @@ fn fixture(dir: &Path) -> Fixture {
 fn fixture_keeps_listed_and_retained_items_separate() {
     let dir = tempfile::tempdir().unwrap();
     let f = fixture(dir.path());
+    let volumes = vec!["volume-a".to_owned(), "volume-b".to_owned()];
+    let mut retire = RetireHost {
+        running: true,
+        volumes: volumes.clone(),
+        ..Default::default()
+    };
+    let plan = super::retire::retire_plan("old", &volumes).unwrap();
+    let mut journal = super::retire_exec::RetireMemoryJournalRecord::default();
+    super::retire_exec::retire_before_irreversible(&mut retire, &mut journal, &plan, "test", 1)
+        .unwrap();
+    super::retire_exec::retire_irreversible(&mut retire, &mut journal, &plan, &volumes, true)
+        .unwrap();
+    assert!(retire.removed && retire.volumes.is_empty());
+    assert!(retire.calls.contains(&"stop_container".to_owned()));
     use super::cortex_writers::WriterProbePort;
     let writer = Writer;
     assert!(writer.list_pids().unwrap().is_empty());
@@ -162,5 +176,125 @@ impl super::cortex_writers::WriterProbePort for Writer {
     }
     fn list_units(&self, _: bool) -> Result<String, String> {
         Ok(String::new())
+    }
+}
+
+// 退役替身只記錄測試資料，不呼叫主機上的 Docker。
+#[derive(Default)]
+struct RetireHost {
+    calls: Vec<String>,
+    running: bool,
+    removed: bool,
+    volumes: Vec<String>,
+}
+
+impl super::retire_exec::RetireHostPort for RetireHost {
+    fn close_intake(&mut self) -> Result<(), String> {
+        self.calls.push("close_intake".into());
+        Ok(())
+    }
+    fn facts(&mut self) -> Result<super::retire::RetireFactsRecord, String> {
+        self.calls.push("facts".into());
+        Ok(super::retire::RetireFactsRecord {
+            intake_closed: Some(true),
+            open_claims: Some(0),
+            active_attempts: Some(0),
+            unreconciled_git_operations: Some(0),
+            merge_queue_entries: Some(0),
+        })
+    }
+    fn preserve(
+        &mut self,
+        retain: i64,
+    ) -> Result<super::retire::PreservationManifestRecord, String> {
+        self.calls.push("preserve".into());
+        let file = |path: &str| super::retire::PreservedFileRecord {
+            path: path.into(),
+            sha256: "a".repeat(64),
+            bytes: 1,
+        };
+        Ok(super::retire::PreservationManifestRecord {
+            db_backup: file("db"),
+            git_bundle: file("bundle"),
+            container_config: file("config"),
+            bundle_refs: vec![],
+            evidence_files: vec![],
+            retain_until_unix: retain,
+        })
+    }
+    fn expected_refs(&mut self) -> Result<Vec<super::retire::PreservedRefRecord>, String> {
+        Ok(vec![])
+    }
+    fn expected_evidence(&mut self) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+    fn min_retain_until_unix(&mut self) -> Result<i64, String> {
+        Ok(10)
+    }
+    fn closed_claims(&mut self) -> Result<Vec<super::retire::ReadbackCandidateRecord>, String> {
+        self.calls.push("closed_claims".into());
+        Ok(vec![])
+    }
+    fn readback(
+        &mut self,
+        sample: &super::retire::ReadbackCandidateRecord,
+        _: &super::retire::PreservationManifestRecord,
+    ) -> Result<super::retire::ReadbackResultRecord, String> {
+        self.calls.push("readback".into());
+        Ok(super::retire::ReadbackResultRecord {
+            claim_id: sample.claim_id.clone(),
+            candidate_ok: true,
+            evidence_ok: true,
+        })
+    }
+    fn set_restart_no(&mut self) -> Result<(), String> {
+        self.calls.push("set_restart_no".into());
+        Ok(())
+    }
+    fn stop_container(&mut self) -> Result<(), String> {
+        self.calls.push("stop_container".into());
+        self.running = false;
+        Ok(())
+    }
+    fn container_running(&mut self) -> Result<Option<bool>, String> {
+        self.calls.push("container_running".into());
+        Ok((!self.removed).then_some(self.running))
+    }
+    fn restart_policy(&mut self) -> Result<Option<String>, String> {
+        Ok((!self.removed).then(|| "no".into()))
+    }
+    fn switch_consumers(&mut self) -> Result<(), String> {
+        self.calls.push("switch_consumers".into());
+        Ok(())
+    }
+    fn restore_restart_policy(&mut self, _: &str) -> Result<(), String> {
+        self.calls.push("restore_restart_policy".into());
+        Ok(())
+    }
+    fn start_container(&mut self) -> Result<(), String> {
+        self.calls.push("start_container".into());
+        self.running = true;
+        Ok(())
+    }
+    fn restore_consumers(&mut self) -> Result<(), String> {
+        self.calls.push("restore_consumers".into());
+        Ok(())
+    }
+    fn reopen_intake(&mut self) -> Result<(), String> {
+        self.calls.push("reopen_intake".into());
+        Ok(())
+    }
+    fn remove_container(&mut self) -> Result<(), String> {
+        self.calls.push("remove_container".into());
+        self.removed = true;
+        Ok(())
+    }
+    fn existing_volumes(&mut self) -> Result<Vec<String>, String> {
+        Ok(self.volumes.clone())
+    }
+    fn remove_volume(&mut self, name: &str) -> Result<(), String> {
+        self.calls.push(format!("remove_volume:{name}"));
+        self.volumes.retain(|volume| volume != name);
+        Ok(())
     }
 }

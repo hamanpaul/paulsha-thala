@@ -21,6 +21,25 @@ fn import_probe_disables_bytecode_cache() {
 }
 
 #[test]
+fn import_probe_failure_keeps_isolation_flags() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("python");
+    let log = temp.path().join("arguments");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut host = SystemHostOpsPort::new("systemctl", temp.path(), vec![]);
+    assert!(!host
+        .import_succeeds(script.to_str().unwrap(), "example_probe")
+        .unwrap());
+    let args = std::fs::read_to_string(log).unwrap();
+    assert!(args.starts_with("-I\n-B\n-c\n"), "{args}");
+}
+
+#[test]
 fn disable_observation_rejects_invalid_inventory_before_host_access() {
     let temp = tempfile::tempdir().unwrap();
     let inventory = super::cortex_disable::DisableInventoryRecord {

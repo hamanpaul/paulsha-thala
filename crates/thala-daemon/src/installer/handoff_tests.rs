@@ -74,3 +74,91 @@ fn marker_validates_schema_and_digest_presence() {
     marker["unexpected"] = true.into();
     assert!(serde_json::from_value::<super::handoff::HandoffMarkerRecord>(marker).is_err());
 }
+
+#[test]
+fn handoff_cli_read_only() {
+    if let Some(root) = std::env::var_os("THALA_HANDOFF_TEST_ROOT") {
+        let root = std::path::PathBuf::from(root);
+        let state = root.join(".local/state/thala-installer/test");
+        let args = vec![
+            "thala-installer".into(),
+            "handoff".into(),
+            "--config".into(),
+            root.join("config.json").into_os_string(),
+        ];
+        let environment = [(
+            "THALA_INSTALLER_STATE".into(),
+            state.to_string_lossy().into_owned(),
+        )]
+        .into_iter()
+        .collect();
+        std::process::exit(i32::from(super::host::run_cli(args, environment, root)));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join(".local/state/thala-installer/test");
+    fs::create_dir_all(&state).unwrap();
+    let config = serde_json::json!({
+        "retire": {"docker":"/synthetic/docker", "git":"/synthetic/git", "backup_dir":"backup", "container":"old", "volumes":["old"], "exec_user":"core", "daemon_config":"config", "thala_cli":"thala", "core_bin":"core", "repo_dir":"repo", "preserve_dir":"/synthetic/preserve", "stop_timeout_secs":1, "consumer_links":[]}, "readback_samples":1,
+        "instance":"test", "systemctl":"/synthetic/systemctl", "copy_roots":[],
+        "adapter":{"home":dir.path(), "disable_inventory":{"schema_version":1,"entries":[],"protected_paths":[],"content_checks":[],"legacy_command_fragments":[],"migrated_since_unix":0,"cortex_command_marker":"cortex"},"probes":{},"authority_roots":[],"absent_roots":[],"inventory":{"schema_version":1},"identities":{},"git":{"schema_version":1,"refs":[],"worktrees":[],"clones":[]},"restart_period_secs":1}
+    });
+    fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let marker_path = state.join("handoff-marker.json");
+    let marker = serde_json::json!({"schema_version":1,"written_at":"2026-01-01T00:00:00Z","installer_run_label":"run","db_identity":"db","thala_version":"1","image_digest":null,"binary_digest":"digest","evidence_manifest_sha256":"digest"});
+    for (content, expected) in [
+        (None, 0),
+        (Some(serde_json::to_vec(&marker).unwrap()), 0),
+        (Some(b"broken".to_vec()), 1),
+    ] {
+        if let Some(content) = content {
+            fs::write(&marker_path, content).unwrap();
+        }
+        let before = fs::read_dir(&state)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name(), fs::read(e.path()).unwrap())
+            })
+            .collect::<Vec<_>>();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "installer::handoff_tests::handoff_cli_read_only",
+                "--nocapture",
+            ])
+            .env("THALA_HANDOFF_TEST_ROOT", dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if expected == 0 {
+            let json = stdout.lines().find(|line| line.starts_with('{')).unwrap();
+            let result: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(result["present"], marker_path.exists());
+            if marker_path.exists() {
+                assert_eq!(result["marker"], marker);
+            } else {
+                assert!(result["marker"].is_null());
+            }
+        } else {
+            assert!(!output.stderr.is_empty());
+        }
+        let after = fs::read_dir(&state)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name(), fs::read(e.path()).unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(before, after);
+    }
+}

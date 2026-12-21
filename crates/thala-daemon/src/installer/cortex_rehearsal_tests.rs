@@ -190,6 +190,7 @@ fn config(f: &Fixture) -> Vec<u8> {
             pending_dependency: None,
             container: None,
             vanishes_on_stop: false,
+            rewritten_until_stop: false,
         };
     let copy = "~/.cortex-b/program-copy";
     let adapter = &mut config.adapter;

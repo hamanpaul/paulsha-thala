@@ -150,11 +150,46 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
         &config.adapter.inventory.protected_paths,
     )
     .map_err(io_error)?;
-    let entries: Vec<_> = inventory
-        .entries
-        .into_iter()
-        .filter(|item| item.entry().git_item.is_none())
-        .collect();
+    let mut clones = HashSet::new();
+    let mut entries = Vec::new();
+    for item in inventory.entries {
+        let entry = item.entry();
+        if let Some(id) = &entry.git_item {
+            let path = expand(&entry.path, home);
+            let matches = match entry.kind {
+                EntryKind::Directory => {
+                    clones.insert(id.clone())
+                        && config
+                            .adapter
+                            .git
+                            .clones
+                            .iter()
+                            .any(|c| c.id == *id && Path::new(&c.path) == path)
+                }
+                EntryKind::GitRef => config
+                    .adapter
+                    .git
+                    .refs
+                    .iter()
+                    .any(|r| r.id == *id && r.ref_name == entry.path),
+                EntryKind::Worktree => config
+                    .adapter
+                    .git
+                    .worktrees
+                    .iter()
+                    .any(|w| w.id == *id && Path::new(&w.path) == path),
+                _ => false,
+            };
+            if !matches {
+                return Err(io_error("Git 清冊不一致"));
+            }
+        } else {
+            entries.push(item);
+        }
+    }
+    if clones.len() != config.adapter.git.clones.len() {
+        return Err(io_error("Git clone 清冊不一致"));
+    }
     let disabled: Vec<_> = config
         .adapter
         .disable_inventory

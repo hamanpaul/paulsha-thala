@@ -57,6 +57,12 @@ fn freezes_inventory_deterministically_and_refuses_mismatches() {
     assert_eq!(bytes, std::fs::read(out2).unwrap());
     assert!(freeze(&draft, &out).is_err());
     assert_eq!(bytes, std::fs::read(&out).unwrap());
+    config["adapter"]["inventory"]["entries"][0]["git_item"] = serde_json::json!("missing-clone");
+    std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
+    let missing_clone = dir.path().join("missing-clone");
+    assert!(freeze(&draft, &missing_clone).is_err());
+    assert!(!missing_clone.exists());
+    config["adapter"]["inventory"]["entries"][0]["git_item"] = serde_json::Value::Null;
     config["adapter"]["inventory"]["entries"][2]["symlink"] =
         serde_json::json!({"target":"wrong","link_identity":""});
     std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();

@@ -172,6 +172,10 @@ mod replacement_journal;
 #[path = "installer/replacement_journal_tests.rs"]
 mod replacement_journal_tests;
 #[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
+#[allow(dead_code)] // 後續交接步驟會呼叫證據核對。
+#[path = "installer/handoff.rs"]
+mod handoff;
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 #[path = "installer/host.rs"]
 mod host;
 #[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
@@ -272,3 +276,7 @@ fn c9_installer_kill_point_is_test_support_only() {
     );
     assert_eq!(code, 2);
 }
+
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/handoff_tests.rs"]
+mod handoff_tests;

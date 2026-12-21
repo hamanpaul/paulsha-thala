@@ -145,7 +145,7 @@ struct ReadbackRecord {
     samples: Vec<ReadbackCandidateRecord>,
     results: Vec<ReadbackResultRecord>,
 }
-fn step_name(k: RetireStepKind) -> &'static str {
+pub(crate) fn step_name(k: RetireStepKind) -> &'static str {
     match k {
         RetireStepKind::CloseWrites => "close_writes",
         RetireStepKind::ConfirmZeros => "confirm_zeros",

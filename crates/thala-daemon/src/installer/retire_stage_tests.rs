@@ -40,3 +40,15 @@ fn config_requires_valid_retire_settings() {
         assert!(read_cortex_config(&path).is_err(), "mutation {mutation}");
     }
 }
+
+#[test]
+fn system_adapter_constructs_without_host_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = serde_json::from_value(config()).unwrap();
+    let _adapter = super::host::system_retiring_legacy(
+        config,
+        &dir.path().join("journal.json"),
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+}

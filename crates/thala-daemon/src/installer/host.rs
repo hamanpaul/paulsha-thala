@@ -102,6 +102,8 @@ pub(super) fn read_cortex_config(
     if config.readback_samples == 0 || config.retire.volumes.is_empty() {
         return Err(io_error("讀回樣本數與退役 volume 清單不可為空"));
     }
+    super::retire::retire_plan(&config.retire.container, &config.retire.volumes)
+        .map_err(InstallerError::Adapter)?;
     Ok((config, format!("{:x}", Sha256::digest(&bytes))))
 }
 #[cfg(any(feature = "test-support", feature = "replacement-install"))]
@@ -176,6 +178,40 @@ pub(super) fn system_cortex_legacy(
             journal.to_path_buf(),
         )),
     }
+}
+#[cfg(any(feature = "test-support", feature = "replacement-install"))]
+#[allow(dead_code)]
+pub(super) fn system_retiring_legacy(
+    config: super::cortex::CortexInstallConfigRecord,
+    journal: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<impl LegacyAdapterPort, InstallerError> {
+    let retire = config.retire.clone();
+    let sample_count = config.readback_samples;
+    let seed = config.instance.clone();
+    let fixed_volumes = retire.volumes.clone();
+    let plan = super::retire::retire_plan(&retire.container, &fixed_volumes)
+        .map_err(InstallerError::Adapter)?;
+    let inner = system_cortex_legacy(config, journal);
+    Ok(super::retire_stage::RetiringLegacy {
+        inner,
+        port: std::cell::RefCell::new(super::retire_ports::DockerRetireHostPort {
+            config: retire,
+            environment: environment
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .collect(),
+            inventory_cache: None,
+            bundle_cache: None,
+        }),
+        journal: std::cell::RefCell::new(super::replacement_journal::FileReplacementJournal::new(
+            journal.to_path_buf(),
+        )),
+        plan,
+        fixed_volumes,
+        seed,
+        sample_count,
+    })
 }
 pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), InstallerError> {
     checked_path(path)?;
@@ -1479,7 +1515,11 @@ fn dispatch_cortex_system(
         target_override,
         Path::new("/etc/machine-id"),
         crate::platform::unix::current_uid_gid().0,
-        &|config, journal| Box::new(system_cortex_legacy(config, journal)),
+        &|config, journal| {
+            Box::new(
+                system_retiring_legacy(config, journal, environment).expect("退役計畫設定無效"),
+            )
+        },
     )
 }
 

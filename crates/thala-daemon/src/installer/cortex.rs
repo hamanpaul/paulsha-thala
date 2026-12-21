@@ -349,7 +349,6 @@ impl<
                         .map_err(InstallerError::Adapter)?;
                 }
             } else if absent
-                && !step.entry.vanishes_on_stop
                 && !journal
                     .intent(&step.id, action)
                     .map_err(InstallerError::Adapter)?

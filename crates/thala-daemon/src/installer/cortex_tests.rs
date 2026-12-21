@@ -1076,7 +1076,7 @@ fn disabled_wants_are_reconciled_before_removal_and_resume() {
         }
     }
     for service in [false, true] {
-        for scenario in 0..5 {
+        for scenario in 0..6 {
             let dir = tempfile::tempdir().unwrap();
             let base = adapter();
             let mut a = CortexLegacy {
@@ -1108,13 +1108,13 @@ fn disabled_wants_are_reconciled_before_removal_and_resume() {
                 entrypoint: EntrypointDisableRecord::default(),
                 kind,
             });
-            if scenario != 1 && scenario != 4 {
+            if scenario != 1 && scenario != 4 && scenario != 5 {
                 let mut j = a.journal.borrow_mut();
                 j.record_intent("unit", "disable", DisableOriginalRecord::None)
                     .unwrap();
                 j.record_result("unit", "disable", "ok".into()).unwrap();
             }
-            let kind = if scenario == 3 {
+            let kind = if scenario == 3 || scenario == 5 {
                 EntryKind::File
             } else {
                 EntryKind::Symlink
@@ -1140,7 +1140,7 @@ fn disabled_wants_are_reconciled_before_removal_and_resume() {
                 entrypoint: None,
                 pending_dependency: None,
                 container: None,
-                vanishes_on_stop: false,
+                vanishes_on_stop: scenario == 5,
             });
             let entries = build_executable(&a.config.inventory).unwrap().entries;
             let steps = plan_removal(&entries, dir.path().to_str().unwrap(), &[]).unwrap();
@@ -1152,11 +1152,12 @@ fn disabled_wants_are_reconciled_before_removal_and_resume() {
                     inode: 1,
                 },
             );
-            if scenario == 1 || scenario == 2 {
+            if scenario == 1 || scenario == 2 || scenario == 5 {
                 let mut git_entry = a.config.inventory.entries[0].clone();
                 git_entry.path = "refs/heads/remove".into();
                 git_entry.kind = EntryKind::GitRef;
                 git_entry.symlink = None;
+                git_entry.vanishes_on_stop = false;
                 git_entry.git_item = Some("ref".into());
                 a.config.inventory.entries.push(git_entry);
                 a.config.git.refs.push(super::cortex_git::GitRefRecord {
@@ -1185,7 +1186,7 @@ fn disabled_wants_are_reconciled_before_removal_and_resume() {
             } else {
                 let error = format!("{:?}", result.unwrap_err());
                 assert_eq!(a.git.0.get(), 0);
-                if scenario == 1 || scenario == 4 {
+                if scenario == 1 || scenario == 4 || scenario == 5 {
                     assert!(error.contains("項目意外消失"), "{error}");
                 }
                 if scenario == 2 {

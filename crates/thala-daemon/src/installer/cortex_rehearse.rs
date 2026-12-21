@@ -238,6 +238,18 @@ fn removal(config: &CortexInstallConfigRecord, tracked: &dyn TrackedFilesPort) -
                 match judge_removal(&step.entry, expected, &observation, false, false, false, &home)? {
                     RemovalJudgmentRecord::Continue => "continue".into(),
                     RemovalJudgmentRecord::Completed => "completed".into(),
+                    RemovalJudgmentRecord::Stop(reason)
+                        if step.entry.rewritten_until_stop
+                            && observation.exists
+                            && observation.kind == Some(step.entry.kind)
+                            && expected.is_some_and(|identity| observation.device == Some(identity.device) && observation.inode.is_some_and(|inode| inode != identity.inode))
+                            && reason == "種類或身分改變" => {
+                        match judge_removal(&step.entry, expected, &observation, false, false, true, &home)? {
+                            RemovalJudgmentRecord::Continue => "rewritten_until_stop：writer 停止後接受".into(),
+                            RemovalJudgmentRecord::Stop(reason) => format!("stop: {reason}"),
+                            RemovalJudgmentRecord::Completed => "completed".into(),
+                        }
+                    }
                     RemovalJudgmentRecord::Stop(reason) => format!("stop: {reason}"),
                 },
             )

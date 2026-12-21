@@ -370,7 +370,11 @@ pub(in crate::installer) fn execute_removal(
         let expected = expected.ok_or("缺少預期身分")?;
         journal.record_intent(&step.id, &step.action)?;
         let result = match step.entry.kind {
-            EntryKind::File => root.unlink_file(relative, expected.device, expected.inode),
+            EntryKind::File => root.unlink_file(
+                relative,
+                expected.device,
+                observation.inode.ok_or("缺少 inode")?,
+            ),
             EntryKind::EmptyDirectory => {
                 root.rmdir_empty(relative, expected.device, expected.inode)
             }

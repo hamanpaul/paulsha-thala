@@ -570,3 +570,27 @@ fn writers_agree_on_missing_items_and_marker_process() {
     let actual: Vec<_> = report["writers"]["entries"].as_array().unwrap().iter().map(|e| (e["id"].as_str().unwrap().to_owned(), e["can_restart"].as_bool().unwrap())).collect();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn rewritten_file_is_reported_without_removal_blocker() {
+    let fixture = Fixture::new();
+    let (mut config, digest) = super::host::read_cortex_config(&fixture.config).unwrap();
+    let entry = config.adapter.inventory.entries.iter_mut().find(|e| e.path == "~/items/file").unwrap();
+    entry.rewritten_until_stop = true;
+    let executable = super::cortex_inventory::validate_entry(entry).unwrap();
+    let home = config.adapter.home.to_str().unwrap();
+    let id = super::cortex_removal::plan_removal(&[executable], home, &[]).unwrap()[0].id.clone();
+    use std::os::unix::fs::MetadataExt;
+    let path = fixture.home.join("items/file");
+    let metadata = std::fs::metadata(&path).unwrap();
+    config.adapter.identities.insert(id, super::cortex_removal::RemovalIdentityRecord { device: metadata.dev(), inode: metadata.ino() });
+    let replacement = fixture.home.join("replacement");
+    std::fs::write(&replacement, b"updated").unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+    let mut host = SystemHostOpsPort::new(config.systemctl.clone(), config.adapter.home.clone(), config.copy_roots.clone());
+    let mut retire = super::retire_ports::DockerRetireHostPort { config: config.retire.clone(), environment: BTreeMap::new(), inventory_cache: None, bundle_cache: None };
+    let report = super::cortex_rehearse::rehearse(&config, &digest, &mut host, &QuietWriter, &super::cortex_git_exec::CommandGitPort, &super::cortex_removal_exec::GitTrackedFilesPort, &mut retire);
+    let step = report["removal"]["steps"].as_array().unwrap().iter().find(|s| s["path"].as_str().unwrap().ends_with("items/file")).unwrap();
+    assert_eq!(step["judgment"], "rewritten_until_stop：writer 停止後接受");
+    assert!(!blocking(&report).iter().any(|b| b.starts_with("removal: ") && b.contains("items/file")));
+}

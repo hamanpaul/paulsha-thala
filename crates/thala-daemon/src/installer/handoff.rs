@@ -70,8 +70,27 @@ pub(in crate::installer) fn verify_evidence(
         condition: condition.into(),
         reason,
     };
-    let bytes = fs::read(state_dir.join("handoff-evidence.json"))
-        .map_err(|e| vec![fail("manifest", e.to_string())])?;
+    let absolute_state = if state_dir.is_absolute() {
+        state_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| vec![fail("manifest", e.to_string())])?
+            .join(state_dir)
+    };
+    for path in absolute_state.ancestors() {
+        let metadata =
+            fs::symlink_metadata(path).map_err(|e| vec![fail("manifest", e.to_string())])?;
+        if metadata.file_type().is_symlink() {
+            return Err(vec![fail("manifest", "state 路徑經過 symlink".into())]);
+        }
+    }
+    let manifest = state_dir.join("handoff-evidence.json");
+    let metadata =
+        fs::symlink_metadata(&manifest).map_err(|e| vec![fail("manifest", e.to_string())])?;
+    if metadata.file_type().is_symlink() {
+        return Err(vec![fail("manifest", "證據清單不可為 symlink".into())]);
+    }
+    let bytes = fs::read(manifest).map_err(|e| vec![fail("manifest", e.to_string())])?;
     let record: HandoffEvidenceRecord =
         serde_json::from_slice(&bytes).map_err(|e| vec![fail("manifest", e.to_string())])?;
     let mut errors = Vec::new();

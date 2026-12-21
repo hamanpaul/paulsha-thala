@@ -27,6 +27,7 @@ fn evidence_and_marker_contract() {
     assert!(read_marker(dir.path()).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn evidence_reports_all_invalid_entries() {
     let dir = tempfile::tempdir().unwrap();
@@ -160,5 +161,33 @@ fn handoff_cli_read_only() {
             })
             .collect::<Vec<_>>();
         assert_eq!(before, after);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn evidence_rejects_symlinked_state_and_ancestor() {
+    let root = tempfile::tempdir().unwrap();
+    let actual = root.path().join("actual");
+    fs::create_dir_all(actual.join("state")).unwrap();
+    let state = actual.join("state");
+    fs::write(state.join("evidence"), b"evidence").unwrap();
+    let digest = format!("{:x}", Sha256::digest(b"evidence"));
+    let entries: Vec<_> = ["MVP", "X2", "X4", "X5", "X6", "X7", "X12", "X13"]
+        .iter().map(|condition| serde_json::json!({"condition":condition,"evidence_path":"evidence","sha256":digest,"registrant":"agent","recorded_at":"time","artifact_sha256":"artifact"})).collect();
+    fs::write(
+        state.join("handoff-evidence.json"),
+        serde_json::to_vec(&serde_json::json!({"schema_version":1,"entries":entries})).unwrap(),
+    )
+    .unwrap();
+    let state_link = root.path().join("state-link");
+    let ancestor_link = root.path().join("ancestor-link");
+    std::os::unix::fs::symlink(&state, &state_link).unwrap();
+    std::os::unix::fs::symlink(&actual, &ancestor_link).unwrap();
+    for path in [state_link, ancestor_link.join("state")] {
+        let errors = verify_evidence(&path, "artifact").unwrap_err();
+        assert!(errors
+            .iter()
+            .any(|error| error.condition == "manifest" && !error.reason.is_empty()));
     }
 }

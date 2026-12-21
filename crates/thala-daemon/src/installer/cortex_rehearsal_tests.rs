@@ -12,6 +12,8 @@ struct Fixture {
     repo: PathBuf,
     removed_worktree: PathBuf,
     retained_worktree: PathBuf,
+    marker: String,
+    legacy_fragment: String,
 }
 
 fn git(home: &Path, repo: &Path, args: &[&str]) {
@@ -89,6 +91,8 @@ fn fixture(dir: &Path) -> Fixture {
         repo,
         removed_worktree,
         retained_worktree,
+        marker: super::host::nonce(),
+        legacy_fragment: super::host::nonce(),
     }
 }
 
@@ -96,6 +100,10 @@ fn fixture(dir: &Path) -> Fixture {
 fn fixture_keeps_listed_and_retained_items_separate() {
     let dir = tempfile::tempdir().unwrap();
     let f = fixture(dir.path());
+    assert_ne!(f.marker, f.legacy_fragment);
+    for value in [&f.marker, &f.legacy_fragment] {
+        assert!(value.len() >= 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
     assert!(f.roots.iter().all(|root| root.is_dir()));
     assert!(fs::symlink_metadata(f.roots[0].join("link"))
         .unwrap()

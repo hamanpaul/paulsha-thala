@@ -51,16 +51,80 @@ fn removal_observation_reads_identity_without_changing_file() {
     std::fs::write(&path, b"example").unwrap();
     let entry = serde_json::from_value(serde_json::json!({
         "path": path.to_str().unwrap(), "kind": "file"
-    })).unwrap();
+    }))
+    .unwrap();
     let step = RemovalStepRecord {
-        id: "item".into(), path: path.clone(), anchor: temp.path().to_path_buf(),
-        entry, action: RemovalActionRecord::Remove,
+        id: "item".into(),
+        path: path.clone(),
+        anchor: temp.path().to_path_buf(),
+        entry,
+        action: RemovalActionRecord::Remove,
     };
     let before = std::fs::metadata(&path).unwrap();
     let root = super::rooted::Root::open(temp.path()).unwrap();
     let facts = root.observe("item", true).unwrap();
-    let observation = observe_removal(&step, facts, &GitTrackedFilesPort, temp.path().to_str().unwrap()).unwrap();
+    let observation = observe_removal(
+        &step,
+        facts,
+        &GitTrackedFilesPort,
+        temp.path().to_str().unwrap(),
+    )
+    .unwrap();
     let after = std::fs::metadata(&path).unwrap();
     assert_eq!(observation.inode, Some(before.ino()));
-    assert_eq!((before.ino(), before.len(), before.mtime()), (after.ino(), after.len(), after.mtime()));
+    assert_eq!(
+        (before.ino(), before.len(), before.mtime()),
+        (after.ino(), after.len(), after.mtime())
+    );
+}
+
+#[test]
+fn removal_observation_reports_replaced_file_identity() {
+    use super::cortex_removal::{
+        judge_removal, RemovalActionRecord, RemovalIdentityRecord, RemovalJudgmentRecord,
+        RemovalStepRecord,
+    };
+    use super::cortex_removal_exec::{observe_removal, GitTrackedFilesPort};
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("item");
+    std::fs::write(&path, b"first").unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let expected = RemovalIdentityRecord {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    let entry = serde_json::from_value(serde_json::json!({
+        "path": path.to_str().unwrap(), "kind": "file"
+    }))
+    .unwrap();
+    let step = RemovalStepRecord {
+        id: "item".into(),
+        path: path.clone(),
+        anchor: temp.path().to_path_buf(),
+        entry,
+        action: RemovalActionRecord::Remove,
+    };
+    let replacement = temp.path().join("replacement");
+    std::fs::write(&replacement, b"second").unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+    let root = super::rooted::Root::open(temp.path()).unwrap();
+    let facts = root.observe("item", true).unwrap();
+    let home = temp.path().to_str().unwrap();
+    let observation = observe_removal(&step, facts, &GitTrackedFilesPort, home).unwrap();
+    assert!(matches!(
+        judge_removal(
+            &step.entry,
+            Some(&expected),
+            &observation,
+            false,
+            false,
+            false,
+            home
+        )
+        .unwrap(),
+        RemovalJudgmentRecord::Stop(_)
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), b"second");
 }

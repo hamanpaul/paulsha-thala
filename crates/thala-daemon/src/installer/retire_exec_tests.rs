@@ -30,6 +30,7 @@ struct Host {
     removed: bool,
     fail_volume: bool,
     initially_open: bool,
+    original_policy: Option<String>,
     keep_stopped: bool,
     fail_restore_consumers: bool,
     events: Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
@@ -117,7 +118,7 @@ impl RetireHostPort for Host {
         Ok((!self.removed).then_some(self.running))
     }
     fn restart_policy(&mut self) -> Result<Option<String>, String> {
-        Ok((!self.removed).then(|| "no".into()))
+        Ok((!self.removed).then(|| self.original_policy.clone().unwrap_or_else(|| "no".into())))
     }
     fn restore_restart_policy(&mut self, policy: &str) -> Result<(), String> {
         self.call(&format!("restore:{policy}"));
@@ -463,6 +464,7 @@ fn restore_rejects_irreversible_intent() {
 fn restore_order_and_resume() {
     let plan = retire_plan("container", &[]).unwrap();
     let mut host = Host {
+        original_policy: Some("unless-stopped".into()),
         initially_open: true,
         ..Default::default()
     };
@@ -473,7 +475,12 @@ fn restore_order_and_resume() {
     assert!(retire_restore(&mut host, &mut journal, &plan).is_err());
     assert_eq!(
         host.calls,
-        ["restore:no", "start", "running", "restore_consumers"]
+        [
+            "restore:unless-stopped",
+            "start",
+            "running",
+            "restore_consumers"
+        ]
     );
     host.calls.clear();
     host.fail_restore_consumers = false;

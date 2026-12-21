@@ -40,6 +40,15 @@ fn freezes_inventory_deterministically_and_refuses_mismatches() {
         0o600
     );
     let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let (frozen, readback_digest) = super::host::read_cortex_config(&out).unwrap();
+    assert_eq!(digest, readback_digest);
+    let entries = super::cortex_inventory::build_executable(&frozen.adapter.inventory).unwrap();
+    let steps = super::cortex_removal::plan_removal(&entries.entries, home.to_str().unwrap(), &[]).unwrap();
+    for step in steps {
+        let metadata = std::fs::symlink_metadata(step.path).unwrap();
+        let identity = &frozen.adapter.identities[&step.id];
+        assert_eq!((identity.device, identity.inode), (metadata.dev(), metadata.ino()));
+    }
     assert_eq!(
         result["adapter"]["inventory"]["entries"][0]["children"],
         serde_json::json!(["~/items/file", "~/items/link"])

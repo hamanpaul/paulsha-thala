@@ -761,3 +761,13 @@ fn restore_docker_commands_reject_missing_container() {
     assert!(p.start_container().is_err());
     assert!(p.reopen_intake().is_err());
 }
+
+#[test]
+fn restart_policy_keeps_retry_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = port(
+        dir.path(),
+        "#!/bin/sh\ncase \"$5\" in *MaximumRetryCount*) printf 7;; *) printf on-failure;; esac\n",
+    );
+    assert_eq!(p.restart_policy().unwrap().as_deref(), Some("on-failure:7"));
+}

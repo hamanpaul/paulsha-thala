@@ -549,6 +549,26 @@ impl RetireHostPort for DockerRetireHostPort {
                     let s = s.trim();
                     if s.is_empty() {
                         None
+                    } else if s == "on-failure" {
+                        let count = self
+                            .docker(
+                                "inspect restart retry count",
+                                &[
+                                    "inspect",
+                                    "--type",
+                                    "container",
+                                    "--format",
+                                    "{{.HostConfig.RestartPolicy.MaximumRetryCount}}",
+                                    &self.config.container,
+                                ],
+                            )?
+                            .ok_or("容器不存在")?;
+                        let count: u64 = count.trim().parse().map_err(|_| "重新啟動次數不明")?;
+                        Some(if count == 0 {
+                            s.into()
+                        } else {
+                            format!("{s}:{count}")
+                        })
                     } else {
                         Some(s.into())
                     }

@@ -783,7 +783,8 @@ fn outside_paths(f: &Fixture) -> Vec<PathBuf> {
         f.external.clone(),
         f.retained.clone(),
         f.repo.join("tracked"),
-        f.retained_worktree.join("tracked"),
+        f.retained_worktree.clone(),
+        f.repo.join(".git/worktrees/retained-worktree"),
         f.repo.join(".git/refs/heads/retained"),
         f.repo.join(".git/refs/tags/retained-tag"),
     ]
@@ -951,6 +952,7 @@ fn rehearsal_step10_fault_then_recover() {
         assert!(fs::symlink_metadata(gone).is_err(), "{}", gone.display());
     }
     assert!(!f.repo.join(".git/refs/heads/listed").exists());
+    assert!(!f.repo.join(".git/worktrees/listed-worktree").exists());
     assert_eq!(snapshot(&outside), before);
 
     assert_eq!(count(&calls, "remove_container"), 1);
@@ -978,6 +980,7 @@ fn rehearsal_step9_stop_then_abort() {
     let mut watched: Vec<PathBuf> = f.roots.to_vec();
     watched.extend(outside_paths(f));
     watched.push(f.repo.join(".git/refs/heads/listed"));
+    watched.push(f.repo.join(".git/worktrees/listed-worktree"));
     let watched: Vec<&Path> = watched.iter().map(PathBuf::as_path).collect();
     let before = snapshot(&watched);
 

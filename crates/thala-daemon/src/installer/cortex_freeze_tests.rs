@@ -283,6 +283,24 @@ fn freeze_binary_process() {
     assert!(success.status.success(), "{}", String::from_utf8_lossy(&success.stderr));
     let digest = format!("{:x}", Sha256::digest(std::fs::read(&out).unwrap()));
     assert_eq!(String::from_utf8(success.stdout).unwrap(), format!("FROZEN sha256={digest} path={}\n", out.display()));
+    let restricted_out = dir.path().join("restricted");
+    let restricted = Command::new("/bin/sh")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", &home)
+        .arg("-c")
+        .arg("umask 0200; exec \"$@\"")
+        .arg("freeze-test")
+        .arg(&binary)
+        .args(["freeze", "--legacy", "cortex", "--draft"])
+        .arg(&draft)
+        .arg("--out")
+        .arg(&restricted_out)
+        .output()
+        .unwrap();
+    assert!(restricted.status.success(), "{}", String::from_utf8_lossy(&restricted.stderr));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(restricted_out).unwrap().permissions().mode() & 0o777, 0o600);
     assert!(!state.exists());
     assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
 }

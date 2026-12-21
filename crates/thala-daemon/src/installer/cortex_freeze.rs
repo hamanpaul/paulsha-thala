@@ -7,7 +7,7 @@ use super::InstallerError;
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -274,6 +274,8 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
         .create_new(true)
         .mode(0o600)
         .open(out)
+        .map_err(io_error)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(io_error)?;
     file.write_all(&bytes).map_err(io_error)?;
     drop(file);

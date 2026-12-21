@@ -66,7 +66,7 @@ PY
   output=$(thala_ctl_runtime_switch "$runtime" 2>&1) || { thala_ctl_image_result 4 "切換 runtime 失敗；$note" "$output"; return 4; }
   output=$("$ctl" up --resume-fresh 2>&1) || { thala_ctl_image_result 4 "啟動失敗；$note" "$output"; return 4; }
   output=$(thala_ctl_wait_release_settled "$builtin" 2>&1) || { thala_ctl_image_result 4 "release 未收斂；$note" "$output"; return 4; }
-  output=$("$ctl" exec doctor --strict 2>&1) || {
+  output=$(thala_ctl_doctor_strict_settle) || {
     local report
     report=$("$ctl" exec doctor --json 2>&1) || true
     printf '%s\n' "$report" | sed 's/^/  /' >&2

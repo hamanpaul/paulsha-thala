@@ -261,7 +261,8 @@ class UpgradeContractTests(unittest.TestCase):
         labels = {'org.opencontainers.image.revision': 'ab' * 20, 'thala.flavor': 'prod',
                   'thala.daemon-protocol': '1', 'thala.monitor-wire': '3', 'thala.schema-range': '5..=6'}
         cases = [('ok', 0), ('thala.daemon-protocol', 3), ('thala.monitor-wire', 3),
-                 ('thala.schema-range', 3), ('old', 3), ('missing', 3), ('run-fail', 4), ('force', 3)]
+                 ('thala.schema-range', 3), ('old', 3), ('missing', 3), ('run-fail', 4), ('force', 3),
+                 ('settle', 0), ('doctor-error', 4), ('doctor-timeout', 4)]
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             docker = root / 'docker'
@@ -287,6 +288,12 @@ import json, os, pathlib, sys
 root = pathlib.Path(os.environ['THALA_HOST_ROOT']); a = sys.argv[1:]
 with (root / 'calls').open('a') as f: f.write(json.dumps(['ctl'] + a) + '\n')
 if a[0] == 'up': (root / 'container').write_text('replacement')
+if a == ['exec', 'doctor', '--strict']:
+    calls = [json.loads(line) for line in (root / 'calls').read_text().splitlines()]
+    count = calls.count(['ctl', 'exec', 'doctor', '--strict'])
+    if os.environ['MODE'] == 'doctor-error': print('other doctor error'); sys.exit(3)
+    if os.environ['MODE'] == 'doctor-timeout' or (os.environ['MODE'] == 'settle' and count <= 2):
+        print('doctor --strict 無法完成 worktree 檢查：error: worktree scan: fixture'); sys.exit(3)
 print('OK')
 """)
             ctl.chmod(0o755)
@@ -304,7 +311,8 @@ print('OK')
                         (host / 'image-upgrade.json').write_text(json.dumps({'previous_image': 'old:image'}))
                     prior = (host / 'image-upgrade.json').read_bytes() if mode == 'old' else None
                     env = dict(os.environ, HOME=str(root), THALA_HOST_ROOT=str(host), THALA_CTL=str(ctl),
-                               PATH=str(root) + ':/usr/bin:/bin', LABELS=json.dumps(current), INFO=json.dumps(info), MODE=mode)
+                               PATH=str(root) + ':/usr/bin:/bin', LABELS=json.dumps(current), INFO=json.dumps(info), MODE=mode,
+                               THALA_CTL_DOCTOR_SETTLE_INTERVAL='0', THALA_CTL_DOCTOR_SETTLE_SECS='0' if mode == 'doctor-timeout' else '60')
                     env.pop('THALA_HOST_ENV', None)
                     args = ['bash', str(TOOL.with_name('upgrade-image.sh')), 'old:image']
                     if mode == 'force': args.append('--force')
@@ -312,9 +320,17 @@ print('OK')
                     self.assertTrue((host / 'calls').exists(), (result.stdout, result.stderr))
                     calls = [json.loads(line) for line in (host / 'calls').read_text().splitlines()]
                     self.assertEqual(result.returncode, expected, (result.stdout, result.stderr, calls))
+                    if mode == 'settle':
+                        self.assertEqual(calls.count(['ctl', 'exec', 'doctor', '--strict']), 3)
+                        self.assertIn('error: worktree scan: fixture', result.stderr)
+                        self.assertTrue(any(c[:3] == ['ctl', 'exec', 'trial'] for c in calls))
                     if expected == 0:
                         self.assertTrue(any(c[:3] == ['ctl', 'exec', 'drain'] for c in calls))
                         self.assertTrue(any(c[:2] == ['docker', 'stop'] for c in calls))
+                    elif mode in ('doctor-error', 'doctor-timeout'):
+                        self.assertEqual(calls.count(['ctl', 'exec', 'doctor', '--strict']), 1)
+                        self.assertIn('新 image doctor 檢查未通過', result.stdout)
+                        self.assertIn('other doctor error' if mode == 'doctor-error' else 'error: worktree scan: fixture', result.stdout)
                     else:
                         for call in calls:
                             self.assertFalse(call[1:2] in (['stop'], ['rm'], ['rename'], ['up']) or 'drain' in call or '--backup-to' in call or '/bin/cat' in call, call)
@@ -330,7 +346,7 @@ class RollbackContractTests(unittest.TestCase):
     def test_rollback_contract_before_side_effects(self):
         labels = {'thala.daemon-protocol': '1', 'thala.monitor-wire': '3', 'thala.schema-range': '5..=6'}
         cases = [('legacy', 0), ('other', 3), ('mismatch', 3), ('partial', 3),
-                 ('ok', 0), ('run-fail', 4), ('resume', 3)]
+                 ('ok', 0), ('run-fail', 4), ('resume', 3), ('settle', 0)]
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             docker = root / 'docker'
@@ -358,6 +374,10 @@ import json, os, pathlib, sys
 root = pathlib.Path(os.environ['THALA_HOST_ROOT']); a = sys.argv[1:]
 with (root / 'calls').open('a') as f: f.write(json.dumps(['ctl'] + a) + '\n')
 if a[0] == 'up': (root / 'container').write_text('replacement')
+if a == ['exec', 'doctor', '--strict'] and os.environ['MODE'] == 'settle':
+    calls = [json.loads(line) for line in (root / 'calls').read_text().splitlines()]
+    if calls.count(['ctl', 'exec', 'doctor', '--strict']) == 1:
+        print('doctor --strict 無法完成 worktree 檢查：error: worktree scan: fixture'); sys.exit(3)
 print('OK volume_set=fixture state=complete' if a[0] == 'volume-key' else 'OK')
 """)
             ctl.chmod(0o755)
@@ -384,7 +404,7 @@ print('OK volume_set=fixture state=complete' if a[0] == 'volume-key' else 'OK')
                     if mode in ('mismatch', 'resume'): info['monitor_wire'] = 2
                     if mode == 'partial': del info['monitor_wire']
                     env = dict(os.environ, HOME=str(root), THALA_HOST_ROOT=str(host), THALA_CTL=str(ctl),
-                               PATH=str(root) + ':/usr/bin:/bin', LABELS=json.dumps(current), INFO=json.dumps(info), MODE=mode)
+                               PATH=str(root) + ':/usr/bin:/bin', LABELS=json.dumps(current), INFO=json.dumps(info), MODE=mode, THALA_CTL_DOCTOR_SETTLE_INTERVAL='0')
                     env.pop('THALA_HOST_ENV', None)
                     result = subprocess.run(['bash', str(TOOL.with_name('rollback-image.sh')), 'old:image'], env=env, capture_output=True, text=True)
                     calls = [json.loads(line) for line in (host / 'calls').read_text().splitlines()] if (host / 'calls').exists() else []
@@ -399,6 +419,9 @@ print('OK volume_set=fixture state=complete' if a[0] == 'volume-key' else 'OK')
                         self.assertEqual(state.read_bytes(), prior)
                         self.assertEqual(pending.read_bytes() if pending.exists() else None, prior_pending)
                         self.assertEqual((host / 'container').read_text(), 'original')
+                    if mode == 'settle':
+                        self.assertEqual(calls.count(['ctl', 'exec', 'doctor', '--strict']), 2)
+                        self.assertIn('error: worktree scan: fixture', result.stderr)
                     if mode == 'legacy':
                         self.assertIn('WARN', result.stderr)
                         self.assertIn('未核對協定 label', result.stderr)

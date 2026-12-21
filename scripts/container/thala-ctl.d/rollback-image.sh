@@ -203,7 +203,7 @@ PYJSON
         thala_ctl_image_result 4 '舊 release 未收斂；容器保持停止，請依 runbook 處理' "${output:-$release_manifest}"; return 4
       }
   fi
-  output=$("$ctl" exec doctor --strict 2>&1) || {
+  output=$(thala_ctl_doctor_strict_settle) || {
     rc=$?
     docker stop -t 60 "$container" >/dev/null 2>&1 || true
     # doctor errors (including thala exit 3) are container-command failures: FAILED/4.

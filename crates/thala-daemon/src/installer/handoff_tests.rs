@@ -66,9 +66,22 @@ fn evidence_reports_all_invalid_entries() {
 fn marker_validates_schema_and_digest_presence() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("handoff-marker.json");
-    let mut marker = serde_json::json!({"schema_version":1,"written_at":"2026-01-01T00:00:00Z","installer_run_label":"run","db_identity":"db","thala_version":"1","image_digest":null,"binary_digest":"digest","evidence_manifest_sha256":"digest"});
+    let mut marker = serde_json::json!({"schema_version":1,"written_at":"2026-01-01T00:00:00Z","installer_run_label":"run","db_identity":"db","thala_version":"1","image_digest":null,"binary_digest":"a".repeat(64),"evidence_manifest_sha256":"b".repeat(64)});
     fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
     assert!(read_marker(dir.path()).unwrap().is_some());
+    for (field, value) in [
+        ("written_at", "invalid"),
+        ("written_at", "2026-02-30T00:00:00Z"),
+        ("binary_digest", ""),
+        ("binary_digest", "garbage"),
+        ("image_digest", "garbage"),
+        ("evidence_manifest_sha256", "digest"),
+    ] {
+        let mut invalid = marker.clone();
+        invalid[field] = value.into();
+        fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(read_marker(dir.path()).is_err(), "{field}: {value}");
+    }
     marker["binary_digest"] = serde_json::Value::Null;
     fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
     assert!(read_marker(dir.path()).is_err());
@@ -109,11 +122,17 @@ fn handoff_cli_read_only() {
     )
     .unwrap();
     let marker_path = state.join("handoff-marker.json");
-    let marker = serde_json::json!({"schema_version":1,"written_at":"2026-01-01T00:00:00Z","installer_run_label":"run","db_identity":"db","thala_version":"1","image_digest":null,"binary_digest":"digest","evidence_manifest_sha256":"digest"});
+    let marker = serde_json::json!({"schema_version":1,"written_at":"2026-01-01T00:00:00Z","installer_run_label":"run","db_identity":"db","thala_version":"1","image_digest":null,"binary_digest":"a".repeat(64),"evidence_manifest_sha256":"b".repeat(64)});
+    let mut invalid_time = marker.clone();
+    invalid_time["written_at"] = "invalid".into();
+    let mut invalid_digest = marker.clone();
+    invalid_digest["binary_digest"] = "".into();
     for (content, expected) in [
         (None, 0),
         (Some(serde_json::to_vec(&marker).unwrap()), 0),
         (Some(b"broken".to_vec()), 1),
+        (Some(serde_json::to_vec(&invalid_time).unwrap()), 1),
+        (Some(serde_json::to_vec(&invalid_digest).unwrap()), 1),
     ] {
         if let Some(content) = content {
             fs::write(&marker_path, content).unwrap();

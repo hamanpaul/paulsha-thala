@@ -45,6 +45,68 @@ pub(in crate::installer) struct HandoffMarkerRecord {
     evidence_manifest_sha256: String,
 }
 
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_utc_timestamp(value: &str) -> bool {
+    let Some(core) = value
+        .strip_suffix('Z')
+        .or_else(|| value.strip_suffix('z'))
+        .or_else(|| value.strip_suffix("+00:00"))
+    else {
+        return false;
+    };
+    let (date_time, fraction) = core.split_once('.').unwrap_or((core, "0"));
+    let bytes = date_time.as_bytes();
+    if bytes.len() != 19
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+        || fraction.is_empty()
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    let number = |start, end| -> Option<u32> {
+        let part = &bytes[start..end];
+        if !part.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(part).ok()?.parse().ok()
+    };
+    let Some((year, month, day, hour, minute, second)) = (|| {
+        Some((
+            number(0, 4)?,
+            number(5, 7)?,
+            number(8, 10)?,
+            number(11, 13)?,
+            number(14, 16)?,
+            number(17, 19)?,
+        ))
+    })() else {
+        return false;
+    };
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day >= 1
+        && day <= days
+        && hour < 24
+        && minute < 60
+        && (second < 60
+            || (second == 60
+                && hour == 23
+                && minute == 59
+                && ((month == 6 && day == 30) || (month == 12 && day == 31))))
+}
+
 pub(in crate::installer) fn read_marker(
     state_dir: &Path,
 ) -> Result<Option<HandoffMarkerRecord>, String> {
@@ -61,6 +123,16 @@ pub(in crate::installer) fn read_marker(
     let marker: HandoffMarkerRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if marker.schema_version != 1
         || (marker.image_digest.is_none() && marker.binary_digest.is_none())
+        || !valid_utc_timestamp(&marker.written_at)
+        || !valid_sha256(&marker.evidence_manifest_sha256)
+        || marker
+            .image_digest
+            .as_deref()
+            .is_some_and(|v| !valid_sha256(v))
+        || marker
+            .binary_digest
+            .as_deref()
+            .is_some_and(|v| !valid_sha256(v))
     {
         return Err("marker 版本或 digest 無效".into());
     }

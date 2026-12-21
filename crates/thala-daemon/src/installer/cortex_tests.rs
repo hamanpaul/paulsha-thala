@@ -991,3 +991,108 @@ fn mixed_git_and_inventory_removal_preserves_unlisted_items() {
         1
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn disabled_wants_are_reconciled_before_removal_and_resume() {
+    use super::cortex_inventory::{
+        build_executable, EntryKind, InventoryEntryRecord, SymlinkIdentityRecord,
+        UserDispositionRecord,
+    };
+    use super::cortex_removal::{plan_removal, RemovalActionRecord, RemovalIdentityRecord};
+    use super::cortex_removal_exec::RemovalJournalPort;
+    use std::os::unix::fs::symlink;
+
+    for service in [false, true] {
+        for scenario in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut a = adapter();
+            a.config.home = dir.path().to_path_buf();
+            a.host.borrow_mut().mode = 0;
+            a.config.disable_inventory.entries.clear();
+            let kind = if service {
+                DisableEntryKind::UserService {
+                    unit: "x.service".into(),
+                    wants: Some("~/wants".into()),
+                }
+            } else {
+                DisableEntryKind::UserTimer {
+                    unit: "x.timer".into(),
+                    wants: "~/wants".into(),
+                    service: "x.service".into(),
+                }
+            };
+            a.config.disable_inventory.entries.push(DisableEntryRecord {
+                id: "unit".into(),
+                entrypoint: EntrypointDisableRecord::default(),
+                kind,
+            });
+            if scenario != 1 && scenario != 4 {
+                let mut j = a.journal.borrow_mut();
+                j.record_intent("unit", "disable", DisableOriginalRecord::None)
+                    .unwrap();
+                j.record_result("unit", "disable", "ok".into()).unwrap();
+            }
+            let kind = if scenario == 3 {
+                EntryKind::File
+            } else {
+                EntryKind::Symlink
+            };
+            a.config.inventory.entries.push(InventoryEntryRecord {
+                path: if scenario == 4 { "~/other" } else { "~/wants" }.into(),
+                kind,
+                ownership_evidence: "evidence".into(),
+                users: vec![UserDispositionRecord {
+                    user: "user".into(),
+                    evidence: "disabled".into(),
+                }],
+                expected_identity: "fixed".into(),
+                git_item: None,
+                delete_preconditions: "stopped".into(),
+                removal_step: "10".into(),
+                absence_check: "stat".into(),
+                symlink: (kind == EntryKind::Symlink).then(|| SymlinkIdentityRecord {
+                    link_identity: "fixed".into(),
+                    target: "target".into(),
+                }),
+                children: vec![],
+                entrypoint: None,
+                pending_dependency: None,
+                container: None,
+                vanishes_on_stop: false,
+            });
+            let entries = build_executable(&a.config.inventory).unwrap().entries;
+            let steps = plan_removal(&entries, dir.path().to_str().unwrap(), &[]).unwrap();
+            let id = &steps[0].id;
+            a.config.identities.insert(
+                id.clone(),
+                RemovalIdentityRecord {
+                    device: 1,
+                    inode: 1,
+                },
+            );
+            if scenario == 2 {
+                symlink("target", dir.path().join("wants")).unwrap();
+            }
+            let result = a.remove_all();
+            if scenario == 0 {
+                result.unwrap();
+                let j = a.removal_journal.borrow();
+                assert!(j.intent(id, &RemovalActionRecord::Remove).unwrap());
+                assert!(j.completed(id, &RemovalActionRecord::Remove).unwrap());
+                drop(j);
+                assert!(a.verify_absent().unwrap());
+                a.remove_all().unwrap();
+            } else {
+                let error = format!("{:?}", result.unwrap_err());
+                if scenario == 1 || scenario == 4 {
+                    assert!(error.contains("項目意外消失"), "{error}");
+                }
+                if scenario == 2 {
+                    assert!(error.contains("停用已移除的連結重新出現"), "{error}");
+                    assert!(dir.path().join("wants").symlink_metadata().is_ok());
+                }
+            }
+        }
+    }
+}

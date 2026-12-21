@@ -281,7 +281,7 @@ impl LegacyAdapterPort for Inner {
         }
     }
     fn shutdown_acknowledged(&self, _: u64) -> Result<bool, InstallerError> {
-        Ok(true)
+        Ok(!self.events.borrow().iter().any(|e| e == "stop_after_four"))
     }
     fn authority_scan(
         &self,
@@ -666,6 +666,109 @@ fn stage_restores_before_reenabling_and_stops_on_failure() {
         events.borrow_mut().clear();
         let result = adapter.reenable_entrypoints();
         assert_eq!(result.is_err(), fail);
+        let log = events.borrow();
+        if fail {
+            assert_eq!(&*log, &["host:restore_restart"]);
+        } else {
+            assert_eq!(
+                &*log,
+                &[
+                    "host:restore_restart",
+                    "host:start",
+                    "host:running",
+                    "host:restore_consumers",
+                    "inner:reenable"
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn dispatch_abort_restores_before_reenabling() {
+    for fail in [false, true] {
+        use super::cortex::CortexInstallConfigRecord;
+        use thala_domain::replacement_fence::{InstallerRunRecord, OwnerSignoffRecord};
+        let dir = tempfile::tempdir().unwrap();
+        let mut value = config();
+        value["adapter"]["home"] = json!(dir.path().join("resident"));
+        let state = dir
+            .path()
+            .join("resident/.local/state/thala-installer/test");
+        std::fs::create_dir_all(&state).unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(&config_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let (_, digest) = read_cortex_config(&config_path).unwrap();
+        super::host::atomic_json(
+            &state.join("signoffs.json"),
+            &vec![
+                OwnerSignoffRecord::FixedList {
+                    fixed_list_sha256: digest,
+                    recorded_unix: 0,
+                },
+                OwnerSignoffRecord::StartTime {
+                    start_unix: 0,
+                    recorded_unix: 0,
+                },
+            ],
+        )
+        .unwrap();
+        let machine = dir.path().join("machine-id");
+        std::fs::write(&machine, "test-host\n").unwrap();
+        let env = [("THALA_DEPLOYMENT".into(), "direct".into())]
+            .into_iter()
+            .collect();
+        let events = Rc::new(RefCell::new(vec!["stop_after_four".into()]));
+        let port = Rc::new(RefCell::new(Host {
+            events: Some(events.clone()),
+            bad_facts: false,
+            volumes: vec!["old".into()],
+            ..Host::default()
+        }));
+        let factory = |config: CortexInstallConfigRecord,
+                       journal: &std::path::Path|
+         -> Box<dyn LegacyAdapterPort> {
+            Box::new(super::retire_stage::RetiringLegacy {
+                inner: Inner {
+                    events: events.clone(),
+                    fail_stop: false,
+                },
+                port: RefCell::new(SharedHost(port.clone())),
+                journal: RefCell::new(super::replacement_journal::FileReplacementJournal::new(
+                    journal.into(),
+                )),
+                plan: retire_plan(&config.retire.container, &config.retire.volumes).unwrap(),
+                fixed_volumes: config.retire.volumes,
+                seed: config.instance,
+                sample_count: config.readback_samples,
+            })
+        };
+        let dispatch = |recover, abort| {
+            super::host::dispatch_cortex(
+                &state,
+                &env,
+                dir.path(),
+                &config_path,
+                recover,
+                false,
+                abort,
+                Some(&SuccessfulTarget),
+                &machine,
+                42,
+                &factory,
+            )
+        };
+        assert_ne!(dispatch(false, false).unwrap(), 0);
+        let stopped: InstallerRunRecord =
+            super::host::read_json(&state.join("journal.json")).unwrap();
+        assert!(!stopped.deletion_started);
+        assert!(events.borrow().iter().any(|e| e == "host:switch"));
+        events.borrow_mut().clear();
+        port.borrow_mut().fail_restore = fail;
+        let result = dispatch(false, true);
+        assert_eq!(result.is_err(), fail);
+        let run: InstallerRunRecord = super::host::read_json(&state.join("journal.json")).unwrap();
+        assert_eq!(run.aborted, !fail);
         let log = events.borrow();
         if fail {
             assert_eq!(&*log, &["host:restore_restart"]);

@@ -59,7 +59,7 @@ CREATE TABLE planner_output_diagnostics (
   FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt)
 );
 
-DROP TRIGGER worktree_events_deleted_requires_builder_disposition;
+DROP TRIGGER IF EXISTS worktree_events_deleted_requires_builder_disposition;
 CREATE TRIGGER worktree_events_deleted_requires_builder_disposition BEFORE INSERT ON worktree_events
   WHEN NEW.kind = 'deleted' AND EXISTS (
     SELECT 1 FROM worktrees w

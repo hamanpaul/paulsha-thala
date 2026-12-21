@@ -25,6 +25,7 @@ fn run(f: &Fixture, args: &[&str]) -> Output {
     f.command(args).env("THALA_PREFLIGHT_PROBE", "euid=1000\nlinger=yes\ncontrollers=memory,pids\nrun_fs=tmpfs\nrun_owner=yes\nrun_mode=0700\ntools=ok\nstate_fs=ext4\ndocker_api=unreachable").env("THALA_TEST_FREE_BYTES", "999999999999").env("THALA_HEALTH_TIMEOUT_SECS", "1").output().unwrap()
 }
 fn marker(f: &Fixture) {
+    fs::write(f.tmp.path().join("installer-run"), "one\n").unwrap();
     fs::write(
         f.tmp.path().join("volume-set.json"),
         r#"{"key":"actual","state":"ready"}"#,
@@ -152,4 +153,19 @@ fn health_polling_accepts_degraded_and_times_out() {
     fs::write(f.tmp.path().join("always-fail"), "").unwrap();
     let o = run(&f, &["up", "--resume-fresh"]);
     assert_eq!(o.status.code(), Some(5), "{}", result(&o));
+}
+
+#[test]
+fn resume_refuses_unidentified_existing_state() {
+    for file in ["state.db", "volume-set.json"] {
+        let f = fixture();
+        fs::write(f.tmp.path().join(file), "").unwrap();
+        let o = run(&f, &["up", "--resume-fresh"]);
+        assert_eq!(o.status.code(), Some(3), "{file}: {}", result(&o));
+        assert_eq!(starts(&f), 0);
+    }
+    let f = fixture();
+    let o = run(&f, &["up", "--resume-fresh", "--installer-run", "one"]);
+    assert_eq!(o.status.code(), Some(3), "{}", result(&o));
+    assert_eq!(starts(&f), 0);
 }

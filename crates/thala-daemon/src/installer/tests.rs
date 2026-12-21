@@ -569,6 +569,7 @@ fn c9_resume_after_kill_in_step_12_reaches_step_16_file_target() {
             smoke_submitted: false,
             smoke_done: false,
             deployment_sha256: None,
+            db_identity: None,
             smoke_submit_sha256: None,
         };
         run.install_progress = Some(p.clone());
@@ -1261,12 +1262,16 @@ fn deployment_identity_defaults_preserve_old_journal() {
 }
 
 struct DigestTarget<'a> {
+    db: RefCell<Option<String>>,
     inner: &'a Target,
     deployment: RefCell<String>,
     smoke: RefCell<String>,
     state: PathBuf,
 }
 impl InstallTargetPort for DigestTarget<'_> {
+    fn db_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(self.db.borrow().clone())
+    }
     fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
         Ok(Some(self.deployment.borrow().clone()))
     }
@@ -1314,6 +1319,7 @@ fn digest_target_journals_before_effects_and_rejects_changed_content() {
     let (dir, legacy, target, _) = setup();
     let state = dir.path().join("installer");
     let direct = DigestTarget {
+        db: RefCell::new(None),
         inner: &target,
         deployment: RefCell::new("deployment".into()),
         smoke: RefCell::new("smoke".into()),
@@ -1365,6 +1371,7 @@ fn digest_target_resume_rejects_changed_deployment_without_effects() {
     let (dir, legacy, target, _) = setup();
     let state = dir.path().join("installer");
     let direct = DigestTarget {
+        db: RefCell::new(None),
         inner: &target,
         deployment: RefCell::new("deployment".into()),
         smoke: RefCell::new("smoke".into()),
@@ -1386,6 +1393,7 @@ fn digest_target_resume_rejects_changed_deployment_without_effects() {
         smoke_submitted: false,
         smoke_done: false,
         deployment_sha256: Some("previous".into()),
+        db_identity: None,
         smoke_submit_sha256: None,
     };
     progress.deployment_sha256 = Some("previous".into());
@@ -1436,6 +1444,7 @@ fn dry_run_accepts_existing_direct_journal() {
         smoke_submitted: false,
         smoke_done: false,
         deployment_sha256: Some("digest".into()),
+        db_identity: None,
         smoke_submit_sha256: None,
     });
     atomic_json(&state.join("journal.json"), &run).unwrap();
@@ -1578,6 +1587,7 @@ fn resume_rejects_direct_journal_with_container_target() {
         smoke_submitted: false,
         smoke_done: false,
         deployment_sha256: Some("direct-digest".into()),
+        db_identity: None,
         smoke_submit_sha256: None,
     });
     atomic_json(&state.join("journal.json"), &run).unwrap();
@@ -1596,4 +1606,154 @@ fn resume_rejects_direct_journal_with_container_target() {
     .unwrap_err();
     assert!(error.to_string().contains("部署身分與 journal 不符"));
     assert_eq!(fs::read(state.join("journal.json")).unwrap(), before);
+}
+
+#[test]
+fn db_identity_is_recorded_after_recovered_install_and_detects_change() {
+    let (dir, legacy, target, _) = setup();
+    let state = dir.path().join("installer");
+    let direct = DigestTarget {
+        db: RefCell::new(Some("db-one".into())),
+        inner: &target,
+        deployment: RefCell::new("deployment".into()),
+        smoke: RefCell::new("smoke".into()),
+        state: state.clone(),
+    };
+    let mut e = engine(&state, &legacy, &target);
+    e.target = &direct;
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::InstallThala {
+        run = e.step(run).unwrap();
+    }
+    let p = InstallProgressRecord {
+        installer_run_label: run.id.0.clone(),
+        container_started: false,
+        volume_set_key: None,
+        repo_seeded: false,
+        healthy: false,
+        smoke_claim: None,
+        smoke_submitted: false,
+        smoke_done: false,
+        deployment_sha256: Some("deployment".into()),
+        db_identity: None,
+        smoke_submit_sha256: None,
+    };
+    run.install_progress = Some(p.clone());
+    e.save(&mut run).unwrap();
+    direct.install(&p).unwrap();
+    run.recovered_from = Some(run.id.clone());
+    let mut done = e.step(run).unwrap();
+    assert_eq!(
+        done.install_progress
+            .as_ref()
+            .unwrap()
+            .db_identity
+            .as_deref(),
+        Some("db-one")
+    );
+    done.step = InstallerStepKind::InstallThala;
+    *direct.db.borrow_mut() = Some("db-two".into());
+    let stopped = e.step(done).unwrap();
+    assert!(stopped.stopped.is_some());
+    assert_eq!(
+        stopped.install_progress.unwrap().db_identity.as_deref(),
+        Some("db-one")
+    );
+}
+
+#[test]
+fn direct_12a_recovery_persists_identity_once_and_rejects_change() {
+    use super::direct_target::DirectTarget;
+    use super::direct_target_tests::{fake_ctl, fixture};
+    let (dir, legacy, target, _) = setup();
+    let state = dir.path().join("installer");
+    fs::create_dir_all(&state).unwrap();
+    let mut env = fixture(&state);
+    fake_ctl(&state, &mut env);
+    let ctl = state.join("ctl");
+    let script = fs::read_to_string(&ctl).unwrap().replace(
+        "case \"$*\" in",
+        "case \"$*\" in\n  'up --fresh '*) printf '%s' \"$5\" > \"${0%/*}/installer-run\" ;;",
+    );
+    fs::write(&ctl, script).unwrap();
+    fs::write(state.join("status.json"), r#"{"db_identity":"db-one"}"#).unwrap();
+    let direct = DirectTarget::from_environment(&state, &env).unwrap();
+    let mut output = Vec::new();
+    let mut e = engine(&state, &legacy, &target);
+    e.target = &direct;
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::InstallThala {
+        run = e.step(run).unwrap();
+    }
+    let label = run.id.0.clone();
+    e.kill_point = Some("12a_after_start_before_journal".into());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.step(run))).is_err());
+    let recovered: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
+    let p = recovered.install_progress.as_ref().unwrap();
+    assert_eq!(p.installer_run_label, label);
+    assert!(p.volume_set_key.is_none());
+    assert!(p.db_identity.is_none());
+    assert_eq!(
+        fs::read_to_string(state.join("installer-run")).unwrap(),
+        label
+    );
+    e.write_lock_record(&recovered).unwrap();
+    fs::write(
+        state.join("inventory.json"),
+        r#"{"intake_closed":true,"open_claims":[],"closed_claims":[]}"#,
+    )
+    .unwrap();
+    e.kill_point = Some("13_after_initialize".into());
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.execute(true, false))).is_err()
+    );
+    e.kill_point = None;
+    let done: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
+    assert_eq!(done.recovered_from.as_ref(), Some(&recovered.id));
+    let p = done.install_progress.as_ref().unwrap();
+    assert_eq!(p.volume_set_key.as_ref().unwrap().0, "key1");
+    assert_eq!(p.db_identity.as_deref(), Some("db-one"));
+    let persisted: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
+    assert_eq!(
+        persisted.install_progress.unwrap().db_identity.as_deref(),
+        Some("db-one")
+    );
+    let calls = fs::read_to_string(state.join("calls")).unwrap();
+    assert!(calls.contains(&format!(
+        "up --fresh --intake-closed --installer-run {label}"
+    )));
+    assert!(calls.contains(&format!(
+        "up --resume-fresh --intake-closed --installer-run {label}"
+    )));
+    let mut again = done;
+    again.step = InstallerStepKind::InstallThala;
+    let seq = again.journal_seq;
+    let mut again = e.step(again).unwrap();
+    assert_eq!(
+        again.journal_seq - seq,
+        4,
+        "相同 DB 身分不得額外寫入 journal"
+    );
+    assert_eq!(
+        again
+            .install_progress
+            .as_ref()
+            .unwrap()
+            .db_identity
+            .as_deref(),
+        Some("db-one")
+    );
+    fs::write(state.join("status.json"), r#"{"db_identity":"db-two"}"#).unwrap();
+    again.step = InstallerStepKind::InstallThala;
+    e.out = Box::new(&mut output);
+    let stopped = e.step(again).unwrap();
+    assert!(stopped.stopped.is_some());
+    drop(e);
+    assert!(String::from_utf8(output)
+        .unwrap()
+        .contains("DB 身分與 journal 不符"));
+    assert_eq!(
+        stopped.install_progress.unwrap().db_identity.as_deref(),
+        Some("db-one")
+    );
 }

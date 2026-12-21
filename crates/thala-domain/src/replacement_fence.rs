@@ -138,6 +138,8 @@ pub struct InstallProgressRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smoke_submit_sha256: Option<String>,
 }
 

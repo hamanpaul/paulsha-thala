@@ -13,7 +13,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use thala_domain::ids::ClaimId;
 
-fn fixture(root: &Path) -> BTreeMap<String, String> {
+pub(super) fn fixture(root: &Path) -> BTreeMap<String, String> {
     let config = root.join("daemon.json");
     fs::write(
         &config,
@@ -41,6 +41,7 @@ fn progress() -> InstallProgressRecord {
         smoke_submitted: false,
         smoke_done: false,
         deployment_sha256: None,
+        db_identity: None,
         smoke_submit_sha256: None,
     }
 }
@@ -141,7 +142,7 @@ fn rejects_shell_syntax_before_invoking_ctl() {
     }
 }
 
-fn fake_ctl(root: &Path, env: &mut BTreeMap<String, String>) {
+pub(super) fn fake_ctl(root: &Path, env: &mut BTreeMap<String, String>) {
     let ctl = root.join("ctl");
     let script = r##"#!/bin/sh
 printf '%s|%s|%s\n' "$THALA_HOST_ENV" "${THALA_IMAGE-unset}" "$*" >> "${0%/*}/calls"
@@ -150,6 +151,8 @@ case "$*" in
   'exec --help') echo 'admin claims submit --smoke --claim-id' ;;
   'volume-key') echo 'volume_set=key1' ;;
   'exec admin claims') echo '[{"id":"smoke","closure":"done"}]' ;;
+  'exec status --runtime') cat "${0%/*}/status.json" ;;
+  'exec admin retire-inventory') cat "${0%/*}/inventory.json" ;;
 esac
 "##;
     let status = std::process::Command::new("/bin/sh")
@@ -217,6 +220,7 @@ fn direct_target_routes_commands_and_checks_identity() {
     );
     p.container_started = true;
     p.volume_set_key = Some(super::VolumeSetKey("key1".into()));
+    fs::write(root.join("installer-run"), "run\n").unwrap();
     assert_eq!(target.install(&p).unwrap().0, "key1");
     assert_eq!(fs::read(&identity_path).unwrap(), identity);
     assert_eq!(fs::metadata(&identity_path).unwrap().ino(), identity_inode);
@@ -325,4 +329,93 @@ fn direct_submit_timeout_stops_child() {
         .status()
         .unwrap()
         .success());
+}
+
+#[test]
+fn install_identifies_direct_state_before_invoking_ctl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut env = fixture(root);
+    fake_ctl(root, &mut env);
+    let target = DirectTarget::from_environment(root, &env).unwrap();
+    let mut run = super::host::fresh_run();
+    run.recovered_from = Some(run.id.clone());
+    fs::write(root.join("journal.json"), serde_json::to_vec(&run).unwrap()).unwrap();
+    target.install(&progress()).unwrap();
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    assert!(calls.contains("up --fresh --intake-closed --installer-run run"));
+    fs::write(root.join("installer-run"), "run\n").unwrap();
+    target.install(&progress()).unwrap();
+    assert!(fs::read_to_string(root.join("calls"))
+        .unwrap()
+        .contains("up --resume-fresh --intake-closed --installer-run run"));
+    fs::write(root.join("installer-run"), "other\n").unwrap();
+    let calls = fs::read(root.join("calls")).unwrap();
+    assert!(target.install(&progress()).is_err());
+    assert_eq!(fs::read(root.join("calls")).unwrap(), calls);
+    fs::write(root.join("installer-run"), "run\n\n").unwrap();
+    assert!(target.install(&progress()).is_err());
+    assert_eq!(fs::read(root.join("calls")).unwrap(), calls);
+    fs::remove_file(root.join("installer-run")).unwrap();
+    fs::write(root.join("state.db"), "").unwrap();
+    assert!(target.install(&progress()).is_err());
+    assert_eq!(fs::read(root.join("calls")).unwrap(), calls);
+    fs::remove_file(root.join("state.db")).unwrap();
+    fs::create_dir(root.join("state")).unwrap();
+    fs::write(root.join("state/volume-set.json"), "").unwrap();
+    assert!(target.install(&progress()).is_err());
+    assert_eq!(fs::read(root.join("calls")).unwrap(), calls);
+}
+
+#[test]
+fn old_progress_without_db_identity_is_readable() {
+    let value = serde_json::to_value(progress()).unwrap();
+    let parsed: InstallProgressRecord = serde_json::from_value(value).unwrap();
+    assert_eq!(parsed.db_identity, None);
+}
+
+#[test]
+fn verify_direct_clean_state_rejects_mismatches_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut env = fixture(root);
+    fake_ctl(root, &mut env);
+    let target = DirectTarget::from_environment(root, &env).unwrap();
+    let mut p = progress();
+    p.volume_set_key = Some(super::VolumeSetKey("key1".into()));
+    p.db_identity = Some("db1".into());
+    fs::write(
+        root.join("status.json"),
+        r#"OK thala 命令完成
+{"db_identity":"db1"}"#,
+    )
+    .unwrap();
+    for invalid in [r#"{}"#, r#"{"db_identity":null}"#] {
+        fs::write(root.join("status.json"), invalid).unwrap();
+        assert!(target.db_identity().is_err());
+    }
+    fs::write(root.join("status.json"), r#"{"db_identity":"db1"}"#).unwrap();
+    let inventory = |text: &str| fs::write(root.join("inventory.json"), text).unwrap();
+    inventory(r#"{"intake_closed":true,"open_claims":[],"closed_claims":[{"claim_id":"smoke"}]}"#);
+    target.verify_clean_state(&p).unwrap();
+    let mut wrong = p.clone();
+    wrong.volume_set_key = Some(super::VolumeSetKey("wrong".into()));
+    assert!(target.verify_clean_state(&wrong).is_err());
+    wrong = p.clone();
+    wrong.db_identity = Some("wrong".into());
+    assert!(target.verify_clean_state(&wrong).is_err());
+    inventory(r#"{"intake_closed":false,"open_claims":[],"closed_claims":[]}"#);
+    assert!(target.verify_clean_state(&p).is_err());
+    inventory(r#"{"intake_closed":true,"open_claims":["other"],"closed_claims":[]}"#);
+    assert!(target.verify_clean_state(&p).is_err());
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    for line in calls.lines() {
+        assert!(
+            line.ends_with("|health")
+                || line.ends_with("|volume-key")
+                || line.ends_with("|exec status --runtime")
+                || line.ends_with("|exec admin retire-inventory"),
+            "{line}"
+        );
+    }
 }

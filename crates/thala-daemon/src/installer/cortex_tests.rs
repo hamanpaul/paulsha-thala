@@ -1197,3 +1197,121 @@ fn disabled_wants_are_reconciled_before_removal_and_resume() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn disabled_wants_reject_git_inventory_kinds_before_git() {
+    use super::cortex_git::{GitCloneRecord, GitWorktreeRecord};
+    use super::cortex_inventory::{EntryKind, InventoryEntryRecord, UserDispositionRecord};
+
+    struct NoGit;
+    impl super::cortex_git_exec::GitPort for NoGit {
+        fn ref_oid(&self, _: &Path, _: &str) -> Result<Option<String>, String> {
+            panic!("Git 被呼叫")
+        }
+        fn delete_ref(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
+            panic!("Git 被呼叫")
+        }
+        fn worktrees(&self, _: &Path) -> Result<Vec<String>, String> {
+            panic!("Git 被呼叫")
+        }
+        fn heads(&self, _: &Path) -> Result<Vec<(String, String)>, String> {
+            panic!("Git 被呼叫")
+        }
+        fn status_empty(&self, _: &Path) -> Result<bool, String> {
+            panic!("Git 被呼叫")
+        }
+        fn retained_refs(&self, _: &Path, _: &[String]) -> Result<Vec<String>, String> {
+            panic!("Git 被呼叫")
+        }
+        fn stash_count(&self, _: &Path) -> Result<usize, String> {
+            panic!("Git 被呼叫")
+        }
+        fn clone_unreachable_count(&self, _: &Path, _: &str) -> Result<usize, String> {
+            panic!("Git 被呼叫")
+        }
+        fn main_unreachable_count(&self, _: &Path, _: &str, _: &[String]) -> Result<usize, String> {
+            panic!("Git 被呼叫")
+        }
+    }
+    for kind in [EntryKind::Worktree, EntryKind::Directory] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = adapter();
+        let mut a = CortexLegacy {
+            config: base.config,
+            host: base.host,
+            writer: base.writer,
+            journal: base.journal,
+            git: NoGit,
+            tracked: base.tracked,
+            removal_journal: base.removal_journal,
+        };
+        a.config.home = dir.path().to_path_buf();
+        a.host.borrow_mut().mode = 0;
+        a.config.disable_inventory.entries.clear();
+        a.config.disable_inventory.entries.push(DisableEntryRecord {
+            id: "unit".into(),
+            entrypoint: EntrypointDisableRecord::default(),
+            kind: DisableEntryKind::UserTimer {
+                unit: "x.timer".into(),
+                wants: "~/wants".into(),
+                service: "x.service".into(),
+            },
+        });
+        let mut journal = a.journal.borrow_mut();
+        journal
+            .record_intent("unit", "disable", DisableOriginalRecord::None)
+            .unwrap();
+        journal
+            .record_result("unit", "disable", "ok".into())
+            .unwrap();
+        drop(journal);
+        a.config.inventory.entries.push(InventoryEntryRecord {
+            path: "~/wants".into(),
+            kind,
+            ownership_evidence: "evidence".into(),
+            users: vec![UserDispositionRecord {
+                user: "user".into(),
+                evidence: "disabled".into(),
+            }],
+            expected_identity: "fixed".into(),
+            git_item: Some("git".into()),
+            delete_preconditions: "stopped".into(),
+            removal_step: "10".into(),
+            absence_check: "stat".into(),
+            symlink: None,
+            children: if kind == EntryKind::Directory {
+                vec!["~/wants/child".into()]
+            } else {
+                vec![]
+            },
+            entrypoint: None,
+            pending_dependency: None,
+            container: None,
+            vanishes_on_stop: false,
+        });
+        let path = dir.path().join("wants").to_str().unwrap().to_owned();
+        if kind == EntryKind::Worktree {
+            a.config.git.worktrees.push(GitWorktreeRecord {
+                id: "git".into(),
+                common_dir: dir.path().to_str().unwrap().into(),
+                path,
+                metadata: "metadata".into(),
+                head_oid: "1".repeat(40),
+                prunable: false,
+                evidence: "test".into(),
+            });
+        } else {
+            a.config.git.clones.push(GitCloneRecord {
+                id: "git".into(),
+                path: path.clone(),
+                common_dir: dir.path().to_str().unwrap().into(),
+                jobs_path: dir.path().to_str().unwrap().into(),
+                field: "worktree".into(),
+                value: path,
+            });
+        }
+        let error = format!("{:?}", a.remove_all().unwrap_err());
+        assert!(error.contains("停用連結種類不是 symlink"), "{error}");
+    }
+}

@@ -249,7 +249,7 @@ pub fn evaluate_disable(
                 };
                 matches!(
                     f.unit_file_state.as_str(),
-                    "disabled" | "static" | "indirect" | "masked"
+                    "disabled" | "static" | "indirect" | "masked" | "not-found"
                 ) && f.active_state == "inactive"
                     && !wants
             }

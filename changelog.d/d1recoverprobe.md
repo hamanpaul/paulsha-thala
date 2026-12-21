@@ -1,0 +1,1 @@
+- 修正 Cortex 交接復原時已移除的 program copy 與 not-found user unit 停用判定。

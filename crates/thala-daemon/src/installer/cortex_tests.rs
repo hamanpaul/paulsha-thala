@@ -23,6 +23,7 @@ struct FakeHost {
     timer_active: bool,
     copies: std::collections::HashMap<String, u32>,
     imports: Vec<(String, String)>,
+    copy_calls: Vec<String>,
 }
 impl HostOpsPort for FakeHost {
     fn unit(&mut self, _: &str, _: Option<&str>) -> Result<HostUnitRecord, String> {
@@ -74,6 +75,7 @@ impl HostOpsPort for FakeHost {
         Ok(vec![])
     }
     fn copy(&mut self, path: &str) -> Result<HostCopyRecord, String> {
+        self.copy_calls.push(path.into());
         Ok(HostCopyRecord {
             device: 1,
             inode: 2,
@@ -1451,4 +1453,35 @@ fn disabled_wants_reject_git_inventory_kinds_before_git() {
         let error = format!("{:?}", a.remove_all().unwrap_err());
         assert!(error.contains("停用連結種類不是 symlink"), "{error}");
     }
+}
+
+#[test]
+fn probe_surfaces_skips_absent_copy_and_preserves_order() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("present")).unwrap();
+    let mut a = adapter();
+    a.config.home = dir.path().to_path_buf();
+    let mut present = a.config.disable_inventory.entries[0].clone();
+    present.id = "present".into();
+    present.kind = DisableEntryKind::ProgramCopy {
+        path: "~/present".into(),
+        directory: true,
+    };
+    a.config.disable_inventory.entries.push(present);
+    a.config.probes.remove("~/copy");
+    a.config.probes.insert(
+        "~/present".into(),
+        ("~/venv/bin/python".into(), "module".into()),
+    );
+    a.host.borrow_mut().mode = 0;
+    assert_eq!(
+        a.probe_surfaces().unwrap(),
+        vec![("copy".into(), true), ("present".into(), true)]
+    );
+    assert_eq!(a.host.borrow().copy_calls, vec!["~/present"]);
+    a.host.borrow_mut().mode = 0o755;
+    assert_eq!(
+        a.probe_surfaces().unwrap(),
+        vec![("copy".into(), true), ("present".into(), false)]
+    );
 }

@@ -168,8 +168,34 @@ impl<
         .map_err(InstallerError::Adapter)
     }
     fn probe_surfaces(&self) -> Result<Vec<(String, bool)>, InstallerError> {
+        let inventory = &self.config.disable_inventory;
+        super::cortex_disable::validate_disable_inventory(inventory)
+            .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
+        let mut remaining = inventory.clone();
+        let mut absent = Vec::with_capacity(inventory.entries.len());
+        for entry in &inventory.entries {
+            let missing = if let DisableEntryKind::ProgramCopy { path, .. } = &entry.kind {
+                let expanded = path.strip_prefix("~/").map_or_else(
+                    || PathBuf::from(path),
+                    |relative| self.config.home.join(relative),
+                );
+                verify_absent_items(&[expanded])
+                    .remove(0)
+                    .map_err(InstallerError::Adapter)?
+            } else {
+                false
+            };
+            absent.push(missing);
+        }
+        remaining.entries = inventory
+            .entries
+            .iter()
+            .zip(&absent)
+            .filter(|(_, missing)| !**missing)
+            .map(|(entry, _)| entry.clone())
+            .collect();
         let evaluation = verify_disabled(
-            &self.config.disable_inventory,
+            &remaining,
             &mut *self.host.borrow_mut(),
             &self.config.probes,
         )
@@ -177,7 +203,19 @@ impl<
         if !evaluation.blockers.is_empty() || !evaluation.stop_processes.is_empty() {
             return Err(InstallerError::Adapter("停用仍有阻礙或程序".into()));
         }
-        Ok(evaluation.entries)
+        let mut evaluated = evaluation.entries.into_iter();
+        Ok(inventory
+            .entries
+            .iter()
+            .zip(absent)
+            .map(|(entry, missing)| {
+                if missing {
+                    (entry.id.clone(), true)
+                } else {
+                    evaluated.next().expect("清冊驗證結果缺少項目")
+                }
+            })
+            .collect())
     }
     fn stop_and_disable(&self) -> Result<(), InstallerError> {
         self.disable_entrypoints()?;

@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use thala_domain::replacement_fence::LegacyScanRecord;
 
 use super::cortex_effects::{scan_cortex_effects, ControlRef};
-use super::cortex_scan::{err, scan_cortex_root, CortexScanError, CortexUndecidedRecord};
+use super::cortex_scan::{
+    err, scan_cortex_root_with_rulings, CortexOwnerRulingRecord, CortexScanError,
+    CortexUndecidedRecord,
+};
 
 const CORTEX_MARK: &str = "paulsha_cortex";
 const ACTIVE_STATES: &[&str] = &["active", "activating", "reloading", "deactivating"];
@@ -37,6 +40,8 @@ const USER_UNIT_SUFFIXES: &[&str] = &["-manager.service", "-manager.timer", "-mo
 pub struct CortexAuthorityRef {
     pub coordinator: PathBuf,
     pub control: ControlRef,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_rulings: Vec<CortexOwnerRulingRecord>,
 }
 
 /// 可替換的系統存取介面（`/proc`、`/proc/locks`、systemctl、檔案 inode）。
@@ -310,7 +315,16 @@ pub fn scan_legacy_roots(
     let mut effects: u64 = 0;
     let mut writers = Vec::new();
     for r in roots {
-        let view = scan_cortex_root(&r.coordinator)?;
+        let view = scan_cortex_root_with_rulings(&r.coordinator, &r.owner_rulings)?;
+        if !view.owner_rulings_unused.is_empty() {
+            let ids = view
+                .owner_rulings_unused
+                .iter()
+                .map(|r| r.run_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return err(&r.coordinator, format!("未套用的 owner 裁決 run_id：{ids}"));
+        }
         let eff = scan_cortex_effects(&r.coordinator, &r.control)?;
         claims.extend(view.undecided.iter().map(claim_label));
         attempts += view.active_attempt_count() as u64;

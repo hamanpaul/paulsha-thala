@@ -243,6 +243,7 @@ fn root_with(
         CortexAuthorityRef {
             coordinator: c,
             control: ControlRef::Dir(k),
+            owner_rulings: Vec::new(),
         },
     )
 }
@@ -358,4 +359,93 @@ fn real_probe_sees_flock_held_by_self() {
 #[test]
 fn real_probe_unsupported_off_linux() {
     assert!(detect_process_writers(&SystemProbePort).is_err());
+}
+
+#[test]
+fn authority_rulings_bind_retirement_and_reject_unused_or_invalid() {
+    use super::cortex_scan::{
+        canonical_json_hash, scan_cortex_root_with_rulings, CortexOwnerRulingRecord,
+    };
+    let (_t, mut root) = root_with(&[], 0, false);
+    let evidence = json!({"schema":"cortex-work-retire-delivered/v2", "repo":"demo", "work_id":"w", "run_id":"r1"});
+    let dir = root.coordinator.join("evidence/work-retire-delivered");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("r1-aa.json"), evidence.to_string()).unwrap();
+    let mut workflow = ongoing("w");
+    workflow["status"] = json!("superseded");
+    workflow["evidence_refs"] = json!(["/srv/coord/evidence/work-retire-delivered/r1-aa.json"]);
+    fs::write(
+        root.coordinator.join("jobs.json"),
+        doc(vec![workflow], vec![]),
+    )
+    .unwrap();
+    let ruling = CortexOwnerRulingRecord {
+        ruling: "Q27".into(),
+        run_id: "r1".into(),
+        retire_evidence_sha256: canonical_json_hash(&evidence),
+    };
+    assert_eq!(
+        scan_legacy_roots(&Fake::clean(), &[root.clone()])
+            .unwrap()
+            .non_terminal_claims
+            .len(),
+        1
+    );
+    root.owner_rulings = vec![ruling.clone()];
+    assert!(scan_legacy_roots(&Fake::clean(), &[root.clone()])
+        .unwrap()
+        .non_terminal_claims
+        .is_empty());
+    assert_eq!(
+        scan_cortex_root_with_rulings(&root.coordinator, &root.owner_rulings)
+            .unwrap()
+            .reject_works,
+        1
+    );
+    for changed in [
+        CortexOwnerRulingRecord {
+            run_id: "other".into(),
+            ..ruling.clone()
+        },
+        CortexOwnerRulingRecord {
+            retire_evidence_sha256: "0".repeat(64),
+            ..ruling.clone()
+        },
+    ] {
+        root.owner_rulings = vec![changed.clone()];
+        assert!(scan_legacy_roots(&Fake::clean(), &[root.clone()])
+            .unwrap_err()
+            .to_string()
+            .contains(&changed.run_id));
+    }
+    root.owner_rulings = vec![CortexOwnerRulingRecord {
+        retire_evidence_sha256: "bad".into(),
+        ..ruling.clone()
+    }];
+    assert!(scan_legacy_roots(&Fake::clean(), &[root.clone()]).is_err());
+    root.owner_rulings = vec![ruling.clone(), ruling];
+    assert!(scan_legacy_roots(&Fake::clean(), &[root]).is_err());
+}
+
+#[test]
+fn authority_rulings_json_compatibility_and_unknown_fields() {
+    let (_t, root) = root_with(&[], 0, false);
+    let old = format!(
+        "{{\"coordinator\":{},\"control\":{}}}",
+        serde_json::to_string(&root.coordinator).unwrap(),
+        serde_json::to_string(&root.control).unwrap()
+    );
+    let parsed: CortexAuthorityRef = serde_json::from_str(&old).unwrap();
+    assert!(parsed.owner_rulings.is_empty());
+    assert_eq!(
+        serde_json::to_string(&parsed).unwrap().as_bytes(),
+        old.as_bytes()
+    );
+    let mut value: Value = serde_json::from_str(&old).unwrap();
+    value["owner_rulings"] =
+        json!([{ "ruling":"Q27", "run_id":"r1", "retire_evidence_sha256":"0".repeat(64) }]);
+    let parsed: CortexAuthorityRef = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(parsed.owner_rulings.len(), 1);
+    value["owner_rulings"][0]["unknown"] = json!(true);
+    assert!(serde_json::from_value::<CortexAuthorityRef>(value).is_err());
 }

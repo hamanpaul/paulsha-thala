@@ -98,7 +98,8 @@ pub struct CortexUndecidedRecord {
 }
 
 /// owner 對特定 run 與證據的裁決綁定。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CortexOwnerRulingRecord {
     pub ruling: String,
     pub run_id: String,

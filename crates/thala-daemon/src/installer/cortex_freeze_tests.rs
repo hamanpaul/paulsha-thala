@@ -64,6 +64,32 @@ fn freezes_inventory_deterministically_and_refuses_mismatches() {
         result["adapter"]["identities"].as_object().unwrap().len(),
         3
     );
+    std::fs::create_dir(home.join("empty")).unwrap();
+    let mut extra = config.clone();
+    extra["adapter"]["inventory"]["entries"].as_array_mut().unwrap().push(entry("~/empty", "empty_directory"));
+    extra["adapter"]["inventory"]["entries"][0]["children"] = serde_json::json!(["~/items/file"]);
+    std::fs::write(&draft, serde_json::to_vec(&extra).unwrap()).unwrap();
+    let extra_out = dir.path().join("extra");
+    freeze(&draft, &extra_out).unwrap();
+    let extra_result: serde_json::Value = serde_json::from_slice(&std::fs::read(extra_out).unwrap()).unwrap();
+    assert_eq!(extra_result["adapter"]["inventory"]["entries"][0]["children"], serde_json::json!(["~/items/file"]));
+    extra["adapter"]["inventory"]["entries"][0]["children"] = serde_json::json!(["~/items/missing"]);
+    std::fs::write(&draft, serde_json::to_vec(&extra).unwrap()).unwrap();
+    let missing_child = dir.path().join("missing-child");
+    assert!(freeze(&draft, &missing_child).is_err());
+    assert!(!missing_child.exists());
+    extra["adapter"]["inventory"]["entries"][0]["children"] = serde_json::json!([]);
+    extra["adapter"]["inventory"]["entries"][1]["ownership_evidence"] = serde_json::json!("");
+    std::fs::write(&draft, serde_json::to_vec(&extra).unwrap()).unwrap();
+    let invalid_inventory = dir.path().join("invalid-inventory");
+    assert!(freeze(&draft, &invalid_inventory).is_err());
+    assert!(!invalid_inventory.exists());
+    extra["adapter"]["inventory"]["entries"][1]["path"] = serde_json::json!("~/missing");
+    std::fs::write(&draft, serde_json::to_vec(&extra).unwrap()).unwrap();
+    let missing_path = dir.path().join("missing-path");
+    assert!(freeze(&draft, &missing_path).is_err());
+    assert!(!missing_path.exists());
+    std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
     let out2 = dir.path().join("out2");
     freeze(&draft, &out2).unwrap();
     assert_eq!(bytes, std::fs::read(out2).unwrap());

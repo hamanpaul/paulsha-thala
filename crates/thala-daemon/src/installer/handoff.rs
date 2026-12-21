@@ -48,11 +48,16 @@ pub(in crate::installer) struct HandoffMarkerRecord {
 pub(in crate::installer) fn read_marker(
     state_dir: &Path,
 ) -> Result<Option<HandoffMarkerRecord>, String> {
-    let bytes = match fs::read(state_dir.join("handoff-marker.json")) {
-        Ok(bytes) => bytes,
+    let path = state_dir.join("handoff-marker.json");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err("marker 不可為 symlink".into());
+        }
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
-    };
+    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let marker: HandoffMarkerRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if marker.schema_version != 1
         || (marker.image_digest.is_none() && marker.binary_digest.is_none())

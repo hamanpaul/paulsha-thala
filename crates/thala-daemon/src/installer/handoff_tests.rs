@@ -162,6 +162,30 @@ fn handoff_cli_read_only() {
             .collect::<Vec<_>>();
         assert_eq!(before, after);
     }
+    #[cfg(unix)]
+    {
+        fs::remove_file(&marker_path).unwrap();
+        std::os::unix::fs::symlink("missing-marker", &marker_path).unwrap();
+        let before = fs::read_link(&marker_path).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "installer::handoff_tests::handoff_cli_read_only",
+                "--nocapture",
+            ])
+            .env("THALA_HANDOFF_TEST_ROOT", dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(!output.stderr.is_empty());
+        assert_eq!(fs::read_link(&marker_path).unwrap(), before);
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+    }
 }
 
 #[cfg(unix)]

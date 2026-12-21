@@ -169,9 +169,9 @@ fn systemd_active_states_listed_both_scopes() {
             .into(),
     );
     f.user = Some(
-        "demo-manager.service loaded active running m\n\
-         demo-manager.timer loaded active waiting t\n\
-         demo-monitor.service loaded inactive dead m\n\
+        "cortex-manager.service loaded active running m\n\
+         cortex-manager.timer loaded active waiting t\n\
+         cortex-monitor.service loaded inactive dead m\n\
          other.service loaded active running o\n"
             .into(),
     );
@@ -186,8 +186,8 @@ fn systemd_active_states_listed_both_scopes() {
             "systemd:system:cortex-gate-job@d.service state=active",
             "systemd:system:cortex-job-run-1.service state=active",
             "systemd:system:cortex-job-ro@e.service state=active",
-            "systemd:user:demo-manager.service state=active",
-            "systemd:user:demo-manager.timer state=active",
+            "systemd:user:cortex-manager.service state=active",
+            "systemd:user:cortex-manager.timer state=active",
         ]
     );
 }
@@ -448,4 +448,30 @@ fn authority_rulings_json_compatibility_and_unknown_fields() {
     assert_eq!(parsed.owner_rulings.len(), 1);
     value["owner_rulings"][0]["unknown"] = json!(true);
     assert!(serde_json::from_value::<CortexAuthorityRef>(value).is_err());
+}
+
+#[test]
+fn user_units_exclude_unrelated_desktop_services() {
+    let mut probe = Fake::clean();
+    probe.user = Some(
+        [
+            "gnome-session-monitor.service",
+            "gvfs-udisks2-volume-monitor.service",
+            "pipewire-session-manager.service",
+            "cortex-manager.service",
+            "hippo-monitor.service",
+            "cortex-job-x.service",
+        ]
+        .iter()
+        .map(|name| format!("{name} loaded active running\n"))
+        .collect(),
+    );
+    assert_eq!(
+        detect_systemd_writers(&probe).unwrap(),
+        [
+            "systemd:user:cortex-manager.service state=active",
+            "systemd:user:hippo-monitor.service state=active",
+            "systemd:user:cortex-job-x.service state=active",
+        ]
+    );
 }

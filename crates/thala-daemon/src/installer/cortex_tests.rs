@@ -1099,7 +1099,7 @@ fn real_host_restart_after_inventory_removal() {
     };
     let copy = temp.path().join("copy");
     std::fs::write(&copy, b"fixture").unwrap();
-    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o000)).unwrap();
     assert!(a.writers_can_restart().unwrap().iter().all(|(_, can)| !can));
     std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(a.writers_can_restart().unwrap()[0].1);

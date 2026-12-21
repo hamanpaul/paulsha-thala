@@ -1,0 +1,1 @@
+- test: 新增 cortex 交接演練測試（共用 fixture 與全程成功情境），以真實檔案、Git 操作與 dispatch_cortex 跑完十七步；只新增測試，不改產品行為。

@@ -581,7 +581,7 @@ fn target_env(dir: &Path, state: &Path) -> BTreeMap<String, String> {
     let script = fs::read_to_string(&ctl).unwrap().replace(
         r#"echo '[{"id":"smoke","closure":"done"}]'"#,
         &format!(
-            r#"printf '[{{"id":"%s","closure":"done"}}]' "$(sed -n 's/.*"claim_id": *"\([^"]*\)".*/\1/p' '{}/smoke-submit.json' | head -n 1)""#,
+            r#"if [ -f '{0}/smoke-submit.json' ]; then printf '[{{"id":"%s","closure":"done"}}]' "$(sed -n 's/.*"smoke_claim": *"\([^"]*\)".*/\1/p' '{0}/journal.json' | head -n 1)"; else printf '[]'; fi"#,
             state.display()
         ),
     );

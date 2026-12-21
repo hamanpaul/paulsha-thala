@@ -1,8 +1,10 @@
 //! Cortex 交接演練的隔離測試資料。
+use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 struct Fixture {
     home: PathBuf,
@@ -125,6 +127,12 @@ esac
 fn fixture_keeps_listed_and_retained_items_separate() {
     let dir = tempfile::tempdir().unwrap();
     let f = fixture(dir.path());
+    let config: super::cortex::CortexInstallConfigRecord = serde_json::from_value(serde_json::json!({
+        "retire": {"docker":dir.path().join("docker"), "git":dir.path().join("git"), "backup_dir":"backup", "container":"old", "volumes":["volume-a", "volume-b"], "exec_user":"core", "daemon_config":"config", "thala_cli":"thala", "core_bin":"core", "repo_dir":"repo", "preserve_dir":dir.path().join("preserve"), "stop_timeout_secs":1, "consumer_links":[]},
+        "readback_samples": 1, "instance":"test", "systemctl":f.systemctl, "copy_roots":[f.roots[1]],
+        "adapter": {"home":f.home, "disable_inventory":{"schema_version":1,"entries":[],"protected_paths":[],"content_checks":[],"legacy_command_fragments":[f.legacy_fragment],"migrated_since_unix":0,"cortex_command_marker":f.marker}, "probes":{}, "authority_roots":[], "absent_roots":[], "inventory":{"schema_version":1}, "identities":{}, "git":{"schema_version":1,"refs":[],"worktrees":[],"clones":[]}, "restart_period_secs":1}
+    })).unwrap();
+    let _adapter = factory(config, &dir.path().join("journal.json"), Rc::default());
     let volumes = vec!["volume-a".to_owned(), "volume-b".to_owned()];
     let mut retire = RetireHost {
         running: true,
@@ -138,7 +146,7 @@ fn fixture_keeps_listed_and_retained_items_separate() {
     super::retire_exec::retire_irreversible(&mut retire, &mut journal, &plan, &volumes, true)
         .unwrap();
     assert!(retire.removed && retire.volumes.is_empty());
-    assert!(retire.calls.contains(&"stop_container".to_owned()));
+    assert!(retire.calls.borrow().contains(&"stop_container".to_owned()));
     use super::cortex_writers::WriterProbePort;
     let writer = Writer;
     assert!(writer.list_pids().unwrap().is_empty());
@@ -228,7 +236,7 @@ impl super::cortex_writers::WriterProbePort for Writer {
 // 退役替身只記錄測試資料，不呼叫主機上的 Docker。
 #[derive(Default)]
 struct RetireHost {
-    calls: Vec<String>,
+    calls: Rc<RefCell<Vec<String>>>,
     running: bool,
     removed: bool,
     volumes: Vec<String>,
@@ -236,11 +244,11 @@ struct RetireHost {
 
 impl super::retire_exec::RetireHostPort for RetireHost {
     fn close_intake(&mut self) -> Result<(), String> {
-        self.calls.push("close_intake".into());
+        self.calls.borrow_mut().push("close_intake".into());
         Ok(())
     }
     fn facts(&mut self) -> Result<super::retire::RetireFactsRecord, String> {
-        self.calls.push("facts".into());
+        self.calls.borrow_mut().push("facts".into());
         Ok(super::retire::RetireFactsRecord {
             intake_closed: Some(true),
             open_claims: Some(0),
@@ -253,7 +261,7 @@ impl super::retire_exec::RetireHostPort for RetireHost {
         &mut self,
         retain: i64,
     ) -> Result<super::retire::PreservationManifestRecord, String> {
-        self.calls.push("preserve".into());
+        self.calls.borrow_mut().push("preserve".into());
         let file = |path: &str| super::retire::PreservedFileRecord {
             path: path.into(),
             sha256: "a".repeat(64),
@@ -278,7 +286,7 @@ impl super::retire_exec::RetireHostPort for RetireHost {
         Ok(10)
     }
     fn closed_claims(&mut self) -> Result<Vec<super::retire::ReadbackCandidateRecord>, String> {
-        self.calls.push("closed_claims".into());
+        self.calls.borrow_mut().push("closed_claims".into());
         Ok(vec![])
     }
     fn readback(
@@ -286,7 +294,7 @@ impl super::retire_exec::RetireHostPort for RetireHost {
         sample: &super::retire::ReadbackCandidateRecord,
         _: &super::retire::PreservationManifestRecord,
     ) -> Result<super::retire::ReadbackResultRecord, String> {
-        self.calls.push("readback".into());
+        self.calls.borrow_mut().push("readback".into());
         Ok(super::retire::ReadbackResultRecord {
             claim_id: sample.claim_id.clone(),
             candidate_ok: true,
@@ -294,44 +302,46 @@ impl super::retire_exec::RetireHostPort for RetireHost {
         })
     }
     fn set_restart_no(&mut self) -> Result<(), String> {
-        self.calls.push("set_restart_no".into());
+        self.calls.borrow_mut().push("set_restart_no".into());
         Ok(())
     }
     fn stop_container(&mut self) -> Result<(), String> {
-        self.calls.push("stop_container".into());
+        self.calls.borrow_mut().push("stop_container".into());
         self.running = false;
         Ok(())
     }
     fn container_running(&mut self) -> Result<Option<bool>, String> {
-        self.calls.push("container_running".into());
+        self.calls.borrow_mut().push("container_running".into());
         Ok((!self.removed).then_some(self.running))
     }
     fn restart_policy(&mut self) -> Result<Option<String>, String> {
         Ok((!self.removed).then(|| "no".into()))
     }
     fn switch_consumers(&mut self) -> Result<(), String> {
-        self.calls.push("switch_consumers".into());
+        self.calls.borrow_mut().push("switch_consumers".into());
         Ok(())
     }
     fn restore_restart_policy(&mut self, _: &str) -> Result<(), String> {
-        self.calls.push("restore_restart_policy".into());
+        self.calls
+            .borrow_mut()
+            .push("restore_restart_policy".into());
         Ok(())
     }
     fn start_container(&mut self) -> Result<(), String> {
-        self.calls.push("start_container".into());
+        self.calls.borrow_mut().push("start_container".into());
         self.running = true;
         Ok(())
     }
     fn restore_consumers(&mut self) -> Result<(), String> {
-        self.calls.push("restore_consumers".into());
+        self.calls.borrow_mut().push("restore_consumers".into());
         Ok(())
     }
     fn reopen_intake(&mut self) -> Result<(), String> {
-        self.calls.push("reopen_intake".into());
+        self.calls.borrow_mut().push("reopen_intake".into());
         Ok(())
     }
     fn remove_container(&mut self) -> Result<(), String> {
-        self.calls.push("remove_container".into());
+        self.calls.borrow_mut().push("remove_container".into());
         self.removed = true;
         Ok(())
     }
@@ -339,8 +349,54 @@ impl super::retire_exec::RetireHostPort for RetireHost {
         Ok(self.volumes.clone())
     }
     fn remove_volume(&mut self, name: &str) -> Result<(), String> {
-        self.calls.push(format!("remove_volume:{name}"));
+        self.calls
+            .borrow_mut()
+            .push(format!("remove_volume:{name}"));
         self.volumes.retain(|volume| volume != name);
         Ok(())
     }
+}
+
+// 真實檔案與 Git adapter 搭配隔離的程序及退役探測。
+fn factory(
+    config: super::cortex::CortexInstallConfigRecord,
+    journal: &Path,
+    calls: Rc<RefCell<Vec<String>>>,
+) -> Box<dyn super::LegacyAdapterPort> {
+    use super::cortex::CortexLegacy;
+    use super::cortex_disable_exec::SystemHostOpsPort;
+    use super::cortex_git_exec::CommandGitPort;
+    use super::cortex_removal_exec::GitTrackedFilesPort;
+    use super::replacement_journal::FileReplacementJournal;
+    use super::retire_stage::RetiringLegacy;
+
+    let volumes = config.retire.volumes.clone();
+    let plan = super::retire::retire_plan(&config.retire.container, &volumes).unwrap();
+    let inner = CortexLegacy {
+        host: RefCell::new(SystemHostOpsPort::new(
+            config.systemctl,
+            config.adapter.home.clone(),
+            config.copy_roots,
+        )),
+        config: config.adapter,
+        writer: Writer,
+        journal: RefCell::new(FileReplacementJournal::new(journal.to_path_buf())),
+        git: CommandGitPort,
+        tracked: GitTrackedFilesPort,
+        removal_journal: RefCell::new(FileReplacementJournal::new(journal.to_path_buf())),
+    };
+    Box::new(RetiringLegacy {
+        inner,
+        port: RefCell::new(RetireHost {
+            calls,
+            running: true,
+            volumes: volumes.clone(),
+            ..Default::default()
+        }),
+        journal: RefCell::new(FileReplacementJournal::new(journal.to_path_buf())),
+        plan,
+        fixed_volumes: volumes,
+        seed: config.instance,
+        sample_count: config.readback_samples,
+    })
 }

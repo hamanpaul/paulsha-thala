@@ -965,6 +965,14 @@ pub(super) enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// 唯讀演練：只觀察並輸出 JSON 報告，不取鎖、不簽核、不寫狀態。
+    #[cfg(any(feature = "test-support", feature = "replacement-install"))]
+    Rehearse {
+        #[arg(long, value_parser = ["cortex"])]
+        legacy: String,
+        #[arg(long)]
+        config: PathBuf,
+    },
     Run {
         #[arg(long, value_parser = ["fixture", "cortex"])]
         legacy: String,
@@ -1104,6 +1112,24 @@ fn run_cli_inner(
         ) {
             Ok(digest) => {
                 println!("FROZEN sha256={digest} path={}", out.display());
+                0
+            }
+            Err(error) => {
+                eprintln!("REFUSED {error}");
+                4
+            }
+        };
+    }
+    #[cfg(any(feature = "test-support", feature = "replacement-install"))]
+    if let Command::Rehearse { ref config, .. } = command {
+        let config = if config.is_absolute() {
+            config.clone()
+        } else {
+            current_dir.join(config)
+        };
+        return match super::cortex_rehearse::run_system(&config, &environment) {
+            Ok(report) => {
+                println!("{report}");
                 0
             }
             Err(error) => {
@@ -1296,7 +1322,10 @@ fn dispatch_with_target(
                     false,
                     true,
                 ),
-                Command::Status | Command::Signoff { .. } | Command::Freeze { .. } => {
+                Command::Status
+                | Command::Signoff { .. }
+                | Command::Freeze { .. }
+                | Command::Rehearse { .. } => {
                     unreachable!()
                 }
             };

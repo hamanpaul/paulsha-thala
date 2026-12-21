@@ -99,6 +99,9 @@ pub mod cortex_freeze;
 #[path = "installer/cortex_freeze_tests.rs"]
 mod cortex_freeze_tests;
 #[rustfmt::skip]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
+pub mod cortex_rehearse;
+#[rustfmt::skip]
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/cortex_rehearse_tests.rs"]
 mod cortex_rehearse_tests;

@@ -272,6 +272,30 @@ pub(in crate::installer) fn observe_removal(
     Ok(observation)
 }
 
+/// 開啟步驟的錨點（向上找到存在的祖先）並回傳相對路徑。
+pub(in crate::installer) fn open_step(
+    step: &super::cortex_removal::RemovalStepRecord,
+) -> Result<(super::rooted::Root, String), String> {
+    let mut anchor = step.anchor.as_path();
+    let root = loop {
+        match super::rooted::Root::open(anchor) {
+            Ok(root) => break root,
+            Err(error) => match anchor.parent() {
+                Some(parent) => anchor = parent,
+                None => return Err(error.to_string()),
+            },
+        }
+    };
+    let relative = step
+        .path
+        .strip_prefix(anchor)
+        .map_err(|e| e.to_string())?
+        .to_str()
+        .ok_or("路徑不是 UTF-8")?
+        .to_owned();
+    Ok((root, relative))
+}
+
 /// 依固定清冊順序執行，任一操作失敗即停止。
 pub(in crate::installer) fn execute_removal(
     steps: &[super::cortex_removal::RemovalStepRecord],
@@ -283,25 +307,11 @@ pub(in crate::installer) fn execute_removal(
 ) -> Result<(), String> {
     use super::cortex_inventory::EntryKind;
     use super::cortex_removal::{judge_removal, RemovalJudgmentRecord};
-    use super::rooted::{Root, RootedEntryKind, SymlinkIdentity};
+    use super::rooted::{RootedEntryKind, SymlinkIdentity};
     use std::path::Path;
     for step in steps {
-        let mut anchor = step.anchor.as_path();
-        let root = loop {
-            match Root::open(anchor) {
-                Ok(root) => break root,
-                Err(error) => match anchor.parent() {
-                    Some(parent) => anchor = parent,
-                    None => return Err(error.to_string()),
-                },
-            }
-        };
-        let relative = step
-            .path
-            .strip_prefix(anchor)
-            .map_err(|e| e.to_string())?
-            .to_str()
-            .ok_or("路徑不是 UTF-8")?;
+        let (root, relative) = open_step(step)?;
+        let relative = relative.as_str();
         let intent = journal.intent(&step.id, &step.action)?;
         let completed = journal.completed(&step.id, &step.action)?;
         let facts = root

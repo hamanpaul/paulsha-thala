@@ -419,3 +419,26 @@ fn verify_direct_clean_state_rejects_mismatches_without_writes() {
         );
     }
 }
+
+#[test]
+fn direct_smoke_rejects_other_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut env = fixture(root);
+    fake_ctl(root, &mut env);
+    let ctl = root.join("ctl");
+    let script = fs::read_to_string(&ctl).unwrap().replace(
+        r#"echo '[{"id":"smoke","closure":"done"}]'"#,
+        r#"echo '[{"id":"smoke","closure":"done"},{"id":"other","closure":null}]'"#,
+    );
+    fs::write(&ctl, script).unwrap();
+    let target = DirectTarget::from_environment(root, &env).unwrap();
+    assert!(target
+        .smoke_done(&progress())
+        .unwrap_err()
+        .to_string()
+        .contains("smoke 以外"));
+    assert!(target
+        .smoke_done_timeout(&progress(), std::time::Duration::from_secs(2))
+        .is_err());
+}

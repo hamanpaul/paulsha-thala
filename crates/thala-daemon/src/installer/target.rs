@@ -179,7 +179,10 @@ impl CtlTarget {
         let output = self.command(&["exec", "admin", "claims"])?;
         Self::parse_claims(&output)
     }
-    fn claims_timeout(&self, timeout: Duration) -> Result<Vec<ClaimClosure>, InstallerError> {
+    pub(in crate::installer) fn claims_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<ClaimClosure>, InstallerError> {
         let output = self.command_timeout(&["exec", "admin", "claims"], timeout)?;
         Self::parse_claims(&output)
     }
@@ -236,9 +239,9 @@ impl CtlTarget {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ClaimClosure {
-    id: String,
-    closure: Option<String>,
+pub(in crate::installer) struct ClaimClosure {
+    pub(in crate::installer) id: String,
+    pub(in crate::installer) closure: Option<String>,
 }
 impl InstallTargetPort for CtlTarget {
     fn install(&self, progress: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {

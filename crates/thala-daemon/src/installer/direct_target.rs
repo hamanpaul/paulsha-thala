@@ -349,14 +349,26 @@ impl InstallTargetPort for DirectTargetRecord {
         self.submit(p, Some(t))
     }
     fn smoke_done(&self, p: &InstallProgressRecord) -> Result<bool, InstallerError> {
-        self.ctl.smoke_done(p)
+        self.smoke_done_timeout(p, Duration::from_secs(1800))
     }
     fn smoke_done_timeout(
         &self,
         p: &InstallProgressRecord,
         t: Duration,
     ) -> Result<bool, InstallerError> {
-        self.ctl.smoke_done_timeout(p, t)
+        let id = p
+            .smoke_claim
+            .as_ref()
+            .ok_or_else(|| InstallerError::Adapter("smoke claim id 未設定".into()))?;
+        let claims = self.ctl.claims_timeout(t)?;
+        if claims.len() != 1 || claims[0].id != id.as_ref() {
+            return Err(InstallerError::Adapter("DB 出現 smoke 以外的 claim".into()));
+        }
+        match claims[0].closure.as_deref() {
+            Some("reject") => Err(InstallerError::Adapter("smoke claim 已 reject".into())),
+            Some("done") => Ok(true),
+            _ => Ok(false),
+        }
     }
     fn enable_intake(&self) -> Result<(), InstallerError> {
         self.ctl.enable_intake()

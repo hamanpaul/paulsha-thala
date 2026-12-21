@@ -1757,3 +1757,131 @@ fn direct_12a_recovery_persists_identity_once_and_rejects_change() {
         Some("db-one")
     );
 }
+
+#[test]
+fn c9_direct_smoke_store_ctl_helper() {
+    let Ok(root) = std::env::var("THALA_C9_HELPER_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let connection = thala_store::connection::open_path(&root.join("state.db")).unwrap();
+    match std::env::var("THALA_C9_HELPER_ACTION").unwrap().as_str() {
+        "submit" => {
+            let record: thala_domain::projection::SubmitRecord =
+                serde_json::from_slice(&fs::read(root.join("smoke-submit.json")).unwrap()).unwrap();
+            let workflow: thala_domain::workflow::Workflow = serde_json::from_str(include_str!(
+                "../../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json"
+            ))
+            .unwrap();
+            thala_store::write::submit_smoke_claim(&connection, &record, &workflow).unwrap();
+        }
+        "claims" => {
+            let mut statement = connection
+                .prepare("SELECT claim_id, closure_kind FROM claims ORDER BY claim_id")
+                .unwrap();
+            let rows = statement.query_map([], |row| Ok(serde_json::json!({"id": row.get::<_, String>(0)?, "closure": row.get::<_, Option<String>>(1)?}))).unwrap();
+            let claims: Vec<_> = rows.map(Result::unwrap).collect();
+            fs::write(
+                root.join("claims.json"),
+                serde_json::to_vec(&claims).unwrap(),
+            )
+            .unwrap();
+        }
+        _ => panic!("未知命令"),
+    }
+}
+
+#[test]
+fn c9_direct_smoke_idempotent() {
+    let (dir, legacy, target, _) = setup();
+    let state = dir.path().join("installer");
+    fs::create_dir_all(&state).unwrap();
+    let mut env = super::direct_target_tests::fixture(&state);
+    let ctl = state.join("ctl");
+    let binary = std::env::current_exe().unwrap();
+    let script = format!(
+        r##"#!/bin/sh
+root="${{0%/*}}"
+printf '%s\n' "$*" >> "$root/calls"
+case "$*" in
+  'exec submit --smoke --file '*) action=submit ;;
+  'exec admin claims') action=claims ;;
+  *) exit 1 ;;
+esac
+THALA_C9_HELPER_ROOT="$root" THALA_C9_HELPER_ACTION="$action" '{}' --exact installer::tests::c9_direct_smoke_store_ctl_helper > /dev/null || exit 1
+if [ "$action" = claims ]; then cat "$root/claims.json"; fi
+"##,
+        binary.display()
+    );
+    fs::write(&ctl, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&ctl, fs::Permissions::from_mode(0o700)).unwrap();
+    env.insert("THALA_CTL".into(), ctl.display().to_string());
+    let direct = super::direct_target::DirectTarget::from_environment(&state, &env).unwrap();
+    let connection = thala_store::connection::open_path(&state.join("state.db")).unwrap();
+    thala_store::write::set_dispatch_gate(
+        &connection,
+        thala_domain::release::DispatchGateReason::IntakeClosed,
+        "installer",
+        "test",
+        true,
+    )
+    .unwrap();
+    let mut e = engine(&state, &legacy, &target);
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::ProductionSmoke {
+        run = e.step(run).unwrap();
+    }
+    run.install_progress.as_mut().unwrap().deployment_sha256 =
+        Some(direct.deployment_identity().unwrap());
+    e.target = &direct;
+    e.save(&mut run).unwrap();
+    e.kill_point = Some("15_after_submit_before_journal".into());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.step(run))).is_err());
+    e.kill_point = None;
+    let count = || {
+        connection
+            .query_row("SELECT count(*) FROM claims", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(count(), 1);
+    let run: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
+    assert!(!run.install_progress.as_ref().unwrap().smoke_submitted);
+    let original = fs::read(state.join("smoke-submit.json")).unwrap();
+    let calls_before = fs::read_to_string(state.join("calls")).unwrap();
+    fs::write(state.join("smoke-submit.json"), b"modified").unwrap();
+    assert!(e.step(run.clone()).unwrap().stopped.is_some());
+    assert_eq!(count(), 1);
+    assert_eq!(
+        calls_before,
+        fs::read_to_string(state.join("calls")).unwrap()
+    );
+    fs::write(state.join("smoke-submit.json"), &original).unwrap();
+    let deployment = fs::read(state.join("deployment.json")).unwrap();
+    fs::write(state.join("deployment.json"), b"modified").unwrap();
+    assert!(direct.deployment_identity().is_err());
+    assert_eq!(count(), 1);
+    assert_eq!(
+        calls_before,
+        fs::read_to_string(state.join("calls")).unwrap()
+    );
+    fs::write(state.join("deployment.json"), deployment).unwrap();
+    connection
+        .execute(
+            "UPDATE claims SET closure_kind='done', closure_json='{}', closure_seq=1",
+            [],
+        )
+        .unwrap();
+    let result = e.step(run).unwrap();
+    assert!(result.install_progress.unwrap().smoke_done);
+    assert_eq!(count(), 1);
+    assert_eq!(original, fs::read(state.join("smoke-submit.json")).unwrap());
+    assert_eq!(
+        fs::read_to_string(state.join("calls"))
+            .unwrap()
+            .lines()
+            .filter(|s| s.starts_with("exec submit "))
+            .count(),
+        2
+    );
+}

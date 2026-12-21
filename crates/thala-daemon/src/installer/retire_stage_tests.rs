@@ -576,3 +576,26 @@ fn dispatch_retire_journal_survives_engine_saves_and_recovery() {
         assert_eq!(log.iter().filter(|s| *s == event).count(), 1, "{event}");
     }
 }
+
+#[test]
+fn stage_recovery_does_not_repeat_completed_preservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = Rc::new(RefCell::new(vec![]));
+    let adapter = stage(&dir.path().join("journal.json"), events.clone());
+    {
+        let mut port = adapter.port.borrow_mut();
+        port.claims = vec![ReadbackCandidateRecord {
+            claim_id: "claim".into(),
+            ship_ref: None,
+        }];
+        port.fail_after = Some(1);
+    }
+    assert!(adapter.stop_and_disable().is_err());
+    adapter.port.borrow_mut().fail_after = None;
+    adapter.stop_and_disable().unwrap();
+    let log = events.borrow();
+    for event in ["host:close", "host:preserve"] {
+        assert_eq!(log.iter().filter(|s| *s == event).count(), 1, "{event}");
+    }
+    assert!(!log.iter().any(|s| s.contains("remove")));
+}

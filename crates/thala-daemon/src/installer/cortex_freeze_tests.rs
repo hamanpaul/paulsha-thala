@@ -157,6 +157,7 @@ fn freezes_git_paths_under_home_and_checks_observed_oids() {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     };
+    std::fs::write(home.join("jobs"), b"{}").unwrap();
     run(&["init", "-q", "repo"]);
     run(&["-C", "repo", "commit", "--allow-empty", "-qm", "fixture"]);
     run(&["-C", "repo", "update-ref", "refs/cortex/test", "HEAD"]);
@@ -212,6 +213,17 @@ fn freezes_git_paths_under_home_and_checks_observed_oids() {
     assert_eq!(git["clones"][0]["value"], git["clones"][0]["path"]);
     assert_eq!(git["clones"][0]["common_dir"], home.join("repo/.git").to_str().unwrap());
     assert_eq!(git["clones"][0]["jobs_path"], home.join("jobs").to_str().unwrap());
+    std::os::unix::fs::symlink(home.join("repo/.git"), home.join("linked-git")).unwrap();
+    for field in ["worktrees", "clones"] {
+        for (name, path) in [("missing", "~/missing-git"), ("symlink", "~/linked-git")] {
+            config["adapter"]["git"][field][0]["common_dir"] = serde_json::json!(path);
+            std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
+            let rejected = dir.path().join(format!("bad-{field}-{name}"));
+            assert!(freeze(&draft, &rejected).is_err(), "{field}: {name}");
+            assert!(!rejected.exists());
+        }
+        config["adapter"]["git"][field][0]["common_dir"] = serde_json::json!("~/repo/.git");
+    }
     for field in ["refs", "worktrees"] {
         let key = if field == "refs" { "oid" } else { "head_oid" };
         config["adapter"]["git"][field][0][key] = serde_json::json!("0000000000000000000000000000000000000000");

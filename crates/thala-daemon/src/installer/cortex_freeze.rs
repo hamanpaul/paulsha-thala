@@ -131,12 +131,29 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
         normalize(&mut c.jobs_path)?;
         normalize(&mut c.value)?;
     }
-    for r in &mut config.adapter.git.refs {
-        let dir = expand(&r.common_dir, home);
-        checked_path(&dir)?;
-        if !fs::symlink_metadata(&dir).map_err(io_error)?.is_dir() {
+    let check_directory = |path: &str| -> Result<(), InstallerError> {
+        let path = Path::new(path);
+        checked_path(path)?;
+        if !fs::symlink_metadata(path).map_err(io_error)?.is_dir() {
             return Err(io_error("Git 目錄型別不符"));
         }
+        Ok(())
+    };
+    for w in &config.adapter.git.worktrees {
+        check_directory(&w.common_dir)?;
+        check_directory(&w.path)?;
+    }
+    for c in &config.adapter.git.clones {
+        check_directory(&c.path)?;
+        check_directory(&c.common_dir)?;
+        checked_path(Path::new(&c.jobs_path))?;
+        if !fs::symlink_metadata(&c.jobs_path).map_err(io_error)?.is_file() {
+            return Err(io_error("Git jobs 檔案型別不符"));
+        }
+    }
+    for r in &mut config.adapter.git.refs {
+        let dir = expand(&r.common_dir, home);
+        check_directory(&r.common_dir)?;
         let observed = git(
             home,
             &[

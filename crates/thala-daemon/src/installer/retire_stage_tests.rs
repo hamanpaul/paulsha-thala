@@ -52,3 +52,48 @@ fn system_adapter_constructs_without_host_operations() {
     )
     .unwrap();
 }
+
+#[test]
+fn file_journal_persists_retire_scope() {
+    use super::retire_exec::RetireJournalPort;
+    use thala_domain::replacement_fence::{
+        InstallerBindingRecord, InstallerItemScopeKind, InstallerReplacementRecord,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.json");
+    let mut run = super::host::fresh_run();
+    run.replacement = Some(InstallerReplacementRecord {
+        binding: InstallerBindingRecord {
+            adapter_kind: String::new(),
+            fixed_list_sha256: String::new(),
+            source_tree: String::new(),
+            host_id: String::new(),
+            owner_uid: 0,
+            home: String::new(),
+            state_dir: String::new(),
+            deployment_sha256: String::new(),
+        },
+        items: vec![],
+        signoffs: vec![],
+        resume_removal: false,
+    });
+    super::host::atomic_json(&path, &run).unwrap();
+    let mut journal = super::replacement_journal::FileReplacementJournal::new(path.clone());
+    assert!(!journal.intent("close_writes").unwrap());
+    journal.record_intent("close_writes").unwrap();
+    journal
+        .record_result("close_writes", json!({"ok": true}))
+        .unwrap();
+    let loaded = super::replacement_journal::FileReplacementJournal::new(path.clone());
+    assert!(loaded.completed("close_writes").unwrap());
+    assert_eq!(
+        loaded.result("close_writes").unwrap(),
+        Some(json!({"ok": true}))
+    );
+    let run: thala_domain::replacement_fence::InstallerRunRecord =
+        super::host::read_json(&path).unwrap();
+    let items = run.replacement.unwrap().items;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].key.scope, InstallerItemScopeKind::Retire);
+    assert_eq!(items[0].key.id, "retire");
+}

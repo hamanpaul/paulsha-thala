@@ -1,0 +1,66 @@
+use super::cortex_freeze::freeze;
+
+#[test]
+fn rejects_missing_draft_without_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.json");
+    assert!(freeze(&dir.path().join("missing.json"), &out).is_err());
+    assert!(!out.exists());
+}
+
+#[test]
+fn freezes_inventory_deterministically_and_refuses_mismatches() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("owner");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(home.join("items")).unwrap();
+    std::fs::write(home.join("items/file"), b"sample").unwrap();
+    symlink("file", home.join("items/link")).unwrap();
+    let entry = |path: &str, kind: &str| {
+        serde_json::json!({
+            "path": path, "kind": kind, "ownership_evidence": "test", "users": [{"user":"test", "evidence":"test"}],
+            "expected_identity": "test", "delete_preconditions": "test", "removal_step": "10", "absence_check": "test"
+        })
+    };
+    let mut config = serde_json::json!({
+        "retire": {"docker":"/synthetic/docker", "git":"/synthetic/git", "backup_dir":"backup", "container":"old", "volumes":["old"], "exec_user":"core", "daemon_config":"config", "thala_cli":"thala", "core_bin":"core", "repo_dir":"repo", "preserve_dir":"/synthetic/preserve", "stop_timeout_secs":1, "consumer_links":[]},
+        "readback_samples":1, "instance":"test", "systemctl":"/synthetic/systemctl", "copy_roots":[],
+        "adapter": {"home":home, "disable_inventory":{"schema_version":1,"entries":[],"protected_paths":[],"content_checks":[],"legacy_command_fragments":[],"migrated_since_unix":0,"cortex_command_marker":"cortex"}, "probes":{}, "authority_roots":[], "absent_roots":[], "inventory":{"schema_version":1,"entries":[entry("~/items", "directory"),entry("~/items/file", "file"),entry("~/items/link", "symlink")]}, "identities":{}, "git":{"schema_version":1,"refs":[],"worktrees":[],"clones":[]}, "restart_period_secs":1}
+    });
+    let draft = dir.path().join("draft");
+    let out = dir.path().join("out");
+    std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
+    let digest = freeze(&draft, &out).unwrap();
+    let bytes = std::fs::read(&out).unwrap();
+    assert_eq!(digest, format!("{:x}", Sha256::digest(&bytes)));
+    assert_eq!(
+        std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        result["adapter"]["inventory"]["entries"][0]["children"],
+        serde_json::json!(["~/items/file", "~/items/link"])
+    );
+    assert_eq!(
+        result["adapter"]["inventory"]["entries"][2]["symlink"]["target"],
+        "file"
+    );
+    assert_eq!(
+        result["adapter"]["identities"].as_object().unwrap().len(),
+        3
+    );
+    let out2 = dir.path().join("out2");
+    freeze(&draft, &out2).unwrap();
+    assert_eq!(bytes, std::fs::read(out2).unwrap());
+    assert!(freeze(&draft, &out).is_err());
+    assert_eq!(bytes, std::fs::read(&out).unwrap());
+    config["adapter"]["inventory"]["entries"][2]["symlink"] =
+        serde_json::json!({"target":"wrong","link_identity":""});
+    std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
+    let bad = dir.path().join("bad");
+    assert!(freeze(&draft, &bad).is_err());
+    assert!(!bad.exists());
+}

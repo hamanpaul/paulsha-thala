@@ -402,8 +402,17 @@ fn normal_report_is_complete_and_read_only() {
     assert_eq!(report["fixed_list_sha256"], fixture.digest.as_str());
     assert_eq!(report["authority"]["scan"]["active_attempts"], 0, "{}", report["authority"]);
     assert_eq!(report["authority"]["absent_roots_present"], serde_json::json!([]));
-    assert_eq!(report["writers"]["entries"].as_array().unwrap().len(), 2);
-    assert_eq!(report["disable"]["entries"].as_array().unwrap().len(), 2);
+    // 程序清單來自真實 /proc，可能另有 pid 項目；只斷言清冊入口都在。
+    let ids = |section: &str| -> Vec<String> {
+        report[section]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(["service", "copy"].iter().all(|id| ids("writers").iter().any(|i| i == id)));
+    assert_eq!(ids("disable"), ["service", "copy"]);
     assert!(report["disable"]["stop_processes"].is_array());
     let steps = report["removal"]["steps"].as_array().unwrap();
     assert!(steps.len() >= 4, "{steps:?}");

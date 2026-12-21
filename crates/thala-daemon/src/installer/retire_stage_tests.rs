@@ -362,6 +362,13 @@ fn stage_orders_operations_and_recovers_partial_removal() {
         log.iter().filter(|s| *s == "host:remove_container").count(),
         1
     );
+    assert!(
+        log.iter().position(|s| s == "inner:remove").unwrap()
+            < log
+                .iter()
+                .position(|s| s == "host:remove_container")
+                .unwrap()
+    );
     assert_eq!(log.iter().filter(|s| *s == "host:remove:old").count(), 2);
     assert!(!log.iter().any(|s| s == "host:remove:other"));
     drop(log);

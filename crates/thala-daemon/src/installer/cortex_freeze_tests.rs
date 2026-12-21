@@ -57,6 +57,18 @@ fn freezes_inventory_deterministically_and_refuses_mismatches() {
     assert_eq!(bytes, std::fs::read(out2).unwrap());
     assert!(freeze(&draft, &out).is_err());
     assert_eq!(bytes, std::fs::read(&out).unwrap());
+    symlink("items", home.join("alias")).unwrap();
+    config["adapter"]["inventory"]["entries"][1]["path"] = serde_json::json!("~/alias/file");
+    std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
+    let escaped = dir.path().join("escaped");
+    assert!(freeze(&draft, &escaped).is_err());
+    assert!(!escaped.exists());
+    config["adapter"]["inventory"]["entries"][1]["path"] = serde_json::json!("~/items/file");
+    std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
+    symlink(&home, dir.path().join("output-alias")).unwrap();
+    let escaped_out = dir.path().join("output-alias/frozen");
+    assert!(freeze(&draft, &escaped_out).is_err());
+    assert!(!home.join("frozen").exists());
     config["adapter"]["inventory"]["entries"][0]["git_item"] = serde_json::json!("missing-clone");
     std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
     let missing_clone = dir.path().join("missing-clone");

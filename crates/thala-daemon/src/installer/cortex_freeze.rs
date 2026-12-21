@@ -2,7 +2,7 @@
 use super::cortex_disable::{validate_disable_inventory, DisableEntryKind};
 use super::cortex_inventory::{build_executable, EntryKind, SymlinkIdentityRecord};
 use super::cortex_removal::{plan_removal, RemovalIdentityRecord};
-use super::host::{io_error, read_cortex_config};
+use super::host::{checked_path, io_error, read_cortex_config};
 use super::InstallerError;
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -53,6 +53,7 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
             continue;
         }
         let path = expand(&entry.path, home);
+        checked_path(path.parent().ok_or_else(|| io_error("缺少父目錄"))?)?;
         let meta = fs::symlink_metadata(&path).map_err(io_error)?;
         let ty = meta.file_type();
         let valid = match entry.kind {
@@ -85,7 +86,9 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
                         entry.children = names;
                     } else {
                         for child in &entry.children {
-                            fs::symlink_metadata(expand(child, home)).map_err(io_error)?;
+                            let child = expand(child, home);
+                            checked_path(child.parent().ok_or_else(|| io_error("缺少父目錄"))?)?;
+                            fs::symlink_metadata(child).map_err(io_error)?;
                         }
                     }
                 }
@@ -110,6 +113,7 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
     }
     for r in &mut config.adapter.git.refs {
         let dir = expand(&r.common_dir, home);
+        checked_path(&dir)?;
         if !fs::symlink_metadata(&dir).map_err(io_error)?.is_dir() {
             return Err(io_error("Git 目錄型別不符"));
         }
@@ -126,6 +130,7 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
     }
     for w in &mut config.adapter.git.worktrees {
         let dir = expand(&w.path, home);
+        checked_path(&dir)?;
         if !fs::symlink_metadata(&dir).map_err(io_error)?.is_dir() {
             return Err(io_error("worktree 型別不符"));
         }
@@ -206,6 +211,7 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
     let steps = plan_removal(&entries, home_str, &disabled).map_err(io_error)?;
     let mut ids = HashSet::new();
     for step in steps {
+        checked_path(step.path.parent().ok_or_else(|| io_error("缺少父目錄"))?)?;
         let meta = fs::symlink_metadata(&step.path).map_err(io_error)?;
         let identity = RemovalIdentityRecord {
             device: meta.dev(),
@@ -225,6 +231,7 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
     let value = serde_json::to_value(&config).map_err(io_error)?;
     let mut bytes = serde_json::to_vec_pretty(&value).map_err(io_error)?;
     bytes.push(b'\n');
+    checked_path(out)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

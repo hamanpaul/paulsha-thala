@@ -84,6 +84,7 @@ fn witness_detects_direct_replace_and_insert() {
 fn additive(sql: &str) -> bool {
     let mut statement = String::new();
     let mut tables = Vec::new();
+    let mut dropped_triggers = Vec::new();
     for line in sql
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("--"))
@@ -111,6 +112,21 @@ fn additive(sql: &str) -> bool {
             if body.matches(';').count() != 2 {
                 return false;
             }
+            if let Some(name) = upper.split_whitespace().nth(2) {
+                dropped_triggers.retain(|dropped| dropped != name);
+            }
+        } else if upper.starts_with("DROP TRIGGER IF EXISTS ") {
+            let parts: Vec<_> = upper.split_whitespace().collect();
+            if parts.len() != 5 {
+                return false;
+            }
+            let Some(name) = parts[4].strip_suffix(';') else {
+                return false;
+            };
+            if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                return false;
+            }
+            dropped_triggers.push(name.to_owned());
         } else if upper.starts_with("INSERT INTO STATE_WITNESS") {
             if !tables.contains(&"SCHEDULING_POLICY_VERSIONS".to_string())
                 || !tables.contains(&"SCHEDULING_EVENTS".to_string())
@@ -124,13 +140,17 @@ fn additive(sql: &str) -> bool {
         }
         statement.clear();
     }
-    statement.trim().is_empty()
+    statement.trim().is_empty() && dropped_triggers.is_empty()
 }
 
 #[test]
 fn migration_0007_is_additive() {
     assert!(additive(SQL));
+    assert!(additive("DROP TRIGGER IF EXISTS x;\nCREATE TRIGGER x BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT, 'x'); END;"));
     for bad in [
+        "DROP TRIGGER IF EXISTS x;",
+        "DROP TRIGGER IF EXISTS x;\nCREATE TRIGGER y BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT, 'x'); END;",
+        "DROP TRIGGER x;",
         "ALTER TABLE x ADD y;",
         "DROP TABLE x;",
         "UPDATE x SET y=1;",

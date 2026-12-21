@@ -476,7 +476,7 @@ impl super::retire_exec::RetireHostPort for RetireHost {
 /// 使第 11 步失敗。本卡不改非測試碼，故只在測試包裝層補這個狀態，缺口於交付說明列出。
 struct Host(super::cortex_disable_exec::SystemHostOpsPort, PathBuf);
 
-impl HostOpsPort for Host {
+impl super::cortex_disable_exec::HostOpsPort for Host {
     fn unit(
         &mut self,
         unit: &str,

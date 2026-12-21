@@ -75,6 +75,24 @@ RUN /workspace/target/test-support/release/thala-daemon --build-info > /build-in
 FROM scratch AS test-build-info
 COPY --from=test-info-source /build-info.json /build-info.json
 
+FROM rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS replacement-builder
+ARG THALA_BUILD_SOURCE_TREE
+WORKDIR /workspace
+COPY . .
+ENV CARGO_TARGET_DIR=/workspace/target/replacement-install
+RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --locked \
+      -p thala-daemon --features replacement-install --bin thala-installer
+
+FROM replacement-builder AS replacement-installer-source
+RUN set -eu; mkdir -p /out; \
+    install -m 0555 /workspace/target/replacement-install/release/thala-installer /out/thala-installer; \
+    digest="$(sha256sum /out/thala-installer)"; digest="${digest%% *}"; \
+    info="$(/out/thala-installer --build-info)"; \
+    printf '{"format_version":1,"binary":"thala-installer","binary_sha256":"%s","build_info":%s}\n' "$digest" "$info" > /out/manifest.json
+
+FROM scratch AS replacement-installer
+COPY --from=replacement-installer-source /out/ /
+
 FROM ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST} AS runtime-base
 ARG TARGETARCH
 ARG UBUNTU_SNAPSHOT

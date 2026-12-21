@@ -238,3 +238,39 @@ fn freeze_cli_requires_all_arguments() {
     }
     assert!(Cli::try_parse_from(["thala-installer", "freeze", "--legacy", "cortex", "--draft", "draft", "--out", "out"]).is_ok());
 }
+
+#[test]
+fn freeze_binary_process() {
+    use sha2::{Digest, Sha256};
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("owner");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("item"), b"fixture").unwrap();
+    let draft = dir.path().join("draft");
+    let out = dir.path().join("frozen");
+    let state = dir.path().join("state");
+    let config = serde_json::json!({
+        "retire":{"docker":"/synthetic/docker","git":"/synthetic/git","backup_dir":"backup","container":"old","volumes":["old"],"exec_user":"core","daemon_config":"config","thala_cli":"thala","core_bin":"core","repo_dir":"repo","preserve_dir":"/synthetic/preserve","stop_timeout_secs":1,"consumer_links":[]},
+        "readback_samples":1,"instance":"test","systemctl":"/synthetic/systemctl","copy_roots":[],
+        "adapter":{"home":home,"disable_inventory":{"schema_version":1,"entries":[],"protected_paths":[],"content_checks":[],"legacy_command_fragments":[],"migrated_since_unix":0,"cortex_command_marker":"cortex"},"probes":{},"authority_roots":[],"absent_roots":[],"inventory":{"schema_version":1,"entries":[{"path":"~/item","kind":"file","ownership_evidence":"test","users":[{"user":"test","evidence":"test"}],"expected_identity":"test","delete_preconditions":"test","removal_step":"10","absence_check":"test"}]},"identities":{},"git":{"schema_version":1,"refs":[],"worktrees":[],"clones":[]},"restart_period_secs":1}
+    });
+    std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
+    let target = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().to_path_buf();
+    let status = Command::new(env!("CARGO")).args(["build", "--offline", "-p", "thala-daemon", "--features", "test-support", "--bin", "thala-installer"]).status().unwrap();
+    assert!(status.success());
+    let binary = target.join("thala-installer");
+    let run = |args: &[&std::ffi::OsStr]| Command::new(&binary).env_clear().env("PATH", std::env::var_os("PATH").unwrap()).env("HOME", &home).env("THALA_INSTALLER_STATE", &state).args(args).output().unwrap();
+    let missing = run(&["freeze".as_ref()]);
+    assert!(!missing.status.success());
+    assert!(!out.exists());
+    let rejected = run(&["freeze".as_ref(), "--legacy".as_ref(), "cortex".as_ref(), "--draft".as_ref(), dir.path().join("missing").as_os_str(), "--out".as_ref(), out.as_os_str()]);
+    assert!(!rejected.status.success());
+    assert!(!out.exists());
+    let success = run(&["freeze".as_ref(), "--legacy".as_ref(), "cortex".as_ref(), "--draft".as_ref(), draft.as_os_str(), "--out".as_ref(), out.as_os_str()]);
+    assert!(success.status.success(), "{}", String::from_utf8_lossy(&success.stderr));
+    let digest = format!("{:x}", Sha256::digest(std::fs::read(&out).unwrap()));
+    assert_eq!(String::from_utf8(success.stdout).unwrap(), format!("FROZEN sha256={digest} path={}\n", out.display()));
+    assert!(!state.exists());
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+}

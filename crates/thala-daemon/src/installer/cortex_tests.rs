@@ -1110,3 +1110,327 @@ fn real_host_restart_after_inventory_removal() {
     assert!(a.writers_can_restart().unwrap().iter().all(|(_, can)| !can));
     assert!(a.verify_absent().unwrap());
 }
+
+#[cfg(unix)]
+#[test]
+fn disabled_wants_are_reconciled_before_removal_and_resume() {
+    use super::cortex_inventory::{
+        build_executable, EntryKind, InventoryEntryRecord, SymlinkIdentityRecord,
+        UserDispositionRecord,
+    };
+    use super::cortex_removal::{plan_removal, RemovalActionRecord, RemovalIdentityRecord};
+    use super::cortex_removal_exec::RemovalJournalPort;
+    use std::os::unix::fs::symlink;
+
+    #[derive(Default)]
+    struct CountGit(Cell<usize>);
+    impl super::cortex_git_exec::GitPort for CountGit {
+        fn ref_oid(&self, _: &Path, _: &str) -> Result<Option<String>, String> {
+            self.0.set(self.0.get() + 1);
+            Err("Git 不應呼叫".into())
+        }
+        fn delete_ref(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn worktrees(&self, _: &Path) -> Result<Vec<String>, String> {
+            unreachable!()
+        }
+        fn heads(&self, _: &Path) -> Result<Vec<(String, String)>, String> {
+            unreachable!()
+        }
+        fn status_empty(&self, _: &Path) -> Result<bool, String> {
+            unreachable!()
+        }
+        fn retained_refs(&self, _: &Path, _: &[String]) -> Result<Vec<String>, String> {
+            unreachable!()
+        }
+        fn stash_count(&self, _: &Path) -> Result<usize, String> {
+            unreachable!()
+        }
+        fn clone_unreachable_count(&self, _: &Path, _: &str) -> Result<usize, String> {
+            unreachable!()
+        }
+        fn main_unreachable_count(&self, _: &Path, _: &str, _: &[String]) -> Result<usize, String> {
+            unreachable!()
+        }
+    }
+    #[derive(Default)]
+    struct CountingJournal {
+        inner: MemoryRemovalJournalRecord,
+        writes: Vec<&'static str>,
+    }
+    impl RemovalJournalPort for CountingJournal {
+        fn intent(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
+            self.inner.intent(id, action)
+        }
+        fn completed(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
+            self.inner.completed(id, action)
+        }
+        fn record_intent(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String> {
+            self.writes.push("intent");
+            self.inner.record_intent(id, action)
+        }
+        fn record_completed(
+            &mut self,
+            id: &str,
+            action: &RemovalActionRecord,
+        ) -> Result<(), String> {
+            self.writes.push("completed");
+            self.inner.record_completed(id, action)
+        }
+        fn record_intent_original(
+            &mut self,
+            id: &str,
+            action: &RemovalActionRecord,
+            original: serde_json::Value,
+        ) -> Result<(), String> {
+            self.inner.record_intent_original(id, action, original)
+        }
+        fn original(
+            &self,
+            id: &str,
+            action: &RemovalActionRecord,
+        ) -> Result<Option<serde_json::Value>, String> {
+            self.inner.original(id, action)
+        }
+    }
+    for service in [false, true] {
+        for scenario in 0..6 {
+            let dir = tempfile::tempdir().unwrap();
+            let base = adapter();
+            let mut a = CortexLegacy {
+                config: base.config,
+                host: base.host,
+                writer: base.writer,
+                journal: base.journal,
+                git: CountGit::default(),
+                tracked: base.tracked,
+                removal_journal: RefCell::new(CountingJournal::default()),
+            };
+            a.config.home = dir.path().to_path_buf();
+            a.host.borrow_mut().mode = 0;
+            a.config.disable_inventory.entries.clear();
+            let kind = if service {
+                DisableEntryKind::UserService {
+                    unit: "x.service".into(),
+                    wants: Some("~/wants".into()),
+                }
+            } else {
+                DisableEntryKind::UserTimer {
+                    unit: "x.timer".into(),
+                    wants: "~/wants".into(),
+                    service: "x.service".into(),
+                }
+            };
+            a.config.disable_inventory.entries.push(DisableEntryRecord {
+                id: "unit".into(),
+                entrypoint: EntrypointDisableRecord::default(),
+                kind,
+            });
+            if scenario != 1 && scenario != 4 && scenario != 5 {
+                let mut j = a.journal.borrow_mut();
+                j.record_intent("unit", "disable", DisableOriginalRecord::None)
+                    .unwrap();
+                j.record_result("unit", "disable", "ok".into()).unwrap();
+            }
+            let kind = if scenario == 3 || scenario == 5 {
+                EntryKind::File
+            } else {
+                EntryKind::Symlink
+            };
+            a.config.inventory.entries.push(InventoryEntryRecord {
+                path: if scenario == 4 { "~/other" } else { "~/wants" }.into(),
+                kind,
+                ownership_evidence: "evidence".into(),
+                users: vec![UserDispositionRecord {
+                    user: "user".into(),
+                    evidence: "disabled".into(),
+                }],
+                expected_identity: "fixed".into(),
+                git_item: None,
+                delete_preconditions: "stopped".into(),
+                removal_step: "10".into(),
+                absence_check: "stat".into(),
+                symlink: (kind == EntryKind::Symlink).then(|| SymlinkIdentityRecord {
+                    link_identity: "fixed".into(),
+                    target: "target".into(),
+                }),
+                children: vec![],
+                entrypoint: None,
+                pending_dependency: None,
+                container: None,
+                vanishes_on_stop: scenario == 5,
+            });
+            let entries = build_executable(&a.config.inventory).unwrap().entries;
+            let steps = plan_removal(&entries, dir.path().to_str().unwrap(), &[]).unwrap();
+            let id = &steps[0].id;
+            a.config.identities.insert(
+                id.clone(),
+                RemovalIdentityRecord {
+                    device: 1,
+                    inode: 1,
+                },
+            );
+            if scenario == 1 || scenario == 2 || scenario == 5 {
+                let mut git_entry = a.config.inventory.entries[0].clone();
+                git_entry.path = "refs/heads/remove".into();
+                git_entry.kind = EntryKind::GitRef;
+                git_entry.symlink = None;
+                git_entry.vanishes_on_stop = false;
+                git_entry.git_item = Some("ref".into());
+                a.config.inventory.entries.push(git_entry);
+                a.config.git.refs.push(super::cortex_git::GitRefRecord {
+                    id: "ref".into(),
+                    common_dir: dir.path().to_str().unwrap().into(),
+                    repo_slug: "test".into(),
+                    ref_name: "refs/heads/remove".into(),
+                    oid: "1".repeat(40),
+                    evidence: "test".into(),
+                });
+            }
+            if scenario == 2 {
+                symlink("target", dir.path().join("wants")).unwrap();
+            }
+            let result = a.remove_all();
+            if scenario == 0 {
+                result.unwrap();
+                let j = a.removal_journal.borrow();
+                assert!(j.intent(id, &RemovalActionRecord::Remove).unwrap());
+                assert!(j.completed(id, &RemovalActionRecord::Remove).unwrap());
+                assert_eq!(j.writes, ["intent", "completed"]);
+                drop(j);
+                assert!(a.verify_absent().unwrap());
+                a.remove_all().unwrap();
+                assert_eq!(a.removal_journal.borrow().writes, ["intent", "completed"]);
+            } else {
+                let error = format!("{:?}", result.unwrap_err());
+                assert_eq!(a.git.0.get(), 0);
+                if scenario == 1 || scenario == 4 || scenario == 5 {
+                    assert!(error.contains("項目意外消失"), "{error}");
+                }
+                if scenario == 2 {
+                    assert!(error.contains("停用已移除的連結重新出現"), "{error}");
+                    assert!(dir.path().join("wants").symlink_metadata().is_ok());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn disabled_wants_reject_git_inventory_kinds_before_git() {
+    use super::cortex_git::{GitCloneRecord, GitWorktreeRecord};
+    use super::cortex_inventory::{EntryKind, InventoryEntryRecord, UserDispositionRecord};
+
+    struct NoGit;
+    impl super::cortex_git_exec::GitPort for NoGit {
+        fn ref_oid(&self, _: &Path, _: &str) -> Result<Option<String>, String> {
+            panic!("Git 被呼叫")
+        }
+        fn delete_ref(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
+            panic!("Git 被呼叫")
+        }
+        fn worktrees(&self, _: &Path) -> Result<Vec<String>, String> {
+            panic!("Git 被呼叫")
+        }
+        fn heads(&self, _: &Path) -> Result<Vec<(String, String)>, String> {
+            panic!("Git 被呼叫")
+        }
+        fn status_empty(&self, _: &Path) -> Result<bool, String> {
+            panic!("Git 被呼叫")
+        }
+        fn retained_refs(&self, _: &Path, _: &[String]) -> Result<Vec<String>, String> {
+            panic!("Git 被呼叫")
+        }
+        fn stash_count(&self, _: &Path) -> Result<usize, String> {
+            panic!("Git 被呼叫")
+        }
+        fn clone_unreachable_count(&self, _: &Path, _: &str) -> Result<usize, String> {
+            panic!("Git 被呼叫")
+        }
+        fn main_unreachable_count(&self, _: &Path, _: &str, _: &[String]) -> Result<usize, String> {
+            panic!("Git 被呼叫")
+        }
+    }
+    for kind in [EntryKind::Worktree, EntryKind::Directory] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = adapter();
+        let mut a = CortexLegacy {
+            config: base.config,
+            host: base.host,
+            writer: base.writer,
+            journal: base.journal,
+            git: NoGit,
+            tracked: base.tracked,
+            removal_journal: base.removal_journal,
+        };
+        a.config.home = dir.path().to_path_buf();
+        a.host.borrow_mut().mode = 0;
+        a.config.disable_inventory.entries.clear();
+        a.config.disable_inventory.entries.push(DisableEntryRecord {
+            id: "unit".into(),
+            entrypoint: EntrypointDisableRecord::default(),
+            kind: DisableEntryKind::UserTimer {
+                unit: "x.timer".into(),
+                wants: "~/wants".into(),
+                service: "x.service".into(),
+            },
+        });
+        let mut journal = a.journal.borrow_mut();
+        journal
+            .record_intent("unit", "disable", DisableOriginalRecord::None)
+            .unwrap();
+        journal
+            .record_result("unit", "disable", "ok".into())
+            .unwrap();
+        drop(journal);
+        a.config.inventory.entries.push(InventoryEntryRecord {
+            path: "~/wants".into(),
+            kind,
+            ownership_evidence: "evidence".into(),
+            users: vec![UserDispositionRecord {
+                user: "user".into(),
+                evidence: "disabled".into(),
+            }],
+            expected_identity: "fixed".into(),
+            git_item: Some("git".into()),
+            delete_preconditions: "stopped".into(),
+            removal_step: "10".into(),
+            absence_check: "stat".into(),
+            symlink: None,
+            children: if kind == EntryKind::Directory {
+                vec!["~/wants/child".into()]
+            } else {
+                vec![]
+            },
+            entrypoint: None,
+            pending_dependency: None,
+            container: None,
+            vanishes_on_stop: false,
+        });
+        let path = dir.path().join("wants").to_str().unwrap().to_owned();
+        if kind == EntryKind::Worktree {
+            a.config.git.worktrees.push(GitWorktreeRecord {
+                id: "git".into(),
+                common_dir: dir.path().to_str().unwrap().into(),
+                path,
+                metadata: "metadata".into(),
+                head_oid: "1".repeat(40),
+                prunable: false,
+                evidence: "test".into(),
+            });
+        } else {
+            a.config.git.clones.push(GitCloneRecord {
+                id: "git".into(),
+                path: path.clone(),
+                common_dir: dir.path().to_str().unwrap().into(),
+                jobs_path: dir.path().to_str().unwrap().into(),
+                field: "worktree".into(),
+                value: path,
+            });
+        }
+        let error = format!("{:?}", a.remove_all().unwrap_err());
+        assert!(error.contains("停用連結種類不是 symlink"), "{error}");
+    }
+}

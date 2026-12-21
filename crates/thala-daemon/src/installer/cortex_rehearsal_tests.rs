@@ -401,7 +401,10 @@ impl super::retire_exec::RetireHostPort for RetireHost {
     }
     fn closed_claims(&mut self) -> Result<Vec<super::retire::ReadbackCandidateRecord>, String> {
         self.calls.borrow_mut().push("closed_claims".into());
-        Ok(vec![])
+        Ok(vec![super::retire::ReadbackCandidateRecord {
+            claim_id: "rehearsal-claim".into(),
+            ship_ref: None,
+        }])
     }
     fn readback(
         &mut self,
@@ -588,6 +591,14 @@ fn rehearsal_full_success() {
         inode(&f.home),
     );
     let metadata = f.repo.join(".git/worktrees");
+    let loose_refs = [
+        f.repo.join(".git/refs/heads/retained"),
+        f.repo.join(".git/refs/tags/retained-tag"),
+    ];
+    let loose_before: Vec<_> = loose_refs
+        .iter()
+        .map(|p| (fs::read(p).unwrap(), inode(p)))
+        .collect();
     let tracked = f.retained_worktree.join("tracked");
     let tracked_before = (fs::read(&tracked).unwrap(), inode(&tracked));
     assert!(
@@ -639,6 +650,11 @@ fn rehearsal_full_success() {
         tracked_before
     );
     assert!(metadata.join("retained-worktree").is_dir());
+    let loose_after: Vec<_> = loose_refs
+        .iter()
+        .map(|p| (fs::read(p).unwrap(), inode(p)))
+        .collect();
+    assert_eq!(loose_after, loose_before);
     assert_eq!(
         git_out(
             &f.home,
@@ -666,8 +682,10 @@ fn rehearsal_full_success() {
         "facts",
         "preserve",
         "closed_claims",
+        "readback",
         "set_restart_no",
         "stop_container",
+        "container_running",
         "switch_consumers",
     ] {
         cursor += calls[cursor..]

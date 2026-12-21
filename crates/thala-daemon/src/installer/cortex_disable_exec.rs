@@ -569,7 +569,7 @@ impl HostOpsPort for SystemHostOpsPort {
     fn unit(&mut self, unit: &str, wants: Option<&str>) -> Result<HostUnitRecord, String> {
         let output = self.systemctl(&[
             "show",
-            "--property=UnitFileState",
+            "--property=UnitFileState,LoadState",
             "--property=ActiveState",
             "--property=MainPID",
             "--",
@@ -599,7 +599,11 @@ impl HostOpsPort for SystemHostOpsPort {
             .transpose()?;
         Ok(HostUnitRecord {
             facts: super::cortex_disable::UnitFacts {
-                unit_file_state: get("UnitFileState")?.into(),
+                unit_file_state: if fields.get("LoadState") == Some(&"not-found") {
+                    "not-found".into()
+                } else {
+                    get("UnitFileState")?.into()
+                },
                 active_state: get("ActiveState")?.into(),
                 wants_exists,
             },

@@ -991,3 +991,119 @@ fn mixed_git_and_inventory_removal_preserves_unlisted_items() {
         1
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restart_checks_absent_copy_and_configured_process_marker() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let mut a = adapter();
+    a.config.home = temp.path().into();
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut bytes)
+        .unwrap();
+    let marker = format!(
+        "{:032x}",
+        u128::from_ne_bytes(bytes[..16].try_into().unwrap())
+    );
+    a.config.disable_inventory.cortex_command_marker = marker.clone();
+    a.config.disable_inventory.legacy_command_fragments = vec![format!(
+        "{:032x}",
+        u128::from_ne_bytes(bytes[16..].try_into().unwrap())
+    )];
+    let copy = temp.path().join("copy");
+    std::fs::write(&copy, b"fixture").unwrap();
+    a.host.borrow_mut().mode = 0;
+    assert!(!a.writers_can_restart().unwrap()[0].1);
+    a.host.borrow_mut().mode = 0o755;
+    assert!(a.writers_can_restart().unwrap()[0].1);
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    assert!(!a.writers_can_restart().unwrap()[0].1);
+    a.host.borrow_mut().processes.push(HostProcessRecord {
+        pid: 42,
+        uid: 0,
+        command_line: marker,
+        started_ticks: 1,
+        started_unix: 200,
+    });
+    assert!(a
+        .writers_can_restart()
+        .unwrap()
+        .iter()
+        .any(|(id, v)| id == "pid:42" && *v));
+    a.host.borrow_mut().processes[0].command_line = "unrelated".into();
+    assert_eq!(a.writers_can_restart().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn real_host_restart_after_inventory_removal() {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut bytes)
+        .unwrap();
+    let marker = format!(
+        "{:032x}",
+        u128::from_ne_bytes(bytes[..16].try_into().unwrap())
+    );
+    let fragment = format!(
+        "{:032x}",
+        u128::from_ne_bytes(bytes[16..].try_into().unwrap())
+    );
+    let script = temp.path().join("systemctl");
+    std::fs::write(&script, "#!/bin/sh\nprintf 'LoadState=not-found\\nUnitFileState=\\nActiveState=inactive\\nMainPID=0\\n'\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let old = adapter();
+    let mut config = old.config;
+    config.home = temp.path().into();
+    config.disable_inventory.cortex_command_marker = marker;
+    config.disable_inventory.legacy_command_fragments = vec![fragment];
+    let entrypoint = config.disable_inventory.entries[0].entrypoint.clone();
+    config.disable_inventory.entries.push(DisableEntryRecord {
+        id: "timer".into(),
+        entrypoint: entrypoint.clone(),
+        kind: DisableEntryKind::UserTimer {
+            unit: "fixture.timer".into(),
+            wants: "~/timer-wants".into(),
+            service: "fixture.service".into(),
+        },
+    });
+    config.disable_inventory.entries.push(DisableEntryRecord {
+        id: "service".into(),
+        entrypoint,
+        kind: DisableEntryKind::UserService {
+            unit: "fixture.service".into(),
+            wants: None,
+        },
+    });
+    let a = CortexLegacy {
+        config,
+        host: RefCell::new(SystemHostOpsPort::new(
+            &script,
+            temp.path(),
+            vec![temp.path().into()],
+        )),
+        writer: old.writer,
+        journal: old.journal,
+        git: old.git,
+        tracked: old.tracked,
+        removal_journal: old.removal_journal,
+    };
+    let copy = temp.path().join("copy");
+    std::fs::write(&copy, b"fixture").unwrap();
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0)).unwrap();
+    assert!(a.writers_can_restart().unwrap().iter().all(|(_, can)| !can));
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(a.writers_can_restart().unwrap()[0].1);
+    std::fs::remove_file(&copy).unwrap();
+    assert!(a.writers_can_restart().unwrap().iter().all(|(_, can)| !can));
+    assert!(a.verify_absent().unwrap());
+}

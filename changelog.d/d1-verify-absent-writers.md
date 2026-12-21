@@ -1,0 +1,1 @@
+- 修正 Cortex 清冊項目刪除後的 writer 重啟判斷與 systemd unit 缺席處理。

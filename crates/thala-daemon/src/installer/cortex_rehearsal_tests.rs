@@ -1,6 +1,6 @@
 //! Cortex 交接演練的隔離測試資料。
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,6 +14,8 @@ struct Fixture {
     retained_worktree: PathBuf,
     marker: String,
     legacy_fragment: String,
+    systemctl: PathBuf,
+    python: PathBuf,
 }
 
 fn git(home: &Path, repo: &Path, args: &[&str]) {
@@ -83,6 +85,27 @@ fn fixture(dir: &Path) -> Fixture {
             retained_worktree.to_str().unwrap(),
         ],
     );
+    let systemctl = dir.join("systemctl");
+    fs::write(
+        &systemctl,
+        r##"#!/bin/sh
+case "$2" in
+  show)
+    if [ -f "${0%/*}/service-disabled" ]; then
+      printf 'UnitFileState=disabled\nActiveState=inactive\nMainPID=0\n'
+    else
+      printf 'UnitFileState=enabled\nActiveState=active\nMainPID=0\n'
+    fi ;;
+  disable) : > "${0%/*}/service-disabled" ;;
+  *) exit 1 ;;
+esac
+"##,
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+    let python = dir.join("python");
+    fs::write(&python, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
     Fixture {
         home,
         roots,
@@ -93,6 +116,8 @@ fn fixture(dir: &Path) -> Fixture {
         retained_worktree,
         marker: super::host::nonce(),
         legacy_fragment: super::host::nonce(),
+        systemctl,
+        python,
     }
 }
 
@@ -119,6 +144,27 @@ fn fixture_keeps_listed_and_retained_items_separate() {
     assert!(writer.list_pids().unwrap().is_empty());
     assert!(writer.list_units(false).unwrap().is_empty());
     assert!(writer.list_units(true).unwrap().is_empty());
+    let status = Command::new(&f.systemctl)
+        .args(["--user", "show"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(String::from_utf8(status.stdout)
+        .unwrap()
+        .contains("ActiveState=active"));
+    assert!(Command::new(&f.systemctl)
+        .args(["--user", "disable"])
+        .status()
+        .unwrap()
+        .success());
+    let status = Command::new(&f.systemctl)
+        .args(["--user", "show"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8(status.stdout)
+        .unwrap()
+        .contains("ActiveState=inactive"));
+    assert!(!Command::new(&f.python).status().unwrap().success());
     assert_ne!(f.marker, f.legacy_fragment);
     for value in [&f.marker, &f.legacy_fragment] {
         assert!(value.len() >= 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()));

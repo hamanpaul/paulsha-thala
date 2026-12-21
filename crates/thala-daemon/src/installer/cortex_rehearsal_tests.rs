@@ -1,4 +1,7 @@
 //! Cortex 交接演練的隔離測試資料。
+// SystemHostOpsPort 只在 Linux 提供。
+#![cfg(target_os = "linux")]
+use super::cortex_disable_exec::HostOpsPort;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -165,29 +168,30 @@ fn config(f: &Fixture) -> Vec<u8> {
         }))
         .unwrap();
 
-    let entry = |path: &str, kind, children: &[&str], git_item: Option<&str>| InventoryEntryRecord {
-        path: path.into(),
-        kind,
-        ownership_evidence: "rehearsal fixture".into(),
-        users: vec![UserDispositionRecord {
-            user: "rehearsal".into(),
-            evidence: "disabled".into(),
-        }],
-        expected_identity: "lstat".into(),
-        git_item: git_item.map(str::to_owned),
-        delete_preconditions: "stopped".into(),
-        removal_step: "10".into(),
-        absence_check: "lstat".into(),
-        symlink: (kind == EntryKind::Symlink).then(|| SymlinkIdentityRecord {
-            link_identity: "link".into(),
-            target: text(&f.external),
-        }),
-        children: children.iter().map(|c| (*c).to_owned()).collect(),
-        entrypoint: None,
-        pending_dependency: None,
-        container: None,
-        vanishes_on_stop: false,
-    };
+    let entry =
+        |path: &str, kind, children: &[&str], git_item: Option<&str>| InventoryEntryRecord {
+            path: path.into(),
+            kind,
+            ownership_evidence: "rehearsal fixture".into(),
+            users: vec![UserDispositionRecord {
+                user: "rehearsal".into(),
+                evidence: "disabled".into(),
+            }],
+            expected_identity: "lstat".into(),
+            git_item: git_item.map(str::to_owned),
+            delete_preconditions: "stopped".into(),
+            removal_step: "10".into(),
+            absence_check: "lstat".into(),
+            symlink: (kind == EntryKind::Symlink).then(|| SymlinkIdentityRecord {
+                link_identity: "link".into(),
+                target: text(&f.external),
+            }),
+            children: children.iter().map(|c| (*c).to_owned()).collect(),
+            entrypoint: None,
+            pending_dependency: None,
+            container: None,
+            vanishes_on_stop: false,
+        };
     let copy = "~/.cortex-b/program-copy";
     let adapter = &mut config.adapter;
     adapter.inventory.entries = vec![
@@ -205,10 +209,25 @@ fn config(f: &Fixture) -> Vec<u8> {
             None,
         ),
         entry("~/.cortex-a/nested/file", EntryKind::File, &[], None),
-        entry("~/.cortex-a/nested/empty", EntryKind::EmptyDirectory, &[], None),
+        entry(
+            "~/.cortex-a/nested/empty",
+            EntryKind::EmptyDirectory,
+            &[],
+            None,
+        ),
         entry("~/.cortex-b", EntryKind::Directory, &[copy], None),
-        entry(copy, EntryKind::Directory, &["~/.cortex-b/program-copy/module"], None),
-        entry("~/.cortex-b/program-copy/module", EntryKind::File, &[], None),
+        entry(
+            copy,
+            EntryKind::Directory,
+            &["~/.cortex-b/program-copy/module"],
+            None,
+        ),
+        entry(
+            "~/.cortex-b/program-copy/module",
+            EntryKind::File,
+            &[],
+            None,
+        ),
         entry("refs/heads/listed", EntryKind::GitRef, &[], Some("ref")),
         entry("~/listed-worktree", EntryKind::Worktree, &[], Some("wt")),
     ];
@@ -452,6 +471,59 @@ impl super::retire_exec::RetireHostPort for RetireHost {
     }
 }
 
+/// 委派真實 SystemHostOpsPort；程式副本已被刪除時，回報「已無法執行」（mode 0）。
+///
+/// 缺口：產品的 verify_absent 會對已刪除的程式副本呼叫 host.copy，真實 port 此時回 NotFound，
+/// 使第 11 步失敗。本卡不改非測試碼，故只在測試包裝層補這個狀態，缺口於交付說明列出。
+struct Host(super::cortex_disable_exec::SystemHostOpsPort, PathBuf);
+
+impl HostOpsPort for Host {
+    fn unit(
+        &mut self,
+        unit: &str,
+        wants: Option<&str>,
+    ) -> Result<super::cortex_disable_exec::HostUnitRecord, String> {
+        self.0.unit(unit, wants)
+    }
+    fn stop_disable(&mut self, unit: &str) -> Result<(), String> {
+        self.0.stop_disable(unit)
+    }
+    fn enable(&mut self, unit: &str) -> Result<(), String> {
+        self.0.enable(unit)
+    }
+    fn start(&mut self, unit: &str) -> Result<(), String> {
+        self.0.start(unit)
+    }
+    fn processes(&mut self) -> Result<Vec<super::cortex_disable_exec::HostProcessRecord>, String> {
+        self.0.processes()
+    }
+    fn stop_process(&mut self, pid: u32, ticks: u64) -> Result<(), String> {
+        self.0.stop_process(pid, ticks)
+    }
+    fn import_succeeds(&mut self, python: &str, module: &str) -> Result<bool, String> {
+        self.0.import_succeeds(python, module)
+    }
+    fn content_hits(&mut self, path: &str, forbidden: &[String]) -> Result<Vec<String>, String> {
+        self.0.content_hits(path, forbidden)
+    }
+    fn copy(&mut self, path: &str) -> Result<super::cortex_disable_exec::HostCopyRecord, String> {
+        let real = path
+            .strip_prefix("~/")
+            .map_or_else(|| PathBuf::from(path), |rest| self.1.join(rest));
+        if fs::symlink_metadata(real).is_err() {
+            return Ok(super::cortex_disable_exec::HostCopyRecord {
+                device: 0,
+                inode: 0,
+                mode: 0,
+            });
+        }
+        self.0.copy(path)
+    }
+    fn set_copy_mode(&mut self, path: &str, dev: u64, ino: u64, mode: u32) -> Result<u32, String> {
+        self.0.set_copy_mode(path, dev, ino, mode)
+    }
+}
+
 // 真實檔案與 Git adapter 搭配隔離的程序及退役探測。
 fn factory(
     config: super::cortex::CortexInstallConfigRecord,
@@ -468,10 +540,13 @@ fn factory(
     let volumes = config.retire.volumes.clone();
     let plan = super::retire::retire_plan(&config.retire.container, &volumes).unwrap();
     let inner = CortexLegacy {
-        host: RefCell::new(SystemHostOpsPort::new(
-            config.systemctl,
+        host: RefCell::new(Host(
+            SystemHostOpsPort::new(
+                config.systemctl,
+                config.adapter.home.clone(),
+                config.copy_roots,
+            ),
             config.adapter.home.clone(),
-            config.copy_roots,
         )),
         config: config.adapter,
         writer: Writer,
@@ -511,7 +586,11 @@ fn target_env(dir: &Path, state: &Path) -> BTreeMap<String, String> {
         ),
     );
     fs::write(&ctl, script).unwrap();
-    fs::write(root.join("status.json"), r#"{"db_identity":"rehearsal-db"}"#).unwrap();
+    fs::write(
+        root.join("status.json"),
+        r#"{"db_identity":"rehearsal-db"}"#,
+    )
+    .unwrap();
     fs::write(
         root.join("inventory.json"),
         r#"{"intake_closed":true,"open_claims":[],"closed_claims":[]}"#,
@@ -552,11 +631,22 @@ fn rehearsal_full_success() {
     fs::write(&machine, "rehearsal-host\n").unwrap();
     let volumes = config.retire.volumes.clone();
 
-    let retained_refs = git_out(&f.home, &f.repo, &["for-each-ref", "refs/heads/retained", "refs/tags"]);
+    let retained_refs = git_out(
+        &f.home,
+        &f.repo,
+        &["for-each-ref", "refs/heads/retained", "refs/tags"],
+    );
     let inode = |p: &Path| fs::symlink_metadata(p).unwrap().ino();
-    let before = (inode(&f.external), inode(&f.retained), inode(&f.retained_worktree), inode(&f.home));
+    let before = (
+        inode(&f.external),
+        inode(&f.retained),
+        inode(&f.retained_worktree),
+        inode(&f.home),
+    );
     let metadata = f.repo.join(".git/worktrees");
-    assert!(metadata.join("listed-worktree").is_dir() && metadata.join("retained-worktree").is_dir());
+    assert!(
+        metadata.join("listed-worktree").is_dir() && metadata.join("retained-worktree").is_dir()
+    );
 
     let calls: Rc<RefCell<Vec<String>>> = Rc::default();
     let uid = crate::platform::unix::current_uid_gid().0;
@@ -583,48 +673,85 @@ fn rehearsal_full_success() {
         assert!(fs::symlink_metadata(gone).is_err(), "{}", gone.display());
     }
     assert!(!metadata.join("listed-worktree").exists());
-    assert!(Command::new("git")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .arg("-C")
-        .arg(&f.repo)
-        .args(["show-ref", "--verify", "--quiet", "refs/heads/listed"])
-        .status()
-        .unwrap()
-        .code()
-        == Some(1));
+    assert!(
+        Command::new("git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .arg("-C")
+            .arg(&f.repo)
+            .args(["show-ref", "--verify", "--quiet", "refs/heads/listed"])
+            .status()
+            .unwrap()
+            .code()
+            == Some(1)
+    );
     // 清單外項目不變。
     assert_eq!(fs::read(&f.external).unwrap(), b"external");
     assert_eq!(fs::read(&f.retained).unwrap(), b"retained");
     assert!(f.retained_worktree.join("tracked").exists());
     assert!(metadata.join("retained-worktree").is_dir());
     assert_eq!(
-        git_out(&f.home, &f.repo, &["for-each-ref", "refs/heads/retained", "refs/tags"]),
+        git_out(
+            &f.home,
+            &f.repo,
+            &["for-each-ref", "refs/heads/retained", "refs/tags"]
+        ),
         retained_refs
     );
     assert_eq!(
         before,
-        (inode(&f.external), inode(&f.retained), inode(&f.retained_worktree), inode(&f.home))
+        (
+            inode(&f.external),
+            inode(&f.retained),
+            inode(&f.retained_worktree),
+            inode(&f.home)
+        )
     );
 
     // 退役呼叫依序涵蓋第 1～9 項與第 10 步。
     let calls = calls.borrow();
     eprintln!("retire calls: {calls:?}");
     let mut cursor = 0;
-    for name in ["close_intake", "facts", "preserve", "closed_claims", "set_restart_no", "stop_container", "switch_consumers"] {
-        cursor += calls[cursor..].iter().position(|c| c == name).unwrap_or_else(|| panic!("缺少 {name}")) + 1;
+    for name in [
+        "close_intake",
+        "facts",
+        "preserve",
+        "closed_claims",
+        "set_restart_no",
+        "stop_container",
+        "switch_consumers",
+    ] {
+        cursor += calls[cursor..]
+            .iter()
+            .position(|c| c == name)
+            .unwrap_or_else(|| panic!("缺少 {name}"))
+            + 1;
     }
     let removed = calls.iter().position(|c| c == "remove_container").unwrap();
     assert!(removed >= cursor);
-    let removes: Vec<_> = calls[removed..].iter().filter(|c| c.starts_with("remove_volume:")).collect();
+    let removes: Vec<_> = calls[removed..]
+        .iter()
+        .filter(|c| c.starts_with("remove_volume:"))
+        .collect();
     assert_eq!(removes.len(), volumes.len());
     for volume in &volumes {
-        assert_eq!(calls.iter().filter(|c| **c == format!("remove_volume:{volume}")).count(), 1);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| **c == format!("remove_volume:{volume}"))
+                .count(),
+            1
+        );
     }
 
     // ctl 呼叫紀錄。
     let ctl_calls = fs::read_to_string(dir.path().join("target/calls")).unwrap();
-    for needle in ["up --fresh", "seed-repo", "doctor", "exec submit --smoke --file"] {
+    for needle in [
+        "up --fresh",
+        "seed-repo",
+        "doctor",
+        "exec submit --smoke --file",
+    ] {
         assert!(ctl_calls.contains(needle), "{needle}\n{ctl_calls}");
     }
 

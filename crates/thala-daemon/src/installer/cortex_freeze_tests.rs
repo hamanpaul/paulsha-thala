@@ -177,7 +177,30 @@ fn freezes_git_paths_under_home_and_checks_observed_oids() {
     let draft = dir.path().join("draft");
     let out = dir.path().join("out");
     std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
+    fn snapshot(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        fn collect(root: &std::path::Path, path: &std::path::Path, result: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>) {
+            for child in std::fs::read_dir(path).unwrap() {
+                let child = child.unwrap().path();
+                let relative = child.strip_prefix(root).unwrap().to_path_buf();
+                let meta = std::fs::symlink_metadata(&child).unwrap();
+                let value = if meta.is_symlink() {
+                    std::fs::read_link(&child).unwrap().to_string_lossy().as_bytes().to_vec()
+                } else if meta.is_dir() {
+                    collect(root, &child, result);
+                    Vec::new()
+                } else {
+                    std::fs::read(&child).unwrap()
+                };
+                result.insert(relative, value);
+            }
+        }
+        let mut result = std::collections::BTreeMap::new();
+        collect(root, root, &mut result);
+        result
+    }
+    let before = snapshot(&home);
     freeze(&draft, &out).unwrap();
+    assert_eq!(snapshot(&home), before);
     let result: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
     assert_eq!(result["adapter"]["git"]["refs"][0]["oid"], oid);
     assert_eq!(result["adapter"]["git"]["worktrees"][0]["head_oid"], oid);

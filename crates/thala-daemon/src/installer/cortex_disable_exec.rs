@@ -125,7 +125,7 @@ pub fn verify_disabled(
     Ok(observe_disabled(inventory, host, probes)?.0)
 }
 
-fn observe_disabled(
+pub(in crate::installer) fn observe_disabled(
     inventory: &super::cortex_disable::DisableInventoryRecord,
     host: &mut impl HostOpsPort,
     probes: &HashMap<String, (String, String)>,

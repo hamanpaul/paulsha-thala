@@ -1087,7 +1087,7 @@ fn real_host_restart_after_inventory_removal() {
             wants: None,
         },
     });
-    let a = CortexLegacy {
+    let mut a = CortexLegacy {
         config,
         host: RefCell::new(SystemHostOpsPort::new(
             &script,
@@ -1109,6 +1109,14 @@ fn real_host_restart_after_inventory_removal() {
     std::fs::remove_file(&copy).unwrap();
     assert!(a.writers_can_restart().unwrap().iter().all(|(_, can)| !can));
     assert!(a.verify_absent().unwrap());
+    if let DisableEntryKind::ProgramCopy { path, .. } =
+        &mut a.config.disable_inventory.entries[0].kind
+    {
+        *path = "relative-copy".into();
+    } else {
+        panic!("清冊缺少 program copy");
+    }
+    assert!(a.writers_can_restart().is_err());
 }
 
 #[cfg(unix)]

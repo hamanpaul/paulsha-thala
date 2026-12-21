@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "handoff.rs"]
+pub(super) mod handoff;
+
 use super::*;
 use clap::{Parser, Subcommand};
 use serde::{de::DeserializeOwned, Serialize};
@@ -1174,7 +1178,7 @@ fn run_cli_inner(
             if state != expected {
                 return Err("state 路徑與綁定不符".into());
             }
-            super::handoff::read_marker(&state)
+            handoff::read_marker(&state)
         })();
         return match result {
             Ok(marker) => {

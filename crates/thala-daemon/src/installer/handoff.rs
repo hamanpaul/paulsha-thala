@@ -5,7 +5,7 @@ use std::path::{Component, Path};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct HandoffEvidenceRecord {
+pub(in crate::installer) struct HandoffEvidenceRecord {
     schema_version: u32,
     entries: Vec<HandoffEvidenceEntry>,
 }
@@ -22,19 +22,19 @@ struct HandoffEvidenceEntry {
 }
 
 #[derive(Debug)]
-pub(super) struct EvidenceVerification {
+pub(in crate::installer) struct EvidenceVerification {
     pub evidence_manifest_sha256: String,
 }
 
 #[derive(Debug)]
-pub(super) struct EvidenceError {
+pub(in crate::installer) struct EvidenceError {
     pub condition: String,
     pub reason: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct HandoffMarkerRecord {
+pub(in crate::installer) struct HandoffMarkerRecord {
     schema_version: u32,
     written_at: String,
     installer_run_label: String,
@@ -45,7 +45,9 @@ pub(super) struct HandoffMarkerRecord {
     evidence_manifest_sha256: String,
 }
 
-pub(super) fn read_marker(state_dir: &Path) -> Result<Option<HandoffMarkerRecord>, String> {
+pub(in crate::installer) fn read_marker(
+    state_dir: &Path,
+) -> Result<Option<HandoffMarkerRecord>, String> {
     let bytes = match fs::read(state_dir.join("handoff-marker.json")) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -60,7 +62,7 @@ pub(super) fn read_marker(state_dir: &Path) -> Result<Option<HandoffMarkerRecord
     Ok(Some(marker))
 }
 
-pub(super) fn verify_evidence(
+pub(in crate::installer) fn verify_evidence(
     state_dir: &Path,
     expected_artifact_sha256: &str,
 ) -> Result<EvidenceVerification, Vec<EvidenceError>> {

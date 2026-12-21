@@ -1003,10 +1003,91 @@ fn disabled_wants_are_reconciled_before_removal_and_resume() {
     use super::cortex_removal_exec::RemovalJournalPort;
     use std::os::unix::fs::symlink;
 
+    #[derive(Default)]
+    struct CountGit(Cell<usize>);
+    impl super::cortex_git_exec::GitPort for CountGit {
+        fn ref_oid(&self, _: &Path, _: &str) -> Result<Option<String>, String> {
+            self.0.set(self.0.get() + 1);
+            Err("Git 不應呼叫".into())
+        }
+        fn delete_ref(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn worktrees(&self, _: &Path) -> Result<Vec<String>, String> {
+            unreachable!()
+        }
+        fn heads(&self, _: &Path) -> Result<Vec<(String, String)>, String> {
+            unreachable!()
+        }
+        fn status_empty(&self, _: &Path) -> Result<bool, String> {
+            unreachable!()
+        }
+        fn retained_refs(&self, _: &Path, _: &[String]) -> Result<Vec<String>, String> {
+            unreachable!()
+        }
+        fn stash_count(&self, _: &Path) -> Result<usize, String> {
+            unreachable!()
+        }
+        fn clone_unreachable_count(&self, _: &Path, _: &str) -> Result<usize, String> {
+            unreachable!()
+        }
+        fn main_unreachable_count(&self, _: &Path, _: &str, _: &[String]) -> Result<usize, String> {
+            unreachable!()
+        }
+    }
+    #[derive(Default)]
+    struct CountingJournal {
+        inner: MemoryRemovalJournalRecord,
+        writes: Vec<&'static str>,
+    }
+    impl RemovalJournalPort for CountingJournal {
+        fn intent(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
+            self.inner.intent(id, action)
+        }
+        fn completed(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
+            self.inner.completed(id, action)
+        }
+        fn record_intent(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String> {
+            self.writes.push("intent");
+            self.inner.record_intent(id, action)
+        }
+        fn record_completed(
+            &mut self,
+            id: &str,
+            action: &RemovalActionRecord,
+        ) -> Result<(), String> {
+            self.writes.push("completed");
+            self.inner.record_completed(id, action)
+        }
+        fn record_intent_original(
+            &mut self,
+            id: &str,
+            action: &RemovalActionRecord,
+            original: serde_json::Value,
+        ) -> Result<(), String> {
+            self.inner.record_intent_original(id, action, original)
+        }
+        fn original(
+            &self,
+            id: &str,
+            action: &RemovalActionRecord,
+        ) -> Result<Option<serde_json::Value>, String> {
+            self.inner.original(id, action)
+        }
+    }
     for service in [false, true] {
         for scenario in 0..5 {
             let dir = tempfile::tempdir().unwrap();
-            let mut a = adapter();
+            let base = adapter();
+            let mut a = CortexLegacy {
+                config: base.config,
+                host: base.host,
+                writer: base.writer,
+                journal: base.journal,
+                git: CountGit::default(),
+                tracked: base.tracked,
+                removal_journal: RefCell::new(CountingJournal::default()),
+            };
             a.config.home = dir.path().to_path_buf();
             a.host.borrow_mut().mode = 0;
             a.config.disable_inventory.entries.clear();
@@ -1071,6 +1152,22 @@ fn disabled_wants_are_reconciled_before_removal_and_resume() {
                     inode: 1,
                 },
             );
+            if scenario == 1 || scenario == 2 {
+                let mut git_entry = a.config.inventory.entries[0].clone();
+                git_entry.path = "refs/heads/remove".into();
+                git_entry.kind = EntryKind::GitRef;
+                git_entry.symlink = None;
+                git_entry.git_item = Some("ref".into());
+                a.config.inventory.entries.push(git_entry);
+                a.config.git.refs.push(super::cortex_git::GitRefRecord {
+                    id: "ref".into(),
+                    common_dir: dir.path().to_str().unwrap().into(),
+                    repo_slug: "test".into(),
+                    ref_name: "refs/heads/remove".into(),
+                    oid: "1".repeat(40),
+                    evidence: "test".into(),
+                });
+            }
             if scenario == 2 {
                 symlink("target", dir.path().join("wants")).unwrap();
             }
@@ -1080,11 +1177,14 @@ fn disabled_wants_are_reconciled_before_removal_and_resume() {
                 let j = a.removal_journal.borrow();
                 assert!(j.intent(id, &RemovalActionRecord::Remove).unwrap());
                 assert!(j.completed(id, &RemovalActionRecord::Remove).unwrap());
+                assert_eq!(j.writes, ["intent", "completed"]);
                 drop(j);
                 assert!(a.verify_absent().unwrap());
                 a.remove_all().unwrap();
+                assert_eq!(a.removal_journal.borrow().writes, ["intent", "completed"]);
             } else {
                 let error = format!("{:?}", result.unwrap_err());
+                assert_eq!(a.git.0.get(), 0);
                 if scenario == 1 || scenario == 4 {
                     assert!(error.contains("項目意外消失"), "{error}");
                 }

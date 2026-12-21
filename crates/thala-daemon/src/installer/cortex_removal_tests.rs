@@ -28,6 +28,7 @@ fn entry(path: &str, kind: EntryKind) -> InventoryEntryRecord {
         pending_dependency: None,
         container: None,
         vanishes_on_stop: false,
+        rewritten_until_stop: false,
     }
 }
 fn observation(kind: EntryKind) -> RemovalObservationRecord {
@@ -344,4 +345,62 @@ fn worktree_cannot_be_planned_as_a_file() {
     worktree.git_item = Some("repo@oid".into());
     let valid = validate_entry(&worktree).unwrap();
     assert!(plan_removal(&[valid], "/synthetic", &[]).is_err());
+}
+
+#[test]
+fn rewritten_file_requires_confirmed_shutdown_and_preserves_checks() {
+    let mut value = serde_json::to_value(entry("~/file", EntryKind::File)).unwrap();
+    value["rewritten_until_stop"] = true.into();
+    let file: InventoryEntryRecord = serde_json::from_value(value).unwrap();
+    let mut obs = observation(EntryKind::File);
+    obs.inode = Some(3);
+    assert_eq!(
+        judge(&file, &obs, false, false, true).unwrap(),
+        RemovalJudgmentRecord::Continue
+    );
+    assert!(matches!(
+        judge(&file, &obs, false, false, false).unwrap(),
+        RemovalJudgmentRecord::Stop(_)
+    ));
+    obs.device = Some(9);
+    assert!(matches!(
+        judge(&file, &obs, false, false, true).unwrap(),
+        RemovalJudgmentRecord::Stop(_)
+    ));
+    obs.device = Some(1);
+    obs.kind = Some(EntryKind::Symlink);
+    assert!(matches!(
+        judge(&file, &obs, false, false, true).unwrap(),
+        RemovalJudgmentRecord::Stop(_)
+    ));
+    obs.kind = Some(EntryKind::File);
+    obs.nlink = Some(2);
+    assert!(matches!(
+        judge(&file, &obs, false, false, true).unwrap(),
+        RemovalJudgmentRecord::Stop(_)
+    ));
+    obs.nlink = Some(1);
+    assert!(matches!(
+        judge(&entry("~/file", EntryKind::File), &obs, false, false, true).unwrap(),
+        RemovalJudgmentRecord::Stop(_)
+    ));
+}
+
+#[test]
+fn legacy_serialization_and_plan_id_are_unchanged() {
+    use sha2::{Digest, Sha256};
+    let item = entry("~/file", EntryKind::File);
+    let mut legacy = serde_json::to_value(&item).unwrap();
+    assert!(legacy.get("rewritten_until_stop").is_none());
+    let bytes = serde_json::to_vec(&legacy).unwrap();
+    let id = format!("{:x}", Sha256::digest(&bytes));
+    let parsed: InventoryEntryRecord = serde_json::from_value(legacy.take()).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&serde_json::to_value(&parsed).unwrap()).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        plan_removal(&[validate_entry(&parsed).unwrap()], "/synthetic", &[]).unwrap()[0].id,
+        id
+    );
 }

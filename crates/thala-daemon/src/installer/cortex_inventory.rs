@@ -113,6 +113,8 @@ pub struct InventoryEntryRecord {
     pub container: Option<ContainerRecord>,
     #[serde(default)]
     pub vanishes_on_stop: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewritten_until_stop: bool,
 }
 
 /// 掃描中找到、但無法歸入已知項目的事實；不得省略。
@@ -340,6 +342,9 @@ pub fn validate_entry(
     if entry.vanishes_on_stop && !matches!(entry.kind, EntryKind::File | EntryKind::Socket) {
         why.push(RejectionReason::InvalidEntryFields);
     }
+    if entry.rewritten_until_stop && entry.kind != EntryKind::File {
+        why.push(RejectionReason::InvalidEntryFields);
+    }
     if (entry.kind == EntryKind::Socket && (!entry.children.is_empty() || entry.symlink.is_some()))
         || (entry.kind == EntryKind::EmptyDirectory && !entry.children.is_empty())
     {
@@ -503,6 +508,7 @@ mod tests {
             pending_dependency: None,
             container: None,
             vanishes_on_stop: false,
+            rewritten_until_stop: false,
         }
     }
     fn doc(entries: Vec<InventoryEntryRecord>) -> InventoryDocumentRecord {
@@ -897,5 +903,23 @@ mod tests {
         v["entries"][0]["container"] =
             serde_json::json!({"kind":"repo_untracked", "root":"~/x", "name":"x", "unknown":true});
         assert!(serde_json::from_value::<InventoryDocumentRecord>(v).is_err());
+    }
+    #[test]
+    fn rewritten_flag_only_accepts_files_and_preserves_legacy_json() {
+        let original = file("~/x/legacy");
+        let bytes = serde_json::to_vec(&original).unwrap();
+        assert!(!String::from_utf8(bytes.clone())
+            .unwrap()
+            .contains("rewritten_until_stop"));
+        let parsed: InventoryEntryRecord = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&parsed).unwrap(), bytes);
+        for kind in [EntryKind::Directory, EntryKind::Symlink, EntryKind::Socket] {
+            let mut item = file("~/x/item");
+            item.kind = kind;
+            item.rewritten_until_stop = true;
+            assert!(validate_entry(&item)
+                .unwrap_err()
+                .contains(&RejectionReason::InvalidEntryFields));
+        }
     }
 }

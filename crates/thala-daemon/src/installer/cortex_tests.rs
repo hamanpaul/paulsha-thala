@@ -451,6 +451,7 @@ fn git_ref_inventory_is_verified_by_git_not_filesystem() {
         pending_dependency: None,
         container: None,
         vanishes_on_stop: false,
+        rewritten_until_stop: false,
     });
     a.config.git.refs.push(GitRefRecord {
         id: "ref".into(),
@@ -534,6 +535,7 @@ fn removal_requires_stopped_writers_and_frozen_identity() {
         pending_dependency: None,
         container: None,
         vanishes_on_stop: false,
+        rewritten_until_stop: false,
     });
     assert!(a.remove_all().is_err());
     assert!(file.exists());
@@ -592,6 +594,7 @@ fn worktree_path_must_be_absent_after_registration_disappears() {
         pending_dependency: None,
         container: None,
         vanishes_on_stop: false,
+        rewritten_until_stop: false,
     });
     assert!(!a.verify_absent().unwrap());
     std::fs::remove_dir(&path).unwrap();
@@ -632,6 +635,7 @@ fn clone_mismatch_stops_before_any_mutation() {
         pending_dependency: None,
         container: None,
         vanishes_on_stop: false,
+        rewritten_until_stop: false,
     });
     a.config.git.clones.push(GitCloneRecord {
         id: "clone".into(),
@@ -682,6 +686,7 @@ fn removal_refuses_unconfirmed_shutdown_without_mutation() {
             pending_dependency: None,
             container: None,
             vanishes_on_stop: false,
+            rewritten_until_stop: false,
         });
     a.writer.remaining.set(usize::MAX);
     assert!(a.remove_all().is_err());
@@ -757,6 +762,7 @@ fn git_ref_inventory_rejects_missing_and_mismatched_records() {
         pending_dependency: None,
         container: None,
         vanishes_on_stop: false,
+        rewritten_until_stop: false,
     });
     a.config.git.refs.push(GitRefRecord {
         id: "ref".into(),
@@ -913,6 +919,7 @@ fn mixed_git_and_inventory_removal_preserves_unlisted_items() {
             pending_dependency: None,
             container: None,
             vanishes_on_stop: false,
+            rewritten_until_stop: false,
         };
     a.config.inventory.entries = vec![
         entry(
@@ -1142,6 +1149,7 @@ fn disabled_wants_are_reconciled_before_removal_and_resume() {
                 pending_dependency: None,
                 container: None,
                 vanishes_on_stop: scenario == 5,
+                rewritten_until_stop: false,
             });
             let entries = build_executable(&a.config.inventory).unwrap().entries;
             let steps = plan_removal(&entries, dir.path().to_str().unwrap(), &[]).unwrap();
@@ -1290,6 +1298,7 @@ fn disabled_wants_reject_git_inventory_kinds_before_git() {
             pending_dependency: None,
             container: None,
             vanishes_on_stop: false,
+            rewritten_until_stop: false,
         });
         let path = dir.path().join("wants").to_str().unwrap().to_owned();
         if kind == EntryKind::Worktree {

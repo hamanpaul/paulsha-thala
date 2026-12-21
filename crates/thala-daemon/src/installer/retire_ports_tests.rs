@@ -749,3 +749,15 @@ fn restore_commands_and_consumer_links() {
     symlink("other", &link).unwrap();
     assert!(p.restore_consumers().is_err());
 }
+
+#[test]
+fn restore_docker_commands_reject_missing_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = port(
+        dir.path(),
+        "#!/bin/sh\nprintf 'No such container' >&2\nexit 1\n",
+    );
+    assert!(p.restore_restart_policy("always").is_err());
+    assert!(p.start_container().is_err());
+    assert!(p.reopen_intake().is_err());
+}

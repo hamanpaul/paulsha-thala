@@ -1200,7 +1200,12 @@ fn dispatch_with_target(
                 target_override,
                 Path::new("/etc/machine-id"),
                 crate::platform::unix::current_uid_gid().0,
-                &|config, journal| Box::new(system_cortex_legacy(config, journal)),
+                &|config, journal| {
+                    Box::new(
+                        system_retiring_legacy(config, journal, environment)
+                            .expect("退役計畫設定無效"),
+                    )
+                },
             );
             #[cfg(all(feature = "replacement-install", not(feature = "test-support")))]
             return dispatch_cortex_system(

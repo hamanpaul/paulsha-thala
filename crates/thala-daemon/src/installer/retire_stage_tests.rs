@@ -42,6 +42,20 @@ fn config_requires_valid_retire_settings() {
 }
 
 #[test]
+fn test_support_formal_entry_uses_retiring_adapter() {
+    let source = include_str!("host.rs");
+    let entry = source
+        .split("#[cfg(feature = \"test-support\")]\n            return dispatch_cortex(")
+        .nth(1)
+        .unwrap();
+    let factory = entry
+        .split("#[cfg(all(feature = \"replacement-install\"")
+        .next()
+        .unwrap();
+    assert!(factory.contains("system_retiring_legacy(config, journal, environment)"));
+}
+
+#[test]
 fn system_adapter_constructs_without_host_operations() {
     let dir = tempfile::tempdir().unwrap();
     let config = serde_json::from_value(config()).unwrap();

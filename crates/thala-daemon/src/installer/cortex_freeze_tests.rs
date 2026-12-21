@@ -1,4 +1,6 @@
-use super::cortex_freeze::freeze;
+fn freeze(draft: &std::path::Path, out: &std::path::Path) -> Result<String, super::InstallerError> {
+    super::cortex_freeze::freeze(draft, out, Some(std::ffi::OsStr::new("/usr/bin:/bin")))
+}
 
 #[test]
 fn rejects_missing_draft_without_output() {
@@ -149,7 +151,7 @@ fn freezes_git_paths_under_home_and_checks_observed_oids() {
     let home = dir.path().join("owner");
     std::fs::create_dir(&home).unwrap();
     let run = |args: &[&str]| {
-        let output = Command::new("git").env_clear().env("PATH", std::env::var_os("PATH").unwrap())
+        let output = Command::new("git").env_clear().env("PATH", "/usr/bin:/bin")
             .env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "test").env("GIT_AUTHOR_EMAIL", "test@example.invalid")
             .env("GIT_COMMITTER_NAME", "test").env("GIT_COMMITTER_EMAIL", "test@example.invalid")
@@ -200,6 +202,9 @@ fn freezes_git_paths_under_home_and_checks_observed_oids() {
         result
     }
     let before = snapshot(&home);
+    let missing_git = dir.path().join("missing-git-output");
+    assert!(super::cortex_freeze::freeze(&draft, &missing_git, Some(dir.path().as_os_str())).is_err());
+    assert!(!missing_git.exists());
     freeze(&draft, &out).unwrap();
     assert_eq!(snapshot(&home), before);
     let result: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
@@ -268,11 +273,11 @@ fn freeze_binary_process() {
         "adapter":{"home":home,"disable_inventory":{"schema_version":1,"entries":[],"protected_paths":[],"content_checks":[],"legacy_command_fragments":[],"migrated_since_unix":0,"cortex_command_marker":"cortex"},"probes":{},"authority_roots":[],"absent_roots":[],"inventory":{"schema_version":1,"entries":[{"path":"~/item","kind":"file","ownership_evidence":"test","users":[{"user":"test","evidence":"test"}],"expected_identity":"test","delete_preconditions":"test","removal_step":"10","absence_check":"test"}]},"identities":{},"git":{"schema_version":1,"refs":[],"worktrees":[],"clones":[]},"restart_period_secs":1}
     });
     std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
-    let target = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().to_path_buf();
+    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug");
     let status = Command::new(env!("CARGO")).args(["build", "--offline", "-p", "thala-daemon", "--features", "test-support", "--bin", "thala-installer"]).status().unwrap();
     assert!(status.success());
     let binary = target.join("thala-installer");
-    let run = |args: &[&std::ffi::OsStr]| Command::new(&binary).env_clear().env("PATH", std::env::var_os("PATH").unwrap()).env("HOME", &home).env("THALA_INSTALLER_STATE", &state).args(args).output().unwrap();
+    let run = |args: &[&std::ffi::OsStr]| Command::new(&binary).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &home).env("THALA_INSTALLER_STATE", &state).args(args).output().unwrap();
     let missing = run(&["freeze".as_ref()]);
     assert!(!missing.status.success());
     assert!(!out.exists());
@@ -286,7 +291,7 @@ fn freeze_binary_process() {
     let restricted_out = dir.path().join("restricted");
     let restricted = Command::new("/bin/sh")
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", "/usr/bin:/bin")
         .env("HOME", &home)
         .arg("-c")
         .arg("umask 0200; exec \"$@\"")

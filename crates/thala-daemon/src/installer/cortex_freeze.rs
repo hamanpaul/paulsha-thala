@@ -16,8 +16,8 @@ fn expand(path: &str, home: &Path) -> PathBuf {
         .map_or_else(|| PathBuf::from(path), |p| home.join(p))
 }
 
-fn git(home: &Path, args: &[String]) -> Result<String, InstallerError> {
-    let path = std::env::var_os("PATH").ok_or_else(|| io_error("缺少 PATH"))?;
+fn git(home: &Path, path: Option<&std::ffi::OsStr>, args: &[String]) -> Result<String, InstallerError> {
+    let path = path.ok_or_else(|| io_error("缺少 PATH"))?;
     let result = Command::new("git")
         .env_clear()
         .env("PATH", path)
@@ -45,7 +45,7 @@ fn fill(value: &mut String, observed: String) -> Result<(), InstallerError> {
     Ok(())
 }
 
-pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
+pub fn freeze(draft: &Path, out: &Path, path: Option<&std::ffi::OsStr>) -> Result<String, InstallerError> {
     let (mut config, _) = read_cortex_config(draft)?;
     let home = &config.adapter.home;
     for entry in &mut config.adapter.inventory.entries {
@@ -156,6 +156,7 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
         check_directory(&r.common_dir)?;
         let observed = git(
             home,
+            path,
             &[
                 format!("--git-dir={}", dir.display()),
                 "rev-parse".into(),
@@ -173,6 +174,7 @@ pub fn freeze(draft: &Path, out: &Path) -> Result<String, InstallerError> {
         }
         let observed = git(
             home,
+            path,
             &[
                 "-C".into(),
                 dir.to_string_lossy().into_owned(),

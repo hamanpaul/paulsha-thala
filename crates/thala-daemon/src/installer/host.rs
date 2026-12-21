@@ -1097,7 +1097,11 @@ fn run_cli_inner(
         } else {
             current_dir.join(out)
         };
-        return match super::cortex_freeze::freeze(&draft, &out) {
+        return match super::cortex_freeze::freeze(
+            &draft,
+            &out,
+            environment.get("PATH").map(std::ffi::OsStr::new),
+        ) {
             Ok(digest) => {
                 println!("FROZEN sha256={digest} path={}", out.display());
                 0

@@ -1072,8 +1072,7 @@ fn real_host_restart_after_inventory_removal() {
         u128::from_ne_bytes(bytes[16..].try_into().unwrap())
     );
     let script = temp.path().join("systemctl");
-    std::fs::write(&script, "#!/bin/sh\nprintf 'LoadState=not-found\\nUnitFileState=\\nActiveState=inactive\\nMainPID=0\\n'\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    super::test_exec::write_executable_without_write_fd(&script, "#!/bin/sh\nprintf 'LoadState=not-found\\nUnitFileState=\\nActiveState=inactive\\nMainPID=0\\n'\n");
     let old = adapter();
     let mut config = old.config;
     config.home = temp.path().into();

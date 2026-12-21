@@ -1,17 +1,11 @@
 use super::cortex_disable_exec::{HostOpsPort, SystemHostOpsPort};
-use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn import_probe_disables_bytecode_cache() {
     let temp = tempfile::tempdir().unwrap();
     let script = temp.path().join("python");
     let log = temp.path().join("arguments");
-    std::fs::write(
-        &script,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", log.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    super::test_exec::write_executable_without_write_fd(&script, &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", log.display()));
     let mut host = SystemHostOpsPort::new("systemctl", temp.path(), vec![]);
     assert!(host
         .import_succeeds(script.to_str().unwrap(), "example_probe")
@@ -25,12 +19,7 @@ fn import_probe_failure_keeps_isolation_flags() {
     let temp = tempfile::tempdir().unwrap();
     let script = temp.path().join("python");
     let log = temp.path().join("arguments");
-    std::fs::write(
-        &script,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n", log.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    super::test_exec::write_executable_without_write_fd(&script, &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n", log.display()));
     let mut host = SystemHostOpsPort::new("systemctl", temp.path(), vec![]);
     assert!(!host
         .import_succeeds(script.to_str().unwrap(), "example_probe")
@@ -214,9 +203,7 @@ fn git(home: &Path, args: &[&str]) -> String {
 }
 
 fn script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    super::test_exec::write_executable_without_write_fd(path, &format!("#!/bin/sh\n{body}"));
 }
 
 impl Fixture {

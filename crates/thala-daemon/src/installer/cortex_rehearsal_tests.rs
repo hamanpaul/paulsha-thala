@@ -643,6 +643,8 @@ fn rehearsal_full_success() {
         inode(&f.home),
     );
     let metadata = f.repo.join(".git/worktrees");
+    let tracked = f.retained_worktree.join("tracked");
+    let tracked_before = (fs::read(&tracked).unwrap(), inode(&tracked));
     assert!(
         metadata.join("listed-worktree").is_dir() && metadata.join("retained-worktree").is_dir()
     );
@@ -687,7 +689,10 @@ fn rehearsal_full_success() {
     // 清單外項目不變。
     assert_eq!(fs::read(&f.external).unwrap(), b"external");
     assert_eq!(fs::read(&f.retained).unwrap(), b"retained");
-    assert!(f.retained_worktree.join("tracked").exists());
+    assert_eq!(
+        (fs::read(&tracked).unwrap(), inode(&tracked)),
+        tracked_before
+    );
     assert!(metadata.join("retained-worktree").is_dir());
     assert_eq!(
         git_out(

@@ -130,6 +130,7 @@ struct Host {
     volumes: Vec<String>,
     removed: bool,
     fail_volume: bool,
+    fail_restore: bool,
     events: Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
 }
 impl Host {
@@ -218,15 +219,23 @@ impl RetireHostPort for Host {
         Ok((!self.removed).then(|| "no".into()))
     }
     fn restore_restart_policy(&mut self, _: &str) -> Result<(), String> {
+        self.call("restore_restart");
+        if self.fail_restore {
+            return Err("中斷".into());
+        }
         Ok(())
     }
     fn start_container(&mut self) -> Result<(), String> {
+        self.call("start");
+        self.running = true;
         Ok(())
     }
     fn restore_consumers(&mut self) -> Result<(), String> {
+        self.call("restore_consumers");
         Ok(())
     }
     fn reopen_intake(&mut self) -> Result<(), String> {
+        self.call("reopen");
         Ok(())
     }
     fn switch_consumers(&mut self) -> Result<(), String> {
@@ -479,17 +488,17 @@ impl RetireHostPort for SharedHost {
     fn restart_policy(&mut self) -> Result<Option<String>, String> {
         self.0.borrow_mut().restart_policy()
     }
-    fn restore_restart_policy(&mut self, _: &str) -> Result<(), String> {
-        Ok(())
+    fn restore_restart_policy(&mut self, p: &str) -> Result<(), String> {
+        self.0.borrow_mut().restore_restart_policy(p)
     }
     fn start_container(&mut self) -> Result<(), String> {
-        Ok(())
+        self.0.borrow_mut().start_container()
     }
     fn restore_consumers(&mut self) -> Result<(), String> {
-        Ok(())
+        self.0.borrow_mut().restore_consumers()
     }
     fn reopen_intake(&mut self) -> Result<(), String> {
-        Ok(())
+        self.0.borrow_mut().reopen_intake()
     }
     fn switch_consumers(&mut self) -> Result<(), String> {
         self.0.borrow_mut().switch_consumers()
@@ -644,4 +653,33 @@ fn stage_recovery_does_not_repeat_completed_preservation() {
         assert_eq!(log.iter().filter(|s| *s == event).count(), 1, "{event}");
     }
     assert!(!log.iter().any(|s| s.contains("remove")));
+}
+
+#[test]
+fn stage_restores_before_reenabling_and_stops_on_failure() {
+    for fail in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Rc::new(RefCell::new(vec![]));
+        let adapter = stage(&dir.path().join("journal.json"), events.clone());
+        adapter.stop_and_disable().unwrap();
+        adapter.port.borrow_mut().fail_restore = fail;
+        events.borrow_mut().clear();
+        let result = adapter.reenable_entrypoints();
+        assert_eq!(result.is_err(), fail);
+        let log = events.borrow();
+        if fail {
+            assert_eq!(&*log, &["host:restore_restart"]);
+        } else {
+            assert_eq!(
+                &*log,
+                &[
+                    "host:restore_restart",
+                    "host:start",
+                    "host:running",
+                    "host:restore_consumers",
+                    "inner:reenable"
+                ]
+            );
+        }
+    }
 }

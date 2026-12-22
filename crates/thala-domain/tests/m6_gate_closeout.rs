@@ -510,3 +510,17 @@ fn closeout_facts_only_projection_ignores_post_merge_gates() {
     );
     let _ = git;
 }
+
+/// facts-only 投影也涵蓋收據遺失（ReceiptMissingRecovered）：結果已記錄成功即套用釘選過濾，
+/// 與 derive_next_step 的結案一致；合併前（結果尚未記錄）不過濾。
+#[test]
+fn closeout_facts_only_projection_covers_receipt_missing_recovered() {
+    use thala_domain::projection::workflow_progress;
+    let (mut facts, mut git, target, source) = before_merge();
+    git.drop_receipt();
+    run_merge(&mut facts, &mut git, &target, &source, "merge-recovered");
+    let baseline = workflow_progress(&facts.workflow, &facts);
+    let mut changed = facts.clone();
+    add_gate(&mut changed, "integration-slow", 1, &target);
+    assert_eq!(workflow_progress(&changed.workflow, &changed), baseline);
+}

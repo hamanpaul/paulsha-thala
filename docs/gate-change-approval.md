@@ -70,5 +70,5 @@ ship-required gate，或多了已釘選 gate 的新 revision。plan 不可能涵
 - 驗收、證據、最終核准、合併收據與 `required_closing_operations` 照舊檢查，全部成立才結案。
 - 只由事實推導的路徑（`git` 為 `None`，例如終局畫面投影 `workflow_progress`，經
   `evaluate_criteria_for_progress` 直接呼叫 `check_definitions`）無法驗證合併，改以事實判定：
-  最後一筆 merge 操作屬於本 claim 與其 ship candidate，且已成功並留有收據，即套用同一個釘選過濾，
-  使投影的驗收數與 `derive_next_step` 的結案一致；未留收據（合併前）時不過濾。
+  最後一筆 merge 操作屬於本 claim 與其 ship candidate，且結果已記錄為成功（含收據遺失而帶 git 時屬 `ReceiptMissingRecovered` 的情形；結果尚未記錄或失敗不算），即套用同一個釘選過濾，
+  使投影的驗收數與 `derive_next_step` 的結案一致；結果尚未記錄（合併前）時不過濾。

@@ -2433,13 +2433,7 @@ fn merge_completed_for_claim(facts: &ClaimFacts, reconciled: &Reconciled) -> boo
 fn merge_receipt_recorded_for_claim(facts: &ClaimFacts) -> bool {
     merge_operation_for(facts).is_some_and(|operation| {
         operation.claim == facts.claim.id
-            && matches!(
-                operation.result,
-                Some(GitOperationResult::Succeeded {
-                    receipt: Some(_),
-                    ..
-                })
-            )
+            && matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))
             && operation.ship_candidate.as_ref().is_some_and(|id| {
                 facts
                     .ship_candidates

@@ -329,6 +329,72 @@ fn successor_refused_by_quota_releases_and_records_reason() {
 }
 
 #[test]
+fn successor_refused_by_global_capacity_releases_and_records_reason() {
+    let (conn, facts, budget) = seeded_m3(5);
+    let limit = |global| ConcurrencyLimitRecord {
+        global,
+        default_per_subscription: 5,
+        per_subscription: Default::default(),
+        per_provider: Default::default(),
+    };
+    observe(&conn, 90);
+    let old = dispatch_record(&facts, &budget, "old", 1);
+    assert_eq!(
+        dispatch(&conn, &old, Some(&limit(2)), &NONE).outcome,
+        DispatchOutcome::Dispatched
+    );
+    // 另一個 stage 的 job 佔住全域容量。
+    let mut other = dispatch_record(&facts, &budget, "other", 1);
+    other.job.stage = thala_domain::ids::StageId::from("planner");
+    assert_eq!(
+        dispatch(&conn, &other, Some(&limit(2)), &NONE).outcome,
+        DispatchOutcome::Dispatched
+    );
+    let active = activate(&conn, "switched", None, 100);
+    let new = dispatch_record(&facts, &budget, "new", 2);
+    let outcome = reselect(
+        &conn,
+        &old.job.r#ref,
+        Some(&new),
+        Some(&limit(1)),
+        &prep(active),
+    );
+    assert_eq!(
+        outcome,
+        ReselectOutcome::Waiting(Some(DispatchRefusalKind::GlobalFull))
+    );
+    assert_eq!(is_current(&conn, "old"), 0);
+    assert_eq!(open_reservations(&conn, "old"), 0);
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM jobs WHERE job_id = 'new'"),
+        0
+    );
+    assert_eq!(events(&conn, "selection_waiting"), 1);
+    let detail: String = conn
+        .query_row(
+            "SELECT detail_json FROM scheduling_events WHERE kind = 'selection_waiting'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(detail.contains("global_full"), "{detail}");
+    // 重送：同一等待結果，不重複記事件。
+    let before = dump(&conn);
+    assert_eq!(
+        reselect(
+            &conn,
+            &old.job.r#ref,
+            Some(&new),
+            Some(&limit(1)),
+            &prep(active)
+        ),
+        outcome
+    );
+    assert_eq!(dump(&conn), before);
+    assert_eq!(events(&conn, "selection_waiting"), 1);
+}
+
+#[test]
 fn successor_refused_by_budget_releases_without_job() {
     let (conn, facts, budget, old, active) = reserved_then_policy_switched(5, 90);
     let mut new = dispatch_record(&facts, &budget, "new", 2);

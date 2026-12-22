@@ -66,7 +66,7 @@ impl Env {
 
     fn apply(
         &self,
-        file: &PathBuf,
+        file: &std::path::Path,
         profile: &str,
         expected: &str,
         reason: &str,

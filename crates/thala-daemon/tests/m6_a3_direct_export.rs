@@ -38,16 +38,17 @@ write(image/'opt/thala/cargo-vendor.digest',hashlib.sha256(files.encode()).hexdi
 os.symlink('../node_modules/.bin/codex',image/'opt/harness/bin/codex')
 docker = base/'docker'
 write(docker, '''#!/usr/bin/env python3
-import json, os, pathlib, shutil, sys
+import json, os, pathlib, sys, tarfile
 base=pathlib.Path(os.environ['FIXTURE']); args=sys.argv[1:]
 with (base/'log').open('a') as f: f.write(' '.join(args)+'\\n')
 if args[:2]==['image','inspect']: print((base/'image/inspect.json').read_text())
 elif args[0]=='create': print('container-1')
 elif args[0]=='rm': pass
 elif args[0]=='cp':
- src=base/'image'/args[1].split(':',1)[1].lstrip('/'); dst=pathlib.Path(args[2])
- if src.is_dir(): shutil.copytree(src,dst,symlinks=True)
- else: shutil.copy2(src,dst,follow_symlinks=False)
+ src=base/'image'/args[1].split(':',1)[1].lstrip('/')
+ if (base/'fail-cp').exists(): print('synthetic cp failure',file=sys.stderr); sys.exit(1)
+ assert args[2]=='-'
+ with tarfile.open(fileobj=sys.stdout.buffer,mode='w|') as archive: archive.add(src,arcname=src.name)
 else: sys.exit(1)
 ''',0o755)
 env=dict(os.environ, FIXTURE=str(base))
@@ -73,6 +74,15 @@ for field, bad in [('flavor','ci-test'),('build','debug'),('revision','wrong'),(
     labels['thala.flavor']='prod'; info['build_flavor']='release'; info['source_tree']='abc'
     write(image/'opt/thala/cargo-vendor.digest',hashlib.sha256(files.encode()).hexdigest()+'  cargo-vendor-files.sha256\n')
 fixtures(); log.write_text('')
+(base/'fail-cp').touch()
+r=export(); assert_fail(r); assert 'synthetic cp failure' in r.stderr
+(base/'fail-cp').unlink(); log.write_text('')
+for top in [image/'opt/thala', image/'opt/harness']:
+    for root, dirs, files_ in os.walk(top, topdown=False):
+        for name in files_:
+            p=pathlib.Path(root)/name
+            if not p.is_symlink(): p.chmod(0o555 if p.stat().st_mode & 0o111 else 0o444)
+        pathlib.Path(root).chmod(0o555)
 r=export(); assert r.returncode==0, r.stderr
 out=runtimes/build
 assert r.stdout.strip()==str(out)
@@ -80,6 +90,8 @@ for p in ['thala','harness','node','rust','bin/tini','export.json']: assert (out
 for root, dirs, files_ in os.walk(out,followlinks=False):
     for p in [pathlib.Path(root),*(pathlib.Path(root)/n for n in dirs+files_)]:
         if not p.is_symlink(): assert p.stat().st_mode & 0o222 == 0, p
+assert (out/'thala/cargo-vendor/a').read_text()=='vendor'
+assert (out/'thala/bin/thala-daemon').stat().st_mode & 0o111
 assert os.readlink(out/'harness/bin/codex')=='../node_modules/.bin/codex'
 lines=log.read_text().splitlines(); assert len([x for x in lines if x.startswith('create ')])==1 and lines.count('rm container-1')==1
 mtime=(out/'export.json').stat().st_mtime_ns

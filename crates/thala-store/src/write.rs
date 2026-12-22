@@ -3809,7 +3809,7 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             m5_actual_limit(&facts, configured_limits, harness, provider);
         let per_subscription_limit = per_subscription_limit
             .map(|limit| thala_domain::scheduling::cap_subscription_limit(limit, slot_cap));
-        if !dispatch_capacity_ok_tx(
+        if !dispatch_capacity_ok_with_slot_cap_tx(
             &usage,
             &facts,
             configured_limits,
@@ -4125,6 +4125,29 @@ fn m5_fold_limits(
 /// 派工交易的容量判定（§8.2 第 3 點，三處判定之一）：實際上限與 `dispatch_capacity_within` 同一路徑，
 /// 含 per_provider（以該 job 的 provider 計數）。
 fn dispatch_capacity_ok_tx(
+    usage: &thala_domain::job::SlotUsage,
+    facts: &ClaimFacts,
+    configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    harness: Option<&str>,
+    provider: Option<thala_domain::trial::ProviderKind>,
+    needs_worktree: bool,
+    worktree_capacity: u32,
+) -> bool {
+    dispatch_capacity_ok_with_slot_cap_tx(
+        usage,
+        facts,
+        configured,
+        harness,
+        provider,
+        needs_worktree,
+        worktree_capacity,
+        None,
+    )
+}
+
+/// 同 `dispatch_capacity_ok_tx`，另套用啟用策略的分級格數（只縮小每訂閱上限）。
+#[allow(clippy::too_many_arguments)]
+fn dispatch_capacity_ok_with_slot_cap_tx(
     usage: &thala_domain::job::SlotUsage,
     facts: &ClaimFacts,
     configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,

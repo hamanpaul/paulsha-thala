@@ -311,6 +311,53 @@ pub enum SelectionReasonKind {
     ApiNoSubscriptionApplicable,
     ApiNotAuthorized,
     ApiBudgetInsufficient,
+    SubscriptionSlotsFull,
+    GlobalCapacityFull,
+    ProviderCapacityFull,
+    WorktreeCapacityFull,
+    ConcurrencyRuleMatched,
+}
+
+/// 並行格數規則的比對結果（設計 §3.3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConcurrencySlotOutcome {
+    /// 第一個符合的規則：索引與格數。
+    Matched { rule_index: usize, slots: u32 },
+    /// 無規則符合或所需額度／到期時間未知：沿用固定 concurrency_limits。
+    Fixed,
+}
+
+/// 依序比對規則，第一個符合者生效；時間由參數傳入。
+/// 規則需要的值未知（或 reset_unix 已過期）時立即回 Fixed，不再往下比對。
+pub fn concurrency_slots(
+    rules: &[ConcurrencyRuleRecord],
+    remaining_pct: Option<u8>,
+    reset_unix: Option<u64>,
+    now_unix: u64,
+) -> ConcurrencySlotOutcome {
+    let reset_unix = reset_unix.filter(|reset| *reset > now_unix);
+    for (rule_index, rule) in rules.iter().enumerate() {
+        let mut matched = true;
+        if let Some(min) = rule.remaining_gte_pct {
+            match remaining_pct {
+                Some(remaining) => matched &= remaining >= min,
+                None => return ConcurrencySlotOutcome::Fixed,
+            }
+        }
+        if let Some(within) = rule.expires_within_secs {
+            match reset_unix {
+                Some(reset) => matched &= reset - now_unix <= within,
+                None => return ConcurrencySlotOutcome::Fixed,
+            }
+        }
+        if matched {
+            return ConcurrencySlotOutcome::Matched {
+                rule_index,
+                slots: rule.slots,
+            };
+        }
+    }
+    ConcurrencySlotOutcome::Fixed
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

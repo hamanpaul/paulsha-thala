@@ -279,6 +279,9 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&output).unwrap();
         value["extra"] = true.into();
         assert!(serde_json::from_value::<PostInstallFacts>(value).is_err());
+        let mut value: serde_json::Value = serde_json::from_str(&output).unwrap();
+        value["object_store"]["violations"][0]["extra"] = true.into();
+        assert!(serde_json::from_value::<PostInstallFacts>(value).is_err());
         let missing = run(&config, "missing").unwrap_err();
         println!("MISSING_ERROR={missing:?}; exit=3");
         assert!(format!("{missing:?}").contains("missing"));

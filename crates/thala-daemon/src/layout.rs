@@ -1473,6 +1473,16 @@ mod post_install_facts_tests {
     }
 
     #[test]
+    fn object_store_rejects_missing_or_symlink_root() {
+        let root = tempfile::tempdir().unwrap();
+        let objects = root.path().join("objects");
+        let core = crate::platform::unix::current_uid_gid();
+        assert!(super::inspect_object_store(&objects, core, false).is_err());
+        symlink(root.path(), &objects).unwrap();
+        assert!(super::inspect_object_store(&objects, core, false).is_err());
+    }
+
+    #[test]
     fn object_store_reports_permissions_without_changing_them() {
         let root = tempfile::tempdir().unwrap();
         let objects = root.path().join("objects");

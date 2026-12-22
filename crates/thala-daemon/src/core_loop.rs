@@ -2161,7 +2161,35 @@ fn load_claim_facts_for_tick(
                 crate::agents::dispatch_disabled_harnesses(&config.harness_tables),
             )
         });
+    apply_policy_slot_caps(&mut facts, now);
     Ok(facts)
+}
+
+/// 啟用策略時，把各訂閱的分級並行格數併入 `concurrency_limits`（與 store 派工交易共用
+/// `thala_domain::scheduling::subscription_slot_cap`）。同一訂閱有多個模型的觀測時取最小值
+/// （Core 只有每訂閱一個上限；派工交易另以該 job 自己的模型觀測計算）。
+fn apply_policy_slot_caps(facts: &mut ClaimFacts, now: u64) {
+    let Some(scheduling) = facts.scheduling.as_ref() else {
+        return;
+    };
+    let mut caps = std::collections::BTreeMap::<String, u32>::new();
+    for observed in &facts.resources.subscriptions {
+        let Some(cap) = thala_domain::scheduling::subscription_slot_cap(
+            &scheduling.policy,
+            &observed.subscription,
+            Some(observed),
+            now,
+        ) else {
+            continue;
+        };
+        caps.entry(observed.subscription.clone())
+            .and_modify(|current| *current = (*current).min(cap))
+            .or_insert(cap);
+    }
+    facts.resources.concurrency_limits = thala_domain::scheduling::fold_slot_caps(
+        facts.resources.concurrency_limits.as_ref(),
+        &caps,
+    );
 }
 
 fn snapshot_id_from_invalid_data(message: &str) -> Option<String> {

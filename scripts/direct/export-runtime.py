@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import shutil
 import stat
 import subprocess
@@ -190,7 +191,14 @@ def switch(args):
     print(previous)
 
 
+def interrupted(signum, _frame):
+    signal.signal(signum, signal.SIG_IGN)
+    raise InterruptedError(f'收到終止訊號 {signum}')
+
+
 def main():
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest='action', required=True)
     exp = sub.add_parser('export')

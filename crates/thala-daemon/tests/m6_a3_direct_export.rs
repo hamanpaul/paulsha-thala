@@ -117,3 +117,47 @@ assert export().returncode!=0
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn termination_cleans_export() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/direct/export-runtime.py");
+    let output = Command::new("python3").arg("-I").arg("-c").arg(r#"
+import json, os, pathlib, signal, subprocess, sys, time
+script, base = map(pathlib.Path, sys.argv[1:])
+docker = base/'docker'
+docker.write_text('''#!/usr/bin/env python3
+import json, pathlib, sys, time
+base = pathlib.Path(__file__).parent
+args = sys.argv[1:]
+if args[:2] == ['image','inspect']:
+ print(json.dumps([{'Id':'sha256:'+'a'*64,'Config':{'Labels':{'thala.flavor':'prod','org.opencontainers.image.revision':'abc'}}}]))
+elif args[0] == 'create': print('container-1')
+elif args[0] == 'rm': (base/'removed').touch()
+elif args[0] == 'cp':
+ (base/'started').touch()
+ time.sleep(60)
+''')
+docker.chmod(0o755)
+p = subprocess.Popen([sys.executable, '-I', str(script), 'export', '--image', 'x', '--runtimes-dir', str(base/'runtimes'), '--docker', str(docker)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+ for _ in range(200):
+  if (base/'started').exists(): break
+  if p.poll() is not None: raise AssertionError(p.communicate())
+  time.sleep(.05)
+ else: raise AssertionError('cp 未啟動')
+ p.send_signal(signal.SIGTERM)
+ out, err = p.communicate(timeout=10)
+ assert p.returncode != 0, (out, err)
+ assert (base/'removed').exists(), err
+ assert not list((base/'runtimes').iterdir()), err
+finally:
+ if p.poll() is None: p.kill(); p.communicate()
+"#).arg(script).arg(temp.path()).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

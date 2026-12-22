@@ -314,3 +314,18 @@ fn evidence_rejects_fifo_and_collects_other_errors() {
         .iter()
         .any(|error| error.condition == "manifest"));
 }
+
+#[test]
+fn evidence_rejects_unknown_record_and_entry_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("handoff-evidence.json");
+    let entry = serde_json::json!({"condition":"MVP","evidence_path":"evidence","sha256":"digest","registrant":"agent","recorded_at":"time"});
+    for record in [
+        serde_json::json!({"schema_version":1,"entries":[entry.clone()],"unexpected":true}),
+        serde_json::json!({"schema_version":1,"entries":[{"condition":"MVP","evidence_path":"evidence","sha256":"digest","registrant":"agent","recorded_at":"time","unexpected":true}]}),
+    ] {
+        fs::write(&manifest, serde_json::to_vec(&record).unwrap()).unwrap();
+        let errors = verify_evidence(dir.path(), "artifact").unwrap_err();
+        assert!(errors.iter().any(|error| error.condition == "manifest"));
+    }
+}

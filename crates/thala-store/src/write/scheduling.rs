@@ -319,7 +319,9 @@ pub fn reselect_ready_job(
         };
         if let Some(record) = successor {
             if record.job.claim != claim {
-                return Err(StoreError::InvalidData("重選後繼不屬於舊 job 的 claim".into()));
+                return Err(StoreError::InvalidData(
+                    "重選後繼不屬於舊 job 的 claim".into(),
+                ));
             }
             if preparation_is_stale_tx(tx, preparation, facts.authorization_latest_seq)? {
                 return Ok(ReselectOutcome::Stale);
@@ -359,7 +361,10 @@ pub fn reselect_ready_job(
                         )?;
                         return Ok(ReselectOutcome::Reselected(successor.clone()));
                     }
-                    (DispatchOutcome::CapacityFull, Some(DispatchRefusalKind::PreparationStale)) => {
+                    (
+                        DispatchOutcome::CapacityFull,
+                        Some(DispatchRefusalKind::PreparationStale),
+                    ) => {
                         return Err(StoreError::InvalidData(
                             "重選的準備核對在同一交易內不應過期".into(),
                         ));
@@ -367,7 +372,8 @@ pub fn reselect_ready_job(
                     (DispatchOutcome::CapacityFull, Some(kind)) => (refusal_tag(kind), Some(kind)),
                     (DispatchOutcome::StageOccupied, _) => ("stage_occupied", None),
                     (DispatchOutcome::BudgetExhausted, _) => ("budget_exhausted", None),
-                    (DispatchOutcome::CapacityFull, None) | (DispatchOutcome::AlreadyDispatched, _) => {
+                    (DispatchOutcome::CapacityFull, None)
+                    | (DispatchOutcome::AlreadyDispatched, _) => {
                         return Err(StoreError::InvalidData(
                             "重選後繼派工結果不可歸類，整筆回滾".into(),
                         ));

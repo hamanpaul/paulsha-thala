@@ -462,7 +462,7 @@ impl Rig {
             Ok(bytes) => serde_json::from_slice::<InstallerRunRecord>(&bytes)
                 .unwrap()
                 .install_progress
-                .is_none_or(|p| p.handoff_marker_sha256.is_none()),
+                .map_or(true, |p| p.handoff_marker_sha256.is_none()),
             Err(_) => true,
         }
     }

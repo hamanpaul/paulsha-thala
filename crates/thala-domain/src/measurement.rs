@@ -1361,7 +1361,7 @@ pub fn provider_of(model: &AgentModel, profiles: &[ApiProfileRecord]) -> Option<
 
 /// 派工容量不足時的原因（依判定順序：全域、provider、訂閱、worktree）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DispatchCapacityShortfall {
+pub enum DispatchCapacityShortfallKind {
     Global,
     Provider,
     Subscription,
@@ -1404,14 +1404,14 @@ pub fn dispatch_capacity_shortfall(
     per_subscription: Option<u32>,
     per_provider: Option<u32>,
     worktree_capacity: u32,
-) -> Option<DispatchCapacityShortfall> {
+) -> Option<DispatchCapacityShortfallKind> {
     if usage
         .pending_ready_global
         .saturating_add(usage.launched_global)
         .saturating_add(1)
         > global
     {
-        return Some(DispatchCapacityShortfall::Global);
+        return Some(DispatchCapacityShortfallKind::Global);
     }
     if let (Some(provider), Some(limit)) = (provider, per_provider) {
         let used = usage
@@ -1427,7 +1427,7 @@ pub fn dispatch_capacity_shortfall(
                     .unwrap_or(0),
             );
         if used.saturating_add(1) > limit {
-            return Some(DispatchCapacityShortfall::Provider);
+            return Some(DispatchCapacityShortfallKind::Provider);
         }
     }
     if let (Some(harness), Some(limit)) = (harness, per_subscription) {
@@ -1444,7 +1444,7 @@ pub fn dispatch_capacity_shortfall(
                     .unwrap_or(0),
             );
         if used.saturating_add(1) > limit {
-            return Some(DispatchCapacityShortfall::Subscription);
+            return Some(DispatchCapacityShortfallKind::Subscription);
         }
     }
     (needs_worktree
@@ -1453,7 +1453,7 @@ pub fn dispatch_capacity_shortfall(
             .saturating_add(usage.reserved_worktrees)
             .saturating_add(1)
             > worktree_capacity)
-        .then_some(DispatchCapacityShortfall::Worktree)
+        .then_some(DispatchCapacityShortfallKind::Worktree)
 }
 
 /// job.rs `launch_capacity_ok` 的 M5 版。
@@ -2911,19 +2911,19 @@ mod dispatch_shortfall_tests {
         u.live_worktrees = 1;
         assert_eq!(
             check(&u, 1, Some(1), Some(1), 1),
-            Some(DispatchCapacityShortfall::Global)
+            Some(DispatchCapacityShortfallKind::Global)
         );
         assert_eq!(
             check(&u, 5, Some(1), Some(1), 1),
-            Some(DispatchCapacityShortfall::Provider)
+            Some(DispatchCapacityShortfallKind::Provider)
         );
         assert_eq!(
             check(&u, 5, Some(1), Some(5), 1),
-            Some(DispatchCapacityShortfall::Subscription)
+            Some(DispatchCapacityShortfallKind::Subscription)
         );
         assert_eq!(
             check(&u, 5, Some(5), Some(5), 1),
-            Some(DispatchCapacityShortfall::Worktree)
+            Some(DispatchCapacityShortfallKind::Worktree)
         );
         assert_eq!(check(&u, 5, Some(5), Some(5), 5), None);
     }

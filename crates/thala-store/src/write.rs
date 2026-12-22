@@ -3956,7 +3956,7 @@ fn dispatch_job_impl(
             worktree_capacity,
             slot_cap,
         ) {
-            use thala_domain::measurement::DispatchCapacityShortfall as Shortfall;
+            use thala_domain::measurement::DispatchCapacityShortfallKind as Shortfall;
             return Ok(DispatchReportRecord::refused(match shortfall {
                 Shortfall::Global => DispatchRefusalKind::GlobalFull,
                 Shortfall::Provider => DispatchRefusalKind::ProviderFull,
@@ -4300,7 +4300,7 @@ fn dispatch_capacity_shortfall_with_slot_cap_tx(
     needs_worktree: bool,
     worktree_capacity: u32,
     slot_cap: Option<u32>,
-) -> Option<thala_domain::measurement::DispatchCapacityShortfall> {
+) -> Option<thala_domain::measurement::DispatchCapacityShortfallKind> {
     let (global, per_subscription, per_provider) =
         m5_actual_limit(facts, configured, harness, provider);
     let per_subscription = per_subscription

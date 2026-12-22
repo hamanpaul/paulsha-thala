@@ -1405,21 +1405,51 @@ mod tests {
             db.execute("INSERT INTO derived_views VALUES (?1)", [&id])
                 .unwrap();
         }
-        let ids = super::status_view_claims(&db).unwrap();
-        assert_eq!(ids.len(), 53);
-        assert_eq!(ids[0], ClaimId::from("claim-000".to_owned()));
-        assert_eq!(ids[3], ClaimId::from("claim-013".to_owned()));
+        let expected: Vec<ClaimId> = (0..3)
+            .chain(13..63)
+            .map(|i| ClaimId::from(format!("claim-{i:03}")))
+            .collect();
+        assert_eq!(super::status_view_claims(&db).unwrap(), expected);
         db.execute("DELETE FROM claims WHERE claim_id = 'claim-003'", [])
             .unwrap();
-        assert_eq!(super::status_view_claims(&db).unwrap().len(), 54);
-        db.execute("DELETE FROM claims WHERE claim_id >= 'claim-053'", [])
+        let expected: Vec<ClaimId> = (0..4)
+            .chain(13..63)
+            .map(|i| ClaimId::from(format!("claim-{i:03}")))
+            .collect();
+        assert_eq!(super::status_view_claims(&db).unwrap(), expected);
+    }
+
+    #[test]
+    fn status_claim_selection_exactly_fifty_closed() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE claims (claim_id TEXT, closure_seq INTEGER); CREATE TABLE derived_views (claim_id TEXT);").unwrap();
+        for i in 0..53 {
+            let id = format!("claim-{i:03}");
+            db.execute(
+                "INSERT INTO claims VALUES (?1, ?2)",
+                rusqlite::params![id, if i < 3 { None } else { Some(i) }],
+            )
             .unwrap();
-        db.execute(
-            "DELETE FROM derived_views WHERE claim_id >= 'claim-053'",
-            [],
-        )
-        .unwrap();
-        assert_eq!(super::status_view_claims(&db).unwrap().len(), 53);
+            db.execute("INSERT INTO derived_views VALUES (?1)", [&id])
+                .unwrap();
+        }
+        let expected: Vec<ClaimId> = (0..53)
+            .map(|i| ClaimId::from(format!("claim-{i:03}")))
+            .collect();
+        assert_eq!(super::status_view_claims(&db).unwrap(), expected);
+    }
+
+    #[test]
+    fn status_requested_older_closed_claim() {
+        let (_root, db, claim, _) = fixture();
+        db.execute("UPDATE claims SET closure_kind = 'reject', closure_json = json_object('reason', 'test', 'decided_by', 'test'), closure_seq = 1 WHERE claim_id = ?1", [claim.0.as_str()]).unwrap();
+        for i in 0..50 {
+            db.execute("INSERT INTO claims (claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, closure_seq) SELECT ?1, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, ?2 FROM claims WHERE claim_id = ?3", rusqlite::params![format!("new-{i:03}"), i + 2, claim.0.as_str()]).unwrap();
+        }
+        assert!(!super::status_view_claims(&db).unwrap().contains(&claim));
+        assert!(
+            matches!(super::status(&db, Some(&claim)), MonitorReply::Status(view) if view.claims.len() == 1)
+        );
     }
 
     #[test]

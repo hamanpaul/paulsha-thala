@@ -177,3 +177,33 @@ fn switched_policy_uses_new_guard() {
         false,
     );
 }
+
+#[test]
+fn corrupt_active_policy_aborts_dispatch_without_writes() {
+    let (conn, facts, budget) = seeded_m3(4);
+    let policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
+    write::activate_scheduling_policy(
+        &conn,
+        &policy.revision,
+        ProfileNameKind::Fast,
+        None,
+        &NonEmptyString::new("測試").unwrap(),
+        2,
+    )
+    .unwrap();
+    conn.execute_batch("DROP TRIGGER scheduling_policy_versions_immutable; UPDATE scheduling_policy_versions SET content_json = '{}'").unwrap();
+    let counts = || {
+        ["jobs", "budget_ledger", "subscription_reservations"].map(|table| {
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        })
+    };
+    let before = counts();
+    let record = dispatch_record(&facts, &budget, "corrupt-policy", 1);
+    assert!(write::dispatch_job(&conn, &record, 4, 1_700_000_000).is_err());
+    assert_eq!(counts(), before);
+}

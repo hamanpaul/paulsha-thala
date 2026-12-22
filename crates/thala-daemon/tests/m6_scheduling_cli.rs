@@ -1,0 +1,314 @@
+#![cfg(feature = "test-support")]
+
+//! M6 WP-B0：`thala scheduling validate|show|history|apply`（實際執行檔加暫存設定與 DB）。
+
+mod common;
+
+use std::fs;
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+use thala_daemon::config::DaemonConfig;
+use thala_domain::authorization::AgentModel;
+use thala_domain::capability::{
+    CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+};
+
+fn policy(revision: &str) -> Value {
+    let order = json!({"planner": ["tier3"], "builder": ["tier2", "tier1"], "reviewer": ["tier2", "tier3"]});
+    let profile =
+        json!({"tier_order_per_role": order, "same_tier_order": "higher_remaining_first"});
+    json!({
+        "schema_version": 1,
+        "revision": revision,
+        "models": [
+            {"agent_model": {"harness": "codex", "model": "gpt-6.1-sol"}, "tier": "tier3", "evidence_source": "owner_assignment", "evidence_revision": "t1", "personas": ["planner", "reviewer"]},
+            {"agent_model": {"harness": "claude", "model": "claude-sonnet-5-5"}, "tier": "tier2", "evidence_source": "owner_assignment", "evidence_revision": "t1", "personas": ["builder", "reviewer"]},
+            {"agent_model": {"harness": "codex", "model": "gpt-6-luna"}, "tier": "tier1", "evidence_source": "owner_assignment", "evidence_revision": "t1", "personas": ["builder"]}
+        ],
+        "role_min_tier": {"planner": "tier3", "builder": "tier1", "reviewer": "tier2"},
+        "profiles": {"fast": profile, "balanced": profile, "stable": profile},
+        "subscriptions": {
+            "claude": {"max_used_pct": 85, "concurrency_rules": [{"remaining_gte_pct": 0, "slots": 1}]},
+            "codex": {"max_used_pct": 90, "concurrency_rules": [{"remaining_gte_pct": 0, "slots": 2}]}
+        },
+        "active_profile": "balanced"
+    })
+}
+
+struct Env {
+    runtime: common::TestRuntime,
+    config: DaemonConfig,
+}
+
+impl Env {
+    fn new() -> Self {
+        let runtime = common::TestRuntime::new().unwrap();
+        let config = common::cli::config(&runtime).unwrap();
+        Self { runtime, config }
+    }
+
+    fn file(&self, name: &str, body: &Value) -> PathBuf {
+        let path = self.runtime.root.path().join(name);
+        fs::write(&path, serde_json::to_vec(body).unwrap()).unwrap();
+        path
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, Value, String) {
+        let out = common::cli::run(&self.runtime, &self.config, args).unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let value = serde_json::from_str(&stdout)
+            .or_else(|_| serde_json::from_str(&stderr))
+            .unwrap_or(Value::Null);
+        (out.status.code().unwrap(), value, stderr)
+    }
+
+    fn apply(
+        &self,
+        file: &PathBuf,
+        profile: &str,
+        expected: &str,
+        reason: &str,
+    ) -> (i32, Value, String) {
+        self.run(&[
+            "scheduling",
+            "apply",
+            "--file",
+            file.to_str().unwrap(),
+            "--profile",
+            profile,
+            "--expected-active-seq",
+            expected,
+            "--reason",
+            reason,
+        ])
+    }
+
+    fn counts(&self) -> Vec<(String, i64)> {
+        let conn =
+            thala_store::connection::open_read_only(common::cli::state_db(&self.config)).unwrap();
+        let names: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        names
+            .into_iter()
+            .map(|n| {
+                let c = conn
+                    .query_row(&format!("SELECT count(*) FROM \"{n}\""), [], |r| r.get(0))
+                    .unwrap();
+                (n, c)
+            })
+            .collect()
+    }
+}
+
+fn paths(value: &Value) -> Vec<String> {
+    value["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn tier_entry(harness: &str, model: &str, tier: CapabilityTierKind) -> ModelCapabilityRecord {
+    ModelCapabilityRecord {
+        agent_model: AgentModel {
+            harness: harness.into(),
+            model: model.into(),
+        },
+        tier,
+        evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+        evidence_revision: "t1".into(),
+    }
+}
+
+#[test]
+fn validate_accepts_valid_policy_and_warns_on_disabled_harness() {
+    let env = Env::new();
+    let mut body = policy("r1");
+    body["models"].as_array_mut().unwrap().push(json!({"agent_model": {"harness": "copilot", "model": "mai-code-2"}, "tier": "tier1", "evidence_source": "owner_assignment", "evidence_revision": "t1", "personas": ["builder"]}));
+    let file = env.file("p.json", &body);
+    let (code, out, _) = env.run(&["scheduling", "validate", "--file", file.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["valid"], true);
+    assert!(out["issues"].as_array().unwrap().is_empty());
+    assert_eq!(out["warnings"][0]["path"], "models[3].agent_model");
+}
+
+#[test]
+fn validate_lists_all_cross_check_issues_at_once() {
+    let mut env = Env::new();
+    env.config.capability_tiers = Some(CapabilityTierSetRecord {
+        revision: "tiers".into(),
+        entries: vec![
+            tier_entry("codex", "gpt-6.1-sol", CapabilityTierKind::Tier3),
+            // 與策略的 tier2 不同
+            tier_entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier3),
+            // gpt-6-luna 缺少；gpt-nope 不在 adapter
+            tier_entry("codex", "gpt-nope", CapabilityTierKind::Tier1),
+        ],
+    });
+    let mut body = policy("r1");
+    body["models"].as_array_mut().unwrap().push(json!({"agent_model": {"harness": "codex", "model": "gpt-nope"}, "tier": "tier1", "evidence_source": "owner_assignment", "evidence_revision": "t1", "personas": ["builder"]}));
+    body["subscriptions"]["ghost"] =
+        json!({"max_used_pct": 50, "concurrency_rules": [{"remaining_gte_pct": 0, "slots": 1}]});
+    let file = env.file("p.json", &body);
+    let (code, out, _) = env.run(&["scheduling", "validate", "--file", file.to_str().unwrap()]);
+    assert_eq!(code, 3, "{out}");
+    let found = paths(&out);
+    for expected in [
+        "models[1].tier",
+        "models[2].tier",
+        "models[3].agent_model",
+        "subscriptions.ghost",
+    ] {
+        assert!(
+            found.iter().any(|p| p == expected),
+            "{expected} 不在 {found:?}"
+        );
+    }
+    assert_eq!(out["valid"], false);
+}
+
+#[test]
+fn validate_rejects_bad_json_and_invalid_policy() {
+    let env = Env::new();
+    let path = env.runtime.root.path().join("bad.json");
+    fs::write(&path, b"{not json").unwrap();
+    let (code, out, _) = env.run(&["scheduling", "validate", "--file", path.to_str().unwrap()]);
+    assert_eq!(code, 3);
+    assert_eq!(out["valid"], false);
+    let mut body = policy("r1");
+    body["revision"] = json!("");
+    let file = env.file("p.json", &body);
+    let (code, _, _) = env.run(&["scheduling", "validate", "--file", file.to_str().unwrap()]);
+    assert_eq!(code, 3);
+}
+
+#[test]
+fn show_without_active_policy_is_null_and_read_only_commands_do_not_write() {
+    let env = Env::new();
+    let file = env.file("p.json", &policy("r1"));
+    env.run(&["scheduling", "show"]);
+    let before = env.counts();
+    let (code, out, _) = env.run(&["scheduling", "show"]);
+    assert_eq!(code, 0);
+    assert!(out["active"].is_null());
+    let (code, _, _) = env.run(&["scheduling", "history"]);
+    assert_eq!(code, 0);
+    let (code, _, _) = env.run(&["scheduling", "validate", "--file", file.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    assert_eq!(before, env.counts());
+}
+
+#[test]
+fn apply_activates_resends_and_switches_back() {
+    let env = Env::new();
+    let a = env.file("a.json", &policy("rev-a"));
+    let b = env.file("b.json", &policy("rev-b"));
+
+    let (code, first, _) = env.apply(&a, "balanced", "none", "首次啟用");
+    assert_eq!(code, 0, "{first}");
+    assert_eq!(first["resent"], false);
+    let seq1 = first["activated_seq"].as_u64().unwrap();
+    let (_, shown, _) = env.run(&["scheduling", "show"]);
+    assert_eq!(shown["active"]["revision"], "rev-a");
+    assert_eq!(shown["active"]["profile"], "balanced");
+    assert_eq!(shown["active"]["activated_seq"], seq1);
+    assert!(shown["active"]["previous_activated_seq"].is_null());
+
+    // 相同參數重送：同一序號、事件不增加
+    let before = env.counts();
+    let (code, again, _) = env.apply(&a, "balanced", "none", "首次啟用");
+    assert_eq!(code, 0, "{again}");
+    assert_eq!(again["resent"], true);
+    assert_eq!(again["activated_seq"].as_u64().unwrap(), seq1);
+    assert_eq!(before, env.counts());
+
+    // 預期序號不符
+    let (code, _, stderr) = env.apply(&b, "fast", "none", "錯誤預期");
+    assert_eq!(code, 3);
+    assert!(stderr.contains(&seq1.to_string()), "{stderr}");
+
+    let (code, second, _) = env.apply(&b, "fast", &seq1.to_string(), "切到 b");
+    assert_eq!(code, 0, "{second}");
+    let seq2 = second["activated_seq"].as_u64().unwrap();
+    let (code, third, _) = env.apply(&a, "stable", &seq2.to_string(), "退回 a");
+    assert_eq!(code, 0, "{third}");
+    let seq3 = third["activated_seq"].as_u64().unwrap();
+
+    let (_, shown, _) = env.run(&["scheduling", "show"]);
+    assert_eq!(shown["active"]["revision"], "rev-a");
+    assert_eq!(shown["active"]["profile"], "stable");
+    assert_eq!(shown["active"]["previous_activated_seq"], seq2);
+
+    let (code, history, _) = env.run(&["scheduling", "history"]);
+    assert_eq!(code, 0);
+    let events: Vec<u64> = history["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["recorded_seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(events, vec![seq3, seq2, seq1]);
+    assert_eq!(history["events"][0]["kind"], "policy_activated");
+    assert_eq!(history["policy_versions"].as_array().unwrap().len(), 2);
+    let (_, limited, _) = env.run(&["scheduling", "history", "--limit", "1"]);
+    assert_eq!(limited["events"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn failed_validation_apply_leaves_active_policy_unchanged() {
+    let env = Env::new();
+    let a = env.file("a.json", &policy("rev-a"));
+    let (code, _, _) = env.apply(&a, "balanced", "none", "首次啟用");
+    assert_eq!(code, 0);
+    let before = env.counts();
+    let mut bad = policy("rev-bad");
+    bad["subscriptions"]["ghost"] =
+        json!({"max_used_pct": 50, "concurrency_rules": [{"remaining_gte_pct": 0, "slots": 1}]});
+    let file = env.file("bad.json", &bad);
+    let (_, shown, _) = env.run(&["scheduling", "show"]);
+    let seq = shown["active"]["activated_seq"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let (code, _, _) = env.apply(&file, "fast", &seq, "不應生效");
+    assert_eq!(code, 3);
+    assert_eq!(before, env.counts());
+    let (_, shown, _) = env.run(&["scheduling", "show"]);
+    assert_eq!(shown["active"]["revision"], "rev-a");
+}
+
+#[test]
+fn apply_requires_all_parameters() {
+    let env = Env::new();
+    let a = env.file("a.json", &policy("rev-a"));
+    let file = a.to_str().unwrap();
+    let full = [
+        "--file",
+        file,
+        "--profile",
+        "fast",
+        "--expected-active-seq",
+        "none",
+        "--reason",
+        "x",
+    ];
+    for skip in 0..4 {
+        let mut args = vec!["scheduling", "apply"];
+        for (i, pair) in full.chunks(2).enumerate() {
+            if i != skip {
+                args.extend(pair);
+            }
+        }
+        let (code, _, _) = env.run(&args);
+        assert_eq!(code, 2, "缺少第 {skip} 個參數：{args:?}");
+    }
+}

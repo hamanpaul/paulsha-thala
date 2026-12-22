@@ -211,3 +211,40 @@ fn alternating_models_stop_at_retry_limit() {
         |action| matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("review"))
     ));
 }
+
+#[test]
+fn mixed_failures_and_unstarted_ready_are_counted_per_stage() {
+    let mut facts = m2_failed_review(m2_review_case(), FailureClass::ModelUnavailable);
+    let mut job = facts.jobs.last().unwrap().clone();
+    job.r#ref.job = JobId::from("retry-review");
+    job.current = false;
+    let mut result = facts.pending_results[0].clone();
+    result.binding.job = job.r#ref.clone();
+    result.outcome = JobOutcome::Failed(FailureClass::Timeout);
+    facts.jobs.push(job.clone());
+    facts.pending_results.push(result);
+    job.r#ref.job = JobId::from("replaced-ready");
+    job.state = JobState::Ready;
+    job.last_runtime_envelope = None;
+    facts.jobs.push(job);
+    let git = facts_git_for_test(&facts);
+    let Derivation::Continue(step) =
+        derive_next_step(&facts, &git, &thala_domain::ports::DeterministicFallback)
+    else {
+        panic!("claim closed")
+    };
+    assert_eq!(
+        step.trace
+            .reconciled
+            .retry_counts
+            .get(&StageId::from("review")),
+        Some(&2)
+    );
+    assert_eq!(
+        step.trace
+            .reconciled
+            .retry_counts
+            .get(&StageId::from("build")),
+        None
+    );
+}

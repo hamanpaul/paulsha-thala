@@ -409,6 +409,18 @@ impl Engine<'_> {
         if !unmet.is_empty() {
             return Err(fail(format!("未滿足 {}", unmet.join("；"))));
         }
+        let actual = handoff::marker_file_sha256(&self.state)
+            .map_err(|e| fail(format!("marker 無效：{e}")))?;
+        // journal 已有紀錄：檔案必須存在且 sha256 相符，不重寫。
+        if let Some(recorded) = &progress.handoff_marker_sha256 {
+            return match actual {
+                None => Err(fail("journal 已記錄 marker 但檔案不存在".into())),
+                Some(actual) if actual != *recorded => {
+                    Err(fail("marker 檔內容與 journal 記錄的 sha256 不符".into()))
+                }
+                Some(_) => Ok(()),
+            };
+        }
         let expected = handoff::HandoffMarkerRecord::new(
             progress.installer_run_label.clone(),
             db_identity,
@@ -417,28 +429,19 @@ impl Engine<'_> {
             artifact.binary_digest,
             evidence.evidence_manifest_sha256,
         );
-        let existing =
-            handoff::read_marker(&self.state).map_err(|e| fail(format!("marker 無效：{e}")))?;
-        let actual = handoff::marker_file_sha256(&self.state)
-            .map_err(|e| fail(format!("marker 無效：{e}")))?;
-        let recorded = match (&progress.handoff_marker_sha256, existing, actual) {
-            (Some(recorded), Some(_), Some(actual)) => {
-                if *recorded != actual {
-                    return Err(fail("marker 檔內容與 journal 記錄的 sha256 不符".into()));
-                }
-                return Ok(());
-            }
-            (Some(_), _, _) => {
-                return Err(fail("journal 已記錄 marker 但檔案不存在".into()));
-            }
-            (None, Some(marker), Some(actual)) => {
+        let recorded = match actual {
+            // 落盤後、記 journal 前中斷：逐欄核對後補記，不重寫。
+            Some(actual) => {
+                let marker = handoff::read_marker(&self.state)
+                    .map_err(|e| fail(format!("marker 無效：{e}")))?
+                    .ok_or_else(|| fail("marker 檔案消失".into()))?;
                 let fields = marker.mismatched_fields(&expected);
                 if !fields.is_empty() {
                     return Err(fail(format!("既有 marker 欄位不符：{}", fields.join("、"))));
                 }
                 actual
             }
-            (None, _, _) => {
+            None => {
                 self.crash("15_before_marker");
                 let sha = handoff::write_marker(&self.state, &expected)
                     .map_err(|e| fail(format!("寫入 marker 失敗：{e}")))?;

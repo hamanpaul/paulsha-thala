@@ -1434,6 +1434,45 @@ mod post_install_facts_tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
+    fn object_store_distinguishes_deployments_and_lock_files() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let objects = root.path().join("objects");
+        fs::create_dir(&objects).unwrap();
+        let core = crate::platform::unix::current_uid_gid();
+        for (name, mode) in [
+            ("read", 0o444),
+            ("group", 0o440),
+            ("write", 0o644),
+            ("bad", 0o646),
+            ("active.lock", 0o644),
+        ] {
+            fs::write(objects.join(name), b"").unwrap();
+            fs::set_permissions(objects.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        fs::create_dir(objects.join("fanout")).unwrap();
+        fs::set_permissions(objects.join("fanout"), fs::Permissions::from_mode(0o2750)).unwrap();
+        let (_, local) = super::inspect_object_store(&objects, core, false).unwrap();
+        assert_eq!(
+            local.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(),
+            ["bad"]
+        );
+        let (_, container) = super::inspect_object_store(&objects, core, true).unwrap();
+        assert_eq!(
+            container.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(),
+            ["bad", "write"]
+        );
+        assert_eq!(
+            fs::metadata(objects.join("write"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+    }
+
+    #[test]
     fn object_store_reports_permissions_without_changing_them() {
         let root = tempfile::tempdir().unwrap();
         let objects = root.path().join("objects");

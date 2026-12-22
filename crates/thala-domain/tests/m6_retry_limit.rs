@@ -148,13 +148,44 @@ fn wait_and_blocked_failures_do_not_count() {
         FailureClass::Sandbox,
         FailureClass::ExecutorConfig,
     ] {
-        let facts = m2_failed_review(m2_review_case(), failure);
+        use thala_domain::next_step::{BlockedReason, NextAction, WaitingCondition};
+        use thala_domain::resource::SubscriptionAvailability;
+        let mut facts = m2_failed_review(m2_review_case(), failure);
+        if failure == FailureClass::RateLimited {
+            facts
+                .resources
+                .subscriptions
+                .push(SubscriptionAvailability {
+                    subscription: "test".into(),
+                    agent_model: reviewer_model(),
+                    weekly_remaining_pct: Some(80),
+                    five_hour_exhausted: false,
+                    rate_limited_retry_after_secs: Some(30),
+                    credential_ok: true,
+                    cli_present: true,
+                    weekly_reset_unix: None,
+                    five_hour_reset_unix: None,
+                    observed_unix: None,
+                    valid_until_unix: None,
+                    weekly_observed_unix: None,
+                    five_hour_observed_unix: None,
+                });
+        }
+        if failure == FailureClass::Capacity {
+            facts.resources.running_jobs_global = facts.authorization.max_concurrent_jobs_global;
+        }
         let git = facts_git_for_test(&facts);
         let Derivation::Continue(step) =
             derive_next_step(&facts, &git, &thala_domain::ports::DeterministicFallback)
         else {
             panic!("claim closed")
         };
+        assert!(step.actions().iter().any(|action| match failure {
+            FailureClass::RateLimited => matches!(action, NextAction::Waiting(WaitingCondition::RateLimitRetryAfter { .. })),
+            FailureClass::Capacity => matches!(action, NextAction::Waiting(WaitingCondition::AgentCapacity)),
+            _ => matches!(action, NextAction::Blocked { reason: BlockedReason::JobRecoveryBlocked(class) } if *class == failure),
+        }), "{failure:?}: {:?}", step.actions());
+        assert!(!step.actions().iter().any(|action| matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("review"))));
         assert_eq!(
             step.trace
                 .reconciled

@@ -2432,7 +2432,12 @@ fn dispatch_ready_with_trace(
     } else {
         None
     };
-    let outcome = thala_store::write::dispatch_job_with_reservations_and_trace_and_quota_ttl(
+    // 序號取自推導時的 facts；交易內若策略或授權已變動，以新資料下一輪重新推導。
+    let preparation = thala_store::write::DispatchPreparationRecord {
+        policy_activated_seq: facts.scheduling.as_ref().map(|policy| policy.activated_seq),
+        authorization_latest_seq: facts.authorization_latest_seq,
+    };
+    let report = thala_store::write::dispatch_job_prepared(
         connection,
         &record,
         config.worktree_capacity,
@@ -2445,8 +2450,17 @@ fn dispatch_ready_with_trace(
         config.weekly_quota_ttl_secs,
         m5_concurrency::configured_limits(config).as_ref(),
         &facts.resources.provider_of_model,
+        &preparation,
     )
     .map_err(store_error)?;
+    if report.refusal == Some(thala_store::write::DispatchRefusalKind::PreparationStale) {
+        eprintln!(
+            "派工準備已過期（策略或授權在推導後變動），下一輪重新推導：claim {} stage {}",
+            facts.claim.id, ready.stage
+        );
+        return Ok(());
+    }
+    let outcome = report.outcome;
     if outcome == thala_store::write::DispatchOutcome::Dispatched {
         crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreDispatchAfterCommit);
         m5_shadow_after_dispatch();
@@ -11852,5 +11866,57 @@ mod slot_cap_tests {
         apply_policy_slot_caps(&mut facts, NOW);
         assert_eq!(facts.resources.concurrency_limits, before);
         assert!(facts.resources.policy_slot_caps.is_empty());
+    }
+}
+
+/// b0prepseq：推導之後、派工交易之前切換策略，Core 以舊 facts 派工會被交易內核對擋下，
+/// 不建立 job；重新載入 facts 後可派。全程不需要 Git 子程序。
+#[cfg(test)]
+mod prepared_dispatch_tests {
+    use super::tests::core_api_fixture;
+    use super::*;
+    use thala_domain::ids::NonEmptyString;
+    use thala_domain::scheduling::{ProfileNameKind, SchedulingPolicyRecord};
+
+    fn job_count(connection: &Connection) -> i64 {
+        connection
+            .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn stale_facts_after_policy_switch_create_no_job_then_reloaded_facts_dispatch() {
+        let (connection, persisted, config, mut ready) = core_api_fixture("prepared", 100, 1000);
+        ready.agent_model = thala_testkit::builders::builder_model();
+        let now = 5_000;
+        let load = || {
+            load_claim_facts_for_tick(&connection, &persisted.claim.id, "runtime", now, &config)
+                .unwrap()
+        };
+        let stale_facts = load();
+        assert!(stale_facts.scheduling.is_none());
+
+        let policy =
+            SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+        thala_store::write::record_scheduling_policy_version(&connection, &policy, 1).unwrap();
+        thala_store::write::activate_scheduling_policy(
+            &connection,
+            &policy.revision,
+            ProfileNameKind::Fast,
+            None,
+            &NonEmptyString::new("測試").unwrap(),
+            2,
+        )
+        .unwrap();
+
+        dispatch_ready_with_trace(&connection, &config, &stale_facts, &ready, now, None, None)
+            .unwrap();
+        assert_eq!(job_count(&connection), 0);
+
+        let fresh_facts = load();
+        assert!(fresh_facts.scheduling.is_some());
+        dispatch_ready_with_trace(&connection, &config, &fresh_facts, &ready, now, None, None)
+            .unwrap();
+        assert_eq!(job_count(&connection), 1);
     }
 }

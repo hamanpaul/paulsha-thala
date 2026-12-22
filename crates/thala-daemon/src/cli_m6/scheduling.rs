@@ -254,6 +254,43 @@ fn content_issues(policy: &SchedulingPolicyRecord) -> Vec<Finding> {
             issues.push(finding(format!("models[{i}].personas"), "角色重複"));
         }
     }
+    let r = &policy.role_min_tier;
+    if r.planner < thala_domain::scheduling::PLANNER_FLOOR {
+        issues.push(finding(
+            "role_min_tier.planner",
+            "planner 最低 tier 不得低於 tier3（owner 裁決）",
+        ));
+    }
+    if r.builder < thala_domain::scheduling::BUILDER_FLOOR {
+        issues.push(finding(
+            "role_min_tier.builder",
+            "builder 最低 tier 不得低於 tier1（owner 裁決）",
+        ));
+    }
+    if r.reviewer <= r.builder {
+        issues.push(finding(
+            "role_min_tier.reviewer",
+            "reviewer 最低 tier 必須嚴格高於 builder",
+        ));
+    }
+    for (name, p) in [
+        ("fast", &policy.profiles.fast),
+        ("balanced", &policy.profiles.balanced),
+        ("stable", &policy.profiles.stable),
+    ] {
+        for (role, order) in [
+            ("planner", &p.tier_order_per_role.planner),
+            ("builder", &p.tier_order_per_role.builder),
+            ("reviewer", &p.tier_order_per_role.reviewer),
+        ] {
+            let at = format!("profiles.{name}.tier_order_per_role.{role}");
+            if order.is_empty() {
+                issues.push(finding(at, "tier 順序不得為空"));
+            } else if order.iter().collect::<BTreeSet<_>>().len() != order.len() {
+                issues.push(finding(at, "tier 順序有重複"));
+            }
+        }
+    }
     for (name, s) in &policy.subscriptions {
         if name.trim().is_empty() {
             issues.push(finding("subscriptions", "訂閱名稱不得為空"));
@@ -425,9 +462,19 @@ fn parse_expected(value: &str) -> Result<Option<Seq>, CliError> {
         .map_err(|_| CliError::Input("--expected-active-seq 必須是序號或 none"))
 }
 
-fn store_error(error: StoreError, config: &DaemonConfig) -> CliError {
+fn store_error(error: StoreError, config: &DaemonConfig, text: bool) -> CliError {
+    let rejected = |message: String, current: Option<String>| {
+        let mut body = json!({"applied": false, "error": message});
+        if let Some(current) = current {
+            body["current_active_seq"] = json!(current);
+        }
+        match render(&body, text) {
+            Ok(out) => CliError::ConfigRejected(out),
+            Err(e) => e,
+        }
+    };
     match error {
-        StoreError::ReleaseSwitchInProgress => CliError::Rejected("維護中"),
+        StoreError::ReleaseSwitchInProgress => rejected("維護中".into(), None),
         StoreError::InvalidData(message) if message.starts_with("REFUSED") => {
             let current = open_read(config)
                 .ok()
@@ -435,7 +482,10 @@ fn store_error(error: StoreError, config: &DaemonConfig) -> CliError {
                 .flatten()
                 .map(|a| a.activated_seq.0.to_string())
                 .unwrap_or_else(|| "none".into());
-            CliError::ConfigRejected(format!("{message}（目前啟用序號：{current}）"))
+            rejected(
+                format!("{message}（目前啟用序號：{current}）"),
+                Some(current),
+            )
         }
         _ => CliError::Store,
     }
@@ -466,7 +516,7 @@ fn apply(
     .map_err(|_| CliError::Store)?;
     let now = now_unix();
     let recorded = thala_store::write::record_scheduling_policy_version(&connection, &policy, now)
-        .map_err(|e| store_error(e, config))?;
+        .map_err(|e| store_error(e, config, text))?;
     let outcome = thala_store::write::activate_scheduling_policy(
         &connection,
         &policy.revision,
@@ -475,7 +525,7 @@ fn apply(
         &reason,
         now,
     )
-    .map_err(|e| store_error(e, config))?;
+    .map_err(|e| store_error(e, config, text))?;
     let (seq, resent) = match outcome {
         SchedulingEventOutcome::Inserted(seq) => (seq, false),
         SchedulingEventOutcome::Duplicate(seq) => (seq, true),

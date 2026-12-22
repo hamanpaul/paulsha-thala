@@ -336,3 +336,69 @@ fn validate_lists_multiple_content_errors_with_field_paths() {
         );
     }
 }
+
+#[test]
+fn validate_lists_role_tier_and_profile_issues_with_paths() {
+    let env = Env::new();
+    let mut body = policy("");
+    body["role_min_tier"]["planner"] = json!("tier1");
+    body["profiles"]["fast"]["tier_order_per_role"]["planner"] = json!([]);
+    body["profiles"]["stable"]["tier_order_per_role"]["builder"] = json!(["tier1", "tier1"]);
+    let file = env.file("p.json", &body);
+    let (code, out, _) = env.run(&["scheduling", "validate", "--file", file.to_str().unwrap()]);
+    assert_eq!(code, 3, "{out}");
+    let found = paths(&out);
+    for expected in [
+        "revision",
+        "role_min_tier.planner",
+        "profiles.fast.tier_order_per_role.planner",
+        "profiles.stable.tier_order_per_role.builder",
+    ] {
+        assert!(
+            found.iter().any(|p| p == expected),
+            "{expected} 不在 {found:?}"
+        );
+    }
+    // 只有角色與 profile 問題時也要逐項列出，不得只剩 `$`
+    let mut only = policy("rev-x");
+    only["profiles"]["fast"]["tier_order_per_role"]["planner"] = json!([]);
+    only["profiles"]["balanced"]["tier_order_per_role"]["reviewer"] = json!([]);
+    let file = env.file("q.json", &only);
+    let (code, out, _) = env.run(&["scheduling", "validate", "--file", file.to_str().unwrap()]);
+    assert_eq!(code, 3, "{out}");
+    let found = paths(&out);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(!found.iter().any(|p| p == "$"));
+}
+
+#[test]
+fn apply_rejections_are_single_json_objects() {
+    let env = Env::new();
+    let a = env.file("a.json", &policy("rev-a"));
+    let (code, _, _) = env.apply(&a, "balanced", "none", "首次啟用");
+    assert_eq!(code, 0);
+    let (code, body, stderr) = env.apply(&a, "fast", "none", "錯誤預期");
+    assert_eq!(code, 3);
+    assert!(body.is_object(), "{stderr}");
+    assert_eq!(body["applied"], false);
+    assert!(body["error"].as_str().unwrap().contains("目前啟用序號"));
+    assert!(body["current_active_seq"].is_string());
+
+    let conn = thala_store::connection::open_checked(
+        common::cli::state_db(&env.config),
+        &thala_daemon::cli::current_schema_range(),
+        true,
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+         VALUES ('g-test', 'release_switch', 'test', '{}', 1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let (code, body, stderr) = env.apply(&a, "fast", "none", "維護中重送");
+    assert_eq!(code, 3);
+    assert!(body.is_object(), "{stderr}");
+    assert!(body["error"].as_str().unwrap().contains("維護中"));
+}

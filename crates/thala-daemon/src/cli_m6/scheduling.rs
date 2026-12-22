@@ -203,9 +203,86 @@ fn now_unix() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-fn read_policy(path: &Path) -> Result<Result<SchedulingPolicyRecord, Finding>, CliError> {
+/// 讀檔並解析；JSON 格式錯誤只有一筆（路徑 `$`），否則回傳策略與全部內容問題。
+fn read_policy(path: &Path) -> Result<(Option<SchedulingPolicyRecord>, Vec<Finding>), CliError> {
     let text = fs::read_to_string(path).map_err(|_| CliError::Input("輸入檔案無法讀取"))?;
-    Ok(SchedulingPolicyRecord::parse(&text).map_err(|e| finding("$", e.to_string())))
+    match serde_json::from_str::<SchedulingPolicyRecord>(&text) {
+        Err(e) => Ok((None, vec![finding("$", format!("調度策略解析失敗：{e}"))])),
+        Ok(policy) => {
+            let issues = content_issues(&policy);
+            Ok((Some(policy), issues))
+        }
+    }
+}
+
+/// 內容驗證：逐欄位列出問題；其餘規則交給 `validate`，只在上列沒有發現時補一筆（路徑 `$`）。
+fn content_issues(policy: &SchedulingPolicyRecord) -> Vec<Finding> {
+    use std::collections::BTreeSet;
+    let mut issues = Vec::new();
+    if policy.schema_version != thala_domain::scheduling::SCHEDULING_SCHEMA_VERSION {
+        issues.push(finding("schema_version", "schema_version 不支援"));
+    }
+    if policy.revision.trim().is_empty() {
+        issues.push(finding("revision", "revision 不得為空"));
+    }
+    if policy.models.is_empty() {
+        issues.push(finding("models", "models 不得為空"));
+    }
+    let mut seen = BTreeSet::new();
+    for (i, m) in policy.models.iter().enumerate() {
+        let model = &m.agent_model;
+        if model.harness.trim().is_empty() || model.model.trim().is_empty() {
+            issues.push(finding(
+                format!("models[{i}].agent_model"),
+                "harness 與 model 不得為空",
+            ));
+        } else if !seen.insert(model) {
+            issues.push(finding(
+                format!("models[{i}].agent_model"),
+                format!("模型重複：{}/{}", model.harness, model.model),
+            ));
+        }
+        if m.evidence_revision.trim().is_empty() {
+            issues.push(finding(
+                format!("models[{i}].evidence_revision"),
+                "缺少能力證據版本",
+            ));
+        }
+        if m.personas.is_empty() {
+            issues.push(finding(format!("models[{i}].personas"), "未指定角色"));
+        } else if m.personas.iter().collect::<BTreeSet<_>>().len() != m.personas.len() {
+            issues.push(finding(format!("models[{i}].personas"), "角色重複"));
+        }
+    }
+    for (name, s) in &policy.subscriptions {
+        if name.trim().is_empty() {
+            issues.push(finding("subscriptions", "訂閱名稱不得為空"));
+        }
+        if s.max_used_pct.is_some_and(|p| p == 0 || p > 100) {
+            issues.push(finding(
+                format!("subscriptions.{name}.max_used_pct"),
+                "須在 1..=100",
+            ));
+        }
+        for (j, rule) in s.concurrency_rules.iter().enumerate() {
+            let at = format!("subscriptions.{name}.concurrency_rules[{j}]");
+            if rule.slots == 0 {
+                issues.push(finding(format!("{at}.slots"), "並行格數須大於 0"));
+            }
+            if rule.remaining_gte_pct.is_some_and(|p| p > 100) {
+                issues.push(finding(format!("{at}.remaining_gte_pct"), "不得大於 100"));
+            }
+            if rule.remaining_gte_pct.is_none() && rule.expires_within_secs.is_none() {
+                issues.push(finding(at, "至少要有一個條件"));
+            }
+        }
+    }
+    if issues.is_empty() {
+        if let Err(e) = policy.validate() {
+            issues.push(finding("$", e.to_string()));
+        }
+    }
+    issues
 }
 
 fn render(value: &Value, text: bool) -> Result<String, CliError> {
@@ -241,13 +318,13 @@ fn validated(
     file: &Path,
     text: bool,
 ) -> Result<(SchedulingPolicyRecord, Vec<Finding>), CliError> {
-    let (issues, warnings, policy) = match read_policy(file)? {
-        Err(issue) => (vec![issue], vec![], None),
-        Ok(policy) => {
-            let report = cross_validate(&policy, config);
-            (report.issues, report.warnings, Some(policy))
-        }
-    };
+    let (policy, mut issues) = read_policy(file)?;
+    let mut warnings = vec![];
+    if let Some(policy) = &policy {
+        let report = cross_validate(policy, config);
+        issues.extend(report.issues);
+        warnings = report.warnings;
+    }
     match policy {
         Some(policy) if issues.is_empty() => Ok((policy, warnings)),
         _ => {

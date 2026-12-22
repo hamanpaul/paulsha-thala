@@ -37,7 +37,7 @@
 
 順序固定，前一步檢查通過才做下一步：
 
-1. adapter 支援（`harness_tables`）：在對應 harness 表的 `models` 加入模型（pi 則在 `api_profiles` 的 `models`）。檢查：`thala scheduling validate` 不再出現該模型的 `models[N].agent_model` 問題；新 harness 另需 `dispatch_enabled=true` 才會派工，否則只有警告。
-2. `capability_tiers`：在設定的 tier 表加入該模型與 tier。檢查：`validate` 沒有 `models[N].tier` 問題（設定有 `capability_tiers` 時，策略 tier 必須與該表相同）。
-3. 策略：在新 revision 的 `models` 與（新 harness 時的）`subscriptions` 加入。檢查：`validate` 全部通過後 `apply`，`show` 看到新 revision。
-4. 授權：最後才以 `thala submit` 修訂授權，讓需要的 claim 納入該模型。檢查：`thala status <claim>` 的授權含該模型，之後的 job 以 `thala inspect <job>` 看派工選模紀錄，確認可選到它。
+1. adapter 支援（`harness_tables`）：在對應 harness 表的 `models` 加入模型（pi 則在 `api_profiles` 的 `models`）。檢查：`thala scheduling validate --file <策略檔>` 不再出現該模型的 `models[N].agent_model` 問題；新 harness 另需 `dispatch_enabled=true` 才會派工，否則只有警告。
+2. `capability_tiers`：在設定的 tier 表加入該模型與 tier。檢查：`thala scheduling validate --file <策略檔>` 沒有 `models[N].tier` 問題（設定有 `capability_tiers` 時，策略 tier 必須與該表相同）。
+3. 策略：在新 revision 的 `models` 與（新 harness 時的）`subscriptions` 加入。檢查：`thala scheduling validate --file <策略檔>` 通過後，執行 `thala scheduling apply --file <策略檔> --profile <profile> --expected-active-seq <序號|none> --reason <原因>`，再以 `thala scheduling show` 看到新 revision。
+4. 授權：最後才修訂授權，讓需要的 claim 納入該模型：`thala submit --file <SubmitRecord 檔> --revise-authorization <claim>`。檢查：`thala status --claim <claim>` 的授權含該模型；之後該 claim 的 job 以 `thala inspect --claim <claim> <job>@<attempt>` 看派工選模紀錄，確認可選到它。

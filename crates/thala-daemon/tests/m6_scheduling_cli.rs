@@ -312,3 +312,27 @@ fn apply_requires_all_parameters() {
         assert_eq!(code, 2, "缺少第 {skip} 個參數：{args:?}");
     }
 }
+
+#[test]
+fn validate_lists_multiple_content_errors_with_field_paths() {
+    let env = Env::new();
+    let mut body = policy("");
+    body["models"][0]["evidence_revision"] = json!("");
+    body["models"][1]["personas"] = json!([]);
+    body["subscriptions"]["claude"]["max_used_pct"] = json!(0);
+    let file = env.file("p.json", &body);
+    let (code, out, _) = env.run(&["scheduling", "validate", "--file", file.to_str().unwrap()]);
+    assert_eq!(code, 3, "{out}");
+    let found = paths(&out);
+    for expected in [
+        "revision",
+        "models[0].evidence_revision",
+        "models[1].personas",
+        "subscriptions.claude.max_used_pct",
+    ] {
+        assert!(
+            found.iter().any(|p| p == expected),
+            "{expected} 不在 {found:?}"
+        );
+    }
+}

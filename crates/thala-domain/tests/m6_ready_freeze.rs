@@ -1,0 +1,288 @@
+//! M6 b0freeze-a：Ready job 預留後策略啟用／授權修訂的序號判定。
+use std::collections::BTreeSet;
+use thala_domain::authorization::AgentModel;
+use thala_domain::budget::{LedgerEntry, LedgerKind, Units};
+use thala_domain::digest::Digest;
+use thala_domain::facts::ClaimFacts;
+use thala_domain::ids::{
+    BudgetId, JobId, LedgerEntryId, NonEmptyString, ReservationId, Seq, StageId,
+};
+use thala_domain::job::{
+    ready_reselect_reason, InputManifest, Job, JobRef, JobState, ReadyReselectReason, Shell,
+};
+use thala_domain::persona::Persona;
+use thala_domain::scheduling::{
+    ProfileNameKind, SchedulingActivationRecord, SchedulingPolicyRecord,
+    SchedulingPolicyVersionRecord, SchedulingSelectionFacts,
+};
+use thala_testkit::builders::ClaimFactsBuilder;
+
+const RESERVED: u64 = 10;
+
+fn jref(name: &str) -> JobRef {
+    JobRef {
+        job: JobId::from(name),
+        attempt: 1,
+    }
+}
+
+fn job(name: &str, model: AgentModel) -> Job {
+    Job {
+        r#ref: jref(name),
+        claim: "freeze".into(),
+        stage: StageId::from("build"),
+        persona: Persona::Builder,
+        agent_model: model,
+        shell: Shell::Bash,
+        stage_contract_digest: Digest([2; 32]),
+        input: InputManifest {
+            skill_list_digest: Digest([1; 32]),
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: Default::default(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+            child_inputs: Default::default(),
+        },
+        reservation: ReservationId::from(format!("res-{name}")),
+        generation: 0,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    }
+}
+
+fn codex() -> AgentModel {
+    AgentModel {
+        harness: "codex".into(),
+        model: "m".into(),
+    }
+}
+
+fn pi() -> AgentModel {
+    AgentModel {
+        harness: "pi".into(),
+        model: "api".into(),
+    }
+}
+
+fn reserve(job: &JobRef, seq: u64, id: &str) -> LedgerEntry {
+    LedgerEntry {
+        id: LedgerEntryId::from(id),
+        budget: BudgetId::from("b"),
+        reservation: ReservationId::from(format!("res-{id}")),
+        kind: LedgerKind::Reserve,
+        amount: Units(1),
+        job: Some(job.clone()),
+        settlement_key: None,
+        seq: Seq(seq),
+    }
+}
+
+fn scheduling(activated: u64) -> SchedulingSelectionFacts {
+    let policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    let supported = policy
+        .models
+        .iter()
+        .map(|m| m.agent_model.clone())
+        .collect();
+    let activation = SchedulingActivationRecord {
+        version: SchedulingPolicyVersionRecord {
+            revision: policy.revision.clone(),
+            policy_digest: policy.digest(),
+            schema_version: policy.schema_version,
+            policy,
+            recorded_unix: 1,
+            recorded_seq: Seq(1),
+        },
+        profile: ProfileNameKind::Balanced,
+        activated_seq: Seq(activated),
+        previous_activated_seq: None,
+        reason: NonEmptyString::new("測試").unwrap(),
+    };
+    SchedulingSelectionFacts::new(activation, supported, vec![])
+}
+
+/// facts 內含該 job 與其 Reserve（序號 RESERVED），無策略、無授權修訂。
+fn setup(j: &Job) -> ClaimFacts {
+    let mut facts = ClaimFactsBuilder::new("freeze").build();
+    facts.jobs = vec![j.clone()];
+    facts.ledger = vec![reserve(&j.r#ref, RESERVED, "r1")];
+    facts.scheduling = None;
+    facts.authorization_latest_seq = None;
+    facts.launch_pending_jobs.clear();
+    facts
+}
+
+fn reason(facts: &ClaimFacts, j: &Job) -> Option<ReadyReselectReason> {
+    ready_reselect_reason(facts, j)
+}
+
+#[test]
+fn policy_activated_after_reserve() {
+    let j = job("a", codex());
+    let mut facts = setup(&j);
+    facts.scheduling = Some(scheduling(RESERVED + 1));
+    assert_eq!(
+        reason(&facts, &j),
+        Some(ReadyReselectReason::PolicyActivated {
+            activated_seq: Seq(RESERVED + 1)
+        })
+    );
+}
+
+#[test]
+fn policy_before_or_equal_reserve_is_unchanged() {
+    let j = job("a", codex());
+    let mut facts = setup(&j);
+    facts.scheduling = Some(scheduling(RESERVED - 1));
+    assert_eq!(reason(&facts, &j), None);
+    facts.scheduling = Some(scheduling(RESERVED));
+    assert_eq!(reason(&facts, &j), None);
+}
+
+#[test]
+fn authorization_revised_after_reserve() {
+    let j = job("a", codex());
+    let mut facts = setup(&j);
+    facts.authorization_latest_version = 7;
+    facts.authorization_latest_seq = Some(Seq(RESERVED + 2));
+    assert_eq!(
+        reason(&facts, &j),
+        Some(ReadyReselectReason::AuthorizationRevised {
+            version: 7,
+            seq: Seq(RESERVED + 2)
+        })
+    );
+    facts.authorization_latest_seq = Some(Seq(RESERVED));
+    assert_eq!(reason(&facts, &j), None);
+}
+
+#[test]
+fn both_changed_prefers_authorization() {
+    let j = job("a", codex());
+    let mut facts = setup(&j);
+    facts.scheduling = Some(scheduling(RESERVED + 1));
+    facts.authorization_latest_version = 3;
+    facts.authorization_latest_seq = Some(Seq(RESERVED + 1));
+    assert!(matches!(
+        reason(&facts, &j),
+        Some(ReadyReselectReason::AuthorizationRevised { version: 3, .. })
+    ));
+}
+
+#[test]
+fn no_policy_no_revision_is_none() {
+    let j = job("a", codex());
+    assert_eq!(reason(&setup(&j), &j), None);
+}
+
+#[test]
+fn non_eligible_jobs_are_none() {
+    let j = job("a", codex());
+    let mut facts = setup(&j);
+    facts.scheduling = Some(scheduling(RESERVED + 1));
+    facts.authorization_latest_seq = Some(Seq(RESERVED + 1));
+    assert!(reason(&facts, &j).is_some());
+
+    let mut pending = facts.clone();
+    pending.launch_pending_jobs.insert(j.r#ref.clone());
+    assert_eq!(reason(&pending, &j), None);
+
+    let mut not_current = j.clone();
+    not_current.current = false;
+    assert_eq!(reason(&facts, &not_current), None);
+
+    let mut terminal = j.clone();
+    terminal.state = JobState::Terminal { collected: true };
+    assert_eq!(reason(&facts, &terminal), None);
+
+    let gate = job("a", AgentModel::local_gate());
+    assert_eq!(reason(&facts, &gate), None);
+
+    let mut no_reserve = facts.clone();
+    no_reserve.ledger.clear();
+    assert_eq!(reason(&no_reserve, &j), None);
+    let mut other_kind = facts.clone();
+    other_kind.ledger[0].kind = LedgerKind::Bind;
+    assert_eq!(reason(&other_kind, &j), None);
+}
+
+#[test]
+fn launched_is_none() {
+    let mut j = job("a", codex());
+    j.state = JobState::Launched(thala_domain::job::RuntimeEnvelope {
+        runtime_instance_id: "r".into(),
+        pid: 2,
+        process_start_time: 3,
+        process_group_id: 2,
+        nonce: "n".into(),
+    });
+    let mut facts = setup(&j);
+    facts.scheduling = Some(scheduling(RESERVED + 1));
+    assert_eq!(reason(&facts, &j), None);
+}
+
+#[test]
+fn unrelated_facts_do_not_change_result() {
+    let j = job("a", codex());
+    let mut facts = setup(&j);
+    facts.scheduling = Some(scheduling(RESERVED + 1));
+    let expected = reason(&facts, &j);
+    assert!(expected.is_some());
+
+    // 其他 claim／job 的預留（序號較大）
+    facts
+        .ledger
+        .push(reserve(&jref("other"), RESERVED + 50, "r2"));
+    assert_eq!(reason(&facts, &j), expected);
+    // observed_seq 改變
+    facts.observed_seq = Seq(9999);
+    assert_eq!(reason(&facts, &j), expected);
+    // 並行格數
+    facts.authorization.max_concurrent_jobs_global += 5;
+    facts.authorization.max_concurrent_jobs_per_subscription += 5;
+    assert_eq!(reason(&facts, &j), expected);
+    // 額度觀測更新
+    facts.resources.subscriptions.clear();
+    assert_eq!(reason(&facts, &j), expected);
+}
+
+#[test]
+fn api_job_without_subscription_reserve_is_decidable() {
+    let j = job("api", pi());
+    let mut facts = setup(&j);
+    facts.scheduling = Some(scheduling(RESERVED + 1));
+    assert!(matches!(
+        reason(&facts, &j),
+        Some(ReadyReselectReason::PolicyActivated { .. })
+    ));
+}
+
+#[test]
+fn enum_serde_round_trip() {
+    let cases = [
+        (
+            ReadyReselectReason::PolicyActivated {
+                activated_seq: Seq(5),
+            },
+            r#"{"policy_activated":{"activated_seq":5}}"#,
+        ),
+        (
+            ReadyReselectReason::AuthorizationRevised {
+                version: 2,
+                seq: Seq(6),
+            },
+            r#"{"authorization_revised":{"version":2,"seq":6}}"#,
+        ),
+    ];
+    for (value, text) in cases {
+        assert_eq!(serde_json::to_string(&value).unwrap(), text);
+        assert_eq!(
+            serde_json::from_str::<ReadyReselectReason>(text).unwrap(),
+            value
+        );
+    }
+}

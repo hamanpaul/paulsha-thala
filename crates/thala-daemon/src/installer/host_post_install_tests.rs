@@ -263,6 +263,7 @@ impl Rig {
             db_identity: None,
             smoke_submit_sha256: None,
             post_install,
+            handoff_marker_sha256: None,
         });
         run
     }

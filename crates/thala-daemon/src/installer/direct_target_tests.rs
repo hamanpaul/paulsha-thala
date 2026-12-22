@@ -44,6 +44,7 @@ fn progress() -> InstallProgressRecord {
         db_identity: None,
         smoke_submit_sha256: None,
         post_install: None,
+        handoff_marker_sha256: None,
     }
 }
 #[test]

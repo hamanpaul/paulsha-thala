@@ -573,6 +573,7 @@ fn c9_resume_after_kill_in_step_12_reaches_step_16_file_target() {
             db_identity: None,
             smoke_submit_sha256: None,
             post_install: None,
+            handoff_marker_sha256: None,
         };
         run.install_progress = Some(p.clone());
         e.save(&mut run).unwrap();
@@ -1398,6 +1399,7 @@ fn digest_target_resume_rejects_changed_deployment_without_effects() {
         db_identity: None,
         smoke_submit_sha256: None,
         post_install: None,
+        handoff_marker_sha256: None,
     };
     progress.deployment_sha256 = Some("previous".into());
     run.install_progress = Some(progress);
@@ -1450,6 +1452,7 @@ fn dry_run_accepts_existing_direct_journal() {
         db_identity: None,
         smoke_submit_sha256: None,
         post_install: None,
+        handoff_marker_sha256: None,
     });
     atomic_json(&state.join("journal.json"), &run).unwrap();
     let env = BTreeMap::from([("THALA_DEPLOYMENT".into(), "direct".into())]);
@@ -1594,6 +1597,7 @@ fn resume_rejects_direct_journal_with_container_target() {
         db_identity: None,
         smoke_submit_sha256: None,
         post_install: None,
+        handoff_marker_sha256: None,
     });
     atomic_json(&state.join("journal.json"), &run).unwrap();
     let before = fs::read(state.join("journal.json")).unwrap();
@@ -1643,6 +1647,7 @@ fn db_identity_is_recorded_after_recovered_install_and_detects_change() {
         db_identity: None,
         smoke_submit_sha256: None,
         post_install: None,
+        handoff_marker_sha256: None,
     };
     run.install_progress = Some(p.clone());
     e.save(&mut run).unwrap();

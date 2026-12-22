@@ -144,6 +144,9 @@ pub struct InstallProgressRecord {
     /// 第 14 步安裝後驗證的進度；沒有時不序列化，舊 journal 照常可讀。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_install: Option<PostInstallProgressRecord>,
+    /// 交接 marker 檔原始位元組的 sha256；已寫入並記錄後才有值，沒有時不序列化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_marker_sha256: Option<String>,
 }
 
 /// 安裝後驗證的進度：重啟意圖先落盤，重啟完成與驗證結果隨後記錄。

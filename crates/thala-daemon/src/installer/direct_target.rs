@@ -30,6 +30,8 @@ pub struct DirectTargetRecord {
     state: PathBuf,
     repo_id: String,
     record: DirectDeploymentRecord,
+    /// 取得 image Id 的 docker 執行檔；環境 THALA_DOCKER 可覆寫，預設走 PATH 的 docker。
+    docker: PathBuf,
 }
 
 pub use DirectTargetRecord as DirectTarget;
@@ -159,12 +161,46 @@ impl DirectTargetRecord {
         if let Some(image) = environment.get("THALA_IMAGE") {
             ctl.environment.insert("THALA_IMAGE".into(), image.clone());
         }
+        let docker = environment
+            .get("THALA_DOCKER")
+            .map_or_else(|| PathBuf::from("docker"), PathBuf::from);
         Ok(Self {
             ctl,
             state: state.into(),
             repo_id,
             record,
+            docker,
         })
+    }
+    /// 讀取一般檔（不跟隨最後一段 symlink）。
+    fn read_plain_file(path: &Path) -> Result<Vec<u8>, InstallerError> {
+        let fail = |what: &str| InstallerError::Adapter(format!("交接產物：{what}"));
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| fail(&format!("無法讀取 {}：{e}", path.display())))?;
+        if !file.metadata().map_err(io_error)?.is_file() {
+            return Err(fail(&format!("{} 不是一般檔", path.display())));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(io_error)?;
+        Ok(bytes)
+    }
+    fn plain_digest(value: &str) -> Option<String> {
+        (value.len() == 64
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| value.to_owned())
+    }
+    fn image_id_digest(value: &str) -> Result<String, InstallerError> {
+        value
+            .strip_prefix("sha256:")
+            .and_then(Self::plain_digest)
+            .ok_or_else(|| {
+                InstallerError::Adapter("交接產物：image Id 格式必須是 sha256:<64 hex>".into())
+            })
     }
     pub fn require_contract(&self) -> Result<(), InstallerError> {
         self.ctl.require_contract()
@@ -308,6 +344,62 @@ impl InstallTargetPort for DirectTargetRecord {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .ok_or_else(|| InstallerError::Adapter("缺少 runtime 實例識別".into()))
+    }
+    fn handoff_artifact(&self) -> Result<HandoffArtifactRecord, InstallerError> {
+        let current = Path::new(&self.record.runtimes).join("current");
+        match fs::symlink_metadata(&current) {
+            Ok(_) => {
+                let export: serde_json::Value = serde_json::from_slice(&Self::read_plain_file(
+                    &current.join("export.json"),
+                )?)
+                .map_err(|e| InstallerError::Adapter(format!("交接產物：export.json：{e}")))?;
+                let id = export.get("Id").and_then(|v| v.as_str()).ok_or_else(|| {
+                    InstallerError::Adapter("交接產物：export.json 缺少 Id".into())
+                })?;
+                let image_digest = Self::image_id_digest(id)?;
+                let manifest: serde_json::Value = serde_json::from_slice(&Self::read_plain_file(
+                    &current.join("thala/builtin-release/manifest.json"),
+                )?)
+                .map_err(|e| InstallerError::Adapter(format!("交接產物：manifest.json：{e}")))?;
+                let binary_digest = manifest
+                    .get("binary_sha256")
+                    .and_then(|v| v.as_str())
+                    .and_then(Self::plain_digest)
+                    .ok_or_else(|| {
+                        InstallerError::Adapter(
+                            "交接產物：manifest.json 的 binary_sha256 無效".into(),
+                        )
+                    })?;
+                Ok(HandoffArtifactRecord {
+                    image_digest,
+                    binary_digest: Some(binary_digest),
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let image = self.ctl.environment.get("THALA_IMAGE").ok_or_else(|| {
+                    InstallerError::Adapter(
+                        "交接產物：沒有 current runtime 也沒有 THALA_IMAGE".into(),
+                    )
+                })?;
+                let output = std::process::Command::new(&self.docker)
+                    .args(["image", "inspect", "--format", "{{.Id}}", image])
+                    .output()
+                    .map_err(|e| InstallerError::Adapter(format!("交接產物：docker：{e}")))?;
+                if !output.status.success() {
+                    return Err(InstallerError::Adapter(format!(
+                        "交接產物：docker image inspect 退出 {:?}",
+                        output.status.code()
+                    )));
+                }
+                let text = String::from_utf8(output.stdout)
+                    .map_err(|e| InstallerError::Adapter(e.to_string()))?;
+                Ok(HandoffArtifactRecord {
+                    image_digest: Self::image_id_digest(text.trim())?,
+                    binary_digest: None,
+                })
+            }
+            Err(e) => Err(io_error(e)),
+        }
     }
     fn restart(&self) -> Result<(), InstallerError> {
         self.ctl

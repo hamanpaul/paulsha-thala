@@ -19,6 +19,13 @@ pub trait LegacyAdapterPort {
     fn restart_period_secs(&self) -> u64;
 }
 
+/// 交接用產物身分：皆為 64 個小寫十六進位字元，不含 `sha256:` 前綴。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffArtifactRecord {
+    pub image_digest: String,
+    pub binary_digest: Option<String>,
+}
+
 /// Idempotent target operations, implemented through the host's thala-ctl (§4.11).
 pub trait InstallTargetPort {
     fn db_identity(&self) -> Result<Option<String>, InstallerError> {
@@ -65,6 +72,10 @@ pub trait InstallTargetPort {
         _target_branch: &str,
     ) -> Result<crate::cli_m4::post_install_facts::PostInstallFactsRecord, InstallerError> {
         Err(unsupported_post_install())
+    }
+    /// 交接用產物身分（只讀）。預設不支援。
+    fn handoff_artifact(&self) -> Result<HandoffArtifactRecord, InstallerError> {
+        Err(InstallerError::Adapter("此目標不支援交接產物身分".into()))
     }
     /// 目前 runtime 的實例識別。預設不支援。
     fn runtime_instance_id(&self) -> Result<String, InstallerError> {
@@ -308,3 +319,7 @@ fn c9_installer_kill_point_is_test_support_only() {
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/handoff_tests.rs"]
 mod handoff_tests;
+
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/host_marker_tests.rs"]
+mod host_marker_tests;

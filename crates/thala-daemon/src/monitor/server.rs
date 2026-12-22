@@ -1239,6 +1239,7 @@ fn doctor(connection: &Connection) -> MonitorReply {
 const STATUS_CLOSED_LIMIT: i64 = 50;
 
 fn status_view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>> {
+    // 缺少 claims 的 view 與 closure_seq 為 NULL 的 claim 都保留。
     select_view_claims(connection, "SELECT d.claim_id FROM derived_views d LEFT JOIN claims c ON c.claim_id = d.claim_id WHERE c.closure_seq IS NULL OR c.claim_id IN (SELECT claim_id FROM claims WHERE closure_seq IS NOT NULL ORDER BY closure_seq DESC LIMIT ?1) ORDER BY d.claim_id", [STATUS_CLOSED_LIMIT])
 }
 

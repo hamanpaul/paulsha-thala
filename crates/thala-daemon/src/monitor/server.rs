@@ -1450,7 +1450,7 @@ mod tests {
             view.claim = id.clone();
             view.closed = i >= 2;
             persist_derived_view(&db, &view).unwrap();
-            if i < 2 || i >= 12 {
+            if !(2..12).contains(&i) {
                 expected.push(id);
             }
         }

@@ -1460,6 +1460,8 @@ mod tests {
         let MonitorReply::Status(status) = super::status(&db, None) else {
             panic!("status 查詢失敗")
         };
+        assert_eq!(status.claims.len(), 53);
+        assert_eq!(status.claims.iter().filter(|item| item.closed).count(), 50);
         assert_eq!(
             status
                 .claims

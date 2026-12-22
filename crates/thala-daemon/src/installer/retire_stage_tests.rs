@@ -418,6 +418,9 @@ fn stage_orders_operations_and_recovers_partial_removal() {
 use super::{InstallProgressRecord, InstallTargetPort, VolumeSetKey};
 struct SuccessfulTarget;
 impl InstallTargetPort for SuccessfulTarget {
+    fn db_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(Some("test-db".into()))
+    }
     fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
         Ok(Some("b".repeat(64)))
     }
@@ -441,6 +444,12 @@ impl InstallTargetPort for SuccessfulTarget {
     }
     fn smoke_done(&self, _: &InstallProgressRecord) -> Result<bool, InstallerError> {
         Ok(true)
+    }
+    fn handoff_artifact(&self) -> Result<super::HandoffArtifactRecord, InstallerError> {
+        Ok(super::HandoffArtifactRecord {
+            image_digest: super::host_marker_tests::IMAGE.into(),
+            binary_digest: Some(super::host_marker_tests::BINARY.into()),
+        })
     }
     fn enable_intake(&self) -> Result<(), InstallerError> {
         Ok(())
@@ -590,6 +599,7 @@ fn dispatch_retire_journal_survives_engine_saves_and_recovery() {
             sample_count: config.readback_samples,
         })
     };
+    super::host_marker_tests::write_evidence(&state);
     let dispatch = |recover| {
         super::host::dispatch_cortex(
             &state,
@@ -759,6 +769,7 @@ fn dispatch_abort_restores_before_reenabling() {
                 sample_count: config.readback_samples,
             })
         };
+        super::host_marker_tests::write_evidence(&state);
         let dispatch = |recover, abort| {
             super::host::dispatch_cortex(
                 &state,

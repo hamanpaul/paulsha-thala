@@ -572,6 +572,14 @@ fn target_env(dir: &Path, state: &Path) -> BTreeMap<String, String> {
     )
     .unwrap();
     env.insert("THALA_DEPLOYMENT".into(), "direct".into());
+    // 交接證據與 current runtime（第 15 步與刪除前核對需要）。
+    fs::create_dir_all(state).unwrap();
+    super::host_marker_tests::write_evidence(state);
+    super::host_marker_tests::write_runtime_current(
+        &root.join("runtimes"),
+        super::host_marker_tests::IMAGE,
+        super::host_marker_tests::BINARY,
+    );
     env
 }
 
@@ -764,6 +772,13 @@ fn rehearsal_full_success() {
     let run: InstallerRunRecord = super::host::read_json(&state.join("journal.json")).unwrap();
     assert_eq!(run.step, InstallerStepKind::ReleaseLock);
     assert!(run.stopped.is_none());
+    // 第 15 步寫入交接 marker，journal 記有其 sha256。
+    let marker = super::handoff::read_marker(&state).unwrap().unwrap();
+    assert_eq!(
+        run.install_progress.unwrap().handoff_marker_sha256,
+        super::handoff::marker_file_sha256(&state).unwrap()
+    );
+    drop(marker);
 }
 
 // ---- 之三 b：第 10 步故障續跑、第 9 步停止後 abort、交付程序替身 ----

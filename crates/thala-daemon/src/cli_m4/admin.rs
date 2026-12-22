@@ -31,6 +31,11 @@ enum AdminCommand {
     Claims,
     /// 唯讀退役盤點。
     RetireInventory,
+    /// 回報安裝後的實際設定與物件權限。
+    PostInstallFacts {
+        #[arg(long)]
+        target_branch: String,
+    },
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -90,6 +95,9 @@ pub(crate) fn run(
         AdminCommand::InitLayout { repair } => init_layout(config, *repair),
         AdminCommand::Claims => claims(config),
         AdminCommand::RetireInventory => super::retire_inventory::run(config),
+        AdminCommand::PostInstallFacts { target_branch } => {
+            super::post_install_facts::run(config, target_branch)
+        }
     }
 }
 

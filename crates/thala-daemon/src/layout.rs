@@ -1358,3 +1358,101 @@ mod tests {
         validate_git_layout(&git, owner(), false).unwrap();
     }
 }
+
+/// 唯讀檢查 objects，回傳檢查數與完整違規清單。
+#[cfg(unix)]
+pub(crate) fn inspect_object_store(
+    root: &Path,
+    core: (u32, u32),
+    container: bool,
+) -> io::Result<(usize, Vec<(String, String)>)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(root)?;
+    if !metadata.file_type().is_dir() {
+        return Err(layout_error(root, "objects 不是一般目錄"));
+    }
+    let mut pending = vec![root.to_path_buf()];
+    let mut checked = 0;
+    let mut violations = Vec::new();
+    while let Some(path) = pending.pop() {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if path != root && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if container && is_core_git_lock_file(&path, &metadata, core) {
+            continue;
+        }
+        checked += 1;
+        let kind = metadata.file_type();
+        let mode = metadata.mode() & 0o7777;
+        let reason = if !kind.is_dir() && !kind.is_file() {
+            Some("不是一般目錄或檔案")
+        } else if metadata.uid() != core.0 {
+            Some("擁有者不符")
+        } else if mode & 0o022 != 0 {
+            Some("群組或其他人可寫入")
+        } else if mode & 0o400 == 0 || (kind.is_dir() && mode & 0o100 == 0) {
+            Some("擁有者缺少讀取或目錄執行權限")
+        } else if container && mode & !(if kind.is_dir() { 0o2755 } else { 0o444 }) != 0 {
+            Some("超出容器權限範圍")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let relative = path.strip_prefix(root).expect("objects 子路徑");
+            violations.push((
+                if relative.as_os_str().is_empty() {
+                    ".".into()
+                } else {
+                    relative.to_string_lossy().into_owned()
+                },
+                reason.to_owned(),
+            ));
+        }
+        if kind.is_dir() {
+            let entries = match fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(error) if path != root && error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                match entry {
+                    Ok(entry) => pending.push(entry.path()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    violations.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((checked, violations))
+}
+
+#[cfg(all(test, unix))]
+mod post_install_facts_tests {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn object_store_reports_permissions_without_changing_them() {
+        let root = tempfile::tempdir().unwrap();
+        let objects = root.path().join("objects");
+        std::fs::create_dir(&objects).unwrap();
+        std::fs::write(objects.join("good"), b"").unwrap();
+        std::fs::set_permissions(objects.join("good"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        symlink("good", objects.join("link")).unwrap();
+        let core = crate::platform::unix::current_uid_gid();
+        let (_, violations) = super::inspect_object_store(&objects, core, false).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].0, "link");
+        assert_eq!(
+            std::fs::metadata(objects.join("good"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+    }
+}

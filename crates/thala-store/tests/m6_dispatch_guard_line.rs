@@ -23,15 +23,33 @@ fn check(
     if omit_subscription {
         policy.subscriptions.remove("codex");
     }
+    let mut active_seq = None;
     if activate {
         write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
-        write::activate_scheduling_policy(
+        let outcome = write::activate_scheduling_policy(
             &conn,
             &policy.revision,
             ProfileNameKind::Fast,
             None,
             &NonEmptyString::new("測試").unwrap(),
             2,
+        )
+        .unwrap();
+        if let thala_domain::scheduling::SchedulingEventOutcome::Inserted(seq) = outcome {
+            active_seq = Some(seq);
+        }
+    }
+    if guard == Some(90) && activate {
+        policy.revision = "switch-test".into();
+        policy.subscriptions.get_mut("codex").unwrap().max_used_pct = Some(85);
+        write::record_scheduling_policy_version(&conn, &policy, 3).unwrap();
+        write::activate_scheduling_policy(
+            &conn,
+            &policy.revision,
+            ProfileNameKind::Fast,
+            active_seq,
+            &NonEmptyString::new("測試切換").unwrap(),
+            4,
         )
         .unwrap();
     }
@@ -145,5 +163,17 @@ fn guard_boundaries_and_missing_values() {
         true,
         false,
         true,
+    );
+}
+
+#[test]
+fn switched_policy_uses_new_guard() {
+    check(
+        Some(90),
+        Some(20),
+        DispatchOutcome::CapacityFull,
+        true,
+        false,
+        false,
     );
 }

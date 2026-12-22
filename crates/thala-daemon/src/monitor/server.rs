@@ -899,10 +899,12 @@ fn claim_status(
     let lane = facts::load_claim_lane(connection, &view.claim)?;
     let (kind, payload, closure_unix): (Option<String>, Option<String>, Option<u64>) = connection
         .query_row(
-        "SELECT closure_kind, closure_json, closure_unix FROM claims WHERE claim_id = ?1",
-        [view.claim.as_ref()],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
+            "SELECT closure_kind, closure_json, closure_unix FROM claims WHERE claim_id = ?1",
+            [view.claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None, None));
     let closure = match (kind.as_deref(), payload.as_deref()) {
         (None, None) => None,
         (Some("done"), Some(payload)) => Some(serde_json::from_str(payload)?),
@@ -1466,6 +1468,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected
         );
+    }
+
+    #[test]
+    fn status_includes_view_without_claim_row() {
+        let (_root, db, _claim, template) = fixture();
+        db.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        let orphan = ClaimId::from("orphan-view");
+        let mut view = template.clone();
+        view.claim = orphan.clone();
+        persist_derived_view(&db, &view).unwrap();
+        let MonitorReply::Status(status) = super::status(&db, None) else {
+            panic!("status 查詢失敗")
+        };
+        assert!(status.claims.iter().any(|item| item.claim == orphan));
     }
 
     #[test]

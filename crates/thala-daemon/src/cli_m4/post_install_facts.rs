@@ -214,7 +214,34 @@ mod tests {
         commit(root, Some(gate));
         let mut config = test_config(root, &root.join("absent.sqlite"));
         config.gate_timeout_secs = 123;
+        use std::os::unix::fs::PermissionsExt;
+        let objects = root.join(".git/objects");
+        for index in 0..25 {
+            let path = objects.join(format!("violation-{index:02}"));
+            std::fs::write(&path, b"fixture").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        }
+        let snapshot = |path: &Path| {
+            let mut entries = std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (
+                        entry.file_name(),
+                        std::fs::symlink_metadata(entry.path())
+                            .unwrap()
+                            .permissions()
+                            .mode(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            entries.sort();
+            entries
+        };
+        let before = snapshot(&objects);
         let output = run(&config, "fixture").unwrap();
+        assert_eq!(snapshot(&objects), before);
+        println!("SUCCESS_JSON={output}");
         let record: PostInstallFacts = serde_json::from_str(&output).unwrap();
         assert_eq!(record.integration_gate.revision, 3);
         assert_eq!(record.integration_gate.id, "integration");
@@ -230,6 +257,13 @@ mod tests {
             pairs.iter().find(|p| p.0 == "RUST_TEST_THREADS").unwrap().1
         );
         assert_eq!(record.object_store.rule, "owner_write_only");
+        assert_eq!(record.object_store.violation_count, 25);
+        assert_eq!(record.object_store.violations.len(), 20);
+        assert!(record
+            .object_store
+            .violations
+            .windows(2)
+            .all(|p| p[0].path < p[1].path));
         assert_eq!(
             serde_json::from_str::<PostInstallFacts>(&serde_json::to_string(&record).unwrap())
                 .unwrap(),
@@ -238,7 +272,9 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&output).unwrap();
         value["extra"] = true.into();
         assert!(serde_json::from_value::<PostInstallFacts>(value).is_err());
-        assert!(format!("{:?}", run(&config, "missing").unwrap_err()).contains("missing"));
+        let missing = run(&config, "missing").unwrap_err();
+        println!("MISSING_ERROR={missing:?}; exit=3");
+        assert!(format!("{missing:?}").contains("missing"));
         commit(
             root,
             Some(&gate.replace("\"revision\": 3", "\"revision\": 4")),

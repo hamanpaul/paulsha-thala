@@ -2165,31 +2165,28 @@ fn load_claim_facts_for_tick(
     Ok(facts)
 }
 
-/// 啟用策略時，把各訂閱的分級並行格數併入 `concurrency_limits`（與 store 派工交易共用
-/// `thala_domain::scheduling::subscription_slot_cap`）。同一訂閱有多個模型的觀測時取最小值
-/// （Core 只有每訂閱一個上限；派工交易另以該 job 自己的模型觀測計算）。
+/// 啟用策略時，以各候選模型自己的額度觀測計算分級並行格數（與 store 派工交易共用
+/// `thala_domain::scheduling::subscription_slot_cap`），存入 `policy_slot_caps`；
+/// 選模時由 `m5_actual_limit_hook` 對該模型的每訂閱上限取最小值（只縮小）。
 fn apply_policy_slot_caps(facts: &mut ClaimFacts, now: u64) {
     let Some(scheduling) = facts.scheduling.as_ref() else {
         return;
     };
-    let mut caps = std::collections::BTreeMap::<String, u32>::new();
-    for observed in &facts.resources.subscriptions {
-        let Some(cap) = thala_domain::scheduling::subscription_slot_cap(
-            &scheduling.policy,
-            &observed.subscription,
-            Some(observed),
-            now,
-        ) else {
-            continue;
-        };
-        caps.entry(observed.subscription.clone())
-            .and_modify(|current| *current = (*current).min(cap))
-            .or_insert(cap);
-    }
-    facts.resources.concurrency_limits = thala_domain::scheduling::fold_slot_caps(
-        facts.resources.concurrency_limits.as_ref(),
-        &caps,
-    );
+    let caps: Vec<(thala_domain::authorization::AgentModel, u32)> = facts
+        .resources
+        .subscriptions
+        .iter()
+        .filter_map(|observed| {
+            thala_domain::scheduling::subscription_slot_cap(
+                &scheduling.policy,
+                &observed.subscription,
+                Some(observed),
+                now,
+            )
+            .map(|cap| (observed.agent_model.clone(), cap))
+        })
+        .collect();
+    facts.resources.policy_slot_caps = caps;
 }
 
 fn snapshot_id_from_invalid_data(message: &str) -> Option<String> {
@@ -11661,6 +11658,7 @@ mod m5_await_collect_tests;
 #[cfg(test)]
 mod slot_cap_tests {
     use super::apply_policy_slot_caps;
+    use thala_domain::authorization::AgentModel;
     use thala_domain::ids::{NonEmptyString, Seq};
     use thala_domain::resource::{ConcurrencyLimitRecord, SubscriptionAvailability};
     use thala_domain::scheduling::{
@@ -11739,13 +11737,21 @@ mod slot_cap_tests {
         (facts, policy)
     }
 
-    fn limit(facts: &thala_domain::facts::ClaimFacts) -> u32 {
+    /// 該模型的實際每訂閱上限：設定上限再取策略格數的最小值（與 `m5_actual_limit_hook` 相同）。
+    fn limit(facts: &thala_domain::facts::ClaimFacts, model: &AgentModel) -> u32 {
         let limits = facts.resources.concurrency_limits.as_ref().unwrap();
-        limits
+        let configured = limits
             .per_subscription
             .get("codex")
             .copied()
-            .unwrap_or(limits.default_per_subscription)
+            .unwrap_or(limits.default_per_subscription);
+        let cap = facts
+            .resources
+            .policy_slot_caps
+            .iter()
+            .find(|(candidate, _)| candidate == model)
+            .map(|(_, slots)| *slots);
+        cap_subscription_limit(configured, cap)
     }
 
     #[test]
@@ -11757,9 +11763,30 @@ mod slot_cap_tests {
                 subscription_slot_cap(&policy, "codex", facts.resources.subscriptions.first(), NOW),
             );
             apply_policy_slot_caps(&mut facts, NOW);
-            assert_eq!(limit(&facts), store_side);
-            assert_eq!(limit(&facts), expected);
+            assert_eq!(limit(&facts, &builder_model()), store_side);
+            assert_eq!(limit(&facts, &builder_model()), expected);
         }
+    }
+
+    #[test]
+    fn same_subscription_models_use_their_own_observation() {
+        let (mut facts, policy) = facts_with(30, 5);
+        let other = AgentModel {
+            harness: "codex".into(),
+            model: "other-model".into(),
+        };
+        let mut second = facts.resources.subscriptions[0].clone();
+        second.agent_model = other.clone();
+        second.weekly_remaining_pct = Some(60);
+        facts.resources.subscriptions.push(second.clone());
+        apply_policy_slot_caps(&mut facts, NOW);
+        assert_eq!(limit(&facts, &builder_model()), 2);
+        assert_eq!(limit(&facts, &other), 3);
+        let store_other = cap_subscription_limit(
+            5,
+            subscription_slot_cap(&policy, "codex", Some(&second), NOW),
+        );
+        assert_eq!(limit(&facts, &other), store_other);
     }
 
     #[test]
@@ -11769,5 +11796,6 @@ mod slot_cap_tests {
         let before = facts.resources.concurrency_limits.clone();
         apply_policy_slot_caps(&mut facts, NOW);
         assert_eq!(facts.resources.concurrency_limits, before);
+        assert!(facts.resources.policy_slot_caps.is_empty());
     }
 }

@@ -321,6 +321,7 @@ pub(crate) mod tests {
                 capability_tiers: None,
                 reviewer_tier_rule: Default::default(),
                 reservation_quota_pct: Default::default(),
+                policy_slot_caps: Default::default(),
             },
             blocked_deadline_passed: false,
             current_runtime_instance_id: "runtime".into(),

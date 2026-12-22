@@ -1915,7 +1915,7 @@ fn without_policy_full_subscription_still_waits_as_before() {
 fn quota_shrinks_slots_from_three_to_two_and_selection_moves_on() {
     use thala_domain::resource::ConcurrencyLimitRecord;
     use thala_domain::scheduling::{
-        cap_subscription_limit, fold_slot_caps, subscription_slot_cap, ConcurrencyRuleRecord,
+        cap_subscription_limit, subscription_slot_cap, ConcurrencyRuleRecord,
     };
     let mut facts = limit_facts();
     let a = model("claude", "claude-sonnet-5-5");
@@ -1955,10 +1955,7 @@ fn quota_shrinks_slots_from_three_to_two_and_selection_moves_on() {
         let cap = subscription_slot_cap(&policy, "claude", Some(&available[0]), 1_000);
         let mut f = facts.clone();
         f.resources.subscriptions = available.to_vec();
-        f.resources.concurrency_limits = fold_slot_caps(
-            f.resources.concurrency_limits.as_ref(),
-            &cap.map(|c| ("claude".to_owned(), c)).into_iter().collect(),
-        );
+        f.resources.policy_slot_caps = cap.map(|c| (a.clone(), c)).into_iter().collect();
         // 只有 claude 被策略縮小；codex 維持 3 格（2 進行中仍有空）。
         assert_eq!(cap_subscription_limit(3, cap), cap.unwrap_or(3));
         derive(&f)

@@ -7855,6 +7855,15 @@ fn m5_actual_limit_hook(
         Some(model.harness.as_str()),
         provider,
     );
+    let per_subscription = per_subscription.map(|limit| {
+        let cap = facts
+            .resources
+            .policy_slot_caps
+            .iter()
+            .find(|(candidate, _)| candidate == model)
+            .map(|(_, slots)| *slots);
+        crate::scheduling::cap_subscription_limit(limit, cap)
+    });
     (global, per_subscription, provider.zip(per_provider))
 }
 

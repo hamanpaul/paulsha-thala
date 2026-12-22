@@ -3206,6 +3206,7 @@ fn load_resources(
         capability_tiers: None,
         reviewer_tier_rule: Default::default(),
         reservation_quota_pct: Default::default(),
+        policy_slot_caps: Default::default(),
     })
 }
 

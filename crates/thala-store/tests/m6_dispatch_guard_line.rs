@@ -8,21 +8,33 @@ use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_store::write::{self, DispatchOutcome};
 use thala_testkit::builders::builder_model;
 
-fn check(guard: Option<u8>, remaining: Option<u8>, expected: DispatchOutcome) {
+fn check(
+    guard: Option<u8>,
+    remaining: Option<u8>,
+    expected: DispatchOutcome,
+    activate: bool,
+    omit_subscription: bool,
+    prior: bool,
+) {
     let (conn, facts, budget) = seeded_m3(4);
     let mut policy =
         SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
     policy.subscriptions.get_mut("codex").unwrap().max_used_pct = guard;
-    write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
-    write::activate_scheduling_policy(
-        &conn,
-        &policy.revision,
-        ProfileNameKind::Fast,
-        None,
-        &NonEmptyString::new("測試").unwrap(),
-        2,
-    )
-    .unwrap();
+    if omit_subscription {
+        policy.subscriptions.remove("codex");
+    }
+    if activate {
+        write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
+        write::activate_scheduling_policy(
+            &conn,
+            &policy.revision,
+            ProfileNameKind::Fast,
+            None,
+            &NonEmptyString::new("測試").unwrap(),
+            2,
+        )
+        .unwrap();
+    }
     let now = 1_700_000_000;
     let quota = SubscriptionAvailability {
         subscription: "codex".into(),
@@ -44,6 +56,13 @@ fn check(guard: Option<u8>, remaining: Option<u8>, expected: DispatchOutcome) {
         &Snapshot::new(SnapshotKind::Quota, Seq(now), SnapshotBody::Quota(quota)).unwrap(),
     )
     .unwrap();
+    if prior {
+        let first = dispatch_record(&facts, &budget, "guard-first", 1);
+        assert_eq!(
+            write::dispatch_job(&conn, &first, 4, now).unwrap(),
+            DispatchOutcome::Dispatched
+        );
+    }
     let record = dispatch_record(&facts, &budget, "guard-boundary", 1);
     let counts = || {
         ["jobs", "budget_ledger", "subscription_reservations"].map(|table| {
@@ -63,8 +82,68 @@ fn check(guard: Option<u8>, remaining: Option<u8>, expected: DispatchOutcome) {
 
 #[test]
 fn guard_boundaries_and_missing_values() {
-    check(Some(85), Some(20), DispatchOutcome::CapacityFull);
-    check(Some(85), Some(21), DispatchOutcome::Dispatched);
-    check(None, Some(20), DispatchOutcome::Dispatched);
-    check(Some(85), None, DispatchOutcome::Dispatched);
+    check(
+        Some(85),
+        Some(20),
+        DispatchOutcome::CapacityFull,
+        true,
+        false,
+        false,
+    );
+    check(
+        Some(85),
+        Some(21),
+        DispatchOutcome::Dispatched,
+        true,
+        false,
+        false,
+    );
+    check(
+        None,
+        Some(20),
+        DispatchOutcome::Dispatched,
+        true,
+        false,
+        false,
+    );
+    check(
+        Some(85),
+        None,
+        DispatchOutcome::Dispatched,
+        true,
+        false,
+        false,
+    );
+    check(
+        Some(85),
+        Some(20),
+        DispatchOutcome::Dispatched,
+        false,
+        false,
+        false,
+    );
+    check(
+        Some(85),
+        Some(20),
+        DispatchOutcome::Dispatched,
+        true,
+        true,
+        false,
+    );
+    check(
+        Some(85),
+        Some(25),
+        DispatchOutcome::CapacityFull,
+        true,
+        false,
+        true,
+    );
+    check(
+        Some(85),
+        Some(26),
+        DispatchOutcome::Dispatched,
+        true,
+        false,
+        true,
+    );
 }

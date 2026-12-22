@@ -771,7 +771,7 @@ fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> Monitor
         },
         MonitorQuery::DecisionQueue => {
             let mut questions = Vec::new();
-            let claims = match view_claims(connection) {
+            let claims = match open_view_claims(connection) {
                 Ok(claims) => claims,
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
@@ -1243,10 +1243,11 @@ fn status_view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>>
     select_view_claims(connection, "SELECT d.claim_id FROM derived_views d LEFT JOIN claims c ON c.claim_id = d.claim_id WHERE c.closure_seq IS NULL OR c.claim_id IN (SELECT claim_id FROM claims WHERE closure_seq IS NOT NULL ORDER BY closure_seq DESC LIMIT ?1) ORDER BY d.claim_id", [STATUS_CLOSED_LIMIT])
 }
 
-fn view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>> {
+fn open_view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>> {
+    // 結案以 claims.closure_seq 為準；缺少 claims 的 view 照舊保留。
     select_view_claims(
         connection,
-        "SELECT claim_id FROM derived_views ORDER BY claim_id",
+        "SELECT d.claim_id FROM derived_views d LEFT JOIN claims c ON c.claim_id = d.claim_id WHERE c.closure_seq IS NULL ORDER BY d.claim_id",
         [],
     )
 }
@@ -1485,6 +1486,33 @@ mod tests {
             panic!("status 查詢失敗")
         };
         assert!(status.claims.iter().any(|item| item.claim == orphan));
+    }
+
+    #[test]
+    fn decision_queue_lists_only_open_claims() {
+        let (_root, db, claim, template) = fixture();
+        db.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        let ask = |id: &str| {
+            let mut view = template.clone();
+            view.claim = ClaimId::from(id);
+            view.questions = vec![Question::FinalApproval(ShipCandidateId::from("q"))];
+            persist_derived_view(&db, &view).unwrap();
+        };
+        for (id, kind, seq) in [("done-c", "done", 1), ("reject-c", "reject", 2)] {
+            db.execute(r#"INSERT INTO claims (claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, closure_seq) SELECT ?1, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, ?2, '{"reason":"test","decided_by":"test"}', ?3 FROM claims WHERE claim_id = ?4"#, rusqlite::params![id, kind, seq, claim.as_ref()]).unwrap();
+            ask(id);
+        }
+        ask(claim.as_ref());
+        ask("orphan-view");
+        let MonitorReply::DecisionQueue(items) =
+            super::query_in_snapshot(&db, &MonitorQuery::DecisionQueue)
+        else {
+            panic!("decision queue 查詢失敗")
+        };
+        let ids: Vec<String> = items.into_iter().map(|(c, _)| c.0).collect();
+        let mut expected = vec![claim.0.clone(), "orphan-view".to_string()];
+        expected.sort();
+        assert_eq!(ids, expected);
     }
 
     #[test]

@@ -64,7 +64,7 @@ fn sanitize(source: &str) -> Vec<u8> {
             let hashes = rest[1..].iter().take_while(|c| **c == b'#').count();
             if rest.get(1 + hashes) == Some(&b'"') {
                 let mut closing = vec![b'"'];
-                closing.extend(std::iter::repeat_n(b'#', hashes));
+                closing.extend(std::iter::repeat(b'#').take(hashes));
                 let body = i + 2 + hashes;
                 let end = b[body..]
                     .windows(closing.len())
@@ -125,7 +125,7 @@ fn ident_after(s: &[u8], mut at: usize) -> Option<(String, usize)> {
 fn keyword_at(s: &[u8], at: usize, word: &str) -> bool {
     s[at..].starts_with(word.as_bytes())
         && (at == 0 || !is_ident(s[at - 1]))
-        && s.get(at + word.len()).is_none_or(|c| !is_ident(*c))
+        && !s.get(at + word.len()).is_some_and(|c| is_ident(*c))
 }
 
 /// 屬性路徑的最後一段是 `test`（`#[test]`、`#[tokio::test(...)]`、`#[proptest]` 以外的 test 形式）。

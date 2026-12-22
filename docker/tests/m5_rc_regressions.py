@@ -277,6 +277,18 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertEqual(config["repo_id"], "repo-1")
             self.assertNotIn("price_table_path", config)
 
+    def test_repo_id_components(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "config.json"
+            for value in ("owner/repo", "repo-1"):
+                result = self.run_generator(output, "--repo-id", value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(output.read_text())["repo_id"], value)
+            for value in ("a/b/c", "/a", "a/", "../b", "a b", ".", "..", "a/."):
+                result = self.run_generator(output, "--repo-id", value)
+                self.assertNotEqual(result.returncode, 0, value)
+                self.assertIn("invalid --repo-id", result.stderr)
+
     def test_m5_wp18_generate_config_t1_flags_reject_bad_input(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "x.json"

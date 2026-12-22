@@ -1,0 +1,121 @@
+use std::collections::BTreeMap;
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+use thala_domain::ids::{AcceptanceCriterionId, BudgetId, JobId, ReservationId, Seq, StageId};
+use thala_domain::job::{
+    FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
+    RuntimeEnvelope, Shell,
+};
+use thala_domain::next_step::{derive_next_step, Derivation};
+use thala_testkit::builders::{facts_git_for_test, reviewer_model, ClaimFactsBuilder};
+fn m2_review_case() -> thala_domain::facts::ClaimFacts {
+    let mut facts = ClaimFactsBuilder::scenario_a();
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-2"))
+    });
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("m2-selection-golden-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    facts
+}
+
+fn m2_failed_review(
+    mut facts: thala_domain::facts::ClaimFacts,
+    failure: FailureClass,
+) -> thala_domain::facts::ClaimFacts {
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap()
+        .clone();
+    let agent_model = reviewer_model();
+    let input = InputManifest {
+        skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+        required_skill_digests: stage.required_skill_digests.clone(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: Some(facts.candidates[0].id.clone()),
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+        child_inputs: BTreeMap::new(),
+    };
+    let job_ref = JobRef {
+        job: JobId::from("m2-selection-golden-failed-review"),
+        attempt: 1,
+    };
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: facts.current_runtime_instance_id.clone(),
+        pid: 1,
+        process_start_time: 1,
+        process_group_id: 1,
+        nonce: "m2-selection-golden".into(),
+    };
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: stage.persona,
+        agent_model: agent_model.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: stage.contract_digest(),
+        input: input.clone(),
+        reservation: ReservationId::from("m2-selection-golden-reservation"),
+        generation: 1,
+        state: JobState::Terminal { collected: false },
+        last_runtime_envelope: Some(envelope.clone()),
+        current: true,
+    };
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job_ref,
+            stage_contract_digest: stage.contract_digest(),
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: envelope.runtime_instance_id,
+            resolved_agent_model: agent_model,
+            actual_build: None,
+        },
+        outcome: JobOutcome::Failed(failure),
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 1),
+        terminal_exit: Some(1),
+    });
+    facts.jobs.push(job);
+    facts
+}
+
+#[test]
+fn reassign_failures_count_toward_stage_limit() {
+    for failure in [
+        FailureClass::ModelUnavailable,
+        FailureClass::WeeklyQuotaLow,
+        FailureClass::WeeklyQuotaExhausted,
+        FailureClass::ModelMismatch,
+    ] {
+        let facts = m2_failed_review(m2_review_case(), failure);
+        let git = facts_git_for_test(&facts);
+        let Derivation::Continue(step) =
+            derive_next_step(&facts, &git, &thala_domain::ports::DeterministicFallback)
+        else {
+            panic!("claim closed")
+        };
+        assert_eq!(
+            step.trace
+                .reconciled
+                .retry_counts
+                .get(&StageId::from("review")),
+            Some(&1),
+            "{failure:?}"
+        );
+    }
+}

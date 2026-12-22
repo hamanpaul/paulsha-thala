@@ -1402,7 +1402,7 @@ fn find_producers_inner(facts: &ClaimFacts, reconciled: &Reconciled, definitions
 5. **active_ship**：`ship_candidates.iter().filter(|s| s.expected_target.commit == current_tip && s.source == current_source).max_by(created_seq)`；其餘視為失效（§12.2 R9；推導，不是狀態）。
 6. **children_terminal**：`facts.children` 整理成 `BTreeMap<ChildName, Option<CandidateId>>`。
 7. **running_current**：`jobs.filter(Launched && current && stage_contract_digest == plan.stage(..).contract_digest() && input digest 相符)`。Core restart 不是事件，無 interrupted 轉移（§12.2 第 13 列）。
-8. **retry_counts[stage]**：同 stage `Terminal` 且 `Failed(class)` 且 `class.recovery() ∈ {Retry, Semantic}` 的 attempt 數；**adversarial_rounds**：current lineage／conflict-resolution subjects 上 accepted reviewer Fail evidence 的筆數（由 evidence 推導，不存計數器，R22）。此計數保留所有 Fail 歷史；criterion verdict 則依第 3 段每個 `(gate identity, subject)` 的最新 evidence 判定。
+8. **retry_counts[stage]**：同 stage `Terminal` 且 `Failed(class)` 且 `class.recovery() ∈ {Retry, Semantic, Reassign}` 的 attempt 數；等待類與受阻類不計（已裁決重試的 Sandbox 例外）；**adversarial_rounds**：current lineage／conflict-resolution subjects 上 accepted reviewer Fail evidence 的筆數（由 evidence 推導，不存計數器，R22）。此計數保留所有 Fail 歷史；criterion verdict 則依第 3 段每個 `(gate identity, subject)` 的最新 evidence 判定。
 
 ### 6.3 第 2 段 檢查定義 `check_definitions`（§7.1-2）
 輸出 `DefinitionStatus { ok, problems: Vec<DefinitionProblem>, low_confidence: Vec<&'static str> }`。

@@ -2432,14 +2432,28 @@ fn merge_completed_for_claim(facts: &ClaimFacts, reconciled: &Reconciled) -> boo
 /// 無法比對 tree／strategy，只認收據這項可確認的事實；帶 git 的推導仍以 reconcile 為準。
 fn merge_receipt_recorded_for_claim(facts: &ClaimFacts) -> bool {
     merge_operation_for(facts).is_some_and(|operation| {
-        operation.claim == facts.claim.id
-            && matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))
-            && operation.ship_candidate.as_ref().is_some_and(|id| {
-                facts
-                    .ship_candidates
-                    .iter()
-                    .any(|ship| &ship.id == id && ship.claim == facts.claim.id)
-            })
+        let Some(GitOperationResult::Succeeded { receipt, .. }) = operation.result.as_ref() else {
+            return false;
+        };
+        if operation.claim != facts.claim.id {
+            return false;
+        }
+        let Some(ship) = operation.ship_candidate.as_ref().and_then(|id| {
+            facts
+                .ship_candidates
+                .iter()
+                .find(|ship| &ship.id == id && ship.claim == facts.claim.id)
+        }) else {
+            return false;
+        };
+        // 可由事實判定的結果不符（tree／strategy）與 reconcile 的 TreeMismatch、StrategyMismatch、
+        // NotInHistory 一致，不算已完成；收據遺失時無從比對，維持只認成功結果。
+        if operation.strategy.unwrap_or(ship.strategy) != ship.strategy {
+            return false;
+        }
+        receipt.as_ref().map_or(true, |receipt| {
+            receipt.tree == ship.result_tree && receipt.strategy_used == ship.strategy
+        })
     })
 }
 

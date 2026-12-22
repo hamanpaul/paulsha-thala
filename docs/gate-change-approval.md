@@ -72,3 +72,6 @@ ship-required gate，或多了已釘選 gate 的新 revision。plan 不可能涵
   `evaluate_criteria_for_progress` 直接呼叫 `check_definitions`）無法驗證合併，改以事實判定：
   最後一筆 merge 操作屬於本 claim 與其 ship candidate，且結果已記錄為成功（含收據遺失而帶 git 時屬 `ReceiptMissingRecovered` 的情形；結果尚未記錄或失敗不算），即套用同一個釘選過濾，
   使投影的驗收數與 `derive_next_step` 的結案一致；結果尚未記錄（合併前）時不過濾。
+  收據內的 `tree` 與 ship candidate 的 `result_tree`、`strategy_used` 與 ship candidate 的 strategy 不符
+  （對應 `TreeMismatch`、`StrategyMismatch`），或操作的 strategy 與 ship candidate 不同時，視為合併未完成而不過濾；
+  收據遺失時無從比對，只認成功結果。

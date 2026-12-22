@@ -524,3 +524,39 @@ fn closeout_facts_only_projection_covers_receipt_missing_recovered() {
     add_gate(&mut changed, "integration-slow", 1, &target);
     assert_eq!(workflow_progress(&changed.workflow, &changed), baseline);
 }
+
+/// facts-only 投影不得對「收據的 tree／strategy 與 ship candidate 不符」的合併套用完成後的過濾：
+/// 主推導此時為 TreeMismatch／StrategyMismatch 而保留新 gate，投影須一致（驗收數隨新 gate 下降）。
+#[test]
+fn closeout_facts_only_projection_does_not_filter_result_mismatch() {
+    use thala_domain::projection::workflow_progress;
+    for strategy_case in [false, true] {
+        let (mut facts, mut git, target, source) = before_merge();
+        if !strategy_case {
+            git.tamper_next_merge_tree(TreeId::from("tampered-tree"));
+        }
+        run_merge(&mut facts, &mut git, &target, &source, "merge-mismatch");
+        if strategy_case {
+            let operation = facts.git_operations.last_mut().unwrap();
+            let Some(GitOperationResult::Succeeded {
+                receipt: Some(receipt),
+                ..
+            }) = operation.result.as_mut()
+            else {
+                panic!("merge must have a receipt");
+            };
+            receipt.strategy_used = match receipt.strategy_used {
+                MergeStrategy::Squash => MergeStrategy::MergeCommit,
+                _ => MergeStrategy::Squash,
+            };
+        }
+        let baseline = workflow_progress(&facts.workflow, &facts);
+        let mut changed = facts.clone();
+        add_gate(&mut changed, "integration-slow", 1, &target);
+        assert_ne!(
+            workflow_progress(&changed.workflow, &changed),
+            baseline,
+            "結果不符（strategy_case={strategy_case}）時不得套用合併完成後的過濾"
+        );
+    }
+}

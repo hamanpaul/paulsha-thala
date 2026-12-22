@@ -4124,6 +4124,7 @@ fn m5_fold_limits(
 
 /// 派工交易的容量判定（§8.2 第 3 點，三處判定之一）：實際上限與 `dispatch_capacity_within` 同一路徑，
 /// 含 per_provider（以該 job 的 provider 計數）。
+#[cfg(test)]
 fn dispatch_capacity_ok_tx(
     usage: &thala_domain::job::SlotUsage,
     facts: &ClaimFacts,

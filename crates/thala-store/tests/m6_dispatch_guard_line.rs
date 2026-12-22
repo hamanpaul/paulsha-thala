@@ -8,12 +8,11 @@ use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_store::write::{self, DispatchOutcome};
 use thala_testkit::builders::builder_model;
 
-#[test]
-fn active_guard_line_rejects_boundary() {
+fn check(guard: Option<u8>, remaining: Option<u8>, expected: DispatchOutcome) {
     let (conn, facts, budget) = seeded_m3(4);
     let mut policy =
         SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
-    policy.subscriptions.get_mut("codex").unwrap().max_used_pct = Some(85);
+    policy.subscriptions.get_mut("codex").unwrap().max_used_pct = guard;
     write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
     write::activate_scheduling_policy(
         &conn,
@@ -28,7 +27,7 @@ fn active_guard_line_rejects_boundary() {
     let quota = SubscriptionAvailability {
         subscription: "codex".into(),
         agent_model: builder_model(),
-        weekly_remaining_pct: Some(20),
+        weekly_remaining_pct: remaining,
         five_hour_exhausted: false,
         rate_limited_retry_after_secs: None,
         credential_ok: true,
@@ -46,8 +45,26 @@ fn active_guard_line_rejects_boundary() {
     )
     .unwrap();
     let record = dispatch_record(&facts, &budget, "guard-boundary", 1);
-    assert_eq!(
-        write::dispatch_job(&conn, &record, 4, now).unwrap(),
-        DispatchOutcome::CapacityFull
-    );
+    let counts = || {
+        ["jobs", "budget_ledger", "subscription_reservations"].map(|table| {
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        })
+    };
+    let before = counts();
+    let outcome = write::dispatch_job(&conn, &record, 4, now).unwrap();
+    if outcome == DispatchOutcome::CapacityFull {
+        assert_eq!(counts(), before);
+    }
+    assert_eq!(outcome, expected);
+}
+
+#[test]
+fn guard_boundaries_and_missing_values() {
+    check(Some(85), Some(20), DispatchOutcome::CapacityFull);
+    check(Some(85), Some(21), DispatchOutcome::Dispatched);
+    check(None, Some(20), DispatchOutcome::Dispatched);
+    check(Some(85), None, DispatchOutcome::Dispatched);
 }

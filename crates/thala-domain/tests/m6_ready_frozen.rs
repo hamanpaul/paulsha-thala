@@ -344,7 +344,8 @@ fn assert_reselected_to_b(setup: &Setup) {
 
 #[test]
 fn login_invalid_five_hour_exhausted_or_owner_disabled_reselects_b() {
-    let cases: Vec<Box<dyn Fn(&mut ClaimFacts, &AgentModel)>> = vec![
+    type Case = Box<dyn Fn(&mut ClaimFacts, &AgentModel)>;
+    let cases: Vec<Case> = vec![
         Box::new(|facts, held| sub_mut(facts, held).credential_ok = false),
         Box::new(|facts, held| sub_mut(facts, held).five_hour_exhausted = true),
         Box::new(|facts, held| {

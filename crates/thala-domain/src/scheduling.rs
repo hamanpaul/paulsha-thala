@@ -216,6 +216,14 @@ pub struct SchedulingSelectionFacts {
     pub dispatch_disabled_harnesses: Vec<String>,
 }
 
+impl SchedulingPolicyRecord {
+    pub fn guard_line(&self, subscription: &str) -> Option<u8> {
+        self.subscriptions
+            .get(subscription)
+            .and_then(|s| s.max_used_pct)
+    }
+}
+
 impl SchedulingSelectionFacts {
     pub fn new(
         activation: SchedulingActivationRecord,
@@ -240,10 +248,7 @@ impl SchedulingSelectionFacts {
         self.policy.profile(self.profile)
     }
     pub fn guard_line(&self, subscription: &str) -> Option<u8> {
-        self.policy
-            .subscriptions
-            .get(subscription)
-            .and_then(|s| s.max_used_pct)
+        self.policy.guard_line(subscription)
     }
 }
 

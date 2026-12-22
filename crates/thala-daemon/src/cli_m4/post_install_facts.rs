@@ -7,44 +7,44 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct IntegrationGate {
-    target_branch: String,
-    commit: String,
-    id: String,
-    revision: u32,
-    ship_required: bool,
+pub struct IntegrationGateRecord {
+    pub target_branch: String,
+    pub commit: String,
+    pub id: String,
+    pub revision: u32,
+    pub ship_required: bool,
 }
 #[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct AgentParallelism {
-    cargo_build_jobs: u32,
-    rust_test_threads: u32,
+pub struct AgentParallelismRecord {
+    pub cargo_build_jobs: u32,
+    pub rust_test_threads: u32,
 }
 #[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct ObjectViolation {
-    path: String,
-    reason: String,
+pub struct ObjectViolationRecord {
+    pub path: String,
+    pub reason: String,
 }
 #[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct ObjectStore {
-    rule: String,
-    checked: usize,
-    violation_count: usize,
-    violations: Vec<ObjectViolation>,
+pub struct ObjectStoreRecord {
+    pub rule: String,
+    pub checked: usize,
+    pub violation_count: usize,
+    pub violations: Vec<ObjectViolationRecord>,
 }
 #[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct PostInstallFacts {
-    integration_gate: IntegrationGate,
-    gate_timeout_secs: u64,
-    agent_parallelism: AgentParallelism,
-    object_store: ObjectStore,
+pub struct PostInstallFactsRecord {
+    pub integration_gate: IntegrationGateRecord,
+    pub gate_timeout_secs: u64,
+    pub agent_parallelism: AgentParallelismRecord,
+    pub object_store: ObjectStoreRecord,
 }
 
 #[cfg(not(unix))]
@@ -99,8 +99,8 @@ pub(crate) fn run(config: &DaemonConfig, branch: &str) -> Result<String, CliErro
         detail: e.to_string(),
     })?;
     let violation_count = violations.len();
-    let record = PostInstallFacts {
-        integration_gate: IntegrationGate {
+    let record = PostInstallFactsRecord {
+        integration_gate: IntegrationGateRecord {
             target_branch: branch.into(),
             commit: commit.to_string(),
             id: gate.id.0,
@@ -108,11 +108,11 @@ pub(crate) fn run(config: &DaemonConfig, branch: &str) -> Result<String, CliErro
             ship_required: gate.ship_required,
         },
         gate_timeout_secs: config.gate_timeout_secs,
-        agent_parallelism: AgentParallelism {
+        agent_parallelism: AgentParallelismRecord {
             cargo_build_jobs: value("CARGO_BUILD_JOBS")?,
             rust_test_threads: value("RUST_TEST_THREADS")?,
         },
-        object_store: ObjectStore {
+        object_store: ObjectStoreRecord {
             rule: if container {
                 "startup_contract"
             } else {
@@ -124,7 +124,7 @@ pub(crate) fn run(config: &DaemonConfig, branch: &str) -> Result<String, CliErro
             violations: violations
                 .into_iter()
                 .take(20)
-                .map(|(path, reason)| ObjectViolation { path, reason })
+                .map(|(path, reason)| ObjectViolationRecord { path, reason })
                 .collect(),
         },
     };
@@ -249,7 +249,7 @@ mod tests {
         assert_eq!(snapshot(root), before);
         assert!(!database.exists());
         println!("SUCCESS_JSON={output}");
-        let record: PostInstallFacts = serde_json::from_str(&output).unwrap();
+        let record: PostInstallFactsRecord = serde_json::from_str(&output).unwrap();
         assert_eq!(record.integration_gate.revision, 3);
         assert_eq!(record.integration_gate.id, "integration");
         assert!(record.integration_gate.ship_required);
@@ -272,16 +272,18 @@ mod tests {
             .windows(2)
             .all(|p| p[0].path < p[1].path));
         assert_eq!(
-            serde_json::from_str::<PostInstallFacts>(&serde_json::to_string(&record).unwrap())
-                .unwrap(),
+            serde_json::from_str::<PostInstallFactsRecord>(
+                &serde_json::to_string(&record).unwrap()
+            )
+            .unwrap(),
             record
         );
         let mut value: serde_json::Value = serde_json::from_str(&output).unwrap();
         value["extra"] = true.into();
-        assert!(serde_json::from_value::<PostInstallFacts>(value).is_err());
+        assert!(serde_json::from_value::<PostInstallFactsRecord>(value).is_err());
         let mut value: serde_json::Value = serde_json::from_str(&output).unwrap();
         value["object_store"]["violations"][0]["extra"] = true.into();
-        assert!(serde_json::from_value::<PostInstallFacts>(value).is_err());
+        assert!(serde_json::from_value::<PostInstallFactsRecord>(value).is_err());
         let missing = run(&config, "missing").unwrap_err();
         println!("MISSING_ERROR={missing:?}; exit=3");
         assert!(format!("{missing:?}").contains("missing"));
@@ -290,7 +292,7 @@ mod tests {
             Some(&gate.replace("\"revision\": 3", "\"revision\": 4")),
         );
         assert_eq!(
-            serde_json::from_str::<PostInstallFacts>(&run(&config, "fixture").unwrap())
+            serde_json::from_str::<PostInstallFactsRecord>(&run(&config, "fixture").unwrap())
                 .unwrap()
                 .integration_gate
                 .revision,

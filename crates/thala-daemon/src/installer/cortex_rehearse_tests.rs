@@ -208,6 +208,10 @@ fn script(path: &Path, body: &str) {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_post_install(None)
+    }
+
+    fn with_post_install(post_install: Option<serde_json::Value>) -> Self {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let world = dir.path().join("world");
@@ -266,7 +270,7 @@ impl Fixture {
         let hook = serde_json::json!({
             "block_method": "test", "applicable_identities": "test", "verify_method": "test"
         });
-        let draft = serde_json::json!({
+        let mut draft = serde_json::json!({
             "retire": {
                 "docker": tools.join("docker"), "git": "/synthetic/git", "backup_dir": "backup",
                 "container": "old-box", "volumes": ["old-volume"], "exec_user": "runner",
@@ -309,6 +313,9 @@ impl Fixture {
                 "restart_period_secs": 1
             }
         });
+        if let Some(value) = post_install {
+            draft["post_install"] = value;
+        }
         let draft_path = dir.path().join("draft.json");
         std::fs::write(&draft_path, serde_json::to_vec(&draft).unwrap()).unwrap();
         let config = world.join("frozen.json");
@@ -580,4 +587,37 @@ fn rewritten_file_is_reported_without_removal_blocker() {
     let step = report["removal"]["steps"].as_array().unwrap().iter().find(|s| s["path"].as_str().unwrap().ends_with("items/file")).unwrap();
     assert_eq!(step["judgment"], "rewritten_until_stop：writer 停止後接受");
     assert!(!blocking(&report).iter().any(|b| b.starts_with("removal: ") && b.contains("items/file")));
+}
+
+fn post_install_blockers(report: &serde_json::Value) -> Vec<String> {
+    blocking(report)
+        .into_iter()
+        .filter(|b| b.starts_with("post_install:"))
+        .collect()
+}
+
+#[test]
+fn missing_post_install_is_blocking() {
+    let report = Fixture::new().report();
+    let found = post_install_blockers(&report);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("缺少 post_install"));
+    assert!(report["post_install"].get("expected").is_none());
+}
+
+#[test]
+fn invalid_post_install_is_blocking_and_valid_is_not() {
+    let invalid = serde_json::json!({
+        "target_branch": " ", "integration_gate_revision": 0,
+        "gate_timeout_secs": 0, "agent_parallelism": 0
+    });
+    let report = Fixture::with_post_install(Some(invalid)).report();
+    assert_eq!(post_install_blockers(&report).len(), 4, "{report}");
+    let valid = serde_json::json!({
+        "target_branch": "synthetic-target", "integration_gate_revision": 7,
+        "gate_timeout_secs": 1234, "agent_parallelism": 2
+    });
+    let report = Fixture::with_post_install(Some(valid.clone())).report();
+    assert!(post_install_blockers(&report).is_empty(), "{report}");
+    assert_eq!(report["post_install"]["expected"], valid);
 }

@@ -360,6 +360,21 @@ fn git(config: &CortexInstallConfigRecord, port: &dyn GitPort) -> Section {
     section
 }
 
+/// 安裝後驗證預期值：只列出凍結設定；交接前正式部署尚不存在，不呼叫目標接點。
+fn post_install(config: &CortexInstallConfigRecord) -> Section {
+    let mut section = Section::default();
+    match &config.post_install {
+        None => section.blockers.push("凍結設定缺少 post_install".into()),
+        Some(expected) => {
+            if let Err(errors) = expected.validate() {
+                section.blockers.extend(errors);
+            }
+            section.set("expected", json!(expected));
+        }
+    }
+    section
+}
+
 fn retire(retire: &mut impl RetireHostPort) -> Section {
     let mut section = Section::default();
     let record = |key: &str, result: Result<Value, String>, section: &mut Section| match result {
@@ -413,6 +428,7 @@ where
     report.insert("removal", removal(config, tracked).finish("removal", &mut blocking));
     report.insert("git", git(config, git_port).finish("git", &mut blocking));
     report.insert("retire", retire(retire_port).finish("retire", &mut blocking));
+    report.insert("post_install", post_install(config).finish("post_install", &mut blocking));
     report.insert("blocking", json!(blocking));
     json!(report)
 }

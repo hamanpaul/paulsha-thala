@@ -58,6 +58,30 @@ pub trait InstallTargetPort {
         self.smoke_done(progress)
     }
     fn enable_intake(&self) -> Result<(), InstallerError>;
+    /// 安裝後驗證：讀取實測值。預設不支援。
+    // 乙二（host.rs 第 14 步）接線後移除 allow。
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    fn post_install_facts(
+        &self,
+        _target_branch: &str,
+    ) -> Result<crate::cli_m4::post_install_facts::PostInstallFactsRecord, InstallerError> {
+        Err(unsupported_post_install())
+    }
+    /// 目前 runtime 的實例識別。預設不支援。
+    #[allow(dead_code)] // 乙二接線後移除。
+    fn runtime_instance_id(&self) -> Result<String, InstallerError> {
+        Err(unsupported_post_install())
+    }
+    /// 重啟目標。預設不支援。
+    #[allow(dead_code)] // 乙二接線後移除。
+    fn restart(&self) -> Result<(), InstallerError> {
+        Err(unsupported_post_install())
+    }
+}
+
+fn unsupported_post_install() -> InstallerError {
+    InstallerError::Adapter("此目標不支援安裝後驗證".into())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +101,12 @@ pub mod cortex;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/cortex_tests.rs"]
 mod cortex_tests;
+/// 安裝後驗證的預期值比較（純函式）。
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
+pub mod post_install;
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/post_install_tests.rs"]
+mod post_install_tests;
 
 /// cortex 停用清冊與計畫（純函式）。
 pub mod cortex_disable;

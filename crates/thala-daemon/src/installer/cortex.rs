@@ -49,6 +49,46 @@ pub struct CortexInstallConfigRecord {
     pub systemctl: PathBuf,
     pub copy_roots: Vec<PathBuf>,
     pub adapter: CortexAdapterConfigRecord,
+    /// 安裝後驗證的預期值；凍結檔的 sha256 即 owner 簽核的清單，故預期值放在這裡。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_install: Option<PostInstallExpectationRecord>,
+}
+
+/// 安裝後驗證的預期值（只來自凍結設定，不硬編碼門檻）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostInstallExpectationRecord {
+    pub target_branch: String,
+    pub integration_gate_revision: u32,
+    pub gate_timeout_secs: u64,
+    pub agent_parallelism: u32,
+}
+
+impl PostInstallExpectationRecord {
+    /// 一次列出全部不合規則之處。
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        let branch = self.target_branch.trim();
+        if branch.is_empty() {
+            errors.push("post_install.target_branch 不可空白".to_owned());
+        } else if self.target_branch.starts_with('-') {
+            errors.push("post_install.target_branch 不可以 - 開頭".to_owned());
+        }
+        if self.integration_gate_revision == 0 {
+            errors.push("post_install.integration_gate_revision 必須大於 0".to_owned());
+        }
+        if self.gate_timeout_secs == 0 {
+            errors.push("post_install.gate_timeout_secs 必須大於 0".to_owned());
+        }
+        if self.agent_parallelism == 0 {
+            errors.push("post_install.agent_parallelism 必須大於 0".to_owned());
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
 }
 
 impl CortexAdapterConfigRecord {

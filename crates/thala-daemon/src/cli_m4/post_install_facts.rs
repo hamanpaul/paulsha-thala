@@ -221,26 +221,33 @@ mod tests {
             std::fs::write(&path, b"fixture").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
         }
-        let snapshot = |path: &Path| {
-            let mut entries = std::fs::read_dir(path)
-                .unwrap()
-                .map(|entry| {
-                    let entry = entry.unwrap();
-                    (
-                        entry.file_name(),
-                        std::fs::symlink_metadata(entry.path())
-                            .unwrap()
-                            .permissions()
-                            .mode(),
-                    )
-                })
-                .collect::<Vec<_>>();
+        let nested = objects.join("fixture-nested/deeper");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("object"), b"fixture").unwrap();
+        fn snapshot(root: &Path) -> Vec<(std::path::PathBuf, u32)> {
+            fn visit(root: &Path, path: &Path, entries: &mut Vec<(std::path::PathBuf, u32)>) {
+                let metadata = std::fs::symlink_metadata(path).unwrap();
+                entries.push((
+                    path.strip_prefix(root).unwrap().to_owned(),
+                    metadata.permissions().mode(),
+                ));
+                if metadata.file_type().is_dir() {
+                    for entry in std::fs::read_dir(path).unwrap() {
+                        visit(root, &entry.unwrap().path(), entries);
+                    }
+                }
+            }
+            let mut entries = Vec::new();
+            visit(root, root, &mut entries);
             entries.sort();
             entries
-        };
-        let before = snapshot(&objects);
+        }
+        let database = root.join("absent.sqlite");
+        assert!(!database.exists());
+        let before = snapshot(root);
         let output = run(&config, "fixture").unwrap();
-        assert_eq!(snapshot(&objects), before);
+        assert_eq!(snapshot(root), before);
+        assert!(!database.exists());
         println!("SUCCESS_JSON={output}");
         let record: PostInstallFacts = serde_json::from_str(&output).unwrap();
         assert_eq!(record.integration_gate.revision, 3);

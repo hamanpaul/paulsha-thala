@@ -2186,6 +2186,29 @@ fn apply_policy_slot_caps(facts: &mut ClaimFacts, now: u64) {
             .map(|cap| (observed.agent_model.clone(), cap))
         })
         .collect();
+    // 同一訂閱的上限（concurrency_limits）取各模型格數的最大值（僅當每個模型都命中時），
+    // 各模型自己的格數留在 policy_slot_caps，由選模再取最小值。
+    let mut per_subscription: std::collections::BTreeMap<String, (usize, usize, u32)> =
+        std::collections::BTreeMap::new();
+    for observed in &facts.resources.subscriptions {
+        let entry = per_subscription
+            .entry(observed.subscription.clone())
+            .or_insert((0, 0, 0));
+        entry.0 += 1;
+        if let Some((_, cap)) = caps.iter().find(|(m, _)| *m == observed.agent_model) {
+            entry.1 += 1;
+            entry.2 = entry.2.max(*cap);
+        }
+    }
+    let folded_caps: std::collections::BTreeMap<String, u32> = per_subscription
+        .into_iter()
+        .filter(|(_, (total, matched, _))| matched == total && *total > 0)
+        .map(|(subscription, (_, _, cap))| (subscription, cap))
+        .collect();
+    facts.resources.concurrency_limits = thala_domain::scheduling::fold_slot_caps(
+        facts.resources.concurrency_limits.as_ref(),
+        &folded_caps,
+    );
     facts.resources.policy_slot_caps = caps;
 }
 
@@ -11765,6 +11788,11 @@ mod slot_cap_tests {
             apply_policy_slot_caps(&mut facts, NOW);
             assert_eq!(limit(&facts, &builder_model()), store_side);
             assert_eq!(limit(&facts, &builder_model()), expected);
+            let limits = facts.resources.concurrency_limits.as_ref().unwrap();
+            assert_eq!(
+                limits.per_subscription.get("codex").copied(),
+                Some(store_side)
+            );
         }
     }
 

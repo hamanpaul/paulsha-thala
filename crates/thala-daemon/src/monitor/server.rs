@@ -1412,6 +1412,8 @@ mod tests {
         db.execute("DELETE FROM claims WHERE claim_id = 'claim-003'", [])
             .unwrap();
         assert_eq!(super::status_view_claims(&db).unwrap().len(), 54);
+        db.execute("DELETE FROM claims WHERE claim_id >= 'claim-053'", [])
+            .unwrap();
         db.execute(
             "DELETE FROM derived_views WHERE claim_id >= 'claim-053'",
             [],

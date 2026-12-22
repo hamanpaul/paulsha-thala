@@ -4397,6 +4397,9 @@ fn subscription_slot_cap_tx(
     ))
 }
 
+/// 訂閱預留的結果：成功回（訂閱, 額度百分比），拒絕回（原因, 說明文字）。
+type SubscriptionReservationResult = Result<(String, u8), (DispatchRefusalKind, String)>;
+
 fn subscription_reservation_for_job(
     tx: &Transaction<'_>,
     job: &Job,
@@ -4404,7 +4407,7 @@ fn subscription_reservation_for_job(
     now_unix: u64,
     configured_quota_pct: Option<u8>,
     weekly_quota_ttl_secs: u64,
-) -> Result<Result<(String, u8), (DispatchRefusalKind, String)>, StoreError> {
+) -> Result<SubscriptionReservationResult, StoreError> {
     let subscription = job.agent_model.harness.clone();
     let mut statement = tx.prepare(
         "SELECT job_id, attempt, subscription, quota_pct, reserved_seq, released_seq

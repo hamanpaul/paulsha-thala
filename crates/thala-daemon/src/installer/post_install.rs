@@ -1,6 +1,7 @@
 //! 安裝後驗證：把實測值與凍結設定的預期值逐項比較（純函式）。
 use super::cortex::PostInstallExpectationRecord;
 use crate::cli_m4::post_install_facts::PostInstallFactsRecord;
+use crate::installer::{InstallTargetPort, InstallerError};
 
 /// 不符時最多列出的物件庫違規筆數。
 const MAX_LISTED_VIOLATIONS: usize = 5;
@@ -68,4 +69,27 @@ pub fn judge_post_install(
         ));
     }
     out
+}
+
+/// 讀一次實測值並與預期值比較；不符時以 Adapter 錯誤回報全部不符項（以「；」相接）。
+/// 成功時回傳實測值的單行 JSON。預期值以純量傳入，讓 host.rs 不必依賴本模組的型別。
+pub fn check_facts(
+    target: &dyn InstallTargetPort,
+    target_branch: &str,
+    integration_gate_revision: u32,
+    gate_timeout_secs: u64,
+    agent_parallelism: u32,
+) -> Result<String, InstallerError> {
+    let expected = PostInstallExpectationRecord {
+        target_branch: target_branch.to_owned(),
+        integration_gate_revision,
+        gate_timeout_secs,
+        agent_parallelism,
+    };
+    let facts = target.post_install_facts(target_branch)?;
+    let mismatches = judge_post_install(&expected, &facts);
+    if !mismatches.is_empty() {
+        return Err(InstallerError::Adapter(mismatches.join("；")));
+    }
+    serde_json::to_string(&facts).map_err(|e| InstallerError::Adapter(e.to_string()))
 }

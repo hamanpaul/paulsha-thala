@@ -921,13 +921,14 @@ impl Engine<'_> {
             });
         }
         // c. 第一次比較：不符不重啟。
-        let compare = |e: &Self| -> Result<String, InstallerError> {
-            let facts = e.target.post_install_facts(&expected.target_branch)?;
-            let mismatches = super::post_install::judge_post_install(&expected, &facts);
-            if !mismatches.is_empty() {
-                return Err(InstallerError::Adapter(mismatches.join("；")));
-            }
-            serde_json::to_string(&facts).map_err(|e| InstallerError::Adapter(e.to_string()))
+        let compare = |e: &Self| {
+            super::post_install::check_facts(
+                e.target,
+                &expected.target_branch,
+                expected.integration_gate_revision,
+                expected.gate_timeout_secs,
+                expected.agent_parallelism,
+            )
         };
         compare(self)?;
         // d. 重啟恰一次，依 journal 沿用。

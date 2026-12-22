@@ -357,6 +357,7 @@ mod installer {
     #[path = "../src/installer/retire_stage.rs"]
     mod retire_stage;
     use thala_daemon::installer::direct_target;
+    use thala_daemon::installer::post_install;
     #[path = "../src/installer/host.rs"]
     mod host;
     use host::*;
@@ -447,6 +448,7 @@ mod installer {
         let mut engine = Engine {
             state: state.clone(),
             formal: None,
+            post_install: None,
             legacy_identity: Some(
                 rooted::Root::open(&legacy_root)
                     .unwrap()

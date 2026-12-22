@@ -1041,7 +1041,7 @@ pub enum ReadyReselectReason {
 }
 
 /// 判斷 current Ready job 是否因預留後的策略啟用或授權修訂而需要重選。
-/// 以 store 序號比較：預留序號取自 ledger 中該 job 的 Reserve 條目。
+/// 以 store 序號比較：預留序號取自 ledger 中 reservation 等於 job.reservation 的 Reserve 條目最大序號（store 寫入的 Reserve job 欄位為 None）。
 /// launch pending、非 Ready、非 current、local gate 或找不到預留序號一律回 None。
 #[allow(dead_code)]
 pub fn ready_reselect_reason(
@@ -1058,11 +1058,11 @@ pub fn ready_reselect_reason(
     let reserved = facts
         .ledger
         .iter()
-        .find(|entry| {
-            entry.kind == crate::budget::LedgerKind::Reserve
-                && entry.job.as_ref() == Some(&job.r#ref)
-        })?
-        .seq;
+        .filter(|entry| {
+            entry.kind == crate::budget::LedgerKind::Reserve && entry.reservation == job.reservation
+        })
+        .map(|entry| entry.seq)
+        .max()?;
     if let Some(seq) = facts.authorization_latest_seq.filter(|seq| *seq > reserved) {
         return Some(ReadyReselectReason::AuthorizationRevised {
             version: facts.authorization_latest_version,

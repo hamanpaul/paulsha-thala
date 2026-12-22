@@ -69,14 +69,15 @@ fn pi() -> AgentModel {
     }
 }
 
-fn reserve(job: &JobRef, seq: u64, id: &str) -> LedgerEntry {
+/// store 寫入的 Reserve 條目 job 一律為 None，以 reservation 對應 job。
+fn reserve(reservation: &str, seq: u64, id: &str) -> LedgerEntry {
     LedgerEntry {
         id: LedgerEntryId::from(id),
         budget: BudgetId::from("b"),
-        reservation: ReservationId::from(format!("res-{id}")),
+        reservation: ReservationId::from(reservation),
         kind: LedgerKind::Reserve,
         amount: Units(1),
-        job: Some(job.clone()),
+        job: None,
         settlement_key: None,
         seq: Seq(seq),
     }
@@ -111,7 +112,7 @@ fn scheduling(activated: u64) -> SchedulingSelectionFacts {
 fn setup(j: &Job) -> ClaimFacts {
     let mut facts = ClaimFactsBuilder::new("freeze").build();
     facts.jobs = vec![j.clone()];
-    facts.ledger = vec![reserve(&j.r#ref, RESERVED, "r1")];
+    facts.ledger = vec![reserve(j.reservation.0.as_str(), RESERVED, "r1")];
     facts.scheduling = None;
     facts.authorization_latest_seq = None;
     facts.launch_pending_jobs.clear();
@@ -236,9 +237,7 @@ fn unrelated_facts_do_not_change_result() {
     assert!(expected.is_some());
 
     // 其他 claim／job 的預留（序號較大）
-    facts
-        .ledger
-        .push(reserve(&jref("other"), RESERVED + 50, "r2"));
+    facts.ledger.push(reserve("res-other", RESERVED + 50, "r2"));
     assert_eq!(reason(&facts, &j), expected);
     // observed_seq 改變
     facts.observed_seq = Seq(9999);
@@ -370,4 +369,33 @@ fn enum_serde_round_trip() {
             value
         );
     }
+}
+
+/// 只有 Bind 條目帶 job，Reserve 條目 job 為 None 時仍以 reservation 判定。
+#[test]
+fn only_bind_entry_carries_job_still_decidable() {
+    let j = job("a", codex());
+    let mut facts = setup(&j);
+    let mut bind = reserve("res-unrelated", RESERVED + 100, "b1");
+    bind.kind = LedgerKind::Bind;
+    bind.job = Some(j.r#ref.clone());
+    facts.ledger.push(bind);
+    assert!(facts.ledger[0].job.is_none());
+    facts.scheduling = Some(scheduling(RESERVED + 1));
+    assert!(matches!(
+        reason(&facts, &j),
+        Some(ReadyReselectReason::PolicyActivated { .. })
+    ));
+}
+
+/// 同一 reservation 多筆 Reserve 時取最大序號。
+#[test]
+fn latest_reserve_seq_wins() {
+    let j = job("a", codex());
+    let mut facts = setup(&j);
+    facts
+        .ledger
+        .push(reserve(j.reservation.0.as_str(), RESERVED + 10, "r9"));
+    facts.scheduling = Some(scheduling(RESERVED + 5));
+    assert_eq!(reason(&facts, &j), None);
 }

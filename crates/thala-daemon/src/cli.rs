@@ -633,16 +633,22 @@ pub(crate) fn smoke_submit_record(
         Units(16),
     )
     .map_err(|_| CliError::Input("內建 smoke budget 無效"))?;
-    let models = vec![
-        thala_domain::authorization::AgentModel {
-            harness: "codex".into(),
-            model: "gpt-6-luna".into(),
-        },
-        thala_domain::authorization::AgentModel {
-            harness: "claude".into(),
-            model: "claude-haiku-5-5".into(),
-        },
-    ];
+    // 前兩個為 tier1；其後依序加入較高 tier 的模型，使 reviewer_above_builder 規則下
+    // 至少有一個 builder 候選存在更高 tier 且不同模型的 reviewer。
+    let models: Vec<_> = [
+        ("codex", "gpt-6-luna"),
+        ("claude", "claude-haiku-5-5"),
+        ("codex", "gpt-6.1-terra"),
+        ("claude", "claude-sonnet-5-5"),
+        ("codex", "gpt-6.1-sol"),
+        ("claude", "claude-opus-5-5"),
+    ]
+    .into_iter()
+    .map(|(harness, model)| thala_domain::authorization::AgentModel {
+        harness: harness.into(),
+        model: model.into(),
+    })
+    .collect();
     Ok(SubmitRecord {
         claim: claim_id,
         issue: None,
@@ -2422,6 +2428,71 @@ mod cc1d_claim_id_tests {
                 .remove("same_uid_opt_in");
             assert_eq!(opted_in, ordinary);
         }
+    }
+
+    fn smoke_models() -> Vec<thala_domain::authorization::AgentModel> {
+        smoke_submit_record("repo", "claim-1", false)
+            .unwrap()
+            .authorization
+            .allowed_agent_models
+    }
+
+    #[test]
+    fn smoke_models_have_fixed_order_and_match_context() {
+        let record = smoke_submit_record("repo", "claim-1", false).unwrap();
+        let names: Vec<(String, String)> = record
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .map(|m| (m.harness.to_string(), m.model.to_string()))
+            .collect();
+        let expected = [
+            ("codex", "gpt-6-luna"),
+            ("claude", "claude-haiku-5-5"),
+            ("codex", "gpt-6.1-terra"),
+            ("claude", "claude-sonnet-5-5"),
+            ("codex", "gpt-6.1-sol"),
+            ("claude", "claude-opus-5-5"),
+        ];
+        assert_eq!(names, expected.map(|(h, m)| (h.to_owned(), m.to_owned())));
+        assert_eq!(
+            record.spec.jev_fields.agent_model_context,
+            record.authorization.allowed_agent_models
+        );
+    }
+
+    #[test]
+    fn smoke_models_keep_reviewer_headroom_under_tier_rule() {
+        use thala_domain::capability::{
+            builder_keeps_reviewer_headroom, CapabilityTierSetRecord, ReviewerTierRuleKind,
+        };
+        let policy: serde_json::Value =
+            serde_json::from_str(include_str!("../../../config/scheduling.json")).unwrap();
+        let entries: Vec<serde_json::Value> = policy["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "agent_model": m["agent_model"],
+                    "tier": m["tier"],
+                    "evidence_source": m["evidence_source"],
+                    "evidence_revision": m["evidence_revision"],
+                })
+            })
+            .collect();
+        let set: CapabilityTierSetRecord =
+            serde_json::from_value(serde_json::json!({"revision": "t", "entries": entries}))
+                .unwrap();
+        let rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        let models = smoke_models();
+        assert!(models.iter().any(|builder| {
+            builder_keeps_reviewer_headroom(rule, Some(&set), builder, &models)
+        }));
+        let tier1 = &models[..2];
+        assert!(!tier1
+            .iter()
+            .any(|builder| { builder_keeps_reviewer_headroom(rule, Some(&set), builder, tier1) }));
     }
 
     #[cfg(all(unix, feature = "test-support"))]

@@ -176,3 +176,252 @@ pub fn record_scheduling_event(
         record_scheduling_event_tx(tx, intent, now_unix)
     })
 }
+
+/// 重選結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReselectOutcome {
+    /// 舊預留已釋放，並已派出後繼 job。
+    Reselected(JobRef),
+    /// 舊預留已釋放，沒有建立後繼；附上派工被拒的原因（沒有可歸類原因時為 None）。
+    Waiting(Option<DispatchRefusalKind>),
+    /// 舊 job 已不符合重選條件或準備已過期；沒有寫入任何列。
+    Stale,
+}
+
+fn refusal_tag(kind: DispatchRefusalKind) -> &'static str {
+    match kind {
+        DispatchRefusalKind::LaunchGateClosed => "launch_gate_closed",
+        DispatchRefusalKind::SlotUsageUnavailable => "slot_usage_unavailable",
+        DispatchRefusalKind::ProviderUnclassified => "provider_unclassified",
+        DispatchRefusalKind::GlobalFull => "global_full",
+        DispatchRefusalKind::ProviderFull => "provider_full",
+        DispatchRefusalKind::SubscriptionSlotsFull => "subscription_slots_full",
+        DispatchRefusalKind::WorktreeFull => "worktree_full",
+        DispatchRefusalKind::QuotaRefused => "quota_refused",
+        DispatchRefusalKind::PreparationStale => "preparation_stale",
+    }
+}
+
+fn refusal_from_tag(tag: &str) -> Option<DispatchRefusalKind> {
+    [
+        DispatchRefusalKind::LaunchGateClosed,
+        DispatchRefusalKind::SlotUsageUnavailable,
+        DispatchRefusalKind::ProviderUnclassified,
+        DispatchRefusalKind::GlobalFull,
+        DispatchRefusalKind::ProviderFull,
+        DispatchRefusalKind::SubscriptionSlotsFull,
+        DispatchRefusalKind::WorktreeFull,
+        DispatchRefusalKind::QuotaRefused,
+        DispatchRefusalKind::PreparationStale,
+    ]
+    .into_iter()
+    .find(|kind| refusal_tag(*kind) == tag)
+}
+
+/// 讀取以指定舊 job 為對象、已記錄的重選結果事件（Reselected 或 SelectionWaiting）。
+pub fn load_reselect_event_for_job(
+    conn: &rusqlite::Connection,
+    job: &JobRef,
+) -> Result<Option<SchedulingEventIntent>, StoreError> {
+    let row: Option<(String, Option<String>, Option<u32>, String)> = conn
+        .query_row(
+            "SELECT kind, successor_job_id, successor_attempt, detail_json FROM scheduling_events
+             WHERE job_id = ?1 AND attempt = ?2 AND kind IN ('reselected', 'selection_waiting')
+             ORDER BY recorded_seq LIMIT 1",
+            params![job.job.as_ref(), job.attempt],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((kind, successor, attempt, detail)) = row else {
+        return Ok(None);
+    };
+    let kind: SchedulingEventKind = serde_json::from_value(serde_json::Value::String(kind))?;
+    Ok(Some(SchedulingEventIntent {
+        kind,
+        input_digest: Digest::of(&("reselect", job)),
+        reason: NonEmptyString::new("reselect")
+            .map_err(|e| StoreError::InvalidData(e.to_string()))?,
+        claim: None,
+        job: Some(job.clone()),
+        successor: successor.zip(attempt).map(|(job, attempt)| JobRef {
+            job: thala_domain::ids::JobId::from(job),
+            attempt,
+        }),
+        policy_digest: None,
+        profile: None,
+        authorization_version: None,
+        detail: serde_json::from_str(&detail)?,
+    }))
+}
+
+fn replay_reselect(event: SchedulingEventIntent) -> Result<ReselectOutcome, StoreError> {
+    match (event.kind, event.successor) {
+        (SchedulingEventKind::Reselected, Some(successor)) => {
+            Ok(ReselectOutcome::Reselected(successor))
+        }
+        (SchedulingEventKind::SelectionWaiting, None) => Ok(ReselectOutcome::Waiting(
+            event
+                .detail
+                .get("refusal")
+                .and_then(|value| value.as_str())
+                .and_then(refusal_from_tag),
+        )),
+        _ => Err(StoreError::InvalidData("重選事件內容不一致".into())),
+    }
+}
+
+/// Ready job 預留後策略或授權改變時，在同一個 Immediate 交易內釋放舊預留並（可選）派出後繼。
+///
+/// 舊 job 必須是 current Ready、沒有 launch pending，且 `ready_reselect_reason` 為 Some，否則回
+/// `Stale` 且不寫任何列。後繼為 None 代表本輪沒有可派的 ReadyJob。派工被拒或沒有後繼時，只提交
+/// 釋放與 SelectionWaiting 事件。同一舊 JobRef 重送時回傳已記錄的結果，不再派工。
+#[allow(clippy::too_many_arguments)]
+pub fn reselect_ready_job(
+    connection: &rusqlite::Connection,
+    old: &JobRef,
+    successor: Option<&DispatchRecord>,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+    selection_trace: Option<&thala_domain::resource::FallbackTrace>,
+    quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
+    diagnostic: Option<&DerivedViewRecord>,
+    weekly_quota_ttl_secs: u64,
+    configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::measurement::ProviderClassKind,
+    >,
+    preparation: &DispatchPreparationRecord,
+) -> Result<ReselectOutcome, StoreError> {
+    immediate(connection, |tx| {
+        if let Some(event) = load_reselect_event_for_job(tx, old)? {
+            return replay_reselect(event);
+        }
+        let row: Option<(String, String, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT claim_id, state, is_current, launch_pending_seq FROM jobs
+                 WHERE job_id = ?1 AND attempt = ?2",
+                params![old.job.as_ref(), old.attempt],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((claim, state, is_current, pending)) = row else {
+            return Ok(ReselectOutcome::Stale);
+        };
+        if state != "ready" || is_current != 1 || pending.is_some() {
+            return Ok(ReselectOutcome::Stale);
+        }
+        let claim = ClaimId::from(claim);
+        let Some((reason, facts)) = ready_reselect_reason_tx(tx, &claim, old)? else {
+            return Ok(ReselectOutcome::Stale);
+        };
+        if let Some(record) = successor {
+            if record.job.claim != claim {
+                return Err(StoreError::InvalidData("重選後繼不屬於舊 job 的 claim".into()));
+            }
+            if preparation_is_stale_tx(tx, preparation, facts.authorization_latest_seq)? {
+                return Ok(ReselectOutcome::Stale);
+            }
+        }
+        supersede_ready_job_tx(tx, old, now)?;
+
+        let args = successor.map(|record| DispatchArgs {
+            record,
+            worktree_capacity,
+            now,
+            api_profile,
+            api_reserve_per_job,
+            selection_trace,
+            quota_reservation_pct,
+            diagnostic,
+            weekly_quota_ttl_secs,
+            configured_limits,
+            provider_of_model,
+            preparation: Some(preparation),
+        });
+        let (refusal_text, refusal) = match args {
+            None => ("no_successor", None),
+            Some(args) => {
+                let report = dispatch_job_tx(tx, &args)?;
+                match (report.outcome, report.refusal) {
+                    (DispatchOutcome::Dispatched, _) => {
+                        let successor = &args.record.job.r#ref;
+                        record_reselect_event_tx(
+                            tx,
+                            &facts,
+                            old,
+                            Some(successor),
+                            &reason,
+                            serde_json::json!({}),
+                            now,
+                        )?;
+                        return Ok(ReselectOutcome::Reselected(successor.clone()));
+                    }
+                    (DispatchOutcome::CapacityFull, Some(DispatchRefusalKind::PreparationStale)) => {
+                        return Err(StoreError::InvalidData(
+                            "重選的準備核對在同一交易內不應過期".into(),
+                        ));
+                    }
+                    (DispatchOutcome::CapacityFull, Some(kind)) => (refusal_tag(kind), Some(kind)),
+                    (DispatchOutcome::StageOccupied, _) => ("stage_occupied", None),
+                    (DispatchOutcome::BudgetExhausted, _) => ("budget_exhausted", None),
+                    (DispatchOutcome::CapacityFull, None) | (DispatchOutcome::AlreadyDispatched, _) => {
+                        return Err(StoreError::InvalidData(
+                            "重選後繼派工結果不可歸類，整筆回滾".into(),
+                        ));
+                    }
+                }
+            }
+        };
+        record_reselect_event_tx(
+            tx,
+            &facts,
+            old,
+            None,
+            &reason,
+            serde_json::json!({"refusal": refusal.map(refusal_tag), "reason": refusal_text}),
+            now,
+        )?;
+        Ok(ReselectOutcome::Waiting(refusal))
+    })
+}
+
+fn record_reselect_event_tx(
+    tx: &Transaction<'_>,
+    facts: &thala_domain::facts::ClaimFacts,
+    old: &JobRef,
+    successor: Option<&JobRef>,
+    reason: &thala_domain::job::ReadyReselectReason,
+    mut detail: serde_json::Value,
+    now: u64,
+) -> Result<(), StoreError> {
+    let (tag, why) = match reason {
+        thala_domain::job::ReadyReselectReason::PolicyActivated { .. } => {
+            ("policy_activated", "reselect:policy_activated")
+        }
+        thala_domain::job::ReadyReselectReason::AuthorizationRevised { .. } => {
+            ("authorization_revised", "reselect:authorization_revised")
+        }
+    };
+    detail["cause"] = serde_json::json!(tag);
+    let intent = SchedulingEventIntent {
+        kind: if successor.is_some() {
+            SchedulingEventKind::Reselected
+        } else {
+            SchedulingEventKind::SelectionWaiting
+        },
+        input_digest: Digest::of(&("reselect", old)),
+        reason: NonEmptyString::new(why).map_err(|e| StoreError::InvalidData(e.to_string()))?,
+        claim: Some(facts.claim.id.clone()),
+        job: Some(old.clone()),
+        successor: successor.cloned(),
+        policy_digest: facts.scheduling.as_ref().map(|s| s.policy_digest),
+        profile: facts.scheduling.as_ref().map(|s| s.profile),
+        authorization_version: Some(facts.authorization_latest_version),
+        detail,
+    };
+    record_scheduling_event_tx(tx, &intent, now)?;
+    Ok(())
+}

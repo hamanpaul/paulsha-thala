@@ -3824,6 +3824,71 @@ pub fn dispatch_job_prepared(
     )
 }
 
+/// 準備時與交易內都沒有啟用策略則視為未過期；否則策略或授權序號任一不同即過期。
+pub(crate) fn preparation_is_stale_tx(
+    tx: &Transaction<'_>,
+    prepared: &DispatchPreparationRecord,
+    authorization_latest_seq: Option<Seq>,
+) -> Result<bool, StoreError> {
+    let active_seq =
+        crate::facts::load_active_scheduling_policy(tx)?.map(|activation| activation.activated_seq);
+    Ok(
+        (prepared.policy_activated_seq.is_some() || active_seq.is_some())
+            && (prepared.policy_activated_seq != active_seq
+                || prepared.authorization_latest_seq != authorization_latest_seq),
+    )
+}
+
+/// 以交易內的 facts 與最近啟用的策略計算重選原因；沒有啟用策略一律回 None
+/// （沒有啟用策略時所有路徑維持原行為）。判定只用 `ready_reselect_reason`。
+pub(crate) fn ready_reselect_reason_tx(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    job: &JobRef,
+) -> Result<
+    Option<(
+        thala_domain::job::ReadyReselectReason,
+        thala_domain::facts::ClaimFacts,
+    )>,
+    StoreError,
+> {
+    let Some(activation) = crate::facts::load_active_scheduling_policy(tx)? else {
+        return Ok(None);
+    };
+    let mut facts = crate::facts::load_claim_facts_in_transaction(tx, claim)?;
+    if facts.scheduling.is_none() {
+        facts.scheduling = Some(thala_domain::scheduling::SchedulingSelectionFacts::new(
+            activation,
+            vec![],
+            vec![],
+        ));
+    }
+    let Some(stored) = facts.jobs.iter().find(|stored| stored.r#ref == *job) else {
+        return Ok(None);
+    };
+    Ok(thala_domain::job::ready_reselect_reason(&facts, stored).map(|reason| (reason, facts)))
+}
+
+/// 派工交易的輸入；`dispatch_job_tx` 與 `reselect_ready_job` 共用同一份參數。
+#[derive(Clone, Copy)]
+pub(crate) struct DispatchArgs<'a> {
+    record: &'a DispatchRecord,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&'a str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+    selection_trace: Option<&'a thala_domain::resource::FallbackTrace>,
+    quota_reservation_pct: &'a std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
+    diagnostic: Option<&'a DerivedViewRecord>,
+    weekly_quota_ttl_secs: u64,
+    configured_limits: Option<&'a thala_domain::resource::ConcurrencyLimitRecord>,
+    provider_of_model: &'a BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::measurement::ProviderClassKind,
+    >,
+    preparation: Option<&'a DispatchPreparationRecord>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_job_impl(
     connection: &rusqlite::Connection,
@@ -3843,7 +3908,43 @@ fn dispatch_job_impl(
     >,
     preparation: Option<&DispatchPreparationRecord>,
 ) -> Result<DispatchReportRecord, StoreError> {
-    immediate(connection, |tx| {
+    let args = DispatchArgs {
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        selection_trace,
+        quota_reservation_pct,
+        diagnostic,
+        weekly_quota_ttl_secs,
+        configured_limits,
+        provider_of_model,
+        preparation,
+    };
+    immediate(connection, |tx| dispatch_job_tx(tx, &args))
+}
+
+/// 派工交易內容：在呼叫端已開啟的交易內執行，不提交。
+pub(crate) fn dispatch_job_tx(
+    tx: &Transaction<'_>,
+    args: &DispatchArgs<'_>,
+) -> Result<DispatchReportRecord, StoreError> {
+    let DispatchArgs {
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        selection_trace,
+        quota_reservation_pct,
+        diagnostic,
+        weekly_quota_ttl_secs,
+        configured_limits,
+        provider_of_model,
+        preparation,
+    } = *args;
+    {
         let existing_claim: Option<String> = tx
             .query_row(
                 "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
@@ -3896,12 +3997,7 @@ fn dispatch_job_impl(
         }
         // 準備核對：只讀、在任何寫入之前；準備時與交易內都沒有啟用策略則略過。
         if let Some(prepared) = preparation {
-            let active_seq = crate::facts::load_active_scheduling_policy(tx)?
-                .map(|activation| activation.activated_seq);
-            if (prepared.policy_activated_seq.is_some() || active_seq.is_some())
-                && (prepared.policy_activated_seq != active_seq
-                    || prepared.authorization_latest_seq != facts.authorization_latest_seq)
-            {
+            if preparation_is_stale_tx(tx, prepared, facts.authorization_latest_seq)? {
                 return Ok(DispatchReportRecord::refused(
                     DispatchRefusalKind::PreparationStale,
                 ));
@@ -4126,7 +4222,7 @@ fn dispatch_job_impl(
             now,
         )?;
         Ok(DispatchReportRecord::of(DispatchOutcome::Dispatched))
-    })
+    }
 }
 
 fn insert_job_selection_trace_tx(
@@ -4823,6 +4919,10 @@ fn begin_launch_tx(
     {
         return Ok(false);
     }
+    // 預留後策略或授權已變動：不取得啟動資格，由 Core 下一輪重選。
+    if ready_reselect_reason_tx(tx, &claim, job)?.is_some() {
+        return Ok(false);
+    }
     let seq = allocate_seq(tx)?;
     tx.execute(
         "UPDATE jobs SET launch_pending_seq = ?1 WHERE job_id = ?2 AND attempt = ?3",
@@ -4936,6 +5036,10 @@ fn begin_launch_with_uid_pool_tx(
                 .unwrap_or(&facts.authorization)
                 .same_uid_opt_in)
     {
+        return Ok(false);
+    }
+    // 預留後策略或授權已變動：不取得啟動資格，由 Core 下一輪重選（local gate 不受影響）。
+    if ready_reselect_reason_tx(tx, &claim, job)?.is_some() {
         return Ok(false);
     }
     let persona: thala_domain::persona::Persona =

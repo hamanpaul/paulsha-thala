@@ -2267,8 +2267,7 @@ pub fn derive_next_step(
     let reconciled = reconcile(&current_facts, git);
     // 合併完成後的結案推導只認 plan 已釘選的 gate：合併後才進入受管分支的新 ship-required gate
     // 或已釘選 gate 的新 revision，不得讓已合併的 claim 變成 PlanInvalid（見 docs/gate-change-approval.md）。
-    // 畫面投影等 facts-only 路徑以 git=None 推導，reconcile 不會得到 Done，因此不套用、也不需另外處理；
-    // 它們讀的是本函式輸出的 trace，與此處一致。
+    // facts-only 的畫面投影（evaluate_criteria_for_progress）另以收據事實套用同一規則。
     if merge_completed_for_claim(&current_facts, &reconciled) {
         retain_pinned_gates(&mut current_facts);
     }
@@ -2420,6 +2419,27 @@ fn merge_completed_for_claim(facts: &ClaimFacts, reconciled: &Reconciled) -> boo
     }
     merge_operation_for(facts).is_some_and(|operation| {
         operation.claim == facts.claim.id
+            && operation.ship_candidate.as_ref().is_some_and(|id| {
+                facts
+                    .ship_candidates
+                    .iter()
+                    .any(|ship| &ship.id == id && ship.claim == facts.claim.id)
+            })
+    })
+}
+
+/// facts-only 版本（無 git）：最後一筆 merge 操作屬於本 claim 與其 ship candidate，且已成功並留有收據。
+/// 無法比對 tree／strategy，只認收據這項可確認的事實；帶 git 的推導仍以 reconcile 為準。
+fn merge_receipt_recorded_for_claim(facts: &ClaimFacts) -> bool {
+    merge_operation_for(facts).is_some_and(|operation| {
+        operation.claim == facts.claim.id
+            && matches!(
+                operation.result,
+                Some(GitOperationResult::Succeeded {
+                    receipt: Some(_),
+                    ..
+                })
+            )
             && operation.ship_candidate.as_ref().is_some_and(|id| {
                 facts
                     .ship_candidates
@@ -3083,6 +3103,16 @@ pub(crate) fn evaluate_criteria_for_progress(
     facts: &ClaimFacts,
 ) -> Vec<AcceptanceCriterionEvaluation> {
     let reconciled = reconcile_from_facts(facts);
+    // 與 derive_next_step 的結案推導一致：本 claim 合併收據已記錄時只認已釘選的 gate，
+    // 否則終局投影會因合併後才出現的 gate 讓驗收顯示 0 項成立。
+    let mut filtered;
+    let facts = if merge_receipt_recorded_for_claim(facts) {
+        filtered = facts.clone();
+        retain_pinned_gates(&mut filtered);
+        &filtered
+    } else {
+        facts
+    };
     let definitions = check_definitions(facts, &reconciled, None);
     evaluate_criteria(facts, &reconciled, &definitions)
 }

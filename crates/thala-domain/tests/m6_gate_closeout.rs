@@ -472,8 +472,8 @@ fn closeout_other_claims_merge_operation_does_not_filter() {
 
 #[test]
 fn closeout_facts_only_path_agrees_with_git_path() {
-    // facts-only 推導（git 為 None）無法驗證合併，reconcile 不產生 Done，因此不套用過濾；
-    // 帶 git 的推導在合併前與合併後的結果由 assert_both_paths_with_git 逐一比對。
+    // 帶 git 的推導在合併前與合併後的結果由 assert_both_paths_with_git 逐一比對；
+    // facts-only 的終局投影另見 closeout_facts_only_projection_ignores_post_merge_gates。
     let (facts, git, _target) = after_merge();
     let normalized = normalize_placeholder_gate_sources(&facts, Some(&git));
     assert!(is_done(&assert_both_paths_with_git(
@@ -481,4 +481,32 @@ fn closeout_facts_only_path_agrees_with_git_path() {
         &git,
         &DeterministicFallback
     )));
+}
+
+/// facts-only 的終局投影（workflow_progress，不帶 git）：合併收據已記錄後，新 ship-required gate
+/// 與已釘選 gate 的新 revision 都不得讓驗收顯示變少；合併前則維持原行為。
+#[test]
+fn closeout_facts_only_projection_ignores_post_merge_gates() {
+    use thala_domain::projection::workflow_progress;
+    let (facts, git, target) = after_merge();
+    let baseline = workflow_progress(&facts.workflow, &facts);
+    for (id, revision) in [("integration-slow", 1), ("integration", 2)] {
+        let mut changed = facts.clone();
+        add_gate(&mut changed, id, revision, &target);
+        assert_eq!(
+            workflow_progress(&changed.workflow, &changed),
+            baseline,
+            "合併後 {id} r{revision} 不得影響投影"
+        );
+    }
+
+    // 合併前同樣的新 gate 仍使 plan 無效，投影的驗收數下降。
+    let (mut before, _git, target, _source) = before_merge();
+    let before_baseline = workflow_progress(&before.workflow, &before);
+    add_gate(&mut before, "integration-slow", 1, &target);
+    assert_ne!(
+        workflow_progress(&before.workflow, &before),
+        before_baseline
+    );
+    let _ = git;
 }

@@ -68,5 +68,7 @@ ship-required gate，或多了已釘選 gate 的新 revision。plan 不可能涵
   合併前 plan 未涵蓋新的 ship-required gate 仍是 `PlanInvalid`，不得合併。
 - 屬於其他 claim 的合併操作不觸發過濾。
 - 驗收、證據、最終核准、合併收據與 `required_closing_operations` 照舊檢查，全部成立才結案。
-- 只由事實推導的路徑（`git` 為 `None`，例如畫面投影）無法驗證合併，對帳不會得到 `Done`，所以不過濾；
-  它們讀取的是 `derive_next_step` 的輸出，不另外呼叫 `check_definitions`，因此與結案推導一致。
+- 只由事實推導的路徑（`git` 為 `None`，例如終局畫面投影 `workflow_progress`，經
+  `evaluate_criteria_for_progress` 直接呼叫 `check_definitions`）無法驗證合併，改以事實判定：
+  最後一筆 merge 操作屬於本 claim 與其 ship candidate，且已成功並留有收據，即套用同一個釘選過濾，
+  使投影的驗收數與 `derive_next_step` 的結案一致；未留收據（合併前）時不過濾。

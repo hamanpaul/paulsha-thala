@@ -453,3 +453,38 @@ fn without_policy_rotation_and_revision_behave_as_before() {
     assert_eq!(outcome.keep_pending, vec![job]);
     assert!(outcome.supersede.is_empty() && outcome.dispatch.is_empty());
 }
+
+/// pi 預留後 pi 被停派：不再凍結，回到原選模流程（對帳取代，不 keep_pending）。
+#[test]
+fn pi_reserved_then_dispatch_disabled_is_not_frozen() {
+    let pi = AgentModel {
+        harness: "pi".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+    };
+    let mut healthy = base(true);
+    healthy.authorization.allowed_agent_models.push(pi.clone());
+    healthy.authorization.api_fallback =
+        thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions;
+    let template = baseline(&healthy);
+    let mut facts = healthy;
+    let job = with_ready(&mut facts, &template, &pi);
+    let (_, outcome) = reconcile(&facts);
+    assert_eq!(
+        outcome.keep_pending,
+        vec![job.clone()],
+        "未停派時凍結 pi：{outcome:?}"
+    );
+    facts
+        .scheduling
+        .as_mut()
+        .unwrap()
+        .dispatch_disabled_harnesses
+        .push("pi".to_string());
+    let (actions, outcome) = reconcile(&facts);
+    assert!(outcome.keep_pending.is_empty(), "{outcome:?}");
+    assert_ne!(
+        ready_of(&actions).map(|r| r.agent_model),
+        Some(pi),
+        "停派的 pi 不得沿用"
+    );
+}

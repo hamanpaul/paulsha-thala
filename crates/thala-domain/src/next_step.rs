@@ -8902,6 +8902,7 @@ fn frozen_ready_model(
             model,
         );
         return (!crate::agent::harness_owner_disabled(facts, &model.harness)
+            && !policy.dispatch_disabled_harnesses.contains(&model.harness)
             && independent
             && crate::scheduling::policy_eligibility(policy, persona, model).is_ok())
         .then(|| model.clone());

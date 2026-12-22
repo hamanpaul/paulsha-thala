@@ -119,7 +119,9 @@ enum Commands {
         #[command(flatten)]
         output: OutputOptions,
     },
-    #[command(about = "讀取 status")]
+    #[command(
+        about = "讀取 status；未指定 claim 時列出全部未結案及最近 50 件已結案，較早的請指定 claim 查詢"
+    )]
     Status {
         #[arg(
             long,

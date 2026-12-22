@@ -834,7 +834,7 @@ fn status_after_watermark(
             Err(error) => return view_error(claim, error),
         }
     } else {
-        let claims = match view_claims(connection) {
+        let claims = match status_view_claims(connection) {
             Ok(claims) => claims,
             Err(_) => return MonitorReply::Error(MonitorError::Malformed),
         };
@@ -1234,10 +1234,27 @@ fn doctor(connection: &Connection) -> MonitorReply {
     }
 }
 
+const STATUS_CLOSED_LIMIT: i64 = 50;
+
+fn status_view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>> {
+    select_view_claims(connection, "SELECT d.claim_id FROM derived_views d LEFT JOIN claims c ON c.claim_id = d.claim_id WHERE c.closure_seq IS NULL OR c.claim_id IN (SELECT claim_id FROM claims WHERE closure_seq IS NOT NULL ORDER BY closure_seq DESC LIMIT ?1) ORDER BY d.claim_id", [STATUS_CLOSED_LIMIT])
+}
+
 fn view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>> {
-    let mut statement =
-        connection.prepare("SELECT claim_id FROM derived_views ORDER BY claim_id")?;
-    let rows = statement.query_map([], |row| {
+    select_view_claims(
+        connection,
+        "SELECT claim_id FROM derived_views ORDER BY claim_id",
+        [],
+    )
+}
+
+fn select_view_claims<P: rusqlite::Params>(
+    connection: &Connection,
+    sql: &str,
+    params: P,
+) -> rusqlite::Result<Vec<ClaimId>> {
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement.query_map(params, |row| {
         let claim = match row.get_ref(0)? {
             rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok(),
             _ => None,
@@ -1372,6 +1389,35 @@ mod tests {
         };
         persist_derived_view(&database, &view).expect("persist monitor view fixture");
         (root, database, claim, view)
+    }
+
+    #[test]
+    fn status_claim_selection_limits_closed_history() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE claims (claim_id TEXT, closure_seq INTEGER); CREATE TABLE derived_views (claim_id TEXT);").unwrap();
+        for i in 0..63 {
+            let id = format!("claim-{i:03}");
+            db.execute(
+                "INSERT INTO claims VALUES (?1, ?2)",
+                rusqlite::params![id, if i < 3 { None } else { Some(i) }],
+            )
+            .unwrap();
+            db.execute("INSERT INTO derived_views VALUES (?1)", [&id])
+                .unwrap();
+        }
+        let ids = super::status_view_claims(&db).unwrap();
+        assert_eq!(ids.len(), 53);
+        assert_eq!(ids[0], ClaimId::from("claim-000".to_owned()));
+        assert_eq!(ids[3], ClaimId::from("claim-013".to_owned()));
+        db.execute("DELETE FROM claims WHERE claim_id = 'claim-003'", [])
+            .unwrap();
+        assert_eq!(super::status_view_claims(&db).unwrap().len(), 54);
+        db.execute(
+            "DELETE FROM derived_views WHERE claim_id >= 'claim-053'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(super::status_view_claims(&db).unwrap().len(), 53);
     }
 
     #[test]

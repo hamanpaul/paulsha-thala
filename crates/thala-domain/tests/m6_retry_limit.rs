@@ -165,3 +165,49 @@ fn wait_and_blocked_failures_do_not_count() {
         );
     }
 }
+
+#[test]
+fn alternating_models_stop_at_retry_limit() {
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::next_step::{BlockedReason, NextAction};
+
+    let mut facts = m2_failed_review(m2_review_case(), FailureClass::ModelUnavailable);
+    facts.authorization.retry_limit = 2;
+    let model_a = reviewer_model();
+    let model_b = AgentModel {
+        harness: "claude".into(),
+        model: "sonnet".into(),
+    };
+    facts.authorization.allowed_agent_models = vec![model_a.clone(), model_b.clone()];
+    let git = facts_git_for_test(&facts);
+    let Derivation::Continue(step) =
+        derive_next_step(&facts, &git, &thala_domain::ports::DeterministicFallback)
+    else {
+        panic!("claim closed")
+    };
+    assert!(step.actions().iter().any(|action| matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("review") && job.agent_model == model_b)), "{:?}", step.actions());
+
+    let last = facts.jobs.len() - 1;
+    facts.jobs[last].current = false;
+    let mut job = facts.jobs[last].clone();
+    job.r#ref.job = JobId::from("second-review");
+    job.r#ref.attempt = 2;
+    job.agent_model = model_b.clone();
+    job.current = true;
+    let mut result = facts.pending_results[0].clone();
+    result.binding.job = job.r#ref.clone();
+    result.binding.resolved_agent_model = model_b;
+    result.result_seq = Seq(result.result_seq.0 + 1);
+    facts.jobs.push(job);
+    facts.pending_results.push(result);
+    let git = facts_git_for_test(&facts);
+    let Derivation::Continue(step) =
+        derive_next_step(&facts, &git, &thala_domain::ports::DeterministicFallback)
+    else {
+        panic!("claim closed")
+    };
+    assert!(step.actions().iter().any(|action| matches!(action, NextAction::Blocked { reason: BlockedReason::RetryExhausted(stage) } if *stage == StageId::from("review"))), "{:?}", step.actions());
+    assert!(!step.actions().iter().any(
+        |action| matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("review"))
+    ));
+}

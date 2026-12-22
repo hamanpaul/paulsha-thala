@@ -119,3 +119,49 @@ fn reassign_failures_count_toward_stage_limit() {
         );
     }
 }
+
+#[test]
+fn repeated_result_for_same_job_counts_once() {
+    let mut facts = m2_failed_review(m2_review_case(), FailureClass::ModelUnavailable);
+    facts.pending_results.push(facts.pending_results[0].clone());
+    let git = facts_git_for_test(&facts);
+    let Derivation::Continue(step) =
+        derive_next_step(&facts, &git, &thala_domain::ports::DeterministicFallback)
+    else {
+        panic!("claim closed")
+    };
+    assert_eq!(
+        step.trace
+            .reconciled
+            .retry_counts
+            .get(&StageId::from("review")),
+        Some(&1)
+    );
+}
+
+#[test]
+fn wait_and_blocked_failures_do_not_count() {
+    for failure in [
+        FailureClass::RateLimited,
+        FailureClass::Capacity,
+        FailureClass::Auth,
+        FailureClass::Sandbox,
+        FailureClass::ExecutorConfig,
+    ] {
+        let facts = m2_failed_review(m2_review_case(), failure);
+        let git = facts_git_for_test(&facts);
+        let Derivation::Continue(step) =
+            derive_next_step(&facts, &git, &thala_domain::ports::DeterministicFallback)
+        else {
+            panic!("claim closed")
+        };
+        assert_eq!(
+            step.trace
+                .reconciled
+                .retry_counts
+                .get(&StageId::from("review")),
+            None,
+            "{failure:?}"
+        );
+    }
+}

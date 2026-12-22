@@ -337,6 +337,24 @@ pub(super) struct Engine<'a> {
     pub(super) kill_point: Option<String>,
     pub(super) out: Box<dyn Write + 'a>,
 }
+/// 讀一次實測值並與預期值比較；不符時以 Adapter 錯誤回報全部不符項（以「；」相接）。
+/// 成功時回傳實測值的單行 JSON。
+fn check_post_install_facts(
+    target: &dyn InstallTargetPort,
+    expected: &super::cortex::PostInstallExpectationRecord,
+) -> Result<String, InstallerError> {
+    let facts = target.post_install_facts(&expected.target_branch)?;
+    // 整合測試以 #[path] 引入本檔，預期值型別可能是另一份副本：以 serde 轉成比較函式的型別。
+    let expected = serde_json::to_value(expected)
+        .and_then(serde_json::from_value)
+        .map_err(|e| InstallerError::Adapter(e.to_string()))?;
+    let mismatches = super::post_install::judge_post_install(&expected, &facts);
+    if !mismatches.is_empty() {
+        return Err(InstallerError::Adapter(mismatches.join("；")));
+    }
+    serde_json::to_string(&facts).map_err(|e| InstallerError::Adapter(e.to_string()))
+}
+
 impl Engine<'_> {
     fn crash(&self, point: &str) {
         #[cfg(not(feature = "test-support"))]
@@ -921,15 +939,7 @@ impl Engine<'_> {
             });
         }
         // c. 第一次比較：不符不重啟。
-        let compare = |e: &Self| {
-            super::post_install::check_facts(
-                e.target,
-                &expected.target_branch,
-                expected.integration_gate_revision,
-                expected.gate_timeout_secs,
-                expected.agent_parallelism,
-            )
-        };
+        let compare = |e: &Self| check_post_install_facts(e.target, &expected);
         compare(self)?;
         // d. 重啟恰一次，依 journal 沿用。
         let mut record = progress.post_install.clone().unwrap_or_default();

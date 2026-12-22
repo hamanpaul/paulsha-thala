@@ -2,10 +2,10 @@
 
 //! M6 WP-B0：`thala scheduling validate|show|history|apply`（實際執行檔加暫存設定與 DB）。
 
-mod common;
-
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 use thala_daemon::config::DaemonConfig;
@@ -13,6 +13,7 @@ use thala_domain::authorization::AgentModel;
 use thala_domain::capability::{
     CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
 };
+use thala_domain::persona::Persona;
 
 fn policy(revision: &str) -> Value {
     let order = json!({"planner": ["tier3"], "builder": ["tier2", "tier1"], "reviewer": ["tier2", "tier3"]});
@@ -36,32 +37,178 @@ fn policy(revision: &str) -> Value {
     })
 }
 
+/// 只含暫存目錄、設定與 SQLite 的夾具；不需要 Git repository 與網路。
 struct Env {
-    runtime: common::TestRuntime,
+    root: tempfile::TempDir,
     config: DaemonConfig,
+}
+
+fn state_db(config: &DaemonConfig) -> &Path {
+    Path::new(&config.paths.state_db)
+}
+
+fn test_config(root: &Path) -> DaemonConfig {
+    let dir = |name: &str| {
+        let path = root.join(name);
+        fs::create_dir_all(&path).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let state = dir("state");
+    let paths = thala_daemon::config::RuntimePaths {
+        state_db: Path::new(&state)
+            .join("state.sqlite")
+            .to_string_lossy()
+            .into_owned(),
+        monitor_endpoint: Path::new(&state)
+            .join("monitor.sock")
+            .to_string_lossy()
+            .into_owned(),
+        state_dir: state,
+        runtime_root: dir("runtime"),
+        worktree_root: dir("worktrees"),
+        isolation_root: dir("isolation"),
+        job_home_root: dir("job-homes"),
+        skill_mount_root: dir("skill-mounts"),
+        skills_root: dir("skills"),
+        skill_cache_root: dir("skill-cache"),
+        credential_source_home: dir("home"),
+        release_root: "/releases".into(),
+        credential_source_dir: dir("credential-source"),
+        credential_cache_dir: dir("credential-cache"),
+        candidate_test_root: "/claim/candidate-test".into(),
+        job_tmp_root: dir("job-tmp"),
+        attempt_objects_root: "/claim/attempt-objects".into(),
+        release_probe_root: "/claim/release-probe".into(),
+        import_quarantine_root: "/git/.thala-import".into(),
+        program_root: "/opt/thala".into(),
+    };
+    let harness_tables = thala_daemon::agents::load_harness_command_tables(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/harness"
+    ))
+    .unwrap();
+    DaemonConfig {
+        run_dir: None,
+        paths,
+        repo_dir: dir("repo"),
+        harness_tables,
+        harness_executables: BTreeMap::new(),
+        persona_uids: BTreeMap::from([
+            (Persona::Planner, (23_001, 23_001)),
+            (Persona::Builder, (23_001, 23_001)),
+            (Persona::Reviewer, (23_001, 23_001)),
+        ]),
+        core_uid: Some((23_000, 23_000)),
+        monitor_consumer: None,
+        same_uid_execution_enabled: true,
+        discovery_concurrency: 1,
+        launch_quota_max_age_secs: 3600,
+        job_timeout_secs: BTreeMap::from([
+            (Persona::Planner, 900),
+            (Persona::Builder, 3600),
+            (Persona::Reviewer, 1800),
+        ]),
+        gate_timeout_secs: 3600,
+        job_task_limit: None,
+        straggler_grace_secs: 1,
+        kill_grace_secs: 1,
+        retention_secs: 3600,
+        tick_interval_ms: 100,
+        worktree_capacity: 2,
+        job_git_identity: ("Test Agent".into(), "agent@example.invalid".into()),
+        powershell_bin: "pwsh".into(),
+        inherited_env: BTreeMap::new(),
+        toolchain_executables: BTreeMap::new(),
+        deployment: thala_daemon::config::DeploymentKind::Local,
+        managed_release: false,
+        repo_id: String::new(),
+        discovery_interval_secs: 600,
+        skill_scan_interval_secs: 60,
+        credential_poll_secs: 30,
+        discovery_uid: None,
+        forge_uid: None,
+        judgment_uid: None,
+        judgment_proxy_uid: None,
+        api_budget_limits: BTreeMap::new(),
+        docker_api_reachable_ack: false,
+        docker_probe_secs: 300,
+        release_probe_uid: Some((23_012, 23_012)),
+        release_probe_timeout_secs: 10,
+        storage_probe_secs: 30,
+        quota_reservation_pct: BTreeMap::from([
+            (Persona::Planner, 2),
+            (Persona::Builder, 5),
+            (Persona::Reviewer, 3),
+        ]),
+        weekly_quota_ttl_secs: 21_600,
+        forge: None,
+        disk: thala_daemon::config::DiskWatermarkRecord {
+            critical_bytes: 1024 * 1024,
+            ..Default::default()
+        },
+        release_health_secs: 120,
+        backup_keep: 3,
+        log_file_max_bytes: 50 * 1024 * 1024,
+        object_import_timeout_secs: 120,
+        uid_pools: BTreeMap::new(),
+        api_profiles: Vec::new(),
+        egress_allowlist: BTreeMap::new(),
+        egress_sampling: false,
+        concurrency_limits: None,
+        quality_prompt_revision: "test".to_owned(),
+        capability_tiers: None,
+        scheduling_policy: None,
+        reviewer_tier_rule: Default::default(),
+        shadow_recording: false,
+        judgment_providers: Vec::new(),
+        shadow_routes: BTreeMap::new(),
+        shadow_poll_secs: 30,
+        shadow_result_deadline_secs: 21_600,
+        judgment_proxy_port: 39_443,
+        shadow_queue_capacity: 1024,
+        price_table_path: None,
+        owner_git_identities: Vec::new(),
+        child_allowance_cap: None,
+    }
 }
 
 impl Env {
     fn new() -> Self {
-        let runtime = common::TestRuntime::new().unwrap();
-        let config = common::cli::config(&runtime).unwrap();
-        Self { runtime, config }
+        let root = tempfile::tempdir().unwrap();
+        let config = test_config(root.path());
+        Self { root, config }
     }
 
     fn file(&self, name: &str, body: &Value) -> PathBuf {
-        let path = self.runtime.root.path().join(name);
+        let path = self.root.path().join(name);
         fs::write(&path, serde_json::to_vec(body).unwrap()).unwrap();
         path
     }
 
     fn run(&self, args: &[&str]) -> (i32, Value, String) {
-        let out = common::cli::run(&self.runtime, &self.config, args).unwrap();
+        let out = self.spawn(args);
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         let value = serde_json::from_str(&stdout)
             .or_else(|_| serde_json::from_str(&stderr))
             .unwrap_or(Value::Null);
         (out.status.code().unwrap(), value, stderr)
+    }
+
+    fn spawn(&self, args: &[&str]) -> Output {
+        let _receipt = thala_store::connection::open_path(state_db(&self.config)).unwrap();
+        let config_path = self.root.path().join("thala-cli-test-config.json");
+        fs::write(&config_path, serde_json::to_vec(&self.config).unwrap()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_thala"))
+            .arg("--config")
+            .arg(config_path)
+            .args(args)
+            .env_clear()
+            .env("HOME", &self.config.paths.credential_source_home)
+            .env("USERPROFILE", &self.config.paths.credential_source_home)
+            .current_dir(self.root.path())
+            .output()
+            .unwrap()
     }
 
     fn apply(
@@ -86,8 +233,7 @@ impl Env {
     }
 
     fn counts(&self) -> Vec<(String, i64)> {
-        let conn =
-            thala_store::connection::open_read_only(common::cli::state_db(&self.config)).unwrap();
+        let conn = thala_store::connection::open_read_only(state_db(&self.config)).unwrap();
         let names: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
             .unwrap()
@@ -179,7 +325,7 @@ fn validate_lists_all_cross_check_issues_at_once() {
 #[test]
 fn validate_rejects_bad_json_and_invalid_policy() {
     let env = Env::new();
-    let path = env.runtime.root.path().join("bad.json");
+    let path = env.root.path().join("bad.json");
     fs::write(&path, b"{not json").unwrap();
     let (code, out, _) = env.run(&["scheduling", "validate", "--file", path.to_str().unwrap()]);
     assert_eq!(code, 3);
@@ -385,7 +531,7 @@ fn apply_rejections_are_single_json_objects() {
     assert!(body["current_active_seq"].is_string());
 
     let conn = thala_store::connection::open_checked(
-        common::cli::state_db(&env.config),
+        state_db(&env.config),
         &thala_daemon::cli::current_schema_range(),
         true,
     )

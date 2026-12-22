@@ -1163,8 +1163,7 @@ pub fn reconcile_pending_ready(
             neutral_ready
         };
         // 預留後策略啟用或授權修訂：即使新綁定相同也取代並重新派工（僅限有啟用策略）。
-        let reselect =
-            facts.scheduling.is_some() && ready_reselect_reason(facts, job).is_some();
+        let reselect = facts.scheduling.is_some() && ready_reselect_reason(facts, job).is_some();
         if !reselect
             && candidate.is_some_and(|ready| ready_binding_eq(job, ready))
             && kept_stages.insert(job.stage.clone())

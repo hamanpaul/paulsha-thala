@@ -264,16 +264,16 @@ fn shrunk_subscription_slots_keep_a() {
 fn quota_below_guard_line_or_reserve_floor_keeps_a() {
     // 週剩餘 20% 觸及守門線；週剩餘 12% 低於預留下限（皆不低於 10%）。
     for weekly in [20, 12] {
-        let setup = setup_rotated(|facts, held| sub_mut(facts, held).weekly_remaining_pct = Some(weekly));
+        let setup =
+            setup_rotated(|facts, held| sub_mut(facts, held).weekly_remaining_pct = Some(weekly));
         assert_kept(&setup);
     }
 }
 
 #[test]
 fn rate_limited_a_keeps_a() {
-    let setup = setup_rotated(|facts, held| {
-        sub_mut(facts, held).rate_limited_retry_after_secs = Some(60)
-    });
+    let setup =
+        setup_rotated(|facts, held| sub_mut(facts, held).rate_limited_retry_after_secs = Some(60));
     assert_kept(&setup);
 }
 
@@ -316,7 +316,10 @@ fn assert_reselected_same_model(setup: &Setup) {
 fn policy_reactivated_after_reserve_supersedes_same_binding() {
     let mut setup = setup_same_binding();
     // 凍結時沿用 A、不取代。
-    assert_eq!(reconcile(&setup.facts).1.keep_pending, vec![setup.job.clone()]);
+    assert_eq!(
+        reconcile(&setup.facts).1.keep_pending,
+        vec![setup.job.clone()]
+    );
     let reserved = setup.facts.observed_seq.0 + 2;
     setup.facts.scheduling = Some(scheduling(reserved + 1));
     assert_reselected_same_model(&setup);

@@ -11,9 +11,11 @@ use thala_domain::job::{
     ready_reselect_reason, InputManifest, Job, JobRef, JobState, ReadyReselectReason, Shell,
 };
 use thala_domain::persona::Persona;
+use thala_domain::resource::{SubscriptionAvailability, SubscriptionReservationRecord};
 use thala_domain::scheduling::{
-    ProfileNameKind, SchedulingActivationRecord, SchedulingPolicyRecord,
-    SchedulingPolicyVersionRecord, SchedulingSelectionFacts,
+    candidate_order_facts, order_candidates, policy_eligibility, ProfileNameKind,
+    SchedulingActivationRecord, SchedulingPolicyRecord, SchedulingPolicyVersionRecord,
+    SchedulingSelectionFacts,
 };
 use thala_testkit::builders::ClaimFactsBuilder;
 
@@ -245,9 +247,92 @@ fn unrelated_facts_do_not_change_result() {
     facts.authorization.max_concurrent_jobs_global += 5;
     facts.authorization.max_concurrent_jobs_per_subscription += 5;
     assert_eq!(reason(&facts, &j), expected);
-    // 額度觀測更新
-    facts.resources.subscriptions.clear();
+    // 額度觀測更新（非空觀測，改變剩餘額度與重置時間）
+    facts.resources.subscriptions = vec![availability(80)];
+    facts.resources.subscription_reservations = vec![sub_reservation("other", 3)];
     assert_eq!(reason(&facts, &j), expected);
+    facts.resources.subscriptions = vec![availability(5)];
+    assert_eq!(reason(&facts, &j), expected);
+    // 輪替位置（其他 claim 的訂閱預留序號改變）
+    facts.resources.subscription_reservations = vec![sub_reservation("other", RESERVED + 80)];
+    assert_eq!(reason(&facts, &j), expected);
+
+    // 沒有策略／授權切換時，上述輸入單獨不會造成重選
+    facts.scheduling = None;
+    assert_eq!(reason(&facts, &j), None);
+    facts.resources.subscriptions = vec![availability(80)];
+    facts.resources.subscription_reservations = vec![sub_reservation("other", 3)];
+    facts.observed_seq = Seq(1);
+    assert_eq!(reason(&facts, &j), None);
+}
+
+fn availability(remaining: u8) -> SubscriptionAvailability {
+    SubscriptionAvailability {
+        subscription: "sub-a".into(),
+        agent_model: sonnet(),
+        weekly_remaining_pct: Some(remaining),
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: Some(1000 + u64::from(remaining)),
+        five_hour_reset_unix: None,
+        observed_unix: Some(u64::from(remaining)),
+        valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
+    }
+}
+
+fn sub_reservation(name: &str, seq: u64) -> SubscriptionReservationRecord {
+    SubscriptionReservationRecord {
+        subscription: "sub-a".into(),
+        job: jref(name),
+        slot: true,
+        quota_pct: 10,
+        reserved_seq: Seq(seq),
+        released_seq: None,
+    }
+}
+
+fn sonnet() -> AgentModel {
+    AgentModel {
+        harness: "claude".into(),
+        model: "claude-sonnet-5-5".into(),
+    }
+}
+
+/// 目前策略仍會選中同一模型，預留後啟用仍必須回報原因（不可因綁定相同而略過）。
+#[test]
+fn policy_activated_even_when_policy_still_selects_same_model() {
+    let j = job("a", sonnet());
+    let mut facts = setup(&j);
+    facts.resources.subscriptions = vec![availability(80)];
+    let selection = scheduling(RESERVED + 1);
+    // 證明：策略對此 builder 模型合格，且排序後首選就是同一模型。
+    policy_eligibility(&selection, Persona::Builder, &j.agent_model).expect("策略仍接受該模型");
+    facts.scheduling = Some(selection);
+    let stage = thala_domain::plan::Stage {
+        id: j.stage.clone(),
+        persona: Persona::Builder,
+        inputs: vec![],
+        outputs: vec![],
+        required_skill_digests: BTreeSet::new(),
+        required_skill_names: BTreeSet::new(),
+    };
+    let order = candidate_order_facts(&facts, &stage, Persona::Builder, &j.agent_model).unwrap();
+    let ordered = order_candidates(
+        facts.scheduling.as_ref().unwrap(),
+        Persona::Builder,
+        &[order],
+    );
+    assert_eq!(ordered[0].agent_model, j.agent_model);
+    assert_eq!(
+        reason(&facts, &j),
+        Some(ReadyReselectReason::PolicyActivated {
+            activated_seq: Seq(RESERVED + 1)
+        })
+    );
 }
 
 #[test]

@@ -2186,24 +2186,34 @@ fn apply_policy_slot_caps(facts: &mut ClaimFacts, now: u64) {
             .map(|cap| (observed.agent_model.clone(), cap))
         })
         .collect();
-    // 同一訂閱的上限（concurrency_limits）取各模型格數的最大值（僅當每個模型都命中時），
+    // 同一訂閱的上限（concurrency_limits）取各模型格數的最大值（僅當該訂閱每個候選模型都命中時；
+    // 授權允許但沒有觀測的模型視為 Fixed，不得被其他模型的格數污染），
     // 各模型自己的格數留在 policy_slot_caps，由選模再取最小值。
-    let mut per_subscription: std::collections::BTreeMap<String, (usize, usize, u32)> =
-        std::collections::BTreeMap::new();
+    let mut models_by_subscription: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<thala_domain::authorization::AgentModel>,
+    > = std::collections::BTreeMap::new();
     for observed in &facts.resources.subscriptions {
-        let entry = per_subscription
+        models_by_subscription
             .entry(observed.subscription.clone())
-            .or_insert((0, 0, 0));
-        entry.0 += 1;
-        if let Some((_, cap)) = caps.iter().find(|(m, _)| *m == observed.agent_model) {
-            entry.1 += 1;
-            entry.2 = entry.2.max(*cap);
+            .or_default()
+            .insert(observed.agent_model.clone());
+    }
+    for model in &facts.authorization.allowed_agent_models {
+        if let Some(models) = models_by_subscription.get_mut(&model.harness) {
+            models.insert(model.clone());
         }
     }
-    let folded_caps: std::collections::BTreeMap<String, u32> = per_subscription
+    let folded_caps: std::collections::BTreeMap<String, u32> = models_by_subscription
         .into_iter()
-        .filter(|(_, (total, matched, _))| matched == total && *total > 0)
-        .map(|(subscription, (_, _, cap))| (subscription, cap))
+        .filter_map(|(subscription, models)| {
+            let mut max = 0;
+            for model in &models {
+                let (_, cap) = caps.iter().find(|(m, _)| m == model)?;
+                max = max.max(*cap);
+            }
+            (!models.is_empty()).then_some((subscription, max))
+        })
         .collect();
     facts.resources.concurrency_limits = thala_domain::scheduling::fold_slot_caps(
         facts.resources.concurrency_limits.as_ref(),
@@ -11815,6 +11825,23 @@ mod slot_cap_tests {
             subscription_slot_cap(&policy, "codex", Some(&second), NOW),
         );
         assert_eq!(limit(&facts, &other), store_other);
+    }
+
+    #[test]
+    fn unobserved_authorized_model_keeps_fixed_limit() {
+        let (mut facts, policy) = facts_with(30, 5);
+        let other = AgentModel {
+            harness: "codex".into(),
+            model: "unobserved-model".into(),
+        };
+        facts.authorization.allowed_agent_models.push(other.clone());
+        apply_policy_slot_caps(&mut facts, NOW);
+        assert_eq!(limit(&facts, &builder_model()), 2);
+        assert_eq!(limit(&facts, &other), 5);
+        // store 端對沒有觀測的模型回 Fixed（None），維持既有上限。
+        assert_eq!(subscription_slot_cap(&policy, "codex", None, NOW), None);
+        let limits = facts.resources.concurrency_limits.as_ref().unwrap();
+        assert_eq!(limits.per_subscription.get("codex").copied(), None);
     }
 
     #[test]

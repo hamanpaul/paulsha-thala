@@ -1440,6 +1440,35 @@ mod tests {
     }
 
     #[test]
+    fn status_returns_open_and_latest_closed_views() {
+        let (_root, db, claim, template) = fixture();
+        let mut expected = vec![claim.clone()];
+        for i in 0..62 {
+            let id = ClaimId::from(format!("claim-{i:03}"));
+            db.execute("INSERT INTO claims (claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, closure_seq) SELECT ?1, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, ?2, ?3, ?4 FROM claims WHERE claim_id = ?5", rusqlite::params![id.as_ref(), if i < 2 { None } else { Some("reject") }, if i < 2 { None } else { Some(r#"{"reason":"test","decided_by":"test"}"#) }, if i < 2 { None } else { Some(i) }, claim.as_ref()]).unwrap();
+            let mut view = template.clone();
+            view.claim = id.clone();
+            view.closed = i >= 2;
+            persist_derived_view(&db, &view).unwrap();
+            if i < 2 || i >= 12 {
+                expected.push(id);
+            }
+        }
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        let MonitorReply::Status(status) = super::status(&db, None) else {
+            panic!("status 查詢失敗")
+        };
+        assert_eq!(
+            status
+                .claims
+                .into_iter()
+                .map(|item| item.claim)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
     fn status_requested_older_closed_claim() {
         let (_root, db, claim, _) = fixture();
         db.execute("UPDATE claims SET closure_kind = 'reject', closure_json = json_object('reason', 'test', 'decided_by', 'test'), closure_seq = 1 WHERE claim_id = ?1", [claim.0.as_str()]).unwrap();

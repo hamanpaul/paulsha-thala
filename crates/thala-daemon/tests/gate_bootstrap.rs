@@ -211,10 +211,10 @@ fn m5_t1_g18_real_repo_gates_bootstrap_through_core() {
         )
         .unwrap();
         assert_eq!(gate.ship_required, name == "integration");
-        // integration 在 revision 3 啟用 thala-daemon/test-support（issue 84）；unit 維持 revision 2。
+        // integration 在 revision 3 啟用 thala-daemon/test-support（issue 84），revision 4 起以 --skip 拆出 integration-slow；unit 維持 revision 2。
         assert_eq!(
             gate.revision,
-            thala_domain::ids::GateRevision(if name == "integration" { 3 } else { 2 })
+            thala_domain::ids::GateRevision(if name == "integration" { 4 } else { 2 })
         );
         if name == "integration" {
             let (args, test_args) =
@@ -223,7 +223,9 @@ fn m5_t1_g18_real_repo_gates_bootstrap_through_core() {
             assert!(args
                 .windows(2)
                 .any(|pair| pair[0] == "--features" && pair[1] == "thala-daemon/test-support"));
-            assert!(test_args.is_empty());
+            // revision 4：測試端只允許 `--skip <名稱>` 成對出現（慢測試由 integration-slow 執行）。
+            assert!(!test_args.is_empty() && test_args.len() % 2 == 0);
+            assert!(test_args.chunks(2).all(|pair| pair[0] == "--skip"));
         }
         commit_gate(&runtime.repo_dir, &format!("{name}.json"), &gate);
         expected.push(gate);

@@ -408,9 +408,10 @@ pub fn fold_slot_caps(
             .get(subscription)
             .copied()
             .unwrap_or(folded.default_per_subscription);
-        folded
-            .per_subscription
-            .insert(subscription.clone(), cap_subscription_limit(existing, Some(*cap)));
+        folded.per_subscription.insert(
+            subscription.clone(),
+            cap_subscription_limit(existing, Some(*cap)),
+        );
     }
     Some(folded)
 }

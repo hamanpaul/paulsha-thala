@@ -5703,7 +5703,10 @@ pub(crate) fn apply_authorization(
                 }
                 // 只因訂閱／provider 滿格而沒有可用候選：等待 AgentCapacity（選中後由 resource_capacity_wait
                 // 回等待），不得變成 NoEligibleAgentModel，也不得進入 API。SemanticRepair 的原模型同理。
-                if eligible.is_empty() && !local_gate_stage && reason != ProduceReason::AlreadyRunning {
+                if eligible.is_empty()
+                    && !local_gate_stage
+                    && reason != ProduceReason::AlreadyRunning
+                {
                     if let Some((mut candidates, _)) = scheduling_candidates(
                         facts,
                         &stage_definition,
@@ -6241,7 +6244,8 @@ pub(crate) fn schedule_resources(
                         let stage_definition = plan_review::stage_definition(facts, &stage)
                             .unwrap_or_else(|| bootstrap_stage(stage.clone()));
                         let mut alternative_slots_full = false;
-                        let alternative = if matches!(&reason, ProduceReason::SemanticRepair { .. }) {
+                        let alternative = if matches!(&reason, ProduceReason::SemanticRepair { .. })
+                        {
                             None
                         } else if policy.is_some() {
                             scheduling_candidates(facts, &stage_definition, persona, &reason)

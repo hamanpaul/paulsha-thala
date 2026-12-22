@@ -11656,3 +11656,118 @@ mod m5_v8_merge_queue_tests;
 #[cfg(test)]
 #[path = "../tests/m5_await_collect/core_loop_tests.rs"]
 mod m5_await_collect_tests;
+
+/// b0slotfull：Core 併入 `concurrency_limits` 的分級格數，與 store 派工交易共用 domain 函式。
+#[cfg(test)]
+mod slot_cap_tests {
+    use super::apply_policy_slot_caps;
+    use thala_domain::ids::{NonEmptyString, Seq};
+    use thala_domain::resource::{ConcurrencyLimitRecord, SubscriptionAvailability};
+    use thala_domain::scheduling::{
+        cap_subscription_limit, subscription_slot_cap, ConcurrencyRuleRecord, ProfileNameKind,
+        SchedulingActivationRecord, SchedulingPolicyRecord, SchedulingPolicyVersionRecord,
+        SchedulingSelectionFacts, SubscriptionPolicyRecord,
+    };
+    use thala_testkit::builders::{builder_model, ClaimFactsBuilder};
+
+    const NOW: u64 = 1_700_000_000;
+
+    fn facts_with(
+        remaining: u8,
+        configured: u32,
+    ) -> (thala_domain::facts::ClaimFacts, SchedulingPolicyRecord) {
+        let mut policy =
+            SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+        policy.subscriptions.insert(
+            "codex".into(),
+            SubscriptionPolicyRecord {
+                max_used_pct: None,
+                concurrency_rules: vec![
+                    ConcurrencyRuleRecord {
+                        remaining_gte_pct: Some(50),
+                        expires_within_secs: None,
+                        slots: 3,
+                    },
+                    ConcurrencyRuleRecord {
+                        remaining_gte_pct: Some(0),
+                        expires_within_secs: None,
+                        slots: 2,
+                    },
+                ],
+            },
+        );
+        let mut facts = ClaimFactsBuilder::new("core-slots").build();
+        facts.scheduling = Some(SchedulingSelectionFacts::new(
+            SchedulingActivationRecord {
+                version: SchedulingPolicyVersionRecord {
+                    revision: policy.revision.clone(),
+                    policy_digest: policy.digest(),
+                    schema_version: policy.schema_version,
+                    policy: policy.clone(),
+                    recorded_unix: 1,
+                    recorded_seq: Seq(1),
+                },
+                profile: ProfileNameKind::Fast,
+                activated_seq: Seq(2),
+                previous_activated_seq: None,
+                reason: NonEmptyString::new("測試").unwrap(),
+            },
+            vec![],
+            vec![],
+        ));
+        facts.resources.subscriptions = vec![SubscriptionAvailability {
+            subscription: "codex".into(),
+            agent_model: builder_model(),
+            weekly_remaining_pct: Some(remaining),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: Some(NOW + 1_000_000),
+            five_hour_reset_unix: None,
+            observed_unix: Some(NOW),
+            valid_until_unix: None,
+            weekly_observed_unix: Some(NOW),
+            five_hour_observed_unix: None,
+        }];
+        facts.resources.concurrency_limits = Some(ConcurrencyLimitRecord {
+            global: 5,
+            default_per_subscription: configured,
+            per_subscription: Default::default(),
+            per_provider: Default::default(),
+        });
+        (facts, policy)
+    }
+
+    fn limit(facts: &thala_domain::facts::ClaimFacts) -> u32 {
+        let limits = facts.resources.concurrency_limits.as_ref().unwrap();
+        limits
+            .per_subscription
+            .get("codex")
+            .copied()
+            .unwrap_or(limits.default_per_subscription)
+    }
+
+    #[test]
+    fn core_limit_matches_store_calculation() {
+        for (remaining, configured, expected) in [(30, 5, 2), (60, 5, 3), (60, 1, 1)] {
+            let (mut facts, policy) = facts_with(remaining, configured);
+            let store_side = cap_subscription_limit(
+                configured,
+                subscription_slot_cap(&policy, "codex", facts.resources.subscriptions.first(), NOW),
+            );
+            apply_policy_slot_caps(&mut facts, NOW);
+            assert_eq!(limit(&facts), store_side);
+            assert_eq!(limit(&facts), expected);
+        }
+    }
+
+    #[test]
+    fn without_policy_limits_are_unchanged() {
+        let (mut facts, _) = facts_with(30, 5);
+        facts.scheduling = None;
+        let before = facts.resources.concurrency_limits.clone();
+        apply_policy_slot_caps(&mut facts, NOW);
+        assert_eq!(facts.resources.concurrency_limits, before);
+    }
+}

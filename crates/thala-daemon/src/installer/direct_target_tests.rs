@@ -43,6 +43,7 @@ fn progress() -> InstallProgressRecord {
         deployment_sha256: None,
         db_identity: None,
         smoke_submit_sha256: None,
+        post_install: None,
     }
 }
 #[test]
@@ -153,6 +154,8 @@ case "$*" in
   'exec admin claims') echo '[{"id":"smoke","closure":"done"}]' ;;
   'exec status --runtime') cat "${0%/*}/status.json" ;;
   'exec admin retire-inventory') cat "${0%/*}/inventory.json" ;;
+  'exec admin post-install-facts --target-branch main') cat "${0%/*}/facts.json" ;;
+  restart) n=$(cat "${0%/*}/restart-count" 2>/dev/null || echo 0); echo $((n+1)) > "${0%/*}/restart-count" ;;
 esac
 "##;
     super::test_exec::write_executable_without_write_fd(&ctl, script);

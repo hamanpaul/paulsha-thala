@@ -438,6 +438,7 @@ mod tests {
             deployment_sha256: None,
             db_identity: None,
             smoke_submit_sha256: None,
+            post_install: None,
         };
         let set = |text| std::fs::write(root.path().join("claims.json"), text).unwrap();
         set(r#"[{"id":"smoke-fixed","closure":"done"}]"#);
@@ -481,6 +482,7 @@ mod tests {
             deployment_sha256: None,
             db_identity: None,
             smoke_submit_sha256: None,
+            post_install: None,
         };
         let start = std::time::Instant::now();
         let result = target.smoke_done_timeout(&progress, Duration::from_millis(50));

@@ -141,6 +141,29 @@ pub struct InstallProgressRecord {
     pub db_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smoke_submit_sha256: Option<String>,
+    /// 第 14 步安裝後驗證的進度；沒有時不序列化，舊 journal 照常可讀。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_install: Option<PostInstallProgressRecord>,
+}
+
+/// 安裝後驗證的進度：重啟意圖先落盤，重啟完成與驗證結果隨後記錄。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostInstallProgressRecord {
+    /// 重啟前的 runtime instance id（重啟意圖）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_before_restart: Option<String>,
+    /// 重啟完成後的 runtime instance id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_after_restart: Option<String>,
+    /// 預期值（單行 JSON）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    /// 最後一次實測值（單行 JSON）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

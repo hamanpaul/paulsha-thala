@@ -9,6 +9,7 @@ struct Target;
 fn sample_config() -> CortexInstallConfigRecord {
     let value = serde_json::json!({
         "retire": {"docker":"/synthetic/docker", "git":"/synthetic/git", "backup_dir":"backup", "container":"old", "volumes":["old"], "exec_user":"core", "daemon_config":"config", "thala_cli":"thala", "core_bin":"core", "repo_dir":"repo", "preserve_dir":"/synthetic/preserve", "stop_timeout_secs":1, "consumer_links":[]}, "readback_samples": 1,
+        "post_install": {"target_branch": "main", "integration_gate_revision": 3, "gate_timeout_secs": 3600, "agent_parallelism": 2},
         "instance": "test", "systemctl": "/synthetic/systemctl", "copy_roots": [],
         "adapter": {
             "home": "/synthetic/owner",
@@ -111,6 +112,7 @@ fn recover_preserves_replacement_items_and_signoffs() {
     let mut engine = Engine {
         state: state.clone(),
         formal: Some(binding),
+        post_install: None,
         legacy_root: None,
         legacy_identity: None,
         legacy: &legacy,
@@ -284,6 +286,7 @@ fn formal_resume_and_abort_reject_changed_binding() {
         let mut engine = Engine {
             state: state.clone(),
             formal: Some(binding),
+            post_install: None,
             legacy_root: None,
             legacy_identity: None,
             legacy: &legacy,
@@ -1049,6 +1052,21 @@ impl InstallTargetPort for SuccessfulTarget {
         Ok(true)
     }
     fn enable_intake(&self) -> Result<(), InstallerError> {
+        Ok(())
+    }
+    fn post_install_facts(
+        &self,
+        _: &str,
+    ) -> Result<crate::cli_m4::post_install_facts::PostInstallFactsRecord, InstallerError> {
+        Ok(super::host_post_install_tests::matching_facts(
+            &super::host_post_install_tests::sample_expected(),
+        ))
+    }
+    fn runtime_instance_id(&self) -> Result<String, InstallerError> {
+        Ok(super::host_post_install_tests::shared_instance_id())
+    }
+    fn restart(&self) -> Result<(), InstallerError> {
+        super::host_post_install_tests::shared_restart();
         Ok(())
     }
 }

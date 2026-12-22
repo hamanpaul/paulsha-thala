@@ -59,9 +59,7 @@ pub trait InstallTargetPort {
     }
     fn enable_intake(&self) -> Result<(), InstallerError>;
     /// 安裝後驗證：讀取實測值。預設不支援。
-    // 乙二（host.rs 第 14 步）接線後移除 allow。
     #[cfg(unix)]
-    #[allow(dead_code)]
     fn post_install_facts(
         &self,
         _target_branch: &str,
@@ -69,12 +67,10 @@ pub trait InstallTargetPort {
         Err(unsupported_post_install())
     }
     /// 目前 runtime 的實例識別。預設不支援。
-    #[allow(dead_code)] // 乙二接線後移除。
     fn runtime_instance_id(&self) -> Result<String, InstallerError> {
         Err(unsupported_post_install())
     }
     /// 重啟目標。預設不支援。
-    #[allow(dead_code)] // 乙二接線後移除。
     fn restart(&self) -> Result<(), InstallerError> {
         Err(unsupported_post_install())
     }
@@ -247,6 +243,10 @@ mod host_cortex_tests;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/host_resume_tests.rs"]
 mod host_resume_tests;
+
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/host_post_install_tests.rs"]
+mod host_post_install_tests;
 
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/cortex_rehearsal_tests.rs"]

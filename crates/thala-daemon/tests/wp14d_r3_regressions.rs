@@ -478,6 +478,7 @@ mod installer {
             deployment_sha256: None,
             db_identity: None,
             smoke_submit_sha256: None,
+            post_install: None,
         });
 
         let real_start = Instant::now();

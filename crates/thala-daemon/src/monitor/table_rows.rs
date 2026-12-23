@@ -105,15 +105,15 @@ pub(super) fn table_rows(
         if limit == 0 {
             return Ok(page);
         }
+        args.push(SqlValue::Integer(i64::from(limit.min(100)) + 1));
         let sql = format!(
-            "SELECT rowid, * FROM {} {} ORDER BY rowid DESC LIMIT {}",
+            "SELECT rowid, * FROM {} {} ORDER BY rowid DESC LIMIT ?",
             quoted(table),
             if conditions.is_empty() {
                 String::new()
             } else {
                 format!("WHERE {}", conditions.join(" AND "))
-            },
-            limit.min(100) + 1
+            }
         );
         let mut stmt = db.prepare(&sql).map_err(malformed)?;
         let mut rows = stmt

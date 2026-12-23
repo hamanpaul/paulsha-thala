@@ -63,6 +63,14 @@ enum SchedulingCommand {
         #[command(flatten)]
         output: Output,
     },
+    #[command(
+        about = "查詢模型表現統計",
+        long_about = "依模型唯讀彙整已啟動 attempt，排除本機 gate。planner_progress、builder_progress、reviewer_progress 的 denominator 是已有結果的 attempt，missing 是未有結果者；numerator 分別是 completed 且 applied 的 planner、有已接受 candidate 的 builder、有已接受 evidence 的 reviewer。first_gate_pass 以已接受的 builder candidate 為單位，denominator 是至少有一筆已接受 gate evidence 的 candidate，numerator 是各 gate_identity 第一筆均為 pass 者，missing 是沒有 gate evidence 者。review_findings 的 denominator 是至少有一筆已接受 reviewer evidence 的 candidate，numerator 是各審查 stage 第一筆 evidence 的 findings 數之和，missing 是沒有 reviewer evidence 者。只計 candidate 或 ship_candidate 的 evidence，後者歸來源 candidate；第一筆依 accepted_seq 判定。denominator 為 0 表示沒有資料，不是 0%。"
+    )]
+    Performance {
+        #[command(flatten)]
+        output: Output,
+    },
     #[command(about = "由新到舊列出策略版本與調度事件")]
     History {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..), help = "各列表最多筆數")]
@@ -104,6 +112,9 @@ pub(super) fn run(args: &SchedulingArgs, config: &DaemonConfig) -> Result<String
         } => super::daily::run(config, date, utc_offset, *as_of_seq, output.text),
         SchedulingCommand::Validate { file, output } => validate(config, file, output.text),
         SchedulingCommand::Show { output } => show(config, output.text),
+        SchedulingCommand::Performance { output } => {
+            super::scheduling_performance::run(config, output.text)
+        }
         SchedulingCommand::History { limit, output } => history(config, *limit, output.text),
         SchedulingCommand::Apply {
             file,

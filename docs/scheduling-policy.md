@@ -46,6 +46,23 @@
 
 效果：停用後選模、守門線、並行格數與重選都回到沒有策略的行為；已啟動的 job 不受影響。停用前已準備好、帶有策略序號的派工會被視為過期，重新準備後才派出。之後要再啟用，以 `thala scheduling apply` 並把 `--expected-active-seq` 填停用後的 `state_seq`。
 
+## 表現統計
+
+`thala scheduling performance [--json|--text]` 是「操作」一節以外的唯讀命令；不需要量測凍結、啟用策略或 job。`as_of_seq` 是最後配置的事實序號，`models` 按 harness、model 排序，只列有已啟動 attempt 的模型；`unattributed_candidates` 是由 git 操作接受而沒有 accepted job 的 candidate 數，不歸任何模型。
+
+各項包含 numerator、denominator、missing；denominator 為 0 代表沒有資料，不是 0%。三種推進率只計 state 不是 ready 的 attempt，排除本機 gate。denominator 是已有 job result 的 attempt，missing 是還沒有結果者；失敗原因不排除額度、登入、逾時與取消。numerator 分別為：
+
+- `planner_progress`：結果 completed 且 acceptance 為 applied，只表示產出格式有效的 plan，不表示被採納。
+- `builder_progress`：已接受 candidate 的 accepted job 與 attempt 指向該 attempt。
+- `reviewer_progress`：有已接受 evidence 的 origin 指向該 attempt。
+
+以下兩項以已接受的 builder candidate 為單位，歸產生它的模型；因此每個模型的 builder_progress numerator 等於各項 denominator 加 missing。只計 accepted=1 且 subject_kind 是 candidate 或 ship_candidate 的 evidence，後者歸 source candidate；plan、spec、candidate_pair 不計。第一筆依 accepted_seq 最小判定。
+
+- `first_gate_pass`：denominator 是至少有一筆 gate evidence 的 candidate；numerator 是每個 gate_identity 的第一筆均為 pass 的 candidate；missing 是沒有 gate evidence 的 candidate。修補後的新 candidate 另計，同一 candidate 重跑 gate 才通過不算首次通過。gate 尚未跑完時依已有結果計，之後可能改變；串接多個 build stage 時，中間不跑出貨 gate 的 candidate 計入 missing。
+- `review_findings`：denominator 是至少有一筆 reviewer evidence 的 candidate；numerator 是各審查 stage 第一筆 evidence 的 findings_json 筆數總和，不分 disposition，可以大於 denominator；missing 是沒有 reviewer evidence 的 candidate。plan 審查及 candidate_pair 兩兩比較不計；generate_select 的 selector 判定算一次沒有發現的審查。
+
+這些資料只供查看，選模不讀。
+
 ## 新增模型或 harness
 
 順序固定，前一步檢查通過才做下一步：

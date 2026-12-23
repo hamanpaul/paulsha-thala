@@ -354,6 +354,34 @@ fn show_without_active_policy_is_null_and_read_only_commands_do_not_write() {
 }
 
 #[test]
+fn performance_without_policy_is_read_only() {
+    let env = Env::new();
+    let (code, result, _) = env.run(&["scheduling", "performance", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(result["models"], json!([]));
+    assert_eq!(result["unattributed_candidates"], 0);
+    let before = env.counts();
+    let out = env.spawn(&["scheduling", "performance", "--text"]);
+    assert!(out.status.success());
+    assert!(!out.stdout.is_empty());
+    assert_eq!(env.counts(), before);
+    let help = env.spawn(&["scheduling", "performance", "--help"]);
+    let text = String::from_utf8(help.stdout).unwrap();
+    for field in [
+        "planner_progress",
+        "builder_progress",
+        "reviewer_progress",
+        "first_gate_pass",
+        "review_findings",
+        "numerator",
+        "denominator",
+        "missing",
+    ] {
+        assert!(text.contains(field), "missing {field}");
+    }
+}
+
+#[test]
 fn apply_activates_resends_and_switches_back() {
     let env = Env::new();
     let a = env.file("a.json", &policy("rev-a"));

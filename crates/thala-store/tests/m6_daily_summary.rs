@@ -37,6 +37,14 @@ fn attempt_boundaries_and_observability_are_stable_at_cutoff() {
         .unwrap();
         conn.execute("INSERT INTO job_usage(job_id,attempt,agent_harness,agent_model,source,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,settled_units,overrun_units,cost_micros,recorded_seq) VALUES (?1,1,?2,?3,?4,4,3,2,1,5,1,?6,?5)", params![name,harness,model,source,seq,if index == 1 { Some(7_i64) } else { None }]).unwrap();
         if index == 1 || index == 2 {
+            let trace = serde_json::json!({"reason": if index == 1 { "reassign" } else { "initial" }, "skipped": [], "selected": null, "entered_api": false, "api_budget_remaining": null, "api_estimate": null, "refusal": null});
+            conn.execute(
+                "INSERT INTO job_selection_traces(job_id,attempt,trace_json) VALUES (?1,1,?2)",
+                params![name, trace.to_string()],
+            )
+            .unwrap();
+        }
+        if index == 1 || index == 2 {
             conn.execute("INSERT INTO job_api_reservations(job_id,attempt,budget_id,reservation_id,profile) VALUES (?1,1,?2,?3,'api')", params![name, budget.id.0, format!("api-{index}")]).unwrap();
         }
     }
@@ -51,7 +59,8 @@ fn attempt_boundaries_and_observability_are_stable_at_cutoff() {
         (2, 1, Some(4))
     );
     assert_eq!(all.usage[1].input_tokens, None);
-    assert_eq!(all.reassignments.reason_unknown_attempts, 3);
+    assert_eq!(all.reassignments.reason_unknown_attempts, 1);
+    assert_eq!(all.reassignments.after_failure, 1);
     assert_eq!(all.api_spend.len(), 1);
     assert_eq!(
         (

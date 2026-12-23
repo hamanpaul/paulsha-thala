@@ -499,6 +499,7 @@ fn known_free_command_argv(
         (HarnessKind::Pi, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Pi, _) => return false,
         (HarnessKind::Copilot, HarnessCommandKind::Version) => &["--version"],
+        (HarnessKind::Copilot, HarnessCommandKind::FreeQuota) => &[copilot::COPILOT_QUOTA_URL],
         (HarnessKind::Copilot, _) => return false,
         (_, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Codex, HarnessCommandKind::LoginStatus) => &["login", "status"],

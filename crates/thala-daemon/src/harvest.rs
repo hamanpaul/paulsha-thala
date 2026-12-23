@@ -3161,7 +3161,7 @@ fn event_time(value: &serde_json::Value) -> Option<u64> {
     unix_timestamp(value).or_else(|| utc_timestamp(value.as_str()?))
 }
 
-fn utc_timestamp(text: &str) -> Option<u64> {
+pub(crate) fn utc_timestamp(text: &str) -> Option<u64> {
     let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
     let date = date
         .split('-')

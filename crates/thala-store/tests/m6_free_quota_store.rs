@@ -89,3 +89,70 @@ fn free_quota_records_all_models_and_deduplicates() {
         .unwrap();
     assert_eq!(count(), 4);
 }
+
+#[test]
+fn free_quota_changed_and_older_observations() {
+    use std::collections::BTreeSet;
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    let db = thala_store::connection::open_in_memory().unwrap();
+    let mut discovery = DiscoveryRecord {
+        harness: HarnessKind::Copilot,
+        cli_present: true,
+        version: None,
+        available_models: vec!["one".into()],
+        login: LoginState::Unknown,
+        quota_readable: true,
+        skill_support: SkillSupport::Unknown,
+        signals: BTreeSet::new(),
+        observed_unix: 100,
+        login_failure_valid_until_unix: None,
+        unavailable_reason: None,
+    };
+    let window = QuotaWindowRecord {
+        window: QuotaWindowKind::Weekly,
+        used_pct: Some(50),
+        resets_at_unix: Some(10000),
+        source: QuotaSourceKind::FreeCommand,
+        observed_unix: 100,
+    };
+    let count = || {
+        db.query_row(
+            "SELECT count(*) FROM snapshots WHERE kind = 'quota'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    thala_store::write::record_free_quota_windows(
+        &db,
+        &discovery,
+        std::slice::from_ref(&window),
+        100,
+        600,
+    )
+    .unwrap();
+    discovery.available_models.push("two".into());
+    thala_store::write::record_free_quota_windows(
+        &db,
+        &discovery,
+        std::slice::from_ref(&window),
+        200,
+        600,
+    )
+    .unwrap();
+    assert_eq!(count(), 2);
+    let older = QuotaWindowRecord {
+        used_pct: Some(100),
+        observed_unix: 99,
+        ..window.clone()
+    };
+    thala_store::write::record_free_quota_windows(&db, &discovery, &[older], 201, 600).unwrap();
+    assert_eq!(count(), 2);
+    let changed = QuotaWindowRecord {
+        used_pct: Some(100),
+        observed_unix: 202,
+        ..window
+    };
+    thala_store::write::record_free_quota_windows(&db, &discovery, &[changed], 202, 600).unwrap();
+    assert_eq!(count(), 4);
+}

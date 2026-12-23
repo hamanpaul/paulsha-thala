@@ -40,14 +40,13 @@ static FREE_QUOTA_RESULTS: Mutex<
         Vec<thala_domain::resource::QuotaWindowRecord>,
     )>,
 > = Mutex::new(VecDeque::new());
-static FREE_QUOTA_CACHE: Mutex<
-    Vec<(
-        String,
-        HarnessKind,
-        Instant,
-        Vec<thala_domain::resource::QuotaWindowRecord>,
-    )>,
-> = Mutex::new(Vec::new());
+type FreeQuotaCacheEntry = (
+    String,
+    HarnessKind,
+    Instant,
+    Vec<thala_domain::resource::QuotaWindowRecord>,
+);
+static FREE_QUOTA_CACHE: Mutex<Vec<FreeQuotaCacheEntry>> = Mutex::new(Vec::new());
 
 /// 讀取與盤點紀錄對應的免費額度觀測。
 pub fn free_quota_windows(

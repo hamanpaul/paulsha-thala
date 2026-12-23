@@ -704,3 +704,27 @@ fn daily_date_offsets_and_rejection() {
     assert_eq!(code, 3);
     assert!(view["current_seq"].is_number());
 }
+
+#[test]
+fn daily_text_preserves_policy_null_and_rejects_bad_offsets() {
+    let env = Env::new();
+    let output = env.spawn(&["scheduling", "daily", "--date", "2026-12-23", "--text"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("policy_at_start=null"));
+    for offset in ["8", "+08:60", "-12:01"] {
+        assert_eq!(
+            env.run(&[
+                "scheduling",
+                "daily",
+                "--date",
+                "2026-12-23",
+                "--utc-offset",
+                offset
+            ])
+            .0,
+            2
+        );
+    }
+}

@@ -365,6 +365,30 @@ fn performance_without_policy_is_read_only() {
     assert!(out.status.success());
     assert!(!out.stdout.is_empty());
     assert_eq!(env.counts(), before);
+    {
+        let conn = thala_store::connection::open_path(state_db(&env.config)).unwrap();
+        conn.execute_batch(r#"
+          INSERT INTO specs(spec_id,version,content_json,content_digest,created_seq) VALUES('s',1,'{}','d',1);
+          INSERT INTO workflows(workflow_identity,kind,version,definition_json) VALUES('w','classify_children',1,'{}');
+          INSERT INTO claims(claim_id,root_claim_id,repo,target_branch,spec_id,spec_version,workflow_identity,authorization_version,created_seq) VALUES('c','c','org/repo','main','s',1,'w',1,2);
+          INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,state,created_seq) VALUES('j',1,'c','build','builder','codex','test','bash','d','d','{}','d','r','launched',3);
+        "#).unwrap();
+    }
+    let before = env.counts();
+    let (code, result, _) = env.run(&["scheduling", "performance", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        result["models"][0],
+        json!({
+            "harness": "codex", "model": "test",
+            "planner_progress": {"numerator":0,"denominator":0,"missing":0},
+            "builder_progress": {"numerator":0,"denominator":0,"missing":1},
+            "reviewer_progress": {"numerator":0,"denominator":0,"missing":0},
+            "first_gate_pass": {"numerator":0,"denominator":0,"missing":0},
+            "review_findings": {"numerator":0,"denominator":0,"missing":0}
+        })
+    );
+    assert_eq!(env.counts(), before);
     let help = env.spawn(&["scheduling", "performance", "--help"]);
     let text = String::from_utf8(help.stdout).unwrap();
     for field in [

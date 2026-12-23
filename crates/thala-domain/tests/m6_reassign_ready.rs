@@ -133,15 +133,32 @@ fn failed_review_facts(
 
 #[test]
 fn review_reassign_keeps_model_after_reservation() {
+    use thala_domain::job::FailureClass;
+    for failure in [
+        FailureClass::ModelUnavailable,
+        FailureClass::ModelMismatch,
+        FailureClass::WeeklyQuotaLow,
+        FailureClass::WeeklyQuotaExhausted,
+    ] {
+        for policy in [false, true] {
+            check_review(failure, policy);
+        }
+    }
+}
+
+fn check_review(failure: thala_domain::job::FailureClass, policy: bool) {
     use thala_domain::budget::{LedgerEntry, LedgerKind};
     use thala_domain::ids::{JobId, LedgerEntryId, ReservationId};
     use thala_domain::job::{
-        capacity_neutral_facts, reconcile_pending_ready, FailureClass, Job, JobRef, JobState, Shell,
+        capacity_neutral_facts, reconcile_pending_ready, Job, JobRef, JobState, Shell,
     };
     use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
     use thala_testkit::builders::facts_git_for_test;
     let previous = model("claude", "claude-sonnet-5-5");
-    let mut facts = failed_review_facts(previous.clone(), FailureClass::ModelUnavailable);
+    let mut facts = failed_review_facts(previous.clone(), failure);
+    if !policy {
+        facts.scheduling = None;
+    }
     // 結果的 build 必須符合該 job 的輸入，才能視為模型失敗。
     let initial = match derive_next_step(
         &facts,

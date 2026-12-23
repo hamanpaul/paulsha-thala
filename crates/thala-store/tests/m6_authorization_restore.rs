@@ -226,11 +226,11 @@ fn invalid_restore_targets_are_refused_without_writes() {
             restore: AuthorizationRestoreKind::Version(if target_has_expiry { 2 } else { 9 }),
         });
         write_expiring_authorization_fixture(&connection, &facts.claim.id, &authorization).unwrap();
-        let before: (i64, i64) = connection.query_row("SELECT (SELECT count(*) FROM authorization), (SELECT next FROM sequence WHERE name='facts')", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let before = write_counts(&connection);
         assert!(
             matches!(restore_expired_authorization(&connection, &facts.claim.id, authorization.version, 42), Err(StoreError::InvalidData(message)) if message.starts_with("REFUSED") && message.contains("還原目標"))
         );
-        let after: (i64, i64) = connection.query_row("SELECT (SELECT count(*) FROM authorization), (SELECT next FROM sequence WHERE name='facts')", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let after = write_counts(&connection);
         assert_eq!(before, after);
     }
 }

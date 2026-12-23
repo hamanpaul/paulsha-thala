@@ -330,3 +330,44 @@ fn selection_reasons_and_subscription_cost_are_not_misclassified() {
     assert_eq!(view.reassignments.reason_unknown_attempts, 2);
     assert!(view.api_spend.is_empty());
 }
+
+#[test]
+fn observed_api_cost_and_all_token_fields_are_summed() {
+    use common::m3::{dispatch_record, seeded_m3};
+    use rusqlite::params;
+    use thala_store::write::dispatch_job;
+    let (conn, claim, budget) = seeded_m3(4);
+    for (i, cost) in [(1, 7), (2, 11)] {
+        let name = format!("observed-{i}");
+        dispatch_job(&conn, &dispatch_record(&claim, &budget, &name, 1), 20, 10).unwrap();
+        conn.execute(
+            "INSERT INTO job_result_clock(job_id,attempt,terminal_unix) VALUES (?1,1,150)",
+            [&name],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO job_usage(job_id,attempt,agent_harness,agent_model,source,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,settled_units,overrun_units,cost_micros,recorded_seq) VALUES (?1,1,'pi','model','api_response',?2,?2*2,?2*3,?2*4,?2*5,?2,?3,?4)",params![name,i,cost,10+i]).unwrap();
+        conn.execute("INSERT INTO job_api_reservations(job_id,attempt,budget_id,reservation_id,profile) VALUES (?1,1,?2,?3,'api')",params![name,budget.id.0,format!("observed-api-{i}")]).unwrap();
+    }
+    let view = facts::load_daily_summary(&conn, 100, 200, Seq(20)).unwrap();
+    let usage = &view.usage[0];
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens
+        ),
+        (Some(3), Some(6), Some(9), Some(12))
+    );
+    let spend = &view.api_spend[0];
+    assert_eq!(
+        (
+            spend.attempts,
+            spend.settled_kilo_tokens,
+            spend.overrun_kilo_tokens,
+            spend.cost_micros,
+            spend.cost_unknown_attempts
+        ),
+        (2, 15, 3, Some(18), 0)
+    );
+}

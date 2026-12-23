@@ -212,7 +212,10 @@ fn repair_and_reassign_keep_the_requested_model_constraint() {
     use std::collections::BTreeMap;
     use thala_domain::digest::Digest;
     use thala_domain::ids::{JobId, ReservationId};
-    use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+    use thala_domain::job::{
+        FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding,
+        JobState, RuntimeEnvelope, Shell,
+    };
     let mut facts = setup();
     let previous = model("claude", "claude-sonnet-5-5");
     let other = model("codex", "gpt-6.1-terra");
@@ -227,7 +230,7 @@ fn repair_and_reassign_keep_the_requested_model_constraint() {
         claim: facts.claim.id.clone(),
         stage: s.id.clone(),
         persona: s.persona,
-        agent_model: previous,
+        agent_model: previous.clone(),
         shell: Shell::Bash,
         stage_contract_digest: Digest([0; 32]),
         input: InputManifest {
@@ -242,10 +245,48 @@ fn repair_and_reassign_keep_the_requested_model_constraint() {
         },
         reservation: ReservationId("reservation".into()),
         generation: 1,
-        state: JobState::Ready,
-        last_runtime_envelope: None,
-        current: false,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(RuntimeEnvelope {
+            runtime_instance_id: facts.current_runtime_instance_id.clone(),
+            pid: 100,
+            process_start_time: 10,
+            process_group_id: 100,
+            nonce: "failed".into(),
+        }),
+        current: true,
     });
+    let failed = &facts.jobs[0];
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job_ref.clone(),
+            stage_contract_digest: failed.stage_contract_digest,
+            input_manifest_digest: failed.input.digest(),
+            runtime_instance_id: facts.current_runtime_instance_id.clone(),
+            resolved_agent_model: previous,
+            actual_build: None,
+        },
+        outcome: JobOutcome::Failed(FailureClass::ModelUnavailable),
+        used_skills: Vec::new(),
+        result_seq: Seq(1),
+        terminal_exit: None,
+    });
+    let reassign = scheduling_candidates(&facts, &s, s.persona, &ProduceReason::Reassign)
+        .unwrap()
+        .0;
+    assert!(reassign[0]
+        .reasons
+        .iter()
+        .any(|r| r.kind == Kind::ReassignExcludesPrevious));
+    assert!(reassign[1].eligible);
+    let mut ready = facts.jobs[0].clone();
+    ready.r#ref = JobRef {
+        job: JobId("ready".into()),
+        attempt: 2,
+    };
+    ready.agent_model = facts.authorization.allowed_agent_models[1].clone();
+    ready.state = JobState::Ready;
+    ready.last_runtime_envelope = None;
+    facts.jobs.push(ready);
     let reassign = scheduling_candidates(&facts, &s, s.persona, &ProduceReason::Reassign)
         .unwrap()
         .0;

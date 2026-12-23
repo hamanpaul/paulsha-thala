@@ -5541,12 +5541,7 @@ pub(crate) fn apply_authorization(
                     _ => None,
                 };
                 let reassign_from = if reason == ProduceReason::Reassign {
-                    facts
-                        .jobs
-                        .iter()
-                        .filter(|job| job.stage == stage)
-                        .max_by_key(|job| job.r#ref.attempt)
-                        .map(|job| job.agent_model.clone())
+                    reassign_excluded_model(facts, &stage).cloned()
                 } else {
                     None
                 };
@@ -8230,6 +8225,16 @@ fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureC
     latest.3.map(|failure| (failure, latest.2))
 }
 
+// 最大 attempt 可能只是尚無結果的預留 job，不能代表造成本次改派的失敗。
+fn reassign_excluded_model<'a>(facts: &'a ClaimFacts, stage: &StageId) -> Option<&'a AgentModel> {
+    let (_, failed) = latest_stage_failure(facts, stage)?;
+    facts
+        .jobs
+        .iter()
+        .find(|job| job.r#ref == failed)
+        .map(|job| &job.agent_model)
+}
+
 fn stage_failure_recovery(
     facts: &ClaimFacts,
     class: &FailureClass,
@@ -8675,12 +8680,7 @@ pub fn scheduling_candidates(
     let scheduling = facts.scheduling.as_ref()?;
     let reconciled = reconcile_from_facts(facts);
     let previous = match reason {
-        ProduceReason::Reassign => facts
-            .jobs
-            .iter()
-            .filter(|job| job.stage == stage.id)
-            .max_by_key(|job| job.r#ref.attempt)
-            .map(|job| &job.agent_model),
+        ProduceReason::Reassign => reassign_excluded_model(facts, &stage.id),
         ProduceReason::SemanticRepair { failed_attempt } => facts
             .jobs
             .iter()

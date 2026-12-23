@@ -1452,7 +1452,7 @@ fn find_producers_inner(facts: &ClaimFacts, reconciled: &Reconciled, definitions
 對每個 `Producer`：
 1. `Stage`：attempt = `jobs.filter(stage).map(attempt).max()+1`；`retry_counts[stage] >= retry_limit` → removed `RetryExhausted(stage)`。
 2. reviewer stage 且 `adversarial_rounds >= adversarial_review_limit`（8）且最後一輪 Fail → removed `AdversarialReviewExhausted{rounds}`（R22；不派第 9 輪）。
-3. 選 agent＋model：依 `allowed_agent_models` 順序取第一個滿足：persona 資格（M1 全部合格）；reviewer 另套 `independence`（相對於 current_source 的 builder job agent_model）；`Reassign` 時排除上一 attempt 的 agent_model。候選 >1 → `judgment.ask(AgentModelSelection{eligible})`，`promote` 非 Adopted → 確定性 fallback 取第一個（P2 順序）。空 → removed `NoEligibleAgentModel`。
+3. 選 agent＋model：依 `allowed_agent_models` 順序取第一個滿足：persona 資格（M1 全部合格）；reviewer 另套 `independence`（相對於 current_source 的 builder job agent_model）；`Reassign` 時排除造成本次改派的失敗 attempt（第 4 段採用的那一筆結果）的 agent_model，已預留但還沒有結果的 attempt 不算。候選 >1 → `judgment.ask(AgentModelSelection{eligible})`，`promote` 非 Adopted → 確定性 fallback 取第一個（P2 順序）。空 → removed `NoEligibleAgentModel`。
 4. budget：`balance(claim budget).remaining < stage 估算`（M1 估算 = `Units(1)`）→ removed `BudgetExhausted(Claim)`。
 5. `Git(intent)`：intent 對應 kind ∉ `allowed_git_operations` → 改為 `Ask(Question::RejectOrAdjustAuthorization(kind))`（不是 blocked：主 agent 可改授權）。
 6. 授權收緊（`authorization_latest_version > claim.authorization_version`）：用最新版重算 3～5；`cancel_running_on_tighten == false` 時 running job 不變，只記 diagnostic。

@@ -1084,6 +1084,23 @@ fn persist_queue(connection: &Connection, facts: &ClaimFacts) -> Result<(), Stor
     Ok(())
 }
 
+/// 測試專用：拒收移除後改用正式入口並刪除此函式。
+pub fn write_expiring_authorization_fixture(
+    connection: &Connection,
+    claim: &thala_domain::ids::ClaimId,
+    authorization: &thala_domain::authorization::Authorization,
+) -> Result<(), StoreError> {
+    let tx = connection.unchecked_transaction()?;
+    let seq = thala_store::seq::next_seq(&tx)?;
+    let n = tx.execute(
+        "INSERT INTO authorization(claim_id, version, content_json, content_digest, decision_id, created_seq) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        rusqlite::params![claim.as_ref(), authorization.version, serde_json::to_string(authorization)?, authorization.content_digest().to_string(), seq],
+    )?;
+    thala_store::write::witness_bump(&tx, "authorization", n)?;
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::compare_fixture_round_trip;
@@ -1564,19 +1581,3 @@ mod tests {
     }
 }
 
-/// 測試專用：拒收移除後改用正式入口並刪除此函式。
-pub fn write_expiring_authorization_fixture(
-    connection: &Connection,
-    claim: &thala_domain::ids::ClaimId,
-    authorization: &thala_domain::authorization::Authorization,
-) -> Result<(), StoreError> {
-    let tx = connection.unchecked_transaction()?;
-    let seq = thala_store::seq::next_seq(&tx)?;
-    let n = tx.execute(
-        "INSERT INTO authorization(claim_id, version, content_json, content_digest, decision_id, created_seq) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
-        rusqlite::params![claim.as_ref(), authorization.version, serde_json::to_string(authorization)?, authorization.content_digest().to_string(), seq],
-    )?;
-    thala_store::write::witness_bump(&tx, "authorization", n)?;
-    tx.commit()?;
-    Ok(())
-}

@@ -65,3 +65,36 @@ fn due_authorization_restores_once() {
         AuthorizationRestoreOutcome::Unchanged
     );
 }
+
+#[test]
+fn event_failure_rolls_back_and_retry_restores() {
+    use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+    use thala_store::write::{restore_expired_authorization, AuthorizationRestoreOutcome};
+    use thala_testkit::builders::{
+        write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
+    };
+    let connection = open_in_memory().unwrap();
+    let facts = ClaimFactsBuilder::new("expiry-rollback").build();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let mut authorization = facts.authorization.clone();
+    authorization.version = 2;
+    authorization.expiry = Some(AuthorizationExpiryRecord {
+        expires_at_unix: 42,
+        restore: AuthorizationRestoreKind::Version(1),
+    });
+    write_expiring_authorization_fixture(&connection, &facts.claim.id, &authorization).unwrap();
+    let snapshot = || -> (i64, i64, i64, i64) {
+        connection.query_row("SELECT (SELECT count(*) FROM authorization), (SELECT count(*) FROM scheduling_events), (SELECT count(*) FROM notifications), (SELECT next FROM sequence WHERE name='facts')", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap()
+    };
+    let before = snapshot();
+    connection.execute_batch("CREATE TEMP TRIGGER fail_restore BEFORE INSERT ON scheduling_events BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+    assert!(restore_expired_authorization(&connection, &facts.claim.id, 2, 42).is_err());
+    assert_eq!(snapshot(), before);
+    connection
+        .execute_batch("DROP TRIGGER fail_restore")
+        .unwrap();
+    assert_eq!(
+        restore_expired_authorization(&connection, &facts.claim.id, 2, 42).unwrap(),
+        AuthorizationRestoreOutcome::Restored(3)
+    );
+}

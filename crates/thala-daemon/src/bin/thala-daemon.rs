@@ -2543,6 +2543,7 @@ fn drain_discovery(
         }
     }
     while let Some(mut record) = completed.front().cloned() {
+        let free_windows = thala_daemon::discovery::free_quota_windows(&record);
         if connection
             .path()
             .is_some_and(|path| thala_daemon::release::maintenance_requested(Path::new(path)))
@@ -2604,6 +2605,14 @@ fn drain_discovery(
         }
         durable.insert(harness, merged);
         let error = errors.values().next().map(String::as_str);
+        thala_store::write::record_free_quota_windows(
+            connection,
+            &record,
+            &free_windows,
+            unix_now(),
+            21600,
+        )
+        .map_err(store_io)?;
         persist_discovery(
             &durable,
             connection,

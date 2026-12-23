@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[cfg(windows)]
 use std::fs::File;
 use std::fs::{self, OpenOptions};
+#[cfg(not(windows))]
+use std::io::Write;
 use std::io::{self, BufRead, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,6 +34,137 @@ static DISCOVERY_HOME_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 // Keep the record itself as the key so an old completion cannot borrow another pass's error.
 static DISCOVERY_COMMAND_DIAGNOSTICS: Mutex<VecDeque<(DiscoveryRecord, String)>> =
     Mutex::new(VecDeque::new());
+static FREE_QUOTA_RESULTS: Mutex<
+    VecDeque<(
+        DiscoveryRecord,
+        Vec<thala_domain::resource::QuotaWindowRecord>,
+    )>,
+> = Mutex::new(VecDeque::new());
+static FREE_QUOTA_CACHE: Mutex<
+    Vec<(
+        String,
+        HarnessKind,
+        Instant,
+        Vec<thala_domain::resource::QuotaWindowRecord>,
+    )>,
+> = Mutex::new(Vec::new());
+
+/// 讀取與盤點紀錄對應的免費額度觀測。
+pub fn free_quota_windows(
+    record: &DiscoveryRecord,
+) -> Vec<thala_domain::resource::QuotaWindowRecord> {
+    FREE_QUOTA_RESULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|(key, _)| key == record)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default()
+}
+
+fn prepare_free_quota_request(task: &DiscoveryTask, home: &Path) -> Option<Vec<u8>> {
+    if task.table.harness != HarnessKind::Copilot
+        || !task
+            .table
+            .commands
+            .contains_key(&HarnessCommandKind::FreeQuota)
+    {
+        return None;
+    }
+    let token = fs::read(home.join("copilot/token")).ok()?;
+    let token = token.strip_suffix(b"\n").unwrap_or(&token);
+    let token = token.strip_suffix(b"\r").unwrap_or(token);
+    if token.is_empty()
+        || token
+            .iter()
+            .any(|b| !(0x21..=0x7e).contains(b) || *b == b'"' || *b == b'\\')
+    {
+        return None;
+    }
+    let mut request = format!(
+        "url = \"{}\"\nheader = \"Authorization: token ",
+        crate::agents::copilot::COPILOT_QUOTA_URL
+    )
+    .into_bytes();
+    request.extend_from_slice(token);
+    request.extend_from_slice(b"\"\nheader = \"Accept: application/json\"\n");
+    Some(request)
+}
+
+fn query_free_quota(
+    task_root: &str,
+    harness: HarnessKind,
+    request: Option<Vec<u8>>,
+    runner: &ScopedCommandRunner,
+) -> Vec<thala_domain::resource::QuotaWindowRecord> {
+    let mut cache = FREE_QUOTA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, at, windows)) = cache
+        .iter()
+        .find(|(root, kind, _, _)| root == task_root && *kind == harness)
+    {
+        if at.elapsed() < Duration::from_secs(300) {
+            return windows.clone();
+        }
+    }
+    let windows = match (harness, request) {
+        (HarnessKind::Copilot, Some(input)) => {
+            let argv = [
+                "-q",
+                "--silent",
+                "--fail",
+                "--proto",
+                "=https",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "8",
+                "--max-filesize",
+                "1048576",
+                "--config",
+                "-",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+            let executable = runner
+                .toolchain_executables
+                .get("curl")
+                .map(String::as_str)
+                .unwrap_or("/usr/bin/curl");
+            let outcome = run_discovery_process_as_with_input(
+                executable,
+                &argv,
+                &runner.environment,
+                10,
+                runner.discovery_uid,
+                Some(input),
+            );
+            let windows = if outcome.exit_code == Some(0) {
+                crate::agents::copilot::parse_free_quota(&outcome.stdout, now_unix())
+            } else {
+                Vec::new()
+            };
+            if windows.is_empty() {
+                eprintln!("免費額度查詢失敗：curl 結束碼 {:?}", outcome.exit_code);
+            }
+            windows
+        }
+        _ => {
+            eprintln!("免費額度查詢失敗：未送出");
+            Vec::new()
+        }
+    };
+    cache.retain(|(root, kind, _, _)| root != task_root || *kind != harness);
+    cache.push((
+        task_root.to_owned(),
+        harness,
+        Instant::now(),
+        windows.clone(),
+    ));
+    windows
+}
+
 #[cfg(windows)]
 static NEXT_DISCOVERY_JOB_OBJECT: AtomicU64 = AtomicU64::new(0);
 
@@ -500,17 +633,22 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
             return record;
         }
     };
+    let quota_declared = task
+        .table
+        .commands
+        .contains_key(&HarnessCommandKind::FreeQuota);
+    let quota_request = prepare_free_quota_request(&task, &temporary_home);
     let copied_files = discovery_copied_files(&task);
     let secrets = discovery_credential_values(&temporary_home, &copied_files);
     let runner = ScopedCommandRunner::new(
         task.table.harness,
         task.table.executable_env.clone(),
-        task.executable,
+        task.executable.clone(),
         task.table.commands.values().cloned().collect(),
-        task.environment,
+        task.environment.clone(),
         temporary_home.to_string_lossy().into_owned(),
         task.discovery_uid,
-        task.toolchain_executables,
+        task.toolchain_executables.clone(),
     );
     let api_profiles: &[ApiProfileRecord] = if task.table.harness == HarnessKind::Pi {
         &task.api_profiles
@@ -538,6 +676,19 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
         result.login = LoginState::LoggedOut;
         result.signals.insert(DiscoverySignalKind::LoginStatus);
         result.login_failure_valid_until_unix = Some(result.observed_unix.saturating_add(3600));
+    }
+    if quota_declared && result.cli_present && result.unavailable_reason.is_none() {
+        let windows = query_free_quota(&task.job_tmp_root, result.harness, quota_request, &runner);
+        if !windows.is_empty() {
+            result.quota_readable = true;
+            result.signals.insert(DiscoverySignalKind::FreeQuota);
+        }
+        let mut results = FREE_QUOTA_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+        results.retain(|(key, _)| key != &result);
+        results.push_back((result.clone(), windows));
+        while results.len() > 64 {
+            results.pop_front();
+        }
     }
     let outcomes = runner
         .outcomes
@@ -1604,6 +1755,55 @@ fn run_discovery_process_as_with_clock(
     discovery_uid: Option<(u32, u32)>,
     now: impl Fn() -> Instant,
 ) -> CommandOutcome {
+    run_discovery_process_inner(
+        executable,
+        argv,
+        environment,
+        timeout_secs,
+        discovery_uid,
+        now,
+        None,
+    )
+}
+
+fn run_discovery_process_as_with_input(
+    executable: &str,
+    argv: &[String],
+    environment: &BTreeMap<String, String>,
+    timeout_secs: u64,
+    discovery_uid: Option<(u32, u32)>,
+    input: Option<Vec<u8>>,
+) -> CommandOutcome {
+    run_discovery_process_inner(
+        executable,
+        argv,
+        environment,
+        timeout_secs,
+        discovery_uid,
+        Instant::now,
+        input,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_discovery_process_inner(
+    executable: &str,
+    argv: &[String],
+    environment: &BTreeMap<String, String>,
+    timeout_secs: u64,
+    discovery_uid: Option<(u32, u32)>,
+    now: impl Fn() -> Instant,
+    input: Option<Vec<u8>>,
+) -> CommandOutcome {
+    #[cfg(windows)]
+    if input.is_some() {
+        return CommandOutcome {
+            exit_code: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            not_found: true,
+        };
+    }
     let deadline = now() + Duration::from_secs(timeout_secs.max(1));
     #[cfg(windows)]
     let (program, process_argv) = match windows_command_program(executable, argv, environment) {
@@ -1658,7 +1858,11 @@ fn run_discovery_process_as_with_clock(
         .args(process_argv)
         .env_clear()
         .envs(environment)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -1683,6 +1887,12 @@ fn run_discovery_process_as_with_clock(
             }
         }
     };
+    #[cfg(not(windows))]
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
     #[cfg(windows)]
     let process_id = child.1;
     #[cfg(not(windows))]

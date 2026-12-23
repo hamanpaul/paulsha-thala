@@ -1,0 +1,101 @@
+#![cfg(all(unix, feature = "test-support"))]
+mod common;
+
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use thala_domain::agent::{DiscoverySignalKind, HarnessCommandKind};
+
+#[test]
+fn free_quota_query_uses_stdin_and_caches_observation() {
+    let _lock = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let mut table = thala_daemon::agents::load_harness_command_table(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/harness/copilot.json"
+    ))
+    .unwrap();
+    table.commands.insert(
+        HarnessCommandKind::FreeQuota,
+        vec![thala_daemon::agents::copilot::COPILOT_QUOTA_URL.into()],
+    );
+    let home = Path::new(&runtime.paths.credential_source_home);
+    fs::create_dir_all(home.join("copilot")).unwrap();
+    fs::write(home.join("copilot/token"), "synthetic-token\n").unwrap();
+    let root = runtime.root.path();
+    let script = root.join("curl-fake");
+    let fixture = root.join("response.json");
+    fs::write(&fixture, include_bytes!("fixtures/copilot-quota-user.json")).unwrap();
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'
+cat > '{}'
+cat '{}'
+",
+            root.join("argv").display(),
+            root.join("stdin").display(),
+            fixture.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut tools = config.toolchain_executables.clone();
+    tools.insert("curl".into(), script.to_string_lossy().into_owned());
+    let env = common::discovery::fake_discovery_environment(
+        &runtime,
+        &serde_json::json!({"copilot_version":"copilot 1.0"}),
+    )
+    .unwrap();
+    let run = || {
+        thala_daemon::discovery::try_queue_discovery(
+            vec![table.clone()],
+            runtime.harness_executables.clone(),
+            env.clone(),
+            runtime.paths.credential_source_home.clone(),
+            config.api_profiles.clone(),
+            runtime.paths.state_dir.clone(),
+            tools.clone(),
+            1,
+        )
+        .unwrap()
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap()
+    };
+    let first = run();
+    assert!(first.quota_readable);
+    assert!(first.signals.contains(&DiscoverySignalKind::FreeQuota));
+    let windows = thala_daemon::discovery::free_quota_windows(&first);
+    assert_eq!(windows[0].used_pct, Some(100));
+    let argv = fs::read_to_string(root.join("argv")).unwrap();
+    assert_eq!(
+        argv.lines().collect::<Vec<_>>(),
+        vec![
+            "-q",
+            "--silent",
+            "--fail",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "8",
+            "--max-filesize",
+            "1048576",
+            "--config",
+            "-"
+        ]
+    );
+    assert!(!argv.contains("synthetic-token"));
+    assert!(fs::read_to_string(root.join("stdin"))
+        .unwrap()
+        .contains("Authorization: token synthetic-token"));
+    assert!(!serde_json::to_string(&first)
+        .unwrap()
+        .contains("synthetic-token"));
+    fs::write(&script, "#!/bin/sh\nexit 22\n").unwrap();
+    let second = run();
+    assert_eq!(
+        thala_daemon::discovery::free_quota_windows(&second),
+        windows
+    );
+}

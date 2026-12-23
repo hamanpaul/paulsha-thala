@@ -4390,6 +4390,8 @@ pub fn latest_control_group_report_unix(connection: &Connection) -> rusqlite::Re
 5. R38 彩排 r2 的真 planner 將正常收尾誤標 `privileged_git_operation=true`，store 依原契約拒絕 `PlanReviewMissing`。依計畫 §8 的 privileged/irreversible 語意補 prompt：Core 在既有授權／gate 下執行且可回復的正常收尾，不因出現在 closing 清單就自動構成特權；實際高風險仍須如實標 true 與真 Plan review。新增 `m5_realrh_r38_normal_git_closing_is_not_automatically_privileged`，同時證明 high-risk Plan 沒有 review 仍無法採納；不改 adoption／risk 判定函式。
 6. R38 彩排 r3 的 builder candidate 已採納，但 Plan 漏 `create_candidate_ref`，gate／review checkout 因沒有 live ref 而拒派。骨架依 inputs／outputs 預填必要的 `create_candidate_ref`、`form_ship_candidate` 與正常 `merge`，仍只取授權內操作；prompt 明列不能省略這些前置依賴、缺授權需回報，不能以 target tip 代替 candidate。`m5_realrh_planner_skeleton_keeps_candidate_ref_and_ship_prerequisites` 先紅後綠，驗真 store adoption 與不越權；domain／store／live-ref checkout 規則不變。
 
+7. 2026-12-23 owner Q51 將 R38 擴及受管的同 UID 直接部署；該部署沒有第 2 點要求的 `UidSeparated` 隔離（unit 仍設 `NoNewPrivileges=yes`）。前 6 點保留為當時紀錄，現行規則見 `docs/m6-design/wp-a0-direct-deploy.md` §4.3。
+
 #### T1 CargoTest 環境與範圍（owner R39／編排者 R39-a，2026-11-15）
 
 1. R39-a：僅 Container 部署的 CargoTest **test executable** 子程序移除 `GIT_OBJECT_DIRECTORY` 與 `GIT_ALTERNATE_OBJECT_DIRECTORIES`，讓各測試建立的 Git fixture 擁有自己的 object namespace。parent job、Cargo no-run build、builder／reviewer 的 attempt context 不變；UID、capabilities、state／Core objects 權限、離線 vendor 與 artifact digest 驗證不變。

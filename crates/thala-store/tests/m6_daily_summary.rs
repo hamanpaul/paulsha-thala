@@ -37,7 +37,14 @@ fn attempt_boundaries_and_observability_are_stable_at_cutoff() {
         .unwrap();
         conn.execute("INSERT INTO job_usage(job_id,attempt,agent_harness,agent_model,source,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,settled_units,overrun_units,cost_micros,recorded_seq) VALUES (?1,1,?2,?3,?4,4,3,2,1,5,1,?6,?5)", params![name,harness,model,source,seq,if index == 1 { Some(7_i64) } else { None }]).unwrap();
         if index == 1 || index == 2 {
-            let trace = serde_json::json!({"reason": if index == 1 { "reassign" } else { "initial" }, "skipped": [], "selected": null, "entered_api": false, "api_budget_remaining": null, "api_estimate": null, "refusal": null});
+            let scheduling = if index == 1 {
+                Some(
+                    serde_json::json!({"policy": {"revision":"r1", "policy_digest":"0000000000000000000000000000000000000000000000000000000000000000", "profile":"fast", "activated_seq":1}, "reasons":[{"agent_model":null,"subscription":"codex","kind":"subscription_slots_full","detail":null},{"agent_model":null,"subscription":null,"kind":"provider_capacity_full","detail":null}], "order":[]}),
+                )
+            } else {
+                None
+            };
+            let trace = serde_json::json!({"reason": if index == 1 { "reassign" } else { "initial" }, "skipped": [], "selected": null, "entered_api": false, "api_budget_remaining": null, "api_estimate": null, "refusal": null, "scheduling": scheduling});
             conn.execute(
                 "INSERT INTO job_selection_traces(job_id,attempt,trace_json) VALUES (?1,1,?2)",
                 params![name, trace.to_string()],
@@ -61,6 +68,7 @@ fn attempt_boundaries_and_observability_are_stable_at_cutoff() {
     assert_eq!(all.usage[1].input_tokens, None);
     assert_eq!(all.reassignments.reason_unknown_attempts, 1);
     assert_eq!(all.reassignments.after_failure, 1);
+    assert_eq!(all.reassignments.slots_full, 1);
     assert_eq!(all.api_spend.len(), 1);
     assert_eq!(
         (

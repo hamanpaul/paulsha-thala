@@ -216,6 +216,7 @@ struct Run {
     work_id: String,
     repo: String,
     status: String,
+    source_revision: Option<String>,
     pr_refs: Vec<String>,
     evidence_refs: Vec<String>,
     completion: Option<CompletionClaim>,
@@ -239,7 +240,6 @@ fn parse_run(path: &Path, w: &Value) -> Result<Run, CortexScanError> {
         "work_id",
         "repo",
         "claim_key",
-        "source_revision",
         "workspace_root",
         "combo",
         "current_phase",
@@ -283,6 +283,10 @@ fn parse_run(path: &Path, w: &Value) -> Result<Run, CortexScanError> {
         work_id: str_field(path, w, &what, "work_id")?.to_string(),
         repo: str_field(path, w, &what, "repo")?.to_string(),
         status,
+        source_revision: w
+            .get("source_revision")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         pr_refs,
         evidence_refs,
         completion,
@@ -368,15 +372,11 @@ fn check_abandon(root: &Path, name: &str, run: &Run) -> Result<(), String> {
     let Some(digest) = obj["authority_digest"].as_str().filter(|d| is_hex64(d)) else {
         return Err(format!("{label} 的 authority_digest 格式不符"));
     };
-    let mut body = v.clone();
-    body.as_object_mut()
-        .expect("物件")
-        .remove("authority_digest");
-    if canonical_json_hash(&body) != digest {
-        return Err(format!("{label} 的 authority_digest 與內容不符"));
+    if run.source_revision.as_deref() != Some(digest) {
+        return Err(format!("{label} 的 authority_digest 與 run 的 source_revision 不符"));
     }
-    if name != format!("{}-{digest}.json", run.run_id) {
-        return Err(format!("{label} 的檔名與 run_id、digest 不符"));
+    if name != format!("{}-{}.json", run.run_id, canonical_json_hash(&v)) {
+        return Err(format!("{label} 的檔名與 run_id、內容雜湊不符"));
     }
     Ok(())
 }

@@ -94,6 +94,7 @@ fn authority(config: &CortexInstallConfigRecord, writer: &dyn WriterProbePort) -
                     "pending_effects": scan.pending_effects,
                     "live_writers": scan.live_writers,
                     "scanned_unix": scan.scanned_unix,
+                    "settled_by_ruling": scan.settled_by_ruling,
                 }),
             );
         }

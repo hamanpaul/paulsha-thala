@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use thala_domain::replacement_fence::LegacyScanRecord;
 
-use super::cortex_effects::{scan_cortex_effects, ControlRef};
+use super::cortex_effects::{scan_cortex_effects, ControlRef, EffectKind};
 use super::cortex_scan::{
     err, scan_cortex_root_with_rulings, CortexOwnerRulingRecord, CortexScanError,
     CortexUndecidedRecord,
@@ -314,6 +314,7 @@ pub fn scan_legacy_roots(
     let mut claims = Vec::new();
     let mut attempts: u64 = 0;
     let mut effects: u64 = 0;
+    let mut settled_by_ruling = Vec::new();
     let mut writers = Vec::new();
     for r in roots {
         let view = scan_cortex_root_with_rulings(&r.coordinator, &r.owner_rulings)?;
@@ -329,7 +330,24 @@ pub fn scan_legacy_roots(
         let eff = scan_cortex_effects(&r.coordinator, &r.control)?;
         claims.extend(view.undecided.iter().map(claim_label));
         attempts += view.active_attempt_count() as u64;
-        effects += eff.total() as u64;
+        let applied: BTreeSet<&str> = view
+            .owner_rulings_applied
+            .iter()
+            .map(|r| r.run_id.as_str())
+            .collect();
+        for e in &eff.pending {
+            let settled = e.kind == EffectKind::DeliveryNotDone
+                && e.detail.as_deref() == Some("merged")
+                && e.id.as_deref().is_some_and(|id| applied.contains(id));
+            if settled {
+                settled_by_ruling.push(format!(
+                    "{} phase=merged",
+                    e.id.as_deref().unwrap_or_default()
+                ));
+            } else {
+                effects += 1;
+            }
+        }
         writers.extend(detect_lock_writers(probe, &r.coordinator, &r.control)?);
     }
     // 程序與 systemd 是全機訊號，只偵測一次。
@@ -348,5 +366,6 @@ pub fn scan_legacy_roots(
         pending_effects: conv(effects, "pending effects")?,
         live_writers: writers,
         scanned_unix,
+        settled_by_ruling,
     })
 }

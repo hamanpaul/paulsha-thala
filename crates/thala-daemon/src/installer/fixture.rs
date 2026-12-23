@@ -151,6 +151,7 @@ impl LegacyAdapterPort for FixtureLegacy {
             pending_effects: state.pending_effects,
             live_writers: live,
             scanned_unix: unix_now(),
+            settled_by_ruling: Vec::new(),
         })
     }
     fn writers_can_restart(&self) -> Result<Vec<(String, bool)>, InstallerError> {

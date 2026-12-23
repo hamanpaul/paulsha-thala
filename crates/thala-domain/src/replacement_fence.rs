@@ -104,6 +104,9 @@ pub struct LegacyScanRecord {
     pub pending_effects: u32,
     pub live_writers: Vec<String>,
     pub scanned_unix: u64,
+    /// 因已套用的 owner 裁決且 phase 為 merged 而不計入 pending_effects 的 run（`run_id phase=merged`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled_by_ruling: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1533,6 +1533,7 @@ fn c9_installer_next_never_removes_before_all_checks() {
             pending_effects: 0,
             live_writers: Vec::new(),
             scanned_unix: 1,
+            settled_by_ruling: Vec::new(),
         },
     );
     let (removed, outcome) = installer_next(&run, &InstallerStepEvent::StepSucceeded);
@@ -1551,6 +1552,7 @@ fn c9_installer_journals_the_first_scan_before_fence_and_post_shutdown_scan_afte
         pending_effects: 0,
         live_writers: Vec::new(),
         scanned_unix: 1,
+        settled_by_ruling: Vec::new(),
     };
     let base = InstallerRunRecord {
         id: InstallerRunId("run-scan-order".into()),
@@ -1589,6 +1591,7 @@ fn c9_installer_journals_the_first_scan_before_fence_and_post_shutdown_scan_afte
         after_scan.first_scan,
         Some(LegacyScanRecord {
             scanned_unix: 1,
+            settled_by_ruling: Vec::new(),
             ..post_shutdown.clone()
         })
     );
@@ -1631,7 +1634,7 @@ fn installer_to_restart_check(
 proptest! {
     #[test]
     fn c9_installer_remove_legacy_requires_zero_scan_and_no_restart(failure in 0u8..5, can_restart in any::<bool>()) {
-        let mut scan = LegacyScanRecord { non_terminal_claims: Vec::new(), active_attempts: 0, pending_effects: 0, live_writers: Vec::new(), scanned_unix: 1 };
+        let mut scan = LegacyScanRecord { non_terminal_claims: Vec::new(), active_attempts: 0, pending_effects: 0, live_writers: Vec::new(), scanned_unix: 1, settled_by_ruling: Vec::new() };
         match failure {
             0 => scan.non_terminal_claims.push("open".into()),
             1 => scan.active_attempts = 1,

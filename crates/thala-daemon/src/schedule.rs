@@ -828,6 +828,80 @@ mod tests {
     }
 
     #[test]
+    fn login_required_poll_uses_credential_contents_for_agy_and_copilot() {
+        use thala_domain::snapshot::SnapshotBody;
+        for (harness, name) in [(HarnessKind::Agy, "agy"), (HarnessKind::Copilot, "copilot")] {
+            for managed in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut config = config(dir.path());
+                config.managed_release = managed;
+                config.credential_poll_secs = 1;
+                if harness == HarnessKind::Agy {
+                    config.harness_tables.push(
+                        crate::agents::load_harness_command_table(concat!(
+                            env!("CARGO_MANIFEST_DIR"),
+                            "/harness/agy.json"
+                        ))
+                        .unwrap(),
+                    );
+                }
+                let path = match (harness, managed) {
+                    (HarnessKind::Agy, true) => "gemini/antigravity-cli/antigravity-oauth-token",
+                    (HarnessKind::Agy, false) => ".gemini/antigravity-cli/antigravity-oauth-token",
+                    _ => "copilot/token",
+                };
+                let source = Path::new(&config.paths.credential_source_dir).join(path);
+                fs::create_dir_all(source.parent().unwrap()).unwrap();
+                fs::write(&source, b"first").unwrap();
+                crate::cred::sync_config(&config).unwrap();
+                let connection =
+                    thala_store::connection::open_path(&dir.path().join("test.db")).unwrap();
+                let mut record: thala_domain::agent::DiscoveryRecord = serde_json::from_value(serde_json::json!({
+                    "harness": name, "cli_present":true, "version":"1", "available_models":[name],
+                    "login":"logged_in", "quota_readable":false, "skill_support":"unknown", "signals":[], "observed_unix":100
+                })).unwrap();
+                thala_domain::agent::mark_login_required(&mut record, 100);
+                thala_store::write::persist_discovery_batch(
+                    &connection,
+                    &SnapshotBody::AgentCapability {
+                        available: vec![],
+                        discovered: vec![record],
+                    },
+                    None,
+                    100,
+                )
+                .unwrap();
+                let tick = |state: &mut ScheduleState, now| {
+                    tick_state(
+                        TickContext {
+                            connection: &connection,
+                            config: &config,
+                            now_unix: now,
+                            pending: &BTreeSet::new(),
+                        },
+                        state,
+                    )
+                    .unwrap()
+                };
+                let mut state = ScheduleState::default();
+                tick(&mut state, 100);
+                assert!(state.login_required_bindings.contains_key(&harness));
+                tick(&mut state, 3701);
+                assert!(!state.login_required_cleared.contains(&harness));
+                let replacement = source.with_extension("replacement");
+                fs::write(&replacement, b"first").unwrap();
+                fs::remove_file(&source).unwrap();
+                fs::rename(replacement, &source).unwrap();
+                tick(&mut state, 3702);
+                assert!(!state.login_required_cleared.contains(&harness));
+                fs::write(&source, b"second").unwrap();
+                assert!(tick(&mut state, 3703).contains(&harness));
+                assert!(state.login_required_cleared.contains(&harness));
+            }
+        }
+    }
+
+    #[test]
     fn login_required_poll_tracks_cached_content() {
         use thala_domain::snapshot::SnapshotBody;
         for managed in [false, true] {

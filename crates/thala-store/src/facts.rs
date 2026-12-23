@@ -2100,8 +2100,10 @@ pub fn load_runtime_status(
     now_unix: u64,
 ) -> Result<RuntimeStatusView, StoreError> {
     let discoveries = load_runtime_discoveries(connection, now_unix)?;
-    let agents = load_runtime_subscriptions(connection, now_unix, 21_600)?
-        .into_iter()
+    let subscriptions = load_runtime_subscriptions(connection, now_unix, 21_600)?;
+    let subscription_quotas =
+        thala_domain::projection::subscription_quota_views(&subscriptions, now_unix);
+    let agents = subscriptions.into_iter()
         .map(|availability| {
             let discovery = discoveries
                 .values()
@@ -2184,6 +2186,7 @@ pub fn load_runtime_status(
         runtime_instance_id: load_runtime_instance(connection)?
             .map(|instance| instance.runtime_instance_id),
         isolation: None,
+        subscription_quotas,
         agents,
         skills,
         tick: None,

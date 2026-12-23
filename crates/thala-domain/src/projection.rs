@@ -618,6 +618,71 @@ pub struct AgentStatusView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SubscriptionQuotaView {
+    pub subscription: String,
+    pub agent_model: Option<AgentModel>,
+    pub weekly_remaining_pct: Option<u8>,
+    pub weekly_reset_unix: Option<u64>,
+    pub weekly_observed_unix: Option<u64>,
+    pub source: Option<crate::resource::QuotaSourceKind>,
+}
+
+pub fn subscription_quota_views(
+    subscriptions: &[crate::resource::SubscriptionAvailability],
+    now_unix: u64,
+) -> Vec<SubscriptionQuotaView> {
+    let mut views: Vec<_> = subscriptions
+        .iter()
+        .filter(|row| row.agent_model.harness != "pi")
+        .map(|row| {
+            let observed = row.weekly_observed_unix.or_else(|| {
+                if row.weekly_remaining_pct.is_some() && row.five_hour_observed_unix.is_none() {
+                    row.observed_unix
+                } else {
+                    None
+                }
+            });
+            // 來源未保存；若同一 harness 出現兩種來源，必須改為保存來源。
+            let source = if row.weekly_remaining_pct.is_some() || observed.is_some() {
+                Some(if row.agent_model.harness == "copilot" {
+                    crate::resource::QuotaSourceKind::FreeCommand
+                } else {
+                    crate::resource::QuotaSourceKind::RealJobEvent
+                })
+            } else {
+                None
+            };
+            SubscriptionQuotaView {
+                subscription: row.subscription.clone(),
+                agent_model: Some(row.agent_model.clone()),
+                weekly_remaining_pct: row.weekly_remaining_pct,
+                weekly_reset_unix: row.weekly_reset_unix.filter(|reset| *reset > now_unix),
+                weekly_observed_unix: observed,
+                source,
+            }
+        })
+        .collect();
+    for name in ["agy", "claude", "codex", "copilot"] {
+        if !subscriptions
+            .iter()
+            .any(|row| row.agent_model.harness == name)
+        {
+            views.push(SubscriptionQuotaView {
+                subscription: name.to_owned(),
+                agent_model: None,
+                weekly_remaining_pct: None,
+                weekly_reset_unix: None,
+                weekly_observed_unix: None,
+                source: None,
+            });
+        }
+    }
+    views.sort_by(|a, b| (&a.subscription, &a.agent_model).cmp(&(&b.subscription, &b.agent_model)));
+    views
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SkillStatusView {
     pub list_digest: Digest,
     pub valid: Vec<(String, Digest)>,
@@ -669,6 +734,8 @@ pub struct RuntimeStatusView {
     pub active_jobs_per_repo: std::collections::BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscription_quotas: Vec<SubscriptionQuotaView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1078,7 +1078,7 @@ pub fn ready_reselect_reason(
 }
 
 /// 凍結的 Ready job：有啟用策略，stage 有本 claim 的 current Ready job，不是 local gate、
-/// 不在 launch_pending_jobs，且 `ready_reselect_reason` 回 None。多個時取 attempt 最小者。
+/// 且 `ready_reselect_reason` 回 None。多個時取 attempt 最小者。
 /// 這是凍結判定的唯一來源；選模（next_step）與對帳（reconcile_pending_ready）都由它或
 /// `ready_reselect_reason` 衍生。
 pub fn frozen_ready_job<'a>(
@@ -1094,7 +1094,6 @@ pub fn frozen_ready_job<'a>(
                 && job.current
                 && job.state == JobState::Ready
                 && job.agent_model != AgentModel::local_gate()
-                && !facts.launch_pending_jobs.contains(&job.r#ref)
                 && ready_reselect_reason(facts, job).is_none()
         })
         .min_by(|left, right| {

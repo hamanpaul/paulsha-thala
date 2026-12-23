@@ -425,6 +425,16 @@ fn launch_pending_is_not_superseded_and_keeps_stage_hold() {
 }
 
 #[test]
+fn launch_pending_keeps_binding_when_rotation_prefers_another_model() {
+    let mut setup = setup_rotated(|_, _| {});
+    setup.facts.launch_pending_jobs.insert(setup.job.clone());
+    let (_, outcome) = reconcile(&setup.facts);
+    assert_eq!(outcome.keep_pending, vec![setup.job]);
+    assert!(outcome.supersede.is_empty());
+    assert!(outcome.dispatch.is_empty());
+}
+
+#[test]
 fn without_policy_rotation_and_revision_behave_as_before() {
     let healthy = base(false);
     let template = baseline(&healthy);

@@ -55,6 +55,8 @@ use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
 
 use crate::connection::StoreError;
 
+mod daily;
+pub use daily::*;
 pub(crate) mod m5;
 pub use m5::*;
 mod scheduling;

@@ -2537,6 +2537,61 @@ mod cc1d_claim_id_tests {
         assert!(thala_store::write::submit_smoke_claim(&connection, &changed, &workflow).is_err());
     }
 
+    #[test]
+    fn authorization_expiry_submit_and_revise() {
+        use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+        let root = tempfile::tempdir().unwrap();
+        let config = empty_state_config(root.path());
+        std::fs::create_dir_all(&config.paths.state_dir).unwrap();
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let file = root.path().join("submit.json");
+        let mut record = builtin_smoke_record(&config, "expiry-test").unwrap();
+        let run = |revise: bool| {
+            let mut args = vec!["thala", "submit"];
+            if revise {
+                args.extend(["--revise-authorization", "expiry-test"]);
+            }
+            args.extend(["--file", file.to_str().unwrap()]);
+            handle_command(
+                &config,
+                Cli::try_parse_from(args).unwrap().command,
+                &BTreeMap::new(),
+            )
+        };
+        for (time, code) in [(100, 3), (0, 2)] {
+            record.authorization.expiry = Some(AuthorizationExpiryRecord {
+                expires_at_unix: time,
+                restore: AuthorizationRestoreKind::WithParent,
+            });
+            std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+            assert_eq!(run(false).unwrap_err().exit_code(), code);
+            let count: i64 = connection
+                .query_row("SELECT count(*) FROM claims", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        record.authorization.expiry = None;
+        std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+        run(false).unwrap();
+        record.authorization.version = 2;
+        for (time, code) in [(100, 3), (0, 2)] {
+            record.authorization.expiry = Some(AuthorizationExpiryRecord {
+                expires_at_unix: time,
+                restore: AuthorizationRestoreKind::Version(1),
+            });
+            std::fs::write(&file, serde_json::to_vec(&record.authorization).unwrap()).unwrap();
+            assert_eq!(run(true).unwrap_err().exit_code(), code);
+            let count: i64 = connection
+                .query_row("SELECT count(*) FROM authorization", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        record.authorization.expiry = None;
+        std::fs::write(&file, serde_json::to_vec(&record.authorization).unwrap()).unwrap();
+        run(true).unwrap();
+    }
+
     fn status_result(root: &Path, claim: &str) -> Result<String, CliError> {
         let parsed = Cli::try_parse_from(["thala", "status", "--claim", claim])
             .expect("status CLI arguments parse");

@@ -139,7 +139,7 @@ fn complete_schema_and_secret_are_checked_over_monitor() {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(table.rows as i64, count, "{}", table.name);
+        assert_eq!(table.rows, count, "{}", table.name);
         let MonitorReply::TableRows(page) = fixture.request(MonitorQuery::TableRows {
             table: table.name.clone(),
             filter: Default::default(),

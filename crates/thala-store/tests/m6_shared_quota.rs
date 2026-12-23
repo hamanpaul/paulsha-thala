@@ -321,3 +321,45 @@ fn concurrent_models_share_third_models_quota_in_transaction() {
         assert_eq!(count, 1);
     }
 }
+
+#[test]
+fn agy_observations_remain_separate_when_loaded() {
+    let (conn, facts, _) = seeded_m3(4);
+    for (model, remaining, seq) in [("first", 5, 1000), ("second", 80, 1001)] {
+        let quota = SubscriptionAvailability {
+            subscription: "agy".into(),
+            agent_model: thala_domain::authorization::AgentModel {
+                harness: "agy".into(),
+                model: model.into(),
+            },
+            weekly_remaining_pct: Some(remaining),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: Some(2000),
+            five_hour_reset_unix: None,
+            observed_unix: Some(seq),
+            valid_until_unix: None,
+            weekly_observed_unix: Some(seq),
+            five_hour_observed_unix: None,
+        };
+        write::insert_snapshot(
+            &conn,
+            &Snapshot::new(SnapshotKind::Quota, Seq(seq), SnapshotBody::Quota(quota)).unwrap(),
+        )
+        .unwrap();
+    }
+    let loaded =
+        thala_store::facts::load_claim_facts_with_runtime(&conn, &facts.claim.id, "runtime", 1100)
+            .unwrap();
+    for (model, expected) in [("first", 5), ("second", 80)] {
+        let row = loaded
+            .resources
+            .subscriptions
+            .iter()
+            .find(|r| r.agent_model.harness == "agy" && r.agent_model.model == model)
+            .unwrap();
+        assert_eq!(row.weekly_remaining_pct, Some(expected));
+    }
+}

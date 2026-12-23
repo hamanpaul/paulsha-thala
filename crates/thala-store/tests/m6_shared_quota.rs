@@ -136,3 +136,89 @@ fn discovery_models_share_latest_quota_and_expire() {
     assert_eq!(values(2001), vec![Some(60), Some(60)]);
     assert_eq!(values(2001 + 21600), vec![None, None]);
 }
+
+#[test]
+fn other_model_quota_controls_guard_and_slots() {
+    use thala_domain::ids::NonEmptyString;
+    use thala_domain::persona::Persona;
+    use thala_domain::scheduling::{
+        ConcurrencyRuleRecord, ProfileNameKind, SchedulingPolicyRecord,
+    };
+    for (remaining, guard, expected) in [
+        (20, Some(85), DispatchOutcome::CapacityFull),
+        (21, Some(85), DispatchOutcome::Dispatched),
+        (40, None, DispatchOutcome::Dispatched),
+    ] {
+        let (conn, facts, budget) = seeded_m3(4);
+        let mut policy =
+            SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+        let subscription = policy.subscriptions.get_mut("codex").unwrap();
+        subscription.max_used_pct = guard;
+        subscription.concurrency_rules = vec![
+            ConcurrencyRuleRecord {
+                remaining_gte_pct: Some(50),
+                expires_within_secs: None,
+                slots: 3,
+            },
+            ConcurrencyRuleRecord {
+                remaining_gte_pct: Some(0),
+                expires_within_secs: None,
+                slots: 1,
+            },
+        ];
+        write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
+        write::activate_scheduling_policy(
+            &conn,
+            &policy.revision,
+            ProfileNameKind::Fast,
+            None,
+            &NonEmptyString::new("測試").unwrap(),
+            2,
+        )
+        .unwrap();
+        let now = 1_700_000_000;
+        let mut other = builder_model();
+        other.model = "other-model".into();
+        let quota = SubscriptionAvailability {
+            subscription: "codex".into(),
+            agent_model: other,
+            weekly_remaining_pct: Some(remaining),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: Some(now + 1000),
+            five_hour_reset_unix: None,
+            observed_unix: Some(now),
+            valid_until_unix: None,
+            weekly_observed_unix: Some(now),
+            five_hour_observed_unix: None,
+        };
+        write::insert_snapshot(
+            &conn,
+            &Snapshot::new(SnapshotKind::Quota, Seq(now), SnapshotBody::Quota(quota)).unwrap(),
+        )
+        .unwrap();
+        let pct = [(Persona::Builder, 5)].into_iter().collect();
+        let dispatch = |name| {
+            write::dispatch_job_with_reservations_and_trace(
+                &conn,
+                &dispatch_record(&facts, &budget, name, 1),
+                8,
+                now,
+                None,
+                None,
+                None,
+                &pct,
+                None,
+                None,
+                &Default::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(dispatch("shared-first"), expected);
+        if remaining == 40 {
+            assert_eq!(dispatch("shared-second"), DispatchOutcome::CapacityFull);
+        }
+    }
+}

@@ -2457,21 +2457,23 @@ fn dispatch_ready_with_trace(
         policy_activated_seq: facts.scheduling.as_ref().map(|policy| policy.activated_seq),
         authorization_latest_seq: facts.authorization_latest_seq,
     };
-    let report = thala_store::write::dispatch_job_prepared(
-        connection,
-        &record,
-        config.worktree_capacity,
-        now,
-        api_profile.map(|profile| profile.profile.as_str()),
-        api_profile.map(|profile| profile.reserve_units_per_job),
-        trace.filter(|_| !facts.jobs.iter().any(|job| job.r#ref == job_ref)),
-        &config.quota_reservation_pct,
-        diagnostic,
-        config.weekly_quota_ttl_secs,
-        m5_concurrency::configured_limits(config).as_ref(),
-        &facts.resources.provider_of_model,
-        &preparation,
-    )
+    let report = crash_before_commit(connection, || {
+        thala_store::write::dispatch_job_prepared(
+            connection,
+            &record,
+            config.worktree_capacity,
+            now,
+            api_profile.map(|profile| profile.profile.as_str()),
+            api_profile.map(|profile| profile.reserve_units_per_job),
+            trace.filter(|_| !facts.jobs.iter().any(|job| job.r#ref == job_ref)),
+            &config.quota_reservation_pct,
+            diagnostic,
+            config.weekly_quota_ttl_secs,
+            m5_concurrency::configured_limits(config).as_ref(),
+            &facts.resources.provider_of_model,
+            &preparation,
+        )
+    })
     .map_err(store_error)?;
     if report.refusal == Some(thala_store::write::DispatchRefusalKind::PreparationStale) {
         eprintln!(
@@ -4012,22 +4014,24 @@ fn reselect_stage(
             .get(&ready.stage)
             .filter(|_| !facts.jobs.iter().any(|job| job.r#ref == record.job.r#ref))
     });
-    let outcome = thala_store::write::reselect_ready_job(
-        connection,
-        old,
-        successor,
-        config.worktree_capacity,
-        now,
-        api_profile.map(|profile| profile.profile.as_str()),
-        api_profile.map(|profile| profile.reserve_units_per_job),
-        trace,
-        &config.quota_reservation_pct,
-        Some(view),
-        config.weekly_quota_ttl_secs,
-        m5_concurrency::configured_limits(config).as_ref(),
-        &facts.resources.provider_of_model,
-        &preparation,
-    )
+    let outcome = crash_before_commit(connection, || {
+        thala_store::write::reselect_ready_job(
+            connection,
+            old,
+            successor,
+            config.worktree_capacity,
+            now,
+            api_profile.map(|profile| profile.profile.as_str()),
+            api_profile.map(|profile| profile.reserve_units_per_job),
+            trace,
+            &config.quota_reservation_pct,
+            Some(view),
+            config.weekly_quota_ttl_secs,
+            m5_concurrency::configured_limits(config).as_ref(),
+            &facts.resources.provider_of_model,
+            &preparation,
+        )
+    })
     .map_err(store_error)?;
     match &outcome {
         thala_store::write::ReselectOutcome::Stale => eprintln!(
@@ -4040,7 +4044,11 @@ fn reselect_stage(
             );
             m5_shadow_after_dispatch();
         }
-        thala_store::write::ReselectOutcome::Waiting(_) => {}
+        thala_store::write::ReselectOutcome::Waiting(_) => {
+            crate::crash_point::crash_point(
+                crate::crash_point::CrashPoint::CoreDispatchAfterCommit,
+            );
+        }
     }
     Ok(outcome)
 }
@@ -4054,6 +4062,20 @@ fn kept_pending_stages(
         .filter(|job| keep_pending.contains(&job.r#ref))
         .map(|job| job.stage.clone())
         .collect()
+}
+
+fn crash_before_commit<T>(connection: &Connection, operation: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "test-support")]
+    connection.commit_hook(Some(|| {
+        crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreDispatchBeforeCommit);
+        false
+    }));
+    #[cfg(not(feature = "test-support"))]
+    let _ = connection;
+    let result = operation();
+    #[cfg(feature = "test-support")]
+    connection.commit_hook(None::<fn() -> bool>);
+    result
 }
 
 fn store_error(error: impl std::fmt::Display) -> io::Error {

@@ -33,7 +33,7 @@ required-features = ["test-support"]
 
 [features]
 default = []
-test-support = ["thala-store/test-support"]
+test-support = ["thala-store/test-support", "rusqlite/hooks"]
 replacement-install = []
 
 [dependencies]

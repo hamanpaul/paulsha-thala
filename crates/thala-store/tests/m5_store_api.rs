@@ -6606,3 +6606,88 @@ fn f_f10_store_snapshot_shape_digest_and_rollback() {
     assert_eq!(after, content);
     assert!(facts::witness_check(&conn).unwrap().is_empty());
 }
+
+#[test]
+fn authorization_restore_narrows_open_children_in_the_same_transaction() {
+    use thala_domain::authorization::{
+        AgentModel, AuthorizationExpiryRecord, AuthorizationRestoreKind,
+    };
+    use thala_store::write::{restore_expired_authorization, AuthorizationRestoreOutcome};
+    use thala_testkit::builders::write_expiring_authorization_fixture;
+    let mut parent = parent(
+        "restore-children",
+        Some(allowance(&["research", "other"], 40, 100, 3)),
+        false,
+    );
+    parent.spawn("research").unwrap();
+    parent.spawn("other").unwrap();
+    let research = ClaimId::from("restore-children+research");
+    let other = ClaimId::from("restore-children+other");
+    let extra = AgentModel {
+        harness: "synthetic".into(),
+        model: "temporary".into(),
+    };
+    let mut temporary = parent.facts.authorization.clone();
+    temporary.version = 2;
+    temporary.allowed_agent_models.push(extra.clone());
+    temporary.expiry = Some(AuthorizationExpiryRecord {
+        expires_at_unix: 42,
+        restore: AuthorizationRestoreKind::Version(1),
+    });
+    write_expiring_authorization_fixture(&parent.conn, &parent.facts.claim.id, &temporary).unwrap();
+    for child in [&research, &other] {
+        let (version, mut authorization) = latest_authorization(&parent.conn, child);
+        if child == &other {
+            authorization.allowed_agent_models.push(extra.clone());
+        }
+        authorization.version = version + 1;
+        authorization.expiry = Some(AuthorizationExpiryRecord {
+            expires_at_unix: 42,
+            restore: AuthorizationRestoreKind::WithParent,
+        });
+        write_expiring_authorization_fixture(&parent.conn, child, &authorization).unwrap();
+    }
+    assert_eq!(
+        facts::load_due_authorization_expiries(&parent.conn, 42).unwrap(),
+        vec![(parent.facts.claim.id.clone(), 2)]
+    );
+    let counts = || -> (i64, i64, i64, i64) {
+        parent.conn.query_row("SELECT (SELECT count(*) FROM authorization), (SELECT count(*) FROM scheduling_events), (SELECT count(*) FROM notifications), (SELECT next FROM sequence WHERE name='facts')", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+    };
+    let before = counts();
+    parent.conn.execute_batch("CREATE TEMP TRIGGER fail_child_restore BEFORE INSERT ON authorization WHEN NEW.claim_id = 'restore-children+other' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+    assert!(restore_expired_authorization(&parent.conn, &parent.facts.claim.id, 2, 42).is_err());
+    assert_eq!(counts(), before);
+    parent
+        .conn
+        .execute_batch("DROP TRIGGER fail_child_restore")
+        .unwrap();
+    assert_eq!(
+        restore_expired_authorization(&parent.conn, &parent.facts.claim.id, 2, 42).unwrap(),
+        AuthorizationRestoreOutcome::Restored(3)
+    );
+    let (_, restored_parent) = latest_authorization(&parent.conn, &parent.facts.claim.id);
+    for child in [&research, &other] {
+        let (version, authorization) = latest_authorization(&parent.conn, child);
+        assert_eq!(version, 3);
+        assert!(authorization.expiry.is_none());
+        assert!(!authorization.allowed_agent_models.contains(&extra));
+        assert!(thala_domain::child_claim::authorization_within(
+            &authorization,
+            &restored_parent
+        ));
+        let (event_version, detail): (u32, String) = parent.conn.query_row("SELECT authorization_version, detail_json FROM scheduling_events WHERE kind='authorization_restored' AND claim_id=?1", [child.as_ref()], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(event_version, version);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&detail).unwrap(),
+            serde_json::json!({"expired_version": 2, "parent": parent.facts.claim.id.as_ref(), "parent_version": 3})
+        );
+    }
+    let after = counts();
+    assert_eq!(after.1, before.1 + 3);
+    assert_eq!(
+        restore_expired_authorization(&parent.conn, &parent.facts.claim.id, 2, 42).unwrap(),
+        AuthorizationRestoreOutcome::Unchanged
+    );
+    assert_eq!(counts(), after);
+}

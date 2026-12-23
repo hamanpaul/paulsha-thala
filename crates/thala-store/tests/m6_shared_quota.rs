@@ -55,6 +55,59 @@ fn other_model_quota_blocks_dispatch_without_writes_until_reset() {
 }
 
 #[test]
+fn shared_quota_dispatch_is_scoped_to_supported_harnesses() {
+    for harness in ["claude", "agy", "copilot"] {
+        let (conn, facts, budget) = seeded_m3(4);
+        let now = 1_700_000_000;
+        let quota = SubscriptionAvailability {
+            subscription: harness.into(),
+            agent_model: thala_domain::authorization::AgentModel {
+                harness: harness.into(),
+                model: "other".into(),
+            },
+            weekly_remaining_pct: Some(5),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: Some(now + 100),
+            five_hour_reset_unix: None,
+            observed_unix: Some(now),
+            valid_until_unix: None,
+            weekly_observed_unix: Some(now),
+            five_hour_observed_unix: None,
+        };
+        write::insert_snapshot(
+            &conn,
+            &Snapshot::new(SnapshotKind::Quota, Seq(now), SnapshotBody::Quota(quota)).unwrap(),
+        )
+        .unwrap();
+        let mut record = dispatch_record(&facts, &budget, "scoped-quota", 1);
+        record.job.agent_model.harness = harness.into();
+        let counts = || {
+            ["jobs", "budget_ledger", "subscription_reservations"].map(|table| {
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+            })
+        };
+        let before = counts();
+        let result = write::dispatch_job(&conn, &record, 4, now).unwrap();
+        if harness == "claude" {
+            assert_eq!(result, DispatchOutcome::CapacityFull);
+            assert_eq!(counts(), before);
+            assert_eq!(
+                write::dispatch_job(&conn, &record, 4, now + 100).unwrap(),
+                DispatchOutcome::Dispatched
+            );
+        } else {
+            assert_eq!(result, DispatchOutcome::Dispatched, "{harness}");
+        }
+    }
+}
+
+#[test]
 fn discovery_models_share_latest_quota_and_expire() {
     use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
     use thala_domain::authorization::AgentModel;
@@ -135,6 +188,135 @@ fn discovery_models_share_latest_quota_and_expire() {
     .unwrap();
     assert_eq!(values(2001), vec![Some(60), Some(60)]);
     assert_eq!(values(2001 + 21600), vec![None, None]);
+}
+
+#[test]
+fn shared_quota_changes_selection_and_launch_recheck() {
+    use thala_domain::agent::{
+        launch_recheck_for, DiscoveryRecord, HarnessKind, LoginState, SkillSupport,
+    };
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::job::JobIsolation;
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
+    use thala_domain::resource::AvailabilityDecision;
+    use thala_testkit::builders::facts_git_for_test;
+    let (conn, facts, budget) = seeded_m3(4);
+    let opus = AgentModel {
+        harness: "claude".into(),
+        model: "opus".into(),
+    };
+    let codex = builder_model();
+    let mut authorization = facts.authorization.clone();
+    authorization.version = 2;
+    authorization.allowed_agent_models = vec![opus.clone(), codex.clone()];
+    write::insert_authorization_version(&conn, &facts.claim.id, 2, &authorization).unwrap();
+    let discovery = |harness, models: &[&str]| DiscoveryRecord {
+        harness,
+        cli_present: true,
+        version: None,
+        available_models: models.iter().map(|s| (*s).into()).collect(),
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: Default::default(),
+        observed_unix: 1000,
+        login_failure_valid_until_unix: None,
+        unavailable_reason: None,
+    };
+    write::persist_discovery_batch(
+        &conn,
+        &SnapshotBody::AgentCapability {
+            available: vec![],
+            discovered: vec![
+                discovery(HarnessKind::Claude, &["opus", "sonnet"]),
+                discovery(HarnessKind::Codex, &[&codex.model]),
+            ],
+        },
+        None,
+        1000,
+    )
+    .unwrap();
+    let load = |now| {
+        thala_store::facts::load_claim_facts_with_runtime(&conn, &facts.claim.id, "runtime", now)
+            .unwrap()
+    };
+    let selected = |facts: &thala_domain::facts::ClaimFacts| {
+        let Derivation::Continue(step) = derive_next_step(
+            facts,
+            &facts_git_for_test(facts),
+            &thala_domain::ports::DeterministicFallback,
+        ) else {
+            panic!("claim closed")
+        };
+        step.actions()
+            .iter()
+            .find_map(|action| match action {
+                NextAction::ReadyJob(ready) => Some(ready.agent_model.clone()),
+                _ => None,
+            })
+            .expect("ready")
+    };
+    let initial = load(1000);
+    assert_eq!(selected(&initial), opus);
+    let mut record = dispatch_record(&facts, &budget, "shared-launch", 1);
+    record.job.agent_model = opus.clone();
+    assert_eq!(
+        write::dispatch_job(&conn, &record, 4, 1000).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    let eligible = |now| {
+        launch_recheck_for(
+            &record.job,
+            &load(now),
+            true,
+            true,
+            SkillSupport::Unknown,
+            JobIsolation::UidSeparated,
+            true,
+            true,
+            now,
+        )
+        .agent_model_eligible
+    };
+    assert!(eligible(1000));
+    let quota = SubscriptionAvailability {
+        subscription: "claude".into(),
+        agent_model: AgentModel {
+            harness: "claude".into(),
+            model: "sonnet".into(),
+        },
+        weekly_remaining_pct: Some(5),
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: Some(2000),
+        five_hour_reset_unix: None,
+        observed_unix: Some(1001),
+        valid_until_unix: None,
+        weekly_observed_unix: Some(1001),
+        five_hour_observed_unix: None,
+    };
+    write::insert_snapshot(
+        &conn,
+        &Snapshot::new(SnapshotKind::Quota, Seq(1001), SnapshotBody::Quota(quota)).unwrap(),
+    )
+    .unwrap();
+    assert!(!eligible(1001));
+    let status = thala_store::facts::load_runtime_status(&conn, 1001).unwrap();
+    assert!(status
+        .agents
+        .iter()
+        .any(|a| a.agent_model == opus && a.decision == AvailabilityDecision::SkipToNext));
+    let mut without_ready = load(1001);
+    without_ready.jobs.clear();
+    without_ready.resources.running_jobs_global = 0;
+    without_ready
+        .resources
+        .running_jobs_per_subscription
+        .clear();
+    assert_eq!(selected(&without_ready), codex);
+    assert!(eligible(2000));
 }
 
 #[test]

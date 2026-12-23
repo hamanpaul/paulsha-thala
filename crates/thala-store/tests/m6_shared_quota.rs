@@ -222,3 +222,102 @@ fn other_model_quota_controls_guard_and_slots() {
         }
     }
 }
+
+#[test]
+fn concurrent_models_share_third_models_quota_in_transaction() {
+    use std::sync::{Arc, Barrier};
+    use thala_domain::ids::NonEmptyString;
+    use thala_domain::persona::Persona;
+    use thala_domain::scheduling::{ProfileNameKind, SchedulingPolicyRecord};
+    let (conn, facts, budget) = seeded_m3(4);
+    let mut policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    policy.subscriptions.get_mut("codex").unwrap().max_used_pct = Some(95);
+    write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
+    write::activate_scheduling_policy(
+        &conn,
+        &policy.revision,
+        ProfileNameKind::Fast,
+        None,
+        &NonEmptyString::new("測試").unwrap(),
+        2,
+    )
+    .unwrap();
+    let now = 1_700_000_000;
+    let mut third = builder_model();
+    third.model = "third".into();
+    let quota = SubscriptionAvailability {
+        subscription: "codex".into(),
+        agent_model: third,
+        weekly_remaining_pct: Some(15),
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: Some(now + 1000),
+        five_hour_reset_unix: None,
+        observed_unix: Some(now),
+        valid_until_unix: None,
+        weekly_observed_unix: Some(now),
+        five_hour_observed_unix: None,
+    };
+    write::insert_snapshot(
+        &conn,
+        &Snapshot::new(SnapshotKind::Quota, Seq(now), SnapshotBody::Quota(quota)).unwrap(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+        .unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|index| {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            let mut record = dispatch_record(&facts, &budget, &format!("shared-race-{index}"), 1);
+            record.job.agent_model.model = format!("model-{index}");
+            std::thread::spawn(move || {
+                let conn = thala_store::connection::open_path(&path).unwrap();
+                let pct = [(Persona::Builder, 5)].into_iter().collect();
+                barrier.wait();
+                write::dispatch_job_with_reservations_and_trace(
+                    &conn,
+                    &record,
+                    4,
+                    now,
+                    None,
+                    None,
+                    None,
+                    &pct,
+                    None,
+                    None,
+                    &Default::default(),
+                )
+                .unwrap()
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| **r == DispatchOutcome::Dispatched)
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| **r == DispatchOutcome::CapacityFull)
+            .count(),
+        1
+    );
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    for table in ["jobs", "subscription_reservations"] {
+        let count: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+}

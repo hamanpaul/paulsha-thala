@@ -4841,25 +4841,27 @@ mod tests {
             assert_eq!(previous.login, LoginState::LoggedOut);
             assert!(thala_domain::agent::is_login_required(previous));
             assert_eq!(previous.login_failure_valid_until_unix, None);
-            let fresh = crate::discovery::empty_discovery(harness);
-            let mut merged = thala_domain::agent::merge_discovery(Some(previous), fresh, 5000);
-            thala_domain::agent::preserve_login_required(Some(previous), &mut merged, false);
-            assert_eq!(merged.login, LoginState::LoggedOut);
-            assert!(thala_domain::agent::is_login_required(&merged));
-            for cleared in [false, true] {
-                let mut fresh = crate::discovery::empty_discovery(harness);
-                fresh.login = LoginState::LoggedIn;
-                let mut merged = thala_domain::agent::merge_discovery(Some(previous), fresh, 5000);
-                thala_domain::agent::preserve_login_required(Some(previous), &mut merged, cleared);
-                assert_eq!(thala_domain::agent::is_login_required(&merged), !cleared);
-                assert_eq!(
-                    merged.login,
-                    if cleared {
-                        LoginState::LoggedIn
-                    } else {
-                        LoginState::LoggedOut
-                    }
-                );
+            for login in [LoginState::Unknown, LoginState::LoggedIn] {
+                for cleared in [false, true] {
+                    let mut fresh = crate::discovery::empty_discovery(harness);
+                    fresh.login = login;
+                    let mut merged =
+                        thala_domain::agent::merge_discovery(Some(previous), fresh, 5000);
+                    thala_domain::agent::preserve_login_required(
+                        Some(previous),
+                        &mut merged,
+                        cleared,
+                    );
+                    assert_eq!(thala_domain::agent::is_login_required(&merged), !cleared);
+                    assert_eq!(
+                        merged.login,
+                        if cleared {
+                            login
+                        } else {
+                            LoginState::LoggedOut
+                        }
+                    );
+                }
             }
         }
     }

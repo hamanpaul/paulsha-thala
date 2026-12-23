@@ -126,3 +126,89 @@ fn policy_history_respects_boundaries_and_sequence() {
     let view = facts::load_daily_summary(&conn, 100, 200, b).unwrap();
     assert_eq!(view.policy_changes.len(), 1);
 }
+
+#[test]
+fn harvested_job_appears_at_its_usage_sequence() {
+    use common::m3::{dispatch_record, seeded_m3};
+    use thala_domain::budget::{LedgerEntry, LedgerKind, SettlementKey, Units};
+    use thala_domain::ids::LedgerEntryId;
+    use thala_domain::job::{
+        JobIsolation, JobOutcome, JobResult, JobResultBinding, RuntimeEnvelope,
+    };
+    use thala_store::write::{
+        begin_launch, dispatch_job, harvest_job_result, launch_job, HarvestRecord,
+    };
+    let (conn, claim, budget) = seeded_m3(2);
+    let dispatch = dispatch_record(&claim, &budget, "daily-harvest", 1);
+    dispatch_job(&conn, &dispatch, 8, 10).unwrap();
+    begin_launch(&conn, &dispatch.job.r#ref, JobIsolation::UidSeparated).unwrap();
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "daily-runtime".into(),
+        pid: 201,
+        process_start_time: 202,
+        process_group_id: 203,
+        nonce: "daily-nonce".into(),
+    };
+    launch_job(&conn, &dispatch.job.r#ref, &envelope, 12).unwrap();
+    let before = facts::load_current_facts_seq(&conn).unwrap();
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: dispatch.job.r#ref.clone(),
+            stage_contract_digest: dispatch.job.stage_contract_digest,
+            input_manifest_digest: dispatch.job.input.digest(),
+            runtime_instance_id: envelope.runtime_instance_id,
+            resolved_agent_model: dispatch.job.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"status":"ok"}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(0),
+        terminal_exit: Some(0),
+    };
+    let settle = LedgerEntry {
+        id: LedgerEntryId::from("daily-settle"),
+        budget: budget.id.clone(),
+        reservation: dispatch.job.reservation.clone(),
+        kind: LedgerKind::Settle,
+        amount: Units(2),
+        job: Some(dispatch.job.r#ref.clone()),
+        settlement_key: Some(SettlementKey::new("daily-harvest:1:terminal")),
+        seq: Seq(0),
+    };
+    let release = LedgerEntry {
+        id: LedgerEntryId::from("daily-release"),
+        budget: budget.id,
+        reservation: dispatch.job.reservation.clone(),
+        kind: LedgerKind::Release,
+        amount: Units(8),
+        job: None,
+        settlement_key: None,
+        seq: Seq(0),
+    };
+    let record = HarvestRecord {
+        job: dispatch.job.r#ref,
+        result,
+        isolation: JobIsolation::UidSeparated,
+        candidate: None,
+        evidence: None,
+        settle: Some(settle),
+        release: Some(release),
+        quota: None,
+        quality: None,
+    };
+    harvest_job_result(&conn, &record, 20).unwrap();
+    let after = facts::load_current_facts_seq(&conn).unwrap();
+    assert!(facts::load_daily_summary(&conn, 0, i64::MAX, before)
+        .unwrap()
+        .usage
+        .is_empty());
+    assert_eq!(
+        facts::load_daily_summary(&conn, 0, i64::MAX, after)
+            .unwrap()
+            .usage[0]
+            .attempts,
+        1
+    );
+}

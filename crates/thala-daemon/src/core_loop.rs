@@ -12495,3 +12495,80 @@ mod reselect_tests {
         assert_eq!(job_rows(&connection), vec![(old_ref.job.to_string(), 1, 0)]);
     }
 }
+
+#[cfg(test)]
+mod authorization_restore_tests {
+    use super::tests::{m4_fixture_config, m4_ship_fixture};
+    use super::*;
+    use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+    use thala_testkit::builders::write_expiring_authorization_fixture;
+
+    #[test]
+    fn tick_restores_before_deriving_and_retries_after_release_switch() {
+        let (mut fixture, connection, facts, _) = m4_ship_fixture();
+        let config = m4_fixture_config(&fixture, &facts);
+        let mut authorization = facts.authorization.clone();
+        authorization.version = 2;
+        authorization.expiry = Some(AuthorizationExpiryRecord {
+            expires_at_unix: 4_000_000_000,
+            restore: AuthorizationRestoreKind::Version(1),
+        });
+        write_expiring_authorization_fixture(&connection, &facts.claim.id, &authorization).unwrap();
+        let mut tick = || {
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut TargetTipWatch::default(),
+            )
+            .unwrap()
+        };
+        tick();
+        assert_eq!(
+            thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+                .unwrap()
+                .authorization_latest_version,
+            2
+        );
+        authorization.version = 3;
+        authorization.expiry.as_mut().unwrap().expires_at_unix = 1;
+        write_expiring_authorization_fixture(&connection, &facts.claim.id, &authorization).unwrap();
+        crate::gates::set_gate(&connection, "ReleaseSwitch", true).unwrap();
+        tick();
+        assert_eq!(
+            thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+                .unwrap()
+                .authorization_latest_version,
+            3
+        );
+        crate::gates::set_gate(&connection, "ReleaseSwitch", false).unwrap();
+        tick();
+        assert_eq!(
+            thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+                .unwrap()
+                .authorization_latest_version,
+            4
+        );
+        let (event_seq, count): (u64, u64) = connection.query_row("SELECT max(recorded_seq), count(*) FROM scheduling_events WHERE kind='authorization_restored'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(count, 1);
+        let derived_seq: u64 = connection
+            .query_row(
+                "SELECT facts_seq FROM derived_views WHERE claim_id=?1",
+                [facts.claim.id.as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(derived_seq >= event_seq);
+        tick();
+        let count: u64 = connection
+            .query_row(
+                "SELECT count(*) FROM scheduling_events WHERE kind='authorization_restored'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+}

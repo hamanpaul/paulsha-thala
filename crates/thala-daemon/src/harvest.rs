@@ -3367,6 +3367,13 @@ fn codex_windows_from_limits(
     limits: &serde_json::Value,
     observed_unix: u64,
 ) -> Vec<QuotaWindowRecord> {
+    if limits
+        .get("limit_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| id != "codex")
+    {
+        return Vec::new();
+    }
     let mut records = Vec::new();
     for key in ["primary", "secondary"] {
         let Some(window) = limits.get(key).filter(|value| value.is_object()) else {
@@ -6150,6 +6157,23 @@ mod tests {
         serde_json::json!({"type": "token_count", "rate_limits": rate_limits})
             .to_string()
             .into_bytes()
+    }
+
+    #[test]
+    fn shared_quota_codex_limit_id_filters_other_limits() {
+        let samples = d3_fixture("codex");
+        let mut limits = samples["rate_limits_variants"][0].clone();
+        assert_eq!(codex_windows_from_limits(&limits, 100).len(), 1);
+        limits["limit_id"] = serde_json::Value::Null;
+        assert_eq!(codex_windows_from_limits(&limits, 100).len(), 1);
+        limits.as_object_mut().unwrap().remove("limit_id");
+        assert_eq!(codex_windows_from_limits(&limits, 100).len(), 1);
+        for id in ["premium", "other"] {
+            limits["limit_id"] = serde_json::json!(id);
+            assert!(codex_windows_from_limits(&limits, 100).is_empty());
+        }
+        let stdout = serde_json::json!({"type":"rate_limit_event", "rate_limit_info":{"unifiedWindows":{"other":{"utilization":1.0}}}}).to_string();
+        assert!(quota_windows_from_stdout("claude", stdout.as_bytes(), 100).is_empty());
     }
 
     #[test]

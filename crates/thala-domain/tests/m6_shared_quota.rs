@@ -44,3 +44,64 @@ fn shares_latest_before_expiry_in_either_order() {
         }
     }
 }
+
+#[test]
+fn latest_and_ties_are_order_independent() {
+    for reverse in [false, true] {
+        let mut a = row("a", Some(65), Some(100));
+        a.five_hour_observed_unix = Some(90);
+        a.five_hour_reset_unix = Some(180);
+        let mut b = row("b", Some(5), Some(100));
+        b.five_hour_observed_unix = Some(90);
+        b.five_hour_exhausted = true;
+        b.five_hour_reset_unix = Some(180);
+        b.rate_limited_retry_after_secs = Some(20);
+        let mut rows = vec![a, b, row("c", None, Some(100))];
+        if reverse {
+            rows.reverse();
+        }
+        share_subscription_quota(&mut rows);
+        for item in &rows {
+            assert_eq!(item.weekly_remaining_pct, Some(5));
+            assert!(item.five_hour_exhausted);
+            assert!(!merge_quota_windows(item, &[], 180, 21600).five_hour_exhausted);
+            assert_eq!(
+                item.rate_limited_retry_after_secs,
+                (item.agent_model.model == "b").then_some(20)
+            );
+        }
+        let mut newer = row("new", None, Some(101));
+        newer.weekly_reset_unix = None;
+        rows.push(newer);
+        share_subscription_quota(&mut rows);
+        assert!(rows.iter().all(|r| r.weekly_remaining_pct.is_none()));
+    }
+}
+
+#[test]
+fn legacy_observations_expire_and_other_harnesses_stay_separate() {
+    for reverse in [false, true] {
+        let mut legacy = row("legacy", Some(5), None);
+        legacy.observed_unix = Some(100);
+        legacy.five_hour_exhausted = true;
+        let mut agy = row("agy", Some(80), Some(200));
+        agy.agent_model.harness = "agy".into();
+        let original = agy.clone();
+        let mut rows = vec![legacy, row("other", None, None), agy];
+        if reverse {
+            rows.reverse();
+        }
+        share_subscription_quota(&mut rows);
+        assert_eq!(
+            rows.iter().find(|r| r.agent_model.model == "agy"),
+            Some(&original)
+        );
+        let other = rows
+            .iter()
+            .find(|r| r.agent_model.model == "other")
+            .unwrap();
+        assert_eq!(other.weekly_remaining_pct, Some(5));
+        assert!(other.five_hour_exhausted);
+        assert!(!merge_quota_windows(other, &[], 3700, 21600).five_hour_exhausted);
+    }
+}

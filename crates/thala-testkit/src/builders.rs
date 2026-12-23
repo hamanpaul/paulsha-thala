@@ -53,7 +53,10 @@ use thala_domain::worktree::WorktreeRecord;
 
 #[path = "fixture_writer.rs"]
 pub mod fixture_writer;
-pub use fixture_writer::{write_claim_facts_fixture, write_claim_facts_fixture_with_gate_records};
+pub use fixture_writer::{
+    write_claim_facts_fixture, write_claim_facts_fixture_with_gate_records,
+    write_expiring_authorization_fixture,
+};
 
 const REPO: &str = "repo";
 const BRANCH: &str = "main";

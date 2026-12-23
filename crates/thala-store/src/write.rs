@@ -2299,7 +2299,7 @@ fn insert_authorization_version_tx(
     authorization
         .validate()
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
-    // 尚未實作到期還原交易，避免暫時授權永久生效；交易完成時移除此檢查。
+    // 取消判定與啟動中 attempt 的處理完成前，拒絕帶到期條件的授權。
     if authorization.expiry.is_some() {
         return Err(m5::refused("到期還原尚未支援"));
     }

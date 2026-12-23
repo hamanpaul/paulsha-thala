@@ -383,6 +383,21 @@ fn run_tick(
     )
 }
 
+fn restore_expired_authorizations(connection: &Connection, now: u64) -> io::Result<()> {
+    let due = thala_store::facts::load_due_authorization_expiries(connection, now)
+        .map_err(store_error)?;
+    for (claim, version) in due {
+        match thala_store::write::restore_expired_authorization(connection, &claim, version, now) {
+            Ok(_) | Err(thala_store::connection::StoreError::ReleaseSwitchInProgress) => {}
+            Err(error) => eprintln!(
+                "還原 claim {} 的授權版本 {} 失敗：{}",
+                claim, version, error
+            ),
+        }
+    }
+    Ok(())
+}
+
 fn run_tick_with_timing(
     connection: &Connection,
     config: &DaemonConfig,
@@ -398,6 +413,7 @@ fn run_tick_with_timing(
     // Elapsed cooling can cross the trial threshold without a new terminal.
     // Reconcile persisted history before processing any claim this tick.
     crate::harvest::suspend_after_throttle(connection, config, now).map_err(store_error)?;
+    restore_expired_authorizations(connection, now)?;
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
     // A claim that closed no longer needs its unreadable-tip state; dropping it here keeps the
     // set bounded by open claims and lets a reopened-then-unreadable claim print again.

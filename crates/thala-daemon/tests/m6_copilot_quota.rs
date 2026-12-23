@@ -64,6 +64,10 @@ cat '{}'
         .unwrap()
     };
     let first = run();
+    let invocations = common::discovery::argv_log(&runtime).unwrap();
+    assert_eq!(invocations.len(), 1);
+    assert_eq!(invocations[0]["harness"], "copilot");
+    assert_eq!(invocations[0]["argv"], serde_json::json!(["--version"]));
     assert!(first.quota_readable);
     assert!(first.signals.contains(&DiscoverySignalKind::FreeQuota));
     let windows = thala_daemon::discovery::free_quota_windows(&first);

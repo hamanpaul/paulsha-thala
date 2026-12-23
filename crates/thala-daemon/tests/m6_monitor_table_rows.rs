@@ -205,6 +205,11 @@ fn raw_requests_reject_invalid_inputs_and_keep_connection() {
         page,
         json!({"table_rows":{"table":"sample","columns":["job","attempt","body"],"rows":[{"rowid":3,"values":["j",3,null]},{"rowid":2,"values":["j",2,"x"]},{"rowid":1,"values":["j",1,null]}]}})
     );
+    let selected = send(
+        json!({"query":"table_rows","table":"sample","filter":{"job":"j","attempt":2},"limit":10}),
+    );
+    assert_eq!(selected["table_rows"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["table_rows"]["rows"][0]["rowid"], 2);
     for table in [
         "missing",
         "Sample",
@@ -264,12 +269,14 @@ fn large_pages_and_oversized_escaped_row_make_progress() {
     db.execute_batch("CREATE TABLE large_rows (body, other);")
         .unwrap();
     let medium = "m".repeat(1_500_000);
-    for _ in 0..3 {
+    for _ in 0..2 {
         db.execute("INSERT INTO large_rows VALUES (?1, 'ok')", [&medium])
             .unwrap();
     }
     let huge = "\n".repeat(2_200_000);
     db.execute("INSERT INTO large_rows VALUES (?1, 'ok')", [&huge])
+        .unwrap();
+    db.execute("INSERT INTO large_rows VALUES (?1, 'ok')", [&medium])
         .unwrap();
     let _server = fixture.start_server();
     let mut stream = UnixStream::connect(&fixture.runtime.paths.monitor_endpoint).unwrap();
@@ -289,7 +296,7 @@ fn large_pages_and_oversized_escaped_row_make_progress() {
         for row in rows {
             let id = row["rowid"].as_i64().unwrap();
             ids.push(id);
-            if id == 4 {
+            if id == 3 {
                 assert_eq!(row["omitted"], json!(["body"]));
                 assert!(row["values"][0].is_null());
             }

@@ -6757,6 +6757,70 @@ mod tests {
         include!("../tests/common/m4_wp7.rs");
 
         #[test]
+        fn shared_quota_harvest_uses_other_models_observation() {
+            for harness in ["claude", "agy"] {
+                let (root, connection, config, job, launch) = fixture(harness);
+                let mut other = quota_base(harness);
+                other.agent_model.model = "other".into();
+                other.weekly_remaining_pct = Some(65);
+                other.weekly_reset_unix = Some(100000);
+                other.observed_unix = Some(2000);
+                other.weekly_observed_unix = Some(2000);
+                thala_store::write::insert_snapshot(
+                    &connection,
+                    &thala_domain::snapshot::Snapshot::new(
+                        SnapshotKind::Quota,
+                        Seq(2000),
+                        SnapshotBody::Quota(other),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                let dir = root.path().join("job-wp7-collect@1");
+                forward_wrapper_quota(&dir, &launch, 1000);
+                let samples: serde_json::Value = serde_json::from_str(include_str!(
+                    "../tests/fixtures/m4_wp7/claude-stream-samples.json"
+                ))
+                .unwrap();
+                let mut event = samples["events"][0]["event"].clone();
+                event["rate_limit_info"]["unifiedWindows"]["seven_day"]["utilization"] =
+                    0.95.into();
+                event["rate_limit_info"]["unifiedWindows"]["seven_day"]["resetsAt"] = 100000.into();
+                fs::write(dir.join("stdout.log"), serde_json::to_vec(&event).unwrap()).unwrap();
+                collect(&connection, &config, &job, 4000);
+                let facts = thala_store::facts::load_claim_facts_with_runtime(
+                    &connection,
+                    &job.claim,
+                    "wp7-runtime",
+                    4000,
+                )
+                .unwrap();
+                let rows: Vec<_> = facts
+                    .resources
+                    .subscriptions
+                    .iter()
+                    .filter(|r| r.subscription == harness)
+                    .collect();
+                let other = rows
+                    .iter()
+                    .find(|r| r.agent_model.model == "other")
+                    .unwrap();
+                assert_eq!(
+                    other.weekly_remaining_pct,
+                    Some(if harness == "claude" { 5 } else { 65 })
+                );
+                if harness == "claude" {
+                    let current = rows
+                        .iter()
+                        .find(|r| r.agent_model == job.agent_model)
+                        .unwrap();
+                    assert_eq!(current.weekly_remaining_pct, Some(5));
+                    assert_eq!(current.weekly_observed_unix, Some(2000));
+                }
+            }
+        }
+
+        #[test]
         fn local_leased_harvest_waits_for_root_digest() {
             let (root, connection, config, job, mut launch) = fixture("codex");
             let worktree = root.path().join("worktree");

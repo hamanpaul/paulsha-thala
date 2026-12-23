@@ -808,13 +808,22 @@ mod tests {
                 proptest::option::of(0u64..1000),
                 proptest::option::of(any::<u8>()),
                 0u8..8,
+                proptest::option::of(1u64..1000),
             ),
         )
             .prop_map(|(numbers, flags, rest)| {
                 let (retry, adversarial, git_mask, global, per_sub) = numbers;
                 let (api, independence, cancel, plan_review, same_uid) = flags;
-                let (blocked, freeze, model_mask) = rest;
+                let (blocked, freeze, model_mask, expiry) = rest;
                 let mut auth = crate::facts::tests::test_claim_facts().authorization;
+                auth.version = 2;
+                auth.expiry =
+                    expiry.map(
+                        |expires_at_unix| crate::authorization::AuthorizationExpiryRecord {
+                            expires_at_unix,
+                            restore: crate::authorization::AuthorizationRestoreKind::Version(1),
+                        },
+                    );
                 auth.retry_limit = retry;
                 auth.adversarial_review_limit = adversarial;
                 auth.allowed_git_operations = ALL_GIT
@@ -868,6 +877,7 @@ mod tests {
             ] {
                 prop_assert!(!child.allowed_git_operations.contains(&forbidden));
             }
+            prop_assert_eq!(child.expiry.as_ref().map(|e| (e.expires_at_unix, e.restore)), parent.expiry.as_ref().map(|e| (e.expires_at_unix, crate::authorization::AuthorizationRestoreKind::WithParent)));
             prop_assert_eq!(child.measurement_freeze, parent.measurement_freeze);
             prop_assert_eq!(child.child_claim_allowance.clone(), None);
             prop_assert_eq!(child.max_concurrent_jobs_global, parent.max_concurrent_jobs_global);
@@ -896,6 +906,7 @@ mod tests {
             prop_assert!(next.retry_limit <= child.retry_limit);
             prop_assert!(next.allowed_git_operations.is_subset(&child.allowed_git_operations));
             prop_assert!(next.max_concurrent_jobs_global <= child.max_concurrent_jobs_global);
+            prop_assert_eq!(next.expiry.as_ref().map(|e| (e.expires_at_unix, e.restore)), parent_new.expiry.as_ref().map(|e| (e.expires_at_unix, crate::authorization::AuthorizationRestoreKind::WithParent)));
             prop_assert_eq!(next.measurement_freeze, parent_new.measurement_freeze);
         }
     }

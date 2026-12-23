@@ -772,6 +772,8 @@ pub enum DomainError {
     BudgetScopeOwnerMismatch,
     #[error("agent＋model 清單含重複項")]
     DuplicateAgentModel,
+    #[error("授權的到期時間或還原版本不合法")]
+    AuthorizationExpiryInvalid,
     #[error("candidate 驗收檢查未全部通過")]
     CandidateChecksInvalid,
     #[error("builder 不可自行產生 evidence")]

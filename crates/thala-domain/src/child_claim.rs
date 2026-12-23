@@ -145,6 +145,16 @@ fn child_git_operations(parent: &BTreeSet<GitOperationKind>) -> BTreeSet<GitOper
         .collect()
 }
 
+fn child_expiry(parent: &Authorization) -> Option<crate::authorization::AuthorizationExpiryRecord> {
+    parent
+        .expiry
+        .as_ref()
+        .map(|expiry| crate::authorization::AuthorizationExpiryRecord {
+            expires_at_unix: expiry.expires_at_unix,
+            restore: crate::authorization::AuthorizationRestoreKind::WithParent,
+        })
+}
+
 /// 子授權＝父授權逐欄收窄（規格 §4.3a、§11.2 第 3 點）。父授權缺 allowance → Err(AuthorizationNotDerivable)。
 pub fn derive_child_authorization(
     parent: &Authorization,
@@ -156,6 +166,7 @@ pub fn derive_child_authorization(
         version: 1,
         allowed_git_operations: child_git_operations(&parent.allowed_git_operations),
         child_claim_allowance: None,
+        expiry: child_expiry(parent),
         ..parent.clone()
     };
     if authorization_within(&child, parent) {
@@ -192,6 +203,7 @@ pub fn authorization_within(child: &Authorization, parent: &Authorization) -> bo
         && (!child.same_uid_opt_in || parent.same_uid_opt_in)
         && child.measurement_freeze == parent.measurement_freeze
         && child.child_claim_allowance.is_none()
+        && child.expiry == child_expiry(parent)
 }
 
 /// spec_template 套用佔位符（值以 JSON 字串內容轉義）後須解析為合法 Spec。
@@ -352,6 +364,7 @@ pub fn rederive_child_authorization(
         same_uid_opt_in: child_current.same_uid_opt_in && parent_new.same_uid_opt_in,
         measurement_freeze: parent_new.measurement_freeze,
         child_claim_allowance: None,
+        expiry: child_expiry(parent_new),
     }
 }
 

@@ -613,6 +613,8 @@ D6 的恢復應綁定憑證更新。可沿用既有 fingerprint 與重新 discov
 
 不得讓自動還原覆蓋 owner 後來的授權。
 
+授權可選填 `expiry`，形狀為 `{"expires_at_unix":1800000000,"restore":{"version":1}}`；子授權的到期時間等於父授權，且 `restore` 為 `"with_parent"`。到期還原交易完成前，store 拒絕帶有 `expiry` 的授權。
+
 必須同時修改既有取消入口。目前 `cancel_targets` 直接用最新授權的 `cancel_running_on_tighten` 與模型名單，無法辨認自動到期。依據：[取消判定](crates/thala-domain/src/agent.rs:1033)、`crates/thala-daemon/src/core_loop.rs:489–535`。
 
 處理規則：

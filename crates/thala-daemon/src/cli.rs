@@ -720,6 +720,7 @@ pub(crate) fn smoke_submit_record(
             same_uid_opt_in,
             measurement_freeze: None,
             child_claim_allowance: None,
+            expiry: None,
         },
         budget,
         workflow: WorkflowKind::SatisfyUntilDone,
@@ -932,7 +933,7 @@ fn revise_authorization(
         serde_json::from_value(input).map_err(|_| CliError::Input("授權格式錯誤"))?;
     authorization
         .validate()
-        .map_err(|_| CliError::Input("授權含有重複的 agent model"))?;
+        .map_err(|_| CliError::Input("授權內容不合法：agent model 重複，或到期條件無效"))?;
     let connection = open_checked_state(config)?;
     let current_version: Option<u32> = connection
         .query_row(
@@ -955,7 +956,7 @@ fn revise_authorization(
         authorization.version,
         &authorization,
     )
-    .map_err(map_business_write_error)?;
+    .map_err(map_submit_write_error)?;
     if text {
         Ok(format!("已提交 claim {claim} 的授權修訂"))
     } else {

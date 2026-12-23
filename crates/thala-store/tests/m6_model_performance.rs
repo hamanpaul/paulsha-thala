@@ -123,3 +123,45 @@ fn first_accepted_gate_and_review_per_stage_use_sequence_and_ship_source() {
         (1, 1, 0)
     );
 }
+
+#[test]
+fn roles_count_results_outputs_and_missing_separately() {
+    let conn = common::seeded();
+    conn.execute_batch(r#"
+      UPDATE jobs SET state='launched' WHERE job_id='job-1';
+      INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,state,created_seq)
+      SELECT 'planner',1,claim_id,'plan','planner','alpha','a',shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,'rp','launched',created_seq FROM jobs WHERE job_id='job-1';
+      INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,state,created_seq)
+      SELECT 'review',1,claim_id,'review','reviewer','alpha','a',shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,'rr','launched',created_seq FROM jobs WHERE job_id='job-1';
+      INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,state,created_seq)
+      SELECT 'local',1,claim_id,'gate','reviewer','local','gate',shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,'rg','launched',created_seq FROM jobs WHERE job_id='job-1';
+      INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,acceptance) VALUES('planner',1,20,'{}','completed','applied');
+      INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,acceptance) VALUES('review',1,21,'{}','completed','history_only');
+      INSERT INTO evidence(evidence_id,claim_id,subject_kind,subject_id,producer_kind,review_round,origin_job_id,origin_attempt,criteria_json,required_surfaces_json,verdict,provenance_json,accepted,created_seq,accepted_seq)
+      VALUES('plan-review','claim-1','plan','plan-1','reviewer',1,'review',1,'[]','{}','pass','{}',1,22,23);
+    "#).unwrap();
+    let summary = thala_store::facts::load_model_performance(&conn).unwrap();
+    assert_eq!(summary.models.len(), 2);
+    let alpha = &summary.models[0];
+    assert_eq!((&*alpha.harness, &*alpha.model), ("alpha", "a"));
+    assert_eq!(
+        (
+            alpha.planner_progress.numerator,
+            alpha.planner_progress.denominator,
+            alpha.planner_progress.missing
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        (
+            alpha.reviewer_progress.numerator,
+            alpha.reviewer_progress.denominator,
+            alpha.reviewer_progress.missing
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        (&*summary.models[1].harness, &*summary.models[1].model),
+        ("codex", "model-x")
+    );
+}

@@ -53,3 +53,86 @@ fn other_model_quota_blocks_dispatch_without_writes_until_reset() {
         DispatchOutcome::Dispatched
     );
 }
+
+#[test]
+fn discovery_models_share_latest_quota_and_expire() {
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::authorization::AgentModel;
+    use thala_store::facts::load_claim_facts_with_runtime;
+    let (conn, facts, _) = seeded_m3(4);
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Claude,
+        cli_present: true,
+        version: None,
+        available_models: vec!["sonnet".into(), "opus".into()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: Default::default(),
+        observed_unix: 1000,
+        login_failure_valid_until_unix: None,
+        unavailable_reason: None,
+    };
+    write::persist_discovery_batch(
+        &conn,
+        &SnapshotBody::AgentCapability {
+            available: vec![],
+            discovered: vec![discovery],
+        },
+        None,
+        1000,
+    )
+    .unwrap();
+    let mut quota = SubscriptionAvailability {
+        subscription: "claude".into(),
+        agent_model: AgentModel {
+            harness: "claude".into(),
+            model: "sonnet".into(),
+        },
+        weekly_remaining_pct: Some(5),
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: Some(2000),
+        five_hour_reset_unix: None,
+        observed_unix: Some(1000),
+        valid_until_unix: None,
+        weekly_observed_unix: Some(1000),
+        five_hour_observed_unix: None,
+    };
+    write::insert_snapshot(
+        &conn,
+        &Snapshot::new(
+            SnapshotKind::Quota,
+            Seq(1000),
+            SnapshotBody::Quota(quota.clone()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let values = |now| {
+        let loaded = load_claim_facts_with_runtime(&conn, &facts.claim.id, "runtime", now).unwrap();
+        loaded
+            .resources
+            .subscriptions
+            .into_iter()
+            .filter(|r| r.subscription == "claude")
+            .map(|r| r.weekly_remaining_pct)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values(1999), vec![Some(5), Some(5)]);
+    assert_eq!(values(2000), vec![None, None]);
+    quota.agent_model.model = "opus".into();
+    quota.weekly_remaining_pct = Some(60);
+    quota.weekly_reset_unix = Some(100_000);
+    quota.weekly_observed_unix = Some(2001);
+    quota.observed_unix = Some(2001);
+    write::insert_snapshot(
+        &conn,
+        &Snapshot::new(SnapshotKind::Quota, Seq(2001), SnapshotBody::Quota(quota)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(values(2001), vec![Some(60), Some(60)]);
+    assert_eq!(values(2001 + 21600), vec![None, None]);
+}

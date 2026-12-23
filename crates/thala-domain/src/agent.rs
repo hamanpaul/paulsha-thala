@@ -230,7 +230,10 @@ pub struct DiscoveryRecord {
 }
 
 pub fn supports_login_required(harness: HarnessKind) -> bool {
-    matches!(harness, HarnessKind::Codex | HarnessKind::Claude)
+    matches!(
+        harness,
+        HarnessKind::Codex | HarnessKind::Claude | HarnessKind::Agy | HarnessKind::Copilot
+    )
 }
 
 pub fn is_login_required(record: &DiscoveryRecord) -> bool {
@@ -1382,7 +1385,13 @@ mod login_required_tests {
         ] {
             assert_eq!(
                 supports_login_required(harness),
-                matches!(harness, HarnessKind::Codex | HarnessKind::Claude)
+                matches!(
+                    harness,
+                    HarnessKind::Codex
+                        | HarnessKind::Claude
+                        | HarnessKind::Agy
+                        | HarnessKind::Copilot
+                )
             );
             let mut item = record(harness, LoginState::LoggedIn);
             let before = item.clone();

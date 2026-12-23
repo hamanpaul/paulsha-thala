@@ -423,3 +423,53 @@ fn discovery_records_each_actual_copilot_version() {
         assert_eq!(record.version.as_deref(), Some(version));
     }
 }
+
+#[test]
+fn copilot_login_required_markers_distinguish_owner_disabled() {
+    use std::fs;
+    use thala_daemon::agents::adapter_for;
+    use thala_domain::agent::{classify_failure, HarnessFailureFacts};
+    use thala_domain::job::{FailureClass, Recovery};
+    let table =
+        load_harness_command_table(concat!(env!("CARGO_MANIFEST_DIR"), "/harness/copilot.json"))
+            .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    for message in [
+        "copilot is disabled by the owner for this month (blocked: non-interactive)",
+        "disabled by the owner",
+        "blocked: non-interactive",
+        "not authenticated",
+    ] {
+        for stdout in [false, true] {
+            let out = root.path().join("out");
+            let err = root.path().join("err");
+            let payload = root.path().join("payload");
+            fs::write(&out, if stdout { message } else { "" }).unwrap();
+            fs::write(&err, if stdout { "" } else { message }).unwrap();
+            fs::write(&payload, "{}").unwrap();
+            let result = adapter_for(HarnessKind::Copilot, false, &table)
+                .unwrap()
+                .collect(
+                    out.to_str().unwrap(),
+                    err.to_str().unwrap(),
+                    payload.to_str().unwrap(),
+                );
+            let class = classify_failure(&HarnessFailureFacts {
+                exit_code: Some(77),
+                timed_out: false,
+                killed_without_terminal: false,
+                markers: result.failure_markers,
+            })
+            .unwrap();
+            assert_eq!(
+                class,
+                if message == "not authenticated" {
+                    FailureClass::Auth
+                } else {
+                    FailureClass::ExecutorConfig
+                }
+            );
+            assert_eq!(class.recovery(), Recovery::Blocked);
+        }
+    }
+}

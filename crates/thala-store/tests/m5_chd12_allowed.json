@@ -2,6 +2,21 @@
   "baseline": "e5a90d9",
   "entries": [
     {
+      "path": "crates/thala-daemon/tests/discovery.rs",
+      "unit": "s7_6_known_failure_marker_examples_are_classified",
+      "candidate_path": "crates/thala-daemon/tests/discovery.rs",
+      "candidate_unit": "s7_6_known_failure_marker_examples_are_classified",
+      "kinds": [
+        "expectation"
+      ],
+      "authorization": {
+        "source": "ruling",
+        "locator": "authorized_by=dogfood-b1-b0authd 卡片（主控）；WP-b0 71351e902105153ddd8f90f2cc0a0f5fea30e58b；collection=[[[[\"crates/thala-daemon/tests/discovery.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/discovery.rs\",\"inner\",\"\",[\"#![cfg(feature=\\\"test-support\\\")]\"]]]],[[[\"crates/thala-daemon/tests/discovery.rs\",\"root\",\"\",[]],[\"crates/thala-daemon/tests/discovery.rs\",\"inner\",\"\",[\"#![cfg(feature=\\\"test-support\\\")]\"]]]]]"
+      },
+      "before_tokens": "# [ test ] fn s7_6_known_failure_marker_examples_are_classified ( ) { let runtime = TestRuntime : : new ( ) . unwrap ( ) ; let cases = [ ( HarnessKind : : Codex , \"sandbox panic\" , FailureMarker : : SandboxDenied , ) , ( HarnessKind : : Codex , \"HTTP 400\" , FailureMarker : : ConfigInvalid ) , ( HarnessKind : : Agy , \"HTTP 403\" , FailureMarker : : AuthRequired ) , ] ; let tables = harness_tables ( ) . unwrap ( ) ; for ( index , ( harness , stderr , marker ) ) in cases . into_iter ( ) . enumerate ( ) { let stdout_path = runtime . root . path ( ) . join ( format ! ( \"marker-{index}.stdout\" ) ) ; let stderr_path = runtime . root . path ( ) . join ( format ! ( \"marker-{index}.stderr\" ) ) ; let payload_path = runtime . root . path ( ) . join ( format ! ( \"marker-{index}.payload\" ) ) ; fs : : write ( & stdout_path , b\"\" ) . unwrap ( ) ; fs : : write ( & stderr_path , stderr ) . unwrap ( ) ; fs : : write ( & payload_path , b\"{}\" ) . unwrap ( ) ; let table = tables . iter ( ) . find ( | table | table . harness = = harness ) . unwrap ( ) ; let collected = adapter_for ( harness , false , table ) . unwrap ( ) . collect ( & stdout_path . to_string_lossy ( ) , & stderr_path . to_string_lossy ( ) , & payload_path . to_string_lossy ( ) , ) ; assert ! ( collected . failure_markers . contains ( & marker ) ) ; } }",
+      "after_tokens": "# [ test ] fn s7_6_known_failure_marker_examples_are_classified ( ) { let runtime = TestRuntime : : new ( ) . unwrap ( ) ; let cases = [ ( HarnessKind : : Codex , \"sandbox panic\" , FailureMarker : : SandboxDenied , ) , ( HarnessKind : : Codex , \"HTTP 400\" , FailureMarker : : ConfigInvalid ) , ( HarnessKind : : Agy , \"authentication required\" , FailureMarker : : AuthRequired , ) , ] ; let tables = harness_tables ( ) . unwrap ( ) ; for ( index , ( harness , stderr , marker ) ) in cases . into_iter ( ) . enumerate ( ) { let stdout_path = runtime . root . path ( ) . join ( format ! ( \"marker-{index}.stdout\" ) ) ; let stderr_path = runtime . root . path ( ) . join ( format ! ( \"marker-{index}.stderr\" ) ) ; let payload_path = runtime . root . path ( ) . join ( format ! ( \"marker-{index}.payload\" ) ) ; fs : : write ( & stdout_path , b\"\" ) . unwrap ( ) ; fs : : write ( & stderr_path , stderr ) . unwrap ( ) ; fs : : write ( & payload_path , b\"{}\" ) . unwrap ( ) ; let table = tables . iter ( ) . find ( | table | table . harness = = harness ) . unwrap ( ) ; let collected = adapter_for ( harness , false , table ) . unwrap ( ) . collect ( & stdout_path . to_string_lossy ( ) , & stderr_path . to_string_lossy ( ) , & payload_path . to_string_lossy ( ) , ) ; assert ! ( collected . failure_markers . contains ( & marker ) ) ; } }"
+    },
+    {
       "path": "crates/thala-daemon/src/installer/tests.rs",
       "unit": "c9_ctl_target_refuses_before_any_legacy_side_effect_when_contract_is_missing",
       "candidate_path": "crates/thala-daemon/src/installer/tests.rs",

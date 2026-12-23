@@ -3200,7 +3200,12 @@ mod tests {
             UnavailableReasonKind,
         };
 
-        for harness in [HarnessKind::Codex, HarnessKind::Claude] {
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Copilot,
+        ] {
             let mut previous = DiscoveryRecord {
                 harness,
                 unavailable_reason: None,
@@ -3244,7 +3249,13 @@ mod tests {
     #[test]
     fn discovery_preserves_login_after_overrides_and_syncs_record() {
         use thala_domain::agent::{HarnessKind, LoginState};
-        for harness in [HarnessKind::Codex, HarnessKind::Claude, HarnessKind::Agy] {
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Copilot,
+            HarnessKind::Pi,
+        ] {
             let mut previous = thala_domain::agent::DiscoveryRecord {
                 harness,
                 unavailable_reason: None,
@@ -3261,7 +3272,7 @@ mod tests {
                 observed_unix: 1000,
                 login_failure_valid_until_unix: None,
             };
-            if harness == HarnessKind::Agy {
+            if harness == HarnessKind::Pi {
                 previous.login = LoginState::LoggedOut;
                 previous.login_failure_valid_until_unix = Some(4600);
             } else {
@@ -3293,7 +3304,7 @@ mod tests {
                     );
                     assert_eq!(
                         thala_domain::agent::is_login_required(&merged),
-                        harness != HarnessKind::Agy && !cleared
+                        harness != HarnessKind::Pi && !cleared
                     );
                 }
             }

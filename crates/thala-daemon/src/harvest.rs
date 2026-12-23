@@ -1709,7 +1709,7 @@ fn capability_after_job(
 }
 
 /// G1（11-09 編排者裁決）：copilot 沒有非互動登入查詢，登入證據改以真 job 收取為準。
-/// `real_job` 只用來擋 copilot 的 fake job；codex／claude／agy 維持 M4 行為；pi 照 M4 不從 job 結果推得。
+/// 四種 harness 的登入失敗持續標記；copilot 真 job 成功時解除標記，fake job 與 pi 不推得登入狀態。
 fn capability_after_job_checked(
     current: Option<&SnapshotBody>,
     model: &thala_domain::authorization::AgentModel,
@@ -1746,12 +1746,7 @@ fn capability_after_job_checked(
     };
     match outcome {
         JobOutcome::Failed(FailureClass::Auth) => {
-            if thala_domain::agent::supports_login_required(harness) {
-                thala_domain::agent::mark_login_required(record, now);
-            } else {
-                record.login = LoginState::LoggedOut;
-                record.login_failure_valid_until_unix = Some(now.saturating_add(3600));
-            }
+            thala_domain::agent::mark_login_required(record, now);
         }
         JobOutcome::Completed { .. } => {
             record.signals.insert(DiscoverySignalKind::RealJobResult);
@@ -1759,6 +1754,9 @@ fn capability_after_job_checked(
                 record.cli_present = true;
                 record.login = LoginState::LoggedIn;
                 record.login_failure_valid_until_unix = None;
+                if thala_domain::agent::is_login_required(record) {
+                    record.unavailable_reason = None;
+                }
             }
         }
         _ => return None,
@@ -4731,11 +4729,85 @@ mod tests {
     }
 
     #[test]
-    fn auth_failure_preserves_supported_harnesses_and_expires_agy() {
+    fn login_required_completed_job_respects_owner_disabled() {
+        use thala_domain::agent::UnavailableReasonKind;
         for (name, harness) in [
             ("codex", HarnessKind::Codex),
             ("claude", HarnessKind::Claude),
             ("agy", HarnessKind::Agy),
+            ("copilot", HarnessKind::Copilot),
+        ] {
+            for reason in [
+                UnavailableReasonKind::LoginRequired,
+                UnavailableReasonKind::OwnerDisabled,
+            ] {
+                let (mut current, mut model) = capability_fixture();
+                model.harness = name.into();
+                if let SnapshotBody::AgentCapability { discovered, .. } = &mut current {
+                    discovered[0].harness = harness;
+                    discovered[0].login = LoginState::LoggedOut;
+                    discovered[0].unavailable_reason = Some(reason);
+                }
+                let completed = JobOutcome::Completed {
+                    payload: serde_json::Value::Null,
+                };
+                if harness == HarnessKind::Copilot {
+                    assert_eq!(
+                        capability_after_job_checked(
+                            Some(&current),
+                            &model,
+                            &completed,
+                            100,
+                            false
+                        ),
+                        None
+                    );
+                    assert_eq!(
+                        capability_after_job_checked(
+                            Some(&current),
+                            &model,
+                            &JobOutcome::Failed(FailureClass::Auth),
+                            100,
+                            false
+                        ),
+                        None
+                    );
+                }
+                let SnapshotBody::AgentCapability { discovered, .. } =
+                    capability_after_job_checked(Some(&current), &model, &completed, 100, true)
+                        .unwrap()
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    discovered[0].unavailable_reason,
+                    if harness == HarnessKind::Copilot
+                        && reason == UnavailableReasonKind::LoginRequired
+                    {
+                        None
+                    } else {
+                        Some(reason)
+                    }
+                );
+                assert_eq!(
+                    discovered[0].login,
+                    if harness == HarnessKind::Copilot {
+                        LoginState::LoggedIn
+                    } else {
+                        LoginState::LoggedOut
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn login_required_auth_failure_preserves_supported_harnesses() {
+        for (name, harness) in [
+            ("codex", HarnessKind::Codex),
+            ("claude", HarnessKind::Claude),
+            ("agy", HarnessKind::Agy),
+            ("copilot", HarnessKind::Copilot),
         ] {
             let (mut current, mut model) = capability_fixture();
             model.harness = name.into();
@@ -4767,37 +4839,22 @@ mod tests {
             assert!(available.is_empty());
             let previous = &discovered[0];
             assert_eq!(previous.login, LoginState::LoggedOut);
-            if harness == HarnessKind::Agy {
-                assert_eq!(previous.login_failure_valid_until_unix, Some(4600));
-                assert_eq!(previous.unavailable_reason, None);
-                let fresh = crate::discovery::empty_discovery(harness);
+            assert!(thala_domain::agent::is_login_required(previous));
+            assert_eq!(previous.login_failure_valid_until_unix, None);
+            for cleared in [false, true] {
+                let mut fresh = crate::discovery::empty_discovery(harness);
+                fresh.login = LoginState::LoggedIn;
+                let mut merged = thala_domain::agent::merge_discovery(Some(previous), fresh, 5000);
+                thala_domain::agent::preserve_login_required(Some(previous), &mut merged, cleared);
+                assert_eq!(thala_domain::agent::is_login_required(&merged), !cleared);
                 assert_eq!(
-                    thala_domain::agent::merge_discovery(Some(previous), fresh, 4600).login,
-                    LoginState::Unknown
+                    merged.login,
+                    if cleared {
+                        LoginState::LoggedIn
+                    } else {
+                        LoginState::LoggedOut
+                    }
                 );
-            } else {
-                assert!(thala_domain::agent::is_login_required(previous));
-                assert_eq!(previous.login_failure_valid_until_unix, None);
-                for cleared in [false, true] {
-                    let mut fresh = crate::discovery::empty_discovery(harness);
-                    fresh.login = LoginState::LoggedIn;
-                    let mut merged =
-                        thala_domain::agent::merge_discovery(Some(previous), fresh, 5000);
-                    thala_domain::agent::preserve_login_required(
-                        Some(previous),
-                        &mut merged,
-                        cleared,
-                    );
-                    assert_eq!(thala_domain::agent::is_login_required(&merged), !cleared);
-                    assert_eq!(
-                        merged.login,
-                        if cleared {
-                            LoginState::LoggedIn
-                        } else {
-                            LoginState::LoggedOut
-                        }
-                    );
-                }
             }
         }
     }

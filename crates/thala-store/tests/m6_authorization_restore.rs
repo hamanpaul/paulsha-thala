@@ -132,3 +132,69 @@ fn superseded_expiry_is_skipped_once() {
     let events: i64 = connection.query_row("SELECT count(*) FROM scheduling_events WHERE kind = 'authorization_restore_skipped' AND authorization_version = 3 AND json_extract(detail_json, '$.expired_version') = 2", [], |row| row.get(0)).unwrap();
     assert_eq!(events, 1);
 }
+
+#[test]
+fn concurrent_restore_and_skip_are_exactly_once() {
+    use std::sync::{Arc, Barrier};
+    use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+    use thala_store::write::{
+        insert_authorization_version, restore_expired_authorization, AuthorizationRestoreOutcome,
+    };
+    use thala_testkit::builders::{
+        write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
+    };
+    for superseded in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let connection = thala_store::connection::open_path(&path).unwrap();
+        let facts = ClaimFactsBuilder::new("expiry-concurrent").build();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let mut authorization = facts.authorization.clone();
+        authorization.version = 2;
+        authorization.expiry = Some(AuthorizationExpiryRecord {
+            expires_at_unix: 42,
+            restore: AuthorizationRestoreKind::Version(1),
+        });
+        write_expiring_authorization_fixture(&connection, &facts.claim.id, &authorization).unwrap();
+        if superseded {
+            authorization.version = 3;
+            authorization.expiry = None;
+            insert_authorization_version(&connection, &facts.claim.id, 3, &authorization).unwrap();
+        }
+        let barrier = Arc::new(Barrier::new(2));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                let claim = facts.claim.id.clone();
+                std::thread::spawn(move || {
+                    let connection = thala_store::connection::open_path(&path).unwrap();
+                    barrier.wait();
+                    restore_expired_authorization(&connection, &claim, 2, 42).unwrap()
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| **outcome == AuthorizationRestoreOutcome::Unchanged)
+                .count(),
+            1
+        );
+        let expected = if superseded {
+            AuthorizationRestoreOutcome::Skipped(3)
+        } else {
+            AuthorizationRestoreOutcome::Restored(3)
+        };
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| **outcome == expected)
+                .count(),
+            1
+        );
+        let counts: (u32,u32) = connection.query_row("SELECT (SELECT count(*) FROM authorization), (SELECT count(*) FROM scheduling_events)", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(counts, (3, 1));
+    }
+}

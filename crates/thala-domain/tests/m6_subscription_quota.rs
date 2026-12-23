@@ -111,6 +111,13 @@ fn quota_expiry_and_sources() {
             .weekly_observed_unix,
         None
     );
+    let mut agy = availability("agy", "x");
+    agy.weekly_remaining_pct = Some(63);
+    let quota = subscription_quota_views(&[agy], 10)
+        .into_iter()
+        .find(|v| v.subscription == "agy")
+        .unwrap();
+    assert_eq!(quota.source, Some(QuotaSourceKind::RealJobEvent));
 }
 
 #[test]

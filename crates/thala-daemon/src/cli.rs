@@ -3269,18 +3269,38 @@ mod subscription_quota_tests {
             ["週額度 copilot：剩餘 0%，4 天 12 小時後重置，觀測時間未知，來源：免費查詢"]
         );
         quota.weekly_reset_unix = Some(100 + 3600 + 120);
-        assert!(
-            subscription_quota_lines(std::slice::from_ref(&quota), 100)[0]
-                .contains("1 小時 2 分後重置")
+        assert_eq!(
+            subscription_quota_lines(std::slice::from_ref(&quota), 100),
+            ["週額度 copilot：剩餘 0%，1 小時 2 分後重置，觀測時間未知，來源：免費查詢"]
         );
         quota.weekly_reset_unix = Some(110);
-        assert!(
-            subscription_quota_lines(std::slice::from_ref(&quota), 100)[0].contains("10 秒後重置")
+        assert_eq!(
+            subscription_quota_lines(std::slice::from_ref(&quota), 100),
+            ["週額度 copilot：剩餘 0%，10 秒後重置，觀測時間未知，來源：免費查詢"]
         );
         quota.weekly_remaining_pct = None;
         assert_eq!(
             subscription_quota_lines(&[quota], 100),
             ["週額度 copilot：未知（尚未觀測）"]
+        );
+    }
+
+    #[test]
+    fn known_model_quota_line() {
+        let quota = SubscriptionQuotaView {
+            subscription: "claude".into(),
+            agent_model: Some(thala_domain::authorization::AgentModel {
+                harness: "claude".into(),
+                model: "model".into(),
+            }),
+            weekly_remaining_pct: Some(63),
+            weekly_reset_unix: Some(1_000 + 4 * 86_400 + 12 * 3600),
+            weekly_observed_unix: Some(880),
+            source: Some(thala_domain::resource::QuotaSourceKind::RealJobEvent),
+        };
+        assert_eq!(
+            subscription_quota_lines(&[quota], 1_000),
+            ["週額度 claude/model：剩餘 63%，4 天 12 小時後重置，120 秒前觀測，來源：真實 job"]
         );
     }
 }

@@ -1,0 +1,216 @@
+use std::collections::BTreeSet;
+use thala_domain::authorization::AgentModel;
+use thala_domain::ids::{NonEmptyString, Seq, StageId};
+use thala_domain::scheduling::{
+    ProfileNameKind, SchedulingActivationRecord, SchedulingPolicyRecord,
+    SchedulingPolicyVersionRecord, SchedulingSelectionFacts,
+};
+use thala_testkit::builders::ClaimFactsBuilder;
+fn model(harness: &str, name: &str) -> AgentModel {
+    AgentModel {
+        harness: harness.into(),
+        model: name.into(),
+    }
+}
+fn setup() -> thala_domain::facts::ClaimFacts {
+    let mut facts = ClaimFactsBuilder::new("selection-order").build();
+    let policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    let supported = policy
+        .models
+        .iter()
+        .map(|m| m.agent_model.clone())
+        .collect();
+    let activation = SchedulingActivationRecord {
+        version: SchedulingPolicyVersionRecord {
+            revision: policy.revision.clone(),
+            policy_digest: policy.digest(),
+            schema_version: policy.schema_version,
+            policy,
+            recorded_unix: 1,
+            recorded_seq: Seq(1),
+        },
+        profile: ProfileNameKind::Balanced,
+        activated_seq: Seq(2),
+        previous_activated_seq: None,
+        reason: NonEmptyString::new("測試").unwrap(),
+    };
+    facts.scheduling = Some(SchedulingSelectionFacts::new(activation, supported, vec![]));
+    facts
+}
+fn failed_review_facts(
+    previous: AgentModel,
+    failure: thala_domain::job::FailureClass,
+) -> thala_domain::facts::ClaimFacts {
+    use std::collections::BTreeMap;
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::{BudgetId, JobId, ReservationId};
+    use thala_domain::job::{
+        InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
+        RuntimeEnvelope, Shell,
+    };
+    let mut facts = ClaimFactsBuilder::new("policy-repair")
+        .accepted_candidate("tree-repair", "T0")
+        .build();
+    facts.scheduling = setup().scheduling;
+    facts.evidence.retain(|e| {
+        !e.criteria
+            .contains(&thala_domain::ids::AcceptanceCriterionId::from("AC-2"))
+    });
+    facts.authorization.independence = thala_domain::authorization::IndependenceRequirement::None;
+    facts.authorization.allowed_agent_models =
+        vec![model("codex", "gpt-6.1-terra"), previous.clone()];
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|s| s.id == StageId::from("review"))
+        .unwrap()
+        .clone();
+    let input = InputManifest {
+        skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+        required_skill_digests: BTreeSet::new(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: Some(facts.candidates[0].id.clone()),
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+        child_inputs: BTreeMap::new(),
+    };
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: facts.current_runtime_instance_id.clone(),
+        pid: 100,
+        process_start_time: 10,
+        process_group_id: 100,
+        nonce: "failed".into(),
+    };
+    let job_ref = JobRef {
+        job: JobId::from("failed-review"),
+        attempt: 1,
+    };
+    facts.jobs.push(Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: stage.persona,
+        agent_model: previous.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: stage.contract_digest(),
+        input: input.clone(),
+        reservation: ReservationId::from("failed-reservation"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(envelope.clone()),
+        current: true,
+    });
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job_ref,
+            stage_contract_digest: stage.contract_digest(),
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: envelope.runtime_instance_id,
+            resolved_agent_model: previous,
+            actual_build: None,
+        },
+        outcome: JobOutcome::Failed(failure),
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 1),
+        terminal_exit: None,
+    });
+    facts
+}
+
+#[test]
+fn review_reassign_keeps_model_after_reservation() {
+    use thala_domain::budget::{LedgerEntry, LedgerKind};
+    use thala_domain::ids::{JobId, LedgerEntryId, ReservationId};
+    use thala_domain::job::{
+        capacity_neutral_facts, reconcile_pending_ready, FailureClass, Job, JobRef, JobState, Shell,
+    };
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
+    use thala_testkit::builders::facts_git_for_test;
+    let previous = model("claude", "claude-sonnet-5-5");
+    let mut facts = failed_review_facts(previous.clone(), FailureClass::ModelUnavailable);
+    // 結果的 build 必須符合該 job 的輸入，才能視為模型失敗。
+    let initial = match derive_next_step(
+        &facts,
+        &facts_git_for_test(&facts),
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        Derivation::Continue(step) => step
+            .actions()
+            .iter()
+            .find_map(|a| match a {
+                NextAction::ReadyJob(r) if r.stage == StageId::from("review") => Some(r.clone()),
+                _ => None,
+            })
+            .expect("review ready"),
+        _ => panic!("claim closed"),
+    };
+    assert_eq!(initial.attempt, 2);
+    assert_ne!(initial.agent_model, previous);
+    let job_ref = JobRef {
+        job: JobId::from("reserved"),
+        attempt: initial.attempt,
+    };
+    let reservation = ReservationId::from("reserved-budget");
+    facts.jobs.push(Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: initial.stage.clone(),
+        persona: initial.persona,
+        agent_model: initial.agent_model.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: initial.stage_contract_digest,
+        input: initial.input.clone(),
+        reservation: reservation.clone(),
+        generation: 1,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    });
+    for (offset, kind) in [(1, LedgerKind::Estimate), (2, LedgerKind::Reserve)] {
+        facts.ledger.push(LedgerEntry {
+            id: LedgerEntryId::from(format!("entry-{offset}")),
+            budget: facts.budgets.last().unwrap().id.clone(),
+            reservation: reservation.clone(),
+            kind,
+            amount: initial.estimated_units,
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + offset),
+        });
+    }
+    let actions = |f: &thala_domain::facts::ClaimFacts| match derive_next_step(
+        f,
+        &facts_git_for_test(f),
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        Derivation::Continue(step) => step.actions().to_vec(),
+        _ => panic!("claim closed"),
+    };
+    for launch_pending in [false, true] {
+        if launch_pending {
+            facts.launch_pending_jobs.insert(job_ref.clone());
+        }
+        let outcome = reconcile_pending_ready(
+            &facts,
+            &actions(&facts),
+            &actions(&capacity_neutral_facts(&facts)),
+        );
+        assert_eq!(outcome.keep_pending, vec![job_ref.clone()]);
+        assert!(outcome.supersede.is_empty());
+        assert!(outcome.dispatch.is_empty());
+    }
+}

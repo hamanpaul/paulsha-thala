@@ -1580,4 +1580,3 @@ mod tests {
         assert!(operation_error.contains("git_operations: duplicate keys"));
     }
 }
-

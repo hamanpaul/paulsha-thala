@@ -62,7 +62,7 @@ fn quota_expiry_and_sources() {
         observed_unix: 1000,
     };
     let current = merge_quota_windows(&base, std::slice::from_ref(&window), 1000, 21_600);
-    let views = subscription_quota_views(&[current.clone()], 1000);
+    let views = subscription_quota_views(std::slice::from_ref(&current), 1000);
     let quota = views.iter().find(|v| v.subscription == "claude").unwrap();
     assert_eq!(
         (
@@ -94,7 +94,7 @@ fn quota_expiry_and_sources() {
     let mut copilot = availability("copilot", "x");
     copilot.weekly_remaining_pct = Some(0);
     copilot.observed_unix = Some(10);
-    let quota = subscription_quota_views(&[copilot.clone()], 10)
+    let quota = subscription_quota_views(std::slice::from_ref(&copilot), 10)
         .into_iter()
         .find(|v| v.subscription == "copilot")
         .unwrap();

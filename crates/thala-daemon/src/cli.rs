@@ -3253,4 +3253,34 @@ mod subscription_quota_tests {
             ["週額度 claude：未知（觀測已過期），重置時間未知，50 秒前觀測，來源未知"]
         );
     }
+    #[test]
+    fn known_quota_durations_and_unknown() {
+        use thala_domain::resource::QuotaSourceKind;
+        let mut quota = SubscriptionQuotaView {
+            subscription: "copilot".into(),
+            agent_model: None,
+            weekly_remaining_pct: Some(0),
+            weekly_reset_unix: Some(100 + 4 * 86_400 + 12 * 3600),
+            weekly_observed_unix: None,
+            source: Some(QuotaSourceKind::FreeCommand),
+        };
+        assert_eq!(
+            subscription_quota_lines(std::slice::from_ref(&quota), 100),
+            ["週額度 copilot：剩餘 0%，4 天 12 小時後重置，觀測時間未知，來源：免費查詢"]
+        );
+        quota.weekly_reset_unix = Some(100 + 3600 + 120);
+        assert!(
+            subscription_quota_lines(std::slice::from_ref(&quota), 100)[0]
+                .contains("1 小時 2 分後重置")
+        );
+        quota.weekly_reset_unix = Some(110);
+        assert!(
+            subscription_quota_lines(std::slice::from_ref(&quota), 100)[0].contains("10 秒後重置")
+        );
+        quota.weekly_remaining_pct = None;
+        assert_eq!(
+            subscription_quota_lines(&[quota], 100),
+            ["週額度 copilot：未知（尚未觀測）"]
+        );
+    }
 }

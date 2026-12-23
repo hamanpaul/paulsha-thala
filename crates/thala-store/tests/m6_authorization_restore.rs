@@ -388,3 +388,91 @@ fn notification_failure_rolls_back_restoration() {
         AuthorizationRestoreOutcome::Restored(3)
     );
 }
+
+#[test]
+fn closed_and_parent_expiry_are_unchanged() {
+    use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+    use thala_store::write::{restore_expired_authorization, AuthorizationRestoreOutcome};
+    use thala_testkit::builders::{
+        write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
+    };
+    for closed in [false, true] {
+        let connection = open_in_memory().unwrap();
+        let facts = ClaimFactsBuilder::new("no-restore").build();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let mut temporary = facts.authorization.clone();
+        temporary.version = 2;
+        temporary.expiry = Some(AuthorizationExpiryRecord {
+            expires_at_unix: 42,
+            restore: if closed {
+                AuthorizationRestoreKind::Version(1)
+            } else {
+                AuthorizationRestoreKind::WithParent
+            },
+        });
+        write_expiring_authorization_fixture(&connection, &facts.claim.id, &temporary).unwrap();
+        if closed {
+            connection.execute("UPDATE claims SET closure_kind='reject', closure_json='{\"reason\":\"test\"}', closure_seq=1 WHERE claim_id=?1", [facts.claim.id.as_ref()]).unwrap();
+        }
+        let before = write_counts(&connection);
+        assert!(load_due_authorization_expiries(&connection, 42)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            restore_expired_authorization(&connection, &facts.claim.id, 2, 42).unwrap(),
+            AuthorizationRestoreOutcome::Unchanged
+        );
+        assert_eq!(write_counts(&connection), before);
+    }
+}
+
+#[test]
+fn release_switch_refuses_without_writes() {
+    use thala_domain::{
+        authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind},
+        release::DispatchGateReason,
+    };
+    use thala_store::{
+        connection::StoreError,
+        write::{restore_expired_authorization, set_dispatch_gate, AuthorizationRestoreOutcome},
+    };
+    use thala_testkit::builders::{
+        write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
+    };
+    let connection = open_in_memory().unwrap();
+    let facts = ClaimFactsBuilder::new("restore-release-switch").build();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let mut temporary = facts.authorization.clone();
+    temporary.version = 2;
+    temporary.expiry = Some(AuthorizationExpiryRecord {
+        expires_at_unix: 42,
+        restore: AuthorizationRestoreKind::Version(1),
+    });
+    write_expiring_authorization_fixture(&connection, &facts.claim.id, &temporary).unwrap();
+    set_dispatch_gate(
+        &connection,
+        DispatchGateReason::ReleaseSwitch,
+        "測試",
+        "切換中",
+        true,
+    )
+    .unwrap();
+    let before = write_counts(&connection);
+    assert!(matches!(
+        restore_expired_authorization(&connection, &facts.claim.id, 2, 42),
+        Err(StoreError::ReleaseSwitchInProgress)
+    ));
+    assert_eq!(write_counts(&connection), before);
+    set_dispatch_gate(
+        &connection,
+        DispatchGateReason::ReleaseSwitch,
+        "測試",
+        "切換中",
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        restore_expired_authorization(&connection, &facts.claim.id, 2, 42).unwrap(),
+        AuthorizationRestoreOutcome::Restored(3)
+    );
+}

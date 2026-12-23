@@ -156,3 +156,27 @@ fn legacy_authorization_bytes_and_digests_remain_stable() {
         assert_eq!(a.content_digest().to_string(), digest);
     }
 }
+
+#[test]
+fn expiry_changes_digest_for_time_version_and_restore_kind() {
+    let mut a = auth();
+    a.version = 3;
+    let without = a.content_digest();
+    let mut digests = vec![without];
+    for value in [
+        expiry(100, AuthorizationRestoreKind::Version(1)),
+        expiry(101, AuthorizationRestoreKind::Version(1)),
+        expiry(100, AuthorizationRestoreKind::Version(2)),
+        expiry(100, AuthorizationRestoreKind::WithParent),
+    ] {
+        a.expiry = value;
+        let digest = a.content_digest();
+        assert!(!digests.contains(&digest));
+        digests.push(digest);
+    }
+    a.version = 1;
+    a.expiry = expiry(100, AuthorizationRestoreKind::Version(1));
+    assert_eq!(a.validate(), Err(DomainError::AuthorizationExpiryInvalid));
+    a.expiry = None;
+    assert_eq!(a.validate(), Ok(()));
+}

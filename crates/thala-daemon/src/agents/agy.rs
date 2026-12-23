@@ -61,7 +61,11 @@ fn quota_reset_seconds(stderr: &[u8]) -> Option<u64> {
             if !line.starts_with("error:") || !line.contains("individual quota reached") {
                 return None;
             }
-            let duration = line.split_once("resets in ")?.1.split_whitespace().next()?;
+            let duration = line
+                .split_once("resets in ")?
+                .1
+                .split(char::is_whitespace)
+                .next()?;
             let duration = duration.strip_suffix('.').unwrap_or(duration);
             let mut rest = duration;
             let mut seconds = 0u64;

@@ -513,6 +513,16 @@ fn abandon_cortex_format_accepted_and_invalid_variants_rejected() {
         abandon_verdict(&"a".repeat(64), ok, |h| h, ok),
         ["evidence_invalid"]
     );
+    // 大寫十六進位即使與 source_revision 相同、檔名雜湊正確也無效。
+    assert_eq!(
+        abandon_verdict(
+            &"A".repeat(64),
+            ok,
+            |h| h,
+            |r| r["source_revision"] = json!("A".repeat(64))
+        ),
+        ["evidence_invalid"]
+    );
     // 缺少或非字串的 source_revision。
     let no_rev = |r: &mut Value| {
         r.as_object_mut().unwrap().remove("source_revision");
@@ -527,4 +537,52 @@ fn abandon_cortex_format_accepted_and_invalid_variants_rejected() {
         abandon_verdict(S, |o| o["run_id"] = json!("other"), |h| h, ok),
         ["evidence_invalid"]
     );
+}
+
+#[test]
+fn done_run_with_two_cortex_abandon_predecessors_is_done() {
+    let v = setup(|r| {
+        let a = with_ev(
+            wf("run-a", "alpha", Some("superseded")),
+            vec![abandon(r, "run-a", "alpha", false)],
+        );
+        let b = with_ev(
+            wf("run-b", "alpha", Some("superseded")),
+            vec![abandon(r, "run-b", "alpha", false)],
+        );
+        doc(
+            vec![a, b, done_run(r, "run-c", "alpha", false)],
+            vec![],
+            vec![],
+        )
+    });
+    assert_eq!(
+        (v.done_works, v.reject_works, v.undecided_count()),
+        (1, 0, 0)
+    );
+}
+
+#[test]
+fn invalid_source_revision_does_not_affect_other_runs() {
+    for bad in [None, Some(json!(7))] {
+        let v = setup(|r| {
+            let mut a = with_ev(
+                wf("run-a", "alpha", Some("superseded")),
+                vec![abandon(r, "run-a", "alpha", false)],
+            );
+            match bad.clone() {
+                None => {
+                    a.as_object_mut().unwrap().remove("source_revision");
+                }
+                Some(x) => a["source_revision"] = x,
+            }
+            let b = with_ev(
+                wf("run-b", "beta", Some("superseded")),
+                vec![abandon(r, "run-b", "beta", false)],
+            );
+            doc(vec![a, b], vec![], vec![])
+        });
+        assert_eq!(codes(&v), ["evidence_invalid"]);
+        assert_eq!(v.reject_works, 1);
+    }
 }

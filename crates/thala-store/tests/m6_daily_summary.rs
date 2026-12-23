@@ -58,3 +58,57 @@ fn attempt_boundaries_and_observability_are_stable_at_cutoff() {
         facts::load_daily_summary(&conn, 100, 200, Seq(11)).unwrap()
     );
 }
+
+#[test]
+fn policy_history_respects_boundaries_and_sequence() {
+    use thala_domain::ids::NonEmptyString;
+    use thala_domain::scheduling::{
+        ProfileNameKind, SchedulingEventKind, SchedulingEventOutcome, SchedulingPolicyRecord,
+    };
+    use thala_store::write;
+    let conn = open_in_memory().unwrap();
+    let first =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    let mut second = first.clone();
+    second.revision = "daily-second".into();
+    write::record_scheduling_policy_version(&conn, &first, 10).unwrap();
+    write::record_scheduling_policy_version(&conn, &second, 10).unwrap();
+    let reason = NonEmptyString::new("測試").unwrap();
+    let seq = |outcome| match outcome {
+        SchedulingEventOutcome::Inserted(s) => s,
+        _ => panic!("預期新增事件"),
+    };
+    let a = seq(write::activate_scheduling_policy(
+        &conn,
+        &first.revision,
+        ProfileNameKind::Fast,
+        None,
+        &reason,
+        90,
+    )
+    .unwrap());
+    let b = seq(write::activate_scheduling_policy(
+        &conn,
+        &second.revision,
+        ProfileNameKind::Balanced,
+        Some(a),
+        &reason,
+        100,
+    )
+    .unwrap());
+    let c = seq(write::deactivate_scheduling_policy(&conn, b, &reason, 199).unwrap());
+    let view = facts::load_daily_summary(&conn, 100, 200, c).unwrap();
+    assert_eq!(view.policy_at_start.unwrap().revision, first.revision);
+    assert_eq!(view.policy_changes.len(), 2);
+    assert_eq!(view.policy_changes[0].revision, second.revision);
+    assert_eq!(
+        view.policy_changes[1].kind,
+        SchedulingEventKind::PolicyDeactivated
+    );
+    assert!(facts::load_daily_summary(&conn, 200, 300, c)
+        .unwrap()
+        .policy_at_start
+        .is_none());
+    let view = facts::load_daily_summary(&conn, 100, 200, b).unwrap();
+    assert_eq!(view.policy_changes.len(), 1);
+}

@@ -804,8 +804,12 @@ fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> Monitor
             bounded_recent_closures(connection, *before, *limit).unwrap_or_else(MonitorReply::Error)
         }
         MonitorQuery::Tables => super::table_rows::tables(connection),
-        MonitorQuery::TableRows { table, filter, before, limit } =>
-            super::table_rows::table_rows(connection, table, filter, *before, *limit),
+        MonitorQuery::TableRows {
+            table,
+            filter,
+            before,
+            limit,
+        } => super::table_rows::table_rows(connection, table, filter, *before, *limit),
         MonitorQuery::Subscribe { .. } => MonitorReply::Error(MonitorError::Malformed),
         MonitorQuery::RuntimeStatus => runtime_status(connection),
         MonitorQuery::Doctor => doctor(connection),

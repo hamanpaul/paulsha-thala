@@ -26,3 +26,120 @@ fn empty_subscriptions_have_explicit_unknown_fields() {
         }
     }
 }
+
+fn availability(harness: &str, model: &str) -> thala_domain::resource::SubscriptionAvailability {
+    thala_domain::resource::SubscriptionAvailability {
+        subscription: harness.into(),
+        agent_model: thala_domain::authorization::AgentModel {
+            harness: harness.into(),
+            model: model.into(),
+        },
+        weekly_remaining_pct: None,
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: None,
+        valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
+    }
+}
+
+#[test]
+fn quota_expiry_and_sources() {
+    use thala_domain::resource::{
+        merge_quota_windows, QuotaSourceKind, QuotaWindowKind, QuotaWindowRecord,
+    };
+    let base = availability("claude", "a");
+    let window = QuotaWindowRecord {
+        window: QuotaWindowKind::Weekly,
+        used_pct: Some(37),
+        resets_at_unix: Some(100_000),
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 1000,
+    };
+    let current = merge_quota_windows(&base, std::slice::from_ref(&window), 1000, 21_600);
+    let views = subscription_quota_views(&[current.clone()], 1000);
+    let quota = views.iter().find(|v| v.subscription == "claude").unwrap();
+    assert_eq!(
+        (
+            quota.weekly_remaining_pct,
+            quota.weekly_reset_unix,
+            quota.weekly_observed_unix,
+            quota.source
+        ),
+        (
+            Some(63),
+            Some(100_000),
+            Some(1000),
+            Some(QuotaSourceKind::RealJobEvent)
+        )
+    );
+    let expired = merge_quota_windows(&current, &[], 22_600, 21_600);
+    let quota = subscription_quota_views(&[expired], 22_600)
+        .into_iter()
+        .find(|v| v.subscription == "claude")
+        .unwrap();
+    assert_eq!(
+        (
+            quota.weekly_remaining_pct,
+            quota.weekly_reset_unix,
+            quota.weekly_observed_unix
+        ),
+        (None, Some(100_000), Some(1000))
+    );
+    let mut copilot = availability("copilot", "x");
+    copilot.weekly_remaining_pct = Some(0);
+    copilot.observed_unix = Some(10);
+    let quota = subscription_quota_views(&[copilot.clone()], 10)
+        .into_iter()
+        .find(|v| v.subscription == "copilot")
+        .unwrap();
+    assert_eq!(
+        (quota.weekly_observed_unix, quota.source),
+        (Some(10), Some(QuotaSourceKind::FreeCommand))
+    );
+    copilot.five_hour_observed_unix = Some(10);
+    assert_eq!(
+        subscription_quota_views(&[copilot], 10)
+            .into_iter()
+            .find(|v| v.subscription == "copilot")
+            .unwrap()
+            .weekly_observed_unix,
+        None
+    );
+}
+
+#[test]
+fn models_are_sorted_and_pi_is_excluded() {
+    let mut discovery = availability("agy", "a");
+    discovery.observed_unix = Some(100);
+    let views = subscription_quota_views(
+        &[
+            availability("codex", "z"),
+            availability("pi", "p"),
+            availability("codex", "a"),
+            discovery,
+        ],
+        100,
+    );
+    assert_eq!(
+        views
+            .iter()
+            .map(|v| v.subscription.as_str())
+            .collect::<Vec<_>>(),
+        ["agy", "claude", "codex", "codex", "copilot"]
+    );
+    assert_eq!(views[2].agent_model.as_ref().unwrap().model, "a");
+    assert_eq!(
+        (
+            views[0].weekly_remaining_pct,
+            views[0].weekly_observed_unix,
+            views[0].source
+        ),
+        (None, None, None)
+    );
+}

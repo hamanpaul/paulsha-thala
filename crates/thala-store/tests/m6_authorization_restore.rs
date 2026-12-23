@@ -234,3 +234,157 @@ fn invalid_restore_targets_are_refused_without_writes() {
         assert_eq!(before, after);
     }
 }
+
+fn write_counts(connection: &rusqlite::Connection) -> (i64, i64, i64, i64) {
+    connection.query_row("SELECT (SELECT count(*) FROM authorization), (SELECT count(*) FROM scheduling_events), (SELECT count(*) FROM notifications), (SELECT next FROM sequence WHERE name='facts')", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()
+}
+
+#[test]
+fn restored_contents_events_and_retry_are_atomic() {
+    use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+    use thala_store::write::{restore_expired_authorization, AuthorizationRestoreOutcome};
+    use thala_testkit::builders::{
+        write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
+    };
+    let connection = open_in_memory().unwrap();
+    let facts = ClaimFactsBuilder::new("restore-content").build();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let mut temporary = facts.authorization.clone();
+    temporary.version = 2;
+    temporary.expiry = Some(AuthorizationExpiryRecord {
+        expires_at_unix: 42,
+        restore: AuthorizationRestoreKind::Version(1),
+    });
+    write_expiring_authorization_fixture(&connection, &facts.claim.id, &temporary).unwrap();
+    let before = write_counts(&connection);
+    assert!(load_due_authorization_expiries(&connection, 41)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        restore_expired_authorization(&connection, &facts.claim.id, 2, 41).unwrap(),
+        AuthorizationRestoreOutcome::Unchanged
+    );
+    assert_eq!(write_counts(&connection), before);
+    assert_eq!(
+        restore_expired_authorization(&connection, &facts.claim.id, 2, 42).unwrap(),
+        AuthorizationRestoreOutcome::Restored(3)
+    );
+    let contents = |v| -> serde_json::Value {
+        connection
+            .query_row(
+                "SELECT content_json FROM authorization WHERE claim_id=?1 AND version=?2",
+                rusqlite::params![facts.claim.id.as_ref(), v],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|s| serde_json::from_str(&s).unwrap())
+            .unwrap()
+    };
+    assert_eq!(contents(2), serde_json::to_value(&temporary).unwrap());
+    let mut expected = facts.authorization.clone();
+    expected.version = 3;
+    assert_eq!(contents(3), serde_json::to_value(&expected).unwrap());
+    assert_eq!(
+        thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+            .unwrap()
+            .latest_authorization,
+        Some(expected)
+    );
+    let event: (String, String, u32, String, u64) = connection.query_row("SELECT kind, reason, authorization_version, detail_json, recorded_unix FROM scheduling_events", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+    assert_eq!(
+        (event.0.as_str(), event.1.as_str(), event.2, event.4),
+        ("authorization_restored", "authorization_expired", 3, 42)
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&event.3).unwrap(),
+        serde_json::json!({"expired_version": 2, "restored_from": 1})
+    );
+    let after = write_counts(&connection);
+    assert_eq!(after.0, before.0 + 1);
+    assert_eq!(after.1, before.1 + 1);
+    assert_eq!(after.2, before.2 + 1);
+    assert_eq!(
+        restore_expired_authorization(&connection, &facts.claim.id, 2, 42).unwrap(),
+        AuthorizationRestoreOutcome::Unchanged
+    );
+    assert_eq!(write_counts(&connection), after);
+    assert!(thala_store::facts::witness_check(&connection)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn extended_expiry_is_skipped_then_restored() {
+    use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+    use thala_store::write::{restore_expired_authorization, AuthorizationRestoreOutcome};
+    use thala_testkit::builders::{
+        write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
+    };
+    let connection = open_in_memory().unwrap();
+    let facts = ClaimFactsBuilder::new("expiry-extended").build();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let mut temporary = facts.authorization.clone();
+    for (version, deadline) in [(2, 42), (3, 142)] {
+        temporary.version = version;
+        temporary.expiry = Some(AuthorizationExpiryRecord {
+            expires_at_unix: deadline,
+            restore: AuthorizationRestoreKind::Version(1),
+        });
+        write_expiring_authorization_fixture(&connection, &facts.claim.id, &temporary).unwrap();
+    }
+    assert_eq!(
+        load_due_authorization_expiries(&connection, 42).unwrap(),
+        vec![(facts.claim.id.clone(), 2)]
+    );
+    assert_eq!(
+        restore_expired_authorization(&connection, &facts.claim.id, 2, 42).unwrap(),
+        AuthorizationRestoreOutcome::Skipped(3)
+    );
+    let after_skip = write_counts(&connection);
+    assert_eq!(
+        restore_expired_authorization(&connection, &facts.claim.id, 2, 42).unwrap(),
+        AuthorizationRestoreOutcome::Unchanged
+    );
+    assert_eq!(write_counts(&connection), after_skip);
+    assert_eq!(
+        restore_expired_authorization(&connection, &facts.claim.id, 3, 142).unwrap(),
+        AuthorizationRestoreOutcome::Restored(4)
+    );
+    let mut expected = facts.authorization.clone();
+    expected.version = 4;
+    assert_eq!(
+        thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+            .unwrap()
+            .latest_authorization,
+        Some(expected)
+    );
+}
+
+#[test]
+fn notification_failure_rolls_back_restoration() {
+    use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+    use thala_store::write::{restore_expired_authorization, AuthorizationRestoreOutcome};
+    use thala_testkit::builders::{
+        write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
+    };
+    let connection = open_in_memory().unwrap();
+    let facts = ClaimFactsBuilder::new("notification-rollback").build();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let mut temporary = facts.authorization.clone();
+    temporary.version = 2;
+    temporary.expiry = Some(AuthorizationExpiryRecord {
+        expires_at_unix: 42,
+        restore: AuthorizationRestoreKind::Version(1),
+    });
+    write_expiring_authorization_fixture(&connection, &facts.claim.id, &temporary).unwrap();
+    let before = write_counts(&connection);
+    connection.execute_batch("CREATE TEMP TRIGGER fail_notification BEFORE INSERT ON notifications BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+    assert!(restore_expired_authorization(&connection, &facts.claim.id, 2, 42).is_err());
+    assert_eq!(write_counts(&connection), before);
+    connection
+        .execute_batch("DROP TRIGGER fail_notification")
+        .unwrap();
+    assert_eq!(
+        restore_expired_authorization(&connection, &facts.claim.id, 2, 42).unwrap(),
+        AuthorizationRestoreOutcome::Restored(3)
+    );
+}

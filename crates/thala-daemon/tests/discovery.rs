@@ -1590,7 +1590,11 @@ fn s7_6_known_failure_marker_examples_are_classified() {
             FailureMarker::SandboxDenied,
         ),
         (HarnessKind::Codex, "HTTP 400", FailureMarker::ConfigInvalid),
-        (HarnessKind::Agy, "HTTP 403", FailureMarker::AuthRequired),
+        (
+            HarnessKind::Agy,
+            "authentication required",
+            FailureMarker::AuthRequired,
+        ),
     ];
     let tables = harness_tables().unwrap();
     for (index, (harness, stderr, marker)) in cases.into_iter().enumerate() {

@@ -25,10 +25,6 @@
       "rate_limited"
     ],
     [
-      "403",
-      "auth_required"
-    ],
-    [
       "weekly quota exhausted",
       "weekly_quota_exhausted"
     ],

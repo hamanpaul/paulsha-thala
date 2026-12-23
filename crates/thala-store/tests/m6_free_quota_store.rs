@@ -38,3 +38,54 @@ fn free_quota_preserves_active_rate_limit_and_clears_expired() {
     assert_eq!(expired.valid_until_unix, Some(1000));
     assert_eq!(expired.rate_limited_retry_after_secs, None);
 }
+
+#[test]
+fn free_quota_records_all_models_and_deduplicates() {
+    use std::collections::BTreeSet;
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    let connection = thala_store::connection::open_in_memory().unwrap();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Copilot,
+        cli_present: true,
+        version: None,
+        available_models: vec!["one".into(), "two".into()],
+        login: LoginState::Unknown,
+        quota_readable: true,
+        skill_support: SkillSupport::Unknown,
+        signals: BTreeSet::new(),
+        observed_unix: 100,
+        login_failure_valid_until_unix: None,
+        unavailable_reason: None,
+    };
+    let windows = [QuotaWindowRecord {
+        window: QuotaWindowKind::Weekly,
+        used_pct: Some(50),
+        resets_at_unix: Some(10000),
+        source: QuotaSourceKind::FreeCommand,
+        observed_unix: 100,
+    }];
+    let count = || {
+        connection
+            .query_row(
+                "SELECT count(*) FROM snapshots WHERE kind = 'quota'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    thala_store::write::record_free_quota_windows(&connection, &discovery, &[], 100, 600).unwrap();
+    assert_eq!(count(), 0);
+    thala_store::write::record_free_quota_windows(&connection, &discovery, &windows, 100, 600)
+        .unwrap();
+    assert_eq!(count(), 2);
+    thala_store::write::record_free_quota_windows(&connection, &discovery, &windows, 200, 600)
+        .unwrap();
+    assert_eq!(count(), 2);
+    let refreshed = [QuotaWindowRecord {
+        observed_unix: 400,
+        ..windows[0].clone()
+    }];
+    thala_store::write::record_free_quota_windows(&connection, &discovery, &refreshed, 400, 600)
+        .unwrap();
+    assert_eq!(count(), 4);
+}

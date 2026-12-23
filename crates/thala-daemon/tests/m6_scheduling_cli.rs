@@ -548,3 +548,106 @@ fn apply_rejections_are_single_json_objects() {
     assert!(body.is_object(), "{stderr}");
     assert!(body["error"].as_str().unwrap().contains("維護中"));
 }
+
+#[test]
+fn deactivate_then_reactivate_shows_state_seq_and_history() {
+    let env = Env::new();
+    let a = env.file("a.json", &policy("rev-a"));
+    let (_, shown, _) = env.run(&["scheduling", "show"]);
+    assert!(shown["state_seq"].is_null());
+
+    let (code, first, _) = env.apply(&a, "balanced", "none", "首次啟用");
+    assert_eq!(code, 0, "{first}");
+    let seq1 = first["activated_seq"].as_u64().unwrap();
+    let (_, shown, _) = env.run(&["scheduling", "show"]);
+    assert_eq!(shown["state_seq"], seq1);
+
+    let seq1_arg = seq1.to_string();
+    let (code, off, stderr) = env.run(&[
+        "scheduling",
+        "deactivate",
+        "--expected-active-seq",
+        &seq1_arg,
+        "--reason",
+        "回到沒有策略",
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(off["deactivated"], true);
+    assert_eq!(off["resent"], false);
+    let seq2 = off["state_seq"].as_u64().unwrap();
+    assert!(seq2 > seq1);
+    let (_, shown, _) = env.run(&["scheduling", "show"]);
+    assert!(shown["active"].is_null());
+    assert_eq!(shown["state_seq"], seq2);
+
+    // 相同請求重送：同一序號、事件不增加。
+    let before = env.counts();
+    let (code, again, _) = env.run(&[
+        "scheduling",
+        "deactivate",
+        "--expected-active-seq",
+        &seq1_arg,
+        "--reason",
+        "回到沒有策略",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(again["resent"], true);
+    assert_eq!(again["state_seq"], seq2);
+    assert_eq!(before, env.counts());
+
+    // 停用後以相同參數再啟用，預期序號為停用事件序號。
+    let (code, third, _) = env.apply(&a, "balanced", &seq2.to_string(), "首次啟用");
+    assert_eq!(code, 0, "{third}");
+    let seq3 = third["activated_seq"].as_u64().unwrap();
+    let (_, shown, _) = env.run(&["scheduling", "show"]);
+    assert_eq!(shown["active"]["revision"], "rev-a");
+    assert_eq!(shown["state_seq"], seq3);
+
+    let (_, history, _) = env.run(&["scheduling", "history"]);
+    let kinds: Vec<&str> = history["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["policy_activated", "policy_deactivated", "policy_activated"]
+    );
+}
+
+#[test]
+fn deactivate_requires_all_parameters() {
+    let env = Env::new();
+    for args in [
+        vec!["scheduling", "deactivate", "--reason", "x"],
+        vec!["scheduling", "deactivate", "--expected-active-seq", "1"],
+        vec!["scheduling", "deactivate"],
+    ] {
+        let (code, _, _) = env.run(&args);
+        assert_eq!(code, 2, "{args:?}");
+    }
+}
+
+#[test]
+fn deactivate_mismatch_exits_3_with_current_seq() {
+    let env = Env::new();
+    let a = env.file("a.json", &policy("rev-a"));
+    let (_, first, _) = env.apply(&a, "balanced", "none", "首次啟用");
+    let seq1 = first["activated_seq"].as_u64().unwrap();
+    let wrong = (seq1 + 7).to_string();
+    let (code, body, stderr) = env.run(&[
+        "scheduling",
+        "deactivate",
+        "--expected-active-seq",
+        &wrong,
+        "--reason",
+        "錯誤預期",
+    ]);
+    assert_eq!(code, 3, "{stderr}");
+    assert!(body.is_object(), "{stderr}");
+    assert!(body["error"].as_str().unwrap().contains(&seq1.to_string()));
+    assert_eq!(body["current_active_seq"], seq1.to_string());
+    let (_, shown, _) = env.run(&["scheduling", "show"]);
+    assert_eq!(shown["active"]["revision"], "rev-a");
+}

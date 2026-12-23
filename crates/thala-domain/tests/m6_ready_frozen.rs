@@ -435,6 +435,32 @@ fn launch_pending_keeps_binding_when_rotation_prefers_another_model() {
 }
 
 #[test]
+fn launch_pending_keeps_binding_after_policy_removes_model() {
+    let mut setup = setup_rotated(|_, _| {});
+    setup.facts.launch_pending_jobs.insert(setup.job.clone());
+    let policy = setup.facts.scheduling.as_mut().unwrap();
+    policy.activated_seq = Seq(setup.facts.observed_seq.0 + 3);
+    policy
+        .policy
+        .models
+        .retain(|model| model.agent_model != setup.held);
+    let (_, outcome) = reconcile(&setup.facts);
+    assert_eq!(outcome.keep_pending, vec![setup.job]);
+    assert!(outcome.supersede.is_empty());
+    assert!(outcome.dispatch.is_empty());
+}
+
+#[test]
+fn launch_pending_login_failure_still_supersedes() {
+    let mut setup = setup_rotated(|_, _| {});
+    setup.facts.launch_pending_jobs.insert(setup.job.clone());
+    sub_mut(&mut setup.facts, &setup.held).credential_ok = false;
+    let (_, outcome) = reconcile(&setup.facts);
+    assert_eq!(outcome.supersede, vec![setup.job]);
+    assert!(outcome.dispatch.is_empty());
+}
+
+#[test]
 fn without_policy_rotation_and_revision_behave_as_before() {
     let healthy = base(false);
     let template = baseline(&healthy);

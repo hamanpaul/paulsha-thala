@@ -240,3 +240,62 @@ fn job_inherits_no_new_privileges_from_supervisor() {
         assert_ne!(euid, "0");
     }
 }
+
+#[test]
+fn same_uid_job_can_run_generated_rust_tools() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let prefix = runtime.root.path().join("program");
+    fs::create_dir_all(prefix.join("rust/cargo")).unwrap();
+    let fixture = common::daemon_config(&runtime).unwrap();
+    let cargo_dir = Path::new(&fixture.toolchain_executables["cargo"])
+        .parent()
+        .unwrap();
+    std::os::unix::fs::symlink(cargo_dir, prefix.join("rust/cargo/bin")).unwrap();
+    let output = runtime.root.path().join("generated-tools.json");
+    let result = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/generate-default-config.py"))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("harness"))
+        .arg(&output)
+        .args([
+            "--same-uid-root",
+            runtime.root.path().join("data").to_str().unwrap(),
+            "--same-uid-run",
+            runtime.root.path().join("run").to_str().unwrap(),
+            "--program-prefix",
+            prefix.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config = thala_daemon::config::load_config(&output).unwrap();
+    let launch = common::gate_launch(&runtime, "true");
+    let mut command = Command::new("cargo");
+    thala_daemon::wrapper::test_configure_job_environment(&mut command, &launch, &config).unwrap();
+    let env: Vec<_> = command
+        .get_envs()
+        .filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned())))
+        .collect();
+    for args in [
+        &["cargo", "fmt", "--version"][..],
+        &["cargo", "clippy", "--version"],
+        &["rustfmt", "--version"],
+        &["clippy-driver", "--version"],
+        &["rustdoc", "--version"],
+    ] {
+        let result = Command::new(args[0])
+            .args(&args[1..])
+            .env_clear()
+            .envs(env.iter().cloned())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}

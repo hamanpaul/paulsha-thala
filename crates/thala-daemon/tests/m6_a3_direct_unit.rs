@@ -57,6 +57,7 @@ MemoryMax=36G
 MemorySwapMax=0
 TasksMax=4096
 NoNewPrivileges=yes
+UMask=0022
 StandardOutput=journal
 StandardError=journal
 LogRateLimitIntervalSec=0

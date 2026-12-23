@@ -559,6 +559,8 @@ def main() -> int:
     if args.managed_release:
         config["managed_release"] = True
     if same_uid:
+        for name in ("cargo-clippy", "cargo-fmt", "clippy-driver", "rustdoc", "rustfmt"):
+            config["toolchain_executables"][name] = f"{prog}/rust/cargo/bin/{name}"
         # 主機上的 /proc/net 取樣涵蓋整個主機；同 UID 部署不跑 M5 試跑。
         config["egress_sampling"] = False
         config["docker_api_reachable_ack"] = args.docker_api_reachable_ack

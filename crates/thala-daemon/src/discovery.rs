@@ -72,8 +72,10 @@ fn prepare_free_quota_request(task: &DiscoveryTask, home: &Path) -> Option<Vec<u
         return None;
     }
     let token = fs::read(home.join("copilot/token")).ok()?;
-    let token = token.strip_suffix(b"\n").unwrap_or(&token);
-    let token = token.strip_suffix(b"\r").unwrap_or(token);
+    let token = match token.strip_suffix(b"\n") {
+        Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+        None => &token,
+    };
     if token.is_empty()
         || token
             .iter()

@@ -156,3 +156,35 @@ fn free_quota_changed_and_older_observations() {
     thala_store::write::record_free_quota_windows(&db, &discovery, &[changed], 202, 600).unwrap();
     assert_eq!(count(), 4);
 }
+
+#[test]
+fn free_quota_preserves_limit_when_quota_expires_first() {
+    let previous = SubscriptionAvailability {
+        subscription: "copilot".into(),
+        agent_model: AgentModel {
+            harness: "copilot".into(),
+            model: "synthetic".into(),
+        },
+        weekly_remaining_pct: None,
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: Some(43200),
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: None,
+        valid_until_unix: Some(43300),
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
+    };
+    let windows = [QuotaWindowRecord {
+        window: QuotaWindowKind::Weekly,
+        used_pct: Some(50),
+        resets_at_unix: Some(100000),
+        source: QuotaSourceKind::FreeCommand,
+        observed_unix: 100,
+    }];
+    let merged = merge_free_quota_windows(&previous, &windows, 100, 21600);
+    assert_eq!(merged.valid_until_unix, Some(43300));
+    assert_eq!(merged.rate_limited_retry_after_secs, Some(43200));
+}

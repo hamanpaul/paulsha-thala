@@ -214,3 +214,59 @@ fn shared_quota_window_ordering_and_isolation() {
         }
     }
 }
+
+#[test]
+fn shared_quota_selects_each_window_independently_for_both_harnesses() {
+    for harness in ["claude", "codex"] {
+        for reverse in [false, true] {
+            let mut newest = row("newest", Some(5), Some(150));
+            newest.agent_model.harness = harness.into();
+            newest.weekly_reset_unix = Some(300);
+            newest.five_hour_observed_unix = Some(100);
+            let mut older = row("older", Some(50), Some(100));
+            older.agent_model.harness = harness.into();
+            older.weekly_reset_unix = Some(400);
+            older.five_hour_exhausted = true;
+            older.five_hour_observed_unix = Some(160);
+            older.five_hour_reset_unix = Some(250);
+            let mut inventory = row("inventory", None, None);
+            inventory.agent_model.harness = harness.into();
+            inventory.observed_unix = Some(200);
+            let mut rows = vec![newest, older, inventory];
+            if reverse {
+                rows.reverse();
+            }
+            share_subscription_quota(&mut rows);
+            for item in rows {
+                assert_eq!(
+                    (
+                        item.weekly_remaining_pct,
+                        item.weekly_reset_unix,
+                        item.weekly_observed_unix
+                    ),
+                    (Some(5), Some(300), Some(150))
+                );
+                assert_eq!(
+                    (
+                        item.five_hour_exhausted,
+                        item.five_hour_reset_unix,
+                        item.five_hour_observed_unix
+                    ),
+                    (true, Some(250), Some(160))
+                );
+                let before = merge_quota_windows(&item, &[], 249, 21600);
+                assert_eq!(before.weekly_remaining_pct, Some(5));
+                assert!(before.five_hour_exhausted);
+                assert!(!merge_quota_windows(&item, &[], 250, 21600).five_hour_exhausted);
+                assert_eq!(
+                    merge_quota_windows(&item, &[], 299, 21600).weekly_remaining_pct,
+                    Some(5)
+                );
+                assert_eq!(
+                    merge_quota_windows(&item, &[], 300, 21600).weekly_remaining_pct,
+                    None
+                );
+            }
+        }
+    }
+}

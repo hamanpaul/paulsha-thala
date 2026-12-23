@@ -41,7 +41,11 @@ fn write_doc(root: &Path, d: &Value) {
 
 /// 以 cortex 的寫法寫 abandon 證據（authority_digest＝source_revision、檔名為整份內容的 canonical 雜湊）。
 fn abandon(root: &Path, run: &str, work: &str, tamper: bool) -> String {
-    let digest = if tamper { "0".repeat(64) } else { S.to_string() };
+    let digest = if tamper {
+        "0".repeat(64)
+    } else {
+        S.to_string()
+    };
     abandon_with(root, run, work, &digest, |_| {}, |h| h)
 }
 
@@ -497,7 +501,12 @@ fn abandon_cortex_format_accepted_and_invalid_variants_rejected() {
     );
     // authority_digest 不是十六進位 / 與 source_revision 不同。
     assert_eq!(
-        abandon_verdict(&"g".repeat(64), ok, |h| h, |r| r["source_revision"] = json!("g".repeat(64))),
+        abandon_verdict(
+            &"g".repeat(64),
+            ok,
+            |h| h,
+            |r| r["source_revision"] = json!("g".repeat(64))
+        ),
         ["evidence_invalid"]
     );
     assert_eq!(

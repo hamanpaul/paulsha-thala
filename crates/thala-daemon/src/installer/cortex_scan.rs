@@ -373,7 +373,9 @@ fn check_abandon(root: &Path, name: &str, run: &Run) -> Result<(), String> {
         return Err(format!("{label} 的 authority_digest 格式不符"));
     };
     if run.source_revision.as_deref() != Some(digest) {
-        return Err(format!("{label} 的 authority_digest 與 run 的 source_revision 不符"));
+        return Err(format!(
+            "{label} 的 authority_digest 與 run 的 source_revision 不符"
+        ));
     }
     if name != format!("{}-{}.json", run.run_id, canonical_json_hash(&v)) {
         return Err(format!("{label} 的檔名與 run_id、內容雜湊不符"));

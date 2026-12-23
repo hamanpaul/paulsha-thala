@@ -98,3 +98,37 @@ fn event_failure_rolls_back_and_retry_restores() {
         AuthorizationRestoreOutcome::Restored(3)
     );
 }
+
+#[test]
+fn superseded_expiry_is_skipped_once() {
+    use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+    use thala_store::write::{
+        insert_authorization_version, restore_expired_authorization, AuthorizationRestoreOutcome,
+    };
+    use thala_testkit::builders::{
+        write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
+    };
+    let connection = open_in_memory().unwrap();
+    let facts = ClaimFactsBuilder::new("expiry-skipped").build();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let mut authorization = facts.authorization.clone();
+    authorization.version = 2;
+    authorization.expiry = Some(AuthorizationExpiryRecord {
+        expires_at_unix: 42,
+        restore: AuthorizationRestoreKind::Version(1),
+    });
+    write_expiring_authorization_fixture(&connection, &facts.claim.id, &authorization).unwrap();
+    authorization.version = 3;
+    authorization.expiry = None;
+    insert_authorization_version(&connection, &facts.claim.id, 3, &authorization).unwrap();
+    assert_eq!(
+        restore_expired_authorization(&connection, &facts.claim.id, 2, 42).unwrap(),
+        AuthorizationRestoreOutcome::Skipped(3)
+    );
+    assert_eq!(
+        restore_expired_authorization(&connection, &facts.claim.id, 2, 42).unwrap(),
+        AuthorizationRestoreOutcome::Unchanged
+    );
+    let events: i64 = connection.query_row("SELECT count(*) FROM scheduling_events WHERE kind = 'authorization_restore_skipped' AND authorization_version = 3 AND json_extract(detail_json, '$.expired_version') = 2", [], |row| row.get(0)).unwrap();
+    assert_eq!(events, 1);
+}

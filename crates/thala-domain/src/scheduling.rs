@@ -122,6 +122,7 @@ pub struct SchedulingPolicyVersionRecord {
 #[serde(rename_all = "snake_case")]
 pub enum SchedulingEventKind {
     PolicyActivated,
+    PolicyDeactivated,
     AuthorizationRestored,
     AuthorizationRestoreSkipped,
     Reselected,
@@ -151,7 +152,7 @@ impl SchedulingEventIntent {
             return invalid("事件 detail 必須是 JSON 物件");
         }
         let valid = match self.kind {
-            PolicyActivated => {
+            PolicyActivated | PolicyDeactivated => {
                 self.policy_digest.is_some()
                     && self.profile.is_some()
                     && self.claim.is_none()
@@ -574,6 +575,11 @@ pub fn scheduling_activation_input_digest(
     Digest::of(&(policy_digest, profile, expected_active_seq))
 }
 
+/// 停用請求的 digest：固定標記加預期狀態序號，同一請求重送則維持相同 digest。
+pub fn scheduling_deactivation_input_digest(expected_state_seq: Seq) -> Digest {
+    Digest::of(&("policy_deactivated", expected_state_seq))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SchedulingPolicyError {
     #[error("調度策略解析失敗：{0}")]
@@ -730,6 +736,7 @@ mod tests {
         use SchedulingEventKind::*;
         for kind in [
             PolicyActivated,
+            PolicyDeactivated,
             AuthorizationRestored,
             AuthorizationRestoreSkipped,
             Reselected,
@@ -739,7 +746,7 @@ mod tests {
             let mut e = event(kind);
             assert!(e.validate().is_err());
             match kind {
-                PolicyActivated => {
+                PolicyActivated | PolicyDeactivated => {
                     e.policy_digest = Some(Digest::of(&"policy"));
                     assert!(e.validate().is_err());
                     e.profile = Some(ProfileNameKind::Fast);
@@ -763,7 +770,7 @@ mod tests {
             }
             assert!(e.validate().is_ok());
             let required_fields: &[&str] = match kind {
-                PolicyActivated => &["policy_digest", "profile"],
+                PolicyActivated | PolicyDeactivated => &["policy_digest", "profile"],
                 AuthorizationRestored | AuthorizationRestoreSkipped => {
                     &["claim", "authorization_version"]
                 }
@@ -783,7 +790,7 @@ mod tests {
                 }
                 assert!(missing.validate().is_err(), "{kind:?} 缺少 {field}");
             }
-            if kind != PolicyActivated {
+            if kind != PolicyActivated && kind != PolicyDeactivated {
                 e.policy_digest = Some(Digest::of(&"policy"));
                 assert!(e.validate().is_ok());
             }
@@ -791,7 +798,7 @@ mod tests {
             bad.detail = json!([]);
             assert!(bad.validate().is_err());
             match kind {
-                PolicyActivated => {
+                PolicyActivated | PolicyDeactivated => {
                     for field in 0..4 {
                         let mut bad = e.clone();
                         match field {
@@ -830,6 +837,7 @@ mod tests {
         use SchedulingEventKind::*;
         for (kind, name) in [
             (PolicyActivated, "policy_activated"),
+            (PolicyDeactivated, "policy_deactivated"),
             (AuthorizationRestored, "authorization_restored"),
             (AuthorizationRestoreSkipped, "authorization_restore_skipped"),
             (Reselected, "reselected"),
@@ -869,6 +877,18 @@ mod tests {
         assert_ne!(
             scheduling_activation_input_digest(a, ProfileNameKind::Fast, Some(Seq(1))),
             scheduling_activation_input_digest(a, ProfileNameKind::Fast, Some(Seq(2)))
+        );
+    }
+
+    #[test]
+    fn deactivation_digest_depends_on_expected_seq() {
+        assert_eq!(
+            scheduling_deactivation_input_digest(Seq(1)),
+            scheduling_deactivation_input_digest(Seq(1))
+        );
+        assert_ne!(
+            scheduling_deactivation_input_digest(Seq(1)),
+            scheduling_deactivation_input_digest(Seq(2))
         );
     }
 

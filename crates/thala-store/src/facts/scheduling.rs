@@ -57,11 +57,33 @@ pub fn load_scheduling_policy_versions(
         .collect();
     result
 }
-/// 讀取最近一次啟用的調度策略。
+/// 讀取狀態序號：policy_activated 與 policy_deactivated 事件中最大的 recorded_seq；沒有任何事件時為 None。
+pub fn load_scheduling_state_seq(conn: &Connection) -> Result<Option<Seq>, StoreError> {
+    let seq: Option<i64> = conn.query_row(
+        "SELECT max(recorded_seq) FROM scheduling_events WHERE kind IN ('policy_activated', 'policy_deactivated')",
+        [],
+        |r| r.get(0),
+    )?;
+    seq.map(|s| {
+        u64::try_from(s)
+            .map(Seq)
+            .map_err(|e| StoreError::InvalidData(e.to_string()))
+    })
+    .transpose()
+}
+/// 讀取目前啟用的調度策略；狀態序號對應停用事件或沒有事件時為 None。
 pub fn load_active_scheduling_policy(
     conn: &Connection,
 ) -> Result<Option<SchedulingActivationRecord>, StoreError> {
-    let event: Option<(String, String, i64, String, String)> = conn.query_row("SELECT policy_digest, profile, recorded_seq, reason, detail_json FROM scheduling_events WHERE kind = 'policy_activated' ORDER BY recorded_seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?;
+    let Some(state) = load_scheduling_state_seq(conn)? else {
+        return Ok(None);
+    };
+    let state = i64::try_from(state.0).map_err(|e| StoreError::InvalidData(e.to_string()))?;
+    let event: (String, String, String, i64, String, String) = conn.query_row("SELECT kind, policy_digest, profile, recorded_seq, reason, detail_json FROM scheduling_events WHERE recorded_seq = ?1", [state], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+    if event.0 == "policy_deactivated" {
+        return Ok(None);
+    }
+    let event = Some((event.1, event.2, event.3, event.4, event.5));
     event
         .map(|(digest, profile, seq, reason, detail)| {
             let revision: String = conn.query_row(

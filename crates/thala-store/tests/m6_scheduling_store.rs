@@ -1,3 +1,5 @@
+mod common;
+
 use thala_domain::ids::NonEmptyString;
 use thala_domain::scheduling::{ProfileNameKind, SchedulingEventOutcome, SchedulingPolicyRecord};
 use thala_store::{connection::open_in_memory, facts, write};
@@ -416,6 +418,7 @@ fn event_deduplication_filters_and_validation() {
     bad.reason = NonEmptyString::new("無效").unwrap();
     for kind in [
         SchedulingEventKind::PolicyActivated,
+        SchedulingEventKind::PolicyDeactivated,
         SchedulingEventKind::AuthorizationRestored,
         SchedulingEventKind::AuthorizationRestoreSkipped,
         SchedulingEventKind::Reselected,
@@ -558,7 +561,7 @@ fn event_kind_fields_are_independently_rejected() {
                 valid.successor = Some(successor.clone());
             }
             SelectionWaiting | SelectionAsked => {}
-            PolicyActivated => unreachable!(),
+            PolicyActivated | PolicyDeactivated => unreachable!(),
         }
         assert!(valid.validate().is_ok(), "{kind:?}");
         assert!(matches!(
@@ -594,7 +597,7 @@ fn event_kind_fields_are_independently_rejected() {
                 extra.successor = Some(successor.clone());
                 cases.push(("successor", extra));
             }
-            PolicyActivated => unreachable!(),
+            PolicyActivated | PolicyDeactivated => unreachable!(),
         }
         for (field, invalid) in cases {
             let before = snapshot(&conn, "scheduling_events");
@@ -608,5 +611,232 @@ fn event_kind_fields_are_independently_rejected() {
                 "{kind:?} {field}"
             );
         }
+    }
+}
+
+// ---- 停用策略（狀態序號）----
+
+use thala_domain::ids::Seq;
+
+fn fixture_policy() -> SchedulingPolicyRecord {
+    SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap()
+}
+
+fn reason(text: &str) -> NonEmptyString {
+    NonEmptyString::new(text).unwrap()
+}
+
+fn activate_fast(
+    conn: &rusqlite::Connection,
+    expected: Option<Seq>,
+    at: u64,
+) -> SchedulingEventOutcome {
+    let policy = fixture_policy();
+    write::record_scheduling_policy_version(conn, &policy, 1).unwrap();
+    write::activate_scheduling_policy(
+        conn,
+        &policy.revision,
+        ProfileNameKind::Fast,
+        expected,
+        &reason("啟用"),
+        at,
+    )
+    .unwrap()
+}
+
+fn inserted(outcome: SchedulingEventOutcome) -> Seq {
+    match outcome {
+        SchedulingEventOutcome::Inserted(seq) => seq,
+        other => panic!("預期 Inserted：{other:?}"),
+    }
+}
+
+#[test]
+fn deactivate_returns_to_no_policy_and_reactivation_gets_new_seq() {
+    let conn = open_in_memory().unwrap();
+    assert_eq!(facts::load_scheduling_state_seq(&conn).unwrap(), None);
+    let first = inserted(activate_fast(&conn, None, 2));
+    assert_eq!(
+        facts::load_scheduling_state_seq(&conn).unwrap(),
+        Some(first)
+    );
+    assert!(facts::load_active_scheduling_policy(&conn)
+        .unwrap()
+        .is_some());
+    let off =
+        inserted(write::deactivate_scheduling_policy(&conn, first, &reason("停用"), 3).unwrap());
+    assert!(off.0 > first.0);
+    assert_eq!(facts::load_scheduling_state_seq(&conn).unwrap(), Some(off));
+    assert!(facts::load_active_scheduling_policy(&conn)
+        .unwrap()
+        .is_none());
+    // 以相同策略、profile、理由再啟用：預期序號不同，不是重送。
+    let again = inserted(activate_fast(&conn, Some(off), 4));
+    assert!(again.0 > off.0);
+    let active = facts::load_active_scheduling_policy(&conn)
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.activated_seq, again);
+    assert_eq!(active.previous_activated_seq, Some(off));
+    let kinds: Vec<_> = facts::load_scheduling_events(&conn, None, None)
+        .unwrap()
+        .into_iter()
+        .map(|e| serde_json::to_value(e.intent.kind).unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["policy_activated", "policy_deactivated", "policy_activated"]
+    );
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+    assert!(facts::mutation_audit_findings(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn deactivate_resend_is_duplicate_and_adds_no_event() {
+    let conn = open_in_memory().unwrap();
+    let first = inserted(activate_fast(&conn, None, 2));
+    let off =
+        inserted(write::deactivate_scheduling_policy(&conn, first, &reason("停用"), 3).unwrap());
+    let before = snapshot(&conn, "scheduling_events");
+    assert_eq!(
+        write::deactivate_scheduling_policy(&conn, first, &reason("停用"), 9).unwrap(),
+        SchedulingEventOutcome::Duplicate(off)
+    );
+    assert_eq!(before, snapshot(&conn, "scheduling_events"));
+}
+
+#[test]
+fn deactivate_refusals_write_nothing() {
+    use thala_domain::release::DispatchGateReason;
+    let conn = open_in_memory().unwrap();
+    // 沒有任何策略。
+    assert!(write::deactivate_scheduling_policy(&conn, Seq(1), &reason("停用"), 2).is_err());
+    let first = inserted(activate_fast(&conn, None, 2));
+    let before = snapshot(&conn, "scheduling_events");
+    // 預期序號不符。
+    assert!(
+        write::deactivate_scheduling_policy(&conn, Seq(first.0 + 5), &reason("停用"), 3).is_err()
+    );
+    assert_eq!(before, snapshot(&conn, "scheduling_events"));
+    // 維護中。
+    write::set_dispatch_gate(
+        &conn,
+        DispatchGateReason::ReleaseSwitch,
+        "測試",
+        "切換中",
+        true,
+    )
+    .unwrap();
+    let before = snapshot(&conn, "scheduling_events");
+    assert!(matches!(
+        write::deactivate_scheduling_policy(&conn, first, &reason("停用"), 3),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    assert_eq!(before, snapshot(&conn, "scheduling_events"));
+    // 已停用後再停用（沒有啟用策略）。
+    let conn = open_in_memory().unwrap();
+    let first = inserted(activate_fast(&conn, None, 2));
+    let off =
+        inserted(write::deactivate_scheduling_policy(&conn, first, &reason("停用"), 3).unwrap());
+    let before = snapshot(&conn, "scheduling_events");
+    assert!(write::deactivate_scheduling_policy(&conn, off, &reason("再停用"), 4).is_err());
+    assert_eq!(before, snapshot(&conn, "scheduling_events"));
+}
+
+#[test]
+fn activation_with_pre_deactivation_seq_is_refused() {
+    let conn = open_in_memory().unwrap();
+    let first = inserted(activate_fast(&conn, None, 2));
+    inserted(write::deactivate_scheduling_policy(&conn, first, &reason("停用"), 3).unwrap());
+    let before = snapshot(&conn, "scheduling_events");
+    let policy = fixture_policy();
+    assert!(write::activate_scheduling_policy(
+        &conn,
+        &policy.revision,
+        ProfileNameKind::Fast,
+        Some(first),
+        &reason("換策略"),
+        4
+    )
+    .is_err());
+    assert_eq!(before, snapshot(&conn, "scheduling_events"));
+}
+
+#[test]
+fn general_event_writer_refuses_deactivation_kind() {
+    let conn = open_in_memory().unwrap();
+    let first = inserted(activate_fast(&conn, None, 2));
+    let mut intent = facts::load_scheduling_events(&conn, None, None)
+        .unwrap()
+        .remove(0)
+        .intent;
+    intent.kind = thala_domain::scheduling::SchedulingEventKind::PolicyDeactivated;
+    intent.input_digest = thala_domain::scheduling::scheduling_deactivation_input_digest(first);
+    let before = snapshot(&conn, "scheduling_events");
+    assert!(write::record_scheduling_event(&conn, &intent, 3).is_err());
+    assert_eq!(before, snapshot(&conn, "scheduling_events"));
+}
+
+mod dispatch_after_deactivation {
+    use super::*;
+    use crate::common::m3::{dispatch_record, seeded_m3};
+    use thala_domain::job::JobIsolation;
+    use thala_domain::persona::Persona;
+    use thala_store::write::{DispatchOutcome, DispatchPreparationRecord, DispatchRefusalKind};
+
+    fn dispatch(
+        conn: &rusqlite::Connection,
+        facts: &thala_domain::facts::ClaimFacts,
+        budget: &thala_domain::budget::Budget,
+        name: &str,
+        seq: Option<Seq>,
+    ) -> write::DispatchReportRecord {
+        let record = dispatch_record(facts, budget, name, 1);
+        let pct = [(Persona::Builder, 1)].into_iter().collect();
+        write::dispatch_job_prepared(
+            conn,
+            &record,
+            8,
+            1_700_000_000,
+            None,
+            None,
+            None,
+            &pct,
+            None,
+            21_600,
+            None,
+            &Default::default(),
+            &DispatchPreparationRecord {
+                policy_activated_seq: seq,
+                authorization_latest_seq: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn preparation_from_activation_is_stale_after_deactivation_then_none_dispatches() {
+        let (conn, facts, budget) = seeded_m3(5);
+        let active = inserted(activate_fast(&conn, None, 2));
+        inserted(write::deactivate_scheduling_policy(&conn, active, &reason("停用"), 3).unwrap());
+        let stale = dispatch(&conn, &facts, &budget, "job", Some(active));
+        assert_eq!(stale.outcome, DispatchOutcome::CapacityFull);
+        assert_eq!(stale.refusal, Some(DispatchRefusalKind::PreparationStale));
+        let fresh = dispatch(&conn, &facts, &budget, "job", None);
+        assert_eq!(fresh.outcome, DispatchOutcome::Dispatched);
+    }
+
+    #[test]
+    fn begin_launch_is_not_refused_by_earlier_policy_switch_after_deactivation() {
+        let (conn, facts, budget) = seeded_m3(5);
+        let old = dispatch_record(&facts, &budget, "old", 1);
+        assert_eq!(
+            dispatch(&conn, &facts, &budget, "old", None).outcome,
+            DispatchOutcome::Dispatched
+        );
+        let active = inserted(activate_fast(&conn, None, 2));
+        assert!(!write::begin_launch(&conn, &old.job.r#ref, JobIsolation::UidSeparated).unwrap());
+        inserted(write::deactivate_scheduling_policy(&conn, active, &reason("停用"), 3).unwrap());
+        assert!(write::begin_launch(&conn, &old.job.r#ref, JobIsolation::UidSeparated).unwrap());
     }
 }

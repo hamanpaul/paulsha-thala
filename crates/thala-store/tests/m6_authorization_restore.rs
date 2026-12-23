@@ -298,6 +298,8 @@ fn restored_contents_events_and_retry_are_atomic() {
         serde_json::from_str::<serde_json::Value>(&event.3).unwrap(),
         serde_json::json!({"expired_version": 2, "restored_from": 1})
     );
+    let shape: (String, i64) = connection.query_row("SELECT claim_id, length(input_digest) FROM scheduling_events WHERE job_id IS NULL AND attempt IS NULL AND successor_job_id IS NULL AND successor_attempt IS NULL AND policy_digest IS NULL AND profile IS NULL", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(shape, (facts.claim.id.as_ref().to_owned(), 64));
     let after = write_counts(&connection);
     assert_eq!(after.0, before.0 + 1);
     assert_eq!(after.1, before.1 + 1);

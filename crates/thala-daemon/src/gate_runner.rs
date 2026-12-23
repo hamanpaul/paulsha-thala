@@ -1153,15 +1153,16 @@ fn run_cargo_test(
             }
         }
         // 所有 Unix 部署的 wrapper 均由 install_session_leader 設為 subreaper；
-        // 依設計僅 UID 隔離（Container 或持有租約的 Local）執行期間回收，
-        // Local 同 UID 保持原行為。
+        // UID 隔離（Container 或持有租約的 Local）與受管的同 UID 直接部署在執行期間回收；
+        // 不回收時，以 /proc/<pid> 判斷程序已結束的測試會看到殭屍而失敗。未受管 Local 保持原行為。
         let (exit, timed_out, output, killed) = run_capture_with_adopted_reaping(
             test,
             launch,
             config.straggler_grace_secs,
             runtime_dir,
             stderr_log,
-            crate::wrapper::uses_attempt_object_context(launch, config.deployment),
+            crate::wrapper::uses_attempt_object_context(launch, config.deployment)
+                || config.is_managed_same_uid(launch.isolation),
         )?;
         stragglers_killed = stragglers_killed.saturating_add(killed);
         stdout_log.write_all(&output)?;

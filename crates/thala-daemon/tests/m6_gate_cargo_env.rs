@@ -528,12 +528,13 @@ fn cargo_test_cargo_settings_follow_local_isolation() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cargo_test_reaps_adopted_children_only_for_leased_local_jobs() {
+fn cargo_test_reaps_adopted_children_for_leased_and_managed_same_uid_jobs() {
     use thala_domain::job::JobIsolation;
 
-    for (isolation, expected, iterations) in [
-        (JobIsolation::UidSeparated, "reaped", 50),
-        (JobIsolation::SameUidOptIn, "zombie", 15),
+    for (isolation, managed, expected, iterations) in [
+        (JobIsolation::UidSeparated, false, "reaped", 50),
+        (JobIsolation::SameUidOptIn, true, "reaped", 50),
+        (JobIsolation::SameUidOptIn, false, "zombie", 15),
     ] {
         let runtime = common::TestRuntime::new().unwrap();
         let worktree = &runtime.repo_dir;
@@ -594,6 +595,12 @@ fn cargo_test_reaps_adopted_children_only_for_leased_local_jobs() {
         fs::write(&fake_cargo, source).unwrap();
         fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
         let mut config = common::daemon_config(&runtime).unwrap();
+        config.managed_release = managed;
+        if managed {
+            let program = runtime.root.path().join("program");
+            fs::create_dir_all(program.join("cargo-vendor")).unwrap();
+            config.paths.program_root = program.to_string_lossy().into_owned();
+        }
         config
             .toolchain_executables
             .insert("cargo".into(), fake_cargo.to_string_lossy().into_owned());

@@ -143,3 +143,40 @@ fn models_are_sorted_and_pi_is_excluded() {
         (None, None, None)
     );
 }
+
+#[test]
+fn reset_boundary_and_zero_are_distinct_from_unknown() {
+    use thala_domain::resource::{
+        merge_quota_windows, QuotaSourceKind, QuotaWindowKind, QuotaWindowRecord,
+    };
+    let base = availability("codex", "model");
+    let window = QuotaWindowRecord {
+        window: QuotaWindowKind::Weekly,
+        used_pct: Some(95),
+        resets_at_unix: Some(2000),
+        source: QuotaSourceKind::RealJobEvent,
+        observed_unix: 1000,
+    };
+    for (now, remaining, reset) in [(1999, Some(5), Some(2000)), (2000, None, None)] {
+        let merged = merge_quota_windows(&base, std::slice::from_ref(&window), now, 21_600);
+        let view = subscription_quota_views(&[merged], now)
+            .into_iter()
+            .find(|q| q.subscription == "codex")
+            .unwrap();
+        assert_eq!(
+            (view.weekly_remaining_pct, view.weekly_reset_unix),
+            (remaining, reset)
+        );
+    }
+    let full = QuotaWindowRecord {
+        used_pct: Some(100),
+        resets_at_unix: None,
+        ..window
+    };
+    let merged = merge_quota_windows(&base, &[full], 1000, 21_600);
+    let view = subscription_quota_views(&[merged], 1000)
+        .into_iter()
+        .find(|q| q.subscription == "codex")
+        .unwrap();
+    assert_eq!(view.weekly_remaining_pct, Some(0));
+}

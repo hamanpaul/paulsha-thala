@@ -475,3 +475,155 @@ fn record_reselect_event_tx(
     record_scheduling_event_tx(tx, &intent, now)?;
     Ok(())
 }
+
+/// 到期授權的處理結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorizationRestoreOutcome {
+    /// 已新增還原版本。
+    Restored(u32),
+    /// 最新版本已改變，無須還原。
+    Skipped(u32),
+    /// 尚未到期或已處理。
+    Unchanged,
+}
+
+/// 在同一交易中檢查到期狀態、還原授權並記錄事件。
+pub fn restore_expired_authorization(
+    connection: &rusqlite::Connection,
+    claim: &ClaimId,
+    expired_version: u32,
+    now_unix: u64,
+) -> Result<AuthorizationRestoreOutcome, StoreError> {
+    use thala_domain::authorization::AuthorizationRestoreKind;
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        if !facts::load_due_authorization_expiries(tx, now_unix)?
+            .contains(&(claim.clone(), expired_version))
+        {
+            return Ok(AuthorizationRestoreOutcome::Unchanged);
+        }
+        let (latest, _) =
+            facts::m5::latest_authorization(tx, claim)?.ok_or_else(|| m5::refused("授權不存在"))?;
+        if latest != expired_version {
+            record_authorization_restore_event(
+                tx,
+                claim,
+                expired_version,
+                latest,
+                SchedulingEventKind::AuthorizationRestoreSkipped,
+                serde_json::json!({"expired_version": expired_version}),
+                now_unix,
+            )?;
+            return Ok(AuthorizationRestoreOutcome::Skipped(latest));
+        }
+        let content: String = tx.query_row(
+            "SELECT content_json FROM authorization WHERE claim_id = ?1 AND version = ?2",
+            params![claim.as_ref(), expired_version],
+            |r| r.get(0),
+        )?;
+        let authorization: Authorization = serde_json::from_str(&content)?;
+        let Some(AuthorizationRestoreKind::Version(target)) =
+            authorization.expiry.map(|expiry| expiry.restore)
+        else {
+            return Err(m5::refused("還原目標無效"));
+        };
+        let content: Option<String> = tx
+            .query_row(
+                "SELECT content_json FROM authorization WHERE claim_id = ?1 AND version = ?2",
+                params![claim.as_ref(), target],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut restored: Authorization =
+            serde_json::from_str(&content.ok_or_else(|| m5::refused("還原目標不存在"))?)?;
+        if restored.expiry.is_some() {
+            return Err(m5::refused("還原目標不可帶到期條件"));
+        }
+        let version = latest
+            .checked_add(1)
+            .ok_or_else(|| m5::refused("授權版本溢位"))?;
+        restored.version = version;
+        let before = current_facts_seq(tx)?.0;
+        insert_authorization_version_tx(tx, claim, version, &restored)?;
+        let mut stmt = tx.prepare("SELECT a.claim_id, a.version, c.parent_claim_id FROM authorization a JOIN claims c ON c.claim_id = a.claim_id WHERE a.created_seq > ?1 ORDER BY a.created_seq")?;
+        let rows = stmt
+            .query_map(
+                [i64::try_from(before).map_err(|e| StoreError::InvalidData(e.to_string()))?],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, u32>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (id, new_version, parent) in rows {
+            let event_claim = ClaimId::from(id);
+            let (old_version, detail) = if &event_claim == claim {
+                (
+                    expired_version,
+                    serde_json::json!({"expired_version": expired_version, "restored_from": target}),
+                )
+            } else {
+                let old = new_version
+                    .checked_sub(1)
+                    .ok_or_else(|| m5::refused("子授權版本無效"))?;
+                let parent = parent.ok_or_else(|| m5::refused("子授權缺少父 claim"))?;
+                let parent_version: u32 = tx.query_row(
+                    "SELECT max(version) FROM authorization WHERE claim_id = ?1",
+                    [&parent],
+                    |r| r.get(0),
+                )?;
+                (
+                    old,
+                    serde_json::json!({"expired_version": old, "parent": parent, "parent_version": parent_version}),
+                )
+            };
+            record_authorization_restore_event(
+                tx,
+                &event_claim,
+                old_version,
+                new_version,
+                SchedulingEventKind::AuthorizationRestored,
+                detail,
+                now_unix,
+            )?;
+        }
+        insert_notification_tx(
+            tx,
+            Some(claim),
+            NotificationKind::NextStepChanged,
+            current_facts_seq(tx)?,
+            now_unix,
+        )?;
+        Ok(AuthorizationRestoreOutcome::Restored(version))
+    })
+}
+
+fn record_authorization_restore_event(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    expired_version: u32,
+    version: u32,
+    kind: SchedulingEventKind,
+    detail: serde_json::Value,
+    now: u64,
+) -> Result<(), StoreError> {
+    let intent = SchedulingEventIntent {
+        kind,
+        input_digest: Digest::of(&("authorization_expired", claim, expired_version)),
+        reason: NonEmptyString::new("authorization_expired")
+            .map_err(|e| StoreError::InvalidData(e.to_string()))?,
+        claim: Some(claim.clone()),
+        job: None,
+        successor: None,
+        policy_digest: None,
+        profile: None,
+        authorization_version: Some(version),
+        detail,
+    };
+    record_scheduling_event_tx(tx, &intent, now)?;
+    Ok(())
+}

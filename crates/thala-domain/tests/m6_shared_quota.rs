@@ -105,3 +105,112 @@ fn legacy_observations_expire_and_other_harnesses_stay_separate() {
         assert!(!merge_quota_windows(other, &[], 3700, 21600).five_hour_exhausted);
     }
 }
+
+#[test]
+fn shared_quota_window_ordering_and_isolation() {
+    for reverse in [false, true] {
+        for harness in ["claude", "codex"] {
+            let mut old = row("old", Some(5), Some(100));
+            old.agent_model.harness = harness.into();
+            old.weekly_reset_unix = Some(900);
+            old.five_hour_exhausted = true;
+            old.five_hour_observed_unix = Some(100);
+            old.five_hour_reset_unix = Some(500);
+            let mut new = row("new", Some(50), Some(200));
+            new.agent_model.harness = harness.into();
+            new.weekly_reset_unix = Some(300);
+            new.five_hour_observed_unix = Some(200);
+            new.five_hour_reset_unix = Some(400);
+            new.credential_ok = false;
+            new.cli_present = false;
+            let mut inventory = row("inventory", None, None);
+            inventory.agent_model.harness = harness.into();
+            inventory.observed_unix = Some(250);
+            let mut rows = vec![old, new, inventory];
+            if reverse {
+                rows.reverse();
+            }
+            share_subscription_quota(&mut rows);
+            for item in &rows {
+                assert_eq!(
+                    (
+                        item.weekly_remaining_pct,
+                        item.weekly_reset_unix,
+                        item.weekly_observed_unix
+                    ),
+                    (Some(50), Some(300), Some(200))
+                );
+                assert_eq!(
+                    (
+                        item.five_hour_exhausted,
+                        item.five_hour_reset_unix,
+                        item.five_hour_observed_unix
+                    ),
+                    (false, Some(400), Some(200))
+                );
+                assert_eq!(item.credential_ok, item.agent_model.model != "new");
+                assert_eq!(item.cli_present, item.agent_model.model != "new");
+                assert_eq!(
+                    merge_quota_windows(item, &[], 299, 21600).weekly_remaining_pct,
+                    Some(50)
+                );
+                assert_eq!(
+                    merge_quota_windows(item, &[], 300, 21600).weekly_remaining_pct,
+                    None
+                );
+            }
+        }
+        let mut a = row("a", Some(5), Some(100));
+        a.weekly_reset_unix = Some(300);
+        a.five_hour_observed_unix = Some(110);
+        a.five_hour_exhausted = true;
+        a.five_hour_reset_unix = Some(200);
+        let mut b = row("b", Some(5), Some(100));
+        b.weekly_reset_unix = Some(400);
+        b.five_hour_observed_unix = Some(110);
+        b.five_hour_exhausted = true;
+        b.five_hour_reset_unix = Some(250);
+        let mut rows = vec![a, b];
+        for harness in ["agy", "copilot", "pi", "unknown", "codex"] {
+            let mut isolated = row(harness, Some(80), Some(500));
+            isolated.agent_model.harness = harness.into();
+            rows.push(isolated);
+        }
+        let mut other_subscription = row("other-subscription", Some(70), Some(500));
+        other_subscription.subscription = "another".into();
+        rows.push(other_subscription);
+        let originals = rows[2..].to_vec();
+        if reverse {
+            rows.reverse();
+        }
+        share_subscription_quota(&mut rows);
+        for original in originals {
+            assert_eq!(
+                rows.iter()
+                    .find(|r| r.agent_model.model == original.agent_model.model),
+                Some(&original)
+            );
+        }
+        for item in rows
+            .iter()
+            .filter(|r| ["a", "b"].contains(&r.agent_model.model.as_str()))
+        {
+            assert_eq!(
+                (
+                    item.weekly_remaining_pct,
+                    item.weekly_reset_unix,
+                    item.weekly_observed_unix
+                ),
+                (Some(5), Some(400), Some(100))
+            );
+            assert_eq!(
+                (
+                    item.five_hour_exhausted,
+                    item.five_hour_reset_unix,
+                    item.five_hour_observed_unix
+                ),
+                (true, Some(250), Some(110))
+            );
+        }
+    }
+}

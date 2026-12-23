@@ -219,13 +219,13 @@ pub fn share_subscription_quota(rows: &mut [SubscriptionAvailability]) {
                 row.weekly_remaining_pct.map(|v| 255 - v),
                 row.weekly_reset_unix,
             );
-            if entry.0.is_none_or(|old| candidate > old) {
+            if entry.0.map_or(true, |old| candidate > old) {
                 entry.0 = Some(candidate);
             }
         }
         if let Some(time) = five_time {
             let candidate = (time, row.five_hour_exhausted, row.five_hour_reset_unix);
-            if entry.1.is_none_or(|old| candidate > old) {
+            if entry.1.map_or(true, |old| candidate > old) {
                 entry.1 = Some(candidate);
             }
         }

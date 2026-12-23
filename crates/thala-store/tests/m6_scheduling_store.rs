@@ -840,3 +840,22 @@ mod dispatch_after_deactivation {
         assert!(write::begin_launch(&conn, &old.job.r#ref, JobIsolation::UidSeparated).unwrap());
     }
 }
+
+#[test]
+fn snapshot_active_and_state_seq_stay_consistent_under_concurrent_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let writer = thala_store::connection::open_path(&path).unwrap();
+    let first = inserted(activate_fast(&writer, None, 2));
+    let reader = thala_store::connection::open_read_only(&path).unwrap();
+    let (active, state) = facts::load_scheduling_snapshot_with(&reader, || {
+        // 讀完狀態序號後，另一連線停用策略。
+        write::deactivate_scheduling_policy(&writer, first, &reason("停用"), 3).unwrap();
+    })
+    .unwrap();
+    assert_eq!(state, Some(first));
+    assert_eq!(active.unwrap().activated_seq, first);
+    let (active, state) = facts::load_scheduling_snapshot(&reader).unwrap();
+    assert!(active.is_none());
+    assert!(state.unwrap().0 > first.0);
+}

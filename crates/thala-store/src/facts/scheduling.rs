@@ -71,6 +71,25 @@ pub fn load_scheduling_state_seq(conn: &Connection) -> Result<Option<Seq>, Store
     })
     .transpose()
 }
+/// 在同一個讀取交易內讀取狀態序號與目前啟用的策略，兩者必屬同一狀態（show 與停用的預期序號依此對應）。
+pub fn load_scheduling_snapshot(
+    conn: &Connection,
+) -> Result<(Option<SchedulingActivationRecord>, Option<Seq>), StoreError> {
+    load_scheduling_snapshot_with(conn, || {})
+}
+/// 同 [`load_scheduling_snapshot`]；`between` 在兩次讀取之間執行，僅供測試注入並行寫入。
+#[doc(hidden)]
+pub fn load_scheduling_snapshot_with(
+    conn: &Connection,
+    between: impl FnOnce(),
+) -> Result<(Option<SchedulingActivationRecord>, Option<Seq>), StoreError> {
+    let tx = conn.unchecked_transaction()?;
+    let state = load_scheduling_state_seq(&tx)?;
+    between();
+    let active = load_active_scheduling_policy(&tx)?;
+    tx.commit()?;
+    Ok((active, state))
+}
 /// 讀取目前啟用的調度策略；狀態序號對應停用事件或沒有事件時為 None。
 pub fn load_active_scheduling_policy(
     conn: &Connection,

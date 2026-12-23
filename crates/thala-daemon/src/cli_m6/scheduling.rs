@@ -405,8 +405,8 @@ fn seq_value(seq: Option<Seq>) -> Value {
 
 fn show(config: &DaemonConfig, text: bool) -> Result<String, CliError> {
     let connection = open_read(config)?;
-    let active = thala_store::facts::load_active_scheduling_policy(&connection)
-        .map_err(|_| CliError::Store)?;
+    let (active, state_seq) =
+        thala_store::facts::load_scheduling_snapshot(&connection).map_err(|_| CliError::Store)?;
     let active = active.map_or(Value::Null, |a| {
         json!({
             "revision": a.version.revision,
@@ -417,8 +417,6 @@ fn show(config: &DaemonConfig, text: bool) -> Result<String, CliError> {
             "reason": a.reason.as_str(),
         })
     });
-    let state_seq =
-        thala_store::facts::load_scheduling_state_seq(&connection).map_err(|_| CliError::Store)?;
     render(
         &json!({ "active": active, "state_seq": seq_value(state_seq) }),
         text,

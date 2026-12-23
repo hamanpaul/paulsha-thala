@@ -651,3 +651,56 @@ fn deactivate_mismatch_exits_3_with_current_seq() {
     let (_, shown, _) = env.run(&["scheduling", "show"]);
     assert_eq!(shown["active"]["revision"], "rev-a");
 }
+
+#[test]
+fn daily_date_offsets_and_rejection() {
+    let env = Env::new();
+    let (code, view, stderr) = env.run(&["scheduling", "daily", "--date", "2026-12-23"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(view["start_unix"], 1797955200_i64);
+    assert_eq!(view["end_unix"], 1798041600_i64);
+    let (code, utc, _) = env.run(&[
+        "scheduling",
+        "daily",
+        "--date",
+        "2026-12-23",
+        "--utc-offset",
+        "+00:00",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(utc["start_unix"], 1797984000_i64);
+    let (code, _, _) = env.run(&[
+        "scheduling",
+        "daily",
+        "--date",
+        "2026-12-23",
+        "--utc-offset",
+        "-05:30",
+    ]);
+    assert_eq!(code, 0);
+    for args in [
+        vec!["scheduling", "daily"],
+        vec!["scheduling", "daily", "--date", "2026-02-29"],
+        vec!["scheduling", "daily", "--date", "2026-2-1"],
+        vec![
+            "scheduling",
+            "daily",
+            "--date",
+            "2026-12-23",
+            "--utc-offset",
+            "+14:01",
+        ],
+    ] {
+        assert_eq!(env.run(&args).0, 2, "{args:?}");
+    }
+    let (code, view, _) = env.run(&[
+        "scheduling",
+        "daily",
+        "--date",
+        "2026-12-23",
+        "--as-of-seq",
+        "999999999",
+    ]);
+    assert_eq!(code, 3);
+    assert!(view["current_seq"].is_number());
+}

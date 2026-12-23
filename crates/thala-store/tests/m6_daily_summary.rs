@@ -309,7 +309,10 @@ fn selection_reasons_and_subscription_cost_are_not_misclassified() {
             } else {
                 serde_json::json!(reason)
             };
-            let trace = serde_json::json!({"reason":reason,"skipped":[],"selected":null,"entered_api":false,"api_budget_remaining":null,"api_estimate":null,"refusal":null});
+            let mut trace = serde_json::json!({"reason":reason,"skipped":[],"selected":null,"entered_api":false,"api_budget_remaining":null,"api_estimate":null,"refusal":null});
+            if i == 3 {
+                trace.as_object_mut().unwrap().remove("reason");
+            }
             conn.execute(
                 "INSERT INTO job_selection_traces(job_id,attempt,trace_json) VALUES (?1,1,?2)",
                 params![name, trace.to_string()],

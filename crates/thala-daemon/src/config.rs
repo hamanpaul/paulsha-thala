@@ -546,19 +546,26 @@ impl RuntimePaths {
 }
 
 impl DaemonConfig {
+    /// 受管的同 UID 直接部署：隔離差異由 owner 接受，gate 證據與容器部署同樣採信（owner 2026-12-23 Q53）。
+    /// 其他同 UID 模式（未受管 Local、開發與測試）不在此列。claim 的 opt-in 在派工與 launch 時判定，不在收取時重查。
+    pub fn is_managed_same_uid(&self, isolation: thala_domain::job::JobIsolation) -> bool {
+        self.deployment == DeploymentKind::Local
+            && self.seeds_builtin_release()
+            && isolation == thala_domain::job::JobIsolation::SameUidOptIn
+    }
+
     /// 標示受管 Local 同 UID 模式由 owner 接受的隔離差異。
     pub fn same_uid_doctor_entry(
         &self,
         isolation: Option<thala_domain::job::JobIsolation>,
     ) -> Option<thala_domain::projection::DoctorEntry> {
-        (self.deployment == DeploymentKind::Local
-            && self.seeds_builtin_release()
-            && isolation == Some(thala_domain::job::JobIsolation::SameUidOptIn))
-        .then(|| thala_domain::projection::DoctorEntry {
+        isolation
+            .is_some_and(|isolation| self.is_managed_same_uid(isolation))
+            .then(|| thala_domain::projection::DoctorEntry {
             kind: thala_domain::projection::DoctorKind::UidSeparationUnavailable,
             claim: None,
             job: None,
-            detail: "accepted: 直接部署，隔離模式＝同 UID；owner 已接受的同 UID 隔離差異：daemon、Core、agent job 與 consumer 使用同一帳號，job 可讀取該帳號的憑證並修改正式狀態；consumer 在 OS 層可直接讀 DB，唯讀由 consumer 入口保證（Q30 Q-D）；A-R4（必要三項除外）、A-R9、A-R10、A-R12 的隔離不適用（A-R2）；系統層 harness 政策檔改用逐 job 使用者層設定；必要三項另行處置，Docker API 見 DockerApiReachable 項。".into(),
+            detail: "accepted: 直接部署，隔離模式＝同 UID；owner 已接受的同 UID 隔離差異：daemon、Core、agent job 與 consumer 使用同一帳號，job 可讀取該帳號的憑證並修改正式狀態，包含 gate 結果；ship_required gate 的證據仍採信（Q53）；consumer 在 OS 層可直接讀 DB，唯讀由 consumer 入口保證（Q30 Q-D）；A-R4（必要三項除外）、A-R9、A-R10、A-R12 的隔離不適用（A-R2）；系統層 harness 政策檔改用逐 job 使用者層設定；必要三項另行處置，Docker API 見 DockerApiReachable 項。".into(),
         })
     }
 
@@ -1165,6 +1172,7 @@ mod tests {
             "A-R2",
             "DockerApiReachable",
             "Q30",
+            "Q53",
         ] {
             assert!(entry.detail.contains(text), "missing {text}");
         }

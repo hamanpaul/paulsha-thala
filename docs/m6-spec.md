@@ -34,6 +34,7 @@
 | 2026-12-05 | 設計先行的待裁決事項：直接部署接受共用主機 PID 與網路 namespace、journald 保存外層日誌，#32 採合作式上限；動態調度的 planner 最低 tier3、builder 最低 tier1、reviewer 嚴格高於 builder，額度觀測重疊採保守扣除，重試上限每個 stage 各自計算；汰換 cortex **不建 fence（cortex 棄用）**、`hippo-adoption-bro-watch` 保留並改接 Thala、只服務 cortex 的維運入口依「Thala 有對應入口就改名改接，沒有就移除，Thala 修不到的到 hippo 開 issue」處理、未決的 legacy 工作有交付的補結案其餘拒絕 | §6、§0.3 第 12 項，各設計定稿 |
 | 2026-12-05 | §11 十三項全部裁決。其中三項與作者的建議不同：直接部署允許退為同 UID（第 3 項）、舊環境的保存物讀回驗證通過即移除（第 7 項）、agent job 的執行緒上限為 8（第 8 項） | §11 |
 | 2026-12-16 | 交接在 gb10、9900X 不在範圍（Q25）；paulshaclaw 照規格遷移（Q26）；正式直接部署採非 root 同 UID，consumer 可讀 DB 為接受的差異（Q30）；Docker API ack 由 owner 接受並由 doctor 標示（Q31）；UID 隔離完整重驗移 M7（Q32）；A-INT 在 gb10 主機的獨立 instance 彩排（Q33）；a3dockerct 移 M7（Q34） | §1.2、§2、§3、§5.1、§6、§9.3、§11 |
+| 2026-12-23 | 受管的同 UID 直接部署採信 ship_required gate 的證據（Q53），修訂 M3 的裁決 3 | §11.2 |
 | 2026-11-05 | 動態調度是 M6 第一項（m5-owner-70） | §4 |
 
 ### 0.3 計畫與現況的衝突（記錄，不翻案）
@@ -719,6 +720,11 @@ owner 逐項裁決，原話記在編排目錄的裁決紀錄。標「與建議�
 - Q33：A-INT 直接部署在 gb10 主機以獨立 instance 和真實 harness 彩排（§1.2、§3.3、§3.5）。
 - Q34：Container 部署的 Docker 探測失敗停派移 M7（§1.3、§9.3）。
 - Q23 更正版：schema_compat (7,7,7)，不向下相容；退回還原升級前自動備份，放棄換版後寫入資料，備份損壞才以整套重裝為最後手段（§3.1）。
+
+### 11.2 owner 裁決（2026-12-23）
+
+- Q53：受管的同 UID 直接部署（`deployment=local`、`managed_release=true`，且 claim 授權 `same_uid_opt_in`，於派工與 launch 時判定）採信 `ship_required` gate 的證據，通過與失敗都與容器部署相同。修訂 2026-10-10 裁決 3（`docs/m3-spec.md` §14.5 第 3 項、§6.9.2）；未受管的 Local 與開發、測試用的同 UID 執行維持不採信。
+  接受的差異：job 與 Core 同一帳號，理論上可以改寫 gate 結果；結果仍標 `isolation=same_uid_opt_in`，doctor 列為 owner 已接受。補償措施：主 agent 在核准每個 ship candidate 前，於另一份 checkout 獨立重跑檢查。
 
 ## 12. 下一步
 

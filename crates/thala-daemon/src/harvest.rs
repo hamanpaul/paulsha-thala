@@ -515,7 +515,9 @@ fn harvest_job_with_throttle_fence(
         &runtime_dir,
         &config.inherited_env,
     );
+    // 同 UID 的 job 可以改寫 gate 結果，預設不採信 ship_required；受管的同 UID 直接部署由 owner 接受此差異。
     if runtime.isolation == thala_domain::job::JobIsolation::SameUidOptIn
+        && !config.is_managed_same_uid(runtime.isolation)
         && matches!(
             &launch.kind,
             thala_domain::job::LaunchKind::Gate { gate, .. }

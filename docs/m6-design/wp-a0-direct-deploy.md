@@ -1020,7 +1020,7 @@ doctor 至少輸出：
 
 同 UID 模式顯示 degraded。UID 專用檢查不得顯示通過。
 
-Docker API 在同 UID 下依 Q31 歸為 owner 已接受；判斷金鑰保護及證據一致性不得標為不適用。必要檢查失敗或待查時保留相關 launch 阻擋。
+Docker API 在同 UID 下依 Q31 歸為 owner 已接受；判斷金鑰保護及證據一致性不得標為不適用。`ship_required` gate 的證據在受管同 UID 部署採信，屬於 owner 已接受的差異（2026-12-23 Q53，`docs/m6-spec.md` §11.2）。必要檢查失敗或待查時保留相關 launch 阻擋。
 
 ## 12. 拆成 claim 的建議
 

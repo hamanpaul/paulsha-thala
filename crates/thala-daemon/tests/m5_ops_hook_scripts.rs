@@ -190,10 +190,6 @@ impl TestEnv {
         self.run_ctl_with_env_timeout(args, stdin_data, extra_env, None)
     }
 
-    fn run_ctl_with_timeout(&self, args: &[&str], timeout_secs: u64) -> (i32, String, String) {
-        self.run_ctl_with_env_timeout(args, None, &[], Some(timeout_secs))
-    }
-
     /// 時限為 `timeout_secs`；`stop_file` 一出現就以 TERM 結束 ctl（輪詢在測試端，不改腳本）。
     fn run_ctl_until_file(
         &self,

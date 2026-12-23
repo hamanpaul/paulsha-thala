@@ -76,6 +76,14 @@ fn attempt_boundaries_and_observability_are_stable_at_cutoff() {
     assert_eq!(before.usage.len(), 1);
     assert_eq!(before.usage[0].attempts, 1);
     assert_eq!(before.api_spend[0].cost_micros, Some(7));
+    let later = dispatch_record(&claim, &budget, "daily-later", 1);
+    dispatch_job(&conn, &later, 20, 10).unwrap();
+    conn.execute(
+        "INSERT INTO job_result_clock(job_id,attempt,terminal_unix) VALUES ('daily-later',1,120)",
+        [],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO job_usage(job_id,attempt,agent_harness,agent_model,source,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,settled_units,overrun_units,cost_micros,recorded_seq) VALUES ('daily-later',1,'codex','model','harness_events',9,9,9,9,9,0,9,16)", []).unwrap();
     assert_eq!(
         before,
         facts::load_daily_summary(&conn, 100, 200, Seq(11)).unwrap()

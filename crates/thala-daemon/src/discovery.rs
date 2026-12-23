@@ -2360,6 +2360,7 @@ pub(crate) fn collect_for_harness(
         used_skills,
         skill_usage_reported,
         rate_limit_retry_after_secs,
+        quota_windows: Vec::new(),
     }
 }
 
@@ -2889,20 +2890,18 @@ fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Ve
             .collect()
         }
         HarnessKind::Agy => {
-            if event.get("type").and_then(serde_json::Value::as_str) != Some("result")
-                || event.get("status").and_then(serde_json::Value::as_str) != Some("ERROR")
+            if event.get("event").and_then(serde_json::Value::as_str) != Some("result")
+                || event
+                    .pointer("/result/status")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("ERROR")
             {
                 return Vec::new();
             }
             event
-                .get("error")
-                .filter(|value| !value.is_null())
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| value.to_string())
-                })
+                .pointer("/result/error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
                 .into_iter()
                 .collect()
         }
@@ -3058,7 +3057,7 @@ fn parse_json_lines(bytes: &[u8]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn read_small(path: &str) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_small(path: &str) -> std::io::Result<Vec<u8>> {
     crate::envelope_io::read_limited_nofollow(Path::new(path), 4 * 1024 * 1024)
 }
 

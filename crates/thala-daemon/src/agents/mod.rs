@@ -37,6 +37,8 @@ pub struct CollectedFacts {
     /// Parsed retry-after from the adapter; the wrapper persists this value unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_retry_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_windows: Vec<thala_domain::resource::QuotaWindowRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -855,6 +857,7 @@ impl AgentPort for FakeAgentAdapter {
             used_skills,
             skill_usage_reported,
             rate_limit_retry_after_secs,
+            quota_windows: Vec::new(),
         }
     }
 }

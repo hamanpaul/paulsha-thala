@@ -10,6 +10,12 @@
 
 agy stderr（含 `AGY_ERROR`）及狀態為 `ERROR` 的 stream-json result 的 `error` 欄位按不分大小寫的子字串比對。`individual quota reached` 表示個人額度用盡，歸為 `weekly_quota_exhausted`，復原時改派；`resource_exhausted` 表示限流，歸為 `rate_limited`，復原時等待。同時出現時，既有分類優先序讓額度用盡優先。一般回答與成功 result 不作結構化錯誤比對。其他既有 agy markers 維持原義，其他 harness 的 markers 不變。
 
+## 真實事件與重置時間
+
+#91 記錄的正式環境 stream-json 事件為 `{"event":"result","result":{"status":"ERROR","error":"Individual quota reached…"}}`。省略號為原文內容，完整輸出與完整錯誤文字沒有保存；頂層 type、status、error 的形狀沒有紀錄，因此移除原有的頂層判斷。
+
+#88 記錄的 stderr 以 `error:` 開頭的個人額度用盡行含 `Resets in 95h35m49s.`；收取時將時、分、秒換算為秒數，加到收取時刻形成週視窗重置時間。只採用同一行含個人額度用盡與重置時間的格式；無法解析、零、溢位或超過七天時不產生觀測，沿用既有新鮮度上限（預設六小時）。`AGY_ERROR` 行和 stream-json 不作重置時間來源。
+
 ## Tasks
 
 - [x] 根據合成的 stderr 與 stream-json fixture 驗證分類及復原，涵蓋同時命中與單獨限流。

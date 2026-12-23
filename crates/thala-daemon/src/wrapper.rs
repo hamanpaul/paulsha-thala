@@ -318,7 +318,10 @@ pub fn run_wrapper(
             runtime_dir,
             &launch,
             runtime.launched_unix,
-        ),
+        )
+        .into_iter()
+        .chain(collected.quota_windows)
+        .collect(),
         observed_agent_model: collected.observed_agent_model,
         payload: collected.payload,
         failure_markers: collected.failure_markers,
@@ -1857,6 +1860,7 @@ fn empty_collected_facts() -> CollectedFacts {
         used_skills: Vec::new(),
         skill_usage_reported: false,
         rate_limit_retry_after_secs: None,
+        quota_windows: Vec::new(),
     }
 }
 

@@ -198,3 +198,39 @@ fn concurrent_restore_and_skip_are_exactly_once() {
         assert_eq!(counts, (3, 1));
     }
 }
+
+#[test]
+fn invalid_restore_targets_are_refused_without_writes() {
+    use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+    use thala_store::{connection::StoreError, write::restore_expired_authorization};
+    use thala_testkit::builders::{
+        write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
+    };
+    for target_has_expiry in [false, true] {
+        let connection = open_in_memory().unwrap();
+        let facts = ClaimFactsBuilder::new("expiry-invalid-target").build();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let mut authorization = facts.authorization.clone();
+        if target_has_expiry {
+            authorization.version = 2;
+            authorization.expiry = Some(AuthorizationExpiryRecord {
+                expires_at_unix: 100,
+                restore: AuthorizationRestoreKind::Version(1),
+            });
+            write_expiring_authorization_fixture(&connection, &facts.claim.id, &authorization)
+                .unwrap();
+        }
+        authorization.version = if target_has_expiry { 3 } else { 2 };
+        authorization.expiry = Some(AuthorizationExpiryRecord {
+            expires_at_unix: 42,
+            restore: AuthorizationRestoreKind::Version(if target_has_expiry { 2 } else { 9 }),
+        });
+        write_expiring_authorization_fixture(&connection, &facts.claim.id, &authorization).unwrap();
+        let before: (i64, i64) = connection.query_row("SELECT (SELECT count(*) FROM authorization), (SELECT next FROM sequence WHERE name='facts')", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert!(
+            matches!(restore_expired_authorization(&connection, &facts.claim.id, authorization.version, 42), Err(StoreError::InvalidData(message)) if message.starts_with("REFUSED") && message.contains("還原目標"))
+        );
+        let after: (i64, i64) = connection.query_row("SELECT (SELECT count(*) FROM authorization), (SELECT next FROM sequence WHERE name='facts')", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(before, after);
+    }
+}

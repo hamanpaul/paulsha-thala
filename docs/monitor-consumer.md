@@ -37,7 +37,7 @@ Job inspect 的選用欄位 `terminal_unix` 是 Core 收取結果並入庫時，
 
 使用協定 3，可先送 `{"protocol":3,"query":{"query":"tables"}}`，回覆例如 `{"tables":[{"name":"jobs","rows":2,"columns":["job_id","attempt"]}]}`。舊版 daemon 對這兩個查詢回 `malformed` 並保留連線，可以先用 `tables` 探測。
 
-例如請求 `{"protocol":3,"query":{"query":"table_rows","table":"example","filter":{"id":"a","count":null},"limit":100}}`，回覆 `{"table_rows":{"table":"example","columns":["id","count","body"],"rows":[{"rowid":2,"values":["a",1,null],"omitted":["body"]}],"next":2}}`。範例為合成資料；多欄 filter 必須全部符合，null 匹配 SQL NULL。filter 僅接受字串、i64 整數及 null；型別不符回 `malformed`。不存在或大小寫不符的表名、欄名回 `not_found`。`volume_identity.volume_set_key` 不可作為 filter。
+例如請求 `{"protocol":3,"query":{"query":"table_rows","table":"example","filter":{"id":"a","count":1},"limit":100}}`，回覆 `{"table_rows":{"table":"example","columns":["id","count","body"],"rows":[{"rowid":2,"values":["a",1,null],"omitted":["body"]}],"next":2}}`。範例為合成資料；多欄 filter 必須全部符合，null 匹配 SQL NULL。filter 僅接受字串、i64 整數及 null；型別不符回 `malformed`。不存在或大小寫不符的表名、欄名回 `not_found`。`volume_identity.volume_set_key` 不可作為 filter。
 
 每頁最多 100 列；limit 為 0 回空頁。若有 next，將其放入下一次請求的 `before`，以 rowid 遞減續查。rowid 只供翻頁，不是持久識別：多數表代表建立順序而非更新順序，INTEGER PRIMARY KEY 表則是該鍵；還原以 VACUUM INTO 產生的備份後可能改變。各頁使用各自的快照，翻頁期間的新列要重查首頁才看得到。
 

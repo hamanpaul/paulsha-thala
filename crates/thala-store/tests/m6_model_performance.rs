@@ -224,7 +224,7 @@ fn accepted_evidence_is_grouped_by_candidate_gate_and_review_stage() {
       INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,state,created_seq)
       SELECT id,1,claim_id,id,'builder',CASE WHEN id='b6' THEN 'other' ELSE agent_harness END,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,id,'launched',created_seq FROM jobs, (SELECT 'b2' id UNION ALL SELECT 'b3' UNION ALL SELECT 'b4' UNION ALL SELECT 'b5' UNION ALL SELECT 'b6') WHERE job_id='job-1';
       INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,state,created_seq)
-      SELECT id,1,claim_id,id,'reviewer','review','model',shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,id,'launched',created_seq FROM jobs, (SELECT 'r1' id UNION ALL SELECT 'r2' UNION ALL SELECT 'r3') WHERE job_id='job-1';
+      SELECT id,1,claim_id,id,'reviewer','review','model',shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,id,'launched',created_seq FROM jobs, (SELECT 'r1' id UNION ALL SELECT 'r2' UNION ALL SELECT 'r3' UNION ALL SELECT 'r4') WHERE job_id='job-1';
       INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,acceptance,terminal_exit)
       SELECT job_id,1,10,'{}','completed','applied',0 FROM jobs WHERE state='launched';
       UPDATE candidates SET accepted_seq=11,accepted_job_id='job-1',accepted_attempt=1,acceptance_json='{}' WHERE candidate_id='cand-1';
@@ -247,7 +247,7 @@ fn accepted_evidence_is_grouped_by_candidate_gate_and_review_stage() {
       ('review-stage2','claim-1','ship_candidate','ship','reviewer',1,'r2',1,'[]','{}','fail','[{},{}]','{}',1,26,51),
       ('review-empty','claim-1','candidate','c2','reviewer',1,'r3',1,'[]','{}','pass','[]','{}',1,27,52);
       INSERT INTO evidence(evidence_id,claim_id,subject_kind,subject_id,subject_right_id,producer_kind,review_round,origin_job_id,origin_attempt,criteria_json,required_surfaces_json,verdict,winner_candidate_id,findings_json,provenance_json,accepted,created_seq,accepted_seq) VALUES
-      ('pair','claim-1','candidate_pair','c4','c5','reviewer',1,'r3',1,'[]','{}','preferred','c4','[{}]','{}',1,28,53);
+      ('pair','claim-1','candidate_pair','c4','c5','reviewer',1,'r4',1,'[]','{}','preferred','c4','[{}]','{}',1,28,53);
     "#).unwrap();
     let summary = thala_store::facts::load_model_performance(&conn).unwrap();
     let builder = &summary.models[0];
@@ -283,7 +283,7 @@ fn accepted_evidence_is_grouped_by_candidate_gate_and_review_stage() {
             reviewer.reviewer_progress.numerator,
             reviewer.reviewer_progress.denominator
         ),
-        (3, 3)
+        (4, 4)
     );
 }
 

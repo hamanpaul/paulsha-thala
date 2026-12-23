@@ -1647,8 +1647,30 @@ fn load_runtime_subscriptions(
         }
     }
 
-    let mut availability = quotas
+    for discovery in discoveries.values() {
+        for model in &discovery.available_models {
+            let key = (
+                harness_name(discovery.harness).to_owned(),
+                AgentModel {
+                    harness: harness_name(discovery.harness).to_owned(),
+                    model: model.clone(),
+                },
+            );
+            quotas.entry(key).or_insert_with(|| {
+                availability_inputs(discovery, harness_name(discovery.harness), model, None)
+            });
+        }
+    }
+    let mut rows: Vec<_> = quotas.into_values().collect();
+    thala_domain::resource::share_subscription_quota(&mut rows);
+    let availability = rows
         .into_iter()
+        .map(|stored| {
+            (
+                (stored.subscription.clone(), stored.agent_model.clone()),
+                stored,
+            )
+        })
         .map(|(key, stored)| {
             // Weekly and five-hour quota observations have independent clocks. A shared
             // legacy valid_until value must not erase a still-current window. Preserve the
@@ -1681,20 +1703,6 @@ fn load_runtime_subscriptions(
         .filter_map(|(key, value)| value.map(|value| (key, value)))
         .collect::<BTreeMap<_, _>>();
 
-    for discovery in discoveries.values() {
-        for model in &discovery.available_models {
-            let key = (
-                harness_name(discovery.harness).to_owned(),
-                AgentModel {
-                    harness: harness_name(discovery.harness).to_owned(),
-                    model: model.clone(),
-                },
-            );
-            availability.entry(key).or_insert_with(|| {
-                availability_inputs(discovery, harness_name(discovery.harness), model, None)
-            });
-        }
-    }
     Ok(availability.into_values().collect())
 }
 

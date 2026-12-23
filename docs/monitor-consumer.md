@@ -17,7 +17,7 @@ decision queue 只含未結案 claim（claims.closure_seq 為 NULL）的詢問�
 
 `runtime.subscription_quotas` 各列包含 `subscription`（訂閱名稱）、`agent_model`（harness 與模型）、`weekly_remaining_pct`（剩餘百分比）、`weekly_reset_unix`（未來重置時間）、`weekly_observed_unix`（週額度觀測時間）及 `source`（來源）。來源並非逐筆保存：copilot 為 `free_command`；agy 依週與 5 小時視窗的觀測時間判定（兩者相同為 `free_command`，週視窗較舊分不出來時為 `null`，其他為 `real_job_event`）；其餘為 `real_job_event`。所有欄位皆會輸出；`null` 表示未知，不是 0。比例和觀測時間皆為 null 表示尚未觀測；比例為 null 但觀測時間有值表示觀測已過期。此觀測時間與 `agents` 的 `observed_unix` 不同，後者也可能是盤點或限流時間。
 
-欄位不存在表示舊版 monitor；有欄位時 agy、claude、codex、copilot 四個訂閱一定有列，pi 使用 API 預算而不列入。同一訂閱的模型各自記錄，數值可能不同。數值未扣除進行中 job 的預留。job 因週額度用盡或過低失敗時，依失敗類別記為 0 或最多 9，並非供應商回報的精確值。monitor 固定採用六小時新鮮度上限，不讀取設定的 `weekly_quota_ttl_secs`。
+欄位不存在表示舊版 monitor；有欄位時 agy、claude、codex、copilot 四個訂閱一定有列，pi 使用 API 預算而不列入。claude、codex 同訂閱的模型顯示同一份觀測，其他 harness 的模型各自記錄，數值可能不同。數值未扣除進行中 job 的預留。job 因週額度用盡或過低失敗時，依失敗類別記為 0 或最多 9，並非供應商回報的精確值。monitor 固定採用六小時新鮮度上限，不讀取設定的 `weekly_quota_ttl_secs`。
 
 ## 結案資訊
 

@@ -416,10 +416,13 @@ gb10 實況（12-16）：psc launcher、cockpit、cost 自 12-14 起在 tmux 執
 | WP-C2 | 受阻原因、等待原因、plan 採納失敗的結構化輸出（已送件） | #63 |
 | WP-C3 | 結案後 status 投影更新（已送件） | #33 |
 | WP-C5 | monitor 回覆帶出可辨識 DB 與 runtime 身分的值（現有欄位足夠就沿用） | §5.3 |
+| WP-C1f | 唯讀資料表查詢 tables、table_rows | owner 2026-12-23 Q48 |
 
 新欄位一律 additive。會改同一批 view 與協定版本的工作線依序進行，不並行。monitor 協定現在是 3（§0.3 第 1 項）；本節其餘工作線與 paulshaclaw 的 consumer 都以 3 為準。
 
 **WP-C1e 的驗收**：consumer 以自己的身分可以查詢；不能直接讀 DB、不能送出任何寫入、不能取得 Core 的身分；主 agent 的回答與最終核准權限與它分開。同 UID 例外：consumer 與 Core 同 UID 時，只連 consumer 入口、寫入被拒、consumer 程式不使用 Core 憑證；OS 層可讀 DB 是 owner 接受的差異（Q30 Q-D）。consumer 以 owner 帳號加入專屬群組，授權只用群組檔案權限，容器部署可 bind mount 唯讀 consumer socket（Q-A、Q-B、Q-C）；SO_PEERCRED 留 M7。其他模式不得以讓 consumer 用 Core 或 root 身分執行達成連線。
+
+owner 要求 Thala DB 的狀態都能在 paulshaclaw 看到（Q48），因此 consumer 可以經 consumer 入口讀到全部資料表的內容（volume_set_key 除外）；WP-C1e 的「不能直接讀 DB」仍指不能開啟 DB 檔、不能執行自己的 SQL，寫入一律被拒的要求不變；協定維持 3。
 
 ### 5.2 paulshaclaw 端（主 agent 直接修改）
 

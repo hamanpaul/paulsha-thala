@@ -32,3 +32,15 @@ Job inspect 的選用欄位 `terminal_unix` 是 Core 收取結果並入庫時，
 ### 終態通知的 job
 
 `job_terminal_collected` 通知可能包含 `job`（job ID 與 attempt）；舊通知或找不到結果時會省略。查詢以同一 claim 的 `job_results` 中不超過通知 `facts_seq` 的最大 `result_seq` 反查。這依賴每次收取交易只寫入一筆 `job_results`，且結果與通知在同一交易寫入。通知仍只是提示，不是 authority；消費者應查詢持久事實確認狀態。
+
+## 資料表查詢
+
+使用協定 3，可先送 `{"protocol":3,"query":{"query":"tables"}}`，回覆例如 `{"tables":[{"name":"jobs","rows":2,"columns":["job_id","attempt"]}]}`。舊版 daemon 對這兩個查詢回 `malformed` 並保留連線，可以先用 `tables` 探測。
+
+例如請求 `{"protocol":3,"query":{"query":"table_rows","table":"example","filter":{"id":"a","count":null},"limit":100}}`，回覆 `{"table_rows":{"table":"example","columns":["id","count","body"],"rows":[{"rowid":2,"values":["a",1,null],"omitted":["body"]}],"next":2}}`。範例為合成資料；多欄 filter 必須全部符合，null 匹配 SQL NULL。filter 僅接受字串、i64 整數及 null；型別不符回 `malformed`。不存在或大小寫不符的表名、欄名回 `not_found`。`volume_identity.volume_set_key` 不可作為 filter。
+
+每頁最多 100 列；limit 為 0 回空頁。若有 next，將其放入下一次請求的 `before`，以 rowid 遞減續查。rowid 只供翻頁，不是持久識別：多數表代表建立順序而非更新順序，INTEGER PRIMARY KEY 表則是該鍵；還原以 VACUUM INTO 產生的備份後可能改變。各頁使用各自的快照，翻頁期間的新列要重查首頁才看得到。
+
+`omitted` 指有值但未提供，對應 values 為 null，與資料本身為 NULL 不同；BLOB、無效 UTF-8、無法表示的值與過大的文字可能被省略。`volume_identity.volume_set_key` 永遠省略。表名與欄名屬內部 schema，會隨版本改變，不屬協定相容承諾；consumer 應依回覆的 columns 以欄名取值，容忍沒看過或消失的表與欄。
+
+能連上 monitor 或 consumer 入口的身分等於可以讀 Thala DB 的全部狀態，只有 volume_set_key 例外；授權群組成員時要以此評估。

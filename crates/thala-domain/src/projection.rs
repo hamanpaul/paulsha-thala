@@ -472,6 +472,14 @@ pub enum MonitorQuery {
     Subscribe {
         after: MonitorCursor,
     },
+    Tables,
+    TableRows {
+        table: String,
+        #[serde(default)]
+        filter: std::collections::BTreeMap<String, serde_json::Value>,
+        before: Option<i64>,
+        limit: u32,
+    },
     RuntimeStatus,
     Doctor,
 }
@@ -510,6 +518,33 @@ pub enum InspectView {
 pub struct ClosureCursorView {
     pub closure_unix: u64,
     pub closure_seq: Seq,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableView {
+    pub name: String,
+    pub rows: i64,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableRowView {
+    pub rowid: i64,
+    pub values: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableRowsView {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<TableRowView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -843,6 +878,8 @@ pub enum MonitorReply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<ClosureCursorView>,
     },
+    Tables(Vec<TableView>),
+    TableRows(TableRowsView),
     Event(NotificationRecord),
     RuntimeStatus(RuntimeStatusView),
     Doctor(DoctorView),

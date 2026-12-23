@@ -17,7 +17,7 @@ use thala_domain::projection::{
 use thala_store::facts;
 
 const SUPPORTED_PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(3);
-const MAX_JSON_LINE: usize = 4 * 1024 * 1024;
+pub(super) const MAX_JSON_LINE: usize = 4 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -803,6 +803,9 @@ fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> Monitor
         MonitorQuery::RecentClosures { limit, before } => {
             bounded_recent_closures(connection, *before, *limit).unwrap_or_else(MonitorReply::Error)
         }
+        MonitorQuery::Tables => super::table_rows::tables(connection),
+        MonitorQuery::TableRows { table, filter, before, limit } =>
+            super::table_rows::table_rows(connection, table, filter, *before, *limit),
         MonitorQuery::Subscribe { .. } => MonitorReply::Error(MonitorError::Malformed),
         MonitorQuery::RuntimeStatus => runtime_status(connection),
         MonitorQuery::Doctor => doctor(connection),

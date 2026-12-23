@@ -172,7 +172,7 @@ pub struct ResourceFacts {
     /// 選模與交易預留都從同一份設定取 Q，避免兩端結論不一致。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reservation_quota_pct: BTreeMap<crate::persona::Persona, u8>,
-    /// 啟用策略時各候選模型（以該模型自己的額度觀測）算出的並行格數；只縮小每訂閱上限。
+    /// 啟用策略時各候選模型（以共用後的額度觀測）算出的並行格數；只縮小每訂閱上限。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policy_slot_caps: Vec<(AgentModel, u32)>,
 }
@@ -184,6 +184,67 @@ impl ResourceFacts {
             .get(&persona)
             .copied()
             .unwrap_or_else(|| default_reservation_quota_pct(persona))
+    }
+}
+
+// Claude 的 unifiedWindows 與 Codex 的 codex limit_id 觀測屬於訂閱；
+// agy 的 Gemini 與 Claude／GPT 額度分組不同，不可共用。
+const SHARED_QUOTA_HARNESSES: &[&str] = &["claude", "codex"];
+
+/// 在套用有效期前，將同訂閱的最新額度觀測共用給各模型。
+pub fn share_subscription_quota(rows: &mut [SubscriptionAvailability]) {
+    let mut groups = BTreeMap::new();
+    for row in rows.iter() {
+        if !SHARED_QUOTA_HARNESSES.contains(&row.agent_model.harness.as_str()) {
+            continue;
+        }
+        let legacy = if row.weekly_observed_unix.is_none() && row.five_hour_observed_unix.is_none()
+        {
+            row.observed_unix
+        } else {
+            None
+        };
+        let weekly_time = row
+            .weekly_observed_unix
+            .or_else(|| row.weekly_remaining_pct.and(legacy));
+        let five_time = row
+            .five_hour_observed_unix
+            .or_else(|| row.five_hour_exhausted.then_some(legacy).flatten());
+        let entry = groups
+            .entry((row.subscription.clone(), row.agent_model.harness.clone()))
+            .or_insert((None, None));
+        if let Some(time) = weekly_time {
+            let candidate = (
+                time,
+                row.weekly_remaining_pct.map(|v| 255 - v),
+                row.weekly_reset_unix,
+            );
+            if entry.0.is_none_or(|old| candidate > old) {
+                entry.0 = Some(candidate);
+            }
+        }
+        if let Some(time) = five_time {
+            let candidate = (time, row.five_hour_exhausted, row.five_hour_reset_unix);
+            if entry.1.is_none_or(|old| candidate > old) {
+                entry.1 = Some(candidate);
+            }
+        }
+    }
+    for row in rows.iter_mut() {
+        if let Some((weekly, five)) =
+            groups.get(&(row.subscription.clone(), row.agent_model.harness.clone()))
+        {
+            if let Some((time, value, reset)) = weekly {
+                row.weekly_observed_unix = Some(*time);
+                row.weekly_remaining_pct = value.map(|v| 255 - v);
+                row.weekly_reset_unix = *reset;
+            }
+            if let Some((time, exhausted, reset)) = five {
+                row.five_hour_observed_unix = Some(*time);
+                row.five_hour_exhausted = *exhausted;
+                row.five_hour_reset_unix = *reset;
+            }
+        }
     }
 }
 

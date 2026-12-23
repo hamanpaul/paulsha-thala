@@ -728,3 +728,78 @@ fn daily_text_preserves_policy_null_and_rejects_bad_offsets() {
         );
     }
 }
+
+fn daily_seed_attempt(env: &Env, name: &str, time: i64, seq: i64) {
+    let conn = thala_store::connection::open_path(state_db(&env.config)).unwrap();
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM claims WHERE claim_id='claim-1')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if !exists {
+        let source = include_str!("../../thala-store/tests/common/mod.rs");
+        let seed = source
+            .split("pub const BASE_SEED: &str = r#\"")
+            .nth(1)
+            .unwrap()
+            .split("\"#;")
+            .next()
+            .unwrap();
+        conn.execute_batch(seed).unwrap();
+    }
+    conn.execute("INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,state,created_seq) VALUES (?1,1,'claim-1','stage-1','builder','pi','model','bash','stage','manifest','{}','skills',?2,'ready',1)", rusqlite::params![name,format!("res-{name}")]).unwrap();
+    conn.execute(
+        "INSERT INTO job_result_clock(job_id,attempt,terminal_unix) VALUES (?1,1,?2)",
+        rusqlite::params![name, time],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO job_usage(job_id,attempt,agent_harness,agent_model,source,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,settled_units,overrun_units,cost_micros,recorded_seq) VALUES (?1,1,'pi','model','unobservable',0,0,0,0,5,1,NULL,?2)",rusqlite::params![name,seq]).unwrap();
+    conn.execute("INSERT INTO job_api_reservations(job_id,attempt,budget_id,reservation_id,profile) VALUES (?1,1,'b-1',?2,'api')",rusqlite::params![name,format!("api-{name}")]).unwrap();
+    conn.execute("UPDATE sequence SET next=?1 WHERE name='facts'", [seq + 1])
+        .unwrap();
+}
+
+#[test]
+fn daily_cli_filters_attempts_and_replays_at_fixed_sequence() {
+    let env = Env::new();
+    daily_seed_attempt(&env, "inside", 1797955200, 10);
+    daily_seed_attempt(&env, "outside", 1798041600, 11);
+    let before = env.counts();
+    let args = [
+        "scheduling",
+        "daily",
+        "--date",
+        "2026-12-23",
+        "--as-of-seq",
+        "11",
+    ];
+    let first = env.spawn(&args);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let value: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(value["usage"][0]["attempts"], 1);
+    assert_eq!(value["api_spend"][0]["cost_micros"], Value::Null);
+    let text = env.spawn(&[
+        "scheduling",
+        "daily",
+        "--date",
+        "2026-12-23",
+        "--as-of-seq",
+        "11",
+        "--text",
+    ]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("未知"));
+    assert!(text.contains("policy_at_start=null"));
+    assert_eq!(before, env.counts());
+    daily_seed_attempt(&env, "later", 1797955201, 12);
+    let second = env.spawn(&args);
+    assert!(second.status.success());
+    assert_eq!(first.stdout, second.stdout);
+}

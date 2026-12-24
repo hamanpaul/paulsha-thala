@@ -287,7 +287,7 @@ fn check_review(
                 input_manifest_digest: job.input.digest(),
                 runtime_instance_id: envelope.runtime_instance_id,
                 resolved_agent_model: job.agent_model.clone(),
-                actual_build: job.input.expected_build.clone(),
+                actual_build: job.input.expected_build,
             },
             outcome: JobOutcome::Failed(semantic_failure),
             used_skills: Vec::new(),
@@ -345,6 +345,17 @@ fn check_review(
     }
     // 尚未啟動的預留連續失效時，改派仍須以有結果的失敗 job 為依據。
     for attempt in 3..=4 {
+        let Derivation::Continue(step) = derive_next_step(
+            &facts,
+            &facts_git_for_test(&facts),
+            &thala_domain::ports::DeterministicFallback,
+        ) else {
+            panic!("claim closed")
+        };
+        assert_eq!(
+            step.trace.reconciled.retry_counts.get(&initial.stage),
+            Some(&1)
+        );
         facts.jobs.last_mut().unwrap().current = false;
         let ready = actions(&facts)
             .into_iter()

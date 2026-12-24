@@ -617,6 +617,8 @@ D6 的恢復應綁定憑證更新。可沿用既有 fingerprint 與重新 discov
 
 每輪處理 claim 前查詢到期授權，並在 immediate 交易內重新確認到期與處理狀態。最新版本仍為到期版本時寫入還原版本，否則只記錄略過事件；重送不寫入。還原會在同一交易中收窄未結案子授權，並為父與各子版本記錄事件，再通知父 claim。事件記錄到期版本、還原來源或父 claim 與父版本，事件授權版本為寫入後生效的版本，時間使用本輪時間。
 
+事件的 reason 固定為 `authorization_expired`，input digest 由固定字串、事件所屬 claim 與其到期版本計算；job、successor、policy digest 與 profile 均為空。
+
 必須同時修改既有取消入口。目前 `cancel_targets` 直接用最新授權的 `cancel_running_on_tighten` 與模型名單，無法辨認自動到期。依據：[取消判定](crates/thala-domain/src/agent.rs:1033)、`crates/thala-daemon/src/core_loop.rs:489–535`。
 
 處理規則：

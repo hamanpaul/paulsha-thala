@@ -141,12 +141,14 @@ fn review_reassign_keeps_model_after_reservation() {
         FailureClass::WeeklyQuotaExhausted,
     ] {
         for policy in [false, true] {
-            check_review(failure, policy);
+            for quota in [0, 80] {
+                check_review(failure, policy, quota);
+            }
         }
     }
 }
 
-fn check_review(failure: thala_domain::job::FailureClass, policy: bool) {
+fn check_review(failure: thala_domain::job::FailureClass, policy: bool, quota: u8) {
     use thala_domain::budget::{LedgerEntry, LedgerKind};
     use thala_domain::ids::{JobId, LedgerEntryId, ReservationId};
     use thala_domain::job::{
@@ -159,20 +161,51 @@ fn check_review(failure: thala_domain::job::FailureClass, policy: bool) {
     if !policy {
         facts.scheduling = None;
     }
+    for agent_model in facts.authorization.allowed_agent_models.clone() {
+        let remaining = if agent_model == previous { quota } else { 80 };
+        facts
+            .resources
+            .subscriptions
+            .push(thala_domain::resource::SubscriptionAvailability {
+                subscription: agent_model.harness.clone(),
+                agent_model,
+                weekly_remaining_pct: Some(remaining),
+                five_hour_exhausted: false,
+                rate_limited_retry_after_secs: None,
+                credential_ok: true,
+                cli_present: true,
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                observed_unix: None,
+                valid_until_unix: None,
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
+            });
+    }
     // 結果的 build 必須符合該 job 的輸入，才能視為模型失敗。
     let initial = match derive_next_step(
         &facts,
         &facts_git_for_test(&facts),
         &thala_domain::ports::DeterministicFallback,
     ) {
-        Derivation::Continue(step) => step
-            .actions()
-            .iter()
-            .find_map(|a| match a {
-                NextAction::ReadyJob(r) if r.stage == StageId::from("review") => Some(r.clone()),
-                _ => None,
-            })
-            .expect("review ready"),
+        Derivation::Continue(step) => {
+            assert_eq!(
+                step.trace
+                    .reconciled
+                    .retry_counts
+                    .get(&StageId::from("review")),
+                Some(&1)
+            );
+            step.actions()
+                .iter()
+                .find_map(|a| match a {
+                    NextAction::ReadyJob(r) if r.stage == StageId::from("review") => {
+                        Some(r.clone())
+                    }
+                    _ => None,
+                })
+                .expect("review ready")
+        }
         _ => panic!("claim closed"),
     };
     assert_eq!(initial.attempt, 2);

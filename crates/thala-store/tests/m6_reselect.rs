@@ -945,7 +945,7 @@ fn change_and_reselect_without_successor_race_is_serialized() {
                     // 事件記的是變更前的策略與授權版本
                     assert_eq!(
                         waiting[0].intent.policy_digest,
-                        Some(before_digest.clone()),
+                        Some(before_digest),
                         "{context}"
                     );
                     assert_eq!(

@@ -111,7 +111,7 @@ pub(crate) fn parse_usage_limit(
     } else {
         (FailureMarker::FiveHourExhausted, QuotaWindowKind::FiveHour)
     };
-    let observation = (reset > now && reset <= now + SEVEN_DAY_SECS).then(|| QuotaWindowRecord {
+    let observation = (reset > now && reset <= now + SEVEN_DAY_SECS).then_some(QuotaWindowRecord {
         window: kind,
         used_pct: Some(100),
         resets_at_unix: Some(reset as u64),

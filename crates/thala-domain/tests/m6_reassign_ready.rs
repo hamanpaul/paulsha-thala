@@ -39,6 +39,7 @@ fn setup() -> thala_domain::facts::ClaimFacts {
     facts
 }
 fn failed_review_facts(
+    stage_name: &str,
     previous: AgentModel,
     failure: thala_domain::job::FailureClass,
 ) -> thala_domain::facts::ClaimFacts {
@@ -49,9 +50,12 @@ fn failed_review_facts(
         InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
         RuntimeEnvelope, Shell,
     };
-    let mut facts = ClaimFactsBuilder::new("policy-repair")
-        .accepted_candidate("tree-repair", "T0")
-        .build();
+    let builder = ClaimFactsBuilder::new("policy-repair");
+    let mut facts = if stage_name == "review" {
+        builder.accepted_candidate("tree-repair", "T0").build()
+    } else {
+        builder.build()
+    };
     facts.scheduling = setup().scheduling;
     facts.evidence.retain(|e| {
         !e.criteria
@@ -75,14 +79,14 @@ fn failed_review_facts(
         .unwrap()
         .stages
         .iter()
-        .find(|s| s.id == StageId::from("review"))
+        .find(|s| s.id == StageId::from(stage_name))
         .unwrap()
         .clone();
     let input = InputManifest {
         skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
         required_skill_digests: BTreeSet::new(),
         seed_inputs: BTreeMap::new(),
-        candidate_input: Some(facts.candidates[0].id.clone()),
+        candidate_input: facts.candidates.first().map(|c| c.id.clone()),
         ship_candidate_input: None,
         memory_bundle: None,
         expected_build: None,
@@ -142,13 +146,20 @@ fn review_reassign_keeps_model_after_reservation() {
     ] {
         for policy in [false, true] {
             for quota in [0, 80] {
-                check_review(failure, policy, quota);
+                for stage in ["build", "review"] {
+                    check_review(stage, failure, policy, quota);
+                }
             }
         }
     }
 }
 
-fn check_review(failure: thala_domain::job::FailureClass, policy: bool, quota: u8) {
+fn check_review(
+    stage_name: &str,
+    failure: thala_domain::job::FailureClass,
+    policy: bool,
+    quota: u8,
+) {
     use thala_domain::budget::{LedgerEntry, LedgerKind};
     use thala_domain::ids::{JobId, LedgerEntryId, ReservationId};
     use thala_domain::job::{
@@ -157,7 +168,7 @@ fn check_review(failure: thala_domain::job::FailureClass, policy: bool, quota: u
     use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
     use thala_testkit::builders::facts_git_for_test;
     let previous = model("claude", "claude-sonnet-5-5");
-    let mut facts = failed_review_facts(previous.clone(), failure);
+    let mut facts = failed_review_facts(stage_name, previous.clone(), failure);
     if !policy {
         facts.scheduling = None;
     }
@@ -193,13 +204,13 @@ fn check_review(failure: thala_domain::job::FailureClass, policy: bool, quota: u
                 step.trace
                     .reconciled
                     .retry_counts
-                    .get(&StageId::from("review")),
+                    .get(&StageId::from(stage_name)),
                 Some(&1)
             );
             step.actions()
                 .iter()
                 .find_map(|a| match a {
-                    NextAction::ReadyJob(r) if r.stage == StageId::from("review") => {
+                    NextAction::ReadyJob(r) if r.stage == StageId::from(stage_name) => {
                         Some(r.clone())
                     }
                     _ => None,

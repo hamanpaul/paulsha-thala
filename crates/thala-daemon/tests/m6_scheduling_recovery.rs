@@ -111,3 +111,67 @@ fn dispatch_commit_crash_rolls_back_and_restart_preserves_dispatch() {
     restart(&runtime, &config);
     assert_eq!(snapshot(&connection), committed);
 }
+
+#[test]
+fn reselect_without_successor_rolls_back_then_records_waiting() {
+    let (runtime, mut config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, now).unwrap();
+    let mut policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    policy.revision = "recovery-initial".into();
+    thala_store::write::record_scheduling_policy_version(&connection, &policy, now).unwrap();
+    thala_store::write::activate_scheduling_policy(
+        &connection,
+        &policy.revision,
+        ProfileNameKind::Stable,
+        None,
+        &NonEmptyString::new("測試").unwrap(),
+        now,
+    )
+    .unwrap();
+    config.scheduling_policy = Some(policy.clone());
+    crash(&runtime, &mut config, "core_dispatch_after_commit");
+    let previous = thala_store::facts::load_active_scheduling_policy(&connection)
+        .unwrap()
+        .unwrap()
+        .activated_seq;
+    policy.revision = "recovery-without-codex".into();
+    policy
+        .models
+        .retain(|model| model.agent_model.harness != "codex");
+    thala_store::write::record_scheduling_policy_version(&connection, &policy, now).unwrap();
+    thala_store::write::activate_scheduling_policy(
+        &connection,
+        &policy.revision,
+        ProfileNameKind::Stable,
+        Some(previous),
+        &NonEmptyString::new("測試").unwrap(),
+        now,
+    )
+    .unwrap();
+    config.scheduling_policy = Some(policy);
+    let before = snapshot(&connection);
+    crash(&runtime, &mut config, "core_dispatch_before_commit");
+    assert_eq!(snapshot(&connection), before);
+    crash(&runtime, &mut config, "core_dispatch_after_commit");
+    let committed = snapshot(&connection);
+    let current: i64 = connection
+        .query_row("SELECT count(*) FROM jobs WHERE is_current = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let waiting: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM scheduling_events WHERE kind = 'selection_waiting'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((current, waiting), (0, 1));
+    restart(&runtime, &config);
+    assert_eq!(snapshot(&connection), committed);
+}

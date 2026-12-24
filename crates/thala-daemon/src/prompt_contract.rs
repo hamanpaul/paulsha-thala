@@ -118,8 +118,8 @@ pub(super) fn planner_skeleton(facts: &ClaimFacts) -> Plan {
             _ => None,
         })
         .expect("launch recheck requires skill-list snapshot");
-    let needs_ship = facts
-        .authorization
+    let authorization = thala_domain::child_claim::effective_authorization(facts);
+    let needs_ship = authorization
         .allowed_git_operations
         .contains(&GitOperationKind::Merge)
         || stages
@@ -136,7 +136,7 @@ pub(super) fn planner_skeleton(facts: &ClaimFacts) -> Plan {
         (GitOperationKind::Merge, true),
     ]
     .into_iter()
-    .filter(|(op, needed)| *needed && facts.authorization.allowed_git_operations.contains(op))
+    .filter(|(op, needed)| *needed && authorization.allowed_git_operations.contains(op))
     .map(|(op, _)| op)
     .collect();
     let prior = thala_domain::next_step::plan_review::latest_output(facts)
@@ -565,8 +565,8 @@ pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
                 "spec": facts.latest_spec.as_ref().unwrap_or(&facts.spec),
                 "workflow": facts.workflow,
                 "gates": facts.gates,
-                "allowed_git_operations": facts.authorization.allowed_git_operations,
-                "require_plan_review_on_risk": facts.authorization.require_plan_review_on_risk,
+                "allowed_git_operations": thala_domain::child_claim::effective_authorization(facts).allowed_git_operations,
+                "require_plan_review_on_risk": thala_domain::child_claim::effective_authorization(facts).require_plan_review_on_risk,
             })).expect("facts serialize"));
             prompt.push_str("\n預填 Plan JSON；完成規劃後將整個 object 寫入 payload 檔：\n<!-- plan-json -->\n");
             prompt.push_str(&serde_json::to_string_pretty(&planner_skeleton(facts)).expect("Plan serializes"));

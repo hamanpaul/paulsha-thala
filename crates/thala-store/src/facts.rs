@@ -2540,13 +2540,14 @@ pub(crate) fn load_claim_facts_without_child_outputs(
     let worktrees = load_worktrees(connection, id)?;
     let candidate_refs = load_candidate_refs(connection, id)?;
     let cleanup_candidate_references = load_cleanup_candidate_references(connection, id, &claim)?;
-    let mut resources = load_resources(connection, &authorization)?;
+    let effective = latest_authorization.as_ref().unwrap_or(&authorization);
+    let mut resources = load_resources(connection, effective)?;
     resources.concurrency_limits = active_concurrency_limits(
         connection,
         id,
         [Some(&authorization), latest_authorization.as_ref()],
     )?;
-    let blocked_deadline_passed = authorization.blocked_ask_after_secs.is_none();
+    let blocked_deadline_passed = effective.blocked_ask_after_secs.is_none();
     // The schema has no daemon runtime authority. The empty value marks this external fact as
     // unavailable; adapters with the current runtime id supply it alongside the loaded facts.
     let current_runtime_instance_id = String::new();

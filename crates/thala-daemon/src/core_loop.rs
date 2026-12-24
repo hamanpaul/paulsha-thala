@@ -1530,14 +1530,15 @@ fn derive_core_step_with_gate(
     }
 
     let mut eligible_facts = facts.clone();
-    eligible_facts
-        .authorization
-        .allowed_agent_models
-        .retain(|model| {
+    for authorization in std::iter::once(&mut eligible_facts.authorization)
+        .chain(eligible_facts.latest_authorization.as_mut())
+    {
+        authorization.allowed_agent_models.retain(|model| {
             required_skill_stages.iter().all(|(stage, _)| {
                 model_reports_required_skills(facts, harness_tables, stage, model)
             })
         });
+    }
     thala_domain::next_step::derive_next_step(&eligible_facts, &history, &DeterministicFallback)
 }
 
@@ -2230,7 +2231,7 @@ fn apply_policy_slot_caps(facts: &mut ClaimFacts, now: u64) {
             .or_default()
             .insert(observed.agent_model.clone());
     }
-    for model in &facts.authorization.allowed_agent_models {
+    for model in &thala_domain::child_claim::effective_authorization(facts).allowed_agent_models {
         if let Some(models) = models_by_subscription.get_mut(&model.harness) {
             models.insert(model.clone());
         }
@@ -12041,7 +12042,7 @@ pub mod m5_child_claims {
         }
         let mut seen = BTreeSet::new();
         for claim in thala_store::facts::load_open_claims(connection)? {
-            let facts = match thala_store::facts::load_claim_facts(connection, &claim.id) {
+            let mut facts = match thala_store::facts::load_claim_facts(connection, &claim.id) {
                 Ok(facts) => facts,
                 Err(error @ (StoreError::InvalidData(_) | StoreError::Json(_))) => {
                     // Doctor runs on the daemon loop independently of Core. A newly submitted
@@ -12054,6 +12055,9 @@ pub mod m5_child_claims {
                 // Storage failures still reach the daemon's storage-fault handling.
                 Err(error) => return Err(error),
             };
+            // 與 derive_next_step 同一規則：以最新授權版本判定。
+            facts.authorization =
+                thala_domain::child_claim::effective_authorization(&facts).clone();
             let Some(plan) = &facts.plan else { continue };
             for producer in plan.acceptance_mapping.values() {
                 let AcceptanceProducer::ChildClaim(name) = producer else {

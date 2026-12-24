@@ -1,6 +1,6 @@
-# paulsha-thala M6 實作規格（v0.3.10 計畫 · M6 Replacement + Handoff / Consumer Migration）— r18
+# paulsha-thala M6 實作規格（v0.3.10 計畫 · M6 Replacement + Handoff / Consumer Migration）— r19
 
-> **狀態：r17（2026-12-05），定稿。r18（2026-12-16）併入 owner 12-16 裁決 Q25、Q26、Q30～Q34（交接主機 gb10、正式直接部署採非 root 同 UID、X7 範圍、A-INT 位置、a3dockerct 移 M7）。r6（12-04）已併入 owner 當日六項裁決，對抗審查六輪後通過。r7 起依 owner 12-05 的指示加入工作線 G（§8A：成果整合與回 main）；這一節經五輪對抗審查後越寫越重，r12 依 owner「有考慮過 DRY KISS YAGNI 嗎」的提醒重寫成只留必要的內容，r13～r15 是之後各輪審查的修正（經過見 §13.8）。r16 併入 owner 12-05 對 §11 十三項的裁決，定稿；r17 併入 owner 同日對三份設計先行（WP-A0、WP-B0、WP-D1）待裁決事項的裁決。**
+> **狀態：r17（2026-12-05），定稿。r18（2026-12-16）併入 owner 12-16 裁決 Q25、Q26、Q30～Q34（交接主機 gb10、正式直接部署採非 root 同 UID、X7 範圍、A-INT 位置、a3dockerct 移 M7）。r6（12-04）已併入 owner 當日六項裁決，對抗審查六輪後通過。r7 起依 owner 12-05 的指示加入工作線 G（§8A：成果整合與回 main）；這一節經五輪對抗審查後越寫越重，r12 依 owner「有考慮過 DRY KISS YAGNI 嗎」的提醒重寫成只留必要的內容，r13～r15 是之後各輪審查的修正（經過見 §13.8）。r16 併入 owner 12-05 對 §11 十三項的裁決，定稿；r17 併入 owner 同日對三份設計先行（WP-A0、WP-B0、WP-D1）待裁決事項的裁決。r19（2026-12-24）併入 owner 12-23 裁決 Q41、Q44、Q45，補記直接提交的兩個例外（§11.2）與動態調度的現行行為（§4.5）。**
 > 本版所有盤點都是唯讀查證，沒有停止、停用或刪除任何舊系統的東西。
 > 標示「設計先行」的工作包，要先交出設計說明並通過審查，才進實作。
 > §3～§7 的表列出的是**工作線**；派給 Thala 之前，每一項都要拆成單一契約的 claim（§10.1）。
@@ -75,7 +75,7 @@
 |---|---|---|---|
 | X1 | C9 的十七步在真實 cortex 上依序完成 | §18 M6、C9、§19.1 | installer 的 journal：每一步的時間、結果、owner 對固定清單與開始時間的兩筆簽核 |
 | X2 | 存在任何未結案的 claim、job、git 操作或 writer 時，零破壞性刪除並停止 | §18 M6、§19.4 | 真實 adapter 以 cortex 的真實目錄結構 fixture 重跑 C9-R1、C9-R2 與既有 C9 測試 |
-| X3 | legacy 清理完成，復活途徑為零 | §18 M6 | 允許清單逐項不存在；各 repo 的 worktree metadata 與登記的 ref 已移除（§6.3）；WP-D1 列出的每一個其他使用者都已遷移，或其使用入口經 owner 核准退役且已移除，兩種情況都要有「不再依賴待刪項目」的證據；重新登入與重開機後沒有 cortex 程序 |
+| X3 | legacy 清理完成，復活途徑為零 | §18 M6 | 允許清單逐項不存在；各 repo 的 worktree metadata 與登記的 ref 已移除（§6.3）；WP-D1 列出的每一個其他使用者都已遷移，或其使用入口經 owner 核准退役且已移除，兩種情況都要有「不再依賴待刪項目」的證據；重新登入與重開機後沒有 cortex 程序（12-23 Q45：不重開機，改以自啟動檢查為證據，見 §11.2） |
 | X4 | paulshaclaw 不依賴 cortex | §15.6 | §5.2 列出的每一個啟動入口，在沒有 cortex 套件的環境都能啟動並通過測試；每一個寫入入口都回停用訊息且沒有產生任何請求 |
 | X5 | consumer 的狀態恢復契約成立 | §18 M6（依 0.3 第 3 項） | §5.3 的四個情境各有測試 |
 | X6 | 兩種部署都能從零安裝到通過 smoke；直接部署採非 root 同 UID、user 層 systemd | owner 12-04、12-16 Q33 | 同一 image digest 的兩次彩排：直接部署從 image 匯出 runtime，在 gb10 主機以 owner 帳號及獨立 instance（`rehearsal-<run>`）依序完成匯出、產生設定、安裝 user unit、啟動（intake 關閉）、seed-repo、doctor、真實 smoke 結案；容器部署在拋棄式 thala-* 容器組以 `up --fresh` 走到 smoke |
@@ -85,7 +85,7 @@
 | X10 | 動態調度 D1～D10 的驗收全過，且端到端接線驗收通過 | owner 12-04、#29 | §4.3、§4.4 |
 | X11 | handoff marker 已寫入 | §17E.2 | marker 可查詢；寫入條件的測試（§7.2） |
 | X12 | 出關前必修的缺陷已修 | — | §8 各項的驗收：交接前的部分，以及安裝後驗證的紀錄 |
-| X13 | 既有回歸維持通過 | 計畫通則 | 分交接與出關兩個時點，證據的組成見 §8A.4。失敗項逐一有分類與處置；原因不明的不算已處置 |
+| X13 | 既有回歸維持通過 | 計畫通則 | 分交接與出關兩個時點，證據的組成見 §8A.4。失敗項逐一有分類與處置；原因不明的不算已處置（12-23 Q41、Q44：以本機驗證為準，不含 GitHub CI 與 Windows 原生測試，見 §8A.4、§11.2） |
 
 ### 1.3 明確不做
 
@@ -403,6 +403,14 @@ gb10 實況（12-16）：psc launcher、cockpit、cost 自 12-14 起在 tmux 執
 | WP-B6 | D10 | Thala |
 | WP-B-INT | **接線與端到端驗收**：一張 claim 從選模、預留、啟動、收取到快報，途中依序遇到守門線、額度用盡改派、策略切換；選模紀錄與實際執行一致（C5），預留沒有重複或提早釋放 | Thala |
 
+### 4.5 現行行為補記（2026-12-24）
+
+主 agent 的補記，不是 owner 裁決；細節見 `docs/m6-design/wp-b0-dynamic-scheduling.md` §13。
+
+- 4.2：同一交易內釋放並重選，只在有啟用策略時成立；沒有策略時是取代、再派工兩筆交易。重選的原因記在調度事件，不在後繼 job 的選模紀錄。凍結規則不含限流：provider 冷卻時，已預留與啟動中的 job 可能被取代。
+- D5：限流不在可改派的類別內，依 D6 處理。冷卻期間，claude、codex、copilot 的工作有其他合格訂閱就依 4.2 改選，沒有時等到冷卻結束；例外是重做被 gate、審查或整合退回的 candidate，原模型只因限流或滿格不能派就等它，不換模型。「模型不符」目前沒有 adapter 會產生（`docs/m3-spec.md` 的 Q-28）。
+- D6：agy 的限流以模型為單位，其他 agy 模型照常可派，因為錯誤訊息沒有說明範圍。
+
 ## 5. 工作線 C：monitor 補齊與 paulshaclaw 遷移
 
 ### 5.1 thala 端
@@ -486,7 +494,7 @@ owner 要求 Thala DB 的狀態都能在 paulshaclaw 看到（Q48），因此 co
 | 12～15 | 安裝 Thala（直接部署）、初始化乾淨的 DB、doctor、正式 smoke claim。直接部署為非 root 同 UID（user unit），十七步全以 owner 帳號執行、不需 root；第 14 步 doctor 預期隔離模式為同 UID，owner 已接受的差異（同 UID 模式、Docker API 的 ack、consumer 可讀 DB）不算失敗，`doctor --strict` 只拒絕 error；第 15 步 smoke 使用 `same_uid_opt_in=true`。第 14 步的 doctor 之後、第 15 步之前，執行 §8 表中「安裝後驗證」欄的各項檢查 | 從 journal 續跑。**已建立的正式 DB 不得重新初始化**；安裝或安裝後驗證失敗時維持不開放送件，修正後續跑同一步 |
 | 16～17 | 開放送件、釋放鎖 | — |
 
-第 10 步之前，舊的 Thala 容器必須已依 §6.4 退役。journal 須先有 owner 對最終固定清單與交接開始時間的兩筆簽核（§1.5）。交接後重開機驗證須確認 Thala 的 user unit 經 linger 自動起來，cortex 沒有起來。
+第 10 步之前，舊的 Thala 容器必須已依 §6.4 退役。journal 須先有 owner 對最終固定清單與交接開始時間的兩筆簽核（§1.5）。交接後重開機驗證須確認 Thala 的 user unit 經 linger 自動起來，cortex 沒有起來。重開機驗證依 12-23 Q45 改為自啟動檢查（§11.2）。
 
 ### 6.3 git 的清理契約
 
@@ -537,7 +545,7 @@ gb10 的舊 Thala 環境為容器 `thala-runtime`（`RestartPolicy=unless-stoppe
 1. 前置：工作線 A、C、D 的交接前項目與 §8 各項的「交接前」部分都完成並有證據；dogfood 的 claim 全部結案、併入 M6 整合分支並通過本機驗證（§8A 的 G-R3）；彩排通過（WP-E2）；舊 Thala 環境已退役（§6.4）。
 2. 執行 §6.2 的十七步。第 15 步的正式 smoke 通過後寫入 handoff marker，再進行第 16 步開放送件。
 3. 開放送件後，送出兩張同 repo 的 claim 做 merge queue smoke（X9）。
-4. X1～X12 都有證據後，依 §8A.4 的順序開出關 PR、合併、等合併後 `main` 的 CI 結束並處置，X13 成立後宣告 M6 出關。
+4. X1～X12 都有證據後，依 §8A.4 的順序開出關 PR、合併、等合併後 `main` 的 CI 結束並處置，X13 成立後宣告 M6 出關。（12-23 Q41 起不等 GitHub CI，見 §8A.4）
 
 ### 7.2 handoff marker（WP-E1）
 
@@ -586,7 +594,7 @@ gb10 的舊 Thala 環境為容器 `thala-runtime`（`RestartPolicy=unless-stoppe
 ### 8A.2 規則
 
 - **G-R1 出關才開 PR。** M6 期間不開 PR、不推 `main`。Thala 合併的成果由主 agent 匯入本機的整合分支，並推到 `backup/m6-integ` 備份。`tests.yml` 只在 PR 事件與 push 到 `main` 時觸發，所以這些動作都不會跑 CI。出關時開一個 PR。
-- **G-R2 整合分支只放 Thala 合併的成果。** 主 agent 不在上面改程式；changelog 的整併留到開出關 PR 之前做一次。唯一的例外是 Thala 自己核准不了、經 owner 核准的變更（目前只有 #84）：核准後，在 Thala 沒有未結案的 claim 時，把受管 repo 的目標分支快進到整合分支（沿用 12-04 的程序，只允許快進），讓兩邊回到同一個提交。
+- **G-R2 整合分支只放 Thala 合併的成果。** 主 agent 不在上面改程式；changelog 的整併留到開出關 PR 之前做一次。唯一的例外是 Thala 自己核准不了、經 owner 核准的變更（目前只有 #84）：核准後，在 Thala 沒有未結案的 claim 時，把受管 repo 的目標分支快進到整合分支（沿用 12-04 的程序，只允許快進），讓兩邊回到同一個提交。12-23 的兩個例外見 §11.2 Q53、Q54。
 - **G-R3 本機驗證沿用既有的工具，只補 gate 沒做的。** 推備份、開 PR、定交接候選版本之前執行。
   - 要跑的內容：`tests.yml` 的 linux 工作的各個驗證步驟，加上既有的 policy 檢查。只省略同一棵程式樹、相同組態、而且已經有成功 gate 證據的檢查；組態不同的（例如只測 `thala-daemon` 的 test-support 測試、test-support 的 clippy）不能當成 gate 已經涵蓋。
   - 用既有的 preflight 與 repo 的 `scripts/gates.sh`；不另做新的入口。
@@ -606,6 +614,7 @@ gb10 的舊 Thala 環境為容器 `thala-runtime`（`RestartPolicy=unless-stoppe
 
 - 交接用的版本從整合分支建出，和 M5 用 RC 一樣，不必先回 `main`。X13 在交接時以 Thala gate 與本機驗證的結果為證據；出關時再加上出關 PR 與合併後 `main` 的 CI 結果。
 - 出關的順序：X1～X12 有證據 → 開出關 PR，合併前加 label 跑一次 windows → 失敗項分類處置 → owner 合併 → 等合併後 `main` 的 CI 結束並處置 → 宣告出關。合併後才出現、必須修的失敗，另開補修 PR。
+- 12-23 起（owner Q41、Q44）不跑 GitHub CI，取代上面兩點中 CI 與 windows 的部分：出關版本的回歸證據是本機的完整驗證（G-R3 的 linux 工作各步與 policy 檢查）、本機執行的 container 工作，以及在另一台 amd64 主機重跑同一版本的結果；Windows 原生測試移到 M7。出關的順序為：X1～X12 有證據 → 上述驗證完成、失敗項分類處置 → 開出關 PR → owner 合併 → 宣告出關。
 
 ## 9. 待辦分流
 
@@ -709,7 +718,7 @@ owner 逐項裁決，原話記在編排目錄的裁決紀錄。標「與建議�
 8. **每個 agent job 最多 8 條編譯與測試執行緒**（與建議不同；#32，§8）。
 9. **serialwrap 試點不在 M6，移到 M7**（§1.3、§9.3）。
 10. **出關才開 PR（G-R1）**，整合分支推到 `backup/m6-integ` 備份（§8A.2）。
-11. **交接日前跑一次 CI 檢查點**：對交接候選版本開 draft PR、加 `ci:windows` 的 label，等 linux、container、windows 都有結果後關閉，不合併。
+11. **交接日前跑一次 CI 檢查點**：對交接候選版本開 draft PR、加 `ci:windows` 的 label，等 linux、container、windows 都有結果後關閉，不合併。（12-23 Q41 起由本機驗證代替，不再開 draft PR 跑 CI。）
 12. **`main` 上常失敗的測試在出關前修**：#21 的 `m5_jpv8`、`c8_d3_automatic_restore…`、`c8_confirm_absent…`；兩個 s16 在 #87 的修正上 CI 後仍失敗時也列入。每項一張 claim，查不出原因的交 owner 決定是否隔離（§8A.3、§9.1）。
 13. **#84 生效**：integration gate 改為 revision 3、它帶出的一行測試斷言修正、gate 逾時由 3600 秒調到 7200 秒。這一批正式環境寫入已簽核，在 Thala 沒有未結案的 claim 時依 G-R2 同步；第一張跑完後依實測再請 owner 定逾時值（WP-G2）。
 
@@ -726,9 +735,13 @@ owner 逐項裁決，原話記在編排目錄的裁決紀錄。標「與建議�
 
 ### 11.2 owner 裁決（2026-12-23）
 
+- Q41：不跑 GitHub CI，改以本機 preflight-ci（本機完整驗證）為準（§8A.4、X13）。
+- Q44：Windows 原生測試移到 M7，不列入 X13（§8A.4）。
+- Q45：不以重開機作為出關條件，改確認開機自啟動的程序已由 cortex 換成 Thala：cortex 的自啟動項目與執行中的程序都是 0；Thala 的 user unit 為 enabled、active，由 default.target 帶起，且 linger 已開啟（X3、§6.2）。
 - Q51：受管的同 UID 直接部署中，授權含 `same_uid_opt_in` 的 Claude job 以 `bypassPermissions` 啟動，owner 接受 job 可用部署帳號執行任何命令的差異；詳見 `docs/m6-design/wp-a0-direct-deploy.md` §4.3。
 - Q53：受管的同 UID 直接部署（`deployment=local`、`managed_release=true`，且 claim 授權 `same_uid_opt_in`，於派工與 launch 時判定）採信 `ship_required` gate 的證據，通過與失敗都與容器部署相同。修訂 2026-10-10 裁決 3（`docs/m3-spec.md` §14.5 第 3 項、§6.9.2）；未受管的 Local 與開發、測試用的同 UID 執行維持不採信。
   接受的差異：job 與 Core 同一帳號，理論上可以改寫 gate 結果；結果仍標 `isolation=same_uid_opt_in`，doctor 列為 owner 已接受。補償措施：主 agent 在核准每個 ship candidate 前，於另一份 checkout 獨立重跑檢查。
+- Q53、Q54 的例外：讓直接部署能自行合併的兩個修正（採信同 UID 的 `ship_required` 證據、gate 執行期間回收孤兒程序）由主 agent 直接提交到受管分支，因為 Thala 當時無法自行合併任何變更。例外只限這兩個修正，之後的變更一律由 Thala 合併。
 
 ## 12. 下一步
 

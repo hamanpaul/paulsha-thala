@@ -496,6 +496,8 @@ agy 的確切 argv、copilot 端點及格式仍為待查。本輪未執行網路
 
 Copilot 使用 `https://api.github.com/copilot_internal/user` 唯讀 GET；此請求不帶 prompt、不呼叫模型，依 M6 D3 使用免費訊號，Thala 的 token 是否獲端點接受尚未證實。回應的 `premium_interactions.unlimited` 與 `percent_remaining` 換算已用百分比，頂層 `quota_reset_date_utc` 提供重置時間；月額度記入週視窗，允許超用不代表免費額度可用。同一盤點暫存根目錄與 harness 的查詢至少間隔 300 秒，失敗亦計入。只有宣告 `free_quota` 才查詢；新容器設定使用 `--copilot-enable` 宣告，既有安裝需手動在 `daemon.json` 的 copilot 表加入 `free_quota`。agy 仍待接線。本段取代前文「白名單拒絕全部 FreeQuota」、「沒有轉成額度資料」及「端點及格式仍為待查」中關於 copilot 的部分。
 
+agy 使用 `agy -p /usage --output-format json` 查詢額度。依真實回應，`num_turns` 與 `usage.total_tokens` 皆為 0，不呼叫模型，屬免費訊號；若任一值大於 0，表示該版本把 `/usage` 當 prompt 執行、已不免費，同一程序內對該（暫存根目錄、harness）不再執行。回應有兩組四個 bucket：`gemini-weekly`、`gemini-5h` 對應名稱以 `gemini-` 開頭的模型，`3p-weekly`、`3p-5h` 對應以 `claude-` 或 `gpt-` 開頭的模型；其他名稱不屬於任何一組，沒有觀測，沒有模型的組不輸出。兩個視窗都有效才有觀測，缺任一個則整組未知、另一組照常。換算：`remaining_fraction` 小於 0 當 0，乘 100 後無條件捨去，已用百分比為 100 減去它；缺漏、非數字或大於 1 為無效。`reset_time` 以 UTC 時間格式解析，缺漏或格式不符為未知；`remaining_fraction` 等於 1（視窗尚未開始）時一律不存重置時間，因為該時間是取得時刻加 5 小時、會隨查詢往後移，照存會讓每次盤點每個模型都多一列快照。間隔與上限：同一暫存根目錄與 harness 至少間隔 300 秒，失敗亦計入；單次執行上限 10 秒，不佔並行格數；私有 HOME 缺少 `credential_files` 列的登入檔時不執行；執行期間不持有額度快取鎖。宣告方式：只有在 `daemon.json` 的 agy 表加入 `free_quota`（值固定為 `["/usage"]`）才查詢，宣告值本身不會被執行，由盤點程式展開成完整 argv；完整 argv 含 launch_argv 的 token，會被免費命令檢查拒絕。出貨表與設定產生器不改，既有安裝需手動加入；退回舊版前要先移除該宣告。快照不保存來源：agy 的 `source` 由週與 5 小時視窗的觀測時間推得（相同為 `free_command`、週較舊為 `null`、其他為 `real_job_event`）。本段取代前文關於 agy 的「確切 argv 仍為待查」、「仍待接線」及「白名單拒絕全部 FreeQuota」。
+
 所有來源共用 `merge_quota_windows`：
 
 - 週剩餘低於 10%，reset 未到時不因 TTL 恢復。

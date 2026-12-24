@@ -1,0 +1,2 @@
+- 修正：`read_proc_stat` 以替代字元讀取 `/proc/<pid>/stat`，程序名稱被截在多位元組字元中間時不再使 `process_map` 失敗（325e542d、119fb57e 事後審查找到的缺陷，owner Q53、Q54）。
+- 測試：補 C9-R1 真實 adapter 情境、copilot 腳本改用 `write_executable_without_write_fd`、C8 與 release 測試的穩定性修正、容器測試改用 manifest 的 monitor_wire 協定版本。

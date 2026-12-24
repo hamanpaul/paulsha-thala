@@ -584,7 +584,13 @@ fn read_identity(pid: u32) -> io::Result<Option<ProcIdentity>> {
 
 fn read_proc_stat(pid: u32) -> io::Result<Option<ProcStat>> {
     let path = format!("/proc/{pid}/stat");
-    parse_proc_stat_retry(pid, &path, || fs::read_to_string(&path))
+    parse_proc_stat_retry(pid, &path, || read_proc_text(&path))
+}
+
+/// 核心把程序名稱截成 15 位元組，可能切在多位元組字元中間；其餘欄位皆為 ASCII，
+/// 因此以替代字元讀取是安全的。
+fn read_proc_text(path: &str) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
 }
 
 fn parse_proc_stat_retry(
@@ -1477,7 +1483,7 @@ pub fn reap_capture_adopted_children_for_test(nonce: &str, main_pid: u32) -> io:
 #[cfg(test)]
 mod process_entry_tests {
     use super::{
-        nonce_scan_result, parse_proc_stat_retry, process_entry_disappeared,
+        nonce_scan_result, parse_proc_stat_retry, process_entry_disappeared, read_proc_text,
         same_process_incarnation, ProcIdentity,
     };
     use std::io;
@@ -1490,6 +1496,29 @@ mod process_entry_tests {
         fields[3] = pid.to_string();
         fields[19] = "12345".into();
         format!("{pid} (fixture) {}", fields.join(" "))
+    }
+
+    #[test]
+    fn linux_proc_stat_accepts_a_process_name_that_is_not_utf8() {
+        // 一個 ASCII 字母接中文，15 位元組截斷後停在字元中間。
+        let mut name = b"a".to_vec();
+        name.extend_from_slice("測試程式名稱".as_bytes());
+        name.truncate(15);
+        let mut raw = b"4242 (".to_vec();
+        raw.extend_from_slice(&name);
+        let tail = proc_stat(4242);
+        raw.extend_from_slice(tail.trim_start_matches("4242 (fixture").as_bytes());
+        assert!(std::str::from_utf8(&raw).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stat");
+        std::fs::write(&path, &raw).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        let parsed = parse_proc_stat_retry(4242, &path, || read_proc_text(&path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.parent_pid, 1);
+        assert_eq!(parsed.session, 4242);
+        assert_eq!(parsed.start_time, 12345);
     }
 
     #[test]

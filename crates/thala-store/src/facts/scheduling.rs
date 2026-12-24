@@ -276,10 +276,12 @@ pub fn load_authorization_revisions(
     let mut records = Vec::new();
     let spawn = super::m5::load_spawn_record(conn, claim)?;
     let parent_versions = match (&spawn, own.first()) {
-        (Some(spawn), Some((first_seq, _, _))) => load_claim_authorization_versions(conn, &spawn.parent)?
-            .into_iter()
-            .filter(|(seq, automatic, _)| seq > first_seq && !automatic)
-            .collect::<Vec<_>>(),
+        (Some(spawn), Some((first_seq, _, _))) => {
+            load_claim_authorization_versions(conn, &spawn.parent)?
+                .into_iter()
+                .filter(|(seq, automatic, _)| seq > first_seq && !automatic)
+                .collect::<Vec<_>>()
+        }
         _ => Vec::new(),
     };
     for (index, (seq, automatic, authorization)) in own.iter().enumerate() {

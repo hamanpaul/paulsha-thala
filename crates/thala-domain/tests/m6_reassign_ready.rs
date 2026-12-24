@@ -316,6 +316,47 @@ fn check_review(
             .unwrap_or_else(|| panic!("語意修復 ready: {:?}", step.actions()));
         assert_eq!(ready.attempt, 3);
         assert_eq!(ready.agent_model, initial.agent_model);
+        let ready = ready.clone();
+        let repair_ref = JobRef {
+            job: JobId::from("semantic-reserved"),
+            attempt: ready.attempt,
+        };
+        let repair_reservation = ReservationId::from("semantic-reservation");
+        repaired.jobs.push(Job {
+            r#ref: repair_ref.clone(),
+            claim: repaired.claim.id.clone(),
+            stage: ready.stage.clone(),
+            persona: ready.persona,
+            agent_model: ready.agent_model.clone(),
+            shell: Shell::Bash,
+            stage_contract_digest: ready.stage_contract_digest,
+            input: ready.input.clone(),
+            reservation: repair_reservation.clone(),
+            generation: 1,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        });
+        for (offset, kind) in [(1, LedgerKind::Estimate), (2, LedgerKind::Reserve)] {
+            repaired.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from(format!("semantic-entry-{offset}")),
+                budget: repaired.budgets.last().unwrap().id.clone(),
+                reservation: repair_reservation.clone(),
+                kind,
+                amount: ready.estimated_units,
+                job: None,
+                settlement_key: None,
+                seq: Seq(repaired.observed_seq.0 + 20 + offset),
+            });
+        }
+        let outcome = reconcile_pending_ready(
+            &repaired,
+            &actions(&repaired),
+            &actions(&capacity_neutral_facts(&repaired)),
+        );
+        assert_eq!(outcome.keep_pending, vec![repair_ref]);
+        assert!(outcome.supersede.is_empty());
+        assert!(outcome.dispatch.is_empty());
     }
     // 預留後啟用新的策略應取代舊綁定，但不能改回失敗模型。
     let mut changed_policy = facts.clone();

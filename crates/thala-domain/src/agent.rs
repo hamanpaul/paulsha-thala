@@ -1139,9 +1139,10 @@ pub fn launching_frozen_revision<'a>(
     let (frozen, parent) = freeze_basis(facts, job)?;
     let frozen = frozen?;
     (frozen.authorization.version < facts.authorization_latest_version
-        && parent.into_iter().chain([frozen]).all(|record| {
-            authorization_permits(&record.authorization, job, isolation)
-        }))
+        && parent
+            .into_iter()
+            .chain([frozen])
+            .all(|record| authorization_permits(&record.authorization, job, isolation)))
     .then_some(frozen)
 }
 

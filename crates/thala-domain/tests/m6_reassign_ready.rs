@@ -230,4 +230,57 @@ fn check_review(failure: thala_domain::job::FailureClass, policy: bool) {
         assert!(outcome.supersede.is_empty());
         assert!(outcome.dispatch.is_empty());
     }
+    // 尚未啟動的預留連續失效時，改派仍須以有結果的失敗 job 為依據。
+    for attempt in 3..=4 {
+        facts.jobs.last_mut().unwrap().current = false;
+        let ready = actions(&facts)
+            .into_iter()
+            .find_map(|action| match action {
+                NextAction::ReadyJob(ready) if ready.stage == initial.stage => Some(ready),
+                _ => None,
+            })
+            .expect("再次預留改派 job");
+        assert_eq!(ready.attempt, attempt);
+        assert_eq!(ready.agent_model, initial.agent_model);
+        let next_ref = JobRef {
+            job: JobId::from(format!("reserved-{attempt}")),
+            attempt,
+        };
+        let next_reservation = ReservationId::from(format!("reserved-budget-{attempt}"));
+        facts.jobs.push(Job {
+            r#ref: next_ref.clone(),
+            claim: facts.claim.id.clone(),
+            stage: ready.stage.clone(),
+            persona: ready.persona,
+            agent_model: ready.agent_model.clone(),
+            shell: Shell::Bash,
+            stage_contract_digest: ready.stage_contract_digest,
+            input: ready.input.clone(),
+            reservation: next_reservation.clone(),
+            generation: 1,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        });
+        for (offset, kind) in [(1, LedgerKind::Estimate), (2, LedgerKind::Reserve)] {
+            facts.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from(format!("entry-{attempt}-{offset}")),
+                budget: facts.budgets.last().unwrap().id.clone(),
+                reservation: next_reservation.clone(),
+                kind,
+                amount: ready.estimated_units,
+                job: None,
+                settlement_key: None,
+                seq: Seq(facts.observed_seq.0 + u64::from(attempt) * 2 + offset),
+            });
+        }
+        let outcome = reconcile_pending_ready(
+            &facts,
+            &actions(&facts),
+            &actions(&capacity_neutral_facts(&facts)),
+        );
+        assert_eq!(outcome.keep_pending, vec![next_ref]);
+        assert!(outcome.supersede.is_empty());
+        assert!(outcome.dispatch.is_empty());
+    }
 }

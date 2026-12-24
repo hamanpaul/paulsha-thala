@@ -407,9 +407,10 @@ mod tests {
         let facts = ClaimFactsBuilder::development_m3().build();
         write_claim_facts_fixture(&connection, &facts).unwrap();
         let now = super::unix_now();
+        // claude 的模型共用同訂閱觀測；本測試要三種跳過原因各自成立，故 weekly 改用不共用的 agy。
         let weekly = thala_domain::authorization::AgentModel {
-            harness: "claude".into(),
-            model: "opus".into(),
+            harness: "agy".into(),
+            model: "gemini".into(),
         };
         let five_hour = thala_domain::authorization::AgentModel {
             harness: "claude".into(),
@@ -439,7 +440,7 @@ mod tests {
             &authorization,
         )
         .unwrap();
-        insert_quota(&connection, "claude", &weekly, Some(7), false, true, now);
+        insert_quota(&connection, "agy", &weekly, Some(7), false, true, now);
         insert_quota(&connection, "claude", &five_hour, Some(80), true, true, now);
         insert_quota(
             &connection,

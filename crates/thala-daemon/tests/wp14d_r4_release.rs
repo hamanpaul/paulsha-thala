@@ -106,8 +106,11 @@ fn s17c_9_r4_install_recovers_from_transient_etxtbsy() {
             injected = true;
             return Err(std::io::Error::from_raw_os_error(libc::ETXTBSY));
         }
-        successes += 1;
-        Command::new(binary).arg("--release-manifest").output()
+        let out = Command::new(binary).arg("--release-manifest").output();
+        if out.is_ok() {
+            successes += 1;
+        }
+        out
     });
 
     assert!(injected, "the injected ETXTBSY must have been raised once");

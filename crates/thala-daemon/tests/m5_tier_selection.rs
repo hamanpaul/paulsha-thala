@@ -791,7 +791,7 @@ fn s16_tier_trace_recorded_in_selection_trace() {
         plan.required_closing_operations
             .insert(GitOperationKind::CreateCandidateRef);
     }
-    let _job = common::wp7::install_ready_builder_claim(
+    let job = common::wp7::install_ready_builder_claim(
         &connection,
         &mut facts,
         "job-tier-trace",
@@ -804,6 +804,11 @@ fn s16_tier_trace_recorded_in_selection_trace() {
     )
     .expect("seed one launchable Ready job");
     adopt_fixture_plan(&connection, &facts, "decision-tier-trace-adopt");
+    // 預放的 Ready job 綁的是授權清單第一個 codex 模型，並非 tier 規則會選的模型。Core 的啟動工作
+    // 與推導不在同一執行緒，負載高時預放 job 會先被啟動，假 harness 回報的模型與它不符而沒有
+    // candidate，之後選模又因沿用同一模型被 tier 規則排除。這裡先取代它，讓第一次建置一定由
+    // Core 自己派工。
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
 
     // Load the tier table into the store the way Core does at startup; the Core re-applies it on
     // every tick, so the dispatched selection sees the same revision the fixture configured.
@@ -1756,8 +1761,8 @@ fn s16_copilot_outage_does_not_record_intervention() {
     facts.authorization.same_uid_opt_in = true;
     // copilot 優先、tier 合格但額度耗盡；argon 是可用的更高 tier reviewer，使 codex builder
     // 仍合格。耗盡時 fallback 應跳過 copilot 並派 codex。
-    // The seeded Ready row binds the first Codex model; it is outside the tier table, so the Core
-    // must replace it with a fresh selection (copilot skipped, codex chosen) rather than launch it.
+    // 預放的 Ready row 綁第一個 Codex 模型，不在 tier 表內；啟動 daemon 前先以
+    // supersede_ready_job 取代它，讓第一次建置一定由 Core 重新選模（跳過 copilot、選 codex）。
     let seed_model = AgentModel {
         harness: "codex".into(),
         model: "gpt-6-seeded-row".into(),
@@ -1779,7 +1784,7 @@ fn s16_copilot_outage_does_not_record_intervention() {
         weekly_observed_unix: None,
         five_hour_observed_unix: None,
     }];
-    let _job = common::wp7::install_ready_builder_claim(
+    let job = common::wp7::install_ready_builder_claim(
         &connection,
         &mut facts,
         "job-tier-copilot-outage",
@@ -1792,6 +1797,7 @@ fn s16_copilot_outage_does_not_record_intervention() {
     )
     .expect("seed one launchable Ready job");
     adopt_fixture_plan(&connection, &facts, "decision-tier-copilot-outage-adopt");
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
 
     // The subscription key must equal the harness name: daemon discovery derives an availability
     // row keyed `copilot`, and a differently keyed exhausted row would race with it (flaky).

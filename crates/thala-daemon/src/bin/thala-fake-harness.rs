@@ -108,7 +108,10 @@ fn run() -> io::Result<i32> {
         if let Some(path) = scenario.get("stdin_capture_path").and_then(Value::as_str) {
             let mut input = Vec::new();
             io::stdin().read_to_end(&mut input)?;
-            fs::write(path, input)?;
+            // 先寫同目錄暫存檔再 rename，讀的一方只會看到完整內容。
+            let temporary = format!("{path}.tmp");
+            fs::write(&temporary, input)?;
+            fs::rename(&temporary, path)?;
         }
     }
     if launch {

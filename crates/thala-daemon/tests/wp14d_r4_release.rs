@@ -97,18 +97,23 @@ impl Fixture {
 #[test]
 fn s17c_9_r4_install_recovers_from_transient_etxtbsy() {
     let f = Fixture::new();
-    let mut attempts = 0;
+    // 主機忙碌時真的 ETXTBSY 也會發生並被重試，總呼叫次數不固定；
+    // 改分別記錄「已注入一次」與「成功執行次數」（來源與安裝後各一次）。
+    let mut injected = false;
+    let mut successes = 0;
     let manifest = f.install_with_probe("healthy5", |binary| {
-        attempts += 1;
-        if attempts == 1 {
+        if !injected {
+            injected = true;
             return Err(std::io::Error::from_raw_os_error(libc::ETXTBSY));
         }
+        successes += 1;
         Command::new(binary).arg("--release-manifest").output()
     });
 
+    assert!(injected, "the injected ETXTBSY must have been raised once");
     assert_eq!(
-        attempts, 3,
-        "source probe retries once and installed probe runs once"
+        successes, 2,
+        "source probe succeeds after the retry and installed probe runs once"
     );
     let installed_binary = Path::new(&f.config.paths.release_root)
         .join(format!("build-{}", manifest.release.0))

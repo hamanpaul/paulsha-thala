@@ -304,6 +304,10 @@ mod tests {
             decide(&ascii("Dec 25th, 2026 12:05 AM"), None, late),
             (Five, None)
         );
+        assert_eq!(
+            decide(&ascii("Dec 25th, 2026 12:05 PM"), H8, late),
+            (Week, Some((Weekly, utc("2026-12-25T04:05:59Z"))))
+        );
         assert_eq!(decide(&ascii("12:05 PM"), H8, late), (Five, None));
 
         assert_eq!(

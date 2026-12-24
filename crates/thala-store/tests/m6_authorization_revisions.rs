@@ -1,18 +1,20 @@
 //! M6 b0authexpc：授權版本來源（authorization_revisions）的載入與取消判定。
 use thala_domain::agent::cancel_targets;
+use thala_domain::authorization::Authorization;
 use thala_domain::authorization::{
     AgentModel, AuthorizationExpiryRecord, AuthorizationRestoreKind,
 };
-use thala_domain::budget::{LedgerEntry, LedgerKind, Units};
 use thala_domain::facts::{AuthorizationRevisionSourceKind as Source, ClaimFacts};
-use thala_domain::ids::{BudgetId, JobId, LedgerEntryId, ReservationId, Seq, StageId};
-use thala_domain::job::{CancelReason, InputManifest, Job, JobIsolation, JobRef, JobState, Shell};
-use thala_store::connection::open_in_memory;
+use thala_domain::job::{CancelReason, JobIsolation, RuntimeEnvelope};
 use thala_store::facts::load_claim_facts;
-use thala_store::write::{insert_authorization_version, restore_expired_authorization};
-use thala_testkit::builders::{
-    write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
+use thala_store::write::{
+    begin_launch, dispatch_job, insert_authorization_version, launch_job,
+    restore_expired_authorization, AuthorizationRestoreOutcome,
 };
+use thala_testkit::builders::{builder_model, write_expiring_authorization_fixture};
+
+mod common;
+use common::m3::{dispatch_record, seeded_m3};
 
 fn model(name: &str) -> AgentModel {
     AgentModel {
@@ -21,58 +23,51 @@ fn model(name: &str) -> AgentModel {
     }
 }
 
-/// 把一個執行中的 B job 與預留序號 `reserved` 放進載入的 facts。
-fn with_running_b(mut facts: ClaimFacts, reserved: u64) -> ClaimFacts {
-    use thala_domain::digest::Digest;
-    use thala_domain::job::RuntimeEnvelope;
-    let reservation = ReservationId::from("res-b");
-    facts.ledger = vec![LedgerEntry {
-        id: LedgerEntryId::from("r1"),
-        budget: BudgetId::from("b"),
-        reservation: reservation.clone(),
-        kind: LedgerKind::Reserve,
-        amount: Units(1),
-        job: None,
-        settlement_key: None,
-        seq: Seq(reserved),
-    }];
-    facts.jobs = vec![Job {
-        r#ref: JobRef {
-            job: JobId::from("job-b"),
-            attempt: 1,
-        },
-        claim: facts.claim.id.clone(),
-        stage: StageId::from("build"),
-        persona: thala_domain::persona::Persona::Builder,
-        agent_model: model("b"),
-        shell: Shell::Bash,
-        stage_contract_digest: Digest([2; 32]),
-        input: InputManifest {
-            skill_list_digest: Digest([1; 32]),
-            required_skill_digests: Default::default(),
-            seed_inputs: Default::default(),
-            candidate_input: None,
-            ship_candidate_input: None,
-            memory_bundle: None,
-            expected_build: None,
-            child_inputs: Default::default(),
-        },
-        reservation,
-        generation: 0,
-        state: JobState::Launched(RuntimeEnvelope {
-            runtime_instance_id: "r".into(),
-            pid: 2,
-            process_start_time: 3,
-            process_group_id: 2,
-            nonce: "n".into(),
-        }),
-        last_runtime_envelope: None,
-        current: true,
-    }];
-    facts
+fn explicit(base: &Authorization, version: u32, models: Vec<AgentModel>) -> Authorization {
+    let mut authorization = base.clone();
+    authorization.version = version;
+    authorization.allowed_agent_models = models;
+    authorization.cancel_running_on_tighten = true;
+    authorization.expiry = None;
+    authorization
+}
+
+fn temporary(
+    base: &Authorization,
+    version: u32,
+    models: Vec<AgentModel>,
+    restore: u32,
+) -> Authorization {
+    let mut authorization = explicit(base, version, models);
+    authorization.expiry = Some(AuthorizationExpiryRecord {
+        expires_at_unix: 42,
+        restore: AuthorizationRestoreKind::Version(restore),
+    });
+    authorization
+}
+
+/// 實際派工（Reserve 條目）、begin_launch、launch_job，回傳 job 的 ref。
+fn dispatch_and_launch(
+    connection: &rusqlite::Connection,
+    facts: &ClaimFacts,
+    budget: &thala_domain::budget::Budget,
+    name: &str,
+) {
+    let record = dispatch_record(facts, budget, name, 1);
+    dispatch_job(connection, &record, 8, 10).unwrap();
+    assert!(begin_launch(connection, &record.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: format!("runtime-{name}"),
+        pid: 301,
+        process_start_time: 302,
+        process_group_id: 303,
+        nonce: format!("nonce-{name}"),
+    };
+    launch_job(connection, &record.job.r#ref, &envelope, 12).unwrap();
 }
 
 fn cancels(facts: &ClaimFacts) -> bool {
+    assert!(facts.jobs.iter().any(|job| job.current));
     !cancel_targets(
         facts,
         CancelReason::AuthorizationTightened,
@@ -81,37 +76,25 @@ fn cancels(facts: &ClaimFacts) -> bool {
     .is_empty()
 }
 
-fn created_seq(connection: &rusqlite::Connection, claim: &str, version: u32) -> u64 {
-    connection
-        .query_row(
-            "SELECT created_seq FROM authorization WHERE claim_id = ?1 AND version = ?2",
-            rusqlite::params![claim, version],
-            |row| row.get(0),
-        )
-        .unwrap()
+fn sources(facts: &ClaimFacts) -> Vec<(u32, Source)> {
+    facts
+        .authorization_revisions
+        .iter()
+        .map(|record| (record.authorization.version, record.source))
+        .collect()
 }
 
 #[test]
 fn restore_marks_sources_and_later_identical_revision_cancels() {
-    let connection = open_in_memory().unwrap();
-    let facts = ClaimFactsBuilder::new("revisions").build();
-    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let (connection, facts, budget) = seeded_m3(2);
     let id = facts.claim.id.clone();
-    // v1 {A}，v2 暫時 {A,B}（到期後還原 v1），B 在 v2 之後預留。
-    let mut base = facts.authorization.clone();
-    base.allowed_agent_models = vec![model("a")];
-    base.cancel_running_on_tighten = true;
-    base.version = 2;
-    insert_authorization_version(&connection, &id, 2, &base).unwrap();
-    let mut temporary = base.clone();
-    temporary.version = 3;
-    temporary.allowed_agent_models = vec![model("a"), model("b")];
-    temporary.expiry = Some(AuthorizationExpiryRecord {
-        expires_at_unix: 42,
-        restore: AuthorizationRestoreKind::Version(2),
-    });
-    write_expiring_authorization_fixture(&connection, &id, &temporary).unwrap();
-    let reserved = created_seq(&connection, id.as_ref(), 3);
+    let b = builder_model();
+    // v2 不含 B；v3 暫時加入 B（到期還原 v2）；B 在 v3 之後派工、啟動。
+    let v2 = explicit(&facts.authorization, 2, vec![model("a")]);
+    insert_authorization_version(&connection, &id, 2, &v2).unwrap();
+    let v3 = temporary(&v2, 3, vec![model("a"), b.clone()], 2);
+    write_expiring_authorization_fixture(&connection, &id, &v3).unwrap();
+    dispatch_and_launch(&connection, &facts, &budget, "revisions-b");
 
     // 還原前：清單為空，JSON 沒有這個欄位。
     let before = load_claim_facts(&connection, &id).unwrap();
@@ -120,15 +103,13 @@ fn restore_marks_sources_and_later_identical_revision_cancels() {
         .unwrap()
         .contains("authorization_revisions"));
 
-    restore_expired_authorization(&connection, &id, 3, 42).unwrap();
-    let after = load_claim_facts(&connection, &id).unwrap();
-    let sources = after
-        .authorization_revisions
-        .iter()
-        .map(|record| (record.authorization.version, record.source))
-        .collect::<Vec<_>>();
     assert_eq!(
-        sources,
+        restore_expired_authorization(&connection, &id, 3, 42).unwrap(),
+        AuthorizationRestoreOutcome::Restored(4)
+    );
+    let after = load_claim_facts(&connection, &id).unwrap();
+    assert_eq!(
+        sources(&after),
         vec![
             (1, Source::Explicit),
             (2, Source::Explicit),
@@ -136,50 +117,50 @@ fn restore_marks_sources_and_later_identical_revision_cancels() {
             (4, Source::Automatic)
         ]
     );
-    assert!(!cancels(&with_running_b(after, reserved)));
+    assert!(!cancels(&after));
 
     // owner 以相同內容寫入下一版：明確撤銷。
-    let mut same = base.clone();
-    same.version = 5;
+    let same = explicit(&v2, 5, vec![model("a")]);
     insert_authorization_version(&connection, &id, 5, &same).unwrap();
     let revised = load_claim_facts(&connection, &id).unwrap();
     assert_eq!(
         revised.authorization_revisions.last().unwrap().source,
         Source::Explicit
     );
-    assert!(cancels(&with_running_b(revised, reserved)));
+    assert!(cancels(&revised));
 }
 
 #[test]
-fn restore_after_revocation_does_not_lift_it() {
-    let connection = open_in_memory().unwrap();
-    let facts = ClaimFactsBuilder::new("revoked-first").build();
-    write_claim_facts_fixture(&connection, &facts).unwrap();
+fn skipped_expiry_keeps_list_empty_and_later_restore_does_not_lift_revocation() {
+    let (connection, facts, budget) = seeded_m3(2);
     let id = facts.claim.id.clone();
-    let mut a = facts.authorization.clone();
-    a.allowed_agent_models = vec![model("a")];
-    a.cancel_running_on_tighten = true;
-    a.version = 2;
-    insert_authorization_version(&connection, &id, 2, &a).unwrap();
-    let mut ab = a.clone();
-    ab.version = 3;
-    ab.allowed_agent_models = vec![model("a"), model("b")];
-    insert_authorization_version(&connection, &id, 3, &ab).unwrap();
-    let reserved = created_seq(&connection, id.as_ref(), 3);
-    // 預留之後：明確撤銷 B，再寫暫時授權（只記略過或還原都不得解除撤銷）。
-    let mut revoke = a.clone();
-    revoke.version = 4;
-    insert_authorization_version(&connection, &id, 4, &revoke).unwrap();
-    let mut temporary = a.clone();
-    temporary.version = 5;
-    temporary.allowed_agent_models = vec![model("a"), model("c")];
-    temporary.expiry = Some(AuthorizationExpiryRecord {
-        expires_at_unix: 42,
-        restore: AuthorizationRestoreKind::Version(4),
-    });
-    write_expiring_authorization_fixture(&connection, &id, &temporary).unwrap();
-    restore_expired_authorization(&connection, &id, 5, 42).unwrap();
-    let facts = load_claim_facts(&connection, &id).unwrap();
-    assert!(!facts.authorization_revisions.is_empty());
-    assert!(cancels(&with_running_b(facts, reserved)));
+    let b = builder_model();
+    // v2 暫時版本仍含 B；B 在 v2 之後預留並啟動。
+    let v2 = temporary(&facts.authorization, 2, vec![model("a"), b.clone()], 1);
+    write_expiring_authorization_fixture(&connection, &id, &v2).unwrap();
+    dispatch_and_launch(&connection, &facts, &budget, "revoked-b");
+    // 預留之後 owner 明確撤銷 B（v3）；v2 到期時最新版本已不是它，只記略過。
+    let v3 = explicit(&facts.authorization, 3, vec![model("a")]);
+    insert_authorization_version(&connection, &id, 3, &v3).unwrap();
+    assert_eq!(
+        restore_expired_authorization(&connection, &id, 2, 42).unwrap(),
+        AuthorizationRestoreOutcome::Skipped(3)
+    );
+    let skipped = load_claim_facts(&connection, &id).unwrap();
+    assert!(skipped.authorization_revisions.is_empty());
+    assert!(cancels(&skipped));
+
+    // 之後再有不含 B 的暫時授權並還原：Automatic 版本不得解除撤銷。
+    let v4 = temporary(&v3, 4, vec![model("a"), model("c")], 3);
+    write_expiring_authorization_fixture(&connection, &id, &v4).unwrap();
+    assert_eq!(
+        restore_expired_authorization(&connection, &id, 4, 42).unwrap(),
+        AuthorizationRestoreOutcome::Restored(5)
+    );
+    let restored = load_claim_facts(&connection, &id).unwrap();
+    assert_eq!(
+        restored.authorization_revisions.last().unwrap().source,
+        Source::Automatic
+    );
+    assert!(cancels(&restored));
 }

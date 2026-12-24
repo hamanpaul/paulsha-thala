@@ -2,19 +2,38 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use thala_domain::agent::{DiscoveryRecord, HarnessKind};
+use thala_domain::authorization::AgentModel;
 use thala_domain::ids::NonEmptyString;
+use thala_domain::job::JobIsolation;
 use thala_domain::scheduling::{ProfileNameKind, SchedulingPolicyRecord};
+use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+use thala_testkit::builders::ClaimFactsBuilder;
 
 const INSTANCE: &str = "ri-wp12b-cleanup";
 
-fn snapshot(connection: &rusqlite::Connection) -> Vec<Vec<Vec<String>>> {
-    let now = SystemTime::now()
+type Tables = Vec<Vec<Vec<String>>>;
+
+const CLAUDE_MODEL: &str = "claude-haiku-5-5";
+const CODEX_MODEL: &str = "gpt-6-luna";
+
+fn now_unix() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_secs();
-    for audit in thala_store::facts::load_reservation_audit(connection, now).unwrap() {
+        .as_secs()
+}
+
+fn count(connection: &rusqlite::Connection, sql: &str) -> i64 {
+    connection.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+/// 讀五張表的全部欄位，並先檢查驗收 (e) 的預留、帳本與稽核不變式。
+fn snapshot(connection: &rusqlite::Connection) -> Tables {
+    for audit in thala_store::facts::load_reservation_audit(connection, now_unix()).unwrap() {
         assert!(audit.double_settled.is_empty());
         assert!(audit.orphan_reservations.is_empty());
         assert!(audit.budgets_over_limit.is_empty());
@@ -25,12 +44,29 @@ fn snapshot(connection: &rusqlite::Connection) -> Vec<Vec<Vec<String>>> {
     assert!(thala_store::facts::mutation_audit_findings(connection)
         .unwrap()
         .is_empty());
-    let violations: i64 = connection.query_row(
-        "SELECT count(*) FROM jobs j WHERE j.is_current = 1 AND (
-         (SELECT count(*) FROM subscription_reservations s WHERE s.job_id = j.job_id AND s.attempt = j.attempt AND s.released_seq IS NULL) != 1 OR
-         (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind = 'reserve') != 1 OR
-         (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind IN ('settle', 'release')) != 0)", [], |row| row.get(0)).unwrap();
-    assert_eq!(violations, 0);
+    // 每個 current job：恰好一筆未釋放的訂閱預留、一筆 reserve，沒有 settle 與 release。
+    assert_eq!(
+        count(
+            connection,
+            "SELECT count(*) FROM jobs j WHERE j.is_current = 1 AND (
+             (SELECT count(*) FROM subscription_reservations s WHERE s.job_id = j.job_id AND s.attempt = j.attempt AND s.released_seq IS NULL) != 1 OR
+             (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind = 'reserve') != 1 OR
+             (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind IN ('settle', 'release')) != 0)"
+        ),
+        0,
+        "current job 的預留不符"
+    );
+    // 每個被取代的 job：恰好一筆 release，訂閱預留（若有）都已釋放。
+    assert_eq!(
+        count(
+            connection,
+            "SELECT count(*) FROM jobs j WHERE j.is_current = 0 AND (
+             (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind = 'release') != 1 OR
+             (SELECT count(*) FROM subscription_reservations s WHERE s.job_id = j.job_id AND s.attempt = j.attempt AND s.released_seq IS NULL) != 0)"
+        ),
+        0,
+        "被取代 job 的釋放不符"
+    );
     [
         "jobs",
         "budget_ledger",
@@ -43,10 +79,10 @@ fn snapshot(connection: &rusqlite::Connection) -> Vec<Vec<Vec<String>>> {
         let mut statement = connection
             .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
             .unwrap();
-        let count = statement.column_count();
+        let columns = statement.column_count();
         statement
             .query_map([], |row| {
-                (0..count)
+                (0..columns)
                     .map(|i| Ok(format!("{:?}", row.get_ref(i)?)))
                     .collect()
             })
@@ -55,6 +91,58 @@ fn snapshot(connection: &rusqlite::Connection) -> Vec<Vec<Vec<String>>> {
             .unwrap()
     })
     .collect()
+}
+
+/// 單一 job 在四張表的所有列（帳本以該 job 的 reservation_id 取）。
+fn job_rows(connection: &rusqlite::Connection, job_id: &str) -> Vec<Vec<String>> {
+    let queries = [
+        "SELECT * FROM jobs WHERE job_id = ?1",
+        "SELECT * FROM subscription_reservations WHERE job_id = ?1",
+        "SELECT * FROM job_selection_traces WHERE job_id = ?1",
+        "SELECT l.* FROM budget_ledger l WHERE l.reservation_id IN (SELECT reservation_id FROM jobs WHERE job_id = ?1)",
+    ];
+    let mut rows = Vec::new();
+    for sql in queries {
+        let mut statement = connection.prepare(sql).unwrap();
+        let columns = statement.column_count();
+        rows.extend(
+            statement
+                .query_map([job_id], |row| {
+                    (0..columns)
+                        .map(|i| Ok(format!("{:?}", row.get_ref(i)?)))
+                        .collect()
+                })
+                .unwrap()
+                .collect::<Result<Vec<Vec<String>>, _>>()
+                .unwrap(),
+        );
+    }
+    rows
+}
+
+/// current job 依建立順序列出：(claim, job_id, harness)。
+fn current_jobs(connection: &rusqlite::Connection) -> Vec<(String, String, String)> {
+    let mut statement = connection
+        .prepare(
+            "SELECT claim_id, job_id, agent_harness FROM jobs WHERE is_current = 1 ORDER BY created_seq, rowid",
+        )
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows
+}
+
+fn event_count(connection: &rusqlite::Connection, kind: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT count(*) FROM scheduling_events WHERE kind = ?1",
+            [kind],
+            |row| row.get(0),
+        )
+        .unwrap()
 }
 
 fn crash(
@@ -96,103 +184,332 @@ fn restart(runtime: &common::TestRuntime, config: &thala_daemon::config::DaemonC
     assert!(core.wait().unwrap().success());
 }
 
-#[test]
-fn dispatch_commit_crash_rolls_back_and_restart_preserves_dispatch() {
+struct Env {
+    runtime: common::TestRuntime,
+    config: thala_daemon::config::DaemonConfig,
+    connection: thala_store::connection::StoreConnectionReceipt,
+    codex: DiscoveryRecord,
+}
+
+/// 共用夾具：`claims` 張 Ready builder claim（第一張取自內建夾具），授權 claude 與 codex 各一個 tier1 builder
+/// 模型，兩個並行上限與 worktree 容量皆為 8，兩個 harness 都已探索；所有內建 Ready 列先被取代，由 Core 自己派工。
+fn setup(claims: usize) -> Env {
     let (runtime, mut config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    config.worktree_capacity = 8;
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let mut widened = facts.authorization.clone();
+    widened.version += 1;
+    widened.max_concurrent_jobs_global = 8;
+    widened.max_concurrent_jobs_per_subscription = 8;
+    widened.allowed_agent_models = vec![
+        AgentModel {
+            harness: "claude".into(),
+            model: CLAUDE_MODEL.into(),
+        },
+        AgentModel {
+            harness: "codex".into(),
+            model: CODEX_MODEL.into(),
+        },
+    ];
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &job.claim,
+        widened.version,
+        &widened,
+    )
+    .unwrap();
+    let mut codex = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .expect("夾具含 Codex 探索紀錄");
+    codex.available_models = vec![CODEX_MODEL.into()];
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, now_unix()).unwrap();
+    let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
         .unwrap()
-        .as_secs();
-    thala_store::write::supersede_ready_job(&connection, &job.r#ref, now).unwrap();
+        .head_commit(&runtime.repo_dir)
+        .unwrap()
+        .unwrap();
+    for index in 1..claims {
+        let name = format!("m6-{index}");
+        let mut other = ClaimFactsBuilder::new(&format!("claim-{name}")).build();
+        // 新 claim 的授權版本須與其 claim 列一致，所以只複製內容、不改版本。
+        other.authorization.allowed_agent_models = widened.allowed_agent_models.clone();
+        other.authorization.max_concurrent_jobs_global = 8;
+        other.authorization.max_concurrent_jobs_per_subscription = 8;
+        let extra = common::wp7::install_ready_builder_claim(
+            &connection,
+            &mut other,
+            &format!("job-{name}"),
+            &format!("reservation-{name}"),
+            &format!("budget-{name}"),
+            head.clone(),
+            codex.clone(),
+            8,
+            None,
+        )
+        .unwrap();
+        adopt_plan(&connection, &extra.claim, &name);
+        thala_store::write::supersede_ready_job(&connection, &extra.r#ref, now_unix()).unwrap();
+    }
+    let mut claude = codex.clone();
+    claude.harness = HarnessKind::Claude;
+    claude.version = Some("fake-claude".into());
+    claude.available_models = vec![CLAUDE_MODEL.into()];
+    // 兩個 harness 的探索紀錄最後才寫入，避免被各 claim 的夾具快照蓋掉。
+    thala_store::write::persist_discovery_batch(
+        &connection,
+        &SnapshotBody::AgentCapability {
+            available: vec![
+                AgentModel {
+                    harness: "claude".into(),
+                    model: CLAUDE_MODEL.into(),
+                },
+                AgentModel {
+                    harness: "codex".into(),
+                    model: CODEX_MODEL.into(),
+                },
+            ],
+            discovered: vec![claude, codex.clone()],
+        },
+        None,
+        now_unix(),
+    )
+    .unwrap();
+    Env {
+        runtime,
+        config,
+        connection,
+        codex,
+    }
+}
+
+fn adopt_plan(connection: &rusqlite::Connection, claim: &thala_domain::ids::ClaimId, name: &str) {
+    let loaded = thala_store::facts::load_claim_facts(connection, claim).unwrap();
+    let plan = loaded.plan.expect("夾具有 plan");
+    let next_seq: i64 = connection
+        .query_row("SELECT next FROM sequence WHERE name = 'facts'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let adoption = thala_domain::decision::Decision {
+        id: thala_domain::ids::DecisionId::from(format!("m6-adoption-{name}")),
+        claim: Some(claim.clone()),
+        kind: thala_domain::decision::DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review: None,
+        },
+        seq: thala_domain::ids::Seq(u64::try_from(next_seq).unwrap()),
+    };
+    thala_store::write::insert_decision(connection, &adoption).unwrap();
+    thala_store::write::adopt_plan(connection, &plan.id, plan.revision, &adoption.id, &|_| true)
+        .unwrap();
+}
+
+/// 以內建的 scheduling.json 為底，只保留 `keep` 內 harness 的模型，改 revision 後以 stable 啟用。
+fn set_policy(env: &mut Env, revision: &str, keep: &[&str]) {
     let mut policy =
         SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
-    policy.revision = "recovery-test".into();
-    thala_store::write::record_scheduling_policy_version(&connection, &policy, now).unwrap();
+    policy.revision = revision.into();
+    policy
+        .models
+        .retain(|model| keep.contains(&model.agent_model.harness.as_str()));
+    let previous = thala_store::facts::load_active_scheduling_policy(&env.connection)
+        .unwrap()
+        .map(|active| active.activated_seq);
+    let now = now_unix();
+    thala_store::write::record_scheduling_policy_version(&env.connection, &policy, now).unwrap();
     thala_store::write::activate_scheduling_policy(
-        &connection,
+        &env.connection,
         &policy.revision,
         ProfileNameKind::Stable,
-        None,
+        previous,
         &NonEmptyString::new("測試").unwrap(),
         now,
     )
     .unwrap();
-    config.scheduling_policy = Some(policy);
-    let before = snapshot(&connection);
-    crash(&runtime, &mut config, "core_dispatch_before_commit");
-    assert_eq!(snapshot(&connection), before);
-    crash(&runtime, &mut config, "core_dispatch_after_commit");
-    let committed = snapshot(&connection);
-    let current: i64 = connection
-        .query_row("SELECT count(*) FROM jobs WHERE is_current = 1", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(current, 1);
-    restart(&runtime, &config);
-    assert_eq!(snapshot(&connection), committed);
+    env.config.scheduling_policy = Some(policy);
 }
 
 #[test]
-fn reselect_without_successor_rolls_back_then_records_waiting() {
-    let (runtime, mut config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+fn dispatch_crash_keeps_rotation_and_frozen_binding() {
+    let mut env = setup(3);
+    set_policy(&mut env, "recovery-both", &["claude", "codex"]);
+    let before = snapshot(&env.connection);
+    crash(&env.runtime, &mut env.config, "core_dispatch_before_commit");
+    assert_eq!(snapshot(&env.connection), before, "提交前中止必須完全回滾");
+    crash(&env.runtime, &mut env.config, "core_dispatch_after_commit");
+    let committed = snapshot(&env.connection);
+    let current = current_jobs(&env.connection);
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].2, "claude", "回滾的那次不得推進輪替");
+    let first_rows = job_rows(&env.connection, &current[0].1);
+    restart(&env.runtime, &env.config);
+    snapshot(&env.connection);
+    assert_eq!(
+        job_rows(&env.connection, &current[0].1),
+        first_rows,
+        "輪替偏向別人後，已預留的 job 仍須凍結"
+    );
+    let all = current_jobs(&env.connection);
+    for r in env
+        .connection
+        .prepare("SELECT kind, claim_id, detail_json FROM scheduling_events")
         .unwrap()
-        .as_secs();
-    thala_store::write::supersede_ready_job(&connection, &job.r#ref, now).unwrap();
-    let mut policy =
-        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
-    policy.revision = "recovery-initial".into();
-    thala_store::write::record_scheduling_policy_version(&connection, &policy, now).unwrap();
-    thala_store::write::activate_scheduling_policy(
-        &connection,
-        &policy.revision,
-        ProfileNameKind::Stable,
-        None,
-        &NonEmptyString::new("測試").unwrap(),
-        now,
-    )
-    .unwrap();
-    config.scheduling_policy = Some(policy.clone());
-    crash(&runtime, &mut config, "core_dispatch_after_commit");
-    let previous = thala_store::facts::load_active_scheduling_policy(&connection)
-        .unwrap()
-        .unwrap()
-        .activated_seq;
-    policy.revision = "recovery-without-codex".into();
-    policy
-        .models
-        .retain(|model| model.agent_model.harness != "codex");
-    thala_store::write::record_scheduling_policy_version(&connection, &policy, now).unwrap();
-    thala_store::write::activate_scheduling_policy(
-        &connection,
-        &policy.revision,
-        ProfileNameKind::Stable,
-        Some(previous),
-        &NonEmptyString::new("測試").unwrap(),
-        now,
-    )
-    .unwrap();
-    config.scheduling_policy = Some(policy);
-    let before = snapshot(&connection);
-    crash(&runtime, &mut config, "core_dispatch_before_commit");
-    assert_eq!(snapshot(&connection), before);
-    crash(&runtime, &mut config, "core_dispatch_after_commit");
-    let committed = snapshot(&connection);
-    let current: i64 = connection
-        .query_row("SELECT count(*) FROM jobs WHERE is_current = 1", [], |r| {
-            r.get(0)
+        .query_map([], |r| {
+            Ok(format!(
+                "{:?} {:?} {:?}",
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?
+            ))
         })
-        .unwrap();
-    let waiting: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM scheduling_events WHERE kind = 'selection_waiting'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!((current, waiting), (0, 1));
-    restart(&runtime, &config);
-    assert_eq!(snapshot(&connection), committed);
+        .unwrap()
+    {
+        eprintln!("EV {}", r.unwrap());
+    }
+    assert_eq!(
+        all.iter().map(|job| job.2.as_str()).collect::<Vec<_>>(),
+        ["claude", "codex", "claude"]
+    );
+    assert_ne!(snapshot(&env.connection), committed);
+    let settled = snapshot(&env.connection);
+    restart(&env.runtime, &env.config);
+    assert_eq!(snapshot(&env.connection), settled, "再次重啟資料不得改變");
+}
+
+/// 一張 claim 先預留 claude，再切到 `keep` 策略；回傳已提交（中止後）的環境。
+fn reselect_case(keep: &[&str]) -> Env {
+    let mut env = setup(1);
+    set_policy(&mut env, "recovery-initial", &["claude", "codex"]);
+    crash(&env.runtime, &mut env.config, "core_dispatch_after_commit");
+    let reserved = current_jobs(&env.connection);
+    assert_eq!(reserved.len(), 1);
+    assert_eq!(reserved[0].2, "claude");
+    set_policy(&mut env, "recovery-next", keep);
+    let before = snapshot(&env.connection);
+    crash(&env.runtime, &mut env.config, "core_dispatch_before_commit");
+    assert_eq!(snapshot(&env.connection), before, "提交前中止必須完全回滾");
+    crash(&env.runtime, &mut env.config, "core_dispatch_after_commit");
+    env
+}
+
+#[test]
+fn reselect_crash_recovers_with_and_without_successor() {
+    // 有後繼：只留 codex。
+    let env = reselect_case(&["codex"]);
+    let current = current_jobs(&env.connection);
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].2, "codex");
+    assert_eq!(event_count(&env.connection, "reselected"), 1);
+    let committed = snapshot(&env.connection);
+    restart(&env.runtime, &env.config);
+    assert_eq!(snapshot(&env.connection), committed);
+
+    // 沒有後繼：兩個模型都不列，記錄等待，之後恢復兩模型策略再派出一個 job。
+    let mut env = reselect_case(&["agy"]);
+    assert!(current_jobs(&env.connection).is_empty());
+    assert_eq!(event_count(&env.connection, "selection_waiting"), 1);
+    let committed = snapshot(&env.connection);
+    restart(&env.runtime, &env.config);
+    assert_eq!(snapshot(&env.connection), committed);
+    set_policy(&mut env, "recovery-again", &["claude", "codex"]);
+    restart(&env.runtime, &env.config);
+    snapshot(&env.connection);
+    assert_eq!(current_jobs(&env.connection).len(), 1);
+}
+
+#[test]
+fn launch_pending_binding_survives_policy_switch() {
+    let mut env = setup(1);
+    set_policy(&mut env, "recovery-codex", &["codex"]);
+    restart(&env.runtime, &env.config);
+    let dispatched = current_jobs(&env.connection);
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(dispatched[0].2, "codex");
+    let status = common::launch_recovery::crash_launch_subprocess_under_instance(
+        &env.runtime,
+        &env.config,
+        &env.codex,
+        thala_daemon::crash_point::CrashPoint::LaunchAfterLaunchPendingRecorded,
+        INSTANCE,
+    )
+    .unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGABRT));
+    let pending = |connection: &rusqlite::Connection| -> Option<i64> {
+        connection
+            .query_row(
+                "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1",
+                [&dispatched[0].1],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert!(pending(&env.connection).is_some());
+    set_policy(&mut env, "recovery-claude", &["claude"]);
+    let before = snapshot(&env.connection);
+    restart(&env.runtime, &env.config);
+    assert_eq!(
+        snapshot(&env.connection),
+        before,
+        "launch pending 的 job 不得被取代"
+    );
+    assert_eq!(current_jobs(&env.connection)[0].1, dispatched[0].1);
+    assert!(pending(&env.connection).is_some());
+
+    let process_tree = common::launch::TestProcessTree::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &env.config,
+        &env.connection,
+        INSTANCE,
+        &mut Vec::new(),
+        &process_tree,
+    )
+    .unwrap();
+    assert!(pending(&env.connection).is_none());
+    let current = current_jobs(&env.connection);
+    assert_eq!(
+        (current.len(), current[0].1.as_str()),
+        (1, dispatched[0].1.as_str())
+    );
+    let after_rediscover = snapshot(&env.connection);
+    assert_eq!(
+        count(
+            &env.connection,
+            "SELECT count(*) FROM subscription_reservations WHERE released_seq IS NULL"
+        ),
+        1
+    );
+    let discoveries = BTreeMap::from([(HarnessKind::Codex, env.codex.clone())]);
+    let launched = thala_daemon::launch::launch_ready_jobs(
+        &env.config,
+        &env.connection,
+        INSTANCE,
+        Some(JobIsolation::SameUidOptIn),
+        &discoveries,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &process_tree,
+    )
+    .unwrap();
+    assert!(launched.is_empty());
+    assert_eq!(process_tree.spawn_count(), 0);
+    assert_eq!(snapshot(&env.connection), after_rediscover);
+
+    restart(&env.runtime, &env.config);
+    snapshot(&env.connection);
+    let current = current_jobs(&env.connection);
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].2, "claude");
+    assert_eq!(event_count(&env.connection, "reselected"), 1);
+    let settled = snapshot(&env.connection);
+    restart(&env.runtime, &env.config);
+    assert_eq!(snapshot(&env.connection), settled);
 }

@@ -12593,4 +12593,100 @@ mod authorization_restore_tests {
             .unwrap();
         assert_eq!(count, 1);
     }
+
+    #[test]
+    fn restore_does_not_cancel_running_job_but_later_revision_does() {
+        use super::tests::core_api_fixture;
+        use thala_domain::job::{JobRef, RuntimeEnvelope};
+        let (connection, persisted, config, ready) = core_api_fixture("restore-cancel", 10, 100);
+        let claim = persisted.claim.id.clone();
+        let mut base = persisted.authorization.clone();
+        base.cancel_running_on_tighten = true;
+        base.allowed_agent_models
+            .retain(|m| *m != ready.agent_model);
+        // 暫時授權加入 B（API 模型），到期後還原到 v1。
+        let mut temporary = base.clone();
+        temporary.version = 2;
+        temporary
+            .allowed_agent_models
+            .push(ready.agent_model.clone());
+        temporary.expiry = Some(AuthorizationExpiryRecord {
+            expires_at_unix: 100,
+            restore: AuthorizationRestoreKind::Version(1),
+        });
+        write_expiring_authorization_fixture(&connection, &claim, &temporary).unwrap();
+        let facts =
+            load_claim_facts_for_tick(&connection, &claim, "restore-runtime", 10, &config).unwrap();
+        dispatch_ready_with_trace(&connection, &config, &facts, &ready, 10, None, None).unwrap();
+        let (job, attempt): (String, u32) = connection
+            .query_row(
+                "SELECT job_id, attempt FROM jobs WHERE claim_id = ?1",
+                [claim.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let job_ref = JobRef {
+            job: job.as_str().into(),
+            attempt,
+        };
+        assert!(thala_store::write::begin_launch(
+            &connection,
+            &job_ref,
+            JobIsolation::UidSeparated
+        )
+        .unwrap());
+        let envelope = RuntimeEnvelope {
+            runtime_instance_id: "restore-runtime".into(),
+            pid: 201,
+            process_start_time: 202,
+            process_group_id: 203,
+            nonce: "nonce".into(),
+        };
+        thala_store::write::launch_job(&connection, &job_ref, &envelope, 12).unwrap();
+        let cancel_rows = || -> Vec<(String, String)> {
+            let mut stmt = connection
+                .prepare("SELECT reason_kind, origin FROM job_cancel_requests")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        };
+        let current = || -> bool {
+            thala_store::facts::load_claim_facts(&connection, &claim)
+                .unwrap()
+                .jobs
+                .iter()
+                .any(|job| job.r#ref == job_ref && job.current)
+        };
+        for now in [200, 201] {
+            restore_expired_authorizations(&connection, now).unwrap();
+            request_job_cancellations(
+                &connection,
+                &config,
+                "restore-runtime",
+                JobIsolation::UidSeparated,
+                now,
+            );
+            assert!(cancel_rows().is_empty(), "now={now}");
+            assert!(current());
+        }
+        // owner 以相同內容寫入新版本：明確撤銷。
+        let mut revoke = base.clone();
+        revoke.version = 4;
+        thala_store::write::insert_authorization_version(&connection, &claim, 4, &revoke).unwrap();
+        request_job_cancellations(
+            &connection,
+            &config,
+            "restore-runtime",
+            JobIsolation::UidSeparated,
+            202,
+        );
+        assert_eq!(
+            cancel_rows(),
+            vec![("authorization_tightened".to_string(), "core".to_string())]
+        );
+    }
 }

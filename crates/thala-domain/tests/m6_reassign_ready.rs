@@ -261,6 +261,19 @@ fn check_review(
         Derivation::Continue(step) => step.actions().to_vec(),
         _ => panic!("claim closed"),
     };
+    // 預留後啟用新的策略應取代舊綁定，但不能改回失敗模型。
+    let mut changed_policy = facts.clone();
+    changed_policy.scheduling = setup().scheduling;
+    changed_policy.scheduling.as_mut().unwrap().activated_seq = Seq(facts.observed_seq.0 + 100);
+    let outcome = reconcile_pending_ready(
+        &changed_policy,
+        &actions(&changed_policy),
+        &actions(&capacity_neutral_facts(&changed_policy)),
+    );
+    assert_eq!(outcome.supersede, vec![job_ref.clone()]);
+    assert_eq!(outcome.dispatch.len(), 1);
+    assert_eq!(outcome.dispatch[0].attempt, 3);
+    assert_eq!(outcome.dispatch[0].agent_model, initial.agent_model);
     for launch_pending in [false, true] {
         if launch_pending {
             facts.launch_pending_jobs.insert(job_ref.clone());

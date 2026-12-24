@@ -82,7 +82,7 @@
 | X7 | 直接部署（非 root 同 UID）的存活不低於容器模式；隔離上的差異是 owner 接受的差異（A-R2；owner 12-05、12-16 Q30～Q32），A-R4 必要三項各有處置 | owner 12-04、12-05、12-16、§17C、§17D | §3.4 (a)：C8 四種情境各通過一次：Core 重啟；daemon 重啟且 init 保留 instance；整體重啟以 `systemctl --user restart` 更換 instance 並清空 run 目錄；升級切換 runtime。doctor 標示部署種類、同 UID 模式與 owner 已接受的差異，同 UID 豁免標為 owner 已接受而非通過。A-R4 的處置與證據：job 非 root、daemon 拒絕 root 同 UID 且 unit 設 NoNewPrivileges；provider 停用且憑證來源與快取無 jev/key；既有測試證明證據缺漏、identity 不符或 schema 不相容時阻擋。Docker API ack 標為 owner 已接受，`doctor --strict` 通過。UID 隔離保留可選，integrate 第 14 步 root 測試及 CI root-mode 持續通過，完整清單移 M7 |
 | X8 | gb10 正式環境是直接部署（非 root 同 UID）、全新 DB；主 agent 可查詢並做最終核准；consumer 只經唯讀 consumer 入口查詢，寫入一律被拒（協定層唯讀）；同 UID 下 consumer 在 OS 層可讀 DB 是 owner 接受的差異（12-16 Q30 Q-D） | §18 M6、owner 12-04、12-16 | 交接日 journal 記錄部署身分與 mode＝same-uid；monconsumer 系列測試拒絕所有寫入；paulshaclaw 只指向 consumer 入口且寫入入口已停用；doctor 列出 consumer 與 Core 同 UID 的差異 |
 | X9 | 正式環境完成同 repo 兩張 ready claim 的 merge queue smoke | §18 M6 | 兩張 claim 的合併順序與 queue 事件紀錄 |
-| X10 | 動態調度 D1～D10 的驗收全過，且端到端接線驗收通過 | owner 12-04、#29 | §4.3、§4.4 |
+| X10 | 動態調度 D1～D10 的驗收全過，且端到端接線驗收通過 | owner 12-04、#29 | §4.3、§4.4；逐句對照見 `docs/m6-scheduling-acceptance.md` |
 | X11 | handoff marker 已寫入 | §17E.2 | marker 可查詢；寫入條件的測試（§7.2） |
 | X12 | 出關前必修的缺陷已修 | — | §8 各項的驗收：交接前的部分，以及安裝後驗證的紀錄 |
 | X13 | 既有回歸維持通過 | 計畫通則 | 分交接與出關兩個時點，證據的組成見 §8A.4。失敗項逐一有分類與處置；原因不明的不算已處置（12-23 Q41、Q44：以本機驗證為準，不含 GitHub CI 與 Windows 原生測試，見 §8A.4、§11.2） |

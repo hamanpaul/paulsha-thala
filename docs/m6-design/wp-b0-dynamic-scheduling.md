@@ -652,6 +652,8 @@ D6 的恢復應綁定憑證更新。可沿用既有 fingerprint 與重新 discov
 
 ## 12. 測試設計與完成證據
 
+本節的測試名稱是設計時的暫定名稱；實際的測試與逐條對照見 `docs/m6-scheduling-acceptance.md`。
+
 ### 12.1 領域與設定測試
 
 新增 `crates/thala-domain/tests/m6_scheduling.rs`，並沿用既有 tier 測試。

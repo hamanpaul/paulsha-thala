@@ -451,6 +451,95 @@ fn launch_pending_keeps_binding_after_policy_removes_model() {
 }
 
 #[test]
+fn launch_pending_keeps_binding_when_new_policy_still_lists_model() {
+    let mut setup = setup_rotated(|_, _| {});
+    setup.facts.launch_pending_jobs.insert(setup.job.clone());
+    setup.facts.scheduling.as_mut().unwrap().activated_seq = Seq(setup.facts.observed_seq.0 + 3);
+    let (_, outcome) = reconcile(&setup.facts);
+    assert_eq!(outcome.keep_pending, vec![setup.job]);
+    assert!(outcome.supersede.is_empty());
+    assert!(outcome.dispatch.is_empty());
+}
+
+#[test]
+fn launch_pending_keeps_binding_when_builder_minimum_rises() {
+    use thala_domain::capability::CapabilityTierKind;
+    let mut setup = setup_rotated(|_, _| {});
+    setup.facts.launch_pending_jobs.insert(setup.job.clone());
+    let policy = setup.facts.scheduling.as_mut().unwrap();
+    policy.activated_seq = Seq(setup.facts.observed_seq.0 + 3);
+    policy.policy.role_min_tier.builder = CapabilityTierKind::Tier3;
+    let (_, outcome) = reconcile(&setup.facts);
+    assert_eq!(outcome.keep_pending, vec![setup.job]);
+    assert!(outcome.supersede.is_empty());
+    assert!(outcome.dispatch.is_empty());
+}
+
+#[test]
+fn launch_pending_keeps_binding_when_reviewer_headroom_disappears() {
+    use thala_domain::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind as Tier, CapabilityTierSetRecord,
+        ModelCapabilityRecord, ReviewerTierRuleKind,
+    };
+    for remove_reviewer in [true, false] {
+        let mut setup = setup_rotated(|_, _| {});
+        let reviewer = AgentModel {
+            harness: "claude".into(),
+            model: "claude-opus-5-5".into(),
+        };
+        setup
+            .facts
+            .authorization
+            .allowed_agent_models
+            .push(reviewer.clone());
+        setup
+            .facts
+            .resources
+            .subscriptions
+            .push(observation(&reviewer, 100));
+        setup.facts.resources.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        setup.facts.resources.capability_tiers = Some(CapabilityTierSetRecord {
+            revision: "test".into(),
+            entries: [
+                (claude(), Tier::Tier2),
+                (codex(), Tier::Tier2),
+                (reviewer.clone(), Tier::Tier3),
+            ]
+            .into_iter()
+            .map(|(agent_model, tier)| ModelCapabilityRecord {
+                agent_model,
+                tier,
+                evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+                evidence_revision: "test".into(),
+            })
+            .collect(),
+        });
+        setup.facts.launch_pending_jobs.insert(setup.job.clone());
+        if remove_reviewer {
+            let policy = setup.facts.scheduling.as_mut().unwrap();
+            policy.activated_seq = Seq(setup.facts.observed_seq.0 + 3);
+            policy
+                .policy
+                .models
+                .retain(|model| model.agent_model != reviewer);
+        } else {
+            sub_mut(&mut setup.facts, &reviewer).weekly_remaining_pct = Some(15);
+        }
+        let mut unfrozen = setup.facts.clone();
+        unfrozen.jobs.clear();
+        unfrozen.launch_pending_jobs.clear();
+        assert_ne!(
+            ready_of(&actions_of(&unfrozen)).map(|ready| ready.agent_model),
+            Some(setup.held.clone())
+        );
+        let (_, outcome) = reconcile(&setup.facts);
+        assert_eq!(outcome.keep_pending, vec![setup.job]);
+        assert!(outcome.supersede.is_empty());
+        assert!(outcome.dispatch.is_empty());
+    }
+}
+
+#[test]
 fn launch_pending_login_failure_still_supersedes() {
     let mut setup = setup_rotated(|_, _| {});
     setup.facts.launch_pending_jobs.insert(setup.job.clone());

@@ -1124,7 +1124,7 @@ fn rehearsal_c9_r1_new_work_after_first_scan_stops_without_deletion() {
         }}
     })
     .to_string();
-    let scenarios: [(&str, String, InstallerStopReason, (usize, u32, u32)); 3] = [
+    let scenarios = [
         (
             "jobs.json",
             jobs_doc(vec![], vec![workflow]),

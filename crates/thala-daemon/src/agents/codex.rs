@@ -94,12 +94,8 @@ pub(crate) fn parse_usage_limit(
     let mut reset = match date {
         Some(day) => day + clock - offset,
         None => {
-            let today = (now + offset).div_euclid(86400) * 86400;
-            let mut reset = today + clock - offset;
-            if reset <= now {
-                reset += 86400;
-            }
-            reset
+            // 只有時間時一律是當地的今天；已過去時與有日期而已過去相同。
+            (now + offset).div_euclid(86400) * 86400 + clock - offset
         }
     };
     if reset < 0 {
@@ -291,6 +287,13 @@ mod tests {
             (Week, Some((Weekly, utc("2026-12-24T15:30:59Z"))))
         );
         assert_eq!(decide(&ascii("7:01 PM"), None, NOW), (Five, None));
+        // 只有時間且已過去：仍是當地的今天，五小時用盡、沒有觀測。
+        assert_eq!(decide(&ascii("2:33 PM"), H8, NOW), (Five, None));
+        assert_eq!(decide(&ascii("7:01 AM"), H8, NOW), (Five, None));
+        assert_eq!(
+            decide(&ascii("2:34 PM"), H8, NOW),
+            (Five, Some((FiveHour, utc("2026-12-24T06:34:59Z"))))
+        );
 
         let late = utc("2026-12-24T14:30:00Z");
         assert_eq!(
@@ -301,10 +304,7 @@ mod tests {
             decide(&ascii("Dec 25th, 2026 12:05 AM"), None, late),
             (Five, None)
         );
-        assert_eq!(
-            decide(&ascii("12:05 PM"), H8, late),
-            (Week, Some((Weekly, utc("2026-12-25T04:05:59Z"))))
-        );
+        assert_eq!(decide(&ascii("12:05 PM"), H8, late), (Five, None));
 
         assert_eq!(
             decide(&ascii("Jan 2nd, 2027 7:01 AM"), H8, NOW),

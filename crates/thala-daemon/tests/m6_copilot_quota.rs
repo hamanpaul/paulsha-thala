@@ -71,7 +71,7 @@ cat '{}'
     assert!(first.quota_readable);
     assert!(first.signals.contains(&DiscoverySignalKind::FreeQuota));
     let windows = thala_daemon::discovery::free_quota_windows(&first);
-    assert_eq!(windows[0].used_pct, Some(100));
+    assert_eq!(windows[0].1[0].used_pct, Some(100));
     let argv = fs::read_to_string(root.join("argv")).unwrap();
     assert_eq!(
         argv.lines().collect::<Vec<_>>(),

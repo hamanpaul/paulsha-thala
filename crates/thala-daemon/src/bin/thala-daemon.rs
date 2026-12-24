@@ -2605,14 +2605,18 @@ fn drain_discovery(
         }
         durable.insert(harness, merged);
         let error = errors.values().next().map(String::as_str);
-        thala_store::write::record_free_quota_windows(
-            connection,
-            &record,
-            &free_windows,
-            unix_now(),
-            21600,
-        )
-        .map_err(store_io)?;
+        for (models, windows) in &free_windows {
+            let mut group_record = record.clone();
+            group_record.available_models = models.clone();
+            thala_store::write::record_free_quota_windows(
+                connection,
+                &group_record,
+                windows,
+                unix_now(),
+                config.weekly_quota_ttl_secs,
+            )
+            .map_err(store_io)?;
+        }
         persist_discovery(
             &durable,
             connection,

@@ -18,10 +18,13 @@ use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
 /// Copilot 的免費額度查詢端點。
 pub const COPILOT_QUOTA_URL: &str = "https://api.github.com/copilot_internal/user";
 
+/// toolchain_executables 中 curl 項目的名稱；其他模組一律引用此常數。
+pub(crate) const QUOTA_CURL_TOOL: &str = "curl";
+
 /// 額度查詢使用的 curl 執行檔：toolchain 有 curl 項目就用它，否則用系統預設。
 pub(crate) fn quota_curl(toolchain_executables: &BTreeMap<String, String>) -> &str {
     toolchain_executables
-        .get("curl")
+        .get(QUOTA_CURL_TOOL)
         .map(String::as_str)
         .unwrap_or("/usr/bin/curl")
 }

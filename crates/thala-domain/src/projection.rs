@@ -670,13 +670,22 @@ pub fn subscription_quota_views(
                     None
                 }
             });
-            // 來源未保存；若同一 harness 出現兩種來源，必須改為保存來源。
+            // 來源未保存：SubscriptionAvailability 拒絕未知欄位，快照又不可刪改，新增欄位會讓退回舊版
+            // 的讀取失敗。copilot 一律是免費查詢；agy 由觀測時刻推得：真實 job 一次只寫一個視窗，
+            // 免費查詢同時寫兩個，所以週與 5 小時的觀測時刻都有值且相同為 FreeCommand；週較舊時
+            // （免費查詢之後 5 小時視窗又被 job 更新）分不出來，回 None 而不猜；其他為 RealJobEvent。
             let source = if row.weekly_remaining_pct.is_some() || observed.is_some() {
-                Some(if row.agent_model.harness == "copilot" {
-                    crate::resource::QuotaSourceKind::FreeCommand
-                } else {
-                    crate::resource::QuotaSourceKind::RealJobEvent
-                })
+                match row.agent_model.harness.as_str() {
+                    "copilot" => Some(crate::resource::QuotaSourceKind::FreeCommand),
+                    "agy" => match (observed, row.five_hour_observed_unix) {
+                        (Some(weekly), Some(five)) if weekly == five => {
+                            Some(crate::resource::QuotaSourceKind::FreeCommand)
+                        }
+                        (Some(weekly), Some(five)) if weekly < five => None,
+                        _ => Some(crate::resource::QuotaSourceKind::RealJobEvent),
+                    },
+                    _ => Some(crate::resource::QuotaSourceKind::RealJobEvent),
+                }
             } else {
                 None
             };

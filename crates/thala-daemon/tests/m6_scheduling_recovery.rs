@@ -821,10 +821,12 @@ fn restart_twice(env: &Env, committed: &Tables) -> Tables {
 fn harvest_crash_collects_success_once() {
     let (mut env, jobs) = reserve_claude(1, &success_scenario());
     let job_id = jobs[0].1.clone();
+    let reset = latest_quota(&env.connection, "claude").weekly_reset_unix;
     let ((before_seq, seq), committed) = crash_both_points(&mut env, &job_id);
+    let quota = latest_quota(&env.connection, "claude");
     assert_eq!(
-        latest_quota(&env.connection, "claude").weekly_remaining_pct,
-        Some(45)
+        (quota.weekly_remaining_pct, quota.weekly_reset_unix),
+        (Some(45), reset)
     );
     let rows = harvest_rows(&env.connection, &job_id);
     let at_crash = daily(&env.connection, seq);
@@ -841,7 +843,10 @@ fn harvest_crash_collects_success_once() {
     assert_eq!(daily(&env.connection, seq), at_crash);
     assert_eq!(daily(&env.connection, before_seq), early);
     let quota = latest_quota(&env.connection, "claude");
-    assert_eq!(quota.weekly_remaining_pct, Some(45));
+    assert_eq!(
+        (quota.weekly_remaining_pct, quota.weekly_reset_unix),
+        (Some(45), reset)
+    );
     let accepted = count(
         &env.connection,
         "SELECT count(*) FROM candidates WHERE accepted_seq IS NOT NULL",

@@ -12365,6 +12365,187 @@ mod slot_cap_tests {
     }
 }
 
+#[cfg(test)]
+mod latest_authorization_tests {
+    //! 授權修訂後，必要 skill 的過濾要同時套用到第一版與最新版授權。
+    use super::*;
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::BudgetId;
+    use thala_domain::persona::Persona;
+    use thala_testkit::builders::{builder_model, reviewer_model, ClaimFactsBuilder};
+
+    /// builder stage 有必要 skill；codex、claude 的探索紀錄都支援 skill。
+    fn skill_facts(head: thala_domain::ids::CommitId) -> ClaimFacts {
+        let mut facts = ClaimFactsBuilder::development_m2().build();
+        facts.authorization.same_uid_opt_in = true;
+        facts.merge_queue.current_tip = head.clone();
+        facts
+            .gate_sources
+            .values_mut()
+            .for_each(|source| *source = head.clone());
+        let target_snapshot = facts.snapshots[&SnapshotKind::GitTargetTip].clone();
+        let SnapshotBody::GitTargetTip(mut target) = target_snapshot.body.clone() else {
+            panic!("target tip snapshot has the declared body");
+        };
+        target.commit = head;
+        facts.snapshots.insert(
+            SnapshotKind::GitTargetTip,
+            thala_domain::snapshot::Snapshot::new(
+                SnapshotKind::GitTargetTip,
+                target_snapshot.observed_seq,
+                SnapshotBody::GitTargetTip(target),
+            )
+            .expect("updated target-tip snapshot"),
+        );
+        let skill_list = match &facts.snapshots[&SnapshotKind::SkillList].body {
+            SnapshotBody::SkillList(list) => list.clone(),
+            _ => panic!("skill-list snapshot"),
+        };
+        let digest = skill_list.entries[0].digest;
+        let plan = facts.plan.as_mut().expect("development plan");
+        plan.skill_list_digest = skill_list.list_digest();
+        let builder = plan
+            .stages
+            .iter_mut()
+            .find(|stage| {
+                stage.persona == Persona::Builder
+                    && stage
+                        .outputs
+                        .contains(&thala_domain::plan::StageOutput::Candidate)
+            })
+            .expect("builder stage");
+        builder
+            .required_skill_names
+            .insert("paulsha-conventions".into());
+        builder.required_skill_digests = BTreeSet::from([digest]);
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from("latest-auth-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .expect("valid test claim budget"),
+        );
+        // 兩個 harness 的探索紀錄都支援 skill。
+        let discovered = [
+            (thala_domain::agent::HarnessKind::Codex, builder_model()),
+            (thala_domain::agent::HarnessKind::Claude, reviewer_model()),
+        ]
+        .into_iter()
+        .map(|(harness, model)| thala_domain::agent::DiscoveryRecord {
+            harness,
+            cli_present: true,
+            version: Some("fixture".into()),
+            available_models: vec![model.model],
+            login: thala_domain::agent::LoginState::LoggedIn,
+            quota_readable: false,
+            skill_support: thala_domain::agent::SkillSupport::MaterializedDirectory,
+            signals: BTreeSet::new(),
+            observed_unix: 1,
+            login_failure_valid_until_unix: None,
+            unavailable_reason: None,
+        })
+        .collect();
+        facts.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            thala_domain::snapshot::Snapshot::new(
+                SnapshotKind::AgentCapability,
+                Seq(1),
+                SnapshotBody::AgentCapability {
+                    available: vec![builder_model(), reviewer_model()],
+                    discovered,
+                },
+            )
+            .expect("capability snapshot"),
+        );
+        facts
+    }
+
+    fn tables() -> Vec<HarnessCommandTable> {
+        let mut tables = crate::agents::load_harness_command_tables(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness"
+        ))
+        .expect("load harness command tables");
+        for table in &mut tables {
+            match table.harness {
+                thala_domain::agent::HarnessKind::Codex => table.skill_usage_reporting = false,
+                thala_domain::agent::HarnessKind::Claude => table.skill_usage_reporting = true,
+                _ => {}
+            }
+        }
+        tables
+    }
+
+    fn with_versions(facts: &mut ClaimFacts, v1: Vec<AgentModel>, v2: Option<Vec<AgentModel>>) {
+        facts.authorization.allowed_agent_models = v1;
+        if let Some(models) = v2 {
+            let mut latest = facts.authorization.clone();
+            latest.version += 1;
+            latest.allowed_agent_models = models;
+            facts.authorization_latest_version = latest.version;
+            facts.latest_authorization = Some(latest);
+        }
+    }
+
+    fn builder_ready(step: &NextStep) -> Option<AgentModel> {
+        step.actions().iter().find_map(|action| match action {
+            NextAction::ReadyJob(ready) if ready.stage.as_ref() == "build" => {
+                Some(ready.agent_model.clone())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn required_skill_filter_applies_to_latest_authorization() {
+        let fixture = thala_git::fixture::RepoFixture::init(false);
+        let head = fixture
+            .cli
+            .resolve_ref("refs/heads/main")
+            .unwrap()
+            .expect("target commit");
+        let mut git = GitCli::open(fixture.dir.path()).expect("open temporary Git repository");
+        let (codex, claude) = (builder_model(), reviewer_model());
+        let tables = tables();
+        for (v1, v2, expect_claude) in [
+            (vec![codex.clone()], None, false),
+            (
+                vec![codex.clone(), claude.clone()],
+                Some(vec![codex.clone()]),
+                false,
+            ),
+            (
+                vec![codex.clone()],
+                Some(vec![codex.clone(), claude.clone()]),
+                true,
+            ),
+        ] {
+            let mut facts = skill_facts(head.clone());
+            with_versions(&mut facts, v1, v2);
+            let Derivation::Continue(step) = derive_core_step(&facts, &mut git, &tables) else {
+                panic!("open claim unexpectedly closed");
+            };
+            if expect_claude {
+                assert_eq!(builder_ready(&step), Some(claude.clone()), "{step:#?}");
+            } else {
+                assert_eq!(builder_ready(&step), None, "{step:#?}");
+                assert!(
+                    step.actions().iter().any(|action| matches!(
+                        action,
+                        NextAction::Blocked {
+                            reason: BlockedReason::NoEligibleAgentModel
+                        }
+                    )),
+                    "{step:#?}"
+                );
+            }
+        }
+    }
+}
+
 /// b0prepseq：推導之後、派工交易之前切換策略，Core 以舊 facts 派工會被交易內核對擋下，
 /// 不建立 job；重新載入 facts 後可派。全程不需要 Git 子程序。
 #[cfg(test)]

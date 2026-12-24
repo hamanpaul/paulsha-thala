@@ -5532,7 +5532,8 @@ pub(crate) fn apply_authorization(
                     ));
                     continue;
                 }
-                let semantic_model = match &reason {
+                let selection_reason = model_selection_reason(facts, &stage_definition, &reason);
+                let semantic_model = match &selection_reason {
                     ProduceReason::SemanticRepair { failed_attempt } => facts
                         .jobs
                         .iter()
@@ -5540,8 +5541,8 @@ pub(crate) fn apply_authorization(
                         .map(|job| job.agent_model.clone()),
                     _ => None,
                 };
-                let reassign_from = if reason == ProduceReason::Reassign {
-                    reassign_excluded_model(facts, &stage).cloned()
+                let reassign_from = if selection_reason == ProduceReason::Reassign {
+                    reassign_excluded_model(facts, &stage_definition).cloned()
                 } else {
                     None
                 };
@@ -5586,29 +5587,31 @@ pub(crate) fn apply_authorization(
                     );
                     context.candidates = candidates;
                     context.excluded = excluded;
-                    context.reason = Some(reason.clone());
-                    if reason != ProduceReason::AlreadyRunning {
+                    context.reason = Some(selection_reason.clone());
+                    if selection_reason != ProduceReason::AlreadyRunning {
                         if let (Some(policy), Some((candidates, unauthorized))) = (
                             facts.scheduling.as_ref(),
                             scheduling_candidates(
                                 facts,
                                 &stage_definition,
                                 stage_definition.persona,
-                                &reason,
+                                &selection_reason,
                             ),
                         ) {
                             let inputs = candidates.iter().filter(|candidate| candidate.reasons.iter().all(|reason| matches!(reason.kind, crate::scheduling::SelectionReasonKind::QuotaUnknownGuardNotEvaluated | crate::scheduling::SelectionReasonKind::RateLimited)))
                                 .filter_map(|candidate| crate::scheduling::candidate_order_facts(facts, &stage_definition, stage_definition.persona, &candidate.agent_model).ok())
                                 .collect::<Vec<_>>();
-                            let order = if matches!(reason, ProduceReason::SemanticRepair { .. }) {
-                                Vec::new()
-                            } else {
-                                crate::scheduling::order_candidates(
-                                    policy,
-                                    stage_definition.persona,
-                                    &inputs,
-                                )
-                            };
+                            let order =
+                                if matches!(selection_reason, ProduceReason::SemanticRepair { .. })
+                                {
+                                    Vec::new()
+                                } else {
+                                    crate::scheduling::order_candidates(
+                                        policy,
+                                        stage_definition.persona,
+                                        &inputs,
+                                    )
+                                };
                             let mut reasons = candidates
                                 .into_iter()
                                 .flat_map(|candidate| candidate.reasons)
@@ -5639,7 +5642,12 @@ pub(crate) fn apply_authorization(
                 let frozen_model = if local_gate_stage {
                     None
                 } else {
-                    frozen_ready_model(facts, &stage_definition, stage_definition.persona, &reason)
+                    frozen_ready_model(
+                        facts,
+                        &stage_definition,
+                        stage_definition.persona,
+                        &selection_reason,
+                    )
                 };
                 let mut eligible = if local_gate_stage {
                     vec![AgentModel::local_gate()]
@@ -5666,20 +5674,20 @@ pub(crate) fn apply_authorization(
                 let mut waiting_candidate = frozen_model.is_some();
                 if !local_gate_stage
                     && frozen_model.is_none()
-                    && reason != ProduceReason::AlreadyRunning
+                    && selection_reason != ProduceReason::AlreadyRunning
                 {
                     if let Some((mut candidates, _)) = scheduling_candidates(
                         facts,
                         &stage_definition,
                         stage_definition.persona,
-                        &reason,
+                        &selection_reason,
                     ) {
                         use crate::scheduling::SelectionReasonKind as Kind;
                         sort_scheduling_candidates(
                             facts,
                             &stage_definition,
                             stage_definition.persona,
-                            &reason,
+                            &selection_reason,
                             &mut candidates,
                         );
                         let first = candidates.iter().find(|candidate| {
@@ -5711,19 +5719,19 @@ pub(crate) fn apply_authorization(
                 // 回等待），不得變成 NoEligibleAgentModel，也不得進入 API。SemanticRepair 的原模型同理。
                 if eligible.is_empty()
                     && !local_gate_stage
-                    && reason != ProduceReason::AlreadyRunning
+                    && selection_reason != ProduceReason::AlreadyRunning
                 {
                     if let Some((mut candidates, _)) = scheduling_candidates(
                         facts,
                         &stage_definition,
                         stage_definition.persona,
-                        &reason,
+                        &selection_reason,
                     ) {
                         sort_scheduling_candidates(
                             facts,
                             &stage_definition,
                             stage_definition.persona,
-                            &reason,
+                            &selection_reason,
                             &mut candidates,
                         );
                         if let Some(full) = candidates.iter().find(|c| slot_full_only(c)) {
@@ -5736,7 +5744,7 @@ pub(crate) fn apply_authorization(
                 // attempt, including Pi. A missing reference must not open the generic Pi lane.
                 if eligible.is_empty()
                     && !local_gate_stage
-                    && matches!(&reason, ProduceReason::SemanticRepair { .. })
+                    && matches!(&selection_reason, ProduceReason::SemanticRepair { .. })
                 {
                     if let Some(previous) = semantic_model
                         .as_ref()
@@ -5755,7 +5763,7 @@ pub(crate) fn apply_authorization(
                 }
                 if eligible.is_empty()
                     && !local_gate_stage
-                    && !matches!(&reason, ProduceReason::SemanticRepair { .. })
+                    && !matches!(&selection_reason, ProduceReason::SemanticRepair { .. })
                 {
                     if let Some(policy) = facts.scheduling.as_ref() {
                         if facts.authorization.api_fallback
@@ -5857,7 +5865,7 @@ pub(crate) fn apply_authorization(
                     && !local_gate_stage
                     && frozen_model.is_none()
                     && !matches!(
-                        reason,
+                        selection_reason,
                         ProduceReason::SemanticRepair { .. } | ProduceReason::AlreadyRunning
                     )
                 {
@@ -6158,6 +6166,9 @@ pub(crate) fn schedule_resources(
                         continue;
                     }
                 }
+                let reason_stage = plan_review::stage_definition(facts, &stage)
+                    .unwrap_or_else(|| bootstrap_stage(stage.clone()));
+                let selection_reason = model_selection_reason(facts, &reason_stage, &reason);
                 let gate_stage = agent_model == AgentModel::local_gate();
                 let policy = facts
                     .scheduling
@@ -6168,7 +6179,8 @@ pub(crate) fn schedule_resources(
                     let stage_definition = plan_review::stage_definition(facts, &stage)
                         .unwrap_or_else(|| bootstrap_stage(stage.clone()));
                     let persona = stage_persona(facts, &stage);
-                    if frozen_ready_model(facts, &stage_definition, persona, &reason).as_ref()
+                    if frozen_ready_model(facts, &stage_definition, persona, &selection_reason)
+                        .as_ref()
                         == Some(&agent_model)
                     {
                         scheduled.push(ScheduledProducer::ReadyJob(ReadyJob {
@@ -6271,17 +6283,22 @@ pub(crate) fn schedule_resources(
                         let stage_definition = plan_review::stage_definition(facts, &stage)
                             .unwrap_or_else(|| bootstrap_stage(stage.clone()));
                         let mut alternative_slots_full = false;
-                        let alternative = if matches!(&reason, ProduceReason::SemanticRepair { .. })
-                        {
-                            None
-                        } else if policy.is_some() {
-                            scheduling_candidates(facts, &stage_definition, persona, &reason)
+                        let alternative =
+                            if matches!(&selection_reason, ProduceReason::SemanticRepair { .. }) {
+                                None
+                            } else if policy.is_some() {
+                                scheduling_candidates(
+                                    facts,
+                                    &stage_definition,
+                                    persona,
+                                    &selection_reason,
+                                )
                                 .and_then(|(mut candidates, _)| {
                                     sort_scheduling_candidates(
                                         facts,
                                         &stage_definition,
                                         persona,
-                                        &reason,
+                                        &selection_reason,
                                         &mut candidates,
                                     );
                                     let found = candidates
@@ -6298,10 +6315,15 @@ pub(crate) fn schedule_resources(
                                         });
                                     found
                                 })
-                        } else {
-                            next_available_model(facts, &agent_model, &stage_definition, persona)
-                        };
-                        if matches!(&reason, ProduceReason::SemanticRepair { .. }) {
+                            } else {
+                                next_available_model(
+                                    facts,
+                                    &agent_model,
+                                    &stage_definition,
+                                    persona,
+                                )
+                            };
+                        if matches!(&selection_reason, ProduceReason::SemanticRepair { .. }) {
                             removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
                         } else if let Some(alternative) = alternative {
                             if let Some(waiting) =
@@ -8226,13 +8248,53 @@ fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureC
 }
 
 // 最大 attempt 可能只是尚無結果的預留 job，不能代表造成本次改派的失敗。
-fn reassign_excluded_model<'a>(facts: &'a ClaimFacts, stage: &StageId) -> Option<&'a AgentModel> {
-    let (_, failed) = latest_stage_failure(facts, stage)?;
-    facts
+fn reassign_excluded_model<'a>(facts: &'a ClaimFacts, stage: &Stage) -> Option<&'a AgentModel> {
+    let (_, failed) = latest_stage_failure(facts, &stage.id)?;
+    let failed_model = facts
         .jobs
         .iter()
         .find(|job| job.r#ref == failed)
-        .map(|job| &job.agent_model)
+        .map(|job| &job.agent_model)?;
+    // 沒有其他授權模型能接這個 stage 時不排除失敗的模型，否則只會停在 NoEligibleAgentModel。
+    // 這裡刻意不看該模型的額度、限流、登入與格數：這些會自行變動，列入後已預留的 job 會被取代
+    // （model_independent_for_stage 內的 reviewer 保留檢查會看 reviewer 的額度，沿用不改）。
+    let source = current_source_from_facts(facts);
+    let other_can_take = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .any(|model| {
+            model != failed_model
+                && !crate::agent::harness_owner_disabled(facts, &model.harness)
+                && model_independent_for_stage(facts, source.as_ref(), stage, model)
+                && facts.scheduling.as_ref().map_or(true, |policy| {
+                    crate::scheduling::policy_eligibility(policy, stage.persona, model).is_ok()
+                        && !policy.dispatch_disabled_harnesses.contains(&model.harness)
+                })
+                && (model.harness != "pi"
+                    || (facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
+                        && facts.resources.api_budget_remaining.0 > 0))
+        });
+    other_can_take.then_some(failed_model)
+}
+
+/// 選模用的原因：producer 的原因固定（例如 planner 的 Initial）時，也依最新失敗改派或沿用模型。
+/// 只換選模判斷與選模紀錄；producer、AuthorizedProducer 的 reason 與輸入清單仍用推導的原因。
+fn model_selection_reason(
+    facts: &ClaimFacts,
+    stage: &Stage,
+    reason: &ProduceReason,
+) -> ProduceReason {
+    if *reason == ProduceReason::AlreadyRunning {
+        return reason.clone();
+    }
+    match latest_stage_failure(facts, &stage.id) {
+        Some((class, _)) if class.recovery() == Recovery::Reassign => ProduceReason::Reassign,
+        Some((class, failed_attempt)) if class.recovery() == Recovery::Semantic => {
+            ProduceReason::SemanticRepair { failed_attempt }
+        }
+        _ => reason.clone(),
+    }
 }
 
 fn stage_failure_recovery(
@@ -8680,7 +8742,7 @@ pub fn scheduling_candidates(
     let scheduling = facts.scheduling.as_ref()?;
     let reconciled = reconcile_from_facts(facts);
     let previous = match reason {
-        ProduceReason::Reassign => reassign_excluded_model(facts, &stage.id),
+        ProduceReason::Reassign => reassign_excluded_model(facts, stage),
         ProduceReason::SemanticRepair { failed_attempt } => facts
             .jobs
             .iter()

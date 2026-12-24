@@ -839,8 +839,7 @@ mod tests {
         let stub_script = temp.path().join("stub_copilot_hang_429.sh");
         let script_content =
             "#!/bin/sh\necho \"HTTP 429: Too Many Requests (rate limit exceeded)\" >&2\nexec sleep 30\n";
-        fs::write(&stub_script, script_content).unwrap();
-        fs::set_permissions(&stub_script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_without_write_fd(&stub_script, &script_content);
 
         // 2. 使用既有 runner（CommandRunPort for ()）執行 stub，設定短超時 timeout_secs = 1
         let runner = ();
@@ -891,8 +890,10 @@ mod tests {
 
         // 4. 反例：若 stub 正常退出且無 429 訊息，則不會有 RateLimited marker
         let normal_stub = temp.path().join("normal_stub.sh");
-        fs::write(&normal_stub, "#!/bin/sh\necho 'hello world' >&2\nexit 0\n").unwrap();
-        fs::set_permissions(&normal_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_without_write_fd(
+            &normal_stub,
+            "#!/bin/sh\necho 'hello world' >&2\nexit 0\n",
+        );
         let normal_outcome = runner.run(normal_stub.to_str().unwrap(), &[], &BTreeMap::new(), 2);
         assert_eq!(normal_outcome.exit_code, Some(0));
         fs::write(&stderr_path, &normal_outcome.stderr).unwrap();
@@ -914,8 +915,7 @@ mod tests {
         let stub_script = temp.path().join("stub_copilot_stdout_429.sh");
         // fake 與實機會把 `429 rate limit` 寫到 stdout，然後不退出。既有 F-COP4 只寫 stderr。
         let script_content = "#!/bin/sh\necho \"429 rate limit\"\nexec sleep 30\n";
-        fs::write(&stub_script, script_content).unwrap();
-        fs::set_permissions(&stub_script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_without_write_fd(&stub_script, &script_content);
 
         let started = std::time::Instant::now();
         let outcome = ().run(stub_script.to_str().unwrap(), &[], &BTreeMap::new(), 5);

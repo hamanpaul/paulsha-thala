@@ -504,6 +504,7 @@ fn known_free_command_argv(
         (_, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Codex, HarnessCommandKind::LoginStatus) => &["login", "status"],
         (HarnessKind::Claude, HarnessCommandKind::LoginStatus) => &["auth", "status"],
+        (HarnessKind::Agy, HarnessCommandKind::FreeQuota) => &[agy::AGY_USAGE_COMMAND],
         (HarnessKind::Agy, HarnessCommandKind::LoginStatus)
         | (_, HarnessCommandKind::FreeQuota) => return false,
     };

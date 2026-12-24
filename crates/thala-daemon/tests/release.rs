@@ -1662,6 +1662,11 @@ mod lifecycle {
         f.config.discovery_interval_secs = 1;
         f.config.discovery_concurrency = 3;
         f.config.tick_interval_ms = 10;
+        // 還原前每個 tick 都要對約 234 MB 的 debug Core 計算 SHA-256，期限取決於主機速度。
+        // 健康逾時必須比還原期限長：Core 連續崩潰的偵測失效時，健康逾時也會觸發還原，
+        // 若不拉長，改壞偵測後測試仍會通過。
+        f.config.release_health_secs = 600;
+        let restore_deadline = Duration::from_secs(180);
         super::common::cli::configure_fake_discovery(
             &runtime,
             &mut f.config,
@@ -1739,14 +1744,14 @@ mod lifecycle {
                     "daemon exited: {}",
                     super::common::daemon::stderr_text(daemon.child())
                 );
-                // Busy/maintenance is a pending observation within the SAME 60-second
-                // restore deadline. Every poll drops its reader, including on DatabaseBusy;
+                // Busy/maintenance is a pending observation within the SAME restore
+                // deadline. Every poll drops its reader, including on DatabaseBusy;
                 // a leaked product lock still fails with diagnostics instead of being hidden.
                 let records = observe_release_promotions(Path::new(&f.config.paths.state_db))
                     .unwrap_or_else(|error| panic!("cannot observe restore: {error}"));
                 if records.is_none() {
                     assert!(
-                        start.elapsed() < Duration::from_secs(60),
+                        start.elapsed() < restore_deadline,
                         "restore never became readable (SQLite busy or maintenance):\n{}",
                         super::common::daemon::stderr_text(daemon.child())
                     );
@@ -1767,7 +1772,7 @@ mod lifecycle {
                 }
                 // observe_release_promotions already released its shared maintenance lock.
                 assert!(
-                    start.elapsed() < Duration::from_secs(60),
+                    start.elapsed() < restore_deadline,
                     "restore blocked by worker: {records:?}\n{}",
                     super::common::daemon::stderr_text(daemon.child())
                 );

@@ -1432,7 +1432,25 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
     assert_eq!(exits, 0, "daemon owns the exit observation");
 
     let old_nonce = launch.nonce.clone();
+    let old_launch_pending: i64 = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("the pending Ready launch has a launch_pending_seq before recovery");
     drop(connection);
+    // 扣住 core.lock，Core 不會啟動；否則 Core 先 tick 時舊 job 會被取代，較晚時 daemon 會
+    // 依規格以新 nonce 重新啟動同一 attempt 並登記新的 launch_pending_seq，兩種先後結果不同。
+    let core_lock_path = Path::new(&config.paths.state_dir).join("core.lock");
+    let core_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&core_lock_path)
+        .unwrap();
+    core_lock.try_lock().expect("test holds core.lock");
     // Only launches wait for the release file, so the relaunched job stays live while the daemon's
     // own Codex discovery runs at full speed. A `sleep_secs` scenario would delay that discovery and
     // no relaunch could happen within the wait below.
@@ -1477,6 +1495,10 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
         thread::sleep(Duration::from_millis(10));
     };
     assert_ne!(recovered_launch.nonce, old_nonce);
+    assert_eq!(
+        recovered_launch.job, job.r#ref,
+        "same job and attempt relaunched"
+    );
     let connection =
         thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
     let launch_pending: Option<i64> = connection
@@ -1486,9 +1508,9 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(
-        launch_pending, None,
-        "mechanical AbandonUnlaunched clears launch_pending"
+    assert!(
+        launch_pending.is_some_and(|seq| seq > old_launch_pending),
+        "the relaunch registers a newer launch_pending_seq: {launch_pending:?} vs {old_launch_pending}"
     );
     let exits: i64 = connection
         .query_row("SELECT count(*) FROM process_tree_exits", [], |row| {
@@ -1502,6 +1524,7 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
     drop(connection);
     let _ = daemon.kill();
     let _ = daemon.wait();
+    drop(core_lock);
     // Release the relaunched harness so it exits now rather than after its wait timeout.
     let _ = fs::write(&release_path, b"release");
 }

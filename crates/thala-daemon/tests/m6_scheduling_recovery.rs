@@ -31,7 +31,7 @@ fn count(connection: &rusqlite::Connection, sql: &str) -> i64 {
     connection.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
-/// 讀五張表的全部欄位，並先檢查驗收 (e) 的預留、帳本與稽核不變式。
+/// 讀九張表與兩種 snapshot 的全部欄位，並先檢查驗收 (e) 的預留、帳本與稽核不變式。
 fn snapshot(connection: &rusqlite::Connection) -> Tables {
     for audit in thala_store::facts::load_reservation_audit(connection, now_unix()).unwrap() {
         assert!(audit.double_settled.is_empty());
@@ -44,41 +44,26 @@ fn snapshot(connection: &rusqlite::Connection) -> Tables {
     assert!(thala_store::facts::mutation_audit_findings(connection)
         .unwrap()
         .is_empty());
-    // 每個 current job：恰好一筆未釋放的訂閱預留、一筆 reserve，沒有 settle 與 release。
-    assert_eq!(
-        count(
-            connection,
-            "SELECT count(*) FROM jobs j WHERE j.is_current = 1 AND (
-             (SELECT count(*) FROM subscription_reservations s WHERE s.job_id = j.job_id AND s.attempt = j.attempt AND s.released_seq IS NULL) != 1 OR
-             (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind = 'reserve') != 1 OR
-             (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind IN ('settle', 'release')) != 0)"
-        ),
-        0,
-        "current job 的預留不符"
-    );
-    // 每個被取代的 job：恰好一筆 release，訂閱預留（若有）都已釋放。
-    assert_eq!(
-        count(
-            connection,
-            "SELECT count(*) FROM jobs j WHERE j.is_current = 0 AND (
-             (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind = 'release') != 1 OR
-             (SELECT count(*) FROM subscription_reservations s WHERE s.job_id = j.job_id AND s.attempt = j.attempt AND s.released_seq IS NULL) != 0)"
-        ),
-        0,
-        "被取代 job 的釋放不符"
-    );
+    check_every_job(connection);
     [
         "jobs",
         "budget_ledger",
         "subscription_reservations",
         "job_selection_traces",
         "scheduling_events",
+        "job_results",
+        "job_result_clock",
+        "job_usage",
+        "candidates",
     ]
     .iter()
-    .map(|table| {
-        let mut statement = connection
-            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
-            .unwrap();
+    .map(|table| format!("SELECT * FROM {table} ORDER BY rowid"))
+    .chain(std::iter::once(
+        "SELECT * FROM snapshots WHERE kind IN ('quota', 'agent_capability') ORDER BY rowid"
+            .to_owned(),
+    ))
+    .map(|sql| {
+        let mut statement = connection.prepare(&sql).unwrap();
         let columns = statement.column_count();
         statement
             .query_map([], |row| {
@@ -91,6 +76,86 @@ fn snapshot(connection: &rusqlite::Connection) -> Tables {
             .unwrap()
     })
     .collect()
+}
+
+/// 逐一檢查全部 job 的帳本、訂閱預留、結果、用量與終態時間列數（驗收 (a)）。
+fn check_every_job(connection: &rusqlite::Connection) {
+    let jobs = connection
+        .prepare("SELECT job_id, attempt, is_current, reservation_id, agent_harness FROM jobs")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)? == 1,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for (job, attempt, current, reservation, harness) in jobs {
+        let ledger = |kind: &str| {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM budget_ledger WHERE reservation_id = ?1 AND kind = ?2",
+                    rusqlite::params![reservation, kind],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let per_job = |table: &str| {
+            connection
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE job_id = ?1 AND attempt = ?2"),
+                    rusqlite::params![job, attempt],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let held = per_job("subscription_reservations");
+        let unreleased: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM subscription_reservations WHERE job_id = ?1 AND attempt = ?2 AND released_seq IS NULL",
+                rusqlite::params![job, attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let subscription = i64::from(harness != "local");
+        let label = format!("job {job}@{attempt} current={current}");
+        let counts = [
+            ledger("reserve"),
+            ledger("settle"),
+            ledger("release"),
+            per_job("job_results"),
+            per_job("job_usage"),
+            per_job("job_result_clock"),
+            held,
+            unreleased,
+        ];
+        if counts[3] > 0 {
+            // 已收取：各一筆，訂閱預留已釋放。
+            assert_eq!(
+                counts,
+                [1, 1, 1, 1, 1, 1, subscription, 0],
+                "{label} 已收取"
+            );
+        } else if current {
+            assert_eq!(
+                counts,
+                [1, 0, 0, 0, 0, 0, subscription, subscription],
+                "{label} 未收取"
+            );
+        } else {
+            assert_eq!(counts[2], 1, "{label} 被取代須恰好一筆 release");
+            assert_eq!(
+                (counts[3], counts[4], counts[5], counts[7]),
+                (0, 0, 0, 0),
+                "{label} 被取代"
+            );
+        }
+    }
 }
 
 /// 單一 job 在四張表的所有列（帳本以該 job 的 reservation_id 取）。

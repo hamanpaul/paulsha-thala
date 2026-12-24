@@ -510,3 +510,114 @@ fn subscription_failure_reassigns_to_pi() {
         );
     }
 }
+
+#[test]
+fn repeated_unavailable_exhausts_retry_limit() {
+    use thala_domain::budget::{LedgerEntry, LedgerKind};
+    use thala_domain::ids::{JobId, LedgerEntryId, ReservationId};
+    use thala_domain::job::{
+        capacity_neutral_facts, reconcile_pending_ready, FailureClass, Job, JobOutcome, JobRef,
+        JobResult, JobResultBinding, JobState, RuntimeEnvelope, Shell,
+    };
+    use thala_domain::next_step::{derive_next_step, BlockedReason, Derivation, NextAction};
+    use thala_testkit::builders::facts_git_for_test;
+    for stage_name in ["build", "review"] {
+        for policy in [false, true] {
+            let first = model("claude", "claude-sonnet-5-5");
+            let mut facts =
+                failed_review_facts(stage_name, first.clone(), FailureClass::ModelUnavailable);
+            facts.authorization.retry_limit = 3;
+            if !policy {
+                facts.scheduling = None;
+            }
+            let actions = |f: &thala_domain::facts::ClaimFacts| match derive_next_step(
+                f,
+                &facts_git_for_test(f),
+                &thala_domain::ports::DeterministicFallback,
+            ) {
+                Derivation::Continue(step) => step.actions().to_vec(),
+                _ => panic!("claim closed"),
+            };
+            for attempt in 2..=3 {
+                let ready = actions(&facts)
+                    .into_iter()
+                    .find_map(|a| match a {
+                        NextAction::ReadyJob(r) if r.stage == StageId::from(stage_name) => Some(r),
+                        _ => None,
+                    })
+                    .expect("改派 ready");
+                assert_eq!(ready.attempt, attempt);
+                assert_eq!(ready.agent_model == first, attempt == 3);
+                let job_ref = JobRef {
+                    job: JobId::from(format!("retry-{attempt}")),
+                    attempt,
+                };
+                let reservation = ReservationId::from(format!("retry-reservation-{attempt}"));
+                facts.jobs.push(Job {
+                    r#ref: job_ref.clone(),
+                    claim: facts.claim.id.clone(),
+                    stage: ready.stage.clone(),
+                    persona: ready.persona,
+                    agent_model: ready.agent_model.clone(),
+                    shell: Shell::Bash,
+                    stage_contract_digest: ready.stage_contract_digest,
+                    input: ready.input.clone(),
+                    reservation: reservation.clone(),
+                    generation: 1,
+                    state: JobState::Ready,
+                    last_runtime_envelope: None,
+                    current: true,
+                });
+                for (offset, kind) in [(1, LedgerKind::Estimate), (2, LedgerKind::Reserve)] {
+                    facts.ledger.push(LedgerEntry {
+                        id: LedgerEntryId::from(format!("retry-ledger-{attempt}-{offset}")),
+                        budget: facts.budgets.last().unwrap().id.clone(),
+                        reservation: reservation.clone(),
+                        kind,
+                        amount: ready.estimated_units,
+                        job: None,
+                        settlement_key: None,
+                        seq: Seq(facts.observed_seq.0 + u64::from(attempt) * 10 + offset),
+                    });
+                }
+                let outcome = reconcile_pending_ready(
+                    &facts,
+                    &actions(&facts),
+                    &actions(&capacity_neutral_facts(&facts)),
+                );
+                assert_eq!(outcome.keep_pending, vec![job_ref.clone()]);
+                assert!(outcome.supersede.is_empty());
+                assert!(outcome.dispatch.is_empty());
+                let envelope = RuntimeEnvelope {
+                    runtime_instance_id: facts.current_runtime_instance_id.clone(),
+                    pid: 100 + u64::from(attempt),
+                    process_start_time: 10,
+                    process_group_id: 100 + u64::from(attempt),
+                    nonce: format!("retry-{attempt}"),
+                };
+                let job = facts.jobs.last_mut().unwrap();
+                job.state = JobState::Terminal { collected: true };
+                job.last_runtime_envelope = Some(envelope.clone());
+                facts.pending_results.push(JobResult {
+                    binding: JobResultBinding {
+                        job: job_ref,
+                        stage_contract_digest: job.stage_contract_digest,
+                        input_manifest_digest: job.input.digest(),
+                        runtime_instance_id: envelope.runtime_instance_id,
+                        resolved_agent_model: job.agent_model.clone(),
+                        actual_build: job.input.expected_build,
+                    },
+                    outcome: JobOutcome::Failed(FailureClass::ModelUnavailable),
+                    used_skills: vec![],
+                    result_seq: Seq(facts.observed_seq.0 + u64::from(attempt) * 100),
+                    terminal_exit: None,
+                });
+            }
+            let result = actions(&facts);
+            assert!(result.iter().any(|a| matches!(a, NextAction::Blocked { reason: BlockedReason::RetryExhausted(stage) } if *stage == StageId::from(stage_name))), "{result:?}");
+            assert!(!result.iter().any(
+                |a| matches!(a, NextAction::ReadyJob(r) if r.stage == StageId::from(stage_name))
+            ));
+        }
+    }
+}

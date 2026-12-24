@@ -558,7 +558,7 @@ pub fn accept_job_result(job: &Job, result: &JobResult) -> ResultAcceptance;   /
 pub enum FailureClass { RateLimited, WeeklyQuotaLow, WeeklyQuotaExhausted, Capacity, Auth, Sandbox, ExecutorConfig, ModelUnavailable, ModelMismatch, ContractViolation, OutputInvalid, Timeout, ProcessCrash, InputMutation, BranchMutation, Unknown }
 pub enum Recovery { Retry, Reassign, Wait(WaitingCondition), Semantic, Blocked }
 impl FailureClass { pub fn recovery(&self) -> Recovery }
-// RateLimited→Wait(RateLimitRetryAfter)；WeeklyQuotaLow/Exhausted→Reassign；Capacity→Wait(AgentCapacity)；Auth/Sandbox/ExecutorConfig→Blocked（doctor）；ModelUnavailable/ModelMismatch→Reassign；Timeout/ProcessCrash→Retry；ContractViolation/OutputInvalid/InputMutation/BranchMutation/Unknown→Semantic（不換模型掩蓋）
+// RateLimited→Wait(RateLimitRetryAfter)；WeeklyQuotaLow/Exhausted/Capacity→Reassign；Auth/Sandbox/ExecutorConfig→Blocked（doctor）；ModelUnavailable/ModelMismatch→Reassign；Timeout/ProcessCrash→Retry；ContractViolation/OutputInvalid/InputMutation/BranchMutation/Unknown→Semantic（不換模型掩蓋）
 pub enum RuntimeEvent { CoreRestart, DaemonRestart, ConfirmedAbsent }
 pub fn generation_after(current: u32, ev: &RuntimeEvent) -> u32;   // Core/DaemonRestart 恆等（§12.2 第 13 列）；ConfirmedAbsent +1
 pub enum Liveness { Impossible(LivenessReason), Unknown }
@@ -1434,7 +1434,7 @@ fn find_producers_inner(facts: &ClaimFacts, reconciled: &Reconciled, definitions
    - `InputManifest::new` 對該 stage 的 required skills 回 `Err(RequiredSkillInvalid|Missing)` → 第 5 段記 `BlockedReason::RequiredSkillInvalid|Missing`（不派 job；§9.6 不得靜默吞掉）。
    - `ChildClaim(name)`：child 未建立且無 `ChildClaimAuthorized` decision → `Ask(Question::ApproveChildClaim(name))`（§5.3 kind 1 護欄）；已建立未 terminal → `WaitChildren([child])`；terminal → 其 terminal candidate 為 integrator stage 輸入 → `Stage{integrator, input: ChildOutput(name)}`。
    - `GitSnapshot(kind)`：snapshot 缺 → 第 7 段 `Waiting(ExternalSnapshot(kind))`。
-4. 上一 attempt `Failed(class)`：只使用該 stage 最新 attempt 的結果；`class.recovery()`：`Retry` 且 attempt < retry_limit → `Stage{同 stage, reason: Retry}`；`Reassign` → `Stage{同 stage, reason: Reassign}`（第 5 段換 agent）；`Wait(cond)` 只有目前 resource facts 仍不可用時才轉 waiting，否則重新走 availability／capacity 選擇；`Semantic` → `Stage{reason: SemanticRepair{failed_attempt}}` 並沿用該 attempt 的 agent＋model；`Blocked` → 第 5 段記 `BlockedReason`（C3-#1306：可機械恢復不 blocked）。
+4. 上一 attempt `Failed(class)`：只使用該 stage 最新 attempt 的結果；`class.recovery()`：`Retry` 且 attempt < retry_limit → `Stage{同 stage, reason: Retry}`；`Reassign` → `Stage{同 stage, reason: Reassign}`（第 5 段換 agent）；`Wait(cond)` 只有目前 resource facts 仍不可用時才轉 waiting，否則重新走 availability／capacity 選擇；`Semantic` → `Stage{reason: SemanticRepair{failed_attempt}}` 並沿用該 attempt 的 agent＋model；`Blocked` → 第 5 段記 `BlockedReason`（C3-#1306：可機械恢復不 blocked）。原因固定的 stage 也適用：producer 的 reason 與輸入不變，選模改依最新 attempt 的 Reassign 或 Semantic 失敗。
 5. **ship 路徑**：所有 ship 前 criteria `Satisfied`（subject 為 current_source）：
    - `merge_queue.position == None` → `EnqueueMergeQueue`（domain 動作，store 套用 `ClaimReady`）。
    - `!is_head` → `WaitQueueTurn`。
@@ -1452,7 +1452,7 @@ fn find_producers_inner(facts: &ClaimFacts, reconciled: &Reconciled, definitions
 對每個 `Producer`：
 1. `Stage`：attempt = `jobs.filter(stage).map(attempt).max()+1`；`retry_counts[stage] >= retry_limit` → removed `RetryExhausted(stage)`。
 2. reviewer stage 且 `adversarial_rounds >= adversarial_review_limit`（8）且最後一輪 Fail → removed `AdversarialReviewExhausted{rounds}`（R22；不派第 9 輪）。
-3. 選 agent＋model：依 `allowed_agent_models` 順序取第一個滿足：persona 資格（M1 全部合格）；reviewer 另套 `independence`（相對於 current_source 的 builder job agent_model）；`Reassign` 時排除造成本次改派的失敗 attempt（第 4 段採用的那一筆結果）的 agent_model，已預留但還沒有結果的 attempt 不算。候選 >1 → `judgment.ask(AgentModelSelection{eligible})`，`promote` 非 Adopted → 確定性 fallback 取第一個（P2 順序）。空 → removed `NoEligibleAgentModel`。
+3. 選 agent＋model：依 `allowed_agent_models` 順序取第一個滿足：persona 資格（M1 全部合格）；reviewer 另套 `independence`（相對於 current_source 的 builder job agent_model）；`Reassign` 時排除造成本次改派的失敗 attempt（第 4 段採用的那一筆結果）的 agent_model，已預留但還沒有結果的 attempt 不算；沒有其他授權模型能接該 stage（看獨立性、tier、策略角色、停用與 pi 的 API 授權和預算，不看訂閱額度與格數）時不排除。候選 >1 → `judgment.ask(AgentModelSelection{eligible})`，`promote` 非 Adopted → 確定性 fallback 取第一個（P2 順序）。空 → removed `NoEligibleAgentModel`。
 4. budget：`balance(claim budget).remaining < stage 估算`（M1 估算 = `Units(1)`）→ removed `BudgetExhausted(Claim)`。
 5. `Git(intent)`：intent 對應 kind ∉ `allowed_git_operations` → 改為 `Ask(Question::RejectOrAdjustAuthorization(kind))`（不是 blocked：主 agent 可改授權）。
 6. 授權收緊（`authorization_latest_version > claim.authorization_version`）：用最新版重算 3～5；`cancel_running_on_tighten == false` 時 running job 不變，只記 diagnostic。

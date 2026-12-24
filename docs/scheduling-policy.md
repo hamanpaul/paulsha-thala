@@ -81,6 +81,6 @@
 
 API 花費僅含有 API reservation 的 agent job，按 profile 分組排序；settled 與 overrun 取自用量紀錄，不可觀測時 settled 是預留量。任一金額未知時整組金額為 `null`，並計算未知次數；沒有 API attempt 時為空陣列。不含 `judgment_provider_calls` 的判斷服務費用；claude 回報的金額是換算值而非實際支出，不列入；pi 目前不回報金額，因此花費未知。`null` 表示未知，不是 0；文字格式在用量及花費欄顯示「未知」。
 
-改派數字互相獨立且可能重疊：`after_failure` 是選模紀錄原因為 reassign 的當日 attempt；`slots_full` 是選模紀錄含 SubscriptionSlotsFull 或 ProviderCapacityFull 的當日 attempt，每次最多計一次，代表其他條件合格的候選滿格，不代表它原本排名第一；`reselected` 計算當日重選事件；`reason_unknown_attempts` 是沒有選模紀錄或原因的當日 attempt。選模紀錄無法解析會回錯誤。改派只依紀錄原因計算：限流或容量失敗後換模型，以及整合失敗交回 builder 的重做，其原因都不是 reassign，不計入 `after_failure`。
+改派數字互相獨立且可能重疊：`after_failure` 是選模紀錄原因為 reassign 的當日 attempt；`slots_full` 是選模紀錄含 SubscriptionSlotsFull 或 ProviderCapacityFull 的當日 attempt，每次最多計一次，代表其他條件合格的候選滿格，不代表它原本排名第一；`reselected` 計算當日重選事件；`reason_unknown_attempts` 是沒有選模紀錄或原因的當日 attempt。選模紀錄無法解析會回錯誤。改派只依紀錄原因計算：限流失敗後換模型，以及整合失敗交回 builder 的重做，其原因都不是 reassign，不計入 `after_failure`；整合修復自己因額度、容量不足或模型不可用失敗後再派的那一次會計入，沿用原模型的重派也計入。
 
 拆分計算當日 child claim spawn 列數及不重複父 claim 數。策略只看啟用與停用事件，按序號排序；`policy_changes` 列出當日事件，`policy_at_start` 是日界線之前最後啟用的事件，若最後事件為停用或沒有事件則為 `null`。所有來源都受截止序號限制；選模紀錄與 API reservation 隨所屬 attempt 的用量序號截止。

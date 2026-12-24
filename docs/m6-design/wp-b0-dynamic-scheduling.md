@@ -328,7 +328,7 @@ API 最後的原因是訂閱優先及額外計費邊界。每次進入 API 都�
 |---|---|
 | `WeeklyQuotaLow`、`WeeklyQuotaExhausted` | 可改派。 |
 | `ModelUnavailable`、`ModelMismatch` | 可改派。 |
-| `Capacity` | 有合格訂閱空格時改派，否則等待。 |
+| `Capacity` | 可改派，計入 §7.4 的上限；有合格訂閱空格時改派，其他合格訂閱都滿格時等待，沒有其他模型能接時再派原模型 |
 | `RateLimited` | 冷卻等待。 |
 | `Auth` | 標為不可用，寫 doctor，等憑證更新。 |
 | `Sandbox`、`ExecutorConfig` | 沿用既有受阻與修復入口。 |

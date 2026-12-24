@@ -628,7 +628,7 @@ fn one_claim_through_guard_line_reassignment_and_policy_switches() {
     let rows3 = env.rows(&third);
     let v3_file = env.policy_file("e2e-v3", &["claude"], None);
     let (v3_seq, v3_digest) = env.apply(&v3_file, &v2_seq.to_string(), "v3");
-    env.wait_ticks(2);
+    env.wait_ticks(3);
     assert_eq!(env.rows(&third), rows3, "attempt 3 的列不得改變");
     assert!(
         wrappers[0].try_wait().unwrap().is_none(),

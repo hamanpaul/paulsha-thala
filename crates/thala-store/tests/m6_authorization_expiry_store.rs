@@ -104,17 +104,14 @@ fn expiry_is_refused_atomically_at_all_authorization_entries() {
     // 兩個修訂入口各自拒絕每一種無效條件。
     let mut revised = record.authorization.clone();
     revised.version = 2;
-    let entries: [(&str, Box<dyn Fn(&_) -> Result<(), StoreError>>); 2] = [
-        (
-            "version",
-            Box::new(|a| write::insert_authorization_version(&conn, &record.claim, 2, a)),
-        ),
-        (
-            "plain",
-            Box::new(|a| write::insert_authorization(&conn, &record.claim, a)),
-        ),
-    ];
-    for (name, insert) in &entries {
+    let insert = |by_version: bool, authorization: &_| {
+        if by_version {
+            write::insert_authorization_version(&conn, &record.claim, 2, authorization)
+        } else {
+            write::insert_authorization(&conn, &record.claim, authorization)
+        }
+    };
+    for by_version in [true, false] {
         let cases = [
             (
                 expiry(42, AuthorizationRestoreKind::Version(1)),
@@ -125,22 +122,19 @@ fn expiry_is_refused_atomically_at_all_authorization_entries() {
                 "到期時間已過",
             ),
             (
-                expiry(4_000_000_000, AuthorizationRestoreKind::Version(1)),
-                "",
-            ),
-            (
                 expiry(4_000_000_000, AuthorizationRestoreKind::WithParent),
                 "沒有 spawn 紀錄",
             ),
         ];
         for (index, (case, needle)) in cases.into_iter().enumerate() {
-            if index == 2 {
-                continue; // 合格案例在下方成功寫入。
-            }
             revised.expiry = case;
             let before = snapshot();
-            refused(insert(&revised), needle);
-            assert_eq!(snapshot(), before, "{name} 案例 {index} 不得寫入");
+            refused(insert(by_version, &revised), needle);
+            assert_eq!(
+                snapshot(),
+                before,
+                "by_version={by_version} 案例 {index} 不得寫入"
+            );
         }
     }
     // 目標版本不存在：版本 3 指向不存在的版本 2 以外的版本。

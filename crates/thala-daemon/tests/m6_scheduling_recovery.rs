@@ -10,6 +10,27 @@ use thala_domain::scheduling::{ProfileNameKind, SchedulingPolicyRecord};
 const INSTANCE: &str = "ri-wp12b-cleanup";
 
 fn snapshot(connection: &rusqlite::Connection) -> Vec<Vec<Vec<String>>> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for audit in thala_store::facts::load_reservation_audit(connection, now).unwrap() {
+        assert!(audit.double_settled.is_empty());
+        assert!(audit.orphan_reservations.is_empty());
+        assert!(audit.budgets_over_limit.is_empty());
+    }
+    assert!(thala_store::facts::witness_check(connection)
+        .unwrap()
+        .is_empty());
+    assert!(thala_store::facts::mutation_audit_findings(connection)
+        .unwrap()
+        .is_empty());
+    let violations: i64 = connection.query_row(
+        "SELECT count(*) FROM jobs j WHERE j.is_current = 1 AND (
+         (SELECT count(*) FROM subscription_reservations s WHERE s.job_id = j.job_id AND s.attempt = j.attempt AND s.released_seq IS NULL) != 1 OR
+         (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind = 'reserve') != 1 OR
+         (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind IN ('settle', 'release')) != 0)", [], |row| row.get(0)).unwrap();
+    assert_eq!(violations, 0);
     [
         "jobs",
         "budget_ledger",

@@ -3052,3 +3052,51 @@ mod ship_gate_evidence_tests {
         assert!(merge.result.is_some(), "merge 已執行：{merge:?}");
     }
 }
+
+/// v1 沒有 child_claim_allowance 但已有核准的 decision；v2 補上 allowance。
+fn latest_allowance_parent(with_budget: bool) -> Connection {
+    let connection = parent_with(|facts| {
+        facts.authorization.child_claim_allowance = None;
+        if !with_budget {
+            facts.budgets.clear();
+        }
+        facts.decisions.push(Decision {
+            id: DecisionId::from("approval"),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::ChildClaimAuthorized {
+                child: ClaimId::from("research"),
+                name: ChildName::from("research"),
+            },
+            seq: Seq(501),
+        });
+    });
+    let claim = ClaimId::from("parent");
+    let mut next = facts::load_claim_facts(&connection, &claim)
+        .unwrap()
+        .authorization;
+    next.version += 1;
+    next.child_claim_allowance = Some(ChildClaimAllowanceRecord {
+        allowed_children: [ChildName::from("research")].into_iter().collect(),
+        budget_units_per_child: Units(30),
+        total_budget_units: Units(90),
+        max_children: 4,
+    });
+    write::insert_authorization_version(&connection, &claim, next.version, &next).unwrap();
+    connection
+}
+
+#[test]
+fn child_refusal_uses_latest_authorization() {
+    let connection = latest_allowance_parent(false);
+    assert_eq!(
+        doctor_entries(&connection, 3_001).unwrap(),
+        vec![DoctorEntry {
+            kind: DoctorKind::ChildClaimRefused,
+            claim: Some(ClaimId::from("parent")),
+            job: None,
+            detail: "research: {\"budget_insufficient\":{\"requested\":30,\"remaining\":0}}".into(),
+        }]
+    );
+    let connection = latest_allowance_parent(true);
+    assert!(doctor_entries(&connection, 3_001).unwrap().is_empty());
+}

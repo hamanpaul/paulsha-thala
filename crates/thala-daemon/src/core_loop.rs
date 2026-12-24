@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::crash_point::CrashPoint;
 use serde::{Deserialize, Serialize};
 use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
 use thala_domain::budget::{BudgetOwner, LedgerEntry, LedgerKind, Units};
@@ -387,7 +388,15 @@ fn restore_expired_authorizations(connection: &Connection, now: u64) -> io::Resu
     let due = thala_store::facts::load_due_authorization_expiries(connection, now)
         .map_err(store_error)?;
     for (claim, version) in due {
-        match thala_store::write::restore_expired_authorization(connection, &claim, version, now) {
+        let result = crash_before_commit(
+            connection,
+            CrashPoint::CoreAuthorizationRestoreBeforeCommit,
+            || thala_store::write::restore_expired_authorization(connection, &claim, version, now),
+        );
+        if result.is_ok() {
+            crate::crash_point::crash_point(CrashPoint::CoreAuthorizationRestoreAfterCommit);
+        }
+        match result {
             Ok(_) | Err(thala_store::connection::StoreError::ReleaseSwitchInProgress) => {}
             Err(error) => eprintln!(
                 "還原 claim {} 的授權版本 {} 失敗：{}",
@@ -2490,7 +2499,7 @@ fn dispatch_ready_with_trace(
         policy_activated_seq: facts.scheduling.as_ref().map(|policy| policy.activated_seq),
         authorization_latest_seq: facts.authorization_latest_seq,
     };
-    let report = crash_before_commit(connection, || {
+    let report = crash_before_commit(connection, CrashPoint::CoreDispatchBeforeCommit, || {
         thala_store::write::dispatch_job_prepared(
             connection,
             &record,
@@ -4103,7 +4112,7 @@ fn reselect_stage(
             .get(&ready.stage)
             .filter(|_| !facts.jobs.iter().any(|job| job.r#ref == record.job.r#ref))
     });
-    let outcome = crash_before_commit(connection, || {
+    let outcome = crash_before_commit(connection, CrashPoint::CoreDispatchBeforeCommit, || {
         thala_store::write::reselect_ready_job(
             connection,
             old,
@@ -4153,14 +4162,18 @@ fn kept_pending_stages(
         .collect()
 }
 
-fn crash_before_commit<T>(connection: &Connection, operation: impl FnOnce() -> T) -> T {
+fn crash_before_commit<T>(
+    connection: &Connection,
+    point: CrashPoint,
+    operation: impl FnOnce() -> T,
+) -> T {
     #[cfg(feature = "test-support")]
-    connection.commit_hook(Some(|| {
-        crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreDispatchBeforeCommit);
+    connection.commit_hook(Some(move || {
+        crate::crash_point::crash_point(point);
         false
     }));
     #[cfg(not(feature = "test-support"))]
-    let _ = connection;
+    let _ = (connection, point);
     let result = operation();
     #[cfg(feature = "test-support")]
     connection.commit_hook(None::<fn() -> bool>);

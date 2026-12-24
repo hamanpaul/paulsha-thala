@@ -203,6 +203,8 @@ fn parse_core_crash_point(name: &str) -> Option<thala_daemon::crash_point::Crash
         "core_harvest_after_commit" => Some(C::CoreHarvestAfterCommit),
         "core_dispatch_before_commit" => Some(C::CoreDispatchBeforeCommit),
         "core_dispatch_after_commit" => Some(C::CoreDispatchAfterCommit),
+        "core_authorization_restore_before_commit" => Some(C::CoreAuthorizationRestoreBeforeCommit),
+        "core_authorization_restore_after_commit" => Some(C::CoreAuthorizationRestoreAfterCommit),
         "git_after_ref_update_before_result" => Some(C::GitAfterRefUpdateBeforeResult),
         "core_candidate_accepted_before_ref_intent" => {
             Some(C::CoreCandidateAcceptedBeforeRefIntent)

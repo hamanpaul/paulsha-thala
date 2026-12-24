@@ -3576,6 +3576,194 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn free_quota_agy_drain_writes_each_group_with_its_models() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        use thala_domain::agent::HarnessCommandKind;
+        use thala_domain::resource::{AvailabilityDecision, QuotaSourceKind};
+        let _guard = DISCOVERY_SCHEDULE_TEST_LOCK.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut config = periodic_config(root);
+        config
+            .inherited_env
+            .insert("PATH".into(), "/usr/bin:/bin".into());
+        config.weekly_quota_ttl_secs = 30000;
+        let mut table = thala_daemon::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/agy.json"
+        ))
+        .unwrap();
+        table.models = [
+            "gemini-4-neon-high",
+            "gemini-4-hydrogen-high",
+            "claude-opus-5-5",
+            "other-model",
+        ]
+        .map(String::from)
+        .to_vec();
+        table.commands.insert(
+            HarnessCommandKind::FreeQuota,
+            vec![thala_daemon::agents::agy::AGY_USAGE_COMMAND.into()],
+        );
+        config.harness_tables = vec![table];
+        let source = std::path::Path::new(&config.paths.credential_source_dir)
+            .join(".gemini/antigravity-cli");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("antigravity-oauth-token"), "synthetic-login").unwrap();
+        thala_daemon::cred::sync_config(&config).unwrap();
+        let agy = root.join("agy-cli");
+        config
+            .harness_executables
+            .insert(HarnessKind::Agy, agy.to_string_lossy().into_owned());
+        let usage = |five_hour_reset: &str| {
+            let mut value: serde_json::Value =
+                serde_json::from_str(include_str!("../../tests/fixtures/agy-usage.json")).unwrap();
+            let groups = &mut value["command"]["data"]["groups"];
+            groups[0]["buckets"][0]["remaining_fraction"] = serde_json::json!(0.05);
+            groups[0]["buckets"][0]["reset_time"] = serde_json::json!("2099-01-01T00:00:00Z");
+            groups[0]["buckets"][1]["reset_time"] = serde_json::json!(five_hour_reset);
+            groups[1]["buckets"][0]["remaining_fraction"] = serde_json::json!(0.5);
+            groups[1]["buckets"][0]["reset_time"] = serde_json::json!("2099-01-02T00:00:00Z");
+            groups[1]["buckets"][1]["remaining_fraction"] = serde_json::json!(0);
+            groups[1]["buckets"][1]["reset_time"] = serde_json::json!("2099-01-01T05:00:00Z");
+            value.to_string()
+        };
+        let connection = thala_store::connection::open_path(&root.join("state.db")).unwrap();
+        let mut records = BTreeMap::new();
+        let mut errors = BTreeMap::new();
+        let mut completed = std::collections::VecDeque::new();
+        let quota_rows = |connection: &rusqlite::Connection| -> i64 {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM snapshots WHERE kind = 'quota'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let mut row_counts = Vec::new();
+        for (round, reset) in ["2099-01-01T01:00:00Z", "2099-01-01T01:30:00Z"]
+            .into_iter()
+            .enumerate()
+        {
+            let response = root.join(format!("usage-{round}.json"));
+            fs::write(&response, usage(reset)).unwrap();
+            let script = root.join(format!("agy-script-{round}"));
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'agy 1.0'; exit 0; fi\ncat '{}'\n",
+                    response.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            config
+                .harness_executables
+                .insert(HarnessKind::Agy, script.to_string_lossy().into_owned());
+            config.paths.job_tmp_root = root
+                .join(format!("tmp-{round}"))
+                .to_string_lossy()
+                .into_owned();
+            let mut receivers =
+                vec![
+                    super::queue_daemon_discovery(&config, config.harness_tables.clone()).unwrap(),
+                ];
+            thala_daemon::schedule::discovery_queued(HarnessKind::Agy);
+            let mut pending = BTreeSet::from([HarnessKind::Agy]);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !pending.is_empty() {
+                super::drain_discovery(
+                    &mut receivers,
+                    &mut completed,
+                    &mut pending,
+                    &mut records,
+                    &mut errors,
+                    &connection,
+                    &config,
+                    None,
+                )
+                .unwrap();
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            row_counts.push(quota_rows(&connection));
+        }
+        assert_eq!(
+            row_counts[0], row_counts[1],
+            "未使用視窗的重置時間不得新增快照"
+        );
+        let status =
+            thala_store::facts::load_runtime_status(&connection, super::unix_now()).unwrap();
+        let decision = |model: &str| {
+            status
+                .agents
+                .iter()
+                .find(|agent| agent.agent_model.model == model)
+                .unwrap()
+                .decision
+                .clone()
+        };
+        assert_eq!(
+            [
+                "gemini-4-neon-high",
+                "gemini-4-hydrogen-high",
+                "claude-opus-5-5",
+                "other-model"
+            ]
+            .map(decision),
+            [
+                AvailabilityDecision::SkipToNext,
+                AvailabilityDecision::SkipToNext,
+                AvailabilityDecision::TemporarilyUnavailable,
+                AvailabilityDecision::AvailableQuotaUnknown,
+            ]
+        );
+        let source_of = |model: &str| {
+            status
+                .subscription_quotas
+                .iter()
+                .find(|view| {
+                    view.agent_model
+                        .as_ref()
+                        .is_some_and(|agent| agent.model == model)
+                })
+                .unwrap()
+                .source
+        };
+        assert_eq!(
+            source_of("gemini-4-neon-high"),
+            Some(QuotaSourceKind::FreeCommand)
+        );
+        assert_eq!(
+            source_of("gemini-4-hydrogen-high"),
+            Some(QuotaSourceKind::FreeCommand)
+        );
+        assert_eq!(
+            source_of("claude-opus-5-5"),
+            Some(QuotaSourceKind::FreeCommand)
+        );
+        assert_eq!(source_of("other-model"), None);
+        let body: String = connection
+            .query_row(
+                "SELECT body_json FROM snapshots WHERE kind = 'quota' \
+                 AND json_extract(body_json, '$.quota.agent_model.model') = 'claude-opus-5-5' \
+                 ORDER BY observed_seq DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let quota: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let quota = &quota["quota"];
+        assert_eq!(
+            quota["valid_until_unix"].as_u64().unwrap(),
+            quota["weekly_observed_unix"].as_u64().unwrap() + 30000
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn s11_12_container_discovery_failed_command_diagnostics() {
         use std::os::unix::fs::PermissionsExt;
         use std::path::Path;

@@ -1067,6 +1067,37 @@ pub fn quota_after_job(
     }
 }
 
+/// 最新授權要求取消時，再核對預留時凍結的版本（或其後最近一次明確修訂）與最近的父版本是否也要求取消；
+/// 清單為空或找不到預留序號時只看最新授權，回 true。
+fn tightened_since_freeze(
+    facts: &ClaimFacts,
+    job: &Job,
+    requests: &dyn Fn(&crate::authorization::Authorization) -> bool,
+) -> bool {
+    use crate::facts::AuthorizationRevisionSourceKind as Source;
+    let Some(reserved) = crate::job::reserved_seq(facts, job) else {
+        return true;
+    };
+    let revisions = &facts.authorization_revisions;
+    if revisions.is_empty() {
+        return true;
+    }
+    let frozen = revisions
+        .iter()
+        .filter(|record| match record.source {
+            Source::Explicit => true,
+            Source::Automatic => record.seq <= reserved,
+            Source::Parent => false,
+        })
+        .max_by_key(|record| record.seq);
+    let parent = revisions
+        .iter()
+        .filter(|record| record.source == Source::Parent)
+        .max_by_key(|record| record.seq);
+    let mut basis = frozen.into_iter().chain(parent).peekable();
+    basis.peek().is_none() || basis.any(|record| requests(&record.authorization))
+}
+
 /// `Timeout` has no targets here because this pure selector has no clock or `launched_unix` input;
 /// the caller must select expired jobs before invoking timeout cancellation.
 pub fn cancel_targets(
@@ -1094,11 +1125,13 @@ pub fn cancel_targets(
             ),
             CancelReason::Timeout => false,
             CancelReason::AuthorizationTightened => {
-                latest_auth.cancel_running_on_tighten
-                    && ((job.agent_model != AgentModel::local_gate()
-                        && !latest_auth.allowed_agent_models.contains(&job.agent_model))
-                        || (isolation == JobIsolation::SameUidOptIn
-                            && !latest_auth.same_uid_opt_in))
+                let requests = |auth: &crate::authorization::Authorization| {
+                    auth.cancel_running_on_tighten
+                        && ((job.agent_model != AgentModel::local_gate()
+                            && !auth.allowed_agent_models.contains(&job.agent_model))
+                            || (isolation == JobIsolation::SameUidOptIn && !auth.same_uid_opt_in))
+                };
+                requests(latest_auth) && tightened_since_freeze(facts, job, &requests)
             }
             CancelReason::StaleAttempt => !job.current,
         })

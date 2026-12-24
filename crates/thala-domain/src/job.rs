@@ -1040,6 +1040,18 @@ pub enum ReadyReselectReason {
     AuthorizationRevised { version: u32, seq: Seq },
 }
 
+/// job 的預留序號：ledger 中 reservation 相同的 Reserve 條目最大序號。
+pub(crate) fn reserved_seq(facts: &crate::facts::ClaimFacts, job: &Job) -> Option<Seq> {
+    facts
+        .ledger
+        .iter()
+        .filter(|entry| {
+            entry.kind == crate::budget::LedgerKind::Reserve && entry.reservation == job.reservation
+        })
+        .map(|entry| entry.seq)
+        .max()
+}
+
 /// 判斷 current Ready job 是否因預留後的策略啟用或授權修訂而需要重選。
 /// 以 store 序號比較：預留序號取自 ledger 中 reservation 等於 job.reservation 的 Reserve 條目最大序號（store 寫入的 Reserve job 欄位為 None）。
 /// launch pending、非 Ready、非 current、local gate 或找不到預留序號一律回 None。
@@ -1054,14 +1066,7 @@ pub fn ready_reselect_reason(
     {
         return None;
     }
-    let reserved = facts
-        .ledger
-        .iter()
-        .filter(|entry| {
-            entry.kind == crate::budget::LedgerKind::Reserve && entry.reservation == job.reservation
-        })
-        .map(|entry| entry.seq)
-        .max()?;
+    let reserved = reserved_seq(facts, job)?;
     if let Some(seq) = facts.authorization_latest_seq.filter(|seq| *seq > reserved) {
         return Some(ReadyReselectReason::AuthorizationRevised {
             version: facts.authorization_latest_version,

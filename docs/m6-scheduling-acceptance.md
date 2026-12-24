@@ -22,7 +22,7 @@
 | D2 跨過分級界線只影響尚未預留的 attempt | `shrinking_slots_keeps_existing_reservations_and_only_blocks_new_ones`、`shrunk_subscription_slots_keep_a` |
 | D3 claude 的有效、無效輸入 | `d3_claude_fixture_event_parses_real_values_unchanged`、`s17_2_claude_rate_limit_event_parser_table` |
 | D3 codex 的有效、無效輸入 | `d3_codex_fixture_variants_parse_real_values_unchanged`、`d3_codex_missing_or_invalid_fields_yield_no_window_and_keep_observation` |
-| D3 agy 的有效、無效輸入 | `free_quota_parses_fixture_groups`、`free_quota_rejects_bad_responses` |
+| D3 agy 的有效、無效輸入 | `free_quota_parses_fixture_groups`、`free_quota_rejects_bad_responses`、`free_quota_agy_query_passes_the_shipped_wrapper` |
 | D3 copilot 的有效、無效輸入 | `free_quota_parses_only_premium_remaining`、`free_quota_failures_and_invalid_credentials_are_unknown_and_cached` |
 | D3 反例一與缺重置時間、反例二 | `s17_2_below_threshold_weekly_persists_until_reset`、`d3_counterexample_two_five_hour_low_remaining_still_dispatches` |
 | D3 過期、新舊衝突 | `s17_2_quota_observation_expires_to_unknown_after_reset`、`older_quota_event_does_not_replace_newer_window_observation`、`free_quota_changed_and_older_observations` |

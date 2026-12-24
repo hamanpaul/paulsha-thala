@@ -899,6 +899,16 @@ fn process_claim(
                 ));
         }
     }
+    keep_launching_across_restore(
+        connection,
+        &facts,
+        git,
+        config,
+        now,
+        isolation,
+        &mut actions,
+        &mut binding_actions,
+    )?;
     let reconciled = thala_domain::job::reconcile_pending_ready(&facts, &actions, &binding_actions);
     if facts.scheduling.is_some() {
         use_committed_selection_traces(
@@ -3744,6 +3754,62 @@ fn has_ready_action(step: &NextStep) -> bool {
     step.actions()
         .iter()
         .any(|action| matches!(action, NextAction::ReadyJob(_)))
+}
+
+/// 啟動中（launch pending）的 current Ready job：自動還原不得讓它被取代。
+/// 以預留時凍結的授權版本（`launching_frozen_revision`）重新推導；結果中有綁定相同的 ReadyJob 時，
+/// 以它取代 actions 與 binding_actions 中同 stage 的 ReadyJob（binding_actions 沒有就加入）。
+/// 沒有相同綁定時不改，照原規則處理（綁定真的改變時仍取代）。沒有還原紀錄時不做任何推導。
+#[allow(clippy::too_many_arguments)]
+fn keep_launching_across_restore(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    git: &mut GitCli,
+    config: &DaemonConfig,
+    now: u64,
+    isolation: JobIsolation,
+    actions: &mut [NextAction],
+    binding_actions: &mut Vec<NextAction>,
+) -> io::Result<()> {
+    for job in &facts.jobs {
+        let Some(frozen) = thala_domain::agent::launching_frozen_revision(facts, job, isolation)
+        else {
+            continue;
+        };
+        let mut frozen_facts = thala_domain::job::capacity_neutral_facts(facts);
+        frozen_facts.authorization_latest_version = frozen.authorization.version;
+        frozen_facts.latest_authorization = Some(frozen.authorization.clone());
+        frozen_facts.authorization_latest_seq = Some(frozen.seq);
+        let Derivation::Continue(step) =
+            derive_core_step_for_tick(connection, &frozen_facts, git, config, now)?
+        else {
+            continue;
+        };
+        let Some(kept) = step.actions().iter().find_map(|action| match action {
+            NextAction::ReadyJob(ready) if thala_domain::job::ready_binding_eq(job, ready) => {
+                Some(ready.clone())
+            }
+            _ => None,
+        }) else {
+            continue;
+        };
+        let same_stage = |action: &NextAction| matches!(action, NextAction::ReadyJob(ready) if ready.stage == kept.stage);
+        for action in actions.iter_mut().filter(|action| same_stage(action)) {
+            *action = NextAction::ReadyJob(kept.clone());
+        }
+        let mut replaced = false;
+        for action in binding_actions
+            .iter_mut()
+            .filter(|action| same_stage(action))
+        {
+            *action = NextAction::ReadyJob(kept.clone());
+            replaced = true;
+        }
+        if !replaced {
+            binding_actions.push(NextAction::ReadyJob(kept));
+        }
+    }
+    Ok(())
 }
 
 fn block_unauthorized_ready_actions(

@@ -105,6 +105,6 @@ description: 用 thala CLI 提交 claim、查 status、回答開放問題、取�
 - 目前只以 fake harness 驗證，真實 harness 的 job 證據尚未收集（交 M4）。因此不要以 status 的觀測宣稱某 agent 已可實際派工。
 - `agy` 在 M3 不派工（dispatch_enabled=false）。
 - codex、claude 的 skill 交付與使用回報能力尚未查明，required skill 的 stage 會被 fail-closed 拒絕。
-- 同 UID 模式需要 daemon 能力與 claim 授權同時開啟，且其 evidence 不可用於 `ship_required` gate。
+- 同 UID 模式需要 daemon 能力與 claim 授權同時開啟。受管的同 UID 直接部署採信其 `ship_required` gate 證據；未受管的 Local 與開發、測試用的同 UID 執行不採信。
 - store 寫入遇 busy 時，連續 120 秒無進度才回 BUSY，總上限 600 秒。
 - worktree add 與 candidate ref 解析的三次上限為 daemon process 全域計數，重啟後才重置。

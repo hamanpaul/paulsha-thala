@@ -12629,12 +12629,6 @@ mod authorization_restore_tests {
             job: job.as_str().into(),
             attempt,
         };
-        assert!(thala_store::write::begin_launch(
-            &connection,
-            &job_ref,
-            JobIsolation::UidSeparated
-        )
-        .unwrap());
         let envelope = RuntimeEnvelope {
             runtime_instance_id: "restore-runtime".into(),
             pid: 201,
@@ -12642,7 +12636,22 @@ mod authorization_restore_tests {
             process_group_id: 203,
             nonce: "nonce".into(),
         };
-        thala_store::write::launch_job(&connection, &job_ref, &envelope, 12).unwrap();
+        connection
+            .execute(
+                "UPDATE jobs SET state = 'launched', runtime_instance_id = ?1, pid = ?2,
+                 process_start_time = ?3, process_group_id = ?4, nonce = ?5, launched_unix = 12
+                 WHERE job_id = ?6 AND attempt = ?7",
+                rusqlite::params![
+                    envelope.runtime_instance_id,
+                    envelope.pid as i64,
+                    envelope.process_start_time as i64,
+                    envelope.process_group_id as i64,
+                    envelope.nonce,
+                    job_ref.job.as_ref() as &str,
+                    job_ref.attempt
+                ],
+            )
+            .unwrap();
         let cancel_rows = || -> Vec<(String, String)> {
             let mut stmt = connection
                 .prepare("SELECT reason_kind, origin FROM job_cancel_requests")

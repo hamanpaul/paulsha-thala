@@ -73,19 +73,110 @@ fn failed_review_facts(
         )
         .unwrap(),
     );
+    let plan_review_stage = if stage_name == "plan-review" {
+        use thala_domain::digest::Digest;
+        use thala_domain::persona::Persona;
+        use thala_domain::plan::{StageInput, StageOutput};
+        let mut plan = facts.plan.take().unwrap();
+        plan.planning_risk.crosses_repo_or_domain = true;
+        facts.authorization.require_plan_review_on_risk = true;
+        facts.decisions.clear();
+        let planner_model = model("codex", "gpt-6.1-sol");
+        facts
+            .authorization
+            .allowed_agent_models
+            .push(planner_model.clone());
+        let mut planner = plan.stages[0].clone();
+        planner.id = StageId::from("planner");
+        planner.persona = Persona::Planner;
+        planner.inputs = vec![StageInput::Spec];
+        planner.outputs = vec![StageOutput::Plan];
+        let input = InputManifest {
+            skill_list_digest: plan.skill_list_digest,
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+            child_inputs: BTreeMap::new(),
+        };
+        let envelope = RuntimeEnvelope {
+            runtime_instance_id: facts.current_runtime_instance_id.clone(),
+            pid: 99,
+            process_start_time: 9,
+            process_group_id: 99,
+            nonce: "planner".into(),
+        };
+        let job_ref = JobRef {
+            job: JobId::from("planner"),
+            attempt: 1,
+        };
+        facts.jobs.push(Job {
+            r#ref: job_ref.clone(),
+            claim: facts.claim.id.clone(),
+            stage: planner.id.clone(),
+            persona: planner.persona,
+            agent_model: planner_model.clone(),
+            shell: Shell::Bash,
+            stage_contract_digest: planner.contract_digest(),
+            input: input.clone(),
+            reservation: ReservationId::from("planner-reservation"),
+            generation: 1,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: Some(envelope.clone()),
+            current: true,
+        });
+        facts.pending_results.push(JobResult {
+            binding: JobResultBinding {
+                job: job_ref,
+                stage_contract_digest: planner.contract_digest(),
+                input_manifest_digest: input.digest(),
+                runtime_instance_id: envelope.runtime_instance_id,
+                resolved_agent_model: planner_model,
+                actual_build: None,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::to_value(&plan).unwrap(),
+            },
+            used_skills: vec![],
+            result_seq: Seq(facts.observed_seq.0 + 1),
+            terminal_exit: Some(0),
+        });
+        let stage = thala_domain::next_step::plan_review::review_stage(&plan);
+        Some((
+            stage,
+            plan.skill_list_digest,
+            BTreeMap::from([(
+                format!("plan:{}@{}", plan.id, plan.revision),
+                Digest::of(&plan),
+            )]),
+        ))
+    } else {
+        None
+    };
     let stage = facts
         .plan
         .as_ref()
-        .unwrap()
-        .stages
-        .iter()
-        .find(|s| s.id == StageId::from(stage_name))
-        .unwrap()
-        .clone();
+        .and_then(|plan| {
+            plan.stages
+                .iter()
+                .find(|s| s.id == StageId::from(stage_name))
+        })
+        .cloned()
+        .or_else(|| plan_review_stage.as_ref().map(|v| v.0.clone()))
+        .unwrap();
     let input = InputManifest {
-        skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+        skill_list_digest: facts
+            .plan
+            .as_ref()
+            .map(|p| p.skill_list_digest)
+            .unwrap_or_else(|| plan_review_stage.as_ref().unwrap().1),
         required_skill_digests: BTreeSet::new(),
-        seed_inputs: BTreeMap::new(),
+        seed_inputs: plan_review_stage
+            .as_ref()
+            .map(|v| v.2.clone())
+            .unwrap_or_default(),
         candidate_input: facts.candidates.first().map(|c| c.id.clone()),
         ship_candidate_input: None,
         memory_bundle: None,
@@ -146,7 +237,7 @@ fn review_reassign_keeps_model_after_reservation() {
     ] {
         for policy in [false, true] {
             for quota in [0, 80] {
-                for stage in ["build", "review"] {
+                for stage in ["build", "review", "plan-review"] {
                     check_review(stage, failure, policy, quota, false);
                 }
             }
@@ -170,6 +261,7 @@ fn check_review(
     use thala_testkit::builders::facts_git_for_test;
     let previous = model("claude", "claude-sonnet-5-5");
     let mut facts = failed_review_facts(stage_name, previous.clone(), failure);
+    let stage_id = facts.jobs.last().unwrap().stage.clone();
     if !policy {
         facts.scheduling = None;
     }
@@ -215,10 +307,7 @@ fn check_review(
         &thala_domain::ports::DeterministicFallback,
     ) {
         Derivation::Continue(step) => {
-            let trace = step
-                .selection_traces
-                .get(&StageId::from(stage_name))
-                .unwrap();
+            let trace = step.selection_traces.get(&stage_id).unwrap();
             assert_eq!(
                 trace.reason,
                 Some(thala_domain::next_step::ProduceReason::Reassign)
@@ -234,19 +323,11 @@ fn check_review(
                 let reasons: Vec<_> = trace.scheduling.as_ref().unwrap().reasons.iter().filter(|r| r.kind == thala_domain::scheduling::SelectionReasonKind::ReassignExcludesPrevious).map(|r| r.agent_model.as_ref().unwrap()).collect();
                 assert_eq!(reasons, vec![&previous]);
             }
-            assert_eq!(
-                step.trace
-                    .reconciled
-                    .retry_counts
-                    .get(&StageId::from(stage_name)),
-                Some(&1)
-            );
+            assert_eq!(step.trace.reconciled.retry_counts.get(&stage_id), Some(&1));
             step.actions()
                 .iter()
                 .find_map(|a| match a {
-                    NextAction::ReadyJob(r) if r.stage == StageId::from(stage_name) => {
-                        Some(r.clone())
-                    }
+                    NextAction::ReadyJob(r) if r.stage == stage_id => Some(r.clone()),
                     _ => None,
                 })
                 .expect("review ready")
@@ -521,11 +602,12 @@ fn repeated_unavailable_exhausts_retry_limit() {
     };
     use thala_domain::next_step::{derive_next_step, BlockedReason, Derivation, NextAction};
     use thala_testkit::builders::facts_git_for_test;
-    for stage_name in ["build", "review"] {
+    for stage_name in ["build", "review", "plan-review"] {
         for policy in [false, true] {
             let first = model("claude", "claude-sonnet-5-5");
             let mut facts =
                 failed_review_facts(stage_name, first.clone(), FailureClass::ModelUnavailable);
+            let stage_id = facts.jobs.last().unwrap().stage.clone();
             facts.authorization.retry_limit = 3;
             if !policy {
                 facts.scheduling = None;
@@ -542,7 +624,7 @@ fn repeated_unavailable_exhausts_retry_limit() {
                 let ready = actions(&facts)
                     .into_iter()
                     .find_map(|a| match a {
-                        NextAction::ReadyJob(r) if r.stage == StageId::from(stage_name) => Some(r),
+                        NextAction::ReadyJob(r) if r.stage == stage_id => Some(r),
                         _ => None,
                     })
                     .expect("改派 ready");
@@ -614,10 +696,10 @@ fn repeated_unavailable_exhausts_retry_limit() {
                 });
             }
             let result = actions(&facts);
-            assert!(result.iter().any(|a| matches!(a, NextAction::Blocked { reason: BlockedReason::RetryExhausted(stage) } if *stage == StageId::from(stage_name))), "{result:?}");
-            assert!(!result.iter().any(
-                |a| matches!(a, NextAction::ReadyJob(r) if r.stage == StageId::from(stage_name))
-            ));
+            assert!(result.iter().any(|a| matches!(a, NextAction::Blocked { reason: BlockedReason::RetryExhausted(stage) } if *stage == stage_id)), "{result:?}");
+            assert!(!result
+                .iter()
+                .any(|a| matches!(a, NextAction::ReadyJob(r) if r.stage == stage_id)));
         }
     }
 }

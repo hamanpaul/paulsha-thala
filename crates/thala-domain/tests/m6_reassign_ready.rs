@@ -200,6 +200,25 @@ fn check_review(
         &thala_domain::ports::DeterministicFallback,
     ) {
         Derivation::Continue(step) => {
+            let trace = step
+                .selection_traces
+                .get(&StageId::from(stage_name))
+                .unwrap();
+            assert_eq!(
+                trace.reason,
+                Some(thala_domain::next_step::ProduceReason::Reassign)
+            );
+            let excluded: Vec<_> = trace
+                .excluded
+                .iter()
+                .filter(|(_, reason)| reason == "Reassign：排除前次模型")
+                .map(|(agent, _)| agent)
+                .collect();
+            assert_eq!(excluded, vec![&previous]);
+            if policy {
+                let reasons: Vec<_> = trace.scheduling.as_ref().unwrap().reasons.iter().filter(|r| r.kind == thala_domain::scheduling::SelectionReasonKind::ReassignExcludesPrevious).map(|r| r.agent_model.as_ref().unwrap()).collect();
+                assert_eq!(reasons, vec![&previous]);
+            }
             assert_eq!(
                 step.trace
                     .reconciled

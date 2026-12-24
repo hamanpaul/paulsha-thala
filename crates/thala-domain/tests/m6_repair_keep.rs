@@ -198,8 +198,6 @@ fn set_verdict(facts: &mut ClaimFacts, criterion: &str, pass: bool) {
 
 struct Case {
     facts: ClaimFacts,
-    /// 沒有套用任何「原模型不能用」變動的事實（恢復用）。
-    policy: bool,
 }
 
 fn fixture(scn: Scn, policy: bool) -> Case {
@@ -220,7 +218,7 @@ fn fixture(scn: Scn, policy: bool) -> Case {
         Scn::Integration => add_integration_failure(&mut facts),
         Scn::ConflictAc2 | Scn::ConflictOpenReview => add_conflict_resolution(&mut facts, scn),
     }
-    Case { facts, policy }
+    Case { facts }
 }
 
 fn gate_fail_evidence(
@@ -230,7 +228,6 @@ fn gate_fail_evidence(
     criteria: &[&str],
     producer: EvidenceProducer,
     surfaces: BTreeMap<Surface, thala_domain::digest::Digest>,
-    seq: u64,
 ) -> Evidence {
     Evidence {
         id: EvidenceId::from(id),
@@ -300,7 +297,6 @@ fn add_integration_failure(facts: &mut ClaimFacts) {
             identity: gate.identity(),
         },
         surfaces,
-        0,
     );
     facts
         .evidence_seq
@@ -355,9 +351,10 @@ fn add_conflict_resolution(facts: &mut ClaimFacts, scn: Scn) {
         evidence.id = EvidenceId::from(format!("resolution-pass-{index}"));
         evidence.subject = EvidenceSubject::Candidate(resolution.id.clone());
         evidence.required_surfaces = surfaces.clone();
-        facts
-            .evidence_seq
-            .insert(evidence.id.clone(), Seq(facts.observed_seq.0 + 10 + index as u64));
+        facts.evidence_seq.insert(
+            evidence.id.clone(),
+            Seq(facts.observed_seq.0 + 10 + index as u64),
+        );
         facts.evidence.push(evidence);
     }
     let criteria: &[&str] = if scn == Scn::ConflictAc2 {
@@ -372,7 +369,6 @@ fn add_conflict_resolution(facts: &mut ClaimFacts, scn: Scn) {
         criteria,
         EvidenceProducer::Reviewer { round: 2 },
         surfaces,
-        0,
     );
     facts
         .evidence_seq
@@ -413,7 +409,10 @@ fn build_readies(facts: &ClaimFacts) -> Vec<ReadyJob> {
 fn only_ready(facts: &ClaimFacts, ctx: &str) -> ReadyJob {
     let readies = build_readies(facts);
     assert!(!readies.is_empty(), "{ctx}: {:?}", actions(facts));
-    assert!(readies.iter().all(|r| *r == readies[0]), "{ctx}: {readies:?}");
+    assert!(
+        readies.iter().all(|r| *r == readies[0]),
+        "{ctx}: {readies:?}"
+    );
     readies[0].clone()
 }
 
@@ -501,7 +500,11 @@ fn assert_kept(facts: &ClaimFacts, job: &JobRef, ctx: &str) {
         &actions(&capacity_neutral_facts(facts)),
     );
     assert_eq!(outcome.keep_pending, vec![job.clone()], "{ctx}");
-    assert!(outcome.supersede.is_empty(), "{ctx}: {:?}", outcome.supersede);
+    assert!(
+        outcome.supersede.is_empty(),
+        "{ctx}: {:?}",
+        outcome.supersede
+    );
     assert!(outcome.dispatch.is_empty(), "{ctx}: {:?}", outcome.dispatch);
 }
 
@@ -604,8 +607,10 @@ fn repair_reuses_the_producing_model_and_is_kept() {
                 ),
             };
             assert!(
-                producers.iter().any(|p| matches!(p, Producer::Stage { stage, input: i, reason: r }
-                    if *stage == build_stage() && *i == input && *r == reason)),
+                producers.iter().any(
+                    |p| matches!(p, Producer::Stage { stage, input: i, reason: r }
+                    if *stage == build_stage() && *i == input && *r == reason)
+                ),
                 "{ctx}: {producers:?}"
             );
             assert!(excluded_models(&c.facts).contains(&other()), "{ctx}");
@@ -662,13 +667,11 @@ fn redo_failures_keep_reassign_or_continue_the_reassigned_model() {
             let base = fixture(scn, policy);
             let mut first = Case {
                 facts: base.facts.clone(),
-                policy,
             };
             let (_, redo) = ready_kept(&mut first, &m1(), "redo", &ctx);
             // Timeout：仍是原模型並保留。
             let mut timeout = Case {
                 facts: first.facts.clone(),
-                policy,
             };
             fail_reserved(&mut timeout.facts, &redo, FailureClass::Timeout);
             assert_eq!(
@@ -678,13 +681,17 @@ fn redo_failures_keep_reassign_or_continue_the_reassigned_model() {
                 }),
                 "{ctx} Timeout"
             );
-            ready_kept(&mut timeout, &m1(), "after-timeout", &format!("{ctx} Timeout"));
+            ready_kept(
+                &mut timeout,
+                &m1(),
+                "after-timeout",
+                &format!("{ctx} Timeout"),
+            );
             // ModelUnavailable、Capacity：改派並保留；改派後 Unknown 沿用改派的模型。
             for failure in [FailureClass::ModelUnavailable, FailureClass::Capacity] {
                 let ctx = format!("{ctx} {failure:?}");
                 let mut reassigned = Case {
                     facts: first.facts.clone(),
-                    policy,
                 };
                 fail_reserved(&mut reassigned.facts, &redo, failure);
                 assert_eq!(
@@ -718,7 +725,9 @@ fn assert_waiting_without_ready(facts: &ClaimFacts, expected_rate_limit: bool, c
         "{ctx}: {actions:?}"
     );
     assert!(
-        !actions.iter().any(|a| matches!(a, NextAction::Blocked { .. })),
+        !actions
+            .iter()
+            .any(|a| matches!(a, NextAction::Blocked { .. })),
         "{ctx}: {actions:?}"
     );
     let waiting = actions.iter().any(|a| match a {
@@ -781,7 +790,9 @@ struct Unusable {
     kind: Kind,
 }
 
-fn m1_subscription(facts: &mut ClaimFacts) -> &mut thala_domain::resource::SubscriptionAvailability {
+fn m1_subscription(
+    facts: &mut ClaimFacts,
+) -> &mut thala_domain::resource::SubscriptionAvailability {
     facts
         .resources
         .subscriptions
@@ -936,29 +947,43 @@ fn unusable_original_model_reassigns_and_the_reserved_job_is_kept() {
                 let mut c = fixture(scn, policy);
                 let pristine = c.facts.scheduling.clone();
                 (case.apply)(&mut c.facts);
-                assert_eq!(trace_reason(&c.facts), Some(ProduceReason::Reassign), "{ctx}");
+                assert_eq!(
+                    trace_reason(&c.facts),
+                    Some(ProduceReason::Reassign),
+                    "{ctx}"
+                );
                 let step = step_of(&c.facts);
                 let trace = step.selection_traces.get(&build_stage()).unwrap();
                 assert!(trace.excluded.iter().any(|(m, _)| *m == m1()), "{ctx}");
                 if policy {
-                    assert!(scheduling_kinds(&c.facts, &m1()).contains(&case.kind), "{ctx}");
+                    assert!(
+                        scheduling_kinds(&c.facts, &m1()).contains(&case.kind),
+                        "{ctx}"
+                    );
                 }
                 let (_, job) = ready_kept(&mut c, &other(), "moved", &ctx);
                 // 原模型恢復（而且排在前面）：仍沿用已預留的改派 job，原因仍是 Reassign。
                 let mut recovered = Case {
                     facts: c.facts.clone(),
-                    policy,
                 };
                 recover(&mut recovered.facts, &pristine);
-                assert_eq!(trace_reason(&recovered.facts), Some(ProduceReason::Reassign), "{ctx}");
+                assert_eq!(
+                    trace_reason(&recovered.facts),
+                    Some(ProduceReason::Reassign),
+                    "{ctx}"
+                );
                 assert_kept_both(&mut recovered.facts, &job, &format!("{ctx} 恢復後"));
                 // 改派的 job 逾時而原模型仍不能用：再派的仍是改派的模型。
                 let mut timeout = Case {
                     facts: c.facts.clone(),
-                    policy,
                 };
                 fail_reserved(&mut timeout.facts, &job, FailureClass::Timeout);
-                ready_kept(&mut timeout, &other(), "after-timeout", &format!("{ctx} 逾時"));
+                ready_kept(
+                    &mut timeout,
+                    &other(),
+                    "after-timeout",
+                    &format!("{ctx} 逾時"),
+                );
                 // 改派的 job 沒有啟動就失去 current、原模型已恢復：回到原模型。
                 let mut lost = recovered;
                 lost.facts
@@ -974,5 +999,145 @@ fn unusable_original_model_reassigns_and_the_reserved_job_is_kept() {
                 );
             }
         }
+    }
+}
+
+// ---- (e) 改派並預留後原模型恢復，再啟用或切換策略 ----
+
+#[test]
+fn policy_change_after_reassign_replaces_the_job_with_one_original_model_job() {
+    for start_policy in [false, true] {
+        for scn in ALL {
+            let ctx = format!("{} 起始策略={start_policy}", ctx(scn, start_policy));
+            let mut c = fixture(scn, start_policy);
+            let pristine = c.facts.scheduling.clone();
+            m1_subscription(&mut c.facts).weekly_remaining_pct = Some(0);
+            let (_, job) = ready_kept(&mut c, &other(), "moved", &ctx);
+            recover(&mut c.facts, &pristine);
+            assert_kept(&c.facts, &job, &ctx);
+            // 啟用（或切換）策略：預留後的啟用序號較新。
+            let mut activation = policy_selection();
+            activation.activated_seq = Seq(c.facts.observed_seq.0 + 100);
+            c.facts.scheduling = Some(activation);
+            let outcome = reconcile_pending_ready(
+                &c.facts,
+                &actions(&c.facts),
+                &actions(&capacity_neutral_facts(&c.facts)),
+            );
+            assert_eq!(outcome.supersede, vec![job.clone()], "{ctx}");
+            assert_eq!(outcome.dispatch.len(), 1, "{ctx}");
+            assert_eq!(outcome.dispatch[0].agent_model, m1(), "{ctx}");
+        }
+    }
+}
+
+#[test]
+fn only_the_original_model_authorized_waits_for_recovery_without_it_being_reassigned() {
+    for policy in [false, true] {
+        for scn in ALL {
+            let ctx = ctx(scn, policy);
+            let mut c = fixture(scn, policy);
+            let pristine = c.facts.scheduling.clone();
+            c.facts.authorization.allowed_agent_models = vec![m1()];
+            c.facts.resources.subscriptions = vec![subscription(m1(), 0)];
+            let actions = actions(&c.facts);
+            assert!(
+                actions.iter().any(|a| matches!(
+                    a,
+                    NextAction::Blocked {
+                        reason: BlockedReason::NoEligibleAgentModel
+                    }
+                )),
+                "{ctx}: {actions:?}"
+            );
+            assert!(build_readies(&c.facts).is_empty(), "{ctx}");
+            c.facts.resources.subscriptions = vec![subscription(m1(), 90)];
+            c.facts.scheduling = pristine;
+            assert_eq!(only_ready(&c.facts, &ctx).agent_model, m1(), "{ctx}");
+        }
+    }
+}
+
+fn allow_pi(facts: &mut ClaimFacts, budget: u64) {
+    facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+    facts.resources.api_budget_remaining = Units(budget);
+    facts.resources.provider_of_model.insert(
+        pi_model(),
+        thala_domain::measurement::ProviderClassKind::Unclassified,
+    );
+}
+
+#[test]
+fn original_pi_model_is_kept_with_api_budget_and_reassigned_without() {
+    for policy in [false, true] {
+        for scn in [Scn::Unit, Scn::Review, Scn::Integration] {
+            let ctx = ctx(scn, policy);
+            let mut c = fixture(scn, policy);
+            c.facts.authorization.allowed_agent_models = vec![other(), pi_model()];
+            c.facts.resources.subscriptions = vec![subscription(other(), 80)];
+            c.facts
+                .jobs
+                .iter_mut()
+                .find(|j| j.r#ref == scn.origin())
+                .unwrap()
+                .agent_model = pi_model();
+            allow_pi(&mut c.facts, 100);
+            let ready = only_ready(&c.facts, &ctx);
+            assert_eq!(ready.agent_model, pi_model(), "{ctx} 有預算");
+            let job = reserve(&mut c.facts, &ready, "pi");
+            assert_kept_both(&mut c.facts, &job, &ctx);
+            let mut zero = fixture(scn, policy);
+            zero.facts.authorization.allowed_agent_models = vec![other(), pi_model()];
+            zero.facts.resources.subscriptions = vec![subscription(other(), 80)];
+            zero.facts
+                .jobs
+                .iter_mut()
+                .find(|j| j.r#ref == scn.origin())
+                .unwrap()
+                .agent_model = pi_model();
+            allow_pi(&mut zero.facts, 0);
+            assert_eq!(
+                trace_reason(&zero.facts),
+                Some(ProduceReason::Reassign),
+                "{ctx}"
+            );
+            assert_eq!(
+                only_ready(&zero.facts, &ctx).agent_model,
+                other(),
+                "{ctx} 預算 0"
+            );
+        }
+    }
+}
+
+// ---- (f) 沒有原 job：仍照一般選模 ----
+
+#[test]
+fn conflict_without_resolution_and_child_output_use_ordinary_selection() {
+    for policy in [false, true] {
+        // 還沒有解法的衝突。
+        let mut facts = ClaimFactsBuilder::new("repair-keep")
+            .accepted_candidate("tree", "T0")
+            .build();
+        configure(&mut facts, policy);
+        facts
+            .jobs
+            .iter_mut()
+            .find(|j| j.r#ref.job == JobId::from("job-build-1"))
+            .unwrap()
+            .agent_model = m1();
+        let source = facts.candidates[0].clone();
+        let ship = ship_for(&facts, &source, true);
+        facts.ship_candidates.push(ship);
+        let ctx = format!("未解的衝突 policy={policy}");
+        assert_eq!(trace_reason(&facts), Some(ProduceReason::Initial), "{ctx}");
+        assert_eq!(only_ready(&facts, &ctx).agent_model, other(), "{ctx}");
+        // 子 claim 產生的 candidate 被退回。
+        let mut child = fixture(Scn::Unit, policy).facts;
+        child.candidates[0].lineage.origin = CandidateOrigin::ChildOutput(ClaimId::from("child"));
+        child.candidates[0].accepted.as_mut().unwrap().by_job = None;
+        let ctx = format!("子 claim policy={policy}");
+        assert_eq!(trace_reason(&child), Some(ProduceReason::Initial), "{ctx}");
+        assert_eq!(only_ready(&child, &ctx).agent_model, other(), "{ctx}");
     }
 }

@@ -234,6 +234,7 @@ fn review_reassign_keeps_model_after_reservation() {
         FailureClass::ModelMismatch,
         FailureClass::WeeklyQuotaLow,
         FailureClass::WeeklyQuotaExhausted,
+        FailureClass::Capacity,
     ] {
         for policy in [false, true] {
             for quota in [0, 80] {
@@ -701,5 +702,384 @@ fn repeated_unavailable_exhausts_retry_limit() {
                 .iter()
                 .any(|a| matches!(a, NextAction::ReadyJob(r) if r.stage == stage_id)));
         }
+    }
+}
+
+// ---- 原因固定的 planner（沒有 plan／plan 過期）：選模依最新失敗，producer 的原因不變 ----
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PlanState {
+    Missing,
+    Stale,
+}
+
+fn planner_models() -> (AgentModel, AgentModel) {
+    (
+        model("codex", "gpt-6.1-sol"),
+        model("claude", "claude-opus-5-5"),
+    )
+}
+
+/// planner 已有一次以 `failure` 失敗的 attempt 1（模型為 `previous`）。
+fn failed_planner_facts(
+    plan_state: PlanState,
+    policy: bool,
+    allowed: Vec<AgentModel>,
+    previous: &AgentModel,
+    failure: Option<thala_domain::job::FailureClass>,
+    quotas: &[(AgentModel, u8)],
+) -> thala_domain::facts::ClaimFacts {
+    use std::collections::BTreeMap;
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::{BudgetId, JobId, ReservationId};
+    use thala_domain::job::{
+        InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
+        RuntimeEnvelope, Shell,
+    };
+    let mut facts = ClaimFactsBuilder::new("planner-fixed").build();
+    let skill_list_digest = facts.plan.as_ref().unwrap().skill_list_digest;
+    match plan_state {
+        PlanState::Missing => {
+            facts.plan = None;
+            facts.decisions.clear();
+        }
+        PlanState::Stale => {
+            facts.plan.as_mut().unwrap().spec_version += 1;
+        }
+    }
+    facts.scheduling = if policy { setup().scheduling } else { None };
+    facts.authorization.independence = thala_domain::authorization::IndependenceRequirement::None;
+    facts.authorization.allowed_agent_models = allowed.clone();
+    facts.authorization.retry_limit = 3;
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    for agent_model in allowed {
+        let remaining = quotas
+            .iter()
+            .find(|(m, _)| *m == agent_model)
+            .map_or(80, |(_, q)| *q);
+        facts
+            .resources
+            .subscriptions
+            .push(thala_domain::resource::SubscriptionAvailability {
+                subscription: agent_model.harness.clone(),
+                agent_model,
+                weekly_remaining_pct: Some(remaining),
+                five_hour_exhausted: false,
+                rate_limited_retry_after_secs: None,
+                credential_ok: true,
+                cli_present: true,
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                observed_unix: None,
+                valid_until_unix: None,
+                weekly_observed_unix: None,
+                five_hour_observed_unix: None,
+            });
+    }
+    let Some(failure) = failure else {
+        return facts;
+    };
+    let stage = thala_domain::next_step::stage_for_ready_job(&facts, &StageId::from("planning"))
+        .expect("planner stage");
+    let input = InputManifest {
+        skill_list_digest,
+        required_skill_digests: BTreeSet::new(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+        child_inputs: BTreeMap::new(),
+    };
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: facts.current_runtime_instance_id.clone(),
+        pid: 100,
+        process_start_time: 10,
+        process_group_id: 100,
+        nonce: "failed-planner".into(),
+    };
+    let job_ref = JobRef {
+        job: JobId::from("failed-planner"),
+        attempt: 1,
+    };
+    facts.jobs.push(Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: stage.persona,
+        agent_model: previous.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: stage.contract_digest(),
+        input: input.clone(),
+        reservation: ReservationId::from("failed-planner-reservation"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(envelope.clone()),
+        current: true,
+    });
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job_ref,
+            stage_contract_digest: stage.contract_digest(),
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: envelope.runtime_instance_id,
+            resolved_agent_model: previous.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Failed(failure),
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 1),
+        terminal_exit: None,
+    });
+    facts
+}
+
+struct PlannerStep {
+    ready: Option<thala_domain::next_step::ReadyJob>,
+    actions: Vec<thala_domain::next_step::NextAction>,
+    reason: thala_domain::next_step::ProduceReason,
+    authorized_reason: thala_domain::next_step::ProduceReason,
+}
+
+fn planner_step(facts: &thala_domain::facts::ClaimFacts) -> PlannerStep {
+    use thala_domain::next_step::{
+        derive_next_step, AuthorizedProducer, Derivation, NextAction, ProduceReason, Producer,
+    };
+    use thala_testkit::builders::facts_git_for_test;
+    let planning = StageId::from("planning");
+    let Derivation::Continue(step) = derive_next_step(
+        facts,
+        &facts_git_for_test(facts),
+        &thala_domain::ports::DeterministicFallback,
+    ) else {
+        panic!("claim closed")
+    };
+    let reason = step
+        .trace
+        .producers
+        .iter()
+        .find_map(|p| match p {
+            Producer::Stage { stage, reason, .. } if *stage == planning => Some(reason.clone()),
+            _ => None,
+        })
+        .unwrap_or(ProduceReason::Initial);
+    let authorized_reason = step
+        .trace
+        .authorized
+        .iter()
+        .find_map(|p| match p {
+            AuthorizedProducer::Stage { stage, reason, .. } if *stage == planning => {
+                Some(reason.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or(ProduceReason::Initial);
+    let ready = step.actions().iter().find_map(|a| match a {
+        NextAction::ReadyJob(r) if r.stage == planning => Some(r.clone()),
+        _ => None,
+    });
+    PlannerStep {
+        ready,
+        actions: step.actions().to_vec(),
+        reason,
+        authorized_reason,
+    }
+}
+
+#[test]
+fn fixed_reason_planner_reassigns_after_infrastructure_failure() {
+    use thala_domain::job::FailureClass;
+    use thala_domain::next_step::ProduceReason;
+    let (sol, opus) = planner_models();
+    for plan_state in [PlanState::Missing, PlanState::Stale] {
+        for policy in [false, true] {
+            let allowed = vec![sol.clone(), opus.clone()];
+            let baseline = planner_step(&failed_planner_facts(
+                plan_state,
+                policy,
+                allowed.clone(),
+                &sol,
+                None,
+                &[],
+            ));
+            for failure in [
+                FailureClass::ModelUnavailable,
+                FailureClass::WeeklyQuotaExhausted,
+                FailureClass::Capacity,
+            ] {
+                let facts = failed_planner_facts(
+                    plan_state,
+                    policy,
+                    allowed.clone(),
+                    &sol,
+                    Some(failure),
+                    &[],
+                );
+                let step = planner_step(&facts);
+                let ready = step.ready.clone().unwrap_or_else(|| {
+                    panic!("{plan_state:?} {policy} {failure:?}: {:?}", step.actions)
+                });
+                assert_eq!(
+                    ready.agent_model, opus,
+                    "{plan_state:?} {policy} {failure:?}"
+                );
+                assert_eq!(ready.attempt, 2);
+                // producer 的原因與輸入不變。
+                assert_eq!(step.reason, baseline.reason);
+                assert_eq!(step.authorized_reason, baseline.authorized_reason);
+                assert_eq!(step.reason, ProduceReason::Initial);
+            }
+        }
+    }
+}
+
+#[test]
+fn fixed_reason_planner_keeps_model_after_semantic_failure() {
+    use thala_domain::job::FailureClass;
+    let (sol, opus) = planner_models();
+    for plan_state in [PlanState::Missing, PlanState::Stale] {
+        for policy in [false, true] {
+            // 沒有失敗時第一個授權模型（沒有策略）或策略排序的第一名會被選；失敗的是另一個。
+            for previous in [&sol, &opus] {
+                let mut allowed = vec![sol.clone(), opus.clone()];
+                let other = if previous == &sol { &opus } else { &sol };
+                if previous == &opus {
+                    // 原模型排在後面：沒有該失敗時選另一個。
+                    let baseline = planner_step(&failed_planner_facts(
+                        plan_state,
+                        policy,
+                        allowed.clone(),
+                        previous,
+                        None,
+                        &[],
+                    ));
+                    if !policy {
+                        assert_eq!(baseline.ready.unwrap().agent_model, *other);
+                    }
+                } else if !policy {
+                    allowed.reverse();
+                }
+                for failure in [FailureClass::Unknown, FailureClass::OutputInvalid] {
+                    let facts = failed_planner_facts(
+                        plan_state,
+                        policy,
+                        allowed.clone(),
+                        previous,
+                        Some(failure),
+                        &[],
+                    );
+                    let step = planner_step(&facts);
+                    let ready = step
+                        .ready
+                        .unwrap_or_else(|| panic!("{plan_state:?} {policy}: {:?}", step.actions));
+                    assert_eq!(
+                        ready.agent_model, *previous,
+                        "{plan_state:?} {policy} {failure:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fixed_reason_planner_without_other_model_keeps_original() {
+    use thala_domain::job::FailureClass;
+    use thala_domain::next_step::{BlockedReason, NextAction};
+    let (sol, opus) = planner_models();
+    for plan_state in [PlanState::Missing, PlanState::Stale] {
+        for policy in [false, true] {
+            // 只授權失敗的模型：額度為 0 時沒有可用模型，恢復後仍派同一個。
+            let only = vec![sol.clone()];
+            let exhausted = failed_planner_facts(
+                plan_state,
+                policy,
+                only.clone(),
+                &sol,
+                Some(FailureClass::WeeklyQuotaExhausted),
+                &[(sol.clone(), 0)],
+            );
+            let step = planner_step(&exhausted);
+            assert!(step.ready.is_none());
+            assert!(
+                step.actions.iter().any(|a| matches!(
+                    a,
+                    NextAction::Blocked {
+                        reason: BlockedReason::NoEligibleAgentModel
+                    }
+                )),
+                "{plan_state:?} {policy}: {:?}",
+                step.actions
+            );
+            for failure in [
+                FailureClass::WeeklyQuotaExhausted,
+                FailureClass::ModelUnavailable,
+                FailureClass::Capacity,
+            ] {
+                let facts = failed_planner_facts(
+                    plan_state,
+                    policy,
+                    only.clone(),
+                    &sol,
+                    Some(failure),
+                    &[],
+                );
+                let ready = planner_step(&facts).ready.expect("沿用原模型");
+                assert_eq!(ready.agent_model, sol);
+            }
+            // 另一個授權模型不能接（沒有 API 預算的 pi）時仍派原模型。
+            let api = model("pi", "claude-sonnet-5-5");
+            let facts = failed_planner_facts(
+                plan_state,
+                policy,
+                vec![sol.clone(), api],
+                &sol,
+                Some(FailureClass::ModelUnavailable),
+                &[],
+            );
+            assert_eq!(planner_step(&facts).ready.expect("原模型").agent_model, sol);
+            let _ = &opus;
+        }
+    }
+}
+
+#[test]
+fn fixed_reason_planner_capacity_waits_when_other_subscription_is_full() {
+    use thala_domain::job::FailureClass;
+    use thala_domain::next_step::{NextAction, WaitingCondition};
+    let (sol, opus) = planner_models();
+    for policy in [false, true] {
+        let mut facts = failed_planner_facts(
+            PlanState::Missing,
+            policy,
+            vec![sol.clone(), opus.clone()],
+            &sol,
+            Some(FailureClass::Capacity),
+            &[],
+        );
+        facts
+            .resources
+            .running_jobs_per_subscription
+            .insert(opus.harness.clone(), 10);
+        let step = planner_step(&facts);
+        assert!(step.ready.is_none(), "{policy}: {:?}", step.actions);
+        assert!(step
+            .actions
+            .iter()
+            .any(|a| matches!(a, NextAction::Waiting(WaitingCondition::AgentCapacity))));
+        facts.resources.running_jobs_per_subscription.clear();
+        assert_eq!(
+            step.authorized_reason,
+            planner_step(&facts).authorized_reason
+        );
+        assert_eq!(planner_step(&facts).ready.unwrap().agent_model, opus);
     }
 }

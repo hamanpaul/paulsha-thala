@@ -16,11 +16,93 @@ use thala_domain::snapshot::SnapshotBody;
 const RUNTIME_INSTANCE: &str = "ri-wp12b-cleanup";
 const TICKS_AFTER_REASSIGN: usize = 10;
 
-fn claude_model() -> thala_domain::authorization::AgentModel {
+/// 改派的 claude 模型：策略中只有 claude-opus-5-5 能當 planner，builder 用 claude-haiku-5-5。
+fn claude_model(
+    persona: thala_domain::persona::Persona,
+) -> thala_domain::authorization::AgentModel {
     thala_domain::authorization::AgentModel {
         harness: "claude".into(),
-        model: "claude-haiku-5-5".into(),
+        model: if persona == thala_domain::persona::Persona::Planner {
+            "claude-opus-5-5"
+        } else {
+            "claude-haiku-5-5"
+        }
+        .into(),
     }
+}
+
+type Fixture = (
+    common::TestRuntime,
+    thala_daemon::config::DaemonConfig,
+    thala_store::connection::StoreConnectionReceipt,
+    Job,
+);
+
+/// 沒有 plan 的 planner job：原因固定為 Initial 的 stage（驗收 g 的 planner 輪）。
+fn ready_planner_fixture() -> Fixture {
+    use thala_domain::ids::StageId;
+    use thala_domain::job::RuntimeInstanceSource;
+    use thala_testkit::builders::ClaimFactsBuilder;
+    let runtime = common::TestRuntime::new().expect("isolated runtime");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write scenario");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .expect("fake harness environment"),
+    );
+    let git = thala_git::cli::GitCli::open(runtime.repo_dir.clone()).expect("open repo");
+    let head = git
+        .head_commit(&runtime.repo_dir)
+        .expect("read HEAD")
+        .expect("initial commit");
+    let mut facts = ClaimFactsBuilder::new("claim-m6-planner").build();
+    facts.plan = None;
+    facts.authorization.same_uid_opt_in = true;
+    facts.merge_queue.current_tip = head.clone();
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes Codex")
+        .model
+        .clone();
+    let observed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time after epoch")
+        .as_secs();
+    let stage =
+        thala_domain::next_step::stage_for_ready_job(&facts, &StageId::from(StageId::PLANNING))
+            .expect("bootstrap planner stage");
+    let connection = common::launch::open_test_store(&runtime).expect("open store");
+    let job = common::launch::install_ready_planner_fixture(
+        &connection,
+        &mut facts,
+        stage,
+        discovery(
+            HarnessKind::Codex,
+            &[model.as_str()],
+            "fake-codex",
+            observed,
+        ),
+    )
+    .expect("install planner fixture");
+    thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        RUNTIME_INSTANCE,
+        1_800_000_000,
+    )
+    .expect("record runtime instance");
+    (runtime, config, connection, job)
 }
 
 fn wait_until<T>(what: &str, timeout: Duration, mut probe: impl FnMut() -> Option<T>) -> T {
@@ -56,7 +138,29 @@ fn discovery(
 }
 
 fn run_case(stderr: &str, expected_failure: &str, with_policy: bool) {
-    let (runtime, mut config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    run_fixture_case(
+        common::worktree_cleanup::ready_builder_fixture(),
+        stderr,
+        expected_failure,
+        with_policy,
+    );
+}
+
+fn run_planner_case(stderr: &str, expected_failure: &str, with_policy: bool) {
+    run_fixture_case(
+        ready_planner_fixture(),
+        stderr,
+        expected_failure,
+        with_policy,
+    );
+}
+
+fn run_fixture_case(
+    (runtime, mut config, connection, job): Fixture,
+    stderr: &str,
+    expected_failure: &str,
+    with_policy: bool,
+) {
     config.tick_interval_ms = 10;
     let failed_model = job.agent_model.clone();
     let scenario = runtime
@@ -80,8 +184,13 @@ fn run_case(stderr: &str, expected_failure: &str, with_policy: bool) {
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).expect("load facts");
     let mut authorization = facts.authorization.clone();
     authorization.version += 1;
-    if !authorization.allowed_agent_models.contains(&claude_model()) {
-        authorization.allowed_agent_models.push(claude_model());
+    if !authorization
+        .allowed_agent_models
+        .contains(&claude_model(job.persona))
+    {
+        authorization
+            .allowed_agent_models
+            .push(claude_model(job.persona));
     }
     thala_store::write::insert_authorization(&connection, &job.claim, &authorization)
         .expect("insert revised authorization");
@@ -92,7 +201,7 @@ fn run_case(stderr: &str, expected_failure: &str, with_policy: bool) {
     let capability = SnapshotBody::AgentCapability {
         available: vec![
             failed_model.clone(),
-            claude_model(),
+            claude_model(job.persona),
             thala_domain::authorization::AgentModel {
                 harness: "claude".into(),
                 model: "haiku".into(),
@@ -107,7 +216,7 @@ fn run_case(stderr: &str, expected_failure: &str, with_policy: bool) {
             ),
             discovery(
                 HarnessKind::Claude,
-                &["claude-haiku-5-5", "haiku"],
+                &[claude_model(job.persona).model.as_str(), "haiku"],
                 "fake-claude",
                 observed,
             ),
@@ -236,4 +345,44 @@ fn weekly_quota_exhausted_without_policy_keeps_reassigned_job() {
 #[test]
 fn weekly_quota_exhausted_with_policy_keeps_reassigned_job() {
     run_case("weekly quota exhausted", "weekly_quota_exhausted", true);
+}
+
+#[test]
+fn capacity_without_policy_keeps_reassigned_job() {
+    run_case("capacity unavailable", "capacity", false);
+}
+
+#[test]
+fn capacity_with_policy_keeps_reassigned_job() {
+    run_case("capacity unavailable", "capacity", true);
+}
+
+#[test]
+fn planner_model_unavailable_without_policy_keeps_reassigned_job() {
+    run_planner_case("model unavailable", "model_unavailable", false);
+}
+
+#[test]
+fn planner_model_unavailable_with_policy_keeps_reassigned_job() {
+    run_planner_case("model unavailable", "model_unavailable", true);
+}
+
+#[test]
+fn planner_weekly_quota_exhausted_without_policy_keeps_reassigned_job() {
+    run_planner_case("weekly quota exhausted", "weekly_quota_exhausted", false);
+}
+
+#[test]
+fn planner_weekly_quota_exhausted_with_policy_keeps_reassigned_job() {
+    run_planner_case("weekly quota exhausted", "weekly_quota_exhausted", true);
+}
+
+#[test]
+fn planner_capacity_without_policy_keeps_reassigned_job() {
+    run_planner_case("capacity unavailable", "capacity", false);
+}
+
+#[test]
+fn planner_capacity_with_policy_keeps_reassigned_job() {
+    run_planner_case("capacity unavailable", "capacity", true);
 }

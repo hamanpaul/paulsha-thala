@@ -615,13 +615,18 @@ D6 的恢復應綁定憑證更新。可沿用既有 fingerprint 與重新 discov
 
 不得讓自動還原覆蓋 owner 後來的授權。
 
-授權可選填 `expiry`，形狀為 `{"expires_at_unix":1800000000,"restore":{"version":1}}`；子授權的到期時間等於父授權，且 `restore` 為 `"with_parent"`。啟動中 attempt 的處理完成前，store 拒絕帶有 `expiry` 的授權。
+授權可選填 `expiry`，形狀為 `{"expires_at_unix":1800000000,"restore":{"version":1}}`；子授權的到期時間等於父授權，且 `restore` 為 `"with_parent"`。送件與修訂的檢查完成前，store 拒絕帶有 `expiry` 的授權。
 
 每輪處理 claim 前查詢到期授權，並在 immediate 交易內重新確認到期與處理狀態。最新版本仍為到期版本時寫入還原版本，否則只記錄略過事件；重送不寫入。還原會在同一交易中收窄未結案子授權，並為父與各子版本記錄事件，再通知父 claim。事件記錄到期版本、還原來源或父 claim 與父版本，事件授權版本為寫入後生效的版本，時間使用本輪時間。
 
 事件的 reason 固定為 `authorization_expired`，input digest 由固定字串、事件所屬 claim 與其到期版本計算；job、successor、policy digest 與 profile 均為空。
 
 既有取消入口已依下列條件改寫（`cancel_targets`，授權收緊理由）：最新授權要求取消，而且預留時凍結的版本（或其後最近一次明確修訂）或最近的父版本也要求取消時才取消；版本來源由 store 載入的 `authorization_revisions` 提供，清單為空或找不到預留序號時只看最新授權。Core 寫入的版本（到期還原、核准子 claim 時補 allowance、父授權收窄子 claim）不算明確修訂；還原後 owner 寫入與還原版本相同的內容，即為明確撤銷，仍會取消。子授權永不放寬，還原後不再含暫時加入的模型，所以子 claim 另看父 claim 最近的明確修訂，直接修訂子 claim 仍是明確版本，不被父版本抵銷。
+
+還原與啟動的處理依 job 所處階段而不同：
+- 已預留、未啟動：有啟用策略時，還原版本的序號晚於預留，既有的 `AuthorizationRevised` 在同一交易重選；沒有策略時，綁定改變走既有的取代再派工，原綁定仍允許就保留。啟動前清除 launch pending 後也回到這個狀態。
+- 啟動中（launch pending）：Core 以預留時凍結的版本（`launching_frozen_revision`，與取消判定共用同一份版本取法）重新推導綁定；綁定相同就保留，因此自動還原不會取代啟動中的 job。綁定真的改變（owner 明確修訂、登入失效等）時仍照原規則取代。
+- 到期而未還原（Core 停止或還原失敗）：`launch_recheck_for` 在準備任何目錄之前就因最新授權到期而拒絕，`begin_launch` 以系統時鐘再檢查一次作為最後防線；有還原紀錄時 `begin_launch` 另核對模型名單，沒有還原紀錄時不看名單。
 
 處理規則：
 

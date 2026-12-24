@@ -147,7 +147,7 @@ fn review_reassign_keeps_model_after_reservation() {
         for policy in [false, true] {
             for quota in [0, 80] {
                 for stage in ["build", "review"] {
-                    check_review(stage, failure, policy, quota);
+                    check_review(stage, failure, policy, quota, false);
                 }
             }
         }
@@ -159,6 +159,7 @@ fn check_review(
     failure: thala_domain::job::FailureClass,
     policy: bool,
     quota: u8,
+    pi: bool,
 ) {
     use thala_domain::budget::{LedgerEntry, LedgerKind};
     use thala_domain::ids::{JobId, LedgerEntryId, ReservationId};
@@ -172,7 +173,21 @@ fn check_review(
     if !policy {
         facts.scheduling = None;
     }
+    if pi {
+        let api = model("pi", "claude-sonnet-5-5");
+        facts.authorization.allowed_agent_models = vec![previous.clone(), api.clone()];
+        facts.authorization.api_fallback =
+            thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions;
+        facts.resources.api_budget_remaining = thala_domain::budget::Units(100);
+        facts.resources.provider_of_model.insert(
+            api,
+            thala_domain::measurement::ProviderClassKind::Unclassified,
+        );
+    }
     for agent_model in facts.authorization.allowed_agent_models.clone() {
+        if agent_model.harness == "pi" {
+            continue;
+        }
         let remaining = if agent_model == previous { quota } else { 80 };
         facts
             .resources
@@ -240,6 +255,9 @@ fn check_review(
     };
     assert_eq!(initial.attempt, 2);
     assert_ne!(initial.agent_model, previous);
+    if pi {
+        assert_eq!(initial.agent_model, model("pi", "claude-sonnet-5-5"));
+    }
     let job_ref = JobRef {
         job: JobId::from("reserved"),
         attempt: initial.attempt,
@@ -280,6 +298,17 @@ fn check_review(
         Derivation::Continue(step) => step.actions().to_vec(),
         _ => panic!("claim closed"),
     };
+    if pi {
+        let outcome = reconcile_pending_ready(
+            &facts,
+            &actions(&facts),
+            &actions(&capacity_neutral_facts(&facts)),
+        );
+        assert_eq!(outcome.keep_pending, vec![job_ref]);
+        assert!(outcome.supersede.is_empty());
+        assert!(outcome.dispatch.is_empty());
+        return;
+    }
     // 改派模型的語意失敗應繼續沿用該模型，並指向該次失敗。
     for semantic_failure in [
         thala_domain::job::FailureClass::Unknown,
@@ -466,5 +495,18 @@ fn check_review(
         assert_eq!(outcome.keep_pending, vec![next_ref]);
         assert!(outcome.supersede.is_empty());
         assert!(outcome.dispatch.is_empty());
+    }
+}
+
+#[test]
+fn subscription_failure_reassigns_to_pi() {
+    for policy in [false, true] {
+        check_review(
+            "build",
+            thala_domain::job::FailureClass::ModelUnavailable,
+            policy,
+            80,
+            true,
+        );
     }
 }

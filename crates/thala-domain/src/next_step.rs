@@ -5119,7 +5119,7 @@ fn find_producers_inner(
                 producers.push(Producer::Stage {
                     stage: stage.id.clone(),
                     input: StageInput::ShipCandidate,
-                    reason: ProduceReason::Initial,
+                    reason: repair_reason(facts, &reviewer_evidence.id, ProduceReason::Initial),
                 });
             }
             return (
@@ -5532,7 +5532,8 @@ pub(crate) fn apply_authorization(
                     ));
                     continue;
                 }
-                let selection_reason = model_selection_reason(facts, &stage_definition, &reason);
+                let selection = model_selection_reason(facts, &stage_definition, &reason);
+                let selection_reason = selection.reason.clone();
                 let semantic_model = match &selection_reason {
                     ProduceReason::SemanticRepair { failed_attempt } => facts
                         .jobs
@@ -5541,11 +5542,7 @@ pub(crate) fn apply_authorization(
                         .map(|job| job.agent_model.clone()),
                     _ => None,
                 };
-                let reassign_from = if selection_reason == ProduceReason::Reassign {
-                    reassign_excluded_model(facts, &stage_definition).cloned()
-                } else {
-                    None
-                };
+                let reassign_from = selection.reassign_from.clone();
                 if !local_gate_stage {
                     let mut candidates = Vec::new();
                     let mut excluded = Vec::new();
@@ -5554,28 +5551,34 @@ pub(crate) fn apply_authorization(
                             continue;
                         }
                         let exclusion = if reassign_from.as_ref() == Some(model) {
-                            Some("Reassign：排除前次模型")
+                            Some(reassign_exclusion_text(selection.why))
                         } else if semantic_model
                             .as_ref()
                             .is_some_and(|previous| previous != model)
                         {
-                            Some("SemanticRepair：沿用前次模型")
+                            Some("SemanticRepair：沿用前次模型".to_owned())
                         } else if let Some(tier_reason) = m5_tier_exclusion(
                             facts,
                             reconciled.current_source.as_ref(),
                             &stage_definition,
                             model,
                         ) {
-                            Some(tier_reason)
+                            Some(tier_reason.to_owned())
                         } else if !model_independent(facts, reconciled, &stage_definition, model) {
-                            Some("未滿足獨立性要求")
+                            Some("未滿足獨立性要求".to_owned())
                         } else {
                             None
                         };
                         if let Some(reason) = exclusion {
-                            excluded.push((model.clone(), reason.to_owned()));
+                            excluded.push((model.clone(), reason));
                         } else {
                             candidates.push(model.clone());
+                        }
+                    }
+                    // 退回改派：原模型被停用或移出授權時不在上面的迴圈內，仍要記下它與不能用的原因。
+                    if let (Some(from), Some(why)) = (&reassign_from, selection.why) {
+                        if !excluded.iter().any(|(model, _)| model == from) {
+                            excluded.push((from.clone(), reassign_exclusion_text(Some(why))));
                         }
                     }
                     let mut context = crate::resource::fallback_trace_with_demand(
@@ -5591,11 +5594,12 @@ pub(crate) fn apply_authorization(
                     if selection_reason != ProduceReason::AlreadyRunning {
                         if let (Some(policy), Some((candidates, unauthorized))) = (
                             facts.scheduling.as_ref(),
-                            scheduling_candidates(
+                            scheduling_candidates_from(
                                 facts,
                                 &stage_definition,
                                 stage_definition.persona,
                                 &selection_reason,
+                                reassign_from.as_ref(),
                             ),
                         ) {
                             let inputs = candidates.iter().filter(|candidate| candidate.reasons.iter().all(|reason| matches!(reason.kind, crate::scheduling::SelectionReasonKind::QuotaUnknownGuardNotEvaluated | crate::scheduling::SelectionReasonKind::RateLimited)))
@@ -5642,12 +5646,15 @@ pub(crate) fn apply_authorization(
                 let frozen_model = if local_gate_stage {
                     None
                 } else {
-                    frozen_ready_model(
-                        facts,
-                        &stage_definition,
-                        stage_definition.persona,
-                        &selection_reason,
-                    )
+                    selection.keep.clone().or_else(|| {
+                        frozen_ready_model(
+                            facts,
+                            &stage_definition,
+                            stage_definition.persona,
+                            &selection_reason,
+                            reassign_from.as_ref(),
+                        )
+                    })
                 };
                 let mut eligible = if local_gate_stage {
                     vec![AgentModel::local_gate()]
@@ -5676,11 +5683,12 @@ pub(crate) fn apply_authorization(
                     && frozen_model.is_none()
                     && selection_reason != ProduceReason::AlreadyRunning
                 {
-                    if let Some((mut candidates, _)) = scheduling_candidates(
+                    if let Some((mut candidates, _)) = scheduling_candidates_from(
                         facts,
                         &stage_definition,
                         stage_definition.persona,
                         &selection_reason,
+                        reassign_from.as_ref(),
                     ) {
                         use crate::scheduling::SelectionReasonKind as Kind;
                         sort_scheduling_candidates(
@@ -5721,11 +5729,12 @@ pub(crate) fn apply_authorization(
                     && !local_gate_stage
                     && selection_reason != ProduceReason::AlreadyRunning
                 {
-                    if let Some((mut candidates, _)) = scheduling_candidates(
+                    if let Some((mut candidates, _)) = scheduling_candidates_from(
                         facts,
                         &stage_definition,
                         stage_definition.persona,
                         &selection_reason,
+                        reassign_from.as_ref(),
                     ) {
                         sort_scheduling_candidates(
                             facts,
@@ -6168,7 +6177,9 @@ pub(crate) fn schedule_resources(
                 }
                 let reason_stage = plan_review::stage_definition(facts, &stage)
                     .unwrap_or_else(|| bootstrap_stage(stage.clone()));
-                let selection_reason = model_selection_reason(facts, &reason_stage, &reason);
+                let selection = model_selection_reason(facts, &reason_stage, &reason);
+                let selection_reason = selection.reason.clone();
+                let reassign_from = selection.reassign_from.as_ref();
                 let gate_stage = agent_model == AgentModel::local_gate();
                 let policy = facts
                     .scheduling
@@ -6179,7 +6190,18 @@ pub(crate) fn schedule_resources(
                     let stage_definition = plan_review::stage_definition(facts, &stage)
                         .unwrap_or_else(|| bootstrap_stage(stage.clone()));
                     let persona = stage_persona(facts, &stage);
-                    if frozen_ready_model(facts, &stage_definition, persona, &selection_reason)
+                    if selection
+                        .keep
+                        .clone()
+                        .or_else(|| {
+                            frozen_ready_model(
+                                facts,
+                                &stage_definition,
+                                persona,
+                                &selection_reason,
+                                reassign_from,
+                            )
+                        })
                         .as_ref()
                         == Some(&agent_model)
                     {
@@ -6287,11 +6309,12 @@ pub(crate) fn schedule_resources(
                             if matches!(&selection_reason, ProduceReason::SemanticRepair { .. }) {
                                 None
                             } else if policy.is_some() {
-                                scheduling_candidates(
+                                scheduling_candidates_from(
                                     facts,
                                     &stage_definition,
                                     persona,
                                     &selection_reason,
+                                    reassign_from,
                                 )
                                 .and_then(|(mut candidates, _)| {
                                     sort_scheduling_candidates(
@@ -7916,6 +7939,78 @@ fn m5_actual_limit_hook(
     (global, per_subscription, provider.zip(per_provider))
 }
 
+/// 退回：失敗 evidence 對應的 candidate 是哪個 builder job 產生的。subject 的 candidate（ship candidate
+/// 取 source）沿 parent 找到第一個 `accepted.by_job` 有值者，且該 job 是 builder。衝突解法因此是解衝突的
+/// job（`candidate_builder_job` 會跳過解法，不能用）；子 claim 或匯入的 candidate 找不到 job。
+fn repair_origin_job(facts: &ClaimFacts, evidence: &EvidenceId) -> Option<JobRef> {
+    let subject = &facts.evidence.iter().find(|e| &e.id == evidence)?.subject;
+    let mut id = match subject {
+        EvidenceSubject::Candidate(id) => id.clone(),
+        EvidenceSubject::ShipCandidate(ship) => facts
+            .ship_candidates
+            .iter()
+            .find(|s| &s.id == ship)?
+            .source
+            .clone(),
+        _ => return None,
+    };
+    let mut seen = BTreeSet::new();
+    loop {
+        if !seen.insert(id.clone()) {
+            return None;
+        }
+        let candidate = facts.candidates.iter().find(|c| c.id == id)?;
+        if let Some(job) = candidate.accepted.as_ref().and_then(|a| a.by_job.as_ref()) {
+            return facts
+                .jobs
+                .iter()
+                .find(|j| &j.r#ref == job && j.persona == Persona::Builder)
+                .map(|j| j.r#ref.clone());
+        }
+        id = candidate.lineage.parent.clone()?;
+    }
+}
+
+/// 因 gate、審查退回而派 builder 時，Initial、Retry、Resync 改為指向原 job 的 SemanticRepair；
+/// AlreadyRunning、Reassign 與 job 自己失敗的 SemanticRepair 原樣保留。
+fn repair_reason(
+    facts: &ClaimFacts,
+    evidence: &EvidenceId,
+    reason: ProduceReason,
+) -> ProduceReason {
+    if !matches!(
+        reason,
+        ProduceReason::Initial | ProduceReason::Retry | ProduceReason::Resync { .. }
+    ) {
+        return reason;
+    }
+    repair_origin_job(facts, evidence).map_or(reason, |failed_attempt| {
+        ProduceReason::SemanticRepair { failed_attempt }
+    })
+}
+
+/// 選模用：退回（指向已產生 accepted candidate 的 builder job 的 SemanticRepair，或 IntegrationRepair）
+/// 的原 job。直接傳入、指向沒有產生 candidate 的 job 的 SemanticRepair 不算，維持嚴格沿用。
+fn repair_origin(facts: &ClaimFacts, reason: &ProduceReason) -> Option<JobRef> {
+    match reason {
+        ProduceReason::SemanticRepair { failed_attempt } => {
+            let produced = facts.candidates.iter().any(|c| {
+                c.accepted
+                    .as_ref()
+                    .and_then(|a| a.by_job.as_ref())
+                    .is_some_and(|job| job == failed_attempt)
+            });
+            let builder = facts
+                .jobs
+                .iter()
+                .any(|j| &j.r#ref == failed_attempt && j.persona == Persona::Builder);
+            (produced && builder).then(|| failed_attempt.clone())
+        }
+        ProduceReason::IntegrationRepair { evidence } => repair_origin_job(facts, evidence),
+        _ => None,
+    }
+}
+
 fn producers_for_criterion(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
@@ -7962,7 +8057,11 @@ fn producers_for_criterion(
                     return vec![Producer::Stage {
                         stage: stage.id.clone(),
                         input: StageInput::CurrentCandidate,
-                        reason: stage_reason_for_facts(facts, reconciled, &stage.id),
+                        reason: repair_reason(
+                            facts,
+                            evidence,
+                            stage_reason_for_facts(facts, reconciled, &stage.id),
+                        ),
                     }];
                 }
             }
@@ -8248,8 +8347,12 @@ fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureC
 }
 
 // 最大 attempt 可能只是尚無結果的預留 job，不能代表造成本次改派的失敗。
+// 只有最近一次失敗的 recovery() 是 Reassign 才回模型；否則（例如改派的 job 逾時）會排除錯的模型。
 fn reassign_excluded_model<'a>(facts: &'a ClaimFacts, stage: &Stage) -> Option<&'a AgentModel> {
-    let (_, failed) = latest_stage_failure(facts, &stage.id)?;
+    let (class, failed) = latest_stage_failure(facts, &stage.id)?;
+    if class.recovery() != Recovery::Reassign {
+        return None;
+    }
     let failed_model = facts
         .jobs
         .iter()
@@ -8258,43 +8361,209 @@ fn reassign_excluded_model<'a>(facts: &'a ClaimFacts, stage: &Stage) -> Option<&
     // 沒有其他授權模型能接這個 stage 時不排除失敗的模型，否則只會停在 NoEligibleAgentModel。
     // 這裡刻意不看該模型的額度、限流、登入與格數：這些會自行變動，列入後已預留的 job 會被取代
     // （model_independent_for_stage 內的 reviewer 保留檢查會看 reviewer 的額度，沿用不改）。
-    let source = current_source_from_facts(facts);
     let other_can_take = facts
         .authorization
         .allowed_agent_models
         .iter()
-        .any(|model| {
-            model != failed_model
-                && !crate::agent::harness_owner_disabled(facts, &model.harness)
-                && model_independent_for_stage(facts, source.as_ref(), stage, model)
-                && facts.scheduling.as_ref().map_or(true, |policy| {
-                    crate::scheduling::policy_eligibility(policy, stage.persona, model).is_ok()
-                        && !policy.dispatch_disabled_harnesses.contains(&model.harness)
-                })
-                && (model.harness != "pi"
-                    || (facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
-                        && facts.resources.api_budget_remaining.0 > 0))
-        });
+        .any(|model| model != failed_model && model_ineligible(facts, stage, model).is_none());
     other_can_take.then_some(failed_model)
+}
+
+/// 模型不能接這個 stage 的資格原因（owner 停用、獨立性與 tier、策略、停派、pi 的 API 授權與預算）。
+/// 不看額度、限流、登入與格數；`reassign_excluded_model` 與退回的原模型判斷共用。
+fn model_ineligible(facts: &ClaimFacts, stage: &Stage, model: &AgentModel) -> Option<&'static str> {
+    if crate::agent::harness_owner_disabled(facts, &model.harness) {
+        return Some("owner 停用");
+    }
+    let source = current_source_from_facts(facts);
+    if !model_independent_for_stage(facts, source.as_ref(), stage, model) {
+        return Some("tier 或獨立性不允許");
+    }
+    if let Some(policy) = facts.scheduling.as_ref() {
+        if crate::scheduling::policy_eligibility(policy, stage.persona, model).is_err() {
+            return Some("策略不允許");
+        }
+        if policy.dispatch_disabled_harnesses.contains(&model.harness) {
+            return Some("停派");
+        }
+    }
+    if model.harness == "pi"
+        && !(facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
+            && facts.resources.api_budget_remaining.0 > 0)
+    {
+        return Some("pi 沒有 API 授權或預算");
+    }
+    None
+}
+
+/// 退回的原模型不能用的原因；能用回 None。除 `model_ineligible` 外看授權與額度（先忽略限流）：
+/// 週額度過低或用盡、預留下限、守門線、5 小時用盡、登入失效、CLI 不存在。滿格與限流不算。
+fn repair_model_unusable(
+    facts: &ClaimFacts,
+    stage: &Stage,
+    model: &AgentModel,
+) -> Option<&'static str> {
+    if !facts.authorization.allowed_agent_models.contains(model) {
+        return Some("未授權");
+    }
+    if let Some(why) = model_ineligible(facts, stage, model) {
+        return Some(why);
+    }
+    if model.harness == "pi" {
+        return None;
+    }
+    let mut subscription = facts
+        .resources
+        .subscriptions
+        .iter()
+        .find(|s| s.agent_model == *model)?
+        .clone();
+    subscription.rate_limited_retry_after_secs = None;
+    let mut demand = stage_quota_demand(facts, &stage.id, stage.persona);
+    if let Some(policy) = facts.scheduling.as_ref() {
+        demand.max_used_pct = policy.guard_line(&subscription.subscription);
+    }
+    match crate::resource::decide_availability_with_quota_gate(
+        &subscription,
+        &facts.resources.subscription_reservations,
+        &demand,
+    )
+    .0
+    {
+        AvailabilityDecision::SkipToNext => Some("週額度過低、用盡，或低於預留下限、到守門線"),
+        AvailabilityDecision::TemporarilyUnavailable => Some("5 小時額度用盡"),
+        AvailabilityDecision::UnavailableDoctor => Some("登入失效或 CLI 不存在"),
+        _ => None,
+    }
+}
+
+fn reassign_exclusion_text(why: Option<&str>) -> String {
+    match why {
+        Some(why) => format!("Reassign：原模型不能用（{why}）"),
+        None => "Reassign：排除前次模型".to_owned(),
+    }
+}
+
+/// 選模的結果：原因，與改派時要排除的模型、要沿用的已預留模型。
+struct ModelSelection {
+    reason: ProduceReason,
+    reassign_from: Option<AgentModel>,
+    /// 改派後已預留的 job 的模型：原模型恢復後仍沿用。
+    keep: Option<AgentModel>,
+    /// 退回改派時，原模型不能用的原因。
+    why: Option<&'static str>,
+}
+
+impl ModelSelection {
+    fn plain(reason: ProduceReason) -> Self {
+        Self {
+            reason,
+            reassign_from: None,
+            keep: None,
+            why: None,
+        }
+    }
 }
 
 /// 選模用的原因：producer 的原因固定（例如 planner 的 Initial）時，也依最新失敗改派或沿用模型。
 /// 只換選模判斷與選模紀錄；producer、AuthorizedProducer 的 reason 與輸入清單仍用推導的原因。
+/// 最近一次失敗是 Reassign 或 Semantic 時依該失敗；否則退回（見 `repair_origin`）時，原模型能用就沿用
+/// （SemanticRepair 指向原 job），不能用就改派（Reassign，原模型不列入候選）。
 fn model_selection_reason(
     facts: &ClaimFacts,
     stage: &Stage,
     reason: &ProduceReason,
-) -> ProduceReason {
+) -> ModelSelection {
     if *reason == ProduceReason::AlreadyRunning {
-        return reason.clone();
+        return ModelSelection::plain(reason.clone());
     }
     match latest_stage_failure(facts, &stage.id) {
-        Some((class, _)) if class.recovery() == Recovery::Reassign => ProduceReason::Reassign,
-        Some((class, failed_attempt)) if class.recovery() == Recovery::Semantic => {
-            ProduceReason::SemanticRepair { failed_attempt }
+        Some((class, _)) if class.recovery() == Recovery::Reassign => {
+            let reassign_from = reassign_excluded_model(facts, stage).cloned();
+            return ModelSelection {
+                reassign_from,
+                ..ModelSelection::plain(ProduceReason::Reassign)
+            };
         }
-        _ => reason.clone(),
+        Some((class, failed_attempt)) if class.recovery() == Recovery::Semantic => {
+            return ModelSelection::plain(ProduceReason::SemanticRepair { failed_attempt });
+        }
+        _ => {}
     }
+    let Some(origin) = repair_origin(facts, reason) else {
+        return ModelSelection::plain(reason.clone());
+    };
+    let Some(origin_model) = facts
+        .jobs
+        .iter()
+        .find(|job| job.r#ref == origin)
+        .map(|job| job.agent_model.clone())
+    else {
+        return ModelSelection::plain(reason.clone());
+    };
+    // 改派後已預留（含 launch pending）的 job：原模型恢復後仍沿用；它自己不能用，或預留後策略、
+    // 授權改變（ready_reselect_reason）時照既有規則重選。
+    let reserved = facts
+        .jobs
+        .iter()
+        .filter(|job| {
+            job.stage == stage.id
+                && job.current
+                && job.state == JobState::Ready
+                && job.agent_model != AgentModel::local_gate()
+                && job.agent_model != origin_model
+                && crate::job::ready_reselect_reason(facts, job).is_none()
+                && repair_model_unusable(facts, stage, &job.agent_model).is_none()
+        })
+        .min_by(|a, b| {
+            a.r#ref
+                .attempt
+                .cmp(&b.r#ref.attempt)
+                .then_with(|| a.r#ref.cmp(&b.r#ref))
+        });
+    let why = repair_model_unusable(facts, stage, &origin_model);
+    if let Some(job) = reserved {
+        return ModelSelection {
+            reason: ProduceReason::Reassign,
+            reassign_from: Some(origin_model),
+            keep: Some(job.agent_model.clone()),
+            why,
+        };
+    }
+    match why {
+        None => ModelSelection::plain(ProduceReason::SemanticRepair {
+            failed_attempt: origin,
+        }),
+        Some(_) => ModelSelection {
+            reason: ProduceReason::Reassign,
+            reassign_from: Some(origin_model),
+            keep: None,
+            why,
+        },
+    }
+}
+
+/// Core 在 provider 冷卻時要等待而不改派的模型：推導出來的選模原因是退回的 SemanticRepair
+/// （原模型能用、還沒改派）時，原 job 的模型；授權取 `effective_authorization`，與推導一致。
+pub fn repair_kept_model(facts: &ClaimFacts, step: &NextStep) -> Option<AgentModel> {
+    let allowed = &crate::child_claim::effective_authorization(facts).allowed_agent_models;
+    step.selection_traces.values().find_map(|trace| {
+        let Some(ProduceReason::SemanticRepair { failed_attempt }) = &trace.reason else {
+            return None;
+        };
+        repair_origin(
+            facts,
+            &ProduceReason::SemanticRepair {
+                failed_attempt: failed_attempt.clone(),
+            },
+        )?;
+        facts
+            .jobs
+            .iter()
+            .find(|job| &job.r#ref == failed_attempt)
+            .map(|job| job.agent_model.clone())
+            .filter(|model| allowed.contains(model))
+    })
 }
 
 fn stage_failure_recovery(
@@ -8735,6 +9004,24 @@ pub fn scheduling_candidates(
     Vec<SchedulingCandidateRecord>,
     Vec<crate::scheduling::SelectionReasonRecord>,
 )> {
+    let reassign_from = match reason {
+        ProduceReason::Reassign => reassign_excluded_model(facts, stage),
+        _ => None,
+    };
+    scheduling_candidates_from(facts, stage, persona, reason, reassign_from)
+}
+
+/// `reassign_from`：改派時排除的模型（退回改派不是 job 失敗，不能由失敗紀錄推得）。
+fn scheduling_candidates_from(
+    facts: &ClaimFacts,
+    stage: &Stage,
+    persona: Persona,
+    reason: &ProduceReason,
+    reassign_from: Option<&AgentModel>,
+) -> Option<(
+    Vec<SchedulingCandidateRecord>,
+    Vec<crate::scheduling::SelectionReasonRecord>,
+)> {
     use crate::resource::{QuotaGateOutcome, QuotaRefusalKind};
     use crate::scheduling::{
         policy_eligibility, SelectionReasonKind as Kind, SelectionReasonRecord,
@@ -8742,7 +9029,7 @@ pub fn scheduling_candidates(
     let scheduling = facts.scheduling.as_ref()?;
     let reconciled = reconcile_from_facts(facts);
     let previous = match reason {
-        ProduceReason::Reassign => reassign_excluded_model(facts, stage),
+        ProduceReason::Reassign => reassign_from,
         ProduceReason::SemanticRepair { failed_attempt } => facts
             .jobs
             .iter()
@@ -8945,6 +9232,7 @@ fn frozen_ready_model(
     stage: &Stage,
     persona: Persona,
     reason: &ProduceReason,
+    reassign_from: Option<&AgentModel>,
 ) -> Option<AgentModel> {
     use crate::scheduling::SelectionReasonKind as Kind;
     if *reason == ProduceReason::AlreadyRunning {
@@ -8969,7 +9257,7 @@ fn frozen_ready_model(
             && crate::scheduling::policy_eligibility(policy, persona, model).is_ok())
         .then(|| model.clone());
     }
-    let (candidates, _) = scheduling_candidates(facts, stage, persona, reason)?;
+    let (candidates, _) = scheduling_candidates_from(facts, stage, persona, reason, reassign_from)?;
     let candidate = candidates
         .iter()
         .find(|candidate| candidate.agent_model == *model)?;

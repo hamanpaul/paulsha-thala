@@ -359,22 +359,6 @@ fn dispatch_crash_keeps_rotation_and_frozen_binding() {
         "輪替偏向別人後，已預留的 job 仍須凍結"
     );
     let all = current_jobs(&env.connection);
-    for r in env
-        .connection
-        .prepare("SELECT kind, claim_id, detail_json FROM scheduling_events")
-        .unwrap()
-        .query_map([], |r| {
-            Ok(format!(
-                "{:?} {:?} {:?}",
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?
-            ))
-        })
-        .unwrap()
-    {
-        eprintln!("EV {}", r.unwrap());
-    }
     assert_eq!(
         all.iter().map(|job| job.2.as_str()).collect::<Vec<_>>(),
         ["claude", "codex", "claude"]

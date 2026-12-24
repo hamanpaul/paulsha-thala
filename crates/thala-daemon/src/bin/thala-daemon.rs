@@ -3182,6 +3182,7 @@ fn parse_crash_point(name: &str) -> Option<thala_daemon::crash_point::CrashPoint
         "wrapper_terminal_tmp_written" => C::WrapperTerminalTmpWritten,
         "launch_after_sqlite_launch" => C::LaunchAfterSqliteLaunch,
         "core_harvest_before_commit" => C::CoreHarvestBeforeCommit,
+        "core_harvest_after_commit" => C::CoreHarvestAfterCommit,
         "git_after_ref_update_before_result" => C::GitAfterRefUpdateBeforeResult,
         "core_candidate_accepted_before_ref_intent" => C::CoreCandidateAcceptedBeforeRefIntent,
         "worktree_after_ref_persisted_before_deleted" => C::WorktreeAfterRefPersistedBeforeDeleted,

@@ -84,6 +84,13 @@ impl Authorization {
     pub fn content_digest(&self) -> Digest {
         Digest::of(self)
     }
+
+    /// 有 expiry 而且 `expires_at_unix` 不晚於 `now_unix`。
+    pub fn expired_at(&self, now_unix: u64) -> bool {
+        self.expiry
+            .as_ref()
+            .is_some_and(|expiry| expiry.expires_at_unix <= now_unix)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -32,6 +32,9 @@ fn explicit(base: &Authorization, version: u32, models: Vec<AgentModel>) -> Auth
     authorization
 }
 
+// begin_launch 使用系統時鐘，期限放在很遠的未來。
+const EXPIRES_AT: u64 = 4_000_000_000;
+
 fn temporary(
     base: &Authorization,
     version: u32,
@@ -40,7 +43,7 @@ fn temporary(
 ) -> Authorization {
     let mut authorization = explicit(base, version, models);
     authorization.expiry = Some(AuthorizationExpiryRecord {
-        expires_at_unix: 42,
+        expires_at_unix: EXPIRES_AT,
         restore: AuthorizationRestoreKind::Version(restore),
     });
     authorization
@@ -104,7 +107,7 @@ fn restore_marks_sources_and_later_identical_revision_cancels() {
         .contains("authorization_revisions"));
 
     assert_eq!(
-        restore_expired_authorization(&connection, &id, 3, 42).unwrap(),
+        restore_expired_authorization(&connection, &id, 3, EXPIRES_AT).unwrap(),
         AuthorizationRestoreOutcome::Restored(4)
     );
     let after = load_claim_facts(&connection, &id).unwrap();
@@ -143,7 +146,7 @@ fn skipped_expiry_keeps_list_empty_and_later_restore_does_not_lift_revocation() 
     let v3 = explicit(&facts.authorization, 3, vec![model("a")]);
     insert_authorization_version(&connection, &id, 3, &v3).unwrap();
     assert_eq!(
-        restore_expired_authorization(&connection, &id, 2, 42).unwrap(),
+        restore_expired_authorization(&connection, &id, 2, EXPIRES_AT).unwrap(),
         AuthorizationRestoreOutcome::Skipped(3)
     );
     let skipped = load_claim_facts(&connection, &id).unwrap();
@@ -154,7 +157,7 @@ fn skipped_expiry_keeps_list_empty_and_later_restore_does_not_lift_revocation() 
     let v4 = temporary(&v3, 4, vec![model("a"), model("c")], 3);
     write_expiring_authorization_fixture(&connection, &id, &v4).unwrap();
     assert_eq!(
-        restore_expired_authorization(&connection, &id, 4, 42).unwrap(),
+        restore_expired_authorization(&connection, &id, 4, EXPIRES_AT).unwrap(),
         AuthorizationRestoreOutcome::Restored(5)
     );
     let restored = load_claim_facts(&connection, &id).unwrap();

@@ -12330,6 +12330,31 @@ mod slot_cap_tests {
     }
 
     #[test]
+    fn subscription_limit_uses_models_of_latest_authorization() {
+        let other = AgentModel {
+            harness: "codex".into(),
+            model: "unobserved-model".into(),
+        };
+        for (in_v2, expected_other, folded) in [(true, 5, None), (false, 2, Some(2))] {
+            let (mut facts, _) = facts_with(30, 5);
+            let mut v2 = facts.authorization.clone();
+            v2.version += 1;
+            if in_v2 {
+                v2.allowed_agent_models.push(other.clone());
+            } else {
+                facts.authorization.allowed_agent_models.push(other.clone());
+            }
+            facts.authorization_latest_version = v2.version;
+            facts.latest_authorization = Some(v2);
+            apply_policy_slot_caps(&mut facts, NOW);
+            assert_eq!(limit(&facts, &other), expected_other, "in_v2={in_v2}");
+            assert_eq!(limit(&facts, &builder_model()), 2);
+            let limits = facts.resources.concurrency_limits.as_ref().unwrap();
+            assert_eq!(limits.per_subscription.get("codex").copied(), folded);
+        }
+    }
+
+    #[test]
     fn without_policy_limits_are_unchanged() {
         let (mut facts, _) = facts_with(30, 5);
         facts.scheduling = None;

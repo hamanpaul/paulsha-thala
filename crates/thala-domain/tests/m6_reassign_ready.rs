@@ -261,6 +261,62 @@ fn check_review(
         Derivation::Continue(step) => step.actions().to_vec(),
         _ => panic!("claim closed"),
     };
+    // 改派模型的語意失敗應繼續沿用該模型，並指向該次失敗。
+    for semantic_failure in [
+        thala_domain::job::FailureClass::Unknown,
+        thala_domain::job::FailureClass::OutputInvalid,
+    ] {
+        use thala_domain::job::{JobOutcome, JobResult, JobResultBinding, RuntimeEnvelope};
+        use thala_domain::next_step::{ProduceReason, Producer};
+        let mut repaired = facts.clone();
+        repaired.authorization.retry_limit = 3;
+        let job = repaired.jobs.last_mut().unwrap();
+        let envelope = RuntimeEnvelope {
+            runtime_instance_id: repaired.current_runtime_instance_id.clone(),
+            pid: 101,
+            process_start_time: 11,
+            process_group_id: 101,
+            nonce: "repair".into(),
+        };
+        job.state = JobState::Terminal { collected: true };
+        job.last_runtime_envelope = Some(envelope.clone());
+        repaired.pending_results.push(JobResult {
+            binding: JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: envelope.runtime_instance_id,
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: job.input.expected_build.clone(),
+            },
+            outcome: JobOutcome::Failed(semantic_failure),
+            used_skills: Vec::new(),
+            result_seq: Seq(repaired.observed_seq.0 + 10),
+            terminal_exit: None,
+        });
+        let Derivation::Continue(step) = derive_next_step(
+            &repaired,
+            &facts_git_for_test(&repaired),
+            &thala_domain::ports::DeterministicFallback,
+        ) else {
+            panic!("claim closed")
+        };
+        assert_eq!(
+            step.trace.reconciled.retry_counts.get(&initial.stage),
+            Some(&2)
+        );
+        assert!(step.trace.producers.iter().any(|producer| matches!(producer, Producer::Stage { stage, reason: ProduceReason::SemanticRepair { failed_attempt }, .. } if stage == &initial.stage && failed_attempt == &job_ref)));
+        let ready = step
+            .actions()
+            .iter()
+            .find_map(|action| match action {
+                NextAction::ReadyJob(ready) if ready.stage == initial.stage => Some(ready),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("語意修復 ready: {:?}", step.actions()));
+        assert_eq!(ready.attempt, 3);
+        assert_eq!(ready.agent_model, initial.agent_model);
+    }
     // 預留後啟用新的策略應取代舊綁定，但不能改回失敗模型。
     let mut changed_policy = facts.clone();
     changed_policy.scheduling = setup().scheduling;

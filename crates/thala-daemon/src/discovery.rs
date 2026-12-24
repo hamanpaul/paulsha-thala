@@ -2945,6 +2945,20 @@ fn model_from_codex_rollout_thread(
     stdout_path: &str,
     payload_path: &str,
 ) -> Option<AgentModel> {
+    let path = codex_rollout_path(thread_id, stdout_path, payload_path)?;
+    let model = model_from_rollout_lines(&path)?;
+    Some(AgentModel {
+        harness: "codex".into(),
+        model,
+    })
+}
+
+/// 找該 job 的 codex rollout：必須恰好一個檔案；CODEX_HOME 取自 launch.json。
+pub(crate) fn codex_rollout_path(
+    thread_id: &str,
+    stdout_path: &str,
+    payload_path: &str,
+) -> Option<PathBuf> {
     let job_home = Path::new(payload_path).parent()?;
     let runtime_dir = Path::new(stdout_path).parent()?;
     let launch_path = runtime_dir.join("launch.json");
@@ -2965,11 +2979,7 @@ fn model_from_codex_rollout_thread(
     if matching.len() != 1 {
         return None;
     }
-    let model = model_from_rollout_lines(&matching[0])?;
-    Some(AgentModel {
-        harness: "codex".into(),
-        model,
-    })
+    matching.pop()
 }
 
 fn model_from_rollout_lines(path: &Path) -> Option<String> {

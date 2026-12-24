@@ -334,6 +334,7 @@ API 最後的原因是訂閱優先及額外計費邊界。每次進入 API 都�
 | `Sandbox`、`ExecutorConfig` | 沿用既有受阻與修復入口。 |
 | `Timeout`、`ProcessCrash` | 保留既有重試契約。 |
 | 語意類、`Unknown` | 保持原模型，耗盡後交主 agent。 |
+| 退回（gate、審查、整合失敗；candidate 被退回，產生它的 job 已完成） | 原模型能用時沿用（`SemanticRepair` 指向原 job）；不能用時改派（`Reassign`，原模型不列入候選）。滿格與限流不算不能用，維持等待。 |
 
 既有分類依據：`crates/thala-domain/src/job.rs:504–519`。agy quota 與 rate limit 的現有反例見 `crates/thala-daemon/tests/agy_quota_markers.rs:12–16`。
 

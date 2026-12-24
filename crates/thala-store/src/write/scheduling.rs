@@ -487,6 +487,88 @@ pub enum AuthorizationRestoreOutcome {
     Unchanged,
 }
 
+/// 讀取指定版本的授權內容；版本不存在回 `None`。
+fn load_authorization_version(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    version: u32,
+) -> Result<Option<Authorization>, StoreError> {
+    let content: Option<String> = tx
+        .query_row(
+            "SELECT content_json FROM authorization WHERE claim_id = ?1 AND version = ?2",
+            params![claim.as_ref(), version],
+            |r| r.get(0),
+        )
+        .optional()?;
+    content
+        .map(|content| serde_json::from_str(&content).map_err(StoreError::from))
+        .transpose()
+}
+
+/// 讀取還原目標：必須存在而且本身沒有 expiry。
+fn load_restore_target(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    target: u32,
+) -> Result<Authorization, StoreError> {
+    let restored = load_authorization_version(tx, claim, target)?
+        .ok_or_else(|| m5::refused("還原目標不存在"))?;
+    if restored.expiry.is_some() {
+        return Err(m5::refused("還原目標不可帶到期條件"));
+    }
+    Ok(restored)
+}
+
+/// 帶 expiry 的授權只有在到期後確實能還原時才可寫入，否則 claim 會因無法還原且已到期而卡住。
+pub(super) fn require_restorable_expiry_tx(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    authorization: &Authorization,
+) -> Result<(), StoreError> {
+    use thala_domain::authorization::AuthorizationRestoreKind;
+    let Some(expiry) = &authorization.expiry else {
+        return Ok(());
+    };
+    let has_version = facts::m5::latest_authorization(tx, claim)?.is_some();
+    let parent: Option<String> = tx
+        .query_row(
+            "SELECT parent_claim_id FROM claims WHERE claim_id = ?1",
+            [claim.as_ref()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    // spawn 交易先寫子授權 v1，後寫 child_claim_spawns；送件建立的 claim 沒有 parent。
+    let spawning_child = !has_version && parent.is_some();
+    if !has_version && !spawning_child {
+        return Err(m5::refused(
+            "新送件不可帶到期條件：沒有可還原的版本，請先送件，再用 --revise-authorization 修訂",
+        ));
+    }
+    match expiry.restore {
+        AuthorizationRestoreKind::WithParent => {
+            let spawned: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM child_claim_spawns WHERE child_claim_id = ?1)",
+                [claim.as_ref()],
+                |r| r.get(0),
+            )?;
+            if !spawned && !spawning_child {
+                return Err(m5::refused(
+                    "到期條件 with_parent 只適用於子 claim：此 claim 沒有 spawn 紀錄，不會有人還原它",
+                ));
+            }
+        }
+        AuthorizationRestoreKind::Version(target) => {
+            let restored = load_restore_target(tx, claim, target)?;
+            m5::require_measurement_authorization(tx, &restored)?;
+        }
+    }
+    if authorization.expired_at(current_unix_seconds()) {
+        return Err(m5::refused("到期時間已過或等於現在"));
+    }
+    Ok(())
+}
+
 /// 在同一交易中檢查到期狀態、還原授權並記錄事件。
 pub fn restore_expired_authorization(
     connection: &rusqlite::Connection,
@@ -516,29 +598,14 @@ pub fn restore_expired_authorization(
             )?;
             return Ok(AuthorizationRestoreOutcome::Skipped(latest));
         }
-        let content: String = tx.query_row(
-            "SELECT content_json FROM authorization WHERE claim_id = ?1 AND version = ?2",
-            params![claim.as_ref(), expired_version],
-            |r| r.get(0),
-        )?;
-        let authorization: Authorization = serde_json::from_str(&content)?;
+        let authorization = load_authorization_version(tx, claim, expired_version)?
+            .ok_or_else(|| m5::refused("授權不存在"))?;
         let Some(AuthorizationRestoreKind::Version(target)) =
             authorization.expiry.map(|expiry| expiry.restore)
         else {
             return Err(m5::refused("還原目標無效"));
         };
-        let content: Option<String> = tx
-            .query_row(
-                "SELECT content_json FROM authorization WHERE claim_id = ?1 AND version = ?2",
-                params![claim.as_ref(), target],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let mut restored: Authorization =
-            serde_json::from_str(&content.ok_or_else(|| m5::refused("還原目標不存在"))?)?;
-        if restored.expiry.is_some() {
-            return Err(m5::refused("還原目標不可帶到期條件"));
-        }
+        let mut restored = load_restore_target(tx, claim, target)?;
         let version = latest
             .checked_add(1)
             .ok_or_else(|| m5::refused("授權版本溢位"))?;

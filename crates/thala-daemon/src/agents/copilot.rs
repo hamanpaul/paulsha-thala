@@ -15,10 +15,16 @@ use thala_domain::job::LaunchRecord;
 
 use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
 
-/// 出貨表 `identity_pointer` 預設為 null（不可觀測 → dispatch_enabled=false）。
-/// 若在測試或未來啟用中覆寫為真 CLI 指標，預設以 `assistant.message` 的 `/data/model` 解析。
 /// Copilot 的免費額度查詢端點。
 pub const COPILOT_QUOTA_URL: &str = "https://api.github.com/copilot_internal/user";
+
+/// 額度查詢使用的 curl 執行檔：toolchain 有 curl 項目就用它，否則用系統預設。
+pub(crate) fn quota_curl(toolchain_executables: &BTreeMap<String, String>) -> &str {
+    toolchain_executables
+        .get("curl")
+        .map(String::as_str)
+        .unwrap_or("/usr/bin/curl")
+}
 
 /// 從免費查詢回應取得帳號的長視窗觀測。
 pub fn parse_free_quota(
@@ -57,6 +63,8 @@ pub fn parse_free_quota(
     parsed.into_iter().collect()
 }
 
+/// 出貨表 `identity_pointer` 預設為 null（不可觀測 → dispatch_enabled=false）。
+/// 若在測試或未來啟用中覆寫為真 CLI 指標，預設以 `assistant.message` 的 `/data/model` 解析。
 pub const COPILOT_IDENTITY_POINTER: &str = "assistant.message:/data/model";
 pub const COPILOT_DISABLED_MARKERS: [&str; 2] =
     ["disabled by the owner", "blocked: non-interactive"];

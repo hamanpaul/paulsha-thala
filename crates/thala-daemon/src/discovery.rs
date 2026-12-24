@@ -128,11 +128,7 @@ fn query_free_quota(
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-            let executable = runner
-                .toolchain_executables
-                .get("curl")
-                .map(String::as_str)
-                .unwrap_or("/usr/bin/curl");
+            let executable = crate::agents::copilot::quota_curl(&runner.toolchain_executables);
             let outcome = run_discovery_process_as_with_input(
                 executable,
                 &argv,

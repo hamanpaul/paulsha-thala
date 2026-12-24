@@ -433,11 +433,12 @@ const CORE_LOOP_HOOKS: &[&str] = &["m5_shadow_worker_lifecycle", "m5_shadow_afte
 /// JEV host 只在 domain 常數定義處出現；呼叫端一律引用該常數。
 const ENDPOINT_TOKENS: &[&str] = &["api.typesafe.ai"];
 const ENDPOINT_HOST_FILE: &str = "crates/thala-domain/src/judgment_provider.rs";
-/// curl 子程序（字串常數或以 `/curl` 結尾的路徑常數）只允許在 `jev.rs`。
+/// curl 子程序（字串常數或以 `/curl` 結尾的路徑常數）只允許在 `jev.rs` 與 `copilot.rs`（M6 額度查詢，非 JEV 呼叫）。
 const CURL_TOKENS: &[&str] = &["\"curl\"", "/curl\""];
 /// 金鑰路徑只允許在 `jev.rs` 與 `key.rs`。
 const KEY_PATH_TOKENS: &[&str] = &["/run/thala/cred/jev", "jev/key"];
 const JEV_FILE: &str = "crates/thala-daemon/src/judgment_provider/jev.rs";
+const COPILOT_FILE: &str = "crates/thala-daemon/src/agents/copilot.rs";
 const KEY_FILE: &str = "crates/thala-daemon/src/judgment_provider/key.rs";
 const PROVIDER_MOD_FILE: &str = "crates/thala-daemon/src/judgment_provider/mod.rs";
 
@@ -615,7 +616,11 @@ fn check_provider_registration(files: &[SourceFile]) -> Vec<String> {
 
     for (rule, tokens, allowed) in [
         ("endpoint host", ENDPOINT_TOKENS, &[ENDPOINT_HOST_FILE][..]),
-        ("curl subprocess", CURL_TOKENS, &[JEV_FILE][..]),
+        (
+            "curl subprocess",
+            CURL_TOKENS,
+            &[JEV_FILE, COPILOT_FILE][..],
+        ),
         ("key path", KEY_PATH_TOKENS, &[JEV_FILE, KEY_FILE][..]),
     ] {
         for file in files {
@@ -780,6 +785,35 @@ fn m5_wp14_lint_detects_forbidden_reference() {
             .any(|v| v.contains("harvest.rs")),
         "lint must flag provider module reference in harvest"
     );
+
+    // curl 出現在 discovery.rs 仍是違規；出現在 jev.rs 與 copilot.rs 不是。
+    let curl_text = "const C: &str = \"curl\";\n";
+    assert!(check_provider_registration(&[file(
+        "crates/thala-daemon/src/discovery.rs",
+        curl_text
+    )])
+    .iter()
+    .any(|v| v.contains("discovery.rs") && v.contains("curl subprocess")));
+    for allowed_file in [JEV_FILE, COPILOT_FILE] {
+        assert!(
+            !check_provider_registration(&[file(allowed_file, curl_text)])
+                .iter()
+                .any(|v| v.contains("curl subprocess")),
+            "{allowed_file}"
+        );
+    }
+    // copilot.rs 出現 JEV 端點或金鑰路徑仍是違規。
+    for text in [
+        "const E: &str = \"api.typesafe.ai\";\n",
+        "const K: &str = \"/run/thala/cred/jev\";\n",
+    ] {
+        assert!(
+            check_provider_registration(&[file(COPILOT_FILE, text)])
+                .iter()
+                .any(|v| v.contains("copilot.rs")),
+            "{text}"
+        );
+    }
 
     // 測試專用區塊、整行註解與行尾註解不列入掃描；行號保持。
     let blanked = blank_cfg_test_blocks(

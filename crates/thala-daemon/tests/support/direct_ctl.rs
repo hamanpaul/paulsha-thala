@@ -71,7 +71,8 @@ impl Fixture {
         .env("THALA_DIRECT_CONFIG", root.join("daemon.json"))
         .env("THALA_DIRECT_RUN_DIR", root.join("run"))
         .env("THALA_DIRECT_RUNTIMES", root.join("runtimes"))
-        .env("THALA_DIRECT_UNIT", "thala-test.service");
+        .env("THALA_DIRECT_UNIT", "thala-test.service")
+        .env("THALA_TEST_FREE_BYTES", "999999999999");
         c
     }
     pub fn run(&self, args: &[&str]) -> Output {

@@ -1,1 +1,0 @@
-- 測試：`s11_12_copilot_prompt_never_in_argv` 與 `wrapper_relocatable` 寫出可執行腳本時改由 `/bin/sh` 寫入，測試行程不持有寫入描述元，消除偶發 ETXTBSY（#101）；`m6_jev_complexity_key` 加上 `#[cfg(unix)]`（#102）。僅測試變更。

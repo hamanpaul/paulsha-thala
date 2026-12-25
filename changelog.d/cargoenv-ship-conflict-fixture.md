@@ -1,1 +1,0 @@
-- 測試 fixture：m5_v8 ship conflict 測試在執行期沒有 `CARGO` 時改用編譯期的 `env!("CARGO")`，讓它在 CargoTest gate（直接執行測試執行檔、環境清空）下通過；不改產品行為（issue #99）。

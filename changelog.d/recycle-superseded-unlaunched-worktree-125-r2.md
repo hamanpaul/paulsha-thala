@@ -1,1 +1,0 @@
-- 修正已取代且從未啟動的 builder worktree 無法回收，造成 workspace 容量耗盡。

@@ -1,1 +1,0 @@
-- 新增 Git worktree、clone 狀態與可達性的觀察介面。

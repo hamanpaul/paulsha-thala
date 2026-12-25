@@ -1,1 +1,0 @@
-- 新增 runbook `docs/runbook/m5-claude-long-lived-token.md`：容器長時間運作時，claude harness 改用 owner 以 `claude setup-token` 取得的長期 token，組出不帶 refresh token 的容器專用憑證檔。這樣可以避免複製 host OAuth 登入檔造成的過期失敗（`<synthetic>`、0 token、RetryExhausted），也避免和 host 的 refresh token 輪替衝突，並讓 `sync-creds` 的 DataSupplement 介入只計一次。

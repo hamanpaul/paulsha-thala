@@ -1,1 +1,0 @@
-- 修正 root 測試的 runtime 目錄擁有者與權限，使其符合 baseline 目錄檢查。

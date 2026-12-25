@@ -1,1 +1,0 @@
-- 新增 M6 migration SQL 約束、witness 與不可改寫觸發器的測試。

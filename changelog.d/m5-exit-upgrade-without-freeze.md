@@ -1,1 +1,0 @@
-- 修正 image 升級與回滾在沒有 active 試跑凍結時必定失敗：`upgrade-image`／`rollback-image` 只有在凍結狀態明確回報 `none` 時略過 `m5 rc-subset`（M4 的一般升級流程，F-DR4）；有凍結或輸出無法判讀時照舊必跑，失敗即保留 Drain。

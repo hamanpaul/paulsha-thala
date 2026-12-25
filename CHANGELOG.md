@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-12-25
+
+M6 出關版。PATCH 版號對應一個功能批次完成；dogfood 的人工介入率沒有重新量測，因此仍在 0.1 之前。
+
 - **M6 出關：Thala 取代 cortex 成為正式環境。** 完整條件與證據見 `docs/m6-spec.md` 與出關 PR；細項見 `changelog.d/`。
   - 直接部署：不用容器與 root，以使用者層 systemd 執行；`thala-ctl` 提供安裝、升級、退回、備份與重啟，容器部署保留。支援同 UID 模式，doctor 標示 owner 已接受的隔離差異；image 支援 arm64。
   - 交接：installer 以十七步流程停用並移除 cortex、從零安裝 Thala 並寫入 handoff marker；破壞性步驟只依事先簽核的清單執行，可中止與續跑。
@@ -18,6 +22,451 @@
 - 功能版架構文件 `docs/architecture/`（總覽＋11 個功能頁）、重建工具 `tools/architecture_*.py`、文件測試 `tests/test_architecture_docs.py`；CI 新增 `python` job 執行 pytest。
 - CI 省分鐘（owner 12-04）：feature 分支只由 pull_request 觸發；Windows 只在 main 或 `ci:windows` label 時執行；test-support 失敗後不再跑 release 建置、mingw 下載與 Windows 交叉檢查。preflight 新增 test-support 測試。
 - dogfood 第一批後續（Thala 自行完成並合併）：planner 的 plan 格式錯誤在收取時判為輸出無效並重試，重試用盡時標明原因；CI 的 root-mode 步驟安裝同次建置的隔離探針到產品路徑（#85，v0.0.1 正式環境的第一張 claim，agy 擔任 builder）。
+
+### Added
+
+- 新增受管 Local 的 root Docker API 探測身分選擇與單輪探測函式。
+- 新增唯讀 image 契約核對函式，並限制舊版 previous_image 例外。
+- 新增 Local 未啟動事故清理，程序終止限於部署 cgroup。
+- 新增 Local 未啟動隔離事故的 root 清理與租約釋放測試。
+- 新增直接部署回收的程序分類與身分核對準備函式，使用 pidfd 固定程序身分後送訊號。
+- 新增 Linux 部署 NSS 與安裝紀錄盤點函式。
+- 新增容器對映與程序的專屬性盤點函式。
+- 新增可注入掛載清單的檔案擁有者盤點，辨識離線儲存與不完整掃描。
+- 新增 thala-ctl 同 UID 直接部署後端的共用分派、設定與操作簽收介面。
+- 新增直接部署的 ctl.env 產生與一致性檢查工具。
+- 新增直接部署 runtime 匯出、驗證與切換共用介面。
+- 新增 release 收斂狀態唯讀輪詢，供直接與容器部署共用。
+- 以功能為主的架構文件（`docs/architecture/`）：一張架構總覽（每個節點寫「功能＋一句作用說明」）與 11 個功能頁（工作受理、規劃與下一步決策、agent 選擇與派工、job 執行與隔離、審查與 gates、合併與出貨、owner 介入、量測與試跑（評測選用）、容器營運、狀態與稽核、外部整合），由 architecture-fact-layer skill 與 Archify 3.3.5 產生，事實釘在 main 的 `4316f601`。附重建與檢查工具 `tools/architecture_*.py`、文件檢查測試 `tests/test_architecture_docs.py`，CI 新增 `python` job（先抓取釘選 revision 再執行 `tests/` 的 pytest，滿足 R-19）。
+- 新增到期授權查詢與還原交易。
+- 新增真實 job 認證失敗狀態的純函式與 doctor 顯示。
+- 可以用 `thala submit --revise-authorization` 加上暫時授權（帶 `expiry`）；到期後 Core 自動還原。新送件不可帶到期條件；store 寫入前檢查還原目標、`with_parent` 與期限，不符以退出碼 3 拒絕。新增還原前後的 Core 切點與對應測試，說明見 `docs/scheduling-policy.md` 的「暫時授權」。
+- 新增依事實序號查詢每日調度彙整的資料投影。
+- 新增純函式 `ready_reselect_reason` 與 `ReadyReselectReason`：以 store 序號比較預留序號與策略啟用／授權修訂序號，判定 current Ready job 是否需要重選（授權優先）。
+- 新增可單獨測試的策略候選資格與額度計算，保持既有選模路徑不變。
+- 新增調度候選排序純函式與預留額度投影。
+- 新增調度策略選模資料契約與資格判斷。
+- 新增 monitor 與 status 的訂閱週額度檢視，區分未知與過期觀測。
+- 新增 reselect_ready_job：預留後策略或授權改變的 Ready job，在同一個交易內釋放舊預留並派出後繼（或只釋放並記錄 SelectionWaiting），重送冪等；Core 對帳改走此入口，begin_launch 系列在策略或授權已變動時拒絕取得啟動資格。
+- 新增 M6 調度策略版本與事件的 append-only schema 及 witness 基線。
+- 新增調度策略版本、事件與啟用紀錄的 domain 契約及驗證。
+- 新增調度策略版本保存、啟用與讀取。
+- 新增調度事件交易寫入、讀取與歸屬驗證。
+- agy 免費額度：盤點時執行 `agy -p /usage --output-format json`（上限 10 秒，間隔 300 秒），把 gemini 與 claude／gpt 兩組額度轉成額度觀測並依模型寫入快照；任何失敗都只是未知，不影響盤點與派工。
+- 訂閱週額度的 `source`：agy 由週與 5 小時視窗的觀測時間推得，分不出來時為 `null`。
+- 新增 Copilot 免費額度回應解析及啟用容器設定的固定端點宣告，並加入額度合併與保存；既有安裝要在 daemon.json 的 copilot 表 commands 手動加上 free_quota，盤點時查詢並套用至模型。
+- 新增 Cortex 停用 adapter 的設定、停用與還原介面。
+- 新增 cortex 停用主機操作介面與程序、副本身分資料。
+- 新增 cortex 停用操作的記憶體 journal，保留首次記錄的原狀與完成結果。
+- 新增 cortex 入口停用與恢復的 journal 執行編排。
+- 新增 cortex 停用驗證的主機事實蒐集，並沿用既有判定。
+- 新增 cortex 停用清冊驗證、純函式計畫與恢復計畫。
+- 新增 cortex Git 清理清單、觀察判定與刪除順序契約。
+- 新增 Git ref 觀察及以舊 OID 條件刪除的 adapter 基礎介面。
+- 新增 Git worktree、clone 狀態與可達性的觀察介面。
+- 新增 ref、worktree metadata 與 clone 目錄各自的缺席驗證結果。
+- 新增 `thala-installer rehearse --legacy cortex --config <path>` 唯讀演練：只觀察並輸出一行 JSON 報告（authority、writers、disable、removal、git、retire 與 blocking），不取鎖、不簽核、不寫狀態；同時修正 Cortex 匯入探測，避免產生 Python bytecode cache。
+- 新增 cortex 移除計畫的純函式基礎，記錄項目識別、順序、錨點及停用權限恢復資訊。
+- 新增 installer 替換 journal 的綁定、簽核、逐項紀錄與部分刪除續跑轉移。
+- 新增與正式 image 同 source tree 的 replacement installer 專用產物匯出與 digest 核對。
+- 新增停用路徑的固定清冊範圍檢查，供移除執行器在變更前使用。
+- 新增 cortex 移除操作的記憶體 journal，區分恢復權限與刪除的紀錄。
+- 新增移除前 Git 已追蹤檔查詢及逐項缺席檢查。
+- 新增僅處理 ref 的 Git 清單前置判定與記錄。
+- 新增 Git ref 已完成操作續跑與重建拒絕測試。
+- 新增 Cortex 正式替換綁定的計算與測試，支援注入主機識別及有效 UID。
+- 新增 Cortex 凍結設定的原始位元組摘要載入與回歸測試。
+- 新增 cortex 正式替換凍結設定的序列化結構，並拒絕未知欄位。
+- 新增 Cortex 正式替換的系統 port 組裝，並驗證建構時不執行主機操作。
+- 新增 cortex 替換的檔案 journal port，保留停用、Git 與移除操作紀錄。
+- 新增 replacement journal 轉接層，持久化停用、清冊刪除與 git 操作的逐項紀錄。
+- 新增 intake close 命令，讓交接時可冪等地停止新送件。
+- 新增唯讀退役盤點，提供資料庫與 Git refs 的交接資訊。
+- 新增舊環境退役的 Docker 操作介面與 consumer 切換。
+- 新增可續跑的舊環境退役編排與保存物讀回 journal。
+- 新增舊 Thala 退役計畫、保存與讀回判定，以及不可回頭階段閘門。
+- 新增 installer smoke 提交內容固定檔案與 digest 驗證，支援同 UID 授權。
+- 新增直接部署主機 preflight，檢查執行環境與 Docker API 授權。
+- 新增正式映像的直接部署 runtime 匯出與原子切換，驗證映像身分、契約及 vendor 完整性。
+- 新增直接部署 user unit 的產生、主機檢查與原子安裝。
+- 新增受管 Local Docker API 週期探測與 doctor 函式。
+- 新增 M6 migration SQL 約束、witness 與不可改寫觸發器的測試。
+- 新增錨定 socket 刪除與清冊目錄預檢刪除操作。
+- 新增 `replacement-install` 建置旗標，讓專用 installer 產物包含正式 cortex 替換流程，同時保留 release 與 test-support 的既有行為。
+- 新增 Cortex 交接演練的隔離檔案與 Git 測試資料。
+- 新增退役保存所需的備份目錄與主機 git 設定欄位。
+- 新增交接證據核對與唯讀 marker 查詢。
+- 新增 cortex 凍結設定的選填 post_install 預期值、judge_post_install 比較函式、InstallTargetPort 的安裝後驗證接點（DirectTargetRecord 實作）與 rehearse 的 post_install 區段（dogfood-b1-e1expect-r2）。
+- 新增 `thala admin post-install-facts`，唯讀回報安裝後 gate、並行度與物件權限。
+- 新增容器 monitor consumer 可寫掛載，並驗證主機目錄建立及 symlink 防護。
+- 新增 Cortex 固定清冊的唯讀凍結命令。
+- `ApproveGateChange` 回答 Approve 現在會被接受，以既有的 `BlockedResolved` 持久化成帶綁定（claim、spec 版本、source candidate、gate id 與 pin identity）的核准；重送同一回答不重複寫入，Reject 不變。不改 migration 與 schema。
+- 第 15 步（正式安裝）在 smoke_done 落盤後核對交接條件並寫入 `handoff-marker.json`：不可覆蓋的原子建立、journal 記錄檔案 sha256、兩個故障點續跑不重寫；任何條件不符停在第 15 步（診斷以「交接條件：」開頭）。
+- `InstallTargetPort::handoff_artifact` 與 `DirectTargetRecord` 實作：由 `<runtimes>/current` 或 `THALA_IMAGE` 取得 image／binary digest（只讀）。
+- run、`--dry-run` 與未開始刪除的 resume 在取得 state 鎖與任何 legacy 操作之前先核對交接證據，缺項即拒絕。
+- 新增選填的 job_task_limit 設定，限制租用 UID 的 job 行程與執行緒數。
+- 新增 Local builder UID 租約端到端測試，涵蓋隔離、物件與回收。
+- 新增 Local 回收的 root 測試，驗證程序與共享資源清除後才釋放租約。
+- 新增共用週額度門檻 `quota_reservation_gate`（thala-domain）：預留後剩餘 = R - S - Q、預留後用量 = 100 - 預留後剩餘，允許條件為預留後剩餘 >= 10 且 G 未設定或預留後用量 < G；以寬整數計算、不用飽和減法，拒絕原因保留 R、S、Q、G 原始數值。週額度 unknown 時不做任何數值比較（含 G），維持可用並在 trace 標示 `quota_unknown` 與「本次未評估數值守門線」。
+- 新增 cortex live writer 只讀偵測（鎖以 `/proc/locks` 比對、程序命令列、systemd 單元）與 `scan_legacy_roots`，把 d1scan／d1effects 結果與 writer 組成 `LegacyScanRecord`；任一來源無法確認即整體回傳錯誤（M6 D1-2）。
+- 兩個唯讀 CLI：`thala decision-queue` 與 `thala next-step --claim <CLAIM>`，輸出既有 monitor view 的 JSON；經 `thala-ctl exec` 呼叫時屬唯讀命令（issue 62 的一部分）。
+- monitor 的下一步 view 新增結構化的 `blocked_reasons` 與 `waiting_conditions`（值來自 Core 同一次推導，沒有時省略）。monitor 協定版本由 2 提高為 3，舊版本的請求會收到 ProtocolMismatch；release 的 monitor_wire 同步提高為 3，舊 daemon 不能熱切換到新 release（issue 63 的第一部分）。
+- 新增 M6 WP-B-INT 端到端測試 m6_scheduling_e2e：一張 claim 在同一個 Core 程序內走完守門線排除、agy 週額度用盡改派、未啟動時切換策略重選、執行中切換策略不受影響與收取，並核對選模紀錄與查詢命令；另驗證首選訂閱的格數已滿時同一個 tick 改派另一個訂閱。只新增測試，不改產品程式。
+- 新增版本化調度策略資料（`thala_domain::scheduling`、`config/scheduling.json`）：模型能力、角色最低 tier（planner≥tier3、builder≥tier1、reviewer 嚴格高於 builder）、三個 profile、訂閱守門線與並行規則；可解析、確定性 digest、非法資料拒絕。策略啟用後才影響選模（M6 WP-B0）。
+- 新增受管 Local Docker API 探測函式。
+- 新增依模型彙整 job 推進、gate 首次通過與審查發現的唯讀統計。
+- 新增 monitor consumer 設定及入口路徑、群組與平台驗證，保留既有設定相容性。
+- 新增獨立的唯讀 consumer monitor 端點服務與權限驗證。
+- 新增 monitor consumer 設定產生旗標，支援明確指定端點與群組。
+- 新增 monitor 最近結案查詢，支援依結案時間與序號分頁及回覆大小限制。
+- 新增唯讀 monitor 資料表查詢與分頁，並保護 volume_set_key。
+- 新增 planner 輸出診斷資料表與路徑格式限制。
+- 新增 `thala scheduling validate|show|history|apply`：調度策略的驗證（含與 harness_tables、capability_tiers 的交叉驗證）、查詢目前啟用與歷史、以預期啟用序號切換策略；更新 `docs/scheduling-policy.md` 的現行行為與操作步驟。
+- 新增 `thala scheduling deactivate`：策略啟用後可停用並回到沒有策略的行為，不必還原資料庫備份。新增狀態序號（啟用與停用事件中最大的序號），`show` 輸出 `state_seq`；`apply` 的預期序號改與狀態序號比較。並更正 `docs/scheduling-policy.md` 新增模型步驟 4 的授權修訂說明。
+- 新增 Linux 啟動專屬性盤點入口，檢查設定 ID 與部署擁有根。
+- 新增給主 agent（orchestrator）用的 thala-orchestrator skill（docs/skills/thala-orchestrator）：監看狀態、推進決策、核准前檢查與整合、owner 簽核清單、故障排除與問題回報（M6 A7；owner 2026-12-16 Q29 核准由主 agent 直接提交）。
+- 新增直接部署 runtime 升級，使用條件式 Drain 重開保護派工狀態。
+- 新增 WP-E1 handoff marker 設計，定義交接證據、安裝後驗證、續跑與查詢。
+
+### Changed
+
+- 修訂 M6 直接部署設計 r4，記錄同 UID 正式部署與 owner 2026-12-16 裁決。
+- thala-init 可由環境變數 THALA_RUN_DIR 與 THALA_DAEMON_BIN 指定 run 目錄與 daemon 執行檔；THALA_RUN_DIR 有非空值時一併轉發給 daemon。未注入時行為不變。
+- 判斷服務的金鑰路徑改由 `credential_cache_dir` 推導；root 擁有者檢查改依有效 UID（root 時任何快取目錄都驗）；外洩掃描的路徑前綴涵蓋設定中的各根目錄。容器預設行為不變。
+- `paths.program_root`（Thala 程式根目錄）新增為設定欄位：產生器由 `--program-prefix` 推導（`<prefix>/thala`），serde 預設 `/opt/thala`，舊設定檔缺欄照常載入；本次不改任何使用端（A2-2 後續由 A2-3 改接）。
+- builtin release 的 releases 目錄、builtin-release 與 thala-core 來源改由設定推導（`paths.release_root`、`<program_root>/builtin-release`、`<program_root>/bin/thala-core`），三個使用處共用 `builtin_paths`；builtin manifest 讀不到、格式錯誤或與 Core 自報不符時拒絕，錯誤訊息含 manifest 路徑與原因。種入時機與條件不變，容器預設值不變。
+- 正式直接部署可透過同 UID 設定產生器的 `--managed-release` 啟用 builtin release。
+- 隔離探針（thala-isolation-probe）的正式路徑改由 `paths.program_root` 推導（`<program_root>/bin/thala-isolation-probe`），預設 `/opt/thala` 時與原路徑相同；執行前驗證身分（一般檔案、非符號連結、root 擁有、群組與其他人不可寫），不符即拒絕執行並留 doctor 紀錄。
+- Local 部署以 root 執行且設定 persona_uids 時，若缺少 core_uid，於初始化前拒絕啟動。
+- 合作式併行上限（#32、A3-13(a)）：agent job 環境於兩種部署固定 `CARGO_BUILD_JOBS=8`、`RUST_TEST_THREADS=8`（不被 launch.env 覆寫）；可信 CargoTest gate 的 `-j`／`--test-threads` 缺少時補 8、顯式 1～8 保留、超過 8 於驗證時拒絕。
+- 保證：未覆寫時 Cargo 編譯工作與 libtest 測試工作各最多 8。不保證：agent 刻意以參數或子命令環境覆寫、同 job 並行多個命令、rustc 內部執行緒與跨 job 總負載，也不保證時序測試不再失敗。
+- thala-daemon 新增無 I/O 的 `deployment` 模組（A3-2a）：輸入候選 UID 範圍與五類盤點結果，判定專屬、碰撞或專屬性未證明。
+- 設定產生器（`docker/generate-default-config.py`）新增同 UID 模式 `--same-uid-root S` 與 `--same-uid-run R`（須同時給出、皆為絕對路徑，且不可與 `--codex-acceptance` 併用）：輸出 `deployment=local`、明列的憑證來源／快取與 claim 路徑、空 UID 配置、`same_uid_execution_enabled=true`、不含判斷 provider，`load_config` 可直接載入且不觸發 Local 預設路徑改寫；無旗標輸出不變。
+- feat(daemon): 判斷服務（judgment）與判斷代理（judgment-proxy）的 UID 改由 `DaemonConfig` 的 `judgment_uid`、`judgment_proxy_uid` 提供，不再寫死 23013／23014。設定缺欄位時：Container 採容器值（行為不變）；Local 以 root 執行會明確失敗並指出缺少的欄位；Local 非 root 沿用本程序 UID。預設設定產生器從 `docker/uids.env` 產生這兩個欄位。外連樣本的服務帳號歸因改用設定中的 discovery／forge／release-probe／judgment／judgment-proxy UID 集合，不再用固定範圍 23010～23014。另把 `m6_a2_scan_prefixes_cover_configured_roots` 限定在 unix 執行。
+- 租約 Local job 使用逐 attempt Git 物件目錄與暫存目錄，並向 builder 提供 repack 提示。
+- 受管 Local 同 UID 模式在同步憑證前拒絕含 jev 的來源，避免判斷金鑰交付 job。
+- daemon：Container 部署在 UID 隔離條件不成立時，即使 `same_uid_execution_enabled=true` 也拒絕啟動，不退為同 UID；Local 與隔離成立的行為不變（A3-3）。
+- 判斷服務：未設定任何 judgment provider 時，doctor 新增「判斷服務停用」說明（沿用 `JudgmentProviderDegraded`）。
+- 測試：新增以產生器同 UID 模式設定、非 root 啟動 daemon 的整合測試（憑證來源為空、判斷服務停用、無同 UID 授權不派工）。
+- daemon 的 build-info 新增 schema 契約，回報可讀寫範圍與正式 migration 目標。
+- 受管 Local UID 啟動時拒絕權限非 0600 的既有 state DB，不修改資料庫或 sidecar。
+- 受管 Local 的週期 Docker API 探測與 doctor 已接線，探測失敗時停止派工，測試目標沿用啟動設定。
+- 受管 Local 不論 Core UID 設定皆檢查 Docker API 探測新鮮度。
+- 受管 Local 的非 root daemon 啟動前檢查 Docker API，並以隔離目標驗證。
+- UID 隔離的 Local job 與 CargoTest gate 關閉 Cargo incremental 和 debug；同 UID Local 保留原設定。
+- UID 隔離的 Local gate 若宣告需要 forge 憑證，現在會與容器模式一樣拒絕啟動。
+- 租約隔離的 Local candidate-test 使用獨立 HOME 與暫存目錄，並為 Claude job 啟用所需權限模式。
+- 受租約隔離的 Local Codex job 現在會物化受管設定與認證連結。
+- 容器建置由即將封裝的 daemon build-info 產生契約 label。
+- 建置後核對 image 的 label、daemon 資訊與 builtin manifest，通過後才套用 tag。
+- 補齊升級與回退測試的假 docker build-info，讓後續 image 契約核對使用一致的 label 與 binary 資訊。
+- 升級 image 前核對 label 與 daemon 自報契約，拒絕不一致或缺少契約的目標。
+- 回退 image 前核對 binary 與 label 契約，並保留既有舊版 previous_image 例外。
+- 受管 Local UID 啟動時驗證 Git 中繼資料並補建 worktrees 佔位，保留共用 objects 原狀。
+- 受管 Local UID 啟動時驗證 state 與 backups 權限，拒絕不符的既有路徑。
+- Local job 的租約套用與收取判定改以 attempt 的持久租約列為準，並保留無租約 Local 的既有行為。
+- 啟用 Local UID 分離且 UID 池非空時的租約判斷。
+- Local UID 租約模式與容器共用隔離事故全域停派判斷，並在外連白名單紀錄失敗時記錄事故。
+- 補上 Local UID 租約隔離事故停派、授權重查與 owner 裁決的整合測試。
+- Local tick 會清理已裁決的未啟動隔離事故，並在清理完成後釋放 UID 租約。
+- 以 root 準備 worktree 時保護共用 Git objects，並預建私有 refs。
+- Local 租約在程序清除及收取後執行工作區清理、憑證撤銷與釋放；清理未完成時保留租約。
+- Local 租約回收先檢查身分、部署 cgroup 與外部程序，條件不符時保留租約並回報 doctor。
+- Local UID 租約在程序樹退出並等待 grace 後，核對部署內程序身分再傳送 SIGKILL；程序歸零後標記 processes_cleared，清理完成前保留租約。
+- 從 daemon 的 schema 契約取得 builtin release migration 目標，並驗證 Core 相容性。
+- 受管 Local 以 root 啟動時先檢查設定 UID 的專屬性，碰撞或無法證明時寫入 doctor 並拒絕啟動。
+- 明確區分安裝與啟動時的 UID 範圍盤點，並記錄排除掛載點的 doctor 輸出。
+- 支援以升級前備份還原容器 image，並等待舊 release 收斂。
+- 補充 image 還原式退回與整套重裝的操作、資料損失及簽核指引。
+- 在 debug 建置中最佳化 sha2，避免 aarch64 的 SHA-256 過慢導致 managed release 測試逾時（issue #114）。
+- 授權新增到期欄位。
+- 修訂授權遭拒時印出原因並以退出碼 3 結束。
+- 真實工作發生認證失敗時，保留 Codex 與 Claude 的登入失效狀態，直到憑證變更或 daemon 重啟。
+- 授權到期自動還原不再取消執行中的工作：取消判定改看預留時凍結的版本、其後最近一次明確修訂與父 claim 的明確修訂（新增 `authorization_revisions` 事實）；還原後 owner 明確撤銷仍會取消。
+- 授權到期還原：啟動中（launch pending）的 job 不再因自動還原被取代，Core 以預留時凍結的授權版本重新推導，綁定相同就保留；綁定真的改變時仍取代。
+- 授權已到期而尚未還原時不啟動 job（`launch_recheck_for` 與 `begin_launch` 皆拒絕）；有還原紀錄時 `begin_launch` 另核對模型名單。
+- 有啟用排程策略時，已預留的 Ready job 凍結選模：額度低於守門線或預留下限、滿格或縮格不再造成改選（5 小時視窗用盡、登入失效，或 provider 冷卻而有其他候選時仍會改選），預留後策略啟用或授權修訂才重選並取代；keep_pending 的 job 畫面沿用已提交的選模紀錄（b0freezewire）。
+- daemon 可載入並驗證調度策略，並計算角色與 adapter 支援宣告的候選交集。
+- 策略啟用時在選模 trace 記錄策略版本及候選排除原因。
+- 啟用排程策略時依 tier、到期與同級規則排序候選，並記錄排序依據。
+- 策略啟用時記錄 API 最後選用及無法使用的原因。
+- 派工交易新增 `dispatch_job_prepared`：在同一交易內核對 Core 推導時的策略啟用序號與授權序號，過期回 `CapacityFull`＋`PreparationStale` 且不寫入；`DispatchReportRecord` 以 `DispatchRefusalKind` 區分 CapacityFull 的拒絕原因；domain 新增 `dispatch_capacity_shortfall`。既有派工函式簽章不變，未啟用策略時行為不變。
+- 退回後的修復沿用產生 candidate 的模型：單元 gate、審查、整合 gate 失敗，或衝突解法被審查退回時，被退回的是 candidate，產生它的 job 本身已完成，所以原因被當成 Initial，選模沒有任何限制；有、沒有啟用策略都會換成授權在前或剩餘額度較多的另一個模型。現在 producer 把原因標為指向原 job 的 SemanticRepair（整合 gate 仍是 IntegrationRepair），原模型能用就沿用。
+- 原模型不能用（未授權、owner 停用、tier 或策略不允許、adapter 不支援、停派、pi 沒有 API 授權或預算、週額度過低或用盡、低於預留下限、到守門線、5 小時用盡、登入失效或 CLI 不存在）時改派，記為 Reassign 並排除原模型，每日彙整才會計入；原模型滿格或限流不算，照既有等待。改派後已預留的 job 在原模型恢復後仍沿用；它自己變成不能用，或策略、授權在預留後改變時才重選。
+- Core 在原模型的 provider 冷卻時等待（Waiting），不再把它當成 5 小時用盡而改派；冷卻結束後仍派原模型。`reassign_excluded_model` 只在最近一次失敗是 Reassign 時才回模型，改派的 job 逾時後不再排除錯的模型。
+- 改派失敗納入各 stage 的授權重試次數，跨模型累計。
+- 等待與受阻類失敗維持原有處理，達上限時交由主 agent 判斷。
+- 補足 sizing 過大時子 claim 宣告與引用的純判定，沿用既有拆分回答。
+- 啟用調度策略時，每訂閱並行上限依額度觀測的分級格數縮小（Core 與派工交易共用同一 domain 函式，只縮小不放大，不影響既有預留）；訂閱或 provider 滿格時選模改派其他有空格的合格訂閱，全部滿格則等待 AgentCapacity、不進 API。沒有啟用策略時行為不變。
+- 新增純函式 `concurrency_slots`，依剩餘額度與額度到期時間比對 `concurrency_rules`（第一個符合者生效，未知值沿用固定值）；`SelectionReasonKind` 新增五個容量類原因。
+- 容器驗收依受測版本自報的 schema 目標檢查初始化結果。
+- 無法讀取版本自報時，容器驗收改檢查資料庫內的連續版本與一致性。
+- M5 fault gate／trial 的 `align_capability_tiers` 改為直接採用 fixture 凍結的 tier_set，不再依賴 image 預設 tier 表（預設表已改由 scheduling.json 推導），並新增回歸測試。
+- config/scheduling.json 換成 owner 2026-12-07 核定的 owner-2026-12-07-r1；設定產生器的預設 capability_tiers 改由它的 models 推導（新增 `--scheduling-policy`，image 內隨附 scheduling.json），不再寫死 tier 名單；`--measurement-input` 覆寫行為不變。
+- 免費額度的有效期改用設定的 `weekly_quota_ttl_secs`（原寫死 21600）；查詢外部命令時不再持有快取鎖；curl 名稱集中為 `QUOTA_CURL_TOOL`。
+- 既有安裝要在 `daemon.json` 的 agy 表手動加上 `free_quota`（值為 `["/usage"]`）才會查詢；退回舊版前先移除該宣告，否則舊版會拒絕整張表。出貨表與設定產生器不改。
+- planner plan 採納失敗保留 job 與解析、驗證、採納分類，並維持既有錯誤文字。
+- 測試 fixture：m5_v8 ship conflict 測試在執行期沒有 `CARGO` 時改用編譯期的 `env!("CARGO")`，讓它在 CargoTest gate（直接執行測試執行檔、環境清空）下通過；不改產品行為（issue #99）。
+- ClaimStatusView 與 DerivedViewRecord 新增 repo、workflow_identity、workflow_kind、target_branch、issue、parent、root（additive、optional），monitor status 可讀到；協定版本維持 3（issue #62 N1）。
+- feat(daemon): 新增 `installer::cortex_effects` 只讀掃描，列出 cortex coordinator 與 control 目錄中所有未收斂的外部效果（control request、交付 journal、交易檔、暫存殘留、額度預留、job spec、commit-spool 的 .part），無法讀取或格式損壞時回傳錯誤而非空清單。
+- 補強 Git clone 刪除前再次判定的變動測試。
+- 隔離 Git 物件目錄環境變數，並補充 prunable worktree 與獨立 clone 的觀察測試。
+- 補上 ref 在凍結後變動時，混合清單不得移除 worktree 登記的測試。
+- 補充 Git 清理混合清單測試，確認僅移除指定 ref 與 prunable 登記。
+- Git 清理支援核對並移除指定的 prunable worktree 登記。
+- 擴充 cortex 盤點格式，保護指定路徑與容器根目錄，並支援 socket、空目錄及停止時消失的項目。
+- cortex 掃描支援以 run 與 retire-delivered 證據雜湊綁定 owner 裁決，並回報已套用及未使用的綁定。
+- 補充 cortex 移除缺席驗證對斷裂 symlink 本身的測試。
+- installer 新增 `cortex_inventory`（M6 D1-1）：cortex 固定盤點與清單契約的格式與驗證；缺歸屬或使用者處置證據、共用父目錄、未展開項目一律拒絕，未知路徑／schema／不可讀 authority 不得省略，入口須有阻斷方式、適用身分與驗證方法。只做驗證，不刪除任何東西。
+- 修訂 WP-D1 r7：對齊 gb10 同 UID 交接、查證狀態與 Q37 簽核粒度。
+- 允許經清冊授權的檔案在 writer 停止後接受同裝置的 rename 重寫，並於預演標示。
+- 掃描 Cortex authority 時核對預期不存在的根，並拒絕未知狀態。
+- 補齊 installer 錨定觀察、空目錄及身分核對檔案刪除操作。
+- 補強 cortex 停用與恢復測試，驗證意圖、操作、觀察和結果的順序，以及意圖記錄失敗時不執行操作。
+- 補充 cortex user unit 觀察的 MainPID。
+- 實作 Linux cortex 停用主機操作，核對程序身分並以受限根目錄管理副本權限。
+- 內容檢查逐層拒絕符號連結，避免讀取被替換的路徑。
+- 修訂 WP-D1 r8 第一部分，記錄 gb10 authority、Q27 裁決與停用清冊。
+- 補完 gb10 cortex 汰換清單與交接接線，保留另一台主機的既有盤點及契約。
+- 補充正式替換的 resume 與 abort 在綁定欄位改變時拒絕的測試。
+- 支援 installer 依 legacy 類型驗證設定與 fixture 路徑參數。
+- test-support 的 installer 支援以正式綁定與 cortex adapter 執行替換；fixture 身分僅用於 fixture。
+- 正式替換 recover 保留既有項目與簽核時，停用尚未支援的 removal 續跑旗標。
+- installer（test-support 建置）：正式 run 在刪除已開始後續跑，改為從「確認入口停用」續做第 10 步，不再重跑停用、停止與掃描；Git 目錄刪到一半的身分（device、inode、子項目清單）持久化於 journal，續跑時不對半刪目錄執行 git；dispatch_cortex 於取得 state 鎖前先核對 state 路徑與綁定。
+- 正式 installer host 加入綁定、簽核與 journal 項目保留。
+- 讓 Cortex authority 掃描套用固定清單中的 owner 裁決，並拒絕未套用的綁定。
+- 直接部署安裝與 smoke 提交的摘要寫入 journal，並在恢復時核對。
+- 直接部署支援共用 Drain 判定、停止後確認 cgroup 清空與重新啟動。
+- 直接部署依目標狀態判定首次安裝或續接，拒絕不明 installer-run，並記錄與驗證 DB 身分、關閉送件及 claim 集合。
+- 直接部署支援 health、logs、doctor、reload 與 init-reset，使用 user systemd 與 journal。
+- 直接部署新增原子升級紀錄的讀寫與封存介面。
+- 同 UID 直接部署補齊 Rust 工具鏈執行檔，並固定 user unit 的 umask 為 0022。
+- 直接部署支援 seed-repo，並停用共用 Git 物件的自動維護。
+- 直接部署的 smoke 完成判定會拒絕資料庫中的其他 claim。
+- 直接部署的 sync-creds 與 sync-skills 使用 daemon 設定的目的地，並防止交付 jev 判斷金鑰及憑證來源重疊。
+- 直接部署 installer 驗證設定與部署身分，並提交同 UID smoke。
+- 直接部署新增 up，支援已安裝的 user unit、健康等待與 volume key 驗證。
+- 直接部署首次啟動時準備 runtime、資料目錄與 user unit。
+- 直接部署支援讀取本機 volume marker，並以指定 runtime 還原備份。
+- 派工交易依啟用調度策略檢查訂閱週用量守門線。
+- 受管 Local 同 UID 的 Docker API 風險經 owner 接受後，doctor 顯示已接受並允許 strict 通過。
+- `DaemonConfig` 新增 `managed_release`（預設 false，為 false 時不序列化）與唯一判定函式 `seeds_builtin_release()`（Container 恆真、Local 依欄位）；資料庫初始化改用它決定是否種入 builtin 並寫入 release 紀錄。Local 種入時擁有者依模式（UID 隔離為 (0, 0)、同 UID 為執行 UID 且唯讀），完成標記沿用 state_dir marker。
+- 受管 Local 部署共用專用憑證來源布局、快取同步與撤銷輪詢。
+- 同 UID 的受管 Local 現在會在 Docker API 週期探測逾期時回報 health 不健康。
+- daemon build-info 提供協定版本，並新增 image 契約 label 產生與核對工具。
+- 支援依建置主機架構建立原生 Docker image，並將 arm64 apt 來源固定至 Ubuntu snapshot。
+- 真實 job 認證失敗時，依記憶體內的憑證版本判定登入恢復。
+- agy、copilot 的登入失敗持續停用至憑證內容更新或 daemon 重啟。收窄 agy 與 copilot 的登入失敗 marker；既有安裝的 daemon.json 不會自動更新，須手動移除 agy 的 403 並將 copilot 的「disabled by the owner」和「blocked: non-interactive」改為 config_invalid。
+- 測試：新增 D3 額度解析驗收測試（claude／codex fixture 原值、codex 缺欄位、有效期反例二），不改產品程式。
+- 補充 sizing 子 claim 宣告缺口的主 agent 說明與 planner 修訂提示，保留上一版風險。
+- store 測試的最新 schema 版本改由 migration 清單推導，並固定 0006 專屬測試的範圍。
+- daemon 測試的 schema 版本隨 migration 清單推導，並在 M3 降版夾具清除後續 migration 建立的表與觸發器。
+- Core 每個 tick 的 worktree 分支清理改用 `load_claim_facts`，不再為每個 claim 載入 runtime 資源（能力與 quota snapshot）；清理行為不變，tick 耗時明顯下降。
+- 限制全部 status 回傳的已結案 claim 數量，並保留指定 claim 查詢。
+- DecisionQueue 只列未結案 claim 的詢問，不再列出已結案 claim 殘留的 questions。
+- monitor status 新增直接取自 claims 的可選結案資訊與結案時間，涵蓋 done、reject 和 cancel。
+- 清冊刪除共用同層父目錄描述符，避免大量檔案耗盡描述符額度。
+- 將舊系統 adapter 的入口停用與恢復方法改名，並明確記錄逐入口驗證語意。
+- installer 根目錄操作新增以檔案描述元核對身分的權限查詢與設定。
+- 測試：Cortex 交接演練新增第 9 步停止後 abort、只停止含 marker 程序的交付替身，以及第 10 步故障續跑情境；後者因 recover 重驗 probe_surfaces 對已刪除 program copy 回 ENOENT 暫標 ignore，等待主控裁決。
+- 補強退役保存物與讀回續跑的自動化驗證。
+- 正式 Cortex 交接設定納入舊 Thala 退役參數與讀回樣本數。
+- 退役不可回頭階段之前，abort 可依紀錄恢復舊環境。
+- 受管 Local 同 UID 模式的 doctor 顯示 owner 已接受的隔離差異。
+- Drain 閘門記錄開啟序號，並支援依序號安全重開。
+- fix(daemon): launch 前的 UID 租約套用遇到 fork 回 EAGAIN（主機暫時無法建立行程）時，不再記 `lease_unsafe` 隔離事故；改為本輪不再啟動新 job、留一筆 doctor（含 job、attempt、EAGAIN 與呼叫點），租約保留，下一輪重做租約套用，不消耗 retry_limit。重做仍失敗（含 UID 有存活程序）照舊記事故。新增 `platform::unix::is_process_creation_unavailable` 判定函式（只認 errno EAGAIN），供探針點沿用。
+- 補充 monitor consumer 部署、權限、查詢與恢復的操作文件。
+- 凍結時將 Git 清冊路徑展開為消費端可直接使用的路徑。
+- 退役時建立隔離的資料庫、Git bundle 與容器設定保存物。
+- 安裝第 14 步併入安裝後驗證（存活確認、doctor、預期值比較、重啟恰一次與重啟後再驗），journal 新增選填的 post_install 進度，凍結設定缺少或無效 post_install 時於取得 state 鎖前拒絕 run／dry-run／resume。
+- fix(daemon): 主機暫時無法建立行程或執行緒（EAGAIN）時，agent 結束時的 AgentExited 探針不再記成隔離事故；該租約本輪暫緩並留一筆 doctor，同一輪其他租約照常回收，下一個 tick 重跑探針（owner 2026-12-07 裁決 #96）。外洩、殘留、拒收與其他錯誤仍 fail-closed。`ProbeError::Spawn` 只代表建立行程／執行緒，`try_wait` 失敗改為 `ProbeError::Wait`；順帶修正 eagainlease 測試的 Windows 編譯錯誤。
+- 推導讀取 gate 變更核准（`BlockedResolved` 綁定）：綁定相符時不再詢問 ApproveGateChange，該 gate 既有的已接受證據視為有效；綁定任一項不同則照舊詢問（issue #31 第二部分）。
+- 合併完成後的結案推導只認 plan 已釘選的 gate，合併後才進入受管分支的新 ship-required gate 或新 revision 不再使 plan 失效（dogfood-b1-gatecloseout）。
+- integration gate 升為 revision 4：以 `--skip` 略過九項耗時測試；新增 ship-required 的 `integration-slow` gate（revision 1）專跑這些測試，兩個 gate 可並行；新增 `m6_gate_split` 防漏測試，確認被略過的測試都由 integration-slow 執行。
+- 新安裝的預設 gate 逾時調整為 7200 秒，與 owner 簽核一致。
+- CargoTest gate 依套件 manifest 設定工作目錄與 Cargo 執行期環境，並使用 build script 的 OUT_DIR 與 rustc-env；rustup proxy 透過 rustc sysroot 找到實際 cargo，非 proxy 則使用設定路徑。已知差異：不補 CARGO_PKG_*、LD_LIBRARY_PATH、RUSTUP_*、RUST_RECURSION_COUNT、SSL_CERT_*。
+- 以真實 cargo 驗證 CargoTest gate 的套件目錄與執行期環境等價；已知例外為 CARGO_PKG_*、LD_LIBRARY_PATH、RUSTUP_*、RUST_RECURSION_COUNT 與 SSL_CERT_*。
+- 出貨 harness 表補上正式環境已核准的模型與啟動參數：claude 加 `claude-opus-5-5` 與 `--disallowedTools`、codex 加 `gpt-6.1-terra`／`gpt-6.1-sol`、copilot 加 `mai-code-2` 與 `--reasoning-effort max`；tier 不變。
+- fix(domain): integration gate 失敗後的 IntegrationRepair builder，其 expected_build 改為 source candidate 的樹（僅 stage inputs 含 ShipCandidate 且無衝突時才用合併樹，與 worktree temp_ref 共用同一判斷），target 前進時修復成果不再被判成 history_only（#110）。
+- `scripts/jev-complexity.py` 只從明確交付的 `TYPESAFE_API_KEY` 取得金鑰；未交付時明確失敗（exit 2），不再讀 cortex 環境檔，也不輸出金鑰（M6 D1-11）。新增離線測試。
+- 終態收取通知新增可選的 job 參照，供 monitor 消費者識別對應的 job 與 attempt。
+- test(daemon): CI linux 工作以 `THALA_TEST_SKIP_WALL_CLOCK=1` 略過 F-JPV8 的牆鐘兩段（tick 視窗、dispatch p99）並印一行說明；預設與其他執行方式仍完整嚴格執行，門檻不變。
+- 持有未釋放租約的 Local job 改由 root daemon 提供 harvest worktree 摘要，避免 Core 因權限不足拒收成果。
+- Local 部署在 UID 隔離不足時，拒絕 root 以同 UID 模式啟動 daemon。
+- Local 部署共用執行目錄中的儲存故障檔，並將有效目錄傳給 Core。
+- Local UID 租約授權採用交易內取得的身分；正式建置維持既有行為。
+- 設定產生器新增 `--root-prefix`／`--program-prefix`，部署路徑（paths、repo_dir、PATH、RUSTUP_HOME、cargo／rustc／node）改由前綴推導；容器預設輸出逐欄不變（m6 A2-1）。
+- builder 已預留、尚未啟動的 job 不再因自己的預留被取代：選模要求「較高 tier 的 reviewer 仍有額度」時，原本會把該 builder 自己的預留（預設 5%）算進 reviewer 的額度，builder 與 reviewer 同屬一個訂閱且週剩餘接近預留下限（無策略約 15～17%，另一張 claim 也預留時約 20～22%）時，builder 因「無更高 tier 的可用 reviewer」被排除並取代，預留釋放後又派回同一個模型，每分鐘可產生十幾個被取代的 attempt。修正後這項檢查不計入本 claim 在同一個 stage 已預留的 Ready job 自己的預留，與該 stage 自己的額度判斷一致；其他 claim、同 claim 其他 stage 與執行中 job 的預留照舊計入，還沒有預留時的選模結果不變。
+- 退回後改派並已預留的 job，在改派模型自己的額度掉到預留下限或守門線以下、原模型恢復時，沿用既有的凍結判定保留，不再改指回原模型而取代已預留或啟動中的 job。
+- 測試：新增 `m6_scheduling_race`，在啟用策略的檔案資料庫上以兩條連線驗證派工、準備過期、啟動、重選的排程競爭（左先、右先、同時出發）；並修正三處偶發失敗的既有測試（ETXTBSY 計數、wrapper Alive 等待、fake harness 的 stdin 擷取檔改以 rename 寫出）。
+- 選模（`fallback_trace_with_demand`，`fallback_trace` 為不帶需求的相容入口）與交易預留（`subscription_reservation_check`，write.rs 呼叫；`subscription_reservation_ok` 為相容入口）都呼叫它；S 依訂閱身分彙總、每個開放預留只計一次，可先投影釋放指定舊 JobRef。`next_step` 的主要選模（`decide_availability` 呼叫處）與其 trace 重建改走 `decide_availability_with_quota_gate`，使 `fallback_trace` 與推導保持一致，並依 stage persona 帶入預留比例 Q：`ResourceFacts.reservation_quota_pct`（新增，可缺；daemon 載入 facts 時填入 `DaemonConfig.quota_reservation_pct`，與 write.rs 交易預留同一來源），缺項才退回 `default_reservation_quota_pct`（planner 2、builder 5、reviewer 3）。設定值不同於預設時（例如 builder=25、R=30）選模與交易預留都拒絕，有測試 `configured_reservation_quota_is_the_single_source_for_selection`，因此 R=20、S=6、builder Q=5 時選模與交易預留都拒絕該訂閱。`FallbackTrace` 新增 `quota_gate_notes`（可缺）。
+- 既有測試期望變更：
+  - `thala-domain/tests/m4_domain_types.rs` `subscription_reservation_reports_slot_and_weekly_quota_limits`：改前 `Err(QuotaReservedBelowThreshold { subscription })`；改後 `Err(QuotaRefused { subscription, refusal })`（refusal 帶 R=15、S=3、Q=3、預留後剩餘 9）。理由：拒絕原因須保留原始數值；是否拒絕的結果不變。
+  - `thala-domain/tests/m4_domain_types.rs` `fallback_trace_treats_missing_snapshots_as_available_and_waiting_as_a_stop` 末段（R=15、同訂閱開放預留 S=10、Q=0）：改前 `selected == Some(codex)` 且 `!entered_api`；改後 `selected == Some(pi)` 且 `entered_api`。理由：預留後剩餘 5% 低於 10%，交易預留會拒絕該訂閱，選模不應再選中它（本張修正的不一致）。
+  - `thala-store/src/write.rs` `weekly_threshold_refusal_names_subscription_remaining_threshold_and_times`：只改錯誤值的建構（同上新變體），斷言不變。
+  - `thala-domain/tests/invalidation_matrix.rs` `s12_4_freshness_class_correctness_requires_recheck`：週額度輸入改前 12、改後 16（快照變數 `quota_12` 改名 `quota_16`），其餘斷言不變。理由：選模現在扣除 builder Q=5，12% 預留後剩 7% 低於 10%，該訂閱會被排除；16% 仍可用，保留「可用→不可用」的測試意圖。
+  - 型別命名改為符合 naming lint 的後綴：`QuotaDemandFacts`、`QuotaRefusalReason`、`QuotaGateOutcome`；上列測試中出現的舊名同步更名，斷言不變。
+  - 其餘測試檔因 `FallbackTrace` 新增欄位，僅在 struct 字面值補 `quota_gate_notes: Vec::new()`，斷言不變。
+- 既有測試 `f_pi6_fallback_trace_selected_matches_next_step_derivation` 改變：改前以 `fallback_trace`（Q=0）對照推導；改後以 `fallback_trace_with_demand` 帶入與推導相同 persona 的 Q。理由：推導依 persona 帶入 Q，Q=0 時在 R-S 落於 [10,10+Q) 會與推導分歧，造成間歇失敗。
+  - `m5_chd12_allowed.json` 已登記該 proptest 條目。
+- 新增 cortex 未決工作只讀掃描器（`installer::cortex_scan`，M6 D1-2）：讀 coordinator 的 jobs.json 與 evidence，依工作身分投影 done／reject／未決（附原因碼與依據），並計算 active attempt；不把 pending effects 與 live writer 當成零。
+- 文件補記（只加文字，不改程式行為）：`docs/m6-spec.md` 升為 r19，併入 owner 2026-12-23 裁決 Q41、Q44、Q45 與 Q53、Q54 的例外，新增 §4.5 現行行為補記；`docs/m6-design/wp-b0-dynamic-scheduling.md` 新增 §13 實作與設計的差異；`docs/scheduling-policy.md` 改記策略數字的核定範圍，並新增「新的 harness」的步驟。
+- `thala-usage` 固定副本的 SKILL.md 補記同 UID 模式採信 `ship_required` gate 證據的條件，canonical-skills.json 的 digest 與 source_version 同步更新。
+- 舊 changelog 片段刪除已不符現況的敘述（store 拒收到期授權、各項已接線的說明、策略數字的舊說明等）。
+- CI（GitHub Actions 計費，owner 12-04）：`Tests` 的 feature 分支只由 pull_request 觸發，push 只留給 main，同一次推送不再跑兩份；Windows job 只在 main 或 PR 帶 `ci:windows` label 時執行（PR 中途加 label 會只補跑 Windows）；linux 工作在 test-support 失敗後只繼續 root-mode 與兩個 cargo tree 檢查，crash points 的 release 建置、mingw 下載與 Windows 交叉檢查只在前面全部成功時執行；mingw 下載移到 Windows 交叉檢查前。`scripts/tests/check_linux_test_workflow.py` 改為檢查新的條件。
+- preflight 新增 `tests-test-support`（`cargo test -p thala-daemon --features test-support --no-fail-fast`），本機推送前就會執行 CI linux 的 test-support 測試；root-mode 與 Windows 仍只在 CI 執行。
+- ship candidate 的 integration gate 啟用 `thala-daemon/test-support` 測試（gate revision 2→3）；root-mode 與 Windows 測試仍由 GitHub CI 補驗。
+- CI：主機的 root-mode uid tests 步驟排除容器契約測試（`m4_wp8::`），這批測試由 container 工作在 image 內完整執行並核對數量。
+- planner 的 plan 標記規模過大（sizing_not_green）而授權沒有子 claim 的拆分額度時，先詢問主 agent：自行拆分並撤回，或回答 approve 繼續原 plan；不再直接派出 plan review 與 build（issue 82 的第一部分）。
+- 修訂 M6 gb10 交接盤點及非 root 同 UID 直接部署規格。
+- 測試：新增收取提交後的切點 `core_harvest_after_commit`（`CrashPoint::CoreHarvestAfterCommit`），只在 test-support 建置有作用，正式建置行為不變；`m6_scheduling_recovery` 新增收取交易前後中止的恢復測試，並移除遺留的除錯輸出。
+- 新增 `docs/m6-scheduling-acceptance.md`：登記動態調度（X10）D1～D10、WP-B-INT 與設計第 2～17 張驗收對應的測試。
+- 啟用策略時，啟動途中的 job 不再因輪替、格數、守門線或策略切換被取代。
+- `CLAUDE.md`「本 repo 定位」加入設計原則 DRY、KISS、YAGNI（owner 2026-12-05）：先沿用既有的工具與規則、先拿掉問題的來源再考慮加機制、只做目前範圍需要的；審查意見建議新增機制前要說明不加的代價。
+- `docs/m6-spec.md`：M6 實作規格 r16（定稿）。包含工作線 G（成果整合與回 main：出關才開 PR、整合分支只放 Thala 的成果、本機驗證沿用既有工具），以及 owner 2026-12-05 對十三項待裁決事項的裁決。
+- `docs/m6-design/`：M6 三份設計先行的定稿——直接部署（WP-A0）、動態調度（WP-B0）、汰換 cortex 與安裝（WP-D1）。各經 astra 四到六輪對抗審查，並併入 owner 2026-12-05 的裁決；之後拆成 claim 時以這三份為依據。
+- 補上 M6 正式 migration 的升級、備份還原、版本相容與失敗回滾測試。
+- 測試：補 C9-R1 真實 adapter 情境、copilot 腳本改用 `write_executable_without_write_fd`、C8 與 release 測試的穩定性修正、容器測試改用 manifest 的 monitor_wire 協定版本。
+- 修訂 M6 規格，記錄 gb10 同 UID 直接部署與 owner 12-16 裁決。
+- 調整 M6 交接簽核規則，明確區分 owner 簽核與主 agent 自動執行的範圍。
+- 受管 Local 的 agent 手動刷新改由 daemon 使用認證快取執行，避免 CLI 寫入錯誤的登入狀態。
+- 受管 Local job 與 CargoTest gate 使用程式根目錄的 cargo-vendor 離線執行，缺少或無法讀取時拒絕啟動。
+- 受管 Local 的 Core 啟動與初始化使用 current release，並依 UID 隔離模式切換身分。
+- 受管 Local 執行 release 啟動、相容性檢查與 Core 協定準備，並僅於容器清理 probe。
+- 受管 Local release 依執行模式檢查擁有者與還原檔案，並以 Core 身分量測。
+- 受管 Local 使用 UID 隔離時，拒絕所有租約 UID 池皆為空的設定。
+- 受管 Local UID 啟動時拒絕缺少 volume-set.json 的既有資料庫。
+- 受管同 UID 直接部署的 Claude job 依 owner Q51 使用非互動權限，並保留授權與隔離檢查。
+- 設定 consumer 端點時啟動唯讀 monitor，並在 daemon 關閉時一併停止。
+- Monitor runtime 狀態新增可選 DB 身分摘要，並記錄 consumer 的 cursor 恢復契約。
+- monitor 的 job inspect 新增選用結果入庫時間，並說明其與啟動時間的差異。
+- 修復租約程序結束後的 attempt object 群組與權限，並停用 job 的自動維護。
+- 保護 attempt object 根目錄，避免 job 刪除預建的 fan-out 目錄。
+- planner 輸出無效時，doctor 與重試 prompt 顯示最新 attempt 的淨化欄位路徑。
+- Core 特殊 view 加入結構化 projection_errors，並對齊 planner 與父 claim 級聯失敗的受阻診斷。
+- 啟動時處理待辦的明確 image 採用，並驗證 Local 還原後重新採用舊 release。
+- test：cortex_inventory 測試改用不在 /home 之下的合成前綴，避免 R-21 結構性規則命中；m6_a2_path_derivation 測試檔加上 `#![cfg(unix)]`（#103、#102）。
+- 改派的 Ready job 預留後曾被誤認為前次模型，導致反覆取代；現在排除造成本次改派的失敗 attempt 模型。
+- 直接部署新增 rollback-runtime，還原升級前備份並保留 Drain 歸屬。
+- installer：`rooted` helper 改由 `installer.rs` 直接宣告（不再掛在 fixture 之下），新增只刪除 symlink 本身的 `unlink_symlink`（D1-4a）；一般讀寫與遞迴刪除仍拒絕 symlink。
+- 將 runtime-base 的來源版本中繼資料移至套件安裝之後，讓跨 commit 建置可沿用 apt 與 Node 下載快取。
+- 同 UID 設定停用主機連線取樣，並允許 owner 明確確認 Docker API 的 root 等效權限。
+- 受管的同 UID 直接部署採信 `ship_required` gate 的證據（owner 2026-12-23 Q53）：先前這類證據一律 `accepted=false`，直接部署無法合併任何需要 hygiene／integration gate 的 claim。未受管 Local 與開發、測試用的同 UID 執行維持不採信；隔離等級仍記為 `same_uid_opt_in`，doctor 列為 owner 已接受的差異。
+- 共用 claude 與 codex 同訂閱模型的最新額度觀測，並保留各模型獨立限流狀態。
+- 測試：`s11_12_copilot_prompt_never_in_argv` 與 `wrapper_relocatable` 寫出可執行腳本時改由 `/bin/sh` 寫入，測試行程不持有寫入描述元，消除偶發 ETXTBSY（#101）；`m6_jev_complexity_key` 加上 `#[cfg(unix)]`（#102）。僅測試變更。
+- fix(store): `load_claim_facts` 的 `load_latest_snapshots` 改為每個 kind 只讀取並解析最後會被採用的那一列（走 `snapshots_kind_seq` 索引），成本不再隨 snapshot 總數成長；選中的列仍經 `load_snapshot` 驗證 id 與 digest（#105）。
+- 測試：`m5_tier_selection` 的 `s16_tier_trace_recorded_in_selection_trace` 與 `s16_copilot_outage_does_not_record_intervention` 偶發失敗。原因：夾具預放的 Ready job 綁授權清單第一個 codex 模型（不是 tier 規則會選的模型），負載高時 Core 啟動工作先於推導啟動它，造成沒有 candidate 或 contract_violation，之後選模沿用同一模型被排除。作法：adopt 計畫後、啟動 daemon 前以 `supersede_ready_job` 取代該 job，讓第一次建置由 Core 派工。
+- 升級容器 image 後，等待 release 維護結束再重開 Drain，逾時時提供手動重試指令。
+- harness wrapper（agy、copilot、pi）改從自身實際位置定位同一產物內的真 CLI 與 Node，不再依賴固定的 `/opt/harness`、`/opt/node`；預設位置不存在或放著另一版本時仍使用自己這一版（A3-9b）。新增 `wrapper_relocatable` 回歸測試。
+
+### Fixed
+
+- 修正受管 Local 還原時略過懸空 sidecar 符號連結的問題，並補強 release 權限回歸測試。
+- 修正受管 Local 啟動時從完整的憑證快取世代複製至 job HOME。
+- 修正 root 受管 Local 以 release_probe_uid 探測 Docker Unix socket，並在啟動與週期檢查套用結果。
+- 修正 Local UID 租約的 CargoTest 測試執行檔繼承 attempt Git object 環境，確保測試 fixture 各自隔離。
+- 修正持有 UID 租約的 Local CargoTest 執行期間回收已收養的殭屍程序。
+- 修正 Local UID runtime 目錄擁有者，並補充 candidate-test 私有 daemon 與 Codex 設定檔的 root 測試。
+- 修正 Local 租約啟用時的準備擁有者、skill 與憑證交付流程。
+- 修正已觸發 automount 的可見掛載判定，避免誤報遮蔽或離線。
+- 修正 direct up bootstrap 新建 S 中間層目錄時的權限，保護全新安裝的目錄名稱。
+- 修正 agy 巢狀錯誤事件分類，並從已記錄的 stderr 額度訊息保存週重置時間。
+- 現象：agy 表宣告 `free_quota` 後，每次盤點都記錄「免費額度查詢失敗：agy 結束碼 Some(78)」，agy 週額度一直未知。
+- 原因：出貨的 `agy` 是 wrapper，提示必須由 stdin 交付；免費用量查詢（`-p /usage --output-format json`）沒有提示內容，被以 78 擋下。既有測試的假 agy 沒有經過 wrapper，測不出來。
+- 修正：wrapper 對這一組完整參數（四個，內容與順序皆須相符）直接轉給 `agy-real`，其他沒有提示的呼叫仍以 78 拒絕；新增測試以 `include_str!` 載入出貨 wrapper 驗證。
+- Core 的等待收集判斷（`derive_core_step_with_gate`）改為適用所有 persona：同一 stage 的 current job 處於 `Launched` 或 `Terminal { collected: false }` 時，不再建立新的 attempt，改為等待結果收集後再依實際結果推導下一步。先前只限 planner 與 plan review，build／review 會在前一個 attempt 結果收集前重複派工（#111）。
+- 有啟用策略時，沒有後繼的重選（`reselect_ready_job`）也會核對準備時的策略與授權序號；Core 載入 facts 後策略或授權再次變更時，該輪放棄並於下一輪以新 facts 重新推導，不再釋放預留，也不再記錄由未推導過的策略產生的 `selection_waiting`。
+- 授權修訂後，下列五處改依最新版本判定：必要 skill 的模型過濾、訂閱並行上限的模型名單、子 claim doctor 告警、planner 骨架與 prompt 的 git 操作與風險審查設定，以及 facts 載入時的 workspace 容量與受阻詢問期限。
+- 修正 Codex token 刷新失敗與 Claude 401 的認證失敗分類，避免同模型重試。
+- codex job 以非 0 結束且 `turn.failed` 回報「You've hit your usage limit」時，由程式判為週額度或 5 小時額度用盡（或單一模型不可用）並改派其他模型；重置時間依該 job 的 rollout 求得時差後換算寫入額度觀測。既有安裝不必修改 `daemon.json`，但要升級 runtime，只更換 Core 不會生效。
+- 修正啟用排程策略時 reviewer 保留的資格、派工開關與額度守門線判斷。
+- 修正多個 API 候選時逐一檢查策略資格並保留排除原因。
+- 原本：planner（Initial）、整合修復、衝突解決、衝突審查，以及 plan 審查退回後的 planner，原因固定，選模不看最新失敗，所以 ModelUnavailable 時一直派同一個模型直到 RetryExhausted，語意失敗後也不保證沿用原模型；`Capacity` 對應到等待，不計重試，stderr 出現 capacity unavailable（claude、codex、agy）或 overloaded_error（pi）時會無上限地再派同一個模型。
+- 現在：選模改用 `model_selection_reason`，依最新 attempt 的失敗為 Reassign 或 SemanticRepair 選模（producer 的 reason 與輸入不變）；`reassign_excluded_model` 在沒有其他授權模型能接該 stage 時不排除失敗的模型；`FailureClass::Capacity` 改為 Reassign，計入重試上限，pi 的 overloaded_error 也會改派；其他訂閱都滿格時由既有的容量判斷等待。
+- 修正 daemon、volume adopt 與 T0 工具的 schema 範圍，使其跟隨已註冊的 migration。
+- 修正 Copilot 429 逾時測試在高負載下的啟動時間競爭。
+- 修正 Cortex 停止期限檢查，並補齊 gb10 副本匯入探測。
+- 修正 clone head 可達來源判定，排除清單內待刪的主 repo ref。
+- 修正 Cortex Git 清理執行器的 clone 事實判定、刪除前複查與續跑。
+- 修正 Git 清理觀察：強制檢查未追蹤檔，並使用實際保留的 ref 判斷 clone 可達性。
+- 修正 Git 清理子程序的環境隔離，符合 daemon 環境變數存取規則。
+- 修正 Git 清理命令繼承環境變數時可能操作錯誤 repo，並以隔離子程序驗證。
+- 修正 Git ref 查詢接受 revision expression 的問題，改以完整 ref 名稱精確查詢。
+- 修正 Git 清理測試夾具對外部物件目錄環境變數的隔離。
+- 修正 Git 可達性檢查對待刪 ref 的排除方式，避免誤判唯一可達的提交。
+- 修正 Git 清理拒絕 symbolic ref，避免條件刪除跟隨至清單外目標。
+- 修正移除前的 Git 已追蹤檔查詢，將清冊路徑視為字面路徑。
+- 修正 D1 舊 Thala 退役文件的兩段式順序、保存物保留條件與卡片對照。
+- cortex 掃描：abandon 證據改依 cortex 實際格式檢查（`authority_digest` 等於 run 的 `source_revision`，檔名為整份內容的 canonical 雜湊），真實證據不再被判為無效。
+- `scan_legacy_roots`：已套用 owner 裁決且 phase 為 `merged` 的 `delivery_not_done` 效果不計入 `pending_effects`，改記入 `LegacyScanRecord.settled_by_ruling` 並輸出於 rehearse 報告。
+- 修正 Cortex 清冊項目刪除後的 writer 重啟判斷與 systemd unit 缺席處理。
+- 修正 Cortex Git ref 清冊缺席驗證，並驗證混合 Git 與一般清冊的移除順序。
+- 修正 Cortex 清理後的 worktree 路徑缺席驗證，並補上清冊不一致時停止的測試。
+- 修正正式替換 recover 保留先前 journal 項目與簽核。
+- 修正 Cortex 交接復原時已移除的 program copy 與 not-found user unit 停用判定。
+- 修正第 10 步故障續跑演練的 run 關聯斷言，並啟用該測試。
+- 現象：GitHub 的 linux 檢查固定失敗 3 項（m6_a4_direct_observe 的 doctor_and_signals、m6_a4_direct_sync 的 skills_generations_and_invalid_root 與 credentials_and_jev），輸出「REFUSED host 磁碟低於門檻」。
+- 原因：direct 夾具的假 findmnt 一律回 `/`，thala-ctl 再用真的 df 量主機根目錄，預設門檻 100 GiB；剩餘空間少的執行機器會被拒絕，空間多的主機測不出來。
+- 修正：夾具 `Fixture::command` 設定 `THALA_TEST_FREE_BYTES`，與其他腳本測試一致；低於門檻的拒絕行為仍由 disk_guard_and_receipts 以 1 覆寫後驗證。
+- 修正直接部署設定的 shell 字面值驗證，並補強安裝與 smoke 命令測試。
+- docker/Dockerfile 內嵌的 builtin release 腳本 `monitor_wire` 改為 3，與 `MONITOR_WIRE` 一致（issue #104），正式 image 得以建置。
+- `m5_dockerfile_lint` 的假 Core 改由 `DAEMON_PROTOCOL`／`MONITOR_WIRE` 產生，並新增腳本字面值與 Rust 常數的同步斷言；`wp4a2-regressions.py` 的假 Core 同步為 3。
+- 修正 `release_seed` 單元測試 `s17c_2_...` 的假 Core 自報 `monitor_wire` 由 2 改為 3，與 Dockerfile 腳本及 `MONITOR_WIRE` 一致；同步更新 F-CHD12 該筆條目的 `after_tokens`。
+- 修正換版後 doctor worktree 掃描暫時失敗時的原因顯示與限時重試。
+- 修正 sizing 過大時漏引子 claim 的 plan 修訂與採納阻擋。
+- 修正 admin check-config：檢查 harness 派工設定，拒絕無效的啟用表並警告停用表。
+- 修正清冊刪除預檢保留過多目錄描述符，並新增低上限多目錄回歸測試。
+- 修正 Cortex user 單元篩選與 timer 缺少 MainPID 的處理，並統一演練與交接的 writer 重啟判定。
+- 修正退役時 Docker inspect 明確指定容器類型，避免誤認同名物件。
+- 修正 Cortex 停用已移除的 wants 連結在清理與續跑時的 journal 核對。
+- 修正 direct down 測試的停止期限，避免成功情境因跨秒而提早逾期。
+- 修正直接部署匯出唯讀映像目錄時，延後還原目錄權限並保留檔案及連結。
+- 修正預設設定產生器接受 OWNER/REPO 格式的 repo ID。
+- 修正直接部署交接：user unit 與 thala-ctl 的 PATH 補上 harness/bin、node/bin、rust/cargo/bin，與預設設定產生器的順序一致；內建 smoke 授權增加較高 tier 的模型以滿足 reviewer_above_builder；seed-repo 把來源每個分支建立為同名本機分支，使 main 不是 HEAD 時 smoke claim 仍有目標分支。
+- 修正容器 Docker API 探測的 DNS 重試與啟動逾時訊息，保留 DNS 逾時阻擋。
+- 修正 daemon 測試夾具在 claim 授權與 Ready job 帳本寫入期間暴露不完整資料。
+- 修正待啟動 job 的訂閱額度推導，避免重複計入自身預留。
+- 修正 cortex 交接第 10 步中斷後無法續跑：刪除 journal 已有意圖時，停用副本改以「身分相符且權限為 000 或恢復值（有 RestoreMode 意圖）」判定仍受控，不再做匯入探測。
+- 修正升級後重開維護等待測試對整秒邊界的依賴。
+- 修正 daemon schema 範圍測試依 store 已註冊 migration 判定上限，涵蓋測試支援 feature 的依賴統一。
+- 修正 monitor socket 測試使用相對資料庫路徑而在工作目錄留下維護鎖。
+- 修正：gate 變更核准在重用 lineage 祖先證據時，改以目前驗收 subject 的 candidate 查詢，父核准不再放行子 candidate。
+- 修正 installer 的 c9 測試寫出假 ctl 時可能因並行 fork 而遇到 ETXTBSY。
+- 修正 installer 測試並行執行假命令時可能發生的 ETXTBSY。
+- 修正 Local 事故 attempt 持有租約時，重啟補封存並清除 launch 中登記。
+- 修正 Local job 放棄 launch 時，依未釋放租約撤銷憑證並保護封存目錄。
+- 修正持有租約的 Local job 身分驗證與輔助群組清除，清除失敗時拒絕啟動。
+- 修正 Local UID 租約的憑證授予與撤銷，依持久紀錄處理重試。
+- 修正 Local UID 隔離 builder 的量測，使用並驗證逐 attempt object context。
+- 修正：`next_available_model`（主模型被跳過後的退路選模）與 `m5_builder_currently_available`／`m5_reviewer_model_available` 改用 `decide_availability_with_quota_gate`（含既有預留與該 persona 的 Q），不再選中交易預留會拒絕的同訂閱模型；新增測試 `b4_fallback_quota_gate_tests`（未修改既有斷言）。
+- planner 的 plan 有格式錯誤（例如 tasks[] 缺 done、未知欄位、型別錯誤）時，在收取當下判為輸出無效並在授權的重試上限內重新規劃，claim 不再永久停在「plan 採納失敗」；重試用盡時訊息標明是 planner 輸出無效。升級前已因此受阻的 claim 以取消後重送處理（issue 80 第二部分的前半）。
+- CI：root-mode uid tests 步驟從同一次建置取出 `thala-isolation-probe`，安裝到 `/opt/thala/bin/thala-isolation-probe`（root:root 0555），對應產品寫死的探針路徑；先前在 GitHub runner 上因找不到探針而失敗。產品程式與容器內路徑不變；新增 `ci_root_probe_workflow` 測試固定 workflow 的取檔與安裝順序。
+- （由 Thala 在 v0.0.1 正式環境中自行完成：issue #85 由 agy 擔任 builder、全程零介入。）
+- Core 讀取 facts 後、取代 Ready job 之前，該 job 已被啟動時，reconcile 不再因「只接受 Ready job」而失敗；改由下一輪重新推導，不重複派工。
+- agy 的額度用盡（Individual quota reached）判為週額度用盡並改派其他模型；單獨的 RESOURCE_EXHAUSTED 判為限流並等待。
+- claim 以 Done 結案後，寫入父子 claim 的終局 view；已結案的 view 不再因全域序號前進而顯示過期。
+- 外連擷取的 stop 路徑：主流程與訊號處理對同一個子行程重複等待，CPU 吃緊時會把已排空的擷取誤記為「capture drain unproven」；改為由子行程自行記錄結束狀態，無法證明排空時仍視為未完成。
+- （以上由 Thala 在 v0.0.1 正式環境中並行完成。）
+- 修正：`read_proc_stat` 以替代字元讀取 `/proc/<pid>/stat`，程序名稱被截在多位元組字元中間時不再使 `process_map` 失敗（325e542d、119fb57e 事後審查找到的缺陷，owner Q53、Q54）。
+- 修正 managed local 檔案擁有者測試：以暫存 fixture 檔案的 SHA-256 建立 release id 與 manifest，確保與 binary 內容一致。
+- 修正 migration 同一交易內建立稽核表後，後續 migration 的 witness 寫入未留下 attested 紀錄。
+- 修正 monitor 遇到超過資料庫通知序號高水位的 cursor 時回報 CursorExpired，讓 consumer 重新查詢狀態。
+- 修正測試假探針在並行 fork 時偶發無法執行的競態。
+- 補齊 `docker/tests/wp4a2-process-probe/Cargo.lock` 中 thala-daemon 缺少的 rustix 依賴（只動 workspace crate 依賴，第三方版本不變），並在 `lint.rs` 新增只讀檔案的 probe 鎖檔與根目錄鎖檔一致性測試。
+- `s17c_9_r3_install_recovers_from_transient_etxtbsy` 的嘗試次數改為至少 3 次並確認注入確實發生；`m5_aud5_watch` 時限改為 20 秒，證據檔出現後即以 TERM 結束 watch。
+- 修正 image-builtin promotion 失敗後 daemon 重啟反覆自動重試，並在 doctor 說明處理方式。
+- 修正已取代且從未啟動的 builder worktree 無法回收，造成 workspace 容量耗盡。
+- 修正 release fixture schema 版本，讓其跟隨最後一個正式 migration。
+- release 的 retain_backups 與 retention 的備份判定走訪位置一致：判定選中但沒有 promotion 紀錄的檔不刪，卻仍算已處理，不再多刪較新的有紀錄備份；prune_backups 的閉包改回報已刪、不刪、失敗三種結果。
+- release 的 retain_backups 改與 retention 共用同一個備份保留判定，且只刪檔名出現在 promotion 紀錄 backup_path 的備份；操作者放在 backups 目錄的其他檔案、symlink 與無紀錄的 sqlite 檔不再被刪除（#11）。
+- 修正 root 測試執行 git worktree prune 時的儲存庫擁有權檢查。
+- 修正 root 測試夾具的 Git worktrees 鎖定佔位，避免 prune 後布局消失。
+- 修正 root 測試的 runtime 目錄擁有者與權限，使其符合 baseline 目錄檢查。
+- 受管的同 UID 直接部署執行 CargoTest gate 時，與容器部署一樣回收由 wrapper 收養的孤兒程序；先前以 `/proc/<pid>` 判斷程序結束的 4 項測試必定失敗，integration gate 無法通過。
+- 修正取樣執行緒停止後測試過早檢查系統執行緒目錄，造成的偶發失敗。
+- 修正 retention 清理唯讀 skill mount、cache 與其他目錄時的權限不足，並避免改動樹外硬連結檔案的權限。
+- 修正 claim 結案後終局 view 殘留受阻狀態，並驗證父子 claim 的狀態跨 tick 保持一致。
+- 修正 root 測試夾具的 Git worktrees 目錄與佔位檔權限，使其符合 layout 建立的模式。
 
 ## [0.0.1] - 2026-12-04
 

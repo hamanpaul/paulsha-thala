@@ -1,1 +1,0 @@
-- feat(daemon): 新增 `installer::cortex_effects` 只讀掃描，列出 cortex coordinator 與 control 目錄中所有未收斂的外部效果（control request、交付 journal、交易檔、暫存殘留、額度預留、job spec、commit-spool 的 .part），無法讀取或格式損壞時回傳錯誤而非空清單。

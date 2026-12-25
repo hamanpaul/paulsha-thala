@@ -1,1 +1,0 @@
-- 測試：新增 D3 額度解析驗收測試（claude／codex fixture 原值、codex 缺欄位、有效期反例二），不改產品程式。

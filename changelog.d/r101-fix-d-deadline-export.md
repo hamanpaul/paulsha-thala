@@ -1,1 +1,0 @@
-- fix(m5): `thala_ctl_m5_deadline` 不再 `export -f` 全部函式；改以暫存檔 source 序列化函式（含 heredoc 的函式由其來源 `.sh` 重新載入），消除 `error importing function definition for thala_ctl_cred_shape_check` 雜訊污染 watch／preflight 輸出（R101 F4）。

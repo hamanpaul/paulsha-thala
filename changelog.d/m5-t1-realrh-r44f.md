@@ -1,4 +1,0 @@
-- Plan reviewer 不論 independence 設定一律排除 planner 原模型；保留 DifferentHarness 的額外限制。無可用 reviewer 時持久顯示原因，更新授權後可恢復派工，補 None 單／多模型、重啟、launch 與 evidence regression。
-- 低風險及不要求 review 的 Plan 採納沿用 d138f8d 原函式內容，保留 decision 先提交的 M4 中斷契約；高風險且要求 review 才走原子採納。不修改 M1～M4 測試、baseline 或 allowance。
-- 本機 gates 的 workspace test 明確啟用 thala-daemon/test-support，輸出保留完整測試紀錄，避免 feature 條件使 wp14_planner 零測試仍宣稱通過。
-- R44 外置測試模組移至正式 tests 樹，保留既有 writer 入口與 open-path 守衛；完整 test 使用 --no-fail-fast，保留所有 executable 結果。

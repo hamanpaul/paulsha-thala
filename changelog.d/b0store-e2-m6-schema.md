@@ -1,1 +1,0 @@
-- 新增 M6 調度策略版本與事件的 append-only schema 及 witness 基線。

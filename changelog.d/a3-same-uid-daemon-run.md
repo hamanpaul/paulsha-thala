@@ -1,3 +1,0 @@
-- daemon：Container 部署在 UID 隔離條件不成立時，即使 `same_uid_execution_enabled=true` 也拒絕啟動，不退為同 UID；Local 與隔離成立的行為不變（A3-3）。
-- 判斷服務：未設定任何 judgment provider 時，doctor 新增「判斷服務停用」說明（沿用 `JudgmentProviderDegraded`）。
-- 測試：新增以產生器同 UID 模式設定、非 root 啟動 daemon 的整合測試（憑證來源為空、判斷服務停用、無同 UID 授權不派工）。

@@ -1,1 +1,0 @@
-- 隔離探針（thala-isolation-probe）的正式路徑改由 `paths.program_root` 推導（`<program_root>/bin/thala-isolation-probe`），預設 `/opt/thala` 時與原路徑相同；執行前驗證身分（一般檔案、非符號連結、root 擁有、群組與其他人不可寫），不符即拒絕執行並留 doctor 紀錄。

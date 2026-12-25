@@ -1362,6 +1362,8 @@ mod tests {
                 api_estimate: Some(thala_domain::budget::Units(2)),
                 refusal: None,
                 tier: None,
+                quota_gate_notes: Vec::new(),
+                scheduling: None,
             };
             connection
                 .execute(
@@ -3350,6 +3352,8 @@ mod tests {
             api_estimate: Some(thala_domain::budget::Units(2)),
             refusal: None,
             tier: None,
+            quota_gate_notes: Vec::new(),
+            scheduling: None,
         };
         connection
             .execute(

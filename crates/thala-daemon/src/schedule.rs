@@ -16,6 +16,9 @@ use crate::config::DaemonConfig;
 
 #[derive(Default)]
 struct ScheduleState {
+    started_unix: Option<u64>,
+    login_required_bindings: BTreeMap<HarnessKind, Digest>,
+    login_required_cleared: BTreeSet<HarnessKind>,
     last_discovery_unix: Option<u64>,
     last_credential_poll_unix: Option<u64>,
     credential_polls: u64,
@@ -28,6 +31,78 @@ struct ScheduleState {
 }
 
 static SCHEDULE_STATE: OnceLock<Mutex<ScheduleState>> = OnceLock::new();
+
+/// 回傳登入失敗是否已因憑證更新或 daemon 重啟而解除。
+pub fn login_required_cleared(harness: HarnessKind) -> bool {
+    SCHEDULE_STATE
+        .get_or_init(|| Mutex::new(ScheduleState::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .login_required_cleared
+        .contains(&harness)
+}
+
+fn update_login_required(
+    records: &BTreeMap<HarnessKind, u64>,
+    started: u64,
+    bindings: &mut BTreeMap<HarnessKind, Digest>,
+    cleared: &mut BTreeSet<HarnessKind>,
+    versions: &BTreeMap<HarnessKind, Option<Digest>>,
+) {
+    bindings.retain(|harness, _| records.contains_key(harness));
+    cleared.retain(|harness| records.contains_key(harness));
+    for (&harness, &observed) in records {
+        if cleared.contains(&harness) {
+            continue;
+        }
+        match bindings.get(&harness) {
+            None if observed < started => {
+                cleared.insert(harness);
+            }
+            None => {
+                if let Some(Some(version)) = versions.get(&harness) {
+                    bindings.insert(harness, *version);
+                }
+            }
+            Some(bound) => {
+                if versions
+                    .get(&harness)
+                    .and_then(|v| v.as_ref())
+                    .is_some_and(|version| version != bound)
+                {
+                    cleared.insert(harness);
+                }
+            }
+        }
+    }
+}
+
+fn harness_credential_version(
+    config: &DaemonConfig,
+    harness: HarnessKind,
+) -> io::Result<Option<Digest>> {
+    let Some(table) = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == harness)
+    else {
+        return Ok(None);
+    };
+    if table.credential_files.is_empty() {
+        return Ok(None);
+    }
+    let mut files = Vec::new();
+    for file in &table.credential_files {
+        let Some(content) =
+            crate::cred::read_cached(Path::new(&config.paths.credential_cache_dir), file)?
+        else {
+            return Ok(None);
+        };
+        files.push((file, Digest::of(&content)));
+    }
+    files.sort();
+    Ok(Some(Digest::of(&files)))
+}
 
 /// A source change remains outstanding until a discovery using the new cache is actually queued.
 /// Pending tasks still own their old HOME, so their result cannot acknowledge the new generation.
@@ -49,15 +124,15 @@ pub fn credential_discovery_pending() -> bool {
         .is_empty()
 }
 
-/// Confirmed source/cache revocation remains authoritative even if a free login command fails.
-/// Local harnesses may authenticate without a file source. Only a previously observed source
-/// can be revoked there; container harnesses always require their declared source files.
+/// 來源或快取遭撤銷時，即使免費登入指令失敗仍維持撤銷。
+/// 非受管 Local 僅撤銷曾觀察到的來源；受管部署（Container 或
+/// managed_release 為真的 Local）一律要求宣告的來源檔案。
 pub fn credential_source_missing(config: &DaemonConfig, harness: HarnessKind) -> bool {
     config.harness_tables.iter().any(|table| {
         table.harness == harness
             && !table.credential_files.is_empty()
             && !crate::cred::missing_config_source_files(config, &table.credential_files).is_empty()
-            && (config.deployment == crate::config::DeploymentKind::Container
+            && (config.seeds_builtin_release()
                 || load_credential_sources(config)
                     .map_or(true, |sources| sources.contains_key(&harness)))
     })
@@ -73,11 +148,10 @@ fn load_credential_sources(config: &DaemonConfig) -> io::Result<BTreeMap<Harness
     }
 }
 
-/// Persist only positive, per-harness observations, keeping them after source/cache removal.
-/// These are metadata fingerprints, never credential content or content digests. A fresh daemon
-/// can distinguish revocation from Local's never-configured source without depending on tmpfs.
+/// 只記錄非受管 Local 曾觀察到的來源，以區分撤銷與從未設定。
+/// 受管部署（Container 或 managed_release 為真的 Local）不需要此紀錄。
 fn record_credential_sources(config: &DaemonConfig) -> io::Result<()> {
-    if config.deployment == crate::config::DeploymentKind::Container {
+    if config.seeds_builtin_release() {
         return Ok(());
     }
     let mut sources = load_credential_sources(config)?;
@@ -228,6 +302,7 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
         pending,
     } = context;
     let mut due = BTreeSet::new();
+    let started = *state.started_unix.get_or_insert(now_unix);
     let poll_due = state.last_credential_poll_unix.map_or(true, |previous| {
         now_unix.saturating_sub(previous) >= config.credential_poll_secs.max(1)
     });
@@ -252,12 +327,10 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
                     &fingerprint,
                     content.as_ref(),
                 ),
-                None if config.deployment == crate::config::DeploymentKind::Container => {
-                    initial_credential_source_changed(
-                        source,
-                        Path::new(&config.paths.credential_cache_dir),
-                    )?
-                }
+                None if config.seeds_builtin_release() => initial_credential_source_changed(
+                    source,
+                    Path::new(&config.paths.credential_cache_dir),
+                )?,
                 None => {
                     source_fingerprint(config, source, true, true)?
                         != source_fingerprint(
@@ -362,6 +435,39 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
     }
     match thala_store::facts::load_runtime_agent_observations(connection) {
         Ok((records, quotas)) => {
+            if poll_due {
+                let failures: BTreeMap<_, _> = records
+                    .iter()
+                    .filter(|record| {
+                        thala_domain::agent::supports_login_required(record.harness)
+                            && thala_domain::agent::is_login_required(record)
+                    })
+                    .map(|record| (record.harness, record.observed_unix))
+                    .collect();
+                let mut versions = BTreeMap::new();
+                for (&harness, &observed) in &failures {
+                    if !state.login_required_cleared.contains(&harness)
+                        && (state.login_required_bindings.contains_key(&harness)
+                            || observed >= started)
+                    {
+                        match harness_credential_version(config, harness) {
+                            Ok(version) => {
+                                versions.insert(harness, version);
+                            }
+                            Err(_) => eprintln!("credential cache read failed for {harness:?}"),
+                        }
+                    }
+                }
+                let previous = state.login_required_cleared.clone();
+                update_login_required(
+                    &failures,
+                    started,
+                    &mut state.login_required_bindings,
+                    &mut state.login_required_cleared,
+                    &versions,
+                );
+                due.extend(state.login_required_cleared.difference(&previous).copied());
+            }
             let mut deadlines = BTreeSet::new();
             for record in &records {
                 if !crate::discovery::rediscovery_due(std::slice::from_ref(record), &[], now_unix)
@@ -446,15 +552,15 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
     Ok(due.into_iter().collect())
 }
 
-/// Local sources may be a user's HOME. Never walk that directory: only declared credentials
-/// participate in polling and cache synchronization, so unrelated files and symlinks are untouched.
+/// 非受管 Local 的來源可能是使用者 HOME，只輪詢宣告的檔案。
+/// 受管部署（Container 或 managed_release 為真的 Local）輪詢整個專用來源。
 fn source_fingerprint(
     config: &DaemonConfig,
     root: &Path,
     content: bool,
     content_only: bool,
 ) -> io::Result<Digest> {
-    if config.deployment == crate::config::DeploymentKind::Container {
+    if config.seeds_builtin_release() {
         return if content_only {
             credential_contents_fingerprint(root)
         } else {
@@ -676,6 +782,287 @@ fn inode(_metadata: &fs::Metadata) -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn login_required_version_rules() {
+        let h = HarnessKind::Codex;
+        let a = Digest::of(&b"a");
+        let b = Digest::of(&b"b");
+        let mut bindings = BTreeMap::new();
+        let mut cleared = BTreeSet::new();
+        let records = BTreeMap::from([(h, 100)]);
+        update_login_required(
+            &records,
+            100,
+            &mut bindings,
+            &mut cleared,
+            &BTreeMap::from([(h, Some(a))]),
+        );
+        assert!(bindings.contains_key(&h));
+        assert!(!cleared.contains(&h));
+        update_login_required(
+            &records,
+            100,
+            &mut bindings,
+            &mut cleared,
+            &BTreeMap::from([(h, None)]),
+        );
+        assert!(!cleared.contains(&h));
+        update_login_required(
+            &records,
+            100,
+            &mut bindings,
+            &mut cleared,
+            &BTreeMap::from([(h, Some(b))]),
+        );
+        assert!(cleared.contains(&h));
+        update_login_required(
+            &BTreeMap::new(),
+            100,
+            &mut bindings,
+            &mut cleared,
+            &BTreeMap::new(),
+        );
+        assert!(bindings.is_empty() && cleared.is_empty());
+        update_login_required(&records, 101, &mut bindings, &mut cleared, &BTreeMap::new());
+        assert!(cleared.contains(&h));
+    }
+
+    #[test]
+    fn login_required_poll_uses_credential_contents_for_agy_and_copilot() {
+        use thala_domain::snapshot::SnapshotBody;
+        for (harness, name) in [(HarnessKind::Agy, "agy"), (HarnessKind::Copilot, "copilot")] {
+            for managed in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut config = config(dir.path());
+                config.managed_release = managed;
+                config.credential_poll_secs = 1;
+                if harness == HarnessKind::Agy {
+                    config.harness_tables.push(
+                        crate::agents::load_harness_command_table(concat!(
+                            env!("CARGO_MANIFEST_DIR"),
+                            "/harness/agy.json"
+                        ))
+                        .unwrap(),
+                    );
+                }
+                let path = match (harness, managed) {
+                    (HarnessKind::Agy, true) => "gemini/antigravity-cli/antigravity-oauth-token",
+                    (HarnessKind::Agy, false) => ".gemini/antigravity-cli/antigravity-oauth-token",
+                    _ => "copilot/token",
+                };
+                let source = Path::new(&config.paths.credential_source_dir).join(path);
+                fs::create_dir_all(source.parent().unwrap()).unwrap();
+                fs::write(&source, b"first").unwrap();
+                crate::cred::sync_config(&config).unwrap();
+                let connection =
+                    thala_store::connection::open_path(&dir.path().join("test.db")).unwrap();
+                let mut record: thala_domain::agent::DiscoveryRecord = serde_json::from_value(serde_json::json!({
+                    "harness": name, "cli_present":true, "version":"1", "available_models":[name],
+                    "login":"logged_in", "quota_readable":false, "skill_support":"unknown", "signals":[], "observed_unix":100
+                })).unwrap();
+                thala_domain::agent::mark_login_required(&mut record, 100);
+                thala_store::write::persist_discovery_batch(
+                    &connection,
+                    &SnapshotBody::AgentCapability {
+                        available: vec![],
+                        discovered: vec![record],
+                    },
+                    None,
+                    100,
+                )
+                .unwrap();
+                let tick = |state: &mut ScheduleState, now| {
+                    tick_state(
+                        TickContext {
+                            connection: &connection,
+                            config: &config,
+                            now_unix: now,
+                            pending: &BTreeSet::new(),
+                        },
+                        state,
+                    )
+                    .unwrap()
+                };
+                let mut state = ScheduleState::default();
+                tick(&mut state, 100);
+                assert!(state.login_required_bindings.contains_key(&harness));
+                tick(&mut state, 3701);
+                assert!(!state.login_required_cleared.contains(&harness));
+                let replacement = source.with_extension("replacement");
+                fs::write(&replacement, b"first").unwrap();
+                fs::remove_file(&source).unwrap();
+                fs::rename(replacement, &source).unwrap();
+                tick(&mut state, 3702);
+                assert!(!state.login_required_cleared.contains(&harness));
+                fs::write(&source, b"second").unwrap();
+                assert!(tick(&mut state, 3703).contains(&harness));
+                assert!(state.login_required_cleared.contains(&harness));
+            }
+        }
+    }
+
+    #[test]
+    fn login_required_poll_tracks_cached_content() {
+        use thala_domain::snapshot::SnapshotBody;
+        for managed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = config(dir.path());
+            config.managed_release = managed;
+            config.credential_poll_secs = 1;
+            let source = Path::new(&config.paths.credential_source_dir).join(if managed {
+                "codex/auth.json"
+            } else {
+                ".codex/auth.json"
+            });
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(&source, b"first").unwrap();
+            crate::cred::sync_config(&config).unwrap();
+            let connection =
+                thala_store::connection::open_path(&dir.path().join("test.db")).unwrap();
+            let mut record: thala_domain::agent::DiscoveryRecord = serde_json::from_value(serde_json::json!({
+                "harness":"codex", "cli_present":true, "version":"1", "available_models":["codex"],
+                "login":"logged_in", "quota_readable":false, "skill_support":"unknown", "signals":[], "observed_unix":100
+            })).unwrap();
+            thala_domain::agent::mark_login_required(&mut record, 100);
+            let save = |record| {
+                thala_store::write::persist_discovery_batch(
+                    &connection,
+                    &SnapshotBody::AgentCapability {
+                        available: vec![],
+                        discovered: vec![record],
+                    },
+                    None,
+                    100,
+                )
+                .unwrap()
+            };
+            save(record.clone());
+            let tick = |state: &mut ScheduleState, now| {
+                tick_state(
+                    TickContext {
+                        connection: &connection,
+                        config: &config,
+                        now_unix: now,
+                        pending: &BTreeSet::new(),
+                    },
+                    state,
+                )
+                .unwrap()
+            };
+            let mutex = SCHEDULE_STATE.get_or_init(|| Mutex::new(ScheduleState::default()));
+            let mut state = mutex.lock().unwrap();
+            *state = ScheduleState::default();
+            assert!(tick(&mut state, 100).is_empty());
+            assert!(state
+                .login_required_bindings
+                .contains_key(&HarnessKind::Codex));
+            assert!(!state.login_required_cleared.contains(&HarnessKind::Codex));
+            drop(state);
+            assert!(!login_required_cleared(HarnessKind::Codex));
+            let mut state = mutex.lock().unwrap();
+            assert!(record.login_failure_valid_until_unix.is_none());
+            assert!(tick(&mut state, 100).is_empty());
+            let state_dir = Path::new(&config.paths.state_dir);
+            let entries = || -> BTreeSet<_> {
+                fs::read_dir(state_dir)
+                    .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+                    .unwrap_or_default()
+            };
+            let before = entries();
+            fs::write(&source, b"temporary").unwrap();
+            crate::cred::sync_config(&config).unwrap();
+            tick(&mut state, 100);
+            assert!(!state.login_required_cleared.contains(&HarnessKind::Codex));
+            fs::write(&source, b"first").unwrap();
+            crate::cred::sync_config(&config).unwrap();
+            let replacement = source.with_extension("replacement");
+            fs::write(&replacement, b"first").unwrap();
+            fs::remove_file(&source).unwrap();
+            fs::rename(replacement, &source).unwrap();
+            tick(&mut state, 101);
+            assert!(!state.login_required_cleared.contains(&HarnessKind::Codex));
+            fs::remove_file(&source).unwrap();
+            tick(&mut state, 102);
+            assert!(!state.login_required_cleared.contains(&HarnessKind::Codex));
+            fs::write(&source, b"second").unwrap();
+            assert!(tick(&mut state, 103).contains(&HarnessKind::Codex));
+            assert!(state.login_required_cleared.contains(&HarnessKind::Codex));
+            drop(state);
+            assert!(login_required_cleared(HarnessKind::Codex));
+            let mut state = mutex.lock().unwrap();
+            fs::remove_file(&source).unwrap();
+            let mut restarted = ScheduleState::default();
+            assert!(tick(&mut restarted, 104).contains(&HarnessKind::Codex));
+            assert!(restarted
+                .login_required_cleared
+                .contains(&HarnessKind::Codex));
+            record.unavailable_reason = None;
+            record.login = thala_domain::agent::LoginState::LoggedIn;
+            record.observed_unix = 105;
+            save(record);
+            tick(&mut state, 105);
+            assert!(state.login_required_bindings.is_empty());
+            assert!(state.login_required_cleared.is_empty());
+            assert!(entries() == before);
+            *state = ScheduleState::default();
+        }
+    }
+
+    #[test]
+    fn login_required_versions_isolate_harnesses_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        let cache = Path::new(&config.paths.credential_cache_dir);
+        let codex = config
+            .harness_tables
+            .iter_mut()
+            .find(|t| t.harness == HarnessKind::Codex)
+            .unwrap();
+        codex.credential_files = vec!["one".into(), "two".into()];
+        let claude = config
+            .harness_tables
+            .iter_mut()
+            .find(|t| t.harness == HarnessKind::Claude)
+            .unwrap();
+        claude.credential_files = vec!["three".into()];
+        fs::write(cache.join("one"), b"a").unwrap();
+        assert!(harness_credential_version(&config, HarnessKind::Codex)
+            .unwrap()
+            .is_none());
+        fs::write(cache.join("two"), b"b").unwrap();
+        fs::write(cache.join("three"), b"c").unwrap();
+        let first = harness_credential_version(&config, HarnessKind::Codex)
+            .unwrap()
+            .unwrap();
+        let other = harness_credential_version(&config, HarnessKind::Claude)
+            .unwrap()
+            .unwrap();
+        fs::write(cache.join("two"), b"changed").unwrap();
+        assert!(
+            harness_credential_version(&config, HarnessKind::Codex)
+                .unwrap()
+                .unwrap()
+                != first
+        );
+        assert!(
+            harness_credential_version(&config, HarnessKind::Claude)
+                .unwrap()
+                .unwrap()
+                == other
+        );
+        fs::remove_file(cache.join("two")).unwrap();
+        fs::create_dir(cache.join("two")).unwrap();
+        assert!(harness_credential_version(&config, HarnessKind::Codex).is_err());
+        let mut bindings = BTreeMap::new();
+        let mut cleared = BTreeSet::new();
+        let records = BTreeMap::from([(HarnessKind::Codex, 100)]);
+        update_login_required(&records, 100, &mut bindings, &mut cleared, &BTreeMap::new());
+        assert!(bindings.is_empty() && cleared.is_empty());
+        bindings.insert(HarnessKind::Codex, first);
+        update_login_required(&records, 100, &mut bindings, &mut cleared, &BTreeMap::new());
+        assert!(bindings.contains_key(&HarnessKind::Codex) && cleared.is_empty());
+    }
+
     fn config(root: &Path) -> DaemonConfig {
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
@@ -704,6 +1091,72 @@ mod tests {
             "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn managed_local_poll_revokes_and_restores_without_observation_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.managed_release = true;
+        config.credential_poll_secs = 1;
+        let source = Path::new(&config.paths.credential_source_dir);
+        let auth = source.join("codex/auth.json");
+        fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        fs::write(&auth, b"synthetic-a").unwrap();
+        crate::cred::sync_config(&config).unwrap();
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("test.db")).unwrap();
+        let mut state = ScheduleState::default();
+        assert!(tick_state(
+            TickContext {
+                connection: &connection,
+                config: &config,
+                now_unix: 100,
+                pending: &BTreeSet::new()
+            },
+            &mut state
+        )
+        .unwrap()
+        .is_empty());
+        fs::remove_file(&auth).unwrap();
+        fs::create_dir_all(source.join(".codex")).unwrap();
+        fs::write(source.join(".codex/auth.json"), b"synthetic-home").unwrap();
+        assert!(credential_source_missing(&config, HarnessKind::Codex));
+        fs::remove_file(source.join(".codex/auth.json")).unwrap();
+        tick_state(
+            TickContext {
+                connection: &connection,
+                config: &config,
+                now_unix: 101,
+                pending: &BTreeSet::new(),
+            },
+            &mut state,
+        )
+        .unwrap();
+        assert!(state.revoked_credentials.contains(&HarnessKind::Codex));
+        assert!(!Path::new(&config.paths.credential_cache_dir)
+            .join(".codex/auth.json")
+            .is_file());
+        fs::write(&auth, b"synthetic-b").unwrap();
+        tick_state(
+            TickContext {
+                connection: &connection,
+                config: &config,
+                now_unix: 102,
+                pending: &BTreeSet::new(),
+            },
+            &mut state,
+        )
+        .unwrap();
+        assert!(!state.revoked_credentials.contains(&HarnessKind::Codex));
+        assert!(
+            fs::read(Path::new(&config.paths.credential_cache_dir).join(".codex/auth.json"))
+                .unwrap()
+                == b"synthetic-b"
+        );
+        assert!(!Path::new(&config.paths.state_dir)
+            .join(CREDENTIAL_SOURCE_FINGERPRINTS)
+            .exists());
     }
 
     #[test]

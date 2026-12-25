@@ -544,7 +544,7 @@ fn m5_t0_j13_formal_host_and_cli_recompute_and_j14_selects_latest_evidence() {
         release: ReleaseId("t0-fixture".into()),
         source_tree: Some(build),
         binary_sha256: Digest::of(&"fixture"),
-        schema_version: 6,
+        schema_version: thala_store::migrate::MIGRATIONS.last().unwrap().0,
         daemon_protocol: 2,
         monitor_wire: 2,
         envelope_format: 1,
@@ -554,9 +554,9 @@ fn m5_t0_j13_formal_host_and_cli_recompute_and_j14_selects_latest_evidence() {
     };
     let range = thala_domain::release::SchemaRangeRecord {
         readable_min: 6,
-        readable_max: 6,
+        readable_max: thala_store::migrate::MIGRATIONS.last().unwrap().0,
         writable_min: 6,
-        writable_max: 6,
+        writable_max: thala_store::migrate::MIGRATIONS.last().unwrap().0,
         migrates_to: None,
     };
     let connection = thala_store::connection::open_checked(&site.db, &range, true).unwrap();

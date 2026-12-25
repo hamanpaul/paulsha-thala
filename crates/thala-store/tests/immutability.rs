@@ -1802,6 +1802,48 @@ fn m5_conditional_triggers_allow_only_their_single_legal_write() {
     assert_constraint(&error, "M5: 暫停時段只允許結束一次");
 }
 
+const M6_CASES: &[(&str, &str, bool, &str)] = &[
+    (
+        "scheduling_policy_versions_immutable",
+        "scheduling_policy_versions",
+        true,
+        "不可更新",
+    ),
+    (
+        "scheduling_policy_versions_no_delete",
+        "scheduling_policy_versions",
+        false,
+        "不可刪除",
+    ),
+    (
+        "scheduling_events_immutable",
+        "scheduling_events",
+        true,
+        "不可更新",
+    ),
+    (
+        "scheduling_events_no_delete",
+        "scheduling_events",
+        false,
+        "不可刪除",
+    ),
+];
+
+#[test]
+fn m6_immutable_triggers_each_fire_on_real_update_or_delete() {
+    for (trigger, table, is_update, needle) in M6_CASES {
+        let conn = seeded();
+        let column = insert_generic_row(&conn, table);
+        let action = if *is_update {
+            format!("UPDATE {table} SET {column} = {column};")
+        } else {
+            format!("DELETE FROM {table};")
+        };
+        let error = conn.execute_batch(&action).expect_err(trigger);
+        assert_constraint(&error, needle);
+    }
+}
+
 #[test]
 fn cases_cover_every_update_or_delete_trigger_exactly_once() {
     let mut seen: Vec<&str> = CASES
@@ -1809,6 +1851,7 @@ fn cases_cover_every_update_or_delete_trigger_exactly_once() {
         .chain(M4_CASES)
         .map(|case| case.trigger)
         .chain(M5_CASES.iter().map(|case| case.0))
+        .chain(M6_CASES.iter().map(|case| case.0))
         .collect();
     seen.sort_unstable();
     let before = seen.len();
@@ -1820,6 +1863,7 @@ fn cases_cover_every_update_or_delete_trigger_exactly_once() {
         .chain(M4_CASES)
         .map(|case| case.trigger)
         .chain(M5_CASES.iter().map(|case| case.0))
+        .chain(M6_CASES.iter().map(|case| case.0))
         .collect();
     let expected: BTreeSet<&str> = IMMUTABLE_TRIGGERS.iter().copied().collect();
     assert_eq!(covered, expected);

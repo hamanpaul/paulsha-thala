@@ -130,6 +130,53 @@ pub fn decision_for_answer(
         });
     }
     match (question, answer) {
+        (
+            Q::SplitPlan {
+                plan,
+                revision,
+                digest,
+            },
+            AnswerRecord::Approve,
+        ) => {
+            let (output, _) = crate::next_step::plan_review::latest_output(facts)
+                .ok_or(AnswerError::AnswerNotApplicable)?;
+            if output.id != *plan
+                || output.revision != *revision
+                || Digest::of(&output) != *digest
+                || !crate::next_step::plan_review::sizing_needs_answer(facts, &output)
+            {
+                return Err(AnswerError::AnswerNotApplicable);
+            }
+            Ok(DecisionKind::BlockedResolved {
+                reason_resolved: crate::next_step::plan_review::sizing_resolution(&output),
+            })
+        }
+        (Q::ApproveGateChange { gate, candidate }, AnswerRecord::Approve) => {
+            // 綁定內容無法從 facts 解出（無 plan、gate 未 pin、candidate 不存在）時，視為目前不支援。
+            let pin = facts
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.gate_pins.iter().find(|pin| &pin.gate == gate))
+                .ok_or(AnswerError::Unsupported)?;
+            if !facts.candidates.iter().any(|value| &value.id == candidate) {
+                return Err(AnswerError::Unsupported);
+            }
+            let reason_resolved = crate::gate::gate_change_resolution(
+                &facts.claim.id,
+                facts.spec.version,
+                candidate,
+                gate,
+                &pin.identity(),
+            );
+            // 已有相同綁定的核准時，重送同一回答不再新增 decision。
+            if facts.decisions.iter().any(|decision| {
+                decision.claim.as_ref() == Some(&facts.claim.id)
+                    && matches!(&decision.kind, DecisionKind::BlockedResolved { reason_resolved: existing } if *existing == reason_resolved)
+            }) {
+                return Err(AnswerError::AnswerNotApplicable);
+            }
+            Ok(DecisionKind::BlockedResolved { reason_resolved })
+        }
         (Q::FinalApproval(id), AnswerRecord::Approve) => {
             let ship = facts
                 .ship_candidates
@@ -271,7 +318,6 @@ pub fn decision_for_answer(
             (
                 Q::ApproveSpecChange { .. }
                 | Q::RejectOrAdjustAuthorization(_)
-                | Q::ApproveGateChange { .. }
                 | Q::JudgmentFallback(_),
                 AnswerRecord::Approve,
             ) => Err(AnswerError::Unsupported),

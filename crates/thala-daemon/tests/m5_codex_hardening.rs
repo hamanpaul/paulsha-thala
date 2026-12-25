@@ -42,7 +42,10 @@ fn m5_cdx2_config_keys_match_spike_findings_plugin_and_mcp_disabled() {
     let file = &codex.config_files[0];
     assert_eq!(file.path, "config.toml");
     assert_eq!(file.env_pointer.as_deref(), Some("CODEX_HOME"));
-    assert_eq!(file.deployments, vec![DeploymentKind::Container]);
+    assert_eq!(
+        file.deployments,
+        vec![DeploymentKind::Local, DeploymentKind::Container]
+    );
     assert_eq!(file.contents, CODEX_HOME_TEMPLATE);
     for assignment in ["plugins = false", "remote_plugin = false", "apps = false"] {
         assert!(
@@ -174,21 +177,24 @@ fn m5_cdx5_generator_requires_complete_codex_acceptance() {
             ReviewerTierRuleKind::ReviewerAboveBuilder
         );
         let entries = config.capability_tiers.unwrap().entries;
+        // tier 表改由 config/scheduling.json 推導：codex 條目與驗收無關，派工開關由 harness 表決定。
         let codex: Vec<_> = entries
             .iter()
             .filter(|e| e.agent_model.harness == "codex")
             .collect();
-        assert_eq!(codex.len(), usize::from(enabled), "{label}");
-        if enabled {
-            assert_eq!(codex[0].agent_model.model, "gpt-6-luna");
-            assert_eq!(codex[0].tier, CapabilityTierKind::Tier1);
-        }
-        let tier3: Vec<_> = entries
+        assert_eq!(codex.len(), 3, "{label}");
+        let luna = codex
+            .iter()
+            .find(|e| e.agent_model.model == "gpt-6-luna")
+            .unwrap();
+        assert_eq!(luna.tier, CapabilityTierKind::Tier1);
+        let mut tier3: Vec<_> = entries
             .iter()
             .filter(|e| e.tier == CapabilityTierKind::Tier3)
+            .map(|e| e.agent_model.model.as_str())
             .collect();
-        assert_eq!(tier3.len(), 1);
-        assert_eq!(tier3[0].agent_model.model, "claude-sonnet-5-5");
+        tier3.sort_unstable();
+        assert_eq!(tier3, ["claude-opus-5-5", "gpt-6.1-sol"]);
     }
 }
 
@@ -470,7 +476,7 @@ fn m5_local_deployment_codex_config_unchanged() {
         "Local deployment codex argv must not contain --disable: {argv:?}"
     );
 
-    // (2) call write_job_config_files -> Ok(None), config_root_for does not exist
+    // (2) 出貨表允許 Local 物化設定檔
     let job = JobRef {
         job: thala_domain::ids::JobId::from("local-codex-job"),
         attempt: 1,
@@ -485,11 +491,15 @@ fn m5_local_deployment_codex_config_unchanged() {
         None,
     )
     .expect("write_job_config_files must succeed");
-    assert_eq!(written, None, "Local deployment must write no config files");
-    let root = thala_daemon::harness_config::config_root_for(&config, &job);
-    assert!(
-        !root.exists(),
-        "config_root_for location must not exist for Local deployment"
+    let root =
+        std::path::absolute(thala_daemon::harness_config::config_root_for(&config, &job)).unwrap();
+    assert_eq!(
+        written,
+        Some(("CODEX_HOME".into(), root.display().to_string()))
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("config.toml")).unwrap(),
+        codex_table.config_files[0].contents
     );
 
     // (3) Local launch test flow: launch.json env must not contain CODEX_HOME

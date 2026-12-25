@@ -1,4 +1,4 @@
-//! UID 租約（規格 §8.1）。容器模式才啟用；Local 部署維持 M3。
+//! UID 租約（規格 §8.1）；容器與持有租約列的 Local 共用租約處理。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -44,13 +44,58 @@ const BUILD_CACHE_RECLAIM_DIR: &str = "build-cache-reclaim";
 static BUILD_CACHE_RECLAIM_SEQUENCE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// In container mode, create the attempt directories for the durable launch transaction's lease.
-pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
-    if config.deployment != DeploymentKind::Container {
-        return Ok(());
+/// fork 這個具名呼叫點因 EAGAIN 失敗（主機暫時無法建立行程）。以型別保留原始 errno 錯誤，供 launch 區分
+/// 「fork 暫缺」與 lease_apply 其他子步驟碰巧回的 errno 11（後者仍照舊 fail-closed）。
+#[derive(Debug)]
+pub struct LeaseForkUnavailableError(pub io::Error);
+
+impl std::fmt::Display for LeaseForkUnavailableError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "setgid 目錄設定的 fork 失敗：{}", self.0)
     }
+}
+
+impl std::error::Error for LeaseForkUnavailableError {}
+
+/// `error` 是否為 [`LeaseForkUnavailableError`]（lease_apply 的 fork 呼叫點 EAGAIN）。
+pub fn is_lease_fork_unavailable(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<LeaseForkUnavailableError>())
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+thread_local! {
+    // 以執行緒為界：同一測試行程內並行的其他測試不得吃掉注入。
+    static FAIL_NEXT_LEASE_FORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 測試注入：下一次 lease_apply 的 fork 呼叫點回 EAGAIN（一次性）。
+#[cfg(all(unix, feature = "test-support"))]
+pub fn fail_next_lease_fork_for_test() {
+    FAIL_NEXT_LEASE_FORK.with(|flag| flag.set(true));
+}
+
+/// lease_apply 中唯一會建立行程的呼叫點（setgid 目錄權限經 `run_as_uid` fork）。
+fn set_attempt_group_mode(path: &Path) -> io::Result<()> {
+    #[cfg(all(unix, feature = "test-support"))]
+    if FAIL_NEXT_LEASE_FORK.with(|flag| flag.replace(false)) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            LeaseForkUnavailableError(io::Error::from_raw_os_error(libc::EAGAIN)),
+        ));
+    }
+    set_mode(path, 0o751)
+}
+
+/// 為持有租約的 attempt 建立目錄並交付身分。
+pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
     let Some((uid, gid)) = active_lease_identity(connection, job)? else {
-        return Err(io::Error::other("container job has no active UID lease"));
+        return if config.deployment == DeploymentKind::Container {
+            Err(io::Error::other("container job has no active UID lease"))
+        } else {
+            Ok(())
+        };
     };
     if !lease_identity_safe(config, uid, gid)
         || ((current_uid() == Some(0) || fake_pid_override().is_some())
@@ -85,8 +130,15 @@ pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     let attempt_objects = Path::new(&config.paths.attempt_objects_root).join(&key);
     fs::create_dir_all(&attempt_objects)?;
     let core_gid = config.core_uid.map(|(_, gid)| gid).unwrap_or(gid);
-    best_effort_owner(&attempt_objects, uid, core_gid)?;
-    set_mode(&attempt_objects, 0o2750)?;
+    if let Some((core_uid, _)) = config.core_uid {
+        best_effort_owner(&attempt_objects, core_uid, core_gid)?;
+    } else {
+        #[cfg(unix)]
+        if current_uid() == Some(0) {
+            std::os::unix::fs::lchown(&attempt_objects, None, Some(core_gid))?;
+        }
+    }
+    set_attempt_group_mode(&attempt_objects)?;
     prepare_object_directories(&attempt_objects, uid, core_gid)?;
     set_worktree_identity(connection, config, job, uid, core_gid)?;
     let home = Path::new(&config.paths.job_home_root).join(&key);
@@ -141,7 +193,7 @@ pub(crate) fn collection_allowed(
     config: &DaemonConfig,
     job: &JobRef,
 ) -> io::Result<bool> {
-    if config.deployment == DeploymentKind::Container
+    if (config.deployment == DeploymentKind::Container || has_lease(connection, job)?)
         && active_lease_identity(connection, job)?.is_none()
     {
         return Ok(false);
@@ -156,8 +208,8 @@ pub fn reconcile(connection: &Connection, config: &DaemonConfig) -> io::Result<V
 
 /// 主迴圈的分層回收：退出列之後才 SIGKILL，歸零後才寫 cleared，收取且清理完成才釋放。
 pub fn tick(connection: &Connection, config: &DaemonConfig) -> io::Result<Vec<DoctorEntry>> {
-    if config.deployment != DeploymentKind::Container {
-        return Ok(Vec::new());
+    if config.deployment == DeploymentKind::Local {
+        return tick_local_at(connection, config, Path::new("/proc"));
     }
     // P12：清理失敗的紀錄除了直接寫 daemon-doctor.json，也放進回傳值；正式主迴圈每輪以回傳的
     // entries 整份重寫 doctor，只靠直接寫檔的紀錄會在同一輪被蓋掉。
@@ -175,6 +227,185 @@ pub fn tick(connection: &Connection, config: &DaemonConfig) -> io::Result<Vec<Do
     )?);
     crate::cred_grant::retry_revoke(connection, config)?;
     Ok(doctor_entries)
+}
+
+fn tick_local_at(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_root: &Path,
+) -> io::Result<Vec<DoctorEntry>> {
+    #[cfg(target_os = "linux")]
+    return tick_local_with_signal(
+        connection,
+        config,
+        proc_root,
+        direct_process::signal_process,
+    );
+    #[cfg(not(target_os = "linux"))]
+    tick_local_with_cleanup(connection, config, proc_root, &mut LocalUnlaunchedCleanup)
+}
+
+#[cfg(target_os = "linux")]
+fn tick_local_with_signal<F>(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_root: &Path,
+    signal: F,
+) -> io::Result<Vec<DoctorEntry>>
+where
+    F: FnMut(&Path, u32, &Path, &direct_process::Process) -> io::Result<()>,
+{
+    let mut cleanup = LocalUnlaunchedCleanup {
+        connection,
+        config,
+        proc_root,
+        signal,
+    };
+    tick_local_with_cleanup(connection, config, proc_root, &mut cleanup)
+}
+
+fn tick_local_with_cleanup(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_root: &Path,
+    cleanup: &mut dyn UnlaunchedCleanup,
+) -> io::Result<Vec<DoctorEntry>> {
+    let mut entries = clean_unlaunched_incidents(connection, cleanup, unix_now())?;
+    let leases = thala_store::facts::load_uid_leases(connection, false)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let has_leases = !leases.is_empty();
+    for lease in leases {
+        let identity_safe = config
+            .uid_pools
+            .get(&lease.pool)
+            .is_some_and(|pool| pool.contains(&(lease.uid, lease.gid)))
+            && lease_identity_safe(config, lease.uid, lease.gid)
+            && ![config.judgment_uid, config.judgment_proxy_uid]
+                .into_iter()
+                .flatten()
+                .any(|(uid, _)| uid == lease.uid);
+        let reason = if !identity_safe {
+            "租約不在池內或與受保護身分重疊".to_owned()
+        } else {
+            match local_hold_reason(connection, config, proc_root, &lease, &mut entries)? {
+                Some(reason) => reason,
+                None => continue,
+            }
+        };
+        entries.push(DoctorEntry {
+            kind: DoctorKind::UidLeaseHeld,
+            claim: claim_for(config, &lease.job),
+            job: Some(lease.job),
+            detail: format!("UID {}：{}", lease.uid, reason),
+        });
+    }
+    if !has_leases {
+        return Ok(entries);
+    }
+    if let Err(error) = crate::cred_grant::retry_revoke(connection, config) {
+        let remaining = thala_store::facts::load_uid_leases(connection, false)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        for lease in remaining {
+            entries.push(DoctorEntry {
+                kind: DoctorKind::UidLeaseHeld,
+                claim: claim_for(config, &lease.job),
+                job: Some(lease.job),
+                detail: format!("UID {}：憑證撤銷重試失敗：{error}", lease.uid),
+            });
+        }
+    }
+    Ok(entries)
+}
+
+#[cfg(target_os = "linux")]
+fn local_hold_reason(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_root: &Path,
+    lease: &thala_domain::job::UidLeaseRecord,
+    doctor: &mut Vec<DoctorEntry>,
+) -> io::Result<Option<String>> {
+    local_recover_at(
+        connection,
+        config,
+        proc_root,
+        lease,
+        doctor,
+        direct_process::signal_process,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn local_recover_at(
+    connection: &Connection,
+    config: &DaemonConfig,
+    proc_root: &Path,
+    lease: &thala_domain::job::UidLeaseRecord,
+    doctor: &mut Vec<DoctorEntry>,
+    mut signal: impl FnMut(&Path, u32, &Path, &direct_process::Process) -> io::Result<()>,
+) -> io::Result<Option<String>> {
+    use direct_process::{classify_processes_at, deployment_cgroup_at, ProcessClass};
+    let Some(group) = deployment_cgroup_at(proc_root) else {
+        return Ok(Some("無法取得部署 cgroup".to_owned()));
+    };
+    let processes = match classify_processes_at(proc_root, lease.uid, &group) {
+        Ok(processes) => processes,
+        Err(error) => return Ok(Some(format!("無法掃描程序：{error}"))),
+    };
+    if let Some(process) = processes.iter().find(|p| p.class == ProcessClass::Outside) {
+        return Ok(Some(format!("部署外程序 PID {}", process.pid)));
+    }
+    let tree_exit = tree_exit_recorded(connection, &lease.job)?;
+    if !tree_exit || processes.is_empty() {
+        clear_grace(&lease.job);
+    } else if grace_elapsed(&lease.job, config.straggler_grace_secs) {
+        for process in processes.iter().filter(|p| p.class == ProcessClass::Inside) {
+            if let Err(error) = signal(proc_root, lease.uid, &group, process) {
+                return Ok(Some(format!("等待程序結束，送訊號失敗：{error}")));
+            }
+        }
+    }
+    if tree_exit && processes.is_empty() && lease.processes_cleared_seq.is_none() {
+        record_agent_exited_digest_at_tree_exit(connection, config, &lease.job);
+        if let Err(error) = restore_lease_object_group(config, lease) {
+            record_lease_held(
+                config,
+                &lease.job,
+                &format!("修復 attempt object 群組失敗：{error}"),
+            );
+            return Ok(Some("等待收取或程序清除".to_owned()));
+        }
+        thala_store::write::mark_uid_processes_cleared(connection, &lease.job)
+            .map_err(io::Error::other)?;
+        return Ok(Some("等待收取或程序清除".to_owned()));
+    }
+    if !processes.is_empty() {
+        return Ok(Some("等待程序結束".to_owned()));
+    }
+    if !tree_exit {
+        return Ok(Some("等待程序樹退出".to_owned()));
+    }
+    if lease.processes_cleared_seq.is_some() && !job_collected(connection, &lease.job)? {
+        answer_harvest_digest_requests(connection, config, &lease.job);
+    }
+    if !job_collected(connection, &lease.job)? || !processes_cleared(connection, &lease.job)? {
+        return Ok(Some("等待收取或程序清除".to_owned()));
+    }
+    match cleanup_lease(connection, config, lease, doctor, true) {
+        Ok(reason) => Ok(reason),
+        Err(error) => Ok(Some(format!("清理失敗：{error}"))),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn local_hold_reason(
+    _connection: &Connection,
+    _config: &DaemonConfig,
+    _proc_root: &Path,
+    _lease: &thala_domain::job::UidLeaseRecord,
+    _doctor: &mut Vec<DoctorEntry>,
+) -> io::Result<Option<String>> {
+    Ok(Some("無法取得部署 cgroup".to_owned()))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -258,8 +489,22 @@ fn recover_one(
         }
     }
     if tree_exit && pids.is_empty() && lease.processes_cleared_seq.is_none() {
-        record_agent_exited_at_tree_exit(connection, config, job)?;
+        if let Some(entry) = record_agent_exited_at_tree_exit(connection, config, job)? {
+            // 探針因 EAGAIN 暫緩：不寫清除標記、租約保持持有；其他租約照常回收，下個 tick 重跑。
+            if !doctor.contains(&entry) {
+                doctor.push(entry);
+            }
+            return Ok(());
+        }
         record_agent_exited_digest_at_tree_exit(connection, config, job);
+        if let Err(error) = restore_lease_object_group(config, lease) {
+            record_lease_held(
+                config,
+                job,
+                &format!("修復 attempt object 群組失敗：{error}"),
+            );
+            return Ok(());
+        }
         thala_store::write::mark_uid_processes_cleared(connection, job)
             .map_err(io::Error::other)?;
     } else if tree_exit
@@ -281,10 +526,22 @@ fn recover_one(
     if !tree_exit || !job_collected(connection, job)? || !processes_cleared(connection, job)? {
         return Ok(());
     }
+    let _ = cleanup_lease(connection, config, lease, doctor, false)?;
+    Ok(())
+}
+
+fn cleanup_lease(
+    connection: &Connection,
+    config: &DaemonConfig,
+    lease: &thala_domain::job::UidLeaseRecord,
+    doctor: &mut Vec<DoctorEntry>,
+    local: bool,
+) -> io::Result<Option<String>> {
+    let job = &lease.job;
     crate::cred_grant::revoke(connection, config, job)?;
     if !crate::cred_grant::revoked(connection, job)? {
         record_lease_held(config, job, "憑證撤銷尚未完成");
-        return Ok(());
+        return Ok(Some("憑證撤銷尚未完成".to_owned()));
     }
     let harness_config_root = crate::harness_config::config_root_for(config, job);
     match fs::symlink_metadata(&harness_config_root) {
@@ -297,6 +554,9 @@ fn recover_one(
                     Some(job),
                     format!("harness-config 根目錄清理失敗：{error}"),
                 );
+                if local {
+                    return Ok(Some(format!("harness-config 根目錄清理失敗：{error}")));
+                }
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -308,6 +568,9 @@ fn recover_one(
                 Some(job),
                 format!("harness-config 根目錄清理失敗：{error}"),
             );
+            if local {
+                return Ok(Some(format!("harness-config 根目錄清理失敗：{error}")));
+            }
         }
     }
     // P12（R96）：job 已收取，worktree 摘要都已算完；先把 builder 的建置快取搬出 worktree 再刪，
@@ -336,11 +599,11 @@ fn recover_one(
     }
     if cleanup_pending(config, lease, &key) {
         record_lease_held(config, job, "可寫路徑或殘留尚未清完，租約保持");
-        return Ok(());
+        return Ok(Some("可寫路徑或殘留尚未清完".to_owned()));
     }
     thala_store::write::release_uid_lease(connection, job, "cleanup complete")
         .map_err(|error| io::Error::other(error.to_string()))?;
-    Ok(())
+    Ok(None)
 }
 
 /// ISO-4：一個從未 launch（runtime 欄位全 NULL）、帶尚未清理隔離事故的 attempt，是未啟動事故清理的單位。
@@ -630,6 +893,76 @@ impl UnlaunchedCleanup for RootUnlaunchedCleanup<'_> {
     }
 }
 
+/// Local 未啟動清理。
+#[cfg(target_os = "linux")]
+struct LocalUnlaunchedCleanup<'a, F> {
+    connection: &'a Connection,
+    config: &'a DaemonConfig,
+    proc_root: &'a Path,
+    signal: F,
+}
+
+#[cfg(target_os = "linux")]
+impl<F> UnlaunchedCleanup for LocalUnlaunchedCleanup<'_, F>
+where
+    F: FnMut(&Path, u32, &Path, &direct_process::Process) -> io::Result<()>,
+{
+    fn run(
+        &mut self,
+        step: UnlaunchedCleanupStep,
+        attempt: &UnlaunchedIncidentAttempt,
+    ) -> io::Result<()> {
+        use direct_process::{classify_processes_at, deployment_cgroup_at, ProcessClass};
+        if step != UnlaunchedCleanupStep::StopUidProcesses {
+            return RootUnlaunchedCleanup {
+                connection: self.connection,
+                config: self.config,
+            }
+            .run(step, attempt);
+        }
+        let group = deployment_cgroup_at(self.proc_root)
+            .ok_or_else(|| io::Error::other("無法取得部署 cgroup"))?;
+        let Some(lease) = &attempt.lease else {
+            return Ok(());
+        };
+        if !lease_identity_safe(self.config, lease.uid, lease.gid) {
+            return Err(io::Error::other("租約 UID 與受保護身分重疊，拒絕清理"));
+        }
+        let processes = classify_processes_at(self.proc_root, lease.uid, &group)?;
+        if let Some(process) = processes.iter().find(|p| p.class == ProcessClass::Outside) {
+            return Err(io::Error::other(format!("部署外程序 PID {}", process.pid)));
+        }
+        for process in processes.iter().filter(|p| p.class == ProcessClass::Inside) {
+            (self.signal)(self.proc_root, lease.uid, &group, process)?;
+        }
+        let remaining = classify_processes_at(self.proc_root, lease.uid, &group)?;
+        if remaining.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "UID {} 仍有程序：{:?}",
+                lease.uid,
+                remaining.iter().map(|p| p.pid).collect::<Vec<_>>()
+            )))
+        }
+    }
+}
+
+/// 非 Linux 無法驗證部署 cgroup。
+#[cfg(not(target_os = "linux"))]
+struct LocalUnlaunchedCleanup;
+
+#[cfg(not(target_os = "linux"))]
+impl UnlaunchedCleanup for LocalUnlaunchedCleanup {
+    fn run(
+        &mut self,
+        _step: UnlaunchedCleanupStep,
+        _attempt: &UnlaunchedIncidentAttempt,
+    ) -> io::Result<()> {
+        Err(io::Error::other("無法取得部署 cgroup"))
+    }
+}
+
 /// 確認沒有 spawn：仍為 Ready、runtime 欄位全 NULL、沒有 launch 中登記與程序樹退出列，且 launch 準備已整份
 /// 封存（runtime 目錄、HOME、skill mount，local gate 另含 candidate-test 目錄都不在原位；封存由 launch 或
 /// rediscover 完成，封存未完成前不刪任何東西，以免事故證據被當成可寫目錄清掉）。
@@ -763,47 +1096,56 @@ fn unix_now() -> u64 {
 /// 檢查點判定，`Leak`／`Residue`／`Missing`／`Diverged` 同樣寫成 `agent_exited` 事故（kind 依判定），使 job
 /// suspect、claim 受阻、容器全域停派，等 owner 裁決。事故寫入失敗回 `Err`，呼叫者不寫清除標記、下個 tick
 /// 重試（已有列時不重跑探針、只重判），以免失敗事實遺失；harvest 另由同一批列判定（fail-closed）。
+///
+/// 決議 #96：探針的行程／執行緒建立因 EAGAIN 失敗（主機暫時無法建立行程）不是隔離失效：不寫事故、不寫探針列，
+/// 回 `Ok(Some(doctor))` 讓呼叫者暫緩該租約（不寫清除標記、租約保持持有），下個 tick 重跑探針；
+/// 重跑的結果照上述規則判定。
 #[cfg(unix)]
 fn record_agent_exited_at_tree_exit(
     connection: &Connection,
     config: &DaemonConfig,
     job: &JobRef,
-) -> io::Result<()> {
-    let (kind, reason) =
-        match crate::isolation_run::record_agent_exited_once(connection, config, job) {
-            Ok(_) => {
-                let verdict = crate::isolation_run::job_isolation_verdict(connection, job);
-                let Some((kind, detail)) = crate::isolation_run::verdict_incident(&verdict) else {
-                    return Ok(());
-                };
-                eprintln!(
-                    "[thala] tree-exit AgentExited isolation verdict for {}@{}: {verdict:?}",
-                    job.job, job.attempt
-                );
-                (kind, format!("agent-exited 隔離判定：{detail}"))
+) -> io::Result<Option<DoctorEntry>> {
+    let (kind, reason) = match crate::isolation_run::record_agent_exited_once(
+        connection, config, job,
+    ) {
+        Ok(_) => {
+            let verdict = crate::isolation_run::job_isolation_verdict(connection, job);
+            let Some((kind, detail)) = crate::isolation_run::verdict_incident(&verdict) else {
+                return Ok(None);
+            };
+            eprintln!(
+                "[thala] tree-exit AgentExited isolation verdict for {}@{}: {verdict:?}",
+                job.job, job.attempt
+            );
+            (kind, format!("agent-exited 隔離判定：{detail}"))
+        }
+        Err(error) => {
+            eprintln!(
+                "[thala] tree-exit AgentExited probe failed for {}@{}: {error}",
+                job.job, job.attempt
+            );
+            if error.is_resource_unavailable() {
+                return Ok(Some(DoctorEntry {
+                        kind: thala_domain::projection::DoctorKind::UidLeaseHeld,
+                        claim: claim_of_job(connection, job).ok(),
+                        job: Some(job.clone()),
+                        detail: format!(
+                            "agent-exited 探針暫緩：{}@{} 遇 EAGAIN（{error}）；租約保留，下個 tick 重跑探針",
+                            job.job, job.attempt
+                        ),
+                    }));
             }
-            Err(error) => {
-                eprintln!(
-                    "[thala] tree-exit AgentExited probe failed for {}@{}: {error}",
-                    job.job, job.attempt
-                );
-                // §9.1(2)：schema 外輸出為 `ProbeResultRejected`（與 BeforeAgent 同語意）；其餘失敗為探針缺列。
-                let kind = if matches!(error, crate::isolation_run::ProbeError::Rejected(_)) {
-                    "probe_rejected"
-                } else {
-                    "probe_error"
-                };
-                (kind, format!("agent-exited 探針失敗：{error}"))
-            }
-        };
-    let claim = connection
-        .query_row(
-            "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
-            params![job.job.as_ref(), job.attempt],
-            |row| row.get::<_, String>(0),
-        )
-        .map(ClaimId::from)
-        .map_err(|error| io::Error::other(error.to_string()))?;
+            // §9.1(2)：schema 外輸出為 `ProbeResultRejected`（與 BeforeAgent 同語意）；其餘失敗為探針缺列。
+            let kind = if matches!(error, crate::isolation_run::ProbeError::Rejected(_)) {
+                "probe_rejected"
+            } else {
+                "probe_error"
+            };
+            (kind, format!("agent-exited 探針失敗：{error}"))
+        }
+    };
+    let claim = claim_of_job(connection, job)?;
     thala_store::write::record_isolation_incident(
         connection,
         job,
@@ -813,8 +1155,20 @@ fn record_agent_exited_at_tree_exit(
         &reason,
         unix_now(),
     )
-    .map(|_| ())
+    .map(|_| None)
     .map_err(|error| io::Error::other(error.to_string()))
+}
+
+#[cfg(unix)]
+fn claim_of_job(connection: &Connection, job: &JobRef) -> io::Result<ClaimId> {
+    connection
+        .query_row(
+            "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get::<_, String>(0),
+        )
+        .map(ClaimId::from)
+        .map_err(|error| io::Error::other(error.to_string()))
 }
 
 #[cfg(not(unix))]
@@ -822,8 +1176,8 @@ fn record_agent_exited_at_tree_exit(
     _connection: &Connection,
     _config: &DaemonConfig,
     _job: &JobRef,
-) -> io::Result<()> {
-    Ok(())
+) -> io::Result<Option<DoctorEntry>> {
+    Ok(None)
 }
 
 /// M5 WP8 第四次審查 #2a：程序樹結束點（root daemon，清除標記之前）以 root 視角計算 `AgentExited`
@@ -1392,6 +1746,61 @@ fn prepare_object_directories(root: &Path, uid: u32, gid: u32) -> io::Result<()>
     Ok(())
 }
 
+fn restore_lease_object_group(
+    config: &DaemonConfig,
+    lease: &thala_domain::job::UidLeaseRecord,
+) -> io::Result<()> {
+    let root = Path::new(&config.paths.attempt_objects_root).join(attempt_key(&lease.job));
+    let gid = config.core_uid.map(|(_, gid)| gid).unwrap_or(lease.gid);
+    restore_attempt_object_group(&root, lease.uid, gid)
+}
+
+fn restore_attempt_object_group(root: &Path, uid: u32, core_gid: u32) -> io::Result<()> {
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(metadata) if !metadata.is_dir() => return Ok(()),
+        Ok(_) => {}
+    }
+    for name in (0..=255)
+        .map(|byte| format!("{byte:02x}"))
+        .chain(["pack".to_owned(), "info".to_owned()])
+    {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&path)?;
+                best_effort_owner(&path, uid, core_gid)?;
+            }
+            Err(error) => return Err(error),
+            Ok(metadata) if !metadata.is_dir() => continue,
+            Ok(_) =>
+            {
+                #[cfg(unix)]
+                if current_uid() == Some(0) {
+                    std::os::unix::fs::lchown(&path, None, Some(core_gid))?;
+                }
+            }
+        }
+        set_mode(&path, 0o2750)?;
+        for entry in fs::read_dir(&path)? {
+            let child = entry?.path();
+            let metadata = fs::symlink_metadata(&child)?;
+            if metadata.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if current_uid() == Some(0) {
+                        std::os::unix::fs::lchown(&child, None, Some(core_gid))?;
+                    }
+                    set_mode(&child, (metadata.permissions().mode() & 0o700) | 0o440)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) fn own_private_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     own_private_tree_mode(path, uid, gid, 0o2750)
@@ -1472,7 +1881,25 @@ fn worktree_owned_by_uid(config: &DaemonConfig, uid: u32) -> bool {
     }
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static TEST_RESIDUAL: std::cell::RefCell<Option<(PathBuf, PathBuf)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+fn test_set_residual_root(root: Option<PathBuf>, owned: Option<PathBuf>) {
+    TEST_RESIDUAL.with_borrow_mut(|value| *value = root.zip(owned));
+}
+
 fn residual_count(uid: u32) -> u32 {
+    #[cfg(all(test, unix))]
+    if let Some((root, _)) = TEST_RESIDUAL.with_borrow(Clone::clone) {
+        return if cleanup_owned_paths(&[&root], uid, 100_000, Duration::from_secs(5)).is_ok() {
+            0
+        } else {
+            u32::MAX
+        };
+    }
     if fake_pid_override().is_some() {
         return 0;
     }
@@ -1534,8 +1961,16 @@ fn cleanup_owned_paths(
                     // writable filesystem. The other writable mounts have their own roots.
                     continue;
                 }
+                #[cfg(test)]
+                let owner = TEST_RESIDUAL.with_borrow(|value| match value {
+                    Some((_, owned)) if path == *owned => uid,
+                    Some(_) => uid.wrapping_add(1),
+                    None => metadata.uid(),
+                });
+                #[cfg(not(test))]
+                let owner = metadata.uid();
                 if after_children {
-                    if path != *root && metadata.uid() == uid {
+                    if path != *root && owner == uid {
                         fs::remove_dir(&path)?;
                     }
                     continue;
@@ -1551,7 +1986,7 @@ fn cleanup_owned_paths(
                         }
                         stack.push((entry?.path(), false));
                     }
-                } else if metadata.uid() == uid {
+                } else if owner == uid {
                     fs::remove_file(&path)?;
                 }
             }
@@ -1691,6 +2126,16 @@ fn job_collected(connection: &Connection, job: &JobRef) -> io::Result<bool> {
     Ok(collected == Some(1))
 }
 
+fn has_lease(connection: &Connection, job: &JobRef) -> io::Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM uid_leases WHERE job_id = ?1 AND attempt = ?2)",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
 pub(crate) fn active_lease_identity(
     connection: &Connection,
     job: &JobRef,
@@ -1809,6 +2254,170 @@ fn scan_proc_uids_reading(
     Ok(pids)
 }
 
+// 直接部署回收的準備函式；接線由後續工作處理。
+#[cfg(target_os = "linux")]
+pub(crate) mod direct_process {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum ProcessClass {
+        Inside,
+        Outside,
+        Zombie,
+    }
+    #[derive(Debug)]
+    pub(super) struct Process {
+        pub(super) pid: u32,
+        pub(super) start: u64,
+        pub(super) class: ProcessClass,
+        uids: Vec<u32>,
+        cgroup: Option<PathBuf>,
+    }
+
+    pub(crate) fn parse_cgroup(text: &str) -> Option<PathBuf> {
+        let path = Path::new(text.lines().find_map(|line| line.strip_prefix("0::"))?);
+        if !path.is_absolute()
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return None;
+        }
+        Some(path.to_path_buf())
+    }
+    pub(crate) fn deployment_cgroup_at(root: &Path) -> Option<PathBuf> {
+        let path = parse_cgroup(&fs::read_to_string(root.join("self/cgroup")).ok()?)?;
+        (path != Path::new("/")).then_some(path)
+    }
+    pub(crate) fn cgroup_contains(group: &Path, process: &Path) -> bool {
+        process.starts_with(group)
+    }
+    fn identity(root: &Path, pid: u32) -> io::Result<(Vec<u32>, char, u64)> {
+        let dir = root.join(pid.to_string());
+        let status = fs::read_to_string(dir.join("status"))?;
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "程序身分格式錯誤");
+        let uids: Vec<u32> = status
+            .lines()
+            .find_map(|s| s.strip_prefix("Uid:"))
+            .ok_or_else(invalid)?
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map_err(|_| invalid())?;
+        if uids.len() != 4 {
+            return Err(invalid());
+        }
+        let state = status
+            .lines()
+            .find_map(|s| s.strip_prefix("State:"))
+            .and_then(|s| s.trim().chars().next())
+            .ok_or_else(invalid)?;
+        let stat = fs::read_to_string(dir.join("stat"))?;
+        let start = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+            .ok_or_else(invalid)?
+            .parse()
+            .map_err(|_| invalid())?;
+        Ok((uids, state, start))
+    }
+    fn process_cgroup(root: &Path, pid: u32) -> Option<PathBuf> {
+        parse_cgroup(&fs::read_to_string(root.join(pid.to_string()).join("cgroup")).ok()?)
+    }
+    pub(super) fn classify_processes_at(
+        root: &Path,
+        uid: u32,
+        group: &Path,
+    ) -> io::Result<Vec<Process>> {
+        let mut result = Vec::new();
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let (uids, state, start) = match identity(root, pid) {
+                Ok(value) => value,
+                Err(e) if crate::isolation_run::proc_entry_vanished(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            if !uids.contains(&uid) {
+                continue;
+            }
+            let cgroup = process_cgroup(root, pid);
+            let class = if state == 'Z' {
+                ProcessClass::Zombie
+            } else if cgroup.as_ref().is_some_and(|p| cgroup_contains(group, p)) {
+                ProcessClass::Inside
+            } else {
+                ProcessClass::Outside
+            };
+            result.push(Process {
+                pid,
+                start,
+                class,
+                uids,
+                cgroup,
+            });
+        }
+        result.sort_by_key(|p| p.pid);
+        Ok(result)
+    }
+    pub(super) fn signal_checked_at<H>(
+        root: &Path,
+        uid: u32,
+        group: &Path,
+        process: &Process,
+        mut open: impl FnMut(u32) -> io::Result<H>,
+        mut signal: impl FnMut(H) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if process.class != ProcessClass::Inside {
+            return Ok(());
+        }
+        let handle = open(process.pid)?;
+        let Ok((uids, state, start)) = identity(root, process.pid) else {
+            return Ok(());
+        };
+        if !uids.contains(&uid)
+            || uids != process.uids
+            || state == 'Z'
+            || start != process.start
+            || !process_cgroup(root, process.pid)
+                .is_some_and(|p| cgroup_contains(group, &p) && Some(p) == process.cgroup)
+        {
+            return Ok(());
+        }
+        signal(handle)
+    }
+
+    pub(super) fn signal_process(
+        root: &Path,
+        uid: u32,
+        group: &Path,
+        process: &Process,
+    ) -> io::Result<()> {
+        use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
+        signal_checked_at(
+            root,
+            uid,
+            group,
+            process,
+            |pid| {
+                let pid = i32::try_from(pid)
+                    .ok()
+                    .and_then(Pid::from_raw)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PID 超出範圍"))?;
+                pidfd_open(pid, PidfdFlags::empty()).map_err(Into::into)
+            },
+            |fd| pidfd_send_signal(fd, Signal::KILL).map_err(Into::into),
+        )
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+use direct_process::*;
+
 fn kill_uid(uid: u32) {
     #[cfg(any(test, feature = "test-support"))]
     if fake_pid_override().is_some() {
@@ -1894,7 +2503,7 @@ fn remove_child(path: &Path) -> io::Result<()> {
 fn write_job_gitconfig(config: &DaemonConfig, home: &Path) -> io::Result<()> {
     let (name, email) = &config.job_git_identity;
     let body = format!(
-        "[user]\n\tname = {name}\n\temail = {email}\n[gc]\n\tauto = 0\n[commit]\n\tgpgsign = false\n[safe]\n\tdirectory = {}\n",
+        "[user]\n\tname = {name}\n\temail = {email}\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[commit]\n\tgpgsign = false\n[safe]\n\tdirectory = {}\n",
         config.repo_dir
     );
     let path = home.join(".gitconfig");
@@ -1944,6 +2553,14 @@ fn set_group_directory_mode(path: &Path, mode: u32) -> io::Result<()> {
     // Parent credentials, running jobs, capabilities and the C6 path stay unchanged.
     crate::platform::unix::run_as_uid(0, gid, || {
         directory.set_permissions(fs::Permissions::from_mode(mode))
+    })
+    .map_err(|error| {
+        // run_as_uid 只有 fork 失敗會保留 errno；EAGAIN 在此標成 fork 暫缺，其他錯誤原樣回傳。
+        if crate::platform::unix::is_process_creation_unavailable(&error) {
+            io::Error::new(io::ErrorKind::WouldBlock, LeaseForkUnavailableError(error))
+        } else {
+            error
+        }
     })?;
     if directory.metadata()?.mode() & 0o7777 != mode {
         return Err(io::Error::new(
@@ -2031,6 +2648,186 @@ fn claim_for(_config: &DaemonConfig, _job: &JobRef) -> Option<ClaimId> {
 mod tests {
     use super::*;
     use thala_domain::ids::JobId;
+
+    #[cfg(target_os = "linux")]
+    fn assert_restore_failure_retries(local: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = config_at(temp.path());
+        let proc_root = temp.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        if local {
+            config.deployment = DeploymentKind::Local;
+        }
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        record_exit(&connection);
+        let objects = Path::new(&config.paths.attempt_objects_root);
+        fs::write(objects, b"block directory traversal").unwrap();
+        let lease = thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .remove(0);
+        test_set_live_pids(Some(vec![]));
+        let run = || {
+            if local {
+                local_recover_at(
+                    &connection,
+                    &config,
+                    &proc_root,
+                    &lease,
+                    &mut Vec::new(),
+                    |_, _, _, _| Ok(()),
+                )
+                .unwrap();
+            } else {
+                recover_one(&connection, &config, &lease, &mut Vec::new()).unwrap();
+            }
+        };
+        run();
+        let (cleared, released): (Option<i64>, Option<i64>) = connection.query_row(
+            "SELECT processes_cleared_seq, released_seq FROM uid_leases WHERE lease_id = 'job-1:1'", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert!(cleared.is_none());
+        assert!(released.is_none());
+        let entries: Vec<DoctorEntry> = serde_json::from_slice(
+            &fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::UidLeaseHeld
+                && entry.job.as_ref() == Some(&job)
+                && entry.detail.contains("修復 attempt object 群組失敗")));
+        fs::remove_file(objects).unwrap();
+        fs::create_dir_all(objects.join(attempt_key(&job))).unwrap();
+        run();
+        assert!(processes_cleared(&connection, &job).unwrap());
+        let lease = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+        assert_eq!(lease.len(), 1);
+        assert!(objects.join(attempt_key(&job)).join("00").is_dir());
+        test_set_live_pids(None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn container_restore_failure_keeps_lease_and_retries() {
+        assert_restore_failure_retries(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_restore_failure_keeps_lease_and_retries() {
+        assert_restore_failure_retries(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_repacked_objects_and_preserve_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("objects");
+        assert!(restore_attempt_object_group(&root, 0, 0).is_ok());
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("ab")).unwrap();
+        fs::set_permissions(root.join("ab"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::write(root.join("ab/object"), b"object").unwrap();
+        fs::set_permissions(root.join("ab/object"), fs::Permissions::from_mode(0o400)).unwrap();
+        let target = temp.path().join("target");
+        fs::write(&target, b"target").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, root.join("ff")).unwrap();
+        let link_mode = fs::symlink_metadata(root.join("ff"))
+            .unwrap()
+            .permissions()
+            .mode();
+        for _ in 0..2 {
+            restore_attempt_object_group(&root, 0, 0).unwrap();
+        }
+        for name in (0..=254)
+            .map(|n| format!("{n:02x}"))
+            .chain(["pack".into(), "info".into()])
+        {
+            assert_eq!(
+                fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o7777,
+                0o2750
+            );
+        }
+        assert_eq!(
+            fs::metadata(root.join("ab/object"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o440
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("ff"))
+                .unwrap()
+                .permissions()
+                .mode(),
+            link_mode
+        );
+        assert_eq!(
+            fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_file(root.join("ff")).unwrap();
+        restore_attempt_object_group(&root, 0, 0).unwrap();
+        assert_eq!(
+            fs::metadata(root.join("ff")).unwrap().permissions().mode() & 0o7777,
+            0o2750
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_gitconfig_disables_automatic_maintenance() {
+        use std::process::Command;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let repo = temp.path().join("repo");
+        let objects = temp.path().join("objects");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&objects).unwrap();
+        let config = config_at(temp.path());
+        write_job_gitconfig(&config, &home).unwrap();
+        let text = fs::read_to_string(home.join(".gitconfig")).unwrap();
+        assert!(text.contains("[gc]\n\tauto = 0"));
+        assert!(text.contains("[maintenance]\n\tauto = false"));
+        prepare_object_directories(&objects, 0, 0).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_OBJECT_DIRECTORY", &objects)
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        for i in 0..3 {
+            fs::write(repo.join("file"), i.to_string()).unwrap();
+            git(&["add", "file"]);
+            git(&["commit", "-q", "-m", "test"]);
+        }
+        git(&["gc", "--auto"]);
+        assert_eq!(
+            (0..=255)
+                .filter(|n| objects.join(format!("{n:02x}")).is_dir())
+                .count(),
+            256
+        );
+    }
 
     #[cfg(unix)]
     fn suspension_fixture(
@@ -2250,6 +3047,120 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(libc::EACCES));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_deployment_process_identity_and_signal() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        assert!(deployment_cgroup_at(path).is_none());
+        fs::create_dir(path.join("self")).unwrap();
+        fs::write(path.join("self/cgroup"), "1:name:/x\n").unwrap();
+        assert!(deployment_cgroup_at(path).is_none());
+        fs::write(path.join("self/cgroup"), "0::/\n").unwrap();
+        assert!(deployment_cgroup_at(path).is_none());
+        fs::write(path.join("self/cgroup"), "0::/a/b\n").unwrap();
+        let group = deployment_cgroup_at(path).unwrap();
+        assert!(cgroup_contains(&group, Path::new("/a/b/c")));
+        assert!(!cgroup_contains(&group, Path::new("/a/bc")));
+        let write = |pid: u32, uid: u32, state: char, start: u64, group: Option<&str>| {
+            let dir = path.join(pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("status"),
+                format!("State:\t{state}\nUid:\t{uid} {uid} {uid} {uid}\n"),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("stat"),
+                format!(
+                    "{pid} (test name) {state} {} {start} 0",
+                    vec!["0"; 18].join(" ")
+                ),
+            )
+            .unwrap();
+            if let Some(group) = group {
+                fs::write(dir.join("cgroup"), format!("0::{group}\n")).unwrap();
+            }
+        };
+        write(1, 42, 'S', 10, Some("/a/b/c"));
+        write(2, 42, 'S', 20, Some("/a/bc"));
+        write(3, 42, 'S', 30, None);
+        write(4, 42, 'Z', 40, Some("/else"));
+        write(5, 99, 'S', 50, Some("/a/b"));
+        let processes = classify_processes_at(path, 42, &group).unwrap();
+        assert_eq!(
+            processes.iter().map(|p| p.class).collect::<Vec<_>>(),
+            vec![
+                ProcessClass::Inside,
+                ProcessClass::Outside,
+                ProcessClass::Outside,
+                ProcessClass::Zombie
+            ]
+        );
+        let mut sent = Vec::new();
+        for process in &processes {
+            signal_checked_at(path, 42, &group, process, Ok, |handle| {
+                sent.push(handle);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(sent, vec![1]);
+        for (uid, start, cg) in [(42, 11, "/a/b/c"), (43, 10, "/a/b/c"), (42, 10, "/else")] {
+            write(1, uid, 'S', start, Some(cg));
+            signal_checked_at(path, 42, &group, &processes[0], Ok, |_| {
+                panic!("不應送訊號")
+            })
+            .unwrap();
+        }
+        write(1, 42, 'S', 10, Some("/a/b/c"));
+        let mut sent_handle = None;
+        signal_checked_at(
+            path,
+            42,
+            &group,
+            &processes[0],
+            |_| Ok(1234),
+            |handle| {
+                // 核對完成後 PID 已被重用；訊號仍只交給先前取得的 handle。
+                write(1, 99, 'S', 99, Some("/else"));
+                sent_handle = Some(handle);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sent_handle, Some(1234));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_process_rechecks_identity_after_open() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("12");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("status"), "State: S\nUid: 42 42 42 42\n").unwrap();
+        fs::write(
+            dir.join("stat"),
+            format!("12 (test) S {} 10", vec!["0"; 18].join(" ")),
+        )
+        .unwrap();
+        fs::write(dir.join("cgroup"), "0::/a/b\n").unwrap();
+        let group = Path::new("/a/b");
+        let processes = classify_processes_at(root.path(), 42, group).unwrap();
+        signal_checked_at(
+            root.path(),
+            42,
+            group,
+            &processes[0],
+            |_| {
+                fs::write(dir.join("status"), "State: S\nUid: 43 43 43 43\n")?;
+                Ok(())
+            },
+            |_| panic!("程序身分變更後不得送訊號"),
+        )
+        .unwrap();
+    }
+
     fn config_at(root: &Path) -> DaemonConfig {
         let mut paths = crate::config::runtime_paths_from(root, root);
         paths.state_dir = root.join("state").display().to_string();
@@ -2324,6 +3235,526 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_collected_lease_cleans_and_releases() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        seed(&connection, 1);
+        record_exit(&connection);
+        let home = Path::new(&config.paths.job_home_root).join("job-1@1");
+        fs::create_dir_all(&home).unwrap();
+        test_set_live_pids(Some(vec![]));
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        test_set_live_pids(None);
+        assert!(!home.exists());
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_harness_cleanup_failure_holds_until_fixed() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 1);
+        record_exit(&connection);
+        let harness = crate::harness_config::config_root_for(&config, &job);
+        fs::create_dir_all(harness.parent().unwrap()).unwrap();
+        fs::write(&harness, b"block").unwrap();
+        test_set_live_pids(Some(vec![]));
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        let held = tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert!(held
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::UidLeaseHeld
+                && entry.detail.contains("harness-config")));
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::remove_file(harness).unwrap();
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        test_set_live_pids(None);
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_answers_harvest_before_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        record_exit(&connection);
+        thala_store::write::mark_uid_processes_cleared(&connection, &job).unwrap();
+        let worktree = Path::new(&config.paths.worktree_root).join("claim-1/job-1/1");
+        fs::create_dir_all(worktree.join(".git")).unwrap();
+        fs::write(worktree.join(".git/HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+        connection.execute("INSERT INTO worktrees(worktree_id,job_id,attempt,claim_id,path,created_seq) VALUES('job-1@1','job-1',1,'claim-1',?1,5)", [worktree.to_str().unwrap()]).unwrap();
+        let home = Path::new(&config.paths.job_home_root).join("job-1@1");
+        fs::create_dir_all(&home).unwrap();
+        let seq = thala_store::write::request_harvest_digest(&connection, &job, 1).unwrap();
+        let held = tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert!(held
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::UidLeaseHeld));
+        assert!(
+            thala_store::facts::harvest_digest_answer(&connection, &job, seq)
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+        assert!(home.exists());
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_cleanup_errors_and_pending_hold_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        seed(&connection, 1);
+        record_exit(&connection);
+        let homes = Path::new(&config.paths.job_home_root);
+        fs::write(homes, b"block").unwrap();
+        test_set_live_pids(Some(vec![]));
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        let held = tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert!(held.iter().any(
+            |entry| entry.kind == DoctorKind::UidLeaseHeld && entry.detail.contains("清理失敗")
+        ));
+        fs::remove_file(homes).unwrap();
+        let worktrees = Path::new(&config.paths.worktree_root);
+        fs::write(worktrees, b"block").unwrap();
+        let held = tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert!(held
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::UidLeaseHeld && entry.detail.contains("殘留")));
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::remove_file(worktrees).unwrap();
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        test_set_live_pids(None);
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_foreign_process_keeps_residue_until_next_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let pid = proc_root.join("123");
+        fs::create_dir(&pid).unwrap();
+        fs::write(
+            pid.join("status"),
+            "State: S\nUid: 39999 39999 39999 39999\n",
+        )
+        .unwrap();
+        fs::write(
+            pid.join("stat"),
+            format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
+        )
+        .unwrap();
+        fs::write(pid.join("cgroup"), "0::/foreign").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 1);
+        record_exit(&connection);
+        let home = Path::new(&config.paths.job_home_root).join("job-1@1");
+        fs::create_dir_all(&home).unwrap();
+        let residual = root.path().join("residual");
+        fs::create_dir(&residual).unwrap();
+        let leased = residual.join("leased");
+        let foreign = residual.join("foreign");
+        fs::write(&leased, "leased").unwrap();
+        fs::write(&foreign, "foreign").unwrap();
+        test_set_residual_root(Some(residual.clone()), Some(leased.clone()));
+        test_set_live_pids(Some(vec![]));
+        assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
+            .detail
+            .contains("部署外程序"));
+        assert!(leased.exists());
+        assert!(foreign.exists());
+        assert!(home.exists());
+        fs::remove_dir_all(pid).unwrap();
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert!(processes_cleared(&connection, &job).unwrap());
+        assert!(home.exists());
+        tick_local_at(&connection, &config, &proc_root).unwrap();
+        test_set_live_pids(None);
+        assert!(!home.exists());
+        assert!(!leased.exists());
+        assert!(foreign.exists());
+        test_set_residual_root(None, None);
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_recovery_waits_signals_and_marks_cleared() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let pid = proc_root.join("123");
+        fs::create_dir(&pid).unwrap();
+
+        fs::write(
+            pid.join("stat"),
+            format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
+        )
+        .unwrap();
+        fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config.straggler_grace_secs = 3600;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        record_exit(&connection);
+        connection.execute_batch("INSERT INTO credential_grants VALUES ('grant', 'job-1', 1, 'codex', '[]', 'materialized', NULL, 5)").unwrap();
+        let retained_dir = Path::new(&config.paths.job_tmp_root).join("job-1@1");
+        fs::create_dir_all(&retained_dir).unwrap();
+        let retained = retained_dir.join("retained");
+        fs::write(&retained, "data").unwrap();
+        let uid = fs::metadata(&retained).unwrap().uid();
+        connection
+            .execute("UPDATE uid_leases SET uid = ?1, gid = ?1", [uid])
+            .unwrap();
+        fs::write(
+            pid.join("status"),
+            format!("State: S\nUid: {uid} {uid} {uid} {uid}\n"),
+        )
+        .unwrap();
+        let grant = || {
+            connection.query_row("SELECT grant_id, job_id, attempt, harness, files_json, state, refreshed_in_attempt, seq FROM credential_grants", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?, row.get::<_, Option<i64>>(6)?, row.get::<_, i64>(7)?))
+            }).unwrap()
+        };
+        let original_grant = grant();
+        let lease = thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .remove(0);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut signal = |root: &Path, uid, group: &Path, process: &direct_process::Process| {
+            direct_process::signal_checked_at(root, uid, group, process, Ok, |pid| {
+                sent.borrow_mut().push(pid);
+                Ok(())
+            })
+        };
+        local_recover_at(
+            &connection,
+            &config,
+            &proc_root,
+            &lease,
+            &mut Vec::new(),
+            &mut signal,
+        )
+        .unwrap();
+        assert!(sent.borrow().is_empty());
+        fs::write(pid.join("cgroup"), "0::/foreign").unwrap();
+        config.straggler_grace_secs = 0;
+        assert!(local_recover_at(
+            &connection,
+            &config,
+            &proc_root,
+            &lease,
+            &mut Vec::new(),
+            &mut signal
+        )
+        .unwrap()
+        .unwrap()
+        .contains("部署外程序"));
+        assert!(sent.borrow().is_empty());
+        fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
+        local_recover_at(
+            &connection,
+            &config,
+            &proc_root,
+            &lease,
+            &mut Vec::new(),
+            &mut signal,
+        )
+        .unwrap();
+        assert_eq!(*sent.borrow(), vec![123]);
+        assert!(!processes_cleared(&connection, &job).unwrap());
+        fs::remove_dir_all(pid).unwrap();
+        assert!(local_recover_at(
+            &connection,
+            &config,
+            &proc_root,
+            &lease,
+            &mut Vec::new(),
+            &mut signal
+        )
+        .unwrap()
+        .unwrap()
+        .contains("等待收取"));
+        assert!(processes_cleared(&connection, &job).unwrap());
+        assert_eq!(fs::metadata(&retained).unwrap().uid(), lease.uid);
+        assert_eq!(fs::read(&retained).unwrap(), b"data");
+        assert_eq!(grant(), original_grant);
+        for (table, expected) in [("isolation_probes", 0), ("isolation_incidents", 0)] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, expected);
+        }
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_tick_rejects_each_unsafe_lease_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let pid = proc_root.join("123");
+        fs::create_dir(&pid).unwrap();
+        fs::write(
+            pid.join("status"),
+            "State: S\nUid: 39999 39999 39999 39999\n",
+        )
+        .unwrap();
+        fs::write(
+            pid.join("stat"),
+            format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
+        )
+        .unwrap();
+        fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
+            .detail
+            .contains("等待程序結束"));
+
+        for case in 0..9 {
+            let mut current = config.clone();
+            let (uid, gid) = match case {
+                0 => {
+                    current.uid_pools.clear();
+                    (39999, 39999)
+                }
+                1 => {
+                    current.uid_pools.insert(UidPoolKind::Builder, vec![(0, 0)]);
+                    (0, 0)
+                }
+                2 => {
+                    current
+                        .uid_pools
+                        .insert(UidPoolKind::Builder, vec![(39999, 39998)]);
+                    (39999, 39998)
+                }
+                3 => {
+                    current.core_uid = Some((39999, 39999));
+                    (39999, 39999)
+                }
+                4 => {
+                    current.discovery_uid = Some((39999, 39999));
+                    (39999, 39999)
+                }
+                5 => {
+                    current.forge_uid = Some((39999, 39999));
+                    (39999, 39999)
+                }
+                6 => {
+                    current.release_probe_uid = Some((39999, 39999));
+                    (39999, 39999)
+                }
+                7 => {
+                    current.judgment_uid = Some((39999, 39999));
+                    (39999, 39999)
+                }
+                8 => {
+                    current.judgment_proxy_uid = Some((39999, 39999));
+                    (39999, 39999)
+                }
+                _ => unreachable!(),
+            };
+            connection
+                .execute("UPDATE uid_leases SET uid = ?1, gid = ?2", (uid, gid))
+                .unwrap();
+            let held = tick_local_at(&connection, &current, &proc_root).unwrap();
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].kind, DoctorKind::UidLeaseHeld);
+            assert!(
+                held[0].detail.contains("租約不在池內或與受保護身分重疊"),
+                "case {case}: {}",
+                held[0].detail
+            );
+            assert!(!processes_cleared(&connection, &job).unwrap());
+            assert!(pid.join("status").exists());
+            assert_eq!(
+                thala_store::facts::load_uid_leases(&connection, false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            for table in ["isolation_probes", "isolation_incidents"] {
+                let count: i64 = connection
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_tick_holds_lease_without_reclamation() {
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        let mut config = config_at(root.path());
+        config.deployment = DeploymentKind::Local;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        assert!(tick_local_at(&connection, &config, &proc_root)
+            .unwrap()
+            .is_empty());
+        let job = seed(&connection, 0);
+        connection.execute_batch("INSERT INTO credential_grants VALUES ('grant', 'job-1', 1, 'codex', '[]', 'materialized', NULL, 5)").unwrap();
+        let held = tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert!(held[0].detail.contains("39999"));
+        config
+            .uid_pools
+            .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+        for protected in 0..2 {
+            config.judgment_uid = (protected == 0).then_some((39999, 39999));
+            config.judgment_proxy_uid = (protected == 1).then_some((39999, 39999));
+            assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
+                .detail
+                .contains("身分"));
+        }
+        config.judgment_uid = None;
+        config.judgment_proxy_uid = None;
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        for value in [None, Some("1::/other"), Some("0::/")] {
+            if let Some(value) = value {
+                fs::write(proc_root.join("self/cgroup"), value).unwrap();
+            }
+            assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
+                .detail
+                .contains("cgroup"));
+        }
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        let pid = proc_root.join("123");
+        fs::create_dir(&pid).unwrap();
+        fs::write(
+            pid.join("status"),
+            "State: S\nUid: 39999 39999 39999 39999\n",
+        )
+        .unwrap();
+        fs::write(
+            pid.join("stat"),
+            format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
+        )
+        .unwrap();
+        fs::write(pid.join("cgroup"), "0::/foreign").unwrap();
+        assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
+            .detail
+            .contains("123"));
+        fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
+        let held = tick_local_at(&connection, &config, &proc_root).unwrap();
+        assert_eq!(held[0].kind, DoctorKind::UidLeaseHeld);
+        assert!(held[0].detail.contains("等待程序結束"));
+        assert!(!processes_cleared(&connection, &job).unwrap());
+        assert!(pid.exists());
+        for table in ["isolation_probes", "isolation_incidents"] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        let state: String = connection
+            .query_row(
+                "SELECT state FROM credential_grants WHERE grant_id = 'grant'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "materialized");
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn processes_cleared_is_true_without_a_lease_and_false_until_marked() {
         let connection = thala_store::connection::open_in_memory().unwrap();
@@ -2336,6 +3767,158 @@ mod tests {
         assert!(!processes_cleared(&connection, &job).unwrap());
         thala_store::write::mark_uid_processes_cleared(&connection, &job).unwrap();
         assert!(processes_cleared(&connection, &job).unwrap());
+    }
+
+    #[test]
+    fn local_lease_collection_and_materialization() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config_at(directory.path());
+        config.deployment = DeploymentKind::Local;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        let key = attempt_key(&job);
+        let home = Path::new(&config.paths.job_home_root).join(&key);
+        fs::create_dir_all(&home).unwrap();
+        assert!(!collection_allowed(&connection, &config, &job).unwrap());
+        test_set_live_pids(Some(vec![7]));
+        assert!(lease_apply(&connection, &config, &job).is_err());
+        assert!(!Path::new(&config.paths.attempt_objects_root)
+            .join(&key)
+            .exists());
+        test_set_live_pids(Some(vec![]));
+        connection
+            .execute("UPDATE uid_leases SET pool='candidate_test'", [])
+            .unwrap();
+        lease_apply(&connection, &config, &job).unwrap();
+        let objects = Path::new(&config.paths.attempt_objects_root).join(&key);
+        for n in 0..=255 {
+            assert!(objects.join(format!("{n:02x}")).is_dir());
+        }
+        for name in ["pack", "info"] {
+            assert!(objects.join(name).is_dir());
+        }
+        assert!(home.join(".gitconfig").is_file());
+        assert!(Path::new(&config.paths.job_tmp_root).join(&key).is_dir());
+        let candidate = Path::new(&config.paths.candidate_test_root).join(&key);
+        for name in ["home", "tmp", "state"] {
+            assert!(candidate.join(name).is_dir());
+        }
+        assert!(candidate.join("home/.gitconfig").is_file());
+        thala_store::write::mark_uid_processes_cleared(&connection, &job).unwrap();
+        assert!(collection_allowed(&connection, &config, &job).unwrap());
+        thala_store::write::release_uid_lease(&connection, &job, "test").unwrap();
+        assert!(!collection_allowed(&connection, &config, &job).unwrap());
+        test_set_live_pids(None);
+    }
+
+    #[test]
+    fn local_without_lease_does_not_materialize() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config_at(directory.path());
+        config.deployment = DeploymentKind::Local;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        connection.execute("DELETE FROM uid_leases", []).unwrap();
+        let key = attempt_key(&job);
+        let home = Path::new(&config.paths.job_home_root).join(&key);
+        fs::create_dir_all(&home).unwrap();
+        lease_apply(&connection, &config, &job).unwrap();
+        for root in [
+            &config.paths.attempt_objects_root,
+            &config.paths.job_tmp_root,
+            &config.paths.candidate_test_root,
+        ] {
+            assert!(!Path::new(root).join(&key).exists());
+        }
+        assert!(!home.join(".gitconfig").exists());
+        assert!(collection_allowed(&connection, &config, &job).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attempt_object_root_allows_traversal_without_lease_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        set_attempt_group_mode(root.path()).unwrap();
+        assert_eq!(
+            fs::metadata(root.path()).unwrap().permissions().mode() & 0o7777,
+            0o751
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_lease_scopes_skill_mount_to_lease_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config_at(directory.path());
+        config.deployment = DeploymentKind::Local;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        let mount = Path::new(&config.paths.skill_mount_root).join(attempt_key(&job));
+        fs::create_dir_all(mount.join("skill")).unwrap();
+        fs::write(mount.join("skill/SKILL.md"), "private skill").unwrap();
+        fs::set_permissions(
+            mount.join("skill/SKILL.md"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        test_set_live_pids(Some(vec![]));
+        lease_apply(&connection, &config, &job).unwrap();
+        let metadata = fs::metadata(&mount).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o550);
+        if current_uid() == Some(0) {
+            assert_eq!((metadata.uid(), metadata.gid()), (0, 39999));
+        }
+        assert_eq!(
+            fs::metadata(mount.join("skill/SKILL.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o222,
+            0
+        );
+        test_set_live_pids(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "需要 Linux root 與 CI 池帳號；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_lease_root_ownership() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config_at(directory.path());
+        config.deployment = DeploymentKind::Local;
+        config.core_uid = Some((23003, 23003));
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        connection
+            .execute("UPDATE uid_leases SET uid=24100, gid=24100", [])
+            .unwrap();
+        let key = attempt_key(&job);
+        let home = Path::new(&config.paths.job_home_root).join(&key);
+        fs::create_dir_all(&home).unwrap();
+        test_set_live_pids(Some(vec![]));
+        lease_apply(&connection, &config, &job).unwrap();
+        for path in [home, Path::new(&config.paths.job_tmp_root).join(&key)] {
+            let meta = fs::metadata(path).unwrap();
+            assert_eq!(
+                (meta.uid(), meta.gid(), meta.permissions().mode() & 0o7777),
+                (24100, 24100, 0o700)
+            );
+        }
+        let objects = Path::new(&config.paths.attempt_objects_root).join(&key);
+        let meta = fs::metadata(&objects).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid(), meta.permissions().mode() & 0o7777),
+            (23003, 23003, 0o751)
+        );
+        let meta = fs::metadata(objects.join("00")).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid(), meta.permissions().mode() & 0o7777),
+            (24100, 23003, 0o2750)
+        );
+        test_set_live_pids(None);
     }
 
     #[test]
@@ -3044,6 +4627,163 @@ mod tests {
             );
         }
 
+        /// launch 前置已寫乾淨的 BeforeAgent 列（spawn 的前提），讓 AgentExited 乾淨時整體判 Clean。
+        fn clean_before_agent(
+            connection: &Connection,
+            job: &JobRef,
+            attempts: u32,
+            denied: u32,
+            leaked: &[&str],
+        ) {
+            thala_store::write::record_isolation_probe(
+                connection,
+                &thala_domain::trial::IsolationProbeRecord {
+                    job: job.clone(),
+                    checkpoint: JobCheckpointKind::BeforeAgent,
+                    uid: 39999,
+                    attempts,
+                    denied,
+                    leaked: leaked.iter().map(|p| p.to_string()).collect(),
+                    residue_found: 0,
+                },
+            )
+            .unwrap();
+        }
+
+        /// 決議 #96：探針 spawn 因 EAGAIN 暫缺 → 無事故、無清除標記、有 doctor；同輪另一租約照常回收；
+        /// 下個 tick 探針乾淨 → 正常清除。
+        #[test]
+        fn eagain_probe_spawn_defers_lease_then_next_tick_clears() {
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().unwrap();
+            let binary = fake_probe(root.path(), &format!("cat >/dev/null; echo '{GOOD}'"));
+            let _probe = override_probe_binary_for_test(Some(binary));
+            let (config, connection, job) = tree_exited(root.path());
+            clean_before_agent(&connection, &job, 2, 2, &[]);
+            // 第二個租約：程序樹已退出且兩個檢查點的探針列都已寫入，不需再跑探針，本輪應照常寫清除標記。
+            connection
+                .execute_batch(
+                    "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness,
+                                      agent_model, shell, stage_contract_digest, input_manifest_digest,
+                                      input_manifest_json, skill_list_digest, reservation_id,
+                                      generation, state, is_current, terminal_collected, created_seq,
+                                      runtime_instance_id)
+                       VALUES ('job-2', 1, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                               'd-stage', 'd-manifest', '{}', 'd-skills', 'res-2', 0, 'terminal', 1,
+                               0, 6, 'runtime-2');
+                     INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq)
+                       VALUES ('job-2:1', 'builder', 39998, 39998, 'job-2', 1, 7);
+                     INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+                       VALUES ('job-2', 1, 'runtime-2', 'daemon', 'tree_exited', 8);",
+                )
+                .unwrap();
+            let other = JobRef {
+                job: JobId::from("job-2"),
+                attempt: 1,
+            };
+            for checkpoint in [
+                JobCheckpointKind::BeforeAgent,
+                JobCheckpointKind::AgentExited,
+            ] {
+                thala_store::write::record_isolation_probe(
+                    &connection,
+                    &thala_domain::trial::IsolationProbeRecord {
+                        job: other.clone(),
+                        checkpoint,
+                        uid: 39998,
+                        attempts: 2,
+                        denied: 2,
+                        leaked: Vec::new(),
+                        residue_found: 0,
+                    },
+                )
+                .unwrap();
+            }
+
+            isolation_run::fail_next_probe_spawn_for_test();
+            let entries = tick(&connection, &config).unwrap();
+
+            assert!(
+                !processes_cleared(&connection, &job).unwrap(),
+                "暫緩：不寫清除標記"
+            );
+            assert!(agent_exited_rows(&connection)
+                .iter()
+                .all(|row| row.job != job));
+            assert!(
+                thala_store::facts::load_isolation_incidents(&connection)
+                    .unwrap()
+                    .is_empty(),
+                "EAGAIN 不得記隔離事故"
+            );
+            let deferred: Vec<_> = entries
+                .iter()
+                .filter(|entry| {
+                    entry.kind == DoctorKind::UidLeaseHeld && entry.job.as_ref() == Some(&job)
+                })
+                .collect();
+            assert_eq!(deferred.len(), 1, "{entries:?}");
+            assert!(deferred[0].detail.contains("探針暫緩"), "{entries:?}");
+            let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+            assert_eq!(leases.len(), 2, "租約保持持有");
+
+            // 下個 tick：探針乾淨 → 正常清除。
+            tick(&connection, &config).unwrap();
+            assert!(processes_cleared(&connection, &job).unwrap());
+            assert_eq!(
+                agent_exited_rows(&connection)
+                    .iter()
+                    .filter(|row| row.job == job)
+                    .count(),
+                1
+            );
+            assert!(thala_store::facts::load_isolation_incidents(&connection)
+                .unwrap()
+                .is_empty());
+        }
+
+        /// 暫緩後重跑的結果照現行規則：Leak 仍記事故。
+        #[test]
+        fn eagain_probe_retry_with_leak_still_records_incident() {
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().unwrap();
+            let leak = r#"{"attempts":2,"denied":1,"leaked":["/x"],"residue_found":0}"#;
+            let binary = fake_probe(root.path(), &format!("cat >/dev/null; echo '{leak}'"));
+            let _probe = override_probe_binary_for_test(Some(binary));
+            let (config, connection, job) = tree_exited(root.path());
+            clean_before_agent(&connection, &job, 2, 1, &["/x"]);
+            isolation_run::fail_next_probe_spawn_for_test();
+            tick(&connection, &config).unwrap();
+            assert!(thala_store::facts::load_isolation_incidents(&connection)
+                .unwrap()
+                .is_empty());
+            tick(&connection, &config).unwrap();
+            let incidents = thala_store::facts::load_isolation_incidents(&connection).unwrap();
+            assert_eq!(incidents.len(), 1, "{incidents:?}");
+            assert_eq!(incidents[0].1, job);
+            assert_eq!(
+                (incidents[0].3.as_str(), incidents[0].4.as_str()),
+                ("agent_exited", "leak")
+            );
+        }
+
+        /// 暫緩後重跑回其他錯誤（非零結束）仍記 probe_error。
+        #[test]
+        fn eagain_probe_retry_with_other_error_still_records_incident() {
+            let _guard = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().unwrap();
+            let binary = fake_probe(root.path(), "cat >/dev/null; exit 1");
+            let _probe = override_probe_binary_for_test(Some(binary));
+            let (config, connection, job) = tree_exited(root.path());
+            clean_before_agent(&connection, &job, 2, 2, &[]);
+            isolation_run::fail_next_probe_spawn_for_test();
+            tick(&connection, &config).unwrap();
+            tick(&connection, &config).unwrap();
+            let incidents = thala_store::facts::load_isolation_incidents(&connection).unwrap();
+            assert_eq!(incidents.len(), 1, "{incidents:?}");
+            assert_eq!(incidents[0].4.as_str(), "probe_error");
+        }
+
         /// 同 [`tree_exited`]，但 store 落在檔案上，可重開連線模擬 daemon 重啟。
         fn tree_exited_on_disk(
             root: &Path,
@@ -3526,6 +5266,228 @@ mod tests {
             now: u64,
         ) -> Vec<DoctorEntry> {
             clean_unlaunched_incidents(connection, cleanup, now).unwrap()
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn local_tick_preserves_scene_and_syncs_suspension() {
+            use thala_domain::trial::SuspensionCauseKind;
+            let directory = tempfile::tempdir().unwrap();
+            let proc_root = directory.path().join("proc");
+            fs::create_dir_all(proc_root.join("self")).unwrap();
+            fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+            let mut config = config_at(directory.path());
+            config.deployment = DeploymentKind::Local;
+            config
+                .uid_pools
+                .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+            let connection = suspension_fixture(directory.path(), true);
+            let job = seed_unlaunched(&connection);
+            let id = incident(&connection, &job, "launch_prepare");
+            let paths = [
+                &config.paths.job_home_root,
+                &config.paths.job_tmp_root,
+                &config.paths.attempt_objects_root,
+                &config.paths.candidate_test_root,
+            ]
+            .map(|root| Path::new(root).join("job-1@1"));
+            let archive = Path::new(&config.paths.isolation_root).join("archive");
+            for path in paths.iter().chain(std::iter::once(&archive)) {
+                fs::create_dir_all(path).unwrap();
+                fs::write(path.join("marker"), b"scene").unwrap();
+            }
+            test_set_live_pids(Some(vec![]));
+            let mut calls = 0;
+            tick_local_with_signal(&connection, &config, &proc_root, |_, _, _, _| {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(calls, 0);
+            assert!(paths
+                .iter()
+                .chain(std::iter::once(&archive))
+                .all(|p| p.join("marker").is_file()));
+            assert!(lease_held(&connection));
+            assert!(cleaned(&connection).is_empty());
+            let freeze = crate::harvest::throttle_freeze();
+            let spans =
+                thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                    .unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].1, SuspensionCauseKind::IsolationIncident);
+            assert_eq!(spans[0].3, None);
+            // launch 封存後 HOME 不再位於 live 路徑。
+            fs::remove_dir_all(&paths[0]).unwrap();
+            resolve(&connection, &id);
+            let entries = tick_local_with_signal(&connection, &config, &proc_root, |_, _, _, _| {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(calls, 0);
+            assert!(!lease_held(&connection));
+            assert_eq!(cleaned(&connection).len(), 1);
+            assert_eq!(tree_exit_rows(&connection), 0);
+            assert!(paths.iter().all(|p| !p.exists()));
+            assert!(archive.join("marker").is_file());
+            assert!(!entries.iter().any(|entry| entry.job.as_ref() == Some(&job)));
+            let spans =
+                thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                    .unwrap();
+            assert!(spans[0].3.is_some());
+            test_set_live_pids(None);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn local_tick_without_leases_closes_incident_suspension() {
+            let directory = tempfile::tempdir().unwrap();
+            let connection = suspension_fixture(directory.path(), true);
+            sync_isolation_incident_suspension(&connection, true, 1_100).unwrap();
+            let freeze = crate::harvest::throttle_freeze();
+            let mut config = config_at(directory.path());
+            config.deployment = DeploymentKind::Local;
+            tick_local_at(&connection, &config, directory.path()).unwrap();
+            let spans =
+                thala_store::facts::load_suspension_spans(&connection, &freeze.freeze_digest)
+                    .unwrap();
+            assert_eq!(spans.len(), 1);
+            assert!(spans[0].3.is_some());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn local_tick_rescans_after_successful_signal() {
+            let directory = tempfile::tempdir().unwrap();
+            let proc_root = directory.path().join("proc");
+            fs::create_dir_all(proc_root.join("self")).unwrap();
+            fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+            let pid = proc_root.join("123");
+            fs::create_dir(&pid).unwrap();
+            fs::write(
+                pid.join("status"),
+                "State: S\nUid: 39999 39999 39999 39999\n",
+            )
+            .unwrap();
+            fs::write(
+                pid.join("stat"),
+                format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
+            )
+            .unwrap();
+            fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
+            let mut config = config_at(directory.path());
+            config.deployment = DeploymentKind::Local;
+            config
+                .uid_pools
+                .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed_unlaunched(&connection);
+            let id = incident(&connection, &job, "launch_prepare");
+            resolve(&connection, &id);
+            test_set_live_pids(Some(vec![]));
+            let mut sent = Vec::new();
+            let entries =
+                tick_local_with_signal(&connection, &config, &proc_root, |_, _, _, process| {
+                    sent.push(process.pid);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(sent, vec![123]);
+            assert!(lease_held(&connection));
+            assert!(cleaned(&connection).is_empty());
+            assert!(entries
+                .iter()
+                .any(|entry| entry.detail.starts_with(UNLAUNCHED_HOLD_PREFIX)
+                    && entry.detail.contains("終止租約 UID 的程序")
+                    && entry.detail.contains("已持有")));
+            fs::remove_dir_all(pid).unwrap();
+            let entries =
+                tick_local_with_signal(&connection, &config, &proc_root, |_, _, _, _| Ok(()))
+                    .unwrap();
+            assert!(!lease_held(&connection));
+            assert_eq!(cleaned(&connection).len(), 1);
+            assert!(!entries.iter().any(|entry| entry.job.as_ref() == Some(&job)));
+            test_set_live_pids(None);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn local_unlaunched_cleanup_scopes_signals_and_delegates() {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            fs::create_dir_all(proc_root.join("self")).unwrap();
+            fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+            let config = config_at(dir.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed_unlaunched(&connection);
+            let attempt = UnlaunchedIncidentAttempt {
+                job,
+                claim: ClaimId::from("claim-1"),
+                pending: vec![],
+                detected_unix: 0,
+                local_gate: false,
+                lease: Some(
+                    thala_store::facts::load_uid_leases(&connection, false)
+                        .unwrap()
+                        .remove(0),
+                ),
+            };
+            let sent = std::cell::RefCell::new(Vec::new());
+            let signal = |root: &Path, uid, group: &Path, process: &direct_process::Process| {
+                direct_process::signal_checked_at(root, uid, group, process, Ok, |pid| {
+                    sent.borrow_mut().push(pid);
+                    Ok(())
+                })
+            };
+            let mut local = LocalUnlaunchedCleanup {
+                connection: &connection,
+                config: &config,
+                proc_root: &proc_root,
+                signal,
+            };
+            let step = UnlaunchedCleanupStep::StopUidProcesses;
+            assert!(local.run(step, &attempt).is_ok());
+            let pid = proc_root.join("123");
+            fs::create_dir(&pid).unwrap();
+            fs::write(
+                pid.join("status"),
+                "State: S\nUid: 39999 39999 39999 39999\n",
+            )
+            .unwrap();
+            fs::write(
+                pid.join("stat"),
+                format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
+            )
+            .unwrap();
+            fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
+            assert!(local.run(step, &attempt).is_err());
+            assert_eq!(*sent.borrow(), vec![123]);
+            sent.borrow_mut().clear();
+            fs::write(pid.join("cgroup"), "0::/foreign").unwrap();
+            let error = local.run(step, &attempt).unwrap_err().to_string();
+            assert!(error.contains("部署外程序") && error.contains("123"));
+            assert!(sent.borrow().is_empty());
+            fs::write(proc_root.join("self/cgroup"), "0::/").unwrap();
+            assert!(local.run(step, &attempt).is_err());
+            assert!(sent.borrow().is_empty());
+            fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+            fs::remove_dir_all(pid).unwrap();
+            assert!(local.run(step, &attempt).is_ok());
+            let mut root = RootUnlaunchedCleanup {
+                connection: &connection,
+                config: &config,
+            };
+            for step in [
+                UnlaunchedCleanupStep::ConfirmNeverSpawned,
+                UnlaunchedCleanupStep::RevokeCredentials,
+                UnlaunchedCleanupStep::RestoreWorktreeIdentity,
+                UnlaunchedCleanupStep::RemoveWritablePaths,
+            ] {
+                let a = root.run(step, &attempt).map_err(|e| e.to_string());
+                let b = local.run(step, &attempt).map_err(|e| e.to_string());
+                assert_eq!(a, b, "{step:?}");
+            }
         }
 
         #[test]
@@ -4674,5 +6636,24 @@ mod tests {
             let entries = tick_without_live_pids(&connection, &config);
             assert!(returned_failures(&entries).is_empty(), "{entries:?}");
         }
+    }
+
+    /// 決議 #96：只有 fork 呼叫點的 EAGAIN 會帶型別標記；其他來源的 errno 11 不被豁免。
+    #[cfg(unix)]
+    #[test]
+    fn lease_fork_marker_is_typed_and_not_derived_from_errno_or_message() {
+        let marked = io::Error::new(
+            io::ErrorKind::WouldBlock,
+            LeaseForkUnavailableError(io::Error::from_raw_os_error(libc::EAGAIN)),
+        );
+        assert!(is_lease_fork_unavailable(&marked));
+        assert!(marked
+            .to_string()
+            .contains("Resource temporarily unavailable"));
+        let plain = io::Error::from_raw_os_error(libc::EAGAIN);
+        assert!(!is_lease_fork_unavailable(&plain));
+        assert!(!is_lease_fork_unavailable(&io::Error::other(
+            plain.to_string()
+        )));
     }
 }

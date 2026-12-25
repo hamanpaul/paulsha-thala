@@ -26,6 +26,19 @@ import threading
 import time
 import uuid
 
+def assert_schema(connection, manifest=Path('/opt/thala/builtin-release/manifest.json')):
+    try:
+        target = json.loads(manifest.read_text())['schema_version']
+        if type(target) is not int or target < 5:
+            raise ValueError('schema_version 必須是至少為 5 的整數')
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f'無法取得 manifest 目標版本（{error}）；改檢查資料庫內部一致性')
+        target = connection.execute('SELECT MAX(version) FROM schema_compat').fetchone()[0]
+    assert type(target) is int and target >= 5
+    assert connection.execute('PRAGMA user_version').fetchone()[0] == target
+    assert connection.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(v, v, v) for v in range(5, target + 1)]
+
+
 CORE = 23003
 CONFIG = '/etc/thala/daemon.json'
 FIXTURE = Path('/claim/wp14')
@@ -482,7 +495,7 @@ def inside_prepare(case):
     with sqlite3.connect('file:/state/state.db?mode=ro', uri=True) as connection:
         assert connection.execute('SELECT volume_set_key FROM volume_identity').fetchall() == [
             (markers[0]['key'],)], markers
-        assert connection.execute('PRAGMA user_version').fetchone()[0] == 6
+        assert_schema(connection)
     FIXTURE.mkdir(mode=0o755)
     os.chown(FIXTURE, CORE, CORE)
     home = FIXTURE / 'home'

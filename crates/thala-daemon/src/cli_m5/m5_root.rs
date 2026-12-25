@@ -77,6 +77,7 @@ fn probe_leases(
         });
         peers.retain(|peer| peer.exists_in_root_view);
         let spec = ProbeSpec::for_lease(
+            &config.paths.program_root,
             lease.uid,
             lease.gid,
             ProbeInput {

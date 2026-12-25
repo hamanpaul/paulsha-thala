@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use thala_domain::ids::ClaimId;
 use thala_domain::job::{JobIsolation, JobRef, JobState, RuntimeRecord};
 use thala_domain::projection::{
@@ -16,8 +16,8 @@ use thala_domain::projection::{
 };
 use thala_store::facts;
 
-const SUPPORTED_PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(2);
-const MAX_JSON_LINE: usize = 4 * 1024 * 1024;
+const SUPPORTED_PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(3);
+pub(super) const MAX_JSON_LINE: usize = 4 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -712,6 +712,54 @@ fn query_with_snapshot_hooks(
     augment_runtime_files(reply, request, state_dir, runtime_root)
 }
 
+fn bounded_recent_closures(
+    connection: &Connection,
+    before: Option<thala_domain::projection::ClosureCursorView>,
+    limit: u32,
+) -> Result<MonitorReply, MonitorError> {
+    use thala_domain::projection::ClosureCursorView;
+    let limit = limit.min(100);
+    if limit == 0 {
+        return Ok(MonitorReply::RecentClosures {
+            closures: Vec::new(),
+            next: None,
+        });
+    }
+    let mut closures = facts::recent_closures(connection, before, limit + 1)
+        .map_err(|_| MonitorError::Malformed)?;
+    let mut has_more = closures.len() > limit as usize;
+    if has_more {
+        closures.pop();
+    }
+    loop {
+        let next = if has_more {
+            closures.last().map(|row| ClosureCursorView {
+                closure_unix: row.closure_unix.unwrap_or(0),
+                closure_seq: row.closure_seq,
+            })
+        } else {
+            None
+        };
+        let reply = MonitorReply::RecentClosures {
+            closures: closures.clone(),
+            next,
+        };
+        if serde_json::to_vec(&reply)
+            .map_err(|_| MonitorError::Malformed)?
+            .len()
+            .saturating_add(1)
+            <= MAX_JSON_LINE
+        {
+            return Ok(reply);
+        }
+        closures.pop();
+        if closures.is_empty() {
+            return Err(MonitorError::Malformed);
+        }
+        has_more = true;
+    }
+}
+
 fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> MonitorReply {
     match request {
         MonitorQuery::Status { claim } => status(connection, claim.as_ref()),
@@ -723,7 +771,7 @@ fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> Monitor
         },
         MonitorQuery::DecisionQueue => {
             let mut questions = Vec::new();
-            let claims = match view_claims(connection) {
+            let claims = match open_view_claims(connection) {
                 Ok(claims) => claims,
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
@@ -752,6 +800,16 @@ fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> Monitor
                 Err(error) => MonitorReply::Error(monitor_error(error)),
             }
         }
+        MonitorQuery::RecentClosures { limit, before } => {
+            bounded_recent_closures(connection, *before, *limit).unwrap_or_else(MonitorReply::Error)
+        }
+        MonitorQuery::Tables => super::table_rows::tables(connection),
+        MonitorQuery::TableRows {
+            table,
+            filter,
+            before,
+            limit,
+        } => super::table_rows::table_rows(connection, table, filter, *before, *limit),
         MonitorQuery::Subscribe { .. } => MonitorReply::Error(MonitorError::Malformed),
         MonitorQuery::RuntimeStatus => runtime_status(connection),
         MonitorQuery::Doctor => doctor(connection),
@@ -783,7 +841,7 @@ fn status_after_watermark(
             Err(error) => return view_error(claim, error),
         }
     } else {
-        let claims = match view_claims(connection) {
+        let claims = match status_view_claims(connection) {
             Ok(claims) => claims,
             Err(_) => return MonitorReply::Error(MonitorError::Malformed),
         };
@@ -846,12 +904,36 @@ fn claim_status(
         .query_map([view.claim.as_ref()], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     let lane = facts::load_claim_lane(connection, &view.claim)?;
+    let (kind, payload, closure_unix): (Option<String>, Option<String>, Option<u64>) = connection
+        .query_row(
+            "SELECT closure_kind, closure_json, closure_unix FROM claims WHERE claim_id = ?1",
+            [view.claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None, None));
+    let closure = match (kind.as_deref(), payload.as_deref()) {
+        (None, None) => None,
+        (Some("done"), Some(payload)) => Some(serde_json::from_str(payload)?),
+        (Some("reject"), Some(payload)) => {
+            let payload: serde_json::Value = serde_json::from_str(payload)?;
+            Some(serde_json::from_value(
+                serde_json::json!({"reject": payload}),
+            )?)
+        }
+        _ => {
+            return Err(thala_store::connection::StoreError::InvalidData(
+                "結案資料不一致".into(),
+            ))
+        }
+    };
+    let closure_unix = closure.as_ref().and(closure_unix);
     Ok(ClaimStatusView {
         claim: view.claim,
         closed: view.closed,
         rendered: view.rendered,
         facts_seq: view.facts_seq,
-        view_stale: view.facts_seq.0 < current_seq,
+        view_stale: !view.closed && view.facts_seq.0 < current_seq,
         derived_unix: view.derived_unix,
         running_jobs,
         pending_launch,
@@ -861,6 +943,15 @@ fn claim_status(
         fallback: None,
         cost: None,
         lane,
+        repo: view.repo,
+        workflow_identity: view.workflow_identity,
+        workflow_kind: view.workflow_kind,
+        target_branch: view.target_branch,
+        issue: view.issue,
+        parent: view.parent,
+        root: view.root,
+        closure,
+        closure_unix,
     })
 }
 
@@ -886,6 +977,19 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
                 Ok(incidents) => incidents.iter().any(|incident| incident.1 == *job_ref),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
+            let sql =
+                "SELECT terminal_unix FROM job_result_clock WHERE job_id = ?1 AND attempt = ?2";
+            let terminal_unix = match connection
+                .query_row(
+                    sql,
+                    rusqlite::params![job_ref.job.as_ref(), job_ref.attempt],
+                    |row| row.get::<_, u64>(0),
+                )
+                .optional()
+            {
+                Ok(value) => value,
+                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+            };
             InspectView::Job {
                 job,
                 runtime: None,
@@ -893,6 +997,7 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
                 usage: None,
                 trace: None,
                 isolation_suspect,
+                terminal_unix,
             }
         }
         InspectTarget::Candidate(candidate_id) => {
@@ -1070,6 +1175,67 @@ fn doctor(connection: &Connection) -> MonitorReply {
                 Ok(entries) => view.entries.extend(entries),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             }
+            for claim in match facts::load_open_claims(connection) {
+                Ok(claims) => claims,
+                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+            } {
+                let jobs = match facts::load_jobs(connection, &claim.id) {
+                    Ok(jobs) => jobs,
+                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                };
+                let results = match facts::load_job_results(connection, &claim.id) {
+                    Ok(results) => results,
+                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                };
+                let latest = jobs
+                    .iter()
+                    .filter(|job| {
+                        job.persona == thala_domain::persona::Persona::Planner
+                            && matches!(
+                                job.state,
+                                thala_domain::job::JobState::Terminal { collected: true }
+                            )
+                    })
+                    .filter_map(|job| {
+                        results
+                            .iter()
+                            .find(|result| result.binding.job == job.r#ref)
+                            .map(|result| (job, result))
+                    })
+                    .max_by_key(|(_, result)| result.result_seq);
+                if let Some((job, result)) = latest {
+                    if matches!(
+                        result.outcome,
+                        thala_domain::job::JobOutcome::Failed(
+                            thala_domain::job::FailureClass::OutputInvalid
+                        )
+                    ) {
+                        match facts::planner_output_diagnostic(connection, &job.r#ref) {
+                            Ok(Some(path)) => view.entries.push(DoctorEntry {
+                                kind: DoctorKind::JobUndetermined,
+                                claim: Some(claim.id.clone()),
+                                job: Some(job.r#ref.clone()),
+                                detail: format!(
+                                    "planner 輸出無效；出錯欄位 path: {}",
+                                    if path.is_empty() {
+                                        "無法定位"
+                                    } else {
+                                        &path
+                                    }
+                                ),
+                            }),
+                            Ok(None) => {}
+                            Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+                        }
+                    }
+                }
+            }
+            match facts::load_runtime_agent_observations(connection) {
+                Ok((records, _)) => view
+                    .entries
+                    .extend(thala_domain::agent::login_required_doctor_entries(&records)),
+                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+            }
             super::m4::disk::augment_doctor(&mut view);
             MonitorReply::Doctor(view)
         }
@@ -1077,10 +1243,29 @@ fn doctor(connection: &Connection) -> MonitorReply {
     }
 }
 
-fn view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>> {
-    let mut statement =
-        connection.prepare("SELECT claim_id FROM derived_views ORDER BY claim_id")?;
-    let rows = statement.query_map([], |row| {
+const STATUS_CLOSED_LIMIT: i64 = 50;
+
+fn status_view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>> {
+    // 缺少 claims 的 view 與 closure_seq 為 NULL 的 claim 都保留。
+    select_view_claims(connection, "SELECT d.claim_id FROM derived_views d LEFT JOIN claims c ON c.claim_id = d.claim_id WHERE c.closure_seq IS NULL OR c.claim_id IN (SELECT claim_id FROM claims WHERE closure_seq IS NOT NULL ORDER BY closure_seq DESC LIMIT ?1) ORDER BY d.claim_id", [STATUS_CLOSED_LIMIT])
+}
+
+fn open_view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>> {
+    // 結案以 claims.closure_seq 為準；缺少 claims 的 view 照舊保留。
+    select_view_claims(
+        connection,
+        "SELECT d.claim_id FROM derived_views d LEFT JOIN claims c ON c.claim_id = d.claim_id WHERE c.closure_seq IS NULL ORDER BY d.claim_id",
+        [],
+    )
+}
+
+fn select_view_claims<P: rusqlite::Params>(
+    connection: &Connection,
+    sql: &str,
+    params: P,
+) -> rusqlite::Result<Vec<ClaimId>> {
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement.query_map(params, |row| {
         let claim = match row.get_ref(0)? {
             rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok(),
             _ => None,
@@ -1194,6 +1379,9 @@ mod tests {
                 selection_traces: Default::default(),
                 actions: vec!["已保存的下一步".to_owned()],
                 action_attempts: vec![None],
+                blocked_reasons: None,
+                waiting_conditions: None,
+                projection_errors: None,
             },
             questions: Vec::new(),
             progress: WorkflowProgress::Criteria {
@@ -1202,9 +1390,214 @@ mod tests {
             },
             closed: false,
             derived_unix: 1_800_000_000,
+            repo: None,
+            workflow_identity: None,
+            workflow_kind: None,
+            target_branch: None,
+            issue: None,
+            parent: None,
+            root: None,
         };
         persist_derived_view(&database, &view).expect("persist monitor view fixture");
         (root, database, claim, view)
+    }
+
+    #[test]
+    fn status_claim_selection_limits_closed_history() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE claims (claim_id TEXT, closure_seq INTEGER); CREATE TABLE derived_views (claim_id TEXT);").unwrap();
+        for i in 0..63 {
+            let id = format!("claim-{i:03}");
+            db.execute(
+                "INSERT INTO claims VALUES (?1, ?2)",
+                rusqlite::params![id, if i < 3 { None } else { Some(i) }],
+            )
+            .unwrap();
+            db.execute("INSERT INTO derived_views VALUES (?1)", [&id])
+                .unwrap();
+        }
+        let expected: Vec<ClaimId> = (0..3)
+            .chain(13..63)
+            .map(|i| ClaimId::from(format!("claim-{i:03}")))
+            .collect();
+        assert_eq!(super::status_view_claims(&db).unwrap(), expected);
+        db.execute("DELETE FROM claims WHERE claim_id = 'claim-003'", [])
+            .unwrap();
+        let expected: Vec<ClaimId> = (0..4)
+            .chain(13..63)
+            .map(|i| ClaimId::from(format!("claim-{i:03}")))
+            .collect();
+        assert_eq!(super::status_view_claims(&db).unwrap(), expected);
+    }
+
+    #[test]
+    fn status_claim_selection_exactly_fifty_closed() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE claims (claim_id TEXT, closure_seq INTEGER); CREATE TABLE derived_views (claim_id TEXT);").unwrap();
+        for i in 0..53 {
+            let id = format!("claim-{i:03}");
+            db.execute(
+                "INSERT INTO claims VALUES (?1, ?2)",
+                rusqlite::params![id, if i < 3 { None } else { Some(i) }],
+            )
+            .unwrap();
+            db.execute("INSERT INTO derived_views VALUES (?1)", [&id])
+                .unwrap();
+        }
+        let expected: Vec<ClaimId> = (0..53)
+            .map(|i| ClaimId::from(format!("claim-{i:03}")))
+            .collect();
+        assert_eq!(super::status_view_claims(&db).unwrap(), expected);
+    }
+
+    #[test]
+    fn status_returns_open_and_latest_closed_views() {
+        let (_root, db, claim, template) = fixture();
+        let mut expected = vec![claim.clone()];
+        for i in 0..62 {
+            let id = ClaimId::from(format!("claim-{i:03}"));
+            db.execute("INSERT INTO claims (claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, closure_seq) SELECT ?1, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, ?2, ?3, ?4 FROM claims WHERE claim_id = ?5", rusqlite::params![id.as_ref(), if i < 2 { None } else { Some("reject") }, if i < 2 { None } else { Some(r#"{"reason":"test","decided_by":"test"}"#) }, if i < 2 { None } else { Some(i) }, claim.as_ref()]).unwrap();
+            let mut view = template.clone();
+            view.claim = id.clone();
+            view.closed = i >= 2;
+            persist_derived_view(&db, &view).unwrap();
+            if !(2..12).contains(&i) {
+                expected.push(id);
+            }
+        }
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        let MonitorReply::Status(status) = super::status(&db, None) else {
+            panic!("status 查詢失敗")
+        };
+        assert_eq!(status.claims.len(), 53);
+        assert_eq!(status.claims.iter().filter(|item| item.closed).count(), 50);
+        assert_eq!(
+            status
+                .claims
+                .into_iter()
+                .map(|item| item.claim)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn status_includes_view_without_claim_row() {
+        let (_root, db, _claim, template) = fixture();
+        db.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        let orphan = ClaimId::from("orphan-view");
+        let mut view = template.clone();
+        view.claim = orphan.clone();
+        persist_derived_view(&db, &view).unwrap();
+        let MonitorReply::Status(status) = super::status(&db, None) else {
+            panic!("status 查詢失敗")
+        };
+        assert!(status.claims.iter().any(|item| item.claim == orphan));
+    }
+
+    #[test]
+    fn decision_queue_lists_only_open_claims() {
+        let (_root, db, claim, template) = fixture();
+        db.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        let ask = |id: &str| {
+            let mut view = template.clone();
+            view.claim = ClaimId::from(id);
+            view.questions = vec![Question::FinalApproval(ShipCandidateId::from("q"))];
+            persist_derived_view(&db, &view).unwrap();
+        };
+        for (id, kind, seq) in [("done-c", "done", 1), ("reject-c", "reject", 2)] {
+            db.execute(r#"INSERT INTO claims (claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, closure_seq) SELECT ?1, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, ?2, '{"reason":"test","decided_by":"test"}', ?3 FROM claims WHERE claim_id = ?4"#, rusqlite::params![id, kind, seq, claim.as_ref()]).unwrap();
+            ask(id);
+        }
+        ask(claim.as_ref());
+        ask("orphan-view");
+        let MonitorReply::DecisionQueue(items) =
+            super::query_in_snapshot(&db, &MonitorQuery::DecisionQueue)
+        else {
+            panic!("decision queue 查詢失敗")
+        };
+        let ids: Vec<String> = items.into_iter().map(|(c, _)| c.0).collect();
+        let mut expected = vec![claim.0.clone(), "orphan-view".to_string()];
+        expected.sort();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn status_requested_older_closed_claim() {
+        let (_root, db, claim, _) = fixture();
+        db.execute("UPDATE claims SET closure_kind = 'reject', closure_json = json_object('reason', 'test', 'decided_by', 'test'), closure_seq = 1 WHERE claim_id = ?1", [claim.0.as_str()]).unwrap();
+        for i in 0..50 {
+            db.execute("INSERT INTO claims (claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, closure_seq) SELECT ?1, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, ?2 FROM claims WHERE claim_id = ?3", rusqlite::params![format!("new-{i:03}"), i + 2, claim.0.as_str()]).unwrap();
+        }
+        assert!(!super::status_view_claims(&db).unwrap().contains(&claim));
+        assert!(
+            matches!(super::status(&db, Some(&claim)), MonitorReply::Status(view) if view.claims.len() == 1)
+        );
+    }
+
+    #[test]
+    fn doctor_reports_only_real_job_login_failure() {
+        use thala_domain::agent::{
+            DiscoveryRecord, HarnessKind, LoginState, SkillSupport, UnavailableReasonKind,
+        };
+        use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+        let (root, database, _, _) = fixture();
+        let mut record = DiscoveryRecord {
+            harness: HarnessKind::Codex,
+            cli_present: true,
+            version: Some("1".into()),
+            available_models: vec![],
+            login: LoginState::LoggedOut,
+            quota_readable: false,
+            skill_support: SkillSupport::Unknown,
+            signals: Default::default(),
+            observed_unix: 1,
+            login_failure_valid_until_unix: None,
+            unavailable_reason: Some(UnavailableReasonKind::LoginRequired),
+        };
+        for expected in [true, false] {
+            thala_store::write::insert_snapshot_if_changed(
+                &database,
+                SnapshotKind::AgentCapability,
+                SnapshotBody::AgentCapability {
+                    available: vec![],
+                    discovered: vec![record.clone()],
+                },
+                1,
+            )
+            .unwrap();
+            let MonitorReply::Doctor(view) =
+                super::query(&database, &MonitorQuery::Doctor, root.path(), root.path())
+            else {
+                panic!("doctor 查詢失敗")
+            };
+            assert_eq!(
+                view.entries
+                    .iter()
+                    .any(|entry| entry.kind == DoctorKind::AgentUnavailable
+                        && entry.detail.contains("真實 job 認證失敗")),
+                expected
+            );
+            record.unavailable_reason = None;
+            record.login_failure_valid_until_unix = Some(3600);
+        }
+    }
+
+    #[test]
+    fn closed_view_remains_fresh_after_global_sequence_advances() {
+        let (root, database, claim, mut view) = fixture();
+        thala_store::write::cancel_claim(&database, &claim, "測試序號前進", 1_800_000_001, 0)
+            .unwrap();
+        let request = MonitorQuery::Status { claim: Some(claim) };
+        let query_status = || super::query(&database, &request, root.path(), root.path());
+        assert!(
+            matches!(query_status(), MonitorReply::Status(status) if status.claims[0].view_stale)
+        );
+        view.closed = true;
+        persist_derived_view(&database, &view).unwrap();
+        assert!(
+            matches!(query_status(), MonitorReply::Status(status) if !status.claims[0].view_stale)
+        );
     }
 
     #[test]

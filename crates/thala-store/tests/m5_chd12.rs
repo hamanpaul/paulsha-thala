@@ -4642,6 +4642,18 @@ proptest::proptest! {\n\
         condition_changed_names,
         vec![
             (
+                "crates/thala-daemon/src/installer/rooted.rs",
+                "c9_adapter_refuses_in_directory_symlink_and_hardlink"
+            ),
+            (
+                "crates/thala-daemon/src/installer/target.rs",
+                "c9_ctl_target_done_reject_and_invalid_authority"
+            ),
+            (
+                "crates/thala-daemon/src/installer/target.rs",
+                "c9_ctl_target_smoke_query_timeout_terminates_subprocess"
+            ),
+            (
                 "crates/thala-daemon/tests/capacity.rs",
                 "c6_eight_claims_parallel_tick_budget"
             ),
@@ -4687,11 +4699,11 @@ proptest::proptest! {\n\
         vec![
             (
                 "crates/thala-store/tests/migration.rs",
-                "empty_database_migrates_to_user_version_6"
+                "empty_database_migrates_to_latest_user_version"
             ),
             (
                 "crates/thala-store/tests/migration.rs",
-                "shipped_migration_list_is_exactly_0001_to_0006"
+                "shipped_migration_list_is_exactly_0001_to_0007"
             ),
         ]
     );
@@ -5257,11 +5269,11 @@ fn live_allowance_deviations() -> (
     let mut renames = HashMap::new();
     renames.insert(
         "empty_database_migrates_to_user_version_5",
-        "empty_database_migrates_to_user_version_6",
+        "empty_database_migrates_to_latest_user_version",
     );
     renames.insert(
         "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005",
-        "shipped_migration_list_is_exactly_0001_to_0006",
+        "shipped_migration_list_is_exactly_0001_to_0007",
     );
     let result = scan_worktree_sources(
         &manifest_repository_root(),
@@ -5444,11 +5456,11 @@ fn m5_chd12_m1_to_m4_tests_unchanged_after_next_step_changes() {
     let mut renames = HashMap::new();
     renames.insert(
         "empty_database_migrates_to_user_version_5",
-        "empty_database_migrates_to_user_version_6",
+        "empty_database_migrates_to_latest_user_version",
     );
     renames.insert(
         "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005",
-        "shipped_migration_list_is_exactly_0001_to_0006",
+        "shipped_migration_list_is_exactly_0001_to_0007",
     );
     let scan =
         verify_worktree_test_expectations(&root, F_CHD12_BASELINE_REVISION, &renames, &document)

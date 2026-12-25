@@ -232,6 +232,17 @@ pub fn run_wrapper(
                     .join("payload.json")
                     .to_string_lossy(),
             );
+            if harness == HarnessKind::Codex && exit != Some(0) {
+                crate::agents::codex::record_usage_limit(
+                    &mut collected,
+                    &stdout_path.to_string_lossy(),
+                    &Path::new(&launch.job_home)
+                        .join("payload.json")
+                        .to_string_lossy(),
+                    &mut stderr_log,
+                    crate::discovery::now_unix(),
+                )?;
+            }
             let mechanically_observed = table.skill_usage_reporting.then(|| {
                 crate::discovery::mechanically_observed_skills_from_path(
                     harness,
@@ -318,7 +329,10 @@ pub fn run_wrapper(
             runtime_dir,
             &launch,
             runtime.launched_unix,
-        ),
+        )
+        .into_iter()
+        .chain(collected.quota_windows)
+        .collect(),
         observed_agent_model: collected.observed_agent_model,
         payload: collected.payload,
         failure_markers: collected.failure_markers,
@@ -352,7 +366,7 @@ fn launch_validation_failures(
     config: &DaemonConfig,
 ) -> Vec<String> {
     let mut failures = Vec::new();
-    if config.deployment == crate::config::DeploymentKind::Container
+    if uses_attempt_object_context(launch, config.deployment)
         && !container_uid_allowed(launch.isolation, launch.uid_gid, config.core_uid)
     {
         failures.push("UID separation is required for every container job".into());
@@ -916,13 +930,16 @@ fn configure_child(
 ) -> io::Result<()> {
     let cwd = launch.worktree_path.as_deref().unwrap_or(&launch.job_home);
     command.current_dir(cwd);
-    // P12（R96）：Container 部署的 agent job 與沒有 runner 的 shell gate 套用 CargoTest gate
-    // 同一組 cargo 環境（R39(1)），降低 job 執行中 target 的峰值；非 Container 為空、行為不變。
+    // agent job 與沒有 runner 的 shell gate 共用 CargoTest gate 的併行上限；
+    // UID 隔離時另關閉 incremental 與 debug，降低 target 峰值。
     configure_job_environment(
         command,
         launch,
         config,
-        &crate::gate_runner::container_cargo_pairs(config.deployment),
+        &crate::gate_runner::container_cargo_pairs(uses_attempt_object_context(
+            launch,
+            config.deployment,
+        )),
     )?;
     let _ = runtime_dir;
     Ok(())
@@ -934,42 +951,71 @@ pub(crate) fn configure_job_environment(
     config: &DaemonConfig,
     extra_environment: &[(String, String)],
 ) -> io::Result<()> {
-    configure_cargo_vendor(launch, config.deployment, Path::new(CONTAINER_CARGO_VENDOR))?;
+    let vendor = match config.deployment {
+        crate::config::DeploymentKind::Container => {
+            Some((Path::new(CONTAINER_CARGO_VENDOR).to_path_buf(), "容器"))
+        }
+        crate::config::DeploymentKind::Local if config.seeds_builtin_release() => Some((
+            Path::new(&config.paths.program_root).join("cargo-vendor"),
+            "受管 Local",
+        )),
+        _ => None,
+    };
+    configure_cargo_vendor(
+        launch,
+        vendor
+            .as_ref()
+            .map(|(path, label)| (path.as_path(), *label)),
+    )?;
     let environment = job_environment_values(launch, config, extra_environment)?;
     command.env_clear().envs(environment);
     if let Some((uid, gid)) = launch.uid_gid {
         #[cfg(unix)]
         {
-            if config.deployment == crate::config::DeploymentKind::Container {
-                // Container jobs clear supplementary groups. Local keeps the jobs
-                // group so M3 tests can still write shared objects.
+            if let Some(limit) = config.job_task_limit {
+                // 上限以 job 執行的 UID 計算。容器 pids 上限與直接部署的 TasksMax 不變；
+                // 每 job 上限乘以並行數，加 daemon 與 Core 保留量，不得超過 runtime 上限，
+                // 此數值關係由部署設定決定。
+                crate::platform::unix::configure_job_task_limit(command, limit);
+            }
+            if uses_attempt_object_context(launch, config.deployment) {
+                // 容器與持有租約的 Local job 必須清除輔助群組；M3 persona 維持原行為。
                 crate::platform::unix::apply_container_job_credentials(command, uid, gid);
             } else {
                 use std::os::unix::process::CommandExt;
                 command.uid(uid).gid(gid);
             }
         }
+        // Windows 不設定 RLIMIT_NPROC。
         #[cfg(not(unix))]
         let _ = (uid, gid, config);
     }
     Ok(())
 }
 
-// R34 image contract; host deployments never consult this path.
+#[cfg(all(feature = "test-support", unix))]
+pub fn test_configure_job_environment(
+    command: &mut Command,
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+) -> io::Result<()> {
+    configure_job_environment(command, launch, config, &[])
+}
+
+// 容器沿用 R34 image 契約；受管 Local 從 program_root 推導，非受管 Local 不寫設定。
 const CONTAINER_CARGO_VENDOR: &str = "/opt/thala/cargo-vendor";
 
-fn configure_cargo_vendor(
-    launch: &LaunchRecord,
-    deployment: crate::config::DeploymentKind,
-    vendor: &Path,
-) -> io::Result<()> {
-    if deployment != crate::config::DeploymentKind::Container {
+fn configure_cargo_vendor(launch: &LaunchRecord, vendor: Option<(&Path, &str)>) -> io::Result<()> {
+    let Some((vendor, deployment)) = vendor else {
         return Ok(());
-    }
-    if !vendor.is_dir() {
+    };
+    if !vendor.is_dir() || fs::read_dir(vendor).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("container Cargo vendor 目錄不存在或不可讀：{}；拒絕啟動 job，請依 RC Cargo.lock 重建 image；不會退回連網", vendor.display()),
+            format!(
+                "{deployment} Cargo vendor 目錄不存在或不可讀：{}；拒絕啟動 job；不會退回連網",
+                vendor.display()
+            ),
         ));
     }
     let directory = Path::new(&launch.job_home).join(".cargo");
@@ -989,9 +1035,7 @@ fn configure_cargo_vendor(
             // The wrapper may configure several commands in the same gate. Never follow a
             // job-created symlink while the wrapper still has its own privileges.
             if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
-                return Err(invalid_data(
-                    "container Cargo home 必須為目錄，不可為 symlink",
-                ));
+                return Err(invalid_data("Cargo home 必須為目錄，不可為 symlink"));
             }
         }
         Err(error) => return Err(error),
@@ -1021,7 +1065,7 @@ fn configure_cargo_vendor(
             let existing = crate::envelope_io::read_limited_nofollow(&path, 16 * 1024)?;
             if existing != content.as_bytes() {
                 return Err(invalid_data(
-                    "container Cargo config.toml 與 image vendor 契約不符；拒絕連網",
+                    "Cargo config.toml 與 vendor 契約不符；拒絕連網",
                 ));
             }
         }
@@ -1295,9 +1339,20 @@ fn measure_worktree(
     })
 }
 
-/// Repair builders write their new HEAD into the lease's private object store. Resolve
-/// only this HEAD tree using the same validated context as the workspace HEAD probe;
-/// gates/reviewers and local execution retain their existing isolated Git behavior.
+/// 判斷是否使用 Container 或持有租約的 Local job object context。
+pub(crate) fn uses_attempt_object_context(
+    launch: &LaunchRecord,
+    deployment: crate::config::DeploymentKind,
+) -> bool {
+    deployment == crate::config::DeploymentKind::Container
+        || (launch.isolation == thala_domain::job::JobIsolation::UidSeparated
+            && launch
+                .env
+                .get("GIT_OBJECT_DIRECTORY")
+                .is_some_and(|value| !value.is_empty()))
+}
+
+/// 使用經驗證的逐 attempt object context 量測 builder 的 HEAD tree。
 fn measured_head_tree(
     launch: &LaunchRecord,
     deployment: crate::config::DeploymentKind,
@@ -1305,8 +1360,7 @@ fn measured_head_tree(
     worktree: &Path,
     timeout_secs: u64,
 ) -> io::Result<Option<thala_domain::ids::TreeId>> {
-    if deployment != crate::config::DeploymentKind::Container || launch.persona != Persona::Builder
-    {
+    if launch.persona != Persona::Builder || !uses_attempt_object_context(launch, deployment) {
         return git
             .head_tree(worktree)
             .map_err(|e| invalid_data(e.to_string()));
@@ -1573,7 +1627,7 @@ fn builder_head_for_measurement(
     git: &thala_git::cli::GitCli,
     worktree: &Path,
 ) -> io::Result<(Option<String>, Option<thala_domain::ids::CommitId>, bool)> {
-    let context = if config.deployment == crate::config::DeploymentKind::Container {
+    let context = if uses_attempt_object_context(launch, config.deployment) {
         crate::objects_import::object_context(launch)?
     } else {
         BTreeMap::new()
@@ -1817,6 +1871,7 @@ fn empty_collected_facts() -> CollectedFacts {
         used_skills: Vec::new(),
         skill_usage_reported: false,
         rate_limit_retry_after_secs: None,
+        quota_windows: Vec::new(),
     }
 }
 
@@ -1928,6 +1983,31 @@ mod launch_validation_tests {
         })).unwrap()
     }
 
+    #[test]
+    fn attempt_object_context_matches_deployment_and_isolation() {
+        use crate::config::DeploymentKind::{Container, Local};
+        use thala_domain::job::JobIsolation::{SameUidOptIn, UidSeparated};
+
+        let mut launch = g20_launch(Path::new("/fixture"));
+        assert!(super::uses_attempt_object_context(&launch, Container));
+        launch.isolation = UidSeparated;
+        launch
+            .env
+            .insert("GIT_OBJECT_DIRECTORY".into(), "objects".into());
+        assert!(super::uses_attempt_object_context(&launch, Local));
+        launch
+            .env
+            .insert("GIT_OBJECT_DIRECTORY".into(), String::new());
+        assert!(!super::uses_attempt_object_context(&launch, Local));
+        launch.env.remove("GIT_OBJECT_DIRECTORY");
+        assert!(!super::uses_attempt_object_context(&launch, Local));
+        launch.isolation = SameUidOptIn;
+        launch
+            .env
+            .insert("GIT_OBJECT_DIRECTORY".into(), "objects".into());
+        assert!(!super::uses_attempt_object_context(&launch, Local));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn m5_fixpkg_repair_private_head_uses_validated_object_context() {
@@ -2014,6 +2094,301 @@ mod launch_validation_tests {
         );
     }
 
+    #[cfg(unix)]
+    fn lease_test_config(root: &Path) -> crate::config::DaemonConfig {
+        serde_json::from_value(serde_json::json!({
+            "paths": crate::config::runtime_paths_from(root, root), "repo_dir": root,
+            "harness_tables": [], "persona_uids": {}, "core_uid": [23003, 23003],
+            "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60, "job_timeout_secs": {}, "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0, "kill_grace_secs": 1, "retention_secs": 60,
+            "tick_interval_ms": 10, "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {}, "deployment": "local"
+        }))
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_attempt_identity_validation() {
+        use thala_domain::job::JobIsolation::UidSeparated;
+        let root = tempfile::tempdir().unwrap();
+        let config = lease_test_config(root.path());
+        let mut launch = g20_launch(root.path());
+        launch.isolation = UidSeparated;
+        launch.env.insert(
+            "GIT_OBJECT_DIRECTORY".into(),
+            root.path().display().to_string(),
+        );
+        let rejected = |launch: &_| {
+            super::launch_validation_failures(launch, root.path(), &[], &config)
+                .iter()
+                .any(|failure| {
+                    failure.contains("UID separation is required for every container job")
+                })
+        };
+        for identity in [(0, 0), (23003, 23003), (24100, 23004)] {
+            launch.uid_gid = Some(identity);
+            assert!(rejected(&launch), "{identity:?}");
+        }
+        launch.uid_gid = Some((24100, 24100));
+        assert!(!rejected(&launch));
+        launch.uid_gid = Some((24100, 23004));
+        launch.env.clear();
+        assert!(!rejected(&launch));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_local_lease_credentials() {
+        use thala_domain::job::JobIsolation::UidSeparated;
+        let root = tempfile::tempdir().unwrap();
+        let config = lease_test_config(root.path());
+        let mut launch = g20_launch(root.path());
+        launch.isolation = UidSeparated;
+        let root_user = crate::platform::unix::is_root();
+        let identity = if root_user {
+            (24100, 24100)
+        } else {
+            crate::platform::unix::current_uid_gid()
+        };
+        launch.uid_gid = Some(identity);
+        launch.env.insert(
+            "GIT_OBJECT_DIRECTORY".into(),
+            root.path().display().to_string(),
+        );
+        let mut command =
+            std::process::Command::new(if root_user { "/bin/cat" } else { "/bin/true" });
+        if root_user {
+            command.arg("/proc/self/status");
+        }
+        super::configure_job_environment(&mut command, &launch, &config, &[]).unwrap();
+        if root_user {
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            let status = String::from_utf8(output.stdout).unwrap();
+            let groups = status
+                .lines()
+                .find(|line| line.starts_with("Groups:"))
+                .unwrap();
+            assert_eq!(groups.trim(), "Groups:");
+            let gid = status
+                .lines()
+                .find(|line| line.starts_with("Gid:"))
+                .unwrap();
+            assert!(gid.split_whitespace().skip(1).all(|value| value == "24100"));
+        } else {
+            assert!(command.status().is_err());
+            launch.env.clear();
+            let mut command = std::process::Command::new("/bin/true");
+            super::configure_job_environment(&mut command, &launch, &config, &[]).unwrap();
+            assert!(command.status().unwrap().success());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_lease_credentials_fail_closed() {
+        check_local_lease_credentials();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "需要 Linux root 與 CI 池帳號；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_lease_credentials_root() {
+        assert!(crate::platform::unix::is_root());
+        check_local_lease_credentials();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_uid_builder_measures_private_attempt_objects() {
+        use crate::config::DeploymentKind;
+        use std::process::Command;
+        use thala_domain::job::JobIsolation;
+        use thala_domain::persona::Persona;
+        use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let worktree = root.path().join("worktree");
+        let attempt = root.path().join("attempt");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&attempt).unwrap();
+        let run = |dir: &Path, args: &[&str], private: bool| {
+            let mut cmd = Command::new("git");
+            cmd.args(args)
+                .current_dir(dir)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+            if private {
+                cmd.env("GIT_OBJECT_DIRECTORY", &attempt).env(
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    repo.join(".git/objects"),
+                );
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        run(&repo, &["init", "-q"], false);
+        run(&repo, &["config", "user.name", "fixture"], false);
+        run(
+            &repo,
+            &["config", "user.email", "fixture@example.invalid"],
+            false,
+        );
+        std::fs::write(repo.join("seed"), "base").unwrap();
+        run(&repo, &["add", "seed"], false);
+        run(&repo, &["commit", "-qm", "base"], false);
+        let base = run(&repo, &["rev-parse", "HEAD"], false);
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "attempt",
+                worktree.to_str().unwrap(),
+            ],
+            false,
+        );
+        std::fs::write(worktree.join("seed"), "private").unwrap();
+        run(&worktree, &["add", "seed"], true);
+        run(&worktree, &["commit", "-qm", "private"], true);
+        let commit = run(&worktree, &["rev-parse", "HEAD"], true);
+        let tree = run(&worktree, &["rev-parse", "HEAD^{tree}"], true);
+        let mut launch = g20_launch(root.path());
+        launch.isolation = JobIsolation::UidSeparated;
+        launch.uid_gid = Some((24001, 24001));
+        launch.launch_commit = Some(base.into());
+        launch
+            .env
+            .insert("GIT_OBJECT_DIRECTORY".into(), attempt.display().to_string());
+        launch.env.insert(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
+            repo.join(".git/objects").display().to_string(),
+        );
+        let paths = crate::config::runtime_paths_from(root.path(), root.path());
+        let config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": paths, "repo_dir": repo, "harness_tables": [], "persona_uids": {},
+            "core_uid": null, "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60, "job_timeout_secs": {}, "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0, "kill_grace_secs": 1, "retention_secs": 60,
+            "tick_interval_ms": 10, "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {}, "deployment": "local"
+        }))
+        .unwrap();
+        let git = thala_git::cli::GitCli {
+            repo_dir: repo.clone(),
+            git_bin: "git".into(),
+        };
+        assert_eq!(
+            super::measured_head_tree(&launch, DeploymentKind::Local, &git, &worktree, 5)
+                .unwrap()
+                .map(|id| id.to_string()),
+            Some(tree.clone())
+        );
+        let facts =
+            super::measure_workspace_check(&launch, &config, &git, &worktree, root.path()).unwrap();
+        assert_eq!(facts.head_commit.map(|id| id.to_string()), Some(commit));
+        assert!(facts.head_descends_from_launch);
+        let mut ordinary = launch.clone();
+        ordinary.env.remove("GIT_OBJECT_DIRECTORY");
+        assert_ne!(
+            super::measured_head_tree(&ordinary, DeploymentKind::Local, &git, &worktree, 5)
+                .ok()
+                .flatten()
+                .map(|id| id.to_string()),
+            Some(tree.clone())
+        );
+        ordinary = launch.clone();
+        ordinary.persona = Persona::Reviewer;
+        assert_ne!(
+            super::measured_head_tree(&ordinary, DeploymentKind::Local, &git, &worktree, 5)
+                .ok()
+                .flatten()
+                .map(|id| id.to_string()),
+            Some(tree)
+        );
+        std::os::unix::fs::symlink(worktree.join("seed"), attempt.join("unsafe")).unwrap();
+        assert!(
+            super::measured_head_tree(&launch, DeploymentKind::Local, &git, &worktree, 5).is_err()
+        );
+        let facts =
+            super::measure_workspace_check(&launch, &config, &git, &worktree, root.path()).unwrap();
+        assert!(facts.head_commit.is_none());
+        assert!(!facts.head_descends_from_launch);
+        let entries: Vec<DoctorEntry> = serde_json::from_slice(
+            &std::fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::ObjectImportRejected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_cargo_vendor_config_and_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let vendor = root.path().join("cargo-vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        let mut config = lease_test_config(root.path());
+        config.managed_release = true;
+        config.paths.program_root = root.path().to_string_lossy().into_owned();
+        let launch = g20_launch(&root.path().join("job"));
+        let mut command = std::process::Command::new("cargo");
+        super::configure_job_environment(&mut command, &launch, &config, &[]).unwrap();
+        let cargo_home = Path::new(&launch.job_home).join(".cargo");
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(key, _)| *key == "CARGO_HOME")
+                .unwrap()
+                .1
+                .unwrap(),
+            cargo_home.as_os_str()
+        );
+        let path = cargo_home.join("config.toml");
+        let expected = format!("[source.crates-io]\nreplace-with = \"thala-vendored\"\n\n[source.thala-vendored]\ndirectory = {}\n\n[net]\noffline = true\n", serde_json::to_string(&super::path_for_environment(&vendor).unwrap()).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        super::configure_job_environment(&mut command, &launch, &config, &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_missing_cargo_vendor_fails_before_creating_home() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = lease_test_config(root.path());
+        config.managed_release = true;
+        config.paths.program_root = root.path().to_string_lossy().into_owned();
+        let launch = g20_launch(&root.path().join("job"));
+        let error = super::configure_job_environment(
+            &mut std::process::Command::new("cargo"),
+            &launch,
+            &config,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("受管 Local"));
+        assert!(error.contains(&root.path().join("cargo-vendor").display().to_string()));
+        assert!(error.contains("拒絕啟動 job"));
+        assert!(error.contains("不會退回連網"));
+        assert!(!Path::new(&launch.job_home).exists());
+    }
+
     #[test]
     fn m5_t1_g20_container_cargo_config_is_offline_for_builder_and_gate() {
         let root = tempfile::tempdir().unwrap();
@@ -2029,22 +2404,12 @@ mod launch_validation_tests {
                     runner: Some(thala_domain::agent::GateRunnerKind::CargoTest),
                 };
             }
-            super::configure_cargo_vendor(
-                &launch,
-                crate::config::DeploymentKind::Container,
-                &vendor,
-            )
-            .unwrap();
+            super::configure_cargo_vendor(&launch, Some((&vendor, "容器"))).unwrap();
             let path = Path::new(&launch.job_home).join(".cargo/config.toml");
             let config = std::fs::read_to_string(&path).unwrap();
             assert_eq!(config, format!("[source.crates-io]\nreplace-with = \"thala-vendored\"\n\n[source.thala-vendored]\ndirectory = {}\n\n[net]\noffline = true\n", serde_json::to_string(&super::path_for_environment(&vendor).unwrap()).unwrap()));
             // Repeated runner command setup keeps the same config.
-            super::configure_cargo_vendor(
-                &launch,
-                crate::config::DeploymentKind::Container,
-                &vendor,
-            )
-            .unwrap();
+            super::configure_cargo_vendor(&launch, Some((&vendor, "容器"))).unwrap();
             assert_eq!(std::fs::read_to_string(path).unwrap(), config);
         }
     }
@@ -2053,12 +2418,7 @@ mod launch_validation_tests {
     fn m5_t1_g20_host_does_not_write_cargo_config() {
         let root = tempfile::tempdir().unwrap();
         let launch = g20_launch(&root.path().join("job"));
-        super::configure_cargo_vendor(
-            &launch,
-            crate::config::DeploymentKind::Local,
-            &root.path().join("missing"),
-        )
-        .unwrap();
+        super::configure_cargo_vendor(&launch, None).unwrap();
         assert!(!Path::new(&launch.job_home).exists());
     }
 
@@ -2067,12 +2427,7 @@ mod launch_validation_tests {
         let root = tempfile::tempdir().unwrap();
         let launch = g20_launch(&root.path().join("job"));
         let vendor = root.path().join("missing-vendor");
-        let error = super::configure_cargo_vendor(
-            &launch,
-            crate::config::DeploymentKind::Container,
-            &vendor,
-        )
-        .unwrap_err();
+        let error = super::configure_cargo_vendor(&launch, Some((&vendor, "容器"))).unwrap_err();
         assert!(error.to_string().contains("vendor"));
         assert!(error.to_string().contains(vendor.to_str().unwrap()));
         assert!(!Path::new(&launch.job_home).exists());
@@ -2572,7 +2927,7 @@ mod m5_exit_p12_tests {
     use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
     use thala_domain::persona::Persona;
 
-    use crate::config::{DaemonConfig, DeploymentKind};
+    use crate::config::DaemonConfig;
     use crate::gate_runner::container_cargo_pairs;
 
     const CARGO_KEYS: [&str; 3] = [
@@ -2580,6 +2935,7 @@ mod m5_exit_p12_tests {
         "CARGO_PROFILE_DEV_DEBUG",
         "CARGO_PROFILE_TEST_DEBUG",
     ];
+    const PARALLEL_KEYS: [&str; 2] = ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"];
 
     fn p12_config(root: &Path, deployment: &str) -> DaemonConfig {
         let mut paths = crate::config::runtime_paths_from(root, root);
@@ -2684,13 +3040,18 @@ mod m5_exit_p12_tests {
             crate::launch::container_job_environment(&config, &job, &home, 24000),
             Some((24000, 24000)),
         );
-        let pairs = container_cargo_pairs(DeploymentKind::Container);
+        let pairs = container_cargo_pairs(super::uses_attempt_object_context(
+            &launch,
+            config.deployment,
+        ));
+        let mut expected_pairs = CARGO_KEYS.map(|key| (key, "0")).to_vec();
+        expected_pairs.extend(PARALLEL_KEYS.map(|key| (key, "8")));
         assert_eq!(
             pairs
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_str()))
                 .collect::<Vec<_>>(),
-            CARGO_KEYS.map(|key| (key, "0")).to_vec()
+            expected_pairs
         );
 
         let environment = super::job_environment_values(&launch, &config, &pairs).unwrap();
@@ -2719,13 +3080,20 @@ mod m5_exit_p12_tests {
             "PYTHONDONTWRITEBYTECODE",
         ]);
         expected.extend(CARGO_KEYS);
+        expected.extend(PARALLEL_KEYS);
         let actual = environment
             .keys()
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
-        assert_eq!(actual, expected, "§8.3 白名單加三個 cargo 鍵，不多不少");
+        assert_eq!(
+            actual, expected,
+            "§8.3 白名單加三個 cargo 鍵與兩個併行鍵，不多不少"
+        );
         for key in CARGO_KEYS {
             assert_eq!(environment.get(key).map(String::as_str), Some("0"), "{key}");
+        }
+        for key in PARALLEL_KEYS {
+            assert_eq!(environment.get(key).map(String::as_str), Some("8"), "{key}");
         }
         assert!(!environment.contains_key("CARGO_TARGET_DIR"));
         assert!(environment
@@ -2734,40 +3102,72 @@ mod m5_exit_p12_tests {
         assert!(environment.contains_key("GIT_ALTERNATE_OBJECT_DIRECTORIES"));
 
         // 三個鍵晚於 launch.env 套用，launch.env 蓋不掉。
-        for key in CARGO_KEYS {
+        for key in CARGO_KEYS.into_iter().chain(PARALLEL_KEYS) {
             launch.env.insert(key.to_owned(), "1".to_owned());
         }
         let environment = super::job_environment_values(&launch, &config, &pairs).unwrap();
         for key in CARGO_KEYS {
             assert_eq!(environment.get(key).map(String::as_str), Some("0"), "{key}");
         }
+        for key in PARALLEL_KEYS {
+            assert_eq!(environment.get(key).map(String::as_str), Some("8"), "{key}");
+        }
     }
 
     #[test]
-    fn m5_exit_p12_local_agent_environment_unchanged() {
+    fn m5_exit_p12_local_agent_environment_by_isolation() {
         let root = tempfile::tempdir().unwrap();
         let config = p12_config(root.path(), "local");
-        assert_eq!(config.deployment, DeploymentKind::Local);
-        let pairs = container_cargo_pairs(DeploymentKind::Local);
-        assert!(pairs.is_empty(), "非 Container 部署不加任何鍵");
-
-        let launch = p12_harness_launch(root.path(), BTreeMap::new(), None);
-        let with_pairs = super::job_environment_values(&launch, &config, &pairs).unwrap();
-        let without_pairs = super::job_environment_values(&launch, &config, &[]).unwrap();
-        assert_eq!(with_pairs, without_pairs, "Local 的 agent 環境與修正前相同");
-        for key in CARGO_KEYS {
-            assert!(!with_pairs.contains_key(key), "{key}");
+        for (uid, leased) in [
+            (None, false),
+            (Some((24000, 24000)), true),
+            (Some((24000, 24000)), false),
+        ] {
+            let mut launch = p12_harness_launch(root.path(), BTreeMap::new(), uid);
+            launch.env.insert("CARGO_INCREMENTAL".into(), "1".into());
+            for key in PARALLEL_KEYS {
+                launch.env.insert(key.into(), "16".into());
+            }
+            if leased {
+                launch
+                    .env
+                    .insert("GIT_OBJECT_DIRECTORY".into(), "objects".into());
+            }
+            let pairs = container_cargo_pairs(super::uses_attempt_object_context(
+                &launch,
+                config.deployment,
+            ));
+            let mut expected = if leased {
+                CARGO_KEYS.map(|key| (key, "0")).to_vec()
+            } else {
+                Vec::new()
+            };
+            expected.extend(PARALLEL_KEYS.map(|key| (key, "8")));
+            assert_eq!(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let env = super::job_environment_values(&launch, &config, &pairs).unwrap();
+            assert_eq!(
+                env.get("CARGO_INCREMENTAL").map(String::as_str),
+                Some(if leased { "0" } else { "1" })
+            );
+            for key in &CARGO_KEYS[1..] {
+                assert_eq!(
+                    env.get(*key).map(String::as_str),
+                    if leased { Some("0") } else { None }
+                );
+            }
+            for key in PARALLEL_KEYS {
+                assert_eq!(env.get(key).map(String::as_str), Some("8"));
+            }
+            assert_eq!(
+                env.get("CARGO_TARGET_DIR"),
+                Some(&root.path().join("work/target").display().to_string())
+            );
         }
-        assert_eq!(
-            with_pairs.get("CARGO_TARGET_DIR").map(String::as_str),
-            Some(
-                root.path()
-                    .join("work")
-                    .join("target")
-                    .display()
-                    .to_string()
-                    .as_str()
-            )
-        );
     }
 }

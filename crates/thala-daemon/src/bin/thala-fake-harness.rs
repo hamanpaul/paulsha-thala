@@ -108,7 +108,10 @@ fn run() -> io::Result<i32> {
         if let Some(path) = scenario.get("stdin_capture_path").and_then(Value::as_str) {
             let mut input = Vec::new();
             io::stdin().read_to_end(&mut input)?;
-            fs::write(path, input)?;
+            // 先寫同目錄暫存檔再 rename，讀的一方只會看到完整內容。
+            let temporary = format!("{path}.tmp");
+            fs::write(&temporary, input)?;
+            fs::rename(&temporary, path)?;
         }
     }
     if launch {
@@ -538,9 +541,23 @@ fn write_codex_rollout(scenario: &Value, home: &Path, thread_id: &str) -> io::Re
     for model in models {
         contents.push(json!({"type":"turn_context","payload":{"model":model}}).to_string());
     }
+    // 選用：當地時間與 UTC，檔名用當地時間，第一行寫 session_meta。
+    let mut stem = "fake".to_owned();
+    if let Some(time) = scenario.get("codex_rollout_time") {
+        if let (Some(local), Some(utc)) = (
+            time.get("local").and_then(Value::as_str),
+            time.get("utc").and_then(Value::as_str),
+        ) {
+            stem = local.to_owned();
+            contents.insert(
+                0,
+                json!({"type":"session_meta","payload":{"timestamp":utc}}).to_string(),
+            );
+        }
+    }
     let contents = contents.join("\n");
     fs::write(
-        sessions.join(format!("rollout-fake-{safe_thread_id}.jsonl")),
+        sessions.join(format!("rollout-{stem}-{safe_thread_id}.jsonl")),
         &contents,
     )?;
     if scenario

@@ -38,18 +38,12 @@ pub fn write_claim_facts_fixture_with_gate_records(
         thala_store::write::insert_spec(connection, latest)?;
     }
     thala_store::write::insert_workflow(connection, &materialized.workflow)?;
-    thala_store::write::insert_claim(connection, &materialized.claim)?;
-    thala_store::write::insert_authorization_version(
+    thala_store::write::insert_claim_with_authorization_for_fixture(
         connection,
-        &materialized.claim.id,
-        materialized.claim.authorization_version,
+        &materialized.claim,
         &materialized.authorization,
+        materialized.latest_authorization.as_ref(),
     )?;
-    if let Some(latest) = &materialized.latest_authorization {
-        if latest.version != materialized.authorization.version {
-            thala_store::write::insert_authorization(connection, &materialized.claim.id, latest)?;
-        }
-    }
     for snapshot in materialized.snapshots.values() {
         thala_store::write::insert_snapshot_without_sequence_advance(connection, snapshot)?;
     }
@@ -1087,6 +1081,23 @@ fn persist_queue(connection: &Connection, facts: &ClaimFacts) -> Result<(), Stor
             seq: Seq(0),
         },
     )?;
+    Ok(())
+}
+
+/// 測試專用：用來寫入正式入口會拒絕的授權（已到期，或還原目標無效）。
+pub fn write_expiring_authorization_fixture(
+    connection: &Connection,
+    claim: &thala_domain::ids::ClaimId,
+    authorization: &thala_domain::authorization::Authorization,
+) -> Result<(), StoreError> {
+    let tx = connection.unchecked_transaction()?;
+    let seq = thala_store::seq::next_seq(&tx)?;
+    let n = tx.execute(
+        "INSERT INTO authorization(claim_id, version, content_json, content_digest, decision_id, created_seq) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        rusqlite::params![claim.as_ref(), authorization.version, serde_json::to_string(authorization)?, authorization.content_digest().to_string(), seq],
+    )?;
+    thala_store::write::witness_bump(&tx, "authorization", n)?;
+    tx.commit()?;
     Ok(())
 }
 

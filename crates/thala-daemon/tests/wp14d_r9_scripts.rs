@@ -30,6 +30,8 @@ elif a[:2] == ['image', 'inspect']:
         'thala.monitor-wire': '2',
         'thala.schema-range': '5..=5',
     }))
+elif a[0] == 'run' and '--entrypoint' in a and a[a.index('--entrypoint')+1] == '/opt/thala/bin/thala-daemon' and '--build-info' in a:
+    print('{"daemon_protocol":1,"monitor_wire":2,"schema_contract":{"range":{"readable_min":5,"readable_max":5,"writable_min":5,"writable_max":5},"migration_target":5}}')
 elif a[0] == 'run':
     print('{"codex":"fixture"}')
 elif a[0] == 'exec':

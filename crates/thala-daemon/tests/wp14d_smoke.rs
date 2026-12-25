@@ -1,6 +1,22 @@
 //! Exercise the private host engine with a virtual monotonic clock and costly queries.
 #![cfg(all(unix, feature = "test-support"))]
 #![allow(dead_code)]
+use thala_daemon::config;
+use thala_daemon::platform;
+
+mod cli {
+    #[derive(Debug)]
+    pub(crate) enum CliError {
+        Store,
+        IoAt { stage: &'static str, detail: String },
+    }
+}
+#[path = "."]
+mod cli_m4 {
+    #[path = "../src/cli_m4/retire_inventory.rs"]
+    pub(crate) mod retire_inventory;
+}
+
 #[path = "."]
 mod installer {
     use thala_daemon::installer::{InstallTargetPort, InstallerError, LegacyAdapterPort};
@@ -10,7 +26,26 @@ mod installer {
     };
     #[path = "../src/installer/fixture.rs"]
     mod fixture;
+    #[path = "../src/installer/rooted.rs"]
+    mod rooted;
     use fixture::*;
+    use thala_daemon::installer::{
+        cortex_disable, cortex_disable_exec, cortex_freeze, cortex_git, cortex_git_exec,
+        cortex_inventory, cortex_rehearse, cortex_removal, cortex_removal_exec, cortex_writers,
+    };
+    #[path = "../src/installer/cortex.rs"]
+    mod cortex;
+    use thala_daemon::installer::retire;
+    #[path = "../src/installer/replacement_journal.rs"]
+    mod replacement_journal;
+    #[path = "../src/installer/retire_exec.rs"]
+    mod retire_exec;
+    #[path = "../src/installer/retire_ports.rs"]
+    mod retire_ports;
+    #[path = "../src/installer/retire_stage.rs"]
+    mod retire_stage;
+    use thala_daemon::installer::direct_target;
+    use thala_daemon::installer::post_install;
     #[path = "../src/installer/host.rs"]
     mod host;
     use host::*;
@@ -76,11 +111,15 @@ mod installer {
             let mut diagnostic = Vec::new();
             let mut engine = Engine {
                 state: state.clone(),
-                legacy_identity: fixture::rooted::Root::open(&legacy_root)
-                    .unwrap()
-                    .identity(&legacy_root)
-                    .unwrap(),
-                legacy_root,
+                formal: None,
+                post_install: None,
+                legacy_identity: Some(
+                    rooted::Root::open(&legacy_root)
+                        .unwrap()
+                        .identity(&legacy_root)
+                        .unwrap(),
+                ),
+                legacy_root: Some(legacy_root),
                 legacy: &legacy,
                 target: &target,
                 sleep,
@@ -91,7 +130,7 @@ mod installer {
             };
             let mut run = fresh_run();
             run.step = InstallerStepKind::ProductionSmoke;
-            run.target = Some(engine.legacy_identity.clone());
+            run.target = engine.legacy_identity.clone();
             run.install_progress = Some(InstallProgressRecord {
                 installer_run_label: "wp14d".into(),
                 volume_set_key: Some(VolumeSetKey("wp14d".into())),
@@ -101,6 +140,11 @@ mod installer {
                 smoke_claim: Some(ClaimId("smoke-wp14d".into())),
                 smoke_submitted: false,
                 smoke_done: false,
+                deployment_sha256: None,
+                db_identity: None,
+                smoke_submit_sha256: None,
+                post_install: None,
+                handoff_marker_sha256: None,
             });
             let stopped = engine.drive(run).unwrap();
             drop(engine);
@@ -196,11 +240,15 @@ mod installer {
         CLOCK.set(Duration::ZERO);
         let mut engine = Engine {
             state: state.clone(),
-            legacy_identity: fixture::rooted::Root::open(&legacy_root)
-                .unwrap()
-                .identity(&legacy_root)
-                .unwrap(),
-            legacy_root,
+            formal: None,
+            post_install: None,
+            legacy_identity: Some(
+                rooted::Root::open(&legacy_root)
+                    .unwrap()
+                    .identity(&legacy_root)
+                    .unwrap(),
+            ),
+            legacy_root: Some(legacy_root),
             legacy: &legacy,
             target: &target,
             sleep,
@@ -211,7 +259,7 @@ mod installer {
         };
         let mut run = fresh_run();
         run.step = InstallerStepKind::ProductionSmoke;
-        run.target = Some(engine.legacy_identity.clone());
+        run.target = engine.legacy_identity.clone();
         run.install_progress = Some(InstallProgressRecord {
             installer_run_label: "wp14d".into(),
             volume_set_key: Some(VolumeSetKey("wp14d".into())),
@@ -221,6 +269,11 @@ mod installer {
             smoke_claim: Some(ClaimId("smoke-wp14d".into())),
             smoke_submitted: false,
             smoke_done: false,
+            deployment_sha256: None,
+            db_identity: None,
+            smoke_submit_sha256: None,
+            post_install: None,
+            handoff_marker_sha256: None,
         });
         let stopped = engine.drive(run).unwrap();
         drop(engine);
@@ -294,11 +347,15 @@ mod installer {
         let mut diagnostic = Vec::new();
         let mut engine = Engine {
             state: state.clone(),
-            legacy_identity: fixture::rooted::Root::open(&legacy_root)
-                .unwrap()
-                .identity(&legacy_root)
-                .unwrap(),
-            legacy_root,
+            formal: None,
+            post_install: None,
+            legacy_identity: Some(
+                rooted::Root::open(&legacy_root)
+                    .unwrap()
+                    .identity(&legacy_root)
+                    .unwrap(),
+            ),
+            legacy_root: Some(legacy_root),
             legacy: &legacy,
             target: &target,
             sleep,
@@ -309,7 +366,7 @@ mod installer {
         };
         let mut run = fresh_run();
         run.step = InstallerStepKind::ProductionSmoke;
-        run.target = Some(engine.legacy_identity.clone());
+        run.target = engine.legacy_identity.clone();
         run.install_progress = Some(InstallProgressRecord {
             installer_run_label: "wp14d".into(),
             volume_set_key: Some(VolumeSetKey("wp14d".into())),
@@ -319,6 +376,11 @@ mod installer {
             smoke_claim: Some(ClaimId("smoke-wp14d".into())),
             smoke_submitted: false,
             smoke_done: false,
+            deployment_sha256: None,
+            db_identity: None,
+            smoke_submit_sha256: None,
+            post_install: None,
+            handoff_marker_sha256: None,
         });
         let stopped = engine.drive(run).unwrap();
         drop(engine);
@@ -362,11 +424,15 @@ mod installer {
         CLOCK.set(Duration::ZERO);
         let mut engine = Engine {
             state: state.clone(),
-            legacy_identity: fixture::rooted::Root::open(&legacy_root)
-                .unwrap()
-                .identity(&legacy_root)
-                .unwrap(),
-            legacy_root,
+            formal: None,
+            post_install: None,
+            legacy_identity: Some(
+                rooted::Root::open(&legacy_root)
+                    .unwrap()
+                    .identity(&legacy_root)
+                    .unwrap(),
+            ),
+            legacy_root: Some(legacy_root),
             legacy: &legacy,
             target: &target,
             sleep,
@@ -377,7 +443,7 @@ mod installer {
         };
         let mut run = fresh_run();
         run.step = InstallerStepKind::ProductionSmoke;
-        run.target = Some(engine.legacy_identity.clone());
+        run.target = engine.legacy_identity.clone();
         run.install_progress = Some(InstallProgressRecord {
             installer_run_label: "wp14d".into(),
             volume_set_key: Some(VolumeSetKey("wp14d".into())),
@@ -387,6 +453,11 @@ mod installer {
             smoke_claim: Some(ClaimId("smoke-wp14d".into())),
             smoke_submitted: false,
             smoke_done: false,
+            deployment_sha256: None,
+            db_identity: None,
+            smoke_submit_sha256: None,
+            post_install: None,
+            handoff_marker_sha256: None,
         });
         let start = std::time::Instant::now();
         let stopped = engine.drive(run).unwrap();

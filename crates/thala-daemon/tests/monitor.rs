@@ -117,6 +117,11 @@ mod linux_monitor {
                 usage: None,
                 trace: None,
                 isolation_suspect: false,
+                terminal_unix: Some(fixture.open_database().query_row(
+                    "SELECT terminal_unix FROM job_result_clock WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![fixture.job.job.as_ref(), fixture.job.attempt],
+                    |row| row.get(0),
+                ).unwrap()),
             })
         );
         assert!(matches!(
@@ -171,7 +176,7 @@ mod linux_monitor {
         });
 
         let request_payload = MonitorRequest {
-            protocol: MonitorProtocolVersion(2),
+            protocol: MonitorProtocolVersion(3),
             query: MonitorQuery::Events {
                 after: MonitorCursor(7),
                 limit: 3,
@@ -217,6 +222,7 @@ mod linux_monitor {
                 kind: NotificationKind::ClaimSubmitted,
                 facts_seq: Seq(9),
                 created_at_core: Some(1_800_000_000),
+                job: None,
             };
             send_retry_reply(&mut retry, &MonitorReply::Event(event.clone()));
             drop(retry);
@@ -311,6 +317,11 @@ mod windows_monitor {
                 usage: None,
                 trace: None,
                 isolation_suspect: false,
+                terminal_unix: Some(fixture.open_database().query_row(
+                    "SELECT terminal_unix FROM job_result_clock WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![fixture.job.job.as_ref(), fixture.job.attempt],
+                    |row| row.get(0),
+                ).unwrap()),
             })
         );
         for target in [
@@ -363,7 +374,7 @@ mod windows_monitor {
                 after: fixture.baseline_cursor,
                 limit: 1_000,
             },
-            2,
+            3,
         );
         serde_json::to_writer(&mut client, &request).expect("write large Events request");
         client
@@ -453,7 +464,7 @@ fn s15_version_mismatch_rejected() {
     assert_eq!(
         mismatch,
         MonitorReply::Error(MonitorError::ProtocolMismatch {
-            supported: thala_domain::projection::MonitorProtocolVersion(2),
+            supported: thala_domain::projection::MonitorProtocolVersion(3),
         })
     );
     assert!(matches!(
@@ -482,7 +493,7 @@ fn s15_v1_request_is_rejected_by_protocol_v2_server() {
     assert_eq!(
         mismatch,
         MonitorReply::Error(MonitorError::ProtocolMismatch {
-            supported: thala_domain::projection::MonitorProtocolVersion(2),
+            supported: thala_domain::projection::MonitorProtocolVersion(3),
         })
     );
 }
@@ -523,6 +534,7 @@ fn s15_3_inspect_allows_a_job_without_result_or_runtime() {
             usage: None,
             trace: None,
             isolation_suspect: false,
+            terminal_unix: None,
         })
     );
 }
@@ -716,7 +728,7 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
             after: malformed_fixture.baseline_cursor,
             limit: 0,
         },
-        2,
+        3,
     );
     let mut valid_line = serde_json::to_vec(&valid).expect("serialize next valid request");
     valid_line.push(b'\n');
@@ -771,7 +783,7 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
             after: oversized_fixture.baseline_cursor,
             limit: 0,
         },
-        2,
+        3,
     ))
     .expect("serialize request after oversized line");
     next_line.push(b'\n');
@@ -804,7 +816,7 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
         MonitorQuery::Subscribe {
             after: fixture.baseline_cursor,
         },
-        2,
+        3,
     ))
     .expect("serialize Subscribe request");
     subscribe.push(b'\n');
@@ -1282,7 +1294,7 @@ fn linux_monitor_connection_limit_drops_excess_clients_and_recovers_slots() {
             after: fixture.baseline_cursor,
             limit: 0,
         },
-        2,
+        3,
     );
     let mut held = Vec::new();
     let fill_deadline = Instant::now() + Duration::from_secs(5);
@@ -1371,7 +1383,7 @@ fn linux_monitor_shutdown_cancels_large_subscribe_replay() {
         MonitorQuery::Subscribe {
             after: fixture.baseline_cursor,
         },
-        2,
+        3,
     );
     serde_json::to_writer(reader.get_mut(), &request).expect("write subscribe request");
     reader
@@ -1568,4 +1580,250 @@ fn c3_1307_monitor_status_and_subscribe_remain_responsive() {
         .join()
         .expect("subscriber thread must not panic")
         .is_ok());
+}
+
+#[test]
+fn m5_status_and_next_step_carry_blocked_reasons_and_waiting_conditions() {
+    use thala_domain::next_step::{BlockedReason, WaitingCondition};
+
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    let connection = fixture.open_database();
+    let mut view = fixture.view.clone();
+    view.rendered.blocked_reasons = Some(vec![BlockedReason::SpecContradiction("矛盾".into())]);
+    view.rendered.waiting_conditions = Some(vec![WaitingCondition::AgentCapacity]);
+    thala_store::write::persist_derived_view(&connection, &view).expect("persist derived view");
+
+    assert_eq!(
+        fixture.request(MonitorQuery::NextStep {
+            claim: fixture.claim.clone()
+        }),
+        MonitorReply::NextStep(view.clone())
+    );
+    let MonitorReply::Status(status) = fixture.request(MonitorQuery::Status {
+        claim: Some(fixture.claim.clone()),
+    }) else {
+        panic!("status reply expected");
+    };
+    assert_eq!(status.claims[0].rendered, view.rendered);
+    assert_eq!(
+        status.claims[0].rendered.waiting_conditions,
+        Some(vec![WaitingCondition::AgentCapacity])
+    );
+}
+
+#[test]
+fn m5_protocol_two_request_is_rejected_by_protocol_three_server() {
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    let reply = thala_daemon::monitor::client::request(
+        &fixture.runtime.paths.monitor_endpoint,
+        &monitor_request(
+            MonitorQuery::NextStep {
+                claim: fixture.claim.clone(),
+            },
+            2,
+        ),
+    )
+    .expect("protocol mismatch is a reply");
+    assert_eq!(
+        reply,
+        MonitorReply::Error(MonitorError::ProtocolMismatch {
+            supported: thala_domain::projection::MonitorProtocolVersion(3),
+        })
+    );
+}
+
+#[test]
+fn n1_status_carries_claim_identity_equal_to_store_and_omits_absent_parent() {
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    let connection = fixture.open_database();
+    let facts = thala_store::facts::load_claim_facts(&connection, &fixture.claim)
+        .expect("load claim facts");
+    let (repo, workflow, branch, issue, parent, root): (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+    ) = connection
+        .query_row(
+            "SELECT repo, workflow_identity, target_branch, issue_ref, parent_claim_id, root_claim_id
+             FROM claims WHERE claim_id = ?1",
+            [fixture.claim.as_ref()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .expect("claim row");
+    assert!(parent.is_none(), "fixture claim has no parent");
+
+    let mut view = fixture.view.clone();
+    view.repo = Some(facts.claim.repo.clone());
+    view.workflow_identity = Some(facts.claim.workflow.clone());
+    view.workflow_kind = Some(facts.workflow.kind);
+    view.target_branch = Some(facts.claim.target_branch.clone());
+    view.issue = facts.claim.issue.clone();
+    view.parent = facts.claim.parent.clone();
+    view.root = Some(facts.claim.root.clone());
+    thala_store::write::persist_derived_view(&connection, &view).expect("persist derived view");
+
+    let MonitorReply::Status(status) = fixture.request(MonitorQuery::Status {
+        claim: Some(fixture.claim.clone()),
+    }) else {
+        panic!("status reply expected");
+    };
+    let claim = &status.claims[0];
+    assert_eq!(
+        claim.repo.as_ref().map(|value| value.0.as_str()),
+        Some(repo.as_str())
+    );
+    assert_eq!(
+        serde_json::to_value(&claim.workflow_identity).unwrap(),
+        serde_json::json!(workflow)
+    );
+    assert_eq!(claim.workflow_kind, Some(facts.workflow.kind));
+    assert_eq!(
+        claim.target_branch.as_ref().map(|value| value.0.as_str()),
+        Some(branch.as_str())
+    );
+    assert_eq!(claim.issue, issue);
+    assert_eq!(claim.parent, None);
+    assert_eq!(claim.root.as_ref().map(AsRef::as_ref), Some(root.as_str()));
+    let json = serde_json::to_value(claim).unwrap();
+    assert!(json.get("parent").is_none(), "沒有父 claim 時 parent 省略");
+    assert!(json.get("repo").is_some());
+}
+
+#[test]
+fn n1_child_claim_identity_flows_from_store_through_derived_view_to_status() {
+    use thala_domain::next_step::{derive_next_step, Derivation};
+    use thala_domain::ports::DeterministicFallback;
+
+    let fixture = Fixture::new();
+    let parent = fixture.claim.clone();
+    // 子 claim：非空 issue、parent 為 fixture claim、root 不等於自身。
+    let (child, _) = fixture.seed_claim_with("n1-child-claim", |facts| {
+        facts.claim.issue = Some("owner/repo#62".to_owned());
+        facts.claim.parent = Some(parent.clone());
+        facts.claim.root = parent.clone();
+    });
+    assert_ne!(child, parent);
+
+    let connection = fixture.open_database();
+    let (issue, db_parent, db_root, repo, branch, workflow): (
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+    ) = connection
+        .query_row(
+            "SELECT issue_ref, parent_claim_id, root_claim_id, repo, target_branch, workflow_identity
+             FROM claims WHERE claim_id = ?1",
+            [child.as_ref()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .expect("child claim row");
+    assert_eq!(issue.as_deref(), Some("owner/repo#62"));
+    assert_eq!(db_parent.as_deref(), Some(parent.as_ref()));
+    assert_eq!(db_root, parent.as_ref());
+
+    // 正式路徑：store 載入 facts → 推導 → derived_view_for → 持久化。
+    let facts = thala_store::facts::load_claim_facts(&connection, &child).expect("load facts");
+    let git =
+        thala_git::cli::GitCli::open(&fixture.runtime.repo_dir).expect("open isolated repository");
+    let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback) else {
+        panic!("child claim fixture must stay open");
+    };
+    let view = thala_domain::projection::derived_view_for(&step, &facts, &facts.workflow, 5);
+    thala_store::write::persist_derived_view(&connection, &view).expect("persist derived view");
+
+    let _server = fixture.start_server();
+    let MonitorReply::Status(status) = fixture.request(MonitorQuery::Status {
+        claim: Some(child.clone()),
+    }) else {
+        panic!("status reply expected");
+    };
+    let claim = &status.claims[0];
+    assert_eq!(
+        claim.repo.as_ref().map(|v| v.0.as_str()),
+        Some(repo.as_str())
+    );
+    assert_eq!(
+        serde_json::to_value(&claim.workflow_identity).unwrap(),
+        serde_json::json!(workflow)
+    );
+    assert_eq!(claim.workflow_kind, Some(facts.workflow.kind));
+    assert_eq!(
+        claim.target_branch.as_ref().map(|v| v.0.as_str()),
+        Some(branch.as_str())
+    );
+    assert_eq!(claim.issue, issue);
+    assert_eq!(
+        claim.parent.as_ref().map(AsRef::as_ref),
+        Some(parent.as_ref())
+    );
+    assert_eq!(
+        claim.root.as_ref().map(AsRef::as_ref),
+        Some(db_root.as_str())
+    );
+    assert_ne!(claim.root.as_ref(), Some(&child));
+}
+
+#[test]
+fn n1_protocol_three_request_reads_identity_fields_and_old_view_json_still_decodes() {
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    // 舊 view JSON（沒有 N1 欄位）必須仍可反序列化，身分欄位為 None。
+    let mut value = serde_json::to_value(&fixture.view).unwrap();
+    for key in [
+        "repo",
+        "workflow_identity",
+        "workflow_kind",
+        "target_branch",
+        "issue",
+        "parent",
+        "root",
+    ] {
+        value.as_object_mut().unwrap().remove(key);
+    }
+    let old: thala_domain::projection::DerivedViewRecord =
+        serde_json::from_value(value).expect("舊 view JSON 可反序列化");
+    assert!(old.repo.is_none() && old.root.is_none() && old.workflow_kind.is_none());
+
+    let reply = thala_daemon::monitor::client::request(
+        &fixture.runtime.paths.monitor_endpoint,
+        &monitor_request(
+            MonitorQuery::Status {
+                claim: Some(fixture.claim.clone()),
+            },
+            3,
+        ),
+    )
+    .expect("protocol 3 status reply");
+    let MonitorReply::Status(status) = reply else {
+        panic!("status reply expected");
+    };
+    assert_eq!(status.claims.len(), 1);
+    assert_eq!(thala_daemon::release::MONITOR_WIRE, 3);
 }

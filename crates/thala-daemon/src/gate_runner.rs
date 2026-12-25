@@ -339,6 +339,25 @@ finally:
 sys.exit(status)
 "#;
 
+/// 合作式併行上限（A3-13(a)，owner 2026-12-05）：agent job 環境與可信 CargoTest gate 的
+/// 編譯、測試併行數最多 8；缺少時補 8。
+pub const PARALLELISM_CAP: u32 = 8;
+
+/// 可信 CargoTest gate 缺少併行參數時補上上限值；顯式的 1～8 保留（超過 8 已在
+/// [`split_cargo_test_args`] 拒絕）。
+pub fn with_parallelism_defaults(build: &mut Vec<String>, test: &mut Vec<String>) {
+    let cap = PARALLELISM_CAP.to_string();
+    if !build
+        .iter()
+        .any(|word| matches!(word.as_str(), "-j" | "--jobs"))
+    {
+        build.extend(["-j".to_owned(), cap.clone()]);
+    }
+    if !test.iter().any(|word| word == "--test-threads") {
+        test.extend(["--test-threads".to_owned(), cap]);
+    }
+}
+
 /// Split the only supported CargoTest command form without invoking a shell.
 pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>), String> {
     if command.chars().any(|character| {
@@ -399,9 +418,15 @@ pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>)
                 return Err(format!("invalid value for {word}"));
             }
             if matches!(word.as_str(), "-j" | "--jobs")
-                && value.parse::<u32>().ok().filter(|jobs| *jobs > 0).is_none()
+                && value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|jobs| (1..=PARALLELISM_CAP).contains(jobs))
+                    .is_none()
             {
-                return Err(format!("invalid positive job count for {word}"));
+                return Err(format!(
+                    "job count for {word} must be 1..={PARALLELISM_CAP}"
+                ));
             }
             build.extend([word.clone(), value.clone()]);
             index += 1;
@@ -471,10 +496,10 @@ pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>)
                     if value
                         .parse::<u32>()
                         .ok()
-                        .filter(|count| *count > 0)
+                        .filter(|count| (1..=PARALLELISM_CAP).contains(count))
                         .is_none() =>
                 {
-                    return Err("invalid --test-threads value".into())
+                    return Err(format!("--test-threads must be 1..={PARALLELISM_CAP}"))
                 }
                 "--color" if !["auto", "always", "never"].contains(&value.as_str()) => {
                     return Err("invalid --color value".into())
@@ -514,39 +539,39 @@ pub fn validate_cargo_test_definition(command: &str, environment: &str) -> Resul
     Ok(())
 }
 
-/// Container 部署下 cargo 子程序共用的環境設定（R39(1)），非 Container 部署回傳空。
+/// cargo 子程序共用的環境設定：兩種部署都固定 `CARGO_BUILD_JOBS`、`RUST_TEST_THREADS`
+/// 為 [`PARALLELISM_CAP`]；incremental 與 debug 關閉只套用 UID 隔離
+/// （Container 或持有租約的 Local，owner 2026-12-16 裁決）；同 UID 與 Windows Local 保留。
 /// CargoTest gate 經 [`container_cargo_environment`] 套用；agent job 與沒有 runner 的
 /// shell gate 自 P12（R96）起經 wrapper 的 `configure_child` 套用同一組鍵值。
-pub(crate) fn container_cargo_pairs(
-    deployment: crate::config::DeploymentKind,
-) -> Vec<(String, String)> {
-    if deployment != crate::config::DeploymentKind::Container {
-        return Vec::new();
+pub(crate) fn container_cargo_pairs(uid_isolated: bool) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    if uid_isolated {
+        pairs.extend(
+            [
+                "CARGO_INCREMENTAL",
+                "CARGO_PROFILE_DEV_DEBUG",
+                "CARGO_PROFILE_TEST_DEBUG",
+            ]
+            .map(|key| (key.to_owned(), "0".to_owned())),
+        );
     }
-    [
-        "CARGO_INCREMENTAL",
-        "CARGO_PROFILE_DEV_DEBUG",
-        "CARGO_PROFILE_TEST_DEBUG",
-    ]
-    .into_iter()
-    .map(|key| (key.to_owned(), "0".to_owned()))
-    .collect()
+    pairs.extend(
+        ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"]
+            .map(|key| (key.to_owned(), PARALLELISM_CAP.to_string())),
+    );
+    pairs
 }
 
-fn container_cargo_environment(
-    command: &mut Command,
-    deployment: crate::config::DeploymentKind,
-    test_executable: bool,
-) {
-    if deployment == crate::config::DeploymentKind::Container {
-        command.envs(container_cargo_pairs(deployment));
-        if test_executable {
-            // Test-created repositories must own their object namespace. The
-            // parent job and Cargo no-run build retain the attempt context.
-            command
-                .env_remove("GIT_OBJECT_DIRECTORY")
-                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
-        }
+fn container_cargo_environment(command: &mut Command, uid_isolated: bool, test_executable: bool) {
+    command.envs(container_cargo_pairs(uid_isolated));
+    if test_executable {
+        // 測試執行檔自建的 repository 一律擁有自己的 object namespace。
+        // Container 與 Local UID 租約的 launch.env 帶有 attempt context；
+        // 同 UID 沒有這些鍵，移除不生效。build 等其他子程序保留原環境。
+        command
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
     }
 }
 
@@ -706,6 +731,10 @@ fn required_environment_key_is_reserved(key: &str) -> bool {
             | "processor_architecture"
             | "number_of_processors"
             | "os"
+            | "cargo"
+            | "cargo_manifest_dir"
+            | "cargo_manifest_path"
+            | "out_dir"
             | "cargo_target_dir"
             | "cargo_gate_base_commit"
             | "pythondontwritebytecode"
@@ -723,7 +752,7 @@ fn run_cargo_test(
     stdout_log: &mut File,
     stderr_log: &mut File,
 ) -> io::Result<GateRunResult> {
-    let (mut build_args, test_args) = match split_cargo_test_args(command_text) {
+    let (mut build_args, mut test_args) = match split_cargo_test_args(command_text) {
         Ok(parts) => parts,
         Err(error) => {
             gate_diagnostic(
@@ -757,6 +786,7 @@ fn run_cargo_test(
         } => required_environment,
         _ => unreachable!(),
     };
+    with_parallelism_defaults(&mut build_args, &mut test_args);
     if scope::changed_crates(required_environment) {
         validate_cargo_test_definition(command_text, required_environment)
             .map_err(invalid_input)?;
@@ -787,7 +817,11 @@ fn run_cargo_test(
         .args(&build_args)
         .current_dir(&worktree);
     configure_command(&mut build, launch, config, required_env)?;
-    container_cargo_environment(&mut build, config.deployment, false);
+    container_cargo_environment(
+        &mut build,
+        crate::wrapper::uses_attempt_object_context(launch, config.deployment),
+        false,
+    );
     let (build_exit, timed_out, output, mut stragglers_killed) = run_capture(
         build,
         launch,
@@ -800,6 +834,7 @@ fn run_cargo_test(
     stdout_log.write_all(&output)?;
     let mut build_finished = None;
     let mut executables = Vec::new();
+    let mut build_scripts = std::collections::HashMap::new();
     for line in output
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
@@ -820,7 +855,25 @@ fn run_cargo_test(
                         .get("executable")
                         .and_then(serde_json::Value::as_str)
                     {
-                        executables.push(PathBuf::from(path));
+                        executables.push((
+                            PathBuf::from(path),
+                            message
+                                .get("manifest_path")
+                                .and_then(serde_json::Value::as_str)
+                                .map(PathBuf::from),
+                            message
+                                .get("package_id")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned),
+                        ));
+                    }
+                }
+                Some("build-script-executed") => {
+                    if let Some(id) = message
+                        .get("package_id")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        build_scripts.insert(id.to_owned(), message.clone());
                     }
                 }
                 _ => {}
@@ -852,7 +905,7 @@ fn run_cargo_test(
             stragglers_killed,
         ));
     }
-    executables.sort_by_key(|path| {
+    executables.sort_by_key(|(path, _, _)| {
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
     });
@@ -860,7 +913,7 @@ fn run_cargo_test(
     let target_root = target.canonicalize()?;
     let baseline = read_baseline(runtime_dir, launch)?;
     let mut artifacts = Vec::new();
-    for executable in executables {
+    for (executable, _, _) in &executables {
         let canonical = match executable.canonicalize() {
             Ok(canonical) => canonical,
             Err(error) => {
@@ -958,12 +1011,79 @@ fn run_cargo_test(
             stragglers_killed,
         ));
     }
+    // 不補 CARGO_PKG_*、LD_LIBRARY_PATH、RUSTUP_*、RUST_RECURSION_COUNT 或 SSL_CERT_*。
+    // 非 rustup proxy 時，CARGO 使用設定的路徑。
+    let mut cargo_for_tests = PathBuf::from(cargo);
+    let proxy = cargo_for_tests
+        .canonicalize()
+        .ok()
+        .and_then(|path| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().eq_ignore_ascii_case("rustup"))
+        })
+        .unwrap_or(false);
+    if proxy
+        && executables
+            .iter()
+            .any(|(_, manifest, _)| manifest.is_some())
+    {
+        let mut resolved = None;
+        if let Some(rustc) = config.toolchain_executables.get("rustc") {
+            let mut command = Command::new(rustc);
+            command.args(["--print", "sysroot"]).current_dir(&worktree);
+            configure_command(&mut command, launch, config, required_env)?;
+            container_cargo_environment(
+                &mut command,
+                crate::wrapper::uses_attempt_object_context(launch, config.deployment),
+                false,
+            );
+            let (exit, timed_out, output, killed) = run_capture(
+                command,
+                launch,
+                config.straggler_grace_secs,
+                runtime_dir,
+                stderr_log,
+            )?;
+            stragglers_killed = stragglers_killed.saturating_add(killed);
+            if exit == Some(0) && !timed_out {
+                if let Ok(text) = std::str::from_utf8(&output) {
+                    let sysroot = PathBuf::from(text.trim());
+                    let candidate =
+                        sysroot
+                            .join("bin")
+                            .join(if cfg!(windows) { "cargo.exe" } else { "cargo" });
+                    if sysroot.is_dir() && candidate.is_file() {
+                        resolved = Some(candidate);
+                    }
+                }
+            }
+        }
+        let Some(path) = resolved else {
+            gate_diagnostic(
+                stderr_log,
+                "CargoTest could not resolve cargo from rustc sysroot",
+            )?;
+            crate::envelope_io::write_json_atomic(
+                runtime_dir.join("gate-artifacts.json"),
+                &artifacts,
+            )?;
+            return Ok((
+                Some(101),
+                false,
+                Some(artifacts),
+                Some(true),
+                Some(false),
+                stragglers_killed,
+            ));
+        };
+        cargo_for_tests = path;
+    }
     let no_fail_fast = build_args
         .iter()
         .any(|argument| argument == "--no-fail-fast");
     let mut final_exit = Some(0);
     let mut final_timed_out = false;
-    for artifact in &mut artifacts {
+    for (artifact, (_, manifest, package_id)) in artifacts.iter_mut().zip(&executables) {
         if runtime_dir.join("cancel.json").exists() {
             break;
         }
@@ -980,17 +1100,69 @@ fn run_cargo_test(
             final_exit = Some(101);
             break;
         }
+        let package_dir = if let Some(manifest) = manifest {
+            let directory = manifest
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok());
+            match directory {
+                Some(directory) if canonical_path_is_within(&directory, &worktree_root) => {
+                    Some(directory)
+                }
+                _ => {
+                    gate_diagnostic(
+                        stderr_log,
+                        "CargoTest manifest directory is invalid or outside the worktree",
+                    )?;
+                    final_exit = Some(101);
+                    break;
+                }
+            }
+        } else {
+            gate_diagnostic(
+                stderr_log,
+                "CargoTest artifact has no manifest_path; using worktree",
+            )?;
+            None
+        };
         let mut test = Command::new(&path);
-        test.args(&test_args).current_dir(&worktree);
+        test.args(&test_args)
+            .current_dir(package_dir.as_deref().unwrap_or(&worktree));
         configure_command(&mut test, launch, config, required_env)?;
-        container_cargo_environment(&mut test, config.deployment, true);
+        container_cargo_environment(
+            &mut test,
+            crate::wrapper::uses_attempt_object_context(launch, config.deployment),
+            true,
+        );
+        if let (Some(directory), Some(manifest)) = (&package_dir, manifest) {
+            test.env("CARGO", &cargo_for_tests)
+                .env("CARGO_MANIFEST_DIR", directory)
+                .env("CARGO_MANIFEST_PATH", manifest);
+            if let Some(script) = package_id.as_ref().and_then(|id| build_scripts.get(id)) {
+                if let Some(out_dir) = script.get("out_dir").and_then(serde_json::Value::as_str) {
+                    test.env("OUT_DIR", out_dir);
+                }
+                if let Some(env) = script.get("env").and_then(serde_json::Value::as_array) {
+                    for pair in env {
+                        if let Some(pair) = pair.as_array().filter(|pair| pair.len() == 2) {
+                            if let (Some(key), Some(value)) = (pair[0].as_str(), pair[1].as_str()) {
+                                test.env(key, value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 所有 Unix 部署的 wrapper 均由 install_session_leader 設為 subreaper；
+        // UID 隔離（Container 或持有租約的 Local）與受管的同 UID 直接部署在執行期間回收；
+        // 不回收時，以 /proc/<pid> 判斷程序已結束的測試會看到殭屍而失敗。未受管 Local 保持原行為。
         let (exit, timed_out, output, killed) = run_capture_with_adopted_reaping(
             test,
             launch,
             config.straggler_grace_secs,
             runtime_dir,
             stderr_log,
-            config.deployment == crate::config::DeploymentKind::Container,
+            crate::wrapper::uses_attempt_object_context(launch, config.deployment)
+                || config.is_managed_same_uid(launch.isolation),
         )?;
         stragglers_killed = stragglers_killed.saturating_add(killed);
         stdout_log.write_all(&output)?;

@@ -500,10 +500,21 @@ fn m5_wp18_generated_config_copilot_enable_flips_only_copilot_with_identity_poin
         thala_daemon::agents::harness_table_free_commands_valid(&copilot),
         "啟用後的 copilot 表必須通過靜態檢查（dispatch_enabled=true 需 identity 指標）"
     );
-    // 只改這兩欄；launch argv、models、markers、憑證等與出貨表一致。
+    assert_eq!(
+        copilot
+            .commands
+            .get(&thala_domain::agent::HarnessCommandKind::FreeQuota),
+        Some(&vec![
+            thala_daemon::agents::copilot::COPILOT_QUOTA_URL.to_string()
+        ])
+    );
+    // 只改這三欄；launch argv、models、markers、憑證等與出貨表一致。
     let mut restored = copilot.clone();
     restored.dispatch_enabled = false;
     restored.identity_pointer = None;
+    restored
+        .commands
+        .remove(&thala_domain::agent::HarnessCommandKind::FreeQuota);
     assert_eq!(restored, baseline_copilot);
 
     // 其他 harness（含 codex、pi）的派工閘不受影響。

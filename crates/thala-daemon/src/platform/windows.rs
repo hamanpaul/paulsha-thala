@@ -22,6 +22,11 @@ pub fn fail_next_reaper_for_test() {
     FAIL_NEXT_REAPER.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// 雙平台契約：Windows 沒有 EAGAIN 語意的行程建立暫缺判定，一律回 false。
+pub fn is_process_creation_unavailable(_error: &io::Error) -> bool {
+    false
+}
+
 use thala_domain::job::{
     inspect_outcome, InspectOutcome, LaunchRecord, ProcessFacts, ProcessTreeRef, RuntimeRecord,
 };

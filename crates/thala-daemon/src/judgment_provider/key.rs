@@ -10,11 +10,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[allow(dead_code)]
-pub(crate) const JUDGMENT_KEY_SOURCE_ROOT: &str = "/run/thala-cred-src";
-#[allow(dead_code)]
-pub(crate) const JUDGMENT_KEY_DESTINATION_ROOT: &str = "/run/thala/cred";
-
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,15 +241,19 @@ fn invalid_destination() -> io::Error {
     )
 }
 
+/// 是否要驗 root:root 擁有者：只看有效 UID。root daemon 物化到任何設定的快取目錄都必須驗；
+/// 非 root 行程不可能建立 root 擁有的檔案（同 UID 非 root 部署只檢查 mode），故不驗。
+/// 路徑不參與判斷，避免非預設快取目錄繞過檢查。
+pub(crate) fn should_verify_root_owner(effective_uid: u32, _path: &Path) -> bool {
+    effective_uid == 0
+}
+
 fn verify_root_owner(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // Test paths are injected under tempfile and check mode only. Production paths
-        // are fixed under /run/thala/cred and must remain root:root.
-        if path.starts_with(JUDGMENT_KEY_DESTINATION_ROOT)
-            && (metadata.uid() != 0 || metadata.gid() != 0)
-        {
+        let euid = crate::platform::unix::current_uid_gid().0;
+        if should_verify_root_owner(euid, path) && (metadata.uid() != 0 || metadata.gid() != 0) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "credential path is not root-owned",
@@ -301,12 +300,25 @@ fn is_key_byte(byte: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{materialize_judgment_key, JudgmentApiKey, KeyState};
+    use super::{materialize_judgment_key, should_verify_root_owner, JudgmentApiKey, KeyState};
     use std::fs;
     #[cfg(unix)]
     use std::path::Path;
 
     const SENTINEL: &str = "SENTINELabcdefgh1234";
+
+    #[test]
+    fn m6_a2_root_owner_check_depends_on_euid_not_path() {
+        use std::path::Path;
+        for path in [
+            "/run/thala/cred",
+            "/var/lib/custom-cache/cred",
+            "relative/dir",
+        ] {
+            assert!(should_verify_root_owner(0, Path::new(path)), "{path}");
+            assert!(!should_verify_root_owner(1000, Path::new(path)), "{path}");
+        }
+    }
 
     #[test]
     fn m5_wp14_key_debug_is_redacted() {

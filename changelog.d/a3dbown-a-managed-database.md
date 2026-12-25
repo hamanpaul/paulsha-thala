@@ -1,0 +1,1 @@
+- 受管 Local UID 啟動時拒絕權限非 0600 的既有 state DB，不修改資料庫或 sidecar。

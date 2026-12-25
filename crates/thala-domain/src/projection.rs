@@ -8,7 +8,9 @@ use crate::decision::DecisionKind;
 use crate::digest::Digest;
 use crate::evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict};
 use crate::facts::ClaimFacts;
-use crate::ids::{CandidateId, ClaimId, DomainError, EvidenceId, NonEmptyString, Seq};
+use crate::ids::{
+    BranchName, CandidateId, ClaimId, DomainError, EvidenceId, NonEmptyString, RepoId, Seq,
+};
 use crate::job::{Job, JobIsolation, JobRef, JobResult, LaunchRefusal, RuntimeRecord};
 use crate::next_step::{
     self, BlockedReason, CriterionVerdict, GitOperationIntent, NextAction, NextStep, Question,
@@ -16,7 +18,7 @@ use crate::next_step::{
 };
 use crate::resource::AvailabilityDecision;
 use crate::spec::Spec;
-use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowKind};
+use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowIdentity, WorkflowKind};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -30,6 +32,23 @@ pub struct NextStepView {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub selection_traces:
         std::collections::BTreeMap<crate::ids::StageId, crate::resource::FallbackTrace>,
+    /// 同一次推導中所有 `NextAction::Blocked` 的結構化原因；無受阻時省略（monitor 協定 3 起）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reasons: Option<Vec<BlockedReason>>,
+    /// 同一次推導中所有 `NextAction::Waiting` 的等待條件；無等待時省略（monitor 協定 3 起）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_conditions: Option<Vec<WaitingCondition>>,
+    /// Core 寫入特殊 view 時的投影錯誤。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_errors: Option<Vec<ProjectionError>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionError {
+    pub code: String,
+    pub job: Option<JobRef>,
+    pub cause_code: Option<String>,
+    pub detail: String,
 }
 
 pub type RequestedAction = Result<Box<NextAction>, NonEmptyString>;
@@ -110,7 +129,26 @@ pub enum WorkflowProgress {
 }
 
 pub fn next_step_view(step: &NextStep) -> NextStepView {
+    let blocked: Vec<BlockedReason> = step
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::Blocked { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    let waiting: Vec<WaitingCondition> = step
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::Waiting(condition) => Some(condition.clone()),
+            _ => None,
+        })
+        .collect();
     NextStepView {
+        projection_errors: None,
+        blocked_reasons: (!blocked.is_empty()).then_some(blocked),
+        waiting_conditions: (!waiting.is_empty()).then_some(waiting),
         actions: step.actions().iter().map(action_label).collect(),
         selection_traces: step.selection_traces.clone(),
         action_attempts: step
@@ -283,6 +321,22 @@ pub struct DerivedViewRecord {
     pub progress: WorkflowProgress,
     pub closed: bool,
     pub derived_unix: u64,
+    /// claim 身分（N1，additive）：取自 claims 表同名欄位，由 Core 寫入 view 時帶出；舊 view 沒有這些欄位時為 None，monitor 不推導。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<RepoId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_identity: Option<WorkflowIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_kind: Option<WorkflowKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<BranchName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    /// 沒有父 claim 時省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ClaimId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<ClaimId>,
 }
 
 pub fn derived_view_for(
@@ -303,6 +357,37 @@ pub fn derived_view_for(
         .collect();
     let mut rendered = next_step_view(step);
     for (action, label) in step.actions().iter().zip(&mut rendered.actions) {
+        if matches!(action, NextAction::AskMainAgent(Question::SplitPlan { .. })) {
+            if let Some((plan, _)) = crate::next_step::plan_review::latest_output(facts) {
+                if crate::next_step::plan_review::sizing_child_gap(facts, &plan)
+                    == Some(crate::next_step::plan_review::SizingChildGapKind::NoUsableDeclaration)
+                {
+                    let details = if facts.workflow.children.is_empty() {
+                        "workflow.children 為空".to_string()
+                    } else {
+                        facts
+                            .workflow
+                            .children
+                            .iter()
+                            .map(|child| {
+                                let mut reasons = Vec::new();
+                                if crate::child_claim::child_claim_id(&facts.claim.id, &child.name)
+                                    .is_none()
+                                {
+                                    reasons.push("名稱不合法");
+                                }
+                                if crate::measurement::is_satisfy_until_done(&child.workflow) {
+                                    reasons.push("子 workflow 為 satisfy_until_done");
+                                }
+                                format!("{}：{}", child.name, reasons.join("、"))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("；")
+                    };
+                    *label = format!("授權的 child_claim_allowance 允許子 claim，但 workflow.children 沒有可用宣告，planner 無法引用（{details}）；要讓 Core 拆分須另送 claim：workflow 在 children 宣告子 claim（子 workflow 不得是 satisfy_until_done），child_claim_allowance 的預算與數量足夠，名稱列入 allowed_children 或由主 agent 逐項核准；或拆分並撤回此 claim，或回答 approve 繼續原 plan（仍須通過適用的 plan review）");
+                }
+            }
+        }
         let reason = match action {
             NextAction::Blocked { reason }
             | NextAction::AskMainAgent(Question::ResolveBlocked(reason)) => reason,
@@ -341,6 +426,13 @@ pub fn derived_view_for(
         progress: workflow_progress_with_trace(workflow, facts, &step.trace),
         closed: facts.claim.closure.is_some(),
         derived_unix,
+        repo: Some(facts.claim.repo.clone()),
+        workflow_identity: Some(facts.claim.workflow.clone()),
+        workflow_kind: Some(workflow.kind),
+        target_branch: Some(facts.claim.target_branch.clone()),
+        issue: facts.claim.issue.clone(),
+        parent: facts.claim.parent.clone(),
+        root: Some(facts.claim.root.clone()),
     }
 }
 
@@ -373,8 +465,20 @@ pub enum MonitorQuery {
         after: MonitorCursor,
         limit: u32,
     },
+    RecentClosures {
+        limit: u32,
+        before: Option<ClosureCursorView>,
+    },
     Subscribe {
         after: MonitorCursor,
+    },
+    Tables,
+    TableRows {
+        table: String,
+        #[serde(default)]
+        filter: std::collections::BTreeMap<String, serde_json::Value>,
+        before: Option<i64>,
+        limit: u32,
     },
     RuntimeStatus,
     Doctor,
@@ -402,9 +506,87 @@ pub enum InspectView {
         /// ISO-3：此 attempt 有任何隔離事故（不論是否已裁決）即為 true；與 claim 受阻（未裁決事故）分開推導。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         isolation_suspect: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_unix: Option<u64>,
     },
     Candidate(serde_json::Value),
     Evidence(serde_json::Value),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosureCursorView {
+    pub closure_unix: u64,
+    pub closure_seq: Seq,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableView {
+    pub name: String,
+    pub rows: i64,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableRowView {
+    pub rowid: i64,
+    pub values: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableRowsView {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<TableRowView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosureView {
+    pub claim: ClaimId,
+    pub closure: crate::closure::Closure,
+    pub closure_unix: Option<u64>,
+    pub closure_seq: Seq,
+    pub repo: RepoId,
+    pub target_branch: BranchName,
+    pub issue: Option<String>,
+    pub parent: Option<ClaimId>,
+    pub root: ClaimId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerformanceMetricView {
+    pub numerator: u64,
+    pub denominator: u64,
+    pub missing: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPerformanceView {
+    pub harness: String,
+    pub model: String,
+    pub planner_progress: PerformanceMetricView,
+    pub builder_progress: PerformanceMetricView,
+    pub reviewer_progress: PerformanceMetricView,
+    pub first_gate_pass: PerformanceMetricView,
+    pub review_findings: PerformanceMetricView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerformanceSummaryView {
+    pub as_of_seq: Seq,
+    pub unattributed_candidates: u64,
+    pub models: Vec<ModelPerformanceView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -428,6 +610,26 @@ pub struct ClaimStatusView {
     /// M5 additive（WP4-L1）：claim 掛的 lane_id（由 `claim_lanes` 讀出）；None 不序列化，M1～M4 的 status 輸出不變。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<String>,
+    /// claim 身分（N1，additive）：取自 claims 表同名欄位，由 Core 寫入 view 時帶出；舊 view 沒有這些欄位時為 None，monitor 不推導。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<RepoId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_identity: Option<WorkflowIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_kind: Option<WorkflowKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<BranchName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    /// 沒有父 claim 時省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ClaimId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<ClaimId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure: Option<crate::closure::Closure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,6 +642,80 @@ pub struct AgentStatusView {
     pub verified: bool,
     pub discovery: Option<DiscoveryRecord>,
     pub observed_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionQuotaView {
+    pub subscription: String,
+    pub agent_model: Option<AgentModel>,
+    pub weekly_remaining_pct: Option<u8>,
+    pub weekly_reset_unix: Option<u64>,
+    pub weekly_observed_unix: Option<u64>,
+    pub source: Option<crate::resource::QuotaSourceKind>,
+}
+
+pub fn subscription_quota_views(
+    subscriptions: &[crate::resource::SubscriptionAvailability],
+    now_unix: u64,
+) -> Vec<SubscriptionQuotaView> {
+    let mut views: Vec<_> = subscriptions
+        .iter()
+        .filter(|row| row.agent_model.harness != "pi")
+        .map(|row| {
+            let observed = row.weekly_observed_unix.or_else(|| {
+                if row.weekly_remaining_pct.is_some() && row.five_hour_observed_unix.is_none() {
+                    row.observed_unix
+                } else {
+                    None
+                }
+            });
+            // 來源未保存：SubscriptionAvailability 拒絕未知欄位，快照又不可刪改，新增欄位會讓退回舊版
+            // 的讀取失敗。copilot 一律是免費查詢；agy 由觀測時刻推得：真實 job 一次只寫一個視窗，
+            // 免費查詢同時寫兩個，所以週與 5 小時的觀測時刻都有值且相同為 FreeCommand；週較舊時
+            // （免費查詢之後 5 小時視窗又被 job 更新）分不出來，回 None 而不猜；其他為 RealJobEvent。
+            let source = if row.weekly_remaining_pct.is_some() || observed.is_some() {
+                match row.agent_model.harness.as_str() {
+                    "copilot" => Some(crate::resource::QuotaSourceKind::FreeCommand),
+                    "agy" => match (observed, row.five_hour_observed_unix) {
+                        (Some(weekly), Some(five)) if weekly == five => {
+                            Some(crate::resource::QuotaSourceKind::FreeCommand)
+                        }
+                        (Some(weekly), Some(five)) if weekly < five => None,
+                        _ => Some(crate::resource::QuotaSourceKind::RealJobEvent),
+                    },
+                    _ => Some(crate::resource::QuotaSourceKind::RealJobEvent),
+                }
+            } else {
+                None
+            };
+            SubscriptionQuotaView {
+                subscription: row.subscription.clone(),
+                agent_model: Some(row.agent_model.clone()),
+                weekly_remaining_pct: row.weekly_remaining_pct,
+                weekly_reset_unix: row.weekly_reset_unix.filter(|reset| *reset > now_unix),
+                weekly_observed_unix: observed,
+                source,
+            }
+        })
+        .collect();
+    for name in ["agy", "claude", "codex", "copilot"] {
+        if !subscriptions
+            .iter()
+            .any(|row| row.agent_model.harness == name)
+        {
+            views.push(SubscriptionQuotaView {
+                subscription: name.to_owned(),
+                agent_model: None,
+                weekly_remaining_pct: None,
+                weekly_reset_unix: None,
+                weekly_observed_unix: None,
+                source: None,
+            });
+        }
+    }
+    views.sort_by(|a, b| (&a.subscription, &a.agent_model).cmp(&(&b.subscription, &b.agent_model)));
+    views
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,6 +769,10 @@ pub struct RuntimeStatusView {
     /// M5 §8.4：每 repo 目前 launched 且未收取的 builder／reviewer job 數。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub active_jobs_per_repo: std::collections::BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscription_quotas: Vec<SubscriptionQuotaView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -670,6 +950,8 @@ pub struct NotificationRecord {
     pub kind: NotificationKind,
     pub facts_seq: Seq,
     pub created_at_core: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -695,6 +977,13 @@ pub enum MonitorReply {
         events: Vec<NotificationRecord>,
         next: MonitorCursor,
     },
+    RecentClosures {
+        closures: Vec<ClosureView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<ClosureCursorView>,
+    },
+    Tables(Vec<TableView>),
+    TableRows(TableRowsView),
     Event(NotificationRecord),
     RuntimeStatus(RuntimeStatusView),
     Doctor(DoctorView),
@@ -919,6 +1208,7 @@ fn question_is_offered(question: &Question) -> bool {
 
 fn question_label(question: &Question) -> String {
     match question {
+        Question::SplitPlan { .. } => "plan 的 sizing_not_green 且未授權拆分子 claim；請主 agent 拆分並撤回此 claim，或回答 approve 繼續原 plan（仍須通過適用的 plan review）".into(),
         Question::ResolveBlocked(BlockedReason::RetryExhausted(stage)) => format!(
             "目前受阻：job {stage} 已達重試上限；重試已耗盡，回答無法解除。\
              可撤回（`thala cancel`），或由 owner 以 `thala submit --revise-authorization` 調整授權的 retry_limit 後重新評估"
@@ -1412,4 +1702,70 @@ pub struct SubmitPlacementRecord {
     pub lane: Option<String>, // lane_id
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec_inputs: Vec<ClaimId>, // A→B：已 done 的 coverage（research）claim
+}
+
+/// 指定日期與事實序號的每日彙整。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailySummaryView {
+    pub start_unix: i64,
+    pub end_unix: i64,
+    pub as_of_seq: Seq,
+    pub usage: Vec<DailyUsageView>,
+    pub api_spend: Vec<DailyApiSpendView>,
+    pub reassignments: DailyReassignmentView,
+    pub splits: DailySplitView,
+    pub policy_at_start: Option<DailyPolicyChangeView>,
+    pub policy_changes: Vec<DailyPolicyChangeView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyUsageView {
+    pub harness: String,
+    pub model: String,
+    pub attempts: u64,
+    pub unobserved_attempts: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyApiSpendView {
+    pub profile: String,
+    pub attempts: u64,
+    pub settled_kilo_tokens: u64,
+    pub overrun_kilo_tokens: u64,
+    pub cost_micros: Option<u64>,
+    pub cost_unknown_attempts: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyReassignmentView {
+    pub after_failure: u64,
+    pub slots_full: u64,
+    pub reselected: u64,
+    pub reason_unknown_attempts: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailySplitView {
+    pub child_claims: u64,
+    pub parent_claims: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyPolicyChangeView {
+    pub kind: crate::scheduling::SchedulingEventKind,
+    pub revision: String,
+    pub policy_digest: Digest,
+    pub profile: crate::scheduling::ProfileNameKind,
+    pub recorded_seq: Seq,
+    pub recorded_unix: u64,
 }

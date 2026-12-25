@@ -119,7 +119,9 @@ enum Commands {
         #[command(flatten)]
         output: OutputOptions,
     },
-    #[command(about = "讀取 status")]
+    #[command(
+        about = "讀取 status；未指定 claim 時列出全部未結案及最近 50 件已結案，較早的請指定 claim 查詢"
+    )]
     Status {
         #[arg(
             long,
@@ -132,6 +134,19 @@ enum Commands {
         runtime: bool,
         #[command(flatten)]
         output: OutputOptions,
+    },
+    #[command(
+        about = "以 JSON 讀取待判斷問題佇列（claim 與問題）",
+        long_about = "以 JSON 陣列讀取 monitor decision queue；每項為 [claim, question]。\n\nHost：thala-ctl exec decision-queue"
+    )]
+    DecisionQueue,
+    #[command(
+        about = "以 JSON 讀取指定 claim 的下一步 view",
+        long_about = "以 JSON 讀取 monitor 下一步 view：claim、facts_seq、rendered、questions、progress、closed、derived_unix。\n\nHost：thala-ctl exec next-step --claim <CLAIM>"
+    )]
+    NextStep {
+        #[arg(long, value_name = "CLAIM", help = "claim id")]
+        claim: String,
     },
     #[command(about = "讀取 job 的用量與派工選模紀錄")]
     Inspect {
@@ -192,6 +207,8 @@ enum Commands {
     M4(crate::cli_m4::M4Command),
     #[command(flatten)]
     M5(crate::cli_m5::M5Command),
+    #[command(flatten)]
+    M6(crate::cli_m6::M6Command),
 }
 
 #[derive(Debug, Subcommand)]
@@ -212,6 +229,7 @@ struct OutputOptions {
 pub(crate) enum CliError {
     Input(&'static str),
     Rejected(&'static str),
+    ConfigRejected(String),
     DrainTimeout {
         active_jobs: Vec<String>,
         pending_git_operations: Vec<String>,
@@ -240,16 +258,17 @@ impl CliError {
     fn exit_code(&self) -> u8 {
         match self {
             Self::Input(_) => 2,
-            Self::Rejected(_) => 3,
+            Self::Rejected(_) | Self::ConfigRejected(_) => 3,
             Self::DrainTimeout { .. } => 5,
             Self::Store | Self::Io | Self::IoAt { .. } | Self::DiscoveryUnavailable { .. } => 4,
             Self::Health { code, .. } => *code,
         }
     }
 
-    fn message(&self) -> &'static str {
+    fn message(&self) -> &str {
         match self {
             Self::Input(message) | Self::Rejected(message) => message,
+            Self::ConfigRejected(message) => message,
             Self::Health { detail, .. } => detail,
             Self::DrainTimeout { .. } => "排空逾時",
             Self::Store => "資料庫操作失敗",
@@ -276,7 +295,7 @@ pub fn run(
     )
 }
 
-fn run_with_output(
+pub(crate) fn run_with_output(
     arguments: impl IntoIterator<Item = OsString>,
     config_from_environment: Option<OsString>,
     environment: BTreeMap<String, String>,
@@ -445,6 +464,16 @@ fn handle_command(
                 json_output(&status)
             }
         }
+        Commands::DecisionQueue => monitor_projection(config, MonitorQuery::DecisionQueue),
+        Commands::NextStep { claim } => {
+            validate_claim_id(&claim)?;
+            monitor_projection(
+                config,
+                MonitorQuery::NextStep {
+                    claim: ClaimId::from(claim),
+                },
+            )
+        }
         Commands::Inspect { claim, job, output } => inspect_job(config, &claim, &job, output.text),
         Commands::Decide {
             claim,
@@ -494,13 +523,10 @@ fn handle_command(
                     return Err(CliError::Rejected("doctor --strict 發現 error 項目"));
                 }
                 add_live_doctor_counts(config, environment, &mut doctor)?;
-                if strict
-                    && doctor
-                        .entries
-                        .iter()
-                        .any(|entry| entry.detail.starts_with("error: worktree scan:"))
-                {
-                    return Err(CliError::Rejected("doctor --strict 無法完成 worktree 檢查"));
+                if strict {
+                    if let Some(error) = strict_worktree_scan_error(&doctor.entries) {
+                        return Err(error);
+                    }
                 }
                 if output.text {
                     Ok(render_doctor_text(&doctor))
@@ -511,6 +537,7 @@ fn handle_command(
         }
         Commands::M4(command) => command.run(config, environment),
         Commands::M5(command) => command.run(config, environment),
+        Commands::M6(command) => command.run(config, environment),
         Commands::Refresh {
             agents,
             skills,
@@ -557,16 +584,7 @@ fn submit_builtin_smoke(
     text: bool,
 ) -> Result<String, CliError> {
     let record = builtin_smoke_record(config, claim)?;
-    if thala_domain::projection::validate_submit(&record).is_err()
-        || record.spec.validate().is_err()
-        || record.authorization.validate().is_err()
-        || record.budget.scope != BudgetScope::Claim
-        || !matches!(&record.budget.owner, BudgetOwner::Claim(owner) if owner == &record.claim)
-    {
-        return Err(CliError::Input(
-            "提交資料不符合 claim、spec、授權或 budget 規則",
-        ));
-    }
+    validate_submit_record(&record)?;
     let workflow = built_in_workflow(&record.workflow)?;
     let connection = open_checked_state(config)?;
     thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
@@ -581,13 +599,35 @@ fn submit_builtin_smoke(
     }
 }
 
+pub(crate) fn validate_submit_record(record: &SubmitRecord) -> Result<(), CliError> {
+    if thala_domain::projection::validate_submit(record).is_err()
+        || record.spec.validate().is_err()
+        || record.authorization.validate().is_err()
+        || record.budget.scope != BudgetScope::Claim
+        || !matches!(&record.budget.owner, BudgetOwner::Claim(owner) if owner == &record.claim)
+    {
+        return Err(CliError::Input(
+            "提交資料不符合 claim、spec、授權或 budget 規則",
+        ));
+    }
+    Ok(())
+}
+
 fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitRecord, CliError> {
+    smoke_submit_record(&config.repo_id, claim, false)
+}
+
+pub(crate) fn smoke_submit_record(
+    repo_id: &str,
+    claim: &str,
+    same_uid_opt_in: bool,
+) -> Result<SubmitRecord, CliError> {
     validate_claim_id(claim)?;
     let claim_id = ClaimId::from(claim);
-    let repo = if config.repo_id.is_empty() {
+    let repo = if repo_id.is_empty() {
         "installer-smoke".to_owned()
     } else {
-        config.repo_id.clone()
+        repo_id.to_owned()
     };
     let budget = Budget::new(
         BudgetId::from("installer-smoke"),
@@ -596,16 +636,22 @@ fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitReco
         Units(16),
     )
     .map_err(|_| CliError::Input("內建 smoke budget 無效"))?;
-    let models = vec![
-        thala_domain::authorization::AgentModel {
-            harness: "codex".into(),
-            model: "gpt-6-luna".into(),
-        },
-        thala_domain::authorization::AgentModel {
-            harness: "claude".into(),
-            model: "claude-haiku-5-5".into(),
-        },
-    ];
+    // 前兩個為 tier1；其後依序加入較高 tier 的模型，使 reviewer_above_builder 規則下
+    // 至少有一個 builder 候選存在更高 tier 且不同模型的 reviewer。
+    let models: Vec<_> = [
+        ("codex", "gpt-6-luna"),
+        ("claude", "claude-haiku-5-5"),
+        ("codex", "gpt-6.1-terra"),
+        ("claude", "claude-sonnet-5-5"),
+        ("codex", "gpt-6.1-sol"),
+        ("claude", "claude-opus-5-5"),
+    ]
+    .into_iter()
+    .map(|(harness, model)| thala_domain::authorization::AgentModel {
+        harness: harness.into(),
+        model: model.into(),
+    })
+    .collect();
     Ok(SubmitRecord {
         claim: claim_id,
         issue: None,
@@ -671,9 +717,10 @@ fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitReco
             cancel_running_on_tighten: false,
             require_plan_review_on_risk: false,
             blocked_ask_after_secs: None,
-            same_uid_opt_in: false,
+            same_uid_opt_in,
             measurement_freeze: None,
             child_claim_allowance: None,
+            expiry: None,
         },
         budget,
         workflow: WorkflowKind::SatisfyUntilDone,
@@ -719,16 +766,7 @@ fn submit(
     if record.spec.acceptance_criteria.is_empty() {
         return Err(CliError::Input("spec 必須至少包含一項驗收標準"));
     }
-    if thala_domain::projection::validate_submit(&record).is_err()
-        || record.spec.validate().is_err()
-        || record.authorization.validate().is_err()
-        || record.budget.scope != BudgetScope::Claim
-        || !matches!(&record.budget.owner, BudgetOwner::Claim(owner) if owner == &record.claim)
-    {
-        return Err(CliError::Input(
-            "提交資料不符合 claim、spec、授權或 budget 規則",
-        ));
-    }
+    validate_submit_record(&record)?;
     let workflow = built_in_workflow(&record.workflow)?;
     let connection = open_checked_state(config)?;
     if smoke {
@@ -895,7 +933,7 @@ fn revise_authorization(
         serde_json::from_value(input).map_err(|_| CliError::Input("授權格式錯誤"))?;
     authorization
         .validate()
-        .map_err(|_| CliError::Input("授權含有重複的 agent model"))?;
+        .map_err(|_| CliError::Input("授權內容不合法：agent model 重複，或到期條件無效"))?;
     let connection = open_checked_state(config)?;
     let current_version: Option<u32> = connection
         .query_row(
@@ -918,7 +956,7 @@ fn revise_authorization(
         authorization.version,
         &authorization,
     )
-    .map_err(map_business_write_error)?;
+    .map_err(map_submit_write_error)?;
     if text {
         Ok(format!("已提交 claim {claim} 的授權修訂"))
     } else {
@@ -1037,6 +1075,35 @@ fn cancel(
     }
 }
 
+fn monitor_projection(config: &DaemonConfig, query: MonitorQuery) -> Result<String, CliError> {
+    let request = MonitorRequest {
+        protocol: MonitorProtocolVersion(3),
+        query: query.clone(),
+    };
+    let reply = match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
+        Ok(reply) => reply,
+        Err(_) => {
+            let connection =
+                thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+                    .map_err(|_| CliError::Store)?;
+            crate::monitor::server::query(
+                &connection,
+                &query,
+                Path::new(&config.paths.state_dir),
+                Path::new(&config.paths.runtime_root),
+            )
+        }
+    };
+    match reply {
+        MonitorReply::DecisionQueue(view) => json_output(&view),
+        MonitorReply::NextStep(view) => json_output(&view),
+        MonitorReply::Error(MonitorError::NotFound) => {
+            Err(CliError::Rejected("找不到指定 claim 或下一步"))
+        }
+        _ => Err(CliError::Store),
+    }
+}
+
 pub(crate) fn inspect_job(
     config: &DaemonConfig,
     claim: &str,
@@ -1061,7 +1128,7 @@ pub(crate) fn inspect_job(
         }),
     };
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: query.clone(),
     };
     let reply = match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
@@ -1127,7 +1194,7 @@ struct CoreRuntimeDocument {
 
 fn status_view(config: &DaemonConfig, claim: Option<&ClaimId>) -> Result<StatusView, CliError> {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::Status {
             claim: claim.cloned(),
         },
@@ -1175,6 +1242,22 @@ fn doctor_has_error_detail(entries: &[DoctorEntry]) -> bool {
         .any(|entry| entry.detail.starts_with("error:"))
 }
 
+fn strict_worktree_scan_error(entries: &[DoctorEntry]) -> Option<CliError> {
+    let details: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry.detail.as_str())
+        .filter(|detail| detail.starts_with("error: worktree scan:"))
+        .collect();
+    if details.is_empty() {
+        None
+    } else {
+        Some(CliError::ConfigRejected(format!(
+            "doctor --strict 無法完成 worktree 檢查：{}",
+            details.join("；")
+        )))
+    }
+}
+
 fn reject_strict_doctor_file(config: &DaemonConfig) -> Result<(), CliError> {
     let path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
     if !path.is_file() {
@@ -1191,7 +1274,7 @@ fn reject_strict_doctor_file(config: &DaemonConfig) -> Result<(), CliError> {
 
 fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::Doctor,
     };
     match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
@@ -1737,7 +1820,8 @@ fn refresh_agent_snapshots(
     if config.harness_tables.is_empty() {
         return Err(CliError::Input("設定檔沒有 agent command table"));
     }
-    if config.deployment == crate::config::DeploymentKind::Local {
+    if config.deployment == crate::config::DeploymentKind::Local && !config.seeds_builtin_release()
+    {
         return refresh_local_agent_snapshots(config, connection, environment);
     }
     let requested_unix = unix_now();
@@ -1796,7 +1880,7 @@ fn refresh_agent_snapshots(
     }
 }
 
-/// Local refresh retains the M3 CLI path; container credentials remain daemon-owned.
+/// 非受管 Local 保留 M3 CLI 刷新路徑；受管部署由 daemon 處理認證。
 fn refresh_local_agent_snapshots(
     config: &DaemonConfig,
     connection: &Connection,
@@ -1856,10 +1940,7 @@ fn refresh_local_agent_snapshots(
         .into_iter()
         .map(|(harness, record)| {
             let previous = previous.iter().find(|record| record.harness == harness);
-            (
-                harness,
-                thala_domain::agent::merge_discovery(previous, record, now),
-            )
+            (harness, merge_local_discovery(previous, record, now))
         })
         .collect::<BTreeMap<_, _>>();
     let available = merged
@@ -2108,6 +2189,10 @@ fn render_status_text(status: &StatusView) -> String {
             freshness,
         ));
     }
+    lines.extend(subscription_quota_lines(
+        &status.runtime.subscription_quotas,
+        unix_now(),
+    ));
     match &status.runtime.skills {
         Some(skills) => {
             let freshness = skills
@@ -2182,6 +2267,9 @@ fn launch_refusal_label(refusal: thala_domain::job::LaunchRefusal) -> &'static s
 }
 
 fn doctor_detail_text(detail: &str) -> String {
+    if let Some(rest) = detail.strip_prefix("accepted:") {
+        return format!("owner 已接受：{rest}");
+    }
     match detail {
         "Launched job process tree cannot be determined safely" => {
             "無法安全判定已啟動 job 的程序樹狀態".to_owned()
@@ -2272,6 +2360,55 @@ fn answer_outcome_label(value: &str) -> &'static str {
     }
 }
 
+fn subscription_quota_lines(
+    quotas: &[thala_domain::projection::SubscriptionQuotaView],
+    now: u64,
+) -> Vec<String> {
+    if quotas.is_empty() {
+        return vec!["週額度：monitor 未提供（舊版）".to_owned()];
+    }
+    quotas
+        .iter()
+        .map(|quota| {
+            let name = quota.agent_model.as_ref().map_or_else(
+                || quota.subscription.clone(),
+                |model| format!("{}/{}", quota.subscription, model.model),
+            );
+            if quota.weekly_remaining_pct.is_none() && quota.weekly_observed_unix.is_none() {
+                return format!("週額度 {name}：未知（尚未觀測）");
+            }
+            let remaining = quota.weekly_remaining_pct.map_or_else(
+                || "未知（觀測已過期）".to_owned(),
+                |pct| format!("剩餘 {pct}%"),
+            );
+            let reset = quota.weekly_reset_unix.map_or_else(
+                || "重置時間未知".to_owned(),
+                |at| {
+                    let seconds = at.saturating_sub(now);
+                    let duration = if seconds >= 86_400 {
+                        format!("{} 天 {} 小時", seconds / 86_400, seconds % 86_400 / 3600)
+                    } else if seconds >= 3600 {
+                        format!("{} 小時 {} 分", seconds / 3600, seconds % 3600 / 60)
+                    } else {
+                        format!("{seconds} 秒")
+                    };
+                    format!("{duration}後重置")
+                },
+            );
+            let observed = quota.weekly_observed_unix.map_or_else(
+                || "觀測時間未知".to_owned(),
+                |at| format!("{} 秒前觀測", now.saturating_sub(at)),
+            );
+            let source = match quota.source {
+                Some(thala_domain::resource::QuotaSourceKind::RealJobEvent) => "來源：真實 job",
+                Some(thala_domain::resource::QuotaSourceKind::FreeCommand) => "來源：免費查詢",
+                None => "來源未知",
+            };
+            format!("週額度 {name}：{remaining}，{reset}，{observed}，{source}")
+        })
+        .collect()
+}
+
 fn age_label(observed_unix: u64) -> String {
     format!("{} 秒前觀測", unix_now().saturating_sub(observed_unix))
 }
@@ -2326,6 +2463,193 @@ mod cc1d_claim_id_tests {
             "toolchain_executables": {}
         }))
         .expect("test daemon config")
+    }
+
+    #[test]
+    fn smoke_record_matches_builtin_and_only_changes_uid_authorization() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = empty_state_config(root.path());
+        for repo in ["", "example"] {
+            config.repo_id = repo.into();
+            let builtin =
+                serde_json::to_value(builtin_smoke_record(&config, "claim-1").unwrap()).unwrap();
+            let mut opted_in =
+                serde_json::to_value(smoke_submit_record(repo, "claim-1", true).unwrap()).unwrap();
+            let ordinary =
+                serde_json::to_value(smoke_submit_record(repo, "claim-1", false).unwrap()).unwrap();
+            assert_eq!(builtin, ordinary);
+            assert_eq!(opted_in["authorization"]["same_uid_opt_in"], true);
+            opted_in["authorization"]
+                .as_object_mut()
+                .unwrap()
+                .remove("same_uid_opt_in");
+            assert_eq!(opted_in, ordinary);
+        }
+    }
+
+    fn smoke_models() -> Vec<thala_domain::authorization::AgentModel> {
+        smoke_submit_record("repo", "claim-1", false)
+            .unwrap()
+            .authorization
+            .allowed_agent_models
+    }
+
+    #[test]
+    fn smoke_models_have_fixed_order_and_match_context() {
+        let record = smoke_submit_record("repo", "claim-1", false).unwrap();
+        let names: Vec<(String, String)> = record
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .map(|m| (m.harness.to_string(), m.model.to_string()))
+            .collect();
+        let expected = [
+            ("codex", "gpt-6-luna"),
+            ("claude", "claude-haiku-5-5"),
+            ("codex", "gpt-6.1-terra"),
+            ("claude", "claude-sonnet-5-5"),
+            ("codex", "gpt-6.1-sol"),
+            ("claude", "claude-opus-5-5"),
+        ];
+        assert_eq!(names, expected.map(|(h, m)| (h.to_owned(), m.to_owned())));
+        assert_eq!(
+            record.spec.jev_fields.agent_model_context,
+            record.authorization.allowed_agent_models
+        );
+    }
+
+    #[test]
+    fn smoke_models_keep_reviewer_headroom_under_tier_rule() {
+        use thala_domain::capability::{
+            builder_keeps_reviewer_headroom, CapabilityTierSetRecord, ReviewerTierRuleKind,
+        };
+        let policy: serde_json::Value =
+            serde_json::from_str(include_str!("../../../config/scheduling.json")).unwrap();
+        let entries: Vec<serde_json::Value> = policy["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "agent_model": m["agent_model"],
+                    "tier": m["tier"],
+                    "evidence_source": m["evidence_source"],
+                    "evidence_revision": m["evidence_revision"],
+                })
+            })
+            .collect();
+        let set: CapabilityTierSetRecord =
+            serde_json::from_value(serde_json::json!({"revision": "t", "entries": entries}))
+                .unwrap();
+        let rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+        let models = smoke_models();
+        assert!(models.iter().any(|builder| {
+            builder_keeps_reviewer_headroom(rule, Some(&set), builder, &models)
+        }));
+        let tier1 = &models[..2];
+        assert!(!tier1
+            .iter()
+            .any(|builder| { builder_keeps_reviewer_headroom(rule, Some(&set), builder, tier1) }));
+    }
+
+    #[cfg(all(unix, feature = "test-support"))]
+    #[test]
+    fn prepared_smoke_record_is_idempotent_in_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = crate::installer::smoke_submit::prepare_smoke_submit(
+            dir.path(),
+            "repo",
+            "claim-1",
+            true,
+        )
+        .unwrap();
+        let record: SubmitRecord =
+            serde_json::from_slice(&std::fs::read(prepared.path).unwrap()).unwrap();
+        let workflow = built_in_workflow(&record.workflow).unwrap();
+        let connection = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+        thala_store::write::set_dispatch_gate(
+            &connection,
+            thala_domain::release::DispatchGateReason::IntakeClosed,
+            "installer",
+            "test",
+            true,
+        )
+        .unwrap();
+        thala_store::write::submit_smoke_claim(&connection, &record, &workflow).unwrap();
+        thala_store::write::submit_smoke_claim(&connection, &record, &workflow).unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM claims", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(record.authorization.same_uid_opt_in);
+        let mut changed = record.clone();
+        changed.authorization.same_uid_opt_in = false;
+        assert!(thala_store::write::submit_smoke_claim(&connection, &changed, &workflow).is_err());
+    }
+
+    #[test]
+    fn authorization_expiry_submit_and_revise() {
+        use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+        let root = tempfile::tempdir().unwrap();
+        let config = empty_state_config(root.path());
+        std::fs::create_dir_all(&config.paths.state_dir).unwrap();
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let file = root.path().join("submit.json");
+        let mut record = builtin_smoke_record(&config, "expiry-test").unwrap();
+        let run = |revise: bool| {
+            let mut args = vec!["thala", "submit"];
+            if revise {
+                args.extend(["--revise-authorization", "expiry-test"]);
+            }
+            args.extend(["--file", file.to_str().unwrap()]);
+            handle_command(
+                &config,
+                Cli::try_parse_from(args).unwrap().command,
+                &BTreeMap::new(),
+            )
+        };
+        for (time, code) in [(4_000_000_000, 3), (0, 2)] {
+            record.authorization.expiry = Some(AuthorizationExpiryRecord {
+                expires_at_unix: time,
+                restore: AuthorizationRestoreKind::WithParent,
+            });
+            std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+            assert_eq!(run(false).unwrap_err().exit_code(), code);
+            let count: i64 = connection
+                .query_row("SELECT count(*) FROM claims", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        record.authorization.expiry = None;
+        std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+        run(false).unwrap();
+        record.authorization.version = 2;
+        for (time, restore, code) in [
+            (100, AuthorizationRestoreKind::Version(1), 3),
+            (4_000_000_000, AuthorizationRestoreKind::WithParent, 3),
+            (0, AuthorizationRestoreKind::Version(1), 2),
+        ] {
+            record.authorization.expiry = Some(AuthorizationExpiryRecord {
+                expires_at_unix: time,
+                restore,
+            });
+            std::fs::write(&file, serde_json::to_vec(&record.authorization).unwrap()).unwrap();
+            assert_eq!(run(true).unwrap_err().exit_code(), code);
+            let count: i64 = connection
+                .query_row("SELECT count(*) FROM authorization", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        record.authorization.expiry = Some(AuthorizationExpiryRecord {
+            expires_at_unix: 4_000_000_000,
+            restore: AuthorizationRestoreKind::Version(1),
+        });
+        std::fs::write(&file, serde_json::to_vec(&record.authorization).unwrap()).unwrap();
+        run(true).unwrap();
     }
 
     fn status_result(root: &Path, claim: &str) -> Result<String, CliError> {
@@ -2418,8 +2742,30 @@ fn unix_now() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
+fn merge_local_discovery(
+    previous: Option<&thala_domain::agent::DiscoveryRecord>,
+    record: thala_domain::agent::DiscoveryRecord,
+    now: u64,
+) -> thala_domain::agent::DiscoveryRecord {
+    let mut merged = thala_domain::agent::merge_discovery(previous, record, now);
+    thala_domain::agent::preserve_login_required(previous, &mut merged, false);
+    merged
+}
+
 #[cfg(test)]
 mod wp5_refresh_tests {
+    #[test]
+    fn local_refresh_keeps_login_required() {
+        let mut previous =
+            crate::discovery::empty_discovery(thala_domain::agent::HarnessKind::Codex);
+        thala_domain::agent::mark_login_required(&mut previous, 100);
+        let mut fresh = crate::discovery::empty_discovery(previous.harness);
+        fresh.login = thala_domain::agent::LoginState::LoggedIn;
+        let merged = super::merge_local_discovery(Some(&previous), fresh, 5000);
+        assert!(thala_domain::agent::is_login_required(&merged));
+        assert_eq!(merged.login, thala_domain::agent::LoginState::LoggedOut);
+        assert_eq!(merged.login_failure_valid_until_unix, None);
+    }
     use super::*;
     use std::time::{Duration, Instant};
     use thala_domain::release::RefreshKind;
@@ -2732,6 +3078,8 @@ mod wp3_drain_cli_entry_tests {
             api_estimate: Some(Units(1)),
             refusal: None,
             tier: None,
+            quota_gate_notes: Vec::new(),
+            scheduling: None,
         };
         let lines = super::status_budget_lines(None, Some(&trace));
         let text = lines.join("\n");
@@ -2783,6 +3131,8 @@ mod wp3_drain_cli_entry_tests {
             api_estimate: Some(Units(50)),
             refusal: None,
             tier: None,
+            quota_gate_notes: Vec::new(),
+            scheduling: None,
         };
         let text = super::status_budget_lines(Some(&cost), Some(&trace)).join("\n");
         assert!(
@@ -2837,6 +3187,8 @@ mod wp3_drain_cli_entry_tests {
                 )],
                 downgraded_from: None,
             }),
+            quota_gate_notes: Vec::new(),
+            scheduling: None,
         };
         let text = super::status_budget_lines(None, Some(&trace)).join("\n");
         assert!(
@@ -2861,6 +3213,8 @@ mod wp3_drain_cli_entry_tests {
             api_estimate: None,
             refusal: None,
             tier: None,
+            quota_gate_notes: Vec::new(),
+            scheduling: None,
         };
         let text = super::status_budget_lines(None, Some(&trace)).join("\n");
         assert!(!text.contains("tier 表"), "{text}");
@@ -2910,5 +3264,106 @@ mod p13_doctor_tests {
             .detail
             .starts_with("error: worktree scan:"));
         assert!(serde_json::to_string(&doctor).unwrap().contains("error:"));
+    }
+}
+
+#[cfg(test)]
+mod doctor_worktree_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn strict_refusal_includes_all_scan_details() {
+        let entries: Vec<_> = [
+            "error: worktree scan: open: denied",
+            "other",
+            "error: worktree scan: list: unavailable",
+        ]
+        .into_iter()
+        .map(|detail| DoctorEntry {
+            kind: DoctorKind::WorktreeIsolated,
+            claim: None,
+            job: None,
+            detail: detail.into(),
+        })
+        .collect();
+        let error = strict_worktree_scan_error(&entries).unwrap();
+        assert_eq!(error.exit_code(), 3);
+        assert_eq!(error.message(), "doctor --strict 無法完成 worktree 檢查：error: worktree scan: open: denied；error: worktree scan: list: unavailable");
+    }
+}
+
+#[cfg(test)]
+mod subscription_quota_tests {
+    use super::subscription_quota_lines;
+    use thala_domain::projection::SubscriptionQuotaView;
+
+    #[test]
+    fn unknown_and_expired_quota_lines() {
+        assert_eq!(
+            subscription_quota_lines(&[], 100),
+            ["週額度：monitor 未提供（舊版）"]
+        );
+        let quota = SubscriptionQuotaView {
+            subscription: "claude".into(),
+            agent_model: None,
+            weekly_remaining_pct: None,
+            weekly_reset_unix: None,
+            weekly_observed_unix: Some(50),
+            source: None,
+        };
+        assert_eq!(
+            subscription_quota_lines(&[quota], 100),
+            ["週額度 claude：未知（觀測已過期），重置時間未知，50 秒前觀測，來源未知"]
+        );
+    }
+    #[test]
+    fn known_quota_durations_and_unknown() {
+        use thala_domain::resource::QuotaSourceKind;
+        let mut quota = SubscriptionQuotaView {
+            subscription: "copilot".into(),
+            agent_model: None,
+            weekly_remaining_pct: Some(0),
+            weekly_reset_unix: Some(100 + 4 * 86_400 + 12 * 3600),
+            weekly_observed_unix: None,
+            source: Some(QuotaSourceKind::FreeCommand),
+        };
+        assert_eq!(
+            subscription_quota_lines(std::slice::from_ref(&quota), 100),
+            ["週額度 copilot：剩餘 0%，4 天 12 小時後重置，觀測時間未知，來源：免費查詢"]
+        );
+        quota.weekly_reset_unix = Some(100 + 3600 + 120);
+        assert_eq!(
+            subscription_quota_lines(std::slice::from_ref(&quota), 100),
+            ["週額度 copilot：剩餘 0%，1 小時 2 分後重置，觀測時間未知，來源：免費查詢"]
+        );
+        quota.weekly_reset_unix = Some(110);
+        assert_eq!(
+            subscription_quota_lines(std::slice::from_ref(&quota), 100),
+            ["週額度 copilot：剩餘 0%，10 秒後重置，觀測時間未知，來源：免費查詢"]
+        );
+        quota.weekly_remaining_pct = None;
+        assert_eq!(
+            subscription_quota_lines(&[quota], 100),
+            ["週額度 copilot：未知（尚未觀測）"]
+        );
+    }
+
+    #[test]
+    fn known_model_quota_line() {
+        let quota = SubscriptionQuotaView {
+            subscription: "claude".into(),
+            agent_model: Some(thala_domain::authorization::AgentModel {
+                harness: "claude".into(),
+                model: "model".into(),
+            }),
+            weekly_remaining_pct: Some(63),
+            weekly_reset_unix: Some(1_000 + 4 * 86_400 + 12 * 3600),
+            weekly_observed_unix: Some(880),
+            source: Some(thala_domain::resource::QuotaSourceKind::RealJobEvent),
+        };
+        assert_eq!(
+            subscription_quota_lines(&[quota], 1_000),
+            ["週額度 claude/model：剩餘 63%，4 天 12 小時後重置，120 秒前觀測，來源：真實 job"]
+        );
     }
 }

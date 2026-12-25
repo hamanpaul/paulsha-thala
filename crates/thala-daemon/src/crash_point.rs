@@ -21,12 +21,16 @@ pub enum CrashPoint {
     WrapperTerminalTmpWritten,
     LaunchAfterSqliteLaunch,
     CoreHarvestBeforeCommit,
+    CoreHarvestAfterCommit,
     GitAfterRefUpdateBeforeResult,
     GitMergeAfterIntentBeforeCas,
     CoreCandidateAcceptedBeforeRefIntent,
     WorktreeAfterRefPersistedBeforeDeleted,
     WorktreeAfterDeletedBeforeRemove,
+    CoreDispatchBeforeCommit,
     CoreDispatchAfterCommit,
+    CoreAuthorizationRestoreBeforeCommit,
+    CoreAuthorizationRestoreAfterCommit,
     CoreInitBeforeCommit,
 }
 

@@ -2522,7 +2522,7 @@ fn promote_build(fixture: &Fixture, build: BuildId, linked_request: bool) {
             release: release.clone(),
             source_tree: Some(build),
             binary_sha256: digest,
-            schema_version: 6,
+            schema_version: thala_store::migrate::MIGRATIONS.last().unwrap().0,
             daemon_protocol: 1,
             monitor_wire: 1,
             envelope_format: 1,
@@ -3758,6 +3758,8 @@ fn m5_rpt10_throttle_suspension_and_side_metrics_in_appendix() {
             api_estimate: None,
             refusal: None,
             tier: None,
+            quota_gate_notes: Vec::new(),
+            scheduling: None,
         },
     )
     .unwrap();

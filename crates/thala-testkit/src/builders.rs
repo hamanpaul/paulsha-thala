@@ -53,7 +53,10 @@ use thala_domain::worktree::WorktreeRecord;
 
 #[path = "fixture_writer.rs"]
 pub mod fixture_writer;
-pub use fixture_writer::{write_claim_facts_fixture, write_claim_facts_fixture_with_gate_records};
+pub use fixture_writer::{
+    write_claim_facts_fixture, write_claim_facts_fixture_with_gate_records,
+    write_expiring_authorization_fixture,
+};
 
 const REPO: &str = "repo";
 const BRANCH: &str = "main";
@@ -554,6 +557,7 @@ fn authorization() -> Authorization {
         same_uid_opt_in: false,
         measurement_freeze: None,
         child_claim_allowance: None,
+        expiry: None,
     }
 }
 
@@ -601,6 +605,8 @@ fn scaffold(claim: &str) -> ClaimFacts {
         .collect();
     let authorization = authorization();
     ClaimFacts {
+        authorization_revisions: Vec::new(),
+        scheduling: None,
         claim: Claim {
             id: claim_id.clone(),
             issue: None,
@@ -657,6 +663,8 @@ fn scaffold(claim: &str) -> ClaimFacts {
             provider_of_model: Default::default(),
             capability_tiers: None,
             reviewer_tier_rule: Default::default(),
+            reservation_quota_pct: Default::default(),
+            policy_slot_caps: Default::default(),
         },
         blocked_deadline_passed: false,
         current_runtime_instance_id: RUNTIME_INSTANCE.to_owned(),

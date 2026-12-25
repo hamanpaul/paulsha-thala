@@ -10,6 +10,22 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(transparent)]
 pub struct GateIdentity(pub Digest);
 
+/// gate 變更核准的綁定字串（沿用 `DecisionKind::BlockedResolved.reason_resolved`，不新增 decision 種類、不改 schema）。
+/// 綁定 claim、spec 版本、source candidate、受審 gate 的 id 與它在 plan 中的 pin identity；
+/// 任一項不同字串就不同。第二部分（核准後推進 claim）重用此函式比對既有核准。
+pub fn gate_change_resolution(
+    claim: &crate::ids::ClaimId,
+    spec_version: u32,
+    candidate: &crate::ids::CandidateId,
+    gate: &GateId,
+    pin_identity: &GateIdentity,
+) -> String {
+    format!(
+        "gate-change:{claim}/spec@{spec_version}/candidate:{candidate}/gate:{gate}@{}",
+        pin_identity.0
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Gate {

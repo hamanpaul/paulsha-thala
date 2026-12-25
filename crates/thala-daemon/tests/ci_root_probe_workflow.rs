@@ -239,8 +239,8 @@ fn root_mode_step_installs_same_build_isolation_probe_before_uid_tests() {
         "容器內正式探針路徑 PROBE_BINARY 必須維持 /opt/thala/bin/thala-isolation-probe"
     );
     assert!(
-        isolation_run.contains("(PathBuf::from(PROBE_BINARY), true)"),
-        "正式路徑 configured_probe_binary 必須持續回傳固定容器路徑並降權"
+        isolation_run.contains("(probe_binary_for(program_root), true)"),
+        "正式路徑 configured_probe_binary 必須持續由 program_root 推導（預設即容器路徑）並降權"
     );
 
     let workflow = std::fs::read_to_string(root.join(".github/workflows/tests.yml"))

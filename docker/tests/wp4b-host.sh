@@ -184,16 +184,32 @@ INSTALLER
   }
   docker() {
     case "$1" in
-      build) echo 'docker build output';;
+      build)
+        local arg dest="" iid="" previous=""
+        for arg in "$@"; do
+          if [[ "$previous" == --output ]]; then dest="${arg#*dest=}"; fi
+          if [[ "$previous" == --iidfile ]]; then iid="$arg"; fi
+          previous="$arg"
+        done
+        if [[ -n "$dest" ]]; then
+          printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}' > "$dest/build-info.json"
+        else
+          printf '%s\n' sha256:fixture > "$iid"
+          echo 'docker build output'
+        fi;;
       inspect) return 1;;
       image)
-        if [[ "$*" == *flavor* ]]; then echo ci-release;
+        if [[ "$*" == *'json .Config.Labels'* ]]; then printf '%s\n' '{"thala.daemon-protocol":"1","thala.monitor-wire":"3","thala.schema-range":"5..=6"}';
+        elif [[ "$*" == *flavor* ]]; then echo ci-release;
         elif [[ "$*" == *builtin-release* ]]; then echo release-id;
         else echo 0123456789012345678901234567890123456789; fi;;
       run)
-        if [[ "$*" == *'--entrypoint cat'* ]]; then cat "$THALA_TEST_INSTALLER";
+        if [[ "$*" == *'--entrypoint /opt/thala/bin/thala-daemon'* ]]; then printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}';
+        elif [[ "$*" == *'--entrypoint /bin/cat'* ]]; then printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_version":6}';
+        elif [[ "$*" == *'--entrypoint cat'* ]]; then cat "$THALA_TEST_INSTALLER";
         elif [[ "$*" == *'--entrypoint sha256sum'* ]]; then sha256sum "$THALA_TEST_INSTALLER";
         else return 1; fi;;
+      tag) return 0;;
       *) return 1;;
     esac
   }
@@ -226,7 +242,9 @@ installer_mismatch_preserves_previous() {
       if [[ "$*" == *'--entrypoint sha256sum'* ]]; then
         if [[ "$kind" == digest ]]; then printf '%064d  installer\n' 0;
         else sha256sum "$work/bad-installer"; fi
-      elif [[ "$*" == *'--entrypoint cat'* ]]; then cat "$work/bad-installer";
+      elif [[ "$*" == *'--entrypoint /opt/thala/bin/thala-daemon'* ]]; then printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}';
+        elif [[ "$*" == *'--entrypoint /bin/cat'* ]]; then printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_version":6}';
+        elif [[ "$*" == *'--entrypoint cat'* ]]; then cat "$work/bad-installer";
       else return 1; fi
     }
     if [[ "$kind" == flavor ]]; then

@@ -23,6 +23,8 @@ use thala_domain::agent::{DiscoverySignalKind, LoginState};
 use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
 use thala_domain::job::LaunchRecord;
+use thala_domain::persona::Persona;
+use thala_domain::scheduling::SchedulingPolicyRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +37,8 @@ pub struct CollectedFacts {
     /// Parsed retry-after from the adapter; the wrapper persists this value unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_retry_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_windows: Vec<thala_domain::resource::QuotaWindowRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +118,83 @@ pub struct HarnessCommandTable {
     pub config_files: Vec<HarnessConfigFileRecord>,
 }
 
+fn scheduling_harness_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Claude => "claude",
+        HarnessKind::Codex => "codex",
+        HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
+    }
+}
+
+pub fn adapter_supported_models(tables: &[HarnessCommandTable]) -> Vec<AgentModel> {
+    let mut models: Vec<_> = tables
+        .iter()
+        .flat_map(|table| {
+            table.models.iter().map(move |model| AgentModel {
+                harness: scheduling_harness_name(table.harness).into(),
+                model: model.clone(),
+            })
+        })
+        .collect();
+    models.sort();
+    models.dedup();
+    models
+}
+
+pub fn dispatch_disabled_harnesses(tables: &[HarnessCommandTable]) -> Vec<String> {
+    let mut harnesses: Vec<_> = tables
+        .iter()
+        .filter(|table| !table.dispatch_enabled)
+        .map(|table| scheduling_harness_name(table.harness).to_owned())
+        .collect();
+    harnesses.sort();
+    harnesses.dedup();
+    harnesses
+}
+
+/// 策略模型未列於 adapter 的支援宣告。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedulingExclusionKind {
+    UnsupportedModel,
+}
+
+/// 計算指定角色的策略候選，並回報未宣告支援的模型。
+pub fn scheduling_candidates(
+    policy: &SchedulingPolicyRecord,
+    tables: &[HarnessCommandTable],
+    persona: Persona,
+) -> (Vec<AgentModel>, Vec<(AgentModel, SchedulingExclusionKind)>) {
+    let mut candidates = Vec::new();
+    let mut excluded = Vec::new();
+    for model in policy
+        .models
+        .iter()
+        .filter(|model| model.personas.contains(&persona))
+    {
+        let supported = tables.iter().any(|table| {
+            let harness = match table.harness {
+                HarnessKind::Claude => "claude",
+                HarnessKind::Codex => "codex",
+                HarnessKind::Agy => "agy",
+                HarnessKind::Pi => "pi",
+                HarnessKind::Copilot => "copilot",
+            };
+            model.agent_model.harness == harness && table.models.contains(&model.agent_model.model)
+        });
+        if supported {
+            candidates.push(model.agent_model.clone());
+        } else {
+            excluded.push((
+                model.agent_model.clone(),
+                SchedulingExclusionKind::UnsupportedModel,
+            ));
+        }
+    }
+    (candidates, excluded)
+}
+
 /// M5（規格 §4.12；S-31）出貨表 additive：job 設定檔。daemon 以 root 寫入 root 擁有、0444 的檔案，
 /// 置於租約 UID 無法替換的 root 擁有目錄，並以 env_pointer 指定的環境變數讓 harness 讀取；
 /// env_pointer 與檔內鍵名以 SP1 結論為準。內容不得含 secret、不得引用 host 設定。
@@ -126,7 +207,7 @@ pub struct HarnessConfigFileRecord {
     #[serde(default)]
     pub env_pointer: Option<String>, // 指向設定根目錄的環境變數名（SP1）
     #[serde(default)]
-    pub deployments: Vec<crate::config::DeploymentKind>, // 空＝所有部署；codex 只列 Container
+    pub deployments: Vec<crate::config::DeploymentKind>, // 空＝所有部署；codex 列 Local 與 Container
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,10 +499,12 @@ fn known_free_command_argv(
         (HarnessKind::Pi, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Pi, _) => return false,
         (HarnessKind::Copilot, HarnessCommandKind::Version) => &["--version"],
+        (HarnessKind::Copilot, HarnessCommandKind::FreeQuota) => &[copilot::COPILOT_QUOTA_URL],
         (HarnessKind::Copilot, _) => return false,
         (_, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Codex, HarnessCommandKind::LoginStatus) => &["login", "status"],
         (HarnessKind::Claude, HarnessCommandKind::LoginStatus) => &["auth", "status"],
+        (HarnessKind::Agy, HarnessCommandKind::FreeQuota) => &[agy::AGY_USAGE_COMMAND],
         (HarnessKind::Agy, HarnessCommandKind::LoginStatus)
         | (_, HarnessCommandKind::FreeQuota) => return false,
     };
@@ -776,6 +859,7 @@ impl AgentPort for FakeAgentAdapter {
             used_skills,
             skill_usage_reported,
             rate_limit_retry_after_secs,
+            quota_windows: Vec::new(),
         }
     }
 }
@@ -853,6 +937,70 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn scheduling_adapter_declarations_include_disabled_models() {
+        let tables: Vec<_> = ["claude", "codex", "agy", "copilot", "pi"]
+            .iter()
+            .map(|name| shipped_table(name))
+            .collect();
+        let supported = adapter_supported_models(&tables);
+        assert!(supported.iter().all(|model| model.harness != "pi"));
+        assert!(supported.iter().any(|model| model.harness == "codex"));
+        let disabled = dispatch_disabled_harnesses(&tables);
+        for table in &tables {
+            assert_eq!(
+                disabled.contains(&scheduling_harness_name(table.harness).to_owned()),
+                !table.dispatch_enabled
+            );
+        }
+    }
+
+    #[test]
+    fn scheduling_candidates_intersect_shipped_support_and_roles() {
+        let policy = thala_domain::scheduling::SchedulingPolicyRecord::parse(include_str!(
+            "../../../../config/scheduling.json"
+        ))
+        .unwrap();
+        let mut tables: Vec<_> = ["claude", "codex", "agy", "copilot", "pi"]
+            .iter()
+            .map(|name| shipped_table(name))
+            .collect();
+        tables
+            .iter_mut()
+            .for_each(|table| table.dispatch_enabled = false);
+        let original = tables.clone();
+        let (candidates, excluded) = scheduling_candidates(&policy, &tables, Persona::Planner);
+        let names: BTreeSet<_> = candidates
+            .iter()
+            .map(|model| model.model.as_str())
+            .collect();
+        assert_eq!(names, BTreeSet::from(["claude-opus-5-5", "gpt-6.1-sol"]));
+        assert!(excluded.is_empty());
+        let (builders, excluded) = scheduling_candidates(&policy, &tables, Persona::Builder);
+        assert!(builders.iter().all(|model| model.harness != "pi"));
+        assert_eq!(
+            excluded
+                .iter()
+                .filter(|(model, reason)| model.harness == "pi"
+                    && *reason == SchedulingExclusionKind::UnsupportedModel)
+                .count(),
+            2
+        );
+        assert_eq!(tables, original);
+        tables
+            .iter_mut()
+            .find(|table| table.harness == HarnessKind::Claude)
+            .unwrap()
+            .models
+            .clear();
+        let (candidates, excluded) = scheduling_candidates(&policy, &tables, Persona::Planner);
+        assert!(candidates.iter().all(|model| model.harness != "claude"));
+        assert!(excluded
+            .iter()
+            .any(|(model, reason)| model.model == "claude-opus-5-5"
+                && *reason == SchedulingExclusionKind::UnsupportedModel));
     }
 
     fn pi_argv_with_provider(provider: &str) -> Vec<String> {

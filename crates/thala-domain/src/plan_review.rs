@@ -48,6 +48,68 @@ pub fn subject(plan: &Plan) -> EvidenceSubject {
     }
 }
 
+pub fn sizing_resolution(plan: &Plan) -> String {
+    format!("sizing:{}@{}:{}", plan.id, plan.revision, Digest::of(plan))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizingChildGapKind {
+    PlanOmitsReference,
+    NoUsableDeclaration,
+}
+
+/// 先排除未標記 sizing、有效授權沒有 allowance、或同 id／revision 已採納的 plan。
+/// 只從 workflow.children 判斷可用宣告，allowed_children 即使為空也不影響。
+/// 僅 acceptance_mapping 的 ChildClaim 引用可用宣告時回 None；其他情況依有無可用宣告回傳缺口。
+pub fn sizing_child_gap(facts: &ClaimFacts, plan: &Plan) -> Option<SizingChildGapKind> {
+    let auth = facts
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&facts.authorization);
+    if !plan.planning_risk.sizing_not_green
+        || auth.child_claim_allowance.is_none()
+        || facts.decisions.iter().any(|decision| matches!(&decision.kind, DecisionKind::PlanAdopted { plan: id, revision, .. } if id == &plan.id && *revision == plan.revision))
+    {
+        return None;
+    }
+    let mut usable = false;
+    for child in &facts.workflow.children {
+        if crate::child_claim::child_claim_id(&facts.claim.id, &child.name).is_none()
+            || crate::measurement::is_satisfy_until_done(&child.workflow)
+        {
+            continue;
+        }
+        usable = true;
+        if plan.acceptance_mapping.values().any(|producer| matches!(producer, AcceptanceProducer::ChildClaim(name) if name == &child.name)) {
+            return None;
+        }
+    }
+    Some(if usable {
+        SizingChildGapKind::PlanOmitsReference
+    } else {
+        SizingChildGapKind::NoUsableDeclaration
+    })
+}
+
+pub fn sizing_needs_answer(facts: &ClaimFacts, plan: &Plan) -> bool {
+    let auth = facts
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&facts.authorization);
+    plan.planning_risk.sizing_not_green
+        && (auth.child_claim_allowance.is_none()
+            || sizing_child_gap(facts, plan) == Some(SizingChildGapKind::NoUsableDeclaration))
+        && !facts.decisions.iter().any(|decision| {
+            decision.claim.as_ref() == Some(&facts.claim.id)
+                && matches!(&decision.kind, DecisionKind::BlockedResolved { reason_resolved } if reason_resolved == &sizing_resolution(plan))
+        })
+}
+
+pub fn sizing_blocks_adoption(facts: &ClaimFacts, plan: &Plan) -> bool {
+    sizing_needs_answer(facts, plan)
+        || sizing_child_gap(facts, plan) == Some(SizingChildGapKind::PlanOmitsReference)
+}
+
 fn seed(plan: &Plan) -> BTreeMap<String, Digest> {
     BTreeMap::from([(
         format!("plan:{}@{}", plan.id, plan.revision),
@@ -126,6 +188,22 @@ pub fn latest_review<'a>(facts: &'a ClaimFacts, plan: &Plan) -> Option<&'a Evide
 
 pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<Vec<Producer>> {
     let (plan, planner) = latest_output(facts)?;
+    if plan.spec_version == facts.spec.version
+        && plan.workflow == facts.workflow.identity()
+        && sizing_needs_answer(facts, &plan)
+    {
+        return Some(vec![Producer::Ask(Question::SplitPlan {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            digest: Digest::of(&plan),
+        })]);
+    }
+    if plan.spec_version == facts.spec.version
+        && plan.workflow == facts.workflow.identity()
+        && sizing_child_gap(facts, &plan) == Some(SizingChildGapKind::PlanOmitsReference)
+    {
+        return Some(repair(facts, reconciled, planner));
+    }
     if !plan.planning_risk.is_high() || !facts.authorization.require_plan_review_on_risk
         || plan.spec_version != facts.spec.version || plan.workflow != facts.workflow.identity()
         || facts.decisions.iter().any(|d| matches!(&d.kind, DecisionKind::PlanAdopted { plan: id, revision, .. } if id == &plan.id && *revision == plan.revision))
@@ -133,45 +211,7 @@ pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<V
     let failed = latest_review(facts, &plan)
         .is_some_and(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }));
     if failed {
-        // Semantic failure returns to the same planner. Count rejected planner attempts from evidence,
-        // not from a mutable counter, and stop at the existing authorization retry limit.
-        let failures = planner_outputs(facts)
-            .iter()
-            .filter(|(output, job, _)| {
-                job.stage == planner.stage
-                    && latest_review(facts, output)
-                        .is_some_and(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }))
-            })
-            .map(|(_, job, _)| job.r#ref.clone())
-            .collect::<BTreeSet<_>>()
-            .len();
-        let retries = reconciled
-            .retry_counts
-            .get(&planner.stage)
-            .copied()
-            .unwrap_or(0) as usize;
-        if failures.saturating_add(retries) >= facts.authorization.retry_limit as usize {
-            return Some(vec![Producer::Ask(Question::ResolveBlocked(
-                BlockedReason::RetryExhausted(planner.stage.clone()),
-            ))]);
-        }
-        let reason = if reconciled.running_current.iter().any(|r| {
-            facts
-                .jobs
-                .iter()
-                .any(|j| j.r#ref == *r && j.stage == planner.stage)
-        }) {
-            ProduceReason::AlreadyRunning
-        } else {
-            ProduceReason::SemanticRepair {
-                failed_attempt: planner.r#ref.clone(),
-            }
-        };
-        return Some(vec![Producer::Stage {
-            stage: planner.stage.clone(),
-            input: StageInput::Spec,
-            reason,
-        }]);
+        return Some(repair(facts, reconciled, planner));
     }
     let stage = review_stage(&plan);
     Some(vec![Producer::Stage {
@@ -179,6 +219,48 @@ pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<V
         stage: stage.id,
         input: StageInput::Spec,
     }])
+}
+
+fn repair(facts: &ClaimFacts, reconciled: &Reconciled, planner: &Job) -> Vec<Producer> {
+    let failures = planner_outputs(facts)
+        .iter()
+        .filter(|(output, job, _)| {
+            job.stage == planner.stage
+                && (latest_review(facts, output)
+                    .is_some_and(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }))
+                    || sizing_child_gap(facts, output)
+                        == Some(SizingChildGapKind::PlanOmitsReference))
+        })
+        .map(|(_, job, _)| job.r#ref.clone())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let retries = reconciled
+        .retry_counts
+        .get(&planner.stage)
+        .copied()
+        .unwrap_or(0) as usize;
+    if failures.saturating_add(retries) >= facts.authorization.retry_limit as usize {
+        return vec![Producer::Ask(Question::ResolveBlocked(
+            BlockedReason::RetryExhausted(planner.stage.clone()),
+        ))];
+    }
+    let reason = if reconciled.running_current.iter().any(|r| {
+        facts
+            .jobs
+            .iter()
+            .any(|j| j.r#ref == *r && j.stage == planner.stage)
+    }) {
+        ProduceReason::AlreadyRunning
+    } else {
+        ProduceReason::SemanticRepair {
+            failed_attempt: planner.r#ref.clone(),
+        }
+    };
+    vec![Producer::Stage {
+        stage: planner.stage.clone(),
+        input: StageInput::Spec,
+        reason,
+    }]
 }
 
 pub(super) fn stage_seeds(facts: &ClaimFacts, stage: &StageId) -> Option<BTreeMap<String, Digest>> {

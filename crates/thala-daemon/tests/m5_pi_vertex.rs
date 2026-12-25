@@ -43,7 +43,7 @@ impl WrapperHarness {
 
         let raw_wrapper =
             fs::read_to_string(repo_root().join("docker/harness/pi-wrapper.sh")).unwrap();
-        let exec_target = "exec /opt/node/bin/node /opt/harness/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js \"$@\"";
+        let exec_target = "exec \"${harness_root%/*}/node/bin/node\" \"$harness_root/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js\" \"$@\"";
         assert!(
             raw_wrapper.contains(exec_target),
             "wrapper must contain the node exec line"

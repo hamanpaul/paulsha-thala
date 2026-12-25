@@ -2682,11 +2682,21 @@ fn assert_real_launch_crash_is_adopted(
     let process_tree = thala_daemon::platform::unix::process_tree_port(Default::default());
     #[cfg(windows)]
     let process_tree = thala_daemon::platform::windows::process_tree_port(Default::default());
-    assert_eq!(
-        thala_daemon::rediscover::inspect_runtime(&process_tree, &runtime_record),
-        thala_domain::job::InspectOutcome::Alive,
-        "the wrapper must remain live across the launcher's abort"
-    );
+    // wrapper 寫出 runtime.json 後還要建立日誌檔、量測 worktree 才啟動 agent；測試用的命令列沒有 nonce，
+    // 要等底下有子程序才判得出 Alive。每 10 毫秒檢查一次，10 秒內得到 Alive 就往下；
+    // terminal.json 已出現（wrapper 已結束）仍不是 Alive 就失敗。
+    let alive_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let inspected = thala_daemon::rediscover::inspect_runtime(&process_tree, &runtime_record);
+        if inspected == thala_domain::job::InspectOutcome::Alive {
+            break;
+        }
+        assert!(
+            Instant::now() < alive_deadline && !runtime_dir.join("terminal.json").is_file(),
+            "the wrapper must remain live across the launcher's abort; last inspect: {inspected:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let mut doctor_entries = Vec::new();
     thala_daemon::launch::rediscover_ready_jobs(
         &config,

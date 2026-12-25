@@ -1,9 +1,13 @@
 thala_ctl_read_volume_key() {
-  thala_ctl_require THALA_IMAGE
-  docker volume inspect thala-git >/dev/null 2>&1 || return 1
-  local json parsed
-  json="$(docker run --rm --network none --entrypoint cat --mount type=volume,src=thala-git,dst=/git,readonly "$THALA_IMAGE" /git/volume-set.json)" \
-    || return 1
+  local json parsed state_dir
+  if thala_ctl_is_direct; then
+    state_dir="$(thala_ctl_config_value paths.state_dir)" || return 1
+    json="$(cat -- "$state_dir/volume-set.json")" || return 1
+  else
+    thala_ctl_require THALA_IMAGE
+    docker volume inspect thala-git >/dev/null 2>&1 || return 1
+    json="$(docker run --rm --network none --entrypoint cat --mount type=volume,src=thala-git,dst=/git,readonly "$THALA_IMAGE" /git/volume-set.json)" || return 1
+  fi
   parsed="$(python3 -c '
 import json, sys
 data = json.loads(sys.argv[1])
@@ -31,3 +35,5 @@ thala_ctl_volume_key() {
   state="$(printf '%s\n' "$parsed" | sed -n '2p')"
   thala_ctl_ok "volume_set=${key} state=${state}"
 }
+
+thala_ctl_direct_volume_key() { thala_ctl_volume_key "$@"; }

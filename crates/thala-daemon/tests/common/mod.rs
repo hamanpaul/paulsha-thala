@@ -1139,6 +1139,7 @@ impl TestRuntime {
             attempt_objects_root: "/claim/attempt-objects".into(),
             release_probe_root: "/claim/release-probe".into(),
             import_quarantine_root: "/git/.thala-import".into(),
+            program_root: "/opt/thala".into(),
         };
 
         if root_mode {
@@ -1375,6 +1376,7 @@ pub(super) fn daemon_config(
         table.skill_usage_reporting = false;
     }
     Ok(thala_daemon::config::DaemonConfig {
+        run_dir: None,
         paths: runtime.paths.clone(),
         repo_dir: runtime.repo_dir.to_string_lossy().into_owned(),
         harness_tables,
@@ -1385,6 +1387,7 @@ pub(super) fn daemon_config(
             (Persona::Reviewer, (TEST_JOB_UID, TEST_JOB_GID)),
         ]),
         core_uid: Some((TEST_CORE_UID, TEST_CORE_GID)),
+        monitor_consumer: None,
         same_uid_execution_enabled: true,
         discovery_concurrency: 1,
         launch_quota_max_age_secs: 3600,
@@ -1394,6 +1397,7 @@ pub(super) fn daemon_config(
             (Persona::Reviewer, 1800),
         ]),
         gate_timeout_secs: 3600,
+        job_task_limit: None,
         straggler_grace_secs: 1,
         kill_grace_secs: 1,
         retention_secs: 3600,
@@ -1424,12 +1428,15 @@ pub(super) fn daemon_config(
             tools
         },
         deployment: thala_daemon::config::DeploymentKind::Local,
+        managed_release: false,
         repo_id: String::new(),
         discovery_interval_secs: 600,
         skill_scan_interval_secs: 60,
         credential_poll_secs: 30,
         discovery_uid: None,
         forge_uid: None,
+        judgment_uid: None,
+        judgment_proxy_uid: None,
         api_budget_limits: BTreeMap::new(),
         docker_api_reachable_ack: false,
         docker_probe_secs: 300,
@@ -1458,6 +1465,7 @@ pub(super) fn daemon_config(
         concurrency_limits: None,
         quality_prompt_revision: "test".to_owned(),
         capability_tiers: None,
+        scheduling_policy: None,
         reviewer_tier_rule: Default::default(),
         shadow_recording: false,
         judgment_providers: Vec::new(),
@@ -1777,6 +1785,11 @@ fn configure_root_mode(layout: RootModeLayout<'_>) -> io::Result<()> {
     }
 
     let git_dir = repo.join(".git");
+    // 新的 repo 尚無 worktrees；daemon 的 UID 隔離要求此目錄存在。
+    fs::create_dir_all(git_dir.join("worktrees"))?;
+    let placeholder = git_dir.join("worktrees/.keep");
+    fs::create_dir_all(&placeholder)?;
+    fs::write(placeholder.join("locked"), b"keep\n")?;
     set_tree_owner_mode(&git_dir, TEST_CORE_UID, TEST_CORE_GID, 0o750, 0o640)?;
     fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o711))
         .map_err(|error| root_mode_operation_error("chmod", &git_dir, error))?;
@@ -1808,6 +1821,13 @@ fn configure_root_mode(layout: RootModeLayout<'_>) -> io::Result<()> {
         }
     }
 
+    fs::set_permissions(git_dir.join("worktrees"), fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&placeholder, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(
+        placeholder.join("locked"),
+        fs::Permissions::from_mode(0o644),
+    )?;
+
     for path in [job_homes.join("job-test"), skill_mounts.join("job-test")] {
         fs::create_dir_all(&path)
             .map_err(|error| root_mode_operation_error("create_dir_all", &path, error))?;
@@ -1824,6 +1844,29 @@ fn configure_root_mode(layout: RootModeLayout<'_>) -> io::Result<()> {
     fs::set_permissions(&worktree, fs::Permissions::from_mode(0o2750))
         .map_err(|error| root_mode_operation_error("chmod", &worktree, error))?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+#[ignore = "需要 root 與隔離的測試身分"]
+fn root_mode_worktrees_matches_layout_permissions() {
+    use std::os::unix::fs::MetadataExt;
+
+    let runtime = TestRuntime::new_root_mode().unwrap();
+    let git_dir = runtime.repo_dir.join(".git");
+    for (name, mode) in [
+        ("worktrees", 0o755),
+        ("worktrees/.keep", 0o755),
+        ("worktrees/.keep/locked", 0o644),
+    ] {
+        let metadata = fs::symlink_metadata(git_dir.join(name)).unwrap();
+        assert_eq!(
+            (metadata.uid(), metadata.gid()),
+            (TEST_CORE_UID, TEST_CORE_GID),
+            "{name}"
+        );
+        assert_eq!(metadata.mode() & 0o7777, mode, "{name}");
+    }
 }
 
 #[cfg(unix)]

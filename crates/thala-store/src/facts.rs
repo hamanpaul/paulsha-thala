@@ -38,8 +38,9 @@ use thala_domain::merge_queue::{MergeQueue, MergeQueueEntry};
 use thala_domain::persona::Persona;
 use thala_domain::plan::Plan;
 use thala_domain::projection::{
-    AgentStatusView, DerivedViewRecord, DoctorEntry, DoctorKind, DoctorView, MonitorCursor,
-    MonitorError, NotificationKind, NotificationRecord, RuntimeStatusView, SkillStatusView,
+    AgentStatusView, ClosureCursorView, ClosureView, DerivedViewRecord, DoctorEntry, DoctorKind,
+    DoctorView, MonitorCursor, MonitorError, NotificationKind, NotificationRecord,
+    RuntimeStatusView, SkillStatusView,
 };
 use thala_domain::resource::{decide_availability, AvailabilityDecision};
 use thala_domain::resource::{
@@ -54,8 +55,14 @@ use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
 
 use crate::connection::StoreError;
 
+mod daily;
+pub use daily::*;
 pub(crate) mod m5;
 pub use m5::*;
+mod performance;
+pub use performance::*;
+mod scheduling;
+pub use scheduling::*;
 
 trait FromJson: Sized {
     fn from_json(source: &str) -> Result<Self, StoreError>;
@@ -191,6 +198,68 @@ fn load_claim_row(connection: &Connection, claim_id: &ClaimId) -> Result<Claim, 
             })
             .transpose()?,
     })
+}
+
+pub fn recent_closures(
+    connection: &Connection,
+    before: Option<ClosureCursorView>,
+    limit: u32,
+) -> Result<Vec<ClosureView>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT claim_id, closure_kind, closure_json, closure_unix, closure_seq, repo, target_branch, issue_ref, parent_claim_id, root_claim_id
+         FROM claims WHERE closure_kind IS NOT NULL
+         AND (?1 IS NULL OR coalesce(closure_unix, 0) < ?1 OR (coalesce(closure_unix, 0) = ?1 AND closure_seq < ?2))
+         ORDER BY coalesce(closure_unix, 0) DESC, closure_seq DESC LIMIT ?3",
+    )?;
+    let timestamp = before.map(|cursor| cursor.closure_unix.min(i64::MAX as u64) as i64);
+    let sequence = before.map(|cursor| cursor.closure_seq.0.min(i64::MAX as u64) as i64);
+    let rows = statement.query_map(params![timestamp, sequence, limit], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<u64>>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, String>(9)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (
+            claim,
+            kind,
+            payload,
+            closure_unix,
+            closure_seq,
+            repo,
+            target_branch,
+            issue,
+            parent,
+            root,
+        ) = row?;
+        let closure = match kind.as_str() {
+            "done" => serde_json::from_str(&payload)?,
+            "reject" => serde_json::from_value(
+                serde_json::json!({"reject": serde_json::from_str::<serde_json::Value>(&payload)?}),
+            )?,
+            _ => return Err(StoreError::InvalidData("結案資料不一致".into())),
+        };
+        Ok(ClosureView {
+            claim: ClaimId::from(claim),
+            closure,
+            closure_unix,
+            closure_seq: seq(closure_seq)?,
+            repo: RepoId::from(repo),
+            target_branch: BranchName::from(target_branch),
+            issue,
+            parent: parent.map(ClaimId::from),
+            root: ClaimId::from(root),
+        })
+    })
+    .collect()
 }
 
 pub(crate) fn load_claim_row_is_open(
@@ -1578,8 +1647,30 @@ fn load_runtime_subscriptions(
         }
     }
 
-    let mut availability = quotas
+    for discovery in discoveries.values() {
+        for model in &discovery.available_models {
+            let key = (
+                harness_name(discovery.harness).to_owned(),
+                AgentModel {
+                    harness: harness_name(discovery.harness).to_owned(),
+                    model: model.clone(),
+                },
+            );
+            quotas.entry(key).or_insert_with(|| {
+                availability_inputs(discovery, harness_name(discovery.harness), model, None)
+            });
+        }
+    }
+    let mut rows: Vec<_> = quotas.into_values().collect();
+    thala_domain::resource::share_subscription_quota(&mut rows);
+    let availability = rows
         .into_iter()
+        .map(|stored| {
+            (
+                (stored.subscription.clone(), stored.agent_model.clone()),
+                stored,
+            )
+        })
         .map(|(key, stored)| {
             // Weekly and five-hour quota observations have independent clocks. A shared
             // legacy valid_until value must not erase a still-current window. Preserve the
@@ -1612,20 +1703,6 @@ fn load_runtime_subscriptions(
         .filter_map(|(key, value)| value.map(|value| (key, value)))
         .collect::<BTreeMap<_, _>>();
 
-    for discovery in discoveries.values() {
-        for model in &discovery.available_models {
-            let key = (
-                harness_name(discovery.harness).to_owned(),
-                AgentModel {
-                    harness: harness_name(discovery.harness).to_owned(),
-                    model: model.clone(),
-                },
-            );
-            availability.entry(key).or_insert_with(|| {
-                availability_inputs(discovery, harness_name(discovery.harness), model, None)
-            });
-        }
-    }
     Ok(availability.into_values().collect())
 }
 
@@ -1659,7 +1736,7 @@ fn load_runtime_discoveries(
     Ok(discoveries)
 }
 
-fn harness_name(harness: HarnessKind) -> &'static str {
+pub(crate) fn harness_name(harness: HarnessKind) -> &'static str {
     match harness {
         HarnessKind::Codex => "codex",
         HarnessKind::Claude => "claude",
@@ -1871,6 +1948,18 @@ pub fn events_after(
             |row| row.get::<_, Option<i64>>(0),
         )
         .map_err(|_| MonitorError::Malformed)?;
+    let high_water: i64 = connection
+        .query_row(
+            "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'notifications'), 0)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| MonitorError::Malformed)?;
+    if after.0 > high_water {
+        return Err(MonitorError::CursorExpired {
+            oldest: MonitorCursor(oldest.unwrap_or_else(|| high_water.saturating_add(1))),
+        });
+    }
     if let Some(oldest) = oldest {
         if after.0 < oldest.saturating_sub(1) {
             return Err(MonitorError::CursorExpired {
@@ -1878,13 +1967,6 @@ pub fn events_after(
             });
         }
     } else {
-        let high_water: i64 = connection
-            .query_row(
-                "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'notifications'), 0)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|_| MonitorError::Malformed)?;
         let newer_exists: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM notifications WHERE notification_seq > ?1)",
@@ -1899,11 +1981,21 @@ pub fn events_after(
         }
     }
 
+    // 收取交易只寫一筆 job_results，並在同一交易寫入通知；通知仍是提示，並非 authority。
     let mut statement = connection
         .prepare(
-            "SELECT notification_seq, event_id, claim_id, kind, cursor_seq, created_at_core
-             FROM notifications WHERE notification_seq > ?1
-             ORDER BY notification_seq LIMIT ?2",
+            "SELECT n.notification_seq, n.event_id, n.claim_id, n.kind, n.cursor_seq, n.created_at_core,
+                    r.job_id, r.attempt
+             FROM notifications n
+             LEFT JOIN job_results r ON r.rowid = (
+                 SELECT jr.rowid FROM job_results jr
+                 JOIN jobs j ON j.job_id = jr.job_id AND j.attempt = jr.attempt
+                 WHERE n.kind = 'job_terminal_collected' AND j.claim_id = n.claim_id
+                   AND jr.result_seq <= n.cursor_seq
+                 ORDER BY jr.result_seq DESC LIMIT 1
+             )
+             WHERE n.notification_seq > ?1
+             ORDER BY n.notification_seq LIMIT ?2",
         )
         .map_err(|_| MonitorError::Malformed)?;
     let rows = statement
@@ -1915,12 +2007,14 @@ pub fn events_after(
                 row.get::<_, String>(3)?,
                 row.get::<_, i64>(4)?,
                 row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<u32>>(7)?,
             ))
         })
         .map_err(|_| MonitorError::Malformed)?;
     let mut events = Vec::new();
     for row in rows {
-        let (cursor, event_id, claim, kind, facts_seq, created_at_core) =
+        let (cursor, event_id, claim, kind, facts_seq, created_at_core, job_id, attempt) =
             row.map_err(|_| MonitorError::Malformed)?;
         let kind: NotificationKind = serde_json::from_value(serde_json::Value::String(kind))
             .map_err(|_| MonitorError::Malformed)?;
@@ -1946,6 +2040,10 @@ pub fn events_after(
             kind,
             facts_seq,
             created_at_core,
+            job: job_id.zip(attempt).map(|(job, attempt)| JobRef {
+                job: JobId::from(job),
+                attempt,
+            }),
         });
     }
     let next = events.last().map_or(after, |event| event.cursor);
@@ -2014,8 +2112,10 @@ pub fn load_runtime_status(
     now_unix: u64,
 ) -> Result<RuntimeStatusView, StoreError> {
     let discoveries = load_runtime_discoveries(connection, now_unix)?;
-    let agents = load_runtime_subscriptions(connection, now_unix, 21_600)?
-        .into_iter()
+    let subscriptions = load_runtime_subscriptions(connection, now_unix, 21_600)?;
+    let subscription_quotas =
+        thala_domain::projection::subscription_quota_views(&subscriptions, now_unix);
+    let agents = subscriptions.into_iter()
         .map(|availability| {
             let discovery = discoveries
                 .values()
@@ -2098,6 +2198,7 @@ pub fn load_runtime_status(
         runtime_instance_id: load_runtime_instance(connection)?
             .map(|instance| instance.runtime_instance_id),
         isolation: None,
+        subscription_quotas,
         agents,
         skills,
         tick: None,
@@ -2110,6 +2211,12 @@ pub fn load_runtime_status(
         forge: None,
         active_claims_per_repo,
         active_jobs_per_repo,
+        db_identity: load_volume_identity(connection)?.map(|(key, created)| {
+            let digest =
+                thala_domain::digest::Digest::of(&("thala-db-identity-v1", key.0, created))
+                    .to_string();
+            digest[..32].to_owned()
+        }),
     })
 }
 
@@ -2426,6 +2533,7 @@ pub(crate) fn load_claim_facts_without_child_outputs(
     let unresolved_isolation_incidents =
         m5::load_claim_unresolved_isolation_incidents(connection, id)?;
     let isolation_retried_attempts = m5::load_claim_isolation_retried_attempts(connection, id)?;
+    let authorization_revisions = scheduling::load_authorization_revisions(connection, id)?;
     let gate_records = load_gate_records(connection)?;
     let gates = gate_records
         .iter()
@@ -2440,17 +2548,20 @@ pub(crate) fn load_claim_facts_without_child_outputs(
     let worktrees = load_worktrees(connection, id)?;
     let candidate_refs = load_candidate_refs(connection, id)?;
     let cleanup_candidate_references = load_cleanup_candidate_references(connection, id, &claim)?;
-    let mut resources = load_resources(connection, &authorization)?;
+    let effective = latest_authorization.as_ref().unwrap_or(&authorization);
+    let mut resources = load_resources(connection, effective)?;
     resources.concurrency_limits = active_concurrency_limits(
         connection,
         id,
         [Some(&authorization), latest_authorization.as_ref()],
     )?;
-    let blocked_deadline_passed = authorization.blocked_ask_after_secs.is_none();
+    let blocked_deadline_passed = effective.blocked_ask_after_secs.is_none();
     // The schema has no daemon runtime authority. The empty value marks this external fact as
     // unavailable; adapters with the current runtime id supply it alongside the loaded facts.
     let current_runtime_instance_id = String::new();
     Ok(ClaimFacts {
+        authorization_revisions,
+        scheduling: None,
         claim,
         spec,
         spec_latest_version,
@@ -2559,35 +2670,42 @@ fn load_latest_snapshots(
     claim: &Claim,
     git_operations: &[GitOperation],
 ) -> Result<BTreeMap<SnapshotKind, Snapshot>, StoreError> {
+    // 每個 kind 只取最後會被採用的那一列（#105）：依 (observed_seq, snapshot_id) 由大到小走訪，
+    // 遇到第一列屬於該 claim 者即停止；多數 kind 一律屬於，只會讀取並解析一列。
+    // 走 snapshots_kind_seq(kind, observed_seq DESC) 索引，成本不隨 snapshot 總數成長。
+    let mut kinds_statement = connection.prepare("SELECT DISTINCT kind FROM snapshots")?;
+    let kind_names = kinds_statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
     let mut statement = connection.prepare(
-        "SELECT snapshot_id, kind, body_json FROM snapshots s
-         WHERE NOT EXISTS (
+        "SELECT snapshot_id, body_json FROM snapshots s
+         WHERE kind = ?1 AND NOT EXISTS (
            SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
          )
-         ORDER BY observed_seq, snapshot_id",
+         ORDER BY observed_seq DESC, snapshot_id DESC",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
     let mut snapshots = BTreeMap::new();
-    for row in rows {
-        let (id, kind, body_json) = row?;
-        let kind: SnapshotKind = decode(&format!("\"{kind}\"")).map_err(|error| {
-            StoreError::InvalidData(format!("snapshot {id} kind 錯誤：{error}"))
+    for kind_name in kind_names {
+        let kind: SnapshotKind = decode(&format!("\"{kind_name}\"")).map_err(|error| {
+            StoreError::InvalidData(format!("snapshot kind {kind_name} 錯誤：{error}"))
         })?;
-        let body: SnapshotBody = decode(&body_json).map_err(|error| {
-            StoreError::InvalidData(format!("snapshot {id} body 錯誤：{error}"))
-        })?;
-        if !snapshot_belongs_to_claim(kind, &body, claim, git_operations) {
-            continue;
+        let mut rows = statement.query([kind_name.as_str()])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let body_json: String = row.get(1)?;
+            let body: SnapshotBody = decode(&body_json).map_err(|error| {
+                StoreError::InvalidData(format!("snapshot {id} body 錯誤：{error}"))
+            })?;
+            if !snapshot_belongs_to_claim(kind, &body, claim, git_operations) {
+                continue;
+            }
+            let snapshot =
+                load_snapshot(connection, &SnapshotId::from(id.clone())).map_err(|error| {
+                    StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}"))
+                })?;
+            snapshots.insert(snapshot.kind, snapshot);
+            break;
         }
-        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
-            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
-        snapshots.insert(snapshot.kind, snapshot);
     }
     Ok(snapshots)
 }
@@ -3105,6 +3223,8 @@ fn load_resources(
         provider_of_model: Default::default(),
         capability_tiers: None,
         reviewer_tier_rule: Default::default(),
+        reservation_quota_pct: Default::default(),
+        policy_slot_caps: Default::default(),
     })
 }
 
@@ -4589,6 +4709,32 @@ pub fn judgment_provider_cost_for_freeze(
     );
     let total: i64 = connection.query_row(&sql, [], |row| row.get(0))?;
     Ok(u64::try_from(total).unwrap_or(0))
+}
+
+/// 讀取單一 planner attempt 的輸出診斷路徑。
+pub fn planner_output_diagnostic(
+    connection: &Connection,
+    job: &JobRef,
+) -> Result<Option<String>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT path FROM planner_output_diagnostics WHERE job_id = ?1 AND attempt = ?2",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// 讀取指定 stage 最新已收取 planner attempt 的診斷；若該次沒有診斷則回傳 None。
+pub fn latest_planner_output_diagnostic(
+    connection: &Connection,
+    claim: &ClaimId,
+    stage: &StageId,
+) -> Result<Option<String>, StoreError> {
+    Ok(connection.query_row(
+        "SELECT d.path FROM jobs j JOIN job_results r ON r.job_id = j.job_id AND r.attempt = j.attempt LEFT JOIN planner_output_diagnostics d ON d.job_id = j.job_id AND d.attempt = j.attempt WHERE j.claim_id = ?1 AND j.stage_id = ?2 AND j.persona = 'planner' AND j.terminal_collected = 1 ORDER BY r.result_seq DESC LIMIT 1",
+        params![claim.as_ref(), stage.as_ref()], |row| row.get::<_, Option<String>>(0),
+    ).optional()?.flatten())
 }
 
 #[cfg(test)]

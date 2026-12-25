@@ -196,7 +196,9 @@ fn c3_1306_live_recoverable_failures_never_block() {
     let identity = facts.workflow.identity();
     facts.claim.workflow = identity.clone();
     facts.plan.as_mut().expect("fixture has a plan").workflow = identity;
-    facts.authorization.retry_limit = 3;
+    // 改派（WeeklyQuotaExhausted）現在與 Retry 類合計：本序列計入 Timeout、改派、ProcessCrash 三次，
+    // 上限需大於 3 才能維持「可恢復失敗不受阻」的原意。
+    facts.authorization.retry_limit = 4;
     facts.current_runtime_instance_id = "ri-f-r1-live".into();
     facts.budgets.push(
         Budget::new(
@@ -640,7 +642,7 @@ fn c3_1307_long_job_does_not_block_control_plane() {
     let reply = thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(2),
+            protocol: MonitorProtocolVersion(3),
             query: MonitorQuery::Status {
                 claim: Some(second_job.claim.clone()),
             },

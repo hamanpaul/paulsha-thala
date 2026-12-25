@@ -344,7 +344,7 @@ fn s7_status_uses_monitor_snapshot_without_discovery() {
     let before = client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(2),
+            protocol: MonitorProtocolVersion(3),
             query: MonitorQuery::Status { claim: None },
         },
     )
@@ -1277,9 +1277,10 @@ fn s11_12_status_agents_equal_availability_table() {
             .iter()
             .filter(|agent| agent["subscription"] == "codex" || agent["subscription"] == "claude")
             .collect::<Vec<_>>();
+        // claude 3 個 + codex 4 個（出貨表宣告的模型數）
         assert_eq!(
             target.len(),
-            4,
+            7,
             "all declared dispatch models appear for {state}"
         );
         assert!(
@@ -1431,7 +1432,25 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
     assert_eq!(exits, 0, "daemon owns the exit observation");
 
     let old_nonce = launch.nonce.clone();
+    let old_launch_pending: i64 = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("the pending Ready launch has a launch_pending_seq before recovery");
     drop(connection);
+    // 扣住 core.lock，Core 不會啟動；否則 Core 先 tick 時舊 job 會被取代，較晚時 daemon 會
+    // 依規格以新 nonce 重新啟動同一 attempt 並登記新的 launch_pending_seq，兩種先後結果不同。
+    let core_lock_path = Path::new(&config.paths.state_dir).join("core.lock");
+    let core_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&core_lock_path)
+        .unwrap();
+    core_lock.try_lock().expect("test holds core.lock");
     // Only launches wait for the release file, so the relaunched job stays live while the daemon's
     // own Codex discovery runs at full speed. A `sleep_secs` scenario would delay that discovery and
     // no relaunch could happen within the wait below.
@@ -1476,6 +1495,10 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
         thread::sleep(Duration::from_millis(10));
     };
     assert_ne!(recovered_launch.nonce, old_nonce);
+    assert_eq!(
+        recovered_launch.job, job.r#ref,
+        "same job and attempt relaunched"
+    );
     let connection =
         thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
     let launch_pending: Option<i64> = connection
@@ -1485,9 +1508,9 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(
-        launch_pending, None,
-        "mechanical AbandonUnlaunched clears launch_pending"
+    assert!(
+        launch_pending.is_some_and(|seq| seq > old_launch_pending),
+        "the relaunch registers a newer launch_pending_seq: {launch_pending:?} vs {old_launch_pending}"
     );
     let exits: i64 = connection
         .query_row("SELECT count(*) FROM process_tree_exits", [], |row| {
@@ -1501,6 +1524,7 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
     drop(connection);
     let _ = daemon.kill();
     let _ = daemon.wait();
+    drop(core_lock);
     // Release the relaunched harness so it exits now rather than after its wait timeout.
     let _ = fs::write(&release_path, b"release");
 }
@@ -2469,6 +2493,74 @@ fn s11_12_container_refresh_agents_requires_daemon_and_never_executes_in_cli() {
         "CLI ran discovery without a daemon: {output:?}"
     );
     assert!(common::discovery::argv_log(&runtime).unwrap().is_empty());
+}
+
+#[test]
+fn managed_local_refresh_agents_requires_daemon() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::cli::config(&runtime).unwrap();
+    common::cli::configure_fake_discovery(&runtime, &mut config, &serde_json::json!({})).unwrap();
+    config.managed_release = true;
+    let output = common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"]).unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daemon 未就緒"));
+    assert!(common::discovery::argv_log(&runtime).unwrap().is_empty());
+}
+
+#[test]
+fn managed_local_refresh_agents_waits_for_daemon_success() {
+    use thala_domain::release::RefreshKind;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::cli::config(&runtime).unwrap();
+    common::cli::configure_fake_discovery(&runtime, &mut config, &serde_json::json!({})).unwrap();
+    config.managed_release = true;
+    common::initialize_test_store(&config).unwrap();
+    fs::write(
+        Path::new(&config.paths.state_dir).join("daemon-ready.json"),
+        b"{}",
+    )
+    .unwrap();
+    let writer = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    thread::scope(|scope| {
+        let child = scope.spawn(|| {
+            common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"]).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let requested = loop {
+            if thala_store::facts::load_refresh_freshness(&writer)
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row.kind == RefreshKind::AgentDiscovery
+                        && row.last_error.as_deref() == Some("manual agent refresh requested")
+                })
+            {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        if requested {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            thala_store::write::record_refresh_freshness(
+                &writer,
+                RefreshKind::AgentDiscovery,
+                now,
+                None,
+            )
+            .unwrap();
+        }
+        let output = child.join().unwrap();
+        assert!(requested, "CLI 未送出刷新請求：{output:?}");
+        assert!(output.status.success(), "{output:?}");
+        assert!(common::discovery::argv_log(&runtime).unwrap().is_empty());
+    });
 }
 
 #[test]

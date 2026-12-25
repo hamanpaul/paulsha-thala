@@ -426,7 +426,10 @@ fn s17c_9_hot_release_0005_to_0006_with_backup() {
     };
     let receipt = open_for_migration(&path, Some("promotion-test"), None)
         .expect("Switched promotion may run the real 0006 migration");
-    assert_eq!(user_version(&receipt), 6);
+    assert_eq!(
+        user_version(&receipt),
+        i64::from(MIGRATIONS.last().unwrap().0)
+    );
     assert_eq!(
         count(&receipt, "SELECT count(*) FROM claims"),
         claims_before
@@ -440,8 +443,18 @@ fn s17c_9_hot_release_0005_to_0006_with_backup() {
     );
     assert_eq!(
         audit_rows(&receipt),
-        0,
-        "migration must not leave audit rows"
+        4,
+        "0007 的兩筆 witness 基線各有成對稽核列"
+    );
+    assert!(thala_store::facts::mutation_audit_findings(&receipt)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        count(
+            &receipt,
+            "SELECT count(*) FROM mutation_audit WHERE table_name = 'state_witness'"
+        ),
+        4
     );
     let backup_conn = Connection::open(&backup).unwrap();
     assert_eq!(
@@ -494,9 +507,9 @@ fn s17c_9_restore_backup_after_0006() {
     assert!(matches!(
         open_checked(&path, &V5_RANGE, true),
         Err(StoreError::SchemaNewerThanBinary {
-            db: 6,
+            db,
             max_known: 5
-        })
+        }) if db == MIGRATIONS.last().unwrap().0
     ));
     for suffix in ["-wal", "-shm"] {
         let _ = fs::remove_file(format!("{}{suffix}", path.display()));
@@ -512,7 +525,7 @@ fn s17c_9_restore_backup_after_0006() {
 fn s17c_9_m4_binary_refuses_v6_db() {
     let dir = tempdir().unwrap();
     let path = db_path(dir.path());
-    maintenance_database(&path, MIGRATIONS);
+    maintenance_database(&path, &MIGRATIONS[..6]);
     for want_write in [false, true] {
         let error = open_checked(&path, &V5_RANGE, want_write).expect_err("v6 DB must be TooNew");
         assert!(matches!(
@@ -550,7 +563,7 @@ fn s17c_9_m4_binary_refuses_v6_db() {
 fn s17c_9_v5_rows_without_clock_excluded_from_cohort() {
     // WP2 半邊：升級後舊 claim 無 claim_clock、無凍結、無授權凍結綁定；報表端排除由 WP6 負責。
     let mut conn = v5_database_with_rows();
-    migrate(&mut conn).unwrap();
+    migrate_with(&mut conn, &MIGRATIONS[..6], None).unwrap();
     assert_eq!(user_version(&conn), 6);
     assert_eq!(count(&conn, "SELECT count(*) FROM claims"), 2);
     assert_eq!(count(&conn, "SELECT count(*) FROM claim_clock"), 0);
@@ -562,21 +575,23 @@ fn s17c_9_v5_rows_without_clock_excluded_from_cohort() {
 
 #[test]
 fn s17c_9_test_support_fixture_moved_to_v7() {
-    // 0006 為真 migration（版本 6）；test-support 的 release fixture 移到版本 7。
-    assert_eq!(MIGRATIONS.last().unwrap().0, 6);
+    let latest = MIGRATIONS.last().unwrap().0;
+    let fixture = latest + 1;
     let registered = registered_migrations();
-    let versions: Vec<u32> = registered.iter().map(|m| m.0).collect();
-    assert_eq!(
-        versions,
-        vec![1, 2, 3, 4, 5, 6, 7],
-        "fixture 版本 7 接在真 0006 之後"
-    );
-    assert_eq!(registered[5].1, M6_SQL, "版本 6 是真 0006");
-    assert!(registered[6].1.contains("VALUES (7,7,7)"));
-    // 真 0006 與 fixture 7 可依序套用（版本 6 不再撞號）。
+    assert_eq!(&registered[..MIGRATIONS.len()], MIGRATIONS);
+    assert_eq!(registered.len(), MIGRATIONS.len() + 1);
+    assert_eq!(registered.last().unwrap().0, fixture);
     let mut conn = Connection::open_in_memory().unwrap();
     migrate_with(&mut conn, &registered, None).unwrap();
-    assert_eq!(user_version(&conn), 7);
+    assert_eq!(user_version(&conn), i64::from(fixture));
+    let compat: (u32, u32, u32) = conn
+        .query_row(
+            "SELECT version, min_reader, min_writer FROM schema_compat WHERE version = ?1",
+            [fixture],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(compat, (fixture, fixture, fixture));
 }
 
 #[test]
@@ -636,7 +651,7 @@ fn s17c_9_immutable_triggers_cover_all_append_only_tables() {
     assert_eq!(MUTATION_ATTEST_TABLES.len(), 31);
     assert_eq!(
         IMMUTABLE_TRIGGERS.len() + INSERT_GUARD_TRIGGERS.len() + MUTATION_AUDIT_TRIGGERS.len(),
-        111 + 186
+        111 + 186 + 4 // 0007 的四個守護觸發器
     );
     assert_eq!(INSERT_GUARD_TRIGGERS.len(), 18 + 19);
 }
@@ -644,9 +659,9 @@ fn s17c_9_immutable_triggers_cover_all_append_only_tables() {
 #[test]
 fn s17c_9_m1_to_m4_suites_green_on_v6_schema() {
     // M1～M4 全部 store／daemon 測試都在 `MIGRATIONS`（含 0006）上執行；這裡斷言前提成立：
-    // 新建 DB 即 v6，0006 在既有表上新增 74 個觸發器，且稽核觸發器不留列。
+    // 0006 在既有表上新增 74 個觸發器；0007 的 witness 基線留下成對稽核列。
     let conn = open_in_memory().unwrap();
-    assert_eq!(user_version(&conn), 6);
+    assert_eq!(user_version(&conn), i64::from(MIGRATIONS.last().unwrap().0));
     let existing: BTreeSet<String> = {
         let mut c = Connection::open_in_memory().unwrap();
         migrate_with(&mut c, &MIGRATIONS[..5], None).unwrap();
@@ -663,7 +678,17 @@ fn s17c_9_m1_to_m4_suites_green_on_v6_schema() {
         .count();
     // 111 個 M1～M4 觸發器＋0006 掛在既有表上的 74 個。
     assert_eq!(on_old_tables, 111 + 74);
-    assert_eq!(audit_rows(&conn), 0);
+    assert_eq!(audit_rows(&conn), 4);
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM mutation_audit WHERE table_name = 'state_witness'"
+        ),
+        4
+    );
+    assert!(thala_store::facts::mutation_audit_findings(&conn)
+        .unwrap()
+        .is_empty());
 }
 
 // ---------------------------------------------------------------- F-WIT5
@@ -692,7 +717,7 @@ fn m5_wit5_migration_0006_baseline_counts() {
         ((*t).to_owned(), (n, max - n))
     })
     .collect();
-    migrate(&mut conn).unwrap();
+    migrate_with(&mut conn, &MIGRATIONS[..6], None).unwrap();
     assert_eq!(
         count(&conn, "SELECT count(*) FROM state_witness"),
         80,
@@ -1399,17 +1424,17 @@ fn m5_mut2_audit_triggers_do_not_break_existing_write_paths() {
         before,
         "被既有 BEFORE 觸發器擋下的 UPDATE 不留稽核列"
     );
-    // sqlite_master 觸發器清單多 0006 的 186 個（含 ISO-1 的 15 個）。
+    // sqlite_master 另有 0006 的 186 個及 0007 的 4 個觸發器。
     assert_eq!(
         count(
             &conn,
             "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"
         ),
-        111 + 186
+        111 + 186 + 4
     );
     // 全新 DB 與新 volume 初始化後 mutation_audit 無未成對列。
     let fresh = open_in_memory().unwrap();
-    assert_eq!(audit_rows(&fresh), 0);
+    assert_eq!(audit_rows(&fresh), 4);
     assert!(verdict(&fresh).is_empty());
 }
 
@@ -1594,7 +1619,7 @@ fn m5_wit8_direct_replace_append_only_detected_rowid_gap() {
 fn m5_chd2_and_audit_baseline_is_before_first_audit_trigger() {
     // 基線在稽核觸發器之前：0006 本身不留任何 mutation_audit 列。
     let mut conn = v5_database_with_rows();
-    migrate(&mut conn).unwrap();
+    migrate_with(&mut conn, &MIGRATIONS[..6], None).unwrap();
     assert_eq!(audit_rows(&conn), 0);
     let baseline = M6_SQL.find("INSERT INTO state_witness").unwrap();
     let first_audit = M6_SQL.find("_mutation_audit_insert AFTER INSERT").unwrap();

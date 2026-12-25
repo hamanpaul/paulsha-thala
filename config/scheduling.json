@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "revision": "owner-2026-12-07-r1",
+  "models": [
+    {"agent_model": {"harness": "claude", "model": "claude-opus-5-5"}, "tier": "tier3", "evidence_source": "owner_assignment", "evidence_revision": "m6-release-0.0.1-agy", "personas": ["planner", "reviewer"]},
+    {"agent_model": {"harness": "codex", "model": "gpt-6.1-sol"}, "tier": "tier3", "evidence_source": "owner_assignment", "evidence_revision": "m6-release-0.0.1-agy", "personas": ["planner", "reviewer"]},
+    {"agent_model": {"harness": "claude", "model": "claude-sonnet-5-5"}, "tier": "tier2", "evidence_source": "owner_assignment", "evidence_revision": "m6-release-0.0.1-agy", "personas": ["builder", "reviewer"]},
+    {"agent_model": {"harness": "codex", "model": "gpt-6.1-terra"}, "tier": "tier2", "evidence_source": "owner_assignment", "evidence_revision": "m6-release-0.0.1-agy", "personas": ["builder", "reviewer"]},
+    {"agent_model": {"harness": "agy", "model": "gemini-4-neon-high"}, "tier": "tier2", "evidence_source": "owner_assignment", "evidence_revision": "m6-release-0.0.1-agy", "personas": ["builder", "reviewer"]},
+    {"agent_model": {"harness": "pi", "model": "claude-sonnet-5-5"}, "tier": "tier2", "evidence_source": "owner_assignment", "evidence_revision": "m6-release-0.0.1-agy", "personas": ["builder", "reviewer"]},
+    {"agent_model": {"harness": "claude", "model": "claude-haiku-5-5"}, "tier": "tier1", "evidence_source": "owner_assignment", "evidence_revision": "m6-release-0.0.1-agy", "personas": ["builder"]},
+    {"agent_model": {"harness": "codex", "model": "gpt-6-luna"}, "tier": "tier1", "evidence_source": "owner_assignment", "evidence_revision": "m6-release-0.0.1-agy", "personas": ["builder"]},
+    {"agent_model": {"harness": "copilot", "model": "mai-code-2"}, "tier": "tier1", "evidence_source": "owner_assignment", "evidence_revision": "m6-release-0.0.1-agy", "personas": ["builder"]},
+    {"agent_model": {"harness": "agy", "model": "gemini-4-hydrogen-high"}, "tier": "tier1", "evidence_source": "owner_assignment", "evidence_revision": "m6-release-0.0.1-agy", "personas": ["builder"]},
+    {"agent_model": {"harness": "pi", "model": "claude-haiku-5-5"}, "tier": "tier1", "evidence_source": "owner_assignment", "evidence_revision": "m6-release-0.0.1-agy", "personas": ["builder"]}
+  ],
+  "role_min_tier": {"planner": "tier3", "builder": "tier1", "reviewer": "tier2"},
+  "profiles": {
+    "fast": {"tier_order_per_role": {"planner": ["tier3"], "builder": ["tier1", "tier2"], "reviewer": ["tier2", "tier3"]}, "same_tier_order": "higher_remaining_first"},
+    "balanced": {"tier_order_per_role": {"planner": ["tier3"], "builder": ["tier2", "tier1"], "reviewer": ["tier2", "tier3"]}, "same_tier_order": "higher_remaining_first"},
+    "stable": {"tier_order_per_role": {"planner": ["tier3"], "builder": ["tier2", "tier1"], "reviewer": ["tier3", "tier2"]}, "same_tier_order": "least_recently_selected_first"}
+  },
+  "subscriptions": {
+    "claude": {"max_used_pct": 85, "concurrency_rules": [{"expires_within_secs": 86400, "slots": 3}, {"remaining_gte_pct": 50, "slots": 3}, {"remaining_gte_pct": 20, "slots": 2}, {"remaining_gte_pct": 0, "slots": 1}]},
+    "codex": {"max_used_pct": 90, "concurrency_rules": [{"remaining_gte_pct": 50, "slots": 3}, {"remaining_gte_pct": 20, "slots": 2}, {"remaining_gte_pct": 0, "slots": 1}]},
+    "copilot": {"max_used_pct": 90, "concurrency_rules": [{"remaining_gte_pct": 0, "slots": 2}]},
+    "agy": {"max_used_pct": 90, "concurrency_rules": [{"remaining_gte_pct": 50, "slots": 3}, {"remaining_gte_pct": 0, "slots": 2}]}
+  },
+  "active_profile": "balanced"
+}

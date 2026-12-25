@@ -198,10 +198,18 @@ fn print_build_info() {
         "release"
     };
     let source_tree = option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown");
+    let schema_contract = serde_json::json!({
+        "range": thala_daemon::release::daemon_schema_range(),
+        "migration_target": thala_store::migrate::MIGRATIONS.last()
+            .expect("至少需要一個正式 migration").0,
+    });
     #[cfg(feature = "test-support")]
     let info = serde_json::json!({
         "build_flavor": build_flavor,
         "source_tree": source_tree,
+        "schema_contract": schema_contract,
+        "daemon_protocol": thala_daemon::release::DAEMON_PROTOCOL,
+        "monitor_wire": thala_daemon::release::MONITOR_WIRE,
         "build_marker": std::str::from_utf8(THALA_TEST_SUPPORT_BUILD_MARKER)
             .expect("build marker is valid UTF-8"),
     });
@@ -209,6 +217,9 @@ fn print_build_info() {
     let info = serde_json::json!({
         "build_flavor": build_flavor,
         "source_tree": source_tree,
+        "schema_contract": schema_contract,
+        "daemon_protocol": thala_daemon::release::DAEMON_PROTOCOL,
+        "monitor_wire": thala_daemon::release::MONITOR_WIRE,
     });
     println!("{info}");
 }
@@ -251,9 +262,106 @@ fn run_wrapper_command() -> io::Result<()> {
     Ok(())
 }
 
+fn validate_local_core_uid(config: &DaemonConfig, root: bool) -> io::Result<()> {
+    if config.deployment == thala_daemon::config::DeploymentKind::Local
+        && root
+        && !config.persona_uids.is_empty()
+        && config.core_uid.is_none()
+    {
+        return Err(invalid_data(
+            "Local 部署以 root 執行且設定 persona_uids 時必須設定 core_uid",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn needs_startup_uid_exclusivity(config: &DaemonConfig, root: bool) -> bool {
+    config.deployment == thala_daemon::config::DeploymentKind::Local
+        && config.seeds_builtin_release()
+        && root
+        && config.core_uid.is_some()
+        && !config.persona_uids.is_empty()
+}
+
+#[cfg(target_os = "linux")]
+fn startup_uid_exclusivity_result(
+    result: io::Result<thala_daemon::deployment::ExclusivityVerdict>,
+) -> Result<(), (thala_domain::projection::DoctorEntry, io::Error)> {
+    use thala_daemon::deployment::{ExclusivityVerdict, InventorySourceKind};
+    let source_name = |source| match source {
+        InventorySourceKind::Nss => "帳號",
+        InventorySourceKind::InstallRecords => "安裝紀錄",
+        InventorySourceKind::Containers => "容器對映",
+        InventorySourceKind::Processes => "程序",
+        InventorySourceKind::FileOwners => "擁有根目錄",
+    };
+    let mut details = Vec::new();
+    match result {
+        Ok(ExclusivityVerdict::Exclusive) => return Ok(()),
+        Ok(verdict) => {
+            let (collisions, unproven) = match verdict {
+                ExclusivityVerdict::Collision {
+                    collisions,
+                    unproven,
+                } => (collisions, unproven),
+                ExclusivityVerdict::Unproven { unproven } => (Vec::new(), unproven),
+                ExclusivityVerdict::Exclusive => unreachable!(),
+            };
+            for source in [
+                InventorySourceKind::Nss,
+                InventorySourceKind::InstallRecords,
+                InventorySourceKind::Containers,
+                InventorySourceKind::Processes,
+                InventorySourceKind::FileOwners,
+            ] {
+                let labels: Vec<_> = collisions
+                    .iter()
+                    .filter(|item| item.source == source)
+                    .take(5)
+                    .map(|item| item.resource.label.as_str())
+                    .collect();
+                if !labels.is_empty() {
+                    details.push(format!(
+                        "{}碰撞：{}",
+                        source_name(source),
+                        labels.join("、")
+                    ));
+                }
+            }
+            for item in unproven {
+                details.push(format!(
+                    "{}未證明：{:?}",
+                    source_name(item.source),
+                    item.reason
+                ));
+            }
+        }
+        Err(error) => details.push(format!("設定錯誤：{error}")),
+    }
+    let detail = format!("UID 專屬性：{}", details.join("；"));
+    let error = io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{detail}；須改用同 UID 設定並由非 root 帳號啟動"),
+    );
+    let entry = thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::UidSeparationUnavailable,
+        claim: None,
+        job: None,
+        detail,
+    };
+    Err((entry, error))
+}
+
 fn run_daemon() -> io::Result<()> {
     let config_path = config_path_from_args()?;
     let mut config = load_config(&config_path)?;
+    config.run_dir = std::env::var_os("THALA_RUN_DIR");
+    #[cfg(unix)]
+    let root = thala_daemon::platform::unix::is_root();
+    #[cfg(not(unix))]
+    let root = false;
+    validate_local_core_uid(&config, root)?;
     if let Some(log_file) = log_file_from_args() {
         thala_daemon::retention::install_log_file(&log_file, config.log_file_max_bytes)?;
     }
@@ -271,7 +379,20 @@ fn run_daemon() -> io::Result<()> {
     let runtime_instance_id_present =
         std::env::var_os("THALA_RUNTIME_INSTANCE_ID").is_some_and(|value| !value.is_empty());
     let mut startup_doctor_entries = Vec::new();
-    if let Err(error) = thala_daemon::container::preflight(&config, runtime_instance_id_present) {
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    let docker_probe_targets = if config.deployment == thala_daemon::config::DeploymentKind::Local
+        && config.seeds_builtin_release()
+    {
+        std::env::var_os("THALA_TEST_DOCKER_PROBE_TARGETS")
+    } else {
+        None
+    };
+    if let Err(error) = thala_daemon::container::preflight(
+        &config,
+        runtime_instance_id_present,
+        #[cfg(all(target_os = "linux", feature = "test-support"))]
+        docker_probe_targets,
+    ) {
         startup_doctor_entries.push(thala_domain::projection::DoctorEntry {
             kind: thala_domain::projection::DoctorKind::UidSeparationUnavailable,
             claim: None,
@@ -294,6 +415,24 @@ fn run_daemon() -> io::Result<()> {
             }
         }
         return Err(error);
+    }
+    #[cfg(target_os = "linux")]
+    if needs_startup_uid_exclusivity(&config, root) {
+        let result =
+            thala_daemon::deployment::inventory::judge_configured_startup(&config, &config_path);
+        if let Err((entry, error)) = startup_uid_exclusivity_result(result) {
+            startup_doctor_entries.push(entry);
+            if ensure_state_directory(Path::new(&config.paths.state_dir)).is_ok() {
+                if let Err(write_error) = write_daemon_doctor(
+                    &config.paths.state_dir,
+                    &startup_doctor_entries,
+                    thala_daemon::container::doctor_entry(),
+                ) {
+                    eprintln!("UID 專屬性 doctor 寫入失敗：{write_error}");
+                }
+            }
+            return Err(error);
+        }
     }
     let deadlines = DaemonDeadlines::for_config(&config)?;
 
@@ -323,7 +462,7 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::platform::unix::install_daemon_shutdown_handlers(&ready_cleanup_path)?;
     #[cfg(windows)]
     thala_daemon::platform::windows::install_daemon_shutdown_handler(&ready_cleanup_path)?;
-    let (trust_mode, isolation_ready) = trust_mode(&config);
+    let (trust_mode, isolation_ready) = trust_mode(&config)?;
     if trust_mode == TrustMode::Observe {
         eprintln!("{} warn 多 UID 未啟用，未派工", unix_now());
     }
@@ -333,8 +472,7 @@ fn run_daemon() -> io::Result<()> {
             | thala_domain::release::VolumeSetVerdict::ResumeInit { .. }
     );
     check_database_ownership(&config, trust_mode, allow_missing_database)?;
-    let local_core_executable = if config.deployment == thala_daemon::config::DeploymentKind::Local
-    {
+    let local_core_executable = if !config.seeds_builtin_release() {
         Some(
             std::env::current_exe()?
                 .parent()
@@ -433,6 +571,9 @@ fn run_daemon() -> io::Result<()> {
         &config,
         unix_now(),
     ));
+    if let Some(entry) = config.same_uid_doctor_entry(trust_mode.isolation()) {
+        startup_doctor_entries.push(entry);
+    }
     if let Some(entry) = config.concurrency_limits_doctor_entry() {
         startup_doctor_entries.push(entry);
     }
@@ -507,6 +648,41 @@ fn run_daemon() -> io::Result<()> {
     );
     wait_for_monitor(&config.paths.monitor_endpoint, &mut monitor)?;
 
+    #[cfg(unix)]
+    let mut consumer_monitor = if let Some(consumer) = &config.monitor_consumer {
+        let consumer_config = config.clone();
+        let consumer_stop = Arc::clone(&stop);
+        let consumer_record = consumer.clone();
+        let mut handle = Some(
+            thread::Builder::new()
+                .name("thala-monitor-consumer".to_owned())
+                .spawn(move || {
+                    thala_daemon::monitor::unix::serve_consumer(
+                        &consumer_record.endpoint,
+                        &consumer_config.paths.state_db,
+                        &consumer_config.paths.state_dir,
+                        &consumer_config.paths.runtime_root,
+                        consumer_config.core_uid,
+                        consumer_record.gid,
+                        consumer_stop,
+                    )
+                })?,
+        );
+        if let Err(error) = wait_for_monitor(&consumer.endpoint, &mut handle) {
+            stop.store(true, Ordering::Release);
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
+            if let Some(handle) = monitor.take() {
+                let _ = handle.join();
+            }
+            return Err(error);
+        }
+        handle
+    } else {
+        None
+    };
+
     let mut core_lock_observation = None;
     let mut core = if thala_daemon::release::owns_core(&connection)? {
         None
@@ -532,7 +708,7 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(2),
+            protocol: MonitorProtocolVersion(3),
             query: MonitorQuery::RuntimeStatus,
         },
     )
@@ -736,6 +912,9 @@ fn run_daemon() -> io::Result<()> {
                 &config,
                 unix_now(),
             ));
+            if let Some(entry) = config.same_uid_doctor_entry(trust_mode.isolation()) {
+                doctor_entries.push(entry);
+            }
             if let Some(entry) = config.concurrency_limits_doctor_entry() {
                 doctor_entries.push(entry);
             }
@@ -778,6 +957,12 @@ fn run_daemon() -> io::Result<()> {
         monitor
             .join()
             .map_err(|_| io::Error::other("monitor thread panicked"))??;
+    }
+    #[cfg(unix)]
+    if let Some(consumer) = consumer_monitor.take() {
+        consumer
+            .join()
+            .map_err(|_| io::Error::other("consumer monitor thread panicked"))??;
     }
     Ok(())
 }
@@ -1408,20 +1593,64 @@ fn process_identity_alive(identity: &ProcessIdentity) -> bool {
     process_start_time(identity.pid).is_ok_and(|start| start == identity.process_start_time)
 }
 
-fn trust_mode(config: &DaemonConfig) -> (TrustMode, bool) {
+fn uid_isolation_ready(config: &DaemonConfig) -> bool {
     #[cfg(target_os = "linux")]
-    if thala_daemon::platform::unix::is_root()
-        && config.core_uid.is_some()
-        && !config.persona_uids.is_empty()
-        && root_git_layout_valid(config)
     {
-        return (TrustMode::UidSeparated, true);
+        thala_daemon::platform::unix::is_root()
+            && config.core_uid.is_some()
+            && !config.persona_uids.is_empty()
+            && root_git_layout_valid(config)
     }
-    if config.same_uid_execution_enabled {
-        (TrustMode::SameUidOptIn, true)
-    } else {
-        (TrustMode::Observe, false)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = config;
+        false
     }
+}
+
+/// 信任模式。Container 部署的 UID 隔離不成立時不得退為同 UID（設計 §3.1、D-8），
+/// 即使 `same_uid_execution_enabled=true` 也拒絕啟動。
+fn trust_mode(config: &DaemonConfig) -> io::Result<(TrustMode, bool)> {
+    #[cfg(target_os = "linux")]
+    let is_root = thala_daemon::platform::unix::is_root();
+    #[cfg(not(target_os = "linux"))]
+    let is_root = false;
+    resolve_trust_mode(config, uid_isolation_ready(config), is_root)
+}
+
+fn resolve_trust_mode(
+    config: &DaemonConfig,
+    isolation_ready: bool,
+    is_root: bool,
+) -> io::Result<(TrustMode, bool)> {
+    if isolation_ready {
+        if config.deployment == thala_daemon::config::DeploymentKind::Local
+            && config.seeds_builtin_release()
+            && !config.uid_pools.values().any(|pool| !pool.is_empty())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "受管 Local 的 UID 隔離需要逐 job 租約，uid_pools 不可全部為空；請由非 root 帳號以同 UID 設定啟動",
+            ));
+        }
+        return Ok((TrustMode::UidSeparated, true));
+    }
+    if !config.same_uid_execution_enabled {
+        return Ok((TrustMode::Observe, false));
+    }
+    if config.deployment == thala_daemon::config::DeploymentKind::Container {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "容器部署的 UID 隔離條件不足（需 root、core_uid、persona_uids 與合格的 git 布局），拒絕啟動且不退為同 UID",
+        ));
+    }
+    if is_root {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "同 UID 模式不得以 root 執行；請由非 root 帳號以同 UID 設定啟動",
+        ));
+    }
+    Ok((TrustMode::SameUidOptIn, true))
 }
 
 #[cfg(target_os = "linux")]
@@ -2314,6 +2543,7 @@ fn drain_discovery(
         }
     }
     while let Some(mut record) = completed.front().cloned() {
+        let free_windows = thala_daemon::discovery::free_quota_windows(&record);
         if connection
             .path()
             .is_some_and(|path| thala_daemon::release::maintenance_requested(Path::new(path)))
@@ -2362,6 +2592,12 @@ fn drain_discovery(
             record.login_failure_valid_until_unix = merged.login_failure_valid_until_unix;
         }
         let harness = merged.harness;
+        preserve_discovery_login(
+            durable.get(&harness),
+            &mut merged,
+            &mut record,
+            thala_daemon::schedule::login_required_cleared(harness),
+        );
         if let Some(error) = refresh_error {
             errors.insert(harness, error);
         } else {
@@ -2369,6 +2605,18 @@ fn drain_discovery(
         }
         durable.insert(harness, merged);
         let error = errors.values().next().map(String::as_str);
+        for (models, windows) in &free_windows {
+            let mut group_record = record.clone();
+            group_record.available_models = models.clone();
+            thala_store::write::record_free_quota_windows(
+                connection,
+                &group_record,
+                windows,
+                unix_now(),
+                config.weekly_quota_ttl_secs,
+            )
+            .map_err(store_io)?;
+        }
         persist_discovery(
             &durable,
             connection,
@@ -2383,6 +2631,18 @@ fn drain_discovery(
         completed.pop_front();
     }
     Ok(())
+}
+
+fn preserve_discovery_login(
+    previous: Option<&thala_domain::agent::DiscoveryRecord>,
+    merged: &mut thala_domain::agent::DiscoveryRecord,
+    record: &mut thala_domain::agent::DiscoveryRecord,
+    cleared: bool,
+) {
+    thala_domain::agent::preserve_login_required(previous, merged, cleared);
+    record.login = merged.login;
+    record.unavailable_reason = merged.unavailable_reason;
+    record.login_failure_valid_until_unix = merged.login_failure_valid_until_unix;
 }
 
 fn merge_daemon_discovery(
@@ -2729,7 +2989,7 @@ fn spawn_core(
     instance: &str,
 ) -> io::Result<std::process::Child> {
     let current = std::env::current_exe()?;
-    let production_core = if config.deployment == thala_daemon::config::DeploymentKind::Container {
+    let production_core = if config.seeds_builtin_release() {
         Path::new(&config.paths.release_root).join("current/thala-core")
     } else {
         current.with_file_name(if cfg!(windows) {
@@ -2773,7 +3033,7 @@ fn spawn_core(
             instance,
         ]);
     }
-    if test_core.is_none() && config.deployment == thala_daemon::config::DeploymentKind::Container {
+    if test_core.is_none() && config.seeds_builtin_release() {
         command.args([
             "--daemon-protocol",
             &thala_daemon::release::DAEMON_PROTOCOL.to_string(),
@@ -2784,6 +3044,7 @@ fn spawn_core(
         command.env(key, value);
     }
     command.env("THALA_CONFIG", config_path);
+    thala_daemon::storage_fault::configure_core_run_dir(&mut command, config);
     #[cfg(unix)]
     if trust == TrustMode::UidSeparated {
         use std::os::unix::process::CommandExt;
@@ -2819,7 +3080,7 @@ fn wait_for_monitor(
     monitor: &mut Option<thread::JoinHandle<io::Result<()>>>,
 ) -> io::Result<()> {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::RuntimeStatus,
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -2921,11 +3182,15 @@ fn parse_crash_point(name: &str) -> Option<thala_daemon::crash_point::CrashPoint
         "wrapper_terminal_tmp_written" => C::WrapperTerminalTmpWritten,
         "launch_after_sqlite_launch" => C::LaunchAfterSqliteLaunch,
         "core_harvest_before_commit" => C::CoreHarvestBeforeCommit,
+        "core_harvest_after_commit" => C::CoreHarvestAfterCommit,
         "git_after_ref_update_before_result" => C::GitAfterRefUpdateBeforeResult,
         "core_candidate_accepted_before_ref_intent" => C::CoreCandidateAcceptedBeforeRefIntent,
         "worktree_after_ref_persisted_before_deleted" => C::WorktreeAfterRefPersistedBeforeDeleted,
         "worktree_after_deleted_before_remove" => C::WorktreeAfterDeletedBeforeRemove,
+        "core_dispatch_before_commit" => C::CoreDispatchBeforeCommit,
         "core_dispatch_after_commit" => C::CoreDispatchAfterCommit,
+        "core_authorization_restore_before_commit" => C::CoreAuthorizationRestoreBeforeCommit,
+        "core_authorization_restore_after_commit" => C::CoreAuthorizationRestoreAfterCommit,
         "core_init_before_commit" => C::CoreInitBeforeCommit,
         _ => return None,
     })
@@ -2945,6 +3210,123 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn discovery_refresh_error_preserves_login_after_missing_credentials_override() {
+        use thala_domain::agent::{
+            DiscoveryRecord, DiscoverySignalKind, HarnessKind, LoginState, SkillSupport,
+            UnavailableReasonKind,
+        };
+
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Copilot,
+        ] {
+            let mut previous = DiscoveryRecord {
+                harness,
+                unavailable_reason: None,
+                cli_present: true,
+                version: Some("1".into()),
+                available_models: vec![],
+                login: LoginState::LoggedIn,
+                quota_readable: false,
+                skill_support: SkillSupport::Unknown,
+                signals: std::collections::BTreeSet::from([
+                    DiscoverySignalKind::CliVersion,
+                    DiscoverySignalKind::LoginStatus,
+                ]),
+                observed_unix: 1000,
+                login_failure_valid_until_unix: None,
+            };
+            thala_domain::agent::mark_login_required(&mut previous, 1000);
+            let mut record = previous.clone();
+            record.unavailable_reason = None;
+            record.login = LoginState::LoggedIn;
+            record.signals = std::collections::BTreeSet::from([DiscoverySignalKind::LoginStatus]);
+            let (mut merged, error) =
+                super::merge_daemon_discovery(Some(&previous), record.clone(), 5000);
+            assert!(error.is_some());
+            // 模擬 refresh_error 且憑證來源缺檔時的覆寫。
+            merged.login = LoginState::LoggedOut;
+            merged.login_failure_valid_until_unix = Some(8600);
+            record.login = merged.login;
+            record.login_failure_valid_until_unix = merged.login_failure_valid_until_unix;
+            super::preserve_discovery_login(Some(&previous), &mut merged, &mut record, false);
+            for result in [&merged, &record] {
+                assert_eq!(result.login, LoginState::LoggedOut);
+                assert_eq!(
+                    result.unavailable_reason,
+                    Some(UnavailableReasonKind::LoginRequired)
+                );
+                assert_eq!(result.login_failure_valid_until_unix, None);
+            }
+        }
+    }
+    #[test]
+    fn discovery_preserves_login_after_overrides_and_syncs_record() {
+        use thala_domain::agent::{HarnessKind, LoginState};
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Copilot,
+            HarnessKind::Pi,
+        ] {
+            let mut previous = thala_domain::agent::DiscoveryRecord {
+                harness,
+                unavailable_reason: None,
+                cli_present: true,
+                version: Some("1".into()),
+                available_models: vec![],
+                login: LoginState::LoggedIn,
+                quota_readable: false,
+                skill_support: thala_domain::agent::SkillSupport::Unknown,
+                signals: std::collections::BTreeSet::from([
+                    thala_domain::agent::DiscoverySignalKind::CliVersion,
+                    thala_domain::agent::DiscoverySignalKind::LoginStatus,
+                ]),
+                observed_unix: 1000,
+                login_failure_valid_until_unix: None,
+            };
+            if harness == HarnessKind::Pi {
+                previous.login = LoginState::LoggedOut;
+                previous.login_failure_valid_until_unix = Some(4600);
+            } else {
+                thala_domain::agent::mark_login_required(&mut previous, 1000);
+            }
+            for cleared in [false, true] {
+                for override_logout in [false, true] {
+                    let mut fresh = previous.clone();
+                    fresh.unavailable_reason = None;
+                    fresh.login_failure_valid_until_unix = None;
+                    fresh.login = LoginState::LoggedIn;
+                    let (mut merged, _) =
+                        super::merge_daemon_discovery(Some(&previous), fresh.clone(), 5000);
+                    if override_logout {
+                        merged.login = LoginState::LoggedOut;
+                        merged.login_failure_valid_until_unix = Some(8600);
+                    }
+                    super::preserve_discovery_login(
+                        Some(&previous),
+                        &mut merged,
+                        &mut fresh,
+                        cleared,
+                    );
+                    assert_eq!(fresh.login, merged.login);
+                    assert_eq!(fresh.unavailable_reason, merged.unavailable_reason);
+                    assert_eq!(
+                        fresh.login_failure_valid_until_unix,
+                        merged.login_failure_valid_until_unix
+                    );
+                    assert_eq!(
+                        thala_domain::agent::is_login_required(&merged),
+                        harness != HarnessKind::Pi && !cleared
+                    );
+                }
+            }
+        }
+    }
     use super::{
         acquire_daemon_lock, merge_daemon_discovery, monitor_endpoint_for_windows,
         normalize_monitor_endpoint, open_lock_file, parse_crash_point, runtime_epoch_from,
@@ -3002,6 +3384,33 @@ mod tests {
     }
 
     #[test]
+    fn local_root_personas_require_core_uid_before_initialization() {
+        use thala_daemon::config::DeploymentKind::{Container, Local};
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = periodic_config(directory.path());
+        config.deployment = Local;
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (23001, 23001));
+        for managed in [false, true] {
+            config.managed_release = managed;
+            let error = super::validate_local_core_uid(&config, true).unwrap_err();
+            assert!(error.to_string().contains("core_uid"));
+        }
+        assert!(super::validate_local_core_uid(&config, false).is_ok());
+        config.core_uid = Some((23002, 23002));
+        assert!(super::validate_local_core_uid(&config, true).is_ok());
+        config.core_uid = None;
+        config.persona_uids.clear();
+        assert!(super::validate_local_core_uid(&config, true).is_ok());
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (23001, 23001));
+        config.deployment = Container;
+        assert!(super::validate_local_core_uid(&config, true).is_ok());
+    }
+
+    #[test]
     fn wp11_copilot_harness_string_bin_env_resolves() {
         let directory = tempfile::tempdir().unwrap();
         let executable = directory.path().join("copilot-bin");
@@ -3052,6 +3461,308 @@ mod tests {
             "credential_poll_secs": 1, "discovery_interval_secs": 600
         }))
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_quota_drain_persists_observations_and_preserves_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        use thala_domain::agent::HarnessCommandKind;
+        use thala_domain::resource::AvailabilityDecision;
+        let _guard = DISCOVERY_SCHEDULE_TEST_LOCK.lock().unwrap();
+        for initially_successful in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let mut config = periodic_config(root);
+            config
+                .inherited_env
+                .insert("PATH".into(), "/usr/bin:/bin".into());
+            let mut table = thala_daemon::agents::load_harness_command_table(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/harness/copilot.json"
+            ))
+            .unwrap();
+            table.commands.insert(
+                HarnessCommandKind::FreeQuota,
+                vec![thala_daemon::agents::copilot::COPILOT_QUOTA_URL.into()],
+            );
+            config.harness_tables = vec![table];
+            let source = std::path::Path::new(&config.paths.credential_source_dir).join("copilot");
+            fs::create_dir_all(&source).unwrap();
+            fs::write(source.join("token"), "synthetic-token").unwrap();
+            thala_daemon::cred::sync_config(&config).unwrap();
+            let copilot = root.join("copilot-cli");
+            fs::write(&copilot, "#!/bin/sh\necho 'copilot 1.0'\n").unwrap();
+            fs::set_permissions(&copilot, fs::Permissions::from_mode(0o755)).unwrap();
+            config
+                .harness_executables
+                .insert(HarnessKind::Copilot, copilot.to_string_lossy().into_owned());
+            let curl = root.join("curl-fake");
+            config
+                .toolchain_executables
+                .insert("curl".into(), curl.to_string_lossy().into_owned());
+            let response = root.join("response");
+            fs::write(
+                &response,
+                include_str!("../../tests/fixtures/copilot-quota-user.json")
+                    .replace("2027-01-01", "2099-01-01"),
+            )
+            .unwrap();
+            let connection = thala_store::connection::open_path(&root.join("state.db")).unwrap();
+            let mut records = BTreeMap::new();
+            let mut pending = BTreeSet::new();
+            let mut errors = BTreeMap::new();
+            let mut completed = std::collections::VecDeque::new();
+            for round in 0..2 {
+                let success = initially_successful && round == 0;
+                fs::write(
+                    &curl,
+                    if success {
+                        format!("#!/bin/sh\ncat '{}'\n", response.display())
+                    } else {
+                        "#!/bin/sh\nexit 22\n".into()
+                    },
+                )
+                .unwrap();
+                fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+                config.paths.job_tmp_root = root
+                    .join(format!("tmp-{round}"))
+                    .to_string_lossy()
+                    .into_owned();
+                let mut receivers =
+                    vec![
+                        super::queue_daemon_discovery(&config, config.harness_tables.clone())
+                            .unwrap(),
+                    ];
+                thala_daemon::schedule::discovery_queued(HarnessKind::Copilot);
+                pending.insert(HarnessKind::Copilot);
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !pending.is_empty() {
+                    super::drain_discovery(
+                        &mut receivers,
+                        &mut completed,
+                        &mut pending,
+                        &mut records,
+                        &mut errors,
+                        &connection,
+                        &config,
+                        None,
+                    )
+                    .unwrap();
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(errors.is_empty());
+                let status =
+                    thala_store::facts::load_runtime_status(&connection, super::unix_now())
+                        .unwrap();
+                let agents: Vec<_> = status
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.subscription == "copilot")
+                    .collect();
+                assert_eq!(agents.len(), 2);
+                for agent in agents {
+                    assert_eq!(
+                        agent.decision,
+                        if initially_successful {
+                            AvailabilityDecision::SkipToNext
+                        } else {
+                            AvailabilityDecision::AvailableQuotaUnknown
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_quota_agy_drain_writes_each_group_with_its_models() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        use thala_domain::agent::HarnessCommandKind;
+        use thala_domain::resource::{AvailabilityDecision, QuotaSourceKind};
+        let _guard = DISCOVERY_SCHEDULE_TEST_LOCK.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut config = periodic_config(root);
+        config
+            .inherited_env
+            .insert("PATH".into(), "/usr/bin:/bin".into());
+        config.weekly_quota_ttl_secs = 30000;
+        let mut table = thala_daemon::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/agy.json"
+        ))
+        .unwrap();
+        table.models = [
+            "gemini-4-neon-high",
+            "gemini-4-hydrogen-high",
+            "claude-opus-5-5",
+            "other-model",
+        ]
+        .map(String::from)
+        .to_vec();
+        table.commands.insert(
+            HarnessCommandKind::FreeQuota,
+            vec![thala_daemon::agents::agy::AGY_USAGE_COMMAND.into()],
+        );
+        config.harness_tables = vec![table];
+        let source = std::path::Path::new(&config.paths.credential_source_dir)
+            .join(".gemini/antigravity-cli");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("antigravity-oauth-token"), "synthetic-login").unwrap();
+        thala_daemon::cred::sync_config(&config).unwrap();
+        let agy = root.join("agy-cli");
+        config
+            .harness_executables
+            .insert(HarnessKind::Agy, agy.to_string_lossy().into_owned());
+        let usage = |five_hour_reset: &str| {
+            let mut value: serde_json::Value =
+                serde_json::from_str(include_str!("../../tests/fixtures/agy-usage.json")).unwrap();
+            let groups = &mut value["command"]["data"]["groups"];
+            groups[0]["buckets"][0]["remaining_fraction"] = serde_json::json!(0.05);
+            groups[0]["buckets"][0]["reset_time"] = serde_json::json!("2099-01-01T00:00:00Z");
+            groups[0]["buckets"][1]["reset_time"] = serde_json::json!(five_hour_reset);
+            groups[1]["buckets"][0]["remaining_fraction"] = serde_json::json!(0.5);
+            groups[1]["buckets"][0]["reset_time"] = serde_json::json!("2099-01-02T00:00:00Z");
+            groups[1]["buckets"][1]["remaining_fraction"] = serde_json::json!(0);
+            groups[1]["buckets"][1]["reset_time"] = serde_json::json!("2099-01-01T05:00:00Z");
+            value.to_string()
+        };
+        let connection = thala_store::connection::open_path(&root.join("state.db")).unwrap();
+        let mut records = BTreeMap::new();
+        let mut errors = BTreeMap::new();
+        let mut completed = std::collections::VecDeque::new();
+        let quota_rows = |connection: &rusqlite::Connection| -> i64 {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM snapshots WHERE kind = 'quota'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let mut row_counts = Vec::new();
+        for (round, reset) in ["2099-01-01T01:00:00Z", "2099-01-01T01:30:00Z"]
+            .into_iter()
+            .enumerate()
+        {
+            let response = root.join(format!("usage-{round}.json"));
+            fs::write(&response, usage(reset)).unwrap();
+            let script = root.join(format!("agy-script-{round}"));
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'agy 1.0'; exit 0; fi\ncat '{}'\n",
+                    response.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            config
+                .harness_executables
+                .insert(HarnessKind::Agy, script.to_string_lossy().into_owned());
+            config.paths.job_tmp_root = root
+                .join(format!("tmp-{round}"))
+                .to_string_lossy()
+                .into_owned();
+            let mut receivers =
+                vec![
+                    super::queue_daemon_discovery(&config, config.harness_tables.clone()).unwrap(),
+                ];
+            thala_daemon::schedule::discovery_queued(HarnessKind::Agy);
+            let mut pending = BTreeSet::from([HarnessKind::Agy]);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !pending.is_empty() {
+                super::drain_discovery(
+                    &mut receivers,
+                    &mut completed,
+                    &mut pending,
+                    &mut records,
+                    &mut errors,
+                    &connection,
+                    &config,
+                    None,
+                )
+                .unwrap();
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            row_counts.push(quota_rows(&connection));
+        }
+        assert_eq!(
+            row_counts[0], row_counts[1],
+            "未使用視窗的重置時間不得新增快照"
+        );
+        let status =
+            thala_store::facts::load_runtime_status(&connection, super::unix_now()).unwrap();
+        let decision = |model: &str| {
+            status
+                .agents
+                .iter()
+                .find(|agent| agent.agent_model.model == model)
+                .unwrap()
+                .decision
+                .clone()
+        };
+        assert_eq!(
+            [
+                "gemini-4-neon-high",
+                "gemini-4-hydrogen-high",
+                "claude-opus-5-5",
+                "other-model"
+            ]
+            .map(decision),
+            [
+                AvailabilityDecision::SkipToNext,
+                AvailabilityDecision::SkipToNext,
+                AvailabilityDecision::TemporarilyUnavailable,
+                AvailabilityDecision::AvailableQuotaUnknown,
+            ]
+        );
+        let source_of = |model: &str| {
+            status
+                .subscription_quotas
+                .iter()
+                .find(|view| {
+                    view.agent_model
+                        .as_ref()
+                        .is_some_and(|agent| agent.model == model)
+                })
+                .unwrap()
+                .source
+        };
+        assert_eq!(
+            source_of("gemini-4-neon-high"),
+            Some(QuotaSourceKind::FreeCommand)
+        );
+        assert_eq!(
+            source_of("gemini-4-hydrogen-high"),
+            Some(QuotaSourceKind::FreeCommand)
+        );
+        assert_eq!(
+            source_of("claude-opus-5-5"),
+            Some(QuotaSourceKind::FreeCommand)
+        );
+        assert_eq!(source_of("other-model"), None);
+        let body: String = connection
+            .query_row(
+                "SELECT body_json FROM snapshots WHERE kind = 'quota' \
+                 AND json_extract(body_json, '$.quota.agent_model.model') = 'claude-opus-5-5' \
+                 ORDER BY observed_seq DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let quota: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let quota = &quota["quota"];
+        assert_eq!(
+            quota["valid_until_unix"].as_u64().unwrap(),
+            quota["weekly_observed_unix"].as_u64().unwrap() + 30000
+        );
     }
 
     #[cfg(unix)]
@@ -4339,6 +5050,239 @@ esac
     }
 
     #[test]
+    fn m6_a3_3_container_never_falls_back_to_same_uid() {
+        use thala_daemon::config::DeploymentKind::{Container, Local};
+        let directory = tempfile::tempdir().unwrap();
+        let paths = thala_daemon::config::runtime_paths_from(directory.path(), directory.path());
+        let config_for = |deployment: &str, same_uid: bool| -> thala_daemon::config::DaemonConfig {
+            serde_json::from_value(
+                serde_json::json!({"paths": paths, "repo_dir": directory.path(),
+                "harness_tables": [], "persona_uids": {}, "core_uid": null,
+                "same_uid_execution_enabled": same_uid,
+                "discovery_concurrency": 1, "launch_quota_max_age_secs": 1,
+                "job_timeout_secs": {}, "gate_timeout_secs": 1, "straggler_grace_secs": 1,
+                "kill_grace_secs": 1, "retention_secs": 1, "tick_interval_ms": 10,
+                "worktree_capacity": 1, "job_git_identity": ["Test", "test@example.invalid"],
+                "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {},
+                "deployment": deployment}),
+            )
+            .unwrap()
+        };
+        // Container 且隔離不成立：same_uid=true 也拒絕，不退為同 UID。
+        let container = config_for("container", true);
+        assert_eq!(container.deployment, Container);
+        let error = super::resolve_trust_mode(&container, false, false).unwrap_err();
+        assert!(error.to_string().contains("不退為同 UID"), "{error}");
+        // Container 且隔離成立：行為不變。
+        assert_eq!(
+            super::resolve_trust_mode(&container, true, false).unwrap(),
+            (super::TrustMode::UidSeparated, true)
+        );
+        // Container 未啟用同 UID：維持 Observe。
+        assert_eq!(
+            super::resolve_trust_mode(&config_for("container", false), false, false).unwrap(),
+            (super::TrustMode::Observe, false)
+        );
+        // Local：行為不變。
+        let local = config_for("local", true);
+        assert_eq!(local.deployment, Local);
+        assert_eq!(
+            super::resolve_trust_mode(&local, false, false).unwrap(),
+            (super::TrustMode::SameUidOptIn, true)
+        );
+        assert_eq!(
+            super::resolve_trust_mode(&config_for("local", false), false, false).unwrap(),
+            (super::TrustMode::Observe, false)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_uid_exclusivity_applicability() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = thala_daemon::config::runtime_paths_from(directory.path(), directory.path());
+        let base = serde_json::json!({
+            "paths": paths, "repo_dir": directory.path(), "harness_tables": [],
+            "persona_uids": {"builder": [23001, 23004]}, "core_uid": [23003, 23003],
+            "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 1, "job_timeout_secs": {}, "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1, "kill_grace_secs": 1, "retention_secs": 1,
+            "tick_interval_ms": 10, "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {}, "deployment": "local",
+            "managed_release": true
+        });
+        let check = |value, root| {
+            let config = serde_json::from_value(value).unwrap();
+            super::needs_startup_uid_exclusivity(&config, root)
+        };
+        assert!(check(base.clone(), true));
+        assert!(!check(base.clone(), false));
+        for (key, value) in [
+            ("deployment", serde_json::json!("container")),
+            ("managed_release", serde_json::json!(false)),
+            ("persona_uids", serde_json::json!({})),
+            ("core_uid", serde_json::Value::Null),
+        ] {
+            let mut modified = base.clone();
+            modified[key] = value;
+            assert!(!check(modified.clone(), true));
+            assert!(!check(modified, false));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_uid_exclusivity_verdicts() {
+        use thala_daemon::deployment::{
+            CollisionRecord, ExclusivityVerdict, IncompleteReason, InventorySourceKind,
+            ResourceKind, ResourceRecord, UnprovenRecord,
+        };
+        assert!(super::startup_uid_exclusivity_result(Ok(ExclusivityVerdict::Exclusive)).is_ok());
+        let collisions = (0..7)
+            .map(|i| CollisionRecord {
+                source: InventorySourceKind::Nss,
+                resource: ResourceRecord::new(ResourceKind::Uid(i), format!("label-{i}"), false),
+            })
+            .collect();
+        let (entry, error) =
+            super::startup_uid_exclusivity_result(Ok(ExclusivityVerdict::Collision {
+                collisions,
+                unproven: vec![],
+            }))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("UID 專屬性"));
+        assert!(entry.detail.contains("帳號"));
+        assert!(entry.detail.contains("label-4"));
+        assert!(!entry.detail.contains("label-5"));
+        let (entry, error) =
+            super::startup_uid_exclusivity_result(Ok(ExclusivityVerdict::Unproven {
+                unproven: vec![
+                    UnprovenRecord {
+                        source: InventorySourceKind::Processes,
+                        reason: IncompleteReason::Timeout,
+                    },
+                    UnprovenRecord {
+                        source: InventorySourceKind::Containers,
+                        reason: IncompleteReason::PermissionDenied,
+                    },
+                ],
+            }))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(entry.detail.contains("程序") && entry.detail.contains("Timeout"));
+        assert!(entry.detail.contains("容器對映") && entry.detail.contains("PermissionDenied"));
+        let (entry, error) = super::startup_uid_exclusivity_result(Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "設定原因",
+        )))
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(entry.detail.contains("設定原因"));
+        assert_eq!(
+            entry.kind,
+            thala_domain::projection::DoctorKind::UidSeparationUnavailable
+        );
+        assert!(entry.claim.is_none() && entry.job.is_none());
+    }
+
+    #[test]
+    fn managed_local_uid_isolation_requires_a_lease_pool() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = thala_daemon::config::runtime_paths_from(directory.path(), directory.path());
+        let base = serde_json::json!({
+            "paths": paths, "repo_dir": directory.path(), "harness_tables": [],
+            "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": true,
+            "discovery_concurrency": 1, "launch_quota_max_age_secs": 1,
+            "job_timeout_secs": {}, "gate_timeout_secs": 1, "straggler_grace_secs": 1,
+            "kill_grace_secs": 1, "retention_secs": 1, "tick_interval_ms": 10,
+            "worktree_capacity": 1, "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {},
+            "deployment": "local", "managed_release": true, "uid_pools": {}
+        });
+        let config_for = |value| -> thala_daemon::config::DaemonConfig {
+            serde_json::from_value(value).unwrap()
+        };
+        for pools in [
+            serde_json::json!({}),
+            serde_json::json!({"builder": [], "reviewer": []}),
+        ] {
+            let mut value = base.clone();
+            value["uid_pools"] = pools;
+            let error = super::resolve_trust_mode(&config_for(value), true, true).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            for expected in ["uid_pools", "受管", "逐 job 租約", "非 root", "同 UID"] {
+                assert!(error.to_string().contains(expected), "{error}");
+            }
+        }
+        let mut value = base.clone();
+        value["uid_pools"] = serde_json::json!({"builder": [[24000, 24000]], "reviewer": []});
+        assert_eq!(
+            super::resolve_trust_mode(&config_for(value), true, true).unwrap(),
+            (super::TrustMode::UidSeparated, true)
+        );
+        let mut value = base.clone();
+        value.as_object_mut().unwrap().remove("managed_release");
+        assert_eq!(
+            super::resolve_trust_mode(&config_for(value), true, true).unwrap(),
+            (super::TrustMode::UidSeparated, true)
+        );
+        let mut value = base.clone();
+        value["deployment"] = serde_json::json!("container");
+        assert_eq!(
+            super::resolve_trust_mode(&config_for(value), true, true).unwrap(),
+            (super::TrustMode::UidSeparated, true)
+        );
+        let config = config_for(base);
+        assert_eq!(
+            super::resolve_trust_mode(&config, false, false).unwrap(),
+            (super::TrustMode::SameUidOptIn, true)
+        );
+        let error = super::resolve_trust_mode(&config, false, true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("同 UID 模式不得以 root 執行"));
+        let mut config = config;
+        config.same_uid_execution_enabled = false;
+        assert_eq!(
+            super::resolve_trust_mode(&config, false, true).unwrap(),
+            (super::TrustMode::Observe, false)
+        );
+    }
+
+    #[test]
+    fn m6_local_root_same_uid_is_denied() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = thala_daemon::config::runtime_paths_from(directory.path(), directory.path());
+        let config: thala_daemon::config::DaemonConfig =
+            serde_json::from_value(serde_json::json!({
+                "paths": paths, "repo_dir": directory.path(), "harness_tables": [],
+                "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": true,
+                "discovery_concurrency": 1, "launch_quota_max_age_secs": 1,
+                "job_timeout_secs": {}, "gate_timeout_secs": 1, "straggler_grace_secs": 1,
+                "kill_grace_secs": 1, "retention_secs": 1, "tick_interval_ms": 10,
+                "worktree_capacity": 1, "job_git_identity": ["Test", "test@example.invalid"],
+                "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {},
+                "deployment": "local"
+            }))
+            .unwrap();
+        let error = super::resolve_trust_mode(&config, false, true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("同 UID 模式不得以 root 執行"));
+        assert!(error.to_string().contains("非 root 帳號"));
+        assert_eq!(
+            super::resolve_trust_mode(&config, true, true).unwrap(),
+            (super::TrustMode::UidSeparated, true)
+        );
+        let mut observe = config;
+        observe.same_uid_execution_enabled = false;
+        assert_eq!(
+            super::resolve_trust_mode(&observe, false, true).unwrap(),
+            (super::TrustMode::Observe, false)
+        );
+    }
+
+    #[test]
     fn s11_12_container_discovery_rejects_missing_null_root_and_shared_uid() {
         let directory = tempfile::tempdir().unwrap();
         let paths = thala_daemon::config::runtime_paths_from(directory.path(), directory.path());
@@ -4395,6 +5339,67 @@ esac
                 "tick_interval_ms": 10, "worktree_capacity": 1,
                 "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
                 "inherited_env": {}, "toolchain_executables": {}, "deployment": "container"
+            }))
+            .unwrap();
+        let release = root.join("releases/current");
+        fs::create_dir_all(&release).unwrap();
+        let executable = release.join("thala-core");
+        let observed = root.join("spawned-core");
+        fs::write(
+            &executable,
+            format!("#!/bin/sh\nprintf '%s' \"$0\" > '{}'\n", observed.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = super::spawn_core(
+            &config,
+            &root.join("daemon.json"),
+            super::TrustMode::SameUidOptIn,
+            "test-instance",
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            fs::read_to_string(&observed).unwrap(),
+            executable.to_string_lossy()
+        );
+        fs::remove_file(&executable).unwrap();
+        let error = super::spawn_core(
+            &config,
+            &root.join("daemon.json"),
+            super::TrustMode::SameUidOptIn,
+            "test-instance",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            error.to_string().contains(executable.to_str().unwrap()),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_spawns_selected_release_and_refuses_missing_current() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let config: thala_daemon::config::DaemonConfig =
+            serde_json::from_value(serde_json::json!({
+                "paths": {
+                    "state_dir": root, "state_db": root.join("state.db"),
+                    "runtime_root": root, "worktree_root": root, "isolation_root": root,
+                    "job_home_root": root, "skill_mount_root": root, "skills_root": root,
+                    "skill_cache_root": root, "credential_source_home": root,
+                    "monitor_endpoint": root.join("monitor"), "release_root": root.join("releases")
+                },
+                "repo_dir": root, "harness_tables": [], "persona_uids": {}, "core_uid": null,
+                "same_uid_execution_enabled": true, "discovery_concurrency": 1,
+                "launch_quota_max_age_secs": 1, "job_timeout_secs": {}, "gate_timeout_secs": 1,
+                "straggler_grace_secs": 1, "kill_grace_secs": 1, "retention_secs": 1,
+                "tick_interval_ms": 10, "worktree_capacity": 1,
+                "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+                "inherited_env": {}, "toolchain_executables": {}, "deployment": "local", "managed_release": true
             }))
             .unwrap();
         let release = root.join("releases/current");

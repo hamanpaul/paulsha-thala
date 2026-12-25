@@ -49,6 +49,22 @@ fn ensure_local_state(path: &Path, core: (u32, u32)) -> io::Result<()> {
 
 /// Startup step 4 (§5.2): retain the non-bare repository layout selected by O-24.
 pub fn ensure_missing(config: &DaemonConfig) -> io::Result<()> {
+    ensure_missing_with_owner(config, crate::db::managed_local_uid(config)?)
+}
+
+#[cfg(all(test, unix))]
+fn ensure_missing_with_root(config: &DaemonConfig, root: bool) -> io::Result<()> {
+    ensure_missing_with_owner(
+        config,
+        crate::db::managed_local_uid_with_root(config, root)?,
+    )
+}
+
+fn ensure_missing_with_owner(config: &DaemonConfig, owner: Option<(u32, u32)>) -> io::Result<()> {
+    if let Some(core) = owner {
+        ensure_managed_local_state(Path::new(&config.paths.state_dir), core)?;
+        return ensure_git_layout_with_objects(Path::new(&config.repo_dir), core, false);
+    }
     if config.deployment != DeploymentKind::Container {
         return Ok(());
     }
@@ -56,6 +72,11 @@ pub fn ensure_missing(config: &DaemonConfig) -> io::Result<()> {
         io::Error::new(io::ErrorKind::InvalidData, "container Core UID is required")
     })?;
     ensure_container_layout(config, core)
+}
+
+fn ensure_managed_local_state(state: &Path, core: (u32, u32)) -> io::Result<()> {
+    ensure_dir(state, Some(core), 0o700)?;
+    ensure_dir(&state.join("backups"), Some(core), 0o700)
 }
 
 fn ensure_container_layout(config: &DaemonConfig, core: (u32, u32)) -> io::Result<()> {
@@ -119,6 +140,14 @@ fn repair_root_owned_directory(path: &Path, core: (u32, u32), mode: u32) -> io::
 }
 
 fn ensure_git_layout(repo: &Path, core: (u32, u32)) -> io::Result<()> {
+    ensure_git_layout_with_objects(repo, core, true)
+}
+
+fn ensure_git_layout_with_objects(
+    repo: &Path,
+    core: (u32, u32),
+    shared_objects: bool,
+) -> io::Result<()> {
     let git_dir = repo.join(".git");
     match fs::symlink_metadata(&git_dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -144,7 +173,9 @@ fn ensure_git_layout(repo: &Path, core: (u32, u32)) -> io::Result<()> {
     }
 
     validate_git_layout(&git_dir, core, true)?;
-    ensure_shared_objects(&git_dir, core)?;
+    if shared_objects {
+        ensure_shared_objects(&git_dir, core)?;
+    }
     let worktrees = git_dir.join("worktrees");
     ensure_dir(&worktrees, Some(core), 0o755)?;
     let placeholder = worktrees.join(".keep");
@@ -625,6 +656,194 @@ fn layout_error(path: &Path, detail: &str) -> io::Error {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn managed_local_git_creates_worktrees_without_touching_objects() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = seeded_git_directory(&repo);
+        fs::remove_dir(git.join("worktrees")).unwrap();
+        let objects = git.join("objects");
+        fs::create_dir(&objects).unwrap();
+        let object = objects.join("object");
+        let loose = objects.join("loose");
+        fs::write(&object, b"object").unwrap();
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o777)).unwrap();
+        let state = root.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": crate::config::runtime_paths_from(root.path(), root.path()),
+            "repo_dir": repo, "harness_tables": [], "persona_uids": {},
+            "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600, "job_timeout_secs": {},
+            "gate_timeout_secs": 1, "straggler_grace_secs": 1, "kill_grace_secs": 1,
+            "retention_secs": 1, "tick_interval_ms": 10, "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {}, "deployment": "local", "managed_release": true
+        })).unwrap();
+        config.paths.state_dir = state.to_string_lossy().into_owned();
+        super::ensure_missing_with_owner(&config, Some(owner())).unwrap();
+        assert_eq!(mode_of(&git.join("worktrees")), 0o755);
+        assert!(git.join("worktrees/.keep/locked").is_file());
+        assert_eq!(mode_of(&object), 0o644);
+        assert_eq!(mode_of(&loose), 0o777);
+    }
+
+    #[test]
+    fn managed_local_git_rejects_invalid_metadata_without_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let git = seeded_git_directory(root.path());
+        let refs = git.join("refs");
+        fs::set_permissions(&refs, fs::Permissions::from_mode(0o775)).unwrap();
+        let error = super::ensure_git_layout_with_objects(root.path(), owner(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("refs") && error.contains("mode"));
+        assert_eq!(mode_of(&refs), 0o775);
+        fs::set_permissions(&refs, fs::Permissions::from_mode(0o755)).unwrap();
+        let config = git.join("config");
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        let error = super::ensure_git_layout_with_objects(root.path(), owner(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("config") && error.contains("regular file"));
+        assert!(fs::symlink_metadata(&config).unwrap().is_dir());
+        fs::remove_dir(&config).unwrap();
+        fs::write(&config, b"config").unwrap();
+        let wrong_owner = (owner().0.wrapping_add(1), owner().1);
+        let error = super::ensure_git_layout_with_objects(root.path(), wrong_owner, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(".git") && error.contains("owner"));
+        assert_eq!(fs::symlink_metadata(&git).unwrap().uid(), owner().0);
+    }
+
+    #[test]
+    fn managed_local_state_leaves_repository_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let objects = root.path().join("repo/.git/objects");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(root.path().join("repo")).unwrap();
+        seeded_git_directory(&root.path().join("repo"));
+        fs::create_dir(&objects).unwrap();
+        let object = objects.join("object");
+        fs::write(&object, b"object").unwrap();
+        let paths = [
+            objects.parent().unwrap(),
+            objects.as_path(),
+            object.as_path(),
+        ];
+        let before: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let metadata = fs::symlink_metadata(path).unwrap();
+                (
+                    metadata.mode(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.ino(),
+                )
+            })
+            .collect();
+        let mut config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": crate::config::runtime_paths_from(root.path(), root.path()),
+            "repo_dir": root.path().join("repo"),
+            "harness_tables": [], "persona_uids": {},
+            "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600, "job_timeout_secs": {},
+            "gate_timeout_secs": 1, "straggler_grace_secs": 1, "kill_grace_secs": 1,
+            "retention_secs": 1, "tick_interval_ms": 10, "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {},
+            "deployment": "local", "managed_release": true
+        }))
+        .unwrap();
+        config.paths.state_dir = state.to_string_lossy().into_owned();
+        config.core_uid = Some(owner());
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, owner());
+        super::ensure_missing_with_root(&config, true).unwrap();
+        assert_eq!(mode_of(&state.join("backups")), 0o700);
+        let after: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let metadata = fs::symlink_metadata(path).unwrap();
+                (
+                    metadata.mode(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.ino(),
+                )
+            })
+            .collect();
+        assert_eq!(before, after);
+        assert_eq!(fs::read(&object).unwrap(), b"object");
+    }
+
+    #[test]
+    fn managed_local_state_validates_without_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        super::ensure_managed_local_state(&state, owner()).unwrap();
+        super::ensure_managed_local_state(&state, owner()).unwrap();
+        let backups = state.join("backups");
+        assert_eq!(mode_of(&backups), 0o700);
+        fs::remove_dir(&backups).unwrap();
+        let target = root.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let before = fs::symlink_metadata(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &backups).unwrap();
+        let error = super::ensure_managed_local_state(&state, owner())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&backups.display().to_string()));
+        assert!(error.contains("real directory"));
+        assert!(fs::symlink_metadata(&backups)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::symlink_metadata(&target).unwrap().mode(), before.mode());
+        assert_eq!(fs::symlink_metadata(&target).unwrap().uid(), before.uid());
+        fs::remove_file(&backups).unwrap();
+        fs::write(&backups, b"data").unwrap();
+        let before = fs::symlink_metadata(&backups).unwrap();
+        assert!(super::ensure_managed_local_state(&state, owner())
+            .unwrap_err()
+            .to_string()
+            .contains(&backups.display().to_string()));
+        assert_eq!(
+            fs::symlink_metadata(&backups).unwrap().mode(),
+            before.mode()
+        );
+        assert_eq!(fs::symlink_metadata(&backups).unwrap().uid(), before.uid());
+        fs::remove_file(&backups).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::ensure_managed_local_state(&state, owner())
+            .unwrap_err()
+            .to_string()
+            .contains("mode"));
+        assert_eq!(mode_of(&state), 0o755);
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let before = fs::symlink_metadata(&state).unwrap();
+        assert!(
+            super::ensure_managed_local_state(&state, (owner().0.wrapping_add(1), owner().1))
+                .unwrap_err()
+                .to_string()
+                .contains("owner")
+        );
+        assert_eq!(fs::symlink_metadata(&state).unwrap().uid(), before.uid());
+        assert_eq!(mode_of(&state), 0o700);
+    }
+
     #[test]
     fn s11_6_missing_shared_pack_and_info_are_created() {
         let root = tempfile::tempdir().unwrap();
@@ -1137,5 +1356,152 @@ mod tests {
         assert!(status.success());
         assert!(git.join("worktrees").is_dir());
         validate_git_layout(&git, owner(), false).unwrap();
+    }
+}
+
+/// 唯讀檢查 objects，回傳檢查數與完整違規清單。
+#[cfg(unix)]
+pub(crate) fn inspect_object_store(
+    root: &Path,
+    core: (u32, u32),
+    container: bool,
+) -> io::Result<(usize, Vec<(String, String)>)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(root)?;
+    if !metadata.file_type().is_dir() {
+        return Err(layout_error(root, "objects 不是一般目錄"));
+    }
+    let mut pending = vec![root.to_path_buf()];
+    let mut checked = 0;
+    let mut violations = Vec::new();
+    while let Some(path) = pending.pop() {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if path != root && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if container && is_core_git_lock_file(&path, &metadata, core) {
+            continue;
+        }
+        checked += 1;
+        let kind = metadata.file_type();
+        let mode = metadata.mode() & 0o7777;
+        let reason = if !kind.is_dir() && !kind.is_file() {
+            Some("不是一般目錄或檔案")
+        } else if metadata.uid() != core.0 {
+            Some("擁有者不符")
+        } else if mode & 0o022 != 0 {
+            Some("群組或其他人可寫入")
+        } else if mode & 0o400 == 0 || (kind.is_dir() && mode & 0o100 == 0) {
+            Some("擁有者缺少讀取或目錄執行權限")
+        } else if container && mode & !(if kind.is_dir() { 0o2755 } else { 0o444 }) != 0 {
+            Some("超出容器權限範圍")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let relative = path.strip_prefix(root).expect("objects 子路徑");
+            violations.push((
+                if relative.as_os_str().is_empty() {
+                    ".".into()
+                } else {
+                    relative.to_string_lossy().into_owned()
+                },
+                reason.to_owned(),
+            ));
+        }
+        if kind.is_dir() {
+            let entries = match fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(error) if path != root && error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                match entry {
+                    Ok(entry) => pending.push(entry.path()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    violations.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((checked, violations))
+}
+
+#[cfg(all(test, unix))]
+mod post_install_facts_tests {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn object_store_distinguishes_deployments_and_lock_files() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let objects = root.path().join("objects");
+        fs::create_dir(&objects).unwrap();
+        let core = crate::platform::unix::current_uid_gid();
+        for (name, mode) in [
+            ("read", 0o444),
+            ("group", 0o440),
+            ("write", 0o644),
+            ("bad", 0o646),
+            ("active.lock", 0o644),
+        ] {
+            fs::write(objects.join(name), b"").unwrap();
+            fs::set_permissions(objects.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        fs::create_dir(objects.join("fanout")).unwrap();
+        fs::set_permissions(objects.join("fanout"), fs::Permissions::from_mode(0o2750)).unwrap();
+        let (_, local) = super::inspect_object_store(&objects, core, false).unwrap();
+        assert_eq!(
+            local.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(),
+            ["bad"]
+        );
+        let (_, container) = super::inspect_object_store(&objects, core, true).unwrap();
+        assert_eq!(
+            container.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(),
+            ["bad", "write"]
+        );
+        assert_eq!(
+            fs::metadata(objects.join("write"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+    }
+
+    #[test]
+    fn object_store_rejects_missing_or_symlink_root() {
+        let root = tempfile::tempdir().unwrap();
+        let objects = root.path().join("objects");
+        let core = crate::platform::unix::current_uid_gid();
+        assert!(super::inspect_object_store(&objects, core, false).is_err());
+        symlink(root.path(), &objects).unwrap();
+        assert!(super::inspect_object_store(&objects, core, false).is_err());
+    }
+
+    #[test]
+    fn object_store_reports_permissions_without_changing_them() {
+        let root = tempfile::tempdir().unwrap();
+        let objects = root.path().join("objects");
+        std::fs::create_dir(&objects).unwrap();
+        std::fs::write(objects.join("good"), b"").unwrap();
+        std::fs::set_permissions(objects.join("good"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        symlink("good", objects.join("link")).unwrap();
+        let core = crate::platform::unix::current_uid_gid();
+        let (_, violations) = super::inspect_object_store(&objects, core, false).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].0, "link");
+        assert_eq!(
+            std::fs::metadata(objects.join("good"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
     }
 }

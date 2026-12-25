@@ -1,0 +1,1 @@
+- 同 UID 設定停用主機連線取樣，並允許 owner 明確確認 Docker API 的 root 等效權限。

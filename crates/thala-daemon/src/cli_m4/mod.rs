@@ -14,9 +14,11 @@ pub mod drain;
 pub mod forge;
 pub mod health;
 pub mod intake;
+pub(crate) mod post_install_facts;
 pub mod release;
 pub mod restore;
 pub mod retention;
+pub(crate) mod retire_inventory;
 pub mod setup;
 pub mod volume;
 

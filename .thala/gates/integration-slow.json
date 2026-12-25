@@ -1,0 +1,15 @@
+{
+  "id": "integration-slow",
+  "revision": 1,
+  "how_to_execute": "cargo test --locked -p thala-daemon --features thala-daemon/test-support --no-fail-fast --test release --test github_refresh --test m5_trial_gate --test m5_fault_gate_scripts --test m5_rc_scripts -- lifecycle::c8_d lifecycle::image_ lifecycle::migration_retain_ lifecycle::s17c_ c6_subset_github_403_backoff_monitor_responsive x8_monitor_queries_never_call_forge m5_r105_f6_daemon_tick_lock_contention_keeps_dispatch_open m5_fault_gate_regressions_pass m5_wp18_e2e_regressions_all_green",
+  "required_environment": "runner=cargo-test",
+  "evidence_surfaces": [
+    "base",
+    "spec",
+    "integration_tree"
+  ],
+  "ship_required": true,
+  "implementation_paths": [
+    ".thala/gates/integration-slow.json"
+  ]
+}

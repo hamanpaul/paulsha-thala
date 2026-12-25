@@ -35,6 +35,67 @@ m5_codex_rc = importlib.util.module_from_spec(codex_spec)
 codex_spec.loader.exec_module(m5_codex_rc)
 
 
+class SchemaFallbackRegressions(unittest.TestCase):
+    def test_shell_schema_checks_fallback(self):
+        source = (ROOT / "docker/tests/wp4a1-deferred.sh").read_text()
+        blocks = re.findall(r"try:\n    target\s*=.*?assert db\.execute\([^\n]*schema_compat ORDER BY version[^\n]*", source, re.S)
+        self.assertEqual(len(blocks), 3)
+        with tempfile.TemporaryDirectory() as directory, sqlite3.connect(":memory:") as db:
+            db.execute("CREATE TABLE schema_compat (version INTEGER, min_reader INTEGER, min_writer INTEGER)")
+            db.executemany("INSERT INTO schema_compat VALUES (?, ?, ?)", [(5, 5, 5), (6, 6, 6)])
+            db.execute("PRAGMA user_version=6")
+            manifest = Path(directory) / "manifest.json"
+            for block in blocks:
+                block = block.replace('/opt/thala/builtin-release/manifest.json', str(manifest))
+                for contents in ('{"schema_version": 6}', '{"schema_version": "bad"}'):
+                    manifest.write_text(contents)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        exec(block, {"db": db, "json": json, "pathlib": __import__("pathlib")})
+                manifest.write_text('{"schema_version": 7}')
+                with self.assertRaises(AssertionError):
+                    exec(block, {"db": db, "json": json, "pathlib": __import__("pathlib")})
+
+    def test_daemon_build_info_fallback(self):
+        spec = importlib.util.spec_from_file_location("core_init", ROOT / "docker/tests/wp4a2-core-init.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as directory:
+            daemon = Path(directory) / "daemon"
+            daemon.write_text("#!/bin/sh\necho '{\"schema_contract\":{\"migration_target\":7}}'\n")
+            daemon.chmod(0o700)
+            self.assertEqual(module.daemon_target(daemon), 7)
+            daemon.unlink()
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertIsNone(module.daemon_target(daemon))
+            self.assertIn("一致性", output.getvalue())
+
+    def test_manifest_target_and_fallback(self):
+        spec = importlib.util.spec_from_file_location("wp14_schema", ROOT / "docker/tests/wp14.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as directory, sqlite3.connect(":memory:") as db:
+            manifest = Path(directory) / "manifest.json"
+            db.execute("CREATE TABLE schema_compat (version INTEGER, min_reader INTEGER, min_writer INTEGER)")
+            db.executemany("INSERT INTO schema_compat VALUES (?, ?, ?)", [(5, 5, 5), (6, 6, 6)])
+            db.execute("PRAGMA user_version=6")
+            manifest.write_text('{"schema_version": 6}')
+            module.assert_schema(db, manifest)
+            manifest.write_text('{"schema_version": 7}')
+            with self.assertRaises(AssertionError):
+                module.assert_schema(db, manifest)
+            for content in (None, '{"schema_version": "6"}', '{'):
+                if content is None:
+                    manifest.unlink()
+                else:
+                    manifest.write_text(content)
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    module.assert_schema(db, manifest)
+                self.assertIn("一致性", output.getvalue())
+            db.execute("DELETE FROM schema_compat WHERE version=5")
+            with self.assertRaises(AssertionError):
+                module.assert_schema(db, manifest)
+
+
 class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
     def run_generator(self, output, *flags):
         return subprocess.run(
@@ -65,6 +126,54 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertEqual(custom_config["forge"]["hourly_request_limit"], 7)
             self.assertEqual(custom_config["forge"]["periodic_secs"], 900)
 
+    def test_b0tier_default_capability_tiers_derive_from_scheduling_json(self):
+        policy = json.loads((ROOT / "config" / "scheduling.json").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            tiers = json.loads(output.read_text(encoding="utf-8"))["capability_tiers"]
+        self.assertEqual(tiers["revision"], policy["revision"])
+        self.assertEqual(
+            [(e["agent_model"], e["tier"], e["evidence_source"], e["evidence_revision"])
+             for e in tiers["entries"]],
+            [(m["agent_model"], m["tier"], m["evidence_source"], m["evidence_revision"])
+             for m in policy["models"]])
+
+    def test_b0tier_scheduling_policy_flag_changes_default_tiers(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            policy = Path(temp_dir) / "scheduling.json"
+            policy.write_text(json.dumps({"revision": "synthetic-r9", "models": [{
+                "agent_model": {"harness": "claude", "model": "claude-haiku-5-5"},
+                "tier": "tier2", "evidence_source": "owner_assignment",
+                "evidence_revision": "synthetic-e1", "personas": ["builder"]}]}), encoding="utf-8")
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(output, "--scheduling-policy", str(policy))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            tiers = json.loads(output.read_text(encoding="utf-8"))["capability_tiers"]
+        self.assertEqual(tiers, {"revision": "synthetic-r9", "entries": [{
+            "agent_model": {"harness": "claude", "model": "claude-haiku-5-5"},
+            "tier": "tier2", "evidence_source": "owner_assignment",
+            "evidence_revision": "synthetic-e1"}]})
+
+    def test_b0tier_measurement_input_overrides_capability_tiers_with_frozen_tier_set(self):
+        frozen = {"revision": "synthetic-frozen", "entries": [{
+            "agent_model": {"harness": "claude", "model": "claude-haiku-5-5"},
+            "tier": "tier1", "evidence_source": "owner_assignment",
+            "evidence_revision": "synthetic-frozen"}]}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data = Path(temp_dir) / "input.json"
+            data.write_text(json.dumps({"schema_version": 1, "tier_set": frozen, "required_routes": [
+                {"harness": "claude", "model": "claude-haiku-5-5"}]}), encoding="utf-8")
+            policy = Path(temp_dir) / "policy.json"
+            policy.write_text(json.dumps({"api_profiles": [], "api_budget_limits": []}), encoding="utf-8")
+            output = Path(temp_dir) / "daemon.json"
+            result = self.run_generator(
+                output, "--measurement-input", str(data), "--measurement-policy", str(policy))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(config["capability_tiers"], frozen)
+
     def test_m5_wp18_generate_config_forge_rejects_bad_slug(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "daemon.json"
@@ -80,8 +189,12 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(
                 hashlib.sha256(output.read_bytes()).hexdigest(),
-                # 納入 agy harness 派工與登入檔設定後的無旗標基準。
-                "ffe6db48646b93a1aaa255b443733ce1b0794161f90ef092db9bbb94b9307d50",
+                # 納入 agy 額度與限流 markers 及 paths.program_root 後的無旗標基準；A3-1 再加入 judgment_uid、judgment_proxy_uid；harness 表對齊正式設定（claude-opus-5-5、codex 模型階梯、mai-code-2、launch_argv）；capability_tiers 改由 config/scheduling.json（owner-2026-12-07-r1）推導。
+                # b0auth-a：codex、claude 新增 auth_required markers。
+                # a3harnesscfg-b：codex config_files 涵蓋 local。
+                # agy 403 與 copilot 停用訊息的分類已調整。
+                # gate_timeout_secs 依 owner 核准調整為 7200 秒。
+                "b39f4c6e077130c2004cd57be41a48dace5262091c9d49745ca74eae9e3937ea",
             )
             self.assertIsNone(json.loads(output.read_text(encoding="utf-8"))["forge"])
 
@@ -164,6 +277,18 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
                              ["a@example.invalid", "b@example.invalid"])
             self.assertEqual(config["repo_id"], "repo-1")
             self.assertNotIn("price_table_path", config)
+
+    def test_repo_id_components(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "config.json"
+            for value in ("owner/repo", "repo-1"):
+                result = self.run_generator(output, "--repo-id", value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(output.read_text())["repo_id"], value)
+            for value in ("a/b/c", "/a", "a/", "../b", "a b", ".", "..", "a/."):
+                result = self.run_generator(output, "--repo-id", value)
+                self.assertNotEqual(result.returncode, 0, value)
+                self.assertIn("invalid --repo-id", result.stderr)
 
     def test_m5_wp18_generate_config_t1_flags_reject_bad_input(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -729,6 +854,14 @@ class CodexRcRegressions(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    def test_fake_executor_rejects_missing_bind_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "missing"
+            runner = m5_codex_rc.FakeExecutor()
+            with self.assertRaises(m5_codex_rc.DriverFailure):
+                runner.run(["docker", "run", "--mount",
+                            f"type=bind,src={source},dst=/fixture", "fixture"])
+
     def test_m5_wp18_codex_rc_host_root_not_under_out(self):
         module = self._load_codex_rc("m5_codex_rc_hostroot_test")
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1268,9 +1401,7 @@ class Int14ReadySchemaRegressions(unittest.TestCase):
 
     容器啟動後的等待只看 stdout 是否為 READY。argparse 若拒絕 int14-ready，
     探針根本不會讀 state.db，120 秒內沒有任何 READY，stderr 又被等待迴圈收掉。
-    真正的初始化契約是 PRAGMA user_version=6，以及 schema_compat 恰好
-    (5,5,5)、(6,6,6) 兩列（0005 與 0006 各一列，與 user_version 同一交易提交）。
-    只數 version=6 會把半套或更新的 schema 誤判成已就緒。
+    初始化完成時版本與 image 自報目標一致，且相容版本連續。
     """
 
     def module(self):
@@ -1310,38 +1441,44 @@ class Int14ReadySchemaRegressions(unittest.TestCase):
         self.assertIn("container root", result.stderr)
         self.assertNotEqual(result.returncode, 0)
 
-    def test_m5_wp18_int14_ready_requires_user_version_6_and_both_schema_rows(self):
+    def test_int14_schema_targets_and_manifest(self):
         github = self.module()
-        self.assertEqual(github.INT14_SCHEMA_ROWS, ((5, 5, 5), (6, 6, 6)))
-        with tempfile.TemporaryDirectory(prefix="m5-int14-ready-") as temp:
-            missing = Path(temp) / "missing.db"
-            self.assertEqual(github.read_int14_schema_status(missing), "WAIT")
-            self.assertFalse(missing.exists())
-
+        with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "state.db"
+            manifest = Path(temp) / "manifest.json"
+            manifest.write_text('{"schema_version": 6}')
+            missing = Path(temp) / "missing.db"
+            self.assertEqual(github.read_int14_schema_status(missing, manifest), "WAIT")
+            self.assertFalse(missing.exists())
             connection = sqlite3.connect(path)
-            self.assertEqual(github.int14_schema_status(connection), "WAIT")
+            self.assertEqual(github.int14_schema_status(connection, 6), "WAIT")
+            connection.execute("CREATE TABLE schema_compat (version INTEGER, min_reader INTEGER, min_writer INTEGER)")
+            connection.execute("INSERT INTO schema_compat VALUES (6, 6, 6)")
             connection.execute("PRAGMA user_version=6")
-            connection.execute(
-                "CREATE TABLE schema_compat ("
-                "version INTEGER PRIMARY KEY, min_reader INTEGER NOT NULL, "
-                "min_writer INTEGER NOT NULL)")
-            connection.execute(
-                "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (6, 6, 6)")
-            self.assertEqual(github.int14_schema_status(connection), "WAIT")
-            connection.execute(
-                "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (5, 5, 5)")
-            self.assertEqual(github.int14_schema_status(connection), "READY")
+            self.assertEqual(github.int14_schema_status(connection, 6), "WAIT")
+            connection.execute("INSERT INTO schema_compat VALUES (5, 5, 5)")
+            self.assertEqual(github.int14_schema_status(connection, 6), "READY")
+            connection.commit()
+            self.assertEqual(github.read_int14_schema_status(path, manifest), "READY")
             connection.execute("PRAGMA user_version=5")
-            self.assertEqual(github.int14_schema_status(connection), "WAIT")
+            self.assertEqual(github.int14_schema_status(connection, 6), "WAIT")
             connection.execute("PRAGMA user_version=6")
-            connection.execute(
-                "INSERT INTO schema_compat(version, min_reader, min_writer) VALUES (7, 7, 7)")
-            self.assertEqual(github.int14_schema_status(connection), "WAIT")
-            connection.execute("DELETE FROM schema_compat WHERE version=7")
+            self.assertEqual(github.int14_schema_status(connection, 7), "WAIT")
+            connection.execute("INSERT INTO schema_compat VALUES (7, 7, 7)")
+            self.assertEqual(github.int14_schema_status(connection, 6), "WAIT")
+            connection.execute("PRAGMA user_version=7")
+            self.assertEqual(github.int14_schema_status(connection, 7), "READY")
+            connection.execute("DELETE FROM schema_compat WHERE version=6")
+            self.assertEqual(github.int14_schema_status(connection, 7), "WAIT")
+            connection.execute("INSERT INTO schema_compat VALUES (6, 6, 6)")
             connection.commit()
             connection.close()
-            self.assertEqual(github.read_int14_schema_status(path), "READY")
+            manifest.write_text('{"schema_version": 7}')
+            self.assertEqual(github.read_int14_schema_status(path, manifest), "READY")
+            manifest.unlink()
+            self.assertEqual(github.read_int14_schema_status(path, manifest), "WAIT")
+            manifest.write_text('{"schema_version": "7"}')
+            self.assertEqual(github.read_int14_schema_status(path, manifest), "WAIT")
 
     def test_m5_wp18_int14_ready_timeout_keeps_probe_status(self):
         github = self.module()
@@ -1451,6 +1588,7 @@ elif args[0]=='inspect':
         print('sha256:' + ('9' if os.environ.get('PIN_FAULT')=='runtime-id' else '1') * 64); sys.exit(0)
     print('true' if 'Running' in fmt else 'run' if 'installer-run' in fmt else 'runtime')
 elif args[0]=='volume': print('run')
+elif args[0]=='run' and '--entrypoint' in args and args[args.index('--entrypoint')+1]=='/opt/thala/bin/thala-daemon' and '--build-info' in args: print('{"daemon_protocol":1,"monitor_wire":1,"schema_contract":{"range":{"readable_min":1,"readable_max":9,"writable_min":1,"writable_max":9},"migration_target":9}}')
 elif args[0]=='run': print('{}')
 ''')
                     docker.chmod(0o755)

@@ -1,0 +1,1 @@
+- 新增 Git ref 觀察及以舊 OID 條件刪除的 adapter 基礎介面。

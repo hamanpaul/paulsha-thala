@@ -26,18 +26,32 @@ U64_MAX = 0xFFFFFFFFFFFFFFFF
 CODEX_CONTAINER_SANDBOX = "danger-full-access"
 
 
-# m5-owner-63/-69: Tier3 remains reviewer-only. Codex luna is Tier2 only after
-# WP18 RC acceptance is registered (replaces m5-owner-62 exclusion).
-TIER_TABLE_REVISION = "m5-owner-63"
-CODEX_TIER_TABLE_REVISION = "m5-owner-69"
+SCHEDULING_POLICY_NAME = "scheduling.json"
 
 
-def tier_entry(harness, model, tier, revision=TIER_TABLE_REVISION):
+def default_scheduling_policy_path():
+    """倉庫內為 ../config/scheduling.json；image 內與腳本同目錄。"""
+    here = pathlib.Path(__file__).resolve().parent
+    for candidate in (here.parent / "config" / SCHEDULING_POLICY_NAME, here / SCHEDULING_POLICY_NAME):
+        if candidate.is_file():
+            return candidate
+    return here.parent / "config" / SCHEDULING_POLICY_NAME
+
+
+def derive_capability_tiers(path):
+    """tier 與角色只以 scheduling.json 為準；預設 capability_tiers 由其 models 推導。"""
+    policy = json.loads(path.read_text(encoding="utf-8"))
     return {
-        "agent_model": {"harness": harness, "model": model},
-        "tier": tier,
-        "evidence_source": "owner_assignment",
-        "evidence_revision": revision,
+        "revision": policy["revision"],
+        "entries": [
+            {
+                "agent_model": dict(m["agent_model"]),
+                "tier": m["tier"],
+                "evidence_source": m["evidence_source"],
+                "evidence_revision": m["evidence_revision"],
+            }
+            for m in policy["models"]
+        ],
     }
 
 
@@ -179,6 +193,7 @@ COPILOT_ENABLE_HELP = (
     "F-COP8 通過後 T1 凍結才可用 route_version=full。未給則維持出貨表停派。"
     "discovery 回 owner_disabled 時 eligibility 與 launch recheck 仍拒派（F-COP2）。"
     "出貨表本身不變。"
+    "啟用時宣告 Copilot 免費額度查詢端點。"
 )
 
 PI_ENABLE_HELP = (
@@ -195,7 +210,8 @@ def container_harness_table(table, codex_accepted=False, copilot_enabled=False, 
         if not copilot_enabled:
             return table
         pointer = table.get("identity_pointer") or COPILOT_IDENTITY_POINTER
-        return {**table, "dispatch_enabled": True, "identity_pointer": pointer}
+        commands = {**table["commands"], "free_quota": ["https://api.github.com/copilot_internal/user"]}
+        return {**table, "dispatch_enabled": True, "identity_pointer": pointer, "commands": commands}
     if harness == "pi":
         return {**table, "dispatch_enabled": True} if pi_enabled else table
     if harness != "codex":
@@ -227,12 +243,23 @@ def main() -> int:
     parser.add_argument("--measurement-input", type=pathlib.Path, help="typed frozen measurement input")
     parser.add_argument("--measurement-policy", type=pathlib.Path, help="complete non-secret API profiles and budgets")
     parser.add_argument("--codex-acceptance", type=pathlib.Path)
+    parser.add_argument("--scheduling-policy", type=pathlib.Path, default=default_scheduling_policy_path(), help="預設 capability_tiers 的推導來源")
     parser.add_argument("--copilot-enable", action="store_true", help=COPILOT_ENABLE_HELP)
     parser.add_argument("--pi-enable", action="store_true", help=PI_ENABLE_HELP)
     parser.add_argument("--egress-allowlist", type=pathlib.Path, metavar="FILE")
     parser.add_argument("--concurrency-limits", type=pathlib.Path, metavar="FILE")
     parser.add_argument("--owner-git-identity", action="append", default=[], metavar="EMAIL")
     parser.add_argument("--repo-id", default="", metavar="ID")
+    # m6 A2-1：路徑一律由這兩個前綴推導；預設值即容器布局（輸出與引入前逐欄相同）。
+    parser.add_argument("--root-prefix", default="", metavar="DIR", help="prefix for state/claim/run/release/repo paths")
+    parser.add_argument("--program-prefix", default="/opt", metavar="DIR", help="prefix for harness, node, rust and thala program trees")
+    # m6 A3-3（設計 §3.4）：同 UID 模式，資料根目錄 S 與暫存根目錄 R 須同時明列。
+    parser.add_argument("--same-uid-root", metavar="S", help="同 UID 模式的資料根目錄（絕對路徑，須與 --same-uid-run 併用）")
+    parser.add_argument("--same-uid-run", metavar="R", help="同 UID 模式的暫存根目錄（絕對路徑，須與 --same-uid-root 併用）")
+    parser.add_argument("--docker-api-reachable-ack", action="store_true", help="owner 明確接受 agent job 可經 Docker 取得主機 root 等效權限（owner 2026-12-16 Q31）；須與同 UID 旗標併用")
+    parser.add_argument("--monitor-consumer-endpoint", metavar="PATH", help="monitor consumer 的絕對路徑，須與 --monitor-consumer-gid 併用")
+    parser.add_argument("--monitor-consumer-gid", type=int, metavar="GID", help="monitor consumer 的正整數群組 ID，須與 --monitor-consumer-endpoint 併用")
+    parser.add_argument("--managed-release", action="store_true", help="正式直接部署啟用 managed release，須與同 UID 旗標併用")
     parser.add_argument("--forge-repo", action="append", default=[], metavar="OWNER/REPO")
     parser.add_argument("--forge-hourly-limit", type=int, default=20)
     parser.add_argument("--forge-periodic-secs", type=int, default=3600)
@@ -242,8 +269,27 @@ def main() -> int:
     parser.add_argument("--api-reserve", action="append", default=[], metavar="PROFILE=N")
     parser.add_argument("--provider-env", action="append", default=[], metavar="PROFILE:KEY=VALUE")
     args = parser.parse_args()
+    if (args.monitor_consumer_endpoint is None) != (args.monitor_consumer_gid is None):
+        parser.error("--monitor-consumer-endpoint and --monitor-consumer-gid must be given together")
+    if args.monitor_consumer_endpoint is not None and not args.monitor_consumer_endpoint.startswith("/"):
+        parser.error("--monitor-consumer-endpoint must be an absolute path")
+    if args.monitor_consumer_gid is not None and args.monitor_consumer_gid <= 0:
+        parser.error("--monitor-consumer-gid must be a positive integer")
     harness_dir = args.harness_dir
     output = args.output
+    same_uid = args.same_uid_root is not None or args.same_uid_run is not None
+    if args.docker_api_reachable_ack and not same_uid:
+        parser.error("--docker-api-reachable-ack requires --same-uid-root and --same-uid-run")
+    if args.managed_release and not same_uid:
+        parser.error("--managed-release requires --same-uid-root and --same-uid-run")
+    if same_uid:
+        if args.same_uid_root is None or args.same_uid_run is None:
+            parser.error("--same-uid-root and --same-uid-run must be given together")
+        for label, value in (("--same-uid-root", args.same_uid_root), ("--same-uid-run", args.same_uid_run)):
+            if not value.startswith("/"):
+                parser.error(f"{label} must be an absolute path")
+        if args.codex_acceptance is not None:
+            parser.error("--same-uid-root cannot be combined with --codex-acceptance")
     codex_accepted = codex_acceptance_valid(args.codex_acceptance)
     egress_allowlist = None
     if args.egress_allowlist is not None:
@@ -260,7 +306,8 @@ def main() -> int:
     for identity in args.owner_git_identity:
         if re.fullmatch(r"[^@\s]+@[^@\s]+", identity) is None:
             parser.error("invalid --owner-git-identity (expected an email address)")
-    if args.repo_id != "" and re.fullmatch(r"[A-Za-z0-9_.-]+", args.repo_id) is None:
+    if args.repo_id != "" and (re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", args.repo_id) is None
+                               or any(part in (".", "..") for part in args.repo_id.split("/"))):
         parser.error("invalid --repo-id")
     judgment_monthly_cap = 0
     if args.jev_monthly_cap is not None:
@@ -320,16 +367,19 @@ def main() -> int:
         }
     # The container launch path leases from uid_pools; persona_uids alone is Local-only.
     # Use the same image-owned assignments that create-accounts.py consumes.
+    # 同 UID 模式不讀 UID 配置檔：UID 欄位一律為 None／空表。
     uid_pairs = {}
-    for raw_line in pathlib.Path(__file__).with_name("uids.env").read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if line and not line.startswith("#"):
-            key, value = line.split("=", 1)
-            uid_pairs[key] = [[int(uid), int(uid)] for uid in value.split()]
-    uid_pools = {
-        name: uid_pairs[f"THALA_{name.upper()}_UIDS"]
-        for name in ("planner", "builder", "reviewer", "candidate_test")
-    }
+    uid_pools = {}
+    if not same_uid:
+        for raw_line in pathlib.Path(__file__).with_name("uids.env").read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if line and not line.startswith("#"):
+                key, value = line.split("=", 1)
+                uid_pairs[key] = [[int(uid), int(uid)] for uid in value.split()]
+        uid_pools = {
+            name: uid_pairs[f"THALA_{name.upper()}_UIDS"]
+            for name in ("planner", "builder", "reviewer", "candidate_test")
+        }
     harness_tables = []
     for name in ("codex", "claude", "agy", "pi", "copilot"):
         table_path = harness_dir / f"{name}.json"
@@ -347,39 +397,45 @@ def main() -> int:
                 pi_enabled=args.pi_enable,
             )
         )
+    root = args.same_uid_root.rstrip("/") if same_uid else args.root_prefix.rstrip("/")
+    prog = args.program_prefix.rstrip("/")
+    for label, value in (("--root-prefix", root), ("--program-prefix", prog)):
+        if value and not value.startswith("/"):
+            parser.error(f"{label} must be an absolute path")
     config = {
         "paths": {
-            "state_dir": "/state",
-            "state_db": "/state/state.db",
-            "runtime_root": "/claim/runtime",
-            "worktree_root": "/claim/worktrees",
-            "isolation_root": "/claim/isolation",
-            "job_home_root": "/claim/job-homes",
-            "skill_mount_root": "/claim/skill-mounts",
-            "skills_root": "/skills/current",
-            "skill_cache_root": "/claim/skill-cache",
-            "credential_source_home": "/run/thala-cred-src",
-            "monitor_endpoint": "/state/monitor.sock",
-            "release_root": "/releases",
-            "credential_source_dir": "/run/thala-cred-src",
-            "credential_cache_dir": "/run/thala/cred",
-            "candidate_test_root": "/claim/candidate-test",
-            "job_tmp_root": "/claim/tmp",
-            "attempt_objects_root": "/claim/attempt-objects",
-            "release_probe_root": "/claim/release-probe",
-            "import_quarantine_root": "/git/.thala-import",
+            "state_dir": f"{root}/state",
+            "state_db": f"{root}/state/state.db",
+            "runtime_root": f"{root}/claim/runtime",
+            "worktree_root": f"{root}/claim/worktrees",
+            "isolation_root": f"{root}/claim/isolation",
+            "job_home_root": f"{root}/claim/job-homes",
+            "skill_mount_root": f"{root}/claim/skill-mounts",
+            "skills_root": f"{root}/skills/current",
+            "skill_cache_root": f"{root}/claim/skill-cache",
+            "credential_source_home": f"{root}/run/thala-cred-src",
+            "monitor_endpoint": f"{root}/state/monitor.sock",
+            "release_root": f"{root}/releases",
+            "credential_source_dir": f"{root}/run/thala-cred-src",
+            "credential_cache_dir": f"{root}/run/thala/cred",
+            "candidate_test_root": f"{root}/claim/candidate-test",
+            "job_tmp_root": f"{root}/claim/tmp",
+            "attempt_objects_root": f"{root}/claim/attempt-objects",
+            "release_probe_root": f"{root}/claim/release-probe",
+            "import_quarantine_root": f"{root}/git/.thala-import",
+            "program_root": f"{prog}/thala",
         },
-        "repo_dir": "/git/repo",
+        "repo_dir": f"{root}/git/repo",
         "harness_tables": harness_tables,
         "harness_executables": {},
-        "persona_uids": {name: uid_pools[name][0] for name in ("planner", "builder", "reviewer")},
+        "persona_uids": {} if same_uid else {name: uid_pools[name][0] for name in ("planner", "builder", "reviewer")},
         "uid_pools": uid_pools,
-        "core_uid": uid_pairs["THALA_CORE_UID"][0],
-        "same_uid_execution_enabled": False,
+        "core_uid": None if same_uid else uid_pairs["THALA_CORE_UID"][0],
+        "same_uid_execution_enabled": same_uid,
         "discovery_concurrency": 3,
         "launch_quota_max_age_secs": 3600,
         "job_timeout_secs": {"planner": 900, "builder": 3600, "reviewer": 1800},
-        "gate_timeout_secs": 3600,
+        "gate_timeout_secs": 7200,
         "straggler_grace_secs": 10,
         "kill_grace_secs": 10,
         "retention_secs": 3600,
@@ -388,17 +444,17 @@ def main() -> int:
         "job_git_identity": ["Thala Agent", "agent@localhost"],
         "powershell_bin": "/usr/bin/pwsh",
         "inherited_env": {
-            "PATH": "/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/local/bin:/usr/bin:/bin",
-            "RUSTUP_HOME": "/opt/rust/rustup",
+            "PATH": f"{prog}/harness/bin:{prog}/node/bin:{prog}/rust/cargo/bin:{prog}/thala/bin:/usr/local/bin:/usr/bin:/bin",
+            "RUSTUP_HOME": f"{prog}/rust/rustup",
         },
         "toolchain_executables": {
-            "cargo": "/opt/rust/cargo/bin/cargo",
-            "rustc": "/opt/rust/cargo/bin/rustc",
+            "cargo": f"{prog}/rust/cargo/bin/cargo",
+            "rustc": f"{prog}/rust/cargo/bin/rustc",
             "git": "/usr/bin/git",
             "python3": "/usr/bin/python3",
-            "node": "/opt/node/bin/node",
+            "node": f"{prog}/node/bin/node",
         },
-        "deployment": "container",
+        "deployment": "local" if same_uid else "container",
         # m5 §4.12／§9.3：容器預設開啟 /proc/net 取樣器（core_loop 每 tick 呼叫 sampler_tick）。
         "egress_sampling": True,
         # m5 §4.12／§4.11a／§10.5（r4、r5；m5-owner-14、-16、-22、-23、-24、-58）。
@@ -442,21 +498,15 @@ def main() -> int:
         "judgment_proxy_port": 39443,
         "shadow_queue_capacity": 1024,
         "reviewer_tier_rule": "reviewer_above_builder",
-        "capability_tiers": {
-            "revision": CODEX_TIER_TABLE_REVISION if codex_accepted else TIER_TABLE_REVISION,
-            "entries": [
-                tier_entry("claude", "claude-haiku-5-5", "tier1"),
-                tier_entry("copilot", "mai-code-1.1-flash", "tier1"),
-                tier_entry("pi", "gemini-4-argon", "tier2"),
-                tier_entry("claude", "claude-sonnet-5-5", "tier3"),
-            ] + ([tier_entry("codex", "gpt-6-luna", "tier1", CODEX_TIER_TABLE_REVISION)] if codex_accepted else []),
-        },
+        "capability_tiers": derive_capability_tiers(args.scheduling_policy),
         "repo_id": args.repo_id,
         "discovery_interval_secs": 600,
         "skill_scan_interval_secs": 60,
         "credential_poll_secs": 30,
-        "discovery_uid": uid_pairs["THALA_DISCOVERY_UID"][0],
-        "forge_uid": uid_pairs["THALA_FORGE_UID"][0],
+        "discovery_uid": None if same_uid else uid_pairs["THALA_DISCOVERY_UID"][0],
+        "forge_uid": None if same_uid else uid_pairs["THALA_FORGE_UID"][0],
+        "judgment_uid": None if same_uid else uid_pairs["THALA_JUDGMENT_UID"][0],
+        "judgment_proxy_uid": None if same_uid else uid_pairs["THALA_JUDGMENT_PROXY_UID"][0],
         # pi API budget (T-23 unit: kilo_tokens), m4-wp14-vendor-rulings: the owner set
         # USD 200 per month. Converted at Haiku 5.5's highest per-token price (output above a
         # 100K prompt, USD 2.50 per million tokens) times the 1.1 inference_geo multiplier:
@@ -492,7 +542,7 @@ def main() -> int:
         ],
         "docker_api_reachable_ack": False,
         "docker_probe_secs": 300,
-        "release_probe_uid": uid_pairs["THALA_RELEASE_PROBE_UID"][0],
+        "release_probe_uid": None if same_uid else uid_pairs["THALA_RELEASE_PROBE_UID"][0],
         "release_probe_timeout_secs": 10,
         "storage_probe_secs": 30,
         "quota_reservation_pct": {"planner": 2, "builder": 5, "reviewer": 3},
@@ -508,6 +558,19 @@ def main() -> int:
         "log_file_max_bytes": 52428800,
         "object_import_timeout_secs": 120,
     }
+    if args.managed_release:
+        config["managed_release"] = True
+    if same_uid:
+        for name in ("cargo-clippy", "cargo-fmt", "clippy-driver", "rustdoc", "rustfmt"):
+            config["toolchain_executables"][name] = f"{prog}/rust/cargo/bin/{name}"
+        # 主機上的 /proc/net 取樣涵蓋整個主機；同 UID 部署不跑 M5 試跑。
+        config["egress_sampling"] = False
+        config["docker_api_reachable_ack"] = args.docker_api_reachable_ack
+        # 設計 §3.4：憑證來源與快取明列，避免觸發 load_config 的 Local 預設改寫；不啟用 provider。
+        config["paths"]["credential_source_home"] = f"{root}/credential-source"
+        config["paths"]["credential_source_dir"] = f"{root}/credential-source"
+        config["paths"]["credential_cache_dir"] = f"{args.same_uid_run.rstrip('/')}/cred"
+        config["judgment_providers"] = []
     if args.measurement_input is not None:
         if args.measurement_policy is None:
             parser.error("--measurement-input requires --measurement-policy")
@@ -530,6 +593,8 @@ def main() -> int:
         config["egress_allowlist"] = egress_allowlist
     if concurrency_limits is not None:
         config["concurrency_limits"] = concurrency_limits
+    if args.monitor_consumer_endpoint is not None:
+        config["monitor_consumer"] = {"endpoint": args.monitor_consumer_endpoint, "gid": args.monitor_consumer_gid}
     if args.price_table_path is not None:
         config["price_table_path"] = str(args.price_table_path)
     if args.owner_git_identity:

@@ -171,7 +171,7 @@ fn read_doctor(path: &Path, endpoint: &str) -> Result<Vec<DoctorEntry>, CliError
         crate::monitor::client::request(
             endpoint,
             &MonitorRequest {
-                protocol: MonitorProtocolVersion(2),
+                protocol: MonitorProtocolVersion(3),
                 query: MonitorQuery::Doctor,
             },
         )
@@ -315,9 +315,7 @@ fn period_secs(config: &DaemonConfig, kind: RefreshKind) -> Option<u64> {
             .map(|forge| forge.periodic_secs)
             .filter(|period| *period > 0),
         RefreshKind::DiskSample => Some(DISK_SAMPLE_PERIOD_SECS),
-        RefreshKind::DockerApiProbe
-            if config.deployment == crate::config::DeploymentKind::Container =>
-        {
+        RefreshKind::DockerApiProbe if config.seeds_builtin_release() => {
             Some(config.docker_probe_secs)
         }
         RefreshKind::DockerApiProbe => None,
@@ -326,7 +324,7 @@ fn period_secs(config: &DaemonConfig, kind: RefreshKind) -> Option<u64> {
 
 fn monitor_replied(config: &DaemonConfig) -> bool {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::Status { claim: None },
     };
     matches!(
@@ -403,6 +401,17 @@ mod tests {
     }
 
     #[test]
+    fn accepted_docker_api_does_not_make_health_unhealthy() {
+        let entry = DoctorEntry {
+            kind: DoctorKind::DockerApiReachable,
+            claim: None,
+            job: None,
+            detail: "accepted: owner accepted".into(),
+        };
+        assert_eq!(unhealthy_doctor(&[entry]), None);
+    }
+
+    #[test]
     fn s17c_1_health_private_doctor_without_monitor_is_unhealthy() {
         for reply in [
             Err(std::io::ErrorKind::ConnectionRefused.into()),
@@ -465,6 +474,40 @@ mod tests {
         assert!(!refresh_overdue(&config, &records, 1000, 1));
         config.deployment = crate::config::DeploymentKind::Container;
         assert!(refresh_overdue(&config, &records, 1000, 1));
+    }
+
+    #[test]
+    fn managed_local_docker_probe_freshness_applies_to_both_core_uid_modes() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.managed_release = true;
+        config.core_uid = None;
+        config.docker_probe_secs = 10;
+        let records: Vec<_> = [
+            RefreshKind::AgentDiscovery,
+            RefreshKind::CredentialPoll,
+            RefreshKind::DiskSample,
+            RefreshKind::DockerApiProbe,
+        ]
+        .into_iter()
+        .map(|kind| RefreshFreshnessRecord {
+            kind,
+            last_ok_unix: Some(if kind == RefreshKind::DockerApiProbe {
+                100
+            } else {
+                131
+            }),
+            last_error: None,
+        })
+        .collect();
+        for core_uid in [None, Some((123, 123))] {
+            config.core_uid = core_uid;
+            assert!(!refresh_overdue(&config, &records, 130, 100));
+            assert!(refresh_overdue(&config, &records, 131, 100));
+        }
+        config.core_uid = None;
+        config.managed_release = false;
+        assert!(!refresh_overdue(&config, &records, 131, 100));
     }
 
     #[test]
@@ -731,6 +774,17 @@ mod tests {
 
     fn environment(run_dir: &Path) -> BTreeMap<String, String> {
         BTreeMap::from([("THALA_RUN_DIR".into(), run_dir.to_string_lossy().into())])
+    }
+
+    // A2-2：run_dir() 缺值或空字串回預設值，有值回注入值。
+    #[test]
+    fn a2_2_run_dir_default_and_injected() {
+        let empty = BTreeMap::new();
+        assert_eq!(run_dir(&empty), PathBuf::from("/run/thala"));
+        let blank = BTreeMap::from([("THALA_RUN_DIR".to_string(), String::new())]);
+        assert_eq!(run_dir(&blank), PathBuf::from("/run/thala"));
+        let injected = Path::new("/synthetic-run/thala");
+        assert_eq!(run_dir(&environment(injected)), injected);
     }
 
     // F-INIT6：exhausted 與逾時未 ready 為 unhealthy，且不寫檔。

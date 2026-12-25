@@ -19,6 +19,47 @@ const MIN_LISTED_LEN: usize = 8;
 /// 容器路徑前綴。job HOME、`THALA_HOST_ROOT` 與 `HOME` 由呼叫端經 `extra_prefixes` 帶入。
 const CONTAINER_PATH_PREFIXES: &[&str] = &["/claim", "/run/thala", "/state"];
 
+/// 前綴長度下限（去尾端分隔符後）：`/`、`/a` 這類過短前綴會命中幾乎所有路徑文字。
+const MIN_ROOT_PREFIX_LEN: usize = 4;
+
+/// 由設定的各根目錄推導的路徑前綴（預設值與容器預設相同，但非預設部署也會被涵蓋）。
+///
+/// 納入：state_dir、runtime_root、worktree_root、isolation_root、job_home_root、skill_mount_root、
+/// skills_root、skill_cache_root、credential_source_home、release_root、credential_source_dir、
+/// credential_cache_dir、candidate_test_root、job_tmp_root、attempt_objects_root、
+/// release_probe_root、import_quarantine_root——全是會出現在外送文字的目錄根。
+/// 不納入：state_db（是 state_dir 下的檔案，已被涵蓋）、monitor_endpoint（位址而非目錄）。
+/// 必須是絕對路徑且去尾端分隔符後至少 `MIN_ROOT_PREFIX_LEN` 位元組，否則略過。
+fn config_root_prefixes(config: &DaemonConfig) -> Vec<String> {
+    let paths = &config.paths;
+    [
+        &paths.state_dir,
+        &paths.runtime_root,
+        &paths.worktree_root,
+        &paths.isolation_root,
+        &paths.job_home_root,
+        &paths.skill_mount_root,
+        &paths.skills_root,
+        &paths.skill_cache_root,
+        &paths.credential_source_home,
+        &paths.release_root,
+        &paths.credential_source_dir,
+        &paths.credential_cache_dir,
+        &paths.candidate_test_root,
+        &paths.job_tmp_root,
+        &paths.attempt_objects_root,
+        &paths.release_probe_root,
+        &paths.import_quarantine_root,
+    ]
+    .into_iter()
+    .filter_map(|root| {
+        let trimmed = root.trim_end_matches(['/', '\\']);
+        (Path::new(trimmed).is_absolute() && trimmed.len() >= MIN_ROOT_PREFIX_LEN)
+            .then(|| trimmed.to_owned())
+    })
+    .collect()
+}
+
 /// 已知 token 前綴（規格 §4.11a）。比對為子字串，空值不在此列。
 const TOKEN_PREFIXES: &[&str] = &["ghp_", "github_pat_", "sk-", "AIza", "ya29."];
 
@@ -64,7 +105,7 @@ impl SecretScanContext {
         config: &DaemonConfig,
         environment: &BTreeMap<String, String>,
     ) -> Self {
-        let mut listed = vec![config.paths.job_home_root.clone()];
+        let mut listed = config_root_prefixes(config);
         listed.extend(
             ["HOME", "THALA_HOST_ROOT"]
                 .iter()
@@ -266,6 +307,63 @@ fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// 以容器預設 golden 設定為底，供各模組的路徑推導測試改寫 `paths`。
+    fn golden_config(overrides: &[(&str, &str)]) -> crate::config::DaemonConfig {
+        let mut raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/default-config.golden.json"
+        ))
+        .expect("golden");
+        for (key, value) in overrides {
+            raw["paths"][*key] = serde_json::json!(value);
+        }
+        serde_json::from_value(raw).expect("config")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m6_a2_scan_prefixes_cover_configured_roots() {
+        let keys = [
+            "state_dir",
+            "worktree_root",
+            "job_home_root",
+            "credential_cache_dir",
+            "credential_source_dir",
+            "runtime_root",
+            "candidate_test_root",
+        ];
+        let overrides: Vec<(String, String)> = keys
+            .iter()
+            .map(|key| (key.to_string(), format!("/synthetic-root/{key}/")))
+            .collect();
+        let refs: Vec<(&str, &str)> = overrides
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let config = golden_config(&refs);
+        let ctx = SecretScanContext::for_config(&config, &std::collections::BTreeMap::new());
+        for key in keys {
+            let prefix = format!("/synthetic-root/{key}");
+            assert!(ctx.path_prefixes.contains(&prefix), "{prefix}");
+            // 單一片段（只有一個斜線）不會被兜底規則抓到，只能由前綴命中。
+            let body = format!("\"{prefix}\"");
+            assert!(super::listed_hit(body.as_bytes(), &ctx), "{prefix}");
+        }
+        assert!(ctx.path_prefixes.iter().any(|p| p == "/claim"));
+    }
+
+    #[test]
+    fn m6_a2_scan_rejects_too_short_root_prefixes() {
+        let config = golden_config(&[
+            ("state_dir", "/"),
+            ("worktree_root", "/a/"),
+            ("runtime_root", "rel"),
+        ]);
+        let ctx = SecretScanContext::for_config(&config, &std::collections::BTreeMap::new());
+        for bad in ["", "/", "/a", "rel"] {
+            assert!(!ctx.path_prefixes.iter().any(|p| p == bad), "{bad:?}");
+        }
+    }
+
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::PathBuf;

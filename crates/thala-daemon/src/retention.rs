@@ -504,17 +504,31 @@ fn in_progress(state: PromotionStateKind) -> bool {
     )
 }
 
-/// `/state/backups`：超過 `backup_keep` 份時由舊到新刪除，直到剩 `backup_keep` 份；進行中 promotion
-/// 引用的備份不刪（§9.5）。只看 `*.sqlite` 一般檔。
-fn backups(pass: &mut Pass<'_, '_>) {
-    let directory = Path::new(&pass.config.paths.state_dir).join("backups");
+/// `/state/backups` 的共用保留判定（retention 與 release 的 retain_backups 共用）：只看 `*.sqlite`
+/// 一般檔（`symlink_metadata`，不跟隨連結，讀不到 metadata 的略過），超過 `backup_keep` 份時由舊到新
+/// 逐一交給 `delete`，直到剩 `backup_keep` 份；進行中 promotion 引用的備份不交出（§9.5）。
+/// `delete` 回報該檔的處理結果（[`BackupOutcome`]）：已刪與判定選中但呼叫端不刪都計入剩餘數（走訪在與
+/// retention 相同的位置停止），刪除失敗不計；目錄不存在視為沒有備份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackupOutcome {
+    /// 已刪除。
+    Deleted,
+    /// 判定選中但呼叫端不刪（例如沒有 promotion 紀錄）；仍算已處理。
+    Declined,
+    /// 刪除失敗；不計入剩餘數。
+    Failed,
+}
+
+pub(crate) fn prune_backups(
+    connection: &rusqlite::Connection,
+    config: &crate::config::DaemonConfig,
+    mut delete: impl FnMut(&Path) -> BackupOutcome,
+) -> io::Result<()> {
+    let directory = Path::new(&config.paths.state_dir).join("backups");
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
-        Err(error) => {
-            pass.fail(Category::Backup, &directory, None, error);
-            return;
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
     let mut files = Vec::new();
     for entry in entries.flatten() {
@@ -530,22 +544,17 @@ fn backups(pass: &mut Pass<'_, '_>) {
             files.push((modified_unix(&metadata), path));
         }
     }
-    let keep = usize::try_from(pass.config.backup_keep).unwrap_or(usize::MAX);
+    let keep = usize::try_from(config.backup_keep).unwrap_or(usize::MAX);
     if files.len() <= keep {
-        return;
+        return Ok(());
     }
-    let referenced = match thala_store::facts::load_release_promotions(pass.connection) {
-        Ok(promotions) => promotions
-            .into_iter()
-            .filter(|promotion| in_progress(promotion.state))
-            .filter_map(|promotion| promotion.backup)
-            .filter_map(|backup| Path::new(&backup).file_name().map(|name| name.to_owned()))
-            .collect::<BTreeSet<OsString>>(),
-        Err(error) => {
-            pass.fail(Category::Backup, &directory, None, error);
-            return;
-        }
-    };
+    let referenced = thala_store::facts::load_release_promotions(connection)
+        .map_err(io::Error::other)?
+        .into_iter()
+        .filter(|promotion| in_progress(promotion.state))
+        .filter_map(|promotion| promotion.backup)
+        .filter_map(|backup| Path::new(&backup).file_name().map(|name| name.to_owned()))
+        .collect::<BTreeSet<OsString>>();
     files.sort();
     let mut remaining = files.len();
     for (_, path) in files {
@@ -558,9 +567,32 @@ fn backups(pass: &mut Pass<'_, '_>) {
         {
             continue;
         }
-        if pass.delete(Category::Backup, &path, None) {
+        if delete(&path) != BackupOutcome::Failed {
             remaining -= 1;
         }
+    }
+    Ok(())
+}
+
+/// `/state/backups`：呼叫共用判定 [`prune_backups`]。
+fn backups(pass: &mut Pass<'_, '_>) {
+    let directory = Path::new(&pass.config.paths.state_dir).join("backups");
+    let (connection, config) = (pass.connection, pass.config);
+    let mut failed = Vec::new();
+    let result = prune_backups(connection, config, |path| {
+        match (pass.remove)(Category::Backup, path) {
+            Ok(()) => BackupOutcome::Deleted,
+            Err(error) => {
+                failed.push((path.to_path_buf(), error));
+                BackupOutcome::Failed
+            }
+        }
+    });
+    for (path, error) in failed {
+        pass.fail(Category::Backup, &path, None, error);
+    }
+    if let Err(error) = result {
+        pass.fail(Category::Backup, &directory, None, error);
     }
 }
 
@@ -686,10 +718,15 @@ pub fn rotate_log_file(path: &Path, max_bytes: u64) -> io::Result<bool> {
     Ok(true)
 }
 
-/// 實際刪除：目錄以 `remove_dir_all`（不跟隨 symlink），其他以 `remove_file`；已不存在視為成功。
+/// 實際刪除：目錄先用 `remove_dir_all`，權限不足時再清除唯讀目錄；其他以 `remove_file`，已不存在視為成功。
 pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
+        Ok(metadata) if metadata.is_dir() => match fs::remove_dir_all(path) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                crate::skills::remove_readonly_tree(path)
+            }
+            result => result,
+        },
         Ok(_) => fs::remove_file(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -1192,6 +1229,138 @@ mod tests {
             );
             (failures, removed)
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_skill_mounts_and_cache_are_retained_or_removed() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let fixture = Fixture::new();
+        fixture.job("done", true, true);
+        fixture.job("active", false, false);
+        let source = fixture.root.join("source");
+        let skill = source.join("gen-1/demo");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: demo\ndescription: demo\n---\n",
+        )
+        .unwrap();
+        fs::write(source.join("gen-1/.complete"), b"ok").unwrap();
+        symlink("gen-1", source.join("current")).unwrap();
+        let cache = fixture.root.join("cache");
+        let snapshot =
+            crate::skills::scan_skill_root(&source, &cache, thala_domain::ids::Seq(1)).unwrap();
+        let entry = cache.join(snapshot.entries[0].digest.to_string());
+        let mounts = fixture.root.join("mounts");
+        fs::create_dir_all(&mounts).unwrap();
+        for name in ["done", "active"] {
+            crate::skills::materialize_skills(
+                &cache,
+                &source,
+                &mounts.join(format!("{name}@1")),
+                JobRef {
+                    job: JobId::from(name),
+                    attempt: 1,
+                },
+                &snapshot,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::metadata(mounts.join(format!("{name}@1/demo")))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o555
+            );
+        }
+        let (failures, _) = fixture.run(unix_now() + 31 * DAY);
+        let kept_mode = fs::metadata(mounts.join("active@1/demo"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let done_exists = mounts.join("done@1").exists();
+        let cache_exists = entry.exists();
+        crate::skills::remove_skill_mount(&mounts.join("active@1")).unwrap();
+        if done_exists {
+            crate::skills::remove_skill_mount(&mounts.join("done@1")).unwrap();
+        }
+        if cache_exists {
+            crate::skills::remove_skill_mount(&entry).unwrap();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!done_exists);
+        assert_eq!(kept_mode, 0o555);
+        assert!(!cache_exists);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_release_and_job_home_are_removed() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let fixture = Fixture::new();
+        fixture.job("done", true, true);
+        let home = fixture.directory("homes/done@1");
+        let child = home.join("readonly");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("file"), b"data").unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o555)).unwrap();
+        release_fixture(
+            &fixture,
+            &["build-a", "build-b", "build-c", "build-d", "build-e"],
+        );
+        symlink("build-e", fixture.root.join("releases/current")).unwrap();
+        let old = fixture.root.join("releases/build-a");
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o555)).unwrap();
+        let (failures, _) = fixture.run(unix_now() + 2 * 3600);
+        let home_exists = home.exists();
+        let old_exists = old.exists();
+        if home_exists {
+            crate::skills::remove_skill_mount(&home).unwrap();
+        }
+        if old_exists {
+            crate::skills::remove_skill_mount(&old).unwrap();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!home_exists && !old_exists);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_mount_does_not_change_external_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let fixture = Fixture::new();
+        fixture.job("done", true, true);
+        let mount = fixture.directory("mounts/done@1");
+        let outside = fixture.root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let outside_mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        let file = outside.join("file");
+        fs::write(&file, b"external").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::hard_link(&file, mount.join("hardlink")).unwrap();
+        symlink(&file, mount.join("file-link")).unwrap();
+        symlink(&outside, mount.join("dir-link")).unwrap();
+        fs::set_permissions(&mount, fs::Permissions::from_mode(0o555)).unwrap();
+        let (failures, _) = fixture.run(unix_now());
+        let exists = mount.exists();
+        if exists {
+            crate::skills::remove_skill_mount(&mount).unwrap();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!exists);
+        assert!(outside.is_dir());
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            outside_mode
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"external");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
     }
 
     #[test]
@@ -1715,6 +1884,121 @@ mod tests {
             })
             .count();
         assert_eq!(remaining, 3);
+    }
+
+    /// 在 `fixture` 的 backups 目錄放 `layout`（檔名、第幾天、有無 promotion 紀錄），回傳各檔路徑。
+    #[cfg(unix)]
+    fn seed_backups(fixture: &Fixture, layout: &[(&str, u64, bool)]) -> Vec<PathBuf> {
+        let backups = fixture.root.join("state/backups");
+        fs::create_dir_all(&backups).unwrap();
+        let base = SystemTime::now() - Duration::from_secs(100 * DAY);
+        let mut paths = Vec::new();
+        for (index, (name, day, recorded)) in layout.iter().enumerate() {
+            let path = backups.join(name);
+            let file = fs::File::create(&path).unwrap();
+            file.set_modified(base + Duration::from_secs(day * DAY))
+                .unwrap();
+            if *recorded {
+                promotion(
+                    fixture,
+                    &format!("seed-{index}"),
+                    Some("build-a"),
+                    "build-b",
+                    "healthy",
+                    Some(&format!("backups/{name}")),
+                );
+            }
+            paths.push(path);
+        }
+        paths
+    }
+
+    #[cfg(unix)]
+    fn backup_fixture(keep: u32, layout: &[(&str, u64, bool)]) -> (Fixture, Vec<PathBuf>) {
+        let mut fixture = Fixture::new();
+        fixture.config.backup_keep = keep;
+        release_fixture(&fixture, &["build-a", "build-b"]);
+        std::os::unix::fs::symlink("build-b", fixture.root.join("releases/current")).unwrap();
+        let paths = seed_backups(&fixture, layout);
+        (fixture, paths)
+    }
+
+    /// 等價性：migration 路徑（release::retain_backups）刪除的集合 = retention backups pass 會刪的集合
+    /// 中有 promotion 紀錄的部分；各用一份獨立目錄。
+    #[cfg(unix)]
+    #[test]
+    fn migration_backup_deletion_equals_recorded_part_of_retention_judgment() {
+        type Layout<'a> = Vec<(&'a str, u64, bool)>;
+        let cases: Vec<(u32, Layout)> = vec![
+            // orphan 最舊：保存 2，retention 只選 orphan。
+            (
+                2,
+                vec![
+                    ("orphan.sqlite", 0, false),
+                    ("r1.sqlite", 1, true),
+                    ("r2.sqlite", 2, true),
+                ],
+            ),
+            // 選中的檔同時含無紀錄與有紀錄。
+            (
+                1,
+                vec![
+                    ("o1.sqlite", 0, false),
+                    ("r1.sqlite", 1, true),
+                    ("o2.sqlite", 2, false),
+                    ("r2.sqlite", 3, true),
+                    ("r3.sqlite", 4, true),
+                ],
+            ),
+            // 無紀錄的檔夾在中間與最新。
+            (
+                2,
+                vec![
+                    ("r1.sqlite", 0, true),
+                    ("o1.sqlite", 1, false),
+                    ("r2.sqlite", 2, true),
+                    ("r3.sqlite", 3, true),
+                    ("o2.sqlite", 4, false),
+                ],
+            ),
+            // 保存數 0。
+            (
+                0,
+                vec![
+                    ("o1.sqlite", 0, false),
+                    ("r1.sqlite", 1, true),
+                    ("r2.sqlite", 2, true),
+                ],
+            ),
+            // 數量未超過保存數：什麼都不刪。
+            (5, vec![("o1.sqlite", 0, false), ("r1.sqlite", 1, true)]),
+        ];
+        for (keep, layout) in cases {
+            let names = |dir: &Path| -> BTreeSet<String> {
+                fs::read_dir(dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            };
+            let (migration, _) = backup_fixture(keep, &layout);
+            let (judged, _) = backup_fixture(keep, &layout);
+            let before = names(&migration.root.join("state/backups"));
+            crate::release::retain_backups(&migration.connection, &migration.config).unwrap();
+            let deleted: BTreeSet<String> = before
+                .difference(&names(&migration.root.join("state/backups")))
+                .cloned()
+                .collect();
+            let (failures, removed) = judged.run(unix_now());
+            assert!(failures.is_empty(), "{failures:?}");
+            let expected: BTreeSet<String> = removed
+                .iter()
+                .filter(|(category, _)| *category == Category::Backup)
+                .map(|(_, path)| path.file_name().unwrap().to_string_lossy().into_owned())
+                .filter(|name| layout.iter().any(|(n, _, recorded)| n == name && *recorded))
+                .collect();
+            assert_eq!(deleted, expected, "keep={keep} layout={layout:?}");
+        }
     }
 
     #[test]

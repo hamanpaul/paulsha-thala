@@ -608,3 +608,177 @@ fn daemon_reads_env_only_in_bin_main() {
     let violations = scan_daemon_env_sources();
     assert!(violations.is_empty(), "daemon env lint: {violations:#?}");
 }
+
+// ---- probe 鎖檔與根目錄鎖檔一致性（只讀檔，不執行 cargo） ----
+
+const PROBE_LOCK_UPDATE_COMMAND: &str = "cargo metadata --offline --format-version 1 \
+--manifest-path docker/tests/wp4a2-process-probe/Cargo.toml >/dev/null \
+（不加 --locked，只會補上 workspace 內 crate 的依賴；之後確認 git diff 沒有第三方套件版本變動）";
+
+#[derive(Debug, Default)]
+struct LockPackage {
+    name: String,
+    version: String,
+    from_registry: bool,
+    dependencies: std::collections::BTreeSet<String>,
+}
+
+fn parse_lock_packages(text: &str) -> Vec<LockPackage> {
+    let mut packages: Vec<LockPackage> = Vec::new();
+    let mut in_dependencies = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "[[package]]" {
+            packages.push(LockPackage::default());
+            in_dependencies = false;
+            continue;
+        }
+        let Some(package) = packages.last_mut() else {
+            continue;
+        };
+        if in_dependencies {
+            if line == "]" {
+                in_dependencies = false;
+            } else {
+                package
+                    .dependencies
+                    .insert(line.trim_end_matches(',').trim_matches('"').to_string());
+            }
+        } else if let Some(value) = line.strip_prefix("name = ") {
+            package.name = value.trim_matches('"').to_string();
+        } else if let Some(value) = line.strip_prefix("version = ") {
+            package.version = value.trim_matches('"').to_string();
+        } else if line.starts_with("source = ") {
+            package.from_registry = true;
+        } else if line == "dependencies = [" {
+            in_dependencies = true;
+        }
+    }
+    packages
+}
+
+/// 只出現在 `[dev-dependencies]` 的依賴名稱：probe 以路徑依賴引用 crate，鎖檔不含其 dev 依賴。
+fn dev_only_dependency_names(manifest: &str) -> std::collections::BTreeSet<String> {
+    let mut section = String::new();
+    let (mut normal, mut dev) = (Vec::new(), Vec::new());
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line.to_string();
+        } else if let Some((key, _)) = line.split_once('=') {
+            // `name.workspace = true` 的鍵要取點號之前的名稱。
+            let key = key.trim().split('.').next().unwrap_or("").trim_matches('"');
+            let key = key.to_string();
+            if section.ends_with("dev-dependencies]") {
+                dev.push(key);
+            } else if section.ends_with("dependencies]") {
+                normal.push(key);
+            }
+        }
+    }
+    dev.into_iter().filter(|k| !normal.contains(k)).collect()
+}
+
+/// 回報 probe 鎖檔相對於根目錄鎖檔的差異；空陣列代表一致。
+/// `dev_only` 給 workspace crate 名稱對應的 dev-only 依賴（比對前從根目錄的依賴排除）。
+fn probe_lock_problems(
+    root_lock: &str,
+    probe_lock: &str,
+    dev_only: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> Vec<String> {
+    let root = parse_lock_packages(root_lock);
+    let probe = parse_lock_packages(probe_lock);
+    let mut problems = Vec::new();
+    for package in &probe {
+        if package.name.starts_with("thala-") {
+            let Some(root_package) = root.iter().find(|p| p.name == package.name) else {
+                continue;
+            };
+            let expected: std::collections::BTreeSet<String> = root_package
+                .dependencies
+                .iter()
+                .filter(|d| {
+                    let name = d.split(' ').next().unwrap_or(d);
+                    !dev_only
+                        .get(&package.name)
+                        .is_some_and(|set| set.contains(name))
+                })
+                .cloned()
+                .collect();
+            let missing: Vec<_> = expected.difference(&package.dependencies).collect();
+            let extra: Vec<_> = package.dependencies.difference(&expected).collect();
+            if !missing.is_empty() || !extra.is_empty() {
+                problems.push(format!(
+                    "crate {}：probe 鎖檔缺少依賴 {missing:?}，多出依賴 {extra:?}；更新命令：{PROBE_LOCK_UPDATE_COMMAND}",
+                    package.name
+                ));
+            }
+        } else if package.from_registry
+            && !root
+                .iter()
+                .any(|p| p.name == package.name && p.version == package.version)
+        {
+            problems.push(format!(
+                "第三方套件 {} {} 不存在於根目錄鎖檔；更新命令：{PROBE_LOCK_UPDATE_COMMAND}",
+                package.name, package.version
+            ));
+        }
+    }
+    problems
+}
+
+#[test]
+fn probe_lock_matches_root_lock_for_workspace_crates_and_versions() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = fs::read_to_string(repo.join("Cargo.lock")).unwrap();
+    let probe =
+        fs::read_to_string(repo.join("docker/tests/wp4a2-process-probe/Cargo.lock")).unwrap();
+    let mut dev_only = std::collections::BTreeMap::new();
+    for package in parse_lock_packages(&probe)
+        .iter()
+        .filter(|p| p.name.starts_with("thala-"))
+    {
+        let dir = package.name.strip_prefix("thala-").unwrap();
+        let manifest = repo.join("crates").join(format!("thala-{dir}/Cargo.toml"));
+        if let Ok(text) = fs::read_to_string(manifest) {
+            dev_only.insert(package.name.clone(), dev_only_dependency_names(&text));
+        }
+    }
+    let problems = probe_lock_problems(&root, &probe, &dev_only);
+    assert!(
+        problems.is_empty(),
+        "probe 鎖檔與根目錄不一致: {problems:#?}"
+    );
+}
+
+#[test]
+fn probe_lock_comparison_reports_missing_extra_and_version_drift() {
+    let lock = |daemon_deps: &str, serde_version: &str| {
+        format!(
+            "[[package]]\nname = \"serde\"\nversion = \"{serde_version}\"\nsource = \"registry+x\"\n\n\
+             [[package]]\nname = \"thala-daemon\"\nversion = \"0.1.0\"\ndependencies = [\n{daemon_deps}]\n"
+        )
+    };
+    let root = lock(" \"rustix\",\n \"serde\",\n", "1.0.1");
+    assert!(probe_lock_problems(&root, &root, &Default::default()).is_empty());
+
+    let missing = probe_lock_problems(&root, &lock(" \"serde\",\n", "1.0.1"), &Default::default());
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert!(missing[0].contains("thala-daemon") && missing[0].contains("rustix"));
+    assert!(missing[0].contains("cargo metadata --offline"));
+
+    let extra = probe_lock_problems(
+        &root,
+        &lock(" \"rustix\",\n \"serde\",\n \"tempfile\",\n", "1.0.1"),
+        &Default::default(),
+    );
+    assert_eq!(extra.len(), 1, "{extra:?}");
+    assert!(extra[0].contains("tempfile"));
+
+    let drift = probe_lock_problems(
+        &root,
+        &lock(" \"rustix\",\n \"serde\",\n", "1.0.2"),
+        &Default::default(),
+    );
+    assert_eq!(drift.len(), 1, "{drift:?}");
+    assert!(drift[0].contains("serde 1.0.2"));
+}

@@ -33,7 +33,8 @@ elif a[0]=='exec':
     if os.environ['FAIL']=='backup': print('FAILED backup diagnostic'); sys.exit(4)
     print('OK backup diagnostic')
 elif a[0]=='run':
-    if a[-1]=='/opt/thala/harness-versions.json': print('{"codex":"fixture"}')
+    if '--entrypoint' in a and a[a.index('--entrypoint')+1]=='/opt/thala/bin/thala-daemon' and '--build-info' in a: print('{"daemon_protocol":1,"monitor_wire":2,"schema_contract":{"range":{"readable_min":5,"readable_max":5,"writable_min":5,"writable_max":5},"migration_target":5}}')
+    elif a[-1]=='/opt/thala/harness-versions.json': print('{"codex":"fixture"}')
     else:
         if os.environ['FAIL']=='restore': print('REFUSED restore diagnostic'); sys.exit(3)
         print('OK restore diagnostic')

@@ -16,10 +16,25 @@ import tempfile
 import time
 
 
+def daemon_target(daemon):
+    try:
+        info = subprocess.run([daemon, '--build-info'], check=True, text=True, capture_output=True)
+        target = json.loads(info.stdout)['schema_contract']['migration_target']
+        if type(target) is not int or target < 5:
+            raise ValueError('migration_target 必須是至少為 5 的整數')
+        return target
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        print(f'無法取得 daemon 目標版本（{error}）；改檢查資料庫內部一致性')
+        return None
+
+
 def main():
     core = Path(sys.argv[1]).resolve(strict=True)
     info = subprocess.run([core, '--build-info'], check=True, text=True, capture_output=True)
-    assert json.loads(info.stdout)['build_flavor'] == 'test_support', info.stdout
+    build = json.loads(info.stdout)
+    assert build['build_flavor'] == 'test_support', info.stdout
+    daemon = core.with_name('thala-daemon')
+    target = daemon_target(daemon)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     for crash in (True, False):
         with tempfile.TemporaryDirectory() as directory:
@@ -56,10 +71,12 @@ def main():
             result = subprocess.run(command, env=environment, text=True, capture_output=True, timeout=30)
             assert result.returncode == 0, result.stderr
             with sqlite3.connect(database) as connection:
-                assert connection.execute('PRAGMA user_version').fetchone()[0] == 6
+                expected = target if target is not None else connection.execute('SELECT MAX(version) FROM schema_compat').fetchone()[0]
+                assert type(expected) is int and expected >= 5
+                assert connection.execute('PRAGMA user_version').fetchone()[0] == expected
                 assert connection.execute('SELECT volume_set_key FROM volume_identity').fetchall() == [(key,)]
                 assert connection.execute("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL").fetchone()[0] == 1
-                assert connection.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(5, 5, 5), (6, 6, 6)]
+                assert connection.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(v, v, v) for v in range(5, expected + 1)]
             assert database.stat().st_uid == os.geteuid()
             print('PASS F-VOL4 real Core retry:', 'CoreInitBeforeCommit' if crash else 'existing version 0')
             # A successful exec alone does not prove that the real Core can stay up:

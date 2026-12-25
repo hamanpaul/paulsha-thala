@@ -352,7 +352,12 @@ fn readiness_with_egress(
         (ClockSkew, clock),
         (
             JudgmentProvider,
-            judgment_readiness(host, facts, now_unix_ms),
+            judgment_readiness(
+                host,
+                facts,
+                now_unix_ms,
+                config.configured_judgment_uid().map(|(uid, _)| uid),
+            ),
         ),
     ];
     checks.push((TrialBranch, trial_branch_readiness(host, planned)));
@@ -486,10 +491,10 @@ fn judgment_readiness(
     host: &HostFacts,
     facts: &StoreFacts,
     now_unix_ms: Option<u64>,
+    judgment_uid: Option<u32>,
 ) -> (ReadinessOutcomeKind, String) {
     use ReadinessOutcomeKind::{Fail, Note, Pass};
     const WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
-    const JUDGMENT_UID: u32 = 23_013;
     let fail = |detail: &str| (Fail, detail.to_owned());
     for (value, name) in [
         (host.judgment_endpoint_strict, "judgment_endpoint_strict"),
@@ -537,7 +542,8 @@ fn judgment_readiness(
         return fail("最近 24 小時有代理拒絕列");
     }
     let bypass = facts.egress_samples.iter().any(|sample| {
-        sample.uid == Some(JUDGMENT_UID)
+        judgment_uid.is_some()
+            && sample.uid == judgment_uid
             && sample.observed_unix_ms >= cutoff
             && !(sample.remote_addr.starts_with("127.0.0.1:")
                 || sample.remote_addr.starts_with("[::1]:")
@@ -1895,7 +1901,7 @@ mod tests {
 
     fn judgment_outcome(host: serde_json::Value, store: &StoreFacts) -> ReadinessOutcomeKind {
         let host: HostFacts = serde_json::from_value(host).unwrap();
-        judgment_readiness(&host, store, Some(NOW)).0
+        judgment_readiness(&host, store, Some(NOW), Some(23_013)).0
     }
 
     #[test]
@@ -2061,7 +2067,7 @@ mod tests {
         );
         let host: HostFacts = serde_json::from_value(judgment_host()).unwrap();
         assert_eq!(
-            judgment_readiness(&host, &good_store(), None).0,
+            judgment_readiness(&host, &good_store(), None, Some(23_013)).0,
             Fail,
             "無時間"
         );

@@ -37,7 +37,7 @@ thala_ctl_ops_stdin_required() {
 # 判定是否為不帶值的布林旗標；其餘非 `=` 形式的旗標視為帶值旗標，解析時跳過下一個 token（旗標值）。
 thala_ctl_ops_is_bool_flag() {
   case "$1" in
-    -h|--help|-V|--version|--json|--text|--quiet|--smoke|--runtime|--strict|--exit-gate|--agents|--skills|--forge|--repair|--wait|--reopen|--accept-loss|--force|--cohort|--evidence-draft|--ops-stdin|--finalize|--bypass-audit|--fresh|--resume-fresh|--intake-closed|--crash|--if-same|--dry-run|--recover|--introduce-break|--rc-subset|--fake)
+    -h|--help|-V|--version|--json|--text|--quiet|--smoke|--runtime|--strict|--exit-gate|--agents|--skills|--forge|--repair|--wait|--reopen|--accept-loss|--restore-backup|--force|--cohort|--evidence-draft|--ops-stdin|--finalize|--bypass-audit|--fresh|--resume-fresh|--intake-closed|--crash|--if-same|--dry-run|--recover|--introduce-break|--rc-subset|--fake)
       return 0
       ;;
     *)
@@ -82,7 +82,7 @@ thala_ctl_is_readonly() {
     exec)
       local sub="${pos[0]:-}"
       case "$sub" in
-        status|inspect|events)
+        status|inspect|events|decision-queue|next-step)
           return 0
           ;;
         report)
@@ -177,6 +177,19 @@ thala_ctl_ops_receipt_capable() {
 # 只在能力握手成功之後才呼叫，所以容器不在或舊 release 的既有路徑不會多出 inspect。
 thala_ctl_ops_receipt_host_root_matches() {
   local expected actual
+  if thala_ctl_is_direct; then
+    local environment
+    environment="$(thala_ctl_direct_systemctl show -p Environment "$THALA_DIRECT_UNIT" 2>/dev/null)" || return 1
+    actual="$(python3 -I -c 'import shlex,sys
+for item in shlex.split(sys.argv[1].removeprefix("Environment=")):
+ if item.startswith("THALA_CONFIG="):
+  print(item[len("THALA_CONFIG="):]); break' "$environment")" || return 1
+    [[ -n "$actual" ]] || return 1
+    actual="$(realpath -e -- "$actual" 2>/dev/null)" || return 1
+    expected="$(realpath -e -- "$THALA_DIRECT_CONFIG" 2>/dev/null)" || return 1
+    [[ "$actual" == "$expected" ]]
+    return $?
+  fi
   expected="${THALA_HOST_ROOT%/}/config"
   actual="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/etc/thala"}}{{.Source}}{{end}}{{end}}' "${THALA_CONTAINER:-thala-runtime}" 2>/dev/null)" || return 1
   actual="${actual%/}"
@@ -592,8 +605,12 @@ PY
   local op_id="${captured%%$'\n'*}"
   local head="${captured#*$'\n'}"
   head="${head%%$'\n'*}"
-  # 追加後立刻簽收。沒有能力 token 則記待簽並繼續；其他失敗不執行原命令。
-  thala_ctl_ops_receipt_or_defer "$op_id" "$head"
+  # 直接還原必須先檢查服務及指定的程式根目錄，且不能呼叫預設 runtime。
+  if thala_ctl_is_direct && [[ "$cmd" == restore-backup ]]; then
+    thala_ctl_ops_append_pending "$op_id" "$head"
+  else
+    thala_ctl_ops_receipt_or_defer "$op_id" "$head"
+  fi
 
   # 3. 對 exec 類命令以環境變數帶入 THALA_OP_ID
   if [[ "$cmd" == "exec" || "$cmd" == "exec-root" ]]; then

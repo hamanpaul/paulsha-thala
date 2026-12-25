@@ -45,6 +45,17 @@ use crate::platform::ProcessTreePort;
 const TERMINAL_LIMIT: usize = 16 * 1024 * 1024;
 const STDOUT_LIMIT: usize = 16 * 1024 * 1024;
 
+fn core_reads_worktree(
+    connection: &Connection,
+    deployment: crate::config::DeploymentKind,
+    job: &thala_domain::job::JobRef,
+) -> io::Result<bool> {
+    if deployment == crate::config::DeploymentKind::Container {
+        return Ok(false);
+    }
+    Ok(crate::uid_lease::active_lease_identity(connection, job)?.is_none())
+}
+
 pub(crate) fn harvest_ready_jobs(
     connection: &Connection,
     config: &DaemonConfig,
@@ -83,13 +94,117 @@ pub(crate) fn harvest_ready_jobs(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlannerPlanErrorCode {
+    PayloadMissing,
+    PayloadNotObject,
+    PlanParseFailed,
+    PlanClaimMismatch,
+}
+
+#[derive(Debug)]
+pub(crate) struct PlannerPlanError {
+    pub(crate) job: thala_domain::job::JobRef,
+    pub(crate) code: PlannerPlanErrorCode,
+}
+
+impl std::fmt::Display for PlannerPlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.code {
+            PlannerPlanErrorCode::PayloadMissing => "payload_missing",
+            PlannerPlanErrorCode::PayloadNotObject => "payload_not_object",
+            PlannerPlanErrorCode::PlanParseFailed => "plan_parse_failed",
+            PlannerPlanErrorCode::PlanClaimMismatch => "plan_claim_mismatch",
+        };
+        write!(
+            f,
+            "planner job {}@{}: {reason}",
+            self.job.job, self.job.attempt
+        )
+    }
+}
+
+impl std::error::Error for PlannerPlanError {}
+
+impl From<PlannerPlanError> for io::Error {
+    fn from(error: PlannerPlanError) -> Self {
+        io::Error::new(io::ErrorKind::InvalidData, error)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlannerAdoptionCause {
+    Parse,
+    Validation,
+    Adoption,
+}
+
+#[derive(Debug)]
+pub(crate) struct PlannerAdoptionFailure {
+    pub(crate) job: Option<thala_domain::job::JobRef>,
+    pub(crate) cause: PlannerAdoptionCause,
+    pub(crate) detail: io::Error,
+}
+
+impl std::fmt::Display for PlannerAdoptionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.detail.fmt(f)
+    }
+}
+
+impl std::error::Error for PlannerAdoptionFailure {}
+
+impl From<PlannerAdoptionFailure> for io::Error {
+    fn from(error: PlannerAdoptionFailure) -> Self {
+        error.detail
+    }
+}
+
+impl From<PlannerPlanError> for PlannerAdoptionFailure {
+    fn from(error: PlannerPlanError) -> Self {
+        let cause = match error.code {
+            PlannerPlanErrorCode::PayloadMissing
+            | PlannerPlanErrorCode::PayloadNotObject
+            | PlannerPlanErrorCode::PlanParseFailed => PlannerAdoptionCause::Parse,
+            PlannerPlanErrorCode::PlanClaimMismatch => PlannerAdoptionCause::Validation,
+        };
+        Self {
+            job: Some(error.job.clone()),
+            cause,
+            detail: error.into(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum PlannerResumeError {
+    Facts(io::Error),
+    Adoption(PlannerAdoptionFailure),
+}
+
+impl std::fmt::Display for PlannerResumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Facts(error) => error.fmt(f),
+            Self::Adoption(error) => error.fmt(f),
+        }
+    }
+}
+
+impl From<PlannerPlanError> for PlannerResumeError {
+    fn from(error: PlannerPlanError) -> Self {
+        Self::Adoption(error.into())
+    }
+}
+
 /// Replay planner adoption after a harvest committed but a later plan write was interrupted.
 pub(crate) fn resume_planner_adoptions(
     connection: &Connection,
     git: &thala_git::cli::GitCli,
     claim: &thala_domain::ids::ClaimId,
-) -> io::Result<bool> {
-    let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
+) -> Result<bool, PlannerResumeError> {
+    let facts = thala_store::facts::load_claim_facts(connection, claim)
+        .map_err(|error| PlannerResumeError::Facts(store_error(error)))?;
     let mut changed = false;
     for job in &facts.jobs {
         if job.persona != thala_domain::persona::Persona::Planner
@@ -111,7 +226,13 @@ pub(crate) fn resume_planner_adoptions(
             continue;
         };
         // A pending review is a normal state. Only real content conflicts fail.
-        changed |= adopt_planner_plan(connection, &facts, plan, git).map_err(store_error)?;
+        changed |= adopt_planner_plan(connection, &facts, plan, git).map_err(|error| {
+            PlannerResumeError::Adoption(PlannerAdoptionFailure {
+                job: Some(job.r#ref.clone()),
+                cause: PlannerAdoptionCause::Adoption,
+                detail: store_error(error),
+            })
+        })?;
     }
     Ok(changed)
 }
@@ -219,8 +340,8 @@ fn harvest_job_with_throttle_fence(
     }
     // §13.4 agent 結束後檢查點（WP8-4）：程序樹已確認結束，且早於任何讀取 worktree 的 harvest 步驟。
     // 寫入失敗只記 stderr：缺列由 BeforeHarvest 判定 fail-closed（§6.6 第 6 點）。
-    // 容器部署：Core 非 root，不讀 worktree；AgentExited 摘要由 root daemon 在程序樹結束點寫入。
-    let core_reads_worktree = config.deployment != crate::config::DeploymentKind::Container;
+    // 容器或持有租約時，摘要由 root daemon 寫入。
+    let core_reads_worktree = core_reads_worktree(connection, config.deployment, &job.r#ref)?;
     if let Some(worktree) = launch
         .worktree_path
         .as_deref()
@@ -364,6 +485,7 @@ fn harvest_job_with_throttle_fence(
         }
     }
 
+    let mut planner_diagnostic = None;
     // 啟動時保存的骨架與該 job 實際收到的相同；收取後的 facts 已包含輸出，不能重新產生。
     if job.persona == thala_domain::persona::Persona::Planner
         && matches!(
@@ -373,9 +495,13 @@ fn harvest_job_with_throttle_fence(
     {
         if let JobOutcome::Completed { payload } = &mut result.outcome {
             let skeleton = read_planner_skeleton(&runtime_dir)?;
-            if complete_planner_owned_fields(payload, &skeleton).is_err()
-                || serde_json::from_value::<Plan>(payload.clone()).is_err()
-            {
+            let path = if complete_planner_owned_fields(payload, &skeleton).is_err() {
+                Some(String::new())
+            } else {
+                planner_invalid_path(payload)
+            };
+            if let Some(path) = path {
+                planner_diagnostic = Some(path);
                 result.outcome = JobOutcome::Failed(thala_domain::job::FailureClass::OutputInvalid);
             }
         }
@@ -389,7 +515,9 @@ fn harvest_job_with_throttle_fence(
         &runtime_dir,
         &config.inherited_env,
     );
+    // 同 UID 的 job 可以改寫 gate 結果，預設不採信 ship_required；受管的同 UID 直接部署由 owner 接受此差異。
     if runtime.isolation == thala_domain::job::JobIsolation::SameUidOptIn
+        && !config.is_managed_same_uid(runtime.isolation)
         && matches!(
             &launch.kind,
             thala_domain::job::LaunchKind::Gate { gate, .. }
@@ -431,7 +559,7 @@ fn harvest_job_with_throttle_fence(
     }
     // §13.4 harvest 讀 worktree 前一刻（WP8-4）：BeforeHarvest 摘要與 WorktreeChanged 判定。
     // store 寫入失敗（含自動介入列）回傳 Err，harvest 下一輪重試，不在未判定時放行讀取。
-    // 容器部署只讀 root daemon 寫入的 AgentExited／BeforeHarvest 兩列；BeforeHarvest 尚未寫入時
+    // 容器或持有租約時只讀 root daemon 寫入的 AgentExited／BeforeHarvest 兩列；BeforeHarvest 尚未寫入時
     // 本輪提前返回稍後重試（比照 processes_cleared 為 false）。
     if launch.worktree_path.is_some() {
         let verdicts = if core_reads_worktree {
@@ -578,16 +706,29 @@ fn harvest_job_with_throttle_fence(
         quota,
         quality: quality_record,
     };
-    thala_store::write::harvest_job_result_with_capability_before_commit_and_touched_paths_and_usage(
+    thala_store::write::harvest_job_result_with_diagnostic(
         connection,
         &record,
         capability.as_ref(),
         candidate_touched_paths,
-        usage.as_ref(),
+        (usage.as_ref(), planner_diagnostic.as_deref()),
         now,
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
     .map_err(store_error)?;
+    crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestAfterCommit);
+    if let Some(path) = planner_diagnostic {
+        eprintln!(
+            "planner 輸出無效：job {} attempt {} path {}",
+            job.r#ref.job,
+            job.r#ref.attempt,
+            if path.is_empty() {
+                "無法定位"
+            } else {
+                &path
+            }
+        );
+    }
     // Only the successful collector diagnoses an optional read failure. Retried transactions
     // cannot repeat it, and Core's existing log keeps diagnostics out of libtest's result lines.
     if let Some(error) = stdout_error {
@@ -656,6 +797,95 @@ fn record_candidate_not_retained(
         seq: Seq(u64::try_from(next_seq).map_err(|_| invalid_data("facts sequence 超出範圍"))?),
     };
     thala_store::write::insert_decision(connection, &decision).map_err(store_error)
+}
+
+// 每個 JSON 值及結束符號單獨一行，讓 serde 的行號對應至該值或物件。
+fn planner_invalid_path(value: &serde_json::Value) -> Option<String> {
+    fn emit(
+        value: &serde_json::Value,
+        path: &str,
+        lines: &mut Vec<String>,
+        paths: &mut Vec<String>,
+    ) {
+        let mut push = |line: String, pointer: String| {
+            lines.push(line);
+            paths.push(pointer);
+        };
+        match value {
+            serde_json::Value::Object(map) => {
+                push("{".into(), path.into());
+                for (index, (key, child)) in map.iter().enumerate() {
+                    let pointer = format!("{}/{}", path, key.replace('~', "~0").replace('/', "~1"));
+                    lines.push(format!(
+                        "{}:",
+                        serde_json::to_string(key).expect("JSON key")
+                    ));
+                    paths.push(pointer.clone());
+                    emit(child, &pointer, lines, paths);
+                    if index + 1 != map.len() {
+                        lines.push(",".into());
+                        paths.push(path.into());
+                    }
+                }
+                lines.push("}".into());
+                paths.push(path.into());
+            }
+            serde_json::Value::Array(items) => {
+                push("[".into(), path.into());
+                for (index, child) in items.iter().enumerate() {
+                    let pointer = format!("{path}/{index}");
+                    emit(child, &pointer, lines, paths);
+                    if index + 1 != items.len() {
+                        lines.push(",".into());
+                        paths.push(path.into());
+                    }
+                }
+                lines.push("]".into());
+                paths.push(path.into());
+            }
+            _ => push(
+                serde_json::to_string(value).expect("JSON value"),
+                path.into(),
+            ),
+        }
+    }
+    let mut lines = Vec::new();
+    let mut paths = Vec::new();
+    emit(value, "", &mut lines, &mut paths);
+    let error = serde_json::from_str::<Plan>(&lines.join("\n")).err()?;
+    let mut path = paths
+        .get(error.line().saturating_sub(1))
+        .cloned()
+        .unwrap_or_default();
+    let message = error.to_string();
+    if let Some(field) = message
+        .strip_prefix("missing field `")
+        .and_then(|s| s.split('`').next())
+    {
+        path.push('/');
+        path.push_str(field);
+    }
+    let mut safe = String::new();
+    for segment in path.split('/').skip(1) {
+        let mut chars = segment.bytes();
+        let mut valid = true;
+        while let Some(c) = chars.next() {
+            if !(c.is_ascii_alphanumeric()
+                || c == b'_'
+                || c == b'-'
+                || (c == b'~' && matches!(chars.next(), Some(b'0' | b'1'))))
+            {
+                valid = false;
+                break;
+            }
+        }
+        if !valid || safe.len() + segment.len() + 1 > 256 {
+            break;
+        }
+        safe.push('/');
+        safe.push_str(segment);
+    }
+    Some(safe)
 }
 
 /// Validate the builder's detached HEAD again at collection time, then persist its commit through
@@ -1186,7 +1416,7 @@ fn planner_plan_output(
     claim: &thala_domain::ids::ClaimId,
     job: &Job,
     result: &JobResult,
-) -> io::Result<Option<Plan>> {
+) -> Result<Option<Plan>, PlannerPlanError> {
     if job.persona != thala_domain::persona::Persona::Planner
         || !matches!(
             thala_domain::agent::harvest_acceptance(job, result),
@@ -1201,25 +1431,20 @@ fn planner_plan_output(
     // Never include payload bytes or serde's error text: either may contain
     // credentials from an untrusted harness. Keep collection/settlement intact;
     // the caller reports this error only after the harvest has committed.
-    let invalid = |reason| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "planner job {}@{}: {reason}",
-                job.r#ref.job, job.r#ref.attempt
-            ),
-        )
+    let invalid = |code| PlannerPlanError {
+        job: job.r#ref.clone(),
+        code,
     };
     if payload.is_null() {
-        return Err(invalid("payload_missing"));
+        return Err(invalid(PlannerPlanErrorCode::PayloadMissing));
     }
     if !payload.is_object() {
-        return Err(invalid("payload_not_object"));
+        return Err(invalid(PlannerPlanErrorCode::PayloadNotObject));
     }
     let plan = serde_json::from_value::<Plan>(payload.clone())
-        .map_err(|_| invalid("plan_parse_failed"))?;
+        .map_err(|_| invalid(PlannerPlanErrorCode::PlanParseFailed))?;
     if &plan.claim != claim || plan.claim != job.claim {
-        return Err(invalid("plan_claim_mismatch"));
+        return Err(invalid(PlannerPlanErrorCode::PlanClaimMismatch));
     }
     Ok(Some(plan))
 }
@@ -1262,6 +1487,9 @@ fn adopt_planner_plan(
     plan: Plan,
     git: &thala_git::cli::GitCli,
 ) -> Result<bool, thala_store::connection::StoreError> {
+    if thala_domain::next_step::plan_review::sizing_blocks_adoption(facts, &plan) {
+        return Ok(false);
+    }
     let auth = facts
         .latest_authorization
         .as_ref()
@@ -1482,7 +1710,7 @@ fn capability_after_job(
 }
 
 /// G1（11-09 編排者裁決）：copilot 沒有非互動登入查詢，登入證據改以真 job 收取為準。
-/// `real_job` 只用來擋 copilot 的 fake job；codex／claude／agy 維持 M4 行為；pi 照 M4 不從 job 結果推得。
+/// 四種 harness 的登入失敗持續標記；copilot 真 job 成功時解除標記，fake job 與 pi 不推得登入狀態。
 fn capability_after_job_checked(
     current: Option<&SnapshotBody>,
     model: &thala_domain::authorization::AgentModel,
@@ -1519,8 +1747,7 @@ fn capability_after_job_checked(
     };
     match outcome {
         JobOutcome::Failed(FailureClass::Auth) => {
-            record.login = LoginState::LoggedOut;
-            record.login_failure_valid_until_unix = Some(now.saturating_add(3600));
+            thala_domain::agent::mark_login_required(record, now);
         }
         JobOutcome::Completed { .. } => {
             record.signals.insert(DiscoverySignalKind::RealJobResult);
@@ -1528,6 +1755,9 @@ fn capability_after_job_checked(
                 record.cli_present = true;
                 record.login = LoginState::LoggedIn;
                 record.login_failure_valid_until_unix = None;
+                if thala_domain::agent::is_login_required(record) {
+                    record.unavailable_reason = None;
+                }
             }
         }
         _ => return None,
@@ -2802,7 +3032,10 @@ fn collect_job_rollouts(
     Ok(())
 }
 
-fn stream_job_events(path: &Path, mut visit: impl FnMut(serde_json::Value)) -> io::Result<()> {
+pub(crate) fn stream_job_events(
+    path: &Path,
+    mut visit: impl FnMut(serde_json::Value),
+) -> io::Result<()> {
     use std::io::BufRead;
     let file = match open_job_stream(path) {
         Ok(file) => file,
@@ -2932,7 +3165,7 @@ fn event_time(value: &serde_json::Value) -> Option<u64> {
     unix_timestamp(value).or_else(|| utc_timestamp(value.as_str()?))
 }
 
-fn utc_timestamp(text: &str) -> Option<u64> {
+pub(crate) fn utc_timestamp(text: &str) -> Option<u64> {
     let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
     let date = date
         .split('-')
@@ -3138,6 +3371,13 @@ fn codex_windows_from_limits(
     limits: &serde_json::Value,
     observed_unix: u64,
 ) -> Vec<QuotaWindowRecord> {
+    if limits
+        .get("limit_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| id != "codex")
+    {
+        return Vec::new();
+    }
     let mut records = Vec::new();
     for key in ["primary", "secondary"] {
         let Some(window) = limits.get(key).filter(|value| value.is_object()) else {
@@ -3425,6 +3665,65 @@ mod tests {
     use thala_domain::job::{JobState, Shell};
     use thala_domain::persona::Persona;
     use thala_domain::workflow::WorkflowKind;
+
+    #[test]
+    fn planner_failure_codes_preserve_messages_and_io_kind() {
+        let job = JobRef {
+            job: JobId::from("planner"),
+            attempt: 2,
+        };
+        for (code, cause, reason) in [
+            (
+                PlannerPlanErrorCode::PayloadMissing,
+                PlannerAdoptionCause::Parse,
+                "payload_missing",
+            ),
+            (
+                PlannerPlanErrorCode::PayloadNotObject,
+                PlannerAdoptionCause::Parse,
+                "payload_not_object",
+            ),
+            (
+                PlannerPlanErrorCode::PlanParseFailed,
+                PlannerAdoptionCause::Parse,
+                "plan_parse_failed",
+            ),
+            (
+                PlannerPlanErrorCode::PlanClaimMismatch,
+                PlannerAdoptionCause::Validation,
+                "plan_claim_mismatch",
+            ),
+        ] {
+            let error = PlannerPlanError {
+                job: job.clone(),
+                code,
+            };
+            let expected = format!("planner job planner@2: {reason}");
+            assert_eq!(error.to_string(), expected);
+            let failure: PlannerAdoptionFailure = error.into();
+            assert_eq!(failure.cause, cause);
+            assert_eq!(failure.job, Some(job.clone()));
+            let io_error: io::Error = failure.into();
+            assert_eq!(io_error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(io_error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn planner_facts_failure_has_no_job() {
+        let connection = Connection::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        let git = thala_git::cli::GitCli::open(dir.path()).unwrap();
+        let failure =
+            resume_planner_adoptions(&connection, &git, &ClaimId::from("missing")).unwrap_err();
+        assert!(matches!(failure, PlannerResumeError::Facts(_)));
+    }
 
     fn m5_t0_pfix_worktree_observation_fixture() -> (Connection, LaunchRecord) {
         let connection = Connection::open_in_memory().unwrap();
@@ -4441,6 +4740,144 @@ mod tests {
     }
 
     #[test]
+    fn login_required_completed_job_respects_owner_disabled() {
+        use thala_domain::agent::UnavailableReasonKind;
+        for (name, harness) in [
+            ("codex", HarnessKind::Codex),
+            ("claude", HarnessKind::Claude),
+            ("agy", HarnessKind::Agy),
+            ("copilot", HarnessKind::Copilot),
+        ] {
+            for reason in [
+                UnavailableReasonKind::LoginRequired,
+                UnavailableReasonKind::OwnerDisabled,
+            ] {
+                let (mut current, mut model) = capability_fixture();
+                model.harness = name.into();
+                if let SnapshotBody::AgentCapability { discovered, .. } = &mut current {
+                    discovered[0].harness = harness;
+                    discovered[0].login = LoginState::LoggedOut;
+                    discovered[0].unavailable_reason = Some(reason);
+                }
+                let completed = JobOutcome::Completed {
+                    payload: serde_json::Value::Null,
+                };
+                if harness == HarnessKind::Copilot {
+                    assert_eq!(
+                        capability_after_job_checked(
+                            Some(&current),
+                            &model,
+                            &completed,
+                            100,
+                            false
+                        ),
+                        None
+                    );
+                    assert_eq!(
+                        capability_after_job_checked(
+                            Some(&current),
+                            &model,
+                            &JobOutcome::Failed(FailureClass::Auth),
+                            100,
+                            false
+                        ),
+                        None
+                    );
+                }
+                let SnapshotBody::AgentCapability { discovered, .. } =
+                    capability_after_job_checked(Some(&current), &model, &completed, 100, true)
+                        .unwrap()
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    discovered[0].unavailable_reason,
+                    if harness == HarnessKind::Copilot
+                        && reason == UnavailableReasonKind::LoginRequired
+                    {
+                        None
+                    } else {
+                        Some(reason)
+                    }
+                );
+                assert_eq!(
+                    discovered[0].login,
+                    if harness == HarnessKind::Copilot {
+                        LoginState::LoggedIn
+                    } else {
+                        LoginState::LoggedOut
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn login_required_auth_failure_preserves_supported_harnesses() {
+        for (name, harness) in [
+            ("codex", HarnessKind::Codex),
+            ("claude", HarnessKind::Claude),
+            ("agy", HarnessKind::Agy),
+            ("copilot", HarnessKind::Copilot),
+        ] {
+            let (mut current, mut model) = capability_fixture();
+            model.harness = name.into();
+            if let SnapshotBody::AgentCapability {
+                available,
+                discovered,
+            } = &mut current
+            {
+                available[0] = model.clone();
+                available.push(AgentModel {
+                    harness: name.into(),
+                    model: "another".into(),
+                });
+                discovered[0].harness = harness;
+            }
+            let SnapshotBody::AgentCapability {
+                available,
+                discovered,
+            } = capability_after_job(
+                Some(&current),
+                &model,
+                &JobOutcome::Failed(FailureClass::Auth),
+                1000,
+            )
+            .unwrap()
+            else {
+                unreachable!()
+            };
+            assert!(available.is_empty());
+            let previous = &discovered[0];
+            assert_eq!(previous.login, LoginState::LoggedOut);
+            assert!(thala_domain::agent::is_login_required(previous));
+            assert_eq!(previous.login_failure_valid_until_unix, None);
+            for login in [LoginState::Unknown, LoginState::LoggedIn] {
+                for cleared in [false, true] {
+                    let mut fresh = crate::discovery::empty_discovery(harness);
+                    fresh.login = login;
+                    let mut merged =
+                        thala_domain::agent::merge_discovery(Some(previous), fresh, 5000);
+                    thala_domain::agent::preserve_login_required(
+                        Some(previous),
+                        &mut merged,
+                        cleared,
+                    );
+                    assert_eq!(thala_domain::agent::is_login_required(&merged), !cleared);
+                    assert_eq!(
+                        merged.login,
+                        if cleared {
+                            login
+                        } else {
+                            LoginState::LoggedOut
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn f_a9_auth_harvest_marks_harness_logged_out_for_one_hour() {
         let (current, model) = capability_fixture();
         let updated = capability_after_job(
@@ -4459,7 +4896,9 @@ mod tests {
         };
         assert!(available.is_empty());
         assert_eq!(discovered[0].login, LoginState::LoggedOut);
-        assert_eq!(discovered[0].login_failure_valid_until_unix, Some(4_600));
+        // 測試名稱沿用基準。
+        assert_eq!(discovered[0].login_failure_valid_until_unix, None);
+        assert!(thala_domain::agent::is_login_required(&discovered[0]));
     }
 
     #[test]
@@ -4883,6 +5322,179 @@ mod tests {
             merge_base, base,
             "the next Core resync uses the retained candidate's B base"
         );
+    }
+
+    #[test]
+    fn planner_adoption_failure_identifies_job_and_output_codes() {
+        use std::process::Command;
+        use thala_domain::ids::{BranchName, CommitId, JobId, PlanId, ReservationId, Seq, StageId};
+        use thala_domain::job::{
+            InputManifest, Job, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+            Shell,
+        };
+        use thala_domain::persona::Persona;
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "WP10 test"]);
+        git(&["config", "user.email", "wp10@example.invalid"]);
+        fs::write(repo.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "fixture"]);
+        git(&["branch", "-M", "main"]);
+        let target = CommitId::from(git(&["rev-parse", "HEAD"]));
+        let git_cli = thala_git::cli::GitCli::open(repo.path()).unwrap();
+
+        let mut facts = ClaimFactsBuilder::development_m3().build();
+        facts.claim.target_branch = BranchName::from("main");
+        facts.merge_queue.current_tip = target.clone();
+        for gate in &facts.gates {
+            facts.gate_sources.insert(gate.identity(), target.clone());
+        }
+        let model = facts
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .find(|model| model.harness == "codex")
+            .unwrap()
+            .clone();
+        let original_plan = facts.plan.as_ref().unwrap().clone();
+        let mut output_plan = original_plan.clone();
+        output_plan.id = PlanId::from("wp10-resume-plan");
+        output_plan.revision = 2;
+        let job_ref = JobRef {
+            job: JobId::from("wp10-resume-planner"),
+            attempt: 1,
+        };
+        let runtime_envelope = RuntimeEnvelope {
+            runtime_instance_id: "ri-wp10-planner-resume".into(),
+            pid: 10,
+            process_start_time: 20,
+            process_group_id: 10,
+            nonce: "planner-resume-nonce".into(),
+        };
+        let job = Job {
+            r#ref: job_ref.clone(),
+            claim: facts.claim.id.clone(),
+            stage: StageId::from("planning"),
+            persona: Persona::Planner,
+            agent_model: model.clone(),
+            shell: Shell::Bash,
+            stage_contract_digest: Digest::of(&"planner-contract"),
+            input: InputManifest {
+                skill_list_digest: original_plan.skill_list_digest,
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+                child_inputs: BTreeMap::new(),
+            },
+            reservation: ReservationId::from("wp10-resume-reservation"),
+            generation: 1,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: Some(runtime_envelope),
+            current: true,
+        };
+        facts.jobs.push(job.clone());
+        facts.pending_results.push(JobResult {
+            binding: JobResultBinding {
+                job: job_ref,
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: "ri-wp10-planner-resume".into(),
+                resolved_agent_model: model,
+                actual_build: None,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::to_value(&output_plan).unwrap(),
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(facts.observed_seq.0.saturating_add(10)),
+            terminal_exit: Some(0),
+        });
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let persisted = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+        let persisted_job = persisted
+            .jobs
+            .iter()
+            .find(|persisted_job| persisted_job.r#ref.job.as_ref() == "wp10-resume-planner")
+            .unwrap();
+        let persisted_result = persisted
+            .pending_results
+            .iter()
+            .find(|result| result.binding.job == persisted_job.r#ref)
+            .unwrap();
+        assert!(
+            planner_plan_output(&persisted.claim.id, persisted_job, persisted_result)
+                .unwrap()
+                .is_some()
+        );
+        connection
+            .execute_batch(
+                "CREATE TRIGGER interrupt_wp10_planner_decision
+                 BEFORE INSERT ON decisions
+                 WHEN NEW.decision_id LIKE 'core-plan-%'
+                 BEGIN SELECT RAISE(FAIL, 'injected planner interruption'); END;",
+            )
+            .unwrap();
+
+        let failure = resume_planner_adoptions(&connection, &git_cli, &facts.claim.id).unwrap_err();
+        let PlannerResumeError::Adoption(failure) = failure else {
+            panic!("expected adoption failure")
+        };
+        assert_eq!(failure.cause, PlannerAdoptionCause::Adoption);
+        assert_eq!(failure.job, Some(persisted_job.r#ref.clone()));
+        let message = failure.to_string();
+        let error: io::Error = failure.into();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), message);
+
+        for (payload, expected) in [
+            (
+                serde_json::Value::Null,
+                PlannerPlanErrorCode::PayloadMissing,
+            ),
+            (
+                serde_json::json!([]),
+                PlannerPlanErrorCode::PayloadNotObject,
+            ),
+            (serde_json::json!({}), PlannerPlanErrorCode::PlanParseFailed),
+            (
+                {
+                    let mut plan = output_plan.clone();
+                    plan.claim = ClaimId::from("other");
+                    serde_json::to_value(plan).unwrap()
+                },
+                PlannerPlanErrorCode::PlanClaimMismatch,
+            ),
+        ] {
+            let mut result = persisted_result.clone();
+            result.outcome = JobOutcome::Completed { payload };
+            let error = planner_plan_output(&facts.claim.id, persisted_job, &result).unwrap_err();
+            assert_eq!(error.code, expected);
+            let message = error.to_string();
+            let io_error: io::Error = error.into();
+            assert_eq!(io_error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(io_error.to_string(), message);
+        }
     }
 
     #[test]
@@ -5423,6 +6035,46 @@ mod tests {
     }
 
     #[test]
+    fn agy_quota_reset_and_fallback_ttl() {
+        use thala_domain::job::FailureClass;
+        use thala_domain::resource::{decide_availability, AvailabilityDecision};
+        let now = 1_700_000_000;
+        let reset = now + 344_149;
+        let windows = [QuotaWindowRecord {
+            window: QuotaWindowKind::Weekly,
+            used_pct: Some(100),
+            resets_at_unix: Some(reset),
+            source: QuotaSourceKind::RealJobEvent,
+            observed_unix: now,
+        }];
+        let failed = JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted);
+        let markers = BTreeSet::new();
+        let mut observation = observe("agy", b"", &failed, &markers, now);
+        observation.rollout = &windows;
+        let updated = quota_snapshot_after_stdout(&quota_base("agy"), &observation).unwrap();
+        let before = merge_quota_windows(&updated, &[], reset - 1, 21_600);
+        let after = merge_quota_windows(&updated, &[], reset, 21_600);
+        assert_eq!(
+            decide_availability(&before),
+            AvailabilityDecision::SkipToNext
+        );
+        assert_eq!(
+            decide_availability(&after),
+            AvailabilityDecision::AvailableQuotaUnknown
+        );
+        observation.rollout = &[];
+        let fallback = quota_snapshot_after_stdout(&quota_base("agy"), &observation).unwrap();
+        assert_eq!(
+            decide_availability(&merge_quota_windows(&fallback, &[], now + 21_599, 21_600)),
+            AvailabilityDecision::SkipToNext
+        );
+        assert_eq!(
+            decide_availability(&merge_quota_windows(&fallback, &[], now + 21_600, 21_600)),
+            AvailabilityDecision::AvailableQuotaUnknown
+        );
+    }
+
+    #[test]
     fn s17_2_real_job_quota_event_updates_snapshot() {
         use thala_domain::resource::{decide_availability, AvailabilityDecision};
         let now = 1_700_000_000;
@@ -5495,6 +6147,178 @@ mod tests {
             ),
         )
         .is_none());
+    }
+
+    fn d3_fixture(name: &str) -> serde_json::Value {
+        let text = match name {
+            "claude" => include_str!("../tests/fixtures/m4_wp7/claude-stream-samples.json"),
+            _ => include_str!("../tests/fixtures/m4_wp7/codex-token-count-samples.json"),
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn d3_codex_stdout(rate_limits: &serde_json::Value) -> Vec<u8> {
+        serde_json::json!({"type": "token_count", "rate_limits": rate_limits})
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn shared_quota_codex_limit_id_filters_other_limits() {
+        let samples = d3_fixture("codex");
+        let mut limits = samples["rate_limits_variants"][0].clone();
+        assert_eq!(codex_windows_from_limits(&limits, 100).len(), 1);
+        limits["limit_id"] = serde_json::Value::Null;
+        assert_eq!(codex_windows_from_limits(&limits, 100).len(), 1);
+        limits.as_object_mut().unwrap().remove("limit_id");
+        assert_eq!(codex_windows_from_limits(&limits, 100).len(), 1);
+        for id in ["premium", "other"] {
+            limits["limit_id"] = serde_json::json!(id);
+            assert!(codex_windows_from_limits(&limits, 100).is_empty());
+        }
+        let stdout = serde_json::json!({"type":"rate_limit_event", "rate_limit_info":{"unifiedWindows":{"other":{"utilization":1.0}}}}).to_string();
+        assert!(quota_windows_from_stdout("claude", stdout.as_bytes(), 100).is_empty());
+    }
+
+    #[test]
+    fn d3_claude_fixture_event_parses_real_values_unchanged() {
+        use thala_domain::resource::merge_quota_windows;
+        let samples = d3_fixture("claude");
+        let event = &samples["events"][0]["event"];
+        let stdout = event.to_string().into_bytes();
+        let windows = quota_windows_from_stdout("claude", &stdout, 1_792_000_000);
+        let weekly = windows
+            .iter()
+            .find(|w| w.window == QuotaWindowKind::Weekly)
+            .unwrap();
+        assert_eq!(weekly.used_pct, Some(35));
+        assert_eq!(weekly.resets_at_unix, Some(1_792_357_200));
+        let five = windows
+            .iter()
+            .find(|w| w.window == QuotaWindowKind::FiveHour)
+            .unwrap();
+        assert_eq!(five.used_pct, Some(17));
+        assert_eq!(five.resets_at_unix, Some(1_792_038_600));
+        let merged = merge_quota_windows(&quota_base("claude"), &windows, 1_792_000_000, 21_600);
+        assert_eq!(merged.weekly_remaining_pct, Some(65));
+        assert_eq!(merged.weekly_reset_unix, Some(1_792_357_200));
+        assert_eq!(merged.five_hour_reset_unix, Some(1_792_038_600));
+        assert!(!merged.five_hour_exhausted);
+    }
+
+    #[test]
+    fn d3_codex_fixture_variants_parse_real_values_unchanged() {
+        use thala_domain::resource::merge_quota_windows;
+        let samples = d3_fixture("codex");
+        let variants = &samples["rate_limits_variants"];
+        let windows =
+            quota_windows_from_stdout("codex", &d3_codex_stdout(&variants[0]), 1_700_000_000);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].window, QuotaWindowKind::Weekly);
+        let merged = merge_quota_windows(&quota_base("codex"), &windows, 1_700_000_000, 21_600);
+        assert_eq!(merged.weekly_remaining_pct, Some(100));
+        assert_eq!(merged.weekly_reset_unix, Some(1_800_000_000));
+
+        let premium = &variants[1];
+        assert_eq!(premium["limit_id"], "premium");
+        assert!(premium["primary"].is_null() && premium["secondary"].is_null());
+        let windows = quota_windows_from_stdout("codex", &d3_codex_stdout(premium), 1_700_000_000);
+        assert!(windows.is_empty());
+        let merged = merge_quota_windows(&quota_base("codex"), &windows, 1_700_000_000, 21_600);
+        assert_eq!(merged.weekly_remaining_pct, None);
+    }
+
+    #[test]
+    fn d3_codex_missing_or_invalid_fields_yield_no_window_and_keep_observation() {
+        use thala_domain::resource::merge_quota_windows;
+        let mut previous = quota_base("codex");
+        previous.weekly_remaining_pct = Some(42);
+        previous.weekly_reset_unix = Some(1_900_000_000);
+        previous.observed_unix = Some(1_699_999_000);
+        previous.valid_until_unix = Some(1_900_000_000);
+        previous.weekly_observed_unix = Some(1_699_999_000);
+        let cases = [
+            (
+                "missing used_percent",
+                serde_json::json!({"window_minutes": 10080, "resets_at": 1800000000}),
+            ),
+            (
+                "string used_percent",
+                serde_json::json!({"used_percent": "10", "window_minutes": 10080, "resets_at": 1800000000}),
+            ),
+            (
+                "unknown window_minutes",
+                serde_json::json!({"used_percent": 10.0, "window_minutes": 60, "resets_at": 1800000000}),
+            ),
+            (
+                "missing window_minutes",
+                serde_json::json!({"used_percent": 10.0, "resets_at": 1800000000}),
+            ),
+        ];
+        for (label, primary) in cases {
+            let limits = serde_json::json!({"primary": primary, "secondary": null});
+            let windows =
+                quota_windows_from_stdout("codex", &d3_codex_stdout(&limits), 1_700_000_000);
+            assert!(windows.is_empty(), "{label}");
+            let merged = merge_quota_windows(&previous, &windows, 1_700_000_000, 21_600);
+            // valid_until_unix 是由 TTL 重新推導的欄位，不屬於觀測值；觀測值本身不得被改寫。
+            assert_eq!(merged.weekly_remaining_pct, Some(42), "{label}");
+            assert_eq!(
+                merged.weekly_reset_unix, previous.weekly_reset_unix,
+                "{label}"
+            );
+            assert_eq!(
+                merged.weekly_observed_unix, previous.weekly_observed_unix,
+                "{label}"
+            );
+            assert_eq!(merged.observed_unix, previous.observed_unix, "{label}");
+            assert_eq!(
+                merged.five_hour_exhausted, previous.five_hour_exhausted,
+                "{label}"
+            );
+            assert_eq!(merged.five_hour_reset_unix, None, "{label}");
+        }
+    }
+
+    #[test]
+    fn d3_counterexample_two_five_hour_low_remaining_still_dispatches() {
+        use thala_domain::resource::{
+            decide_availability, merge_quota_windows, AvailabilityDecision,
+        };
+        let window = |kind, used, reset| QuotaWindowRecord {
+            window: kind,
+            used_pct: Some(used),
+            resets_at_unix: Some(reset),
+            source: QuotaSourceKind::RealJobEvent,
+            observed_unix: 1_000,
+        };
+        let base = quota_base("claude");
+        // 週剩餘 50%、5 小時剩餘 5%（未耗盡）：仍可派工。
+        let low = merge_quota_windows(
+            &base,
+            &[
+                window(QuotaWindowKind::Weekly, 50, 500_000),
+                window(QuotaWindowKind::FiveHour, 95, 5_000),
+            ],
+            1_100,
+            21_600,
+        );
+        assert_eq!(low.weekly_remaining_pct, Some(50));
+        assert!(!low.five_hour_exhausted);
+        assert_eq!(decide_availability(&low), AvailabilityDecision::Available);
+        // 5 小時已用 100% 且未到重置：不可派工；過重置時間後恢復。
+        let windows = [
+            window(QuotaWindowKind::Weekly, 50, 500_000),
+            window(QuotaWindowKind::FiveHour, 100, 5_000),
+        ];
+        let before = merge_quota_windows(&base, &windows, 4_999, 21_600);
+        assert_eq!(
+            decide_availability(&before),
+            AvailabilityDecision::TemporarilyUnavailable
+        );
+        let after = merge_quota_windows(&base, &windows, 5_000, 21_600);
+        assert!(!after.five_hour_exhausted);
+        assert_eq!(decide_availability(&after), AvailabilityDecision::Available);
     }
 
     #[test]
@@ -5935,6 +6759,574 @@ mod tests {
     #[cfg(unix)]
     mod wp7_collection {
         include!("../tests/common/m4_wp7.rs");
+
+        #[test]
+        fn shared_quota_harvest_uses_other_models_observation() {
+            for harness in ["claude", "agy"] {
+                let (root, connection, config, job, launch) = fixture(harness);
+                let mut other = quota_base(harness);
+                other.agent_model.model = "other".into();
+                other.weekly_remaining_pct = Some(65);
+                other.weekly_reset_unix = Some(100000);
+                other.observed_unix = Some(2000);
+                other.weekly_observed_unix = Some(2000);
+                thala_store::write::insert_snapshot(
+                    &connection,
+                    &thala_domain::snapshot::Snapshot::new(
+                        SnapshotKind::Quota,
+                        Seq(2000),
+                        SnapshotBody::Quota(other),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                let dir = root.path().join("job-wp7-collect@1");
+                forward_wrapper_quota(&dir, &launch, 1000);
+                let samples: serde_json::Value = serde_json::from_str(include_str!(
+                    "../tests/fixtures/m4_wp7/claude-stream-samples.json"
+                ))
+                .unwrap();
+                let mut event = samples["events"][0]["event"].clone();
+                event["rate_limit_info"]["unifiedWindows"]["seven_day"]["utilization"] =
+                    0.95.into();
+                event["rate_limit_info"]["unifiedWindows"]["seven_day"]["resetsAt"] = 100000.into();
+                fs::write(dir.join("stdout.log"), serde_json::to_vec(&event).unwrap()).unwrap();
+                collect(&connection, &config, &job, 4000);
+                let facts = thala_store::facts::load_claim_facts_with_runtime(
+                    &connection,
+                    &job.claim,
+                    "wp7-runtime",
+                    4000,
+                )
+                .unwrap();
+                let rows: Vec<_> = facts
+                    .resources
+                    .subscriptions
+                    .iter()
+                    .filter(|r| r.subscription == harness)
+                    .collect();
+                let other = rows
+                    .iter()
+                    .find(|r| r.agent_model.model == "other")
+                    .unwrap();
+                assert_eq!(
+                    other.weekly_remaining_pct,
+                    Some(if harness == "claude" { 5 } else { 65 })
+                );
+                if harness == "claude" {
+                    let current = rows
+                        .iter()
+                        .find(|r| r.agent_model == job.agent_model)
+                        .unwrap();
+                    assert_eq!(current.weekly_remaining_pct, Some(5));
+                    assert_eq!(current.weekly_observed_unix, Some(2000));
+                }
+            }
+        }
+
+        #[test]
+        fn local_leased_harvest_waits_for_root_digest() {
+            let (root, connection, config, job, mut launch) = fixture("codex");
+            let worktree = root.path().join("worktree");
+            fs::create_dir(&worktree).unwrap();
+            launch.worktree_path = Some(worktree.display().to_string());
+            crate::envelope_io::write_json_atomic(
+                root.path().join("job-wp7-collect@1/launch.json"),
+                &launch,
+            )
+            .unwrap();
+            connection.execute(
+                "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq) VALUES ('local-test:1', 'builder', 39999, 39999, ?1, 1, 4)",
+                [job.r#ref.job.as_ref()],
+            ).unwrap();
+            thala_store::write::mark_uid_processes_cleared(&connection, &job.r#ref).unwrap();
+            let git = thala_git::cli::GitCli::open(root.path()).unwrap();
+            let process = crate::platform::unix::process_tree_port(BTreeMap::new());
+            harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3000).unwrap();
+            assert_eq!(
+                thala_store::facts::latest_harvest_digest_request(&connection, &job.r#ref).unwrap(),
+                Some(1)
+            );
+            let count: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM worktree_digests WHERE checkpoint = 'agent_exited'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+            let collected: i64 = connection
+                .query_row(
+                    "SELECT terminal_collected FROM jobs WHERE job_id = ?1",
+                    [job.r#ref.job.as_ref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(collected, 0);
+        }
+
+        #[test]
+        fn local_harvest_digest_responses_and_unleased_path() {
+            for (leased, changed) in [(true, false), (true, true), (false, false)] {
+                let (root, connection, config, job, mut launch) = fixture("codex");
+                let worktree = root.path().join("worktree");
+                fs::create_dir_all(worktree.join(".git")).unwrap();
+                fs::write(worktree.join(".git/HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+                fs::write(worktree.join("output"), b"result").unwrap();
+                launch.worktree_path = Some(worktree.display().to_string());
+                let dir = root.path().join("job-wp7-collect@1");
+                crate::envelope_io::write_json_atomic(dir.join("launch.json"), &launch).unwrap();
+                forward_wrapper_quota(&dir, &launch, 1000);
+                let mut terminal: TerminalRecord =
+                    crate::envelope_io::read_json(dir.join("terminal.json")).unwrap();
+                terminal.workspace_check = Some(thala_domain::job::WorkspaceCheckFacts {
+                    head_branch: None,
+                    head_commit: None,
+                    head_descends_from_launch: true,
+                    registered_branch: None,
+                    worktrees_after: BTreeSet::new(),
+                    seed_digests_after: BTreeMap::new(),
+                });
+                crate::envelope_io::write_json_atomic(dir.join("terminal.json"), &terminal)
+                    .unwrap();
+                if leased {
+                    connection.execute(
+                        "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq) VALUES ('local-test:1', 'builder', 39999, 39999, ?1, 1, 4)",
+                        [job.r#ref.job.as_ref()],
+                    ).unwrap();
+                    thala_store::write::mark_uid_processes_cleared(&connection, &job.r#ref)
+                        .unwrap();
+                    crate::worktree_digest::record_checkpoint(
+                        &connection,
+                        &job.r#ref,
+                        thala_domain::intervention::JobCheckpointKind::AgentExited,
+                        &worktree,
+                        root.path(),
+                        2999,
+                    )
+                    .unwrap();
+                }
+                let git = thala_git::cli::GitCli::open(root.path()).unwrap();
+                let process = crate::platform::unix::process_tree_port(BTreeMap::new());
+                harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3000)
+                    .unwrap();
+                let request =
+                    thala_store::facts::latest_harvest_digest_request(&connection, &job.r#ref)
+                        .unwrap();
+                if leased {
+                    assert_eq!(request, Some(1));
+                    assert!(
+                        thala_store::facts::load_job_results(&connection, &job.claim)
+                            .unwrap()
+                            .is_empty()
+                    );
+                    if changed {
+                        fs::write(worktree.join("output"), b"changed").unwrap();
+                    }
+                    crate::worktree_digest::answer_harvest_request(
+                        &connection,
+                        &job.r#ref,
+                        1,
+                        Ok(&worktree),
+                        root.path(),
+                        3001,
+                    )
+                    .unwrap();
+                    harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3002)
+                        .unwrap();
+                } else {
+                    assert_eq!(request, None);
+                    let count: i64 = connection.query_row(
+                        "SELECT count(*) FROM worktree_digests WHERE checkpoint IN ('agent_exited', 'before_harvest')",
+                        [], |row| row.get(0)).unwrap();
+                    assert_eq!(count, 2);
+                }
+                let results =
+                    thala_store::facts::load_job_results(&connection, &job.claim).unwrap();
+                let result = results
+                    .iter()
+                    .find(|result| result.binding.job == job.r#ref)
+                    .unwrap();
+                if changed {
+                    assert!(matches!(
+                        result.outcome,
+                        JobOutcome::Failed(FailureClass::Sandbox)
+                    ));
+                    let detections: i64 = connection
+                        .query_row("SELECT count(*) FROM interventions", [], |row| row.get(0))
+                        .unwrap();
+                    assert_eq!(detections, 1);
+                } else {
+                    assert!(
+                        matches!(result.outcome, JobOutcome::Completed { .. }),
+                        "{:?}",
+                        result.outcome
+                    );
+                }
+            }
+        }
+
+        fn fixture_builder(
+            harness: &str,
+        ) -> (
+            tempfile::TempDir,
+            thala_store::connection::StoreConnectionReceipt,
+            DaemonConfig,
+            Job,
+            LaunchRecord,
+        ) {
+            let root = tempfile::tempdir().unwrap();
+            let git_config = root.path().join("gitconfig");
+            fs::write(&git_config, b"").unwrap();
+            assert!(std::process::Command::new("git")
+                .env_clear()
+                .env("HOME", root.path())
+                .env("GIT_CONFIG_GLOBAL", git_config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(root.path())
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success());
+            let connection =
+                thala_store::connection::open_path(&root.path().join("state.db")).unwrap();
+            let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("wp7-harvest").build();
+            let model = AgentModel {
+                harness: harness.into(),
+                model: "m".into(),
+            };
+            facts.authorization.allowed_agent_models.push(model.clone());
+            facts.authorization.max_concurrent_jobs_per_subscription = 3;
+            facts.authorization.max_concurrent_jobs_global = 8;
+            facts.authorization.api_fallback =
+                thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions;
+            thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+            let config: DaemonConfig = serde_json::from_value(serde_json::json!({
+        "paths": { "state_dir": root.path(), "state_db": root.path().join("state.db"),
+            "runtime_root":root.path(),"worktree_root":root.path(),"isolation_root":root.path(),
+            "job_home_root":root.path(),"skill_mount_root":root.path(),"skills_root":root.path(),
+            "skill_cache_root":root.path(),"credential_source_home":root.path(),"monitor_endpoint":root.path().join("monitor.sock") },
+        "repo_dir":root.path(),"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,
+        "discovery_concurrency":1,"launch_quota_max_age_secs":3600,"job_timeout_secs":{},"gate_timeout_secs":1,
+        "straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":1,"worktree_capacity":8,
+        "job_git_identity":["test","test@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{}
+    })).unwrap();
+            let budget = Budget::new(
+                BudgetId::from("wp7-claim-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .unwrap();
+            write::insert_budget(&connection, &budget).unwrap();
+            if harness == "pi" {
+                write::insert_budget(
+                    &connection,
+                    &Budget::new(
+                        BudgetId::from("api:pi:p:v1"),
+                        BudgetScope::Api,
+                        BudgetOwner::Api {
+                            provider: "pi:p".into(),
+                        },
+                        Units(200),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            } else {
+                write::insert_snapshot(
+                    &connection,
+                    &thala_domain::snapshot::Snapshot::new(
+                        SnapshotKind::Quota,
+                        Seq(1),
+                        SnapshotBody::Quota(quota_base(harness)),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            let stage = facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .stages
+                .iter()
+                .find(|stage| stage.persona == Persona::Builder)
+                .unwrap();
+            let mut job = Job {
+                r#ref: JobRef {
+                    job: JobId::from("wp7-builder"),
+                    attempt: 1,
+                },
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: stage.persona,
+                agent_model: model.clone(),
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: InputManifest {
+                    skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                    child_inputs: BTreeMap::new(),
+                },
+                reservation: ReservationId::from("wp7-reserve"),
+                generation: 0,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            let ledger = |id: &str, kind| LedgerEntry {
+                id: LedgerEntryId::from(id),
+                budget: budget.id.clone(),
+                reservation: job.reservation.clone(),
+                kind,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(0),
+            };
+            let record = DispatchRecord {
+                job: job.clone(),
+                estimate: ledger("wp7-estimate", LedgerKind::Estimate),
+                reserve: ledger("wp7-reserve", LedgerKind::Reserve),
+            };
+            let trace = thala_domain::resource::fallback_trace(
+                std::slice::from_ref(&model),
+                &thala_domain::resource::ResourceFacts {
+                    subscriptions: vec![],
+                    api_budget_remaining: Units(200),
+                    running_jobs_global: 0,
+                    running_jobs_per_subscription: BTreeMap::new(),
+                    workspace_capacity: 8,
+                    subscription_reservations: vec![],
+                    concurrency_limits: None,
+                    running_jobs_per_provider: Default::default(),
+                    provider_of_model: Default::default(),
+                    capability_tiers: None,
+                    reviewer_tier_rule: Default::default(),
+                    reservation_quota_pct: Default::default(),
+                    policy_slot_caps: Default::default(),
+                },
+                thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions,
+                Units(100),
+            );
+            assert_eq!(
+                write::dispatch_job_with_api_budget_and_trace(
+                    &connection,
+                    &record,
+                    8,
+                    1000,
+                    (harness == "pi").then_some("p"),
+                    (harness == "pi").then_some(Units(100)),
+                    Some(&trace),
+                    &pi_provider_mapping(&record.job.agent_model),
+                )
+                .unwrap(),
+                write::DispatchOutcome::Dispatched
+            );
+            let envelope = RuntimeEnvelope {
+                runtime_instance_id: "wp7-runtime".into(),
+                pid: 99999999,
+                process_start_time: 1,
+                process_group_id: 99999999,
+                nonce: "wp7-nonce".into(),
+            };
+            connection.execute(
+                "UPDATE jobs SET state = 'launched', runtime_instance_id = ?1, pid = ?2, process_start_time = ?3, process_group_id = ?4, nonce = ?5, launched_unix = 1000 WHERE job_id = ?6 AND attempt = ?7",
+                rusqlite::params![envelope.runtime_instance_id, envelope.pid, envelope.process_start_time, envelope.process_group_id, envelope.nonce, job.r#ref.job.as_ref(), job.r#ref.attempt],
+            ).unwrap();
+            connection.execute("INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq) VALUES (?1, ?2, 'wp7-runtime', 'daemon', 'tree_exited', 1000)", rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt]).unwrap();
+            job.state = JobState::Launched(envelope.clone());
+            job.last_runtime_envelope = Some(envelope.clone());
+            let home = root.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            let launch = LaunchRecord {
+                format_version: 1,
+                job: job.r#ref.clone(),
+                claim: job.claim.clone(),
+                stage: job.stage.clone(),
+                persona: job.persona,
+                kind: LaunchKind::Harness,
+                agent_model: model,
+                shell: Shell::Bash,
+                shell_program: "bash".into(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                skill_list_digest: job.input.skill_list_digest,
+                materialized_skills: vec![],
+                skill_mount: home.to_string_lossy().into(),
+                runtime_instance_id: envelope.runtime_instance_id.clone(),
+                nonce: envelope.nonce.clone(),
+                isolation: JobIsolation::UidSeparated,
+                worktree_path: None,
+                job_home: home.to_string_lossy().into(),
+                argv: vec![],
+                env: BTreeMap::new(),
+                uid_gid: None,
+                timeout_secs: 60,
+                launch_commit: None,
+                worktrees_before: BTreeSet::new(),
+                seed_digests: BTreeMap::new(),
+                checkout_baseline_digest: None,
+                build_input: None,
+            };
+            let runtime = RuntimeRecord {
+                format_version: 1,
+                job: job.r#ref.clone(),
+                envelope: envelope.clone(),
+                resolved_agent_model: job.agent_model.clone(),
+                process_tree: ProcessTreeRef::ProcessGroup {
+                    pgid: envelope.process_group_id,
+                },
+                isolation: JobIsolation::UidSeparated,
+                launched_unix: 1000,
+            };
+            let dir = root.path().join("job-wp7-builder@1");
+            fs::create_dir_all(&dir).unwrap();
+            crate::envelope_io::write_json_atomic(dir.join("launch.json"), &launch).unwrap();
+            crate::envelope_io::write_json_atomic(dir.join("runtime.json"), &runtime).unwrap();
+            (root, connection, config, job, launch)
+        }
+
+        #[test]
+        fn local_builder_harvest_uses_root_digest() {
+            use thala_domain::ids::CommitId;
+            for changed in [false, true] {
+                let (root, connection, mut config, job, mut launch) = fixture_builder("codex");
+                let run_git = |path: &Path, args: &[&str]| {
+                    let output = std::process::Command::new("git")
+                        .env_remove("GIT_OBJECT_DIRECTORY")
+                        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                        .env("HOME", root.path())
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", root.path().join("gitconfig"))
+                        .arg("-C")
+                        .arg(path)
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+                };
+                run_git(
+                    root.path(),
+                    &["config", "user.email", "test@example.invalid"],
+                );
+                run_git(root.path(), &["config", "user.name", "test"]);
+                fs::write(root.path().join("seed"), b"seed").unwrap();
+                run_git(root.path(), &["add", "seed"]);
+                run_git(root.path(), &["commit", "-qm", "seed"]);
+                let base = run_git(root.path(), &["rev-parse", "HEAD"]);
+                let worktree = root.path().join("worktree");
+                run_git(
+                    root.path(),
+                    &[
+                        "worktree",
+                        "add",
+                        "--detach",
+                        worktree.to_str().unwrap(),
+                        "HEAD",
+                    ],
+                );
+                fs::write(worktree.join("output"), b"result").unwrap();
+                run_git(&worktree, &["add", "output"]);
+                run_git(&worktree, &["commit", "-qm", "result"]);
+                let head = run_git(&worktree, &["rev-parse", "HEAD"]);
+                launch.persona = Persona::Builder;
+                launch.worktree_path = Some(worktree.display().to_string());
+                launch.launch_commit = Some(CommitId::from(base));
+                config.paths.import_quarantine_root =
+                    root.path().join("quarantine").display().to_string();
+                connection.execute("INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, branch, created_seq) VALUES ('local-builder@1', ?1, ?2, ?3, ?4, 'thala/local-builder', 1001)", rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt, job.claim.as_ref(), worktree.display().to_string()]).unwrap();
+                connection.execute("INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('local-builder@1', 1001, 'intended')", []).unwrap();
+                let dir = root.path().join("job-wp7-builder@1");
+                crate::envelope_io::write_json_atomic(dir.join("launch.json"), &launch).unwrap();
+                forward_wrapper_quota(&dir, &launch, 1000);
+                let mut terminal: TerminalRecord =
+                    crate::envelope_io::read_json(dir.join("terminal.json")).unwrap();
+                terminal.workspace_check = Some(thala_domain::job::WorkspaceCheckFacts {
+                    head_branch: None,
+                    head_commit: Some(CommitId::from(head)),
+                    head_descends_from_launch: true,
+                    registered_branch: None,
+                    worktrees_after: BTreeSet::new(),
+                    seed_digests_after: BTreeMap::new(),
+                });
+                crate::envelope_io::write_json_atomic(dir.join("terminal.json"), &terminal)
+                    .unwrap();
+                connection.execute("INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq) VALUES ('local-test:1', 'builder', 39999, 39999, ?1, 1, 4)", [job.r#ref.job.as_ref()]).unwrap();
+                thala_store::write::mark_uid_processes_cleared(&connection, &job.r#ref).unwrap();
+                crate::worktree_digest::record_checkpoint(
+                    &connection,
+                    &job.r#ref,
+                    thala_domain::intervention::JobCheckpointKind::AgentExited,
+                    &worktree,
+                    root.path(),
+                    2999,
+                )
+                .unwrap();
+                let git = thala_git::cli::GitCli::open(root.path()).unwrap();
+                let process = crate::platform::unix::process_tree_port(BTreeMap::new());
+                harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3000)
+                    .unwrap();
+                assert_eq!(
+                    thala_store::facts::latest_harvest_digest_request(&connection, &job.r#ref)
+                        .unwrap(),
+                    Some(1)
+                );
+                assert!(
+                    thala_store::facts::load_job_results(&connection, &job.claim)
+                        .unwrap()
+                        .is_empty()
+                );
+                if changed {
+                    fs::write(worktree.join("output"), b"changed").unwrap();
+                }
+                crate::worktree_digest::answer_harvest_request(
+                    &connection,
+                    &job.r#ref,
+                    1,
+                    Ok(&worktree),
+                    root.path(),
+                    3001,
+                )
+                .unwrap();
+                harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3002)
+                    .unwrap();
+                let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+                let result = facts
+                    .pending_results
+                    .iter()
+                    .find(|result| result.binding.job == job.r#ref)
+                    .unwrap();
+                if changed {
+                    assert!(matches!(
+                        result.outcome,
+                        JobOutcome::Failed(FailureClass::Sandbox)
+                    ));
+                    assert!(facts.candidates.is_empty());
+                } else {
+                    assert!(
+                        matches!(result.outcome, JobOutcome::Completed { .. }),
+                        "{:?}",
+                        result.outcome
+                    );
+                    assert!(facts
+                        .candidates
+                        .iter()
+                        .any(|candidate| candidate.accepted.is_some()));
+                }
+            }
+        }
 
         #[test]
         fn s11_6_unreadable_stdout_is_diagnosed_once_without_blocking_harvest() {
@@ -7543,8 +8935,6 @@ pub(crate) mod m5_probe_harvest {
     use std::io;
     #[cfg(any(test, feature = "test-support"))]
     use std::path::Path;
-    #[cfg(test)]
-    use std::path::PathBuf;
 
     #[cfg(any(test, feature = "test-support"))]
     use thala_domain::intervention::JobCheckpointKind;
@@ -7609,30 +8999,18 @@ pub(crate) mod m5_probe_harvest {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
-        use std::sync::Mutex;
 
         use thala_domain::ids::JobId;
 
         use crate::isolation_run::job_isolation_verdict;
-
-        /// 寫出可執行的假探針；與其他測試的 fork 競爭以 `SCRIPT_LOCK` 序列化，避免 ETXTBSY。
-        static SCRIPT_LOCK: Mutex<()> = Mutex::new(());
+        use crate::isolation_run::tests::{fake_probe, SCRIPT_LOCK};
 
         fn job_of(id: &str) -> JobRef {
             JobRef {
                 job: JobId::from(id),
                 attempt: 1,
             }
-        }
-
-        fn fake_probe(dir: &Path, body: &str) -> PathBuf {
-            let path = dir.join("fake-probe");
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake probe");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-            path
         }
 
         /// 建一個含單一 job 列與對應租約的 in-memory store（`isolation_probes` 外鍵需要 jobs 列）。
@@ -7672,6 +9050,41 @@ pub(crate) mod m5_probe_harvest {
                 )
                 .expect("seed");
             connection
+        }
+
+        #[test]
+        fn local_lease_controls_core_worktree_access() {
+            use crate::config::DeploymentKind;
+            let connection = seeded_connection();
+            let leased = job_of("job-1");
+            let absent = job_of("absent");
+            assert!(!super::super::core_reads_worktree(
+                &connection,
+                DeploymentKind::Container,
+                &leased
+            )
+            .unwrap());
+            assert!(!super::super::core_reads_worktree(
+                &connection,
+                DeploymentKind::Container,
+                &absent
+            )
+            .unwrap());
+            assert!(!super::super::core_reads_worktree(
+                &connection,
+                DeploymentKind::Local,
+                &leased
+            )
+            .unwrap());
+            assert!(
+                super::super::core_reads_worktree(&connection, DeploymentKind::Local, &absent)
+                    .unwrap()
+            );
+            connection.execute_batch("DROP TABLE uid_leases").unwrap();
+            assert!(
+                super::super::core_reads_worktree(&connection, DeploymentKind::Local, &leased)
+                    .is_err()
+            );
         }
 
         fn probe_row(

@@ -1,9 +1,9 @@
 //! §5 SQLite schema 常數（規格 §5「§5 常數」）。
 //!
-//! `TABLES`／`TRIGGERS` 與 migrations 0001～0006 對應；migration 測試以名稱集合斷言兩者一致。
+//! `TABLES`／`TRIGGERS` 與 migrations 0001～0007 對應；migration 測試以名稱集合斷言兩者一致。
 //! 名稱依 SQL 檔案的出現順序排列。
 
-/// M1～M3 的 34 張表、M4 0005 的 20 張表與 M5 0006 的 38 張表。`sqlite_sequence` 不在此列。
+/// M1～M3 的 34 張表、M4 0005 的 20 張表與 M5 0006 的 38 張表、M6 0007 的 3 張表。`sqlite_sequence` 不在此列。
 pub const TABLES: &[&str] = &[
     "sequence",
     "specs",
@@ -97,9 +97,12 @@ pub const TABLES: &[&str] = &[
     "isolation_incidents",
     "isolation_incident_resolutions",
     "isolation_incident_cleanups",
+    "scheduling_policy_versions",
+    "scheduling_events",
+    "planner_output_diagnostics",
 ];
 
-/// migrations 0001～0006 所有 `CREATE TRIGGER` 名稱。
+/// migrations 0001～0007 所有 `CREATE TRIGGER` 名稱。
 pub const TRIGGERS: &[&str] = &[
     "specs_immutable",
     "specs_no_delete",
@@ -398,4 +401,8 @@ pub const TRIGGERS: &[&str] = &[
     "isolation_incident_cleanups_mutation_audit_insert",
     "isolation_incident_cleanups_mutation_audit_update",
     "isolation_incident_cleanups_mutation_audit_delete",
+    "scheduling_policy_versions_immutable",
+    "scheduling_policy_versions_no_delete",
+    "scheduling_events_immutable",
+    "scheduling_events_no_delete",
 ];

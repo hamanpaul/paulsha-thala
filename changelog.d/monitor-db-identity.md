@@ -1,0 +1,1 @@
+- Monitor runtime 狀態新增可選 DB 身分摘要，並記錄 consumer 的 cursor 恢復契約。

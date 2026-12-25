@@ -738,8 +738,11 @@ docker() {
                 root = Path(directory)
                 (root / 'bin').mkdir()
                 binary = root / 'bin/thala-core'
-                binary.write_text('#!/bin/sh\nif [ "$1" = --release-manifest ]; then printf \'%s\\n\' \'{"schema_version":6,"daemon_protocol":1,"monitor_wire":2,"envelope_format":1,"terminal_contract":1,"stage_contract":1}\'; exit 0; fi\nprintf \'%s\\n\' \'{\"build_flavor\":\"release\",\"source_tree\":\"' + revision + '\"}\'\n')
+                binary.write_text('#!/bin/sh\nif [ "$1" = --release-manifest ]; then printf \'%s\\n\' \'{"schema_version":6,"daemon_protocol":1,"monitor_wire":3,"envelope_format":1,"terminal_contract":1,"stage_contract":1}\'; exit 0; fi\nprintf \'%s\\n\' \'{\"build_flavor\":\"release\",\"source_tree\":\"' + revision + '\"}\'\n')
                 binary.chmod(0o555)
+                daemon = root / 'bin/thala-daemon'
+                daemon.write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}\'\n')
+                daemon.chmod(0o555)
                 (root / 'harness-versions.json').write_text('{}')
                 with patch('sys.argv', ['generator', directory]):
                     exec(compile(generator, 'image-metadata-generator', 'exec'), {})
@@ -842,7 +845,9 @@ process_snapshot() {
             db.execute('INSERT INTO runtime_instances VALUES(?, ?, ?, 1)', (instance, 'injected', epoch))
             db.commit()
             db.close()
-            source = source.replace('/state/', directory + '/').replace('/run/thala/', directory + '/')
+            (root / 'manifest.json').write_text(json.dumps({'monitor_wire': 41}))
+            source = (source.replace('/state/', directory + '/').replace('/run/thala/', directory + '/')
+                      .replace('/opt/thala/builtin-release/', directory + '/'))
             for runtime in (instance, 'ri-ignored-injection'):
                 with self.subTest(runtime=runtime):
                     reply = json.dumps({'runtime_status': {'runtime_instance_id': runtime}}).encode() + b'\n'
@@ -853,6 +858,8 @@ process_snapshot() {
                         if runtime == instance:
                             exec(compile(source, 'runtime-instance-verifier', 'exec'), {})
                             self.assertEqual(output.getvalue().strip(), instance)
+                            sent = stream.sendall.call_args.args[0]
+                            self.assertEqual(json.loads(sent), {'protocol': 41, 'query': {'query': 'runtime_status'}})
                         else:
                             with self.assertRaises(AssertionError):
                                 exec(compile(source, 'runtime-instance-verifier', 'exec'), {})
@@ -915,8 +922,11 @@ docker() {
                 root = Path(directory)
                 (root / 'bin').mkdir()
                 binary = root / 'bin/thala-core'
-                binary.write_text('#!/bin/sh\nif [ "$1" = --release-manifest ]; then printf \'%s\\n\' \'{"schema_version":6,"daemon_protocol":1,"monitor_wire":2,"envelope_format":1,"terminal_contract":1,"stage_contract":1}\'; exit 0; fi\nprintf \'%s\\n\' \'{"build_flavor":"' + flavor + '","source_tree":"unknown"}\'\n')
+                binary.write_text('#!/bin/sh\nif [ "$1" = --release-manifest ]; then printf \'%s\\n\' \'{"schema_version":6,"daemon_protocol":1,"monitor_wire":3,"envelope_format":1,"terminal_contract":1,"stage_contract":1}\'; exit 0; fi\nprintf \'%s\\n\' \'{"build_flavor":"' + flavor + '","source_tree":"unknown"}\'\n')
                 binary.chmod(0o555)
+                daemon = root / 'bin/thala-daemon'
+                daemon.write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}\'\n')
+                daemon.chmod(0o555)
                 (root / 'harness-versions.json').write_text('{}')
                 with patch('sys.argv', ['generator', directory]):
                     exec(compile(generator, 'image-metadata-generator', 'exec'), {})
@@ -924,7 +934,7 @@ docker() {
                 self.assertEqual(manifest['binary_sha256'], hashlib.sha256(binary.read_bytes()).hexdigest())
                 self.assertIsNone(manifest['source_tree'])
                 self.assertEqual(manifest['daemon_protocol'], 1)
-                self.assertEqual(manifest['monitor_wire'], 2)
+                self.assertEqual(manifest['monitor_wire'], 3)
                 self.assertEqual(manifest['build_flavor'], flavor)
                 self.assertRegex((root / 'builtin-release/image-build-id').read_text(), r'^[0-9a-f]{64}\n$')
                 # Builtin contains metadata only; the product must use bin/thala-core.

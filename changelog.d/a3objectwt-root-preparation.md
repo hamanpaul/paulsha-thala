@@ -1,0 +1,1 @@
+- 以 root 準備 worktree 時保護共用 Git objects，並預建私有 refs。

@@ -15,6 +15,29 @@ use thala_store::connection::{open_checked, StoreError};
 
 use crate::config::{DaemonConfig, DeploymentKind};
 
+pub(crate) fn managed_missing_marker_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "缺少 volume-set.json；受管 Local UID 不沿用 M3 相容資料庫",
+    )
+}
+
+fn verify_local_missing_marker(connection: &rusqlite::Connection, managed: bool) -> io::Result<()> {
+    if managed {
+        return Err(managed_missing_marker_error());
+    }
+    if thala_store::facts::load_volume_identity(connection)
+        .map_err(store_io)?
+        .is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Local state.db has volume_identity but /state/volume-set.json is missing",
+        ));
+    }
+    Ok(())
+}
+
 /// Startup step 5 (§5.2): initialize only an initializing volume set.
 pub fn open_or_init(
     config: &DaemonConfig,
@@ -29,27 +52,7 @@ pub fn open_or_init(
         VolumeSetVerdict::ResumeInit { key } => key.clone(),
         VolumeSetVerdict::Ready => {
             verify_core_database_ownership(config, false)?;
-            let connection = open_checked(database, &crate::cli::current_schema_range(), true)
-                .map_err(store_io)?;
-            if config.deployment == DeploymentKind::Container {
-                verify_identity(
-                    &connection,
-                    &crate::volume::read_state_key(&config.paths.state_dir)?,
-                )?;
-            } else if let Some(key) = crate::volume::read_local_state_key(
-                Path::new(&config.paths.state_dir),
-                initialization_owner(config)?,
-            )? {
-                verify_identity(&connection, &key)?;
-            } else if thala_store::facts::load_volume_identity(&connection)
-                .map_err(store_io)?
-                .is_some()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Local state.db has volume_identity but /state/volume-set.json is missing",
-                ));
-            }
+            verify_ready_identity(config, managed_local_uid(config)?.is_some())?;
             return Ok(());
         }
         VolumeSetVerdict::Refuse { detail } => {
@@ -61,8 +64,8 @@ pub fn open_or_init(
     };
 
     verify_core_database_ownership(config, true)?;
-    let seeded_release = if config.deployment == DeploymentKind::Container {
-        Some(crate::release_seed::seed_builtin()?)
+    let seeded_release = if config.seeds_builtin_release() {
+        Some(crate::release_seed::seed_builtin(config)?)
     } else {
         None
     };
@@ -85,7 +88,16 @@ pub fn open_or_init(
         seed_release_records(&connection, &manifest, &image_build_id)?;
         #[cfg(feature = "test-support")]
         pause_after_supplement(&config.inherited_env)?;
-        crate::volume::mark_complete(&config.paths.state_dir, &key, config.core_uid)?;
+        if config.deployment == DeploymentKind::Container {
+            crate::volume::mark_complete(&config.paths.state_dir, &key, config.core_uid)?;
+        } else {
+            // Local 沿用 state_dir marker，不走容器的 VOLUME_ROOTS。
+            crate::volume::mark_local_complete(
+                Path::new(&config.paths.state_dir),
+                &key,
+                initialization_owner(config)?,
+            )?;
+        }
     } else {
         crate::volume::mark_local_complete(
             Path::new(&config.paths.state_dir),
@@ -96,32 +108,45 @@ pub fn open_or_init(
     Ok(())
 }
 
+fn verify_ready_identity(config: &DaemonConfig, managed: bool) -> io::Result<()> {
+    let local_key = if config.deployment == DeploymentKind::Container {
+        None
+    } else {
+        let key = crate::volume::read_local_state_key(
+            Path::new(&config.paths.state_dir),
+            initialization_owner(config)?,
+        )?;
+        if managed && key.is_none() {
+            return Err(managed_missing_marker_error());
+        }
+        key
+    };
+    let connection = open_checked(
+        Path::new(&config.paths.state_db),
+        &crate::cli::current_schema_range(),
+        true,
+    )
+    .map_err(store_io)?;
+    if config.deployment == DeploymentKind::Container {
+        verify_identity(
+            &connection,
+            &crate::volume::read_state_key(&config.paths.state_dir)?,
+        )
+    } else if let Some(key) = local_key {
+        verify_identity(&connection, &key)
+    } else {
+        verify_local_missing_marker(&connection, false)
+    }
+}
+
 fn verify_core_database_ownership(config: &DaemonConfig, allow_missing: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let Some((uid, gid)) = initialization_owner(config)? else {
-            return Ok(());
-        };
-        let state = Path::new(&config.paths.state_dir);
-        let state_metadata = fs::symlink_metadata(state)?;
-        if !state_metadata.file_type().is_dir()
-            || (state_metadata.uid(), state_metadata.gid()) != (uid, gid)
-            || state_metadata.permissions().mode() & 0o7777 != 0o700
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "Core UID {uid}:{gid} requires state directory {} owned by Core with mode 0700",
-                    state.display()
-                ),
-            ));
-        }
-        verify_database_files(
-            Path::new(&config.paths.state_db),
-            (uid, gid),
+        verify_core_database_ownership_with_owner(
+            config,
             allow_missing,
-            config.deployment,
+            initialization_owner(config)?,
+            managed_local_uid(config)?.is_some(),
         )
     }
     #[cfg(not(unix))]
@@ -137,12 +162,80 @@ fn verify_core_database_ownership(config: &DaemonConfig, allow_missing: bool) ->
     }
 }
 
+#[cfg(all(test, unix))]
+fn verify_core_database_ownership_with_root(
+    config: &DaemonConfig,
+    allow_missing: bool,
+    root: bool,
+) -> io::Result<()> {
+    verify_core_database_ownership_with_owner(
+        config,
+        allow_missing,
+        core_init_owner(config, root)?,
+        managed_local_uid_with_root(config, root)?.is_some(),
+    )
+}
+
+#[cfg(unix)]
+fn verify_core_database_ownership_with_owner(
+    config: &DaemonConfig,
+    allow_missing: bool,
+    owner: Option<(u32, u32)>,
+    managed: bool,
+) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Some((uid, gid)) = owner else {
+        return Ok(());
+    };
+    let state = Path::new(&config.paths.state_dir);
+    let state_metadata = fs::symlink_metadata(state)?;
+    if !state_metadata.file_type().is_dir()
+        || (state_metadata.uid(), state_metadata.gid()) != (uid, gid)
+        || state_metadata.permissions().mode() & 0o7777 != 0o700
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Core UID {uid}:{gid} requires state directory {} owned by Core with mode 0700",
+                state.display()
+            ),
+        ));
+    }
+    if managed {
+        verify_database_files_with_policy(
+            Path::new(&config.paths.state_db),
+            (uid, gid),
+            allow_missing,
+            config.deployment,
+            true,
+        )
+    } else {
+        verify_database_files(
+            Path::new(&config.paths.state_db),
+            (uid, gid),
+            allow_missing,
+            config.deployment,
+        )
+    }
+}
+
 #[cfg(unix)]
 fn verify_database_files(
     database: &Path,
     (uid, gid): (u32, u32),
     allow_missing: bool,
     deployment: DeploymentKind,
+) -> io::Result<()> {
+    verify_database_files_with_policy(database, (uid, gid), allow_missing, deployment, false)
+}
+
+#[cfg(unix)]
+fn verify_database_files_with_policy(
+    database: &Path,
+    (uid, gid): (u32, u32),
+    allow_missing: bool,
+    deployment: DeploymentKind,
+    managed: bool,
 ) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
@@ -185,7 +278,7 @@ fn verify_database_files(
         if suffix.is_empty() {
             database_exists = true;
             let mode = metadata.permissions().mode() & 0o7777;
-            if mode != 0o600 && deployment == DeploymentKind::Container {
+            if mode != 0o600 && (managed || deployment == DeploymentKind::Container) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("state database mode is {mode:04o}, expected 0600"),
@@ -197,7 +290,7 @@ fn verify_database_files(
                 "state database sidecar exists without state database",
             ));
         }
-        if deployment == DeploymentKind::Local {
+        if deployment == DeploymentKind::Local && !managed {
             let file = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -295,6 +388,24 @@ pub(crate) fn initialization_owner(config: &DaemonConfig) -> io::Result<Option<(
     core_init_owner(config, root)
 }
 
+pub(crate) fn managed_local_uid(config: &DaemonConfig) -> io::Result<Option<(u32, u32)>> {
+    #[cfg(target_os = "linux")]
+    let root = crate::platform::unix::is_root();
+    #[cfg(not(target_os = "linux"))]
+    let root = false;
+    managed_local_uid_with_root(config, root)
+}
+
+pub(crate) fn managed_local_uid_with_root(
+    config: &DaemonConfig,
+    root: bool,
+) -> io::Result<Option<(u32, u32)>> {
+    if config.deployment != DeploymentKind::Local || !config.seeds_builtin_release() {
+        return Ok(None);
+    }
+    core_init_owner(config, root)
+}
+
 fn core_init_owner(config: &DaemonConfig, root: bool) -> io::Result<Option<(u32, u32)>> {
     if config.deployment == DeploymentKind::Container {
         return config.core_uid.map(Some).ok_or_else(|| {
@@ -358,7 +469,7 @@ fn run_core_init(
     local_core_executable: Option<&Path>,
     _environment: &std::collections::BTreeMap<String, String>,
 ) -> io::Result<()> {
-    let executable = if config.deployment == DeploymentKind::Container {
+    let executable = if config.seeds_builtin_release() {
         Path::new(&config.paths.release_root)
             .join("current")
             .join("thala-core")
@@ -378,6 +489,7 @@ fn run_core_init(
         .arg("--volume-set-key")
         .arg(&key.0)
         .env("THALA_CONFIG", config_path);
+    crate::storage_fault::configure_core_run_dir(&mut command, config);
     #[cfg(feature = "test-support")]
     for name in [
         "THALA_CRASH_POINT",
@@ -536,6 +648,31 @@ mod tests {
     use rusqlite::Transaction;
     use thala_domain::release::VolumeSetKey;
     use thala_store::connection::StoreError;
+
+    #[test]
+    fn managed_local_ready_requires_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("state.db")).unwrap();
+        let error = super::verify_local_missing_marker(&connection, true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("volume-set.json"));
+        super::verify_local_missing_marker(&connection, false).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_ready_missing_marker_rejects_zero_version_before_open() {
+        let fixture = managed_fixture(Some(false), b"synthetic core binary");
+        let config = &fixture.config;
+        std::fs::remove_file(Path::new(&config.paths.state_dir).join("volume-set.json")).unwrap();
+        let connection = rusqlite::Connection::open(&config.paths.state_db).unwrap();
+        connection.pragma_update(None, "user_version", 0).unwrap();
+        drop(connection);
+        let error = super::verify_ready_identity(config, true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("volume-set.json"));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -731,7 +868,7 @@ mod tests {
             connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(connection.query_row("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL", [], |row| row.get::<_, u32>(0)).unwrap(), 1);
     }
@@ -767,7 +904,7 @@ mod tests {
                 binary_sha256: Digest([byte; 32]),
                 schema_version: 5,
                 daemon_protocol: 1,
-                monitor_wire: 2,
+                monitor_wire: 3,
                 envelope_format: 1,
                 terminal_contract: 1,
                 stage_contract: 1,
@@ -825,7 +962,10 @@ mod tests {
         let user_version: u32 = receipt
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(user_version, 6);
+        assert_eq!(
+            user_version,
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
+        );
         let gate_count: u32 = receipt
             .query_row(
                 "SELECT count(*) FROM dispatch_gates WHERE reason = 'intake_closed' AND closed_seq IS NULL",
@@ -1042,5 +1182,490 @@ mod tests {
             crate::volume::check_identity(&config).unwrap(),
             thala_domain::release::VolumeSetVerdict::Ready
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_database_preserves_files_and_rejects_invalid_entries() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let owner = crate::platform::unix::current_uid_gid();
+        let paths: Vec<_> = ["", "-wal", "-shm"]
+            .iter()
+            .map(|s| dir.path().join(format!("state.db{s}")))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, b"synthetic").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let before: Vec<_> = paths
+            .iter()
+            .map(|p| std::fs::metadata(p).unwrap().ino())
+            .collect();
+        let check = || {
+            super::verify_database_files_with_policy(
+                &db,
+                owner,
+                false,
+                crate::config::DeploymentKind::Local,
+                true,
+            )
+        };
+        let error = check().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("0644") && error.to_string().contains("0600"));
+        for (path, inode) in paths.iter().zip(before) {
+            let metadata = std::fs::metadata(path).unwrap();
+            assert_eq!(
+                (
+                    metadata.mode() & 0o7777,
+                    metadata.ino(),
+                    metadata.uid(),
+                    metadata.gid()
+                ),
+                (0o644, inode, owner.0, owner.1)
+            );
+            assert_eq!(std::fs::read(path).unwrap(), b"synthetic");
+        }
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        check().unwrap();
+        for path in &paths[1..] {
+            assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, 0o644);
+        }
+        let before_owner_check: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let metadata = std::fs::metadata(path).unwrap();
+                (
+                    metadata.mode(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.ino(),
+                    std::fs::read(path).unwrap(),
+                )
+            })
+            .collect();
+        let error = super::verify_database_files_with_policy(
+            &db,
+            (owner.0.wrapping_add(1), owner.1),
+            false,
+            crate::config::DeploymentKind::Local,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        for (path, before) in paths.iter().zip(before_owner_check) {
+            let metadata = std::fs::metadata(path).unwrap();
+            assert_eq!(
+                (
+                    metadata.mode(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.ino(),
+                    std::fs::read(path).unwrap()
+                ),
+                before
+            );
+        }
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"target").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_file(&paths[1]).unwrap();
+        symlink(&target, &paths[1]).unwrap();
+        assert!(check().is_err());
+        assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o7777, 0o644);
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
+        std::fs::remove_file(&paths[1]).unwrap();
+        std::fs::create_dir(&paths[1]).unwrap();
+        assert!(check().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_database_owner_wiring() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let fixture = managed_fixture(Some(true), b"binary");
+        let mut config = fixture.config;
+        config.core_uid = Some(crate::platform::unix::current_uid_gid());
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (24100, 24100));
+        std::fs::set_permissions(
+            &config.paths.state_dir,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let db = Path::new(&config.paths.state_db);
+        std::fs::write(db, b"synthetic").unwrap();
+        std::fs::set_permissions(db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let inode = std::fs::metadata(db).unwrap().ino();
+        assert!(super::verify_core_database_ownership_with_root(&config, false, true).is_err());
+        assert_eq!(std::fs::metadata(db).unwrap().mode() & 0o7777, 0o644);
+        super::verify_core_database_ownership_with_root(&config, false, false).unwrap();
+        assert_eq!(std::fs::metadata(db).unwrap().mode() & 0o7777, 0o644);
+        config.managed_release = false;
+        super::verify_core_database_ownership_with_root(&config, false, true).unwrap();
+        assert_eq!(
+            (
+                std::fs::metadata(db).unwrap().mode() & 0o7777,
+                std::fs::metadata(db).unwrap().ino()
+            ),
+            (0o600, inode)
+        );
+        std::fs::set_permissions(db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        config.deployment = crate::config::DeploymentKind::Container;
+        assert!(super::verify_core_database_ownership_with_root(&config, false, true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_uid_matrix() {
+        let mut config = managed_fixture(Some(true), b"binary").config;
+        config.core_uid = Some((23003, 23003));
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (24100, 24100));
+        assert_eq!(
+            super::managed_local_uid_with_root(&config, true).unwrap(),
+            config.core_uid
+        );
+        assert_eq!(
+            super::managed_local_uid_with_root(&config, false).unwrap(),
+            None
+        );
+        config.persona_uids.clear();
+        assert_eq!(
+            super::managed_local_uid_with_root(&config, true).unwrap(),
+            None
+        );
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (24100, 24100));
+        config.managed_release = false;
+        assert_eq!(
+            super::managed_local_uid_with_root(&config, true).unwrap(),
+            None
+        );
+        config.deployment = crate::config::DeploymentKind::Container;
+        assert_eq!(
+            super::managed_local_uid_with_root(&config, true).unwrap(),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    struct ManagedFixture {
+        directory: tempfile::TempDir,
+        config: DaemonConfig,
+        key: VolumeSetKey,
+        verdict: thala_domain::release::VolumeSetVerdict,
+    }
+
+    /// 合成的 Local 設定（同 UID）與 builtin release 目錄；`managed` 對應 managed_release。
+    #[cfg(unix)]
+    fn managed_fixture(managed: Option<bool>, manifest_binary: &[u8]) -> ManagedFixture {
+        use sha2::{Digest as _, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+        use thala_domain::digest::Digest;
+        use thala_domain::release::BuildFlavorKind;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let program = root.join("program");
+        std::fs::create_dir_all(program.join("bin")).unwrap();
+        std::fs::create_dir_all(program.join("builtin-release")).unwrap();
+        std::fs::create_dir_all(root.join("releases")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let core = b"synthetic core binary";
+        std::fs::write(program.join("bin/thala-core"), core).unwrap();
+        std::fs::set_permissions(
+            program.join("bin/thala-core"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        let sha = Digest(Sha256::digest(manifest_binary).into());
+        let manifest = thala_domain::release::ReleaseManifestRecord {
+            format_version: 1,
+            release: thala_domain::release::ReleaseId(sha.to_string()[..16].to_owned()),
+            source_tree: Some(thala_domain::ids::BuildId(Digest([7; 32]))),
+            binary_sha256: sha,
+            schema_version: thala_store::migrate::MIGRATIONS.last().unwrap().0,
+            daemon_protocol: 1,
+            monitor_wire: 3,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        std::fs::write(
+            program.join("builtin-release/manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            program.join("builtin-release/image-build-id"),
+            Digest([7; 32]).to_string(),
+        )
+        .unwrap();
+        let text = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let mut raw = serde_json::json!({
+            "paths": {
+                "state_dir": text("state"),
+                "state_db": text("state/state.db"),
+                "program_root": program.to_string_lossy(),
+                "release_root": text("releases"),
+                "runtime_root": text("runtime"),
+                "worktree_root": text("worktrees"),
+                "isolation_root": text("isolation"),
+                "job_home_root": text("homes"),
+                "skill_mount_root": text("skill-mounts"),
+                "skills_root": text("skills"),
+                "skill_cache_root": text("skill-cache"),
+                "credential_source_home": text("credentials"),
+                "monitor_endpoint": text("monitor")
+            },
+            "repo_dir": text("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "local"
+        });
+        if let Some(value) = managed {
+            raw["managed_release"] = serde_json::json!(value);
+        }
+        let config: DaemonConfig = serde_json::from_value(raw).unwrap();
+        let verdict = crate::volume::check_identity(&config).unwrap();
+        assert!(matches!(
+            verdict,
+            thala_domain::release::VolumeSetVerdict::FreshInit
+        ));
+        let key = crate::volume::read_state_key(&config.paths.state_dir).unwrap();
+        // 資料庫先以 Core 初始化流程的等價步驟建立，open_or_init 只做種入與完成標記。
+        initialize(&config, &key).unwrap();
+        ManagedFixture {
+            directory,
+            config,
+            key,
+            verdict,
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_open_or_init(fixture: &ManagedFixture) -> std::io::Result<()> {
+        super::open_or_init(
+            &fixture.config,
+            &fixture.directory.path().join("daemon.json"),
+            &fixture.verdict,
+            None,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn adoption_count(config: &DaemonConfig) -> usize {
+        let connection = thala_store::connection::open_checked(
+            Path::new(&config.paths.state_db),
+            &crate::cli::current_schema_range(),
+            true,
+        )
+        .unwrap();
+        thala_store::facts::load_image_adoptions(&connection)
+            .unwrap()
+            .len()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_init_runs_current_core_and_rejects_missing_current() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = managed_fixture(Some(true), b"synthetic core binary");
+        let current = Path::new(&fixture.config.paths.release_root).join("current");
+        std::fs::create_dir_all(&current).unwrap();
+        let marker = fixture.directory.path().join("executed");
+        let core = current.join("thala-core");
+        std::fs::write(
+            &core,
+            format!("#!/bin/sh\nprintf executed > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let invoke = || {
+            run_core_init(
+                &fixture.config,
+                &fixture.directory.path().join("config"),
+                &fixture.key,
+                Some(Path::new("missing-local-core")),
+                &std::collections::BTreeMap::new(),
+            )
+        };
+        invoke().unwrap();
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "executed");
+        std::fs::remove_file(core).unwrap();
+        let error = invoke().unwrap_err();
+        assert!(error.to_string().contains("Core"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_release_same_uid_local_seeds_builtin_read_only_with_state_marker() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let fixture = managed_fixture(Some(true), b"synthetic core binary");
+        assert!(fixture.config.seeds_builtin_release());
+        run_open_or_init(&fixture).unwrap();
+
+        let releases = Path::new(&fixture.config.paths.release_root);
+        let current = std::fs::read_link(releases.join("current")).unwrap();
+        let build = releases.join(&current);
+        let owner = crate::platform::unix::current_uid_gid();
+        for (name, mode) in [("", 0o555), ("thala-core", 0o555), ("manifest.json", 0o444)] {
+            let metadata = std::fs::metadata(build.join(name)).unwrap();
+            assert_eq!((metadata.uid(), metadata.gid()), owner, "{name}");
+            assert_eq!(metadata.permissions().mode() & 0o7777, mode, "{name}");
+        }
+        assert_eq!(adoption_count(&fixture.config), 1);
+        // 完成標記是 state_dir 的 volume-set.json，且 Ready。
+        assert!(Path::new(&fixture.config.paths.state_dir)
+            .join("volume-set.json")
+            .is_file());
+        assert!(matches!(
+            crate::volume::check_identity(&fixture.config).unwrap(),
+            thala_domain::release::VolumeSetVerdict::Ready
+        ));
+        // 還原寫入權限以利暫存目錄清理。
+        std::fs::set_permissions(&build, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fixture.key;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_release_manifest_mismatch_is_refused_without_completing() {
+        let fixture = managed_fixture(Some(true), b"a different core binary");
+        let error = run_open_or_init(&fixture).unwrap_err();
+        assert!(
+            error.to_string().contains("binary_sha256"),
+            "unexpected error: {error}"
+        );
+        assert!(!matches!(
+            crate::volume::check_identity(&fixture.config).unwrap(),
+            thala_domain::release::VolumeSetVerdict::Ready
+        ));
+        assert_eq!(adoption_count(&fixture.config), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_release_unreadable_manifest_is_refused_with_reason() {
+        let fixture = managed_fixture(Some(true), b"synthetic core binary");
+        std::fs::remove_file(
+            Path::new(&fixture.config.paths.program_root).join("builtin-release/manifest.json"),
+        )
+        .unwrap();
+        let error = run_open_or_init(&fixture).unwrap_err();
+        assert!(
+            error.to_string().contains("manifest.json refused"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_without_managed_release_does_not_seed() {
+        for managed in [None, Some(false)] {
+            let fixture = managed_fixture(managed, b"synthetic core binary");
+            assert!(!fixture.config.seeds_builtin_release());
+            run_open_or_init(&fixture).unwrap();
+            let releases = Path::new(&fixture.config.paths.release_root);
+            assert_eq!(std::fs::read_dir(releases).unwrap().count(), 0);
+            assert_eq!(adoption_count(&fixture.config), 0);
+            assert!(matches!(
+                crate::volume::check_identity(&fixture.config).unwrap(),
+                thala_domain::release::VolumeSetVerdict::Ready
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builtin_owner_covers_container_isolated_missing_fields_and_non_root() {
+        use crate::config::DeploymentKind::{Container, Local};
+        use crate::release_seed::builtin_owner_for;
+        let current = (24100, 24100);
+        let config = |deployment, core: bool, personas: bool| {
+            let mut config = managed_fixture(Some(true), b"synthetic core binary").config;
+            config.deployment = deployment;
+            config.core_uid = core.then_some((23004, 23004));
+            config.persona_uids = if personas {
+                [(thala_domain::persona::Persona::Builder, (23001, 23001))].into()
+            } else {
+                Default::default()
+            };
+            config
+        };
+        assert_eq!(
+            builtin_owner_for(&config(Container, false, false), false, current),
+            (0, 0)
+        );
+        assert_eq!(
+            builtin_owner_for(&config(Local, true, true), true, current),
+            (0, 0)
+        );
+        for (core, personas, root) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert_eq!(
+                builtin_owner_for(&config(Local, core, personas), root, current),
+                current
+            );
+        }
+    }
+
+    /// 需要 root：只在主機第 14 步與 CI 執行；非 root 時明確跳過。
+    #[cfg(unix)]
+    #[test]
+    fn managed_release_uid_isolated_local_seeds_root_owned_with_state_marker() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if !crate::platform::unix::is_root() {
+            eprintln!("skip: requires root (UID isolation owner (0, 0))");
+            return;
+        }
+        let mut fixture = managed_fixture(Some(true), b"synthetic core binary");
+        fixture.config.core_uid = Some((0, 0));
+        fixture.config.persona_uids =
+            [(thala_domain::persona::Persona::Builder, (23001, 23001))].into();
+        std::fs::set_permissions(
+            &fixture.config.paths.state_dir,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        run_open_or_init(&fixture).unwrap();
+
+        let releases = Path::new(&fixture.config.paths.release_root);
+        let build = releases.join(std::fs::read_link(releases.join("current")).unwrap());
+        for name in ["", "thala-core", "manifest.json"] {
+            let metadata = std::fs::metadata(build.join(name)).unwrap();
+            assert_eq!((metadata.uid(), metadata.gid()), (0, 0), "{name}");
+        }
+        assert_eq!(adoption_count(&fixture.config), 1);
+        assert!(Path::new(&fixture.config.paths.state_dir)
+            .join("volume-set.json")
+            .is_file());
+        std::fs::set_permissions(&build, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

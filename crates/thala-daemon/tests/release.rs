@@ -580,7 +580,7 @@ mod lifecycle {
             connection
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            7
+            thala_store::migrate::fixture_schema_version()
         );
         assert_eq!(
             git.cli.resolve_ref("refs/heads/main").unwrap(),
@@ -668,7 +668,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         let start = Instant::now();
         loop {
@@ -758,7 +758,11 @@ mod lifecycle {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7, "the promotion committed the fixture migration");
+        assert_eq!(
+            version,
+            thala_store::migrate::fixture_schema_version(),
+            "the promotion committed the fixture migration"
+        );
         for name in ["core-runtime.json", "core-tick.json"] {
             fs::remove_file(f.root.path().join(name)).unwrap();
         }
@@ -780,6 +784,201 @@ mod lifecycle {
                 .unwrap(),
         );
         f.wait_for_core_tick("real Core reopening committed schema 6");
+    }
+
+    /// 實際 migration 流程跑到 retain_backups：只刪「有 promotion 紀錄、非進行中、超過保存數」的備份。
+    #[test]
+    fn migration_retain_backups_deletes_only_recorded_finished_backups() {
+        use std::time::SystemTime;
+        let mut f = Fixture::new();
+        let runtime = super::common::TestRuntime::new().unwrap();
+        let isolated = super::common::daemon_config(&runtime).unwrap();
+        f.config.repo_dir = isolated.repo_dir;
+        f.config.inherited_env = isolated.inherited_env;
+        f.config.release_health_secs = 120;
+        // 保存數 0：本次 promotion 自己的備份（進行中、已超過保存數）必須因被引用而保留。
+        f.config.backup_keep = 0;
+        fs::write(&f.path, serde_json::to_vec(&f.config).unwrap()).unwrap();
+        let old = f.install("healthy5");
+        f.seed(&old);
+        let new = f.install("healthy7");
+
+        let backups = Path::new(&f.config.paths.state_dir).join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let base = SystemTime::now() - Duration::from_secs(100 * 86_400);
+        let aged = |name: &str, day: u64| {
+            let path = backups.join(name);
+            fs::write(&path, name.as_bytes()).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(base + Duration::from_secs(day * 86_400))
+                .unwrap();
+            path
+        };
+        // 比所有備份更舊的非備份檔與沒有紀錄的 sqlite 檔。
+        let notes = aged("notes.txt", 0);
+        let orphan = aged("orphan.sqlite", 0);
+        // 目錄外的檔案與指向它的 symlink（名稱以 sqlite 結尾）。
+        let outside = f.root.path().join("outside-target.bin");
+        fs::write(&outside, b"outside").unwrap();
+        let link = backups.join("link.sqlite");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        // 真實備份：皆由已結束 promotion 引用。
+        let names: Vec<String> = (0..5).map(|i| format!("old-{i}.sqlite")).collect();
+        let paths: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| aged(n, 1 + i as u64))
+            .collect();
+        let connection = f.connection.as_ref().unwrap();
+        for (i, name) in names.iter().enumerate() {
+            let state = if i % 2 == 0 { "healthy" } else { "rolled_back" };
+            connection
+                .execute(
+                    "INSERT INTO release_promotions(promotion_id, from_release, to_release,
+                       approved_sha256, origin, state, backup_path, requested_seq, updated_seq)
+                     VALUES (?1, NULL, ?2, ?3, 'operator', ?4, ?5, 0, 0)",
+                    rusqlite::params![
+                        format!("seed-{i}"),
+                        old.release.0,
+                        thala_domain::digest::Digest::of("approved").to_string(),
+                        state,
+                        format!("backups/{name}"),
+                    ],
+                )
+                .unwrap();
+        }
+        thala_store::write::set_dispatch_gate(
+            f.connection.as_ref().unwrap(),
+            DispatchGateReason::Drain,
+            "operator",
+            "release",
+            true,
+        )
+        .unwrap();
+        f.request(&new);
+        f.drive(PromotionStateKind::Healthy);
+
+        let fresh = fs::read_dir(&backups)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "sqlite"))
+            .filter(|p| !names.iter().any(|n| p.file_name().unwrap() == n.as_str()))
+            .filter(|p| p != &orphan && p != &link)
+            .count();
+        assert_eq!(fresh, 1, "進行中 promotion 引用的備份即使超過保存數也保留");
+        for path in &paths {
+            assert!(!path.exists(), "超過保存數的已結束備份被刪除：{path:?}");
+        }
+        assert!(notes.exists(), "非備份檔保留");
+        assert!(orphan.exists(), "沒有紀錄的 sqlite 檔保留");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink 保留"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+    }
+
+    /// 跑一次實際 migration 流程（到 retain_backups），回傳結束後 backups 目錄中預先放入的檔名集合。
+    /// `layout` 為（檔名、第幾天、有無 promotion 紀錄）；本次 promotion 自己的備份最新且進行中。
+    fn migrate_with_backups(
+        keep: u32,
+        layout: &[(&str, u64, bool)],
+    ) -> std::collections::BTreeSet<String> {
+        use std::time::SystemTime;
+        let mut f = Fixture::new();
+        let runtime = super::common::TestRuntime::new().unwrap();
+        let isolated = super::common::daemon_config(&runtime).unwrap();
+        f.config.repo_dir = isolated.repo_dir;
+        f.config.inherited_env = isolated.inherited_env;
+        f.config.release_health_secs = 120;
+        f.config.backup_keep = keep;
+        fs::write(&f.path, serde_json::to_vec(&f.config).unwrap()).unwrap();
+        let old = f.install("healthy5");
+        f.seed(&old);
+        let new = f.install("healthy7");
+        let backups = Path::new(&f.config.paths.state_dir).join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let base = SystemTime::now() - Duration::from_secs(100 * 86_400);
+        for (i, (name, day, recorded)) in layout.iter().enumerate() {
+            let path = backups.join(name);
+            fs::write(&path, name.as_bytes()).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(base + Duration::from_secs(day * 86_400))
+                .unwrap();
+            if *recorded {
+                f.connection
+                    .as_ref()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO release_promotions(promotion_id, from_release, to_release,
+                           approved_sha256, origin, state, backup_path, requested_seq, updated_seq)
+                         VALUES (?1, NULL, ?2, ?3, 'operator', 'healthy', ?4, 0, 0)",
+                        rusqlite::params![
+                            format!("seed-{i}"),
+                            old.release.0,
+                            thala_domain::digest::Digest::of("approved").to_string(),
+                            format!("backups/{name}"),
+                        ],
+                    )
+                    .unwrap();
+            }
+        }
+        thala_store::write::set_dispatch_gate(
+            f.connection.as_ref().unwrap(),
+            DispatchGateReason::Drain,
+            "operator",
+            "release",
+            true,
+        )
+        .unwrap();
+        f.request(&new);
+        f.drive(PromotionStateKind::Healthy);
+        layout
+            .iter()
+            .filter(|(name, _, _)| backups.join(name).exists())
+            .map(|(name, _, _)| (*name).to_owned())
+            .collect()
+    }
+
+    /// 沒有紀錄且最舊的 sqlite 檔算已處理：retention 判定會保留的真實備份全部保留。
+    #[test]
+    fn migration_retain_backups_orphan_consumes_keep_budget() {
+        let left = migrate_with_backups(
+            3,
+            &[
+                ("orphan.sqlite", 0, false),
+                ("r1.sqlite", 1, true),
+                ("r2.sqlite", 2, true),
+            ],
+        );
+        let all = ["orphan.sqlite", "r1.sqlite", "r2.sqlite"].map(str::to_owned);
+        assert_eq!(left, all.into_iter().collect(), "orphan、R1、R2 都保留");
+    }
+
+    /// 判定選中的檔同時含無紀錄與有紀錄：只刪有紀錄的，且停在 retention 相同的位置。
+    #[test]
+    fn migration_retain_backups_mixed_selection_deletes_only_recorded() {
+        let left = migrate_with_backups(
+            2,
+            &[
+                ("o1.sqlite", 0, false),
+                ("r1.sqlite", 1, true),
+                ("o2.sqlite", 2, false),
+                ("r2.sqlite", 3, true),
+            ],
+        );
+        let expected = ["o1.sqlite", "o2.sqlite", "r2.sqlite"].map(str::to_owned);
+        assert_eq!(left, expected.into_iter().collect());
     }
 
     #[test]
@@ -806,7 +1005,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
-            if version == 7 {
+            if version == thala_store::migrate::fixture_schema_version() {
                 break;
             }
             assert!(start.elapsed() < Duration::from_secs(30));
@@ -828,7 +1027,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             f.connection
@@ -911,7 +1110,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
     }
 
@@ -937,7 +1136,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),
@@ -1002,6 +1201,226 @@ mod lifecycle {
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),
             PathBuf::from(format!("build-{}", new.release.0))
+        );
+    }
+
+    #[test]
+    fn image_failure_stops_automatic_retry() {
+        use thala_domain::{digest::Digest, ids::BuildId};
+        let mut f = Fixture::new();
+        let a = f.install("healthy5");
+        f.seed(&a);
+        let b = f.install("crash5");
+        let image_a = BuildId(Digest([1; 32]));
+        let image_b = BuildId(Digest([2; 32]));
+        release::consider_fixture_image(f.connection.as_ref().unwrap(), &f.config, &a, image_a)
+            .unwrap();
+        release::consider_fixture_image(f.connection.as_ref().unwrap(), &f.config, &b, image_b)
+            .unwrap();
+        f.drive(PromotionStateKind::RolledBack);
+        let c = f.connection.as_ref().unwrap();
+        let count = thala_store::facts::load_release_promotions(c)
+            .unwrap()
+            .len();
+        let gates: i64 = c
+            .query_row(
+                "SELECT count(*) FROM dispatch_gates WHERE reason='release_switch'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for _ in 0..3 {
+            release::consider_fixture_image(c, &f.config, &b, image_b).unwrap();
+        }
+        assert_eq!(
+            thala_store::facts::load_release_promotions(c)
+                .unwrap()
+                .len(),
+            count
+        );
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM dispatch_gates WHERE reason='release_switch'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            gates
+        );
+        let detail = release::doctor_entry(c).unwrap().unwrap().detail;
+        assert!(detail.contains("停止自動重試"));
+        assert!(
+            detail.contains("rollback-image")
+                && detail.contains("rollback-runtime")
+                && detail.contains("adopt-image")
+        );
+    }
+
+    #[test]
+    fn image_retry_guard_respects_explicit_request_and_adoption_sequence() {
+        use thala_domain::{digest::Digest, ids::BuildId};
+        let f = Fixture::new();
+        let a = f.install("healthy5");
+        f.seed(&a);
+        let b = f.install("healthy5-b");
+        let x = f.install("healthy5-x");
+        let image_a = BuildId(Digest([1; 32]));
+        let image_b = BuildId(Digest([2; 32]));
+        let image_x = BuildId(Digest([3; 32]));
+        let c = f.connection.as_ref().unwrap();
+        release::consider_fixture_image(c, &f.config, &a, image_a).unwrap();
+        release::consider_fixture_image(c, &f.config, &b, image_b).unwrap();
+        c.execute("UPDATE release_promotions SET state='refused'", [])
+            .unwrap();
+        release::consider_fixture_image(c, &f.config, &b, image_b).unwrap();
+        assert_eq!(
+            thala_store::facts::load_release_promotions(c)
+                .unwrap()
+                .len(),
+            1
+        );
+        release::consider_fixture_image(c, &f.config, &x, image_x).unwrap();
+        assert_eq!(
+            thala_store::facts::load_release_promotions(c)
+                .unwrap()
+                .len(),
+            2
+        );
+        c.execute("UPDATE release_promotions SET state='refused'", [])
+            .unwrap();
+        release::consider_fixture_image_explicit(c, &f.config, &b, image_b).unwrap();
+        assert_eq!(
+            thala_store::facts::load_release_promotions(c)
+                .unwrap()
+                .len(),
+            3
+        );
+        c.execute("UPDATE release_promotions SET state='refused'", [])
+            .unwrap();
+        thala_store::write::record_image_adoption(c, &image_a, &a.release, None).unwrap();
+        release::consider_fixture_image(c, &f.config, &b, image_b).unwrap();
+        assert_eq!(
+            thala_store::facts::load_release_promotions(c)
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    fn startup_processes_adopt_image_ahead_of_other_requests() {
+        use thala_daemon::config::DeploymentKind;
+        use thala_domain::{digest::Digest, ids::BuildId};
+        let mut f = Fixture::new();
+        f.config.deployment = DeploymentKind::Local;
+        f.config.managed_release = true;
+        let a = f.install("healthy7");
+        f.seed(&a);
+        let b = f.install("healthy5-b");
+        let image_a = BuildId(Digest([1; 32]));
+        let image_b = BuildId(Digest([2; 32]));
+        let c = f.connection.as_ref().unwrap();
+        thala_store::write::record_image_adoption(c, &image_a, &a.release, None).unwrap();
+        release::consider_fixture_image(c, &f.config, &b, image_b).unwrap();
+        c.execute("UPDATE release_promotions SET state='refused'", [])
+            .unwrap();
+        f.request(&b);
+        thala_store::write::insert_release_request(
+            c,
+            &ReleaseRequestRecord {
+                kind: ReleaseRequestKind::AdoptImage,
+                release: None,
+                source_path: None,
+                expect_source_tree: None,
+                approved_sha256: None,
+                origin: "fixture".into(),
+                requested_seq: Seq(0),
+            },
+            1,
+        )
+        .unwrap();
+        let program = f.root.path().join("program");
+        fs::create_dir_all(program.join("bin")).unwrap();
+        fs::create_dir_all(program.join("builtin-release")).unwrap();
+        fs::copy(
+            f.root.path().join("core-healthy5-b"),
+            program.join("bin/thala-core"),
+        )
+        .unwrap();
+        fs::write(
+            program.join("builtin-release/manifest.json"),
+            serde_json::to_vec(&b).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            program.join("builtin-release/image-build-id"),
+            image_b.0.to_string(),
+        )
+        .unwrap();
+        f.config.paths.program_root = program.to_string_lossy().into_owned();
+        assert!(!release::current_compatible(&f.config));
+        release::startup(&f.config, c).unwrap();
+        let promotions = thala_store::facts::load_release_promotions(c).unwrap();
+        assert_eq!(promotions.len(), 2);
+        assert_eq!(promotions[1].to, b.release);
+        let pending = thala_store::facts::load_release_requests(c, true).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, ReleaseRequestKind::Promote);
+    }
+
+    #[test]
+    fn local_managed_restore_readopts_previous_image() {
+        use thala_daemon::config::DeploymentKind;
+        use thala_domain::{digest::Digest, ids::BuildId};
+        let mut f = Fixture::new();
+        f.config.deployment = DeploymentKind::Local;
+        f.config.managed_release = true;
+        let a = f.install("healthy5");
+        f.seed(&a);
+        let image_a = BuildId(Digest([1; 32]));
+        let image_b = BuildId(Digest([2; 32]));
+        release::consider_fixture_image(f.connection.as_ref().unwrap(), &f.config, &a, image_a)
+            .unwrap();
+        let backup = f.root.path().join("before-upgrade.db");
+        release::backup_database(Path::new(&f.config.paths.state_db), &backup).unwrap();
+        let b = f.install("healthy5-b");
+        release::consider_fixture_image(f.connection.as_ref().unwrap(), &f.config, &b, image_b)
+            .unwrap();
+        assert_eq!(f.drive(PromotionStateKind::Healthy).to, b.release);
+        if let Some(mut child) = f.child.take() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        f.connection.take();
+        let database = Path::new(&f.config.paths.state_db);
+        release::restore_database(
+            database,
+            &backup,
+            None,
+            true,
+            "fixture",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        f.connection = Some(thala_store::connection::open_path(database).unwrap());
+        let c = f.connection.as_ref().unwrap();
+        assert!(!thala_store::facts::load_release_manifests(c)
+            .unwrap()
+            .iter()
+            .any(|m| m.release == b.release));
+        assert_eq!(
+            fs::read_link(f.root.path().join("releases/current")).unwrap(),
+            PathBuf::from(format!("build-{}", b.release.0))
+        );
+        release::consider_fixture_image(c, &f.config, &a, image_a).unwrap();
+        let promotion = f.drive(PromotionStateKind::Healthy);
+        assert_eq!(
+            (promotion.from, promotion.to),
+            (Some(b.release), a.release.clone())
+        );
+        assert_eq!(
+            fs::read_link(f.root.path().join("releases/current")).unwrap(),
+            PathBuf::from(format!("build-{}", a.release.0))
         );
     }
 
@@ -1094,7 +1513,7 @@ mod lifecycle {
         assert_eq!(
             c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             thala_store::facts::load_release_promotions(c)
@@ -1134,7 +1553,7 @@ mod lifecycle {
         assert_eq!(
             c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             thala_store::facts::load_image_adoptions(c)
@@ -1243,6 +1662,11 @@ mod lifecycle {
         f.config.discovery_interval_secs = 1;
         f.config.discovery_concurrency = 3;
         f.config.tick_interval_ms = 10;
+        // 還原前每個 tick 都要對約 234 MB 的 debug Core 計算 SHA-256，期限取決於主機速度。
+        // 健康逾時必須比還原期限長：Core 連續崩潰的偵測失效時，健康逾時也會觸發還原，
+        // 若不拉長，改壞偵測後測試仍會通過。
+        f.config.release_health_secs = 600;
+        let restore_deadline = Duration::from_secs(180);
         super::common::cli::configure_fake_discovery(
             &runtime,
             &mut f.config,
@@ -1320,14 +1744,14 @@ mod lifecycle {
                     "daemon exited: {}",
                     super::common::daemon::stderr_text(daemon.child())
                 );
-                // Busy/maintenance is a pending observation within the SAME 60-second
-                // restore deadline. Every poll drops its reader, including on DatabaseBusy;
+                // Busy/maintenance is a pending observation within the SAME restore
+                // deadline. Every poll drops its reader, including on DatabaseBusy;
                 // a leaked product lock still fails with diagnostics instead of being hidden.
                 let records = observe_release_promotions(Path::new(&f.config.paths.state_db))
                     .unwrap_or_else(|error| panic!("cannot observe restore: {error}"));
                 if records.is_none() {
                     assert!(
-                        start.elapsed() < Duration::from_secs(60),
+                        start.elapsed() < restore_deadline,
                         "restore never became readable (SQLite busy or maintenance):\n{}",
                         super::common::daemon::stderr_text(daemon.child())
                     );
@@ -1343,12 +1767,12 @@ mod lifecycle {
                         records.last().unwrap().reason.as_deref(),
                         Some("restored_from_backup")
                     );
-                    assert_eq!(version, 6);
+                    assert_eq!(version, thala_store::migrate::MIGRATIONS.last().unwrap().0);
                     break;
                 }
                 // observe_release_promotions already released its shared maintenance lock.
                 assert!(
-                    start.elapsed() < Duration::from_secs(60),
+                    start.elapsed() < restore_deadline,
                     "restore blocked by worker: {records:?}\n{}",
                     super::common::daemon::stderr_text(daemon.child())
                 );
@@ -1560,7 +1984,11 @@ mod lifecycle {
                     assert_eq!(
                         c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                             .unwrap(),
-                        if rollback { 6 } else { 7 }
+                        if rollback {
+                            thala_store::migrate::MIGRATIONS.last().unwrap().0
+                        } else {
+                            thala_store::migrate::fixture_schema_version()
+                        }
                     );
                     assert_eq!(records.len(), 1, "replay must not create another promotion");
                     break;
@@ -1724,7 +2152,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),
@@ -2030,7 +2458,7 @@ mod lifecycle {
                     connection
                         .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                         .unwrap(),
-                    6
+                    thala_store::migrate::MIGRATIONS.last().unwrap().0
                 );
                 break;
             }
@@ -2162,7 +2590,10 @@ mod lifecycle {
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap()
         };
-        assert_eq!(version(Path::new(&f.config.paths.state_db)), 6);
+        assert_eq!(
+            version(Path::new(&f.config.paths.state_db)),
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
+        );
 
         let new_stderr = f.root.path().join("new-core.stderr");
         let mut new_core = core_allow_migration(&new_binary, &f.path, "promo-bind", &new_stderr);
@@ -2173,7 +2604,9 @@ mod lifecycle {
                 "schema-7 core exited before migration\n{}",
                 fs::read_to_string(&new_stderr).unwrap_or_default()
             );
-            if version(Path::new(&f.config.paths.state_db)) == 7 {
+            if version(Path::new(&f.config.paths.state_db))
+                == thala_store::migrate::fixture_schema_version()
+            {
                 break;
             }
             assert!(start.elapsed() < Duration::from_secs(30));
@@ -2200,7 +2633,10 @@ mod lifecycle {
             "idempotent --allow-migration exited\n{}",
             fs::read_to_string(&replay_stderr).unwrap_or_default()
         );
-        assert_eq!(version(Path::new(&f.config.paths.state_db)), 7);
+        assert_eq!(
+            version(Path::new(&f.config.paths.state_db)),
+            thala_store::migrate::fixture_schema_version()
+        );
         fs::write(
             Path::new(&f.config.paths.state_dir).join("core-stop"),
             b"stop",
@@ -2222,7 +2658,10 @@ mod lifecycle {
             )
             .unwrap();
         assert_eq!(state, "switched");
-        assert_eq!(version(Path::new(&f.config.paths.state_db)), 7);
+        assert_eq!(
+            version(Path::new(&f.config.paths.state_db)),
+            thala_store::migrate::fixture_schema_version()
+        );
     }
 
     fn file_identity(path: &Path) -> (u64, u64) {
@@ -2444,7 +2883,7 @@ mod lifecycle {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            7
+            thala_store::migrate::fixture_schema_version()
         );
         // Make the byte comparison independent of the last normal writer closing its WAL.
         f.connection
@@ -2463,7 +2902,7 @@ mod lifecycle {
             connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
         );
         assert_eq!(
             fs::read_link(f.root.path().join("releases/current")).unwrap(),
@@ -2944,7 +3383,7 @@ fn c8_d3_monitor_maintenance_closes_idle_socket_and_reopens() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     let request = thala_domain::projection::MonitorRequest {
-        protocol: thala_domain::projection::MonitorProtocolVersion(2),
+        protocol: thala_domain::projection::MonitorProtocolVersion(3),
         query: thala_domain::projection::MonitorQuery::RuntimeStatus,
     };
     let mut bytes = serde_json::to_vec(&request).unwrap();
@@ -2964,7 +3403,7 @@ fn c8_d3_monitor_maintenance_closes_idle_socket_and_reopens() {
     let reply = thala_daemon::monitor::client::request(
         socket.to_str().unwrap(),
         &thala_domain::projection::MonitorRequest {
-            protocol: thala_domain::projection::MonitorProtocolVersion(2),
+            protocol: thala_domain::projection::MonitorProtocolVersion(3),
             query: thala_domain::projection::MonitorQuery::RuntimeStatus,
         },
     )

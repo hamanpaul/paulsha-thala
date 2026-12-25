@@ -229,6 +229,55 @@ pub struct DiscoveryRecord {
     pub unavailable_reason: Option<UnavailableReasonKind>,
 }
 
+pub fn supports_login_required(harness: HarnessKind) -> bool {
+    matches!(
+        harness,
+        HarnessKind::Codex | HarnessKind::Claude | HarnessKind::Agy | HarnessKind::Copilot
+    )
+}
+
+pub fn is_login_required(record: &DiscoveryRecord) -> bool {
+    record.unavailable_reason == Some(UnavailableReasonKind::LoginRequired)
+}
+
+pub fn mark_login_required(record: &mut DiscoveryRecord, now: u64) {
+    if !supports_login_required(record.harness) {
+        return;
+    }
+    record.login = LoginState::LoggedOut;
+    record.login_failure_valid_until_unix = None;
+    record.observed_unix = now;
+    if record.unavailable_reason != Some(UnavailableReasonKind::OwnerDisabled) {
+        record.unavailable_reason = Some(UnavailableReasonKind::LoginRequired);
+    }
+}
+
+pub fn preserve_login_required(
+    previous: Option<&DiscoveryRecord>,
+    merged: &mut DiscoveryRecord,
+    cleared: bool,
+) {
+    if !cleared
+        && previous.is_some_and(is_login_required)
+        && merged.unavailable_reason != Some(UnavailableReasonKind::OwnerDisabled)
+    {
+        merged.login = LoginState::LoggedOut;
+        merged.unavailable_reason = Some(UnavailableReasonKind::LoginRequired);
+        merged.login_failure_valid_until_unix = None;
+    }
+}
+
+pub fn login_required_doctor_entries(
+    records: &[DiscoveryRecord],
+) -> Vec<crate::projection::DoctorEntry> {
+    records.iter().filter(|record| is_login_required(record)).map(|record| crate::projection::DoctorEntry {
+        kind: crate::projection::DoctorKind::AgentUnavailable,
+        claim: None,
+        job: None,
+        detail: format!("{}：真實 job 認證失敗，已停止派給此訂閱；請重新登入並執行 sync-creds（Local：更新憑證來源），憑證內容更新後自動解除；daemon 重啟也會解除，下一次失敗再標記", record.harness.as_str()),
+    }).collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaReading {
@@ -833,6 +882,17 @@ pub fn harness_owner_disabled(facts: &ClaimFacts, harness: &str) -> bool {
         })
 }
 
+/// 授權是否允許該 job：模型在名單內（或是 local gate），而且 UidSeparated 或授權有 same_uid_opt_in。
+pub fn authorization_permits(
+    auth: &crate::authorization::Authorization,
+    job: &Job,
+    isolation: JobIsolation,
+) -> bool {
+    (job.agent_model == AgentModel::local_gate()
+        || auth.allowed_agent_models.contains(&job.agent_model))
+        && (isolation == JobIsolation::UidSeparated || auth.same_uid_opt_in)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn launch_recheck_for(
     job: &Job,
@@ -887,8 +947,8 @@ pub fn launch_recheck_for(
         });
     let authorization_applies = plan_review_authorized
         && facts.claim.closure.is_none()
-        && (gate || latest_auth.allowed_agent_models.contains(&job.agent_model))
-        && (isolation == JobIsolation::UidSeparated || latest_auth.same_uid_opt_in);
+        && authorization_permits(latest_auth, job, isolation)
+        && !latest_auth.expired_at(now_unix);
     let skill_required = !job.input.required_skill_digests.is_empty();
     let stored_availability = facts
         .resources
@@ -1018,6 +1078,74 @@ pub fn quota_after_job(
     }
 }
 
+/// 取消判定與 `launching_frozen_revision` 共用的兩份授權：
+/// 甲＝本 claim 預留時凍結的版本（或其後最近一次明確修訂），乙＝最近一次父 claim 修訂。
+/// 清單為空或找不到預留序號時回 None。
+fn freeze_basis<'a>(
+    facts: &'a ClaimFacts,
+    job: &Job,
+) -> Option<(
+    Option<&'a crate::facts::AuthorizationRevisionRecord>,
+    Option<&'a crate::facts::AuthorizationRevisionRecord>,
+)> {
+    use crate::facts::AuthorizationRevisionSourceKind as Source;
+    let reserved = crate::job::reserved_seq(facts, job)?;
+    let revisions = &facts.authorization_revisions;
+    if revisions.is_empty() {
+        return None;
+    }
+    let frozen = revisions
+        .iter()
+        .filter(|record| match record.source {
+            Source::Explicit => true,
+            Source::Automatic => record.seq <= reserved,
+            Source::Parent => false,
+        })
+        .max_by_key(|record| record.seq);
+    let parent = revisions
+        .iter()
+        .filter(|record| record.source == Source::Parent)
+        .max_by_key(|record| record.seq);
+    Some((frozen, parent))
+}
+
+/// 最新授權要求取消時，再核對預留時凍結的版本（或其後最近一次明確修訂）與最近的父版本是否也要求取消；
+/// 清單為空或找不到預留序號時只看最新授權，回 true。
+fn tightened_since_freeze(
+    facts: &ClaimFacts,
+    job: &Job,
+    requests: &dyn Fn(&crate::authorization::Authorization) -> bool,
+) -> bool {
+    let Some((frozen, parent)) = freeze_basis(facts, job) else {
+        return true;
+    };
+    let mut basis = frozen.into_iter().chain(parent).peekable();
+    basis.peek().is_none() || basis.any(|record| requests(&record.authorization))
+}
+
+/// current Ready 且 launch pending 的 job：若最新授權較凍結版本新，而凍結版本（及父版本）仍允許它，
+/// 回凍結版本，讓 Core 以該版本重新推導綁定，避免自動還原取代啟動中的 job。其他情形回 None。
+pub fn launching_frozen_revision<'a>(
+    facts: &'a ClaimFacts,
+    job: &Job,
+    isolation: JobIsolation,
+) -> Option<&'a crate::facts::AuthorizationRevisionRecord> {
+    if !job.current
+        || job.state != JobState::Ready
+        || !facts.launch_pending_jobs.contains(&job.r#ref)
+    {
+        return None;
+    }
+    let (frozen, parent) = freeze_basis(facts, job)?;
+    let frozen = frozen?;
+    (frozen.authorization.version < facts.authorization_latest_version
+        && parent
+            .into_iter()
+            .chain([frozen])
+            .all(|record| authorization_permits(&record.authorization, job, isolation)))
+    .then_some(frozen)
+}
+
 /// `Timeout` has no targets here because this pure selector has no clock or `launched_unix` input;
 /// the caller must select expired jobs before invoking timeout cancellation.
 pub fn cancel_targets(
@@ -1045,11 +1173,10 @@ pub fn cancel_targets(
             ),
             CancelReason::Timeout => false,
             CancelReason::AuthorizationTightened => {
-                latest_auth.cancel_running_on_tighten
-                    && ((job.agent_model != AgentModel::local_gate()
-                        && !latest_auth.allowed_agent_models.contains(&job.agent_model))
-                        || (isolation == JobIsolation::SameUidOptIn
-                            && !latest_auth.same_uid_opt_in))
+                let requests = |auth: &crate::authorization::Authorization| {
+                    auth.cancel_running_on_tighten && !authorization_permits(auth, job, isolation)
+                };
+                requests(latest_auth) && tightened_since_freeze(facts, job, &requests)
             }
             CancelReason::StaleAttempt => !job.current,
         })
@@ -1301,5 +1428,147 @@ mod m5_agent_tests {
         );
         assert_eq!(api_profile_for_model(&profiles, "shared"), None);
         assert_eq!(api_profile_for_model(&profiles, "missing"), None);
+    }
+}
+
+#[cfg(test)]
+mod login_required_tests {
+    use super::*;
+    use crate::projection::DoctorKind;
+
+    fn record(harness: HarnessKind, login: LoginState) -> DiscoveryRecord {
+        DiscoveryRecord {
+            harness,
+            cli_present: true,
+            version: Some("1".into()),
+            available_models: vec!["model".into()],
+            login,
+            quota_readable: false,
+            skill_support: SkillSupport::Unknown,
+            signals: BTreeSet::new(),
+            observed_unix: 1,
+            login_failure_valid_until_unix: None,
+            unavailable_reason: None,
+        }
+    }
+
+    #[test]
+    fn login_required_contract() {
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Copilot,
+            HarnessKind::Pi,
+        ] {
+            assert_eq!(
+                supports_login_required(harness),
+                matches!(
+                    harness,
+                    HarnessKind::Codex
+                        | HarnessKind::Claude
+                        | HarnessKind::Agy
+                        | HarnessKind::Copilot
+                )
+            );
+            let mut item = record(harness, LoginState::LoggedIn);
+            let before = item.clone();
+            mark_login_required(&mut item, 42);
+            if !supports_login_required(harness) {
+                assert_eq!(item, before);
+                continue;
+            }
+            assert!(is_login_required(&item));
+            assert_eq!(
+                (
+                    item.login,
+                    item.login_failure_valid_until_unix,
+                    item.observed_unix
+                ),
+                (LoginState::LoggedOut, None, 42)
+            );
+            for now in [0, 42, u64::MAX] {
+                assert_eq!(
+                    merge_discovery(None, item.clone(), now).login,
+                    LoginState::LoggedOut
+                );
+            }
+            for login in [
+                LoginState::LoggedIn,
+                LoginState::Unknown,
+                LoginState::LoggedOut,
+            ] {
+                let mut fresh = record(harness, login);
+                fresh.login_failure_valid_until_unix = Some(100);
+                let original = fresh.clone();
+                preserve_login_required(Some(&item), &mut fresh, false);
+                assert!(is_login_required(&fresh));
+                assert_eq!(
+                    (fresh.login, fresh.login_failure_valid_until_unix),
+                    (LoginState::LoggedOut, None)
+                );
+                assert_eq!(
+                    (
+                        &fresh.version,
+                        &fresh.available_models,
+                        &fresh.signals,
+                        fresh.observed_unix
+                    ),
+                    (
+                        &original.version,
+                        &original.available_models,
+                        &original.signals,
+                        original.observed_unix
+                    )
+                );
+                let mut cleared = original.clone();
+                preserve_login_required(Some(&item), &mut cleared, true);
+                assert_eq!(cleared, original);
+                assert_eq!(
+                    merge_discovery(Some(&item), cleared.clone(), 200),
+                    merge_discovery(None, cleared, 200)
+                );
+            }
+            let entries = login_required_doctor_entries(&[item.clone()]);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].kind, DoctorKind::AgentUnavailable);
+            assert!(entries[0].claim.is_none() && entries[0].job.is_none());
+            assert!(entries[0].detail.contains(harness.as_str()));
+            assert!(
+                !entries[0].detail.starts_with("error:")
+                    && !entries[0].detail.starts_with("warning:")
+            );
+            let mut disabled = record(harness, LoginState::Unknown);
+            disabled.unavailable_reason = Some(UnavailableReasonKind::OwnerDisabled);
+            preserve_login_required(Some(&item), &mut disabled, false);
+            assert_eq!(
+                disabled.unavailable_reason,
+                Some(UnavailableReasonKind::OwnerDisabled)
+            );
+            mark_login_required(&mut disabled, 43);
+            assert_eq!(
+                (
+                    disabled.unavailable_reason,
+                    disabled.login,
+                    disabled.login_failure_valid_until_unix
+                ),
+                (
+                    Some(UnavailableReasonKind::OwnerDisabled),
+                    LoginState::LoggedOut,
+                    None
+                )
+            );
+        }
+        let mut ordinary = record(HarnessKind::Agy, LoginState::LoggedOut);
+        ordinary.login_failure_valid_until_unix = Some(3600);
+        assert!(login_required_doctor_entries(&[ordinary.clone()]).is_empty());
+        let mut fresh = record(HarnessKind::Agy, LoginState::LoggedIn);
+        let original = fresh.clone();
+        preserve_login_required(Some(&ordinary), &mut fresh, false);
+        assert_eq!(fresh, original);
+        assert_eq!(
+            merge_discovery(None, ordinary, 3601).login,
+            LoginState::Unknown
+        );
     }
 }

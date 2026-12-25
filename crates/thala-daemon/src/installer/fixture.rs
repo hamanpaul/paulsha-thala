@@ -3,11 +3,9 @@ use super::host::{checked_path, unix_now};
 fn io_error(error: impl std::fmt::Display) -> InstallerError {
     InstallerError::Adapter(error.to_string())
 }
-#[path = "rooted.rs"]
-pub(super) mod rooted;
+use super::rooted::Root;
 use super::*;
 use clap::{Parser, Subcommand};
-use rooted::Root;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -102,7 +100,7 @@ impl FixtureLegacy {
 }
 
 impl LegacyAdapterPort for FixtureLegacy {
-    fn establish_fence(&self) -> Result<(), InstallerError> {
+    fn disable_entrypoints(&self) -> Result<(), InstallerError> {
         let _lock = self.lock()?;
         self.touch("fence")
     }
@@ -153,6 +151,7 @@ impl LegacyAdapterPort for FixtureLegacy {
             pending_effects: state.pending_effects,
             live_writers: live,
             scanned_unix: unix_now(),
+            settled_by_ruling: Vec::new(),
         })
     }
     fn writers_can_restart(&self) -> Result<Vec<(String, bool)>, InstallerError> {
@@ -194,7 +193,7 @@ impl LegacyAdapterPort for FixtureLegacy {
         }
         Ok(true)
     }
-    fn lift_fence_and_reenable(&self) -> Result<(), InstallerError> {
+    fn reenable_entrypoints(&self) -> Result<(), InstallerError> {
         let _lock = self.lock()?;
         self.unlink("stop")?;
         self.unlink("restart-seen")?;

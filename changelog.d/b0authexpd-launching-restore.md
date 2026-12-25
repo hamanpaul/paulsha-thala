@@ -1,0 +1,2 @@
+- 授權到期還原：啟動中（launch pending）的 job 不再因自動還原被取代，Core 以預留時凍結的授權版本重新推導，綁定相同就保留；綁定真的改變時仍取代。
+- 授權已到期而尚未還原時不啟動 job（`launch_recheck_for` 與 `begin_launch` 皆拒絕）；有還原紀錄時 `begin_launch` 另核對模型名單。

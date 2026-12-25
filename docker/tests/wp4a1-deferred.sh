@@ -401,10 +401,17 @@ fvol4_assert_core_committed() {
   local supplementary_count="${1:-0}"
   docker run --rm --network none --user 0 \
     --mount "type=volume,src=$state_volume,dst=/state" \
-    --entrypoint python3 "$test_image" -c 'import sqlite3,sys
+    --entrypoint python3 "$test_image" -c 'import json,pathlib,sqlite3,sys
 db=sqlite3.connect("file:/state/state.db?mode=ro",uri=True)
-assert db.execute("PRAGMA user_version").fetchone()[0]==6
-assert db.execute("SELECT version,min_reader,min_writer FROM schema_compat ORDER BY version").fetchall()==[(5,5,5),(6,6,6)]
+try:
+    target=json.loads(pathlib.Path("/opt/thala/builtin-release/manifest.json").read_text())["schema_version"]
+    if type(target) is not int or target<5: raise ValueError("schema_version 無效")
+except (OSError,ValueError,KeyError,TypeError) as error:
+    print(f"無法取得 manifest 目標版本（{error}）；改檢查資料庫內部一致性")
+    target=db.execute("SELECT MAX(version) FROM schema_compat").fetchone()[0]
+assert type(target) is int and target>=5
+assert db.execute("PRAGMA user_version").fetchone()[0]==target
+assert db.execute("SELECT version,min_reader,min_writer FROM schema_compat ORDER BY version").fetchall()==[(v,v,v) for v in range(5,target+1)]
 for table in ("dispatch_gates","volume_identity"):
     count=db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
     assert count==1,(table,count)
@@ -427,8 +434,16 @@ records = [json.loads((root / 'volume-set.json').read_text()) for root in roots]
 assert all(record['state'] == 'complete' for record in records), records
 assert len({record['key'] for record in records}) == 1, records
 db = sqlite3.connect('/state/state.db')
-assert db.execute('PRAGMA user_version').fetchone()[0] == 6
-assert db.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(5, 5, 5), (6, 6, 6)]
+try:
+    target = json.loads(pathlib.Path('/opt/thala/builtin-release/manifest.json').read_text())['schema_version']
+    if type(target) is not int or target < 5:
+        raise ValueError('schema_version 無效')
+except (OSError, ValueError, KeyError, TypeError) as error:
+    print(f'無法取得 manifest 目標版本（{error}）；改檢查資料庫內部一致性')
+    target = db.execute('SELECT MAX(version) FROM schema_compat').fetchone()[0]
+assert type(target) is int and target >= 5
+assert db.execute('PRAGMA user_version').fetchone()[0] == target
+assert db.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(v, v, v) for v in range(5, target + 1)]
 assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL").fetchone()[0] == 1
 assert db.execute('SELECT count(*) FROM volume_identity').fetchone()[0] == 1
 for table in ('release_records', 'image_builtin_releases', 'image_adoptions'):
@@ -721,7 +736,8 @@ assert pathlib.Path('/proc', sys.argv[1], 'stat').exists(), ready
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
     stream.settimeout(5)
     stream.connect(ready['monitor_endpoint'])
-    stream.sendall(b'{"protocol":2,"query":{"query":"runtime_status"}}\n')
+    wire = json.loads(pathlib.Path('/opt/thala/builtin-release/manifest.json').read_text())['monitor_wire']
+    stream.sendall(json.dumps({'protocol': wire, 'query': {'query': 'runtime_status'}}).encode() + b'\n')
     with stream.makefile('rb') as reply:
         status = json.loads(reply.readline())['runtime_status']
 instance = status['runtime_instance_id']
@@ -1090,8 +1106,16 @@ db_path = pathlib.Path('/state/state.db')
 mode = stat.S_IMODE(db_path.stat().st_mode)
 assert (db_path.stat().st_uid, mode) == (23003, 0o600), (db_path.stat().st_uid, oct(mode))
 db = sqlite3.connect(db_path)
-assert db.execute('PRAGMA user_version').fetchone()[0] == 6
-assert db.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(5, 5, 5), (6, 6, 6)]
+try:
+    target = json.loads(pathlib.Path('/opt/thala/builtin-release/manifest.json').read_text())['schema_version']
+    if type(target) is not int or target < 5:
+        raise ValueError('schema_version 無效')
+except (OSError, ValueError, KeyError, TypeError) as error:
+    print(f'無法取得 manifest 目標版本（{error}）；改檢查資料庫內部一致性')
+    target = db.execute('SELECT MAX(version) FROM schema_compat').fetchone()[0]
+assert type(target) is int and target >= 5
+assert db.execute('PRAGMA user_version').fetchone()[0] == target
+assert db.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(v, v, v) for v in range(5, target + 1)]
 for table in ('dispatch_gates', 'volume_identity', 'release_records', 'image_builtin_releases', 'image_adoptions'):
     count = db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
     assert count == 1, (table, count)

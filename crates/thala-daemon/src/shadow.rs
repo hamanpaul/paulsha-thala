@@ -299,6 +299,8 @@ mod tests {
             api_estimate: Some(Units(2)),
             refusal: None,
             tier: None,
+            quota_gate_notes: Vec::new(),
+            scheduling: None,
         }
     }
 

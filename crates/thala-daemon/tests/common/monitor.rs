@@ -149,7 +149,17 @@ impl Fixture {
     }
 
     pub fn seed_claim(&self, claim_name: &str) -> (ClaimId, DerivedViewRecord) {
+        self.seed_claim_with(claim_name, |_| {})
+    }
+
+    /// 與 `seed_claim` 相同，但寫入前可調整 facts（例如設定 issue、parent、root）。
+    pub fn seed_claim_with(
+        &self,
+        claim_name: &str,
+        adjust: impl FnOnce(&mut thala_domain::facts::ClaimFacts),
+    ) -> (ClaimId, DerivedViewRecord) {
         let mut facts = ClaimFactsBuilder::new(claim_name).build();
+        adjust(&mut facts);
         // Snapshot identity is global. Give this monitor-only claim distinct observations while
         // keeping its plan's required skill set empty.
         facts.snapshots.remove(&SnapshotKind::GitTargetTip);
@@ -260,6 +270,9 @@ pub fn derived_view(claim: ClaimId, facts_seq: u64) -> DerivedViewRecord {
             selection_traces: Default::default(),
             actions: vec!["等候下一步".to_owned()],
             action_attempts: vec![None],
+            blocked_reasons: None,
+            waiting_conditions: None,
+            projection_errors: None,
         },
         questions: vec![Question::FinalApproval(ShipCandidateId::from(
             "ship-monitor",
@@ -270,12 +283,19 @@ pub fn derived_view(claim: ClaimId, facts_seq: u64) -> DerivedViewRecord {
         },
         closed: false,
         derived_unix: 1_800_000_000,
+        repo: None,
+        workflow_identity: None,
+        workflow_kind: None,
+        target_branch: None,
+        issue: None,
+        parent: None,
+        root: None,
     }
 }
 
 pub fn request(endpoint: &str, query: MonitorQuery) -> MonitorReply {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query,
     };
     thala_daemon::monitor::client::request(endpoint, &request).expect("monitor request")
@@ -389,7 +409,7 @@ impl RunningServer {
                 match thala_daemon::monitor::client::request(
                     &endpoint,
                     &MonitorRequest {
-                        protocol: MonitorProtocolVersion(2),
+                        protocol: MonitorProtocolVersion(3),
                         query: MonitorQuery::Events {
                             after: MonitorCursor(0),
                             limit: 0,

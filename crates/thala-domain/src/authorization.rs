@@ -45,6 +45,22 @@ pub struct Authorization {
     /// M5 additive（m5-owner-13；§4.3a）：子 claim 自動建立許可。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_claim_allowance: Option<crate::child_claim::ChildClaimAllowanceRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<AuthorizationExpiryRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorizationExpiryRecord {
+    pub expires_at_unix: u64,
+    pub restore: AuthorizationRestoreKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorizationRestoreKind {
+    Version(u32),
+    WithParent,
 }
 
 impl Authorization {
@@ -55,11 +71,25 @@ impl Authorization {
                 return Err(crate::ids::DomainError::DuplicateAgentModel);
             }
         }
+        if let Some(expiry) = &self.expiry {
+            if expiry.expires_at_unix == 0
+                || matches!(expiry.restore, AuthorizationRestoreKind::Version(n) if n == 0 || n >= self.version)
+            {
+                return Err(crate::ids::DomainError::AuthorizationExpiryInvalid);
+            }
+        }
         Ok(())
     }
 
     pub fn content_digest(&self) -> Digest {
         Digest::of(self)
+    }
+
+    /// 有 expiry 而且 `expires_at_unix` 不晚於 `now_unix`。
+    pub fn expired_at(&self, now_unix: u64) -> bool {
+        self.expiry
+            .as_ref()
+            .is_some_and(|expiry| expiry.expires_at_unix <= now_unix)
     }
 }
 
@@ -101,6 +131,7 @@ mod tests {
             same_uid_opt_in: false,
             measurement_freeze: None,
             child_claim_allowance: None,
+            expiry: None,
         }
     }
 

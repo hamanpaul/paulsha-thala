@@ -12,6 +12,7 @@ use thala_domain::job::{LaunchRecord, UidPoolKind};
 use thala_domain::judgment::JudgmentPoint;
 use thala_domain::persona::Persona;
 use thala_domain::resource::ConcurrencyLimitRecord;
+use thala_domain::scheduling::SchedulingPolicyRecord;
 
 /// All daemon paths are supplied by the caller; library code never consults HOME.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,8 +46,14 @@ pub struct RuntimePaths {
     pub release_probe_root: String,
     #[serde(default = "default_import_quarantine_root")]
     pub import_quarantine_root: String,
+    // A2：Thala 程式根目錄（daemon、probe、builtin release、vendor 的共同前綴）；缺欄即採容器預設值。
+    #[serde(default = "default_program_root")]
+    pub program_root: String,
 }
 
+fn default_program_root() -> String {
+    "/opt/thala".into()
+}
 fn default_release_root() -> String {
     "/releases".into()
 }
@@ -110,6 +117,14 @@ impl Default for DiskWatermarkRecord {
     }
 }
 
+/// 唯讀 monitor consumer 的入口與授權群組。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonitorConsumerRecord {
+    pub endpoint: String,
+    pub gid: u32,
+}
+
 /// Fully injected daemon settings. Environment discovery belongs to bin main.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,11 +137,16 @@ pub struct DaemonConfig {
     pub harness_executables: BTreeMap<HarnessKind, String>,
     pub persona_uids: BTreeMap<Persona, (u32, u32)>,
     pub core_uid: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_consumer: Option<MonitorConsumerRecord>,
     pub same_uid_execution_enabled: bool,
     pub discovery_concurrency: u32,
     pub launch_quota_max_age_secs: u64,
     pub job_timeout_secs: BTreeMap<Persona, u64>,
     pub gate_timeout_secs: u64,
+    /// 每個租用 UID 的 job 行程與執行緒上限；未設定時不變。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_task_limit: Option<u64>,
     pub straggler_grace_secs: u64,
     pub kill_grace_secs: u64,
     pub retention_secs: u64,
@@ -135,11 +155,18 @@ pub struct DaemonConfig {
     pub job_git_identity: (String, String),
     pub powershell_bin: String,
     pub inherited_env: BTreeMap<String, String>,
+    /// 行程啟動時注入的執行目錄，不寫入設定檔。
+    #[serde(skip)]
+    pub run_dir: Option<std::ffi::OsString>,
     pub toolchain_executables: BTreeMap<String, String>,
     // M4 additive（§4.11 的 DaemonConfig additive 清單）。每個欄位都有 serde 預設值，
     // 既有設定檔不需修改即可載入（`deny_unknown_fields` 下仍須逐欄宣告）。
     #[serde(default)]
     pub deployment: DeploymentKind,
+    /// 正式直接部署（Local）明確要求種入 builtin release；預設 false，缺欄位時行為照舊。
+    /// 為 false 時不序列化，既有設定檔與 golden 輸出不變。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub managed_release: bool,
     #[serde(default)]
     pub repo_id: String,
     #[serde(default = "default_discovery_interval_secs")]
@@ -152,6 +179,12 @@ pub struct DaemonConfig {
     pub discovery_uid: Option<(u32, u32)>,
     #[serde(default)]
     pub forge_uid: Option<(u32, u32)>,
+    /// 判斷服務（judgment）UID／GID；缺欄位的處理見 [`resolve_judgment_uids`]。
+    #[serde(default)]
+    pub judgment_uid: Option<(u32, u32)>,
+    /// 判斷代理（judgment-proxy）UID／GID；缺欄位的處理見 [`resolve_judgment_uids`]。
+    #[serde(default)]
+    pub judgment_proxy_uid: Option<(u32, u32)>,
     #[serde(default)]
     pub api_budget_limits: BTreeMap<String, Units>,
     #[serde(default)]
@@ -201,6 +234,9 @@ pub struct DaemonConfig {
     // 容器預設值由 docker/generate-default-config.py 寫入（WP12-10）。
     #[serde(default)]
     pub capability_tiers: Option<CapabilityTierSetRecord>,
+    /// 可選的調度策略；缺少時維持既有行為。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduling_policy: Option<SchedulingPolicyRecord>,
     #[serde(default)]
     pub reviewer_tier_rule: ReviewerTierRuleKind,
     /// M5 judgment shadow 開關；容器預設值由預設設定產生器提供。
@@ -317,6 +353,126 @@ fn default_credential_poll_secs() -> u64 {
 fn default_docker_probe_secs() -> u64 {
     300
 }
+/// 容器 image 內的判斷服務帳號（`docker/uids.env`；單元測試核對產生器輸出）。
+pub const CONTAINER_JUDGMENT_UID: (u32, u32) = (23_013, 23_013);
+const CONTAINER_JUDGMENT_PROXY_UID: (u32, u32) = (23_014, 23_014);
+
+/// 判斷服務與代理實際使用的帳號。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JudgmentUidRecord {
+    pub judgment: (u32, u32),
+    pub proxy: (u32, u32),
+}
+
+/// 判斷服務 UID 的決定規則（設計 A3-1 ①）：設定值優先；缺欄位時 Container 採容器值，
+/// Local 以 root 執行（需要降權）明確失敗，Local 非 root 沿用本程序 UID／GID。
+pub fn resolve_judgment_uids(
+    deployment: DeploymentKind,
+    is_root: bool,
+    judgment_uid: Option<(u32, u32)>,
+    judgment_proxy_uid: Option<(u32, u32)>,
+    process_uid: (u32, u32),
+) -> Result<JudgmentUidRecord, String> {
+    let pick = |value: Option<(u32, u32)>, container: (u32, u32), name: &str| match value {
+        Some(value) => Ok(value),
+        None => match deployment {
+            DeploymentKind::Container => Ok(container),
+            DeploymentKind::Local if is_root => {
+                Err(format!("Local 部署以 root 執行時設定缺少 {name}"))
+            }
+            DeploymentKind::Local => Ok(process_uid),
+        },
+    };
+    Ok(JudgmentUidRecord {
+        judgment: pick(judgment_uid, CONTAINER_JUDGMENT_UID, "judgment_uid")?,
+        proxy: pick(
+            judgment_proxy_uid,
+            CONTAINER_JUDGMENT_PROXY_UID,
+            "judgment_proxy_uid",
+        )?,
+    })
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl DaemonConfig {
+    /// 是否在初始化時種入 builtin release 並寫入 release 紀錄（唯一判定處）：
+    /// Container 恆為真；Local 只在 `managed_release` 為真時。
+    pub fn seeds_builtin_release(&self) -> bool {
+        match self.deployment {
+            DeploymentKind::Container => true,
+            DeploymentKind::Local => self.managed_release,
+        }
+    }
+
+    /// 以目前程序身分決定判斷服務 UID（見 [`resolve_judgment_uids`]）。
+    pub fn judgment_uids(&self) -> Result<JudgmentUidRecord, String> {
+        #[cfg(unix)]
+        let (root, process) = (
+            crate::platform::unix::is_root(),
+            crate::platform::unix::current_uid_gid(),
+        );
+        #[cfg(not(unix))]
+        let (root, process) = (false, (0, 0));
+        resolve_judgment_uids(
+            self.deployment,
+            root,
+            self.judgment_uid,
+            self.judgment_proxy_uid,
+            process,
+        )
+    }
+
+    /// 判斷服務 UID／GID（只取設定明列值，Container 缺欄位補容器值；不含本程序 UID）。
+    pub fn configured_judgment_uid(&self) -> Option<(u32, u32)> {
+        self.judgment_uid
+            .or((self.deployment == DeploymentKind::Container).then_some(CONTAINER_JUDGMENT_UID))
+    }
+
+    /// 外連判定用的判斷服務 UID；未設定時用不可能存在的 UID，避免誤對到 root。
+    pub fn egress_judgment_uid(&self) -> u32 {
+        self.configured_judgment_uid()
+            .map_or(u32::MAX, |(uid, _)| uid)
+    }
+
+    /// 判斷代理 UID／GID（規則同 [`Self::configured_judgment_uid`]）。
+    pub fn configured_judgment_proxy_uid(&self) -> Option<(u32, u32)> {
+        self.judgment_proxy_uid
+            .or((self.deployment == DeploymentKind::Container)
+                .then_some(CONTAINER_JUDGMENT_PROXY_UID))
+    }
+
+    /// 外連歸因用的服務 UID 集合：discovery、forge、release-probe、judgment、judgment-proxy 的設定值。
+    pub fn service_uid_set(&self) -> std::collections::BTreeSet<u32> {
+        [
+            self.discovery_uid,
+            self.forge_uid,
+            self.release_probe_uid,
+            self.configured_judgment_uid(),
+            self.configured_judgment_proxy_uid(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(uid, _)| uid)
+        .collect()
+    }
+}
+
+/// 容器預設的服務 UID 集合（無設定檔可讀的離線報告路徑使用）。
+pub fn container_default_service_uids() -> std::collections::BTreeSet<u32> {
+    [
+        23_010,
+        23_011,
+        23_012,
+        CONTAINER_JUDGMENT_UID.0,
+        CONTAINER_JUDGMENT_PROXY_UID.0,
+    ]
+    .into_iter()
+    .collect()
+}
+
 fn default_release_probe_uid() -> Option<(u32, u32)> {
     Some((23012, 23012))
 }
@@ -378,6 +534,7 @@ impl RuntimePaths {
             ("skill_cache_root", &self.skill_cache_root),
             ("credential_source_home", &self.credential_source_home),
             ("monitor_endpoint", &self.monitor_endpoint),
+            ("program_root", &self.program_root),
         ];
         for (name, value) in paths {
             if value.trim().is_empty() {
@@ -389,6 +546,29 @@ impl RuntimePaths {
 }
 
 impl DaemonConfig {
+    /// 受管的同 UID 直接部署：隔離差異由 owner 接受，gate 證據與容器部署同樣採信（owner 2026-12-23 Q53）。
+    /// 其他同 UID 模式（未受管 Local、開發與測試）不在此列。claim 的 opt-in 在派工與 launch 時判定，不在收取時重查。
+    pub fn is_managed_same_uid(&self, isolation: thala_domain::job::JobIsolation) -> bool {
+        self.deployment == DeploymentKind::Local
+            && self.seeds_builtin_release()
+            && isolation == thala_domain::job::JobIsolation::SameUidOptIn
+    }
+
+    /// 標示受管 Local 同 UID 模式由 owner 接受的隔離差異。
+    pub fn same_uid_doctor_entry(
+        &self,
+        isolation: Option<thala_domain::job::JobIsolation>,
+    ) -> Option<thala_domain::projection::DoctorEntry> {
+        isolation
+            .is_some_and(|isolation| self.is_managed_same_uid(isolation))
+            .then(|| thala_domain::projection::DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::UidSeparationUnavailable,
+            claim: None,
+            job: None,
+            detail: "accepted: 直接部署，隔離模式＝同 UID；owner 已接受的同 UID 隔離差異：daemon、Core、agent job 與 consumer 使用同一帳號，job 可讀取該帳號的憑證並修改正式狀態，包含 gate 結果；ship_required gate 的證據仍採信（Q53）；consumer 在 OS 層可直接讀 DB，唯讀由 consumer 入口保證（Q30 Q-D）；A-R4（必要三項除外）、A-R9、A-R10、A-R12 的隔離不適用（A-R2）；系統層 harness 政策檔改用逐 job 使用者層設定；必要三項另行處置，Docker API 見 DockerApiReachable 項。".into(),
+        })
+    }
+
     /// 壞的並行上限沿用設定類 doctor 項，提醒修正設定並重啟 daemon。
     pub fn concurrency_limits_doctor_entry(&self) -> Option<thala_domain::projection::DoctorEntry> {
         // 解析失敗已正規化為 global=0；缺欄與 null 則仍為 None。
@@ -405,6 +585,12 @@ impl DaemonConfig {
 
     pub fn validate(&self) -> io::Result<()> {
         self.paths.validate()?;
+        if let Some(consumer) = &self.monitor_consumer {
+            self.validate_monitor_consumer(consumer)?;
+        }
+        if self.job_task_limit == Some(0) {
+            return Err(invalid_config("job_task_limit must be positive"));
+        }
         if self.repo_dir.trim().is_empty() {
             return Err(invalid_config("repo_dir must not be empty"));
         }
@@ -432,10 +618,63 @@ impl DaemonConfig {
         if let Some(reason) = api_profiles_config_error(&self.api_profiles) {
             return Err(invalid_config(reason));
         }
+        if let Some(policy) = &self.scheduling_policy {
+            policy
+                .validate()
+                .map_err(|error| invalid_config(error.to_string()))?;
+        }
         if let Some(tiers) = &self.capability_tiers {
             validate_capability_tiers(tiers)?;
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn validate_monitor_consumer(&self, consumer: &MonitorConsumerRecord) -> io::Result<()> {
+        use std::path::Component;
+        let endpoint = Path::new(&consumer.endpoint);
+        if !endpoint.is_absolute() || endpoint.components().any(|c| c == Component::ParentDir) {
+            return Err(invalid_config(
+                "monitor_consumer.endpoint must be an absolute path without parent components",
+            ));
+        }
+        let normalize = |path: &Path| {
+            let mut result = PathBuf::new();
+            for component in path.components() {
+                match component {
+                    Component::ParentDir => {
+                        result.pop();
+                    }
+                    other => result.push(other.as_os_str()),
+                }
+            }
+            result
+        };
+        let state = Path::new(&self.paths.state_dir);
+        let main = Path::new(&self.paths.monitor_endpoint);
+        if !state.is_absolute() || !main.is_absolute() {
+            return Err(invalid_config(
+                "monitor consumer requires absolute state directory and monitor endpoint paths",
+            ));
+        }
+        let state = normalize(state);
+        let main = normalize(main);
+        if normalize(endpoint) == main || normalize(endpoint).starts_with(state) {
+            return Err(invalid_config(
+                "monitor_consumer.endpoint conflicts with monitor endpoint or state directory",
+            ));
+        }
+        if consumer.gid == 0 || self.core_uid.is_some_and(|(_, gid)| gid == consumer.gid) {
+            return Err(invalid_config(
+                "monitor_consumer.gid must differ from root and core gid",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn validate_monitor_consumer(&self, _consumer: &MonitorConsumerRecord) -> io::Result<()> {
+        Err(invalid_config("monitor_consumer is only supported on unix"))
     }
 
     pub(crate) fn validate_for_launch(&self, launch: &LaunchRecord) -> io::Result<()> {
@@ -670,6 +909,7 @@ pub fn runtime_paths_from(home: &Path, data_root: &Path) -> RuntimePaths {
         attempt_objects_root: default_attempt_objects_root(),
         release_probe_root: default_release_probe_root(),
         import_quarantine_root: default_import_quarantine_root(),
+        program_root: default_program_root(),
     }
 }
 
@@ -795,10 +1035,51 @@ mod tests {
     }
 
     #[test]
+    fn job_task_limit_config_contract() {
+        let raw = legacy_config_json();
+        let config: DaemonConfig = serde_json::from_value(raw.clone()).unwrap();
+        assert!(serde_json::to_value(config)
+            .unwrap()
+            .get("job_task_limit")
+            .is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(load_config(&path).unwrap().job_task_limit, None);
+        let mut positive = raw.clone();
+        positive["job_task_limit"] = json!(16);
+        assert!(serde_json::from_value::<DaemonConfig>(positive).is_ok());
+        let mut zero = raw;
+        zero["job_task_limit"] = json!(0);
+        std::fs::write(&path, serde_json::to_vec(&zero).unwrap()).unwrap();
+        assert!(load_config(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("job_task_limit"));
+    }
+
+    #[test]
     fn concurrency_limits_absent_in_legacy_file_is_none() {
         let config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
         assert_eq!(config.concurrency_limits, None);
         assert_eq!(config.repo_dir, "/repo/thala-test");
+    }
+
+    #[test]
+    fn program_root_missing_in_legacy_paths_gets_container_default() {
+        let mut raw = legacy_config_json();
+        raw["paths"].as_object_mut().unwrap().remove("program_root");
+        let config: DaemonConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(config.paths.program_root, "/opt/thala");
+        config.paths.validate().unwrap();
+    }
+
+    #[test]
+    fn program_root_empty_is_rejected_like_other_paths() {
+        let mut paths = runtime_paths_from(Path::new("/synthetic/h"), Path::new("/synthetic/d"));
+        paths.program_root = " ".into();
+        let error = paths.validate().unwrap_err();
+        assert!(error.to_string().contains("paths.program_root"));
     }
 
     #[test]
@@ -865,6 +1146,64 @@ mod tests {
             per_subscription: BTreeMap::new(),
             per_provider: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn managed_same_uid_requires_all_conditions() {
+        use thala_domain::job::JobIsolation;
+        let mut config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        config.deployment = DeploymentKind::Local;
+        config.managed_release = true;
+        assert!(config.is_managed_same_uid(JobIsolation::SameUidOptIn));
+        assert!(!config.is_managed_same_uid(JobIsolation::UidSeparated));
+        config.managed_release = false;
+        assert!(!config.is_managed_same_uid(JobIsolation::SameUidOptIn));
+        config.deployment = DeploymentKind::Container;
+        config.managed_release = true;
+        assert!(!config.is_managed_same_uid(JobIsolation::SameUidOptIn));
+    }
+
+    #[test]
+    fn managed_local_same_uid_doctor_conditions() {
+        use thala_domain::job::JobIsolation;
+        use thala_domain::projection::DoctorKind;
+        let mut config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        config.deployment = DeploymentKind::Local;
+        config.managed_release = true;
+        let entry = config
+            .same_uid_doctor_entry(Some(JobIsolation::SameUidOptIn))
+            .unwrap();
+        assert_eq!(entry.kind, DoctorKind::UidSeparationUnavailable);
+        assert!(entry.claim.is_none() && entry.job.is_none());
+        for text in [
+            "accepted:",
+            "同 UID",
+            "consumer",
+            "owner",
+            "A-R4",
+            "A-R9",
+            "A-R10",
+            "A-R12",
+            "A-R2",
+            "DockerApiReachable",
+            "Q30",
+            "Q53",
+        ] {
+            assert!(entry.detail.contains(text), "missing {text}");
+        }
+        assert!(entry.detail.starts_with("accepted:"));
+        assert!(config
+            .same_uid_doctor_entry(Some(JobIsolation::UidSeparated))
+            .is_none());
+        assert!(config.same_uid_doctor_entry(None).is_none());
+        config.managed_release = false;
+        assert!(config
+            .same_uid_doctor_entry(Some(JobIsolation::SameUidOptIn))
+            .is_none());
+        config.deployment = DeploymentKind::Container;
+        assert!(config
+            .same_uid_doctor_entry(Some(JobIsolation::SameUidOptIn))
+            .is_none());
     }
 
     #[test]
@@ -989,6 +1328,87 @@ mod tests {
             "toolchain_executables": {}
         }))
         .expect("valid daemon configuration fixture")
+    }
+
+    #[test]
+    fn monitor_consumer_missing_preserves_serialization() {
+        let raw = legacy_config_json();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let config = load_config(&path).unwrap();
+        assert!(serde_json::to_value(config)
+            .unwrap()
+            .get("monitor_consumer")
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn monitor_consumer_validates_and_round_trips() {
+        let mut config = valid_config();
+        config.paths.state_dir = "/synthetic/state".into();
+        config.paths.monitor_endpoint = "/synthetic/main.sock".into();
+        config.core_uid = Some((1001, 1002));
+        let record = MonitorConsumerRecord {
+            endpoint: "/synthetic/run/consumer.sock".into(),
+            gid: 1003,
+        };
+        config.monitor_consumer = Some(record.clone());
+        config.validate().unwrap();
+        let restored: DaemonConfig =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(restored.monitor_consumer, Some(record));
+        config.paths.state_dir = "/synthetic/other/../state".into();
+        config.monitor_consumer = Some(MonitorConsumerRecord {
+            endpoint: "/synthetic/state/consumer.sock".into(),
+            gid: 1003,
+        });
+        assert!(config.validate().is_err());
+        config.paths.state_dir = "/synthetic/state".into();
+        for (endpoint, gid) in [
+            ("relative.sock", 1003),
+            ("/synthetic/main.sock", 1003),
+            ("/synthetic/state/consumer.sock", 1003),
+            ("/synthetic/run/../state/consumer.sock", 1003),
+            ("/synthetic/run/consumer.sock", 0),
+            ("/synthetic/run/consumer.sock", 1002),
+        ] {
+            config.monitor_consumer = Some(MonitorConsumerRecord {
+                endpoint: endpoint.into(),
+                gid,
+            });
+            assert!(config.validate().is_err(), "endpoint={endpoint}, gid={gid}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn monitor_consumer_rejects_relative_comparison_paths() {
+        let mut config = valid_config();
+        let dir = tempfile::tempdir().unwrap();
+        config.paths.state_dir = dir.path().join("state").display().to_string();
+        config.paths.monitor_endpoint = dir.path().join("main.sock").display().to_string();
+        config.monitor_consumer = Some(MonitorConsumerRecord {
+            endpoint: dir.path().join("consumer.sock").display().to_string(),
+            gid: 1003,
+        });
+        config.paths.state_dir = "state".into();
+        assert!(config.validate().is_err());
+        config.paths.state_dir = dir.path().join("state").display().to_string();
+        config.paths.monitor_endpoint = "state/monitor.sock".into();
+        assert!(config.validate().is_err());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn monitor_consumer_is_rejected_on_non_unix() {
+        let mut config = valid_config();
+        config.monitor_consumer = Some(MonitorConsumerRecord {
+            endpoint: "consumer".into(),
+            gid: 1003,
+        });
+        assert!(config.validate().is_err());
     }
 
     fn api_profile(
@@ -1167,6 +1587,35 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scheduling_policy_loads_validates_and_preserves_legacy() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut raw = legacy_config_json();
+        let path = write_config_file(directory.path(), &raw);
+        let legacy = load_config(&path).unwrap();
+        assert!(legacy.scheduling_policy.is_none());
+        assert!(serde_json::to_value(&legacy)
+            .unwrap()
+            .get("scheduling_policy")
+            .is_none());
+        let policy: Value =
+            serde_json::from_str(include_str!("../../../config/scheduling.json")).unwrap();
+        raw["scheduling_policy"] = policy;
+        let path = write_config_file(directory.path(), &raw);
+        let loaded = load_config(&path).unwrap();
+        assert_eq!(
+            loaded.scheduling_policy.unwrap().revision,
+            "owner-2026-12-07-r1"
+        );
+        raw["scheduling_policy"]["revision"] = json!("");
+        let path = write_config_file(directory.path(), &raw);
+        assert_eq!(
+            load_config(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
     #[test]
     fn m5_wp14_config_judgment_fields_default_on_legacy_file() {
         let directory = tempfile::tempdir().unwrap();
@@ -1329,5 +1778,93 @@ mod tests {
         let mut config = config_with_tiers(None);
         config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn m6_a3_resolve_judgment_uids_by_deployment_and_privilege() {
+        use super::{
+            resolve_judgment_uids,
+            DeploymentKind::{Container, Local},
+        };
+        let process = (1000, 1000);
+        let judgment = Some((31_001, 31_001));
+        let proxy = Some((31_002, 31_002));
+        // Container 缺欄位：容器值。
+        let uids = resolve_judgment_uids(Container, true, None, None, process).unwrap();
+        assert_eq!(
+            (uids.judgment, uids.proxy),
+            ((23_013, 23_013), (23_014, 23_014))
+        );
+        // Local＋root 缺欄位：明確失敗並指出欄位。
+        let error = resolve_judgment_uids(Local, true, None, proxy, process).unwrap_err();
+        assert!(error.contains("judgment_uid"), "{error}");
+        let error = resolve_judgment_uids(Local, true, judgment, None, process).unwrap_err();
+        assert!(error.contains("judgment_proxy_uid"), "{error}");
+        // Local＋非 root 缺欄位：沿用本程序 UID。
+        let uids = resolve_judgment_uids(Local, false, None, None, process).unwrap();
+        assert_eq!((uids.judgment, uids.proxy), (process, process));
+        // 有設定值：各使用端都拿到設定值。
+        for (deployment, root) in [(Container, true), (Local, true), (Local, false)] {
+            let uids = resolve_judgment_uids(deployment, root, judgment, proxy, process).unwrap();
+            assert_eq!((Some(uids.judgment), Some(uids.proxy)), (judgment, proxy));
+        }
+    }
+
+    #[test]
+    fn m6_a3_service_uid_set_uses_configured_values() {
+        let mut config = valid_config();
+        config.discovery_uid = Some((31_000, 31_000));
+        config.forge_uid = None;
+        config.release_probe_uid = Some((31_003, 31_003));
+        config.judgment_uid = Some((31_001, 31_001));
+        config.judgment_proxy_uid = Some((31_002, 31_002));
+        config.deployment = super::DeploymentKind::Local;
+        let expected: std::collections::BTreeSet<u32> =
+            [31_000, 31_001, 31_002, 31_003].into_iter().collect();
+        assert_eq!(config.service_uid_set(), expected);
+        // Local 缺欄位不補容器值；Container 缺欄位補容器值。
+        config.judgment_uid = None;
+        config.judgment_proxy_uid = None;
+        assert!(!config.service_uid_set().contains(&23_013));
+        config.deployment = super::DeploymentKind::Container;
+        assert!(config
+            .service_uid_set()
+            .is_superset(&[23_013, 23_014].into()));
+    }
+
+    #[test]
+    fn m6_a3_egress_judgment_uid_follows_config_for_report_paths() {
+        // finalize、evidence-draft 與 egress 摘要共用這個 UID，三者才會算出相同判定。
+        let mut config = valid_config();
+        config.deployment = super::DeploymentKind::Local;
+        config.judgment_uid = None;
+        assert_eq!(config.egress_judgment_uid(), u32::MAX);
+        config.judgment_uid = Some((31_001, 31_001));
+        assert_eq!(config.egress_judgment_uid(), 31_001);
+        config.judgment_uid = None;
+        config.deployment = super::DeploymentKind::Container;
+        assert_eq!(config.egress_judgment_uid(), 23_013);
+    }
+
+    #[test]
+    fn managed_release_defaults_false_is_not_serialized_and_decides_seeding() {
+        let mut config = valid_config();
+        assert!(!config.managed_release);
+        assert!(!config.seeds_builtin_release());
+        let text = serde_json::to_string(&config).unwrap();
+        assert!(!text.contains("managed_release"));
+
+        config.managed_release = true;
+        assert!(config.seeds_builtin_release());
+        let text = serde_json::to_string(&config).unwrap();
+        let parsed: DaemonConfig = serde_json::from_str(&text).unwrap();
+        assert!(parsed.managed_release);
+
+        // Container 恆為真，與欄位無關。
+        for managed in [false, true] {
+            config.deployment = DeploymentKind::Container;
+            config.managed_release = managed;
+            assert!(config.seeds_builtin_release());
+        }
     }
 }

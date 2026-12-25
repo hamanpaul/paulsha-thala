@@ -84,6 +84,9 @@ fn v7_delete_notifications_leaves_query_unchanged_m3() {
                 selection_traces: Default::default(),
                 actions: vec!["loader fixture".into()],
                 action_attempts: vec![None],
+                blocked_reasons: None,
+                waiting_conditions: None,
+                projection_errors: None,
             },
             questions: Vec::new(),
             progress: WorkflowProgress::Criteria {
@@ -92,6 +95,13 @@ fn v7_delete_notifications_leaves_query_unchanged_m3() {
             },
             closed: false,
             derived_unix: 100,
+            repo: None,
+            workflow_identity: None,
+            workflow_kind: None,
+            target_branch: None,
+            issue: None,
+            parent: None,
+            root: None,
         },
     )
     .unwrap();

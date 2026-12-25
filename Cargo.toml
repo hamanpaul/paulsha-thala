@@ -51,3 +51,6 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = "deny"
 # 不開 pedantic：policy preflight 用 -D warnings，pedantic=warn 會被升成 error
+
+[profile.dev.package.sha2]
+opt-level = 3

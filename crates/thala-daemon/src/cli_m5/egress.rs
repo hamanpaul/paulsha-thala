@@ -92,6 +92,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         return Err(CliError::Input("host 證據 session 不符或格式不安全"));
     }
 
+    let service_uids = config.service_uid_set();
     let connection = thala_store::connection::open_checked(
         Path::new(&config.paths.state_db),
         &crate::cli::current_schema_range(),
@@ -282,9 +283,14 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
                 .any(|r| r.job == job && r.hosts.is_empty() && r.ips.is_empty());
         if gate_resolved {
             let (start, end) = trusted_window.expect("gate_resolved 蘊含可信時窗");
-            let verdict =
-                trial_sampler::gate_egress_verdict(&tx, &job, (start, end), &input.events)
-                    .map_err(|_| CliError::Store)?;
+            let verdict = trial_sampler::gate_egress_verdict_with_services(
+                &tx,
+                &job,
+                (start, end),
+                &input.events,
+                &service_uids,
+            )
+            .map_err(|_| CliError::Store)?;
             let suspect = suspicious(&verdict) || was_suspect(&job);
             windows.push((job.clone(), start, end));
             report.jobs.push(JobVerdict {
@@ -311,7 +317,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
             });
             continue;
         };
-        let verdict = trial_sampler::job_egress_verdict(
+        let verdict = trial_sampler::job_egress_verdict_with_services(
             &tx,
             &job,
             (start, end),
@@ -320,6 +326,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
             &resolved.ips,
             &proxy_events,
             &provider_hosts,
+            &service_uids,
         )
         .map_err(|_| CliError::Store)?;
         let suspect = suspicious(&verdict) || was_suspect(&job);
@@ -330,15 +337,16 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
             verdict,
         });
     }
-    report.container = trial_sampler::container_egress_verdict(
+    report.container = trial_sampler::container_egress_verdict_with_services(
         &tx,
         container_window,
         &input.events,
         &proxy_events,
         &provider_hosts,
         &daemon_hosts,
-        23013,
+        config.egress_judgment_uid(),
         &windows,
+        &service_uids,
     )
     .map_err(|_| CliError::Store)?;
     if report.container.is_empty() {

@@ -9,16 +9,20 @@
   },
   "markers": [
     [
+      "individual quota reached",
+      "weekly_quota_exhausted"
+    ],
+    [
+      "resource_exhausted",
+      "rate_limited"
+    ],
+    [
       "rate limited",
       "rate_limited"
     ],
     [
       "rate_limit_exceeded",
       "rate_limited"
-    ],
-    [
-      "403",
-      "auth_required"
     ],
     [
       "weekly quota exhausted",

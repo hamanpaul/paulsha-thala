@@ -72,7 +72,7 @@ PY
   if (( ready != 1 )); then cat "$case_dir/log" >&2; exit 1; fi
   test ! -e "$case_dir/.layout-initializing.json"
   python3 - "$case_dir/state" <<'PY'
-import json, pathlib, sqlite3, stat, sys
+import json, pathlib, sqlite3, stat, subprocess, sys
 root = pathlib.Path(sys.argv[1])
 for path in (root, root / 'state.db'):
     metadata = path.stat()
@@ -81,7 +81,18 @@ assert stat.S_IMODE((root / 'state.db').stat().st_mode) == 0o600
 marker = json.loads((root / 'volume-set.json').read_text())
 assert marker['state'] == 'complete'
 db = sqlite3.connect(f'file:{root}/state.db?mode=ro', uri=True)
-assert db.execute('PRAGMA user_version').fetchone()[0] == 6
+try:
+    info = subprocess.run(['/opt/thala/bin/thala-daemon', '--build-info'], check=True,
+                          capture_output=True, text=True)
+    target = json.loads(info.stdout)['schema_contract']['migration_target']
+    if type(target) is not int or target < 5:
+        raise ValueError('invalid migration_target')
+except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+    target = db.execute('SELECT MAX(version) FROM schema_compat').fetchone()[0]
+    print('無法取得 daemon 目標版本；改檢查資料庫內部一致性')
+assert type(target) is int and target >= 5
+assert db.execute('PRAGMA user_version').fetchone()[0] == target
+assert db.execute('SELECT version, min_reader, min_writer FROM schema_compat ORDER BY version').fetchall() == [(v, v, v) for v in range(5, target + 1)]
 assert db.execute('SELECT volume_set_key FROM volume_identity').fetchone()[0] == marker['key']
 assert db.execute("SELECT count(*) FROM dispatch_gates WHERE reason='intake_closed' AND closed_seq IS NULL").fetchone()[0] == 1
 db.close()

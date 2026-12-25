@@ -335,6 +335,13 @@ fn s17c_1_build_script_marks_dirty_tree_unknown_even_with_external_revision() {
         docker_dir.join("versions.env"),
     )
     .unwrap();
+    let contract = repo.join("scripts/container/thala-ctl.d");
+    std::fs::create_dir_all(&contract).unwrap();
+    std::fs::copy(
+        root.join("scripts/container/thala-ctl.d/image-contract.py"),
+        contract.join("image-contract.py"),
+    )
+    .unwrap();
     let git = |args: &[&str]| {
         let output = Command::new("git")
             .arg("-C")
@@ -364,7 +371,22 @@ fn s17c_1_build_script_marks_dirty_tree_unknown_even_with_external_revision() {
     let fake_docker = fake_bin.join("docker");
     std::fs::write(
         &fake_docker,
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$WP4A1_DOCKER_ARGS\"\n",
+        r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in type=local,dest=*) dest="${arg#type=local,dest=}"; printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}' > "$dest/build-info.json"; exit 0;; esac
+done
+case "$1" in
+  image) printf '%s\n' '{"thala.daemon-protocol":"1","thala.monitor-wire":"3","thala.schema-range":"5..=6"}'; exit 0;;
+  run) case "$*" in *--build-info*) printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}';; *) printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_version":6}';; esac; exit 0;;
+  tag) exit 0;;
+esac
+previous=""
+for arg in "$@"; do
+  if [ "$previous" = --iidfile ]; then printf 'sha256:fixture\n' > "$arg"; fi
+  previous="$arg"
+done
+printf '%s\n' "$@" > "$WP4A1_DOCKER_ARGS"
+"#,
     )
     .unwrap();
     std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -396,4 +418,75 @@ fn s17c_1_build_script_marks_dirty_tree_unknown_even_with_external_revision() {
             .any(|line| line == "THALA_BUILD_SOURCE_TREE=unknown"),
         "{docker_args}"
     );
+}
+
+#[test]
+fn runtime_base_revision_follows_package_install_and_reaches_targets() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dockerfile = std::fs::read_to_string(root.join("docker/Dockerfile")).unwrap();
+    let mut stages = std::collections::BTreeMap::new();
+    let mut current = "";
+    for line in dockerfile.lines() {
+        if let Some(from) = line.strip_prefix("FROM ") {
+            if let Some((parent, name)) = from.split_once(" AS ") {
+                current = name.trim();
+                stages.insert(current, (parent.trim(), String::new()));
+            }
+        } else if let Some((_, body)) = stages.get_mut(current) {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    let (_, runtime) = stages.get("runtime-base").unwrap();
+    let install = runtime.find("apt-get install").unwrap();
+    let run = runtime[..install].rfind("\nRUN ").unwrap();
+    let run_end = runtime[install..]
+        .lines()
+        .scan(install, |offset, line| {
+            let end = *offset + line.len();
+            *offset = end + 1;
+            Some((end, line))
+        })
+        .find(|(_, line)| !line.trim_end().ends_with('\\'))
+        .unwrap()
+        .0;
+    assert!(run < install);
+    assert!(runtime.find("THALA_BUILD_SOURCE_TREE").unwrap() > run_end);
+    assert!(runtime.contains("org.opencontainers.image.revision=\"${THALA_BUILD_SOURCE_TREE}\""));
+    assert!(runtime.contains("THALA_BUILD_SOURCE_TREE=${THALA_BUILD_SOURCE_TREE}"));
+    for target in ["prod", "ci-release", "ci-test"] {
+        let (parent, body) = stages.get(target).unwrap();
+        assert_eq!(*parent, "runtime-base", "{target}");
+        assert!(
+            !body.contains("org.opencontainers.image.revision="),
+            "{target}"
+        );
+        assert!(!body.contains("THALA_BUILD_SOURCE_TREE="), "{target}");
+    }
+}
+
+#[test]
+fn daemon_build_info_reports_schema_contract() {
+    let output = Command::new(env!("CARGO_BIN_EXE_thala-daemon"))
+        .arg("--build-info")
+        .output()
+        .expect("run daemon --build-info");
+    assert!(output.status.success());
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout).expect("build info JSON");
+    assert_eq!(
+        info["daemon_protocol"],
+        thala_daemon::release::DAEMON_PROTOCOL
+    );
+    assert_eq!(info["monitor_wire"], thala_daemon::release::MONITOR_WIRE);
+    assert!(info["build_flavor"].is_string());
+    assert!(info["source_tree"].is_string());
+    if cfg!(feature = "test-support") {
+        assert!(info["build_marker"].is_string());
+    }
+    let range: thala_domain::release::SchemaRangeRecord =
+        serde_json::from_value(info["schema_contract"]["range"].clone()).expect("schema range");
+    assert_eq!(range, thala_daemon::release::daemon_schema_range());
+    let target = thala_store::migrate::MIGRATIONS.last().unwrap().0;
+    assert_eq!(info["schema_contract"]["migration_target"], target);
+    assert!(range.writable_max >= target);
 }

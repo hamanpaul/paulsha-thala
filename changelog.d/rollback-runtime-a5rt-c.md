@@ -1,0 +1,1 @@
+- 直接部署新增 rollback-runtime，還原升級前備份並保留 Drain 歸屬。

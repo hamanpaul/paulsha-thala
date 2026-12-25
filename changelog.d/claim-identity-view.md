@@ -1,0 +1,1 @@
+- ClaimStatusView 與 DerivedViewRecord 新增 repo、workflow_identity、workflow_kind、target_branch、issue、parent、root（additive、optional），monitor status 可讀到；協定版本維持 3（issue #62 N1）。

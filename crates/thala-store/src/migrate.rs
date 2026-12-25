@@ -15,20 +15,28 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (4, include_str!("../migrations/0004_m3.sql")),
     (5, include_str!("../migrations/0005_m4.sql")),
     (6, include_str!("../migrations/0006_m5.sql")),
+    (7, include_str!("../migrations/0007_m6.sql")),
 ];
 
-/// Migrations registered in this binary, including the M4 release fixture only in test-support.
-/// Ordinary initialization uses `MIGRATIONS` (schema 6, real 0006); the test-support fixture
-/// registers schema 7, applied only by the guarded release migration entry.
+/// test-support release fixture 接在最後一個正式 migration 之後。
+pub fn fixture_schema_version() -> u32 {
+    MIGRATIONS.last().expect("至少需要一個正式 migration").0 + 1
+}
+
+/// 回傳已註冊的 migration；test-support 額外包含 release fixture。
 pub fn registered_migrations() -> Vec<(u32, &'static str)> {
+    #[allow(unused_mut)]
+    let mut migrations = MIGRATIONS.to_vec();
     #[cfg(feature = "test-support")]
-    let fixtures: &[(u32, &str)] = &[(
-        7,
-        "INSERT INTO schema_compat(version,min_reader,min_writer) VALUES (7,7,7);",
-    )];
-    #[cfg(not(feature = "test-support"))]
-    let fixtures: &[(u32, &str)] = &[];
-    MIGRATIONS.iter().chain(fixtures).copied().collect()
+    {
+        static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let version = fixture_schema_version();
+        let sql = SQL.get_or_init(|| format!(
+            "INSERT INTO schema_compat(version,min_reader,min_writer) VALUES ({version},{version},{version});"
+        ));
+        migrations.push((version, sql.as_str()));
+    }
+    migrations
 }
 
 /// 套用 [`MIGRATIONS`] 到目前的版本。
@@ -102,7 +110,7 @@ fn apply_migrations(
                 max_known,
             });
         }
-        // §4.13 開檔點表：`before ≥ 6` 時另於 prelude 前 `install(false)`，讓 0007 起 migration 對受稽核表的 DML 也成對。
+        // §4.13 開檔點表：初始版本 ≥ 6 時於 prelude 前安裝，讓 prelude 的受稽核寫入成對。
         if current >= 6 {
             crate::connection::install_mutation_attest(tx, false)?;
         }
@@ -112,6 +120,14 @@ fn apply_migrations(
         for &(version, sql) in migrations {
             if version <= current {
                 continue;
+            }
+            let audit_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'mutation_audit')",
+                [],
+                |row| row.get(0),
+            )?;
+            if audit_exists {
+                crate::connection::install_mutation_attest(tx, false)?;
             }
             tx.execute_batch(sql)
                 .map_err(|source| StoreError::Migration { version, source })?;
@@ -124,8 +140,8 @@ fn apply_migrations(
             }
             tx.pragma_update(None, "user_version", version)?;
         }
-        // §13.4「TEMP 稽核觸發器」：migration 迴圈後、seed 前。schema < 6（只套到 0005 的測試清單）時
-        // main 尚無 mutation_audit，只能以 require_all=false 略過；schema ≥ 6 一律要求 84 個全裝。
+        // §13.4「TEMP 稽核觸發器」：迴圈後、seed 前再次安裝；schema < 6 時略過，
+        // schema ≥ 6 時要求所有受稽核表的觸發器全裝。
         let migrated: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         crate::connection::install_mutation_attest(tx, migrated >= 6)?;
         if let Some(seed) = seed {

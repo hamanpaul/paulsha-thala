@@ -7,7 +7,7 @@ use thala_domain::projection::{
     NotificationRecord,
 };
 
-const PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(2);
+const PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(3);
 const MAX_JSON_LINE: usize = 4 * 1024 * 1024;
 const CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -294,6 +294,6 @@ mod tests {
 
     #[test]
     fn m4_monitor_client_uses_protocol_two() {
-        assert_eq!(PROTOCOL, MonitorProtocolVersion(2));
+        assert_eq!(PROTOCOL, MonitorProtocolVersion(3));
     }
 }

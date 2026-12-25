@@ -2389,3 +2389,250 @@ fn fake_cargo_emitting_artifacts(
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
     cargo
 }
+
+#[test]
+fn a3_13_cargo_test_parallelism_cap_defaults_keeps_and_rejects() {
+    use thala_daemon::gate_runner::{split_cargo_test_args, with_parallelism_defaults};
+    // 缺少時補 8。
+    let (mut build, mut test) = split_cargo_test_args("cargo test --tests").unwrap();
+    with_parallelism_defaults(&mut build, &mut test);
+    assert_eq!(build, ["--tests", "-j", "8"]);
+    assert_eq!(test, ["--test-threads", "8"]);
+    // 顯式 1～8 保留。
+    let (mut build, mut test) =
+        split_cargo_test_args("cargo test --tests -j 2 -- --test-threads 1").unwrap();
+    with_parallelism_defaults(&mut build, &mut test);
+    assert_eq!(build, ["--tests", "-j", "2"]);
+    assert_eq!(test, ["--test-threads", "1"]);
+    let (_, test) = split_cargo_test_args("cargo test --tests -- --test-threads 8").unwrap();
+    assert_eq!(test, ["--test-threads", "8"]);
+    // 超過 8 在驗證時拒絕。
+    for command in [
+        "cargo test --tests -j 9",
+        "cargo test --tests --jobs 16",
+        "cargo test --tests -- --test-threads 9",
+    ] {
+        assert!(split_cargo_test_args(command).is_err(), "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires root and the CI persona users"]
+fn managed_local_uid_git_layout_preserves_objects_and_rejects_replacements() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.managed_release = true;
+    let git = runtime.repo_dir.join(".git");
+    let worktrees = git.join("worktrees");
+    let backups = Path::new(&runtime.paths.state_dir).join("backups");
+    fs::remove_dir_all(&worktrees).unwrap();
+    if backups.exists() {
+        fs::remove_dir_all(&backups).unwrap();
+    }
+    let objects = git.join("objects");
+    let before = fs::symlink_metadata(&objects).unwrap();
+    let object = objects.join("layout-test-object");
+    fs::write(&object, b"synthetic object").unwrap();
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o644)).unwrap();
+    let object_before = fs::symlink_metadata(&object).unwrap();
+    for _ in 0..2 {
+        thala_daemon::layout::ensure_missing(&config).unwrap();
+    }
+    for (path, mode) in [(&worktrees, 0o755), (&backups, 0o700)] {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        assert_eq!(
+            (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
+            (common::TEST_CORE_UID, common::TEST_CORE_GID, mode)
+        );
+    }
+    assert!(worktrees.join(".keep/locked").is_file());
+    let after = fs::symlink_metadata(&objects).unwrap();
+    assert_eq!(
+        (before.uid(), before.gid(), before.mode()),
+        (after.uid(), after.gid(), after.mode())
+    );
+    let object_after = fs::symlink_metadata(&object).unwrap();
+    assert_eq!(
+        (
+            object_before.uid(),
+            object_before.gid(),
+            object_before.mode()
+        ),
+        (object_after.uid(), object_after.gid(), object_after.mode())
+    );
+    let refs = git.join("refs");
+    fs::set_permissions(&refs, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(thala_daemon::layout::ensure_missing(&config)
+        .unwrap_err()
+        .to_string()
+        .contains("refs"));
+    assert_eq!(fs::metadata(&refs).unwrap().mode() & 0o7777, 0o775);
+    fs::set_permissions(&refs, fs::Permissions::from_mode(0o750)).unwrap();
+    let hooks = git.join("hooks");
+    thala_daemon::platform::unix::set_owner(&hooks, common::TEST_JOB_UID, common::TEST_JOB_GID)
+        .unwrap();
+    assert!(thala_daemon::layout::ensure_missing(&config)
+        .unwrap_err()
+        .to_string()
+        .contains("hooks"));
+    assert_eq!(fs::metadata(&hooks).unwrap().uid(), common::TEST_JOB_UID);
+    thala_daemon::platform::unix::set_owner(&hooks, common::TEST_CORE_UID, common::TEST_CORE_GID)
+        .unwrap();
+    fs::remove_dir(&backups).unwrap();
+    let target = runtime.root.path().join("backup-target");
+    fs::create_dir(&target).unwrap();
+    symlink(&target, &backups).unwrap();
+    assert!(thala_daemon::layout::ensure_missing(&config)
+        .unwrap_err()
+        .to_string()
+        .contains("backups"));
+    assert!(fs::symlink_metadata(&backups)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    config.managed_release = false;
+    fs::set_permissions(&refs, fs::Permissions::from_mode(0o775)).unwrap();
+    thala_daemon::layout::ensure_missing(&config).unwrap();
+    assert_eq!(fs::metadata(&refs).unwrap().mode() & 0o7777, 0o775);
+    assert!(fs::symlink_metadata(&backups)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "需要 Linux root 與 CI 的 Core／persona 帳號；只在主機第 14 步與 CI root-mode 步驟執行"]
+fn managed_local_uid_database_mode_rejects_without_modification() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.managed_release = true;
+    fs::set_permissions(runtime.root.path(), fs::Permissions::from_mode(0o711)).unwrap();
+    let state = Path::new(&runtime.paths.state_dir);
+    thala_daemon::platform::unix::set_owner(state, common::TEST_CORE_UID, common::TEST_CORE_GID)
+        .unwrap();
+    let metadata = fs::metadata(state).unwrap();
+    assert_eq!(
+        (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
+        (common::TEST_CORE_UID, common::TEST_CORE_GID, 0o700)
+    );
+    let database = PathBuf::from(&config.paths.state_db);
+    thala_daemon::platform::unix::run_as_uid(
+        common::TEST_CORE_UID,
+        common::TEST_CORE_GID,
+        move || {
+            thala_store::connection::open_path(&database)
+                .map(drop)
+                .map_err(std::io::Error::other)
+        },
+    )
+    .unwrap();
+    let db = Path::new(&config.paths.state_db);
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = PathBuf::from(format!("{}{suffix}", db.display()));
+        if path.exists() {
+            let metadata = fs::metadata(path).unwrap();
+            assert_eq!(
+                (metadata.uid(), metadata.gid()),
+                (common::TEST_CORE_UID, common::TEST_CORE_GID)
+            );
+        } else {
+            assert!(!suffix.is_empty());
+        }
+    }
+    fs::set_permissions(db, fs::Permissions::from_mode(0o644)).unwrap();
+    let before = fs::metadata(db).unwrap();
+    let run = |config: &thala_daemon::config::DaemonConfig| {
+        thala_daemon::db::open_or_init(
+            config,
+            Path::new("unused"),
+            &thala_domain::release::VolumeSetVerdict::Ready,
+            None,
+            &Default::default(),
+        )
+    };
+    let error = run(&config).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("0600"));
+    let after = fs::metadata(db).unwrap();
+    assert_eq!(
+        (before.mode(), before.uid(), before.gid(), before.ino()),
+        (after.mode(), after.uid(), after.gid(), after.ino())
+    );
+    config.managed_release = false;
+    run(&config).unwrap();
+    let after = fs::metadata(db).unwrap();
+    assert_eq!((after.mode() & 0o7777, after.ino()), (0o600, before.ino()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "需要 Linux root 與 CI 的 Core／persona 帳號；只在主機第 14 步與 CI root-mode 步驟執行"]
+fn managed_local_uid_missing_marker_rejects_existing_database() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.managed_release = true;
+    fs::set_permissions(runtime.root.path(), fs::Permissions::from_mode(0o711)).unwrap();
+    let state = Path::new(&runtime.paths.state_dir);
+    thala_daemon::platform::unix::set_owner(state, common::TEST_CORE_UID, common::TEST_CORE_GID)
+        .unwrap();
+    let metadata = fs::metadata(state).unwrap();
+    assert_eq!(
+        (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
+        (common::TEST_CORE_UID, common::TEST_CORE_GID, 0o700)
+    );
+    let database = PathBuf::from(&config.paths.state_db);
+    thala_daemon::platform::unix::run_as_uid(
+        common::TEST_CORE_UID,
+        common::TEST_CORE_GID,
+        move || {
+            thala_store::connection::open_path(&database)
+                .map(drop)
+                .map_err(std::io::Error::other)
+        },
+    )
+    .unwrap();
+    fs::set_permissions(&config.paths.state_db, fs::Permissions::from_mode(0o600)).unwrap();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = PathBuf::from(format!("{}{suffix}", config.paths.state_db));
+        if path.exists() {
+            let metadata = fs::metadata(path).unwrap();
+            assert_eq!(
+                (metadata.uid(), metadata.gid()),
+                (common::TEST_CORE_UID, common::TEST_CORE_GID)
+            );
+            if suffix.is_empty() {
+                assert_eq!(metadata.mode() & 0o7777, 0o600);
+            }
+        } else {
+            assert!(!suffix.is_empty());
+        }
+    }
+    let error = thala_daemon::volume::check_identity(&config).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("volume-set.json"));
+    assert!(!state.join("volume-set.json").exists());
+    let run = |config: &thala_daemon::config::DaemonConfig| {
+        thala_daemon::db::open_or_init(
+            config,
+            Path::new("unused"),
+            &thala_domain::release::VolumeSetVerdict::Ready,
+            None,
+            &Default::default(),
+        )
+    };
+    assert!(run(&config)
+        .unwrap_err()
+        .to_string()
+        .contains("volume-set.json"));
+    config.managed_release = false;
+    assert_eq!(
+        thala_daemon::volume::check_identity(&config).unwrap(),
+        thala_domain::release::VolumeSetVerdict::Ready
+    );
+    run(&config).unwrap();
+}

@@ -38,6 +38,13 @@ pub fn fail_next_reaper_for_test() {
     FAIL_NEXT_REAPER.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// 主機暫時無法建立行程（fork／spawn 回 EAGAIN，例如 PID 耗盡）。只認 errno，不看訊息文字：
+/// 訊息相同但沒有 errno 的錯誤、以及 EPERM／ENOENT／ENOMEM 等其他原因都不算（V1 fail-closed）。
+/// 呼叫端必須自己確認錯誤來自具名的建立行程呼叫點，本函式不判定來源。
+pub fn is_process_creation_unavailable(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EAGAIN)
+}
+
 /// Run a serializable measurement as the Core UID and return only a complete JSON result.
 pub fn run_as_uid<T>(uid: u32, gid: u32, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T>
 where
@@ -577,7 +584,13 @@ fn read_identity(pid: u32) -> io::Result<Option<ProcIdentity>> {
 
 fn read_proc_stat(pid: u32) -> io::Result<Option<ProcStat>> {
     let path = format!("/proc/{pid}/stat");
-    parse_proc_stat_retry(pid, &path, || fs::read_to_string(&path))
+    parse_proc_stat_retry(pid, &path, || read_proc_text(&path))
+}
+
+/// 核心把程序名稱截成 15 位元組，可能切在多位元組字元中間；其餘欄位皆為 ASCII，
+/// 因此以替代字元讀取是安全的。
+fn read_proc_text(path: &str) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
 }
 
 fn parse_proc_stat_retry(
@@ -1385,6 +1398,23 @@ pub(crate) fn open_release_source(root: &Path, source: &Path) -> io::Result<fs::
     }
     Ok(file)
 }
+pub(crate) fn configure_job_task_limit(command: &mut Command, limit: u64) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: 子行程只呼叫 async-signal-safe 的 setrlimit。
+    unsafe {
+        command.pre_exec(move || {
+            let limits = libc::rlimit {
+                rlim_cur: limit as libc::rlim_t,
+                rlim_max: limit as libc::rlim_t,
+            };
+            if libc::setrlimit(libc::RLIMIT_NPROC, &limits) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn configure_release_probe(command: &mut Command, uid: u32, gid: u32) {
     use std::os::unix::process::CommandExt;
@@ -1453,7 +1483,7 @@ pub fn reap_capture_adopted_children_for_test(nonce: &str, main_pid: u32) -> io:
 #[cfg(test)]
 mod process_entry_tests {
     use super::{
-        nonce_scan_result, parse_proc_stat_retry, process_entry_disappeared,
+        nonce_scan_result, parse_proc_stat_retry, process_entry_disappeared, read_proc_text,
         same_process_incarnation, ProcIdentity,
     };
     use std::io;
@@ -1466,6 +1496,29 @@ mod process_entry_tests {
         fields[3] = pid.to_string();
         fields[19] = "12345".into();
         format!("{pid} (fixture) {}", fields.join(" "))
+    }
+
+    #[test]
+    fn linux_proc_stat_accepts_a_process_name_that_is_not_utf8() {
+        // 一個 ASCII 字母接中文，15 位元組截斷後停在字元中間。
+        let mut name = b"a".to_vec();
+        name.extend_from_slice("測試程式名稱".as_bytes());
+        name.truncate(15);
+        let mut raw = b"4242 (".to_vec();
+        raw.extend_from_slice(&name);
+        let tail = proc_stat(4242);
+        raw.extend_from_slice(tail.trim_start_matches("4242 (fixture").as_bytes());
+        assert!(std::str::from_utf8(&raw).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stat");
+        std::fs::write(&path, &raw).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        let parsed = parse_proc_stat_retry(4242, &path, || read_proc_text(&path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.parent_pid, 1);
+        assert_eq!(parsed.session, 4242);
+        assert_eq!(parsed.start_time, 12345);
     }
 
     #[test]
@@ -1546,5 +1599,27 @@ mod process_entry_tests {
             .expect("repeatedly malformed proc stat should fail closed");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("/proc/17/stat"));
+    }
+}
+
+#[cfg(test)]
+mod process_creation_unavailable_tests {
+    use super::is_process_creation_unavailable;
+    use std::io;
+
+    #[test]
+    fn only_eagain_errno_is_process_creation_unavailable() {
+        assert!(is_process_creation_unavailable(
+            &io::Error::from_raw_os_error(libc::EAGAIN)
+        ));
+        for errno in [libc::EPERM, libc::ENOENT, libc::ENOMEM] {
+            assert!(
+                !is_process_creation_unavailable(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} 不是資源暫缺"
+            );
+        }
+        // 訊息相同但沒有 errno（例如經字串包裝後重建）不算。
+        let message = io::Error::from_raw_os_error(libc::EAGAIN).to_string();
+        assert!(!is_process_creation_unavailable(&io::Error::other(message)));
     }
 }

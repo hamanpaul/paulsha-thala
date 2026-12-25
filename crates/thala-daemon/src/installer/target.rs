@@ -6,6 +6,7 @@ use std::process::Command;
 pub(crate) struct CtlTarget {
     ctl: PathBuf,
     state: PathBuf,
+    pub(in crate::installer) environment: BTreeMap<String, String>,
 }
 impl CtlTarget {
     pub(crate) fn from_environment(
@@ -24,9 +25,10 @@ impl CtlTarget {
         Ok(Self {
             ctl,
             state: state.into(),
+            environment: BTreeMap::new(),
         })
     }
-    pub(super) fn require_contract(&self) -> Result<(), InstallerError> {
+    pub(in crate::installer) fn require_contract(&self) -> Result<(), InstallerError> {
         let volume = self.help(&["volume-key", "--help"])?;
         if !volume.contains("volume_set=") {
             return Err(InstallerError::Adapter(
@@ -44,6 +46,7 @@ impl CtlTarget {
     fn spawn(&self, args: &[&str]) -> Result<std::process::Output, InstallerError> {
         Command::new(&self.ctl)
             .args(args)
+            .envs(&self.environment)
             .output()
             .map_err(|error| InstallerError::Adapter(format!("thala-ctl：{error}")))
     }
@@ -55,6 +58,7 @@ impl CtlTarget {
         let mut command = Command::new(&self.ctl);
         command
             .args(args)
+            .envs(&self.environment)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         #[cfg(unix)]
@@ -143,7 +147,7 @@ impl CtlTarget {
         text.push_str(&String::from_utf8_lossy(&output.stderr));
         Ok(text)
     }
-    fn command(&self, args: &[&str]) -> Result<String, InstallerError> {
+    pub(in crate::installer) fn command(&self, args: &[&str]) -> Result<String, InstallerError> {
         let output = self.spawn(args)?;
         if !output.status.success() {
             return Err(InstallerError::Adapter(format!(
@@ -155,7 +159,11 @@ impl CtlTarget {
         }
         String::from_utf8(output.stdout).map_err(|error| InstallerError::Adapter(error.to_string()))
     }
-    fn command_timeout(&self, args: &[&str], timeout: Duration) -> Result<String, InstallerError> {
+    pub(in crate::installer) fn command_timeout(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<String, InstallerError> {
         let output = self.spawn_timeout(args, timeout)?;
         if !output.status.success() {
             return Err(InstallerError::Adapter(format!(
@@ -171,7 +179,10 @@ impl CtlTarget {
         let output = self.command(&["exec", "admin", "claims"])?;
         Self::parse_claims(&output)
     }
-    fn claims_timeout(&self, timeout: Duration) -> Result<Vec<ClaimClosure>, InstallerError> {
+    pub(in crate::installer) fn claims_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<ClaimClosure>, InstallerError> {
         let output = self.command_timeout(&["exec", "admin", "claims"], timeout)?;
         Self::parse_claims(&output)
     }
@@ -200,23 +211,11 @@ impl CtlTarget {
             })
             .collect()
     }
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ClaimClosure {
-    id: String,
-    closure: Option<String>,
-}
-impl InstallTargetPort for CtlTarget {
-    fn install(&self, progress: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
-        // Recovery uses resumable creation even if docker succeeded before container_started was saved.
-        let run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
-        let mode = if progress.container_started || run.recovered_from.is_some() {
-            "--resume-fresh"
-        } else {
-            "--fresh"
-        };
+    pub(in crate::installer) fn install_mode(
+        &self,
+        progress: &InstallProgressRecord,
+        mode: &str,
+    ) -> Result<VolumeSetKey, InstallerError> {
         let mut args = vec![
             "up",
             mode,
@@ -229,13 +228,31 @@ impl InstallTargetPort for CtlTarget {
         }
         self.command(&args)?;
         let output = self.command(&["volume-key"])?;
-        // §3.5 defines key + state, but no machine representation yet. Never guess from arbitrary output.
         let key = output
             .split_whitespace()
             .find_map(|p| p.strip_prefix("volume_set="))
             .filter(|s| !s.is_empty())
             .ok_or_else(|| InstallerError::Adapter("volume-key 輸出缺少 volume_set=".into()))?;
         Ok(VolumeSetKey(key.into()))
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::installer) struct ClaimClosure {
+    pub(in crate::installer) id: String,
+    pub(in crate::installer) closure: Option<String>,
+}
+impl InstallTargetPort for CtlTarget {
+    fn install(&self, progress: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
+        // Recovery uses resumable creation even if docker succeeded before container_started was saved.
+        let run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        let mode = if progress.container_started || run.recovered_from.is_some() {
+            "--resume-fresh"
+        } else {
+            "--fresh"
+        };
+        self.install_mode(progress, mode)
     }
     fn seed_repo(&self) -> Result<(), InstallerError> {
         let bundle = self.state.join("fixture.bundle");
@@ -371,24 +388,43 @@ fn reap_descendants(child: &std::process::Child) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    // 由子程序寫檔，避免其他測試執行緒 fork 時繼承寫入描述元。
+    #[cfg(unix)]
+    fn write_executable_without_write_fd(path: &std::path::Path, content: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
+                "write-executable",
+            ])
+            .arg(path)
+            .arg(content)
+            .env_clear()
+            .status()
+            .expect("spawn executable writer");
+        assert!(status.success(), "write executable: {status}");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod executable");
+    }
 
     #[test]
     fn c9_ctl_target_done_reject_and_invalid_authority() {
         let root = tempfile::tempdir().unwrap();
         let ctl = root.path().join("ctl");
-        std::fs::write(
+        write_executable_without_write_fd(
             &ctl,
             "#!/bin/sh\nprintf 'OK\\n'\ncat \"${0%/*}/claims.json\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let target = CtlTarget {
             ctl,
             state: root.path().into(),
+            environment: BTreeMap::new(),
         };
         let progress = InstallProgressRecord {
             installer_run_label: "run".into(),
@@ -399,6 +435,11 @@ mod tests {
             smoke_claim: Some(ClaimId::from("smoke-fixed")),
             smoke_submitted: true,
             smoke_done: false,
+            deployment_sha256: None,
+            db_identity: None,
+            smoke_submit_sha256: None,
+            post_install: None,
+            handoff_marker_sha256: None,
         };
         let set = |text| std::fs::write(root.path().join("claims.json"), text).unwrap();
         set(r#"[{"id":"smoke-fixed","closure":"done"}]"#);
@@ -424,11 +465,11 @@ mod tests {
     fn c9_ctl_target_smoke_query_timeout_terminates_subprocess() {
         let root = tempfile::tempdir().unwrap();
         let ctl = root.path().join("ctl");
-        std::fs::write(&ctl, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_without_write_fd(&ctl, "#!/bin/sh\nexec sleep 30\n");
         let target = CtlTarget {
             ctl,
             state: root.path().into(),
+            environment: BTreeMap::new(),
         };
         let progress = InstallProgressRecord {
             installer_run_label: "run".into(),
@@ -439,6 +480,11 @@ mod tests {
             smoke_claim: Some(ClaimId::from("smoke-fixed")),
             smoke_submitted: true,
             smoke_done: false,
+            deployment_sha256: None,
+            db_identity: None,
+            smoke_submit_sha256: None,
+            post_install: None,
+            handoff_marker_sha256: None,
         };
         let start = std::time::Instant::now();
         let result = target.smoke_done_timeout(&progress, Duration::from_millis(50));

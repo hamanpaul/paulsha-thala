@@ -791,7 +791,7 @@ fn s16_tier_trace_recorded_in_selection_trace() {
         plan.required_closing_operations
             .insert(GitOperationKind::CreateCandidateRef);
     }
-    let _job = common::wp7::install_ready_builder_claim(
+    let job = common::wp7::install_ready_builder_claim(
         &connection,
         &mut facts,
         "job-tier-trace",
@@ -804,6 +804,11 @@ fn s16_tier_trace_recorded_in_selection_trace() {
     )
     .expect("seed one launchable Ready job");
     adopt_fixture_plan(&connection, &facts, "decision-tier-trace-adopt");
+    // 預放的 Ready job 綁的是授權清單第一個 codex 模型，並非 tier 規則會選的模型。Core 的啟動工作
+    // 與推導不在同一執行緒，負載高時預放 job 會先被啟動，假 harness 回報的模型與它不符而沒有
+    // candidate，之後選模又因沿用同一模型被 tier 規則排除。這裡先取代它，讓第一次建置一定由
+    // Core 自己派工。
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
 
     // Load the tier table into the store the way Core does at startup; the Core re-applies it on
     // every tick, so the dispatched selection sees the same revision the fixture configured.
@@ -1615,27 +1620,35 @@ fn m5_container_default_config_has_owner_tier_table() {
         ReviewerTierRuleKind::ReviewerAboveBuilder
     );
 
-    let entry = |harness: &str, model: &str, tier| ModelCapabilityRecord {
-        agent_model: AgentModel {
-            harness: harness.into(),
-            model: model.into(),
-        },
-        tier,
-        evidence_source: CapabilityEvidenceKind::OwnerAssignment,
-        evidence_revision: "m5-owner-63".into(),
+    // tier 表由 config/scheduling.json（owner-2026-12-07-r1）推導；不在此寫死第二份名單。
+    let policy: serde_json::Value =
+        serde_json::from_str(include_str!("../../../config/scheduling.json")).unwrap();
+    let tier_of = |t: &str| match t {
+        "tier1" => CapabilityTierKind::Tier1,
+        "tier2" => CapabilityTierKind::Tier2,
+        "tier3" => CapabilityTierKind::Tier3,
+        other => panic!("unexpected tier {other}"),
     };
     let expected = CapabilityTierSetRecord {
-        revision: "m5-owner-63".into(),
-        entries: vec![
-            entry("claude", "claude-haiku-5-5", CapabilityTierKind::Tier1),
-            entry("copilot", "mai-code-1.1-flash", CapabilityTierKind::Tier1),
-            entry("pi", "gemini-4-argon", CapabilityTierKind::Tier2),
-            entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier3),
-        ],
+        revision: policy["revision"].as_str().unwrap().into(),
+        entries: policy["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| ModelCapabilityRecord {
+                agent_model: AgentModel {
+                    harness: m["agent_model"]["harness"].as_str().unwrap().into(),
+                    model: m["agent_model"]["model"].as_str().unwrap().into(),
+                },
+                tier: tier_of(m["tier"].as_str().unwrap()),
+                evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+                evidence_revision: m["evidence_revision"].as_str().unwrap().into(),
+            })
+            .collect(),
     };
+    assert_eq!(expected.revision, "owner-2026-12-07-r1");
     let set = config.capability_tiers.clone().expect("tier table present");
     assert_eq!(set, expected);
-    assert!(!set.entries.iter().any(|e| e.agent_model.harness == "codex"));
 
     let am = |h: &str, m: &str| AgentModel {
         harness: h.into(),
@@ -1643,12 +1656,12 @@ fn m5_container_default_config_has_owner_tier_table() {
     };
     let builders = [
         am("claude", "claude-haiku-5-5"),
-        am("copilot", "mai-code-1.1-flash"),
-        am("pi", "gemini-4-argon"),
+        am("copilot", "mai-code-2"),
+        am("agy", "gemini-4-neon-high"),
     ];
     let reviewers = [
-        am("pi", "gemini-4-argon"),
-        am("claude", "claude-sonnet-5-5"),
+        am("agy", "gemini-4-neon-high"),
+        am("claude", "claude-opus-5-5"),
     ];
     let rule = config.reviewer_tier_rule;
     assert!(tier_coverage_gaps(
@@ -1660,19 +1673,19 @@ fn m5_container_default_config_has_owner_tier_table() {
     )
     .is_empty());
 
-    // 反例：缺 sonnet 時 argon 沒有更高一級的 reviewer。
-    let mut without_sonnet = set.clone();
-    without_sonnet
+    // 反例：缺 tier3 時 neon（tier2）沒有更高一級的 reviewer。
+    let mut without_tier3 = set.clone();
+    without_tier3
         .entries
-        .retain(|e| e.agent_model.model != "claude-sonnet-5-5");
+        .retain(|e| e.tier != CapabilityTierKind::Tier3);
     let gaps = tier_coverage_gaps(
         rule,
-        &without_sonnet,
+        &without_tier3,
         &builders,
-        &[am("pi", "gemini-4-argon")],
+        &[am("agy", "gemini-4-neon-high")],
         &IndependenceRequirement::DifferentHarness,
     );
-    assert!(gaps.contains(&am("pi", "gemini-4-argon")), "{gaps:?}");
+    assert!(gaps.contains(&am("agy", "gemini-4-neon-high")), "{gaps:?}");
 }
 
 /// F-TIER10（Linux）：copilot 不可用、raw 照走時不寫介入紀錄。
@@ -1748,8 +1761,8 @@ fn s16_copilot_outage_does_not_record_intervention() {
     facts.authorization.same_uid_opt_in = true;
     // copilot 優先、tier 合格但額度耗盡；argon 是可用的更高 tier reviewer，使 codex builder
     // 仍合格。耗盡時 fallback 應跳過 copilot 並派 codex。
-    // The seeded Ready row binds the first Codex model; it is outside the tier table, so the Core
-    // must replace it with a fresh selection (copilot skipped, codex chosen) rather than launch it.
+    // 預放的 Ready row 綁第一個 Codex 模型，不在 tier 表內；啟動 daemon 前先以
+    // supersede_ready_job 取代它，讓第一次建置一定由 Core 重新選模（跳過 copilot、選 codex）。
     let seed_model = AgentModel {
         harness: "codex".into(),
         model: "gpt-6-seeded-row".into(),
@@ -1771,7 +1784,7 @@ fn s16_copilot_outage_does_not_record_intervention() {
         weekly_observed_unix: None,
         five_hour_observed_unix: None,
     }];
-    let _job = common::wp7::install_ready_builder_claim(
+    let job = common::wp7::install_ready_builder_claim(
         &connection,
         &mut facts,
         "job-tier-copilot-outage",
@@ -1784,6 +1797,7 @@ fn s16_copilot_outage_does_not_record_intervention() {
     )
     .expect("seed one launchable Ready job");
     adopt_fixture_plan(&connection, &facts, "decision-tier-copilot-outage-adopt");
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
 
     // The subscription key must equal the harness name: daemon discovery derives an availability
     // row keyed `copilot`, and a differently keyed exhausted row would race with it (flaky).
@@ -1896,7 +1910,7 @@ fn m5_daemon_startup_loads_tier_table_and_reports_tier_unresolved() {
         last = thala_daemon::monitor::client::request(
             &config.paths.monitor_endpoint,
             &MonitorRequest {
-                protocol: MonitorProtocolVersion(2),
+                protocol: MonitorProtocolVersion(3),
                 query: MonitorQuery::Doctor,
             },
         )

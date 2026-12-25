@@ -9,17 +9,123 @@ use thala_domain::digest::Digest;
 use thala_domain::ids::BuildId;
 use thala_domain::release::ReleaseManifestRecord;
 
-const BUILTIN_RELEASE: &str = "/opt/thala/builtin-release";
+use std::path::PathBuf;
+
+use crate::config::DaemonConfig;
+
+/// builtin release 的三個路徑，全部由設定推導（唯一推導處）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuiltinPaths {
+    /// `paths.release_root`：release 安裝目錄。
+    pub releases: PathBuf,
+    /// `<program_root>/builtin-release`：映像內的 builtin manifest 與 image-build-id。
+    pub builtin: PathBuf,
+    /// `<program_root>/bin/thala-core`：builtin Core 的來源。
+    pub core: PathBuf,
+}
+
+pub(crate) fn builtin_paths(config: &DaemonConfig) -> BuiltinPaths {
+    let program_root = Path::new(&config.paths.program_root);
+    BuiltinPaths {
+        releases: PathBuf::from(&config.paths.release_root),
+        builtin: program_root.join("builtin-release"),
+        core: program_root.join("bin/thala-core"),
+    }
+}
 
 /// During initialization, install and select this image's immutable built-in release.
 /// The return values are the image manifest and image identity used by the database seed.
-pub fn seed_builtin() -> io::Result<(ReleaseManifestRecord, BuildId)> {
-    seed_builtin_from(
-        Path::new("/releases"),
-        Path::new(BUILTIN_RELEASE),
-        Path::new("/opt/thala/bin/thala-core"),
-        Some((0, 0)),
-    )
+pub fn seed_builtin(config: &DaemonConfig) -> io::Result<(ReleaseManifestRecord, BuildId)> {
+    let paths = builtin_paths(config);
+    let owner = builtin_owner(config)?;
+    seed_builtin_from(&paths.releases, &paths.builtin, &paths.core, owner)
+}
+
+/// builtin release 的擁有者：容器與 UID 隔離（root 且 core_uid、persona_uids 齊全）為 (0, 0)；
+/// 同 UID 模式為執行 UID／GID（目錄與檔案仍去除寫入位元，見 `validate_release_directory`）。
+pub(crate) fn builtin_owner(config: &DaemonConfig) -> io::Result<Option<(u32, u32)>> {
+    #[cfg(unix)]
+    {
+        Ok(Some(builtin_owner_for(
+            config,
+            crate::platform::unix::is_root(),
+            crate::platform::unix::current_uid_gid(),
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        Ok(None)
+    }
+}
+
+/// 擁有者判定的純函式：`root` 與 `current` 由呼叫端傳入以便測試。
+#[cfg(unix)]
+pub(crate) fn builtin_owner_for(
+    config: &DaemonConfig,
+    root: bool,
+    current: (u32, u32),
+) -> (u32, u32) {
+    use crate::config::DeploymentKind;
+    let isolated = config.deployment == DeploymentKind::Container
+        || (root && config.core_uid.is_some() && !config.persona_uids.is_empty());
+    if isolated {
+        (0, 0)
+    } else {
+        current
+    }
+}
+
+/// 讀取並驗證 builtin manifest：讀不到、格式錯誤、版本不符或與 Core 自報 identity 不符
+/// 一律拒絕，錯誤訊息含 manifest 路徑與原因。回傳 manifest、其路徑與 Core 的 sha256。
+fn load_builtin_manifest(
+    builtin: &Path,
+    source_binary: &Path,
+) -> io::Result<(ReleaseManifestRecord, PathBuf, Digest)> {
+    let manifest_path = builtin.join("manifest.json");
+    let refuse = |kind: io::ErrorKind, reason: String| {
+        io::Error::new(
+            kind,
+            format!(
+                "built-in release manifest {} refused: {reason}",
+                manifest_path.display()
+            ),
+        )
+    };
+    let bytes = read_regular_file(&manifest_path)
+        .map_err(|error| refuse(error.kind(), error.to_string()))?;
+    let manifest = serde_json::from_slice::<ReleaseManifestRecord>(&bytes).map_err(|error| {
+        refuse(
+            io::ErrorKind::InvalidData,
+            format!("invalid format: {error}"),
+        )
+    })?;
+    if manifest.format_version != 1 {
+        return Err(refuse(
+            io::ErrorKind::InvalidData,
+            format!("unsupported format_version {}", manifest.format_version),
+        ));
+    }
+    if manifest.source_tree.is_none() {
+        return Err(refuse(
+            io::ErrorKind::InvalidData,
+            "SourceTreeUnknown: no injected source identity; refusing installation".into(),
+        ));
+    }
+    let binary_digest = sha256_file(source_binary)?;
+    if binary_digest != manifest.binary_sha256 {
+        return Err(refuse(
+            io::ErrorKind::InvalidData,
+            format!("binary_sha256 does not match {}", source_binary.display()),
+        ));
+    }
+    if manifest.release.0 != binary_digest.to_string()[..16] {
+        return Err(refuse(
+            io::ErrorKind::InvalidData,
+            "release id must be the first 16 hex digits of thala-core sha256".into(),
+        ));
+    }
+    Ok((manifest, manifest_path, binary_digest))
 }
 
 fn seed_builtin_from(
@@ -28,54 +134,11 @@ fn seed_builtin_from(
     source_binary: &Path,
     owner: Option<(u32, u32)>,
 ) -> io::Result<(ReleaseManifestRecord, BuildId)> {
-    let manifest_path = builtin.join("manifest.json");
-    let manifest = read_regular_file(&manifest_path).and_then(|bytes| {
-        serde_json::from_slice::<ReleaseManifestRecord>(&bytes).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "invalid built-in release manifest at {}: {error}",
-                    manifest_path.display()
-                ),
-            )
-        })
-    })?;
-    if manifest.format_version != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "unsupported built-in release manifest version {}",
-                manifest.format_version
-            ),
-        ));
-    }
-    if manifest.source_tree.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "SourceTreeUnknown: built-in release has no injected source identity; refusing installation",
-        ));
-    }
+    let (manifest, manifest_path, binary_digest) = load_builtin_manifest(builtin, source_binary)?;
     let image_id_path = builtin.join("image-build-id");
     let image_id_text = String::from_utf8(read_regular_file(&image_id_path)?)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let image_id = parse_build_id(image_id_text.trim())?;
-    let binary_digest = sha256_file(source_binary)?;
-    if binary_digest != manifest.binary_sha256 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "built-in thala-core digest does not match {}",
-                manifest_path.display()
-            ),
-        ));
-    }
-    let expected_release = binary_digest.to_string()[..16].to_owned();
-    if manifest.release.0 != expected_release {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "built-in release id must be the first 16 hex digits of thala-core sha256",
-        ));
-    }
 
     let current = releases.join("current");
     match fs::symlink_metadata(&current) {
@@ -255,9 +318,7 @@ pub(crate) fn install_image(
     binary: &Path,
     owner: Option<(u32, u32)>,
 ) -> io::Result<(ReleaseManifestRecord, BuildId)> {
-    let manifest: ReleaseManifestRecord =
-        serde_json::from_slice(&read_regular_file(&builtin.join("manifest.json"))?)
-            .map_err(io::Error::other)?;
+    let (manifest, _, _) = load_builtin_manifest(builtin, binary)?;
     let image = parse_build_id(
         String::from_utf8(read_regular_file(&builtin.join("image-build-id"))?)
             .map_err(io::Error::other)?
@@ -515,11 +576,14 @@ mod tests {
             fs::write(
                 &binary,
                 format!(
-                    "#!/bin/sh\nif [ \"$1\" = --release-manifest ]; then printf '%s\\n' '{{\"schema_version\":6,\"daemon_protocol\":1,\"monitor_wire\":2,\"envelope_format\":1,\"terminal_contract\":1,\"stage_contract\":1}}'; exit 0; fi\nprintf '%s\\n' '{{\"build_flavor\":\"release\",\"source_tree\":\"{tree}\"}}'\n"
+                    "#!/bin/sh\nif [ \"$1\" = --release-manifest ]; then printf '%s\\n' '{{\"schema_version\":6,\"daemon_protocol\":1,\"monitor_wire\":3,\"envelope_format\":1,\"terminal_contract\":1,\"stage_contract\":1}}'; exit 0; fi\nprintf '%s\\n' '{{\"build_flavor\":\"release\",\"source_tree\":\"{tree}\"}}'\n"
                 ),
             )
             .unwrap();
             fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+            let daemon = root.join("bin/thala-daemon");
+            fs::write(&daemon, "#!/bin/sh\nprintf '%s\\n' '{\"schema_contract\":{\"range\":{\"readable_min\":5,\"readable_max\":6,\"writable_min\":5,\"writable_max\":6,\"migrates_to\":null},\"migration_target\":6}}'\n").unwrap();
+            fs::set_permissions(&daemon, fs::Permissions::from_mode(0o555)).unwrap();
             fs::write(root.join("harness-versions.json"), b"{}").unwrap();
             let output = std::process::Command::new("python3")
                 .args(["-c", generator])
@@ -565,7 +629,7 @@ mod tests {
             binary_sha256: digest,
             schema_version: 5,
             daemon_protocol: 1,
-            monitor_wire: 2,
+            monitor_wire: 3,
             envelope_format: 1,
             terminal_contract: 1,
             stage_contract: 1,
@@ -603,7 +667,7 @@ mod tests {
             binary_sha256: digest,
             schema_version: 5,
             daemon_protocol: 1,
-            monitor_wire: 2,
+            monitor_wire: 3,
             envelope_format: 1,
             terminal_contract: 1,
             stage_contract: 1,
@@ -720,6 +784,82 @@ mod tests {
 
         assert!(seed_builtin_from(&releases, &builtin, &builtin.join("thala-core"), None).is_err());
         assert!(!releases.join("current").exists());
+    }
+
+    #[test]
+    fn a2builtin_paths_default_config_equals_container_literals() {
+        let config = default_config("/tmp/unused");
+        let paths = super::builtin_paths(&config);
+        assert_eq!(paths.releases, Path::new("/releases"));
+        assert_eq!(paths.builtin, Path::new("/opt/thala/builtin-release"));
+        assert_eq!(paths.core, Path::new("/opt/thala/bin/thala-core"));
+    }
+
+    #[test]
+    fn a2builtin_paths_follow_configured_roots() {
+        let mut config = default_config("/tmp/unused");
+        config.paths.program_root = "/srv/prog".into();
+        config.paths.release_root = "/srv/rel".into();
+        let paths = super::builtin_paths(&config);
+        assert_eq!(paths.releases, Path::new("/srv/rel"));
+        assert_eq!(paths.builtin, Path::new("/srv/prog/builtin-release"));
+        assert_eq!(paths.core, Path::new("/srv/prog/bin/thala-core"));
+    }
+
+    fn default_config(root: &str) -> crate::config::DaemonConfig {
+        serde_json::from_value(serde_json::json!({"paths":{"state_dir":root,"state_db":format!("{root}/state.db"),"runtime_root":root,"worktree_root":root,"isolation_root":root,"job_home_root":root,"skill_mount_root":root,"skills_root":root,"skill_cache_root":root,"credential_source_home":root,"monitor_endpoint":root},"repo_dir":root,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":1,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":1,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{}})).unwrap()
+    }
+
+    #[test]
+    fn a2builtin_missing_manifest_is_refused_with_path_by_seed_and_install() {
+        let directory = tempfile::tempdir().unwrap();
+        let builtin = directory.path().join("builtin");
+        let releases = directory.path().join("releases");
+        fs::create_dir_all(&builtin).unwrap();
+        fs::create_dir(&releases).unwrap();
+        fs::write(builtin.join("thala-core"), b"core").unwrap();
+        let manifest_path = builtin.join("manifest.json");
+        let core = builtin.join("thala-core");
+        let seed = seed_builtin_from(&releases, &builtin, &core, None).unwrap_err();
+        let install = super::install_image(&releases, &builtin, &core, None).unwrap_err();
+        for error in [seed, install] {
+            assert!(
+                error
+                    .to_string()
+                    .contains(&manifest_path.display().to_string()),
+                "{error}"
+            );
+        }
+        assert!(!releases.join("current").exists());
+    }
+
+    #[test]
+    fn a2builtin_identity_mismatch_is_refused_with_path_by_seed_and_install() {
+        let directory = tempfile::tempdir().unwrap();
+        let builtin = directory.path().join("builtin");
+        let releases = directory.path().join("releases");
+        fs::create_dir(&releases).unwrap();
+        write_builtin(&builtin, b"built-in Core fixture");
+        // Core 與 manifest 記錄的 sha256 不符。
+        let core = directory.path().join("other-core");
+        fs::write(&core, b"a different Core").unwrap();
+        let manifest_path = builtin.join("manifest.json");
+        let seed = seed_builtin_from(&releases, &builtin, &core, None).unwrap_err();
+        let install = super::install_image(&releases, &builtin, &core, None).unwrap_err();
+        for error in [seed, install] {
+            let text = error.to_string();
+            assert!(
+                text.contains(&manifest_path.display().to_string()),
+                "{text}"
+            );
+            assert!(text.contains("binary_sha256"), "{text}");
+        }
+        // 格式錯誤同樣拒絕並指出路徑。
+        fs::write(&manifest_path, b"{not json").unwrap();
+        let error = seed_builtin_from(&releases, &builtin, &core, None).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains(&manifest_path.display().to_string()));
     }
 
     #[test]

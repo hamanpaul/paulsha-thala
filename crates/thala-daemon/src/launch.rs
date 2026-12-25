@@ -33,18 +33,19 @@ const CONTAINER_BUILDER_REPACK_HINT: &str =
 要 repack 只能在最後一個 commit 之後執行 git repack -a -d -l（-l 只打包本 attempt 的新物件），\
 之後不得再建立新 commit。\n";
 
-// R38: this transformation belongs to one job, not discovery or the shipped host table.
+// R38 與 Q51：僅轉換個別 job 的 argv，不改 discovery 或出貨表。
 fn job_permission_argv(
-    deployment: crate::config::DeploymentKind,
+    leased: bool,
+    managed_same_uid: bool,
     isolation: JobIsolation,
     harness: HarnessKind,
     argv: &[String],
 ) -> io::Result<Vec<String>> {
     let mut argv = argv.to_vec();
-    if deployment != crate::config::DeploymentKind::Container || harness != HarnessKind::Claude {
+    if harness != HarnessKind::Claude || !(leased || managed_same_uid) {
         return Ok(argv);
     }
-    if isolation != JobIsolation::UidSeparated {
+    if leased && isolation != JobIsolation::UidSeparated {
         return Err(invalid_data(
             "container Claude permissions require UID separation",
         ));
@@ -193,9 +194,9 @@ pub fn launch_ready_jobs_with_runtime_timeout(
     let Some(isolation) = isolation else {
         return Ok(Vec::new());
     };
-    // ISO-7 全域停派：容器模式下有任何未裁決的隔離事故時，本輪不 launch 任何 job（含 local gate 的
+    // ISO-7 全域停派：容器或 Local UID 租約模式有任何未裁決的隔離事故時，本輪不 launch 任何 job（含 local gate 的
     // candidate gate）；讀取失敗不當空集合。harvest、cancel 與 UID 清理不經本函式，照常進行。
-    if isolation_halt_applies(config)
+    if isolation_halt_applies(config, isolation)
         && !thala_store::facts::load_unresolved_isolation_incidents(connection)
             .map_err(store_io)?
             .is_empty()
@@ -314,9 +315,15 @@ pub fn launch_ready_jobs_with_runtime_timeout(
     Ok(refresh.into_iter().collect())
 }
 
-/// ISO-7：全域停派與隔離事故只在容器部署生效；Local 部署維持 M1～M4 行為。
-fn isolation_halt_applies(config: &crate::config::DaemonConfig) -> bool {
+/// ISO-7：容器與 Local UID 租約模式發生隔離事故時全域停派。
+fn isolation_halt_applies(config: &crate::config::DaemonConfig, isolation: JobIsolation) -> bool {
     config.deployment == crate::config::DeploymentKind::Container
+        || local_uid_lease_applies(config, isolation)
+}
+
+fn reject_forge_gate(leased: bool, kind: &LaunchKind) -> bool {
+    leased
+        && matches!(kind, LaunchKind::Gate { required_environment, .. } if required_environment.eq_ignore_ascii_case("forge"))
 }
 
 fn daemon_shutdown_requested() -> bool {
@@ -366,17 +373,15 @@ pub fn rediscover_ready_jobs(
         .into_iter()
         .map(|(_, _, claim, _)| claim)
         .collect::<BTreeSet<_>>();
-    // ISO-4：容器模式下尚待清理的隔離事故 attempt。重啟時要把「事故已記錄但封存或清除 launch 中登記尚未
-    // 完成」的狀態補完（local gate 的 candidate-test 目錄也屬封存範圍），root daemon 的未啟動清理才會接手。
-    let incident_attempts = if config.deployment == crate::config::DeploymentKind::Container {
-        thala_store::facts::load_isolation_incidents_pending_cleanup(connection)
-            .map_err(store_io)?
-            .into_iter()
-            .map(|incident| incident.1)
-            .collect::<BTreeSet<_>>()
-    } else {
-        BTreeSet::new()
-    };
+    // ISO-4：補完受保護的事故 attempt 尚未完成的封存與 launch 中登記清除。
+    let mut incident_attempts = BTreeSet::new();
+    for (_, job, ..) in thala_store::facts::load_isolation_incidents_pending_cleanup(connection)
+        .map_err(store_io)?
+    {
+        if protect_unlaunched(connection, config, &job)? {
+            incident_attempts.insert(job);
+        }
+    }
 
     let mut jobs = Vec::new();
     for claim_id in claim_ids {
@@ -635,22 +640,29 @@ pub fn rediscover_ready_jobs(
     Ok(())
 }
 
+fn job_home_path(config: &crate::config::DaemonConfig, job: &Job, leased: bool) -> PathBuf {
+    let key = format!("{}@{}", job.r#ref.job, job.r#ref.attempt);
+    if leased && job.agent_model == thala_domain::authorization::AgentModel::local_gate() {
+        Path::new(&config.paths.candidate_test_root)
+            .join(key)
+            .join("home")
+    } else {
+        Path::new(&config.paths.job_home_root).join(key)
+    }
+}
+
 fn isolate_unlaunched_preparation(
     connection: &Connection,
     config: &crate::config::DaemonConfig,
     job: &Job,
 ) -> io::Result<()> {
     let runtime_dir = runtime_directory(config, job);
-    let job_home = if job.agent_model == thala_domain::authorization::AgentModel::local_gate()
-        && config.deployment == crate::config::DeploymentKind::Container
-    {
-        Path::new(&config.paths.candidate_test_root)
-            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
-            .join("home")
-    } else {
-        Path::new(&config.paths.job_home_root)
-            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
-    };
+    // 補封存時沒有 isolation，依現役租約判斷既有路徑。
+    let job_home = job_home_path(
+        config,
+        job,
+        protect_unlaunched(connection, config, &job.r#ref)?,
+    );
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     isolate_unlaunched(
@@ -687,16 +699,7 @@ fn launch_one(
         return Ok(LaunchStep::Continue);
     }
     let runtime_dir = runtime_directory(config, job);
-    let job_home = if job.agent_model == thala_domain::authorization::AgentModel::local_gate()
-        && config.deployment == crate::config::DeploymentKind::Container
-    {
-        Path::new(&config.paths.candidate_test_root)
-            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
-            .join("home")
-    } else {
-        Path::new(&config.paths.job_home_root)
-            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
-    };
+    let job_home = job_home_path(config, job, isolation_halt_applies(config, isolation));
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     if path_exists_without_following(&job_home)? || path_exists_without_following(&skill_mount)? {
@@ -782,6 +785,47 @@ fn provider_deadline_pending(
     Ok(deadlines.get(&provider).is_some_and(|until| now < *until))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static LOCAL_UID_LEASE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// 測試時覆寫 Local UID 租約條件，離開作用域時還原。
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn override_local_uid_lease_for_test(enabled: Option<bool>) -> impl Drop {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LOCAL_UID_LEASE_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    Guard(LOCAL_UID_LEASE_OVERRIDE.with(|slot| slot.replace(enabled)))
+}
+
+fn local_uid_lease_applies(config: &crate::config::DaemonConfig, isolation: JobIsolation) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if LOCAL_UID_LEASE_OVERRIDE.with(std::cell::Cell::get) == Some(false) {
+        return false;
+    }
+    config.deployment == crate::config::DeploymentKind::Local
+        && isolation == JobIsolation::UidSeparated
+        && config.uid_pools.values().any(|pool| !pool.is_empty())
+}
+
+fn launch_lease_identity(
+    connection: &Connection,
+    job: &JobRef,
+    leased: bool,
+) -> io::Result<Option<(u32, u32)>> {
+    if leased {
+        return crate::uid_lease::active_lease_identity(connection, job)?
+            .map(Some)
+            .ok_or_else(|| io::Error::other("找不到現役 UID 租約"));
+    }
+    Ok(None)
+}
+
 /// §9.7：在與 `begin_launch` 同一筆 `BEGIN IMMEDIATE` 內重查 provider deadline。
 /// deadline 未到則回滾，不寫 `launch_pending`、不 spawn。
 fn authorize_launch(
@@ -789,13 +833,14 @@ fn authorize_launch(
     config: &crate::config::DaemonConfig,
     job: &Job,
     isolation: JobIsolation,
+    leased: bool,
 ) -> io::Result<LaunchAuthorization> {
     let now = unix_now();
     let authorization =
         rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
             .map_err(store_io)?;
     // ISO-7：與 begin_launch 同一筆交易重查全域停派；讀取失敗即拒絕授權，不當空集合。
-    if isolation_halt_applies(config) {
+    if isolation_halt_applies(config, isolation) {
         let halted = match thala_store::facts::load_unresolved_isolation_incidents(&authorization) {
             Ok(incidents) => !incidents.is_empty(),
             Err(error) => {
@@ -824,7 +869,7 @@ fn authorize_launch(
         drop(authorization);
         return Ok(LaunchAuthorization::Deferred);
     }
-    let started = if config.deployment == crate::config::DeploymentKind::Container {
+    let started = if leased {
         let local_gate = job.agent_model == thala_domain::authorization::AgentModel::local_gate();
         let pool_kind = thala_domain::job::uid_pool_for(job.persona, local_gate);
         let pool = config
@@ -1109,19 +1154,11 @@ fn launch_one_inner(
     }
     let skill_list = skills.expect("successful launch recheck requires the pinned skill list");
     let runtime_dir = runtime_directory(config, job);
-    let job_home = if job.agent_model == thala_domain::authorization::AgentModel::local_gate()
-        && config.deployment == crate::config::DeploymentKind::Container
-    {
-        Path::new(&config.paths.candidate_test_root)
-            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
-            .join("home")
-    } else {
-        Path::new(&config.paths.job_home_root)
-            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
-    };
+    let leased = isolation_halt_applies(config, isolation);
+    let job_home = job_home_path(config, job, leased);
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
-    let owner = if config.deployment == crate::config::DeploymentKind::Container {
+    let owner = if leased {
         // Preparation remains inaccessible to every pool UID until the durable lease is known.
         Some(container_root_owner(0))
     } else if isolation == JobIsolation::UidSeparated {
@@ -1138,14 +1175,8 @@ fn launch_one_inner(
         ));
     }
     let runtime_owner = if isolation == JobIsolation::UidSeparated {
-        config.core_uid.map(|(uid, gid)| {
-            if config.deployment == crate::config::DeploymentKind::Container {
-                // Baselines and launch inputs remain root-owned and Core-readable.
-                container_root_owner(gid)
-            } else {
-                (uid, gid)
-            }
-        })
+        // Local 與 Container 的 baseline 均由 root 寫入，目錄須由 root 擁有並允許 Core 讀取。
+        config.core_uid.map(|(_, gid)| container_root_owner(gid))
     } else {
         None
     };
@@ -1157,7 +1188,7 @@ fn launch_one_inner(
     fs::create_dir_all(&config.paths.skill_mount_root)?;
     create_owned_directory(&runtime_dir, runtime_owner, true)?;
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterRuntimeDirCreated);
-    if config.deployment == crate::config::DeploymentKind::Container && gate_job {
+    if leased && gate_job {
         fs::create_dir_all(&config.paths.candidate_test_root)?;
         create_owned_directory(
             job_home.parent().expect("candidate attempt parent"),
@@ -1198,7 +1229,7 @@ fn launch_one_inner(
             &config.paths.worktree_root,
         );
         let mut preparation_config;
-        let worktree_config = if config.deployment == crate::config::DeploymentKind::Container {
+        let worktree_config = if leased {
             preparation_config = config.clone();
             preparation_config.persona_uids.insert(job.persona, (0, 0));
             &preparation_config
@@ -1227,7 +1258,7 @@ fn launch_one_inner(
             .map_err(|error| io::Error::other(error.to_string()))?;
     }
 
-    let materialization = if config.deployment == crate::config::DeploymentKind::Container {
+    let materialization = if leased {
         crate::skills::materialize_skills_private(
             Path::new(&config.paths.skill_cache_root),
             Path::new(&config.paths.skills_root),
@@ -1264,30 +1295,40 @@ fn launch_one_inner(
     };
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterSkillsMaterialized);
     if let Some(table) = table {
-        if config.deployment != crate::config::DeploymentKind::Container {
+        if !leased {
             // Local uses the same selected profile as container grants; the shipped
             // table's pi/key alone cannot deliver a Vertex credential (F-VTX3).
             let profile = (table.harness == HarnessKind::Pi)
                 .then(|| api_profile_for_model(&config.api_profiles, &job.agent_model.model))
                 .flatten();
-            let files = profile.map(|profile| {
-                let mut files = vec![profile.key_file.clone()];
-                if profile.endpoint == ApiEndpointKind::Anthropic
-                    && Path::new(&config.paths.credential_source_home)
-                        .join("pi/workspace-id")
-                        .is_file()
-                {
+            let files = profile
+                .map(|profile| vec![profile.key_file.clone()])
+                .unwrap_or_else(|| table.credential_files.clone());
+            let include_workspace =
+                profile.is_some_and(|profile| profile.endpoint == ApiEndpointKind::Anthropic);
+            let credential_doctor = if config.seeds_builtin_release() {
+                crate::cred::copy_cached_credentials(
+                    Path::new(&config.paths.credential_cache_dir),
+                    &job_home,
+                    &files,
+                    include_workspace,
+                    job.r#ref.clone(),
+                    owner,
+                )?
+            } else {
+                let source = Path::new(&config.paths.credential_source_home);
+                let mut files = files;
+                if include_workspace && source.join("pi/workspace-id").is_file() {
                     files.push("pi/workspace-id".into());
                 }
-                files
-            });
-            let credential_doctor = crate::skills::copy_credentials(
-                Path::new(&config.paths.credential_source_home),
-                &job_home,
-                files.as_deref().unwrap_or(&table.credential_files),
-                job.r#ref.clone(),
-                owner,
-            )?;
+                crate::skills::copy_credentials(
+                    source,
+                    &job_home,
+                    &files,
+                    job.r#ref.clone(),
+                    owner,
+                )?
+            };
             doctor_entries.extend(credential_doctor);
             if let Some(profile) = profile.filter(|profile| {
                 profile.endpoint == ApiEndpointKind::GoogleVertex
@@ -1323,6 +1364,13 @@ fn launch_one_inner(
             &quality_prompt_revision,
             resolution_diff.as_deref(),
         );
+        prompt_contract::append_planner_output_invalid(
+            &mut prompt,
+            connection,
+            initial_facts,
+            stage,
+        )
+        .map_err(store_io)?;
         append_ship_conflict_prompt(&mut prompt, initial_facts, job)?;
         if let Some(section) = selection_prompt_section(initial_facts, job, |candidate| {
             let git = thala_git::cli::GitCli::open(Path::new(&config.repo_dir)).ok()?;
@@ -1340,11 +1388,7 @@ fn launch_one_inner(
         }
         prompt.push_str("job 可用資源限本 job home、checkout（如有）、上列 skills 及已交付的 inputs；不要讀 host HOME、憑證或 Core 的 repo／狀態。容器的 cargo 使用 image 內建 vendor，已配置 offline；不要連網下載依賴。\n");
         append_child_outputs_prompt(&mut prompt, &child_outputs);
-        if config.deployment == crate::config::DeploymentKind::Container
-            && stage.persona == thala_domain::persona::Persona::Builder
-        {
-            prompt.push_str(CONTAINER_BUILDER_REPACK_HINT);
-        }
+        append_repack_hint(&mut prompt, leased, stage.persona);
         if stage.persona == thala_domain::persona::Persona::Planner {
             let skeleton = serde_json::to_vec(&prompt_contract::planner_skeleton(initial_facts))
                 .map_err(|_| invalid_data("planner skeleton serialization failed"))?;
@@ -1375,9 +1419,7 @@ fn launch_one_inner(
             selected_profile,
         )?
     } else {
-        let mut environment = job_launch_environment(&config.inherited_env);
-        apply_provider_environment(&mut environment, selected_profile)?;
-        environment
+        local_job_environment(config, &job.r#ref, &job_home_text, selected_profile, leased)?
     };
     let kind = gate_kind.unwrap_or(LaunchKind::Harness);
     if let LaunchKind::Gate {
@@ -1432,7 +1474,8 @@ fn launch_one_inner(
                     worktree_path: worktree_path_text.clone(),
                     job_home: job_home_text.clone(),
                     argv: job_permission_argv(
-                        config.deployment,
+                        leased,
+                        cfg!(unix) && config.is_managed_same_uid(isolation),
                         isolation,
                         table.harness,
                         &expand_provider_placeholder(
@@ -1550,28 +1593,20 @@ fn launch_one_inner(
         )?;
         return Ok(LaunchStep::Continue);
     }
-    if config.deployment == crate::config::DeploymentKind::Container {
-        if let LaunchKind::Gate {
-            required_environment,
-            ..
-        } = &launch.kind
-        {
-            if required_environment.eq_ignore_ascii_case("forge") {
-                doctor_entries.push(DoctorEntry {
-                    kind: thala_domain::projection::DoctorKind::CredentialNotCopied,
-                    claim: Some(job.claim.clone()),
-                    job: Some(job.r#ref.clone()),
-                    detail: "容器模式的 gate 宣告需要 forge 憑證，拒絕啟動".to_owned(),
-                });
-                isolate_unlaunched(
-                    connection,
-                    config,
-                    job,
-                    &[&runtime_dir, &job_home, &skill_mount],
-                )?;
-                return Ok(LaunchStep::Continue);
-            }
-        }
+    if reject_forge_gate(leased, &launch.kind) {
+        doctor_entries.push(DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::CredentialNotCopied,
+            claim: Some(job.claim.clone()),
+            job: Some(job.r#ref.clone()),
+            detail: "UID 隔離模式的 gate 宣告需要 forge 憑證，拒絕啟動".to_owned(),
+        });
+        isolate_unlaunched(
+            connection,
+            config,
+            job,
+            &[&runtime_dir, &job_home, &skill_mount],
+        )?;
+        return Ok(LaunchStep::Continue);
     }
     // 儲存故障閂（§11.2、m4-g4-r1-rulings (d)）觸發期間不 launch，走與 gate 拒絕相同的「不 launch」路徑。
     if !crate::storage_fault::launch_allowed(config) {
@@ -1583,7 +1618,7 @@ fn launch_one_inner(
         )?;
         return Ok(LaunchStep::Continue);
     }
-    match authorize_launch(connection, config, job, isolation)? {
+    match authorize_launch(connection, config, job, isolation, leased)? {
         LaunchAuthorization::Started => {}
         LaunchAuthorization::Deferred | LaunchAuthorization::NotStarted => {
             isolate_unlaunched(
@@ -1626,6 +1661,30 @@ fn launch_one_inner(
     // [`refuse_for_isolation`]）；租約套用的任何失敗都使租約 UID 的 attempt 路徑處於無法確認的狀態，
     // 與「UID 不安全或已有程序」同記 lease_unsafe。
     if let Err(error) = crate::uid_lease::lease_apply(connection, config, &job.r#ref) {
+        // owner 2026-12-07 裁決 #96：fork 這個具名呼叫點的 EAGAIN 是主機暫時無法建立行程，不是隔離失效。
+        // 不記事故、本輪停止啟動新 job；租約與 attempt 保留，下一輪 begin_launch 沿用同一租約（UID 重用前的
+        // 存活行程檢查在 lease_apply 內照舊執行，重做仍失敗才記 lease_unsafe），也不消耗 retry_limit。
+        if crate::uid_lease::is_lease_fork_unavailable(&error) {
+            doctor_entries.push(DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::UidLeaseHeld,
+                claim: Some(job.claim.clone()),
+                job: Some(job.r#ref.clone()),
+                detail: format!(
+                    "UID 租約套用暫緩：{}@{} 於 lease_apply（setgid 目錄設定的 fork）遇 EAGAIN（{error}）；\
+                     本輪不再啟動新 job，租約保留，下一輪重做租約套用",
+                    job.r#ref.job, job.r#ref.attempt
+                ),
+            });
+            archive_isolation_refusal(
+                connection,
+                config,
+                job,
+                &[&runtime_dir, &job_home, &skill_mount],
+                true,
+                doctor_entries,
+            );
+            return Ok(LaunchStep::HaltRound);
+        }
         return Ok(refuse_for_isolation(
             connection,
             config,
@@ -1653,11 +1712,7 @@ fn launch_one_inner(
             doctor_entries,
         ));
     }
-    let lease = if config.deployment == crate::config::DeploymentKind::Container {
-        crate::uid_lease::active_lease_identity(connection, &job.r#ref)?
-    } else {
-        None
-    };
+    let lease = launch_lease_identity(connection, &job.r#ref, leased)?;
     let config_lease = if container_root_owner(0).0 == 0 {
         lease
     } else {
@@ -1671,6 +1726,7 @@ fn launch_one_inner(
         hook_table,
         job,
         &job_home,
+        leased,
         config_lease,
         &mut launch.env,
     ) {
@@ -1703,7 +1759,7 @@ fn launch_one_inner(
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterLaunchJson);
 
     // §9.3 第 2 點（WP8-8）：每個有 harness 的 launch job 都把白名單解析寫入 store（gate／Local job 無 harness，不寫）。
-    // 紀錄寫入失敗 fail-closed：走既有 launch 拒絕路徑，不 spawn。ISO-7：容器模式下另記隔離事故
+    // 紀錄寫入失敗 fail-closed：走既有 launch 拒絕路徑，不 spawn。ISO-7：租約模式下另記隔離事故
     // （本 attempt 缺少外連判定所需的白名單證據，kind=missing）。
     let allowlist_record =
         record_launch_allowlist(connection, config, &job.r#ref, &job.agent_model);
@@ -1712,7 +1768,7 @@ fn launch_one_inner(
             "[thala] egress allowlist record failed for {}@{}: {error}",
             job.r#ref.job, job.r#ref.attempt
         );
-        if isolation_halt_applies(config) {
+        if isolation_halt_applies(config, isolation) {
             return Ok(refuse_for_isolation(
                 connection,
                 config,
@@ -2277,12 +2333,11 @@ pub(crate) fn m5_config_probe_hook(
     table: Option<&crate::agents::HarnessCommandTable>,
     job: &Job,
     job_home: &Path,
+    leased: bool,
     lease: Option<(u32, u32)>,
     env: &mut BTreeMap<String, String>,
 ) -> Result<Option<PathBuf>, DoctorEntry> {
-    if config.deployment != crate::config::DeploymentKind::Container
-        || job.agent_model == thala_domain::authorization::AgentModel::local_gate()
-    {
+    if !leased || job.agent_model == thala_domain::authorization::AgentModel::local_gate() {
         return Ok(None);
     }
     let Some(table) = table else {
@@ -2764,6 +2819,60 @@ pub(crate) fn container_job_environment(
         .expect("without a selected API profile there is no provider environment to refuse")
 }
 
+fn append_repack_hint(prompt: &mut String, leased: bool, persona: thala_domain::persona::Persona) {
+    if leased && persona == thala_domain::persona::Persona::Builder {
+        prompt.push_str(CONTAINER_BUILDER_REPACK_HINT);
+    }
+}
+
+fn attempt_job_environment(
+    config: &crate::config::DaemonConfig,
+    job: &JobRef,
+    home: &str,
+) -> BTreeMap<String, String> {
+    let key = format!("{}@{}", job.job, job.attempt);
+    let tmp = if Path::new(home).starts_with(&config.paths.candidate_test_root) {
+        Path::new(&config.paths.candidate_test_root)
+            .join(&key)
+            .join("tmp")
+    } else {
+        Path::new(&config.paths.job_tmp_root).join(&key)
+    };
+    BTreeMap::from([
+        ("TMPDIR".to_owned(), tmp.display().to_string()),
+        (
+            "GIT_OBJECT_DIRECTORY".to_owned(),
+            Path::new(&config.paths.attempt_objects_root)
+                .join(&key)
+                .display()
+                .to_string(),
+        ),
+        (
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(),
+            Path::new(&config.repo_dir)
+                .join(".git")
+                .join("objects")
+                .display()
+                .to_string(),
+        ),
+    ])
+}
+
+fn local_job_environment(
+    config: &crate::config::DaemonConfig,
+    job: &JobRef,
+    home: &str,
+    profile: Option<&ApiProfileRecord>,
+    leased: bool,
+) -> io::Result<BTreeMap<String, String>> {
+    let mut environment = job_launch_environment(&config.inherited_env);
+    apply_provider_environment(&mut environment, profile)?;
+    if leased {
+        environment.extend(attempt_job_environment(config, job, home));
+    }
+    Ok(environment)
+}
+
 /// `profile` 是 pi 選定 model 的 API profile（非 pi 或無 profile 為 None）；其 `provider_env` 只接受
 /// `provider_env_allowed` 內、且不以 THALA_ 開頭的鍵（wrapper 會拒絕 launch.env 的 THALA_*）。
 fn container_job_environment_for_table(
@@ -2774,7 +2883,6 @@ fn container_job_environment_for_table(
     table: Option<&crate::agents::HarnessCommandTable>,
     profile: Option<&ApiProfileRecord>,
 ) -> io::Result<BTreeMap<String, String>> {
-    let key = format!("{}@{}", job.job, job.attempt);
     let mut environment = BTreeMap::new();
     let path = config
         .inherited_env
@@ -2791,14 +2899,7 @@ fn container_job_environment_for_table(
     environment.insert("HOME".to_owned(), home.to_owned());
     environment.insert("USER".to_owned(), uid.to_string());
     environment.insert("LOGNAME".to_owned(), uid.to_string());
-    let tmp = if Path::new(home).starts_with(&config.paths.candidate_test_root) {
-        Path::new(&config.paths.candidate_test_root)
-            .join(&key)
-            .join("tmp")
-    } else {
-        Path::new(&config.paths.job_tmp_root).join(&key)
-    };
-    environment.insert("TMPDIR".to_owned(), tmp.display().to_string());
+    environment.extend(attempt_job_environment(config, job, home));
     environment.insert("XDG_CONFIG_HOME".to_owned(), format!("{home}/.config"));
     environment.insert("XDG_CACHE_HOME".to_owned(), format!("{home}/.cache"));
     environment.insert("XDG_DATA_HOME".to_owned(), format!("{home}/.local/share"));
@@ -2807,16 +2908,6 @@ fn container_job_environment_for_table(
     environment.insert("RUSTUP_HOME".to_owned(), "/opt/rust/rustup".to_owned());
     environment.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
     environment.insert("GIT_CONFIG_GLOBAL".to_owned(), format!("{home}/.gitconfig"));
-    let attempt = Path::new(&config.paths.attempt_objects_root).join(&key);
-    environment.insert(
-        "GIT_OBJECT_DIRECTORY".to_owned(),
-        attempt.display().to_string(),
-    );
-    let alternates = Path::new(&config.repo_dir).join(".git").join("objects");
-    environment.insert(
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(),
-        alternates.display().to_string(),
-    );
     environment.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
     if let Some(table) = table {
         for key in &table.env_passthrough {
@@ -3244,13 +3335,25 @@ fn set_private_file(path: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
     Ok(())
 }
 
+fn protect_unlaunched(
+    connection: &Connection,
+    config: &crate::config::DaemonConfig,
+    job: &JobRef,
+) -> io::Result<bool> {
+    Ok(
+        config.deployment == crate::config::DeploymentKind::Container
+            || crate::uid_lease::active_lease_identity(connection, job)?.is_some(),
+    )
+}
+
 fn isolate_unlaunched(
     connection: &Connection,
     config: &crate::config::DaemonConfig,
     job: &Job,
     paths: &[&Path],
 ) -> io::Result<()> {
-    if config.deployment == crate::config::DeploymentKind::Container {
+    let protect = protect_unlaunched(connection, config, &job.r#ref)?;
+    if protect {
         crate::cred_grant::revoke(connection, config, &job.r#ref)?;
         if !crate::cred_grant::revoked(connection, &job.r#ref)? {
             return Err(io::Error::other(
@@ -3275,7 +3378,7 @@ fn isolate_unlaunched(
     let candidate = Path::new(&config.paths.candidate_test_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     let mut isolated = paths.to_vec();
-    if config.deployment == crate::config::DeploymentKind::Container
+    if protect
         && job.agent_model == thala_domain::authorization::AgentModel::local_gate()
         && candidate.exists()
     {
@@ -4596,6 +4699,60 @@ mod pi_provider_launch_tests {
     }
 
     #[test]
+    fn leased_local_environment_matches_container_and_preserves_unleased_values() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = pi_config(root.path());
+        config
+            .inherited_env
+            .insert("TMPDIR".into(), "inherited-tmp".into());
+        config
+            .inherited_env
+            .insert("GIT_OBJECT_DIRECTORY".into(), "inherited-objects".into());
+        let job = pi_job();
+        let home =
+            Path::new(&config.paths.job_home_root).join(format!("{}@{}", job.job, job.attempt));
+        let home = home.to_string_lossy();
+        let container =
+            container_job_environment_for_table(&config, &job, &home, 0, None, None).unwrap();
+        let leased = super::local_job_environment(&config, &job, &home, None, true).unwrap();
+        for key in [
+            "TMPDIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            assert_eq!(leased.get(key), container.get(key));
+        }
+        let ordinary = super::local_job_environment(&config, &job, &home, None, false).unwrap();
+        assert_eq!(ordinary.get("TMPDIR").unwrap(), "inherited-tmp");
+        assert_eq!(
+            ordinary.get("GIT_OBJECT_DIRECTORY").unwrap(),
+            "inherited-objects"
+        );
+        assert!(!ordinary.contains_key("GIT_ALTERNATE_OBJECT_DIRECTORIES"));
+        config.inherited_env.clear();
+        let ordinary = super::local_job_environment(&config, &job, &home, None, false).unwrap();
+        for key in [
+            "TMPDIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            assert!(!ordinary.contains_key(key));
+        }
+    }
+
+    #[test]
+    fn repack_hint_requires_leased_builder() {
+        let mut prompt = String::new();
+        super::append_repack_hint(&mut prompt, true, Persona::Builder);
+        assert!(prompt.contains(super::CONTAINER_BUILDER_REPACK_HINT));
+        prompt.clear();
+        super::append_repack_hint(&mut prompt, false, Persona::Builder);
+        assert!(prompt.is_empty());
+        super::append_repack_hint(&mut prompt, true, Persona::Reviewer);
+        assert!(prompt.is_empty());
+    }
+
+    #[test]
     fn s17_1_pi_google_profile_selects_provider_flag_from_spike() {
         let table = pi_table();
         let profiles = pi_profiles();
@@ -5386,6 +5543,27 @@ mod tests {
     use crate::config::{DaemonConfig, DeploymentKind};
     use crate::harness_config::config_root_for;
 
+    #[test]
+    fn forge_gate_rejection_matrix() {
+        use thala_domain::job::LaunchKind;
+        let gate = |required: &str| LaunchKind::Gate {
+            gate: thala_domain::gate::GateIdentity(Digest::of("gate")),
+            command: String::new(),
+            required_environment: required.to_owned(),
+            runner: None,
+        };
+        for required in ["forge", "FORGE", "Forge"] {
+            assert!(super::reject_forge_gate(true, &gate(required)));
+        }
+        assert!(!super::reject_forge_gate(false, &gate("forge")));
+        assert!(!super::reject_forge_gate(true, &gate("runner=cargo-test")));
+        assert!(!super::reject_forge_gate(
+            true,
+            &gate("forge\nrunner=cargo-test")
+        ));
+        assert!(!super::reject_forge_gate(true, &LaunchKind::Harness));
+    }
+
     fn test_config(root: &Path, deployment: DeploymentKind) -> DaemonConfig {
         let path = |name: &str| root.join(name).to_string_lossy().into_owned();
         let mut config: DaemonConfig = serde_json::from_value(serde_json::json!({
@@ -5431,6 +5609,47 @@ mod tests {
         config
     }
 
+    #[test]
+    fn candidate_home_and_local_environment_follow_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = sample_job();
+        let key = format!("{}@{}", job.r#ref.job, job.r#ref.attempt);
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            let config = test_config(temp.path(), deployment);
+            job.agent_model = AgentModel::local_gate();
+            let candidate = Path::new(&config.paths.candidate_test_root).join(&key);
+            assert_eq!(
+                super::job_home_path(&config, &job, true),
+                candidate.join("home")
+            );
+            assert_eq!(
+                super::job_home_path(&config, &job, false),
+                Path::new(&config.paths.job_home_root).join(&key)
+            );
+            if deployment == DeploymentKind::Local {
+                let home = candidate.join("home");
+                let env = super::local_job_environment(
+                    &config,
+                    &job.r#ref,
+                    home.to_str().unwrap(),
+                    None,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(Path::new(&env["TMPDIR"]), candidate.join("tmp"));
+                assert_eq!(
+                    Path::new(&env["GIT_OBJECT_DIRECTORY"]),
+                    Path::new(&config.paths.attempt_objects_root).join(&key)
+                );
+            }
+            job.agent_model = sample_job().agent_model;
+            assert_eq!(
+                super::job_home_path(&config, &job, true),
+                Path::new(&config.paths.job_home_root).join(&key)
+            );
+        }
+    }
+
     fn codex_table() -> HarnessCommandTable {
         load_harness_command_table(format!("{}/harness/codex.json", env!("CARGO_MANIFEST_DIR")))
             .expect("shipped codex table")
@@ -5470,6 +5689,181 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn abandoned_fixture(
+        lease: bool,
+    ) -> (
+        tempfile::TempDir,
+        DaemonConfig,
+        thala_store::connection::StoreConnectionReceipt,
+        Job,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = test_config(temp.path(), DeploymentKind::Local);
+        config.api_profiles = serde_json::from_value(serde_json::json!([{
+            "profile": "pi", "endpoint": "anthropic", "base_url": "https://example.invalid",
+            "models": ["model"], "key_file": "pi/key", "unit_kind": "kilo_tokens",
+            "reserve_units_per_job": 1, "budget_version": 1
+        }]))
+        .unwrap();
+        fs::create_dir_all(Path::new(&config.paths.state_db).parent().unwrap()).unwrap();
+        fs::File::create(&config.paths.state_db).unwrap();
+        let connection =
+            thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+        let mut job = sample_job();
+        job.r#ref.job = JobId::from("job-1");
+        job.r#ref.attempt = 1;
+        job.agent_model.harness = "pi".into();
+        job.agent_model.model = "model".into();
+        connection.execute_batch("INSERT INTO specs(spec_id,version,content_json,content_digest,created_seq) VALUES('s',1,'{}','d',1);
+            INSERT INTO workflows(workflow_identity,kind,version,definition_json) VALUES('w','classify_children',1,'{}');
+            INSERT INTO claims(claim_id,root_claim_id,repo,target_branch,spec_id,spec_version,workflow_identity,authorization_version,created_seq) VALUES('c','c','org/repo','main','s',1,'w',1,2);
+            INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,generation,state,is_current,terminal_collected,created_seq) VALUES('job-1',1,'c','s','builder','pi','model','bash','d','d','{}','d','r',0,'launched',1,0,3);").unwrap();
+        if lease {
+            connection.execute_batch("INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq) VALUES('l','builder',24100,24100,'job-1',1,4)").unwrap();
+        }
+        (temp, config, connection, job)
+    }
+
+    #[cfg(unix)]
+    fn abandoned_grant(
+        config: &DaemonConfig,
+        connection: &rusqlite::Connection,
+        job: &Job,
+    ) -> std::path::PathBuf {
+        let cache = Path::new(&config.paths.credential_cache_dir).join("pi/key");
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::write(cache, b"synthetic").unwrap();
+        crate::cred_grant::materialize(connection, config, &job.r#ref).unwrap();
+        Path::new(&config.paths.job_home_root).join("job-1@1/pi/key")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_local_lease_revokes_and_protects() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, config, connection, job) = abandoned_fixture(true);
+        let key = abandoned_grant(&config, &connection, &job);
+        let home = key.parent().unwrap().parent().unwrap();
+        let config_root = config_root_for(&config, &job.r#ref);
+        fs::create_dir_all(&config_root).unwrap();
+        super::isolate_unlaunched(&connection, &config, &job, &[home]).unwrap();
+        assert!(crate::cred_grant::revoked(&connection, &job.r#ref).unwrap());
+        assert!(!key.exists());
+        assert!(!config_root.exists());
+        let archived = fs::read_dir(&config.paths.isolation_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(!archived.join("pi/key").exists());
+        assert_eq!(
+            fs::metadata(archived).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_local_lease_revoke_failure_does_not_archive() {
+        let (_temp, config, connection, job) = abandoned_fixture(true);
+        let key = abandoned_grant(&config, &connection, &job);
+        fs::remove_file(&key).unwrap();
+        fs::create_dir(&key).unwrap();
+        fs::write(key.join("child"), b"fixture").unwrap();
+        let home = key.parent().unwrap().parent().unwrap();
+        assert!(super::isolate_unlaunched(&connection, &config, &job, &[home]).is_err());
+        assert!(home.exists());
+        assert!(!Path::new(&config.paths.isolation_root).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_local_candidate_follows_lease() {
+        use std::os::unix::fs::PermissionsExt;
+        for lease in [true, false] {
+            let (temp, config, connection, mut job) = abandoned_fixture(lease);
+            job.agent_model = AgentModel::local_gate();
+            if lease {
+                connection
+                    .execute("UPDATE uid_leases SET pool='candidate_test'", [])
+                    .unwrap();
+            }
+            let candidate = Path::new(&config.paths.candidate_test_root).join("job-1@1");
+            let path = temp.path().join("preparation");
+            fs::create_dir_all(&candidate).unwrap();
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            super::isolate_unlaunched(&connection, &config, &job, &[&path]).unwrap();
+            assert_eq!(candidate.exists(), !lease);
+            let entries: Vec<_> = fs::read_dir(&config.paths.isolation_root)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(entries.len(), if lease { 2 } else { 1 });
+            let prep = entries
+                .iter()
+                .find(|entry| entry.file_name().unwrap().to_string_lossy().contains("-0-"))
+                .unwrap();
+            assert_eq!(
+                fs::metadata(prep).unwrap().permissions().mode() & 0o777,
+                if lease { 0o700 } else { 0o755 }
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_local_without_lease_keeps_grant() {
+        let (_temp, config, connection, job) = abandoned_fixture(true);
+        let key = abandoned_grant(&config, &connection, &job);
+        connection.execute("DELETE FROM uid_leases", []).unwrap();
+        let home = key.parent().unwrap().parent().unwrap();
+        super::isolate_unlaunched(&connection, &config, &job, &[home]).unwrap();
+        assert!(!crate::cred_grant::revoked(&connection, &job.r#ref).unwrap());
+        let archived = fs::read_dir(&config.paths.isolation_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(archived.join("pi/key").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_local_lease_query_failure_does_not_archive() {
+        let (temp, config, connection, job) = abandoned_fixture(false);
+        let path = temp.path().join("preparation");
+        fs::create_dir_all(&path).unwrap();
+        connection.execute("DROP TABLE uid_leases", []).unwrap();
+        assert!(super::isolate_unlaunched(&connection, &config, &job, &[&path]).is_err());
+        assert!(path.exists());
+        assert!(!Path::new(&config.paths.isolation_root).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "需要 Linux root 與 CI 池帳號；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn abandoned_local_lease_root_reclaims_home() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (temp, config, connection, job) = abandoned_fixture(true);
+        let home = temp.path().join("preparation");
+        fs::create_dir_all(&home).unwrap();
+        crate::uid_lease::own_private_tree(&home, 24100, 24100).unwrap();
+        super::isolate_unlaunched(&connection, &config, &job, &[&home]).unwrap();
+        let archived = fs::read_dir(&config.paths.isolation_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let metadata = fs::metadata(archived).unwrap();
+        assert_eq!((metadata.uid(), metadata.gid()), (0, 0));
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    }
+
     // F-CDX6 `m5_codex_config_write_failure_refuses_launch`（Linux）：
     // Container 部署設定（paths 全在 tempdir）、codex 表、預先在 config_root_for 位置放同名檔 →
     // 呼叫 m5_config_probe_hook 回 Err，DoctorEntry.kind＝HarnessConfigWriteFailed，
@@ -5490,8 +5884,9 @@ mod tests {
         fs::write(&root, preexisting_root).unwrap();
 
         let mut env = BTreeMap::from([("HOME".to_owned(), job_home.display().to_string())]);
-        let entry = m5_config_probe_hook(&config, Some(&table), &job, &job_home, None, &mut env)
-            .expect_err("preexisting file at config_root_for must refuse launch");
+        let entry =
+            m5_config_probe_hook(&config, Some(&table), &job, &job_home, true, None, &mut env)
+                .expect_err("preexisting file at config_root_for must refuse launch");
 
         assert_eq!(entry.kind, DoctorKind::HarnessConfigWriteFailed);
         assert_eq!(entry.claim.as_ref(), Some(&job.claim));
@@ -5509,8 +5904,9 @@ mod tests {
         let preexisting_toml = "preexisting-config-toml-must-stay\n";
         fs::write(&config_file, preexisting_toml).unwrap();
 
-        let entry = m5_config_probe_hook(&config, Some(&table), &job, &job_home, None, &mut env)
-            .expect_err("preexisting config.toml under config_root_for must refuse launch");
+        let entry =
+            m5_config_probe_hook(&config, Some(&table), &job, &job_home, true, None, &mut env)
+                .expect_err("preexisting config.toml under config_root_for must refuse launch");
 
         assert_eq!(entry.kind, DoctorKind::HarnessConfigWriteFailed);
         assert_eq!(entry.claim.as_ref(), Some(&job.claim));
@@ -5722,8 +6118,984 @@ mod tests {
         assert_eq!(isolated_files, vec![preexisting.to_owned()]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn m5_config_probe_hook_injects_codex_home_for_container_only() {
+    fn local_uid_lease_launch_paths() {
+        use crate::platform::{LaunchError, ProcessTreePort};
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+        use std::process::Child;
+        use std::time::Duration;
+        use thala_domain::agent::HarnessKind;
+        use thala_domain::budget::{
+            Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units,
+        };
+        use thala_domain::ids::{BudgetId, LedgerEntryId, Seq};
+        use thala_domain::job::{
+            JobIsolation, LaunchRecord, ProcessFacts, RuntimeRecord, UidPoolKind,
+        };
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        struct Capture(
+            RefCell<Option<LaunchRecord>>,
+            PathBuf,
+            PathBuf,
+            String,
+            bool,
+        );
+        impl ProcessTreePort for Capture {
+            fn spawn_wrapper(
+                &self,
+                _: &str,
+                _: &str,
+                launch: &LaunchRecord,
+            ) -> Result<Child, LaunchError> {
+                if self.4 {
+                    assert_eq!(
+                        launch.env.get("CODEX_HOME").map(Path::new),
+                        Some(self.1.as_path())
+                    );
+                    assert_eq!(
+                        fs::read_to_string(self.1.join("config.toml")).unwrap(),
+                        self.3
+                    );
+                    assert_eq!(
+                        fs::read_link(self.1.join("auth.json")).unwrap(),
+                        self.2.join(".codex/auth.json")
+                    );
+                } else {
+                    assert!(!launch.env.contains_key("CODEX_HOME"));
+                }
+                *self.0.borrow_mut() = Some(launch.clone());
+                Err(LaunchError::Spawn("synthetic".into()))
+            }
+            fn probe(&self, _: &RuntimeRecord) -> ProcessFacts {
+                panic!("unexpected probe")
+            }
+            fn nonce_process_exists(&self, _: &str, _: &LaunchRecord) -> Option<bool> {
+                panic!("unexpected probe")
+            }
+            fn kill_tree(&self, _: &RuntimeRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("unexpected kill")
+            }
+            fn kill_by_nonce(&self, _: &LaunchRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("unexpected kill")
+            }
+        }
+        for (isolation, pools, expected) in [
+            (
+                JobIsolation::UidSeparated,
+                BTreeMap::from([(UidPoolKind::Planner, vec![(39_971, 39_971)])]),
+                1,
+            ),
+            (
+                JobIsolation::SameUidOptIn,
+                BTreeMap::from([(UidPoolKind::Planner, vec![(39_971, 39_971)])]),
+                0,
+            ),
+            (JobIsolation::UidSeparated, BTreeMap::new(), 0),
+            (
+                JobIsolation::UidSeparated,
+                BTreeMap::from([(UidPoolKind::Builder, vec![(39_972, 39_972)])]),
+                2,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut config = test_config(temp.path(), DeploymentKind::Local);
+            let (uid, gid) = crate::platform::unix::current_uid_gid();
+            config.core_uid = Some((uid, gid));
+            config.persona_uids.insert(Persona::Planner, (uid, gid));
+            config.uid_pools = pools;
+            config
+                .inherited_env
+                .insert("PATH".into(), "/usr/bin:/bin".into());
+            config.harness_executables.insert(
+                HarnessKind::Codex,
+                temp.path().join("codex").display().to_string(),
+            );
+            let mut table = codex_table();
+            table.dispatch_enabled = true;
+            table.skill_support = thala_domain::agent::SkillSupport::Unknown;
+            table.skill_usage_reporting = false;
+
+            let connection =
+                thala_store::connection::open_path(&temp.path().join("state.db")).expect("store");
+            let mut facts = ClaimFactsBuilder::new("claim-cdx6-launch").build();
+            let plan = facts.plan.as_mut().expect("plan");
+            let skill_list_digest = plan.skill_list_digest;
+            let stage = &mut plan.stages[0];
+            stage.persona = Persona::Planner;
+            let job = Job {
+                r#ref: JobRef {
+                    job: JobId::from("job-cdx6-launch"),
+                    attempt: 1,
+                },
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: Persona::Planner,
+                agent_model: AgentModel {
+                    harness: "codex".into(),
+                    model: "gpt-6-luna".into(),
+                },
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: InputManifest {
+                    child_inputs: Default::default(),
+                    skill_list_digest,
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                },
+                reservation: ReservationId::from("res-cdx6-launch"),
+                generation: 1,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            facts.authorization.same_uid_opt_in = true;
+            facts.authorization.max_concurrent_jobs_global = 8;
+            facts.authorization.max_concurrent_jobs_per_subscription = 8;
+            if !facts
+                .authorization
+                .allowed_agent_models
+                .contains(&job.agent_model)
+            {
+                facts
+                    .authorization
+                    .allowed_agent_models
+                    .push(job.agent_model.clone());
+            }
+            facts.budgets.push(
+                Budget::new(
+                    BudgetId::from("budget-cdx6-launch"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(10),
+                )
+                .expect("budget"),
+            );
+            facts.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from("reserve-cdx6-launch"),
+                budget: BudgetId::from("budget-cdx6-launch"),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Reserve,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(1),
+            });
+            facts.jobs.push(job);
+            let facts = write_claim_facts_fixture(&connection, &facts).expect("persist fixture");
+            let job = facts.jobs.last().expect("job").clone();
+
+            let _owner_guard = super::override_container_root_owner_for_test(Some((uid, gid)));
+            let _lease_guard = super::override_local_uid_lease_for_test(Some(true));
+            let process_tree = Capture(
+                RefCell::new(None),
+                std::path::absolute(config_root_for(&config, &job.r#ref)).unwrap(),
+                std::path::absolute(super::job_home_path(&config, &job, expected == 1)).unwrap(),
+                table.config_files[0].contents.clone(),
+                expected == 1,
+            );
+            let mut wrappers = Vec::new();
+            let mut doctor = Vec::new();
+            let _result = super::launch_one_inner(
+                &config,
+                &connection,
+                "runtime-cdx6",
+                isolation,
+                &job,
+                &facts,
+                Some(&table),
+                &mut doctor,
+                &mut wrappers,
+                &process_tree,
+                Duration::from_millis(1),
+            );
+            let leases: Vec<(String, u32, u32)> = connection
+                .prepare("SELECT pool, uid, gid FROM uid_leases WHERE job_id = ?1 AND attempt = ?2")
+                .unwrap()
+                .query_map(
+                    rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            if expected == 1 {
+                assert_eq!(leases, vec![("planner".to_string(), 39_971, 39_971)]);
+                let captured = process_tree.0.borrow();
+                let launch = captured.as_ref().expect("spawn");
+                assert_eq!(launch.uid_gid, Some((39_971, 39_971)));
+                assert_eq!(launch.env.get("USER").map(String::as_str), Some("39971"));
+                assert_eq!(launch.env.get("LOGNAME").map(String::as_str), Some("39971"));
+            } else {
+                assert!(leases.is_empty(), "{leases:?}");
+                if expected == 2 {
+                    assert!(process_tree.0.borrow().is_none());
+                    assert!(
+                        doctor
+                            .iter()
+                            .any(|entry| entry.kind == DoctorKind::UidPoolExhausted),
+                        "{doctor:?}"
+                    );
+                    let pending: Option<i64> = connection.query_row("SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2", rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt], |row| row.get(0)).unwrap();
+                    assert!(pending.is_none());
+                } else {
+                    assert!(process_tree.0.borrow().is_some(), "{_result:?} {doctor:?}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_lease_preparation_and_credentials() {
+        use crate::platform::{LaunchError, ProcessTreePort};
+        use std::cell::RefCell;
+        use std::process::Child;
+        use std::time::Duration;
+        use thala_domain::agent::HarnessKind;
+        use thala_domain::budget::{
+            Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units,
+        };
+        use thala_domain::ids::{BudgetId, LedgerEntryId, Seq};
+        use thala_domain::job::{
+            JobIsolation, LaunchRecord, ProcessFacts, RuntimeRecord, UidPoolKind,
+        };
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        struct Capture(
+            RefCell<Option<LaunchRecord>>,
+            std::path::PathBuf,
+            RefCell<Option<bool>>,
+            bool,
+        );
+        impl ProcessTreePort for Capture {
+            fn spawn_wrapper(
+                &self,
+                _: &str,
+                _: &str,
+                launch: &LaunchRecord,
+            ) -> Result<Child, LaunchError> {
+                *self.0.borrow_mut() = Some(launch.clone());
+                *self.2.borrow_mut() = Some(
+                    fs::read(&self.1).ok().as_deref()
+                        == Some(if self.3 { b"cache" } else { b"source" }),
+                );
+                Err(LaunchError::Spawn("synthetic".into()))
+            }
+            fn probe(&self, _: &RuntimeRecord) -> ProcessFacts {
+                panic!("unexpected probe")
+            }
+            fn nonce_process_exists(&self, _: &str, _: &LaunchRecord) -> Option<bool> {
+                panic!("unexpected probe")
+            }
+            fn kill_tree(&self, _: &RuntimeRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("unexpected kill")
+            }
+            fn kill_by_nonce(&self, _: &LaunchRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("unexpected kill")
+            }
+        }
+        for (enabled, inaccessible) in [(true, true), (false, true), (true, false), (false, false)]
+        {
+            let isolation = JobIsolation::UidSeparated;
+            let pools = BTreeMap::from([(UidPoolKind::Planner, vec![(39_971, 39_971)])]);
+            let temp = tempfile::tempdir().unwrap();
+            let mut config = test_config(temp.path(), DeploymentKind::Local);
+            let (uid, gid) = crate::platform::unix::current_uid_gid();
+            config.core_uid = Some((uid, gid));
+            config.persona_uids.insert(
+                Persona::Planner,
+                if inaccessible {
+                    (39_970, 39_970)
+                } else {
+                    (uid, gid)
+                },
+            );
+            config.uid_pools = pools;
+            config
+                .inherited_env
+                .insert("PATH".into(), "/usr/bin:/bin".into());
+            config.harness_executables.insert(
+                HarnessKind::Codex,
+                temp.path().join("codex").display().to_string(),
+            );
+            let mut table = codex_table();
+            table.dispatch_enabled = true;
+            table.skill_support = thala_domain::agent::SkillSupport::Unknown;
+            table.skill_usage_reporting = false;
+            table.credential_files = vec![".codex/auth.json".into()];
+            config.harness_tables = vec![table.clone()];
+            for (root, bytes) in [
+                (&config.paths.credential_source_home, b"source".as_slice()),
+                (&config.paths.credential_cache_dir, b"cache".as_slice()),
+            ] {
+                let path = Path::new(root).join(".codex/auth.json");
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+
+            let connection =
+                thala_store::connection::open_path(&temp.path().join("state.db")).expect("store");
+            let mut facts = ClaimFactsBuilder::new("claim-cdx6-launch").build();
+            let plan = facts.plan.as_mut().expect("plan");
+            let skill_list_digest = plan.skill_list_digest;
+            let stage = &mut plan.stages[0];
+            stage.persona = Persona::Planner;
+            let job = Job {
+                r#ref: JobRef {
+                    job: JobId::from("job-cdx6-launch"),
+                    attempt: 1,
+                },
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: Persona::Planner,
+                agent_model: AgentModel {
+                    harness: "codex".into(),
+                    model: "gpt-6-luna".into(),
+                },
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: InputManifest {
+                    child_inputs: Default::default(),
+                    skill_list_digest,
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                },
+                reservation: ReservationId::from("res-cdx6-launch"),
+                generation: 1,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            facts.authorization.same_uid_opt_in = true;
+            facts.authorization.max_concurrent_jobs_global = 8;
+            facts.authorization.max_concurrent_jobs_per_subscription = 8;
+            if !facts
+                .authorization
+                .allowed_agent_models
+                .contains(&job.agent_model)
+            {
+                facts
+                    .authorization
+                    .allowed_agent_models
+                    .push(job.agent_model.clone());
+            }
+            facts.budgets.push(
+                Budget::new(
+                    BudgetId::from("budget-cdx6-launch"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(10),
+                )
+                .expect("budget"),
+            );
+            facts.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from("reserve-cdx6-launch"),
+                budget: BudgetId::from("budget-cdx6-launch"),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Reserve,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(1),
+            });
+            facts.jobs.push(job);
+            let facts = write_claim_facts_fixture(&connection, &facts).expect("persist fixture");
+            let job = facts.jobs.last().expect("job").clone();
+
+            let _owner_guard = super::override_container_root_owner_for_test(Some((uid, gid)));
+            let _lease_guard = super::override_local_uid_lease_for_test(Some(enabled));
+            let process_tree = Capture(
+                RefCell::new(None),
+                Path::new(&config.paths.job_home_root).join("job-cdx6-launch@1/.codex/auth.json"),
+                RefCell::new(None),
+                enabled,
+            );
+            let mut wrappers = Vec::new();
+            let mut doctor = Vec::new();
+            let _result = super::launch_one_inner(
+                &config,
+                &connection,
+                "runtime-cdx6",
+                isolation,
+                &job,
+                &facts,
+                Some(&table),
+                &mut doctor,
+                &mut wrappers,
+                &process_tree,
+                Duration::from_millis(1),
+            );
+            let spawned = process_tree.0.borrow().is_some();
+            assert_eq!(
+                spawned,
+                enabled || !inaccessible,
+                "spawn: {spawned}, result: {_result:?}, doctor: {doctor:?}"
+            );
+            if spawned {
+                assert_eq!(*process_tree.2.borrow(), Some(true));
+                let grants =
+                    thala_store::facts::load_credential_grants(&connection, Some(&job.r#ref))
+                        .unwrap();
+                assert_eq!(!grants.is_empty(), enabled);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_credentials_come_from_cache() {
+        use crate::platform::{LaunchError, ProcessTreePort};
+        use std::cell::RefCell;
+        use std::process::Child;
+        use std::time::Duration;
+        use thala_domain::agent::HarnessKind;
+        use thala_domain::budget::{
+            Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units,
+        };
+        use thala_domain::ids::{BudgetId, LedgerEntryId, Seq};
+        use thala_domain::job::{
+            JobIsolation, LaunchRecord, ProcessFacts, RuntimeRecord, UidPoolKind,
+        };
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        struct Capture(
+            RefCell<Option<LaunchRecord>>,
+            std::path::PathBuf,
+            RefCell<Option<bool>>,
+            bool,
+        );
+        impl ProcessTreePort for Capture {
+            fn spawn_wrapper(
+                &self,
+                _: &str,
+                _: &str,
+                launch: &LaunchRecord,
+            ) -> Result<Child, LaunchError> {
+                *self.0.borrow_mut() = Some(launch.clone());
+                *self.2.borrow_mut() = Some(
+                    fs::read(&self.1).ok().as_deref()
+                        == Some(if self.3 { b"cache" } else { b"source" }),
+                );
+                Err(LaunchError::Spawn("synthetic".into()))
+            }
+            fn probe(&self, _: &RuntimeRecord) -> ProcessFacts {
+                panic!("unexpected probe")
+            }
+            fn nonce_process_exists(&self, _: &str, _: &LaunchRecord) -> Option<bool> {
+                panic!("unexpected probe")
+            }
+            fn kill_tree(&self, _: &RuntimeRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("unexpected kill")
+            }
+            fn kill_by_nonce(&self, _: &LaunchRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("unexpected kill")
+            }
+        }
+        for (enabled, isolation) in [
+            (false, JobIsolation::UidSeparated),
+            (false, JobIsolation::SameUidOptIn),
+            (true, JobIsolation::UidSeparated),
+        ] {
+            let inaccessible = false;
+            let pools = BTreeMap::from([(UidPoolKind::Planner, vec![(39_971, 39_971)])]);
+            let temp = tempfile::tempdir().unwrap();
+            let mut config = test_config(temp.path(), DeploymentKind::Local);
+            config.managed_release = true;
+            let (uid, gid) = crate::platform::unix::current_uid_gid();
+            config.core_uid = Some((uid, gid));
+            config.persona_uids.insert(
+                Persona::Planner,
+                if inaccessible {
+                    (39_970, 39_970)
+                } else {
+                    (uid, gid)
+                },
+            );
+            config.uid_pools = pools;
+            config
+                .inherited_env
+                .insert("PATH".into(), "/usr/bin:/bin".into());
+            config.harness_executables.insert(
+                HarnessKind::Codex,
+                temp.path().join("codex").display().to_string(),
+            );
+            let mut table = codex_table();
+            table.dispatch_enabled = true;
+            table.skill_support = thala_domain::agent::SkillSupport::Unknown;
+            table.skill_usage_reporting = false;
+            table.credential_files = vec![".codex/auth.json".into()];
+            config.harness_tables = vec![table.clone()];
+            for (root, bytes) in [
+                (&config.paths.credential_source_home, b"source".as_slice()),
+                (&config.paths.credential_cache_dir, b"cache".as_slice()),
+            ] {
+                let path = Path::new(root).join(".codex/auth.json");
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+
+            let connection =
+                thala_store::connection::open_path(&temp.path().join("state.db")).expect("store");
+            let mut facts = ClaimFactsBuilder::new("claim-cdx6-launch").build();
+            let plan = facts.plan.as_mut().expect("plan");
+            let skill_list_digest = plan.skill_list_digest;
+            let stage = &mut plan.stages[0];
+            stage.persona = Persona::Planner;
+            let job = Job {
+                r#ref: JobRef {
+                    job: JobId::from("job-cdx6-launch"),
+                    attempt: 1,
+                },
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: Persona::Planner,
+                agent_model: AgentModel {
+                    harness: "codex".into(),
+                    model: "gpt-6-luna".into(),
+                },
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: InputManifest {
+                    child_inputs: Default::default(),
+                    skill_list_digest,
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                },
+                reservation: ReservationId::from("res-cdx6-launch"),
+                generation: 1,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            facts.authorization.same_uid_opt_in = true;
+            facts.authorization.max_concurrent_jobs_global = 8;
+            facts.authorization.max_concurrent_jobs_per_subscription = 8;
+            if !facts
+                .authorization
+                .allowed_agent_models
+                .contains(&job.agent_model)
+            {
+                facts
+                    .authorization
+                    .allowed_agent_models
+                    .push(job.agent_model.clone());
+            }
+            facts.budgets.push(
+                Budget::new(
+                    BudgetId::from("budget-cdx6-launch"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(10),
+                )
+                .expect("budget"),
+            );
+            facts.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from("reserve-cdx6-launch"),
+                budget: BudgetId::from("budget-cdx6-launch"),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Reserve,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(1),
+            });
+            facts.jobs.push(job);
+            let facts = write_claim_facts_fixture(&connection, &facts).expect("persist fixture");
+            let job = facts.jobs.last().expect("job").clone();
+
+            let _owner_guard = super::override_container_root_owner_for_test(Some((uid, gid)));
+            let _lease_guard = super::override_local_uid_lease_for_test(Some(enabled));
+            let process_tree = Capture(
+                RefCell::new(None),
+                Path::new(&config.paths.job_home_root).join("job-cdx6-launch@1/.codex/auth.json"),
+                RefCell::new(None),
+                true,
+            );
+            let mut wrappers = Vec::new();
+            let mut doctor = Vec::new();
+            let _result = super::launch_one_inner(
+                &config,
+                &connection,
+                "runtime-cdx6",
+                isolation,
+                &job,
+                &facts,
+                Some(&table),
+                &mut doctor,
+                &mut wrappers,
+                &process_tree,
+                Duration::from_millis(1),
+            );
+            let spawned = process_tree.0.borrow().is_some();
+            assert_eq!(
+                spawned,
+                enabled || !inaccessible,
+                "spawn: {spawned}, result: {_result:?}, doctor: {doctor:?}"
+            );
+            if spawned {
+                assert_eq!(*process_tree.2.borrow(), Some(true));
+                let grants =
+                    thala_store::facts::load_credential_grants(&connection, Some(&job.r#ref))
+                        .unwrap();
+                assert_eq!(!grants.is_empty(), enabled);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_pi_credentials_come_from_cache() {
+        use crate::platform::{LaunchError, ProcessTreePort};
+        use std::cell::RefCell;
+        use std::process::Child;
+        use std::time::Duration;
+        use thala_domain::agent::HarnessKind;
+        use thala_domain::budget::{
+            Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units,
+        };
+        use thala_domain::ids::{BudgetId, LedgerEntryId, Seq};
+        use thala_domain::job::{
+            JobIsolation, LaunchRecord, ProcessFacts, RuntimeRecord, UidPoolKind,
+        };
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        struct Capture(
+            RefCell<Option<LaunchRecord>>,
+            std::path::PathBuf,
+            RefCell<Option<bool>>,
+            bool,
+            bool,
+        );
+        impl ProcessTreePort for Capture {
+            fn spawn_wrapper(
+                &self,
+                _: &str,
+                _: &str,
+                launch: &LaunchRecord,
+            ) -> Result<Child, LaunchError> {
+                *self.0.borrow_mut() = Some(launch.clone());
+                let key = if self.3 { "pi/vertex-key" } else { "pi/key" };
+                let expected_workspace = self.4.then_some(b"cache".as_slice());
+                *self.2.borrow_mut() = Some(
+                    fs::read(self.1.join(key)).ok().as_deref() == Some(b"cache")
+                        && fs::read(self.1.join("pi/workspace-id")).ok().as_deref()
+                            == expected_workspace
+                        && (!self.3 || !self.1.join("pi/custom-key").exists()),
+                );
+                Err(LaunchError::Spawn("synthetic".into()))
+            }
+            fn probe(&self, _: &RuntimeRecord) -> ProcessFacts {
+                panic!("unexpected probe")
+            }
+            fn nonce_process_exists(&self, _: &str, _: &LaunchRecord) -> Option<bool> {
+                panic!("unexpected probe")
+            }
+            fn kill_tree(&self, _: &RuntimeRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("unexpected kill")
+            }
+            fn kill_by_nonce(&self, _: &LaunchRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("unexpected kill")
+            }
+        }
+        for (vertex, workspace_cached) in [(false, false), (false, true), (true, false)] {
+            let enabled = false;
+            let isolation = JobIsolation::SameUidOptIn;
+            let inaccessible = false;
+            let pools = BTreeMap::from([(UidPoolKind::Planner, vec![(39_971, 39_971)])]);
+            let temp = tempfile::tempdir().unwrap();
+            let mut config = test_config(temp.path(), DeploymentKind::Local);
+            config.managed_release = true;
+            let (uid, gid) = crate::platform::unix::current_uid_gid();
+            config.core_uid = Some((uid, gid));
+            config.persona_uids.insert(
+                Persona::Planner,
+                if inaccessible {
+                    (39_970, 39_970)
+                } else {
+                    (uid, gid)
+                },
+            );
+            config.uid_pools = pools;
+            config
+                .inherited_env
+                .insert("PATH".into(), "/usr/bin:/bin".into());
+            config.harness_executables.insert(
+                HarnessKind::Pi,
+                temp.path().join("codex").display().to_string(),
+            );
+            let mut table: crate::agents::HarnessCommandTable =
+                serde_json::from_str(include_str!("../harness/pi.json")).unwrap();
+            table.dispatch_enabled = true;
+            table.skill_support = thala_domain::agent::SkillSupport::Unknown;
+            table.skill_usage_reporting = false;
+            let key = if vertex { "pi/custom-key" } else { "pi/key" };
+            config.api_profiles = serde_json::from_value(serde_json::json!([{
+                "profile": "test", "endpoint": if vertex { "google_vertex" } else { "anthropic" },
+                "base_url": "https://example.invalid", "models": ["model"], "key_file": key,
+                "unit_kind": "kilo_tokens", "reserve_units_per_job": 1, "budget_version": 1
+            }]))
+            .unwrap();
+            config.harness_tables = vec![table.clone()];
+            for (root, bytes) in [
+                (&config.paths.credential_source_home, b"source".as_slice()),
+                (&config.paths.credential_cache_dir, b"cache".as_slice()),
+            ] {
+                let path = Path::new(root).join(key);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+
+            fs::write(
+                Path::new(&config.paths.credential_source_home).join("pi/workspace-id"),
+                b"source",
+            )
+            .unwrap();
+            if workspace_cached {
+                fs::write(
+                    Path::new(&config.paths.credential_cache_dir).join("pi/workspace-id"),
+                    b"cache",
+                )
+                .unwrap();
+            }
+
+            let connection =
+                thala_store::connection::open_path(&temp.path().join("state.db")).expect("store");
+            let mut facts = ClaimFactsBuilder::new("claim-cdx6-launch").build();
+            let plan = facts.plan.as_mut().expect("plan");
+            let skill_list_digest = plan.skill_list_digest;
+            let stage = &mut plan.stages[0];
+            stage.persona = Persona::Planner;
+            let job = Job {
+                r#ref: JobRef {
+                    job: JobId::from("job-cdx6-launch"),
+                    attempt: 1,
+                },
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: Persona::Planner,
+                agent_model: AgentModel {
+                    harness: "pi".into(),
+                    model: "model".into(),
+                },
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: InputManifest {
+                    child_inputs: Default::default(),
+                    skill_list_digest,
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                },
+                reservation: ReservationId::from("res-cdx6-launch"),
+                generation: 1,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            facts.authorization.same_uid_opt_in = true;
+            facts.authorization.max_concurrent_jobs_global = 8;
+            facts.authorization.max_concurrent_jobs_per_subscription = 8;
+            if !facts
+                .authorization
+                .allowed_agent_models
+                .contains(&job.agent_model)
+            {
+                facts
+                    .authorization
+                    .allowed_agent_models
+                    .push(job.agent_model.clone());
+            }
+            facts.budgets.push(
+                Budget::new(
+                    BudgetId::from("budget-cdx6-launch"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(10),
+                )
+                .expect("budget"),
+            );
+            facts.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from("reserve-cdx6-launch"),
+                budget: BudgetId::from("budget-cdx6-launch"),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Reserve,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(1),
+            });
+            facts.jobs.push(job);
+            let facts = write_claim_facts_fixture(&connection, &facts).expect("persist fixture");
+            let job = facts.jobs.last().expect("job").clone();
+
+            let _owner_guard = super::override_container_root_owner_for_test(Some((uid, gid)));
+            let _lease_guard = super::override_local_uid_lease_for_test(Some(enabled));
+            let process_tree = Capture(
+                RefCell::new(None),
+                Path::new(&config.paths.job_home_root).join("job-cdx6-launch@1"),
+                RefCell::new(None),
+                vertex,
+                workspace_cached,
+            );
+            let mut wrappers = Vec::new();
+            let mut doctor = Vec::new();
+            let _result = super::launch_one_inner(
+                &config,
+                &connection,
+                "runtime-cdx6",
+                isolation,
+                &job,
+                &facts,
+                Some(&table),
+                &mut doctor,
+                &mut wrappers,
+                &process_tree,
+                Duration::from_millis(1),
+            );
+            let spawned = process_tree.0.borrow().is_some();
+            assert_eq!(
+                spawned,
+                enabled || !inaccessible,
+                "spawn: {spawned}, result: {_result:?}, doctor: {doctor:?}"
+            );
+            if spawned {
+                assert_eq!(*process_tree.2.borrow(), Some(true));
+                let grants =
+                    thala_store::facts::load_credential_grants(&connection, Some(&job.r#ref))
+                        .unwrap();
+                assert_eq!(!grants.is_empty(), enabled);
+            }
+        }
+    }
+
+    #[test]
+    fn leased_launch_requires_active_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let connection = thala_store::connection::open_path(&temp.path().join("state.db")).unwrap();
+        let job = JobRef {
+            job: JobId::from("missing-lease"),
+            attempt: 1,
+        };
+        assert!(super::launch_lease_identity(&connection, &job, true).is_err());
+        assert_eq!(
+            super::launch_lease_identity(&connection, &job, false).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn isolation_halt_lease_decision_matrix() {
+        use thala_domain::job::{JobIsolation, UidPoolKind};
+        let temp = tempfile::tempdir().unwrap();
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
+                for populated in [false, true] {
+                    for enabled in [None, Some(false), Some(true)] {
+                        let mut config = test_config(temp.path(), deployment);
+                        config.uid_pools.clear();
+                        if populated {
+                            config
+                                .uid_pools
+                                .insert(UidPoolKind::Planner, vec![(39_971, 39_971)]);
+                        }
+                        let _guard = super::override_local_uid_lease_for_test(enabled);
+                        let halted = super::isolation_halt_applies(&config, isolation);
+                        assert_eq!(
+                            halted,
+                            deployment == DeploymentKind::Container
+                                || super::local_uid_lease_applies(&config, isolation)
+                        );
+                        if enabled == Some(true) && deployment == DeploymentKind::Local {
+                            assert_eq!(
+                                halted,
+                                isolation == JobIsolation::UidSeparated && populated
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_uid_lease_default_decision_matrix() {
+        use thala_domain::job::{JobIsolation, UidPoolKind};
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = super::override_local_uid_lease_for_test(None);
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
+                for pools in 0..3 {
+                    let mut config = test_config(temp.path(), deployment);
+                    config.uid_pools.clear();
+                    if pools >= 1 {
+                        config.uid_pools.insert(UidPoolKind::Planner, Vec::new());
+                    }
+                    if pools == 2 {
+                        config
+                            .uid_pools
+                            .insert(UidPoolKind::Builder, vec![(39_971, 39_971)]);
+                    }
+                    assert_eq!(
+                        super::local_uid_lease_applies(&config, isolation),
+                        deployment == DeploymentKind::Local
+                            && isolation == JobIsolation::UidSeparated
+                            && pools == 2,
+                        "deployment: {deployment:?}, isolation: {isolation:?}, pools: {pools}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_uid_lease_decision_matrix() {
+        use thala_domain::job::{JobIsolation, UidPoolKind};
+        let temp = tempfile::tempdir().unwrap();
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
+                for populated in [false, true] {
+                    for enabled in [false, true] {
+                        let mut config = test_config(temp.path(), deployment);
+                        config.uid_pools.clear();
+                        if populated {
+                            config
+                                .uid_pools
+                                .insert(UidPoolKind::Planner, vec![(39_971, 39_971)]);
+                        }
+                        let _guard = super::override_local_uid_lease_for_test(Some(enabled));
+                        assert_eq!(
+                            super::local_uid_lease_applies(&config, isolation),
+                            enabled
+                                && deployment == DeploymentKind::Local
+                                && isolation == JobIsolation::UidSeparated
+                                && populated
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m5_config_probe_hook_injects_codex_home_for_leased_jobs() {
         let temp = tempfile::tempdir().unwrap();
         let container_config =
             test_config(&temp.path().join("container"), DeploymentKind::Container);
@@ -5739,6 +7111,7 @@ mod tests {
             Some(&table),
             &job,
             &job_home,
+            true,
             None,
             &mut container_env,
         )
@@ -5769,6 +7142,7 @@ mod tests {
             Some(&table),
             &job,
             &local_home,
+            false,
             None,
             &mut local_env,
         )
@@ -5780,6 +7154,47 @@ mod tests {
         assert!(!Path::new(&local_config.paths.runtime_root)
             .join("harness-config")
             .exists());
+
+        let local_root = m5_config_probe_hook(
+            &local_config,
+            Some(&table),
+            &job,
+            &local_home,
+            true,
+            None,
+            &mut local_env,
+        )
+        .unwrap()
+        .unwrap();
+        let expected_local =
+            std::path::absolute(config_root_for(&local_config, &job.r#ref)).unwrap();
+        assert_eq!(local_root, expected_local);
+        assert_eq!(
+            local_env.get("CODEX_HOME").map(Path::new),
+            Some(expected_local.as_path())
+        );
+        assert_eq!(
+            fs::read_to_string(local_root.join("config.toml")).unwrap(),
+            table.config_files[0].contents
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(local_root.join("config.toml"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o444
+            );
+            assert_eq!(
+                fs::read_link(local_root.join("auth.json")).unwrap(),
+                std::path::absolute(&local_home)
+                    .unwrap()
+                    .join(".codex/auth.json")
+            );
+        }
 
         // 容器部署下非 Harness（local_gate）也不寫設定檔、不注入 CODEX_HOME。
         let mut gate_job = sample_job();
@@ -5794,6 +7209,7 @@ mod tests {
             Some(&table),
             &gate_job,
             &job_home,
+            true,
             None,
             &mut gate_env,
         )
@@ -5801,13 +7217,64 @@ mod tests {
         assert!(gate_result.is_none());
         assert!(gate_env.is_empty());
         assert!(!config_root_for(&container_config, &gate_job.r#ref).exists());
+        let mut local_gate_env = BTreeMap::new();
+        assert!(m5_config_probe_hook(
+            &local_config,
+            Some(&table),
+            &gate_job,
+            &local_home,
+            true,
+            None,
+            &mut local_gate_env
+        )
+        .unwrap()
+        .is_none());
+        assert!(local_gate_env.is_empty());
+        assert!(!config_root_for(&local_config, &gate_job.r#ref).exists());
     }
 }
 
 #[cfg(test)]
 mod job_permission_tests {
     use super::*;
-    use crate::config::DeploymentKind;
+
+    #[test]
+    fn q51_managed_same_uid_permission_modes() {
+        let table: crate::agents::HarnessCommandTable =
+            serde_json::from_str(include_str!("../harness/claude.json")).unwrap();
+        let original = table.launch_argv.clone();
+        let mut expected = original.clone();
+        let index = expected
+            .iter()
+            .position(|arg| arg == "--permission-mode")
+            .unwrap();
+        expected[index + 1] = "bypassPermissions".into();
+        let apply = |leased, harness, argv: &[String]| {
+            job_permission_argv(leased, true, JobIsolation::SameUidOptIn, harness, argv)
+        };
+        assert_eq!(
+            apply(false, HarnessKind::Claude, &original).unwrap(),
+            expected
+        );
+        assert_eq!(table.launch_argv, original);
+        let no_mode = vec!["-p".to_owned()];
+        assert_eq!(
+            apply(false, HarnessKind::Claude, &no_mode).unwrap(),
+            ["-p", "--permission-mode", "bypassPermissions"]
+        );
+        assert!(apply(false, HarnessKind::Claude, &["--permission-mode".into()]).is_err());
+        assert!(apply(true, HarnessKind::Claude, &original).is_err());
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Copilot,
+            HarnessKind::Pi,
+            HarnessKind::Agy,
+        ] {
+            for leased in [false, true] {
+                assert_eq!(apply(leased, harness, &original).unwrap(), original);
+            }
+        }
+    }
 
     #[test]
     fn m5_realrh_r38_permissions_are_container_job_scoped() {
@@ -5815,7 +7282,8 @@ mod job_permission_tests {
             serde_json::from_str(include_str!("../harness/claude.json")).unwrap();
         let original = table.launch_argv.clone();
         let container = job_permission_argv(
-            DeploymentKind::Container,
+            true,
+            false,
             JobIsolation::UidSeparated,
             HarnessKind::Claude,
             &original,
@@ -5834,7 +7302,8 @@ mod job_permission_tests {
         );
         assert_eq!(
             job_permission_argv(
-                DeploymentKind::Local,
+                false,
+                false,
                 JobIsolation::SameUidOptIn,
                 HarnessKind::Claude,
                 &original,
@@ -5844,7 +7313,8 @@ mod job_permission_tests {
         );
         assert!(
             job_permission_argv(
-                DeploymentKind::Container,
+                true,
+                false,
                 JobIsolation::SameUidOptIn,
                 HarnessKind::Claude,
                 &original,
@@ -5855,6 +7325,38 @@ mod job_permission_tests {
     }
 
     #[test]
+    fn local_leased_claude_gets_permission_bypass() {
+        let original = vec!["--permission-mode".to_owned(), "acceptEdits".to_owned()];
+        let result = job_permission_argv(
+            true,
+            false,
+            JobIsolation::UidSeparated,
+            HarnessKind::Claude,
+            &original,
+        )
+        .unwrap();
+        assert_eq!(result, ["--permission-mode", "bypassPermissions"]);
+        for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
+            assert_eq!(
+                job_permission_argv(false, false, isolation, HarnessKind::Claude, &original)
+                    .unwrap(),
+                original
+            );
+        }
+        for harness in [HarnessKind::Codex, HarnessKind::Copilot, HarnessKind::Pi] {
+            for leased in [false, true] {
+                for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
+                    assert_eq!(
+                        job_permission_argv(leased, false, isolation, harness, &original).unwrap(),
+                        original
+                    );
+                }
+            }
+        }
+        assert_eq!(original, ["--permission-mode", "acceptEdits"]);
+    }
+
+    #[test]
     fn m5_realrh_r38_copilot_and_pi_keep_noninteractive_tools() {
         for source in [
             include_str!("../harness/copilot.json"),
@@ -5862,7 +7364,8 @@ mod job_permission_tests {
         ] {
             let table: crate::agents::HarnessCommandTable = serde_json::from_str(source).unwrap();
             let argv = job_permission_argv(
-                DeploymentKind::Container,
+                true,
+                false,
                 JobIsolation::UidSeparated,
                 table.harness,
                 &table.launch_argv,

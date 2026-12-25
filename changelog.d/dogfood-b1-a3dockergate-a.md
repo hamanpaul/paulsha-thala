@@ -1,0 +1,1 @@
+- 新增受管 Local Docker API 週期探測與 doctor 函式。

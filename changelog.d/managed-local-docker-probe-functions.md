@@ -1,0 +1,1 @@
+- 新增受管 Local Docker API 探測函式。

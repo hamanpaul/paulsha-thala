@@ -449,6 +449,8 @@ fn resources(subscriptions: Vec<SubscriptionAvailability>, api_remaining: u64) -
         provider_of_model: Default::default(),
         capability_tiers: None,
         reviewer_tier_rule: Default::default(),
+        reservation_quota_pct: Default::default(),
+        policy_slot_caps: Default::default(),
     }
 }
 
@@ -691,8 +693,17 @@ fn subscription_reservation_reports_slot_and_weekly_quota_limits() {
     let quota = [reservation("s1", 3, false)];
     assert_eq!(
         subscription_reservation_ok("s1", &quota, &observed, 4, 3),
-        Err(SubscriptionReservationError::QuotaReservedBelowThreshold {
+        Err(SubscriptionReservationError::QuotaRefused {
             subscription: "s1".into(),
+            refusal: thala_domain::resource::QuotaRefusalReason {
+                kind: thala_domain::resource::QuotaRefusalKind::BelowReserveFloor,
+                remaining_pct: 15,
+                reserved_pct: 3,
+                quota_pct: 3,
+                max_used_pct: None,
+                remaining_after_pct: 9,
+                used_after_pct: 91,
+            },
         })
     );
 }
@@ -791,8 +802,8 @@ fn fallback_trace_treats_missing_snapshots_as_available_and_waiting_as_a_stop() 
         ApiFallback::AllowedAfterSubscriptions,
         Units(100),
     );
-    assert_eq!(trace.selected, Some(codex));
-    assert!(!trace.entered_api);
+    assert_eq!(trace.selected, Some(pi));
+    assert!(trace.entered_api);
 }
 
 #[test]
@@ -1511,6 +1522,7 @@ fn c9_installer_next_never_removes_before_all_checks() {
         install_progress: None,
         aborted: false,
         target: None,
+        replacement: None,
         journal_seq: 0,
     };
     let run = installer_to_restart_check(
@@ -1521,6 +1533,7 @@ fn c9_installer_next_never_removes_before_all_checks() {
             pending_effects: 0,
             live_writers: Vec::new(),
             scanned_unix: 1,
+            settled_by_ruling: Vec::new(),
         },
     );
     let (removed, outcome) = installer_next(&run, &InstallerStepEvent::StepSucceeded);
@@ -1539,6 +1552,7 @@ fn c9_installer_journals_the_first_scan_before_fence_and_post_shutdown_scan_afte
         pending_effects: 0,
         live_writers: Vec::new(),
         scanned_unix: 1,
+        settled_by_ruling: Vec::new(),
     };
     let base = InstallerRunRecord {
         id: InstallerRunId("run-scan-order".into()),
@@ -1552,6 +1566,7 @@ fn c9_installer_journals_the_first_scan_before_fence_and_post_shutdown_scan_afte
         install_progress: None,
         aborted: false,
         target: None,
+        replacement: None,
         journal_seq: 0,
     };
     let (locked, _) = installer_next(&base, &InstallerStepEvent::LockAcquired);
@@ -1576,6 +1591,7 @@ fn c9_installer_journals_the_first_scan_before_fence_and_post_shutdown_scan_afte
         after_scan.first_scan,
         Some(LegacyScanRecord {
             scanned_unix: 1,
+            settled_by_ruling: Vec::new(),
             ..post_shutdown.clone()
         })
     );
@@ -1618,7 +1634,7 @@ fn installer_to_restart_check(
 proptest! {
     #[test]
     fn c9_installer_remove_legacy_requires_zero_scan_and_no_restart(failure in 0u8..5, can_restart in any::<bool>()) {
-        let mut scan = LegacyScanRecord { non_terminal_claims: Vec::new(), active_attempts: 0, pending_effects: 0, live_writers: Vec::new(), scanned_unix: 1 };
+        let mut scan = LegacyScanRecord { non_terminal_claims: Vec::new(), active_attempts: 0, pending_effects: 0, live_writers: Vec::new(), scanned_unix: 1, settled_by_ruling: Vec::new() };
         match failure {
             0 => scan.non_terminal_claims.push("open".into()),
             1 => scan.active_attempts = 1,
@@ -1626,7 +1642,7 @@ proptest! {
             3 => scan.live_writers.push("writer".into()),
             _ => {}
         }
-        let base = InstallerRunRecord { id: InstallerRunId("run".into()), step: InstallerStepKind::AcquireLock, fence: ReplacementFence::default(), first_scan: None, post_shutdown_scan: None, stopped: None, deletion_started: false, recovered_from: None, install_progress: None, aborted: false, target: None, journal_seq: 0 };
+        let base = InstallerRunRecord { id: InstallerRunId("run".into()), step: InstallerStepKind::AcquireLock, fence: ReplacementFence::default(), first_scan: None, post_shutdown_scan: None, stopped: None, deletion_started: false, recovered_from: None, install_progress: None, aborted: false, target: None, replacement: None, journal_seq: 0 };
         let run = installer_to_restart_check(base, scan);
         let (after_probe, probe_outcome) = installer_next(&run, &InstallerStepEvent::AutoRestartProbe { writer: "writer".into(), can_restart });
         let (after_succeed, succeed_outcome) = if can_restart { (after_probe, probe_outcome) } else { installer_next(&after_probe, &InstallerStepEvent::StepSucceeded) };

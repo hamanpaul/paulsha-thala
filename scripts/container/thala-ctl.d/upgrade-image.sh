@@ -43,6 +43,7 @@ assert schema and int(schema[1]) <= int(schema[2]), 'schema range label 缺少�
 print('image labels=' + json.dumps(labels, sort_keys=True))
 PY_LABELS
 ) || { echo 'REFUSED 新 image 契約 label 不完整或無效'; return 3; }
+  thala_ctl_verify_image_contract "$image" || { rc=$?; return "$rc"; }
   old_versions=$(docker run --rm --network none --read-only --entrypoint /bin/cat "$previous" /opt/thala/harness-versions.json) || { echo 'FAILED 無法讀取前一 image harness 版本'; return 4; }
   new_versions=$(docker run --rm --network none --read-only --entrypoint /bin/cat "$image" /opt/thala/harness-versions.json) || { echo 'FAILED 無法讀取新 image harness 版本'; return 4; }
   versions=$(python3 - "$old_versions" "$new_versions" <<'PY_VERSIONS'
@@ -114,7 +115,7 @@ PY
   docker rm "${THALA_CONTAINER:-thala-runtime}" >/dev/null || { echo "FAILED 移除已停止容器失敗${chain_hint}"; return 4; }
   output=$(THALA_IMAGE="$image" "$ctl" up --resume-fresh --installer-run "$run_label" 2>&1) || { rc=$?; thala_ctl_image_result "$rc" "新 image 啟動失敗；備份=$backup${chain_hint}" "$output"; return "$rc"; }
   thala_ctl_image_op set new_container_id "$(docker inspect --format '{{.Id}}' "${THALA_CONTAINER:-thala-runtime}" 2>/dev/null || true)" || true
-  output=$("$ctl" exec doctor --strict 2>&1) || {
+  output=$(thala_ctl_doctor_strict_settle) || {
     rc=$?
     # Strict can fail before rendering its report. Fetch the read-only doctor
     # view separately; this exposes kind/detail, never credential file contents.
@@ -140,7 +141,30 @@ PY
     thala_ctl_upgrade_capture_ready "$capture_session" || return 3
   fi
   if [[ "$owned_drain" == true ]]; then
-    output=$("$ctl" exec drain --reopen 2>&1) || { rc=$?; thala_ctl_image_result "$rc" "新 image 尚未通過重開檢查；備份=$backup" "$output"; return "$rc"; }
+    local reopen_timeout="${THALA_UPGRADE_REOPEN_TIMEOUT:-150}" reopen_poll="${THALA_UPGRADE_REOPEN_POLL:-3}"
+    local reopen_start=$SECONDS reopen_elapsed=0 reopen_wait reopen_output=""
+    if [[ ! "$reopen_timeout" =~ ^[0-9]+$ || ! "$reopen_poll" =~ ^[1-9][0-9]*$ ]]; then
+      thala_ctl_image_result 4 '重開等待時間設定無效'; return 4
+    fi
+    reopen_timeout=$((10#$reopen_timeout))
+    reopen_poll=$((10#$reopen_poll))
+    while :; do
+      rc=0
+      output=$("$ctl" exec drain --reopen 2>&1) || rc=$?
+      if [[ -n "$reopen_output" ]]; then reopen_output+=$'\n'; fi
+      reopen_output+="$output"
+      if [[ "$rc" == 0 ]]; then output="$reopen_output"; break; fi
+      if [[ "$rc" != 3 || "$output" != *維護中* ]]; then
+        thala_ctl_image_result "$rc" "新 image 尚未通過重開檢查；備份=$backup" "$reopen_output"; return "$rc"
+      fi
+      reopen_elapsed=$((SECONDS - reopen_start))
+      if (( reopen_elapsed >= reopen_timeout )); then
+        thala_ctl_image_result 3 "新 image 尚未通過重開檢查；已重試 ${reopen_elapsed} 秒；下一步：thala-ctl exec drain --reopen；備份=$backup" "$reopen_output"; return 3
+      fi
+      reopen_wait=$((reopen_timeout - reopen_elapsed))
+      (( reopen_wait > reopen_poll )) && reopen_wait=$reopen_poll
+      sleep "$reopen_wait"
+    done
   fi
 
   rm -f -- "$(thala_ctl_image_op_file)"

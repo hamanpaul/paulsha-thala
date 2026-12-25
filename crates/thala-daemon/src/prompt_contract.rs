@@ -118,8 +118,8 @@ pub(super) fn planner_skeleton(facts: &ClaimFacts) -> Plan {
             _ => None,
         })
         .expect("launch recheck requires skill-list snapshot");
-    let needs_ship = facts
-        .authorization
+    let authorization = thala_domain::child_claim::effective_authorization(facts);
+    let needs_ship = authorization
         .allowed_git_operations
         .contains(&GitOperationKind::Merge)
         || stages
@@ -136,7 +136,7 @@ pub(super) fn planner_skeleton(facts: &ClaimFacts) -> Plan {
         (GitOperationKind::Merge, true),
     ]
     .into_iter()
-    .filter(|(op, needed)| *needed && facts.authorization.allowed_git_operations.contains(op))
+    .filter(|(op, needed)| *needed && authorization.allowed_git_operations.contains(op))
     .map(|(op, _)| op)
     .collect();
     let prior = thala_domain::next_step::plan_review::latest_output(facts)
@@ -147,12 +147,18 @@ pub(super) fn planner_skeleton(facts: &ClaimFacts) -> Plan {
     let rejected_risk = prior
         .as_ref()
         .filter(|plan| {
-            thala_domain::next_step::plan_review::latest_review(facts, plan).is_some_and(|e| {
-                matches!(
-                    e.verdict,
-                    thala_domain::evidence::EvidenceVerdict::Fail { .. }
+            thala_domain::next_step::plan_review::sizing_child_gap(facts, plan)
+                == Some(
+                    thala_domain::next_step::plan_review::SizingChildGapKind::PlanOmitsReference,
                 )
-            })
+                || thala_domain::next_step::plan_review::latest_review(facts, plan).is_some_and(
+                    |e| {
+                        matches!(
+                            e.verdict,
+                            thala_domain::evidence::EvidenceVerdict::Fail { .. }
+                        )
+                    },
+                )
         })
         .map(|plan| plan.planning_risk.clone());
     Plan {
@@ -386,6 +392,58 @@ fn append_harvest_failure(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
     prompt.push_str(REWRITE_HISTORY_HINT);
 }
 
+/// 只顯示本 stage 最新已收取的 planner 診斷。
+pub(super) fn append_planner_output_invalid(
+    prompt: &mut String,
+    connection: &rusqlite::Connection,
+    facts: &ClaimFacts,
+    stage: &Stage,
+) -> Result<(), thala_store::connection::StoreError> {
+    use thala_domain::job::{FailureClass, JobOutcome, JobState};
+    if stage.persona != Persona::Planner {
+        return Ok(());
+    }
+    let latest = facts
+        .jobs
+        .iter()
+        .filter(|job| {
+            job.claim == facts.claim.id
+                && job.stage == stage.id
+                && job.persona == Persona::Planner
+                && matches!(job.state, JobState::Terminal { collected: true })
+        })
+        .filter_map(|job| {
+            facts
+                .pending_results
+                .iter()
+                .find(|result| result.binding.job == job.r#ref)
+                .map(|result| (job, result))
+        })
+        .max_by_key(|(_, result)| result.result_seq);
+    let Some((job, result)) = latest else {
+        return Ok(());
+    };
+    if !matches!(
+        result.outcome,
+        JobOutcome::Failed(FailureClass::OutputInvalid)
+    ) {
+        return Ok(());
+    }
+    if let Some(path) = thala_store::facts::latest_planner_output_diagnostic(
+        connection,
+        &facts.claim.id,
+        &stage.id,
+    )? {
+        let path = if path.is_empty() {
+            "無法定位"
+        } else {
+            &path
+        };
+        prompt.push_str(&format!("\n# PlannerOutputInvalid\n前次 planner attempt: {}@{}\nfailure_class: output_invalid\n出錯欄位 path: {}\n依 plan 契約修正該欄位。\n", job.r#ref.job, job.r#ref.attempt, path));
+    }
+    Ok(())
+}
+
 /// 已交付歷史的固定提示（BuilderHarvestFailure 與 SemanticRepair 共用）。
 const REWRITE_HISTORY_HINT: &str = "已交付的歷史不得 reset、rebase、amend、squash 或 force（含 `git reset --hard`、`git push --force`）；改寫歷史會讓 harvest 判 branch_mutation 且不產出 candidate。要移除某個 commit 的變更，必須用 `git revert <sha>` 產生新的 commit，或依 spec 改以新 commit 撤銷該變更。\n";
 
@@ -447,6 +505,29 @@ pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
     }
     if stage.persona == Persona::Planner {
         if let Some((plan, _)) = thala_domain::next_step::plan_review::latest_output(facts) {
+            if thala_domain::next_step::plan_review::sizing_child_gap(facts, &plan)
+                == Some(
+                    thala_domain::next_step::plan_review::SizingChildGapKind::PlanOmitsReference,
+                )
+            {
+                let usable: Vec<_> = facts.workflow.children.iter().filter(|child| {
+                    let mut isolated = facts.clone();
+                    isolated.workflow.children = vec![(*child).clone()];
+                    thala_domain::next_step::plan_review::sizing_child_gap(&isolated, &plan)
+                        == Some(thala_domain::next_step::plan_review::SizingChildGapKind::PlanOmitsReference)
+                }).map(|child| &child.name).collect();
+                let authorization = facts
+                    .latest_authorization
+                    .as_ref()
+                    .unwrap_or(&facts.authorization);
+                let allowed = &authorization
+                    .child_claim_allowance
+                    .as_ref()
+                    .expect("sizing gap requires allowance")
+                    .allowed_children;
+                prompt.push_str("\n上一版 Plan 標記 sizing_not_green，授權允許子 claim，但 acceptance_mapping 沒有對到 workflow.children 的可用宣告，Core 不採納。沿用同一 Plan id 修訂下一 revision，把要拆出的驗收標準對到 child_claim（名稱只能取可用宣告）；需要整合子產出的 stage 在 inputs 加 child_output。不在 allowed_children 的名稱會在採納後由主 agent 逐項核准。planning_risk 仍須如實評估，不得為求採納隱藏 sizing_not_green。\n");
+                prompt.push_str(&serde_json::to_string_pretty(&serde_json::json!({"plan": plan, "usable_children": usable, "allowed_children": allowed})).expect("sizing repair serializes"));
+            }
             if let Some(review) = thala_domain::next_step::plan_review::latest_review(facts, &plan)
                 .filter(|e| {
                     matches!(
@@ -484,8 +565,8 @@ pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
                 "spec": facts.latest_spec.as_ref().unwrap_or(&facts.spec),
                 "workflow": facts.workflow,
                 "gates": facts.gates,
-                "allowed_git_operations": facts.authorization.allowed_git_operations,
-                "require_plan_review_on_risk": facts.authorization.require_plan_review_on_risk,
+                "allowed_git_operations": thala_domain::child_claim::effective_authorization(facts).allowed_git_operations,
+                "require_plan_review_on_risk": thala_domain::child_claim::effective_authorization(facts).require_plan_review_on_risk,
             })).expect("facts serialize"));
             prompt.push_str("\n預填 Plan JSON；完成規劃後將整個 object 寫入 payload 檔：\n<!-- plan-json -->\n");
             prompt.push_str(&serde_json::to_string_pretty(&planner_skeleton(facts)).expect("Plan serializes"));
@@ -596,6 +677,67 @@ mod tests {
                 .contains(&GitOperationKind::CreateCandidateRef),
             "prompt must never grant an unauthorized operation"
         );
+    }
+
+    #[test]
+    fn planner_prompt_uses_latest_authorization() {
+        use std::collections::BTreeSet;
+        use thala_domain::git_operation::GitOperationKind::{
+            CreateCandidateRef, FormShipCandidate, Merge,
+        };
+        let cases: [(&[_], &[_], bool, bool); 2] = [
+            (
+                &[Merge, FormShipCandidate, CreateCandidateRef],
+                &[CreateCandidateRef],
+                true,
+                false,
+            ),
+            (
+                &[CreateCandidateRef],
+                &[Merge, FormShipCandidate, CreateCandidateRef],
+                false,
+                true,
+            ),
+        ];
+        for (v1_ops, v2_ops, v1_review, v2_review) in cases {
+            let mut facts = ClaimFactsBuilder::development_m3().build();
+            for gate in &mut facts.gates {
+                gate.ship_required = false;
+            }
+            facts.authorization.allowed_git_operations = v1_ops.iter().copied().collect();
+            facts.authorization.require_plan_review_on_risk = v1_review;
+            let mut v2 = facts.authorization.clone();
+            v2.version += 1;
+            v2.allowed_git_operations = v2_ops.iter().copied().collect();
+            v2.require_plan_review_on_risk = v2_review;
+            facts.authorization_latest_version = v2.version;
+            facts.latest_authorization = Some(v2.clone());
+
+            let skeleton = super::planner_skeleton(&facts);
+            let expected: BTreeSet<_> = v2_ops.iter().copied().collect();
+            let actual: BTreeSet<_> = skeleton
+                .required_closing_operations
+                .iter()
+                .copied()
+                .collect();
+            assert_eq!(actual, expected);
+
+            let mut stage = facts.plan.as_ref().unwrap().stages[0].clone();
+            stage.persona = Persona::Planner;
+            let mut prompt = String::new();
+            super::append(&mut prompt, &facts, &stage);
+            let json = prompt
+                .split("只讀；不得改 spec／workflow／授權）：\n")
+                .nth(1)
+                .and_then(|rest| rest.split("\n預填 Plan JSON").next())
+                .expect("prompt carries claim facts JSON");
+            let value: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(
+                value["allowed_git_operations"],
+                serde_json::to_value(&v2.allowed_git_operations).unwrap()
+            );
+            assert_eq!(value["require_plan_review_on_risk"], v2_review);
+        }
     }
 
     #[test]

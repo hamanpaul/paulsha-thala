@@ -1,0 +1,1 @@
+- 受管 Local UID 啟動時驗證 state 與 backups 權限，拒絕不符的既有路徑。

@@ -16,13 +16,14 @@
     ["five-hour quota exhausted", "five_hour_exhausted"],
     ["authentication required", "auth_required"],
     ["auth required", "auth_required"],
+    ["access token could not be refreshed", "auth_required"],
     ["sandbox denied", "sandbox_denied"],
     ["config invalid", "config_invalid"],
     ["model unavailable", "model_unavailable"],
     ["output unparseable", "output_unparseable"],
     ["capacity unavailable", "capacity_unavailable"]
   ],
-  "models": ["gpt-6-luna", "gpt-6-astra"],
+  "models": ["gpt-6-luna", "gpt-6-astra", "gpt-6.1-terra", "gpt-6.1-sol"],
   "model_aliases": [],
   "launch_argv": ["exec", "--json", "-m", "{model}", "--skip-git-repo-check", "--sandbox", "workspace-write", "--add-dir", "{home}", "-"],
   "identity_pointer": "codex-rollout:turn_context.payload.model",
@@ -36,7 +37,7 @@
       "path": "config.toml",
       "contents": "[features]\nplugins = false\nremote_plugin = false\napps = false\nhooks = false\nplugin_sharing = false\n",
       "env_pointer": "CODEX_HOME",
-      "deployments": ["container"]
+      "deployments": ["local", "container"]
     }
   ]
 }

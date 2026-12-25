@@ -580,6 +580,38 @@ fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds() {
 #[test]
 #[cfg(target_os = "linux")]
 #[ignore = "requires root and CI core persona UID 23003"]
+fn root_fixture_has_core_owned_git_layout() {
+    use std::os::unix::fs::MetadataExt;
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    for name in ["config", "refs", "worktrees", "hooks", "info", "logs"] {
+        let metadata =
+            fs::symlink_metadata(Path::new(&config.repo_dir).join(".git").join(name)).unwrap();
+        assert_eq!(metadata.uid(), common::TEST_CORE_UID, "{name}");
+        assert_eq!(metadata.mode() & 0o022, 0, "{name}");
+    }
+    let output = std::process::Command::new("git")
+        .arg("-c")
+        .arg(format!("safe.directory={}", config.repo_dir))
+        .args(["-C", &config.repo_dir, "worktree", "prune"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for name in ["config", "refs", "worktrees", "hooks", "info", "logs"] {
+        let metadata =
+            fs::symlink_metadata(Path::new(&config.repo_dir).join(".git").join(name)).unwrap();
+        assert_eq!(metadata.uid(), common::TEST_CORE_UID, "{name}");
+        assert_eq!(metadata.mode() & 0o022, 0, "{name}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires root and CI core persona UID 23003"]
 fn s11_6_root_daemon_db_sidecars_owned_by_core_uid() {
     let runtime = common::TestRuntime::new_root_mode().unwrap();
     let config = common::daemon_config(&runtime).unwrap();
@@ -946,7 +978,7 @@ fn s11_6_same_uid_without_opt_in_launches_nothing() {
     assert!(ready["isolation"].is_null());
 
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::Doctor,
     };
     let reply = thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &request)
@@ -1416,4 +1448,215 @@ fn s11_6_same_uid_requires_authorization_opt_in_rechecked_at_launch() {
             vec![LaunchRefusal::AuthorizationDoesNotApply]
         )]
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "需要 Linux root；只在主機第 14 步與 CI root-mode 步驟執行"]
+fn managed_root_docker_socket_uses_release_probe_uid() {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use thala_domain::{
+        digest::Digest,
+        ids::BuildId,
+        release::{BuildFlavorKind, ReleaseId, ReleaseManifestRecord},
+    };
+
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.managed_release = true;
+    config.release_probe_uid = Some((23012, 23012));
+    let program = runtime.root.path().join("program");
+    let releases = runtime.root.path().join("releases");
+    config.paths.program_root = program.to_string_lossy().into_owned();
+    config.paths.release_root = releases.to_string_lossy().into_owned();
+    fs::create_dir_all(&releases).unwrap();
+    fs::create_dir_all(program.join("bin")).unwrap();
+    fs::create_dir_all(program.join("builtin-release")).unwrap();
+    let binary = fs::read(env!("CARGO_BIN_EXE_thala-core")).unwrap();
+    let sha = Digest(Sha256::digest(&binary).into());
+    fs::write(program.join("bin/thala-core"), binary).unwrap();
+    fs::set_permissions(
+        program.join("bin/thala-core"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let manifest = ReleaseManifestRecord {
+        format_version: 1,
+        release: ReleaseId(sha.to_string()[..16].into()),
+        source_tree: Some(BuildId(Digest([7; 32]))),
+        binary_sha256: sha,
+        schema_version: thala_store::migrate::MIGRATIONS.last().unwrap().0,
+        daemon_protocol: 1,
+        monitor_wire: 3,
+        envelope_format: 1,
+        terminal_contract: 1,
+        stage_contract: 1,
+        build_flavor: BuildFlavorKind::Release,
+    };
+    fs::write(
+        program.join("builtin-release/manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        program.join("builtin-release/image-build-id"),
+        Digest([7; 32]).to_string(),
+    )
+    .unwrap();
+    let socket_dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    fs::set_permissions(socket_dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let socket = socket_dir.path().join("docker-fixture.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let targets = serde_json::json!({"unix": [socket], "tcp": []}).to_string();
+    let database = Path::new(&runtime.paths.state_db).to_path_buf();
+    thala_daemon::platform::unix::run_as_uid(
+        common::TEST_CORE_UID,
+        common::TEST_CORE_GID,
+        move || {
+            thala_store::connection::open_path(&database)
+                .map(|_| ())
+                .map_err(|error| io::Error::other(error.to_string()))
+        },
+    )
+    .expect("Core UID must initialize its state database");
+    fs::set_permissions(&runtime.paths.state_db, fs::Permissions::from_mode(0o600)).unwrap();
+    for mode in [0o666, 0o600] {
+        fs::set_permissions(&socket, fs::Permissions::from_mode(mode)).unwrap();
+        let mut daemon = common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &config,
+            &[("THALA_TEST_DOCKER_PROBE_TARGETS", &targets)],
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = daemon.try_wait().unwrap() {
+                let stderr = common::daemon::stderr_text(&daemon);
+                if mode == 0o600 {
+                    assert!(
+                        !stderr.contains("container preflight failed")
+                            && !stderr.contains("Docker API"),
+                        "daemon 提前結束 ({status}): {stderr}"
+                    );
+                    break;
+                }
+                assert!(
+                    !status.success() && stderr.contains("Docker API reachable"),
+                    "{status}: {stderr}"
+                );
+                let doctor = fs::read_to_string(
+                    Path::new(&config.paths.state_dir).join("daemon-doctor.json"),
+                )
+                .unwrap();
+                let entries: Vec<thala_domain::projection::DoctorEntry> =
+                    serde_json::from_str(&doctor).unwrap();
+                assert!(
+                    entries.iter().any(|entry| entry.kind
+                        == thala_domain::projection::DoctorKind::UidSeparationUnavailable
+                        && entry.detail.contains("Docker API")),
+                    "{doctor}"
+                );
+                break;
+            }
+            if mode == 0o600
+                && Path::new(&config.paths.state_dir)
+                    .join("core-runtime.json")
+                    .exists()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon 啟動逾時: {}",
+                common::daemon::stderr_text(&daemon)
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "需要 Linux root；只在主機第 14 步與 CI root-mode 步驟執行"]
+fn managed_root_uid_exclusivity_rejects_collisions_before_layout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for bad_owner in [false, true] {
+        let runtime = common::TestRuntime::new_root_mode().unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        config.managed_release = true;
+        config.release_probe_uid = Some((23012, 23012));
+        if bad_owner {
+            std::os::unix::fs::chown(&config.paths.job_tmp_root, Some(23999), Some(23999)).unwrap();
+        } else {
+            for uid in config.persona_uids.values_mut() {
+                *uid = (23001, 23001);
+            }
+        }
+        let targets =
+            serde_json::json!({"unix": [runtime.root.path().join("missing.sock")], "tcp": []})
+                .to_string();
+        let database = Path::new(&runtime.paths.state_db).to_path_buf();
+        thala_daemon::platform::unix::run_as_uid(
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID,
+            move || {
+                thala_store::connection::open_path(&database)
+                    .map(|_| ())
+                    .map_err(|error| io::Error::other(error.to_string()))
+            },
+        )
+        .expect("Core UID must initialize its state database");
+        fs::set_permissions(&runtime.paths.state_db, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut daemon = RunningDaemon(
+            common::daemon::spawn_daemon_with_env(
+                &runtime,
+                &config,
+                &[("THALA_TEST_DOCKER_PROBE_TARGETS", &targets)],
+            )
+            .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = daemon.0.try_wait().unwrap() {
+                let stderr = common::daemon::stderr_text(&daemon.0);
+                assert!(
+                    !status.success() && stderr.contains("UID 專屬性"),
+                    "{status}: {stderr}"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "daemon 未在期限內結束");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let entries: Vec<thala_domain::projection::DoctorEntry> = serde_json::from_slice(
+            &fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json")).unwrap(),
+        )
+        .unwrap();
+        let detail = &entries
+            .iter()
+            .find(|entry| {
+                entry.kind == thala_domain::projection::DoctorKind::UidSeparationUnavailable
+            })
+            .unwrap()
+            .detail;
+        assert!(detail.starts_with("UID 專屬性"));
+        if bad_owner {
+            assert!(
+                detail.contains("擁有根目錄") && detail.contains("job_tmp_root"),
+                "{detail}"
+            );
+            assert_eq!(
+                fs::metadata(&config.paths.job_tmp_root).unwrap().uid(),
+                23999
+            );
+            assert_eq!(
+                fs::metadata(&config.paths.job_tmp_root).unwrap().gid(),
+                23999
+            );
+        } else {
+            assert!(detail.contains("帳號"), "{detail}");
+        }
+    }
 }

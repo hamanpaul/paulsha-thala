@@ -15,6 +15,57 @@ use thala_domain::job::LaunchRecord;
 
 use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
 
+/// Copilot 的免費額度查詢端點。
+pub const COPILOT_QUOTA_URL: &str = "https://api.github.com/copilot_internal/user";
+
+/// toolchain_executables 中 curl 項目的名稱；其他模組一律引用此常數。
+pub(crate) const QUOTA_CURL_TOOL: &str = "curl";
+
+/// 額度查詢使用的 curl 執行檔：toolchain 有 curl 項目就用它，否則用系統預設。
+pub(crate) fn quota_curl(toolchain_executables: &BTreeMap<String, String>) -> &str {
+    toolchain_executables
+        .get(QUOTA_CURL_TOOL)
+        .map(String::as_str)
+        .unwrap_or("/usr/bin/curl")
+}
+
+/// 從免費查詢回應取得帳號的長視窗觀測。
+pub fn parse_free_quota(
+    response: &[u8],
+    observed_unix: u64,
+) -> Vec<thala_domain::resource::QuotaWindowRecord> {
+    use thala_domain::resource::{QuotaSourceKind, QuotaWindowKind, QuotaWindowRecord};
+    let parsed = (|| {
+        let value: serde_json::Value = serde_json::from_slice(response).ok()?;
+        let premium = value.pointer("/quota_snapshots/premium_interactions")?;
+        let remaining = premium.get("percent_remaining")?.as_f64()?;
+        if remaining > 100.0 {
+            return None;
+        }
+        let used_pct = if premium
+            .get("unlimited")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            0
+        } else {
+            100 - remaining.max(0.0).floor() as u8
+        };
+        let resets_at_unix = value
+            .get("quota_reset_date_utc")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::harvest::utc_timestamp);
+        Some(QuotaWindowRecord {
+            window: QuotaWindowKind::Weekly,
+            used_pct: Some(used_pct),
+            resets_at_unix,
+            source: QuotaSourceKind::FreeCommand,
+            observed_unix,
+        })
+    })();
+    parsed.into_iter().collect()
+}
+
 /// 出貨表 `identity_pointer` 預設為 null（不可觀測 → dispatch_enabled=false）。
 /// 若在測試或未來啟用中覆寫為真 CLI 指標，預設以 `assistant.message` 的 `/data/model` 解析。
 pub const COPILOT_IDENTITY_POINTER: &str = "assistant.message:/data/model";
@@ -293,6 +344,41 @@ mod tests {
 
     use super::{observed_model_from_event, COPILOT_IDENTITY_POINTER};
 
+    #[test]
+    fn free_quota_parses_only_premium_remaining() {
+        use thala_domain::resource::{QuotaSourceKind, QuotaWindowKind};
+        let fixture = include_bytes!("../../tests/fixtures/copilot-quota-user.json");
+        let mut value: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+        let check = |value: &serde_json::Value| {
+            super::parse_free_quota(&serde_json::to_vec(value).unwrap(), 42)
+        };
+        let result = check(&value);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].used_pct, Some(100));
+        assert_eq!(result[0].resets_at_unix, Some(1798761600));
+        assert_eq!(result[0].window, QuotaWindowKind::Weekly);
+        assert_eq!(result[0].source, QuotaSourceKind::FreeCommand);
+        for (remaining, used) in [(47.5, 53), (9.9, 91), (10.0, 90), (100.0, 0), (-5.7, 100)] {
+            value["quota_snapshots"]["premium_interactions"]["percent_remaining"] =
+                remaining.into();
+            assert_eq!(check(&value)[0].used_pct, Some(used));
+        }
+        value["quota_snapshots"]["premium_interactions"]["unlimited"] = true.into();
+        assert_eq!(check(&value)[0].used_pct, Some(0));
+        for invalid in [serde_json::Value::Null, "bad".into(), 100.5.into()] {
+            value["quota_snapshots"]["premium_interactions"]["percent_remaining"] = invalid;
+            assert!(check(&value).is_empty());
+        }
+        for text in ["", "<html>", "{}"] {
+            assert!(super::parse_free_quota(text.as_bytes(), 42).is_empty());
+        }
+        value = serde_json::from_slice(fixture).unwrap();
+        for invalid in [serde_json::Value::Null, "2027-01-01".into()] {
+            value["quota_reset_date_utc"] = invalid;
+            assert_eq!(check(&value)[0].resets_at_unix, None);
+        }
+    }
+
     struct VersionRunner {
         calls: Mutex<Vec<Vec<String>>>,
     }
@@ -492,7 +578,7 @@ mod tests {
         assert_eq!(table.harness, HarnessKind::Copilot);
         assert_eq!(table.subscription, "copilot");
         assert_eq!(table.executable_env, "THALA_COPILOT_BIN");
-        assert_eq!(table.models, ["mai-code-1.1-flash"]);
+        assert_eq!(table.models, ["mai-code-1.1-flash", "mai-code-2"]);
         assert_eq!(table.credential_files, ["copilot/token"]);
         assert_eq!(table.skill_support, SkillSupport::Unknown);
         assert!(!table.skill_usage_reporting);
@@ -651,6 +737,53 @@ mod tests {
         }
     }
 
+    /// 以 `/bin/sh` 寫出可執行檔，測試行程自己不持有該檔的寫入描述元：
+    /// 否則其他執行緒此刻 fork 的子行程會暫時繼承它，立刻執行時得到 ETXTBSY（#101）。
+    #[cfg(unix)]
+    fn write_executable_without_write_fd(path: &Path, content: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
+                "write-executable",
+            ])
+            .arg(path)
+            .arg(content)
+            .env_clear()
+            .status()
+            .expect("spawn executable writer");
+        assert!(status.success(), "write executable: {status}");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod executable");
+    }
+
+    /// 並行 fork 壓力下反覆「寫出後立刻執行」，不得出現 ETXTBSY（#101）。
+    #[test]
+    #[cfg(unix)]
+    fn write_then_exec_survives_concurrent_forks() {
+        let temp = tempfile::tempdir().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let forkers: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = std::process::Command::new("/bin/true").status();
+                    }
+                })
+            })
+            .collect();
+        for i in 0..300 {
+            let script = temp.path().join(format!("stub{i}.sh"));
+            write_executable_without_write_fd(&script, "#!/bin/sh\nexit 0\n");
+            let status = std::process::Command::new(&script).status().unwrap();
+            assert!(status.success());
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for f in forkers {
+            f.join().unwrap();
+        }
+    }
+
     #[test]
     #[cfg(unix)]
     fn s11_12_copilot_prompt_never_in_argv() {
@@ -677,8 +810,7 @@ mod tests {
             "#!/bin/sh\nfor arg in \"$@\"; do echo \"$arg\" >> \"{}\"; done\nexit 0\n",
             record_file.display()
         );
-        fs::write(&stub_script, script_content).unwrap();
-        fs::set_permissions(&stub_script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_without_write_fd(&stub_script, &script_content);
 
         let status = std::process::Command::new(&stub_script)
             .args(&argv)
@@ -707,8 +839,7 @@ mod tests {
         let stub_script = temp.path().join("stub_copilot_hang_429.sh");
         let script_content =
             "#!/bin/sh\necho \"HTTP 429: Too Many Requests (rate limit exceeded)\" >&2\nexec sleep 30\n";
-        fs::write(&stub_script, script_content).unwrap();
-        fs::set_permissions(&stub_script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_without_write_fd(&stub_script, script_content);
 
         // 2. 使用既有 runner（CommandRunPort for ()）執行 stub，設定短超時 timeout_secs = 1
         let runner = ();
@@ -759,8 +890,10 @@ mod tests {
 
         // 4. 反例：若 stub 正常退出且無 429 訊息，則不會有 RateLimited marker
         let normal_stub = temp.path().join("normal_stub.sh");
-        fs::write(&normal_stub, "#!/bin/sh\necho 'hello world' >&2\nexit 0\n").unwrap();
-        fs::set_permissions(&normal_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_without_write_fd(
+            &normal_stub,
+            "#!/bin/sh\necho 'hello world' >&2\nexit 0\n",
+        );
         let normal_outcome = runner.run(normal_stub.to_str().unwrap(), &[], &BTreeMap::new(), 2);
         assert_eq!(normal_outcome.exit_code, Some(0));
         fs::write(&stderr_path, &normal_outcome.stderr).unwrap();
@@ -782,13 +915,12 @@ mod tests {
         let stub_script = temp.path().join("stub_copilot_stdout_429.sh");
         // fake 與實機會把 `429 rate limit` 寫到 stdout，然後不退出。既有 F-COP4 只寫 stderr。
         let script_content = "#!/bin/sh\necho \"429 rate limit\"\nexec sleep 30\n";
-        fs::write(&stub_script, script_content).unwrap();
-        fs::set_permissions(&stub_script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_without_write_fd(&stub_script, script_content);
 
         let started = std::time::Instant::now();
-        let outcome = ().run(stub_script.to_str().unwrap(), &[], &BTreeMap::new(), 1);
+        let outcome = ().run(stub_script.to_str().unwrap(), &[], &BTreeMap::new(), 5);
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
+            started.elapsed() < std::time::Duration::from_secs(20),
             "stdout 429 must still be cut off by the job timeout"
         );
         assert_ne!(

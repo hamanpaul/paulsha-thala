@@ -71,11 +71,12 @@ def configure(path, harness_dir, root, other_harness, allowlist):
     for row in config["harness_tables"]:
         row["dispatch_enabled"] = row["harness"] in selected
     tiers = config["capability_tiers"]
-    if not any(row["agent_model"] == {"harness": "codex", "model": MODELS["codex"]}
-               for row in tiers["entries"]):
-        tiers["entries"].append({"agent_model": {"harness": "codex", "model": MODELS["codex"]},
-                                 "tier": "tier1", "evidence_source": "owner_assignment",
-                                 "evidence_revision": "m5-owner-69"})
+    # codex RC 驗收固定以 luna＝tier1、m5-owner-69 為準；預設 tier 由策略推導，故一律覆寫該條目。
+    codex_luna = {"harness": "codex", "model": MODELS["codex"]}
+    tiers["entries"] = [row for row in tiers["entries"] if row["agent_model"] != codex_luna]
+    tiers["entries"].append({"agent_model": codex_luna, "tier": "tier1",
+                             "evidence_source": "owner_assignment",
+                             "evidence_revision": "m5-owner-69"})
     tiers["revision"] = "m5-owner-69"
     config.update(repo_id="repo", discovery_interval_secs=600, credential_poll_secs=2,
                   skill_scan_interval_secs=2, job_timeout_secs={"planner": 180, "builder": 180, "reviewer": 180})
@@ -596,7 +597,8 @@ def run_acceptance(options, runner=None):
     host_root = Path(root_context.name)
     config_dir = host_root / "config"
     try:
-        for directory in (config_dir, host_root / "creds", host_root / "skills", host_root / "skill-source"):
+        for directory in (config_dir, host_root / "creds", host_root / "skills",
+                          host_root / "skill-source", host_root / "monitor-consumer"):
             directory.mkdir(parents=True, exist_ok=True)
         image_doc = json.loads(runner.run(["docker", "image", "inspect", "--format", "{{json .}}", options.image]))
         labels = image_doc.get("Config", {}).get("Labels") or {}
@@ -858,6 +860,13 @@ class FakeExecutor:
     def run(self, argv, env=None, check=True, input=None):
         args = [str(a) for a in argv]
         self.calls.append(args)
+        if args[:2] == ["docker", "run"]:
+            for index, arg in enumerate(args[:-1]):
+                if arg != "--mount":
+                    continue
+                fields = dict(field.split("=", 1) for field in args[index + 1].split(",") if "=" in field)
+                if fields.get("type") == "bind" and not Path(fields["src"]).exists():
+                    raise DriverFailure("bind source does not exist: " + fields["src"])
         if env and env.get("THALA_HOST_ROOT"):
             self.host_root = Path(env["THALA_HOST_ROOT"])
         if args[:2] == ["bash", "-c"] and "thala_ctl_egress_capture_complete" in args[2]:

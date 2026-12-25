@@ -20,7 +20,7 @@ use thala_store::connection::{StoreConnectionReceipt, StoreError};
 use thala_store::{facts, write};
 
 pub const DAEMON_PROTOCOL: u32 = 1;
-pub const MONITOR_WIRE: u32 = 2;
+pub const MONITOR_WIRE: u32 = 3;
 
 static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
 
@@ -645,7 +645,14 @@ pub fn executable_manifest() -> io::Result<ReleaseManifestRecord> {
     let manifest = {
         let mut manifest = manifest;
         if let Some(fixture) = fixture_mode()? {
-            manifest.schema_version = if fixture.ends_with('7') { 7 } else { 6 };
+            manifest.schema_version = if fixture.ends_with('7') {
+                thala_store::migrate::fixture_schema_version()
+            } else {
+                thala_store::migrate::MIGRATIONS
+                    .last()
+                    .expect("至少需要一個正式 migration")
+                    .0
+            };
             if manifest.source_tree.is_none() {
                 manifest.source_tree = Some(BuildId(Digest([0x55; 32])));
             }
@@ -859,7 +866,7 @@ fn install(
             .as_deref()
             .ok_or_else(|| invalid("install requires source"))?,
     );
-    let builtin = source == Path::new("/opt/thala/bin/thala-core");
+    let builtin = source == crate::release_seed::builtin_paths(config).core;
     if builtin {
         return install_builtin_image(config).map(|v| v.0);
     }
@@ -923,8 +930,8 @@ fn manifest(config: &DaemonConfig, id: &ReleaseId) -> io::Result<ReleaseManifest
     let path = release_dir(config, id)?;
     crate::release_seed::verify_installed(
         &path,
-        if config.deployment == DeploymentKind::Container {
-            Some((0, 0))
+        if config.seeds_builtin_release() {
+            crate::release_seed::builtin_owner(config)?
         } else {
             None
         },
@@ -982,11 +989,12 @@ pub(crate) fn runtime_facts(
     let stage = current(config)?
         .and_then(|id| manifest(config, &id).ok())
         .map_or(1, |m| m.stage_contract);
+    let (daemon_schema_min, daemon_schema_max) = daemon_schema_bounds();
     Ok(RuntimeContractFacts {
         daemon_protocol: DAEMON_PROTOCOL,
         monitor_wire: MONITOR_WIRE,
-        daemon_schema_min: 5,
-        daemon_schema_max: if cfg!(feature = "test-support") { 7 } else { 6 },
+        daemon_schema_min,
+        daemon_schema_max,
         db_schema_version: connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(store)?,
@@ -1012,11 +1020,12 @@ pub(crate) fn runtime_facts(
     })
 }
 fn install_builtin_image(config: &DaemonConfig) -> io::Result<(ReleaseManifestRecord, BuildId)> {
+    let paths = crate::release_seed::builtin_paths(config);
     crate::release_seed::install_image(
-        Path::new(&config.paths.release_root),
-        Path::new("/opt/thala/builtin-release"),
-        Path::new("/opt/thala/bin/thala-core"),
-        Some((0, 0)),
+        &paths.releases,
+        &paths.builtin,
+        &paths.core,
+        crate::release_seed::builtin_owner(config)?,
     )
 }
 fn terminal(state: PromotionStateKind) -> bool {
@@ -1081,7 +1090,7 @@ fn create_promotion(
 }
 
 pub fn startup(config: &DaemonConfig, connection: &Connection) -> io::Result<()> {
-    if config.deployment != DeploymentKind::Container {
+    if !config.seeds_builtin_release() {
         return Ok(());
     }
     let root = Path::new(&config.paths.release_root);
@@ -1094,28 +1103,35 @@ pub fn startup(config: &DaemonConfig, connection: &Connection) -> io::Result<()>
             fs::remove_dir_all(entry.path())?;
         }
     }
-    reap_probe(
-        config
-            .release_probe_uid
-            .ok_or_else(|| invalid("release_probe_uid required"))?
-            .0,
-    )?;
+    if config.deployment == DeploymentKind::Container {
+        reap_probe(
+            config
+                .release_probe_uid
+                .ok_or_else(|| invalid("release_probe_uid required"))?
+                .0,
+        )?;
+    }
     if active_promotion(connection)?.is_some() {
         return Ok(());
     }
-    adopt_image(connection, config)
+    process_release_requests(connection, config, true)?;
+    if active_promotion(connection)?.is_some() {
+        return Ok(());
+    }
+    adopt_image(connection, config, false)
 }
-fn adopt_image(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+fn adopt_image(connection: &Connection, config: &DaemonConfig, explicit: bool) -> io::Result<()> {
     let (builtin, image) = install_builtin_image(config)?;
     write::record_release_manifest(connection, &builtin).map_err(store)?;
     write::record_image_builtin_release(connection, &image, &builtin.release).map_err(store)?;
-    consider_image(connection, config, &builtin, image)
+    consider_image(connection, config, &builtin, image, explicit)
 }
 fn consider_image(
     connection: &Connection,
     config: &DaemonConfig,
     builtin: &ReleaseManifestRecord,
     image: BuildId,
+    explicit: bool,
 ) -> io::Result<()> {
     let last = facts::load_image_adoptions(connection)
         .map_err(store)?
@@ -1125,7 +1141,9 @@ fn consider_image(
         write::record_image_adoption(connection, &image, &builtin.release, None).map_err(store)?;
         return Ok(());
     }
-    let same = last.is_some_and(|(_, id, _, _)| id == image.0.to_string());
+    let same = last
+        .as_ref()
+        .is_some_and(|(_, id, _, _)| *id == image.0.to_string());
     if same {
         if let Some(id) = &selected {
             let m = manifest(config, id)?;
@@ -1135,13 +1153,22 @@ fn consider_image(
                 .map_err(store)?
                 .into_iter()
                 .any(|stored| stored == m);
-            if registered
-                && release_compat(&m, &runtime_facts(connection, config)?)
+            if registered {
+                if release_compat(&m, &runtime_facts(connection, config)?)
                     == ReleaseCompatVerdict::HotSwitch
-            {
-                return Ok(());
+                {
+                    return Ok(());
+                }
+                if config.deployment == DeploymentKind::Local && config.seeds_builtin_release() {
+                    return Err(invalid("current release missing or incompatible"));
+                }
             }
+        } else if config.deployment == DeploymentKind::Local && config.seeds_builtin_release() {
+            return Err(invalid("current release missing or incompatible"));
         }
+    }
+    if !explicit && image_retry_stopped(connection, &builtin.release)? {
+        return Ok(());
     }
     if active_promotion(connection)?.is_none() {
         create_promotion(
@@ -1155,13 +1182,42 @@ fn consider_image(
     }
     Ok(())
 }
+fn image_retry_stopped(connection: &Connection, release: &ReleaseId) -> io::Result<bool> {
+    let last_adoption = facts::load_image_adoptions(connection)
+        .map_err(store)?
+        .last()
+        .map(|a| a.0);
+    Ok(facts::load_release_promotions(connection)
+        .map_err(store)?
+        .iter()
+        .any(|p| {
+            p.origin == "image-builtin"
+                && &p.to == release
+                && matches!(
+                    p.state,
+                    PromotionStateKind::RolledBack | PromotionStateKind::Refused
+                )
+                && last_adoption.map_or(true, |seq| p.requested_seq.0 > seq.0)
+        }))
+}
 /// Accept queued requests one at a time. Promotion ids derived from request sequence make replay safe.
 pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+    process_release_requests(connection, config, false)
+}
+
+fn process_release_requests(
+    connection: &Connection,
+    config: &DaemonConfig,
+    adopt_only: bool,
+) -> io::Result<()> {
     if active_promotion(connection)?.is_some() {
         return Ok(());
     }
     let requests = facts::load_release_requests(connection, true).map_err(store)?;
-    if let Some(request) = requests.first() {
+    if let Some(request) = requests
+        .iter()
+        .find(|request| !adopt_only || request.kind == ReleaseRequestKind::AdoptImage)
+    {
         let result = (|| match request.kind {
             ReleaseRequestKind::Install => {
                 let m = install(config, request)?;
@@ -1300,7 +1356,7 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
                 Ok(p.id.0)
             }
             ReleaseRequestKind::AdoptImage => {
-                adopt_image(connection, config)?;
+                adopt_image(connection, config, true)?;
                 Ok("image adoption requested".into())
             }
             ReleaseRequestKind::ManualRestore => {
@@ -1330,7 +1386,7 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
 }
 
 pub fn current_compatible(config: &DaemonConfig) -> bool {
-    if config.deployment == DeploymentKind::Local {
+    if !config.seeds_builtin_release() {
         return true;
     }
     let check = (|| {
@@ -1365,7 +1421,7 @@ pub fn core_build() -> io::Result<Option<BuildId>> {
 
 /// Validate the exact immutable current release against its stored manifest immediately before spawn.
 pub fn prepare_core(config: &DaemonConfig, command: &mut Command) -> io::Result<()> {
-    if config.deployment != DeploymentKind::Container {
+    if !config.seeds_builtin_release() {
         return Ok(());
     }
     command.args(["--daemon-protocol", &DAEMON_PROTOCOL.to_string()]);
@@ -1415,14 +1471,27 @@ fn core_command(config: &DaemonConfig, config_path: &Path, executable: &Path) ->
         .envs(&config.inherited_env)
         .arg("--config")
         .arg(config_path);
+    crate::storage_fault::configure_core_run_dir(&mut command, config);
     #[cfg(unix)]
-    if config.deployment == DeploymentKind::Container {
+    {
         use std::os::unix::process::CommandExt;
-        if let Some((uid, gid)) = config.core_uid {
+        let owner = if config.deployment == DeploymentKind::Container {
+            config.core_uid
+        } else if config.seeds_builtin_release() {
+            crate::db::initialization_owner(config).ok().flatten()
+        } else {
+            None
+        };
+        if let Some((uid, gid)) = owner {
             command.uid(uid).gid(gid);
         }
     }
     command
+}
+/// 測試 Core 啟動時的環境。
+#[cfg(feature = "test-support")]
+pub fn test_core_command(config: &DaemonConfig, config_path: &Path, executable: &Path) -> Command {
+    core_command(config, config_path, executable)
 }
 fn spawn_release_core(
     config: &DaemonConfig,
@@ -1465,13 +1534,13 @@ fn runtime_matches(
         // /proc/PID/exe uses a ptrace access check: the container's root daemon
         // has DAC_OVERRIDE but intentionally lacks SYS_PTRACE. Measure as the
         // Core UID, retaining the exact live-executable digest check.
-        let digest = if config.deployment == DeploymentKind::Container {
-            config
-                .core_uid
-                .ok_or_else(|| invalid("container Core UID missing"))
-                .and_then(|(uid, gid)| {
+        let digest = if config.seeds_builtin_release() {
+            crate::db::initialization_owner(config).and_then(|owner| match owner {
+                Some((uid, gid)) => {
                     crate::platform::unix::run_as_uid(uid, gid, || sha256(&executable))
-                })
+                }
+                None => sha256(&executable),
+            })
         } else {
             sha256(&executable)
         };
@@ -1486,12 +1555,20 @@ fn core_lock_free(config: &DaemonConfig) -> io::Result<bool> {
     #[cfg(unix)]
     let file = crate::platform::unix::open_release_core_lock(
         &path,
-        if config.deployment == DeploymentKind::Container {
-            config.core_uid
+        if config.seeds_builtin_release() {
+            crate::db::initialization_owner(config)?
         } else {
             None
         },
     )?;
+    #[cfg(unix)]
+    if config.seeds_builtin_release() && crate::db::initialization_owner(config)?.is_none() {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        if (metadata.uid(), metadata.gid()) != crate::platform::unix::current_uid_gid() {
+            return Err(invalid("core.lock owner mismatch"));
+        }
+    }
     #[cfg(not(unix))]
     let file = OpenOptions::new()
         .read(true)
@@ -2064,16 +2141,23 @@ pub fn trial_freeze_blocks_migration(
     )?)
 }
 
+fn daemon_schema_bounds() -> (u32, u32) {
+    let range = daemon_schema_range();
+    (range.writable_min, range.writable_max)
+}
+
 pub fn daemon_schema_range() -> SchemaRangeRecord {
     crate::cli::current_schema_range()
 }
 fn validate_restored_owner(config: &DaemonConfig) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if config.deployment == DeploymentKind::Container {
+    if config.seeds_builtin_release() {
         use std::os::unix::fs::MetadataExt;
+        let owner = crate::db::initialization_owner(config)?
+            .unwrap_or_else(crate::platform::unix::current_uid_gid);
         let metadata = fs::symlink_metadata(&config.paths.state_db)?;
         if !metadata.is_file()
-            || config.core_uid.map(|c| c.0) != Some(metadata.uid())
+            || (metadata.uid(), metadata.gid()) != owner
             || metadata.mode() & 0o7777 != 0o600
         {
             return Err(invalid(
@@ -2086,17 +2170,30 @@ fn validate_restored_owner(config: &DaemonConfig) -> io::Result<()> {
 }
 fn repair_restored_sidecars(config: &DaemonConfig) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if config.deployment == DeploymentKind::Container {
-        let (uid, gid) = config
-            .core_uid
-            .ok_or_else(|| invalid("Core UID required"))?;
+    if config.seeds_builtin_release() {
+        let owner = crate::db::initialization_owner(config)?;
         for tail in ["-wal", "-shm", "-journal"] {
             let path = suffix(Path::new(&config.paths.state_db), tail);
-            if path.try_exists()? {
-                if !fs::symlink_metadata(&path)?.is_file() {
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            {
+                if !metadata.is_file() {
                     return Err(invalid("database sidecar is not a regular file"));
                 }
-                crate::platform::unix::set_owner(&path, uid, gid)?;
+                if let Some((uid, gid)) = owner {
+                    crate::platform::unix::set_owner(&path, uid, gid)?;
+                } else {
+                    use std::os::unix::fs::MetadataExt;
+                    let metadata = fs::symlink_metadata(&path)?;
+                    if (metadata.uid(), metadata.gid()) != crate::platform::unix::current_uid_gid()
+                        || metadata.mode() & 0o7777 != 0o600
+                    {
+                        return Err(invalid("database sidecar owner or mode mismatch"));
+                    }
+                }
                 mode(&path, 0o600)?;
             }
         }
@@ -2104,27 +2201,34 @@ fn repair_restored_sidecars(config: &DaemonConfig) -> io::Result<()> {
     let _ = config;
     Ok(())
 }
-fn retain_backups(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
-    let root = Path::new(&config.paths.state_dir).join("backups");
-    let mut files = fs::read_dir(&root)?
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.path())
-        .collect::<Vec<_>>();
-    files.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
-    files.reverse();
-    let used = facts::load_release_promotions(connection)
+/// 與 retention 共用 [`crate::retention::prune_backups`] 的判定（不自行列舉 backups 目錄），
+/// 判定選中的檔只刪檔名出現在任何 promotion 紀錄 `backup_path` 者；沒有紀錄的檔保留但仍算已處理
+/// （走訪與 retention 在相同位置停止，不多刪較新的備份）。
+pub(crate) fn retain_backups(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+    let recorded = facts::load_release_promotions(connection)
         .map_err(store)?
         .into_iter()
         .filter_map(|p| p.backup)
-        .map(|p| Path::new(&config.paths.state_dir).join(p))
+        .filter_map(|p| Path::new(&p).file_name().map(|n| n.to_owned()))
         .collect::<BTreeSet<_>>();
-    for path in files.into_iter().skip(config.backup_keep as usize) {
-        if !used.contains(&path) {
-            fs::remove_file(path)?;
+    let mut failure = None;
+    use crate::retention::BackupOutcome;
+    crate::retention::prune_backups(connection, config, |path| {
+        if failure.is_some() {
+            return BackupOutcome::Failed;
         }
-    }
-    Ok(())
+        if !path.file_name().is_some_and(|n| recorded.contains(n)) {
+            return BackupOutcome::Declined;
+        }
+        match fs::remove_file(path) {
+            Ok(()) => BackupOutcome::Deleted,
+            Err(error) => {
+                failure = Some(error);
+                BackupOutcome::Failed
+            }
+        }
+    })?;
+    failure.map_or(Ok(()), Err)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2274,7 +2378,7 @@ pub fn allow_migration(config: &DaemonConfig, id: &str) -> io::Result<()> {
         Ok(())
     };
     #[cfg(feature = "test-support")]
-    if running_schema == 7 {
+    if running_schema == thala_store::migrate::fixture_schema_version() {
         thala_store::connection::open_for_fixture_migration_with_prelude(
             database, id, &prelude, &seed,
         )
@@ -2410,21 +2514,33 @@ pub fn doctor_entry(
     let last = facts::load_release_promotions(connection)
         .map_err(store)?
         .pop();
+    let stopped = match &last {
+        Some(p) => image_retry_stopped(connection, &p.to)?,
+        None => false,
+    };
     Ok(last.and_then(|p| match p.state {
         PromotionStateKind::RolledBack => Some(DoctorEntry {
             kind: DoctorKind::ReleaseRolledBack,
             claim: None,
             job: None,
-            detail: p.reason.unwrap_or_else(|| "release rolled back".into()),
+            detail: doctor_release_detail(p.reason, "release rolled back", stopped),
         }),
         PromotionStateKind::Refused => Some(DoctorEntry {
             kind: DoctorKind::ReleaseIncompatible,
             claim: None,
             job: None,
-            detail: p.reason.unwrap_or_else(|| "release refused".into()),
+            detail: doctor_release_detail(p.reason, "release refused", stopped),
         }),
         _ => None,
     }))
+}
+
+fn doctor_release_detail(reason: Option<String>, fallback: &str, stopped: bool) -> String {
+    let mut detail = reason.unwrap_or_else(|| fallback.into());
+    if stopped {
+        detail.push_str("；daemon 已停止自動重試同一 image 的採用；請退回舊版（rollback-image 或 rollback-runtime），或排除原因後執行 thala release adopt-image 明確重試");
+    }
+    detail
 }
 
 /// Simulated image identities use the production adoption decision and promotion driver.
@@ -2437,7 +2553,18 @@ pub fn consider_fixture_image(
 ) -> io::Result<()> {
     write::record_release_manifest(connection, builtin).map_err(store)?;
     write::record_image_builtin_release(connection, &image, &builtin.release).map_err(store)?;
-    consider_image(connection, config, builtin, image)
+    consider_image(connection, config, builtin, image, false)
+}
+
+/// 以測試 image 身分模擬明確的採用請求。
+#[cfg(feature = "test-support")]
+pub fn consider_fixture_image_explicit(
+    connection: &Connection,
+    config: &DaemonConfig,
+    builtin: &ReleaseManifestRecord,
+    image: BuildId,
+) -> io::Result<()> {
+    consider_image(connection, config, builtin, image, true)
 }
 
 #[cfg(test)]
@@ -2446,6 +2573,60 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::path::Path;
+
+    #[test]
+    fn daemon_schema_bounds_follow_registered_range() {
+        let range = crate::cli::current_schema_range();
+        assert_eq!(
+            super::daemon_schema_bounds(),
+            (range.writable_min, range.writable_max)
+        );
+        let latest = thala_store::migrate::MIGRATIONS.last().unwrap().0;
+        // daemon 的 dev-dependency 會啟用 store 的 test-support，不能用 daemon 自身的 cfg! 判斷。
+        let expected = thala_store::migrate::registered_migrations()
+            .last()
+            .unwrap()
+            .0;
+        assert!(expected == latest || expected == thala_store::migrate::fixture_schema_version());
+        assert_eq!(super::daemon_schema_bounds(), (5, expected));
+    }
+
+    #[test]
+    fn latest_builtin_manifest_is_compatible_with_runtime_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = fixture_config(directory.path().to_str().unwrap());
+        let connection =
+            thala_store::connection::open_path(std::path::Path::new(&config.paths.state_db))
+                .unwrap();
+        let mut manifest = ReleaseManifestRecord {
+            format_version: 1,
+            release: ReleaseId("builtin".into()),
+            source_tree: Some(BuildId(Digest::of(b"source"))),
+            binary_sha256: Digest::of(&"builtin"),
+            schema_version: thala_store::migrate::MIGRATIONS.last().unwrap().0,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        let facts = runtime_facts(&connection, &config).unwrap();
+        assert_eq!(
+            release_compat(&manifest, &facts),
+            ReleaseCompatVerdict::HotSwitch
+        );
+        manifest.schema_version = facts.daemon_schema_max + 1;
+        assert_eq!(
+            release_compat(&manifest, &facts),
+            ReleaseCompatVerdict::RequiresImageUpgrade(vec![
+                ReleaseIncompatReason::SchemaBeyondDaemonRange {
+                    release: manifest.schema_version,
+                    daemon_max: facts.daemon_schema_max,
+                },
+            ])
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -2648,6 +2829,309 @@ mod tests {
         serde_json::from_value(serde_json::json!({"paths":{"state_dir":root,"state_db":format!("{root}/state.db"),"runtime_root":root,"worktree_root":root,"isolation_root":root,"job_home_root":root,"skill_mount_root":root,"skills_root":root,"skill_cache_root":root,"credential_source_home":root,"monitor_endpoint":root},"repo_dir":root,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":1,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":1,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{}})).unwrap()
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_restored_files_require_safe_identity_and_type() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        let db = Path::new(&config.paths.state_db);
+        fs::write(db, b"fixture").unwrap();
+        fs::set_permissions(db, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(validate_restored_owner(&config).is_err());
+        fs::set_permissions(db, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(validate_restored_owner(&config).is_ok());
+        let sidecar = suffix(db, "-wal");
+        fs::write(&sidecar, b"fixture").unwrap();
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(repair_restored_sidecars(&config).is_err());
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(repair_restored_sidecars(&config).is_ok());
+        fs::remove_file(&sidecar).unwrap();
+        symlink(db, &sidecar).unwrap();
+        assert!(repair_restored_sidecars(&config).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_manifest_and_lock_enforce_owner_and_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        config.paths.release_root = directory.path().to_string_lossy().into_owned();
+        let fixture = directory.path().join("fixture");
+        fs::write(&fixture, b"fixture binary").unwrap();
+        let digest = sha256(&fixture).unwrap();
+        let id = ReleaseId(digest.to_string()[..16].into());
+        let release = release_dir(&config, &id).unwrap();
+        fs::create_dir(&release).unwrap();
+        let record = ReleaseManifestRecord {
+            format_version: 1,
+            release: id.clone(),
+            source_tree: None,
+            binary_sha256: digest,
+            schema_version: 5,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        let binary = release.join("thala-core");
+        let manifest_path = release.join("manifest.json");
+        fs::write(&binary, b"fixture binary").unwrap();
+        fs::write(&manifest_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::set_permissions(&release, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(manifest(&config, &id).is_ok());
+        for path in [&release, &manifest_path] {
+            let original = fs::metadata(path).unwrap().permissions();
+            let mut writable = original.clone();
+            writable.set_mode(original.mode() | 0o200);
+            fs::set_permissions(path, writable).unwrap();
+            assert!(manifest(&config, &id).is_err());
+            fs::set_permissions(path, original).unwrap();
+        }
+        assert!(core_lock_free(&config).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_runtime_measures_execution_uid() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        let pid = std::process::id();
+        let digest = sha256(&PathBuf::from(format!("/proc/{pid}/exe"))).unwrap();
+        let record = ReleaseManifestRecord {
+            format_version: 1,
+            release: ReleaseId(digest.to_string()[..16].into()),
+            source_tree: None,
+            binary_sha256: digest,
+            schema_version: 5,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        let runtime = serde_json::json!({"pid": pid, "process_start_time": crate::platform::process_start_time(pid).unwrap(), "build": null});
+        assert!(runtime_matches(&config, &runtime, &record));
+        let mut wrong = record.clone();
+        wrong.binary_sha256 = Digest::of(b"wrong");
+        assert!(!runtime_matches(&config, &runtime, &wrong));
+    }
+
+    // 僅在主機第 14 步及 CI 確認專屬 UID/GID 後執行。
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "需要 root 與已確認專屬的 CI UID/GID 23003"]
+    fn managed_local_runtime_measures_isolated_core_uid() {
+        use std::os::unix::process::CommandExt;
+        assert!(crate::platform::unix::is_root());
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        config.core_uid = Some((23003, 23003));
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (23001, 23004));
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .uid(23003)
+            .gid(23003)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let digest = sha256(Path::new("/bin/sleep")).unwrap();
+        let record = ReleaseManifestRecord {
+            format_version: 1,
+            release: ReleaseId(digest.to_string()[..16].into()),
+            source_tree: None,
+            binary_sha256: digest,
+            schema_version: 5,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        let runtime = serde_json::json!({"pid": pid, "process_start_time": crate::platform::process_start_time(pid).unwrap(), "build": null});
+        let matches = runtime_matches(&config, &runtime, &record);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches);
+    }
+
+    // 僅在主機第 14 步及 CI 確認專屬 UID/GID 後執行。
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "需要 root 與已確認專屬的 CI UID/GID 23003"]
+    fn managed_local_rejects_wrong_file_owners() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(crate::platform::unix::is_root());
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        config.paths.release_root = directory.path().to_string_lossy().into_owned();
+        let fixture = directory.path().join("fixture");
+        fs::write(&fixture, b"fixture binary").unwrap();
+        let digest = sha256(&fixture).unwrap();
+        let id = ReleaseId(digest.to_string()[..16].into());
+        let release = release_dir(&config, &id).unwrap();
+        fs::create_dir(&release).unwrap();
+        let record = ReleaseManifestRecord {
+            format_version: 1,
+            release: id.clone(),
+            source_tree: None,
+            binary_sha256: digest,
+            schema_version: 5,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        let binary = release.join("thala-core");
+        let manifest_path = release.join("manifest.json");
+        fs::write(&binary, b"fixture binary").unwrap();
+        fs::write(&manifest_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::set_permissions(&release, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(manifest(&config, &id).is_ok());
+        for path in [&release, &manifest_path, &binary] {
+            crate::platform::unix::set_owner(path, 23003, 23003).unwrap();
+            assert!(manifest(&config, &id).is_err());
+            crate::platform::unix::set_owner(path, 0, 0).unwrap();
+            assert!(manifest(&config, &id).is_ok());
+        }
+        let db = Path::new(&config.paths.state_db);
+        let sidecar = suffix(db, "-wal");
+        let lock = directory.path().join("core.lock");
+        for path in [db, sidecar.as_path(), lock.as_path()] {
+            fs::write(path, b"fixture").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(validate_restored_owner(&config).is_ok());
+        assert!(repair_restored_sidecars(&config).is_ok());
+        assert!(core_lock_free(&config).unwrap());
+        for path in [db, sidecar.as_path(), lock.as_path()] {
+            crate::platform::unix::set_owner(path, 23003, 23003).unwrap();
+            if path == db {
+                assert!(validate_restored_owner(&config).is_err());
+            } else if path == sidecar {
+                assert!(repair_restored_sidecars(&config).is_err());
+            } else {
+                assert!(core_lock_free(&config).is_err());
+            }
+            crate::platform::unix::set_owner(path, 0, 0).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_rejects_dangling_restored_sidecar() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        let sidecar = suffix(Path::new(&config.paths.state_db), "-wal");
+        std::os::unix::fs::symlink(directory.path().join("missing"), sidecar).unwrap();
+        assert!(repair_restored_sidecars(&config).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_requires_a_compatible_current_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        assert!(!current_compatible(&config));
+        let mut command = Command::new("unused");
+        assert!(prepare_core(&config, &mut command).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_startup_preserves_pending_promotion_without_probe_uid() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.paths.release_root = directory.path().to_string_lossy().into_owned();
+        config.managed_release = true;
+        config.release_probe_uid = None;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        release_row(&connection, "to", 6);
+        create_promotion(
+            &connection,
+            &config,
+            PromotionId("resume".into()),
+            ReleaseId("to".into()),
+            Digest::of(b"fixture"),
+            "fixture".into(),
+        )
+        .unwrap();
+        startup(&config, &connection).unwrap();
+        assert!(owns_core(&connection).unwrap());
+        config.deployment = DeploymentKind::Container;
+        assert!(startup(&config, &connection)
+            .unwrap_err()
+            .to_string()
+            .contains("release_probe_uid required"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_core_command_uses_execution_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("identity");
+        fs::write(&executable, "#!/bin/sh\n/usr/bin/id -u\n/usr/bin/id -g\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        let run = |config: &DaemonConfig| {
+            let output = core_command(config, Path::new("fixture"), &executable)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let current = crate::platform::unix::current_uid_gid();
+        assert_eq!(run(&config), format!("{}\n{}\n", current.0, current.1));
+    }
+
+    // CI root-mode 先建立專屬帳號；主機第 14 步須先確認 UID 與 GID 專屬。
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "需要 root 與已確認專屬的 CI Core UID/GID 23003"]
+    fn managed_local_core_command_uses_isolated_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(crate::platform::unix::is_root());
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let executable = directory.path().join("identity");
+        fs::write(&executable, "#!/bin/sh\n/usr/bin/id -u\n/usr/bin/id -g\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        config.core_uid = Some((23003, 23003));
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (23001, 23004));
+        let output = core_command(&config, Path::new("fixture"), &executable)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "23003\n23003\n");
+    }
+
     #[cfg(unix)]
     #[test]
     fn c8_d_core_lock_probe_refuses_symlink_and_nonregular_files() {
@@ -2744,7 +3228,10 @@ mod tests {
         drop(lock);
         let connection = thala_store::connection::open_read_only(&db)
             .expect("finished restore must release its lock before reopening the DB");
-        assert_eq!(counts(&connection).unwrap().0, 6);
+        assert_eq!(
+            counts(&connection).unwrap().0,
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
+        );
         drop(inherited);
     }
 
@@ -2807,6 +3294,38 @@ mod tests {
         assert!(open_source(root, &root.join("safe/core")).is_ok());
         fs::hard_link(root.join("safe/core"), root.join("hard")).unwrap();
         assert!(open_source(root, &root.join("safe/core")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a2builtin_install_builtin_source_follows_program_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_str().unwrap();
+        let mut config = fixture_config(root);
+        config.paths.program_root = format!("{root}/prog");
+        let request = |source: String| ReleaseRequestRecord {
+            kind: ReleaseRequestKind::Install,
+            release: None,
+            source_path: Some(source),
+            expect_source_tree: None,
+            approved_sha256: None,
+            origin: "fixture".into(),
+            requested_seq: Seq(1),
+        };
+        // 以 <program_root>/bin/thala-core 為來源：走 builtin 路徑，不要求 --expect-source-tree。
+        let error = install(&config, &request(format!("{root}/prog/bin/thala-core"))).unwrap_err();
+        let text = error.to_string();
+        assert!(!text.contains("--expect-source-tree"), "{text}");
+        assert!(
+            text.contains("prog/builtin-release/manifest.json"),
+            "{text}"
+        );
+        // 寫死的 /opt/thala 不再被視為 builtin。
+        let error = install(&config, &request("/opt/thala/bin/thala-core".into())).unwrap_err();
+        assert!(
+            error.to_string().contains("--expect-source-tree"),
+            "{error}"
+        );
     }
 
     fn fixture_config(root: &str) -> DaemonConfig {
@@ -2895,13 +3414,15 @@ mod tests {
 
     #[test]
     fn migration_guard_binds_promotion_from_and_to_schema() {
+        let fixture = thala_store::migrate::fixture_schema_version();
+        let latest = thala_store::migrate::MIGRATIONS.last().unwrap().0;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_str().unwrap();
         let config = fixture_config(root);
         let connection =
             thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
-        release_row(&connection, "from-5", 6);
-        release_row(&connection, "to-6", 7);
+        release_row(&connection, "from-5", latest);
+        release_row(&connection, "to-6", fixture);
         release_row(&connection, "from-4", 5);
         switched_promotion(
             &connection,
@@ -2930,42 +3451,54 @@ mod tests {
         )
         .unwrap();
 
-        // Schema 6→7 is already Switched. An old Core whose schema equals the live database
+        // Schema latest→fixture is already Switched. An old Core whose schema equals the live database
         // must still be rejected; equality with the running binary is not the target binding.
-        assert_needs_migration(migration_guard(&connection, &config, "promo-5", 6), 6, 7);
+        assert_needs_migration(
+            migration_guard(&connection, &config, "promo-5", latest),
+            latest,
+            fixture,
+        );
         assert_eq!(
             connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            latest
         );
         assert_eq!(
-            migration_guard(&connection, &config, "promo-5", 7).unwrap(),
+            migration_guard(&connection, &config, "promo-5", fixture).unwrap(),
             MigrationDecision::Migrate
         );
         assert_needs_migration(
-            migration_guard(&connection, &config, "promo-bad-from", 7),
-            6,
-            7,
+            migration_guard(&connection, &config, "promo-bad-from", fixture),
+            latest,
+            fixture,
         );
 
-        connection.pragma_update(None, "user_version", 7).unwrap();
-        assert_needs_migration(migration_guard(&connection, &config, "promo-5", 6), 7, 7);
+        connection
+            .pragma_update(None, "user_version", fixture)
+            .unwrap();
+        assert_needs_migration(
+            migration_guard(&connection, &config, "promo-5", latest),
+            fixture,
+            fixture,
+        );
         assert_eq!(
-            migration_guard(&connection, &config, "promo-5", 7).unwrap(),
+            migration_guard(&connection, &config, "promo-5", fixture).unwrap(),
             MigrationDecision::AlreadyAtTarget
         );
     }
 
     #[test]
     fn migration_guard_refuses_while_trial_freeze_active() {
+        let fixture = thala_store::migrate::fixture_schema_version();
+        let latest = thala_store::migrate::MIGRATIONS.last().unwrap().0;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_str().unwrap();
         let config = fixture_config(root);
         let connection =
             thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
-        release_row(&connection, "from-5", 6);
-        release_row(&connection, "to-6", 7);
+        release_row(&connection, "from-5", latest);
+        release_row(&connection, "to-6", fixture);
         switched_promotion(
             &connection,
             &config,
@@ -2985,7 +3518,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            migration_guard(&connection, &config, "promo-5", 7).unwrap(),
+            migration_guard(&connection, &config, "promo-5", fixture).unwrap(),
             MigrationDecision::Migrate
         );
         connection
@@ -2997,12 +3530,14 @@ mod tests {
                     'cccccccccccccccccccccccccccccccccccccccc', '{}', 1, 1)",
             )
             .unwrap();
-        let error = migration_guard(&connection, &config, "promo-5", 7).unwrap_err();
+        let error = migration_guard(&connection, &config, "promo-5", fixture).unwrap_err();
         assert!(error.to_string().contains("REFUSED"), "{error}");
         // 已在目標 schema 時不是 migration，不受凍結影響。
-        connection.pragma_update(None, "user_version", 7).unwrap();
+        connection
+            .pragma_update(None, "user_version", fixture)
+            .unwrap();
         assert_eq!(
-            migration_guard(&connection, &config, "promo-5", 7).unwrap(),
+            migration_guard(&connection, &config, "promo-5", fixture).unwrap(),
             MigrationDecision::AlreadyAtTarget
         );
     }

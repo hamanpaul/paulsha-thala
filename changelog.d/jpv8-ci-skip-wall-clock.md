@@ -1,0 +1,1 @@
+- test(daemon): CI linux 工作以 `THALA_TEST_SKIP_WALL_CLOCK=1` 略過 F-JPV8 的牆鐘兩段（tick 視窗、dispatch p99）並印一行說明；預設與其他執行方式仍完整嚴格執行，門檻不變。

@@ -57,8 +57,10 @@ fn m5_fixpkg_e_umask077_commit_keeps_head_index_refs_core_readable_and_other_uid
     fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o750)).unwrap();
     let mut diagnostics = vec![];
     let mut doctor = vec![];
+    let mut preparation_config = config.clone();
+    preparation_config.persona_uids.insert(job.persona, (0, 0));
     thala_daemon::worktree::ensure_worktree_created(
-        &config,
+        &preparation_config,
         &connection,
         &job,
         &intent,
@@ -424,8 +426,10 @@ fn m5_fixpkg_e_core_created_ship_objects_are_readable_by_gate_uid() {
     fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o750)).unwrap();
     let mut diagnostics = vec![];
     let mut doctor = vec![];
+    let mut preparation_config = config.clone();
+    preparation_config.persona_uids.insert(job.persona, (0, 0));
     thala_daemon::worktree::ensure_worktree_created(
-        &config,
+        &preparation_config,
         &connection,
         &job,
         &intent,

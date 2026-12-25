@@ -54,7 +54,27 @@ pub fn lock_blockers(
     connection: &Connection,
     host_egress: Option<&Path>,
 ) -> Vec<String> {
-    lock_blockers_and_disclosures(out_dir, freeze, report, now, connection, host_egress).0
+    let services = crate::config::container_default_service_uids();
+    let attribution = EgressServiceRecord {
+        service_uids: &services,
+        judgment_uid: crate::config::CONTAINER_JUDGMENT_UID.0,
+    };
+    lock_blockers_and_disclosures(
+        out_dir,
+        freeze,
+        report,
+        now,
+        connection,
+        host_egress,
+        &attribution,
+    )
+    .0
+}
+
+/// 外連歸因設定：服務帳號 UID 集合與判斷服務 UID（正式路徑取自 `DaemonConfig`，與 egress 摘要同源）。
+pub struct EgressServiceRecord<'a> {
+    pub service_uids: &'a std::collections::BTreeSet<u32>,
+    pub judgment_uid: u32,
 }
 
 /// 與 [`lock_blockers`] 相同，另回傳 (t) 的外連揭露行（M5 出關整合修正包 P8a，owner R84）：job 與容器層的
@@ -66,6 +86,7 @@ pub fn lock_blockers_and_disclosures(
     now: u64,
     connection: &Connection,
     host_egress: Option<&Path>,
+    attribution: &EgressServiceRecord<'_>,
 ) -> (Vec<String>, Vec<String>) {
     fill_rc_subset(out_dir, report);
     let mut blockers = finalize_blockers(report, freeze, now);
@@ -82,6 +103,7 @@ pub fn lock_blockers_and_disclosures(
             host_egress,
             &report.parallel_windows,
             &mut disclosures,
+            attribution,
         ) {
             Ok(lines) => blockers.extend(lines),
             Err(_) => {
@@ -346,6 +368,7 @@ pub(crate) fn trial_jobs(
 }
 
 /// (q)(t) 的試跑證據。`disclosures` 收 R84 的外連揭露行（只記錄、揭露，不擋定稿）。
+#[allow(clippy::too_many_arguments)]
 fn trial_evidence_blockers(
     out: &Path,
     freeze: &MeasurementFreezeRecord,
@@ -354,6 +377,7 @@ fn trial_evidence_blockers(
     host_dir: Option<&Path>,
     parallel_windows: &[ParallelWindowView],
     disclosures: &mut Vec<String>,
+    attribution: &EgressServiceRecord<'_>,
 ) -> Result<Vec<String>, StoreError> {
     let Some((active, installed)) = facts::load_active_measurement_freeze(connection)? else {
         return Ok(evidence_unavailable());
@@ -457,18 +481,27 @@ fn trial_evidence_blockers(
                         && r.hosts.is_empty()
                         && r.ips.is_empty() =>
                 {
-                    trial_sampler::gate_egress_verdict(connection, &job.job, (start, end), &events)?
+                    trial_sampler::gate_egress_verdict_with_services(
+                        connection,
+                        &job.job,
+                        (start, end),
+                        &events,
+                        attribution.service_uids,
+                    )?
                 }
-                Some(r) if job.agent_model.harness != "local" => trial_sampler::job_egress_verdict(
-                    connection,
-                    &job.job,
-                    (start, end),
-                    &events,
-                    &r.hosts,
-                    &r.ips,
-                    &proxy_events,
-                    &provider_hosts,
-                )?,
+                Some(r) if job.agent_model.harness != "local" => {
+                    trial_sampler::job_egress_verdict_with_services(
+                        connection,
+                        &job.job,
+                        (start, end),
+                        &events,
+                        &r.hosts,
+                        &r.ips,
+                        &proxy_events,
+                        &provider_hosts,
+                        attribution.service_uids,
+                    )?
+                }
                 _ => EgressVerdict::NoHostEvidence,
             }
         } else {
@@ -508,15 +541,16 @@ fn trial_evidence_blockers(
     if !required.is_subset(&evidenced_routes) {
         blockers.push("(q) F-EGR9 missing Clean trial harness evidence".into());
     }
-    let mut container = trial_sampler::container_egress_verdict(
+    let mut container = trial_sampler::container_egress_verdict_with_services(
         connection,
         (window[0], window[1]),
         &events,
         &proxy_events,
         &provider_hosts,
         &daemon_hosts,
-        23013,
+        attribution.judgment_uid,
         &windows,
+        attribution.service_uids,
     )?;
     if container.is_empty() {
         container.push(EgressVerdict::Clean);

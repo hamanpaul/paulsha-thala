@@ -912,6 +912,41 @@ fn s11_6_same_uid_ship_required_gate_evidence_not_accepted() {
     assert_eq!(isolation, "same_uid_opt_in");
 }
 
+// owner 2026-12-23 Q53：受管的同 UID 直接部署採信 ship_required gate 的證據，與容器部署相同。
+// 其他同 UID 模式由上面的 s11_6_same_uid_ship_required_gate_evidence_not_accepted 把關。
+#[test]
+fn managed_same_uid_accepts_ship_required_gate_evidence() {
+    for (name, exit_code) in [("q53-ship-gate-pass", 0), ("q53-ship-gate-fail", 1)] {
+        let mut fixture = common::harvest::CoreHarvestFixture::ship_required_gate(name);
+        fixture.config.managed_release = true;
+        fixture.update_terminal(|terminal| terminal.exit_code = Some(exit_code));
+        common::wp10_harvest::confirm_synthetic_exit(&fixture);
+        let diagnostics = common::wp10_core::collect_with_real_core_capturing_stderr(&fixture);
+        let evidence = fixture.evidence().expect("ship-required gate evidence");
+        assert_eq!(
+            matches!(
+                evidence.verdict,
+                thala_domain::evidence::EvidenceVerdict::Pass
+            ),
+            exit_code == 0
+        );
+        assert!(evidence.accepted, "{name}: {diagnostics}");
+        assert!(
+            !diagnostics.contains("NotAccepted"),
+            "{name}: {diagnostics}"
+        );
+        let isolation: String = fixture
+            .connection
+            .query_row(
+                "SELECT isolation FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("isolation is persisted");
+        assert_eq!(isolation, "same_uid_opt_in", "{name}：隔離等級照實記錄");
+    }
+}
+
 #[test]
 fn c8_unreadable_job_has_no_manual_release_and_exits_only_mechanically_core_half() {
     let fixture = common::harvest::CoreHarvestFixture::reviewer("c8-unconfirmed-core");

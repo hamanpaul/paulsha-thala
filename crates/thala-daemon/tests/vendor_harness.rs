@@ -39,6 +39,13 @@ impl BuildScriptFixture {
         for name in ["build.sh", "versions.env"] {
             std::fs::copy(repo_root().join("docker").join(name), docker_dir.join(name)).unwrap();
         }
+        let contract = repo.join("scripts/container/thala-ctl.d");
+        std::fs::create_dir_all(&contract).unwrap();
+        std::fs::copy(
+            repo_root().join("scripts/container/thala-ctl.d/image-contract.py"),
+            contract.join("image-contract.py"),
+        )
+        .unwrap();
         let git = |args: &[&str]| {
             let output = Command::new("git")
                 .env("HOME", temp.path())
@@ -63,6 +70,19 @@ impl BuildScriptFixture {
         std::fs::write(
             &docker,
             r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in type=local,dest=*) dest="${arg#type=local,dest=}"; printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}' > "$dest/build-info.json"; exit 0;; esac
+done
+case "$1" in
+  image) printf '%s\n' '{"thala.daemon-protocol":"1","thala.monitor-wire":"3","thala.schema-range":"5..=6"}'; exit 0;;
+  run) case "$*" in *--build-info*) printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}';; *) printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_version":6}';; esac; exit 0;;
+  tag) exit 0;;
+esac
+previous=""
+for arg in "$@"; do
+  if [ "$previous" = --iidfile ]; then printf 'sha256:fixture\n' > "$arg"; fi
+  previous="$arg"
+done
 printf '%s\n' "$@" > "$VENDOR_TEST_DOCKER_ARGS"
 for argument in "$@"; do
   case "$argument" in
@@ -250,7 +270,7 @@ fn run_pi_wrapper_output(home: &Path, extra_env: &[(&str, &str)]) -> Output {
     .unwrap();
     let wrapper =
         std::fs::read_to_string(repo_root().join("docker/harness/pi-wrapper.sh")).unwrap();
-    let exec_line = "exec /opt/node/bin/node /opt/harness/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js \"$@\"";
+    let exec_line = "exec \"${harness_root%/*}/node/bin/node\" \"$harness_root/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js\" \"$@\"";
     assert!(wrapper.contains(exec_line));
     let patched = temp.join("pi-wrapper.sh");
     // The probe was just written by this process. Exec'ing it directly fails with ETXTBSY

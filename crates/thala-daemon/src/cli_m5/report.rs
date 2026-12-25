@@ -111,6 +111,7 @@ pub(crate) fn run(
             installed_at,
             args.out.as_deref(),
             args.host_egress.as_deref(),
+            config,
         );
     }
     if args.bypass_audit {
@@ -374,6 +375,10 @@ pub(crate) fn run(
             now,
             &connection,
             args.host_egress.as_deref(),
+            &finalize::EgressServiceRecord {
+                service_uids: &config.service_uid_set(),
+                judgment_uid: config.egress_judgment_uid(),
+            },
         );
         report.blockers = blockers;
         report.finalizable = report.blockers.is_empty();

@@ -9,6 +9,7 @@ ARG RUST_VERSION=1.96.1
 ARG RUST_DIGEST=sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
 ARG NODE_VERSION=22.20.0
 ARG NODE_LINUX_X64_SHA256=00bbd05e306ea68b6e13e17360d0e2f680b493ef95f2fea1c4296ff7437530bc
+ARG NODE_LINUX_ARM64_SHA256=06907b9c088ce62305bc1530e5c1ae1510245114645768f7750c349c5b6fe667
 ARG CODEX_VERSION=0.162.1
 ARG CLAUDE_VERSION=2.1.300
 ARG AGY_VERSION=1.4.3
@@ -16,6 +17,7 @@ ARG PI_VERSION=1.3.0
 ARG COPILOT_VERSION=1.0.92
 ARG GH_VERSION=2.101.0
 ARG GH_LINUX_AMD64_SHA256=9bca2d1c16825f109907a23307628a2f0698fbf99662b73a5cf0b020293072b8
+ARG GH_LINUX_ARM64_SHA256=b57e8063f18862647c9d22727c32e9da1b963f8bf9db648fe123a6975695640f
 ARG GIT_MIN_VERSION=2.38
 ARG THALA_BUILD_SOURCE_TREE=unknown
 ARG THALA_FAKE_HARNESSES=0
@@ -63,11 +65,41 @@ RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --l
 # M5 fake-mode freeze generator (WP17); copied into ci-test only.
 RUN cargo build --release --locked -p thala-testkit --bin thala-m5-fake-freeze --bin thala-m5-t0-fixture
 
+FROM builder AS release-info-source
+RUN /workspace/target/release/thala-daemon --build-info > /build-info.json
+FROM scratch AS release-build-info
+COPY --from=release-info-source /build-info.json /build-info.json
+
+FROM test-builder AS test-info-source
+RUN /workspace/target/test-support/release/thala-daemon --build-info > /build-info.json
+FROM scratch AS test-build-info
+COPY --from=test-info-source /build-info.json /build-info.json
+
+FROM rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS replacement-builder
+ARG THALA_BUILD_SOURCE_TREE
+WORKDIR /workspace
+COPY . .
+ENV CARGO_TARGET_DIR=/workspace/target/replacement-install
+RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --locked \
+      -p thala-daemon --features replacement-install --bin thala-installer
+
+FROM replacement-builder AS replacement-installer-source
+RUN set -eu; mkdir -p /out; \
+    install -m 0555 /workspace/target/replacement-install/release/thala-installer /out/thala-installer; \
+    digest="$(sha256sum /out/thala-installer)"; digest="${digest%% *}"; \
+    info="$(/out/thala-installer --build-info)"; \
+    printf '{"format_version":1,"binary":"thala-installer","binary_sha256":"%s","build_info":%s}\n' "$digest" "$info" > /out/manifest.json
+
+FROM scratch AS replacement-installer
+COPY --from=replacement-installer-source /out/ /
+
 FROM ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST} AS runtime-base
+ARG TARGETARCH
 ARG UBUNTU_SNAPSHOT
 ARG CA_CERTIFICATES_VERSION
 ARG NODE_VERSION
 ARG NODE_LINUX_X64_SHA256
+ARG NODE_LINUX_ARM64_SHA256
 ARG RUST_VERSION
 ARG CODEX_VERSION
 ARG CLAUDE_VERSION
@@ -76,31 +108,26 @@ ARG PI_VERSION
 ARG COPILOT_VERSION
 ARG GH_VERSION
 ARG GIT_MIN_VERSION
-ARG THALA_BUILD_SOURCE_TREE
 ARG THALA_FAKE_HARNESSES
 ARG THALA_TEST_SUPPORT
-LABEL org.opencontainers.image.revision="${THALA_BUILD_SOURCE_TREE}" \
-      thala.flavor="unset" \
-      thala.daemon-protocol="2" \
-      thala.schema-range="5..=5" \
-      thala.control-evidence="m5-control-2" \
-      thala.monitor-wire="2"
+LABEL thala.flavor="unset" \
+      thala.control-evidence="m5-control-2"
 ENV PATH=/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     RUSTUP_HOME=/opt/rust/rustup \
-    CARGO_HOME=/opt/rust/cargo \
-    THALA_BUILD_SOURCE_TREE=${THALA_BUILD_SOURCE_TREE}
+    CARGO_HOME=/opt/rust/cargo
 # Bootstrap HTTPS trust from the digest-locked Rust builder image. Every apt
 # request, including the CA package, then uses the pinned Ubuntu snapshot.
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 RUN set -eux; \
-    sed -i "s|http://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|http://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" /etc/apt/sources.list.d/ubuntu.sources; \
+    sed -i "s|http://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|http://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|http://ports.ubuntu.com/ubuntu-ports/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://ports.ubuntu.com/ubuntu-ports/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" /etc/apt/sources.list.d/ubuntu.sources; \
     printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99snapshot; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "ca-certificates=${CA_CERTIFICATES_VERSION}" coreutils curl gcc git libc-bin libc6-dev passwd pkg-config procps python3 rsync tini util-linux xz-utils; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /opt/node /opt/rust /opt/thala/bin /opt/harness/bin /opt/harness/libexec /usr/share/thala/harness /etc/thala /state /git /claim /releases /skills /run/thala /run/thala-cred-src; \
-    curl --fail --location --silent --show-error "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" --output /tmp/node.tar.xz; \
-    printf '%s  %s\n' "$NODE_LINUX_X64_SHA256" /tmp/node.tar.xz | sha256sum --check --status; \
+    case "$TARGETARCH" in amd64) node_arch=x64; node_sha="$NODE_LINUX_X64_SHA256" ;; arm64) node_arch=arm64; node_sha="$NODE_LINUX_ARM64_SHA256" ;; *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; esac; \
+    curl --fail --location --silent --show-error "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" --output /tmp/node.tar.xz; \
+    printf '%s  %s\n' "$node_sha" /tmp/node.tar.xz | sha256sum --check --status; \
     tar -xJf /tmp/node.tar.xz --strip-components=1 -C /opt/node; \
     rm /tmp/node.tar.xz; \
     ln -s /opt/node/bin/node /usr/bin/node; \
@@ -109,6 +136,9 @@ RUN set -eux; \
     git_version="$(git --version | sed -E 's/^git version ([0-9]+\.[0-9]+).*/\1/')"; \
     git_major="${git_version%%.*}"; git_minor="${git_version#*.}"; \
     if [ "$git_major" -lt 2 ] || { [ "$git_major" -eq 2 ] && [ "$git_minor" -lt "${GIT_MIN_VERSION#*.}" ]; }; then echo "git >= ${GIT_MIN_VERSION} required, got ${git_version}" >&2; exit 1; fi
+ARG THALA_BUILD_SOURCE_TREE
+LABEL org.opencontainers.image.revision="${THALA_BUILD_SOURCE_TREE}"
+ENV THALA_BUILD_SOURCE_TREE=${THALA_BUILD_SOURCE_TREE}
 COPY --from=builder /usr/local/rustup /opt/rust/rustup
 COPY --from=builder /usr/local/cargo /opt/rust/cargo
 # Shared by prod, ci-release and ci-test; root-owned and read-only for every job UID.
@@ -120,6 +150,7 @@ COPY --chown=0:0 --chmod=0444 docker/codex/requirements.toml /etc/codex/requirem
 # claude CLI 的 managed settings（Linux 最高優先序）：關閉遙測等非必要外連（M5 出關 P6 F2）。
 COPY --chown=0:0 --chmod=0444 docker/claude/managed-settings.json /etc/claude-code/managed-settings.json
 COPY docker/generate-default-config.py /usr/share/thala/generate-default-config.py
+COPY config/scheduling.json /usr/share/thala/scheduling.json
 COPY docker/generate-harness-versions.py /usr/share/thala/generate-harness-versions.py
 COPY docker/generate-ci-harness-wrappers.py /usr/share/thala/generate-ci-harness-wrappers.py
 COPY docker/ci-fake-gh /usr/share/thala/ci-fake-gh
@@ -141,15 +172,30 @@ import sys
 root = pathlib.Path(sys.argv[1])
 binary = root / 'bin/thala-core'
 info = json.loads(subprocess.check_output([str(binary), '--build-info']))
-# 內建 release 的 schema 必須等於一般初始化（thala_store MIGRATIONS）建出的 DB 版本，daemon 才判 HotSwitch。
-# test-support 的 thala-core 自報值另含 fixture 7，不能直接沿用；m5_dockerfile_lint 會比對本常數與 MIGRATIONS。
-# M4 時寫成常數 5、M5 加 0006 後漏改，容器 daemon 因而判 SchemaOlderThanDb 拒絕啟動。
-SCHEMA_VERSION = 6
+# 正式 migration 目標由同一 image 的 daemon 契約提供。
+try:
+    contract = json.loads(subprocess.check_output([str(root / 'bin/thala-daemon'), '--build-info']))['schema_contract']
+    schema_range = contract['range']
+    target = contract['migration_target']
+    fields = ('readable_min', 'readable_max', 'writable_min', 'writable_max', 'migrates_to')
+    if not isinstance(contract, dict) or set(contract) != {'range', 'migration_target'} or not isinstance(schema_range, dict) or set(schema_range) != set(fields):
+        raise ValueError('schema_contract 欄位格式錯誤')
+    if type(target) is not int or any(type(schema_range[k]) is not int for k in fields[:-1]) or (schema_range['migrates_to'] is not None and type(schema_range['migrates_to']) is not int):
+        raise ValueError('schema_contract 版本格式錯誤')
+    versions = [target] + [schema_range[k] for k in fields if schema_range[k] is not None]
+    if any(value < 0 or value > (1 << 32) - 1 for value in versions):
+        raise ValueError('schema_contract 版本超出 u32 範圍')
+    if schema_range['readable_min'] > schema_range['readable_max'] or schema_range['writable_min'] > schema_range['writable_max']:
+        raise ValueError('schema_contract 範圍格式錯誤')
+    if not schema_range['writable_min'] <= target <= schema_range['writable_max']:
+        raise ValueError('migration_target 不在 writable 範圍內')
+except (KeyError, TypeError, ValueError, subprocess.CalledProcessError, OSError) as error:
+    raise SystemExit(f'thala-daemon schema_contract 無效：{error}')
 released = json.loads(subprocess.check_output([str(binary), '--release-manifest']))
-if info['build_flavor'] == 'release' and released['schema_version'] != SCHEMA_VERSION:
-    raise SystemExit(f"builtin release SCHEMA_VERSION={SCHEMA_VERSION} 與 thala-core --release-manifest 的 {released['schema_version']} 不符")
-if released['schema_version'] < SCHEMA_VERSION:
-    raise SystemExit(f"thala-core --release-manifest schema {released['schema_version']} 低於 SCHEMA_VERSION={SCHEMA_VERSION}")
+if info['build_flavor'] == 'release' and released['schema_version'] != target:
+    raise SystemExit(f"thala-core schema {released['schema_version']} 與 migration_target {target} 不符")
+if released['schema_version'] < target:
+    raise SystemExit(f"thala-core schema {released['schema_version']} 低於 migration_target {target}")
 digest = hashlib.sha256(binary.read_bytes()).hexdigest()
 source = info['source_tree']
 # M2 BuildId::of_candidate(Git { tree, .. }) hashes canonical JSON ["git-tree", tree].
@@ -163,8 +209,8 @@ else:
 # M4 spec sections 4.6/9.2: daemon protocol is the Core protocol (1), independently
 # of the CLI/monitor SUPPORTED_PROTOCOL (2). These are image build constants.
 manifest = dict(format_version=1, release=digest[:16], source_tree=source_tree,
-                binary_sha256=digest, schema_version=SCHEMA_VERSION, daemon_protocol=1,
-                monitor_wire=2, envelope_format=1, terminal_contract=1,
+                binary_sha256=digest, schema_version=target, daemon_protocol=1,
+                monitor_wire=3, envelope_format=1, terminal_contract=1,
                 stage_contract=1, build_flavor=info['build_flavor'])
 for key in ('daemon_protocol', 'monitor_wire', 'envelope_format', 'terminal_contract', 'stage_contract'):
     if key in released and released[key] != manifest[key]:
@@ -214,22 +260,27 @@ RUN set -eux; \
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 CMD ["/bin/sh", "-c", "if [ -f /etc/thala/daemon.json ]; then export THALA_CONFIG=/etc/thala/daemon.json; else export THALA_CONFIG=/opt/thala/daemon.default.json; fi; thala health --quiet; status=$?; case $status in 0|2) exit 0;; *) exit 1;; esac"]
 
 FROM runtime-base AS real-harness
+ARG TARGETARCH
 RUN mkdir -p /opt/harness && printf '{"private":true}\n' > /opt/harness/package.json
 # pi is a physical wrapper (not an npm .bin symlink): it hands the granted key file to pi.
 COPY --chmod=0555 docker/harness/pi-wrapper.sh /opt/harness/bin/pi
 COPY --chmod=0555 docker/harness/copilot-wrapper.sh /opt/harness/bin/copilot
-RUN cd /opt/harness && npm install --no-save --no-audit --no-fund @openai/codex@latest @anthropic-ai/claude-code@latest @anthropic-ai/claude-code-linux-x64@latest @earendil-works/pi-coding-agent@latest @github/copilot@latest @github/copilot-linux-x64@latest && \
+RUN case "$TARGETARCH" in amd64) npm_arch=x64 ;; arm64) npm_arch=arm64 ;; *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; esac && \
+    cd /opt/harness && npm install --no-save --no-audit --no-fund @openai/codex@latest @anthropic-ai/claude-code@latest @anthropic-ai/claude-code-linux-${npm_arch}@latest @earendil-works/pi-coding-agent@latest @github/copilot@latest @github/copilot-linux-${npm_arch}@latest && \
     ln -sf ../node_modules/.bin/codex /opt/harness/bin/codex && \
     ln -sf ../node_modules/.bin/claude /opt/harness/bin/claude
 
 FROM runtime-base AS real-tools
+ARG TARGETARCH
 ARG GH_VERSION
 ARG GH_LINUX_AMD64_SHA256
+ARG GH_LINUX_ARM64_SHA256
 COPY --from=thala-vendor / /tmp/thala-vendor/
 RUN set -eux; \
-    curl --fail --location --silent --show-error "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" --output /tmp/gh.tar.gz; \
-    printf '%s  %s\n' "$GH_LINUX_AMD64_SHA256" /tmp/gh.tar.gz | sha256sum --check --status; \
-    tar -xzf /tmp/gh.tar.gz --strip-components=2 -C /usr/local/bin "gh_${GH_VERSION}_linux_amd64/bin/gh"; \
+    case "$TARGETARCH" in amd64) gh_arch=amd64; gh_sha="$GH_LINUX_AMD64_SHA256" ;; arm64) gh_arch=arm64; gh_sha="$GH_LINUX_ARM64_SHA256" ;; *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; esac; \
+    curl --fail --location --silent --show-error "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gh_arch}.tar.gz" --output /tmp/gh.tar.gz; \
+    printf '%s  %s\n' "$gh_sha" /tmp/gh.tar.gz | sha256sum --check --status; \
+    tar -xzf /tmp/gh.tar.gz --strip-components=2 -C /usr/local/bin "gh_${GH_VERSION}_linux_${gh_arch}/bin/gh"; \
     rm /tmp/gh.tar.gz; \
     chmod 0555 /usr/local/bin/gh; \
     mkdir -p /opt/harness-extra; \

@@ -17,6 +17,33 @@ thala_ctl_image_result() {
   done
 }
 
+# worktree 現場掃描可能在啟動後短暫競爭；其他錯誤立即回傳。
+thala_ctl_doctor_strict_settle() {
+  local output rc elapsed wait_time start=$SECONDS
+  local interval=${THALA_CTL_DOCTOR_SETTLE_INTERVAL:-3} limit=${THALA_CTL_DOCTOR_SETTLE_SECS:-60}
+  if [[ ! "$interval" =~ ^[0-9]+$ || ! "$limit" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' 'doctor 等待時間設定無效'
+    return 4
+  fi
+  while :; do
+    if output=$("$ctl" exec doctor --strict 2>&1); then
+      printf '%s\n' "$output"
+      return 0
+    else
+      rc=$?
+    fi
+    elapsed=$((SECONDS - start))
+    if [[ "$output" != *'無法完成 worktree 檢查'* ]] || (( elapsed >= limit )); then
+      printf '%s\n' "$output"
+      return "$rc"
+    fi
+    printf 'doctor --strict 重試：%s\n' "$output" >&2
+    wait_time=$interval
+    (( wait_time > limit - elapsed )) && wait_time=$((limit - elapsed))
+    (( wait_time > 0 )) && sleep "$wait_time"
+  done
+}
+
 # M5 §5.7 (f)：rc-subset 是「試跑凍結下的子集重跑」，清單來自 active 凍結。沒有 active 凍結時沒有清單可跑，
 # 一般（非試跑）的 image 升級／回滾不得因此失敗（M4 F-DR4）。
 # 參數是 `thala-ctl exec trial freeze status` 的輸出。只有明確回報 none 才回傳 0（略過）；
@@ -115,6 +142,7 @@ thala_ctl_mount_args() {
     --mount "type=volume,src=thala-git,dst=/git"
     --mount "type=volume,src=thala-claim,dst=/claim"
     --mount "type=volume,src=thala-releases,dst=/releases"
+    --mount "type=bind,src=${THALA_HOST_ROOT}/monitor-consumer,dst=/run/thala-consumer"
     --mount "type=bind,src=${THALA_HOST_ROOT}/skills,dst=/skills,readonly"
     --mount "type=bind,src=${THALA_HOST_ROOT}/creds,dst=/run/thala-cred-src,readonly"
     --mount "type=bind,src=${THALA_HOST_ROOT}/config,dst=/etc/thala,readonly"
@@ -122,6 +150,10 @@ thala_ctl_mount_args() {
 }
 
 thala_ctl_container_running() {
+  if thala_ctl_is_direct; then
+    thala_ctl_direct_systemctl is-active --quiet "$THALA_DIRECT_UNIT"
+    return $?
+  fi
   local state
   state="$(docker inspect --format '{{.State.Running}}' "$THALA_CONTAINER" 2>/dev/null || true)"
   [[ "$state" == "true" ]]
@@ -161,6 +193,7 @@ thala_ctl_caller_stdin_required() {
 thala_ctl_exec_user() {
   local user="$1" status=0
   shift
+  if thala_ctl_is_direct && [[ "$user" != thala-core ]]; then return 4; fi
   local -a command_args=("$@")
   local -a exec_env=()
   if [[ -n "${THALA_OP_ID:-}" ]]; then
@@ -183,6 +216,20 @@ thala_ctl_exec_user() {
     if thala_ctl_caller_stdin_required "${command_args[@]}"; then
       exec_env+=(-i)
     fi
+  fi
+  if thala_ctl_is_direct; then
+    local program_root
+    program_root="$(thala_ctl_config_value paths.program_root)" || { exec {ops_fd}<&-; return 4; }
+    local -a direct_env=("THALA_CONFIG=$THALA_DIRECT_CONFIG" "THALA_RUN_DIR=$THALA_DIRECT_RUN_DIR" "PATH=$THALA_DIRECT_RUNTIMES/current/harness/bin:$THALA_DIRECT_RUNTIMES/current/node/bin:$THALA_DIRECT_RUNTIMES/current/rust/cargo/bin:$THALA_DIRECT_RUNTIMES/current/thala/bin:/usr/local/bin:/usr/bin:/bin" "LANG=C.UTF-8" "HOME=${HOME:-}" "USER=${USER:-}")
+    [[ -z "${THALA_OP_ID:-}" ]] || direct_env+=("THALA_OP_ID=$THALA_OP_ID")
+    if thala_ctl_ops_stdin_required "$@"; then direct_env+=("THALA_OPS_LOG="); fi
+    if thala_ctl_ops_stdin_required "$@" || thala_ctl_caller_stdin_required "$@"; then
+      env -i "${direct_env[@]}" "$program_root/bin/thala" "${command_args[@]}" <&"$ops_fd" || status=$?
+    else
+      env -i "${direct_env[@]}" "$program_root/bin/thala" "${command_args[@]}" </dev/null || status=$?
+    fi
+    exec {ops_fd}<&-
+    case "$status" in 0|1|2|3|4|5) return "$status";; *) return 4;; esac
   fi
   docker exec "${exec_env[@]}" --user "$user" "$THALA_CONTAINER" sh -c '
     if [ -f /etc/thala/daemon.json ]; then
@@ -244,6 +291,14 @@ if ! declare -F thala_disk_free_bytes >/dev/null 2>&1; then
     local target="$1"
     if [[ -n "${THALA_TEST_FREE_BYTES:-}" ]]; then
       printf '%s\n' "$THALA_TEST_FREE_BYTES"
+      return 0
+    fi
+
+    if thala_ctl_is_direct; then
+      local direct_out
+      direct_out="$(df -B1 --output=avail -- "$target" 2>/dev/null | awk 'NR==2 { print $1 }')" || true
+      [[ "$direct_out" =~ ^[0-9]+$ ]] || thala_ctl_failed "無法取得路徑可用空間：$target"
+      printf '%s\n' "$direct_out"
       return 0
     fi
 
@@ -339,12 +394,26 @@ thala_ctl_disk_paths() {
     printf '%s\n' $THALA_HOST_DISK_PATHS
     return 0
   fi
+  if thala_ctl_is_direct; then
+    local key path mount
+    local -a mounts=()
+    for key in paths.state_dir repo_dir paths.runtime_root paths.release_root; do
+      path="$(thala_ctl_config_value "$key")" || return 1
+      [[ -n "$path" ]] || return 1
+      mount="$(findmnt -n -o TARGET -T "$path")" || return 1
+      [[ -n "$mount" ]] || return 1
+      mounts+=("$mount")
+    done
+    printf '%s\n' "${mounts[@]}" | awk '!seen[$0]++'
+    return
+  fi
   findmnt -n -t 9p -o TARGET 2>/dev/null || true
   docker info --format '{{.DockerRootDir}}' 2>/dev/null || true
 }
 
 thala_ctl_ack_docker_api() {
-  local config="${THALA_HOST_ROOT:-}/config/daemon.json"
+  local config
+  config="$(thala_ctl_config_path)"
   [[ -f "$config" ]] || { printf 'false\n'; return 0; }
   python3 - "$config" <<'PY'
 import json, sys
@@ -366,6 +435,42 @@ thala_ctl_cap_ok() {
 # v7 host evidence parser compatibility is independent of SQLite schema.
 thala_ctl_control_evidence_compatible() {
   [[ "$1" == m5-control-2 ]] || { printf 'REFUSED image 不支援 m5-control-2 證據契約\n' >&2; return 3; }
+}
+
+# 唯讀核對 image label 與 daemon 自報的契約；舊版例外只適用指定的 previous_image。
+thala_ctl_verify_image_contract() {
+  local image="$1" previous="${2:-}" labels info details legacy
+  if ! labels="$(docker image inspect --format '{{json .Config.Labels}}' "$image" 2>/dev/null)"; then
+    printf 'FAILED 無法讀取 image label\n' >&2; return 4
+  fi
+  if ! info="$(docker run --rm --network none --read-only --entrypoint /opt/thala/bin/thala-daemon "$image" --build-info 2>/dev/null)"; then
+    printf 'FAILED 無法讀取 image binary 契約\n' >&2; return 4
+  fi
+  if [[ -n "$previous" && "$image" == "$previous" ]] && legacy="$(python3 -I -c '
+import json, sys
+try:
+    info = json.loads(sys.argv[1])
+    if not isinstance(info, dict) or "daemon_protocol" in info or "monitor_wire" in info:
+        sys.exit(1)
+    try:
+        labels = json.loads(sys.argv[2])
+    except ValueError:
+        labels = None
+    if not isinstance(labels, dict):
+        labels = {}
+    print(" ".join(f"{key}={json.dumps(labels.get(key), ensure_ascii=True)}" for key in
+                   ("thala.daemon-protocol", "thala.monitor-wire", "thala.schema-range")))
+except (ValueError, TypeError):
+    sys.exit(1)
+' "$info" "$labels")"; then
+    printf 'WARN image %s 是 a3label-a2 之前建的舊版 image；binary 未自報協定版本，未核對協定 label：%s\n' "$image" "$legacy" >&2
+    return 0
+  fi
+  if details="$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/image-contract.py" verify "$labels" "$info" 2>&1)"; then
+    return 0
+  fi
+  printf 'REFUSED image 契約不符，未停止容器\n%s\n' "$details" >&2
+  return 3
 }
 
 # R101-F15d：upgrade-image／rollback-image 的 host 端操作紀錄（替換容器前寫入，整個操作成功才移除）。
@@ -390,4 +495,45 @@ for gate in gates:
     if gate.get("reason") == "drain" and gate.get("closed_seq") is None:
         print(gate.get("opened_seq"))
         break' "$text" || true
+}
+
+# 等待 release 收斂：參數為預期 release 與可選逾時秒數；
+# THALA_RELEASE_SETTLE_TIMEOUT 預設 300 秒，THALA_RELEASE_SETTLE_POLL 預設 2 秒。
+# 回傳 0 表示收斂，4 表示已回滾或拒絕且 current 不符，5 表示逾時。
+# 回傳前輸出 current、promotion 與 release_switch 的最後觀測結果；只讀取狀態。
+thala_ctl_wait_release_settled() {
+  local expected="${1:?}" timeout="${2:-${THALA_RELEASE_SETTLE_TIMEOUT:-300}}"
+  local poll="${THALA_RELEASE_SETTLE_POLL:-2}" start=$SECONDS release drain parsed
+  local current=unknown promotion=unknown gate=open result
+  while :; do
+    release="$(thala_ctl_exec_raw release status 2>/dev/null)" &&
+      drain="$(thala_ctl_exec_raw drain status --json 2>/dev/null)" &&
+      parsed="$(python3 -c '
+import json, sys
+try:
+    release = json.loads(sys.argv[1])
+    drain = json.loads(sys.argv[2])
+    current = release["current"]
+    promotion = release["promotion"]
+    gates = drain["gates"]
+    if (current is not None and not isinstance(current, str)) or (promotion is not None and not isinstance(promotion, str)) or not isinstance(gates, list):
+        raise ValueError()
+    opened = any(g["reason"] == "release_switch" and g["closed_seq"] is None for g in gates)
+    print(current or "none", promotion or "none", "open" if opened else "closed")
+except (ValueError, TypeError, KeyError):
+    sys.exit(1)
+' "$release" "$drain" 2>/dev/null)" && read -r current promotion gate <<< "$parsed" || { current=unknown; promotion=unknown; gate=open; }
+    result=""
+    if [[ "${current#build-}" == "${expected#build-}" && "$gate" == closed ]]; then
+      case "$promotion" in requested|waiting_drain|backed_up|switched|rolling_back|unknown) ;; *) result=0;; esac
+    elif [[ "${current#build-}" != "${expected#build-}" ]]; then
+      case "$promotion" in rolled_back|refused) result=4;; esac
+    fi
+    if [[ -z "$result" ]] && (( SECONDS - start >= timeout )); then result=5; fi
+    if [[ -n "$result" ]]; then
+      printf 'release current=%s promotion=%s release_switch=%s\n' "$current" "$promotion" "$gate"
+      return "$result"
+    fi
+    sleep "$poll"
+  done
 }

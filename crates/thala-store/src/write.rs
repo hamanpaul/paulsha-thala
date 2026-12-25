@@ -60,6 +60,8 @@ use crate::merge_queue;
 mod m5;
 use crate::seq::next_seq;
 pub use m5::*;
+mod scheduling;
+pub use scheduling::*;
 
 /// 無進度期限：等待寫鎖時，其他連線在這段時間內都沒有提交，才視為卡死並回傳 BUSY。
 /// 高負載下單筆交易（持鎖期間的 fsync 與排程）可停滯數十秒，30 秒會誤判為卡死。
@@ -190,6 +192,50 @@ pub enum DispatchOutcome {
     BudgetExhausted,
 }
 
+/// 派工被拒（outcome 為 CapacityFull）時的可區分原因（M6 設計 §7.1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchRefusalKind {
+    LaunchGateClosed,
+    SlotUsageUnavailable,
+    ProviderUnclassified,
+    GlobalFull,
+    ProviderFull,
+    SubscriptionSlotsFull,
+    WorktreeFull,
+    QuotaRefused,
+    PreparationStale,
+}
+
+/// 派工結果加上拒絕原因；非 CapacityFull 的 outcome，refusal 為 None。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchReportRecord {
+    pub outcome: DispatchOutcome,
+    pub refusal: Option<DispatchRefusalKind>,
+}
+
+impl DispatchReportRecord {
+    fn of(outcome: DispatchOutcome) -> Self {
+        Self {
+            outcome,
+            refusal: None,
+        }
+    }
+
+    fn refused(kind: DispatchRefusalKind) -> Self {
+        Self {
+            outcome: DispatchOutcome::CapacityFull,
+            refusal: Some(kind),
+        }
+    }
+}
+
+/// Core 推導時看到的策略啟用序號與授權序號；派工交易內以同一來源重載並核對。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchPreparationRecord {
+    pub policy_activated_seq: Option<Seq>,
+    pub authorization_latest_seq: Option<Seq>,
+}
+
 /// Inputs for the job plus its Estimate and Reserve ledger transitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchRecord {
@@ -259,6 +305,76 @@ pub fn set_dispatch_gate_checked_changed(
         )?;
         set_dispatch_gate_tx(tx, reason, origin, detail, open)?;
         Ok(open && !already_open)
+    })
+}
+
+/// 設定閘門，並回傳本次新開閘門的序號。
+pub fn set_dispatch_gate_checked_opened(
+    connection: &rusqlite::Connection,
+    reason: thala_domain::release::DispatchGateReason,
+    origin: &str,
+    detail: &str,
+    open: bool,
+) -> Result<Option<i64>, StoreError> {
+    if origin.trim().is_empty() {
+        return Err(StoreError::InvalidData(
+            "dispatch gate origin 不可為空".into(),
+        ));
+    }
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        let reason_tag = enum_tag(&reason)?;
+        let already_open: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason = ?1 AND closed_seq IS NULL)",
+            [&reason_tag],
+            |row| row.get(0),
+        )?;
+        set_dispatch_gate_tx(tx, reason, origin, detail, open)?;
+        if open && !already_open {
+            Ok(Some(tx.query_row(
+                "SELECT opened_seq FROM dispatch_gates WHERE reason = ?1 AND closed_seq IS NULL",
+                [&reason_tag],
+                |row| row.get(0),
+            )?))
+        } else {
+            Ok(None)
+        }
+    })
+}
+
+/// 僅在序號與來源均符合時關閉 Drain 閘門。
+pub fn close_drain_gate_checked_seq(
+    connection: &rusqlite::Connection,
+    expected: i64,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        let gate: Option<(i64, String)> = tx.query_row(
+            "SELECT opened_seq, origin FROM dispatch_gates WHERE reason = 'drain' AND closed_seq IS NULL",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let Some((seq, origin)) = gate else {
+            return Err(StoreError::InvalidData("gate 身分不符".into()));
+        };
+        if seq != expected {
+            return Err(StoreError::InvalidData("gate 身分不符".into()));
+        }
+        if origin == "trial_envelope" {
+            return Err(StoreError::InvalidData(
+                "包絡閘門須經 trial envelope resume 覆核".into(),
+            ));
+        }
+        if origin == "down" {
+            return Err(StoreError::InvalidData(
+                "origin=down 的 Drain gate 必須以 --reason down 重開".into(),
+            ));
+        }
+        close_dispatch_gate_origin_tx(
+            tx,
+            thala_domain::release::DispatchGateReason::Drain,
+            &origin,
+        )?;
+        Ok(())
     })
 }
 
@@ -1865,6 +1981,31 @@ pub fn insert_claim(connection: &rusqlite::Connection, claim: &Claim) -> Result<
     immediate(connection, |tx| insert_claim_tx(tx, claim))
 }
 
+/// 以單一交易寫入夾具 claim 與授權，避免讀取到不完整的 claim。
+#[cfg(feature = "test-support")]
+pub fn insert_claim_with_authorization_for_fixture(
+    connection: &rusqlite::Connection,
+    claim: &Claim,
+    authorization: &Authorization,
+    latest: Option<&Authorization>,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        insert_claim_tx(tx, claim)?;
+        insert_authorization_version_tx(tx, &claim.id, claim.authorization_version, authorization)?;
+        if let Some(latest) = latest.filter(|latest| latest.version != authorization.version) {
+            insert_authorization_tx(tx, &claim.id, latest)?;
+        }
+        insert_notification_tx(
+            tx,
+            Some(&claim.id),
+            NotificationKind::NextStepChanged,
+            current_facts_seq(tx)?,
+            current_unix_seconds(),
+        )
+    })
+}
+
 pub(crate) fn insert_claim_tx(tx: &Transaction<'_>, claim: &Claim) -> Result<(), StoreError> {
     let created_seq = allocate_seq(tx)?;
     insert_claim_at_seq_tx(tx, claim, created_seq)
@@ -2158,6 +2299,7 @@ fn insert_authorization_version_tx(
     authorization
         .validate()
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    scheduling::require_restorable_expiry_tx(tx, claim, authorization)?;
     m5::require_measurement_authorization(tx, authorization)?;
     // §11.2 第 5a 點（D7）：有 spawn 列的子 claim 新版本不得比父授權重推結果寬。
     m5::require_spawned_child_authorization_within_tx(tx, claim, authorization)?;
@@ -3628,7 +3770,182 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         thala_domain::measurement::ProviderClassKind,
     >,
 ) -> Result<DispatchOutcome, StoreError> {
-    immediate(connection, |tx| {
+    dispatch_job_impl(
+        connection,
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        selection_trace,
+        quota_reservation_pct,
+        diagnostic,
+        weekly_quota_ttl_secs,
+        configured_limits,
+        provider_of_model,
+        None,
+    )
+    .map(|report| report.outcome)
+}
+
+/// M6 派工：同一個交易內核對 Core 推導時的策略啟用序號與授權序號，過期回 `PreparationStale`。
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_job_prepared(
+    connection: &rusqlite::Connection,
+    record: &DispatchRecord,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+    selection_trace: Option<&thala_domain::resource::FallbackTrace>,
+    quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
+    diagnostic: Option<&DerivedViewRecord>,
+    weekly_quota_ttl_secs: u64,
+    configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::measurement::ProviderClassKind,
+    >,
+    preparation: &DispatchPreparationRecord,
+) -> Result<DispatchReportRecord, StoreError> {
+    dispatch_job_impl(
+        connection,
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        selection_trace,
+        quota_reservation_pct,
+        diagnostic,
+        weekly_quota_ttl_secs,
+        configured_limits,
+        provider_of_model,
+        Some(preparation),
+    )
+}
+
+/// 準備時與交易內都沒有啟用策略則視為未過期；否則策略或授權序號任一不同即過期。
+pub(crate) fn preparation_is_stale_tx(
+    tx: &Transaction<'_>,
+    prepared: &DispatchPreparationRecord,
+    authorization_latest_seq: Option<Seq>,
+) -> Result<bool, StoreError> {
+    let active_seq =
+        crate::facts::load_active_scheduling_policy(tx)?.map(|activation| activation.activated_seq);
+    Ok(
+        (prepared.policy_activated_seq.is_some() || active_seq.is_some())
+            && (prepared.policy_activated_seq != active_seq
+                || prepared.authorization_latest_seq != authorization_latest_seq),
+    )
+}
+
+/// 以交易內的 facts 與最近啟用的策略計算重選原因；沒有啟用策略一律回 None
+/// （沒有啟用策略時所有路徑維持原行為）。判定只用 `ready_reselect_reason`。
+pub(crate) fn ready_reselect_reason_tx(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    job: &JobRef,
+) -> Result<
+    Option<(
+        thala_domain::job::ReadyReselectReason,
+        thala_domain::facts::ClaimFacts,
+    )>,
+    StoreError,
+> {
+    let Some(activation) = crate::facts::load_active_scheduling_policy(tx)? else {
+        return Ok(None);
+    };
+    let mut facts = crate::facts::load_claim_facts_in_transaction(tx, claim)?;
+    if facts.scheduling.is_none() {
+        facts.scheduling = Some(thala_domain::scheduling::SchedulingSelectionFacts::new(
+            activation,
+            vec![],
+            vec![],
+        ));
+    }
+    let Some(stored) = facts.jobs.iter().find(|stored| stored.r#ref == *job) else {
+        return Ok(None);
+    };
+    Ok(thala_domain::job::ready_reselect_reason(&facts, stored).map(|reason| (reason, facts)))
+}
+
+/// 派工交易的輸入；`dispatch_job_tx` 與 `reselect_ready_job` 共用同一份參數。
+#[derive(Clone, Copy)]
+pub(crate) struct DispatchArgs<'a> {
+    record: &'a DispatchRecord,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&'a str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+    selection_trace: Option<&'a thala_domain::resource::FallbackTrace>,
+    quota_reservation_pct: &'a std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
+    diagnostic: Option<&'a DerivedViewRecord>,
+    weekly_quota_ttl_secs: u64,
+    configured_limits: Option<&'a thala_domain::resource::ConcurrencyLimitRecord>,
+    provider_of_model: &'a BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::measurement::ProviderClassKind,
+    >,
+    preparation: Option<&'a DispatchPreparationRecord>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_job_impl(
+    connection: &rusqlite::Connection,
+    record: &DispatchRecord,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+    selection_trace: Option<&thala_domain::resource::FallbackTrace>,
+    quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
+    diagnostic: Option<&DerivedViewRecord>,
+    weekly_quota_ttl_secs: u64,
+    configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::measurement::ProviderClassKind,
+    >,
+    preparation: Option<&DispatchPreparationRecord>,
+) -> Result<DispatchReportRecord, StoreError> {
+    let args = DispatchArgs {
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        selection_trace,
+        quota_reservation_pct,
+        diagnostic,
+        weekly_quota_ttl_secs,
+        configured_limits,
+        provider_of_model,
+        preparation,
+    };
+    immediate(connection, |tx| dispatch_job_tx(tx, &args))
+}
+
+/// 派工交易內容：在呼叫端已開啟的交易內執行，不提交。
+pub(crate) fn dispatch_job_tx(
+    tx: &Transaction<'_>,
+    args: &DispatchArgs<'_>,
+) -> Result<DispatchReportRecord, StoreError> {
+    let DispatchArgs {
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        selection_trace,
+        quota_reservation_pct,
+        diagnostic,
+        weekly_quota_ttl_secs,
+        configured_limits,
+        provider_of_model,
+        preparation,
+    } = *args;
+    {
         let existing_claim: Option<String> = tx
             .query_row(
                 "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
@@ -3650,7 +3967,7 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             if let Some(trace) = selection_trace {
                 insert_job_selection_trace_tx(tx, &record.job.r#ref, trace)?;
             }
-            return Ok(DispatchOutcome::AlreadyDispatched);
+            return Ok(DispatchReportRecord::of(DispatchOutcome::AlreadyDispatched));
         }
         if record.job.state != thala_domain::job::JobState::Ready || !record.job.current {
             return Err(StoreError::InvalidData(
@@ -3659,13 +3976,15 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         }
 
         if !launch_gate_open_tx(tx)? {
-            return Ok(DispatchOutcome::CapacityFull);
+            return Ok(DispatchReportRecord::refused(
+                DispatchRefusalKind::LaunchGateClosed,
+            ));
         }
 
         let is_pi = record.job.agent_model.harness == "pi";
         if is_pi != api_profile.is_some() || is_pi != api_reserve_per_job.is_some() {
             return if is_pi {
-                Ok(DispatchOutcome::BudgetExhausted)
+                Ok(DispatchReportRecord::of(DispatchOutcome::BudgetExhausted))
             } else {
                 Err(StoreError::InvalidData(
                     "非 pi job 不可攜帶 API profile 預留".into(),
@@ -3677,18 +3996,28 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         if facts.claim.closure.is_some() {
             return Err(StoreError::InvalidData("已結案 claim 不可派工".into()));
         }
+        // 準備核對：只讀、在任何寫入之前；準備時與交易內都沒有啟用策略則略過。
+        if let Some(prepared) = preparation {
+            if preparation_is_stale_tx(tx, prepared, facts.authorization_latest_seq)? {
+                return Ok(DispatchReportRecord::refused(
+                    DispatchRefusalKind::PreparationStale,
+                ));
+            }
+        }
         if stage_process_unconfirmed_tx(
             tx,
             &record.job.claim,
             &record.job.stage,
             Some(&record.job.r#ref),
         )? {
-            return Ok(DispatchOutcome::StageOccupied);
+            return Ok(DispatchReportRecord::of(DispatchOutcome::StageOccupied));
         }
 
         let Some(usage) = crate::facts::load_slot_usage_with_providers(tx, provider_of_model)?
         else {
-            return Ok(DispatchOutcome::CapacityFull);
+            return Ok(DispatchReportRecord::refused(
+                DispatchRefusalKind::SlotUsageUnavailable,
+            ));
         };
         let harness = (record.job.agent_model
             != thala_domain::authorization::AgentModel::local_gate())
@@ -3697,14 +4026,24 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             &record.job.agent_model,
             provider_of_model,
         ) else {
-            return Ok(DispatchOutcome::CapacityFull);
+            return Ok(DispatchReportRecord::refused(
+                DispatchRefusalKind::ProviderUnclassified,
+            ));
         };
         let provider = class.provider();
         let needs_worktree = record.job.persona != thala_domain::persona::Persona::Planner
             && thala_domain::next_step::plan_review::plan_for_job(&facts, &record.job).is_none();
+        // 啟用策略的分級格數：與 Core 共用 domain 函式，只縮小、不放大；兩處訂閱格數檢查用同一上限。
+        let slot_cap = if harness.is_some() && !is_pi {
+            subscription_slot_cap_tx(tx, &record.job, now, weekly_quota_ttl_secs)?
+        } else {
+            None
+        };
         let (_, per_subscription_limit, _) =
             m5_actual_limit(&facts, configured_limits, harness, provider);
-        if !dispatch_capacity_ok_tx(
+        let per_subscription_limit = per_subscription_limit
+            .map(|limit| thala_domain::scheduling::cap_subscription_limit(limit, slot_cap));
+        if let Some(shortfall) = dispatch_capacity_shortfall_with_slot_cap_tx(
             &usage,
             &facts,
             configured_limits,
@@ -3712,8 +4051,15 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             provider,
             needs_worktree,
             worktree_capacity,
+            slot_cap,
         ) {
-            return Ok(DispatchOutcome::CapacityFull);
+            use thala_domain::measurement::DispatchCapacityShortfallKind as Shortfall;
+            return Ok(DispatchReportRecord::refused(match shortfall {
+                Shortfall::Global => DispatchRefusalKind::GlobalFull,
+                Shortfall::Provider => DispatchRefusalKind::ProviderFull,
+                Shortfall::Subscription => DispatchRefusalKind::SubscriptionSlotsFull,
+                Shortfall::Worktree => DispatchRefusalKind::WorktreeFull,
+            }));
         }
 
         let subscription_reservation = if harness.is_some() && !is_pi {
@@ -3726,11 +4072,11 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
                 weekly_quota_ttl_secs,
             )? {
                 Ok(reservation) => reservation,
-                Err(refusal) => {
+                Err((kind, refusal)) => {
                     if let Some(diagnostic) = diagnostic {
                         persist_subscription_wait_tx(tx, diagnostic, &record.job, &refusal)?;
                     }
-                    return Ok(DispatchOutcome::CapacityFull);
+                    return Ok(DispatchReportRecord::refused(kind));
                 }
             };
             Some(reservation)
@@ -3741,10 +4087,10 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         let api_budget = if let (Some(profile), Some(reserve)) = (api_profile, api_reserve_per_job)
         {
             let Some((budget, remaining)) = api_profile_budget_tx(tx, profile)? else {
-                return Ok(DispatchOutcome::BudgetExhausted);
+                return Ok(DispatchReportRecord::of(DispatchOutcome::BudgetExhausted));
             };
             if thala_domain::budget::pi_dispatchable_remaining(remaining, reserve).0 == 0 {
-                return Ok(DispatchOutcome::BudgetExhausted);
+                return Ok(DispatchReportRecord::of(DispatchOutcome::BudgetExhausted));
             }
             Some((budget, reserve))
         } else {
@@ -3764,7 +4110,7 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
                 current_facts_seq(tx)?,
                 now,
             )?;
-            return Ok(DispatchOutcome::BudgetExhausted);
+            return Ok(DispatchReportRecord::of(DispatchOutcome::BudgetExhausted));
         }
         insert_job_tx(tx, &record.job)?;
 
@@ -3876,8 +4222,8 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             current_facts_seq(tx)?,
             now,
         )?;
-        Ok(DispatchOutcome::Dispatched)
-    })
+        Ok(DispatchReportRecord::of(DispatchOutcome::Dispatched))
+    }
 }
 
 fn insert_job_selection_trace_tx(
@@ -4018,6 +4364,7 @@ fn m5_fold_limits(
 
 /// 派工交易的容量判定（§8.2 第 3 點，三處判定之一）：實際上限與 `dispatch_capacity_within` 同一路徑，
 /// 含 per_provider（以該 job 的 provider 計數）。
+#[cfg(test)]
 fn dispatch_capacity_ok_tx(
     usage: &thala_domain::job::SlotUsage,
     facts: &ClaimFacts,
@@ -4027,9 +4374,35 @@ fn dispatch_capacity_ok_tx(
     needs_worktree: bool,
     worktree_capacity: u32,
 ) -> bool {
+    dispatch_capacity_ok_with_slot_cap_tx(
+        usage,
+        facts,
+        configured,
+        harness,
+        provider,
+        needs_worktree,
+        worktree_capacity,
+        None,
+    )
+}
+
+/// 同 `dispatch_capacity_ok_tx`，另套用啟用策略的分級格數（只縮小每訂閱上限）。
+#[allow(clippy::too_many_arguments)]
+fn dispatch_capacity_shortfall_with_slot_cap_tx(
+    usage: &thala_domain::job::SlotUsage,
+    facts: &ClaimFacts,
+    configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    harness: Option<&str>,
+    provider: Option<thala_domain::trial::ProviderKind>,
+    needs_worktree: bool,
+    worktree_capacity: u32,
+    slot_cap: Option<u32>,
+) -> Option<thala_domain::measurement::DispatchCapacityShortfallKind> {
     let (global, per_subscription, per_provider) =
         m5_actual_limit(facts, configured, harness, provider);
-    thala_domain::measurement::dispatch_capacity_within(
+    let per_subscription = per_subscription
+        .map(|limit| thala_domain::scheduling::cap_subscription_limit(limit, slot_cap));
+    thala_domain::measurement::dispatch_capacity_shortfall(
         usage,
         harness,
         provider,
@@ -4041,6 +4414,99 @@ fn dispatch_capacity_ok_tx(
     )
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_capacity_ok_with_slot_cap_tx(
+    usage: &thala_domain::job::SlotUsage,
+    facts: &ClaimFacts,
+    configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    harness: Option<&str>,
+    provider: Option<thala_domain::trial::ProviderKind>,
+    needs_worktree: bool,
+    worktree_capacity: u32,
+    slot_cap: Option<u32>,
+) -> bool {
+    dispatch_capacity_shortfall_with_slot_cap_tx(
+        usage,
+        facts,
+        configured,
+        harness,
+        provider,
+        needs_worktree,
+        worktree_capacity,
+        slot_cap,
+    )
+    .is_none()
+}
+
+/// 該 job 共用後的額度觀測（經 `merge_quota_windows`，不扣預留）。
+fn merged_observation_tx(
+    tx: &Transaction<'_>,
+    job: &Job,
+    now_unix: u64,
+    weekly_quota_ttl_secs: u64,
+) -> Result<thala_domain::resource::SubscriptionAvailability, StoreError> {
+    let (_, mut quotas) = crate::facts::load_runtime_agent_observations(tx)?;
+    if !quotas.iter().any(|quota| {
+        quota.subscription == job.agent_model.harness && quota.agent_model == job.agent_model
+    }) {
+        quotas.push(absent_observation(job));
+    }
+    thala_domain::resource::share_subscription_quota(&mut quotas);
+    let quota = quotas
+        .iter()
+        .find(|quota| {
+            quota.subscription == job.agent_model.harness && quota.agent_model == job.agent_model
+        })
+        .expect("job 的觀測已存在");
+    Ok(thala_domain::resource::merge_quota_windows(
+        quota,
+        &[],
+        now_unix,
+        weekly_quota_ttl_secs,
+    ))
+}
+
+fn absent_observation(job: &Job) -> thala_domain::resource::SubscriptionAvailability {
+    thala_domain::resource::SubscriptionAvailability {
+        subscription: job.agent_model.harness.clone(),
+        agent_model: job.agent_model.clone(),
+        weekly_remaining_pct: None,
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: None,
+        valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
+    }
+}
+
+/// 啟用策略對該 job 訂閱的並行格數上限；沒有啟用策略或策略沒列該訂閱時為 None。
+fn subscription_slot_cap_tx(
+    tx: &Transaction<'_>,
+    job: &Job,
+    now_unix: u64,
+    weekly_quota_ttl_secs: u64,
+) -> Result<Option<u32>, StoreError> {
+    let Some(activation) = crate::facts::load_active_scheduling_policy(tx)? else {
+        return Ok(None);
+    };
+    let observed = merged_observation_tx(tx, job, now_unix, weekly_quota_ttl_secs)?;
+    Ok(thala_domain::scheduling::subscription_slot_cap(
+        &activation.version.policy,
+        &job.agent_model.harness,
+        Some(&observed),
+        now_unix,
+    ))
+}
+
+/// 訂閱預留的結果：成功回（訂閱, 額度百分比），拒絕回（原因, 說明文字）。
+type SubscriptionReservationResult = Result<(String, u8), (DispatchRefusalKind, String)>;
+
 fn subscription_reservation_for_job(
     tx: &Transaction<'_>,
     job: &Job,
@@ -4048,7 +4514,7 @@ fn subscription_reservation_for_job(
     now_unix: u64,
     configured_quota_pct: Option<u8>,
     weekly_quota_ttl_secs: u64,
-) -> Result<Result<(String, u8), String>, StoreError> {
+) -> Result<SubscriptionReservationResult, StoreError> {
     let subscription = job.agent_model.harness.clone();
     let mut statement = tx.prepare(
         "SELECT job_id, attempt, subscription, quota_pct, reserved_seq, released_seq
@@ -4075,44 +4541,34 @@ fn subscription_reservation_for_job(
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
 
-    let (_, quotas) = crate::facts::load_runtime_agent_observations(tx)?;
-    let observed = quotas
-        .iter()
-        .find(|quota| quota.subscription == subscription && quota.agent_model == job.agent_model)
-        .map(|quota| {
-            thala_domain::resource::merge_quota_windows(quota, &[], now_unix, weekly_quota_ttl_secs)
-        })
-        .unwrap_or_else(|| thala_domain::resource::SubscriptionAvailability {
-            subscription: subscription.clone(),
-            agent_model: job.agent_model.clone(),
-            weekly_remaining_pct: None,
-            five_hour_exhausted: false,
-            rate_limited_retry_after_secs: None,
-            credential_ok: true,
-            cli_present: true,
-            weekly_reset_unix: None,
-            five_hour_reset_unix: None,
-            observed_unix: None,
-            valid_until_unix: None,
-            weekly_observed_unix: None,
-            five_hour_observed_unix: None,
-        });
-    let quota_pct = configured_quota_pct.unwrap_or(match job.persona {
-        thala_domain::persona::Persona::Planner => 2,
-        thala_domain::persona::Persona::Builder => 5,
-        thala_domain::persona::Persona::Reviewer => 3,
-    });
-    match thala_domain::resource::subscription_reservation_ok(
+    let observed = merged_observation_tx(tx, job, now_unix, weekly_quota_ttl_secs)?;
+    let quota_pct = configured_quota_pct
+        .unwrap_or_else(|| thala_domain::resource::default_reservation_quota_pct(job.persona));
+    let mut demand = thala_domain::resource::QuotaDemandFacts::new(quota_pct);
+    demand.max_used_pct = crate::facts::load_active_scheduling_policy(tx)?
+        .and_then(|activation| activation.version.policy.guard_line(&subscription));
+    match thala_domain::resource::subscription_reservation_check(
         &subscription,
         &active,
         &observed,
         per_subscription_limit,
-        quota_pct,
+        &demand,
     ) {
         Ok(()) => Ok(Ok((subscription, quota_pct))),
-        Err(error) => Ok(Err(subscription_refusal_text(
-            &error, &active, &observed, quota_pct,
-        ))),
+        Err(error) => {
+            let kind = match error {
+                thala_domain::resource::SubscriptionReservationError::SlotsFull { .. } => {
+                    DispatchRefusalKind::SubscriptionSlotsFull
+                }
+                thala_domain::resource::SubscriptionReservationError::QuotaRefused { .. } => {
+                    DispatchRefusalKind::QuotaRefused
+                }
+            };
+            Ok(Err((
+                kind,
+                subscription_refusal_text(&error, &active, &observed, quota_pct),
+            )))
+        }
     }
 }
 
@@ -4141,20 +4597,23 @@ fn subscription_refusal_text(
             "訂閱 {subscription} 並行 slot 已滿：進行中 {} 個、上限 {limit}",
             open(subscription).iter().filter(|r| r.slot).count()
         ),
-        SubscriptionReservationError::QuotaReservedBelowThreshold { subscription } => {
-            let reserved: u16 = open(subscription)
-                .iter()
-                .map(|reservation| u16::from(reservation.quota_pct))
-                .sum();
-            let remaining = observed
-                .weekly_remaining_pct
-                .map_or_else(|| "未知".to_owned(), |pct| format!("{pct}%"));
+        SubscriptionReservationError::QuotaRefused {
+            subscription,
+            refusal,
+        } => {
             let at = |value: Option<u64>| value.map_or_else(|| "無".to_owned(), |v| v.to_string());
+            let headline = match refusal.kind {
+                thala_domain::resource::QuotaRefusalKind::BelowReserveFloor => "週額度低於保留門檻",
+                thala_domain::resource::QuotaRefusalKind::GuardLineReached => "週用量達到守門線",
+            };
             format!(
-                "訂閱 {subscription} 週額度低於保留門檻（{}）：觀測剩餘 {remaining}、進行中預留 {reserved}%、\
-                 本 job 預留 {quota_pct}%，扣除後低於 10%；快照到期 unix {}、週重置 unix {}；\
+                "訂閱 {subscription} {headline}（{}）：觀測剩餘 {}%、進行中預留 {}%、\
+                 本 job 預留 {}%，{refusal}；快照到期 unix {}、週重置 unix {}；\
                  預留釋放、額度觀測更新、快照到期或週重置後重新判定",
                 observed.agent_model.model,
+                refusal.remaining_pct,
+                refusal.reserved_pct,
+                quota_pct,
                 at(observed.valid_until_unix),
                 at(observed.weekly_reset_unix),
             )
@@ -4410,6 +4869,37 @@ pub fn begin_launch_in(
     begin_launch_tx(tx, job, isolation)
 }
 
+/// 啟動資格的授權面：claim 未結案、最新授權未到期、同 UID 已授權；
+/// 有還原紀錄（authorization_revisions 非空）時，另要求最新授權允許該 job 的模型。
+/// 沒有還原紀錄時不看模型名單（既有行為，名單外模型的既有測試仍可啟動）。
+fn launch_authorized(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &JobRef,
+    isolation: JobIsolation,
+    now_unix: u64,
+) -> bool {
+    let latest = facts
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&facts.authorization);
+    if facts.claim.closure.is_some()
+        || latest.expired_at(now_unix)
+        || (isolation == JobIsolation::SameUidOptIn && !latest.same_uid_opt_in)
+    {
+        return false;
+    }
+    if facts.authorization_revisions.is_empty() {
+        return true;
+    }
+    facts
+        .jobs
+        .iter()
+        .find(|candidate| candidate.r#ref == *job)
+        .is_some_and(|candidate| {
+            thala_domain::agent::authorization_permits(latest, candidate, isolation)
+        })
+}
+
 fn begin_launch_tx(
     tx: &Transaction<'_>,
     job: &JobRef,
@@ -4460,14 +4950,11 @@ fn begin_launch_tx(
         }
     }
 
-    if facts.claim.closure.is_some()
-        || (isolation == JobIsolation::SameUidOptIn
-            && !facts
-                .latest_authorization
-                .as_ref()
-                .unwrap_or(&facts.authorization)
-                .same_uid_opt_in)
-    {
+    if !launch_authorized(&facts, job, isolation, current_unix_seconds()) {
+        return Ok(false);
+    }
+    // 預留後策略或授權已變動：不取得啟動資格，由 Core 下一輪重選。
+    if ready_reselect_reason_tx(tx, &claim, job)?.is_some() {
         return Ok(false);
     }
     let seq = allocate_seq(tx)?;
@@ -4575,14 +5062,11 @@ fn begin_launch_with_uid_pool_tx(
         }
     }
 
-    if facts.claim.closure.is_some()
-        || (isolation == JobIsolation::SameUidOptIn
-            && !facts
-                .latest_authorization
-                .as_ref()
-                .unwrap_or(&facts.authorization)
-                .same_uid_opt_in)
-    {
+    if !launch_authorized(&facts, job, isolation, current_unix_seconds()) {
+        return Ok(false);
+    }
+    // 預留後策略或授權已變動：不取得啟動資格，由 Core 下一輪重選（local gate 不受影響）。
+    if ready_reselect_reason_tx(tx, &claim, job)?.is_some() {
         return Ok(false);
     }
     let persona: thala_domain::persona::Persona =
@@ -6051,6 +6535,26 @@ pub fn supersede_ready_job(
     now_unix: u64,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| supersede_ready_job_tx(tx, job, now_unix))
+}
+
+/// 僅在 job 仍為目前的 Ready job 時執行 supersede；過期 facts 回傳 false。
+pub fn supersede_ready_job_if_current(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    now_unix: u64,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        let current_ready: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2 AND state = 'ready' AND is_current = 1)",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )?;
+        if !current_ready {
+            return Ok(false);
+        }
+        supersede_ready_job_tx(tx, job, now_unix)?;
+        Ok(true)
+    })
 }
 
 /// Persist one usage row per attempt. Replaying identical usage is idempotent; conflicting
@@ -7966,6 +8470,31 @@ pub fn harvest_job_result_with_capability_before_commit_and_touched_paths_and_us
 where
     F: FnOnce(),
 {
+    harvest_job_result_with_diagnostic(
+        connection,
+        record,
+        capability,
+        candidate_touched_paths,
+        (usage, None),
+        now_unix,
+        before_commit,
+    )
+}
+
+/// 收取時與結果原子保存經淨化的 planner 輸出診斷。
+pub fn harvest_job_result_with_diagnostic<F>(
+    connection: &rusqlite::Connection,
+    record: &HarvestRecord,
+    capability: Option<&SnapshotBody>,
+    candidate_touched_paths: Option<BTreeSet<String>>,
+    usage_and_path: (Option<&thala_domain::budget::UsageRecord>, Option<&str>),
+    now_unix: u64,
+    before_commit: F,
+) -> Result<HarvestOutcome, StoreError>
+where
+    F: FnOnce(),
+{
+    let (usage, diagnostic_path) = usage_and_path;
     immediate(connection, move |tx| {
         let claim_text: String = tx.query_row(
             "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
@@ -8046,6 +8575,13 @@ where
             &acceptance,
             Some(record.isolation),
         )?;
+
+        if let Some(path) = diagnostic_path {
+            tx.execute(
+                "INSERT INTO planner_output_diagnostics(job_id, attempt, path, recorded_seq) VALUES (?1, ?2, ?3, ?4)",
+                params![record.job.job.as_ref(), record.job.attempt, path, sqlite_seq(result.result_seq)?],
+            )?;
+        }
 
         if let Some(candidate) = &record.candidate {
             if candidate.claim != claim {
@@ -9112,6 +9648,73 @@ pub fn insert_snapshot_if_changed(
     })
 }
 
+/// 將免費額度觀測套用到盤點中的每個模型。
+pub fn record_free_quota_windows(
+    connection: &rusqlite::Connection,
+    discovery: &thala_domain::agent::DiscoveryRecord,
+    windows: &[thala_domain::resource::QuotaWindowRecord],
+    now_unix: u64,
+    ttl: u64,
+) -> Result<(), StoreError> {
+    if windows.is_empty() {
+        return Ok(());
+    }
+    immediate(connection, |tx| {
+        let harness = crate::facts::harness_name(discovery.harness);
+        for model in &discovery.available_models {
+            let body: Option<String> = tx.query_row(
+                "SELECT s.body_json FROM snapshots s WHERE s.kind = 'quota' AND s.body_json IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
+                 AND json_extract(s.body_json, '$.quota.subscription') = ?1
+                 AND json_extract(s.body_json, '$.quota.agent_model.harness') = ?1
+                 AND json_extract(s.body_json, '$.quota.agent_model.model') = ?2
+                 ORDER BY s.observed_seq DESC LIMIT 1", params![harness, model], |row| row.get(0),
+            ).optional()?;
+            let previous = body
+                .map(|body| -> Result<SubscriptionAvailability, StoreError> {
+                    match serde_json::from_str::<SnapshotBody>(&body)
+                        .map_err(|error| StoreError::InvalidData(error.to_string()))?
+                    {
+                        SnapshotBody::Quota(quota) => Ok(quota),
+                        _ => Err(StoreError::InvalidData("額度快照格式錯誤".into())),
+                    }
+                })
+                .transpose()?;
+            let base = previous.clone().unwrap_or_else(|| {
+                thala_domain::agent::availability_inputs(discovery, harness, model, None)
+            });
+            let updated =
+                thala_domain::resource::merge_free_quota_windows(&base, windows, now_unix, ttl);
+            if let Some(old) = &previous {
+                let mut lhs = old.clone();
+                let mut rhs = updated.clone();
+                lhs.observed_unix = None;
+                rhs.observed_unix = None;
+                lhs.weekly_observed_unix = None;
+                rhs.weekly_observed_unix = None;
+                lhs.five_hour_observed_unix = None;
+                rhs.five_hour_observed_unix = None;
+                lhs.valid_until_unix = None;
+                rhs.valid_until_unix = None;
+                if lhs == rhs
+                    && old
+                        .valid_until_unix
+                        .is_some_and(|until| until > now_unix.saturating_add(ttl / 2))
+                {
+                    continue;
+                }
+            }
+            insert_snapshot_if_changed_tx(
+                tx,
+                thala_domain::snapshot::SnapshotKind::Quota,
+                SnapshotBody::Quota(updated),
+                now_unix,
+            )?;
+        }
+        Ok(())
+    })
+}
+
 /// Persist discovery and its optional quota observation as one atomic snapshot batch.
 pub fn persist_discovery_batch(
     connection: &rusqlite::Connection,
@@ -9459,6 +10062,10 @@ mod release_promotion_backup_tests {
         ReleasePromotionRecord,
     };
 
+    fn current_schema() -> u32 {
+        crate::migrate::MIGRATIONS.last().unwrap().0
+    }
+
     fn database() -> rusqlite::Connection {
         crate::connection::open_in_memory().unwrap()
     }
@@ -9522,9 +10129,9 @@ mod release_promotion_backup_tests {
     #[test]
     fn same_schema_switch_does_not_require_backup() {
         let connection = database();
-        release(&connection, "from-5", 6);
-        release(&connection, "to-5", 6);
-        release(&connection, "first-5", 6);
+        release(&connection, "from-5", current_schema());
+        release(&connection, "to-5", current_schema());
+        release(&connection, "first-5", current_schema());
         let promotion = insert_release_promotion(
             &connection,
             &requested("same-schema", Some("from-5"), "to-5"),
@@ -9561,9 +10168,9 @@ mod release_promotion_backup_tests {
     #[test]
     fn migration_switch_without_backup_is_rejected_and_keeps_sequence() {
         let connection = database();
-        release(&connection, "from-5", 6);
-        release(&connection, "to-6", 7);
-        release(&connection, "ahead-6", 7);
+        release(&connection, "from-5", current_schema());
+        release(&connection, "to-6", current_schema() + 1);
+        release(&connection, "ahead-6", current_schema() + 1);
         let migration = insert_release_promotion(
             &connection,
             &requested("needs-backup", Some("from-5"), "to-6"),
@@ -9619,8 +10226,8 @@ mod release_promotion_backup_tests {
     fn healthy_promotion_preserves_upgrade_drain_but_closes_other_origins() {
         for origin in ["upgrade", "operator", "release", "down", "test"] {
             let connection = database();
-            release(&connection, "from-5", 6);
-            release(&connection, "to-5", 6);
+            release(&connection, "from-5", current_schema());
+            release(&connection, "to-5", current_schema());
             let promotion = insert_release_promotion(
                 &connection,
                 &requested("healthy-drain", Some("from-5"), "to-5"),
@@ -9680,8 +10287,8 @@ mod release_promotion_backup_tests {
         origin: &str,
         envelope_marker: bool,
     ) {
-        release(connection, &format!("{id}-from"), 6);
-        release(connection, &format!("{id}-to"), 6);
+        release(connection, &format!("{id}-from"), current_schema());
+        release(connection, &format!("{id}-to"), current_schema());
         let promotion = insert_release_promotion(
             connection,
             &requested(id, Some(&format!("{id}-from")), &format!("{id}-to")),
@@ -9778,8 +10385,8 @@ mod release_promotion_backup_tests {
     #[test]
     fn r101_f3_release_drain_with_envelope_intake_gate_survives_healthy() {
         let connection = database();
-        release(&connection, "f3-in-from", 6);
-        release(&connection, "f3-in-to", 6);
+        release(&connection, "f3-in-from", current_schema());
+        release(&connection, "f3-in-to", current_schema());
         let promotion = insert_release_promotion(
             &connection,
             &requested("f3-intake", Some("f3-in-from"), "f3-in-to"),
@@ -9814,8 +10421,8 @@ mod release_promotion_backup_tests {
     #[test]
     fn terminal_gate_close_notifies_once_and_replay_is_idempotent() {
         let connection = database();
-        release(&connection, "from-5", 6);
-        release(&connection, "to-5", 6);
+        release(&connection, "from-5", current_schema());
+        release(&connection, "to-5", current_schema());
         let image = "ab".repeat(32);
         let promotion = ReleasePromotionRecord {
             id: PromotionId(format!("image-{image}-once")),
@@ -10042,8 +10649,17 @@ mod r102_fix_f21_refusal_tests {
     #[test]
     fn weekly_threshold_refusal_names_subscription_remaining_threshold_and_times() {
         let text = subscription_refusal_text(
-            &SubscriptionReservationError::QuotaReservedBelowThreshold {
+            &SubscriptionReservationError::QuotaRefused {
                 subscription: "claude".into(),
+                refusal: thala_domain::resource::QuotaRefusalReason {
+                    kind: thala_domain::resource::QuotaRefusalKind::BelowReserveFloor,
+                    remaining_pct: 11,
+                    reserved_pct: 5,
+                    quota_pct: 3,
+                    max_used_pct: None,
+                    remaining_after_pct: 3,
+                    used_after_pct: 97,
+                },
             },
             &[
                 reservation("open", 5, None),

@@ -72,6 +72,16 @@ fn install_claim(connection: &Connection, runtime: &common::TestRuntime, name: &
 
 #[test]
 fn agy_launch_and_harvest_persist_result_and_usage() {
+    run_agy_wiring(false);
+}
+
+#[test]
+fn agy_launch_and_harvest_persist_quota_reset() {
+    run_agy_wiring(true);
+}
+
+fn run_agy_wiring(quota_error: bool) {
+    let started = now();
     let runtime = common::TestRuntime::new().unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();
     config.core_uid = None;
@@ -108,7 +118,7 @@ fn agy_launch_and_harvest_persist_result_and_usage() {
     .is_empty());
     thala_daemon::cred::sync_config(&config).unwrap();
     let fake = runtime.root.path().join("agy-real");
-    fs::write(&fake, r##"#!/usr/bin/python3
+    let fake_script = r##"#!/usr/bin/python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
 if args == ['--version']:
@@ -120,13 +130,21 @@ prompt = args[args.index('-p')+1]
 pathlib.Path(os.environ['HOME'], 'agy-probe.json').write_text(json.dumps({'model':model,'prompt':prompt,'argv':args}))
 print(json.dumps({'event':'init','init':{'model':model}}), flush=True)
 print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'ok','usage':{'input_tokens':23,'output_tokens':7,'cache_read_tokens':3,'thinking_tokens':0,'total_tokens':30}}}), flush=True)
-"##).unwrap();
+"##;
+    // #91 與 #88 的省略號是原文，其他事件為合成資料。
+    let fake_script = if quota_error {
+        fake_script.replace("print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'ok','usage':{'input_tokens':23,'output_tokens':7,'cache_read_tokens':3,'thinking_tokens':0,'total_tokens':30}}}), flush=True)",
+            "print('{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"Individual quota reached…\"}}', flush=True)\nprint('error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 95h35m49s.', file=sys.stderr)\nprint('AGY_ERROR: {\"short_error\":\"RESOURCE_EXHAUSTED (code 429): Individual quota reached. …\",\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429,…,\"retryable\":true,…}', file=sys.stderr)\nsys.exit(3)")
+    } else {
+        fake_script.to_owned()
+    };
+    fs::write(&fake, fake_script).unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     let wrapper = runtime.root.path().join("agy-wrapper");
     fs::write(
         &wrapper,
         include_str!("../../../docker/harness/agy-wrapper.sh")
-            .replace("/opt/harness/bin/agy-real", fake.to_str().unwrap()),
+            .replace("$bin_dir/agy-real", fake.to_str().unwrap()),
     )
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
@@ -225,6 +243,58 @@ print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'ok',
             |row| row.get(0),
         )
         .unwrap();
+    if quota_error {
+        assert_eq!(outcome, "failed");
+        let class: String = connection
+            .query_row(
+                "SELECT failure_class FROM job_results WHERE job_id=?1 AND attempt=?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(class, "weekly_quota_exhausted");
+        let load = |time| {
+            thala_store::facts::load_claim_facts_with_runtime_and_quota_ttl(
+                &connection,
+                &ClaimId::from("agy-wiring"),
+                "agy-wiring-runtime",
+                time,
+                21_600,
+            )
+            .unwrap()
+        };
+        let current = load(now());
+        let quota = current
+            .resources
+            .subscriptions
+            .iter()
+            .find(|q| q.agent_model.harness == "agy" && q.agent_model.model == "gemini-4-neon-high")
+            .unwrap();
+        let reset = quota.weekly_reset_unix.unwrap();
+        assert!((started + 344_149..=now() + 344_149).contains(&reset));
+        for (time, expected) in [
+            (started + 21_600, Some(0)),
+            (reset - 1, Some(0)),
+            (reset, None),
+        ] {
+            let loaded = load(time);
+            let quota = loaded
+                .resources
+                .subscriptions
+                .iter()
+                .find(|q| {
+                    q.agent_model.harness == "agy" && q.agent_model.model == "gemini-4-neon-high"
+                })
+                .unwrap();
+            assert_eq!(quota.weekly_remaining_pct, expected);
+        }
+        core.request_stop().unwrap();
+        assert!(core.wait().unwrap().success());
+        for child in children {
+            let _ = common::wait_for_child(child, Duration::from_secs(5));
+        }
+        return;
+    }
     assert_eq!(outcome, "completed");
     let usage = thala_store::facts::load_job_usage(&connection, &job.r#ref)
         .unwrap()

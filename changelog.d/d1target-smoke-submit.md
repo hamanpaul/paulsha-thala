@@ -1,0 +1,1 @@
+- 新增 installer smoke 提交內容固定檔案與 digest 驗證，支援同 UID 授權。

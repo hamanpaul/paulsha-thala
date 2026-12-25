@@ -716,7 +716,7 @@ fn s11_12_copilot_wrapper_rejects_missing_empty_and_nonregular_tokens() {
     fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
     let rewritten = Command::new("sed")
         .arg(format!(
-            "s|/opt/harness/node_modules/.bin/copilot|{}|g",
+            "s|$harness_root/node_modules/.bin/copilot|{}|g",
             recorder.display()
         ))
         .arg(source)
@@ -787,7 +787,7 @@ exec "$FAKE_COPILOT_BIN" "$@"
     fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
     let rewritten = Command::new("sed")
         .arg(format!(
-            "s|/opt/harness/node_modules/.bin/copilot|{}|g",
+            "s|$harness_root/node_modules/.bin/copilot|{}|g",
             recorder.display()
         ))
         .arg(source)
@@ -881,7 +881,7 @@ fn s11_12_copilot_wrapper_rejects_prompt_over_single_argument_limit() {
     fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
     let rewritten = Command::new("sed")
         .arg(format!(
-            "s|/opt/harness/node_modules/.bin/copilot|{}|g",
+            "s|$harness_root/node_modules/.bin/copilot|{}|g",
             recorder.display()
         ))
         .arg(source)
@@ -941,7 +941,7 @@ printf '%s\0' "$@" > "$HOME/received-argv"
         .join("../../docker/harness/copilot-wrapper.sh");
     let rewritten = Command::new("sed")
         .arg(format!(
-            "s|/opt/harness/node_modules/.bin/copilot|{}|g",
+            "s|$harness_root/node_modules/.bin/copilot|{}|g",
             recorder.display()
         ))
         .arg(source)
@@ -1132,7 +1132,7 @@ printf 'copilot version-fixture 1.0.92\n'
     write_executable_without_write_fd(
         &wrapper,
         &fs::read_to_string(source).unwrap().replace(
-            "/opt/harness/node_modules/.bin/copilot",
+            "$harness_root/node_modules/.bin/copilot",
             cli.to_str().unwrap(),
         ),
     );
@@ -1275,7 +1275,10 @@ fn s11_12_sp3_spike_records_the_shipped_copilot_decisions() {
         table["credential_files"],
         serde_json::json!(["copilot/token"])
     );
-    assert_eq!(table["models"], serde_json::json!(["mai-code-1.1-flash"]));
+    assert_eq!(
+        table["models"],
+        serde_json::json!(["mai-code-1.1-flash", "mai-code-2"])
+    );
 
     for recorded in [
         "1.0.92",
@@ -1362,7 +1365,10 @@ fn s11_12_copilot_image_default_includes_disabled_shipped_table() {
         .find(|table| table["harness"] == "copilot")
         .expect("image default must include shipped Copilot table");
     assert_eq!(copilot["dispatch_enabled"], false);
-    assert_eq!(copilot["models"], json!(["mai-code-1.1-flash"]));
+    assert_eq!(
+        copilot["models"],
+        json!(["mai-code-1.1-flash", "mai-code-2"])
+    );
     assert_eq!(copilot["credential_files"], json!(["copilot/token"]));
 }
 

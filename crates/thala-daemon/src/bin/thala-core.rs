@@ -1,7 +1,13 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use thala_daemon::config::load_config;
+use thala_daemon::config::{load_config as load_config_file, DaemonConfig};
+
+fn load_config(path: impl AsRef<std::path::Path>) -> std::io::Result<DaemonConfig> {
+    let mut config = load_config_file(path)?;
+    config.run_dir = std::env::var_os("THALA_RUN_DIR");
+    Ok(config)
+}
 use thala_domain::job::JobIsolation;
 use thala_domain::release::VolumeSetKey;
 
@@ -194,7 +200,11 @@ fn parse_core_crash_point(name: &str) -> Option<thala_daemon::crash_point::Crash
     use thala_daemon::crash_point::CrashPoint as C;
     match name {
         "core_harvest_before_commit" => Some(C::CoreHarvestBeforeCommit),
+        "core_harvest_after_commit" => Some(C::CoreHarvestAfterCommit),
+        "core_dispatch_before_commit" => Some(C::CoreDispatchBeforeCommit),
         "core_dispatch_after_commit" => Some(C::CoreDispatchAfterCommit),
+        "core_authorization_restore_before_commit" => Some(C::CoreAuthorizationRestoreBeforeCommit),
+        "core_authorization_restore_after_commit" => Some(C::CoreAuthorizationRestoreAfterCommit),
         "git_after_ref_update_before_result" => Some(C::GitAfterRefUpdateBeforeResult),
         "core_candidate_accepted_before_ref_intent" => {
             Some(C::CoreCandidateAcceptedBeforeRefIntent)

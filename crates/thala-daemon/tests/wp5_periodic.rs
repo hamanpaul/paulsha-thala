@@ -293,7 +293,7 @@ fn s11_12_periodic_persistence_failure_keeps_daemon_monitor_and_launch_running()
         "discovery persistence fault was not reached"
     );
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::RuntimeStatus,
     };
     assert!(matches!(

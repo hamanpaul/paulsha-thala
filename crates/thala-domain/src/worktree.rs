@@ -24,6 +24,15 @@ pub struct WorktreeIntent {
     pub temp_ref: Option<String>,
 }
 
+/// stage 的 worktree 是否建在 ship candidate 的合併樹上（有 temp_ref）。
+/// worktree 與 input_manifest 的 expected_build 共用此判斷（#110）。
+pub fn stage_checks_out_ship_tree(stage: &Stage) -> bool {
+    stage
+        .inputs
+        .iter()
+        .any(|input| matches!(input, StageInput::ShipCandidate))
+}
+
 pub fn worktree_intent_for(
     job: &JobRef,
     stage: &Stage,
@@ -48,10 +57,7 @@ pub fn worktree_intent_for(
         .into_owned();
     let branch = (stage.persona == Persona::Builder)
         .then(|| BranchName(format!("thala/{}/{}/{}", claim, stage.id, job.attempt)));
-    let temp_ref = stage
-        .inputs
-        .iter()
-        .any(|input| matches!(input, StageInput::ShipCandidate))
+    let temp_ref = stage_checks_out_ship_tree(stage)
         .then(|| ship_candidate.map(|candidate| format!("refs/thala/ship/{claim}/{candidate}")))
         .flatten();
     WorktreeIntent {
@@ -140,23 +146,33 @@ pub struct WorktreeCondition {
     pub not_referenced: bool,
 }
 
+fn superseded_unlaunched(facts: &ClaimFacts, job: &crate::job::Job) -> bool {
+    !job.current
+        && matches!(job.state, crate::job::JobState::Ready)
+        && job.last_runtime_envelope.is_none()
+        && !facts.launch_pending_jobs.contains(&job.r#ref)
+}
+
 /// Derive whether a registered worktree can be removed from the current claim facts.
 pub fn worktree_condition(facts: &ClaimFacts, record: &WorktreeRecord) -> WorktreeCondition {
     let job = facts.jobs.iter().find(|job| job.r#ref == record.intent.job);
-    let process_exited = job
-        .and_then(|job| job.last_runtime_envelope.as_ref())
-        .is_some_and(|envelope| {
+    let unlaunched = job.is_some_and(|job| superseded_unlaunched(facts, job));
+    let process_exited = unlaunched
+        || job
+            .and_then(|job| job.last_runtime_envelope.as_ref())
+            .is_some_and(|envelope| {
+                matches!(
+                    crate::job::liveness(envelope, &facts.current_runtime_instance_id),
+                    crate::job::Liveness::Impossible(_)
+                )
+            });
+    let terminal_collected = unlaunched
+        || job.is_some_and(|job| {
             matches!(
-                crate::job::liveness(envelope, &facts.current_runtime_instance_id),
-                crate::job::Liveness::Impossible(_)
+                &job.state,
+                crate::job::JobState::Terminal { collected: true }
             )
         });
-    let terminal_collected = job.is_some_and(|job| {
-        matches!(
-            &job.state,
-            crate::job::JobState::Terminal { collected: true }
-        )
-    });
 
     let outputs = facts
         .candidates
@@ -176,7 +192,8 @@ pub fn worktree_condition(facts: &ClaimFacts, record: &WorktreeRecord) -> Worktr
                 if job == &record.intent.job
         )
     });
-    let output_preserved = if job.map_or(true, |job| job.persona != Persona::Builder) {
+    let output_preserved = if unlaunched || job.map_or(true, |job| job.persona != Persona::Builder)
+    {
         true
     } else if outputs.is_empty() {
         has_not_retained_decision

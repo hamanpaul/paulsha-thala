@@ -190,8 +190,14 @@ impl TestEnv {
         self.run_ctl_with_env_timeout(args, stdin_data, extra_env, None)
     }
 
-    fn run_ctl_with_timeout(&self, args: &[&str], timeout_secs: u64) -> (i32, String, String) {
-        self.run_ctl_with_env_timeout(args, None, &[], Some(timeout_secs))
+    /// 時限為 `timeout_secs`；`stop_file` 一出現就以 TERM 結束 ctl（輪詢在測試端，不改腳本）。
+    fn run_ctl_until_file(
+        &self,
+        args: &[&str],
+        timeout_secs: u64,
+        stop_file: &std::path::Path,
+    ) -> (i32, String, String) {
+        self.run_ctl_inner(args, None, &[], Some(timeout_secs), Some(stop_file))
     }
 
     fn run_ctl_with_env_timeout(
@@ -200,6 +206,17 @@ impl TestEnv {
         stdin_data: Option<&[u8]>,
         extra_env: &[(&str, &str)],
         timeout_secs: Option<u64>,
+    ) -> (i32, String, String) {
+        self.run_ctl_inner(args, stdin_data, extra_env, timeout_secs, None)
+    }
+
+    fn run_ctl_inner(
+        &self,
+        args: &[&str],
+        stdin_data: Option<&[u8]>,
+        extra_env: &[(&str, &str)],
+        timeout_secs: Option<u64>,
+        stop_file: Option<&std::path::Path>,
     ) -> (i32, String, String) {
         use std::io::Write;
         use std::process::Stdio;
@@ -253,6 +270,36 @@ exec "$THALA_TEST_CTL" "$@"
             if let Some(mut stdin) = child.stdin.take() {
                 stdin.write_all(data).expect("write stdin");
             }
+        }
+        if let Some(stop_file) = stop_file {
+            let mut stdout = child.stdout.take().expect("stdout pipe");
+            let mut stderr = child.stderr.take().expect("stderr pipe");
+            let out_reader = std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+                buf
+            });
+            let err_reader = std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut stderr, &mut buf);
+                buf
+            });
+            let mut terminated = false;
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("poll thala-ctl") {
+                    break status;
+                }
+                if !terminated && stop_file.is_file() {
+                    terminated = true;
+                    let _ = Command::new("kill")
+                        .args(["-TERM", &child.id().to_string()])
+                        .status();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+            let stdout = String::from_utf8_lossy(&out_reader.join().unwrap()).into_owned();
+            let stderr = String::from_utf8_lossy(&err_reader.join().unwrap()).into_owned();
+            return (status.code().unwrap_or(99), stdout, stderr);
         }
         let output = child.wait_with_output().expect("wait thala-ctl");
         let code = output.status.code().unwrap_or(99);
@@ -591,7 +638,9 @@ fn m5_aud1_ops_log_appended_for_mutating_commands_stub() {
 #[test]
 fn m5_aud5_watch_is_bounded_readonly_and_keeps_output_in_tempdir() {
     let env = TestEnv::new();
-    let (code, stdout, stderr) = env.run_ctl_with_timeout(&["m5", "watch"], 3);
+    let evidence = env._dir.path().join("docs/m5-exit/watch.jsonl");
+    // 時限 20 秒；證據檔出現後立即以 TERM 結束，時限內沒出現則照舊失敗。
+    let (code, stdout, stderr) = env.run_ctl_until_file(&["m5", "watch"], 20, &evidence);
     assert!(
         code == 0 || code == 124 || code == 130 || code == 143,
         "watch exit {code} stdout={stdout} stderr={stderr}"
@@ -602,7 +651,7 @@ fn m5_aud5_watch_is_bounded_readonly_and_keeps_output_in_tempdir() {
         "read-only m5 watch must not append to ops.jsonl"
     );
     assert!(
-        env._dir.path().join("docs/m5-exit/watch.jsonl").is_file(),
+        evidence.is_file(),
         "m5 watch evidence must stay in the fixture tempdir"
     );
     let crate_evidence = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/m5-exit");

@@ -4105,3 +4105,324 @@ fn s17f_2_reconcile_isolates_orphan_when_worktree_root_is_inside_repo() {
         "canonical main checkout must not be reported: {doctor:?}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and the CI persona users"]
+fn linux_root_preparation_protects_shared_objects() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn snapshot(path: &Path, base: &Path, result: &mut BTreeMap<PathBuf, (u32, u32, u32)>) {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        if metadata.file_type().is_symlink() {
+            return;
+        }
+        result.insert(
+            path.strip_prefix(base).unwrap().to_owned(),
+            (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
+        );
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                snapshot(&entry.unwrap().path(), base, result);
+            }
+        }
+    }
+    fn shared_config(path: &Path) -> Option<String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .find(|line| {
+                line.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("sharedrepository")
+            })
+            .map(str::to_owned)
+    }
+
+    for root_preparation in [true, false] {
+        let runtime = TestRuntime::new_root_mode().unwrap();
+        let job = job(Some(expected_build()));
+        let target = PathBuf::from(&runtime.paths.worktree_root)
+            .join("claim-worktree")
+            .join(job.r#ref.job.as_ref())
+            .join(job.r#ref.attempt.to_string());
+        let objects = runtime.repo_dir.join(".git/objects");
+        let file = objects.join("fixture-object");
+        let dir = objects.join("fixture-directory");
+        fs::write(&file, b"fixture").unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o440)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+        let mut before = BTreeMap::new();
+        snapshot(&objects, &objects, &mut before);
+        let config_path = runtime.repo_dir.join(".git/config");
+        let config_before = shared_config(&config_path);
+        let mut config = daemon_config(&runtime).unwrap();
+        let owner = if root_preparation {
+            (0, 0)
+        } else {
+            (common::TEST_JOB_UID, common::TEST_JOB_GID)
+        };
+        config.persona_uids.insert(job.persona, owner);
+        config.core_uid = Some((common::TEST_CORE_UID, common::TEST_CORE_GID));
+        let runtime_dir = PathBuf::from(&runtime.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        fs::create_dir_all(&runtime_dir).unwrap();
+        thala_daemon::platform::unix::set_owner(&runtime_dir, 0, common::TEST_CORE_GID).unwrap();
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o750)).unwrap();
+        thala_daemon::worktree::ensure_worktree_created(
+            &config,
+            &seeded_connection(&job),
+            &job,
+            &intent(&job, &target),
+            &checkout(&runtime),
+            thala_domain::job::JobIsolation::UidSeparated,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let mut after = BTreeMap::new();
+        snapshot(&objects, &objects, &mut after);
+        let admin = worktree_admin_directory(&target);
+        if root_preparation {
+            assert_eq!(
+                before.keys().collect::<Vec<_>>(),
+                after.keys().collect::<Vec<_>>()
+            );
+            for (path, &(uid, gid, mode)) in &after {
+                assert_eq!((uid, gid), (common::TEST_CORE_UID, common::TEST_CORE_GID));
+                assert_eq!(
+                    mode,
+                    if objects.join(path).is_dir() {
+                        0o755
+                    } else {
+                        0o444
+                    }
+                );
+            }
+            assert!(shared_config(&config_path).unwrap().contains("0640"));
+            for path in ["refs", "refs/worktree", "refs/bisect", "refs/rewritten"] {
+                let metadata = fs::metadata(admin.join(path)).unwrap();
+                assert!(metadata.is_dir());
+                assert_eq!(metadata.gid(), common::TEST_CORE_GID);
+            }
+        } else {
+            assert_eq!(before, after);
+            assert_eq!(shared_config(&config_path), config_before);
+            let metadata = fs::metadata(admin).unwrap();
+            assert_eq!((metadata.uid(), metadata.gid()), owner);
+        }
+    }
+}
+
+#[test]
+fn superseded_unlaunched_worktree_is_reconciled() {
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let commit = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    git.worktree_add(&path, &commit, None).unwrap();
+    let intent = intent(&job, &path);
+    thala_store::write::insert_worktree_intent(&connection, &intent).unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Created,
+    )
+    .unwrap();
+    assert!(thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Deleted
+    )
+    .is_err());
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_000).unwrap();
+    for update in [
+        "UPDATE jobs SET pid = 123 WHERE job_id = ?1 AND attempt = ?2",
+        "UPDATE jobs SET state = 'launched' WHERE job_id = ?1 AND attempt = ?2",
+    ] {
+        connection.execute_batch("SAVEPOINT trigger_case").unwrap();
+        connection
+            .execute(
+                update,
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            )
+            .unwrap();
+        let error = connection.execute("INSERT INTO worktree_events(worktree_id, seq, kind) VALUES (?1, 9223372036854775807, 'deleted')", [&intent.id.0]).unwrap_err();
+        assert!(
+            error.to_string().contains("CandidateNotRetained"),
+            "{error}"
+        );
+        connection
+            .execute_batch("ROLLBACK TO trigger_case; RELEASE trigger_case")
+            .unwrap();
+    }
+    common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_001).unwrap();
+    let deleted: Option<i64> = connection
+        .query_row(
+            "SELECT deleted_seq FROM worktrees WHERE worktree_id = ?1",
+            [&intent.id.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(deleted.is_some());
+    assert!(!path.exists());
+}
+
+#[test]
+fn superseded_repair_worktree_releases_workspace_capacity() {
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction, WaitingCondition};
+    use thala_domain::ports::DeterministicFallback;
+
+    let (runtime, config, connection, mut job) = common::worktree_cleanup::ready_builder_fixture();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let mut authorization = facts.authorization;
+    authorization.version += 1;
+    authorization.max_concurrent_jobs_global = 1;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &job.claim,
+        authorization.version,
+        &authorization,
+    )
+    .unwrap();
+    connection
+        .execute(
+            "UPDATE claims SET authorization_version = ?1 WHERE claim_id = ?2",
+            rusqlite::params![authorization.version, job.claim.as_ref()],
+        )
+        .unwrap();
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_000).unwrap();
+    job.r#ref.attempt = 2;
+    thala_store::write::insert_job(&connection, &job).unwrap();
+    let path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let commit = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    git.worktree_add(&path, &commit, None).unwrap();
+    let intent = intent(&job, &path);
+    thala_store::write::insert_worktree_intent(&connection, &intent).unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Created,
+    )
+    .unwrap();
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
+    let derive = || {
+        let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+        let git = thala_testkit::builders::facts_git_for_test(&facts);
+        let next = derive_next_step(&facts, &git, &DeterministicFallback);
+        (facts.resources.workspace_capacity, next)
+    };
+    let (capacity, before) = derive();
+    assert_eq!(capacity, 0);
+    assert!(
+        matches!(&before, Derivation::Continue(step) if step.actions().contains(&NextAction::Waiting(WaitingCondition::WorkspaceCapacity))),
+        "{before:?}"
+    );
+    common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_002).unwrap();
+    let deleted: Option<i64> = connection
+        .query_row(
+            "SELECT deleted_seq FROM worktrees WHERE worktree_id = ?1",
+            [&intent.id.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(deleted.is_some());
+    let (capacity, after) = derive();
+    assert_eq!(capacity, 1);
+    assert!(
+        !matches!(&after, Derivation::Continue(step) if step.actions().contains(&NextAction::Waiting(WaitingCondition::WorkspaceCapacity))),
+        "{after:?}"
+    );
+}
+
+#[test]
+fn legacy_superseded_unlaunched_worktree_is_reconciled_on_first_pass() {
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let commit = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    git.worktree_add(&path, &commit, None).unwrap();
+    let intent = intent(&job, &path);
+    thala_store::write::insert_worktree_intent(&connection, &intent).unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Created,
+    )
+    .unwrap();
+    // 模擬舊版留下的資料，不呼叫目前的 supersede 流程。
+    connection
+        .execute(
+            "UPDATE jobs SET is_current = 0 WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+        )
+        .unwrap();
+    common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_001).unwrap();
+    let deleted: Option<i64> = connection
+        .query_row(
+            "SELECT deleted_seq FROM worktrees WHERE worktree_id = ?1",
+            [&intent.id.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(deleted.is_some());
+    assert!(!path.exists());
+}
+
+#[test]
+fn superseded_pending_worktree_remains_live() {
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let commit = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    git.worktree_add(&path, &commit, None).unwrap();
+    let intent = intent(&job, &path);
+    thala_store::write::insert_worktree_intent(&connection, &intent).unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Created,
+    )
+    .unwrap();
+    connection
+        .execute(
+            "UPDATE jobs SET launch_pending_seq = created_seq WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+        )
+        .unwrap();
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_000).unwrap();
+    assert!(thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Deleted
+    )
+    .is_err());
+    common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_001).unwrap();
+    let deleted: Option<i64> = connection
+        .query_row(
+            "SELECT deleted_seq FROM worktrees WHERE worktree_id = ?1",
+            [&intent.id.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(deleted.is_none());
+    assert!(path.exists());
+}

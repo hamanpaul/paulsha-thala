@@ -3412,9 +3412,8 @@ mod wf5_r12_migration {
                 None,
                 BTreeMap::new(),
             );
-            // The store guard rejects the write, though revise_authorization currently maps
-            // StoreError::InvalidData to the generic store-failure exit code.
-            assert_ne!(exit, 0, "CLI 不得接受放寬子授權：{operation:?}");
+            // store 拒絕放寬子授權，CLI 回傳前置檢查拒絕。
+            assert_eq!(exit, 3, "CLI 不得接受放寬子授權：{operation:?}");
             assert_eq!(wf5_authorization_rows(&connection, child), before);
         }
 

@@ -498,6 +498,7 @@ pub enum Recovery {
 #[serde(rename_all = "snake_case")]
 pub enum WaitKind {
     RateLimit,
+    // 目前沒有失敗類別對應它：Capacity 失敗改為 Reassign；本機格數已滿的等待走 resource_capacity_wait。
     AgentCapacity,
 }
 
@@ -508,8 +509,8 @@ impl FailureClass {
             Self::WeeklyQuotaLow
             | Self::WeeklyQuotaExhausted
             | Self::ModelUnavailable
-            | Self::ModelMismatch => Recovery::Reassign,
-            Self::Capacity => Recovery::Wait(WaitKind::AgentCapacity),
+            | Self::ModelMismatch
+            | Self::Capacity => Recovery::Reassign,
             Self::Auth | Self::Sandbox | Self::ExecutorConfig => Recovery::Blocked,
             Self::Timeout | Self::ProcessCrash => Recovery::Retry,
             Self::ContractViolation
@@ -1030,6 +1031,85 @@ pub fn stage_dispatch_holds(
     holds
 }
 
+/// Ready job 預留後策略或授權被切換的原因（序號比較，不讀凍結 trace）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadyReselectReason {
+    /// 排程策略在預留之後啟用。
+    PolicyActivated { activated_seq: Seq },
+    /// 授權在預留之後修訂；授權優先於策略。
+    AuthorizationRevised { version: u32, seq: Seq },
+}
+
+/// job 的預留序號：ledger 中 reservation 相同的 Reserve 條目最大序號。
+pub(crate) fn reserved_seq(facts: &crate::facts::ClaimFacts, job: &Job) -> Option<Seq> {
+    facts
+        .ledger
+        .iter()
+        .filter(|entry| {
+            entry.kind == crate::budget::LedgerKind::Reserve && entry.reservation == job.reservation
+        })
+        .map(|entry| entry.seq)
+        .max()
+}
+
+/// 判斷 current Ready job 是否因預留後的策略啟用或授權修訂而需要重選。
+/// 以 store 序號比較：預留序號取自 ledger 中 reservation 等於 job.reservation 的 Reserve 條目最大序號（store 寫入的 Reserve job 欄位為 None）。
+/// launch pending、非 Ready、非 current、local gate 或找不到預留序號一律回 None。
+pub fn ready_reselect_reason(
+    facts: &crate::facts::ClaimFacts,
+    job: &Job,
+) -> Option<ReadyReselectReason> {
+    if !job.current
+        || job.state != JobState::Ready
+        || job.agent_model == AgentModel::local_gate()
+        || facts.launch_pending_jobs.contains(&job.r#ref)
+    {
+        return None;
+    }
+    let reserved = reserved_seq(facts, job)?;
+    if let Some(seq) = facts.authorization_latest_seq.filter(|seq| *seq > reserved) {
+        return Some(ReadyReselectReason::AuthorizationRevised {
+            version: facts.authorization_latest_version,
+            seq,
+        });
+    }
+    facts
+        .scheduling
+        .as_ref()
+        .filter(|scheduling| scheduling.activated_seq > reserved)
+        .map(|scheduling| ReadyReselectReason::PolicyActivated {
+            activated_seq: scheduling.activated_seq,
+        })
+}
+
+/// 凍結的 Ready job：有啟用策略，stage 有本 claim 的 current Ready job，不是 local gate、
+/// 且 `ready_reselect_reason` 回 None。多個時取 attempt 最小者。
+/// 這是凍結判定的唯一來源；選模（next_step）與對帳（reconcile_pending_ready）都由它或
+/// `ready_reselect_reason` 衍生。
+pub fn frozen_ready_job<'a>(
+    facts: &'a crate::facts::ClaimFacts,
+    stage: &StageId,
+) -> Option<&'a Job> {
+    facts.scheduling.as_ref()?;
+    facts
+        .jobs
+        .iter()
+        .filter(|job| {
+            job.stage == *stage
+                && job.current
+                && job.state == JobState::Ready
+                && job.agent_model != AgentModel::local_gate()
+                && ready_reselect_reason(facts, job).is_none()
+        })
+        .min_by(|left, right| {
+            left.r#ref
+                .attempt
+                .cmp(&right.r#ref.attempt)
+                .then_with(|| left.r#ref.cmp(&right.r#ref))
+        })
+}
+
 pub fn ready_binding_eq(job: &Job, ready: &crate::next_step::ReadyJob) -> bool {
     job.stage == ready.stage
         && job.persona == ready.persona
@@ -1087,7 +1167,10 @@ pub fn reconcile_pending_ready(
         } else {
             neutral_ready
         };
-        if candidate.is_some_and(|ready| ready_binding_eq(job, ready))
+        // 預留後策略啟用或授權修訂：即使新綁定相同也取代並重新派工（僅限有啟用策略）。
+        let reselect = facts.scheduling.is_some() && ready_reselect_reason(facts, job).is_some();
+        if !reselect
+            && candidate.is_some_and(|ready| ready_binding_eq(job, ready))
             && kept_stages.insert(job.stage.clone())
         {
             keep_pending.push(job.r#ref.clone());
@@ -1526,7 +1609,7 @@ mod tests {
             (RateLimited, "wait"),
             (WeeklyQuotaLow, "reassign"),
             (WeeklyQuotaExhausted, "reassign"),
-            (Capacity, "wait"),
+            (Capacity, "reassign"),
             (Auth, "blocked"),
             (Sandbox, "blocked"),
             (ExecutorConfig, "blocked"),
@@ -1555,10 +1638,7 @@ mod tests {
             FailureClass::RateLimited.recovery(),
             Recovery::Wait(WaitKind::RateLimit)
         );
-        assert_eq!(
-            FailureClass::Capacity.recovery(),
-            Recovery::Wait(WaitKind::AgentCapacity)
-        );
+        assert_eq!(FailureClass::Capacity.recovery(), Recovery::Reassign);
     }
 
     #[test]

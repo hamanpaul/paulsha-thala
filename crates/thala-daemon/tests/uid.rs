@@ -1521,6 +1521,172 @@ fn windows_s11_6_non_root_runs_same_uid_with_diagnostic() {
     assert!(observed.readable, "same-UID inspection became unreadable");
 }
 
+#[cfg(target_os = "linux")]
+mod local_root {
+    fn require_deployment_cgroup() {
+        let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        assert!(
+            cgroup
+                .lines()
+                .any(|line| line.strip_prefix("0::").is_some_and(|path| path != "/")),
+            "需要非根 cgroup v2"
+        );
+    }
+
+    #[test]
+    #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_unlaunched_incident_retry_cleans_and_releases() {
+        require_deployment_cgroup();
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+        use thala_daemon::config::DeploymentKind;
+        use thala_domain::job::JobRef;
+
+        let (_runtime, config, connection) = super::m4_wp8::setup_deployment(DeploymentKind::Local);
+        connection
+            .execute_batch(
+                "INSERT INTO specs(spec_id,version,content_json,content_digest,created_seq)
+               VALUES('spec-1',1,'{}','spec',1);
+             INSERT INTO workflows(workflow_identity,kind,version,definition_json)
+               VALUES('wf-1','classify_children',1,'{}');
+             INSERT INTO claims(claim_id,root_claim_id,repo,target_branch,spec_id,spec_version,
+                                workflow_identity,authorization_version,created_seq)
+               VALUES('claim-1','claim-1','org/repo','main','spec-1',1,'wf-1',1,2);
+             INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,
+                              shell,stage_contract_digest,input_manifest_digest,input_manifest_json,
+                              skill_list_digest,reservation_id,generation,state,is_current,
+                              terminal_collected,created_seq)
+               VALUES('job-1',1,'claim-1','stage-1','builder','codex','model','bash','stage',
+                      'input','{}','skills','res-1',0,'ready',1,0,3);
+             INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq)
+               VALUES('job-1:1','builder',24100,24100,'job-1',1,4);",
+            )
+            .unwrap();
+        let job = JobRef {
+            job: "job-1".into(),
+            attempt: 1,
+        };
+        let incident = thala_store::write::record_isolation_incident(
+            &connection,
+            &job,
+            &"claim-1".into(),
+            "launch_prepare",
+            "lease_unsafe",
+            "test",
+            20,
+        )
+        .unwrap();
+        let paths = [
+            &config.paths.job_tmp_root,
+            &config.paths.attempt_objects_root,
+        ]
+        .map(|root| std::path::Path::new(root).join("job-1@1"));
+        for path in &paths {
+            std::fs::create_dir_all(path).unwrap();
+            thala_daemon::platform::unix::set_owner(path, 24100, 24100).unwrap();
+            std::fs::write(path.join("marker"), b"scene").unwrap();
+        }
+        let mut command = Command::new("/bin/sleep");
+        command
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        thala_daemon::platform::unix::apply_container_job_credentials(&mut command, 24100, 24100);
+        let mut child = command.spawn().unwrap();
+        thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(
+            thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(paths.iter().all(|p| p.join("marker").is_file()));
+        let count = || -> i64 {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM isolation_incident_cleanups",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(count(), 0);
+        thala_store::write::resolve_isolation_incident(
+            &connection,
+            &incident,
+            "retry",
+            "owner retry",
+            30,
+            60,
+        )
+        .unwrap();
+        let mut status = None;
+        for _ in 0..3 {
+            thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+            if status.is_none() {
+                status = child.try_wait().unwrap();
+            }
+            if thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(status.expect("程序仍在執行").signal(), Some(9));
+        assert_eq!(count(), 1);
+        assert!(thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .is_empty());
+        assert!(paths.iter().all(|p| !p.exists()));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[ignore = "需要 Linux root、CI 池帳號與 Core；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_builder_lease_roundtrip() {
+        require_deployment_cgroup();
+        let _guard = thala_daemon::launch::override_local_uid_lease_for_test(Some(true));
+        super::m4_wp8::builder_roundtrip_deployment(
+            "valid",
+            thala_daemon::config::DeploymentKind::Local,
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_forge_gate_rejected() {
+        require_deployment_cgroup();
+        let _guard = thala_daemon::launch::override_local_uid_lease_for_test(Some(true));
+        super::m4_wp8::forge_gate_rejected(thala_daemon::config::DeploymentKind::Local);
+    }
+
+    #[test]
+    #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_candidate_daemon_uses_isolated_state_and_socket() {
+        require_deployment_cgroup();
+        super::m4_wp8::candidate_daemon_isolated(thala_daemon::config::DeploymentKind::Local);
+    }
+
+    #[test]
+    #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_straggler_killed_then_lease_released() {
+        require_deployment_cgroup();
+        super::m4_wp8::straggler_test(thala_daemon::config::DeploymentKind::Local);
+    }
+
+    #[test]
+    #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_residue_removed_before_lease_release() {
+        require_deployment_cgroup();
+        super::m4_wp8::residual_test(thala_daemon::config::DeploymentKind::Local);
+    }
+}
+
 // M4 WP8: these are enumerated and executed by the existing uid executable in CI's root step.
 #[cfg(target_os = "linux")]
 mod m4_wp8 {
@@ -1559,13 +1725,19 @@ mod m4_wp8 {
     }
 
     fn setup() -> (common::TestRuntime, DaemonConfig, StoreConnectionReceipt) {
+        setup_deployment(DeploymentKind::Container)
+    }
+
+    pub(super) fn setup_deployment(
+        deployment: DeploymentKind,
+    ) -> (common::TestRuntime, DaemonConfig, StoreConnectionReceipt) {
         assert!(
             thala_daemon::platform::unix::is_root(),
             "run through CI root-mode step"
         );
         let runtime = common::TestRuntime::new_root_mode().unwrap();
         let mut config = common::daemon_config(&runtime).unwrap();
-        config.deployment = DeploymentKind::Container;
+        config.deployment = deployment;
         config.same_uid_execution_enabled = false;
         config.straggler_grace_secs = 0;
         // These fixtures report skill usage through the shipped harness protocol.
@@ -1699,6 +1871,58 @@ mod m4_wp8 {
         }
     }
 
+    #[test]
+    #[ignore = "requires root and CI UID pools; production wrapper with job-private TMPDIR"]
+    fn container_forge_gate_rejected() {
+        forge_gate_rejected(DeploymentKind::Container);
+    }
+
+    pub(super) fn forge_gate_rejected(deployment: DeploymentKind) {
+        let (runtime, config, connection) = setup_deployment(deployment);
+        mode(Path::new(&config.paths.state_db), 0o600);
+        let job = ready_gate(&runtime, &connection, "true", "forge", None);
+        let mut wrappers = Vec::new();
+        let mut doctor = Vec::new();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            "wp8-runtime",
+            Some(JobIsolation::UidSeparated),
+            &BTreeMap::new(),
+            &mut doctor,
+            &mut wrappers,
+            &common::launch::TestProcessTree::new(),
+        )
+        .unwrap();
+        assert!(wrappers.is_empty(), "{doctor:?}");
+        assert_eq!(
+            doctor
+                .iter()
+                .filter(|entry| entry.kind
+                    == thala_domain::projection::DoctorKind::CredentialNotCopied
+                    && entry.job.as_ref() == Some(&job.r#ref))
+                .count(),
+            1
+        );
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM uid_leases WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        let key = format!("{}@{}", job.r#ref.job, job.r#ref.attempt);
+        assert!(!Path::new(&config.paths.runtime_root)
+            .join(format!("job-{key}"))
+            .join("launch.json")
+            .exists());
+        assert!(!Path::new(&config.paths.candidate_test_root)
+            .join(key)
+            .join("home")
+            .exists());
+    }
+
     fn run_as(uid: u32, operation: impl FnOnce() -> std::io::Result<bool>) -> bool {
         thala_daemon::platform::unix::run_as_uid(uid, uid, operation).unwrap()
     }
@@ -1788,7 +2012,11 @@ mod m4_wp8 {
     #[test]
     #[ignore = "requires root, CI UID pools, and Unix sockets"]
     fn s17d_1_candidate_daemon_uses_isolated_state_and_socket() {
-        let (runtime, mut config, connection) = setup();
+        candidate_daemon_isolated(DeploymentKind::Container);
+    }
+
+    pub(super) fn candidate_daemon_isolated(deployment: DeploymentKind) {
+        let (runtime, mut config, connection) = setup_deployment(deployment);
         fs::create_dir_all(runtime.repo_dir.join("fixture_pkg")).unwrap();
         fs::write(
             runtime.repo_dir.join("fixture_pkg/__init__.py"),
@@ -1898,6 +2126,12 @@ finally:
         }
         let directory = Path::new(&config.paths.runtime_root)
             .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let launch: thala_domain::job::LaunchRecord =
+            thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
+        let candidate_root = Path::new(&config.paths.candidate_test_root)
+            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+        assert_eq!(Path::new(&launch.job_home), candidate_root.join("home"));
+        assert_eq!(Path::new(&launch.env["TMPDIR"]), candidate_root.join("tmp"));
         let terminal: TerminalRecord =
             thala_daemon::envelope_io::read_json(directory.join("terminal.json")).unwrap();
         assert_eq!(
@@ -2175,7 +2409,37 @@ finally:
     #[test]
     #[ignore = "requires root and CI UID pools"]
     fn s11_6_uid_release_requires_no_residual_files_in_shared_writable_dirs() {
-        let (_runtime, config, connection) = setup();
+        residual_test(DeploymentKind::Container);
+    }
+
+    struct ResidualCleanup {
+        paths: Vec<std::path::PathBuf>,
+        mq_name: String,
+        shmid: Option<i32>,
+        created: bool,
+    }
+
+    impl Drop for ResidualCleanup {
+        fn drop(&mut self) {
+            for path in &self.paths {
+                let _ = fs::remove_file(path);
+            }
+            if !self.created {
+                return;
+            }
+            let mut cleanup = Command::new("python3");
+            cleanup.env_clear().args(["-c", "import ctypes,sys; l=ctypes.CDLL(None); l.mq_unlink(sys.argv[1].encode()); l.shmctl(int(sys.argv[2]),0,None) if int(sys.argv[2]) >= 0 else None", &self.mq_name, &self.shmid.unwrap_or(-1).to_string()]);
+            thala_daemon::platform::unix::apply_container_job_credentials(
+                &mut cleanup,
+                24100,
+                24100,
+            );
+            let _ = cleanup.status();
+        }
+    }
+
+    pub(super) fn residual_test(deployment: DeploymentKind) {
+        let (_runtime, config, connection) = setup_deployment(deployment);
         let job = seed(&connection, 1, 24100, "builder");
         thala_daemon::uid_lease::lease_apply(&connection, &config, &job).unwrap();
         let unique = format!("wp8-{}", std::process::id());
@@ -2183,18 +2447,41 @@ finally:
             Path::new("/tmp").join(&unique),
             Path::new("/dev/shm").join(&unique),
         ];
+        let socket_path = Path::new("/tmp").join(format!("{unique}.sock"));
+        let mq_name = format!("/{unique}");
+        let foreign = Path::new("/tmp").join(format!("{unique}.foreign"));
+        let mut cleanup = ResidualCleanup {
+            paths: Vec::new(),
+            mq_name: mq_name.clone(),
+            shmid: None,
+            created: false,
+        };
+        if matches!(deployment, DeploymentKind::Local) {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&foreign)
+                .unwrap()
+                .write_all(b"unrelated")
+                .unwrap();
+            cleanup.paths.push(foreign.clone());
+        }
         for path in &leftovers {
             assert!(run_as(24100, || {
-                fs::write(path, b"residual")?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)?;
                 Ok(true)
             }));
+            cleanup.paths.push(path.clone());
         }
-        let socket_path = Path::new("/tmp").join(format!("{unique}.sock"));
         assert!(run_as(24100, || {
             let _socket = std::os::unix::net::UnixListener::bind(&socket_path)?;
             Ok(true)
         }));
-        let mq_name = format!("/{unique}");
+        cleanup.paths.push(socket_path.clone());
         let mut ipc = Command::new("python3");
         ipc.env_clear().args([
             "-c",
@@ -2211,7 +2498,10 @@ if shm < 0:
     raise OSError(ctypes.get_errno(), 'shmget')
 lib.shmat.restype = ctypes.c_void_p
 address = lib.shmat(shm, None, 0)
-assert address != ctypes.c_void_p(-1).value, ctypes.get_errno()
+if address == ctypes.c_void_p(-1).value:
+    lib.shmctl(shm, 0, None)
+    lib.mq_unlink(name)
+    raise OSError(ctypes.get_errno(), 'shmat')
 ctypes.memmove(address, b'prior-attempt-canary', 20)
 lib.shmdt(ctypes.c_void_p(address))
 print(shm)
@@ -2230,6 +2520,20 @@ print(shm)
             .trim()
             .parse::<i32>()
             .unwrap();
+        cleanup.shmid = Some(shmid);
+        cleanup.created = true;
+        if matches!(deployment, DeploymentKind::Local) {
+            thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+            assert!(thala_daemon::uid_lease::processes_cleared(&connection, &job).unwrap());
+            assert_eq!(
+                thala_store::facts::load_uid_leases(&connection, false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(leftovers.iter().all(|path| path.exists()) && socket_path.exists());
+            assert!(Path::new("/dev/mqueue").join(&unique).exists());
+        }
         let result = thala_daemon::uid_lease::tick(&connection, &config);
         let files_removed = leftovers.iter().all(|path| !path.exists()) && !socket_path.exists();
         let mq_removed = !Path::new("/dev/mqueue").join(&unique).exists();
@@ -2238,12 +2542,16 @@ print(shm)
             .lines()
             .skip(1)
             .any(|line| line.split_whitespace().nth(1) == Some(shmid.to_string().as_str()));
-        // Clean the isolated test UID's IPC even if a broken reaper made this assertion fail.
-        let mut cleanup = Command::new("python3");
-        cleanup.env_clear().args(["-c", "import ctypes,sys; l=ctypes.CDLL(None); l.mq_unlink(sys.argv[1].encode()); l.shmctl(int(sys.argv[2]),0,None)", &mq_name, &shmid.to_string()]);
-        thala_daemon::platform::unix::apply_container_job_credentials(&mut cleanup, 24100, 24100);
-        assert!(cleanup.status().unwrap().success());
+        if shm_removed {
+            cleanup.shmid = None;
+        }
+        if mq_removed && shm_removed {
+            cleanup.created = false;
+        }
         result.unwrap();
+        if matches!(deployment, DeploymentKind::Local) {
+            assert_eq!(fs::read(&foreign).unwrap(), b"unrelated");
+        }
         assert!(files_removed, "file or AF_UNIX residue survived release");
         assert!(mq_removed, "POSIX mq survived release");
         assert!(shm_removed, "SysV shm survived release");
@@ -2431,7 +2739,11 @@ print(shm)
     #[test]
     #[ignore = "requires root and CI UID pools"]
     fn s11_6_uid_lease_not_reused_while_process_with_uid_alive() {
-        let (_runtime, mut config, connection) = setup();
+        straggler_test(DeploymentKind::Container);
+    }
+
+    pub(super) fn straggler_test(deployment: DeploymentKind) {
+        let (_runtime, mut config, connection) = setup_deployment(deployment);
         let job = seed(&connection, 1, 24100, "builder");
         thala_daemon::uid_lease::lease_apply(&connection, &config, &job).unwrap();
         let mut command = Command::new("/usr/bin/setsid");
@@ -2452,6 +2764,12 @@ print(shm)
                 .len(),
             1
         );
+        if matches!(deployment, DeploymentKind::Local) {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "grace 期間 straggler 必須持續執行"
+            );
+        }
         config.straggler_grace_secs = 0;
         thala_daemon::uid_lease::tick(&connection, &config).unwrap();
         assert!(
@@ -2460,8 +2778,28 @@ print(shm)
         );
         // The test process plays the tini/init parent here; the dedicated UID reaper must not
         // wait for another parent's child. A production orphan is adopted by tini instead.
-        let _ = child.wait();
+        let status = child.wait().unwrap();
+        if matches!(deployment, DeploymentKind::Local) {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(9));
+            assert_eq!(
+                thala_store::facts::load_uid_leases(&connection, false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
         thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        if matches!(deployment, DeploymentKind::Local) {
+            assert!(thala_daemon::uid_lease::processes_cleared(&connection, &job).unwrap());
+            assert_eq!(
+                thala_store::facts::load_uid_leases(&connection, false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        }
         assert!(thala_store::facts::load_uid_leases(&connection, false)
             .unwrap()
             .is_empty());
@@ -2826,6 +3164,66 @@ print(shm)
         job
     }
 
+    struct LeaseCheckingTree<'a> {
+        inner: common::launch::TestProcessTree,
+        connection: &'a StoreConnectionReceipt,
+        job: &'a JobRef,
+        local: bool,
+        checked: std::cell::Cell<bool>,
+    }
+
+    impl thala_daemon::platform::ProcessTreePort for LeaseCheckingTree<'_> {
+        fn spawn_wrapper(
+            &self,
+            launch_path: &str,
+            config_path: &str,
+            launch: &thala_domain::job::LaunchRecord,
+        ) -> Result<std::process::Child, thala_daemon::platform::LaunchError> {
+            if self.local {
+                let leases = thala_store::facts::load_uid_leases(self.connection, false).unwrap();
+                let lease = leases.iter().find(|lease| lease.job == *self.job).unwrap();
+                assert_eq!(lease.pool, UidPoolKind::Builder);
+                let recorded: thala_domain::job::LaunchRecord =
+                    thala_daemon::envelope_io::read_json(launch_path).unwrap();
+                assert_eq!(recorded.uid_gid, Some((lease.uid, lease.gid)));
+                assert_eq!(launch.uid_gid, recorded.uid_gid);
+                self.checked.set(true);
+            }
+            self.inner.spawn_wrapper(launch_path, config_path, launch)
+        }
+
+        fn probe(
+            &self,
+            runtime: &thala_domain::job::RuntimeRecord,
+        ) -> thala_domain::job::ProcessFacts {
+            self.inner.probe(runtime)
+        }
+
+        fn nonce_process_exists(
+            &self,
+            nonce: &str,
+            launch: &thala_domain::job::LaunchRecord,
+        ) -> Option<bool> {
+            self.inner.nonce_process_exists(nonce, launch)
+        }
+
+        fn kill_tree(
+            &self,
+            runtime: &thala_domain::job::RuntimeRecord,
+            grace_secs: u64,
+        ) -> Result<(), thala_daemon::platform::LaunchError> {
+            self.inner.kill_tree(runtime, grace_secs)
+        }
+
+        fn kill_by_nonce(
+            &self,
+            launch: &thala_domain::job::LaunchRecord,
+            grace_secs: u64,
+        ) -> Result<(), thala_daemon::platform::LaunchError> {
+            self.inner.kill_by_nonce(launch, grace_secs)
+        }
+    }
+
     fn builder_roundtrip(
         case: &str,
     ) -> (
@@ -2834,8 +3232,52 @@ print(shm)
         StoreConnectionReceipt,
         thala_domain::ids::CommitId,
     ) {
+        builder_roundtrip_deployment(case, DeploymentKind::Container)
+    }
+
+    pub(super) fn builder_roundtrip_deployment(
+        case: &str,
+        deployment: DeploymentKind,
+    ) -> (
+        common::TestRuntime,
+        DaemonConfig,
+        StoreConnectionReceipt,
+        thala_domain::ids::CommitId,
+    ) {
         use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
-        let (runtime, mut config, connection) = setup();
+        let (runtime, mut config, connection) = setup_deployment(deployment);
+        let local = deployment == DeploymentKind::Local;
+        let shared_objects = runtime.repo_dir.join(".git/objects");
+        fn nodes(root: &Path) -> Vec<(std::path::PathBuf, u32, u32)> {
+            fn walk(root: &Path, path: &Path, result: &mut Vec<(std::path::PathBuf, u32, u32)>) {
+                let meta = fs::symlink_metadata(path).unwrap();
+                result.push((
+                    path.strip_prefix(root).unwrap().to_owned(),
+                    meta.uid(),
+                    meta.mode(),
+                ));
+                if meta.is_dir() {
+                    for entry in fs::read_dir(path).unwrap() {
+                        walk(root, &entry.unwrap().path(), result);
+                    }
+                }
+            }
+            let mut result = Vec::new();
+            walk(root, root, &mut result);
+            result.sort();
+            result
+        }
+        let before_objects = nodes(&shared_objects);
+        let source_marker =
+            Path::new(&config.paths.credential_source_home).join(".codex/auth.json");
+        if local {
+            fs::create_dir_all(source_marker.parent().unwrap()).unwrap();
+            fs::write(&source_marker, b"source-fixture").unwrap();
+            let cache = Path::new(&config.paths.credential_cache_dir).join(".codex/auth.json");
+            fs::create_dir_all(cache.parent().unwrap()).unwrap();
+            fs::write(cache, b"grant-fixture").unwrap();
+        }
+
         let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
         let head = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
         let mut facts = builder_claim_facts("wp8-builder", &head);
@@ -2858,10 +3300,20 @@ print(shm)
                 r#"; object=$(git rev-parse HEAD:first.txt); prefix=$(printf %.2s "$object"); suffix=${object#??}; rm "$GIT_OBJECT_DIRECTORY/$prefix/$suffix""#
             }
             "repack" => repack_attempt_command(),
-            "valid" | "wrapper-dead" | "terminal-straggler" | "spawn-fail" | "prep-attack" => "",
+            "valid"
+            | "wrapper-dead"
+            | "terminal-straggler"
+            | "spawn-fail"
+            | "prep-attack"
+            | "repack-before-commit" => "",
             _ => panic!("unknown WP8 case"),
         };
-        let action = format!("alias.wp8=!cat /proc/self/status > \"$HOME/status.txt\"; printf first > first.txt; printf second > second.txt; git add first.txt second.txt && git commit -q -m wp8{mutation}");
+        let before_commit = if case == "repack-before-commit" {
+            r#"set -e; printf initial > initial.txt && git add initial.txt && git commit -q -m initial && for n in $(seq 0 255); do dir="$GIT_OBJECT_DIRECTORY/$(printf %02x "$n")"; [ -d "$dir" ] || continue; for object in "$dir"/*; do [ -f "$object" ] || continue; printf '%s%s\n' "${dir##*/}" "${object##*/}"; done; done > "$HOME/loose-objects" && [ -s "$HOME/loose-objects" ] && git pack-objects "$GIT_OBJECT_DIRECTORY/pack/pack" < "$HOME/loose-objects" && git prune-packed && ! mkdir "$GIT_OBJECT_DIRECTORY/unexpected" 2>/dev/null && ! rmdir "$GIT_OBJECT_DIRECTORY/00" 2>/dev/null && packs=0 && for pack in "$GIT_OBJECT_DIRECTORY"/pack/*.pack; do if [ -f "$pack" ]; then packs=$((packs + 1)); fi; done && dirs=0 && for n in $(seq 0 255); do dir="$GIT_OBJECT_DIRECTORY/$(printf %02x "$n")"; if [ -d "$dir" ]; then dirs=$((dirs + 1)); fi; done && printf '%s %s\n' "$packs" "$dirs" > "$HOME/pack-evidence" && "#
+        } else {
+            ""
+        };
+        let action = format!("alias.wp8=!{before_commit}cat /proc/self/status > \"$HOME/status.txt\" && printf first > first.txt && printf second > second.txt && git add first.txt second.txt && git commit -q -m wp8{mutation}");
         let scenario = runtime
             .write_scenario(&serde_json::json!({
                 "paid_call":false,"model":model,"skill_usage_reported":true,"codex_thread_id":"wp8-builder-thread",
@@ -2996,17 +3448,27 @@ print(shm)
         } else {
             common::launch::TestProcessTree::new()
         };
+        let process_tree = LeaseCheckingTree {
+            inner: process_tree,
+            connection: &connection,
+            job: &job.r#ref,
+            local,
+            checked: std::cell::Cell::new(false),
+        };
         thala_daemon::launch::launch_ready_jobs(
             &config,
             &connection,
             "wp8-runtime",
             Some(JobIsolation::UidSeparated),
-            &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+            &BTreeMap::from([(HarnessKind::Codex, discovery.clone())]),
             &mut doctor,
             &mut wrappers,
             &process_tree,
         )
         .unwrap();
+        if local {
+            assert!(process_tree.checked.get());
+        }
         if let Some(attacker) = attacker {
             let output = attacker.wait_with_output().unwrap();
             assert!(output.status.success());
@@ -3023,6 +3485,69 @@ print(shm)
             );
         }
         assert_eq!(wrappers.len(), 1, "{doctor:?}");
+        if local {
+            let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+            let lease = leases.iter().find(|lease| lease.job == job.r#ref).unwrap();
+            assert_eq!(lease.pool, UidPoolKind::Builder);
+            let directory = Path::new(&config.paths.runtime_root)
+                .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+            let launch: thala_domain::job::LaunchRecord =
+                thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
+            assert_eq!(launch.uid_gid, Some((lease.uid, lease.gid)));
+            let credential = Path::new(&launch.job_home).join(".codex/auth.json");
+            assert!(fs::read(&credential).unwrap() == b"grant-fixture");
+            let grants =
+                thala_store::facts::load_credential_grants(&connection, Some(&job.r#ref)).unwrap();
+            assert_eq!(grants.len(), 1);
+            assert_eq!(
+                grants[0].state,
+                thala_domain::job::CredentialGrantStateKind::Materialized
+            );
+            let root = std::path::absolute(thala_daemon::harness_config::config_root_for(
+                &config, &job.r#ref,
+            ))
+            .unwrap();
+            assert_eq!(Path::new(&launch.env["CODEX_HOME"]), root);
+            let config_path = root.join("config.toml");
+            let meta = fs::symlink_metadata(&config_path).unwrap();
+            assert!(meta.is_file());
+            assert_eq!(
+                (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+                (0, 0, 0o444)
+            );
+            let codex = config
+                .harness_tables
+                .iter()
+                .find(|table| table.harness == HarnessKind::Codex)
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(&config_path).unwrap(),
+                codex.config_files[0].contents
+            );
+            let meta = fs::symlink_metadata(&root).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!((meta.uid(), meta.gid()), (0, lease.gid));
+            assert_ne!(meta.mode() & 0o1000, 0);
+            let auth = root.join("auth.json");
+            assert!(fs::symlink_metadata(&auth)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read_link(&auth).unwrap(), credential);
+            thala_daemon::platform::unix::run_as_uid(lease.uid, lease.gid, move || {
+                assert_eq!(fs::read(auth)?, b"grant-fixture");
+                assert_eq!(
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(config_path)
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+                Ok(true)
+            })
+            .unwrap();
+        }
         if case == "spawn-fail" {
             let grants =
                 thala_store::facts::load_credential_grants(&connection, Some(&job.r#ref)).unwrap();
@@ -3277,6 +3802,26 @@ print(shm)
             common::wp7::runtime_directory_diagnostic(&directory)
         );
         let status = fs::read_to_string(Path::new(&launch.job_home).join("status.txt")).unwrap();
+        if case == "repack-before-commit" {
+            let evidence =
+                fs::read_to_string(Path::new(&launch.job_home).join("pack-evidence")).unwrap();
+            let counts: Vec<usize> = evidence
+                .split_whitespace()
+                .map(|value| value.parse().unwrap())
+                .collect();
+            assert_eq!(counts.len(), 2);
+            assert!(counts[0] >= 1, "{evidence}");
+            assert_eq!(counts[1], 256, "{evidence}");
+            let attempt = Path::new(&config.paths.attempt_objects_root)
+                .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+            let metadata = fs::metadata(&attempt).unwrap();
+            assert_eq!(metadata.uid(), common::TEST_CORE_UID);
+            assert_eq!(metadata.gid(), common::TEST_CORE_GID);
+            assert_eq!(metadata.mode() & 0o7777, 0o751);
+            assert!(run_as(24300, || Ok(
+                fs::read_dir(attempt.join("00")).is_err()
+            )));
+        }
         let (uid, gid) = launch.uid_gid.unwrap();
         assert_eq!(uid, gid);
         assert_eq!(
@@ -3295,6 +3840,12 @@ print(shm)
             .split_whitespace()
             .skip(1)
             .all(|value| value == uid.to_string()));
+        if local {
+            let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+            let lease = leases.iter().find(|lease| lease.job == job.r#ref).unwrap();
+            assert_eq!(uid, lease.uid);
+            assert_eq!(nodes(&shared_objects), before_objects);
+        }
         let check = terminal.workspace_check.unwrap();
         assert!(
             check.head_descends_from_launch,
@@ -3302,6 +3853,12 @@ print(shm)
             common::wp7::runtime_directory_diagnostic(&directory)
         );
         let commit = check.head_commit.unwrap();
+        if local {
+            let id = commit.as_ref();
+            let attempt = Path::new(&config.paths.attempt_objects_root)
+                .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+            assert!(attempt.join(&id[..2]).join(&id[2..]).is_file());
+        }
         assert!(
             !git.commit_object_exists(&commit).unwrap(),
             "new commit must remain private before harvest"
@@ -3401,6 +3958,49 @@ print(shm)
             SnapshotBody::GitTargetTip(_)
         ));
         thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        if local {
+            assert!(!Path::new(&launch.job_home).exists());
+            assert!(!Path::new(&config.paths.job_tmp_root)
+                .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
+                .exists());
+            assert!(thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .iter()
+                .all(|lease| lease.job != job.r#ref));
+            let mut next_facts = builder_claim_facts("wp8-next-local", &head);
+            let next = common::wp7::install_ready_builder_claim(
+                &connection,
+                &mut next_facts,
+                "wp8-next-local-job",
+                "wp8-next-local-reservation",
+                "wp8-next-local-budget",
+                head.clone(),
+                discovery.clone(),
+                4,
+                None,
+            )
+            .unwrap();
+            let mut next_wrappers = Vec::new();
+            thala_daemon::launch::launch_ready_jobs(
+                &config,
+                &connection,
+                "wp8-runtime",
+                Some(JobIsolation::UidSeparated),
+                &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+                &mut doctor,
+                &mut next_wrappers,
+                &common::launch::TestProcessTree::new(),
+            )
+            .unwrap();
+            assert_eq!(next_wrappers.len(), 1, "{doctor:?}");
+            let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+            assert!(leases.iter().any(|lease| lease.job == next.r#ref
+                && lease.pool == UidPoolKind::Builder
+                && lease.uid == uid));
+            for child in next_wrappers {
+                common::wait_for_child(child, Duration::from_secs(30)).unwrap();
+            }
+        }
         assert!(
             !Path::new(&config.paths.attempt_objects_root)
                 .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
@@ -3822,6 +4422,34 @@ print(shm)
 
     #[test]
     #[ignore = "requires root and CI UID pools"]
+    fn repack_before_commit_is_collected_and_core_reads_tree() {
+        let (runtime, config, _connection, commit) = builder_roundtrip("repack-before-commit");
+        let home = runtime.root.path().join("core-reader-home");
+        fs::create_dir(&home).unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            format!("[safe]\n directory = {}\n", config.repo_dir),
+        )
+        .unwrap();
+        mode(&home, 0o755);
+        assert!(run_as(common::TEST_CORE_UID, || {
+            Ok(Command::new("git")
+                .env_clear()
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args([
+                    "-C",
+                    &config.repo_dir,
+                    "rev-parse",
+                    &format!("{}^{{tree}}", commit.as_ref()),
+                ])
+                .status()?
+                .success())
+        }));
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
     fn s11_6_job_cannot_write_shared_objects_and_commits_land_in_attempt_dir() {
         let (runtime, config, _connection, commit) = builder_roundtrip("valid");
         let pack = fs::read_dir(runtime.repo_dir.join(".git/objects/pack"))
@@ -4130,7 +4758,7 @@ fn prepare_copilot_uid_prompt_launch(
     use thala_domain::job::{JobIsolation, LaunchKind};
 
     const WRAPPER: &str = include_str!("../../../docker/harness/copilot-wrapper.sh");
-    const COPILOT_BIN_LINE: &str = "copilot_bin=/opt/harness/node_modules/.bin/copilot";
+    const COPILOT_BIN_LINE: &str = "copilot_bin=\"$harness_root/node_modules/.bin/copilot\"";
     const PROMPT: &str = "copilot prompt body\nsecond line\n";
 
     // 租約 UID 必須能走訪並執行這些檔案；runtime 根目錄的 root 模式權限不允許它進入，故另建 0755 目錄。
@@ -4311,4 +4939,48 @@ fn s17c_copilot_wrapper_unregistered_executable_is_config_invalid() {
         "{diagnostic}"
     );
     assert!(!prepared.job_home.join("recorded-prompt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "需要 root 與獨立測試 UID"]
+fn job_task_limit_applies_to_leased_uid() {
+    const TEST_UID: u32 = 49187;
+    assert_eq!(thala_daemon::platform::unix::current_uid_gid().0, 0);
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut launch = common::gate_launch(&runtime, "unused");
+    launch.uid_gid = Some((TEST_UID, TEST_UID));
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.deployment = thala_daemon::config::DeploymentKind::Local;
+    let script = r#"
+import os, sys
+children = []
+failed = False
+try:
+    for _ in range(20):
+        try:
+            pid = os.fork()
+        except BlockingIOError:
+            failed = True
+            break
+        if pid == 0:
+            import time
+            time.sleep(10)
+            os._exit(0)
+        children.append(pid)
+finally:
+    for pid in children:
+        os.kill(pid, 9)
+    for pid in children:
+        os.waitpid(pid, 0)
+sys.exit(0 if failed == (sys.argv[1] == 'limited') else 1)
+"#;
+    for (limit, expected) in [(Some(16), "limited"), (None, "unlimited")] {
+        config.job_task_limit = limit;
+        let mut command = std::process::Command::new("/usr/bin/python3");
+        command.args(["-c", script, expected]);
+        thala_daemon::wrapper::test_configure_job_environment(&mut command, &launch, &config)
+            .unwrap();
+        assert!(command.status().unwrap().success(), "{expected}");
+    }
 }

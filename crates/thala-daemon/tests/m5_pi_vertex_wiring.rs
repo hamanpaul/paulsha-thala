@@ -180,7 +180,7 @@ while not pathlib.Path({release:?}).exists():
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/harness/pi-wrapper.sh"),
     )
     .unwrap();
-    let exec = "exec /opt/node/bin/node /opt/harness/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js \"$@\"";
+    let exec = "exec \"${harness_root%/*}/node/bin/node\" \"$harness_root/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js\" \"$@\"";
     assert!(original.contains(exec));
     let wrapper = runtime.root.path().join("pi-wrapper.sh");
     fs::write(

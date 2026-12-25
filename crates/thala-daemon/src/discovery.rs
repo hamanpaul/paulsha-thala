@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[cfg(windows)]
 use std::fs::File;
 use std::fs::{self, OpenOptions};
+#[cfg(not(windows))]
+use std::io::Write;
 use std::io::{self, BufRead, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,6 +34,156 @@ static DISCOVERY_HOME_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 // Keep the record itself as the key so an old completion cannot borrow another pass's error.
 static DISCOVERY_COMMAND_DIAGNOSTICS: Mutex<VecDeque<(DiscoveryRecord, String)>> =
     Mutex::new(VecDeque::new());
+type FreeQuotaGroups = Vec<(Vec<String>, Vec<thala_domain::resource::QuotaWindowRecord>)>;
+static FREE_QUOTA_RESULTS: Mutex<VecDeque<(DiscoveryRecord, FreeQuotaGroups)>> =
+    Mutex::new(VecDeque::new());
+// (job_tmp_root, harness, 查詢時刻, 結果, 是否永久停止查詢)
+type FreeQuotaCacheEntry = (String, HarnessKind, Instant, FreeQuotaGroups, bool);
+static FREE_QUOTA_CACHE: Mutex<Vec<FreeQuotaCacheEntry>> = Mutex::new(Vec::new());
+const FREE_QUOTA_MIN_INTERVAL: Duration = Duration::from_secs(300);
+
+/// 讀取與盤點紀錄對應的免費額度觀測；每項是一組的模型與該組的觀測。
+pub fn free_quota_windows(record: &DiscoveryRecord) -> FreeQuotaGroups {
+    FREE_QUOTA_RESULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|(key, _)| key == record)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default()
+}
+
+fn prepare_free_quota_request(task: &DiscoveryTask, home: &Path) -> Option<Vec<u8>> {
+    if task.table.harness != HarnessKind::Copilot
+        || !task
+            .table
+            .commands
+            .contains_key(&HarnessCommandKind::FreeQuota)
+    {
+        return None;
+    }
+    let token = fs::read(home.join("copilot/token")).ok()?;
+    let token = match token.strip_suffix(b"\n") {
+        Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+        None => &token,
+    };
+    if token.is_empty()
+        || token
+            .iter()
+            .any(|b| !(0x21..=0x7e).contains(b) || *b == b'"' || *b == b'\\')
+    {
+        return None;
+    }
+    let mut request = format!(
+        "url = \"{}\"\nheader = \"Authorization: token ",
+        crate::agents::copilot::COPILOT_QUOTA_URL
+    )
+    .into_bytes();
+    request.extend_from_slice(token);
+    request.extend_from_slice(b"\"\nheader = \"Accept: application/json\"\n");
+    Some(request)
+}
+
+fn query_free_quota(
+    task_root: &str,
+    harness: HarnessKind,
+    request: Option<Vec<u8>>,
+    runner: &ScopedCommandRunner,
+    models: &[String],
+) -> FreeQuotaGroups {
+    {
+        // 外部命令執行期間不得持有快取鎖。
+        let cache = FREE_QUOTA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, at, groups, stopped)) = cache
+            .iter()
+            .find(|(root, kind, _, _, _)| root == task_root && *kind == harness)
+        {
+            if *stopped {
+                return Vec::new();
+            }
+            if at.elapsed() < FREE_QUOTA_MIN_INTERVAL {
+                return groups.clone();
+            }
+        }
+    }
+    let mut stopped = false;
+    let groups = match (harness, request) {
+        (HarnessKind::Copilot, Some(input)) => {
+            let argv = [
+                "-q",
+                "--silent",
+                "--fail",
+                "--proto",
+                "=https",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "8",
+                "--max-filesize",
+                "1048576",
+                "--config",
+                "-",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+            let executable = crate::agents::copilot::quota_curl(&runner.toolchain_executables);
+            let outcome = run_discovery_process_as_with_input(
+                executable,
+                &argv,
+                &runner.environment,
+                10,
+                runner.discovery_uid,
+                Some(input),
+            );
+            let windows = if outcome.exit_code == Some(0) {
+                crate::agents::copilot::parse_free_quota(&outcome.stdout, now_unix())
+            } else {
+                Vec::new()
+            };
+            if windows.is_empty() {
+                eprintln!("免費額度查詢失敗：copilot 結束碼 {:?}", outcome.exit_code);
+                Vec::new()
+            } else {
+                vec![(models.to_vec(), windows)]
+            }
+        }
+        (HarnessKind::Agy, _) if runner.free_quota_ready => {
+            let argv = crate::agents::agy::AGY_USAGE_ARGV
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let outcome = runner.run(&runner.executable_env, &argv, &BTreeMap::new(), 10);
+            let parsed = (outcome.exit_code == Some(0))
+                .then(|| crate::agents::agy::parse_free_quota(&outcome.stdout, now_unix(), models))
+                .flatten();
+            if outcome.exit_code == Some(0) && parsed.is_none() {
+                stopped = true;
+            }
+            let groups = parsed.unwrap_or_default();
+            if groups.is_empty() {
+                eprintln!("免費額度查詢失敗：agy 結束碼 {:?}", outcome.exit_code);
+            }
+            groups
+        }
+        _ => {
+            eprintln!("免費額度查詢失敗：未執行");
+            Vec::new()
+        }
+    };
+    let mut cache = FREE_QUOTA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(root, kind, _, _, _)| root != task_root || *kind != harness);
+    cache.push((
+        task_root.to_owned(),
+        harness,
+        Instant::now(),
+        groups.clone(),
+        stopped,
+    ));
+    groups
+}
+
 #[cfg(windows)]
 static NEXT_DISCOVERY_JOB_OBJECT: AtomicU64 = AtomicU64::new(0);
 
@@ -282,6 +434,8 @@ struct ScopedCommandRunner {
     discovery_home: String,
     discovery_uid: Option<(u32, u32)>,
     toolchain_executables: BTreeMap<String, String>,
+    /// agy 的免費額度查詢條件（宣告且私有 HOME 有登入檔）成立時為 true。
+    free_quota_ready: bool,
     outcomes: Mutex<BTreeMap<Vec<String>, CommandOutcome>>,
 }
 
@@ -309,6 +463,7 @@ impl ScopedCommandRunner {
             discovery_home,
             discovery_uid,
             toolchain_executables,
+            free_quota_ready: false,
             outcomes: Mutex::new(BTreeMap::new()),
         }
     }
@@ -500,18 +655,47 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
             return record;
         }
     };
+    let quota_declared = task
+        .table
+        .commands
+        .contains_key(&HarnessCommandKind::FreeQuota);
+    let quota_request = prepare_free_quota_request(&task, &temporary_home);
     let copied_files = discovery_copied_files(&task);
     let secrets = discovery_credential_values(&temporary_home, &copied_files);
     let runner = ScopedCommandRunner::new(
         task.table.harness,
         task.table.executable_env.clone(),
-        task.executable,
-        task.table.commands.values().cloned().collect(),
-        task.environment,
+        task.executable.clone(),
+        task.table
+            .commands
+            .iter()
+            .map(|(kind, argv)| {
+                if task.table.harness == HarnessKind::Agy && *kind == HarnessCommandKind::FreeQuota
+                {
+                    // 宣告值不是可執行的 argv；允許清單改收實際的用量查詢。
+                    crate::agents::agy::AGY_USAGE_ARGV
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    argv.clone()
+                }
+            })
+            .collect(),
+        task.environment.clone(),
         temporary_home.to_string_lossy().into_owned(),
         task.discovery_uid,
-        task.toolchain_executables,
+        task.toolchain_executables.clone(),
     );
+    let runner = ScopedCommandRunner {
+        free_quota_ready: task.table.harness == HarnessKind::Agy
+            && quota_declared
+            && task.table.credential_files.iter().all(|file| {
+                fs::symlink_metadata(temporary_home.join(file))
+                    .is_ok_and(|metadata| metadata.is_file())
+            }),
+        ..runner
+    };
     let api_profiles: &[ApiProfileRecord] = if task.table.harness == HarnessKind::Pi {
         &task.api_profiles
     } else {
@@ -538,6 +722,25 @@ fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
         result.login = LoginState::LoggedOut;
         result.signals.insert(DiscoverySignalKind::LoginStatus);
         result.login_failure_valid_until_unix = Some(result.observed_unix.saturating_add(3600));
+    }
+    if quota_declared && result.cli_present && result.unavailable_reason.is_none() {
+        let windows = query_free_quota(
+            &task.job_tmp_root,
+            result.harness,
+            quota_request,
+            &runner,
+            &result.available_models,
+        );
+        if !windows.is_empty() {
+            result.quota_readable = true;
+            result.signals.insert(DiscoverySignalKind::FreeQuota);
+        }
+        let mut results = FREE_QUOTA_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+        results.retain(|(key, _)| key != &result);
+        results.push_back((result.clone(), windows));
+        while results.len() > 64 {
+            results.pop_front();
+        }
     }
     let outcomes = runner
         .outcomes
@@ -1604,6 +1807,55 @@ fn run_discovery_process_as_with_clock(
     discovery_uid: Option<(u32, u32)>,
     now: impl Fn() -> Instant,
 ) -> CommandOutcome {
+    run_discovery_process_inner(
+        executable,
+        argv,
+        environment,
+        timeout_secs,
+        discovery_uid,
+        now,
+        None,
+    )
+}
+
+fn run_discovery_process_as_with_input(
+    executable: &str,
+    argv: &[String],
+    environment: &BTreeMap<String, String>,
+    timeout_secs: u64,
+    discovery_uid: Option<(u32, u32)>,
+    input: Option<Vec<u8>>,
+) -> CommandOutcome {
+    run_discovery_process_inner(
+        executable,
+        argv,
+        environment,
+        timeout_secs,
+        discovery_uid,
+        Instant::now,
+        input,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_discovery_process_inner(
+    executable: &str,
+    argv: &[String],
+    environment: &BTreeMap<String, String>,
+    timeout_secs: u64,
+    discovery_uid: Option<(u32, u32)>,
+    now: impl Fn() -> Instant,
+    input: Option<Vec<u8>>,
+) -> CommandOutcome {
+    #[cfg(windows)]
+    if input.is_some() {
+        return CommandOutcome {
+            exit_code: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            not_found: true,
+        };
+    }
     let deadline = now() + Duration::from_secs(timeout_secs.max(1));
     #[cfg(windows)]
     let (program, process_argv) = match windows_command_program(executable, argv, environment) {
@@ -1658,7 +1910,11 @@ fn run_discovery_process_as_with_clock(
         .args(process_argv)
         .env_clear()
         .envs(environment)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -1683,6 +1939,12 @@ fn run_discovery_process_as_with_clock(
             }
         }
     };
+    #[cfg(not(windows))]
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
     #[cfg(windows)]
     let process_id = child.1;
     #[cfg(not(windows))]
@@ -2204,11 +2466,7 @@ pub(crate) fn discover_for_harness(
         login_failure_valid_until_unix: None,
     };
 
-    for kind in [
-        HarnessCommandKind::Version,
-        HarnessCommandKind::LoginStatus,
-        HarnessCommandKind::FreeQuota,
-    ] {
+    for kind in [HarnessCommandKind::Version, HarnessCommandKind::LoginStatus] {
         let Some(argv) = table.commands.get(&kind) else {
             continue;
         };
@@ -2240,14 +2498,8 @@ pub(crate) fn discover_for_harness(
                     record.signals.insert(DiscoverySignalKind::LoginStatus);
                 }
             }
-            HarnessCommandKind::FreeQuota => {
-                if outcome.exit_code != Some(0) {
-                    continue;
-                }
-                // DiscoveryRecord has no QuotaReading field. Until the table contract carries a
-                // parsed quota snapshot, this signal remains unreadable rather than guessed.
-                record.quota_readable = false;
-            }
+            // 宣告值不是可執行的 argv；額度只由 query_free_quota 查詢。
+            HarnessCommandKind::FreeQuota => {}
         }
     }
     record.observed_unix = now_unix();
@@ -2360,6 +2612,7 @@ pub(crate) fn collect_for_harness(
         used_skills,
         skill_usage_reported,
         rate_limit_retry_after_secs,
+        quota_windows: Vec::new(),
     }
 }
 
@@ -2692,6 +2945,20 @@ fn model_from_codex_rollout_thread(
     stdout_path: &str,
     payload_path: &str,
 ) -> Option<AgentModel> {
+    let path = codex_rollout_path(thread_id, stdout_path, payload_path)?;
+    let model = model_from_rollout_lines(&path)?;
+    Some(AgentModel {
+        harness: "codex".into(),
+        model,
+    })
+}
+
+/// 找該 job 的 codex rollout：必須恰好一個檔案；CODEX_HOME 取自 launch.json。
+pub(crate) fn codex_rollout_path(
+    thread_id: &str,
+    stdout_path: &str,
+    payload_path: &str,
+) -> Option<PathBuf> {
     let job_home = Path::new(payload_path).parent()?;
     let runtime_dir = Path::new(stdout_path).parent()?;
     let launch_path = runtime_dir.join("launch.json");
@@ -2712,11 +2979,7 @@ fn model_from_codex_rollout_thread(
     if matching.len() != 1 {
         return None;
     }
-    let model = model_from_rollout_lines(&matching[0])?;
-    Some(AgentModel {
-        harness: "codex".into(),
-        model,
-    })
+    matching.pop()
 }
 
 fn model_from_rollout_lines(path: &Path) -> Option<String> {
@@ -2848,6 +3111,14 @@ fn record_event_failure_markers(
 fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Vec<String> {
     match harness {
         HarnessKind::Codex => {
+            if event.get("type").and_then(serde_json::Value::as_str) == Some("turn.failed") {
+                return event
+                    .pointer("/error/message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect();
+            }
             let item = event.get("item");
             if event.get("type").and_then(serde_json::Value::as_str) != Some("item.completed")
                 || item
@@ -2880,7 +3151,22 @@ fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Ve
             .filter_map(json_value_as_error_text)
             .collect()
         }
-        HarnessKind::Agy => Vec::new(),
+        HarnessKind::Agy => {
+            if event.get("event").and_then(serde_json::Value::as_str) != Some("result")
+                || event
+                    .pointer("/result/status")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("ERROR")
+            {
+                return Vec::new();
+            }
+            event
+                .pointer("/result/error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        }
         // 只取錯誤／警告事件的訊息。回答內文與 task summary 提到 429 不是限流。
         HarnessKind::Copilot => copilot_diagnostic_error_texts(event),
         HarnessKind::Pi => pi_assistant_message_end(event)
@@ -3033,7 +3319,7 @@ fn parse_json_lines(bytes: &[u8]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn read_small(path: &str) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_small(path: &str) -> std::io::Result<Vec<u8>> {
     crate::envelope_io::read_limited_nofollow(Path::new(path), 4 * 1024 * 1024)
 }
 
@@ -3128,6 +3414,227 @@ fn harness_name(harness: HarnessKind) -> &'static str {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// 以 `/bin/sh` 寫出可執行檔，測試行程自己不持有寫入描述元，避免 ETXTBSY（#101）。
+    #[cfg(unix)]
+    fn write_executable_without_write_fd(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
+                "write-executable",
+            ])
+            .arg(path)
+            .arg(content)
+            .env_clear()
+            .status()
+            .expect("spawn executable writer");
+        assert!(status.success(), "write executable: {status}");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod executable");
+    }
+
+    #[cfg(unix)]
+    static FREE_QUOTA_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    const FREE_QUOTA_WAIT: &str =
+        "i=0; while [ ! -e \"$W\" ] && [ $i -lt 60 ]; do sleep 0.1; i=$((i+1)); done\n";
+
+    #[cfg(unix)]
+    fn free_quota_agy_task(
+        root: &Path,
+        job_tmp: &str,
+        executable: &Path,
+        with_credentials: bool,
+    ) -> DiscoveryTask {
+        let cache = root.join("agy-cache");
+        if with_credentials {
+            fs::create_dir_all(cache.join(".gemini/antigravity-cli")).unwrap();
+            fs::write(
+                cache.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+                b"synthetic-login",
+            )
+            .unwrap();
+        }
+        let mut table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/agy.json"
+        ))
+        .unwrap();
+        table.models = ["gemini-4-neon-high", "claude-opus-5-5"]
+            .map(String::from)
+            .to_vec();
+        table.commands.insert(
+            HarnessCommandKind::FreeQuota,
+            vec![crate::agents::agy::AGY_USAGE_COMMAND.into()],
+        );
+        DiscoveryTask {
+            table,
+            executable: Some(executable.to_string_lossy().into_owned()),
+            environment: BTreeMap::new(),
+            credential_cache_dir: cache.to_string_lossy().into_owned(),
+            job_tmp_root: job_tmp.to_owned(),
+            discovery_uid: None,
+            credentials_required: false,
+            api_profiles: Vec::new(),
+            toolchain_executables: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn free_quota_agy_script(root: &Path, body: &str) -> std::path::PathBuf {
+        let path = root.join(format!(
+            "agy-{}",
+            DISCOVERY_HOME_SEQUENCE.fetch_add(1, Ordering::SeqCst)
+        ));
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'agy 1.0'; exit 0; fi\necho x >> '{}/agy-calls'\n{}",
+            root.display(),
+            body
+        );
+        write_executable_without_write_fd(&path, &script);
+        path
+    }
+
+    #[cfg(unix)]
+    fn free_quota_agy_calls(root: &Path) -> usize {
+        fs::read_to_string(root.join("agy-calls")).map_or(0, |text| text.lines().count())
+    }
+
+    #[cfg(unix)]
+    fn free_quota_cache_age(job_tmp: &str, harness: HarnessKind) {
+        let mut cache = FREE_QUOTA_CACHE.lock().unwrap();
+        for entry in cache
+            .iter_mut()
+            .filter(|(root, kind, _, _, _)| root == job_tmp && *kind == harness)
+        {
+            entry.2 = Instant::now() - Duration::from_secs(301);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_quota_agy_and_copilot_queries_do_not_share_the_cache_lock() {
+        let _guard = FREE_QUOTA_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let wait_dir = dir.display().to_string();
+        let fixture = include_str!("../tests/fixtures/agy-usage.json");
+        fs::write(dir.join("usage.json"), fixture).unwrap();
+        fs::write(
+            dir.join("copilot-response.json"),
+            include_bytes!("../tests/fixtures/copilot-quota-user.json"),
+        )
+        .unwrap();
+        let agy = free_quota_agy_script(
+            dir,
+            &format!(
+                "W='{wait_dir}/copilot-started'\ntouch '{wait_dir}/agy-started'\n{FREE_QUOTA_WAIT}cat '{wait_dir}/usage.json'\n"
+            ),
+        );
+        let curl = dir.join("curl-fake");
+        write_executable_without_write_fd(
+            &curl,
+            &format!(
+                "#!/bin/sh\nW='{wait_dir}/agy-started'\ntouch '{wait_dir}/copilot-started'\ncat >/dev/null\n{FREE_QUOTA_WAIT}cat '{wait_dir}/copilot-response.json'\n"
+            ),
+        );
+        let copilot = dir.join("copilot-fake");
+        write_executable_without_write_fd(&copilot, "#!/bin/sh\necho 'copilot 1.0'\n");
+
+        let agy_tmp = dir.join("agy-tmp").to_string_lossy().into_owned();
+        let copilot_tmp = dir.join("copilot-tmp").to_string_lossy().into_owned();
+        let agy_task = free_quota_agy_task(dir, &agy_tmp, &agy, true);
+        let cache = dir.join("copilot-cache");
+        fs::create_dir_all(cache.join("copilot")).unwrap();
+        fs::write(cache.join("copilot/token"), "synthetic-token\n").unwrap();
+        let mut table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/copilot.json"
+        ))
+        .unwrap();
+        table.commands.insert(
+            HarnessCommandKind::FreeQuota,
+            vec![crate::agents::copilot::COPILOT_QUOTA_URL.into()],
+        );
+        let copilot_task = DiscoveryTask {
+            table,
+            executable: Some(copilot.to_string_lossy().into_owned()),
+            environment: BTreeMap::new(),
+            credential_cache_dir: cache.to_string_lossy().into_owned(),
+            job_tmp_root: copilot_tmp,
+            discovery_uid: None,
+            credentials_required: false,
+            api_profiles: Vec::new(),
+            toolchain_executables: BTreeMap::from([(
+                crate::agents::copilot::QUOTA_CURL_TOOL.to_owned(),
+                curl.to_string_lossy().into_owned(),
+            )]),
+        };
+        let a = thread::spawn(move || run_discovery_task(agy_task));
+        let b = thread::spawn(move || run_discovery_task(copilot_task));
+        let (a, b) = (a.join().unwrap(), b.join().unwrap());
+        assert!(a.quota_readable && b.quota_readable, "{a:?} {b:?}");
+        let groups = free_quota_windows(&a);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, vec!["gemini-4-neon-high"]);
+        assert_eq!(groups[1].0, vec!["claude-opus-5-5"]);
+        assert_eq!(free_quota_windows(&b).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_quota_agy_failure_retries_after_interval_and_usage_cost_stops() {
+        let _guard = FREE_QUOTA_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let job_tmp = dir.join("tmp").to_string_lossy().into_owned();
+        let failing = free_quota_agy_script(dir, "echo '{}'\nexit 1\n");
+        let first = run_discovery_task(free_quota_agy_task(dir, &job_tmp, &failing, true));
+        assert!(!first.quota_readable);
+        assert_eq!(free_quota_agy_calls(dir), 1);
+        run_discovery_task(free_quota_agy_task(dir, &job_tmp, &failing, true));
+        assert_eq!(free_quota_agy_calls(dir), 1);
+        free_quota_cache_age(&job_tmp, HarnessKind::Agy);
+        run_discovery_task(free_quota_agy_task(dir, &job_tmp, &failing, true));
+        assert_eq!(free_quota_agy_calls(dir), 2);
+
+        let costly = free_quota_agy_script(
+            dir,
+            &format!(
+                "sed 's/\"num_turns\":0/\"num_turns\":1/' '{}/usage.json'\n",
+                dir.display()
+            ),
+        );
+        fs::write(
+            dir.join("usage.json"),
+            include_str!("../tests/fixtures/agy-usage.json"),
+        )
+        .unwrap();
+        free_quota_cache_age(&job_tmp, HarnessKind::Agy);
+        let record = run_discovery_task(free_quota_agy_task(dir, &job_tmp, &costly, true));
+        assert!(!record.quota_readable);
+        assert_eq!(free_quota_agy_calls(dir), 3);
+        free_quota_cache_age(&job_tmp, HarnessKind::Agy);
+        run_discovery_task(free_quota_agy_task(dir, &job_tmp, &costly, true));
+        assert_eq!(free_quota_agy_calls(dir), 3);
+
+        // 登入檔缺漏時不執行。
+        let other = dir.join("other-tmp").to_string_lossy().into_owned();
+        let record = run_discovery_task(free_quota_agy_task(
+            &dir.join("nocred"),
+            &other,
+            &failing,
+            false,
+        ));
+        assert!(!record.quota_readable);
+        assert_eq!(free_quota_agy_calls(dir), 3);
+    }
 
     /// N-9: a copilot rate-limit or low-quota snapshot must be rediscovered at `valid_until`.
     #[test]
@@ -3747,6 +4254,105 @@ mod tests {
                 model: "claude-haiku-5-5".into(),
             })
         );
+    }
+
+    #[test]
+    fn b0auth_real_harness_failure_markers() {
+        use thala_domain::agent::{classify_failure, HarnessFailureFacts};
+        use thala_domain::job::FailureClass;
+        let tables = crate::agents::load_harness_command_tables(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness"
+        ))
+        .unwrap();
+        let codex = &tables
+            .iter()
+            .find(|t| t.harness == HarnessKind::Codex)
+            .unwrap()
+            .markers;
+        let claude = &tables
+            .iter()
+            .find(|t| t.harness == HarnessKind::Claude)
+            .unwrap()
+            .markers;
+        let messages = [
+            "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
+            "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
+            "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.",
+            "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.",
+            "Your access token could not be refreshed. Please log out and sign in again.",
+        ];
+        for message in messages {
+            let event =
+                serde_json::json!({"type":"turn.failed","error":{"message":message}}).to_string();
+            let markers = parse_failure_markers(HarnessKind::Codex, event.as_bytes(), b"", codex);
+            assert!(markers.contains(&FailureMarker::AuthRequired));
+            assert_eq!(
+                classify_failure(&HarnessFailureFacts {
+                    exit_code: Some(1),
+                    timed_out: false,
+                    killed_without_terminal: false,
+                    markers
+                }),
+                Some(FailureClass::Auth)
+            );
+            assert!(
+                parse_failure_markers(HarnessKind::Codex, b"", message.as_bytes(), codex)
+                    .contains(&FailureMarker::AuthRequired)
+            );
+        }
+        for event in [
+            serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":messages[0]}}),
+            serde_json::json!({"type":"item.completed","item":{"type":"command_execution","aggregated_output":messages[0]}}),
+            serde_json::json!({"type":"error","message":messages[0]}),
+        ] {
+            assert!(!parse_failure_markers(
+                HarnessKind::Codex,
+                event.to_string().as_bytes(),
+                b"",
+                codex
+            )
+            .contains(&FailureMarker::AuthRequired));
+        }
+        assert!(parse_failure_markers(
+            HarnessKind::Codex,
+            br#"{"type":"turn.completed"}"#,
+            b"",
+            codex
+        )
+        .is_empty());
+        for status in [serde_json::json!(401), serde_json::json!("401")] {
+            let event =
+                serde_json::json!({"type":"result","is_error":true,"api_error_status":status});
+            assert!(parse_failure_markers(
+                HarnessKind::Claude,
+                event.to_string().as_bytes(),
+                b"",
+                claude
+            )
+            .contains(&FailureMarker::AuthRequired));
+        }
+        for event in [
+            serde_json::json!({"type":"result","is_error":false,"api_error_status":401}),
+            serde_json::json!({"type":"assistant","message":{"content":"401"}}),
+            serde_json::json!({"type":"result","is_error":true,"result":"4010"}),
+        ] {
+            assert!(!parse_failure_markers(
+                HarnessKind::Claude,
+                event.to_string().as_bytes(),
+                b"",
+                claude
+            )
+            .contains(&FailureMarker::AuthRequired));
+        }
+        // turn.failed 的其他既有 marker 也會依原有規則分類，這是預期的行為擴充。
+        assert!(parse_failure_markers(
+            HarnessKind::Codex,
+            br#"{"type":"turn.failed","error":{"message":"rate_limit_exceeded"}}"#,
+            b"",
+            codex
+        )
+        .contains(&FailureMarker::RateLimited));
     }
 
     #[test]

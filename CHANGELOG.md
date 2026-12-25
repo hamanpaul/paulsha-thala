@@ -6,9 +6,16 @@
 
 ## [Unreleased]
 
+- **M6 出關：Thala 取代 cortex 成為正式環境。** 完整條件與證據見 `docs/m6-spec.md` 與出關 PR；細項見 `changelog.d/`。
+  - 直接部署：不用容器與 root，以使用者層 systemd 執行；`thala-ctl` 提供安裝、升級、退回、備份與重啟，容器部署保留。支援同 UID 模式，doctor 標示 owner 已接受的隔離差異；image 支援 arm64。
+  - 交接：installer 以十七步流程停用並移除 cortex、從零安裝 Thala 並寫入 handoff marker；破壞性步驟只依事先簽核的清單執行，可中止與續跑。
+  - 對外唯讀查詢：monitor 新增 consumer 入口，提供工作狀態、受阻原因、結案、額度與資料表查詢；寫入一律拒絕。
+  - 動態調度：版本化的調度策略（守門線、並行格數、到期優先、輪替）可在執行期切換；額度用盡、模型不可用或訂閱滿格時改派，語意失敗不換模型；同訂閱共用額度觀測；新增每日彙整、模型表現、額度與切換歷史查詢；可給暫時授權並於到期自動還原。驗收對照見 `docs/m6-scheduling-acceptance.md`。
+  - 合併前檢查：ship gate 納入 test-support 測試，並拆成 integration 與 integration-slow 並行執行。
 - `CLAUDE.md` 加入設計原則 DRY、KISS、YAGNI（owner 12-05）：先沿用既有的工具與規則、先拿掉問題的來源再考慮加機制、只做目前範圍需要的。
 - M6 實作規格 r16 定稿（`docs/m6-spec.md`）：工作線 G（出關才開 PR）與 owner 12-05 對十三項待裁決事項的裁決。
 - dogfood 第二、三批（Thala 在 v0.0.1 正式環境並行完成）：新增 `thala decision-queue`、`thala next-step` 唯讀 CLI；monitor 的下一步 view 新增結構化的受阻原因與等待條件（協定版本 2→3）；ship gate 執行 test-support 測試；修正 Core reconcile 的 Ready 競態、agy 額度用盡的辨識與改派、Done 結案後的終局 view；CI 主機 root-mode 步驟排除容器契約測試；plan 規模過大且不能拆子 claim 時先詢問主 agent；修正外連擷取 stop 路徑的偶發誤判。
+- 功能版架構文件 `docs/architecture/`（總覽＋11 個功能頁）、重建工具 `tools/architecture_*.py`、文件測試 `tests/test_architecture_docs.py`；CI 新增 `python` job 執行 pytest。
 - CI 省分鐘（owner 12-04）：feature 分支只由 pull_request 觸發；Windows 只在 main 或 `ci:windows` label 時執行；test-support 失敗後不再跑 release 建置、mingw 下載與 Windows 交叉檢查。preflight 新增 test-support 測試。
 - dogfood 第一批後續（Thala 自行完成並合併）：planner 的 plan 格式錯誤在收取時判為輸出無效並重試，重試用盡時標明原因；CI 的 root-mode 步驟安裝同次建置的隔離探針到產品路徑（#85，v0.0.1 正式環境的第一張 claim，agy 擔任 builder）。
 

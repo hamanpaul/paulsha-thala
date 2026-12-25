@@ -1,0 +1,230 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "thala｜08 量測與試跑（評測選用）",
+    "subtitle": "評測選用模式：透過唯一 active 量測凍結、試跑包絡守衛、外連擷取鏈與 pair-run 對照組量測；定稿附 SHA-256 manifest、讀回比對檢查完整性，並拒絕重複定稿。",
+    "locale": "zh-TW",
+    "output": "docs/architecture/features/08-m5-trial.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/hamanpaul/paulsha-thala",
+      "provider": "github",
+      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+    }
+  },
+  "participants": [
+    {
+      "id": "host-m5-ctl",
+      "type": "frontend",
+      "label": "Host 試跑工具",
+      "sublabel": "thala-ctl m5 指令群",
+      "sources": [
+        {
+          "path": "scripts/container/thala-ctl",
+          "line": 75,
+          "end_line": 89
+        },
+        {
+          "path": "scripts/container/thala-ctl.d/m5-finalize.py",
+          "line": 52,
+          "end_line": 135
+        }
+      ]
+    },
+    {
+      "id": "freeze-cli",
+      "type": "security",
+      "label": "量測凍結安裝",
+      "sublabel": "trial_freeze::install",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/cli_m5/trial_freeze.rs",
+          "line": 84,
+          "end_line": 149
+        },
+        {
+          "path": "crates/thala-domain/src/measurement.rs",
+          "line": 35,
+          "end_line": 81
+        }
+      ]
+    },
+    {
+      "id": "envelope-monitor",
+      "type": "security",
+      "label": "試跑包絡守衛",
+      "sublabel": "trial_envelope::observe",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
+          "line": 71,
+          "end_line": 135
+        },
+        {
+          "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
+          "line": 542,
+          "end_line": 610
+        }
+      ]
+    },
+    {
+      "id": "egress-sampler",
+      "type": "security",
+      "label": "外連取樣與擷取",
+      "sublabel": "/proc/net＋tshark 鏈",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/trial_sampler.rs",
+          "line": 74,
+          "end_line": 114
+        },
+        {
+          "path": "crates/thala-daemon/src/trial_sampler.rs",
+          "line": 691,
+          "end_line": 754
+        },
+        {
+          "path": "scripts/container/thala-ctl.d/capture-chain.py",
+          "line": 56,
+          "end_line": 99
+        }
+      ]
+    },
+    {
+      "id": "report-engine",
+      "type": "backend",
+      "label": "報表定稿器",
+      "sublabel": "cli_m5::report::run",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/cli_m5/report/output.rs",
+          "line": 40,
+          "end_line": 92
+        },
+        {
+          "path": "scripts/container/thala-ctl.d/m5-finalize.py",
+          "line": 43,
+          "end_line": 59
+        }
+      ]
+    },
+    {
+      "id": "sqlite-store",
+      "type": "database",
+      "label": "SQLite 狀態庫",
+      "sublabel": "/state 量測與對照表",
+      "sources": [
+        {
+          "path": "crates/thala-store/src/write/m5.rs",
+          "line": 254,
+          "end_line": 320
+        },
+        {
+          "path": "crates/thala-domain/src/measurement.rs",
+          "line": 666,
+          "end_line": 729
+        },
+        {
+          "path": "crates/thala-store/src/write/m5.rs",
+          "line": 343,
+          "end_line": 395
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 376,
+      "label": "1. 安裝唯一 Active 量測凍結與對照基準"
+    },
+    {
+      "from": 390,
+      "to": 570,
+      "label": "2. 試跑期間包絡監看與外連封包擷取"
+    },
+    {
+      "from": 584,
+      "to": 800,
+      "label": "3. 試跑完成、完整性檢查與報表定稿"
+    }
+  ],
+  "messages": [
+    {
+      "id": "s01-install-freeze",
+      "from": "host-m5-ctl",
+      "to": "freeze-cli",
+      "y": 176,
+      "label": "檢驗前置證據與名冊後安裝量測凍結",
+      "variant": "default",
+      "note": "Owner 介入點：試跑開始前簽核凍結包，鎖定路由版本與統計定義"
+    },
+    {
+      "id": "s02-persist-freeze",
+      "from": "freeze-cli",
+      "to": "sqlite-store",
+      "y": 270,
+      "label": "於 SQLite 寫入唯一 active MeasurementFreezeRecord 與對照組（pair-run）樣本",
+      "variant": "default"
+    },
+    {
+      "id": "s03-freeze-ok",
+      "from": "sqlite-store",
+      "to": "freeze-cli",
+      "y": 328,
+      "label": "開啟量測 lane，後續 submit 與派工皆受此 freeze_digest 約束",
+      "variant": "default"
+    },
+    {
+      "id": "s04-capture-egress",
+      "from": "host-m5-ctl",
+      "to": "egress-sampler",
+      "y": 406,
+      "label": "宿主機啟動 conntrack＋tshark 外連擷取鏈，Core 取樣執行緒每 2 秒取樣 /proc/net",
+      "variant": "default"
+    },
+    {
+      "id": "s05-verify-egress",
+      "from": "egress-sampler",
+      "to": "sqlite-store",
+      "y": 464,
+      "label": "比對容器外擷取雜湊鏈與白名單主機，偵測未授權外連或擷取中斷",
+      "variant": "default"
+    },
+    {
+      "id": "s06-observe-envelope",
+      "from": "envelope-monitor",
+      "to": "sqlite-store",
+      "y": 522,
+      "label": "每輪計算各帳戶用量與對照組保留額度（paired_reserve_units）",
+      "variant": "default",
+      "note": "條件：若超過試跑包絡上限或擷取鏈斷裂，自動開啟 IntakeClosed＋Drain gate並暫停計時"
+    },
+    {
+      "id": "s07-run-finalize",
+      "from": "host-m5-ctl",
+      "to": "report-engine",
+      "y": 600,
+      "label": "執行 thala-ctl m5 finalize 觸發最終對帳與報表產生",
+      "variant": "default"
+    },
+    {
+      "id": "s08-read-final-facts",
+      "from": "report-engine",
+      "to": "sqlite-store",
+      "y": 658,
+      "label": "讀取 Cohort 成果、介入與外連結論",
+      "variant": "default",
+      "note": "定稿報表不提供任何手動排除樣本參數（x2_report_has_no_exclusion_parameter）"
+    },
+    {
+      "id": "s09-emit-bundle",
+      "from": "report-engine",
+      "to": "host-m5-ctl",
+      "y": 752,
+      "label": "輸出 SHA-256 manifest，讀回比對並拒絕重複定稿",
+      "variant": "default"
+    }
+  ]
+}

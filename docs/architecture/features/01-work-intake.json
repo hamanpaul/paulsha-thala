@@ -1,0 +1,229 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "thala｜01 工作受理",
+    "subtitle": "Owner 送入 claim／issue、檢查收件開關（submit_allowed）與量測凍結名冊，將工作分流至對應 lane 並落盤於 SQLite /state。",
+    "locale": "zh-TW",
+    "output": "docs/architecture/features/01-work-intake.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/hamanpaul/paulsha-thala",
+      "provider": "github",
+      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+    }
+  },
+  "participants": [
+    {
+      "id": "owner-cli",
+      "type": "frontend",
+      "label": "Owner／CLI",
+      "sublabel": "thala submit／revise",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/bin/thala.rs",
+          "line": 3,
+          "end_line": 28
+        },
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 85,
+          "end_line": 134
+        }
+      ]
+    },
+    {
+      "id": "submit-handler",
+      "type": "backend",
+      "label": "受理處理器",
+      "sublabel": "cli::submit 與修訂",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 684,
+          "end_line": 747
+        },
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 846,
+          "end_line": 905
+        }
+      ]
+    },
+    {
+      "id": "freeze-lane",
+      "type": "security",
+      "label": "凍結與 Lane",
+      "sublabel": "量測凍結與名冊檢驗",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/cli.rs",
+          "line": 762,
+          "end_line": 815
+        },
+        {
+          "path": "crates/thala-domain/src/measurement.rs",
+          "line": 467,
+          "end_line": 519
+        }
+      ]
+    },
+    {
+      "id": "intake-gates",
+      "type": "security",
+      "label": "收件 gate",
+      "sublabel": "submit_allowed 檢查",
+      "sources": [
+        {
+          "path": "crates/thala-domain/src/release.rs",
+          "line": 295,
+          "end_line": 305
+        },
+        {
+          "path": "crates/thala-store/src/write.rs",
+          "line": 551,
+          "end_line": 565
+        }
+      ]
+    },
+    {
+      "id": "sqlite-store",
+      "type": "database",
+      "label": "SQLite 狀態庫",
+      "sublabel": "/state 單一狀態權威",
+      "sources": [
+        {
+          "path": "crates/thala-store/src/write/m5.rs",
+          "line": 159,
+          "end_line": 219
+        },
+        {
+          "path": "crates/thala-domain/src/claim.rs",
+          "line": 10,
+          "end_line": 65
+        }
+      ]
+    },
+    {
+      "id": "github-forge",
+      "type": "external",
+      "label": "GitHub Forge",
+      "sublabel": "背景抓取 issue 快照",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 475,
+          "end_line": 522
+        },
+        {
+          "path": "crates/thala-daemon/src/github.rs",
+          "line": 813,
+          "end_line": 855
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 376,
+      "label": "1. Owner 送件與規格解析"
+    },
+    {
+      "from": 390,
+      "to": 628,
+      "label": "2. 收件開關檢查與交易寫入"
+    },
+    {
+      "from": 642,
+      "to": 858,
+      "label": "3. 背景同步 GitHub Issue 快照"
+    }
+  ],
+  "messages": [
+    {
+      "id": "s01-submit-cmd",
+      "from": "owner-cli",
+      "to": "submit-handler",
+      "y": 176,
+      "label": "執行 thala submit",
+      "variant": "default",
+      "note": "Owner 介入點：首次送件或以 revise-spec／revise-authorization 修訂工作範圍"
+    },
+    {
+      "id": "s02-check-placement",
+      "from": "submit-handler",
+      "to": "freeze-lane",
+      "y": 270,
+      "label": "解析 issue 與 lane",
+      "variant": "default"
+    },
+    {
+      "id": "s03-validate-m5",
+      "from": "freeze-lane",
+      "to": "submit-handler",
+      "y": 328,
+      "label": "核對量測凍結與 issue 名冊",
+      "variant": "default",
+      "note": "條件：啟用量測凍結期間（評測選用），cohort 需符合 issue 名冊順序與目標分支；Coverage／FaultInjection 另依 lane 規則驗證"
+    },
+    {
+      "id": "s04-begin-tx",
+      "from": "submit-handler",
+      "to": "sqlite-store",
+      "y": 406,
+      "label": "開啟 IMMEDIATE 寫入交易",
+      "variant": "default"
+    },
+    {
+      "id": "s05-check-gate",
+      "from": "sqlite-store",
+      "to": "intake-gates",
+      "y": 464,
+      "label": "檢查 ReleaseSwitch 與 IntakeClosed",
+      "variant": "default"
+    },
+    {
+      "id": "s06-gate-verdict",
+      "from": "intake-gates",
+      "to": "sqlite-store",
+      "y": 522,
+      "label": "確認 submit_allowed 放行",
+      "variant": "default"
+    },
+    {
+      "id": "s07-persist-claim",
+      "from": "sqlite-store",
+      "to": "submit-handler",
+      "y": 580,
+      "label": "寫入 claim 與 spec 事實",
+      "variant": "default",
+      "note": "產出持久化於 /state SQLite，計算 authority_digest 鎖定規格與授權版本"
+    },
+    {
+      "id": "s08-fetch-issue",
+      "from": "sqlite-store",
+      "to": "github-forge",
+      "y": 658,
+      "label": "背景讀取待抓請求並呼叫 gh api",
+      "variant": "default",
+      "note": "條件：自動背景執行，無須 owner 等待"
+    },
+    {
+      "id": "s09-save-snapshot",
+      "from": "github-forge",
+      "to": "sqlite-store",
+      "y": 752,
+      "label": "驗證並寫入遠端 issue Snapshot",
+      "variant": "default"
+    },
+    {
+      "id": "s10-return-receipt",
+      "from": "submit-handler",
+      "to": "owner-cli",
+      "y": 810,
+      "label": "回傳 claim ID 與已提交訊息",
+      "variant": "default"
+    }
+  ]
+}

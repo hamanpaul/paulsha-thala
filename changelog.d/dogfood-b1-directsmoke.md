@@ -1,1 +1,0 @@
-- 修正直接部署交接：user unit 與 thala-ctl 的 PATH 補上 harness/bin、node/bin、rust/cargo/bin，與預設設定產生器的順序一致；內建 smoke 授權增加較高 tier 的模型以滿足 reviewer_above_builder；seed-repo 把來源每個分支建立為同名本機分支，使 main 不是 HEAD 時 smoke claim 仍有目標分支。

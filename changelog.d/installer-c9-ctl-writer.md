@@ -1,1 +1,0 @@
-- 修正 installer 的 c9 測試寫出假 ctl 時可能因並行 fork 而遇到 ETXTBSY。

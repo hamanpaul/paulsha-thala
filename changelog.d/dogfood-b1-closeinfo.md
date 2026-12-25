@@ -1,1 +1,0 @@
-- monitor status 新增直接取自 claims 的可選結案資訊與結案時間，涵蓋 done、reject 和 cancel。

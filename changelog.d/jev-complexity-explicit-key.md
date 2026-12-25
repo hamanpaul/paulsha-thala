@@ -1,1 +1,0 @@
-- `scripts/jev-complexity.py` 只從明確交付的 `TYPESAFE_API_KEY` 取得金鑰；未交付時明確失敗（exit 2），不再讀 cortex 環境檔，也不輸出金鑰（M6 D1-11）。新增離線測試。

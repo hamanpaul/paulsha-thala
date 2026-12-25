@@ -1,1 +1,0 @@
-- test-support 的 installer 支援以正式綁定與 cortex adapter 執行替換；fixture 身分僅用於 fixture。

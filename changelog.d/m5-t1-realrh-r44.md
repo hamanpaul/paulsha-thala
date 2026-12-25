@@ -1,2 +1,0 @@
-- 修正高風險 Plan 缺獨立 review 時永久停在採納錯誤：保存未採納 Plan，遵守授權獨立性派 reviewer，精確綁定 Plan subject，accepted Pass 後交易式採納並前進至 build。
-- review Fail 退回同模型 planner 修訂下一 revision，依現有 retry 上限有界處理；重啟重播不重複。保留原 review 守衛，無 schema／migration、daemon-protocol／monitor-wire 或 M1～M4 測試期望變更（owner R44）。

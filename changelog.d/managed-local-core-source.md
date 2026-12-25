@@ -1,1 +1,0 @@
-- 受管 Local 的 Core 啟動與初始化使用 current release，並依 UID 隔離模式切換身分。

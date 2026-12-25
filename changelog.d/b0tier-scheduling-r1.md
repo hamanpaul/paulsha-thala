@@ -1,1 +1,0 @@
-- config/scheduling.json 換成 owner 2026-12-07 核定的 owner-2026-12-07-r1；設定產生器的預設 capability_tiers 改由它的 models 推導（新增 `--scheduling-policy`，image 內隨附 scheduling.json），不再寫死 tier 名單；`--measurement-input` 覆寫行為不變。

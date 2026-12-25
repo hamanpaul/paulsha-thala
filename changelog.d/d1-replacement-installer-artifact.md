@@ -1,1 +1,0 @@
-- 新增與正式 image 同 source tree 的 replacement installer 專用產物匯出與 digest 核對。

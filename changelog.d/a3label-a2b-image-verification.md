@@ -1,1 +1,0 @@
-- 建置後核對 image 的 label、daemon 資訊與 builtin manifest，通過後才套用 tag。

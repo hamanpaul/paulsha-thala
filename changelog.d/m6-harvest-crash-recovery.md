@@ -1,1 +1,0 @@
-- 測試：新增收取提交後的切點 `core_harvest_after_commit`（`CrashPoint::CoreHarvestAfterCommit`），只在 test-support 建置有作用，正式建置行為不變；`m6_scheduling_recovery` 新增收取交易前後中止的恢復測試，並移除遺留的除錯輸出。

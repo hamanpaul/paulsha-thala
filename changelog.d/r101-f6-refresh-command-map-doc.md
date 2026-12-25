@@ -1,1 +1,0 @@
-- docs(m5)：P13 證據相容 runbook 的 command_map 說明補上 `exec refresh --forge` 不計入列，與 v7 凍結一致（R101-F6）。

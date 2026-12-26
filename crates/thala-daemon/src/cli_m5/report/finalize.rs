@@ -475,7 +475,7 @@ fn trial_evidence_blockers(
     let evidence = trial_sampler::EgressEvidence::new(
         &samples,
         &resolutions,
-        &events,
+        events.into(),
         &proxy_events,
         &provider_hosts,
         attribution.service_uids,

@@ -977,14 +977,12 @@ fn reset_witness_baseline_tx(tx: &Transaction<'_>, table: &str) -> Result<(), St
             "state_witness 表名不合法：{table}"
         )));
     }
+    let (count, max_rowid) = m5_facts::witness_counts(tx, table)?;
     tx.execute(
-        &format!(
-            "UPDATE state_witness SET expected_rows = (SELECT count(*) FROM main.{table}),
-               rowid_gap = CASE WHEN rowid_gap IS NULL THEN NULL
-                 ELSE (SELECT coalesce(max(rowid), 0) - count(*) FROM main.{table}) END
-             WHERE table_name = ?1"
-        ),
-        [table],
+        "UPDATE state_witness SET expected_rows = ?2,
+            rowid_gap = CASE WHEN rowid_gap IS NULL THEN NULL ELSE ?3 - ?2 END
+         WHERE table_name = ?1",
+        params![table, count, max_rowid],
     )?;
     Ok(())
 }
@@ -1206,11 +1204,7 @@ fn witness_key_matches(tx: &Transaction<'_>, key: &str, table: &str) -> Result<b
     if key_epoch != witness_epoch_inner(tx, table)? {
         return Ok(false);
     }
-    let (count, max_rowid): (i64, i64) = tx.query_row(
-        &format!("SELECT count(*), coalesce(max(rowid), 0) FROM main.{table}"),
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let (count, max_rowid) = m5_facts::witness_counts(tx, table)?;
     match parts[0] {
         "rowid" => {
             let observed_gap = max_rowid.saturating_sub(count);
@@ -2017,23 +2011,28 @@ pub fn compact_mutation_audit(
             "SELECT audit_id, table_name, row_id, op, kind FROM mutation_audit
              WHERE audit_id BETWEEN ?1 AND ?2 ORDER BY audit_id",
         )?;
-        let rows = statement
-            .query_map(params![first, bound], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(statement);
+        use sha2::{Digest as _, Sha256};
+        let mut rows = statement.query_map(params![first, bound], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
         let mut end = None;
-        let mut index = 0;
         let mut expected = first;
-        while index + 1 < rows.len() {
-            let (attested, observed) = (&rows[index], &rows[index + 1]);
+        let mut count = 0_usize;
+        let mut per_table: BTreeMap<String, u64> = BTreeMap::new();
+        // 每列都是整數與字串組成的 tuple，沒有需要排序的物件鍵。
+        // 逐對寫入同一個 JSON 陣列的摘要，與 Digest::of(&covered) 逐位元組一致。
+        let mut digest = Sha256::new();
+        digest.update(b"[");
+        while let Some(attested) = rows.next().transpose()? {
+            let Some(observed) = rows.next().transpose()? else {
+                break;
+            };
             let paired = attested.0 == expected
                 && observed.0 == expected + 1
                 && attested.4 == "attested"
@@ -2044,25 +2043,32 @@ pub fn compact_mutation_audit(
             if !paired {
                 break;
             }
+            if count > 0 {
+                digest.update(b",");
+            }
+            serde_json::to_writer(&mut digest, &attested)?;
+            digest.update(b",");
+            serde_json::to_writer(&mut digest, &observed)?;
+            *per_table.entry(attested.1).or_default() += 2;
             end = Some(observed.0);
             expected += 2;
-            index += 2;
+            count += 2;
         }
+        // 未成對後的尾段不封存，仍須回報原查詢的讀取與型別錯誤。
+        for row in rows {
+            row?;
+        }
+        drop(statement);
         let Some(last) = end else {
             return Ok(None);
         };
-        let covered = &rows[..index];
-        let mut per_table: BTreeMap<String, u64> = BTreeMap::new();
-        for row in covered {
-            *per_table.entry(row.1.clone()).or_default() += 1;
-        }
-        let digest = Digest::of(&covered.to_vec());
+        digest.update(b"]");
+        let digest = Digest(digest.finalize().into());
         let seq = allocate_seq(tx)?;
-        let count = u64::try_from(covered.len()).unwrap_or(u64::MAX);
         let inserted = tx.execute(
             "INSERT INTO mutation_audit_rollups(first_audit_id, last_audit_id, row_count, per_table_json, rows_digest,
                recorded_unix, recorded_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![first, last, sqlite_count(covered.len())?, serde_json::to_string(&per_table)?,
+            params![first, last, sqlite_count(count)?, serde_json::to_string(&per_table)?,
                 digest.to_string(), unix(now_unix, "recorded_unix")?, seq],
         )?;
         witness_bump(tx, "mutation_audit_rollups", inserted)?;
@@ -2073,7 +2079,7 @@ pub fn compact_mutation_audit(
         Ok(Some(MutationAuditRollupRecord {
             first_audit_id: first,
             last_audit_id: last,
-            row_count: count,
+            row_count: u64::try_from(count).unwrap_or(u64::MAX),
             per_table,
             rows_digest: digest,
             recorded_unix: now_unix,

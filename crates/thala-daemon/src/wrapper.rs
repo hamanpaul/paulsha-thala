@@ -1744,9 +1744,7 @@ fn digest_path(path: &Path) -> io::Result<Digest> {
         return Err(invalid_data("tracked input is a symlink"));
     }
     if metadata.is_file() {
-        return Ok(thala_git::worktree::raw_bytes_digest(
-            &crate::envelope_io::read_limited_nofollow(path, 64 * 1024 * 1024)?,
-        ));
+        return crate::envelope_io::digest_limited_nofollow(path, 64 * 1024 * 1024);
     }
     if metadata.is_dir() {
         let mut entries = Vec::new();
@@ -1787,9 +1785,7 @@ fn collect_tree_facts(
                 path.extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")),
             );
-            let digest = thala_git::worktree::raw_bytes_digest(
-                &crate::envelope_io::read_limited_nofollow(&path, 64 * 1024 * 1024)?,
-            );
+            let digest = crate::envelope_io::digest_limited_nofollow(&path, 64 * 1024 * 1024)?;
             facts.push((relative, mode, digest));
         }
     }

@@ -54,3 +54,19 @@ all = "deny"
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+# 整合測試會複製並核對多份執行檔。省去 DWARF，保留測試斷言與溢位檢查。
+[profile.test]
+debug = 0
+
+[profile.test.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 2

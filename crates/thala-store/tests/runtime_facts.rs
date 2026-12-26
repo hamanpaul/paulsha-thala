@@ -1106,3 +1106,49 @@ fn process_tree_exit_loader_rejects_invalid_origin_reason_and_job_state() {
         ));
     }
 }
+
+#[test]
+fn older_corrupt_observation_is_reported_until_isolated() {
+    let (db, facts, _) = seeded_m3(2);
+    let body = SnapshotBody::AgentCapability {
+        available: Vec::new(),
+        discovered: Vec::new(),
+    };
+    let older = Snapshot::new(SnapshotKind::AgentCapability, Seq(700), body.clone()).unwrap();
+    db.execute(
+        "INSERT INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+         VALUES (?1, 'agent_capability', 700, 'resource_race', ?2, 'invalid')",
+        [older.id.as_ref(), &serde_json::to_string(&body).unwrap()],
+    ).unwrap();
+    let latest = Snapshot::new(SnapshotKind::AgentCapability, Seq(701), body).unwrap();
+    thala_store::write::insert_snapshot(&db, &latest).unwrap();
+
+    let load = || load_claim_facts_with_runtime(&db, &facts.claim.id, "runtime", 800);
+    let observations = || thala_store::facts::load_runtime_agent_observations(&db);
+    for error in [load().unwrap_err(), observations().unwrap_err()] {
+        let message = error.to_string();
+        assert!(message.contains(older.id.as_ref()), "{message}");
+        assert!(message.contains("snapshot body digest 不一致"), "{message}");
+    }
+    isolate_snapshot(&db, &older.id, "fixture").unwrap();
+    assert_eq!(load().unwrap().snapshots[&latest.kind], latest);
+    observations().unwrap();
+}
+
+#[test]
+fn unreadable_snapshot_id_still_takes_precedence_over_an_earlier_invalid_body() {
+    use rusqlite::{types::Type, Error};
+    use thala_store::connection::{open_in_memory, StoreError};
+
+    let db = open_in_memory().unwrap();
+    db.execute_batch(
+        "INSERT INTO snapshots(snapshot_id,kind,observed_seq,freshness_class,body_json,body_digest)
+         VALUES ('old','agent_capability',1,'resource_race','{}','bad'),
+                (NULL,'agent_capability',2,'resource_race','{}','bad')",
+    )
+    .unwrap();
+    assert!(matches!(
+        thala_store::facts::load_runtime_agent_observations(&db),
+        Err(StoreError::Sqlite(Error::InvalidColumnType(0, name, Type::Null))) if name == "snapshot_id"
+    ));
+}

@@ -10,7 +10,6 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use thala_domain::agent::HarnessKind;
 use thala_domain::ids::JobId;
 use thala_domain::ids::Seq;
 use thala_domain::job::JobRef;
@@ -222,11 +221,8 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     // 歷史判定（同一 snapshot）：job 的 egress_suspect 為歷史任一列為真即維持。
     let history =
         thala_store::facts::load_egress_verdicts(&tx, None).map_err(|_| CliError::Store)?;
-    let was_suspect = |job: &JobRef| {
-        history
-            .iter()
-            .any(|r| r.egress_suspect && r.job.as_ref() == Some(job))
-    };
+    let history = trial_sampler::EgressHistory::new(&history);
+    let was_suspect = |job: &JobRef| history.records(Some(job)).iter().any(|r| r.egress_suspect);
     let mut report = SessionVerdict {
         session: input.session,
         jobs: Vec::new(),
@@ -242,6 +238,17 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         .fold(None, |acc: Option<(u64, u64)>, t| {
             Some(acc.map_or((t, t), |(lo, hi)| (lo.min(t), hi.max(t))))
         });
+    let samples =
+        trial_sampler::EgressSamples::load(&tx, &input.events, config.egress_judgment_uid())
+            .map_err(|_| CliError::Store)?;
+    let evidence = trial_sampler::EgressEvidence::new(
+        &samples,
+        &resolutions,
+        &input.events,
+        &proxy_events,
+        &provider_hosts,
+        &service_uids,
+    );
     for row in rows {
         let (id, attempt, _claim, harness, started, terminal, job_state) =
             row.map_err(|_| CliError::Store)?;
@@ -274,61 +281,20 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
                 continue;
             }
         }
-        // local gate job 沒有 harness：launch 寫空白名單紀錄（rv5 #3），判定走 gate 路徑。
-        let is_gate = harness == "local";
-        let gate_resolved = is_gate
-            && trusted_window.is_some()
-            && resolutions
-                .iter()
-                .any(|r| r.job == job && r.hosts.is_empty() && r.ips.is_empty());
-        if gate_resolved {
-            let (start, end) = trusted_window.expect("gate_resolved 蘊含可信時窗");
-            let verdict = trial_sampler::gate_egress_verdict_with_services(
-                &tx,
-                &job,
-                (start, end),
-                &input.events,
-                &service_uids,
-            )
-            .map_err(|_| CliError::Store)?;
-            let suspect = suspicious(&verdict) || was_suspect(&job);
-            windows.push((job.clone(), start, end));
-            report.jobs.push(JobVerdict {
-                job,
-                egress_suspect: suspect,
-                verdict,
-            });
-            continue;
-        }
-        let resolved = trusted_window.and_then(|_| {
-            let expected: HarnessKind =
-                serde_json::from_value(serde_json::Value::String(harness)).ok()?;
-            resolutions
-                .iter()
-                .find(|r| r.job == job && r.harness == expected)
+        let resolved = trusted_window.and_then(|window| {
+            evidence
+                .resolved_verdict(&job, &harness, window)
+                .map(|verdict| (window, verdict))
         });
-        let (Some((start, end)), Some(resolved)) = (trusted_window, resolved) else {
+        let Some(((start, end), verdict)) = resolved else {
             // 缺可信時窗或 launch 白名單紀錄：逐 job 標 NoHostEvidence，繼續其餘 job。
-            let egress_suspect = was_suspect(&job);
             report.jobs.push(JobVerdict {
+                egress_suspect: was_suspect(&job),
                 job,
-                egress_suspect,
                 verdict: EgressVerdict::NoHostEvidence,
             });
             continue;
         };
-        let verdict = trial_sampler::job_egress_verdict_with_services(
-            &tx,
-            &job,
-            (start, end),
-            &input.events,
-            &resolved.hosts,
-            &resolved.ips,
-            &proxy_events,
-            &provider_hosts,
-            &service_uids,
-        )
-        .map_err(|_| CliError::Store)?;
         let suspect = suspicious(&verdict) || was_suspect(&job);
         windows.push((job.clone(), start, end));
         report.jobs.push(JobVerdict {
@@ -337,18 +303,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
             verdict,
         });
     }
-    report.container = trial_sampler::container_egress_verdict_with_services(
-        &tx,
-        container_window,
-        &input.events,
-        &proxy_events,
-        &provider_hosts,
-        &daemon_hosts,
-        config.egress_judgment_uid(),
-        &windows,
-        &service_uids,
-    )
-    .map_err(|_| CliError::Store)?;
+    report.container = evidence.container_verdict(container_window, &daemon_hosts, &windows);
     if report.container.is_empty() {
         report.container.push(EgressVerdict::Clean);
     }
@@ -359,9 +314,10 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     let mut fresh = Vec::new();
     for v in &report.jobs {
         let latest = history
+            .records(Some(&v.job))
             .iter()
             .rev()
-            .find(|r| r.session == report.session && r.job.as_ref() == Some(&v.job));
+            .find(|r| r.session == report.session);
         if latest.map(|r| (r.egress_suspect, &r.verdict)) != Some((v.egress_suspect, &v.verdict)) {
             fresh.push(record(
                 &report.session,
@@ -374,8 +330,9 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     }
     for verdict in &report.container {
         let known = history
+            .records(None)
             .iter()
-            .any(|r| r.session == report.session && r.job.is_none() && &r.verdict == verdict);
+            .any(|r| r.session == report.session && &r.verdict == verdict);
         if !known {
             fresh.push(record(
                 &report.session,
@@ -426,7 +383,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
 /// `container_window`（秒，含兩端）內 job 為 None 的判定，與 `finalize` 的 (t) 同一範圍（sol 審查 F3）。
 fn classify_findings(
     report: &mut SessionVerdict,
-    history: &[EgressVerdictRecord],
+    history: &trial_sampler::EgressHistory<'_>,
     container_window: (u64, u64),
 ) {
     let mut disclosed = Vec::new();
@@ -447,11 +404,8 @@ fn classify_findings(
             push(line, egress_verdict_blocks(&job.verdict));
         }
         if job.egress_suspect {
-            let records: Vec<&EgressVerdictRecord> = history
-                .iter()
-                .filter(|record| record.job.as_ref() == Some(&job.job))
-                .collect();
-            if egress_history_blocks(&records) {
+            let records = history.records(Some(&job.job));
+            if egress_history_blocks(records) {
                 push(format!("{subject}：歷史判定含擋出關項目"), true);
             } else if job.verdict == EgressVerdict::Clean && !records.is_empty() {
                 push(format!("{subject}：歷史判定有揭露的模型外連"), false);
@@ -463,14 +417,7 @@ fn classify_findings(
             push(line, egress_verdict_blocks(verdict));
         }
     }
-    let container_records: Vec<&EgressVerdictRecord> = history
-        .iter()
-        .filter(|record| {
-            record.job.is_none()
-                && record.recorded_unix >= container_window.0
-                && record.recorded_unix <= container_window.1
-        })
-        .collect();
+    let container_records = history.container(container_window.0, container_window.1);
     if egress_history_blocks(&container_records) {
         push("容器層：歷史判定含擋出關項目".to_owned(), true);
     } else if container_records

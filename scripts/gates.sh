@@ -47,12 +47,17 @@ check_python() (
   done
   return $rc
 )
+# 舊 worktree 或無 Python 的環境沿用 Cargo 的單次執行。
+test_driver=()
+if [[ -r scripts/run_workspace_tests.py ]] && command -v python3 >/dev/null; then
+  test_driver=(python3 -I scripts/run_workspace_tests.py)
+fi
 fail=0
 case "$WHICH" in
   fmt|all)     run fmt cargo fmt --all -- --check || fail=1 ;;&
   clippy|all)  run clippy cargo clippy --workspace --all-targets -- -D warnings || fail=1 ;;&
   # WP14 and other lifecycle regressions are cfg(feature = "test-support").
-  test|all)    run test cargo test --workspace --features thala-daemon/test-support --no-fail-fast || fail=1 ;;&
+  test|all)    run test "${test_driver[@]}" cargo test --workspace --features thala-daemon/test-support --no-fail-fast || fail=1 ;;&
   python|all)  run python check_python || fail=1 ;;&
   windows|all)
     run windows cargo check --workspace --all-targets --target x86_64-pc-windows-gnu || fail=1

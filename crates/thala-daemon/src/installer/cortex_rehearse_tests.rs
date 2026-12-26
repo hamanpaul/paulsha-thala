@@ -498,16 +498,11 @@ fn retire_failure_is_isolated_to_its_section() {
 #[test]
 fn cli_reports_success_and_refuses_missing_config() {
     let fixture = Fixture::new();
-    let status = Command::new(env!("CARGO"))
-        .args(["build", "--offline", "-p", "thala-daemon", "--features", "test-support", "--bin", "thala-installer"])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/thala-installer");
+    let binary = super::test_exec::installer_binary();
     // 假 systemctl 置於 PATH 最前，writer 探測不會呼叫真實 systemctl。
     let path = format!("{}:{GIT_PATH}", fixture.tools.display());
     let run = |config: &Path| {
-        Command::new(&binary)
+        Command::new(binary)
             .env_clear()
             .env("PATH", &path)
             .env("HOME", &fixture.home)

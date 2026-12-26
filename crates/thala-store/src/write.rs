@@ -2357,10 +2357,7 @@ fn insert_snapshot_row_tx(
     advance_sequence: bool,
 ) -> Result<(), StoreError> {
     let (kind, freshness) = snapshot_tags(snapshot);
-    let body_digest = match &snapshot.body {
-        SnapshotBody::SkillList(list) => list.list_digest(),
-        body => Digest::of(body),
-    };
+    let body_digest = snapshot.body.body_digest();
     let observed = sqlite_seq(snapshot.observed_seq)?;
     if advance_sequence {
         bump_sequence(tx, snapshot.observed_seq)?;
@@ -6280,10 +6277,7 @@ pub fn record_forge_response(
     immediate(connection, |tx| {
         let snapshot_id = if let Some(snapshot) = snapshot {
             let (kind, freshness) = snapshot_tags(snapshot);
-            let body_digest = match &snapshot.body {
-                SnapshotBody::SkillList(list) => list.list_digest(),
-                body => Digest::of(body),
-            };
+            let body_digest = snapshot.body.body_digest();
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -9767,7 +9761,7 @@ fn insert_snapshot_if_changed_tx(
                 .into(),
         ));
     }
-    Snapshot::new(kind, Seq(0), body.clone())
+    body.validate_kind(kind)
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
     if kind == thala_domain::snapshot::SnapshotKind::SkillList {
         let observed_unix = i64::try_from(now_unix).map_err(|_| {
@@ -9779,10 +9773,7 @@ fn insert_snapshot_if_changed_tx(
             [observed_unix],
         )?;
     }
-    let wanted_digest = match &body {
-        SnapshotBody::SkillList(list) => list.list_digest().to_string(),
-        _ => Digest::of(&body).to_string(),
-    };
+    let wanted_digest = body.body_digest().to_string();
     let existing: Option<String> = match &body {
         // Target tips are keyed by (repo, branch): several claims on different branches share the
         // kind, so the latest row of the kind alone would flip between them every tick.

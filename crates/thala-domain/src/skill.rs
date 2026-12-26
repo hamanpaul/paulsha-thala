@@ -38,7 +38,7 @@ pub struct SkillSourceRecord {
 
 impl SkillListSnapshot {
     pub fn list_digest(&self) -> Digest {
-        let mut entries = self.entries.clone();
+        let mut entries = self.entries.iter().collect::<Vec<_>>();
         entries.sort_by(|left, right| left.name.cmp(&right.name));
         Digest::of(&entries)
     }
@@ -121,7 +121,7 @@ pub fn skill_content_digest(files: &[SkillFileFacts]) -> Digest {
         files.iter().all(|file| !excluded_skill_path(&file.path)),
         "excluded skill files must not be part of a content digest"
     );
-    let mut sorted = files.to_vec();
+    let mut sorted = files.iter().collect::<Vec<_>>();
     sorted.sort_by(|left, right| left.path.cmp(&right.path));
     Digest::of(&sorted)
 }

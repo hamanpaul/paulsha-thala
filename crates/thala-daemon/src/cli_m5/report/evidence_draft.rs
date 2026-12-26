@@ -18,10 +18,9 @@ use thala_domain::trial::{
 use thala_store::facts;
 
 use super::finalize::{
-    container_history_records, egress_finding_line, history_findings, isolated_overlap,
-    job_history_records, refused, regular_event_directory, required_routes, route_key,
-    trial_egress_window, trial_jobs, CertifiedWindows, EgressSummary, JobEgressEvidence,
-    RouteIsolationEvidence, TrialJob, UidRecheck,
+    egress_finding_line, history_findings, isolated_overlap, refused, regular_event_directory,
+    required_routes, route_key, trial_egress_window, trial_jobs, CertifiedWindows, EgressSummary,
+    JobEgressEvidence, RouteIsolationEvidence, TrialJob, UidRecheck,
 };
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
@@ -255,52 +254,25 @@ pub(super) fn run(
         .map_err(|_| refused(&["(draft) host 擷取完整性或時間覆蓋不足".into()]))?;
     let provider_hosts = trial_sampler::egress_provider_hosts();
     let daemon_hosts = trial_sampler::egress_daemon_hosts();
+    let samples = trial_sampler::EgressSamples::load(&tx, &events, config.egress_judgment_uid())
+        .map_err(store)?;
+    let evidence = trial_sampler::EgressEvidence::new(
+        &samples,
+        &resolutions,
+        &events,
+        &proxy_events,
+        &provider_hosts,
+        &service_uids,
+    );
     let mut rows = Vec::new();
     let mut windows = Vec::new();
     let mut windowless = Vec::new();
     for job in &jobs {
         let verdict = if let Some([start, stop]) = job.window_ms {
             windows.push((job.job.clone(), start, stop));
-            let resolution = resolutions.iter().find(|r| {
-                r.job == job.job
-                    && (serde_json::to_value(r.harness)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .as_deref()
-                        == Some(&job.agent_model.harness)
-                        || job.agent_model.harness == "local")
-            });
-            match resolution {
-                Some(r)
-                    if job.agent_model.harness == "local"
-                        && r.hosts.is_empty()
-                        && r.ips.is_empty() =>
-                {
-                    trial_sampler::gate_egress_verdict_with_services(
-                        &tx,
-                        &job.job,
-                        (start, stop),
-                        &events,
-                        &service_uids,
-                    )
-                    .map_err(store)?
-                }
-                Some(r) if job.agent_model.harness != "local" => {
-                    trial_sampler::job_egress_verdict_with_services(
-                        &tx,
-                        &job.job,
-                        (start, stop),
-                        &events,
-                        &r.hosts,
-                        &r.ips,
-                        &proxy_events,
-                        &provider_hosts,
-                        &service_uids,
-                    )
-                    .map_err(store)?
-                }
-                _ => EgressVerdict::NoHostEvidence,
-            }
+            evidence
+                .resolved_verdict(&job.job, &job.agent_model.harness, (start, stop))
+                .unwrap_or(EgressVerdict::NoHostEvidence)
         } else {
             windowless.push(format!("{}@{}", job.job.job, job.job.attempt));
             EgressVerdict::NoHostEvidence
@@ -312,18 +284,7 @@ pub(super) fn run(
             verdict,
         });
     }
-    let mut container = trial_sampler::container_egress_verdict_with_services(
-        &tx,
-        (window[0], window[1]),
-        &events,
-        &proxy_events,
-        &provider_hosts,
-        &daemon_hosts,
-        config.egress_judgment_uid(),
-        &windows,
-        &service_uids,
-    )
-    .map_err(store)?;
+    let mut container = evidence.container_verdict((window[0], window[1]), &daemon_hosts, &windows);
     if container.is_empty() {
         container.push(EgressVerdict::Clean);
     }
@@ -390,21 +351,20 @@ pub(super) fn run(
             ));
         }
     }
+    let history = trial_sampler::EgressHistory::new(&history);
+    let container = history.container(installed, now);
     let histories = summary
         .jobs
         .iter()
         .map(|row| {
             (
                 format!("job {}@{}", row.job.job, row.job.attempt),
-                job_history_records(&history, &row.job),
+                history.records(Some(&row.job)),
             )
         })
-        .chain(std::iter::once((
-            "容器層".to_owned(),
-            container_history_records(&history, installed, now),
-        )));
+        .chain(std::iter::once(("容器層".to_owned(), container.as_slice())));
     for (subject, records) in histories {
-        let (blocking, disclosed) = history_findings(&subject, &records);
+        let (blocking, disclosed) = history_findings(&subject, records);
         if let Some(line) = blocking {
             text.push_str(&format!("\n阻擋 (t)：{line}"));
         }

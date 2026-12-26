@@ -1,5 +1,5 @@
 use crate::authorization::AgentModel;
-use crate::digest::Digest;
+use crate::digest::{append_canonical_json, canonical_json, Digest};
 use crate::ids::{CommitId, DomainError, Seq, SnapshotId};
 use crate::resource::SubscriptionAvailability;
 use crate::ship_candidate::TargetTip;
@@ -94,37 +94,78 @@ impl<'de> Deserialize<'de> for Snapshot {
     }
 }
 
+impl SnapshotBody {
+    pub fn validate_kind(&self, kind: SnapshotKind) -> Result<(), DomainError> {
+        let expected = match self {
+            Self::GitTargetTip(_) => SnapshotKind::GitTargetTip,
+            Self::PullRequest { .. } => SnapshotKind::PullRequest,
+            Self::Quota(_) => SnapshotKind::Quota,
+            Self::AgentCapability { .. } => SnapshotKind::AgentCapability,
+            Self::ProviderStatus { .. } => SnapshotKind::ProviderStatus,
+            Self::SkillList(_) => SnapshotKind::SkillList,
+        };
+        if kind != expected {
+            return Err(DomainError::SnapshotKindBodyMismatch);
+        }
+        Ok(())
+    }
+
+    pub fn body_digest(&self) -> Digest {
+        self.digest_with(|| Digest::of(self))
+    }
+
+    fn digest_with(&self, canonical: impl FnOnce() -> Digest) -> Digest {
+        match self {
+            Self::SkillList(list) => list.list_digest(),
+            _ => canonical(),
+        }
+    }
+}
+
 impl Snapshot {
     pub fn new(
         kind: SnapshotKind,
         observed_seq: Seq,
         body: SnapshotBody,
     ) -> Result<Self, DomainError> {
-        let matches = matches!(
-            (&kind, &body),
-            (SnapshotKind::GitTargetTip, SnapshotBody::GitTargetTip(_))
-                | (SnapshotKind::PullRequest, SnapshotBody::PullRequest { .. })
-                | (SnapshotKind::Quota, SnapshotBody::Quota(_))
-                | (
-                    SnapshotKind::AgentCapability,
-                    SnapshotBody::AgentCapability { .. }
-                )
-                | (
-                    SnapshotKind::ProviderStatus,
-                    SnapshotBody::ProviderStatus { .. }
-                )
-                | (SnapshotKind::SkillList, SnapshotBody::SkillList(_))
-        );
-        if !matches {
-            return Err(DomainError::SnapshotKindBodyMismatch);
-        }
-        let id = SnapshotId(Digest::of(&(&kind, observed_seq, &body)).to_string());
-        Ok(Self {
-            id,
-            kind,
-            observed_seq,
-            body,
+        Ok(Self::with_identity(kind, observed_seq, body, |_, _| ())?.0)
+    }
+
+    /// 同一份已排序的 JSON 同時核對 snapshot id 與 body 摘要，避免重編整個 body。
+    pub fn new_with_body_digest(
+        kind: SnapshotKind,
+        observed_seq: Seq,
+        body: SnapshotBody,
+    ) -> Result<(Self, Digest), DomainError> {
+        Self::with_identity(kind, observed_seq, body, |body, bytes| {
+            body.digest_with(|| Digest::of_canonical_bytes(bytes))
         })
+    }
+
+    fn with_identity<T>(
+        kind: SnapshotKind,
+        observed_seq: Seq,
+        body: SnapshotBody,
+        inspect: impl FnOnce(&SnapshotBody, &[u8]) -> T,
+    ) -> Result<(Self, T), DomainError> {
+        body.validate_kind(kind)?;
+        // canonical_json 的 tuple 是無空白的 JSON 陣列。接上第三項前先記住其起點。
+        let mut bytes = canonical_json(&(kind, observed_seq));
+        *bytes.last_mut().expect("JSON 陣列必有右括號") = b',';
+        let start = bytes.len();
+        append_canonical_json(&mut bytes, &body);
+        let result = inspect(&body, &bytes[start..]);
+        bytes.push(b']');
+        let id = SnapshotId(Digest::of_canonical_bytes(&bytes).to_string());
+        Ok((
+            Self {
+                id,
+                kind,
+                observed_seq,
+                body,
+            },
+            result,
+        ))
     }
 }
 
@@ -197,6 +238,48 @@ mod tests {
         .unwrap();
         encoded["id"] = serde_json::json!("00".repeat(32));
         assert!(serde_json::from_value::<Snapshot>(encoded).is_err());
+    }
+
+    #[test]
+    fn shared_identity_keeps_canonical_body_digest_and_skill_list_rule() {
+        for (kind, body) in [
+            (
+                SnapshotKind::PullRequest,
+                SnapshotBody::PullRequest {
+                    number: 9,
+                    head: CommitId::from("abc"),
+                    reviews: vec![],
+                    comments: vec!["換行\r\n\"".into()],
+                    state: "open".into(),
+                },
+            ),
+            (
+                SnapshotKind::AgentCapability,
+                SnapshotBody::AgentCapability {
+                    available: vec![],
+                    discovered: vec![],
+                },
+            ),
+            (
+                SnapshotKind::SkillList,
+                SnapshotBody::SkillList(SkillListSnapshot {
+                    entries: vec![],
+                    scanned_seq: Seq(51),
+                    source: None,
+                }),
+            ),
+        ] {
+            let id = Digest::of(&(kind, Seq(u64::MAX), &body));
+            let digest = match &body {
+                SnapshotBody::SkillList(list) => list.list_digest(),
+                other => Digest::of(other),
+            };
+            let (snapshot, actual) =
+                Snapshot::new_with_body_digest(kind, Seq(u64::MAX), body).unwrap();
+            assert_eq!(snapshot.id.as_ref(), id.to_string());
+            assert_eq!(actual, digest);
+            assert_eq!(snapshot.body.body_digest(), digest);
+        }
     }
 
     #[test]

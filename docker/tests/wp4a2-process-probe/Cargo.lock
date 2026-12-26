@@ -435,6 +435,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+ "sha2-asm",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -527,6 +537,7 @@ name = "thala-git"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "sha2",
  "tempfile",
  "thala-domain",
  "thiserror",
@@ -540,6 +551,7 @@ dependencies = [
  "libc",
  "rusqlite",
  "serde_json",
+ "sha2",
  "thala-domain",
  "thiserror",
 ]

@@ -1360,6 +1360,58 @@ fn m5_mut8_attest_helper_covers_every_writable_open_path() {
 }
 
 #[test]
+fn m5_mut9_compact_digest_matches_canonical_rows_and_keeps_tail() {
+    let (_directory, store, _direct) = store_and_direct();
+    for n in 0..20 {
+        store
+            .execute(
+                "UPDATE claims SET issue_ref=?1 WHERE claim_id='claim-1'",
+                [n.to_string()],
+            )
+            .unwrap();
+    }
+    let rows = store
+        .prepare(
+            "SELECT audit_id, table_name, row_id, op, kind FROM mutation_audit ORDER BY audit_id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let rollup = write::compact_mutation_audit(&store, 3, 100)
+        .unwrap()
+        .unwrap();
+    // 保留奇數筆時，不能拆開相鄰的一對。
+    let covered = &rows[..rows.len() - 4];
+    assert_eq!(rollup.rows_digest, Digest::of(covered));
+    assert_eq!(rollup.row_count as usize, covered.len());
+    assert_eq!(rollup.last_audit_id, covered.last().unwrap().0);
+    assert_eq!(rollup.per_table.values().sum::<u64>(), rollup.row_count);
+    let max_before = rows.last().unwrap().0;
+    assert_eq!(
+        count(
+            &store,
+            &format!("SELECT count(*) FROM mutation_audit WHERE audit_id <= {max_before}")
+        ),
+        4
+    );
+    // 封存更新 state_witness 也要留下成對的稽核列。
+    assert_eq!(
+        count(&store, &format!("SELECT count(*) FROM mutation_audit WHERE audit_id > {max_before} AND table_name='state_witness'")),
+        2
+    );
+}
+
+#[test]
 fn m5_mut9_rollup_only_balanced_ranges_without_active_freeze() {
     let (_directory, store, direct) = store_and_direct();
     // 只測 audit 封存；既有非執行資料刻意保留歷史 None。

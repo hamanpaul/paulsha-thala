@@ -1,0 +1,87 @@
+"""讓獨立的 Cargo 測試執行檔並行。各執行檔內仍由原本的測試框架執行全部案例。"""
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+
+def groups(artifacts, slow):
+    tests = set()
+    for artifact in artifacts:
+        if artifact["reason"] != "compiler-artifact" or not artifact.get("executable"):
+            continue
+        if not artifact["profile"]["test"]:
+            continue
+        target = artifact["target"]
+        if target["kind"] == ["test"]:
+            tests.add(target["name"])
+        elif target["kind"] not in (["lib"], ["bin"]):
+            # 若將來納入其他類型的測試，交回 Cargo 完整執行。
+            return [[]]
+    if not tests:
+        return [[]]
+
+    # --workspace --test 會涵蓋各 crate 的同名目標。慢測試先排，其他目標分批攤平 Cargo 啟動成本。
+    batches = [["--lib"], ["--bins"]]
+    for name in slow:
+        if name in tests:
+            tests.remove(name)
+            batches.append(["--test", name])
+    names = sorted(tests)
+    for start in range(0, len(names), 8):
+        batches.append([arg for name in names[start:start + 8] for arg in ("--test", name)])
+    batches.append(["--doc"])
+    return batches
+
+
+def slow_tests():
+    # 這份清單只影響排程，沒有清單時同樣執行每個測試目標。
+    try:
+        gate = json.loads(Path(".thala/gates/integration-slow.json").read_text(encoding="utf-8"))
+        words = shlex.split(gate["how_to_execute"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    return [name for flag, name in zip(words, words[1:]) if flag == "--test"]
+
+
+def main(cargo):
+    workers = min(10, len(os.sched_getaffinity(0)) // 2) if sys.platform == "linux" else 1
+    if workers < 2 or os.environ.get("RUST_TEST_THREADS") == "1":
+        return subprocess.call(cargo)
+
+    # 不自行推算 feature 或讀取 target/ 舊產物。以這次 Cargo 建置的清單為準。
+    build = subprocess.run(
+        [*cargo, "--no-run", "--message-format=json-render-diagnostics"], stdout=subprocess.PIPE
+    )
+    if build.returncode:
+        return build.returncode
+    batches = groups(map(json.loads, build.stdout.splitlines()), slow_tests())
+    output = threading.Lock()
+
+    def run(batch):
+        env = os.environ.copy()
+        env.setdefault("RUST_TEST_THREADS", str(min(workers, 8 if batch == ["--lib"] else 4)))
+        # 各批完成時整段印出，避免不同測試的錯誤訊息交錯。
+        with tempfile.TemporaryFile() as log:
+            status = subprocess.call([*cargo, *batch], env=env, stdout=log, stderr=subprocess.STDOUT)
+            log.seek(0)
+            with output:
+                shutil.copyfileobj(log, sys.stdout.buffer)
+                sys.stdout.buffer.flush()
+            return status
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        # 收齊所有結果才判定成敗，保持 --no-fail-fast。
+        statuses = list(pool.map(run, batches))
+    return next((status for status in statuses if status), 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

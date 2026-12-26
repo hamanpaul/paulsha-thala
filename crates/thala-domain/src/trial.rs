@@ -657,18 +657,37 @@ pub fn egress_verdict_with(
     provider_hosts: &BTreeSet<String>,
     allowed: impl Fn(usize, &EgressHostEventRecord) -> bool,
 ) -> EgressVerdict {
-    let events: Vec<_> = host_events
-        .iter()
-        .enumerate()
+    egress_verdict_with_attribution(
+        job,
+        window,
+        samples
+            .iter()
+            .filter_map(|sample| Some((sample.job.as_ref()?, sample.observed_unix_ms))),
+        host_events.iter().enumerate(),
+        proxy_events,
+        provider_hosts,
+        allowed,
+    )
+}
+
+/// 以借用的事件及其歸屬直接判定，避免每個 job 複製位址與主機名。一般呼叫者用原始索引，
+/// daemon 可隨事件傳入自己的歸屬判定。provider 與代理規則仍由本函式統一核對。
+pub fn egress_verdict_with_attribution<'a, 'b, T>(
+    job: &JobRef,
+    window: (u64, u64),
+    mut samples: impl Iterator<Item = (&'b JobRef, u64)>,
+    host_events: impl Iterator<Item = (T, &'a EgressHostEventRecord)>,
+    proxy_events: &[JudgmentProxyEventRecord],
+    provider_hosts: &BTreeSet<String>,
+    allowed: impl Fn(T, &EgressHostEventRecord) -> bool,
+) -> EgressVerdict {
+    let mut events = host_events
         .filter(|(_, event)| within(event.observed_unix_ms, window))
-        .collect();
-    if events.is_empty() {
+        .peekable();
+    if events.peek().is_none() {
         return EgressVerdict::NoHostEvidence;
     }
-    if !samples
-        .iter()
-        .any(|sample| sample.job.as_ref() == Some(job) && within(sample.observed_unix_ms, window))
-    {
+    if !samples.any(|(owner, at)| owner == job && within(at, window)) {
         return EgressVerdict::NoSamples;
     }
     let mut remote_addrs = Vec::new();
@@ -700,6 +719,11 @@ pub fn egress_verdict_with(
 
 /// 固定服務 UID `judgment-proxy`（§3、§10.6）：容器內 CONNECT 代理的對外 socket 擁有者。
 const JUDGMENT_PROXY_UID: u32 = 23_014;
+
+/// 無論能否對到 host 事件，這兩個 UID 的樣本都須進行容器層判定。
+pub fn judgment_egress_sample(sample: &EgressSampleRecord, judgment_uid: u32) -> bool {
+    sample.uid == Some(judgment_uid) || sample.uid == Some(JUDGMENT_PROXY_UID)
+}
 
 /// 容器層（daemon 主體）外連判定，涵蓋試跑全期。
 #[allow(clippy::too_many_arguments)]
@@ -741,15 +765,16 @@ pub fn container_egress_verdict_with(
     daemon_allowed: impl Fn(&EgressHostEventRecord) -> bool,
     service_owned: impl Fn(&EgressHostEventRecord) -> bool,
 ) -> Vec<EgressVerdict> {
-    let events: Vec<_> = host_events
+    let mut events = host_events
         .iter()
         .filter(|event| within(event.observed_unix_ms, window))
-        .collect();
+        .peekable();
+    let no_events = events.peek().is_none();
     let mut bypass_addrs = Vec::new();
     let mut bypass_hosts = Vec::new();
     let mut remote_addrs = Vec::new();
     let mut hosts = Vec::new();
-    for event in &events {
+    for event in events {
         let host = event_host(event);
         if let Some(host) = host.filter(|host| provider_hosts.contains(*host)) {
             if !proxied(event, proxy_events) {
@@ -785,10 +810,11 @@ pub fn container_egress_verdict_with(
         .filter(|proxy| proxy.refusal.is_none())
         .filter_map(|proxy| proxy.upstream_remote_addr.as_deref())
         .collect();
-    for sample in samples
-        .iter()
-        .filter(|sample| within(sample.observed_unix_ms, window) && !docker_probe_sample(sample))
-    {
+    for sample in samples.iter().filter(|sample| {
+        within(sample.observed_unix_ms, window)
+            && judgment_egress_sample(sample, judgment_uid)
+            && !docker_probe_sample(sample)
+    }) {
         let class = remote_class(&sample.remote_addr);
         if class != RemoteClass::External {
             continue;
@@ -807,7 +833,7 @@ pub fn container_egress_verdict_with(
         }
     }
     let mut verdicts = Vec::new();
-    if events.is_empty() {
+    if no_events {
         verdicts.push(EgressVerdict::NoHostEvidence);
     }
     if !bypass_addrs.is_empty() {

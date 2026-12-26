@@ -197,16 +197,15 @@ pub(super) fn judgment_status(config: &DaemonConfig) -> Result<String, CliError>
     let refused = proxies
         .iter()
         .any(|p| p.opened_unix_ms >= cutoff && p.refusal.is_some());
-    let bypass = thala_store::facts::load_egress_samples(&conn)
-        .map_err(|_| CliError::Store)?
-        .iter()
-        .any(|sample| {
-            sample.uid == Some(23_013)
-                && sample.observed_unix_ms >= cutoff
-                && !(sample.remote_addr.starts_with("127.0.0.1:")
-                    || sample.remote_addr.starts_with("[::1]:")
-                    || sample.remote_addr.ends_with(":0"))
-        });
+    let mut bypass = false;
+    thala_store::facts::visit_egress_samples(&conn, |sample| {
+        bypass |= sample.uid == Some(23_013)
+            && sample.observed_unix_ms >= cutoff
+            && !(sample.remote_addr.starts_with("127.0.0.1:")
+                || sample.remote_addr.starts_with("[::1]:")
+                || sample.remote_addr.ends_with(":0"));
+    })
+    .map_err(|_| CliError::Store)?;
     if !answer || refused || bypass {
         return Err(refuse("REFUSED：缺少當期 JEV answer／proxy 證據"));
     }

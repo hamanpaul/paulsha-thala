@@ -155,21 +155,33 @@ fn workflow_identity_text(identity: &WorkflowIdentity) -> Result<String, StoreEr
     Ok(serde_json::from_value(serde_json::to_value(identity)?)?)
 }
 
+const SELECT_CLAIM: &str =
+    "SELECT claim_id, issue_ref, root_claim_id, parent_claim_id, repo, target_branch,
+            spec_id, spec_version, authorization_version, workflow_identity, closure_kind, closure_json
+     FROM claims";
+
 fn load_claim_row(connection: &Connection, claim_id: &ClaimId) -> Result<Claim, StoreError> {
-    let row = connection.query_row(
-        "SELECT claim_id, issue_ref, root_claim_id, parent_claim_id, repo, target_branch, spec_id, spec_version, authorization_version, workflow_identity, closure_kind, closure_json FROM claims WHERE claim_id = ?1",
-        [claim_id.as_ref()],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?, row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?, row.get::<_, u32>(7)?,
-                row.get::<_, u32>(8)?, row.get::<_, String>(9)?,
-                row.get::<_, Option<String>>(10)?, row.get::<_, Option<String>>(11)?,
-            ))
-        },
-    )?;
+    let mut statement =
+        connection.prepare_cached(&format!("{SELECT_CLAIM} WHERE claim_id = ?1"))?;
+    let mut rows = statement.query([claim_id.as_ref()])?;
+    claim_from_row(rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?)
+}
+
+fn claim_from_row(row: &Row<'_>) -> Result<Claim, StoreError> {
+    let row = (
+        row.get::<_, String>(0)?,
+        row.get::<_, Option<String>>(1)?,
+        row.get::<_, String>(2)?,
+        row.get::<_, Option<String>>(3)?,
+        row.get::<_, String>(4)?,
+        row.get::<_, String>(5)?,
+        row.get::<_, String>(6)?,
+        row.get::<_, u32>(7)?,
+        row.get::<_, u32>(8)?,
+        row.get::<_, String>(9)?,
+        row.get::<_, Option<String>>(10)?,
+        row.get::<_, Option<String>>(11)?,
+    );
     let workflow: WorkflowIdentity = decode(&format!("\"{}\"", row.9))?;
     Ok(Claim {
         id: ClaimId::from(row.0),
@@ -188,7 +200,7 @@ fn load_claim_row(connection: &Connection, claim_id: &ClaimId) -> Result<Claim, 
             .11
             .as_deref()
             .map(|source| {
-                let kind = required(row.10.clone(), "closure_kind")?;
+                let kind = required(row.10, "closure_kind")?;
                 if kind == "reject" {
                     let payload: serde_json::Value = decode(source)?;
                     decode(&serde_json::json!({"reject": payload}).to_string())
@@ -577,24 +589,38 @@ fn runtime_from_parts(
 }
 
 pub fn load_snapshot(connection: &Connection, id: &SnapshotId) -> Result<Snapshot, StoreError> {
-    let (kind, observed, body_json, body_digest): (String, i64, String, String) = connection
-        .query_row(
+    let mut statement = connection.prepare(
         "SELECT kind, observed_seq, body_json, body_digest FROM snapshots WHERE snapshot_id = ?1",
-        [id.as_ref()],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
+    let mut rows = statement.query([id.as_ref()])?;
+    let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    checked_snapshot(row, id.as_ref())
+}
+
+// 正常讀取直接借用 SQLite 的 UTF-8 資料。型別或編碼有誤時保留 rusqlite 的原錯誤。
+fn snapshot_text<'a>(
+    row: &'a Row<'_>,
+    column: usize,
+) -> rusqlite::Result<std::borrow::Cow<'a, str>> {
+    match row.get_ref(column)?.as_str() {
+        Ok(text) => Ok(std::borrow::Cow::Borrowed(text)),
+        Err(_) => row.get::<_, String>(column).map(std::borrow::Cow::Owned),
+    }
+}
+
+fn checked_snapshot(row: &Row<'_>, id: &str) -> Result<Snapshot, StoreError> {
+    let kind = snapshot_text(row, 0)?;
+    let observed: i64 = row.get(1)?;
+    let body_json = snapshot_text(row, 2)?;
+    let body_digest = snapshot_text(row, 3)?;
     let kind: SnapshotKind = decode(&format!("\"{kind}\""))?;
     let body: SnapshotBody = decode(&body_json)?;
-    let snapshot = Snapshot::new(kind, seq(observed)?, body)
+    let (snapshot, expected_digest) = Snapshot::new_with_body_digest(kind, seq(observed)?, body)
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
-    if snapshot.id != *id {
+    if snapshot.id.as_ref() != id {
         return Err(StoreError::InvalidData("snapshot id 不符合 body".into()));
     }
-    let expected_digest = match &snapshot.body {
-        SnapshotBody::SkillList(list) => list.list_digest(),
-        value => Digest::of(value),
-    };
-    if expected_digest.to_string() != body_digest {
+    if !expected_digest.matches_hex(&body_digest) {
         return Err(StoreError::InvalidData(
             "snapshot body digest 不一致".into(),
         ));
@@ -1392,29 +1418,26 @@ fn load_claim_facts_with_runtime_and_quota_ttl_in_transaction(
     let own_pending = facts
         .jobs
         .iter()
-        .filter(|job| job.current && job.state == JobState::Ready)
-        .collect::<Vec<_>>();
-    let own_count = u32::try_from(own_pending.len())
+        .filter(|job| job.current && job.state == JobState::Ready);
+    let own_count = u32::try_from(own_pending.clone().count())
         .map_err(|_| StoreError::InvalidData("current Ready job count 超出 u32 範圍".into()))?;
     facts.resources.running_jobs_global = usage
         .pending_ready_global
         .saturating_sub(own_count)
         .saturating_add(usage.launched_global);
-    let mut per_subscription = usage.launched_per_subscription.clone();
+    let mut per_subscription = usage.launched_per_subscription;
     for (harness, pending) in &usage.pending_ready_per_subscription {
-        let own_count = facts
-            .jobs
-            .iter()
-            .filter(|job| {
-                job.current && job.state == JobState::Ready && job.agent_model.harness == *harness
-            })
+        let own_count = own_pending
+            .clone()
+            .filter(|job| job.agent_model.harness == *harness)
             .count() as u32;
         let count = per_subscription.entry(harness.clone()).or_default();
         *count = count.saturating_add(pending.saturating_sub(own_count));
     }
     facts.resources.running_jobs_per_subscription = per_subscription;
+    let discoveries = load_runtime_discoveries(connection, Some(now_unix))?;
     facts.resources.subscriptions =
-        load_runtime_subscriptions(connection, now_unix, weekly_quota_ttl_secs)?;
+        load_runtime_subscriptions(connection, &discoveries, now_unix, weekly_quota_ttl_secs)?;
     // pi discovery remains visible to monitor/capability consumers, but cannot authorize
     // a paid dispatch through M1's alternative-subscription branch.
     facts
@@ -1559,58 +1582,67 @@ fn count_job_groups(
     Ok((total, by_subscription))
 }
 
+// 一次按觀測順序走訪，不先收集全部 id 再逐筆查詢。歷史列即使將被覆蓋，
+// 也必須先核對 kind、序號、id 與摘要，否則 Core 無法隔離損壞的 snapshot。
+fn visit_runtime_snapshots(
+    connection: &Connection,
+    kind: &str,
+    mut visit: impl FnMut(SnapshotBody),
+) -> Result<(), StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT s.kind, s.observed_seq, s.body_json, s.body_digest, s.snapshot_id
+         FROM snapshots s WHERE s.kind = ?1 AND NOT EXISTS (
+           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+         )
+         ORDER BY s.observed_seq, s.snapshot_id",
+    )?;
+    let mut rows = statement.query([kind])?;
+    let mut result = Ok(());
+    while let Some(row) = rows.next()? {
+        // 舊路徑先讀取所有 id，故後續的 id 讀取錯誤優先於已發現的 body 錯誤。
+        let id = snapshot_text(row, 4).map_err(|error| match error {
+            rusqlite::Error::InvalidColumnType(_, name, data_type) => {
+                rusqlite::Error::InvalidColumnType(0, name, data_type)
+            }
+            rusqlite::Error::FromSqlConversionFailure(_, data_type, error) => {
+                rusqlite::Error::FromSqlConversionFailure(0, data_type, error)
+            }
+            error => error,
+        })?;
+        if result.is_ok() {
+            result = checked_snapshot(row, &id)
+                .map(|snapshot| visit(snapshot.body))
+                .map_err(|error| {
+                    StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}"))
+                });
+        }
+    }
+    result
+}
+
+fn load_runtime_quotas(
+    connection: &Connection,
+) -> Result<BTreeMap<(String, AgentModel), SubscriptionAvailability>, StoreError> {
+    let mut quotas = BTreeMap::new();
+    visit_runtime_snapshots(connection, "quota", |body| {
+        if let SnapshotBody::Quota(value) = body {
+            quotas.insert(
+                (value.subscription.clone(), value.agent_model.clone()),
+                value,
+            );
+        }
+    })?;
+    Ok(quotas)
+}
+
 /// Load the latest non-isolated discovery and quota observations without applying expiry. Core
 /// uses the original failure deadlines to schedule the free re-inventory even after status has
 /// projected an expired failure as unknown.
 pub fn load_runtime_agent_observations(
     connection: &Connection,
 ) -> Result<(Vec<DiscoveryRecord>, Vec<SubscriptionAvailability>), StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT s.snapshot_id FROM snapshots s
-         WHERE s.kind = 'agent_capability' AND NOT EXISTS (
-           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
-         )
-         ORDER BY s.observed_seq, s.snapshot_id",
-    )?;
-    let ids = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-
-    let mut discoveries = BTreeMap::<HarnessKind, DiscoveryRecord>::new();
-    for id in ids {
-        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
-            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
-        if let SnapshotBody::AgentCapability { discovered, .. } = snapshot.body {
-            for record in discovered {
-                discoveries.insert(record.harness, record);
-            }
-        }
-    }
-
-    let mut statement = connection.prepare(
-        "SELECT s.snapshot_id FROM snapshots s
-         WHERE s.kind = 'quota' AND NOT EXISTS (
-           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
-         )
-         ORDER BY s.observed_seq, s.snapshot_id",
-    )?;
-    let ids = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-
-    let mut quotas = BTreeMap::<(String, AgentModel), SubscriptionAvailability>::new();
-    for id in ids {
-        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
-            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
-        if let SnapshotBody::Quota(value) = snapshot.body {
-            quotas.insert(
-                (value.subscription.clone(), value.agent_model.clone()),
-                value,
-            );
-        }
-    }
+    let discoveries = load_runtime_discoveries(connection, None)?;
+    let quotas = load_runtime_quotas(connection)?;
     Ok((
         discoveries.into_values().collect(),
         quotas.into_values().collect(),
@@ -1619,34 +1651,11 @@ pub fn load_runtime_agent_observations(
 
 fn load_runtime_subscriptions(
     connection: &Connection,
+    discoveries: &BTreeMap<HarnessKind, DiscoveryRecord>,
     now_unix: u64,
     weekly_quota_ttl_secs: u64,
 ) -> Result<Vec<SubscriptionAvailability>, StoreError> {
-    let discoveries = load_runtime_discoveries(connection, now_unix)?;
-    let mut statement = connection.prepare(
-        "SELECT s.snapshot_id FROM snapshots s
-         WHERE s.kind = 'quota' AND NOT EXISTS (
-           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
-         )
-         ORDER BY s.observed_seq, s.snapshot_id",
-    )?;
-    let ids = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-
-    let mut quotas = BTreeMap::<(String, AgentModel), SubscriptionAvailability>::new();
-    for id in ids {
-        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
-            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
-        if let SnapshotBody::Quota(value) = snapshot.body {
-            quotas.insert(
-                (value.subscription.clone(), value.agent_model.clone()),
-                value,
-            );
-        }
-    }
-
+    let mut quotas = load_runtime_quotas(connection)?;
     for discovery in discoveries.values() {
         for model in &discovery.available_models {
             let key = (
@@ -1663,76 +1672,55 @@ fn load_runtime_subscriptions(
     }
     let mut rows: Vec<_> = quotas.into_values().collect();
     thala_domain::resource::share_subscription_quota(&mut rows);
-    let availability = rows
-        .into_iter()
-        .map(|stored| {
-            (
-                (stored.subscription.clone(), stored.agent_model.clone()),
-                stored,
-            )
-        })
-        .map(|(key, stored)| {
-            // Weekly and five-hour quota observations have independent clocks. A shared
-            // legacy valid_until value must not erase a still-current window. Preserve the
-            // legacy expiry behavior only for the independent rate-limit observation.
-            let legacy_valid_until = stored.valid_until_unix;
-            let has_window_observations =
-                stored.weekly_observed_unix.is_some() || stored.five_hour_observed_unix.is_some();
-            let mut stored = merge_quota_windows(&stored, &[], now_unix, weekly_quota_ttl_secs);
-            if legacy_valid_until.is_some_and(|expires_at| now_unix >= expires_at) {
-                stored.rate_limited_retry_after_secs = None;
-            }
-            if !has_window_observations
-                && stored.weekly_remaining_pct.is_none()
-                && !stored.five_hour_exhausted
-            {
-                stored.valid_until_unix = legacy_valid_until;
-            }
-            let discovery = discoveries
-                .values()
-                .find(|record| harness_name(record.harness) == key.0);
-            let value = discovery.map_or(Some(stored.clone()), |record| {
-                let mut current = stored.clone();
-                current.cli_present = record.cli_present;
-                current.credential_ok = record.cli_present
-                    && record.login != thala_domain::agent::LoginState::LoggedOut;
-                Some(current)
-            });
-            (key, value)
-        })
-        .filter_map(|(key, value)| value.map(|value| (key, value)))
-        .collect::<BTreeMap<_, _>>();
-
-    Ok(availability.into_values().collect())
+    // BTreeMap 已依訂閱與模型排序。合併額度只改動觀測值，不改排序鍵。
+    for row in &mut rows {
+        // Weekly and five-hour quota observations have independent clocks. A shared
+        // legacy valid_until value must not erase a still-current window. Preserve the
+        // legacy expiry behavior only for the independent rate-limit observation.
+        let stored = &*row;
+        let legacy_valid_until = stored.valid_until_unix;
+        let has_window_observations =
+            stored.weekly_observed_unix.is_some() || stored.five_hour_observed_unix.is_some();
+        let mut stored = merge_quota_windows(stored, &[], now_unix, weekly_quota_ttl_secs);
+        if legacy_valid_until.is_some_and(|expires_at| now_unix >= expires_at) {
+            stored.rate_limited_retry_after_secs = None;
+        }
+        if !has_window_observations
+            && stored.weekly_remaining_pct.is_none()
+            && !stored.five_hour_exhausted
+        {
+            stored.valid_until_unix = legacy_valid_until;
+        }
+        if let Some(record) = discoveries
+            .values()
+            .find(|record| harness_name(record.harness) == stored.subscription)
+        {
+            stored.cli_present = record.cli_present;
+            stored.credential_ok =
+                record.cli_present && record.login != thala_domain::agent::LoginState::LoggedOut;
+        }
+        *row = stored;
+    }
+    Ok(rows)
 }
 
+// 未指定時間時保留原始觀測（包含失敗期限），供 Core 安排重新盤點。
 fn load_runtime_discoveries(
     connection: &Connection,
-    now_unix: u64,
+    now_unix: Option<u64>,
 ) -> Result<BTreeMap<HarnessKind, DiscoveryRecord>, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT s.snapshot_id FROM snapshots s
-         WHERE s.kind = 'agent_capability' AND NOT EXISTS (
-           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
-         )
-         ORDER BY s.observed_seq, s.snapshot_id",
-    )?;
-    let ids = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-
-    let mut discoveries = BTreeMap::<HarnessKind, DiscoveryRecord>::new();
-    for id in ids {
-        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
-            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
-        if let SnapshotBody::AgentCapability { discovered, .. } = snapshot.body {
+    let mut discoveries = BTreeMap::new();
+    visit_runtime_snapshots(connection, "agent_capability", |body| {
+        if let SnapshotBody::AgentCapability { discovered, .. } = body {
             for fresh in discovered {
-                let normalized = merge_discovery(discoveries.get(&fresh.harness), fresh, now_unix);
-                discoveries.insert(normalized.harness, normalized);
+                let record = match now_unix {
+                    Some(now) => merge_discovery(discoveries.get(&fresh.harness), fresh, now),
+                    None => fresh,
+                };
+                discoveries.insert(record.harness, record);
             }
         }
-    }
+    })?;
     Ok(discoveries)
 }
 
@@ -1886,53 +1874,44 @@ pub fn load_derived_view(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Option<DerivedViewRecord>, StoreError> {
-    let row = connection
-        .query_row(
-            "SELECT facts_seq, view_json, derived_unix FROM derived_views WHERE claim_id = ?1",
-            [claim.as_ref()],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-    row.map(|(facts_seq, json, derived_unix)| {
-        let view: DerivedViewRecord = decode(&json)?;
-        if view.claim != *claim || view.facts_seq != seq(facts_seq)? {
-            return Err(StoreError::InvalidData(
-                "derived view 欄位與持久化索引不一致".into(),
-            ));
-        }
-        let derived_unix = u64::try_from(derived_unix)
-            .map_err(|_| StoreError::InvalidData("derived view 時間為負值".into()))?;
-        if view.derived_unix != derived_unix {
-            return Err(StoreError::InvalidData(
-                "derived view 時間與持久化索引不一致".into(),
-            ));
-        }
-        Ok(view)
-    })
-    .transpose()
+    let mut statement = connection.prepare(
+        "SELECT facts_seq, view_json, derived_unix FROM derived_views WHERE claim_id = ?1",
+    )?;
+    let mut rows = statement.query([claim.as_ref()])?;
+    rows.next()?
+        .map(|row| derived_view_from_row(row, claim.as_ref()))
+        .transpose()
+}
+
+fn derived_view_from_row(row: &Row<'_>, claim: &str) -> Result<DerivedViewRecord, StoreError> {
+    let facts_seq: i64 = row.get(0)?;
+    let json: String = row.get(1)?;
+    let derived_unix: i64 = row.get(2)?;
+    let view: DerivedViewRecord = decode(&json)?;
+    if view.claim.as_ref() != claim || view.facts_seq != seq(facts_seq)? {
+        return Err(StoreError::InvalidData(
+            "derived view 欄位與持久化索引不一致".into(),
+        ));
+    }
+    let derived_unix = u64::try_from(derived_unix)
+        .map_err(|_| StoreError::InvalidData("derived view 時間為負值".into()))?;
+    if view.derived_unix != derived_unix {
+        return Err(StoreError::InvalidData(
+            "derived view 時間與持久化索引不一致".into(),
+        ));
+    }
+    Ok(view)
 }
 
 /// Load all Core-persisted monitor projections in stable claim order.
 pub fn load_derived_views(connection: &Connection) -> Result<Vec<DerivedViewRecord>, StoreError> {
-    let mut statement =
-        connection.prepare("SELECT claim_id FROM derived_views ORDER BY claim_id")?;
-    let claims = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    claims
-        .iter()
-        .map(|claim| {
-            load_derived_view(connection, &ClaimId::from(claim.clone()))?.ok_or_else(|| {
-                StoreError::InvalidData(format!("derived view 在讀取期間消失：{claim}"))
-            })
-        })
-        .collect()
+    let mut statement = connection.prepare(
+        "SELECT facts_seq, view_json, derived_unix, claim_id FROM derived_views ORDER BY claim_id",
+    )?;
+    let rows = statement.query_and_then([], |row| {
+        derived_view_from_row(row, &row.get::<_, String>(3)?)
+    })?;
+    rows.collect()
 }
 
 /// Replay persisted notifications from a cursor, reporting retention gaps explicitly.
@@ -1940,6 +1919,27 @@ pub fn events_after(
     connection: &Connection,
     after: MonitorCursor,
     limit: u32,
+) -> Result<(Vec<NotificationRecord>, MonitorCursor), MonitorError> {
+    read_events_after(connection, after, limit, None)
+}
+
+/// 在同一個讀取交易內依序檢查每筆通知。第一筆放不下時即停止，游標停在已收取的最後一筆。
+pub fn events_after_while(
+    connection: &Connection,
+    after: MonitorCursor,
+    limit: u32,
+    mut accept: impl FnMut(&NotificationRecord) -> Result<bool, MonitorError>,
+) -> Result<(Vec<NotificationRecord>, MonitorCursor), MonitorError> {
+    read_events_after(connection, after, limit, Some(&mut accept))
+}
+
+type AcceptEvent<'a> = dyn FnMut(&NotificationRecord) -> Result<bool, MonitorError> + 'a;
+
+fn read_events_after(
+    connection: &Connection,
+    after: MonitorCursor,
+    limit: u32,
+    mut accept: Option<&mut AcceptEvent<'_>>,
 ) -> Result<(Vec<NotificationRecord>, MonitorCursor), MonitorError> {
     let oldest = connection
         .query_row(
@@ -2033,7 +2033,7 @@ pub fn events_after(
         let created_at_core = created_at_core
             .map(|value| u64::try_from(value).map_err(|_| MonitorError::Malformed))
             .transpose()?;
-        events.push(NotificationRecord {
+        let event = NotificationRecord {
             cursor,
             event_id,
             claim,
@@ -2044,7 +2044,19 @@ pub fn events_after(
                 job: JobId::from(job),
                 attempt,
             }),
-        });
+        };
+        if let Some(accept) = accept.as_mut() {
+            if !accept(&event)? {
+                break;
+            }
+            // 逐筆分頁在繼續讀取前會再驗證游標，即使 sqlite_sequence 異常落後也須一致。
+            if cursor.0 > high_water && events.len() + 1 < limit as usize {
+                return Err(MonitorError::CursorExpired {
+                    oldest: MonitorCursor(oldest.unwrap_or_else(|| high_water.saturating_add(1))),
+                });
+            }
+        }
+        events.push(event);
     }
     let next = events.last().map_or(after, |event| event.cursor);
     Ok((events, next))
@@ -2111,8 +2123,8 @@ pub fn load_runtime_status(
     connection: &Connection,
     now_unix: u64,
 ) -> Result<RuntimeStatusView, StoreError> {
-    let discoveries = load_runtime_discoveries(connection, now_unix)?;
-    let subscriptions = load_runtime_subscriptions(connection, now_unix, 21_600)?;
+    let discoveries = load_runtime_discoveries(connection, Some(now_unix))?;
+    let subscriptions = load_runtime_subscriptions(connection, &discoveries, now_unix, 21_600)?;
     let subscription_quotas =
         thala_domain::projection::subscription_quota_views(&subscriptions, now_unix);
     let agents = subscriptions.into_iter()
@@ -2322,12 +2334,11 @@ pub fn load_doctor_facts(connection: &Connection) -> Result<DoctorView, StoreErr
 
 /// Open claims are returned in creation order for Core's per-claim reconciliation.
 pub fn load_open_claims(connection: &Connection) -> Result<Vec<Claim>, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT claim_id FROM claims WHERE closure_kind IS NULL ORDER BY created_seq, claim_id",
-    )?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-    rows.map(|row| load_claim_row(connection, &ClaimId::from(row?)))
-        .collect()
+    let mut statement = connection.prepare(&format!(
+        "{SELECT_CLAIM} WHERE closure_kind IS NULL ORDER BY created_seq, claim_id"
+    ))?;
+    let rows = statement.query_and_then([], claim_from_row)?;
+    rows.collect()
 }
 
 /// Launch candidates include only current Ready rows.
@@ -2673,7 +2684,15 @@ fn load_latest_snapshots(
     // 每個 kind 只取最後會被採用的那一列（#105）：依 (observed_seq, snapshot_id) 由大到小走訪，
     // 遇到第一列屬於該 claim 者即停止；多數 kind 一律屬於，只會讀取並解析一列。
     // 走 snapshots_kind_seq(kind, observed_seq DESC) 索引，成本不隨 snapshot 總數成長。
-    let mut kinds_statement = connection.prepare("SELECT DISTINCT kind FROM snapshots")?;
+    // DISTINCT 仍會掃完每筆索引。逐次查詢下一個 kind，保留未知 kind 的錯誤檢查。
+    let mut kinds_statement = connection.prepare(
+        "WITH RECURSIVE kinds(kind) AS (
+           SELECT min(kind) FROM snapshots
+           UNION ALL
+           SELECT (SELECT min(s.kind) FROM snapshots s WHERE s.kind > kinds.kind)
+           FROM kinds WHERE kind IS NOT NULL
+         ) SELECT kind FROM kinds WHERE kind IS NOT NULL",
+    )?;
     let kind_names = kinds_statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;

@@ -273,11 +273,8 @@ fn freeze_binary_process() {
         "adapter":{"home":home,"disable_inventory":{"schema_version":1,"entries":[],"protected_paths":[],"content_checks":[],"legacy_command_fragments":[],"migrated_since_unix":0,"cortex_command_marker":"cortex"},"probes":{},"authority_roots":[],"absent_roots":[],"inventory":{"schema_version":1,"entries":[{"path":"~/item","kind":"file","ownership_evidence":"test","users":[{"user":"test","evidence":"test"}],"expected_identity":"test","delete_preconditions":"test","removal_step":"10","absence_check":"test"}]},"identities":{},"git":{"schema_version":1,"refs":[],"worktrees":[],"clones":[]},"restart_period_secs":1}
     });
     std::fs::write(&draft, serde_json::to_vec(&config).unwrap()).unwrap();
-    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug");
-    let status = Command::new(env!("CARGO")).args(["build", "--offline", "-p", "thala-daemon", "--features", "test-support", "--bin", "thala-installer"]).status().unwrap();
-    assert!(status.success());
-    let binary = target.join("thala-installer");
-    let run = |args: &[&std::ffi::OsStr]| Command::new(&binary).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &home).env("THALA_INSTALLER_STATE", &state).args(args).output().unwrap();
+    let binary = super::test_exec::installer_binary();
+    let run = |args: &[&std::ffi::OsStr]| Command::new(binary).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &home).env("THALA_INSTALLER_STATE", &state).args(args).output().unwrap();
     let missing = run(&["freeze".as_ref()]);
     assert!(!missing.status.success());
     assert!(!out.exists());
@@ -296,7 +293,7 @@ fn freeze_binary_process() {
         .arg("-c")
         .arg("umask 0200; exec \"$@\"")
         .arg("freeze-test")
-        .arg(&binary)
+        .arg(binary)
         .args(["freeze", "--legacy", "cortex", "--draft"])
         .arg(&draft)
         .arg("--out")

@@ -972,30 +972,31 @@ fn run_cargo_test(
                 stragglers_killed,
             ));
         }
-        let bytes = match crate::envelope_io::read_limited_nofollow(&canonical, 512 * 1024 * 1024) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                gate_diagnostic(
-                    stderr_log,
-                    format_args!("CargoTest artifact could not be read: {error}"),
-                )?;
-                crate::envelope_io::write_json_atomic(
-                    runtime_dir.join("gate-artifacts.json"),
-                    &artifacts,
-                )?;
-                return Ok((
-                    Some(101),
-                    false,
-                    Some(artifacts),
-                    Some(true),
-                    Some(false),
-                    stragglers_killed,
-                ));
-            }
-        };
+        let digest =
+            match crate::envelope_io::digest_limited_nofollow(&canonical, 512 * 1024 * 1024) {
+                Ok(digest) => digest,
+                Err(error) => {
+                    gate_diagnostic(
+                        stderr_log,
+                        format_args!("CargoTest artifact could not be read: {error}"),
+                    )?;
+                    crate::envelope_io::write_json_atomic(
+                        runtime_dir.join("gate-artifacts.json"),
+                        &artifacts,
+                    )?;
+                    return Ok((
+                        Some(101),
+                        false,
+                        Some(artifacts),
+                        Some(true),
+                        Some(false),
+                        stragglers_killed,
+                    ));
+                }
+            };
         artifacts.push(ExecutedArtifact {
             path: relative_text,
-            digest: thala_git::worktree::raw_bytes_digest(&bytes),
+            digest,
             unchanged_after_run: false,
         });
     }
@@ -1268,9 +1269,8 @@ fn run_worktree_exec(
         )?;
         return Ok((Some(101), false, None, None, Some(false), 0));
     };
-    let bytes = crate::envelope_io::read_limited_nofollow(&entry_path, 64 * 1024 * 1024)?;
-    if thala_git::worktree::raw_bytes_digest(&bytes) != baseline_entry.digest || packages.is_empty()
-    {
+    let digest = crate::envelope_io::digest_limited_nofollow(&entry_path, 64 * 1024 * 1024)?;
+    if digest != baseline_entry.digest || packages.is_empty() {
         gate_diagnostic(stderr_log, "WorktreeExec entry differs from the checkout baseline or package declarations are empty")?;
         return Ok((Some(101), false, None, None, Some(false), 0));
     }
@@ -1375,11 +1375,8 @@ fn run_worktree_exec(
         .get("python_child_spawned")
         .and_then(serde_json::Value::as_bool)
         == Some(false);
-    let after = crate::envelope_io::read_limited_nofollow(&entry_path, 64 * 1024 * 1024);
-    let digest = thala_git::worktree::raw_bytes_digest(&bytes);
-    let unchanged = after
-        .ok()
-        .is_some_and(|after| thala_git::worktree::raw_bytes_digest(&after) == digest);
+    let unchanged = crate::envelope_io::digest_limited_nofollow(&entry_path, 64 * 1024 * 1024)
+        .is_ok_and(|after| after == digest);
     let artifact = ExecutedArtifact {
         path: relative,
         digest,
@@ -1410,9 +1407,8 @@ fn run_worktree_exec(
 }
 
 fn artifact_matches_digest(path: &Path, expected: thala_domain::digest::Digest) -> bool {
-    crate::envelope_io::read_limited_nofollow(path, 512 * 1024 * 1024)
-        .ok()
-        .is_some_and(|bytes| thala_git::worktree::raw_bytes_digest(&bytes) == expected)
+    crate::envelope_io::digest_limited_nofollow(path, 512 * 1024 * 1024)
+        .is_ok_and(|digest| digest == expected)
 }
 
 fn normalize_observation_paths(observation: &mut serde_json::Value) {

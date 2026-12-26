@@ -13,6 +13,7 @@ use thala_domain::digest::Digest;
 use thala_domain::release::RefreshKind;
 
 use crate::config::DaemonConfig;
+use crate::envelope_io::json_byte_array_digest;
 
 #[derive(Default)]
 struct ScheduleState {
@@ -98,7 +99,7 @@ fn harness_credential_version(
         else {
             return Ok(None);
         };
-        files.push((file, Digest::of(&content)));
+        files.push((file, json_byte_array_digest(content.as_slice())?));
     }
     files.sort();
     Ok(Some(Digest::of(&files)))
@@ -583,7 +584,7 @@ fn source_fingerprint(
                     .unwrap_or_default()
                     .as_nanos();
                 let bytes = if content {
-                    Some(Digest::of(&fs::read(path)?))
+                    Some(json_byte_array_digest(fs::File::open(path)?)?)
                 } else {
                     None
                 };
@@ -707,7 +708,7 @@ fn credential_fingerprint(root: &Path, include_contents: bool) -> io::Result<Dig
                 });
             let inode = inode(&metadata);
             let content = if include_contents && metadata.file_type().is_file() {
-                Some(Digest::of(&fs::read(&path)?))
+                Some(json_byte_array_digest(fs::File::open(&path)?)?)
             } else {
                 None
             };
@@ -753,7 +754,10 @@ fn credential_contents_fingerprint(root: &Path) -> io::Result<Digest> {
                 pending.push(path);
                 records.push((relative, None));
             } else if metadata.file_type().is_file() {
-                records.push((relative, Some(Digest::of(&fs::read(path)?))));
+                records.push((
+                    relative,
+                    Some(json_byte_array_digest(fs::File::open(path)?)?),
+                ));
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

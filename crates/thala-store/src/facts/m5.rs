@@ -961,6 +961,23 @@ pub fn mutation_audit_findings(connection: &Connection) -> Result<Vec<WitnessVer
     Ok(findings)
 }
 
+// 同一個 statement 的兩個純量子查詢共用同一份資料。SQLite 可以分別取 B-tree 筆數
+// 與最大 rowid，避免混合兩個彙總時逐列執行。
+pub(crate) fn witness_counts(
+    connection: &Connection,
+    table: &str,
+) -> Result<(i64, i64), StoreError> {
+    let table = checked_table_name(table)?;
+    Ok(connection.query_row(
+        &format!(
+            "SELECT (SELECT count(*) FROM main.{table}),
+                    (SELECT coalesce(max(rowid), 0) FROM main.{table})"
+        ),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
 /// §6.6 第 3 點：在**同一個 read transaction** 內讀 state_witness、各表 count(*)／max(rowid)、mutation audit 彙總
 /// 與沖銷、sqlite_master 觸發器集合，回傳所有不一致（空＝全部 Consistent）。不寫任何列。
 pub fn witness_check(connection: &Connection) -> Result<Vec<WitnessVerdict>, StoreError> {
@@ -977,11 +994,7 @@ pub fn witness_check(connection: &Connection) -> Result<Vec<WitnessVerdict>, Sto
         if !exists {
             continue;
         }
-        let (count, max_rowid): (i64, i64) = transaction.query_row(
-            &format!("SELECT count(*), coalesce(max(rowid), 0) FROM main.{table}"),
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (count, max_rowid) = witness_counts(&transaction, table)?;
         actual.insert(
             witness.table.clone(),
             (unsigned(count, "count")?, unsigned(max_rowid, "max rowid")?),
@@ -1334,6 +1347,16 @@ pub fn load_isolation_probes(
 
 /// 全部外連樣本（依 sample_id）。
 pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRecord>, StoreError> {
+    let mut samples = Vec::new();
+    visit_egress_samples(connection, |sample| samples.push(sample))?;
+    Ok(samples)
+}
+
+/// 依 sample_id 逐列解碼，包含呼叫者最後不採用的樣本。任何一列失敗仍中止整次讀取。
+pub fn visit_egress_samples(
+    connection: &Connection,
+    mut visit: impl FnMut(EgressSampleRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid, local_addr
          FROM egress_samples ORDER BY sample_id",
@@ -1350,9 +1373,9 @@ pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRe
             row.get::<_, Option<String>>(7)?,
         ))
     })?;
-    rows.map(|row| {
+    for row in rows {
         let (job, attempt, proto, state, observed, remote, uid, local_addr) = row?;
-        Ok(EgressSampleRecord {
+        visit(EgressSampleRecord {
             job: match (job, attempt) {
                 (Some(job), Some(attempt)) => Some(JobRef {
                     job: JobId::from(job),
@@ -1366,9 +1389,9 @@ pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRe
             remote_addr: remote,
             uid,
             local_addr,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(())
 }
 
 /// WP8 第四次審查裁決：launch 白名單解析（job 為 None → 全部）。
@@ -2460,24 +2483,28 @@ fn parallel_windows(
 ) -> Result<Vec<ParallelWindowView>, StoreError> {
     let intervals = job_intervals(connection, now_unix)?;
     let mut by_repo: BTreeMap<String, RepoClaimJobs> = BTreeMap::new();
+    let mut belongs = if current_only && !intervals.is_empty() {
+        Some(connection.prepare(
+            "SELECT EXISTS(SELECT 1 FROM authorization a JOIN claim_clock k USING(claim_id)
+             JOIN measurement_freezes f ON f.freeze_digest=?2
+             WHERE a.claim_id=?1 AND a.version=(SELECT MIN(version) FROM authorization WHERE claim_id=a.claim_id)
+               AND json_extract(a.content_json,'$.measurement_freeze')=f.freeze_digest
+               AND k.submitted_unix >= f.installed_unix AND ?3 >= f.installed_unix)",
+        )?)
+    } else {
+        None
+    };
+    let freeze_digest = freeze.freeze_digest.to_string();
+    let mut repo_for_root = connection.prepare("SELECT repo FROM claims WHERE claim_id = ?1")?;
     for (root, job, start, end) in intervals {
-        if current_only {
-            let belongs: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM authorization a JOIN claim_clock k USING(claim_id)
-                 JOIN measurement_freezes f ON f.freeze_digest=?2
-                 WHERE a.claim_id=?1 AND a.version=(SELECT MIN(version) FROM authorization WHERE claim_id=a.claim_id)
-                   AND json_extract(a.content_json,'$.measurement_freeze')=f.freeze_digest
-                   AND k.submitted_unix >= f.installed_unix AND ?3 >= f.installed_unix)",
-                params![root.as_ref(), freeze.freeze_digest.to_string(), start], |r| r.get(0))?;
-            if !belongs {
+        if let Some(statement) = &mut belongs {
+            if !statement.query_row(params![root.as_ref(), freeze_digest, start], |row| {
+                row.get::<_, bool>(0)
+            })? {
                 continue;
             }
         }
-        let repo: String = connection.query_row(
-            "SELECT repo FROM claims WHERE claim_id = ?1",
-            [root.as_ref()],
-            |row| row.get(0),
-        )?;
+        let repo: String = repo_for_root.query_row([root.as_ref()], |row| row.get(0))?;
         by_repo
             .entry(repo)
             .or_default()
@@ -2485,8 +2512,11 @@ fn parallel_windows(
             .or_default()
             .push((start, end, job));
     }
-    let probes = load_isolation_probes(connection)?;
-    let digests = load_worktree_digests(connection, None)?;
+    // 依 job 穩定排序，保留同一 attempt 內的紀錄順序及 checkpoint 取捨。
+    let mut probes = load_isolation_probes(connection)?;
+    probes.sort_by(|a, b| a.job.cmp(&b.job));
+    let mut digests = load_worktree_digests(connection, None)?;
+    digests.sort_by(|a, b| a.job.cmp(&b.job));
     // R22：依 job／attempt 的實際登記判定，不依 stage 猜測。保留已刪除的
     // worktree 關聯，清理不能讓歷史視窗免除摘要檢查。
     let mut statement = connection.prepare("SELECT job_id, attempt FROM worktrees")?;
@@ -2502,47 +2532,46 @@ fn parallel_windows(
     let tolerance = freeze.parallel_gap_tolerance_secs;
     let mut windows = Vec::new();
     for (repo, claims) in by_repo {
-        // 每張根 claim 合併成 active 區段（空檔容忍）。
-        let mut segments: Vec<(ClaimId, u64, u64)> = Vec::new();
-        for (claim, mut jobs) in claims.clone() {
-            jobs.sort_by_key(|(start, end, _)| (*start, *end));
+        // job_intervals 已按 launch 時間排序，同起點的 job 必然合併。
+        let mut events = Vec::new();
+        for (claim, jobs) in &claims {
+            let mut segment = |from, to| {
+                events.push((from, 1_i64, claim));
+                events.push((to, -1, claim));
+            };
             let mut current: Option<(u64, u64)> = None;
-            for (start, end, _) in jobs {
+            for &(start, end, _) in jobs {
                 current = match current {
                     Some((from, to)) if start <= to => Some((from, to.max(end))),
                     Some((from, to))
                         if start - to <= tolerance
-                            && !awaiting_between(connection, &claim, to, start)? =>
+                            && !awaiting_between(connection, claim, to, start)? =>
                     {
-                        Some((from, to.max(end)))
+                        Some((from, end))
                     }
                     Some((from, to)) => {
-                        segments.push((claim.clone(), from, to));
+                        segment(from, to);
                         Some((start, end))
                     }
                     None => Some((start, end)),
                 };
             }
             if let Some((from, to)) = current {
-                segments.push((claim.clone(), from, to));
+                segment(from, to);
             }
         }
-        // 掃描線：計數 ≥ min 的連續時段。
-        let mut events: Vec<(u64, i64, ClaimId)> = Vec::new();
-        for (claim, from, to) in &segments {
-            events.push((*from, 1, claim.clone()));
-            events.push((*to, -1, claim.clone()));
-        }
-        events.sort_by_key(|(time, delta, claim)| (*time, *delta, claim.clone()));
+        // 同秒先結束再開始，全部處理完才判定該秒是否達標。
+        events.sort_unstable();
         let min_active = i64::from(freeze.parallel_min_active_claims);
-        let mut active: BTreeMap<ClaimId, i64> = BTreeMap::new();
+        let mut active: BTreeMap<&ClaimId, i64> = BTreeMap::new();
         let mut open: Option<(u64, BTreeSet<ClaimId>, u32)> = None;
         let mut index = 0;
         while index < events.len() {
             let time = events[index].0;
+            let first = index;
             while index < events.len() && events[index].0 == time {
-                let (_, delta, claim) = &events[index];
-                let entry = active.entry(claim.clone()).or_default();
+                let (_, delta, claim) = events[index];
+                let entry = active.entry(claim).or_default();
                 *entry += delta;
                 if *entry <= 0 {
                     active.remove(claim);
@@ -2551,15 +2580,18 @@ fn parallel_windows(
             }
             let count = i64::try_from(active.len()).unwrap_or(i64::MAX);
             if count >= min_active {
-                let members: BTreeSet<ClaimId> = active.keys().cloned().collect();
                 let size = u32::try_from(count).unwrap_or(u32::MAX);
-                open = Some(match open.take() {
-                    Some((start, mut set, min)) => {
-                        set.extend(members);
-                        (start, set, min.min(size))
+                if let Some((_, members, min)) = &mut open {
+                    // 開窗時已納入全部 active，之後只需納入新開始的區段。
+                    for &(_, delta, claim) in &events[first..index] {
+                        if delta > 0 {
+                            members.insert(claim.clone());
+                        }
                     }
-                    None => (time, members, size),
-                });
+                    *min = (*min).min(size);
+                } else {
+                    open = Some((time, active.keys().copied().cloned().collect(), size));
+                }
             } else if let Some((start, set, min)) = open.take() {
                 if time.saturating_sub(start) >= freeze.parallel_window_secs {
                     windows.push(window_view(
@@ -2703,6 +2735,12 @@ impl WindowIncidents {
     }
 }
 
+fn job_records<'a, T>(records: &'a [T], job: &JobRef, key: impl Fn(&T) -> &JobRef) -> &'a [T] {
+    let from = records.partition_point(|record| key(record) < job);
+    let tail = &records[from..];
+    &tail[..tail.partition_point(|record| key(record) == job)]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn window_view(
     repo: &str,
@@ -2739,10 +2777,11 @@ fn window_view(
                     _ => None,
                 });
             }
+            let job_probes = job_records(probes, job, |probe| &probe.job);
             let probe = |checkpoint| {
-                probes
+                job_probes
                     .iter()
-                    .find(|probe| &probe.job == job && probe.checkpoint == checkpoint)
+                    .find(|probe| probe.checkpoint == checkpoint)
             };
             let verdict = thala_domain::trial::isolation_verdict(
                 probe(JobCheckpointKind::BeforeAgent),
@@ -2753,13 +2792,9 @@ fn window_view(
                 violations = violations.saturating_add(1);
             }
             if worktree_jobs.contains(job) {
-                let job_digests: Vec<WorktreeDigestRecord> = digests
-                    .iter()
-                    .filter(|digest| &digest.job == job)
-                    .cloned()
-                    .collect();
-                if !thala_domain::intervention::worktree_digest_verdict(&job_digests).is_empty()
-                    || job_digests.is_empty()
+                let job_digests = job_records(digests, job, |digest| &digest.job);
+                if job_digests.is_empty()
+                    || !thala_domain::intervention::worktree_digest_verdict(job_digests).is_empty()
                 {
                     violations = violations.saturating_add(1);
                 }

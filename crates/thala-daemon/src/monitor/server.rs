@@ -610,28 +610,19 @@ fn bounded_events_after(
     ),
     MonitorError,
 > {
-    // Validate retention even for a zero-sized page, then fetch one event at a time so
-    // an untrusted limit cannot materialize an unbounded event vector or JSON buffer.
-    facts::events_after(connection, after, 0)?;
-    let limit = limit.min(EVENT_PAGE_SIZE);
-    let mut events = Vec::with_capacity(limit as usize);
-    let mut cursor = after;
-    let mut cursor_bytes = serde_json::to_vec(&cursor)
+    // 同一份 snapshot 只查一次保留範圍，limit 為零也必須驗證。逐筆計算含換行的上限。
+    let mut cursor_bytes = serde_json::to_vec(&after)
         .map_err(|_| MonitorError::Malformed)?
         .len();
     let mut encoded_bytes = serde_json::to_vec(&MonitorReply::Events {
         events: Vec::new(),
-        next: cursor,
+        next: after,
     })
     .map_err(|_| MonitorError::Malformed)?
     .len();
-
-    for _ in 0..limit {
-        let (mut next, _) = facts::events_after(connection, cursor, 1)?;
-        let Some(event) = next.pop() else {
-            break;
-        };
-        let event_bytes = serde_json::to_vec(&event)
+    let mut first = true;
+    facts::events_after_while(connection, after, limit.min(EVENT_PAGE_SIZE), |event| {
+        let event_bytes = serde_json::to_vec(event)
             .map_err(|_| MonitorError::Malformed)?
             .len();
         let next_cursor_bytes = serde_json::to_vec(&event.cursor)
@@ -639,21 +630,20 @@ fn bounded_events_after(
             .len();
         let candidate_bytes = encoded_bytes
             .saturating_add(event_bytes)
-            .saturating_add(usize::from(!events.is_empty()))
+            .saturating_add(usize::from(!first))
             .saturating_sub(cursor_bytes)
             .saturating_add(next_cursor_bytes);
         if candidate_bytes.saturating_add(1) > MAX_JSON_LINE {
-            if events.is_empty() {
+            if first {
                 return Err(MonitorError::Malformed);
             }
-            break;
+            return Ok(false);
         }
         encoded_bytes = candidate_bytes;
         cursor_bytes = next_cursor_bytes;
-        cursor = event.cursor;
-        events.push(event);
-    }
-    Ok((events, cursor))
+        first = false;
+        Ok(true)
+    })
 }
 
 pub(crate) fn query(

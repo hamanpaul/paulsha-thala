@@ -170,6 +170,55 @@ pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> io::Result<T> {
 }
 
 pub fn read_limited_nofollow(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    with_limited_nofollow(path, limit, |reader, len| {
+        let mut bytes = Vec::with_capacity(len);
+        reader.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+/// 保留 Digest::of(&bytes) 的十進位 JSON 陣列格式。分段序列化，
+/// 避免將每個位元組展開成一個 serde_json::Value。
+pub(crate) fn json_byte_array_digest(
+    mut reader: impl Read,
+) -> io::Result<thala_domain::digest::Digest> {
+    use sha2::{Digest as _, Sha256};
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 8192];
+    let mut encoded = Vec::new();
+    hash.update(b"[");
+    loop {
+        let len = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if !encoded.is_empty() {
+            hash.update(b",");
+            encoded.clear();
+        }
+        serde_json::to_writer(&mut encoded, &buffer[..len]).map_err(invalid_data)?;
+        hash.update(&encoded[1..encoded.len() - 1]);
+    }
+    hash.update(b"]");
+    Ok(thala_domain::digest::Digest(hash.finalize().into()))
+}
+
+pub(crate) fn digest_limited_nofollow(
+    path: &Path,
+    limit: usize,
+) -> io::Result<thala_domain::digest::Digest> {
+    with_limited_nofollow(path, limit, |reader, _| {
+        thala_git::worktree::raw_reader_digest(reader)
+    })
+}
+
+fn with_limited_nofollow<T>(
+    path: &Path,
+    limit: usize,
+    read: impl FnOnce(&mut io::Take<File>, usize) -> io::Result<T>,
+) -> io::Result<T> {
     let file = open_nofollow(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > limit as u64 {
@@ -178,15 +227,17 @@ pub fn read_limited_nofollow(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
             "runtime input is not a regular file within the size limit",
         ));
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
+    // 即使開檔後變大，也只多讀一個位元組並拒收。
+    let budget = limit as u64 + 1;
+    let mut reader = file.take(budget);
+    let result = read(&mut reader, metadata.len() as usize)?;
+    if budget - reader.limit() > limit as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "runtime input exceeds the size limit",
         ));
     }
-    Ok(bytes)
+    Ok(result)
 }
 
 pub fn append_log(path: impl AsRef<Path>) -> io::Result<File> {
@@ -263,4 +314,61 @@ fn open_nofollow(path: &Path) -> io::Result<File> {
 
 fn invalid_data(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_array_digest_matches_canonical_json_across_short_reads() {
+        use thala_domain::digest::Digest;
+        for len in [0, 1, 255, 8191, 8192, 8193, 65537] {
+            let data = (0..len).map(|i| i as u8).collect::<Vec<_>>();
+            let split = len.min(19);
+            let reader = data[..split].chain(&data[split..]);
+            assert_eq!(json_byte_array_digest(reader).unwrap(), Digest::of(&data));
+        }
+    }
+
+    #[test]
+    fn streamed_digest_matches_raw_bytes_and_enforces_file_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        for len in [0, 1, 8192, 65537] {
+            let data = (0..len).map(|i| i as u8).collect::<Vec<_>>();
+            fs::write(&path, &data).unwrap();
+            assert_eq!(
+                digest_limited_nofollow(&path, len).unwrap(),
+                thala_git::worktree::raw_bytes_digest(&data)
+            );
+            if len > 0 {
+                let error = digest_limited_nofollow(&path, len - 1).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+        assert!(digest_limited_nofollow(dir.path(), 65537).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(digest_limited_nofollow(&link, 65537).is_err());
+        }
+    }
+
+    #[test]
+    fn growth_after_open_cannot_bypass_digest_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        fs::write(&path, b"one").unwrap();
+        let error = with_limited_nofollow(&path, 3, |reader, _| {
+            OpenOptions::new()
+                .append(true)
+                .open(&path)?
+                .write_all(b"more")?;
+            thala_git::worktree::raw_reader_digest(reader)
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "runtime input exceeds the size limit");
+    }
 }

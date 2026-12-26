@@ -12,6 +12,17 @@ use std::time::Duration;
 
 use super::server::{self, MonitorConnection, ServeLimits};
 
+// 保留原本的輪詢上限，連線到達或有回覆時立即喚醒。
+// poll 只負責等待，讀取、斷線和逾時仍由原本的非阻塞迴圈判定。
+#[cfg(target_os = "linux")]
+pub(super) fn wait_readable(fd: &impl std::os::fd::AsFd, timeout: Duration) {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let duration = Timespec::try_from(timeout).expect("monitor 輪詢間隔不超過 10 ms");
+    if poll(&mut [PollFd::new(fd, PollFlags::IN)], Some(&duration)).is_err() {
+        thread::sleep(timeout);
+    }
+}
+
 pub(crate) fn connect(endpoint: &str) -> io::Result<UnixStream> {
     let stream = UnixStream::connect(endpoint)?;
     stream.set_nonblocking(true)?;
@@ -263,6 +274,9 @@ fn serve_listener(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                #[cfg(target_os = "linux")]
+                wait_readable(&listener, Duration::from_millis(10));
+                #[cfg(not(target_os = "linux"))]
                 thread::sleep(Duration::from_millis(10));
             }
             Err(error) => break Err(error),

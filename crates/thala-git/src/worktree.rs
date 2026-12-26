@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use thala_domain::digest::Digest;
@@ -13,7 +14,19 @@ use crate::identity::{encode_hex, output_text, sha256};
 
 /// Digest raw file bytes using the shared artifact and baseline contract.
 pub fn raw_bytes_digest(bytes: &[u8]) -> Digest {
-    Digest::of(&("raw", encode_hex(&sha256(bytes))))
+    raw_digest(sha256(bytes))
+}
+
+/// 與 raw_bytes_digest 使用相同的封裝，讀取範圍由呼叫端決定。
+pub fn raw_reader_digest(mut reader: impl Read) -> io::Result<Digest> {
+    use sha2::{Digest as _, Sha256};
+    let mut hash = Sha256::new();
+    io::copy(&mut reader, &mut hash)?;
+    Ok(raw_digest(hash.finalize().into()))
+}
+
+fn raw_digest(hash: [u8; 32]) -> Digest {
+    Digest::of(&("raw", encode_hex(&hash)))
 }
 
 /// `git worktree list --porcelain -z` 的一筆。
@@ -275,11 +288,11 @@ impl GitCli {
             let metadata = fs::symlink_metadata(&full_path).map_err(|error| {
                 GitCliError::Parse(format!("cannot inspect tracked path {path:?}: {error}"))
             })?;
-            let (bytes, actual_mode) = tracked_path_bytes_and_mode(&full_path, &metadata, mode)?;
+            let (digest, actual_mode) = tracked_path_digest_and_mode(&full_path, &metadata, mode)?;
             baseline.push(TrackedFileBaseline {
                 path: path.to_owned(),
                 mode: actual_mode,
-                digest: raw_bytes_digest(&bytes),
+                digest,
             });
         }
         baseline.sort_by(|left, right| left.path.cmp(&right.path));
@@ -428,11 +441,11 @@ fn parse_resolved_id(
     }
 }
 
-fn tracked_path_bytes_and_mode(
+fn tracked_path_digest_and_mode(
     path: &Path,
     metadata: &fs::Metadata,
     index_mode: u32,
-) -> Result<(Vec<u8>, u32), GitCliError> {
+) -> Result<(Digest, u32), GitCliError> {
     if metadata.file_type().is_symlink() {
         let target = fs::read_link(path).map_err(|error| {
             GitCliError::Parse(format!(
@@ -447,7 +460,7 @@ fn tracked_path_bytes_and_mode(
         };
         #[cfg(not(unix))]
         let bytes = target.to_string_lossy().as_bytes().to_vec();
-        return Ok((bytes, 0o120000));
+        return Ok((raw_bytes_digest(&bytes), 0o120000));
     }
     if index_mode == 0o160000 {
         return Err(GitCliError::Parse(format!(
@@ -462,13 +475,15 @@ fn tracked_path_bytes_and_mode(
         )));
     }
     let mode = worktree_file_mode(metadata, index_mode);
-    let bytes = fs::read(path).map_err(|error| {
-        GitCliError::Parse(format!(
-            "cannot read tracked path {}: {error}",
-            path.display()
-        ))
-    })?;
-    Ok((bytes, mode))
+    let digest = fs::File::open(path)
+        .and_then(raw_reader_digest)
+        .map_err(|error| {
+            GitCliError::Parse(format!(
+                "cannot read tracked path {}: {error}",
+                path.display()
+            ))
+        })?;
+    Ok((digest, mode))
 }
 
 #[cfg(unix)]

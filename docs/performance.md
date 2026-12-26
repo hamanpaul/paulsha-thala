@@ -1,0 +1,60 @@
+# 效能量測
+
+以相同機器、Rust 工具鏈、CPU 配置及資料比較兩個版本。以下為 Linux 本機方法，使用合成資料，不需要登入或連線到正式服務。每個版本至少跑三次，取中位數，分開報告各項工作。單一指令的倍率無法代表所有 daemon 工作。
+
+## 測試
+
+在兩份乾淨的工作目錄分別執行下列指令。首次含建置，第二次沿用建置結果。讓 Cargo 使用各自的預設 target 目錄，避免舊版 installer 測試使用別次建置的執行檔。
+
+```bash
+umask 022
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+work=$(mktemp -d)
+export HOME="$work/home" CARGO_BUILD_JOBS=10 RUST_TEST_THREADS=4 PROPTEST_CASES=512
+mkdir "$HOME"
+unset THALA_TEST_SKIP_WALL_CLOCK
+/usr/bin/time -v bash scripts/gates.sh . test
+/usr/bin/time -v bash scripts/gates.sh . test
+```
+
+測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單只決定順序。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
+
+`github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 會等待實際的 60 秒、120 秒退避期限。保留這個案例的行為時，整套測試至少要涵蓋這兩段等待。
+
+## 執行檔
+
+比照 Dockerfile 的正式建置，記錄七個未壓縮執行檔的個別與合計位元組數。不要把舊檔、測試工具、共用快取或編譯中間檔計入。
+
+```bash
+cargo build --locked --release -p thala-init --bin thala-init \
+  -p thala-daemon --bin thala-daemon --bin thala-core --bin thala \
+  --bin thala-installer --bin thala-isolation-probe --bin thala-judgment-proxy
+bin="$PWD/target/release"
+stat -c '%s %n' "$bin"/thala{,-core,-daemon,-init,-installer,-isolation-probe,-judgment-proxy} \
+  | awk '{print; total += $1} END {print total}'
+```
+
+## 執行時間與峰值記憶體
+
+沿用前面的暫存 HOME。兩版採用同一份 `crates/thala-daemon/examples/measure.rs`，可在舊版的拋棄式工作目錄建完正式執行檔後，將範例複製到相同位置再編譯。用 `/usr/bin/time -v` 記錄行程耗時與最大常駐記憶體（KiB）。固定在同一 CPU 上執行時，可在指令前加上 `taskset -c` 與可用的 CPU 編號。
+
+```bash
+cargo build --locked --release -p thala-daemon --example measure
+measure="$bin/examples/measure"
+git init -q "$work/repo"
+truncate -s 256M "$work/repo/large"
+git -C "$work/repo" add large
+/usr/bin/time -v "$measure" git "$work/repo" > "$work/files"
+
+for mode in prepare prepare-dense; do
+  dir="$work/$mode"
+  "$measure" "$mode" "$dir"
+  /usr/bin/time -v "$measure" doctor "$dir" > "$dir/doctor"
+  /usr/bin/time -v "$bin/thala" --config "$dir/config.json" trial egress-verdict \
+    < "$dir/input.json" > "$dir/output.json"
+done
+```
+
+- Git 與 doctor 各在單一行程內計時三次，分別讀取 256 MiB 的追蹤檔案及 1,500 個 job 的隔離探針和 worktree 摘要。用 `cmp` 比對兩版輸出。
+- `prepare` 產生 512 個 job、131,072 筆取樣和 2,048 筆事件。`prepare-dense` 產生 128 個 job，每個 job 每輪 16 個 socket，共 1,200 輪、2,457,600 筆取樣和 512 筆事件。範例在計時前建好資料，目錄必須是新的。
+- 每次重跑 CLI 都要用新目錄重新建立資料，避免量到已寫入判定的重送。比對輸入、輸出、錯誤訊息、退出碼和 `egress_verdicts`。依 `verdict_id` 排序，比對除實際寫入時間 `recorded_unix` 以外的所有欄位。兩組預期分別有 513 與 129 筆，包括容器的判定。

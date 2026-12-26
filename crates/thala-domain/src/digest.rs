@@ -11,7 +11,7 @@ impl Serialize for Digest {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&hex::encode(self.0))
+        serializer.serialize_str(self.encode(&mut [0; 64]))
     }
 }
 
@@ -42,10 +42,8 @@ impl<'de> Deserialize<'de> for Digest {
                         "digest must be 64 lowercase hexadecimal characters",
                     ));
                 }
-                let bytes = hex::decode(value).map_err(E::custom)?;
-                let bytes: [u8; 32] = bytes
-                    .try_into()
-                    .map_err(|_| E::custom("digest must contain exactly 32 bytes"))?;
+                let mut bytes = [0; 32];
+                hex::decode_to_slice(value, &mut bytes).map_err(E::custom)?;
                 Ok(Digest(bytes))
             }
         }
@@ -56,15 +54,27 @@ impl<'de> Deserialize<'de> for Digest {
 
 impl Digest {
     pub fn of<T: Serialize + ?Sized>(value: &T) -> Self {
-        let bytes = canonical_json(value);
-        let digest = Sha256::digest(bytes);
-        Self(digest.into())
+        Self::of_canonical_bytes(&canonical_json(value))
+    }
+
+    pub(crate) fn of_canonical_bytes(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+
+    /// 與 Display 完全相同的 64 個小寫十六進位字元，不配置暫存字串。
+    pub fn matches_hex(&self, expected: &str) -> bool {
+        self.encode(&mut [0; 64]) == expected
+    }
+
+    fn encode<'a>(&self, buffer: &'a mut [u8; 64]) -> &'a str {
+        hex::encode_to_slice(self.0, buffer).expect("32 位元組正好編成 64 個十六進位字元");
+        std::str::from_utf8(buffer).expect("十六進位字元均為 ASCII")
     }
 }
 
 impl Display for Digest {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&hex::encode(self.0))
+        f.write_str(self.encode(&mut [0; 64]))
     }
 }
 
@@ -72,9 +82,16 @@ impl Display for Digest {
 /// enable `preserve_order`); the struct-field-order test guards this canonicalization rule.
 /// String contents are serialized as-is; line ending bytes are never normalized.
 pub fn canonical_json<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(128);
+    append_canonical_json(&mut bytes, value);
+    bytes
+}
+
+pub(crate) fn append_canonical_json<T: Serialize + ?Sized>(bytes: &mut Vec<u8>, value: &T) {
     let value =
         serde_json::to_value(value).expect("JSON serialization must succeed for domain values");
-    serde_json::to_vec(&value).expect("JSON serialization must succeed for domain values")
+    serde_json::to_writer(bytes, &value)
+        .expect("JSON serialization must succeed for domain values");
 }
 
 #[cfg(test)]
@@ -117,6 +134,20 @@ mod tests {
     fn digest_display_is_lowercase_hex() {
         let digest = Digest([0xab; 32]);
         assert_eq!(digest.to_string(), "ab".repeat(32));
+    }
+
+    #[test]
+    fn digest_matches_only_its_canonical_display() {
+        let digest = Digest([0xab; 32]);
+        assert!(digest.matches_hex(&digest.to_string()));
+        for value in [
+            "AB".repeat(32),
+            "ab".repeat(31),
+            "ab".repeat(33),
+            String::new(),
+        ] {
+            assert!(!digest.matches_hex(&value));
+        }
     }
 
     #[test]

@@ -129,12 +129,12 @@ fn generation_scan_root(root: &Path) -> io::Result<(PathBuf, Option<SkillSourceR
             "skill generation complete marker is not a regular file",
         ));
     }
-    let (bytes, _) = read_file_nofollow(&complete)?;
+    let (marker, _) = open_file_nofollow(&complete)?;
     Ok((
         generation_root,
         Some(SkillSourceRecord {
             generation,
-            complete_marker: Some(Digest::of(&bytes)),
+            complete_marker: Some(crate::envelope_io::json_byte_array_digest(marker)?),
         }),
     ))
 }
@@ -155,7 +155,6 @@ pub fn cache_skill_directory(
     if !matches!(current_entry.validation, SkillValidation::Valid) {
         return Ok(current_entry);
     }
-    let source_files = fresh.facts.files.clone();
     #[cfg(feature = "test-support")]
     wait_for_cache_test_sync(skill_cache_root, &fresh.facts.dir_name)?;
     fs::create_dir_all(skill_cache_root)?;
@@ -172,7 +171,7 @@ pub fn cache_skill_directory(
     let canonical_entry = fs::canonicalize(entry_path)?;
     let temporary = create_unique_directory(skill_cache_root, ".tmp")?;
     let copy_result = (|| {
-        for file in &source_files {
+        for file in &fresh.facts.files {
             validate_relative_file_path(&file.path)?;
             let source = fresh.sources.get(&file.path).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "scanned skill file disappeared")
@@ -181,7 +180,7 @@ pub fn cache_skill_directory(
             if !canonical_path_within(&canonical_entry, &source)? {
                 return Err(invalid_data("skill symlink target escaped its entry"));
             }
-            let (bytes, metadata) = read_file_nofollow(&source)?;
+            let (mut input, metadata) = open_file_nofollow(&source)?;
             let executable = executable(&metadata);
             let target = join_relative(&temporary, &file.path)?;
             if let Some(parent) = target.parent() {
@@ -191,7 +190,7 @@ pub fn cache_skill_directory(
                 .write(true)
                 .create_new(true)
                 .open(&target)?;
-            output.write_all(&bytes)?;
+            io::copy(&mut input, &mut output)?;
             output.flush()?;
             set_file_mode(&target, executable)?;
         }
@@ -789,7 +788,7 @@ fn collect_entry_path(
                 return;
             }
         }
-        let (bytes, metadata) = match read_file_nofollow(&canonical) {
+        let (digest, metadata) = match digest_file_nofollow(&canonical) {
             Ok(content) => content,
             Err(_) => {
                 state.unreadable = true;
@@ -802,7 +801,7 @@ fn collect_entry_path(
         }
         state.files.push(SkillFileFacts {
             path: relative.to_owned(),
-            digest: thala_git::worktree::raw_bytes_digest(&bytes),
+            digest,
             executable: executable(&metadata),
         });
         state.sources.insert(relative.to_owned(), canonical);
@@ -945,7 +944,7 @@ fn collect_materialized_path(
             "materialized skill file escaped its directory",
         ));
     }
-    let (bytes, opened_metadata) = read_file_nofollow(path)?;
+    let (digest, opened_metadata) = digest_file_nofollow(path)?;
     #[cfg(target_os = "linux")]
     if let Some(expected_uid) = expected_owner {
         use std::os::unix::fs::MetadataExt;
@@ -957,7 +956,7 @@ fn collect_materialized_path(
     let _ = expected_owner;
     files.push(SkillFileFacts {
         path: normalized,
-        digest: thala_git::worktree::raw_bytes_digest(&bytes),
+        digest,
         executable: executable(&opened_metadata),
     });
     Ok(())
@@ -1536,7 +1535,7 @@ fn normalize_path_component(value: &str) -> String {
 }
 
 fn digest_all_files(files: &[SkillFileFacts]) -> Digest {
-    let mut sorted = files.to_vec();
+    let mut sorted = files.iter().collect::<Vec<_>>();
     sorted.sort_by(|left, right| left.path.cmp(&right.path));
     Digest::of(&sorted)
 }
@@ -1582,7 +1581,7 @@ fn path_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-fn read_file_nofollow(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
+fn open_file_nofollow(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1601,7 +1600,7 @@ fn read_file_nofollow(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
         return Err(invalid_data("skill file is a symlink"));
     }
 
-    let mut file = options.open(path)?;
+    let file = options.open(path)?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -1614,6 +1613,16 @@ fn read_file_nofollow(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
     if !metadata.is_file() {
         return Err(invalid_data("skill entry is not a regular file"));
     }
+    Ok((file, metadata))
+}
+
+fn digest_file_nofollow(path: &Path) -> io::Result<(Digest, fs::Metadata)> {
+    let (file, metadata) = open_file_nofollow(path)?;
+    Ok((thala_git::worktree::raw_reader_digest(file)?, metadata))
+}
+
+fn read_file_nofollow(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
+    let (mut file, metadata) = open_file_nofollow(path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok((bytes, metadata))

@@ -473,6 +473,7 @@ fn m5_fault_gate_regressions_pass() {
     let output = Command::new("python3")
         .arg("-I")
         .arg(script)
+        .arg("--parallel")
         .env("HOME", work.path())
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()

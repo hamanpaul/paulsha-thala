@@ -136,23 +136,24 @@ impl Drop for StoreConnectionReceipt {
 
 /// §13.4「TEMP 稽核觸發器」（規格 §4.13、§13.5 第 12 列；r3 finding 3）。
 ///
-/// 對 `MUTATION_ATTEST_TABLES`（28 張）逐表建立三個 TEMP 觸發器 `<t>_mutation_attest_{insert,update,delete}`；
+/// 對 `MUTATION_ATTEST_TABLES`逐表建立三個 TEMP 觸發器 `<t>_mutation_attest_{insert,update,delete}`；
 /// 冪等（`IF NOT EXISTS`）。`require_all=true`：任一表不在 main 或建立失敗 → Err（開檔失敗，fail-closed），
-/// 並以 `sqlite_temp_master` 斷言恰 84 個。`require_all=false`：只為已存在於 main 的表建立（供 migration
+/// 並以 `sqlite_temp_master` 斷言每張表三個觸發器的總數。`require_all=false`：只為已存在於 main 的表建立（供 migration
 /// 前段使用）；main 尚無 `mutation_audit`（schema < 6）時不建立任何觸發器。
 pub(crate) fn install_mutation_attest(
     conn: &Connection,
     require_all: bool,
 ) -> Result<(), StoreError> {
     use crate::immutability::MUTATION_ATTEST_TABLES;
-    let exists = |table: &str| -> Result<bool, StoreError> {
-        Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1)",
-            [table],
-            |row| row.get(0),
-        )?)
+    // migration 的每一階段仍須核對 main 和 TEMP。一次讀取各自的名稱，
+    // 避免對每張表重掃 sqlite_master，以及重複解析已安裝的觸發器 SQL。
+    let names = |sql: &str| -> Result<std::collections::BTreeSet<String>, StoreError> {
+        let mut statement = conn.prepare(sql)?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     };
-    if !exists("mutation_audit")? {
+    let tables = names("SELECT name FROM main.sqlite_master WHERE type = 'table'")?;
+    if !tables.contains("mutation_audit") {
         if require_all {
             return Err(StoreError::InvalidData(
                 "TEMP 稽核觸發器無法安裝：main 缺少 mutation_audit".into(),
@@ -160,6 +161,7 @@ pub(crate) fn install_mutation_attest(
         }
         return Ok(());
     }
+    let triggers = names("SELECT name FROM sqlite_temp_master WHERE type = 'trigger'")?;
     for table in MUTATION_ATTEST_TABLES {
         if !table
             .bytes()
@@ -169,7 +171,7 @@ pub(crate) fn install_mutation_attest(
                 "TEMP 稽核觸發器的表名不合法：{table}"
             )));
         }
-        if !exists(table)? {
+        if !tables.contains(*table) {
             if require_all {
                 return Err(StoreError::InvalidData(format!(
                     "TEMP 稽核觸發器無法安裝：main 缺少 {table}"
@@ -182,8 +184,12 @@ pub(crate) fn install_mutation_attest(
             ("update", "UPDATE", "NEW"),
             ("delete", "DELETE", "OLD"),
         ] {
+            let name = format!("{table}_mutation_attest_{op}");
+            if triggers.contains(&name) {
+                continue;
+            }
             conn.execute_batch(&format!(
-                "CREATE TEMP TRIGGER IF NOT EXISTS {table}_mutation_attest_{op} AFTER {event} ON main.{table}
+                "CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {event} ON main.{table}
                    BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('{table}', {row}.rowid, '{op}', 'attested', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;"
             ))?;
         }

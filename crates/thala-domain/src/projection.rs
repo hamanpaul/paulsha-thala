@@ -845,7 +845,7 @@ pub enum DoctorKind {
     MergeQueueClosedClaim,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DoctorEntry {
     pub kind: DoctorKind,

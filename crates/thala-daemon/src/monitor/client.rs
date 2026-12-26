@@ -169,12 +169,16 @@ fn write_all_until(stream: &mut impl Write, mut bytes: &[u8], deadline: Instant)
     Ok(())
 }
 
-fn wait_until(deadline: Instant) -> io::Result<()> {
+fn poll_timeout(deadline: Instant) -> io::Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(request_deadline_error());
     }
-    thread::sleep(IO_POLL_INTERVAL.min(remaining));
+    Ok(IO_POLL_INTERVAL.min(remaining))
+}
+
+fn wait_until(deadline: Instant) -> io::Result<()> {
+    thread::sleep(poll_timeout(deadline)?);
     Ok(())
 }
 
@@ -216,8 +220,13 @@ fn is_transient_disconnect(error: &io::Error) -> bool {
     }
 }
 
+#[cfg(unix)]
+type ClientStream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type ClientStream = crate::monitor::windows::PipeStream;
+
 fn read_reply_until(
-    reader: &mut impl BufRead,
+    reader: &mut BufReader<ClientStream>,
     deadline: Option<Instant>,
 ) -> io::Result<Option<MonitorReply>> {
     let mut line = Vec::new();
@@ -225,11 +234,14 @@ fn read_reply_until(
         let available = match reader.fill_buf() {
             Ok(available) => available,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if let Some(deadline) = deadline {
-                    wait_until(deadline)?;
-                } else {
-                    thread::sleep(IO_POLL_INTERVAL);
-                }
+                let timeout = match deadline {
+                    Some(deadline) => poll_timeout(deadline)?,
+                    None => IO_POLL_INTERVAL,
+                };
+                #[cfg(target_os = "linux")]
+                super::unix::wait_readable(reader.get_ref(), timeout);
+                #[cfg(not(target_os = "linux"))]
+                thread::sleep(timeout);
                 continue;
             }
             Err(error) => return Err(error),

@@ -391,6 +391,7 @@ fn trial_evidence_blockers(
     let resolutions = facts::load_egress_resolutions(connection, None)?;
     let proxy_events = facts::load_judgment_proxy_events(connection)?;
     let history = facts::load_egress_verdicts(connection, None)?;
+    let history = trial_sampler::EgressHistory::new(&history);
     let mut blockers = Vec::new();
     let input = match thala_domain::measurement::measurement_input(&active) {
         Ok(input) => input,
@@ -459,6 +460,16 @@ fn trial_evidence_blockers(
     }
     let provider_hosts = trial_sampler::egress_provider_hosts();
     let daemon_hosts = trial_sampler::egress_daemon_hosts();
+    let samples =
+        trial_sampler::EgressSamples::load(connection, &events, attribution.judgment_uid)?;
+    let evidence = trial_sampler::EgressEvidence::new(
+        &samples,
+        &resolutions,
+        &events,
+        &proxy_events,
+        &provider_hosts,
+        attribution.service_uids,
+    );
     // R84（M5 出關整合修正包 P8a）：(q) 的 F-EGR9 不再要求「無第三方外連」，改要求每條必要路由至少一個 job
     // 有完整、與摘要相符且不擋定稿的外連證據；模型外連只揭露。
     let mut evidenced_routes = BTreeSet::new();
@@ -466,55 +477,20 @@ fn trial_evidence_blockers(
     for job in &jobs {
         let result = if let Some([start, end]) = job.window_ms {
             windows.push((job.job.clone(), start, end));
-            let resolution = resolutions.iter().find(|r| {
-                r.job == job.job
-                    && (serde_json::to_value(r.harness)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .as_deref()
-                        == Some(&job.agent_model.harness)
-                        || job.agent_model.harness == "local")
-            });
-            match resolution {
-                Some(r)
-                    if job.agent_model.harness == "local"
-                        && r.hosts.is_empty()
-                        && r.ips.is_empty() =>
-                {
-                    trial_sampler::gate_egress_verdict_with_services(
-                        connection,
-                        &job.job,
-                        (start, end),
-                        &events,
-                        attribution.service_uids,
-                    )?
-                }
-                Some(r) if job.agent_model.harness != "local" => {
-                    trial_sampler::job_egress_verdict_with_services(
-                        connection,
-                        &job.job,
-                        (start, end),
-                        &events,
-                        &r.hosts,
-                        &r.ips,
-                        &proxy_events,
-                        &provider_hosts,
-                        attribution.service_uids,
-                    )?
-                }
-                _ => EgressVerdict::NoHostEvidence,
-            }
+            evidence
+                .resolved_verdict(&job.job, &job.agent_model.harness, (start, end))
+                .unwrap_or(EgressVerdict::NoHostEvidence)
         } else {
             EgressVerdict::NoHostEvidence
         };
         let subject = format!("job {}@{}", job.job.job, job.job.attempt);
-        let job_history = job_history_records(&history, &job.job);
+        let job_history = history.records(Some(&job.job));
         let verdicts = || std::iter::once(&result).chain(job_history.iter().map(|r| &r.verdict));
         disclosures.extend(disclosed_lines(&subject, verdicts()));
         let protected = host_protection_targets(verdicts());
         let valid = shape_ok
             && !egress_verdict_blocks(&result)
-            && !egress_history_blocks(&job_history)
+            && !egress_history_blocks(job_history)
             && summary.jobs.iter().any(|row| {
                 row.job == job.job
                     && row.agent_model == job.agent_model
@@ -541,21 +517,11 @@ fn trial_evidence_blockers(
     if !required.is_subset(&evidenced_routes) {
         blockers.push("(q) F-EGR9 missing Clean trial harness evidence".into());
     }
-    let mut container = trial_sampler::container_egress_verdict_with_services(
-        connection,
-        (window[0], window[1]),
-        &events,
-        &proxy_events,
-        &provider_hosts,
-        &daemon_hosts,
-        attribution.judgment_uid,
-        &windows,
-        attribution.service_uids,
-    )?;
+    let mut container = evidence.container_verdict((window[0], window[1]), &daemon_hosts, &windows);
     if container.is_empty() {
         container.push(EgressVerdict::Clean);
     }
-    let container_history = container_history_records(&history, installed, now);
+    let container_history = history.container(installed, now);
     let container_verdicts = || {
         container
             .iter()
@@ -772,32 +738,6 @@ pub(crate) fn egress_finding_line(subject: &str, verdict: &EgressVerdict) -> Opt
             list(hosts)
         ),
     })
-}
-
-/// R84：同一 job 的全部歷史判定（不分 session）；finalize 與 evidence-draft 共用（P10a，sol 審查 D）。
-pub(super) fn job_history_records<'a>(
-    history: &'a [EgressVerdictRecord],
-    job: &JobRef,
-) -> Vec<&'a EgressVerdictRecord> {
-    history
-        .iter()
-        .filter(|record| record.job.as_ref() == Some(job))
-        .collect()
-}
-
-/// R84：容器層的歷史判定（job 為 None），範圍是生效凍結安裝之後到 `now`（秒，含兩端）；finalize 與
-/// evidence-draft 共用（P10a，sol 審查 D）。
-pub(super) fn container_history_records(
-    history: &[EgressVerdictRecord],
-    installed: u64,
-    now: u64,
-) -> Vec<&EgressVerdictRecord> {
-    history
-        .iter()
-        .filter(|record| {
-            record.job.is_none() && record.recorded_unix >= installed && record.recorded_unix <= now
-        })
-        .collect()
 }
 
 /// R84（P10a，sol 審查 D）：一組歷史判定的阻擋說明（不擋則 None）與揭露行，分類規則與定稿鎖 (t) 相同

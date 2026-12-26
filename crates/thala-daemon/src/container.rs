@@ -2453,7 +2453,7 @@ mod managed_probe_tests {
         startup_decision(false, Some(Err(std::io::Error::other("failed"))), true).is_err()
     }
 
-    fn stop_listening(listener: impl std::os::fd::AsFd) {
+    pub(super) fn stop_listening(listener: impl std::os::fd::AsFd) {
         // 平行測試的 fork 到 exec 之間，子行程仍可能持有這個 socket。
         // 先對底層 socket 停止監聽，讓所有描述符立即停止接受連線。
         rustix::net::shutdown(&listener, rustix::net::Shutdown::Both).unwrap();
@@ -2777,7 +2777,7 @@ mod managed_root_probe_tests {
         };
         assert!(managed_uid_probe(&targets, deadline(), &mut record, (23012, 23012), run).unwrap());
         assert!(records.get() > 0);
-        drop(tcp);
+        super::managed_probe_tests::stop_listening(tcp);
         assert!(
             !managed_uid_probe(&targets, deadline(), &mut record, (23012, 23012), run).unwrap()
         );

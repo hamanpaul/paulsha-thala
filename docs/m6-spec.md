@@ -741,7 +741,7 @@ owner 逐項裁決，原話記在編排目錄的裁決紀錄。標「與建議�
 - Q51：受管的同 UID 直接部署中，授權含 `same_uid_opt_in` 的 Claude job 以 `bypassPermissions` 啟動，owner 接受 job 可用部署帳號執行任何命令的差異；詳見 `docs/m6-design/wp-a0-direct-deploy.md` §4.3。
 - Q53：受管的同 UID 直接部署（`deployment=local`、`managed_release=true`，且 claim 授權 `same_uid_opt_in`，於派工與 launch 時判定）採信 `ship_required` gate 的證據，通過與失敗都與容器部署相同。修訂 2026-10-10 裁決 3（`docs/m3-spec.md` §14.5 第 3 項、§6.9.2）；未受管的 Local 與開發、測試用的同 UID 執行維持不採信。
   接受的差異：job 與 Core 同一帳號，理論上可以改寫 gate 結果；結果仍標 `isolation=same_uid_opt_in`，doctor 列為 owner 已接受。補償措施：主 agent 在核准每個 ship candidate 前，於另一份 checkout 獨立重跑檢查。
-- Q53、Q54 的例外：讓直接部署能自行合併的兩個修正（採信同 UID 的 `ship_required` 證據、gate 執行期間回收孤兒程序）由主 agent 直接提交到受管分支，因為 Thala 當時無法自行合併任何變更。修正的例外只限這兩個，之後的變更一律由 Thala 合併。出關整併另計：把 GitHub `main` 併入並補上 `CHANGELOG.md` 摘要的 merge commit，經 owner 同意後直接快進受管分支；除 `main` 已有的內容、變更摘要與本條說明外，不得有其他變更，快進後的版本就是出關版本，要有完整的驗證紀錄。
+- Q53、Q54 的例外：讓直接部署能自行合併的兩個修正（採信同 UID 的 `ship_required` 證據、gate 執行期間回收孤兒程序）由主 agent 直接提交到受管分支，因為 Thala 當時無法自行合併任何變更。修正的例外只限這兩個，之後的變更一律由 Thala 合併。出關整併另計：把 GitHub `main` 併入並補上 `CHANGELOG.md` 摘要的 merge commit，經 owner 同意後直接快進受管分支；除 `main` 已有的內容、變更摘要與本條說明外，不得有其他變更，快進後的版本就是出關版本，要有完整的驗證紀錄。出關整併的事後審查通過（claim：`dogfood-b1-exitreview`）。
 
 ## 12. 下一步
 

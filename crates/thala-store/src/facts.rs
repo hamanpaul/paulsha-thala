@@ -222,49 +222,58 @@ pub fn recent_closures(
     before: Option<ClosureCursorView>,
     limit: u32,
 ) -> Result<Vec<ClosureView>, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT claim_id, closure_kind, closure_json, closure_unix, closure_seq, repo, target_branch, issue_ref, parent_claim_id, root_claim_id
+    let mut result = Vec::new();
+    visit_recent_closures(connection, before, limit, |row| {
+        result.push(row);
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+/// 只排序列號。保持外層查詢開啟，在同一份 SQLite snapshot 逐筆讀取完整結案資料。
+pub fn visit_recent_closures(
+    connection: &Connection,
+    before: Option<ClosureCursorView>,
+    limit: u32,
+    mut visit: impl FnMut(ClosureView) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT rowid
          FROM claims WHERE closure_kind IS NOT NULL
          AND (?1 IS NULL OR coalesce(closure_unix, 0) < ?1 OR (coalesce(closure_unix, 0) = ?1 AND closure_seq < ?2))
          ORDER BY coalesce(closure_unix, 0) DESC, closure_seq DESC LIMIT ?3",
     )?;
     let timestamp = before.map(|cursor| cursor.closure_unix.min(i64::MAX as u64) as i64);
     let sequence = before.map(|cursor| cursor.closure_seq.0.min(i64::MAX as u64) as i64);
-    let rows = statement.query_map(params![timestamp, sequence, limit], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<u64>>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, Option<String>>(7)?,
-            row.get::<_, Option<String>>(8)?,
-            row.get::<_, String>(9)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (
-            claim,
-            kind,
-            payload,
-            closure_unix,
-            closure_seq,
-            repo,
-            target_branch,
-            issue,
-            parent,
-            root,
-        ) = row?;
-        let closure = match kind.as_str() {
+    let mut rows = statement.query(params![timestamp, sequence, limit])?;
+    let mut detail = connection.prepare_cached(
+        "SELECT claim_id, closure_kind, closure_json, closure_unix, closure_seq,
+                repo, target_branch, issue_ref, parent_claim_id, root_claim_id
+         FROM claims WHERE rowid = ?1",
+    )?;
+    while let Some(id) = rows.next()? {
+        let mut entry = detail.query([id.get::<_, i64>(0)?])?;
+        let row = entry.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let claim: String = row.get(0)?;
+        let kind = text_column(row, 1)?;
+        let payload = text_column(row, 2)?;
+        let closure_unix = row.get(3)?;
+        let closure_seq = row.get(4)?;
+        let repo: String = row.get(5)?;
+        let target_branch: String = row.get(6)?;
+        let issue = row.get(7)?;
+        let parent: Option<String> = row.get(8)?;
+        let root: String = row.get(9)?;
+        let closure = match kind.as_ref() {
             "done" => serde_json::from_str(&payload)?,
-            "reject" => serde_json::from_value(
-                serde_json::json!({"reject": serde_json::from_str::<serde_json::Value>(&payload)?}),
-            )?,
+            "reject" => {
+                let mut fields = serde_json::Map::new();
+                fields.insert("reject".into(), serde_json::from_str(&payload)?);
+                serde_json::from_value(serde_json::Value::Object(fields))?
+            }
             _ => return Err(StoreError::InvalidData("結案資料不一致".into())),
         };
-        Ok(ClosureView {
+        visit(ClosureView {
             claim: ClaimId::from(claim),
             closure,
             closure_unix,
@@ -274,9 +283,9 @@ pub fn recent_closures(
             issue,
             parent: parent.map(ClaimId::from),
             root: ClaimId::from(root),
-        })
-    })
-    .collect()
+        })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn load_claim_row_is_open(

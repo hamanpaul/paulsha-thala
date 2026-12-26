@@ -599,6 +599,23 @@ fn events_after_snapshot(
     page
 }
 
+/// 依正式序列化方式計算位元組數，包括字串跳脫，不另外配置整份 JSON。
+fn json_size(value: &impl serde::Serialize) -> serde_json::Result<usize> {
+    struct Size(usize);
+    impl Write for Size {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Size(0);
+    serde_json::to_writer(&mut size, value)?;
+    Ok(size.0)
+}
+
 fn bounded_events_after(
     connection: &Connection,
     after: MonitorCursor,
@@ -622,9 +639,7 @@ fn bounded_events_after(
     .len();
     let mut first = true;
     facts::events_after_while(connection, after, limit.min(EVENT_PAGE_SIZE), |event| {
-        let event_bytes = serde_json::to_vec(event)
-            .map_err(|_| MonitorError::Malformed)?
-            .len();
+        let event_bytes = json_size(event).map_err(|_| MonitorError::Malformed)?;
         let next_cursor_bytes = serde_json::to_vec(&event.cursor)
             .map_err(|_| MonitorError::Malformed)?
             .len();
@@ -715,37 +730,49 @@ fn bounded_recent_closures(
             next: None,
         });
     }
-    let mut closures = facts::recent_closures(connection, before, limit + 1)
-        .map_err(|_| MonitorError::Malformed)?;
-    let mut has_more = closures.len() > limit as usize;
-    if has_more {
-        closures.pop();
-    }
+    let mut closures = Vec::new();
+    let mut bytes = 0_usize;
+    let mut has_more = false;
+    // 即使回覆已滿，也與原先相同，驗證到 limit + 1 筆並回報損壞。
+    facts::visit_recent_closures(connection, before, limit + 1, |row| {
+        if has_more || closures.len() == limit as usize {
+            has_more = true;
+            return Ok(());
+        }
+        let size = json_size(&row)?.saturating_add(usize::from(!closures.is_empty()));
+        if bytes.saturating_add(size) >= MAX_JSON_LINE {
+            has_more = true;
+        } else {
+            bytes += size;
+            closures.push(row);
+        }
+        Ok(())
+    })
+    .map_err(|_| MonitorError::Malformed)?;
+
     loop {
         let next = if has_more {
-            closures.last().map(|row| ClosureCursorView {
-                closure_unix: row.closure_unix.unwrap_or(0),
-                closure_seq: row.closure_seq,
+            let last = closures.last().ok_or(MonitorError::Malformed)?;
+            Some(ClosureCursorView {
+                closure_unix: last.closure_unix.unwrap_or(0),
+                closure_seq: last.closure_seq,
             })
         } else {
             None
         };
-        let reply = MonitorReply::RecentClosures {
-            closures: closures.clone(),
+        // 以空陣列計算外層格式。末頁省略 next，其他頁必須放得下游標和行尾換行。
+        let overhead = serde_json::to_vec(&MonitorReply::RecentClosures {
+            closures: Vec::new(),
             next,
-        };
-        if serde_json::to_vec(&reply)
-            .map_err(|_| MonitorError::Malformed)?
-            .len()
-            .saturating_add(1)
-            <= MAX_JSON_LINE
-        {
-            return Ok(reply);
+        })
+        .map_err(|_| MonitorError::Malformed)?
+        .len();
+        if bytes.saturating_add(overhead) < MAX_JSON_LINE {
+            return Ok(MonitorReply::RecentClosures { closures, next });
         }
-        closures.pop();
-        if closures.is_empty() {
-            return Err(MonitorError::Malformed);
-        }
+        let removed = closures.pop().ok_or(MonitorError::Malformed)?;
+        bytes -= json_size(&removed).map_err(|_| MonitorError::Malformed)?
+            + usize::from(!closures.is_empty());
         has_more = true;
     }
 }
@@ -1791,6 +1818,15 @@ mod tests {
             },
         );
         assert!(matches!(reply, MonitorReply::RuntimeStatus(status) if status.tick == Some(tick)));
+    }
+
+    #[test]
+    fn encoded_size_includes_escaped_characters_and_utf8() {
+        let text = "\0\t\n\\\"中文🙂".repeat(500);
+        assert_eq!(
+            super::json_size(&text).unwrap(),
+            serde_json::to_vec(&text).unwrap().len()
+        );
     }
 
     #[test]

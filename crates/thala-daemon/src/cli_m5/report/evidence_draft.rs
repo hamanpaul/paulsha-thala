@@ -291,7 +291,7 @@ pub(super) fn run(
     let summary = EgressSummary {
         freeze: freeze.freeze_digest,
         window_ms: window,
-        host_events_digest: Digest::of(&events),
+        host_events_digest: Digest::of_slice(&events),
         jobs: rows,
         container,
     };

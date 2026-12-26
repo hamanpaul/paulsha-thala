@@ -1976,7 +1976,7 @@ fn invalidate_unverified_baseline(
     }
     let digest =
         read_json::<Vec<thala_domain::job::TrackedFileBaseline>>(runtime_dir.join("baseline.json"))
-            .map(|baseline| Digest::of(&baseline));
+            .map(|baseline| Digest::of_slice(&baseline));
     if !baseline_digest_matches(launch.checkout_baseline_digest, digest) {
         if let Some(BuildLocationFacts {
             tracked_matches_baseline,

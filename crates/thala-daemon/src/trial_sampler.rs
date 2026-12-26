@@ -691,12 +691,9 @@ impl CaptureIntegrityRecord {
         require_stop: bool,
     ) -> bool {
         self.covers(window, require_stop)
-            && self.events_digest.as_deref()
-                == Some(
-                    thala_domain::digest::Digest::of(events)
-                        .to_string()
-                        .as_str(),
-                )
+            && self.events_digest.as_deref().is_some_and(|expected| {
+                thala_domain::digest::Digest::of_slice(events).matches_hex(expected)
+            })
             && events.iter().all(|event| event.session == self.session)
     }
 

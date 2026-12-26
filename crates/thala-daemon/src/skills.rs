@@ -1537,7 +1537,7 @@ fn normalize_path_component(value: &str) -> String {
 fn digest_all_files(files: &[SkillFileFacts]) -> Digest {
     let mut sorted = files.iter().collect::<Vec<_>>();
     sorted.sort_by(|left, right| left.path.cmp(&right.path));
-    Digest::of(&sorted)
+    Digest::of_slice(&sorted)
 }
 
 fn canonical_path_within(root: &Path, candidate: &Path) -> io::Result<bool> {

@@ -77,6 +77,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     }
     let mut input: Input = serde_json::from_slice(&bytes)
         .map_err(|_| CliError::Input("host 證據 stdin 缺少、為空或 JSON 格式錯誤"))?;
+    drop(bytes);
     if !safe_component(&input.session)
         || input
             .events

@@ -1418,7 +1418,7 @@ fn measure_worktree_as_current_uid(
     let baseline_matches_launch = baseline.as_ref().is_some_and(|baseline| {
         launch
             .checkout_baseline_digest
-            .is_some_and(|digest| Digest::of(baseline) == digest)
+            .is_some_and(|digest| Digest::of_slice(baseline) == digest)
     });
     if launch.checkout_baseline_digest.is_some() && !baseline_matches_launch {
         diagnostics.push("baseline.json digest does not match checkout_baseline_digest".into());
@@ -1749,7 +1749,7 @@ fn digest_path(path: &Path) -> io::Result<Digest> {
     if metadata.is_dir() {
         let mut entries = Vec::new();
         collect_tree_facts(path, path, &mut entries)?;
-        return Ok(Digest::of(&entries));
+        return Ok(Digest::of_slice(&entries));
     }
     Err(invalid_data("unsupported seed file type"))
 }

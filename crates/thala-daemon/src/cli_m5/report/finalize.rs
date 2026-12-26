@@ -449,7 +449,7 @@ fn trial_evidence_blockers(
         && summary.window_ms == window
         && end <= now.saturating_mul(1000)
         && end > window[0]
-        && summary.host_events_digest == Digest::of(&events)
+        && summary.host_events_digest == Digest::of_slice(&events)
         && summary.jobs.len() == jobs.len()
         && jobs
             .iter()

@@ -316,7 +316,7 @@ pub fn ensure_worktree_created(
     };
     // §4.3 `checkout_baseline_digest` 為 `Vec<TrackedFileBaseline>` 的 Digest::of。WP6 消費端
     // （wrapper 與 gate_runner）讀回 baseline.json 後以同一公式重算比對，不得改用 raw bytes。
-    let digest = Digest::of(&baseline);
+    let digest = Digest::of_slice(&baseline);
     let runtime_dir = Path::new(&config.paths.runtime_root)
         .join(format!("job-{}@{}", intent.job.job, intent.job.attempt));
     write_baseline_atomic(

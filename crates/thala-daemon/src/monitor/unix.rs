@@ -15,16 +15,8 @@ use super::server::{self, MonitorConnection, ServeLimits};
 #[cfg(target_os = "linux")]
 use rustix::event::PollFlags;
 
-// 只在非阻塞作業暫時無法繼續時等候，保留原本的輪詢上限。
-// poll 不判定斷線或逾時，喚醒後仍由原本的迴圈檢查。
 #[cfg(target_os = "linux")]
-fn wait_io(fd: &impl std::os::fd::AsFd, flags: PollFlags, timeout: Duration) {
-    use rustix::event::{poll, PollFd, Timespec};
-    let duration = Timespec::try_from(timeout).expect("monitor 輪詢間隔不超過 10 ms");
-    if poll(&mut [PollFd::new(fd, flags)], Some(&duration)).is_err() {
-        thread::sleep(timeout);
-    }
-}
+use crate::platform::unix::wait_io;
 
 pub(crate) fn connect(endpoint: &str) -> io::Result<UnixStream> {
     let stream = UnixStream::connect(endpoint)?;

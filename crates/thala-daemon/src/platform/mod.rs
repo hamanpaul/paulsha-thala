@@ -6,7 +6,8 @@ pub mod windows_pipe;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
+use std::time::{Duration, Instant};
 
 use thala_domain::job::{LaunchRecord, ProcessFacts, RuntimeRecord};
 
@@ -35,6 +36,44 @@ pub trait ProcessTreePort {
     fn nonce_process_exists(&self, nonce: &str, launch: &LaunchRecord) -> Option<bool>;
     fn kill_tree(&self, runtime: &RuntimeRecord, grace_secs: u64) -> Result<(), LaunchError>;
     fn kill_by_nonce(&self, launch: &LaunchRecord, grace_secs: u64) -> Result<(), LaunchError>;
+}
+
+// pidfd 只用來喚醒，不取代 try_wait，也不以 PID 回收或終止子程序。
+// 核心不支援、權限不足或描述元用盡時，維持原有的輪詢間隔。
+pub(crate) fn child_exit_waiter(_child: &Child) -> impl Fn(Duration) {
+    #[cfg(target_os = "linux")]
+    let readiness = {
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        pidfd_open(Pid::from_child(_child), PidfdFlags::empty()).ok()
+    };
+    move |interval| {
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = &readiness {
+            return unix::wait_io(fd, rustix::event::PollFlags::IN, interval);
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+pub(crate) fn wait_for_child(
+    child: &mut Child,
+    deadline: Instant,
+    mut while_running: impl FnMut(u32) -> io::Result<()>,
+) -> io::Result<(Option<ExitStatus>, bool)> {
+    let wait = child_exit_waiter(child);
+    loop {
+        match child.try_wait()? {
+            Some(status) => return Ok((Some(status), false)),
+            None if Instant::now() < deadline => {
+                while_running(child.id())?;
+                wait(Duration::from_millis(10));
+            }
+            None => {
+                let _ = child.kill();
+                return Ok((child.wait().ok(), true));
+            }
+        }
+    }
 }
 
 pub(crate) fn command_spawn_error(
@@ -134,4 +173,49 @@ pub fn process_start_time(pid: u32) -> io::Result<u64> {
 #[cfg(windows)]
 pub fn process_start_time(pid: u32) -> io::Result<u64> {
     windows_job::process_start_time(pid)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    #[test]
+    fn child_wait_keeps_exit_code_deadline_and_reaping() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 17"])
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (status, timed_out) = wait_for_child(&mut child, deadline, |_| Ok(())).unwrap();
+        assert!(!timed_out);
+        assert_eq!(status.unwrap().code(), Some(17));
+
+        // 管線留在父行程，cat 必須等到逾時才會停止。
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (status, timed_out) =
+            wait_for_child(&mut child, Instant::now(), |_| unreachable!()).unwrap();
+        assert!(timed_out);
+        assert!(!status.unwrap().success());
+        assert_eq!(child.try_wait().unwrap(), status);
+    }
+
+    #[test]
+    fn running_child_callback_error_preserves_caller_ownership() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let id = child.id();
+        let result = wait_for_child(&mut child, Instant::now() + Duration::from_secs(5), |pid| {
+            assert_eq!(pid, id);
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        });
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
 }

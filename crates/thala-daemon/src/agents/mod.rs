@@ -896,17 +896,9 @@ impl CommandRunPort for () {
         let out_reader = thread::spawn(move || read_pipe(&mut stdout));
         let err_reader = thread::spawn(move || read_pipe(&mut stderr));
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-        let exit_code = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.code(),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                Ok(None) => {
-                    let _ = child.kill();
-                    break child.wait().ok().and_then(|status| status.code());
-                }
-                Err(_) => break None,
-            }
-        };
+        let exit_code = crate::platform::wait_for_child(&mut child, deadline, |_| Ok(()))
+            .ok()
+            .and_then(|(status, _)| status?.code());
         CommandOutcome {
             exit_code,
             stdout: out_reader.join().unwrap_or_default(),

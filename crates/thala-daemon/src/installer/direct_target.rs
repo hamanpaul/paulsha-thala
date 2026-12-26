@@ -122,7 +122,8 @@ impl DirectTargetRecord {
         {
             return Err(fail());
         }
-        let config: serde_json::Value = serde_json::from_reader(config_file).map_err(|_| fail())?;
+        let config: serde_json::Value =
+            serde_json::from_reader(std::io::BufReader::new(config_file)).map_err(|_| fail())?;
         if config
             .get("same_uid_execution_enabled")
             .and_then(|v| v.as_bool())

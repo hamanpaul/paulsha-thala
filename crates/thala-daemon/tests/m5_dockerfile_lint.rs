@@ -826,6 +826,9 @@ PY
                 "--pull=never",
                 "--network",
                 "none",
+                // 比照 F-ISO11，以實際執行 proxy 的 UID 驗證不可寫，避免 root 略過 0555。
+                "--user",
+                "23014:23014",
                 "--entrypoint",
                 "/bin/sh",
                 &image,

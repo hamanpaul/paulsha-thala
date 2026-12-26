@@ -828,7 +828,12 @@ print(json.dumps(dict(
               + ' basis=passwd,group,dpkg-packages,opt-layout,base-scripts,tini,thala-init'
               + ' excluded=variant-bin,builtin-release', flush=True)
 
-    def once(self, image, *args, mounts=(), user='0', timeout=120, stream=False):
+    def once(self, image, *args, mounts=(), user='0', timeout=120, stream=False,
+             deployment_cgroup=False):
+        # local_root 需從 /proc/self/cgroup 讀到實際的非根路徑。遮蔽主機 cgroup 目錄。
+        cgroup_args = ()
+        if deployment_cgroup:
+            cgroup_args = ('--cgroupns=host', '--tmpfs', '/sys/fs/cgroup:ro,nosuid,nodev,noexec')
         name = self.prefix + '-once-' + uuid.uuid4().hex[:8]
         self.containers.append(name)
         return self.dock('run', '--rm', '--name', name, '--network', 'none', '--read-only',
@@ -836,7 +841,7 @@ print(json.dumps(dict(
                          '--cap-add=SETUID', '--cap-add=SETGID', '--cap-add=CHOWN',
                          '--cap-add=FOWNER', '--cap-add=KILL', '--security-opt=no-new-privileges',
                          '--tmpfs', '/tmp:rw,exec,nosuid,nodev,mode=1777',
-                         *mounts, '--entrypoint', args[0], image, *args[1:],
+                         *cgroup_args, *mounts, '--entrypoint', args[0], image, *args[1:],
                          timeout=timeout, stream=stream)
 
     def build_images(self):
@@ -849,13 +854,15 @@ print(json.dumps(dict(
         context = self.work / 'source'
         context.mkdir()
         # Explicit source allowlist: never copy .git, HOME, dot-config, or secrets.
-        for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates',
-                     'docs', 'scripts', 'docker'):
+        inputs = ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates',
+                  'docs', 'scripts', 'docker', 'config/scheduling.json')
+        for name in inputs:
             source = self.root / name
             if source.is_dir():
                 shutil.copytree(source, context / name, symlinks=True,
                                 ignore=shutil.ignore_patterns('target', '__pycache__', '.git'))
             else:
+                (context / name).parent.mkdir(exist_ok=True)
                 shutil.copy2(source, context / name)
         cargo_args = ' '.join('--test ' + name for name in TEST_TARGETS)
         source_tree = self.source_tree
@@ -897,8 +904,7 @@ RUN python3 /wp14/source/docker/tests/wp14.py use-shipped-binaries && python3 /w
             target.write('\n// WP14 compatible second release fixture.\n')
         git_env = dict(self.env, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null')
         run(['git', 'init', '-q', context], env=git_env)
-        run(['git', '-C', context, 'add', '--', 'Cargo.toml', 'Cargo.lock',
-             'rust-toolchain.toml', 'crates', 'docs', 'scripts', 'docker'], env=git_env)
+        run(['git', '-C', context, 'add', '--', *inputs], env=git_env)
         tree = run(['git', '-C', context, 'write-tree'], env=git_env).stdout.strip()
         self.candidate_tree = tree
         shutil.rmtree(context / '.git')
@@ -966,6 +972,7 @@ RUN chmod 0555 /opt/thala/bin/thala-core && rm -rf /opt/thala/builtin-release &&
         # diagnostics on the host console before this docker run returns.
         self.once(image or self.suite, '/usr/bin/tini', '-s', '--', 'python3', '/wp14/source/docker/tests/wp14.py',
                   'suite', suite, selection, mounts=mounts, user=user,
+                  deployment_cgroup=(suite, selection) == ('uid', 'root'),
                   timeout=SUITE_OUTER_TIMEOUT_SECS, stream=True)
 
     def close(self):

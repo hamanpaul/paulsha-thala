@@ -63,9 +63,11 @@ pub use m5::*;
 mod performance;
 pub use performance::*;
 mod runtime_snapshots;
-use runtime_snapshots::{load_runtime_discoveries, load_runtime_quotas, RuntimeQuotas};
+use runtime_snapshots::{load_runtime_discoveries, load_runtime_quotas};
 mod scheduling;
 pub use scheduling::*;
+
+type RuntimeQuotas = BTreeMap<(String, AgentModel), SubscriptionAvailability>;
 
 trait FromJson: Sized {
     fn from_json(source: &str) -> Result<Self, StoreError>;

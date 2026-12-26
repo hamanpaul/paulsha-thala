@@ -32,6 +32,16 @@ fn command(uid: u32, gid: u32, args: &[&str]) -> bool {
         .success()
 }
 
+fn seed_builder_lease(connection: &rusqlite::Connection, job: &thala_domain::job::Job, uid: u32) {
+    connection
+        .execute(
+            "INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq)
+             VALUES('fixpkg','builder',?1,?1,?2,?3,10)",
+            rusqlite::params![uid, job.r#ref.job.as_ref(), job.r#ref.attempt],
+        )
+        .unwrap();
+}
+
 #[test]
 #[ignore = "requires root, explicitly executed in the disposable permission container"]
 fn m5_fixpkg_e_umask077_commit_keeps_head_index_refs_core_readable_and_other_uid_denied() {
@@ -77,7 +87,7 @@ fn m5_fixpkg_e_umask077_commit_keeps_head_index_refs_core_readable_and_other_uid
     let pointer = fs::read_to_string(target.join(".git")).unwrap();
     let admin = Path::new(pointer.trim().strip_prefix("gitdir: ").unwrap());
     // Exercise the real container lease preparation, including its private object directory.
-    connection.execute("INSERT INTO uid_leases(lease_id,pool,uid,gid,job_id,attempt,leased_seq) VALUES('fixpkg','builder',?1,?1,?2,1,10)", rusqlite::params![TEST_JOB_UID,job.r#ref.job.as_ref()]).unwrap();
+    seed_builder_lease(&connection, &job, TEST_JOB_UID);
     config.deployment = thala_daemon::config::DeploymentKind::Container;
     let credentials = || {
         fs::read_to_string("/proc/thread-self/status")
@@ -443,6 +453,9 @@ fn m5_fixpkg_e_core_created_ship_objects_are_readable_by_gate_uid() {
         diagnostics.is_empty() && doctor.is_empty(),
         "{diagnostics:?} {doctor:?}"
     );
+    // root 準備 worktree 後，與正式 launch 相同，必須先將它交付租約 UID。
+    seed_builder_lease(&connection, &job, gate_uid);
+    thala_daemon::uid_lease::lease_apply(&connection, &config, &job.r#ref).unwrap();
     let shown = Command::new("/usr/bin/setpriv")
         .args([
             "--clear-groups",

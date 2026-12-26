@@ -704,6 +704,15 @@ facts = json.loads((root/'captured-host-facts.json').read_text())
 low = dict(facts,disk_available_bytes=1)
 out = run([cli,'--config',config_path,'trial','preflight','--format','json'],code=3,stdin=json.dumps(low))
 assert 'disk' in out.stderr + out.stdout
+# J13 與 J14 共用相同的暫存設定，讓 CLI 與 host 都能核對凍結路由及 profile。
+defaults = json.loads((source / 'crates/thala-daemon/tests/fixtures/default-config.golden.json').read_text())
+config['api_profiles'] = defaults['api_profiles']
+config['harness_tables'] = defaults['harness_tables']
+for table in config['harness_tables']:
+    if table['harness'] == 'pi':
+        table['dispatch_enabled'] = True
+config_path.write_text(json.dumps(config))
+shutil.copyfile(config_path, host / 'config/daemon.json')
 run([ctl,'m5','preflight'])
 latest = sorted(exit_dir.glob('preflight-*.json'))[-1]
 ready = json.loads(latest.read_text())

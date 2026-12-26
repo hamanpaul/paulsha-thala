@@ -1398,12 +1398,15 @@ impl EgressSamples {
         events: &[EgressHostEventRecord],
         judgment_uid: u32,
     ) -> Result<Self, StoreError> {
-        let mut times = BTreeMap::<(&str, &str), Vec<u64>>::new();
+        let mut times = BTreeMap::<(&str, Option<&str>), Vec<u64>>::new();
         for event in events {
-            times
-                .entry((&event.remote_addr, &event.container_addr))
-                .or_default()
-                .push(event.observed_unix_ms);
+            // 沒有本地位址的舊樣本可匹配同一遠端的任何連線，仍須落在取樣時窗。
+            for local in [Some(event.container_addr.as_str()), None] {
+                times
+                    .entry((&event.remote_addr, local))
+                    .or_default()
+                    .push(event.observed_unix_ms);
+            }
         }
         for stamps in times.values_mut() {
             stamps.sort_unstable();
@@ -1422,9 +1425,8 @@ impl EgressSamples {
                     by_job.insert(job.clone(), vec![at]);
                 }
             }
-            // 舊樣本沒有本地位址，仍可能使歸屬不明。其他一般樣本只排除在
-            // sample_matches 中必然不匹配的位址或時刻；協定和 job 時窗仍由原判定核對。
-            let may_match = |local: &str| {
+            // 只排除 sample_matches 必然不匹配的時間或位址。協定和 job 時窗仍由原判定核對。
+            let may_match = |local: Option<&str>| {
                 times
                     .get(&(sample.remote_addr.as_str(), local))
                     .is_some_and(|stamps| {
@@ -1435,11 +1437,11 @@ impl EgressSamples {
                             .is_some_and(|t| at.abs_diff(*t) <= SAMPLE_PERIOD_MS)
                     })
             };
-            if docker_probe_sample(&sample)
-                || thala_domain::trial::judgment_egress_sample(&sample, judgment_uid)
-                || sample.local_addr.as_deref().map_or(true, may_match)
+            if docker_probe_sample(sample)
+                || thala_domain::trial::judgment_egress_sample(sample, judgment_uid)
+                || may_match(sample.local_addr.as_deref())
             {
-                records.push(sample);
+                records.push(sample.clone());
             }
         })?;
         Ok(Self {
@@ -2187,6 +2189,46 @@ mod tests {
         // 即使位址不可能匹配事件，也須先拒收無效時間。
         connection.execute("INSERT INTO egress_samples VALUES (9, NULL, NULL, 'tcp', 'ESTABLISHED', -1, 'unrelated', 0, 'other')", []).unwrap();
         assert!(EgressSamples::load(&connection, &events, 31_001).is_err());
+    }
+
+    #[test]
+    fn legacy_samples_keep_the_inclusive_window_and_all_job_timestamps() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto, socket_state,
+                observed_unix_ms, remote_addr, uid, local_addr);
+             INSERT INTO egress_samples VALUES
+             (1, 'older', 2, 'tcp', 'ESTABLISHED', 7999, '203.0.113.9:443', 24100, NULL),
+             (2, NULL, NULL, 'tcp', 'TIME_WAIT', 8000, '203.0.113.9:443', 0, NULL),
+             (3, 'job', 1, 'tcp6', 'ESTABLISHED', 12000, '203.0.113.9:443', 24101, NULL),
+             (4, 'job', 2, 'tcp', 'ESTABLISHED', 12001, '203.0.113.9:443', 24102, NULL),
+             (5, NULL, NULL, 'udp', 'other', 10000, 'unrelated', NULL, NULL);",
+        ).unwrap();
+        let events = [host_event(10_000)];
+        let selected = EgressSamples::load(&db, &events, 31_001).unwrap();
+        let all = thala_store::facts::load_egress_samples(&db).unwrap();
+        assert_eq!(selected.records, all[1..=2]);
+        assert!(selected.records[0].job.is_none());
+        assert_eq!(selected.records[1].proto, "tcp6");
+        assert_eq!(
+            selected.by_job[&JobRef {
+                job: "older".into(),
+                attempt: 2
+            }],
+            [7999]
+        );
+        assert_eq!(
+            selected.by_job[&JobRef {
+                job: "job".into(),
+                attempt: 2
+            }],
+            [12001]
+        );
+        assert_eq!(all[4].uid, None);
+        assert!(EgressSamples::load(&db, &[], 31_001)
+            .unwrap()
+            .records
+            .is_empty());
     }
 
     #[test]

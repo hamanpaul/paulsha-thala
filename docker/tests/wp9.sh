@@ -66,6 +66,9 @@ docker run -d --name "$wp9_container" --network none --read-only \
   --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
   "${wp9_runtime_mounts[@]}" --mount "type=bind,src=$wp9_tmp/config,dst=/etc/thala,readonly" \
   --mount "type=bind,src=$wp9_tests,dst=/wp9,readonly" \
+  --env THALA_CODEX_BIN=/claim/e0/harness/codex \
+  --env THALA_CLAUDE_BIN=/claim/e0/harness/claude \
+  --env THALA_AGY_BIN=/claim/e0/harness/agy \
   --env THALA_CONFIG=/etc/thala/daemon.json "$wp9_image" >/dev/null
 docker exec "$wp9_container" python3 /wp9/wp9-ci-release.py drive
 printf 'PASS F-MQ7 e0_development_claim_reaches_done_via_local_merge image_id=%s flavor=%s\n' "$wp9_id" "$wp9_flavor"

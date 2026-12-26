@@ -17,6 +17,8 @@ import sys
 import time
 import uuid
 
+from wp14_harness import gate_inputs
+
 CORE = 23003
 CONFIG = '/etc/thala/daemon.json'
 FIXTURE = Path('/claim/e0')
@@ -97,12 +99,17 @@ def prepare():
         wrapper.write_text('#!/bin/sh\nset -eu\n' + exports + '\nexec /opt/harness/bin/' + name + ' "$@"\n')
         wrapper.chmod(0o555)
         config['harness_executables'][name] = str(wrapper)
+        config['inherited_env']['THALA_' + name.upper() + '_BIN'] = str(wrapper)
     credentials = Path('/run/thala-cred-src')
+    # 比照 WP14，模擬容器外擁有者交付的唯讀測試檔。正式檢查會拒絕容器內的 UID。
+    file_owner = 65530
+    assert file_owner not in {int(line.split(':')[2]) for line in Path('/etc/passwd').read_text().splitlines()}
     credentials.chmod(0o700)
     for relative in ('codex/auth.json', 'claude/.credentials.json'):
         target = credentials / relative
         target.parent.mkdir(mode=0o700, exist_ok=True)
         write_json(target, {'fixture': True}, 0o600)
+        os.chown(target, file_owner, file_owner)
     write_json(Path(CONFIG), config)
     REPO.mkdir(mode=0o755)
     os.chown(REPO, CORE, CORE)
@@ -111,8 +118,8 @@ def prepare():
     git('config', 'user.email', 'fixture@example.invalid')
     gates = REPO / '.thala/gates'
     gates.mkdir(parents=True)
-    for name in ('unit', 'integration'):
-        (gates / (name + '.json')).write_bytes(Path('/wp9/fixtures/wp9-gate-' + name + '.json').read_bytes())
+    for name, gate in gate_inputs(Path('/wp9/fixtures')).items():
+        write_json(gates / (name + '.json'), gate)
     (REPO / 'gate.py').write_text("from pathlib import Path\nimport wp9_candidate\nassert Path('wp9-output.txt').read_text().strip() == wp9_candidate.EXPECTED\n")
     (REPO / 'wp9_candidate.py').write_text("EXPECTED = 'WP9 candidate'\n")
     for path in REPO.rglob('*'):
@@ -143,14 +150,14 @@ def prepare():
     })
     (FIXTURE / 'submit.json').write_bytes(Path('/wp9/fixtures/wp9-submit.json').read_bytes())
     write_json(FIXTURE / 'approve.json', 'approve')
-    key = str(uuid.uuid4())
+    key = uuid.uuid4().hex
     created_unix = int(time.time())
     for name in ('state', 'git', 'claim', 'releases'):
         root = Path('/') / name
         if name == 'state':
             os.chown(root, CORE, CORE)
             root.chmod(0o700)
-        write_json(root / 'volume-set.json', {'key': key, 'state': 'initializing', 'created_unix': created_unix})
+        write_json(root / 'volume-set.json', {'format_version': 1, 'key': key, 'state': 'initializing', 'created_unix': created_unix})
         if name == 'state':
             os.chown(root / 'volume-set.json', CORE, CORE)
             (root / 'volume-set.json').chmod(0o600)

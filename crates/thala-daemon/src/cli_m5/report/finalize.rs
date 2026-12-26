@@ -451,15 +451,21 @@ fn trial_evidence_blockers(
         return Ok(blockers);
     };
     let end = window[1];
+    // 同一 job 有多筆摘要仍判為無效，不能只取最後一筆。
+    let mut rows = BTreeMap::new();
+    for row in &summary.jobs {
+        rows.entry(&row.job)
+            .and_modify(|r| *r = None)
+            .or_insert(Some(row));
+    }
+    let matching_row = |job: &JobRef| rows.get(job).copied().flatten();
     let shape_ok = summary.freeze == freeze.freeze_digest
         && summary.window_ms == window
         && end <= now.saturating_mul(1000)
         && end > window[0]
         && summary.host_events_digest == Digest::of_slice(&events)
         && summary.jobs.len() == jobs.len()
-        && jobs
-            .iter()
-            .all(|job| summary.jobs.iter().filter(|row| row.job == job.job).count() == 1);
+        && jobs.iter().all(|job| matching_row(&job.job).is_some());
     if !shape_ok {
         blockers.push("(q) F-EGR9 summary does not match trial facts or host events".into());
         blockers.push("(t) egress summary does not match trial facts or host events".into());
@@ -470,6 +476,8 @@ fn trial_evidence_blockers(
         connection,
         &events,
         attribution.judgment_uid,
+        (window[0], window[1]),
+        &proxy_events,
         jobs.iter().filter_map(TrialJob::egress_window),
     )?;
     let evidence = trial_sampler::EgressEvidence::new(
@@ -501,9 +509,8 @@ fn trial_evidence_blockers(
         let valid = shape_ok
             && !egress_verdict_blocks(&result)
             && !egress_history_blocks(job_history)
-            && summary.jobs.iter().any(|row| {
-                row.job == job.job
-                    && row.agent_model == job.agent_model
+            && matching_row(&job.job).is_some_and(|row| {
+                row.agent_model == job.agent_model
                     && Some(row.window_ms) == job.window_ms
                     && row.verdict == result
             });
@@ -527,7 +534,7 @@ fn trial_evidence_blockers(
     if !required.is_subset(&evidenced_routes) {
         blockers.push("(q) F-EGR9 missing Clean trial harness evidence".into());
     }
-    let mut container = evidence.container_verdict((window[0], window[1]), &daemon_hosts, &windows);
+    let mut container = evidence.container_verdict(&daemon_hosts, &windows);
     if container.is_empty() {
         container.push(EgressVerdict::Clean);
     }

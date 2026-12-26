@@ -119,6 +119,8 @@ cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_
 
 ## 設定檔與安裝
 
+Linux 等候短指令、gate、隔離探針和帳號查詢結束時，使用 `pidfd` 接收子程序退出通知。若無法取得描述元或等待就緒失敗，沿用原本的等待間隔。喚醒後仍由 `try_wait` 取得狀態。帳號查詢要同時取得退出狀態並讀完輸出，保留共用期限。可分別執行 `cargo test -p thala-daemon --lib platform::tests::` 與 `cargo test -p thala-daemon --lib deployment::inventory::`，檢查非零退出、強制回收、繼承管線和提早關閉輸出。
+
 設定檔和 harness 指令表保留原有的 JSON 解析器與錯誤位置。Linux 安裝流程每次讀取程序命令列的前後都核對身分，重用讀取空間。寫入安裝紀錄時，排空緩衝區後依序同步檔案、重新命名、同步目錄。可用下列案例檢查跨緩衝區的解析錯誤、寫入中途失敗和程序身分。
 
 ```bash

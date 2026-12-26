@@ -98,6 +98,7 @@ fn lookup_command(
         let _ = child.wait();
         return Err(IncompleteReason::Other("getent 輸出讀取失敗".into()));
     }
+    let wait = crate::platform::child_exit_waiter(&child);
     let mut bytes = Vec::new();
     let mut eof = false;
     let mut status = None;
@@ -134,9 +135,13 @@ fn lookup_command(
         if eof && status.is_some() {
             break;
         }
-        std::thread::sleep(
-            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
-        );
+        let interval =
+            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now()));
+        if eof {
+            wait(interval);
+        } else {
+            crate::platform::unix::wait_io(&stdout, rustix::event::PollFlags::IN, interval);
+        }
     }
     let status = status.expect("已取得子程序狀態");
     match status.code() {
@@ -208,6 +213,24 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(2));
         }
     }
+    #[test]
+    fn lookup_drains_output_and_checks_status_even_after_eof() {
+        let lookup = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            lookup_command(&mut command, Instant::now() + Duration::from_secs(5))
+        };
+        assert_eq!(
+            lookup("printf '%131072s' x").unwrap().unwrap(),
+            format!("{}x", " ".repeat(131_071))
+        );
+        assert_eq!(lookup("printf x; exec 1>&-; exit 2").unwrap(), None);
+        assert_eq!(
+            lookup("exec 1>&-; exit 4"),
+            Err(IncompleteReason::Other("getent 查詢失敗".into()))
+        );
+    }
+
     #[test]
     fn nss_and_records() {
         let facts = DeploymentFacts {

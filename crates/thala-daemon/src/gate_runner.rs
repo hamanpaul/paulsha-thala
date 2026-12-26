@@ -1502,25 +1502,13 @@ fn run_capture_with_adopted_reaping(
         }
     };
     let deadline = Instant::now() + Duration::from_secs(launch.timeout_secs.max(1));
-    let (status, timed_out) = loop {
-        match child.try_wait()? {
-            Some(status) => break (Some(status), false),
-            None if Instant::now() < deadline => {
-                #[cfg(target_os = "linux")]
-                if reap_during_run {
-                    crate::platform::unix::reap_capture_adopted_children(
-                        &launch.nonce,
-                        child.id(),
-                    )?;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            None => {
-                let _ = child.kill();
-                break (child.wait().ok(), true);
-            }
+    let (status, timed_out) = crate::platform::wait_for_child(&mut child, deadline, |_pid| {
+        #[cfg(target_os = "linux")]
+        if reap_during_run {
+            crate::platform::unix::reap_capture_adopted_children(&launch.nonce, _pid)?;
         }
-    };
+        Ok(())
+    })?;
     let stragglers_killed =
         crate::platform::reap_current_tree_stragglers(launch, straggler_grace_secs)?;
     if timed_out || !status.is_some_and(|status| status.success()) {

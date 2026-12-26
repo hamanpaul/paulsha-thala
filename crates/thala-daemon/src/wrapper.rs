@@ -3,7 +3,6 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thala_domain::agent::{
@@ -1285,16 +1284,7 @@ fn run_child(
         .spawn()
         .map_err(|error| crate::platform::command_spawn_error(command, runtime_dir, error))?;
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-    let (status, timed_out) = loop {
-        match child.try_wait()? {
-            Some(status) => break (Some(status), false),
-            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            None => {
-                let _ = child.kill();
-                break (child.wait().ok(), true);
-            }
-        }
-    };
+    let (status, timed_out) = crate::platform::wait_for_child(&mut child, deadline, |_| Ok(()))?;
     Ok((status.and_then(|status| status.code()), timed_out))
 }
 

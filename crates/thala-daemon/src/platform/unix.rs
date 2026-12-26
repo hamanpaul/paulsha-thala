@@ -11,6 +11,20 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// 就緒通知只縮短等待。喚醒後由原本的迴圈檢查資料、結束狀態與期限。
+#[cfg(target_os = "linux")]
+pub(crate) fn wait_io(
+    fd: &impl std::os::fd::AsFd,
+    flags: rustix::event::PollFlags,
+    timeout: Duration,
+) {
+    use rustix::event::{poll, PollFd, Timespec};
+    let duration = Timespec::try_from(timeout).expect("輪詢間隔不超過 10 ms");
+    if poll(&mut [PollFd::new(fd, flags)], Some(&duration)).is_err() {
+        thread::sleep(timeout);
+    }
+}
+
 #[cfg(feature = "test-support")]
 static TEST_WRAPPER_NONCES: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> =
     std::sync::OnceLock::new();

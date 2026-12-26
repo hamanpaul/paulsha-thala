@@ -303,6 +303,7 @@ fn run_probe_batch(spec: &ProbeSpec, batch: &ProbeInput) -> Result<ProbeOutput, 
 
 /// 等待探針結束；超過 `deadline` 回 `Timeout`（由呼叫者殺掉探針）。
 fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, ProbeError> {
+    let wait = crate::platform::child_exit_waiter(child);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
@@ -312,7 +313,7 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, ProbeE
         if Instant::now() >= deadline {
             return Err(ProbeError::Timeout);
         }
-        thread::sleep(Duration::from_millis(5));
+        wait(Duration::from_millis(5));
     }
 }
 

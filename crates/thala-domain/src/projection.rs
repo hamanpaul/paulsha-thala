@@ -4,7 +4,6 @@ use crate::agent::DiscoveryRecord;
 use crate::authorization::{AgentModel, Authorization, IndependenceRequirement};
 use crate::budget::Budget;
 use crate::candidate::CandidateOrigin;
-use crate::decision::DecisionKind;
 use crate::digest::Digest;
 use crate::evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict};
 use crate::facts::ClaimFacts;
@@ -212,10 +211,10 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
             }
         }
         WorkflowKind::GenerateSelect => {
-            let count = next_step::current_candidate_ids_from_facts(facts).len();
+            let candidates = current_candidates(facts);
             WorkflowProgress::Candidates {
-                count,
-                selected: latest_current_selection(facts),
+                count: candidates.len(),
+                selected: next_step::latest_current_selection(facts, &candidates).cloned(),
             }
         }
         WorkflowKind::SatisfyUntilDone => {
@@ -230,31 +229,15 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
             WorkflowProgress::Criteria { satisfied, total }
         }
         WorkflowKind::CompareTournament => {
-            let count = next_step::current_candidate_ids_from_facts(facts).len();
-            let required = match workflow.params {
-                KindParams::CompareTournament { comparisons } => match comparisons {
-                    crate::workflow::ComparisonSchedule::RoundRobin => {
-                        count.saturating_mul(count.saturating_sub(1)) / 2
-                    }
-                    crate::workflow::ComparisonSchedule::SingleElimination => {
-                        count.saturating_sub(1)
-                    }
-                },
-                _ => 0,
-            };
             let candidates = current_candidates(facts);
-            let (pairs, _, _) = next_step::comparison_schedule_state(
-                facts,
-                &candidates,
-                match &workflow.params {
-                    KindParams::CompareTournament { comparisons } => *comparisons,
-                    _ => ComparisonSchedule::RoundRobin,
-                },
-            );
-            let done = pairs
-                .iter()
-                .filter(|pair| next_step::preferred_winner(facts, pair).is_some())
-                .count();
+            let (schedule, required) = match workflow.params {
+                KindParams::CompareTournament { comparisons } => (
+                    comparisons,
+                    comparisons.required_comparisons(candidates.len()),
+                ),
+                _ => (ComparisonSchedule::RoundRobin, 0),
+            };
+            let (done, _, _) = next_step::comparison_schedule_state(facts, &candidates, schedule);
             WorkflowProgress::Comparisons { done, required }
         }
     }
@@ -1040,26 +1023,6 @@ pub fn validate_submit(record: &SubmitRecord) -> Result<(), DomainError> {
         return Err(DomainError::EmptyString);
     }
     Ok(())
-}
-
-fn latest_current_selection(facts: &ClaimFacts) -> Option<CandidateId> {
-    let candidates = next_step::current_candidate_ids_from_facts(facts);
-    facts
-        .decisions
-        .iter()
-        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
-        .filter_map(|decision| match &decision.kind {
-            DecisionKind::CandidateSelected {
-                selected,
-                spec_version,
-                ..
-            } if *spec_version == facts.spec.version && candidates.contains(selected) => {
-                Some((decision.seq, selected.clone()))
-            }
-            _ => None,
-        })
-        .max_by_key(|(seq, _)| *seq)
-        .map(|(_, selected)| selected)
 }
 
 fn current_candidates(facts: &ClaimFacts) -> Vec<&crate::candidate::Candidate> {

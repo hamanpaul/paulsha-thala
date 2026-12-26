@@ -94,6 +94,15 @@ pub enum ComparisonSchedule {
     SingleElimination,
 }
 
+impl ComparisonSchedule {
+    pub(crate) fn required_comparisons(self, count: usize) -> usize {
+        match self {
+            Self::RoundRobin => count.saturating_mul(count.saturating_sub(1)) / 2,
+            Self::SingleElimination => count.saturating_sub(1),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum KindParams {

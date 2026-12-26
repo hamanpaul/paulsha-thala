@@ -23,7 +23,7 @@ use crate::ids::{
 };
 use crate::job::{
     accept_job_result, stage_required_skill_digests_with_adopted, BindingMismatch, FailureClass,
-    InputManifest, JobOutcome, JobRef, JobResult, JobState, Recovery,
+    InputManifest, Job, JobOutcome, JobRef, JobResult, JobState, Recovery,
 };
 use crate::judgment::{
     promote, Judgment, JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply,
@@ -46,6 +46,7 @@ use crate::spec::VerificationKind;
 use crate::workflow::{ComparisonSchedule, KindParams, WorkflowKind};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "plan_review.rs"]
@@ -2717,6 +2718,18 @@ pub(crate) fn reconcile_from_facts(facts: &ClaimFacts) -> Reconciled {
     reconcile_with_history(facts, None)
 }
 
+fn jobs_by_reference<'a>(
+    jobs: impl IntoIterator<Item = &'a Job>,
+) -> impl Fn(&JobRef) -> Option<&'a Job> {
+    let mut jobs = jobs.into_iter().collect::<Vec<_>>();
+    jobs.sort_by(|left, right| left.r#ref.cmp(&right.r#ref));
+    // 穩定排序後取同一 job 與 attempt 的第一筆，與原輸入順序一致。
+    move |id: &JobRef| {
+        let i = jobs.partition_point(|job| &job.r#ref < id);
+        jobs.get(i).copied().filter(|job| &job.r#ref == id)
+    }
+}
+
 fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) -> Reconciled {
     let mut results = facts.pending_results.iter().collect::<Vec<_>>();
     results.sort_by(|left, right| {
@@ -2731,13 +2744,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
                 right.binding.job.attempt,
             ))
     });
-    let mut jobs = facts.jobs.iter().collect::<Vec<_>>();
-    jobs.sort_by(|left, right| left.r#ref.cmp(&right.r#ref));
-    // 穩定排序後取同一 job 與 attempt 的第一筆，與原輸入順序一致。
-    let find_job = |id: &JobRef| {
-        let i = jobs.partition_point(|job| &job.r#ref < id);
-        jobs.get(i).copied().filter(|job| &job.r#ref == id)
-    };
+    let find_job = jobs_by_reference(&facts.jobs);
     let mut applied_results = Vec::new();
     let mut history_only = Vec::new();
     for result in results {
@@ -3250,6 +3257,50 @@ fn usable_for_criterion(item: &Evidence, inadmissible: &BTreeSet<EvidenceId>) ->
         )
 }
 
+// 一輪驗收只會有一個 current candidate 和一個 ship candidate，兩者各自核對。
+// 只有 candidate 才重用上游 evidence。走過的 parent 包含最後一個已知 id，
+// 即使該 id 指向的 candidate 缺失，也沿用先比對 parent 才查找資料的規則。
+struct CriterionSurfaces<'a> {
+    facts: &'a ClaimFacts,
+    subject: EvidenceSubject,
+    current: SubjectSurfaces,
+    ancestors: OnceCell<BTreeSet<&'a CandidateId>>,
+}
+
+impl<'a> CriterionSurfaces<'a> {
+    fn new(facts: &'a ClaimFacts, reconciled: &Reconciled, subject: &EvidenceSubject) -> Self {
+        Self {
+            facts,
+            subject: subject.clone(),
+            current: subject_surfaces(facts, reconciled, subject),
+            ancestors: OnceCell::new(),
+        }
+    }
+
+    fn applicability_subject<'b>(&'b self, evidence: &'b Evidence) -> &'b EvidenceSubject {
+        let (EvidenceSubject::Candidate(current), EvidenceSubject::Candidate(ancestor)) =
+            (&self.subject, &evidence.subject)
+        else {
+            return &self.subject;
+        };
+        if LINEAGE_REUSE
+            && current != ancestor
+            && self
+                .ancestors
+                .get_or_init(|| {
+                    candidate_lineage(current, &self.facts.candidates)
+                        .filter_map(|candidate| candidate.lineage.parent.as_ref())
+                        .collect()
+                })
+                .contains(ancestor)
+        {
+            &evidence.subject
+        } else {
+            &self.subject
+        }
+    }
+}
+
 fn reviewer_evidence_for_current_criterion<'a>(
     facts: &'a ClaimFacts,
     reconciled: &Reconciled,
@@ -3259,7 +3310,7 @@ fn reviewer_evidence_for_current_criterion<'a>(
     let Some(subject) = criterion_subject(facts, reconciled, criterion) else {
         return Vec::new();
     };
-    let current_surfaces = subject_surfaces(facts, reconciled, &subject);
+    let current_surfaces = CriterionSurfaces::new(facts, reconciled, &subject);
     let pins = facts
         .plan
         .as_ref()
@@ -3271,9 +3322,7 @@ fn reviewer_evidence_for_current_criterion<'a>(
         })
         .unwrap_or_default();
     reviewer_evidence_for_criterion(
-        facts,
         criterion,
-        &subject,
         &current_surfaces,
         &pins,
         facts.evidence.iter().filter(|item| {
@@ -3375,7 +3424,7 @@ fn evaluate_criteria_with_diagnostics(
         } else {
             &mut candidate_surfaces
         }
-        .get_or_insert_with(|| subject_surfaces(facts, reconciled, &subject));
+        .get_or_insert_with(|| CriterionSurfaces::new(facts, reconciled, &subject));
         let mut seen_evidence = accepted[&criterion.id]
             .1
             .iter()
@@ -3383,9 +3432,7 @@ fn evaluate_criteria_with_diagnostics(
             .filter(|item| usable_for_criterion(item, &inadmissible_pending_evidence))
             .collect::<Vec<_>>();
         let mut applicable = reviewer_evidence_for_criterion(
-            facts,
             criterion,
-            &subject,
             current_surfaces,
             &pins,
             seen_evidence.iter().copied(),
@@ -3401,17 +3448,12 @@ fn evaluate_criteria_with_diagnostics(
             if reviewer_ids.contains(&evidence.id) {
                 continue;
             }
-            let applicability_subject = if LINEAGE_REUSE
-                && !integration
-                && evidence.subject != subject
-                && evidence_subject_is_lineage_ancestor(facts, &subject, &evidence.subject)
-            {
-                &evidence.subject
-            } else {
-                &subject
-            };
-            let applicability =
-                evidence_applicability(evidence, applicability_subject, current_surfaces, &pins);
+            let applicability = evidence_applicability(
+                evidence,
+                current_surfaces.applicability_subject(evidence),
+                &current_surfaces.current,
+                &pins,
+            );
             let contract_matches = match (&criterion.verification, evidence.producer) {
                 (VerificationKind::MachineGate { gate }, EvidenceProducer::Gate { identity }) => {
                     plan.gate_pins
@@ -3557,10 +3599,8 @@ fn latest_reviewer_evidence_by_identity<'a>(
 }
 
 fn reviewer_evidence_for_criterion<'a>(
-    facts: &'a ClaimFacts,
     criterion: &crate::spec::AcceptanceCriterion,
-    subject: &EvidenceSubject,
-    current_surfaces: &SubjectSurfaces,
+    surfaces: &CriterionSurfaces<'a>,
     pins: &[GateIdentity],
     evidence: impl Iterator<Item = &'a Evidence>,
 ) -> Vec<&'a Evidence> {
@@ -3572,18 +3612,10 @@ fn reviewer_evidence_for_criterion<'a>(
             if !matches!(evidence.producer, EvidenceProducer::Reviewer { .. }) {
                 return false;
             }
-            let applicability_subject = if LINEAGE_REUSE
-                && !matches!(subject, EvidenceSubject::ShipCandidate(_))
-                && evidence.subject != *subject
-                && evidence_subject_is_lineage_ancestor(facts, subject, &evidence.subject)
-            {
-                &evidence.subject
-            } else {
-                subject
-            };
-            evidence_applicability(evidence, applicability_subject, current_surfaces, pins)
+            let subject = surfaces.applicability_subject(evidence);
+            evidence_applicability(evidence, subject, &surfaces.current, pins)
                 == Applicability::Applicable
-                && review_is_independent(facts, applicability_subject, evidence, *independence)
+                && review_is_independent(surfaces.facts, subject, evidence, *independence)
         })
         .collect()
 }
@@ -3931,8 +3963,7 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                     Vec::new(),
                 ));
             }
-            let (_pairs, missing, winners) =
-                comparison_schedule_state(facts, &candidates, *comparisons);
+            let (_, missing, winners) = comparison_schedule_state(facts, &candidates, *comparisons);
             if missing.is_some() {
                 if let Some(stage) = comparison_stage(plan) {
                     return Some((
@@ -3999,124 +4030,155 @@ pub(crate) fn comparison_schedule_state(
     candidates: &[&Candidate],
     schedule: ComparisonSchedule,
 ) -> (
-    Vec<(CandidateId, CandidateId)>,
+    usize,
     Option<(CandidateId, CandidateId)>,
     BTreeSet<CandidateId>,
 ) {
-    let mut candidates = candidates.to_vec();
-    candidates.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut ids: Vec<_> = candidates.iter().map(|candidate| &candidate.id).collect();
+    ids.sort();
+    // 進度只需完成數。循環賽仍須計入第一個缺漏之後的比較，淘汰賽則在缺漏處停止。
+    let mut done = 0;
+    let mut by_pair = comparison_evidence(facts);
+    if by_pair.is_empty() && ids.len() >= 2 {
+        return (0, Some((ids[0].clone(), ids[1].clone())), BTreeSet::new());
+    }
+    let preferred_winner = preferred_winners(facts);
     match schedule {
         ComparisonSchedule::RoundRobin => {
-            let mut pairs = Vec::new();
-            let mut wins = BTreeMap::<CandidateId, usize>::new();
-            let mut missing = None;
-            for left in 0..candidates.len() {
-                for right in (left + 1)..candidates.len() {
-                    let pair = (candidates[left].id.clone(), candidates[right].id.clone());
-                    pairs.push(pair.clone());
-                    match preferred_winner(facts, &pair) {
-                        Some(winner) => *wins.entry(winner).or_default() += 1,
-                        None => {
-                            missing.get_or_insert(pair);
-                        }
-                    };
-                }
+            let mut wins = BTreeMap::<&CandidateId, usize>::new();
+            // 只核對有審查紀錄的配對。相同 id 出現在多個位置時仍依位置計數。
+            let mut counts = BTreeMap::<_, usize>::new();
+            for &id in &ids {
+                *counts.entry(id).or_default() += 1;
             }
-            let winners = if missing.is_some() || wins.is_empty() {
-                BTreeSet::new()
-            } else {
-                let max = wins.values().copied().max().unwrap_or_default();
-                wins.into_iter()
-                    .filter_map(|(candidate, count)| (count == max).then_some(candidate))
-                    .collect()
-            };
-            (pairs, missing, winners)
+            by_pair.retain(|&(left, right), entries| {
+                let (Some(&n), Some(&m)) = (counts.get(left), counts.get(right)) else {
+                    return false;
+                };
+                let copies = if left == right {
+                    schedule.required_comparisons(n)
+                } else {
+                    n * m
+                };
+                if copies == 0 {
+                    return false;
+                }
+                let Some(winner) = preferred_winner(left, right, entries) else {
+                    return false;
+                };
+                done += copies;
+                *wins.entry(winner).or_default() += copies;
+                true
+            });
+            if done != schedule.required_comparisons(ids.len()) {
+                // 只需找到第一個缺漏，無須列出後面所有尚未比較的配對。
+                let missing = ids.iter().enumerate().find_map(|(i, &left)| {
+                    ids[i + 1..]
+                        .iter()
+                        .find(|&&right| !by_pair.contains_key(&(left, right)))
+                        .map(|&right| (left.clone(), right.clone()))
+                });
+                return (done, missing, BTreeSet::new());
+            }
+            let max = wins.values().copied().max().unwrap_or_default();
+            let winners = wins
+                .into_iter()
+                .filter(|(_, count)| *count == max)
+                .map(|(candidate, _)| candidate.clone())
+                .collect();
+            (done, None, winners)
         }
         ComparisonSchedule::SingleElimination => {
-            let mut round = candidates
-                .iter()
-                .map(|candidate| candidate.id.clone())
-                .collect::<Vec<_>>();
-            let mut pairs = Vec::new();
+            let mut round = ids;
             while round.len() > 1 {
-                let mut next = Vec::new();
+                let mut next = Vec::with_capacity(round.len().div_ceil(2));
                 let mut chunks = round.chunks_exact(2);
                 for pair in &mut chunks {
-                    let key = canonical_pair(pair[0].clone(), pair[1].clone());
-                    pairs.push(key.clone());
-                    let Some(winner) = preferred_winner(facts, &key) else {
-                        return (pairs, Some(key), BTreeSet::new());
+                    // 每組的勝者必為左右之一，故勝者和輪空的最後一位仍依 id 排序。
+                    let Some(winner) = by_pair
+                        .get_mut(&(pair[0], pair[1]))
+                        .and_then(|entries| preferred_winner(pair[0], pair[1], entries))
+                    else {
+                        return (
+                            done,
+                            Some((pair[0].clone(), pair[1].clone())),
+                            BTreeSet::new(),
+                        );
                     };
+                    done += 1;
                     next.push(winner);
                 }
-                if let Some(bye) = chunks.remainder().first() {
-                    next.push(bye.clone());
-                }
+                next.extend_from_slice(chunks.remainder());
                 round = next;
             }
-            let winners = round.into_iter().collect();
-            (pairs, None, winners)
+            (done, None, round.into_iter().cloned().collect())
         }
     }
 }
 
-fn canonical_pair(left: CandidateId, right: CandidateId) -> (CandidateId, CandidateId) {
-    if left < right {
-        (left, right)
-    } else {
-        (right, left)
+fn comparison_evidence(
+    facts: &ClaimFacts,
+) -> BTreeMap<(&CandidateId, &CandidateId), Vec<&Evidence>> {
+    let mut by_pair = BTreeMap::new();
+    for item in &facts.evidence {
+        if let (
+            EvidenceSubject::CandidatePair { left, right },
+            EvidenceProducer::Reviewer { .. },
+            EvidenceVerdict::Preferred { winner },
+        ) = (&item.subject, &item.producer, &item.verdict)
+        {
+            if item.accepted && left <= right && (winner == left || winner == right) {
+                by_pair
+                    .entry((left, right))
+                    .or_insert_with(|| Vec::with_capacity(1))
+                    .push(item);
+            }
+        }
     }
+    by_pair
 }
 
-pub(crate) fn preferred_winner(
-    facts: &ClaimFacts,
-    pair: &(CandidateId, CandidateId),
-) -> Option<CandidateId> {
-    let subject = EvidenceSubject::CandidatePair {
-        left: pair.0.clone(),
-        right: pair.1.clone(),
-    };
-    let surfaces = candidate_pair_surfaces(facts, pair)?;
-    let evidence = facts
-        .evidence
-        .iter()
-        .filter(|evidence| {
-            evidence.subject == subject
-                && evidence.accepted
-                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-                && matches!(&evidence.verdict, EvidenceVerdict::Preferred { winner }
-                    if winner == &pair.0 || winner == &pair.1)
-                && evidence_applicability(evidence, &subject, &surfaces, &[])
-                    == Applicability::Applicable
-        })
-        .collect::<Vec<_>>();
-    let order = evidence_order(facts, &evidence);
-    evidence
-        .into_iter()
-        .max_by_key(|item| order(item))
-        .and_then(|evidence| match &evidence.verdict {
-            EvidenceVerdict::Preferred { winner } => Some(winner.clone()),
-            EvidenceVerdict::Pass | EvidenceVerdict::Fail { .. } => None,
-        })
-}
-
-fn candidate_pair_surfaces(
-    facts: &ClaimFacts,
-    pair: &(CandidateId, CandidateId),
-) -> Option<SubjectSurfaces> {
-    let left = facts
-        .candidates
-        .iter()
-        .find(|candidate| candidate.id == pair.0)?;
-    let right = facts
-        .candidates
-        .iter()
-        .find(|candidate| candidate.id == pair.1)?;
+fn preferred_winners<'a>(
+    facts: &'a ClaimFacts,
+) -> impl Fn(&CandidateId, &CandidateId, &mut Vec<&'a Evidence>) -> Option<&'a CandidateId> {
+    let by_id = candidates_by_id(&facts.candidates);
     let spec = facts
         .latest_spec
         .as_ref()
         .unwrap_or(&facts.spec)
         .content_digest();
+    move |left, right, entries| {
+        let surfaces = candidate_pair_surfaces(
+            by_id.get(left)?,
+            by_id.get(right)?,
+            spec,
+            facts.observed_seq,
+        );
+        // 序號是否齊全只由這組配對的可用 evidence 決定，相同排序鍵仍取最後一筆。
+        entries.retain(|item| {
+            evidence_applicability(item, &item.subject, &surfaces, &[]) == Applicability::Applicable
+        });
+        let latest = match entries.as_slice() {
+            [] => return None,
+            [item] => *item,
+            _ => {
+                let order = evidence_order(facts, entries);
+                entries.iter().copied().max_by_key(|item| order(item))?
+            }
+        };
+        match &latest.verdict {
+            EvidenceVerdict::Preferred { winner } => Some(winner),
+            EvidenceVerdict::Pass | EvidenceVerdict::Fail { .. } => None,
+        }
+    }
+}
+
+fn candidate_pair_surfaces(
+    left: &Candidate,
+    right: &Candidate,
+    spec: Digest,
+    observed_seq: Seq,
+) -> SubjectSurfaces {
     let mut surfaces = BTreeMap::from([(Surface::Spec, spec)]);
     if let (
         CandidateIdentity::Git {
@@ -4131,7 +4193,7 @@ fn candidate_pair_surfaces(
     {
         surfaces.insert(Surface::WorkDiff, Digest::of(&(left_diff, right_diff)));
     }
-    Some(SubjectSurfaces::new(surfaces, facts.observed_seq))
+    SubjectSurfaces::new(surfaces, observed_seq)
 }
 
 fn failed_resync_requires_p4(
@@ -4246,12 +4308,12 @@ fn resync_required(
     })
 }
 
-fn gate_change_needs_approval(
-    facts: &ClaimFacts,
+fn gate_change_needs_approval<'a>(
+    facts: &'a ClaimFacts,
     reconciled: &Reconciled,
     criterion: &crate::spec::AcceptanceCriterion,
     integration: bool,
-    surfaces: &mut Option<SubjectSurfaces>,
+    surfaces: &mut Option<CriterionSurfaces<'a>>,
     pins: &[GateIdentity],
     accepted: &[&Evidence],
 ) -> Option<(crate::ids::GateId, CandidateId)> {
@@ -4275,19 +4337,14 @@ fn gate_change_needs_approval(
         if evidence.producer != (EvidenceProducer::Gate { identity }) {
             return false;
         }
-        let applicability_subject = if LINEAGE_REUSE
-            && !integration
-            && evidence.subject != subject
-            && evidence_subject_is_lineage_ancestor(facts, &subject, &evidence.subject)
-        {
-            &evidence.subject
-        } else {
-            &subject
-        };
-        let current_surfaces =
-            surfaces.get_or_insert_with(|| subject_surfaces(facts, reconciled, &subject));
-        evidence_applicability(evidence, applicability_subject, current_surfaces, pins)
-            == Applicability::Applicable
+        let surfaces =
+            surfaces.get_or_insert_with(|| CriterionSurfaces::new(facts, reconciled, &subject));
+        evidence_applicability(
+            evidence,
+            surfaces.applicability_subject(evidence),
+            &surfaces.current,
+            pins,
+        ) == Applicability::Applicable
             && gate_implementation_diagnostic_for(facts, &evidence.subject, evidence, &subject)
                 .is_some()
     });
@@ -4466,17 +4523,24 @@ fn find_producers_inner(
         );
     };
 
+    // 同一 stage 的多個違規結果共用最後一次失敗。仍依原始順序處理每一筆，
+    // 同一 job 有多筆結果時也不得合併重試。
+    let mut jobs = None;
+    let mut failures = BTreeMap::new();
     for (job_ref, mismatches) in &reconciled.history_only {
         if !mismatches.contains(&BindingMismatch::AgentModel)
             && !mismatches.contains(&BindingMismatch::BuildId)
         {
             continue;
         }
-        let Some(job) = facts.jobs.iter().find(|job| &job.r#ref == job_ref) else {
+        let find_job = jobs.get_or_insert_with(|| jobs_by_reference(&facts.jobs));
+        let Some(job) = find_job(job_ref) else {
             continue;
         };
-        if latest_stage_failure(facts, &job.stage)
-            != Some((FailureClass::ContractViolation, job_ref.clone()))
+        let latest = failures
+            .entry(&job.stage)
+            .or_insert_with(|| latest_stage_failure(facts, &job.stage));
+        if !matches!(latest.as_ref(), Some((FailureClass::ContractViolation, failed)) if failed == job_ref)
         {
             continue;
         }
@@ -6565,22 +6629,38 @@ fn subject_candidate(subject: &EvidenceSubject) -> Option<CandidateId> {
     }
 }
 
-fn lineage_ids(
-    source: &CandidateId,
-    candidates: &[Candidate],
-) -> std::collections::BTreeSet<CandidateId> {
-    let mut ids = std::collections::BTreeSet::new();
-    let mut current = candidates.iter().find(|candidate| &candidate.id == source);
-    while let Some(candidate) = current {
-        if !ids.insert(candidate.id.clone()) {
-            break;
-        }
-        let Some(parent) = candidate.lineage.parent.as_ref() else {
-            break;
-        };
-        current = candidates.iter().find(|candidate| &candidate.id == parent);
+// 與原先逐次 find 相同，重複 id 取原始順序第一筆，包含本輪以外的 candidate。
+fn candidates_by_id(candidates: &[Candidate]) -> BTreeMap<&CandidateId, &Candidate> {
+    let mut by_id = BTreeMap::new();
+    for candidate in candidates {
+        by_id.entry(&candidate.id).or_insert(candidate);
     }
-    ids
+    by_id
+}
+
+fn candidate_lineage<'a>(
+    source: &CandidateId,
+    candidates: &'a [Candidate],
+) -> impl Iterator<Item = &'a Candidate> {
+    let first = candidates.iter().find(|candidate| &candidate.id == source);
+    let mut remaining = None;
+    std::iter::successors(first, move |candidate| {
+        let parent = candidate.lineage.parent.as_ref()?;
+        // 真的要沿 parent 走時才建索引。走過的 id 移除後，循環會和缺少 parent 一樣停止。
+        remaining
+            .get_or_insert_with(|| {
+                let mut by_id = candidates_by_id(candidates);
+                by_id.remove(&candidate.id);
+                by_id
+            })
+            .remove(parent)
+    })
+}
+
+fn lineage_ids<'a>(source: &CandidateId, candidates: &'a [Candidate]) -> BTreeSet<&'a CandidateId> {
+    candidate_lineage(source, candidates)
+        .map(|candidate| &candidate.id)
+        .collect()
 }
 
 fn evidence_order<'a>(
@@ -6959,46 +7039,6 @@ fn pinned_gate<'a>(facts: &'a ClaimFacts, gate_id: &crate::ids::GateId) -> Optio
     facts.gates.iter().find(|gate| gate.identity() == identity)
 }
 
-fn evidence_subject_is_lineage_ancestor(
-    facts: &ClaimFacts,
-    current_subject: &EvidenceSubject,
-    evidence_subject: &EvidenceSubject,
-) -> bool {
-    let (EvidenceSubject::Candidate(current), EvidenceSubject::Candidate(ancestor)) =
-        (current_subject, evidence_subject)
-    else {
-        return false;
-    };
-    let Some(current_candidate) = facts
-        .candidates
-        .iter()
-        .find(|candidate| &candidate.id == current)
-    else {
-        return false;
-    };
-    let mut cursor = current_candidate;
-    let mut seen = std::collections::BTreeSet::new();
-    loop {
-        let Some(parent) = cursor.lineage.parent.as_ref() else {
-            return false;
-        };
-        if parent == ancestor {
-            return true;
-        }
-        if !seen.insert(parent.clone()) {
-            return false;
-        }
-        let Some(parent_candidate) = facts
-            .candidates
-            .iter()
-            .find(|candidate| &candidate.id == parent)
-        else {
-            return false;
-        };
-        cursor = parent_candidate;
-    }
-}
-
 pub(crate) fn review_is_independent(
     facts: &ClaimFacts,
     subject: &EvidenceSubject,
@@ -7039,7 +7079,7 @@ fn candidate_builder_job<'a>(
     candidates: &'a [Candidate],
 ) -> Option<&'a JobRef> {
     let mut cursor = candidate;
-    let mut seen = std::collections::BTreeSet::new();
+    let mut remaining = None;
     loop {
         match &cursor.lineage.origin {
             CandidateOrigin::JobOutput(job) => return Some(job),
@@ -7048,12 +7088,9 @@ fn candidate_builder_job<'a>(
             | CandidateOrigin::ConflictResolution { .. }
             | CandidateOrigin::Archive { .. } => {
                 let parent = cursor.lineage.parent.as_ref()?;
-                if !seen.insert(parent.clone()) {
-                    return None;
-                }
-                cursor = candidates
-                    .iter()
-                    .find(|candidate| &candidate.id == parent)?;
+                cursor = remaining
+                    .get_or_insert_with(|| candidates_by_id(candidates))
+                    .remove(parent)?;
             }
             CandidateOrigin::ChildOutput(_) | CandidateOrigin::Imported => return None,
         }
@@ -8278,14 +8315,16 @@ fn resync_reason_for_stage(facts: &ClaimFacts, stage_id: &StageId) -> Option<Pro
 }
 
 fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureClass, JobRef)> {
+    if facts.pending_results.is_empty() {
+        return None;
+    }
+    // 同一 job 與 attempt 也可能有不同 stage 的紀錄，先限制 stage 才能保留第一筆。
+    let find_job = jobs_by_reference(facts.jobs.iter().filter(|job| &job.stage == stage));
     let latest = facts
         .pending_results
         .iter()
         .filter_map(|result| {
-            let job = facts
-                .jobs
-                .iter()
-                .find(|job| job.r#ref == result.binding.job && job.stage == *stage)?;
+            let job = find_job(&result.binding.job)?;
             let failure = match accept_job_result(job, result) {
                 crate::job::ResultAcceptance::Applied => match &result.outcome {
                     JobOutcome::Failed(class) => Some(*class),
@@ -8299,15 +8338,11 @@ fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureC
                 }
                 crate::job::ResultAcceptance::HistoryOnly(_) => return None,
             };
-            Some((
-                job.r#ref.attempt,
-                result.result_seq,
-                job.r#ref.clone(),
-                failure,
-            ))
+            Some(((job.r#ref.attempt, result.result_seq, &job.r#ref), failure))
         })
-        .max_by_key(|(attempt, seq, job, _)| (*attempt, *seq, job.clone()))?;
-    latest.3.map(|failure| (failure, latest.2))
+        .max_by_key(|(key, _)| *key)?;
+    let ((_, _, job), failure) = latest;
+    failure.map(|failure| (failure, job.clone()))
 }
 
 // 最大 attempt 可能只是尚無結果的預留 job，不能代表造成本次改派的失敗。
@@ -9614,18 +9649,52 @@ pub(crate) fn current_source_from_facts(facts: &ClaimFacts) -> Option<CandidateI
     current_source_for(facts, &contract_violation_jobs)
 }
 
-pub(crate) fn current_candidate_ids_from_facts(facts: &ClaimFacts) -> Vec<CandidateId> {
-    let contract_violation_jobs = agent_model_contract_violation_jobs(facts);
-    candidates_current_for_facts(facts, &contract_violation_jobs)
-        .into_iter()
-        .map(|candidate| candidate.id.clone())
-        .collect()
+// 先排除已不在本輪的選擇，再取最新決策。選擇階段的 selected_current_candidate
+// 則先取最新決策才檢查它是否仍在本輪，兩者在最新選擇已過期時有別。
+pub(crate) fn latest_current_selection<'a>(
+    facts: &'a ClaimFacts,
+    candidates: &[&Candidate],
+) -> Option<&'a CandidateId> {
+    facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .filter_map(|decision| match &decision.kind {
+            DecisionKind::CandidateSelected {
+                selected,
+                spec_version,
+                ..
+            } if *spec_version == facts.spec.version
+                && candidates.iter().any(|candidate| &candidate.id == selected) =>
+            {
+                Some((decision.seq, selected))
+            }
+            _ => None,
+        })
+        .max_by_key(|(seq, _)| *seq)
+        .map(|(_, selected)| selected)
 }
 
 pub(crate) fn candidates_current_for_facts<'a>(
     facts: &'a ClaimFacts,
     contract_violation_jobs: &BTreeSet<JobRef>,
 ) -> Vec<&'a Candidate> {
+    let excluded = if contract_violation_jobs.is_empty() {
+        BTreeSet::new()
+    } else {
+        // 同一 id 的任一筆來源 job 違規，都會影響這個 id 和它的後代。
+        let roots =
+            facts
+                .candidates
+                .iter()
+                .filter_map(|candidate| match &candidate.lineage.origin {
+                    CandidateOrigin::JobOutput(job) if contract_violation_jobs.contains(job) => {
+                        Some(&candidate.id)
+                    }
+                    _ => None,
+                });
+        candidate_descendants(&facts.candidates, roots)
+    };
     let mut candidates = facts
         .candidates
         .iter()
@@ -9633,11 +9702,7 @@ pub(crate) fn candidates_current_for_facts<'a>(
             candidate.claim == facts.claim.id
                 && candidate.spec_version == facts.spec.version
                 && candidate.accepted.is_some()
-                && !candidate_depends_on_contract_violation(
-                    candidate,
-                    &facts.candidates,
-                    contract_violation_jobs,
-                )
+                && !excluded.contains(&candidate.id)
         })
         .collect::<Vec<_>>();
     candidates.sort_by(|left, right| {
@@ -9704,19 +9769,7 @@ fn nearest_unresolved_conflict_ship_for_source(
     facts: &ClaimFacts,
     source: &CandidateId,
 ) -> Option<ShipCandidate> {
-    let mut current = Some(source.clone());
-    let mut visited = BTreeSet::new();
-    while let Some(candidate_id) = current {
-        if !visited.insert(candidate_id.clone()) {
-            break;
-        }
-        let Some(candidate) = facts
-            .candidates
-            .iter()
-            .find(|candidate| candidate.id == candidate_id)
-        else {
-            break;
-        };
+    for candidate in candidate_lineage(source, &facts.candidates) {
         if let CandidateOrigin::ConflictResolution { ship_candidate, .. } =
             &candidate.lineage.origin
         {
@@ -9729,7 +9782,6 @@ fn nearest_unresolved_conflict_ship_for_source(
                 return Some(ship.clone());
             }
         }
-        current = candidate.lineage.parent.clone();
     }
     None
 }
@@ -9739,31 +9791,12 @@ fn current_source_for(
     contract_violation_jobs: &BTreeSet<JobRef>,
 ) -> Option<CandidateId> {
     let candidates = candidates_current_for_facts(facts, contract_violation_jobs);
-    let selected = facts
-        .decisions
-        .iter()
-        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
-        .filter_map(|decision| match &decision.kind {
-            DecisionKind::CandidateSelected {
-                selected,
-                spec_version,
-                ..
-            } if *spec_version == facts.spec.version
-                && candidates.iter().any(|candidate| &candidate.id == selected) =>
-            {
-                Some((decision.seq, selected.clone()))
-            }
-            _ => None,
-        })
-        .max_by_key(|(seq, _)| *seq)
-        .map(|(_, selected)| selected);
+    let selected = latest_current_selection(facts, &candidates);
     let lineage_candidates = if let Some(selected) = selected {
+        let descendants = candidate_descendants(&facts.candidates, [selected]);
         candidates
             .into_iter()
-            .filter(|candidate| {
-                candidate.id == selected
-                    || lineage_ids(&candidate.id, &facts.candidates).contains(&selected)
-            })
+            .filter(|candidate| descendants.contains(&candidate.id))
             .collect::<Vec<_>>()
     } else {
         candidates
@@ -9789,14 +9822,15 @@ fn current_source_for(
 }
 
 pub(crate) fn agent_model_contract_violation_jobs(facts: &ClaimFacts) -> BTreeSet<JobRef> {
+    if facts.pending_results.is_empty() {
+        return BTreeSet::new();
+    }
+    let find_job = jobs_by_reference(&facts.jobs);
     facts
         .pending_results
         .iter()
         .filter_map(|result| {
-            let job = facts
-                .jobs
-                .iter()
-                .find(|job| job.r#ref == result.binding.job)?;
+            let job = find_job(&result.binding.job)?;
             match accept_job_result(job, result) {
                 crate::job::ResultAcceptance::HistoryOnly(mismatches)
                     if mismatches.contains(&BindingMismatch::AgentModel)
@@ -9811,19 +9845,31 @@ pub(crate) fn agent_model_contract_violation_jobs(facts: &ClaimFacts) -> BTreeSe
         .collect()
 }
 
-fn candidate_depends_on_contract_violation(
-    candidate: &Candidate,
-    candidates: &[Candidate],
-    contract_violation_jobs: &BTreeSet<JobRef>,
-) -> bool {
-    let lineage = lineage_ids(&candidate.id, candidates);
-    candidates.iter().any(|ancestor| {
-        lineage.contains(&ancestor.id)
-            && matches!(
-                &ancestor.lineage.origin,
-                CandidateOrigin::JobOutput(job) if contract_violation_jobs.contains(job)
-            )
-    })
+// 原本逐一向上查 lineage 時遇到相同 id 會採用第一筆的 parent。
+// 依同一規則建立反向索引，從已知的起點走一次，包含起點並在遇到循環時停止。
+fn candidate_descendants<'a>(
+    candidates: &'a [Candidate],
+    roots: impl IntoIterator<Item = &'a CandidateId>,
+) -> BTreeSet<&'a CandidateId> {
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    let mut descendants = BTreeSet::new();
+    if pending.is_empty() {
+        return descendants;
+    }
+    let mut children = BTreeMap::<_, Vec<_>>::new();
+    for candidate in candidates_by_id(candidates).into_values() {
+        if let Some(parent) = &candidate.lineage.parent {
+            children.entry(parent).or_default().push(&candidate.id);
+        }
+    }
+    while let Some(id) = pending.pop() {
+        if descendants.insert(id) {
+            if let Some(next) = children.remove(id) {
+                pending.extend(next);
+            }
+        }
+    }
+    descendants
 }
 
 fn resource_capacity_wait(
@@ -14121,6 +14167,158 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
+    fn candidate_lineage_keeps_first_parent_and_dangling_evidence_reference() {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            2,
+        );
+        let mut a = facts.candidates[0].clone();
+        let b = facts.candidates[1].clone();
+        let child = archive_child(&a);
+        let mut duplicate = child.clone();
+        duplicate.lineage.parent = Some(b.id.clone());
+        a.lineage.parent = Some(child.id.clone());
+        facts.candidates = vec![a.clone(), b.clone(), child.clone(), duplicate];
+        let cycle = BTreeSet::from([&a.id, &child.id]);
+        assert_eq!(lineage_ids(&child.id, &facts.candidates), cycle);
+        assert_eq!(candidate_descendants(&facts.candidates, [&a.id]), cycle);
+        assert_eq!(
+            candidate_descendants(&facts.candidates, [&b.id]),
+            BTreeSet::from([&b.id])
+        );
+
+        // 缺少 parent 時，只能重用直接記錄的 evidence 來源，不可憑空增加 candidate。
+        facts.candidates.remove(0);
+        assert_eq!(
+            lineage_ids(&child.id, &facts.candidates),
+            BTreeSet::from([&child.id])
+        );
+        let mut evidence = preferred_evidence(&facts, &child, &a);
+        evidence.subject = EvidenceSubject::Candidate(a.id);
+        let surfaces = CriterionSurfaces::new(
+            &facts,
+            &reconcile_from_facts(&facts),
+            &EvidenceSubject::Candidate(child.id),
+        );
+        assert_eq!(surfaces.applicability_subject(&evidence), &evidence.subject);
+    }
+
+    #[test]
+    fn comparison_progress_keeps_later_pairs_byes_and_tied_winners() {
+        use ComparisonSchedule::{RoundRobin, SingleElimination};
+        let fixture = ClaimFactsBuilder::development_m2()
+            .accepted_candidate("tree-a", "T0")
+            .accepted_candidate("tree-b", "T0")
+            .accepted_candidate("tree-c", "T0")
+            .build();
+        let mut facts: ClaimFacts =
+            serde_json::from_value(serde_json::to_value(fixture).unwrap()).unwrap();
+        let mut candidates = facts.candidates.clone();
+        candidates.sort_by_key(|candidate| candidate.id.clone());
+        let [a, b, c] = candidates.as_slice() else {
+            unreachable!()
+        };
+        let state =
+            |facts: &ClaimFacts, schedule| comparison_schedule_state(facts, &[c, b, a], schedule);
+        let missing = Some((a.id.clone(), b.id.clone()));
+        assert_eq!(
+            state(&facts, RoundRobin),
+            (0, missing.clone(), BTreeSet::new())
+        );
+
+        let mut bc = preferred_evidence(&facts, b, c);
+        bc.id = EvidenceId::from("bc");
+        facts.evidence.push(bc);
+        assert_eq!(
+            state(&facts, RoundRobin),
+            (1, missing.clone(), BTreeSet::new())
+        );
+        assert_eq!(
+            state(&facts, SingleElimination),
+            (0, missing, BTreeSet::new())
+        );
+
+        let mut ab = preferred_evidence(&facts, a, b);
+        ab.verdict = EvidenceVerdict::Preferred {
+            winner: b.id.clone(),
+        };
+        facts.evidence.push(ab);
+        assert_eq!(
+            state(&facts, SingleElimination),
+            (2, None, BTreeSet::from([b.id.clone()]))
+        );
+
+        let mut ac = preferred_evidence(&facts, a, c);
+        ac.id = EvidenceId::from("ac");
+        facts.evidence.push(ac);
+        assert_eq!(
+            state(&facts, RoundRobin),
+            (3, None, BTreeSet::from([b.id.clone()]))
+        );
+        // b 擊敗 a，a 擊敗 c，改由 c 擊敗 b 時三方同分。
+        let mut cb = preferred_evidence(&facts, b, c);
+        cb.id = EvidenceId::from("cb");
+        cb.verdict = EvidenceVerdict::Preferred {
+            winner: c.id.clone(),
+        };
+        facts.evidence.push(cb);
+        assert_eq!(
+            state(&facts, RoundRobin),
+            (
+                3,
+                None,
+                BTreeSet::from([a.id.clone(), b.id.clone(), c.id.clone()])
+            )
+        );
+        assert_eq!(
+            state(&facts, SingleElimination),
+            (2, None, BTreeSet::from([c.id.clone()]))
+        );
+    }
+
+    #[test]
+    fn comparison_orders_only_applicable_evidence_for_the_pair() {
+        let schedule = ComparisonSchedule::RoundRobin;
+        let mut facts = workflow_facts(
+            WorkflowKind::CompareTournament,
+            KindParams::CompareTournament {
+                comparisons: schedule,
+            },
+            2,
+        );
+        let mut candidates = facts.candidates.clone();
+        candidates.sort_by_key(|candidate| candidate.id.clone());
+        let [a, b] = candidates.as_slice() else {
+            unreachable!()
+        };
+        let state = |facts: &ClaimFacts| comparison_schedule_state(facts, &[a, b], schedule);
+        let mut first = preferred_evidence(&facts, a, b);
+        first.id = EvidenceId::from("a");
+        let mut second = first.clone();
+        second.id = EvidenceId::from("b");
+        second.verdict = EvidenceVerdict::Preferred {
+            winner: b.id.clone(),
+        };
+        let mut stale = second.clone();
+        stale.id = EvidenceId::from("stale");
+        stale
+            .required_surfaces
+            .insert(Surface::Spec, Digest([99; 32]));
+        facts.evidence_seq =
+            BTreeMap::from([(first.id.clone(), Seq(5)), (second.id.clone(), Seq(1))]);
+        facts.evidence = vec![first.clone(), second.clone(), stale];
+        assert_eq!(state(&facts), (1, None, BTreeSet::from([a.id.clone()])));
+
+        // 可用資料才影響整組序號回退。同一來源和識別字並列時取最後一筆。
+        facts.evidence_seq.remove(&second.id);
+        assert_eq!(state(&facts), (1, None, BTreeSet::from([b.id.clone()])));
+        first.id = second.id;
+        facts.evidence.push(first);
+        assert_eq!(state(&facts), (1, None, BTreeSet::from([a.id.clone()])));
+    }
+
+    #[test]
     fn comparison_tournament_dispatches_missing_pair_then_asks_for_selection() {
         let mut facts = workflow_facts(
             WorkflowKind::CompareTournament,
@@ -15085,6 +15283,41 @@ mod wp5_domain_rule_tests {
             terminal_exit: None,
         });
         (facts, job)
+    }
+
+    #[test]
+    fn latest_stage_failure_matches_first_job_in_stage_and_last_equal_result() {
+        let (mut facts, job) = sandbox_failure_facts();
+        let mut other = job.clone();
+        other.stage = StageId::from("review");
+        other.agent_model.model.push_str("-other");
+        facts.jobs.insert(0, other.clone());
+        let mut duplicate = other.clone();
+        duplicate.stage = job.stage.clone();
+        facts.jobs.push(duplicate);
+        assert_eq!(
+            agent_model_contract_violation_jobs(&facts),
+            BTreeSet::from([job.r#ref.clone()])
+        );
+        assert_eq!(
+            latest_stage_failure(&facts, &other.stage),
+            Some((FailureClass::ContractViolation, job.r#ref.clone()))
+        );
+        assert_eq!(
+            latest_stage_failure(&facts, &job.stage),
+            Some((FailureClass::Sandbox, job.r#ref.clone()))
+        );
+
+        let mut later = facts.pending_results[0].clone();
+        later.outcome = JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        };
+        facts.pending_results.push(later);
+        assert_eq!(latest_stage_failure(&facts, &job.stage), None);
+        assert_eq!(
+            latest_stage_failure(&facts, &other.stage),
+            Some((FailureClass::ContractViolation, job.r#ref))
+        );
     }
 
     #[test]

@@ -5399,10 +5399,10 @@ fn find_producers_inner(
     )
 }
 
-fn budget_ledger_for_stage_dispatch(
-    facts: &ClaimFacts,
+fn budget_ledger_for_stage_dispatch<'a>(
+    facts: &'a ClaimFacts,
     stage: &StageId,
-) -> Vec<crate::budget::LedgerEntry> {
+) -> Cow<'a, [crate::budget::LedgerEntry]> {
     let current_stage_reservations = facts
         .jobs
         .iter()
@@ -5412,14 +5412,19 @@ fn budget_ledger_for_stage_dispatch(
                 && job.state == JobState::Ready
                 && &job.stage == stage
         })
-        .map(|job| job.reservation.clone())
+        .map(|job| &job.reservation)
         .collect::<BTreeSet<_>>();
-    facts
-        .ledger
-        .iter()
-        .filter(|entry| !current_stage_reservations.contains(&entry.reservation))
-        .cloned()
-        .collect()
+    if current_stage_reservations.is_empty() {
+        return Cow::Borrowed(&facts.ledger);
+    }
+    Cow::Owned(
+        facts
+            .ledger
+            .iter()
+            .filter(|entry| !current_stage_reservations.contains(&entry.reservation))
+            .cloned()
+            .collect(),
+    )
 }
 
 fn conflict_builder_unchanged_attempts(
@@ -6064,10 +6069,10 @@ pub(crate) fn apply_authorization(
                 };
                 let budget = facts.budgets.iter().find(|budget| {
                     budget.scope == BudgetScope::Claim
-                        && budget.owner == BudgetOwner::Claim(facts.claim.id.clone())
+                        && matches!(&budget.owner, BudgetOwner::Claim(owner) if owner == &facts.claim.id)
                 });
-                let budget_ledger = budget_ledger_for_stage_dispatch(facts, &stage);
                 if budget.map_or(true, |budget| {
+                    let budget_ledger = budget_ledger_for_stage_dispatch(facts, &stage);
                     balance(budget, &budget_ledger).remaining.0 < 1
                 }) {
                     removed.push((producer, BlockedReason::BudgetExhausted(BudgetScope::Claim)));

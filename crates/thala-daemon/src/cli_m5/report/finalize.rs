@@ -301,6 +301,12 @@ pub(crate) struct TrialJob {
     pub(super) root_claim: ClaimId,
 }
 
+impl TrialJob {
+    pub(super) fn egress_window(&self) -> Option<(&JobRef, (u64, u64))> {
+        self.window_ms.map(|[start, end]| (&self.job, (start, end)))
+    }
+}
+
 fn evidence_unavailable() -> Vec<String> {
     vec![
         "(q) trial harness evidence unavailable".into(),
@@ -460,8 +466,12 @@ fn trial_evidence_blockers(
     }
     let provider_hosts = trial_sampler::egress_provider_hosts();
     let daemon_hosts = trial_sampler::egress_daemon_hosts();
-    let samples =
-        trial_sampler::EgressSamples::load(connection, &events, attribution.judgment_uid)?;
+    let samples = trial_sampler::EgressSamples::load(
+        connection,
+        &events,
+        attribution.judgment_uid,
+        jobs.iter().filter_map(TrialJob::egress_window),
+    )?;
     let evidence = trial_sampler::EgressEvidence::new(
         &samples,
         &resolutions,

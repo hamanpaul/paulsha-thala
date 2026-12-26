@@ -238,22 +238,12 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         .fold(None, |acc: Option<(u64, u64)>, t| {
             Some(acc.map_or((t, t), |(lo, hi)| (lo.min(t), hi.max(t))))
         });
-    let samples =
-        trial_sampler::EgressSamples::load(&tx, &input.events, config.egress_judgment_uid())
-            .map_err(|_| CliError::Store)?;
-    let evidence = trial_sampler::EgressEvidence::new(
-        &samples,
-        &resolutions,
-        &input.events,
-        &proxy_events,
-        &provider_hosts,
-        &service_uids,
-    );
+    let mut jobs = Vec::new();
     for row in rows {
         let (id, attempt, _claim, harness, started, terminal, job_state) =
             row.map_err(|_| CliError::Store)?;
         let job = JobRef {
-            job: JobId::from(id.clone()),
+            job: JobId::from(id),
             attempt,
         };
         if freeze_scope
@@ -263,7 +253,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
             continue;
         }
         // 時窗可信才能判斷是否與 session 重疊；不可信者仍逐 job 評估並標缺證據。
-        let trusted_window = if safe_component(&id)
+        let trusted_window = if safe_component(job.job.as_ref())
             && started != 0
             && !(job_state == "terminal" && terminal.is_none())
         {
@@ -281,6 +271,25 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
                 continue;
             }
         }
+        jobs.push((job, harness, trusted_window));
+    }
+    let samples = trial_sampler::EgressSamples::load(
+        &tx,
+        &input.events,
+        config.egress_judgment_uid(),
+        jobs.iter()
+            .filter_map(|(job, _, window)| window.map(|w| (job, w))),
+    )
+    .map_err(|_| CliError::Store)?;
+    let evidence = trial_sampler::EgressEvidence::new(
+        &samples,
+        &resolutions,
+        &input.events,
+        &proxy_events,
+        &provider_hosts,
+        &service_uids,
+    );
+    for (job, harness, trusted_window) in jobs {
         let resolved = trusted_window.and_then(|window| {
             evidence
                 .resolved_verdict(&job, &harness, window)

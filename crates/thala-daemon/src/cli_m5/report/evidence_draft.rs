@@ -254,8 +254,13 @@ pub(super) fn run(
         .map_err(|_| refused(&["(draft) host 擷取完整性或時間覆蓋不足".into()]))?;
     let provider_hosts = trial_sampler::egress_provider_hosts();
     let daemon_hosts = trial_sampler::egress_daemon_hosts();
-    let samples = trial_sampler::EgressSamples::load(&tx, &events, config.egress_judgment_uid())
-        .map_err(store)?;
+    let samples = trial_sampler::EgressSamples::load(
+        &tx,
+        &events,
+        config.egress_judgment_uid(),
+        jobs.iter().filter_map(TrialJob::egress_window),
+    )
+    .map_err(store)?;
     let evidence = trial_sampler::EgressEvidence::new(
         &samples,
         &resolutions,

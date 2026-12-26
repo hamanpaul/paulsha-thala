@@ -1205,3 +1205,109 @@ fn quota_body(at: u64) -> SnapshotBody {
         five_hour_observed_unix: None,
     })
 }
+
+#[test]
+fn quota_batches_keep_the_first_failure_and_resume_after_isolation() {
+    use rusqlite::{types::Type, Error};
+    use thala_store::connection::{open_in_memory, StoreError};
+    use thala_store::facts::load_runtime_agent_observations;
+
+    let db = open_in_memory().unwrap();
+    for at in 1..=1600 {
+        let mut body = quota_body(at);
+        if at == 1200 {
+            // 超過單批大小的列也要在正確位置完成驗證。
+            if let SnapshotBody::Quota(quota) = &mut body {
+                quota.subscription = "額".repeat(50_000);
+            }
+        }
+        let row = Snapshot::new(SnapshotKind::Quota, Seq(at), body).unwrap();
+        match at {
+            751 => {
+                db.execute(
+                    "INSERT INTO snapshots(snapshot_id,kind,observed_seq,freshness_class,body_json,body_digest)
+                     VALUES (?1,'quota',751,'resource_race',?2,'bad')",
+                    [row.id.as_ref(), &serde_json::to_string(&row.body).unwrap()],
+                ).unwrap();
+            }
+            1130 => db.execute_batch(
+                "INSERT INTO snapshots(snapshot_id,kind,observed_seq,freshness_class,body_json,body_digest)
+                 VALUES ('wrong-type','quota',1130,'resource_race',X'01','bad')",
+            ).unwrap(),
+            _ => thala_store::write::insert_snapshot(&db, &row).unwrap(),
+        }
+    }
+    let load = || load_runtime_agent_observations(&db);
+    let first = Snapshot::new(SnapshotKind::Quota, Seq(751), quota_body(751)).unwrap();
+    let error = load().unwrap_err().to_string();
+    assert!(
+        error.contains(first.id.as_ref()) && error.contains("snapshot body digest 不一致"),
+        "{error}"
+    );
+    isolate_snapshot(&db, &first.id, "fixture").unwrap();
+    let error = load().unwrap_err().to_string();
+    assert!(
+        error.contains("wrong-type") && error.contains("body_json"),
+        "{error}"
+    );
+    isolate_snapshot(&db, &"wrong-type".into(), "fixture").unwrap();
+    let (_, quotas) = load().unwrap();
+    assert_eq!(quotas.len(), 2);
+    assert_eq!(quotas[0].observed_unix, Some(1600));
+    assert_eq!(quotas[1].observed_unix, Some(1200));
+
+    db.execute_batch(
+        "INSERT INTO snapshots(snapshot_id,kind,observed_seq,freshness_class,body_json,body_digest)
+         VALUES ('early','quota',765,'resource_race','{}','bad'),
+                (NULL,'quota',1700,'resource_race','{}','bad')",
+    )
+    .unwrap();
+    assert!(matches!(
+        load(),
+        Err(StoreError::Sqlite(Error::InvalidColumnType(0, name, Type::Null))) if name == "snapshot_id"
+    ));
+}
+
+#[test]
+fn discovery_batches_preserve_snapshot_id_ties_and_login_deadlines() {
+    let db = thala_store::connection::open_in_memory().unwrap();
+    let mut last = None;
+    for at in 1..=1250 {
+        let fresh = DiscoveryRecord {
+            harness: HarnessKind::Codex,
+            unavailable_reason: None,
+            cli_present: true,
+            version: None,
+            available_models: vec!["gpt-6-luna".into()],
+            login: if at == 680 {
+                LoginState::LoggedOut
+            } else {
+                LoginState::Unknown
+            },
+            quota_readable: false,
+            skill_support: SkillSupport::Unknown,
+            signals: BTreeSet::new(),
+            observed_unix: at,
+            login_failure_valid_until_unix: (at == 680).then_some(1500),
+        };
+        let body = SnapshotBody::AgentCapability {
+            available: vec![],
+            discovered: vec![fresh],
+        };
+        // 最後數百筆具有相同序號，必須依 snapshot id 而非插入或執行緒完成順序合併。
+        let row = Snapshot::new(SnapshotKind::AgentCapability, Seq(at.min(800)), body).unwrap();
+        thala_store::write::insert_snapshot(&db, &row).unwrap();
+        if at >= 800 {
+            last = last.max(Some((row.id, at)));
+        }
+    }
+    let (raw, _) = thala_store::facts::load_runtime_agent_observations(&db).unwrap();
+    assert_eq!(raw[0].observed_unix, last.unwrap().1);
+    assert_eq!(raw[0].login, LoginState::Unknown);
+    for (now, login) in [(1499, LoginState::LoggedOut), (1500, LoginState::Unknown)] {
+        let status = load_runtime_status(&db, now).unwrap();
+        let record = status.agents[0].discovery.as_ref().unwrap();
+        assert_eq!(record.observed_unix, raw[0].observed_unix);
+        assert_eq!(record.login, login);
+    }
+}

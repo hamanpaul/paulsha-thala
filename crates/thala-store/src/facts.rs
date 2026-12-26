@@ -1,9 +1,10 @@
 //! Reconstruct immutable domain facts from the normalized SQLite schema.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use thala_domain::agent::{availability_inputs, merge_discovery, DiscoveryRecord, HarnessKind};
+use thala_domain::agent::{availability_inputs, DiscoveryRecord, HarnessKind};
 use thala_domain::authorization::{AgentModel, Authorization};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, SettlementKey, Units};
 use thala_domain::candidate::{
@@ -61,6 +62,8 @@ pub(crate) mod m5;
 pub use m5::*;
 mod performance;
 pub use performance::*;
+mod runtime_snapshots;
+use runtime_snapshots::{load_runtime_discoveries, load_runtime_quotas, RuntimeQuotas};
 mod scheduling;
 pub use scheduling::*;
 
@@ -594,33 +597,55 @@ pub fn load_snapshot(connection: &Connection, id: &SnapshotId) -> Result<Snapsho
     )?;
     let mut rows = statement.query([id.as_ref()])?;
     let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    checked_snapshot(row, id.as_ref())
+    let kind = text_column(row, 0)?;
+    let (observed, body, digest) = snapshot_fields(row)?;
+    let kind = decode(&format!("\"{kind}\""))?;
+    verify_snapshot(kind, observed, &body, &digest, id.as_ref())
+}
+
+pub(crate) fn snapshot_tags(snapshot: SnapshotKind) -> (&'static str, &'static str) {
+    use thala_domain::snapshot::FreshnessClass;
+    let kind = match snapshot {
+        SnapshotKind::GitTargetTip => "git_target_tip",
+        SnapshotKind::PullRequest => "pull_request",
+        SnapshotKind::Quota => "quota",
+        SnapshotKind::AgentCapability => "agent_capability",
+        SnapshotKind::ProviderStatus => "provider_status",
+        SnapshotKind::SkillList => "skill_list",
+    };
+    let freshness = match snapshot.freshness_class() {
+        FreshnessClass::ResourceRace => "resource_race",
+        FreshnessClass::Correctness => "correctness",
+    };
+    (kind, freshness)
 }
 
 // 正常讀取直接借用 SQLite 的 UTF-8 資料。型別或編碼有誤時保留 rusqlite 的原錯誤。
-fn snapshot_text<'a>(
-    row: &'a Row<'_>,
-    column: usize,
-) -> rusqlite::Result<std::borrow::Cow<'a, str>> {
+fn text_column<'a>(row: &'a Row<'_>, column: usize) -> rusqlite::Result<Cow<'a, str>> {
     match row.get_ref(column)?.as_str() {
-        Ok(text) => Ok(std::borrow::Cow::Borrowed(text)),
-        Err(_) => row.get::<_, String>(column).map(std::borrow::Cow::Owned),
+        Ok(text) => Ok(Cow::Borrowed(text)),
+        Err(_) => row.get::<_, String>(column).map(Cow::Owned),
     }
 }
 
-fn checked_snapshot(row: &Row<'_>, id: &str) -> Result<Snapshot, StoreError> {
-    let kind = snapshot_text(row, 0)?;
-    let observed: i64 = row.get(1)?;
-    let body_json = snapshot_text(row, 2)?;
-    let body_digest = snapshot_text(row, 3)?;
-    let kind: SnapshotKind = decode(&format!("\"{kind}\""))?;
-    let body: SnapshotBody = decode(&body_json)?;
+fn snapshot_fields<'a>(row: &'a Row<'_>) -> rusqlite::Result<(i64, Cow<'a, str>, Cow<'a, str>)> {
+    Ok((row.get(1)?, text_column(row, 2)?, text_column(row, 3)?))
+}
+
+fn verify_snapshot(
+    kind: SnapshotKind,
+    observed: i64,
+    body_json: &str,
+    body_digest: &str,
+    id: &str,
+) -> Result<Snapshot, StoreError> {
+    let body: SnapshotBody = decode(body_json)?;
     let (snapshot, expected_digest) = Snapshot::new_with_body_digest(kind, seq(observed)?, body)
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
     if snapshot.id.as_ref() != id {
         return Err(StoreError::InvalidData("snapshot id 不符合 body".into()));
     }
-    if !expected_digest.matches_hex(&body_digest) {
+    if !expected_digest.matches_hex(body_digest) {
         return Err(StoreError::InvalidData(
             "snapshot body digest 不一致".into(),
         ));
@@ -1583,59 +1608,6 @@ fn count_job_groups(
     Ok((total, by_subscription))
 }
 
-// 一次按觀測順序走訪，不先收集全部 id 再逐筆查詢。歷史列即使將被覆蓋，
-// 也必須先核對 kind、序號、id 與摘要，否則 Core 無法隔離損壞的 snapshot。
-fn visit_runtime_snapshots(
-    connection: &Connection,
-    kind: &str,
-    mut visit: impl FnMut(SnapshotBody),
-) -> Result<(), StoreError> {
-    let mut statement = connection.prepare_cached(
-        "SELECT s.kind, s.observed_seq, s.body_json, s.body_digest, s.snapshot_id
-         FROM snapshots s WHERE s.kind = ?1 AND NOT EXISTS (
-           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
-         )
-         ORDER BY s.observed_seq, s.snapshot_id",
-    )?;
-    let mut rows = statement.query([kind])?;
-    let mut result = Ok(());
-    while let Some(row) = rows.next()? {
-        // 舊路徑先讀取所有 id，故後續的 id 讀取錯誤優先於已發現的 body 錯誤。
-        let id = snapshot_text(row, 4).map_err(|error| match error {
-            rusqlite::Error::InvalidColumnType(_, name, data_type) => {
-                rusqlite::Error::InvalidColumnType(0, name, data_type)
-            }
-            rusqlite::Error::FromSqlConversionFailure(_, data_type, error) => {
-                rusqlite::Error::FromSqlConversionFailure(0, data_type, error)
-            }
-            error => error,
-        })?;
-        if result.is_ok() {
-            result = checked_snapshot(row, &id)
-                .map(|snapshot| visit(snapshot.body))
-                .map_err(|error| {
-                    StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}"))
-                });
-        }
-    }
-    result
-}
-
-type RuntimeQuotas = BTreeMap<(String, AgentModel), SubscriptionAvailability>;
-
-fn load_runtime_quotas(connection: &Connection) -> Result<RuntimeQuotas, StoreError> {
-    let mut quotas = BTreeMap::new();
-    visit_runtime_snapshots(connection, "quota", |body| {
-        if let SnapshotBody::Quota(value) = body {
-            quotas.insert(
-                (value.subscription.clone(), value.agent_model.clone()),
-                value,
-            );
-        }
-    })?;
-    Ok(quotas)
-}
-
 /// Load the latest non-isolated discovery and quota observations without applying expiry. Core
 /// uses the original failure deadlines to schedule the free re-inventory even after status has
 /// projected an expired failure as unknown.
@@ -1702,26 +1674,6 @@ fn runtime_subscriptions(
         *row = stored;
     }
     rows
-}
-
-// 未指定時間時保留原始觀測（包含失敗期限），供 Core 安排重新盤點。
-fn load_runtime_discoveries(
-    connection: &Connection,
-    now_unix: Option<u64>,
-) -> Result<BTreeMap<HarnessKind, DiscoveryRecord>, StoreError> {
-    let mut discoveries = BTreeMap::new();
-    visit_runtime_snapshots(connection, "agent_capability", |body| {
-        if let SnapshotBody::AgentCapability { discovered, .. } = body {
-            for fresh in discovered {
-                let record = match now_unix {
-                    Some(now) => merge_discovery(discoveries.get(&fresh.harness), fresh, now),
-                    None => fresh,
-                };
-                discoveries.insert(record.harness, record);
-            }
-        }
-    })?;
-    Ok(discoveries)
 }
 
 pub(crate) fn harness_name(harness: HarnessKind) -> &'static str {
@@ -3209,10 +3161,10 @@ fn load_stored_subscriptions(
          AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
          ORDER BY observed_seq DESC",
     )?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut rows = statement.query([])?;
     let mut subscriptions = BTreeMap::<(String, AgentModel), SubscriptionAvailability>::new();
-    for row in rows {
-        let body: SnapshotBody = decode(&row?)?;
+    while let Some(row) = rows.next()? {
+        let body: SnapshotBody = decode(&text_column(row, 0)?)?;
         if let SnapshotBody::Quota(value) = body {
             subscriptions
                 .entry((value.subscription.clone(), value.agent_model.clone()))

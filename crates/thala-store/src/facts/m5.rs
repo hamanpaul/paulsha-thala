@@ -1373,7 +1373,7 @@ pub fn visit_egress_samples(
     };
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let text = |column| super::snapshot_text(row, column);
+        let text = |column| super::text_column(row, column);
         let optional = |column| match row.get_ref(column)? {
             rusqlite::types::ValueRef::Null => Ok(None),
             _ => text(column).map(Some),

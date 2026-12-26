@@ -111,7 +111,30 @@ impl SnapshotBody {
     }
 
     pub fn body_digest(&self) -> Digest {
-        self.digest_with(|| Digest::of(self))
+        self.digest_with(|| {
+            let mut bytes = Vec::with_capacity(128);
+            self.append_canonical(&mut bytes);
+            Digest::of_canonical_bytes(&bytes)
+        })
+    }
+
+    fn append_canonical(&self, bytes: &mut Vec<u8>) {
+        // available 中每個 AgentModel 的欄位順序已符合 JSON 鍵序，逐項轉為物件再排序會放大暫存。
+        if let SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        } = self
+        {
+            bytes.extend_from_slice(br#"{"agent_capability":{"available":"#);
+            serde_json::to_writer(&mut *bytes, available).expect("模型可序列化");
+            if !discovered.is_empty() {
+                bytes.extend_from_slice(br#","discovered":"#);
+                append_canonical_json(bytes, discovered);
+            }
+            bytes.extend_from_slice(b"}}");
+        } else {
+            append_canonical_json(bytes, self);
+        }
     }
 
     fn digest_with(&self, canonical: impl FnOnce() -> Digest) -> Digest {
@@ -154,7 +177,7 @@ impl Snapshot {
         let mut bytes = serde_json::to_vec(&(kind, observed_seq)).expect("kind 和序號可序列化");
         *bytes.last_mut().expect("JSON 陣列必有右括號") = b',';
         let start = bytes.len();
-        append_canonical_json(&mut bytes, &body);
+        body.append_canonical(&mut bytes);
         let result = inspect(&body, &bytes[start..]);
         bytes.push(b']');
         let id = SnapshotId(Digest::of_canonical_bytes(&bytes).to_string());
@@ -280,6 +303,39 @@ mod tests {
             assert_eq!(snapshot.id.as_ref(), id.to_string());
             assert_eq!(actual, digest);
             assert_eq!(snapshot.body.body_digest(), digest);
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn capability_bytes_follow_canonical_json(
+            models in proptest::collection::vec(".{0,32}", 0..8),
+            with_discovery in proptest::bool::ANY,
+        ) {
+            use crate::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+            let discovered = with_discovery.then(|| DiscoveryRecord {
+                harness: HarnessKind::Codex,
+                cli_present: true,
+                version: Some("\0\r\n\"版本\\".into()),
+                available_models: models.clone(),
+                login: LoginState::Unknown,
+                quota_readable: false,
+                skill_support: SkillSupport::Unknown,
+                signals: Default::default(),
+                observed_unix: u64::MAX,
+                login_failure_valid_until_unix: None,
+                unavailable_reason: None,
+            });
+            let body = SnapshotBody::AgentCapability {
+                available: models.into_iter().map(|model| AgentModel {
+                    harness: "測試\t\"\\\0".into(),
+                    model,
+                }).collect(),
+                discovered: discovered.into_iter().collect(),
+            };
+            let mut bytes = Vec::new();
+            body.append_canonical(&mut bytes);
+            proptest::prop_assert_eq!(bytes, crate::digest::canonical_json(&body));
         }
     }
 

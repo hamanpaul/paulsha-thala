@@ -2357,7 +2357,7 @@ fn insert_snapshot_row_tx(
     snapshot: &Snapshot,
     advance_sequence: bool,
 ) -> Result<(), StoreError> {
-    let (kind, freshness) = snapshot_tags(snapshot);
+    let (kind, freshness) = crate::facts::snapshot_tags(snapshot.kind);
     let body_digest = snapshot.body.body_digest();
     let observed = sqlite_seq(snapshot.observed_seq)?;
     if advance_sequence {
@@ -2368,23 +2368,6 @@ fn insert_snapshot_row_tx(
         params![snapshot.id.as_ref(), kind, observed, freshness, json(&snapshot.body)?, body_digest.to_string()],
     )?)?;
     Ok(())
-}
-
-fn snapshot_tags(snapshot: &Snapshot) -> (&'static str, &'static str) {
-    use thala_domain::snapshot::{FreshnessClass, SnapshotKind};
-    let kind = match snapshot.kind {
-        SnapshotKind::GitTargetTip => "git_target_tip",
-        SnapshotKind::PullRequest => "pull_request",
-        SnapshotKind::Quota => "quota",
-        SnapshotKind::AgentCapability => "agent_capability",
-        SnapshotKind::ProviderStatus => "provider_status",
-        SnapshotKind::SkillList => "skill_list",
-    };
-    let freshness = match snapshot.kind.freshness_class() {
-        FreshnessClass::ResourceRace => "resource_race",
-        FreshnessClass::Correctness => "correctness",
-    };
-    (kind, freshness)
 }
 
 /// Insert a budget using its scope/owner pair as the relational authority.
@@ -6275,7 +6258,7 @@ pub fn record_forge_response(
     }
     immediate(connection, |tx| {
         let snapshot_id = if let Some(snapshot) = snapshot {
-            let (kind, freshness) = snapshot_tags(snapshot);
+            let (kind, freshness) = crate::facts::snapshot_tags(snapshot.kind);
             let body_digest = snapshot.body.body_digest();
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)

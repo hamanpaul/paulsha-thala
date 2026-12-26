@@ -6,8 +6,6 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::thread;
 use thala_domain::agent::merge_discovery;
 
-pub(super) type RuntimeQuotas = BTreeMap<(String, AgentModel), SubscriptionAvailability>;
-
 pub(super) fn load_runtime_quotas(connection: &Connection) -> Result<RuntimeQuotas, StoreError> {
     let mut quotas = BTreeMap::new();
     visit(connection, SnapshotKind::Quota, &mut |observation| {

@@ -1393,10 +1393,25 @@ pub(crate) struct EgressSamples {
 }
 
 impl EgressSamples {
-    pub(crate) fn load(
+    pub(crate) fn load<'a>(
         connection: &Connection,
         events: &[EgressHostEventRecord],
         judgment_uid: u32,
+        windows: impl IntoIterator<Item = (&'a JobRef, (u64, u64))>,
+    ) -> Result<Self, StoreError> {
+        // 每個待判定時窗只需要一筆實際取樣時間來排除 NoSamples。
+        let mut pending = BTreeMap::<_, Vec<_>>::new();
+        for (job, window) in windows {
+            pending.entry(job).or_default().push(window);
+        }
+        Self::collect(connection, events, judgment_uid, pending)
+    }
+
+    fn collect(
+        connection: &Connection,
+        events: &[EgressHostEventRecord],
+        judgment_uid: u32,
+        mut pending: BTreeMap<&JobRef, Vec<(u64, u64)>>,
     ) -> Result<Self, StoreError> {
         let mut times = BTreeMap::<(&str, Option<&str>), Vec<u64>>::new();
         for event in events {
@@ -1416,13 +1431,15 @@ impl EgressSamples {
         thala_store::facts::visit_egress_samples(connection, |sample| {
             let at = sample.observed_unix_ms;
             if let Some(job) = &sample.job {
-                if let Some(stamps) = by_job.get_mut(job) {
-                    // 同一輪的多個 socket 共用一個時刻。下方仍逐筆核對各自的歸屬。
-                    if stamps.last() != Some(&at) {
-                        stamps.push(at);
+                if let Some(windows) = pending.get_mut(job) {
+                    let before = windows.len();
+                    windows.retain(|&(start, end)| !(start..=end).contains(&at));
+                    if windows.len() != before {
+                        by_job.entry(job.clone()).or_default().push(at);
                     }
-                } else {
-                    by_job.insert(job.clone(), vec![at]);
+                    if windows.is_empty() {
+                        pending.remove(job);
+                    }
                 }
             }
             // 只排除 sample_matches 必然不匹配的時間或位址。協定和 job 時窗仍由原判定核對。
@@ -1677,6 +1694,7 @@ pub fn job_egress_verdict_with_services(
         connection,
         host_events,
         crate::config::CONTAINER_JUDGMENT_UID.0,
+        [(job, window)],
     )?;
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
     Ok(EgressEvidence::new(
@@ -1705,6 +1723,7 @@ pub fn gate_egress_verdict_with_services(
         connection,
         host_events,
         crate::config::CONTAINER_JUDGMENT_UID.0,
+        [],
     )?;
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
     let proxy_events = thala_store::facts::load_judgment_proxy_events(connection)?;
@@ -1737,7 +1756,7 @@ pub fn container_egress_verdict_with_services(
     job_windows: &[(JobRef, u64, u64)],
     service_uids: &BTreeSet<u32>,
 ) -> Result<Vec<EgressVerdict>, StoreError> {
-    let samples = EgressSamples::load(connection, host_events, judgment_uid)?;
+    let samples = EgressSamples::load(connection, host_events, judgment_uid, [])?;
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
     Ok(EgressEvidence::new(
         &samples,
@@ -2125,6 +2144,57 @@ mod tests {
     }
 
     #[test]
+    fn sample_presence_matches_all_rows_for_every_requested_window() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto, socket_state,
+                observed_unix_ms, remote_addr, uid, local_addr);
+             INSERT INTO egress_samples VALUES
+             (1, 'job', 1, 'tcp', 'ESTABLISHED', 999, 'other', 24100, NULL),
+             (2, 'job', 1, 'tcp', 'ESTABLISHED', 3100, 'other', 24100, NULL),
+             (3, 'job', 2, 'tcp', 'ESTABLISHED', 1000, 'other', 24101, NULL),
+             (4, 'job', 1, 'tcp', 'ESTABLISHED', 2000, 'other', 24100, NULL),
+             (5, 'job', 1, 'tcp', 'ESTABLISHED', 2001, 'other', 24100, NULL);",
+        ).unwrap();
+        let job = JobRef {
+            job: "job".into(),
+            attempt: 1,
+        };
+        let windows = [
+            (1000, 2000),
+            (2000, 3000),
+            (3100, 3100),
+            (1000, 1000),
+            (3000, 2999),
+        ];
+        let events = [host_event(1000), host_event(2000), host_event(3100)];
+        let all = thala_store::facts::load_egress_samples(&db).unwrap();
+        let selected =
+            EgressSamples::load(&db, &events, 31_001, windows.map(|w| (&job, w))).unwrap();
+        // 同一筆取樣可以證明兩個重疊時窗，其他 attempt 不得補位。
+        assert_eq!(selected.by_job[&job], [3100, 2000]);
+        let hosts = BTreeSet::new();
+        let services = BTreeSet::new();
+        let evidence = EgressEvidence::new(&selected, &[], &events, &[], &hosts, &services);
+        for window in windows {
+            assert_eq!(
+                evidence.job_verdict(&job, window, &hosts, &hosts),
+                thala_domain::trial::egress_verdict(
+                    &job,
+                    window,
+                    &all,
+                    &events,
+                    &hosts,
+                    &hosts,
+                    &[],
+                    &hosts
+                ),
+                "{window:?}"
+            );
+        }
+    }
+
+    #[test]
     fn sample_selection_preserves_presence_legacy_and_unmatched_service_evidence() {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(
@@ -2144,7 +2214,8 @@ mod tests {
             attempt: 1,
         };
         let events = [host_event(10_000)];
-        let selected = EgressSamples::load(&connection, &events, 31_001).unwrap();
+        let selected =
+            EgressSamples::load(&connection, &events, 31_001, [(&job, (0, 20_000))]).unwrap();
         let all = thala_store::facts::load_egress_samples(&connection).unwrap();
         assert_eq!(
             selected.records.iter().collect::<Vec<_>>(),
@@ -2182,13 +2253,14 @@ mod tests {
         );
         // 同時刻的第二個 socket 仍有獨立的歸屬，只有 job 是否曾取樣的判斷能共用。
         connection.execute("INSERT INTO egress_samples VALUES (8, 'job', 1, 'tcp', 'ESTABLISHED', 10000, '203.0.113.9:443', 24100, '172.17.0.2:40000')", []).unwrap();
-        let multiple = EgressSamples::load(&connection, &events, 31_001).unwrap();
+        let multiple =
+            EgressSamples::load(&connection, &events, 31_001, [(&job, (0, 20_000))]).unwrap();
         assert_eq!(multiple.by_job[&job], [10_000]);
         assert_eq!(multiple.records.len(), selected.records.len() + 1);
         assert_eq!(multiple.records.last().unwrap().job.as_ref(), Some(&job));
         // 即使位址不可能匹配事件，也須先拒收無效時間。
         connection.execute("INSERT INTO egress_samples VALUES (9, NULL, NULL, 'tcp', 'ESTABLISHED', -1, 'unrelated', 0, 'other')", []).unwrap();
-        assert!(EgressSamples::load(&connection, &events, 31_001).is_err());
+        assert!(EgressSamples::load(&connection, &events, 31_001, [(&job, (0, 20_000))]).is_err());
     }
 
     #[test]
@@ -2205,8 +2277,11 @@ mod tests {
              (5, NULL, NULL, 'udp', 'other', 10000, 'unrelated', NULL, NULL);",
         ).unwrap();
         let events = [host_event(10_000)];
-        let selected = EgressSamples::load(&db, &events, 31_001).unwrap();
         let all = thala_store::facts::load_egress_samples(&db).unwrap();
+        let windows = all
+            .iter()
+            .filter_map(|s| s.job.as_ref().map(|job| (job, (0, 20_000))));
+        let selected = EgressSamples::load(&db, &events, 31_001, windows).unwrap();
         assert_eq!(selected.records, all[1..=2]);
         assert!(selected.records[0].job.is_none());
         assert_eq!(selected.records[1].proto, "tcp6");
@@ -2225,7 +2300,7 @@ mod tests {
             [12001]
         );
         assert_eq!(all[4].uid, None);
-        assert!(EgressSamples::load(&db, &[], 31_001)
+        assert!(EgressSamples::load(&db, &[], 31_001, [])
             .unwrap()
             .records
             .is_empty());

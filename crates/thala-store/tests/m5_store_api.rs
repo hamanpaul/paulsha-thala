@@ -1849,6 +1849,54 @@ fn x8_shadow_audit_lists_coverage_and_disagreement() {
 }
 
 #[test]
+fn shadow_input_scans_keep_order_limit_and_column_error_priority() {
+    let (conn, facts, _) = seeded_m3(2);
+    let expected: Vec<_> = (0..2)
+        .map(|i| {
+            let input = shadow_input(
+                &facts.claim.id,
+                i,
+                serde_json::json!({"value": "測試".repeat(8192)}),
+            );
+            write::record_shadow_input(&conn, &input).unwrap().unwrap()
+        })
+        .collect();
+    // 分別破壞第一筆內容和第二筆欄位型別。暫存表不動原有的 append-only 觸發器。
+    conn.execute_batch(
+        "CREATE TEMP TABLE judgment_shadow_inputs AS
+            SELECT * FROM main.judgment_shadow_inputs ORDER BY recorded_seq DESC;",
+    )
+    .unwrap();
+    let all = || facts::load_shadow_inputs(&conn);
+    let pending = |limit| facts::load_unconverged_shadow_inputs(&conn, "jev", limit);
+    assert_eq!(all().unwrap(), expected);
+    assert_eq!(pending(1).unwrap(), expected[..1]);
+    assert!(pending(0).unwrap().is_empty());
+    conn.execute(
+        "UPDATE temp.judgment_shadow_inputs SET actual_json = '{' WHERE shadow_id=?1",
+        [&expected[0].id],
+    )
+    .unwrap();
+    assert!(matches!(all(), Err(StoreError::Json(_))));
+    conn.execute(
+        "UPDATE temp.judgment_shadow_inputs SET recorded_unix = 'invalid' WHERE shadow_id=?1",
+        [&expected[1].id],
+    )
+    .unwrap();
+    assert!(matches!(pending(1), Err(StoreError::Json(_))));
+    for result in [all(), pending(2)] {
+        assert!(matches!(
+            result,
+            Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(
+                8,
+                _,
+                _
+            )))
+        ));
+    }
+}
+
+#[test]
 fn m5_jpv10_worker_restart_no_duplicate_attempts() {
     use thala_domain::judgment_provider::JudgmentCallOutcomeKind as Outcome;
     let (conn, facts, _) = seeded_m3(2);

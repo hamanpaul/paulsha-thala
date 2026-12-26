@@ -1256,37 +1256,6 @@ fn event_owner<'a>(
     }
 }
 
-/// 事件與某個 job 的關係。
-#[derive(PartialEq, Eq)]
-enum Attribution {
-    /// 由此 job 持有：依此 job 的白名單判定。
-    Own,
-    /// 沒有明確 owner：記到時窗內所有 active job，依各 harness 白名單聯集判定（R64）。
-    Unowned,
-    /// 不在時窗內，或由其他 job／服務 UID 持有。
-    Other,
-}
-
-fn attribute(
-    job: &JobRef,
-    event: &EgressHostEventRecord,
-    owner: EventOwner<'_>,
-    provider_hosts: &BTreeSet<String>,
-) -> Attribution {
-    match owner {
-        EventOwner::Job(owner) if owner == job => Attribution::Own,
-        EventOwner::Job(_) => Attribution::Other,
-        // provider 名稱的事件即使由服務 UID 持有，仍須對到放行代理事件（§9.3(6)，涵蓋冒用端點）。
-        EventOwner::Service
-            if event_host(event).is_some_and(|host| provider_hosts.contains(host)) =>
-        {
-            Attribution::Unowned
-        }
-        EventOwner::Service => Attribution::Other,
-        EventOwner::Unowned => Attribution::Unowned,
-    }
-}
-
 /// 是否有 job 的租約 UID 持有此事件的 socket（不限時窗；距事件不超過一個取樣週期）。
 fn held_by_job(event: &EgressHostEventRecord, samples: &SampleIndex<'_>) -> bool {
     samples.matching(event, (0, u64::MAX)).any(|sample| {
@@ -1545,6 +1514,84 @@ struct JobEvent<'a> {
     union_allows: bool,
 }
 
+const JOB_EVENT_WORK: usize = 500_000;
+
+#[derive(Default)]
+struct JobEventIndex<'a> {
+    owned: BTreeMap<&'a JobRef, Vec<usize>>,
+    // (事件位置、上一次等效事件的位置加一)，第一次出現時第二欄為零。
+    shared: Vec<(usize, usize)>,
+    // 相同事件的最大位置差。首次出現時，自開頭起算。
+    max_gap: usize,
+}
+
+impl JobEventIndex<'_> {
+    fn indices<'a>(
+        &'a self,
+        job: &JobRef,
+        range: std::ops::Range<usize>,
+        interior: impl Fn(usize) -> bool + 'a,
+    ) -> impl Iterator<Item = usize> + 'a {
+        // 時間有序時，若 i >= 起點 + max_gap，則前一筆位置 >= i - max_gap >= 起點。
+        let shared_end = range.end.min(range.start.saturating_add(self.max_gap));
+        let start = self.shared.partition_point(|&(i, _)| i < range.start);
+        let mut shared = self.shared[start..]
+            .iter()
+            .take_while(move |&&(i, _)| i < shared_end)
+            .filter_map(move |&(i, previous)| {
+                // 只有相鄰兩筆等效事件的完整取樣都在時窗內，才能略過後一筆。
+                (previous <= range.start || !interior(i) || !interior(previous - 1)).then_some(i)
+            })
+            .peekable();
+        let owned = self.owned.get(job).map(Vec::as_slice).unwrap_or_default();
+        let start = owned.partition_point(|&i| i < range.start);
+        let mut owned = owned[start..]
+            .iter()
+            .copied()
+            .take_while(move |&i| i < range.end)
+            .peekable();
+        // 依原序合併，保留同時發生的事件順序。
+        std::iter::from_fn(move || match (shared.peek(), owned.peek()) {
+            (Some(a), Some(b)) if a < b => shared.next(),
+            (_, Some(_)) => owned.next(),
+            _ => shared.next(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventOrder {
+    Ascending,
+    Descending,
+    Mixed,
+}
+
+impl EventOrder {
+    fn range(
+        self,
+        events: &[EgressHostEventRecord],
+        window: (u64, u64),
+        margin: u64,
+    ) -> std::ops::Range<usize> {
+        let before =
+            |e: &EgressHostEventRecord| e.observed_unix_ms.saturating_sub(margin) < window.0;
+        let after =
+            |e: &EgressHostEventRecord| e.observed_unix_ms.saturating_add(margin) > window.1;
+        let (first, end) = match self {
+            Self::Ascending => (
+                events.partition_point(before),
+                events.partition_point(|e| !after(e)),
+            ),
+            Self::Descending => (
+                events.partition_point(after),
+                events.partition_point(|e| !before(e)),
+            ),
+            Self::Mixed => return 0..events.len(),
+        };
+        first..end.max(first)
+    }
+}
+
 /// 同一份 SQLite snapshot 的外連證據。樣本、解析與 host 名稱只組合一次，
 /// 每個 job 仍各自套用它的時窗、白名單與 UID 歸屬規則。
 pub(crate) struct EgressEvidence<'a> {
@@ -1554,9 +1601,10 @@ pub(crate) struct EgressEvidence<'a> {
     resolutions: BTreeMap<&'a JobRef, &'a EgressResolutionRecord>,
     union: HarnessUnion,
     events: Vec<EgressHostEventRecord>,
-    chronological: bool,
+    order: EventOrder,
     daemon_dns_times: Vec<u64>,
     job_events: OnceLock<Vec<Option<JobEvent<'a>>>>,
+    job_event_index: OnceLock<JobEventIndex<'a>>,
     proxy_evidence: &'a JudgmentProxyFacts,
     provider_hosts: &'a BTreeSet<String>,
     service_uids: &'a BTreeSet<u32>,
@@ -1590,9 +1638,20 @@ impl<'a> EgressEvidence<'a> {
             resolutions: resolutions.iter().map(|r| (&r.job, r)).collect(),
             union,
             job_events: OnceLock::new(),
-            chronological: events
+            job_event_index: OnceLock::new(),
+            order: if events
                 .windows(2)
-                .all(|w| w[0].observed_unix_ms <= w[1].observed_unix_ms),
+                .all(|w| w[0].observed_unix_ms <= w[1].observed_unix_ms)
+            {
+                EventOrder::Ascending
+            } else if events
+                .windows(2)
+                .all(|w| w[0].observed_unix_ms >= w[1].observed_unix_ms)
+            {
+                EventOrder::Descending
+            } else {
+                EventOrder::Mixed
+            },
             events,
             daemon_dns_times,
             proxy_evidence,
@@ -1628,7 +1687,7 @@ impl<'a> EgressEvidence<'a> {
             window.and_then(|w| self.resolved_verdict(job, harness, w))
         };
         // 工作量小時直接計算，不為少量事件建立執行緒。
-        let work = jobs.len().saturating_mul(self.events.len()) / 500_000;
+        let work = jobs.len().saturating_mul(self.events.len()) / JOB_EVENT_WORK;
         let limit = work.min(jobs.len() / 16).min(16);
         if limit < 2 {
             return jobs.map(resolve).collect();
@@ -1663,10 +1722,56 @@ impl<'a> EgressEvidence<'a> {
         })
     }
 
-    fn job_events(
-        &self,
+    fn job_event_owner(&self, event: &EgressHostEventRecord, window: (u64, u64)) -> EventOwner<'a> {
+        match event_owner(event, &self.index, window, self.service_uids) {
+            // provider 名稱即使由服務 UID 持有，仍須對到放行代理事件（§9.3(6)，涵蓋冒用端點）。
+            EventOwner::Service
+                if event_host(event).is_some_and(|host| self.provider_hosts.contains(host)) =>
+            {
+                EventOwner::Unowned
+            }
+            owner => owner,
+        }
+    }
+
+    fn index_job_events(&self, facts: &[Option<JobEvent<'a>>]) -> JobEventIndex<'a> {
+        let mut index = JobEventIndex::default();
+        let mut last = BTreeMap::new();
+        for (i, fact) in facts.iter().enumerate() {
+            let Some(fact) = fact else { continue };
+            let previous = match fact.owner {
+                EventOwner::Unowned => {
+                    // 所有 job 都放行的事件只需證明有 host 證據。其餘事件須比對
+                    // 相同位址、主機名及代理決定，才能共用時窗內首次出現的判定。
+                    let event = &self.events[i];
+                    let key = (!fact.union_allows && fact.proxy != Some(true))
+                        .then(|| (event.remote_addr.as_str(), event_host(event), fact.proxy));
+                    last.insert(key, i + 1).unwrap_or(0)
+                }
+                // 亂序時邊界可能落在任何位置，全部保留給每個 job 重新判斷歸屬。
+                _ if self.order == EventOrder::Mixed => 0,
+                EventOwner::Job(owner) => {
+                    index.owned.entry(owner).or_default().push(i);
+                    continue;
+                }
+                EventOwner::Service => continue,
+            };
+            index.max_gap = index.max_gap.max(i + 1 - previous);
+            index.shared.push((i, previous));
+        }
+
+        if self.order == EventOrder::Mixed {
+            // 亂序時前一筆可能在時窗外，不能靠間距截斷。
+            index.max_gap = facts.len();
+        }
+        index
+    }
+
+    fn job_events<'b>(
+        &'b self,
+        job: &'b JobRef,
         window: (u64, u64),
-    ) -> impl Iterator<Item = (JobEvent<'a>, &EgressHostEventRecord)> {
+    ) -> impl Iterator<Item = (JobEvent<'a>, &'b EgressHostEventRecord)> {
         // 只算容器時不用準備 job 的證據。多個 job 共用一次核對，探針對所有 job 豁免。
         let facts = self.job_events.get_or_init(|| {
             let none = BTreeSet::new();
@@ -1678,7 +1783,7 @@ impl<'a> EgressEvidence<'a> {
                     }
                     let proxy = self.proxy_evidence.allows(event, self.provider_hosts);
                     Some(JobEvent {
-                        owner: event_owner(event, &self.index, (0, u64::MAX), self.service_uids),
+                        owner: self.job_event_owner(event, (0, u64::MAX)),
                         proxy,
                         union_allows: proxy.is_none()
                             && self.union.allows(event, self.provider_hosts, &none),
@@ -1686,32 +1791,47 @@ impl<'a> EgressEvidence<'a> {
                 })
                 .collect()
         });
-        // 不重排事件。時間遞增時只走時窗內的區段，時鐘倒退仍依原始順序逐筆檢查。
-        let range = if self.chronological {
-            let first = self
-                .events
-                .partition_point(|e| e.observed_unix_ms < window.0);
-            let end = self
-                .events
-                .partition_point(|e| e.observed_unix_ms <= window.1);
-            first..end.max(first)
+        let range = self.order.range(&self.events, window, 0);
+        // 時窗兩側可能截掉取樣而改變歸屬。只有完整涵蓋取樣的區段才可略過其他 job 的事件。
+        let middle = if range.len() < 64
+            || self.resolutions.len() < 16
+            || self.resolutions.len().saturating_mul(self.events.len()) < JOB_EVENT_WORK
+        {
+            range.end..range.end
         } else {
-            0..self.events.len()
+            let inner = self
+                .order
+                .range(&self.events[range.clone()], window, SAMPLE_PERIOD_MS);
+            range.start + inner.start..range.start + inner.end
         };
-        self.events[range.clone()]
-            .iter()
-            .zip(&facts[range])
-            .filter_map(move |(event, cached)| {
-                let mut fact = (*cached)?;
+        let interior = move |at: u64| {
+            window.0 <= at.saturating_sub(SAMPLE_PERIOD_MS)
+                && at.saturating_add(SAMPLE_PERIOD_MS) <= window.1
+        };
+        let covered = move |i: usize| {
+            self.order != EventOrder::Mixed || interior(self.events[i].observed_unix_ms)
+        };
+        let end = middle.end;
+        let index = (!middle.is_empty()).then(|| {
+            self.job_event_index
+                .get_or_init(|| self.index_job_events(facts))
+        });
+        (range.start..middle.start)
+            .chain(
+                index
+                    .into_iter()
+                    .flat_map(move |index| index.indices(job, middle.clone(), covered)),
+            )
+            .chain(end..range.end)
+            .filter_map(move |i| {
+                let event = &self.events[i];
                 let at = event.observed_unix_ms;
-                if !self.chronological && !(window.0..=window.1).contains(&at) {
+                if self.order == EventOrder::Mixed && !(window.0..=window.1).contains(&at) {
                     return None;
                 }
-                // 貼近任一邊界的事件需重新排除時窗外的樣本。
-                if window.0 > at.saturating_sub(SAMPLE_PERIOD_MS)
-                    || window.1 < at.saturating_add(SAMPLE_PERIOD_MS)
-                {
-                    fact.owner = event_owner(event, &self.index, window, self.service_uids);
+                let mut fact = facts[i]?;
+                if !interior(at) {
+                    fact.owner = self.job_event_owner(event, window);
                 }
                 Some((fact, event))
             })
@@ -1724,13 +1844,14 @@ impl<'a> EgressEvidence<'a> {
         window: (u64, u64),
         allowlist: Option<(&BTreeSet<String>, &BTreeSet<String>)>,
     ) -> EgressVerdict {
-        let events = self.job_events(window).filter_map(|(fact, event)| {
-            let attribution = attribute(job, event, fact.owner, self.provider_hosts);
-            if attribution == Attribution::Other {
-                return None;
-            }
+        let events = self.job_events(job, window).filter_map(|(fact, event)| {
+            let unowned = match fact.owner {
+                EventOwner::Job(owner) if job == owner => false,
+                EventOwner::Unowned => true,
+                EventOwner::Job(_) | EventOwner::Service => return None,
+            };
             let allowed = fact.proxy.unwrap_or_else(|| {
-                (attribution == Attribution::Unowned && fact.union_allows)
+                (unowned && fact.union_allows)
                     || allowlist.is_some_and(|(hosts, ips)| match event_host(event) {
                         Some(host) => hosts.contains(host),
                         None => ips.contains(address_ip(&event.remote_addr)),
@@ -2615,7 +2736,149 @@ mod tests {
     }
 
     #[test]
+    fn indexed_job_events_match_full_scans_at_both_window_edges() {
+        let job = |attempt| JobRef {
+            job: "job".into(),
+            attempt,
+        };
+        let resolutions: Vec<_> = (1..=512)
+            .map(|i| EgressResolutionRecord {
+                job: job(i),
+                harness: HarnessKind::Claude,
+                hosts: BTreeSet::from(["allowed.example".into()]),
+                ips: BTreeSet::new(),
+                unresolved: Vec::new(),
+                recorded_unix: 0,
+                recorded_seq: Seq(1),
+            })
+            .collect();
+        let proxy = JudgmentProxyFacts::default();
+        let providers = BTreeSet::from(["provider.example".into()]);
+        let services = BTreeSet::from([23_014]);
+        let max = u64::MAX;
+        let times = [0, 1, 2_000, 4_000, 10_000, 14_000, 20_000, max - 1, max];
+        let mut samples = EgressSamples {
+            by_job: BTreeMap::from([(job(1), times.to_vec()), (job(2), times.to_vec())]),
+            records: Vec::new(),
+            judgment_uid: 23_013,
+            container_window: (0, max),
+        };
+        let mut events = Vec::new();
+        for at in times {
+            for i in 0..128 {
+                let mut event = host_event(at);
+                let kind = if at == 20_000 { 5 } else { i % 6 };
+                event.remote_addr = format!("203.0.113.{kind}:443");
+                event.sni = Some(match kind {
+                    2 => "provider.example".into(),
+                    5 => "allowed.example".into(),
+                    _ => format!("blocked-{kind}.example"),
+                });
+                if i < 6 && kind < 4 {
+                    let sample = EgressSampleRecord {
+                        job: (kind < 2).then(|| job(kind + 1)),
+                        proto: event.proto.clone(),
+                        socket_state: "ESTABLISHED".into(),
+                        observed_unix_ms: at,
+                        remote_addr: event.remote_addr.clone(),
+                        uid: Some(if kind < 2 { 24_100 + kind } else { 23_014 }),
+                        local_addr: Some(event.container_addr.clone()),
+                    };
+                    // 同一 socket 在時窗外有另一個持有者，截斷時須重新決定歸屬。
+                    if kind == 0 && (at == 1 || at == 10_000 || at == max - 1) {
+                        samples.records.push(EgressSampleRecord {
+                            job: Some(job(2)),
+                            observed_unix_ms: if at == max - 1 {
+                                max
+                            } else {
+                                at.saturating_sub(2_000)
+                            },
+                            ..sample.clone()
+                        });
+                    }
+                    samples.records.push(sample);
+                }
+                events.push(event);
+            }
+        }
+        for order in [
+            EventOrder::Ascending,
+            EventOrder::Descending,
+            EventOrder::Mixed,
+        ] {
+            match order {
+                EventOrder::Ascending => {}
+                EventOrder::Descending => events.reverse(),
+                EventOrder::Mixed => events.swap(0, 700),
+            }
+            let indexed = EgressEvidence::new(
+                &samples,
+                &resolutions,
+                events.as_slice().into(),
+                &proxy,
+                &providers,
+                &services,
+            );
+            // 同一白名單聯集，要求另一份證據逐筆依原序核對時窗。
+            let mut scan = EgressEvidence::new(
+                &samples,
+                &resolutions[..3],
+                events.as_slice().into(),
+                &proxy,
+                &providers,
+                &services,
+            );
+            scan.order = EventOrder::Mixed;
+            assert!(indexed.order == order);
+            if order != EventOrder::Mixed {
+                // 小時窗先直接執行，同一份證據在後續大時窗才需要索引。
+                let window = (16_000, 17_000);
+                assert_eq!(
+                    indexed.job_verdict(&job(1), window, None),
+                    scan.job_verdict(&job(1), window, None)
+                );
+                assert!(indexed.job_event_index.get().is_none());
+            }
+            for window in [
+                (0, max),
+                (1, max - 1),
+                (0, 0),
+                (2_000, 14_000),
+                (8_000, 12_000),
+                (8_001, 12_000),
+                (17_000, 23_000),
+                (max, max),
+                (1, 0),
+                (2, 19_999),
+                (12_000, max - 1),
+                (16_000, 17_000),
+            ] {
+                for attempt in 1..=3 {
+                    for list in [None, Some((&resolutions[0].hosts, &resolutions[0].ips))] {
+                        assert_eq!(
+                            indexed.job_verdict(&job(attempt), window, list),
+                            scan.job_verdict(&job(attempt), window, list),
+                            "attempt {attempt}, {window:?}",
+                        );
+                    }
+                }
+            }
+            let index = indexed.job_event_index.get().unwrap();
+            assert!(scan.job_event_index.get().is_none());
+            if order != EventOrder::Mixed {
+                assert_eq!(index.owned.len(), 2);
+                assert!(index.max_gap < events.len());
+                assert!(index.shared.iter().any(|&(_, previous)| previous > 0));
+            }
+        }
+    }
+
+    #[test]
     fn job_events_preserve_order_ties_and_empty_windows() {
+        let job = JobRef {
+            job: "j".into(),
+            attempt: 1,
+        };
         let proxy_evidence = JudgmentProxyFacts::default();
         let samples = EgressSamples {
             by_job: BTreeMap::new(),
@@ -2637,7 +2900,7 @@ mod tests {
             );
             for window in [(0, 0), (2, 2), (2, 3), (3, 1), (4, u64::MAX), (0, u64::MAX)] {
                 let actual: Vec<_> = evidence
-                    .job_events(window)
+                    .job_events(&job, window)
                     .map(|(_, event)| event)
                     .collect();
                 let expected: Vec<_> = events
@@ -2752,7 +3015,7 @@ mod tests {
                 (8_001, 12_000),
                 (10_000, 10_000),
             ] {
-                let owner = evidence.job_events(window).next().unwrap().0.owner;
+                let owner = evidence.job_events(&job, window).next().unwrap().0.owner;
                 if window.0 <= 8_000 || window.1 >= 12_000 {
                     assert!(matches!(owner, EventOwner::Unowned));
                 } else {

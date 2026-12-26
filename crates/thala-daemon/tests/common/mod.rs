@@ -4,6 +4,8 @@ pub mod cli;
 pub mod core_loop;
 pub mod daemon;
 pub mod discovery;
+#[cfg(unix)]
+pub mod executable;
 pub mod harvest;
 mod isolated;
 pub mod launch;

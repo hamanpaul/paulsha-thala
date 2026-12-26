@@ -13,7 +13,6 @@ use super::StopLineProcessTree;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -345,8 +344,7 @@ impl Iso7 {
             ));
         }
         script.push_str(&format!("  *) {} ;;\nesac\n", default.body()));
-        fs::write(&self.probe, script).unwrap();
-        fs::set_permissions(&self.probe, fs::Permissions::from_mode(0o755)).unwrap();
+        common::executable::write_script(&self.probe, &script);
     }
 
     /// 與 daemon 每輪相同的順序：先 rediscover Ready 準備，再 launch。回傳本輪的行程內 doctor。

@@ -3635,6 +3635,10 @@ print(shm)
             command
                 .env_clear()
                 .envs(&config.inherited_env)
+                // 收取交易提交後，Core 可能立刻派送下一次重試，搶走唯一的 UID。
+                // 在原本要結束 Core 的交接點暫停，讓下一個 claim 驗證租約重用。
+                .env("THALA_TEST_PAUSE_AT", "core_harvest_after_commit")
+                .env("THALA_TEST_PAUSE_DIR", &config.paths.state_dir)
                 .args([
                     "--config",
                     config_path.to_str().unwrap(),

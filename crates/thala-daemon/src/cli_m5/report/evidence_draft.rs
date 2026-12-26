@@ -258,6 +258,8 @@ pub(super) fn run(
         &tx,
         &events,
         config.egress_judgment_uid(),
+        (window[0], window[1]),
+        &proxy_events,
         jobs.iter().filter_map(TrialJob::egress_window),
     )
     .map_err(store)?;
@@ -270,27 +272,30 @@ pub(super) fn run(
         &provider_hosts,
         &service_uids,
     );
-    let mut rows = Vec::new();
+    let verdicts = evidence.resolved_verdicts(jobs.iter().map(|job| {
+        (
+            &job.job,
+            job.agent_model.harness.as_str(),
+            job.window_ms.map(|[start, end]| (start, end)),
+        )
+    }));
+    let mut rows = Vec::with_capacity(jobs.len());
     let mut windows = Vec::new();
     let mut windowless = Vec::new();
-    for job in &jobs {
-        let verdict = if let Some([start, stop]) = job.window_ms {
+    for (job, verdict) in jobs.iter().zip(verdicts) {
+        if let Some([start, stop]) = job.window_ms {
             windows.push((job.job.clone(), start, stop));
-            evidence
-                .resolved_verdict(&job.job, &job.agent_model.harness, (start, stop))
-                .unwrap_or(EgressVerdict::NoHostEvidence)
         } else {
             windowless.push(format!("{}@{}", job.job.job, job.job.attempt));
-            EgressVerdict::NoHostEvidence
-        };
+        }
         rows.push(JobEgressEvidence {
             agent_model: job.agent_model.clone(),
             job: job.job.clone(),
             window_ms: job.window_ms.unwrap_or([0, 0]),
-            verdict,
+            verdict: verdict.unwrap_or(EgressVerdict::NoHostEvidence),
         });
     }
-    let mut container = evidence.container_verdict((window[0], window[1]), &daemon_hosts, &windows);
+    let mut container = evidence.container_verdict(&daemon_hosts, &windows);
     if container.is_empty() {
         container.push(EgressVerdict::Clean);
     }

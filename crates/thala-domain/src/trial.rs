@@ -518,10 +518,17 @@ pub fn egress_history_blocks(records: &[&EgressVerdictRecord]) -> bool {
 }
 
 /// 時間落在放行代理事件的 `[opened−slack, closed+slack]`。
+fn allowed_proxy_window(proxy: &JudgmentProxyEventRecord, slack_ms: u64) -> Option<(u64, u64)> {
+    proxy.refusal.is_none().then(|| {
+        (
+            proxy.opened_unix_ms.saturating_sub(slack_ms),
+            proxy.closed_unix_ms.saturating_add(slack_ms),
+        )
+    })
+}
+
 fn during_allowed_proxy(at: u64, proxy: &JudgmentProxyEventRecord, slack_ms: u64) -> bool {
-    proxy.refusal.is_none()
-        && at >= proxy.opened_unix_ms.saturating_sub(slack_ms)
-        && at <= proxy.closed_unix_ms.saturating_add(slack_ms)
+    allowed_proxy_window(proxy, slack_ms).is_some_and(|window| within(at, window))
 }
 
 /// 代理的上游 socket：container_addr＝放行代理事件的 upstream_local_addr，時間 ±500ms（§9.3(6)）。
@@ -564,23 +571,21 @@ pub fn judgment_proxy_traffic(
     proxy_events: &[JudgmentProxyEventRecord],
     provider_hosts: &BTreeSet<String>,
 ) -> bool {
-    match event_host(event) {
-        Some(host) if provider_hosts.contains(host) => proxied(event, proxy_events),
-        Some(_) => false,
-        None => upstream_matched(event, proxy_events),
-    }
+    proxy_egress_allowed(event, proxy_events, provider_hosts) == Some(true)
 }
 
-/// 代理 UID 解析 JEV 主機時的 DNS socket（遠端埠 53）：取樣時間取整秒、每 2 秒一次，
-/// 落在放行代理事件 ±2000ms 內即屬代理（實作期修訂 F4(a)；實測最早比代理事件開始早 987ms）。
-fn proxy_lookup_sample(
-    sample: &EgressSampleRecord,
+/// 同一個 host 事件對各個 job 的代理規則相同。Some 表示已由代理證據決定，
+/// None 才需要套用該 job 或無主事件的白名單。
+pub fn proxy_egress_allowed(
+    event: &EgressHostEventRecord,
     proxy_events: &[JudgmentProxyEventRecord],
-) -> bool {
-    address_port(&sample.remote_addr) == Some(53)
-        && proxy_events
-            .iter()
-            .any(|proxy| during_allowed_proxy(sample.observed_unix_ms, proxy, 2_000))
+    provider_hosts: &BTreeSet<String>,
+) -> Option<bool> {
+    match event_host(event) {
+        Some(host) if provider_hosts.contains(host) => Some(proxied(event, proxy_events)),
+        None if upstream_matched(event, proxy_events) => Some(true),
+        _ => None,
+    }
 }
 
 /// 樣本遠端位址的分類（"ip:port"／"[v6]:port"；IPv4-mapped 視同 IPv4）。
@@ -613,9 +618,42 @@ fn within(at: u64, window: (u64, u64)) -> bool {
     at >= window.0 && at <= window.1
 }
 
-fn push_unique(values: &mut Vec<String>, value: &str) {
-    if !values.iter().any(|existing| existing == value) {
-        values.push(value.to_owned());
+// 保留第一次出現的順序。只以借用的字串查重，避免每遇到新位址就重掃整份清單。
+#[derive(Default)]
+struct Distinct<'a> {
+    seen: BTreeSet<&'a str>,
+    values: Vec<String>,
+}
+
+impl<'a> Distinct<'a> {
+    fn push(&mut self, value: &'a str) {
+        if self.seen.insert(value) {
+            self.values.push(value.to_owned());
+        }
+    }
+}
+
+/// job 與 gate 對已判定違規的 host 事件使用相同的揭露順序。
+pub fn job_egress_violations<'a>(
+    job: &JobRef,
+    violations: impl Iterator<Item = &'a EgressHostEventRecord>,
+) -> EgressVerdict {
+    let mut remote_addrs = Distinct::default();
+    let mut hosts = Distinct::default();
+    for event in violations {
+        remote_addrs.push(&event.remote_addr);
+        if let Some(host) = event_host(event) {
+            hosts.push(host);
+        }
+    }
+    if remote_addrs.values.is_empty() {
+        EgressVerdict::Clean
+    } else {
+        EgressVerdict::Violation {
+            job: Some(job.clone()),
+            remote_addrs: remote_addrs.values,
+            hosts: hosts.values,
+        }
     }
 }
 
@@ -664,21 +702,20 @@ pub fn egress_verdict_with(
             .iter()
             .filter_map(|sample| Some((sample.job.as_ref()?, sample.observed_unix_ms))),
         host_events.iter().enumerate(),
-        proxy_events,
-        provider_hosts,
-        allowed,
+        |index, event| {
+            proxy_egress_allowed(event, proxy_events, provider_hosts)
+                .unwrap_or_else(|| allowed(index, event))
+        },
     )
 }
 
-/// 以借用的事件及其歸屬直接判定，避免每個 job 複製位址與主機名。一般呼叫者用原始索引，
-/// daemon 可隨事件傳入自己的歸屬判定。provider 與代理規則仍由本函式統一核對。
+/// 以借用的事件及其歸屬直接判定。呼叫端先依 [`proxy_egress_allowed`] 判斷代理流量，
+/// 尚未決定的事件再套用白名單。先檢查證據完整性，違規仍依第一次出現順序揭露。
 pub fn egress_verdict_with_attribution<'a, 'b, T>(
     job: &JobRef,
     window: (u64, u64),
     mut samples: impl Iterator<Item = (&'b JobRef, u64)>,
     host_events: impl Iterator<Item = (T, &'a EgressHostEventRecord)>,
-    proxy_events: &[JudgmentProxyEventRecord],
-    provider_hosts: &BTreeSet<String>,
     allowed: impl Fn(T, &EgressHostEventRecord) -> bool,
 ) -> EgressVerdict {
     let mut events = host_events
@@ -690,39 +727,59 @@ pub fn egress_verdict_with_attribution<'a, 'b, T>(
     if !samples.any(|(owner, at)| owner == job && within(at, window)) {
         return EgressVerdict::NoSamples;
     }
-    let mut remote_addrs = Vec::new();
-    let mut hosts = Vec::new();
-    for (index, event) in events {
-        let host = event_host(event);
-        let allowed = match host {
-            Some(host) if provider_hosts.contains(host) => proxied(event, proxy_events),
-            Some(_) => allowed(index, event),
-            None => upstream_matched(event, proxy_events) || allowed(index, event),
-        };
-        if !allowed {
-            push_unique(&mut remote_addrs, &event.remote_addr);
-            if let Some(host) = host {
-                push_unique(&mut hosts, host);
-            }
-        }
-    }
-    if remote_addrs.is_empty() {
-        EgressVerdict::Clean
-    } else {
-        EgressVerdict::Violation {
-            job: Some(job.clone()),
-            remote_addrs,
-            hosts,
-        }
-    }
+    job_egress_violations(
+        job,
+        events.filter_map(|(index, event)| (!allowed(index, event)).then_some(event)),
+    )
 }
 
 /// 固定服務 UID `judgment-proxy`（§3、§10.6）：容器內 CONNECT 代理的對外 socket 擁有者。
 const JUDGMENT_PROXY_UID: u32 = 23_014;
 
-/// 無論能否對到 host 事件，這兩個 UID 的樣本都須進行容器層判定。
-pub fn judgment_egress_sample(sample: &EgressSampleRecord, judgment_uid: u32) -> bool {
-    sample.uid == Some(judgment_uid) || sample.uid == Some(JUDGMENT_PROXY_UID)
+/// 從同一份代理證據判斷須揭露的容器取樣。先按放行時窗的起點排序，
+/// 每個位置記錄截至該處最晚的終點，以涵蓋交疊、包含與亂序的時窗。
+pub fn judgment_egress_filter(
+    judgment_uid: u32,
+    proxy_events: &[JudgmentProxyEventRecord],
+) -> impl Fn(&EgressSampleRecord) -> bool + '_ {
+    let upstreams: BTreeSet<&str> = proxy_events
+        .iter()
+        .filter(|proxy| proxy.refusal.is_none())
+        .filter_map(|proxy| proxy.upstream_remote_addr.as_deref())
+        .collect();
+    // 代理 UID 解析 JEV 主機時的 DNS socket（遠端埠 53）：每 2 秒取樣一次，
+    // 落在放行代理事件 ±2000ms 內即屬代理（實作期修訂 F4(a)）。
+    let mut dns: Vec<_> = proxy_events
+        .iter()
+        .filter_map(|proxy| allowed_proxy_window(proxy, 2_000))
+        .collect();
+    dns.sort_unstable();
+    let mut latest = 0;
+    for (_, end) in &mut dns {
+        latest = latest.max(*end);
+        *end = latest;
+    }
+    move |sample| {
+        let judgment = sample.uid == Some(judgment_uid);
+        if (!judgment && sample.uid != Some(JUDGMENT_PROXY_UID))
+            || remote_class(&sample.remote_addr) != RemoteClass::External
+            || docker_probe_sample(sample)
+        {
+            return false;
+        }
+        if judgment {
+            return true;
+        }
+        if upstreams.contains(sample.remote_addr.as_str()) {
+            return false;
+        }
+        if address_port(&sample.remote_addr) != Some(53) {
+            return true;
+        }
+        let at = sample.observed_unix_ms;
+        let pos = dns.partition_point(|&(start, _)| start <= at);
+        pos == 0 || dns[pos - 1].1 < at
+    }
 }
 
 /// 容器層（daemon 主體）外連判定，涵蓋試跑全期。
@@ -770,16 +827,16 @@ pub fn container_egress_verdict_with(
         .filter(|event| within(event.observed_unix_ms, window))
         .peekable();
     let no_events = events.peek().is_none();
-    let mut bypass_addrs = Vec::new();
-    let mut bypass_hosts = Vec::new();
-    let mut remote_addrs = Vec::new();
-    let mut hosts = Vec::new();
+    let mut bypass_addrs = Distinct::default();
+    let mut bypass_hosts = Distinct::default();
+    let mut remote_addrs = Distinct::default();
+    let mut hosts = Distinct::default();
     for event in events {
         let host = event_host(event);
         if let Some(host) = host.filter(|host| provider_hosts.contains(*host)) {
             if !proxied(event, proxy_events) {
-                push_unique(&mut bypass_addrs, &event.container_addr);
-                push_unique(&mut bypass_hosts, host);
+                bypass_addrs.push(&event.container_addr);
+                bypass_hosts.push(host);
             }
             continue;
         }
@@ -796,57 +853,41 @@ pub fn container_egress_verdict_with(
         {
             continue;
         }
-        push_unique(&mut remote_addrs, &event.remote_addr);
+        remote_addrs.push(&event.remote_addr);
         if let Some(host) = host {
-            push_unique(&mut hosts, host);
+            hosts.push(host);
         }
     }
     // 容器內取樣器（§9.3 第 6 點、§10.6）：judgment UID 只能連 loopback 的代理，非 loopback → 繞過代理；
     // 代理 UID 只能連放行代理事件的 upstream_remote_addr（api.typesafe.ai 解析出的位址），其餘 → 容器層違規。
     // 樣本沒有容器端位址，繞過時以遠端位址記入 local_addrs。其他 UID（job、forge）由 egress_verdict 判定。
     // R83：daemon docker 探針的樣本不是 /proc/net 取樣，不參與這裡的 UID 判定。
-    let upstreams: BTreeSet<&str> = proxy_events
+    let disclose = judgment_egress_filter(judgment_uid, proxy_events);
+    for sample in samples
         .iter()
-        .filter(|proxy| proxy.refusal.is_none())
-        .filter_map(|proxy| proxy.upstream_remote_addr.as_deref())
-        .collect();
-    for sample in samples.iter().filter(|sample| {
-        within(sample.observed_unix_ms, window)
-            && judgment_egress_sample(sample, judgment_uid)
-            && !docker_probe_sample(sample)
-    }) {
-        let class = remote_class(&sample.remote_addr);
-        if class != RemoteClass::External {
-            continue;
-        }
-        match sample.uid {
-            Some(uid) if uid == judgment_uid => {
-                push_unique(&mut bypass_addrs, &sample.remote_addr);
-            }
-            Some(JUDGMENT_PROXY_UID)
-                if !upstreams.contains(sample.remote_addr.as_str())
-                    && !proxy_lookup_sample(sample, proxy_events) =>
-            {
-                push_unique(&mut remote_addrs, &sample.remote_addr);
-            }
-            _ => {}
+        .filter(|sample| within(sample.observed_unix_ms, window) && disclose(sample))
+    {
+        if sample.uid == Some(judgment_uid) {
+            bypass_addrs.push(&sample.remote_addr);
+        } else {
+            remote_addrs.push(&sample.remote_addr);
         }
     }
     let mut verdicts = Vec::new();
     if no_events {
         verdicts.push(EgressVerdict::NoHostEvidence);
     }
-    if !bypass_addrs.is_empty() {
+    if !bypass_addrs.values.is_empty() {
         verdicts.push(EgressVerdict::JudgmentProxyBypass {
-            local_addrs: bypass_addrs,
-            hosts: bypass_hosts,
+            local_addrs: bypass_addrs.values,
+            hosts: bypass_hosts.values,
         });
     }
-    if !remote_addrs.is_empty() {
+    if !remote_addrs.values.is_empty() {
         verdicts.push(EgressVerdict::Violation {
             job: None,
-            remote_addrs,
-            hosts,
+            remote_addrs: remote_addrs.values,
+            hosts: hosts.values,
         });
     }
     verdicts
@@ -1361,6 +1402,44 @@ mod tests {
             container_run(&[], &[], &[]),
             vec![EgressVerdict::NoHostEvidence]
         );
+    }
+
+    #[test]
+    fn proxy_dns_matches_inclusive_overlapping_windows_and_excludes_refusals() {
+        let mut refused = proxy_event("refused", 25_000, 31_000);
+        refused.refusal =
+            Some(crate::judgment_provider::JudgmentProxyRefusalReason::HostNotAllowed);
+        let proxies = [
+            proxy_event("inner", 9_000, 11_000),
+            proxy_event("late", u64::MAX - 1, u64::MAX),
+            refused,
+            proxy_event("early", 1, 2),
+            proxy_event("outer", 8_000, 20_000),
+        ];
+        let disclose = judgment_egress_filter(31_001, &proxies);
+        for at in [
+            0,
+            2_002,
+            2_003,
+            5_999,
+            6_000,
+            12_999,
+            13_001,
+            22_000,
+            22_001,
+            26_000,
+            u64::MAX - 2_002,
+            u64::MAX - 2_001,
+            u64::MAX,
+        ] {
+            let sample = uid_sample(JUDGMENT_PROXY_UID, at, "192.0.2.1:53");
+            let allowed = proxies.iter().any(|p| during_allowed_proxy(at, p, 2_000));
+            assert_eq!(disclose(&sample), !allowed, "{at}");
+            // UID 若重合，與原始判斷相同，優先視為判斷直接對外連線。
+            assert!(judgment_egress_filter(JUDGMENT_PROXY_UID, &proxies)(
+                &sample
+            ));
+        }
     }
 
     #[test]

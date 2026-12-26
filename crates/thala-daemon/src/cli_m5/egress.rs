@@ -279,6 +279,8 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         &tx,
         &input.events,
         config.egress_judgment_uid(),
+        container_window,
+        &proxy_events,
         jobs.iter()
             .filter_map(|(job, _, window)| window.map(|w| (job, w))),
     )
@@ -291,13 +293,12 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         &provider_hosts,
         &service_uids,
     );
-    for (job, harness, trusted_window) in jobs {
-        let resolved = trusted_window.and_then(|window| {
-            evidence
-                .resolved_verdict(&job, &harness, window)
-                .map(|verdict| (window, verdict))
-        });
-        let Some(((start, end), verdict)) = resolved else {
+    let verdicts = evidence.resolved_verdicts(
+        jobs.iter()
+            .map(|(job, harness, window)| (job, harness.as_str(), *window)),
+    );
+    for ((job, _, trusted_window), verdict) in jobs.into_iter().zip(verdicts) {
+        let Some(((start, end), verdict)) = trusted_window.zip(verdict) else {
             // 缺可信時窗或 launch 白名單紀錄：逐 job 標 NoHostEvidence，繼續其餘 job。
             report.jobs.push(JobVerdict {
                 egress_suspect: was_suspect(&job),
@@ -314,7 +315,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
             verdict,
         });
     }
-    report.container = evidence.container_verdict(container_window, &daemon_hosts, &windows);
+    report.container = evidence.container_verdict(&daemon_hosts, &windows);
     if report.container.is_empty() {
         report.container.push(EgressVerdict::Clean);
     }

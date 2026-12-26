@@ -8,8 +8,8 @@ use crate::closure::{Closure, DoneRecord};
 use crate::decision::DecisionKind;
 use crate::digest::Digest;
 use crate::evidence::{
-    evidence_admissible, evidence_applicability, Applicability, Evidence, EvidenceProducer,
-    EvidenceSubject, EvidenceVerdict, FindingDisposition, NotApplicableReason,
+    evidence_admissible_with_results, evidence_applicability, Applicability, Evidence,
+    EvidenceProducer, EvidenceSubject, EvidenceVerdict, FindingDisposition, NotApplicableReason,
 };
 use crate::facts::ClaimFacts;
 use crate::gate::{gate_self_modification, Gate, GateIdentity};
@@ -45,6 +45,7 @@ use crate::snapshot::{SnapshotBody, SnapshotKind};
 use crate::spec::VerificationKind;
 use crate::workflow::{ComparisonSchedule, KindParams, WorkflowKind};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "plan_review.rs"]
@@ -2262,14 +2263,17 @@ pub fn derive_next_step(
     }
 
     let live_tip = git.tip(&facts.claim.repo, &facts.claim.target_branch);
-    let mut current_facts = facts.clone();
-    current_facts.merge_queue.current_tip = live_tip.clone();
+    // tip 與授權通常已是最新。只有本輪需要覆寫時才複製整份資料。
+    let mut current_facts = Cow::Borrowed(facts);
+    if facts.merge_queue.current_tip != live_tip {
+        current_facts.to_mut().merge_queue.current_tip = live_tip.clone();
+    }
     let reconciled = reconcile(&current_facts, git);
     // 合併完成後的結案推導只認 plan 已釘選的 gate：合併後才進入受管分支的新 ship-required gate
     // 或已釘選 gate 的新 revision，不得讓已合併的 claim 變成 PlanInvalid（見 docs/gate-change-approval.md）。
     // facts-only 的畫面投影（evaluate_criteria_for_progress）另以收據事實套用同一規則。
     if merge_completed_for_claim(&current_facts, &reconciled) {
-        retain_pinned_gates(&mut current_facts);
+        retain_pinned_gates(current_facts.to_mut());
     }
     let definitions = check_definitions(&current_facts, &reconciled, Some(git));
     let (criteria, mut diagnostics) =
@@ -2303,14 +2307,14 @@ pub fn derive_next_step(
     if !facts.unresolved_isolation_incidents.is_empty() {
         return isolation_incident_blocked(facts, reconciled, definitions, criteria, diagnostics);
     }
-    let mut effective_facts = current_facts.clone();
+    let mut effective_facts = Cow::Borrowed(current_facts.as_ref());
     if facts.authorization_latest_version > facts.claim.authorization_version {
         if let Some(latest) = facts
             .latest_authorization
             .as_ref()
             .filter(|authorization| authorization.version == facts.authorization_latest_version)
         {
-            effective_facts.authorization = latest.clone();
+            effective_facts.to_mut().authorization = latest.clone();
             diagnostics.push(Diagnostic::ResourcePolicy(
                 "latest authorization applied to stage authorization and resource scheduling"
                     .into(),
@@ -2335,16 +2339,14 @@ pub fn derive_next_step(
     diagnostics.extend(producer_diagnostics);
     let authorized =
         apply_authorization(&effective_facts, &reconciled, producers.clone(), judgment);
-    diagnostics.extend(authorized.diagnostics.clone());
-    let scheduled = schedule_resources(&effective_facts, authorized.kept.clone());
-    diagnostics.extend(scheduled.diagnostics.clone());
+    let mut scheduled = schedule_resources(&effective_facts, authorized.kept.clone());
     let selection_traces = selection_traces_for(&effective_facts, &authorized, &scheduled);
-    let mut removed = authorized.removed.clone();
-    removed.extend(scheduled.removed.clone());
-    let mut judgments = producer_judgments
-        .into_iter()
-        .chain(authorized.judgments.clone())
-        .collect::<Vec<_>>();
+    diagnostics.extend(authorized.diagnostics);
+    diagnostics.append(&mut scheduled.diagnostics);
+    let mut removed = authorized.removed;
+    removed.append(&mut scheduled.removed);
+    let mut judgments = producer_judgments;
+    judgments.extend(authorized.judgments);
     judgments.sort_by(|left, right| left.id.cmp(&right.id));
     judgments.dedup_by(|left, right| left.id == right.id);
 
@@ -2381,25 +2383,16 @@ pub fn derive_next_step(
     let trace = DerivationTrace {
         reconciled,
         definitions,
-        criteria: criteria.clone(),
+        criteria,
         producers,
-        authorized: authorized.kept.clone(),
-        removed: removed.clone(),
+        authorized: authorized.kept,
+        removed,
         scheduled: trace_scheduled,
         judgments,
         queue_event,
         derived_approval,
     };
-    let reconciled_for_produce = trace.reconciled.clone();
-    let mut derivation = produce(
-        &current_facts,
-        &reconciled_for_produce,
-        &criteria,
-        scheduled,
-        removed,
-        diagnostics,
-        trace,
-    );
+    let mut derivation = produce(&current_facts, scheduled, diagnostics, trace);
     if let Derivation::Continue(step) = &mut derivation {
         step.selection_traces = selection_traces;
     }
@@ -2740,10 +2733,15 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     });
     let mut jobs = facts.jobs.iter().collect::<Vec<_>>();
     jobs.sort_by(|left, right| left.r#ref.cmp(&right.r#ref));
+    // 穩定排序後取同一 job 與 attempt 的第一筆，與原輸入順序一致。
+    let find_job = |id: &JobRef| {
+        let i = jobs.partition_point(|job| &job.r#ref < id);
+        jobs.get(i).copied().filter(|job| &job.r#ref == id)
+    };
     let mut applied_results = Vec::new();
     let mut history_only = Vec::new();
     for result in results {
-        let Some(job) = jobs.iter().find(|job| job.r#ref == result.binding.job) else {
+        let Some(job) = find_job(&result.binding.job) else {
             history_only.push((result.binding.job.clone(), vec![BindingMismatch::JobId]));
             continue;
         };
@@ -2844,11 +2842,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
                     .isolation_retried_attempts
                     .contains(&result.binding.job))
             {
-                if let Some(job) = facts
-                    .jobs
-                    .iter()
-                    .find(|job| job.r#ref == result.binding.job)
-                {
+                if let Some(job) = find_job(&result.binding.job) {
                     if retry_counted_jobs.insert(job.r#ref.clone()) {
                         *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
                     }
@@ -2857,7 +2851,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         }
     }
     for job_ref in &contract_violation_jobs {
-        if let Some(job) = jobs.iter().find(|job| &job.r#ref == job_ref) {
+        if let Some(job) = find_job(job_ref) {
             if retry_counted_jobs.insert(job.r#ref.clone()) {
                 *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
             }
@@ -2880,7 +2874,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         .cloned()
         .collect::<BTreeSet<_>>();
     for job_ref in candidate_not_retained_jobs {
-        if let Some(job) = facts.jobs.iter().find(|job| job.r#ref == job_ref) {
+        if let Some(job) = find_job(&job_ref) {
             if retry_counted_jobs.insert(job.r#ref.clone()) {
                 *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
             }
@@ -3131,51 +3125,57 @@ fn pending_result_evidence_admissibility(
 ) -> (BTreeSet<EvidenceId>, Vec<Diagnostic>) {
     let mut inadmissible = BTreeSet::new();
     let mut diagnostics = Vec::new();
-    for evidence in &facts.evidence {
-        if !evidence.accepted {
-            continue;
+    if (facts.pending_results.is_empty() && reconciled.history_only.is_empty())
+        || !facts.evidence.iter().any(|item| item.accepted)
+    {
+        return (inadmissible, diagnostics);
+    }
+    let history = reconciled
+        .history_only
+        .iter()
+        .map(|(job, _)| job)
+        .collect::<BTreeSet<_>>();
+    // 每個 job 和 attempt 只配對一次。保留第一個同名 job 及結果原序，
+    // 讓同一來源的多筆 evidence 共用檢查結果，不複製 payload。
+    let mut pending = BTreeMap::new();
+    for item in &facts.evidence {
+        if item.accepted && !history.contains(&item.origin) {
+            pending.insert(&item.origin, (None, None));
         }
-        if reconciled
-            .history_only
-            .iter()
-            .any(|(job, _)| job == &evidence.origin)
-        {
-            inadmissible.insert(evidence.id.clone());
-            continue;
+    }
+    for job in &facts.jobs {
+        if let Some((origin, _)) = pending.get_mut(&job.r#ref) {
+            origin.get_or_insert(job);
         }
-        let matching_results = facts
-            .pending_results
-            .iter()
-            .filter(|result| result.binding.job == evidence.origin)
-            .cloned()
-            .collect::<Vec<_>>();
-        if matching_results.is_empty() {
-            continue;
-        }
-        let Some(origin) = facts.jobs.iter().find(|job| job.r#ref == evidence.origin) else {
-            inadmissible.insert(evidence.id.clone());
-            diagnostics.push(Diagnostic::NonApplicableEvidence {
-                evidence: evidence.id.clone(),
-                reason: NotApplicableReason::NotAccepted,
-            });
+    }
+    for result in &facts.pending_results {
+        let Some((job, results)) = pending.get_mut(&result.binding.job) else {
             continue;
         };
-        let result_acceptance = matching_results
-            .into_iter()
-            .map(|result| {
-                let acceptance = accept_job_result(origin, &result);
-                (result, acceptance)
-            })
-            .collect::<Vec<_>>();
-        if evidence_admissible(
-            evidence,
-            origin,
-            &result_acceptance,
-            &facts.gates,
-            &facts.candidates,
-        )
-        .is_err()
-        {
+        // 有結果但缺少 job 時要拒絕。沒有本輪結果的 evidence 則保留原判斷。
+        let matching = results.get_or_insert_with(Vec::new);
+        if let Some(job) = job {
+            matching.push((result, accept_job_result(job, result)));
+        }
+    }
+    for evidence in facts.evidence.iter().filter(|item| item.accepted) {
+        if history.contains(&evidence.origin) {
+            inadmissible.insert(evidence.id.clone());
+            continue;
+        }
+        let Some((job, Some(matching))) = pending.get(&evidence.origin) else {
+            continue;
+        };
+        if !job.is_some_and(|origin| {
+            evidence_admissible_with_results(
+                evidence,
+                origin,
+                matching,
+                &facts.gates,
+                &facts.candidates,
+            )
+            .is_ok()
+        }) {
             inadmissible.insert(evidence.id.clone());
             diagnostics.push(Diagnostic::NonApplicableEvidence {
                 evidence: evidence.id.clone(),
@@ -3216,6 +3216,40 @@ fn criterion_subject(
     }
 }
 
+// 依輸入原序列出每項驗收標準已接受的 evidence。同 ID 的標準仍先取第一筆。
+// gate 變更核准會查看全部已接受資料，是否可用於驗收則另依本輪結果判斷。
+fn accepted_by_criterion(
+    facts: &ClaimFacts,
+) -> BTreeMap<&AcceptanceCriterionId, (&crate::spec::AcceptanceCriterion, Vec<&Evidence>)> {
+    let mut by_id = BTreeMap::new();
+    for criterion in &facts.spec.acceptance_criteria {
+        by_id
+            .entry(&criterion.id)
+            .or_insert((criterion, Vec::new()));
+    }
+    for item in facts.evidence.iter().filter(|item| item.accepted) {
+        for id in &item.criteria {
+            if let Some((_, evidence)) = by_id.get_mut(id) {
+                evidence.push(item);
+            }
+        }
+    }
+    by_id
+}
+
+fn usable_for_criterion(item: &Evidence, inadmissible: &BTreeSet<EvidenceId>) -> bool {
+    // pending_result_evidence_admissibility 已排除所有 HistoryOnly 的來源，
+    // 包含模型或 BuildId 不符的 attempt。
+    !inadmissible.contains(&item.id)
+        && !matches!(
+            (&item.subject, &item.verdict),
+            (
+                EvidenceSubject::Plan { .. } | EvidenceSubject::CandidatePair { .. },
+                _
+            ) | (_, EvidenceVerdict::Preferred { .. })
+        )
+}
+
 fn reviewer_evidence_for_current_criterion<'a>(
     facts: &'a ClaimFacts,
     reconciled: &Reconciled,
@@ -3242,7 +3276,11 @@ fn reviewer_evidence_for_current_criterion<'a>(
         &subject,
         &current_surfaces,
         &pins,
-        inadmissible,
+        facts.evidence.iter().filter(|item| {
+            item.accepted
+                && item.criteria.contains(&criterion.id)
+                && usable_for_criterion(item, inadmissible)
+        }),
     )
 }
 
@@ -3289,7 +3327,17 @@ fn evaluate_criteria_with_diagnostics(
             diagnostics,
         );
     }
-    let mut evaluations = Vec::new();
+    // 同一輪的驗收標準只會引用本輪的 candidate 或 ship candidate。
+    // 依實際使用各計算一次，避免為每項標準重新計算整份 spec 的摘要。
+    let mut candidate_surfaces = None;
+    let mut ship_surfaces = None;
+    let pins = plan
+        .gate_pins
+        .iter()
+        .map(GatePin::identity)
+        .collect::<Vec<_>>();
+    let accepted = accepted_by_criterion(facts);
+    let mut evaluations = Vec::with_capacity(facts.spec.acceptance_criteria.len());
     for criterion in &facts.spec.acceptance_criteria {
         match &criterion.verification {
             VerificationKind::GitSnapshot { kind } => {
@@ -3314,8 +3362,6 @@ fn evaluate_criteria_with_diagnostics(
             VerificationKind::MachineGate { .. } | VerificationKind::Review { .. } => {}
         }
 
-        let mapping = plan.acceptance_mapping.get(&criterion.id);
-        let integration = is_integration_criterion(facts, mapping, &criterion.id);
         let Some(subject) = criterion_subject(facts, reconciled, criterion) else {
             evaluations.push(AcceptanceCriterionEvaluation {
                 id: criterion.id.clone(),
@@ -3323,80 +3369,36 @@ fn evaluate_criteria_with_diagnostics(
             });
             continue;
         };
-        let current_surfaces = subject_surfaces(facts, reconciled, &subject);
-        let pins = plan
-            .gate_pins
-            .iter()
-            .map(|pin| pin.identity())
-            .collect::<Vec<_>>();
-        // c2-lint: contract-match
-        let mut applicable = if matches!(criterion.verification, VerificationKind::Review { .. }) {
-            reviewer_evidence_for_criterion(
-                facts,
-                criterion,
-                &subject,
-                &current_surfaces,
-                &pins,
-                &inadmissible_pending_evidence,
-            )
+        let integration = matches!(subject, EvidenceSubject::ShipCandidate(_));
+        let current_surfaces = if integration {
+            &mut ship_surfaces
         } else {
-            Vec::new()
-        };
-        let mut seen_evidence = facts
-            .evidence
+            &mut candidate_surfaces
+        }
+        .get_or_insert_with(|| subject_surfaces(facts, reconciled, &subject));
+        let mut seen_evidence = accepted[&criterion.id]
+            .1
             .iter()
-            .filter(|evidence| {
-                evidence.accepted
-                    && !inadmissible_pending_evidence.contains(&evidence.id)
-                    && evidence.criteria.contains(&criterion.id)
-                    && !reconciled.history_only.iter().any(|(job, mismatches)| {
-                        job == &evidence.origin
-                            && (mismatches.contains(&BindingMismatch::AgentModel)
-                                || mismatches.contains(&BindingMismatch::BuildId))
-                    })
-                    && !matches!(
-                        (&evidence.subject, &evidence.verdict),
-                        (
-                            EvidenceSubject::CandidatePair { .. },
-                            EvidenceVerdict::Preferred { .. }
-                        ) | (EvidenceSubject::Plan { .. }, _)
-                            | (EvidenceSubject::CandidatePair { .. }, _)
-                            | (_, EvidenceVerdict::Preferred { .. })
-                    )
-            })
+            .copied()
+            .filter(|item| usable_for_criterion(item, &inadmissible_pending_evidence))
             .collect::<Vec<_>>();
+        let mut applicable = reviewer_evidence_for_criterion(
+            facts,
+            criterion,
+            &subject,
+            current_surfaces,
+            &pins,
+            seen_evidence.iter().copied(),
+        );
+        // 審查已按原順序篩選。診斷仍依時間順序核對，沿用 ID 相同即視為已納入的規則。
+        let reviewer_ids = applicable
+            .iter()
+            .map(|&item| &item.id)
+            .collect::<BTreeSet<_>>();
         let order = evidence_order(facts, &seen_evidence);
         seen_evidence.sort_by_cached_key(|evidence| order(evidence));
         for evidence in seen_evidence {
-            // c2-lint: contract-match
-            if matches!(criterion.verification, VerificationKind::Review { .. }) {
-                if !applicable
-                    .iter()
-                    .any(|applicable| applicable.id == evidence.id)
-                {
-                    let applicability_subject = if LINEAGE_REUSE
-                        && !integration
-                        && evidence.subject != subject
-                        && evidence_subject_is_lineage_ancestor(facts, &subject, &evidence.subject)
-                    {
-                        &evidence.subject
-                    } else {
-                        &subject
-                    };
-                    let reason = match evidence_applicability(
-                        evidence,
-                        applicability_subject,
-                        &current_surfaces,
-                        &pins,
-                    ) {
-                        Applicability::NotApplicable(reason) => reason,
-                        Applicability::Applicable => NotApplicableReason::SubjectMismatch,
-                    };
-                    diagnostics.push(Diagnostic::NonApplicableEvidence {
-                        evidence: evidence.id.clone(),
-                        reason,
-                    });
-                }
+            if reviewer_ids.contains(&evidence.id) {
                 continue;
             }
             let applicability_subject = if LINEAGE_REUSE
@@ -3409,17 +3411,14 @@ fn evaluate_criteria_with_diagnostics(
                 &subject
             };
             let applicability =
-                evidence_applicability(evidence, applicability_subject, &current_surfaces, &pins);
+                evidence_applicability(evidence, applicability_subject, current_surfaces, &pins);
             let contract_matches = match (&criterion.verification, evidence.producer) {
                 (VerificationKind::MachineGate { gate }, EvidenceProducer::Gate { identity }) => {
                     plan.gate_pins
                         .iter()
-                        .any(|pin| &pin.gate == gate && pin.identity() == identity)
+                        .zip(&pins)
+                        .any(|(pin, key)| &pin.gate == gate && *key == identity)
                 }
-                (
-                    VerificationKind::Review { independence }, // c2-lint: contract-match
-                    EvidenceProducer::Reviewer { .. },
-                ) => review_is_independent(facts, applicability_subject, evidence, *independence),
                 _ => false,
             };
             if applicability == Applicability::Applicable && contract_matches {
@@ -3435,19 +3434,16 @@ fn evaluate_criteria_with_diagnostics(
                 });
             }
         }
-        let mut usable = Vec::new();
-        for evidence in applicable {
-            if matches!(evidence.producer, EvidenceProducer::Gate { .. }) {
-                if let Some(diagnostic) =
-                    gate_implementation_diagnostic_for(facts, &evidence.subject, evidence, &subject)
-                {
-                    diagnostics.push(diagnostic);
-                    continue;
-                }
+        applicable.retain(|evidence| {
+            if let Some(diagnostic) =
+                gate_implementation_diagnostic_for(facts, &evidence.subject, evidence, &subject)
+            {
+                diagnostics.push(diagnostic);
+                return false;
             }
-            usable.push(evidence);
-        }
-        let latest = latest_criterion_evidence(facts, Some(criterion), &usable);
+            true
+        });
+        let latest = latest_criterion_evidence(facts, Some(criterion), &applicable);
         let required_reviews = match (&facts.workflow.kind, &facts.workflow.params) {
             (
                 WorkflowKind::CrossValidation,
@@ -3566,29 +3562,14 @@ fn reviewer_evidence_for_criterion<'a>(
     subject: &EvidenceSubject,
     current_surfaces: &SubjectSurfaces,
     pins: &[GateIdentity],
-    inadmissible: &BTreeSet<EvidenceId>,
+    evidence: impl Iterator<Item = &'a Evidence>,
 ) -> Vec<&'a Evidence> {
     let VerificationKind::Review { independence } = &criterion.verification else {
         return Vec::new();
     };
-    facts
-        .evidence
-        .iter()
+    evidence
         .filter(|evidence| {
-            if !evidence.accepted
-                || inadmissible.contains(&evidence.id)
-                || !evidence.criteria.contains(&criterion.id)
-                || !matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-                || matches!(
-                    (&evidence.subject, &evidence.verdict),
-                    (
-                        EvidenceSubject::CandidatePair { .. },
-                        EvidenceVerdict::Preferred { .. }
-                    ) | (EvidenceSubject::Plan { .. }, _)
-                        | (EvidenceSubject::CandidatePair { .. }, _)
-                        | (_, EvidenceVerdict::Preferred { .. })
-                )
-            {
+            if !matches!(evidence.producer, EvidenceProducer::Reviewer { .. }) {
                 return false;
             }
             let applicability_subject = if LINEAGE_REUSE
@@ -4269,56 +4250,29 @@ fn gate_change_needs_approval(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
     criterion: &crate::spec::AcceptanceCriterion,
-    verdict: &CriterionVerdict,
+    integration: bool,
+    surfaces: &mut Option<SubjectSurfaces>,
+    pins: &[GateIdentity],
+    accepted: &[&Evidence],
 ) -> Option<(crate::ids::GateId, CandidateId)> {
-    if matches!(
-        verdict,
-        CriterionVerdict::Satisfied { .. } | CriterionVerdict::Unknown(_)
-    ) {
-        return None;
-    }
     let VerificationKind::MachineGate { gate } = &criterion.verification else {
         return None;
     };
-    let mapped = facts.plan.as_ref()?.acceptance_mapping.get(&criterion.id);
-    let integration = is_integration_criterion(facts, mapped, &criterion.id);
     let subject = if integration {
         EvidenceSubject::ShipCandidate(reconciled.active_ship.as_ref()?.id.clone())
     } else {
         EvidenceSubject::Candidate(reconciled.current_source.as_ref()?.clone())
     };
-    let candidate = match &subject {
-        EvidenceSubject::Candidate(candidate) => candidate.clone(),
-        EvidenceSubject::ShipCandidate(ship) => facts
-            .ship_candidates
-            .iter()
-            .find(|item| &item.id == ship)?
-            .source
-            .clone(),
-        EvidenceSubject::Spec(_)
-        | EvidenceSubject::CandidatePair { .. }
-        | EvidenceSubject::Plan { .. } => return None,
-    };
-    let pin = facts
+    let candidate = subject_source_candidate(facts, &subject)?;
+    let (_, &identity) = facts
         .plan
         .as_ref()?
         .gate_pins
         .iter()
-        .find(|pin| &pin.gate == gate)?;
-    let identity = pin.identity();
-    let current_surfaces = subject_surfaces(facts, reconciled, &subject);
-    let pins = facts
-        .plan
-        .as_ref()?
-        .gate_pins
-        .iter()
-        .map(GatePin::identity)
-        .collect::<Vec<_>>();
-    let touched = facts.evidence.iter().any(|evidence| {
-        if !evidence.accepted
-            || !evidence.criteria.contains(&criterion.id)
-            || evidence.producer != (EvidenceProducer::Gate { identity })
-        {
+        .zip(pins)
+        .find(|(pin, _)| &pin.gate == gate)?;
+    let touched = accepted.iter().copied().any(|evidence| {
+        if evidence.producer != (EvidenceProducer::Gate { identity }) {
             return false;
         }
         let applicability_subject = if LINEAGE_REUSE
@@ -4330,7 +4284,9 @@ fn gate_change_needs_approval(
         } else {
             &subject
         };
-        evidence_applicability(evidence, applicability_subject, &current_surfaces, &pins)
+        let current_surfaces =
+            surfaces.get_or_insert_with(|| subject_surfaces(facts, reconciled, &subject));
+        evidence_applicability(evidence, applicability_subject, current_surfaces, pins)
             == Applicability::Applicable
             && gate_implementation_diagnostic_for(facts, &evidence.subject, evidence, &subject)
                 .is_some()
@@ -4660,18 +4616,18 @@ fn find_producers_inner(
     let mut integration_missing = false;
     let mut integration_failed = false;
     let mut no_candidate_builder_produced = false;
+    let mut candidate_surfaces = None;
+    let mut ship_surfaces = None;
+    let mut pins = None;
+    let mut accepted = None;
     for evaluation in evaluations {
-        let Some(criterion) = facts
-            .spec
-            .acceptance_criteria
-            .iter()
-            .find(|criterion| criterion.id == evaluation.id)
-        else {
-            continue;
-        };
         if matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. }) {
             continue;
         }
+        let by_id = accepted.get_or_insert_with(|| accepted_by_criterion(facts));
+        let Some(&(criterion, ref evidence)) = by_id.get(&evaluation.id) else {
+            continue;
+        };
         let integration = is_integration_criterion(
             facts,
             plan.acceptance_mapping.get(&criterion.id),
@@ -4701,9 +4657,27 @@ fn find_producers_inner(
                 diagnostics,
             );
         }
-        if let Some((gate, candidate)) =
-            gate_change_needs_approval(facts, reconciled, criterion, &evaluation.verdict)
-        {
+        // 與驗收相同，分別重用本輪 candidate 和 ship candidate 的資料。
+        let surfaces = if integration {
+            &mut ship_surfaces
+        } else {
+            &mut candidate_surfaces
+        };
+        let pins = pins.get_or_insert_with(|| {
+            plan.gate_pins
+                .iter()
+                .map(GatePin::identity)
+                .collect::<Vec<_>>()
+        });
+        if let Some((gate, candidate)) = gate_change_needs_approval(
+            facts,
+            reconciled,
+            criterion,
+            integration,
+            surfaces,
+            pins,
+            evidence,
+        ) {
             producers.push(Producer::Ask(Question::ApproveGateChange {
                 gate,
                 candidate,
@@ -6474,19 +6448,17 @@ pub(crate) fn schedule_resources(
     }
 }
 
-pub(crate) fn produce(
+fn produce(
     facts: &ClaimFacts,
-    _reconciled: &Reconciled,
-    evaluations: &[AcceptanceCriterionEvaluation],
     scheduled: Scheduled,
-    removed: Vec<(Producer, BlockedReason)>,
     diagnostics: Vec<Diagnostic>,
     mut trace: DerivationTrace,
 ) -> Derivation {
     let mut actions = Vec::new();
     let mut deferred_candidate_refs = Vec::new();
     let mut close_after_candidate_refs = None;
-    let mut missing_snapshots = evaluations
+    let mut missing_snapshots = trace
+        .criteria
         .iter()
         .filter(|evaluation| matches!(evaluation.verdict, CriterionVerdict::Missing))
         .filter_map(|evaluation| {
@@ -6555,7 +6527,7 @@ pub(crate) fn produce(
         }
     }
     actions.extend(scheduled.waits.into_iter().map(NextAction::Waiting));
-    for (_, reason) in &removed {
+    for (_, reason) in &trace.removed {
         actions.push(NextAction::Blocked {
             reason: reason.clone(),
         });
@@ -6950,16 +6922,6 @@ fn is_integration_criterion(
     mapping: Option<&AcceptanceProducer>,
     criterion: &AcceptanceCriterionId,
 ) -> bool {
-    let gate = match facts
-        .spec
-        .acceptance_criteria
-        .iter()
-        .find(|item| &item.id == criterion)
-        .map(|item| &item.verification)
-    {
-        Some(VerificationKind::MachineGate { gate }) => Some(gate),
-        _ => None,
-    };
     match mapping {
         Some(AcceptanceProducer::Stage(stage_id)) => facts
             .plan
@@ -6973,8 +6935,15 @@ fn is_integration_criterion(
             })
             .and_then(|gate_id| pinned_gate(facts, gate_id))
             .is_some_and(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree)),
-        _ => gate
-            .and_then(|gate_id| pinned_gate(facts, gate_id))
+        _ => facts
+            .spec
+            .acceptance_criteria
+            .iter()
+            .find(|item| &item.id == criterion)
+            .and_then(|item| match &item.verification {
+                VerificationKind::MachineGate { gate } => pinned_gate(facts, gate),
+                _ => None,
+            })
             .is_some_and(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree)),
     }
 }
@@ -10233,7 +10202,8 @@ mod wp5_domain_rule_tests {
     use crate::decision::{Decision, DecisionKind};
     use crate::digest::Digest;
     use crate::evidence::{
-        Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
+        evidence_admissible, Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict,
+        Provenance,
     };
     use crate::gate::Gate;
     use crate::git_operation::GitOperationKind;
@@ -11827,6 +11797,99 @@ mod wp5_domain_rule_tests {
             Some(&second_ship.id),
             "a multi-generation conflict must resume at the nearest unresolved parent ship"
         );
+    }
+
+    #[test]
+    fn criterion_evidence_preserves_subjects_and_review_diagnostic_ids() {
+        let mut facts = development_candidate();
+        let tip = facts.merge_queue.current_tip.clone();
+        ship_candidate_with_gate_passes(&mut facts, &tip, None);
+        let evaluate = |facts: &ClaimFacts| {
+            evaluate_criteria_with_diagnostics(
+                facts,
+                &reconcile_from_facts(facts),
+                &definitions_ok(),
+            )
+        };
+        let (expected, diagnostics) = evaluate(&facts);
+        assert!(diagnostics.is_empty());
+        assert!(expected
+            .iter()
+            .all(|e| matches!(e.verdict, CriterionVerdict::Satisfied { .. })));
+        let reviewer = &facts.evidence[1];
+        let mut duplicate = facts.evidence[0].clone();
+        duplicate.criteria = reviewer.criteria.clone();
+        duplicate.id = reviewer.id.clone();
+        facts.evidence.insert(0, duplicate);
+        assert_eq!(evaluate(&facts), (expected.clone(), Vec::new()));
+        facts.evidence[0].id = EvidenceId::from("unrelated-gate");
+        let (actual, diagnostics) = evaluate(&facts);
+        assert_eq!(actual, expected);
+        assert!(
+            matches!(&diagnostics[..], [Diagnostic::NonApplicableEvidence { evidence, .. }] if evidence == &facts.evidence[0].id)
+        );
+    }
+
+    #[test]
+    fn pending_evidence_keeps_first_job_first_completed_result_and_diagnostic_order() {
+        let mut facts = development_candidate();
+        let mut first = facts.evidence[0].clone();
+        first.id = EvidenceId::from("z");
+        let mut second = first.clone();
+        second.id = EvidenceId::from("a");
+        let mut other_attempt = first.clone();
+        other_attempt.id = EvidenceId::from("another-attempt");
+        other_attempt.origin.attempt += 1;
+        facts.evidence = vec![first.clone(), other_attempt, second.clone()];
+        let mut job = facts.jobs[0].clone();
+        job.r#ref = first.origin.clone();
+        job.persona = first.provenance.persona;
+        job.agent_model = first.provenance.agent_model.clone();
+        job.input.candidate_input = Some(facts.candidates[0].id.clone());
+        job.last_runtime_envelope = Some(crate::job::RuntimeEnvelope {
+            runtime_instance_id: "unit".into(),
+            pid: 1,
+            process_start_time: 1,
+            process_group_id: 1,
+            nonce: "unit".into(),
+        });
+        let result = |seq, exit| JobResult {
+            binding: crate::job::JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: "unit".into(),
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: job.input.expected_build,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(seq),
+            terminal_exit: Some(exit),
+        };
+        facts.pending_results = vec![result(10, 0), result(1, 1)];
+        let mut duplicate = job.clone();
+        duplicate.last_runtime_envelope = None;
+        facts.jobs.extend([job, duplicate]);
+        let check = |facts: &ClaimFacts| {
+            pending_result_evidence_admissibility(facts, &reconcile_from_facts(facts))
+        };
+        assert_eq!(check(&facts), (BTreeSet::new(), Vec::new()));
+        facts.pending_results.reverse();
+        let ids = [first.id, second.id];
+        let expected = ids
+            .iter()
+            .cloned()
+            .map(|evidence| Diagnostic::NonApplicableEvidence {
+                evidence,
+                reason: NotApplicableReason::NotAccepted,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(check(&facts), (BTreeSet::from(ids.clone()), expected));
+        facts.jobs.reverse();
+        assert_eq!(check(&facts), (BTreeSet::from(ids), Vec::new()));
     }
 
     #[test]

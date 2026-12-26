@@ -4532,7 +4532,7 @@ pub fn load_judgment_proxy_events(
 /// 逐列核對同一份代理紀錄。判定外連只保留比對時窗與端點所需的欄位。
 pub fn load_judgment_proxy_evidence(
     connection: &Connection,
-) -> Result<thala_domain::trial::JudgmentProxyEvidence, StoreError> {
+) -> Result<thala_domain::trial::JudgmentProxyFacts, StoreError> {
     collect_judgment_proxy_events(connection)
 }
 

@@ -33,7 +33,7 @@ Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時�
 
 `github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 會等待實際的 60 秒、120 秒退避期限。保留這個案例的行為時，整套測試至少要涵蓋這兩段等待。
 
-容器驗收中，WP4a-1 和 WP8 都會在 Docker bridge 的閘道位址開啟同一個模擬 Docker API 連接埠 2375。依 CI 順序執行這兩組，避免同時占用。WP14 的 F-DR4 在升級後重新派工，已登記且尚未交付的 worktree 可能暫時只有 root 能讀。最終的 `doctor --strict` 在交付後以 Core 身分執行一次。沒有 worktree 的待派 job、其他 attempt 及已刪除的 worktree 不影響這項等待。
+容器驗收中，WP4a-1 和 WP8 都會在 Docker bridge 的閘道位址開啟同一個模擬 Docker API 連接埠 2375。依 CI 順序執行這兩組，避免同時占用。WP8 的 wrapper-dead 案例使用既有的測試暫停點，在 Core 收取提交後、下一次派工前停止 Core，再核對下一個 claim 的 UID。WP14 的 F-DR4 在升級後重新派工，已登記且尚未交付的 worktree 可能暫時只有 root 能讀。最終的 `doctor --strict` 在交付後以 Core 身分執行一次。沒有 worktree 的待派 job、其他 attempt 及已刪除的 worktree 不影響這項等待。
 
 ## 執行檔
 
@@ -83,9 +83,11 @@ done
 
 `trial egress-verdict` 和 `report --evidence-draft` 在同一份 SQLite snapshot 中讀取證據。兩者都按 job 原序收回結果。按 job 數和事件數估計工作量，執行緒上限取可用 CPU 數、16、job 數除以 16 和估計比對次數除以 50 萬的最小值。工作量不足、只有單核或無法建立執行緒時，由原執行緒完成。SQLite 連線、資料庫寫入與輸出只在原執行緒處理。定稿時逐一比對摘要，不保留所有重算的判定。
 
-- 各 job 共用每筆事件的代理證據與白名單聯集。靠近時窗邊界的事件重新核對取樣歸屬。事件時間若有倒退，依輸入順序逐筆篩選。違規位址和主機名稱依第一次出現的順序揭露。
+- 各 job 共用每筆事件的代理證據與白名單聯集。至少 16 筆 job 解析、解析筆數乘事件數達 50 萬，且本次需檢查至少 64 筆事件時，才為可共用的區段建立索引。違規位址和主機名稱依第一次出現的順序揭露。
+- 事件時間遞增或遞減時，依原序合併該 job 持有的事件與無主事件。靠近時窗邊界時，仍逐筆重新判斷歸屬。事件時間亂序時，保留所有可能的持有者，逐一核對時窗。
+- 對所有 job 都放行的無主事件，只需一筆證明有主機證據。其他無主事件須有相同遠端位址、主機名稱和代理判定，且兩筆事件前後的取樣週期均在時窗內，才可省略重複比對。服務 UID 持有的提供者事件仍要核對代理證據。
 - daemon 啟動 job 時的 DNS 解析依完整主機名與正負 5 秒比對。逐列驗證代理事件，按上游位址和目標主機整理放行時窗。代理的上游連線與 DNS 查詢依事件前後各 500 毫秒核對，代理 UID 的 DNS 取樣依放行時窗前後各 2 秒判定。對不到事件的取樣仍逐筆驗證，先核對容器時窗、UID 和代理證據，再保留各位址第一次違規的取樣。
-- 以 `cargo test -p thala-daemon --features test-support --lib trial_sampler::` 驗證 257 筆請求與 8,192 筆事件的批次與逐筆判定，以及時間邊界、遺失證據與亂序。Linux 可在指令前加上 `taskset -c`，分別指定一個與多個可用 CPU。
+- 以 `cargo test -p thala-daemon --features test-support --lib trial_sampler::` 驗證 257 筆請求與 8,192 筆事件的批次與逐筆判定。另用 512 筆解析和 1,152 筆事件，比對索引與逐筆掃描在正序、倒序、亂序、時間上限、零值與取樣被截斷時的結果。Linux 可在指令前加上 `taskset -c`，分別指定一個與多個可用 CPU。
 
 ## 歷史 snapshot
 

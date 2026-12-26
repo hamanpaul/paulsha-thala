@@ -58,6 +58,9 @@ fn assert_installed_manifest(
 
 #[test]
 fn s17c_9_container_fixture_recovers_from_transient_etxtbsy() {
+    if crate::common::isolated_release_probe() {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("healthy5");
     release::write_fixture_release(

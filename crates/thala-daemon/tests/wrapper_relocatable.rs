@@ -2,9 +2,12 @@
 //! 不依賴 `/opt/harness`、`/opt/node` 等固定安裝路徑。只使用暫存目錄與合成工具。
 #![cfg(unix)]
 
+#[path = "common/executable.rs"]
+mod executable;
+
 use std::{
     fs,
-    os::unix::fs::{symlink, PermissionsExt},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -15,21 +18,7 @@ fn repo_root() -> PathBuf {
 
 fn write_exec(path: &Path, body: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    // 不由測試行程持有寫入描述元：其他執行緒此刻 fork 的子行程會暫時繼承它，
-    // 立刻執行時得到 ETXTBSY（#101）。由 /bin/sh 寫出，寫完即關閉。
-    let status = Command::new("/bin/sh")
-        .args([
-            "-c",
-            "umask 077 && printf '%s' \"$2\" > \"$1\"",
-            "write-executable",
-        ])
-        .arg(path)
-        .arg(body)
-        .env_clear()
-        .status()
-        .unwrap();
-    assert!(status.success(), "write executable: {status}");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::write_script(path, body);
 }
 
 /// 在 `prefix` 下建出 `<prefix>/harness`、`<prefix>/node` 並放入三個真 wrapper 與標記工具。

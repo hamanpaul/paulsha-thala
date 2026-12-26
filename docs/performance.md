@@ -17,6 +17,8 @@ unset THALA_TEST_SKIP_WALL_CLOCK
 /usr/bin/time -v bash scripts/gates.sh . test
 ```
 
+測試建置省略 DWARF，開啟 SQLite、store 與 domain 的編譯最佳化。測試斷言、溢位檢查、案例數及逾時條件維持原設定。若要比較預設併發，先執行 `unset RUST_TEST_THREADS`，兩個版本都沿用此環境。
+
 測試 gate 的子行程會遮蔽群組與其他使用者的寫入權限，保留呼叫端更嚴格的 umask。直接執行 Cargo 時，沿用上述的 `umask 022`，讓暫存目錄符合權限案例的前提。
 
 測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單只決定順序。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
@@ -38,6 +40,8 @@ stat -c '%s %n' "$bin"/thala{,-core,-daemon,-init,-installer,-isolation-probe,-j
   | awk '{print; total += $1} END {print total}'
 ```
 
+測試建置的執行檔另外計算。跑完測試 gate 後，以上面同一組檔名和指令量 `target/debug`。不要混入後續不同 feature 或開發建置的結果。兩組各自對照相同 profile 的舊版。
+
 ## 執行時間與峰值記憶體
 
 沿用前面的暫存 HOME。兩版採用同一份 `crates/thala-daemon/examples/measure.rs`，可在舊版的拋棄式工作目錄建完正式執行檔後，將範例複製到相同位置再編譯。用 `/usr/bin/time -v` 記錄行程耗時與最大常駐記憶體（KiB）。固定在同一 CPU 上執行時，可在指令前加上 `taskset -c` 與可用的 CPU 編號。
@@ -45,6 +49,7 @@ stat -c '%s %n' "$bin"/thala{,-core,-daemon,-init,-installer,-isolation-probe,-j
 ```bash
 cargo build --locked --release -p thala-daemon --example measure
 measure="$bin/examples/measure"
+/usr/bin/time -v "$measure" derive > "$work/steps"
 git init -q "$work/repo"
 truncate -s 256M "$work/repo/large"
 git -C "$work/repo" add large
@@ -59,6 +64,7 @@ for mode in prepare prepare-dense; do
 done
 ```
 
+- `derive` 以 testkit 的 scenario A 擴充為 1,024 項驗收標準，保留整合 gate，為其餘標準提供相符的 gate 或審查 evidence。驗證資料後計時推導三次，在計時區間外輸出完整 JSON。以 `cmp` 核對結果。
 - Git 與 doctor 各在單一行程內計時三次，分別讀取 256 MiB 的追蹤檔案及 1,500 個 job 的隔離探針和 worktree 摘要。用 `cmp` 比對兩版輸出。
 - `prepare` 產生 512 個 job、131,072 筆取樣和 2,048 筆事件。`prepare-dense` 產生 128 個 job，每個 job 每輪 16 個 socket，共 1,200 輪、2,457,600 筆取樣和 512 筆事件。範例在計時前建好資料，目錄必須是新的。
 - 每次重跑 CLI 都要用新目錄重新建立資料，避免量到已寫入判定的重送。比對輸入、輸出、錯誤訊息、退出碼和 `egress_verdicts`。依 `verdict_id` 排序，比對除實際寫入時間 `recorded_unix` 以外的所有欄位。兩組預期分別有 513 與 129 筆，包括容器的判定。
@@ -82,3 +88,16 @@ done
 查詢最近結案資料時，先按原來的時間和序號排列列號，再在同一份 SQLite snapshot 逐筆讀取完整資料。計算 JSON 大小時包含跳脫字元、逗號、游標和行尾換行。超過 4 MiB 時只保留能放入回覆的前幾筆，仍檢查原本會讀取的範圍，包含用來判斷下一頁的額外一筆。事件查詢也用相同的 JSON 編碼計算大小。
 
 可用 `cargo test -p thala-daemon --features test-support --test m6_monitor_recent_closures` 核對游標、行長與損壞資料的處理。量測時使用相同的資料庫，分別請求零筆、一般大小和單筆接近 4 MiB 的資料，比對完整回覆及尖峰常駐記憶體。
+
+## 下一步與判斷
+
+推導下一步時，只有 Git 目標、合併後可用的 gate 或授權需要覆寫才複製 claim 的整份資料。對帳保留同一 job 和 attempt 的第一個 job，驗收沿用原輸入中第一個可採用的完成結果。若整組 evidence 缺少任一序號，就採用來源 job 的結果序號或 candidate 接受序號。gate 變更核准仍會查看所有已接受的相關 evidence，驗收則另外排除本輪不可採用的資料。
+
+判斷程序讀取待處理輸入時，先依原序排列列號，在同一份 SQLite snapshot 逐筆驗證資料。即使已找到最早可用輸入，仍會檢查後續資料。沒有可派送的輸入時，逾期判斷也要核對已移除的提供者。
+
+```bash
+cargo test -p thala-domain --lib pending_evidence_keeps
+cargo test -p thala-domain --lib criterion_evidence_preserves
+cargo test -p thala-domain --lib evidence_order_falls_back
+cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_unrelated_call
+```

@@ -88,11 +88,62 @@ fn prepare(root: &Path, many_sockets: bool) {
     fs::write(root.join("input.json"), input.to_string()).unwrap();
 }
 
+fn derive() {
+    use thala_domain::candidate::Surface;
+    use thala_domain::ids::{AcceptanceCriterionId, EvidenceId, Seq};
+    use thala_domain::next_step::derive_next_step;
+    use thala_testkit::builders::{
+        assert_facts_well_formed, facts_git_for_test, ClaimFactsBuilder,
+    };
+    use thala_testkit::judgment_stub::JudgmentStub;
+
+    let mut facts = ClaimFactsBuilder::scenario_a();
+    let plan = facts.plan.as_mut().unwrap();
+    // 沿用範例的 gate、審查和整合標準，擴充前兩種標準及其 evidence。
+    for i in facts.spec.acceptance_criteria.len()..1024 {
+        let mut criterion = facts.spec.acceptance_criteria[i % 2].clone();
+        let mut evidence = facts
+            .evidence
+            .iter()
+            .find(|item| item.criteria.contains(&criterion.id))
+            .unwrap()
+            .clone();
+        let producer = plan.acceptance_mapping[&criterion.id].clone();
+        criterion.id = AcceptanceCriterionId::from(format!("ac-{i:04}"));
+        plan.acceptance_mapping
+            .insert(criterion.id.clone(), producer);
+        evidence.id = EvidenceId::from(format!("ev-{i:04}"));
+        evidence.criteria = [criterion.id.clone()].into();
+        facts.evidence.push(evidence);
+        facts.spec.acceptance_criteria.push(criterion);
+    }
+    let digest = facts.spec.content_digest();
+    for item in &mut facts.evidence {
+        facts.observed_seq = Seq(facts.observed_seq.0 + 1);
+        facts
+            .evidence_seq
+            .insert(item.id.clone(), facts.observed_seq);
+        item.required_surfaces.insert(Surface::Spec, digest);
+    }
+    assert_facts_well_formed(&facts);
+    let git = facts_git_for_test(&facts);
+    let judgment = JudgmentStub::unavailable();
+    for _ in 0..3 {
+        let start = Instant::now();
+        let result = derive_next_step(&facts, &git, &judgment);
+        eprintln!("derive {:?}", start.elapsed());
+        println!("{}", serde_json::to_string(&result).unwrap());
+    }
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let mode = args
         .next()
-        .expect("請指定 prepare、prepare-dense、git 或 doctor");
+        .expect("請指定 prepare、prepare-dense、derive、git 或 doctor");
+    if mode == "derive" {
+        return derive();
+    }
     let path = args.next().expect("請指定測試目錄");
     let path = Path::new(&path);
     if mode == "prepare" || mode == "prepare-dense" {
@@ -119,6 +170,6 @@ fn main() {
             }
         }
     } else {
-        panic!("請指定 prepare、prepare-dense、git 或 doctor");
+        panic!("請指定 prepare、prepare-dense、derive、git 或 doctor");
     }
 }

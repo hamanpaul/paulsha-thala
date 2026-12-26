@@ -754,12 +754,18 @@ docker() {
                 (root / 'builtin-release').chmod(0o755)
 
     def test_f_vol3_build_entry_injects_tree_only_for_clean_worktree(self):
-        build = (Path(__file__).resolve().parents[1] / 'build.sh').read_text()
+        import runpy
+        fixture = runpy.run_path(str(Path(__file__).with_name('image_contract_regressions.py')))
         for dirty, target in ((False, 'ci-release'), (True, 'ci-test'), (True, 'prod')):
             with self.subTest(dirty=dirty, target=target), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                (root / 'build.sh').write_text(build)
-                (root / 'versions.env').write_text((Path(__file__).resolve().parents[1] / 'versions.env').read_text())
+                repo, env = fixture['prepare_build_fixture'](root)
+                (root / 'info').write_text(json.dumps(fixture['build_info']()))
+                if target == 'prod':
+                    # 讓正式建置走到工作目錄檢查，避免因缺少 agy 提早失敗。
+                    agy = root / 'agy'
+                    agy.write_text('fixture')
+                    env['THALA_AGY_FILE'] = str(agy)
                 commands = '''git() {
   case "$*" in
     *status*) printf '%s' "$DIRTY" ;;
@@ -767,20 +773,24 @@ docker() {
     *) printf '%s\\n' "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ;;
   esac
 }
-docker() { printf '%s\\n' "$@" > "$CAPTURE"; }
-export -f git docker
+export -f git
 bash "$BUILD" --target "$TARGET" --tag candidate
 '''
                 result = subprocess.run(['bash', '-c', commands], text=True, capture_output=True,
-                    env={**os.environ, 'THALA_BUILD_SOURCE_TREE': '', 'DIRTY': ' M file' if dirty else '',
-                         'CAPTURE': str(root / 'argv'), 'BUILD': str(root / 'build.sh'), 'TARGET': target})
+                    env=dict(env, DIRTY=' M file' if dirty else '',
+                             BUILD=str(repo / 'docker/build.sh'), TARGET=target))
+                calls = root / 'calls'
                 if dirty and target == 'prod':
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertFalse((root / 'argv').exists())
+                    self.assertFalse(calls.exists())
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     source = 'unknown' if dirty else '1234567890abcdef1234567890abcdef12345678'
-                    self.assertIn('THALA_BUILD_SOURCE_TREE=' + source, (root / 'argv').read_text().splitlines())
+                    builds = [args for args in map(json.loads, calls.read_text().splitlines())
+                              if args[0] == 'build']
+                    self.assertEqual(len(builds), 2)
+                    for args in builds:
+                        self.assertIn('THALA_BUILD_SOURCE_TREE=' + source, args)
 
     def test_f_init4_snapshot_selects_core_runtime_instead_of_docker_exec_probe(self):
         function = SCRIPT.split('process_snapshot() {', 1)[1].split('\ncore_pid()', 1)[0]

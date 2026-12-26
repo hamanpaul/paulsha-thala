@@ -176,3 +176,40 @@ fn final_page_fits_without_next_at_json_boundary() {
         assert!(next.is_none());
     }
 }
+
+#[test]
+fn a_full_page_still_validates_the_extra_row_but_not_later_rows() {
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    let db = fixture.open_database();
+    let (bad, _) = fixture.seed_claim("invalid-closure");
+    db.execute(
+        "UPDATE claims SET closure_unix=1, closure_seq=1, closure_kind='done', closure_json='{}'
+         WHERE claim_id = ?1",
+        [bad.as_ref()],
+    )
+    .unwrap();
+    // 確認以 JSON 跳脫後的長度分頁。兩筆原始字串合計仍小於 4 MiB。
+    let reason = "\n\"\\界".repeat(250_000);
+    for time in [2, 3] {
+        let (id, _) = fixture.seed_claim(&format!("escaped-{time}"));
+        thala_store::write::cancel_claim(&db, &id, &reason, time, 60).unwrap();
+    }
+    let page = |limit| {
+        fixture.request(MonitorQuery::RecentClosures {
+            limit,
+            before: None,
+        })
+    };
+    assert!(
+        matches!(page(0), MonitorReply::RecentClosures { closures, next: None } if closures.is_empty())
+    );
+    // limit=1 僅讀前兩筆。limit=2 的第二筆雖已放不下，仍須檢查損壞的第三筆。
+    assert!(
+        matches!(page(1), MonitorReply::RecentClosures { closures, next: Some(_) } if closures.len() == 1)
+    );
+    assert!(matches!(
+        page(2),
+        MonitorReply::Error(thala_domain::projection::MonitorError::Malformed)
+    ));
+}

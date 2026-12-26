@@ -2232,6 +2232,52 @@ impl Parent {
     }
 }
 
+#[test]
+fn child_outputs_keep_parent_subscriptions_scoped_to_each_read() {
+    use thala_domain::snapshot::Snapshot;
+
+    let names = ["research", "other", "third"];
+    let mut parent = parent("quota-family", Some(allowance(&names, 10, 100, 3)), false);
+    let id = parent.facts.claim.id.clone();
+    let quota = |remaining| {
+        let body = serde_json::from_value(serde_json::json!({
+            "quota": {
+                "subscription": "codex", "agent_model": thala_testkit::builders::builder_model(),
+                "weekly_remaining_pct": remaining, "five_hour_exhausted": false,
+                "rate_limited_retry_after_secs": null, "credential_ok": true, "cli_present": true,
+                "observed_unix": 100, "valid_until_unix": 500
+            }
+        }))
+        .unwrap();
+        Snapshot::new(SnapshotKind::Quota, Seq(100), body).unwrap()
+    };
+    let mut rows = [quota(10), quota(50)];
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    for row in &rows {
+        write::insert_snapshot(&parent.conn, row).unwrap();
+    }
+
+    // 直接讀取與 runtime 讀取各自沿用同序號時的排序。加入子 claim 不得改變父端結果。
+    let subscriptions = |conn: &Connection| {
+        let read = facts::load_claim_facts(conn, &id).unwrap();
+        let runtime = facts::load_claim_facts_with_runtime(conn, &id, "test", 110).unwrap();
+        (
+            read.resources.subscriptions,
+            runtime.resources.subscriptions,
+        )
+    };
+    let before = subscriptions(&parent.conn);
+    assert_eq!((before.0.len(), before.1.len()), (1, 1));
+    for name in names {
+        parent.spawn(name).unwrap();
+    }
+    assert_eq!(subscriptions(&parent.conn), before);
+    for row in &rows {
+        write::isolate_snapshot(&parent.conn, &row.id, "test").unwrap();
+    }
+    assert_eq!(subscriptions(&parent.conn), (vec![], vec![]));
+}
+
 fn latest_authorization(conn: &Connection, claim: &ClaimId) -> (u32, Authorization) {
     let (version, content): (u32, String) = conn
         .query_row(

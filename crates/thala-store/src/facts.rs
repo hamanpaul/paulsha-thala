@@ -2396,14 +2396,31 @@ pub(crate) fn load_claim_facts_in_transaction(
     load_claim_with_children(connection, id, None)
 }
 
+enum Subscriptions<'a> {
+    Stored(Option<Vec<SubscriptionAvailability>>),
+    Runtime(&'a mut Result<RuntimeQuotas, StoreError>),
+}
+
 fn load_claim_with_children(
     connection: &Connection,
     id: &ClaimId,
     quotas: Option<&mut Result<RuntimeQuotas, StoreError>>,
 ) -> Result<ClaimFacts, StoreError> {
-    let mut facts = load_claim_base(connection, id, quotas)?;
-    // §13.5 第 33 列（m5-owner-64）：只有 Core 建立的子 claim（spawn 列）參與；M1～M4 的 claim 恆為空。
-    facts.child_outputs = m5::load_child_outputs(connection, &facts.child_spawns)?;
+    let stored = quotas.is_none();
+    let source = quotas.map_or(Subscriptions::Stored(None), Subscriptions::Runtime);
+    let mut facts = load_claim_base(connection, id, source)?;
+    // §13.5 第 33 列：只有 Core 建立的子 claim（spawn 列）參與。
+    if facts.child_spawns.is_empty() {
+        return Ok(facts);
+    }
+    // 父子在同一筆交易內循序使用同一份訂閱。runtime 有自己的驗證、同序號排序與時效規則，
+    // 所以父端採 runtime 時，子端仍由第一個未結案的子 claim 依原序載入訂閱。
+    let mut subscriptions = stored.then(|| std::mem::take(&mut facts.resources.subscriptions));
+    facts.child_outputs =
+        m5::load_child_outputs(connection, &facts.child_spawns, &mut subscriptions)?;
+    if stored {
+        facts.resources.subscriptions = subscriptions.expect("載入子 claim 後必須保留父端訂閱");
+    }
     Ok(facts)
 }
 
@@ -2413,13 +2430,13 @@ pub(crate) fn load_claim_facts_without_child_outputs(
     connection: &Connection,
     id: &ClaimId,
 ) -> Result<ClaimFacts, StoreError> {
-    load_claim_base(connection, id, None)
+    load_claim_base(connection, id, Subscriptions::Stored(None))
 }
 
 fn load_claim_base(
     connection: &Connection,
     id: &ClaimId,
-    quotas: Option<&mut Result<RuntimeQuotas, StoreError>>,
+    source: Subscriptions<'_>,
 ) -> Result<ClaimFacts, StoreError> {
     // The first read pins a single WAL snapshot for every fact assembled below.
     let observed_seq: i64 = connection.query_row(
@@ -2545,7 +2562,7 @@ fn load_claim_base(
     let candidate_refs = load_candidate_refs(connection, id)?;
     let cleanup_candidate_references = load_cleanup_candidate_references(connection, id, &claim)?;
     let effective = latest_authorization.as_ref().unwrap_or(&authorization);
-    let mut resources = load_resources(connection, effective, quotas)?;
+    let mut resources = load_resources(connection, effective, source)?;
     resources.concurrency_limits = active_concurrency_limits(
         connection,
         id,
@@ -3189,19 +3206,21 @@ fn load_stored_subscriptions(
 fn load_resources(
     connection: &Connection,
     authorization: &Authorization,
-    quotas: Option<&mut Result<RuntimeQuotas, StoreError>>,
+    source: Subscriptions<'_>,
 ) -> Result<ResourceFacts, StoreError> {
     // runtime 會重建 subscriptions。完整核對成功時，同一交易內不必再反向解碼全部 quota。
     // 若發現損壞，仍按原順序讀取，保留 JSON 與其他 facts 的錯誤優先權。
-    let subscriptions = if let Some(verified) = quotas {
-        *verified = load_runtime_quotas(connection);
-        if verified.is_ok() {
-            Vec::new()
-        } else {
-            load_stored_subscriptions(connection)?
+    let subscriptions = match source {
+        Subscriptions::Stored(Some(stored)) => stored,
+        Subscriptions::Stored(None) => load_stored_subscriptions(connection)?,
+        Subscriptions::Runtime(verified) => {
+            *verified = load_runtime_quotas(connection);
+            if verified.is_ok() {
+                Vec::new()
+            } else {
+                load_stored_subscriptions(connection)?
+            }
         }
-    } else {
-        load_stored_subscriptions(connection)?
     };
     // This query runs inside the read transaction opened by `load_claim_facts`, so counts for
     // every claim share the same SQLite snapshot as the rest of ClaimFacts.

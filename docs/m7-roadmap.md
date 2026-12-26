@@ -47,6 +47,8 @@
 
 目標：builder 結構化回報規格衝突或無法以檔案變更滿足的 finding。來源 issue：#46、118。主要檔案（相對 `crates/`，scripts、docker 除外）：thala-daemon/src/prompt_contract.rs、thala-daemon/src/harvest.rs、thala-domain/src/next_step.rs、thala-domain/src/decision.rs。不做：不修改規格或將 commit 訊息視為檔案變更。依賴：無。規模：M。workflow：`satisfy_until_done`；budget：預設。可並行：第 6、8、9、10、12 張。
 
+第 3 張只處理 blocker 回報。#46 尚無前置可行性調查 stage；#118 的審查範圍尚未排除 commit 訊息，candidate 身分也不含 commit metadata（`crates/thala-domain/src/candidate.rs`）。這些事項留待後續處理或裁決，第 3 張完成不代表兩張 issue 全部完成。
+
 驗收：
 - 兩種阻塞均可結構化回報並交主 agent。
 - 不耗盡重試。
@@ -251,10 +253,10 @@
 | 部署 受管 repo 自動推送 GitHub | open L；設計並實作 forge 推送與授權；待 E 裁決。 |
 | 驗證 本機驗證正式入口與 preflight 輸出 | partial S；gates 未指定正式入口，另一 repo 的 preflight 不保存輸出。 |
 | 驗證 image 建置外部來源重試 | partial S；補 build 層級暫時性錯誤重試；一起 CI 外部套件來源。 |
-| M6 移至 M7 實戰表現選模 | 待盤點；依實戰證據選模，與 M7 JEV 資格一起做。 |
-| M6 移至 M7 暫時授權到期 | 待盤點；補額度恢復與指定事件到期。 |
-| M6 移至 M7 claude 週額度守門線 | 待盤點；調整為 95%。 |
-| M6 移至 M7 啟用排程策略 | 待盤點；先完成 #130、#131 再啟用。 |
+| M6 移至 M7 實戰表現選模 | 待盤點，暫估 M（須釐清證據與選模範圍）；依實戰證據選模，與 M7 JEV 資格一起做。 |
+| M6 移至 M7 暫時授權到期 | 待盤點，暫估 M（須釐清事件與授權語意）；補額度恢復與指定事件到期。 |
+| M6 移至 M7 claude 週額度守門線 | 待盤點，暫估 S（須釐清設定與測試範圍）；調整為 95%。 |
+| M6 移至 M7 啟用排程策略 | 待盤點，暫估 M（須釐清策略與驗證範圍）；先完成 #130、#131 再啟用。 |
 | 後續 #48 | open L；規格 §9.3 列為 M7 之後，未開始；一起待 H 裁決。 |
 | 後續 #49 | open L；規格 §9.3 列為 M7 之後，未開始；一起待 H 裁決。 |
 | 後續 #50 | open L；規格 §9.3 列為 M7 之後，未開始；一起待 H 裁決。 |

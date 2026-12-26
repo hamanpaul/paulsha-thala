@@ -12,13 +12,16 @@ use std::time::Duration;
 
 use super::server::{self, MonitorConnection, ServeLimits};
 
-// 保留原本的輪詢上限，連線到達或有回覆時立即喚醒。
-// poll 只負責等待，讀取、斷線和逾時仍由原本的非阻塞迴圈判定。
 #[cfg(target_os = "linux")]
-pub(super) fn wait_readable(fd: &impl std::os::fd::AsFd, timeout: Duration) {
-    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::event::PollFlags;
+
+// 只在非阻塞作業暫時無法繼續時等候，保留原本的輪詢上限。
+// poll 不判定斷線或逾時，喚醒後仍由原本的迴圈檢查。
+#[cfg(target_os = "linux")]
+fn wait_io(fd: &impl std::os::fd::AsFd, flags: PollFlags, timeout: Duration) {
+    use rustix::event::{poll, PollFd, Timespec};
     let duration = Timespec::try_from(timeout).expect("monitor 輪詢間隔不超過 10 ms");
-    if poll(&mut [PollFd::new(fd, PollFlags::IN)], Some(&duration)).is_err() {
+    if poll(&mut [PollFd::new(fd, flags)], Some(&duration)).is_err() {
         thread::sleep(timeout);
     }
 }
@@ -275,7 +278,7 @@ fn serve_listener(
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 #[cfg(target_os = "linux")]
-                wait_readable(&listener, Duration::from_millis(10));
+                wait_io(&listener, PollFlags::IN, Duration::from_millis(10));
                 #[cfg(not(target_os = "linux"))]
                 thread::sleep(Duration::from_millis(10));
             }
@@ -362,6 +365,16 @@ fn reap_finished_workers(workers: &mut Vec<thread::JoinHandle<()>>) {
 }
 
 impl MonitorConnection for UnixStream {
+    #[cfg(target_os = "linux")]
+    fn wait_readable(&self, timeout: Duration) {
+        wait_io(self, PollFlags::IN, timeout);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_writable(&self, timeout: Duration) {
+        wait_io(self, PollFlags::OUT, timeout);
+    }
+
     fn peer_is_open(&mut self) -> io::Result<bool> {
         self.set_read_timeout(Some(Duration::from_millis(20)))?;
         let mut byte = [0_u8; 1];

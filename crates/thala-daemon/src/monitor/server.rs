@@ -83,6 +83,14 @@ pub(crate) trait MonitorConnection: Read + Write + Send + 'static {
     fn set_read_deadline(&mut self, _deadline: Instant) {}
 
     fn set_write_deadline(&mut self, _deadline: Instant) {}
+
+    fn wait_readable(&self, timeout: Duration) {
+        thread::sleep(timeout);
+    }
+
+    fn wait_writable(&self, timeout: Duration) {
+        thread::sleep(timeout);
+    }
 }
 
 /// Serve the configured local monitor endpoint until shutdown is requested.
@@ -321,7 +329,13 @@ fn read_json_line<C: MonitorConnection>(
         limits.request_idle_timeout,
         limits.max_json_line,
         |reader, deadline| reader.get_mut().set_read_deadline(deadline),
+        |reader, timeout| reader.get_ref().wait_readable(timeout),
     )
+}
+
+#[cfg(test)]
+fn sleep_for_io<T>(_: &T, timeout: Duration) {
+    thread::sleep(timeout);
 }
 
 #[cfg(test)]
@@ -330,7 +344,14 @@ fn read_json_line_with_timeout(
     stop: &AtomicBool,
     idle_timeout: Duration,
 ) -> io::Result<Option<Vec<u8>>> {
-    read_json_line_with_timeout_hook(reader, stop, idle_timeout, MAX_JSON_LINE, |_, _| {})
+    read_json_line_with_timeout_hook(
+        reader,
+        stop,
+        idle_timeout,
+        MAX_JSON_LINE,
+        |_, _| {},
+        sleep_for_io,
+    )
 }
 
 fn read_json_line_with_timeout_hook<R: BufRead>(
@@ -339,6 +360,7 @@ fn read_json_line_with_timeout_hook<R: BufRead>(
     idle_timeout: Duration,
     max_json_line: usize,
     mut set_deadline: impl FnMut(&mut R, Instant),
+    wait: impl Fn(&R, Duration),
 ) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     let mut last_activity = Instant::now();
@@ -356,7 +378,8 @@ fn read_json_line_with_timeout_hook<R: BufRead>(
                         "monitor request line idle deadline",
                     ));
                 }
-                thread::sleep(
+                wait(
+                    reader,
                     IO_POLL_INTERVAL.min(idle_timeout.saturating_sub(last_activity.elapsed())),
                 );
                 continue;
@@ -400,6 +423,7 @@ fn write_reply<C: MonitorConnection>(
         Some(stop),
         limits.max_json_line,
         |writer, deadline| writer.set_write_deadline(deadline),
+        MonitorConnection::wait_writable,
     )
 }
 
@@ -419,7 +443,15 @@ fn write_reply_until_with_stop(
     deadline: Instant,
     stop: Option<&AtomicBool>,
 ) -> io::Result<bool> {
-    write_reply_until_with_stop_and_hook(writer, reply, deadline, stop, MAX_JSON_LINE, |_, _| {})
+    write_reply_until_with_stop_and_hook(
+        writer,
+        reply,
+        deadline,
+        stop,
+        MAX_JSON_LINE,
+        |_, _| {},
+        sleep_for_io,
+    )
 }
 
 fn write_reply_until_with_stop_and_hook<W: Write>(
@@ -429,22 +461,21 @@ fn write_reply_until_with_stop_and_hook<W: Write>(
     stop: Option<&AtomicBool>,
     max_json_line: usize,
     mut set_deadline: impl FnMut(&mut W, Instant),
+    wait: impl Fn(&W, Duration),
 ) -> io::Result<bool> {
     if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) || maintenance_active() {
         return Ok(false);
     }
     let mut line = serde_json::to_vec(reply).map_err(io::Error::other)?;
-    if line.len().saturating_add(1) > max_json_line {
+    let too_large = line.len().saturating_add(1) > max_json_line;
+    if too_large {
         line = serde_json::to_vec(&MonitorReply::Error(MonitorError::Malformed))
             .map_err(io::Error::other)?;
-        line.push(b'\n');
-        if !write_all_until_deadline_with_hook(writer, &line, deadline, stop, &mut set_deadline)? {
-            return Ok(false);
-        }
-        return Ok(false);
     }
     line.push(b'\n');
-    if !write_all_until_deadline_with_hook(writer, &line, deadline, stop, &mut set_deadline)? {
+    if !write_all_until_deadline_with_hook(writer, &line, deadline, stop, &mut set_deadline, &wait)?
+        || too_large
+    {
         return Ok(false);
     }
     loop {
@@ -462,7 +493,7 @@ fn write_reply_until_with_stop_and_hook<W: Write>(
             Ok(()) => return Ok(true),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                thread::sleep(IO_POLL_INTERVAL.min(remaining));
+                wait(writer, IO_POLL_INTERVAL.min(remaining));
             }
             Err(error) => return Err(error),
         }
@@ -485,7 +516,7 @@ fn write_all_until_deadline(
     deadline: Instant,
     stop: Option<&AtomicBool>,
 ) -> io::Result<bool> {
-    write_all_until_deadline_with_hook(writer, bytes, deadline, stop, |_, _| {})
+    write_all_until_deadline_with_hook(writer, bytes, deadline, stop, |_, _| {}, sleep_for_io)
 }
 
 fn write_all_until_deadline_with_hook<W: Write>(
@@ -494,6 +525,7 @@ fn write_all_until_deadline_with_hook<W: Write>(
     deadline: Instant,
     stop: Option<&AtomicBool>,
     mut set_deadline: impl FnMut(&mut W, Instant),
+    wait: impl Fn(&W, Duration),
 ) -> io::Result<bool> {
     while !bytes.is_empty() {
         if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) || maintenance_active() {
@@ -511,7 +543,7 @@ fn write_all_until_deadline_with_hook<W: Write>(
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(written) => bytes = &bytes[written..],
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(IO_POLL_INTERVAL.min(remaining));
+                wait(writer, IO_POLL_INTERVAL.min(remaining));
             }
             Err(error) => return Err(error),
         }
@@ -1348,8 +1380,9 @@ fn current_unix_seconds() -> u64 {
 mod tests {
     use super::{
         bounded_events_after, query, query_with_after_watermark, query_with_snapshot_hooks,
-        read_json_line_with_timeout, read_json_line_with_timeout_hook, write_all_with_timeout,
-        write_reply, write_reply_until, ServeLimits, DEFAULT_SERVE_LIMITS, MAX_JSON_LINE,
+        read_json_line_with_timeout, read_json_line_with_timeout_hook, sleep_for_io,
+        write_all_with_timeout, write_reply, write_reply_until, ServeLimits, DEFAULT_SERVE_LIMITS,
+        MAX_JSON_LINE,
     };
     use std::fs;
     use std::io;
@@ -1960,6 +1993,38 @@ mod tests {
     }
 
     #[test]
+    fn blocked_monitor_io_keeps_the_poll_limit_and_observes_stop() {
+        let stop = AtomicBool::new(false);
+        let request_stop = |timeout| {
+            assert!(timeout <= super::IO_POLL_INTERVAL);
+            assert!(!stop.swap(true, Ordering::AcqRel));
+        };
+        let received = read_json_line_with_timeout_hook(
+            &mut WouldBlockReader,
+            &stop,
+            Duration::from_secs(30),
+            MAX_JSON_LINE,
+            |_, _| {},
+            |_, timeout| request_stop(timeout),
+        )
+        .unwrap();
+        assert!(received.is_none());
+        assert!(stop.swap(false, Ordering::AcqRel));
+
+        let sent = super::write_all_until_deadline_with_hook(
+            &mut WouldBlockWriter,
+            b"reply",
+            Instant::now() + Duration::from_secs(10),
+            Some(&stop),
+            |_, _| {},
+            |_, timeout| request_stop(timeout),
+        )
+        .unwrap();
+        assert!(!sent);
+        assert!(stop.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn s15_3_idle_request_reader_times_out_and_returns() {
         let mut reader = WouldBlockReader;
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1991,6 +2056,7 @@ mod tests {
             Duration::from_secs(1),
             17,
             |_, _| {},
+            sleep_for_io,
         )
         .expect("a line exactly at the limit is read")
         .expect("a complete line is returned");
@@ -2010,6 +2076,7 @@ mod tests {
                 Duration::from_secs(1),
                 17,
                 |_, _| {},
+                sleep_for_io,
             )
             .expect_err("a line past the limit is rejected");
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);

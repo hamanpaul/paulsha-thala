@@ -181,6 +181,37 @@ fn s11_12_periodic_discovery_reflects_logout_without_changing_other_harness_logi
 }
 
 #[test]
+fn s11_12_periodic_discovery_completes_when_pass_outlasts_interval() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.discovery_interval_secs = 1;
+    config.discovery_concurrency = 3;
+    config.tick_interval_ms = 10;
+    common::cli::configure_fake_discovery(
+        &runtime,
+        &mut config,
+        &serde_json::json!({
+            "codex_version_sleep_ms": 1200,
+            "claude_version_sleep_ms": 1200,
+            "pi_version_sleep_ms": 1200,
+            "agy_version_sleep_ms": 1200,
+            "copilot_version_sleep_ms": 1200,
+            "codex_login_status": "Logged in using ChatGPT",
+            "claude_login_status": "{\"loggedIn\":true}"
+        }),
+    )
+    .unwrap();
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+    wait_ready(&mut daemon, &config);
+    assert!(
+        common::poll_until(Duration::from_secs(10), || last_ok(&connection).is_some()),
+        "discovery did not complete: {}",
+        common::daemon::stderr_text(&daemon)
+    );
+}
+
+#[test]
 fn s11_12_discovery_hang_does_not_block_periodic_other_harness() {
     let runtime = common::TestRuntime::new().unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();

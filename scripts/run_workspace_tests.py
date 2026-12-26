@@ -56,6 +56,9 @@ def main(cargo):
     if workers < 2 or os.environ.get("RUST_TEST_THREADS") == "1":
         return subprocess.call(cargo)
 
+    # libtest 參數只在實際執行時傳遞。建置階段不可將 --no-run 放到 -- 之後。
+    split = cargo.index("--") if "--" in cargo else len(cargo)
+    cargo, harness = cargo[:split], cargo[split:]
     # 不自行推算 feature 或讀取 target/ 舊產物。以這次 Cargo 建置的清單為準。
     build = subprocess.run(
         [*cargo, "--no-run", "--message-format=json-render-diagnostics"], stdout=subprocess.PIPE
@@ -70,7 +73,7 @@ def main(cargo):
         env.setdefault("RUST_TEST_THREADS", str(min(workers, 8 if batch == ["--lib"] else 4)))
         # 各批完成時整段印出，避免不同測試的錯誤訊息交錯。
         with tempfile.TemporaryFile() as log:
-            status = subprocess.call([*cargo, *batch], env=env, stdout=log, stderr=subprocess.STDOUT)
+            status = subprocess.call([*cargo, *batch, *harness], env=env, stdout=log, stderr=subprocess.STDOUT)
             log.seek(0)
             with output:
                 shutil.copyfileobj(log, sys.stdout.buffer)

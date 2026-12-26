@@ -2452,6 +2452,13 @@ mod managed_probe_tests {
     fn startupup_error_with_ack() -> bool {
         startup_decision(false, Some(Err(std::io::Error::other("failed"))), true).is_err()
     }
+
+    fn stop_listening(listener: impl std::os::fd::AsFd) {
+        // 平行測試的 fork 到 exec 之間，子行程仍可能持有這個 socket。
+        // 先對底層 socket 停止監聽，讓所有描述符立即停止接受連線。
+        rustix::net::shutdown(&listener, rustix::net::Shutdown::Both).unwrap();
+    }
+
     #[test]
     fn unix_listeners_and_rootless_targets() {
         use std::os::unix::net::UnixListener;
@@ -2470,7 +2477,7 @@ mod managed_probe_tests {
         };
         let deadline = || Instant::now() + Duration::from_secs(1);
         assert!(probe(&selected, deadline(), &mut |_| Ok(())).unwrap());
-        drop(listener);
+        stop_listening(listener);
         assert!(!probe(&selected, deadline(), &mut |_| Ok(())).unwrap());
         assert_eq!(
             production_targets(&dir.path().join("missing"))
@@ -2482,6 +2489,24 @@ mod managed_probe_tests {
         let file = dir.path().join("file");
         std::fs::write(&file, b"").unwrap();
         assert!(production_targets(&file).is_err());
+    }
+
+    #[test]
+    fn stopped_listener_refuses_connections_with_a_second_descriptor() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let inherited = listener.try_clone().unwrap();
+        let targets = Targets {
+            unix: vec![],
+            tcp: vec![listener.local_addr().unwrap()],
+        };
+        stop_listening(listener);
+        assert!(!probe(
+            &targets,
+            Instant::now() + Duration::from_secs(1),
+            &mut |_| Ok(())
+        )
+        .unwrap());
+        drop(inherited);
     }
 
     #[test]
@@ -2507,7 +2532,7 @@ mod managed_probe_tests {
                 std::io::ErrorKind::WouldBlock
             );
             assert!(probe(&targets, deadline(), &mut |_| Ok(())).unwrap());
-            drop(listener);
+            stop_listening(listener);
             assert!(!probe(&targets, deadline(), &mut |_| Ok(())).unwrap());
         }
     }

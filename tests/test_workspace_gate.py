@@ -107,3 +107,19 @@ printf '%s\n' "$HOME" >> homes
         assert len(paths) == len(set(paths)) == 6
         assert all(not Path(path).exists() for path in paths)
         homes.unlink()
+
+
+def test_linux_ci_passes_pretty_only_to_libtest(monkeypatch):
+    monkeypatch.setattr(gate.sys, "platform", "linux")
+    monkeypatch.setattr(gate.os, "sched_getaffinity", lambda _: range(4), raising=False)
+    monkeypatch.delenv("RUST_TEST_THREADS", raising=False)
+    cargo = ["cargo", "test", "-p", "thala-daemon", "--features", "test-support", "--no-fail-fast"]
+    harness = ["--", "--format", "pretty"]
+    build = subprocess.CompletedProcess([], 0, json.dumps(artifact("case")).encode())
+    with patch.object(subprocess, "run", return_value=build) as compile_tests, \
+            patch.object(subprocess, "call", return_value=0) as execute:
+        assert gate.main(cargo + harness) == 0
+        assert compile_tests.call_args.args[0] == [*cargo, "--no-run", "--message-format=json-render-diagnostics"]
+        assert sorted(call.args[0] for call in execute.call_args_list) == sorted(
+            [*cargo, *batch, *harness] for batch in (["--lib"], ["--bins"], ["--test", "case"], ["--doc"])
+        )

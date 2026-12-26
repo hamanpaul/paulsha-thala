@@ -10,10 +10,10 @@ use crate::connection::StoreError;
 /// 取得 `facts` 序號並把計數器前進一格。必須在 `BEGIN IMMEDIATE` 交易內呼叫。
 pub fn next_seq(tx: &Transaction<'_>) -> Result<i64, StoreError> {
     // RETURNING 回傳的是更新後的值；減一即本次取得的序號。
-    let seq: i64 = tx.query_row(
-        "UPDATE sequence SET next = next + 1 WHERE name = 'facts' RETURNING next - 1",
-        [],
-        |row| row.get(0),
-    )?;
+    let seq: i64 = tx
+        .prepare_cached(
+            "UPDATE sequence SET next = next + 1 WHERE name = 'facts' RETURNING next - 1",
+        )?
+        .query_row([], |row| row.get(0))?;
     Ok(seq)
 }

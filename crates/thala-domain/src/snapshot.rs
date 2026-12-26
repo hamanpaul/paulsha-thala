@@ -1,5 +1,5 @@
 use crate::authorization::AgentModel;
-use crate::digest::{append_canonical_json, canonical_json, Digest};
+use crate::digest::{append_canonical_json, Digest};
 use crate::ids::{CommitId, DomainError, Seq, SnapshotId};
 use crate::resource::SubscriptionAvailability;
 use crate::ship_candidate::TargetTip;
@@ -150,7 +150,8 @@ impl Snapshot {
     ) -> Result<(Self, T), DomainError> {
         body.validate_kind(kind)?;
         // canonical_json 的 tuple 是無空白的 JSON 陣列。接上第三項前先記住其起點。
-        let mut bytes = canonical_json(&(kind, observed_seq));
+        // 前兩項只有字串和整數，沒有需要重新排列的物件鍵。
+        let mut bytes = serde_json::to_vec(&(kind, observed_seq)).expect("kind 和序號可序列化");
         *bytes.last_mut().expect("JSON 陣列必有右括號") = b',';
         let start = bytes.len();
         append_canonical_json(&mut bytes, &body);

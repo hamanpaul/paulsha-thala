@@ -469,7 +469,7 @@ pub fn load_decisions(
 }
 
 pub fn load_jobs(connection: &Connection, claim: &ClaimId) -> Result<Vec<Job>, StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT job_id, attempt, stage_id, persona, agent_harness, agent_model, shell, stage_contract_digest, input_manifest_json, reservation_id, generation, state, is_current, terminal_collected, runtime_instance_id, pid, process_start_time, process_group_id, nonce FROM jobs WHERE claim_id = ?1 ORDER BY created_seq, job_id, attempt",
     )?;
     let rows = statement.query_map([claim.as_ref()], job_row)?;
@@ -589,7 +589,7 @@ fn runtime_from_parts(
 }
 
 pub fn load_snapshot(connection: &Connection, id: &SnapshotId) -> Result<Snapshot, StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT kind, observed_seq, body_json, body_digest FROM snapshots WHERE snapshot_id = ?1",
     )?;
     let mut rows = statement.query([id.as_ref()])?;
@@ -1238,7 +1238,7 @@ pub fn load_ledger(
         |row| row.get(0),
     )?;
     let mut statement = if has_holds {
-        connection.prepare(
+        connection.prepare_cached(
             "SELECT entry_id, budget_id, reservation_id, kind, amount, job_id, attempt, settlement_key, seq FROM (
                SELECT l.entry_id, l.budget_id, l.reservation_id, l.kind, l.amount, l.job_id, l.attempt, l.settlement_key, l.seq
                FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api'
@@ -1248,7 +1248,7 @@ pub fn load_ledger(
              ORDER BY seq, entry_id",
         )?
     } else {
-        connection.prepare(
+        connection.prepare_cached(
             "SELECT l.entry_id, l.budget_id, l.reservation_id, l.kind, l.amount, l.job_id, l.attempt, l.settlement_key, l.seq FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api' ORDER BY l.seq, l.entry_id",
         )?
     };
@@ -1493,7 +1493,7 @@ pub(crate) fn load_slot_usage_with_providers(
     let mut usage = load_slot_usage(connection)?;
     usage.pending_ready_per_provider.clear();
     usage.launched_per_provider.clear();
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT agent_harness, agent_model, state, count(*) FROM jobs
          WHERE (state = 'ready' AND is_current = 1)
             OR (state = 'launched' AND terminal_collected = 0)
@@ -1565,7 +1565,7 @@ fn count_job_groups(
     let sql = format!(
         "SELECT agent_harness, count(*) FROM jobs WHERE {predicate} GROUP BY agent_harness"
     );
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
@@ -1589,7 +1589,7 @@ fn visit_runtime_snapshots(
     kind: &str,
     mut visit: impl FnMut(SnapshotBody),
 ) -> Result<(), StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT s.kind, s.observed_seq, s.body_json, s.body_digest, s.snapshot_id
          FROM snapshots s WHERE s.kind = ?1 AND NOT EXISTS (
            SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
@@ -2629,7 +2629,7 @@ fn load_cleanup_candidate_references(
     claim: &Claim,
 ) -> Result<BTreeSet<CandidateId>, StoreError> {
     let mut references = BTreeSet::new();
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT json_extract(j.input_manifest_json, '$.candidate_input')
          FROM jobs j
          WHERE j.claim_id <> ?1 AND j.is_current = 1
@@ -2685,7 +2685,7 @@ fn load_latest_snapshots(
     // 遇到第一列屬於該 claim 者即停止；多數 kind 一律屬於，只會讀取並解析一列。
     // 走 snapshots_kind_seq(kind, observed_seq DESC) 索引，成本不隨 snapshot 總數成長。
     // DISTINCT 仍會掃完每筆索引。逐次查詢下一個 kind，保留未知 kind 的錯誤檢查。
-    let mut kinds_statement = connection.prepare(
+    let mut kinds_statement = connection.prepare_cached(
         "WITH RECURSIVE kinds(kind) AS (
            SELECT min(kind) FROM snapshots
            UNION ALL
@@ -2696,7 +2696,7 @@ fn load_latest_snapshots(
     let kind_names = kinds_statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT snapshot_id, body_json FROM snapshots s
          WHERE kind = ?1 AND NOT EXISTS (
            SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
@@ -3184,7 +3184,7 @@ fn load_resources(
     connection: &Connection,
     authorization: &Authorization,
 ) -> Result<ResourceFacts, StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT body_json FROM snapshots s WHERE kind = 'quota'
          AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
          ORDER BY observed_seq DESC",
@@ -3201,7 +3201,7 @@ fn load_resources(
     }
     // This query runs inside the read transaction opened by `load_claim_facts`, so counts for
     // every claim share the same SQLite snapshot as the rest of ClaimFacts.
-    let mut running_statement = connection.prepare(
+    let mut running_statement = connection.prepare_cached(
         "SELECT agent_harness, count(*) FROM jobs WHERE state = 'launched' AND is_current = 1 GROUP BY agent_harness",
     )?;
     let running_rows = running_statement.query_map([], |row| {

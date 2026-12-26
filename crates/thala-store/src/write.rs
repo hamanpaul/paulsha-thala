@@ -790,10 +790,11 @@ fn apply_witness_deltas(
         return Ok(());
     }
     for (table, delta) in pending.iter().filter(|(_, delta)| **delta != 0) {
-        connection.execute(
-            "UPDATE state_witness SET expected_rows = expected_rows + ?2 WHERE table_name = ?1",
-            params![table, delta],
-        )?;
+        connection
+            .prepare_cached(
+                "UPDATE state_witness SET expected_rows = expected_rows + ?2 WHERE table_name = ?1",
+            )?
+            .execute(params![table, delta])?;
     }
     Ok(())
 }
@@ -4094,11 +4095,10 @@ pub(crate) fn dispatch_job_tx(
             None
         };
 
-        if validate_dispatch_ledger(
-            record,
-            &facts.budgets,
-            &crate::facts::load_ledger(tx, &record.job.claim)?,
-        )? == DispatchLedgerValidation::Overspend
+        // 在這個寫入交易中，從讀取 facts 到此處只做查核，尚未改動帳本。
+        // 將已載入的紀錄交給試算。寫入 job 後仍重新讀取，核對實際入帳時的狀態。
+        if validate_dispatch_ledger(record, &facts.budgets, facts.ledger)?
+            == DispatchLedgerValidation::Overspend
         {
             insert_notification_tx(
                 tx,
@@ -4700,7 +4700,7 @@ enum DispatchLedgerValidation {
 fn validate_dispatch_ledger(
     record: &DispatchRecord,
     budgets: &[Budget],
-    history: &[LedgerEntry],
+    mut history: Vec<LedgerEntry>,
 ) -> Result<DispatchLedgerValidation, StoreError> {
     let estimate = &record.estimate;
     let reserve = &record.reserve;
@@ -4725,15 +4725,14 @@ fn validate_dispatch_ledger(
         .ok_or_else(|| {
             StoreError::InvalidData("dispatch reservation budget 不屬於 claim".into())
         })?;
-    if let Err(error) = ledger_apply(budget, history, estimate) {
+    if let Err(error) = ledger_apply(budget, &history, estimate) {
         return match error {
             LedgerError::Overspend => Ok(DispatchLedgerValidation::Overspend),
             other => Err(ledger_store_error("Estimate", other)),
         };
     }
-    let mut projected = history.to_vec();
-    projected.push(estimate.clone());
-    match ledger_apply(budget, &projected, reserve) {
+    history.push(estimate.clone());
+    match ledger_apply(budget, &history, reserve) {
         Ok(()) => Ok(DispatchLedgerValidation::Valid),
         Err(LedgerError::Overspend) => Ok(DispatchLedgerValidation::Overspend),
         Err(error) => Err(ledger_store_error("Reserve", error)),

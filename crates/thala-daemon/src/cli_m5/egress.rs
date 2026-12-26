@@ -186,7 +186,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
             merged.append(&mut input.events);
             input.events = merged;
         } else {
-            input.events.clear();
+            input.events = Vec::new();
         }
     } else if !input.integrity.as_ref().is_some_and(|receipt| {
         receipt.session == input.session
@@ -196,8 +196,9 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
                 false,
             )
     }) {
-        input.events.clear();
+        input.events = Vec::new();
     }
+    drop(input.previous);
     let mut statement = tx
         .prepare(
             "SELECT j.job_id, j.attempt, j.claim_id, j.agent_harness, j.launched_unix,
@@ -285,7 +286,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     let evidence = trial_sampler::EgressEvidence::new(
         &samples,
         &resolutions,
-        &input.events,
+        input.events.into(),
         &proxy_events,
         &provider_hosts,
         &service_uids,

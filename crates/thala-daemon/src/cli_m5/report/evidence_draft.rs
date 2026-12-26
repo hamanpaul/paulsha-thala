@@ -168,7 +168,7 @@ pub(super) fn run(
     if !regular_event_directory(host_dir) {
         return Err(refused(&["(draft) host 外連事件目錄無法讀取".to_owned()]));
     }
-    let _parsed_events = trial_sampler::load_host_events(host_dir)
+    trial_sampler::visit_host_events(host_dir, &mut |_| {})
         .map_err(|_| refused(&["(draft) host 外連事件無法解析".to_owned()]))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -261,10 +261,11 @@ pub(super) fn run(
         jobs.iter().filter_map(TrialJob::egress_window),
     )
     .map_err(store)?;
+    let host_events_digest = Digest::of_slice(&events);
     let evidence = trial_sampler::EgressEvidence::new(
         &samples,
         &resolutions,
-        &events,
+        events.into(),
         &proxy_events,
         &provider_hosts,
         &service_uids,
@@ -296,7 +297,7 @@ pub(super) fn run(
     let summary = EgressSummary {
         freeze: freeze.freeze_digest,
         window_ms: window,
-        host_events_digest: Digest::of_slice(&events),
+        host_events_digest,
         jobs: rows,
         container,
     };

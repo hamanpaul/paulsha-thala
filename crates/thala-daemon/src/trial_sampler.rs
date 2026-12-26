@@ -14,6 +14,7 @@
 //! 跨包掛點交接：WP8 實作 egress 取樣與主迴圈單行呼叫時，應在取樣循環中保留呼叫
 //! [`observe_envelope_tick`] 以完成 daemon 每五分鐘自動觀測與額度耗盡止血。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -637,9 +638,19 @@ pub fn resolve_and_record_allowlist(
 /// 依檔名排序後逐行解析。目錄不存在 → 空集合（判定端得 `NoHostEvidence`）；任一行解析失敗 → `Err`，
 /// 呼叫端必須把它當成沒有 host 紀錄（fail-closed），不得略過該行後判 Clean。
 pub fn load_host_events(dir: &Path) -> io::Result<Vec<EgressHostEventRecord>> {
+    let mut events = Vec::new();
+    visit_host_events(dir, &mut |event| events.push(event))?;
+    Ok(events)
+}
+
+// 草稿預檢仍須解析每一行，但不需要在完整性核對前再保留一份事件清單。
+pub(crate) fn visit_host_events(
+    dir: &Path,
+    visit: &mut dyn FnMut(EgressHostEventRecord),
+) -> io::Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
     let mut files: Vec<PathBuf> = entries
@@ -650,7 +661,6 @@ pub fn load_host_events(dir: &Path) -> io::Result<Vec<EgressHostEventRecord>> {
         })
         .collect();
     files.sort();
-    let mut events = Vec::new();
     for file in files {
         let text = fs::read_to_string(&file)?;
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
@@ -660,10 +670,10 @@ pub fn load_host_events(dir: &Path) -> io::Result<Vec<EgressHostEventRecord>> {
                     format!("host egress 紀錄解析失敗（{}）：{error}", file.display()),
                 )
             })?;
-            events.push(event);
+            visit(event);
         }
     }
-    Ok(events)
+    Ok(())
 }
 
 /// 正式證據入口：完整性與時間覆蓋必須一起驗證。
@@ -914,6 +924,7 @@ fn load_host_events_inner(
     gap_proven: Option<&dyn Fn(u64, u64) -> bool>,
 ) -> io::Result<Vec<EgressHostEventRecord>> {
     use sha2::{Digest as _, Sha256};
+    use std::io::BufRead;
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -960,20 +971,33 @@ fn load_host_events_inner(
                 return Err(invalid());
             }
         }
-        let bytes = fs::read(&path)?;
-        let parsed = String::from_utf8(bytes.clone())
-            .map_err(|_| invalid())?
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(serde_json::from_str)
-            .collect::<Result<Vec<EgressHostEventRecord>, _>>()
-            .map_err(|_| invalid())?;
-        if !meta.valid_events(&parsed, range, true) {
+        // 同一次讀取保留原始換行供檔案摘要核對，解析後的事件則另驗證 JSON 摘要。
+        let start = events.len();
+        let mut reader = io::BufReader::new(fs::File::open(&path)?);
+        let mut raw = Sha256::new();
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            if reader.read_until(b'\n', &mut bytes)? == 0 {
+                break;
+            }
+            raw.update(&bytes);
+            if let Ok(line) = std::str::from_utf8(&bytes) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(event) = serde_json::from_str(line) {
+                    events.push(event);
+                    continue;
+                }
+            }
+            // 原先先讀完整份檔案，後段 I/O 錯誤優先於解析錯誤。
+            io::copy(&mut reader, &mut io::sink())?;
             return Err(invalid());
         }
-        events.extend(parsed);
-        let hash = format!("{:x}", Sha256::digest(&bytes));
-        if meta.events_sha256.as_deref() != Some(hash.as_str()) {
+        if !meta.valid_events(&events[start..], range, true)
+            || meta.events_sha256.as_deref() != Some(format!("{:x}", raw.finalize()).as_str())
+        {
             return Err(invalid());
         }
         let link_path = format!("{}.chain.json", path.display());
@@ -1486,7 +1510,7 @@ impl<'a> EgressEvidence<'a> {
     pub(crate) fn new(
         samples: &'a EgressSamples,
         resolutions: &'a [EgressResolutionRecord],
-        host_events: &[EgressHostEventRecord],
+        host_events: Cow<'_, [EgressHostEventRecord]>,
         proxy_events: &'a [JudgmentProxyEventRecord],
         provider_hosts: &'a BTreeSet<String>,
         service_uids: &'a BTreeSet<u32>,
@@ -1697,7 +1721,7 @@ pub fn job_egress_verdict_with_services(
     Ok(EgressEvidence::new(
         &samples,
         &resolutions,
-        host_events,
+        host_events.into(),
         proxy_events,
         provider_hosts,
         service_uids,
@@ -1728,7 +1752,7 @@ pub fn gate_egress_verdict_with_services(
     Ok(EgressEvidence::new(
         &samples,
         &resolutions,
-        host_events,
+        host_events.into(),
         &proxy_events,
         &provider_hosts,
         service_uids,
@@ -1758,7 +1782,7 @@ pub fn container_egress_verdict_with_services(
     Ok(EgressEvidence::new(
         &samples,
         &resolutions,
-        host_events,
+        host_events.into(),
         proxy_events,
         provider_hosts,
         service_uids,
@@ -1855,7 +1879,12 @@ fn named_event(event: &EgressHostEventRecord) -> bool {
 /// - 同五元組出現多個不同名稱時逐一保留，判定時每個名稱都必須放行（寧誤報）。
 ///
 /// 沒有任何可關聯名稱者保留原列，仍依 IP 白名單判定，不因此被遮蔽。名稱列本身原樣保留。
-fn join_connection_names(events: &[EgressHostEventRecord]) -> Vec<EgressHostEventRecord> {
+fn join_connection_names(events: Cow<'_, [EgressHostEventRecord]>) -> Vec<EgressHostEventRecord> {
+    // 全部已有名稱或全部無名時，不需要建立名稱索引。已讀入的事件可以直接交給判定端。
+    let named = events.first().is_some_and(named_event);
+    if events.iter().all(|event| named_event(event) == named) {
+        return events.into_owned();
+    }
     type Key<'a> = (&'a str, &'a str, &'a str);
     fn key(event: &EgressHostEventRecord) -> Key<'_> {
         (&event.proto, &event.container_addr, &event.remote_addr)
@@ -1871,7 +1900,7 @@ fn join_connection_names(events: &[EgressHostEventRecord]) -> Vec<EgressHostEven
         evidence.sort_unstable_by_key(|(seen, _)| *seen);
     }
     let mut joined = Vec::with_capacity(events.len());
-    for event in events {
+    for event in events.iter() {
         if named_event(event) {
             joined.push(event.clone());
             continue;
@@ -2172,7 +2201,14 @@ mod tests {
         assert_eq!(selected.by_job[&job], [3100, 2000]);
         let hosts = BTreeSet::new();
         let services = BTreeSet::new();
-        let evidence = EgressEvidence::new(&selected, &[], &events, &[], &hosts, &services);
+        let evidence = EgressEvidence::new(
+            &selected,
+            &[],
+            events.as_slice().into(),
+            &[],
+            &hosts,
+            &services,
+        );
         for window in windows {
             assert_eq!(
                 evidence.job_verdict(&job, window, &hosts, &hosts),
@@ -2220,7 +2256,14 @@ mod tests {
         );
         let hosts = BTreeSet::new();
         let services = BTreeSet::new();
-        let evidence = EgressEvidence::new(&selected, &[], &events, &[], &hosts, &services);
+        let evidence = EgressEvidence::new(
+            &selected,
+            &[],
+            events.as_slice().into(),
+            &[],
+            &hosts,
+            &services,
+        );
         let window = (0, 20_000);
         assert_eq!(
             evidence.job_verdict(&job, window, &hosts, &hosts),
@@ -2344,7 +2387,7 @@ mod tests {
             let evidence = EgressEvidence::new(
                 &selected,
                 &[],
-                std::slice::from_ref(&event),
+                std::slice::from_ref(&event).into(),
                 &[],
                 &hosts,
                 &services,
@@ -2386,7 +2429,7 @@ mod tests {
             named(100, "z"),
             named(160_001, "later"),
         ];
-        let joined = join_connection_names(&events);
+        let joined = join_connection_names(events.as_slice().into());
         assert_eq!(joined[0], named(100_000, "a"));
         assert_eq!(joined[1], named(100_000, "z"));
         assert_eq!(&joined[2..], &events[1..]);

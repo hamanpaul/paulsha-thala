@@ -1195,6 +1195,7 @@ fn run_periodic_discovery(
     let mut retry_delay = Duration::from_millis(250);
     let mut owned_start: Option<u64> = None;
     let mut pass_pending = BTreeSet::new();
+    let mut pass_errors = BTreeMap::new();
     loop {
         let result = (|| -> io::Result<()> {
             let database = Path::new(&config.paths.state_db);
@@ -1223,9 +1224,8 @@ fn run_periodic_discovery(
                 records.extend(previous.into_iter().map(|record| (record.harness, record)));
                 initialized = true;
             }
-            if pass_pending.is_empty() && (!pending.is_empty() || !due.is_empty()) {
-                pass_pending.extend(pending.iter().copied());
-                pass_pending.extend(due.iter().copied().filter(|h| !pending.contains(h)));
+            let starting_pass = pass_pending.is_empty() && (!pending.is_empty() || !due.is_empty());
+            if starting_pass {
                 let started = unix_now();
                 if !pending.is_empty() {
                     thala_store::write::begin_refresh_freshness(
@@ -1251,6 +1251,11 @@ fn run_periodic_discovery(
                 {
                     owned_start = Some(started);
                 }
+            }
+            if starting_pass {
+                pass_errors.clone_from(&errors);
+                pass_pending.extend(pending.iter().copied());
+                pass_pending.extend(due.iter().copied());
             }
             while let Some(harness) = due.pop_first() {
                 if thala_daemon::release::maintenance_requested(database) {
@@ -1290,7 +1295,7 @@ fn run_periodic_discovery(
             if thala_daemon::release::maintenance_requested(database) {
                 return Ok(());
             }
-            let persisted = drain_discovery(
+            let persisted = drain_discovery_pass(
                 &mut receivers,
                 &mut completed,
                 &mut pending,
@@ -1299,7 +1304,7 @@ fn run_periodic_discovery(
                 &connection,
                 &config,
                 owned_start,
-                Some(&mut pass_pending),
+                Some((&mut pass_pending, &mut pass_errors)),
             );
             if pass_pending.is_empty() {
                 owned_start = None;
@@ -2540,6 +2545,7 @@ fn rediscover_uncollected_jobs(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn drain_discovery(
     receivers: &mut Vec<std::sync::mpsc::Receiver<thala_domain::agent::DiscoveryRecord>>,
     completed: &mut VecDeque<thala_domain::agent::DiscoveryRecord>,
@@ -2549,7 +2555,34 @@ fn drain_discovery(
     connection: &rusqlite::Connection,
     config: &DaemonConfig,
     discovery_started_unix: Option<u64>,
-    mut pass_pending: Option<&mut BTreeSet<thala_domain::agent::HarnessKind>>,
+) -> io::Result<()> {
+    drain_discovery_pass(
+        receivers,
+        completed,
+        pending,
+        records,
+        errors,
+        connection,
+        config,
+        discovery_started_unix,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_discovery_pass(
+    receivers: &mut Vec<std::sync::mpsc::Receiver<thala_domain::agent::DiscoveryRecord>>,
+    completed: &mut VecDeque<thala_domain::agent::DiscoveryRecord>,
+    pending: &mut BTreeSet<thala_domain::agent::HarnessKind>,
+    records: &mut BTreeMap<thala_domain::agent::HarnessKind, thala_domain::agent::DiscoveryRecord>,
+    errors: &mut BTreeMap<thala_domain::agent::HarnessKind, String>,
+    connection: &rusqlite::Connection,
+    config: &DaemonConfig,
+    discovery_started_unix: Option<u64>,
+    mut pass: Option<(
+        &mut BTreeSet<thala_domain::agent::HarnessKind>,
+        &mut BTreeMap<thala_domain::agent::HarnessKind, String>,
+    )>,
 ) -> io::Result<()> {
     let mut index = 0;
     while index < receivers.len() {
@@ -2625,7 +2658,21 @@ fn drain_discovery(
             errors.remove(&harness);
         }
         durable.insert(harness, merged);
-        let error = errors.values().next().map(String::as_str);
+        if let Some((members, pass_errors)) = pass.as_mut() {
+            if members.contains(&harness) {
+                if let Some(error) = errors.get(&harness) {
+                    pass_errors.insert(harness, error.clone());
+                } else {
+                    pass_errors.remove(&harness);
+                }
+            }
+        }
+        let error = pass
+            .as_ref()
+            .map_or(&*errors, |(_, pass_errors)| pass_errors)
+            .values()
+            .next()
+            .map(String::as_str);
         for (models, windows) in &free_windows {
             let mut group_record = record.clone();
             group_record.available_models = models.clone();
@@ -2642,8 +2689,8 @@ fn drain_discovery(
             &durable,
             connection,
             error,
-            pass_pending.as_ref().map_or(pending.len() <= 1, |pass| {
-                pass.len() == 1 && pass.contains(&harness)
+            pass.as_ref().map_or(pending.len() <= 1, |(members, _)| {
+                members.len() == 1 && members.contains(&harness)
             }),
             discovery_started_unix,
         )?;
@@ -2652,8 +2699,8 @@ fn drain_discovery(
         records.insert(harness, record);
         pending.remove(&harness);
         completed.pop_front();
-        if let Some(pass) = pass_pending.as_deref_mut() {
-            if pass.remove(&harness) && pass.is_empty() {
+        if let Some((members, _)) = pass.as_mut() {
+            if members.remove(&harness) && members.is_empty() {
                 break;
             }
         }
@@ -3576,7 +3623,6 @@ mod tests {
                         &connection,
                         &config,
                         None,
-                        None,
                     )
                     .unwrap();
                     assert!(Instant::now() < deadline);
@@ -3714,7 +3760,6 @@ mod tests {
                     &mut errors,
                     &connection,
                     &config,
-                    None,
                     None,
                 )
                 .unwrap();
@@ -4155,7 +4200,6 @@ mod tests {
                     &connection,
                     &config,
                     None,
-                    None,
                 )
                 .unwrap();
                 assert!(
@@ -4384,7 +4428,6 @@ esac
                 &connection,
                 &config,
                 None,
-                None,
             )
             .unwrap();
             pending.is_empty()
@@ -4417,7 +4460,6 @@ esac
                 &mut errors,
                 &connection,
                 &config,
-                None,
                 None,
             )
             .unwrap();
@@ -4476,7 +4518,6 @@ esac
                     &mut errors,
                     &connection,
                     &config,
-                    None,
                     None,
                 )
                 .unwrap();
@@ -4560,7 +4601,6 @@ esac
                     &mut errors,
                     &connection,
                     &config,
-                    None,
                     None,
                 )
                 .unwrap();
@@ -4735,7 +4775,6 @@ esac
             &connection,
             &config,
             None,
-            None,
         )
         .unwrap();
         assert!(pending.is_empty());
@@ -4834,7 +4873,6 @@ esac
             &mut BTreeMap::new(),
             &connection,
             &config,
-            None,
             None,
         )
         .unwrap();
@@ -5029,7 +5067,6 @@ esac
             &mut errors,
             &connection,
             &config,
-            None,
             None,
         )
         .unwrap();

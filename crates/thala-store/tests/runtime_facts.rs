@@ -1311,3 +1311,23 @@ fn discovery_batches_preserve_snapshot_id_ties_and_login_deadlines() {
         assert_eq!(record.login, login);
     }
 }
+
+#[test]
+fn proxy_evidence_validates_even_the_last_refused_event() {
+    use thala_store::connection::{open_in_memory, StoreError};
+    use thala_store::facts::{load_judgment_proxy_events, load_judgment_proxy_evidence};
+
+    let db = open_in_memory().unwrap();
+    // 最後一筆不會用於放行，但其 UID 超出 u32，仍須像讀取完整紀錄一樣報錯。
+    db.execute_batch(
+        "INSERT INTO judgment_proxy_events(event_id, peer_addr, peer_uid, target, refusal,
+                opened_unix_ms, closed_unix_ms, recorded_seq) VALUES
+            ('a', '127.0.0.1:40000', 23013, 'example.org:443', NULL, 1, 2, 1),
+            ('b', '127.0.0.1:40001', 4294967296, NULL, 'peer_uid_not_allowed', 2, 3, 2)",
+    )
+    .unwrap();
+    let expected = load_judgment_proxy_events(&db).unwrap_err();
+    assert!(matches!(expected, StoreError::Sqlite(_)));
+    let actual = load_judgment_proxy_evidence(&db).err().unwrap();
+    assert_eq!(actual.to_string(), expected.to_string());
+}

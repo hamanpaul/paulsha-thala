@@ -395,7 +395,7 @@ fn trial_evidence_blockers(
     let certified = CertifiedWindows::for_freeze(parallel_windows, freeze, &jobs);
     let probes = facts::load_isolation_probes(connection)?;
     let resolutions = facts::load_egress_resolutions(connection, None)?;
-    let proxy_events = facts::load_judgment_proxy_events(connection)?;
+    let proxy_evidence = facts::load_judgment_proxy_evidence(connection)?;
     let history = facts::load_egress_verdicts(connection, None)?;
     let history = trial_sampler::EgressHistory::new(&history);
     let mut blockers = Vec::new();
@@ -477,14 +477,14 @@ fn trial_evidence_blockers(
         &events,
         attribution.judgment_uid,
         (window[0], window[1]),
-        &proxy_events,
+        &proxy_evidence,
         jobs.iter().filter_map(TrialJob::egress_window),
     )?;
     let evidence = trial_sampler::EgressEvidence::new(
         &samples,
         &resolutions,
         events.into(),
-        &proxy_events,
+        &proxy_evidence,
         &provider_hosts,
         attribution.service_uids,
     );

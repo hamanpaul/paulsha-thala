@@ -4526,6 +4526,21 @@ pub fn visit_judgment_provider_calls(
 pub fn load_judgment_proxy_events(
     connection: &Connection,
 ) -> Result<Vec<thala_domain::judgment_provider::JudgmentProxyEventRecord>, StoreError> {
+    collect_judgment_proxy_events(connection)
+}
+
+/// 逐列核對同一份代理紀錄。判定外連只保留比對時窗與端點所需的欄位。
+pub fn load_judgment_proxy_evidence(
+    connection: &Connection,
+) -> Result<thala_domain::trial::JudgmentProxyEvidence, StoreError> {
+    collect_judgment_proxy_events(connection)
+}
+
+fn collect_judgment_proxy_events<
+    T: FromIterator<thala_domain::judgment_provider::JudgmentProxyEventRecord>,
+>(
+    connection: &Connection,
+) -> Result<T, StoreError> {
     use thala_domain::judgment_provider::JudgmentProxyRefusalReason as Refusal;
     let mut statement = connection.prepare(
         "SELECT event_id, peer_addr, peer_uid, target, refusal, upstream_local_addr, upstream_remote_addr,

@@ -29,10 +29,10 @@ use thala_domain::job::{JobRef, UidLeaseRecord};
 use thala_domain::judgment_provider::{JudgmentProxyEventRecord, JEV_ENDPOINT_HOST};
 use thala_domain::trial::EnvelopeUsageView;
 use thala_domain::trial::{
-    address_ip, address_port, container_egress_verdict_with, docker_api_target,
-    docker_probe_sample, egress_verdict_with_attribution, proxy_egress_allowed,
-    EgressHostEventRecord, EgressResolutionRecord, EgressSampleRecord, EgressVerdict,
-    EgressVerdictRecord, DOCKER_PROBE_DNS_STATE, DOCKER_PROBE_TCP_STATE,
+    address_ip, address_port, docker_api_target, docker_probe_sample,
+    egress_verdict_with_attribution, EgressHostEventRecord, EgressResolutionRecord,
+    EgressSampleRecord, EgressVerdict, EgressVerdictRecord, JudgmentProxyEvidence,
+    DOCKER_PROBE_DNS_STATE, DOCKER_PROBE_TCP_STATE,
 };
 use thala_store::connection::StoreError;
 
@@ -1439,7 +1439,7 @@ impl EgressSamples {
         events: &[EgressHostEventRecord],
         judgment_uid: u32,
         container_window: (u64, u64),
-        proxy_events: &[JudgmentProxyEventRecord],
+        proxy_evidence: &JudgmentProxyEvidence,
         windows: impl IntoIterator<Item = (&'a JobRef, (u64, u64))>,
     ) -> Result<Self, StoreError> {
         // 每個待判定時窗只需要一筆實際取樣時間來排除 NoSamples。
@@ -1452,7 +1452,7 @@ impl EgressSamples {
             events,
             judgment_uid,
             container_window,
-            proxy_events,
+            proxy_evidence,
             pending,
         )
     }
@@ -1462,7 +1462,7 @@ impl EgressSamples {
         events: &[EgressHostEventRecord],
         judgment_uid: u32,
         container_window: (u64, u64),
-        proxy_events: &[JudgmentProxyEventRecord],
+        proxy_evidence: &JudgmentProxyEvidence,
         mut pending: BTreeMap<&JobRef, Vec<(u64, u64)>>,
     ) -> Result<Self, StoreError> {
         let mut times = BTreeMap::<(&str, Option<&str>), Vec<u64>>::new();
@@ -1480,7 +1480,6 @@ impl EgressSamples {
         }
         let mut by_job = BTreeMap::<JobRef, Vec<u64>>::new();
         let mut records = Vec::new();
-        let disclose = thala_domain::trial::judgment_egress_filter(judgment_uid, proxy_events);
         let mut judgment_addrs = BTreeSet::new();
         let mut proxy_addrs = BTreeSet::new();
         thala_store::facts::visit_egress_samples(connection, |sample| {
@@ -1512,7 +1511,9 @@ impl EgressSamples {
             if !docker_probe_sample(sample) && !may_match(sample.local_addr.as_deref()) {
                 // 無對應事件的取樣只參與容器判定。同一時窗內，判斷與代理各依遠端位址
                 // 第一次違規的順序揭露。先核對代理 DNS 放行時窗，再依位址去重。
-                if !(container_window.0..=container_window.1).contains(&at) || !disclose(sample) {
+                if !(container_window.0..=container_window.1).contains(&at)
+                    || !proxy_evidence.disclose(judgment_uid, sample)
+                {
                     return;
                 }
                 let seen = if sample.uid == Some(judgment_uid) {
@@ -1556,7 +1557,7 @@ pub(crate) struct EgressEvidence<'a> {
     chronological: bool,
     daemon_dns_times: Vec<u64>,
     job_events: OnceLock<Vec<Option<JobEvent<'a>>>>,
-    proxy_events: &'a [JudgmentProxyEventRecord],
+    proxy_evidence: &'a JudgmentProxyEvidence,
     provider_hosts: &'a BTreeSet<String>,
     service_uids: &'a BTreeSet<u32>,
 }
@@ -1566,7 +1567,7 @@ impl<'a> EgressEvidence<'a> {
         samples: &'a EgressSamples,
         resolutions: &'a [EgressResolutionRecord],
         host_events: Cow<'_, [EgressHostEventRecord]>,
-        proxy_events: &'a [JudgmentProxyEventRecord],
+        proxy_evidence: &'a JudgmentProxyEvidence,
         provider_hosts: &'a BTreeSet<String>,
         service_uids: &'a BTreeSet<u32>,
     ) -> Self {
@@ -1594,7 +1595,7 @@ impl<'a> EgressEvidence<'a> {
                 .all(|w| w[0].observed_unix_ms <= w[1].observed_unix_ms),
             events,
             daemon_dns_times,
-            proxy_events,
+            proxy_evidence,
             provider_hosts,
             service_uids,
         }
@@ -1675,7 +1676,7 @@ impl<'a> EgressEvidence<'a> {
                     if docker_probe_event(event, &self.index, &self.probes) {
                         return None;
                     }
-                    let proxy = proxy_egress_allowed(event, self.proxy_events, self.provider_hosts);
+                    let proxy = self.proxy_evidence.allows(event, self.provider_hosts);
                     Some(JobEvent {
                         owner: event_owner(event, &self.index, (0, u64::MAX), self.service_uids),
                         proxy,
@@ -1762,11 +1763,10 @@ impl<'a> EgressEvidence<'a> {
         job_windows: &[(JobRef, u64, u64)],
     ) -> Vec<EgressVerdict> {
         let window = self.samples.container_window;
-        let mut verdicts = container_egress_verdict_with(
+        let mut verdicts = self.proxy_evidence.container_verdict(
             window,
             &self.events,
             &self.samples.records,
-            self.proxy_events,
             self.provider_hosts,
             self.samples.judgment_uid,
             job_windows,
@@ -1814,12 +1814,13 @@ pub fn job_egress_verdict_with_services(
     provider_hosts: &BTreeSet<String>,
     service_uids: &BTreeSet<u32>,
 ) -> Result<EgressVerdict, StoreError> {
+    let proxy_evidence: JudgmentProxyEvidence = proxy_events.iter().collect();
     let samples = EgressSamples::load(
         connection,
         host_events,
         crate::config::CONTAINER_JUDGMENT_UID.0,
         window,
-        proxy_events,
+        &proxy_evidence,
         [(job, window)],
     )?;
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
@@ -1827,7 +1828,7 @@ pub fn job_egress_verdict_with_services(
         &samples,
         &resolutions,
         host_events.into(),
-        proxy_events,
+        &proxy_evidence,
         provider_hosts,
         service_uids,
     )
@@ -1850,24 +1851,24 @@ pub fn gate_egress_verdict_with_services(
         host_events,
         crate::config::CONTAINER_JUDGMENT_UID.0,
         window,
-        &[],
+        &JudgmentProxyEvidence::default(),
         [],
     )?;
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
-    let proxy_events = thala_store::facts::load_judgment_proxy_events(connection)?;
+    let proxy_evidence = thala_store::facts::load_judgment_proxy_evidence(connection)?;
     let provider_hosts = egress_provider_hosts();
     Ok(EgressEvidence::new(
         &samples,
         &resolutions,
         host_events.into(),
-        &proxy_events,
+        &proxy_evidence,
         &provider_hosts,
         service_uids,
     )
     .job_verdict(job, window, None))
 }
 
-/// 容器層（daemon 主體）外連判定：載入全部樣本，交給 domain 的 [`container_egress_verdict_with`]。
+/// 容器層（daemon 主體）外連判定：載入全部樣本，交給 domain 的 [`JudgmentProxyEvidence::container_verdict`]。
 ///
 /// daemon 白名單＝`daemon_hosts` ∪ 各 harness 白名單聯集（R65：涵蓋 discovery 每 600 秒的 provider 連線；
 /// 無名列以解析 IP 聯集比對）∪ 對到探針樣本的 docker 探針（F1；R83）。取樣確認由服務 UID 持有的事件（F3b(i)）即使落在 job
@@ -1884,12 +1885,13 @@ pub fn container_egress_verdict_with_services(
     job_windows: &[(JobRef, u64, u64)],
     service_uids: &BTreeSet<u32>,
 ) -> Result<Vec<EgressVerdict>, StoreError> {
+    let proxy_evidence: JudgmentProxyEvidence = proxy_events.iter().collect();
     let samples = EgressSamples::load(
         connection,
         host_events,
         judgment_uid,
         window,
-        proxy_events,
+        &proxy_evidence,
         [],
     )?;
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
@@ -1897,7 +1899,7 @@ pub fn container_egress_verdict_with_services(
         &samples,
         &resolutions,
         host_events.into(),
-        proxy_events,
+        &proxy_evidence,
         provider_hosts,
         service_uids,
     )
@@ -2270,6 +2272,7 @@ mod tests {
 
     #[test]
     fn sample_presence_matches_all_rows_for_every_requested_window() {
+        let proxy_evidence = JudgmentProxyEvidence::default();
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto, socket_state,
@@ -2299,7 +2302,7 @@ mod tests {
             &events,
             31_001,
             (0, 20_000),
-            &[],
+            &proxy_evidence,
             windows.map(|w| (&job, w)),
         )
         .unwrap();
@@ -2311,7 +2314,7 @@ mod tests {
             &selected,
             &[],
             events.as_slice().into(),
-            &[],
+            &proxy_evidence,
             &hosts,
             &services,
         );
@@ -2335,6 +2338,7 @@ mod tests {
 
     #[test]
     fn sample_selection_preserves_presence_legacy_and_unmatched_service_evidence() {
+        let proxy_evidence = JudgmentProxyEvidence::default();
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(
             "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto, socket_state,
@@ -2358,7 +2362,7 @@ mod tests {
             &events,
             31_001,
             (0, 20_000),
-            &[],
+            &proxy_evidence,
             [(&job, (0, 20_000))],
         )
         .unwrap();
@@ -2373,7 +2377,7 @@ mod tests {
             &selected,
             &[],
             events.as_slice().into(),
-            &[],
+            &proxy_evidence,
             &hosts,
             &services,
         );
@@ -2411,7 +2415,7 @@ mod tests {
             &events,
             31_001,
             (0, 20_000),
-            &[],
+            &proxy_evidence,
             [(&job, (0, 20_000))],
         )
         .unwrap();
@@ -2425,7 +2429,7 @@ mod tests {
             &events,
             31_001,
             (0, 20_000),
-            &[],
+            &proxy_evidence,
             [(&job, (0, 20_000))]
         )
         .is_err());
@@ -2461,7 +2465,8 @@ mod tests {
         thala_store::write::record_egress_samples(&db, &all).unwrap();
         let window = (1_000, 9_000);
         let proxies = [sample_proxy_event("dns", None, None)];
-        let selected = EgressSamples::load(&db, &[], 31_001, window, &proxies, []).unwrap();
+        let proxy_evidence: JudgmentProxyEvidence = proxies.iter().collect();
+        let selected = EgressSamples::load(&db, &[], 31_001, window, &proxy_evidence, []).unwrap();
         assert_eq!(
             selected.records.iter().collect::<Vec<_>>(),
             [&all[1], &all[3], &all[5], &all[10], &all[12]]
@@ -2472,7 +2477,7 @@ mod tests {
             &selected,
             &[],
             Vec::new().into(),
-            &proxies,
+            &proxy_evidence,
             &hosts,
             &services,
         );
@@ -2493,7 +2498,8 @@ mod tests {
         let mut event = host_event(4_200);
         event.remote_addr = "127.0.0.1:123".into();
         event.proto = "udp".into();
-        let selected = EgressSamples::load(&db, &[event], 31_001, (0, 0), &proxies, []).unwrap();
+        let selected =
+            EgressSamples::load(&db, &[event], 31_001, (0, 0), &proxy_evidence, []).unwrap();
         assert_eq!(selected.records, all[6..7]);
     }
 
@@ -2547,6 +2553,7 @@ mod tests {
 
     #[test]
     fn batched_verdicts_match_individual_results_in_request_order() {
+        let proxy_evidence = JudgmentProxyEvidence::default();
         let job = JobRef {
             job: "j".into(),
             attempt: 1,
@@ -2577,7 +2584,7 @@ mod tests {
             &samples,
             &resolutions,
             events.into(),
-            &[],
+            &proxy_evidence,
             &hosts,
             &services,
         );
@@ -2609,6 +2616,7 @@ mod tests {
 
     #[test]
     fn job_events_preserve_order_ties_and_empty_windows() {
+        let proxy_evidence = JudgmentProxyEvidence::default();
         let samples = EgressSamples {
             by_job: BTreeMap::new(),
             records: Vec::new(),
@@ -2623,7 +2631,7 @@ mod tests {
                 &samples,
                 &[],
                 events.as_slice().into(),
-                &[],
+                &proxy_evidence,
                 &hosts,
                 &services,
             );
@@ -2643,6 +2651,7 @@ mod tests {
 
     #[test]
     fn legacy_samples_keep_the_inclusive_window_and_all_job_timestamps() {
+        let proxy_evidence = JudgmentProxyEvidence::default();
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto, socket_state,
@@ -2660,7 +2669,8 @@ mod tests {
             .iter()
             .filter_map(|s| s.job.as_ref().map(|job| (job, (0, 20_000))));
         let selected =
-            EgressSamples::load(&db, &events, 31_001, (0, 20_000), &[], windows).unwrap();
+            EgressSamples::load(&db, &events, 31_001, (0, 20_000), &proxy_evidence, windows)
+                .unwrap();
         assert_eq!(selected.records, all[1..=2]);
         assert!(selected.records[0].job.is_none());
         assert_eq!(selected.records[1].proto, "tcp6");
@@ -2679,14 +2689,17 @@ mod tests {
             [12001]
         );
         assert_eq!(all[4].uid, None);
-        assert!(EgressSamples::load(&db, &[], 31_001, (0, 20_000), &[], [])
-            .unwrap()
-            .records
-            .is_empty());
+        assert!(
+            EgressSamples::load(&db, &[], 31_001, (0, 20_000), &proxy_evidence, [])
+                .unwrap()
+                .records
+                .is_empty()
+        );
     }
 
     #[test]
     fn shared_egress_evidence_rechecks_window_edges_and_clock_reversals() {
+        let proxy_evidence = JudgmentProxyEvidence::default();
         let job = JobRef {
             job: "job".into(),
             attempt: 1,
@@ -2728,7 +2741,7 @@ mod tests {
                 &selected,
                 &[],
                 std::slice::from_ref(&event).into(),
-                &[],
+                &proxy_evidence,
                 &hosts,
                 &services,
             );

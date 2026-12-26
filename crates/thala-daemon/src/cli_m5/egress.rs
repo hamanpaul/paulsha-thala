@@ -103,8 +103,8 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     let tx = connection
         .unchecked_transaction()
         .map_err(|_| CliError::Store)?;
-    let proxy_events =
-        thala_store::facts::load_judgment_proxy_events(&tx).map_err(|_| CliError::Store)?;
+    let proxy_evidence =
+        thala_store::facts::load_judgment_proxy_evidence(&tx).map_err(|_| CliError::Store)?;
     let resolutions =
         thala_store::facts::load_egress_resolutions(&tx, None).map_err(|_| CliError::Store)?;
     let provider_hosts = trial_sampler::egress_provider_hosts();
@@ -280,7 +280,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         &input.events,
         config.egress_judgment_uid(),
         container_window,
-        &proxy_events,
+        &proxy_evidence,
         jobs.iter()
             .filter_map(|(job, _, window)| window.map(|w| (job, w))),
     )
@@ -289,7 +289,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         &samples,
         &resolutions,
         input.events.into(),
-        &proxy_events,
+        &proxy_evidence,
         &provider_hosts,
         &service_uids,
     );

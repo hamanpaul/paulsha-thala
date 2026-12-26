@@ -1348,48 +1348,62 @@ pub fn load_isolation_probes(
 /// 全部外連樣本（依 sample_id）。
 pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRecord>, StoreError> {
     let mut samples = Vec::new();
-    visit_egress_samples(connection, |sample| samples.push(sample))?;
+    visit_egress_samples(connection, |sample| samples.push(sample.clone()))?;
     Ok(samples)
 }
 
 /// 依 sample_id 逐列解碼，包含呼叫者最後不採用的樣本。任何一列失敗仍中止整次讀取。
 pub fn visit_egress_samples(
     connection: &Connection,
-    mut visit: impl FnMut(EgressSampleRecord),
+    mut visit: impl FnMut(&EgressSampleRecord),
 ) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid, local_addr
          FROM egress_samples ORDER BY sample_id",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<u32>>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, Option<u32>>(6)?,
-            row.get::<_, Option<String>>(7)?,
-        ))
-    })?;
-    for row in rows {
-        let (job, attempt, proto, state, observed, remote, uid, local_addr) = row?;
-        visit(EgressSampleRecord {
-            job: match (job, attempt) {
-                (Some(job), Some(attempt)) => Some(JobRef {
-                    job: JobId::from(job),
-                    attempt,
-                }),
-                _ => None,
-            },
-            proto,
-            socket_state: state,
-            observed_unix_ms: unsigned(observed, "observed_unix_ms")?,
-            remote_addr: remote,
-            uid,
-            local_addr,
-        });
+    // 串流判定只會留下少數樣本。重用上一列的字串容量，必要時才複製整列。
+    let mut sample = EgressSampleRecord {
+        job: None,
+        proto: String::new(),
+        socket_state: String::new(),
+        observed_unix_ms: 0,
+        remote_addr: String::new(),
+        uid: None,
+        local_addr: None,
+    };
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let text = |column| super::snapshot_text(row, column);
+        let optional = |column| match row.get_ref(column)? {
+            rusqlite::types::ValueRef::Null => Ok(None),
+            _ => text(column).map(Some),
+        };
+        let job = optional(0)?;
+        let attempt = row.get::<_, Option<u32>>(1)?;
+        if let (Some(id), Some(attempt)) = (job, attempt) {
+            let current = sample.job.get_or_insert_with(|| JobRef {
+                job: JobId(String::new()),
+                attempt,
+            });
+            id.as_ref().clone_into(&mut current.job.0);
+            current.attempt = attempt;
+        } else {
+            sample.job = None;
+        }
+        text(2)?.as_ref().clone_into(&mut sample.proto);
+        text(3)?.as_ref().clone_into(&mut sample.socket_state);
+        let observed: i64 = row.get(4)?;
+        text(5)?.as_ref().clone_into(&mut sample.remote_addr);
+        sample.uid = row.get(6)?;
+        if let Some(local) = optional(7)? {
+            local
+                .as_ref()
+                .clone_into(sample.local_addr.get_or_insert_with(String::new));
+        } else {
+            sample.local_addr = None;
+        }
+        sample.observed_unix_ms = unsigned(observed, "observed_unix_ms")?;
+        visit(&sample);
     }
     Ok(())
 }

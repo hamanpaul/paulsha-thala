@@ -75,7 +75,11 @@ check_gate() {
     fmt) run fmt cargo fmt --all -- --check ;;
     clippy) run clippy cargo clippy --workspace --all-targets -- -D warnings ;;
     # WP14 and other lifecycle regressions are cfg(feature = "test-support").
-    test) run test "${test_driver[@]}" cargo test --workspace --features thala-daemon/test-support --no-fail-fast ;;
+    test) (
+      # 權限案例的暫存目錄應只有擁有者可寫。保留呼叫端更嚴格的限制。
+      umask g-w,o-w || exit 1
+      run test "${test_driver[@]}" cargo test --workspace --features thala-daemon/test-support --no-fail-fast
+    ) ;;
     python) run python check_python ;;
     windows)
       run windows cargo check --workspace --all-targets --target x86_64-pc-windows-gnu || rc=1

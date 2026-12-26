@@ -123,3 +123,17 @@ def test_linux_ci_passes_pretty_only_to_libtest(monkeypatch):
         assert sorted(call.args[0] for call in execute.call_args_list) == sorted(
             [*cargo, *batch, *harness] for batch in (["--lib"], ["--bins"], ["--test", "case"], ["--doc"])
         )
+
+
+def test_gate_keeps_stricter_umask_for_permission_fixtures(tmp_path):
+    cargo = tmp_path / "cargo"
+    cargo.write_text("#!/bin/bash\numask\n")
+    cargo.chmod(0o755)
+    for initial, expected in (("0002", "0022"), ("0077", "0077")):
+        result = subprocess.run(
+            ["bash", "-c", 'umask "$1"; bash "$2" "$3" test', "gate",
+             initial, Path(gate.__file__).with_name("gates.sh"), tmp_path],
+            env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", HOME=str(tmp_path)),
+            text=True, capture_output=True, check=True,
+        )
+        assert expected in result.stdout.splitlines()

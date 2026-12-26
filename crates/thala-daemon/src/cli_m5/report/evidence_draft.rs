@@ -193,7 +193,7 @@ pub(super) fn run(
 
     let probes = facts::load_isolation_probes(&tx).map_err(store)?;
     let resolutions = facts::load_egress_resolutions(&tx, None).map_err(store)?;
-    let proxy_events = facts::load_judgment_proxy_events(&tx).map_err(store)?;
+    let proxy_evidence = facts::load_judgment_proxy_evidence(&tx).map_err(store)?;
     // P10a（sol 審查 D）：與 finalize 相同的歷史判定，草稿一併列出歷史阻擋與揭露。
     let history = facts::load_egress_verdicts(&tx, None).map_err(store)?;
 
@@ -259,7 +259,7 @@ pub(super) fn run(
         &events,
         config.egress_judgment_uid(),
         (window[0], window[1]),
-        &proxy_events,
+        &proxy_evidence,
         jobs.iter().filter_map(TrialJob::egress_window),
     )
     .map_err(store)?;
@@ -268,7 +268,7 @@ pub(super) fn run(
         &samples,
         &resolutions,
         events.into(),
-        &proxy_events,
+        &proxy_evidence,
         &provider_hosts,
         &service_uids,
     );

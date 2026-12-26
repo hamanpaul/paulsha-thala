@@ -564,14 +564,14 @@ impl ProxyWindows {
 /// 從同一份 SQLite snapshot 逐列收集放行證據，供 job、容器事件與 UID 取樣共用。
 /// 位址依原字串比對。只有 DNS 查詢名和代理目標忽略 ASCII 大小寫。
 #[derive(Default)]
-pub struct JudgmentProxyEvidence {
+pub struct JudgmentProxyFacts {
     upstreams: BTreeMap<String, ProxyWindows>,
     queries: BTreeMap<String, ProxyWindows>,
     remotes: BTreeSet<String>,
     dns_samples: ProxyWindows,
 }
 
-impl<T: std::borrow::Borrow<JudgmentProxyEventRecord>> FromIterator<T> for JudgmentProxyEvidence {
+impl<T: std::borrow::Borrow<JudgmentProxyEventRecord>> FromIterator<T> for JudgmentProxyFacts {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut evidence = Self::default();
         for record in iter {
@@ -613,7 +613,7 @@ impl<T: std::borrow::Borrow<JudgmentProxyEventRecord>> FromIterator<T> for Judgm
     }
 }
 
-impl JudgmentProxyEvidence {
+impl JudgmentProxyFacts {
     /// Some 已由代理規則決定，None 則交各 job 或無主事件的白名單。
     pub fn allows(
         &self,
@@ -816,7 +816,7 @@ pub fn egress_verdict_with(
     provider_hosts: &BTreeSet<String>,
     allowed: impl Fn(usize, &EgressHostEventRecord) -> bool,
 ) -> EgressVerdict {
-    let evidence: JudgmentProxyEvidence = proxy_events.iter().collect();
+    let evidence: JudgmentProxyFacts = proxy_events.iter().collect();
     egress_verdict_with_attribution(
         job,
         window,
@@ -832,7 +832,7 @@ pub fn egress_verdict_with(
     )
 }
 
-/// 以借用的事件及其歸屬直接判定。呼叫端先依 [`JudgmentProxyEvidence::allows`] 判斷代理流量，
+/// 以借用的事件及其歸屬直接判定。呼叫端先依 [`JudgmentProxyFacts::allows`] 判斷代理流量，
 /// 尚未決定的事件再套用白名單。先檢查證據完整性，違規仍依第一次出現順序揭露。
 pub fn egress_verdict_with_attribution<'a, 'b, T>(
     job: &JobRef,
@@ -899,7 +899,7 @@ pub fn container_egress_verdict_with(
     daemon_allowed: impl Fn(&EgressHostEventRecord) -> bool,
     service_owned: impl Fn(&EgressHostEventRecord) -> bool,
 ) -> Vec<EgressVerdict> {
-    let evidence: JudgmentProxyEvidence = proxy_events.iter().collect();
+    let evidence: JudgmentProxyFacts = proxy_events.iter().collect();
     evidence.container_verdict(
         window,
         host_events,
@@ -912,7 +912,7 @@ pub fn container_egress_verdict_with(
     )
 }
 
-impl JudgmentProxyEvidence {
+impl JudgmentProxyFacts {
     /// 套用 [`container_egress_verdict_with`] 的判定，重用與 job 相同的放行證據。
     #[allow(clippy::too_many_arguments)]
     pub fn container_verdict(
@@ -1550,7 +1550,7 @@ mod tests {
             }
         }
         events.reverse();
-        let evidence: JudgmentProxyEvidence = proxies.iter().collect();
+        let evidence: JudgmentProxyFacts = proxies.iter().collect();
         for event in &events {
             let decision = evidence.allows(event, &providers);
             let expected = if judgment_proxy_traffic(event, &proxies, &providers) {
@@ -1576,7 +1576,7 @@ mod tests {
             proxy_event("early", 1, 2),
             proxy_event("outer", 8_000, 20_000),
         ];
-        let evidence: JudgmentProxyEvidence = proxies.iter().collect();
+        let evidence: JudgmentProxyFacts = proxies.iter().collect();
         for at in [
             0,
             2_002,

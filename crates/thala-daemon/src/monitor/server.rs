@@ -323,7 +323,7 @@ fn read_json_line<C: MonitorConnection>(
     stop: &AtomicBool,
     limits: ServeLimits,
 ) -> io::Result<Option<Vec<u8>>> {
-    read_json_line_with_timeout_hook(
+    read_json_line_with_hooks(
         reader,
         stop,
         limits.request_idle_timeout,
@@ -344,17 +344,28 @@ fn read_json_line_with_timeout(
     stop: &AtomicBool,
     idle_timeout: Duration,
 ) -> io::Result<Option<Vec<u8>>> {
-    read_json_line_with_timeout_hook(
+    read_json_line_with_timeout_hook(reader, stop, idle_timeout, MAX_JSON_LINE, |_, _| {})
+}
+
+#[cfg(test)]
+fn read_json_line_with_timeout_hook<R: BufRead>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    idle_timeout: Duration,
+    max_json_line: usize,
+    set_deadline: impl FnMut(&mut R, Instant),
+) -> io::Result<Option<Vec<u8>>> {
+    read_json_line_with_hooks(
         reader,
         stop,
         idle_timeout,
-        MAX_JSON_LINE,
-        |_, _| {},
+        max_json_line,
+        set_deadline,
         sleep_for_io,
     )
 }
 
-fn read_json_line_with_timeout_hook<R: BufRead>(
+fn read_json_line_with_hooks<R: BufRead>(
     reader: &mut R,
     stop: &AtomicBool,
     idle_timeout: Duration,
@@ -1380,9 +1391,8 @@ fn current_unix_seconds() -> u64 {
 mod tests {
     use super::{
         bounded_events_after, query, query_with_after_watermark, query_with_snapshot_hooks,
-        read_json_line_with_timeout, read_json_line_with_timeout_hook, sleep_for_io,
-        write_all_with_timeout, write_reply, write_reply_until, ServeLimits, DEFAULT_SERVE_LIMITS,
-        MAX_JSON_LINE,
+        read_json_line_with_timeout, read_json_line_with_timeout_hook, write_all_with_timeout,
+        write_reply, write_reply_until, ServeLimits, DEFAULT_SERVE_LIMITS, MAX_JSON_LINE,
     };
     use std::fs;
     use std::io;
@@ -1999,7 +2009,7 @@ mod tests {
             assert!(timeout <= super::IO_POLL_INTERVAL);
             assert!(!stop.swap(true, Ordering::AcqRel));
         };
-        let received = read_json_line_with_timeout_hook(
+        let received = super::read_json_line_with_hooks(
             &mut WouldBlockReader,
             &stop,
             Duration::from_secs(30),
@@ -2056,7 +2066,6 @@ mod tests {
             Duration::from_secs(1),
             17,
             |_, _| {},
-            sleep_for_io,
         )
         .expect("a line exactly at the limit is read")
         .expect("a complete line is returned");
@@ -2076,7 +2085,6 @@ mod tests {
                 Duration::from_secs(1),
                 17,
                 |_, _| {},
-                sleep_for_io,
             )
             .expect_err("a line past the limit is rejected");
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);

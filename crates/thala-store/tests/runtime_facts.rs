@@ -1152,3 +1152,56 @@ fn unreadable_snapshot_id_still_takes_precedence_over_an_earlier_invalid_body() 
         Err(StoreError::Sqlite(Error::InvalidColumnType(0, name, Type::Null))) if name == "snapshot_id"
     ));
 }
+
+#[test]
+fn runtime_quota_validation_keeps_the_original_error_order() {
+    use thala_store::connection::StoreError;
+
+    let (db, facts, _) = seeded_m3(2);
+    let load = || load_claim_facts_with_runtime(&db, &facts.claim.id, "runtime", 800);
+    let body = SnapshotBody::AgentCapability {
+        available: Vec::new(),
+        discovered: Vec::new(),
+    };
+    // 舊版先反向解碼 quota 的 JSON，再依序完整驗證 discovery 和 quota。
+    db.execute_batch(
+        "INSERT INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+         VALUES ('quota-invalid','quota',700,'resource_race','{','invalid'),
+                ('cap-invalid','agent_capability',701,'resource_race','{}','invalid')",
+    ).unwrap();
+    db.execute(
+        "INSERT INTO snapshots(snapshot_id,kind,observed_seq,freshness_class,body_json,body_digest)
+         VALUES ('quota-id','quota',699,'resource_race',?1,'invalid')",
+        [serde_json::to_string(&quota_body(699)).unwrap()],
+    )
+    .unwrap();
+    let good = Snapshot::new(SnapshotKind::AgentCapability, Seq(702), body).unwrap();
+    thala_store::write::insert_snapshot(&db, &good).unwrap();
+    let quota = Snapshot::new(SnapshotKind::Quota, Seq(703), quota_body(703)).unwrap();
+    thala_store::write::insert_snapshot(&db, &quota).unwrap();
+    assert!(matches!(load(), Err(StoreError::Json(_))));
+    isolate_snapshot(&db, &"quota-invalid".into(), "fixture").unwrap();
+    assert!(load().unwrap_err().to_string().contains("cap-invalid"));
+    isolate_snapshot(&db, &"cap-invalid".into(), "fixture").unwrap();
+    assert!(load().unwrap_err().to_string().contains("quota-id"));
+    isolate_snapshot(&db, &"quota-id".into(), "fixture").unwrap();
+    assert_eq!(load().unwrap().resources.subscriptions.len(), 1);
+}
+
+fn quota_body(at: u64) -> SnapshotBody {
+    SnapshotBody::Quota(SubscriptionAvailability {
+        subscription: "codex".into(),
+        agent_model: thala_testkit::builders::builder_model(),
+        weekly_remaining_pct: Some((at % 100) as u8),
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: Some(at),
+        valid_until_unix: Some(at + 500),
+        weekly_observed_unix: Some(at),
+        five_hour_observed_unix: None,
+    })
+}

@@ -1400,7 +1400,8 @@ fn load_claim_facts_with_runtime_and_quota_ttl_in_transaction(
             "current runtime instance 不可為空".into(),
         ));
     }
-    let mut facts = load_claim_facts_in_transaction(connection, id)?;
+    let mut quotas = Ok(BTreeMap::new());
+    let mut facts = load_claim_with_children(connection, id, Some(&mut quotas))?;
     facts.current_runtime_instance_id = instance.to_owned();
     facts.exited_process_trees = load_process_tree_exits(connection, id)?
         .into_keys()
@@ -1437,7 +1438,7 @@ fn load_claim_facts_with_runtime_and_quota_ttl_in_transaction(
     facts.resources.running_jobs_per_subscription = per_subscription;
     let discoveries = load_runtime_discoveries(connection, Some(now_unix))?;
     facts.resources.subscriptions =
-        load_runtime_subscriptions(connection, &discoveries, now_unix, weekly_quota_ttl_secs)?;
+        runtime_subscriptions(quotas?, &discoveries, now_unix, weekly_quota_ttl_secs);
     // pi discovery remains visible to monitor/capability consumers, but cannot authorize
     // a paid dispatch through M1's alternative-subscription branch.
     facts
@@ -1620,9 +1621,9 @@ fn visit_runtime_snapshots(
     result
 }
 
-fn load_runtime_quotas(
-    connection: &Connection,
-) -> Result<BTreeMap<(String, AgentModel), SubscriptionAvailability>, StoreError> {
+type RuntimeQuotas = BTreeMap<(String, AgentModel), SubscriptionAvailability>;
+
+fn load_runtime_quotas(connection: &Connection) -> Result<RuntimeQuotas, StoreError> {
     let mut quotas = BTreeMap::new();
     visit_runtime_snapshots(connection, "quota", |body| {
         if let SnapshotBody::Quota(value) = body {
@@ -1649,13 +1650,12 @@ pub fn load_runtime_agent_observations(
     ))
 }
 
-fn load_runtime_subscriptions(
-    connection: &Connection,
+fn runtime_subscriptions(
+    mut quotas: RuntimeQuotas,
     discoveries: &BTreeMap<HarnessKind, DiscoveryRecord>,
     now_unix: u64,
     weekly_quota_ttl_secs: u64,
-) -> Result<Vec<SubscriptionAvailability>, StoreError> {
-    let mut quotas = load_runtime_quotas(connection)?;
+) -> Vec<SubscriptionAvailability> {
     for discovery in discoveries.values() {
         for model in &discovery.available_models {
             let key = (
@@ -1701,7 +1701,7 @@ fn load_runtime_subscriptions(
         }
         *row = stored;
     }
-    Ok(rows)
+    rows
 }
 
 // 未指定時間時保留原始觀測（包含失敗期限），供 Core 安排重新盤點。
@@ -2124,7 +2124,12 @@ pub fn load_runtime_status(
     now_unix: u64,
 ) -> Result<RuntimeStatusView, StoreError> {
     let discoveries = load_runtime_discoveries(connection, Some(now_unix))?;
-    let subscriptions = load_runtime_subscriptions(connection, &discoveries, now_unix, 21_600)?;
+    let subscriptions = runtime_subscriptions(
+        load_runtime_quotas(connection)?,
+        &discoveries,
+        now_unix,
+        21_600,
+    );
     let subscription_quotas =
         thala_domain::projection::subscription_quota_views(&subscriptions, now_unix);
     let agents = subscriptions.into_iter()
@@ -2424,7 +2429,15 @@ pub(crate) fn load_claim_facts_in_transaction(
     connection: &Connection,
     id: &ClaimId,
 ) -> Result<ClaimFacts, StoreError> {
-    let mut facts = load_claim_facts_without_child_outputs(connection, id)?;
+    load_claim_with_children(connection, id, None)
+}
+
+fn load_claim_with_children(
+    connection: &Connection,
+    id: &ClaimId,
+    quotas: Option<&mut Result<RuntimeQuotas, StoreError>>,
+) -> Result<ClaimFacts, StoreError> {
+    let mut facts = load_claim_base(connection, id, quotas)?;
     // §13.5 第 33 列（m5-owner-64）：只有 Core 建立的子 claim（spawn 列）參與；M1～M4 的 claim 恆為空。
     facts.child_outputs = m5::load_child_outputs(connection, &facts.child_spawns)?;
     Ok(facts)
@@ -2435,6 +2448,14 @@ pub(crate) fn load_claim_facts_in_transaction(
 pub(crate) fn load_claim_facts_without_child_outputs(
     connection: &Connection,
     id: &ClaimId,
+) -> Result<ClaimFacts, StoreError> {
+    load_claim_base(connection, id, None)
+}
+
+fn load_claim_base(
+    connection: &Connection,
+    id: &ClaimId,
+    quotas: Option<&mut Result<RuntimeQuotas, StoreError>>,
 ) -> Result<ClaimFacts, StoreError> {
     // The first read pins a single WAL snapshot for every fact assembled below.
     let observed_seq: i64 = connection.query_row(
@@ -2560,7 +2581,7 @@ pub(crate) fn load_claim_facts_without_child_outputs(
     let candidate_refs = load_candidate_refs(connection, id)?;
     let cleanup_candidate_references = load_cleanup_candidate_references(connection, id, &claim)?;
     let effective = latest_authorization.as_ref().unwrap_or(&authorization);
-    let mut resources = load_resources(connection, effective)?;
+    let mut resources = load_resources(connection, effective, quotas)?;
     resources.concurrency_limits = active_concurrency_limits(
         connection,
         id,
@@ -3180,10 +3201,9 @@ fn active_concurrency_limits(
     )
 }
 
-fn load_resources(
+fn load_stored_subscriptions(
     connection: &Connection,
-    authorization: &Authorization,
-) -> Result<ResourceFacts, StoreError> {
+) -> Result<Vec<SubscriptionAvailability>, StoreError> {
     let mut statement = connection.prepare_cached(
         "SELECT body_json FROM snapshots s WHERE kind = 'quota'
          AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
@@ -3199,6 +3219,26 @@ fn load_resources(
                 .or_insert(value);
         }
     }
+    Ok(subscriptions.into_values().collect())
+}
+
+fn load_resources(
+    connection: &Connection,
+    authorization: &Authorization,
+    quotas: Option<&mut Result<RuntimeQuotas, StoreError>>,
+) -> Result<ResourceFacts, StoreError> {
+    // runtime 會重建 subscriptions。完整核對成功時，同一交易內不必再反向解碼全部 quota。
+    // 若發現損壞，仍按原順序讀取，保留 JSON 與其他 facts 的錯誤優先權。
+    let subscriptions = if let Some(verified) = quotas {
+        *verified = load_runtime_quotas(connection);
+        if verified.is_ok() {
+            Vec::new()
+        } else {
+            load_stored_subscriptions(connection)?
+        }
+    } else {
+        load_stored_subscriptions(connection)?
+    };
     // This query runs inside the read transaction opened by `load_claim_facts`, so counts for
     // every claim share the same SQLite snapshot as the rest of ClaimFacts.
     let mut running_statement = connection.prepare_cached(
@@ -3229,7 +3269,7 @@ fn load_resources(
     let active_worktrees = u32::try_from(active_worktrees)
         .map_err(|_| StoreError::InvalidData("worktree 數量超出 u32 範圍".into()))?;
     Ok(ResourceFacts {
-        subscriptions: subscriptions.into_values().collect(),
+        subscriptions,
         api_budget_remaining,
         running_jobs_global: running_global,
         running_jobs_per_subscription: per_subscription,

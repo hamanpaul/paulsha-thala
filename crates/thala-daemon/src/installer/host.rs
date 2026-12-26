@@ -224,14 +224,16 @@ pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), Ins
     fs::create_dir_all(parent).map_err(io_error)?;
     let temporary = parent.join(format!(".installer-{}.tmp", nonce()));
     let result = (|| {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&temporary)
             .map_err(io_error)?;
-        serde_json::to_writer_pretty(&mut file, value).map_err(io_error)?;
-        file.write_all(b"\n").map_err(io_error)?;
+        let mut out = std::io::BufWriter::new(&file);
+        serde_json::to_writer_pretty(&mut out, value).map_err(io_error)?;
+        out.write_all(b"\n").map_err(io_error)?;
+        out.flush().map_err(io_error)?;
         file.sync_all().map_err(io_error)?;
         fs::rename(&temporary, path).map_err(io_error)?;
         File::open(parent)

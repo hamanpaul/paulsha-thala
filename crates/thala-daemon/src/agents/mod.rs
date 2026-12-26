@@ -230,7 +230,7 @@ pub trait CommandRunPort {
 }
 
 pub fn load_harness_command_table(path: impl AsRef<Path>) -> io::Result<HarnessCommandTable> {
-    let table: HarnessCommandTable = serde_json::from_reader(File::open(path)?)
+    let table: HarnessCommandTable = serde_json::from_reader(io::BufReader::new(File::open(path)?))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if !harness_table_free_commands_valid(&table) {
         return Err(io::Error::new(

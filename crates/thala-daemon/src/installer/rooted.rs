@@ -251,16 +251,18 @@ impl Root {
         let temp = format!(".installer-{}.tmp", super::host::nonce());
         let temp_path = anchor(&parent).join(&temp);
         let result = (|| {
-            let mut file = OpenOptions::new()
+            let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&temp_path)
                 .map_err(error)?;
-            serde_json::to_writer_pretty(&mut file, value)
+            let mut out = std::io::BufWriter::new(&file);
+            serde_json::to_writer_pretty(&mut out, value)
                 .map_err(|e| InstallerError::Adapter(e.to_string()))?;
-            file.write_all(b"\n").map_err(error)?;
+            out.write_all(b"\n").map_err(error)?;
+            out.flush().map_err(error)?;
             file.sync_all().map_err(error)?;
             fs::rename(&temp_path, anchor(&parent).join(name)).map_err(error)?;
             parent.sync_all().map_err(error)
@@ -622,6 +624,34 @@ mod in_directory_surface {
         let root = Root::open(dir.path()).unwrap();
         root.mkdir("workspace").unwrap();
         (dir, root)
+    }
+
+    #[test]
+    fn journal_writes_keep_pretty_json_and_never_publish_a_partial_value() {
+        use crate::installer::host::atomic_json;
+        let (dir, root) = root_with_workspace();
+        let host_path = dir.path().join("workspace/host.json");
+        let rooted_path = dir.path().join("workspace/rooted.json");
+        let value = vec!["判斷\n\t\\"; 4096];
+        let mut expected = serde_json::to_vec_pretty(&value).unwrap();
+        expected.push(b'\n');
+        atomic_json(&host_path, &value).unwrap();
+        root.json("workspace/rooted.json", &value).unwrap();
+        for path in [&host_path, &rooted_path] {
+            assert_eq!(fs::read(path).unwrap(), expected);
+        }
+
+        // 第一個欄位已超過緩衝區，第二個欄位含無法轉為 JSON 字串的鍵。
+        let invalid = (value, std::collections::BTreeMap::from([(vec![1], 2)]));
+        assert!(atomic_json(&host_path, &invalid).is_err());
+        assert!(root.json("workspace/rooted.json", &invalid).is_err());
+        for path in [&host_path, &rooted_path] {
+            assert_eq!(fs::read(path).unwrap(), expected);
+        }
+        assert_eq!(
+            fs::read_dir(dir.path().join("workspace")).unwrap().count(),
+            2
+        );
     }
 
     // F-C9-11：目錄內的 symlink 與 hardlink 也必須被 validate 擋下，外部 sentinel 不變。

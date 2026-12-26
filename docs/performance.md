@@ -17,7 +17,7 @@ unset THALA_TEST_SKIP_WALL_CLOCK
 /usr/bin/time -v bash scripts/gates.sh . test
 ```
 
-測試建置省略 DWARF 和符號表，開啟 SQLite、store 與 domain 的編譯最佳化。測試斷言、溢位檢查、案例數及逾時條件維持原設定。若要在測試失敗時查看帶函式名稱與行號的堆疊，可用 `CARGO_PROFILE_TEST_STRIP=none CARGO_PROFILE_TEST_DEBUG=2 RUST_BACKTRACE=1 cargo test` 重新建置。
+測試建置省略 DWARF 和符號表，開啟 SQLite、rusqlite、serde_json、store 與 domain 的編譯最佳化。測試斷言、溢位檢查、案例數及逾時條件維持原設定。若要在測試失敗時查看帶函式名稱與行號的堆疊，可用 `CARGO_PROFILE_TEST_STRIP=none CARGO_PROFILE_TEST_DEBUG=2 RUST_BACKTRACE=1 cargo test` 重新建置。
 
 若要比較預設併發，先執行 `unset RUST_TEST_THREADS`，兩個版本都沿用此環境。
 
@@ -27,7 +27,7 @@ F-CHD12 依輸入順序驗證所有原始碼，包含未被引用的檔案。走
 
 4 個驗證 release 探測次數的案例各自啟動同一份測試執行檔，以 `--exact` 執行自身，並確認子行程恰好通過 1 例。這樣可避免其他案例在 fork 時繼承尚未關閉的寫入描述元。原本注入一次 `ETXTBSY`、探測三次的斷言仍須通過。
 
-測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單只決定順序。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
+測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單只決定順序。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
 
 Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時執行各個 gate。Cargo 仍負責協調同一建置目錄的存取。Python 的六組測試各自在隔離的 HOME 執行，沿用原有探索條件與每組的 900 秒期限。輸出依既有順序排列，任何一組失敗都會使整體失敗。需要逐一執行時，可指定 `RUST_TEST_THREADS=1`。
 

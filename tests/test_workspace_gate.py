@@ -36,6 +36,15 @@ def test_each_workspace_target_is_selected_once():
     assert gate.groups([artifact("new", "example"), *targets], []) == [[]]
 
 
+def test_parallel_batches_respect_cpu_affinity_and_limit(monkeypatch):
+    monkeypatch.setattr(gate.sys, "platform", "linux")
+    for cpus, batches in [(1, 1), (3, 1), (4, 2), (10, 6), (20, 12), (200, 12)]:
+        monkeypatch.setattr(gate.os, "sched_getaffinity", lambda _, n=cpus: range(n), raising=False)
+        assert gate.worker_count() == batches
+    monkeypatch.setattr(gate.sys, "platform", "win32")
+    assert gate.worker_count() == 1
+
+
 def test_failed_batch_does_not_skip_later_targets(monkeypatch):
     monkeypatch.setattr(gate.sys, "platform", "linux")
     monkeypatch.setattr(gate.os, "sched_getaffinity", lambda _: range(8), raising=False)

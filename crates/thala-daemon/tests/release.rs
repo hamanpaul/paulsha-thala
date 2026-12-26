@@ -212,6 +212,9 @@ mod lifecycle {
     }
     #[test]
     fn s17c_9_lifecycle_install_recovers_from_transient_etxtbsy() {
+        if crate::common::isolated_release_probe() {
+            return;
+        }
         let f = Fixture::new();
         let mut attempts = 0;
         let manifest = f.install_with_probe("healthy5", |binary| {

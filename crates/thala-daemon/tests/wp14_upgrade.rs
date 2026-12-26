@@ -61,6 +61,9 @@ fn assert_installed_manifest(
 
 #[test]
 fn s17c_9_upgrade_fixture_recovers_from_transient_etxtbsy() {
+    if crate::common::isolated_release_probe() {
+        return;
+    }
     let runtime = common::TestRuntime::new().unwrap();
     let source = runtime.root.path().join("healthy5");
     thala_daemon::release::write_fixture_release(

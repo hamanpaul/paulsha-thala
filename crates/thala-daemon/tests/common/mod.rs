@@ -5,6 +5,7 @@ pub mod core_loop;
 pub mod daemon;
 pub mod discovery;
 pub mod harvest;
+mod isolated;
 pub mod launch;
 pub mod launch_recovery;
 pub mod monitor;
@@ -38,6 +39,14 @@ pub(super) const TEST_JOB_UID: u32 = 23_001;
 pub(super) const TEST_JOB_GID: u32 = 23_004;
 pub(super) const TEST_CORE_UID: u32 = 23_003;
 pub(super) const TEST_CORE_GID: u32 = 23_003;
+
+/// 另開同一個測試執行檔，避免其他案例在 fork 時繼承剛寫入的執行檔。
+/// 保留原本的探測、注入與呼叫次數，其餘測試仍可平行執行。
+pub fn isolated_release_probe() -> bool {
+    let thread = std::thread::current();
+    let test = thread.name().expect("測試案例名稱");
+    isolated::run_in_child(test, "THALA_RELEASE_PROBE_CHILD", false)
+}
 
 /// Prepare the isolated test database before a real Core, daemon, or CLI opens it through
 /// `open_checked`. Production startup deliberately does not create or migrate the database.

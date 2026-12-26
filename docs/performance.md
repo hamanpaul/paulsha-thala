@@ -23,6 +23,8 @@ unset THALA_TEST_SKIP_WALL_CLOCK
 
 測試 gate 的子行程會遮蔽群組與其他使用者的寫入權限，保留呼叫端更嚴格的 umask。直接執行 Cargo 時，沿用上述的 `umask 022`，讓暫存目錄符合權限案例的前提。
 
+F-CHD12 依輸入順序驗證所有原始碼，包含未被引用的檔案。走訪測試時逐檔解析，遇到相同路徑及模組的引用則重用已收集的測試內容，逐次保留各自的條件。可執行 `cargo test -p thala-store --test m5_chd12 -- --test-threads=1 --nocapture`，以同一份候選原始碼比對每行診斷、基準與候選案例數、重新命名和欄位證明。
+
 4 個驗證 release 探測次數的案例各自啟動同一份測試執行檔，以 `--exact` 執行自身，並確認子行程恰好通過 1 例。這樣可避免其他案例在 fork 時繼承尚未關閉的寫入描述元。原本注入一次 `ETXTBSY`、探測三次的斷言仍須通過。
 
 測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單只決定順序。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。

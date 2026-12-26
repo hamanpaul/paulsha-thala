@@ -451,13 +451,14 @@ fn restore_unit(
 #[cfg(target_os = "linux")]
 pub(super) fn parse_process_stat(stat: &str) -> Result<(char, u64), String> {
     let tail = stat.rsplit_once(')').ok_or("程序 stat 格式錯誤")?.1;
-    let fields: Vec<_> = tail.split_whitespace().collect();
+    let mut fields = tail.split_whitespace();
     let state = fields
-        .first()
+        .next()
         .and_then(|s| s.chars().next())
         .ok_or("缺少程序狀態")?;
+    // 狀態是第 3 欄，跳過第 4 至 21 欄後讀取啟動時間。
     let ticks = fields
-        .get(19)
+        .nth(18)
         .ok_or("缺少程序啟動時間")?
         .parse()
         .map_err(|_| "程序啟動時間錯誤")?;

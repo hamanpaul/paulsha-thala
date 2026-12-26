@@ -1,6 +1,8 @@
 """工作區測試分批後仍要執行每個目標、保留失敗與文件測試。"""
 
 import json
+import os
+from pathlib import Path
 import subprocess
 from unittest.mock import patch
 
@@ -66,3 +68,42 @@ def test_no_plan_or_explicit_serial_run(monkeypatch, tmp_path):
     with patch.object(subprocess, "call", return_value=101) as execute:
         assert gate.main(cargo) == 101
         execute.assert_called_once_with(cargo)
+
+
+def test_all_reports_every_failure_and_restores_python_homes(tmp_path):
+    def stub(name, body):
+        tool = tmp_path / name
+        tool.write_text("#!/bin/bash\n" + body)
+        tool.chmod(0o755)
+
+    stub("nproc", "echo 20")
+    stub("cargo", """
+case "$1" in
+  fmt) exit 10 ;;
+  test) exit 11 ;;
+  check) exit 12 ;;
+esac
+""")
+    stub("python3", """
+[[ -d "$HOME" && "$PYTHONDONTWRITEBYTECODE" == 1 ]] || exit 8
+printf '%s\n' "$HOME" >> homes
+[[ "${!#}" != 'm5_fixture_gate_regressions.py' ]]
+""")
+    for threads in ("1", "4"):
+        result = subprocess.run(
+            ["bash", Path(gate.__file__).with_name("gates.sh"), tmp_path, "all"],
+            env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}",
+                     HOME=str(tmp_path), RUST_TEST_THREADS=threads),
+            text=True, capture_output=True, timeout=30,
+        )
+        assert result.returncode == 1, result
+        assert [line for line in result.stdout.splitlines() if line.startswith("GATE ")] == [
+            "GATE fmt rc=10", "GATE clippy rc=0", "GATE test rc=11", "GATE python rc=1",
+            "GATE windows rc=12", "GATE windows-clippy rc=0", "GATE domain-deps rc=0",
+        ]
+        assert result.stdout.endswith("GATES_FAILED\n")
+        homes = tmp_path / "homes"
+        paths = homes.read_text().splitlines()
+        assert len(paths) == len(set(paths)) == 6
+        assert all(not Path(path).exists() for path in paths)
+        homes.unlink()

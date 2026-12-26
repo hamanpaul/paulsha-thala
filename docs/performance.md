@@ -19,6 +19,8 @@ unset THALA_TEST_SKIP_WALL_CLOCK
 
 測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單只決定順序。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
 
+Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時執行各個 gate。Cargo 仍負責協調同一建置目錄的存取。Python 的六組測試各自在隔離的 HOME 執行，沿用原有探索條件與每組的 900 秒期限。輸出依既有順序排列，任何一組失敗都會使整體失敗。需要逐一執行時，可指定 `RUST_TEST_THREADS=1`。
+
 `github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 會等待實際的 60 秒、120 秒退避期限。保留這個案例的行為時，整套測試至少要涵蓋這兩段等待。
 
 ## 執行檔

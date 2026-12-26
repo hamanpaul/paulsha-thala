@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 六個 gate：gates.sh <worktree> [fmt|clippy|test|python|windows|domain-deps|all]
-# 逐一執行並印 GATE <name> rc=<n>；全部通過印 ALL_GATES_OK 並 exit 0，否則 exit 1。
+# 按順序印 GATE <name> rc=<n>；全部通過印 ALL_GATES_OK 並 exit 0，否則 exit 1。
 set -uo pipefail
 WT="$1"; WHICH="${2:-all}"
 cd "$WT" || exit 2
@@ -36,33 +36,72 @@ check_domain_deps() {
 # 以 subshell 執行：HOME／PYTHONDONTWRITEBYTECODE 只在此函式內生效，EXIT trap 清除暫存 HOME，
 # 不影響之後的 windows／windows-clippy／domain-deps gate（R101-E2：曾洩漏已刪除的 HOME）。
 check_python() (
-  local home rc=0 pat
+  local home rc=0 pat i
+  local -a pids=()
   home=$(mktemp -d) || return $?
   trap 'rm -rf "$home"' EXIT
-  export HOME="$home" PYTHONDONTWRITEBYTECODE=1
-  timeout 900 python3 -I -m unittest discover -s scripts/tests -p 'p13_batch*.py' </dev/null || rc=1
-  for pat in 'm5_t0_*_regressions.py' 'm5_fixture_gate_regressions.py' 'm5_rc_uid_held_lease_regressions.py' \
-             'm5_sec2_regressions.py' 'wp14c_regressions.py'; do
-    timeout 900 python3 -I -m unittest discover -s docker/tests -p "$pat" </dev/null || rc=1
+  export PYTHONDONTWRITEBYTECODE=1
+  # 保留每組原有的探索條件和 900 秒期限。各組獨用 HOME，依原順序顯示結果。
+  for pat in 'scripts/tests/p13_batch*.py' 'docker/tests/m5_t0_*_regressions.py' \
+             'docker/tests/m5_fixture_gate_regressions.py' 'docker/tests/m5_rc_uid_held_lease_regressions.py' \
+             'docker/tests/m5_sec2_regressions.py' 'docker/tests/wp14c_regressions.py'; do
+    i=${#pids[@]}
+    (
+      export HOME="$home/$i"
+      mkdir "$HOME" || exit 1
+      exec timeout 900 python3 -I -m unittest discover -s "${pat%/*}" -p "${pat##*/}" </dev/null
+    ) >"$home/$i.log" 2>&1 &
+    pids+=("$!")
+    if (( ${workers:-1} == 1 )); then wait "${pids[i]}" || rc=1; fi
   done
-  return $rc
+  for i in "${!pids[@]}"; do
+    if (( ${workers:-1} > 1 )); then wait "${pids[i]}" || rc=1; fi
+    cat "$home/$i.log" || rc=1
+  done
+  return "$rc"
 )
 # 舊 worktree 或無 Python 的環境沿用 Cargo 的單次執行。
 test_driver=()
 if [[ -r scripts/run_workspace_tests.py ]] && command -v python3 >/dev/null; then
   test_driver=(python3 -I scripts/run_workspace_tests.py)
 fi
+workers=1
+if [[ "$OSTYPE" == linux* && "${RUST_TEST_THREADS:-}" != 1 ]] && command -v nproc >/dev/null; then
+  workers=$(nproc) || workers=1
+fi
+check_gate() {
+  local rc=0
+  case "$1" in
+    fmt) run fmt cargo fmt --all -- --check ;;
+    clippy) run clippy cargo clippy --workspace --all-targets -- -D warnings ;;
+    # WP14 and other lifecycle regressions are cfg(feature = "test-support").
+    test) run test "${test_driver[@]}" cargo test --workspace --features thala-daemon/test-support --no-fail-fast ;;
+    python) run python check_python ;;
+    windows)
+      run windows cargo check --workspace --all-targets --target x86_64-pc-windows-gnu || rc=1
+      run windows-clippy cargo clippy -p thala-daemon --target x86_64-pc-windows-gnu --all-targets -- -D warnings || rc=1
+      return "$rc" ;;
+    domain-deps) run domain-deps check_domain_deps ;;
+  esac
+}
+
 fail=0
-case "$WHICH" in
-  fmt|all)     run fmt cargo fmt --all -- --check || fail=1 ;;&
-  clippy|all)  run clippy cargo clippy --workspace --all-targets -- -D warnings || fail=1 ;;&
-  # WP14 and other lifecycle regressions are cfg(feature = "test-support").
-  test|all)    run test "${test_driver[@]}" cargo test --workspace --features thala-daemon/test-support --no-fail-fast || fail=1 ;;&
-  python|all)  run python check_python || fail=1 ;;&
-  windows|all)
-    run windows cargo check --workspace --all-targets --target x86_64-pc-windows-gnu || fail=1
-    run windows-clippy cargo clippy -p thala-daemon --target x86_64-pc-windows-gnu --all-targets -- -D warnings || fail=1
-    ;;&
-  domain-deps|all) run domain-deps check_domain_deps || fail=1 ;;
-esac
+gates=("$WHICH")
+if [[ "$WHICH" == all ]]; then gates=(fmt clippy test python windows domain-deps); fi
+if [[ "$WHICH" == all ]] && (( workers >= 8 )); then
+  # 將 Python 與跨平台檢查和本機工作重疊。Cargo 自行協調同一 target 目錄的鎖。
+  logs=$(mktemp -d) || exit 1
+  trap 'rm -rf "$logs"' EXIT
+  pids=()
+  for gate in "${gates[@]}"; do
+    check_gate "$gate" >"$logs/$gate" 2>&1 &
+    pids+=("$!")
+  done
+  for i in "${!gates[@]}"; do
+    wait "${pids[i]}" || fail=1
+    cat "$logs/${gates[i]}" || fail=1
+  done
+else
+  for gate in "${gates[@]}"; do check_gate "$gate" || fail=1; done
+fi
 if [ "$fail" -eq 0 ]; then echo ALL_GATES_OK; exit 0; else echo GATES_FAILED; exit 1; fi

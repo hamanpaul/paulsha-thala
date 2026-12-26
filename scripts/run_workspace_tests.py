@@ -51,8 +51,15 @@ def slow_tests():
     return [name for flag, name in zip(words, words[1:]) if flag == "--test"]
 
 
+def worker_count():
+    # 每批內部還會並行執行 libtest，保留 CPU 給需要準時喚醒的測試。
+    if sys.platform != "linux":
+        return 1
+    return max(1, min(12, len(os.sched_getaffinity(0)) * 3 // 5))
+
+
 def main(cargo):
-    workers = min(10, len(os.sched_getaffinity(0)) // 2) if sys.platform == "linux" else 1
+    workers = worker_count()
     if workers < 2 or os.environ.get("RUST_TEST_THREADS") == "1":
         return subprocess.call(cargo)
 

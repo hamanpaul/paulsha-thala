@@ -60,10 +60,16 @@ opt-level = 3
 strip = "symbols"
 debug = 0
 
+# 讓重複執行的 SQLite 查詢與領域資料解碼使用最佳化，保留測試的所有檢查。
 [profile.test.package.libsqlite3-sys]
 opt-level = 2
 
-# 讓重複執行的 SQLite 查詢與領域資料解碼使用最佳化，保留測試的所有檢查。
+[profile.test.package.rusqlite]
+opt-level = 2
+
+[profile.test.package.serde_json]
+opt-level = 2
+
 [profile.test.package.thala-store]
 opt-level = 1
 

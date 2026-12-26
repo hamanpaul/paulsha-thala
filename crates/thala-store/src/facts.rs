@@ -147,7 +147,8 @@ fn decode<T: FromJson>(source: &str) -> Result<T, StoreError> {
 }
 
 fn digest(source: &str) -> Result<Digest, StoreError> {
-    decode(&format!("\"{source}\""))
+    // 非標準的字串仍交給原來的 JSON 解碼器，保留跳脫字元與錯誤位置。
+    Digest::from_lower_hex(source).map_or_else(|| decode(&format!("\"{source}\"")), Ok)
 }
 
 fn seq(value: i64) -> Result<Seq, StoreError> {
@@ -4280,21 +4281,7 @@ const SHADOW_INPUT_COLUMNS: &str =
     "i.shadow_id, i.claim_id, i.job_id, i.attempt, i.request_json, i.request_digest,
      i.actual_json, i.feature_schema_revision, i.recorded_unix, i.recorded_seq";
 
-#[allow(clippy::type_complexity)]
-fn shadow_input_row(
-    row: &Row<'_>,
-) -> rusqlite::Result<(
-    String,
-    String,
-    Option<String>,
-    Option<u32>,
-    String,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-)> {
+fn shadow_input_row(row: &Row<'_>) -> rusqlite::Result<ShadowInputRow> {
     Ok((
         row.get(0)?,
         row.get(1)?,
@@ -4329,15 +4316,39 @@ pub fn load_unconverged_shadow_inputs(
     provider_id: &str,
     limit: u32,
 ) -> Result<Vec<thala_domain::capability::ShadowInputRecord>, StoreError> {
-    let mut statement = connection.prepare(&format!(
-        "SELECT {SHADOW_INPUT_COLUMNS} FROM judgment_shadow_inputs i
+    let mut inputs = Vec::new();
+    visit_unconverged_shadow_inputs(connection, provider_id, limit, &mut |input| {
+        inputs.push(input)
+    })?;
+    Ok(inputs)
+}
+
+/// 依 recorded_seq 逐筆驗證，包含呼叫端不需要保留的輸入。讀取失敗時應丟棄已收集的資料。
+pub fn visit_unconverged_shadow_inputs(
+    connection: &Connection,
+    provider_id: &str,
+    limit: u32,
+    visit: &mut dyn FnMut(thala_domain::capability::ShadowInputRecord),
+) -> Result<(), StoreError> {
+    // 排序只攜帶列號，在同一個 SQLite snapshot 逐列取得 request 與 actual。
+    let mut statement = connection.prepare_cached(
+        "SELECT i.rowid FROM judgment_shadow_inputs i
          LEFT JOIN judgment_shadow_results r ON r.shadow_id = i.shadow_id AND r.provider_id = ?1
-         WHERE r.shadow_id IS NULL ORDER BY i.recorded_seq, i.shadow_id LIMIT ?2"
+         WHERE r.shadow_id IS NULL ORDER BY i.recorded_seq, i.shadow_id LIMIT ?2",
+    )?;
+    let mut detail = connection.prepare_cached(&format!(
+        "SELECT {SHADOW_INPUT_COLUMNS} FROM judgment_shadow_inputs i WHERE i.rowid = ?1"
     ))?;
-    let rows = statement
-        .query_map(params![provider_id, limit], shadow_input_row)?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter().map(shadow_input_from_row).collect()
+    let mut rows = statement.query(params![provider_id, limit])?;
+    // 和先取出所有 SQLite 欄位再解碼相同，欄位讀取失敗優先於內容錯誤。
+    let mut result = Ok(());
+    while let Some(row) = rows.next()? {
+        let row = detail.query_row([row.get::<_, i64>(0)?], shadow_input_row)?;
+        if result.is_ok() {
+            result = shadow_input_from_row(row).map(&mut *visit);
+        }
+    }
+    result
 }
 
 /// F-JPV10：下一次連網嘗試的 attempt＝該 (shadow, provider) 已有連網列（attempt ≥ 1）數＋1。
@@ -4404,7 +4415,17 @@ pub fn judgment_provider_usage(
 pub fn load_judgment_provider_calls(
     connection: &Connection,
 ) -> Result<Vec<thala_domain::judgment_provider::JudgmentProviderCallRecord>, StoreError> {
-    let mut statement = connection.prepare(
+    let mut calls = Vec::new();
+    visit_judgment_provider_calls(connection, &mut |call| calls.push(call))?;
+    Ok(calls)
+}
+
+/// 依 recorded_seq 逐筆驗證呼叫紀錄。讀取失敗時應丟棄已收集的資料。
+pub fn visit_judgment_provider_calls(
+    connection: &Connection,
+    visit: &mut dyn FnMut(thala_domain::judgment_provider::JudgmentProviderCallRecord),
+) -> Result<(), StoreError> {
+    let mut statement = connection.prepare_cached(
         "SELECT call_id, provider_id, provider_kind, shadow_id, attempt, outcome, http_status, started_unix_ms,
                 finished_unix_ms, local_addr, proxy_event_id, endpoint_host, model, input_tokens, output_tokens,
                 cost_micros, cost_estimated, deferral, recorded_seq
@@ -4440,7 +4461,7 @@ pub fn load_judgment_provider_calls(
             ),
         ))
     })?;
-    rows.map(|row| {
+    for row in rows {
         let (
             [call_id, provider_id, kind, shadow, outcome, endpoint_host, model],
             (attempt, http_status),
@@ -4448,19 +4469,19 @@ pub fn load_judgment_provider_calls(
             [local_addr, proxy_event, deferral],
             (input, output),
         ) = row?;
-        let tag = |value: &str| serde_json::Value::String(value.to_owned());
+        let tag = serde_json::Value::String;
         let nonneg = |value: i64| {
             u64::try_from(value)
                 .map_err(|_| StoreError::InvalidData("provider 呼叫數值為負".into()))
         };
-        Ok(
+        visit(
             thala_domain::judgment_provider::JudgmentProviderCallRecord {
                 call_id,
                 provider_id,
-                kind: serde_json::from_value(tag(&kind))?,
+                kind: serde_json::from_value(tag(kind))?,
                 shadow,
                 attempt,
-                outcome: serde_json::from_value(tag(&outcome))?,
+                outcome: serde_json::from_value(tag(outcome))?,
                 http_status,
                 started_unix_ms: nonneg(started)?,
                 finished_unix_ms: nonneg(finished)?,
@@ -4473,13 +4494,13 @@ pub fn load_judgment_provider_calls(
                 cost_micros: nonneg(cost)?,
                 cost_estimated: estimated == 1,
                 deferral: deferral
-                    .map(|value| serde_json::from_value(tag(&value)))
+                    .map(|value| serde_json::from_value(tag(value)))
                     .transpose()?,
                 recorded_seq: seq(recorded)?,
             },
-        )
-    })
-    .collect()
+        );
+    }
+    Ok(())
 }
 
 /// 全部代理事件（依 recorded_seq）。
@@ -4764,6 +4785,23 @@ mod tests {
     use super::load_claim_facts;
     use crate::connection::open_in_memory;
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    #[test]
+    fn digest_column_preserves_json_escapes_and_error_positions() {
+        let plain = "af".repeat(32);
+        let escaped = format!(r"\u0061{}", &plain[1..]);
+        assert_eq!(
+            super::digest(&escaped).unwrap(),
+            super::digest(&plain).unwrap()
+        );
+        for invalid in ["A".repeat(64), "f".repeat(63), "\\".repeat(64), "界".into()] {
+            let old = super::decode::<super::Digest>(&format!("\"{invalid}\"")).unwrap_err();
+            assert_eq!(
+                super::digest(&invalid).unwrap_err().to_string(),
+                old.to_string()
+            );
+        }
+    }
 
     #[test]
     fn load_claim_facts_rejects_latest_spec_content_version_mismatch() {

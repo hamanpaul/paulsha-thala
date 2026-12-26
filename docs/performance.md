@@ -17,7 +17,9 @@ unset THALA_TEST_SKIP_WALL_CLOCK
 /usr/bin/time -v bash scripts/gates.sh . test
 ```
 
-測試建置省略 DWARF，開啟 SQLite、store 與 domain 的編譯最佳化。測試斷言、溢位檢查、案例數及逾時條件維持原設定。若要比較預設併發，先執行 `unset RUST_TEST_THREADS`，兩個版本都沿用此環境。
+測試建置省略 DWARF 和符號表，開啟 SQLite、store 與 domain 的編譯最佳化。測試斷言、溢位檢查、案例數及逾時條件維持原設定。若要在測試失敗時查看帶函式名稱與行號的堆疊，可用 `CARGO_PROFILE_TEST_STRIP=none CARGO_PROFILE_TEST_DEBUG=2 RUST_BACKTRACE=1 cargo test` 重新建置。
+
+若要比較預設併發，先執行 `unset RUST_TEST_THREADS`，兩個版本都沿用此環境。
 
 測試 gate 的子行程會遮蔽群組與其他使用者的寫入權限，保留呼叫端更嚴格的 umask。直接執行 Cargo 時，沿用上述的 `umask 022`，讓暫存目錄符合權限案例的前提。
 
@@ -50,6 +52,7 @@ stat -c '%s %n' "$bin"/thala{,-core,-daemon,-init,-installer,-isolation-probe,-j
 cargo build --locked --release -p thala-daemon --example measure
 measure="$bin/examples/measure"
 /usr/bin/time -v "$measure" derive > "$work/steps"
+/usr/bin/time -v "$measure" compare > "$work/comparisons"
 git init -q "$work/repo"
 truncate -s 256M "$work/repo/large"
 git -C "$work/repo" add large
@@ -65,6 +68,7 @@ done
 ```
 
 - `derive` 以 testkit 的 scenario A 擴充為 1,024 項驗收標準，保留整合 gate，為其餘標準提供相符的 gate 或審查 evidence。驗證資料後計時推導三次，在計時區間外輸出完整 JSON。以 `cmp` 核對結果。
+- `compare` 以 1,024 個已接受的 candidate 和循環賽 plan 量測首輪審查前的進度。先驗證資料，計時三次並在每次結束後核對完成數為 0、需要 523,776 次比較。這個情境只量到還沒有審查紀錄的情況。
 - Git 與 doctor 各在單一行程內計時三次，分別讀取 256 MiB 的追蹤檔案及 1,500 個 job 的隔離探針和 worktree 摘要。用 `cmp` 比對兩版輸出。
 - `prepare` 產生 512 個 job、131,072 筆取樣和 2,048 筆事件。`prepare-dense` 產生 128 個 job，每個 job 每輪 16 個 socket，共 1,200 輪、2,457,600 筆取樣和 512 筆事件。範例在計時前建好資料，目錄必須是新的。
 - 每次重跑 CLI 都要用新目錄重新建立資料，避免量到已寫入判定的重送。比對輸入、輸出、錯誤訊息、退出碼和 `egress_verdicts`。依 `verdict_id` 排序，比對除實際寫入時間 `recorded_unix` 以外的所有欄位。兩組預期分別有 513 與 129 筆，包括容器的判定。
@@ -93,11 +97,25 @@ done
 
 推導下一步時，只有 Git 目標、合併後可用的 gate 或授權需要覆寫才複製 claim 的整份資料。對帳保留同一 job 和 attempt 的第一個 job，驗收沿用原輸入中第一個可採用的完成結果。若整組 evidence 缺少任一序號，就採用來源 job 的結果序號或 candidate 接受序號。gate 變更核准仍會查看所有已接受的相關 evidence，驗收則另外排除本輪不可採用的資料。
 
+循環賽依 candidate 配對核對已接受的審查，第一個缺漏之後的有效比較仍計入進度。淘汰賽在第一個缺漏停止，保留輪空順序。相同排序鍵仍取最後一筆可用的 evidence。沿 candidate 來源查找時，同一 ID 以輸入的第一筆為準，遇到循環停止。相同 stage 的違規結果共用最後失敗紀錄，逐筆判斷重試。
+
 判斷程序讀取待處理輸入時，先依原序排列列號，在同一份 SQLite snapshot 逐筆驗證資料。即使已找到最早可用輸入，仍會檢查後續資料。沒有可派送的輸入時，逾期判斷也要核對已移除的提供者。
 
 ```bash
+cargo test -p thala-domain --lib comparison_
+cargo test -p thala-domain --lib candidate_lineage_keeps
+cargo test -p thala-domain --lib latest_stage_failure_matches
 cargo test -p thala-domain --lib pending_evidence_keeps
 cargo test -p thala-domain --lib criterion_evidence_preserves
 cargo test -p thala-domain --lib evidence_order_falls_back
 cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_unrelated_call
+```
+
+## 設定檔與安裝
+
+設定檔和 harness 指令表保留原有的 JSON 解析器與錯誤位置。Linux 安裝流程每次讀取程序命令列的前後都核對身分，重用讀取空間。寫入安裝紀錄時，排空緩衝區後依序同步檔案、重新命名、同步目錄。可用下列案例檢查跨緩衝區的解析錯誤、寫入中途失敗和程序身分。
+
+```bash
+cargo test -p thala-daemon --features test-support --lib -- \
+  config_reads_across_buffers journal_writes_keep_pretty_json system_host_checks_units
 ```

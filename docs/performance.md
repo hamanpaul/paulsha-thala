@@ -87,6 +87,8 @@ done
 
 可在 Linux 分別用 `taskset` 限制一個 CPU 與開放多個 CPU，執行 `cargo test -p thala-store --test runtime_facts batches`。兩條路徑都要驗證相同序號、失敗期限、超大列、隔離與損壞回報順序。效能比較要同時記錄行程最大常駐記憶體與耗時，因為多個執行緒會各自保留一批資料。
 
+父 claim 與未結案的子 claim 在同一筆交易內依序使用已讀取的訂閱。父端若採用 runtime 的驗證、排序與時效規則，第一個未結案的子 claim 會依儲存的觀測順序載入訂閱。下一筆交易會重新讀取，仍會看到新增與隔離的 snapshot。以 `cargo test -p thala-store --test m5_store_api child_outputs_keep_parent_subscriptions` 驗證同序號與重新讀取的情況。
+
 ## 監控查詢
 
 查詢最近結案資料時，先按原來的時間和序號排列列號，再在同一份 SQLite snapshot 逐筆讀取完整資料。計算 JSON 大小時包含跳脫字元、逗號、游標和行尾換行。超過 4 MiB 時只保留能放入回覆的前幾筆，仍檢查原本會讀取的範圍，包含用來判斷下一頁的額外一筆。事件查詢也用相同的 JSON 編碼計算大小。

@@ -1757,19 +1757,25 @@ pub(crate) fn load_spawn_record(
 /// §13.5 第 33 列（m5-owner-64）：父端 `ClaimFacts.child_outputs`。對每個未結案、有 spawn 列的子 claim 以同一
 /// 交易載入其 facts（深度 1：不推導子 claim 自己的 child_outputs），呼叫與子 claim 端相同的 `child_output_ready`；
 /// 每次載入重新推導，不持久化。
-pub(crate) fn load_child_outputs(
+pub(super) fn load_child_outputs(
     connection: &Connection,
     spawns: &[ChildClaimSpawnRecord],
+    subscriptions: &mut Option<Vec<super::SubscriptionAvailability>>,
 ) -> Result<BTreeMap<ClaimId, CandidateId>, StoreError> {
     let mut outputs = BTreeMap::new();
     for spawn in spawns {
         if claim_row(connection, &spawn.child)?.closure.is_some() {
             continue;
         }
-        let facts = super::load_claim_facts_without_child_outputs(connection, &spawn.child)?;
+        let facts = super::load_claim_base(
+            connection,
+            &spawn.child,
+            super::Subscriptions::Stored(subscriptions.take()),
+        )?;
         if let Some(candidate) = thala_domain::child_claim::child_output_ready(&facts) {
             outputs.insert(spawn.child.clone(), candidate);
         }
+        *subscriptions = Some(facts.resources.subscriptions);
     }
     Ok(outputs)
 }

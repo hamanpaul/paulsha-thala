@@ -205,6 +205,17 @@ pub fn evidence_admissible(
     gates: &[Gate],
     candidates: &[Candidate],
 ) -> Result<(), DomainError> {
+    evidence_admissible_with_results(ev, origin, results, gates, candidates)
+}
+
+// 直接使用借來的結果，與 store 傳入的自有結果共用所有檢查和拒絕順序。
+pub(crate) fn evidence_admissible_with_results<R: std::borrow::Borrow<JobResult>>(
+    ev: &Evidence,
+    origin: &Job,
+    results: &[(R, ResultAcceptance)],
+    gates: &[Gate],
+    candidates: &[Candidate],
+) -> Result<(), DomainError> {
     if origin.persona == Persona::Builder || ev.provenance.persona == Persona::Builder {
         return Err(DomainError::EvidenceBuilderOrigin);
     }
@@ -212,6 +223,7 @@ pub fn evidence_admissible(
         return Err(DomainError::EvidenceOriginNotCompleted);
     }
     let completed = results.iter().find_map(|(result, acceptance)| {
+        let result = result.borrow();
         (result.binding.job == ev.origin
             && matches!(acceptance, ResultAcceptance::Applied)
             && matches!(result.outcome, JobOutcome::Completed { .. }))

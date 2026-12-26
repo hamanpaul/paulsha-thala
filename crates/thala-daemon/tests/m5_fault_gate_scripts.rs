@@ -3,8 +3,49 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn write_executable_without_write_fd(path: &Path, content: &str) {
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
+            "write-executable",
+        ])
+        .arg(path)
+        .arg(content)
+        .env_clear()
+        .status()
+        .expect("spawn executable writer");
+    assert!(status.success(), "write executable: {status}");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+}
+
+#[test]
+fn fake_docker_write_then_exec_survives_concurrent_forks() {
+    let temp = tempfile::tempdir().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let forkers: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = Command::new("/bin/true").status();
+                }
+            })
+        })
+        .collect();
+    for i in 0..300 {
+        let script = temp.path().join(format!("docker{i}"));
+        write_executable_without_write_fd(&script, "#!/bin/sh\nexit 0\n");
+        assert!(Command::new(&script).status().unwrap().success());
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for forker in forkers {
+        forker.join().unwrap();
+    }
+}
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -37,8 +78,7 @@ fn run_m5(extra_args: &[&str]) -> (i32, String, String) {
     let bin = dir.path().join("bin");
     fs::create_dir_all(&bin).expect("create bin dir");
     let docker = bin.join("docker");
-    fs::write(&docker, FAKE_DOCKER_M5).expect("write fake docker");
-    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).expect("chmod fake docker");
+    write_executable_without_write_fd(&docker, FAKE_DOCKER_M5);
 
     let m5 = repo_root().join("docker/tests/m5.sh");
     let output = Command::new("bash")
@@ -170,8 +210,7 @@ fn run_advance_target_script(
     let bin = dir.path().join("bin");
     fs::create_dir_all(&bin).expect("create bin dir");
     let docker = bin.join("docker");
-    fs::write(&docker, docker_stub).expect("write fake docker");
-    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).expect("chmod fake docker");
+    write_executable_without_write_fd(&docker, docker_stub);
 
     let script = repo_root().join("scripts/container/thala-ctl.d/advance-target.sh");
     let target_function = match function_name {

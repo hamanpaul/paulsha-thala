@@ -4258,74 +4258,69 @@ fn sqlite_seq_from_record(seq: Seq) -> Result<i64, StoreError> {
 
 // ---- §4.13 同步清單 10、§10.3 第 5 點：judgment provider／shadow 的讀取（WP3）----
 
-/// shadow 查詢列形狀：`shadow_input_from_row` 的入參（§4.13 同步清單 10）。
-type ShadowInputRow = (
-    String,
-    String,
-    Option<String>,
-    Option<u32>,
-    String,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-);
-
-fn shadow_input_from_row(
-    row: ShadowInputRow,
-) -> Result<thala_domain::capability::ShadowInputRecord, StoreError> {
-    let (id, claim, job, attempt, request, digest_text, actual, revision, unix, recorded) = row;
-    Ok(thala_domain::capability::ShadowInputRecord {
-        id,
-        claim: ClaimId::from(claim),
-        job: match (job, attempt) {
-            (Some(job), Some(attempt)) => Some(JobRef {
-                job: JobId::from(job),
-                attempt,
-            }),
-            _ => None,
-        },
-        request: decode(&request)?,
-        request_digest: digest(&digest_text)?,
-        actual: decode(&actual)?,
-        feature_schema_revision: revision,
-        recorded_unix: u64::try_from(unix)
-            .map_err(|_| StoreError::InvalidData("recorded_unix 為負值".into()))?,
-        recorded_seq: seq(recorded)?,
-    })
-}
-
-const SHADOW_INPUT_COLUMNS: &str =
-    "i.shadow_id, i.claim_id, i.job_id, i.attempt, i.request_json, i.request_digest,
-     i.actual_json, i.feature_schema_revision, i.recorded_unix, i.recorded_seq";
-
-fn shadow_input_row(row: &Row<'_>) -> rusqlite::Result<ShadowInputRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-    ))
+// 只排序列號，在同一份 SQLite snapshot 逐筆解碼。先檢查所有欄位型別，
+// 保留整批讀取時 SQLite 錯誤優先於內容錯誤的順序。
+fn visit_shadow_input_rows(
+    connection: &Connection,
+    mut rows: rusqlite::Rows<'_>,
+    visit: &mut dyn FnMut(thala_domain::capability::ShadowInputRecord),
+) -> Result<(), StoreError> {
+    let mut detail = connection.prepare_cached(
+        "SELECT i.shadow_id, i.claim_id, i.job_id, i.attempt, i.request_json, i.request_digest,
+                i.actual_json, i.feature_schema_revision, i.recorded_unix, i.recorded_seq
+         FROM judgment_shadow_inputs i WHERE i.rowid = ?1",
+    )?;
+    let mut result = Ok(());
+    while let Some(key) = rows.next()? {
+        let mut input = detail.query([key.get::<_, i64>(0)?])?;
+        let row = input.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let id = row.get(0)?;
+        let claim: String = row.get(1)?;
+        let job: Option<String> = row.get(2)?;
+        let attempt = row.get(3)?;
+        let request = text_column(row, 4)?;
+        let digest_text = text_column(row, 5)?;
+        let actual = text_column(row, 6)?;
+        let revision = row.get(7)?;
+        let unix: i64 = row.get(8)?;
+        let recorded = row.get(9)?;
+        result = result.and_then(|_| {
+            visit(thala_domain::capability::ShadowInputRecord {
+                id,
+                claim: ClaimId::from(claim),
+                job: match (job, attempt) {
+                    (Some(job), Some(attempt)) => Some(JobRef {
+                        job: JobId::from(job),
+                        attempt,
+                    }),
+                    _ => None,
+                },
+                request: decode(&request)?,
+                request_digest: digest(&digest_text)?,
+                actual: decode(&actual)?,
+                feature_schema_revision: revision,
+                recorded_unix: u64::try_from(unix)
+                    .map_err(|_| StoreError::InvalidData("recorded_unix 為負值".into()))?,
+                recorded_seq: seq(recorded)?,
+            });
+            Ok(())
+        });
+    }
+    result
 }
 
 /// 全部 shadow 輸入（依 recorded_seq）。
 pub fn load_shadow_inputs(
     connection: &Connection,
 ) -> Result<Vec<thala_domain::capability::ShadowInputRecord>, StoreError> {
-    let mut statement = connection.prepare(&format!(
-        "SELECT {SHADOW_INPUT_COLUMNS} FROM judgment_shadow_inputs i ORDER BY i.recorded_seq, i.shadow_id"
-    ))?;
-    let rows = statement
-        .query_map([], shadow_input_row)?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter().map(shadow_input_from_row).collect()
+    let mut statement = connection.prepare_cached(
+        "SELECT i.rowid FROM judgment_shadow_inputs i ORDER BY i.recorded_seq, i.shadow_id",
+    )?;
+    let mut inputs = Vec::new();
+    visit_shadow_input_rows(connection, statement.query([])?, &mut |input| {
+        inputs.push(input)
+    })?;
+    Ok(inputs)
 }
 
 /// 同步清單 10 ③：provider 尚未收斂的輸入（`judgment_shadow_inputs` 左接該 provider 的 `judgment_shadow_results`
@@ -4349,25 +4344,13 @@ pub fn visit_unconverged_shadow_inputs(
     limit: u32,
     visit: &mut dyn FnMut(thala_domain::capability::ShadowInputRecord),
 ) -> Result<(), StoreError> {
-    // 排序只攜帶列號，在同一個 SQLite snapshot 逐列取得 request 與 actual。
     let mut statement = connection.prepare_cached(
         "SELECT i.rowid FROM judgment_shadow_inputs i
          LEFT JOIN judgment_shadow_results r ON r.shadow_id = i.shadow_id AND r.provider_id = ?1
          WHERE r.shadow_id IS NULL ORDER BY i.recorded_seq, i.shadow_id LIMIT ?2",
     )?;
-    let mut detail = connection.prepare_cached(&format!(
-        "SELECT {SHADOW_INPUT_COLUMNS} FROM judgment_shadow_inputs i WHERE i.rowid = ?1"
-    ))?;
-    let mut rows = statement.query(params![provider_id, limit])?;
-    // 和先取出所有 SQLite 欄位再解碼相同，欄位讀取失敗優先於內容錯誤。
-    let mut result = Ok(());
-    while let Some(row) = rows.next()? {
-        let row = detail.query_row([row.get::<_, i64>(0)?], shadow_input_row)?;
-        if result.is_ok() {
-            result = shadow_input_from_row(row).map(&mut *visit);
-        }
-    }
-    result
+    let rows = statement.query(params![provider_id, limit])?;
+    visit_shadow_input_rows(connection, rows, visit)
 }
 
 /// F-JPV10：下一次連網嘗試的 attempt＝該 (shadow, provider) 已有連網列（attempt ≥ 1）數＋1。

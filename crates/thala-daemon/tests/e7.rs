@@ -847,10 +847,7 @@ fn linux_s11_6_core_update_ref_does_not_run_planted_reference_transaction_hook()
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     let checkout = common::worktree::checkout(&runtime);
-    // 此對照組由 root 操作 Core 擁有的暫存 repo。只信任本案例的路徑，讓 Git 實際執行 hook。
     let plain = Command::new("git")
-        .arg("-c")
-        .arg(format!("safe.directory={}", runtime.repo_dir.display()))
         .args([
             "-C",
             &runtime.repo_dir.to_string_lossy(),

@@ -1109,7 +1109,21 @@ impl TestRuntime {
                     )
                 },
             )?;
-        let _ = repo_fixture.root;
+        if root_mode {
+            // 交給 Core 後，root 仍須能用一般 Git 操作此暫存 repo 作為對照組。
+            // 只在這個 TestRuntime 的 GIT_CONFIG_GLOBAL 信任它，不影響其他路徑。
+            repo_fixture.git(
+                &home,
+                &empty_git_config,
+                &xdg_config_dir,
+                &[
+                    "config",
+                    "--global",
+                    "safe.directory",
+                    &repo_dir.to_string_lossy(),
+                ],
+            )?;
+        }
 
         let monitor_endpoint = if cfg!(windows) {
             let state_dir = state.to_string_lossy().into_owned();

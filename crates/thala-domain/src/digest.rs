@@ -33,18 +33,8 @@ impl<'de> Deserialize<'de> for Digest {
             where
                 E: de::Error,
             {
-                if value.len() != 64
-                    || !value
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                {
-                    return Err(E::custom(
-                        "digest must be 64 lowercase hexadecimal characters",
-                    ));
-                }
-                let mut bytes = [0; 32];
-                hex::decode_to_slice(value, &mut bytes).map_err(E::custom)?;
-                Ok(Digest(bytes))
+                Digest::from_lower_hex(value)
+                    .ok_or_else(|| E::custom("digest must be 64 lowercase hexadecimal characters"))
             }
         }
 
@@ -76,6 +66,25 @@ impl Digest {
 
     pub(crate) fn of_canonical_bytes(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
+    }
+
+    /// 直接解析資料庫或 JSON 使用的 64 個小寫十六進位字元。
+    pub fn from_lower_hex(value: &str) -> Option<Self> {
+        fn digit(byte: u8) -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                _ => None,
+            }
+        }
+        if value.len() != 64 {
+            return None;
+        }
+        let mut bytes = [0; 32];
+        for (out, pair) in bytes.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+            *out = digit(pair[0])? << 4 | digit(pair[1])?;
+        }
+        Some(Self(bytes))
     }
 
     /// 與 Display 完全相同的 64 個小寫十六進位字元，不配置暫存字串。
@@ -114,6 +123,24 @@ pub(crate) fn append_canonical_json<T: Serialize + ?Sized>(bytes: &mut Vec<u8>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowercase_hex_round_trip_covers_every_byte_and_rejects_other_characters() {
+        for start in (0..256).step_by(32) {
+            let value = Digest(std::array::from_fn(|i| (start + i) as u8));
+            let text = hex::encode(value.0);
+            assert_eq!(Digest::from_lower_hex(&text), Some(value));
+            assert_eq!(
+                serde_json::from_str::<Digest>(&format!("\"{text}\"")).unwrap(),
+                value
+            );
+        }
+        for bad in ["Z", "G", "A", "fF", ":", "/", "\n", "臺", "🙂"] {
+            let mut text = "0".repeat(64 - bad.len());
+            text.push_str(bad);
+            assert_eq!(Digest::from_lower_hex(&text), None);
+        }
+    }
 
     #[test]
     fn canonical_json_sorts_object_keys() {

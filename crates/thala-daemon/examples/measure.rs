@@ -136,13 +136,49 @@ fn derive() {
     }
 }
 
+fn compare() {
+    use thala_domain::projection::{workflow_progress, WorkflowProgress};
+    use thala_testkit::builders::{assert_facts_well_formed, ClaimFactsBuilder};
+
+    // 量測第一輪審查前的進度，所有 candidate 都屬於這個 claim 和目前的 spec。
+    let mut builder = ClaimFactsBuilder::development_m2();
+    const COUNT: usize = 1024;
+    for i in 0..COUNT {
+        builder = builder.accepted_candidate(&format!("tree-{i:04}"), "T0");
+    }
+    let mut facts = builder.build();
+    facts.workflow = serde_json::from_str(include_str!(
+        "../../thala-domain/tests/fixtures/workflow/compare_tournament.json"
+    ))
+    .unwrap();
+    facts.claim.workflow = facts.workflow.identity();
+    facts.plan.as_mut().unwrap().workflow = facts.workflow.identity();
+    assert_facts_well_formed(&facts);
+    for _ in 0..3 {
+        let start = Instant::now();
+        let progress = workflow_progress(&facts.workflow, &facts);
+        eprintln!("compare {:?}", start.elapsed());
+        assert_eq!(
+            progress,
+            WorkflowProgress::Comparisons {
+                done: 0,
+                required: COUNT * (COUNT - 1) / 2,
+            }
+        );
+        println!("{}", serde_json::to_string(&progress).unwrap());
+    }
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let mode = args
         .next()
-        .expect("請指定 prepare、prepare-dense、derive、git 或 doctor");
+        .expect("請指定 prepare、prepare-dense、derive、compare、git 或 doctor");
     if mode == "derive" {
         return derive();
+    }
+    if mode == "compare" {
+        return compare();
     }
     let path = args.next().expect("請指定測試目錄");
     let path = Path::new(&path);
@@ -170,6 +206,6 @@ fn main() {
             }
         }
     } else {
-        panic!("請指定 prepare、prepare-dense、derive、git 或 doctor");
+        panic!("請指定 prepare、prepare-dense、derive、compare、git 或 doctor");
     }
 }

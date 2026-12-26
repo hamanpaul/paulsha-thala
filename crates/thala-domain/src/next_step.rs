@@ -3365,8 +3365,8 @@ fn evaluate_criteria_with_diagnostics(
                     )
             })
             .collect::<Vec<_>>();
-        let use_evidence_seq = evidence_order_sequence_complete(facts, &seen_evidence);
-        seen_evidence.sort_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq));
+        let order = evidence_order(facts, &seen_evidence);
+        seen_evidence.sort_by_cached_key(|evidence| order(evidence));
         for evidence in seen_evidence {
             // c2-lint: contract-match
             if matches!(criterion.verification, VerificationKind::Review { .. }) {
@@ -3447,7 +3447,6 @@ fn evaluate_criteria_with_diagnostics(
             }
             usable.push(evidence);
         }
-        let use_evidence_seq = evidence_order_sequence_complete(facts, &usable);
         let latest = latest_criterion_evidence(facts, Some(criterion), &usable);
         let required_reviews = match (&facts.workflow.kind, &facts.workflow.params) {
             (
@@ -3470,10 +3469,10 @@ fn evaluate_criteria_with_diagnostics(
                     && matches!(evidence.verdict, EvidenceVerdict::Pass)
             })
             .collect::<Vec<_>>();
+        // 各組最新的 evidence 已按同一個順序排列，同鍵取最後一筆。
         let failed = latest
             .iter()
-            .filter(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }))
-            .max_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq));
+            .rfind(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }));
         let verdict = if let Some(evidence) = failed {
             CriterionVerdict::Failed {
                 evidence: evidence.id.clone(),
@@ -3481,18 +3480,12 @@ fn evaluate_criteria_with_diagnostics(
             }
         } else if required_reviews > 0 && passing_reviews.len() >= required_reviews {
             CriterionVerdict::Satisfied {
-                evidence: passing_reviews
-                    .iter()
-                    .max_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq))
-                    .expect("review count met")
-                    .id
-                    .clone(),
+                evidence: passing_reviews.last().expect("review count met").id.clone(),
             }
         } else if required_reviews == 0 {
             if let Some(evidence) = latest
                 .iter()
-                .filter(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass))
-                .max_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq))
+                .rfind(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass))
             {
                 CriterionVerdict::Satisfied {
                     evidence: evidence.id.clone(),
@@ -4103,7 +4096,7 @@ pub(crate) fn preferred_winner(
         right: pair.1.clone(),
     };
     let surfaces = candidate_pair_surfaces(facts, pair)?;
-    let mut evidence = facts
+    let evidence = facts
         .evidence
         .iter()
         .filter(|evidence| {
@@ -4116,10 +4109,10 @@ pub(crate) fn preferred_winner(
                     == Applicability::Applicable
         })
         .collect::<Vec<_>>();
-    let use_evidence_seq = evidence_order_sequence_complete(facts, &evidence);
-    evidence.sort_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq));
+    let order = evidence_order(facts, &evidence);
     evidence
-        .last()
+        .into_iter()
+        .max_by_key(|item| order(item))
         .and_then(|evidence| match &evidence.verdict {
             EvidenceVerdict::Preferred { winner } => Some(winner.clone()),
             EvidenceVerdict::Pass | EvidenceVerdict::Fail { .. } => None,
@@ -5077,7 +5070,7 @@ fn find_producers_inner(
         // 或孤兒結果者必在否決集合內，m2-adv-23）；未接受者由 evidence_applicability 的 NotAccepted 排除。
         let (denied_reviewer_evidence, _) =
             pending_result_evidence_admissibility(facts, reconciled);
-        let mut reviewer_evidence = facts
+        let reviewer_evidence = facts
             .evidence
             .iter()
             .filter(|evidence| {
@@ -5089,9 +5082,9 @@ fn find_producers_inner(
                     && review_is_independent(facts, &reviewer_subject, evidence, independence)
             })
             .collect::<Vec<_>>();
-        let use_evidence_seq = evidence_order_sequence_complete(facts, &reviewer_evidence);
-        reviewer_evidence.sort_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq));
-        let Some(reviewer_evidence) = reviewer_evidence.last().copied() else {
+        let order = evidence_order(facts, &reviewer_evidence);
+        let Some(reviewer_evidence) = reviewer_evidence.into_iter().max_by_key(|item| order(item))
+        else {
             if let Some(stage) = review_stage(plan) {
                 producers.push(Producer::Stage {
                     stage: stage.id.clone(),
@@ -6618,44 +6611,42 @@ fn lineage_ids(
     ids
 }
 
-pub(crate) fn evidence_order_sequence_complete(facts: &ClaimFacts, evidence: &[&Evidence]) -> bool {
-    evidence
+fn evidence_order<'a>(
+    facts: &'a ClaimFacts,
+    evidence: &[&'a Evidence],
+) -> impl Fn(&'a Evidence) -> (u64, &'a EvidenceId) + 'a {
+    // 本輪任一筆缺少序號，整組改用來源 job。只為本輪涉及的 job 建立索引。
+    let recorded = evidence
         .iter()
-        .all(|evidence| facts.evidence_seq.contains_key(&evidence.id))
-}
-
-pub(crate) fn evidence_order(
-    facts: &ClaimFacts,
-    evidence: &Evidence,
-    use_evidence_seq: bool,
-) -> (u64, EvidenceId) {
-    if use_evidence_seq {
-        if let Some(seq) = facts.evidence_seq.get(&evidence.id) {
-            return (seq.0, evidence.id.clone());
+        .all(|item| facts.evidence_seq.contains_key(&item.id));
+    let mut by_job = BTreeMap::new();
+    if !recorded {
+        for item in evidence {
+            by_job.insert(&item.origin, (false, 0));
+        }
+        for result in &facts.pending_results {
+            if let Some(key) = by_job.get_mut(&result.binding.job) {
+                // 同一 job 先取最大的結果序號。即使為零，仍優先於 candidate 的接受序號。
+                *key = (*key).max((true, result.result_seq.0));
+            }
+        }
+        for accepted in facts.candidates.iter().filter_map(|c| c.accepted.as_ref()) {
+            if let Some(key) = accepted.by_job.as_ref().and_then(|job| by_job.get_mut(job)) {
+                *key = (*key).max((false, accepted.seq.0));
+            }
         }
     }
-    let result_seq = facts
-        .pending_results
-        .iter()
-        .filter(|result| result.binding.job == evidence.origin)
-        .map(|result| result.result_seq.0)
-        .max();
-    let accepted_seq = facts
-        .candidates
-        .iter()
-        .filter_map(|candidate| candidate.accepted.as_ref())
-        .filter(|accepted| accepted.by_job.as_ref() == Some(&evidence.origin))
-        .map(|accepted| accepted.seq.0)
-        .max();
-    (
-        result_seq.or(accepted_seq).unwrap_or_default(),
-        evidence.id.clone(),
-    )
+    move |item| {
+        let seq = if recorded {
+            facts.evidence_seq[&item.id].0
+        } else {
+            by_job[&item.origin].1
+        };
+        (seq, &item.id)
+    }
 }
 
-/// Select one latest evidence per identity, choosing seq ordering independently for each
-/// identity. A missing seq on an unrelated gate or reviewer must not change another group's
-/// verdict ordering.
+/// 每個 gate 或 reviewer 只保留最新一筆，再依本輪共用的時間順序回傳。
 pub(crate) fn latest_evidence_by_identity<'a, Identity, Identify>(
     facts: &ClaimFacts,
     evidence: &[&'a Evidence],
@@ -6665,22 +6656,20 @@ where
     Identity: Ord,
     Identify: Fn(&Evidence) -> Identity,
 {
-    let use_evidence_seq = evidence_order_sequence_complete(facts, evidence);
-    let mut groups = BTreeMap::<Identity, Vec<&Evidence>>::new();
-    for item in evidence {
-        groups.entry(identify(item)).or_default().push(item);
+    let order = evidence_order(facts, evidence);
+    let mut groups = BTreeMap::<Identity, &Evidence>::new();
+    for &item in evidence {
+        groups
+            .entry(identify(item))
+            .and_modify(|latest| {
+                if order(item) >= order(latest) {
+                    *latest = item;
+                }
+            })
+            .or_insert(item);
     }
-    let mut latest = groups
-        .into_values()
-        .filter_map(|group| {
-            group
-                .into_iter()
-                .max_by_key(|item| evidence_order(facts, item, use_evidence_seq))
-        })
-        .collect::<Vec<_>>();
-    // `BTreeMap` groups by reviewer/gate identity. Restore the common chronology before callers
-    // select a representative across identities (for example Failed or Satisfied evidence).
-    latest.sort_by_key(|item| evidence_order(facts, item, use_evidence_seq));
+    let mut latest = groups.into_values().collect::<Vec<_>>();
+    latest.sort_by_cached_key(|item| order(item));
     latest
 }
 
@@ -9572,10 +9561,10 @@ fn latest_reviewer_failed(facts: &ClaimFacts, reconciled: &Reconciled) -> bool {
                     .is_some_and(|candidate| lineage.contains(&candidate))
         })
         .collect::<Vec<_>>();
-    let use_evidence_seq = evidence_order_sequence_complete(facts, &reviewer_evidence);
+    let order = evidence_order(facts, &reviewer_evidence);
     reviewer_evidence
         .into_iter()
-        .max_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq))
+        .max_by_key(|item| order(item))
         .is_some_and(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }))
 }
 
@@ -10281,6 +10270,65 @@ mod wp5_domain_rule_tests {
 
     fn candidate(facts: &ClaimFacts) -> Candidate {
         facts.candidates[0].clone()
+    }
+
+    #[test]
+    fn evidence_order_falls_back_as_a_group_and_keeps_the_last_equal_key() {
+        let mut facts = development_candidate();
+        let job = &facts.jobs[0];
+        let evidence = |id: &str, attempt| {
+            let mut item = facts.evidence[0].clone();
+            item.id = EvidenceId::from(id);
+            item.origin = JobRef {
+                job: job.r#ref.job.clone(),
+                attempt,
+            };
+            item
+        };
+        let first = evidence("z", 1);
+        let second = evidence("b", 2);
+        let third = evidence("a", 3);
+        let mut last = second.clone();
+        last.verdict = EvidenceVerdict::Fail {
+            findings: Vec::new(),
+        };
+        let items = [&third, &second, &first, &last];
+        let source = candidate(&facts);
+        facts.candidates.clear();
+        for (item, seq) in [(&first, 99), (&second, 9), (&second, 1)] {
+            let mut accepted = source.clone();
+            let record = accepted.accepted.as_mut().unwrap();
+            record.by_job = Some(item.origin.clone());
+            record.seq = Seq(seq);
+            facts.candidates.push(accepted);
+        }
+        for (item, seq) in [(&first, 0), (&third, 10), (&third, 5)] {
+            facts.pending_results.push(JobResult {
+                binding: crate::job::JobResultBinding {
+                    job: item.origin.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    runtime_instance_id: "instance".into(),
+                    resolved_agent_model: job.agent_model.clone(),
+                    actual_build: job.input.expected_build,
+                },
+                outcome: JobOutcome::Completed {
+                    payload: serde_json::json!({}),
+                },
+                used_skills: Vec::new(),
+                result_seq: Seq(seq),
+                terminal_exit: Some(0),
+            });
+        }
+        // 序號不全時，同一 job 的結果（即使為 0）優先於 candidate，並區分每次嘗試。
+        facts.evidence_seq =
+            BTreeMap::from([(first.id.clone(), Seq(100)), (third.id.clone(), Seq(1))]);
+        let latest =
+            |facts: &ClaimFacts| latest_evidence_by_identity(facts, &items, |e| e.origin.attempt);
+        assert_eq!(latest(&facts), [&first, &last, &third]);
+        // 補齊序號後只用 evidence 本身的序號，同序號依識別字決定順序。
+        facts.evidence_seq.insert(second.id.clone(), Seq(1));
+        assert_eq!(latest(&facts), [&third, &last, &first]);
     }
 
     fn accepted_conflict_resolution(

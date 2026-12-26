@@ -458,6 +458,19 @@ class EvidenceTests(unittest.TestCase):
             actions=['啟動 job unit-gate'])))
         self.finish_runtime(data).finish(job)
 
+    def test_upgrade_waits_only_for_pending_worktree_handoff(self):
+        driver = load_driver()
+        job = dict(job_id='review', attempt=2, state='ready')
+        data = dict(jobs=[job], worktrees=[])
+        self.assertTrue(driver.worktrees_handed_off(data))
+        data['worktrees'].extend([dict(job_id='review', attempt=1, deleted_seq=None),
+                                   dict(job_id='review', attempt=2, deleted_seq=14)])
+        self.assertTrue(driver.worktrees_handed_off(data))
+        data['worktrees'].append(dict(job_id='review', attempt=2, deleted_seq=None))
+        self.assertFalse(driver.worktrees_handed_off(data))
+        job['state'] = 'launched'
+        self.assertTrue(driver.worktrees_handed_off(data))
+
     def test_upgrade_stop_boundary_requires_applied_collection_without_retry(self):
         driver = load_driver()
         job, data = self.finish_observation()

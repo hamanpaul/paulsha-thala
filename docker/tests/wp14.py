@@ -1547,7 +1547,16 @@ def image_upgrade(driver, runtime, before, initial):
     stop_index = next(i for i, args in enumerate(trace) if args[0] == 'stop')
     assert any(args[0] == 'exec' and 'drain' in args for args in trace[:stop_index]), trace
     assert any(args[0] == 'exec' and '--strict' in args for args in trace[stop_index:]), trace
+    # 重新派工時，daemon 先登記 worktree，最後才把權限交給租約 UID 與 Core。
+    # 避開交付中的目錄。doctor 只跑一次，權限或其他檢查失敗都直接回報。
+    runtime.wait_for('升級後的 worktree 完成交付', lambda: worktrees_handed_off(runtime.observe()))
     runtime.cli('doctor', '--strict')
+
+
+def worktrees_handed_off(data):
+    ready = {(job['job_id'], job['attempt']) for job in data['jobs'] if job['state'] == 'ready'}
+    return not any(row['deleted_seq'] is None and (row['job_id'], row['attempt']) in ready
+                   for row in data['worktrees'])
 
 
 def check_upgrade_collection(data, before):

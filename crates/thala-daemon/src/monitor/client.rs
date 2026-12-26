@@ -1,3 +1,4 @@
+use super::server::MonitorConnection;
 use std::io::{self, BufRead, BufReader, Write};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -133,7 +134,7 @@ pub fn wake(endpoint: &str) -> io::Result<()> {
 }
 
 fn write_request(
-    stream: &mut impl Write,
+    stream: &mut ClientStream,
     request: &MonitorRequest,
     deadline: Instant,
 ) -> io::Result<()> {
@@ -150,19 +151,25 @@ fn write_request(
         match stream.flush() {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                wait_until(deadline)?;
+                stream.wait_writable(poll_timeout(deadline)?);
             }
             Err(error) => return Err(error),
         }
     }
 }
 
-fn write_all_until(stream: &mut impl Write, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+fn write_all_until(
+    stream: &mut ClientStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
     while !bytes.is_empty() {
         match stream.write(bytes) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(written) => bytes = &bytes[written..],
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => wait_until(deadline)?,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                stream.wait_writable(poll_timeout(deadline)?)
+            }
             Err(error) => return Err(error),
         }
     }
@@ -175,11 +182,6 @@ fn poll_timeout(deadline: Instant) -> io::Result<Duration> {
         return Err(request_deadline_error());
     }
     Ok(IO_POLL_INTERVAL.min(remaining))
-}
-
-fn wait_until(deadline: Instant) -> io::Result<()> {
-    thread::sleep(poll_timeout(deadline)?);
-    Ok(())
 }
 
 fn wait_before_retry(deadline: Instant) -> io::Result<()> {
@@ -238,10 +240,7 @@ fn read_reply_until(
                     Some(deadline) => poll_timeout(deadline)?,
                     None => IO_POLL_INTERVAL,
                 };
-                #[cfg(target_os = "linux")]
-                super::unix::wait_readable(reader.get_ref(), timeout);
-                #[cfg(not(target_os = "linux"))]
-                thread::sleep(timeout);
+                reader.get_ref().wait_readable(timeout);
                 continue;
             }
             Err(error) => return Err(error),

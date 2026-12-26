@@ -40,7 +40,7 @@ impl SkillListSnapshot {
     pub fn list_digest(&self) -> Digest {
         let mut entries = self.entries.iter().collect::<Vec<_>>();
         entries.sort_by(|left, right| left.name.cmp(&right.name));
-        Digest::of(&entries)
+        Digest::of_slice(&entries)
     }
 
     pub fn valid_digests(&self) -> BTreeSet<Digest> {
@@ -123,7 +123,7 @@ pub fn skill_content_digest(files: &[SkillFileFacts]) -> Digest {
     );
     let mut sorted = files.iter().collect::<Vec<_>>();
     sorted.sort_by(|left, right| left.path.cmp(&right.path));
-    Digest::of(&sorted)
+    Digest::of_slice(&sorted)
 }
 
 pub fn validate_skill_directory(facts: &SkillDirectoryFacts) -> SkillListEntry {

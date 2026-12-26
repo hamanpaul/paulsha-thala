@@ -555,7 +555,7 @@ fn attempt_self_dirs(
             let baseline: Vec<TrackedFileBaseline> =
                 serde_json::from_slice(&fs::read(runtime.join("baseline.json"))?)
                     .map_err(io::Error::other)?;
-            if expected_digest != thala_domain::digest::Digest::of(&baseline) {
+            if expected_digest != thala_domain::digest::Digest::of_slice(&baseline) {
                 return Err(io::Error::other("探針 checkout baseline 摘要不符"));
             }
             for file in baseline {

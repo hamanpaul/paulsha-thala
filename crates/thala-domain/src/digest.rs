@@ -57,6 +57,23 @@ impl Digest {
         Self::of_canonical_bytes(&canonical_json(value))
     }
 
+    /// 與對整個切片呼叫 `Digest::of` 相同。按原順序編碼，每次只保留一個元素的 JSON。
+    pub fn of_slice<T: Serialize>(values: &[T]) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"[");
+        let mut bytes = Vec::with_capacity(128);
+        for (index, value) in values.iter().enumerate() {
+            bytes.clear();
+            if index != 0 {
+                bytes.push(b',');
+            }
+            append_canonical_json(&mut bytes, value);
+            hash.update(&bytes);
+        }
+        hash.update(b"]");
+        Self(hash.finalize().into())
+    }
+
     pub(crate) fn of_canonical_bytes(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
     }
@@ -128,6 +145,25 @@ mod tests {
         assert_eq!(serde_json::from_slice::<String>(&lf_json).unwrap(), lf);
         assert_eq!(serde_json::from_slice::<String>(&crlf_json).unwrap(), crlf);
         assert_ne!(lf_json, crlf_json);
+    }
+
+    #[test]
+    fn slice_digest_matches_canonical_arrays() {
+        use serde_json::json;
+        let values = [
+            json!({"z":42,"a":[true, false, null, {"value": "引號\"\r\n\0"}]}),
+            json!([]),
+            json!({"b": "長".repeat(100_000), "a": -1}),
+            json!(u64::MAX),
+        ];
+        for first in 0..=values.len() {
+            for end in first..=values.len() {
+                let part = &values[first..end];
+                assert_eq!(Digest::of_slice(part), Digest::of(part));
+            }
+        }
+        let bytes = (0..=255u8).collect::<Vec<_>>();
+        assert_eq!(Digest::of_slice(&bytes), Digest::of(&bytes));
     }
 
     #[test]

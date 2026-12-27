@@ -110,6 +110,52 @@ fn persist_derived_view_emits_hint_only_on_change() {
 }
 
 #[test]
+fn derived_view_keeps_text_decoding_and_column_errors() {
+    use thala_store::connection::StoreError;
+    let connection = seeded();
+    let claim = ClaimId::from("claim-1");
+    let view = derived_view(claim.clone(), 7, &["換行\n", "引號\"", "🦀"], 100);
+    assert!(persist_derived_view(&connection, &view).unwrap());
+    let load = || load_derived_view(&connection, &claim);
+    assert_eq!(load().unwrap(), Some(view));
+    connection
+        .execute_batch("CREATE TEMP TABLE derived_views AS SELECT * FROM main.derived_views")
+        .unwrap();
+    for input in ["{", r#"{"claim":"文\uD800"}"#, r#"{"claim":true}"#, "[]"] {
+        connection
+            .execute("UPDATE temp.derived_views SET view_json=?1", [input])
+            .unwrap();
+        let expected = serde_json::from_str::<DerivedViewRecord>(input).unwrap_err();
+        let Err(StoreError::Json(err)) = load() else {
+            panic!("投影格式錯誤未回報")
+        };
+        assert_eq!(err.to_string(), expected.to_string());
+    }
+    connection
+        .execute("UPDATE temp.derived_views SET derived_unix=x'ff'", [])
+        .unwrap();
+    assert!(matches!(
+        load(),
+        Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(
+            2,
+            _,
+            _
+        )))
+    ));
+    connection
+        .execute("UPDATE temp.derived_views SET view_json=x'ff'", [])
+        .unwrap();
+    assert!(matches!(
+        load(),
+        Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(
+            1,
+            _,
+            _
+        )))
+    ));
+}
+
+#[test]
 fn derived_view_change_detection_includes_rendered_content() {
     let connection = seeded();
     let first = derived_view(ClaimId::from("claim-1"), 5, &["first"], 10);

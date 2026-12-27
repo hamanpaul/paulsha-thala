@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -229,17 +230,32 @@ fn auth_failures(connection: &Connection, claims: &BTreeSet<&ClaimId>) -> Option
 }
 
 fn load_samples(path: &Path) -> Result<LoadSamples, &'static str> {
-    let text = fs::read_to_string(path).map_err(|_| "watch.jsonl 讀不到")?;
+    const UNREADABLE: &str = "watch.jsonl 讀不到";
+    let mut input = BufReader::new(fs::File::open(path).map_err(|_| UNREADABLE)?);
+    let mut line = String::new();
     let mut samples = LoadSamples {
         values: Vec::new(),
         other_lines: 0,
     };
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        match serde_json::from_str::<serde_json::Value>(line)
+    // 每列只留下 loadavg。任一列不是 UTF-8 時仍讀到檔尾，整份取樣視為讀取失敗。
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) if line.trim().is_empty() => continue,
+            Ok(_) => {}
+            Err(error) => {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    let _ = io::copy(&mut input, &mut io::sink());
+                }
+                return Err(UNREADABLE);
+            }
+        }
+        match serde_json::from_str::<serde_json::Value>(&line)
             .ok()
             .and_then(|mut value| value.get_mut("loadavg").map(serde_json::Value::take))
         {
-            Some(serde_json::Value::String(value)) => samples.values.push(single_line(&value)),
+            Some(serde_json::Value::String(value)) => samples.values.push(single_line(value)),
             Some(serde_json::Value::Null) | None => samples.other_lines += 1,
             Some(other) => samples.values.push(other.to_string()),
         }
@@ -337,8 +353,12 @@ fn count(value: usize) -> u32 {
 }
 
 /// 取樣原值內的換行會拆壞清單。
-fn single_line(text: &str) -> String {
-    text.replace(['\r', '\n'], " ")
+fn single_line(text: String) -> String {
+    if text.contains(['\r', '\n']) {
+        text.replace(['\r', '\n'], " ")
+    } else {
+        text
+    }
 }
 
 /// 與 JSON 同一拼法（serde snake_case）。
@@ -392,6 +412,26 @@ mod tests {
                 "{expected}: {rows:?}"
             );
         }
+    }
+
+    #[test]
+    fn watch_samples_keep_line_boundaries_and_reject_invalid_utf8_as_a_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(WATCH_JSONL);
+        let mut input = format!(
+            "\u{3000}\r\n{{\"runtime\":\"{}\",\"loadavg\":\"一\\r\\n二\"}}\r\n",
+            "x".repeat(20_000)
+        );
+        input.push_str("not json\n{\"loadavg\":null}\n{\"loadavg\":0,\"loadavg\":false}");
+        fs::write(&path, &input).unwrap();
+        let samples = load_samples(&path).unwrap();
+        assert_eq!(samples.values, ["一  二", "false"]);
+        assert_eq!(samples.other_lines, 2);
+
+        let mut bytes = input.into_bytes();
+        bytes.extend_from_slice(b"\n\xff\n{\"loadavg\":1}\n");
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(load_samples(&path).err(), Some("watch.jsonl 讀不到"));
     }
 
     #[test]

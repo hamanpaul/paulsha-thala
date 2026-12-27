@@ -1080,7 +1080,8 @@ raise SystemExit(0 if any(
 # so test fixtures that redefine functions still win.
 thala_ctl_m5_deadline() {
   # 只信任 watch_sample 自己的區域陣列，環境變數不能提供陣列的第二項。
-  if [[ "${FUNCNAME[1]:-}" == thala_ctl_m5_watch_sample ]]; then
+  if [[ "${FUNCNAME[1]:-}" == thala_ctl_m5_watch_sample ||
+        ( "${FUNCNAME[1]:-}" == thala_ctl_m5_watch_low_disk && "${FUNCNAME[2]:-}" == thala_ctl_m5_watch_sample ) ]]; then
     thala_ctl_m5_timed "${thala_m5_sample_defs[1]:-}" "$@"
   else
     thala_ctl_m5_timed "" "$@"

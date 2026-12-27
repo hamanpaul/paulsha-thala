@@ -25,7 +25,7 @@ use thala_domain::budget::{usage_units, BudgetUnitKind, UsageRecord, UsageSource
 use thala_domain::ids::{JobId, Seq};
 use thala_domain::job::JobRef;
 use thala_domain::measurement::{
-    ArmKind, ControlSampleRecord, MeasurementFreezeRecord, RouteVersionKind,
+    ArmKind, CohortItemKey, ControlSampleRecord, MeasurementFreezeRecord, RouteVersionKind,
 };
 use thala_domain::release::DispatchGateReason;
 use thala_domain::snapshot::SnapshotBody;
@@ -327,7 +327,7 @@ pub(crate) fn status(
     let mut text = format_status(
         &rows,
         &active_span_label(&spans),
-        &expand_control_reviews(&freeze, &samples).map_err(map_store)?,
+        control_usage(&freeze, &samples).map_err(map_store)?,
     );
     let (count, first, last): (u64, Option<u64>, Option<u64>) = connection.query_row(
         "SELECT count(*), min(g.opened_seq), max(coalesce(g.closed_seq,g.opened_seq)) FROM dispatch_gates g JOIN measurement_freezes f ON f.active=1
@@ -569,7 +569,16 @@ fn observe_frozen(
         return Ok(Vec::new());
     };
     // 歸屬錯誤不寫列；其他不可觀測用量維持原有 fail-closed 行為（閘門由 observe 統一關閉）。
-    validate_control_samples(&freeze.envelope.per_harness, control_samples)?;
+    if !control_samples.is_empty() {
+        // 此入口先檢查原始樣本，晚於這一步才會核對凍結基準與 review。
+        let locate = control_row_lookup(&freeze.envelope.per_harness);
+        for sample in control_samples
+            .iter()
+            .filter(|sample| sample.arm == ArmKind::DirectSubagent)
+        {
+            locate(&sample.agent_model)?;
+        }
+    }
     let rows = calculate_rows(
         conn,
         &freeze,
@@ -653,11 +662,7 @@ fn calculate_rows(
         .collect::<Result<Vec<_>, StoreError>>();
     let rates = rates?;
     // 歸屬失敗不得先寫暫停或觀測列。
-    let mut expanded = expand_control_reviews(freeze, control_samples)?;
-    validate_control_samples(&freeze.envelope.per_harness, &expanded)?;
-    // 只在計量用副本填入預留上限；原樣本仍為 Unobservable，raw digest 與報表估計標記不變。
-    estimate_control_samples(conn, freeze, &mut expanded)?;
-    let control_samples = expanded.as_slice();
+    let controls = control_by_row(conn, freeze, control_samples)?;
     let usage = thala_store::facts::trial_job_usage_since_freeze(conn, &freeze.freeze_digest)?;
     let input =
         thala_domain::measurement::measurement_input(freeze).map_err(StoreError::InvalidData)?;
@@ -689,7 +694,7 @@ fn calculate_rows(
         return Ok(rows);
     }
     let indexed = index_trial_usage(&usage, envelope)?;
-    for (row, rate) in envelope.iter().zip(rates) {
+    for ((row, rate), control) in envelope.iter().zip(rates).zip(controls) {
         // 只有需要以預留上限估算的列才複製。一般用量與共用列都借用原紀錄。
         let mut estimates = Vec::new();
         let mut records = Cow::Borrowed(row_usage(&indexed, row));
@@ -731,7 +736,7 @@ fn calculate_rows(
             }
             EnvelopeLimitKind::Requests(_) => 0,
         };
-        let control_used = control_used_for(row, control_samples)?;
+        let control_used = control.used;
         let used = thala_used
             .saturating_add(extra)
             .saturating_add(control_used);
@@ -739,7 +744,7 @@ fn calculate_rows(
         let (used, thala_used, control_used) = match rate {
             Some(rate) if row.model.is_none() => {
                 let (used, thala, control) =
-                    claude_model_units(&freeze.envelope, row, &records, control_samples)?;
+                    claude_model_units(&freeze.envelope, row, &records, control.by_model)?;
                 (used.saturating_add(extra.div_ceil(rate)), thala, control)
             }
             Some(rate) => (
@@ -884,74 +889,139 @@ fn load_control_samples(dir: &Path) -> Result<Vec<ControlSampleRecord>, CliError
     Ok(samples)
 }
 
-/// 每筆 `DirectSubagent` 必須恰對到一列，且用量可觀測。`Thala` 臂已在 `job_usage`，不計入。
-fn validate_control_samples(
-    rows: &[HarnessEnvelopeRecord],
-    samples: &[ControlSampleRecord],
-) -> Result<(), StoreError> {
-    for sample in samples
+// 逐筆借用原樣本與 review 的計量欄位。估算時不改寫來源、摘要或報表標記。
+#[derive(Clone)]
+struct ControlUsage<'a> {
+    pair: &'a CohortItemKey,
+    agent_model: &'a AgentModel,
+    usage_source: UsageSourceKind,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    requests: u64,
+}
+
+fn control_usage<'a>(
+    freeze: &MeasurementFreezeRecord,
+    samples: &'a [ControlSampleRecord],
+) -> Result<impl Iterator<Item = ControlUsage<'a>> + Clone, StoreError> {
+    // Thala 臂雖已計入 job_usage，仍須先核對每份證據。
+    if !samples
+        .iter()
+        .all(|sample| sample.evidence_contract_valid(&freeze.control_group_schema_revision))
+    {
+        return Err(StoreError::InvalidData(
+            "REFUSED：對照臂 review 證據不完整".into(),
+        ));
+    }
+    Ok(samples
         .iter()
         .filter(|sample| sample.arm == ArmKind::DirectSubagent)
-    {
-        let mut matches = 0_usize;
-        for row in rows {
-            if row_matches_sample(row, sample) {
-                matches += 1;
-            }
-        }
-        if matches != 1 {
-            return Err(StoreError::InvalidData(
-                "REFUSED：對照臂樣本無法對到唯一包絡列（樣本無 profile，同 harness 與 model 的多列無法歸屬）"
-                    .into(),
-            ));
-        }
-    }
-    Ok(())
+        .flat_map(|sample| {
+            let primary = ControlUsage {
+                pair: &sample.pair,
+                agent_model: &sample.agent_model,
+                usage_source: sample.usage_source,
+                input_tokens: sample.input_tokens,
+                output_tokens: sample.output_tokens,
+                cache_read_tokens: sample.cache_read_tokens,
+                cache_write_tokens: sample.cache_write_tokens,
+                requests: sample.requests,
+            };
+            let review = sample.review.as_ref().map(|review| ControlUsage {
+                pair: &sample.pair,
+                agent_model: &sample.reviewer,
+                usage_source: review.usage_source,
+                input_tokens: review.input_tokens,
+                output_tokens: review.output_tokens,
+                cache_read_tokens: review.cache_read_tokens,
+                cache_write_tokens: review.cache_write_tokens,
+                requests: review.requests,
+            });
+            std::iter::once(primary).chain(review)
+        }))
 }
 
-/// 編排者 r32(a)：未知用量以配對 Thala issue 的已持久化預留計入共池。
-/// claim 的 job_units 不是 token；API 只讀該 profile 的 kilo_tokens Reserve，
-/// Claude 只讀週額度 quota_pct × 100 bp，乘該模型凍結換算值後交原有共池換算。
-fn estimate_control_samples(
+#[derive(Default)]
+struct ControlTotals<'a> {
+    used: u64,
+    // 共用週額度按模型保留兩臂各自的千 token，合計後才換算。
+    by_model: BTreeMap<&'a AgentModel, (u64, u64)>,
+}
+
+fn control_row_lookup(
+    rows: &[HarnessEnvelopeRecord],
+) -> impl Fn(&AgentModel) -> Result<usize, StoreError> + '_ {
+    // 樣本沒有 profile。重複列以及同時命中共用列與模型列都無法唯一歸屬。
+    let mut index = BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        index
+            .entry((harness_name(row.harness), row.model.as_deref()))
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(i));
+    }
+    move |model: &AgentModel| {
+        let harness = model.harness.as_str();
+        match (index.get(&(harness, None)), index.get(&(harness, Some(model.model.as_str())))) {
+            (Some(Some(i)), None) | (None, Some(Some(i))) => Ok(*i),
+            _ => Err(StoreError::InvalidData(
+                "REFUSED：對照臂樣本無法對到唯一包絡列（樣本無 profile，同 harness 與 model 的多列無法歸屬）".into(),
+            )),
+        }
+    }
+}
+
+fn control_by_row<'a>(
     conn: &Connection,
     freeze: &MeasurementFreezeRecord,
-    samples: &mut [ControlSampleRecord],
-) -> Result<(), StoreError> {
-    for sample in samples {
-        if sample.arm != ArmKind::DirectSubagent
-            || sample.usage_source != UsageSourceKind::Unobservable
-        {
-            continue;
-        }
-        let row = freeze
-            .envelope
-            .per_harness
-            .iter()
-            .find(|row| row_matches_sample(row, sample))
-            .ok_or_else(|| StoreError::InvalidData("REFUSED：對照臂包絡列不存在".into()))?;
-        let upper = paired_reserve_units(conn, freeze, row, sample)?;
-        sample.input_tokens = match row.limit {
-            EnvelopeLimitKind::Requests(_) => 0,
-            _ => upper.checked_mul(1_000).ok_or_else(|| {
-                StoreError::InvalidData("REFUSED：對照臂預留 token 換算溢位".into())
-            })?,
-        };
-        sample.output_tokens = 0;
-        sample.cache_read_tokens = 0;
-        sample.cache_write_tokens = 0;
-        if matches!(row.limit, EnvelopeLimitKind::Requests(_)) {
-            sample.requests = upper;
-        }
-        sample.usage_source = UsageSourceKind::HarnessEvents;
+    samples: &'a [ControlSampleRecord],
+) -> Result<Vec<ControlTotals<'a>>, StoreError> {
+    let rows = &freeze.envelope.per_harness;
+    let mut totals = Vec::with_capacity(rows.len());
+    totals.resize_with(rows.len(), ControlTotals::default);
+    if samples.is_empty() {
+        return Ok(totals);
     }
-    Ok(())
+    let entries = control_usage(freeze, samples)?;
+    let locate = control_row_lookup(rows);
+    // 先驗完所有歸屬，才按原始順序讀取不可觀測樣本的配對預留。
+    for sample in entries.clone() {
+        locate(sample.agent_model)?;
+    }
+    for sample in entries {
+        let i = locate(sample.agent_model)?;
+        let row = &rows[i];
+        let units = if sample.usage_source == UsageSourceKind::Unobservable {
+            let upper = paired_reserve_units(conn, freeze, row, &sample)?;
+            if !matches!(row.limit, EnvelopeLimitKind::Requests(_)) {
+                // 預留已是整數千 token，保留換回 token 時的溢位拒絕。
+                upper.checked_mul(1_000).ok_or_else(|| {
+                    StoreError::InvalidData("REFUSED：對照臂預留 token 換算溢位".into())
+                })?;
+            }
+            upper
+        } else {
+            control_units(row, &sample)?
+        };
+        let total = &mut totals[i];
+        total.used = total.used.saturating_add(units);
+        if row.model.is_none() && matches!(row.limit, EnvelopeLimitKind::WeeklyQuotaBasisPoints(_))
+        {
+            let pool = total.by_model.entry(sample.agent_model).or_default();
+            pool.1 = pool.1.saturating_add(units);
+        }
+    }
+    Ok(totals)
 }
 
+/// 不可觀測對照臂採配對 Thala issue 的持久化預留。API 只讀該 profile 的千 token，
+/// Claude 以週額度百分比乘 100 bp 及該模型的凍結基準。
 fn paired_reserve_units(
     conn: &Connection,
     freeze: &MeasurementFreezeRecord,
     row: &HarnessEnvelopeRecord,
-    sample: &ControlSampleRecord,
+    sample: &ControlUsage<'_>,
 ) -> Result<u64, StoreError> {
     let missing =
         || StoreError::InvalidData("REFUSED：不可觀測對照臂缺少配對 issue 的同模型預留上限".into());
@@ -1002,12 +1072,12 @@ fn paired_reserve_units(
             .as_deref()
             .and_then(|issue| thala_domain::measurement::cohort_item_key(&repo, issue))
             .as_ref()
-            != Some(&sample.pair)
+            != Some(sample.pair)
         {
             continue;
         }
         let _ = (profile, budget, reservation, quota_pct);
-        let upper = reservation_units(conn, freeze, row, &job_ref, &sample.agent_model)?;
+        let upper = reservation_units(conn, freeze, row, &job_ref, sample.agent_model)?;
         total = total.checked_add(upper).ok_or_else(missing)?;
     }
     if total == 0 {
@@ -1054,61 +1124,9 @@ fn reservation_units(
     units.filter(|n| *n > 0).ok_or_else(missing)
 }
 
-fn expand_control_reviews(
-    freeze: &MeasurementFreezeRecord,
-    samples: &[ControlSampleRecord],
-) -> Result<Vec<ControlSampleRecord>, StoreError> {
-    let mut expanded = Vec::with_capacity(samples.len());
-    for sample in samples {
-        if !sample.evidence_contract_valid(&freeze.control_group_schema_revision) {
-            return Err(StoreError::InvalidData(
-                "REFUSED：對照臂 review 證據不完整".into(),
-            ));
-        }
-        expanded.push(sample.clone());
-        if let Some(review) = &sample.review {
-            let mut reviewer = sample.clone();
-            reviewer.review = None;
-            reviewer.agent_model = sample.reviewer.clone();
-            reviewer.usage_source = review.usage_source;
-            reviewer.raw_usage_digest = review.raw_usage_digest.clone();
-            reviewer.input_tokens = review.input_tokens;
-            reviewer.output_tokens = review.output_tokens;
-            reviewer.cache_read_tokens = review.cache_read_tokens;
-            reviewer.cache_write_tokens = review.cache_write_tokens;
-            reviewer.requests = review.requests;
-            expanded.push(reviewer);
-        }
-    }
-    Ok(expanded)
-}
-
-fn control_used_for(
-    row: &HarnessEnvelopeRecord,
-    samples: &[ControlSampleRecord],
-) -> Result<u64, StoreError> {
-    let mut used = 0_u64;
-    for sample in samples {
-        if sample.arm != ArmKind::DirectSubagent || !row_matches_sample(row, sample) {
-            continue;
-        }
-        used = used.saturating_add(control_units(row, sample)?);
-    }
-    Ok(used)
-}
-
-/// harness 相符；列指定 model 時 model 也須相符。profile 不參與（樣本沒有該欄）。
-fn row_matches_sample(row: &HarnessEnvelopeRecord, sample: &ControlSampleRecord) -> bool {
-    sample.agent_model.harness == harness_name(row.harness)
-        && row
-            .model
-            .as_ref()
-            .map_or(true, |model| *model == sample.agent_model.model)
-}
-
 fn control_units(
     row: &HarnessEnvelopeRecord,
-    sample: &ControlSampleRecord,
+    sample: &ControlUsage<'_>,
 ) -> Result<u64, StoreError> {
     match row.limit {
         EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_) => {
@@ -1138,10 +1156,10 @@ fn control_units(
     }
 }
 
-fn format_status(
+fn format_status<'a>(
     rows: &[EnvelopeRowUsage],
     active: &str,
-    samples: &[ControlSampleRecord],
+    samples: impl Iterator<Item = ControlUsage<'a>> + Clone,
 ) -> String {
     let mut lines = Vec::with_capacity(rows.len().saturating_mul(3));
     for row in rows {
@@ -1164,10 +1182,9 @@ fn format_status(
         }
         lines.push(format!("arm=control used={}", row.control_used));
         let estimated = samples
-            .iter()
+            .clone()
             .filter(|sample| {
-                sample.arm == ArmKind::DirectSubagent
-                    && sample.usage_source == UsageSourceKind::Unobservable
+                sample.usage_source == UsageSourceKind::Unobservable
                     && sample.agent_model.harness == harness
                     && row
                         .view
@@ -1413,22 +1430,15 @@ pub(super) fn claude_basis_rate(
 }
 
 /// 未指定 model 的 Claude 共用包絡：兩臂的千 token 先按模型合計，再各自向上換算週額度。
-fn claude_model_units(
+fn claude_model_units<'a>(
     envelope: &TrialEnvelopeRecord,
     row: &HarnessEnvelopeRecord,
-    records: &[&UsageRecord],
-    samples: &[ControlSampleRecord],
+    records: &[&'a UsageRecord],
+    mut pools: BTreeMap<&'a AgentModel, (u64, u64)>,
 ) -> Result<(u64, u64, u64), StoreError> {
-    let mut pools: BTreeMap<&AgentModel, (u64, u64)> = BTreeMap::new();
     for record in records {
         let pool = pools.entry(&record.agent_model).or_default();
         pool.0 = pool.0.saturating_add(trial_units(record)?);
-    }
-    for sample in samples {
-        if sample.arm == ArmKind::DirectSubagent && row_matches_sample(row, sample) {
-            let pool = pools.entry(&sample.agent_model).or_default();
-            pool.1 = pool.1.saturating_add(control_units(row, sample)?);
-        }
     }
     let (mut total, mut thala, mut control) = (0_u64, 0_u64, 0_u64);
     for (model, (trial_tokens, control_tokens)) in pools {

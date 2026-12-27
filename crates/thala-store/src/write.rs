@@ -1708,6 +1708,39 @@ mod m3_wp4_followup_tests {
     }
 
     #[test]
+    fn lookup_keeps_first_match_and_validates_the_rest_of_the_claim() {
+        let connection = crate::connection::open_in_memory().unwrap();
+        let mut facts = ClaimFactsBuilder::development_m3().build();
+        let mut job = launched_job(&facts, "ready", 2);
+        job.state = JobState::Ready;
+        job.last_runtime_envelope = None;
+        facts.jobs.push(job.clone());
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let lookup = |reference| crate::facts::load_job(&connection, &facts.claim.id, reference);
+
+        let mut missing = job.r#ref.clone();
+        missing.attempt = 1;
+        assert!(lookup(&missing).unwrap().is_none());
+        connection
+            .execute_batch(
+                "CREATE TEMP TABLE jobs AS SELECT * FROM main.jobs;
+                 UPDATE temp.jobs SET created_seq=created_seq+1, agent_model='another';
+                 INSERT INTO temp.jobs SELECT * FROM main.jobs;",
+            )
+            .unwrap();
+        assert_eq!(lookup(&job.r#ref).unwrap().as_ref(), Some(&job));
+        connection
+            .execute(
+                "UPDATE temp.jobs SET input_manifest_json='{' WHERE agent_model='another'",
+                [],
+            )
+            .unwrap();
+        for reference in [&job.r#ref, &missing] {
+            assert!(matches!(lookup(reference), Err(StoreError::Json(_))));
+        }
+    }
+
+    #[test]
     fn m3_wp4_load_launchable_jobs_preserves_attempt_two_identity() {
         let connection = crate::connection::open_in_memory().unwrap();
         let mut facts = ClaimFactsBuilder::development_m3().build();
@@ -3934,10 +3967,9 @@ pub(crate) fn dispatch_job_tx(
             )
             .optional()?;
         if let Some(existing_claim) = existing_claim {
-            let stored = crate::facts::load_jobs(tx, &ClaimId::from(existing_claim))?
-                .into_iter()
-                .find(|job| job.r#ref == record.job.r#ref)
-                .ok_or_else(|| StoreError::InvalidData("job attempt 無法回讀".into()))?;
+            let stored =
+                crate::facts::load_job(tx, &ClaimId::from(existing_claim), &record.job.r#ref)?
+                    .ok_or_else(|| StoreError::InvalidData("job attempt 無法回讀".into()))?;
             if !same_dispatch_binding(&stored, &record.job) {
                 return Err(StoreError::InvalidData(format!(
                     "job attempt 已存在但 binding 不同：{}@{}",
@@ -7083,9 +7115,7 @@ pub fn launch_job(
             |row| row.get(0),
         )?;
         let claim = ClaimId::from(claim_text);
-        let stored = crate::facts::load_jobs(tx, &claim)?
-            .into_iter()
-            .find(|stored| stored.r#ref == *job)
+        let stored = crate::facts::load_job(tx, &claim, job)?
             .ok_or_else(|| StoreError::InvalidData("job 不存在".into()))?;
         if stored.last_runtime_envelope.as_ref() == Some(envelope) {
             return Ok(());
@@ -7490,8 +7520,7 @@ fn check_evidence_admission_tx(
     tx: &Transaction<'_>,
     evidence: &Evidence,
 ) -> Result<Result<(), String>, StoreError> {
-    let jobs = crate::facts::load_jobs(tx, &evidence.claim)?;
-    let Some(origin) = jobs.iter().find(|job| job.r#ref == evidence.origin) else {
+    let Some(origin) = crate::facts::load_job(tx, &evidence.claim, &evidence.origin)? else {
         return Ok(Err("evidence origin job 不存在".into()));
     };
     let results = crate::facts::load_job_results(tx, &evidence.claim)?;
@@ -7525,7 +7554,7 @@ fn check_evidence_admission_tx(
         .collect::<Vec<_>>();
     let candidates = crate::facts::load_candidates(tx, &evidence.claim)?;
     Ok(
-        evidence_admissible(evidence, origin, &paired_results, &gates, &candidates)
+        evidence_admissible(evidence, &origin, &paired_results, &gates, &candidates)
             .map_err(|error| error.to_string()),
     )
 }
@@ -8333,9 +8362,7 @@ pub(crate) fn accept_job_result_tx(
         |row| row.get(0),
     )?;
     let claim_id = ClaimId::from(claim_id);
-    let stored_job = crate::facts::load_jobs(tx, &claim_id)?
-        .into_iter()
-        .find(|stored| stored.r#ref == *job_ref)
+    let stored_job = crate::facts::load_job(tx, &claim_id, job_ref)?
         .ok_or_else(|| StoreError::InvalidData("job 不存在".into()))?;
     let acceptance = compare_job_result(&stored_job, result);
     insert_job_result_record_tx(tx, job_ref, result, &acceptance, None)?;
@@ -8477,9 +8504,7 @@ where
             |row| row.get(0),
         )?;
         let claim = ClaimId::from(claim_text);
-        let stored = crate::facts::load_jobs(tx, &claim)?
-            .into_iter()
-            .find(|job| job.r#ref == record.job)
+        let stored = crate::facts::load_job(tx, &claim, &record.job)?
             .ok_or_else(|| StoreError::InvalidData("job 不存在".into()))?;
         if matches!(
             stored.state,

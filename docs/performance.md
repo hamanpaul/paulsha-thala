@@ -120,6 +120,10 @@ Linux 使用 `poll` 等待監控連線或非阻塞 socket 就緒。每次最多�
 
 ## 下一步與判斷
 
+依狀態查找 job 時，按原來的派工順序記下要回傳的位置，再按 claim 首次出現的順序核對全部歷史。只保留查詢所需的 job 和 attempt。寫入時若只找一筆，仍讀到該 claim 的最後一列，保留第一筆符合的結果。讀取 job 與 budget 帳本時，先依欄位順序檢查 SQLite 型別，再解析 JSON。用 `cargo test -p thala-store --lib --test runtime_facts` 核對未選列損壞、重複鍵、跳脫字元與錯誤順序。
+
+比較記憶體用量時，分別準備全部 job 待派、每個 claim 僅一筆待派，以及同一 claim 只有一筆待派的資料庫。用正式建置的 store 對同一副本執行 `load_launchable_jobs`，在計時前逐筆比對結果與順序。固定待派筆數，增加已結束的 job 數並量測峰值 RSS。
+
 推導下一步時，只有 Git 目標、合併後可用的 gate 或授權需要覆寫才複製 claim 的整份資料。對帳保留同一 job 和 attempt 的第一個 job，驗收沿用原輸入中第一個可採用的完成結果。若整組 evidence 缺少任一序號，就採用來源 job 的結果序號或 candidate 接受序號。gate 變更核准仍會查看所有已接受的相關 evidence，驗收則另外排除本輪不可採用的資料。
 
 循環賽依 candidate 配對核對已接受的審查，第一個缺漏之後的有效比較仍計入進度。淘汰賽在第一個缺漏停止，保留輪空順序。相同排序鍵仍取最後一筆可用的 evidence。沿 candidate 來源查找時，同一 ID 以輸入的第一筆為準，遇到循環停止。相同 stage 的違規結果共用最後失敗紀錄，逐筆判斷重試。

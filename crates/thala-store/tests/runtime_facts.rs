@@ -292,6 +292,76 @@ fn load_launchable_jobs_preserves_global_dispatch_order_across_claims() {
 }
 
 #[test]
+fn launchable_jobs_still_validate_unselected_history_in_column_order() {
+    use thala_store::connection::StoreError;
+
+    let (connection, facts, budget) = seeded_m3(3);
+    let current = dispatch_record(&facts, &budget, "current", 1).job;
+    thala_store::write::insert_job(&connection, &current).unwrap();
+    // 暫存表模擬舊列損壞，不改動主表的不可變規則。
+    connection
+        .execute_batch(
+            "CREATE TEMP TABLE jobs AS SELECT * FROM main.jobs;
+         UPDATE temp.jobs SET job_id='old', is_current=0, input_manifest_json='{', nonce=x'ff';
+         INSERT INTO temp.jobs SELECT * FROM main.jobs;",
+        )
+        .unwrap();
+    assert!(matches!(
+        load_launchable_jobs(&connection),
+        Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(18, name, _))) if name == "nonce"
+    ));
+    connection
+        .execute("UPDATE temp.jobs SET nonce=NULL", [])
+        .unwrap();
+    assert!(matches!(
+        load_launchable_jobs(&connection),
+        Err(StoreError::Json(_))
+    ));
+    connection
+        .execute_batch(
+            "UPDATE temp.jobs SET input_manifest_json=(SELECT input_manifest_json FROM main.jobs);
+         INSERT INTO temp.jobs SELECT * FROM main.jobs;",
+        )
+        .unwrap();
+    assert_eq!(
+        load_launchable_jobs(&connection).unwrap(),
+        vec![current.clone(), current]
+    );
+}
+
+#[test]
+fn ledger_loading_keeps_column_errors_ahead_of_invalid_kind() {
+    use thala_store::connection::StoreError;
+    use thala_store::facts::load_ledger;
+
+    let (connection, facts, budget) = seeded_m3(3);
+    let record = dispatch_record(&facts, &budget, "ledger", 1);
+    assert_eq!(
+        dispatch_job(&connection, &record, 8, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    let read = || load_ledger(&connection, &facts.claim.id);
+    let entries = read().unwrap();
+    connection
+        .execute_batch(
+            r"CREATE TEMP TABLE budget_ledger AS SELECT * FROM main.budget_ledger;
+          UPDATE temp.budget_ledger SET kind='\u0065stimate' WHERE kind='estimate';",
+        )
+        .unwrap();
+    assert_eq!(read().unwrap(), entries);
+    connection
+        .execute(
+            "UPDATE temp.budget_ledger SET kind='invalid', seq='bad'",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        read(),
+        Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(8, name, _))) if name == "seq"
+    ));
+}
+
+#[test]
 fn record_runtime_instance_is_idempotent() {
     let (connection, _facts, _budget) = seeded_m3(2);
     let first = record_runtime_instance(

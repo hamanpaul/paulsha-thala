@@ -146,9 +146,19 @@ fn decode<T: FromJson>(source: &str) -> Result<T, StoreError> {
     T::from_json(source)
 }
 
+// 沿用 SQL 欄位原有的引號與 JSON 跳脫規則。常見列舉值和 64 字元摘要不用配置暫存字串。
+fn decode_quoted<T: FromJson>(source: &str) -> Result<T, StoreError> {
+    if source.len() > 64 {
+        return decode(&format!("\"{source}\""));
+    }
+    let mut bytes = [b'"'; 66];
+    bytes[1..1 + source.len()].copy_from_slice(source.as_bytes());
+    decode(std::str::from_utf8(&bytes[..source.len() + 2]).expect("在 UTF-8 兩側加引號"))
+}
+
 fn digest(source: &str) -> Result<Digest, StoreError> {
     // 非標準的字串仍交給原來的 JSON 解碼器，保留跳脫字元與錯誤位置。
-    Digest::from_lower_hex(source).map_or_else(|| decode(&format!("\"{source}\"")), Ok)
+    Digest::from_lower_hex(source).map_or_else(|| decode_quoted(source), Ok)
 }
 
 fn seq(value: i64) -> Result<Seq, StoreError> {
@@ -188,7 +198,7 @@ fn claim_from_row(row: &Row<'_>) -> Result<Claim, StoreError> {
         row.get::<_, Option<String>>(10)?,
         row.get::<_, Option<String>>(11)?,
     );
-    let workflow: WorkflowIdentity = decode(&format!("\"{}\"", row.9))?;
+    let workflow: WorkflowIdentity = decode_quoted(&row.9)?;
     Ok(Claim {
         id: ClaimId::from(row.0),
         issue: row.1,
@@ -435,7 +445,7 @@ pub fn load_ship_candidates(
                 branch: BranchName::from(row.3),
                 commit: CommitId::from(row.4),
             },
-            decode(&format!("\"{}\"", row.5))?,
+            decode_quoted(&row.5)?,
             TreeId::from(row.6),
             row.7.as_deref().map(decode::<ConflictInfo>).transpose()?,
             seq(row.8)?,
@@ -484,94 +494,90 @@ pub fn load_decisions(
 }
 
 pub fn load_jobs(connection: &Connection, claim: &ClaimId) -> Result<Vec<Job>, StoreError> {
+    let mut jobs = Vec::new();
+    visit_jobs(connection, claim, &mut |job| jobs.push(job))?;
+    Ok(jobs)
+}
+
+// 同一個 job 與 attempt 取第一筆。命中後仍讀完，以保留其餘歷史列的錯誤。
+pub(crate) fn load_job(
+    connection: &Connection,
+    claim: &ClaimId,
+    reference: &JobRef,
+) -> Result<Option<Job>, StoreError> {
+    let mut found = None;
+    visit_jobs(connection, claim, &mut |job| {
+        if found.is_none() && job.r#ref == *reference {
+            found = Some(job);
+        }
+    })?;
+    Ok(found)
+}
+
+fn visit_jobs(
+    connection: &Connection,
+    claim: &ClaimId,
+    visit: &mut dyn FnMut(Job),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare_cached(
         "SELECT job_id, attempt, stage_id, persona, agent_harness, agent_model, shell, stage_contract_digest, input_manifest_json, reservation_id, generation, state, is_current, terminal_collected, runtime_instance_id, pid, process_start_time, process_group_id, nonce FROM jobs WHERE claim_id = ?1 ORDER BY created_seq, job_id, attempt",
     )?;
-    let rows = statement.query_map([claim.as_ref()], job_row)?;
-    rows.map(|row| {
-        let row = row?;
-        let input: InputManifest = decode(&row.8)?;
-        let last_runtime =
-            runtime_from_parts(row.14.clone(), row.15, row.16, row.17, row.18.clone())?;
-        let state = match row.11.as_str() {
+    let rows = statement.query_and_then([claim.as_ref()], |row| {
+        // 先按原欄位順序取值，再解析內容，保留欄位型別錯誤的優先順序。
+        let job: String = row.get(0)?;
+        let attempt = row.get(1)?;
+        let stage: String = row.get(2)?;
+        let persona = text_column(row, 3)?;
+        let harness = row.get(4)?;
+        let model = row.get(5)?;
+        let shell = text_column(row, 6)?;
+        let contract = text_column(row, 7)?;
+        let manifest = text_column(row, 8)?;
+        let reservation: String = row.get(9)?;
+        let generation = row.get(10)?;
+        let state = text_column(row, 11)?;
+        let current: i64 = row.get(12)?;
+        let collected: i64 = row.get(13)?;
+        let runtime = row.get(14)?;
+        let pid = row.get(15)?;
+        let start = row.get(16)?;
+        let group = row.get(17)?;
+        let nonce = row.get(18)?;
+
+        let input: InputManifest = decode(&manifest)?;
+        let last_runtime = runtime_from_parts(runtime, pid, start, group, nonce)?;
+        let state = match state.as_ref() {
             "ready" => JobState::Ready,
             "launched" => JobState::Launched(required(last_runtime.clone(), "launched runtime")?),
             "terminal" => JobState::Terminal {
-                collected: row.13 != 0,
+                collected: collected != 0,
             },
             state => return Err(StoreError::InvalidData(format!("未知 job state：{state}"))),
         };
-        let stage_contract_digest = digest(&row.7)?;
-        let job = Job {
+        let stage_contract_digest = digest(&contract)?;
+        Ok(Job {
             r#ref: JobRef {
-                job: JobId::from(row.0),
-                attempt: row.1,
+                job: JobId::from(job),
+                attempt,
             },
             claim: claim.clone(),
-            stage: StageId::from(row.2),
-            persona: decode(&format!("\"{}\"", row.3))?,
-            agent_model: AgentModel {
-                harness: row.4,
-                model: row.5,
-            },
-            shell: decode(&format!("\"{}\"", row.6))?,
+            stage: StageId::from(stage),
+            persona: decode_quoted(&persona)?,
+            agent_model: AgentModel { harness, model },
+            shell: decode_quoted(&shell)?,
             stage_contract_digest,
             input,
-            reservation: ReservationId::from(row.9),
-            generation: row.10,
+            reservation: ReservationId::from(reservation),
+            generation,
             state,
             last_runtime_envelope: last_runtime,
-            current: row.12 != 0,
-        };
-        Ok(job)
-    })
-    .collect()
-}
-
-type JobRow = (
-    String,
-    u32,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    u32,
-    String,
-    i64,
-    i64,
-    Option<String>,
-    Option<i64>,
-    Option<i64>,
-    Option<i64>,
-    Option<String>,
-);
-
-fn job_row(row: &Row<'_>) -> rusqlite::Result<JobRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-        row.get(10)?,
-        row.get(11)?,
-        row.get(12)?,
-        row.get(13)?,
-        row.get(14)?,
-        row.get(15)?,
-        row.get(16)?,
-        row.get(17)?,
-        row.get(18)?,
-    ))
+            current: current != 0,
+        })
+    })?;
+    for job in rows {
+        visit(job?);
+    }
+    Ok(())
 }
 
 fn runtime_from_parts(
@@ -611,7 +617,7 @@ pub fn load_snapshot(connection: &Connection, id: &SnapshotId) -> Result<Snapsho
     let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let kind = text_column(row, 0)?;
     let (observed, body, digest) = snapshot_fields(row)?;
-    let kind = decode(&format!("\"{kind}\""))?;
+    let kind = decode_quoted(&kind)?;
     verify_snapshot(kind, observed, &body, &digest, id.as_ref(), &mut Vec::new())
 }
 
@@ -955,7 +961,7 @@ pub fn load_git_operations(
         let strategy: Option<MergeStrategy> = row
             .6
             .as_deref()
-            .map(|value| decode(&format!("\"{value}\"")))
+            .map(decode_quoted)
             .transpose()?;
         let expected_result = match (row.7.as_deref(), row.8) {
             (Some("merge_commit"), Some(value)) => {
@@ -1061,7 +1067,7 @@ pub fn load_git_operations(
                         (Some(commit), Some(tree), Some(strategy)) => Some(MergeReceipt {
                             commit: CommitId::from(commit),
                             tree: TreeId::from(tree),
-                            strategy_used: decode(&format!("\"{strategy}\""))?,
+                            strategy_used: decode_quoted(&strategy)?,
                         }),
                         (None, None, None) => None,
                         _ => {
@@ -1103,7 +1109,7 @@ pub fn load_git_operations(
         Ok(GitOperation {
             id: OperationId::from(row.0),
             claim: claim.clone(),
-            kind: decode(&format!("\"{}\"", row.1))?,
+            kind: decode_quoted(&row.1)?,
             expected_source: row.2.map(CommitId::from),
             expected_target,
             strategy,
@@ -1147,10 +1153,7 @@ pub fn load_job_results(
             "completed" => JobOutcome::Completed {
                 payload: decode(&required(row.2, "completed job payload")?)?,
             },
-            "failed" => JobOutcome::Failed(decode(&format!(
-                "\"{}\"",
-                required(row.3, "job failure class")?
-            ))?),
+            "failed" => JobOutcome::Failed(decode_quoted(&required(row.3, "job failure class")?)?),
             value => {
                 return Err(StoreError::InvalidData(format!(
                     "未知 job result outcome：{value}"
@@ -1232,7 +1235,7 @@ pub fn load_budgets(connection: &Connection, claim: &ClaimId) -> Result<Vec<Budg
     })?;
     rows.map(|row| {
         let row = row?;
-        let scope: BudgetScope = decode(&format!("\"{}\"", row.1))?;
+        let scope: BudgetScope = decode_quoted(&row.1)?;
         let owner = match row.1.as_str() {
             "preparation" => BudgetOwner::Preparation(thala_domain::ids::PreparationId::from(
                 required(row.3, "preparation owner")?,
@@ -1291,31 +1294,26 @@ pub fn load_ledger(
             "SELECT l.entry_id, l.budget_id, l.reservation_id, l.kind, l.amount, l.job_id, l.attempt, l.settlement_key, l.seq FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api' ORDER BY l.seq, l.entry_id",
         )?
     };
-    let rows = statement.query_map([claim.as_ref()], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<u32>>(6)?,
-            row.get::<_, Option<String>>(7)?,
-            row.get::<_, i64>(8)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let row = row?;
+    let rows = statement.query_and_then([claim.as_ref()], |row| {
+        let entry: String = row.get(0)?;
+        let budget: String = row.get(1)?;
+        let reservation: String = row.get(2)?;
+        let kind = text_column(row, 3)?;
+        let amount: i64 = row.get(4)?;
+        let job: Option<String> = row.get(5)?;
+        let attempt = row.get(6)?;
+        let key: Option<String> = row.get(7)?;
+        let sequence = row.get(8)?;
         Ok(LedgerEntry {
-            id: LedgerEntryId::from(row.0),
-            budget: BudgetId::from(row.1),
-            reservation: ReservationId::from(row.2),
-            kind: decode(&format!("\"{}\"", row.3))?,
+            id: LedgerEntryId::from(entry),
+            budget: BudgetId::from(budget),
+            reservation: ReservationId::from(reservation),
+            kind: decode_quoted(&kind)?,
             amount: Units(
-                u64::try_from(row.4)
+                u64::try_from(amount)
                     .map_err(|_| StoreError::InvalidData("ledger amount 為負值".into()))?,
             ),
-            job: match (row.5, row.6) {
+            job: match (job, attempt) {
                 (Some(job), Some(attempt)) => Some(JobRef {
                     job: JobId::from(job),
                     attempt,
@@ -1327,11 +1325,11 @@ pub fn load_ledger(
                     ))
                 }
             },
-            settlement_key: row.7.map(SettlementKey::new),
-            seq: seq(row.8)?,
+            settlement_key: key.map(SettlementKey::new),
+            seq: seq(sequence)?,
         })
-    })
-    .collect()
+    })?;
+    rows.collect()
 }
 
 pub fn load_claim_facts(connection: &Connection, id: &ClaimId) -> Result<ClaimFacts, StoreError> {
@@ -1791,7 +1789,7 @@ pub fn load_runtime_instance(
     row.map(|(runtime_instance_id, source, epoch, created_unix)| {
         Ok(RuntimeInstanceRecord {
             runtime_instance_id,
-            source: decode(&format!("\"{source}\""))?,
+            source: decode_quoted(&source)?,
             epoch,
             created_unix: u64::try_from(created_unix)
                 .map_err(|_| StoreError::InvalidData("runtime instance 時間為負值".into()))?,
@@ -1824,7 +1822,7 @@ pub fn load_runtime_instances(
         Ok((
             RuntimeInstanceRecord {
                 runtime_instance_id,
-                source: decode(&format!("\"{source}\""))?,
+                source: decode_quoted(&source)?,
                 epoch,
                 created_unix: u64::try_from(created_unix)
                     .map_err(|_| StoreError::InvalidData("runtime instance 時間為負值".into()))?,
@@ -2369,24 +2367,43 @@ fn load_jobs_by_state(connection: &Connection, predicate: &str) -> Result<Vec<Jo
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
-    let mut by_claim = BTreeMap::<String, BTreeMap<(String, u32), Job>>::new();
-    for (_, _, claim_id) in &ordered {
-        if !by_claim.contains_key(claim_id) {
-            let jobs = load_jobs(connection, &ClaimId::from(claim_id.clone()))?
-                .into_iter()
-                .map(|job| ((job.r#ref.job.to_string(), job.r#ref.attempt), job))
-                .collect();
-            by_claim.insert(claim_id.clone(), jobs);
-        }
+    // 按首次出現的順序回讀各 claim 的全部 job，仍會檢查未選中的歷史列。
+    // 僅保留符合查詢的結果。等所有 claim 驗證完，才依原順序回報無法回讀的 job。
+    let mut by_claim = BTreeMap::<&str, BTreeMap<_, Vec<usize>>>::new();
+    for (index, (job, attempt, claim)) in ordered.iter().enumerate() {
+        by_claim
+            .entry(claim)
+            .or_default()
+            .entry((job.as_str(), *attempt))
+            .or_default()
+            .push(index);
     }
-    ordered
+    let mut found = vec![None; ordered.len()];
+    for (_, _, claim) in &ordered {
+        let Some(positions) = by_claim.remove(claim.as_str()) else {
+            continue;
+        };
+        visit_jobs(connection, &ClaimId::from(claim.clone()), &mut |job| {
+            let key = (job.r#ref.job.as_ref(), job.r#ref.attempt);
+            if let Some((&first, rest)) = positions
+                .get(&key)
+                .and_then(|indices| indices.split_first())
+            {
+                for &index in rest {
+                    found[index] = Some(job.clone());
+                }
+                found[first] = Some(job);
+            }
+        })?;
+    }
+    found
         .into_iter()
-        .map(|(job_id, attempt, claim_id)| {
-            by_claim
-                .get(&claim_id)
-                .and_then(|jobs| jobs.get(&(job_id.clone(), attempt)))
-                .cloned()
-                .ok_or_else(|| StoreError::InvalidData(format!("job {job_id}@{attempt} 無法回讀")))
+        .enumerate()
+        .map(|(index, job)| {
+            job.ok_or_else(|| {
+                let (id, attempt, _) = &ordered[index];
+                StoreError::InvalidData(format!("job {id}@{attempt} 無法回讀"))
+            })
         })
         .collect()
 }
@@ -2709,7 +2726,7 @@ fn load_latest_snapshots(
     )?;
     let mut snapshots = BTreeMap::new();
     for kind_name in kind_names {
-        let kind: SnapshotKind = decode(&format!("\"{kind_name}\"")).map_err(|error| {
+        let kind: SnapshotKind = decode_quoted(&kind_name).map_err(|error| {
             StoreError::InvalidData(format!("snapshot kind {kind_name} 錯誤：{error}"))
         })?;
         let mut rows = statement.query([kind_name.as_str()])?;
@@ -2834,7 +2851,7 @@ fn load_children(
     let declarations = &workflow.children;
     rows.map(|row| {
         let (id, identity, child_name, closure_kind, closure_json) = row?;
-        let child_workflow: WorkflowIdentity = decode(&format!("\"{identity}\""))?;
+        let child_workflow: WorkflowIdentity = decode_quoted(&identity)?;
         let mut matching = declarations.iter().filter(|declaration| match &child_name {
             Some(name) => declaration.name.as_ref() == name,
             None => declaration.workflow == child_workflow,
@@ -4804,6 +4821,22 @@ mod tests {
     use super::load_claim_facts;
     use crate::connection::open_in_memory;
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    #[test]
+    fn quoted_columns_preserve_escapes_and_errors_across_buffer_boundary() {
+        let decode = |input: &str| {
+            super::decode::<serde_json::Value>(&format!("\"{input}\"")).map_err(|e| e.to_string())
+        };
+        for n in [0, 1, 58, 63, 64, 65, 256] {
+            for suffix in ["", "文", r"\u6211", r#"\""#, "\n", "\\"] {
+                let input = format!("{}{suffix}", "a".repeat(n));
+                assert_eq!(
+                    super::decode_quoted(&input).map_err(|e| e.to_string()),
+                    decode(&input)
+                );
+            }
+        }
+    }
 
     #[test]
     fn digest_column_preserves_json_escapes_and_error_positions() {

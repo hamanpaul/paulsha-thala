@@ -3143,6 +3143,41 @@ pub(crate) fn evaluate_criteria_for_progress(
     evaluate_criteria(facts, &reconciled, &definitions)
 }
 
+// 每輪只推進到已查過的最遠位置，重複的 identity 仍取原序第一個 gate。
+fn evidence_gates<'a>(gates: &'a [Gate]) -> impl FnMut(GateIdentity) -> Option<&'a Gate> {
+    let mut remaining = gates.iter();
+    let mut seen = BTreeMap::new();
+    move |identity| {
+        if let Some(&gate) = seen.get(&identity) {
+            return Some(gate);
+        }
+        for gate in remaining.by_ref() {
+            let key = gate.identity();
+            seen.entry(key).or_insert(gate);
+            if key == identity {
+                return Some(gate);
+            }
+        }
+        None
+    }
+}
+
+fn evidence_candidates<'a>(
+    candidates: &'a [Candidate],
+) -> impl FnMut(&CandidateId) -> Option<&'a Candidate> {
+    let mut by_id = None;
+    move |id| {
+        let first = candidates.first()?;
+        if &first.id == id {
+            return Some(first);
+        }
+        by_id
+            .get_or_insert_with(|| candidates_by_id(candidates))
+            .get(id)
+            .copied()
+    }
+}
+
 fn pending_result_evidence_admissibility(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
@@ -3182,6 +3217,8 @@ fn pending_result_evidence_admissibility(
             matching.push((result, accept_job_result(job, result)));
         }
     }
+    let mut gate_by_identity = evidence_gates(&facts.gates);
+    let mut candidate_by_id = evidence_candidates(&facts.candidates);
     for evidence in facts.evidence.iter().filter(|item| item.accepted) {
         if history.contains(&evidence.origin) {
             inadmissible.insert(evidence.id.clone());
@@ -3195,8 +3232,8 @@ fn pending_result_evidence_admissibility(
                 evidence,
                 origin,
                 matching,
-                &facts.gates,
-                &facts.candidates,
+                &mut gate_by_identity,
+                &mut candidate_by_id,
             )
             .is_ok()
         }) {
@@ -3403,6 +3440,8 @@ fn evaluate_criteria_with_diagnostics(
         .map(GatePin::identity)
         .collect::<Vec<_>>();
     let accepted = accepted_by_criterion(facts);
+    let mut gate_by_identity = evidence_gates(&facts.gates);
+    let mut candidate_by_id = evidence_candidates(&facts.candidates);
     let mut evaluations = Vec::with_capacity(facts.spec.acceptance_criteria.len());
     for criterion in &facts.spec.acceptance_criteria {
         match &criterion.verification {
@@ -3494,9 +3533,14 @@ fn evaluate_criteria_with_diagnostics(
             }
         }
         applicable.retain(|evidence| {
-            if let Some(diagnostic) =
-                gate_implementation_diagnostic_for(facts, &evidence.subject, evidence, &subject)
-            {
+            if let Some(diagnostic) = gate_implementation_diagnostic_with(
+                facts,
+                &evidence.subject,
+                evidence,
+                &subject,
+                &mut gate_by_identity,
+                &mut candidate_by_id,
+            ) {
                 diagnostics.push(diagnostic);
                 return false;
             }
@@ -3688,42 +3732,51 @@ fn gate_implementation_diagnostic(
     gate_implementation_diagnostic_for(facts, subject, evidence, subject)
 }
 
-/// 自我修改檢查看證據原 subject；gate 變更核准則只查目前驗收 subject 的 source candidate，
-/// 因此 lineage 祖先的核准不會放行子 candidate，子 candidate 的核准也能解除子的問題。
 fn gate_implementation_diagnostic_for(
     facts: &ClaimFacts,
     subject: &EvidenceSubject,
     evidence: &Evidence,
     approval_subject: &EvidenceSubject,
 ) -> Option<Diagnostic> {
+    gate_implementation_diagnostic_with(
+        facts,
+        subject,
+        evidence,
+        approval_subject,
+        |identity| facts.gates.iter().find(|gate| gate.identity() == identity),
+        |id| {
+            facts
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.id == id)
+        },
+    )
+}
+
+/// 自我修改檢查看證據原 subject。gate 變更核准則只查目前驗收 subject 的 source candidate，
+/// 因此 lineage 祖先的核准不會放行子 candidate，子 candidate 的核准也能解除子的問題。
+fn gate_implementation_diagnostic_with<'a>(
+    facts: &ClaimFacts,
+    subject: &EvidenceSubject,
+    evidence: &Evidence,
+    approval_subject: &EvidenceSubject,
+    gate_by_identity: impl FnOnce(GateIdentity) -> Option<&'a Gate>,
+    candidate_by_id: impl FnOnce(&CandidateId) -> Option<&'a Candidate>,
+) -> Option<Diagnostic> {
     let EvidenceProducer::Gate { identity } = evidence.producer else {
         return None;
     };
-    let gate = facts
-        .gates
-        .iter()
-        .find(|gate| gate.identity() == identity)?;
-    let candidate_id = match subject {
-        EvidenceSubject::Candidate(candidate) => candidate.clone(),
-        EvidenceSubject::ShipCandidate(ship) => facts
-            .ship_candidates
-            .iter()
-            .find(|candidate| &candidate.id == ship)?
-            .source
-            .clone(),
-        EvidenceSubject::Spec(_)
-        | EvidenceSubject::CandidatePair { .. }
-        | EvidenceSubject::Plan { .. } => return None,
-    };
-    let candidate = facts
-        .candidates
-        .iter()
-        .find(|candidate| candidate.id == candidate_id)?;
+    let gate = gate_by_identity(identity)?;
+    let candidate_id = subject_source_candidate(facts, subject)?;
+    let candidate = candidate_by_id(&candidate_id)?;
     let mut touched = facts.candidate_touched_paths.get(&candidate_id);
     if let (CandidateIdentity::Git { work_diff, .. }, Some(paths)) = (&candidate.identity, touched)
     {
-        let empty_diff = WorkDiffId::from(Digest::of("empty").to_string());
-        if work_diff != &empty_diff && paths.is_empty() {
+        static EMPTY_DIFF: std::sync::OnceLock<WorkDiffId> = std::sync::OnceLock::new();
+        if paths.is_empty()
+            && work_diff
+                != EMPTY_DIFF.get_or_init(|| WorkDiffId::from(Digest::of("empty").to_string()))
+        {
             touched = None;
         }
     }
@@ -11896,6 +11949,32 @@ mod wp5_domain_rule_tests {
         assert_eq!(actual, expected);
         assert!(
             matches!(&diagnostics[..], [Diagnostic::NonApplicableEvidence { evidence, .. }] if evidence == &facts.evidence[0].id)
+        );
+    }
+
+    #[test]
+    fn evidence_lookups_keep_first_match_after_a_later_hit_or_miss() {
+        let mut facts = development_candidate();
+        let first = facts.gates[0].clone();
+        let mut duplicate = first.clone();
+        duplicate.implementation_paths.insert("different.rs".into());
+        facts.gates.insert(1, duplicate);
+        let mut gates = evidence_gates(&facts.gates);
+        let last = facts.gates.last().unwrap();
+        assert_eq!(gates(last.identity()), Some(last));
+        assert_eq!(gates(GateIdentity(Digest([0; 32]))), None);
+        assert_eq!(gates(first.identity()), Some(&first));
+        let mut later = candidate(&facts);
+        later.id = CandidateId::from("later");
+        let mut duplicate = later.clone();
+        duplicate.accepted = None;
+        facts.candidates.extend([later.clone(), duplicate]);
+        let mut candidates = evidence_candidates(&facts.candidates);
+        assert_eq!(candidates(&CandidateId::from("absent")), None);
+        assert_eq!(candidates(&later.id), Some(&later));
+        assert_eq!(
+            candidates(&facts.candidates[0].id),
+            facts.candidates.first()
         );
     }
 

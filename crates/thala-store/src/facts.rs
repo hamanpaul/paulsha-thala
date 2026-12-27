@@ -4634,13 +4634,43 @@ pub fn visit_judgment_provider_calls(
     connection: &Connection,
     visit: &mut dyn FnMut(thala_domain::judgment_provider::JudgmentProviderCallRecord),
 ) -> Result<(), StoreError> {
-    let mut statement = connection.prepare_cached(
+    visit_provider_calls(connection, None, visit)
+}
+
+/// 只讀該組輸入和 provider 的紀錄，依 recorded_seq、call_id 排序。
+pub fn load_judgment_calls_for_shadow(
+    connection: &Connection,
+    shadow: &str,
+    provider_id: &str,
+) -> Result<Vec<thala_domain::judgment_provider::JudgmentProviderCallRecord>, StoreError> {
+    let mut calls = Vec::new();
+    visit_provider_calls(connection, Some((shadow, provider_id)), &mut |call| {
+        calls.push(call)
+    })?;
+    Ok(calls)
+}
+
+fn visit_provider_calls(
+    connection: &Connection,
+    key: Option<(&str, &str)>,
+    visit: &mut dyn FnMut(thala_domain::judgment_provider::JudgmentProviderCallRecord),
+) -> Result<(), StoreError> {
+    let selection = if key.is_some() {
+        "WHERE shadow_id = ?1 AND provider_id = ?2"
+    } else {
+        ""
+    };
+    let mut statement = connection.prepare_cached(&format!(
         "SELECT call_id, provider_id, provider_kind, shadow_id, attempt, outcome, http_status, started_unix_ms,
                 finished_unix_ms, local_addr, proxy_event_id, endpoint_host, model, input_tokens, output_tokens,
                 cost_micros, cost_estimated, deferral, recorded_seq
-         FROM judgment_provider_calls ORDER BY recorded_seq, call_id",
-    )?;
-    let rows = statement.query_map([], |row| {
+         FROM judgment_provider_calls {selection} ORDER BY recorded_seq, call_id"
+    ))?;
+    let rows = match key {
+        Some(pair) => statement.query(pair),
+        None => statement.query([]),
+    }?;
+    let rows = rows.mapped(|row| {
         Ok((
             [
                 row.get::<_, String>(0)?,
@@ -4669,7 +4699,7 @@ pub fn visit_judgment_provider_calls(
                 row.get::<_, Option<i64>>(14)?,
             ),
         ))
-    })?;
+    });
     for row in rows {
         let (
             [call_id, provider_id, kind, shadow, outcome, endpoint_host, model],

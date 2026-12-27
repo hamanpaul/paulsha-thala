@@ -312,6 +312,8 @@ pub(crate) fn worker_tick(
         env,
         &mut pending,
     ));
+    // 只有整批呼叫紀錄通過驗證、且不會回寫逾期輸入時才有可重用的版本。
+    let checked_version = pending.values().next().map(|(version, _)| *version);
     let mut candidates = Vec::new();
 
     // 只保留各路由最早的輸入。其他決策點不可擋住該路由，後續列也必須通過驗證。
@@ -345,20 +347,14 @@ pub(crate) fn worker_tick(
         return doctors;
     };
 
-    let mut matching_calls = Vec::new();
-    if facts::visit_judgment_provider_calls(connection, &mut |call| {
-        if call.shadow == input.id && call.provider_id == provider_id {
-            matching_calls.push(call);
-        }
-    })
-    .is_err()
-    {
+    let Ok(matching_calls) = calls_for_input(connection, &input.id, &provider_id, checked_version)
+    else {
         doctors.push(worker_doctor(
             thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
             "無法讀取判斷提供者呼叫紀錄",
         ));
         return doctors;
-    }
+    };
     let route = table.route(point);
     let route = match route {
         Ok(_) if state.calls.is_disabled(&provider_id) => {
@@ -623,6 +619,30 @@ fn expiry_record(table: &ProviderTable, provider_id: &str) -> JudgmentProviderRe
         monthly_cost_cap_micros: None,
         per_call_upper_bound_micros: 0,
     }
+}
+
+// 到期處理已逐筆驗證所有呼叫。只有查完該組紀錄後版本仍一致，才可重用驗證結果。
+// 其他連線提交過、無法判斷版本或索引查詢失敗時，仍逐筆核對全部紀錄。
+fn calls_for_input(
+    connection: &rusqlite::Connection,
+    shadow: &str,
+    provider: &str,
+    checked_version: Option<i64>,
+) -> Result<Vec<JudgmentProviderCallRecord>, thala_store::connection::StoreError> {
+    if let Some(version) = checked_version {
+        if let Ok(calls) = facts::load_judgment_calls_for_shadow(connection, shadow, provider) {
+            if input_version(connection) == Some(version) {
+                return Ok(calls);
+            }
+        }
+    }
+    let mut matching = Vec::new();
+    facts::visit_judgment_provider_calls(connection, &mut |call| {
+        if call.shadow == shadow && call.provider_id == provider {
+            matching.push(call);
+        }
+    })?;
+    Ok(matching)
 }
 
 // 同一輪核對無路由輸入、等待代理事件時，兩次查詢之間都只讀取資料。
@@ -4719,6 +4739,49 @@ mod tests {
                 JudgmentCallDeferralReason::CredentialMissing
             )])
         );
+    }
+
+    #[test]
+    fn first_attempt_rechecks_calls_after_another_connection_writes() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let (dir, connection, facts) = worker_store();
+        let id = record_sizing_input(&connection, &facts, 0, serde_json::json!({}), None);
+        let record = provider_record(1_000);
+        let lookup = |version| super::calls_for_input(&connection, &id, "jev", version).unwrap();
+        let version = super::input_version(&connection).unwrap();
+        assert!(lookup(Some(version)).is_empty());
+
+        // 查詢沒有紀錄之後、重新核對版本之前，另一條連線寫入第一次呼叫。
+        let writer = std::sync::Mutex::new(
+            thala_store::connection::open_path(&dir.path().join("state.db")).unwrap(),
+        );
+        let mut call = Some(super::terminal_call(
+            &record,
+            &id,
+            JudgmentCallOutcomeKind::Unavailable,
+            1,
+            now_unix_ms(),
+        ));
+        connection.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Pragma {
+                pragma_name: "data_version",
+                ..
+            } = ctx.action
+            {
+                thala_store::write::record_judgment_provider_call(
+                    &writer.lock().unwrap(),
+                    &call.take().unwrap(),
+                )
+                .unwrap();
+            }
+            Authorization::Allow
+        }));
+        let calls = lookup(Some(version));
+        connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].attempt, 1);
+        assert_eq!(lookup(super::input_version(&connection)), calls);
+        assert_eq!(lookup(None), calls);
     }
 
     #[test]

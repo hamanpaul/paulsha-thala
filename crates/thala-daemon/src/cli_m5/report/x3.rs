@@ -3,32 +3,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
-use thala_domain::ids::{ClaimId, Seq, StageId};
+use thala_domain::ids::{ClaimId, StageId};
 use thala_domain::job::{Job, JobRef, JobState};
 use thala_domain::measurement::{CohortReportView, MeasurementFreezeRecord};
 use thala_store::facts;
 
 use crate::cli::CliError;
 
-/// `load_job_result_acceptances` 的列：(job, result_seq, acceptance 為 applied, mismatch_json 原文)。
-type StoredAcceptance = (JobRef, Seq, bool, Option<String>);
-
 /// `BindingMismatch::BuildId` 的 JSON 標籤；與 0002 觸發器的 `instr(mismatch_json, '"build_id"')` 同一判準。
 const BUILD_ID_MISMATCH: &str = "\"build_id\"";
 
 /// 未被攔下（applied）卻記有 build-id／target identity 不符的 job result 數；history_only 已攔下、不計。
 /// 以原文比對，竄改成無法解碼的 mismatch 文字仍會被數到。
-pub(crate) fn target_identity_mismatches(results: &[StoredAcceptance]) -> u32 {
-    let count = results
-        .iter()
-        .filter(|(_, _, applied, mismatch)| {
-            *applied
-                && mismatch
-                    .as_deref()
-                    .is_some_and(|text| text.contains(BUILD_ID_MISMATCH))
-        })
-        .count();
-    u32::try_from(count).unwrap_or(u32::MAX)
+fn count_mismatch(count: &mut u32, applied: bool, mismatch: Option<&str>) {
+    if applied && mismatch.is_some_and(|text| text.contains(BUILD_ID_MISMATCH)) {
+        *count = count.saturating_add(1);
+    }
 }
 
 struct Launch {
@@ -111,9 +101,10 @@ pub(super) fn populate(
     let mut stages = BTreeMap::new();
     let mut exits = BTreeMap::new();
     for claim in claims {
-        let results =
-            facts::load_job_result_acceptances(connection, claim).map_err(|_| CliError::Store)?;
-        mismatches = mismatches.saturating_add(target_identity_mismatches(&results));
+        facts::visit_job_result_acceptances(connection, claim, &mut |_, _, applied, mismatch| {
+            count_mismatch(&mut mismatches, applied, mismatch);
+        })
+        .map_err(|_| CliError::Store)?;
         facts::visit_jobs(connection, claim, &mut |job| record_job(&mut stages, job))
             .map_err(|_| CliError::Store)?;
         exits.extend(
@@ -156,7 +147,17 @@ mod tests {
     use thala_domain::job::{InputManifest, Job, JobRef, JobState, RuntimeEnvelope, Shell};
     use thala_domain::persona::Persona;
 
-    use super::{target_identity_mismatches, text_line, BUILD_ID_MISMATCH};
+    use super::{text_line, BUILD_ID_MISMATCH};
+
+    type StoredAcceptance = (JobRef, Seq, bool, Option<String>);
+
+    fn target_identity_mismatches(results: &[StoredAcceptance]) -> u32 {
+        let mut count = 0;
+        for (_, _, applied, mismatch) in results {
+            super::count_mismatch(&mut count, *applied, mismatch.as_deref());
+        }
+        count
+    }
 
     fn restart_lost_jobs(
         jobs: &[Job],

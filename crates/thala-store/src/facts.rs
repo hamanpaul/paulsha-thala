@@ -1194,6 +1194,7 @@ pub fn visit_job_results(
 
 /// One stored job result classification: (job, result_seq, acceptance is `applied`, raw `mismatch_json`).
 type StoredResultAcceptance = (JobRef, Seq, bool, Option<String>);
+type VisitResultAcceptance<'a> = dyn FnMut(JobRef, Seq, bool, Option<&str>) + 'a;
 
 /// Stored result classifications for a claim, in result order. The raw text is returned
 /// undecoded so a #1302 audit (M5 §7.5) can still count a row whose mismatch text does not decode.
@@ -1201,23 +1202,33 @@ pub fn load_job_result_acceptances(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<StoredResultAcceptance>, StoreError> {
+    let mut results = Vec::new();
+    visit_job_result_acceptances(connection, claim, &mut |job, seq, applied, mismatch| {
+        results.push((job, seq, applied, mismatch.map(str::to_owned)));
+    })?;
+    Ok(results)
+}
+
+/// 依 load_job_result_acceptances 的順序逐列讀取原文，包含無法解析的 JSON。
+/// 若後續列有誤，呼叫端須捨棄本次結果。
+pub fn visit_job_result_acceptances(
+    connection: &Connection,
+    claim: &ClaimId,
+    visit: &mut VisitResultAcceptance<'_>,
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT r.job_id, r.attempt, r.result_seq, r.acceptance, r.mismatch_json
          FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt
          WHERE j.claim_id = ?1 ORDER BY r.result_seq, r.job_id, r.attempt",
     )?;
-    let rows = statement.query_map([claim.as_ref()], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, u32>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, Option<String>>(4)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (job, attempt, result_seq, acceptance, mismatch) = row?;
-        let applied = match acceptance.as_str() {
+    let mut rows = statement.query([claim.as_ref()])?;
+    while let Some(row) = rows.next()? {
+        let job: String = row.get(0)?;
+        let attempt = row.get(1)?;
+        let result_seq = row.get(2)?;
+        let acceptance = text_column(row, 3)?;
+        let mismatch = optional_text_column(row, 4)?;
+        let applied = match acceptance.as_ref() {
             "applied" => true,
             "history_only" => false,
             value => {
@@ -1226,17 +1237,17 @@ pub fn load_job_result_acceptances(
                 )))
             }
         };
-        Ok((
+        visit(
             JobRef {
                 job: JobId::from(job),
                 attempt,
             },
             seq(result_seq)?,
             applied,
-            mismatch,
-        ))
-    })
-    .collect()
+            mismatch.as_deref(),
+        );
+    }
+    Ok(())
 }
 
 pub fn load_budgets(connection: &Connection, claim: &ClaimId) -> Result<Vec<Budget>, StoreError> {

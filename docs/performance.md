@@ -174,7 +174,7 @@ Unix 上 daemon 探測 Core 鎖成功後立即解鎖，以免同時啟動的子�
 
 `thala-ctl m5 egress-capture` 每次都重新讀取狀態檔。一般短檔由 Bash 直接取第一個符合的欄位，保留等號、反斜線與空白。檔案缺失、過長或含特殊位元組時沿用原有管線與錯誤輸出。收到 extcap 診斷時才載入對應的正規表示式。分段訊息仍須在原來的一秒內補齊整行。
 
-`thala-ctl m5 watch` 每輪取樣時收集一次呼叫端的函式定義，在一個 Bash 子程序內查詢含有 heredoc 的函式來源。若準備失敗，各指令自行收集。磁碟警示由產生取樣紀錄的 Python 程序一起回傳。檔名間以 NUL 分隔，保留路徑內的空白和換行。每次呼叫仍有各自的私有暫存目錄、來源檔案、覆寫函式和期限。使用 `strace -f -e trace=process` 可核對子程序數。
+`thala-ctl m5 watch` 每輪取樣時收集一次呼叫端的函式定義，在一個 Bash 子程序內查詢含有 heredoc 的函式來源。若準備失敗，各指令自行收集。磁碟警示由產生取樣紀錄的 Python 程序一起回傳。該輪磁碟空間不足時，交接程序沿用同一份函式定義。單獨呼叫交接程序時重新收集。檔名間以 NUL 分隔，保留路徑內的空白和換行。每次呼叫仍有各自的私有暫存目錄、來源檔案、覆寫函式和期限。使用 `strace -f -e trace=process` 可核對子程序數。
 
 ```bash
 python3 -I -B -m unittest discover -s scripts/tests -p p13_batch1.py
@@ -183,11 +183,22 @@ cargo test -p thala-daemon --test m5_thala_ctl_scripts --test m6_a4_direct_ctl -
 
 ## 判斷請求
 
+在同一份合成資料和相同的 HostFacts 下執行 `thala trial preflight --format json`，分別增加外連樣本、無關的代理事件及已配對的回覆。核對兩版的全部檢查內容、錯誤輸出、退出碼與資料庫內容。另跑 `thala trial judgment-status`，核對無回覆、拒絕列、繞過代理、損壞資料和時窗邊界。
+
+就緒檢查在查詢完成後才讀取時鐘。連續遞增且相距不超過 60 秒的樣本，兩端的有效區間即可涵蓋中間各筆。Docker 探針樣本不能證明取樣器存活。最近一次繞過代理的樣本和最近一次代理拒絕各自保留。上述兩個指令和外連判定在掃描歷史時採用相同的連線分頁快取建議。
+
+派工只保留每個路由最早的輸入。同一輪若沒有需要寫回的逾期輸入，且連線可隔離讀取、提交版本相同，才重用這批結果。等待代理寫入時，已核對過整批仍無符合事件，版本未變便沿用先前結果。遇到多筆符合的事件仍要讀到最後，避免漏報損壞。各次等待間隔與期限照舊。
+
+保存 plan 和判斷請求時核對正式寫入的 JSON 位元組及摘要。請求摘要不符時，保留原本的錯誤和序號。
+
 每次讀取最多 8 KiB。前 65,537 bytes 用於解析回覆和判定是否超過 64 KiB，其餘只保留末尾 2,048 bytes，以取得 curl 輸出的連線狀態。Linux 沿用短指令的子程序退出通知，逾時仍會終止並回收原程序組。
 
 下列測試涵蓋回覆長度與分段邊界、金鑰隔離、逾時及代理拒絕原因。模擬 curl 讀完標準輸入後才通知測試開始檢查。代理會先關閉連線再寫入事件，依序發送的請求都要收到回覆和對應事件。
 
 ```bash
+cargo test -p thala-daemon --features test-support --lib cli_m5::trial_preflight::
+cargo test -p thala-daemon --features test-support --lib judgment_provider::worker::
+cargo test -p thala-store --test m5_store_api plan_and_shadow_preserve_canonical_bytes_and_digests
 cargo test -p thala-daemon --features test-support --lib judgment_provider::jev::
 cargo test -p thala-daemon --features test-support --test m5_judgment_provider --test m5_judgment_proxy
 ```

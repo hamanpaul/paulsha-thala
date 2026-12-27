@@ -7500,21 +7500,33 @@ fn validate_evidence_admission_tx(
     check_evidence_admission_tx(tx, evidence)?.map_err(StoreError::InvalidData)
 }
 
-fn check_evidence_admission_tx(
+fn evidence_origin_results_tx(
     tx: &Transaction<'_>,
     evidence: &Evidence,
-) -> Result<Result<(), String>, StoreError> {
-    let Some(origin) = crate::facts::load_job(tx, &evidence.claim, &evidence.origin)? else {
-        return Ok(Err("evidence origin job 不存在".into()));
-    };
-    let results = crate::facts::load_job_results(tx, &evidence.claim)?;
-    let mut paired_results = Vec::with_capacity(results.len());
-    for result in results {
-        let (acceptance, mismatch): (String, Option<String>) = tx.query_row(
-                "SELECT acceptance, mismatch_json FROM job_results WHERE job_id = ?1 AND attempt = ?2 AND result_seq = ?3",
-                params![result.binding.job.job.as_ref(), result.binding.job.attempt, sqlite_seq(result.result_seq)?],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
+) -> Result<Vec<(JobResult, ResultAcceptance)>, StoreError> {
+    // 先按原序解碼所有結果，再依 binding 逐筆核對採信狀態。
+    // 非來源 job 的內容不參與驗收，解碼後只需留下查詢鍵。
+    let mut keys = Vec::new();
+    crate::facts::visit_job_results(tx, &evidence.claim, &mut |result| {
+        let seq = result.result_seq;
+        if result.binding.job == evidence.origin {
+            keys.push((result.binding.job.clone(), seq, Some(Box::new(result))));
+        } else {
+            keys.push((result.binding.job, seq, None));
+        }
+    })?;
+    let mut paired_results = Vec::new();
+    if keys.is_empty() {
+        return Ok(paired_results);
+    }
+    let mut statement = tx.prepare(
+        "SELECT acceptance, mismatch_json FROM job_results WHERE job_id = ?1 AND attempt = ?2 AND result_seq = ?3",
+    )?;
+    for (job, seq, result) in keys {
+        let (acceptance, mismatch): (String, Option<String>) = statement.query_row(
+            params![job.job.as_ref(), job.attempt, sqlite_seq(seq)?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         let acceptance = match acceptance.as_str() {
             "applied" => ResultAcceptance::Applied,
             "history_only" => ResultAcceptance::HistoryOnly(
@@ -7530,8 +7542,21 @@ fn check_evidence_admission_tx(
                 )))
             }
         };
-        paired_results.push((result, acceptance));
+        if let Some(result) = result {
+            paired_results.push((*result, acceptance));
+        }
     }
+    Ok(paired_results)
+}
+
+fn check_evidence_admission_tx(
+    tx: &Transaction<'_>,
+    evidence: &Evidence,
+) -> Result<Result<(), String>, StoreError> {
+    let Some(origin) = crate::facts::load_job(tx, &evidence.claim, &evidence.origin)? else {
+        return Ok(Err("evidence origin job 不存在".into()));
+    };
+    let paired_results = evidence_origin_results_tx(tx, evidence)?;
     let gate = crate::facts::load_evidence_gate(tx, &evidence.producer)?;
     let candidates = crate::facts::load_candidates(tx, &evidence.claim)?;
     Ok(evidence_admissible(

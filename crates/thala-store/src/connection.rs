@@ -16,6 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -107,7 +108,7 @@ pub enum StoreError {
 pub struct StoreConnectionReceipt {
     connection: Option<Box<Connection>>,
     maintenance_lock: File,
-    reader: Option<crate::facts::SnapshotReader>,
+    reader: Option<Arc<Mutex<crate::facts::RuntimeSnapshotFacts>>>,
 }
 
 impl std::fmt::Debug for StoreConnectionReceipt {

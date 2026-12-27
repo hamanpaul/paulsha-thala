@@ -64,7 +64,7 @@ mod performance;
 pub use performance::*;
 mod runtime_snapshots;
 use runtime_snapshots::{load_runtime_discoveries, load_runtime_quotas};
-pub(crate) use runtime_snapshots::{register_reader, SnapshotReader};
+pub(crate) use runtime_snapshots::{register_reader, RuntimeSnapshotFacts};
 mod scheduling;
 pub use scheduling::*;
 

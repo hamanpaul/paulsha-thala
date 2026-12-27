@@ -19,8 +19,6 @@ pub(crate) struct RuntimeSnapshotFacts {
     discoveries: Option<(RangeInclusive<u64>, Discoveries)>,
 }
 
-pub(crate) type SnapshotReader = Arc<Mutex<RuntimeSnapshotFacts>>;
-
 // 對外的讀取函式只借用 &Connection。Box 固定位址，弱參照在連線被交換或關閉
 // 時失效。每個執行緒只記住最近開啟的唯讀連線，其他連線照常逐筆核對。
 thread_local! {
@@ -28,13 +26,13 @@ thread_local! {
         const { RefCell::new((std::ptr::null(), Weak::new())) };
 }
 
-pub(crate) fn register_reader(connection: &Connection) -> SnapshotReader {
-    let reader = SnapshotReader::default();
+pub(crate) fn register_reader(connection: &Connection) -> Arc<Mutex<RuntimeSnapshotFacts>> {
+    let reader = Arc::default();
     let _ = READER.try_with(|slot| slot.replace((connection, Arc::downgrade(&reader))));
     reader
 }
 
-fn reader(connection: &Connection) -> Option<SnapshotReader> {
+fn reader(connection: &Connection) -> Option<Arc<Mutex<RuntimeSnapshotFacts>>> {
     let reader = READER
         .try_with(|slot| {
             let (address, owner) = &*slot.borrow();

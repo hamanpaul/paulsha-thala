@@ -1374,11 +1374,7 @@ pub fn visit_egress_samples(
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let text = |column| super::text_column(row, column);
-        let optional = |column| match row.get_ref(column)? {
-            rusqlite::types::ValueRef::Null => Ok(None),
-            _ => text(column).map(Some),
-        };
-        let job = optional(0)?;
+        let job = super::optional_text_column(row, 0)?;
         let attempt = row.get::<_, Option<u32>>(1)?;
         if let (Some(id), Some(attempt)) = (job, attempt) {
             let current = sample.job.get_or_insert_with(|| JobRef {
@@ -1395,7 +1391,7 @@ pub fn visit_egress_samples(
         let observed: i64 = row.get(4)?;
         text(5)?.as_ref().clone_into(&mut sample.remote_addr);
         sample.uid = row.get(6)?;
-        if let Some(local) = optional(7)? {
+        if let Some(local) = super::optional_text_column(row, 7)? {
             local
                 .as_ref()
                 .clone_into(sample.local_addr.get_or_insert_with(String::new));

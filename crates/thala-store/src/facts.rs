@@ -514,7 +514,8 @@ pub(crate) fn load_job(
     Ok(found)
 }
 
-fn visit_jobs(
+/// 依 load_jobs 的次序逐筆解碼。遇到錯誤時，呼叫端須丟棄這次已收集的結果。
+pub fn visit_jobs(
     connection: &Connection,
     claim: &ClaimId,
     visit: &mut dyn FnMut(Job),
@@ -643,6 +644,16 @@ fn text_column<'a>(row: &'a Row<'_>, column: usize) -> rusqlite::Result<Cow<'a, 
     match row.get_ref(column)?.as_str() {
         Ok(text) => Ok(Cow::Borrowed(text)),
         Err(_) => row.get::<_, String>(column).map(Cow::Owned),
+    }
+}
+
+fn optional_text_column<'a>(
+    row: &'a Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<Cow<'a, str>>> {
+    match row.get_ref(column)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        _ => text_column(row, column).map(Some),
     }
 }
 
@@ -1130,45 +1141,55 @@ pub fn load_job_results(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<JobResult>, StoreError> {
+    let mut results = Vec::new();
+    visit_job_results(connection, claim, &mut |result| results.push(result))?;
+    Ok(results)
+}
+
+/// 依 load_job_results 的次序逐筆解碼。遇到錯誤時，呼叫端須丟棄這次已收集的結果。
+pub fn visit_job_results(
+    connection: &Connection,
+    claim: &ClaimId,
+    visit: &mut dyn FnMut(JobResult),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT r.binding_json, r.outcome, r.payload_json, r.failure_class, r.used_skills_json,
                 r.result_seq, r.terminal_exit
          FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt
          WHERE j.claim_id = ?1 ORDER BY r.result_seq, r.job_id, r.attempt",
     )?;
-    let rows = statement.query_map([claim.as_ref()], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, Option<i32>>(6)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let row = row?;
-        let outcome = match row.1.as_str() {
+    let mut rows = statement.query([claim.as_ref()])?;
+    while let Some(row) = rows.next()? {
+        // 先依欄位順序核對型別，再按原本順序解析 JSON。
+        let binding = text_column(row, 0)?;
+        let outcome = text_column(row, 1)?;
+        let payload = optional_text_column(row, 2)?;
+        let failure = optional_text_column(row, 3)?;
+        let skills = text_column(row, 4)?;
+        let result_seq = row.get(5)?;
+        let terminal_exit = row.get(6)?;
+        let outcome = match outcome.as_ref() {
             "completed" => JobOutcome::Completed {
-                payload: decode(&required(row.2, "completed job payload")?)?,
+                payload: decode(&required(payload, "completed job payload")?)?,
             },
-            "failed" => JobOutcome::Failed(decode_quoted(&required(row.3, "job failure class")?)?),
+            "failed" => {
+                JobOutcome::Failed(decode_quoted(&required(failure, "job failure class")?)?)
+            }
             value => {
                 return Err(StoreError::InvalidData(format!(
                     "未知 job result outcome：{value}"
                 )))
             }
         };
-        Ok(JobResult {
-            binding: decode::<JobResultBinding>(&row.0)?,
+        visit(JobResult {
+            binding: decode(&binding)?,
             outcome,
-            used_skills: decode(&row.4)?,
-            result_seq: seq(row.5)?,
-            terminal_exit: row.6,
-        })
-    })
-    .collect()
+            used_skills: decode(&skills)?,
+            result_seq: seq(result_seq)?,
+            terminal_exit,
+        });
+    }
+    Ok(())
 }
 
 /// One stored job result classification: (job, result_seq, acceptance is `applied`, raw `mismatch_json`).

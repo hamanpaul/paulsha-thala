@@ -147,41 +147,64 @@ pub(super) fn load_runtime_discoveries(
         }
         let mut discoveries = BTreeMap::new();
         let (mut start, mut end) = (0, u64::MAX);
+        let bounded = |v: &DiscoveryRecord| {
+            v.available_models.len() <= Batch::ROWS
+                && v.version.as_ref().map_or(0, String::len)
+                    + v.available_models.iter().map(String::len).sum::<usize>()
+                    <= Batch::BYTES
+        };
+        let mut merge = |fresh: DiscoveryRecord| {
+            let record = match now_unix {
+                Some(now) => {
+                    // merge_discovery 只用時間判斷登入失敗的期限。每一筆都要算，
+                    // 因為較早的失敗也可能被較新的未知狀態繼承。
+                    if let Some(until) = fresh.login_failure_valid_until_unix {
+                        if now < until {
+                            end = end.min(until - 1);
+                        } else {
+                            start = start.max(until);
+                        }
+                    }
+                    merge_discovery(discoveries.get(&fresh.harness), fresh, now)
+                }
+                None => fresh,
+            };
+            discoveries.insert(record.harness, record);
+        };
+        // 唯讀連線可能接著讀原始觀測。每個 harness 暫留最後一筆，到下一筆才
+        // 合併前一筆，保留各自的順序。這樣只複製最後一組，不必再掃整段歷史。
+        let mut raw = Discoveries::new();
+        let mut save_raw = now_unix.is_some() && reader.as_ref().is_some_and(|r| r.raw.is_none());
         visit(
             connection,
             SnapshotKind::AgentCapability,
             &mut |observation| {
                 if let Observation::Discovery(fresh) = observation {
-                    let record = match now_unix {
-                        Some(now) => {
-                            // merge_discovery 只用時間判斷登入失敗的期限。每一筆都要算，
-                            // 因為較早的失敗也可能被較新的未知狀態繼承。
-                            if let Some(until) = fresh.login_failure_valid_until_unix {
-                                if now < until {
-                                    end = end.min(until - 1);
-                                } else {
-                                    start = start.max(until);
-                                }
-                            }
-                            merge_discovery(discoveries.get(&fresh.harness), fresh, now)
+                    if save_raw && !bounded(&fresh) {
+                        // 大筆資料照常直接合併，不暫存第二份。
+                        save_raw = false;
+                        std::mem::take(&mut raw).into_values().for_each(&mut merge);
+                    }
+                    if save_raw {
+                        if let Some(previous) = raw.insert(fresh.harness, fresh) {
+                            merge(previous);
                         }
-                        None => fresh,
-                    };
-                    discoveries.insert(record.harness, record);
+                    } else {
+                        merge(fresh);
+                    }
                 }
             },
         )?;
-        if let Some(facts) = reader.filter(|_| {
-            discoveries.values().all(|v| {
-                v.available_models.len() <= Batch::ROWS
-                    && v.version.as_ref().map_or(0, String::len)
-                        + v.available_models.iter().map(String::len).sum::<usize>()
-                        <= Batch::BYTES
-            })
-        }) {
-            match now_unix {
-                Some(_) => facts.discoveries = Some((start..=end, discoveries.clone())),
-                None => facts.raw = Some(discoveries.clone()),
+        if let Some(facts) = reader {
+            if save_raw {
+                raw.values().cloned().for_each(merge);
+                facts.raw = Some(raw);
+            }
+            if discoveries.values().all(bounded) {
+                match now_unix {
+                    Some(_) => facts.discoveries = Some((start..=end, discoveries.clone())),
+                    None => facts.raw = Some(discoveries.clone()),
+                }
             }
         }
         Ok(discoveries)

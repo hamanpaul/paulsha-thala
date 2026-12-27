@@ -4204,7 +4204,6 @@ print(shm)
                 script.to_str().unwrap(),
                 "DriverTests.test_wp8_job_scenario_never_reaches_free_discovery_commands",
                 "DriverTests.test_wp8_start_runtime_selects_the_job_shim_in_daemon_environment",
-                "DriverTests.test_f_vol3_build_entry_injects_tree_only_for_clean_worktree",
                 "DriverTests.test_f_img10_keeps_all_configured_uid_pools",
                 "DriverTests.test_f_img10_observes_ready_derivation_before_dispatch_creates_a_job",
                 "DriverTests.test_f_img10_checks_the_launched_jobs_pool_instead_of_builder_only",

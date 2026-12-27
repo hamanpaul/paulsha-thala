@@ -32,7 +32,7 @@ check_domain_deps() {
 # python regression（no-docker、隔離 HOME）：scripts/tests 與 docker/tests 中
 # 不由 cargo test 以 python3 子行程執行的 *_regressions.py。
 # 已由 cargo test 完整執行者不重複跑：m5_fault_gate、m5_rc、m5_rc_iso4_daemon_fixture、wp14、wp14b。
-# wp4a2-regressions.py 需 WP8_FAKE_HARNESS（cargo 產物），僅由 uid.rs 以具名子集執行，不納入。
+# wp4a2-regressions.py 需 WP8_FAKE_HARNESS（cargo 產物），由 uid.rs 與 image_contract.rs 以具名子集執行，不納入。
 # 以 subshell 執行：HOME／PYTHONDONTWRITEBYTECODE 只在此函式內生效，EXIT trap 清除暫存 HOME，
 # 不影響之後的 windows／windows-clippy／domain-deps gate（R101-E2：曾洩漏已刪除的 HOME）。
 check_python() (

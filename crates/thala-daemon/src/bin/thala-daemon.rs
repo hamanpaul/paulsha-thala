@@ -408,7 +408,7 @@ fn run_daemon() -> io::Result<()> {
         {
             if let Err(write_error) = write_daemon_doctor(
                 &config.paths.state_dir,
-                &startup_doctor_entries,
+                startup_doctor_entries,
                 thala_daemon::container::doctor_entry(),
             ) {
                 eprintln!("container preflight doctor write failed: {write_error}");
@@ -425,7 +425,7 @@ fn run_daemon() -> io::Result<()> {
             if ensure_state_directory(Path::new(&config.paths.state_dir)).is_ok() {
                 if let Err(write_error) = write_daemon_doctor(
                     &config.paths.state_dir,
-                    &startup_doctor_entries,
+                    startup_doctor_entries,
                     thala_daemon::container::doctor_entry(),
                 ) {
                     eprintln!("UID 專屬性 doctor 寫入失敗：{write_error}");
@@ -451,7 +451,7 @@ fn run_daemon() -> io::Result<()> {
             job: None,
             detail: format!("volume identity check failed: {error}"),
         };
-        if let Err(write_error) = write_daemon_doctor(&config.paths.state_dir, &[entry], None) {
+        if let Err(write_error) = write_daemon_doctor(&config.paths.state_dir, [entry], None) {
             eprintln!("volume identity doctor write failed: {write_error}");
         }
     })?;
@@ -588,14 +588,13 @@ fn run_daemon() -> io::Result<()> {
     // ISO-5：重啟後第一次整檔覆寫就帶入 store 推導的隔離條目（含未裁決事故），
     // 不必等到 git effects 開放的第一輪才重建。
     #[cfg(unix)]
-    for entry in thala_daemon::isolation_run::store_derived_doctor_entries(&connection) {
-        if !startup_doctor_entries.contains(&entry) {
-            startup_doctor_entries.push(entry);
-        }
-    }
+    merge_store_doctor_entries(
+        &mut startup_doctor_entries,
+        thala_daemon::isolation_run::store_derived_doctor_entries(&connection),
+    );
     write_daemon_doctor(
         &config.paths.state_dir,
-        &startup_doctor_entries,
+        startup_doctor_entries,
         thala_daemon::container::doctor_entry(),
     )?;
 
@@ -901,11 +900,10 @@ fn run_daemon() -> io::Result<()> {
                 periodic_discovery.request(refresh);
             }
             #[cfg(unix)]
-            for entry in thala_daemon::isolation_run::store_derived_doctor_entries(connection) {
-                if !doctor_entries.contains(&entry) {
-                    doctor_entries.push(entry);
-                }
-            }
+            merge_store_doctor_entries(
+                &mut doctor_entries,
+                thala_daemon::isolation_run::store_derived_doctor_entries(connection),
+            );
             doctor_entries.extend(thala_daemon::disk::doctor_entries());
             doctor_entries.extend(thala_daemon::github::doctor_entry(
                 connection,
@@ -933,7 +931,7 @@ fn run_daemon() -> io::Result<()> {
             }
             write_daemon_doctor(
                 &config.paths.state_dir,
-                &doctor_entries,
+                doctor_entries,
                 thala_daemon::container::doctor_entry(),
             )?;
             Ok(())
@@ -1092,23 +1090,29 @@ fn write_daemon_ready(state_dir: &str, ready: &DaemonReady) -> io::Result<PathBu
     Ok(path)
 }
 
-fn write_daemon_doctor(
-    state_dir: &str,
-    entries: &[thala_domain::projection::DoctorEntry],
-    container_entry: Option<thala_domain::projection::DoctorEntry>,
-) -> io::Result<()> {
-    let mut output = entries.to_vec();
-    merge_container_doctor_entry(&mut output, container_entry);
-    thala_daemon::envelope_io::write_doctor_entries(Path::new(state_dir), &output)
+/// store 已依整筆內容去重，只需比對本輪原有的條目，保留原有重複項與兩批的順序。
+#[cfg(unix)]
+fn merge_store_doctor_entries(
+    entries: &mut Vec<thala_domain::projection::DoctorEntry>,
+    mut derived: Vec<thala_domain::projection::DoctorEntry>,
+) {
+    if entries.is_empty() {
+        *entries = derived;
+    } else if !derived.is_empty() {
+        let existing: BTreeSet<_> = entries.iter().collect();
+        derived.retain(|entry| !existing.contains(entry));
+        entries.append(&mut derived);
+    }
 }
 
-fn merge_container_doctor_entry(
-    entries: &mut Vec<thala_domain::projection::DoctorEntry>,
-    entry: Option<thala_domain::projection::DoctorEntry>,
-) {
-    if let Some(entry) = entry {
-        entries.push(entry);
-    }
+fn write_daemon_doctor(
+    state_dir: &str,
+    entries: impl Into<Vec<thala_domain::projection::DoctorEntry>>,
+    container_entry: Option<thala_domain::projection::DoctorEntry>,
+) -> io::Result<()> {
+    let mut output = entries.into();
+    output.extend(container_entry);
+    thala_daemon::envelope_io::write_doctor_entries(Path::new(state_dir), &output)
 }
 
 /// The launch loop exchanges only in-memory messages with WP5. Credential synchronization,
@@ -5511,6 +5515,43 @@ esac
         assert!(
             error.to_string().contains(executable.to_str().unwrap()),
             "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_doctor_entries_keep_existing_duplicates_and_append_unseen_entries_in_order() {
+        let entry = |detail: &str| DoctorEntry {
+            kind: DoctorKind::UnexpectedEgress,
+            claim: None,
+            job: None,
+            detail: detail.to_owned(),
+        };
+        let mut other = entry("a");
+        other.kind = DoctorKind::CoreRestartsExhausted;
+        let mut entries = vec![entry("a"), entry("b"), entry("a")];
+        let derived = vec![
+            entry("z"),
+            entry("a"),
+            other.clone(),
+            entry("c"),
+            entry("b"),
+        ];
+        let mut empty = Vec::new();
+        super::merge_store_doctor_entries(&mut empty, derived.clone());
+        assert_eq!(empty, derived);
+        super::merge_store_doctor_entries(&mut entries, derived);
+        super::merge_store_doctor_entries(&mut entries, Vec::new());
+        assert_eq!(
+            entries,
+            [
+                entry("a"),
+                entry("b"),
+                entry("a"),
+                entry("z"),
+                other,
+                entry("c")
+            ]
         );
     }
 

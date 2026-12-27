@@ -774,11 +774,10 @@ impl Drop for WitnessScope {
 }
 
 fn state_witness_exists(connection: &rusqlite::Connection) -> Result<bool, StoreError> {
-    Ok(connection.query_row(
+    let mut statement = connection.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'state_witness')",
-        [],
-        |row| row.get(0),
-    )?)
+    )?;
+    Ok(statement.query_row([], |row| row.get(0))?)
 }
 
 fn apply_witness_deltas(
@@ -9817,13 +9816,23 @@ fn insert_snapshot_if_changed_tx(
 // shadow worker 的 store 連線只使用以下六個 API（寫輸入、寫代理事件、讀未收斂輸入、寫呼叫、同交易寫最後呼叫與結果、
 // 查詢上限用量）；表名只出現在 write.rs／facts.rs（§10.3 第 6 點 lint）。
 
+// 同一連線會反覆寫入相同四種紀錄。先驗證參數再準備 SQL，保留寫入失敗的先後順序。
+fn insert_judgment_row(
+    tx: &Transaction<'_>,
+    sql: &'static str,
+    params: &[&dyn rusqlite::ToSql],
+) -> rusqlite::Result<usize> {
+    tx.prepare_cached(sql)?.execute(params)
+}
+
 fn insert_judgment_provider_call_tx(
     tx: &Transaction<'_>,
     record: &thala_domain::judgment_provider::JudgmentProviderCallRecord,
 ) -> Result<thala_domain::judgment_provider::JudgmentProviderCallRecord, StoreError> {
     let seq = allocate_seq(tx)?;
     let call_id = format!("jpc-{seq}");
-    let inserted = tx.execute(
+    let inserted = insert_judgment_row(
+        tx,
         "INSERT INTO judgment_provider_calls(call_id, provider_id, provider_kind, shadow_id, attempt, outcome, http_status,
            started_unix_ms, finished_unix_ms, local_addr, proxy_event_id, endpoint_host, model, input_tokens,
            output_tokens, cost_micros, cost_estimated, deferral, recorded_seq)
@@ -9878,7 +9887,8 @@ pub fn record_shadow_input(
     immediate(connection, |tx| {
         let seq = allocate_seq(tx)?;
         let id = format!("shadow-{seq}");
-        let inserted = tx.execute(
+        let inserted = insert_judgment_row(
+            tx,
             "INSERT OR IGNORE INTO judgment_shadow_inputs(shadow_id, claim_id, job_id, attempt, point, request_json,
                request_digest, actual_json, feature_schema_revision, recorded_unix, recorded_seq)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -9917,7 +9927,8 @@ pub fn record_judgment_proxy_event(
     immediate(connection, |tx| {
         let seq = allocate_seq(tx)?;
         let event_id = format!("jpx-{seq}");
-        let inserted = tx.execute(
+        let inserted = insert_judgment_row(
+            tx,
             "INSERT INTO judgment_proxy_events(event_id, peer_addr, peer_uid, target, refusal, upstream_local_addr,
                upstream_remote_addr, opened_unix_ms, closed_unix_ms, bytes_up, bytes_down, recorded_seq)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -9980,11 +9991,11 @@ pub fn record_judgment_shadow_result(
     }
     immediate(connection, |tx| {
         let call = insert_judgment_provider_call_tx(tx, call)?;
-        let (point, actual): (String, String) = tx.query_row(
-            "SELECT point, actual_json FROM judgment_shadow_inputs WHERE shadow_id = ?1",
-            [&result.shadow],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (point, actual): (String, String) = tx
+            .prepare_cached(
+                "SELECT point, actual_json FROM judgment_shadow_inputs WHERE shadow_id = ?1",
+            )?
+            .query_row([&result.shadow], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let point: thala_domain::judgment::JudgmentPoint =
             serde_json::from_value(serde_json::Value::String(point))?;
         let actual: serde_json::Value = serde_json::from_str(&actual)?;
@@ -9998,7 +10009,8 @@ pub fn record_judgment_shadow_result(
             thala_domain::judgment::JudgmentReply::NotQualified => ("not_qualified", None, None),
         };
         let seq = allocate_seq(tx)?;
-        let inserted = tx.execute(
+        let inserted = insert_judgment_row(
+            tx,
             "INSERT INTO judgment_shadow_results(shadow_id, provider_id, final_call_id, qualification_json, reply_kind,
                answer_json, agrees, evaluated_unix, recorded_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![

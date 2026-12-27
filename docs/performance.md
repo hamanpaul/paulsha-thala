@@ -113,6 +113,8 @@ Linux 使用 `poll` 等待監控連線或非阻塞 socket 就緒。每次最多�
 
 budget 試算借用既有紀錄，按照序號套用飽和加減。若會改變餘額的紀錄出現逆序，才將這些紀錄連同待驗證的金額一起穩定排序。同序號時沿用輸入順序，待驗證的紀錄排最後。派送時若無本 stage 的當前 Ready job，就直接使用原本的帳本。可執行 `cargo test -p thala-domain --lib budget` 核對相同序號、金額上限、綁定順序、子 claim 結算及重複預留的情形。
 
+反覆寫入判斷輸入、代理事件、呼叫及結果時，重用同一連線的 SQLite 預備陳述式。仍逐次驗證參數，每筆交易各自更新序號與列數，依原有設定同步寫入。可用 `cargo test -p thala-store --test m5_store_api repeated_shadow_writes` 核對重複輸入、觸發器、交易回滾與參數錯誤的順序。
+
 讀取全部或待處理的判斷輸入時，先依序號和輸入識別碼排序列號，在同一份 SQLite snapshot 逐筆解碼。SQLite 欄位型別錯誤仍優先於內容錯誤。可執行 `cargo test -p thala-store --test m5_store_api shadow_input_scans` 核對順序、上限及錯誤優先順序。即使已找到最早可用輸入，仍會檢查後續資料。沒有可派送的輸入時，逾期判斷也要核對已移除的提供者。
 
 ```bash

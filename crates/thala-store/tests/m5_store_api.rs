@@ -1849,6 +1849,48 @@ fn x8_shadow_audit_lists_coverage_and_disagreement() {
 }
 
 #[test]
+fn repeated_shadow_writes_observe_new_triggers_and_rollback() {
+    let (conn, facts, _) = seeded_m3(2);
+    let input = |index| shadow_input(&facts.claim.id, index, serde_json::json!("haiku"));
+    let first = write::record_shadow_input(&conn, &input(0))
+        .unwrap()
+        .unwrap();
+    assert!(write::record_shadow_input(&conn, &input(0))
+        .unwrap()
+        .is_none());
+    let before = facts_seq(&conn);
+
+    // 同一條連線上的預備陳述式仍須執行後加的觸發器，失敗時連同序號回滾。
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER reject_shadow BEFORE INSERT ON main.judgment_shadow_inputs
+         BEGIN SELECT RAISE(ABORT, 'reject_shadow'); END;",
+    )
+    .unwrap();
+    let error = write::record_shadow_input(&conn, &input(1)).unwrap_err();
+    assert!(matches!(error, StoreError::Sqlite(_)));
+    assert!(error.to_string().contains("reject_shadow"));
+    assert_eq!(facts_seq(&conn), before);
+    conn.execute_batch("DROP TRIGGER temp.reject_shadow")
+        .unwrap();
+    let second = write::record_shadow_input(&conn, &input(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(facts_seq(&conn), before + 1);
+    assert_eq!(facts::load_shadow_inputs(&conn).unwrap(), [first, second]);
+
+    // 參數越界與表格欄位錯誤同時出現時，仍然先回報參數。
+    conn.execute_batch("CREATE TEMP TABLE judgment_shadow_inputs(other INTEGER)")
+        .unwrap();
+    let mut invalid = input(2);
+    invalid.recorded_unix = u64::MAX;
+    assert!(matches!(
+        write::record_shadow_input(&conn, &invalid),
+        Err(StoreError::InvalidData(_))
+    ));
+    assert_eq!(facts_seq(&conn), before + 1);
+}
+
+#[test]
 fn shadow_input_scans_keep_order_limit_and_column_error_priority() {
     let (conn, facts, _) = seeded_m3(2);
     let expected: Vec<_> = (0..2)

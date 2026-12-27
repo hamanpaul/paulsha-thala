@@ -406,19 +406,19 @@ fn classify_findings(
     history: &trial_sampler::EgressHistory<'_>,
     container_window: (u64, u64),
 ) {
-    let mut disclosed = Vec::new();
-    let mut blocking = Vec::new();
+    let mut disclosed = finalize::DistinctLines::default();
+    let mut blocking = finalize::DistinctLines::default();
     let mut push = |line: String, blocks: bool| {
-        let list = if blocks {
-            &mut blocking
+        if blocks {
+            blocking.push(line);
         } else {
-            &mut disclosed
-        };
-        if !list.contains(&line) {
-            list.push(line);
+            disclosed.push(line);
         }
     };
     for job in &report.jobs {
+        if !job.egress_suspect && job.verdict == EgressVerdict::Clean {
+            continue;
+        }
         let subject = format!("job {}@{}", job.job.job, job.job.attempt);
         if let Some(line) = finalize::egress_finding_line(&subject, &job.verdict) {
             push(line, egress_verdict_blocks(&job.verdict));
@@ -446,8 +446,8 @@ fn classify_findings(
     {
         push("容器層：歷史判定有揭露的模型外連".to_owned(), false);
     }
-    report.disclosed = disclosed;
-    report.blocking = blocking;
+    report.disclosed = disclosed.into_lines();
+    report.blocking = blocking.into_lines();
 }
 
 fn record(

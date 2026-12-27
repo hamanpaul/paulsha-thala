@@ -784,30 +784,48 @@ pub(super) fn history_findings(
     (blocking, disclosed_lines(subject, verdicts()))
 }
 
+// 所有內容只保存一份，依第一次出現的位置輸出。避免每列都掃過先前所有的行。
+#[derive(Default)]
+pub(in crate::cli_m5) struct DistinctLines(BTreeMap<String, usize>);
+
+impl DistinctLines {
+    pub(in crate::cli_m5) fn push(&mut self, line: String) {
+        let next = self.0.len();
+        self.0.entry(line).or_insert(next);
+    }
+
+    pub(in crate::cli_m5) fn into_lines(self) -> Vec<String> {
+        let mut lines = vec![String::new(); self.0.len()];
+        for (line, index) in self.0 {
+            lines[index] = line;
+        }
+        lines
+    }
+}
+
 /// R84：可揭露判定（不含 host 保護目標的 `Violation`）的說明行，同一主體內去重、保留出現順序。
 fn disclosed_lines<'a>(
     subject: &str,
     verdicts: impl Iterator<Item = &'a EgressVerdict>,
 ) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines = DistinctLines::default();
     for line in verdicts
         .filter(|verdict| disclosed_egress(verdict))
         .filter_map(|verdict| egress_finding_line(subject, verdict))
     {
-        if !lines.contains(&line) {
-            lines.push(line);
-        }
+        lines.push(line);
     }
-    lines
+    lines.into_lines()
 }
 
 /// R84：判定中屬 docker API（host 保護）目標的遠端位址，去重、保留出現順序。
 fn host_protection_targets<'a>(verdicts: impl Iterator<Item = &'a EgressVerdict>) -> Vec<String> {
-    let mut targets: Vec<String> = Vec::new();
+    let mut targets = Vec::new();
+    let mut seen = BTreeSet::new();
     for verdict in verdicts {
         if let EgressVerdict::Violation { remote_addrs, .. } = verdict {
             for addr in remote_addrs.iter().filter(|addr| docker_api_target(addr)) {
-                if !targets.contains(addr) {
+                if seen.insert(addr) {
                     targets.push(addr.clone());
                 }
             }
@@ -847,6 +865,38 @@ pub(super) fn regular_event_directory(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn egress_lines_and_docker_targets_keep_first_occurrence_order() {
+        let violation = |addrs: &[&str]| EgressVerdict::Violation {
+            job: None,
+            remote_addrs: addrs.iter().map(|s| s.to_string()).collect(),
+            hosts: Vec::new(),
+        };
+        let last = violation(&["192.0.2.9:443"]);
+        let first = violation(&["192.0.2.1:443"]);
+        let records = [
+            EgressVerdict::Clean,
+            last.clone(),
+            violation(&["192.0.2.9:2376", "192.0.2.9:2376", "192.0.2.1:443"]),
+            first.clone(),
+            last,
+            EgressVerdict::NoHostEvidence,
+            violation(&["192.0.2.1:2375", "192.0.2.9:2376"]),
+            first,
+        ];
+        assert_eq!(
+            disclosed_lines("容器層", records.iter()),
+            [
+                "容器層：外連 remote_addrs=192.0.2.9:443 hosts=-",
+                "容器層：外連 remote_addrs=192.0.2.1:443 hosts=-",
+            ],
+        );
+        assert_eq!(
+            host_protection_targets(records.iter()),
+            ["192.0.2.9:2376", "192.0.2.1:2375"]
+        );
+    }
 
     #[test]
     fn f_f10_report_routes_include_unused_frozen_models_and_actual_codex() {

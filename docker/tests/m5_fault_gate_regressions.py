@@ -549,7 +549,8 @@ FREEZE_LINE = (f"freeze={DIGEST} rc_build_id={'b' * 64} trial_branch=m5-trial in
                "evidence_branch=m5-evidence installed_unix=1")
 # Fake thala-ctl: argv joined by spaces selects the response; a list answers
 # successive calls and repeats its last entry (like FAKE_DOCKER).
-FAKE_CTL = r'''#!@PYTHON@
+# 這些模擬指令只使用標準函式庫。隔離 Python 搜尋路徑，省去每次載入 site 和寫入 bytecode。
+FAKE_CTL = r'''#!@PYTHON@ -ISB
 import json, os, sys
 argv = sys.argv[1:]
 with open(os.environ['FAKE_CTL_LOG'], 'a') as target:
@@ -1444,7 +1445,7 @@ sys.stderr.write(spec.get("stderr", ""))
 sys.exit(spec["rc"])
 '''
 # Fake thala-ctl for the F-INJ-12 host (the driver it would run is faked above).
-FAKE_HOST_CTL = r'''#!@PYTHON@
+FAKE_HOST_CTL = r'''#!@PYTHON@ -ISB
 import json, os, pathlib, sys
 STATE = pathlib.Path(@STATE@)
 args = sys.argv[1:]
@@ -1830,7 +1831,7 @@ GC_CLAIM = "m5-gc-cohort"
 GC_OID = "ab" * 20
 # Fake thala-ctl for F-GC2 / F-GC4. It records the ordinary claim and daemon.json
 # the host wrote, then answers each argv from ctl-spec.json (a list walks calls).
-GC_FAKE_CTL = r'''#!@PYTHON@
+GC_FAKE_CTL = r'''#!@PYTHON@ -ISB
 import json, os, pathlib, sys
 STATE = pathlib.Path(@STATE@)
 args = sys.argv[1:]
@@ -2197,7 +2198,7 @@ class FaultGateGcHostTests(unittest.TestCase):
 # Fake product CLI for the container side: records argv and answers status,
 # doctor and health from a spec; it can also write to or touch state.db, or
 # resume a stopped process, to exercise each red branch of `inside`.
-FAKE_THALA = r'''#!@PYTHON@
+FAKE_THALA = r'''#!@PYTHON@ -ISB
 import json, os, pathlib, signal, sqlite3, sys
 STATE = pathlib.Path(@STATE@)
 args = sys.argv[1:]
@@ -2932,7 +2933,7 @@ class InjectionDriverTests(unittest.TestCase):
         self.docker = FakeDocker(self.root / 'docker')
         # Injection docker has its own tiny protocol: container inspect, then the
         # actual support source on `python -c` with a named operation and JSON stdin.
-        (self.docker.bin / 'docker').write_text('''#!@PYTHON@
+        (self.docker.bin / 'docker').write_text('''#!@PYTHON@ -ISB
 import json, pathlib, sys
 root = pathlib.Path(@ROOT@)
 a = sys.argv[1:]
@@ -3696,7 +3697,7 @@ class InjectionMaterialTests(unittest.TestCase):
         self.before = self.wrapper.read_bytes()
         self.module.CONFIG.write_text(json.dumps({'harness_executables': {'claude': str(self.wrapper)}}))
         fake = self.root / 'fake-claude'
-        fake.write_text('''#!@PYTHON@
+        fake.write_text('''#!@PYTHON@ -ISB
 import json, os, pathlib, sys
 p = os.environ.get('THALA_FAKE_SCENARIO')
 value = json.loads(pathlib.Path(p).read_text()) if p else None
@@ -4010,7 +4011,7 @@ runpy.run_path(program, run_name='__main__')
 
     def test_fence_program_checks_second_scan_preservation_and_every_ctl_call(self):
         fake = self.root / 'fake-cli'
-        fake.write_text(r'''#!@PYTHON@
+        fake.write_text(r'''#!@PYTHON@ -ISB
 import json, os, pathlib, signal, subprocess, sys
 args = sys.argv[1:]
 if args[0] == '--root':
@@ -5944,7 +5945,7 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','model':'ge
 
 
 # Transport for the real thala-ctl: freeze status is canned, Git is a temporary repo.
-TARGET_FAKE_DOCKER = '''#!@PYTHON@
+TARGET_FAKE_DOCKER = '''#!@PYTHON@ -ISB
 import json, subprocess, sys
 from pathlib import Path
 a=sys.argv[1:]
@@ -7106,7 +7107,7 @@ class Aud6ContainerTests(unittest.TestCase):
 
 MIGRATIONS = FAULT_GATE.parents[2] / "crates" / "thala-store" / "migrations"
 # Runs a real support source or tamper script, with only the state path redirected.
-LOCAL_EXEC_DOCKER = """#!@PYTHON@
+LOCAL_EXEC_DOCKER = """#!@PYTHON@ -ISB
 import subprocess, sys
 a = sys.argv[1:]
 if a[:4] != ['exec', '-i', '--user', '0'] or a[5:8] != ['python3', '-I', '-c']:

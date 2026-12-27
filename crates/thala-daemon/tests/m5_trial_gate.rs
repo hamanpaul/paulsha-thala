@@ -10415,6 +10415,64 @@ fn suspend_during_isolation_has_no_partial_effect() {
 }
 
 #[test]
+fn control_usage_rejects_overlapping_or_repeated_models_across_profiles() {
+    for shared in [true, false] {
+        let site = Site::new(true);
+        let mut freeze = pi_only_freeze(&site);
+        let mut extra = freeze.envelope.per_harness[0].clone();
+        extra.profile = Some("second".into());
+        if shared {
+            extra.model = None;
+        }
+        freeze.envelope.per_harness.push(extra);
+        freeze.freeze_digest = freeze_digest(&freeze);
+        install_freeze_direct(&site, &freeze);
+        let conn = site_connection(&site);
+        let sample = control_sample(ArmKind::DirectSubagent, 1_000);
+        let result = envelope_observe_tick(&conn, unix_now(), &[], 0, &[sample]);
+        assert!(
+            matches!(&result, Err(thala_store::connection::StoreError::InvalidData(message))
+            if message.contains("無法對到唯一包絡列")),
+            "{shared}: {result:?}"
+        );
+        assert!(intake_closed(&conn));
+        assert!(harness_observations(&conn).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn control_usage_validates_review_before_pricing_unobservable_work() {
+    let site = Site::new(true);
+    let freeze = pi_only_freeze(&site);
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+    let mut sample = control_sample(ArmKind::DirectSubagent, 0);
+    sample.usage_source = UsageSourceKind::Unobservable;
+    // 主樣本沒有預留，review 又無法歸屬，須先拒絕歸屬錯誤。
+    sample.review = Some(thala_domain::measurement::ControlReviewRecord {
+        candidate_commit: "a".repeat(40),
+        reviewed_commit: "a".repeat(40),
+        raw_usage_digest: "b".repeat(64),
+        usage_source: UsageSourceKind::HarnessEvents,
+        started_unix: 1,
+        finished_unix: 2,
+        input_tokens: 1_000,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        requests: 1,
+    });
+    let result = envelope_observe_tick(&conn, unix_now(), &[], 0, &[sample]);
+    assert!(
+        matches!(&result, Err(thala_store::connection::StoreError::InvalidData(message))
+        if message.contains("無法對到唯一包絡列")),
+        "{result:?}"
+    );
+    assert!(intake_closed(&conn));
+    assert!(harness_observations(&conn).unwrap().is_empty());
+}
+
+#[test]
 fn control_review_usage_charges_reviewer_row() {
     let site = Site::new(true);
     let mut freeze = pi_only_freeze(&site);

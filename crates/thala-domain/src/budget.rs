@@ -245,7 +245,7 @@ pub fn ledger_apply_in_order<E>(
 
 /// 派工新增 Estimate 和 Reserve 前依序核對帳本。實際入帳的序號在讀完後才分配。
 /// 既有 reservation 的轉移仍由 ledger_apply_in_order 核對。
-pub struct ReservationLedger<'a> {
+pub struct ReservationLedgerFacts<'a> {
     estimate: &'a LedgerEntry,
     previous: Option<LedgerEntry>,
     totals: (u64, u64),
@@ -253,7 +253,7 @@ pub struct ReservationLedger<'a> {
     debits: Vec<(Seq, u64, u64)>,
 }
 
-impl<'a> ReservationLedger<'a> {
+impl<'a> ReservationLedgerFacts<'a> {
     pub fn new(estimate: &'a LedgerEntry) -> Self {
         Self {
             estimate,
@@ -1075,7 +1075,7 @@ mod tests {
         history.push(entry_for(8, "foreign", "other", Reserve, large, None, None));
         for amount in [0, 1, 3, 8, 14, large] {
             let estimate = entry(3, Estimate, amount, None, None);
-            let mut ledger = ReservationLedger::new(&estimate);
+            let mut ledger = ReservationLedgerFacts::new(&estimate);
             for row in &history {
                 ledger.push(row.clone());
             }
@@ -1099,7 +1099,7 @@ mod tests {
             }
         }
         let estimate = entry(0, Estimate, 1, None, None);
-        let mut ledger = ReservationLedger::new(&estimate);
+        let mut ledger = ReservationLedgerFacts::new(&estimate);
         for (seq, name) in [(1, "budget"), (2, "foreign"), (3, "budget")] {
             let row = entry_for(seq, name, "reservation", Reserve, 3, None, None);
             ledger.push(row);

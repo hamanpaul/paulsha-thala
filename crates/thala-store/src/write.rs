@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use thala_domain::authorization::Authorization;
 use thala_domain::budget::{
-    ledger_apply, Budget, BudgetOwner, LedgerEntry, LedgerError, ReservationLedger,
+    ledger_apply, Budget, BudgetOwner, LedgerEntry, LedgerError, ReservationLedgerFacts,
 };
 use thala_domain::candidate::{
     candidate_ref_recyclable, Candidate, CandidateIdentity, CandidateOrigin, CandidateRefRecord,
@@ -4012,7 +4012,7 @@ pub(crate) fn dispatch_job_tx(
             };
         }
 
-        let mut ledger = ReservationLedger::new(&record.estimate);
+        let mut ledger = ReservationLedgerFacts::new(&record.estimate);
         let facts =
             crate::facts::load_claim_facts_for_dispatch(tx, &record.job.claim, &mut |entry| {
                 ledger.push(entry)
@@ -4710,8 +4710,8 @@ fn read_reservation_ledger<'a>(
     tx: &Transaction<'_>,
     claim: &ClaimId,
     estimate: &'a LedgerEntry,
-) -> Result<ReservationLedger<'a>, StoreError> {
-    let mut ledger = ReservationLedger::new(estimate);
+) -> Result<ReservationLedgerFacts<'a>, StoreError> {
+    let mut ledger = ReservationLedgerFacts::new(estimate);
     crate::facts::visit_ledger(tx, claim, None, &mut |entry| ledger.push(entry))?;
     Ok(ledger)
 }
@@ -4719,7 +4719,7 @@ fn read_reservation_ledger<'a>(
 fn validate_dispatch_ledger(
     record: &DispatchRecord,
     budgets: &[Budget],
-    history: ReservationLedger<'_>,
+    history: ReservationLedgerFacts<'_>,
 ) -> Result<DispatchLedgerValidation, StoreError> {
     let estimate = &record.estimate;
     let reserve = &record.reserve;

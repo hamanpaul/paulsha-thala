@@ -59,7 +59,7 @@ impl<'a> EgressHistory<'a> {
         self.0.get(&job).map_or(&[], Vec::as_slice)
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(test)]
     pub(crate) fn blocking_subjects(self) -> BTreeSet<Option<&'a JobRef>> {
         self.0
             .into_iter()

@@ -1166,18 +1166,12 @@ pub fn store_derived_doctor_entries(
         });
     }
 
-    if let Ok(verdicts) = thala_store::facts::load_egress_verdicts(connection, None) {
-        // 先判斷嚴重度，只有黏著的 suspect 需要歷史索引。輸出時可逐列釋放原始紀錄。
-        let severity = egress_suspect_blocks(&verdicts);
-        for (record, blocks) in verdicts.into_iter().zip(severity) {
-            let Some(blocks) = blocks else { continue };
-            let Ok(json) = serde_json::to_string(&record.verdict) else {
-                continue;
-            };
+    if let Ok(suspects) = egress_suspects(connection) {
+        for (job, json, blocks) in suspects {
             push(DoctorEntry {
                 kind: DoctorKind::UnexpectedEgress,
-                claim: record.job.as_ref().and_then(claim_of),
-                job: record.job,
+                claim: job.as_ref().and_then(claim_of),
+                job,
                 detail: if blocks {
                     format!("error: egress_suspect：{json}")
                 } else {
@@ -1198,31 +1192,38 @@ pub fn store_derived_doctor_entries(
 ///   error，其他 `Violation`（模型外連）只是揭露；
 /// - 本筆判定不是違規（`Clean`／`NoHostEvidence`／`NoSamples`，suspect 由歷史黏著而來）→ 依同一 job
 ///   （或容器層）的全部歷史判定：有 host 保護違規、代理繞過或無法解釋的 suspect 才是 error。
-fn egress_suspect_blocks(
-    records: &[thala_domain::trial::EgressVerdictRecord],
-) -> Vec<Option<bool>> {
-    use thala_domain::trial::{egress_verdict_blocks, EgressVerdict};
-    let mut blocking = None;
-    records
-        .iter()
-        .map(|record| {
-            if !record.egress_suspect {
-                return None;
+fn egress_suspects(
+    connection: &Connection,
+) -> Result<impl Iterator<Item = (Option<JobRef>, String, bool)>, thala_store::connection::StoreError>
+{
+    use thala_domain::trial::{egress_verdict_blocks, EgressHistoryStatus, EgressVerdict};
+    let mut history = BTreeMap::<_, EgressHistoryStatus>::new();
+    let mut suspects = Vec::new();
+    thala_store::facts::visit_egress_verdicts(connection, None, |row| {
+        let direct = matches!(
+            row.verdict,
+            EgressVerdict::Violation { .. } | EgressVerdict::JudgmentProxyBypass { .. }
+        );
+        if !row.egress_suspect && !direct {
+            return;
+        }
+        // 非 suspect 的違規仍影響同一主體的歷史分類。不保留其餘 session、日期與判定內容。
+        history
+            .entry(row.job.clone())
+            .or_default()
+            .observe(&row.verdict, row.egress_suspect);
+        if row.egress_suspect {
+            if let Ok(json) = serde_json::to_string(&row.verdict) {
+                let blocks = direct.then(|| egress_verdict_blocks(&row.verdict));
+                suspects.push((row.job, json, blocks));
             }
-            Some(match record.verdict {
-                EgressVerdict::Violation { .. } | EgressVerdict::JudgmentProxyBypass { .. } => {
-                    egress_verdict_blocks(&record.verdict)
-                }
-                EgressVerdict::Clean | EgressVerdict::NoSamples | EgressVerdict::NoHostEvidence => {
-                    blocking
-                        .get_or_insert_with(|| {
-                            crate::trial_sampler::EgressHistory::new(records).blocking_subjects()
-                        })
-                        .contains(&record.job.as_ref())
-                }
-            })
-        })
-        .collect()
+        }
+    })?;
+    // 所有列成功解碼後，才依原序推導嚴重度與查詢 claim。保留逐筆查詢時的錯誤處理。
+    Ok(suspects.into_iter().map(move |(job, json, direct)| {
+        let blocks = direct.unwrap_or_else(|| history[&job].blocks());
+        (job, json, blocks)
+    }))
 }
 
 /// rv5 #5：job 的程序樹已結束（租約已寫 `processes_cleared_seq`，含之後已釋放者）或 job 已終態。
@@ -2783,6 +2784,51 @@ pub(crate) mod tests {
         assert_eq!(entries.len(), 2);
         assert!(entries[0].detail.contains("z.example"));
         assert!(entries[1].detail.contains("a.example"));
+    }
+
+    #[test]
+    fn doctor_checks_later_non_suspects_and_discards_all_egress_entries_on_decode_error() {
+        use thala_domain::trial::{EgressVerdict, EgressVerdictRecord};
+        let db = seeded_connection();
+        let row = |egress_suspect, verdict| EgressVerdictRecord {
+            session: "s".into(),
+            job: Some(job()),
+            egress_suspect,
+            verdict,
+            recorded_unix: 1,
+            recorded_seq: thala_domain::ids::Seq(0),
+        };
+        let violation = |addr: &str| EgressVerdict::Violation {
+            job: Some(job()),
+            remote_addrs: vec![addr.into()],
+            hosts: vec![],
+        };
+        let append = |records: &[_]| {
+            thala_store::write::record_egress_verdicts(&db, records).unwrap();
+            store_derived_doctor_entries(&db)
+        };
+        let entries = append(&[
+            row(true, EgressVerdict::NoSamples),
+            row(true, EgressVerdict::Clean),
+            row(false, violation("192.0.2.1:443")),
+            row(true, EgressVerdict::NoSamples),
+        ]);
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|entry| !entry.detail.starts_with("error:")));
+        assert!(entries[0].detail.ends_with(r#""no_samples""#));
+        assert!(entries[1].detail.ends_with(r#""clean""#));
+        let entries = append(&[row(false, violation("192.0.2.1:2376"))]);
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|entry| entry.detail.starts_with("error:")));
+        db.execute_batch(
+            r#"INSERT INTO egress_verdicts(session,egress_suspect,verdict_json,recorded_unix,recorded_seq)
+               VALUES ('bad',0,'"invalid"',1,1)"#,
+        ).unwrap();
+        assert!(store_derived_doctor_entries(&db).is_empty());
     }
 
     #[test]

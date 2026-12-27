@@ -624,30 +624,9 @@ fn input_version(connection: &rusqlite::Connection) -> Option<i64> {
 fn initial_version(connection: &rusqlite::Connection) -> Option<i64> {
     if connection.transaction_state(Some(rusqlite::MAIN_DB)).ok()?
         != rusqlite::TransactionState::Read
-        || connection
-            .pragma_query_value(None, "read_uncommitted", |r| r.get::<_, bool>(0))
-            .ok()?
+        || !thala_store::connection::main_reads_are_isolated(connection).ok()?
     {
         return None;
-    }
-    let mut dbs = connection.prepare_cached("PRAGMA database_list").ok()?;
-    let mut rows = dbs.query([]).ok()?;
-    if rows.next().ok()??.get_ref(1).ok()?.as_str().ok()? != "main" {
-        return None;
-    }
-    if let Some(row) = rows.next().ok()? {
-        if row.get_ref(1).ok()?.as_str().ok()? != "temp"
-            || rows.next().ok()?.is_some()
-            || connection
-                .prepare_cached(
-                    "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE type <> 'trigger')",
-                )
-                .ok()?
-                .query_row([], |r| r.get::<_, bool>(0))
-                .ok()?
-        {
-            return None;
-        }
     }
     input_version(connection)
 }

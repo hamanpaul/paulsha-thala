@@ -1,9 +1,11 @@
 //! 依觀測順序完整核對歷史 snapshot。SQLite 連線和合併結果只由呼叫端持有。
 
 use super::*;
+use rusqlite::StatementStatus;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
@@ -14,20 +16,32 @@ type Discoveries = BTreeMap<HarnessKind, DiscoveryRecord>;
 #[derive(Default)]
 pub(crate) struct RuntimeSnapshotFacts {
     version: i64,
+    commits: Option<Weak<AtomicBool>>,
     quotas: Option<RuntimeQuotas>,
     raw: Option<Discoveries>,
     discoveries: Option<(RangeInclusive<u64>, Discoveries)>,
 }
 
 // 對外的讀取函式只借用 &Connection。Box 固定位址，弱參照在連線被交換或關閉
-// 時失效。每個執行緒只記住最近開啟的唯讀連線，其他連線照常逐筆核對。
+// 時失效。每個執行緒只記住最近登記的連線，其他連線照常逐筆核對。
 thread_local! {
     static READER: RefCell<(*const Connection, Weak<Mutex<RuntimeSnapshotFacts>>)> =
         const { RefCell::new((std::ptr::null(), Weak::new())) };
 }
 
 pub(crate) fn register_reader(connection: &Connection) -> Arc<Mutex<RuntimeSnapshotFacts>> {
-    let reader = Arc::default();
+    // data_version 不計同一連線的寫入。只有剛開啟、未交給呼叫端的連線會登記。
+    // 回呼不影響交易結果。若呼叫端取代或移除它，弱參照失效，改回逐列核對。
+    let mut facts = RuntimeSnapshotFacts::default();
+    if !connection.is_readonly(rusqlite::MAIN_DB).unwrap_or(false) {
+        let changed = Arc::new(AtomicBool::new(false));
+        facts.commits = Some(Arc::downgrade(&changed));
+        connection.commit_hook(Some(move || {
+            changed.store(true, Ordering::Relaxed);
+            false
+        }));
+    }
+    let reader = Arc::new(Mutex::new(facts));
     let _ = READER.try_with(|slot| slot.replace((connection, Arc::downgrade(&reader))));
     reader
 }
@@ -44,20 +58,7 @@ fn reader(connection: &Connection) -> Option<Arc<Mutex<RuntimeSnapshotFacts>>> {
         })
         .ok()??;
 
-    // data_version 只適合同一條連線比較，且不追蹤自己的寫入。僅在唯讀主庫的
-    // 讀取交易內重用。暫存表可能遮蔽主表，未提交的資料也不能跨交易重用。
-    if !connection.is_readonly(rusqlite::MAIN_DB).ok()?
-        || connection
-            .prepare_cached("PRAGMA read_uncommitted")
-            .ok()?
-            .query_row([], |r| r.get::<_, bool>(0))
-            .ok()?
-    {
-        return None;
-    }
-    let mut dbs = connection.prepare_cached("PRAGMA database_list").ok()?;
-    let mut rows = dbs.query([]).ok()?;
-    if rows.next().ok()??.get_ref(1).ok()?.as_str().ok()? != "main" || rows.next().ok()?.is_some() {
+    if !crate::connection::main_reads_are_isolated(connection).ok()? {
         return None;
     }
     Some(reader)
@@ -72,31 +73,45 @@ fn with_verified<T>(
     let Some(reader) = reader(connection) else {
         return load(None);
     };
-    let Ok(mut statement) = connection.prepare_cached("PRAGMA main.data_version") else {
-        return load(None);
-    };
-    let mut rows = statement.raw_query();
-    let Some(version) = rows
-        .next()
-        .ok()
-        .flatten()
-        .and_then(|r| r.get::<_, i64>(0).ok())
+    let Ok(mut statement) = connection.prepare_cached("/* runtime */ PRAGMA main.data_version")
     else {
         return load(None);
     };
+    let mut rows = statement.raw_query();
+    let Ok(Some(row)) = rows.next() else {
+        return load(None);
+    };
+    let Ok(version) = row.get::<_, i64>(0) else {
+        return load(None);
+    };
+    let Ok(mut facts) = reader.try_lock() else {
+        return load(None);
+    };
+    // 更換 SQLite 讀取授權會令已準備的查詢失效，但不改變 data_version。
+    // 敘述被重新編譯或從快取淘汰時，都須依目前的授權重新讀取。
+    let version_query = row.as_ref();
+    let same_statement = version_query.get_status(StatementStatus::Run) > 1
+        && version_query.reset_status(StatementStatus::RePrepare) == 0;
+    let changed = if let Some(commits) = &facts.commits {
+        let Some(commits) = commits.upgrade() else {
+            return load(None);
+        };
+        commits.swap(false, Ordering::Relaxed)
+    } else {
+        false
+    };
+    if facts.version != version || changed || !same_statement {
+        *facts = RuntimeSnapshotFacts {
+            version,
+            commits: facts.commits.take(),
+            ..Default::default()
+        };
+    }
+    // 寫入交易內一律逐列核對，以免看見舊值或保留之後可能回滾的資料。
     if connection.transaction_state(Some(rusqlite::MAIN_DB)).ok()
         != Some(rusqlite::TransactionState::Read)
     {
         return load(None);
-    }
-    let Ok(mut facts) = reader.try_lock() else {
-        return load(None);
-    };
-    if facts.version != version {
-        *facts = RuntimeSnapshotFacts {
-            version,
-            ..Default::default()
-        };
     }
     load(Some(&mut facts))
 }

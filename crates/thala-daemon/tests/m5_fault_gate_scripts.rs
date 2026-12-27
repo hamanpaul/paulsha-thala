@@ -472,8 +472,8 @@ fn m5_fault_gate_regressions_pass() {
         .expect("canonical regressions path");
     let output = Command::new("python3")
         .arg("-I")
+        .arg(repo_root().join("scripts/run_regressions.py"))
         .arg(script)
-        .arg("--parallel")
         .env("HOME", work.path())
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()

@@ -146,3 +146,46 @@ def test_gate_keeps_stricter_umask_for_permission_fixtures(tmp_path):
             text=True, capture_output=True, check=True,
         )
         assert expected in result.stdout.splitlines()
+
+
+def test_regression_classes_keep_all_cases_and_failures(tmp_path):
+    script = tmp_path / "example.py"
+    script.write_text("""
+import os
+import unittest
+
+class First(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        print("first-home", os.environ["HOME"])
+
+    def test_fail(self):
+        self.fail("expected failure")
+
+    def test_next(self):
+        print("next case")
+
+class Second(unittest.TestCase):
+    def test_last(self):
+        print("second-home", os.environ["HOME"])
+
+if __name__ == "__main__":
+    unittest.main()
+""", encoding="utf-8")
+    runner = Path(gate.__file__).with_name("run_regressions.py")
+    for threads in ("1", "4"):
+        result = subprocess.run(
+            [gate.sys.executable, "-I", runner, script],
+            env=dict(os.environ, HOME=str(tmp_path), RUST_TEST_THREADS=threads),
+            text=True, capture_output=True, timeout=30,
+        )
+        assert result.returncode == 1, result
+        assert "AssertionError: expected failure" in result.stderr
+        lines = (result.stdout + result.stderr).splitlines()
+        assert lines.count("next case") == 1
+        homes = [line.split(" ", 1)[1] for line in lines if line.startswith(("first-home ", "second-home "))]
+        if threads == "4" and gate.sys.platform == "linux" and len(os.sched_getaffinity(0)) >= 8:
+            assert len(homes) == len(set(homes)) == 2
+            assert not any(Path(home).exists() for home in homes)
+        else:
+            assert homes == [str(tmp_path)] * 2

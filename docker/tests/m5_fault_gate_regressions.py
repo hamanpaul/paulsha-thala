@@ -7750,37 +7750,5 @@ class ProbeSamplerSmokeTests(unittest.TestCase):
         self.assertIn("m5_probe_sampler_smoke.py", text)
 
 
-def run_parallel():
-    """以 unittest 探索的 TestCase 為單位，各自啟動原本的隔離測試。"""
-    from concurrent.futures import ThreadPoolExecutor
-
-    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
-    if not suite.countTestCases():
-        return 5  # 與 unittest.main 一致，零案例不可通過。
-    classes = sorted(suite, key=lambda part: part.countTestCases(), reverse=True)
-
-    def run(part):
-        names = [case.id().removeprefix("__main__.") for case in part]
-        with tempfile.TemporaryDirectory() as home:
-            return subprocess.run(
-                [sys.executable, "-I", __file__, *names],
-                env={**os.environ, "HOME": home}, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, check=False,
-            )
-
-    failed = False
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for result in pool.map(run, (part for part in classes if part.countTestCases())):
-            sys.stderr.buffer.write(result.stdout)
-            if result.returncode:
-                failed = True
-    return int(failed)
-
-
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--parallel"]:
-        if (sys.platform == "linux" and len(os.sched_getaffinity(0)) >= 8
-                and os.environ.get("RUST_TEST_THREADS") != "1"):
-            sys.exit(run_parallel())
-        sys.argv.pop()
     unittest.main()

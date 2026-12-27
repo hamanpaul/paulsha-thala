@@ -31,6 +31,8 @@ F-CHD12 依輸入順序驗證所有原始碼，包含未被引用的檔案。走
 
 Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時執行各個 gate。Cargo 仍負責協調同一建置目錄的存取。Python 的六組測試各自在隔離的 HOME 執行，沿用原有探索條件與每組的 900 秒期限。輸出依既有順序排列，任何一組失敗都會使整體失敗。需要逐一執行時，可指定 `RUST_TEST_THREADS=1`。
 
+離線故障與 RC 測試在 Linux 有至少 8 個可用核心時，由 `scripts/run_regressions.py` 以原本的 unittest 類別分組，同時執行最多 4 組。每組有獨立的暫存 HOME，依原順序執行該組所有案例和類別的初始化與清理。任何一組失敗都會使整體失敗，其餘組仍跑完。指定 `RUST_TEST_THREADS=1` 時，直接執行各自的原始測試檔案。
+
 `github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 會等待實際的 60 秒、120 秒退避期限。保留這個案例的行為時，整套測試至少要涵蓋這兩段等待。
 
 容器驗收中，WP4a-1 和 WP8 都會在 Docker bridge 的閘道位址開啟同一個模擬 Docker API 連接埠 2375。依 CI 順序執行這兩組，避免同時占用。WP8 的 wrapper-dead 案例使用既有的測試暫停點，在 Core 收取提交後、下一次派工前停止 Core，再核對下一個 claim 的 UID。WP14 的 F-DR4 在升級後重新派工，已登記且尚未交付的 worktree 可能暫時只有 root 能讀。最終的 `doctor --strict` 在交付後以 Core 身分執行一次。沒有 worktree 的待派 job、其他 attempt 及已刪除的 worktree 不影響這項等待。

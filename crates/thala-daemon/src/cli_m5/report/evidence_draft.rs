@@ -29,22 +29,32 @@ use crate::trial_sampler;
 const UID_FILE: &str = "uid-recheck.json";
 const SUMMARY_FILE: &str = "egress/summary.json";
 
-fn last_probe<'a>(
-    probes: &'a [IsolationProbeRecord],
-    job: &TrialJob,
-    checkpoint: JobCheckpointKind,
-) -> Option<&'a IsolationProbeRecord> {
-    probes
-        .iter()
-        .rev()
-        .find(|probe| probe.job == job.job && probe.checkpoint == checkpoint)
+/// trial_jobs 已依 job_id、attempt 排序。各檢查點仍取讀取順序的最後一筆。
+fn clean_routes(jobs: &[TrialJob], probes: &[IsolationProbeRecord]) -> Vec<RouteIsolationEvidence> {
+    let mut pairs = vec![(None, None); jobs.len()];
+    for probe in probes {
+        let Ok(i) = jobs.binary_search_by(|job| job.job.cmp(&probe.job)) else {
+            continue;
+        };
+        match probe.checkpoint {
+            JobCheckpointKind::BeforeAgent => pairs[i].0 = Some(probe),
+            JobCheckpointKind::AgentExited => pairs[i].1 = Some(probe),
+            JobCheckpointKind::BeforeHarvest => {}
+        }
+    }
+    jobs.iter()
+        .zip(pairs)
+        .filter_map(|(job, (before, after))| clean_route(job, before?, after?))
+        .collect()
 }
 
 /// 與 finalize (q) 的單列條件相同；不符者不收錄（不捏造）。
-fn clean_route(job: &TrialJob, probes: &[IsolationProbeRecord]) -> Option<RouteIsolationEvidence> {
+fn clean_route(
+    job: &TrialJob,
+    before: &IsolationProbeRecord,
+    after: &IsolationProbeRecord,
+) -> Option<RouteIsolationEvidence> {
     let window_ms = job.window_ms?;
-    let before = last_probe(probes, job, JobCheckpointKind::BeforeAgent)?;
-    let after = last_probe(probes, job, JobCheckpointKind::AgentExited)?;
     let clean = before.uid == after.uid
         && before.uid != 0
         && before.attempts > 0
@@ -198,10 +208,8 @@ pub(super) fn run(
     let history = report_history(&tx, &jobs, installed, now).map_err(store)?;
 
     let required = required_routes(input, &jobs);
-    let candidates: Vec<RouteIsolationEvidence> = jobs
-        .iter()
-        .filter_map(|job| clean_route(job, &probes))
-        .collect();
+    let candidates = clean_routes(&jobs, &probes);
+    drop(probes);
     let mut gaps: Vec<String> = required
         .iter()
         .filter(|key| {
@@ -456,6 +464,43 @@ mod tests {
             before: probe(JobCheckpointKind::BeforeAgent),
             after: probe(JobCheckpointKind::AgentExited),
         }
+    }
+
+    #[test]
+    fn draft_keeps_last_probe_per_checkpoint_and_attempt_in_job_order() {
+        let first = route("a", "j-a", 4, [10, 20]);
+        let last = route("b", "j-z", 8, [20, 30]);
+        let job = |r: &RouteIsolationEvidence, attempt| TrialJob {
+            job: JobRef {
+                job: r.job.job.clone(),
+                attempt,
+            },
+            agent_model: r.agent_model.clone(),
+            window_ms: Some(r.window_ms),
+            root_claim: "root".into(),
+        };
+        let jobs = [job(&first, 1), job(&first, 2), job(&last, 1)];
+        let mut denied = first.before.clone();
+        denied.denied = 0;
+        let mut retry = first.after.clone();
+        retry.job.attempt = 2;
+        let mut probes = vec![
+            last.after.clone(),
+            denied.clone(),
+            first.after.clone(),
+            retry,
+            route("a", "j-b", 7, [1, 2]).before,
+            first.before.clone(),
+            last.before.clone(),
+        ];
+        let clean = clean_routes(&jobs, &probes);
+        assert_eq!(clean.len(), 2);
+        assert_eq!(clean[0].job, first.job);
+        assert_eq!(clean[1].job, last.job);
+        probes.push(denied);
+        let clean = clean_routes(&jobs, &probes);
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0].job, last.job);
     }
 
     fn required(harnesses: &[&str]) -> BTreeSet<(String, String)> {

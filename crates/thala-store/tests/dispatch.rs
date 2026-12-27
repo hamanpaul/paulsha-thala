@@ -744,6 +744,48 @@ fn supersede_ready_job_releases_once() {
 }
 
 #[test]
+fn supersede_checks_other_reservations_even_after_writing_the_bind() {
+    for during_write in [false, true] {
+        let (connection, facts, budget) = seeded_m3(2);
+        let record = dispatch_record(&facts, &budget, "keep-ready", 1);
+        dispatch_job(&connection, &record, 8, 10).unwrap();
+
+        // 另一筆 reservation 只有 attempt 而缺 job_id，完整讀取和單筆核對都要拒絕。
+        let broken = "INSERT INTO budget_ledger(
+            entry_id, budget_id, reservation_id, kind, amount, attempt, seq)
+            SELECT 'broken', budget_id, 'other', 'estimate', 0, 1, seq + 100
+            FROM budget_ledger WHERE kind = 'reserve' LIMIT 1;";
+        if during_write {
+            connection
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER break_after_bind AFTER INSERT ON budget_ledger
+                 WHEN NEW.kind='bind' BEGIN {broken} END;"
+                ))
+                .unwrap();
+        } else {
+            connection.execute_batch(broken).unwrap();
+        }
+        let before = load_ledger(&connection, &facts.claim.id);
+        assert_eq!(before.is_ok(), during_write);
+        let error = supersede_ready_job(&connection, &record.job.r#ref, 12).unwrap_err();
+        assert!(
+            matches!(error, thala_store::connection::StoreError::InvalidData(ref text)
+            if text == "ledger job reference 不完整")
+        );
+        let job = thala_store::facts::load_jobs(&connection, &facts.claim.id).unwrap();
+        assert!(job
+            .iter()
+            .any(|job| job.r#ref == record.job.r#ref && job.current));
+        let after = load_ledger(&connection, &facts.claim.id);
+        if during_write {
+            assert_eq!(after.unwrap(), before.unwrap());
+        } else {
+            assert_eq!(after.unwrap_err().to_string(), error.to_string());
+        }
+    }
+}
+
+#[test]
 fn supersede_ready_job_rejects_launched_jobs_without_mutation() {
     let (connection, facts, budget) = seeded_m3(2);
     let record = dispatch_record(&facts, &budget, "supersede-launched", 1);

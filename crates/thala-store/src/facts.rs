@@ -1293,6 +1293,34 @@ pub fn load_ledger(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<LedgerEntry>, StoreError> {
+    read_ledger(connection, claim, None)
+}
+
+/// 保留這筆 reservation 的紀錄。其他列仍須逐欄檢查，不能因為不使用而略過損壞的帳本。
+pub(crate) fn load_reservation_ledger(
+    connection: &Connection,
+    claim: &ClaimId,
+    reservation: &ReservationId,
+) -> Result<Vec<LedgerEntry>, StoreError> {
+    read_ledger(connection, claim, Some(reservation))
+}
+
+fn read_ledger(
+    connection: &Connection,
+    claim: &ClaimId,
+    only: Option<&ReservationId>,
+) -> Result<Vec<LedgerEntry>, StoreError> {
+    let mut entries = Vec::new();
+    visit_ledger(connection, claim, only, &mut |entry| entries.push(entry))?;
+    Ok(entries)
+}
+
+pub(crate) fn visit_ledger(
+    connection: &Connection,
+    claim: &ClaimId,
+    only: Option<&ReservationId>,
+    visit: &mut dyn FnMut(LedgerEntry),
+) -> Result<(), StoreError> {
     // §13.5 第 10 列（m5-owner-23）：v6 起 UNION budget_holds（同 claim 條件、同排序；hold 列的 job 欄為 NULL）；
     // 既有 job 類列的讀出結果逐列不變。schema < 6 沒有 budget_holds，沿用原查詢。
     let has_holds: bool = connection.query_row(
@@ -1315,42 +1343,50 @@ pub fn load_ledger(
             "SELECT l.entry_id, l.budget_id, l.reservation_id, l.kind, l.amount, l.job_id, l.attempt, l.settlement_key, l.seq FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api' ORDER BY l.seq, l.entry_id",
         )?
     };
-    let rows = statement.query_and_then([claim.as_ref()], |row| {
-        let entry: String = row.get(0)?;
-        let budget: String = row.get(1)?;
-        let reservation: String = row.get(2)?;
+    let mut rows = statement.query([claim.as_ref()])?;
+    while let Some(row) = rows.next()? {
+        let entry = text_column(row, 0)?;
+        let budget = text_column(row, 1)?;
+        let reservation = text_column(row, 2)?;
         let kind = text_column(row, 3)?;
         let amount: i64 = row.get(4)?;
         let job: Option<String> = row.get(5)?;
         let attempt = row.get(6)?;
         let key: Option<String> = row.get(7)?;
         let sequence = row.get(8)?;
-        Ok(LedgerEntry {
-            id: LedgerEntryId::from(entry),
-            budget: BudgetId::from(budget),
-            reservation: ReservationId::from(reservation),
-            kind: decode_quoted(&kind)?,
-            amount: Units(
-                u64::try_from(amount)
-                    .map_err(|_| StoreError::InvalidData("ledger amount 為負值".into()))?,
-            ),
-            job: match (job, attempt) {
-                (Some(job), Some(attempt)) => Some(JobRef {
-                    job: JobId::from(job),
-                    attempt,
-                }),
-                (None, None) => None,
-                _ => {
-                    return Err(StoreError::InvalidData(
-                        "ledger job reference 不完整".into(),
-                    ))
-                }
-            },
+        let kind = decode_quoted(&kind)?;
+        let amount = Units(
+            u64::try_from(amount)
+                .map_err(|_| StoreError::InvalidData("ledger amount 為負值".into()))?,
+        );
+        let job = match (job, attempt) {
+            (Some(job), Some(attempt)) => Some(JobRef {
+                job: JobId::from(job),
+                attempt,
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(StoreError::InvalidData(
+                    "ledger job reference 不完整".into(),
+                ))
+            }
+        };
+        let seq = seq(sequence)?;
+        if only.is_some_and(|wanted| wanted.0 != reservation) {
+            continue;
+        }
+        visit(LedgerEntry {
+            id: LedgerEntryId::from(entry.into_owned()),
+            budget: BudgetId::from(budget.into_owned()),
+            reservation: ReservationId::from(reservation.into_owned()),
+            kind,
+            amount,
+            job,
             settlement_key: key.map(SettlementKey::new),
-            seq: seq(sequence)?,
-        })
-    })?;
-    rows.collect()
+            seq,
+        });
+    }
+    Ok(())
 }
 
 pub fn load_claim_facts(connection: &Connection, id: &ClaimId) -> Result<ClaimFacts, StoreError> {

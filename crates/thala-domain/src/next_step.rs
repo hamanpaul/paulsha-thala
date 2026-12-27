@@ -1843,6 +1843,16 @@ impl NextStep {
         let mut actions = Vec::with_capacity(rest.len() + 1);
         actions.push(first);
         actions.extend(rest);
+        Self::from_actions(actions, diagnostics, trace)
+    }
+
+    // 已有完整清單時沿用原配置，保留至少一個動作的不變式。
+    fn from_actions(
+        actions: Vec<NextAction>,
+        diagnostics: Vec<Diagnostic>,
+        trace: DerivationTrace,
+    ) -> Self {
+        assert!(!actions.is_empty());
         Self {
             actions,
             diagnostics,
@@ -2308,14 +2318,19 @@ pub fn derive_next_step(
     if !facts.unresolved_isolation_incidents.is_empty() {
         return isolation_incident_blocked(facts, reconciled, definitions, criteria, diagnostics);
     }
-    let mut effective_facts = Cow::Borrowed(current_facts.as_ref());
+    // 目標或 gate 已更新時沿用同一份資料。只有排程階段暫時套用最新授權。
+    let mut effective_facts = current_facts;
+    let mut bound_authorization = None;
     if facts.authorization_latest_version > facts.claim.authorization_version {
         if let Some(latest) = facts
             .latest_authorization
             .as_ref()
             .filter(|authorization| authorization.version == facts.authorization_latest_version)
         {
-            effective_facts.to_mut().authorization = latest.clone();
+            bound_authorization = Some(std::mem::replace(
+                &mut effective_facts.to_mut().authorization,
+                latest.clone(),
+            ));
             diagnostics.push(Diagnostic::ResourcePolicy(
                 "latest authorization applied to stage authorization and resource scheduling"
                     .into(),
@@ -2393,7 +2408,10 @@ pub fn derive_next_step(
         queue_event,
         derived_approval,
     };
-    let mut derivation = produce(&current_facts, scheduled, diagnostics, trace);
+    if let Some(bound) = bound_authorization {
+        effective_facts.to_mut().authorization = bound;
+    }
+    let mut derivation = produce(&effective_facts, scheduled, diagnostics, trace);
     if let Derivation::Continue(step) = &mut derivation {
         step.selection_traces = selection_traces;
     }
@@ -2506,8 +2524,7 @@ fn isolation_incident_blocked(
         queue_event: None,
         derived_approval: None,
     };
-    let first = actions.remove(0);
-    Derivation::Continue(NextStep::new(first, actions, diagnostics, trace))
+    Derivation::Continue(NextStep::from_actions(actions, diagnostics, trace))
 }
 
 // Project the authorization and scheduling decisions already made in this derivation.
@@ -4417,14 +4434,19 @@ fn find_producers_inner(
                             diagnostics,
                         );
                     }
-                    let mut eligibility_facts = facts.clone();
-                    eligibility_facts.merge_queue.current_tip = ship.expected_target.commit.clone();
-                    eligibility_facts.merge_queue.is_head = true;
                     let source_commit = operation.expected_source.clone().or_else(|| {
                         source_identity(facts, &ship.source)
                             .and_then(|identity| git.commit_of_candidate(identity))
                     });
                     if let Some(source_commit) = source_commit {
+                        let mut eligibility_facts = Cow::Borrowed(facts);
+                        if !facts.merge_queue.is_head
+                            || facts.merge_queue.current_tip != ship.expected_target.commit
+                        {
+                            let queue = &mut eligibility_facts.to_mut().merge_queue;
+                            queue.current_tip = ship.expected_target.commit.clone();
+                            queue.is_head = true;
+                        }
                         if matches!(
                             ship_eligibility(
                                 &eligibility_facts,
@@ -4610,11 +4632,8 @@ fn find_producers_inner(
             }
             Some(true) => {
                 let was_queued = facts.merge_queue.position.is_some();
-                let mut output_facts = facts.clone();
-                output_facts.merge_queue.position = None;
-                output_facts.merge_queue.is_head = false;
-                output_facts.merge_queue.ahead.clear();
-                if crate::child_claim::child_output_ready(&output_facts).is_some() {
+                // 此處檢查離開佇列後的 child。其餘輸入仍使用本次推導的資料。
+                if crate::child_claim::child_output_at_queue_position(facts, None).is_some() {
                     if was_queued {
                         queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
                     }
@@ -6618,8 +6637,7 @@ fn produce(
         }
     }
     actions.extend(deferred_candidate_refs);
-    let first = actions.remove(0);
-    Derivation::Continue(NextStep::new(first, actions, diagnostics, trace))
+    Derivation::Continue(NextStep::from_actions(actions, diagnostics, trace))
 }
 
 // The following helpers keep the seven derivation stages pure and deterministic.
@@ -14750,6 +14768,36 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
+    fn live_tip_and_revised_authorization_apply_only_to_this_derivation() {
+        let (git, _, previous, current) = target_history();
+        let mut facts = resync_facts();
+        facts.merge_queue.current_tip = previous;
+        ship_candidate_with_gate_passes(&mut facts, &current, None);
+        let ready = |facts: &ClaimFacts| {
+            let Derivation::Continue(step) = derive_next_step(facts, &git, &DeterministicFallback)
+            else {
+                panic!("預期 claim 仍有下一步");
+            };
+            step.actions().iter().any(|action| {
+                matches!(action, NextAction::GitOperation(GitOperationIntent::Resync { new_base, .. }) if new_base.commit == current)
+            })
+        };
+        assert!(ready(&facts));
+        let mut revised = facts.authorization.clone();
+        revised.version = facts.claim.authorization_version + 1;
+        revised
+            .allowed_git_operations
+            .remove(&GitOperationKind::Resync);
+        facts.authorization_latest_version = revised.version;
+        facts.latest_authorization = Some(revised);
+        let before = facts.clone();
+        assert!(!ready(&facts));
+        assert_eq!(facts, before);
+        facts.latest_authorization = None;
+        assert!(ready(&facts));
+    }
+
+    #[test]
     fn c2_resync_requires_moved_base_base_sensitive_criterion_clean_preview_and_authority() {
         let (git, source_commit, t0, t1) = target_history();
         let mut facts = resync_facts();
@@ -15848,6 +15896,42 @@ mod wp5_domain_rule_tests {
             action,
             NextAction::GitOperation(GitOperationIntent::Resync { .. })
         )));
+    }
+
+    #[test]
+    fn queued_child_checks_current_and_projected_positions_independently() {
+        let (git, _, _, tip) = target_history();
+        let mut facts = resync_facts();
+        facts.merge_queue.current_tip = tip.clone();
+        ship_candidate_with_gate_passes(&mut facts, &tip, None);
+        wp16_make_child_output_ready(&mut facts);
+        let parent = ClaimId::from("parent");
+        facts.spawn_record = Some(wp16_spawn_record(
+            &parent,
+            &ClaimId::from("parent+research"),
+            "research",
+        ));
+        facts.parent_declares_child_output = Some(true);
+        facts.merge_queue.position = Some(1);
+        facts.merge_queue.is_head = false;
+        facts.merge_queue.ahead = vec![ClaimId::from("first")];
+        let before = facts.clone();
+        assert_eq!(crate::child_claim::child_output_ready(&facts), None);
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("預期子 claim 等待合併");
+        };
+        assert_eq!(
+            step.trace.queue_event,
+            Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()))
+        );
+        assert!(step.actions().contains(&NextAction::Waiting(
+            WaitingCondition::ParentIntegration(parent)
+        )));
+        assert_eq!(facts, before);
+        facts.merge_queue.position = None;
+        facts.merge_queue.ahead.clear();
+        assert!(crate::child_claim::child_output_ready(&facts).is_some());
     }
 
     #[test]

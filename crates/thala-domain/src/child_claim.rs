@@ -424,6 +424,14 @@ pub fn effective_authorization(facts: &ClaimFacts) -> &Authorization {
 /// required_closing_operations ⊆ {CreateCandidateRef} 且其中要求者已在 c 上成功；c 為 Git candidate 時
 /// plan 要求且授權含 CreateCandidateRef、並有 live candidate ref。
 pub fn child_output_ready(facts: &ClaimFacts) -> Option<CandidateId> {
+    child_output_at_queue_position(facts, facts.merge_queue.position)
+}
+
+// 就緒判定只關心 child 是否仍在佇列。推導預演離隊時也必須保留當前的目標 commit。
+pub(crate) fn child_output_at_queue_position(
+    facts: &ClaimFacts,
+    position: Option<usize>,
+) -> Option<CandidateId> {
     facts.spawn_record.as_ref()?;
     let reconciled = crate::next_step::reconcile_from_facts(facts);
     let definitions = crate::next_step::check_definitions(facts, &reconciled, None);
@@ -449,7 +457,7 @@ pub fn child_output_ready(facts: &ClaimFacts) -> Option<CandidateId> {
         .jobs
         .iter()
         .any(|job| job.current && matches!(job.state, JobState::Ready | JobState::Launched(_)));
-    if busy || !reconciled.pending_git_ops.is_empty() || facts.merge_queue.position.is_some() {
+    if busy || !reconciled.pending_git_ops.is_empty() || position.is_some() {
         return None;
     }
     let required = &facts.plan.as_ref()?.required_closing_operations;

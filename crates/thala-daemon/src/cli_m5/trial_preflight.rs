@@ -26,6 +26,7 @@ use thala_domain::trial::{
     ReadinessCheckKind, ReadinessOutcomeKind, ReadinessView,
 };
 
+use super::harness_name;
 use super::trial::open_read;
 use super::trial_freeze::{follow_up_policy_violations, issue_registry_minimum};
 use crate::cli::CliError;
@@ -883,16 +884,6 @@ fn available_agent_models(discovery: &[DiscoveryRecord]) -> BTreeSet<AgentModel>
             })
         })
         .collect()
-}
-
-fn harness_name(harness: HarnessKind) -> &'static str {
-    match harness {
-        HarnessKind::Codex => "codex",
-        HarnessKind::Claude => "claude",
-        HarnessKind::Agy => "agy",
-        HarnessKind::Pi => "pi",
-        HarnessKind::Copilot => "copilot",
-    }
 }
 
 /// 缺口清單（空＝覆蓋完整）；可派 builder 或 reviewer 為空時回 None（無法判定，fail-closed）。

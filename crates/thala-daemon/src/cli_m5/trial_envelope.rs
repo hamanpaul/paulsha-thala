@@ -14,6 +14,8 @@
 //! `resume` 不接受修改凍結的參數；覆核凍結、span、狀態版本後，同交易重算用量並更新 span 與閘門。
 //! 錯誤回 `StoreError`（tick）或 `CliError`（命令）；退出碼對應由 CLI 決定。
 
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -33,6 +35,7 @@ use thala_domain::trial::{
 };
 use thala_store::connection::StoreError;
 
+use super::harness_name;
 use super::trial::{now_unix, open_write, refuse};
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
@@ -325,8 +328,7 @@ pub(crate) fn status(
         &rows,
         &active_span_label(&spans),
         &expand_control_reviews(&freeze, &samples).map_err(map_store)?,
-    )
-    .map_err(map_store)?;
+    );
     let (count, first, last): (u64, Option<u64>, Option<u64>) = connection.query_row(
         "SELECT count(*), min(g.opened_seq), max(coalesce(g.closed_seq,g.opened_seq)) FROM dispatch_gates g JOIN measurement_freezes f ON f.active=1
          WHERE g.origin='trial_envelope' AND g.reason='drain'
@@ -523,7 +525,7 @@ fn max_observed_bp_since_freeze(
     profile: Option<&str>,
     model: Option<&str>,
 ) -> Result<u32, StoreError> {
-    let tag = harness_tag(harness)?;
+    let tag = harness_name(harness);
     let max_bp: Option<u32> = conn.query_row(
         "SELECT MAX(o.trial_used_basis_points)
          FROM envelope_observations o
@@ -651,19 +653,21 @@ fn calculate_rows(
         .collect::<Result<Vec<_>, StoreError>>();
     let rates = rates?;
     // 歸屬失敗不得先寫暫停或觀測列。
-    let expanded = expand_control_reviews(freeze, control_samples)?;
-    let control_samples = expanded.as_slice();
-    validate_control_samples(&freeze.envelope.per_harness, control_samples)?;
+    let mut expanded = expand_control_reviews(freeze, control_samples)?;
+    validate_control_samples(&freeze.envelope.per_harness, &expanded)?;
     // 只在計量用副本填入預留上限；原樣本仍為 Unobservable，raw digest 與報表估計標記不變。
-    let estimated = estimate_control_samples(conn, freeze, control_samples)?;
-    let control_samples = estimated.as_slice();
+    estimate_control_samples(conn, freeze, &mut expanded)?;
+    let control_samples = expanded.as_slice();
     let usage = thala_store::facts::trial_job_usage_since_freeze(conn, &freeze.freeze_digest)?;
     let input =
         thala_domain::measurement::measurement_input(freeze).map_err(StoreError::InvalidData)?;
-    if usage.values().flatten().any(|record| {
-        record.agent_model != AgentModel::local_gate()
-            && !input.required_routes.contains(&record.agent_model)
-    }) {
+    let local_gate = AgentModel::local_gate();
+    let routes: BTreeSet<_> = input.required_routes.iter().collect();
+    if usage
+        .values()
+        .flatten()
+        .any(|record| record.agent_model != local_gate && !routes.contains(&record.agent_model))
+    {
         return Err(StoreError::InvalidData(
             "REFUSED：量測 job 超出凍結名單".into(),
         ));
@@ -677,44 +681,45 @@ fn calculate_rows(
             "REFUSED：NoCopilot 路由出現 Copilot 試跑 job 用量".into(),
         ));
     }
-    let builders_exhausted = all_frozen_builders_exhausted(freeze, account_exhausted)?;
-
-    let mut rows = Vec::with_capacity(freeze.envelope.per_harness.len());
-    for (row, rate) in freeze.envelope.per_harness.iter().zip(rates) {
-        let records = usage_records_for(&usage, row, &freeze.envelope.per_harness)?;
-        let measured: Vec<_> = records
-            .iter()
-            .map(|record| {
-                let mut record = (*record).clone();
-                if record.source == UsageSourceKind::Unobservable
-                    && !matches!(row.limit, EnvelopeLimitKind::Requests(_))
-                {
-                    let upper =
-                        reservation_units(conn, freeze, row, &record.job, &record.agent_model)?;
-                    record.input_tokens = upper.checked_mul(1_000).ok_or_else(|| {
-                        StoreError::InvalidData("REFUSED：預留 token 換算溢位".into())
-                    })?;
-                    record.output_tokens = 0;
-                    record.cache_read_tokens = 0;
-                    record.cache_write_tokens = 0;
-                    record.source = UsageSourceKind::HarnessEvents;
+    let envelope = &freeze.envelope.per_harness;
+    let builders_exhausted =
+        all_frozen_builders_exhausted(&input.builders, envelope, account_exhausted);
+    let mut rows = Vec::with_capacity(envelope.len());
+    if envelope.is_empty() {
+        return Ok(rows);
+    }
+    let indexed = index_trial_usage(&usage, envelope)?;
+    for (row, rate) in envelope.iter().zip(rates) {
+        // 只有需要以預留上限估算的列才複製。一般用量與共用列都借用原紀錄。
+        let mut estimates = Vec::new();
+        let mut records = Cow::Borrowed(row_usage(&indexed, row));
+        if !matches!(row.limit, EnvelopeLimitKind::Requests(_)) {
+            for (index, &record) in records.iter().enumerate() {
+                if record.source != UsageSourceKind::Unobservable {
+                    continue;
                 }
-                Ok(record)
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?;
-        let measured_refs: Vec<_> = measured.iter().collect();
-        let (mut thala_used, limit) = usage_and_limit(row, &measured_refs, 0)?;
-        let trial_estimated_jobs = if matches!(
-            row.limit,
-            EnvelopeLimitKind::KiloTokens(_) | EnvelopeLimitKind::WeeklyQuotaBasisPoints(_)
-        ) {
-            records
-                .iter()
-                .filter(|record| record.source == UsageSourceKind::Unobservable)
-                .count()
-        } else {
-            0
-        };
+                let upper = reservation_units(conn, freeze, row, &record.job, &record.agent_model)?;
+                let input_tokens = upper.checked_mul(1_000).ok_or_else(|| {
+                    StoreError::InvalidData("REFUSED：預留 token 換算溢位".into())
+                })?;
+                estimates.push((
+                    index,
+                    UsageRecord {
+                        input_tokens,
+                        output_tokens: 0,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        source: UsageSourceKind::HarnessEvents,
+                        ..record.clone()
+                    },
+                ));
+            }
+        }
+        for (index, estimate) in &estimates {
+            records.to_mut()[*index] = estimate;
+        }
+        let trial_estimated_jobs = estimates.len();
+        let (mut thala_used, limit) = usage_and_limit(row, &records, 0)?;
         // §9.6：Requests 以凍結後的試跑 job 數計，每 job 以預留上限（1 request）計，
         // 與 preflight 估算同口徑；已派出但未收取、沒有 usage 列的 job 也要計入。
         if matches!(row.limit, EnvelopeLimitKind::Requests(_)) {
@@ -734,7 +739,7 @@ fn calculate_rows(
         let (used, thala_used, control_used) = match rate {
             Some(rate) if row.model.is_none() => {
                 let (used, thala, control) =
-                    claude_model_units(&freeze.envelope, row, &measured_refs, control_samples)?;
+                    claude_model_units(&freeze.envelope, row, &records, control_samples)?;
                 (used.saturating_add(extra.div_ceil(rate)), thala, control)
             }
             Some(rate) => (
@@ -787,16 +792,14 @@ fn calculate_rows(
 /// reviewer-only 模型與 NoCopilot 的 Copilot 不算 builder；同模型的多個 profile 逐一覆核。
 /// 單點耗盡保留原始來源供選模降級，不轉成會關閉全域閘門的 account_exhausted 觀測。
 fn all_frozen_builders_exhausted(
-    freeze: &MeasurementFreezeRecord,
+    builders: &[AgentModel],
+    envelope: &[HarnessEnvelopeRecord],
     exhausted: &[(HarnessKind, Option<String>)],
-) -> Result<bool, StoreError> {
-    let (builders, _) = super::trial_preflight::route_roster(
-        thala_domain::measurement::measurement_input(freeze).map_err(StoreError::InvalidData)?,
-    );
-    for builder in &builders {
+) -> bool {
+    for builder in builders {
         let mut covered = false;
-        for row in &freeze.envelope.per_harness {
-            if harness_tag(row.harness)? != builder.harness
+        for row in envelope {
+            if harness_name(row.harness) != builder.harness
                 || row
                     .model
                     .as_ref()
@@ -809,7 +812,7 @@ fn all_frozen_builders_exhausted(
                 .iter()
                 .any(|(harness, profile)| *harness == row.harness && *profile == row.profile)
             {
-                return Ok(false);
+                return false;
             }
         }
         // 未列用量的訂閱候選仍須有自身帳號耗盡訊號。
@@ -817,14 +820,13 @@ fn all_frozen_builders_exhausted(
         if !covered
             && (builder.harness == "pi"
                 || !exhausted.iter().any(|(harness, profile)| {
-                    profile.is_none()
-                        && harness_tag(*harness).is_ok_and(|tag| tag == builder.harness)
+                    profile.is_none() && harness_name(*harness) == builder.harness
                 }))
         {
-            return Ok(false);
+            return false;
         }
     }
-    Ok(!builders.is_empty())
+    !builders.is_empty()
 }
 
 /// 只讀目錄下一層的 `*.json`（檔名排序）。解析失敗只報檔名。
@@ -893,7 +895,7 @@ fn validate_control_samples(
     {
         let mut matches = 0_usize;
         for row in rows {
-            if row_matches_sample(row, sample)? {
+            if row_matches_sample(row, sample) {
                 matches += 1;
             }
         }
@@ -913,10 +915,9 @@ fn validate_control_samples(
 fn estimate_control_samples(
     conn: &Connection,
     freeze: &MeasurementFreezeRecord,
-    samples: &[ControlSampleRecord],
-) -> Result<Vec<ControlSampleRecord>, StoreError> {
-    let mut estimated = samples.to_vec();
-    for sample in &mut estimated {
+    samples: &mut [ControlSampleRecord],
+) -> Result<(), StoreError> {
+    for sample in samples {
         if sample.arm != ArmKind::DirectSubagent
             || sample.usage_source != UsageSourceKind::Unobservable
         {
@@ -926,7 +927,7 @@ fn estimate_control_samples(
             .envelope
             .per_harness
             .iter()
-            .find(|row| row_matches_sample(row, sample).unwrap_or(false))
+            .find(|row| row_matches_sample(row, sample))
             .ok_or_else(|| StoreError::InvalidData("REFUSED：對照臂包絡列不存在".into()))?;
         let upper = paired_reserve_units(conn, freeze, row, sample)?;
         sample.input_tokens = match row.limit {
@@ -943,7 +944,7 @@ fn estimate_control_samples(
         }
         sample.usage_source = UsageSourceKind::HarnessEvents;
     }
-    Ok(estimated)
+    Ok(())
 }
 
 fn paired_reserve_units(
@@ -1057,7 +1058,7 @@ fn expand_control_reviews(
     freeze: &MeasurementFreezeRecord,
     samples: &[ControlSampleRecord],
 ) -> Result<Vec<ControlSampleRecord>, StoreError> {
-    let mut expanded = Vec::new();
+    let mut expanded = Vec::with_capacity(samples.len());
     for sample in samples {
         if !sample.evidence_contract_valid(&freeze.control_group_schema_revision) {
             return Err(StoreError::InvalidData(
@@ -1088,7 +1089,7 @@ fn control_used_for(
 ) -> Result<u64, StoreError> {
     let mut used = 0_u64;
     for sample in samples {
-        if sample.arm != ArmKind::DirectSubagent || !row_matches_sample(row, sample)? {
+        if sample.arm != ArmKind::DirectSubagent || !row_matches_sample(row, sample) {
             continue;
         }
         used = used.saturating_add(control_units(row, sample)?);
@@ -1097,17 +1098,12 @@ fn control_used_for(
 }
 
 /// harness 相符；列指定 model 時 model 也須相符。profile 不參與（樣本沒有該欄）。
-fn row_matches_sample(
-    row: &HarnessEnvelopeRecord,
-    sample: &ControlSampleRecord,
-) -> Result<bool, StoreError> {
-    if sample.agent_model.harness != harness_tag(row.harness)? {
-        return Ok(false);
-    }
-    Ok(match row.model.as_deref() {
-        Some(model) => sample.agent_model.model == model,
-        None => true,
-    })
+fn row_matches_sample(row: &HarnessEnvelopeRecord, sample: &ControlSampleRecord) -> bool {
+    sample.agent_model.harness == harness_name(row.harness)
+        && row
+            .model
+            .as_ref()
+            .map_or(true, |model| *model == sample.agent_model.model)
 }
 
 fn control_units(
@@ -1146,10 +1142,10 @@ fn format_status(
     rows: &[EnvelopeRowUsage],
     active: &str,
     samples: &[ControlSampleRecord],
-) -> Result<String, StoreError> {
+) -> String {
     let mut lines = Vec::with_capacity(rows.len().saturating_mul(3));
     for row in rows {
-        let harness = harness_tag(row.view.harness)?;
+        let harness = harness_name(row.view.harness);
         let profile = row.view.profile.as_deref().unwrap_or("-");
         lines.push(format!(
             "harness={harness} profile={profile} used_bp={} condition={} active_span={active}",
@@ -1185,7 +1181,7 @@ fn format_status(
         }
     }
     // 呼叫端 `writeln!` 會再補結尾換行；這裡不要多一個空白行。
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 
 fn active_span_label(spans: &[(String, SuspensionCauseKind, u64, Option<u64>)]) -> String {
@@ -1234,44 +1230,51 @@ fn map_store(error: StoreError) -> CliError {
     }
 }
 
-/// 試跑自身 usage 中屬於此包絡列（harness 與 api profile 相符；列指定 model 時也須相符）的紀錄。
-/// 任一筆 job 用量若對不到 `rows` 中的任何列（harness／profile／model）→ REFUSED，不靜默丟棄（審查 #6）。
-fn usage_records_for<'a>(
-    usage: &'a std::collections::BTreeMap<(String, Option<String>), Vec<UsageRecord>>,
-    row: &HarnessEnvelopeRecord,
-    rows: &[HarnessEnvelopeRecord],
-) -> Result<Vec<&'a UsageRecord>, StoreError> {
+type EnvelopeKey<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+type EnvelopeUsage<'r, 'u> = BTreeMap<EnvelopeKey<'r>, Vec<&'u UsageRecord>>;
+
+fn envelope_key(row: &HarnessEnvelopeRecord) -> EnvelopeKey<'_> {
+    (
+        harness_name(row.harness),
+        row.profile.as_deref(),
+        row.model.as_deref(),
+    )
+}
+
+/// 每輪依原順序核對全體 job。指定模型與共用包絡可同時命中，重複的包絡列共用同一份清單。
+fn index_trial_usage<'r, 'u: 'r>(
+    usage: &'u BTreeMap<(String, Option<String>), Vec<UsageRecord>>,
+    rows: &'r [HarnessEnvelopeRecord],
+) -> Result<EnvelopeUsage<'r, 'u>, StoreError> {
+    let mut indexed = EnvelopeUsage::new();
+    if usage.is_empty() {
+        return Ok(indexed);
+    }
+    for row in rows {
+        indexed.entry(envelope_key(row)).or_default();
+    }
+    let local_gate = AgentModel::local_gate();
     for ((harness, profile), records) in usage {
         for record in records {
-            // Local gates have the reserved local/gate identity and never invoke
-            // a metered harness. Their zero-valued Unobservable accounting row
-            // is bookkeeping, not trial usage; any nonzero or observed local
-            // gate usage remains invalid and fail-closed.
-            if record.agent_model == AgentModel::local_gate() {
-                if record.source == UsageSourceKind::Unobservable
-                    && record.input_tokens == 0
-                    && record.output_tokens == 0
-                    && record.cache_read_tokens == 0
-                    && record.cache_write_tokens == 0
-                {
-                    continue;
-                }
+            let local = record.agent_model == local_gate;
+            if local
+                && (record.source != UsageSourceKind::Unobservable
+                    || record.input_tokens != 0
+                    || record.output_tokens != 0
+                    || record.cache_read_tokens != 0
+                    || record.cache_write_tokens != 0)
+            {
                 return Err(StoreError::InvalidData(
                     "REFUSED：local gate 不得產生可計量的試跑用量".into(),
                 ));
             }
-            let mut attributed = false;
-            for candidate in rows {
-                let model_matches = match candidate.model.as_deref() {
-                    None => true,
-                    Some(model) => record.agent_model.model == model,
-                };
-                if harness_tag(candidate.harness)? == *harness
-                    && candidate.profile == *profile
-                    && model_matches
-                {
+            // local/gate 的零用量是記帳列，不要求有對應包絡。
+            let mut attributed = local;
+            for model in [None, Some(record.agent_model.model.as_str())] {
+                let key = (harness.as_str(), profile.as_deref(), model);
+                if let Some(bucket) = indexed.get_mut(&key) {
+                    bucket.push(record);
                     attributed = true;
-                    break;
                 }
             }
             if !attributed {
@@ -1282,16 +1285,25 @@ fn usage_records_for<'a>(
             }
         }
     }
-    let tag = harness_tag(row.harness)?;
-    Ok(usage
-        .iter()
-        .filter(|((harness, profile), _)| *harness == tag && *profile == row.profile)
-        .flat_map(|(_, records)| records.iter())
-        .filter(|record| match row.model.as_deref() {
-            None => true,
-            Some(model) => record.agent_model.model == model,
-        })
-        .collect())
+    Ok(indexed)
+}
+
+fn row_usage<'m, 'u>(
+    indexed: &'m EnvelopeUsage<'_, 'u>,
+    row: &'m HarnessEnvelopeRecord,
+) -> &'m [&'u UsageRecord] {
+    indexed.get(&envelope_key(row)).map_or(&[], Vec::as_slice)
+}
+
+#[cfg(test)]
+fn usage_records_for<'a>(
+    usage: &'a BTreeMap<(String, Option<String>), Vec<UsageRecord>>,
+    row: &HarnessEnvelopeRecord,
+    rows: &[HarnessEnvelopeRecord],
+) -> Result<Vec<&'a UsageRecord>, StoreError> {
+    Ok(index_trial_usage(usage, rows)?
+        .remove(&envelope_key(row))
+        .unwrap_or_default())
 }
 
 /// 凍結安裝後建立的該 harness job 數（含未收取者）；每 job 以預留上限 1 request 計。
@@ -1309,7 +1321,7 @@ fn frozen_job_requests(
         .map_err(StoreError::from)?;
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM jobs WHERE created_seq > ?1 AND agent_harness = ?2",
-        rusqlite::params![installed_seq, harness_tag(harness)?],
+        rusqlite::params![installed_seq, harness_name(harness)],
         |row| row.get(0),
     )?;
     Ok(count.max(0) as u64)
@@ -1375,10 +1387,21 @@ pub(super) fn claude_basis_rate(
     if row.harness != HarnessKind::Claude {
         return Err(missing());
     }
+    let rates = &envelope.claude_kilo_tokens_per_basis_point;
+    if let Some(name) = &row.model {
+        let key = AgentModel {
+            harness: "claude".into(),
+            model: name.clone(),
+        };
+        return rates
+            .get(&key)
+            .copied()
+            .filter(|rate| *rate != 0)
+            .ok_or_else(missing);
+    }
     let mut minimum = None;
-    for (model, rate) in &envelope.claude_kilo_tokens_per_basis_point {
-        if model.harness != "claude" || row.model.as_ref().is_some_and(|name| name != &model.model)
-        {
+    for (model, rate) in rates {
+        if model.harness != "claude" {
             continue;
         }
         if *rate == 0 {
@@ -1396,21 +1419,21 @@ fn claude_model_units(
     records: &[&UsageRecord],
     samples: &[ControlSampleRecord],
 ) -> Result<(u64, u64, u64), StoreError> {
-    let mut pools: std::collections::BTreeMap<AgentModel, (u64, u64)> = Default::default();
+    let mut pools: BTreeMap<&AgentModel, (u64, u64)> = BTreeMap::new();
     for record in records {
-        let pool = pools.entry(record.agent_model.clone()).or_default();
+        let pool = pools.entry(&record.agent_model).or_default();
         pool.0 = pool.0.saturating_add(trial_units(record)?);
     }
     for sample in samples {
-        if sample.arm == ArmKind::DirectSubagent && row_matches_sample(row, sample)? {
-            let pool = pools.entry(sample.agent_model.clone()).or_default();
+        if sample.arm == ArmKind::DirectSubagent && row_matches_sample(row, sample) {
+            let pool = pools.entry(&sample.agent_model).or_default();
             pool.1 = pool.1.saturating_add(control_units(row, sample)?);
         }
     }
     let (mut total, mut thala, mut control) = (0_u64, 0_u64, 0_u64);
     for (model, (trial_tokens, control_tokens)) in pools {
         let mut model_row = row.clone();
-        model_row.model = Some(model.model);
+        model_row.model = Some(model.model.clone());
         let rate = claude_basis_rate(envelope, &model_row)?;
         total = total.saturating_add(trial_tokens.saturating_add(control_tokens).div_ceil(rate));
         thala = thala.saturating_add(trial_tokens.div_ceil(rate));
@@ -1430,15 +1453,6 @@ fn basis_points(used: u64, limit: u64) -> Result<u32, StoreError> {
 
 /// `HarnessKind` 在 `job_usage.agent_harness` 的字面值（serde snake_case，與 `HarnessKind::as_str` 相同）。
 /// 無法得到字串 → 錯誤（不得回空字串，否則會靜默漏算用量）。
-fn harness_tag(harness: HarnessKind) -> Result<String, StoreError> {
-    match serde_json::to_value(harness)? {
-        serde_json::Value::String(tag) => Ok(tag),
-        other => Err(StoreError::InvalidData(format!(
-            "HarnessKind 序列化非字串：{other}"
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod usage_attribution_tests {
     use std::collections::BTreeMap;
@@ -1495,6 +1509,103 @@ mod usage_attribution_tests {
 
     fn is_refused(result: &Result<Vec<&UsageRecord>, StoreError>) -> bool {
         matches!(result, Err(StoreError::InvalidData(message)) if message.starts_with("REFUSED"))
+    }
+
+    #[test]
+    fn envelope_harness_names_match_serialized_tags() {
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Claude,
+            HarnessKind::Agy,
+            HarnessKind::Pi,
+            HarnessKind::Copilot,
+        ] {
+            assert_eq!(
+                serde_json::to_value(harness).unwrap(),
+                harness_name(harness)
+            );
+        }
+    }
+
+    #[test]
+    fn shared_and_repeated_rows_keep_original_order_within_profile() {
+        let rows = [
+            row(HarnessKind::Pi, None, Some("p")),
+            row(HarnessKind::Pi, Some("m1"), Some("p")),
+            row(HarnessKind::Pi, Some("m1"), Some("p")),
+            row(HarnessKind::Pi, None, None),
+        ];
+        let sample = |model, attempt| {
+            let mut usage = record("pi", model);
+            usage.job.attempt = attempt;
+            usage
+        };
+        let usage = usage_of(vec![
+            (("pi", Some("p")), sample("m1", 3)),
+            (("pi", None), sample("m1", 1)),
+            (("pi", Some("p")), sample("m2", 2)),
+            (("pi", Some("p")), sample("m1", 4)),
+        ]);
+        let indexed = index_trial_usage(&usage, &rows).unwrap();
+        let attempts = |row| {
+            row_usage(&indexed, row)
+                .iter()
+                .map(|record| record.job.attempt)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(attempts(&rows[0]), [3, 2, 4]);
+        assert_eq!(attempts(&rows[1]), [3, 4]);
+        assert_eq!(attempts(&rows[2]), [3, 4]);
+        assert_eq!(attempts(&rows[3]), [1]);
+    }
+
+    #[test]
+    fn first_invalid_usage_determines_refusal_before_row_selection() {
+        let rows = [row(HarnessKind::Pi, Some("m1"), None)];
+        let mut usage = usage_of(vec![
+            (("pi", None), record("pi", "other")),
+            (("pi", None), record("local", "gate")),
+        ]);
+        let refused = |usage: &BTreeMap<_, _>| match index_trial_usage(usage, &rows) {
+            Err(StoreError::InvalidData(reason)) => reason,
+            _ => panic!("未拒絕無效用量"),
+        };
+        assert!(refused(&usage).contains("無法歸屬"));
+        usage.values_mut().next().unwrap().reverse();
+        assert!(refused(&usage).contains("local gate"));
+    }
+
+    #[test]
+    fn weekly_rate_uses_exact_harness_and_model_or_the_minimum_for_shared_rows() {
+        let mut envelope = TrialEnvelopeRecord {
+            per_harness: vec![],
+            tokens_per_job_p90: None,
+            tokens_per_job_p90_by_route: None,
+            claude_kilo_tokens_per_basis_point: [
+                (record("claude", "m1").agent_model, 3),
+                (record("claude", "m2").agent_model, 7),
+                (record("pi", "m2").agent_model, 0),
+            ]
+            .into(),
+            per_claim_job_max: 24,
+            warn_basis_points: 8_000,
+            suspend_basis_points: 10_000,
+            max_consecutive_429: 6,
+            cooldown_secs: 300,
+            throttle_suspend_secs: 7_200,
+        };
+        let rate = |envelope: &TrialEnvelopeRecord, model: Option<&str>| {
+            claude_basis_rate(envelope, &row(HarnessKind::Claude, model, None))
+        };
+        assert_eq!(rate(&envelope, None).unwrap(), 3);
+        assert_eq!(rate(&envelope, Some("m2")).unwrap(), 7);
+        assert!(rate(&envelope, Some("unknown")).is_err());
+        envelope
+            .claude_kilo_tokens_per_basis_point
+            .insert(record("claude", "m1").agent_model, 0);
+        assert!(rate(&envelope, None).is_err());
+        assert!(rate(&envelope, Some("m1")).is_err());
+        assert_eq!(rate(&envelope, Some("m2")).unwrap(), 7);
     }
 
     #[test]

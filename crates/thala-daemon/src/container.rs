@@ -1963,6 +1963,16 @@ mod tests {
         let _serial = HELD_SOCKETS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 其他測試在 fork 到 exec 之間會繼承 socket，令關閉後立即綁回的檢查失準。
+        // 由同一支測試執行檔獨立跑這一例，不延長等待，也不重試綁定。
+        let thread = std::thread::current();
+        if crate::isolated::run_in_child(
+            thread.name().expect("測試案例名稱"),
+            "THALA_HELD_PROBE_CHILD",
+            false,
+        ) {
+            return;
+        }
         let closed = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
             .local_addr()

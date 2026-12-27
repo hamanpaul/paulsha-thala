@@ -1,6 +1,7 @@
 // Unit fixtures that touch process-wide state run alone in a test process. Environment access
 // belongs to test helpers, keeping daemon source subject to its normal environment-read lint.
-fn run_isolated(test: &str) -> bool {
+#[cfg(all(unix, feature = "test-support"))]
+pub(super) fn run_isolated(test: &str) -> bool {
     run_in_child(test, "THALA_FORGE_MAINTENANCE_CHILD", true)
 }
 

@@ -3328,20 +3328,9 @@ fn reviewer_evidence_for_current_criterion<'a>(
         return Vec::new();
     };
     let current_surfaces = CriterionSurfaces::new(facts, reconciled, &subject);
-    let pins = facts
-        .plan
-        .as_ref()
-        .map(|plan| {
-            plan.gate_pins
-                .iter()
-                .map(GatePin::identity)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
     reviewer_evidence_for_criterion(
         criterion,
         &current_surfaces,
-        &pins,
         facts.evidence.iter().filter(|item| {
             item.accepted
                 && item.criteria.contains(&criterion.id)
@@ -3397,11 +3386,19 @@ fn evaluate_criteria_with_diagnostics(
     // 依實際使用各計算一次，避免為每項標準重新計算整份 spec 的摘要。
     let mut candidate_surfaces = None;
     let mut ship_surfaces = None;
-    let pins = plan
-        .gate_pins
-        .iter()
-        .map(GatePin::identity)
-        .collect::<Vec<_>>();
+    // 只有 gate 的 evidence 會問 pin。保留每一對名稱與 identity，重複釘選也比照原來的 any。
+    let pins = OnceCell::new();
+    let pins = || {
+        pins.get_or_init(|| {
+            let mut pairs = plan
+                .gate_pins
+                .iter()
+                .map(|pin| (pin.identity(), &pin.gate))
+                .collect::<Vec<_>>();
+            pairs.sort_unstable();
+            pairs
+        })
+    };
     let accepted = accepted_by_criterion(facts);
     let mut evaluations = Vec::with_capacity(facts.spec.acceptance_criteria.len());
     for criterion in &facts.spec.acceptance_criteria {
@@ -3451,7 +3448,6 @@ fn evaluate_criteria_with_diagnostics(
         let mut applicable = reviewer_evidence_for_criterion(
             criterion,
             current_surfaces,
-            &pins,
             seen_evidence.iter().copied(),
         );
         // 審查已按原順序篩選。診斷仍依時間順序核對，沿用 ID 相同即視為已納入的規則。
@@ -3465,18 +3461,15 @@ fn evaluate_criteria_with_diagnostics(
             if reviewer_ids.contains(&evidence.id) {
                 continue;
             }
-            let applicability = evidence_applicability(
+            let applicability = crate::evidence::evidence_applicability_with_pins(
                 evidence,
                 current_surfaces.applicability_subject(evidence),
                 &current_surfaces.current,
-                &pins,
+                |id| pins().binary_search_by_key(id, |pair| pair.0).is_ok(),
             );
             let contract_matches = match (&criterion.verification, evidence.producer) {
                 (VerificationKind::MachineGate { gate }, EvidenceProducer::Gate { identity }) => {
-                    plan.gate_pins
-                        .iter()
-                        .zip(&pins)
-                        .any(|(pin, key)| &pin.gate == gate && *key == identity)
+                    pins().binary_search(&(identity, gate)).is_ok()
                 }
                 _ => false,
             };
@@ -3618,7 +3611,6 @@ fn latest_reviewer_evidence_by_identity<'a>(
 fn reviewer_evidence_for_criterion<'a>(
     criterion: &crate::spec::AcceptanceCriterion,
     surfaces: &CriterionSurfaces<'a>,
-    pins: &[GateIdentity],
     evidence: impl Iterator<Item = &'a Evidence>,
 ) -> Vec<&'a Evidence> {
     let VerificationKind::Review { independence } = &criterion.verification else {
@@ -3630,7 +3622,8 @@ fn reviewer_evidence_for_criterion<'a>(
                 return false;
             }
             let subject = surfaces.applicability_subject(evidence);
-            evidence_applicability(evidence, subject, &surfaces.current, pins)
+            // 已篩成 reviewer，適用性不讀取 gate 的 pin。
+            evidence_applicability(evidence, subject, &surfaces.current, &[])
                 == Applicability::Applicable
                 && review_is_independent(surfaces.facts, subject, evidence, *independence)
         })
@@ -3911,16 +3904,8 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                                 .iter()
                                 .any(|job| job.r#ref == evidence.origin && job.stage == stage.id)
                             && (mapped.is_empty() || mapped.is_subset(&evidence.criteria))
-                            && evidence_applicability(
-                                evidence,
-                                &subject,
-                                &surfaces,
-                                &plan
-                                    .gate_pins
-                                    .iter()
-                                    .map(GatePin::identity)
-                                    .collect::<Vec<_>>(),
-                            ) == Applicability::Applicable
+                            && evidence_applicability(evidence, &subject, &surfaces, &[])
+                                == Applicability::Applicable
                     })
                 })
             });
@@ -4331,7 +4316,7 @@ fn gate_change_needs_approval<'a>(
     criterion: &crate::spec::AcceptanceCriterion,
     integration: bool,
     surfaces: &mut Option<CriterionSurfaces<'a>>,
-    pins: &[GateIdentity],
+    pins: &mut Option<BTreeMap<&'a crate::ids::GateId, GateIdentity>>,
     accepted: &[&Evidence],
 ) -> Option<(crate::ids::GateId, CandidateId)> {
     let VerificationKind::MachineGate { gate } = &criterion.verification else {
@@ -4343,13 +4328,16 @@ fn gate_change_needs_approval<'a>(
         EvidenceSubject::Candidate(reconciled.current_source.as_ref()?.clone())
     };
     let candidate = subject_source_candidate(facts, &subject)?;
-    let (_, &identity) = facts
-        .plan
-        .as_ref()?
-        .gate_pins
-        .iter()
-        .zip(pins)
-        .find(|(pin, _)| &pin.gate == gate)?;
+    let plan = facts.plan.as_ref()?;
+    // 核准沿用同名的第一個 pin，與驗收比對所有 pin 的規則不同。
+    let pins = pins.get_or_insert_with(|| {
+        let mut by_gate = BTreeMap::new();
+        for pin in &plan.gate_pins {
+            by_gate.entry(&pin.gate).or_insert_with(|| pin.identity());
+        }
+        by_gate
+    });
+    let &identity = pins.get(gate)?;
     let touched = accepted.iter().copied().any(|evidence| {
         if evidence.producer != (EvidenceProducer::Gate { identity }) {
             return false;
@@ -4360,7 +4348,7 @@ fn gate_change_needs_approval<'a>(
             evidence,
             surfaces.applicability_subject(evidence),
             &surfaces.current,
-            pins,
+            &[identity],
         ) == Applicability::Applicable
             && gate_implementation_diagnostic_for(facts, &evidence.subject, evidence, &subject)
                 .is_some()
@@ -4746,19 +4734,13 @@ fn find_producers_inner(
         } else {
             &mut candidate_surfaces
         };
-        let pins = pins.get_or_insert_with(|| {
-            plan.gate_pins
-                .iter()
-                .map(GatePin::identity)
-                .collect::<Vec<_>>()
-        });
         if let Some((gate, candidate)) = gate_change_needs_approval(
             facts,
             reconciled,
             criterion,
             integration,
             surfaces,
-            pins,
+            &mut pins,
             evidence,
         ) {
             producers.push(Producer::Ask(Question::ApproveGateChange {
@@ -11866,6 +11848,51 @@ mod wp5_domain_rule_tests {
             Some(&second_ship.id),
             "a multi-generation conflict must resume at the nearest unresolved parent ship"
         );
+    }
+
+    #[test]
+    fn criterion_accepts_any_pinned_revision_but_distinguishes_gate_mismatches() {
+        let mut facts = development_candidate();
+        let evaluate = |facts: &ClaimFacts| {
+            evaluate_criteria_with_diagnostics(
+                facts,
+                &reconcile_from_facts(facts),
+                &definitions_ok(),
+            )
+        };
+        let expected = evaluate(&facts);
+        assert!(expected.1.is_empty());
+        let pins = &mut facts.plan.as_mut().unwrap().gate_pins;
+        let mut alternate = pins
+            .iter()
+            .find(|pin| pin.gate == GateId::from("unit"))
+            .unwrap()
+            .clone();
+        alternate.revision.0 += 1;
+        pins.insert(0, alternate.clone());
+        assert_eq!(evaluate(&facts), expected);
+
+        let id = facts.evidence[0].id.clone();
+        alternate.gate = GateId::from("another");
+        let identity = alternate.identity();
+        facts.evidence[0].producer = EvidenceProducer::Gate { identity };
+        let reason = |facts: &ClaimFacts| {
+            evaluate(facts)
+                .1
+                .into_iter()
+                .find_map(|diagnostic| match diagnostic {
+                    Diagnostic::NonApplicableEvidence { evidence, reason } if evidence == id => {
+                        Some(reason)
+                    }
+                    _ => None,
+                })
+        };
+        assert_eq!(
+            reason(&facts),
+            Some(NotApplicableReason::GateNotPinned(identity))
+        );
+        facts.plan.as_mut().unwrap().gate_pins.push(alternate);
+        assert_eq!(reason(&facts), Some(NotApplicableReason::SubjectMismatch));
     }
 
     #[test]

@@ -737,10 +737,14 @@ pub struct NonEmptyString(String);
 
 impl NonEmptyString {
     pub fn new(value: &str) -> Result<Self, DomainError> {
-        if value.trim().is_empty() {
+        Self::from_text(value)
+    }
+
+    fn from_text(value: impl AsRef<str> + Into<String>) -> Result<Self, DomainError> {
+        if value.as_ref().trim().is_empty() {
             return Err(DomainError::EmptyString);
         }
-        Ok(Self(value.to_owned()))
+        Ok(Self(value.into()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -753,8 +757,7 @@ impl<'de> Deserialize<'de> for NonEmptyString {
     where
         D: serde::Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
-        Self::new(&value).map_err(D::Error::custom)
+        Self::from_text(String::deserialize(deserializer)?).map_err(D::Error::custom)
     }
 }
 
@@ -824,6 +827,24 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<NonEmptyString>("\"reason\"").unwrap(),
             NonEmptyString::new("reason").unwrap()
+        );
+    }
+
+    #[test]
+    fn decoded_reason_keeps_its_storage_and_whitespace() {
+        use serde::de::value::{Error, StringDeserializer};
+
+        let raw = "\u{3000}\t 結案\n\0 ";
+        let owned = raw.to_owned();
+        let original = owned.as_ptr();
+        let reason = NonEmptyString::deserialize(StringDeserializer::<Error>::new(owned)).unwrap();
+        assert_eq!(reason.as_str(), raw);
+        assert_eq!(reason.as_str().as_ptr(), original);
+        let blank = "\u{3000}\t\n";
+        let error = serde_json::from_value::<NonEmptyString>(blank.into()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            NonEmptyString::new(blank).unwrap_err().to_string()
         );
     }
 

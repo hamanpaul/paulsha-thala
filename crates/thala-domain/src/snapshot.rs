@@ -1,3 +1,4 @@
+use crate::agent::DiscoveryRecord;
 use crate::authorization::AgentModel;
 use crate::digest::{append_canonical_json, Digest};
 use crate::ids::{CommitId, DomainError, Seq, SnapshotId};
@@ -94,6 +95,47 @@ impl<'de> Deserialize<'de> for Snapshot {
     }
 }
 
+// 這兩種紀錄的欄位名皆為 ASCII，巢狀物件只有已依鍵名排序的 AgentModel。
+// 完整解構使增減欄位時編譯器能提醒這裡同步更新。選填欄位沿用 serde 的省略條件。
+macro_rules! sorted_fields {
+    ($out:expr, $value:expr, $ty:ident { $first:ident, $($field:ident $(if $cond:ident)?),+ $(,)? }) => {{
+        let $ty { $first, $($field),+ } = $value;
+        let out = &mut *$out;
+        out.extend_from_slice(concat!("{\"", stringify!($first), "\":").as_bytes());
+        serde_json::to_writer(&mut *out, $first).expect("欄位可序列化");
+        $(sorted_fields!(@field out, $field $(if $cond)?);)+
+        out.push(b'}');
+    }};
+    (@field $out:ident, $field:ident if $cond:ident) => {
+        if $field.$cond() {
+            sorted_fields!(@field $out, $field);
+        }
+    };
+    (@field $out:ident, $field:ident) => {
+        $out.extend_from_slice(concat!(",\"", stringify!($field), "\":").as_bytes());
+        serde_json::to_writer(&mut *$out, $field).expect("欄位可序列化");
+    };
+}
+
+fn append_quota(bytes: &mut Vec<u8>, value: &SubscriptionAvailability) {
+    bytes.extend_from_slice(br#"{"quota":"#);
+    sorted_fields!(bytes, value, SubscriptionAvailability {
+        agent_model, cli_present, credential_ok, five_hour_exhausted,
+        five_hour_observed_unix if is_some, five_hour_reset_unix if is_some,
+        observed_unix if is_some, rate_limited_retry_after_secs, subscription,
+        valid_until_unix if is_some, weekly_observed_unix if is_some,
+        weekly_remaining_pct, weekly_reset_unix if is_some,
+    });
+    bytes.push(b'}');
+}
+
+fn append_discovery(bytes: &mut Vec<u8>, value: &DiscoveryRecord) {
+    sorted_fields!(bytes, value, DiscoveryRecord {
+        available_models, cli_present, harness, login, login_failure_valid_until_unix if is_some,
+        observed_unix, quota_readable, signals, skill_support, unavailable_reason if is_some, version,
+    });
+}
+
 impl SnapshotBody {
     pub fn validate_kind(&self, kind: SnapshotKind) -> Result<(), DomainError> {
         let expected = match self {
@@ -120,7 +162,9 @@ impl SnapshotBody {
 
     fn append_canonical(&self, bytes: &mut Vec<u8>) {
         // available 中每個 AgentModel 的欄位順序已符合 JSON 鍵序，逐項轉為物件再排序會放大暫存。
-        if let SnapshotBody::AgentCapability {
+        if let SnapshotBody::Quota(row) = self {
+            append_quota(bytes, row);
+        } else if let SnapshotBody::AgentCapability {
             available,
             discovered,
         } = self
@@ -129,7 +173,14 @@ impl SnapshotBody {
             serde_json::to_writer(&mut *bytes, available).expect("模型可序列化");
             if !discovered.is_empty() {
                 bytes.extend_from_slice(br#","discovered":"#);
-                append_canonical_json(bytes, discovered);
+                bytes.push(b'[');
+                for (index, record) in discovered.iter().enumerate() {
+                    if index != 0 {
+                        bytes.push(b',');
+                    }
+                    append_discovery(bytes, record);
+                }
+                bytes.push(b']');
             }
             bytes.extend_from_slice(b"}}");
         } else {
@@ -304,6 +355,70 @@ mod tests {
             assert_eq!(actual, digest);
             assert_eq!(snapshot.body.body_digest(), digest);
         }
+    }
+
+    #[test]
+    fn runtime_snapshot_bytes_keep_optional_fields_nulls_and_escaping() {
+        use crate::agent::{
+            DiscoverySignalKind, HarnessKind, LoginState, SkillSupport, UnavailableReasonKind,
+        };
+
+        fn check(body: SnapshotBody) {
+            let mut actual = b"prefix,".to_vec();
+            body.append_canonical(&mut actual);
+            let mut expected = b"prefix,".to_vec();
+            expected.extend(crate::digest::canonical_json(&body));
+            assert_eq!(actual, expected);
+            assert_eq!(body.body_digest(), Digest::of(&body));
+        }
+
+        // 兩個 None 仍須寫成 null，另外六個 None 要省略。逐一核對全部組合。
+        for mask in 0..=u8::MAX {
+            let present = |bit: u8| mask & (1 << bit) != 0;
+            check(SnapshotBody::Quota(SubscriptionAvailability {
+                subscription: "\0台灣\r\n\"\\".into(),
+                agent_model: AgentModel {
+                    harness: "測試\n".into(),
+                    model: "m\\\"".into(),
+                },
+                weekly_remaining_pct: present(0).then_some(u8::MAX),
+                five_hour_exhausted: present(1),
+                rate_limited_retry_after_secs: present(1).then_some(u64::MAX),
+                credential_ok: present(2),
+                cli_present: present(3),
+                weekly_reset_unix: present(2).then_some(0),
+                five_hour_reset_unix: present(3).then_some(1),
+                observed_unix: present(4).then_some(2),
+                valid_until_unix: present(5).then_some(3),
+                weekly_observed_unix: present(6).then_some(4),
+                five_hour_observed_unix: present(7).then_some(5),
+            }));
+        }
+
+        let discovered = (0..8)
+            .map(|mask| DiscoveryRecord {
+                harness: HarnessKind::Agy,
+                cli_present: true,
+                version: (mask & 1 != 0).then(|| "v\t1".into()),
+                available_models: vec!["一".into(), "測試\u{1f}\\\"".into()],
+                login: LoginState::LoggedOut,
+                quota_readable: false,
+                skill_support: SkillSupport::Unsupported,
+                signals: [
+                    DiscoverySignalKind::CliVersion,
+                    DiscoverySignalKind::LoginStatus,
+                ]
+                .into_iter()
+                .collect(),
+                observed_unix: u64::MAX,
+                login_failure_valid_until_unix: (mask & 2 != 0).then_some(0),
+                unavailable_reason: (mask & 4 != 0).then_some(UnavailableReasonKind::LoginRequired),
+            })
+            .collect();
+        check(SnapshotBody::AgentCapability {
+            available: vec![],
+            discovered,
+        });
     }
 
     proptest::proptest! {

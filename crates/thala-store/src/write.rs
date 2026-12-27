@@ -2970,63 +2970,7 @@ fn validate_plan_for_adoption_tx(
             return Err(StoreError::InvalidData(format!("plan 無效：{errors:?}")))
         }
     }
-    let mut statement = tx.prepare(
-        "SELECT gate_id, revision, how_to_execute, required_environment, evidence_surfaces_json, ship_required, implementation_paths_json, source_commit, content_digest, created_seq FROM gates ORDER BY gate_id, revision",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, u32>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, String>(7)?,
-            row.get::<_, String>(8)?,
-            row.get::<_, i64>(9)?,
-        ))
-    })?;
-    let records = rows
-        .map(|row| {
-            let (
-                id,
-                revision,
-                how_to_execute,
-                required_environment,
-                surfaces,
-                ship_required,
-                paths,
-                source_commit,
-                digest,
-                created_seq,
-            ) = row?;
-            let gate = thala_domain::gate::Gate {
-                id: thala_domain::ids::GateId::from(id),
-                revision: thala_domain::ids::GateRevision(revision),
-                how_to_execute,
-                required_environment,
-                evidence_surfaces: serde_json::from_str(&surfaces)?,
-                ship_required: ship_required != 0,
-                implementation_paths: serde_json::from_str(&paths)?,
-            };
-            Ok::<_, StoreError>(GateRecord {
-                gate,
-                source_commit: CommitId::from(source_commit),
-                content_digest: serde_json::from_str(&format!("\"{digest}\""))?,
-                created_seq: Seq(u64::try_from(created_seq)
-                    .map_err(|_| StoreError::InvalidData("gate created_seq 為負值".into()))?),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let gates = records
-        .iter()
-        .map(|record| record.gate.clone())
-        .collect::<Vec<_>>();
-    let sources = records
-        .iter()
-        .map(|record| (record.gate.identity(), record.source_commit.clone()))
-        .collect::<BTreeMap<_, _>>();
+    let (gates, sources) = crate::facts::load_plan_gates(tx)?;
     let skill_digest: Option<String> = tx
         .query_row(
             "SELECT s.body_digest FROM snapshots s

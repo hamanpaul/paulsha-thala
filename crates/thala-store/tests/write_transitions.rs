@@ -542,6 +542,41 @@ fn adopt_plan_rejects_unpinned_ship_gate() {
 }
 
 #[test]
+fn plan_adoption_checks_gate_digest_encoding_before_sequence() {
+    let (connection, facts) = seeded_facts();
+    let plan = facts.plan.as_ref().unwrap();
+    let decision = plan_adoption_decision(&facts.claim.id, plan, "plan-gate-errors", None, 1_000);
+    thala_store::write::insert_decision(&connection, &decision).unwrap();
+    let adopt = || {
+        thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &decision.id, &|_| {
+            false
+        })
+    };
+    connection
+        .execute_batch(
+            "CREATE TEMP TABLE gates AS SELECT * FROM main.gates;
+         UPDATE gates SET created_seq = -1, content_digest = 'bad';",
+        )
+        .unwrap();
+    assert!(matches!(adopt(), Err(StoreError::Json(_))));
+    connection
+        .execute_batch(
+            "UPDATE gates SET content_digest = (SELECT content_digest FROM main.gates LIMIT 1)",
+        )
+        .unwrap();
+    assert!(matches!(
+        adopt(),
+        Err(StoreError::InvalidData(message)) if message == "gate created_seq 為負值"
+    ));
+    connection.execute_batch("DROP TABLE temp.gates").unwrap();
+    assert!(matches!(
+        adopt(),
+        Err(StoreError::InvalidData(message)) if message.contains("GateSourceNotOnTarget")
+    ));
+    assert_plan_revision_remains_unadopted(&connection, plan);
+}
+
+#[test]
 fn adopt_plan_rejects_gate_source_not_on_target() {
     let (connection, facts) = seeded_facts();
     let plan = facts.plan.as_ref().unwrap();

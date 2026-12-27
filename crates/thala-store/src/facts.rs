@@ -19,7 +19,7 @@ use thala_domain::evidence::{
     Provenance,
 };
 use thala_domain::facts::{ChildClaimFact, ClaimFacts};
-use thala_domain::gate::{Gate, GateRecord};
+use thala_domain::gate::{Gate, GateIdentity, GateRecord};
 use thala_domain::git_operation::{
     ExpectedResult, GitOperation, GitOperationKind, GitOperationResult, MergeReceipt,
 };
@@ -2998,6 +2998,56 @@ fn visit_gate_records(
     connection: &Connection,
     visit: &mut dyn FnMut(GateRecord),
 ) -> Result<(), StoreError> {
+    visit_gate_rows(
+        connection,
+        &mut |gate, source_commit, content_digest, created_seq| {
+            gate.validate()
+                .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+            let content_digest = digest(content_digest)?;
+            if Digest::of(&gate) != content_digest {
+                return Err(StoreError::InvalidData(format!(
+                    "gate {}@{} content_digest 不一致",
+                    gate.id, gate.revision.0
+                )));
+            }
+            visit(GateRecord {
+                gate,
+                source_commit,
+                content_digest,
+                created_seq: seq(created_seq)?,
+            });
+            Ok(())
+        },
+    )
+}
+
+// plan 採用只解碼摘要和核對序號，保留與載入 claim 不同的檢查和錯誤。
+pub(crate) fn load_plan_gates(
+    connection: &Connection,
+) -> Result<(Vec<Gate>, BTreeMap<GateIdentity, CommitId>), StoreError> {
+    let mut gates = Vec::new();
+    let mut sources = BTreeMap::new();
+    visit_gate_rows(
+        connection,
+        &mut |gate, source, content_digest, created_seq| {
+            digest(content_digest)?;
+            if created_seq < 0 {
+                return Err(StoreError::InvalidData("gate created_seq 為負值".into()));
+            }
+            sources.insert(gate.identity(), source);
+            gates.push(gate);
+            Ok(())
+        },
+    )?;
+    Ok((gates, sources))
+}
+
+type VisitGateRow<'a> = dyn FnMut(Gate, CommitId, &str, i64) -> Result<(), StoreError> + 'a;
+
+fn visit_gate_rows(
+    connection: &Connection,
+    visit: &mut VisitGateRow<'_>,
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT gate_id, revision, how_to_execute, required_environment, evidence_surfaces_json,
                 ship_required, implementation_paths_json, source_commit, content_digest, created_seq
@@ -3024,21 +3074,12 @@ fn visit_gate_records(
             ship_required: ship_required != 0,
             implementation_paths: decode(&paths)?,
         };
-        gate.validate()
-            .map_err(|error| StoreError::InvalidData(error.to_string()))?;
-        let content_digest = digest(&content_digest)?;
-        if Digest::of(&gate) != content_digest {
-            return Err(StoreError::InvalidData(format!(
-                "gate {}@{} content_digest 不一致",
-                gate.id, gate.revision.0
-            )));
-        }
-        visit(GateRecord {
+        visit(
             gate,
-            source_commit: CommitId::from(source_commit),
-            content_digest,
-            created_seq: seq(created_seq)?,
-        });
+            CommitId::from(source_commit),
+            &content_digest,
+            created_seq,
+        )?;
     }
     Ok(())
 }

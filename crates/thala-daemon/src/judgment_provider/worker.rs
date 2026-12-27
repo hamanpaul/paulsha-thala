@@ -611,6 +611,47 @@ fn expiry_record(table: &ProviderTable, provider_id: &str) -> JudgmentProviderRe
     }
 }
 
+// 同一輪兩次讀取無路由輸入，中間只讀取呼叫和其他 provider 的紀錄。
+// data_version 僅能在同一連線、沒有自身寫入時偵測其他連線的提交。
+fn input_version(connection: &rusqlite::Connection) -> Option<i64> {
+    connection
+        .pragma_query_value(Some(rusqlite::MAIN_DB), "data_version", |r| r.get(0))
+        .ok()
+}
+
+// 從第一輪的查詢擷取版本。若沒有讀取交易、可讀未提交資料、
+// 暫存物件可能遮蔽主表或另有附加資料庫，保留第二次核對。
+fn initial_version(connection: &rusqlite::Connection) -> Option<i64> {
+    if connection.transaction_state(Some(rusqlite::MAIN_DB)).ok()?
+        != rusqlite::TransactionState::Read
+        || connection
+            .pragma_query_value(None, "read_uncommitted", |r| r.get::<_, bool>(0))
+            .ok()?
+    {
+        return None;
+    }
+    let mut dbs = connection.prepare_cached("PRAGMA database_list").ok()?;
+    let mut rows = dbs.query([]).ok()?;
+    if rows.next().ok()??.get_ref(1).ok()?.as_str().ok()? != "main" {
+        return None;
+    }
+    if let Some(row) = rows.next().ok()? {
+        if row.get_ref(1).ok()?.as_str().ok()? != "temp"
+            || rows.next().ok()?.is_some()
+            || connection
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE type <> 'trigger')",
+                )
+                .ok()?
+                .query_row([], |r| r.get::<_, bool>(0))
+                .ok()?
+        {
+            return None;
+        }
+    }
+    input_version(connection)
+}
+
 /// `shadow_routes` 沒有路由的決策點：輸入永遠不會被呼叫，只在逾 deadline 時以 Expired 收尾
 /// （deferral＝`Disabled`），讓 T4 的 `pending_results` 歸零。未逾期者不動。
 fn expire_unrouted_inputs(
@@ -627,12 +668,19 @@ fn expire_unrouted_inputs(
             "無法讀取未收斂的判斷輸入",
         )
     };
+    let mut initial = None;
+    let mut checked = 0_u64;
     let mut inputs = Vec::new();
     if facts::visit_unconverged_shadow_inputs(
         connection,
         UNROUTED_PROVIDER_ID,
         u32::MAX,
         &mut |input| {
+            // 小批次直接核對兩次，省去查詢連線狀態的成本。
+            checked += 1;
+            if checked == 32 {
+                initial = initial_version(connection);
+            }
             if !table.routes.contains_key(&input.request.point)
                 && (now / 1_000).saturating_sub(input.recorded_unix) >= env.result_deadline_secs
             {
@@ -660,6 +708,11 @@ fn expire_unrouted_inputs(
         )];
     }
     for provider_id in provider_ids {
+        if provider_id == UNROUTED_PROVIDER_ID
+            && initial.is_some_and(|v| input_version(connection) == Some(v))
+        {
+            continue;
+        }
         let mut pending = BTreeSet::new();
         if facts::visit_unconverged_shadow_inputs(
             connection,
@@ -4504,5 +4557,102 @@ mod tests {
 
         // The listener has no shutdown hook; detach its test-only serving thread.
         drop(proxy_thread);
+    }
+
+    #[test]
+    fn unrouted_version_tracks_the_open_snapshot_and_other_commits() {
+        let (dir, connection, facts) = worker_store();
+        let writer = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+        record_sizing_input(&connection, &facts, 0, serde_json::json!({}), None);
+        assert_eq!(super::initial_version(&connection), None);
+        let mut version = None;
+        thala_store::facts::visit_unconverged_shadow_inputs(
+            &connection,
+            super::UNROUTED_PROVIDER_ID,
+            u32::MAX,
+            &mut |_| {
+                assert_eq!(version, None);
+                let first = super::initial_version(&connection).expect("第一輪持有唯讀交易");
+                record_sizing_input(&writer, &facts, 1, serde_json::json!({}), None);
+                version = Some(first);
+                assert_eq!(super::input_version(&connection), version);
+            },
+        )
+        .unwrap();
+        assert!(version.is_some());
+        assert_ne!(super::input_version(&connection), version);
+        assert_eq!(store_count(&connection, "judgment_shadow_inputs"), 2);
+    }
+
+    #[test]
+    fn unrouted_version_rejects_ambiguous_reads() {
+        let (_dir, connection, facts) = worker_store();
+        record_sizing_input(&connection, &facts, 0, serde_json::json!({}), None);
+        let check = || {
+            let mut result = None;
+            thala_store::facts::visit_unconverged_shadow_inputs(
+                &connection,
+                super::UNROUTED_PROVIDER_ID,
+                u32::MAX,
+                &mut |_| result = Some(super::initial_version(&connection)),
+            )
+            .unwrap();
+            result.expect("已檢查第一筆輸入")
+        };
+        assert!(check().is_some());
+        connection
+            .execute_batch("PRAGMA read_uncommitted=ON")
+            .unwrap();
+        assert!(check().is_none());
+        connection
+            .execute_batch("PRAGMA read_uncommitted=OFF; ATTACH ':memory:' AS other")
+            .unwrap();
+        assert!(check().is_none());
+        connection
+            .execute_batch("DETACH other; CREATE TEMP TABLE local_copy(value)")
+            .unwrap();
+        assert!(check().is_none());
+    }
+
+    #[test]
+    fn unrouted_expiry_preserves_other_results_in_large_batches() {
+        let (_dir, connection, facts) = worker_store();
+        let record = provider_record(1_000);
+        let now = now_unix_ms();
+        let mut expected = Vec::new();
+        for index in 0..36 {
+            let id = record_sizing_input(&connection, &facts, index, serde_json::json!({}), None);
+            if index % 9 == 0 {
+                expected.push(id);
+            } else {
+                let call = super::terminal_call(
+                    &record,
+                    &id,
+                    JudgmentCallOutcomeKind::Unavailable,
+                    1,
+                    now,
+                );
+                let result = super::unavailable_result(&id, &record, now / 1_000);
+                thala_store::write::record_judgment_shadow_result(&connection, &call, &result)
+                    .unwrap();
+            }
+        }
+        let mut state = WorkerState::default();
+        let env = worker_env(now + 20_000_000, BTreeSet::new(), scan_context());
+        for _ in 0..2 {
+            assert!(worker_tick(&connection, &empty_table(), &[], &mut state, &env).is_empty());
+        }
+        let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+        assert_eq!(calls.len(), 36);
+        let expired = calls
+            .iter()
+            .filter(|c| c.provider_id == super::UNROUTED_PROVIDER_ID)
+            .map(|c| {
+                assert_eq!(c.outcome, JudgmentCallOutcomeKind::Expired);
+                assert_eq!(c.deferral, Some(JudgmentCallDeferralReason::Disabled));
+                c.shadow.clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(expired, expected);
     }
 }

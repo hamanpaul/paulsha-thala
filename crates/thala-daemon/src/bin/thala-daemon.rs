@@ -1010,11 +1010,9 @@ fn notify_core_shutdown(
     }
     let mut announced = false;
     loop {
-        let probe = open_core_lock_file(config, trust)?;
-        if try_lock(&probe)? {
+        if probe_core_lock(open_core_lock_file(config, trust)?)? {
             return Ok(());
         }
-        drop(probe);
         if !announced {
             eprintln!(
                 "{} info Core lock held at shutdown; waiting for the Core to release it",
@@ -2964,6 +2962,18 @@ fn note_core_lock_available(previous: &mut Option<CoreLockObservation>) {
     }
 }
 
+// 並行 fork 可能暫時保留同一個開檔描述。探測成功後立即解鎖，避免讓
+// 新啟動的 Core 等到其他子程序 exec。daemon.lock 與 runtime.lock 仍持有到程序退出。
+#[allow(clippy::incompatible_msrv)] // 同 try_lock，使用 Rust 1.89 的標準檔案鎖。
+fn probe_core_lock(probe: File) -> io::Result<bool> {
+    let available = try_lock(&probe)?;
+    #[cfg(unix)]
+    if available {
+        let _ = probe.unlock();
+    }
+    Ok(available)
+}
+
 fn ensure_core(
     config: &DaemonConfig,
     config_path: &Path,
@@ -2971,15 +2981,13 @@ fn ensure_core(
     instance: &str,
     observation: &mut Option<CoreLockObservation>,
 ) -> io::Result<Option<std::process::Child>> {
-    let core_lock = open_core_lock_file(config, trust)?;
-    if !try_lock(&core_lock)? {
+    if !probe_core_lock(open_core_lock_file(config, trust)?)? {
         log_locked_core_identity(config, observation);
         // The OS lock is authoritative. An absent or invalid runtime identity
         // leaves the live Core unidentified; never start a second one.
         return Ok(None);
     }
     note_core_lock_available(observation);
-    drop(core_lock);
     thala_daemon::release::validate_current_for_spawn(config)?;
     spawn_core(config, config_path, trust, instance).map(Some)
 }
@@ -2989,8 +2997,7 @@ fn reconcile_core_identity(
     trust: TrustMode,
     observation: &mut Option<CoreLockObservation>,
 ) -> io::Result<()> {
-    let probe = open_core_lock_file(config, trust)?;
-    if try_lock(&probe)? {
+    if probe_core_lock(open_core_lock_file(config, trust)?)? {
         note_core_lock_available(observation);
         return Ok(());
     }
@@ -5648,6 +5655,21 @@ esac
             &mut previous,
             CoreLockObservation::Available
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_lock_probe_releases_its_own_lock_even_with_an_inherited_descriptor() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("core.lock");
+        let probe = open_lock_file(&path).unwrap();
+        let inherited = probe.try_clone().unwrap();
+        assert!(super::probe_core_lock(probe).unwrap());
+        let core = open_lock_file(&path).unwrap();
+        assert!(try_lock(&core).unwrap());
+        assert!(!super::probe_core_lock(open_lock_file(&path).unwrap()).unwrap());
+        drop(inherited);
+        assert!(!super::probe_core_lock(open_lock_file(&path).unwrap()).unwrap());
     }
 
     #[cfg(unix)]

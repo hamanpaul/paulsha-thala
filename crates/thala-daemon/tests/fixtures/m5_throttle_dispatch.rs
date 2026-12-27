@@ -1000,3 +1000,33 @@ fn m5_thr1_cooling_claude_row_retry_after_waits_with_max_when_no_alternative() {
         step.actions()
     );
 }
+
+#[test]
+fn m5_thr1_unrelated_cooldown_preserves_actions_and_selection_traces() {
+    let models = [tt_model("codex", "gpt-6-luna")];
+    let (_, baseline) = two_stage_derivation("tt-unrelated", &models, false, false);
+    let (_, other) = two_stage_derivation("tt-unrelated", &models, false, true);
+    assert_eq!(other, baseline);
+}
+
+#[test]
+fn m5_thr1_pi_and_subscription_cooling_share_provider_and_wait() {
+    let models = [
+        tt_model("claude", "claude-haiku-5-5"),
+        tt_model("pi", "claude-haiku-5-5"),
+    ];
+    let (_, derivation) = two_stage_derivation_with("tt-mixed", &models, false, true, Some(95));
+    let Derivation::Continue(step) = derivation else {
+        panic!("冷卻中應等待");
+    };
+    assert!(waits_for_retry_after(&step), "{:?}", step.actions());
+    assert!(no_block_or_ask(&step));
+    assert!(!step.selection_traces.is_empty());
+    for trace in step.selection_traces.values() {
+        for model in &models {
+            assert!(trace.excluded.iter().any(|(excluded, reason)| {
+                excluded == model && reason == "provider 限流退避或冷卻至 2120"
+            }), "{:?}", trace.excluded);
+        }
+    }
+}

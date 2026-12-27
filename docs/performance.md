@@ -29,7 +29,7 @@ F-CHD12 依輸入順序驗證所有原始碼，包含未被引用的檔案。走
 
 Linux 測試會以同一支可執行檔單獨執行 `m5_p8a_r83_held_probe_socket_blocks_port_reuse_until_released`，避免其他案例在 fork 時繼承 socket。釋放前仍需拒絕綁定，釋放後立即綁回，沒有重試。兩個並行派工案例先用 `open_path` 在新副本啟用 WAL。工作執行緒各自開啟連線，在原同步點同時開始交易，仍須各有一個成功和一個因容量拒絕的結果。可用 `cargo test -p thala-store --test m6_shared_quota --test m6_dispatch_guard_line` 核對。
 
-測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單只決定順序。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
+測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單只決定順序。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。未設定 `RUST_TEST_THREADS` 時，`--lib` 批次內最多使用 10 個執行緒，其餘批次最多 3 個，且均不超過可同時執行的批數。已指定的執行緒數維持原值。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
 
 Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時執行各個 gate。Cargo 仍負責協調同一建置目錄的存取。Python 的六組測試各自在隔離的 HOME 執行，沿用原有探索條件與每組的 900 秒期限。輸出依既有順序排列，任何一組失敗都會使整體失敗。需要逐一執行時，可指定 `RUST_TEST_THREADS=1`。
 
@@ -146,11 +146,26 @@ Linux 使用 `poll` 等待監控連線或非阻塞 socket 就緒。每次最多�
 
 推導下一步時，只有 Git 目標、合併後可用的 gate 或授權需要覆寫才複製 claim 的整份資料。對帳保留同一 job 和 attempt 的第一個 job，驗收沿用原輸入中第一個可採用的完成結果。若整組 evidence 缺少任一序號，就採用來源 job 的結果序號或 candidate 接受序號。gate 變更核准仍會查看所有已接受的相關 evidence，驗收則另外排除本輪不可採用的資料。
 
+Core 每輪都讀取 provider 冷卻期限。只有符合的 pi 模型需從授權清單移除，其他模型用訂閱資料判斷是否可派工。第二次推導等待時還原原有訂閱，保留已收窄的授權。Git 目標、gate 和新授權同時生效時，推導共用一份 claim 資料。子 claim 預演離開合併佇列時，只覆寫就緒檢查所見的佇列位置。可用以下命令核對原始資料、派工、等待和排除原因。
+
+```bash
+cargo test -p thala-daemon --features test-support --lib -- m5_thr1_ m5_thr3_ m5_thr4_
+cargo test -p thala-domain --lib -- live_tip_and_revised queued_child_checks m5_wp16_
+```
+
 循環賽依 candidate 配對核對已接受的審查，第一個缺漏之後的有效比較仍計入進度。淘汰賽在第一個缺漏停止，保留輪空順序。相同排序鍵仍取最後一筆可用的 evidence。沿 candidate 來源查找時，同一 ID 以輸入的第一筆為準，遇到循環停止。相同 stage 的違規結果共用最後失敗紀錄，逐筆判斷重試。
 
 budget 試算借用既有紀錄，按照序號套用飽和加減。若會改變餘額的紀錄出現逆序，才將這些紀錄連同待驗證的金額一起穩定排序。同序號時沿用輸入順序，待驗證的紀錄排最後。派送時若無本 stage 的當前 Ready job，就直接使用原本的帳本。可執行 `cargo test -p thala-domain --lib budget` 核對相同序號、金額上限、綁定順序、子 claim 結算及重複預留的情形。
 
 啟動或取代 job 時，沿用原帳本查詢和排序，每筆都先解碼，再保留相關預留。核對新分錄時，按同一順序累計餘額並檢查結算。寫入後再次讀取，才能看到同一筆交易內的變更。完整帳本查詢仍回傳全部分錄。用 `cargo test -p thala-store --test dispatch --test runtime_facts` 核對寫入、損壞欄位與錯誤順序。
+
+派工時，先檢查所有訂閱預留。再次查詢可用額度時仍逐筆驗證，只保留該訂閱尚未釋放的預留。帳本按序號核對估算及預留上限，只記錄可能因飽和加減而影響結果的扣減。建立 job 後再查一次帳本，沿用該交易實際取得的序號。同一筆預留跨 budget 的錯誤仍優先回報。量測記憶體時分開增加已釋放的訂閱預留和歷史分錄，同時比對成功寫入及失敗回滾後的資料。
+
+```bash
+cargo test -p thala-domain --lib dispatch_reservation_matches
+cargo test -p thala-store --lib dispatch_reads_validate
+cargo test -p thala-store --test dispatch
+```
 
 同批外連判定使用同一筆交易和序號。每列仍先檢查參數，首列才準備 SQL，失敗時整批回滾。用 `cargo test -p thala-store --test m5_egress_store` 核對錯誤順序、交易及列數。
 
@@ -170,11 +185,25 @@ cargo test -p thala-domain --lib evidence_order_falls_back
 cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_unrelated_call
 ```
 
+## 試跑用量
+
+同一批 job 按原順序核對用量，只有第一筆符合條件時才準備明細查詢。下次呼叫重新核對讀取權限。依 harness、profile 和模型分組，保留未指定模型的共用列與重複列。對照臂樣本沒有 profile，必須能歸到唯一一列。先驗證所有 review 的完整性與歸屬，再依樣本順序讀取不可觀測用量的配對預留。兩臂的共用週額度仍按模型分別合計後換算。
+
+量測時固定包絡列數，再增加 job、樣本和備註長度。比較用量、狀態文字與第一個錯誤。把產生資料與讀取檔案的時間和用量計算分開記錄。
+
+```bash
+cargo test -p thala-store --test m5_contract_plus trial_usage_
+cargo test -p thala-daemon --features test-support --lib trial_envelope::
+cargo test -p thala-daemon --features test-support --test m5_trial_gate control_usage_
+```
+
 ## 報表
 
 逐列讀取 `watch.jsonl` 並保留報表需要的負載值和其他列數。任一處 UTF-8 無效時，整份取樣沿用讀取失敗的結果。gate 範圍按 job 和 attempt 配對，若較後的列有誤，只捨棄該 claim 的範圍。登入失敗總數遇到資料錯誤時仍標記為無法取得。
 
 X3 逐列檢查 job result 的原始文字，遇到無法解析的 JSON 也照常比對 build ID。重啟計數使用每個 claim 和 stage 的最大 attempt。重複出現同一個 runtime instance 時，取凍結安裝後第一筆符合的變更。這些資料只在本次報表中使用。
+
+定稿時分段核對現有檔案，同一次讀取同步計算 SHA-256 與檢查 F-SEC1。保留跨段的前後文，到檔尾再判定尚未檢查的位置。找到符合項目仍讀到檔尾，保留錯誤與代碼順序。可用 `cargo test -p thala-daemon --features test-support --lib -- evidence_digest_and_patterns evidence_read_error` 驗證短讀、跨段規則與中途錯誤。
 
 以 `cargo test -p thala-daemon --features test-support --test m5_report` 驗證輸出，再執行 `cargo test -p thala-daemon --features test-support --lib -- report::` 和 `cargo test -p thala-store --test runtime_facts result_acceptances`，檢查重啟、損壞欄位和取樣邊界。
 
@@ -216,6 +245,12 @@ cargo test -p thala-daemon --features test-support --test m5_judgment_provider -
 ```
 
 ## 設定檔與安裝
+
+交接核對 marker 與 evidence、退役記錄檔案摘要時，按各自原有的規則開檔。分段計算 SHA-256 與實際讀取的長度，讀取中斷則重試。需要解析的 JSON 仍讀取完整內容。以空檔、短檔、跨讀取邊界及大型檔案比較摘要、長度及峰值記憶體，另驗證目錄、符號連結與缺少檔案時的結果。
+
+```bash
+cargo test -p thala-daemon --features test-support --lib -- installer::handoff_tests installer::retire_ports_tests installer::retire_exec_tests installer::retire_stage_tests
+```
 
 Linux 等候短指令、gate、隔離探針、Docker API 的 DNS 查詢和帳號查詢結束時，使用 `pidfd` 接收子程序退出通知。若無法取得描述元或等待就緒失敗，沿用原本的等待間隔。喚醒後仍由 `try_wait` 取得狀態。帳號查詢要同時取得退出狀態並讀完輸出，保留共用期限。可分別執行 `cargo test -p thala-daemon --lib platform::tests::` 與 `cargo test -p thala-daemon --lib deployment::inventory::`，檢查非零退出、強制回收、繼承管線和提早關閉輸出。
 

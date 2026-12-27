@@ -27,6 +27,8 @@ F-CHD12 依輸入順序驗證所有原始碼，包含未被引用的檔案。走
 
 4 個驗證 release 探測次數的案例各自啟動同一份測試執行檔，以 `--exact` 執行自身，並確認子行程恰好通過 1 例。這樣可避免其他案例在 fork 時繼承尚未關閉的寫入描述元。原本注入一次 `ETXTBSY`、探測三次的斷言仍須通過。
 
+Linux 測試會以同一支可執行檔單獨執行 `m5_p8a_r83_held_probe_socket_blocks_port_reuse_until_released`，避免其他案例在 fork 時繼承 socket。釋放前仍需拒絕綁定，釋放後立即綁回，沒有重試。兩個並行派工案例先用 `open_path` 在新副本啟用 WAL。工作執行緒各自開啟連線，在原同步點同時開始交易，仍須各有一個成功和一個因容量拒絕的結果。可用 `cargo test -p thala-store --test m6_shared_quota --test m6_dispatch_guard_line` 核對。
+
 測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單只決定順序。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
 
 Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時執行各個 gate。Cargo 仍負責協調同一建置目錄的存取。Python 的六組測試各自在隔離的 HOME 執行，沿用原有探索條件與每組的 900 秒期限。輸出依既有順序排列，任何一組失敗都會使整體失敗。需要逐一執行時，可指定 `RUST_TEST_THREADS=1`。
@@ -148,6 +150,8 @@ Linux 使用 `poll` 等待監控連線或非阻塞 socket 就緒。每次最多�
 
 budget 試算借用既有紀錄，按照序號套用飽和加減。若會改變餘額的紀錄出現逆序，才將這些紀錄連同待驗證的金額一起穩定排序。同序號時沿用輸入順序，待驗證的紀錄排最後。派送時若無本 stage 的當前 Ready job，就直接使用原本的帳本。可執行 `cargo test -p thala-domain --lib budget` 核對相同序號、金額上限、綁定順序、子 claim 結算及重複預留的情形。
 
+啟動或取代 job 時，沿用原帳本查詢和排序，每筆都先解碼，再保留相關預留。核對新分錄時，按同一順序累計餘額並檢查結算。寫入後再次讀取，才能看到同一筆交易內的變更。完整帳本查詢仍回傳全部分錄。用 `cargo test -p thala-store --test dispatch --test runtime_facts` 核對寫入、損壞欄位與錯誤順序。
+
 同批外連判定使用同一筆交易和序號。每列仍先檢查參數，首列才準備 SQL，失敗時整批回滾。用 `cargo test -p thala-store --test m5_egress_store` 核對錯誤順序、交易及列數。
 
 反覆寫入判斷輸入、代理事件、呼叫及結果時，重用同一連線的 SQLite 預備陳述式。仍逐次驗證參數，每筆交易各自更新序號與列數，依原有設定同步寫入。可用 `cargo test -p thala-store --test m5_store_api repeated_shadow_writes` 核對重複輸入、觸發器、交易回滾與參數錯誤的順序。
@@ -165,6 +169,14 @@ cargo test -p thala-domain --lib criterion_evidence_preserves
 cargo test -p thala-domain --lib evidence_order_falls_back
 cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_unrelated_call
 ```
+
+## 報表
+
+逐列讀取 `watch.jsonl` 並保留報表需要的負載值和其他列數。任一處 UTF-8 無效時，整份取樣沿用讀取失敗的結果。gate 範圍按 job 和 attempt 配對，若較後的列有誤，只捨棄該 claim 的範圍。登入失敗總數遇到資料錯誤時仍標記為無法取得。
+
+X3 逐列檢查 job result 的原始文字，遇到無法解析的 JSON 也照常比對 build ID。重啟計數使用每個 claim 和 stage 的最大 attempt。重複出現同一個 runtime instance 時，取凍結安裝後第一筆符合的變更。這些資料只在本次報表中使用。
+
+以 `cargo test -p thala-daemon --features test-support --test m5_report` 驗證輸出，再執行 `cargo test -p thala-daemon --features test-support --lib -- report::` 和 `cargo test -p thala-store --test runtime_facts result_acceptances`，檢查重啟、損壞欄位和取樣邊界。
 
 ## Core 鎖探測
 

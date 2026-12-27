@@ -204,3 +204,19 @@ if __name__ == "__main__":
             assert not any(Path(home).exists() for home in homes)
         else:
             assert homes == [str(tmp_path)] * 2
+
+
+def test_default_batch_threads_follow_worker_limit(monkeypatch):
+    monkeypatch.delenv("RUST_TEST_THREADS", raising=False)
+    monkeypatch.setattr(gate, "slow_tests", lambda: [])
+    build = subprocess.CompletedProcess([], 0, json.dumps(artifact("case")).encode())
+    for workers, lib_threads, other_threads in [(2, "2", "2"), (6, "6", "3"), (12, "10", "3")]:
+        monkeypatch.setattr(gate, "worker_count", lambda n=workers: n)
+        with patch.object(subprocess, "run", return_value=build), \
+                patch.object(subprocess, "call", return_value=0) as execute:
+            assert gate.main(["cargo", "test"]) == 0
+            threads = {call.args[0][2]: call.kwargs["env"]["RUST_TEST_THREADS"]
+                       for call in execute.call_args_list}
+            assert threads == {"--lib": lib_threads, "--bins": other_threads,
+                               "--test": other_threads, "--doc": other_threads}
+    assert "RUST_TEST_THREADS" not in os.environ

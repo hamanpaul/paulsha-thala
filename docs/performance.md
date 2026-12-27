@@ -125,6 +125,15 @@ cargo test -p thala-domain --lib evidence_order_falls_back
 cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_unrelated_call
 ```
 
+## 容器監看
+
+`thala-ctl m5 watch` 每次執行外部操作前，先在一個 Bash 子程序內查詢含有 heredoc 的函式來源。檔名間以 NUL 分隔，保留路徑內的空白和換行。每次呼叫仍有各自的私有暫存目錄、來源檔案、覆寫函式和期限。使用 `strace -f -e trace=process` 可核對子程序數。
+
+```bash
+python3 -I -B -m unittest discover -s scripts/tests -p p13_batch1.py
+cargo test -p thala-daemon --test m5_thala_ctl_scripts --test m6_a4_direct_ctl
+```
+
 ## 判斷請求
 
 每次讀取最多 8 KiB。前 65,537 bytes 用於解析回覆和判定是否超過 64 KiB，其餘只保留末尾 2,048 bytes，以取得 curl 輸出的連線狀態。Linux 沿用短指令的子程序退出通知，逾時仍會終止並回收原程序組。

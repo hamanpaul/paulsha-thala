@@ -46,6 +46,34 @@ thala_ctl_m5_deadline caller''')
         self.assertEqual(result.stdout.strip(), '1073741824')
         self.assertNotIn('error importing function definition', result.stderr)
 
+    def test_deadline_preserves_library_paths_and_fixture_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            library = Path(tmp) / "library 12 \n'one.sh"
+            library.write_text("""override() { printf original; }
+first() {
+  cat <<EOF
+first $1
+EOF
+}
+second() {
+  cat <<EOF
+second $1
+EOF
+}
+""")
+            # 同一檔案內的兩個 heredoc 要能重載，仍以呼叫端覆寫的函式為準。
+            result = subprocess.run(['bash', '-c', """
+set -euo pipefail
+source "$1"
+source "$2"
+override() { printf 'override\\n'; }
+caller() { first "$1"; second "$2"; override; return 17; }
+thala_ctl_m5_deadline caller 'a b' 'c d'
+""", '_', CTL / 'm5.sh', library], capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 17, result.stderr)
+            self.assertEqual(result.stdout, 'first a b\nsecond c d\noverride\n')
+            self.assertEqual(result.stderr, '')
+
     def test_deadline_still_times_out_with_heredoc_functions_loaded(self):
         start = time.monotonic()
         result = shell(f'''source "{CTL}/m5.sh"; source "{CTL}/sync-creds.sh"

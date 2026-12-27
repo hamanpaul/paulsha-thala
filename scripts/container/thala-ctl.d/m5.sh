@@ -1098,13 +1098,19 @@ thala_ctl_m5_deadline() (
     END { flush() }' > "$dir/body" || return 1
   : > "$defs" || return 1
   if [[ -s "$dir/hd" ]]; then
-    while read -r name; do
-      src="$(shopt -s extdebug; declare -F "$name")"
-      src="${src#"$name "*[0-9] }"
+    # 共用一次 extdebug，以 NUL 分隔各筆來源。read 只去掉 declare 行尾的換行，保留路徑中的空白和換行。
+    {
+      shopt -s extdebug
+      while read -r name; do
+        declare -F "$name"
+        printf '\0'
+      done < "$dir/hd"
+    } | while IFS=$'\n' read -r -d '' src; do
+      src="${src#* [0-9]* }"
       # Only library files (*.sh): the thala-ctl entry script would run main when sourced.
       [[ "$src" == *.sh && -f "$src" ]] && printf 'source %q\n' "$src"
-    done < "$dir/hd" | sort -u > "$defs"
-    [[ "${PIPESTATUS[1]}" -eq 0 ]] || return 1
+    done | sort -u > "$defs"
+    [[ "${PIPESTATUS[2]}" -eq 0 ]] || return 1
   fi
   cat "$dir/body" >> "$defs" || return 1
   for name in ${!THALA_@}; do export "$name"; done

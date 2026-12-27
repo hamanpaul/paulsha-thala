@@ -109,6 +109,8 @@ Linux ARM64 上的 `sha2` 由共用的 domain 啟用原有的 `asm` 功能，函
 
 Linux 使用 `poll` 等待監控連線或非阻塞 socket 就緒。每次最多等候原本的 10 毫秒，讀寫仍沿用既有期限。可用同一條連線連續請求，分別一次寫出或將每筆請求分成四段寫出，核對每次的回覆內容、回覆順序與總時間。
 
+查詢資料表時，先借用文字並計算長度，只有本頁要回傳的欄位才複製。以 JSON 跳脫後的長度判定是否放得下，保留游標及換行的預留量。首列超限時仍依原文字節數由大到小省略，等長先省略右側欄位。回覆超限時仍完成序列化檢查，只傳出原有錯誤。用 `cargo test -p thala-daemon --features test-support --lib monitor::` 及 `cargo test -p thala-daemon --features test-support --test m6_monitor_table_rows` 核對。量測可比較 100 列短欄位、單列 96 欄各 256 KiB 的純文字，以及單列 64 欄各 72,000 個換行。逐份核對回覆的完整位元組。
+
 查詢最近結案資料時，先按原來的時間和序號排列列號，再在同一份 SQLite snapshot 逐筆讀取完整資料。驗證結案原因時直接使用解碼所得的字串，仍拒絕空白內容，保留有效內容兩端的空白。計算 JSON 大小時包含跳脫字元、逗號、游標和行尾換行。超過 4 MiB 時只保留能放入回覆的前幾筆，仍檢查原本會讀取的範圍，包含用來判斷下一頁的額外一筆。事件查詢也用相同的 JSON 編碼計算大小。
 
 可用 `cargo test -p thala-daemon --features test-support --test m6_monitor_recent_closures` 核對游標、行長與損壞資料的處理。量測時使用相同的資料庫，分別請求零筆、一般大小和單筆接近 4 MiB 的資料，比對完整回覆及尖峰常駐記憶體。

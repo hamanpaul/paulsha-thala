@@ -465,6 +465,17 @@ fn write_reply_until_with_stop(
     )
 }
 
+fn reply_line(reply: &MonitorReply, max_json_line: usize) -> serde_json::Result<(Vec<u8>, bool)> {
+    let (size, mut line) = encode_json(reply, max_json_line)?;
+    let too_large = size.saturating_add(1) > max_json_line;
+    if too_large {
+        // 沿用既有協定，即使上限小於錯誤訊息本身仍要傳出錯誤。
+        line = encode_json(&MonitorReply::Error(MonitorError::Malformed), usize::MAX)?.1;
+    }
+    line.push(b'\n');
+    Ok((line, too_large))
+}
+
 fn write_reply_until_with_stop_and_hook<W: Write>(
     writer: &mut W,
     reply: &MonitorReply,
@@ -477,13 +488,7 @@ fn write_reply_until_with_stop_and_hook<W: Write>(
     if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) || maintenance_active() {
         return Ok(false);
     }
-    let mut line = serde_json::to_vec(reply).map_err(io::Error::other)?;
-    let too_large = line.len().saturating_add(1) > max_json_line;
-    if too_large {
-        line = serde_json::to_vec(&MonitorReply::Error(MonitorError::Malformed))
-            .map_err(io::Error::other)?;
-    }
-    line.push(b'\n');
+    let (line, too_large) = reply_line(reply, max_json_line).map_err(io::Error::other)?;
     if !write_all_until_deadline_with_hook(writer, &line, deadline, stop, &mut set_deadline, &wait)?
         || too_large
     {
@@ -642,21 +647,40 @@ fn events_after_snapshot(
     page
 }
 
-/// 依正式序列化方式計算位元組數，包括字串跳脫，不另外配置整份 JSON。
-fn json_size(value: &impl serde::Serialize) -> serde_json::Result<usize> {
-    struct Size(usize);
-    impl Write for Size {
+/// 逐段計算 JSON 大小，只保留能連同換行一起送出的內容。超過上限仍完成序列化，
+/// 讓後續欄位的序列化錯誤照原順序回傳。上限為零時只計算長度。
+fn encode_json(
+    value: &impl serde::Serialize,
+    limit: usize,
+) -> serde_json::Result<(usize, Vec<u8>)> {
+    struct Line {
+        size: usize,
+        limit: usize,
+        bytes: Vec<u8>,
+    }
+    impl Write for Line {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0 = self.0.saturating_add(buf.len());
+            self.size = self.size.saturating_add(buf.len());
+            if self.size < self.limit {
+                self.bytes.extend_from_slice(buf);
+            }
             Ok(buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-    let mut size = Size(0);
-    serde_json::to_writer(&mut size, value)?;
-    Ok(size.0)
+    let mut line = Line {
+        size: 0,
+        limit,
+        bytes: Vec::with_capacity(limit.min(128)),
+    };
+    serde_json::to_writer(&mut line, value)?;
+    Ok((line.size, line.bytes))
+}
+
+pub(super) fn json_size(value: &impl serde::Serialize) -> serde_json::Result<usize> {
+    Ok(encode_json(value, 0)?.0)
 }
 
 fn bounded_events_after(
@@ -671,21 +695,16 @@ fn bounded_events_after(
     MonitorError,
 > {
     // 同一份 snapshot 只查一次保留範圍，limit 為零也必須驗證。逐筆計算含換行的上限。
-    let mut cursor_bytes = serde_json::to_vec(&after)
-        .map_err(|_| MonitorError::Malformed)?
-        .len();
-    let mut encoded_bytes = serde_json::to_vec(&MonitorReply::Events {
+    let mut cursor_bytes = json_size(&after).map_err(|_| MonitorError::Malformed)?;
+    let mut encoded_bytes = json_size(&MonitorReply::Events {
         events: Vec::new(),
         next: after,
     })
-    .map_err(|_| MonitorError::Malformed)?
-    .len();
+    .map_err(|_| MonitorError::Malformed)?;
     let mut first = true;
     facts::events_after_while(connection, after, limit.min(EVENT_PAGE_SIZE), |event| {
         let event_bytes = json_size(event).map_err(|_| MonitorError::Malformed)?;
-        let next_cursor_bytes = serde_json::to_vec(&event.cursor)
-            .map_err(|_| MonitorError::Malformed)?
-            .len();
+        let next_cursor_bytes = json_size(&event.cursor).map_err(|_| MonitorError::Malformed)?;
         let candidate_bytes = encoded_bytes
             .saturating_add(event_bytes)
             .saturating_add(usize::from(!first))
@@ -804,12 +823,11 @@ fn bounded_recent_closures(
             None
         };
         // 以空陣列計算外層格式。末頁省略 next，其他頁必須放得下游標和行尾換行。
-        let overhead = serde_json::to_vec(&MonitorReply::RecentClosures {
+        let overhead = json_size(&MonitorReply::RecentClosures {
             closures: Vec::new(),
             next,
         })
-        .map_err(|_| MonitorError::Malformed)?
-        .len();
+        .map_err(|_| MonitorError::Malformed)?;
         if bytes.saturating_add(overhead) < MAX_JSON_LINE {
             return Ok(MonitorReply::RecentClosures { closures, next });
         }
@@ -1861,6 +1879,30 @@ mod tests {
             },
         );
         assert!(matches!(reply, MonitorReply::RuntimeStatus(status) if status.tick == Some(tick)));
+    }
+
+    #[test]
+    fn reply_limit_includes_newline_and_never_sends_a_partial_reply() {
+        let reply = MonitorReply::Events {
+            events: Vec::new(),
+            next: MonitorCursor(42),
+        };
+        let mut expected = serde_json::to_vec(&reply).unwrap();
+        expected.push(b'\n');
+        let mut error = serde_json::to_vec(&MonitorReply::Error(
+            thala_domain::projection::MonitorError::Malformed,
+        ))
+        .unwrap();
+        error.push(b'\n');
+        for limit in [0, expected.len() - 1, expected.len(), expected.len() + 1] {
+            let (sent, too_large) = super::reply_line(&reply, limit).unwrap();
+            assert_eq!(too_large, limit < expected.len());
+            assert_eq!(&sent, if too_large { &error } else { &expected });
+        }
+        let text = "\0".repeat(4096);
+        let (size, bytes) = super::encode_json(&text, 32).unwrap();
+        assert_eq!(size, 2 + 6 * text.len());
+        assert!(bytes.len() < 32);
     }
 
     #[test]

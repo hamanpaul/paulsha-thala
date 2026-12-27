@@ -10,7 +10,7 @@ use thala_domain::projection::{
     MonitorError, MonitorReply, TableRowView, TableRowsView, TableView,
 };
 
-use super::server::MAX_JSON_LINE;
+use super::server::{json_size, MAX_JSON_LINE};
 
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -120,9 +120,8 @@ pub(super) fn table_rows(
             .query(params_from_iter(args.iter()))
             .map_err(malformed)?;
         // 保留 next 與換行的最大長度，逐列計算，不重複編碼整頁。
-        let mut size = serde_json::to_vec(&MonitorReply::TableRows(page.clone()))
+        let mut size = json_size(&MonitorReply::TableRows(page.clone()))
             .map_err(|_| MonitorError::Malformed)?
-            .len()
             + 30;
         while let Some(row) = rows.next().map_err(malformed)? {
             if page.rows.len() == limit.min(100) as usize {
@@ -132,9 +131,12 @@ pub(super) fn table_rows(
             let rowid = row.get(0).map_err(malformed)?;
             let mut view = TableRowView {
                 rowid,
-                values: Vec::new(),
+                values: Vec::with_capacity(page.columns.len()),
                 omitted: Vec::new(),
             };
+            // 先以 null 留下文字欄位的位置。只借用 SQLite 的文字，確認能放進頁面才複製。
+            let mut strings = Vec::new();
+            let mut string_bytes = 0;
             for (i, name) in page.columns.iter().enumerate() {
                 let cell = row.get_ref(i + 1).map_err(malformed)?;
                 let value = if table == "volume_identity" && name == "volume_set_key" {
@@ -152,7 +154,11 @@ pub(super) fn table_rows(
                             }
                         },
                         ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
-                            Ok(s) => Value::String(s.into()),
+                            Ok(s) => {
+                                string_bytes += s.len();
+                                strings.push((i, s, s.len()));
+                                Value::Null
+                            }
                             Err(_) => {
                                 view.omitted.push(name.clone());
                                 Value::Null
@@ -166,29 +172,42 @@ pub(super) fn table_rows(
                 };
                 view.values.push(value);
             }
-            let mut row_size = serde_json::to_vec(&view)
-                .map_err(|_| MonitorError::Malformed)?
-                .len()
-                + 1;
-            if size + row_size > MAX_JSON_LINE && !page.rows.is_empty() {
-                page.next = page.rows.last().map(|r| r.rowid);
-                break;
-            }
-            while size + row_size > MAX_JSON_LINE {
-                let index = view
-                    .values
+            let mut measured = false;
+            let row_size = loop {
+                // 原文已放不下就先省略，避免反覆掃描超大欄位。能放下時才計入跳脫與引號。
+                if size + string_bytes <= MAX_JSON_LINE {
+                    if !measured {
+                        string_bytes = 0;
+                        for (_, text, len) in &mut strings {
+                            *len = json_size(text).map_err(|_| MonitorError::Malformed)?;
+                            string_bytes += *len;
+                        }
+                        measured = true;
+                    }
+                    // 文字已計入，須先扣掉原本留在該位置的 null。
+                    let fixed = json_size(&view).map_err(|_| MonitorError::Malformed)? + 1
+                        - strings.len() * b"null".len();
+                    if size + fixed + string_bytes <= MAX_JSON_LINE {
+                        break fixed + string_bytes;
+                    }
+                }
+                if !page.rows.is_empty() {
+                    page.next = page.rows.last().map(|r| r.rowid);
+                    return Ok(page);
+                }
+                // 仍按原文字節長度省略，等長時先省略最右欄。
+                let slot = strings
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, v)| v.as_str().map(|s| (i, s.len())))
-                    .max_by_key(|(_, len)| *len)
-                    .map(|(i, _)| i)
+                    .max_by_key(|(_, (i, s, _))| (s.len(), *i))
+                    .map(|(slot, _)| slot)
                     .ok_or(MonitorError::Malformed)?;
-                view.values[index] = Value::Null;
+                let (index, _, bytes) = strings.swap_remove(slot);
+                string_bytes -= bytes;
                 view.omitted.push(page.columns[index].clone());
-                row_size = serde_json::to_vec(&view)
-                    .map_err(|_| MonitorError::Malformed)?
-                    .len()
-                    + 1;
+            };
+            for (index, text, _) in strings {
+                view.values[index] = Value::String(text.into());
             }
             size += row_size;
             page.rows.push(view);
@@ -198,4 +217,66 @@ pub(super) fn table_rows(
     run(db, table, filter, before, limit)
         .map(MonitorReply::TableRows)
         .unwrap_or_else(MonitorReply::Error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first_row(db: &Connection) -> TableRowView {
+        let MonitorReply::TableRows(mut page) = table_rows(db, "t", &BTreeMap::new(), None, 1)
+        else {
+            panic!("應回傳第一列");
+        };
+        assert_eq!(page.rows.len(), 1);
+        page.rows.pop().unwrap()
+    }
+
+    #[test]
+    fn escaped_text_fits_the_exact_page_budget() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t(body)").unwrap();
+        let empty = MonitorReply::TableRows(TableRowsView {
+            table: "t".into(),
+            columns: vec!["body".into()],
+            rows: Vec::new(),
+            next: None,
+        });
+        let mut body = "中文\n😀\"\\\0".to_owned();
+        let row = TableRowView {
+            rowid: 1,
+            values: vec![Value::from(body.as_str())],
+            omitted: Vec::new(),
+        };
+        // 沿用既有的 30 位元組保留量及每列一個分隔符，避免同時使用受測的長度計算。
+        let used = serde_json::to_vec(&empty).unwrap().len()
+            + 30
+            + serde_json::to_vec(&row).unwrap().len()
+            + 1;
+        body.extend(std::iter::repeat_n('x', MAX_JSON_LINE - used));
+        db.execute("INSERT INTO t VALUES (?)", [&body]).unwrap();
+        let kept = first_row(&db);
+        assert_eq!(kept.values[0].as_str().map(str::len), Some(body.len()));
+        assert!(kept.omitted.is_empty());
+        db.execute("UPDATE t SET body = body || 'x'", []).unwrap();
+        let large = first_row(&db);
+        assert_eq!(large.values, [Value::Null]);
+        assert_eq!(large.omitted, ["body"]);
+    }
+
+    #[test]
+    fn omissions_use_raw_byte_length_and_rightmost_ties() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t(data, escaped, a, b, keep)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO t VALUES (x'01', ?1, ?2, ?2, '短')",
+            ["\u{1}".repeat(710_000), "a".repeat(720_000)],
+        )
+        .unwrap();
+        let row = first_row(&db);
+        assert_eq!(row.omitted, ["data", "b", "a", "escaped"]);
+        assert!(row.values[..4].iter().all(Value::is_null));
+        assert_eq!(row.values[4], "短");
+    }
 }

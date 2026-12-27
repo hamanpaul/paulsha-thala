@@ -221,9 +221,9 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         })
         .map_err(|_| CliError::Store)?;
     // 歷史判定（同一 snapshot）：job 的 egress_suspect 為歷史任一列為真即維持。
-    let history =
+    let records =
         thala_store::facts::load_egress_verdicts(&tx, None).map_err(|_| CliError::Store)?;
-    let history = trial_sampler::EgressHistory::new(&history);
+    let history = trial_sampler::EgressHistory::new(&records);
     let was_suspect = |job: &JobRef| history.records(Some(job)).iter().any(|r| r.egress_suspect);
     let mut report = SessionVerdict {
         session: input.session,
@@ -275,6 +275,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         }
         jobs.push((job, harness, trusted_window));
     }
+    drop(freeze_scope);
     let samples = trial_sampler::EgressSamples::load(
         &tx,
         &input.events,
@@ -297,6 +298,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         jobs.iter()
             .map(|(job, harness, window)| (job, harness.as_str(), *window)),
     );
+    report.jobs.reserve_exact(jobs.len());
     for ((job, _, trusted_window), verdict) in jobs.into_iter().zip(verdicts) {
         let Some(((start, end), verdict)) = trusted_window.zip(verdict) else {
             // 缺可信時窗或 launch 白名單紀錄：逐 job 標 NoHostEvidence，繼續其餘 job。
@@ -321,6 +323,9 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     }
     drop(statement);
     tx.commit().map_err(|_| CliError::Store)?;
+    // 後續只需判定和歷史紀錄。先釋放證據與索引，讀取連線的維護鎖仍持有至函式結束。
+    drop(evidence);
+    drop((samples, proxy_evidence, resolutions, windows));
     // 先寫判定，已記錄且未變者不重寫（冪等）。
     let recorded_unix = now_ms / 1000;
     let mut fresh = Vec::new();
@@ -364,11 +369,14 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         .map_err(|_| CliError::Store)?;
         thala_store::write::record_egress_verdicts(&writer, &fresh).map_err(|_| CliError::Store)?;
     }
+    drop(fresh);
     classify_findings(
         &mut report,
         &history,
         (container_history_since, now_ms / 1000),
     );
+    drop(history);
+    drop(records);
     let output = serde_json::to_string_pretty(&report).map_err(|_| CliError::Io)?;
     // 退出碼（實作期修訂，owner R84）：任何非 Clean（含只需揭露者）仍退出 3，thala-ctl、彩排與既有測試依此
     // 判讀；`blocking` 非空（含本次全 Clean、只有容器層歷史阻擋的情形）也退出 3。揭露與阻擋由輸出的

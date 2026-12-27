@@ -1,22 +1,134 @@
 //! 依觀測順序完整核對歷史 snapshot。SQLite 連線和合併結果只由呼叫端持有。
 
 use super::*;
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use thala_domain::agent::merge_discovery;
 
+type Discoveries = BTreeMap<HarnessKind, DiscoveryRecord>;
+
+#[derive(Default)]
+pub(crate) struct RuntimeSnapshotFacts {
+    version: i64,
+    quotas: Option<RuntimeQuotas>,
+    raw: Option<Discoveries>,
+    discoveries: Option<(RangeInclusive<u64>, Discoveries)>,
+}
+
+pub(crate) type SnapshotReader = Arc<Mutex<RuntimeSnapshotFacts>>;
+
+// 對外的讀取函式只借用 &Connection。Box 固定位址，弱參照在連線被交換或關閉
+// 時失效。每個執行緒只記住最近開啟的唯讀連線，其他連線照常逐筆核對。
+thread_local! {
+    static READER: RefCell<(*const Connection, Weak<Mutex<RuntimeSnapshotFacts>>)> =
+        const { RefCell::new((std::ptr::null(), Weak::new())) };
+}
+
+pub(crate) fn register_reader(connection: &Connection) -> SnapshotReader {
+    let reader = SnapshotReader::default();
+    let _ = READER.try_with(|slot| slot.replace((connection, Arc::downgrade(&reader))));
+    reader
+}
+
+fn reader(connection: &Connection) -> Option<SnapshotReader> {
+    let reader = READER
+        .try_with(|slot| {
+            let (address, owner) = &*slot.borrow();
+            if std::ptr::eq(connection, *address) {
+                owner.upgrade()
+            } else {
+                None
+            }
+        })
+        .ok()??;
+
+    // data_version 只適合同一條連線比較，且不追蹤自己的寫入。僅在唯讀主庫的
+    // 讀取交易內重用。暫存表可能遮蔽主表，未提交的資料也不能跨交易重用。
+    if !connection.is_readonly(rusqlite::MAIN_DB).ok()?
+        || connection
+            .prepare_cached("PRAGMA read_uncommitted")
+            .ok()?
+            .query_row([], |r| r.get::<_, bool>(0))
+            .ok()?
+    {
+        return None;
+    }
+    let mut dbs = connection.prepare_cached("PRAGMA database_list").ok()?;
+    let mut rows = dbs.query([]).ok()?;
+    if rows.next().ok()??.get_ref(1).ok()?.as_str().ok()? != "main" || rows.next().ok()?.is_some() {
+        return None;
+    }
+    Some(reader)
+}
+
+// 取版本的敘述在讀完該類別前保持開啟，讓比較和逐列核對使用同一份 SQLite
+// snapshot。若 SQLite 沒有持有讀取交易，或無法確認版本，照常查詢全部歷史。
+fn with_verified<T>(
+    connection: &Connection,
+    load: impl FnOnce(Option<&mut RuntimeSnapshotFacts>) -> T,
+) -> T {
+    let Some(reader) = reader(connection) else {
+        return load(None);
+    };
+    let Ok(mut statement) = connection.prepare_cached("PRAGMA main.data_version") else {
+        return load(None);
+    };
+    let mut rows = statement.raw_query();
+    let Some(version) = rows
+        .next()
+        .ok()
+        .flatten()
+        .and_then(|r| r.get::<_, i64>(0).ok())
+    else {
+        return load(None);
+    };
+    if connection.transaction_state(Some(rusqlite::MAIN_DB)).ok()
+        != Some(rusqlite::TransactionState::Read)
+    {
+        return load(None);
+    }
+    let Ok(mut facts) = reader.try_lock() else {
+        return load(None);
+    };
+    if facts.version != version {
+        *facts = RuntimeSnapshotFacts {
+            version,
+            ..Default::default()
+        };
+    }
+    load(Some(&mut facts))
+}
+
 pub(super) fn load_runtime_quotas(connection: &Connection) -> Result<RuntimeQuotas, StoreError> {
-    let mut quotas = BTreeMap::new();
-    visit(connection, SnapshotKind::Quota, &mut |observation| {
-        if let Observation::Quota(value) = observation {
-            quotas.insert(
-                (value.subscription.clone(), value.agent_model.clone()),
-                value,
-            );
+    with_verified(connection, |reader| {
+        if let Some(quotas) = reader.as_ref().and_then(|r| r.quotas.as_ref()) {
+            return Ok(quotas.clone());
         }
-    })?;
-    Ok(quotas)
+        let mut quotas = BTreeMap::new();
+        visit(connection, SnapshotKind::Quota, &mut |observation| {
+            if let Observation::Quota(value) = observation {
+                quotas.insert(
+                    (value.subscription.clone(), value.agent_model.clone()),
+                    value,
+                );
+            }
+        })?;
+        if let Some(facts) = reader.filter(|_| {
+            quotas.len() <= Batch::ROWS
+                && quotas
+                    .keys()
+                    .map(|(s, m)| s.len() + m.model.len() + m.harness.len())
+                    .sum::<usize>()
+                    <= Batch::BYTES
+        }) {
+            facts.quotas = Some(quotas.clone());
+        }
+        Ok(quotas)
+    })
 }
 
 // 未指定時間時保留原始觀測（包含失敗期限），供 Core 安排重新盤點。
@@ -24,21 +136,58 @@ pub(super) fn load_runtime_discoveries(
     connection: &Connection,
     now_unix: Option<u64>,
 ) -> Result<BTreeMap<HarnessKind, DiscoveryRecord>, StoreError> {
-    let mut discoveries = BTreeMap::new();
-    visit(
-        connection,
-        SnapshotKind::AgentCapability,
-        &mut |observation| {
-            if let Observation::Discovery(fresh) = observation {
-                let record = match now_unix {
-                    Some(now) => merge_discovery(discoveries.get(&fresh.harness), fresh, now),
-                    None => fresh,
-                };
-                discoveries.insert(record.harness, record);
+    with_verified(connection, |reader| {
+        if let Some(rows) = reader.as_ref().and_then(|r| match now_unix {
+            Some(now) => r
+                .discoveries
+                .as_ref()
+                .filter(|(range, _)| range.contains(&now))
+                .map(|(_, rows)| rows),
+            None => r.raw.as_ref(),
+        }) {
+            return Ok(rows.clone());
+        }
+        let mut discoveries = BTreeMap::new();
+        let (mut start, mut end) = (0, u64::MAX);
+        visit(
+            connection,
+            SnapshotKind::AgentCapability,
+            &mut |observation| {
+                if let Observation::Discovery(fresh) = observation {
+                    let record = match now_unix {
+                        Some(now) => {
+                            // merge_discovery 只用時間判斷登入失敗的期限。每一筆都要算，
+                            // 因為較早的失敗也可能被較新的未知狀態繼承。
+                            if let Some(until) = fresh.login_failure_valid_until_unix {
+                                if now < until {
+                                    end = end.min(until - 1);
+                                } else {
+                                    start = start.max(until);
+                                }
+                            }
+                            merge_discovery(discoveries.get(&fresh.harness), fresh, now)
+                        }
+                        None => fresh,
+                    };
+                    discoveries.insert(record.harness, record);
+                }
+            },
+        )?;
+        if let Some(facts) = reader.filter(|_| {
+            discoveries.values().all(|v| {
+                v.available_models.len() <= Batch::ROWS
+                    && v.version.as_ref().map_or(0, String::len)
+                        + v.available_models.iter().map(String::len).sum::<usize>()
+                        <= Batch::BYTES
+            })
+        }) {
+            match now_unix {
+                Some(_) => facts.discoveries = Some((start..=end, discoveries.clone())),
+                None => facts.raw = Some(discoveries.clone()),
             }
-        },
-    )?;
-    Ok(discoveries)
+        }
+        Ok(discoveries)
+    })
 }
 
 enum Observation {

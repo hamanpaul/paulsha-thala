@@ -96,6 +96,8 @@ done
 
 ## 歷史 snapshot
 
+同一條唯讀連線可以重用已核對的額度與探索結果。只在 SQLite 已持有讀取交易、未開啟髒讀且只連接主庫時使用。每類讀取期間保持 `PRAGMA main.data_version` 的游標開啟，版本改變就清除兩類結果，重新核對完整歷史。帶時間的探索結果僅在所有登入失敗期限都未跨越的時間區間內重用。原始觀測分開保存，訂閱的額度時效每次重新計算。寫入連線、可變借用過的連線與超過暫存門檻的資料照常完整讀取。用 `cargo test -p thala-store --test runtime_facts verified_` 核對跨連線提交、回滾、隔離、損壞、暫存遮蔽及登入期限。量測首次讀取時只重播一次，記錄 `load_claim_facts_with_runtime`。重讀計時使用原有 `total_ms`，另記整個測試程序的時間。
+
 計算額度與探索紀錄的摘要時，按既有 JSON 鍵名順序寫出欄位，省去為每筆建立完整物件和重新排序。用 `cargo test -p thala-domain --lib -- snapshot:: digest::` 核對字串跳脫、選填欄位的省略和 null、完整 JSON 位元組及摘要。
 
 Linux ARM64 上的 `sha2` 由共用的 domain 啟用原有的 `asm` 功能，函式庫在執行時檢查處理器支援。單獨建置 store 和整個 workspace 使用相同設定。可執行 `cargo tree --locked -p thala-store -i sha2 -e features` 核對。

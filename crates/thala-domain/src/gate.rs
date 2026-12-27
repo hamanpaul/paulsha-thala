@@ -54,14 +54,8 @@ impl Gate {
             {
                 return false;
             }
-            let parts = path.split('/').collect::<Vec<_>>();
-            parts.iter().enumerate().all(|(index, part)| {
-                if part.is_empty() {
-                    path.ends_with('/') && index == parts.len() - 1
-                } else {
-                    *part != "." && *part != ".."
-                }
-            })
+            path.split_terminator('/')
+                .all(|part| !matches!(part, "" | "." | ".."))
         };
         if self.how_to_execute.trim().is_empty()
             || self.evidence_surfaces.is_empty()
@@ -113,11 +107,31 @@ pub fn gate_self_modification(
     let Some(touched) = touched else {
         return Err("<unknown>".to_owned());
     };
-    for path in touched {
-        if let Some(implementation) = gate.implementation_paths.iter().find(|implementation| {
-            path == *implementation
-                || (implementation.ends_with('/') && path.starts_with(implementation.as_str()))
-        }) {
+    // 命中多層目錄時，最短的目錄前綴在排序後最先出現。
+    if touched.len() < gate.implementation_paths.len() {
+        for path in touched {
+            for (slash, _) in path.match_indices('/') {
+                if let Some(prefix) = gate.implementation_paths.get(&path[..=slash]) {
+                    return Err(prefix.clone());
+                }
+            }
+            if gate.implementation_paths.contains(path) {
+                return Err(path.clone());
+            }
+        }
+        return Ok(());
+    }
+    // 目錄前綴在排序後涵蓋一段連續路徑。若有重疊，較短的前綴也會先命中，
+    // 因此依實作路徑順序找第一個符合者，結果與先走訪變更路徑相同。
+    for implementation in &gate.implementation_paths {
+        if touched
+            .range::<String, _>(implementation..)
+            .next()
+            .is_some_and(|path| {
+                path == implementation
+                    || (implementation.ends_with('/') && path.starts_with(implementation))
+            })
+        {
             return Err(implementation.clone());
         }
     }

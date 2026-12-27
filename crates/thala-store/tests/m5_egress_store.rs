@@ -171,3 +171,51 @@ fn egress_verdicts_reject_half_job_reference() {
         .unwrap_err();
     assert!(error.to_string().contains("CHECK"), "{error}");
 }
+
+#[test]
+fn egress_verdict_batch_preserves_error_order_and_rolls_back_every_row() {
+    use thala_store::connection::StoreError;
+    let conn = common::seeded();
+    let next = || -> i64 {
+        conn.query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let before = next();
+    let good = verdict("first", Some(job()), EgressVerdict::Clean);
+    let mut invalid = verdict("second", None, EgressVerdict::NoHostEvidence);
+    invalid.recorded_unix = u64::MAX;
+    assert!(matches!(
+        record_egress_verdicts(&conn, &[good.clone(), invalid.clone()]),
+        Err(StoreError::InvalidData(message)) if message.contains("recorded_unix")
+    ));
+    assert!(load_egress_verdicts(&conn, None).unwrap().is_empty());
+    assert_eq!(witness(&conn, "egress_verdicts"), (0, None));
+    assert_eq!(next(), before);
+
+    // 暫存表遮蔽主表，讓準備 SQL 必定失敗。第一列的參數錯誤優先，第二列則不應提早檢查。
+    conn.execute_batch("CREATE TEMP TABLE egress_verdicts(unexpected INTEGER)")
+        .unwrap();
+    assert!(matches!(
+        record_egress_verdicts(&conn, std::slice::from_ref(&invalid)),
+        Err(StoreError::InvalidData(message)) if message.contains("recorded_unix")
+    ));
+    assert!(matches!(
+        record_egress_verdicts(&conn, &[good.clone(), invalid]),
+        Err(StoreError::Sqlite(_))
+    ));
+    assert_eq!(next(), before);
+    conn.execute_batch("DROP TABLE temp.egress_verdicts")
+        .unwrap();
+
+    let second = verdict("second", None, EgressVerdict::NoHostEvidence);
+    assert_eq!(record_egress_verdicts(&conn, &[good, second]).unwrap(), 2);
+    let rows = load_egress_verdicts(&conn, None).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].recorded_seq, rows[1].recorded_seq);
+    assert_eq!(witness(&conn, "egress_verdicts"), (2, None));
+    assert_eq!(next(), before + 1);
+}

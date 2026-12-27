@@ -1774,20 +1774,27 @@ pub fn record_egress_verdicts(
     immediate(connection, |tx| {
         let seq = allocate_seq(tx)?;
         let mut total = 0;
+        // 先驗證當列的參數，再準備第一筆 SQL，保留參數錯誤與 SQLite 錯誤的先後順序。
+        let mut insert = None;
         for record in records {
-            total += tx.execute(
-                "INSERT INTO egress_verdicts(session, job_id, attempt, egress_suspect, verdict_json,
-                   recorded_unix, recorded_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    record.session,
-                    record.job.as_ref().map(|job| job.job.as_ref()),
-                    record.job.as_ref().map(|job| job.attempt),
-                    record.egress_suspect,
-                    serde_json::to_string(&record.verdict)?,
-                    unix(record.recorded_unix, "recorded_unix")?,
-                    seq,
-                ],
-            )?;
+            let verdict = serde_json::to_string(&record.verdict)?;
+            let recorded_unix = unix(record.recorded_unix, "recorded_unix")?;
+            let statement = match &mut insert {
+                Some(statement) => statement,
+                first @ None => first.insert(tx.prepare(
+                    "INSERT INTO egress_verdicts(session, job_id, attempt, egress_suspect, verdict_json,
+                       recorded_unix, recorded_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?),
+            };
+            total += statement.execute(params![
+                record.session,
+                record.job.as_ref().map(|job| job.job.as_ref()),
+                record.job.as_ref().map(|job| job.attempt),
+                record.egress_suspect,
+                verdict,
+                recorded_unix,
+                seq,
+            ])?;
         }
         witness_bump(tx, "egress_verdicts", total)?;
         Ok(total)

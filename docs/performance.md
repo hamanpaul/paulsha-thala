@@ -83,7 +83,7 @@ done
 
 ## 多個 job 的外連判定
 
-定稿核對用量原始檔時，逐行計算摘要，讀取最後一個 `result` 的判定與用量。遇到無效 JSON 仍讀到檔尾，沿用讀檔、摘要、審查判定和用量的錯誤順序。用 `cargo test -p thala-daemon --features test-support --lib report::usage::` 核對。比較記憶體時，分開量測單行、多行進度後接一筆結果、連續兩個長結果及最後一行損壞的情況。
+定稿核對用量原始檔時，逐行計算摘要，保留最後一個 `result` 的判定。`parse_harness_usage` 只為 Claude 呼叫 `parse_claude_stream_json` 讀取用量欄位。遇到無效 JSON 仍讀到檔尾，沿用讀檔、摘要、審查判定和用量的錯誤順序。用 `cargo test -p thala-daemon --features test-support --lib report::usage::` 核對。比較記憶體時，分開量測單行、多行進度後接一筆結果、連續兩個長結果及最後一行損壞的情況。
 
 `trial egress-verdict` 和 `report --evidence-draft` 在同一份 SQLite snapshot 中讀取證據。兩者都按 job 原序收回結果。前者在讀取歷史前先釋放樣本和證據索引，在輸出前釋放歷史狀態。讀取連線的維護鎖仍持有到指令結束。按 job 數和事件數估計工作量，執行緒上限取可用 CPU 數、16、job 數除以 16 和估計比對次數除以 50 萬的最小值。工作量不足、只有單核或無法建立執行緒時，由原執行緒完成。SQLite 連線、資料庫寫入與輸出只在原執行緒處理。定稿時逐一比對摘要，不保留所有重算的判定。
 

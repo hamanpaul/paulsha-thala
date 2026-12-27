@@ -3,7 +3,6 @@ use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as ShaDigest, Sha256};
-use thala_domain::agent::HarnessKind;
 use thala_domain::budget::UsageSourceKind;
 use thala_domain::digest::Digest;
 use thala_domain::measurement::ControlSampleRecord;
@@ -17,17 +16,15 @@ pub(crate) struct UsageTotals {
     pub(crate) requests: u64,
 }
 
-impl UsageTotals {
-    fn from_result(result: &serde_json::Value) -> Option<Self> {
-        let usage = result.get("usage")?;
-        Some(Self {
-            input: usage.get("input_tokens")?.as_u64()?,
-            output: usage.get("output_tokens")?.as_u64()?,
-            cache_read: usage.get("cache_read_input_tokens")?.as_u64()?,
-            cache_write: usage.get("cache_creation_input_tokens")?.as_u64()?,
-            requests: result.get("num_turns")?.as_u64()?,
-        })
-    }
+fn parse_claude_stream_json(result: &serde_json::Value) -> Option<UsageTotals> {
+    let usage = result.get("usage")?;
+    Some(UsageTotals {
+        input: usage.get("input_tokens")?.as_u64()?,
+        output: usage.get("output_tokens")?.as_u64()?,
+        cache_read: usage.get("cache_read_input_tokens")?.as_u64()?,
+        cache_write: usage.get("cache_creation_input_tokens")?.as_u64()?,
+        requests: result.get("num_turns")?.as_u64()?,
+    })
 }
 
 #[derive(Default)]
@@ -42,7 +39,13 @@ struct RawUsage {
 }
 
 impl RawUsage {
-    fn read(input: &mut dyn BufRead, parse: bool) -> io::Result<Self> {
+    fn parse_harness_usage(
+        input: &mut dyn BufRead,
+        claude: bool,
+        check_review: bool,
+    ) -> io::Result<Self> {
+        // 審查結果可能來自其他工具。目前只採用 Claude 已確認的用量格式。
+        let parse = claude || check_review;
         let mut hash = Sha256::new();
         let mut result = Ok(UsageResult::default());
         let mut line = Vec::new();
@@ -64,7 +67,11 @@ impl RawUsage {
                             .as_str()
                             .is_some_and(|value| value.trim() == "PASS")
                             && row["is_error"] != true,
-                        usage: UsageTotals::from_result(&row),
+                        usage: if claude {
+                            parse_claude_stream_json(&row)
+                        } else {
+                            None
+                        },
                     });
                 }
                 Ok(_) => {}
@@ -80,11 +87,7 @@ impl RawUsage {
         })
     }
 
-    fn usage(&self, harness: HarnessKind) -> Option<UsageTotals> {
-        // 目前只有 Claude 的事件與用量欄位已確認。其他工具不推測事件格式。
-        if harness != HarnessKind::Claude {
-            return None;
-        }
+    fn usage(&self) -> Option<UsageTotals> {
         self.result.as_ref().ok()?.usage
     }
 }
@@ -103,10 +106,10 @@ pub(crate) fn verify_control_raw(
             .and_then(|name| name.to_str())
             .ok_or_else(|| "control review filename".to_owned())?
             .replace(".direct-subagent.jsonl", ".review.jsonl");
-        let claude = sample.reviewer.harness == "claude";
         let raw = read_raw_usage(
             &raw_dir.join(filename),
-            sample.first_review_passed || claude,
+            &sample.reviewer.harness,
+            sample.first_review_passed,
         )?;
         if !raw.digest.matches_hex(&review.raw_usage_digest) {
             return Err("control review raw digest mismatch".into());
@@ -120,11 +123,7 @@ pub(crate) fn verify_control_raw(
                 return Err("control review result mismatch".into());
             }
         }
-        let usage = if claude {
-            raw.usage(HarnessKind::Claude)
-        } else {
-            None
-        };
+        let usage = raw.usage();
         let expected = UsageTotals {
             input: review.input_tokens,
             output: review.output_tokens,
@@ -148,20 +147,18 @@ pub(crate) fn verify_control_raw(
         }
     }
     let path = raw_usage_path(sample, raw_dir)?;
-    let raw = read_raw_usage(&path, sample.agent_model.harness == "claude")?;
+    let raw = read_raw_usage(&path, &sample.agent_model.harness, false)?;
     if !raw.digest.matches_hex(&sample.raw_usage_digest) {
         return Err("(u) raw_usage_digest".to_owned());
     }
 
-    let harness = match sample.agent_model.harness.as_str() {
-        "claude" => HarnessKind::Claude,
-        "pi" => HarnessKind::Pi,
-        "copilot" => HarnessKind::Copilot,
-        "codex" => HarnessKind::Codex,
-        "agy" => HarnessKind::Agy,
-        _ => return Err("control usage unobservable".to_owned()),
-    };
-    match raw.usage(harness) {
+    if !matches!(
+        sample.agent_model.harness.as_str(),
+        "claude" | "pi" | "copilot" | "codex" | "agy"
+    ) {
+        return Err("control usage unobservable".to_owned());
+    }
+    match raw.usage() {
         Some(usage)
             if usage.input == sample.input_tokens
                 && usage.output == sample.output_tokens
@@ -201,7 +198,7 @@ fn raw_usage_path(sample: &ControlSampleRecord, raw_dir: &Path) -> Result<PathBu
     Ok(raw_dir.join(format!("{pair}.{arm}.jsonl")))
 }
 
-fn read_raw_usage(path: &Path, parse: bool) -> Result<RawUsage, String> {
+fn read_raw_usage(path: &Path, harness: &str, check_review: bool) -> Result<RawUsage, String> {
     let metadata = fs::symlink_metadata(path).map_err(|_| "raw usage file missing".to_owned())?;
     if !metadata.file_type().is_file() {
         return Err("raw usage file invalid".to_owned());
@@ -230,7 +227,7 @@ fn read_raw_usage(path: &Path, parse: bool) -> Result<RawUsage, String> {
     {
         return Err("raw usage file invalid".to_owned());
     }
-    RawUsage::read(&mut BufReader::new(file), parse)
+    RawUsage::parse_harness_usage(&mut BufReader::new(file), harness == "claude", check_review)
         .map_err(|_| "raw usage file unreadable".to_owned())
 }
 
@@ -251,9 +248,9 @@ mod tests {
     use super::{verify_control_raw, Digest, RawUsage, Sha256, ShaDigest, UsageTotals};
 
     fn parse_harness_usage(harness: HarnessKind, mut bytes: &[u8]) -> Option<UsageTotals> {
-        RawUsage::read(&mut bytes, harness == HarnessKind::Claude)
+        RawUsage::parse_harness_usage(&mut bytes, harness == HarnessKind::Claude, false)
             .unwrap()
-            .usage(harness)
+            .usage()
     }
 
     fn raw_usage_digest(bytes: &[u8]) -> String {

@@ -1196,8 +1196,8 @@ fn egress_suspects(
     connection: &Connection,
 ) -> Result<impl Iterator<Item = (Option<JobRef>, String, bool)>, thala_store::connection::StoreError>
 {
-    use thala_domain::trial::{egress_verdict_blocks, EgressHistoryStatus, EgressVerdict};
-    let mut history = BTreeMap::<_, EgressHistoryStatus>::new();
+    use thala_domain::trial::{egress_verdict_blocks, EgressHistoryFacts, EgressVerdict};
+    let mut history = BTreeMap::<_, EgressHistoryFacts>::new();
     let mut suspects = Vec::new();
     thala_store::facts::visit_egress_verdicts(connection, None, |row| {
         let direct = matches!(

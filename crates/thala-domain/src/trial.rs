@@ -505,13 +505,13 @@ pub fn egress_verdict_blocks(verdict: &EgressVerdict) -> bool {
 
 /// R84 的歷史判定只需記住三件事。是否有可揭露的違規須看到最後一筆才能確定。
 #[derive(Default)]
-pub struct EgressHistoryStatus {
+pub struct EgressHistoryFacts {
     suspect: bool,
     disclosed: bool,
     protected_or_bypassed: bool,
 }
 
-impl EgressHistoryStatus {
+impl EgressHistoryFacts {
     pub fn observe(&mut self, verdict: &EgressVerdict, suspect: bool) {
         self.suspect |= suspect;
         match verdict {
@@ -540,7 +540,7 @@ impl EgressHistoryStatus {
 /// 不得洗除：host 保護違規與 `JudgmentProxyBypass` 一律擋；`egress_suspect` 為真、這組歷史卻沒有任何可揭露的
 /// `Violation` 能解釋它，無法分類，fail-closed。可揭露的歷史 `Violation` 只揭露。
 pub fn egress_history_blocks(records: &[&EgressVerdictRecord]) -> bool {
-    let mut status = EgressHistoryStatus::default();
+    let mut status = EgressHistoryFacts::default();
     for record in records {
         status.observe(&record.verdict, record.egress_suspect);
         if status.protected_or_bypassed {
@@ -1787,7 +1787,7 @@ mod tests {
                             || matches!(v, EgressVerdict::JudgmentProxyBypass { .. })
                     });
                     for mask in 0..8 {
-                        let mut status = EgressHistoryStatus::default();
+                        let mut status = EgressHistoryFacts::default();
                         for (index, verdict) in group.iter().enumerate() {
                             status.observe(verdict, mask & (1 << index) != 0);
                         }

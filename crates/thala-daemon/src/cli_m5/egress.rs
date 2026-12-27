@@ -14,7 +14,7 @@ use thala_domain::ids::JobId;
 use thala_domain::ids::Seq;
 use thala_domain::job::JobRef;
 use thala_domain::trial::{
-    egress_verdict_blocks, EgressHistoryStatus, EgressHostEventRecord, EgressVerdict,
+    egress_verdict_blocks, EgressHistoryFacts, EgressHostEventRecord, EgressVerdict,
     EgressVerdictRecord,
 };
 
@@ -388,14 +388,14 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
 
 #[derive(Default)]
 struct JobHistory {
-    status: EgressHistoryStatus,
+    status: EgressHistoryFacts,
     // 同 session 最後一列與本次判定相同才保留其 suspect，讀完歷史才知道最終的 suspect。
     latest_matching_suspect: Option<bool>,
 }
 
 struct SessionHistory {
     jobs: Vec<JobHistory>,
-    container: EgressHistoryStatus,
+    container: EgressHistoryFacts,
     known: Vec<bool>,
 }
 
@@ -403,7 +403,7 @@ impl SessionHistory {
     fn new(report: &SessionVerdict) -> Self {
         Self {
             jobs: report.jobs.iter().map(|_| JobHistory::default()).collect(),
-            container: EgressHistoryStatus::default(),
+            container: EgressHistoryFacts::default(),
             known: vec![false; report.container.len()],
         }
     }

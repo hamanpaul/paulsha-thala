@@ -19,6 +19,44 @@ def shell(script):
 
 
 class P13(unittest.TestCase):
+    def test_egress_state_uses_first_value_and_rereads_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            result = shell(fr"""set -euo pipefail
+source "{CTL}/egress-capture.sh"
+f="{root}/.state"
+printf '%s\n' 'not_session=other' 'session=  x=a\b  ' 'session=ignored' 'pids=23 45' > "$f"
+thala_ctl_egress_state_field "$f" session current
+thala_ctl_egress_state_field "$f" pids pids
+printf '<%s><%s>' "$current" "$pids"
+printf 'session=\nsession=y\n' > "$f"
+thala_ctl_egress_state_field "$f" session current
+thala_ctl_egress_state_field "$f" pids pids
+printf '<%s><%s>' "$current" "$pids"
+printf 'session=next' > "$f"
+thala_ctl_egress_state_field "$f" session current
+printf '<%s>' "$current"
+""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, r'<  x=a\b  ><23 45><><><next>')
+            self.assertEqual(result.stderr, '')
+
+    def test_egress_unusual_state_preserves_pipeline_output_and_errors(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / '.state'
+            for payload in (None, b'session=x\0y\n', b'x' * 5000 + b'\nsession=z=a\n',
+                            b'session=first\nsession=bad\xff\n'):
+                if payload is not None:
+                    path.write_bytes(payload)
+                with self.subTest(payload_size=len(payload or b'')):
+                    result = shell(fr"""set -euo pipefail
+source "{CTL}/egress-capture.sh"
+f="{path}"
+expected="$(grep -E '^session=' "$f" 2>"$f.expected" | head -n 1 | cut -d= -f2- || true)"
+thala_ctl_egress_state_field "$f" session current 2>"$f.actual"
+[[ "$expected" == "$current" ]] && cmp "$f.expected" "$f.actual"
+""")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_rollback_rejects_incompatible_evidence_contract(self):
         result = shell(f'source "{CTL}/common.sh"; thala_ctl_control_evidence_compatible old')
         self.assertEqual(result.returncode, 3)

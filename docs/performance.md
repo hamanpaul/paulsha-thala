@@ -102,7 +102,13 @@ done
 
 ## 歷史 snapshot
 
-同一條唯讀連線可以重用已核對的額度與探索結果。只在 SQLite 已持有讀取交易、未開啟髒讀且只連接主庫時使用。每類讀取期間保持 `PRAGMA main.data_version` 的游標開啟，版本改變就清除兩類結果，重新核對完整歷史。帶時間的探索結果僅在所有登入失敗期限都未跨越的時間區間內重用。同一輪可一併保存各工具最後一筆原始觀測。依時間合併登入狀態時，各工具仍遵循觀測的先後順序。訂閱的額度時效每次重新計算。寫入連線、可變借用過的連線與超過暫存門檻的資料照常完整讀取。用 `cargo test -p thala-store --test runtime_facts verified_` 核對跨連線提交、回滾、隔離、損壞、暫存遮蔽及登入期限。量測首次讀取時只重播一次，記錄 `load_claim_facts_with_runtime`。重讀計時使用原有 `total_ms`，另記整個測試程序的時間。
+在同一條唯讀連線或經 `open_checked` 開啟的可寫連線上，只有 SQLite 持有讀取交易、未開啟髒讀、沒有附加資料庫或會遮蔽主庫的暫存物件時，才會重用已核對的額度與探索結果。可寫連線的暫存稽核觸發器仍然啟用。
+
+每類讀取期間都保持 `PRAGMA main.data_version` 的游標開啟。其他連線提交讓版本改變，同一條可寫連線則透過提交回呼記錄變動。任一情形都清除兩類結果，重新核對歷史。更改 SQLite 讀取授權會使預備陳述式失效，即使版本沒變，版本查詢被重新編譯或淘汰時也會重新核對。寫入交易內、可變借用過的連線、呼叫端取代或移除提交回呼後，以及超過暫存門檻的資料，仍完整讀取。
+
+帶時間的探索結果只在所有登入失敗期限都未跨越的時間區間內重用。同一輪可一併保存各工具最後一筆原始觀測。依時間合併登入狀態時，各工具仍遵循觀測的先後順序。訂閱的額度時效每次重新計算。
+
+用 `cargo test -p thala-store --test runtime_facts verified_` 核對同一連線和跨連線提交、回滾、隔離、損壞、暫存遮蔽、授權改變及登入期限。量測首次讀取時只重播一次，記錄 `load_claim_facts_with_runtime`。重讀計時使用原有 `total_ms`，另記整個測試程序的時間。
 
 計算額度與探索紀錄的摘要時，按既有 JSON 鍵名順序寫出欄位，省去為每筆建立完整物件和重新排序。用 `cargo test -p thala-domain --lib -- snapshot:: digest::` 核對字串跳脫、選填欄位的省略和 null、完整 JSON 位元組及摘要。
 
@@ -159,6 +165,10 @@ cargo test -p thala-domain --lib criterion_evidence_preserves
 cargo test -p thala-domain --lib evidence_order_falls_back
 cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_unrelated_call
 ```
+
+## Core 鎖探測
+
+Unix 上 daemon 探測 Core 鎖成功後立即解鎖，以免同時啟動的子程序繼承檔案描述元，讓探測用的鎖持續到子程序執行新程式。Core 自己持有的鎖不受影響。用 `cargo test -p thala-daemon --bin thala-daemon core_lock_probe_` 核對描述元仍有副本及另一個 Core 持有鎖的情境。
 
 ## 容器監看
 

@@ -1446,10 +1446,7 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "test-support"))]
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/common/isolated.rs"
-    ));
+    use crate::isolated::run_isolated;
 
     #[cfg(unix)]
     static TEST_BACKGROUND_WORKER: Mutex<()> = Mutex::new(());

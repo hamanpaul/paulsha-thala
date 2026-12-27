@@ -22,6 +22,9 @@ pub mod github;
 pub mod harness_config;
 pub mod harvest;
 pub mod installer;
+#[cfg(all(test, any(target_os = "linux", all(unix, feature = "test-support"))))]
+#[path = "../tests/common/isolated.rs"]
+mod isolated;
 pub mod isolation_run;
 pub mod judgment_provider;
 pub mod launch;

@@ -612,7 +612,7 @@ pub fn load_snapshot(connection: &Connection, id: &SnapshotId) -> Result<Snapsho
     let kind = text_column(row, 0)?;
     let (observed, body, digest) = snapshot_fields(row)?;
     let kind = decode(&format!("\"{kind}\""))?;
-    verify_snapshot(kind, observed, &body, &digest, id.as_ref())
+    verify_snapshot(kind, observed, &body, &digest, id.as_ref(), &mut Vec::new())
 }
 
 pub(crate) fn snapshot_tags(snapshot: SnapshotKind) -> (&'static str, &'static str) {
@@ -650,10 +650,12 @@ fn verify_snapshot(
     body_json: &str,
     body_digest: &str,
     id: &str,
+    buffer: &mut Vec<u8>,
 ) -> Result<Snapshot, StoreError> {
     let body: SnapshotBody = decode(body_json)?;
-    let (snapshot, expected_digest) = Snapshot::new_with_body_digest(kind, seq(observed)?, body)
-        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    let (snapshot, expected_digest) =
+        Snapshot::new_with_body_digest_in(kind, seq(observed)?, body, buffer)
+            .map_err(|error| StoreError::InvalidData(error.to_string()))?;
     if snapshot.id.as_ref() != id {
         return Err(StoreError::InvalidData("snapshot id 不符合 body".into()));
     }

@@ -89,6 +89,7 @@ impl Batch {
 
     fn verify(self, kind: SnapshotKind) -> Result<Vec<Observation>, StoreError> {
         let mut start = 0;
+        let mut buffer = Vec::new();
         let mut results = Vec::with_capacity(self.rows.len());
         for (observed, body, digest, end) in self.rows {
             let id = &self.text[start..body];
@@ -98,9 +99,23 @@ impl Batch {
                 &self.text[body..digest],
                 &self.text[digest..end],
                 id,
+                &mut buffer,
             )
             .map_err(|error| invalid(id, error))?;
-            project(snapshot.body, &mut |record| results.push(record));
+            // 相鄰且訂閱、模型都相同的額度只會保留最後一筆。每筆仍先完整驗證，
+            // 探索紀錄則有登入期限的合併規則，須全部按序回傳。
+            project(snapshot.body, &mut |record| {
+                if let (Some(Observation::Quota(last)), Observation::Quota(next)) =
+                    (results.last(), &record)
+                {
+                    if last.subscription == next.subscription
+                        && last.agent_model == next.agent_model
+                    {
+                        results.pop();
+                    }
+                }
+                results.push(record);
+            });
             start = end;
         }
         Ok(results)
@@ -132,6 +147,7 @@ struct Workers {
     idle: Vec<Worker>,
     pending: VecDeque<Worker>,
     batch: Batch,
+    buffer: Vec<u8>,
 }
 
 impl Workers {
@@ -194,8 +210,12 @@ impl Workers {
             self.drain(kind, emit)?;
         }
         let (observed, body, digest) = fields.map_err(|error| invalid(id, error.into()))?;
-        let snapshot = verify_snapshot(kind, observed, &body, &digest, id)
+        let snapshot = verify_snapshot(kind, observed, &body, &digest, id, &mut self.buffer)
             .map_err(|error| invalid(id, error))?;
+        // 大列直讀後釋放暫存，避免後續整輪保留尖峰配置。
+        if self.buffer.capacity() > Batch::BYTES {
+            self.buffer = Vec::new();
+        }
         project(snapshot.body, emit);
         Ok(())
     }

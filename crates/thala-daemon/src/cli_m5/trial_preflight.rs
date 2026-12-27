@@ -174,29 +174,13 @@ pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String,
 /// Read-only current judgment evidence, kept with the authorized shadow readers (§10.3).
 pub(super) fn judgment_status(config: &DaemonConfig) -> Result<String, CliError> {
     use super::trial::{now_unix, open_write, refuse};
-    use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
     let conn = open_write(config)?;
     let now = now_unix().saturating_mul(1000);
     let installed = thala_store::facts::load_active_measurement_freeze(&conn)
         .map_err(|_| CliError::Store)?
         .map_or(0, |(_, unix)| unix.saturating_mul(1000));
     let cutoff = installed.max(now.saturating_sub(86_400_000));
-    let calls =
-        thala_store::facts::load_judgment_provider_calls(&conn).map_err(|_| CliError::Store)?;
-    let proxies =
-        thala_store::facts::load_judgment_proxy_events(&conn).map_err(|_| CliError::Store)?;
-    let answer = calls.iter().any(|call| {
-        call.outcome == JudgmentCallOutcomeKind::Answer
-            && call.started_unix_ms >= cutoff
-            && call.proxy_event.as_ref().is_some_and(|id| {
-                proxies.iter().any(|p| {
-                    &p.event_id == id && p.refusal.is_none() && p.upstream_remote_addr.is_some()
-                })
-            })
-    });
-    let refused = proxies
-        .iter()
-        .any(|p| p.opened_unix_ms >= cutoff && p.refusal.is_some());
+    let current = current_judgment_answer(&conn, cutoff)?;
     let mut bypass = false;
     thala_store::facts::visit_egress_samples(&conn, |sample| {
         bypass |= sample.uid == Some(23_013)
@@ -206,10 +190,35 @@ pub(super) fn judgment_status(config: &DaemonConfig) -> Result<String, CliError>
                 || sample.remote_addr.ends_with(":0"));
     })
     .map_err(|_| CliError::Store)?;
-    if !answer || refused || bypass {
+    if !current || bypass {
         return Err(refuse("REFUSED：缺少當期 JEV answer／proxy 證據"));
     }
     Ok("{\"current_jev_answer\":true}".into())
+}
+
+// watch 只需知道是否存在符合的 answer，以及整個時窗是否有拒絕。
+// 即使已找到兩者，也須讀完後續資料以回報損壞的紀錄。
+fn current_judgment_answer(conn: &rusqlite::Connection, cutoff: u64) -> Result<bool, CliError> {
+    let mut answers = BTreeSet::new();
+    thala_store::facts::visit_judgment_provider_calls(conn, &mut |call| {
+        if call.outcome == JudgmentCallOutcomeKind::Answer && call.started_unix_ms >= cutoff {
+            if let Some(id) = call.proxy_event {
+                answers.insert(id);
+            }
+        }
+    })
+    .map_err(|_| CliError::Store)?;
+    let mut answer = false;
+    let mut refused = false;
+    thala_store::facts::visit_judgment_proxy_events_unordered(conn, &mut |event| {
+        if event.refusal.is_some() {
+            refused |= event.opened_unix_ms >= cutoff;
+        } else if !answer && event.upstream_remote_addr.is_some() {
+            answer = answers.contains(&event.event_id);
+        }
+    })
+    .map_err(|_| CliError::Store)?;
+    Ok(answer && !refused)
 }
 
 #[cfg(test)]
@@ -1846,6 +1855,45 @@ mod tests {
             cost_estimated: false,
             deferral: None,
             recorded_seq: thala_domain::ids::Seq(1),
+        }
+    }
+
+    #[test]
+    fn judgment_status_checks_cutoff_refusal_and_corrupt_later_rows() {
+        use thala_store::write::{record_judgment_provider_call, record_judgment_proxy_event};
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+        let db = thala_store::connection::open_in_memory().unwrap();
+        let facts = ClaimFactsBuilder::development_m3().build();
+        write_claim_facts_fixture(&db, &facts).unwrap();
+        assert!(!current_judgment_answer(&db, NOW).unwrap());
+        let event = record_judgment_proxy_event(&db, &proxy_event("", false, NOW - 1)).unwrap();
+        db.execute(
+            "INSERT INTO judgment_shadow_inputs(shadow_id,claim_id,point,request_json,request_digest,actual_json,feature_schema_revision,recorded_unix,recorded_seq)
+             VALUES ('shadow-1',?1,'sizing_and_usage_forecast','{}',?2,'{}','1',1,1)",
+            rusqlite::params![facts.claim.id.as_ref(), "0".repeat(64)],
+        ).unwrap();
+        let mut call = answer_call(Some(&event.event_id), NOW);
+        call.local_addr = Some(event.peer_addr);
+        record_judgment_provider_call(&db, &call).unwrap();
+        assert!(current_judgment_answer(&db, NOW).unwrap());
+        assert!(!current_judgment_answer(&db, NOW + 1).unwrap());
+        let mut refused = proxy_event("", true, NOW - 1);
+        refused.target = None;
+        refused.upstream_remote_addr = None;
+        refused.upstream_local_addr = None;
+        record_judgment_proxy_event(&db, &refused).unwrap();
+        assert!(current_judgment_answer(&db, NOW).unwrap());
+        assert!(!current_judgment_answer(&db, NOW - 1).unwrap());
+        db.execute(
+            "INSERT INTO judgment_proxy_events(event_id,peer_addr,peer_uid,refusal,opened_unix_ms,closed_unix_ms,recorded_seq)
+             VALUES ('bad','127.0.0.1:9999',4294967296,'peer_unresolved',1,2,100)",
+            [],
+        ).unwrap();
+        for cutoff in [NOW - 1, NOW, NOW + 1] {
+            assert!(matches!(
+                current_judgment_answer(&db, cutoff),
+                Err(CliError::Store)
+            ));
         }
     }
 

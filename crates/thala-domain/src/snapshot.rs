@@ -202,7 +202,14 @@ impl Snapshot {
         observed_seq: Seq,
         body: SnapshotBody,
     ) -> Result<Self, DomainError> {
-        Ok(Self::with_identity(kind, observed_seq, body, |_, _| ())?.0)
+        Ok(Self::with_identity(
+            kind,
+            observed_seq,
+            body,
+            &mut Vec::with_capacity(128),
+            |_, _| (),
+        )?
+        .0)
     }
 
     /// 同一份已排序的 JSON 同時核對 snapshot id 與 body 摘要，避免重編整個 body。
@@ -211,7 +218,17 @@ impl Snapshot {
         observed_seq: Seq,
         body: SnapshotBody,
     ) -> Result<(Self, Digest), DomainError> {
-        Self::with_identity(kind, observed_seq, body, |body, bytes| {
+        Self::new_with_body_digest_in(kind, observed_seq, body, &mut Vec::with_capacity(128))
+    }
+
+    /// 批次載入時只重用暫存空間。每筆仍完整驗證種類、重建 id 與 body 摘要。
+    pub fn new_with_body_digest_in(
+        kind: SnapshotKind,
+        observed_seq: Seq,
+        body: SnapshotBody,
+        buffer: &mut Vec<u8>,
+    ) -> Result<(Self, Digest), DomainError> {
+        Self::with_identity(kind, observed_seq, body, buffer, |body, bytes| {
             body.digest_with(|| Digest::of_canonical_bytes(bytes))
         })
     }
@@ -220,18 +237,20 @@ impl Snapshot {
         kind: SnapshotKind,
         observed_seq: Seq,
         body: SnapshotBody,
+        bytes: &mut Vec<u8>,
         inspect: impl FnOnce(&SnapshotBody, &[u8]) -> T,
     ) -> Result<(Self, T), DomainError> {
         body.validate_kind(kind)?;
         // canonical_json 的 tuple 是無空白的 JSON 陣列。接上第三項前先記住其起點。
         // 前兩項只有字串和整數，沒有需要重新排列的物件鍵。
-        let mut bytes = serde_json::to_vec(&(kind, observed_seq)).expect("kind 和序號可序列化");
+        bytes.clear();
+        serde_json::to_writer(&mut *bytes, &(kind, observed_seq)).expect("kind 和序號可序列化");
         *bytes.last_mut().expect("JSON 陣列必有右括號") = b',';
         let start = bytes.len();
-        body.append_canonical(&mut bytes);
+        body.append_canonical(bytes);
         let result = inspect(&body, &bytes[start..]);
         bytes.push(b']');
-        let id = SnapshotId(Digest::of_canonical_bytes(&bytes).to_string());
+        let id = SnapshotId(Digest::of_canonical_bytes(bytes).to_string());
         Ok((
             Self {
                 id,
@@ -317,6 +336,7 @@ mod tests {
 
     #[test]
     fn shared_identity_keeps_canonical_body_digest_and_skill_list_rule() {
+        let mut buffer = vec![0xff; 4096];
         for (kind, body) in [
             (
                 SnapshotKind::PullRequest,
@@ -354,6 +374,19 @@ mod tests {
             assert_eq!(snapshot.id.as_ref(), id.to_string());
             assert_eq!(actual, digest);
             assert_eq!(snapshot.body.body_digest(), digest);
+            let (reused, actual) = Snapshot::new_with_body_digest_in(
+                kind,
+                snapshot.observed_seq,
+                snapshot.body.clone(),
+                &mut buffer,
+            )
+            .unwrap();
+            assert_eq!(
+                buffer,
+                crate::digest::canonical_json(&(kind, snapshot.observed_seq, &snapshot.body))
+            );
+            assert_eq!(reused, snapshot);
+            assert_eq!(actual, digest);
         }
     }
 

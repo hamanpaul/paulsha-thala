@@ -1227,6 +1227,29 @@ fn quota_batches_keep_each_subscription_when_the_worker_count_grows() {
 }
 
 #[test]
+fn quota_batches_keep_the_last_record_for_each_subscription_and_model() {
+    let db = thala_store::connection::open_in_memory().unwrap();
+    let mut expected = BTreeMap::new();
+    for at in 1..=1100 {
+        let SnapshotBody::Quota(mut quota) = quota_body(at) else {
+            unreachable!()
+        };
+        // 同一訂閱連續更新和間隔更新，模型或工具名稱不同都要分開保留。
+        quota.subscription = format!("team-{}", at / 31 % 2);
+        quota.agent_model.harness = format!("tool-{}", at / 67 % 2);
+        quota.agent_model.model = format!("model-{}", at / 19 % 3);
+        expected.insert(
+            (quota.subscription.clone(), quota.agent_model.clone()),
+            quota.clone(),
+        );
+        let row = Snapshot::new(SnapshotKind::Quota, Seq(at), SnapshotBody::Quota(quota)).unwrap();
+        thala_store::write::insert_snapshot(&db, &row).unwrap();
+    }
+    let (_, quotas) = thala_store::facts::load_runtime_agent_observations(&db).unwrap();
+    assert_eq!(quotas, expected.into_values().collect::<Vec<_>>());
+}
+
+#[test]
 fn quota_batches_keep_the_first_failure_and_resume_after_isolation() {
     use rusqlite::{types::Type, Error};
     use thala_store::connection::{open_in_memory, StoreError};

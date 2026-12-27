@@ -1777,7 +1777,7 @@ pub(super) fn load_child_outputs(
         let facts = super::load_claim_base(
             connection,
             &spawn.child,
-            super::Subscriptions::Stored(subscriptions.take()),
+            super::ClaimRead::Stored(subscriptions.take()),
         )?;
         if let Some(candidate) = thala_domain::child_claim::child_output_ready(&facts) {
             outputs.insert(spawn.child.clone(), candidate);

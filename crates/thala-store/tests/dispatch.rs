@@ -171,6 +171,52 @@ fn dispatch_job_ledger_sequence_passes_ledger_apply() {
 }
 
 #[test]
+fn dispatch_rechecks_the_ledger_after_job_insert_and_uses_the_allocated_reserve_seq() {
+    for (when, expected) in [
+        ("before", "budget ledger Reserve"),
+        ("after", "budget ledger Estimate"),
+        ("broken", "ledger job reference"),
+    ] {
+        let (connection, facts, budget) = seeded_m3(2);
+        let record = dispatch_record(&facts, &budget, "recheck", 1);
+        // 試算的 Reserve 序號為 0，先於超額釋放。真正入帳的序號在兩筆舊分錄之後。
+        if when == "before" {
+            connection.execute_batch(
+                "INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, seq)
+                 VALUES ('old-1','wp4-budget','other','release',10,1),
+                        ('old-2','wp4-budget','other','reserve',95,2);
+                 UPDATE sequence SET next = 1000 WHERE name = 'facts';"
+            ).unwrap();
+        } else {
+            let (amount, attempt) = if when == "broken" {
+                (0, "1")
+            } else {
+                (101, "NULL")
+            };
+            connection.execute_batch(&format!(
+                "CREATE TEMP TRIGGER on_dispatch AFTER INSERT ON jobs BEGIN
+                 INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, attempt, seq)
+                 VALUES ('new','wp4-budget','other','reserve',{amount},{attempt},1); END;"
+            )).unwrap();
+        }
+        let before = load_ledger(&connection, &facts.claim.id).unwrap();
+        let error = dispatch_job(&connection, &record, 8, 10)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{when}: {error}");
+        assert_eq!(load_ledger(&connection, &facts.claim.id).unwrap(), before);
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE job_id='recheck'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+}
+
+#[test]
 fn dispatch_job_refuses_when_slots_full() {
     let (connection, facts, budget) = seeded_m3(1);
     let first = dispatch_record(&facts, &budget, "first", 1);

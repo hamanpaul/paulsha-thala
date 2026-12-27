@@ -4772,6 +4772,19 @@ fn same_dispatch_binding(stored: &Job, requested: &Job) -> bool {
         && stored.generation == requested.generation
 }
 
+fn validate_stored_ledger(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    budget: &Budget,
+    entry: &LedgerEntry,
+    step: &str,
+) -> Result<(), StoreError> {
+    thala_domain::budget::ledger_apply_in_order(budget, entry, |visit| {
+        crate::facts::visit_ledger(tx, claim, None, visit)
+    })?
+    .map_err(|error| ledger_store_error(step, error))
+}
+
 fn ledger_store_error(step: &str, error: LedgerError) -> StoreError {
     StoreError::InvalidData(format!("budget ledger {step} 轉移不合法：{error}"))
 }
@@ -6903,9 +6916,7 @@ fn supersede_ready_job_tx(
                 settlement_key: key,
                 seq: Seq(allocate_seq(tx)? as u64),
             };
-            let projected = crate::facts::load_ledger(tx, &claim)?;
-            ledger_apply(&budget, &projected, &entry)
-                .map_err(|error| ledger_store_error("supersede", error))?;
+            validate_stored_ledger(tx, &claim, &budget, &entry, "supersede")?;
             insert_ledger_entry_tx(tx, &entry)?;
         }
     }
@@ -7162,9 +7173,7 @@ pub fn launch_job(
                 settlement_key: None,
                 seq: Seq(allocate_seq(tx)? as u64),
             };
-            let current_history = crate::facts::load_ledger(tx, &claim)?;
-            ledger_apply(&budget, &current_history, &bind)
-                .map_err(|error| ledger_store_error("Bind", error))?;
+            validate_stored_ledger(tx, &claim, &budget, &bind, "Bind")?;
             insert_ledger_entry_tx(tx, &bind)?;
         } else {
             let reason = if crate::facts::load_claim_row_is_open(tx, &claim)? {
@@ -7238,9 +7247,7 @@ fn bind_api_reservation_tx(
         settlement_key: None,
         seq: Seq(allocate_seq(tx)? as u64),
     };
-    let current_history = crate::facts::load_ledger(tx, claim)?;
-    ledger_apply(&budget, &current_history, &bind)
-        .map_err(|error| ledger_store_error("API Bind", error))?;
+    validate_stored_ledger(tx, claim, &budget, &bind, "API Bind")?;
     insert_ledger_entry_tx(tx, &bind)
 }
 

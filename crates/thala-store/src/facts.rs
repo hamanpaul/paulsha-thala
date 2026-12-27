@@ -1289,6 +1289,17 @@ fn read_ledger(
     claim: &ClaimId,
     only: Option<&ReservationId>,
 ) -> Result<Vec<LedgerEntry>, StoreError> {
+    let mut entries = Vec::new();
+    visit_ledger(connection, claim, only, &mut |entry| entries.push(entry))?;
+    Ok(entries)
+}
+
+pub(crate) fn visit_ledger(
+    connection: &Connection,
+    claim: &ClaimId,
+    only: Option<&ReservationId>,
+    visit: &mut dyn FnMut(LedgerEntry),
+) -> Result<(), StoreError> {
     // §13.5 第 10 列（m5-owner-23）：v6 起 UNION budget_holds（同 claim 條件、同排序；hold 列的 job 欄為 NULL）；
     // 既有 job 類列的讀出結果逐列不變。schema < 6 沒有 budget_holds，沿用原查詢。
     let has_holds: bool = connection.query_row(
@@ -1312,7 +1323,6 @@ fn read_ledger(
         )?
     };
     let mut rows = statement.query([claim.as_ref()])?;
-    let mut entries = Vec::new();
     while let Some(row) = rows.next()? {
         let entry = text_column(row, 0)?;
         let budget = text_column(row, 1)?;
@@ -1344,7 +1354,7 @@ fn read_ledger(
         if only.is_some_and(|wanted| wanted.0 != reservation) {
             continue;
         }
-        entries.push(LedgerEntry {
+        visit(LedgerEntry {
             id: LedgerEntryId::from(entry.into_owned()),
             budget: BudgetId::from(budget.into_owned()),
             reservation: ReservationId::from(reservation.into_owned()),
@@ -1355,7 +1365,7 @@ fn read_ledger(
             seq,
         });
     }
-    Ok(entries)
+    Ok(())
 }
 
 pub fn load_claim_facts(connection: &Connection, id: &ClaimId) -> Result<ClaimFacts, StoreError> {

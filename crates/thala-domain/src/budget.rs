@@ -208,6 +208,46 @@ pub fn ledger_apply(
     history: &[LedgerEntry],
     next: &LedgerEntry,
 ) -> Result<(), LedgerError> {
+    validate_transition(budget, history, next)?;
+    let balance = balance_with_next(budget, history, Some(next));
+    check_limit(budget, (balance.reserved.0, balance.settled.0))
+}
+
+/// 從依 seq 排序的帳本驗證單次寫入。整份讀完才回報轉移或額度錯誤，讀取錯誤仍優先。
+/// 同序號時，待寫入的列在現有列之後，與 ledger_apply 的穩定排序相同。
+pub fn ledger_apply_in_order<E>(
+    budget: &Budget,
+    next: &LedgerEntry,
+    read: impl FnOnce(&mut dyn FnMut(LedgerEntry)) -> Result<(), E>,
+) -> Result<Result<(), LedgerError>, E> {
+    let mut totals = (0, 0);
+    let mut pending = true;
+    let mut related = Vec::new();
+    read(&mut |entry| {
+        if pending && entry.seq > next.seq {
+            totals = apply_amount(totals, next);
+            pending = false;
+        }
+        if entry.budget == budget.id {
+            totals = apply_amount(totals, &entry);
+        }
+        if entry.reservation == next.reservation
+            || (next.settlement_key.is_some() && entry.settlement_key == next.settlement_key)
+        {
+            related.push(entry);
+        }
+    })?;
+    if pending {
+        totals = apply_amount(totals, next);
+    }
+    Ok(validate_transition(budget, &related, next).and_then(|()| check_limit(budget, totals)))
+}
+
+fn validate_transition(
+    budget: &Budget,
+    history: &[LedgerEntry],
+    next: &LedgerEntry,
+) -> Result<(), LedgerError> {
     if next.budget != budget.id {
         return Err(LedgerError::BudgetMismatch);
     }
@@ -319,16 +359,13 @@ pub fn ledger_apply(
         return Err(LedgerError::InvalidTransition);
     }
 
-    let projected_balance = balance_with_next(budget, history, Some(next));
-    if projected_balance
-        .reserved
-        .0
-        .saturating_add(projected_balance.settled.0)
-        > budget.limit.0
-    {
+    Ok(())
+}
+
+fn check_limit(budget: &Budget, (reserved, settled): (u64, u64)) -> Result<(), LedgerError> {
+    if reserved.saturating_add(settled) > budget.limit.0 {
         return Err(LedgerError::Overspend);
     }
-
     Ok(())
 }
 
@@ -345,12 +382,8 @@ pub fn balance(budget: &Budget, history: &[LedgerEntry]) -> Balance {
     balance_with_next(budget, history, None)
 }
 
-fn balance_with_next(
-    budget: &Budget,
-    history: &[LedgerEntry],
-    next: Option<&LedgerEntry>,
-) -> Balance {
-    let apply = |(reserved, settled): (u64, u64), entry: &LedgerEntry| match entry.kind {
+fn apply_amount((reserved, settled): (u64, u64), entry: &LedgerEntry) -> (u64, u64) {
+    match entry.kind {
         LedgerKind::Reserve | LedgerKind::Hold => {
             (reserved.saturating_add(entry.amount.0), settled)
         }
@@ -362,8 +395,14 @@ fn balance_with_next(
             (reserved.saturating_sub(entry.amount.0), settled)
         }
         LedgerKind::Estimate | LedgerKind::Bind | LedgerKind::Usage => (reserved, settled),
-    };
+    }
+}
 
+fn balance_with_next(
+    budget: &Budget,
+    history: &[LedgerEntry],
+    next: Option<&LedgerEntry>,
+) -> Balance {
     // 飽和加減不能交換順序。遇到逆序才從頭穩定排序，待驗證紀錄排在同序號的最後。
     let entries = history.iter().chain(next).filter(|entry| {
         !matches!(
@@ -377,11 +416,11 @@ fn balance_with_next(
         if entry.seq < previous {
             let mut sorted: Vec<_> = entries.collect();
             sorted.sort_by_key(|entry| entry.seq);
-            totals = sorted.into_iter().fold((0, 0), apply);
+            totals = sorted.into_iter().fold((0, 0), apply_amount);
             break;
         }
         previous = entry.seq;
-        totals = apply(totals, entry);
+        totals = apply_amount(totals, entry);
     }
     let (reserved, settled) = totals;
     let committed = reserved.saturating_add(settled);
@@ -963,6 +1002,63 @@ mod tests {
             ledger_apply(&budget, &history, &next),
             Err(LedgerError::Overspend)
         );
+    }
+
+    #[test]
+    fn ordered_ledger_keeps_ties_saturation_and_read_error_priority() {
+        let budget = claim_budget(2);
+        let duplicate = SettlementKey::new("already-settled");
+        let history = [
+            entry(0, LedgerKind::Estimate, 0, None, None),
+            entry_for(
+                1,
+                "budget",
+                "hold:a",
+                LedgerKind::Hold,
+                u64::MAX,
+                None,
+                None,
+            ),
+            entry_for(
+                2,
+                "other",
+                "b",
+                LedgerKind::Settle,
+                3,
+                Some(job()),
+                Some(duplicate.clone()),
+            ),
+            entry_for(
+                3,
+                "budget",
+                "hold:a",
+                LedgerKind::HoldRelease,
+                u64::MAX,
+                None,
+                None,
+            ),
+        ];
+        let check = |next: &LedgerEntry, read_result| {
+            ledger_apply_in_order(&budget, next, |visit| {
+                for row in &history {
+                    visit(row.clone());
+                }
+                read_result
+            })
+        };
+        for seq in 0..=4 {
+            let next = entry(seq, LedgerKind::Reserve, 5, None, None);
+            assert_eq!(
+                check(&next, Ok(())),
+                Ok(ledger_apply(&budget, &history, &next))
+            );
+        }
+        let next = entry(4, LedgerKind::Settle, 0, Some(job()), Some(duplicate));
+        assert_eq!(
+            check(&next, Ok(())),
+            Ok(Err(LedgerError::DuplicateSettlement))
+        );
+        assert_eq!(check(&next, Err("late row")), Err("late row"));
     }
 
     #[test]

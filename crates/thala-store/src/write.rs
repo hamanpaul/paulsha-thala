@@ -4010,7 +4010,7 @@ pub(crate) fn dispatch_job_tx(
             };
         }
 
-        let facts = crate::facts::load_claim_facts_in_transaction(tx, &record.job.claim)?;
+        let facts = crate::facts::load_claim_facts_for_dispatch(tx, &record.job.claim)?;
         if facts.claim.closure.is_some() {
             return Err(StoreError::InvalidData("已結案 claim 不可派工".into()));
         }
@@ -4057,11 +4057,7 @@ pub(crate) fn dispatch_job_tx(
         } else {
             None
         };
-        let (_, per_subscription_limit, _) =
-            m5_actual_limit(&facts, configured_limits, harness, provider);
-        let per_subscription_limit = per_subscription_limit
-            .map(|limit| thala_domain::scheduling::cap_subscription_limit(limit, slot_cap));
-        if let Some(shortfall) = dispatch_capacity_shortfall_with_slot_cap_tx(
+        let per_subscription_limit = match dispatch_capacity_with_slot_cap_tx(
             &usage,
             &facts,
             configured_limits,
@@ -4071,14 +4067,17 @@ pub(crate) fn dispatch_job_tx(
             worktree_capacity,
             slot_cap,
         ) {
-            use thala_domain::measurement::DispatchCapacityShortfallKind as Shortfall;
-            return Ok(DispatchReportRecord::refused(match shortfall {
-                Shortfall::Global => DispatchRefusalKind::GlobalFull,
-                Shortfall::Provider => DispatchRefusalKind::ProviderFull,
-                Shortfall::Subscription => DispatchRefusalKind::SubscriptionSlotsFull,
-                Shortfall::Worktree => DispatchRefusalKind::WorktreeFull,
-            }));
-        }
+            Ok(limit) => limit,
+            Err(shortfall) => {
+                use thala_domain::measurement::DispatchCapacityShortfallKind as Shortfall;
+                return Ok(DispatchReportRecord::refused(match shortfall {
+                    Shortfall::Global => DispatchRefusalKind::GlobalFull,
+                    Shortfall::Provider => DispatchRefusalKind::ProviderFull,
+                    Shortfall::Subscription => DispatchRefusalKind::SubscriptionSlotsFull,
+                    Shortfall::Worktree => DispatchRefusalKind::WorktreeFull,
+                }));
+            }
+        };
 
         let subscription_reservation = if harness.is_some() && !is_pi {
             let reservation = match subscription_reservation_for_job(
@@ -4405,7 +4404,7 @@ fn dispatch_capacity_ok_tx(
 
 /// 同 `dispatch_capacity_ok_tx`，另套用啟用策略的分級格數（只縮小每訂閱上限）。
 #[allow(clippy::too_many_arguments)]
-fn dispatch_capacity_shortfall_with_slot_cap_tx(
+fn dispatch_capacity_with_slot_cap_tx(
     usage: &thala_domain::job::SlotUsage,
     facts: &ClaimFacts,
     configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
@@ -4414,12 +4413,12 @@ fn dispatch_capacity_shortfall_with_slot_cap_tx(
     needs_worktree: bool,
     worktree_capacity: u32,
     slot_cap: Option<u32>,
-) -> Option<thala_domain::measurement::DispatchCapacityShortfallKind> {
+) -> Result<Option<u32>, thala_domain::measurement::DispatchCapacityShortfallKind> {
     let (global, per_subscription, per_provider) =
         m5_actual_limit(facts, configured, harness, provider);
     let per_subscription = per_subscription
         .map(|limit| thala_domain::scheduling::cap_subscription_limit(limit, slot_cap));
-    thala_domain::measurement::dispatch_capacity_shortfall(
+    match thala_domain::measurement::dispatch_capacity_shortfall(
         usage,
         harness,
         provider,
@@ -4428,7 +4427,10 @@ fn dispatch_capacity_shortfall_with_slot_cap_tx(
         per_subscription,
         per_provider,
         worktree_capacity,
-    )
+    ) {
+        Some(shortfall) => Err(shortfall),
+        None => Ok(per_subscription),
+    }
 }
 
 #[cfg(test)]
@@ -4443,7 +4445,7 @@ fn dispatch_capacity_ok_with_slot_cap_tx(
     worktree_capacity: u32,
     slot_cap: Option<u32>,
 ) -> bool {
-    dispatch_capacity_shortfall_with_slot_cap_tx(
+    dispatch_capacity_with_slot_cap_tx(
         usage,
         facts,
         configured,
@@ -4453,7 +4455,7 @@ fn dispatch_capacity_ok_with_slot_cap_tx(
         worktree_capacity,
         slot_cap,
     )
-    .is_none()
+    .is_ok()
 }
 
 /// 該 job 共用後的額度觀測（經 `merge_quota_windows`，不扣預留）。
@@ -4533,31 +4535,10 @@ fn subscription_reservation_for_job(
     weekly_quota_ttl_secs: u64,
 ) -> Result<SubscriptionReservationResult, StoreError> {
     let subscription = job.agent_model.harness.clone();
-    let mut statement = tx.prepare(
-        "SELECT job_id, attempt, subscription, quota_pct, reserved_seq, released_seq
-         FROM subscription_reservations ORDER BY reserved_seq, job_id, attempt",
+    let active = crate::facts::load_subscription_reservations(
+        tx,
+        crate::facts::ReservationRows::Open(&subscription),
     )?;
-    let active = statement
-        .query_map([], |row| {
-            let job_id: String = row.get(0)?;
-            let attempt: u32 = row.get(1)?;
-            Ok(thala_domain::resource::SubscriptionReservationRecord {
-                subscription: row.get(2)?,
-                job: JobRef {
-                    job: thala_domain::ids::JobId::from(job_id),
-                    attempt,
-                },
-                slot: true,
-                quota_pct: row.get(3)?,
-                reserved_seq: Seq(u64::try_from(row.get::<_, i64>(4)?).unwrap_or_default()),
-                released_seq: row
-                    .get::<_, Option<i64>>(5)?
-                    .map(|value| Seq(u64::try_from(value).unwrap_or_default())),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-
     let observed = merged_observation_tx(tx, job, now_unix, weekly_quota_ttl_secs)?;
     let quota_pct = configured_quota_pct
         .unwrap_or_else(|| thala_domain::resource::default_reservation_quota_pct(job.persona));

@@ -4,7 +4,6 @@ use super::retire::*;
 use super::retire_exec::RetireHostPort;
 use crate::cli_m4::retire_inventory::RetireInventoryRecord;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -662,10 +661,12 @@ fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     f.write_all(data).map_err(|e| e.to_string())
 }
 fn preserved_file(path: &Path) -> Result<PreservedFileRecord, String> {
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let (sha256, bytes) = std::fs::File::open(path)
+        .and_then(super::file_sha256)
+        .map_err(|e| e.to_string())?;
     Ok(PreservedFileRecord {
         path: path.to_str().ok_or("路徑格式錯誤")?.into(),
-        sha256: format!("{:x}", Sha256::digest(&data)),
-        bytes: data.len() as u64,
+        sha256,
+        bytes,
     })
 }

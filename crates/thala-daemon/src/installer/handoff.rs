@@ -47,14 +47,19 @@ pub(in crate::installer) struct HandoffMarkerRecord {
     evidence_manifest_sha256: String,
 }
 
-fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = OpenOptions::new()
+fn open_regular_file(path: &Path) -> io::Result<fs::File> {
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "不是一般檔案"));
     }
+    Ok(file)
+}
+
+fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = open_regular_file(path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -253,10 +258,10 @@ pub(in crate::installer) fn marker_file_sha256(state_dir: &Path) -> Result<Optio
     let path = marker_path(state_dir);
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err("marker 不可為 symlink".into()),
-        Ok(_) => {
-            let bytes = read_regular_file(&path).map_err(|e| e.to_string())?;
-            Ok(Some(format!("{:x}", Sha256::digest(&bytes))))
-        }
+        Ok(_) => open_regular_file(&path)
+            .and_then(crate::installer::file_sha256)
+            .map(|(digest, _)| Some(digest))
+            .map_err(|e| e.to_string()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
@@ -355,8 +360,8 @@ pub(in crate::installer) fn verify_evidence(
         if invalid {
             errors.push(fail(&entry.condition, "證據路徑無效或不存在".into()));
         } else {
-            match read_regular_file(&path) {
-                Ok(data) if format!("{:x}", Sha256::digest(&data)) == entry.sha256 => (),
+            match open_regular_file(&path).and_then(crate::installer::file_sha256) {
+                Ok((digest, _)) if digest == entry.sha256 => (),
                 Ok(_) => errors.push(fail(&entry.condition, "證據 digest 不符".into())),
                 Err(e) => errors.push(fail(&entry.condition, e.to_string())),
             }

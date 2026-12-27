@@ -7532,15 +7532,16 @@ fn check_evidence_admission_tx(
         };
         paired_results.push((result, acceptance));
     }
-    let gates = crate::facts::load_gate_records(tx)?
-        .into_iter()
-        .map(|record| record.gate)
-        .collect::<Vec<_>>();
+    let gate = crate::facts::load_evidence_gate(tx, &evidence.producer)?;
     let candidates = crate::facts::load_candidates(tx, &evidence.claim)?;
-    Ok(
-        evidence_admissible(evidence, &origin, &paired_results, &gates, &candidates)
-            .map_err(|error| error.to_string()),
+    Ok(evidence_admissible(
+        evidence,
+        &origin,
+        &paired_results,
+        gate.as_slice(),
+        &candidates,
     )
+    .map_err(|error| error.to_string()))
 }
 
 fn claim_for_evidence_tx(

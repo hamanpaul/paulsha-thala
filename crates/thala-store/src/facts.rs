@@ -2650,15 +2650,12 @@ fn load_claim_base(
         m5::load_claim_unresolved_isolation_incidents(connection, id)?;
     let isolation_retried_attempts = m5::load_claim_isolation_retried_attempts(connection, id)?;
     let authorization_revisions = scheduling::load_authorization_revisions(connection, id)?;
-    let gate_records = load_gate_records(connection)?;
-    let gates = gate_records
-        .iter()
-        .map(|record| record.gate.clone())
-        .collect::<Vec<_>>();
-    let gate_sources = gate_records
-        .iter()
-        .map(|record| (record.gate.identity(), record.source_commit.clone()))
-        .collect();
+    let mut gates = Vec::new();
+    let mut gate_sources = BTreeMap::new();
+    visit_gate_records(connection, &mut |record| {
+        gate_sources.insert(record.gate.identity(), record.source_commit);
+        gates.push(record.gate);
+    })?;
     let evidence_seq = load_evidence_seq(connection, id)?;
     let candidate_touched_paths = load_candidate_touched_paths(connection, id)?;
     let worktrees = load_worktrees(connection, id)?;
@@ -2981,39 +2978,43 @@ fn load_children(
     .collect()
 }
 
-pub(crate) fn load_gate_records(connection: &Connection) -> Result<Vec<GateRecord>, StoreError> {
+/// 驗收 evidence 只使用第一筆符合的 gate。其他列仍須按原來的順序核對。
+pub(crate) fn load_evidence_gate(
+    connection: &Connection,
+    producer: &EvidenceProducer,
+) -> Result<Option<Gate>, StoreError> {
+    let mut selected = None;
+    visit_gate_records(connection, &mut |record| {
+        if let EvidenceProducer::Gate { identity } = producer {
+            if selected.is_none() && record.gate.identity() == *identity {
+                selected = Some(record.gate);
+            }
+        }
+    })?;
+    Ok(selected)
+}
+
+fn visit_gate_records(
+    connection: &Connection,
+    visit: &mut dyn FnMut(GateRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT gate_id, revision, how_to_execute, required_environment, evidence_surfaces_json,
                 ship_required, implementation_paths_json, source_commit, content_digest, created_seq
          FROM gates ORDER BY gate_id, revision",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, u32>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, String>(7)?,
-            row.get::<_, String>(8)?,
-            row.get::<_, i64>(9)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (
-            id,
-            revision,
-            how_to_execute,
-            required_environment,
-            surfaces,
-            ship_required,
-            paths,
-            source_commit,
-            content_digest,
-            created_seq,
-        ) = row?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let revision = row.get(1)?;
+        let how_to_execute = row.get(2)?;
+        let required_environment = row.get(3)?;
+        let surfaces = text_column(row, 4)?;
+        let ship_required: i64 = row.get(5)?;
+        let paths = text_column(row, 6)?;
+        let source_commit: String = row.get(7)?;
+        let content_digest = text_column(row, 8)?;
+        let created_seq = row.get(9)?;
         let gate = Gate {
             id: thala_domain::ids::GateId::from(id),
             revision: thala_domain::ids::GateRevision(revision),
@@ -3032,14 +3033,14 @@ pub(crate) fn load_gate_records(connection: &Connection) -> Result<Vec<GateRecor
                 gate.id, gate.revision.0
             )));
         }
-        Ok(GateRecord {
+        visit(GateRecord {
             gate,
             source_commit: CommitId::from(source_commit),
             content_digest,
             created_seq: seq(created_seq)?,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(())
 }
 
 /// Load the durable M4 gate history used by dispatch and external-effect guards.
@@ -4937,6 +4938,44 @@ mod tests {
     use super::load_claim_facts;
     use crate::connection::open_in_memory;
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    #[test]
+    fn evidence_gate_reads_still_check_later_rows_and_reviewers() {
+        use super::{load_evidence_gate, EvidenceProducer, StoreError};
+        let connection = open_in_memory().unwrap();
+        let facts = ClaimFactsBuilder::t0();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let first = &facts.gates[0];
+        let producer = EvidenceProducer::Gate {
+            identity: first.identity(),
+        };
+        let reviewer = EvidenceProducer::Reviewer { round: 1 };
+        assert_eq!(
+            load_evidence_gate(&connection, &producer).unwrap().as_ref(),
+            Some(first)
+        );
+        assert_eq!(load_evidence_gate(&connection, &reviewer).unwrap(), None);
+
+        // 已匹配的 gate 和不需 gate 的 reviewer 都不得略過後續損壞資料。
+        connection
+            .execute_batch(
+                "CREATE TEMP TABLE gates AS SELECT * FROM main.gates;
+             INSERT INTO gates(gate_id,revision,how_to_execute,required_environment,
+                 evidence_surfaces_json,ship_required,implementation_paths_json,
+                 source_commit,content_digest,created_seq)
+             SELECT gate_id || 'zzz', revision, how_to_execute, required_environment,
+                 evidence_surfaces_json, ship_required, implementation_paths_json,
+                 source_commit, content_digest, created_seq
+             FROM main.gates ORDER BY gate_id DESC LIMIT 1;",
+            )
+            .unwrap();
+        for source in [&producer, &reviewer] {
+            assert!(matches!(
+                load_evidence_gate(&connection, source),
+                Err(StoreError::InvalidData(reason)) if reason.contains("content_digest 不一致")
+            ));
+        }
+    }
 
     #[test]
     fn dispatch_reads_validate_every_reservation_and_keep_open_slots_on_recheck() {

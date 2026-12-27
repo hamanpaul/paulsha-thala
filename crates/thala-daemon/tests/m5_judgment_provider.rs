@@ -842,7 +842,8 @@ printf '127.0.0.1:43210 200 200'"#
         } else {
             format!("while [ ! -e {release_q} ]; do sleep 0.01; done")
         };
-        let script = format!("printf '%s\\n' \"$$\" > {pid_q}\n{wait}\n{response}");
+        // 和其他 fake curl 一樣先讀完標頭，避免父程序還在寫入時提前結束。
+        let script = format!("cat >/dev/null\nprintf '%s\\n' \"$$\" > {pid_q}\n{wait}\n{response}");
         let curl_path = write_fake_curl(&case_dir, &script);
         let mut record = jev_record(1_000);
         record.provider_id = "jev-jpv1".to_owned();

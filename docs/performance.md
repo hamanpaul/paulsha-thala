@@ -125,6 +125,17 @@ cargo test -p thala-domain --lib evidence_order_falls_back
 cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_unrelated_call
 ```
 
+## 判斷請求
+
+每次讀取最多 8 KiB。前 65,537 bytes 用於解析回覆和判定是否超過 64 KiB，其餘只保留末尾 2,048 bytes，以取得 curl 輸出的連線狀態。Linux 沿用短指令的子程序退出通知，逾時仍會終止並回收原程序組。
+
+下列測試涵蓋回覆長度與分段邊界、金鑰隔離、逾時及代理拒絕原因。模擬 curl 讀完標準輸入後才通知測試開始檢查。代理會先關閉連線再寫入事件，依序發送的請求都要收到回覆和對應事件。
+
+```bash
+cargo test -p thala-daemon --features test-support --lib judgment_provider::jev::
+cargo test -p thala-daemon --features test-support --test m5_judgment_provider --test m5_judgment_proxy
+```
+
 ## 設定檔與安裝
 
 Linux 等候短指令、gate、隔離探針和帳號查詢結束時，使用 `pidfd` 接收子程序退出通知。若無法取得描述元或等待就緒失敗，沿用原本的等待間隔。喚醒後仍由 `try_wait` 取得狀態。帳號查詢要同時取得退出狀態並讀完輸出，保留共用期限。可分別執行 `cargo test -p thala-daemon --lib platform::tests::` 與 `cargo test -p thala-daemon --lib deployment::inventory::`，檢查非零退出、強制回收、繼承管線和提早關閉輸出。

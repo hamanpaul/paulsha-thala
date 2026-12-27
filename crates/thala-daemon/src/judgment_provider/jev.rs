@@ -436,14 +436,13 @@ impl JevJudgmentPort {
         // Reserve the final 100 ms of the timeout_ms + 2 s allowance for
         // terminating and reaping the isolated curl process group.
         let timeout = Duration::from_millis(u64::from(deadline_ms.max(1)) + 1_900);
+        let wait = crate::platform::child_exit_waiter(&child);
         let deadline = Instant::now() + timeout;
         let mut timed_out = false;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(Ok(status)),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
+                Ok(None) if Instant::now() < deadline => wait(Duration::from_millis(10)),
                 Ok(None) => {
                     timed_out = true;
                     let _ = kill_process_group(child.id());
@@ -576,24 +575,20 @@ impl Drop for RemoveFile {
 fn read_bounded(mut reader: impl std::io::Read) -> Vec<u8> {
     let prefix_limit = MAX_REPLY_BYTES + 1;
     let suffix_limit = 2_048;
-    let mut prefix = Vec::with_capacity(prefix_limit);
-    let mut suffix = VecDeque::with_capacity(suffix_limit);
+    // 多留一個位元組供超限判斷，尾端保留 curl 的連線與回應狀態。
+    let mut prefix = Vec::with_capacity(prefix_limit + suffix_limit);
+    let mut suffix = VecDeque::<u8>::new();
     let mut chunk = [0_u8; 8 * 1024];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                for byte in &chunk[..read] {
-                    if prefix.len() < prefix_limit {
-                        prefix.push(*byte);
-                    } else {
-                        if suffix.len() == suffix_limit {
-                            suffix.pop_front();
-                        }
-                        suffix.push_back(*byte);
-                    }
-                }
-            }
+    while let Ok(read) = reader.read(&mut chunk) {
+        if read == 0 {
+            break;
+        }
+        let (head, rest) = chunk[..read].split_at(read.min(prefix_limit - prefix.len()));
+        prefix.extend_from_slice(head);
+        if !rest.is_empty() {
+            let tail = &rest[rest.len().saturating_sub(suffix_limit)..];
+            suffix.drain(..(suffix.len() + tail.len()).saturating_sub(suffix_limit));
+            suffix.extend(tail);
         }
     }
     prefix.extend(suffix);
@@ -1047,6 +1042,44 @@ fn request_body(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn bounded_reply_keeps_the_first_excess_byte_and_the_last_status_bytes() {
+        const PREFIX: usize = super::MAX_REPLY_BYTES + 1;
+        const TAIL: usize = 2048;
+        struct Chunks<'a>(&'a [u8], usize);
+        impl std::io::Read for Chunks<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.1.min(buf.len());
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let body: Vec<u8> = (0..3 * PREFIX).map(|i| (i % 251) as u8).collect();
+        for len in [
+            0,
+            PREFIX - 1,
+            PREFIX,
+            PREFIX + 1,
+            PREFIX + TAIL,
+            PREFIX + TAIL + 1,
+            body.len(),
+        ] {
+            let input = &body[..len];
+            let mut expected = input.to_vec();
+            if len > PREFIX + TAIL {
+                expected.drain(PREFIX..len - TAIL);
+            }
+            for size in [1, 17, TAIL - 1, TAIL, TAIL + 1, 8192] {
+                let reader = Chunks(input, size);
+                assert_eq!(
+                    super::read_bounded(reader),
+                    expected,
+                    "len={len}, size={size}"
+                );
+            }
+        }
+    }
+
     /// 以容器預設 golden 設定為底，供各模組的路徑推導測試改寫 `paths`。
     fn golden_config(overrides: &[(&str, &str)]) -> crate::config::DaemonConfig {
         let mut raw: serde_json::Value = serde_json::from_str(include_str!(

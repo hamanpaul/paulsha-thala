@@ -125,11 +125,13 @@ fn m5_jpx1_proxy_allows_only_jev_endpoint_443() {
             "HTTP/1.1 405",
         ),
     ];
-    for (request, status) in cases {
+    let mut recorded = Vec::new();
+    for (index, (request, status)) in cases.iter().enumerate() {
         let reply = exchange(harness.addr, request.as_bytes());
         assert!(reply.starts_with(status), "{request:?} → {reply:?}");
+        // 代理先關閉連線再寫事件。每個請求的兩項結果都到齊後，才送下一個。
+        recorded = events(&harness, index + 1);
     }
-    let recorded = events(&harness, cases.len());
     assert_eq!(
         recorded[0].refusal,
         Some(JudgmentProxyRefusalReason::HostNotAllowed)

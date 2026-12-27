@@ -548,7 +548,7 @@ impl SystemHostOpsPort {
         use std::os::unix::fs::MetadataExt;
         let result = (|| -> std::io::Result<_> {
             stat.clear();
-            std::fs::File::open(dir.join("stat"))?.read_to_string(stat)?;
+            crate::platform::unix::open_proc(dir.join("stat"))?.read_to_string(stat)?;
             Ok(std::fs::metadata(dir)?.uid())
         })();
         match result {
@@ -651,7 +651,7 @@ impl HostOpsPort for SystemHostOpsPort {
                 continue;
             }
             command.clear();
-            match std::fs::File::open(dir.join("cmdline"))
+            match crate::platform::unix::open_proc(dir.join("cmdline"))
                 .and_then(|mut f| f.read_to_end(&mut command))
             {
                 Ok(_) => {}

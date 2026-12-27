@@ -105,7 +105,7 @@ impl WriterProbePort for SystemProbePort {
         Ok(pids)
     }
     fn cmdline(&self, pid: u32) -> Result<Option<Vec<u8>>, String> {
-        match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        match crate::platform::unix::read_proc_bytes(&format!("/proc/{pid}/cmdline")) {
             Ok(b) => Ok(Some(b)),
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
@@ -64,7 +64,6 @@ pub fn run_as_uid<T>(uid: u32, gid: u32, operation: impl FnOnce() -> io::Result<
 where
     T: serde::Serialize + serde::de::DeserializeOwned,
 {
-    use std::io::Read;
     use std::os::fd::{FromRawFd, OwnedFd};
 
     let mut descriptors = [-1_i32; 2];
@@ -567,17 +566,14 @@ struct ProcIdentity {
 
 fn parse_proc_stat(line: &str) -> Option<ProcStat> {
     let close = line.rfind(')')?;
-    let fields = line
-        .get(close + 1..)?
-        .split_ascii_whitespace()
-        .collect::<Vec<_>>();
-    // `fields[0]` is field 3 (state); session is field 6 and start time is field 22.
+    let mut fields = line.get(close + 1..)?.split_ascii_whitespace();
+    // 從第 3 欄狀態讀至第 6 欄 session，接著跳過第 7 至 21 欄。
     Some(ProcStat {
-        zombie: matches!(fields.first().copied()?, "Z" | "X"),
-        parent_pid: fields.get(1)?.parse().ok()?,
-        pgrp: fields.get(2)?.parse().ok()?,
-        session: fields.get(3)?.parse().ok()?,
-        start_time: fields.get(19)?.parse().ok()?,
+        zombie: matches!(fields.next()?, "Z" | "X"),
+        parent_pid: fields.next()?.parse().ok()?,
+        pgrp: fields.next()?.parse().ok()?,
+        session: fields.next()?.parse().ok()?,
+        start_time: fields.nth(15)?.parse().ok()?,
     })
 }
 
@@ -601,10 +597,22 @@ fn read_proc_stat(pid: u32) -> io::Result<Option<ProcStat>> {
     parse_proc_stat_retry(pid, &path, || read_proc_text(&path))
 }
 
+/// procfs 檔案沒有可用的長度。當成串流讀到 EOF，省去預估大小的查詢與定位。
+pub(crate) fn open_proc(path: impl AsRef<Path>) -> io::Result<impl Read> {
+    Ok(fs::File::open(path)?.take(u64::MAX))
+}
+
+pub(crate) fn read_proc_bytes(path: &str) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(512);
+    open_proc(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// 核心把程序名稱截成 15 位元組，可能切在多位元組字元中間；其餘欄位皆為 ASCII，
 /// 因此以替代字元讀取是安全的。
 fn read_proc_text(path: &str) -> io::Result<String> {
-    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
+    Ok(String::from_utf8(read_proc_bytes(path)?)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 fn parse_proc_stat_retry(
@@ -687,7 +695,7 @@ fn tree_members(wrapper_pid: u32, session_id: u32) -> io::Result<Vec<ProcIdentit
 }
 
 fn process_has_nonce(pid: u32, nonce: &str) -> io::Result<bool> {
-    let bytes = match fs::read(format!("/proc/{pid}/cmdline")) {
+    let bytes = match read_proc_bytes(&format!("/proc/{pid}/cmdline")) {
         Ok(bytes) => bytes,
         Err(error) if process_entry_disappeared(&error) => return Ok(false),
         Err(error) => return Err(error),
@@ -1034,7 +1042,7 @@ fn confirm_unix_tree_empty(
 }
 
 fn process_is_wrapper(pid: u32, nonce: &str) -> io::Result<bool> {
-    let bytes = match fs::read(format!("/proc/{pid}/cmdline")) {
+    let bytes = match read_proc_bytes(&format!("/proc/{pid}/cmdline")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
@@ -1510,6 +1518,36 @@ mod process_entry_tests {
         fields[3] = pid.to_string();
         fields[19] = "12345".into();
         format!("{pid} (fixture) {}", fields.join(" "))
+    }
+
+    #[test]
+    fn proc_reads_keep_long_arguments_and_stat_field_positions() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("cmdline");
+        let path = path.to_str().unwrap();
+        for size in [0, 511, 512, 513, 8193, 131_072] {
+            let mut bytes = vec![b'x'; size];
+            if size != 0 {
+                bytes[0] = 0;
+                bytes[size - 1] = 0xff;
+            }
+            std::fs::write(path, &bytes).unwrap();
+            assert_eq!(super::read_proc_bytes(path).unwrap(), bytes);
+            assert_eq!(
+                read_proc_text(path).unwrap(),
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        let mut line = "77 (a) b) X 1 2 3".to_owned();
+        for field in 7..=21 {
+            line.push_str(&format!(" {field}"));
+        }
+        assert!(super::parse_proc_stat(&line).is_none());
+        line.push_str("\t987654321 23 24\n");
+        let stat = super::parse_proc_stat(&line).unwrap();
+        assert!(stat.zombie);
+        assert_eq!((stat.parent_pid, stat.pgrp, stat.session), (1, 2, 3));
+        assert_eq!(stat.start_time, 987654321);
     }
 
     #[test]

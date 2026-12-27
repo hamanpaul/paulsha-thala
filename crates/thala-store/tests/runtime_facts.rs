@@ -1207,6 +1207,26 @@ fn quota_body(at: u64) -> SnapshotBody {
 }
 
 #[test]
+fn quota_batches_keep_each_subscription_when_the_worker_count_grows() {
+    let db = thala_store::connection::open_in_memory().unwrap();
+    let mut expected = Vec::new();
+    for at in 1..=1025 {
+        let SnapshotBody::Quota(mut quota) = quota_body(at) else {
+            unreachable!()
+        };
+        quota.subscription = format!("team-{at:04}");
+        expected.push(quota.clone());
+        let row = Snapshot::new(SnapshotKind::Quota, Seq(at), SnapshotBody::Quota(quota)).unwrap();
+        thala_store::write::insert_snapshot(&db, &row).unwrap();
+        // 逐列讀取、第一批、七批和再次使用執行緒的邊界，都要保留完整內容及順序。
+        if matches!(at, 256 | 257 | 352 | 353 | 928 | 929 | 1025) {
+            let (_, quotas) = thala_store::facts::load_runtime_agent_observations(&db).unwrap();
+            assert_eq!(quotas, expected, "讀取 {at} 筆");
+        }
+    }
+}
+
+#[test]
 fn quota_batches_keep_the_first_failure_and_resume_after_isolation() {
     use rusqlite::{types::Type, Error};
     use thala_store::connection::{open_in_memory, StoreError};

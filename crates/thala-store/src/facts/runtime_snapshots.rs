@@ -220,6 +220,7 @@ fn visit(
         let mut result = Ok(());
         const DIRECT_ROWS: usize = 256;
         let mut count = 0usize;
+        let mut limit = 0;
         while let Some(row) = rows.next()? {
             // 舊路徑先讀取全部 id。後續的 id 讀取錯誤優先於已發現的 body 錯誤。
             let id = text_column(row, 0)?;
@@ -229,12 +230,13 @@ fn visit(
             // 小量讀取直接借用 SQLite 欄位。執行緒不足時也能逐列處理。
             count += 1;
             if count == DIRECT_ROWS + 1 {
-                let limit = thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(3));
-                for _ in 0..limit {
-                    let Ok(worker) = Worker::start(scope, kind) else {
-                        break;
-                    };
-                    workers.idle.push(worker);
+                limit = thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(7));
+            }
+            // 前一批送出後才為下一批開執行緒，短查詢不必一次建立全部執行緒。
+            if workers.pending.len() < limit && workers.idle.is_empty() {
+                match Worker::start(scope, kind) {
+                    Ok(worker) => workers.idle.push(worker),
+                    Err(_) => limit = 0,
                 }
             }
             result = workers.process(row, &id, kind, emit);

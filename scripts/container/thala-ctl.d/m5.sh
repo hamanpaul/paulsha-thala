@@ -1078,15 +1078,17 @@ raise SystemExit(0 if any(
 # fine), so heredoc-bearing functions are not serialised; the child re-sources the file that
 # defines them (extdebug gives the file) first, then the serialised functions override it,
 # so test fixtures that redefine functions still win.
-thala_ctl_m5_deadline() (
-  local name src dir defs
-  # Private 0700 directory: every temp file lives inside it, so no predictable sibling name in a
-  # shared TMPDIR can be pre-created (symlink / planted body) by another local user.
-  dir="$(mktemp -d "${TMPDIR:-/tmp}/thala-m5-deadline.XXXXXX")" || return 1
-  [[ -n "$dir" && -d "$dir" ]] || return 1
-  trap 'rm -rf -- "$dir"' EXIT
-  chmod 700 -- "$dir" || return 1
-  defs="$dir/defs"
+thala_ctl_m5_deadline() {
+  # 只信任 watch_sample 自己的區域陣列，環境變數不能提供陣列的第二項。
+  if [[ "${FUNCNAME[1]:-}" == thala_ctl_m5_watch_sample ]]; then
+    thala_ctl_m5_timed "${thala_m5_sample_defs[1]:-}" "$@"
+  else
+    thala_ctl_m5_timed "" "$@"
+  fi
+}
+
+thala_ctl_m5_deadline_defs() {
+  local name src dir="$1" defs="$1/defs"
   declare -f | awk -v hd="$dir/hd" '
     function flush() {
       if (blk != "" && blk !~ /(^|[^<])<<-?[ ]*[\047"\\A-Za-z_]/) printf "%s", blk
@@ -1113,6 +1115,29 @@ thala_ctl_m5_deadline() (
     [[ "${PIPESTATUS[2]}" -eq 0 ]] || return 1
   fi
   cat "$dir/body" >> "$defs" || return 1
+}
+
+# 不帶參數時只準備這輪 watch 的函式定義。帶參數時第一項為已準備的定義，
+# 空字串表示單次執行，當場收集。限時與私人目錄仍以個別指令為單位。
+thala_ctl_m5_timed() (
+  local dir defs name
+  # Private 0700 directory: every temp file lives inside it, so no predictable sibling name in a
+  # shared TMPDIR can be pre-created (symlink / planted body) by another local user.
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/thala-m5-deadline.XXXXXX")" || return 1
+  [[ -n "$dir" && -d "$dir" ]] || return 1
+  trap 'rm -rf -- "$dir"' EXIT
+  chmod 700 -- "$dir" || return 1
+  defs="$dir/defs"
+  if [[ -n "${1:-}" ]]; then
+    printf '%s\n' "$1" > "$defs" || return 1
+  else
+    thala_ctl_m5_deadline_defs "$dir" || return 1
+    if (($# == 0)); then
+      cat "$defs"
+      return
+    fi
+  fi
+  shift
   for name in ${!THALA_@}; do export "$name"; done
   timeout --kill-after=1s "${THALA_M5_DEADLINE_SECS:-10}s" bash -c '
     source "$1" || exit 1; shift
@@ -1173,6 +1198,10 @@ PY
     # 缺目錄或壞樣本不得當作空回報刷新期限；交由 envelope 的驗證失敗路徑關閘。
     control_samples="null"
   fi
+  # 每輪收集一次呼叫端的函式。僅重用定義文字，避免子行程共用可寫的檔案。
+  # 準備失敗時，逐一依原方式建立。以陣列傳入，定義不匯出到子行程的環境。
+  local -a thala_m5_sample_defs=()
+  thala_m5_sample_defs[1]="$(thala_ctl_m5_timed)" || thala_m5_sample_defs[1]=""
   thala_ctl_m5_deadline thala_ctl_m5_exec_stdin "$control_samples" trial envelope status --control-group-stdin > "$work/envelope" 2>&1 || printf 'WARN envelope 回報失敗或逾時\n' >&2
   thala_ctl_m5_deadline thala_ctl_exec status --runtime > "$work/runtime" 2>&1 || printf 'WARN runtime status 失敗或逾時\n' >&2
   thala_ctl_m5_deadline thala_ctl_exec trial throttle status > "$work/throttle" 2>&1 || printf 'WARN throttle status 失敗或逾時\n' >&2
@@ -1229,9 +1258,13 @@ if "disk_free_bytes" in row and row["disk_free_bytes"] < gib100:
     row["disk_warn"] = "handoff"
 elif "disk_free_bytes" in row and row["disk_free_bytes"] < gib120:
     row["disk_warn"] = "disk"
+print(row.get("disk_warn", ""))
 print(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
 PY
 )"
+  # 首行是固定的磁碟警示代碼，其餘為單行 JSON。只寫入原本的 JSON。
+  warn="${line%%$'\n'*}"
+  line="${line#*$'\n'}"
   printf '%s\n' "$line" >> docs/m5-exit/watch.jsonl
   chmod 0644 docs/m5-exit/watch.jsonl
   if [[ -n "${THALA_HOST_ROOT:-}" ]]; then
@@ -1240,7 +1273,6 @@ PY
     chmod 0600 "${THALA_HOST_ROOT}/audit/watch.jsonl"
   fi
   rm -rf "$work"
-  warn="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("disk_warn") or "")' "$line")"
   if [[ "$warn" == "handoff" ]]; then
     thala_ctl_m5_watch_low_disk
   elif [[ "$warn" == "disk" ]]; then

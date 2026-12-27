@@ -127,6 +127,59 @@ thala_ctl_m5_deadline fixture''')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, '')
 
+    def test_watch_resamples_functions_and_isolates_each_deadline(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 連續兩輪替換函式。每個指令都應從本次獨用的檔案載入。
+            result = subprocess.run(['bash', '-c', r"""
+set -euo pipefail
+source "$1"
+export TMPDIR="$PWD/tmp" THALA_HOST_ROOT="$PWD"
+mkdir -p "$TMPDIR" docs/m5-exit/control-group
+record() { printf '%s\n' "${BASH_SOURCE[0]}" >> "$THALA_HOST_ROOT/sources"; }
+thala_ctl_m5_exec_stdin() { record; printf '%s' "$1"; }
+thala_ctl_exec() { record; printf 'first'; }
+thala_ctl_m5_min_disk() { record; echo $((119 * 1024**3)); }
+thala_ctl_m5_container_count() { record; echo 2; }
+docker() { record; printf 'ok'; }
+thala_ctl_m5_watch_sample
+thala_ctl_exec() { record; printf 'second'; }
+thala_ctl_m5_min_disk() { record; echo $((120 * 1024**3)); }
+thala_ctl_m5_watch_sample
+""", 'test', CTL / 'm5.sh'], cwd=root, env={'PATH': os.environ['PATH'], 'HOME': tmp},
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, 'WARN disk\n')
+            audit = (root / 'audit/watch.jsonl').read_text()
+            self.assertEqual((root / 'docs/m5-exit/watch.jsonl').read_text(), audit)
+            rows = [json.loads(line) for line in audit.splitlines()]
+            self.assertEqual([row['runtime'] for row in rows], ['first', 'second'])
+            self.assertEqual([row.get('disk_warn') for row in rows], ['disk', None])
+            sources = (root / 'sources').read_text().splitlines()
+            self.assertEqual(len(sources), 14)
+            self.assertEqual(len(set(sources)), len(sources))
+            self.assertTrue(all(Path(name).parent.parent == root / 'tmp' for name in sources))
+            self.assertEqual(os.listdir(root / 'tmp'), [])
+
+    def test_watch_honours_deadline_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(['bash', '-c', r"""
+set -euo pipefail
+source "$1"
+mkdir -p docs/m5-exit/control-group
+docker() { return 1; }
+thala_ctl_m5_deadline() { echo "$1" >> called; }
+thala_ctl_m5_watch_sample
+""", 'test', CTL / 'm5.sh'], cwd=tmp,
+                env={'PATH': os.environ['PATH'], 'HOME': tmp, 'TMPDIR': tmp},
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((Path(tmp) / 'called').read_text().splitlines(), [
+                'thala_ctl_m5_exec_stdin', 'thala_ctl_exec', 'thala_ctl_exec', 'thala_ctl_exec',
+                'thala_ctl_m5_min_disk', 'docker', 'thala_ctl_m5_container_count',
+            ])
+
     def test_watch_low_disk_keeps_heartbeat(self):
         result = shell(f'''source "{CTL}/m5.sh"
 thala_ctl_container_running() {{ return 0; }}

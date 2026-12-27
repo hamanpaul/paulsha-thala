@@ -140,7 +140,7 @@ cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_
 
 ## 容器監看
 
-`thala-ctl m5 watch` 每次執行外部操作前，先在一個 Bash 子程序內查詢含有 heredoc 的函式來源。檔名間以 NUL 分隔，保留路徑內的空白和換行。每次呼叫仍有各自的私有暫存目錄、來源檔案、覆寫函式和期限。使用 `strace -f -e trace=process` 可核對子程序數。
+`thala-ctl m5 watch` 每輪取樣時收集一次呼叫端的函式定義，在一個 Bash 子程序內查詢含有 heredoc 的函式來源。若準備失敗，各指令自行收集。磁碟警示由產生取樣紀錄的 Python 程序一起回傳。檔名間以 NUL 分隔，保留路徑內的空白和換行。每次呼叫仍有各自的私有暫存目錄、來源檔案、覆寫函式和期限。使用 `strace -f -e trace=process` 可核對子程序數。
 
 ```bash
 python3 -I -B -m unittest discover -s scripts/tests -p p13_batch1.py

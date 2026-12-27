@@ -982,7 +982,43 @@ fn micros_for(tokens_and_rates: &[(u64, u64)]) -> u64 {
     let total = tokens_and_rates.iter().fold(0_u128, |sum, (tokens, rate)| {
         sum + u128::from(*tokens) * u128::from(*rate)
     });
-    u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+    // 乘加仍用 u128。總額放得下時，以 u64 做相同的無條件進位。
+    if let Ok(n) = u64::try_from(total) {
+        n.div_ceil(1_000_000)
+    } else {
+        u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+    }
+}
+
+fn first_by_key<'a, T, K: Ord + 'a>(
+    rows: &'a [T],
+    key: impl Fn(&T) -> &K,
+) -> impl FnMut(&K) -> Option<&'a T> {
+    // 每張表先直接查找。僅在反覆查大表時建立索引，以免一般小樣本與可觀測用量多配置記憶體。
+    let mut next = 0;
+    let mut direct = 8_u8;
+    let mut index = None;
+    move |id| {
+        // 只有從第一筆起嚴格遞增的前段能直接向前取值。遇到重複鍵仍找最早一筆。
+        if let Some(row) = rows.get(next) {
+            if key(row) == id && (next == 0 || key(&rows[next - 1]) < id) {
+                next += 1;
+                return Some(row);
+            }
+        }
+        if rows.len() <= 32 || direct > 0 {
+            direct = direct.saturating_sub(1);
+            return rows.iter().find(|row| key(row) == id);
+        }
+        let ordered = index.get_or_insert_with(|| {
+            let mut ordered: Vec<_> = rows.iter().collect();
+            // 穩定排序後取第一筆，維持原本重複鍵的選擇順序。
+            ordered.sort_by(|a, b| key(a).cmp(key(b)));
+            ordered
+        });
+        let i = ordered.partition_point(|row| key(row) < id);
+        ordered.get(i).copied().filter(|row| key(row) == id)
+    }
 }
 
 pub fn normalized_cost(
@@ -995,12 +1031,10 @@ pub fn normalized_cost(
         estimated_jobs: 0,
         unpriced_jobs: 0,
     };
+    let mut price_for = first_by_key(&table.entries, |row| &row.agent_model);
+    let mut upper_for = first_by_key(reserve_upper, |row| &row.0);
     for record in usage {
-        let Some(price) = table
-            .entries
-            .iter()
-            .find(|price| price.agent_model == record.agent_model)
-        else {
+        let Some(price) = price_for(&record.agent_model) else {
             cost.unpriced_jobs += 1;
             continue;
         };
@@ -1017,8 +1051,7 @@ pub fn normalized_cost(
                 0
             } else {
                 // 寧高估：預留上限（千 token）全部以最貴單價計。
-                let Some((_, upper)) = reserve_upper.iter().find(|(job, _)| job == &record.job)
-                else {
+                let Some((_, upper)) = upper_for(&record.job) else {
                     cost.unpriced_jobs += 1;
                     continue;
                 };
@@ -2199,6 +2232,88 @@ pub(crate) mod tests {
         let cost = normalized_cost(&[observed, unpriced], &[], &table);
         assert_eq!(cost.unpriced_jobs, 1);
         assert_eq!(cost.micros, 3_000_000);
+    }
+
+    #[test]
+    fn usage_rounding_matches_full_width_at_boundaries() {
+        for (amount, rate) in [
+            (0, 0),
+            (1, 1),
+            (999_999, 1),
+            (1, 1_000_000),
+            (u64::MAX, 1),
+            (u64::MAX, 2),
+            (u64::MAX, 999_999),
+            (u64::MAX, 1_000_000),
+            (u64::MAX, u64::MAX),
+        ] {
+            for extra in [0, 1, 2, 999_999, 1_000_000] {
+                let total = u128::from(amount) * u128::from(rate) + u128::from(extra);
+                let expected = u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX);
+                assert_eq!(micros_for(&[(amount, rate), (extra, 1)]), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_cost_lookups_keep_first_match_at_duplicates_and_order_changes() {
+        let mut keys: Vec<_> = (0..48).collect();
+        keys.extend([22, 48, 47, 47, 49, 22, 50]);
+        for len in [0, 1, 32, 33, keys.len()] {
+            for offset in 0..keys.len() {
+                keys.rotate_left(1);
+                let rows: Vec<_> = keys.iter().copied().take(len).enumerate().collect();
+                let mut find = first_by_key(&rows, |row| &row.1);
+                let probes = keys.iter().copied().chain((0..52).rev()).chain(0..52);
+                for id in probes {
+                    assert_eq!(
+                        find(&id),
+                        rows.iter().find(|row| row.1 == id),
+                        "len={len}, offset={offset}, id={id}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn usage_cost_preserves_first_price_and_reservation_on_repeated_lookups() {
+        let mut table = price_table();
+        let mut records = Vec::new();
+        let mut bounds = Vec::new();
+        for i in 0..96 {
+            let name = format!("model-{}", i * 37 % 96);
+            let mut price = table.entries[0].clone();
+            price.agent_model.model = name.clone();
+            price.per_request_micros = Some(i);
+            let mut record = usage(
+                &format!("job-{}", i / 2),
+                &name,
+                UsageSourceKind::Unobservable,
+            );
+            record.job.attempt = 1 + (i % 2) as u32;
+            if i % 13 != 0 {
+                table.entries.push(price.clone());
+                price.per_request_micros = Some(u64::MAX);
+                table.entries.push(price);
+            }
+            if i % 7 != 0 {
+                bounds.push((record.job.clone(), Units(i)));
+                bounds.push((record.job.clone(), Units(u64::MAX)));
+            }
+            records.push(record);
+        }
+        records.reverse();
+        // 每筆單獨計價只走直接查找，與整批建立索引的結果比較。
+        let mut expected = normalized_cost(&[], &bounds, &table);
+        for record in &records {
+            let one = normalized_cost(std::slice::from_ref(record), &bounds, &table);
+            expected.micros += one.micros;
+            expected.unpriced_jobs += one.unpriced_jobs;
+            expected.estimated_jobs += one.estimated_jobs;
+        }
+        assert!(expected.estimated_jobs > 32 && expected.unpriced_jobs > 0);
+        assert_eq!(normalized_cost(&records, &bounds, &table), expected);
     }
 
     #[test]

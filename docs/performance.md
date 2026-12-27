@@ -151,6 +151,8 @@ Linux 等候短指令、gate、隔離探針、Docker API 的 DNS 查詢和帳號
 
 `gh` 和安裝流程的 `thala-ctl` 查詢各使用兩個執行緒，同時讀取標準輸出與標準錯誤。兩個執行緒讀完才通知等待者。程序退出和讀取共用同一期限。如果子程序退出後仍有後代持有管線，到期時沿用原本的程序群組清理。可用 `cargo test -p thala-daemon --features test-support --lib -- platform::tests:: x8_gh_ c9_ctl_target_ docker_probe_resolver` 核對。
 
+探索 harness 時也會在 Linux 使用退出通知。若程序已退出而後代仍持有標準錯誤管線，會等候剩下的輸出，沿用每輪最多 20 毫秒與原本的總期限。以 `cargo test -p thala-daemon --features test-support --lib --test github_refresh -- linux_discovery_` 檢查兩條管線、非零退出及逾時後的回收。
+
 設定檔和 harness 指令表保留原有的 JSON 解析器與錯誤位置。Linux 安裝流程每次讀取程序命令列的前後都核對身分，重用讀取空間。寫入安裝紀錄時，排空緩衝區後依序同步檔案、重新命名、同步目錄。可用下列案例檢查跨緩衝區的解析錯誤、寫入中途失敗和程序身分。
 
 ```bash

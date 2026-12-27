@@ -9,10 +9,18 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 
+def worker_count():
+    if sys.platform != "linux" or os.environ.get("RUST_TEST_THREADS") == "1":
+        return 1
+    cpus = len(os.sched_getaffinity(0))
+    # 每組還會啟動多個子程序，同時執行的組數最多用可用 CPU 數的一半。
+    return min(8, cpus // 2) if cpus >= 8 else 1
+
+
 def main(script):
     command = [sys.executable, "-I", script]
-    if (sys.platform != "linux" or len(os.sched_getaffinity(0)) < 8
-            or os.environ.get("RUST_TEST_THREADS") == "1"):
+    workers = worker_count()
+    if workers == 1:
         os.execv(sys.executable, command)
 
     # 只用候選檔案探索測試。各類別仍以原檔為主程式，一次執行整個類別。
@@ -35,7 +43,7 @@ def main(script):
             )
 
     failed = False
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         for result in pool.map(run, (part for part in classes if part.countTestCases())):
             sys.stderr.buffer.write(result.stdout)
             if result.returncode:

@@ -148,6 +148,21 @@ def test_gate_keeps_stricter_umask_for_permission_fixtures(tmp_path):
         assert expected in result.stdout.splitlines()
 
 
+def test_regression_workers_keep_serial_mode_and_follow_cpu_affinity(monkeypatch):
+    from scripts import run_regressions
+
+    monkeypatch.delenv("RUST_TEST_THREADS", raising=False)
+    monkeypatch.setattr(run_regressions.sys, "platform", "linux")
+    for cpus, workers in [(1, 1), (7, 1), (8, 4), (13, 6), (16, 8), (64, 8)]:
+        monkeypatch.setattr(run_regressions.os, "sched_getaffinity", lambda _, n=cpus: range(n), raising=False)
+        assert run_regressions.worker_count() == workers
+    monkeypatch.setenv("RUST_TEST_THREADS", "1")
+    assert run_regressions.worker_count() == 1
+    monkeypatch.delenv("RUST_TEST_THREADS")
+    monkeypatch.setattr(run_regressions.sys, "platform", "win32")
+    assert run_regressions.worker_count() == 1
+
+
 def test_regression_classes_keep_all_cases_and_failures(tmp_path):
     script = tmp_path / "example.py"
     script.write_text("""

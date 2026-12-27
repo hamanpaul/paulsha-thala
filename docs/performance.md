@@ -31,7 +31,9 @@ F-CHD12 依輸入順序驗證所有原始碼，包含未被引用的檔案。走
 
 Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時執行各個 gate。Cargo 仍負責協調同一建置目錄的存取。Python 的六組測試各自在隔離的 HOME 執行，沿用原有探索條件與每組的 900 秒期限。輸出依既有順序排列，任何一組失敗都會使整體失敗。需要逐一執行時，可指定 `RUST_TEST_THREADS=1`。
 
-離線故障與 RC 測試在 Linux 有至少 8 個可用核心時，由 `scripts/run_regressions.py` 以原本的 unittest 類別分組，同時執行最多 4 組。每組有獨立的暫存 HOME，依原順序執行該組所有案例和類別的初始化與清理。任何一組失敗都會使整體失敗，其餘組仍跑完。指定 `RUST_TEST_THREADS=1` 時，直接執行各自的原始測試檔案。
+離線故障測試中直接指定 Python 路徑且只用標準函式庫的模擬指令使用 `-ISB`。每次仍啟動獨立程序，沿用原始參數與檔案，隔離套件搜尋路徑，省去載入 site 與寫入 bytecode。用 `python3 -m pytest tests/test_workspace_gate.py` 核對核心數、循序執行、案例清單與失敗回報。請在已安裝專案測試相依套件的環境執行。
+
+離線故障與 RC 測試在 Linux 有至少 8 個可用核心時，由 `scripts/run_regressions.py` 以原本的 unittest 類別分組，同時執行的組數為可用 CPU 數的一半，無條件捨去且最多 8 組。每組有獨立的暫存 HOME，依原順序執行該組所有案例和類別的初始化與清理。任何一組失敗都會使整體失敗，其餘組仍跑完。指定 `RUST_TEST_THREADS=1` 時，直接執行各自的原始測試檔案。
 
 `github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 會等待實際的 60 秒、120 秒退避期限。保留這個案例的行為時，整套測試至少要涵蓋這兩段等待。
 

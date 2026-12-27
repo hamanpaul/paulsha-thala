@@ -218,6 +218,38 @@ thala_ctl_m5_watch_sample
                 'thala_ctl_m5_min_disk', 'docker', 'thala_ctl_m5_container_count',
             ])
 
+    def test_watch_handoff_keeps_deadlines_private_and_reloads_standalone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(['bash', '-c', r"""
+set -euo pipefail
+source "$1"
+export TMPDIR="$PWD/tmp"
+mkdir -p "$TMPDIR" docs/m5-exit/control-group
+thala_ctl_m5_exec_stdin() { echo '[]'; }
+thala_ctl_exec() { :; }
+thala_ctl_m5_min_disk() { echo 1; }
+thala_ctl_m5_container_count() { echo 1; }
+docker() { :; }
+record() { printf '%s %s\n' "$1" "${BASH_SOURCE[0]}" >> sources; }
+thala_ctl_container_running() { record running; }
+thala_ctl_disk_guard_check() { record guard; return 3; }
+thala_ctl_m5_host_disk_gate_open() { record check; test -f drained; }
+thala_ctl_exec_raw() { record "$*"; touch drained; }
+thala_ctl_m5_watch_sample
+thala_ctl_container_running() { record changed; }
+thala_ctl_m5_watch_low_disk
+""", 'test', CTL / 'm5.sh'], cwd=tmp, env={'PATH': os.environ['PATH'], 'HOME': tmp},
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr.count('WARN disk handoff'), 2)
+            root = Path(tmp)
+            calls = (root / 'sources').read_text().splitlines()
+            names, files = zip(*(call.rsplit(' ', 1) for call in calls))
+            self.assertEqual(names, ('running', 'guard', 'check', 'drain --reason host-disk',
+                                     'check', 'changed', 'guard', 'check'))
+            self.assertEqual(len(set(files)), len(files))
+            self.assertEqual(os.listdir(root / 'tmp'), [])
+
     def test_watch_low_disk_keeps_heartbeat(self):
         result = shell(f'''source "{CTL}/m5.sh"
 thala_ctl_container_running() {{ return 0; }}

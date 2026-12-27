@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 
+use thala_domain::agent::HarnessKind;
+
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
@@ -38,6 +40,16 @@ pub(crate) mod tier;
 pub mod trial_envelope;
 /// WP5-3：witness 掃描（daemon 60 秒、report、doctor 共用；整合測試需從 crate 外呼叫）。
 pub mod witness;
+
+fn harness_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
+    }
+}
 
 /// stub 子命令接受任意尾隨參數，讓未實作的旗標也回「尚未實作」而非 clap 用法錯誤。
 #[derive(Debug, clap::Args)]

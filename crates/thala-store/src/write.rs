@@ -6859,13 +6859,9 @@ fn supersede_ready_job_tx(
         release_unlaunched_uid_lease_tx(tx, job)?;
         release_unlaunched_api_reservation_tx(tx, job, &claim)?;
     }
-    let history = crate::facts::load_ledger(tx, &claim)?;
     let reservation = thala_domain::ids::ReservationId::from(reservation);
-    let entries = history
-        .iter()
-        .filter(|entry| entry.reservation == reservation)
-        .collect::<Vec<_>>();
-    let last = entries.iter().max_by_key(|entry| entry.seq.0).copied();
+    let entries = crate::facts::load_reservation_ledger(tx, &claim, &reservation)?;
+    let last = entries.last();
     if let Some(reserve) =
         last.filter(|entry| entry.kind == thala_domain::budget::LedgerKind::Reserve)
     {
@@ -6907,11 +6903,10 @@ fn supersede_ready_job_tx(
                 settlement_key: key,
                 seq: Seq(allocate_seq(tx)? as u64),
             };
-            let mut projected = crate::facts::load_ledger(tx, &claim)?;
+            let projected = crate::facts::load_ledger(tx, &claim)?;
             ledger_apply(&budget, &projected, &entry)
                 .map_err(|error| ledger_store_error("supersede", error))?;
             insert_ledger_entry_tx(tx, &entry)?;
-            projected.push(entry);
         }
     }
     if is_current != 0 {
@@ -6987,16 +6982,9 @@ fn release_unlaunched_api_reservation_tx(
         return Ok(());
     };
     let reservation_id = thala_domain::ids::ReservationId::from(reservation_id);
-    let history = crate::facts::load_ledger(tx, claim)?;
-    let mut reservation_history = history
-        .into_iter()
-        .filter(|entry| entry.reservation == reservation_id)
-        .collect::<Vec<_>>();
-    let Some(last) = reservation_history
-        .iter()
-        .max_by_key(|entry| entry.seq.0)
-        .cloned()
-    else {
+    let mut reservation_history =
+        crate::facts::load_reservation_ledger(tx, claim, &reservation_id)?;
+    let Some(last) = reservation_history.last() else {
         return Err(StoreError::InvalidData(
             "API reservation 缺少 ledger 歷程".into(),
         ));
@@ -7133,15 +7121,8 @@ pub fn launch_job(
             )));
         }
         let claim_open = stored.current && crate::facts::load_claim_row_is_open(tx, &claim)?;
-        let history = crate::facts::load_ledger(tx, &claim)?;
-        let reservation_entries = history
-            .iter()
-            .filter(|entry| entry.reservation == stored.reservation)
-            .collect::<Vec<_>>();
-        let last = reservation_entries
-            .iter()
-            .max_by_key(|entry| entry.seq.0)
-            .copied();
+        let entries = crate::facts::load_reservation_ledger(tx, &claim, &stored.reservation)?;
+        let last = entries.last();
         let should_bind = claim_open
             && last.is_some_and(|entry| entry.kind == thala_domain::budget::LedgerKind::Reserve);
 
@@ -7229,16 +7210,8 @@ fn bind_api_reservation_tx(
         return Ok(());
     };
     let reservation_id = thala_domain::ids::ReservationId::from(reservation_id);
-    let history = crate::facts::load_ledger(tx, claim)?;
-    let reservation_history = history
-        .iter()
-        .filter(|entry| entry.reservation == reservation_id)
-        .collect::<Vec<_>>();
-    let Some(last) = reservation_history
-        .iter()
-        .max_by_key(|entry| entry.seq.0)
-        .copied()
-    else {
+    let entries = crate::facts::load_reservation_ledger(tx, claim, &reservation_id)?;
+    let Some(last) = entries.last() else {
         return Err(StoreError::InvalidData(
             "API reservation 缺少 ledger 歷程".into(),
         ));
@@ -8650,15 +8623,8 @@ where
         )?;
         release_subscription_reservation_tx(tx, &record.job)?;
 
-        let history = crate::facts::load_ledger(tx, &claim)?;
-        let reservation_history = history
-            .iter()
-            .filter(|entry| entry.reservation == stored.reservation)
-            .collect::<Vec<_>>();
-        let last = reservation_history
-            .iter()
-            .max_by_key(|entry| entry.seq.0)
-            .copied();
+        let entries = crate::facts::load_reservation_ledger(tx, &claim, &stored.reservation)?;
+        let last = entries.last();
         let reservation_open = last.is_some_and(|entry| {
             matches!(
                 entry.kind,
@@ -8769,14 +8735,10 @@ fn settle_api_reservation_tx(
     let budget_id = thala_domain::ids::BudgetId::from(budget_id);
     let reservation_id = thala_domain::ids::ReservationId::from(reservation_id);
     let history = crate::facts::load_ledger(tx, claim)?;
-    let reservation_history = history
+    let last = history
         .iter()
-        .filter(|entry| entry.reservation == reservation_id)
-        .collect::<Vec<_>>();
-    let last = reservation_history
-        .iter()
-        .max_by_key(|entry| entry.seq.0)
-        .copied()
+        .rev()
+        .find(|entry| entry.reservation == reservation_id)
         .ok_or_else(|| StoreError::InvalidData("API reservation 缺少 ledger 歷程".into()))?;
     if !matches!(
         last.kind,

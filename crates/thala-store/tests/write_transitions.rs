@@ -1153,6 +1153,55 @@ fn claim_ready_seq_allocated_by_store() {
 }
 
 #[test]
+fn evidence_checks_all_result_bindings_before_unrelated_acceptance() {
+    let (connection, facts) = seeded_facts();
+    let mut evidence = facts.evidence[0].clone();
+    evidence.id = EvidenceId::from("evidence-check-order");
+    let completed = JobOutcome::Completed {
+        payload: serde_json::Value::Null,
+    };
+    let mut other = evidence.clone();
+    insert_origin_result(
+        &connection,
+        &facts,
+        &mut other,
+        "a-other",
+        completed.clone(),
+        Some(0),
+    );
+    insert_origin_result(
+        &connection,
+        &facts,
+        &mut evidence,
+        "z-origin",
+        completed,
+        Some(0),
+    );
+    thala_store::write::insert_evidence(&connection, &evidence).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TEMP TABLE job_results AS SELECT * FROM main.job_results;
+             UPDATE job_results SET acceptance = 'history_only', mismatch_json = '{'
+             WHERE job_id = 'evidence-origin-a-other';
+             UPDATE job_results SET outcome = 'bad' WHERE job_id = 'evidence-origin-z-origin';",
+        )
+        .unwrap();
+    let accept = || thala_store::write::accept_evidence(&connection, &evidence.id);
+    assert!(matches!(
+        accept(),
+        Err(StoreError::InvalidData(message)) if message == "未知 job result outcome：bad"
+    ));
+    connection
+        .execute_batch("UPDATE job_results SET outcome = 'completed' WHERE outcome = 'bad'")
+        .unwrap();
+    assert!(matches!(accept(), Err(StoreError::Json(_))));
+    connection
+        .execute_batch("DROP TABLE temp.job_results")
+        .unwrap();
+    accept().unwrap();
+}
+
+#[test]
 fn accept_evidence_rejects_failed_origin() {
     let (connection, facts) = seeded_facts();
     let mut evidence = facts.evidence[0].clone();

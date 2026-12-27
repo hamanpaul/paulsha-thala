@@ -213,3 +213,27 @@ fn a_full_page_still_validates_the_extra_row_but_not_later_rows() {
         MonitorReply::Error(thala_domain::projection::MonitorError::Malformed)
     ));
 }
+
+#[test]
+fn first_row_after_cursor_too_large_only_after_json_escaping() {
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    let db = fixture.open_database();
+    let (large, _) = fixture.seed_claim("escaped-oversize");
+    let reason = "x\n".repeat(1_420_000);
+    thala_store::write::cancel_claim(&db, &large, &reason, 1, 60).unwrap();
+    let (small, _) = fixture.seed_claim("newer");
+    thala_store::write::cancel_claim(&db, &small, "ok", 2, 60).unwrap();
+
+    let page = |before| fixture.request(MonitorQuery::RecentClosures { before, limit: 100 });
+    let MonitorReply::RecentClosures { closures, next } = page(None) else {
+        panic!("第一頁應容得下最新一筆");
+    };
+    assert_eq!(closures.len(), 1);
+    assert_eq!(closures[0].claim, small);
+    assert!(next.is_some());
+    assert!(matches!(
+        page(next),
+        MonitorReply::Error(thala_domain::projection::MonitorError::Malformed)
+    ));
+}

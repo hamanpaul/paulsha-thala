@@ -795,7 +795,7 @@ fn bounded_recent_closures(
     let mut closures = Vec::new();
     let mut bytes = 0_usize;
     let mut has_more = false;
-    // 即使回覆已滿，也與原先相同，驗證到 limit + 1 筆並回報損壞。
+    // 能分頁時仍要驗證到 limit + 1 筆，確保不漏報損壞的資料。
     facts::visit_recent_closures(connection, before, limit + 1, |row| {
         if has_more || closures.len() == limit as usize {
             has_more = true;
@@ -803,6 +803,12 @@ fn bounded_recent_closures(
         }
         let size = json_size(&row)?.saturating_add(usize::from(!closures.is_empty()));
         if bytes.saturating_add(size) >= MAX_JSON_LINE {
+            // 首筆本身已超限，無法給出下一頁游標，後面的資料不會改變錯誤回覆。
+            if closures.is_empty() {
+                return Err(thala_store::connection::StoreError::InvalidData(
+                    "首筆結案資料超過監控回覆上限".into(),
+                ));
+            }
             has_more = true;
         } else {
             bytes += size;

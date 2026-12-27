@@ -1506,7 +1506,7 @@ fn load_claim_facts_with_runtime_and_quota_ttl_in_transaction(
         ));
     }
     let mut quotas = Ok(BTreeMap::new());
-    let mut facts = load_claim_with_children(connection, id, Some(&mut quotas))?;
+    let mut facts = load_claim_with_children(connection, id, Subscriptions::Runtime(&mut quotas))?;
     facts.current_runtime_instance_id = instance.to_owned();
     facts.exited_process_trees = load_process_tree_exits(connection, id)?
         .into_keys()
@@ -2481,10 +2481,19 @@ pub(crate) fn load_claim_facts_in_transaction(
     connection: &Connection,
     id: &ClaimId,
 ) -> Result<ClaimFacts, StoreError> {
-    load_claim_with_children(connection, id, None)
+    load_claim_with_children(connection, id, Subscriptions::Stored(None))
+}
+
+/// 派工交易在核對容量後還會重讀訂閱預留。第一次仍核對全部欄位，但不留存這份歷史。
+pub(crate) fn load_claim_facts_for_dispatch(
+    connection: &Connection,
+    id: &ClaimId,
+) -> Result<ClaimFacts, StoreError> {
+    load_claim_with_children(connection, id, Subscriptions::Dispatch)
 }
 
 enum Subscriptions<'a> {
+    Dispatch,
     Stored(Option<Vec<SubscriptionAvailability>>),
     Runtime(&'a mut Result<RuntimeQuotas, StoreError>),
 }
@@ -2492,10 +2501,9 @@ enum Subscriptions<'a> {
 fn load_claim_with_children(
     connection: &Connection,
     id: &ClaimId,
-    quotas: Option<&mut Result<RuntimeQuotas, StoreError>>,
+    source: Subscriptions<'_>,
 ) -> Result<ClaimFacts, StoreError> {
-    let stored = quotas.is_none();
-    let source = quotas.map_or(Subscriptions::Stored(None), Subscriptions::Runtime);
+    let stored = !matches!(source, Subscriptions::Runtime(_));
     let mut facts = load_claim_base(connection, id, source)?;
     // §13.5 第 33 列：只有 Core 建立的子 claim（spawn 列）參與。
     if facts.child_spawns.is_empty() {
@@ -3298,9 +3306,15 @@ fn load_resources(
 ) -> Result<ResourceFacts, StoreError> {
     // runtime 會重建 subscriptions。完整核對成功時，同一交易內不必再反向解碼全部 quota。
     // 若發現損壞，仍按原順序讀取，保留 JSON 與其他 facts 的錯誤優先權。
+    let reservations = match source {
+        Subscriptions::Dispatch => ReservationRows::Validate,
+        _ => ReservationRows::All,
+    };
     let subscriptions = match source {
         Subscriptions::Stored(Some(stored)) => stored,
-        Subscriptions::Stored(None) => load_stored_subscriptions(connection)?,
+        Subscriptions::Stored(None) | Subscriptions::Dispatch => {
+            load_stored_subscriptions(connection)?
+        }
         Subscriptions::Runtime(verified) => {
             *verified = load_runtime_quotas(connection);
             if verified.is_ok() {
@@ -3328,7 +3342,7 @@ fn load_resources(
         per_subscription.insert(harness, count);
     }
     let api_budget_remaining = load_api_budget_remaining(connection)?;
-    let subscription_reservations = load_subscription_reservations(connection)?;
+    let subscription_reservations = load_subscription_reservations(connection, reservations)?;
     let active_worktrees: i64 = connection.query_row(
         "SELECT count(*) FROM worktrees w
          WHERE w.deleted_seq IS NULL AND EXISTS (
@@ -3358,42 +3372,62 @@ fn load_resources(
     })
 }
 
-fn load_subscription_reservations(
+pub(crate) enum ReservationRows<'a> {
+    All,
+    Validate,
+    Open(&'a str),
+}
+
+pub(crate) fn load_subscription_reservations(
     connection: &Connection,
+    selection: ReservationRows<'_>,
 ) -> Result<Vec<SubscriptionReservationRecord>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT job_id, attempt, subscription, quota_pct, reserved_seq, released_seq
          FROM subscription_reservations ORDER BY reserved_seq, job_id, attempt",
     )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, u32>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, u8>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-    rows.into_iter()
-        .map(|row| {
-            let (job_id, attempt, subscription, quota_pct, reserved_seq, released_seq) = row;
-            Ok(SubscriptionReservationRecord {
-                subscription,
-                job: JobRef {
-                    job: JobId::from(job_id),
-                    attempt,
-                },
-                slot: true,
-                quota_pct,
-                reserved_seq: seq(reserved_seq)?,
-                released_seq: released_seq.map(seq).transpose()?,
-            })
-        })
-        .collect()
+    let mut rows = statement.query([])?;
+    let mut records = Vec::new();
+    let mut invalid = None;
+    while let Some(row) = rows.next()? {
+        let job = text_column(row, 0)?;
+        let attempt = row.get::<_, u32>(1)?;
+        let subscription = text_column(row, 2)?;
+        let quota_pct = row.get::<_, u8>(3)?;
+        let reserved = row.get::<_, i64>(4)?;
+        let released = row.get::<_, Option<i64>>(5)?;
+        // 初讀時 SQLite 欄位錯誤優先於負序號。交易內重讀則沿用負序號視為 0 的規則。
+        if let ReservationRows::Open(name) = selection {
+            if subscription != name || released.is_some() {
+                continue;
+            }
+        } else {
+            if invalid.is_none() {
+                invalid = [Some(reserved), released]
+                    .into_iter()
+                    .flatten()
+                    .find(|n| *n < 0);
+            }
+            if invalid.is_some() || matches!(selection, ReservationRows::Validate) {
+                continue;
+            }
+        }
+        records.push(SubscriptionReservationRecord {
+            subscription: subscription.into_owned(),
+            job: JobRef {
+                job: JobId::from(job.into_owned()),
+                attempt,
+            },
+            slot: true,
+            quota_pct,
+            reserved_seq: Seq(u64::try_from(reserved).unwrap_or_default()),
+            released_seq: released.map(|n| Seq(u64::try_from(n).unwrap_or_default())),
+        });
+    }
+    if let Some(value) = invalid {
+        seq(value)?;
+    }
+    Ok(records)
 }
 
 pub(crate) fn api_budget_version(budget_id: &str) -> Option<u32> {
@@ -4892,6 +4926,73 @@ mod tests {
     use super::load_claim_facts;
     use crate::connection::open_in_memory;
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    #[test]
+    fn dispatch_reads_validate_every_reservation_and_keep_open_slots_on_recheck() {
+        use super::{
+            load_claim_facts_for_dispatch, load_subscription_reservations, ReservationRows,
+            StoreError,
+        };
+
+        let connection = open_in_memory().unwrap();
+        let facts = ClaimFactsBuilder::t0();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let id = &facts.claim.id;
+        connection
+            .execute_batch(
+                "CREATE TEMP TABLE subscription_reservations(
+                job_id, attempt, subscription, quota_pct, reserved_seq, released_seq);
+             INSERT INTO subscription_reservations VALUES
+                ('closed',1,'codex',15,1,2),('other',1,'claude',30,2,NULL),
+                ('second',2,'codex',12,3,NULL),('first',1,'codex',20,3,NULL);",
+            )
+            .unwrap();
+        let mut full = load_claim_facts(&connection, id).unwrap();
+        let all = std::mem::take(&mut full.resources.subscription_reservations);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].released_seq, Some(super::Seq(2)));
+        assert_eq!(
+            load_claim_facts_for_dispatch(&connection, id).unwrap(),
+            full
+        );
+        let open = || load_subscription_reservations(&connection, ReservationRows::Open("codex"));
+        assert_eq!(open().unwrap(), all[2..]);
+        assert_eq!(all[2].job.job.as_ref(), "first");
+
+        // 初讀和重讀都須核對其他訂閱與已釋放的列。後面的 SQLite 欄位錯誤優先於負序號。
+        connection
+            .execute_batch(
+                "INSERT INTO subscription_reservations VALUES
+               ('bad',1,'codex',10,-1,NULL),('late',1,'other',256,5,6);",
+            )
+            .unwrap();
+        for result in [
+            load_claim_facts(&connection, id),
+            load_claim_facts_for_dispatch(&connection, id),
+        ] {
+            assert!(matches!(
+                result,
+                Err(StoreError::Sqlite(
+                    rusqlite::Error::IntegralValueOutOfRange(3, 256)
+                ))
+            ));
+        }
+        assert!(matches!(
+            open(),
+            Err(StoreError::Sqlite(
+                rusqlite::Error::IntegralValueOutOfRange(3, 256)
+            ))
+        ));
+        connection
+            .execute(
+                "DELETE FROM subscription_reservations WHERE job_id = 'late'",
+                [],
+            )
+            .unwrap();
+        let first = load_claim_facts_for_dispatch(&connection, id).unwrap_err();
+        assert!(matches!(first, StoreError::InvalidData(message) if message.contains("-1")));
+        assert_eq!(open().unwrap()[0].reserved_seq, super::Seq(0));
+    }
 
     #[test]
     fn quoted_columns_preserve_escapes_and_errors_across_buffer_boundary() {

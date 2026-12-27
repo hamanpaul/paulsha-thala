@@ -611,7 +611,7 @@ fn expiry_record(table: &ProviderTable, provider_id: &str) -> JudgmentProviderRe
     }
 }
 
-// 同一輪兩次讀取無路由輸入，中間只讀取呼叫和其他 provider 的紀錄。
+// 同一輪核對無路由輸入、等待代理事件時，兩次查詢之間都只讀取資料。
 // data_version 僅能在同一連線、沒有自身寫入時偵測其他連線的提交。
 fn input_version(connection: &rusqlite::Connection) -> Option<i64> {
     connection
@@ -823,18 +823,40 @@ fn matching_proxy_event(
         } else {
             Duration::ZERO
         };
+    // 等待期間只有其他連線能提交事件。版本未變時，沿用上一輪的「無符合」。
+    // 有多筆符合時仍核對其餘所有列，讓損壞的紀錄優先回報錯誤。
+    let mut checked = None;
     loop {
-        let events = thala_store::facts::load_judgment_proxy_events(connection).map_err(|_| ())?;
-        let mut matches = events.into_iter().filter(|event| {
-            event.peer_addr == local_addr
-                && event.opened_unix_ms <= high.saturating_add(1_000)
-                && event.closed_unix_ms >= low.saturating_sub(1_000)
-        });
-        if let Some(event) = matches.next() {
-            if matches.next().is_some() {
+        if !checked.is_some_and(|v| input_version(connection) == Some(v)) {
+            let mut found = None;
+            let mut ambiguous = false;
+            let mut count = 0_u64;
+            checked = None;
+            facts::visit_judgment_proxy_events_unordered(connection, &mut |event| {
+                count += 1;
+                if count == 32
+                    && (call.outcome == JudgmentCallOutcomeKind::Answer || peer_lookup_window)
+                {
+                    checked = initial_version(connection);
+                }
+                if event.peer_addr == local_addr
+                    && event.opened_unix_ms <= high.saturating_add(1_000)
+                    && event.closed_unix_ms >= low.saturating_sub(1_000)
+                {
+                    if found.is_some() {
+                        ambiguous = true;
+                    } else {
+                        found = Some((event.event_id, event.refusal));
+                    }
+                }
+            })
+            .map_err(|_| ())?;
+            if ambiguous {
                 return Ok(None);
             }
-            return Ok(Some((event.event_id, event.refusal)));
+            if found.is_some() {
+                return Ok(found);
+            }
         }
         if std::time::Instant::now() >= deadline {
             return Ok(None);
@@ -3838,6 +3860,75 @@ mod tests {
             bytes_down: 1,
             recorded_seq: Seq(0),
         }
+    }
+
+    #[test]
+    fn proxy_lookup_rechecks_events_committed_between_polls() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let (dir, connection, _) = worker_store();
+        connection.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+             INSERT INTO judgment_proxy_events(event_id,peer_addr,refusal,opened_unix_ms,closed_unix_ms,recorded_seq)
+             SELECT 'other-' || i,'127.0.0.1:9999','peer_unresolved',1,2,i FROM n",
+        ).unwrap();
+        let mut call = super::empty_call_record(&provider_record(1_000), "pending", 1, 5000);
+        call.local_addr = Some("127.0.0.1:43210".into());
+        call.outcome = JudgmentCallOutcomeKind::Answer;
+        let writer = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            thala_store::write::record_judgment_proxy_event(&writer, &r103_proxy_event(5000))
+                .unwrap()
+        });
+        // 等到第一輪掃描已取得讀取交易才寫入，避免時間差左右測試結果。
+        let mut once = Some(ready);
+        connection.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Pragma {
+                    pragma_name: "data_version",
+                    ..
+                }
+            ) {
+                if let Some(tx) = once.take() {
+                    tx.send(()).unwrap();
+                }
+            }
+            Authorization::Allow
+        }));
+        let result = super::matching_proxy_event(&connection, &call);
+        let written = handle.join().unwrap();
+        assert_eq!(result, Ok(Some((written.event_id, None))));
+    }
+
+    #[test]
+    fn proxy_lookup_preserves_window_ambiguity_and_late_errors() {
+        let (_dir, connection, _) = worker_store();
+        let mut call = super::empty_call_record(&provider_record(1_000), "pending", 1, 5_000);
+        call.local_addr = Some("127.0.0.1:43210".into());
+        call.finished_unix_ms = 4_000;
+        let record = |now| {
+            thala_store::write::record_judgment_proxy_event(&connection, &r103_proxy_event(now))
+                .unwrap()
+        };
+        record(2_999);
+        record(6_001);
+        assert_eq!(super::matching_proxy_event(&connection, &call), Ok(None));
+        let first = record(3_000);
+        assert_eq!(
+            super::matching_proxy_event(&connection, &call),
+            Ok(Some((first.event_id, None)))
+        );
+        record(6_000);
+        assert_eq!(super::matching_proxy_event(&connection, &call), Ok(None));
+        connection.execute(
+            "INSERT INTO judgment_proxy_events(event_id,peer_addr,peer_uid,refusal,opened_unix_ms,closed_unix_ms,recorded_seq)
+             VALUES('broken','127.0.0.1:9999',4294967296,'peer_unresolved',1,2,?1)",
+            [i64::MAX],
+        ).unwrap();
+        assert!(thala_store::facts::load_judgment_proxy_events(&connection).is_err());
+        assert_eq!(super::matching_proxy_event(&connection, &call), Err(()));
     }
 
     #[test]

@@ -164,3 +164,35 @@ fn s8_m2_bootstrap_gate_pins_is_deterministic() {
         serde_json::to_value(vec![pin(&latest)]).unwrap()
     );
 }
+
+#[test]
+fn gate_changes_report_first_matching_directory_or_file_in_either_order() {
+    let mut value = gate("unit", 1, &[Surface::Spec]);
+    value.implementation_paths = ["ci/", "ci/test/", "ci/test/套件", "rules", "scripts/"]
+        .map(str::to_owned)
+        .into();
+    let mut touched = BTreeSet::from(["ci/test/套件".to_owned(), "rules".to_owned()]);
+    assert_eq!(
+        gate_self_modification(&value, Some(&touched)),
+        Err("ci/".into())
+    );
+    touched.extend(["a", "b", "ci", "rules/old", "scripts/x"].map(str::to_owned));
+    assert_eq!(
+        gate_self_modification(&value, Some(&touched)),
+        Err("ci/".into())
+    );
+    touched.remove("ci/test/套件");
+    assert_eq!(
+        gate_self_modification(&value, Some(&touched)),
+        Err("rules".into())
+    );
+    touched.remove("rules");
+    assert_eq!(
+        gate_self_modification(&value, Some(&touched)),
+        Err("scripts/".into())
+    );
+    touched.remove("scripts/x");
+    assert_eq!(gate_self_modification(&value, Some(&touched)), Ok(()));
+    value.implementation_paths = ["ci//".to_owned()].into();
+    assert!(value.validate().is_err());
+}

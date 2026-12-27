@@ -104,23 +104,48 @@ pub enum StoreError {
 /// SQLite 連線與維護共享鎖的生命週期憑據。
 ///
 /// Drop 先關閉 SQLite，再明確釋放共享鎖（含 fork 繼承描述元的情況）。
-#[derive(Debug)]
 pub struct StoreConnectionReceipt {
-    connection: Option<Connection>,
+    connection: Option<Box<Connection>>,
     maintenance_lock: File,
+    reader: Option<crate::facts::SnapshotReader>,
+}
+
+impl std::fmt::Debug for StoreConnectionReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreConnectionReceipt")
+            .field("connection", &self.connection)
+            .field("maintenance_lock", &self.maintenance_lock)
+            .finish()
+    }
+}
+
+impl StoreConnectionReceipt {
+    fn new(connection: Connection, maintenance_lock: File, read_only: bool) -> Self {
+        let connection = Box::new(connection);
+        let reader = read_only.then(|| crate::facts::register_reader(&connection));
+        Self {
+            connection: Some(connection),
+            maintenance_lock,
+            reader,
+        }
+    }
 }
 
 impl Deref for StoreConnectionReceipt {
     type Target = Connection;
 
     fn deref(&self) -> &Self::Target {
-        self.connection.as_ref().expect("live store connection")
+        self.connection.as_deref().expect("live store connection")
     }
 }
 
 impl DerefMut for StoreConnectionReceipt {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.connection.as_mut().expect("live store connection")
+        // 可透過 &mut Connection 交換整條連線，之後一律走完整讀取。
+        self.reader = None;
+        self.connection
+            .as_deref_mut()
+            .expect("live store connection")
     }
 }
 
@@ -129,6 +154,7 @@ impl Drop for StoreConnectionReceipt {
     fn drop(&mut self) {
         // Close SQLite before releasing its protection. close(fd) alone is insufficient when
         // another thread forked: that child can still own the same open-file description.
+        self.reader = None;
         drop(self.connection.take());
         let _ = self.maintenance_lock.unlock();
     }
@@ -269,10 +295,11 @@ pub fn open_checked(
     } else {
         connection.pragma_update(None, "query_only", "ON")?;
     }
-    Ok(StoreConnectionReceipt {
-        connection: Some(connection),
+    Ok(StoreConnectionReceipt::new(
+        connection,
         maintenance_lock,
-    })
+        !want_write,
+    ))
 }
 
 /// 只供 Core 初始化或經 Switched promotion 啟動時升級 schema。
@@ -417,10 +444,11 @@ fn open_migration(
     )?;
     install_mutation_attest(&connection, true)?;
     assert_foreign_keys_enabled(&connection)?;
-    Ok(StoreConnectionReceipt {
-        connection: Some(connection),
+    Ok(StoreConnectionReceipt::new(
+        connection,
         maintenance_lock,
-    })
+        false,
+    ))
 }
 
 /// 嘗試取得 `<db>.maint` 的非阻塞維護排他鎖。
@@ -481,10 +509,7 @@ pub fn open_path(path: &Path) -> Result<StoreConnectionReceipt, StoreError> {
     migrate(&mut conn)?;
     install_mutation_attest(&conn, true)?;
     assert_foreign_keys_enabled(&conn)?;
-    Ok(StoreConnectionReceipt {
-        connection: Some(conn),
-        maintenance_lock,
-    })
+    Ok(StoreConnectionReceipt::new(conn, maintenance_lock, false))
 }
 
 /// Open an existing database without migration or write access for monitor reads.
@@ -507,10 +532,7 @@ pub fn open_read_only(path: &Path) -> Result<StoreConnectionReceipt, StoreError>
         return Err(StoreError::RecursiveTriggersDisabled);
     }
     conn.pragma_update(None, "query_only", "ON")?;
-    Ok(StoreConnectionReceipt {
-        connection: Some(conn),
-        maintenance_lock,
-    })
+    Ok(StoreConnectionReceipt::new(conn, maintenance_lock, true))
 }
 
 #[cfg(feature = "test-support")]

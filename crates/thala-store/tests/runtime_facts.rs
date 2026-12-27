@@ -1207,6 +1207,226 @@ fn quota_body(at: u64) -> SnapshotBody {
 }
 
 #[test]
+fn verified_runtime_reads_follow_the_transaction_and_recheck_corruption() {
+    use thala_store::connection::{open_checked, open_path};
+    use thala_store::facts::load_runtime_agent_observations;
+    use thala_store::write::insert_snapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let (seed, facts, _) = seeded_m3(2);
+    seed.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+        .unwrap();
+    let writer = open_path(&path).unwrap();
+    let max = thala_store::migrate::MIGRATIONS.last().unwrap().0;
+    let range = thala_domain::release::SchemaRangeRecord {
+        readable_min: 6,
+        readable_max: max,
+        writable_min: 6,
+        writable_max: max,
+        migrates_to: None,
+    };
+    let reader = open_checked(&path, &range, false).unwrap();
+    let quota = |at| Snapshot::new(SnapshotKind::Quota, Seq(at), quota_body(at)).unwrap();
+    let observed =
+        |c: &rusqlite::Connection| load_runtime_agent_observations(c).unwrap().1[0].observed_unix;
+    let load = || load_claim_facts_with_runtime(&reader, &facts.claim.id, "runtime", 810);
+    let check = |at| {
+        let resources = load().unwrap().resources;
+        assert_eq!(resources.subscriptions.len(), 1);
+        assert_eq!(resources.subscriptions[0].observed_unix, Some(at));
+    };
+
+    insert_snapshot(&writer, &quota(700)).unwrap();
+    check(700);
+    check(700);
+    let latest = quota(800);
+    {
+        let tx = reader.unchecked_transaction().unwrap();
+        assert_eq!(observed(&tx), Some(700));
+        insert_snapshot(&writer, &latest).unwrap();
+        assert_eq!(observed(&writer), Some(800));
+        assert_eq!(observed(&tx), Some(700));
+        tx.rollback().unwrap();
+    }
+    check(800);
+    check(800);
+    isolate_snapshot(&writer, &latest.id, "fixture").unwrap();
+    check(700);
+
+    // 即使尚有較新的有效資料，也必須回報這筆更早且毀損的觀測。
+    let bad = quota(600);
+    writer.execute(
+        "INSERT INTO snapshots(snapshot_id,kind,observed_seq,freshness_class,body_json,body_digest)
+         VALUES (?1,'quota',600,'resource_race',?2,'bad')",
+        [bad.id.as_ref(), &serde_json::to_string(&bad.body).unwrap()],
+    ).unwrap();
+    for _ in 0..2 {
+        let error = load().unwrap_err().to_string();
+        assert!(
+            error.contains(bad.id.as_ref()) && error.contains("snapshot body digest 不一致"),
+            "{error}"
+        );
+    }
+    isolate_snapshot(&writer, &bad.id, "fixture").unwrap();
+    check(700);
+}
+
+#[test]
+fn verified_discovery_keeps_raw_and_time_dependent_results_separate() {
+    use thala_store::connection::{open_path, open_read_only};
+    use thala_store::facts::load_runtime_agent_observations;
+    use thala_store::write::insert_snapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let writer = open_path(&path).unwrap();
+    let reader = open_read_only(&path).unwrap();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        unavailable_reason: None,
+        cli_present: true,
+        version: Some("fixture".into()),
+        available_models: vec!["gpt-6-luna".into()],
+        login: LoginState::LoggedOut,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: BTreeSet::from([DiscoverySignalKind::LoginStatus]),
+        observed_unix: 10,
+        login_failure_valid_until_unix: Some(20),
+    };
+    let mut next = discovery.clone();
+    let row = Snapshot::new(
+        SnapshotKind::AgentCapability,
+        Seq(10),
+        SnapshotBody::AgentCapability {
+            available: vec![],
+            discovered: vec![discovery],
+        },
+    )
+    .unwrap();
+    insert_snapshot(&writer, &row).unwrap();
+    for now in [0, 19, 19, 20, 21, u64::MAX, 20, 19] {
+        let tx = reader.unchecked_transaction().unwrap();
+        let status = load_runtime_status(&tx, now).unwrap();
+        assert_eq!(status, load_runtime_status(&writer, now).unwrap());
+        let login = status.agents[0].discovery.as_ref().unwrap().login;
+        assert_eq!(
+            login,
+            if now < 20 {
+                LoginState::LoggedOut
+            } else {
+                LoginState::Unknown
+            }
+        );
+        tx.commit().unwrap();
+    }
+    let tx = reader.unchecked_transaction().unwrap();
+    let raw = load_runtime_agent_observations(&tx).unwrap();
+    assert_eq!(raw.0[0].login, LoginState::LoggedOut);
+    tx.commit().unwrap();
+    isolate_snapshot(&writer, &row.id, "fixture").unwrap();
+    let tx = reader.unchecked_transaction().unwrap();
+    assert!(load_runtime_agent_observations(&tx).unwrap().0.is_empty());
+    tx.commit().unwrap();
+
+    // 期限不必依觀測順序遞增。較新的失敗到期之後，仍可能沿用之前的失敗。
+    for (seq, until) in [
+        (11, Some(u64::MAX)),
+        (12, Some(40)),
+        (13, Some(30)),
+        (14, Some(0)),
+        (15, None),
+    ] {
+        next.observed_unix = seq;
+        next.login_failure_valid_until_unix = until;
+        if until.is_none() {
+            next.login = LoginState::Unknown;
+        }
+        let observation = Snapshot::new(
+            SnapshotKind::AgentCapability,
+            Seq(seq),
+            SnapshotBody::AgentCapability {
+                available: vec![],
+                discovered: vec![next.clone()],
+            },
+        )
+        .unwrap();
+        insert_snapshot(&writer, &observation).unwrap();
+    }
+    for now in [
+        20,
+        29,
+        30,
+        31,
+        39,
+        40,
+        41,
+        u64::MAX - 1,
+        u64::MAX,
+        0,
+        39,
+        29,
+        30,
+    ] {
+        let status = load_runtime_status(&reader, now).unwrap();
+        assert_eq!(
+            status,
+            load_runtime_status(&writer, now).unwrap(),
+            "now={now}"
+        );
+        assert_eq!(
+            load_runtime_agent_observations(&reader).unwrap().0,
+            [next.clone()]
+        );
+        assert!(reader.is_autocommit());
+    }
+}
+
+#[test]
+fn verified_runtime_reads_do_not_cross_connections_or_shadowed_tables() {
+    use thala_store::connection::{open_in_memory, open_path, open_read_only};
+    use thala_store::facts::load_runtime_agent_observations;
+    use thala_store::write::insert_snapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let writer = open_path(&path).unwrap();
+    let first = Snapshot::new(SnapshotKind::Quota, Seq(7), quota_body(7)).unwrap();
+    insert_snapshot(&writer, &first).unwrap();
+    let count = |c: &rusqlite::Connection| {
+        let tx = c.unchecked_transaction().unwrap();
+        load_runtime_agent_observations(&tx).unwrap().1.len()
+    };
+    let mut reader = open_read_only(&path).unwrap();
+    assert_eq!(count(&reader), 1);
+    assert_eq!(count(&reader), 1);
+    let mut empty = open_in_memory().unwrap();
+    assert_eq!(count(&empty), 0);
+    std::mem::swap(&mut *reader, &mut empty);
+    assert_eq!(count(&reader), 0);
+    assert_eq!(count(&empty), 1);
+
+    let reader = open_read_only(&path).unwrap();
+    assert_eq!(count(&reader), 1);
+    reader
+        .execute_batch(
+            "PRAGMA query_only=OFF;
+        CREATE TEMP TABLE snapshots AS SELECT * FROM main.snapshots WHERE 0;
+        PRAGMA query_only=ON;",
+        )
+        .unwrap();
+    assert_eq!(count(&reader), 0);
+    assert_eq!(count(&writer), 1);
+    let next = open_read_only(&path).unwrap();
+    assert_eq!(count(&next), 1);
+    assert_eq!(count(&reader), 0);
+    std::thread::spawn(move || assert_eq!(count(&next), 1))
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn quota_batches_keep_each_subscription_when_the_worker_count_grows() {
     let db = thala_store::connection::open_in_memory().unwrap();
     let mut expected = Vec::new();

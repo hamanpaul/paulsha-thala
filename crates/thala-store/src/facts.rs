@@ -4539,80 +4539,82 @@ pub fn load_judgment_proxy_evidence(
     collect_judgment_proxy_events(connection)
 }
 
+const PROXY_EVENTS: &str = "SELECT event_id, peer_addr, peer_uid, target, refusal, upstream_local_addr, upstream_remote_addr,
+                opened_unix_ms, closed_unix_ms, bytes_up, bytes_down, recorded_seq
+         FROM judgment_proxy_events";
+
 fn collect_judgment_proxy_events<
     T: FromIterator<thala_domain::judgment_provider::JudgmentProxyEventRecord>,
 >(
     connection: &Connection,
 ) -> Result<T, StoreError> {
+    let mut statement =
+        connection.prepare(&format!("{PROXY_EVENTS} ORDER BY recorded_seq, event_id"))?;
+    let rows = statement.query_and_then([], judgment_proxy_event)?;
+    rows.collect()
+}
+
+/// 不排序，適合只核對符合的數量與唯一一筆內容。錯誤時須丟棄部分結果。
+pub fn visit_judgment_proxy_events_unordered(
+    connection: &Connection,
+    visit: &mut dyn FnMut(thala_domain::judgment_provider::JudgmentProxyEventRecord),
+) -> Result<(), StoreError> {
+    let mut statement = connection.prepare(PROXY_EVENTS)?;
+    for row in statement.query_and_then([], judgment_proxy_event)? {
+        visit(row?);
+    }
+    Ok(())
+}
+
+fn judgment_proxy_event(
+    row: &Row<'_>,
+) -> Result<thala_domain::judgment_provider::JudgmentProxyEventRecord, StoreError> {
     use thala_domain::judgment_provider::JudgmentProxyRefusalReason as Refusal;
-    let mut statement = connection.prepare(
-        "SELECT event_id, peer_addr, peer_uid, target, refusal, upstream_local_addr, upstream_remote_addr,
-                opened_unix_ms, closed_unix_ms, bytes_up, bytes_down, recorded_seq
-         FROM judgment_proxy_events ORDER BY recorded_seq, event_id",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            (
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<u32>>(2)?,
-            ),
-            [
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-            ],
-            [
-                row.get::<_, i64>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, i64>(9)?,
-                row.get::<_, i64>(10)?,
-                row.get::<_, i64>(11)?,
-            ],
-        ))
-    })?;
-    rows.map(|row| {
-        let (
-            (event_id, peer_addr, peer_uid),
-            [target, refusal, upstream_local, upstream_remote],
-            [opened, closed, up, down, recorded],
-        ) = row?;
-        let nonneg = |value: i64| {
-            u64::try_from(value).map_err(|_| StoreError::InvalidData("代理事件數值為負".into()))
-        };
-        let refusal = match refusal.as_deref() {
-            None => None,
-            Some("peer_uid_not_allowed") => Some(Refusal::PeerUidNotAllowed {
-                uid: peer_uid.unwrap_or_default(),
-            }),
-            Some("port_not_allowed") => Some(Refusal::PortNotAllowed {
-                port: target
-                    .as_deref()
-                    .and_then(|target| target.rsplit_once(':'))
-                    .and_then(|(_, port)| port.parse().ok())
-                    .unwrap_or_default(),
-            }),
-            Some(other) => Some(serde_json::from_value(serde_json::Value::String(
-                other.to_owned(),
-            ))?),
-        };
-        Ok(thala_domain::judgment_provider::JudgmentProxyEventRecord {
-            event_id,
-            peer_addr,
-            peer_uid,
-            target,
-            refusal,
-            upstream_local_addr: upstream_local,
-            upstream_remote_addr: upstream_remote,
-            opened_unix_ms: nonneg(opened)?,
-            closed_unix_ms: nonneg(closed)?,
-            bytes_up: nonneg(up)?,
-            bytes_down: nonneg(down)?,
-            recorded_seq: seq(recorded)?,
-        })
+    let event_id = row.get(0)?;
+    let peer_addr = row.get(1)?;
+    let peer_uid: Option<u32> = row.get(2)?;
+    let target: Option<String> = row.get(3)?;
+    let refusal: Option<String> = row.get(4)?;
+    let upstream_local = row.get(5)?;
+    let upstream_remote = row.get(6)?;
+    let opened = row.get(7)?;
+    let closed = row.get(8)?;
+    let up = row.get(9)?;
+    let down = row.get(10)?;
+    let recorded = row.get(11)?;
+    let nonneg = |value: i64| {
+        u64::try_from(value).map_err(|_| StoreError::InvalidData("代理事件數值為負".into()))
+    };
+    let refusal = match refusal.as_deref() {
+        None => None,
+        Some("peer_uid_not_allowed") => Some(Refusal::PeerUidNotAllowed {
+            uid: peer_uid.unwrap_or_default(),
+        }),
+        Some("port_not_allowed") => Some(Refusal::PortNotAllowed {
+            port: target
+                .as_deref()
+                .and_then(|target| target.rsplit_once(':'))
+                .and_then(|(_, port)| port.parse().ok())
+                .unwrap_or_default(),
+        }),
+        Some(other) => Some(serde_json::from_value(serde_json::Value::String(
+            other.to_owned(),
+        ))?),
+    };
+    Ok(thala_domain::judgment_provider::JudgmentProxyEventRecord {
+        event_id,
+        peer_addr,
+        peer_uid,
+        target,
+        refusal,
+        upstream_local_addr: upstream_local,
+        upstream_remote_addr: upstream_remote,
+        opened_unix_ms: nonneg(opened)?,
+        closed_unix_ms: nonneg(closed)?,
+        bytes_up: nonneg(up)?,
+        bytes_down: nonneg(down)?,
+        recorded_seq: seq(recorded)?,
     })
-    .collect()
 }
 
 /// 試跑期間 `judgment_provider_calls.cost_micros` 合計（報表 `judgment_provider_cost_micros`）。

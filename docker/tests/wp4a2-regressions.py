@@ -798,25 +798,45 @@ bash "$BUILD" --target "$TARGET" --tag candidate
             with self.subTest(executable=executable), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 proc = root / 'proc'
-                for pid, ppid, comm, command in (
-                    (1, 0, 'tini', '/usr/bin/tini'),
-                    (7, 1, 'thala-init', '/opt/thala/bin/thala-init'),
-                    (8, 7, 'thala-daemon', '/opt/thala/bin/thala-daemon'),
-                    (9, 8, 'thala-core', executable),
-                    (10, 0, 'thala-core', '/opt/thala/bin/thala-core'),
-                ):
+
+                def process(pid, ppid, comm, command):
                     entry = proc / str(pid)
-                    entry.mkdir(parents=True)
+                    entry.mkdir(parents=True, exist_ok=True)
                     (entry / 'status').write_text(f'PPid:\t{ppid}\n')
                     (entry / 'comm').write_text(comm + '\n')
                     (entry / 'cmdline').write_bytes(command.encode() + b'\0--config\0test\0')
                     (entry / 'stat').write_text(f'{pid} ({comm}) ' + ' '.join(['S'] + ['0'] * 18 + ['900']))
+
+                process(1, 0, 'tini', '/usr/bin/tini')
+                process(7, 1, 'thala-init', '/opt/thala/bin/thala-init')
+                process(8, 7, 'thala-daemon', '/opt/thala/bin/thala-daemon')
+                process(9, 8, 'thala-core', executable)
+                process(10, 0, 'thala-core', '/opt/thala/bin/thala-core')
                 runtime = root / 'core-runtime.json'
                 runtime.write_text(json.dumps({'pid': 9, 'process_start_time': 900}))
-                function_at = function.replace('/proc', str(proc)).replace('/state/core-runtime.json', str(runtime))
+                ready = root / 'daemon-ready.json'
+                function_at = (function.replace('/proc', str(proc))
+                               .replace('/state/core-runtime.json', str(runtime))
+                               .replace('/state/daemon-ready.json', str(ready)))
                 program = 'set -eu\ndocker() { [[ "$1" == exec ]]; shift; if [[ "$1" == -u || "$1" == --user ]]; then shift 2; fi; shift; "$@"; }\nprocess_snapshot() {' + function_at + '\nprocess_snapshot container\n'
-                result = subprocess.run(['bash', '-c', program], check=True, text=True, capture_output=True)
-                self.assertEqual(result.stdout.strip(), '7 1 8 7 9 8 tini')
+
+                def snapshot():
+                    return subprocess.run(['bash', '-c', program], check=True, text=True,
+                                          capture_output=True).stdout.strip()
+
+                self.assertEqual(snapshot(), '7 1 8 7 9 8 tini')
+
+                # 交換 daemon 和子程序的 PID，涵蓋不同行程列舉順序。
+                for daemon, child in ((8, 11), (11, 8)):
+                    ready.write_text(json.dumps({'daemon_pid': daemon}))
+                    process(9, daemon, 'thala-core', executable)
+                    process(daemon, 7, 'thala-daemon', '/opt/thala/bin/thala-daemon')
+                    process(child, daemon, 'thala-daemon', '/opt/thala/bin/thala-daemon')
+                    self.assertEqual(snapshot(), f'7 1 {daemon} 7 9 {daemon} tini')
+
+                # 就緒檔案中的 PID 也必須對應正確執行路徑。
+                process(11, 7, 'thala-daemon', '/tmp/thala-daemon')
+                self.assertEqual(snapshot(), '7 1 0 0 9 11 tini')
 
     def test_f_init4_waits_for_core_identity_after_daemon_ready(self):
         branch = SCRIPT.split('  read -r init_pid init_ppid daemon daemon_ppid core core_ppid pid1_comm', 1)[1]

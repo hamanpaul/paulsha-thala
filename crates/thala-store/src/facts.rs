@@ -122,7 +122,6 @@ impl_from_json!(
     Vec<LaunchRefusal>,
     thala_domain::next_step::Question,
     thala_domain::decision::AnswerRecord,
-    DerivedViewRecord,
     BudgetScope,
     thala_domain::budget::LedgerKind,
     RuntimeInstanceSource,
@@ -1851,9 +1850,10 @@ pub fn load_derived_view(
 
 fn derived_view_from_row(row: &Row<'_>, claim: &str) -> Result<DerivedViewRecord, StoreError> {
     let facts_seq: i64 = row.get(0)?;
-    let json: String = row.get(1)?;
+    let json = text_column(row, 1)?;
     let derived_unix: i64 = row.get(2)?;
-    let view: DerivedViewRecord = decode(&json)?;
+    // 與監控連線共用位元組解碼器，避免為同一組回覆型別再產生字串版。
+    let view: DerivedViewRecord = serde_json::from_slice(json.as_bytes())?;
     if view.claim.as_ref() != claim || view.facts_seq != seq(facts_seq)? {
         return Err(StoreError::InvalidData(
             "derived view 欄位與持久化索引不一致".into(),

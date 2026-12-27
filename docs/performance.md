@@ -110,6 +110,8 @@ Linux ARM64 上的 `sha2` 由共用的 domain 啟用原有的 `asm` 功能，函
 
 ## 監控查詢
 
+讀取已儲存的投影時，先借用 SQLite 文字欄位，確認後續欄位的型別，再將原文字的 UTF-8 位元組交給監控連線使用的解碼器。用 `cargo test -p thala-store --test monitor_facts` 核對多位元組文字、無效跳脫字元、型別與錯誤順序。
+
 Linux 使用 `poll` 等待監控連線或非阻塞 socket 就緒。每次最多等候原本的 10 毫秒，讀寫仍沿用既有期限。可用同一條連線連續請求，分別一次寫出或將每筆請求分成四段寫出，核對每次的回覆內容、回覆順序與總時間。
 
 查詢資料表時，先借用文字並計算長度，只有本頁要回傳的欄位才複製。以 JSON 跳脫後的長度判定是否放得下，保留游標及換行的預留量。首列超限時仍依原文字節數由大到小省略，等長先省略右側欄位。回覆超限時仍完成序列化檢查，只傳出原有錯誤。用 `cargo test -p thala-daemon --features test-support --lib monitor::` 及 `cargo test -p thala-daemon --features test-support --test m6_monitor_table_rows` 核對。量測可比較 100 列短欄位、單列 96 欄各 256 KiB 的純文字，以及單列 64 欄各 72,000 個換行。逐份核對回覆的完整位元組。

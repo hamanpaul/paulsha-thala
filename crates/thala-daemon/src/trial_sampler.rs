@@ -1133,6 +1133,37 @@ fn has_event_at(times: &[u64], window: RangeInclusive<u64>) -> bool {
     times.get(start).is_some_and(|t| t <= window.end())
 }
 
+// 同一組位址的每個事件時刻只需一筆證據。依樣本寫入順序核對，時鐘倒退也適用。
+#[derive(Default)]
+struct ProbeTimes {
+    stamps: Vec<u64>,
+    // 尚無證據的索引指向自己，已有證據的索引向右跳過已核對的區段。尾端多留一格。
+    next: Vec<usize>,
+}
+
+impl ProbeTimes {
+    fn cover_probe_times(&mut self, window: RangeInclusive<u64>) -> bool {
+        let mut i = self.stamps.partition_point(|t| t < window.start());
+        if !self.stamps.get(i).is_some_and(|t| t <= window.end()) {
+            return false;
+        }
+        if self.next.is_empty() {
+            self.next.extend(0..=self.stamps.len());
+        }
+        let mut found = false;
+        while self.stamps.get(i).is_some_and(|t| t <= window.end()) {
+            if self.next[i] == i {
+                self.next[i] += 1;
+                found = true;
+            }
+            // 壓縮路徑，避免大量重疊探針反覆走訪同一批時刻。
+            self.next[i] = self.next[self.next[i]];
+            i = self.next[i];
+        }
+        found
+    }
+}
+
 /// 事件的 SNI，其次 DNS 查詢名。
 fn event_host(event: &EgressHostEventRecord) -> Option<&str> {
     event.sni.as_deref().or(event.dns_qname.as_deref())
@@ -1441,18 +1472,23 @@ impl EgressSamples {
         proxy_evidence: &JudgmentProxyFacts,
         mut pending: BTreeMap<&JobRef, Vec<(u64, u64)>>,
     ) -> Result<Self, StoreError> {
-        let mut times = BTreeMap::<(&str, Option<&str>), Vec<u64>>::new();
+        // 以索引分開借用事件位址與可變時刻。樣本位址只在逐列讀取時有效。
+        let mut times = BTreeMap::new();
+        let mut groups = Vec::new();
         for event in events {
             // 沒有本地位址的舊樣本可匹配同一遠端的任何連線，仍須落在取樣時窗。
             for local in [Some(event.container_addr.as_str()), None] {
-                times
-                    .entry((&event.remote_addr, local))
-                    .or_default()
-                    .push(event.observed_unix_ms);
+                let group = times
+                    .entry((event.remote_addr.as_str(), local))
+                    .or_insert_with(|| {
+                        groups.push(ProbeTimes::default());
+                        groups.len() - 1
+                    });
+                groups[*group].stamps.push(event.observed_unix_ms);
             }
         }
-        for stamps in times.values_mut() {
-            stamps.sort_unstable();
+        for group in &mut groups {
+            group.stamps.sort_unstable();
         }
         let mut by_job = BTreeMap::<JobRef, Vec<u64>>::new();
         let mut records = Vec::new();
@@ -1462,22 +1498,28 @@ impl EgressSamples {
         thala_store::facts::visit_egress_samples(connection, |sample| {
             let at = sample.observed_unix_ms;
             // 探針只用來證明 host 事件在探針時窗內，沒有 job 或 UID 歸屬。
-            // 名稱合併不改變事件的位址與時刻。只需檢查不早於時窗起點的第一筆。
+            // 名稱合併不改變事件的位址與時刻。DNS 共用時窗，TCP 另依位址配對。
             if docker_probe_sample(sample) {
                 let relevant = if sample.socket_state == DOCKER_PROBE_DNS_STATE {
-                    let stamps = dns_times.get_or_insert_with(|| {
-                        let mut stamps: Vec<_> =
-                            events.iter().map(|e| e.observed_unix_ms).collect();
-                        stamps.sort_unstable();
-                        stamps
-                    });
-                    has_event_at(stamps, probe_dns_window(at))
-                } else {
+                    dns_times
+                        .get_or_insert_with(|| {
+                            let mut stamps: Vec<_> =
+                                events.iter().map(|e| e.observed_unix_ms).collect();
+                            stamps.sort_unstable();
+                            ProbeTimes {
+                                stamps,
+                                next: Vec::new(),
+                            }
+                        })
+                        .cover_probe_times(probe_dns_window(at))
+                } else if matches!(sample.proto.as_str(), "tcp" | "tcp6") {
                     sample
                         .local_addr
                         .as_deref()
                         .and_then(|local| times.get(&(sample.remote_addr.as_str(), Some(local))))
-                        .is_some_and(|stamps| has_event_at(stamps, probe_tcp_window(at)))
+                        .is_some_and(|&i| groups[i].cover_probe_times(probe_tcp_window(at)))
+                } else {
+                    false
                 };
                 if relevant {
                     records.push(sample.clone());
@@ -1498,9 +1540,9 @@ impl EgressSamples {
             }
             // 只排除 sample_matches 必然不匹配的時間或位址。協定和 job 時窗仍由原判定核對。
             let key = (sample.remote_addr.as_str(), sample.local_addr.as_deref());
-            if !times.get(&key).is_some_and(|stamps| {
+            if !times.get(&key).is_some_and(|&i| {
                 has_event_at(
-                    stamps,
+                    &groups[i].stamps,
                     at.saturating_sub(SAMPLE_PERIOD_MS)..=at.saturating_add(SAMPLE_PERIOD_MS),
                 )
             }) {
@@ -2445,6 +2487,70 @@ mod tests {
                 assert_eq!(probes.tcp_matches(&event), (0..=1500).contains(&offset));
                 assert_eq!(probes.dns_window(&event), (-2000..=5000).contains(&offset));
             }
+        }
+    }
+
+    #[test]
+    fn probe_times_match_a_linear_scan_in_any_order() {
+        let mut times = ProbeTimes {
+            stamps: (0..4096).map(|i| i / 2).chain([u64::MAX]).collect(),
+            next: Vec::new(),
+        };
+        let mut pending = times.stamps.clone();
+        for i in (0..512_u64)
+            .map(|i| i.wrapping_mul(911) % 2048)
+            .chain([u64::MAX, 0, u64::MAX])
+        {
+            let window = i.saturating_sub(i % 7)..=i.saturating_add(i % 43);
+            let before = pending.len();
+            pending.retain(|t| !window.contains(t));
+            assert_eq!(times.cover_probe_times(window), pending.len() < before);
+        }
+        assert_eq!(times.cover_probe_times(0..=u64::MAX), !pending.is_empty());
+        assert!(!times.cover_probe_times(0..=u64::MAX));
+    }
+
+    #[test]
+    fn overlapping_probes_keep_the_first_evidence_for_each_address_and_time() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto,
+                socket_state, observed_unix_ms, remote_addr, uid, local_addr);
+             INSERT INTO egress_samples VALUES
+             (1, NULL, NULL, 'udp', 'docker-probe', 10000, '203.0.113.9:443', 0, '172.17.0.2:40000'),
+             (2, NULL, NULL, 'tcp', 'docker-probe', 10000, '203.0.113.9:443', 0, '172.17.0.2:40000'),
+             (3, NULL, NULL, 'tcp', 'docker-probe', 9500, '203.0.113.9:443', 0, '172.17.0.2:40000'),
+             (4, NULL, NULL, 'tcp6', 'docker-probe', 9000, '203.0.113.9:443', 0, '172.17.0.2:40000'),
+             (5, NULL, NULL, 'tcp', 'docker-probe', 10000, '203.0.113.9:443', 0, 'other'),
+             (6, NULL, NULL, 'udp', 'docker-probe-dns', 10500, 'dns', 0, NULL),
+             (7, NULL, NULL, 'udp', 'docker-probe-dns', 10000, 'dns', 0, NULL);",
+        ).unwrap();
+        let mut other = host_event(10_000);
+        other.container_addr = "other".into();
+        let events = [
+            host_event(10_000),
+            host_event(9_500),
+            other,
+            host_event(10_000),
+        ];
+        let samples = EgressSamples::load(
+            &db,
+            &events,
+            31_001,
+            (0, 60_000),
+            &JudgmentProxyFacts::default(),
+            [],
+        )
+        .unwrap();
+        let rows = thala_store::facts::load_egress_samples(&db).unwrap();
+        assert_eq!(
+            samples.records.iter().collect::<Vec<_>>(),
+            [&rows[1], &rows[2], &rows[4], &rows[5]]
+        );
+        let probes = DockerProbeEvidence::new(&samples.records);
+        for event in events {
+            assert!(probes.tcp_matches(&event));
+            assert!(probes.dns_window(&event));
         }
     }
 

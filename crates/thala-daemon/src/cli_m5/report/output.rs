@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use serde::Serialize;
@@ -167,8 +167,10 @@ fn collect_existing(
             && !(prefix.is_empty()
                 && [REPORT_JSON, REPORT_MD, FOLLOW_UPS, MANIFEST].contains(&relative.as_str()))
         {
-            let bytes = fs::read(entry.path()).map_err(|_| unreadable(&relative))?;
-            files.insert(relative, (sha256_hex(&bytes), secret_scan(&bytes)));
+            let result = File::open(entry.path())
+                .and_then(scan_file)
+                .map_err(|_| unreadable(&relative))?;
+            files.insert(relative, result);
         }
     }
     Ok(())
@@ -208,100 +210,205 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// （代號本身不會命中）。R01 `sk-ant-`、R02 `sk-proj-`、R03 `sk-` 後接至少 16 個 `[a-z0-9_-]`、R04 獨立字詞
 /// bearer、R05 `ghp_`、R06 `github_pat_`、R07 `-----BEGIN`、R08 個人家目錄的絕對路徑。整合測試需從 crate 外呼叫。
 pub fn secret_scan(bytes: &[u8]) -> Vec<&'static str> {
-    let text = bytes.to_ascii_lowercase();
-    [
-        ("R01", contains(&text, b"sk-ant-")),
-        ("R02", contains(&text, b"sk-proj-")),
-        ("R03", long_sk_token(&text)),
-        ("R04", bearer_word(&text)),
-        ("R05", contains(&text, b"ghp_")),
-        ("R06", contains(&text, b"github_pat_")),
-        ("R07", contains(&text, b"-----begin")),
-        ("R08", personal_path(&text)),
-    ]
-    .into_iter()
-    .filter_map(|(code, hit)| hit.then_some(code))
-    .collect()
+    let mut scan = SecretScan::default();
+    scan.check(bytes, 0..bytes.len());
+    scan.codes()
 }
 
-fn positions<'a>(text: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
-    text.windows(needle.len())
-        .enumerate()
-        .filter(move |(_, window)| *window == needle)
-        .map(|(index, _)| index)
+// R03 最長需看 3 + 16 個位元組。R08 以 Windows 磁碟機冒號判讀時需回看兩個位元組。
+const LOOK_AHEAD: usize = 3 + 16 - 1;
+const LOOK_BEHIND: usize = 2;
+
+fn scan_file(mut input: impl Read) -> std::io::Result<(String, Vec<&'static str>)> {
+    let mut hash = Sha256::new();
+    let mut scan = SecretScan::default();
+    let mut buffer = [0; 32 * 1024];
+    let mut kept = 0;
+    let mut start = 0;
+    loop {
+        let count = match input.read(&mut buffer[kept..]) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            scan.check(&buffer[..kept], start..kept);
+            break;
+        }
+        let len = kept + count;
+        hash.update(&buffer[kept..len]);
+        // 區塊結尾可能還有樣式或字詞未讀完，等讀到下一段或檔尾再判定。
+        let end = len.saturating_sub(LOOK_AHEAD);
+        scan.check(&buffer[..len], start..end);
+        let from = end.saturating_sub(LOOK_BEHIND);
+        buffer.copy_within(from..len, 0);
+        kept = len - from;
+        start = end - from;
+    }
+    Ok((Digest(hash.finalize().into()).to_string(), scan.codes()))
 }
 
-fn contains(text: &[u8], needle: &[u8]) -> bool {
-    positions(text, needle).next().is_some()
+#[derive(Default)]
+struct SecretScan {
+    hits: [bool; 8],
 }
 
-fn long_sk_token(text: &[u8]) -> bool {
-    positions(text, b"sk-").any(|start| {
-        text[start + 3..]
-            .iter()
-            .take_while(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(**byte, b'_' | b'-')
-            })
-            .count()
-            >= 16
-    })
+impl SecretScan {
+    fn codes(self) -> Vec<&'static str> {
+        ["R01", "R02", "R03", "R04", "R05", "R06", "R07", "R08"]
+            .into_iter()
+            .zip(self.hits)
+            .filter_map(|(code, hit)| hit.then_some(code))
+            .collect()
+    }
+
+    fn check(&mut self, text: &[u8], starts: std::ops::Range<usize>) {
+        let hits = &mut self.hits;
+        for start in starts {
+            let rest = &text[start..];
+            match rest[0].to_ascii_lowercase() {
+                b's' if begins(rest, b"sk-") => {
+                    hits[0] |= begins(&rest[3..], b"ant-");
+                    hits[1] |= begins(&rest[3..], b"proj-");
+                    hits[2] |= rest
+                        .get(3..=LOOK_AHEAD)
+                        .is_some_and(|s| s.iter().all(|&b| is_word(b) || b == b'-'));
+                }
+                b'b' if begins(rest, b"bearer") => {
+                    hits[3] |= (start == 0 || !is_word(text[start - 1]))
+                        && !rest.get(6).copied().is_some_and(is_word);
+                }
+                b'g' => {
+                    hits[4] |= begins(rest, b"ghp_");
+                    hits[5] |= begins(rest, b"github_pat_");
+                }
+                b'-' => hits[6] |= begins(rest, b"-----begin"),
+                b'/' if starts_absolute(text, start) => {
+                    hits[7] |= [concat!("/ho", "me/"), concat!("/us", "ers/")]
+                        .iter()
+                        .any(|root| {
+                            begins(rest, root.as_bytes())
+                                && rest.get(root.len()).copied().is_some_and(is_name)
+                        });
+                }
+                b':' if start > 0
+                    && text[start - 1].is_ascii_alphabetic()
+                    && starts_absolute(text, start - 1) =>
+                {
+                    // 兩處分隔符都接受斜線、反斜線或 JSON 跳脫的雙反斜線。
+                    hits[7] |= after_separator(&rest[1..])
+                        .filter(|s| begins(s, b"users"))
+                        .and_then(|s| after_separator(&s[5..]))
+                        .and_then(|s| s.first())
+                        .copied()
+                        .is_some_and(is_name);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn begins(text: &[u8], prefix: &[u8]) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+}
+
+fn after_separator(text: &[u8]) -> Option<&[u8]> {
+    text.strip_prefix(b"\\\\")
+        .or_else(|| text.strip_prefix(b"\\"))
+        .or_else(|| text.strip_prefix(b"/"))
 }
 
 fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn bearer_word(text: &[u8]) -> bool {
-    positions(text, b"bearer").any(|start| {
-        let before = start.checked_sub(1).map(|index| text[index]);
-        let after = text.get(start + 6).copied();
-        !before.is_some_and(is_word) && !after.is_some_and(is_word)
-    })
-}
-
 fn is_name(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+    is_word(byte) || matches!(byte, b'.' | b'-')
 }
 
-/// 絕對路徑起點：前一字元不是路徑名稱字元（文字開頭、引號、空白、`=`、斜線等），所以相對路徑中段的同名目錄不算。
+// 相對路徑中段的同名目錄不算。
 fn starts_absolute(text: &[u8], start: usize) -> bool {
-    !start
-        .checked_sub(1)
-        .is_some_and(|index| is_name(text[index]))
+    start == 0 || !is_name(text[start - 1])
 }
 
-/// 個人家目錄的絕對路徑：POSIX 家目錄根（Linux 的 home、macOS 的 Users）或 Windows 磁碟根的 Users 目錄之下再接一段
-/// 名稱（Windows 形式含 JSON 跳脫的雙反斜線）；輸入已轉小寫。樣式字串以拼接產生，原始碼本身不出現這些路徑前綴
-/// （R-21）。
-fn personal_path(text: &[u8]) -> bool {
-    let unix = [concat!("/ho", "me/"), concat!("/us", "ers/")];
-    let posix = unix.iter().any(|root| {
-        positions(text, root.as_bytes()).any(|start| {
-            starts_absolute(text, start)
-                && text.get(start + root.len()).copied().is_some_and(is_name)
-        })
-    });
-    let users = concat!("us", "ers").as_bytes();
-    let windows = positions(text, users).any(|start| {
-        let before = &text[..start];
-        let drive = before
-            .strip_suffix(b"\\")
-            .map(|rest| rest.strip_suffix(b"\\").unwrap_or(rest))
-            .or_else(|| before.strip_suffix(b"/"))
-            .and_then(|rest| rest.strip_suffix(b":"))
-            .is_some_and(|rest| {
-                rest.last().is_some_and(u8::is_ascii_lowercase)
-                    && starts_absolute(rest, rest.len() - 1)
-            });
-        let after = &text[start + users.len()..];
-        let name = after
-            .strip_prefix(b"\\\\")
-            .or_else(|| after.strip_prefix(b"\\"))
-            .or_else(|| after.strip_prefix(b"/"))
-            .and_then(|rest| rest.first())
-            .copied()
-            .is_some_and(is_name);
-        drive && name
-    });
-    posix || windows
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evidence_digest_and_patterns_span_short_reads() {
+        let all = [
+            " .Sk",
+            "-aNt- ",
+            "sK",
+            "-PRoj- ",
+            "SK",
+            "-",
+            &"a1_-".repeat(4),
+            " Bear",
+            "er ",
+            "Gh",
+            "P_ ",
+            "GiTHuB",
+            "_Pat_ ",
+            "-----",
+            "begIN ",
+            "D:",
+            r"\\Us",
+            r"ers\\",
+            "name",
+        ]
+        .concat();
+        let none = [
+            "xBea",
+            "rer bear",
+            "er_ xD:",
+            r"\\Us",
+            r"ers\\",
+            "name rel/ho",
+            "me/user sk",
+            "-",
+            &"a".repeat(15),
+        ]
+        .concat();
+        for (s, codes) in [
+            (
+                all,
+                vec!["R01", "R02", "R03", "R04", "R05", "R06", "R07", "R08"],
+            ),
+            (none, vec![]),
+            (["/Us", "ers/."].concat(), vec!["R08"]),
+            (["BEAR", "ER"].concat(), vec!["R04"]),
+            ([" sk", "-", &"0".repeat(16)].concat(), vec!["R03"]),
+        ] {
+            let mut bytes = vec![0xff; 27];
+            bytes.extend_from_slice(s.as_bytes());
+            let digest = sha256_hex(&bytes);
+            assert_eq!(secret_scan(&bytes), codes);
+            for i in 0..=bytes.len() {
+                let (left, right) = bytes.split_at(i);
+                let (hash, found) = scan_file(left.chain(right)).unwrap();
+                assert_eq!(hash, digest);
+                assert_eq!(found, codes, "分段位置 {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn evidence_read_error_after_match_still_fails() {
+        let mut bytes = vec![0; 100_000];
+        bytes[32765..32771].copy_from_slice(b"BEARER");
+        let (hash, found) = scan_file(&bytes[..]).unwrap();
+        assert_eq!(found, ["R04"]);
+        assert_eq!(hash, sha256_hex(&bytes));
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+        let error = scan_file(bytes.as_slice().chain(Broken)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
 }

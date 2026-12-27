@@ -1664,3 +1664,69 @@ fn proxy_evidence_validates_even_the_last_refused_event() {
     let actual = load_judgment_proxy_evidence(&db).err().unwrap();
     assert_eq!(actual.to_string(), expected.to_string());
 }
+
+#[test]
+fn verified_discoveries_keep_raw_per_harness_across_a_large_observation() {
+    use thala_store::connection::{open_path, open_read_only};
+    use thala_store::facts::load_runtime_agent_observations;
+    use thala_store::write::insert_snapshot;
+
+    for size in [8, 65_537] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let writer = open_path(&path).unwrap();
+        let reader = open_read_only(&path).unwrap();
+        for seq in 1..=6 {
+            let harness = if seq % 2 == 0 {
+                HarnessKind::Claude
+            } else {
+                HarnessKind::Codex
+            };
+            let discovery = DiscoveryRecord {
+                harness,
+                unavailable_reason: None,
+                cli_present: true,
+                version: Some(if seq == 4 {
+                    "v".repeat(size)
+                } else {
+                    seq.to_string()
+                }),
+                available_models: vec![],
+                login: match seq {
+                    1 => LoginState::LoggedOut,
+                    2 => LoginState::LoggedIn,
+                    _ => LoginState::Unknown,
+                },
+                quota_readable: false,
+                skill_support: SkillSupport::Unknown,
+                signals: if seq == 2 {
+                    BTreeSet::from([DiscoverySignalKind::RealJobResult])
+                } else {
+                    BTreeSet::new()
+                },
+                observed_unix: seq,
+                login_failure_valid_until_unix: (seq == 1).then_some(10),
+            };
+            let row = Snapshot::new(
+                SnapshotKind::AgentCapability,
+                Seq(seq),
+                SnapshotBody::AgentCapability {
+                    available: vec![],
+                    discovered: vec![discovery],
+                },
+            )
+            .unwrap();
+            insert_snapshot(&writer, &row).unwrap();
+        }
+        for now in [9, 10, 9] {
+            let status = load_runtime_status(&reader, now).unwrap();
+            assert_eq!(status, load_runtime_status(&writer, now).unwrap());
+            let (raw, _) = load_runtime_agent_observations(&reader).unwrap();
+            assert_eq!(raw, load_runtime_agent_observations(&writer).unwrap().0);
+            assert_eq!(raw.len(), 2);
+            assert!(raw
+                .iter()
+                .all(|r| r.login == LoginState::Unknown && r.signals.is_empty()));
+        }
+    }
+}

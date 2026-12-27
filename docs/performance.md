@@ -96,13 +96,13 @@ done
 - 草稿依排序好的 job 和 attempt 對照隔離探針，各檢查點都取讀取順序的最後一筆，仍依原序核對 UID、權限和重疊時窗。
 - 事件時間遞增或遞減時，依原序合併該 job 持有的事件與無主事件。靠近時窗邊界時，仍逐筆重新判斷歸屬。事件時間亂序時，保留所有可能的持有者，逐一核對時窗。
 - 對所有 job 都放行的無主事件，只需一筆證明有主機證據。其他無主事件須有相同遠端位址、主機名稱和代理判定，且兩筆事件前後的取樣週期均在時窗內，才可省略重複比對。服務 UID 持有的提供者事件仍要核對代理證據。
-- Docker 探針仍逐筆解碼。TCP 依本地與遠端位址、DNS 依全部 host 事件的時間檢查是否可能匹配，再按排序後的探針時間查找。保留時窗兩端、事件形狀、協定與 job 持有 socket 的原有判斷。即使沒有事件，損壞的探針樣本仍會回報錯誤。
+- Docker 探針仍逐筆解碼。TCP 依本地與遠端位址、DNS 依全部 host 事件的時間檢查是否可能匹配，每個事件時刻只需一筆符合的探針。時窗重疊時只保留能涵蓋新時刻的樣本，再按排序後的探針時間查找。保留時窗兩端、事件形狀、協定與 job 持有 socket 的原有判斷。即使沒有事件，損壞的探針樣本仍會回報錯誤。
 - daemon 啟動 job 時的 DNS 解析依完整主機名與正負 5 秒比對。逐列驗證代理事件，按上游位址和目標主機整理放行時窗。代理的上游連線與 DNS 查詢依事件前後各 500 毫秒核對，代理 UID 的 DNS 取樣依放行時窗前後各 2 秒判定。對不到事件的取樣仍逐筆驗證，先核對容器時窗、UID 和代理證據，再保留各位址第一次違規的取樣。
 - 以 `cargo test -p thala-daemon --features test-support --lib trial_sampler::` 驗證 257 筆請求與 8,192 筆事件的批次與逐筆判定。另用 512 筆解析和 1,152 筆事件，比對索引與逐筆掃描在正序、倒序、亂序、時間上限、零值與取樣被截斷時的結果。Linux 可在指令前加上 `taskset -c`，分別指定一個與多個可用 CPU。
 
 ## 歷史 snapshot
 
-同一條唯讀連線可以重用已核對的額度與探索結果。只在 SQLite 已持有讀取交易、未開啟髒讀且只連接主庫時使用。每類讀取期間保持 `PRAGMA main.data_version` 的游標開啟，版本改變就清除兩類結果，重新核對完整歷史。帶時間的探索結果僅在所有登入失敗期限都未跨越的時間區間內重用。原始觀測分開保存，訂閱的額度時效每次重新計算。寫入連線、可變借用過的連線與超過暫存門檻的資料照常完整讀取。用 `cargo test -p thala-store --test runtime_facts verified_` 核對跨連線提交、回滾、隔離、損壞、暫存遮蔽及登入期限。量測首次讀取時只重播一次，記錄 `load_claim_facts_with_runtime`。重讀計時使用原有 `total_ms`，另記整個測試程序的時間。
+同一條唯讀連線可以重用已核對的額度與探索結果。只在 SQLite 已持有讀取交易、未開啟髒讀且只連接主庫時使用。每類讀取期間保持 `PRAGMA main.data_version` 的游標開啟，版本改變就清除兩類結果，重新核對完整歷史。帶時間的探索結果僅在所有登入失敗期限都未跨越的時間區間內重用。同一輪可一併保存各工具最後一筆原始觀測。依時間合併登入狀態時，各工具仍遵循觀測的先後順序。訂閱的額度時效每次重新計算。寫入連線、可變借用過的連線與超過暫存門檻的資料照常完整讀取。用 `cargo test -p thala-store --test runtime_facts verified_` 核對跨連線提交、回滾、隔離、損壞、暫存遮蔽及登入期限。量測首次讀取時只重播一次，記錄 `load_claim_facts_with_runtime`。重讀計時使用原有 `total_ms`，另記整個測試程序的時間。
 
 計算額度與探索紀錄的摘要時，按既有 JSON 鍵名順序寫出欄位，省去為每筆建立完整物件和重新排序。用 `cargo test -p thala-domain --lib -- snapshot:: digest::` 核對字串跳脫、選填欄位的省略和 null、完整 JSON 位元組及摘要。
 
@@ -124,7 +124,7 @@ Linux 使用 `poll` 等待監控連線或非阻塞 socket 就緒。每次最多�
 
 查詢資料表時，先借用文字並計算長度，只有本頁要回傳的欄位才複製。以 JSON 跳脫後的長度判定是否放得下，保留游標及換行的預留量。首列超限時仍依原文字節數由大到小省略，等長先省略右側欄位。回覆超限時仍完成序列化檢查，只傳出原有錯誤。用 `cargo test -p thala-daemon --features test-support --lib monitor::` 及 `cargo test -p thala-daemon --features test-support --test m6_monitor_table_rows` 核對。量測可比較 100 列短欄位、單列 96 欄各 256 KiB 的純文字，以及單列 64 欄各 72,000 個換行。逐份核對回覆的完整位元組。
 
-查詢最近結案資料時，先按原來的時間和序號排列列號，再在同一份 SQLite snapshot 逐筆讀取完整資料。驗證結案原因時直接使用解碼所得的字串，仍拒絕空白內容，保留有效內容兩端的空白。計算 JSON 大小時包含跳脫字元、逗號、游標和行尾換行。超過 4 MiB 時只保留能放入回覆的前幾筆，仍檢查原本會讀取的範圍，包含用來判斷下一頁的額外一筆。事件查詢也用相同的 JSON 編碼計算大小。
+查詢最近結案資料時，先按原來的時間和序號排列列號，再在同一份 SQLite snapshot 逐筆讀取完整資料。驗證結案原因時直接使用解碼所得的字串，仍拒絕空白內容，保留有效內容兩端的空白。計算 JSON 大小時包含跳脫字元、逗號、游標和行尾換行。首筆資料本身已經放不進 4 MiB 回覆時，立即回報原有的 `Malformed` 錯誤。能分頁時只保留放得下的前幾筆，仍檢查原本會讀取的範圍，包含用來判斷下一頁的額外一筆。事件查詢也用相同的 JSON 編碼計算大小。
 
 可用 `cargo test -p thala-daemon --features test-support --test m6_monitor_recent_closures` 核對游標、行長與損壞資料的處理。量測時使用相同的資料庫，分別請求零筆、一般大小和單筆接近 4 MiB 的資料，比對完整回覆及尖峰常駐記憶體。
 
@@ -148,6 +148,8 @@ budget 試算借用既有紀錄，按照序號套用飽和加減。若會改變�
 
 讀取全部或待處理的判斷輸入時，先依序號和輸入識別碼排序列號，在同一份 SQLite snapshot 逐筆解碼。SQLite 欄位型別錯誤仍優先於內容錯誤。可執行 `cargo test -p thala-store --test m5_store_api shadow_input_scans` 核對順序、上限及錯誤優先順序。即使已找到最早可用輸入，仍會檢查後續資料。沒有可派送的輸入時，逾期判斷也要核對已移除的提供者。
 
+同一輪檢查無路由的判斷輸入時，第一遍讀滿 32 筆才會在讀取交易中記下 `main.data_version`。同一連線在兩次查詢間只做讀取，且第二次核對時版本相同，便可重用第一遍的結果。若無法確認版本、允許髒讀、有附加資料庫或暫存物件可能遮蔽主表，就按原本流程重查。其他提供者的輸入與呼叫紀錄仍須逐筆驗證。可用 `cargo test -p thala-daemon --features test-support --lib judgment_provider::worker::tests::unrouted_` 核對。
+
 ```bash
 cargo test -p thala-domain --lib comparison_
 cargo test -p thala-domain --lib candidate_lineage_keeps
@@ -160,11 +162,13 @@ cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_
 
 ## 容器監看
 
+`thala-ctl m5 egress-capture` 每次都重新讀取狀態檔。一般短檔由 Bash 直接取第一個符合的欄位，保留等號、反斜線與空白。檔案缺失、過長或含特殊位元組時沿用原有管線與錯誤輸出。收到 extcap 診斷時才載入對應的正規表示式。分段訊息仍須在原來的一秒內補齊整行。
+
 `thala-ctl m5 watch` 每輪取樣時收集一次呼叫端的函式定義，在一個 Bash 子程序內查詢含有 heredoc 的函式來源。若準備失敗，各指令自行收集。磁碟警示由產生取樣紀錄的 Python 程序一起回傳。檔名間以 NUL 分隔，保留路徑內的空白和換行。每次呼叫仍有各自的私有暫存目錄、來源檔案、覆寫函式和期限。使用 `strace -f -e trace=process` 可核對子程序數。
 
 ```bash
 python3 -I -B -m unittest discover -s scripts/tests -p p13_batch1.py
-cargo test -p thala-daemon --test m5_thala_ctl_scripts --test m6_a4_direct_ctl
+cargo test -p thala-daemon --test m5_thala_ctl_scripts --test m6_a4_direct_ctl --test m5_egress_capture_scripts
 ```
 
 ## 判斷請求

@@ -20,7 +20,7 @@ use thala_domain::closure::Closure;
 use thala_domain::decision::{
     decision_for_answer, AnswerError, AnswerRecord, Decision, DecisionKind, DecisionOrigin,
 };
-use thala_domain::digest::{canonical_json, Digest};
+use thala_domain::digest::{canonical_json, canonical_json_with_digest, Digest};
 use thala_domain::evidence::{
     evidence_admissible, Evidence, EvidenceSubject, EvidenceVerdict, ReviewQualityRecord,
 };
@@ -1768,8 +1768,7 @@ macro_rules! impl_json_value {
         $(
             impl JsonValue for $value_type {
                 fn canonical(&self) -> Result<String, StoreError> {
-                    String::from_utf8(canonical_json(self))
-                        .map_err(|error| StoreError::InvalidData(format!("JSON 不是 UTF-8：{error}")))
+                    json_text(canonical_json(self))
                 }
                 fn value(&self) -> Result<serde_json::Value, StoreError> {
                     Ok(serde_json::to_value(self)?)
@@ -1834,6 +1833,11 @@ impl_json_value!(
     AnswerRecord,
     DerivedViewRecord,
 );
+
+fn json_text(bytes: Vec<u8>) -> Result<String, StoreError> {
+    String::from_utf8(bytes)
+        .map_err(|error| StoreError::InvalidData(format!("JSON 不是 UTF-8：{error}")))
+}
 
 fn json<T: JsonValue + ?Sized>(value: &T) -> Result<String, StoreError> {
     value.canonical()
@@ -2450,9 +2454,11 @@ pub fn insert_plan(connection: &rusqlite::Connection, plan: &Plan) -> Result<(),
 
 pub(crate) fn insert_plan_tx(tx: &Transaction<'_>, plan: &Plan) -> Result<(), StoreError> {
     let seq = allocate_seq(tx)?;
+    let workflow = identity_text(&plan.workflow)?;
+    let (content, digest) = canonical_json_with_digest(plan);
     witness_bump(tx, "plans", tx.execute(
         "INSERT INTO plans(plan_id, revision, claim_id, spec_version, workflow_identity, content_json, content_digest, adopted_decision_id, created_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
-        params![plan.id.as_ref(), plan.revision, plan.claim.as_ref(), plan.spec_version, identity_text(&plan.workflow)?, json(plan)?, Digest::of(plan).to_string(), seq],
+        params![plan.id.as_ref(), plan.revision, plan.claim.as_ref(), plan.spec_version, workflow, json_text(content)?, digest.to_string(), seq],
     )?)?;
     Ok(())
 }
@@ -9904,7 +9910,8 @@ pub fn record_shadow_input(
     connection: &rusqlite::Connection,
     record: &thala_domain::capability::ShadowInputRecord,
 ) -> Result<Option<thala_domain::capability::ShadowInputRecord>, StoreError> {
-    if Digest::of(&record.request) != record.request_digest {
+    let (request, digest) = canonical_json_with_digest(&record.request);
+    if digest != record.request_digest {
         return Err(StoreError::InvalidData(
             "shadow request_digest 與 request 不符".into(),
         ));
@@ -9923,7 +9930,7 @@ pub fn record_shadow_input(
                 record.job.as_ref().map(|job| job.job.as_ref()),
                 record.job.as_ref().map(|job| job.attempt),
                 enum_tag(&record.request.point)?,
-                json(&record.request)?,
+                json_text(request)?,
                 record.request_digest.to_string(),
                 serde_json::to_string(&record.actual)?,
                 record.feature_schema_revision,

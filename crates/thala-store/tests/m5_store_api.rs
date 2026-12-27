@@ -1849,6 +1849,39 @@ fn x8_shadow_audit_lists_coverage_and_disagreement() {
 }
 
 #[test]
+fn plan_and_shadow_preserve_canonical_bytes_and_digests() {
+    use thala_domain::digest::canonical_json;
+    let (conn, facts, _) = seeded_m3(2);
+    let mut plan = facts.plan.unwrap();
+    plan.revision += 1;
+    write::insert_plan(&conn, &plan).unwrap();
+    let pair = |sql: &str| {
+        conn.query_row(sql, [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .unwrap()
+    };
+    let (text, digest) =
+        pair("SELECT content_json, content_digest FROM plans ORDER BY created_seq DESC LIMIT 1");
+    assert_eq!(text.as_bytes(), canonical_json(&plan));
+    assert_eq!(digest, Digest::of(&plan).to_string());
+
+    let mut input = shadow_input(&facts.claim.id, 0, serde_json::json!("haiku"));
+    let request = &input.request;
+    write::record_shadow_input(&conn, &input).unwrap().unwrap();
+    let (text, digest) = pair("SELECT request_json, request_digest FROM judgment_shadow_inputs");
+    assert_eq!(text.as_bytes(), canonical_json(request));
+    assert_eq!(digest, Digest::of(request).to_string());
+    let before = facts_seq(&conn);
+    input.request_digest = Digest::of("mismatch");
+    assert!(
+        matches!(write::record_shadow_input(&conn, &input), Err(thala_store::connection::StoreError::InvalidData(ref detail))
+        if detail == "shadow request_digest 與 request 不符")
+    );
+    assert_eq!(facts_seq(&conn), before);
+}
+
+#[test]
 fn repeated_shadow_writes_observe_new_triggers_and_rollback() {
     let (conn, facts, _) = seeded_m3(2);
     let input = |index| shadow_input(&facts.claim.id, index, serde_json::json!("haiku"));

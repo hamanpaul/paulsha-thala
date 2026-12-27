@@ -1549,13 +1549,19 @@ pub fn trial_job_usage_since_freeze(
         ))
     })?;
     let mut grouped: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    // 讀到第一筆有效鍵才準備明細查詢。每次呼叫都重新核對讀取權限，空集合不讀明細。
+    let mut detail = None;
     for row in rows {
         let (job, attempt, profile) = row?;
         let job = JobRef {
             job: JobId::from(job),
             attempt,
         };
-        let record = super::load_job_usage(connection, &job)?
+        let statement = match &mut detail {
+            Some(statement) => statement,
+            None => detail.insert(connection.prepare(super::SELECT_JOB_USAGE)?),
+        };
+        let record = super::read_job_usage(statement, &job)?
             .ok_or_else(|| StoreError::InvalidData(format!("job_usage 讀取不一致：{}", job.job)))?;
         grouped
             .entry((record.agent_model.harness.clone(), profile))

@@ -126,6 +126,7 @@ impl_from_json!(
     BudgetScope,
     thala_domain::budget::LedgerKind,
     RuntimeInstanceSource,
+    thala_domain::budget::UsageSourceKind,
     thala_domain::budget::UsageRecord,
     thala_domain::resource::FallbackTrace,
     thala_domain::job::UidLeaseRecord,
@@ -3527,31 +3528,37 @@ fn load_api_budget_remaining(connection: &Connection) -> Result<Units, StoreErro
     ))
 }
 
+const SELECT_JOB_USAGE: &str =
+    "SELECT agent_harness, agent_model, source, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens, cost_micros
+             FROM job_usage WHERE job_id = ?1 AND attempt = ?2";
+
 /// Rebuild the immutable usage observation for one launched attempt.
-#[allow(clippy::type_complexity)]
 pub fn load_job_usage(
     connection: &Connection,
     job: &JobRef,
 ) -> Result<Option<thala_domain::budget::UsageRecord>, StoreError> {
-    let row: Option<(String, String, String, i64, i64, i64, i64, Option<i64>)> = connection
-        .query_row(
-            "SELECT agent_harness, agent_model, source, input_tokens, output_tokens,
-                    cache_read_tokens, cache_write_tokens, cost_micros
-             FROM job_usage WHERE job_id = ?1 AND attempt = ?2",
-            params![job.job.as_ref(), job.attempt],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                ))
-            },
-        )
+    read_job_usage(&mut connection.prepare(SELECT_JOB_USAGE)?, job)
+}
+
+#[allow(clippy::type_complexity)]
+fn read_job_usage(
+    statement: &mut rusqlite::Statement<'_>,
+    job: &JobRef,
+) -> Result<Option<thala_domain::budget::UsageRecord>, StoreError> {
+    let row: Option<(String, String, String, i64, i64, i64, i64, Option<i64>)> = statement
+        .query_row(params![job.job.as_ref(), job.attempt], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            ))
+        })
         .optional()?;
     row.map(
         |(harness, model, source, input, output, cache_read, cache_write, cost)| {
@@ -3561,7 +3568,7 @@ pub fn load_job_usage(
             Ok(thala_domain::budget::UsageRecord {
                 job: job.clone(),
                 agent_model: AgentModel { harness, model },
-                source: serde_json::from_str(&format!("\"{source}\""))?,
+                source: decode_quoted(&source)?,
                 input_tokens: units(input, "input tokens")?,
                 output_tokens: units(output, "output tokens")?,
                 cache_read_tokens: units(cache_read, "cache read tokens")?,

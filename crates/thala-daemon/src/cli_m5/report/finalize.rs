@@ -373,6 +373,69 @@ pub(crate) fn trial_jobs(
     rows.map(|row| row.map_err(StoreError::from)).collect()
 }
 
+/// 草稿和定稿只需範圍內的揭露、阻擋和可疑標記。仍依原序解碼每一列，包括範圍外的紀錄。
+pub(super) fn report_history(
+    connection: &Connection,
+    jobs: &[TrialJob],
+    installed: u64,
+    now: u64,
+) -> Result<Vec<EgressVerdictRecord>, StoreError> {
+    #[derive(Clone, Default)]
+    struct Seen {
+        suspect: bool,
+        bypass: bool,
+        violation: Option<usize>,
+    }
+    let mut records: Vec<EgressVerdictRecord> = Vec::new();
+    // trial_jobs 依 job_id、attempt 排序。最後一格留給容器，只有容器需要過濾時間。
+    let mut seen = vec![Seen::default(); jobs.len() + 1];
+    facts::visit_egress_verdicts(connection, None, |row| {
+        if !row.egress_suspect
+            && matches!(
+                row.verdict,
+                EgressVerdict::Clean | EgressVerdict::NoSamples | EgressVerdict::NoHostEvidence
+            )
+        {
+            return;
+        }
+        let index = match &row.job {
+            Some(job) => match jobs.binary_search_by(|j| j.job.cmp(job)) {
+                Ok(i) => i,
+                Err(_) => return,
+            },
+            None if (installed..=now).contains(&row.recorded_unix) => jobs.len(),
+            None => return,
+        };
+        let prior = &mut seen[index];
+        // 歷史訊息只列是否有代理繞過或無法解釋的 suspect。只有 Violation 會列出位址和主機。
+        match &row.verdict {
+            EgressVerdict::Violation { .. } => {
+                if prior.violation.is_some_and(|last| {
+                    records[last].egress_suspect == row.egress_suspect
+                        && records[last].verdict == row.verdict
+                }) {
+                    return;
+                }
+                prior.violation = Some(records.len());
+            }
+            EgressVerdict::JudgmentProxyBypass { .. } => {
+                if prior.bypass {
+                    return;
+                }
+                prior.bypass = true;
+            }
+            EgressVerdict::Clean | EgressVerdict::NoSamples | EgressVerdict::NoHostEvidence => {
+                if prior.suspect {
+                    return;
+                }
+                prior.suspect = true;
+            }
+        }
+        records.push(row);
+    })?;
+    Ok(records)
+}
+
 /// (q)(t) 的試跑證據。`disclosures` 收 R84 的外連揭露行（只記錄、揭露，不擋定稿）。
 #[allow(clippy::too_many_arguments)]
 fn trial_evidence_blockers(
@@ -396,7 +459,7 @@ fn trial_evidence_blockers(
     let probes = facts::load_isolation_probes(connection)?;
     let resolutions = facts::load_egress_resolutions(connection, None)?;
     let proxy_evidence = facts::load_judgment_proxy_evidence(connection)?;
-    let history = facts::load_egress_verdicts(connection, None)?;
+    let history = report_history(connection, &jobs, installed, now)?;
     let history = trial_sampler::EgressHistory::new(&history);
     let mut blockers = Vec::new();
     let input = match thala_domain::measurement::measurement_input(&active) {
@@ -865,6 +928,100 @@ pub(super) fn regular_event_directory(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_history_matches_full_history_for_each_attempt_and_the_container() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE egress_verdicts(verdict_id INTEGER PRIMARY KEY, session, job_id,
+             attempt, egress_suspect, verdict_json, recorded_unix, recorded_seq)",
+        )
+        .unwrap();
+        let job = |attempt| TrialJob {
+            job: JobRef {
+                job: "trial".into(),
+                attempt,
+            },
+            agent_model: AgentModel {
+                harness: "local".into(),
+                model: "fixture".into(),
+            },
+            window_ms: None,
+            root_claim: "root".into(),
+        };
+        let jobs = [job(1), job(3)];
+        let violation = |addr: &str| EgressVerdict::Violation {
+            job: None,
+            remote_addrs: vec![addr.into()],
+            hosts: vec![],
+        };
+        let docker = violation("192.0.2.9:2376");
+        let model = violation("192.0.2.1:443");
+        let insert = |attempt: Option<u32>, t, suspect: bool, verdict: &EgressVerdict| {
+            db.execute(
+                "INSERT INTO egress_verdicts VALUES(NULL,?1,?2,?3,?4,?5,?6,?6)",
+                rusqlite::params![
+                    format!("s-{t}"),
+                    attempt.map(|_| "trial"),
+                    attempt,
+                    suspect,
+                    serde_json::to_string(verdict).unwrap(),
+                    t
+                ],
+            )
+            .unwrap();
+        };
+        insert(None, 1, true, &docker);
+        insert(Some(1), 1, true, &EgressVerdict::Clean);
+        insert(Some(2), 2, true, &docker);
+        insert(Some(3), 3, false, &EgressVerdict::NoSamples);
+        insert(None, 4, false, &model);
+        insert(Some(1), 5, true, &EgressVerdict::Clean);
+        insert(Some(3), 6, true, &docker);
+        insert(None, 7, false, &model);
+        insert(None, 8, true, &model);
+        insert(Some(1), 9, false, &model);
+        insert(None, 10, true, &docker);
+        for t in 11..14 {
+            insert(
+                Some(3),
+                t,
+                t % 2 == 0,
+                &EgressVerdict::JudgmentProxyBypass {
+                    local_addrs: vec![format!("192.0.2.3:{t}")],
+                    hosts: vec![],
+                },
+            );
+            insert(Some(1), t, true, &EgressVerdict::NoHostEvidence);
+            insert(Some(1), t, false, &model);
+        }
+        let all = facts::load_egress_verdicts(&db, None).unwrap();
+        let filtered = report_history(&db, &jobs, 4, 8).unwrap();
+        assert_eq!(
+            filtered.iter().map(|r| r.recorded_unix).collect::<Vec<_>>(),
+            [1, 4, 6, 8, 9, 11]
+        );
+        let full = trial_sampler::EgressHistory::new(&all);
+        let compact = trial_sampler::EgressHistory::new(&filtered);
+        for j in &jobs {
+            assert_eq!(
+                history_findings("job", full.records(Some(&j.job))),
+                history_findings("job", compact.records(Some(&j.job))),
+            );
+        }
+        assert_eq!(
+            history_findings("容器層", &full.container(4, 8)),
+            history_findings("容器層", &compact.container(4, 8)),
+        );
+        db.execute_batch(
+            r#"INSERT INTO egress_verdicts VALUES(NULL,'bad','other',1,0,'"invalid"',0,0)"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            report_history(&db, &jobs, 4, 8),
+            Err(StoreError::Json(_))
+        ));
+    }
 
     #[test]
     fn egress_lines_and_docker_targets_keep_first_occurrence_order() {

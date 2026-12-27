@@ -19,8 +19,8 @@ use thala_store::facts;
 
 use super::finalize::{
     egress_finding_line, history_findings, isolated_overlap, refused, regular_event_directory,
-    required_routes, route_key, trial_egress_window, trial_jobs, CertifiedWindows, EgressSummary,
-    JobEgressEvidence, RouteIsolationEvidence, TrialJob, UidRecheck,
+    report_history, required_routes, route_key, trial_egress_window, trial_jobs, CertifiedWindows,
+    EgressSummary, JobEgressEvidence, RouteIsolationEvidence, TrialJob, UidRecheck,
 };
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
@@ -195,7 +195,7 @@ pub(super) fn run(
     let resolutions = facts::load_egress_resolutions(&tx, None).map_err(store)?;
     let proxy_evidence = facts::load_judgment_proxy_evidence(&tx).map_err(store)?;
     // P10a（sol 審查 D）：與 finalize 相同的歷史判定，草稿一併列出歷史阻擋與揭露。
-    let history = facts::load_egress_verdicts(&tx, None).map_err(store)?;
+    let history = report_history(&tx, &jobs, installed, now).map_err(store)?;
 
     let required = required_routes(input, &jobs);
     let candidates: Vec<RouteIsolationEvidence> = jobs

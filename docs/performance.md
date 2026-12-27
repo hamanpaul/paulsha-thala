@@ -41,6 +41,8 @@ Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時�
 
 容器驗收中，WP4a-1 和 WP8 都會在 Docker bridge 的閘道位址開啟同一個模擬 Docker API 連接埠 2375。依 CI 順序執行這兩組，避免同時占用。WP4a-1 核對程序關係時，依就緒紀錄的 PID 和完整執行路徑辨識 daemon。剛 fork 的子程序可能暫時帶著相同命令列，列舉先後不應影響結果。WP8 的 wrapper-dead 案例使用既有的測試暫停點，在 Core 收取提交後、下一次派工前停止 Core，再核對下一個 claim 的 UID。WP14 的 F-DR4 在升級後重新派工，已登記且尚未交付的 worktree 可能暫時只有 root 能讀。最終的 `doctor --strict` 在交付後以 Core 身分執行一次。沒有 worktree 的待派 job、其他 attempt 及已刪除的 worktree 不影響這項等待。
 
+F-C8C3 在新舊容器各自啟動並回收短命子程序，讓兩個命名空間盡量從同一個 PID 開始測試。舊容器仍須先刪除，兩個實際程序的 PID 必須相同且啟動時刻不同，最後用產品探測確認為 ForeignProcess。重建 20 次仍未重用就失敗。
+
 ## 執行檔
 
 比照 Dockerfile 的正式建置，記錄七個未壓縮執行檔的個別與合計位元組數。不要把舊檔、測試工具、共用快取或編譯中間檔計入。
@@ -146,7 +148,17 @@ Linux 使用 `poll` 等待監控連線或非阻塞 socket 就緒。每次最多�
 
 推導下一步時，只有 Git 目標、合併後可用的 gate 或授權需要覆寫才複製 claim 的整份資料。對帳保留同一 job 和 attempt 的第一個 job，驗收沿用原輸入中第一個可採用的完成結果。若整組 evidence 缺少任一序號，就採用來源 job 的結果序號或 candidate 接受序號。gate 變更核准仍會查看所有已接受的相關 evidence，驗收則另外排除本輪不可採用的資料。
 
-Core 每輪都讀取 provider 冷卻期限。只有符合的 pi 模型需從授權清單移除，其他模型用訂閱資料判斷是否可派工。第二次推導等待時還原原有訂閱，保留已收窄的授權。Git 目標、gate 和新授權同時生效時，推導共用一份 claim 資料。子 claim 預演離開合併佇列時，只覆寫就緒檢查所見的佇列位置。可用以下命令核對原始資料、派工、等待和排除原因。
+驗證 plan 時，每個 gate 的身分只需計算一次。相同版本保留第一筆，重複的 pin 仍按輸入順序逐次核對來源。多個 stage 需要技能時共用同一份清單的摘要。比對實作路徑和變更路徑時，依兩組路徑的數量選擇走訪方向，回報原順序中第一條命中的實作路徑。
+
+採用 plan、讀取 claim 和驗收 evidence 共用 gate 欄位解碼，各自保留原有檢查。驗收會先解碼全部 job 結果，再依原順序核對採信狀態。只有來源 job 需保留完整結果。比對前後版本時，固定相符的 evidence、candidate 和 job 筆數，增添其他歷史資料，再分別量測耗時與峰值 RSS。另將末筆改為無效資料，比對兩版的第一個錯誤。
+
+```bash
+cargo test -p thala-domain --lib -- gate_checks_keep_pin_order gate_changes_report_first
+cargo test -p thala-store --lib -- evidence_gate_reads selected_evidence_and_candidates
+cargo test -p thala-store --test write_transitions -- evidence_checks_all plan_adoption_checks_gate
+```
+
+Core 每輪都讀取 provider 冷卻期限。只有符合的 pi 模型需從授權清單移除，其他模型用訂閱資料判斷是否可派工。第二次推導等待時還原原有訂閱，保留已收窄的授權。Git 目標、gate 和新授權同時生效時，推導共用一份 claim 資料。子 claim 預演離開合併佇列時，只覆寫就緒檢查所見的佇列位置。可用以下命令核對原始資料、派工、等待和排除原因。比對無關冷卻前後的完整推導時，共用同一個 Git 提交，避免建立時間不同導致目標版本相異。
 
 ```bash
 cargo test -p thala-daemon --features test-support --lib -- m5_thr1_ m5_thr3_ m5_thr4_

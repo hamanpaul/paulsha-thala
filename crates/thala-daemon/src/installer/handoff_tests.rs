@@ -342,7 +342,7 @@ fn handoff_digest_and_count_cover_complete_binary_files() {
         let expected = format!("{:x}", Sha256::digest(&bytes));
         assert_eq!(marker().unwrap().as_ref(), Some(&expected));
         assert_eq!(
-            super::file_sha256(fs::File::open(&path).unwrap()).unwrap(),
+            super::host::file_sha256(fs::File::open(&path).unwrap()).unwrap(),
             (expected, bytes.len() as u64)
         );
     }

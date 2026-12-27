@@ -259,7 +259,7 @@ pub(in crate::installer) fn marker_file_sha256(state_dir: &Path) -> Result<Optio
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err("marker 不可為 symlink".into()),
         Ok(_) => open_regular_file(&path)
-            .and_then(crate::installer::file_sha256)
+            .and_then(super::file_sha256)
             .map(|(digest, _)| Some(digest))
             .map_err(|e| e.to_string()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -360,7 +360,7 @@ pub(in crate::installer) fn verify_evidence(
         if invalid {
             errors.push(fail(&entry.condition, "證據路徑無效或不存在".into()));
         } else {
-            match open_regular_file(&path).and_then(crate::installer::file_sha256) {
+            match open_regular_file(&path).and_then(super::file_sha256) {
                 Ok((digest, _)) if digest == entry.sha256 => (),
                 Ok(_) => errors.push(fail(&entry.condition, "證據 digest 不符".into())),
                 Err(e) => errors.push(fail(&entry.condition, e.to_string())),

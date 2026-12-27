@@ -662,7 +662,7 @@ fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 fn preserved_file(path: &Path) -> Result<PreservedFileRecord, String> {
     let (sha256, bytes) = std::fs::File::open(path)
-        .and_then(super::file_sha256)
+        .and_then(super::host::file_sha256)
         .map_err(|e| e.to_string())?;
     Ok(PreservedFileRecord {
         path: path.to_str().ok_or("路徑格式錯誤")?.into(),

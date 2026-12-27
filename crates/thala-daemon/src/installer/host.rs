@@ -21,6 +21,28 @@ pub(super) use thala_domain::replacement_fence::{
     OwnerSignoffRecord, ReplacementFence,
 };
 
+// 摘要與長度均取自同一次讀取。交接與退役各自依原有路徑規則開檔。
+pub(super) fn file_sha256(mut file: File) -> io::Result<(String, u64)> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 16 * 1024];
+    let mut bytes = 0;
+    loop {
+        let n = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hash.update(&buffer[..n]);
+        bytes += n as u64;
+    }
+    Ok((
+        thala_domain::digest::Digest(hash.finalize().into()).to_string(),
+        bytes,
+    ))
+}
+
 pub(super) fn io_error(error: impl std::fmt::Display) -> InstallerError {
     InstallerError::Journal(error.to_string())
 }

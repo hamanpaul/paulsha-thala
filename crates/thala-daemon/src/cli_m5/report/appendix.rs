@@ -73,12 +73,10 @@ pub(super) fn populate(
         .iter()
         .flat_map(|item| item.claims.iter().chain(&item.child_claims))
         .collect();
-    let jobs: Option<Vec<JobRef>> = claims
-        .iter()
-        .map(|claim| facts::load_jobs(connection, claim))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()
-        .map(|jobs| jobs.into_iter().flatten().map(|job| job.r#ref).collect());
+    let jobs = claims.iter().try_fold(Vec::new(), |mut jobs, claim| {
+        facts::visit_jobs(connection, claim, &mut |job| jobs.push(job.r#ref)).ok()?;
+        Some(jobs)
+    });
     let metrics = SideMetrics {
         throttles: throttles(connection, installed_unix),
         suspensions: suspensions(connection, freeze, now),
@@ -110,25 +108,36 @@ pub(super) fn populate(
 
 fn gate_scopes(connection: &Connection, claims: &BTreeSet<&ClaimId>) -> Vec<serde_json::Value> {
     let mut rows = Vec::new();
+    let local = thala_domain::authorization::AgentModel::local_gate();
     for claim in claims {
-        let Ok(jobs) = facts::load_jobs(connection, claim) else {
-            continue;
-        };
-        let Ok(results) = facts::load_job_results(connection, claim) else {
-            continue;
-        };
-        for result in results {
-            if !jobs.iter().any(|job| {
-                job.r#ref == result.binding.job
-                    && job.agent_model == thala_domain::authorization::AgentModel::local_gate()
-            }) {
-                continue;
+        let mut gates = BTreeSet::new();
+        if facts::visit_jobs(connection, claim, &mut |job| {
+            if job.agent_model == local {
+                gates.insert(job.r#ref);
             }
-            if let JobOutcome::Completed { payload } = result.outcome {
+        })
+        .is_err()
+        {
+            continue;
+        }
+        // 保留原結果順序，同一個 job 的不同 attempt 分開核對。壞列只使該 claim 的範圍失效。
+        let start = rows.len();
+        let loaded = facts::visit_job_results(connection, claim, &mut |result| {
+            let JobOutcome::Completed { payload } = result.outcome else {
+                return;
+            };
+            if gates.contains(&result.binding.job) {
                 if let Some(scope) = payload.get("gate_scope") {
-                    rows.push(serde_json::json!({"claim": claim, "job": result.binding.job, "scope": scope}));
+                    rows.push(serde_json::json!({
+                        "claim": claim,
+                        "job": result.binding.job,
+                        "scope": scope,
+                    }));
                 }
             }
+        });
+        if loaded.is_err() {
+            rows.truncate(start);
         }
     }
     rows
@@ -219,11 +228,12 @@ fn refreshed_grants(connection: &Connection, jobs: &[JobRef]) -> Option<u32> {
 fn auth_failures(connection: &Connection, claims: &BTreeSet<&ClaimId>) -> Option<u32> {
     let mut failures = 0_usize;
     for claim in claims {
-        failures += facts::load_job_results(connection, claim)
-            .ok()?
-            .iter()
-            .filter(|result| result.outcome == JobOutcome::Failed(FailureClass::Auth))
-            .count();
+        facts::visit_job_results(connection, claim, &mut |result| {
+            if result.outcome == JobOutcome::Failed(FailureClass::Auth) {
+                failures += 1;
+            }
+        })
+        .ok()?;
     }
     Some(count(failures))
 }

@@ -607,8 +607,7 @@ fn ops_jsonl(entries: &[(&str, &str, Option<&str>)]) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
-#[test]
-fn m5_report_nonempty_gate_scopes_preserve_json_contract_text_and_inspect() {
+fn report_with_gate_scopes() -> (Fixture, CohortReportView) {
     use thala_domain::authorization::AgentModel;
     use thala_domain::ids::{JobId, ReservationId, StageId};
     use thala_domain::job::{
@@ -717,6 +716,12 @@ fn m5_report_nonempty_gate_scopes_preserve_json_contract_text_and_inspect() {
         };
         assert!(results.iter().any(|result| matches!(&result.outcome, JobOutcome::Completed { payload } if payload["gate_scope"] == scope)));
     }
+    (fixture, baseline)
+}
+
+#[test]
+fn m5_report_nonempty_gate_scopes_preserve_json_contract_text_and_inspect() {
+    let (fixture, baseline) = report_with_gate_scopes();
     let text = fixture.output("text", true);
     assert!(text.contains("CargoTest 範圍"));
     assert!(text.contains("scope-selected-package"));
@@ -728,6 +733,50 @@ fn m5_report_nonempty_gate_scopes_preserve_json_contract_text_and_inspect() {
     assert!(value.get("gate_scopes").is_none());
     assert_eq!(value, serde_json::to_value(&report).unwrap());
     assert_eq!(report.denominator, baseline.denominator);
+}
+
+#[test]
+fn m5_report_discards_only_the_affected_claim_on_a_late_result_error() {
+    let (fixture, _) = report_with_gate_scopes();
+    let connection = &fixture.store;
+    let claim = ClaimId::from("report-gate-scope");
+    let mut job = facts::load_jobs(connection, &claim).unwrap().remove(0);
+    let mut result = facts::load_job_results(connection, &claim)
+        .unwrap()
+        .remove(0);
+    let workflow = workflow();
+    let record = fixture.submission("report-earlier", "13", &workflow);
+    fixture.submit(&record, &workflow);
+    job.claim = record.claim;
+    job.r#ref.job = "earlier".into();
+    job.reservation = "earlier".into();
+    write::insert_job(connection, &job).unwrap();
+    result.binding.job = job.r#ref.clone();
+    result.outcome = thala_domain::job::JobOutcome::Completed {
+        payload: serde_json::json!({"gate_scope":"keep-earlier"}),
+    };
+    write::accept_job_result(connection, &job, &result).unwrap();
+
+    // 另一個 attempt 雖有同名 job，不得套用已知 attempt 的 gate 身分。
+    connection.execute_batch(
+        "INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,payload_json,acceptance)
+         SELECT job_id,attempt,result_seq+1000,json_set(binding_json,'$.job.attempt',2),
+                'completed',json_object('gate_scope','wrong-attempt'),'history_only'
+         FROM job_results WHERE job_id='earlier';",
+    ).unwrap();
+    let before = fixture.output("text", true);
+    assert_eq!(before.matches("CargoTest 範圍").count(), 3);
+    assert!(!before.contains("wrong-attempt"));
+
+    // 第二個 claim 先讀到兩筆有效結果，末筆 binding 無法解碼，前兩筆也要撤回。
+    connection.execute_batch(
+        "INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,failure_class,acceptance)
+         VALUES ('scope-fallback',1,99999,'null','failed','auth','history_only');",
+    ).unwrap();
+    let after = fixture.output("text", true);
+    assert_eq!(after.matches("CargoTest 範圍").count(), 1);
+    assert!(after.contains("keep-earlier"));
+    assert!(after.contains("登入失效 無資料"));
 }
 
 /// 報表在同一份唯讀交易、同一個 now 讀入並行視窗、預留對帳與 queue 事實。

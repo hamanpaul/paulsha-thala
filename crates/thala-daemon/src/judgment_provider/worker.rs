@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use thala_domain::capability::ShadowInputRecord;
 use thala_domain::ids::Seq;
-use thala_domain::judgment::JudgmentReply;
+use thala_domain::judgment::{JudgmentPoint, JudgmentReply};
 use thala_domain::judgment_provider::{
     outbound_payload_for, provider_call_allowed, recomputed_cost_micros, shadow_result_final,
     JudgmentCallDeferralReason, JudgmentCallOutcomeKind, JudgmentOutboundRecord,
@@ -304,11 +304,25 @@ pub(crate) fn worker_tick(
             ));
         }
     }
-    doctors.extend(expire_unrouted_inputs(connection, table, state, env));
+    let mut pending = BTreeMap::new();
+    doctors.extend(expire_unrouted_inputs(
+        connection,
+        table,
+        state,
+        env,
+        &mut pending,
+    ));
     let mut candidates = Vec::new();
 
     // 只保留各路由最早的輸入。其他決策點不可擋住該路由，後續列也必須通過驗證。
     for (&point, provider_id) in &table.routes {
+        // 上次核對之後只有讀取。若另一連線提交過，仍照常重新驗證整批。
+        if let Some((version, input)) = pending.remove(&point) {
+            if input_version(connection) == Some(version) {
+                candidates.push((input, (point, provider_id.clone())));
+                continue;
+            }
+        }
         let mut first = None;
         if facts::visit_unconverged_shadow_inputs(connection, provider_id, u32::MAX, &mut |input| {
             if first.is_none() && input.request.point == point {
@@ -638,6 +652,7 @@ fn expire_unrouted_inputs(
     table: &ProviderTable,
     state: &mut WorkerState,
     env: &WorkerEnv,
+    routes: &mut BTreeMap<JudgmentPoint, (i64, ShadowInputRecord)>,
 ) -> Vec<DoctorEntry> {
     let mut doctors = Vec::new();
     let now = env.now_unix_ms;
@@ -686,6 +701,8 @@ fn expire_unrouted_inputs(
             "無法讀取判斷提供者呼叫紀錄",
         )];
     }
+    // 沒有須寫回的逾期輸入才可重用。此處與派送各自按 provider 核對同一份清單。
+    let reuse = initial.filter(|_| inputs.is_empty() && !table.routes.is_empty());
     for provider_id in provider_ids {
         if provider_id == UNROUTED_PROVIDER_ID
             && initial.is_some_and(|v| input_version(connection) == Some(v))
@@ -700,11 +717,17 @@ fn expire_unrouted_inputs(
             &mut |input| {
                 if !inputs.is_empty() {
                     pending.insert(input.id);
+                } else if let Some(version) = reuse {
+                    let point = input.request.point;
+                    if table.routes.get(&point) == Some(&provider_id) {
+                        routes.entry(point).or_insert((version, input));
+                    }
                 }
             },
         )
         .is_err()
         {
+            routes.clear();
             return vec![read_error()];
         }
         inputs.retain(|id| pending.contains(id));
@@ -4536,6 +4559,75 @@ mod tests {
 
         // The listener has no shutdown hook; detach its test-only serving thread.
         drop(proxy_thread);
+    }
+
+    #[test]
+    fn routed_input_rechecked_after_another_connection_converges() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let (dir, connection, facts) = worker_store();
+        let ids: Vec<_> = (0..36)
+            .map(|i| record_sizing_input(&connection, &facts, i, serde_json::json!({}), None))
+            .collect();
+        let now = now_unix_ms();
+        let record = provider_record(1_000);
+        let fake = Arc::new(FakeJudgmentPort::new(
+            "jev",
+            record.points.clone(),
+            record.qualification.clone(),
+            [],
+        ));
+        let table = provider_table(fake, record.clone());
+        let mut state = WorkerState::default();
+        let mut env = worker_env(now, BTreeSet::new(), scan_context());
+        env.credential_ok = Arc::new(|| false);
+        assert!(worker_tick(&connection, &table, &[], &mut state, &env).is_empty());
+        assert_eq!(
+            state.backoff.last_deferral.get(&ids[0]),
+            Some(&JudgmentCallDeferralReason::CredentialMissing)
+        );
+        state.backoff.clear_deferral(&ids[0]);
+
+        // 在 jev 查完輸入、核對版本之前從另一條連線收斂第一筆，避免靠 sleep 排序。
+        let writer = std::sync::Mutex::new(
+            thala_store::connection::open_path(&dir.path().join("state.db")).unwrap(),
+        );
+        let call = super::terminal_call(
+            &record,
+            &ids[0],
+            JudgmentCallOutcomeKind::Unavailable,
+            1,
+            now,
+        );
+        let result = super::unavailable_result(&ids[0], &record, now / 1_000);
+        let mut reads = 0;
+        connection.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Pragma {
+                pragma_name: "data_version",
+                ..
+            } = ctx.action
+            {
+                reads += 1;
+                if reads == 2 {
+                    thala_store::write::record_judgment_shadow_result(
+                        &writer.lock().unwrap(),
+                        &call,
+                        &result,
+                    )
+                    .unwrap();
+                }
+            }
+            Authorization::Allow
+        }));
+        assert!(worker_tick(&connection, &table, &[], &mut state, &env).is_empty());
+        connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(store_count(&connection, "judgment_shadow_results"), 1);
+        assert_eq!(
+            state.backoff.last_deferral,
+            BTreeMap::from([(
+                ids[1].clone(),
+                JudgmentCallDeferralReason::CredentialMissing
+            )])
+        );
     }
 
     #[test]

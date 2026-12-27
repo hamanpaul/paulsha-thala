@@ -1745,6 +1745,12 @@ while true; do sleep 1; done
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        // 事件與診斷由兩條管線分別寫出。先看到事件不代表診斷已落盤，仍共用原有五秒期限。
+        wait_for(
+            || fs::metadata(&path).unwrap().len() > 0,
+            deadline.saturating_duration_since(std::time::Instant::now()),
+            "capture diagnostic",
+        );
         assert!(fs::read_to_string(path)
             .unwrap()
             .contains("capture diagnostic"));

@@ -22,3 +22,7 @@ walkdir.workspace = true
 
 [lints]
 workspace = true
+
+# sha2 0.10 的 ARMv8 加速由 asm 功能啟用，執行時檢查 CPU 支援。
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }

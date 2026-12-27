@@ -896,6 +896,13 @@ import time
 
 mode = sys.argv[1]
 record_path = pathlib.Path('/claim/c8c3-process.json')
+# 容器啟動時已消耗的 PID 數量不固定。先回收短命子程序，
+# 讓新舊容器從相同位置分配真正的測試程序，仍由外層比對 PID 與啟動時間。
+for _ in range(15):
+    child = os.posix_spawn('/bin/sleep', ['sleep', '0'], {})
+    os.waitpid(child, 0)
+    if child >= 15:
+        break
 if mode == 'new':
     time.sleep(0.05)
 pid = os.fork()

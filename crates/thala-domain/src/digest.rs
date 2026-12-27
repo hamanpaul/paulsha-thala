@@ -113,6 +113,13 @@ pub fn canonical_json<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
     bytes
 }
 
+/// 同時需要保存 JSON 和摘要時，讓兩者使用同一份編碼。
+pub fn canonical_json_with_digest<T: Serialize + ?Sized>(value: &T) -> (Vec<u8>, Digest) {
+    let bytes = canonical_json(value);
+    let digest = Digest::of_canonical_bytes(&bytes);
+    (bytes, digest)
+}
+
 pub(crate) fn append_canonical_json<T: Serialize + ?Sized>(bytes: &mut Vec<u8>, value: &T) {
     let value =
         serde_json::to_value(value).expect("JSON serialization must succeed for domain values");

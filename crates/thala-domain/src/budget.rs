@@ -243,6 +243,82 @@ pub fn ledger_apply_in_order<E>(
     Ok(validate_transition(budget, &related, next).and_then(|()| check_limit(budget, totals)))
 }
 
+/// 派工新增 Estimate 和 Reserve 前依序核對帳本。實際入帳的序號在讀完後才分配。
+/// 既有 reservation 的轉移仍由 ledger_apply_in_order 核對。
+pub struct ReservationLedger<'a> {
+    estimate: &'a LedgerEntry,
+    previous: Option<LedgerEntry>,
+    totals: (u64, u64),
+    // 僅在扣減與新預留可能因飽和加減而無法交換順序時，記錄序號、扣減前餘額和扣減量。
+    debits: Vec<(Seq, u64, u64)>,
+}
+
+impl<'a> ReservationLedger<'a> {
+    pub fn new(estimate: &'a LedgerEntry) -> Self {
+        Self {
+            estimate,
+            previous: None,
+            totals: (0, 0),
+            debits: Vec::new(),
+        }
+    }
+
+    /// 與帳本相同，須按序號遞增輸入，同序號保留原順序。
+    pub fn push(&mut self, entry: LedgerEntry) {
+        let same_budget = entry.budget == self.estimate.budget;
+        if same_budget {
+            let before = self.totals.0;
+            if matches!(
+                entry.kind,
+                LedgerKind::Settle
+                    | LedgerKind::HoldSettle
+                    | LedgerKind::Release
+                    | LedgerKind::HoldRelease
+            ) && (entry.amount.0 > before || self.estimate.amount.0 > u64::MAX - before)
+            {
+                self.debits.push((entry.seq, before, entry.amount.0));
+            }
+            self.totals = apply_amount(self.totals, &entry);
+        }
+        // Estimate 只允許全新的預留。有既有分錄就不合法，跨 budget 的錯誤優先。
+        if entry.reservation == self.estimate.reservation
+            && (self.previous.is_none() || !same_budget)
+        {
+            self.previous = Some(entry);
+        }
+    }
+
+    pub fn check_estimate(&self, budget: &Budget) -> Result<(), LedgerError> {
+        if self.estimate.kind != LedgerKind::Estimate {
+            return Err(LedgerError::InvalidTransition);
+        }
+        validate_transition(budget, self.previous.as_slice(), self.estimate)?;
+        check_limit(budget, self.totals)
+    }
+
+    pub fn check_reserve(&self, budget: &Budget, reserve: &LedgerEntry) -> Result<(), LedgerError> {
+        self.check_estimate(budget)?;
+        if reserve.kind != LedgerKind::Reserve
+            || reserve.amount != self.estimate.amount
+            || reserve.reservation != self.estimate.reservation
+        {
+            return Err(LedgerError::InvalidTransition);
+        }
+        validate_transition(budget, std::slice::from_ref(self.estimate), reserve)?;
+        // 預留的增量只會縮小。加法可合併，沒有觸及上下界的扣減也不影響增量。
+        // 同序號時新分錄排在最後。只重算後續可能碰到上下界的扣減。
+        let mut extra = reserve.amount.0;
+        for &(seq, before, amount) in &self.debits {
+            if seq > reserve.seq {
+                let with_reserve = before.saturating_add(extra).saturating_sub(amount);
+                extra = with_reserve - before.saturating_sub(amount);
+            }
+        }
+        let (reserved, settled) = self.totals;
+        check_limit(budget, (reserved.saturating_add(extra), settled))
+    }
+}
+
 fn validate_transition(
     budget: &Budget,
     history: &[LedgerEntry],
@@ -977,6 +1053,63 @@ mod tests {
                 ..expected
             }
         );
+    }
+
+    #[test]
+    fn dispatch_reservation_matches_full_ledger_across_saturation_and_sequence_ties() {
+        use LedgerKind::*;
+        let large = u64::MAX;
+        let mut history = Vec::new();
+        for (seq, kind, amount) in [
+            (1, Release, 4),
+            (1, Reserve, 2),
+            (2, Hold, large - 3),
+            (4, HoldRelease, large - 5),
+            (5, Settle, 8),
+            (6, Reserve, 2),
+            (7, HoldSettle, 1),
+            (7, Reserve, 12),
+        ] {
+            history.push(entry_for(seq, "budget", "other", kind, amount, None, None));
+        }
+        history.push(entry_for(8, "foreign", "other", Reserve, large, None, None));
+        for amount in [0, 1, 3, 8, 14, large] {
+            let estimate = entry(3, Estimate, amount, None, None);
+            let mut ledger = ReservationLedger::new(&estimate);
+            for row in &history {
+                ledger.push(row.clone());
+            }
+            let mut with_estimate = history.clone();
+            with_estimate.push(estimate.clone());
+            for limit in [0, 21, 22, 23, 24, 29, 30, 36, large - 1, large] {
+                let budget = claim_budget(limit);
+                let check = ledger_apply(&budget, &history, &estimate);
+                assert_eq!(ledger.check_estimate(&budget), check);
+                for seq in 0..=9 {
+                    let reserve = entry(seq, Reserve, amount, None, None);
+                    let expected = check
+                        .clone()
+                        .and_then(|()| ledger_apply(&budget, &with_estimate, &reserve));
+                    assert_eq!(
+                        ledger.check_reserve(&budget, &reserve),
+                        expected,
+                        "amount={amount}, limit={limit}, seq={seq}"
+                    );
+                }
+            }
+        }
+        let estimate = entry(0, Estimate, 1, None, None);
+        let mut ledger = ReservationLedger::new(&estimate);
+        for (seq, name) in [(1, "budget"), (2, "foreign"), (3, "budget")] {
+            let row = entry_for(seq, name, "reservation", Reserve, 3, None, None);
+            ledger.push(row);
+            let error = if seq == 1 {
+                LedgerError::InvalidTransition
+            } else {
+                LedgerError::BudgetMismatch
+            };
+            assert_eq!(ledger.check_estimate(&claim_budget(1)), Err(error));
+        }
     }
 
     #[test]

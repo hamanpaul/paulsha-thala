@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use thala_domain::authorization::Authorization;
-use thala_domain::budget::{ledger_apply, Budget, BudgetOwner, LedgerEntry, LedgerError};
+use thala_domain::budget::{
+    ledger_apply, Budget, BudgetOwner, LedgerEntry, LedgerError, ReservationLedger,
+};
 use thala_domain::candidate::{
     candidate_ref_recyclable, Candidate, CandidateIdentity, CandidateOrigin, CandidateRefRecord,
 };
@@ -4010,7 +4012,11 @@ pub(crate) fn dispatch_job_tx(
             };
         }
 
-        let facts = crate::facts::load_claim_facts_for_dispatch(tx, &record.job.claim)?;
+        let mut ledger = ReservationLedger::new(&record.estimate);
+        let facts =
+            crate::facts::load_claim_facts_for_dispatch(tx, &record.job.claim, &mut |entry| {
+                ledger.push(entry)
+            })?;
         if facts.claim.closure.is_some() {
             return Err(StoreError::InvalidData("已結案 claim 不可派工".into()));
         }
@@ -4116,7 +4122,7 @@ pub(crate) fn dispatch_job_tx(
 
         // 在這個寫入交易中，從讀取 facts 到此處只做查核，尚未改動帳本。
         // 將已載入的紀錄交給試算。寫入 job 後仍重新讀取，核對實際入帳時的狀態。
-        if validate_dispatch_ledger(record, &facts.budgets, facts.ledger)?
+        if validate_dispatch_ledger(record, &facts.budgets, ledger)?
             == DispatchLedgerValidation::Overspend
         {
             insert_notification_tx(
@@ -4137,17 +4143,18 @@ pub(crate) fn dispatch_job_tx(
             .ok_or_else(|| {
                 StoreError::InvalidData("dispatch reservation budget 不屬於 claim".into())
             })?;
-        let mut history = crate::facts::load_ledger(tx, &record.job.claim)?;
+        let history = read_reservation_ledger(tx, &record.job.claim, &record.estimate)?;
         let mut estimate = record.estimate.clone();
         estimate.seq = Seq(allocate_seq(tx)? as u64);
-        ledger_apply(budget, &history, &estimate)
+        history
+            .check_estimate(budget)
             .map_err(|error| ledger_store_error("Estimate", error))?;
         insert_ledger_entry_tx(tx, &estimate)?;
-        history.push(estimate);
 
         let mut reserve = record.reserve.clone();
         reserve.seq = Seq(allocate_seq(tx)? as u64);
-        ledger_apply(budget, &history, &reserve)
+        history
+            .check_reserve(budget, &reserve)
             .map_err(|error| ledger_store_error("Reserve", error))?;
         insert_ledger_entry_tx(tx, &reserve)?;
 
@@ -4186,11 +4193,11 @@ pub(crate) fn dispatch_job_tx(
                 settlement_key: None,
                 seq: Seq(allocate_seq(tx)? as u64),
             };
-            let mut api_history = crate::facts::load_ledger(tx, &record.job.claim)?;
-            ledger_apply(&budget, &api_history, &estimate)
+            let api_history = read_reservation_ledger(tx, &record.job.claim, &estimate)?;
+            api_history
+                .check_estimate(&budget)
                 .map_err(|error| ledger_store_error("API Estimate", error))?;
             insert_ledger_entry_tx(tx, &estimate)?;
-            api_history.push(estimate);
             let api_reserved = LedgerEntry {
                 id: LedgerEntryId::from(format!(
                     "{}:{}:api-reserve",
@@ -4204,7 +4211,8 @@ pub(crate) fn dispatch_job_tx(
                 settlement_key: None,
                 seq: Seq(allocate_seq(tx)? as u64),
             };
-            ledger_apply(&budget, &api_history, &api_reserved)
+            api_history
+                .check_reserve(&budget, &api_reserved)
                 .map_err(|error| ledger_store_error("API Reserve", error))?;
             insert_ledger_entry_tx(tx, &api_reserved)?;
             witness_bump(tx, "job_api_reservations", tx.execute(
@@ -4698,10 +4706,20 @@ enum DispatchLedgerValidation {
     Overspend,
 }
 
+fn read_reservation_ledger<'a>(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    estimate: &'a LedgerEntry,
+) -> Result<ReservationLedger<'a>, StoreError> {
+    let mut ledger = ReservationLedger::new(estimate);
+    crate::facts::visit_ledger(tx, claim, None, &mut |entry| ledger.push(entry))?;
+    Ok(ledger)
+}
+
 fn validate_dispatch_ledger(
     record: &DispatchRecord,
     budgets: &[Budget],
-    mut history: Vec<LedgerEntry>,
+    history: ReservationLedger<'_>,
 ) -> Result<DispatchLedgerValidation, StoreError> {
     let estimate = &record.estimate;
     let reserve = &record.reserve;
@@ -4726,14 +4744,13 @@ fn validate_dispatch_ledger(
         .ok_or_else(|| {
             StoreError::InvalidData("dispatch reservation budget 不屬於 claim".into())
         })?;
-    if let Err(error) = ledger_apply(budget, &history, estimate) {
+    if let Err(error) = history.check_estimate(budget) {
         return match error {
             LedgerError::Overspend => Ok(DispatchLedgerValidation::Overspend),
             other => Err(ledger_store_error("Estimate", other)),
         };
     }
-    history.push(estimate.clone());
-    match ledger_apply(budget, &history, reserve) {
+    match history.check_reserve(budget, reserve) {
         Ok(()) => Ok(DispatchLedgerValidation::Valid),
         Err(LedgerError::Overspend) => Ok(DispatchLedgerValidation::Overspend),
         Err(error) => Err(ledger_store_error("Reserve", error)),

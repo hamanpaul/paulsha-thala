@@ -1506,7 +1506,7 @@ fn load_claim_facts_with_runtime_and_quota_ttl_in_transaction(
         ));
     }
     let mut quotas = Ok(BTreeMap::new());
-    let mut facts = load_claim_with_children(connection, id, Subscriptions::Runtime(&mut quotas))?;
+    let mut facts = load_claim_with_children(connection, id, ClaimRead::Runtime(&mut quotas))?;
     facts.current_runtime_instance_id = instance.to_owned();
     facts.exited_process_trees = load_process_tree_exits(connection, id)?
         .into_keys()
@@ -2481,19 +2481,20 @@ pub(crate) fn load_claim_facts_in_transaction(
     connection: &Connection,
     id: &ClaimId,
 ) -> Result<ClaimFacts, StoreError> {
-    load_claim_with_children(connection, id, Subscriptions::Stored(None))
+    load_claim_with_children(connection, id, ClaimRead::Stored(None))
 }
 
-/// 派工交易在核對容量後還會重讀訂閱預留。第一次仍核對全部欄位，但不留存這份歷史。
+/// 派工交易逐列試算帳本。第一次仍核對全部預留欄位，後續在原有位置重讀。
 pub(crate) fn load_claim_facts_for_dispatch(
     connection: &Connection,
     id: &ClaimId,
+    ledger: &mut dyn FnMut(LedgerEntry),
 ) -> Result<ClaimFacts, StoreError> {
-    load_claim_with_children(connection, id, Subscriptions::Dispatch)
+    load_claim_with_children(connection, id, ClaimRead::Dispatch(ledger))
 }
 
-enum Subscriptions<'a> {
-    Dispatch,
+enum ClaimRead<'a> {
+    Dispatch(&'a mut dyn FnMut(LedgerEntry)),
     Stored(Option<Vec<SubscriptionAvailability>>),
     Runtime(&'a mut Result<RuntimeQuotas, StoreError>),
 }
@@ -2501,9 +2502,9 @@ enum Subscriptions<'a> {
 fn load_claim_with_children(
     connection: &Connection,
     id: &ClaimId,
-    source: Subscriptions<'_>,
+    source: ClaimRead<'_>,
 ) -> Result<ClaimFacts, StoreError> {
-    let stored = !matches!(source, Subscriptions::Runtime(_));
+    let stored = !matches!(source, ClaimRead::Runtime(_));
     let mut facts = load_claim_base(connection, id, source)?;
     // §13.5 第 33 列：只有 Core 建立的子 claim（spawn 列）參與。
     if facts.child_spawns.is_empty() {
@@ -2526,13 +2527,13 @@ pub(crate) fn load_claim_facts_without_child_outputs(
     connection: &Connection,
     id: &ClaimId,
 ) -> Result<ClaimFacts, StoreError> {
-    load_claim_base(connection, id, Subscriptions::Stored(None))
+    load_claim_base(connection, id, ClaimRead::Stored(None))
 }
 
 fn load_claim_base(
     connection: &Connection,
     id: &ClaimId,
-    source: Subscriptions<'_>,
+    mut source: ClaimRead<'_>,
 ) -> Result<ClaimFacts, StoreError> {
     // The first read pins a single WAL snapshot for every fact assembled below.
     let observed_seq: i64 = connection.query_row(
@@ -2609,7 +2610,12 @@ fn load_claim_base(
     let decisions = load_decisions(connection, id)?;
     let judgments = load_judgments(connection, id)?;
     let budgets = load_budgets(connection, id)?;
-    let ledger = load_ledger(connection, id)?;
+    let ledger = if let ClaimRead::Dispatch(visit) = &mut source {
+        visit_ledger(connection, id, None, *visit)?;
+        Vec::new()
+    } else {
+        load_ledger(connection, id)?
+    };
     let snapshots = load_latest_snapshots(connection, &claim, &git_operations)?;
     let queue = load_queue(connection, &claim, &snapshots)?;
     let children = load_children(connection, &claim, &workflow)?;
@@ -3302,20 +3308,18 @@ fn load_stored_subscriptions(
 fn load_resources(
     connection: &Connection,
     authorization: &Authorization,
-    source: Subscriptions<'_>,
+    source: ClaimRead<'_>,
 ) -> Result<ResourceFacts, StoreError> {
     // runtime 會重建 subscriptions。完整核對成功時，同一交易內不必再反向解碼全部 quota。
     // 若發現損壞，仍按原順序讀取，保留 JSON 與其他 facts 的錯誤優先權。
     let reservations = match source {
-        Subscriptions::Dispatch => ReservationRows::Validate,
+        ClaimRead::Dispatch(_) => ReservationRows::Validate,
         _ => ReservationRows::All,
     };
     let subscriptions = match source {
-        Subscriptions::Stored(Some(stored)) => stored,
-        Subscriptions::Stored(None) | Subscriptions::Dispatch => {
-            load_stored_subscriptions(connection)?
-        }
-        Subscriptions::Runtime(verified) => {
+        ClaimRead::Stored(Some(stored)) => stored,
+        ClaimRead::Stored(None) | ClaimRead::Dispatch(_) => load_stored_subscriptions(connection)?,
+        ClaimRead::Runtime(verified) => {
             *verified = load_runtime_quotas(connection);
             if verified.is_ok() {
                 Vec::new()
@@ -4952,7 +4956,7 @@ mod tests {
         assert_eq!(all.len(), 4);
         assert_eq!(all[0].released_seq, Some(super::Seq(2)));
         assert_eq!(
-            load_claim_facts_for_dispatch(&connection, id).unwrap(),
+            load_claim_facts_for_dispatch(&connection, id, &mut |_| {}).unwrap(),
             full
         );
         let open = || load_subscription_reservations(&connection, ReservationRows::Open("codex"));
@@ -4968,7 +4972,7 @@ mod tests {
             .unwrap();
         for result in [
             load_claim_facts(&connection, id),
-            load_claim_facts_for_dispatch(&connection, id),
+            load_claim_facts_for_dispatch(&connection, id, &mut |_| {}),
         ] {
             assert!(matches!(
                 result,
@@ -4989,7 +4993,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        let first = load_claim_facts_for_dispatch(&connection, id).unwrap_err();
+        let first = load_claim_facts_for_dispatch(&connection, id, &mut |_| {}).unwrap_err();
         assert!(matches!(first, StoreError::InvalidData(message) if message.contains("-1")));
         assert_eq!(open().unwrap()[0].reserved_seq, super::Seq(0));
     }

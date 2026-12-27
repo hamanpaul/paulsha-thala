@@ -186,30 +186,6 @@ pub mod retire;
 #[cfg(test)]
 #[path = "installer/retire_tests.rs"]
 mod retire_tests;
-// 摘要與長度均取自同一次讀取。交接與退役各自依原有路徑規則開檔。
-#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
-fn file_sha256(mut file: std::fs::File) -> std::io::Result<(String, u64)> {
-    use sha2::{Digest, Sha256};
-    use std::io::{ErrorKind, Read};
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 16 * 1024];
-    let mut bytes = 0;
-    loop {
-        let n = match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        hash.update(&buffer[..n]);
-        bytes += n as u64;
-    }
-    Ok((
-        thala_domain::digest::Digest(hash.finalize().into()).to_string(),
-        bytes,
-    ))
-}
-
 #[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 pub mod retire_exec;
 #[cfg(all(test, unix, feature = "test-support"))]

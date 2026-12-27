@@ -99,9 +99,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         false,
     )
     .map_err(|_| CliError::Store)?;
-    // 外連歷史只掃一次。建議這條唯讀連線使用 256 KiB 的 SQLite 分頁快取，
-    // 不改資料庫預設值或寫入連線。快取建議不影響判定，實際讀取的錯誤仍照常回報。
-    let _ = connection.pragma_update(None, "cache_size", -256);
+    super::trial::limit_scan_cache(&connection);
     // 全部 DB 讀取共享同一 snapshot；讀取失敗時尚未寫 doctor 或任何判定。
     let tx = connection
         .unchecked_transaction()

@@ -86,7 +86,7 @@ pub struct GateRecord {
     pub created_seq: Seq,
 }
 
-pub fn ship_required_gate_ids(gates: &[Gate]) -> BTreeSet<GateId> {
+pub(crate) fn latest_gates(gates: &[Gate]) -> BTreeMap<&GateId, &Gate> {
     let mut latest = BTreeMap::<&GateId, &Gate>::new();
     for gate in gates {
         match latest.get(&gate.id) {
@@ -97,6 +97,10 @@ pub fn ship_required_gate_ids(gates: &[Gate]) -> BTreeSet<GateId> {
         }
     }
     latest
+}
+
+pub fn ship_required_gate_ids(gates: &[Gate]) -> BTreeSet<GateId> {
+    latest_gates(gates)
         .into_iter()
         .filter(|(_, gate)| gate.ship_required)
         .map(|(id, _)| id.clone())
@@ -136,14 +140,11 @@ pub fn bootstrap_gate_pins(
             _ => None,
         })
         .collect();
+    let latest = latest_gates(gates);
     let mut errors = Vec::new();
-    let mut pins = Vec::new();
+    let mut pins = Vec::with_capacity(required.len());
     for id in &required {
-        if let Some(gate) = gates
-            .iter()
-            .filter(|gate| &gate.id == id)
-            .max_by_key(|gate| gate.revision)
-        {
+        if let Some(gate) = latest.get(id) {
             pins.push(GatePin {
                 gate: id.clone(),
                 revision: gate.revision,
@@ -155,13 +156,12 @@ pub fn bootstrap_gate_pins(
             }));
         }
     }
-    for id in ship_required_gate_ids(gates) {
-        if !required.contains(&id) {
-            errors.push(PlanValidationError::ShipGateWithoutCriterion(id));
+    for (id, gate) in latest {
+        if gate.ship_required && !required.contains(id) {
+            errors.push(PlanValidationError::ShipGateWithoutCriterion(id.clone()));
         }
     }
     if errors.is_empty() {
-        pins.sort_by(|left, right| left.gate.cmp(&right.gate));
         Ok(pins)
     } else {
         Err(errors)

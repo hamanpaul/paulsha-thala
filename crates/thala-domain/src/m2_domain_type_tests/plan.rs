@@ -417,3 +417,64 @@ fn required_skill_digest_drift_is_not_a_plan_error_after_list_update() {
     .iter()
     .any(|error| matches!(error, PlanValidationError::RequiredSkillUnresolved { name, .. } if name == "lint")));
 }
+
+#[test]
+fn gate_checks_keep_pin_order_and_first_equal_revision() {
+    let wf = workflow();
+    let first = gate("build", 1, &[Surface::Spec]);
+    let other = gate("test", 1, &[Surface::Spec]);
+    let mut same = first.clone();
+    same.ship_required = true;
+    let missing = gate("none", 2, &[Surface::Spec]);
+    let mut newer = gate("test", 2, &[Surface::Spec]);
+    newer.ship_required = true;
+    let gates = [first.clone(), same.clone(), other.clone(), newer];
+    let pins = vec![pin(&other), pin(&missing), pin(&first), pin(&other)];
+    let current = plan(&wf, pins, workflow_stages());
+    let mut previous = current.clone();
+    previous.gate_pins = vec![pin(&first), pin(&gate("build", 2, &[Surface::Spec]))];
+    let calls = std::cell::RefCell::new(Vec::new());
+    let sources = BTreeMap::from([
+        (first.identity(), CommitId::from("one")),
+        (other.identity(), CommitId::from("two")),
+    ]);
+    let errors = validate_plan_against_gates(
+        &current,
+        Some(&previous),
+        &gates,
+        &sources,
+        &|source| {
+            calls.borrow_mut().push(source.clone());
+            source.as_ref() == "one"
+        },
+        &skills(vec![]),
+        &spec(vec![]),
+        &wf,
+    )
+    .unwrap_err();
+    assert_eq!(
+        calls.into_inner(),
+        ["two", "one", "two"].map(CommitId::from)
+    );
+    use PlanValidationError::*;
+    assert_eq!(
+        errors,
+        vec![
+            GateSourceNotOnTarget(pin(&other)),
+            GatePinUnresolved(pin(&missing)),
+            GateSourceNotOnTarget(pin(&other)),
+            ShipGateWithoutCriterion(other.id.clone()),
+            GatePinDowngradeUnflagged(pin(&other)),
+            GatePinDowngradeUnflagged(pin(&other)),
+        ]
+    );
+    let criteria = spec(vec![criterion("a", "test"), criterion("b", "build")]);
+    assert_eq!(
+        bootstrap_gate_pins(&gates, &criteria).unwrap(),
+        vec![pin(&first), pin(&gates[3])]
+    );
+    assert_eq!(
+        bootstrap_gate_pins(&[same, first.clone()], &spec(vec![])),
+        Err(vec![ShipGateWithoutCriterion(first.id)])
+    );
+}

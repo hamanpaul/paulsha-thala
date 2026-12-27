@@ -342,6 +342,15 @@ pub fn evidence_applicability(
     current: &SubjectSurfaces,
     pins: &[GateIdentity],
 ) -> Applicability {
+    evidence_applicability_with_pins(ev, subject, current, |id| pins.contains(id))
+}
+
+pub(crate) fn evidence_applicability_with_pins(
+    ev: &Evidence,
+    subject: &EvidenceSubject,
+    current: &SubjectSurfaces,
+    pinned: impl FnOnce(&GateIdentity) -> bool,
+) -> Applicability {
     if !ev.accepted {
         return Applicability::NotApplicable(NotApplicableReason::NotAccepted);
     }
@@ -349,7 +358,7 @@ pub fn evidence_applicability(
         return Applicability::NotApplicable(NotApplicableReason::SubjectMismatch);
     }
     if let EvidenceProducer::Gate { identity } = ev.producer {
-        if !pins.contains(&identity) {
+        if !pinned(&identity) {
             return Applicability::NotApplicable(NotApplicableReason::GateNotPinned(identity));
         }
     }

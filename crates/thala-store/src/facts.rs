@@ -363,34 +363,39 @@ pub fn load_candidates(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<Candidate>, StoreError> {
+    load_matching_candidates(connection, claim, &|_| true)
+}
+
+pub(crate) fn load_matching_candidates(
+    connection: &Connection,
+    claim: &ClaimId,
+    keep: &dyn Fn(&CandidateId) -> bool,
+) -> Result<Vec<Candidate>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT candidate_id, kind, tree_id, base_commit, work_diff_id, content_hash, artifact_type, spec_version, lineage_json, acceptance_json FROM candidates WHERE claim_id = ?1 ORDER BY created_seq, candidate_id",
     )?;
-    let rows = statement.query_map([claim.as_ref()], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<String>>(6)?,
-            row.get::<_, u32>(7)?,
-            row.get::<_, String>(8)?,
-            row.get::<_, Option<String>>(9)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let row = row?;
-        let identity = match row.1.as_str() {
+    let mut rows = statement.query([claim.as_ref()])?;
+    let mut candidates = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = text_column(row, 0)?;
+        let kind = text_column(row, 1)?;
+        let tree: Option<String> = row.get(2)?;
+        let base: Option<String> = row.get(3)?;
+        let work_diff: Option<String> = row.get(4)?;
+        let hash = optional_text_column(row, 5)?;
+        let artifact_type = row.get(6)?;
+        let version = row.get(7)?;
+        let lineage = text_column(row, 8)?;
+        let acceptance = optional_text_column(row, 9)?;
+        let identity = match kind.as_ref() {
             "git" => CandidateIdentity::Git {
-                tree: TreeId::from(required(row.2, "candidate tree_id")?),
-                base: CommitId::from(required(row.3, "candidate base_commit")?),
-                work_diff: WorkDiffId::from(required(row.4, "candidate work_diff_id")?),
+                tree: TreeId::from(required(tree, "candidate tree_id")?),
+                base: CommitId::from(required(base, "candidate base_commit")?),
+                work_diff: WorkDiffId::from(required(work_diff, "candidate work_diff_id")?),
             },
             "blob" => CandidateIdentity::Blob {
-                content_hash: digest(&required(row.5, "candidate content_hash")?)?,
-                artifact_type: required(row.6, "candidate artifact_type")?,
+                content_hash: digest(&required(hash, "candidate content_hash")?)?,
+                artifact_type: required(artifact_type, "candidate artifact_type")?,
             },
             kind => {
                 return Err(StoreError::InvalidData(format!(
@@ -398,18 +403,21 @@ pub fn load_candidates(
                 )))
             }
         };
-        let lineage: Lineage = decode(&row.8)?;
-        let accepted: Option<AcceptanceRecord> = row.9.as_deref().map(decode).transpose()?;
-        let candidate = Candidate::new(claim.clone(), identity, row.7, lineage, accepted);
-        if candidate.id.as_ref() != row.0 {
+        let lineage: Lineage = decode(&lineage)?;
+        let accepted: Option<AcceptanceRecord> = acceptance.as_deref().map(decode).transpose()?;
+        let candidate = Candidate::new(claim.clone(), identity, version, lineage, accepted);
+        if candidate.id.as_ref() != id.as_ref() {
             return Err(StoreError::InvalidData(format!(
                 "candidate identity digest 不一致：{}",
-                row.0
+                id
             )));
         }
-        Ok(candidate)
-    })
-    .collect()
+        // 先完整驗證每一列，再決定是否要保留。
+        if keep(&candidate.id) {
+            candidates.push(candidate);
+        }
+    }
+    Ok(candidates)
 }
 
 fn required<T>(value: Option<T>, name: &str) -> Result<T, StoreError> {
@@ -726,40 +734,61 @@ pub fn load_evidence(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<Evidence>, StoreError> {
+    let mut items = Vec::new();
+    visit_evidence(connection, claim, &mut |item| items.push(item))?;
+    Ok(items)
+}
+
+pub(crate) fn load_evidence_by_id(
+    connection: &Connection,
+    claim: &ClaimId,
+    id: &EvidenceId,
+) -> Result<Option<Evidence>, StoreError> {
+    let mut first = None;
+    visit_evidence(connection, claim, &mut |item| {
+        if first.is_none() && item.id == *id {
+            first = Some(item);
+        }
+    })?;
+    Ok(first)
+}
+
+// 命中後仍按原序核對其餘欄位與資料列，保留先前整批讀取時的錯誤。
+fn visit_evidence(
+    connection: &Connection,
+    claim: &ClaimId,
+    visit: &mut dyn FnMut(Evidence),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT evidence_id, subject_kind, subject_id, subject_right_id, producer_kind, gate_identity,
                 review_round, origin_job_id, origin_attempt, criteria_json, required_surfaces_json,
                 verdict, winner_candidate_id, findings_json, provenance_json, freshness_json, accepted
          FROM evidence WHERE claim_id = ?1 ORDER BY created_seq, evidence_id",
     )?;
-    let rows = statement.query_map([claim.as_ref()], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<u32>>(6)?,
-            row.get::<_, String>(7)?,
-            row.get::<_, u32>(8)?,
-            row.get::<_, String>(9)?,
-            row.get::<_, String>(10)?,
-            row.get::<_, String>(11)?,
-            row.get::<_, Option<String>>(12)?,
-            row.get::<_, String>(13)?,
-            row.get::<_, String>(14)?,
-            row.get::<_, Option<String>>(15)?,
-            row.get::<_, i64>(16)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let row = row?;
-        let subject = match row.1.as_str() {
-            "candidate" => EvidenceSubject::Candidate(CandidateId::from(row.2)),
-            "ship_candidate" => EvidenceSubject::ShipCandidate(ShipCandidateId::from(row.2)),
+    let mut rows = statement.query([claim.as_ref()])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let subject_kind = text_column(row, 1)?;
+        let subject_id: String = row.get(2)?;
+        let right: Option<String> = row.get(3)?;
+        let producer_kind = text_column(row, 4)?;
+        let gate_identity = optional_text_column(row, 5)?;
+        let round = row.get(6)?;
+        let job: String = row.get(7)?;
+        let attempt = row.get(8)?;
+        let criteria = text_column(row, 9)?;
+        let surfaces = text_column(row, 10)?;
+        let verdict = text_column(row, 11)?;
+        let winner: Option<String> = row.get(12)?;
+        let findings = text_column(row, 13)?;
+        let provenance = text_column(row, 14)?;
+        let freshness = optional_text_column(row, 15)?;
+        let accepted: i64 = row.get(16)?;
+        let subject = match subject_kind.as_ref() {
+            "candidate" => EvidenceSubject::Candidate(CandidateId::from(subject_id)),
+            "ship_candidate" => EvidenceSubject::ShipCandidate(ShipCandidateId::from(subject_id)),
             "spec" => {
-                let (id, version) = row.2.split_once(':').ok_or_else(|| {
+                let (id, version) = subject_id.split_once(':').ok_or_else(|| {
                     StoreError::InvalidData("spec evidence subject 無版本".into())
                 })?;
                 EvidenceSubject::Spec(SpecVersionRef {
@@ -770,11 +799,11 @@ pub fn load_evidence(
                 })
             }
             "candidate_pair" => EvidenceSubject::CandidatePair {
-                left: CandidateId::from(row.2),
-                right: CandidateId::from(required(row.3, "candidate pair right id")?),
+                left: CandidateId::from(subject_id),
+                right: CandidateId::from(required(right, "candidate pair right id")?),
             },
             "plan" => {
-                let (plan, revision) = row.2.rsplit_once('@').ok_or_else(|| {
+                let (plan, revision) = subject_id.rsplit_once('@').ok_or_else(|| {
                     StoreError::InvalidData("plan evidence subject 無 revision".into())
                 })?;
                 EvidenceSubject::Plan {
@@ -790,15 +819,15 @@ pub fn load_evidence(
                 )))
             }
         };
-        let producer = match row.4.as_str() {
+        let producer = match producer_kind.as_ref() {
             "gate" => EvidenceProducer::Gate {
                 identity: thala_domain::gate::GateIdentity(digest(&required(
-                    row.5,
+                    gate_identity,
                     "gate identity",
                 )?)?),
             },
             "reviewer" => EvidenceProducer::Reviewer {
-                round: required(row.6, "review round")?,
+                round: required(round, "review round")?,
             },
             kind => {
                 return Err(StoreError::InvalidData(format!(
@@ -806,13 +835,13 @@ pub fn load_evidence(
                 )))
             }
         };
-        let verdict = match row.11.as_str() {
+        let verdict = match verdict.as_ref() {
             "pass" => EvidenceVerdict::Pass,
             "fail" => EvidenceVerdict::Fail {
-                findings: decode(&row.13)?,
+                findings: decode(&findings)?,
             },
             "preferred" => EvidenceVerdict::Preferred {
-                winner: CandidateId::from(required(row.12, "preferred winner")?),
+                winner: CandidateId::from(required(winner, "preferred winner")?),
             },
             value => {
                 return Err(StoreError::InvalidData(format!(
@@ -820,24 +849,27 @@ pub fn load_evidence(
                 )))
             }
         };
-        Ok(Evidence {
-            id: EvidenceId::from(row.0),
+        visit(Evidence {
+            id: EvidenceId::from(id),
             claim: claim.clone(),
             subject,
             producer,
-            criteria: decode::<BTreeSet<AcceptanceCriterionId>>(&row.9)?,
-            required_surfaces: decode::<BTreeMap<Surface, Digest>>(&row.10)?,
+            criteria: decode::<BTreeSet<AcceptanceCriterionId>>(&criteria)?,
+            required_surfaces: decode::<BTreeMap<Surface, Digest>>(&surfaces)?,
             verdict,
             origin: JobRef {
-                job: JobId::from(row.7),
-                attempt: row.8,
+                job: JobId::from(job),
+                attempt,
             },
-            provenance: decode::<Provenance>(&row.14)?,
-            freshness: row.15.as_deref().map(decode::<FreshnessRule>).transpose()?,
-            accepted: row.16 != 0,
-        })
-    })
-    .collect()
+            provenance: decode::<Provenance>(&provenance)?,
+            freshness: freshness
+                .as_deref()
+                .map(decode::<FreshnessRule>)
+                .transpose()?,
+            accepted: accepted != 0,
+        });
+    }
+    Ok(())
 }
 
 pub fn load_judgments(
@@ -4975,6 +5007,42 @@ mod tests {
                 Err(StoreError::InvalidData(reason)) if reason.contains("content_digest 不一致")
             ));
         }
+    }
+
+    #[test]
+    fn selected_evidence_and_candidates_still_check_later_rows() {
+        use super::{
+            load_candidates, load_evidence, load_evidence_by_id, load_matching_candidates,
+            StoreError,
+        };
+        let connection = open_in_memory().unwrap();
+        let facts = ClaimFactsBuilder::new("selected")
+            .accepted_candidate("one", "base")
+            .accepted_candidate("two", "base")
+            .build();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let claim = &facts.claim.id;
+        let evidence = load_evidence(&connection, claim).unwrap();
+        let candidates = load_candidates(&connection, claim).unwrap();
+        assert!(evidence.len() >= 2);
+        assert_eq!(candidates.len(), 2);
+        let first = || load_evidence_by_id(&connection, claim, &evidence[0].id);
+        let selected =
+            || load_matching_candidates(&connection, claim, &|id| *id == candidates[0].id);
+        assert_eq!(first().unwrap().as_ref(), Some(&evidence[0]));
+        assert_eq!(selected().unwrap(), candidates[..1]);
+        connection.execute_batch(
+            "CREATE TEMP TABLE evidence AS SELECT * FROM main.evidence;
+             CREATE TEMP TABLE candidates AS SELECT * FROM main.candidates;
+             UPDATE evidence SET verdict = 'bad' WHERE evidence_id = (SELECT evidence_id FROM evidence ORDER BY created_seq DESC, evidence_id DESC LIMIT 1);
+             UPDATE candidates SET kind = 'bad' WHERE candidate_id = (SELECT candidate_id FROM candidates ORDER BY created_seq DESC, candidate_id DESC LIMIT 1);"
+        ).unwrap();
+        assert!(
+            matches!(first(), Err(StoreError::InvalidData(m)) if m == "未知 evidence verdict：bad")
+        );
+        assert!(
+            matches!(selected(), Err(StoreError::InvalidData(m)) if m == "未知 candidate kind：bad")
+        );
     }
 
     #[test]

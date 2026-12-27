@@ -3056,10 +3056,7 @@ fn validate_plan_for_adoption_tx(
     )
     .map_err(|errors| StoreError::InvalidData(format!("plan 與 gates 不符：{errors:?}")))?;
     let review = review_id
-        .map(|id| {
-            crate::facts::load_evidence(tx, &plan.claim)
-                .map(|rows| rows.into_iter().find(|row| &row.id == id))
-        })
+        .map(|id| crate::facts::load_evidence_by_id(tx, &plan.claim, id))
         .transpose()?
         .flatten();
     if review_id.is_some() && review.is_none() {
@@ -7474,10 +7471,8 @@ pub fn accept_evidence_g1_at_seq(
 }
 
 fn accept_evidence_tx(tx: &Transaction<'_>, evidence: &EvidenceId) -> Result<(), StoreError> {
-    let evidence_rows = crate::facts::load_evidence(tx, &claim_for_evidence_tx(tx, evidence)?)?;
-    let value = evidence_rows
-        .into_iter()
-        .find(|row| row.id == *evidence)
+    let claim = claim_for_evidence_tx(tx, evidence)?;
+    let value = crate::facts::load_evidence_by_id(tx, &claim, evidence)?
         .ok_or_else(|| StoreError::InvalidData(format!("evidence 不存在：{evidence}")))?;
     validate_evidence_admission_tx(tx, &value)?;
     let accepted_seq = allocate_seq(tx)?;
@@ -7558,7 +7553,18 @@ fn check_evidence_admission_tx(
     };
     let paired_results = evidence_origin_results_tx(tx, evidence)?;
     let gate = crate::facts::load_evidence_gate(tx, &evidence.producer)?;
-    let candidates = crate::facts::load_candidates(tx, &evidence.claim)?;
+    let candidates =
+        crate::facts::load_matching_candidates(
+            tx,
+            &evidence.claim,
+            &|id| match &evidence.subject {
+                EvidenceSubject::Candidate(candidate) => candidate == id,
+                EvidenceSubject::CandidatePair { left, right } => left == id || right == id,
+                EvidenceSubject::ShipCandidate(_)
+                | EvidenceSubject::Spec(_)
+                | EvidenceSubject::Plan { .. } => false,
+            },
+        )?;
     Ok(evidence_admissible(
         evidence,
         &origin,
@@ -8076,12 +8082,13 @@ pub(crate) fn record_git_operation_result_tx(
                     StoreError::InvalidData("Archive operation 缺少 source commit".into())
                 })?;
                 let source_id = candidate_for_operation_source_tx(tx, &claim, source_commit)?;
-                let source = crate::facts::load_candidates(tx, &claim)?
-                    .into_iter()
-                    .find(|candidate| candidate.id == source_id)
-                    .ok_or_else(|| {
-                        StoreError::InvalidData("Archive source candidate 不存在".into())
-                    })?;
+                let source =
+                    crate::facts::load_matching_candidates(tx, &claim, &|id| *id == source_id)?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            StoreError::InvalidData("Archive source candidate 不存在".into())
+                        })?;
                 let (source_tree, source_base) = match &source.identity {
                     CandidateIdentity::Git { tree, base, .. } => (tree, base),
                     CandidateIdentity::Blob { .. } => {
@@ -8150,12 +8157,13 @@ pub(crate) fn record_git_operation_result_tx(
                     StoreError::InvalidData("Resync operation 缺少 target commit".into())
                 })?;
                 let source_id = candidate_for_operation_source_tx(tx, &claim, source_commit)?;
-                let source = crate::facts::load_candidates(tx, &claim)?
-                    .into_iter()
-                    .find(|candidate| candidate.id == source_id)
-                    .ok_or_else(|| {
-                        StoreError::InvalidData("Resync source candidate 不存在".into())
-                    })?;
+                let source =
+                    crate::facts::load_matching_candidates(tx, &claim, &|id| *id == source_id)?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            StoreError::InvalidData("Resync source candidate 不存在".into())
+                        })?;
                 let source_work_diff = match &source.identity {
                     CandidateIdentity::Git { work_diff, .. } => work_diff,
                     CandidateIdentity::Blob { .. } => {

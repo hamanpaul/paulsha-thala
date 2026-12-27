@@ -205,16 +205,22 @@ pub fn evidence_admissible(
     gates: &[Gate],
     candidates: &[Candidate],
 ) -> Result<(), DomainError> {
-    evidence_admissible_with_results(ev, origin, results, gates, candidates)
+    evidence_admissible_with_results(
+        ev,
+        origin,
+        results,
+        |identity| gates.iter().find(|gate| gate.identity() == identity),
+        |id| candidates.iter().find(|input| &input.id == id),
+    )
 }
 
 // 直接使用借來的結果，與 store 傳入的自有結果共用所有檢查和拒絕順序。
-pub(crate) fn evidence_admissible_with_results<R: std::borrow::Borrow<JobResult>>(
+pub(crate) fn evidence_admissible_with_results<'a, R: std::borrow::Borrow<JobResult>>(
     ev: &Evidence,
     origin: &Job,
     results: &[(R, ResultAcceptance)],
-    gates: &[Gate],
-    candidates: &[Candidate],
+    gate_by_identity: impl FnOnce(GateIdentity) -> Option<&'a Gate>,
+    mut candidate_by_id: impl FnMut(&CandidateId) -> Option<&'a Candidate>,
 ) -> Result<(), DomainError> {
     if origin.persona == Persona::Builder || ev.provenance.persona == Persona::Builder {
         return Err(DomainError::EvidenceBuilderOrigin);
@@ -239,7 +245,7 @@ pub(crate) fn evidence_admissible_with_results<R: std::borrow::Borrow<JobResult>
         return Err(DomainError::EvidenceOriginNotCompleted);
     }
     if let EvidenceProducer::Gate { identity } = ev.producer {
-        let Some(gate) = gates.iter().find(|gate| gate.identity() == identity) else {
+        let Some(gate) = gate_by_identity(identity) else {
             return Err(DomainError::EvidenceGateUnknown(identity));
         };
         evidence_surfaces_complete(ev, gate)?;
@@ -251,23 +257,17 @@ pub(crate) fn evidence_admissible_with_results<R: std::borrow::Borrow<JobResult>
                 || (matches!(ev.producer, EvidenceProducer::Reviewer { .. })
                     && origin.input.candidate_input.is_none()
                     && origin.input.ship_candidate_input.is_none()
-                    && candidates
-                        .iter()
-                        .find(|input| &input.id == candidate)
-                        .is_some_and(|input| {
-                            origin.input.seed_inputs.get(candidate.as_ref())
-                                == Some(&BuildId::of_candidate(&input.identity).0)
-                        }))
+                    && candidate_by_id(candidate).is_some_and(|input| {
+                        origin.input.seed_inputs.get(candidate.as_ref())
+                            == Some(&BuildId::of_candidate(&input.identity).0)
+                    }))
         }
         EvidenceSubject::ShipCandidate(ship_candidate) => {
             origin.input.ship_candidate_input.as_ref() == Some(ship_candidate)
         }
         EvidenceSubject::CandidatePair { left, right } => {
-            let candidate_build = |id: &CandidateId| {
-                candidates
-                    .iter()
-                    .find(|candidate| &candidate.id == id)
-                    .map(|candidate| BuildId::of_candidate(&candidate.identity).0)
+            let mut candidate_build = |id: &CandidateId| {
+                candidate_by_id(id).map(|candidate| BuildId::of_candidate(&candidate.identity).0)
             };
             let left_build = candidate_build(left);
             let right_build = candidate_build(right);

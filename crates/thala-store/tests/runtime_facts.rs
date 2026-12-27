@@ -1276,6 +1276,17 @@ fn quota_body(at: u64) -> SnapshotBody {
     })
 }
 
+fn runtime_schema_range() -> thala_domain::release::SchemaRangeRecord {
+    let max = thala_store::migrate::MIGRATIONS.last().unwrap().0;
+    thala_domain::release::SchemaRangeRecord {
+        readable_min: 6,
+        readable_max: max,
+        writable_min: 6,
+        writable_max: max,
+        migrates_to: None,
+    }
+}
+
 #[test]
 fn verified_runtime_reads_follow_the_transaction_and_recheck_corruption() {
     use thala_store::connection::{open_checked, open_path};
@@ -1288,14 +1299,7 @@ fn verified_runtime_reads_follow_the_transaction_and_recheck_corruption() {
     seed.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
         .unwrap();
     let writer = open_path(&path).unwrap();
-    let max = thala_store::migrate::MIGRATIONS.last().unwrap().0;
-    let range = thala_domain::release::SchemaRangeRecord {
-        readable_min: 6,
-        readable_max: max,
-        writable_min: 6,
-        writable_max: max,
-        migrates_to: None,
-    };
+    let range = runtime_schema_range();
     let reader = open_checked(&path, &range, false).unwrap();
     let quota = |at| Snapshot::new(SnapshotKind::Quota, Seq(at), quota_body(at)).unwrap();
     let observed =
@@ -1727,6 +1731,127 @@ fn verified_discoveries_keep_raw_per_harness_across_a_large_observation() {
             assert!(raw
                 .iter()
                 .all(|r| r.login == LoginState::Unknown && r.signals.is_empty()));
+        }
+    }
+}
+
+#[test]
+fn verified_runtime_reads_on_writable_connections_follow_commits_and_rollbacks() {
+    use thala_store::connection::{open_checked, open_path};
+    use thala_store::facts::load_runtime_agent_observations;
+    use thala_store::write::insert_snapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("writer.db");
+    let other = open_path(&path).unwrap();
+    let range = runtime_schema_range();
+    let db = open_checked(&path, &range, true).unwrap();
+    let quota = |at| Snapshot::new(SnapshotKind::Quota, Seq(at), quota_body(at)).unwrap();
+    let observed = || {
+        load_runtime_agent_observations(&db)
+            .unwrap()
+            .1
+            .first()
+            .and_then(|q| q.observed_unix)
+    };
+    insert_snapshot(&db, &quota(100)).unwrap();
+    assert_eq!(observed(), Some(100));
+    assert_eq!(observed(), Some(100));
+    insert_snapshot(&db, &quota(200)).unwrap();
+    assert_eq!(observed(), Some(200));
+
+    let tx = db.unchecked_transaction().unwrap();
+    assert_eq!(observed(), Some(200));
+    insert_snapshot(&other, &quota(300)).unwrap();
+    assert_eq!(observed(), Some(200));
+    tx.commit().unwrap();
+    assert_eq!(observed(), Some(300));
+
+    db.execute_batch(
+        "BEGIN IMMEDIATE; CREATE TEMP TABLE snapshots AS SELECT * FROM main.snapshots WHERE 0;",
+    )
+    .unwrap();
+    assert_eq!(observed(), None);
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(observed(), Some(300));
+
+    let damaged = quota(50);
+    let corrupt = || {
+        db.execute(
+            "INSERT INTO snapshots(snapshot_id,kind,observed_seq,freshness_class,body_json,body_digest)
+             VALUES (?1,'quota',50,'resource_race',?2,'bad')",
+            [damaged.id.as_ref(), &serde_json::to_string(&damaged.body).unwrap()],
+        ).unwrap()
+    };
+    let rejected = || {
+        assert!(load_runtime_agent_observations(&db)
+            .unwrap_err()
+            .to_string()
+            .contains(damaged.id.as_ref()))
+    };
+    db.execute_batch("BEGIN IMMEDIATE; SAVEPOINT change")
+        .unwrap();
+    corrupt();
+    rejected();
+    db.execute_batch("ROLLBACK TO change; RELEASE change")
+        .unwrap();
+    assert_eq!(observed(), Some(300));
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(observed(), Some(300));
+    corrupt();
+    rejected();
+    isolate_snapshot(&db, &damaged.id, "fixture").unwrap();
+    assert_eq!(observed(), Some(300));
+
+    // 呼叫端取代 commit hook 後，後續讀取仍要觀察到每次提交。
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = calls.clone();
+    db.commit_hook(Some(move || {
+        called.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        false
+    }));
+    insert_snapshot(&db, &quota(400)).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(observed(), Some(400));
+    db.commit_hook(None::<fn() -> bool>);
+    insert_snapshot(&db, &quota(500)).unwrap();
+    assert_eq!(observed(), Some(500));
+}
+
+#[test]
+fn verified_runtime_reads_respect_changes_to_the_read_authorizer() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use thala_store::connection::{open_checked, open_path};
+    use thala_store::facts::load_runtime_agent_observations;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authorized.db");
+    let writer = open_path(&path).unwrap();
+    let first = Snapshot::new(SnapshotKind::Quota, Seq(7), quota_body(7)).unwrap();
+    thala_store::write::insert_snapshot(&writer, &first).unwrap();
+    let range = runtime_schema_range();
+    for writable in [true, false] {
+        let db = open_checked(&path, &range, writable).unwrap();
+        assert_eq!(load_runtime_agent_observations(&db).unwrap().1.len(), 1);
+        for table in ["snapshots", "isolated_snapshots"] {
+            for flush in [false, true] {
+                let deny = move |ctx: AuthContext<'_>| match ctx.action {
+                    AuthAction::Read { table_name, .. } if table_name == table => {
+                        Authorization::Deny
+                    }
+                    _ => Authorization::Allow,
+                };
+                db.authorizer(Some(deny));
+                if flush {
+                    db.flush_prepared_statement_cache();
+                }
+                assert!(
+                    load_runtime_agent_observations(&db).is_err(),
+                    "writable={writable} table={table} flush={flush}"
+                );
+                db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                assert_eq!(load_runtime_agent_observations(&db).unwrap().1.len(), 1);
+            }
         }
     }
 }

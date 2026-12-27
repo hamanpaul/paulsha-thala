@@ -121,9 +121,9 @@ impl std::fmt::Debug for StoreConnectionReceipt {
 }
 
 impl StoreConnectionReceipt {
-    fn new(connection: Connection, maintenance_lock: File, read_only: bool) -> Self {
+    fn new(connection: Connection, maintenance_lock: File, track_reads: bool) -> Self {
         let connection = Box::new(connection);
-        let reader = read_only.then(|| crate::facts::register_reader(&connection));
+        let reader = track_reads.then(|| crate::facts::register_reader(&connection));
         Self {
             connection: Some(connection),
             maintenance_lock,
@@ -299,7 +299,7 @@ pub fn open_checked(
     Ok(StoreConnectionReceipt::new(
         connection,
         maintenance_lock,
-        !want_write,
+        true,
     ))
 }
 
@@ -555,6 +555,36 @@ fn test_support_pause_after_open() -> Result<(), StoreError> {
 #[cfg(not(feature = "test-support"))]
 fn test_support_pause_after_open() -> Result<(), StoreError> {
     Ok(())
+}
+
+/// 檢查讀取是否排除髒讀與主庫以外的資料表。可寫連線會安裝 TEMP 稽核觸發器。
+/// 呼叫端仍須確認讀取交易、資料版本及同一連線的寫入。
+pub fn main_reads_are_isolated(connection: &Connection) -> rusqlite::Result<bool> {
+    if connection
+        .prepare_cached("PRAGMA read_uncommitted")?
+        .query_row([], |r| r.get::<_, bool>(0))?
+    {
+        return Ok(false);
+    }
+    let mut dbs = connection.prepare_cached("PRAGMA database_list")?;
+    let mut rows = dbs.query([])?;
+    let Some(main) = rows.next()? else {
+        return Ok(false);
+    };
+    if main.get_ref(1)? != rusqlite::types::ValueRef::Text(b"main") {
+        return Ok(false);
+    }
+    let Some(temp) = rows.next()? else {
+        return Ok(true);
+    };
+    if temp.get_ref(1)? != rusqlite::types::ValueRef::Text(b"temp") || rows.next()?.is_some() {
+        return Ok(false);
+    }
+    connection
+        .prepare_cached(
+            "SELECT NOT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE type <> 'trigger')",
+        )?
+        .query_row([], |r| r.get(0))
 }
 
 fn configure_checked(conn: &Connection) -> Result<(), StoreError> {

@@ -362,6 +362,47 @@ fn ledger_loading_keeps_column_errors_ahead_of_invalid_kind() {
 }
 
 #[test]
+fn result_acceptances_keep_raw_text_and_report_late_column_errors() {
+    use thala_store::connection::StoreError;
+    use thala_store::facts::{load_job_result_acceptances, visit_job_result_acceptances};
+
+    let (connection, facts, budget) = seeded_m3(3);
+    let record = dispatch_record(&facts, &budget, "acceptance", 1);
+    assert_eq!(
+        dispatch_job(&connection, &record, 8, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    connection
+        .execute_batch(
+            r#"CREATE TEMP TABLE job_results AS
+               SELECT job_id, attempt, 11 AS result_seq, 'applied' AS acceptance,
+                      '{"build_id":broken' AS mismatch_json FROM main.jobs;
+               INSERT INTO temp.job_results
+               SELECT job_id, attempt, 12, 'invalid', x'ff' FROM main.jobs;"#,
+        )
+        .unwrap();
+    let mut seen = Vec::new();
+    let result = visit_job_result_acceptances(
+        &connection,
+        &facts.claim.id,
+        &mut |_, seq, applied, mismatch| seen.push((seq, applied, mismatch.map(str::to_owned))),
+    );
+    assert_eq!(
+        seen,
+        vec![(Seq(11), true, Some(r#"{"build_id":broken"#.to_owned()))]
+    );
+    for err in [
+        result.unwrap_err(),
+        load_job_result_acceptances(&connection, &facts.claim.id).unwrap_err(),
+    ] {
+        assert!(matches!(
+            err,
+            StoreError::Sqlite(rusqlite::Error::InvalidColumnType(4, name, _)) if name == "mismatch_json"
+        ));
+    }
+}
+
+#[test]
 fn record_runtime_instance_is_idempotent() {
     let (connection, _facts, _budget) = seeded_m3(2);
     let first = record_runtime_instance(

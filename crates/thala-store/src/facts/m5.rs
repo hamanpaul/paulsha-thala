@@ -1452,6 +1452,17 @@ pub fn load_egress_verdicts(
     connection: &Connection,
     session: Option<&str>,
 ) -> Result<Vec<EgressVerdictRecord>, StoreError> {
+    let mut records = Vec::new();
+    visit_egress_verdicts(connection, session, |record| records.push(record))?;
+    Ok(records)
+}
+
+/// 依 verdict_id 讀取判定。呼叫端可逐筆累計歷史狀態，任何一列解碼失敗都要捨棄累計結果。
+pub fn visit_egress_verdicts(
+    connection: &Connection,
+    session: Option<&str>,
+    mut visit: impl FnMut(EgressVerdictRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT session, job_id, attempt, egress_suspect, verdict_json, recorded_unix, recorded_seq
          FROM egress_verdicts WHERE (?1 IS NULL OR session = ?1) ORDER BY verdict_id",
@@ -1466,9 +1477,9 @@ pub fn load_egress_verdicts(
             (row.get::<_, i64>(5)?, row.get::<_, i64>(6)?),
         ))
     })?;
-    rows.map(|row| {
+    for row in rows {
         let (session, job, attempt, suspect, verdict, (unix, seq)) = row?;
-        Ok(EgressVerdictRecord {
+        visit(EgressVerdictRecord {
             session,
             job: match (job, attempt) {
                 (Some(job), Some(attempt)) => Some(JobRef {
@@ -1481,9 +1492,9 @@ pub fn load_egress_verdicts(
             verdict: serde_json::from_str(&verdict)?,
             recorded_unix: unsigned(unix, "recorded_unix")?,
             recorded_seq: seq_of(seq)?,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(())
 }
 
 /// m5-contract-plus（§6.4 第 3 點；F-AUD4／F-AUD10）：以 `decision_clock.op_id` 對到 `decisions`，回傳該 decision 的

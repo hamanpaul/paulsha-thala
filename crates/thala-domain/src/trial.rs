@@ -503,18 +503,51 @@ pub fn egress_verdict_blocks(verdict: &EgressVerdict) -> bool {
     *verdict != EgressVerdict::Clean && !disclosed_egress(verdict)
 }
 
+/// R84 的歷史判定只需記住三件事。是否有可揭露的違規須看到最後一筆才能確定。
+#[derive(Default)]
+pub struct EgressHistoryStatus {
+    suspect: bool,
+    disclosed: bool,
+    protected_or_bypassed: bool,
+}
+
+impl EgressHistoryStatus {
+    pub fn observe(&mut self, verdict: &EgressVerdict, suspect: bool) {
+        self.suspect |= suspect;
+        match verdict {
+            EgressVerdict::Violation { .. } if disclosed_egress(verdict) => self.disclosed = true,
+            EgressVerdict::Violation { .. } | EgressVerdict::JudgmentProxyBypass { .. } => {
+                self.protected_or_bypassed = true;
+            }
+            EgressVerdict::Clean | EgressVerdict::NoHostEvidence | EgressVerdict::NoSamples => {}
+        }
+    }
+
+    pub fn suspect(&self) -> bool {
+        self.suspect
+    }
+
+    pub fn disclosed(&self) -> bool {
+        self.disclosed
+    }
+
+    pub fn blocks(&self) -> bool {
+        self.protected_or_bypassed || (self.suspect && !self.disclosed)
+    }
+}
+
 /// R84：一組歷史判定（同一 job 的全部 session，或容器層）是否擋出關。歷史仍具黏著性，後來的 `Clean`
 /// 不得洗除：host 保護違規與 `JudgmentProxyBypass` 一律擋；`egress_suspect` 為真、這組歷史卻沒有任何可揭露的
 /// `Violation` 能解釋它，無法分類，fail-closed。可揭露的歷史 `Violation` 只揭露。
 pub fn egress_history_blocks(records: &[&EgressVerdictRecord]) -> bool {
-    let explained = records
-        .iter()
-        .any(|record| disclosed_egress(&record.verdict));
-    records.iter().any(|record| {
-        host_protection_violation(&record.verdict)
-            || matches!(record.verdict, EgressVerdict::JudgmentProxyBypass { .. })
-            || (record.egress_suspect && !explained)
-    })
+    let mut status = EgressHistoryStatus::default();
+    for record in records {
+        status.observe(&record.verdict, record.egress_suspect);
+        if status.protected_or_bypassed {
+            return true;
+        }
+    }
+    status.blocks()
 }
 
 /// 時間落在放行代理事件的 `[opened−slack, closed+slack]`。
@@ -1724,6 +1757,47 @@ mod tests {
             false,
             EgressVerdict::Clean
         )]));
+    }
+
+    #[test]
+    fn streaming_egress_history_matches_the_complete_set_in_any_order() {
+        let violation = |addr: &str| EgressVerdict::Violation {
+            job: None,
+            remote_addrs: vec![addr.into()],
+            hosts: vec![],
+        };
+        let verdicts = [
+            EgressVerdict::Clean,
+            EgressVerdict::NoSamples,
+            EgressVerdict::NoHostEvidence,
+            violation("192.0.2.1:443"),
+            violation("192.0.2.1:2376"),
+            EgressVerdict::JudgmentProxyBypass {
+                local_addrs: vec![],
+                hosts: vec![],
+            },
+        ];
+        for first in &verdicts {
+            for second in &verdicts {
+                for third in &verdicts {
+                    let group = [first, second, third];
+                    let explained = group.iter().any(|v| disclosed_egress(v));
+                    let blocked = group.iter().any(|v| {
+                        host_protection_violation(v)
+                            || matches!(v, EgressVerdict::JudgmentProxyBypass { .. })
+                    });
+                    for mask in 0..8 {
+                        let mut status = EgressHistoryStatus::default();
+                        for (index, verdict) in group.iter().enumerate() {
+                            status.observe(verdict, mask & (1 << index) != 0);
+                        }
+                        assert_eq!(status.suspect(), mask != 0);
+                        assert_eq!(status.disclosed(), explained);
+                        assert_eq!(status.blocks(), blocked || (mask != 0 && !explained));
+                    }
+                }
+            }
+        }
     }
 
     /// R83：daemon docker 探針的樣本不參與容器層的 UID 判定，也不算任何 job 的樣本（`NoSamples` 不翻轉）。

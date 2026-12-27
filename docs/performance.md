@@ -147,7 +147,9 @@ cargo test -p thala-daemon --features test-support --test m5_judgment_provider -
 
 ## 設定檔與安裝
 
-Linux 等候短指令、gate、隔離探針和帳號查詢結束時，使用 `pidfd` 接收子程序退出通知。若無法取得描述元或等待就緒失敗，沿用原本的等待間隔。喚醒後仍由 `try_wait` 取得狀態。帳號查詢要同時取得退出狀態並讀完輸出，保留共用期限。可分別執行 `cargo test -p thala-daemon --lib platform::tests::` 與 `cargo test -p thala-daemon --lib deployment::inventory::`，檢查非零退出、強制回收、繼承管線和提早關閉輸出。
+Linux 等候短指令、gate、隔離探針、Docker API 的 DNS 查詢和帳號查詢結束時，使用 `pidfd` 接收子程序退出通知。若無法取得描述元或等待就緒失敗，沿用原本的等待間隔。喚醒後仍由 `try_wait` 取得狀態。帳號查詢要同時取得退出狀態並讀完輸出，保留共用期限。可分別執行 `cargo test -p thala-daemon --lib platform::tests::` 與 `cargo test -p thala-daemon --lib deployment::inventory::`，檢查非零退出、強制回收、繼承管線和提早關閉輸出。
+
+`gh` 和安裝流程的 `thala-ctl` 查詢各使用兩個執行緒，同時讀取標準輸出與標準錯誤。兩個執行緒讀完才通知等待者。程序退出和讀取共用同一期限。如果子程序退出後仍有後代持有管線，到期時沿用原本的程序群組清理。可用 `cargo test -p thala-daemon --features test-support --lib -- platform::tests:: x8_gh_ c9_ctl_target_ docker_probe_resolver` 核對。
 
 設定檔和 harness 指令表保留原有的 JSON 解析器與錯誤位置。Linux 安裝流程每次讀取程序命令列的前後都核對身分，重用讀取空間。寫入安裝紀錄時，排空緩衝區後依序同步檔案、重新命名、同步目錄。可用下列案例檢查跨緩衝區的解析錯誤、寫入中途失敗和程序身分。
 

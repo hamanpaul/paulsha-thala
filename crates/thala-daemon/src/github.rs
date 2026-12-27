@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thala_domain::forge::{
     ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason, ForgeRefreshVerdict, ForgeResponseKind,
@@ -177,73 +177,23 @@ impl GhCli {
             .stderr
             .take()
             .ok_or_else(|| ForgeError::Spawn("gh stderr pipe unavailable".into()))?;
-        let stdout_reader = thread::spawn(move || read_pipe(stdout));
-        let stderr_reader = thread::spawn(move || read_pipe(stderr));
-        let deadline = Instant::now() + self.timeout;
-        let mut child_status = None;
-        let (stdout_bytes, stderr_bytes) = loop {
-            if child_status.is_none() {
-                if let Some(status) = child
-                    .try_wait()
-                    .map_err(|error| ForgeError::Spawn(error.to_string()))?
-                {
-                    child_status = Some(status);
-                }
-            }
-
-            if child_status.is_some() && stdout_reader.is_finished() && stderr_reader.is_finished()
-            {
-                let stdout = join_pipe(stdout_reader)?;
-                let stderr = join_pipe(stderr_reader)?;
-                break (stdout, stderr);
-            }
-
-            if Instant::now() >= deadline {
-                if child_status.is_none() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                reap_descendants(&child);
-                drop(stdout_reader);
-                drop(stderr_reader);
-                return Err(ForgeError::Timeout);
-            }
-
-            thread::sleep(Duration::from_millis(10));
-        };
+        let (pending, done) = std::sync::mpsc::channel();
+        let stdout_reader =
+            crate::platform::pipe_reader(pending.clone(), move || read_pipe(stdout));
+        let stderr_reader = crate::platform::pipe_reader(pending, move || read_pipe(stderr));
+        let status = crate::platform::wait_for_output(
+            &mut child,
+            self.timeout,
+            Duration::from_millis(10),
+            done,
+        )
+        .map_err(|error| ForgeError::Spawn(error.to_string()))?
+        .ok_or(ForgeError::Timeout)?;
         Ok(std::process::Output {
-            status: child_status.expect("child status must be set"),
-            stdout: stdout_bytes,
-            stderr: stderr_bytes,
+            status,
+            stdout: join_pipe(stdout_reader)?,
+            stderr: join_pipe(stderr_reader)?,
         })
-    }
-}
-
-fn reap_descendants(child: &std::process::Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-s", "KILL", "--", &format!("-{pid}")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .or_else(|_| {
-                std::process::Command::new("kill")
-                    .args(["-s", "KILL", "--", &format!("-{pid}")])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-            });
-    }
-    #[cfg(windows)]
-    {
-        let pid = child.id();
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
     }
 }
 

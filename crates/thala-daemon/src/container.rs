@@ -856,6 +856,7 @@ fn resolve_host_docker_internal_with_command(
         let mut output = String::new();
         stdout.read_to_string(&mut output).map(|_| output)
     });
+    let wait = crate::platform::child_exit_waiter(&child);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -869,7 +870,7 @@ fn resolve_host_docker_internal_with_command(
                 "Docker API probe DNS resolution exceeded its deadline",
             ));
         }
-        std::thread::sleep(Duration::from_millis(5));
+        wait(Duration::from_millis(5));
     };
     let output = reader
         .join()

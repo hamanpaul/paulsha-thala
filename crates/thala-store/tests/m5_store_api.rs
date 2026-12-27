@@ -1972,6 +1972,43 @@ fn shadow_input_scans_keep_order_limit_and_column_error_priority() {
 }
 
 #[test]
+fn judgment_calls_for_shadow_preserve_order_and_filter_both_keys() {
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind as Outcome;
+    let (conn, sample, _) = seeded_m3(2);
+    let mut inputs = Vec::new();
+    for i in 0..2 {
+        let input = write::record_shadow_input(
+            &conn,
+            &shadow_input(&sample.claim.id, i, serde_json::json!("haiku")),
+        )
+        .unwrap()
+        .unwrap();
+        for attempt in 1..=2 {
+            write::record_judgment_provider_call(
+                &conn,
+                &provider_call(&input.id, attempt, Outcome::Timeout),
+            )
+            .unwrap();
+        }
+        inputs.push(input);
+    }
+    let calls = facts::load_judgment_provider_calls(&conn).unwrap();
+    let selected = |shadow: &str, provider: &str| {
+        facts::load_judgment_calls_for_shadow(&conn, shadow, provider).unwrap()
+    };
+    assert_eq!(selected(&inputs[0].id, "jev"), calls[..2]);
+    assert_eq!(selected(&inputs[1].id, "jev"), calls[2..]);
+    assert!(selected(&inputs[0].id, "other").is_empty());
+    assert!(selected("unknown", "jev").is_empty());
+    conn.execute_batch(
+        "CREATE TEMP TABLE judgment_provider_calls AS
+             SELECT * FROM main.judgment_provider_calls ORDER BY recorded_seq DESC;",
+    )
+    .unwrap();
+    assert_eq!(selected(&inputs[0].id, "jev"), calls[..2]);
+}
+
+#[test]
 fn m5_jpv10_worker_restart_no_duplicate_attempts() {
     use thala_domain::judgment_provider::JudgmentCallOutcomeKind as Outcome;
     let (conn, facts, _) = seeded_m3(2);

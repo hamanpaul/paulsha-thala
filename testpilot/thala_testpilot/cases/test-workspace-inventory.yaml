@@ -1,0 +1,19 @@
+id: test-workspace-inventory
+name: 核對候選版完整測試 gate 的每個目標、已執行及預設忽略清單
+tools:
+- bash
+- cargo
+- python3
+steps:
+- id: run
+  command:
+  - workspace-inventory
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    gates: 1
+    passed: 1

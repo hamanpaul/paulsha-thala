@@ -12,6 +12,7 @@ from pathlib import Path
 from statistics import median
 
 from .compare import BASE
+from .ignored import IgnoredReview
 from .process import CheckFailed, Run, check
 
 # 欄位名稱、顯示單位、原始值除數與目標倍率。
@@ -140,6 +141,7 @@ def collect(
     base: str,
     *,
     archive: Path | None = None,
+    review: IgnoredReview | None = None,
 ):
     attempts = []
     data = defaultdict(list)
@@ -210,7 +212,8 @@ def collect(
             for x in entries:
                 case = x["case_id"]
                 check(
-                    re.fullmatch("[a-z0-9-]+", case) and case != "report-performance",
+                    re.fullmatch("[a-z0-9-]+", case)
+                    and case not in ("report-performance", "report-ignored"),
                     "來源案例識別無效",
                 )
                 fingerprint = p["cases"][case]
@@ -228,6 +231,8 @@ def collect(
                     check(
                         identity == [revision, tree], "報告與目前候選版本或來源樹不符"
                     )
+                    if review is not None:
+                        review.inspect(case, ok, folder, read)
                     if not ok:
                         continue
                     m = read(folder / "metrics.json")
@@ -347,7 +352,9 @@ def render(data, manifest):
     }
 
 
-def report(run: Run) -> dict:
+def report(run: Run, mode: str = "performance") -> dict:
+    check(mode in {"performance", "ignored"}, "報告種類無效")
+    review = IgnoredReview() if mode == "ignored" else None
     paths = os.environ.get("THALA_TESTPILOT_REPORTS", "").split(os.pathsep)
     if not all(paths):
         raise FileNotFoundError("THALA_TESTPILOT_REPORTS")
@@ -357,9 +364,11 @@ def report(run: Run) -> dict:
     check(re.fullmatch("[0-9a-f]{40}", base), "比較基準無效")
     try:
         data, manifest = collect(
-            roots, revision, tree, base, archive=run.out / "sources"
+            roots, revision, tree, base, archive=run.out / "sources", review=review
         )
-        text, metrics = render(data, manifest)
+        text, metrics = (
+            review.render(manifest) if review is not None else render(data, manifest)
+        )
     except (
         KeyError,
         ValueError,

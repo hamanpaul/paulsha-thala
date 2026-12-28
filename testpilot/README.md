@@ -277,6 +277,16 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 - `probe-fixture-triggers` 在獨立副本比較一般安裝、交易內安裝與複製 TEMP 後再檢查三種方法。核對每個稽核觸發器的順序、名稱及內容，寫入 dispatch gate，檢查稽核與回滾。`fixtures.json` 記錄 TEMP 結構版本，`samples.json` 記錄每種方法各九輪 CPU 時間。
 - `measure-statement-inventory` 使用與 `compare-dispatch-cache` 相同的六種容量與測試資料。在派送及重讀結束時計算每條 SQLite 預備陳述式的用量，與整條連線的用量核對。`statements.json` 保存查詢、位元組數、p50、p99 與結果摘要。
 
+## 核對預設忽略的測試
+
+`test-workspace-inventory` 在候選版執行完整測試 gate，保存實際執行目標與 `--ignored --list` 的清單。也可用 `compare-test-inventory` 的候選版清單。用同一候選版和相同的外掛 wheel 收集下列結果，把各次執行所用的 `--root` 以冒號連接成 `THALA_TESTPILOT_REPORTS`。
+
+- `root-ci`、`root-layout`、`root-rc`、`root-more`。依執行檔核對重複名稱。CLI 安裝的描述元限制測試由同一目標的父案例啟動子程序。
+- `test-ipv4`、`test-ipv6`、`docker-images`、`docker-wp14`、`test-locked-install`、`test-t0`。
+- `compare-snapshot-tick` 或 `measure-snapshot-tick`。只採計候選版。
+
+執行 `"$tp" --root "$summary" run thala --case report-ignored`。環境變數和輸出目錄的設法同下節。`artifacts/report-ignored/run/RESULTS.md` 每個目標和名稱只列一次，`manifest.json` 保留來源與狀態，`sources/` 可重播。任何輸入案例失敗，或任一忽略項目失敗或缺少紀錄，核對都會失敗。另行執行的 WP14b、WP14c 不計入這份清單。
+
 ## 產生效能報告
 
 先在欲核對的候選版執行 `bash testpilot/verify.sh`。使用安裝好的同一份 wheel，為每批量測指定新的輸出目錄。在前述安裝與驗證設定的 `tp`、`out` 下執行。

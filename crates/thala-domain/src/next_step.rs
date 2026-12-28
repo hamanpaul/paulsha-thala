@@ -3550,17 +3550,22 @@ fn evaluate_criteria_with_diagnostics(
             current_surfaces,
             seen_evidence.iter().copied(),
         );
-        // 審查已按原順序篩選。診斷仍依時間順序核對，沿用 ID 相同即視為已納入的規則。
-        let reviewer_ids = applicable
-            .iter()
-            .map(|&item| &item.id)
-            .collect::<BTreeSet<_>>();
-        let order = evidence_order(facts, &seen_evidence);
-        seen_evidence.sort_by_cached_key(|evidence| order(evidence));
-        for evidence in seen_evidence {
-            if reviewer_ids.contains(&evidence.id) {
-                continue;
+        // 審查已按原順序納入。診斷只排其餘項目，但是否回退到 job 序號
+        // 仍須以整組 evidence 判斷，包括已納入的審查及與它同 ID 的列。
+        if applicable.len() == seen_evidence.len() {
+            seen_evidence.clear();
+        } else if seen_evidence.len() > 1 {
+            let order = evidence_order(facts, &seen_evidence);
+            if !applicable.is_empty() {
+                let reviewer_ids = applicable
+                    .iter()
+                    .map(|&item| &item.id)
+                    .collect::<BTreeSet<_>>();
+                seen_evidence.retain(|item| !reviewer_ids.contains(&item.id));
             }
+            seen_evidence.sort_by_cached_key(|evidence| order(evidence));
+        }
+        for evidence in seen_evidence {
             let applicability = crate::evidence::evidence_applicability_with_pins(
                 evidence,
                 current_surfaces.applicability_subject(evidence),
@@ -6810,6 +6815,9 @@ where
     Identity: Ord,
     Identify: Fn(&Evidence) -> Identity,
 {
+    if evidence.len() <= 1 {
+        return evidence.to_vec();
+    }
     let order = evidence_order(facts, evidence);
     let mut groups = BTreeMap::<Identity, &Evidence>::new();
     for &item in evidence {
@@ -12341,6 +12349,46 @@ mod wp5_domain_rule_tests {
         assert_eq!(actual, expected);
         assert!(
             matches!(&diagnostics[..], [Diagnostic::NonApplicableEvidence { evidence, .. }] if evidence == &facts.evidence[0].id)
+        );
+    }
+
+    #[test]
+    fn review_diagnostics_use_whole_group_before_removing_applicable_ids() {
+        let mut facts = development_candidate();
+        let tip = facts.merge_queue.current_tip.clone();
+        ship_candidate_with_gate_passes(&mut facts, &tip, None);
+        let reviewer = facts.evidence[1].clone();
+        facts.evidence_seq.remove(&reviewer.id);
+        for (id, seq) in [("z", 10), ("a", 20)] {
+            let mut gate = facts.evidence[0].clone();
+            gate.id = EvidenceId::from(id);
+            gate.criteria = reviewer.criteria.clone();
+            facts.evidence_seq.insert(gate.id.clone(), Seq(seq));
+            facts.evidence.push(gate);
+        }
+        let diagnostics = |facts: &ClaimFacts| {
+            evaluate_criteria_with_diagnostics(
+                facts,
+                &reconcile_from_facts(facts),
+                &definitions_ok(),
+            )
+            .1
+            .into_iter()
+            .map(|diagnostic| match diagnostic {
+                Diagnostic::NonApplicableEvidence { evidence, .. } => evidence,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+        };
+        // 兩筆 gate 來自同一 job，缺少審查序號時才以 ID 排序。
+        assert_eq!(
+            diagnostics(&facts),
+            [EvidenceId::from("a"), EvidenceId::from("z")]
+        );
+        facts.evidence_seq.insert(reviewer.id, Seq(30));
+        assert_eq!(
+            diagnostics(&facts),
+            [EvidenceId::from("z"), EvidenceId::from("a")]
         );
     }
 

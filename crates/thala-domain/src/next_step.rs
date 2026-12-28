@@ -7168,47 +7168,74 @@ pub(crate) fn reviewer_pass_count(
 }
 
 fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<FindingDisposition> {
+    use FindingDisposition::{Dismissed, ReReview, Repair, SpecIssue};
+
     let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
         return Vec::new();
     };
-    let mut dispositions = findings
-        .iter()
-        .map(|finding| effective_finding_disposition(facts, &evidence.id, finding))
-        .collect::<Vec<_>>();
-    dispositions.sort_by_key(|disposition| match disposition {
-        FindingDisposition::Repair => 0,
-        FindingDisposition::ReReview => 1,
-        FindingDisposition::SpecIssue => 2,
-        FindingDisposition::Dismissed { .. } => 3,
-    });
+    let mut dispositions = Vec::with_capacity(findings.len());
+    let mut repairs = 0;
+    let mut reviews = 0;
+    for (_, disposition) in effective_findings(facts, &evidence.id, findings) {
+        match disposition {
+            Repair => repairs += 1,
+            ReReview => reviews += 1,
+            SpecIssue => {}
+            Dismissed { .. } => dispositions.push(disposition.clone()),
+        }
+    }
+    // 只有 Dismissed 帶理由，須保留相對順序。其餘三類依優先順序補齊。
+    let dismissed = dispositions.len();
+    dispositions.resize(dismissed + repairs, Repair);
+    dispositions.resize(dismissed + repairs + reviews, ReReview);
+    dispositions.resize(findings.len(), SpecIssue);
+    dispositions.rotate_left(dismissed);
     dispositions
 }
 
-/// 套用本 claim 最新的 `FindingDispositionOverride` 之後，這筆 finding 目前的 disposition。
-fn effective_finding_disposition(
-    facts: &ClaimFacts,
-    evidence: &EvidenceId,
-    finding: &crate::evidence::Finding,
-) -> FindingDisposition {
-    facts
+fn effective_findings<'a>(
+    facts: &'a ClaimFacts,
+    evidence: &'a EvidenceId,
+    findings: &'a [crate::evidence::Finding],
+) -> impl Iterator<Item = (&'a crate::evidence::Finding, &'a FindingDisposition)> {
+    let changes = facts
         .decisions
         .iter()
-        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
-        .filter_map(|decision| match &decision.kind {
+        .filter_map(move |decision| match &decision.kind {
             DecisionKind::FindingDispositionOverride {
-                evidence: overridden,
-                finding: finding_id,
+                evidence: target,
+                finding,
                 disposition,
-            } if overridden == evidence && finding_id == &finding.id => {
-                Some((decision.seq, disposition.clone()))
+            } if target == evidence && decision.claim.as_ref() == Some(&facts.claim.id) => {
+                Some((finding.as_str(), decision.seq, disposition))
             }
             _ => None,
-        })
-        .max_by_key(|(seq, _)| *seq)
-        .map_or_else(
-            || finding.disposition.clone(),
-            |(_, disposition)| disposition,
-        )
+        });
+    let mut latest = None;
+    findings.iter().enumerate().map(move |(index, finding)| {
+        // 第一個未處理的 SpecIssue 就可能結束查找，少量 finding 也不必建立索引。
+        let value = if index == 0 || findings.len() <= 16 {
+            changes
+                .clone()
+                .filter(|(id, _, _)| *id == finding.id)
+                .max_by_key(|(_, seq, _)| *seq)
+                .map(|(_, _, value)| value)
+        } else {
+            let lookup = latest.get_or_insert_with(|| {
+                let mut by_id = BTreeMap::new();
+                for (id, seq, disposition) in changes.clone() {
+                    let current = by_id.entry(id).or_insert((seq, disposition));
+                    // 與 max_by_key 相同，序號相同取最後一筆。
+                    if seq >= current.0 {
+                        *current = (seq, disposition);
+                    }
+                }
+                by_id
+            });
+            lookup.get(finding.id.as_str()).map(|(_, value)| *value)
+        };
+        (finding, value.unwrap_or(&finding.disposition))
+    })
 }
 
 /// M5 出關 P1（B-06，issue #41）：以 Disposition 回答 `ApproveSpecChange` 時要覆寫的 finding——
@@ -7221,12 +7248,9 @@ pub(crate) fn first_spec_issue_finding(
     let EvidenceVerdict::Fail { findings } = &failed.verdict else {
         return None;
     };
-    findings
-        .iter()
-        .find(|finding| {
-            effective_finding_disposition(facts, evidence, finding) == FindingDisposition::SpecIssue
-        })
-        .map(|finding| finding.id.clone())
+    effective_findings(facts, evidence, findings)
+        .find(|(_, disposition)| **disposition == FindingDisposition::SpecIssue)
+        .map(|(finding, _)| finding.id.clone())
 }
 
 // ---- M5 掛點（規格 §13.4；WP0 預留空函式，各包實作本體，不改既有行為）----
@@ -10322,6 +10346,79 @@ mod wp5_domain_rule_tests {
 
     fn candidate(facts: &ClaimFacts) -> Candidate {
         facts.candidates[0].clone()
+    }
+
+    #[test]
+    fn finding_overrides_keep_last_tie_first_spec_issue_and_dismissal_order() {
+        use crate::evidence::Finding;
+        use FindingDisposition::{Dismissed, ReReview, Repair, SpecIssue};
+
+        let mut facts = development_candidate();
+        let evidence = facts.evidence[0].id.clone();
+        let dismissed = |reason: &str| Dismissed {
+            reason: NonEmptyString::new(reason).unwrap(),
+        };
+        let finding = |id: &str, disposition| Finding {
+            id: id.to_string(),
+            disposition,
+        };
+        facts.evidence[0].verdict = EvidenceVerdict::Fail {
+            findings: vec![
+                finding("z", dismissed("first")),
+                finding("b", SpecIssue),
+                finding("x", Repair),
+                finding("a", SpecIssue),
+                finding("z", dismissed("second")),
+                finding("c", ReReview),
+                finding("b", ReReview),
+            ],
+        };
+        let claim = &facts.claim.id;
+        let change = |id: &str, claim, evidence, seq, disposition| Decision {
+            id: DecisionId::from(id),
+            claim,
+            kind: DecisionKind::FindingDispositionOverride {
+                evidence,
+                finding: "b".into(),
+                disposition,
+            },
+            seq: Seq(seq),
+        };
+        let same = Some(claim.clone());
+        facts.decisions = vec![
+            change("one", same.clone(), evidence.clone(), 4, ReReview),
+            change("tie", same.clone(), evidence.clone(), 4, Repair),
+            change("older", same.clone(), evidence.clone(), 3, SpecIssue),
+            change("no-claim", None, evidence.clone(), 7, SpecIssue),
+            change("other", same, EvidenceId::from("other"), 9, SpecIssue),
+        ];
+        let expected = vec![
+            Repair,
+            Repair,
+            Repair,
+            ReReview,
+            SpecIssue,
+            dismissed("first"),
+            dismissed("second"),
+        ];
+        assert_eq!(evidence_dispositions(&facts, &facts.evidence[0]), expected);
+        // 同時走過直接查找和建立索引的路徑。
+        let EvidenceVerdict::Fail { findings } = &mut facts.evidence[0].verdict else {
+            unreachable!()
+        };
+        findings.extend((0..16).map(|_| finding("b", SpecIssue)));
+        let result = evidence_dispositions(&facts, &facts.evidence[0]);
+        assert_eq!(result[..16], [const { Repair }; 16]);
+        assert_eq!(result[16..], expected);
+        assert_eq!(
+            first_spec_issue_finding(&facts, &evidence).as_deref(),
+            Some("a")
+        );
+        facts.decisions.clear();
+        assert_eq!(
+            first_spec_issue_finding(&facts, &evidence).as_deref(),
+            Some("b")
+        );
     }
 
     #[test]

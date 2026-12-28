@@ -1182,7 +1182,7 @@ pub fn cancel_targets(
         })
         .map(|job| job.r#ref.clone())
         .collect::<Vec<_>>();
-    targets.sort();
+    targets.sort_unstable();
     targets
 }
 

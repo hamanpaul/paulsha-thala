@@ -410,7 +410,7 @@ pub fn isolation_verdict(
         return IsolationVerdict::Missing { job: job.clone() };
     };
     let mut leaked: Vec<String> = before.leaked.iter().chain(&after.leaked).cloned().collect();
-    leaked.sort();
+    leaked.sort_unstable();
     leaked.dedup();
     if !leaked.is_empty() {
         return IsolationVerdict::Leak {

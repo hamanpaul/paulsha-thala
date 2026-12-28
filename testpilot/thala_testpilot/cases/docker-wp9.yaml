@@ -1,0 +1,15 @@
+id: docker-wp9
+name: WP9 本機合併、清理與零付費呼叫
+tools:
+- docker
+- bash
+steps:
+- id: run
+  command:
+  - docker
+  - wp9
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0

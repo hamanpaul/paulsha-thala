@@ -105,6 +105,11 @@ class Plugin(PluginBase):
             return fail(
                 case, "FailEnv", "請在 thala checkout 執行，或設定 THALA_TESTPILOT_REPO"
             )
+        if any(step["command"][0] == "policy" for step in case["steps"]):
+            for key in ("POLICY_SRC", "PR_TITLE", "PR_BODY"):
+                field = "THALA_TESTPILOT_" + key
+                if not os.environ.get(field):
+                    return fail(case, "FailEnv", f"缺少 {field}")
         for tool in ("git", "/usr/bin/time", *case.get("tools", [])):
             if not shutil.which(tool):
                 return fail(case, "FailEnv", f"缺少 {Path(tool).name}")

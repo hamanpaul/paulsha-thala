@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 
 from .build import probe_case
+from .ci import policy, python_checks, source_tree_contract, t0, workspace
 from .closures import closures
 from .compare import compare
+from .containers import build_image, container_suite
 from .distribution import distribution
 from .inventory import summary
 from .measure import egress, measure, snapshot
@@ -14,6 +16,7 @@ from .monitor import events, status, subscriptions
 from .process import Run, check
 from .randomized import randomized
 from .release import bundle, inspect_bins
+from .root import root_suite
 
 
 def gate(run: Run, name: str) -> dict:
@@ -43,6 +46,14 @@ def regressions(run: Run, script: str, *options: str) -> dict:
 
 
 actions = {
+    "root": root_suite,
+    "docker-build": build_image,
+    "docker": container_suite,
+    "ci": workspace,
+    "python": python_checks,
+    "source-tree": source_tree_contract,
+    "t0": t0,
+    "policy": policy,
     "randomized": randomized,
     "distribution": distribution,
     "closures": closures,

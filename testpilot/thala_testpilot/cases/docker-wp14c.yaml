@@ -1,0 +1,16 @@
+id: docker-wp14c
+name: WP14c 無憑證時保留登入驗收且零 job
+tools:
+- docker
+- bash
+steps:
+- id: run
+  command:
+  - docker
+  - wp14c
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    deferred: 6

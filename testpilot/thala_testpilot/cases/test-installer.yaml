@@ -1,0 +1,17 @@
+id: test-installer
+name: 安裝替換產物回歸
+tools:
+- python3
+steps:
+- id: run
+  command:
+  - regressions
+  - docker/tests/d1_replacement_artifact_regressions.py
+  - -v
+  timeout: 1800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    python_tests: 5

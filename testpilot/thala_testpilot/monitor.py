@@ -299,7 +299,7 @@ def subscriptions(run: Run, mode: str) -> dict:
     groups = []
     for count, size in ((1, LIMIT), (24, 0), (24, LIMIT), (32, LIMIT)):
         db = run.work / f"subs-{count}-{size}" / "db"
-        db.parent.mkdir()
+        db.parent.mkdir(mode=0o700)
         shutil.copyfile(source, db)
         with closing(sqlite3.connect(db)) as conn:
             with conn:

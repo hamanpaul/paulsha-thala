@@ -1,0 +1,59 @@
+id: test-crash-points
+name: 確認正式版停用故障注入，測試版保留中止和 wire 名稱
+tools:
+- cargo
+steps:
+- id: disabled
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --release
+  - --no-default-features
+  - --lib
+  - crash_point::ci_crash_point_compiled_out_without_test_support
+  - --
+  - --exact
+  timeout: 5400
+- id: abort
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - envelope
+  - ci_crash_point_enabled_aborts_child_process
+  - --
+  - --exact
+  timeout: 5400
+- id: wire
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - envelope
+  - ci_crash_point_uses_snake_case_wire_name
+  - --
+  - --exact
+  timeout: 5400
+pass_criteria:
+- step: disabled
+  equals: &id001
+    exit_code: 0
+    passed: 1
+    failed: 0
+- step: abort
+  equals: *id001
+- step: wire
+  equals: *id001

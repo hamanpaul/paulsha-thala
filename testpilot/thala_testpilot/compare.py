@@ -87,6 +87,11 @@ def baseline(
     )
     before.target = run.target / "testpilot-base" / revision
     before.env["CARGO_TARGET_DIR"] = str(before.target)
+    if isolated:
+        # 舊版 installer 測試會從 checkout 的 target/debug 取剛建置的執行檔。
+        # 只在新複製的基準版建立連結，兩個版本的產物仍各自隔離。
+        before.target.mkdir(parents=True, exist_ok=True)
+        (repo / "target").symlink_to(before.target, target_is_directory=True)
     return before, revision
 
 

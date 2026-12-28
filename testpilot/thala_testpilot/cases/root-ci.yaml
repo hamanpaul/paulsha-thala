@@ -1,0 +1,19 @@
+id: root-ci
+name: 以容器執行 root 測試，核對CI 清單
+tools:
+- cargo
+- rustup
+- docker
+- bash
+steps:
+- id: run
+  command:
+  - root
+  - ci
+  timeout: 9000
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    passed: 61

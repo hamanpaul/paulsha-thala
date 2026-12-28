@@ -1,0 +1,17 @@
+id: test-t0
+name: 以正式候選 CLI 執行 T0 測試
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - t0
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+  at_least:
+    passed: 12

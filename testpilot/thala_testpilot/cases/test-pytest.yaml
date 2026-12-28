@@ -1,0 +1,17 @@
+id: test-pytest
+name: 工作區 Python 測試
+tools:
+- python3
+- pytest
+steps:
+- id: run
+  command:
+  - python
+  - pytest
+  timeout: 4500
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    passed: 41

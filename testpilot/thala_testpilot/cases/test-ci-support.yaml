@@ -1,0 +1,25 @@
+id: test-ci-support
+name: CI 的 daemon 測試保留所有實際等待
+tools:
+- cargo
+- python3
+steps:
+- id: run
+  command:
+  - ci
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --no-fail-fast
+  - --
+  - --format
+  - pretty
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1

@@ -1,0 +1,17 @@
+id: test-native-arch
+name: 原生架構回歸
+tools:
+- python3
+steps:
+- id: run
+  command:
+  - regressions
+  - docker/tests/test_native_arch.py
+  - -v
+  timeout: 1800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    python_tests: 3

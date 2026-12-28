@@ -1,0 +1,49 @@
+id: check-windows-gnu
+name: Windows GNU 跨平台編譯與 daemon test-support lint
+tools:
+- cargo
+steps:
+- id: check
+  command:
+  - cargo
+  - check
+  - --target
+  - x86_64-pc-windows-gnu
+  timeout: 3600
+- id: support
+  command:
+  - cargo
+  - check
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --all-targets
+  - --target
+  - x86_64-pc-windows-gnu
+  timeout: 3600
+- id: clippy
+  command:
+  - cargo
+  - clippy
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --all-targets
+  - --target
+  - x86_64-pc-windows-gnu
+  - --
+  - -D
+  - warnings
+  timeout: 3600
+pass_criteria:
+- step: check
+  equals:
+    exit_code: 0
+- step: support
+  equals:
+    exit_code: 0
+- step: clippy
+  equals:
+    exit_code: 0

@@ -83,3 +83,33 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 | `compare-egress-proxy`、`compare-egress-direct` | 分別以 512 和 128 個固定種子產生資料。四個獨立目錄平行驗證。每份資料在兩版各執行三次，驗證反向輸入、重送、錯誤摘要與資料庫累積結果 |
 
 `replies.jsonl`、`closures.jsonl` 和 `subscriptions.json` 分列各次請求或訂閱群組的量測。monitor 行程和查詢程式分開時，服務的尖峰用量來自 Linux 的 `VmHWM`。固定種子的外連比對在 `part-*/seeds.jsonl` 留下輸入摘要，遇到差異時另存兩份請求和前後的資料庫紀錄。
+
+## CI 與政策檢查
+
+`test-ci-workspace` 和 `test-ci-support` 使用工作區的平行測試入口，核對各執行檔的最後一行測試摘要。`test-pytest` 需要 PATH 中的 pytest。`test-plugin` 從安裝好的 wheel 執行，先跑上面的安裝與驗證指令。
+
+| 案例 | 驗收內容 |
+| --- | --- |
+| `check-host`、`check-windows-gnu` | 主機與 Windows GNU 跨平台編譯 |
+| `test-python-home`、`test-linux-workflow` | HOME 隔離與 workflow 的失敗處理 |
+| `test-agent-unpin`、`test-native-arch`、`test-monitor-consumer` | 各自重跑 repo 的回歸程式 |
+| `test-build-identity` | 在暫存副本檢查正例，另驗證三種錯誤都會被攔下 |
+| `test-installer`、`test-crash-points`、`test-t0` | 安裝、故障點與正式 CLI |
+| `test-wp4a2` | 以這次 Cargo 回報的執行檔跑 30 項回歸 |
+
+`check-policy` 需要與 repo 版本一致的 conventions。設定 `THALA_TESTPILOT_POLICY_SRC` 指向含有 `policy_check` 的目錄，並提供 `THALA_TESTPILOT_PR_TITLE`、`THALA_TESTPILOT_PR_BODY`，選用 `THALA_TESTPILOT_PR_LABELS` 和 `THALA_TESTPILOT_PR_BASE`。預設 base 是 `main`，head 從當前分支取得。檢查時會帶入全部五個參數。
+
+## Docker 與 root
+
+Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生報告的 `--root` 請放在 repo 外或忽略的 `target/` 下。建置正式映像時，`THALA_AGY_FILE` 可指定 agy 程式，預設從 PATH 查找。建置過程沿用 repo 既有的 Docker 入口和相依套件來源。
+
+```bash
+"$tp" --root "$out" ./testpilot --case build-image-ci-release --case build-image-ci-test --case build-image-prod
+"$tp" --root "$out" ./testpilot --case docker-images --case docker-wp9
+"$tp" --root "$out" ./testpilot --case root-ci --case root-layout --case root-rc --case root-more
+```
+
+- 依 Git 來源樹產生三個本機標籤。已有同一標籤時，驗證來源、類型與七個檔案並回報 `built: false`。首次建置 prod 時也驗證替換安裝程式的來源與 SHA-256。映像會保留供後續測試使用。
+- 可以用 `THALA_IMAGE_CI_RELEASE`、`THALA_IMAGE_CI_TEST`、`THALA_IMAGE_PROD` 指定既有映像。來源樹或類型不符會失敗。`docker-images` 比對 prod 和 ci-release 的七個檔案，並以 `--include-ignored` 執行兩個容器測試目標。
+- `docker-wp4a1`、`docker-wp8`、`docker-wp9`、`docker-wp14`、`docker-wp14b` 和 `docker-wp14c` 沿用原本的驗收腳本和結束碼。WP14 的磁碟門檻不變。WP14c 只測無憑證的處理，核對六項延後、沒有送出 job、清理與輸出掃描成功。延後的登入案例不算通過。
+- root 案例使用暫存容器和唯讀掛載，網路關閉。從這次 Cargo 的 JSON 取得測試檔。`root-ci` 取用 workflow 裡列舉和執行測試的同一段腳本。`root-layout` 逐一執行其他目標的 worktree 權限測試。`root-rc` 從發版腳本讀取容器清單。`root-more` 補跑 core、monitor、權限和發版的額外案例。失敗時 `logs` 指向該批的完整輸出。

@@ -1,0 +1,16 @@
+id: docker-wp14
+name: WP14 正式環境的 29 項驗收
+tools:
+- docker
+- bash
+steps:
+- id: run
+  command:
+  - docker
+  - wp14
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    wp14_passed: 29

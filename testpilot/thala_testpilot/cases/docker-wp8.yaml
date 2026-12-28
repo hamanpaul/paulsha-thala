@@ -1,0 +1,17 @@
+id: docker-wp8
+name: WP8 root 與非 root 執行及 WP4a-1
+tools:
+- docker
+- bash
+steps:
+- id: run
+  command:
+  - docker
+  - wp8
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    root_passed: 27
+    wp4a1_passed: 26

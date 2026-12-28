@@ -1,0 +1,19 @@
+id: root-more
+name: 以容器執行 root 測試，核對core、monitor、權限與發版
+tools:
+- cargo
+- rustup
+- docker
+- bash
+steps:
+- id: run
+  command:
+  - root
+  - more
+  timeout: 9000
+pass_criteria:
+- step: run
+  equals:
+    failed_batches: 0
+  at_least:
+    passed: 10

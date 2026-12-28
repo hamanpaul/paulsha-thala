@@ -1,0 +1,14 @@
+id: test-linux-workflow
+name: 檢查 Linux workflow 的失敗處理
+tools:
+- python3
+steps:
+- id: run
+  command:
+  - python
+  - workflow
+  timeout: 4500
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0

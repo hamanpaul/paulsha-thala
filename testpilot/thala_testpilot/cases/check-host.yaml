@@ -1,0 +1,43 @@
+id: check-host
+name: 原生格式、Clippy 和 daemon test-support lint
+tools:
+- cargo
+steps:
+- id: fmt
+  command:
+  - cargo
+  - fmt
+  - --check
+  timeout: 3600
+- id: clippy
+  command:
+  - cargo
+  - clippy
+  - --all-targets
+  - --
+  - -D
+  - warnings
+  timeout: 3600
+- id: support
+  command:
+  - cargo
+  - clippy
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --all-targets
+  - --
+  - -D
+  - warnings
+  timeout: 3600
+pass_criteria:
+- step: fmt
+  equals:
+    exit_code: 0
+- step: clippy
+  equals:
+    exit_code: 0
+- step: support
+  equals:
+    exit_code: 0

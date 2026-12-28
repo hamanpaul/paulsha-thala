@@ -1,0 +1,16 @@
+id: docker-wp4a1
+name: WP4a-1 容器環境與權限
+tools:
+- docker
+- bash
+steps:
+- id: run
+  command:
+  - docker
+  - wp4a1
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    wp4a1_passed: 26

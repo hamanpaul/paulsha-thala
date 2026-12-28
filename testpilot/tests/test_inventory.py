@@ -49,6 +49,10 @@ class BaselineTests(unittest.TestCase):
             isolated, _ = baseline(other, isolated=True)
             self.assertNotEqual(isolated.root, before.root)
             self.assertTrue(isolated.root.is_relative_to(other.work))
+            self.assertTrue((isolated.root / "target").samefile(isolated.target))
+            self.assertFalse((before.root / "target").exists())
+            self.assertNotEqual(isolated.target, other.target)
+            self.assertFalse((other.root / "target").is_symlink())
             original = (before.root / "state").read_text()
             (before.root / "state").write_text("modified")
             with self.assertRaises(CheckFailed):

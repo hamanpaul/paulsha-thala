@@ -29,6 +29,11 @@ atexit.register(_lifetime.close)
 EXAMPLE = Path("crates/thala-daemon/examples/measure.rs")
 
 
+def checkout(run: Run, repo: Path, revision: str) -> None:
+    run.run("git", "clone", "--shared", "--quiet", "--no-checkout", run.root, repo)
+    run.run("git", "checkout", "--quiet", "--detach", revision, cwd=repo)
+
+
 def baseline(
     run: Run, *, isolated: bool = False, example: bool = False
 ) -> tuple[Run, str]:
@@ -56,8 +61,7 @@ def baseline(
             )
         )
         repo = place / "baseline"
-        run.run("git", "clone", "--shared", "--quiet", "--no-checkout", run.root, repo)
-        run.run("git", "checkout", "--quiet", "--detach", revision, cwd=repo)
+        checkout(run, repo, revision)
         if example:
             # 舊版本尚無量測範例。只在暫存目錄補入同一份程式碼。
             path = repo / EXAMPLE

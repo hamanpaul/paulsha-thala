@@ -142,6 +142,30 @@ class ExtendedTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(CheckFailed):
                 functions(invalid, "example")
 
+    def test_worker_history_requires_matching_rounds_and_notices(self):
+        from thala_testpilot.process import CheckFailed
+        from thala_testpilot.shadow import worker_samples
+
+        rows = [f"TPWORK active {index} 123 0" for index in range(1, 4)]
+        passed = "test result: ok. 1 passed; 0 failed; 0 ignored;"
+        output = "\n".join([*rows, passed])
+        checks = {}
+        self.assertEqual(len(worker_samples("baseline", "active", output, checks)), 3)
+        observed = worker_samples(
+            "candidate", "active", output.replace("123", "31"), checks
+        )
+        self.assertEqual([r["ns"] for r in observed], [31, 31, 31])
+        for invalid in (
+            output.replace(passed, ""),
+            output.replace(rows[0], ""),
+            output.replace(rows[0], rows[1]),
+            output.replace("active", "removed"),
+            output.replace("123 0", "123 1"),
+            output.replace("123 0", "0 0"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(CheckFailed):
+                worker_samples("candidate", "active", invalid, checks)
+
     def test_smaps_only_counts_rss(self):
         from thala_testpilot.footprint import mappings
 

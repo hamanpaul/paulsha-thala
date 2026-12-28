@@ -51,6 +51,9 @@ out="$PWD/target/testpilot"
 | 探針本地埠的繼承和釋放 | `test-probe-inheritance` |
 | doctor 寫檔與 gate 歷史 | `test-envelope`、`compare-doctor-output`、`compare-gate-records` |
 | 歷史 job、重啟與 watch 取樣 | `compare-prior-jobs`、`compare-restart-report`、`compare-report-samples` |
+| 報表附錄、job、摘要文字與長篇內容 | `compare-report-gates`、`test-report-jobs`、`compare-digest-text`、`compare-claim-definitions` |
+| 派送輸入、帳本查詢與 worker 歷史 | `compare-dispatch-inputs`、`probe-ledger-joins`、`compare-worker-history` |
+| 七個執行檔的相依套件建置設定 | `compare-profiles-libraries` |
 | job 輸入、用量與子 claim 帳本 | `compare-job-inputs`、`compare-trial-usage`、`compare-subtree-budgets` |
 | 試跑與對照樣本的用量 | `compare-envelope-usage`、`compare-control-usage` |
 | 代理、shadow 提交與摘要 | `compare-proxy-lookup`、`compare-shadow-commit`、`compare-write-json` |
@@ -91,6 +94,11 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 ### 報表、用量與寫入
 
 - `compare-prior-jobs` 比對 2,048 組不同順序與重複鍵的下一步。`compare-restart-report` 比對 32,768 組重啟、接手與重試條件，另以 8 種 SQLite 歷史量測讀取和計數，以 4 種工作量測 job 建立到計數的時間。`compare-report-samples` 比對 322 種 watch 檔案輸入，涵蓋換行、UTF-8 損壞與檔案缺失。
+- `compare-report-gates` 在 504 組正常及損壞的 job、gate 資料核對附錄內容，獨立保留局部欄位的讀取錯誤。`test-report-jobs` 執行 daemon 既有的報表單元與整合測試。
+- `compare-digest-text` 核對 8,832 組摘要，分別量測讀、寫、跳脫字元與首尾錯誤。`compare-claim-definitions` 核對 spec 和 plan 直至 8 MiB，分開記錄實際經過時間、CPU 及峰值 RSS。
+- `compare-dispatch-inputs` 核對 688 組帳本、預留和錯誤順序。`probe-ledger-joins` 對 13 種資料分布比較原查詢和五種候選查詢，保存執行計畫，核對九欄內容及列序。後者只在暫存資料庫測試不同 SQL。
+- `compare-worker-history` 在兩個暫存 checkout 的同一個測試模組附加相同的量測函式，核對原檔與其他追蹤檔案，執行指定的單一測試。四種歷史長度各新增 11 次，另以 512 筆資料比較保留或移除 provider 後重讀三次的成本。檢查通知數、呼叫次數與輸入、結果、呼叫三表筆數。
+- `compare-profiles-libraries` 比較預設、指定套件及相依套件以 z 最小化大小的設定。核對 21 個執行檔、CLI 及兩組外連輸出，記錄 36 筆時間、CPU 和峰值 RSS。
 - `compare-job-inputs`、`compare-trial-usage` 分別比對 2,048 組 job 輸入、4,000 組單筆與分組用量。兩案都記錄實際經過時間和執行緒 CPU 時間。`compare-subtree-budgets` 核對 2,060 組子 claim 的 budget、帳本、文字編碼與錯誤順序。
 - `compare-envelope-usage` 比對 6,000 組試跑輸入和 58,524 次費率。`compare-control-usage` 比對 6,000 組、42,215 筆對照樣本，沿用測試的 freeze 和預留資料。基準版以估算副本計量，呈現估計標記時仍讀原樣本。
 - `compare-proxy-lookup` 交錯驗證唯一、重複、損壞事件、時間窗及等待期限，22 次無命中的 TransportError 都要實等至少 1 秒。`compare-shadow-commit` 透過 rusqlite 的 profile 回呼量測 BEGIN 完成到 COMMIT 完成的時間，同時記錄完整寫入時間。`compare-write-json` 在同一行程內比對分開與合併產生 JSON 及摘要的結果。

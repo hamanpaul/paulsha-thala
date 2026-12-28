@@ -1,0 +1,17 @@
+id: compare-worker-history
+name: 核對判斷輸入、結果和呼叫筆數，量測新增與重讀歷史的時間
+tools:
+- cargo
+- git
+- taskset
+steps:
+- id: run
+  command:
+  - worker-history
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    checks: 50
+    samples: 100
+    workloads: 6

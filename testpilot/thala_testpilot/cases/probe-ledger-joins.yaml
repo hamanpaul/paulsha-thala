@@ -1,0 +1,18 @@
+id: probe-ledger-joins
+name: 核對六種帳本查詢的九欄內容、順序與查詢計畫
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - ledger-joins
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    workloads: 13
+    plans: 78
+    samples: 624
+    columns: 9

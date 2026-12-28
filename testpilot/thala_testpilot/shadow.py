@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 
-from .build import PROBES, compile_probe, digest, release
-from .compare import baseline
+from .build import PROBES, compile_probe, digest, executable, release
+from .compare import baseline, checkout
 from .domain import functions
 from .process import Run, check
 from .timings import record
@@ -172,3 +173,106 @@ def write_json(run: Run) -> dict:
             }
         )
     return {"cpu": int(cpu), "checks": 3, **record(run, rows)}
+
+
+def worker_history(run: Run) -> dict:
+    before, rev = baseline(run, isolated=True)
+    candidate = run.run("git", "rev-parse", "HEAD").text().strip()
+    other = run.work / "candidate"
+    checkout(run, other, candidate)
+    source = "crates/thala-daemon/tests/m5_wp14/core_loop_tests.rs"
+    probe = PROBES / "worker_history.rs"
+    extra = b"\n" + probe.read_bytes()
+    tools = []
+    # worker_tick 只對 crate 內部可見。兩版均在私有副本追加同一個測試，
+    # 核對測試的原始部分與其他受版本控制的檔案完全未變。
+    for name, ctx, repo, sha in (
+        ("baseline", before, before.root, rev),
+        ("candidate", run, other, candidate),
+    ):
+        original = ctx.run(
+            "git", "show", f"{sha}:{source}", cwd=repo
+        ).stdout.read_bytes()
+        file = repo / source
+        check(
+            not file.is_symlink() and file.read_bytes() == original,
+            "worker 原有測試有差異",
+        )
+        file.write_bytes(original + extra)
+        build = ctx.run(
+            "cargo",
+            "test",
+            "--locked",
+            "--no-run",
+            "--lib",
+            "-p",
+            "thala-daemon",
+            "--features",
+            "test-support",
+            "--message-format=json-render-diagnostics",
+            cwd=repo,
+            env={"CARGO_TARGET_DIR": str(run.target / "testpilot-worker" / sha)},
+        )
+        check(file.read_bytes() == original + extra, "worker 量測內容有差異")
+        ctx.run(
+            "git", "diff", "--quiet", sha, "--", ".", ":(exclude)" + source, cwd=repo
+        )
+        tools.append((name, ctx, repo, executable(build, "thala_daemon")))
+
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    checks = {}
+    for ix, mode in enumerate(("append", "active", "removed")):
+        for name, ctx, repo, tool in tools[::-1] if ix % 2 else tools:
+            result = ctx.run(
+                "taskset",
+                "-c",
+                cpu,
+                tool,
+                "--exact",
+                "core_loop::m5_wp14_tests::testpilot_worker_history",
+                "--nocapture",
+                env={"THALA_TESTPILOT_WORKER_HISTORY": mode},
+                cwd=repo,
+            )
+            rows.extend(worker_samples(name, mode, result.text(), checks))
+    return {
+        "baseline": rev,
+        "cpu": int(cpu),
+        "probe_sha256": digest(probe),
+        "checks": len(checks),
+        **record(run, rows),
+    }
+
+
+def worker_samples(name: str, mode: str, output: str, checks: dict) -> list[dict]:
+    rows = []
+    check(
+        "test result: ok. 1 passed; 0 failed;" in output,
+        "worker 量測未執行",
+    )
+    expected = (
+        {(f"append-{n}", i) for n in (32, 256, 1024, 4096) for i in range(1, 12)}
+        if mode == "append"
+        else {(mode, i) for i in range(1, 4)}
+    )
+    for key, index, ns, notices in re.findall(
+        r"TPWORK (\S+) (\d+) (\d+) (\d+)", output
+    ):
+        k = (key, int(index))
+        check(
+            k in expected and int(ns) > 0 and checks.setdefault(k, notices) == notices,
+            "worker 結果或輪次不符",
+        )
+        expected.remove(k)
+        rows.append(
+            {
+                "workload": key,
+                "round": int(index),
+                "version": name,
+                "ns": int(ns),
+                "notices": int(notices),
+            }
+        )
+    check(not expected, "worker 量測不完整")
+    return rows

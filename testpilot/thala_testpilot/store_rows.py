@@ -507,3 +507,75 @@ def proxy_events(conn, size, rowspec):
                 size + i + 1,
             ),
         )
+
+
+def ledger_joins(run: Run) -> dict:
+    source = (run.root / "crates/thala-store/src/facts.rs").read_text()
+    query = extract(
+        source,
+        r'"(SELECT entry_id, budget_id, reservation_id, kind, amount, job_id, attempt, settlement_key, seq FROM \([^"]+ORDER BY seq, entry_id)"',
+        "帳本與 hold 合併查詢",
+    )
+    lookup = "SELECT budget_id FROM budgets WHERE claim_id = ?1 OR scope = 'api'"
+    selected = f"WITH selected AS MATERIALIZED ({lookup}) {query}"
+    parts = [query]
+    variant = query
+    for table in ("l", "h"):
+        match = f"JOIN budgets b ON b.budget_id = {table}.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api'"
+        check(query.count(match) == 1, "帳本的查詢形式已改變")
+        variant = variant.replace(match, f"WHERE {table}.budget_id IN ({lookup})")
+        selected = selected.replace(
+            match, f"JOIN selected b ON b.budget_id = {table}.budget_id"
+        )
+        parts.append(variant)
+    parts.append(selected)
+    # 比較先篩選與逐列比對。小帳本避免預先掃描大量 budget。
+    ledger = "JOIN budgets b ON b.budget_id = l.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api'"
+    test = "CASE WHEN (SELECT count(*) FROM budget_ledger) < 64 THEN 1 WHEN (SELECT count(*) FROM budgets) < 4 THEN 1 ELSE (SELECT count(*) FROM budget_ledger) < (SELECT count(*) FROM budgets) END"
+    parts.append(
+        query.replace(
+            ledger,
+            f"JOIN budgets b ON b.budget_id=l.budget_id WHERE (b.claim_id=?1 OR b.scope='api') AND ({test} OR l.budget_id IN ({lookup}))",
+        )
+    )
+    parts.append(
+        query.replace(
+            ledger,
+            f"WHERE CASE WHEN {test} THEN EXISTS(SELECT 1 FROM budgets b WHERE b.budget_id=l.budget_id AND (b.claim_id=?1 OR b.scope='api')) ELSE l.budget_id IN ({lookup}) END",
+        )
+    )
+    support = "\n".join(
+        (
+            functions((PROBES / "job_rows.rs").read_text(), "seed"),
+            (PROBES / "cpu.rs").read_text(),
+            f"const SQL: [&str; {len(parts)}] = " + json.dumps(parts) + ";",
+        )
+    )
+    tool = compile_probe(run, "ledger_joins", support=support)
+    cpu = str(min(os.sched_getaffinity(0)))
+    result = run.run("taskset", "-c", cpu, tool)
+    rows = [json.loads(line) for line in result.text().splitlines()]
+    plans = [json.loads(line) for line in result.stderr.read_text().splitlines()]
+    groups = {r["workload"] for r in rows}
+    keys = {(key, i) for key in groups for i in range(len(parts))}
+    check(
+        {(r["workload"], r["variant"]) for r in plans} == keys
+        and all(r["plan"] for r in plans),
+        "缺少帳本查詢計畫",
+    )
+    check(
+        {(r["workload"], r["variant"], r["round"]) for r in rows}
+        == {(*k, j) for k in keys for j in range(1, 9)}
+        and all(r["ns"] > 0 and r["cpu_ns"] > 0 for r in rows),
+        "缺少帳本查詢量測",
+    )
+    (run.out / "ledger-joins.json").write_text(
+        json.dumps({"sql": parts, "plans": plans, "samples": rows}, indent=2) + "\n"
+    )
+    return {
+        "cpu": int(cpu),
+        "workloads": len(groups),
+        "plans": len(plans),
+        "samples": len(rows),
+        "columns": 9,
+    }

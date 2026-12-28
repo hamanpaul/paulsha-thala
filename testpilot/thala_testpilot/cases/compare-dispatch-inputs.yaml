@@ -1,0 +1,18 @@
+id: compare-dispatch-inputs
+name: 核對派工的帳本、訂閱預留、觸發器與無效欄位的錯誤優先順序
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - dispatch_inputs
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 688
+    workloads: 16
+    samples: 128

@@ -665,7 +665,7 @@ pub(crate) fn snapshot_tags(snapshot: SnapshotKind) -> (&'static str, &'static s
 }
 
 // 正常讀取直接借用 SQLite 的 UTF-8 資料。型別或編碼有誤時保留 rusqlite 的原錯誤。
-fn text_column<'a>(row: &'a Row<'_>, column: usize) -> rusqlite::Result<Cow<'a, str>> {
+pub(crate) fn text_column<'a>(row: &'a Row<'_>, column: usize) -> rusqlite::Result<Cow<'a, str>> {
     match row.get_ref(column)?.as_str() {
         Ok(text) => Ok(Cow::Borrowed(text)),
         Err(_) => row.get::<_, String>(column).map(Cow::Owned),

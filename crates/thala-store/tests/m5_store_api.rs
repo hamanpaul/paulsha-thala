@@ -2172,6 +2172,58 @@ fn shadow_writes_assign_returned_ids_and_reject_negative_sequences_before_commit
 }
 
 #[test]
+fn shadow_result_checks_column_types_before_tags_and_json() {
+    use thala_domain::judgment::JudgmentReply;
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
+
+    let (conn, facts, _) = seeded_m3(2);
+    let input = shadow_input(&facts.claim.id, 0, serde_json::json!("haiku"));
+    let saved = write::record_shadow_input(&conn, &input).unwrap().unwrap();
+    let call = provider_call(&saved.id, 0, JudgmentCallOutcomeKind::Expired);
+    let result = thala_domain::capability::ShadowResultRecord {
+        shadow: saved.id,
+        provider_id: call.provider_id.clone(),
+        final_call: String::new(),
+        requested: qualification(),
+        reply: JudgmentReply::Unavailable,
+        agrees: None,
+        evaluated_unix: 200,
+        recorded_seq: Seq(0),
+    };
+    let record = || write::record_judgment_shadow_result(&conn, &call, &result);
+    let seq = facts_seq(&conn);
+    conn.execute_batch(
+        "CREATE TEMP TABLE judgment_shadow_inputs AS
+            SELECT shadow_id, 'bad_point' AS point, x'FF' AS actual_json
+            FROM main.judgment_shadow_inputs;",
+    )
+    .unwrap();
+    assert!(matches!(
+        record(),
+        Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(
+            1,
+            _,
+            _
+        )))
+    ));
+    conn.execute_batch("UPDATE temp.judgment_shadow_inputs SET actual_json = '{';")
+        .unwrap();
+    assert!(
+        matches!(record(), Err(StoreError::Json(error)) if error.to_string().contains("bad_point"))
+    );
+    conn.execute_batch("UPDATE temp.judgment_shadow_inputs SET point = 'agent_model_selection';")
+        .unwrap();
+    assert!(matches!(record(), Err(StoreError::Json(error)) if error.is_eof()));
+    assert_eq!(facts_seq(&conn), seq);
+    assert!(facts::load_judgment_provider_calls(&conn)
+        .unwrap()
+        .is_empty());
+    conn.execute_batch("DROP TABLE temp.judgment_shadow_inputs;")
+        .unwrap();
+    record().unwrap();
+}
+
+#[test]
 fn shadow_input_scans_keep_order_limit_and_column_error_priority() {
     let (conn, facts, _) = seeded_m3(2);
     let expected: Vec<_> = (0..2)

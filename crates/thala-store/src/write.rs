@@ -1822,6 +1822,10 @@ impl_json_value!(
     Vec<(String, Digest)>,
     thala_domain::budget::LedgerKind,
     thala_domain::judgment::JudgmentPoint,
+    thala_domain::judgment_provider::JudgmentProviderKind,
+    thala_domain::judgment_provider::JudgmentCallOutcomeKind,
+    thala_domain::judgment_provider::JudgmentCallDeferralReason,
+    thala_domain::judgment_provider::JudgmentProxyRefusalReason,
     DecisionOrigin,
     BTreeSet<thala_domain::candidate::Surface>,
     BTreeSet<String>,
@@ -9821,10 +9825,10 @@ fn insert_judgment_provider_call_tx(
         params![
             call_id,
             record.provider_id,
-            enum_tag(&serde_json::to_value(record.kind)?)?,
+            enum_tag(&record.kind)?,
             record.shadow,
             record.attempt,
-            enum_tag(&serde_json::to_value(record.outcome)?)?,
+            enum_tag(&record.outcome)?,
             record.http_status,
             sqlite_units(record.started_unix_ms, "started_unix_ms")?,
             sqlite_units(record.finished_unix_ms, "finished_unix_ms")?,
@@ -9836,10 +9840,7 @@ fn insert_judgment_provider_call_tx(
             record.output_tokens.map(|value| sqlite_units(value, "output_tokens")).transpose()?,
             sqlite_units(record.cost_micros, "cost_micros")?,
             record.cost_estimated,
-            record
-                .deferral
-                .map(|value| serde_json::to_value(value).map_err(StoreError::from).and_then(|value| enum_tag(&value)))
-                .transpose()?,
+            record.deferral.as_ref().map(enum_tag).transpose()?,
             seq,
         ],
     )?;
@@ -9917,11 +9918,7 @@ pub fn record_judgment_proxy_event(
                 record.peer_addr,
                 record.peer_uid,
                 record.target,
-                record
-                    .refusal
-                    .as_ref()
-                    .map(|value| serde_json::to_value(value).map_err(StoreError::from).and_then(|value| enum_tag(&value)))
-                    .transpose()?,
+                record.refusal.as_ref().map(enum_tag).transpose()?,
                 record.upstream_local_addr,
                 record.upstream_remote_addr,
                 sqlite_units(record.opened_unix_ms, "opened_unix_ms")?,
@@ -9986,14 +9983,19 @@ pub fn record_judgment_shadow_result(
     let requested = json(&result.requested);
     let (call_id, call_seq, agrees, recorded_seq) = immediate(connection, |tx| {
         let (call_id, call_seq) = insert_judgment_provider_call_tx(tx, call)?;
-        let (point, actual): (String, String) = tx
-            .prepare_cached(
+        let (point, actual) = {
+            let mut stmt = tx.prepare_cached(
                 "SELECT point, actual_json FROM judgment_shadow_inputs WHERE shadow_id = ?1",
-            )?
-            .query_row([&result.shadow], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let point: thala_domain::judgment::JudgmentPoint =
-            serde_json::from_value(serde_json::Value::String(point))?;
-        let actual: serde_json::Value = serde_json::from_str(&actual)?;
+            )?;
+            let mut rows = stmt.query([&result.shadow])?;
+            let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let point = row.get(0)?;
+            let actual = crate::facts::text_column(row, 1)?;
+            (
+                serde_json::from_value(serde_json::Value::String(point))?,
+                serde_json::from_str(&actual)?,
+            )
+        };
         let (answer, agrees) = match answer {
             Some((value, encoded)) => (
                 Some(encoded?),

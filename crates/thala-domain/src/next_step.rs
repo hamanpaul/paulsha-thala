@@ -2819,7 +2819,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         }
     }
     // 後續依操作編號二分搜尋尚未完成的 git 操作。
-    pending_git_ops.sort();
+    pending_git_ops.sort_unstable();
 
     let current_source = current_source_for(facts, &contract_violation_jobs);
     let active_ship = current_source.as_ref().and_then(|source| {
@@ -2919,7 +2919,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         })
         .map(|job| job.r#ref.clone())
         .collect::<Vec<_>>();
-    running_current.sort();
+    running_current.sort_unstable();
 
     let mut children_terminal = BTreeMap::new();
     for child in &facts.children {
@@ -3078,7 +3078,7 @@ pub(crate) fn check_definitions(
     if facts.workflow.validate().is_err() || facts.workflow.identity() != facts.claim.workflow {
         problems.push(DefinitionProblem::WorkflowMismatch);
     }
-    problems.sort_by_key(definition_problem_order);
+    problems.sort_unstable_by_key(definition_problem_order);
     problems.dedup();
     DefinitionStatus {
         ok: problems.is_empty(),
@@ -4079,7 +4079,7 @@ pub(crate) fn comparison_schedule_state(
     BTreeSet<CandidateId>,
 ) {
     let mut ids: Vec<_> = candidates.iter().map(|candidate| &candidate.id).collect();
-    ids.sort();
+    ids.sort_unstable();
     // 進度只需完成數。循環賽仍須計入第一個缺漏之後的比較，淘汰賽則在缺漏處停止。
     let mut done = 0;
     let mut by_pair = comparison_evidence(facts);
@@ -6568,7 +6568,7 @@ fn produce(
             }
         })
         .collect::<Vec<_>>();
-    missing_snapshots.sort();
+    missing_snapshots.sort_unstable();
     missing_snapshots.dedup();
     actions.extend(
         missing_snapshots
@@ -7408,31 +7408,50 @@ fn spawned_child_mapping(
 /// r7c (m5-owner-64): names whose spawned child output the parent's integrator explicitly
 /// consumes and whose acceptance criterion is mapped to that child.
 fn spawned_integrator_child_names(facts: &ClaimFacts, plan: &Plan) -> Option<Vec<ChildName>> {
+    // 兩邊各走一次。相同名稱可對應多條驗收標準，但每個子 claim 只列一次。
+    fn intersect(names: &mut Vec<&ChildName>, mut allowed: Vec<&ChildName>) {
+        allowed.sort_unstable();
+        let mut remaining = allowed.into_iter().peekable();
+        names.retain(|name| {
+            while remaining.next_if(|item| item < name).is_some() {}
+            remaining.peek() == Some(name)
+        });
+    }
+
+    if facts.child_spawns.is_empty() || plan.acceptance_mapping.is_empty() {
+        return None;
+    }
     let stage = integrator_stage(facts, plan)?;
-    let declared = stage
+    let mut names = stage
         .inputs
         .iter()
         .filter_map(|input| match input {
             StageInput::ChildOutput(name) => Some(name),
             _ => None,
         })
-        .collect::<BTreeSet<_>>();
-    let mut names = plan
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return None;
+    }
+    names.sort_unstable();
+    names.dedup();
+    let mapped = plan
         .acceptance_mapping
         .values()
         .filter_map(|producer| match producer {
-            AcceptanceProducer::ChildClaim(name)
-                if declared.contains(name)
-                    && facts.child_spawns.iter().any(|spawn| &spawn.name == name) =>
-            {
-                Some(name.clone())
-            }
+            AcceptanceProducer::ChildClaim(name) => Some(name),
             _ => None,
         })
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-    (!names.is_empty()).then_some(names)
+        .collect();
+    intersect(&mut names, mapped);
+    if names.is_empty() {
+        return None;
+    }
+    intersect(
+        &mut names,
+        facts.child_spawns.iter().map(|spawn| &spawn.name).collect(),
+    );
+    (!names.is_empty()).then(|| names.into_iter().cloned().collect())
 }
 
 /// Return true only when every applicable child output occurs in the current source lineage.
@@ -16224,6 +16243,38 @@ mod wp5_domain_rule_tests {
             }
         }
         (facts, git)
+    }
+
+    #[test]
+    fn integrator_names_require_mapping_declaration_and_spawn_once() {
+        let (mut facts, _) = wp16_parent_with_child_output(0, false);
+        let research = ChildName::from("research");
+        let analysis = ChildName::from("analysis");
+        let mut plan = facts.plan.clone().unwrap();
+        plan.acceptance_mapping.insert(
+            AcceptanceCriterionId::from("other"),
+            AcceptanceProducer::ChildClaim(research.clone()),
+        );
+        facts.child_spawns.push(facts.child_spawns[0].clone());
+        let names = spawned_integrator_child_names;
+        assert_eq!(
+            names(&facts, &plan),
+            Some(vec![analysis.clone(), research.clone()])
+        );
+        facts.child_spawns.retain(|spawn| spawn.name == research);
+        assert_eq!(names(&facts, &plan), Some(vec![research.clone()]));
+        let undeclared = StageInput::ChildOutput(research);
+        for stage in &mut plan.stages {
+            stage.inputs.retain(|input| input != &undeclared);
+        }
+        assert_eq!(names(&facts, &plan), None);
+        facts.child_spawns.push(wp16_spawn_record(
+            &facts.claim.id,
+            &ClaimId::from("unused"),
+            "analysis",
+        ));
+        plan.acceptance_mapping.clear();
+        assert_eq!(names(&facts, &plan), None);
     }
 
     #[test]

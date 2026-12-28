@@ -1,0 +1,16 @@
+id: compare-child-names
+name: 以 child claim、驗收標準及 stage 核對順序、重複與交集
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - next-steps
+  - child_names
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 4096
+    workloads: 9

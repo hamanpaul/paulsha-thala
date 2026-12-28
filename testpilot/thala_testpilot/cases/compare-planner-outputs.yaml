@@ -1,0 +1,18 @@
+id: compare-planner-outputs
+name: 核對 planner 的全部輸出、最新結果、stage 與 reviewer 證據
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - plans
+  - planner_outputs
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 4096
+    samples: 96
+    workloads: 12

@@ -1,0 +1,24 @@
+id: test-report-evidence
+name: 比對報表樣式跨分段、短讀取與命中後的讀取失敗
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - 'cli_m5::report::output::tests::'
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 2

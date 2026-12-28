@@ -291,3 +291,78 @@ def dispatch_cache(run: Run) -> dict:
                         }
                     )
     return {"baseline": rev, "cpu": int(cpu), **record(run, rows)}
+
+
+def snapshot_filters(run: Run) -> dict:
+    tool = compile_probe(run, "snapshot_filters")
+    original = run.work / "seed.db"
+    create_snapshots(run, compile_probe(run, "snapshots"), original, "30000")
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    checks = 0
+    for isolated in (False, True):
+        db = run.work / ("some.db" if isolated else "none.db")
+        shutil.copyfile(original, db)
+        with closing(sqlite3.connect(db)) as conn, conn:
+            if isolated:
+                conn.execute("""INSERT INTO isolated_snapshots
+                    SELECT snapshot_id,'test',observed_seq FROM snapshots WHERE observed_seq%17=0""")
+            skip = conn.execute("SELECT count(*) FROM isolated_snapshots").fetchone()[0]
+            check(bool(skip) == isolated, "隔離資料不符")
+            counts = [
+                conn.execute(
+                    "SELECT count(*) FROM snapshots WHERE NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id=snapshots.snapshot_id)"
+                    + clause
+                ).fetchone()[0]
+                for clause in ("", " AND kind='quota'", " AND kind='agent_capability'")
+            ]
+            check(counts[0] >= 28000 and min(counts[1:]) > 0, "觀測筆數不符")
+        expected = {}
+        for index in (False, True):
+            if index:
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.executescript("""
+                        CREATE INDEX snapshot_order ON snapshots(observed_seq,snapshot_id);
+                        CREATE INDEX snapshot_kind_order ON snapshots(kind,observed_seq,snapshot_id);""")
+            for variant in ("current", "join", "empty", "inverse"):
+                for mode in ("ids", "body"):
+                    sample = run.run("taskset", "-c", cpu, tool, db, variant, mode, "3")
+                    values = []
+                    for line in sample.text().splitlines():
+                        slot, n, sha, ns = line.split()
+                        check(
+                            int(n) == counts[int(slot)] and int(ns) > 0,
+                            "觀測列數或時間不符",
+                        )
+                        values.append(
+                            {
+                                "slot": int(slot),
+                                "count": int(n),
+                                "sha256": sha,
+                                "ns": int(ns),
+                            }
+                        )
+                    check(
+                        [row["slot"] for row in values]
+                        == ([0, 1, 2] if mode == "ids" else [1, 2]),
+                        "掃描項目不完整",
+                    )
+                    hashes = [row["sha256"] for row in values]
+                    check(
+                        hashes == expected.setdefault(mode, hashes),
+                        "隔離篩選或索引影響了輸出順序或內容",
+                    )
+                    checks += len(hashes)
+                    rows.append(
+                        {
+                            "indexed": index,
+                            "isolated": skip,
+                            "variant": variant,
+                            "mode": mode,
+                            "bytes": db.stat().st_size,
+                            "queries": values,
+                            **sample.metrics(),
+                        }
+                    )
+    (run.out / "scans.json").write_text(json.dumps(rows, indent=2) + "\n")
+    return {"checks": checks, "samples": len(rows), "cpu": int(cpu)}

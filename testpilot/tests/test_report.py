@@ -168,6 +168,13 @@ class ReportTests(unittest.TestCase):
             list(sample_pairs(case, rows, m)),
             [(case + "/rare", "read_ns", 31, 7), (case + "/rare", "ns", 32, 8)],
         )
+        self.assertEqual(
+            list(sample_pairs("compare-doctor-witness", rows, m)),
+            [
+                (name.replace(case, "compare-doctor-witness"), kind, a, b)
+                for name, kind, a, b in sample_pairs(case, rows, m)
+            ],
+        )
         for key, value in [
             ("sha256", "changed"),
             ("entries", 2),

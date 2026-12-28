@@ -42,6 +42,11 @@ out="$PWD/target/testpilot"
 | LLVM 重複指令、daemon 測試建置 | `compare-profiles-outline`、`compare-test-profiles` |
 | provider 冷卻與 gate 失敗記錄 | `compare-provider-deadlines`、`compare-gate-findings`、`compare-gate-streams` |
 | doctor、隔離證據與歷史報表 | `test-isolation`、`measure-doctor-merge`、`compare-doctor-cycle`、`compare-report-history` |
+| planner 輸出、子 claim、candidate 參照、finding | `compare-planner-outputs`、`compare-child-names`、`compare-candidate-references`、`compare-finding-order` |
+| 介入紀錄、worktree 與 doctor | `test-interventions`、`compare-doctor-witness` |
+| 安裝交接檔、報表檔與分段檢查 | `compare-installer-files`、`compare-evidence-files`、`test-report-evidence` |
+| job result 欄位與隔離的 snapshot | `compare-job-results`、`probe-snapshot-filters` |
+| 探針本地埠的繼承和釋放 | `test-probe-inheritance` |
 | 解析 Dockerfile 中的 npm 相依套件與驗證安裝 | `check-harness-dependencies`、`test-locked-install` |
 | 整合測試用的七個執行檔 | `measure-test-binaries` |
 
@@ -64,6 +69,12 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 - `compare-doctor-cycle` 使用七組外連記錄，包含一百萬筆正常記錄、稀疏告警、重複告警、只有最後兩筆重複與最後一筆資料損壞。原版、只換讀取路徑、兩部分都更新的版本依六種次序交錯執行。三者的 `daemon-doctor.json` 必須逐位元組相同。`samples.json` 中的 `read_ns` 是衍生告警的時間，`ns` 還包含合併與寫檔。
 - `compare-report-history` 重用相同資料，另核對 256 至 16,384 個 job 的隔離探針。`compare-merge-queue` 比對 8,192 組查詢，包含無效文字、負序號與 SQLite 型別錯誤。10 萬列的首筆查詢比較整個行程，較小資料集比較執行緒 CPU 時間。
 - `compare-provider-deadlines` 和 `compare-reservations` 各比對 4,096 組，包括錯誤內容和順序。`compare-gate-streams` 使用合成文字，核對每次讀取後的遮蔽狀態。`compare-gate-findings` 再從 stdout、stderr 檔案核對結果。
+- `compare-doctor-witness` 依序驗證 7 組介入紀錄，含同一 attempt 的兩種數字寫法、job 內含冒號、無關記錄、末筆解碼失敗。每種組合完整核對 18 次輸出。另以 `test-interventions` 跑原有整合測試。
+- `compare-planner-outputs`、`compare-child-names`、`compare-candidate-references`、`compare-finding-order` 各比對 4,096 組結果。前者分別執行兩個版本。後三者取出兩版的實際函式，使用相同的輸入交錯執行，以執行緒 CPU 時間比較。
+- `compare-job-results` 核對 1,470 組欄位型別、JSON 和解碼順序，另用三種筆數與長度比對整批載入及逐列處理。
+- `probe-snapshot-filters` 只在合成副本建立兩個索引。各用有、無隔離紀錄的副本比較四種查詢，核對每個欄位的內容、順序和筆數。`scans.json` 記錄副本大小與每組計時，不列入正式版重讀成績。
+- `compare-installer-files` 核對 244 種長度，另核對目錄、檔案不存在與符號連結。`compare-evidence-files` 核對 64,938 組輸入、短讀取與區段交界，並量測二進位、文字、JSON、密集標點及八種樣式均命中的輸入。兩案都以同一檔案的摘要核對輸出。
+- `test-probe-inheritance` 只在本機回送位址執行 100 輪。拒絕連線後，父行程關閉探針，子行程持有期間該埠仍須無法重綁。回收子行程後須可重綁。
 - `measure-test-binaries` 使用目前工作區的 Cargo 測試建置清單。只計整合測試實際使用的七個執行檔。兩版要分別指定各自的 checkout 與建置目錄。
 - `check-harness-dependencies` 需要 npm 和網路。在獨立的暫存目錄為 Linux x64 及 arm64 解析 real-harness 的相依版本，停用安裝腳本。為了讓 npm 依指定架構處理平台套件，僅在預檢的暫存清單使用 `optionalDependencies`，再逐一要求 Dockerfile 指定的套件都出現在鎖定檔且符合指定平台。完整安裝驗收仍由 `test-locked-install` 執行。
 

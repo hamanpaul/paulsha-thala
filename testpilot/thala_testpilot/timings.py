@@ -597,3 +597,15 @@ def job_windows(run: Run) -> dict:
         "sha256": hashes[0],
         **record(run, rows),
     }
+
+
+def probe_child(run: Run) -> dict:
+    src = run.root / "crates/thala-daemon/src/platform/unix_probe_socket.rs"
+    (run.work / "probe_socket.rs").write_bytes(src.read_bytes())
+    tool = compile_probe(run, "probe_child", support="mod probe_socket;")
+    sample = run.run(tool)
+    return {
+        "checks": int(sample.text()),
+        "source_sha256": digest(src),
+        **sample.metrics(),
+    }

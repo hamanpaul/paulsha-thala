@@ -9,11 +9,12 @@ from .ci import policy, python_checks, source_tree_contract, t0, workspace
 from .closures import closures
 from .compare import compare
 from .containers import build_image, container_suite, harness_dependencies
-from .cross_checks import acceptances, gate_paths, migrations, plans
+from .cross_checks import gate_paths, migrations, plans, result_rows
 from .distribution import distribution
 from .doctor import doctor_cycle, history
-from .domain import daemon_pair, domain, order_pair, snapshot_encoding
+from .domain import daemon_pair, domain, next_steps, order_pair, snapshot_encoding
 from .evidence import evidence
+from .files import files
 from .footprint import memory
 from .gate_findings import gate_findings, gate_streams
 from .inventory import summary
@@ -34,6 +35,7 @@ from .timings import (
     job_windows,
     ledger,
     pinned,
+    probe_child,
     process_start,
     ship_paths,
     startup,
@@ -45,6 +47,7 @@ from .transactions import (
     authorizer,
     dispatch_cache,
     ledger_store,
+    snapshot_filters,
     statement_cache,
     transactions,
 )
@@ -86,6 +89,7 @@ actions = {
     "raw-usage": raw_usage,
     "usage-cost": usage_cost,
     "process-start": process_start,
+    "probe-child": probe_child,
     "pinned": pinned,
     "profiles": profiles,
     "test-profiles": test_profiles,
@@ -93,7 +97,9 @@ actions = {
     "symbols": symbol_sizes,
     "ship-paths": ship_paths,
     "domain": domain,
+    "next-steps": next_steps,
     "evidence": evidence,
+    "files": files,
     "doctor-cycle": doctor_cycle,
     "history": history,
     "job-rows": job_rows,
@@ -105,7 +111,8 @@ actions = {
     "gate-paths": gate_paths,
     "plans": plans,
     "migrations": migrations,
-    "acceptances": acceptances,
+    "acceptances": result_rows,
+    "job-results": result_rows,
     "harness-dependencies": harness_dependencies,
     "mappings": memory,
     "shadow": shadow,
@@ -115,6 +122,7 @@ actions = {
     "statement-cache": statement_cache,
     "authorizer": authorizer,
     "transactions": transactions,
+    "snapshot-filters": snapshot_filters,
     "prepare-x86": prepare_x86,
     "linux-x86": x86_linux,
     "locked-install": locked_install,

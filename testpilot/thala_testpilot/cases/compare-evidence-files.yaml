@@ -1,0 +1,18 @@
+id: compare-evidence-files
+name: 核對報表檔案的摘要及分段掃描的順序與邊界
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - files
+  - evidence_files
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 64938
+    workloads: 9
+    samples: 72

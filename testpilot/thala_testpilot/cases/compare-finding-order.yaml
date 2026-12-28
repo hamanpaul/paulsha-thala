@@ -1,0 +1,16 @@
+id: compare-finding-order
+name: 比對 finding 處理順序、相同序號及首筆規格問題
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - next-steps
+  - finding_order
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 4096
+    workloads: 36

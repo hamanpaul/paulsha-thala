@@ -2,6 +2,7 @@
 
 - doctor 讀取同一 job 的重複外連告警時共用內容，保留每筆記錄原本的查詢順序與歷史判定，按首次出現的位置去重。
 - 監控服務讀取請求時省去行首與行尾的空格配置，保留字串內的空格、4 MiB 行長限制和原有錯誤處理。
+- 以 TestPilot 核對 planner、子 claim、candidate 參照、finding、job result、介入紀錄、探針埠及檔案掃描，另在合成資料副本量測 snapshot 查詢。
 - 加入 TestPilot 案例，核對 Core 重啟、plan 驗證、子 claim 授權、隔離證據和稽核簽收。報告列出同一個行程內比對的各項時間。
 - 以 TestPilot 比對 gate 路徑、job 接受狀態、資料庫 migration 與編譯設定。報告另外核對 doctor 三組輸出，區分 CPU 和全程計時。
 - 用 TestPilot 核對 job 與預留查詢、provider 退避、gate 輸出遮蔽、doctor 和歷史報表，並分開量測測試與正式建置的七檔大小。

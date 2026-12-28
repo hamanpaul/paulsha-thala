@@ -57,7 +57,7 @@ def sample_pairs(case, samples, metrics):
             "同核量測輪次不符",
         )
     versions = {"baseline", "candidate"}
-    doctor = case == "compare-doctor-cycle"
+    doctor = case in ("compare-doctor-cycle", "compare-doctor-witness")
     if doctor:
         versions.add("read")
     for (mode, index, _), group in rows.items():

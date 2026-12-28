@@ -1,0 +1,156 @@
+"""核對兩個版本的交接檔、退役摘要和報表證據。所有測試檔均在自己的暫存目錄。"""
+
+from __future__ import annotations
+
+import os
+
+from .build import compile_probe, digest
+from .compare import baseline
+from .domain import extract, functions
+from .process import Run, check
+from .timings import record
+
+
+def installer(ctx: Run) -> str:
+    folder = ctx.root / "crates/thala-daemon/src/installer"
+    handoff = (folder / "handoff.rs").read_text()
+    preserved = (folder / "retire_ports.rs").read_text()
+    names = "read_regular_file"
+    if "fn open_regular_file(" in handoff:
+        names += " open_regular_file"
+    text = functions(handoff, names) + "\n" + functions(preserved, "preserved_file")
+    return (
+        text.replace("super::host::file_sha256", "file_sha256")
+        .replace("\nfn ", "\npub(super) fn ")
+        .replace("fn read_regular_file(", "pub(super) fn read_regular_file(")
+    )
+
+
+def installer_pair(before: Run, run: Run) -> str:
+    src = (run.root / "crates/thala-daemon/src/installer/host.rs").read_text()
+    return "\n".join(
+        [
+            functions(src.replace("pub(super)", "pub(crate)"), "file_sha256"),
+            "mod old {use super::*;",
+            installer(before),
+            "}",
+            "mod new {use super::*;",
+            installer(run),
+            "}",
+        ]
+    )
+
+
+def output_pair(before: Run, run: Run) -> str:
+    path = "crates/thala-daemon/src/cli_m5/report/output.rs"
+    parts = []
+    for label, ctx in (("old", before), ("new", run)):
+        text = (ctx.root / path).read_text()
+        if label == "new":
+            parts.append(functions(text, "sha256_hex"))
+        if label == "old":
+            if "fn scan_file(" in text:
+                parts.append("""fn original(path:&str)->(String,Vec<&'static str>){
+                    old::scan_file(std::fs::File::open(path).unwrap()).unwrap()
+                }""")
+            else:
+                parts.append("""fn original(path:&str)->(String,Vec<&'static str>){
+                    let bytes=std::fs::read(path).unwrap();
+                    (sha256_hex(&bytes),old::secret_scan(&bytes))
+                }""")
+        streamed = "fn scan_file(" in text
+        if streamed:
+            scan = extract(
+                text,
+                r"^pub fn secret_scan\(.*?^fn starts_absolute\(.*?^\}$",
+                "檔案掃描",
+            )
+        else:
+            scan = functions(
+                text,
+                "secret_scan positions contains long_sk_token is_word bearer_word is_name starts_absolute personal_path",
+            )
+        parts.extend(
+            [
+                "mod " + label + " {" + ("use super::*;" if streamed else ""),
+                scan.replace("fn scan_file(", "pub(super) fn scan_file("),
+                "}",
+            ]
+        )
+    return "\n".join(parts)
+
+
+def files(run: Run, name: str) -> dict:
+    before, rev = baseline(run)
+    check(name in ("installer_files", "evidence_files"), "未知的檔案比對")
+    source = installer_pair if name == "installer_files" else output_pair
+    tool = compile_probe(run, name, support=source(before, run))
+    checks = int(run.run(tool, cwd=run.work).text())
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    data = bytes(range(256))
+    workloads = [
+        ("4096", 4096, 128, data),
+        ("65537", 65537, 16, data),
+        ("67108864", 64 * 1024 * 1024, 1, data),
+    ]
+    if name == "evidence_files":
+        report = b'{"stage":"judge","kind":"gate","status":"success","buckets":[1,2,3],"elapsed":0.13}\n'
+        markers = b" ".join(
+            (
+                b"Sk" + b"-aNt-",
+                b"sk" + b"-Proj-",
+                b"SK-" + b"x" * 16,
+                b"be" + b"arer",
+                b"gH" + b"P_",
+                b"github" + b"_pat_",
+                b"-----" + b"BEGIN",
+                b"/us" + b"ers/test",
+            )
+        )
+        workloads.extend(
+            [
+                ("report", 8 * 1024 * 1024, 1, report),
+                ("punctuation", 8 * 1024 * 1024, 1, b"------"),
+                ("letters", 8 * 1024 * 1024, 1, b"SsgGbbB"),
+                ("mixed", 8 * 1024 * 1024, 1, "交接證據與報表檢查 123. ".encode()),
+                ("matches", 8 * 1024 * 1024, 1, markers + b"\n"),
+                ("text", 8 * 1024 * 1024, 1, b"0123456789abcdef\n"),
+            ]
+        )
+    for label, size, repeat, pattern in workloads:
+        file = run.work / label
+        with file.open("xb") as f:
+            block = pattern * (1024 * 1024 // len(pattern))
+            for start in range(0, size, len(block)):
+                f.write(block[: size - start])
+        sha = digest(file)
+        expected = None
+        versions = (("baseline", "old"), ("candidate", "new"))
+        for trial in range(4):
+            for version, mode in versions[::-1] if trial % 2 else versions:
+                sample = run.run("taskset", "-c", cpu, tool, mode, file, str(repeat))
+                elapsed, summary = sample.text().split(" ", 1)
+                if label == "matches":
+                    check(
+                        all(f"R0{i}" in summary for i in range(1, 9)),
+                        "未得到全部八項掃描結果",
+                    )
+                if expected is None:
+                    expected = summary
+                check(
+                    summary == expected and sha in summary,
+                    "檔案摘要、長度或掃描結果不符",
+                )
+                rows.append(
+                    {
+                        "workload": label,
+                        "round": trial + 1,
+                        "version": version,
+                        "iterations": repeat,
+                        "sha256": sha,
+                        "ns": int(elapsed),
+                        **sample.metrics(),
+                    }
+                )
+    return {"baseline": rev, "checks": checks, "cpu": int(cpu), **record(run, rows)}

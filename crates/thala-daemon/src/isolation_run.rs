@@ -1033,11 +1033,30 @@ pub fn store_derived_doctor_entries(
             .ok()
             .map(ClaimId::from)
     };
-    // 同一筆告警可能出現在多個 session。以完整內容去重，保留第一次出現的順序。
-    let mut positions = BTreeMap::new();
+    // 告警按第一次出現的順序存放。索引只留位置，雜湊相同時仍比對整筆內容。
+    use std::hash::{BuildHasher, RandomState};
+    let hasher = RandomState::new();
+    let hash = |entry: &DoctorEntry| {
+        hasher.hash_one((
+            std::mem::discriminant(&entry.kind),
+            &entry.claim,
+            &entry.job,
+            &entry.detail,
+        ))
+    };
+    let mut entries = Vec::new();
+    let mut positions = hashbrown::HashTable::<usize>::new();
     let mut push = |entry: DoctorEntry| {
-        let next = positions.len();
-        positions.entry(entry).or_insert(next);
+        positions
+            .entry(
+                hash(&entry),
+                |&i| entries[i] == entry,
+                |&i| hash(&entries[i]),
+            )
+            .or_insert_with(|| {
+                entries.push(entry);
+                entries.len() - 1
+            });
     };
 
     if let Ok(probes) = thala_store::facts::load_isolation_probes(connection) {
@@ -1180,9 +1199,7 @@ pub fn store_derived_doctor_entries(
             });
         }
     }
-    let mut entries: Vec<_> = positions.into_iter().collect();
-    entries.sort_unstable_by_key(|(_, index)| *index);
-    entries.into_iter().map(|(entry, _)| entry).collect()
+    entries
 }
 
 /// M5 出關整合修正包 P8a（owner R84）：一筆 `egress_suspect` 是否推成 error 級的 `UnexpectedEgress`

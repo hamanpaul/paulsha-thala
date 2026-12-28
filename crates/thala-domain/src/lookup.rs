@@ -4,23 +4,27 @@ use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
 use std::marker::PhantomData;
 
 // 以欄位作為查詢鍵，只保存原始列的參照。所有呼叫端的欄位選擇函式均不捕捉資料。
-struct Row<'a, T, F, K>(&'a T, F, PhantomData<&'a K>);
+struct Row<'a, T, F, K> {
+    value: &'a T,
+    key: F,
+    marker: PhantomData<&'a K>,
+}
 
 impl<T, F: Fn(&T) -> &K, K> Borrow<K> for Row<'_, T, F, K> {
     fn borrow(&self) -> &K {
-        (self.1)(self.0)
+        (self.key)(self.value)
     }
 }
 
 impl<T, F: Fn(&T) -> &K, K: Hash> Hash for Row<'_, T, F, K> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (self.1)(self.0).hash(state);
+        (self.key)(self.value).hash(state);
     }
 }
 
 impl<T, F: Fn(&T) -> &K, K: Eq> PartialEq for Row<'_, T, F, K> {
     fn eq(&self, other: &Self) -> bool {
-        (self.1)(self.0) == (other.1)(other.0)
+        (self.key)(self.value) == (other.key)(other.value)
     }
 }
 
@@ -53,10 +57,38 @@ pub(crate) fn first_by_key<'a, T, K: Ord + Hash + 'a>(
             );
             // 只按鍵讀取。相同鍵保留原順序的第一筆，不依索引排列輸出。
             for row in rows {
-                first.insert(Row(row, key, PhantomData));
+                first.insert(Row {
+                    value: row,
+                    key,
+                    marker: PhantomData,
+                });
             }
             first
         });
-        first.get(id).map(|row| row.0)
+        first.get(id).map(|row| row.value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+    struct Key(usize);
+
+    impl Hash for Key {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            state.write_u8(0);
+        }
+    }
+
+    #[test]
+    fn collisions_preserve_first_row_and_missing_keys() {
+        let rows: Vec<_> = (0..80).map(|i| (Key(i % 40), i)).collect();
+        let mut find = first_by_key(&rows, |row| &row.0);
+        for id in (0..=40).rev().chain(0..=40) {
+            let key = Key(id);
+            assert_eq!(find(&key), rows.iter().find(|row| row.0 == key));
+        }
     }
 }

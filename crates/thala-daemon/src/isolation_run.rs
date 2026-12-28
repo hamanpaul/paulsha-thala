@@ -1033,11 +1033,30 @@ pub fn store_derived_doctor_entries(
             .ok()
             .map(ClaimId::from)
     };
-    // 同一筆告警可能出現在多個 session。以完整內容去重，保留第一次出現的順序。
-    let mut positions = BTreeMap::new();
+    // 告警按第一次出現的順序存放。索引只留位置，雜湊相同時仍比對整筆內容。
+    use std::hash::{BuildHasher, RandomState};
+    let hasher = RandomState::new();
+    let hash = |entry: &DoctorEntry| {
+        hasher.hash_one((
+            std::mem::discriminant(&entry.kind),
+            &entry.claim,
+            &entry.job,
+            &entry.detail,
+        ))
+    };
+    let mut entries = Vec::new();
+    let mut positions = hashbrown::HashTable::<usize>::new();
     let mut push = |entry: DoctorEntry| {
-        let next = positions.len();
-        positions.entry(entry).or_insert(next);
+        positions
+            .entry(
+                hash(&entry),
+                |&i| entries[i] == entry,
+                |&i| hash(&entries[i]),
+            )
+            .or_insert_with(|| {
+                entries.push(entry);
+                entries.len() - 1
+            });
     };
 
     if let Ok(probes) = thala_store::facts::load_isolation_probes(connection) {
@@ -1180,9 +1199,7 @@ pub fn store_derived_doctor_entries(
             });
         }
     }
-    let mut entries: Vec<_> = positions.into_iter().collect();
-    entries.sort_unstable_by_key(|(_, index)| *index);
-    entries.into_iter().map(|(entry, _)| entry).collect()
+    entries
 }
 
 /// M5 出關整合修正包 P8a（owner R84）：一筆 `egress_suspect` 是否推成 error 級的 `UnexpectedEgress`
@@ -1196,9 +1213,17 @@ fn egress_suspects(
     connection: &Connection,
 ) -> Result<impl Iterator<Item = (Option<JobRef>, String, bool)>, thala_store::connection::StoreError>
 {
+    use std::num::NonZeroUsize;
     use thala_domain::trial::{egress_verdict_blocks, EgressHistoryFacts, EgressVerdict};
-    let mut history = BTreeMap::<_, EgressHistoryFacts>::new();
-    let mut suspects = Vec::new();
+    struct Alert {
+        job: Option<JobRef>,
+        json: String,
+        direct: Option<bool>,
+    }
+    let mut history = BTreeMap::<_, (EgressHistoryFacts, [Option<NonZeroUsize>; 2])>::new();
+    let mut suspects = Vec::<Alert>::new();
+    let mut last = Vec::new();
+    let mut order = Vec::new();
     thala_store::facts::visit_egress_verdicts(connection, None, |row| {
         let direct = matches!(
             row.verdict,
@@ -1208,22 +1233,59 @@ fn egress_suspects(
             return;
         }
         // 非 suspect 的違規仍影響同一主體的歷史分類。不保留其餘 session、日期與判定內容。
-        history
-            .entry(row.job.clone())
-            .or_default()
-            .observe(&row.verdict, row.egress_suspect);
+        let (facts, recent) = match history.get_mut(&row.job) {
+            Some(entry) => entry,
+            None => history.entry(row.job.clone()).or_default(),
+        };
+        facts.observe(&row.verdict, row.egress_suspect);
         if row.egress_suspect {
             if let Ok(json) = serde_json::to_string(&row.verdict) {
-                let blocks = direct.then(|| egress_verdict_blocks(&row.verdict));
-                suspects.push((row.job, json, blocks));
+                // 分開記錄直接違規與沿用歷史判定的最近一筆。內容相同時共用，
+                // 仍為每次出現保留位置，讀完後逐筆查詢當時的 claim。
+                let slot = &mut recent[usize::from(direct)];
+                if let Some(previous) = *slot {
+                    let previous = previous.get() - 1;
+                    if suspects[previous].json == json {
+                        if order.is_empty() {
+                            order.extend(0..suspects.len());
+                        }
+                        if previous >= last.len() {
+                            last.resize(suspects.len(), 0);
+                        }
+                        last[previous] = order.len();
+                        order.push(previous);
+                        return;
+                    }
+                }
+                if !order.is_empty() {
+                    order.push(suspects.len());
+                }
+                suspects.push(Alert {
+                    job: row.job,
+                    json,
+                    direct: direct.then(|| egress_verdict_blocks(&row.verdict)),
+                });
+                *slot = NonZeroUsize::new(suspects.len());
             }
         }
     })?;
     // 所有列成功解碼後，才依原序推導嚴重度與查詢 claim。保留逐筆查詢時的錯誤處理。
-    Ok(suspects.into_iter().map(move |(job, json, direct)| {
-        let blocks = direct.unwrap_or_else(|| history[&job].blocks());
-        (job, json, blocks)
-    }))
+    // 最後一次取用就移出內容。只有同一筆後面還會出現時才複製。
+    let unique = if order.is_empty() { suspects.len() } else { 0 };
+    Ok((0..unique)
+        .chain(order)
+        .enumerate()
+        .map(move |(position, i)| {
+            let alert = &mut suspects[i];
+            let blocks = alert
+                .direct
+                .unwrap_or_else(|| history[&alert.job].0.blocks());
+            if last.get(i).is_some_and(|end| position < *end) {
+                (alert.job.clone(), alert.json.clone(), blocks)
+            } else {
+                (alert.job.take(), std::mem::take(&mut alert.json), blocks)
+            }
+        }))
 }
 
 /// rv5 #5：job 的程序樹已結束（租約已寫 `processes_cleared_seq`，含之後已釋放者）或 job 已終態。
@@ -2829,6 +2891,48 @@ pub(crate) mod tests {
                VALUES ('bad',0,'"invalid"',1,1)"#,
         ).unwrap();
         assert!(store_derived_doctor_entries(&db).is_empty());
+    }
+
+    #[test]
+    fn repeated_alerts_keep_order_and_classify_against_later_events() {
+        use thala_domain::trial::{EgressVerdict, EgressVerdictRecord};
+        let db = seeded_connection();
+        let row = |egress_suspect, verdict| EgressVerdictRecord {
+            session: "s".into(),
+            job: Some(job()),
+            egress_suspect,
+            verdict,
+            recorded_unix: 1,
+            recorded_seq: thala_domain::ids::Seq(0),
+        };
+        let violation = |addr: &str| EgressVerdict::Violation {
+            job: Some(job()),
+            remote_addrs: vec![addr.into()],
+            hosts: vec![],
+        };
+        let direct = violation("192.0.2.2:443");
+        let records = [
+            row(true, EgressVerdict::NoSamples),
+            row(true, direct.clone()),
+            row(true, EgressVerdict::NoSamples),
+            row(true, direct.clone()),
+            row(false, violation("192.0.2.1:2376")),
+            row(true, EgressVerdict::Clean),
+        ];
+        thala_store::write::record_egress_verdicts(&db, &records).unwrap();
+        let actual: Vec<_> = super::egress_suspects(&db).unwrap().collect();
+        let expected: Vec<_> = records
+            .iter()
+            .filter(|row| row.egress_suspect)
+            .map(|row| {
+                (
+                    Some(job()),
+                    serde_json::to_string(&row.verdict).unwrap(),
+                    row.verdict != direct,
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]

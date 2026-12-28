@@ -34,7 +34,7 @@ use thala_domain::spec::{AcceptanceCriterion, JevTypedFields, Spec, Verification
 use thala_domain::workflow::{Workflow, WorkflowKind};
 use thala_store::connection::{Connection, StoreConnectionReceipt, StoreError};
 use thala_store::facts::{
-    load_intervention_follow_ups, load_intervention_retractions, load_interventions, witness_check,
+    load_intervention_follow_ups, load_intervention_retractions, visit_interventions, witness_check,
 };
 
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
@@ -1431,21 +1431,21 @@ pub fn store_doctor_entries(
         .into_iter()
         .map(|retraction| retraction.intervention)
         .collect();
-    for record in load_interventions(connection)? {
+    visit_interventions(connection, &mut |record| {
         if record.kind != InterventionKind::BreakGlass
             || followed.contains(&record.id)
             || (record.source == InterventionSourceKind::DetectedByWitness
                 && retracted.contains(&record.id))
         {
-            continue;
+            return;
         }
         entries.push(DoctorEntry {
             kind: DoctorKind::BreakGlassRecorded,
-            claim: record.claim.clone(),
+            claim: record.claim,
             job: None,
             detail: format!("error: break-glass {} 尚未登記 follow-up issue", record.id),
         });
-    }
+    })?;
     Ok(entries)
 }
 

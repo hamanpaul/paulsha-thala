@@ -611,9 +611,19 @@ pub fn visit_jobs(
             },
             claim: claim.clone(),
             stage: StageId::from(stage),
-            persona: decode_quoted(&persona)?,
+            // 只直接辨識資料庫的標準標籤。跳脫與錯誤值保留完整的 JSON 解碼路徑。
+            persona: match persona.as_ref() {
+                "planner" => Persona::Planner,
+                "builder" => Persona::Builder,
+                "reviewer" => Persona::Reviewer,
+                _ => decode_quoted(&persona)?,
+            },
             agent_model: AgentModel { harness, model },
-            shell: decode_quoted(&shell)?,
+            shell: match shell.as_ref() {
+                "bash" => Shell::Bash,
+                "powershell" => Shell::PowerShell,
+                _ => decode_quoted(&shell)?,
+            },
             stage_contract_digest,
             input,
             reservation: ReservationId::from(reservation),

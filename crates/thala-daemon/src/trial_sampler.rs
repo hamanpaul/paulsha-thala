@@ -1187,14 +1187,14 @@ fn sample_matches(
     event: &EgressHostEventRecord,
     window: (u64, u64),
 ) -> bool {
-    sample.remote_addr == event.remote_addr
+    (window.0..=window.1).contains(&sample.observed_unix_ms)
+        // §9.3(3) 每 2 秒取樣：整個時窗中重用同一五元組不足以證明事件 owner。
+        && sample.observed_unix_ms.abs_diff(event.observed_unix_ms) <= SAMPLE_PERIOD_MS
+        && sample.remote_addr == event.remote_addr
         && matches!(
             (sample.proto.as_str(), event.proto.as_str()),
             ("tcp" | "tcp6", "tcp") | ("udp" | "udp6", "udp")
         )
-        && (window.0..=window.1).contains(&sample.observed_unix_ms)
-        // §9.3(3) 每 2 秒取樣：整個時窗中重用同一五元組不足以證明事件 owner。
-        && sample.observed_unix_ms.abs_diff(event.observed_unix_ms) <= SAMPLE_PERIOD_MS
         && sample
             .local_addr
             .as_ref()
@@ -1209,7 +1209,7 @@ struct SampleIndex<'a>(BTreeMap<&'a str, RemoteSamples<'a>>);
 #[derive(Default)]
 struct RemoteSamples<'a> {
     samples: Vec<&'a EgressSampleRecord>,
-    out_of_order: bool,
+    order: EventOrder,
 }
 
 impl<'a> SampleIndex<'a> {
@@ -1219,11 +1219,10 @@ impl<'a> SampleIndex<'a> {
             let group = index
                 .entry(sample.remote_addr.as_str())
                 .or_insert_with(RemoteSamples::default);
-            group.out_of_order |= group
-                .samples
-                .last()
-                .is_some_and(|last| last.observed_unix_ms > sample.observed_unix_ms);
             group.samples.push(sample);
+        }
+        for group in index.values_mut() {
+            group.order = EventOrder::by_time(&group.samples, |s| s.observed_unix_ms);
         }
         Self(index)
     }
@@ -1239,15 +1238,17 @@ impl<'a> SampleIndex<'a> {
             .get(event.remote_addr.as_str())
             .map_or(&[][..], |group| {
                 let samples = &group.samples;
-                // 時鐘倒退仍須保留原寫入順序與所有候選樣本。
-                if group.out_of_order {
+                if samples.len() <= 8 {
                     return samples.as_slice();
                 }
-                let from = event.observed_unix_ms.saturating_sub(SAMPLE_PERIOD_MS);
-                let to = event.observed_unix_ms.saturating_add(SAMPLE_PERIOD_MS);
-                let start = samples.partition_point(|s| s.observed_unix_ms < from);
-                let end = samples.partition_point(|s| s.observed_unix_ms <= to);
-                &samples[start..end]
+                // 同時受 job 時窗與取樣週期限制。即使時鐘倒退，結果仍按寫入順序。
+                let at = event.observed_unix_ms;
+                let from = window.0.max(at.saturating_sub(SAMPLE_PERIOD_MS));
+                let to = window.1.min(at.saturating_add(SAMPLE_PERIOD_MS));
+                let range = group
+                    .order
+                    .time_range(samples, (from, to), 0, |s| s.observed_unix_ms);
+                &samples[range]
             });
         matches
             .iter()
@@ -1627,24 +1628,43 @@ impl JobEventIndex<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum EventOrder {
+    #[default]
     Ascending,
     Descending,
     Mixed,
 }
 
 impl EventOrder {
+    fn by_time<T>(entries: &[T], at: impl Fn(&T) -> u64) -> Self {
+        if entries.windows(2).all(|w| at(&w[0]) <= at(&w[1])) {
+            Self::Ascending
+        } else if entries.windows(2).all(|w| at(&w[0]) >= at(&w[1])) {
+            Self::Descending
+        } else {
+            Self::Mixed
+        }
+    }
+
     fn range(
         self,
         events: &[EgressHostEventRecord],
         window: (u64, u64),
         margin: u64,
     ) -> std::ops::Range<usize> {
-        let before =
-            |e: &EgressHostEventRecord| e.observed_unix_ms.saturating_sub(margin) < window.0;
-        let after =
-            |e: &EgressHostEventRecord| e.observed_unix_ms.saturating_add(margin) > window.1;
+        self.time_range(events, window, margin, |e| e.observed_unix_ms)
+    }
+
+    fn time_range<T>(
+        self,
+        events: &[T],
+        window: (u64, u64),
+        margin: u64,
+        at: impl Fn(&T) -> u64,
+    ) -> std::ops::Range<usize> {
+        let before = |e: &T| at(e).saturating_sub(margin) < window.0;
+        let after = |e: &T| at(e).saturating_add(margin) > window.1;
         let (first, end) = match self {
             Self::Ascending => (
                 events.partition_point(before),
@@ -1707,19 +1727,7 @@ impl<'a> EgressEvidence<'a> {
             union,
             job_events: OnceLock::new(),
             job_event_index: OnceLock::new(),
-            order: if events
-                .windows(2)
-                .all(|w| w[0].observed_unix_ms <= w[1].observed_unix_ms)
-            {
-                EventOrder::Ascending
-            } else if events
-                .windows(2)
-                .all(|w| w[0].observed_unix_ms >= w[1].observed_unix_ms)
-            {
-                EventOrder::Descending
-            } else {
-                EventOrder::Mixed
-            },
+            order: EventOrder::by_time(&events, |e| e.observed_unix_ms),
             events,
             daemon_dns_times,
             proxy_evidence,
@@ -3224,6 +3232,60 @@ mod tests {
                 .records
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn sample_windows_preserve_ties_clock_limits_and_original_order() {
+        let mut times = [
+            0,
+            1,
+            2_000,
+            2_000,
+            2_001,
+            4_000,
+            4_001,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for order in 0..3 {
+            match order {
+                1 => times.reverse(),
+                2 => times.swap(1, 6),
+                _ => {}
+            }
+            let event = host_event(0);
+            let samples = times
+                .iter()
+                .enumerate()
+                .map(|(i, &at)| EgressSampleRecord {
+                    job: None,
+                    proto: "tcp".into(),
+                    socket_state: "ESTABLISHED".into(),
+                    observed_unix_ms: at,
+                    remote_addr: event.remote_addr.clone(),
+                    uid: Some(24_000 + i as u32),
+                    local_addr: Some(event.container_addr.clone()),
+                })
+                .collect::<Vec<_>>();
+            let index = SampleIndex::new(&samples);
+            for at in times {
+                let event = host_event(at);
+                for window in [
+                    (0, u64::MAX),
+                    (at, at),
+                    (1, 2_000),
+                    (4_000, 2_000),
+                    (u64::MAX, u64::MAX),
+                ] {
+                    let actual = index.matching(&event, window).collect::<Vec<_>>();
+                    let expected = samples
+                        .iter()
+                        .filter(|s| sample_matches(s, &event, window))
+                        .collect::<Vec<_>>();
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
     }
 
     #[test]

@@ -461,7 +461,11 @@ def pause_core(config_path, expected_pid=None):
     first, then resume the shipping Core to exercise harvest's mismatch check.
     """
     config = json.loads(Path(config_path).read_text())
-    identity = json.loads((Path(config['paths']['state_dir']) / 'core-runtime.json').read_text())
+    runtime = Path(config['paths']['state_dir']) / 'core-runtime.json'
+    if expected_pid is None:
+        # F-CT7 的 daemon 健康檢查可能早於 Core 取得鎖並原子發布身分。
+        wp14.wait_for('F-CT7 Core 發布身分', runtime.is_file, timeout=10)
+    identity = json.loads(runtime.read_text())
     pid = identity['pid']
     if expected_pid is not None:
         assert pid == int(expected_pid), ('F-C8C2 Core PID 已改變', expected_pid, pid)

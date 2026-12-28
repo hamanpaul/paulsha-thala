@@ -32,6 +32,8 @@ cargo test -p thala-testkit --lib
 cargo test -p thala-domain --test invalidation_matrix --test c2_lineage_chain
 ```
 
+F-CT7 啟動時，daemon 可能早於 Core 回報就緒。測試等候首次發布 `core-runtime.json`，逾時或內容損壞仍會失敗。已觀測到 PID 的 F-C8C2 不等待替代程序。
+
 容器 F-C8C2 沿用 F-CT7 的暫停方式，確認仍是觀測到的 Core，再取得 SQLite 寫入鎖並暫停該程序。釋放寫入鎖之後才呼叫 drain，讓寫入 terminal、重建與收取維持原有順序。
 
 F-CHD12 依輸入順序驗證所有原始碼，包含未被引用的檔案。走訪測試時逐檔解析，遇到相同路徑及模組的引用則重用已收集的測試內容，逐次保留各自的條件。可執行 `cargo test -p thala-store --test m5_chd12 -- --test-threads=1 --nocapture`，以同一份候選原始碼比對每行診斷、基準與候選案例數、重新命名和欄位證明。

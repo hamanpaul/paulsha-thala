@@ -1374,6 +1374,29 @@ class ProdRerunRound7Tests(unittest.TestCase):
             env = wp14b_cases.gate_input_env(case, 'check.py', 'runner=worktree-exec')
             self.assertIn('THALA_WP14B_KEEP_STAGE=1', env)
 
+    def test_ct7_pause_waits_for_publication_but_not_for_a_replacement(self):
+        import wp14b_cases
+        with tempfile.TemporaryDirectory() as directory:
+            config = pathlib.Path(directory, 'daemon.json')
+            config.write_text(json.dumps({'paths': {'state_dir': directory}}))
+            identity = pathlib.Path(directory, 'core-runtime.json')
+            with patch.object(wp14b_cases.os, 'kill') as kill:
+                # F-C8C2 已觀測到 PID，身分消失時不可等待替代程序。
+                with self.assertRaises(FileNotFoundError):
+                    wp14b_cases.pause_core(config, '18')
+                with patch.object(wp14b_cases.time, 'monotonic', side_effect=(0, 11)):
+                    with self.assertRaisesRegex(AssertionError, 'F-CT7'):
+                        wp14b_cases.pause_core(config)
+
+                # F-CT7 可等待檔案出現，但不能重試已發布的損壞內容。
+                def publish(_):
+                    identity.write_text('{')
+                with patch.object(wp14b_cases.time, 'sleep', side_effect=publish) as wait:
+                    with self.assertRaises(json.JSONDecodeError):
+                        wp14b_cases.pause_core(config)
+                    wait.assert_called_once()
+                kill.assert_not_called()
+
     def test_c8c2_pause_guards_the_observed_core_and_releases_the_writer(self):
         import wp14b_cases
         with tempfile.TemporaryDirectory() as directory:

@@ -3852,6 +3852,64 @@ pub(crate) fn candidate_stage_lookup<'a>(
     }
 }
 
+fn has_selector_review(
+    facts: &ClaimFacts,
+    stage: &StageId,
+    candidates: &[&Candidate],
+    mapped: &BTreeSet<AcceptanceCriterionId>,
+) -> bool {
+    let Some((first, rest)) = candidates.split_first() else {
+        return false;
+    };
+    let mut from_selector = id_lookup(
+        facts
+            .jobs
+            .iter()
+            .filter(|job| &job.stage == stage)
+            .map(|job| &job.r#ref),
+        facts.evidence.len(),
+    );
+    let mut by_id = None;
+    let mut spec = None;
+    facts.evidence.iter().any(|item| {
+        let (EvidenceSubject::Candidate(id), EvidenceProducer::Reviewer { .. }) =
+            (&item.subject, &item.producer)
+        else {
+            return false;
+        };
+        if !item.accepted || !mapped.is_subset(&item.criteria) || !from_selector(&item.origin) {
+            return false;
+        }
+        let mut applies = |candidate: &Candidate| {
+            let digest = spec.get_or_insert_with(|| {
+                facts
+                    .latest_spec
+                    .as_ref()
+                    .unwrap_or(&facts.spec)
+                    .content_digest()
+            });
+            let surfaces =
+                SubjectSurfaces::new(candidate.surfaces(*digest).surfaces, facts.observed_seq);
+            evidence_applicability(item, &item.subject, &surfaces, &[]) == Applicability::Applicable
+        };
+        // 首筆命中不建索引。同 ID 的其餘 candidate 仍各自核對 surfaces。
+        if &first.id == id && applies(first) {
+            return true;
+        }
+        let sorted = by_id.get_or_insert_with(|| {
+            let mut sorted = rest.to_vec();
+            sorted.sort_unstable_by_key(|candidate| &candidate.id);
+            sorted
+        });
+        let start = sorted.partition_point(|candidate| &candidate.id < id);
+        sorted[start..]
+            .iter()
+            .copied()
+            .take_while(|candidate| &candidate.id == id)
+            .any(applies)
+    })
+}
+
 fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>, Vec<Diagnostic>)> {
     match (&facts.workflow.kind, &facts.workflow.params) {
         (
@@ -3903,16 +3961,18 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                 }
             }
 
-            let spec_ids = facts
-                .spec
-                .acceptance_criteria
-                .iter()
-                .map(|criterion| &criterion.id)
-                .collect::<BTreeSet<_>>();
+            let mut in_spec = id_lookup(
+                facts
+                    .spec
+                    .acceptance_criteria
+                    .iter()
+                    .map(|criterion| &criterion.id),
+                selection.criteria.len(),
+            );
             let mut mapped = BTreeSet::new();
             let mut diagnostics = Vec::new();
             for criterion in &selection.criteria {
-                if spec_ids.contains(criterion) {
+                if in_spec(criterion) {
                     mapped.insert(criterion.clone());
                 } else {
                     diagnostics.push(Diagnostic::SelectionCriterionUnmapped {
@@ -3927,35 +3987,8 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                 .stages
                 .iter()
                 .find(|stage| stage.id.0 == selection.selector);
-            let selector_evidence_exists = selector_stage.is_some_and(|stage| {
-                candidates.iter().any(|candidate| {
-                    let subject = EvidenceSubject::Candidate(candidate.id.clone());
-                    let surfaces = SubjectSurfaces::new(
-                        candidate
-                            .surfaces(
-                                facts
-                                    .latest_spec
-                                    .as_ref()
-                                    .unwrap_or(&facts.spec)
-                                    .content_digest(),
-                            )
-                            .surfaces,
-                        facts.observed_seq,
-                    );
-                    facts.evidence.iter().any(|evidence| {
-                        evidence.accepted
-                            && evidence.subject == subject
-                            && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-                            && facts
-                                .jobs
-                                .iter()
-                                .any(|job| job.r#ref == evidence.origin && job.stage == stage.id)
-                            && (mapped.is_empty() || mapped.is_subset(&evidence.criteria))
-                            && evidence_applicability(evidence, &subject, &surfaces, &[])
-                                == Applicability::Applicable
-                    })
-                })
-            });
+            let selector_evidence_exists = selector_stage
+                .is_some_and(|stage| has_selector_review(facts, &stage.id, &candidates, &mapped));
             if let Some(stage) = selector_stage.filter(|_| !selector_evidence_exists) {
                 return Some((
                     vec![Producer::Stage {
@@ -14367,6 +14400,58 @@ mod wp5_domain_rule_tests {
         assert_eq!(missing(&facts), StageId::from("build-2"));
         facts.jobs.push(other);
         assert_eq!(missing(&facts), StageId::from("build-3"));
+    }
+
+    #[test]
+    fn selector_review_checks_every_candidate_surface_and_matching_attempt() {
+        let mut facts = development_candidate();
+        let review = facts.evidence[1].clone();
+        let stage = StageId::from("review");
+        let mut job = facts.jobs[0].clone();
+        job.r#ref = review.origin.clone();
+        job.stage = StageId::from("other");
+        facts.jobs = vec![job.clone()];
+        let source = candidate(&facts);
+        let mut different = source.clone();
+        different.identity = CandidateIdentity::Git {
+            tree: TreeId::from("other-tree"),
+            base: CommitId::from("other-base"),
+            work_diff: WorkDiffId::from("other-diff"),
+        };
+        let mut valid = review.clone();
+        valid.required_surfaces = source.surfaces(facts.spec.content_digest()).surfaces;
+        let mut unrelated = valid.clone();
+        unrelated.subject = EvidenceSubject::Candidate(CandidateId::from("other"));
+        facts.evidence = vec![unrelated, valid];
+        let both = [&different, &source];
+        assert!(!has_selector_review(
+            &facts,
+            &stage,
+            &both,
+            &review.criteria
+        ));
+        job.stage = stage.clone();
+        facts.jobs.push(job);
+        assert!(!has_selector_review(
+            &facts,
+            &stage,
+            &[&different],
+            &review.criteria
+        ));
+        assert!(has_selector_review(&facts, &stage, &both, &review.criteria));
+        assert!(!has_selector_review(
+            &facts,
+            &stage,
+            &both,
+            &BTreeSet::from([AcceptanceCriterionId::from("missing")])
+        ));
+        facts.evidence[1].accepted = false;
+        assert!(!has_selector_review(
+            &facts,
+            &stage,
+            &both,
+            &BTreeSet::new()
+        ));
     }
 
     #[test]

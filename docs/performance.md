@@ -23,6 +23,17 @@ unset THALA_TEST_SKIP_WALL_CLOCK
 
 測試 gate 的子行程會遮蔽群組與其他使用者的寫入權限，保留呼叫端更嚴格的 umask。直接執行 Cargo 時，沿用上述的 `umask 022`，讓暫存目錄符合權限案例的前提。
 
+只有比對 JSON 和 SQLite 兩條路徑的測試會複製已完成 migration 的空白 main。範本與各案例都經過同一個開啟流程，連線設定、TEMP 稽核觸發器及後續寫入彼此獨立。若範本正在使用或複製失敗，該案例仍執行完整 migration。用下列指令核對初始化、稽核和兩條路徑。
+
+```bash
+cargo test -p thala-store --features fixtures --lib fixture_copies_have_the_migrated_schema_and_independent_state
+cargo test -p thala-store --test m5_store_api m5_mut8_attest_helper_covers_every_writable_open_path
+cargo test -p thala-testkit --lib
+cargo test -p thala-domain --test invalidation_matrix --test c2_lineage_chain
+```
+
+容器 F-C8C2 沿用 F-CT7 的暫停方式，確認仍是觀測到的 Core，再取得 SQLite 寫入鎖並暫停該程序。釋放寫入鎖之後才呼叫 drain，讓寫入 terminal、重建與收取維持原有順序。
+
 F-CHD12 依輸入順序驗證所有原始碼，包含未被引用的檔案。走訪測試時逐檔解析，遇到相同路徑及模組的引用則重用已收集的測試內容，逐次保留各自的條件。可執行 `cargo test -p thala-store --test m5_chd12 -- --test-threads=1 --nocapture`，以同一份候選原始碼比對每行診斷、基準與候選案例數、重新命名和欄位證明。
 
 4 個驗證 release 探測次數的案例各自啟動同一份測試執行檔，以 `--exact` 執行自身，並確認子行程恰好通過 1 例。這樣可避免其他案例在 fork 時繼承尚未關閉的寫入描述元。原本注入一次 `ETXTBSY`、探測三次的斷言仍須通過。
@@ -127,6 +138,8 @@ Linux ARM64 上的 `sha2` 由共用的 domain 啟用原有的 `asm` 功能，函
 父 claim 與未結案的子 claim 在同一筆交易內依序使用已讀取的訂閱。父端若採用 runtime 的驗證、排序與時效規則，第一個未結案的子 claim 會依儲存的觀測順序載入訂閱。下一筆交易會重新讀取，仍會看到新增與隔離的 snapshot。以 `cargo test -p thala-store --test m5_store_api child_outputs_keep_parent_subscriptions` 驗證同序號與重新讀取的情況。
 
 ## 監控查詢
+
+讀取 claim 與決定的退回理由時，直接使用解碼後的字串。結構不符或型別錯誤時，仍經過原本的 JSON 轉換，以保留重複鍵、巢狀上限和錯誤位置。載入待答問題時先核對所有 SQLite 欄位，再使用監控協定的問題解碼器。可執行 `cargo test -p thala-store --lib reject_read_preserves_normalized_values_and_error_locations` 核對退回理由。
 
 讀取已儲存的投影時，先借用 SQLite 文字欄位，確認後續欄位的型別，再將原文字的 UTF-8 位元組交給監控連線使用的解碼器。用 `cargo test -p thala-store --test monitor_facts` 核對多位元組文字、無效跳脫字元、型別與錯誤順序。
 
@@ -245,6 +258,8 @@ cargo test -p thala-daemon --test m5_thala_ctl_scripts --test m6_a4_direct_ctl -
 
 就緒檢查在查詢完成後才讀取時鐘。連續遞增且相距不超過 60 秒的樣本，兩端的有效區間即可涵蓋中間各筆。Docker 探針樣本不能證明取樣器存活。最近一次繞過代理的樣本和最近一次代理拒絕各自保留。上述兩個指令和外連判定在掃描歷史時採用相同的連線分頁快取建議。
 
+在交易中且連線可以隔離讀取時，判斷紀錄的結果、同意、不同意、不可用及待處理數由同一次查詢計算。每個 provider 的結果各算一筆，沒有任何結果的輸入只算一次待處理。自動提交時維持分開查詢。收集曾有呼叫的 provider 名稱時，逐列檢查、去重，略去呼叫的排序。匯出與依輸入查詢仍依原序回傳。
+
 派工只保留每個路由最早的輸入。同一輪若沒有需要寫回的逾期輸入，且連線可隔離讀取、提交版本相同，才重用這批結果。等待代理寫入時，已核對過整批仍無符合事件，版本未變便沿用先前結果。遇到多筆符合的事件仍要讀到最後，避免漏報損壞。各次等待間隔與期限照舊。
 
 處理逾期輸入時已經逐列核對呼叫紀錄。這一輪沒有回寫，且讀取隔離和版本檢查都通過，派工就只需依輸入和 provider 重讀呼叫。若其他連線有提交，或查詢失敗，仍重新核對全部紀錄。讀取量測凍結時借用 SQLite 的文字，依原順序檢查欄位型別、JSON 和整數範圍。
@@ -260,6 +275,7 @@ cargo test -p thala-daemon --test m5_thala_ctl_scripts --test m6_a4_direct_ctl -
 ```bash
 cargo test -p thala-daemon --features test-support --lib cli_m5::trial_preflight::
 cargo test -p thala-daemon --features test-support --lib judgment_provider::worker::
+cargo test -p thala-store --test m5_store_api -- judgment_provider_ids shadow_audit_counts_pending_inputs
 cargo test -p thala-store --test m5_store_api plan_and_shadow_preserve_canonical_bytes_and_digests
 cargo test -p thala-store --test m5_store_api -- judgment_calls_for_shadow measurement_freeze_views
 cargo test -p thala-daemon --features test-support --test m5_shadow

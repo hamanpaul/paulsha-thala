@@ -19,7 +19,7 @@ use thala_store::facts;
 
 use super::finalize::{
     egress_finding_line, history_findings, isolated_overlap, refused, regular_event_directory,
-    report_history, required_routes, route_key, trial_egress_window, trial_jobs, CertifiedWindows,
+    report_history, required_routes, trial_egress_window, trial_jobs, CertifiedWindows,
     EgressSummary, JobEgressEvidence, RouteIsolationEvidence, TrialJob, UidRecheck,
 };
 use crate::cli::CliError;
@@ -71,10 +71,9 @@ fn clean_route(
 }
 
 fn latest_per_route(candidates: &[RouteIsolationEvidence]) -> Vec<RouteIsolationEvidence> {
-    let mut latest: std::collections::BTreeMap<(String, String), &RouteIsolationEvidence> =
-        Default::default();
+    let mut latest: std::collections::BTreeMap<_, &RouteIsolationEvidence> = Default::default();
     for route in candidates {
-        let key = route_key(&route.agent_model);
+        let key = (&route.agent_model.harness, &route.agent_model.model);
         let newer = latest.get(&key).map_or(true, |kept| {
             (route.window_ms[0], &route.job.job, route.job.attempt)
                 > (kept.window_ms[0], &kept.job.job, kept.job.attempt)
@@ -95,7 +94,10 @@ fn overlap_combination(
     required: &BTreeSet<(String, String)>,
     certified: &CertifiedWindows,
 ) -> (Vec<RouteIsolationEvidence>, Vec<(String, String)>) {
-    let mut ordered: Vec<&RouteIsolationEvidence> = candidates.iter().collect();
+    let mut ordered: Vec<&RouteIsolationEvidence> = candidates
+        .iter()
+        .filter(|r| certified.intersects(r.window_ms))
+        .collect();
     ordered.sort_by(|a, b| {
         (b.window_ms[0], &b.job.job, b.job.attempt).cmp(&(
             a.window_ms[0],
@@ -103,28 +105,53 @@ fn overlap_combination(
             a.job.attempt,
         ))
     });
+    // 依開始時間降序。若存在重疊，較早開始的那筆也一定與它前一筆重疊。
+    if !ordered
+        .windows(2)
+        .any(|p| p[0].before.uid != p[1].before.uid)
+        || !ordered
+            .windows(2)
+            .any(|p| p[1].window_ms[1] > p[0].window_ms[0])
+    {
+        return (Vec::new(), required.iter().cloned().collect());
+    }
     let mut chosen: Vec<RouteIsolationEvidence> = Vec::new();
+    let mut selected = BTreeSet::new();
     let mut missing = Vec::new();
     for key in required {
-        let mut best: Option<(usize, &RouteIsolationEvidence, &RouteIsolationEvidence)> = None;
-        for a in ordered.iter().filter(|r| route_key(&r.agent_model) == *key) {
-            for b in &ordered {
-                if !isolated_overlap(a, b, certified) {
-                    continue;
+        // 保留原降序。相同分數只取第一對，所以先找能重用的配對，無法降低分數時就略過。
+        let reused = ordered
+            .iter()
+            .copied()
+            .filter(|r| selected.contains(&r.job))
+            .collect::<Vec<_>>();
+        let mut best = None;
+        let mut score = 3; // 一對最多新增兩個 job。
+        for &a in ordered.iter().filter(|r| r.matches_route(key)) {
+            let added = usize::from(!selected.contains(&a.job));
+            if added >= score {
+                continue;
+            }
+            if let Some(&b) = reused.iter().find(|b| isolated_overlap(a, b, certified)) {
+                best = Some((a, b));
+                score = added;
+                if score == 0 {
+                    break;
                 }
-                let new_jobs = [a, b]
-                    .iter()
-                    .filter(|r| !chosen.iter().any(|c| c.job == r.job))
-                    .count();
-                if best.map_or(true, |(score, _, _)| new_jobs < score) {
-                    best = Some((new_jobs, a, b));
+            } else if added + 1 < score {
+                if let Some(&b) = ordered.iter().find(|b| isolated_overlap(a, b, certified)) {
+                    best = Some((a, b));
+                    score = added + 1;
+                    if reused.is_empty() {
+                        break;
+                    }
                 }
             }
         }
         match best {
-            Some((_, a, b)) => {
+            Some((a, b)) => {
                 for route in [a, b] {
-                    if !chosen.iter().any(|c| c.job == route.job) {
+                    if selected.insert(&route.job) {
                         chosen.push(route.clone());
                     }
                 }
@@ -132,7 +159,8 @@ fn overlap_combination(
             None => missing.push(key.clone()),
         }
     }
-    chosen.sort_by(|a, b| {
+
+    chosen.sort_unstable_by(|a, b| {
         (a.window_ms[0], &a.job.job, a.job.attempt).cmp(&(
             b.window_ms[0],
             &b.job.job,
@@ -212,11 +240,7 @@ pub(super) fn run(
     drop(probes);
     let mut gaps: Vec<String> = required
         .iter()
-        .filter(|key| {
-            !candidates
-                .iter()
-                .any(|c| &route_key(&c.agent_model) == *key)
-        })
+        .filter(|key| !candidates.iter().any(|route| route.matches_route(key)))
         .map(|(harness, model)| format!("{harness}/{model} 無可用 Clean 探針的 job"))
         .collect();
     // 與 finalize 同源：認證過的並行視窗（`load_parallel_windows`），經同一個轉換入口限縮到凍結
@@ -511,6 +535,38 @@ mod tests {
     }
 
     /// R63：草稿為每條必要路由挑一個認證視窗內與不同 UID job 重疊的配對；沒有配對的路由列為缺口。
+    #[test]
+    fn draft_prefers_reuse_then_the_first_pair_in_descending_order() {
+        let windows = certified(&[[0, 100_000]]);
+        let routes = [
+            route("a", "j-a", 1, [10, 25]),
+            route("b", "j-b", 2, [11, 45]),
+            route("c", "j-c", 3, [30, 65]),
+            route("d", "j-d", 4, [40, 60]),
+        ];
+        // a 只與 b 重疊。c 可以選較新的 d，但應優先沿用 b。
+        let (chosen, missing) = overlap_combination(&routes, &required(&["a", "c"]), &windows);
+        assert!(missing.is_empty());
+        let jobs = |rows: &[RouteIsolationEvidence]| {
+            rows.iter()
+                .map(|row| row.job.job.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(jobs(&chosen), ["j-a", "j-b", "j-c"]);
+        // 同一開始時間取較大的 job 編號，同一編號則保留第一筆。首尾相接不算重疊。
+        let tied = [
+            route("b", "j-b", 2, [20, 35]),
+            route("c", "j-c", 3, [20, 30]),
+            route("c", "j-c", 4, [20, 40]),
+            route("d", "j-d", 5, [25, 40]),
+            routes[0].clone(),
+        ];
+        let (chosen, missing) = overlap_combination(&tied, &required(&["a"]), &windows);
+        assert!(missing.is_empty());
+        assert_eq!(jobs(&chosen), ["j-a", "j-c"]);
+        assert_eq!(chosen[1].before.uid, 3);
+    }
+
     #[test]
     fn m5_exit_c02_overlap_combination_pairs_each_route_and_reports_unpaired() {
         let candidates = vec![

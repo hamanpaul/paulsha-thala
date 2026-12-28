@@ -947,8 +947,7 @@ pub fn launch_capacity_ok(
     auth: &crate::authorization::Authorization,
     worktree_capacity: u32,
 ) -> bool {
-    let harness =
-        (job.agent_model != AgentModel::local_gate()).then_some(job.agent_model.harness.as_str());
+    let harness = (!job.agent_model.is_local_gate()).then_some(job.agent_model.harness.as_str());
     let (global, per_subscription, per_provider) = m5_actual_limit_hook(auth, harness);
     crate::measurement::launch_capacity_within(
         usage,
@@ -1044,7 +1043,7 @@ pub fn ready_reselect_reason(
 ) -> Option<ReadyReselectReason> {
     if !job.current
         || job.state != JobState::Ready
-        || job.agent_model == AgentModel::local_gate()
+        || job.agent_model.is_local_gate()
         || facts.launch_pending_jobs.contains(&job.r#ref)
     {
         return None;
@@ -1081,7 +1080,7 @@ pub fn frozen_ready_job<'a>(
             job.stage == *stage
                 && job.current
                 && job.state == JobState::Ready
-                && job.agent_model != AgentModel::local_gate()
+                && !job.agent_model.is_local_gate()
                 && ready_reselect_reason(facts, job).is_none()
         })
         .min_by(|left, right| {

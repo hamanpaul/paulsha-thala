@@ -615,7 +615,7 @@ fn request_cancel(
 }
 
 fn job_timeout(config: &DaemonConfig, job: &Job) -> u64 {
-    if job.agent_model == thala_domain::authorization::AgentModel::local_gate() {
+    if job.agent_model.is_local_gate() {
         return config.gate_timeout_secs;
     }
     config

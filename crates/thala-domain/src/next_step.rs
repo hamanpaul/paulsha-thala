@@ -1129,14 +1129,14 @@ mod m3_wp1_selection_tests {
         assert!(matches!(
             authorized.kept.as_slice(),
             [AuthorizedProducer::Stage { agent_model, .. }]
-                if agent_model == &AgentModel::local_gate()
+                if agent_model.is_local_gate()
         ));
         let scheduled = schedule_resources(&facts, authorized.kept);
         assert!(scheduled.waits.is_empty());
         assert!(matches!(
             scheduled.scheduled.as_slice(),
             [ScheduledProducer::ReadyJob(job)]
-                if job.agent_model == AgentModel::local_gate()
+                if job.agent_model.is_local_gate()
         ));
     }
 
@@ -6366,7 +6366,7 @@ pub(crate) fn schedule_resources(
                 let selection = model_selection_reason(facts, &reason_stage, &reason);
                 let selection_reason = selection.reason.clone();
                 let reassign_from = selection.reassign_from.as_ref();
-                let gate_stage = agent_model == AgentModel::local_gate();
+                let gate_stage = agent_model.is_local_gate();
                 let policy = facts
                     .scheduling
                     .as_ref()
@@ -8762,7 +8762,7 @@ fn model_selection_reason(
             job.stage == stage.id
                 && job.current
                 && job.state == JobState::Ready
-                && job.agent_model != AgentModel::local_gate()
+                && !job.agent_model.is_local_gate()
                 && job.agent_model != origin_model
                 && crate::job::ready_reselect_reason(facts, job).is_none()
                 && (repair_model_unusable(facts, stage, &job.agent_model).is_none()

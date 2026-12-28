@@ -1495,7 +1495,7 @@ pub fn launch_capacity_within(
             return false;
         }
     }
-    if job.agent_model != AgentModel::local_gate() {
+    if !job.agent_model.is_local_gate() {
         if let Some(limit) = per_subscription {
             if usage
                 .launched_per_subscription

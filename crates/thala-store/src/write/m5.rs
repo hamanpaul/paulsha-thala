@@ -289,10 +289,10 @@ pub fn install_measurement_freeze(
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            if jobs.iter().any(|model| {
-                *model != thala_domain::authorization::AgentModel::local_gate()
-                    && !input.required_routes.contains(model)
-            }) {
+            if jobs
+                .iter()
+                .any(|model| !model.is_local_gate() && !input.required_routes.contains(model))
+            {
                 return Err(refused("pending job 超出量測名單"));
             }
         }

@@ -828,8 +828,7 @@ fn never_launched(connection: &Connection, job: &JobRef) -> io::Result<Option<bo
         .optional()
         .map_err(|error| io::Error::other(error.to_string()))?;
     Ok(model.map(|(harness, model)| {
-        thala_domain::authorization::AgentModel { harness, model }
-            == thala_domain::authorization::AgentModel::local_gate()
+        thala_domain::authorization::AgentModel { harness, model }.is_local_gate()
     }))
 }
 

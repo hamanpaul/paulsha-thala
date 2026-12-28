@@ -666,12 +666,11 @@ fn calculate_rows(
     let usage = thala_store::facts::trial_job_usage_since_freeze(conn, &freeze.freeze_digest)?;
     let input =
         thala_domain::measurement::measurement_input(freeze).map_err(StoreError::InvalidData)?;
-    let local_gate = AgentModel::local_gate();
     let routes: BTreeSet<_> = input.required_routes.iter().collect();
     if usage
         .values()
         .flatten()
-        .any(|record| record.agent_model != local_gate && !routes.contains(&record.agent_model))
+        .any(|record| !record.agent_model.is_local_gate() && !routes.contains(&record.agent_model))
     {
         return Err(StoreError::InvalidData(
             "REFUSED：量測 job 超出凍結名單".into(),
@@ -1264,16 +1263,15 @@ fn index_trial_usage<'r, 'u: 'r>(
     rows: &'r [HarnessEnvelopeRecord],
 ) -> Result<EnvelopeUsage<'r, 'u>, StoreError> {
     let mut indexed = EnvelopeUsage::new();
-    if usage.is_empty() {
+    if usage.values().all(Vec::is_empty) {
         return Ok(indexed);
     }
     for row in rows {
         indexed.entry(envelope_key(row)).or_default();
     }
-    let local_gate = AgentModel::local_gate();
     for ((harness, profile), records) in usage {
         for record in records {
-            let local = record.agent_model == local_gate;
+            let local = record.agent_model.is_local_gate();
             if local
                 && (record.source != UsageSourceKind::Unobservable
                     || record.input_tokens != 0

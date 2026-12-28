@@ -1035,6 +1035,23 @@ pub fn store_derived_doctor_entries(
     };
     // 告警按第一次出現的順序存放。索引只留位置，雜湊相同時仍比對整筆內容。
     use std::hash::{BuildHasher, RandomState};
+    fn push_unique<T: Eq>(
+        entries: &mut Vec<T>,
+        positions: &mut hashbrown::HashTable<usize>,
+        entry: T,
+        hash: impl Fn(&T) -> u64,
+    ) {
+        positions
+            .entry(
+                hash(&entry),
+                |&i| entries[i] == entry,
+                |&i| hash(&entries[i]),
+            )
+            .or_insert_with(|| {
+                entries.push(entry);
+                entries.len() - 1
+            });
+    }
     let hasher = RandomState::new();
     let hash = |entry: &DoctorEntry| {
         hasher.hash_one((
@@ -1046,18 +1063,8 @@ pub fn store_derived_doctor_entries(
     };
     let mut entries = Vec::new();
     let mut positions = hashbrown::HashTable::<usize>::new();
-    let mut push = |entry: DoctorEntry| {
-        positions
-            .entry(
-                hash(&entry),
-                |&i| entries[i] == entry,
-                |&i| hash(&entries[i]),
-            )
-            .or_insert_with(|| {
-                entries.push(entry);
-                entries.len() - 1
-            });
-    };
+    let mut push =
+        |entries: &mut Vec<DoctorEntry>, entry| push_unique(entries, &mut positions, entry, hash);
 
     if let Ok(probes) = thala_store::facts::load_isolation_probes(connection) {
         // 每個檢查點只能寫一次。同輪已讀取全部探針，依 job 首次出現的順序判定。
@@ -1101,12 +1108,15 @@ pub fn store_derived_doctor_entries(
             let Some((_, detail)) = verdict_incident(&verdict) else {
                 continue;
             };
-            push(DoctorEntry {
-                kind: DoctorKind::IsolationLeak,
-                claim: claim_of(job),
-                job: Some(job.clone()),
-                detail,
-            });
+            push(
+                &mut entries,
+                DoctorEntry {
+                    kind: DoctorKind::IsolationLeak,
+                    claim: claim_of(job),
+                    job: Some(job.clone()),
+                    detail,
+                },
+            );
         }
     }
 
@@ -1116,19 +1126,25 @@ pub fn store_derived_doctor_entries(
         for (incident, job, claim, phase, kind, reason, ..) in incidents {
             // §9.1(2)、F-ISO4：schema 拒收另記 `ProbeResultRejected`；detail 即事故 reason（與 launch 當輪回報相同，併入時去重）。
             if kind == "probe_rejected" {
-                push(DoctorEntry {
-                    kind: DoctorKind::ProbeResultRejected,
-                    claim: Some(claim.clone()),
-                    job: Some(job.clone()),
-                    detail: reason.clone(),
-                });
+                push(
+                    &mut entries,
+                    DoctorEntry {
+                        kind: DoctorKind::ProbeResultRejected,
+                        claim: Some(claim.clone()),
+                        job: Some(job.clone()),
+                        detail: reason.clone(),
+                    },
+                );
             }
-            push(DoctorEntry {
-                kind: DoctorKind::IsolationLeak,
-                claim: Some(claim),
-                job: Some(job),
-                detail: format!("隔離事故 {incident} 未裁決（{phase}／{kind}）：{reason}"),
-            });
+            push(
+                &mut entries,
+                DoctorEntry {
+                    kind: DoctorKind::IsolationLeak,
+                    claim: Some(claim),
+                    job: Some(job),
+                    detail: format!("隔離事故 {incident} 未裁決（{phase}／{kind}）：{reason}"),
+                },
+            );
         }
     }
 
@@ -1150,34 +1166,45 @@ pub fn store_derived_doctor_entries(
             }
         }
     }
-    if let Ok(interventions) = thala_store::facts::load_interventions(connection) {
-        for record in interventions {
-            if record.source != InterventionSourceKind::DetectedByWitness {
-                continue;
-            }
-            let Some(key) = record.detection_key.as_deref() else {
-                continue;
-            };
-            let Some(rest) = key.strip_prefix("worktree:") else {
-                continue;
-            };
-            let Some((job, attempt)) = rest.rsplit_once(':') else {
-                continue;
-            };
-            let Ok(attempt) = attempt.parse::<u32>() else {
-                continue;
-            };
-            let job = JobRef {
-                job: JobId::from(job),
-                attempt,
-            };
-            if !worktree_jobs.contains(&job) {
-                worktree_jobs.push(job);
+    // 完成整批解碼才查詢 claim。任一列解碼失敗仍保留前面的 worktree 摘要。
+    let digests = worktree_jobs.len();
+    let mut seen = hashbrown::HashTable::<usize>::new();
+    let result = thala_store::facts::visit_interventions(connection, &mut |record| {
+        if record.source != InterventionSourceKind::DetectedByWitness {
+            return;
+        }
+        let Some((job, attempt)) = record
+            .detection_key
+            .as_deref()
+            .and_then(|key| key.strip_prefix("worktree:"))
+            .and_then(|rest| rest.rsplit_once(':'))
+        else {
+            return;
+        };
+        let Ok(attempt) = attempt.parse::<u32>() else {
+            return;
+        };
+        let job = JobRef {
+            job: JobId::from(job),
+            attempt,
+        };
+        // 摘要已按 job 去重，確實要合併第一筆介入時才索引它們。
+        let job_hash = |job: &JobRef| hasher.hash_one(job);
+        if seen.is_empty() {
+            for (i, existing) in worktree_jobs.iter().enumerate() {
+                seen.insert_unique(job_hash(existing), i, |&j| job_hash(&worktree_jobs[j]));
             }
         }
+        push_unique(&mut worktree_jobs, &mut seen, job, job_hash);
+    });
+    drop(seen);
+    if result.is_err() {
+        worktree_jobs.truncate(digests);
     }
+    // 這一類警告只在這裡產生。摘要和介入紀錄已合併到每個 job 一筆。
+    entries.reserve(worktree_jobs.len());
     for job in worktree_jobs {
-        push(DoctorEntry {
+        entries.push(DoctorEntry {
             kind: DoctorKind::WorktreeChangedBeforeHarvest,
             claim: claim_of(&job),
             job: Some(job),
@@ -1187,16 +1214,21 @@ pub fn store_derived_doctor_entries(
 
     if let Ok(suspects) = egress_suspects(connection) {
         for (job, json, blocks) in suspects {
-            push(DoctorEntry {
-                kind: DoctorKind::UnexpectedEgress,
-                claim: job.as_ref().and_then(claim_of),
-                job,
-                detail: if blocks {
-                    format!("error: egress_suspect：{json}")
-                } else {
-                    format!("egress_suspect（owner R84：模型外連只記錄、揭露，不擋出關）：{json}")
+            push(
+                &mut entries,
+                DoctorEntry {
+                    kind: DoctorKind::UnexpectedEgress,
+                    claim: job.as_ref().and_then(claim_of),
+                    job,
+                    detail: if blocks {
+                        format!("error: egress_suspect：{json}")
+                    } else {
+                        format!(
+                            "egress_suspect（owner R84：模型外連只記錄、揭露，不擋出關）：{json}"
+                        )
+                    },
                 },
-            });
+            );
         }
     }
     entries
@@ -2827,6 +2859,63 @@ pub(crate) mod tests {
             leaked,
             residue_found,
         }
+    }
+
+    #[test]
+    fn doctor_preserves_digest_jobs_when_a_later_intervention_is_invalid() {
+        let db = seeded_connection();
+        db.execute_batch(
+            "INSERT INTO worktree_digests VALUES ('job-1',1,'before_harvest',
+            hex(zeroblob(20)),hex(zeroblob(32)),1,1)",
+        )
+        .unwrap();
+        let add = |key: &str, actions: &str, seq: i64| {
+            db.execute(
+                "INSERT INTO interventions(intervention_id,taxonomy_revision,kind,source,
+                 actions_json,detail,detection_key,occurred_unix,recorded_unix,recorded_seq)
+              VALUES (?1,'r1','break_glass','detected_by_witness',?2,'detail',?1,1,1,?3)",
+                params![key, actions, seq],
+            )
+            .unwrap();
+        };
+        let jobs = || {
+            store_derived_doctor_entries(&db)
+                .into_iter()
+                .map(|entry| entry.job.unwrap())
+                .collect::<Vec<_>>()
+        };
+        let digest = job();
+        let other = JobRef {
+            job: JobId::from("other:task"),
+            attempt: 2,
+        };
+        for (i, key) in [
+            "worktree:other:task:2",
+            "worktree:job-1:1",
+            "worktree:other:task:02",
+            "worktree:other:task:bad",
+            "worktree:job-1:2",
+            "ops:1",
+        ]
+        .iter()
+        .enumerate()
+        {
+            add(key, r#"["direct_db"]"#, i as i64 + 1);
+        }
+        assert_eq!(
+            jobs(),
+            vec![
+                digest.clone(),
+                other,
+                JobRef {
+                    attempt: 2,
+                    ..job()
+                }
+            ]
+        );
+        add("ops:2", r#"["invalid"]"#, 7);
+        assert!(thala_store::facts::load_interventions(&db).is_err());
+        assert_eq!(jobs(), vec![digest]);
     }
 
     #[test]

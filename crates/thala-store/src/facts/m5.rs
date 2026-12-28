@@ -630,6 +630,16 @@ fn decode_intervention(
 
 /// 全部介入列（依 recorded_seq）。
 pub fn load_interventions(connection: &Connection) -> Result<Vec<InterventionRecord>, StoreError> {
+    let mut records = Vec::new();
+    visit_interventions(connection, &mut |row| records.push(row))?;
+    Ok(records)
+}
+
+/// 依 load_interventions 的次序逐筆解碼。任何一列讀取失敗，呼叫端要捨棄已累計的結果。
+pub fn visit_interventions(
+    connection: &Connection,
+    visit: &mut dyn FnMut(InterventionRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(&format!(
         "SELECT {INTERVENTION_COLUMNS} FROM interventions ORDER BY recorded_seq, intervention_id"
     ))?;
@@ -643,11 +653,11 @@ pub fn load_interventions(connection: &Connection) -> Result<Vec<InterventionRec
             ),
         ))
     })?;
-    rows.map(|row| {
+    for row in rows {
         let (fields, times) = row?;
-        decode_intervention(fields, times)
-    })
-    .collect()
+        visit(decode_intervention(fields, times)?);
+    }
+    Ok(())
 }
 
 /// 單一介入列。

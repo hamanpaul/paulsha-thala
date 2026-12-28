@@ -2761,10 +2761,11 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
                 right.binding.job.attempt,
             ))
     });
-    let find_job = jobs_by_reference(&facts.jobs);
+    let mut jobs = None;
     let mut applied_results = Vec::new();
     let mut history_only = Vec::new();
     for result in results {
+        let find_job = jobs.get_or_insert_with(|| jobs_by_reference(&facts.jobs));
         let Some(job) = find_job(&result.binding.job) else {
             history_only.push((result.binding.job.clone(), vec![BindingMismatch::JobId]));
             continue;
@@ -2854,8 +2855,8 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         })
         .unwrap_or_default();
 
-    let mut retry_counts = BTreeMap::new();
-    let mut retry_counted_jobs = BTreeSet::new();
+    // 每個 job 與 attempt 只記一次，保留最先出現的 stage 和是否已符合重試條件。
+    let mut retry_jobs = BTreeMap::new();
     for result in &applied_results {
         if let JobOutcome::Failed(class) = result.outcome {
             if matches!(
@@ -2866,42 +2867,32 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
                     .isolation_retried_attempts
                     .contains(&result.binding.job))
             {
-                if let Some(job) = find_job(&result.binding.job) {
-                    if retry_counted_jobs.insert(job.r#ref.clone()) {
-                        *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
-                    }
-                }
+                retry_jobs.insert(&result.binding.job, (None, true));
             }
         }
     }
-    for job_ref in &contract_violation_jobs {
-        if let Some(job) = find_job(job_ref) {
-            if retry_counted_jobs.insert(job.r#ref.clone()) {
-                *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
+    for job in &contract_violation_jobs {
+        retry_jobs.insert(job, (None, true));
+    }
+    for decision in &facts.decisions {
+        if let DecisionKind::CandidateNotRetained { job, .. } = &decision.kind {
+            retry_jobs.entry(job).or_default();
+        }
+    }
+    if !retry_jobs.is_empty() {
+        for job in &facts.jobs {
+            if let Some((stage, retry)) = retry_jobs.get_mut(&job.r#ref) {
+                stage.get_or_insert(&job.stage);
+                // candidate 未保留時，任一筆同次嘗試的已終止 builder 即符合條件。
+                *retry |= job.persona == Persona::Builder
+                    && matches!(job.state, JobState::Terminal { .. });
             }
         }
     }
-    let candidate_not_retained_jobs = facts
-        .decisions
-        .iter()
-        .filter_map(|decision| match &decision.kind {
-            DecisionKind::CandidateNotRetained { job, .. } => Some(job),
-            _ => None,
-        })
-        .filter(|job_ref| {
-            facts.jobs.iter().any(|job| {
-                job.r#ref == **job_ref
-                    && job.persona == Persona::Builder
-                    && matches!(job.state, JobState::Terminal { .. })
-            })
-        })
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    for job_ref in candidate_not_retained_jobs {
-        if let Some(job) = find_job(&job_ref) {
-            if retry_counted_jobs.insert(job.r#ref.clone()) {
-                *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
-            }
+    let mut retry_counts = BTreeMap::new();
+    for (stage, retry) in retry_jobs.into_values() {
+        if let (Some(stage), true) = (stage, retry) {
+            *retry_counts.entry(stage.clone()).or_insert(0) += 1;
         }
     }
 
@@ -15657,6 +15648,49 @@ mod wp5_domain_rule_tests {
                     if ready.stage == job.stage && ready.attempt == job.r#ref.attempt + 1
             ),
             "builder crash must dispatch the next same-stage attempt: {step:#?}"
+        );
+    }
+
+    #[test]
+    fn candidate_not_retained_counts_the_first_matching_stage_once_per_attempt() {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            1,
+        );
+        facts.pending_results.clear();
+        let builder = facts
+            .jobs
+            .iter()
+            .find(|job| job.stage == StageId::from("build"))
+            .unwrap()
+            .clone();
+        let mut first = builder.clone();
+        first.stage = StageId::from("first");
+        first.state = JobState::Ready;
+        first.persona = Persona::Reviewer;
+        let mut later = builder.clone();
+        later.r#ref.attempt += 1;
+        facts.jobs = vec![first.clone(), later];
+        for seq in [501, 502] {
+            facts.decisions.push(Decision {
+                id: DecisionId::from(format!("discard-{seq}")),
+                claim: Some(facts.claim.id.clone()),
+                kind: DecisionKind::CandidateNotRetained {
+                    commit: CommitId::from("unretained"),
+                    job: builder.r#ref.clone(),
+                    reason: NonEmptyString::new("unretained").unwrap(),
+                },
+                seq: Seq(seq),
+            });
+        }
+        assert!(reconcile_from_facts(&facts).retry_counts.is_empty());
+
+        // 同一次嘗試只要有已終止的 builder 即符合，重試歸到輸入順序的第一筆。
+        facts.jobs.push(builder);
+        assert_eq!(
+            reconcile_from_facts(&facts).retry_counts,
+            BTreeMap::from([(first.stage, 1)])
         );
     }
 

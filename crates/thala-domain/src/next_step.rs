@@ -2736,14 +2736,21 @@ pub(crate) fn reconcile_from_facts(facts: &ClaimFacts) -> Reconciled {
 }
 
 fn jobs_by_reference<'a>(
-    jobs: impl IntoIterator<Item = &'a Job>,
-) -> impl Fn(&JobRef) -> Option<&'a Job> {
-    let mut jobs = jobs.into_iter().collect::<Vec<_>>();
-    jobs.sort_by(|left, right| left.r#ref.cmp(&right.r#ref));
-    // 穩定排序後取同一 job 與 attempt 的第一筆，與原輸入順序一致。
-    move |id: &JobRef| {
-        let i = jobs.partition_point(|job| &job.r#ref < id);
-        jobs.get(i).copied().filter(|job| &job.r#ref == id)
+    jobs: impl IntoIterator<Item = &'a Job> + Clone + 'a,
+    queries: usize,
+) -> impl Fn(&JobRef) -> Option<&'a Job> + 'a {
+    // 結果只有一、兩筆時直接搜尋。多次查詢才排序，同一 job 與 attempt 仍取第一筆。
+    let sorted = (queries > 2).then(|| {
+        let mut index = jobs.clone().into_iter().collect::<Vec<_>>();
+        index.sort_by(|left, right| left.r#ref.cmp(&right.r#ref));
+        index
+    });
+    move |id| {
+        let Some(index) = &sorted else {
+            return jobs.clone().into_iter().find(|job| &job.r#ref == id);
+        };
+        let i = index.partition_point(|job| &job.r#ref < id);
+        index.get(i).copied().filter(|job| &job.r#ref == id)
     }
 }
 
@@ -2761,11 +2768,10 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
                 right.binding.job.attempt,
             ))
     });
-    let mut jobs = None;
+    let find_job = jobs_by_reference(&facts.jobs, results.len());
     let mut applied_results = Vec::new();
     let mut history_only = Vec::new();
     for result in results {
-        let find_job = jobs.get_or_insert_with(|| jobs_by_reference(&facts.jobs));
         let Some(job) = find_job(&result.binding.job) else {
             history_only.push((result.binding.job.clone(), vec![BindingMismatch::JobId]));
             continue;
@@ -4589,7 +4595,8 @@ fn find_producers_inner(
         {
             continue;
         }
-        let find_job = jobs.get_or_insert_with(|| jobs_by_reference(&facts.jobs));
+        let find_job = jobs
+            .get_or_insert_with(|| jobs_by_reference(&facts.jobs, reconciled.history_only.len()));
         let Some(job) = find_job(job_ref) else {
             continue;
         };
@@ -8434,7 +8441,10 @@ fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureC
         return None;
     }
     // 同一 job 與 attempt 也可能有不同 stage 的紀錄，先限制 stage 才能保留第一筆。
-    let find_job = jobs_by_reference(facts.jobs.iter().filter(|job| &job.stage == stage));
+    let find_job = jobs_by_reference(
+        facts.jobs.iter().filter(|job| &job.stage == stage),
+        facts.pending_results.len(),
+    );
     let latest = facts
         .pending_results
         .iter()
@@ -9949,7 +9959,7 @@ pub(crate) fn agent_model_contract_violation_jobs(facts: &ClaimFacts) -> BTreeSe
     if facts.pending_results.is_empty() {
         return BTreeSet::new();
     }
-    let find_job = jobs_by_reference(&facts.jobs);
+    let find_job = jobs_by_reference(&facts.jobs, facts.pending_results.len());
     facts
         .pending_results
         .iter()
@@ -15743,6 +15753,27 @@ mod wp5_domain_rule_tests {
             terminal_exit: None,
         });
         (facts, job)
+    }
+
+    #[test]
+    fn job_lookup_keeps_the_first_reference_with_or_without_a_stage_filter() {
+        let (_, job) = sandbox_failure_facts();
+        let mut other = job.clone();
+        other.stage = StageId::from("other");
+        let mut retry = job.clone();
+        retry.r#ref.attempt += 1;
+        let jobs = [other, retry, job.clone(), job.clone()];
+        let mut missing = job.r#ref.clone();
+        missing.attempt += 2;
+        for queries in [1, 2, 3] {
+            let all = jobs_by_reference(&jobs, queries);
+            let stage = jobs_by_reference(jobs.iter().filter(|j| j.stage == job.stage), queries);
+            assert!(std::ptr::eq(all(&job.r#ref).unwrap(), &jobs[0]));
+            assert!(std::ptr::eq(stage(&job.r#ref).unwrap(), &jobs[2]));
+            assert!(std::ptr::eq(stage(&jobs[1].r#ref).unwrap(), &jobs[1]));
+            assert!(all(&missing).is_none());
+            assert!(stage(&missing).is_none());
+        }
     }
 
     #[test]

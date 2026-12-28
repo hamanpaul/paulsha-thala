@@ -1188,6 +1188,59 @@ fn claim_ready_seq_allocated_by_store() {
 }
 
 #[test]
+fn job_results_keep_sequence_order_and_late_errors_across_temp_tables() {
+    use thala_store::facts::{load_job_results, visit_job_results};
+
+    let (db, facts) = seeded_facts();
+    let mut evidence = facts.evidence[0].clone();
+    for suffix in ["z", "a", "b"] {
+        insert_origin_result(
+            &db,
+            &facts,
+            &mut evidence,
+            suffix,
+            JobOutcome::Completed {
+                payload: serde_json::json!(suffix),
+            },
+            Some(0),
+        );
+    }
+    let original = load_job_results(&db, &facts.claim.id).unwrap();
+    db.execute_batch(
+        "CREATE TEMP TABLE job_results AS SELECT * FROM main.job_results
+         WHERE job_id IN ('evidence-origin-a','evidence-origin-b','evidence-origin-z')
+         ORDER BY job_id DESC;
+         UPDATE job_results SET result_seq = CASE WHEN job_id='evidence-origin-b' THEN 1 ELSE 2 END;"
+    ).unwrap();
+    let mut seen = Vec::new();
+    visit_job_results(&db, &facts.claim.id, &mut |result| seen.push(result)).unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|r| r.binding.job.job.as_ref())
+            .collect::<Vec<_>>(),
+        [
+            "evidence-origin-b",
+            "evidence-origin-a",
+            "evidence-origin-z"
+        ]
+    );
+    db.execute_batch(
+        "UPDATE job_results SET binding_json = '{', terminal_exit = x'ff'
+         WHERE job_id = 'evidence-origin-z';",
+    )
+    .unwrap();
+    let mut prefix = Vec::new();
+    let err =
+        visit_job_results(&db, &facts.claim.id, &mut |result| prefix.push(result)).unwrap_err();
+    assert_eq!(prefix, seen[..2]);
+    assert!(matches!(err,
+        StoreError::Sqlite(rusqlite::Error::InvalidColumnType(6, name, _)) if name == "terminal_exit"
+    ));
+    db.execute_batch("DROP TABLE temp.job_results").unwrap();
+    assert_eq!(load_job_results(&db, &facts.claim.id).unwrap(), original);
+}
+
+#[test]
 fn evidence_checks_all_result_bindings_before_unrelated_acceptance() {
     let (connection, facts) = seeded_facts();
     let mut evidence = facts.evidence[0].clone();

@@ -82,5 +82,8 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
-[profile.release.package.libsqlite3-sys]
-opt-level = 2
+# 限定在通用領域與命令列解析程式。SQLite 沿用以執行速度為主的設定。
+[profile.release.package]
+libsqlite3-sys = { opt-level = 2 }
+thala-domain = { opt-level = "z" }
+clap_builder = { opt-level = "z" }

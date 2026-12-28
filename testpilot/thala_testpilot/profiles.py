@@ -33,6 +33,10 @@ SQLITE = ('profile.release.package.libsqlite3-sys.opt-level="s"',)
 OPTIONS = {
     "default": (),
     "code": SMALL,
+    "domain": (
+        'profile.release.package.thala-domain.opt-level="z"',
+        'profile.release.package.clap_builder.opt-level="s"',
+    ),
     "tools": tuple(
         f'profile.release.package.{name}.opt-level="z"'
         for name in (

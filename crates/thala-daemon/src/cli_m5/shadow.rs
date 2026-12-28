@@ -12,7 +12,7 @@ use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use thala_domain::capability::ShadowAuditView;
 use thala_domain::judgment_provider::JudgmentProviderCallRecord;
-use thala_store::facts::{load_judgment_provider_calls, load_shadow_audit, load_shadow_inputs};
+use thala_store::facts::{load_shadow_audit, visit_judgment_provider_calls, visit_shadow_inputs};
 
 use super::trial::{open_read, refuse};
 use crate::cli::CliError;
@@ -125,35 +125,53 @@ fn export(
     let transaction = connection
         .unchecked_transaction()
         .map_err(|_| CliError::Store)?;
-    let inputs = load_shadow_inputs(&transaction)
-        .map_err(|_| CliError::Store)?
+    // 舊列仍須通過完整驗證。讀完資料才處理匯出格式錯誤，維持 store 錯誤的優先順序。
+    let mut inputs = Vec::new();
+    visit_shadow_inputs(&transaction, &mut |input| {
+        if input.recorded_seq.0 > since {
+            inputs.push(serde_json::to_value(input));
+        }
+    })
+    .map_err(|_| CliError::Store)?;
+    let inputs = inputs
         .into_iter()
-        .filter(|input| input.recorded_seq.0 > since)
-        .map(|input| serde_json::to_value(input).map_err(|_| CliError::Io))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| CliError::Io)?;
     let results = load_results(&transaction, since)?;
-    let calls: Vec<Value> = load_judgment_provider_calls(&transaction)
-        .map_err(|_| CliError::Store)?
-        .iter()
-        .filter(|call| call.recorded_seq.0 > since)
-        .map(call_summary)
-        .collect();
+    let mut calls = Vec::new();
+    visit_judgment_provider_calls(&transaction, &mut |call| {
+        if call.recorded_seq.0 > since {
+            calls.push(call_summary(&call));
+        }
+    })
+    .map_err(|_| CliError::Store)?;
     transaction.commit().map_err(|_| CliError::Store)?;
 
     let context = SecretScanContext::for_config(config, environment);
-    let document = json!({
-        "since": since,
-        "inputs": inputs,
-        "results": results,
-        "calls": calls,
-        // 憑證物化檔只有 root 可讀（I-JP3），以 thala-core 執行時這裡不為 0：值的比對是部分的。
-        "secret_scan_skipped_files": context.skipped_files(),
-    });
+    // 直接移入三組資料，避免重新序列化為另一份 JSON 樹。
+    let document = Value::Object(
+        [
+            ("since".into(), Value::from(since)),
+            ("inputs".into(), Value::Array(inputs)),
+            ("results".into(), Value::Array(results)),
+            ("calls".into(), Value::Array(calls)),
+            // 憑證物化檔只有 root 可讀（I-JP3），以 thala-core 執行時這裡不為 0：值的比對是部分的。
+            (
+                "secret_scan_skipped_files".into(),
+                Value::from(context.skipped_files()),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
     let body = serde_json::to_string_pretty(&document).map_err(|_| CliError::Io)?;
     // 掃描器的路徑片段規則只看 JSON 字串值；`actual`、`answer` 是自由 JSON，鍵另外過同一函式。
-    let mut keys = Vec::new();
-    collect_object_keys(&document, &mut keys);
-    let keys = serde_json::to_vec(&keys).map_err(|_| CliError::Io)?;
+    let keys = {
+        let mut names = Vec::new();
+        collect_object_keys(&document, &mut names);
+        serde_json::to_vec(&names).map_err(|_| CliError::Io)?
+    };
+    drop(document);
     if outbound_secret_scan(body.as_bytes(), &context).is_err()
         || outbound_secret_scan(&keys, &context).is_err()
     {
@@ -228,11 +246,11 @@ fn call_summary(call: &JudgmentProviderCallRecord) -> Value {
     })
 }
 
-fn collect_object_keys(value: &Value, keys: &mut Vec<String>) {
+fn collect_object_keys<'a>(value: &'a Value, keys: &mut Vec<&'a str>) {
     match value {
         Value::Object(fields) => {
             for (key, item) in fields {
-                keys.push(key.clone());
+                keys.push(key);
                 collect_object_keys(item, keys);
             }
         }

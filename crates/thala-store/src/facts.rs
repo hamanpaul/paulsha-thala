@@ -4520,14 +4520,21 @@ fn visit_shadow_input_rows(
 pub fn load_shadow_inputs(
     connection: &Connection,
 ) -> Result<Vec<thala_domain::capability::ShadowInputRecord>, StoreError> {
+    let mut inputs = Vec::new();
+    visit_shadow_inputs(connection, &mut |input| inputs.push(input))?;
+    Ok(inputs)
+}
+
+/// 依 recorded_seq 先後逐項驗證，含呼叫端不保留的輸入。失敗時應丟棄先前收到的資料。
+pub fn visit_shadow_inputs(
+    connection: &Connection,
+    visit: &mut dyn FnMut(thala_domain::capability::ShadowInputRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare_cached(
         "SELECT i.rowid FROM judgment_shadow_inputs i ORDER BY i.recorded_seq, i.shadow_id",
     )?;
-    let mut inputs = Vec::new();
-    visit_shadow_input_rows(connection, statement.query([])?, &mut |input| {
-        inputs.push(input)
-    })?;
-    Ok(inputs)
+    let rows = statement.query([])?;
+    visit_shadow_input_rows(connection, rows, visit)
 }
 
 /// 同步清單 10 ③：provider 尚未收斂的輸入（`judgment_shadow_inputs` 左接該 provider 的 `judgment_shadow_results`

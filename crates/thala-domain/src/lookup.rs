@@ -1,4 +1,4 @@
-pub(crate) fn first_by_key<'a, T, K: Ord + 'a>(
+pub(crate) fn first_by_key<'a, T, K: Ord + std::hash::Hash + 'a>(
     rows: &'a [T],
     key: impl Fn(&T) -> &K,
 ) -> impl FnMut(&K) -> Option<&'a T> {
@@ -18,13 +18,14 @@ pub(crate) fn first_by_key<'a, T, K: Ord + 'a>(
             direct = direct.saturating_sub(1);
             return rows.iter().find(|row| key(row) == id);
         }
-        let ordered = index.get_or_insert_with(|| {
-            let mut ordered: Vec<_> = rows.iter().collect();
-            // 穩定排序後取第一筆，維持原本重複鍵的選擇順序。
-            ordered.sort_by(|a, b| key(a).cmp(key(b)));
-            ordered
+        let first = index.get_or_insert_with(|| {
+            let mut first = std::collections::HashMap::with_capacity(rows.len());
+            // 只按鍵讀取。相同鍵保留原順序的第一筆，不依索引排列輸出。
+            for row in rows {
+                first.entry(key(row)).or_insert(row);
+            }
+            first
         });
-        let i = ordered.partition_point(|row| key(row) < id);
-        ordered.get(i).copied().filter(|row| key(row) == id)
+        first.get(id).copied()
     }
 }

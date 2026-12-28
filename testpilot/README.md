@@ -49,6 +49,7 @@ out="$PWD/target/testpilot"
 | 安裝交接檔、報表檔與分段檢查 | `compare-installer-files`、`compare-evidence-files`、`test-report-evidence` |
 | job result 欄位與隔離的 snapshot | `compare-job-results`、`probe-snapshot-filters` |
 | 探針本地埠的繼承和釋放 | `test-probe-inheritance` |
+| doctor 寫檔與 gate 歷史 | `test-envelope`、`compare-doctor-output`、`compare-gate-records` |
 | 解析 Dockerfile 中的 npm 相依套件與驗證安裝 | `check-harness-dependencies`、`test-locked-install` |
 | 整合測試用的七個執行檔 | `measure-test-binaries` |
 
@@ -75,6 +76,8 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 - `compare-planner-outputs`、`compare-child-names`、`compare-candidate-references`、`compare-finding-order` 各比對 4,096 組結果。前者分別執行兩個版本。後三者取出兩版的實際函式，使用相同的輸入交錯執行，以執行緒 CPU 時間比較。
 - `compare-job-results` 核對 1,470 組欄位型別、JSON 和解碼順序，另用三種筆數與長度比對整批載入及逐列處理。
 - `probe-snapshot-filters` 只在合成副本建立兩個索引。各用有、無隔離紀錄的副本比較四種查詢，核對每個欄位的內容、順序和筆數。`scans.json` 記錄副本大小與每組計時，不列入正式版重讀成績。
+- `test-envelope` 分別跑寫檔單元測試和 envelope 整合測試。`compare-doctor-output` 比對五種報告的內容和權限，另驗證寫入超過檔案大小上限、目標是目錄及暫存檔已存在時的行為。
+- `compare-gate-records` 比對 15,688 組 gate 歷史及各欄位解碼失敗的次序。三種資料規模各量測全部記錄、指定記錄及 review 查詢，記錄每組的時間與峰值記憶體。
 - `compare-installer-files` 核對 244 種長度，另核對目錄、檔案不存在與符號連結。`compare-evidence-files` 核對 64,938 組輸入、短讀取與區段交界，並量測二進位、文字、JSON、密集標點及八種樣式均命中的輸入。兩案都以同一檔案的摘要核對輸出。
 - `test-probe-inheritance` 只在本機回送位址執行 100 輪。拒絕連線後，父行程關閉探針，子行程持有期間該埠仍須無法重綁。回收子行程後須可重綁。
 - `measure-test-binaries` 使用目前工作區的 Cargo 測試建置清單。只計整合測試實際使用的七個執行檔。兩版要分別指定各自的 checkout 與建置目錄。

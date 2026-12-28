@@ -11,7 +11,7 @@ from .compare import compare
 from .containers import build_image, container_suite, harness_dependencies
 from .cross_checks import gate_paths, migrations, plans, result_rows
 from .distribution import distribution
-from .doctor import doctor_cycle, history
+from .doctor import doctor_cycle, doctor_output, history
 from .domain import daemon_pair, domain, next_steps, order_pair, snapshot_encoding
 from .evidence import evidence
 from .files import files
@@ -29,7 +29,7 @@ from .release import bundle, inspect_bins, symbol_sizes, test_binaries
 from .report import report
 from .root import root_suite
 from .shadow import shadow
-from .store_rows import deadlines, job_rows, merge_queue, reservations
+from .store_rows import deadlines, gate_records, job_rows, merge_queue, reservations
 from .tables import tables
 from .timings import (
     job_windows,
@@ -101,8 +101,10 @@ actions = {
     "evidence": evidence,
     "files": files,
     "doctor-cycle": doctor_cycle,
+    "doctor-output": doctor_output,
     "history": history,
     "job-rows": job_rows,
+    "gate-records": gate_records,
     "merge-queue": merge_queue,
     "reservations": reservations,
     "provider-deadlines": deadlines,

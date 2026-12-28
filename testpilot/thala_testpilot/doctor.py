@@ -6,6 +6,8 @@ import itertools
 import json
 import os
 import sqlite3
+import stat
+import sys
 from contextlib import closing
 
 from .build import compile_probe, digest
@@ -14,7 +16,7 @@ from .distribution import samples
 from .domain import extract, functions
 from .measure import example
 from .process import Run, check
-from .timings import record
+from .timings import build_pair, record
 
 # 輸入列數、去重後由 store 產生的記錄數。
 COUNTS = {
@@ -369,3 +371,104 @@ def history(run: Run) -> dict:
                     }
                 )
     return {"baseline": rev, "cpu": int(cpu), **record(run, rows)}
+
+
+def doctor_output(run: Run) -> dict:
+    before, rev = baseline(run)
+    tools = build_pair(run, before, "doctor_output")
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    for name, count, repeat in [
+        ("empty", 0, 0),
+        ("one", 1, 4),
+        ("edge", 3, 1023),
+        ("many", 65536, 8),
+        ("wide", 1, 1048576),
+    ]:
+        root = run.work / name
+        report = root / "daemon-doctor.json"
+        expected = None
+        for trial in range(4):
+            for version, ctx, tool in tools[::-1] if trial % 2 else tools:
+                if root.exists():
+                    (root / "daemon-doctor.json.tmp").write_bytes(b"old")
+                sample = ctx.run(
+                    "taskset", "-c", cpu, tool, root, str(count), str(repeat)
+                )
+                status, elapsed = sample.text().split()
+                check(status == "ok" and int(elapsed) > 0, "doctor 報告寫入失敗")
+                info = report.stat()
+                check(
+                    (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+                    == (root.stat().st_uid, root.stat().st_gid, 0o640),
+                    "擁有者或權限不同",
+                )
+                check(list(root.iterdir()) == [report], "留下未清理的暫存檔")
+                sha = digest(report)
+                if expected is None:
+                    check(
+                        len(json.loads(report.read_bytes())) == count,
+                        "doctor 報告筆數不同",
+                    )
+                    expected = sha
+                check(sha == expected, "doctor 報告的位元組或順序不同")
+                rows.append(
+                    {
+                        "workload": name,
+                        "round": trial + 1,
+                        "version": version,
+                        "ns": int(elapsed),
+                        "bytes": info.st_size,
+                        "sha256": sha,
+                        **sample.metrics(),
+                    }
+                )
+    errors = {}
+    for case in ("size", "rename", "stale"):
+        for version, ctx, tool in tools:
+            root = run.work / (case + "-" + version)
+            root.mkdir()
+            report = root / "daemon-doctor.json"
+            stale = root / "daemon-doctor.json.tmp"
+            wrapper = []
+            if case == "rename":
+                report.mkdir()
+            else:
+                report.write_bytes(b"old")
+                if case == "stale":
+                    stale.mkdir()
+                else:
+                    # 只在子行程限制檔案長度。保留第一個 write 的成功部分，再檢查失敗清理。
+                    wrapper = [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        (
+                            "import os,resource,signal,sys\n"
+                            "signal.signal(signal.SIGXFSZ,signal.SIG_IGN)\n"
+                            "resource.setrlimit(resource.RLIMIT_FSIZE,(8192,8192))\n"
+                            "os.execv(sys.argv[1],sys.argv[1:])"
+                        ),
+                    ]
+            sample = ctx.run(*wrapper, tool, root, "2", "32768")
+            value = sample.text().strip()
+            check(
+                value.startswith("err ") and errors.setdefault(case, value) == value,
+                "doctor 寫入失敗時錯誤不同",
+            )
+            check(
+                report.is_dir() if case == "rename" else report.read_bytes() == b"old",
+                "舊報告被覆寫",
+            )
+            check(
+                set(root.iterdir())
+                == ({report, stale} if case == "stale" else {report}),
+                "失敗後目錄內容不同",
+            )
+    return {
+        "baseline": rev,
+        "cpu": int(cpu),
+        "error_cases": len(errors),
+        "errors": errors,
+        **record(run, rows),
+    }

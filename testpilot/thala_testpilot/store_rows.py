@@ -10,7 +10,7 @@ from contextlib import closing
 
 from .build import PROBES, compile_probe, digest
 from .compare import baseline
-from .domain import functions
+from .domain import extract, functions
 from .process import Run, check
 from .timings import build_pair, record
 
@@ -321,3 +321,74 @@ def deadlines(run: Run) -> dict:
         "errors": errors,
         **record(run, rows),
     }
+
+
+def gate_records(run: Run) -> dict:
+    before, rev = baseline(run)
+    schema = (run.root / "crates/thala-store/migrations/0002_m2.sql").read_text()
+    ddl = extract(schema, r"^CREATE TABLE gates \(.*?^\);$", "gate 定義")
+    parts = [f'const SCHEMA: &str=r#"{ddl}"#;']
+    for label, ctx in (("previous", before), ("current", run)):
+        text = (ctx.root / "crates/thala-store/src/facts.rs").read_text()
+        parts += [
+            "mod " + label + " {use super::*;",
+            extract(
+                text,
+                r"^trait FromJson: Sized \{.*?^macro_rules! impl_from_json \{.*?^\}$",
+                "JSON 欄位解碼",
+            ),
+            "impl_from_json!(Digest,BTreeSet<Surface>,BTreeSet<String>);",
+        ]
+        names = "decode digest seq"
+        if "fn decode_quoted" in text:
+            names += " decode_quoted"
+        if label == "previous":
+            names += " load_gate_records"
+        else:
+            parts.append(
+                extract(text, r"^type VisitGateRow<'a>[^\n]+;$", "gate 資料列")
+            )
+            names += (
+                " text_column load_evidence_gate visit_gate_records visit_gate_rows"
+            )
+        parts += [
+            functions(text, names).replace(
+                "fn visit_gate_records(", "pub(super) fn visit_gate_records("
+            ),
+            "}",
+        ]
+    tool = compile_probe(run, "gate_records", support="\n".join(parts))
+    checks = int(run.run(tool).text())
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    for n, size, repeats in [(16, 128, 256), (4096, 128, 2), (2048, 16384, 1)]:
+        db = run.work / f"gates-{n}.db"
+        run.run(tool, db, "init", str(n), str(size))
+        for name, key, expected in (
+            ("first", 1, size),
+            ("review", 0, 0),
+            ("all", n, n),
+        ):
+            modes = ("all0", "all1") if name == "all" else ("old", "new")
+            options = list(zip(("baseline", "candidate"), modes, strict=True))
+            for trial in range(4):
+                for label, mode in options[::-1] if trial % 2 else options:
+                    result = run.run(
+                        "taskset", "-c", cpu, tool, db, mode, str(key), str(repeats)
+                    )
+                    value, ns = map(int, result.text().split())
+                    check(
+                        value == expected * repeats and ns > 0,
+                        "gate 的內容長度或總數不符",
+                    )
+                    rows.append(
+                        {
+                            "workload": f"{name}-{n}-{size}",
+                            "round": trial + 1,
+                            "version": label,
+                            "ns": ns,
+                            "iterations": repeats,
+                            **result.metrics(),
+                        }
+                    )
+    return {"baseline": rev, "checks": checks, "cpu": int(cpu), **record(run, rows)}

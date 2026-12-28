@@ -1,0 +1,38 @@
+id: test-envelope
+name: 核對 envelope、暫存寫檔、doctor 權限與原子替換
+tools:
+- cargo
+steps:
+- id: lib
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - 'envelope_io::tests::'
+  timeout: 3600
+- id: integration
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - envelope
+  timeout: 3600
+pass_criteria:
+- step: lib
+  equals: &id001
+    exit_code: 0
+    failed: 0
+  at_least: &id002
+    passed: 1
+- step: integration
+  equals: *id001
+  at_least: *id002

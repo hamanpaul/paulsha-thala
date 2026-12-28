@@ -9082,8 +9082,7 @@ pub fn cancel_claim(
             kind: DecisionKind::Reject {
                 reason: reason.clone(),
             },
-            seq: Seq(u64::try_from(seq)
-                .map_err(|_| StoreError::InvalidData("facts 序號為負值".into()))?),
+            seq: facts_seq_from_sql(seq)?,
         };
         insert_decision_with_origin_tx(tx, &decision, Some("main_agent_cli"))?;
         close_claim_tx(
@@ -9182,6 +9181,10 @@ fn current_facts_seq(tx: &Transaction<'_>) -> Result<Seq, StoreError> {
         [],
         |row| row.get(0),
     )?;
+    facts_seq_from_sql(value)
+}
+
+fn facts_seq_from_sql(value: i64) -> Result<Seq, StoreError> {
     u64::try_from(value)
         .map(Seq)
         .map_err(|_| StoreError::InvalidData("facts 序號為負值".into()))
@@ -9802,10 +9805,11 @@ fn insert_judgment_row(
     tx.prepare_cached(sql)?.execute(params)
 }
 
+// 在交易內驗證回傳序號，失敗仍回滾。提交後才複製回傳的紀錄，縮短持有寫鎖的時間。
 fn insert_judgment_provider_call_tx(
     tx: &Transaction<'_>,
     record: &thala_domain::judgment_provider::JudgmentProviderCallRecord,
-) -> Result<thala_domain::judgment_provider::JudgmentProviderCallRecord, StoreError> {
+) -> Result<(String, Seq), StoreError> {
     let seq = allocate_seq(tx)?;
     let call_id = format!("jpc-{seq}");
     let inserted = insert_judgment_row(
@@ -9840,14 +9844,7 @@ fn insert_judgment_provider_call_tx(
         ],
     )?;
     witness_bump(tx, "judgment_provider_calls", inserted)?;
-    Ok(
-        thala_domain::judgment_provider::JudgmentProviderCallRecord {
-            call_id,
-            recorded_seq: Seq(u64::try_from(seq)
-                .map_err(|_| StoreError::InvalidData("facts 序號為負值".into()))?),
-            ..record.clone()
-        },
-    )
+    Ok((call_id, facts_seq_from_sql(seq)?))
 }
 
 /// 同步清單 10 ①：寫佇列交來的 shadow 輸入（r5，finding 24：由 worker 自己的交易寫入）。同一
@@ -9862,7 +9859,10 @@ pub fn record_shadow_input(
             "shadow request_digest 與 request 不符".into(),
         ));
     }
-    immediate(connection, |tx| {
+    // 與資料庫無關的編碼先算好，仍在原來的位置檢查錯誤。
+    let request = json_text(request);
+    let actual = serde_json::to_string(&record.actual);
+    let saved = immediate(connection, |tx| {
         let seq = allocate_seq(tx)?;
         let id = format!("shadow-{seq}");
         let inserted = insert_judgment_row(
@@ -9876,9 +9876,9 @@ pub fn record_shadow_input(
                 record.job.as_ref().map(|job| job.job.as_ref()),
                 record.job.as_ref().map(|job| job.attempt),
                 enum_tag(&record.request.point)?,
-                json_text(request)?,
+                request?,
                 record.request_digest.to_string(),
-                serde_json::to_string(&record.actual)?,
+                actual?,
                 record.feature_schema_revision,
                 sqlite_units(record.recorded_unix, "recorded_unix")?,
                 seq,
@@ -9888,13 +9888,15 @@ pub fn record_shadow_input(
         if inserted == 0 {
             return Ok(None);
         }
-        Ok(Some(thala_domain::capability::ShadowInputRecord {
+        Ok(Some((id, facts_seq_from_sql(seq)?)))
+    })?;
+    Ok(saved.map(
+        |(id, recorded_seq)| thala_domain::capability::ShadowInputRecord {
             id,
-            recorded_seq: Seq(u64::try_from(seq)
-                .map_err(|_| StoreError::InvalidData("facts 序號為負值".into()))?),
+            recorded_seq,
             ..record.clone()
-        }))
-    })
+        },
+    ))
 }
 
 /// 同步清單 10 ②：寫代理事件（讀代理 pipe 並驗證後）；event_id 與 recorded_seq 由 store 指派。
@@ -9902,7 +9904,7 @@ pub fn record_judgment_proxy_event(
     connection: &rusqlite::Connection,
     record: &thala_domain::judgment_provider::JudgmentProxyEventRecord,
 ) -> Result<thala_domain::judgment_provider::JudgmentProxyEventRecord, StoreError> {
-    immediate(connection, |tx| {
+    let (event_id, recorded_seq) = immediate(connection, |tx| {
         let seq = allocate_seq(tx)?;
         let event_id = format!("jpx-{seq}");
         let inserted = insert_judgment_row(
@@ -9930,12 +9932,12 @@ pub fn record_judgment_proxy_event(
             ],
         )?;
         witness_bump(tx, "judgment_proxy_events", inserted)?;
-        Ok(thala_domain::judgment_provider::JudgmentProxyEventRecord {
-            event_id,
-            recorded_seq: Seq(u64::try_from(seq)
-                .map_err(|_| StoreError::InvalidData("facts 序號為負值".into()))?),
-            ..record.clone()
-        })
+        Ok((event_id, facts_seq_from_sql(seq)?))
+    })?;
+    Ok(thala_domain::judgment_provider::JudgmentProxyEventRecord {
+        event_id,
+        recorded_seq,
+        ..record.clone()
     })
 }
 
@@ -9944,9 +9946,16 @@ pub fn record_judgment_provider_call(
     connection: &rusqlite::Connection,
     record: &thala_domain::judgment_provider::JudgmentProviderCallRecord,
 ) -> Result<thala_domain::judgment_provider::JudgmentProviderCallRecord, StoreError> {
-    immediate(connection, |tx| {
+    let (call_id, recorded_seq) = immediate(connection, |tx| {
         insert_judgment_provider_call_tx(tx, record)
-    })
+    })?;
+    Ok(
+        thala_domain::judgment_provider::JudgmentProviderCallRecord {
+            call_id,
+            recorded_seq,
+            ..record.clone()
+        },
+    )
 }
 
 /// 同步清單 10 ⑤：收斂時在同一交易寫最後一列呼叫與 `judgment_shadow_results`；`final_call` 由 store 填入；
@@ -9967,8 +9976,16 @@ pub fn record_judgment_shadow_result(
             "shadow 結果與最後呼叫的 shadow／provider 不符".into(),
         ));
     }
-    immediate(connection, |tx| {
-        let call = insert_judgment_provider_call_tx(tx, call)?;
+    let (reply_kind, answer) = match &result.reply {
+        thala_domain::judgment::JudgmentReply::Answer { value, .. } => {
+            ("answer", Some((value, serde_json::to_string(value))))
+        }
+        thala_domain::judgment::JudgmentReply::Unavailable => ("unavailable", None),
+        thala_domain::judgment::JudgmentReply::NotQualified => ("not_qualified", None),
+    };
+    let requested = json(&result.requested);
+    let (call_id, call_seq, agrees, recorded_seq) = immediate(connection, |tx| {
+        let (call_id, call_seq) = insert_judgment_provider_call_tx(tx, call)?;
         let (point, actual): (String, String) = tx
             .prepare_cached(
                 "SELECT point, actual_json FROM judgment_shadow_inputs WHERE shadow_id = ?1",
@@ -9977,14 +9994,12 @@ pub fn record_judgment_shadow_result(
         let point: thala_domain::judgment::JudgmentPoint =
             serde_json::from_value(serde_json::Value::String(point))?;
         let actual: serde_json::Value = serde_json::from_str(&actual)?;
-        let (reply_kind, answer, agrees) = match &result.reply {
-            thala_domain::judgment::JudgmentReply::Answer { value, .. } => (
-                "answer",
-                Some(serde_json::to_string(value)?),
+        let (answer, agrees) = match answer {
+            Some((value, encoded)) => (
+                Some(encoded?),
                 thala_domain::capability::shadow_agreement(point, &actual, value),
             ),
-            thala_domain::judgment::JudgmentReply::Unavailable => ("unavailable", None, None),
-            thala_domain::judgment::JudgmentReply::NotQualified => ("not_qualified", None, None),
+            None => (None, None),
         };
         let seq = allocate_seq(tx)?;
         let inserted = insert_judgment_row(
@@ -9994,8 +10009,8 @@ pub fn record_judgment_shadow_result(
             params![
                 result.shadow,
                 result.provider_id,
-                call.call_id,
-                json(&result.requested)?,
+                call_id,
+                requested?,
                 reply_kind,
                 answer,
                 agrees,
@@ -10004,15 +10019,20 @@ pub fn record_judgment_shadow_result(
             ],
         )?;
         witness_bump(tx, "judgment_shadow_results", inserted)?;
-        let result = thala_domain::capability::ShadowResultRecord {
-            final_call: call.call_id.clone(),
-            agrees,
-            recorded_seq: Seq(u64::try_from(seq)
-                .map_err(|_| StoreError::InvalidData("facts 序號為負值".into()))?),
-            ..result.clone()
-        };
-        Ok((call, result))
-    })
+        Ok((call_id, call_seq, agrees, facts_seq_from_sql(seq)?))
+    })?;
+    let result = thala_domain::capability::ShadowResultRecord {
+        final_call: call_id.clone(),
+        agrees,
+        recorded_seq,
+        ..result.clone()
+    };
+    let call = thala_domain::judgment_provider::JudgmentProviderCallRecord {
+        call_id,
+        recorded_seq: call_seq,
+        ..call.clone()
+    };
+    Ok((call, result))
 }
 
 #[cfg(test)]

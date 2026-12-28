@@ -2109,6 +2109,69 @@ fn repeated_shadow_writes_observe_new_triggers_and_rollback() {
 }
 
 #[test]
+fn shadow_writes_assign_returned_ids_and_reject_negative_sequences_before_commit() {
+    use thala_domain::judgment::JudgmentReply;
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
+
+    let (conn, facts, _) = seeded_m3(2);
+    let mut input = shadow_input(
+        &facts.claim.id,
+        0,
+        serde_json::json!({"選擇": ["甲", "乙"]}),
+    );
+    input.id = "supplied".into();
+    input.recorded_seq = Seq(u64::MAX);
+    // 暫存表只遮住序號來源，讓 INSERT 成功後的序號轉換失敗。交易必須連同該列一起回滾。
+    conn.execute_batch(
+        "CREATE TEMP TABLE sequence(name TEXT PRIMARY KEY, next INTEGER NOT NULL);
+         INSERT INTO sequence VALUES ('facts', -1);",
+    )
+    .unwrap();
+    assert!(matches!(
+        write::record_shadow_input(&conn, &input),
+        Err(StoreError::InvalidData(ref message)) if message == "facts 序號為負值"
+    ));
+    assert_eq!(facts_seq(&conn), -2);
+    assert!(facts::load_shadow_inputs(&conn).unwrap().is_empty());
+    conn.execute_batch("DROP TABLE temp.sequence").unwrap();
+
+    let seq = u64::try_from(facts_seq(&conn)).unwrap() + 1;
+    let saved = write::record_shadow_input(&conn, &input).unwrap().unwrap();
+    input.id = format!("shadow-{seq}");
+    input.recorded_seq = Seq(seq);
+    assert_eq!(saved, input);
+    let mut call = provider_call(&saved.id, 0, JudgmentCallOutcomeKind::Expired);
+    call.call_id = "supplied".into();
+    call.recorded_seq = Seq(u64::MAX);
+    let mut result = thala_domain::capability::ShadowResultRecord {
+        shadow: saved.id,
+        provider_id: call.provider_id.clone(),
+        final_call: "supplied".into(),
+        requested: qualification(),
+        reply: JudgmentReply::Unavailable,
+        agrees: Some(true),
+        evaluated_unix: u64::MAX,
+        recorded_seq: Seq(u64::MAX),
+    };
+    assert!(matches!(
+        write::record_judgment_shadow_result(&conn, &call, &result),
+        Err(StoreError::InvalidData(_))
+    ));
+    assert_eq!(facts_seq(&conn), seq as i64);
+    assert!(facts::load_judgment_provider_calls(&conn)
+        .unwrap()
+        .is_empty());
+    result.evaluated_unix = 200;
+    let saved = write::record_judgment_shadow_result(&conn, &call, &result).unwrap();
+    call.call_id = format!("jpc-{}", seq + 1);
+    call.recorded_seq = Seq(seq + 1);
+    result.final_call = call.call_id.clone();
+    result.agrees = None;
+    result.recorded_seq = Seq(seq + 2);
+    assert_eq!(saved, (call, result));
+}
+
+#[test]
 fn shadow_input_scans_keep_order_limit_and_column_error_priority() {
     let (conn, facts, _) = seeded_m3(2);
     let expected: Vec<_> = (0..2)

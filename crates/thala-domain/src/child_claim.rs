@@ -499,43 +499,67 @@ pub fn child_output_integrated(
     from: &CandidateId,
     output: &CandidateId,
 ) -> bool {
-    let mut pending = vec![from.clone()];
+    child_output_lookup(parent, from)(output)
+}
+
+// 同一來源的多個子產出共用走訪進度。只沿實際的內容來源往回找。
+pub(crate) fn child_output_lookup<'a>(
+    parent: &'a ClaimFacts,
+    from: &'a CandidateId,
+) -> impl FnMut(&CandidateId) -> bool + 'a {
+    let mut pending = vec![from];
     let mut visited = BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        if &id == output {
+    let mut candidates = None;
+    let mut find_job = crate::next_step::job_lookup(&parent.jobs, parent.candidates.len());
+    move |output| {
+        if visited.contains(output) {
             return true;
         }
-        if !visited.insert(id.clone()) {
-            continue;
-        }
-        let Some(candidate) = parent
-            .candidates
-            .iter()
-            .find(|candidate| candidate.id == id)
-        else {
-            continue;
-        };
-        match &candidate.lineage.origin {
-            CandidateOrigin::JobOutput(job) => {
-                if let Some(job) = parent.jobs.iter().find(|record| &record.r#ref == job) {
-                    pending.extend(job.input.candidate_input.iter().cloned());
-                    pending.extend(job.input.child_inputs.values().cloned());
-                }
+        while let Some(&id) = pending.last() {
+            // 命中時保留這個 id。下一筆查詢仍可能要沿它的來源繼續。
+            if id == output {
+                return true;
             }
-            CandidateOrigin::Resync { from, .. }
-            | CandidateOrigin::ConflictResolution { from, .. }
-            | CandidateOrigin::Archive { from } => pending.push(from.clone()),
-            CandidateOrigin::ChildOutput(child) => pending.extend(
+            pending.pop();
+            if !visited.insert(id) {
+                continue;
+            }
+            let candidate = if visited.len() == 1 || parent.candidates.len() <= 48 {
                 parent
-                    .children
+                    .candidates
                     .iter()
-                    .filter(|fact| &fact.id == child)
-                    .filter_map(|fact| fact.terminal_candidate.clone()),
-            ),
-            CandidateOrigin::Imported => {}
+                    .find(|candidate| &candidate.id == id)
+            } else {
+                candidates
+                    .get_or_insert_with(|| crate::next_step::candidates_by_id(&parent.candidates))
+                    .get(id)
+                    .copied()
+            };
+            let Some(candidate) = candidate else {
+                continue;
+            };
+            match &candidate.lineage.origin {
+                CandidateOrigin::JobOutput(job) => {
+                    if let Some(job) = find_job(job) {
+                        pending.extend(job.input.candidate_input.iter());
+                        pending.extend(job.input.child_inputs.values());
+                    }
+                }
+                CandidateOrigin::Resync { from, .. }
+                | CandidateOrigin::ConflictResolution { from, .. }
+                | CandidateOrigin::Archive { from } => pending.push(from),
+                CandidateOrigin::ChildOutput(child) => pending.extend(
+                    parent
+                        .children
+                        .iter()
+                        .filter(|fact| &fact.id == child)
+                        .filter_map(|fact| fact.terminal_candidate.as_ref()),
+                ),
+                CandidateOrigin::Imported => {}
+            }
         }
+        false
     }
-    false
 }
 
 #[cfg(test)]

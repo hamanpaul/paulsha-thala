@@ -3,27 +3,15 @@
 use super::*;
 use crate::job::{Job, JobResult};
 
-// 單筆查找沿用輸入順序。讀到第二筆才建立索引，重複的 job 與 attempt 仍取第一筆。
 fn planner_output<'a>(
     facts: &'a ClaimFacts,
 ) -> impl FnMut(&JobResult) -> Option<(Plan, &'a Job, Seq)> {
-    let mut first = true;
-    let mut index = None;
+    let mut find_job = job_lookup(&facts.jobs, facts.pending_results.len());
     move |result| {
         let JobOutcome::Completed { payload } = &result.outcome else {
             return None;
         };
-        let job = if first {
-            first = false;
-            facts
-                .jobs
-                .iter()
-                .find(|job| job.r#ref == result.binding.job)?
-        } else {
-            let lookup = index
-                .get_or_insert_with(|| jobs_by_reference(&facts.jobs, facts.pending_results.len()));
-            lookup(&result.binding.job)?
-        };
+        let job = find_job(&result.binding.job)?;
         if job.persona != Persona::Planner
             || !matches!(job.state, JobState::Terminal { collected: true })
             || !matches!(

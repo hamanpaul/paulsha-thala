@@ -2735,6 +2735,23 @@ pub(crate) fn reconcile_from_facts(facts: &ClaimFacts) -> Reconciled {
     reconcile_with_history(facts, None)
 }
 
+// 初次查找直接比對。只在實際有多筆查詢時才為同一批 job 建索引。
+pub(crate) fn job_lookup<'a>(
+    jobs: &'a [Job],
+    queries: usize,
+) -> impl FnMut(&JobRef) -> Option<&'a Job> {
+    let mut first = true;
+    let mut index = None;
+    move |id| {
+        if first || jobs.len() <= 48 {
+            first = false;
+            return jobs.iter().find(|job| &job.r#ref == id);
+        }
+        let find = index.get_or_insert_with(|| jobs_by_reference(jobs, queries));
+        find(id)
+    }
+}
+
 fn jobs_by_reference<'a>(
     jobs: impl IntoIterator<Item = &'a Job> + Clone + 'a,
     queries: usize,
@@ -6651,7 +6668,7 @@ fn subject_candidate(subject: &EvidenceSubject) -> Option<CandidateId> {
 }
 
 // 與原先逐次 find 相同，重複 id 取原始順序第一筆，包含本輪以外的 candidate。
-fn candidates_by_id(candidates: &[Candidate]) -> BTreeMap<&CandidateId, &Candidate> {
+pub(crate) fn candidates_by_id(candidates: &[Candidate]) -> BTreeMap<&CandidateId, &Candidate> {
     let mut by_id = BTreeMap::new();
     for candidate in candidates {
         by_id.entry(&candidate.id).or_insert(candidate);
@@ -7462,6 +7479,7 @@ fn parent_child_outputs_integrated(
     source: &CandidateId,
     names: &[ChildName],
 ) -> bool {
+    let mut integrated = crate::child_claim::child_output_lookup(facts, source);
     names.iter().all(|name| {
         let Some(spawn) = facts.child_spawns.iter().find(|spawn| &spawn.name == name) else {
             return false;
@@ -7474,9 +7492,7 @@ fn parent_child_outputs_integrated(
             Some(Closure::Done(_)) => child.terminal_candidate.as_ref(),
             Some(Closure::Reject { .. }) => None,
         };
-        output.is_some_and(|output| {
-            crate::child_claim::child_output_integrated(facts, source, output)
-        })
+        output.is_some_and(&mut integrated)
     })
 }
 
@@ -14571,6 +14587,47 @@ mod wp5_domain_rule_tests {
                 Producer::Ask(Question::SelectCandidate { considered }) if considered.is_empty()
             )));
         }
+    }
+
+    #[test]
+    fn child_outputs_share_a_walk_through_duplicate_jobs_cycles_and_dangling_ids() {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            2,
+        );
+        let source = &facts.candidates[0].id;
+        let second = &facts.candidates[1].id;
+        let output = CandidateId::from("outside");
+        let other = CandidateId::from("later");
+        for (i, input) in [second, &output].into_iter().enumerate() {
+            let CandidateOrigin::JobOutput(origin) = &facts.candidates[i].lineage.origin else {
+                panic!("預期 candidate 由 job 產生");
+            };
+            let job = facts
+                .jobs
+                .iter_mut()
+                .find(|job| &job.r#ref == origin)
+                .unwrap();
+            job.input.candidate_input = Some(input.clone());
+            job.input
+                .child_inputs
+                .insert(ChildName::from("loop"), source.clone());
+            let mut duplicate = job.clone();
+            duplicate.input.candidate_input = Some(other.clone());
+            facts.jobs.push(duplicate);
+        }
+        let mut duplicate = facts.candidates[1].clone();
+        duplicate.lineage.origin = CandidateOrigin::Imported;
+        facts.candidates.push(duplicate);
+        let mut integrated =
+            crate::child_claim::child_output_lookup(&facts, &facts.candidates[0].id);
+        assert!(integrated(&facts.candidates[0].id));
+        assert!(integrated(&facts.candidates[1].id));
+        assert!(integrated(&output));
+        assert!(!integrated(&other));
+        assert!(integrated(&output));
+        assert!(integrated(&facts.candidates[1].id));
     }
 
     #[test]

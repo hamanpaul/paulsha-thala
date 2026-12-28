@@ -1,0 +1,17 @@
+id: measure-snapshot-encoding
+name: 核對 30,000 筆 snapshot 編碼，分開量測重用與配置緩衝區
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - snapshot-encoding
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    checks: 30000
+    samples: 64
+    workloads: 4

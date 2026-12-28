@@ -8,6 +8,7 @@ import shutil
 import statistics
 import time
 from itertools import permutations
+from pathlib import Path
 
 from .build import BINS, release
 from .compare import paired
@@ -46,12 +47,31 @@ OPTIONS = {
 }
 
 
+def options(run: Run, name: str) -> tuple[str, ...]:
+    if name in OPTIONS:
+        return OPTIONS[name]
+    # 使用工具鏈自帶的 ld.lld，避免安裝系統 linker，並只在這份建置啟用。
+    flags = []
+    if name in ("merge", "merge-lld", "merge-safe"):
+        flags.append("-Cllvm-args=-enable-merge-functions")
+    if name in ("lld", "safe", "merge-lld", "merge-safe"):
+        lib = Path(run.run("rustc", "--print", "target-libdir").text().strip())
+        tools = lib.parent / "bin" / "gcc-ld"
+        check(os.access(tools / "ld.lld", os.X_OK), "需要工具鏈的 ld.lld")
+        flags.extend((f"-Clink-arg=-B{tools}", "-Clink-arg=-fuse-ld=lld"))
+        if name.endswith("safe"):
+            flags.append("-Clink-arg=-Wl,--icf=safe")
+    check(bool(flags), "未知的建置設定")
+    return ("build.rustflags=" + json.dumps(flags, ensure_ascii=False),)
+
+
 def profiles(run: Run, first: str, second: str) -> dict:
-    labels = ("default", first, second)
+    labels = ("merge" if first == "merge-lld" else "default", first, second)
     check(
-        len(set(labels)) == 3 and all(name in OPTIONS for name in labels),
+        len(set(labels)) == 3,
         "需要互異的建置設定",
     )
+    settings = {name: options(run, name) for name in labels}
     cpu = str(min(os.sched_getaffinity(0)))
     timer = build_meter(run)
     envs = {}
@@ -60,11 +80,11 @@ def profiles(run: Run, first: str, second: str) -> dict:
         ctx = Run(run.root, run.work / name, run.out / name, run.end - time.monotonic())
         target = ctx.target / "testpilot-profiles" / name
         tools = release(
-            ctx, *BINS, env={"CARGO_TARGET_DIR": str(target)}, settings=OPTIONS[name]
+            ctx, *BINS, env={"CARGO_TARGET_DIR": str(target)}, settings=settings[name]
         )
         builds[name] = inspect_bins(ctx, "native", binaries=tools)
-        if name != "default":
-            paired(ctx, {}, builds["default"], builds[name])
+        if name != labels[0]:
+            paired(ctx, {}, builds[labels[0]], builds[name])
         envs[name] = (ctx, tools["thala"])
     seed = example(run)
     rows = []
@@ -121,7 +141,7 @@ def profiles(run: Run, first: str, second: str) -> dict:
         }
     (run.out / "profiles.json").write_text(
         json.dumps(
-            {name: {"settings": OPTIONS[name], **builds[name]} for name in labels},
+            {name: {"settings": settings[name], **builds[name]} for name in labels},
             indent=2,
         )
         + "\n"

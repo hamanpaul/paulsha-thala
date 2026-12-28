@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
+import statistics
 import tempfile
 from contextlib import closing
 from pathlib import Path
@@ -168,3 +170,124 @@ def ledger_store(run: Run) -> dict:
                 if rounds == 1:
                     checks += 1
     return {"baseline": rev, "checks": checks, **record(run, rows)}
+
+
+def statement_cache(run: Run) -> dict:
+    capacities = ("default", "0", "8", "16", "24", "48", "96")
+    source = run.work / "entry.db"
+    create_snapshots(run, compile_probe(run, "snapshots"), source, "64")
+    tool = compile_probe(run, "transactions")
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    count = 128
+    modes = ("checked", "ro", "immediate")
+    for mode in modes:
+        expected = None
+        for offset in range(len(capacities)):
+            for cap in capacities[offset:] + capacities[:offset]:
+                with tempfile.TemporaryDirectory(dir=run.work) as d:
+                    db = Path(d) / "copy.db"
+                    shutil.copyfile(source, db)
+                    sample = run.run(
+                        "taskset", "-c", cpu, tool, db, str(count), mode, cap
+                    )
+                    first, ns, n, h, q = map(int, sample.text().split())
+                    check(
+                        (n, h, q) == (count, 1, 1) and min(first, ns) > 0,
+                        "重讀或觀測筆數不符",
+                    )
+                    current = (schema(db, mode, count), digest(sample.stderr))
+                    if expected is None:
+                        expected = current
+                    check(
+                        current == expected and sample.stderr.stat().st_size > 0,
+                        "調整陳述式快取後觀測、claim 或資料庫結構不同",
+                    )
+                    rows.append(
+                        {
+                            "workload": mode,
+                            "capacity": cap,
+                            "round": offset + 1,
+                            "iterations": n,
+                            "first_ns": first,
+                            "ns": ns,
+                            "schema": current[0],
+                            "sha256": current[1],
+                            **sample.metrics(),
+                        }
+                    )
+    (run.out / "samples.json").write_text(json.dumps(rows, indent=2) + "\n")
+    return {
+        "cpu": int(cpu),
+        "median": {
+            mode: {
+                cap: {
+                    key: statistics.median(
+                        r[key]
+                        for r in rows
+                        if r["workload"] == mode and r["capacity"] == cap
+                    )
+                    for key in ("ns", "first_ns", "peak_rss_kib")
+                }
+                for cap in capacities
+            }
+            for mode in modes
+        },
+        "capacities": len(capacities),
+        "samples": len(rows),
+        "reads": count * len(rows),
+    }
+
+
+def dispatch_cache(run: Run) -> dict:
+    before, rev = baseline(run)
+    variants = []
+    for label, ctx in (("baseline", before), ("candidate", run)):
+        source = (ctx.root / "crates/thala-store/tests/common/m3.rs").read_text()
+        tool = compile_probe(
+            ctx, "dispatch", support="#[allow(dead_code)] mod m3 {\n" + source + "\n}"
+        )
+        variants.append((label, ctx, tool))
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    capacities = ("default", "0", "16", "17", "32", "48")
+    for mode, count, reps in (
+        ("read", 0, 250),
+        ("read", 30, 120),
+        ("dispatch", 0, 40),
+        ("dispatch", 20, 40),
+    ):
+        expected = None
+        for i in range(8):
+            offset = i % len(capacities)
+            for cap in capacities[offset:] + capacities[:offset]:
+                for label, ctx, tool in variants[::-1] if i % 2 else variants:
+                    result = ctx.run(
+                        "taskset", "-c", cpu, tool, str(count), str(reps), cap, mode
+                    )
+                    actual = result.text().split()
+                    if expected is None:
+                        expected = actual
+                    check(
+                        len(actual) == 4
+                        and expected == actual
+                        and int(actual[0])
+                        == count + (reps + 1 if mode == "dispatch" else 0),
+                        "派工後的 job、帳本或 claim 摘要不符",
+                    )
+                    ns, p50, p99 = map(int, result.stderr.read_text().split())
+                    check(0 < p50 <= p99 <= ns, "派工或讀取計時不合理")
+                    rows.append(
+                        {
+                            "workload": f"{mode}-{count}-{cap}",
+                            "iterations": reps,
+                            "version": label,
+                            "round": i + 1,
+                            "ns": ns,
+                            "p50_ns": p50,
+                            "p99_ns": p99,
+                            "digest": actual[-1],
+                            **result.metrics(),
+                        }
+                    )
+    return {"baseline": rev, "cpu": int(cpu), **record(run, rows)}

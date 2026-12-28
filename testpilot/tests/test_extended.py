@@ -9,6 +9,23 @@ from thala_testpilot.timings import LEDGERS, WAITS, record
 
 
 class ExtendedTests(unittest.TestCase):
+    def test_probe_build_locks_only_its_target_and_releases_after_failure(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from thala_testpilot.build import probe_build
+
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "target"
+            other = target / "testpilot-base" / "revision"
+            with self.assertRaisesRegex(RuntimeError, "中斷"), probe_build(target, 0):
+                with self.assertRaises(TimeoutError), probe_build(target, 0):
+                    self.fail("同一個目錄被同時取用")
+                with probe_build(other, 0):
+                    raise RuntimeError("中斷")
+            with probe_build(target, 0), probe_build(other, 0):
+                self.assertTrue(target.is_dir())
+
     def test_guest_manifests_are_complete(self):
         for path in PROBES.glob("*.sh"):
             with self.subTest(path=path.name):

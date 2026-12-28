@@ -10,7 +10,7 @@ from .closures import closures
 from .compare import compare
 from .containers import build_image, container_suite
 from .distribution import distribution
-from .domain import daemon_pair, domain
+from .domain import daemon_pair, domain, order_pair, snapshot_encoding
 from .footprint import memory
 from .inventory import summary
 from .measure import egress, measure, snapshot
@@ -24,7 +24,9 @@ from .release import bundle, inspect_bins, symbol_sizes
 from .report import report
 from .root import root_suite
 from .shadow import shadow
+from .tables import tables
 from .timings import (
+    job_windows,
     ledger,
     pinned,
     process_start,
@@ -34,7 +36,13 @@ from .timings import (
     wait_errors,
     wait_pair,
 )
-from .transactions import authorizer, ledger_store, transactions
+from .transactions import (
+    authorizer,
+    dispatch_cache,
+    ledger_store,
+    statement_cache,
+    transactions,
+)
 from .virtual import locked_install, network, prepare_arm, prepare_x86, x86_linux
 
 
@@ -68,6 +76,8 @@ actions = {
     "model-queries": model_queries,
     "report": report,
     "daemon-pair": daemon_pair,
+    "order-pair": order_pair,
+    "snapshot-encoding": snapshot_encoding,
     "raw-usage": raw_usage,
     "usage-cost": usage_cost,
     "process-start": process_start,
@@ -80,12 +90,16 @@ actions = {
     "mappings": memory,
     "shadow": shadow,
     "ledger-store": ledger_store,
+    "dispatch-cache": dispatch_cache,
+    "job-windows": job_windows,
+    "statement-cache": statement_cache,
     "authorizer": authorizer,
     "transactions": transactions,
     "prepare-x86": prepare_x86,
     "linux-x86": x86_linux,
     "locked-install": locked_install,
     "monitor-input": monitor_input,
+    "table-rows": tables,
     "prepare-arm": prepare_arm,
     "network": network,
     "connection-memory": connection_memory,

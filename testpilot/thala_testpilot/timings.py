@@ -544,3 +544,56 @@ def process_start(run: Run) -> dict:
         "candidate_statx": traces["candidate"],
         **record(run, rows),
     }
+
+
+def job_windows(run: Run) -> dict:
+    before, rev = baseline(run)
+    variants = build_pair(run, before, "job_windows")
+    hashes = []
+    for _, ctx, tool in variants:
+        output = ctx.run(tool)
+        with output.stdout.open("rb") as f:
+            check(
+                sum(1 for line in f if line.startswith(b"[")) == 8192,
+                "容器與 job 時窗案例數不同",
+            )
+        hashes.append(digest(output.stdout))
+    check(hashes[0] == hashes[1], "容器判定或回呼順序不同")
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    expected = {}
+    for trial in range(8):
+        for version, ctx, tool in variants[::-1] if trial % 2 else variants:
+            sample = ctx.run("taskset", "-c", cpu, tool, "measure")
+            seen = set()
+            for line in sample.text().splitlines():
+                name, iterations, ns, answer = line.split(maxsplit=3)
+                check(
+                    name not in seen
+                    and int(iterations) > 0
+                    and int(ns) > 0
+                    and answer.startswith("[")
+                    and expected.setdefault(name, answer) == answer,
+                    "job 時窗計時輸出或判定不同",
+                )
+                seen.add(name)
+                if trial:
+                    rows.append(
+                        {
+                            "workload": name,
+                            "version": version,
+                            "round": trial,
+                            "iterations": int(iterations),
+                            "ns": int(ns),
+                        }
+                    )
+            check(
+                len(seen) == 30 and seen == expected.keys(), "job 時窗的量測資料不完整"
+            )
+    return {
+        "baseline": rev,
+        "cpu": int(cpu),
+        "checks": 8192,
+        "sha256": hashes[0],
+        **record(run, rows),
+    }

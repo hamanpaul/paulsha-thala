@@ -1,0 +1,17 @@
+id: compare-table-rows
+name: 比對 monitor 表格查詢、4 MiB 回覆和超長欄位名稱
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - table-rows
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 178
+    workloads: 11
+    samples: 158

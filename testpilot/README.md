@@ -54,6 +54,8 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 - `binaries.json` 是各執行檔的實際大小、摘要和區段。`archives.json` 是傳輸大小。對照原版時分別計算同一項目的中位數，再以原版除以候選版。
 - 輸出摘要取自 [效能量測](../docs/performance.md) 中相同輸入的原始結果。外連判定按 `verdict_id` 排序，排除執行當下才決定的 `recorded_unix`，核對其他欄位、輸出、錯誤與輸入摘要。
 
+共用同一個 Cargo 建置目錄的量測程式會從編譯函式庫到連結完成持有檔案鎖，避免不同 features 的同名 rlib 互相覆寫。不同建置目錄可以平行編譯，鎖在量測前釋放。
+
 子程序使用獨立的暫存 HOME，只繼承需要的工具鏈及測試資源設定。重讀案例先自行建立合成 SQLite 資料庫，所有寫入都在測試目錄中執行。若命令逾時或中斷，保留結果未確認的狀態，不重新執行同一次嘗試。
 
 ## 基準與候選版對照
@@ -66,7 +68,7 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 "$tp" --root "$out" ./testpilot --case compare-test-inventory
 ```
 
-- 每個 `measure-*` 均有對應的 `compare-*`。另有 `compare-release-native` 與 `compare-release-x86-64`。先跑基準，接著跑候選。輸出摘要或契約欄位不一致時保留兩邊的 `pair.json` 資料並回報失敗。各項倍率為基準值除以候選值。
+- 對照外連、tick、Git、doctor 或下一步時，將案例名稱的 `measure-` 改成 `compare-`。另有 `compare-release-native` 與 `compare-release-x86-64`。先跑基準，接著跑候選。輸出摘要或契約欄位不一致時保留兩邊的 `pair.json` 資料並回報失敗。各項倍率為基準值除以候選值。
 - `compare-test-inventory` 執行兩版完整的 test gate，再逐個執行檔列舉測試和忽略項目，保留重複次數。計時只包含 gate。可在 `inventory.json`、`baseline/inventory.json`、`differences.json` 查看新增、移除與轉為忽略的測試。原有案例、目標或原本會執行的次數減少，以及忽略清單改變都會導致失敗。
 
 ## Monitor 與外連判定
@@ -75,6 +77,8 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 
 | 案例 | 核對項目 |
 | --- | --- |
+| `compare-table-rows` | 用 Unix socket 逐筆比對 178 種表格查詢與後續回覆。對 11 組資料交錯執行 158 次，含二進位、跳脫字元、4 MiB 邊界和過長欄名。 |
+| `compare-job-windows`、`compare-sample-windows` | 比對 8,192 組 job 時窗與回呼次序，以及 262,144 個 socket 時窗的取樣順序。 |
 | `monitor-status`、`monitor-history` | 34 組狀態和 11 組歷史查詢。用 Unix socket 驗證回覆、錯誤、後續請求、EOF 和 4 MiB 上下各一個 byte |
 | `monitor-stream`、`monitor-large`、`monitor-pages` | 分段讀寫與 230 筆請求、7 組大型回覆、和原版逐頁比對 476 組分頁及錯誤 |
 | `monitor-subscriptions`、`monitor-events` | 四組共 81 個訂閱者，驗證前後兩次通知，另從 30,000 筆觀測查詢 120 次事件 |
@@ -170,6 +174,10 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 
 | 案例 | 核對與記錄 |
 | --- | --- |
+| `compare-review-order` | 取出兩版的排序與每個身分的最新一筆判斷。以 8,192 組缺序號與重複鍵的 evidence 比對次序。 |
+| `measure-snapshot-encoding` | 逐位元組核對 6,000 筆探索與 24,000 筆額度的 JSON。對同一版的一般編碼與專用編碼，分別測試配置、重用緩衝區的時間。 |
+| `compare-dispatch-cache` | 使用兩版各自的 M3 fixture 重讀 claim 與派工，核對工作數、帳本、觀測序號和摘要。四種歷史長度及操作組合各用六種快取設定交錯八輪，記錄總時間與 p50、p99。 |
+| `measure-statement-cache` | 同一版本比較 SQLite 預設與 6 種預備陳述式容量。以 7 種順序重讀 18,816 次，分開記錄唯讀連線、可寫連線及持寫鎖時的觀測。每次均比對結果和資料庫結構。 |
 | `compare-model-evidence`、`compare-model-performance` | 取出兩版的模型查詢，比對 8,192 組 evidence 與 4,096 組統計的結果、順序與錯誤，含 752 組錯誤。再以九種資料分布交錯執行 120 次計時。 |
 | `compare-usage-cost` | 比較十二組用量、單價與預留順序。240 次計時逐次核對總金額、估計與缺價筆數。記下經過時間 `ns` 和執行緒 CPU 時間 `cpu_ns`。 |
 | `compare-raw-usage` | 以固定種子比較 3,072 組建置及審查紀錄，含七種錯誤。另對七種資料量各跑九輪，包含 30 萬行進度、8 MiB 單行及連續兩個長結果。 |
@@ -181,6 +189,7 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 
 - `compare-egress-pinned` 以同一份輸入跑三輪外連判定，從可用 CPU 的頭、中、尾各取一個。每輪兩版綁定同一個 CPU，重複選到的 CPU 會依序執行。三輪各自驗證標準輸出、錯誤輸出、輸入與 SQLite 判定內容，資料庫要通過完整性檢查。每輪的順序會交錯，輸出量大，建議單獨執行。
 - `compare-startup` 先暖機，再對七種命令各交錯執行兩版 51 次。建置資訊與 release manifest 先各自核對來源樹或執行檔摘要，再比較固定欄位和結束狀態。一般命令和錯誤命令都逐位元組比對輸出。
+- `compare-linkers` 比較預設 linker、工具鏈附帶的 LLD、LLD 加 `--icf=safe`。`compare-linkers-merge` 會增加 LLVM 的 `-enable-merge-functions` 後再測同一組連結設定。使用下列建置設定案例相同的 CLI、外連判定和七檔量測。
 - `compare-profiles-code`、`compare-profiles-combined` 與 `compare-profiles-cold` 會以三種設定各建出七個執行檔。每組先核對 CLI、建置資訊及 manifest，再以六個排列各跑兩組外連判定。設定只經由 Cargo 的 `--config` 套用在各自的暫存建置，詳細設定、七檔大小與逐次紀錄在 `profiles.json` 及 `samples.json`。這裡的 `cold` 是調整編譯時的大小最佳化，與清空快取重建的計時分開。
 - 上述各項使用 [meter.c](thala_testpilot/probes/meter.c) 和系統的 `cc`。其中 `ns` 從 fork 前計到 wait4 回收子程序，CPU 秒數與 RSS 只計該子程序。執行命令的外層時間另列於 `commands.jsonl`。
 
@@ -198,3 +207,5 @@ THALA_TESTPILOT_REPORTS="$results" "$tp" --root "$summary" run thala --case repo
 `THALA_TESTPILOT_REPORTS` 可列出以冒號分隔的多個量測目錄。彙整時指定同一個 checkout 與 `THALA_TESTPILOT_BASE`。報告拒絕來源有異動、不同的 Core 或 plugin、尚未結束、重複輪次和缺少配對的資料。各案例通過與否都會列出。若來源有失敗，仍產生報告並讓報告案例回報失敗。只有通過的成對量測納入倍率。尚未進入步驟就失敗的案例會標示無法核對版本。
 
 在 `plugins/thala/reports/<執行識別>/artifacts/report-performance/run/` 讀取 `RESULTS.md` 與 `manifest.json`。前者分工作量列出兩版中位數、樣本組數與目標，後者保存版本、逐輪結果、讀取檔案的 SHA-256 及計算值。執行檔比較採七檔合計，測試採完整 test gate，tick 的重讀和全程分開。每批操作的時間含該案例設定的重複次數。量測目標未達會在表內標示。
+
+同目錄的 `sources/` 只收錄生成報告所讀取的檔案，每份都可依 `manifest.json` 核對 SHA-256。彙整後可直接把 `THALA_TESTPILOT_REPORTS` 設為這個 `sources/` 目錄，在相同的候選版執行 `report-performance` 重建相同報告。原始完整命令、建置及失敗日誌仍留在各自的 Core 執行目錄。報告另外列出通過測試的數目和各命令耗時，保留每輪失敗。

@@ -93,7 +93,14 @@ def pairs(case: str, folder: Path, metrics: dict, read):
             yield case, field, a[field], b[field]
 
 
-def collect(roots: list[Path], revision: str, tree: str, base: str):
+def collect(
+    roots: list[Path],
+    revision: str,
+    tree: str,
+    base: str,
+    *,
+    archive: Path | None = None,
+):
     attempts = []
     data = defaultdict(list)
     files = {}
@@ -111,9 +118,14 @@ def collect(roots: list[Path], revision: str, tree: str, base: str):
                 path, *, lines=False, plain=False, hashes=hashes, directory=directory
             ):
                 raw = path.read_bytes()
-                hashes[str(path.relative_to(directory))] = hashlib.sha256(
-                    raw
-                ).hexdigest()
+                relative = path.relative_to(directory)
+                hashes[str(relative)] = hashlib.sha256(raw).hexdigest()
+                # 只保存重建報告實際用到的資料。摘要和副本取自同一次讀取。
+                if archive is not None:
+                    copy = archive / "plugins/thala/reports" / directory.name / relative
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    with copy.open("xb") as f:
+                        f.write(raw)
                 if plain:
                     return raw.decode()
                 return (
@@ -170,6 +182,7 @@ def collect(roots: list[Path], revision: str, tree: str, base: str):
                 steps = sorted(f.parent for f in case_dir.glob("*/001.out"))
                 ok = x["result"] == "Pass"
                 check(bool(steps) or not ok, "通過的案例缺少版本紀錄")
+                tests = []
                 for folder in steps:
                     identity = read(folder / "001.out", plain=True).split()
                     check(
@@ -183,6 +196,16 @@ def collect(roots: list[Path], revision: str, tree: str, base: str):
                     )
                     if case.startswith("compare-") and "baseline" in m:
                         check(m["baseline"] == base, "混用了不同的比較基準")
+                    if "passed" in m and "elapsed_ns" in m:
+                        tests.append(
+                            {
+                                "step": folder.name,
+                                "passed": m["passed"],
+                                "ignored": m.get("ignored"),
+                                "python": m.get("python_tests"),
+                                "ns": positive(m["elapsed_ns"]),
+                            }
+                        )
                     for label, field, old, new in pairs(case, folder, m, read):
                         data[label, field].append((positive(old), positive(new)))
                 attempts.append(
@@ -193,10 +216,12 @@ def collect(roots: list[Path], revision: str, tree: str, base: str):
                         "attempts": x["attempts_used"],
                         "round": x["round"],
                         "identified": bool(steps),
+                        "tests": tests,
                     }
                 )
             files[rid] = hashes
     check(len(wheels) == 1, "同一份比較需要相同的 Core 和 plugin 內容")
+    attempts.sort(key=lambda x: (x["run"], x["round"], x["case"]))
     core, plugin = wheels.pop()
     return data, {
         "revision": revision,
@@ -243,6 +268,23 @@ def render(data, manifest):
         md.append(
             f"| {case} | {label} | {len(values)} | {a / scale:,.9g} | {b / scale:,.9g} | {ratio:,.2f}× | {goal}× | {'是' if met else '否'} |"
         )
+    tests = [(x, t) for x in attempts for t in x.get("tests", ())]
+    if tests:
+        md += [
+            "",
+            "## 通過的測試流程",
+            "",
+            "每列保留當次命令的完整時間，包括建置。不同命令可能執行相同測試，數目分列。空白表示該步驟未提供數值。",
+            "",
+            "| 執行識別 | 案例 | 步驟 | 通過 | 忽略 | Python | 秒 |",
+            "|:---|:---|:---|---:|---:|---:|---:|",
+        ]
+        for x, t in tests:
+            ignored = t["ignored"] if t["ignored"] is not None else ""
+            python = t["python"] if t["python"] is not None else ""
+            md.append(
+                f"| {x['run']} | {x['case']} | {t['step']} | {t['passed']} | {ignored} | {python} | {t['ns'] / 1e9:.3f} |"
+            )
     md += [
         "",
         "## 各輪結果",
@@ -272,7 +314,9 @@ def report(run: Run) -> dict:
     base = os.environ.get("THALA_TESTPILOT_BASE", BASE)
     check(re.fullmatch("[0-9a-f]{40}", base), "比較基準無效")
     try:
-        data, manifest = collect(roots, revision, tree, base)
+        data, manifest = collect(
+            roots, revision, tree, base, archive=run.out / "sources"
+        )
         text, metrics = render(data, manifest)
     except (
         KeyError,

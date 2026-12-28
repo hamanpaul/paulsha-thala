@@ -1,0 +1,17 @@
+id: compare-review-order
+name: 核對審查時間順序及各身分最後一筆 evidence
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - order-pair
+  - review_order
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 8192
+    workloads: 16

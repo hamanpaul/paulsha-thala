@@ -2220,66 +2220,113 @@ pub fn load_reservation_audit(
     connection: &Connection,
     now_unix: u64,
 ) -> Result<Vec<ReservationAuditView>, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT l.reservation_id, l.kind, l.amount, l.budget_id, b.scope, b.provider,
-                (SELECT s.subscription FROM subscription_reservations s WHERE s.ledger_reservation_id = l.reservation_id),
-                l.job_id, l.attempt
-         FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id
-         UNION ALL
-         SELECT h.reservation_id, h.kind, h.amount, h.budget_id, b.scope, b.provider, NULL, NULL, NULL
-         FROM budget_holds h JOIN budgets b ON b.budget_id = h.budget_id
-         ORDER BY 1",
-    )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                (
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ),
-                (
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ),
-                row.get::<_, Option<String>>(6)?,
-                (
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<u32>>(8)?,
-                ),
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
+    #[derive(Default)]
+    struct Reservation {
+        id: String,
+        settles: u32,
+        released: bool,
+        hold: bool,
+        job: Option<JobRef>,
+    }
     #[derive(Default)]
     struct Scope {
         reserved: u64,
         settled: u64,
         released: u64,
-        reservations: BTreeMap<String, (u32, bool, bool, Option<JobRef>)>,
-        open_holds: BTreeSet<String>,
+        current: Option<Reservation>,
+        double_settled: Vec<String>,
+        open_holds: Vec<String>,
+        pending: Vec<(String, JobRef)>,
+    }
+    impl Scope {
+        // 帳本按 reservation_id 排序。同一個 scope 換編號時，上一筆的資料已齊。
+        fn finish_reservation(&mut self) {
+            let Some(entry) = self.current.take() else {
+                return;
+            };
+            if entry.settles > 1 {
+                self.double_settled.push(entry.id.clone());
+            }
+            if entry.released {
+                return;
+            }
+            if entry.hold {
+                if entry.id.starts_with(HOLD_RESERVATION_PREFIX) {
+                    self.open_holds.push(entry.id);
+                }
+            } else if let Some(job) = entry.job {
+                self.pending.push((entry.id, job));
+            }
+        }
     }
     let mut scopes: BTreeMap<String, Scope> = BTreeMap::new();
-    for (
-        (reservation, kind, amount),
-        (_budget, scope_kind, provider),
-        subscription,
-        (job, attempt),
-    ) in &rows
-    {
-        let scope_name = match (subscription, scope_kind.as_str(), provider) {
-            (Some(subscription), _, _) => subscription.clone(),
-            (None, "api", Some(provider)) => provider.clone(),
+    // 每個預留編號只連接一筆訂閱。編號若有重複，沿用原本的純量子查詢
+    // 取第一筆，避免直接 JOIN 重複計算 budget 金額。
+    // SQLite 的欄位型別錯誤會包含投影名稱，別名須保留原查詢的文字。
+    let mut statement = connection.prepare(
+        "WITH subscriptions AS (
+            SELECT ledger_reservation_id, subscription, count(*) AS entries
+            FROM subscription_reservations GROUP BY ledger_reservation_id
+         )
+         SELECT l.reservation_id, l.kind, l.amount, l.budget_id, b.scope, b.provider,
+                CASE WHEN s.entries > 1 THEN (
+                    SELECT r.subscription FROM subscription_reservations r
+                    WHERE r.ledger_reservation_id = l.reservation_id
+                ) ELSE s.subscription END
+                    AS [(SELECT s.subscription FROM subscription_reservations s WHERE s.ledger_reservation_id = l.reservation_id)],
+                l.job_id, l.attempt
+         FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id
+         LEFT JOIN subscriptions s ON s.ledger_reservation_id=l.reservation_id
+         UNION ALL
+         SELECT h.reservation_id, h.kind, h.amount, h.budget_id, b.scope, b.provider, NULL, NULL, NULL
+         FROM budget_holds h JOIN budgets b ON b.budget_id = h.budget_id
+         ORDER BY 1",
+    )?;
+    let mut rows = statement.query_map([], |row| {
+        let reservation = row.get::<_, String>(0)?;
+        let kind = row.get::<_, String>(1)?;
+        let amount = row.get::<_, i64>(2)?;
+        let _budget = super::text_column(row, 3)?;
+        let scope = super::text_column(row, 4)?;
+        let provider = row.get::<_, Option<String>>(5)?;
+        let subscription = row.get::<_, Option<String>>(6)?;
+        let job = row.get::<_, Option<String>>(7)?;
+        let attempt = row.get::<_, Option<u32>>(8)?;
+        let name = match (subscription, scope.as_ref(), provider) {
+            (Some(subscription), _, _) => subscription,
+            (None, "api", Some(provider)) => provider,
             _ => "claim".to_owned(),
         };
-        let amount = unsigned(*amount, "ledger amount")?;
-        let scope = scopes.entry(scope_name).or_default();
-        let entry = scope.reservations.entry(reservation.clone()).or_default();
-        if let (Some(job), Some(attempt)) = (job, attempt) {
-            entry.3 = Some(JobRef {
-                job: JobId::from(job.clone()),
-                attempt: *attempt,
+        Ok((reservation, kind, amount, name, job.zip(attempt)))
+    })?;
+    while let Some(row) = rows.next() {
+        let (reservation, kind, amount, name, job) = row?;
+        let amount = match unsigned(amount, "ledger amount") {
+            Ok(amount) => amount,
+            Err(error) => {
+                // 過去先讀完所有列才檢查金額，後續 SQLite 欄位錯誤仍須優先回報。
+                for later in rows {
+                    later?;
+                }
+                return Err(error);
+            }
+        };
+        let scope = scopes.entry(name).or_default();
+        if scope
+            .current
+            .as_ref()
+            .is_some_and(|entry| entry.id != reservation)
+        {
+            scope.finish_reservation();
+        }
+        let entry = scope.current.get_or_insert_with(|| Reservation {
+            id: reservation,
+            ..Reservation::default()
+        });
+        if let Some((job, attempt)) = job {
+            entry.job = Some(JobRef {
+                job: JobId::from(job),
+                attempt,
             });
         }
         match kind.as_str() {
@@ -2287,65 +2334,53 @@ pub fn load_reservation_audit(
             "settle" | "hold_settle" => {
                 scope.settled = scope.settled.saturating_add(amount);
                 if kind == "settle" {
-                    entry.0 += 1;
+                    entry.settles += 1;
                 }
             }
             "release" | "hold_release" => {
                 scope.released = scope.released.saturating_add(amount);
-                entry.1 = true;
+                entry.released = true;
             }
             _ => {}
         }
         if kind == "hold" {
-            entry.2 = true;
+            entry.hold = true;
         }
     }
-    for scope in scopes.values_mut() {
-        let holds: Vec<String> = scope
-            .reservations
-            .iter()
-            .filter(|(id, (_, released, is_hold, _))| {
-                *is_hold && !*released && id.starts_with(HOLD_RESERVATION_PREFIX)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        scope.open_holds.extend(holds);
-    }
+    drop(rows);
+    drop(statement);
     let over_limit = budgets_over_limit(connection)?;
     let limit = min_authorized_concurrency(connection)?;
     let slots_peak = slots_peak(connection, now_unix)?;
     let mut views = Vec::new();
-    for (name, scope) in scopes {
-        let mut double_settled = Vec::new();
+    for (name, mut scope) in scopes {
+        scope.finish_reservation();
+        // 沿用 Rust 字串順序，包含非 UTF-8 編碼的 SQLite 資料庫。
+        scope.double_settled.sort_unstable();
+        scope.open_holds.sort_unstable();
+        scope.pending.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut orphans = Vec::new();
         let mut stale = Vec::new();
-        for (reservation, (settles, released, is_hold, job)) in &scope.reservations {
-            if *settles > 1 {
-                double_settled.push(reservation.clone());
-            }
-            if !*is_hold && !*released {
-                if let Some(job) = job {
-                    let terminal: bool = connection
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM job_results WHERE job_id = ?1 AND attempt = ?2)
-                               OR EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2 AND state = 'terminal')",
-                            params![job.job.as_ref(), job.attempt],
-                            |row| row.get(0),
-                        )?;
-                    if terminal {
-                        orphans.push(reservation.clone());
-                    }
-                }
+        for (reservation, job) in scope.pending {
+            let terminal: bool = connection
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM job_results WHERE job_id=?1 AND attempt=?2)
+                             OR EXISTS(SELECT 1 FROM jobs
+                                       WHERE job_id=?1 AND attempt=?2 AND state='terminal')",
+                )?
+                .query_row(params![job.job.as_ref(), job.attempt], |row| row.get(0))?;
+            if terminal {
+                orphans.push(reservation);
             }
         }
         for hold in &scope.open_holds {
             let child = ClaimId::from(hold.trim_start_matches(HOLD_RESERVATION_PREFIX).to_owned());
             let closed_at: Option<i64> = connection
-                .query_row(
-                    "SELECT closure_unix FROM claims WHERE claim_id = ?1 AND closure_kind IS NOT NULL",
-                    [child.as_ref()],
-                    |row| row.get(0),
-                )
+                .prepare_cached(
+                    "SELECT closure_unix FROM claims
+                     WHERE claim_id=?1 AND closure_kind IS NOT NULL",
+                )?
+                .query_row([child.as_ref()], |row| row.get(0))
                 .optional()?
                 .flatten();
             let Some(closed_at) = closed_at else { continue };
@@ -2365,10 +2400,10 @@ pub fn load_reservation_audit(
                 .reserved
                 .saturating_sub(scope.settled)
                 .saturating_sub(scope.released),
-            double_settled,
+            double_settled: scope.double_settled,
             orphan_reservations: orphans,
             budgets_over_limit: over_limit.clone(),
-            open_holds: scope.open_holds.into_iter().collect(),
+            open_holds: scope.open_holds,
             stale_holds: stale,
             slots_peak,
             limit,
@@ -2410,8 +2445,9 @@ fn budgets_over_limit(connection: &Connection) -> Result<Vec<BudgetId>, StoreErr
     drop(statement);
     let mut over = Vec::new();
     for (budget, limit) in budgets {
+        // 固定使用同一份明細，讓 SQLite 為對帳用的預留編號建立暫時索引。
         let committed: i64 = connection.query_row(
-            "WITH entries AS (
+            "WITH entries AS MATERIALIZED (
                SELECT reservation_id, kind, amount, seq FROM budget_ledger WHERE budget_id = ?1
                UNION ALL SELECT reservation_id, kind, amount, seq FROM budget_holds WHERE budget_id = ?1)
              SELECT coalesce((SELECT sum(amount) FROM entries WHERE kind IN ('settle','hold_settle')), 0)
@@ -2446,61 +2482,53 @@ fn min_authorized_concurrency(connection: &Connection) -> Result<u32, StoreError
 
 /// 期間內同時 launched 未 terminal 的 job 數峰值。
 fn slots_peak(connection: &Connection, now_unix: u64) -> Result<u32, StoreError> {
-    let intervals = job_intervals(connection, now_unix)?;
-    let mut events = Vec::new();
-    for (_, _, start, end) in &intervals {
-        events.push((*start, 1_i64));
-        events.push((*end, -1_i64));
-    }
-    events.sort_by_key(|(time, delta)| (*time, *delta));
-    let (mut current, mut peak) = (0_i64, 0_i64);
-    for (_, delta) in events {
-        current += delta;
-        peak = peak.max(current);
-    }
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    // 開始時間遞增。同一秒先移除結束的 job，零長度區間不占名額。
+    let mut ends = BinaryHeap::new();
+    let mut peak = 0;
+    visit_job_intervals(connection, now_unix, |_, _, _, start, end| {
+        if start == end {
+            return;
+        }
+        while ends.peek().is_some_and(|&Reverse(time)| time <= start) {
+            ends.pop();
+        }
+        ends.push(Reverse(end));
+        peak = peak.max(ends.len());
+    })?;
     Ok(u32::try_from(peak).unwrap_or(u32::MAX))
 }
 
-/// 每個 launched job 的 (根 claim, job, launched_unix, terminal_unix 或 now)。
-#[allow(clippy::type_complexity)]
-fn job_intervals(
+/// 依 launched_unix 走訪每個已啟動的 job。只計算並行上限時仍檢查所有欄位。
+fn visit_job_intervals(
     connection: &Connection,
     now_unix: u64,
-) -> Result<Vec<(ClaimId, JobRef, u64, u64)>, StoreError> {
+    mut visit: impl FnMut(&str, &str, u32, u64, u64),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT c.root_claim_id, j.job_id, j.attempt, j.launched_unix, k.terminal_unix
          FROM jobs j JOIN claims c ON c.claim_id = j.claim_id
          LEFT JOIN job_result_clock k ON k.job_id = j.job_id AND k.attempt = j.attempt
          WHERE j.launched_unix IS NOT NULL ORDER BY j.launched_unix, j.job_id, j.attempt",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, u32>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, Option<i64>>(4)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (root, job, attempt, launched, terminal) = row?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let root = super::text_column(row, 0)?;
+        let job = super::text_column(row, 1)?;
+        let attempt = row.get::<_, u32>(2)?;
+        let launched = row.get::<_, i64>(3)?;
+        let terminal = row.get::<_, Option<i64>>(4)?;
         let start = unsigned(launched, "launched_unix")?;
         let end = terminal
             .map(|value| unsigned(value, "terminal_unix"))
             .transpose()?
             .unwrap_or(now_unix)
             .max(start);
-        Ok((
-            ClaimId::from(root),
-            JobRef {
-                job: JobId::from(job),
-                attempt,
-            },
-            start,
-            end,
-        ))
-    })
-    .collect()
+        visit(&root, &job, attempt, start, end);
+    }
+    Ok(())
 }
 
 /// §8.4：同 repo ≥ `parallel_min_active_claims` 張根 claim 同時有 active job、持續 ≥ `parallel_window_secs`；
@@ -2530,7 +2558,18 @@ fn parallel_windows(
     now_unix: u64,
     current_only: bool,
 ) -> Result<Vec<ParallelWindowView>, StoreError> {
-    let intervals = job_intervals(connection, now_unix)?;
+    let mut intervals = Vec::new();
+    visit_job_intervals(connection, now_unix, |root, job, attempt, start, end| {
+        intervals.push((
+            ClaimId::from(root),
+            JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            start,
+            end,
+        ));
+    })?;
     let mut by_repo: BTreeMap<String, RepoClaimJobs> = BTreeMap::new();
     let mut belongs = if current_only && !intervals.is_empty() {
         Some(connection.prepare(
@@ -2581,7 +2620,7 @@ fn parallel_windows(
     let tolerance = freeze.parallel_gap_tolerance_secs;
     let mut windows = Vec::new();
     for (repo, claims) in by_repo {
-        // job_intervals 已按 launch 時間排序，同起點的 job 必然合併。
+        // visit_job_intervals 已按 launch 時間排序，同起點的 job 必然合併。
         let mut events = Vec::new();
         for (claim, jobs) in &claims {
             let mut segment = |from, to| {

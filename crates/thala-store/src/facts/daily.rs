@@ -5,7 +5,6 @@ use thala_domain::projection::{
     DailyApiSpendView, DailyPolicyChangeView, DailyReassignmentView, DailySplitView,
     DailySummaryView, DailyUsageView,
 };
-use thala_domain::resource::FallbackTrace;
 use thala_domain::scheduling::{SchedulingEventKind, SelectionReasonKind};
 
 /// 目前最後配置的事實序號。
@@ -81,8 +80,10 @@ pub fn load_daily_summary(
             }
             entry.cost_micros = entry.cost_micros.zip(cost).map(|(a, b)| a + b);
         }
-        let trace: Option<String> = row.get(11)?;
-        let trace: Option<FallbackTrace> = trace.map(|s| serde_json::from_str(&s)).transpose()?;
+        let trace = super::optional_text_column(row, 11)?
+            .as_deref()
+            .map(super::decode_selection_trace)
+            .transpose()?;
         match trace.as_ref().and_then(|t| t.reason.as_ref()) {
             Some(ProduceReason::Reassign) => reassignments.after_failure += 1,
             None => reassignments.reason_unknown_attempts += 1,

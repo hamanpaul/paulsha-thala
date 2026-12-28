@@ -270,7 +270,10 @@ fn serve_connection<C: MonitorConnection>(
             }
             Err(error) => return Err(error),
         };
-        let request = match serde_json::from_slice::<MonitorRequest>(&line) {
+        let parsed = serde_json::from_slice::<MonitorRequest>(&line);
+        // 訂閱可能持續到連線關閉。解碼完成就釋放原始請求，避免每條連線保留整行。
+        drop(line);
+        let request = match parsed {
             Ok(request) => request,
             Err(_) => {
                 if !write_reply(
@@ -309,6 +312,7 @@ fn serve_connection<C: MonitorConnection>(
             Path::new(state_dir),
             Path::new(runtime_root),
         );
+        drop(request);
         if !write_reply(reader.get_mut(), &reply, &stop, limits)? {
             return Ok(());
         }

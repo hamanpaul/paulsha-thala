@@ -1245,12 +1245,39 @@ pub(crate) fn load_claim_isolation_retried_attempts(
         .map_err(StoreError::from)
 }
 
+/// ISO-3：含已裁決和已清理的事故，命中後仍要檢查後續資料。
+pub fn has_isolation_incident(connection: &Connection, job: &JobRef) -> Result<bool, StoreError> {
+    let mut found = false;
+    visit_isolation_incidents_by_status(connection, false, false, None, &mut |incident| {
+        found |= incident.1 == *job;
+    })?;
+    Ok(found)
+}
+
 fn load_isolation_incidents_by_status(
     connection: &Connection,
     unresolved_only: bool,
     pending_cleanup_only: bool,
     claim: Option<&ClaimId>,
 ) -> Result<Vec<IsolationIncidentRow>, StoreError> {
+    let mut incidents = Vec::new();
+    visit_isolation_incidents_by_status(
+        connection,
+        unresolved_only,
+        pending_cleanup_only,
+        claim,
+        &mut |incident| incidents.push(incident),
+    )?;
+    Ok(incidents)
+}
+
+fn visit_isolation_incidents_by_status(
+    connection: &Connection,
+    unresolved_only: bool,
+    pending_cleanup_only: bool,
+    claim: Option<&ClaimId>,
+    visit: &mut dyn FnMut(IsolationIncidentRow),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT i.incident_id, i.job_id, i.attempt, i.claim_id, i.phase, i.kind, i.reason,
                 i.detected_unix, i.detected_seq FROM isolation_incidents i
@@ -1280,9 +1307,9 @@ fn load_isolation_incidents_by_status(
             ))
         },
     )?;
-    rows.map(|row| {
+    for row in rows {
         let (id, job, claim, phase, kind, reason, unix, seq) = row?;
-        Ok((
+        visit((
             id,
             job,
             claim,
@@ -1291,9 +1318,9 @@ fn load_isolation_incidents_by_status(
             reason,
             unsigned(unix, "detected_unix")?,
             seq_of(seq)?,
-        ))
-    })
-    .collect()
+        ));
+    }
+    Ok(())
 }
 
 /// 全部隔離探針結果。

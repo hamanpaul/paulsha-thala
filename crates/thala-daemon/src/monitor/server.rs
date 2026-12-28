@@ -1040,23 +1040,23 @@ fn claim_status(
 fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> MonitorReply {
     let reply = match target {
         InspectTarget::Job(job_ref) => {
-            let jobs = match facts::load_jobs(connection, claim) {
-                Ok(jobs) => jobs,
+            let job = match facts::load_job(connection, claim, job_ref) {
+                Ok(Some(job)) => job,
+                Ok(None) => return MonitorReply::Error(MonitorError::NotFound),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
-            let Some(job) = jobs.into_iter().find(|job| job.r#ref == *job_ref) else {
-                return MonitorReply::Error(MonitorError::NotFound);
-            };
-            let results = match facts::load_job_results(connection, claim) {
-                Ok(results) => results
-                    .into_iter()
-                    .filter(|result| result.binding.job == *job_ref)
-                    .collect(),
-                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            };
-            // ISO-3：suspect 取自全部事故歷史（含已裁決），不取 ClaimFacts 的未裁決清單。
-            let isolation_suspect = match facts::load_isolation_incidents(connection) {
-                Ok(incidents) => incidents.iter().any(|incident| incident.1 == *job_ref),
+            let mut results = Vec::new();
+            if facts::visit_job_results(connection, claim, &mut |result| {
+                if result.binding.job == *job_ref {
+                    results.push(result);
+                }
+            })
+            .is_err()
+            {
+                return MonitorReply::Error(MonitorError::Malformed);
+            }
+            let isolation_suspect = match facts::has_isolation_incident(connection, job_ref) {
+                Ok(suspect) => suspect,
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
             let sql =
@@ -1083,14 +1083,13 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
             }
         }
         InspectTarget::Candidate(candidate_id) => {
-            let candidates = match facts::load_candidates(connection, claim) {
-                Ok(candidates) => candidates,
+            let candidate = match facts::load_matching_candidates(connection, claim, &|id| {
+                id == candidate_id
+            }) {
+                Ok(candidates) => candidates.into_iter().next(),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
-            let Some(candidate) = candidates
-                .into_iter()
-                .find(|candidate| candidate.id == *candidate_id)
-            else {
+            let Some(candidate) = candidate else {
                 return MonitorReply::Error(MonitorError::NotFound);
             };
             match serde_json::to_value(candidate) {
@@ -1099,15 +1098,10 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
             }
         }
         InspectTarget::Evidence(evidence_id) => {
-            let evidence = match facts::load_evidence(connection, claim) {
-                Ok(evidence) => evidence,
+            let evidence = match facts::load_evidence_by_id(connection, claim, evidence_id) {
+                Ok(Some(evidence)) => evidence,
+                Ok(None) => return MonitorReply::Error(MonitorError::NotFound),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            };
-            let Some(evidence) = evidence
-                .into_iter()
-                .find(|evidence| evidence.id == *evidence_id)
-            else {
-                return MonitorReply::Error(MonitorError::NotFound);
             };
             match serde_json::to_value(evidence) {
                 Ok(value) => InspectView::Evidence(value),
@@ -2275,6 +2269,43 @@ mod iso5_inspect_tests {
             panic!("job target must yield the job view: {view:?}");
         };
         (*isolation_suspect, serde_json::to_value(&view).unwrap())
+    }
+
+    #[test]
+    fn inspect_checks_later_incidents_after_a_match() {
+        let db = open_in_memory().unwrap();
+        let facts = ClaimFactsBuilder::new("inspect-incident-order")
+            .accepted_candidate("tree", "base")
+            .build();
+        let saved = write_claim_facts_fixture(&db, &facts).unwrap();
+        let job = &saved.jobs[0].r#ref;
+        let claim = &saved.claim.id;
+        let check = || super::inspect(&db, claim, &InspectTarget::Job(job.clone()));
+        thala_store::write::record_isolation_incident(
+            &db,
+            job,
+            claim,
+            "before_agent",
+            "leak",
+            "test",
+            10,
+        )
+        .unwrap();
+        assert!(matches!(
+            check(),
+            MonitorReply::Inspect(InspectView::Job {
+                isolation_suspect: true,
+                ..
+            })
+        ));
+        // 第二筆時間損壞。即使第一筆已確定有事故，也不可回傳部分結果。
+        db.execute_batch(
+            "INSERT INTO isolation_incidents
+             SELECT 'late',job_id,attempt,claim_id,'agent_exited',kind,reason,-1,detected_seq+1
+             FROM isolation_incidents;",
+        )
+        .unwrap();
+        assert_eq!(check(), MonitorReply::Error(super::MonitorError::Malformed));
     }
 
     #[test]

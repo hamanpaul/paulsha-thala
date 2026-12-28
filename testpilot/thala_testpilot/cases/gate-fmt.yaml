@@ -1,0 +1,18 @@
+id: gate-fmt
+name: Rust 格式
+tools:
+- bash
+- python3
+- cargo
+steps:
+- id: run
+  command:
+  - gate
+  - fmt
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    gates: 1

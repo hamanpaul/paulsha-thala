@@ -1,0 +1,149 @@
+"""依 Cargo 本次回報的產物建置與連結，避免選到舊的 rlib 或先前的執行檔。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+from .process import Run, Sample, check
+
+PROBES = Path(__file__).with_name("probes")
+BINS = (
+    "thala",
+    "thala-core",
+    "thala-daemon",
+    "thala-init",
+    "thala-installer",
+    "thala-isolation-probe",
+    "thala-judgment-proxy",
+)
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def artifacts(output: Sample) -> list[dict]:
+    with output.stdout.open() as stream:
+        return [
+            item
+            for line in stream
+            if (item := json.loads(line)).get("reason") == "compiler-artifact"
+        ]
+
+
+def executable(output: Sample, name: str) -> Path:
+    paths = {
+        a["executable"]
+        for a in artifacts(output)
+        if a.get("executable") and a["target"]["name"] == name
+    }
+    check(len(paths) == 1, f"找不到唯一的 {name} 執行檔")
+    return Path(paths.pop())
+
+
+def release(run: Run, *bins: str, target: str | None = None) -> dict[str, Path]:
+    args = [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--message-format=json-render-diagnostics",
+    ]
+    if target:
+        args.extend(("--target", target))
+    if "thala-init" in bins:
+        args.extend(("-p", "thala-init"))
+    if set(bins) - {"thala-init"}:
+        args.extend(("-p", "thala-daemon"))
+    for name in bins:
+        args.extend(("--bin", name))
+    tree = run.run("git", "rev-parse", "HEAD^{tree}").text().strip()
+    build = run.run(*args, env={"THALA_BUILD_SOURCE_TREE": tree})
+    return {name: executable(build, name) for name in bins}
+
+
+def compile_probe(run: Run, name: str) -> Path:
+    check(re.fullmatch(r"[a-z][a-z0-9_]*", name) is not None, "無效的量測程式名稱")
+    probe = PROBES / f"{name}.rs"
+    source = probe.read_text()
+    crates = set(
+        re.findall(r"\b(thala_\w+|serde_json|rusqlite|libc|sha2|tempfile)::", source)
+    )
+    packages = sorted(c.replace("_", "-") for c in crates if c.startswith("thala_"))
+    args = [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--lib",
+        "--message-format=json-render-diagnostics",
+    ]
+    for package in packages:
+        args.extend(("-p", package))
+    if "thala_daemon" in crates:
+        args.extend(("--features", "thala-daemon/test-support"))
+    build = run.run(*args)
+    deps = run.target / "release" / "deps"
+    binary = run.work / name
+    rust = [
+        "rustc",
+        "--edition=2021",
+        "-C",
+        "opt-level=s",
+        "-C",
+        "codegen-units=1",
+        "-C",
+        "lto=fat",
+        "-C",
+        "strip=symbols",
+        "-L",
+        f"dependency={deps}",
+        "-o",
+        binary,
+    ]
+    libraries = artifacts(build)
+    for crate in sorted(crates):
+        files = {
+            f
+            for item in libraries
+            if item["target"]["name"] == crate
+            for f in item["filenames"]
+            if f.endswith(".rlib")
+        }
+        check(len(files) == 1, f"缺少或無法區分 {crate} 的候選版函式庫")
+        rust.extend(("--extern", f"{crate}={files.pop()}"))
+    run.run(*rust, probe)
+    return binary
+
+
+def probe_case(run: Run, name: str, *inputs: str) -> dict:
+    binary = compile_probe(run, name)
+    data = run.run(binary, cwd=run.work)
+    with data.stdout.open("rb") as stream:
+        lines = sum(1 for _ in stream)
+    samples = []
+    for config in inputs:
+        args = config.split()
+        sample = run.run(binary, *args, cwd=run.work)
+        fields = sample.text().split()
+        if name == "skill_lookup":
+            per_op = int(fields[0])
+        else:
+            check(
+                fields[:3]
+                == ([args[1], args[0], args[2]] if name == "ship_paths" else args),
+                "量測輸入不同",
+            )
+            per_op = int(fields[3]) / int(args[2])
+        samples.append(dict(inputs=args, ns_per_op=per_op, **sample.metrics()))
+    (run.out / "samples.json").write_text(json.dumps(samples, indent=2) + "\n")
+    return {
+        **data.metrics(),
+        "lines": lines,
+        "sha256": digest(data.stdout),
+        "samples": len(samples),
+    }

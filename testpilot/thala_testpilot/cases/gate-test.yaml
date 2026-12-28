@@ -1,0 +1,20 @@
+id: gate-test
+name: 完整工作區與 test-support 測試
+tools:
+- bash
+- python3
+- cargo
+steps:
+- id: run
+  command:
+  - gate
+  - test
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    gates: 1
+  at_least:
+    passed: 1

@@ -1,0 +1,16 @@
+id: measure-compare
+name: 已接受 candidate 的循環賽審查
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - measure
+  - compare
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    lines: 3
+    sha256: bee5b5cdbda27d4e56bd02cf76a89ed1e6732c804e038cb21ab816e7dfb9978f

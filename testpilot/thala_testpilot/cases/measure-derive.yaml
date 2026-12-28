@@ -1,0 +1,16 @@
+id: measure-derive
+name: 大量驗收標準的下一步推導
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - measure
+  - derive
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    lines: 3
+    sha256: cbb3170ea8b3ca462ce1148b4ff7750a1f2ba1c8223b60caea2c10fee57067a4

@@ -1,0 +1,26 @@
+id: probe-ship-paths
+name: ship candidate 繼承、循環和衝突區段
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - probe
+  - ship_paths
+  - lineage 16 40000
+  - hunks 16 100000
+  - lineage 128 1000
+  - hunks 128 3500
+  - lineage 4096 2
+  - hunks 4096 2
+  - lineage 32768 1
+  - hunks 32768 1
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    lines: 1537
+    sha256: c6a7593ec19904e7c6be3cec5af5a2412b4ea77773572b7a75c15e6cbd0ccb91
+    samples: 8

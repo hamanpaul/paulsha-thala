@@ -1,0 +1,18 @@
+id: probe-subscription-quota
+name: 五種工具的訂閱額度、過期與登入投影
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - probe
+  - subscription_quota
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    lines: 15
+    sha256: 25292b9745ac45f678a9abc52419159b92a6560036d4a1c43692ec21c9b0cf1f
+    samples: 0

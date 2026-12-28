@@ -1,0 +1,18 @@
+id: gate-domain-deps
+name: domain 依賴邊界
+tools:
+- bash
+- python3
+- cargo
+steps:
+- id: run
+  command:
+  - gate
+  - domain-deps
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    gates: 1

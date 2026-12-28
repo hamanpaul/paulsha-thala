@@ -1,0 +1,18 @@
+id: gate-clippy
+name: 所有 Cargo 目標的 Clippy
+tools:
+- bash
+- python3
+- cargo
+steps:
+- id: run
+  command:
+  - gate
+  - clippy
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    gates: 1

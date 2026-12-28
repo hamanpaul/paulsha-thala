@@ -2,6 +2,10 @@
 
 以相同機器、Rust 工具鏈、CPU 配置及資料比較兩個版本。以下為 Linux 本機方法，使用合成資料，不需要登入或連線到正式服務。每個版本至少跑三次，取中位數，分開報告各項工作。單一指令的倍率無法代表所有 daemon 工作。
 
+## TestPilot
+
+[案例與執行方式](../testpilot/README.md) 使用 TestPilot Core 1.0.0 的 SDK 2.0。每個案例都會記下這次使用的 git 版本和來源樹。執行檔、資料準備、被量測的操作各有獨立紀錄。要重現測試時間，選 `gate-test`，保留原本的退避等待和逾時。要比較執行時間與記憶體，可先選 `measure-egress-dense`、`measure-egress-evidence` 和 `measure-snapshot-tick`。
+
 ## 測試
 
 在兩份乾淨的工作目錄分別執行下列指令。首次含建置，第二次沿用建置結果。讓 Cargo 使用各自的預設 target 目錄，避免舊版 installer 測試使用別次建置的執行檔。

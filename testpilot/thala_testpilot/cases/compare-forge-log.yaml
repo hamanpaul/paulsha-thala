@@ -1,0 +1,17 @@
+id: compare-forge-log
+name: 核對離線 gh 記錄的 UTF-8、換行與回應，量測百萬筆讀取
+tools:
+- git
+- cargo
+- taskset
+steps:
+- id: run
+  command:
+  - forge-log
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 112
+    samples: 56
+    workloads: 4

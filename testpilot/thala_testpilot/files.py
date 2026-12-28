@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 
-from .build import compile_probe, digest
+from .build import compile_probe, digest, executable
 from .compare import baseline
 from .domain import extract, functions
 from .process import Run, check
@@ -212,3 +213,129 @@ def skill_directory(run: Run) -> dict:
         )
     check(not expected, "skill 讀取樣本不完整")
     return {"baseline": rev, "cpu": cpu, "checks": 6, **record(run, rows)}
+
+
+def forge_log(run: Run) -> dict:
+    before, rev = baseline(run)
+    tools = []
+    name = "thala-fake-gh"
+    for label, ctx in (("baseline", before), ("candidate", run)):
+        build = ctx.run(
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "thala-daemon",
+            "--features",
+            "test-support",
+            "--bin",
+            name,
+            "--message-format=json-render-diagnostics",
+        )
+        tools.append((label, ctx, executable(build, name)))
+    # 使用同一個離線工具、scenario 與檔名，不讀取登入設定，也不執行 gh。
+    scenario = run.work / "scenario.json"
+    log = run.work / "calls"
+    env = {"THALA_FAKE_GH_LOG": str(log), "THALA_FAKE_GH_SCENARIO": str(scenario)}
+    scenario.write_text(
+        json.dumps(
+            {
+                "responses": [
+                    {"status": 200, "body": {"value": "a/b\n"}},
+                    {"status": 304, "etag": "not-changed"},
+                    {"status": 403, "raw_body": "x\ny", "retry_after_secs": 60},
+                    {"status": 429, "reset_unix": 521},
+                ]
+            }
+        )
+    )
+    checks = 0
+    for source in (
+        None,
+        b"",
+        b"\r",
+        b"\r\n",
+        b"{}\n",
+        b"{}\n\n",
+        b"{}\r\n{}",
+        b"\xff",
+        b"\n\x80\n",
+        b"a" * 8191 + "好".encode() + b"\n\n",
+        b"{}\n" * 10000 + b"\xf0\xf0\n",
+        b"{}\n\x00\x01",
+        b"\x00\n\n\r\n",
+        b"a" * 32769 + b"\n",
+    ):
+        for token in ({}, {"GH_TOKEN": "fixture-only"}):
+            for args in (
+                (),
+                ("api", "--include", "--header", 'If-None-Match: "測試"', "a"),
+                ("-H",),
+                ("-H", "malformed", "-H", 'If-None-Match: "v1"'),
+            ):
+                replies = []
+                for _, ctx, tool in tools:
+                    if source is None:
+                        log.unlink(missing_ok=True)
+                    else:
+                        log.write_bytes(source)
+                    sample = ctx.run(
+                        tool, *args, env=env | token, require_success=False
+                    )
+                    replies.append(
+                        (
+                            sample.exit_code,
+                            digest(sample.stdout),
+                            digest(sample.stderr),
+                            digest(log) if log.exists() else None,
+                        )
+                    )
+                check(
+                    replies[0] == replies[1],
+                    f"離線 gh 呼叫記錄或回應不同，組別 {checks}",
+                )
+                checks += 1
+    line = b'{"args":["api","--include","-H","If-None-Match: previous","/repos/demo"],"token_present":false}\n'
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    for size in (0, 16, 131072, 1048576):
+        with log.open("wb") as f:
+            for start in range(0, size, 1024):
+                f.write(line * min(size - start, 1024))
+        end = size * len(line)
+        expected = None
+        for trial in range(8):
+            for label, ctx, tool in tools[::-1] if trial % 2 else tools:
+                with log.open("r+b") as f:
+                    f.truncate(end)
+                sample = ctx.run(
+                    "taskset",
+                    "-c",
+                    cpu,
+                    tool,
+                    "api",
+                    "--include",
+                    "-H",
+                    "If-None-Match: hi",
+                    env=env,
+                )
+                result = digest(sample.stdout), digest(sample.stderr), digest(log)
+                if expected is None:
+                    expected = result
+                check(
+                    result == expected and log.stat().st_size > end,
+                    "離線 gh 歷史重讀輸出不符",
+                )
+                if trial:
+                    rows.append(
+                        {
+                            "workload": str(size),
+                            "version": label,
+                            "round": trial,
+                            "ns": sample.elapsed_ns,
+                            "sha256": result[2],
+                            **sample.metrics(),
+                        }
+                    )
+    return {"baseline": rev, "checks": checks, "cpu": int(cpu), **record(run, rows)}

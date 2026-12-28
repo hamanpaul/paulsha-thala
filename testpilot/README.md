@@ -33,6 +33,7 @@ out="$PWD/target/testpilot"
 | GitHub 實際退避時間 | `test-github-backoff` |
 | 七個正式執行檔、ELF 各區段、CLI 和建置身分 | `release-native`、`release-x86-64` |
 | 七檔壓縮順序與逐檔還原 | `release-archive` |
+| 離線 gh 呼叫記錄 | `compare-forge-log` |
 | 外連判定與 SQLite 寫入 | `measure-egress-dense`、`measure-egress-evidence` |
 | 30,000 筆觀測的合成資料與 25 輪 tick 重讀 | `measure-snapshot-tick` |
 | 認領、觀測與空白資料庫 | `measure-snapshot-facts`、`measure-snapshot-open` |
@@ -78,6 +79,7 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 
 - `compare-gate-paths` 以公開的 Gate 介面逐項核對 3,148,800 組實作與變更路徑，以及 349,525 種路徑驗證。計時報告使用 Linux 執行緒 CPU 時間，首項命中每批 20 萬次。
 - `compare-plan-gates`、`compare-authorizations` 各驗證 4,096 組，核對 gate、技能、查詢次序及父項變更的影響。這兩案交錯執行兩版程式，在各自的行程量測。
+- `compare-forge-log` 只使用兩個版本本次建出的 `thala-fake-gh`。112 組輸入涵蓋不存在的記錄、換行、UTF-8、標頭和模擬權杖有無，比對退出碼、標準輸出與錯誤以及記錄檔摘要。零至 1,048,576 筆資料各跑一輪暖機和七輪交錯量測。
 - `compare-route-evidence` 檢查 8,192 組並行時窗與隔離證據。`compare-receipts` 檢查 4,096 組簽收判定與稽核文字。兩案在同一個行程內計算兩版函式的執行緒 CPU 時間。
 - `compare-acceptances` 先比對 2,400 組儲存欄位，再用三種資料量核對逐列與整批讀取。`compare-migrations` 在兩版分別建立空資料庫，比對所有主表、索引和暫存物件定義，核對外鍵、遞迴觸發器與 schema 版本。
 - `compare-profiles-outline` 使用工具鏈的 LLVM 選項，三種編譯設定都要核對七個執行檔與兩組外連輸出。`compare-test-profiles` 在各自新的目錄建置 daemon 的 lib、lifecycle、release、m5_trial_gate 四個測試目標，照原命令完整執行，再比對兩者的測試清單及忽略狀態。`test-profiles.json` 分別記錄冷建置、沿用建置的測試時間和大小。

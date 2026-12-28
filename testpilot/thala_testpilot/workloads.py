@@ -15,7 +15,7 @@ from .distribution import distribution
 from .doctor import doctor_cycle, doctor_output, history
 from .domain import daemon_pair, domain, next_steps, order_pair, snapshot_encoding
 from .evidence import evidence
-from .files import files, skill_directory
+from .files import files, forge_log, skill_directory
 from .footprint import memory
 from .gate_findings import gate_findings, gate_streams
 from .inventory import summary
@@ -114,6 +114,7 @@ actions = {
     "next-steps": next_steps,
     "evidence": evidence,
     "files": files,
+    "forge-log": forge_log,
     "skill-directory": skill_directory,
     "doctor-cycle": doctor_cycle,
     "doctor-output": doctor_output,

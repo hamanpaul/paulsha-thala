@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -79,6 +80,17 @@ class Sample:
         }
 
 
+def cargo_target(root: Path) -> Path:
+    # 兩份 checkout 的相對來源路徑、檔名和時間戳可能相同。各自保留 Cargo 產物。
+    root = root.resolve()
+    local = root / "target"
+    target = Path(os.environ.get("THALA_TESTPILOT_TARGET") or local).resolve()
+    if target == local:
+        return target
+    key = hashlib.sha256(os.fsencode(root)).hexdigest()[:20]
+    return target / "testpilot-worktrees" / key
+
+
 class Run:
     def __init__(self, root: Path, scratch: Path, artifacts: Path, timeout: float):
         self.root = root
@@ -86,9 +98,7 @@ class Run:
         self.out = artifacts
         self.end = time.monotonic() + timeout
         self.env = environment(scratch / "home")
-        self.target = Path(
-            os.environ.get("THALA_TESTPILOT_TARGET") or root / "target"
-        ).resolve()
+        self.target = cargo_target(root)
         self.env["CARGO_TARGET_DIR"] = str(self.target)
         self.out.mkdir(parents=True, exist_ok=True)
         self.samples = []

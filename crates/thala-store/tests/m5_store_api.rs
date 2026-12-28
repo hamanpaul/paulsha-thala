@@ -2117,6 +2117,45 @@ fn judgment_calls_for_shadow_preserve_order_and_filter_both_keys() {
 }
 
 #[test]
+fn judgment_provider_ids_are_unique_and_still_check_every_call() {
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind as Outcome;
+    let (conn, sample, _) = seeded_m3(2);
+    let input = write::record_shadow_input(
+        &conn,
+        &shadow_input(&sample.claim.id, 1, serde_json::json!("haiku")),
+    )
+    .unwrap()
+    .unwrap();
+    for attempt in 1..=3 {
+        let mut call = provider_call(&input.id, attempt, Outcome::Timeout);
+        if attempt == 2 {
+            call.provider_id = "另一個".into();
+        }
+        write::record_judgment_provider_call(&conn, &call).unwrap();
+    }
+    let ids = || facts::load_judgment_provider_ids(&conn);
+    assert_eq!(
+        ids().unwrap(),
+        BTreeSet::from(["jev".into(), "另一個".into()])
+    );
+    conn.execute_batch(
+        "CREATE TEMP TABLE judgment_provider_calls AS
+         SELECT * FROM main.judgment_provider_calls ORDER BY recorded_seq;",
+    )
+    .unwrap();
+    // 第三筆的 provider 已出現過，仍須逐欄檢查這筆呼叫。
+    for update in [
+        "UPDATE temp.judgment_provider_calls SET outcome='?' WHERE attempt=3",
+        "UPDATE temp.judgment_provider_calls SET outcome='timeout', cost_micros=-1 WHERE attempt=3",
+        "UPDATE temp.judgment_provider_calls SET model=x'80' WHERE attempt=3",
+    ] {
+        conn.execute_batch(update).unwrap();
+        let error = facts::load_judgment_provider_calls(&conn).unwrap_err();
+        assert_eq!(format!("{:?}", ids().unwrap_err()), format!("{error:?}"));
+    }
+}
+
+#[test]
 fn m5_jpv10_worker_restart_no_duplicate_attempts() {
     use thala_domain::judgment_provider::JudgmentCallOutcomeKind as Outcome;
     let (conn, facts, _) = seeded_m3(2);

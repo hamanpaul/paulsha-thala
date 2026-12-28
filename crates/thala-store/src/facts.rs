@@ -4657,7 +4657,7 @@ pub fn visit_judgment_provider_calls(
     connection: &Connection,
     visit: &mut dyn FnMut(thala_domain::judgment_provider::JudgmentProviderCallRecord),
 ) -> Result<(), StoreError> {
-    visit_provider_calls(connection, None, visit)
+    visit_provider_calls(connection, None, true, visit)
 }
 
 /// 只讀該組輸入和 provider 的紀錄，依 recorded_seq、call_id 排序。
@@ -4667,17 +4667,32 @@ pub fn load_judgment_calls_for_shadow(
     provider_id: &str,
 ) -> Result<Vec<thala_domain::judgment_provider::JudgmentProviderCallRecord>, StoreError> {
     let mut calls = Vec::new();
-    visit_provider_calls(connection, Some((shadow, provider_id)), &mut |call| {
+    visit_provider_calls(connection, Some((shadow, provider_id)), true, &mut |call| {
         calls.push(call)
     })?;
     Ok(calls)
 }
 
+/// 找出曾有呼叫的 provider。集合不依賴呼叫順序，但仍須檢查全部紀錄。
+pub fn load_judgment_provider_ids(connection: &Connection) -> Result<BTreeSet<String>, StoreError> {
+    let mut ids = BTreeSet::new();
+    visit_provider_calls(connection, None, false, &mut |call| {
+        ids.insert(call.provider_id);
+    })?;
+    Ok(ids)
+}
+
 fn visit_provider_calls(
     connection: &Connection,
     key: Option<(&str, &str)>,
+    ordered: bool,
     visit: &mut dyn FnMut(thala_domain::judgment_provider::JudgmentProviderCallRecord),
 ) -> Result<(), StoreError> {
+    let order = if ordered {
+        "ORDER BY recorded_seq, call_id"
+    } else {
+        ""
+    };
     let selection = if key.is_some() {
         "WHERE shadow_id = ?1 AND provider_id = ?2"
     } else {
@@ -4687,7 +4702,7 @@ fn visit_provider_calls(
         "SELECT call_id, provider_id, provider_kind, shadow_id, attempt, outcome, http_status, started_unix_ms,
                 finished_unix_ms, local_addr, proxy_event_id, endpoint_host, model, input_tokens, output_tokens,
                 cost_micros, cost_estimated, deferral, recorded_seq
-         FROM judgment_provider_calls {selection} ORDER BY recorded_seq, call_id"
+         FROM judgment_provider_calls {selection} {order}"
     ))?;
     let rows = match key {
         Some(pair) => statement.query(pair),

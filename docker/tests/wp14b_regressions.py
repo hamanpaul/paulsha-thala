@@ -1374,6 +1374,30 @@ class ProdRerunRound7Tests(unittest.TestCase):
             env = wp14b_cases.gate_input_env(case, 'check.py', 'runner=worktree-exec')
             self.assertIn('THALA_WP14B_KEEP_STAGE=1', env)
 
+    def test_c8c2_pause_guards_the_observed_core_and_releases_the_writer(self):
+        import wp14b_cases
+        with tempfile.TemporaryDirectory() as directory:
+            db = str(pathlib.Path(directory, 'state.db'))
+            config = json.dumps({'paths': {'state_db': db, 'state_dir': directory}})
+            identity = json.dumps({'pid': 18})
+            with contextlib.closing(sqlite3.connect(db, timeout=0)) as other:
+                def stop(pid, sig):
+                    self.assertEqual((pid, sig), (18, 'STOP'))
+                    with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                        other.execute('BEGIN IMMEDIATE')
+
+                with patch.object(wp14b_cases, 'signal', SimpleNamespace(SIGSTOP='STOP', SIGCONT='CONT')), \
+                        patch.object(wp14b_cases.os, 'kill', side_effect=stop) as kill, \
+                        patch.object(pathlib.Path, 'read_text', side_effect=[
+                            config, identity, config, identity, 'State: T (stopped)']):
+                    with self.assertRaisesRegex(AssertionError, 'PID'):
+                        wp14b_cases.pause_core('daemon.json', '19')
+                    kill.assert_not_called()
+                    self.assertEqual(wp14b_cases.pause_core('daemon.json', '18'), 18)
+                    kill.assert_called_once_with(18, 'STOP')
+                other.execute('BEGIN IMMEDIATE')
+                other.rollback()
+
     def test_c8c2_drain_precedes_terminal_and_survives_container_restart(self):
         import wp14b_cases
         calls = []

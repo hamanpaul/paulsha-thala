@@ -1,0 +1,17 @@
+id: compare-gate-records
+name: 比對 gate 歷史、指定來源及各欄位的解碼失敗次序
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - gate-records
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 15688
+    samples: 72
+    workloads: 9

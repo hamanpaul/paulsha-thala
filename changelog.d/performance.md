@@ -1,6 +1,7 @@
 ### Changed
 
 - 監控服務讀取請求時省去行首與行尾的空格配置，保留字串內的空格、4 MiB 行長限制和原有錯誤處理。
+- 以 TestPilot 比對 doctor 寫檔與 gate 歷史，核對輸出權限、寫入失敗和欄位解碼失敗的順序。
 - TestPilot 在外部建置目錄內區分不同 checkout，避免平行測試沿用另一版本的 Cargo 產物。
 - 以 TestPilot 核對 planner、子 claim、candidate 參照、finding、job result、介入紀錄、探針埠及檔案掃描，另在合成資料副本量測 snapshot 查詢。
 - 加入 TestPilot 案例，核對 Core 重啟、plan 驗證、子 claim 授權、隔離證據和稽核簽收。報告列出同一個行程內比對的各項時間。

@@ -1,0 +1,17 @@
+id: compare-doctor-output
+name: 比對 doctor 報告的內容、權限、暫存寫失敗和替換失敗
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - doctor-output
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    error_cases: 3
+    workloads: 5
+    samples: 40

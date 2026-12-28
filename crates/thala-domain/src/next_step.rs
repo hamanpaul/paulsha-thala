@@ -1129,14 +1129,14 @@ mod m3_wp1_selection_tests {
         assert!(matches!(
             authorized.kept.as_slice(),
             [AuthorizedProducer::Stage { agent_model, .. }]
-                if agent_model.is_local_gate()
+                if agent_model == &AgentModel::local_gate()
         ));
         let scheduled = schedule_resources(&facts, authorized.kept);
         assert!(scheduled.waits.is_empty());
         assert!(matches!(
             scheduled.scheduled.as_slice(),
             [ScheduledProducer::ReadyJob(job)]
-                if job.agent_model.is_local_gate()
+                if job.agent_model == AgentModel::local_gate()
         ));
     }
 

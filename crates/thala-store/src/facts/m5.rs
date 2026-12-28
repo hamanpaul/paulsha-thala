@@ -3098,6 +3098,7 @@ pub(crate) fn follow_up_registered(
     )?)
 }
 
+#[cfg(test)]
 #[test]
 fn subtree_budgets_keep_claim_order_and_validate_api_before_ledger() {
     let db = Connection::open_in_memory().unwrap();

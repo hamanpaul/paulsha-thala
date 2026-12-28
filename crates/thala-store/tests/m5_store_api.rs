@@ -342,6 +342,48 @@ fn step_asking(question: Question) -> NextStep {
 // ---- F-FRZ6、F-LNE2、F-LNE6、F-TGT1、F-TGT2、F-CLK1、F-WF3、F-CHD1 ----
 
 #[test]
+fn measurement_freeze_views_keep_column_and_json_error_order() {
+    let conn = open_in_memory().unwrap();
+    assert_eq!(facts::load_active_measurement_freeze(&conn).unwrap(), None);
+    assert!(facts::load_measurement_freezes(&conn).unwrap().is_empty());
+    let freeze = installed(&conn);
+    let seq = count(&conn, "SELECT installed_seq FROM measurement_freezes");
+    conn.execute_batch(
+        r"CREATE TEMP TABLE measurement_freezes AS SELECT * FROM main.measurement_freezes;
+          UPDATE measurement_freezes SET content_json = replace(content_json, 'owner/', '\u006fwner/');",
+    ).unwrap();
+    assert_eq!(
+        facts::load_active_measurement_freeze(&conn).unwrap(),
+        Some((freeze.clone(), 500))
+    );
+    assert_eq!(
+        facts::load_measurement_freezes(&conn).unwrap(),
+        vec![(freeze, 500, Seq(seq as u64), None)]
+    );
+
+    // SQL 欄位檢查先於 JSON 解碼，非負整數檢查在解碼之後。
+    let errors = || {
+        [
+            facts::load_active_measurement_freeze(&conn).unwrap_err(),
+            facts::load_measurement_freezes(&conn).unwrap_err(),
+        ]
+    };
+    conn.execute_batch("UPDATE measurement_freezes SET content_json='{', installed_unix='bad'")
+        .unwrap();
+    for error in errors() {
+        assert!(matches!(
+            error,
+            StoreError::Sqlite(rusqlite::Error::InvalidColumnType(1, ..))
+        ));
+    }
+    conn.execute_batch("UPDATE measurement_freezes SET installed_unix=-1")
+        .unwrap();
+    for error in errors() {
+        assert!(matches!(error, StoreError::Json(_)));
+    }
+}
+
+#[test]
 fn s18_1_development_submit_refused_without_matching_freeze_digest() {
     let conn = open_in_memory().unwrap();
     let freeze = installed(&conn);

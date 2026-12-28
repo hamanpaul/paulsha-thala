@@ -5,10 +5,14 @@ from __future__ import annotations
 import re
 
 from .build import probe_case
+from .closures import closures
 from .compare import compare
+from .distribution import distribution
 from .inventory import summary
 from .measure import egress, measure, snapshot
+from .monitor import events, status, subscriptions
 from .process import Run, check
+from .randomized import randomized
 from .release import bundle, inspect_bins
 
 
@@ -39,6 +43,12 @@ def regressions(run: Run, script: str, *options: str) -> dict:
 
 
 actions = {
+    "randomized": randomized,
+    "distribution": distribution,
+    "closures": closures,
+    "monitor": status,
+    "events": events,
+    "subscriptions": subscriptions,
     "compare": compare,
     "release": inspect_bins,
     "archive": bundle,

@@ -42,6 +42,18 @@ class BaselineTests(unittest.TestCase):
         source.write_text("candidate")
         with patch.dict("os.environ", THALA_TESTPILOT_BASE=rev):
             before, sha = baseline(run)
+            other = Run(self.path, self.path / "scratch", self.path / "second", 30)
+            reused, _ = baseline(other)
+            self.assertEqual(before.root, reused.root)
+            self.assertNotEqual(before.work, reused.work)
+            isolated, _ = baseline(other, isolated=True)
+            self.assertNotEqual(isolated.root, before.root)
+            self.assertTrue(isolated.root.is_relative_to(other.work))
+            original = (before.root / "state").read_text()
+            (before.root / "state").write_text("modified")
+            with self.assertRaises(CheckFailed):
+                baseline(run)
+            (before.root / "state").write_text(original)
         self.assertEqual(sha, rev)
         self.assertEqual((before.root / "state").read_text(), "baseline")
         self.assertEqual(source.read_text(), "candidate")

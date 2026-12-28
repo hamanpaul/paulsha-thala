@@ -101,6 +101,7 @@ class Run:
         env: dict | None = None,
         require_success: bool = True,
         merge: bool = False,
+        limit: float | None = None,
     ) -> Sample:
         name = f"{len(self.samples) + 1:03}"
         stdout = self.out / f"{name}.out"
@@ -110,6 +111,8 @@ class Run:
         if shutil.which(command[0], path=self.env["PATH"]) is None:
             raise FileNotFoundError(f"缺少執行檔 {Path(command[0]).name}")
         seconds = self.end - time.monotonic()
+        if limit is not None:
+            seconds = min(seconds, limit)
         if seconds <= 0:
             raise TimeoutError("已用完步驟時間，尚未開始下一個命令")
         with (

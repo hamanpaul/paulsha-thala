@@ -1,0 +1,367 @@
+"""以 Unix socket 驗證 monitor 回覆、大小限制及下一筆請求。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import signal
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from testpilot.api import OutcomeUnknown
+
+from .build import compile_probe
+from .process import Run, check
+
+LIMIT = 4 * 1024 * 1024
+MALFORMED = b'{"error":"malformed"}\n'
+
+
+def request(query: str, **kwargs) -> bytes:
+    return (
+        json.dumps(
+            {"protocol": 3, "query": {"query": query, **kwargs}},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode()
+
+
+@contextmanager
+def server(run: Run, tool: Path, root: Path):
+    # 等待實際 socket 建立，記憶體讀取和建立資料均不包含在請求計時中。
+    with tempfile.TemporaryFile(dir=root) as errors:
+        proc = subprocess.Popen(
+            [tool, "server", root],
+            cwd=root,
+            env=run.env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=errors,
+            start_new_session=True,
+            umask=0o022,
+        )
+        try:
+            start = time.monotonic()
+            while not (root / "s").is_socket():
+                check(
+                    proc.poll() is None and time.monotonic() - start < 10,
+                    "monitor 沒有啟動",
+                )
+                time.sleep(0.001)
+            yield proc.pid
+        finally:
+            try:
+                proc.communicate(
+                    b"\n", timeout=max(0.1, min(45, run.end - time.monotonic()))
+                )
+            except subprocess.TimeoutExpired as exc:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                raise OutcomeUnknown("monitor 沒有在期限內停止") from exc
+            finally:
+                (root / "s").unlink(missing_ok=True)
+                errors.seek(0)
+                with (run.out / "monitor.err").open("ab") as out:
+                    out.write(errors.read())
+            check(
+                proc.returncode == 0 and not (run.out / "monitor.err").stat().st_size,
+                "monitor 異常結束或有錯誤輸出",
+            )
+
+
+def client(root: Path):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(45)
+        end = time.monotonic() + 5
+        while True:
+            try:
+                sock.connect(str(root / "s"))
+                break
+            except (ConnectionRefusedError, FileNotFoundError):
+                if time.monotonic() >= end:
+                    raise
+                time.sleep(0.001)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def memory(pid: int) -> dict:
+    lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+    values = {
+        name: int(value.split()[0])
+        for name, value in (line.split(":", 1) for line in lines)
+        if name in {"Threads", "VmHWM", "VmRSS", "RssAnon"}
+    }
+    check("VmHWM" in values and "Threads" in values, "缺少 Linux 行程統計")
+    return values
+
+
+def exchange(root: Path, query: bytes):
+    with client(root) as sock, sock.makefile("rb") as reader:
+        start = time.perf_counter_ns()
+        sock.sendall(query)
+        first = reader.readline(LIMIT + 1)
+        elapsed = time.perf_counter_ns() - start
+        check(first.endswith(b"\n") and len(first) <= LIMIT, "回覆不完整或超過 4 MiB")
+        try:
+            sock.sendall(request("decision_queue"))
+            more = reader.readline(LIMIT + 1)
+        except (ConnectionResetError, BrokenPipeError):
+            more = b""
+        check(
+            more in (b"", b'{"decision_queue":[]}\n'),
+            "下一次 monitor 請求得到非預期結果",
+        )
+        check(more or first == MALFORMED, "正常回覆後不應關閉連線")
+        return first, more, elapsed
+
+
+def agents(
+    run: Run, tool: Path, root: Path, count: int, width: int, mode: str, version: int
+):
+    run.run(tool, "agents", root, str(count), str(width), mode, str(version))
+    if mode in ("bad", "conflict"):
+        with closing(sqlite3.connect(root / "db")) as db, db:
+            db.execute(
+                "DROP TABLE dispatch_gates"
+                if mode == "bad"
+                else "DROP TABLE job_results"
+            )
+
+
+def history(root: Path, count: int, jobs: int, mode: str):
+    with closing(sqlite3.connect(root / "db")) as db, db:
+        db.executemany(
+            """INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,
+        stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,
+        generation,state,is_current,terminal_collected,created_seq,launched_unix)
+        VALUES (?,1,'claim-1','build','builder','codex',?,'bash','d','d','{}','d','r',0,'terminal',1,0,1,1005)""",
+            ((f"j-{i}", f"m{i:05}xxxxxxxx") for i in range(count)),
+        )
+
+        def result(i):
+            index = i % count
+            model = (
+                f"m{index:05}xxxxxxxx"
+                if mode == "all" or (mode != "miss" and index % 4 == 0)
+                else f"other{i}"
+            )
+            bound = json.dumps(
+                {"resolved_agent_model": {"harness": "codex", "model": model}}
+            )
+            return (
+                f"j-{index}",
+                i + 1,
+                bound,
+                "applied" if index % 5 != 3 or mode == "all" else "history_only",
+            )
+
+        db.executemany(
+            """INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,acceptance)
+            VALUES (?,1,?,?,'completed',?)""",
+            (result(i) for i in range(jobs)),
+        )
+        corrupt = {"badfirst": 1, "badlast": jobs, "all": jobs, "badhist": 4}
+        if mode in corrupt:
+            db.execute("DROP TRIGGER job_results_immutable")
+            db.execute(
+                "UPDATE job_results SET binding_json='oops' WHERE result_seq=?",
+                (corrupt[mode],),
+            )
+
+
+def status_cases(mode: str):
+    if mode == "history":
+        for count, jobs, kind in [
+            (1, 40, "mixed"),
+            (4, 512, "all"),
+            (16, 64, "badfirst"),
+            (16, 64, "badlast"),
+            (16, 64, "badhist"),
+            (16, 64, "all"),
+            (128, 8192, "mixed"),
+            (256, 4096, "miss"),
+            (512, 1024, "mixed"),
+            (4, 4096, "miss"),
+            (32, 16384, "mixed"),
+        ]:
+            yield "runtime_status", count, 8, kind, 0, jobs
+        return
+    check(mode == "status", "未支援的 monitor 案例")
+    for name, exact in (("runtime_status", 4193008), ("status", 4192975)):
+        # 將版本字串補到既有 wire 格式的 4 MiB 邊界前、後各一個 byte。
+        for count, width, kind, version in [
+            (0, 0, "short", 0),
+            (0, 0, "conflict", 0),
+            (1, 0, "short", 0),
+            (17, 8, "esc", 20),
+            (64, 60, "dupe", 3072),
+            (127, 4, "short", 0),
+            (192, 25, "esc", 0),
+            (512, 16, "dupe", 160),
+            (512, 20, "short", 0),
+            (650, 32, "bad", 0),
+            (650, 32, "conflict", 0),
+            (1024, 8, "short", 40000),
+            (512, 2048, "short", 0),
+            (4096, 8, "short", 0),
+            (1, 4, "below", exact - 1),
+            (1, 4, "exact", exact),
+            (1, 4, "above", exact + 1),
+        ]:
+            yield name, count, width, kind, version, 0
+
+
+def status(run: Run, mode: str) -> dict:
+    tool = compile_probe(run, "monitor")
+    rows = []
+    log = run.out / "replies.jsonl"
+    for name, count, width, kind, version, jobs in status_cases(mode):
+        with tempfile.TemporaryDirectory(dir=run.work) as directory:
+            root = Path(directory)
+            agents(run, tool, root, count, width, kind, version)
+            if jobs:
+                history(root, count, jobs, kind)
+            query = request("status", claim=None) if name == "status" else request(name)
+            with server(run, tool, root) as pid:
+                line, more, elapsed = exchange(root, query)
+                stats = memory(pid)
+            if kind in ("below", "exact"):
+                check(
+                    len(line) == LIMIT - (kind == "below") and more,
+                    "合法回覆未保留連線",
+                )
+            if kind == "above":
+                check(not more, "超過上限後未關閉連線")
+            if kind in ("bad", "conflict"):
+                check(
+                    (line == MALFORMED and more) if count else name in json.loads(line),
+                    "錯誤後續連線行為不一致",
+                )
+            verified = sum(
+                a["verified"]
+                for a in json.loads(line).get("runtime_status", {}).get("agents", [])
+            )
+            row = dict(
+                query=name,
+                count=count,
+                width=width,
+                kind=kind,
+                version=version,
+                jobs=jobs,
+                length=len(line),
+                more=bool(more),
+                verified=verified,
+                digest=hashlib.sha256(line + more).hexdigest(),
+                elapsed_ns=elapsed,
+                **stats,
+            )
+            rows.append(row)
+            with log.open("a") as out:
+                print(json.dumps(row), file=out)
+    return {
+        "replies": len(rows),
+        "kept_open": sum(r["more"] for r in rows),
+        "verified": sum(r["verified"] for r in rows),
+        "sha256": hashlib.sha256(
+            "".join(r["digest"] for r in rows).encode()
+        ).hexdigest(),
+        "elapsed_ns": sum(r["elapsed_ns"] for r in rows),
+        "peak_rss_kib": max(r["VmHWM"] for r in rows),
+    }
+
+
+def subscriptions(run: Run, mode: str) -> dict:
+    from contextlib import ExitStack
+
+    from .closures import fixture
+    from .measure import example
+
+    check(mode == "subscribe", "未知的訂閱量測")
+    tool = compile_probe(run, "monitor")
+    import shutil
+
+    source = fixture(run, example(run), "small")
+    groups = []
+    for count, size in ((1, LIMIT), (24, 0), (24, LIMIT), (32, LIMIT)):
+        db = run.work / f"subs-{count}-{size}" / "db"
+        db.parent.mkdir()
+        shutil.copyfile(source, db)
+        with closing(sqlite3.connect(db)) as conn:
+            with conn:
+                conn.execute(
+                    "INSERT INTO notifications(claim_id,kind,cursor_seq,event_id,created_at_core) VALUES(NULL,'claim_submitted',1,'n-1',1)"
+                )
+            with server(run, tool, db.parent) as pid, ExitStack() as opened:
+                line = request("subscribe", after=0).rstrip(b"\n")
+                packet = line.ljust(max(1, size - 1), b" ") + b"\n"
+                clients = []
+                first = set()
+                for _ in range(count):
+                    sock = opened.enter_context(client(db.parent))
+                    sock.settimeout(15)
+                    sock.sendall(packet)
+                    reader = opened.enter_context(sock.makefile("rb"))
+                    clients.append(reader)
+                    first.add(reader.readline(8192))
+                check(
+                    len(first) == 1 and json.loads(first.pop())["event"]["cursor"] == 1,
+                    "首次訂閱未送出同一筆事件",
+                )
+                # 保留原本取樣的時間點，讓訂閱者全部進入等候狀態。
+                time.sleep(0.1)
+                stats = memory(pid)
+                check(stats["Threads"] >= count + 2, "監聽中的訂閱數低於預期")
+                with conn:
+                    conn.execute(
+                        "INSERT INTO notifications(claim_id,kind,cursor_seq,event_id,created_at_core) VALUES(NULL,'claim_submitted',2,'n-2',2)"
+                    )
+                second = {reader.readline(8192) for reader in clients}
+                check(
+                    len(second) == 1
+                    and json.loads(second.pop())["event"]["cursor"] == 2,
+                    "未從同一連線收到一致的後續事件",
+                )
+                groups.append({"clients": count, "bytes": len(packet), **stats})
+    (run.out / "subscriptions.json").write_text(json.dumps(groups, indent=2) + "\n")
+    return {
+        "groups": len(groups),
+        "clients": sum(row["clients"] for row in groups),
+        "max_request_bytes": max(row["bytes"] for row in groups),
+        "peak_rss_kib": max(row["VmHWM"] for row in groups),
+    }
+
+
+def events(run: Run, amount: str) -> dict:
+    from .measure import create_snapshots
+
+    tool = compile_probe(run, "monitor")
+    create_snapshots(run, compile_probe(run, "snapshots"), run.work / "db", amount)
+    with server(run, tool, run.work) as pid:
+        sample = run.run(tool, "events", run.work)
+        stats = memory(pid)
+    replies = sample.text().splitlines()
+    check(
+        len(replies) == 120 and "events" in json.loads(replies[0]),
+        "事件查詢次數或類型不符",
+    )
+    return {
+        **sample.metrics(),
+        "replies": len(replies),
+        "distinct": len(set(replies)),
+        "server_peak_rss_kib": stats["VmHWM"],
+    }

@@ -1,0 +1,23 @@
+id: compare-egress-proxy
+name: 固定種子比對原版與候選，512 批代理事件與邊界時間
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - randomized
+  - proxy
+  - '7000'
+  - '128'
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    cases: 512
+    exit_3: 1485
+    exit_4: 51
+    violation: 8025
+    no_host_evidence: 5284
+    judgment_proxy_bypass: 1482
+    clean: 665
+    no_samples: 713

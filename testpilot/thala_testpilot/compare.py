@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
 import shutil
+import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from .build import digest
@@ -18,7 +21,17 @@ from .release import inspect_bins
 BASE = "c3e5bb0b1bef2f79de677d3847c54babdca30ef8"
 
 
-def baseline(run: Run) -> tuple[Run, str]:
+# TestPilot 在同一程序內逐案執行。只重用不可變的量測原始碼，保留每個
+# 案例的暫存 HOME、資料庫和輸出。完整測試會寫入 checkout，必須獨立複製。
+_sources: dict[tuple[Path, str, str], Path] = {}
+_lifetime = ExitStack()
+atexit.register(_lifetime.close)
+EXAMPLE = Path("crates/thala-daemon/examples/measure.rs")
+
+
+def baseline(
+    run: Run, *, isolated: bool = False, example: bool = False
+) -> tuple[Run, str]:
     revision = os.environ.get("THALA_TESTPILOT_BASE", BASE)
     check(
         re.fullmatch(r"[0-9a-f]{40}", revision) is not None,
@@ -29,9 +42,46 @@ def baseline(run: Run) -> tuple[Run, str]:
         == revision,
         "請先取得基準 commit",
     )
-    repo = run.work / "baseline"
-    run.run("git", "clone", "--shared", "--quiet", "--no-checkout", run.root, repo)
-    run.run("git", "checkout", "--quiet", "--detach", revision, cwd=repo)
+    sha = digest(run.root / EXAMPLE) if example else ""
+    key = (run.root, revision, sha)
+    repo = None if isolated else _sources.get(key)
+    if repo is None:
+        place = (
+            run.work
+            if isolated
+            else Path(
+                _lifetime.enter_context(
+                    tempfile.TemporaryDirectory(prefix="thala-tp-base-", dir="/tmp")
+                )
+            )
+        )
+        repo = place / "baseline"
+        run.run("git", "clone", "--shared", "--quiet", "--no-checkout", run.root, repo)
+        run.run("git", "checkout", "--quiet", "--detach", revision, cwd=repo)
+        if example:
+            # 舊版本尚無量測範例。只在暫存目錄補入同一份程式碼。
+            path = repo / EXAMPLE
+            path.parent.mkdir(exist_ok=True)
+            shutil.copyfile(run.root / EXAMPLE, path)
+        if not isolated:
+            _sources[key] = repo
+    else:
+        check(
+            run.run("git", "rev-parse", "HEAD", cwd=repo).text().strip() == revision,
+            "暫存的基準版本不同",
+        )
+        run.run(
+            "git",
+            "diff",
+            "--quiet",
+            "HEAD",
+            "--",
+            ".",
+            *([":(exclude)" + str(EXAMPLE)] if example else []),
+            cwd=repo,
+        )
+    if example:
+        check(digest(repo / EXAMPLE) == sha, "基準版和候選版使用的量測工具不同")
     before = Run(
         repo, run.work / "original", run.out / "baseline", run.end - time.monotonic()
     )
@@ -41,17 +91,13 @@ def baseline(run: Run) -> tuple[Run, str]:
 
 
 def compare(run: Run, kind: str, *args: str) -> dict:
-    before, revision = baseline(run)
+    use_example = kind in {"measure", "egress"}
+    before, revision = baseline(run, isolated=kind == "inventory", example=use_example)
     meta = {"baseline": revision}
     if kind == "inventory":
         return {**meta, **compare_inventory(run, before)}
-    if kind in {"measure", "egress"}:
-        # 基準版尚無此範例。僅在暫存 checkout 補入同一份量測程式。
-        example = Path("crates/thala-daemon/examples/measure.rs")
-        path = before.root / example
-        path.parent.mkdir(exist_ok=True)
-        shutil.copyfile(run.root / example, path)
-        meta["example_sha256"] = digest(path)
+    if use_example:
+        meta["example_sha256"] = digest(before.root / EXAMPLE)
     tools = {
         "measure": measure,
         "egress": egress,

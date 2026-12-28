@@ -1,0 +1,21 @@
+id: monitor-history
+name: monitor 在歷史 job、損壞結果及未命中時的回覆
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - monitor
+  - history
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    replies: 11
+    kept_open: 10
+    verified: 56
+    sha256: 9d5a55ad3ca0a8d13ae4e5b998154772b596f87b6790a89093538f8eadef59ce
+  at_least:
+    elapsed_ns: 1
+    peak_rss_kib: 1

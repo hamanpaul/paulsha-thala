@@ -67,3 +67,19 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 
 - 每個 `measure-*` 均有對應的 `compare-*`。另有 `compare-release-native` 與 `compare-release-x86-64`。先跑基準，接著跑候選。輸出摘要或契約欄位不一致時保留兩邊的 `pair.json` 資料並回報失敗。各項倍率為基準值除以候選值。
 - `compare-test-inventory` 執行兩版完整的 test gate，再逐個執行檔列舉測試和忽略項目，保留重複次數。計時只包含 gate。可在 `inventory.json`、`baseline/inventory.json`、`differences.json` 查看新增、移除與轉為忽略的測試。原有案例、目標或原本會執行的次數減少，以及忽略清單改變都會導致失敗。
+
+## Monitor 與外連判定
+
+以下案例都使用候選版的 Rust 函式庫或正式 CLI。量測程式使用各自版本的 release 最佳化設定。搭配相同來源的成對量測時，同一個 TestPilot 程序會重用暫存的基準原始碼以避免重編譯。程序結束時移除暫存目錄。完整測試另外複製 checkout。
+
+| 案例 | 核對項目 |
+| --- | --- |
+| `monitor-status`、`monitor-history` | 34 組狀態和 11 組歷史查詢。用 Unix socket 驗證回覆、錯誤、後續請求、EOF 和 4 MiB 上下各一個 byte |
+| `monitor-stream`、`monitor-large`、`monitor-pages` | 分段讀寫與 230 筆請求、7 組大型回覆、和原版逐頁比對 476 組分頁及錯誤 |
+| `monitor-subscriptions`、`monitor-events` | 四組共 81 個訂閱者，驗證前後兩次通知，另從 30,000 筆觀測查詢 120 次事件 |
+| `egress-brief`、`egress-packed`、`egress-reverse`、`egress-common` | 短 job、重疊 job、逆序事件、共用遠端位址 |
+| `egress-loopback`、`egress-shared`、`egress-dnsnew` | 每組含 1,200 輪、每輪 1,024 個 socket 的額外取樣 |
+| `egress-lookups`、`egress-proxymix`、`egress-denied`、`egress-gate` | DNS、代理、被拒位址和 gate 的結束碼、錯誤及寫入 |
+| `compare-egress-proxy`、`compare-egress-direct` | 分別以 512 和 128 個固定種子產生資料。四個獨立目錄平行驗證。每份資料在兩版各執行三次，驗證反向輸入、重送、錯誤摘要與資料庫累積結果 |
+
+`replies.jsonl`、`closures.jsonl` 和 `subscriptions.json` 分列各次請求或訂閱群組的量測。monitor 行程和查詢程式分開時，服務的尖峰用量來自 Linux 的 `VmHWM`。固定種子的外連比對在 `part-*/seeds.jsonl` 留下輸入摘要，遇到差異時另存兩份請求和前後的資料庫紀錄。

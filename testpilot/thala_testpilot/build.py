@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import tomllib
 from pathlib import Path
 
 from .process import Run, Sample, check
@@ -84,20 +85,26 @@ def compile_probe(run: Run, name: str) -> Path:
     ]
     for package in packages:
         args.extend(("-p", package))
-    if "thala_daemon" in crates:
+    if "thala_daemon" in crates and name not in {"monitor", "closures"}:
         args.extend(("--features", "thala-daemon/test-support"))
     build = run.run(*args)
     deps = run.target / "release" / "deps"
     binary = run.work / name
+    # 沿用各版本自己的 release 設定。沒有 LTO 的依賴不一定有 LLVM bitcode。
+    profile = (
+        tomllib.loads((run.root / "Cargo.toml").read_text())
+        .get("profile", {})
+        .get("release", {})
+    )
+    flags = ["-Copt-level=" + str(profile.get("opt-level", 3))]
+    if "codegen-units" in profile:
+        flags.append("-Ccodegen-units=" + str(profile["codegen-units"]))
+    if lto := profile.get("lto"):
+        flags.append("-Clto=" + ("fat" if lto is True else lto))
     rust = [
         "rustc",
         "--edition=2021",
-        "-C",
-        "opt-level=s",
-        "-C",
-        "codegen-units=1",
-        "-C",
-        "lto=fat",
+        *flags,
         "-C",
         "strip=symbols",
         "-L",

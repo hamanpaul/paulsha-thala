@@ -1,0 +1,22 @@
+id: egress-brief
+name: 外連判定與紀錄比對，8,192 個短 job
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - distribution
+  - brief
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    input_sha256: c9949e66e27ea86a4ce18ff73627cee90409b4f6d87393a281b888ce9b4d4fd9
+    stdout_sha256: e98540f877907eba9bb6f188d3404e6bb6c7ad87b9d64162fe220bd26c10d362
+    stderr_sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    verdicts: 8193
+    verdict_sha256: db1746b658bb3217f689fb4ffd84fd084b94a539bc5ad4cddfea3f3c0e4fd92d
+  at_least:
+    elapsed_ns: 1
+    peak_rss_kib: 1

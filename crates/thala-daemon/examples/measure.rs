@@ -8,7 +8,8 @@ use thala_store::connection::open_for_migration;
 #[path = "../tests/support/capture.rs"]
 mod capture;
 
-fn jobs(db: &rusqlite::Connection, n: usize) {
+fn jobs(db: &rusqlite::Connection, n: usize, gap: u64, seconds: u64, harness: &str) {
+    assert!(n > 0 && matches!(harness, "claude" | "local"));
     db.execute_batch(&format!(
         "BEGIN;
         INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq) VALUES ('par-spec', 1, '{{}}', 'd', 1);
@@ -19,14 +20,29 @@ fn jobs(db: &rusqlite::Connection, n: usize) {
         INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
         stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id,
         generation, state, is_current, terminal_collected, created_seq, launched_unix)
-        SELECT 'job-'||created_seq,1,claim_id,'build','builder','claude','haiku','bash','d','d','{{}}','d','r',0,'terminal',1,0,created_seq,created_seq+1000 FROM claims;
-        INSERT INTO job_result_clock(job_id,attempt,terminal_unix) SELECT job_id,attempt,launched_unix+2400 FROM jobs;
+        SELECT 'job-'||created_seq,1,claim_id,'build','builder','{harness}','haiku','bash','d','d','{{}}','d','r',0,'terminal',1,0,created_seq,created_seq*{gap}+1000 FROM claims;
+        INSERT INTO job_result_clock(job_id,attempt,terminal_unix) SELECT job_id,attempt,launched_unix+{seconds} FROM jobs;
         INSERT INTO isolation_probes SELECT job_id,1,'before_agent',1000,2,2,'[]',0,created_seq*5 FROM jobs;
         INSERT INTO isolation_probes SELECT job_id,1,'agent_exited',1000,2,2,'[]',created_seq%53=0,created_seq*5+1 FROM jobs;
         INSERT INTO worktree_digests SELECT job_id,1,'agent_exited',hex(zeroblob(20)),hex(zeroblob(32)),created_seq+3400,created_seq*5+2 FROM jobs;
         INSERT INTO worktree_digests SELECT job_id,1,'before_harvest',hex(zeroblob(20)),printf('%064d',created_seq%97=0),created_seq+3401,created_seq*5+3 FROM jobs;
         COMMIT;"
     )).unwrap();
+}
+
+fn write_config(root: &Path) {
+    let paths = thala_daemon::config::runtime_paths_from(root, root);
+    let config = json!({
+        "paths": paths, "repo_dir": root.join("repo"), "harness_tables": [],
+        "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
+        "discovery_concurrency": 1, "launch_quota_max_age_secs": 60,
+        "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 0,
+        "kill_grace_secs": 1, "retention_secs": 60, "tick_interval_ms": 10,
+        "worktree_capacity": 4, "job_git_identity": ["thala", "thala@example.invalid"],
+        "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {},
+        "deployment": "container", "egress_allowlist": {"claude": ["allowed.example"]}
+    });
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
 }
 
 fn prepare(root: &Path, many_sockets: bool) {
@@ -39,13 +55,16 @@ fn prepare(root: &Path, many_sockets: bool) {
     jobs(
         &open_for_migration(&root.join("doctor.db"), None, None).unwrap(),
         1500,
+        1,
+        2400,
+        "claude",
     );
     let (job_count, rounds, sockets) = if many_sockets {
         (128, 1200, 16)
     } else {
         (512, 256, 1)
     };
-    jobs(&db, job_count);
+    jobs(&db, job_count, 1, 2400, "claude");
     db.execute_batch(&format!(
         r#"INSERT INTO egress_resolutions SELECT job_id,attempt,agent_harness,'["allowed.example"]','["203.0.113.9"]','[]',launched_unix,created_seq FROM jobs;
         WITH RECURSIVE series(k) AS (VALUES(0) UNION ALL SELECT k+1 FROM series WHERE k+1 < {rounds}),
@@ -55,17 +74,7 @@ fn prepare(root: &Path, many_sockets: bool) {
                '203.0.113.'||(9+s)||':443',24100,'172.18.0.2:'||(40000+created_seq+{job_count}*s)
         FROM series,jobs,sockets ORDER BY 5;"#
     )).unwrap();
-    let config = json!({
-        "paths": paths, "repo_dir": root.join("repo"), "harness_tables": [],
-        "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
-        "discovery_concurrency": 1, "launch_quota_max_age_secs": 60,
-        "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 0,
-        "kill_grace_secs": 1, "retention_secs": 60, "tick_interval_ms": 10,
-        "worktree_capacity": 4, "job_git_identity": ["thala", "thala@example.invalid"],
-        "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {},
-        "deployment": "container", "egress_allowlist": {"claude": ["allowed.example"]}
-    });
-    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    write_config(&root);
     let mut events = Vec::new();
     for i in 1..=job_count {
         for j in [0, 10, 50, 160] {
@@ -184,6 +193,17 @@ fn main() {
     let path = Path::new(&path);
     if mode == "prepare" || mode == "prepare-dense" {
         prepare(path, mode == "prepare-dense");
+    } else if mode == "prepare-jobs" {
+        let mut values = args.map(|v| v.into_string().unwrap());
+        let n = values.next().unwrap().parse().unwrap();
+        let gap = values.next().unwrap().parse().unwrap();
+        let seconds = values.next().unwrap().parse().unwrap();
+        let harness = values.next().unwrap();
+        assert!(values.next().is_none());
+        fs::create_dir(path).unwrap();
+        let db = open_for_migration(&path.join("db"), None, None).unwrap();
+        jobs(&db, n, gap, seconds, &harness);
+        write_config(&path.canonicalize().unwrap());
     } else if mode == "git" {
         let git = thala_git::cli::GitCli::open(path).unwrap();
         for _ in 0..3 {

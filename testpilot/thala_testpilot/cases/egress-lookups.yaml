@@ -1,0 +1,22 @@
+id: egress-lookups
+name: 外連判定與紀錄比對，DNS 查詢
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - distribution
+  - lookups
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    input_sha256: 4babfa663bead15c115b165218e5485af5b8ef33c58c76ddae3ee55e4e4dc6eb
+    stdout_sha256: 7cb07bcd2ea6c6e1e1f0cd2f12d67e5137f06cbd516b13d2ddf47a9048866c76
+    stderr_sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    verdicts: 1537
+    verdict_sha256: 3e4700a0054f6afa184921ac0179705cbf365af984b2bd35c83a429dea834e2a
+  at_least:
+    elapsed_ns: 1
+    peak_rss_kib: 1

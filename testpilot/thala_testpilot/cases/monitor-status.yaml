@@ -1,0 +1,21 @@
+id: monitor-status
+name: monitor 服務的 4 MiB 邊界、重複模型、錯誤與後續連線
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - monitor
+  - status
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    replies: 34
+    kept_open: 22
+    verified: 0
+    sha256: b18a5a4e223576a5f6361583ca81fa33930f0d99644f4136b6e172c039c76f1c
+  at_least:
+    elapsed_ns: 1
+    peak_rss_kib: 1

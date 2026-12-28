@@ -1,0 +1,22 @@
+id: egress-reverse
+name: 外連判定與紀錄比對，倒序取樣
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - distribution
+  - reverse
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    input_sha256: e2934e697bac65c734c43242e3ce0b61a93c51c3f2f02c6cb6fcc7e1388ed359
+    stdout_sha256: 925dc89264a6258646a36e107d4664057da6fc49500d96db323167cd5ed91544
+    stderr_sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    verdicts: 4097
+    verdict_sha256: debc3dd18417287ff4e51c0815ac23cc01c2c0fcf6af3de66783f589ced0ed7b
+  at_least:
+    elapsed_ns: 1
+    peak_rss_kib: 1

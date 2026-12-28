@@ -97,11 +97,7 @@ def egress(run: Run, mode: str) -> dict:
     }
 
 
-def snapshot(run: Run, mode: str, size: str, count: str) -> dict:
-    tool = compile_probe(run, "snapshots")
-    db = run.work / "snapshot.sqlite"
-    if mode == "open":
-        return run.run(tool, "open", db, count).metrics()
+def create_snapshots(run: Run, tool: Path, db: Path, size: str) -> None:
     # 只把建立合成資料時的逐次同步寫入留在暫存檔案系統。關閉後先還原到
     # 工作目錄再計時，保持既有測試的副本、唯讀開啟與逐次重讀。
     ram = Path("/dev/shm")
@@ -120,6 +116,14 @@ def snapshot(run: Run, mode: str, size: str, count: str) -> dict:
             shutil.copyfile(source, db)
     else:
         run.run(tool, "init", db, size)
+
+
+def snapshot(run: Run, mode: str, size: str, count: str) -> dict:
+    tool = compile_probe(run, "snapshots")
+    db = run.work / "snapshot.sqlite"
+    if mode == "open":
+        return run.run(tool, "open", db, count).metrics()
+    create_snapshots(run, tool, db, size)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         rows = dict(conn.execute("SELECT kind, count(*) FROM snapshots GROUP BY kind"))
     if mode == "facts":

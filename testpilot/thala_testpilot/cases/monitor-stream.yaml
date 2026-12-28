@@ -1,0 +1,19 @@
+id: monitor-stream
+name: 同一連線反覆傳送與分段傳送 230 筆請求
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - closures
+  - stream
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    requests: 230
+    sha256: ed5c30dc7a6a1329d5614146f1ce339893b397a53b4de7263cdb926cf69f51af
+  at_least:
+    elapsed_ns: 1
+    peak_rss_kib: 1

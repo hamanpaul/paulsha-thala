@@ -129,6 +129,15 @@ done
 cargo test -p thala-domain --lib container_events_match
 ```
 
+配對連線名稱時，先依協定、容器位址和遠端位址分組。相鄰的同名證據只有在時窗重疊時才合併，保留首末時間。TCP 在時窗內找不到名稱時，仍收錄最近一個較早時刻的全部名稱。UDP 只看時窗內的證據。同一段證據重用已排序的名稱，遇到第一筆多名事件才展開事件清單。
+
+固定事件數，分別量測全部同名、同一連線交替多個名稱、來源埠重用、亂序與各自不同連線。逐列比對時間、位址、名稱、session 及順序，並分開記錄峰值記憶體和展開後的列數。
+
+```bash
+cargo test -p thala-daemon --features test-support --lib connection_names_
+cargo test -p thala-daemon --features test-support --test m5_egress_verdict_cli --test m5_gate_egress_cli --test r101_fix_f15_egress_verdict_chain
+```
+
 ## 歷史 snapshot
 
 在同一條唯讀連線或經 `open_checked` 開啟的可寫連線上，只有 SQLite 持有讀取交易、未開啟髒讀、沒有附加資料庫或會遮蔽主庫的暫存物件時，才會重用已核對的額度與探索結果。可寫連線的暫存稽核觸發器仍然啟用。
@@ -267,6 +276,15 @@ cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_
 
 ```bash
 cargo test -p thala-domain --lib -- finding_overrides candidate_refs_preserve integrator_names
+```
+
+同一個來源的多筆子 claim 產出共用追溯進度。沿實際來源走訪，命中後仍可繼續找前一代。查詢同一批 job 時，少量查詢直接核對，建立索引時保留重複編號與相同 attempt 的第一筆。派工和進度查詢仍按 stage 的原順序比對符合條件的產出。
+
+取得目前選擇時，從後往前核對決定序號，保留同序號最後一筆。只需要最新 candidate 時直接取最大值。量測時分開調整 job 數、產出數、stage 數、選擇次數與來源鏈長度，核對同一 attempt 跨 stage、缺失來源、循環、選擇失效及並列順序。
+
+```bash
+cargo test -p thala-domain --lib -- job_lookup_keeps generate_select_matches producer_progress_requires latest_selection_keeps child_outputs_share_a_walk
+cargo test -p thala-domain --test m5_wp16_child_claims
 ```
 
 ## 派工與限流

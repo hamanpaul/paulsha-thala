@@ -1063,7 +1063,8 @@ pub fn store_derived_doctor_entries(
     };
     let mut entries = Vec::new();
     let mut positions = hashbrown::HashTable::<usize>::new();
-    let mut push = |entry: DoctorEntry| push_unique(&mut entries, &mut positions, entry, hash);
+    let mut push =
+        |entries: &mut Vec<DoctorEntry>, entry| push_unique(entries, &mut positions, entry, hash);
 
     if let Ok(probes) = thala_store::facts::load_isolation_probes(connection) {
         // 每個檢查點只能寫一次。同輪已讀取全部探針，依 job 首次出現的順序判定。
@@ -1107,12 +1108,15 @@ pub fn store_derived_doctor_entries(
             let Some((_, detail)) = verdict_incident(&verdict) else {
                 continue;
             };
-            push(DoctorEntry {
-                kind: DoctorKind::IsolationLeak,
-                claim: claim_of(job),
-                job: Some(job.clone()),
-                detail,
-            });
+            push(
+                &mut entries,
+                DoctorEntry {
+                    kind: DoctorKind::IsolationLeak,
+                    claim: claim_of(job),
+                    job: Some(job.clone()),
+                    detail,
+                },
+            );
         }
     }
 
@@ -1122,19 +1126,25 @@ pub fn store_derived_doctor_entries(
         for (incident, job, claim, phase, kind, reason, ..) in incidents {
             // §9.1(2)、F-ISO4：schema 拒收另記 `ProbeResultRejected`；detail 即事故 reason（與 launch 當輪回報相同，併入時去重）。
             if kind == "probe_rejected" {
-                push(DoctorEntry {
-                    kind: DoctorKind::ProbeResultRejected,
-                    claim: Some(claim.clone()),
-                    job: Some(job.clone()),
-                    detail: reason.clone(),
-                });
+                push(
+                    &mut entries,
+                    DoctorEntry {
+                        kind: DoctorKind::ProbeResultRejected,
+                        claim: Some(claim.clone()),
+                        job: Some(job.clone()),
+                        detail: reason.clone(),
+                    },
+                );
             }
-            push(DoctorEntry {
-                kind: DoctorKind::IsolationLeak,
-                claim: Some(claim),
-                job: Some(job),
-                detail: format!("隔離事故 {incident} 未裁決（{phase}／{kind}）：{reason}"),
-            });
+            push(
+                &mut entries,
+                DoctorEntry {
+                    kind: DoctorKind::IsolationLeak,
+                    claim: Some(claim),
+                    job: Some(job),
+                    detail: format!("隔離事故 {incident} 未裁決（{phase}／{kind}）：{reason}"),
+                },
+            );
         }
     }
 
@@ -1191,8 +1201,10 @@ pub fn store_derived_doctor_entries(
     if result.is_err() {
         worktree_jobs.truncate(digests);
     }
+    // 這一類警告只在這裡產生。摘要和介入紀錄已合併到每個 job 一筆。
+    entries.reserve(worktree_jobs.len());
     for job in worktree_jobs {
-        push(DoctorEntry {
+        entries.push(DoctorEntry {
             kind: DoctorKind::WorktreeChangedBeforeHarvest,
             claim: claim_of(&job),
             job: Some(job),
@@ -1202,16 +1214,21 @@ pub fn store_derived_doctor_entries(
 
     if let Ok(suspects) = egress_suspects(connection) {
         for (job, json, blocks) in suspects {
-            push(DoctorEntry {
-                kind: DoctorKind::UnexpectedEgress,
-                claim: job.as_ref().and_then(claim_of),
-                job,
-                detail: if blocks {
-                    format!("error: egress_suspect：{json}")
-                } else {
-                    format!("egress_suspect（owner R84：模型外連只記錄、揭露，不擋出關）：{json}")
+            push(
+                &mut entries,
+                DoctorEntry {
+                    kind: DoctorKind::UnexpectedEgress,
+                    claim: job.as_ref().and_then(claim_of),
+                    job,
+                    detail: if blocks {
+                        format!("error: egress_suspect：{json}")
+                    } else {
+                        format!(
+                            "egress_suspect（owner R84：模型外連只記錄、揭露，不擋出關）：{json}"
+                        )
+                    },
                 },
-            });
+            );
         }
     }
     entries

@@ -2179,48 +2179,92 @@ fn join_connection_names(events: Cow<'_, [EgressHostEventRecord]>) -> Vec<Egress
     fn key(event: &EgressHostEventRecord) -> Key<'_> {
         (&event.proto, &event.container_addr, &event.remote_addr)
     }
-    let mut names: BTreeMap<Key<'_>, Vec<(u64, NameEvidence<'_>)>> = BTreeMap::new();
-    for event in events.iter().filter(|event| named_event(event)) {
-        names.entry(key(event)).or_default().push((
-            event.observed_unix_ms,
-            (event.sni.as_deref(), event.dns_qname.as_deref()),
-        ));
+    let name = |i: usize| -> NameEvidence<'_> {
+        let event = &events[i];
+        (event.sni.as_deref(), event.dns_qname.as_deref())
+    };
+    // 記錄首末時刻和原列位置。只合併時窗重疊且相鄰的同名列，保留末端供 TCP 回溯。
+    let mut names: BTreeMap<Key<'_>, Vec<(u64, u64, usize)>> = BTreeMap::new();
+    for (i, event) in events.iter().enumerate().filter(|(_, e)| named_event(e)) {
+        let at = event.observed_unix_ms;
+        names.entry(key(event)).or_default().push((at, at, i));
     }
     for evidence in names.values_mut() {
-        evidence.sort_unstable_by_key(|(seen, _)| *seen);
+        evidence.sort_unstable_by_key(|(start, ..)| *start);
+        evidence.dedup_by(|next, prev| {
+            if next.0 - prev.1 > CONNECTION_NAME_LOOKBACK_MS + CONNECTION_NAME_LEAD_MS
+                || name(next.2) != name(prev.2)
+            {
+                return false;
+            }
+            prev.1 = next.1;
+            true
+        });
     }
-    let mut joined = Vec::with_capacity(events.len());
-    for event in events.iter() {
-        if named_event(event) {
-            joined.push(event.clone());
+    let mut candidates = Vec::new();
+    let mut last_window = &[][..];
+    // 每列至多補一組名稱時，直接寫回原有事件，避免複製位址和 session。
+    let mut updates = Vec::new();
+    let mut joined = Vec::new();
+    for (i, event) in events.iter().enumerate() {
+        let evidence = if named_event(event) {
+            None
+        } else {
+            names.get(&key(event))
+        };
+        let Some(evidence) = evidence else {
+            if !joined.is_empty() {
+                joined.push(event.clone());
+            }
             continue;
-        }
+        };
         let at = event.observed_unix_ms;
         let earliest = at.saturating_sub(CONNECTION_NAME_LOOKBACK_MS);
         let latest = at.saturating_add(CONNECTION_NAME_LEAD_MS);
-        let evidence = names.get(&key(event)).map(Vec::as_slice).unwrap_or(&[]);
-        let mut start = evidence.partition_point(|(seen, _)| *seen < earliest);
-        let end = evidence.partition_point(|(seen, _)| *seen <= latest);
+        let mut start = evidence.partition_point(|(_, last, _)| *last < earliest);
+        let end = evidence.partition_point(|(first, ..)| *first <= latest);
         if start == end && start > 0 && event.proto == "tcp" {
             // 最近一個時間點可以有多筆不同名稱，須全部保留。
-            let last = evidence[start - 1].0;
-            start = evidence[..start].partition_point(|(seen, _)| *seen < last);
+            let last = evidence[start - 1].1;
+            start = evidence[..start].partition_point(|(_, seen, _)| *seen < last);
         }
-        let candidates: BTreeSet<_> = evidence[start..end]
-            .iter()
-            .map(|(_, names)| *names)
-            .collect();
-        if candidates.is_empty() {
-            joined.push(event.clone());
-            continue;
+        // 同一段證據直接沿用已排序去重的名稱。
+        let window = &evidence[start..end];
+        if !std::ptr::eq(last_window, window) {
+            candidates.clear();
+            candidates.extend(window.iter().map(|&(_, _, index)| name(index)));
+            candidates.sort_unstable();
+            candidates.dedup();
+            last_window = window;
         }
-        for (sni, dns_qname) in candidates {
-            joined.push(EgressHostEventRecord {
-                sni: sni.map(str::to_owned),
-                dns_qname: dns_qname.map(str::to_owned),
-                ..event.clone()
-            });
+        match candidates.as_slice() {
+            [] if joined.is_empty() => continue,
+            [] => joined.push(event.clone()),
+            &[(sni, dns_qname)] if joined.is_empty() => {
+                updates.push((i, sni.map(str::to_owned), dns_qname.map(str::to_owned)));
+            }
+            matches => {
+                // 遇到首筆多名事件才展開輸出。之前的列位置不變。
+                if joined.is_empty() {
+                    joined.reserve(events.len());
+                    joined.extend_from_slice(&events[..i]);
+                }
+                for &(sni, dns_qname) in matches {
+                    joined.push(EgressHostEventRecord {
+                        sni: sni.map(str::to_owned),
+                        dns_qname: dns_qname.map(str::to_owned),
+                        ..event.clone()
+                    });
+                }
+            }
         }
+    }
+    if joined.is_empty() {
+        joined = events.into_owned();
+    }
+    for (i, sni, dns_qname) in updates {
+        joined[i].sni = sni;
+        joined[i].dns_qname = dns_qname;
     }
     joined
 }
@@ -3251,6 +3295,63 @@ mod tests {
                 assert_eq!(actual, expected);
             }
         }
+    }
+
+    #[test]
+    fn connection_names_keep_window_endpoints_and_gaps_on_reused_udp_ports() {
+        let row = |at, name: Option<&str>| EgressHostEventRecord {
+            proto: "udp".into(),
+            dns_qname: name.map(str::to_owned),
+            ..host_event(at)
+        };
+        let events = [
+            row(120_000, Some("a")),
+            row(60_000, None),
+            row(0, Some("a")),
+            row(180_000, None),
+            row(180_001, None),
+            row(240_002, Some("a")),
+            row(180_002, None),
+            row(u64::MAX, None),
+            row(u64::MAX - 60_000, Some("b")),
+            host_event(60_000),
+        ];
+        let mut expected = events.clone();
+        for i in [1, 3, 6] {
+            expected[i].dns_qname = Some("a".into());
+        }
+        expected[7].dns_qname = Some("b".into());
+        assert_eq!(join_connection_names(events.to_vec().into()), expected);
+    }
+
+    #[test]
+    fn connection_names_preserve_order_and_last_tcp_ties_after_retransmission() {
+        let named = |at, name: &str| EgressHostEventRecord {
+            sni: Some(name.into()),
+            ..host_event(at)
+        };
+        let events = [
+            named(0, "a"),
+            named(5, "a"),
+            named(5, "b"),
+            host_event(60_006),
+            named(200_000, "c"),
+            host_event(140_000),
+            host_event(0),
+        ];
+        let expected = [
+            named(0, "a"),
+            named(5, "a"),
+            named(5, "b"),
+            named(60_006, "a"),
+            named(60_006, "b"),
+            named(200_000, "c"),
+            named(140_000, "c"),
+            named(0, "a"),
+            named(0, "b"),
+        ];
+        assert_eq!(join_connection_names(events.as_slice().into()), expected);
+        assert_eq!(join_connection_names(events.to_vec().into()), expected);
     }
 
     #[test]

@@ -42,16 +42,19 @@ pub(crate) fn receipt_findings_scoped(
         .map(|record| record.intervention)
         .collect();
 
-    findings.retain(|finding| {
-        let Some(key) = detection_key_for(finding, 0, None) else {
-            return true;
-        };
-        !interventions.iter().any(|intervention| {
-            intervention.source == InterventionSourceKind::DetectedByWitness
-                && intervention.detection_key.as_deref() == Some(key.as_str())
-                && retracted.contains(&intervention.id)
-        })
-    });
+    if !findings.is_empty() && !retracted.is_empty() {
+        let keys = interventions
+            .iter()
+            .filter(|record| {
+                record.source == InterventionSourceKind::DetectedByWitness
+                    && retracted.contains(&record.id)
+            })
+            .filter_map(|record| record.detection_key.as_deref())
+            .collect::<std::collections::BTreeSet<_>>();
+        findings.retain(|finding| {
+            !detection_key_for(finding, 0, None).is_some_and(|key| keys.contains(key.as_str()))
+        });
+    }
     findings.sort_by_cached_key(|finding| format!("{finding:?}"));
     findings.dedup();
     Ok((findings, outside_window))
@@ -130,7 +133,7 @@ pub(crate) fn audit_operator_actions(
         })
         .filter_map(|record| record.op_id.map(|op_id| (op_id, record.kind)))
         .collect();
-    not_counted_ops.sort_by(|left, right| (&left.0, left.1).cmp(&(&right.0, right.1)));
+    not_counted_ops.sort_unstable();
     let not_counted_auto_ops = audit.not_counted_ops.into_iter().collect();
     let mut idle_ops = audit.idle_ops;
     idle_ops.sort_by(|left, right| left.op_id.cmp(&right.op_id));
@@ -149,19 +152,24 @@ pub(super) fn render_ops_text(
     auto_ops: &[String],
     idle_ops: &[crate::cli_m5::ops::IdleOp],
 ) -> String {
-    let mut auto_ops = auto_ops.to_vec();
-    auto_ops.sort();
-    let mut idle_ops = idle_ops.to_vec();
+    let mut auto_ops = auto_ops.iter().collect::<Vec<_>>();
+    auto_ops.sort_unstable();
+    let mut idle_ops = idle_ops.iter().collect::<Vec<_>>();
     idle_ops.sort_by(|left, right| left.op_id.cmp(&right.op_id));
-    let mut lines = vec!["自動不計入 op：".to_owned()];
-    lines.extend(auto_ops.into_iter().map(|op_id| format!("  {op_id}")));
-    lines.push("Idle op：".to_owned());
-    lines.extend(
-        idle_ops
-            .into_iter()
-            .map(|op| format!("  {} ({})", op.op_id, op.reason)),
-    );
-    lines.join("\n")
+    let mut output = String::from("自動不計入 op：");
+    for op_id in auto_ops {
+        output.push_str("\n  ");
+        output.push_str(op_id);
+    }
+    output.push_str("\nIdle op：");
+    for op in idle_ops {
+        output.push_str("\n  ");
+        output.push_str(&op.op_id);
+        output.push_str(" (");
+        output.push_str(op.reason);
+        output.push(')');
+    }
+    output
 }
 
 /// 解析 host 交付的 ops.jsonl；未啟用、空輸入或任何解析錯誤皆 fail-closed。
@@ -770,6 +778,37 @@ mod tests {
         );
         assert_eq!(report.idle_ops.len(), 1);
         assert_eq!(report.idle_ops[0].op_id, "idle");
+    }
+
+    #[test]
+    fn ops_text_keeps_duplicates_and_equal_id_order() {
+        use crate::cli_m5::ops::IdleOp;
+        let idle = [
+            IdleOp {
+                op_id: "b".into(),
+                reason: "first",
+            },
+            IdleOp {
+                op_id: "a".into(),
+                reason: "middle",
+            },
+            IdleOp {
+                op_id: "b".into(),
+                reason: "last",
+            },
+        ];
+        let auto = ["b".into(), "a".into(), "a".into()];
+        let expected =
+            "自動不計入 op：\n  a\n  a\n  b\nIdle op：\n  a (middle)\n  b (first)\n  b (last)";
+        assert_eq!(render_ops_text(&auto, &idle), expected);
+        assert_eq!(
+            render_ops_text(
+                &["a".into(), "a".into(), "b".into()],
+                &[idle[1].clone(), idle[0].clone(), idle[2].clone()]
+            ),
+            expected
+        );
+        assert_eq!(render_ops_text(&[], &[]), "自動不計入 op：\nIdle op：");
     }
 
     #[test]

@@ -322,7 +322,7 @@ cargo test -p thala-domain --test m3_pending_ready
 cargo test -p thala-daemon --features test-support --lib --test m5_trial_gate --test m5_report --test m5_github -- throttle m5_thr
 ```
 
-核對 ship candidate 的父節點時保留最早同名 candidate，並依序檢查是否循環。衝突解法先查上次命中的區段及其相鄰區段。反覆跨區段搜尋時才排序原區段的參照，按檔名與起點保留同檔中終點嚴格遞增的區段。每個修改區段都必須由單一原始區段完整涵蓋，仍按輸入順序回報第一個違規區段。
+核對 ship candidate 的父節點時保留最早同名 candidate，並依序檢查是否循環。衝突解法先查上次命中的區段及其相鄰區段。反覆跨區段搜尋時才按檔名和起點排序，記住同檔先前最大的終點。每個修改區段都必須由單一原始區段完整涵蓋，仍按輸入順序回報第一個違規區段。
 
 ## 試跑用量
 

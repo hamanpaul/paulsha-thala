@@ -366,16 +366,23 @@ pub fn resolution_within_hunks(
             found.is_some()
         } else {
             let sorted = index.get_or_insert_with(|| {
-                let mut sorted: Vec<_> = hunks.iter().collect();
-                sorted.sort_unstable_by_key(|h| (&h.file, h.start));
-                // 同檔內只保留終點嚴格遞增的區段。刪掉的區段由先前某一筆
-                // 完整涵蓋，相鄰或相交的兩段仍不能合成一段。
-                sorted.dedup_by(|next, prev| next.file == prev.file && next.end <= prev.end);
+                let mut sorted: Vec<_> = hunks
+                    .iter()
+                    .map(|h| (h.file.as_str(), h.start, h.end))
+                    .collect();
+                sorted.sort_unstable();
+                // 同檔、起點不晚於查詢起點的所有 hunk 中，有單一筆能包含整段
+                // 等價於其中最大的終點涵蓋查詢終點。相鄰 hunk 不會被視為一筆。
+                for i in 1..sorted.len() {
+                    if sorted[i].0 == sorted[i - 1].0 {
+                        sorted[i].2 = sorted[i].2.max(sorted[i - 1].2);
+                    }
+                }
                 sorted
             });
-            let key = (&region.file, region.start);
-            let i = sorted.partition_point(|h| (&h.file, h.start) <= key);
-            i > 0 && sorted[i - 1].file == region.file && region.end <= sorted[i - 1].end
+            let key = (region.file.as_str(), region.start);
+            let i = sorted.partition_point(|&(file, start, _)| (file, start) <= key);
+            i > 0 && sorted[i - 1].0 == region.file && region.end <= sorted[i - 1].2
         };
         if !inside {
             return ResolutionSurface::OutsideHunks {

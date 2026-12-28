@@ -2785,19 +2785,11 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         })
         .collect::<BTreeSet<_>>();
 
-    let mut operations = facts.git_operations.iter().collect::<Vec<_>>();
-    operations.sort_by(|left, right| {
-        (left.requested_seq, &left.id).cmp(&(right.requested_seq, &right.id))
-    });
     let mut pending_git_ops = Vec::new();
     let mut target_moved_to = None;
     let mut merge_reconciliation = None;
-    let mut merge_order = operations
-        .iter()
-        .rev()
-        .copied()
-        .filter(|operation| operation.kind == GitOperationKind::Merge);
-    if let Some(operation) = merge_order.next() {
+    // 原本取穩定升冪排序的最後一筆，鍵相同時仍以後者對帳。
+    if let Some(operation) = latest_merge(facts.git_operations.iter()) {
         match &operation.result {
             Some(GitOperationResult::Failed {
                 failure: GitOperationFailure::ExpectedTargetMismatch { actual },
@@ -2820,11 +2812,12 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
             }
         }
     }
-    for operation in &operations {
+    for operation in &facts.git_operations {
         if operation.kind != GitOperationKind::Merge && operation.result.is_none() {
             pending_git_ops.push(operation.id.clone());
         }
     }
+    // 後續依操作編號二分搜尋尚未完成的 git 操作。
     pending_git_ops.sort();
 
     let current_source = current_source_for(facts, &contract_violation_jobs);
@@ -3804,7 +3797,12 @@ fn find_producers_with_trace(
     let mut pending_kinds = facts
         .git_operations
         .iter()
-        .filter(|operation| reconciled.pending_git_ops.contains(&operation.id))
+        .filter(|operation| {
+            reconciled
+                .pending_git_ops
+                .binary_search(&operation.id)
+                .is_ok()
+        })
         .map(|operation| operation.kind)
         .collect::<BTreeSet<_>>();
     if matches!(
@@ -4434,7 +4432,11 @@ fn find_producers_inner(
         match reconciliation {
             MergeReconciliation::Pending => {
                 if let Some(operation) = operation {
-                    if !reconciled.pending_git_ops.contains(&operation.id) {
+                    if reconciled
+                        .pending_git_ops
+                        .binary_search(&operation.id)
+                        .is_err()
+                    {
                         producers.push(Producer::WaitGit(operation.id.clone()));
                     }
                 }
@@ -5049,7 +5051,7 @@ fn find_producers_inner(
     };
 
     if let Some(conflict) = &ship.conflict {
-        let mut resolutions = facts
+        let Some(resolution) = facts
             .candidates
             .iter()
             .filter(|candidate| {
@@ -5059,18 +5061,16 @@ fn find_producers_inner(
                         if ship_candidate == &ship.id
                 )
             })
-            .collect::<Vec<_>>();
-        resolutions.sort_by(|left, right| {
-            (
-                left.accepted.as_ref().map_or(0, |accepted| accepted.seq.0),
-                &left.id,
-            )
-                .cmp(&(
-                    right.accepted.as_ref().map_or(0, |accepted| accepted.seq.0),
-                    &right.id,
-                ))
-        });
-        let Some(resolution) = resolutions.last().copied() else {
+            .max_by_key(|candidate| {
+                (
+                    candidate
+                        .accepted
+                        .as_ref()
+                        .map_or(0, |accepted| accepted.seq.0),
+                    &candidate.id,
+                )
+            })
+        else {
             if let Some(stage) = builder_stage(plan) {
                 producers.push(Producer::Stage {
                     stage: stage.id.clone(),
@@ -6802,16 +6802,17 @@ fn completed_ship<'a>(facts: &'a ClaimFacts, reconciled: &Reconciled) -> Option<
         })
 }
 
-fn merge_operation_for(facts: &ClaimFacts) -> Option<&GitOperation> {
-    let mut operations = facts
-        .git_operations
-        .iter()
+fn latest_merge<'a>(
+    operations: impl Iterator<Item = &'a GitOperation>,
+) -> Option<&'a GitOperation> {
+    operations
         .filter(|operation| operation.kind == GitOperationKind::Merge)
-        .collect::<Vec<_>>();
-    operations.sort_by(|left, right| {
-        (right.requested_seq, &right.id).cmp(&(left.requested_seq, &left.id))
-    });
-    operations.into_iter().next()
+        .max_by_key(|operation| (operation.requested_seq, &operation.id))
+}
+
+fn merge_operation_for(facts: &ClaimFacts) -> Option<&GitOperation> {
+    // 此處原本取穩定降冪排序的第一筆，反向掃描保留同鍵的首筆。
+    latest_merge(facts.git_operations.iter().rev())
 }
 
 fn rebuilt_ship_after_merge_failure(
@@ -14720,6 +14721,39 @@ mod wp5_domain_rule_tests {
         }
         facts.ship_candidates.push(ship.clone());
         ship
+    }
+
+    #[test]
+    fn latest_merge_preserves_ties_and_pending_non_merge_operations() {
+        let (_, source, _, target) = target_history();
+        let mut facts = resync_facts();
+        let mut first =
+            failed_resync_operation(&facts, &source, &target, GitOperationFailure::Conflict);
+        first.kind = GitOperationKind::Merge;
+        first.id = OperationId::from("merge-b");
+        let mut last = first.clone();
+        last.result = Some(GitOperationResult::Failed {
+            failure: GitOperationFailure::ExpectedTargetMismatch {
+                actual: target.clone(),
+            },
+            completed_seq: Seq(221),
+        });
+        let mut earlier = first.clone();
+        earlier.id = OperationId::from("merge-a");
+        let mut pending = first.clone();
+        pending.kind = GitOperationKind::Resync;
+        pending.requested_seq = Seq(222);
+        pending.id = OperationId::from("pending");
+        pending.result = None;
+        let mut other = pending.clone();
+        other.id = OperationId::from("another");
+        other.requested_seq = Seq(223);
+        facts.git_operations = vec![first.clone(), last, earlier, pending.clone(), other.clone()];
+
+        assert_eq!(merge_operation_for(&facts), Some(&first));
+        let reconciled = reconcile_from_facts(&facts);
+        assert_eq!(reconciled.target_moved_to, Some(target));
+        assert_eq!(reconciled.pending_git_ops, vec![other.id, pending.id]);
     }
 
     fn failed_resync_operation(

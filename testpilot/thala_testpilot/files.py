@@ -154,3 +154,61 @@ def files(run: Run, name: str) -> dict:
                     }
                 )
     return {"baseline": rev, "checks": checks, "cpu": int(cpu), **record(run, rows)}
+
+
+def skill_paths(ctx: Run, label: str) -> str:
+    source = (ctx.root / "crates/thala-daemon/src/skills.rs").read_text()
+    scan = functions(source, "scan_skill_root")
+    helper = ""
+    if "let children = sorted_children(&scan_root)?;" in scan:
+        helper = functions(source, "sorted_children")
+        body = "Ok(sorted_children(&scan_root)?.into_iter().map(|name| scan_root.join(name)).collect())"
+    else:
+        read = extract(
+            scan,
+            r"^    let mut children = fs::read_dir\(&scan_root\).*?^    children\.sort_by_key\(.*?;$",
+            "skill 目錄讀取與排序",
+        )
+        body = read + "\nOk(children.into_iter().map(|entry|entry.path()).collect())"
+    return f"""
+    mod {label} {{
+        use super::*;
+        {helper}
+        pub fn paths(scan_root:&Path) -> io::Result<Vec<PathBuf>> {{
+            {body}
+        }}
+    }}
+    """
+
+
+def skill_directory(run: Run) -> dict:
+    before, rev = baseline(run)
+    tool = compile_probe(
+        run,
+        "skill_directory",
+        support=skill_paths(before, "baseline") + skill_paths(run, "candidate"),
+    )
+    cpu = min(os.sched_getaffinity(0))
+    sample = run.run("taskset", "-c", str(cpu), tool, cwd=run.work)
+    rows = []
+    expected = {
+        (index, n, trial)
+        for index in (0, 1)
+        for n in (0, 8, 64, 2048, 16384)
+        for trial in range(1, 16)
+    }
+    for row in sample.text().splitlines():
+        version, n, trial, ns = map(int, row.split())
+        key = (version, n, trial)
+        check(key in expected and ns > 0, "skill 讀取樣本錯誤")
+        expected.remove(key)
+        rows.append(
+            {
+                "version": ("baseline", "candidate")[version],
+                "workload": str(n),
+                "round": trial,
+                "ns": ns,
+            }
+        )
+    check(not expected, "skill 讀取樣本不完整")
+    return {"baseline": rev, "cpu": cpu, "checks": 6, **record(run, rows)}

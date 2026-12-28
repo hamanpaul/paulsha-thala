@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
+import statistics
 from contextlib import closing
 
 from .build import PROBES, compile_probe, digest
 from .compare import baseline
+from .domain import functions
 from .process import Run, check
 from .timings import build_pair, record
 
@@ -287,4 +290,53 @@ def plans(run: Run, name: str) -> dict:
         "checks": checks,
         "sha256": digest(a),
         **record(run, rows),
+    }
+
+
+def fixture_triggers(run: Run) -> dict:
+    source = (run.root / "crates/thala-store/src/connection.rs").read_text()
+    code = functions(
+        source, "install_mutation_attest configure assert_foreign_keys_enabled"
+    )
+    tool = compile_probe(
+        run, "fixture_triggers", support=code + "\n" + (PROBES / "cpu.rs").read_text()
+    )
+    cpu = min(os.sched_getaffinity(0))
+    samples = run.run("taskset", "-c", str(cpu), tool, cwd=run.work)
+    modes = ("plain", "transaction", "copy-temp")
+    versions = {}
+    rows = {}
+    for row in samples.text().splitlines():
+        kind, mode, index, value = row.split()
+        method = modes[int(mode)]
+        if kind == "fixture":
+            check(method not in versions and int(value) > 0, "稽核觸發器副本的筆數有誤")
+            versions[method] = {"temp_schema": int(index), "triggers": int(value)}
+        else:
+            k = (method, int(index))
+            check(
+                kind == "sample" and k not in rows and int(value) > 0,
+                "稽核觸發器計時有誤",
+            )
+            rows[k] = int(value)
+    check(
+        set(versions) == set(modes)
+        and set(rows) == {(mode, index) for mode in modes for index in range(1, 10)},
+        "副本量測不完整",
+    )
+    (run.out / "fixtures.json").write_text(json.dumps(versions, indent=2) + "\n")
+    (run.out / "samples.json").write_text(
+        json.dumps(
+            [{"method": m, "round": r, "cpu_ns": v} for (m, r), v in rows.items()],
+            indent=2,
+        )
+        + "\n"
+    )
+    return {
+        "cpu": cpu,
+        "methods": len(versions),
+        "samples": len(rows),
+        "median_cpu_ns": {
+            m: statistics.median(rows[m, i] for i in range(1, 10)) for m in modes
+        },
     }

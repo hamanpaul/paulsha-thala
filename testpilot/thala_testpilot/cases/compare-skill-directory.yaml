@@ -1,0 +1,17 @@
+id: compare-skill-directory
+name: 核對 skill 目錄排序、非 UTF-8 檔名、空目錄及缺少目錄時的錯誤
+tools:
+- git
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - skill-directory
+  timeout: 1200
+pass_criteria:
+- step: run
+  equals:
+    checks: 6
+    workloads: 5
+    samples: 150

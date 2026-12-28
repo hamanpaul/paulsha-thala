@@ -25,6 +25,8 @@ out="$PWD/target/testpilot"
 | --- | --- |
 | 工作區 gate，含測試、Python、格式、依賴、Clippy、Windows GNU 編譯 | `gate-all` |
 | 工作區測試與 test-support | `gate-test` |
+| 歷史測試斷言和允許的變更清單 | `test-historical-assertions` |
+| skill 目錄、TEMP 稽核觸發器及預備陳述式 | `compare-skill-directory`、`probe-fixture-triggers`、`measure-statement-inventory` |
 | Cargo 原始測試流程 | `test-workspace`、`test-workspace-all`、`test-daemon-support` |
 | WP14b 建置識別、Core 重啟、provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8`、`test-core-restart` |
 | GitHub 實際退避時間 | `test-github-backoff` |
@@ -255,6 +257,13 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 - `compare-profiles-code`、`compare-profiles-combined` 與 `compare-profiles-cold` 會以三種設定各建出七個執行檔。每組先核對 CLI、建置資訊及 manifest，再以六個排列各跑兩組外連判定。設定只經由 Cargo 的 `--config` 套用在各自的暫存建置，詳細設定、七檔大小與逐次紀錄在 `profiles.json` 及 `samples.json`。這裡的 `cold` 是調整編譯時的大小最佳化，與清空快取重建的計時分開。
 - 上述各項使用 [meter.c](thala_testpilot/probes/meter.c) 和系統的 `cc`。其中 `ns` 從 fork 前計到 wait4 回收子程序，CPU 秒數與 RSS 只計該子程序。執行命令的外層時間另列於 `commands.jsonl`。
 
+## 稽核與目錄量測
+
+- `test-historical-assertions` 執行既有的 `m5_chd12`，檢查 M1 至 M4 測試與變更清單。需要完整的 Git 歷史。
+- `compare-skill-directory` 從兩版的 skill 掃描程式擷取讀取和排序邏輯。核對不存在的目錄、0 至 16,384 筆的路徑順序、非 UTF-8 名稱及兩種 Unicode 組字方式。暖機後各跑 15 輪，共 150 筆。
+- `probe-fixture-triggers` 在獨立副本比較一般安裝、交易內安裝與複製 TEMP 後再檢查三種方法。核對每個稽核觸發器的順序、名稱及內容，寫入 dispatch gate，檢查稽核與回滾。`fixtures.json` 記錄 TEMP 結構版本，`samples.json` 記錄每種方法各九輪 CPU 時間。
+- `measure-statement-inventory` 使用與 `compare-dispatch-cache` 相同的六種容量與測試資料。在派送及重讀結束時計算每條 SQLite 預備陳述式的用量，與整條連線的用量核對。`statements.json` 保存查詢、位元組數、p50、p99 與結果摘要。
+
 ## 產生效能報告
 
 先在欲核對的候選版執行 `bash testpilot/verify.sh`。使用安裝好的同一份 wheel，為每批量測指定新的輸出目錄。在前述安裝與驗證設定的 `tp`、`out` 下執行。
@@ -266,7 +275,7 @@ summary=$(mktemp -d "$out/summary.XXXXXXXX")
 THALA_TESTPILOT_REPORTS="$results" "$tp" --root "$summary" run thala --case report-performance
 ```
 
-`THALA_TESTPILOT_REPORTS` 可列出以冒號分隔的多個量測目錄。彙整時指定同一個 checkout 與 `THALA_TESTPILOT_BASE`。報告拒絕來源有異動、不同的 Core 或 plugin、尚未結束、重複輪次和缺少配對的資料。各案例通過與否都會列出。若來源有失敗，仍產生報告並讓報告案例回報失敗。只有通過的成對量測納入倍率。尚未進入步驟就失敗的案例會標示無法核對版本。
+`THALA_TESTPILOT_REPORTS` 可列出以冒號分隔的多個量測目錄。彙整時指定同一個 checkout 與 `THALA_TESTPILOT_BASE`。每個步驟開始及結束時都核對 commit 和來源樹。若切換版本，該步驟失敗。若有已暫存、未暫存或未追蹤的檔案，仍可做開發測試，但 `checkout_clean` 為 `false` 的量測不能納入正式報告。舊封存資料缺少這個欄位時沿用原檢查。報告拒絕來源有異動、不同的 Core 或 plugin、尚未結束、重複輪次和缺少配對的資料。各案例通過與否都會列出。若來源有失敗，仍產生報告並讓報告案例回報失敗。只有通過的成對量測納入倍率。尚未進入步驟就失敗的案例會標示無法核對版本。
 
 在 `plugins/thala/reports/<執行識別>/artifacts/report-performance/run/` 讀取 `RESULTS.md` 與 `manifest.json`。前者分工作量列出兩版中位數、樣本組數與目標，後者保存版本、逐輪結果、讀取檔案的 SHA-256 及計算值。執行檔比較採七檔合計，測試採完整 test gate，tick 的重讀和全程分開。每批操作的時間含該案例設定的重複次數。量測目標未達會在表內標示。
 

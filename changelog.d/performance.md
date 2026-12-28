@@ -11,6 +11,7 @@
 - 監控服務讀取請求時省去行首與行尾的空格配置，保留字串內的空格、4 MiB 行長限制和原有錯誤處理。
 - TestPilot 增加報表附錄、摘要文字、長篇 spec 與 plan、派送輸入、帳本查詢、worker 歷史和函式庫建置設定的八個案例。兩版各用暫存 checkout 量測 worker，保留產品與原有測試。
 - 加入 TestPilot 的 job 輸入、重啟、watch、試跑用量、子 claim 帳本、代理、shadow 交易、JSON、排序和程序探針鎖檔案例，分開記錄 CPU 與經過時間。
+- TestPilot 增加歷史測試清單、skill 排序、TEMP 稽核觸發器及 SQLite 預備陳述式量測。記錄步驟開始和結束時的 Git 狀態，拒絕彙整有未提交變更的量測。
 - 以 TestPilot 比對 doctor 寫檔與 gate 歷史，核對輸出權限、寫入失敗和欄位解碼失敗的順序。
 - TestPilot 在外部建置目錄內區分不同 checkout，避免平行測試沿用另一版本的 Cargo 產物。
 - 以 TestPilot 核對 planner、子 claim、candidate 參照、finding、job result、介入紀錄、探針埠及檔案掃描，另在合成資料副本量測 snapshot 查詢。

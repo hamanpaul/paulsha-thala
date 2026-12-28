@@ -12,8 +12,9 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-from .build import compile_probe, digest
+from .build import PROBES, compile_probe, digest
 from .compare import baseline
+from .domain import functions
 from .measure import create_snapshots
 from .process import Run, check
 from .timings import build_pair, record
@@ -239,18 +240,80 @@ def statement_cache(run: Run) -> dict:
     }
 
 
+CAPACITIES = ("default", "0", "16", "17", "32", "48")
+
+
+def dispatch_tool(run: Run):
+    source = (run.root / "crates/thala-store/tests/common/m3.rs").read_text()
+    used = functions((PROBES / "connection_memory.rs").read_text(), "used")
+    return compile_probe(
+        run,
+        "dispatch",
+        support="#[allow(dead_code)] mod m3 {\n" + source + "\n}\n" + used,
+    )
+
+
+def statement_inventory(run: Run) -> dict:
+    tool = dispatch_tool(run)
+    cpu = min(os.sched_getaffinity(0))
+    data = []
+    for mode in ("read", "dispatch"):
+        expected = None
+        for capacity in CAPACITIES:
+            sample = run.run(
+                "taskset", "-c", str(cpu), tool, "20", "40", capacity, mode, "inventory"
+            )
+            elapsed, p50, p99 = map(int, sample.stderr.read_text().split())
+            header, *rows, summary = sample.text().splitlines()
+            prefix, total = header.split()
+            check(
+                prefix == "total"
+                and int(total) >= 0
+                and 0 < p50 <= p99
+                and elapsed >= p99,
+                "陳述式量測欄位錯誤",
+            )
+            if expected is None:
+                expected = summary
+            check(
+                summary == expected and len(summary.split()) == 4, "派送結果因容量改變"
+            )
+            statements = []
+            for row in rows:
+                size, sql = row.split(" ", 1)
+                check(int(size) > 0 and sql, "陳述式清單格式錯誤")
+                statements.append({"bytes": int(size), "sql": sql})
+            check(
+                sum(item["bytes"] for item in statements) == int(total),
+                "陳述式的個別與總用量不符",
+            )
+            if capacity != "default":
+                check(len(statements) <= int(capacity), "超過預備陳述式的容量")
+            data.append(
+                {
+                    "mode": mode,
+                    "capacity": capacity,
+                    "bytes": int(total),
+                    "statements": statements,
+                    "elapsed_ns": elapsed,
+                    "p50_ns": p50,
+                    "p99_ns": p99,
+                    "facts": summary,
+                }
+            )
+    (run.out / "statements.json").write_text(json.dumps(data, indent=2) + "\n")
+    return {"cpu": cpu, "samples": len(data), "capacities": len(CAPACITIES)}
+
+
 def dispatch_cache(run: Run) -> dict:
     before, rev = baseline(run)
-    variants = []
-    for label, ctx in (("baseline", before), ("candidate", run)):
-        source = (ctx.root / "crates/thala-store/tests/common/m3.rs").read_text()
-        tool = compile_probe(
-            ctx, "dispatch", support="#[allow(dead_code)] mod m3 {\n" + source + "\n}"
-        )
-        variants.append((label, ctx, tool))
+    variants = [
+        (label, ctx, dispatch_tool(ctx))
+        for label, ctx in (("baseline", before), ("candidate", run))
+    ]
     cpu = str(min(os.sched_getaffinity(0)))
     rows = []
-    capacities = ("default", "0", "16", "17", "32", "48")
+    capacities = CAPACITIES
     for mode, count, reps in (
         ("read", 0, 250),
         ("read", 30, 120),

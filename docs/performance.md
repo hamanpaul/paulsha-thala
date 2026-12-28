@@ -70,6 +70,8 @@ F-C8C3 在新舊容器各自啟動並回收短命子程序，讓兩個命名空�
 cargo test -p thala-daemon --features test-support --bin thala-fake-gh --test github_refresh
 ```
 
+若要單獨重跑歷史斷言、目錄、稽核觸發器或預備陳述式，請見 [TestPilot 稽核與目錄量測](../testpilot/README.md#稽核與目錄量測)。量測時保持 Git 工作目錄乾淨，輸出放到 `target/` 或 repo 外。
+
 ## 執行檔
 
 比照 Dockerfile 的正式建置，記錄七個未壓縮執行檔的個別與合計位元組數。不要把舊檔、測試工具、共用快取或編譯中間檔計入。

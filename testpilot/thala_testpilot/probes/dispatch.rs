@@ -1,3 +1,4 @@
+use rusqlite::{ffi, Connection};
 use std::{hint::black_box, time::Instant};
 use thala_store::{
     facts::load_claim_facts,
@@ -51,6 +52,9 @@ fn main() {
         measured[reps / 2],
         measured[reps * 99 / 100]
     );
+    if args.get(5).is_some_and(|s| s == "inventory") {
+        inventory(&db);
+    }
     let data = load_claim_facts(&db, &facts.claim.id).unwrap();
     assert_eq!(data.jobs.len(), attempt as usize);
     println!(
@@ -60,4 +64,29 @@ fn main() {
         data.observed_seq.0,
         thala_domain::digest::Digest::of(&data)
     );
+}
+
+// 只有獨立的量測工具使用 SQLite 原生查詢，計時結束才列出連線上的陳述式。
+fn inventory(db: &Connection) {
+    println!("total {}", used(db, ffi::SQLITE_DBSTATUS_STMT_USED));
+    // SAFETY: 單一執行緒持有連線。列舉期間不執行 SQL、不移除或釋放陳述式。
+    // 每次只傳同一連線上前一筆的有效指標，SQL 指標非空時在原陳述式仍存在時讀完。
+    unsafe {
+        let connection = db.handle();
+        let mut current = std::ptr::null_mut();
+        loop {
+            current = ffi::sqlite3_next_stmt(connection, current);
+            if current.is_null() {
+                break;
+            }
+            let sql = ffi::sqlite3_sql(current);
+            assert!(!sql.is_null());
+            let text = std::ffi::CStr::from_ptr(sql).to_str().unwrap();
+            let bytes = ffi::sqlite3_stmt_status(current, ffi::SQLITE_STMTSTATUS_MEMUSED, 0);
+            println!(
+                "{bytes} {}",
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            );
+        }
+    }
 }

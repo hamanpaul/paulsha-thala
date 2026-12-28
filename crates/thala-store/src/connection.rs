@@ -239,53 +239,53 @@ pub(crate) fn install_mutation_attest(
 
 /// 開啟 in-memory 資料庫，套用連線契約與全部 migration。
 pub fn open_in_memory() -> Result<Connection, StoreError> {
-    new_in_memory(migrate)
-}
-
-/// 只有 fixture 會反覆建立相同的起始狀態。每個案例仍取得自己的連線、TEMP 觸發器和資料列。
-#[cfg(feature = "fixtures")]
-pub fn open_fixture_in_memory() -> Result<Connection, StoreError> {
-    use rusqlite::backup::{Backup, StepResult};
-    use std::sync::Mutex;
-
-    fn copy_main(from: &Connection, to: &mut Connection) -> bool {
-        matches!(
-            Backup::new(from, to).and_then(|backup| backup.step(-1)),
-            Ok(StepResult::Done)
-        )
-    }
-
-    // 只保留空白 main 的副本，不保留第一次測試的連線、TEMP 觸發器或解析過的 schema。
-    static EMPTY: Mutex<Option<Connection>> = Mutex::new(None);
-    new_in_memory(|conn| {
-        // 其他測試正在初始化或無法複製時，沿用原先的完整初始化。
-        let Ok(mut seed) = EMPTY.try_lock() else {
-            return migrate(conn);
-        };
-        if let Some(template) = seed.as_ref() {
-            return if copy_main(template, conn) {
-                Ok(())
-            } else {
-                migrate(conn)
-            };
-        }
-        migrate(conn)?;
-        *seed = Connection::open_in_memory()
-            .ok()
-            .and_then(|mut template| copy_main(conn, &mut template).then_some(template));
-        Ok(())
-    })
-}
-
-fn new_in_memory(
-    initialize: impl FnOnce(&mut Connection) -> Result<(), StoreError>,
-) -> Result<Connection, StoreError> {
+    #[cfg(feature = "fixtures")]
+    let fixture = COPY_FIXTURE.replace(false);
     let mut conn = Connection::open_in_memory()?;
     configure(&conn, false)?;
-    initialize(&mut conn)?;
+    #[cfg(feature = "fixtures")]
+    let copied = fixture && copy_fixture_main(&mut conn)?;
+    #[cfg(not(feature = "fixtures"))]
+    let copied = false;
+    if !copied {
+        migrate(&mut conn)?;
+    }
     install_mutation_attest(&conn, true)?;
     assert_foreign_keys_enabled(&conn)?;
     Ok(conn)
+}
+
+#[cfg(feature = "fixtures")]
+thread_local! {
+    // 只供緊接著的單次開啟使用，進入開檔點即取走，連線出錯或初始化範本也不會沿用。
+    static COPY_FIXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// fixture 與一般連線共用唯一的開檔及稽核流程。只有 fixture 可複製初始 main。
+#[cfg(feature = "fixtures")]
+pub fn open_fixture_in_memory() -> Result<Connection, StoreError> {
+    COPY_FIXTURE.set(true);
+    open_in_memory()
+}
+
+#[cfg(feature = "fixtures")]
+fn copy_fixture_main(conn: &mut Connection) -> Result<bool, StoreError> {
+    use rusqlite::backup::{Backup, StepResult};
+    use std::sync::Mutex;
+
+    static EMPTY: Mutex<Option<Connection>> = Mutex::new(None);
+    // 搶鎖失敗或複製失敗時仍可在新連線執行完整 migration。
+    let Ok(mut seed) = EMPTY.try_lock() else {
+        return Ok(false);
+    };
+    let template = match seed.as_ref() {
+        Some(template) => template,
+        None => seed.insert(open_in_memory()?),
+    };
+    Ok(matches!(
+        Backup::new(template, conn).and_then(|backup| backup.step(-1)),
+        Ok(StepResult::Done)
+    ))
 }
 
 /// 開啟既有資料庫並檢查編譯期 schema 相容範圍；此入口不執行 migration。
@@ -893,6 +893,33 @@ mod tests {
         let second = super::open_fixture_in_memory().unwrap();
         assert_eq!(schema(&regular), schema(&first));
         assert_eq!(schema(&regular), schema(&second));
+        // 一般開啟仍執行全部 migration，fixture 的要求不可留給下一次呼叫。
+        let changes = |conn: &Connection| {
+            conn.query_row("SELECT total_changes()", [], |row| row.get::<_, u64>(0))
+                .unwrap()
+        };
+        assert!(changes(&regular) > 0);
+        assert_eq!(
+            changes(&regular),
+            changes(&super::open_in_memory().unwrap())
+        );
+        for conn in [&first, &second] {
+            conn.execute(
+                "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+                 VALUES ('fixture', 'intake_closed', 'installer', 'x', 1)",
+                [],
+            )
+            .unwrap();
+            let rows: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM mutation_audit WHERE table_name='dispatch_gates'
+                 AND row_id=(SELECT rowid FROM dispatch_gates WHERE gate_id='fixture')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, 2);
+        }
         for name in [
             "user_version",
             "foreign_keys",

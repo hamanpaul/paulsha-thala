@@ -4875,6 +4875,10 @@ fn load_shadow_audit_with_scope(
 ) -> Result<Vec<thala_domain::capability::ShadowAuditView>, StoreError> {
     use thala_domain::judgment::JudgmentPoint;
     use thala_domain::judgment_provider::{JudgmentCallDeferralReason, JudgmentCallOutcomeKind};
+    // 在同一份資料庫 snapshot 上，左連接的空列恰好對應未收到任何結果的輸入。
+    // 自動提交時各查詢之間可能有其他寫入，保留分開計數的方式。
+    let same_snapshot = !connection.is_autocommit()
+        && crate::connection::main_reads_are_isolated(connection).unwrap_or(false);
     let count = |sql: &str, point: &str| -> Result<u32, StoreError> {
         let value: i64 =
             connection.query_row(&format!("{scope}{sql}"), [point], |row| row.get(0))?;
@@ -4909,30 +4913,42 @@ fn load_shadow_audit_with_scope(
             )?,
             _ => inputs,
         };
-        let results = count(
-            "SELECT count(*) FROM judgment_shadow_results r JOIN judgment_shadow_inputs i USING(shadow_id) WHERE i.point = ?1",
-            &tag,
-        )?;
-        let agreements = count(
-            "SELECT count(*) FROM judgment_shadow_results r JOIN judgment_shadow_inputs i USING(shadow_id)
-             WHERE i.point = ?1 AND r.agrees = 1",
-            &tag,
-        )?;
-        let disagreements = count(
-            "SELECT count(*) FROM judgment_shadow_results r JOIN judgment_shadow_inputs i USING(shadow_id)
-             WHERE i.point = ?1 AND r.agrees = 0",
-            &tag,
-        )?;
-        let unavailable = count(
-            "SELECT count(*) FROM judgment_shadow_results r JOIN judgment_shadow_inputs i USING(shadow_id)
-             WHERE i.point = ?1 AND r.reply_kind <> 'answer'",
-            &tag,
-        )?;
-        let pending = count(
-            "SELECT count(*) FROM judgment_shadow_inputs i WHERE i.point = ?1
-               AND NOT EXISTS (SELECT 1 FROM judgment_shadow_results r WHERE r.shadow_id = i.shadow_id)",
-            &tag,
-        )?;
+        let [results, agreements, disagreements, unavailable, pending] = if same_snapshot {
+            prepare(
+                "SELECT count(r.shadow_id), count(*) FILTER (WHERE r.agrees = 1),
+                    count(*) FILTER (WHERE r.agrees = 0),
+                    count(*) FILTER (WHERE r.reply_kind <> 'answer'),
+                    count(*) FILTER (WHERE r.shadow_id IS NULL)
+                 FROM judgment_shadow_inputs i LEFT JOIN judgment_shadow_results r USING(shadow_id)
+                 WHERE i.point = ?1",
+            )?
+            .query_row([&tag], |row| {
+                let counts: [i64; 5] = [
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ];
+                Ok(counts.map(|n| u32::try_from(n).unwrap_or(u32::MAX)))
+            })?
+        } else {
+            let results = |suffix: &str| {
+                count(&format!("SELECT count(*) FROM judgment_shadow_results r JOIN judgment_shadow_inputs i USING(shadow_id)
+                     WHERE i.point = ?1{suffix}"), &tag)
+            };
+            [
+                results("")?,
+                results(" AND r.agrees = 1")?,
+                results(" AND r.agrees = 0")?,
+                results(" AND r.reply_kind <> 'answer'")?,
+                count(
+                    "SELECT count(*) FROM judgment_shadow_inputs i WHERE i.point = ?1
+                       AND NOT EXISTS (SELECT 1 FROM judgment_shadow_results r WHERE r.shadow_id = i.shadow_id)",
+                    &tag,
+                )?,
+            ]
+        };
         let mut missing_results: BTreeMap<JudgmentCallOutcomeKind, u32> = BTreeMap::new();
         let mut expired_by_deferral: BTreeMap<JudgmentCallDeferralReason, u32> = BTreeMap::new();
         let mut statement = prepare(

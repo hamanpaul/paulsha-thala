@@ -1891,6 +1891,72 @@ fn x8_shadow_audit_lists_coverage_and_disagreement() {
 }
 
 #[test]
+fn shadow_audit_counts_pending_inputs_once_with_multiple_providers() {
+    use thala_domain::judgment::{JudgmentPoint, JudgmentReply};
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
+
+    let conn = open_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let item = frozen(
+        submission(
+            "shadow-audit",
+            workflow_fixture("sud"),
+            Some("#7"),
+            "m5-trial",
+        ),
+        &freeze,
+    );
+    let claim = submit(
+        &conn,
+        &item,
+        &SubmitPlacementRecord::default(),
+        &registry(&[7]),
+    )
+    .unwrap();
+    let input = |index| {
+        write::record_shadow_input(&conn, &shadow_input(&claim, index, serde_json::json!("a")))
+            .unwrap()
+            .unwrap()
+    };
+    let first = input(0);
+    input(1);
+    for provider in ["first", "second"] {
+        let mut call = provider_call(&first.id, 0, JudgmentCallOutcomeKind::Expired);
+        call.provider_id = provider.into();
+        let result = thala_domain::capability::ShadowResultRecord {
+            shadow: first.id.clone(),
+            provider_id: call.provider_id.clone(),
+            final_call: String::new(),
+            requested: qualification(),
+            reply: JudgmentReply::Unavailable,
+            agrees: None,
+            evaluated_unix: 300,
+            recorded_seq: Seq(0),
+        };
+        write::record_judgment_shadow_result(&conn, &call, &result).unwrap();
+    }
+    let read = |c: &Connection| {
+        [
+            facts::load_shadow_audit(c).unwrap(),
+            facts::load_shadow_audit_for_freeze(c, &freeze.freeze_digest).unwrap(),
+        ]
+    };
+    let separate = read(&conn);
+    let tx = conn.unchecked_transaction().unwrap();
+    let grouped = read(&tx);
+    assert_eq!(grouped, separate);
+    for audit in grouped {
+        let view = audit
+            .iter()
+            .find(|row| row.point == JudgmentPoint::AgentModelSelection)
+            .unwrap();
+        assert_eq!((view.inputs_recorded, view.pending_results), (2, 1));
+        assert_eq!((view.results_recorded, view.unavailable), (2, 2));
+        assert_eq!((view.agreements, view.disagreements), (0, 0));
+    }
+}
+
+#[test]
 fn plan_and_shadow_preserve_canonical_bytes_and_digests() {
     use thala_domain::digest::canonical_json;
     let (conn, facts, _) = seeded_m3(2);

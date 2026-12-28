@@ -143,7 +143,7 @@ Linux ARM64 上的 `sha2` 由共用的 domain 啟用原有的 `asm` 功能，函
 
 ## 監控查詢
 
-`status` 逐一組合 claim，沿用同一份 SQLite snapshot 已解碼的選模紀錄。計算待答問題數時仍驗證每筆資料。`inspect` 只保留目標 job 需要的資料，找到相符紀錄後繼續檢查後續列。連線在解碼後釋放請求原文，避免長時間訂閱保留整個緩衝區。
+`status` 逐一組合 claim，沿用同一份 SQLite snapshot 已解碼的選模紀錄。每批只查最多 512 個已通過核對的 claim。計算待答數時仍逐筆驗證問題、回答和來源，已處理的回答按原來的序號與識別碼降冪分回各個 claim。`inspect` 只保留目標 job 需要的資料，找到相符紀錄後繼續檢查後續列。連線在解碼後釋放請求原文，避免長時間訂閱保留整個緩衝區。
 
 可用 `cargo test -p thala-daemon --features test-support --lib monitor::` 驗證資料損壞與並行變更。量測時固定回覆內容，分別增加其他 job、candidate、evidence 或隔離事故的數量，逐位元組核對回覆及錯誤。
 
@@ -159,7 +159,16 @@ Linux 使用 `poll` 等待監控連線或非阻塞 socket 就緒。每次最多�
 
 可用 `cargo test -p thala-daemon --features test-support --test m6_monitor_recent_closures` 核對游標、行長與損壞資料的處理。量測時使用相同的資料庫，分別請求零筆、一般大小和單筆接近 4 MiB 的資料，比對完整回覆及尖峰常駐記憶體。
 
+可用 `cargo test -p thala-daemon --features test-support --lib status_keeps_answers_scoped_and_ordered_across_claims` 檢查跨批次的順序和資料損壞。計時時，以同一份資料庫分別查單一 claim 和全部 claim。先比對完整回覆，再固定每個 claim 的待答數，把 claim 數由 1 增至 1,024，比較含啟動及結束的耗時與峰值記憶體。
+
 ## 下一步與判斷
+
+彙整重試時，同一個 job 的同一次嘗試只計一次，歸到最先出現的 stage。對帳和派工查詢最近的合併操作時，同鍵仍各自取原來的那筆。授權和選模沿用同一批候選，紀錄保留授權順序，選模依策略排序。候選重複時以第一個名次為準，未入列的候選保持相對順序。
+
+```bash
+cargo test -p thala-domain --lib -- candidate_not_retained_counts latest_merge_preserves_ties
+cargo test -p thala-domain --test m6_scheduling --test m6_reassign_ready --test m6_selection_order
+```
 
 依狀態查找 job 時，按原來的派工順序記下要回傳的位置，再按 claim 首次出現的順序核對全部歷史。只保留查詢所需的 job 和 attempt。寫入時若只找一筆，仍讀到該 claim 的最後一列，保留第一筆符合的結果。讀取 job 與 budget 帳本時，先依欄位順序檢查 SQLite 型別，再解析 JSON。用 `cargo test -p thala-store --lib --test runtime_facts` 核對未選列損壞、重複鍵、跳脫字元與錯誤順序。
 
@@ -209,7 +218,7 @@ cargo test -p thala-store --test dispatch
 
 同批外連判定使用同一筆交易和序號。每列仍先檢查參數，首列才準備 SQL，失敗時整批回滾。用 `cargo test -p thala-store --test m5_egress_store` 核對錯誤順序、交易及列數。
 
-反覆寫入判斷輸入、代理事件、呼叫及結果時，重用同一連線的 SQLite 預備陳述式。仍逐次驗證參數，每筆交易各自更新序號與列數，依原有設定同步寫入。可用 `cargo test -p thala-store --test m5_store_api repeated_shadow_writes` 核對重複輸入、觸發器、交易回滾與參數錯誤的順序。
+反覆寫入判斷輸入、代理事件、呼叫及結果時，重用同一連線的 SQLite 預備陳述式。先在寫鎖外編碼輸入與回覆，仍在原來的位置檢查錯誤。每筆交易各自更新序號與列數，驗證序號後依原有設定同步提交，才複製要回傳的紀錄。以 `cargo test -p thala-store --test m5_store_api -- repeated_shadow_writes shadow_writes_assign_returned_ids` 核對重複輸入、觸發器、交易回滾、回傳值與參數錯誤的順序。
 
 讀取全部或待處理的判斷輸入時，先依序號和輸入識別碼排序列號，在同一份 SQLite snapshot 逐筆解碼。SQLite 欄位型別錯誤仍優先於內容錯誤。可執行 `cargo test -p thala-store --test m5_store_api shadow_input_scans` 核對順序、上限及錯誤優先順序。即使已找到最早可用輸入，仍會檢查後續資料。沒有可派送的輸入時，逾期判斷也要核對已移除的提供者。
 
@@ -281,7 +290,7 @@ cargo test -p thala-daemon --test m5_thala_ctl_scripts --test m6_a4_direct_ctl -
 
 在交易中且連線可以隔離讀取時，判斷紀錄的結果、同意、不同意、不可用及待處理數由同一次查詢計算。每個 provider 的結果各算一筆，沒有任何結果的輸入只算一次待處理。自動提交時維持分開查詢。收集曾有呼叫的 provider 名稱時，逐列檢查、去重，略去呼叫的排序。匯出與依輸入查詢仍依原序回傳。
 
-派工按紀錄序號與輸入 ID 保留每個路由最早的輸入，只有要處理的逾期輸入需要排序。同一輪若沒有需要寫回的逾期輸入，且連線可隔離讀取、提交版本相同，才重用這批結果。等待代理寫入時，已核對過整批仍無符合事件，版本未變便沿用先前結果。遇到多筆符合的事件仍要讀到最後，避免漏報損壞。各次等待間隔與期限照舊。
+派工按紀錄序號與輸入 ID 保留每個路由最早的輸入，再依序號、判斷點與 provider 選出一筆。每條路由仍依序檢查，只有要處理的逾期輸入需要排序。同一輪若沒有需要寫回的逾期輸入，且連線可隔離讀取、提交版本相同，才重用這批結果。等待代理寫入時，已核對過整批仍無符合事件，版本未變便沿用先前結果。遇到多筆符合的事件仍要讀到最後，避免漏報損壞。各次等待間隔與期限照舊。
 
 處理逾期輸入時已經逐列核對呼叫紀錄。這一輪沒有回寫，且讀取隔離和版本檢查都通過，派工就只需依輸入和 provider 重讀呼叫。若其他連線有提交，或查詢失敗，仍重新核對全部紀錄。讀取量測凍結時借用 SQLite 的文字，依原順序檢查欄位型別、JSON 和整數範圍。
 

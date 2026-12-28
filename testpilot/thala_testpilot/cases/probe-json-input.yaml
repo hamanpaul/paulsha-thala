@@ -1,0 +1,16 @@
+id: probe-json-input
+name: 比較字串及位元組 JSON 解碼、錯誤類別、訊息及位置
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - domain
+  - json_input
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 118784
+    workloads: 4

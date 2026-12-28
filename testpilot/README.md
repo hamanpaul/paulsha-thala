@@ -50,6 +50,11 @@ out="$PWD/target/testpilot"
 | job result 欄位與隔離的 snapshot | `compare-job-results`、`probe-snapshot-filters` |
 | 探針本地埠的繼承和釋放 | `test-probe-inheritance` |
 | doctor 寫檔與 gate 歷史 | `test-envelope`、`compare-doctor-output`、`compare-gate-records` |
+| 歷史 job、重啟與 watch 取樣 | `compare-prior-jobs`、`compare-restart-report`、`compare-report-samples` |
+| job 輸入、用量與子 claim 帳本 | `compare-job-inputs`、`compare-trial-usage`、`compare-subtree-budgets` |
+| 試跑與對照樣本的用量 | `compare-envelope-usage`、`compare-control-usage` |
+| 代理、shadow 提交與摘要 | `compare-proxy-lookup`、`compare-shadow-commit`、`compare-write-json` |
+| JSON 解碼、穩定排序與程序探針鎖檔 | `probe-json-input`、`probe-stable-order`、`test-daemon-lint` |
 | 解析 Dockerfile 中的 npm 相依套件與驗證安裝 | `check-harness-dependencies`、`test-locked-install` |
 | 整合測試用的七個執行檔 | `measure-test-binaries` |
 
@@ -82,6 +87,14 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 - `test-probe-inheritance` 只在本機回送位址執行 100 輪。拒絕連線後，父行程關閉探針，子行程持有期間該埠仍須無法重綁。回收子行程後須可重綁。
 - `measure-test-binaries` 使用目前工作區的 Cargo 測試建置清單。只計整合測試實際使用的七個執行檔。兩版要分別指定各自的 checkout 與建置目錄。
 - `check-harness-dependencies` 需要 npm 和網路。在獨立的暫存目錄為 Linux x64 及 arm64 解析 real-harness 的相依版本，停用安裝腳本。為了讓 npm 依指定架構處理平台套件，僅在預檢的暫存清單使用 `optionalDependencies`，再逐一要求 Dockerfile 指定的套件都出現在鎖定檔且符合指定平台。完整安裝驗收仍由 `test-locked-install` 執行。
+
+### 報表、用量與寫入
+
+- `compare-prior-jobs` 比對 2,048 組不同順序與重複鍵的下一步。`compare-restart-report` 比對 32,768 組重啟、接手與重試條件，另以 8 種 SQLite 歷史量測讀取和計數，以 4 種工作量測 job 建立到計數的時間。`compare-report-samples` 比對 322 種 watch 檔案輸入，涵蓋換行、UTF-8 損壞與檔案缺失。
+- `compare-job-inputs`、`compare-trial-usage` 分別比對 2,048 組 job 輸入、4,000 組單筆與分組用量。兩案都記錄實際經過時間和執行緒 CPU 時間。`compare-subtree-budgets` 核對 2,060 組子 claim 的 budget、帳本、文字編碼與錯誤順序。
+- `compare-envelope-usage` 比對 6,000 組試跑輸入和 58,524 次費率。`compare-control-usage` 比對 6,000 組、42,215 筆對照樣本，沿用測試的 freeze 和預留資料。基準版以估算副本計量，呈現估計標記時仍讀原樣本。
+- `compare-proxy-lookup` 交錯驗證唯一、重複、損壞事件、時間窗及等待期限，22 次無命中的 TransportError 都要實等至少 1 秒。`compare-shadow-commit` 透過 rusqlite 的 profile 回呼量測 BEGIN 完成到 COMMIT 完成的時間，同時記錄完整寫入時間。`compare-write-json` 在同一行程內比對分開與合併產生 JSON 及摘要的結果。
+- `probe-json-input` 比對 118,784 組 JSON 的解碼結果、錯誤類別、位置及訊息。`probe-stable-order` 探索 160 種排序工作量，確認相同鍵仍按輸入次序排列。這兩個案例只比較處理方法。`test-daemon-lint` 執行原有 lint 測試，核對程序探針和 workspace 的 Cargo 鎖檔。
 
 ## 判讀與比較
 

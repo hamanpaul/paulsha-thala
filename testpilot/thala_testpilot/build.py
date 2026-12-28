@@ -141,6 +141,8 @@ def _compile_probe(run: Run, name: str, support: str) -> Path:
         args.extend(("-p", "thala-daemon", "--features", "rustix/time"))
     if name in {"authorizer", "transactions", "dispatch"}:
         args.extend(("--features", "test-support"))
+    if name == "shadow_commit":
+        args.extend(("--features", "rusqlite/trace"))
     if name == "authorizer":
         # 基準版需要同樣的 rusqlite 授權回呼介面，僅這項測試啟用。
         args.extend(("--features", "rusqlite/hooks"))

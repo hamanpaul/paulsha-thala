@@ -1,0 +1,18 @@
+id: compare-control-usage
+name: 比對對照樣本、審查、預留與無法歸屬的錯誤
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - trial-rows
+  - control_usage
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 6000
+    workloads: 8
+    samples: 64

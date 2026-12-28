@@ -1,0 +1,18 @@
+id: compare-subtree-budgets
+name: 比對子 claim 的 budget、帳本、錯誤次序與文字編碼
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - subtree_budgets
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 2060
+    workloads: 11
+    samples: 88

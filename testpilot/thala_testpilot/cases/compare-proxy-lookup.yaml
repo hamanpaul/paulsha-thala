@@ -1,0 +1,17 @@
+id: compare-proxy-lookup
+name: 比對判斷代理事件的時間邊界、重複事件、損壞紀錄與等待期限
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - proxy-lookup
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    workloads: 17
+    samples: 84
+    waits: 22

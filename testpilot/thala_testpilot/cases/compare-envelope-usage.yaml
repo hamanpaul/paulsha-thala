@@ -1,0 +1,18 @@
+id: compare-envelope-usage
+name: 核對試跑包絡列、模型和費率的歸屬
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - trial-rows
+  - envelope_usage
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 6000
+    workloads: 9
+    samples: 72

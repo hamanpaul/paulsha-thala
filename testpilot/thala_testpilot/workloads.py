@@ -27,9 +27,17 @@ from .randomized import randomized
 from .raw_usage import raw_usage
 from .release import bundle, inspect_bins, symbol_sizes, test_binaries
 from .report import report
+from .report_inputs import report_inputs
 from .root import root_suite
-from .shadow import shadow
-from .store_rows import deadlines, gate_records, job_rows, merge_queue, reservations
+from .shadow import shadow, shadow_commit, write_json
+from .store_rows import (
+    deadlines,
+    gate_records,
+    job_rows,
+    merge_queue,
+    proxy_lookup,
+    reservations,
+)
 from .tables import tables
 from .timings import (
     job_windows,
@@ -51,6 +59,7 @@ from .transactions import (
     statement_cache,
     transactions,
 )
+from .trial_rows import trial_rows
 from .virtual import locked_install, network, prepare_arm, prepare_x86, x86_linux
 
 
@@ -83,11 +92,13 @@ def regressions(run: Run, script: str, *options: str) -> dict:
 actions = {
     "model-queries": model_queries,
     "report": report,
+    "report-inputs": report_inputs,
     "daemon-pair": daemon_pair,
     "order-pair": order_pair,
     "snapshot-encoding": snapshot_encoding,
     "raw-usage": raw_usage,
     "usage-cost": usage_cost,
+    "trial-rows": trial_rows,
     "process-start": process_start,
     "probe-child": probe_child,
     "pinned": pinned,
@@ -108,6 +119,7 @@ actions = {
     "merge-queue": merge_queue,
     "reservations": reservations,
     "provider-deadlines": deadlines,
+    "proxy-lookup": proxy_lookup,
     "gate-findings": gate_findings,
     "gate-streams": gate_streams,
     "gate-paths": gate_paths,
@@ -118,6 +130,8 @@ actions = {
     "harness-dependencies": harness_dependencies,
     "mappings": memory,
     "shadow": shadow,
+    "shadow-commit": shadow_commit,
+    "write-json": write_json,
     "ledger-store": ledger_store,
     "dispatch-cache": dispatch_cache,
     "job-windows": job_windows,

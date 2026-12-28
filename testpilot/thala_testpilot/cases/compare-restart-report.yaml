@@ -1,0 +1,18 @@
+id: compare-restart-report
+name: 比對每個 claim 和 stage 在重啟後未收取的 job
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - restart_report
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 32768
+    workloads: 12
+    samples: 96

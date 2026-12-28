@@ -20,7 +20,8 @@ fn planner_output<'a>(
                 .iter()
                 .find(|job| job.r#ref == result.binding.job)?
         } else {
-            let lookup = index.get_or_insert_with(|| jobs_by_reference(&facts.jobs));
+            let lookup = index
+                .get_or_insert_with(|| jobs_by_reference(&facts.jobs, facts.pending_results.len()));
             lookup(&result.binding.job)?
         };
         if job.persona != Persona::Planner

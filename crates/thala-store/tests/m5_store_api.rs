@@ -7837,3 +7837,50 @@ fn temporary_authorization_revision_covers_existing_and_new_children() {
         assert!(latest_authorization(&parent.conn, child).1.expiry.is_none());
     }
 }
+
+#[test]
+fn r23_model_evidence_keeps_tied_first_reviews_and_validates_later_rows() {
+    let conn = common::seeded();
+    for (id, seq, verdict) in [
+        ("first", Some(20), "pass"),
+        ("tied", Some(20), "fail"),
+        ("not-accepted", None, "pass"),
+        ("later", Some(30), "pass"),
+    ] {
+        reviewer_evidence(&conn, id, "claim-1", seq, verdict);
+        quality(&conn, id, "claim-1", "one", reported());
+    }
+    // 另一個 stage 的第一次審查較晚，仍須列入。
+    reviewer_evidence(&conn, "other", "claim-1", Some(40), "pass");
+    let mut other = facts::load_review_quality(&conn).unwrap().pop().unwrap();
+    other.evidence = thala_domain::ids::EvidenceId::from("other");
+    other.stage = thala_domain::ids::StageId::from("other");
+    other.capture = missing_quality();
+    write::record_review_quality(&conn, &other).unwrap();
+    let views = facts::load_model_evidence(&conn).unwrap();
+    assert_eq!(views.len(), 1);
+    let view = &views[0];
+    assert_eq!(
+        (
+            view.first_reviews,
+            view.first_review_pass,
+            view.reported,
+            view.missing
+        ),
+        (3, 2, 2, 1)
+    );
+
+    // 即使不在報表內，較晚的審查也要解碼並回報缺少的分數。
+    conn.execute_batch(
+        "CREATE TEMP VIEW review_quality AS
+        SELECT evidence_id, claim_id, stage_id, reviewer_harness, reviewer_model,
+               builder_harness, builder_model, capture,
+               CASE WHEN evidence_id='later' THEN NULL ELSE scores_json END AS scores_json,
+               missing_reason, prompt_revision, recorded_seq
+        FROM main.review_quality",
+    )
+    .unwrap();
+    assert!(matches!(facts::load_model_evidence(&conn),
+        Err(StoreError::InvalidData(message)) if message=="reported quality 缺 scores"
+    ));
+}

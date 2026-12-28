@@ -1695,6 +1695,16 @@ pub fn load_terminal_claim_ids(connection: &Connection) -> Result<Vec<ClaimId>, 
 pub fn load_review_quality(
     connection: &Connection,
 ) -> Result<Vec<ReviewQualityRecord>, StoreError> {
+    let mut records = Vec::new();
+    visit_review_quality(connection, |record| records.push(record))?;
+    Ok(records)
+}
+
+// 依原順序檢查所有列，包含未列入報表的後續審查。
+fn visit_review_quality(
+    connection: &Connection,
+    mut visit: impl FnMut(ReviewQualityRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT evidence_id, claim_id, stage_id, reviewer_harness, reviewer_model, builder_harness,
                 builder_model, capture, scores_json, missing_reason, prompt_revision, recorded_seq
@@ -1720,7 +1730,7 @@ pub fn load_review_quality(
             row.get::<_, i64>(11)?,
         ))
     })?;
-    rows.map(|row| {
+    for row in rows {
         let (
             [evidence, claim, stage, reviewer_harness, reviewer_model, capture, prompt],
             [builder_harness, builder_model, scores, missing],
@@ -1738,7 +1748,7 @@ pub fn load_review_quality(
                     .ok_or_else(|| StoreError::InvalidData("missing quality 缺原因".into()))?,)?,
             },
         };
-        Ok(ReviewQualityRecord {
+        visit(ReviewQualityRecord {
             evidence: EvidenceId::from(evidence),
             claim: ClaimId::from(claim),
             stage: StageId::from(stage),
@@ -1755,9 +1765,9 @@ pub fn load_review_quality(
             capture,
             prompt_revision: prompt,
             recorded_seq: seq_of(seq)?,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(())
 }
 
 // ---- 子 claim ----
@@ -3036,12 +3046,16 @@ fn load_queue_telemetry_with_scope(
 /// §10.4 第 4～5 點：每個 (claim, stage) 第一份被接受的 reviewer evidence（`accepted_seq` 最小者），
 /// 依 builder agent＋model 彙總；Missing 只計入 `missing`，不計入 `score_sums`。
 pub fn load_model_evidence(connection: &Connection) -> Result<Vec<ModelEvidenceView>, StoreError> {
+    // 從有審查記錄的 evidence 開始，避免掃過無關的 gate。每組僅求一次最早序號，
+    // 保留同序號的所有 evidence，claim 仍依原欄位配對。
     let mut statement = connection.prepare(
         "SELECT q.evidence_id, e.verdict FROM review_quality q JOIN evidence e ON e.evidence_id = q.evidence_id
-         WHERE e.accepted = 1 AND e.accepted_seq = (
-           SELECT min(f.accepted_seq) FROM evidence f JOIN review_quality g ON g.evidence_id = f.evidence_id
-           WHERE f.claim_id = q.claim_id AND g.stage_id = q.stage_id AND f.accepted = 1
-             AND f.producer_kind = 'reviewer')
+         WHERE e.accepted = 1 AND (e.accepted_seq, q.claim_id, q.stage_id) IN (
+           SELECT min(f.accepted_seq), f.claim_id, g.stage_id
+           FROM review_quality g CROSS JOIN evidence f ON g.evidence_id = f.evidence_id
+           WHERE f.accepted = 1 AND f.producer_kind = 'reviewer'
+           GROUP BY f.claim_id, g.stage_id
+         )
          ORDER BY q.evidence_id",
     )?;
     let firsts: BTreeMap<String, String> = statement
@@ -3051,12 +3065,12 @@ pub fn load_model_evidence(connection: &Connection) -> Result<Vec<ModelEvidenceV
         .collect::<Result<_, _>>()?;
     drop(statement);
     let mut by_builder: BTreeMap<(String, String), ModelEvidenceView> = BTreeMap::new();
-    for record in load_review_quality(connection)? {
+    visit_review_quality(connection, |record| {
         let Some(verdict) = firsts.get(record.evidence.as_ref()) else {
-            continue;
+            return;
         };
-        let Some(builder) = record.builder.clone() else {
-            continue;
+        let Some(builder) = record.builder else {
+            return;
         };
         let view = by_builder
             .entry((builder.harness.clone(), builder.model.clone()))
@@ -3081,7 +3095,7 @@ pub fn load_model_evidence(connection: &Connection) -> Result<Vec<ModelEvidenceV
             }
             QualityCaptureKind::Missing { .. } => view.missing += 1,
         }
-    }
+    })?;
     Ok(by_builder.into_values().collect())
 }
 

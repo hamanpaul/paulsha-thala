@@ -50,7 +50,7 @@ out="$PWD/target/testpilot"
 | job result 欄位與隔離的 snapshot | `compare-job-results`、`probe-snapshot-filters` |
 | 探針本地埠的繼承和釋放 | `test-probe-inheritance` |
 | doctor 寫檔與 gate 歷史 | `test-envelope`、`compare-doctor-output`、`compare-gate-records` |
-| 歷史 job、重啟與 watch 取樣 | `compare-prior-jobs`、`compare-restart-report`、`compare-report-samples` |
+| 歷史 job、重啟與 watch 取樣 | `compare-prior-jobs`、`compare-restart-report`、`compare-runtime-history`、`compare-report-samples` |
 | 報表附錄、job、摘要文字與長篇內容 | `compare-report-gates`、`test-report-jobs`、`compare-digest-text`、`compare-claim-definitions` |
 | 派送輸入、帳本查詢與 worker 歷史 | `compare-dispatch-inputs`、`probe-ledger-joins`、`compare-worker-history` |
 | 七個執行檔的相依套件建置設定 | `compare-profiles-libraries` |
@@ -93,6 +93,7 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 
 ### 報表、用量與寫入
 
+- `compare-runtime-history` 核對安裝時間、同序號、欄位型別及損壞等 192 組結果，另比對十組工作量。兩版各讀相同的唯讀資料庫，最多 262,144 筆，最長 epoch 8 KiB。計時不含資料準備。
 - `compare-prior-jobs` 比對 2,048 組不同順序與重複鍵的下一步。`compare-restart-report` 比對 32,768 組重啟、接手與重試條件，另以 8 種 SQLite 歷史量測讀取和計數，以 4 種工作量測 job 建立到計數的時間。`compare-report-samples` 比對 322 種 watch 檔案輸入，涵蓋換行、UTF-8 損壞與檔案缺失。
 - `compare-report-gates` 在 504 組正常及損壞的 job、gate 資料核對附錄內容，獨立保留局部欄位的讀取錯誤。`test-report-jobs` 執行 daemon 既有的報表單元與整合測試。
 - `compare-digest-text` 核對 8,832 組摘要，分別量測讀、寫、跳脫字元與首尾錯誤。`compare-claim-definitions` 核對 spec 和 plan 直至 8 MiB，分開記錄實際經過時間、CPU 及峰值 RSS。

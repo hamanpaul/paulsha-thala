@@ -351,7 +351,7 @@ cargo test -p thala-store --test m6_model_performance
 
 逐列讀取 `watch.jsonl` 並保留報表需要的負載值和其他列數。任一處 UTF-8 無效時，整份取樣沿用讀取失敗的結果。gate 範圍按 job 和 attempt 配對，若較後的列有誤，只捨棄該 claim 的範圍。登入失敗總數遇到資料錯誤時仍標記為無法取得。
 
-X3 逐列檢查 job result 的原始文字，遇到無法解析的 JSON 也照常比對 build ID。重啟計數使用每個 claim 和 stage 的最大 attempt。重複出現同一個 runtime instance 時，取凍結安裝後第一筆符合的變更。這些資料只在本次報表中使用。
+X3 逐列檢查 job result 的原始文字，遇到無法解析的 JSON 也照常比對 build ID。重啟計數使用每個 claim 和 stage 的最大 attempt。重複出現同一個 runtime instance 時，取凍結安裝後第一筆符合的變更。逐列核對每個 runtime instance 的五個欄位，包括安裝前與沒有待判斷 job 的情形。若後一筆晚於安裝，前一筆即使早於安裝也要計入。遇到第一次重啟時才整理待判斷的 job，後續從排序的啟動清單找出受影響的 job。這些資料只在本次報表中使用。
 
 定稿時分段核對現有檔案，同一次讀取同步計算 SHA-256 與檢查 F-SEC1。保留跨段的前後文，到檔尾再判定尚未檢查的位置。找到符合項目仍讀到檔尾，保留錯誤與代碼順序。可用 `cargo test -p thala-daemon --features test-support --lib -- evidence_digest_and_patterns evidence_read_error` 驗證短讀、跨段規則與中途錯誤。
 

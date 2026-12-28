@@ -53,30 +53,49 @@ fn record_job(stages: &mut BTreeMap<(ClaimId, StageId), StageJobs>, job: Job) {
 }
 
 /// 重啟前已啟動且尚未收取的 job，若沒有重新接手，也沒有退出後的新 attempt，則計為丟失。
-fn restart_lost_jobs<'a>(
-    stages: &BTreeMap<(ClaimId, StageId), StageJobs>,
-    exits: &BTreeMap<JobRef, String>,
-    restarts: impl Iterator<Item = (&'a str, &'a str)>,
-) -> u32 {
-    let mut following = BTreeMap::new();
-    for (before, after) in restarts {
-        // 沿用依序搜尋時第一個符合的重啟。
-        following.entry(before).or_insert(after);
-    }
-    let mut lost = 0_u32;
-    for stage in stages.values() {
-        for launch in &stage.launches {
-            let Some(&after) = following.get(launch.before.as_str()) else {
-                continue;
-            };
-            let retried =
-                stage.latest_attempt > launch.job.attempt && exits.contains_key(&launch.job);
-            if launch.current.as_deref() != Some(after) && !retried {
-                lost = lost.saturating_add(1);
+fn count_restart_losses<'a>(
+    stages: &'a BTreeMap<(ClaimId, StageId), StageJobs>,
+    exits: &'a BTreeMap<JobRef, String>,
+    lost: &'a mut u32,
+) -> impl FnMut(&str, &str) + 'a {
+    let mut launches = None;
+    move |before, after| {
+        let mut check = |launch: &Launch| {
+            if launch.current.as_deref() != Some(after) {
+                *lost = lost.saturating_add(1);
             }
+        };
+        // 第一筆重啟直接判斷。其餘待確認的啟動按 instance 排序，不留整段歷史。
+        let pending = launches.get_or_insert_with(|| {
+            let mut pending = Vec::new();
+            for stage in stages.values() {
+                for launch in &stage.launches {
+                    if stage.latest_attempt > launch.job.attempt && exits.contains_key(&launch.job)
+                    {
+                        continue;
+                    }
+                    if launch.before == before {
+                        check(launch);
+                    } else {
+                        pending.push((launch.before.as_str(), Some(launch)));
+                    }
+                }
+            }
+            pending.sort_unstable_by_key(|(id, _)| *id);
+            pending
+        });
+        let start = pending.partition_point(|(id, _)| *id < before);
+        // 保留排序鍵，取走已判斷的項目，同一個 instance 只採用第一次符合的變更。
+        for (id, entry) in &mut pending[start..] {
+            if *id != before {
+                break;
+            }
+            let Some(launch) = entry.take() else {
+                break;
+            };
+            check(launch);
         }
     }
-    lost
 }
 
 /// 以 cohort claim（含子 claim）的 job 與凍結安裝後的 runtime instance 變更填入兩個 X3 計數。
@@ -111,18 +130,15 @@ pub(super) fn populate(
             facts::load_process_tree_exits(connection, claim).map_err(|_| CliError::Store)?,
         );
     }
-    let instances = facts::load_runtime_instances(connection).map_err(|_| CliError::Store)?;
-    let restarts = instances
-        .windows(2)
-        .filter(|pair| pair[1].1 > installed_seq)
-        .map(|pair| {
-            (
-                pair[0].0.runtime_instance_id.as_str(),
-                pair[1].0.runtime_instance_id.as_str(),
-            )
-        });
+    let mut lost = 0;
+    facts::visit_runtime_restarts(
+        connection,
+        installed_seq,
+        &mut count_restart_losses(&stages, &exits, &mut lost),
+    )
+    .map_err(|_| CliError::Store)?;
     report.target_identity_mismatches = mismatches;
-    report.restart_lost_jobs = restart_lost_jobs(&stages, &exits, restarts);
+    report.restart_lost_jobs = lost;
     Ok(())
 }
 
@@ -168,13 +184,13 @@ mod tests {
         for job in jobs {
             super::record_job(&mut stages, job.clone());
         }
-        super::restart_lost_jobs(
-            &stages,
-            exits,
-            restarts
-                .iter()
-                .map(|(before, after)| (before.as_str(), after.as_str())),
-        )
+        let mut lost = 0;
+        let mut count = super::count_restart_losses(&stages, exits, &mut lost);
+        for (before, after) in restarts {
+            count(before, after);
+        }
+        drop(count);
+        lost
     }
 
     fn job_ref(name: &str, attempt: u32) -> JobRef {

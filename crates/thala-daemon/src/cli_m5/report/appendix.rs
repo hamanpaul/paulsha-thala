@@ -119,11 +119,10 @@ fn job_metrics(connection: &Connection, claims: &BTreeSet<&ClaimId>) -> JobMetri
     let mut jobs = Some(Vec::new());
     let mut auth_failures = Some(0u32);
     let mut gate_scopes = Vec::new();
-    let local = thala_domain::authorization::AgentModel::local_gate();
     for claim in claims {
         let mut gates = BTreeSet::new();
         if facts::visit_jobs(connection, claim, &mut |job| {
-            if job.agent_model == local {
+            if job.agent_model.is_local_gate() {
                 gates.insert(job.r#ref.clone());
             }
             if let Some(jobs) = &mut jobs {

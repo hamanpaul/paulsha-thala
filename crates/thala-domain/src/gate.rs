@@ -111,7 +111,8 @@ pub fn gate_self_modification(
     let Some(touched) = touched else {
         return Err("<unknown>".to_owned());
     };
-    let Some(path) = touched.first() else {
+    let mut changes = touched.iter();
+    let Some(mut path) = changes.next() else {
         return Ok(());
     };
     let matches = |path: &str, implementation: &str| {
@@ -125,15 +126,31 @@ pub fn gate_self_modification(
     if gate.implementation_paths.len() == 1 && (touched.len() == 1 || path > first) {
         return Ok(());
     }
+    // 兩組數量接近時，依序推進兩邊。已經小於當前實作路徑的變更不會匹配後續項目。
+    let implementations = &gate.implementation_paths;
+    if touched.len().max(implementations.len()) / 4 < touched.len().min(implementations.len()) {
+        for implementation in implementations {
+            while path < implementation {
+                let Some(next) = changes.next() else {
+                    return Ok(());
+                };
+                path = next;
+            }
+            if matches(path, implementation) {
+                return Err(implementation.clone());
+            }
+        }
+        return Ok(());
+    }
     // 命中多層目錄時，最短的目錄前綴在排序後最先出現。
-    if touched.len() < gate.implementation_paths.len() {
+    if touched.len() < implementations.len() {
         for path in touched {
             for (slash, _) in path.match_indices('/') {
-                if let Some(prefix) = gate.implementation_paths.get(&path[..=slash]) {
+                if let Some(prefix) = implementations.get(&path[..=slash]) {
                     return Err(prefix.clone());
                 }
             }
-            if gate.implementation_paths.contains(path) {
+            if implementations.contains(path) {
                 return Err(path.clone());
             }
         }
@@ -141,7 +158,7 @@ pub fn gate_self_modification(
     }
     // 目錄前綴在排序後涵蓋一段連續路徑。若有重疊，較短的前綴也會先命中，
     // 因此依實作路徑順序找第一個符合者，結果與先走訪變更路徑相同。
-    for implementation in &gate.implementation_paths {
+    for implementation in implementations {
         if touched
             .range::<String, _>(implementation..)
             .next()

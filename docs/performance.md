@@ -8,6 +8,8 @@
 
 要從 TestPilot 原始紀錄產生統計，見[產生效能報告](../testpilot/README.md#產生效能報告)。使用已安裝的 plugin，輸入同一候選版、同一基準和同一份 wheel 的結果。各工作量獨立判定，失敗輪次一併列出。
 
+工作量要分開判讀。例如相同的帳本查詢在舊紀錄多、budget 少時與相反分布的成本不同。TestPilot 的 `probe-ledger-joins` 保存六種查詢的執行計畫與輸出比對，`compare-dispatch-inputs` 在兩個版本核對產品實際的派送輸入。`compare-worker-history` 將資料準備排除於每次計時之外，使用同一個 CPU 比對新增和重讀。
+
 ## 測試
 
 先在候選版安裝 plugin。設定 `THALA_TESTPILOT_REPO` 指向待測目錄，兩版各自沿用該目錄的 Cargo target。TestPilot 為每個案例建立拋棄式 HOME。第一次可能含建置，之後沿用建置結果。若要比較三輪熱建置，先用相同設定跑過一次。

@@ -33,6 +33,22 @@ SQLITE = ('profile.release.package.libsqlite3-sys.opt-level="s"',)
 OPTIONS = {
     "default": (),
     "code": SMALL,
+    "tools": tuple(
+        f'profile.release.package.{name}.opt-level="z"'
+        for name in (
+            "thala-init",
+            "thala-git",
+            "clap",
+            "clap_builder",
+            "clap_lex",
+            "anstream",
+            "anstyle",
+            "walkdir",
+            "unicode-normalization",
+        )
+    ),
+    # 明列的套件仍採用 Cargo.toml 設定，包含 SQLite。
+    "libraries": ('profile.release.package."*".opt-level="z"',),
     "sql": SQLITE,
     "combined": (*SMALL, *SQLITE),
     "deps": (*SMALL, 'profile.release.package.thala-store.opt-level="z"'),
@@ -128,6 +144,7 @@ def profiles(run: Run, first: str, second: str) -> dict:
                     {
                         **result,
                         **observed,
+                        "cpu_s": observed["user_s"] + observed["system_s"],
                         "profile": name,
                         "round": index,
                         "workload": mode,
@@ -140,7 +157,7 @@ def profiles(run: Run, first: str, second: str) -> dict:
                     for row in rows
                     if row["workload"] == mode and row["profile"] == name
                 )
-                for key in ("ns", "peak_rss_kib")
+                for key in ("ns", "cpu_s", "peak_rss_kib")
             }
             for name in labels
         }

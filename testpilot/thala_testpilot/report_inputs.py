@@ -129,13 +129,48 @@ def support(ctx: Run, name: str):
         return "mod appendix {\n" + appendix + "\n" + render + "\n}"
     if name == "subtree_budgets":
         return subtree(ctx)
+    if name == "dispatch_inputs":
+        m3 = (ctx.root / "crates/thala-store/tests/common/m3.rs").read_text()
+        return (
+            "#[allow(dead_code)] mod m3 {\n"
+            + m3
+            + "\n}\n"
+            + (PROBES / "cpu.rs").read_text()
+        )
+    if name == "report_gates":
+        appendix = (root / "appendix.rs").read_text()
+        defs = [
+            functions((PROBES / "job_rows.rs").read_text(), "seed"),
+            functions(appendix, "quota_skips refreshed_grants count"),
+            (PROBES / "cpu.rs").read_text(),
+        ]
+        call = "fn metrics(connection:&Connection, claims:&BTreeSet<&ClaimId>)->(Option<Vec<JobRef>>,Option<u32>,Vec<serde_json::Value>){"
+        if "fn job_metrics(" in appendix:
+            defs += [
+                extract(appendix, r"^struct JobMetrics \{.*?^\}$", "報表的 job 結果"),
+                functions(appendix, "job_metrics"),
+                call,
+                "let m = job_metrics(connection, claims); (m.jobs,m.auth_failures,m.gate_scopes) }",
+            ]
+        else:
+            defs += [
+                functions(appendix, "auth_failures gate_scopes"),
+                call,
+                extract(
+                    appendix,
+                    r"^    (let jobs(?:: Option<Vec<JobRef>>)? = claims.*?;)\n    let metrics = SideMetrics",
+                    "報表的 job 清單",
+                ),
+                "(jobs,auth_failures(connection, claims),gate_scopes(connection, claims)) }",
+            ]
+        return "\n".join(defs)
     if name == "job_inputs":
         return (
             functions((PROBES / "job_rows.rs").read_text(), "seed")
             + "\n"
             + (PROBES / "cpu.rs").read_text()
         )
-    if name == "trial_usage":
+    if name in ("trial_usage", "digest_text", "claim_definitions"):
         return (PROBES / "cpu.rs").read_text()
     if name == "prior_jobs":
         return ""
@@ -213,6 +248,43 @@ def report_inputs(run: Run, name: str) -> dict:
     elif name == "restart_report":
         checks = 32768
         sizes = restart_sizes(run, tools)
+    elif name == "dispatch_inputs":
+        checks = (48 + 72) * 3 + 72 + 128 * 2
+        sizes = (
+            (f"{source}-{n}-{mode}", (source, str(n), mode))
+            for source in ("ledger", "reservation")
+            for mode in ("read", "valid")
+            for n in (0, 40, 4096, 32768)
+        )
+    elif name == "claim_definitions":
+        checks = 32
+        sizes = []
+        _, ctx, tool = tools[0]
+        for mode in ["tiny", "plan", "spec"]:
+            for length in [0] if mode == "tiny" else [1024, 65536, 1048576, 8388608]:
+                key = f"{mode}-{length}"
+                path = run.work / (key + ".sqlite")
+                ctx.run(tool, "seed", path, mode, str(length))
+                sizes.append((key, ("read", path, "30" if length < 1048576 else "3")))
+    elif name == "digest_text":
+        checks = 64 * (128 + 6 + 4)
+        sizes = (
+            (mode, (mode,)) for mode in ["read", "write", "escaped", "first", "last"]
+        )
+    elif name == "report_gates":
+        checks = 42 * 12
+        sizes = (
+            ("-".join(map(str, args)), tuple(map(str, args)))
+            for args in [
+                (30, 3, 30, 0, "all"),
+                (240, 3, 1920, 0, "all"),
+                (3000, 1, 6000, 0, "all"),
+                (8000, 80, 16000, 0, "all"),
+                (2048, 1, 4096, 2048, "all"),
+                (3000, 1, 6000, 0, "results"),
+                (2048, 1, 4096, 2048, "results"),
+            ]
+        )
     elif name == "job_inputs":
         checks = 2048
         sizes = (
@@ -299,7 +371,15 @@ def report_inputs(run: Run, name: str) -> dict:
                 values = list(map(int, sample.stderr.read_text().split()))
                 fields = (
                     ("ns", "cpu_ns")
-                    if name in ("trial_usage", "job_inputs")
+                    if name
+                    in (
+                        "trial_usage",
+                        "job_inputs",
+                        "digest_text",
+                        "report_gates",
+                        "claim_definitions",
+                        "dispatch_inputs",
+                    )
                     else ("ns",)
                 )
                 check(len(values) == len(fields) and min(values) > 0, "計時欄位不符")

@@ -139,7 +139,7 @@ def _compile_probe(run: Run, name: str, support: str) -> Path:
     if "rustix" in crates:
         # 沿用 repo 已鎖定的 rustix，安全讀取執行緒 CPU 時鐘。
         args.extend(("-p", "thala-daemon", "--features", "rustix/time"))
-    if name in {"authorizer", "transactions", "dispatch"}:
+    if name in {"authorizer", "transactions", "dispatch", "dispatch_inputs"}:
         args.extend(("--features", "test-support"))
     if name == "shadow_commit":
         args.extend(("--features", "rusqlite/trace"))

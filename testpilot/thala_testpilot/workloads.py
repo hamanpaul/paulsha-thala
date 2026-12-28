@@ -29,11 +29,12 @@ from .release import bundle, inspect_bins, symbol_sizes, test_binaries
 from .report import report
 from .report_inputs import report_inputs
 from .root import root_suite
-from .shadow import shadow, shadow_commit, write_json
+from .shadow import shadow, shadow_commit, worker_history, write_json
 from .store_rows import (
     deadlines,
     gate_records,
     job_rows,
+    ledger_joins,
     merge_queue,
     proxy_lookup,
     reservations,
@@ -117,6 +118,7 @@ actions = {
     "job-rows": job_rows,
     "gate-records": gate_records,
     "merge-queue": merge_queue,
+    "ledger-joins": ledger_joins,
     "reservations": reservations,
     "provider-deadlines": deadlines,
     "proxy-lookup": proxy_lookup,
@@ -131,6 +133,7 @@ actions = {
     "mappings": memory,
     "shadow": shadow,
     "shadow-commit": shadow_commit,
+    "worker-history": worker_history,
     "write-json": write_json,
     "ledger-store": ledger_store,
     "dispatch-cache": dispatch_cache,

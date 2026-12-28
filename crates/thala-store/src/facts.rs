@@ -385,7 +385,8 @@ pub fn load_candidates(
     load_matching_candidates(connection, claim, &|_| true)
 }
 
-pub(crate) fn load_matching_candidates(
+/// 依原順序驗證全部 candidate，只保留符合條件的資料。
+pub fn load_matching_candidates(
     connection: &Connection,
     claim: &ClaimId,
     keep: &dyn Fn(&CandidateId) -> bool,
@@ -523,8 +524,8 @@ pub fn load_jobs(connection: &Connection, claim: &ClaimId) -> Result<Vec<Job>, S
     Ok(jobs)
 }
 
-// 同一個 job 與 attempt 取第一筆。命中後仍讀完，以保留其餘歷史列的錯誤。
-pub(crate) fn load_job(
+/// 同一個 job 與 attempt 取第一筆。命中後仍讀完，以保留其餘歷史列的錯誤。
+pub fn load_job(
     connection: &Connection,
     claim: &ClaimId,
     reference: &JobRef,
@@ -754,7 +755,8 @@ pub fn load_evidence(
     Ok(items)
 }
 
-pub(crate) fn load_evidence_by_id(
+/// 取第一筆符合識別碼的 evidence，仍完整核對其餘資料。
+pub fn load_evidence_by_id(
     connection: &Connection,
     claim: &ClaimId,
     id: &EvidenceId,

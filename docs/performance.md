@@ -226,7 +226,7 @@ cargo test -p thala-domain --test m6_scheduling --test m6_reassign_ready --test 
 
 判斷 evidence 時，gate 和 candidate 按原順序查找，遇到重複識別時取第一筆。驗收接受任一相符的 pin，變更核准仍看同名的第一個 pin。比較時保留重複名稱、不同版本、找不到 gate 以及 lineage 祖先與子 candidate 分別核准的情形。
 
-採用 plan、讀取 claim 和驗收 evidence 共用 gate 欄位解碼，各自保留原有檢查。驗收會先解碼全部 job 結果，再依原順序核對採信狀態。只有來源 job 需保留完整結果。比對前後版本時，固定相符的 evidence、candidate 和 job 筆數，增添其他歷史資料，再分別量測耗時與峰值 RSS。另將末筆改為無效資料，比對兩版的第一個錯誤。
+採用 plan、讀取 claim 和驗收 evidence 共用 gate 欄位解碼，各自保留原有檢查。驗收逐筆解碼 job 結果，依 binding 的 job、attempt 和結果序號查詢採信狀態。只保留來源 job 的完整結果。遇到第一筆採信錯誤時，仍讀完其餘結果，讓後續解碼錯誤維持原本的優先順序。比對前後版本時，固定相符的 evidence、candidate 和 job 筆數，增添其他歷史資料，再分別量測耗時與峰值 RSS。另將末筆改為無效資料，比對兩版的第一個錯誤。
 
 ```bash
 cargo test -p thala-domain --lib -- gate_checks_keep_pin_order gate_changes_report_first

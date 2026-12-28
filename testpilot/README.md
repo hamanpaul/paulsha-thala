@@ -48,6 +48,7 @@ out="$PWD/target/testpilot"
 | doctor、隔離證據與歷史報表 | `test-isolation`、`measure-doctor-merge`、`compare-doctor-cycle`、`compare-report-history` |
 | planner 輸出、子 claim、candidate 參照、finding | `compare-planner-outputs`、`compare-child-names`、`compare-candidate-references`、`compare-finding-order` |
 | 介入紀錄、worktree 與 doctor | `test-interventions`、`compare-doctor-witness` |
+| evidence 的來源與採信順序 | `compare-evidence-selection` |
 | 安裝交接檔、報表檔與分段檢查 | `compare-installer-files`、`compare-evidence-files`、`test-report-evidence` |
 | job result 欄位與隔離的 snapshot | `compare-job-results`、`probe-snapshot-filters` |
 | 探針本地埠的繼承和釋放 | `test-probe-inheritance` |
@@ -88,6 +89,7 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 - `probe-snapshot-filters` 只在合成副本建立兩個索引。各用有、無隔離紀錄的副本比較四種查詢，核對每個欄位的內容、順序和筆數。`scans.json` 記錄副本大小與每組計時，不列入正式版重讀成績。
 - `test-envelope` 分別跑寫檔單元測試和 envelope 整合測試。`compare-doctor-output` 比對五種報告的內容和權限，另驗證寫入超過檔案大小上限、目標是目錄及暫存檔已存在時的行為。
 - `compare-gate-records` 比對 15,688 組 gate 歷史及各欄位解碼失敗的次序。三種資料規模各量測全部記錄、指定記錄及 review 查詢，記錄每組的時間與峰值記憶體。
+- `compare-evidence-selection` 比對 64 組採信與解碼錯誤的排列。每筆效能樣本從相同資料庫的獨立副本開始，計時不含複製與清理，最多加入 65,536 筆無關結果。
 - `compare-installer-files` 核對 244 種長度，另核對目錄、檔案不存在與符號連結。`compare-evidence-files` 核對 64,938 組輸入、短讀取與區段交界，並量測二進位、文字、JSON、密集標點及八種樣式均命中的輸入。兩案都以同一檔案的摘要核對輸出。
 - `test-probe-inheritance` 只在本機回送位址執行 100 輪。拒絕連線後，父行程關閉探針，子行程持有期間該埠仍須無法重綁。回收子行程後須可重綁。
 - `measure-test-binaries` 使用目前工作區的 Cargo 測試建置清單。只計整合測試實際使用的七個執行檔。兩版要分別指定各自的 checkout 與建置目錄。

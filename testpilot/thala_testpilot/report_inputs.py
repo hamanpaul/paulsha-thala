@@ -183,6 +183,15 @@ def support(ctx: Run, name: str):
                 "(jobs,auth_failures(connection, claims),gate_scopes(connection, claims)) }",
             ]
         return "\n".join(defs)
+    if name == "evidence_selection":
+        source = (
+            ctx.root / "crates/thala-store/tests/write_transitions.rs"
+        ).read_text()
+        return (
+            functions(source, "insert_origin_result")
+            + "\n"
+            + (PROBES / "cpu.rs").read_text()
+        )
     if name == "job_inputs":
         return (
             functions((PROBES / "job_rows.rs").read_text(), "seed")
@@ -367,6 +376,22 @@ def report_inputs(run: Run, name: str) -> dict:
                 (32768, 1),
             ]
         )
+    elif name == "evidence_selection":
+        checks = 64
+        sizes = []
+        _, ctx, tool = tools[0]
+        for count, width, reps in [
+            (0, 0, 60),
+            (8, 10, 30),
+            (2048, 10, 3),
+            (16384, 10, 1),
+            (65536, 10, 1),
+            (2048, 8192, 1),
+        ]:
+            key = f"{count}-{width}"
+            path = run.work / (key + ".sqlite")
+            ctx.run(tool, "seed", path, str(count), str(width))
+            sizes.append((key, ("read", path, str(reps))))
     elif name == "subtree_budgets":
         checks = 2060
         sizes = (
@@ -428,6 +453,7 @@ def report_inputs(run: Run, name: str) -> dict:
                     in (
                         "trial_usage",
                         "job_inputs",
+                        "evidence_selection",
                         "digest_text",
                         "report_gates",
                         "claim_definitions",

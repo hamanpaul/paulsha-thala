@@ -161,7 +161,22 @@ Linux 使用 `poll` 等待監控連線或非阻塞 socket 就緒。每次最多�
 
 可用 `cargo test -p thala-daemon --features test-support --lib status_keeps_answers_scoped_and_ordered_across_claims` 檢查跨批次的順序和資料損壞。計時時，以同一份資料庫分別查單一 claim 和全部 claim。先比對完整回覆，再固定每個 claim 的待答數，把 claim 數由 1 增至 1,024，比較含啟動及結束的耗時與峰值記憶體。
 
+監控的 `doctor` 在同一份 snapshot 讀取 job，僅保留已收取結果的 planner。SQLite 先按原序排列 job 結果的列號，再逐筆讀取完整內容。每個 job 採用第一筆結果，後續資料仍要通過解碼。先依 claim 和 job 順序列出 plan 採納錯誤，再列出各 claim 最新的無效輸出。同序號取 job 順序較後者。量測時固定 claim 數，分別增加 job 數、planner 比例和每筆結果大小，核對回覆及尾筆資料損壞時的錯誤。
+
+```bash
+cargo test -p thala-daemon --features test-support --lib doctor_keeps_first_planner_result_and_job_order_for_ties
+cargo test -p thala-store --test write_transitions job_results_keep_sequence_order_and_late_errors_across_temp_tables
+```
+
 ## 下一步與判斷
+
+推導時只在第二次按 job 查找 plan 輸出時建立索引。選取最新 plan 時倒序檢查，取得有效 plan 後跳過排序較早或同鍵的結果。其他審查仍依原順序選取。讀取 workflow、spec、授權與 plan 時直接借用 SQLite 欄位，保留父 claim 的 plan 內容無法解析與讀取失敗的不同處理。派工共用目前 job 的計數查詢，未收取的 job 仍包含已被取代的嘗試。
+
+```bash
+cargo test -p thala-domain --lib latest_valid_plan_preserves_ties_and_first_planner_independence
+cargo test -p thala-store --test m5_store_api m5_wp16_latest_plan_preserves_parent_and_child_read_errors
+cargo test -p thala-store --test dispatch current_and_uncollected_job_counts_keep_local_distinct
+```
 
 彙整重試時，同一個 job 的同一次嘗試只計一次，歸到最先出現的 stage。對帳和派工查詢最近的合併操作時，同鍵仍各自取原來的那筆。授權和選模沿用同一批候選，紀錄保留授權順序，選模依策略排序。候選重複時以第一個名次為準，未入列的候選保持相對順序。
 
@@ -217,6 +232,8 @@ cargo test -p thala-store --test dispatch
 ```
 
 同批外連判定使用同一筆交易和序號。每列仍先檢查參數，首列才準備 SQL，失敗時整批回滾。用 `cargo test -p thala-store --test m5_egress_store` 核對錯誤順序、交易及列數。
+
+寫入判斷呼叫和代理事件時直接取得列舉標籤。記錄判斷結果時先檢查兩欄型別，再解碼判斷點和借用的實際結果。可用 `cargo test -p thala-store --test m5_store_api shadow_result_checks_column_types_before_tags_and_json` 核對錯誤順序和交易回滾。
 
 反覆寫入判斷輸入、代理事件、呼叫及結果時，重用同一連線的 SQLite 預備陳述式。先在寫鎖外編碼輸入與回覆，仍在原來的位置檢查錯誤。每筆交易各自更新序號與列數，驗證序號後依原有設定同步提交，才複製要回傳的紀錄。以 `cargo test -p thala-store --test m5_store_api -- repeated_shadow_writes shadow_writes_assign_returned_ids` 核對重複輸入、觸發器、交易回滾、回傳值與參數錯誤的順序。
 

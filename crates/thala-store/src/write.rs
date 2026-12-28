@@ -9335,7 +9335,8 @@ pub fn apply_answer_request_with_child_allowance_cap(
         let claim = ClaimId::from(claim_text);
         let origin: DecisionOrigin =
             serde_json::from_value(serde_json::Value::String(origin_text.clone()))?;
-        let question: thala_domain::next_step::Question = serde_json::from_str(&question_json)?;
+        let question: thala_domain::next_step::Question =
+            serde_json::from_slice(question_json.as_bytes())?;
         let answer: AnswerRecord = serde_json::from_str(&answer_json)?;
         let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
         let computed_outcome = if facts.claim.closure.is_some() {

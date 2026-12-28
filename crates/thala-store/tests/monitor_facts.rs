@@ -266,6 +266,52 @@ fn f_e3_events_after_replays_every_notification_kind_across_pages() {
 }
 
 #[test]
+fn pending_requests_keep_question_errors_and_column_order() {
+    use thala_store::connection::StoreError;
+
+    let connection = seeded();
+    let request = AnswerRequest {
+        claim: ClaimId::from("claim-1"),
+        question: Question::FinalApproval(ShipCandidateId::from("下一步\n\"🙂")),
+        answer: AnswerRecord::Approve,
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let id = request_answer(&connection, &request).unwrap();
+    let load = || load_pending_answer_requests(&connection, &request.claim);
+    assert_eq!(load().unwrap(), [(id, request.clone())]);
+    connection
+        .execute_batch("CREATE TEMP TABLE answer_requests AS SELECT * FROM main.answer_requests")
+        .unwrap();
+    for input in [
+        "{",
+        r#"{"final_approval":"文\uD800"}"#,
+        "false",
+        r#"{"bad":"x"}"#,
+    ] {
+        connection
+            .execute("UPDATE temp.answer_requests SET question_json=?1", [input])
+            .unwrap();
+        let expected = serde_json::from_str::<Question>(input).unwrap_err();
+        let Err(StoreError::Json(err)) = load() else {
+            panic!("問題格式錯誤未回報")
+        };
+        assert_eq!(err.to_string(), expected.to_string());
+    }
+    for (column, index) in [("origin", 3), ("answer_json", 2), ("question_json", 1)] {
+        connection
+            .execute(
+                &format!("UPDATE temp.answer_requests SET {column}=x'ff'"),
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            load(),
+            Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(i, _, _))) if i == index
+        ));
+    }
+}
+
+#[test]
 fn answer_requests_outcome_written_once() {
     let (connection, facts, _) = common::m3::seeded_m3(2);
     let request = AnswerRequest {

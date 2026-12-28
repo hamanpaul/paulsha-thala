@@ -121,14 +121,12 @@ impl_from_json!(
     BTreeSet<Surface>,
     BTreeSet<String>,
     Vec<LaunchRefusal>,
-    thala_domain::next_step::Question,
     thala_domain::decision::AnswerRecord,
     BudgetScope,
     thala_domain::budget::LedgerKind,
     RuntimeInstanceSource,
     thala_domain::budget::UsageSourceKind,
     thala_domain::budget::UsageRecord,
-    thala_domain::resource::FallbackTrace,
     thala_domain::job::UidLeaseRecord,
     thala_domain::job::CredentialGrantRecord,
     thala_domain::release::ReleaseManifestRecord,
@@ -2180,25 +2178,23 @@ pub fn load_pending_answer_requests(
         "SELECT request_id, question_json, answer_json, origin FROM answer_requests
          WHERE claim_id = ?1 AND outcome IS NULL ORDER BY requested_seq, request_id",
     )?;
-    let rows = statement.query_map([claim.as_ref()], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (id, question, answer, origin) = row?;
+    let mut rows = statement.query([claim.as_ref()])?;
+    let mut pending = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        let question = text_column(row, 1)?;
+        let answer = text_column(row, 2)?;
+        let origin = row.get(3)?;
         let request = thala_domain::decision::AnswerRequest {
             claim: claim.clone(),
-            question: decode(&question)?,
+            // 與監控協定共用問題的 JSON 解碼，SQLite 仍先檢查文字欄位。
+            question: serde_json::from_slice(question.as_bytes())?,
             answer: decode(&answer)?,
             origin: serde_json::from_value(serde_json::Value::String(origin))?,
         };
-        Ok((id, request))
-    })
-    .collect()
+        pending.push((id, request));
+    }
+    Ok(pending)
 }
 
 /// Load the latest persisted runtime observations without running discovery.
@@ -3680,7 +3676,13 @@ pub fn load_job_selection_trace(
             |row| row.get(0),
         )
         .optional()?;
-    json.map(|value| decode(&value)).transpose()
+    json.map(|value| decode_selection_trace(&value)).transpose()
+}
+
+fn decode_selection_trace(
+    source: &str,
+) -> Result<thala_domain::resource::FallbackTrace, StoreError> {
+    Ok(serde_json::from_slice(source.as_bytes())?)
 }
 
 /// Load UID lease history, including its one-time process-clear and release sequence.

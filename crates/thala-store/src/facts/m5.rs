@@ -1591,6 +1591,16 @@ pub fn trial_job_usage_since_freeze(
 pub fn load_provider_throttle_events(
     connection: &Connection,
 ) -> Result<Vec<ProviderThrottleRecord>, StoreError> {
+    let mut events = Vec::new();
+    visit_provider_throttle_events(connection, |event| events.push(event))?;
+    Ok(events)
+}
+
+/// 依觀測時刻、事件編號逐筆交付。後續資料有誤時須丟棄先前的結果。
+pub fn visit_provider_throttle_events(
+    connection: &Connection,
+    mut visit: impl FnMut(ProviderThrottleRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT throttle_id, provider, observed_unix, retry_after_secs, job_id, attempt
          FROM provider_throttle_events ORDER BY observed_unix, throttle_id",
@@ -1605,9 +1615,9 @@ pub fn load_provider_throttle_events(
             row.get::<_, Option<u32>>(5)?,
         ))
     })?;
-    rows.map(|row| {
+    for row in rows {
         let (id, provider, observed, retry, job, attempt) = row?;
-        Ok(ProviderThrottleRecord {
+        visit(ProviderThrottleRecord {
             id,
             provider: untag!(&provider)?,
             observed_unix: unsigned(observed, "observed_unix")?,
@@ -1619,9 +1629,9 @@ pub fn load_provider_throttle_events(
                 }),
                 _ => None,
             },
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(())
 }
 
 /// 本次 active 凍結之後最近成功的對照組回報；daemon 觀測不刷新此時刻。

@@ -95,14 +95,9 @@ pub(crate) fn throttle_status(config: &DaemonConfig) -> Result<String, CliError>
 
     let mut lines = Vec::with_capacity(providers.len());
     for (provider, name) in providers {
-        let provider_events: Vec<_> = events
-            .iter()
-            .filter(|event| event.provider == provider)
-            .cloned()
-            .collect();
         let (consecutive_429, cooling_secs_total, cooling_until) =
             crate::harvest::derive_throttle_state(
-                &provider_events,
+                events.iter().filter(|event| event.provider == provider),
                 successes.get(&provider).map_or(&[], Vec::as_slice),
                 now,
                 &freeze.envelope,

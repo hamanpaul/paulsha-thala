@@ -5633,6 +5633,7 @@ pub(crate) fn apply_authorization(
                     _ => None,
                 };
                 let reassign_from = selection.reassign_from.clone();
+                let mut policy_candidates = None;
                 if !local_gate_stage {
                     let mut candidates = Vec::new();
                     let mut excluded = Vec::new();
@@ -5692,8 +5693,18 @@ pub(crate) fn apply_authorization(
                                 reassign_from.as_ref(),
                             ),
                         ) {
-                            let inputs = candidates.iter().filter(|candidate| candidate.reasons.iter().all(|reason| matches!(reason.kind, crate::scheduling::SelectionReasonKind::QuotaUnknownGuardNotEvaluated | crate::scheduling::SelectionReasonKind::RateLimited)))
-                                .filter_map(|candidate| crate::scheduling::candidate_order_facts(facts, &stage_definition, stage_definition.persona, &candidate.agent_model).ok())
+                            let inputs = candidates
+                                .iter()
+                                .filter(|candidate| eligible_or_rate_limited(&candidate.reasons))
+                                .filter_map(|candidate| {
+                                    crate::scheduling::candidate_order_facts(
+                                        facts,
+                                        &stage_definition,
+                                        stage_definition.persona,
+                                        &candidate.agent_model,
+                                    )
+                                    .ok()
+                                })
                                 .collect::<Vec<_>>();
                             let order =
                                 if matches!(selection_reason, ProduceReason::SemanticRepair { .. })
@@ -5706,10 +5717,12 @@ pub(crate) fn apply_authorization(
                                         &inputs,
                                     )
                                 };
+                            // 紀錄保留授權順序，選模再依策略排列同一批候選。
                             let mut reasons = candidates
-                                .into_iter()
-                                .flat_map(|candidate| candidate.reasons)
+                                .iter()
+                                .flat_map(|candidate| candidate.reasons.iter().cloned())
                                 .collect::<Vec<_>>();
+                            policy_candidates = Some(candidates);
                             reasons.extend(unauthorized);
                             for entry in &reasons {
                                 if let Some(model) = &entry.agent_model {
@@ -5746,10 +5759,46 @@ pub(crate) fn apply_authorization(
                         )
                     })
                 };
+                // 凍結的 stage 固定沿用預留的模型，不排序、不輪替、不進 API fallback。
+                let mut waiting_candidate = frozen_model.is_some();
                 let mut eligible = if local_gate_stage {
                     vec![AgentModel::local_gate()]
-                } else if let Some(model) = frozen_model.clone() {
-                    vec![model]
+                } else if let Some(model) = &frozen_model {
+                    vec![model.clone()]
+                } else if let Some(mut candidates) = policy_candidates {
+                    sort_scheduling_candidates(
+                        facts,
+                        &stage_definition,
+                        stage_definition.persona,
+                        &selection_reason,
+                        &mut candidates,
+                    );
+                    let first = candidates
+                        .iter()
+                        .find(|candidate| eligible_or_rate_limited(&candidate.reasons));
+                    if let Some(candidate) = first.filter(|candidate| {
+                        matches!(
+                            candidate.availability,
+                            AvailabilityDecision::WaitingOnly { .. }
+                        )
+                    }) {
+                        waiting_candidate = true;
+                        vec![candidate.agent_model.clone()]
+                    } else {
+                        let mut available = candidates
+                            .iter()
+                            .filter(|candidate| candidate.eligible)
+                            .map(|candidate| candidate.agent_model.clone())
+                            .collect::<Vec<_>>();
+                        // 只有訂閱或 provider 滿格時仍要等待容量，不得轉入 API。
+                        if available.is_empty() {
+                            if let Some(full) = candidates.iter().find(|c| slot_full_only(c)) {
+                                waiting_candidate = true;
+                                available.push(full.agent_model.clone());
+                            }
+                        }
+                        available
+                    }
                 } else {
                     facts
                         .authorization
@@ -5767,78 +5816,6 @@ pub(crate) fn apply_authorization(
                         .cloned()
                         .collect::<Vec<_>>()
                 };
-                // 凍結的 stage 固定沿用預留的模型：不排序、不輪替、不改選、不進 API fallback。
-                let mut waiting_candidate = frozen_model.is_some();
-                if !local_gate_stage
-                    && frozen_model.is_none()
-                    && selection_reason != ProduceReason::AlreadyRunning
-                {
-                    if let Some((mut candidates, _)) = scheduling_candidates_from(
-                        facts,
-                        &stage_definition,
-                        stage_definition.persona,
-                        &selection_reason,
-                        reassign_from.as_ref(),
-                    ) {
-                        use crate::scheduling::SelectionReasonKind as Kind;
-                        sort_scheduling_candidates(
-                            facts,
-                            &stage_definition,
-                            stage_definition.persona,
-                            &selection_reason,
-                            &mut candidates,
-                        );
-                        let first = candidates.iter().find(|candidate| {
-                            candidate.reasons.iter().all(|reason| {
-                                matches!(
-                                    reason.kind,
-                                    Kind::QuotaUnknownGuardNotEvaluated | Kind::RateLimited
-                                )
-                            })
-                        });
-                        if let Some(candidate) = first.filter(|candidate| {
-                            matches!(
-                                candidate.availability,
-                                AvailabilityDecision::WaitingOnly { .. }
-                            )
-                        }) {
-                            eligible = vec![candidate.agent_model.clone()];
-                            waiting_candidate = true;
-                        } else {
-                            eligible = candidates
-                                .iter()
-                                .filter(|candidate| candidate.eligible)
-                                .map(|candidate| candidate.agent_model.clone())
-                                .collect();
-                        }
-                    }
-                }
-                // 只因訂閱／provider 滿格而沒有可用候選：等待 AgentCapacity（選中後由 resource_capacity_wait
-                // 回等待），不得變成 NoEligibleAgentModel，也不得進入 API。SemanticRepair 的原模型同理。
-                if eligible.is_empty()
-                    && !local_gate_stage
-                    && selection_reason != ProduceReason::AlreadyRunning
-                {
-                    if let Some((mut candidates, _)) = scheduling_candidates_from(
-                        facts,
-                        &stage_definition,
-                        stage_definition.persona,
-                        &selection_reason,
-                        reassign_from.as_ref(),
-                    ) {
-                        sort_scheduling_candidates(
-                            facts,
-                            &stage_definition,
-                            stage_definition.persona,
-                            &selection_reason,
-                            &mut candidates,
-                        );
-                        if let Some(full) = candidates.iter().find(|c| slot_full_only(c)) {
-                            eligible = vec![full.agent_model.clone()];
-                            waiting_candidate = true;
-                        }
-                    }
-                }
                 // A valid SemanticRepair may reuse the exact model from its referenced failed
                 // attempt, including Pi. A missing reference must not open the generic Pi lane.
                 if eligible.is_empty()
@@ -9213,13 +9190,7 @@ fn scheduling_candidates_from(
             )
         };
         // 全域與 worktree 還有容量時才看訂閱／provider 滿格；上限與計數同 resource_capacity_wait。
-        if reasons.iter().all(|r| {
-            matches!(
-                r.kind,
-                Kind::QuotaUnknownGuardNotEvaluated | Kind::RateLimited
-            )
-        }) && scheduling_capacity_open(facts, model)
-        {
+        if eligible_or_rate_limited(&reasons) && scheduling_capacity_open(facts, model) {
             let (_, per_subscription, per_provider) = m5_actual_limit_hook(facts, model);
             let subscription_name = subscription.map(|s| s.subscription.clone());
             if let Some(limit) = per_subscription {
@@ -9356,6 +9327,16 @@ fn scheduling_capacity_open(facts: &ClaimFacts, model: &AgentModel) -> bool {
     facts.resources.running_jobs_global < global && facts.resources.workspace_capacity != 0
 }
 
+fn eligible_or_rate_limited(reasons: &[crate::scheduling::SelectionReasonRecord]) -> bool {
+    use crate::scheduling::SelectionReasonKind as Kind;
+    reasons.iter().all(|reason| {
+        matches!(
+            reason.kind,
+            Kind::QuotaUnknownGuardNotEvaluated | Kind::RateLimited
+        )
+    })
+}
+
 /// 其餘條件都合格、只因訂閱或 provider 滿格而被排除的候選。
 fn slot_full_only(candidate: &SchedulingCandidateRecord) -> bool {
     use crate::scheduling::SelectionReasonKind as Kind;
@@ -9411,10 +9392,15 @@ fn sort_scheduling_candidates(
             })
             .collect::<Vec<_>>();
         let order = crate::scheduling::order_candidates(scheduling, persona, &inputs);
-        candidates.sort_by_key(|candidate| {
-            order
-                .iter()
-                .position(|entry| entry.agent_model == candidate.agent_model)
+        // 同一模型以首次出現的名次為準，未入列的候選維持原順序。
+        let mut ranks = BTreeMap::new();
+        for (i, entry) in order.iter().enumerate() {
+            ranks.entry(&entry.agent_model).or_insert(i);
+        }
+        candidates.sort_by_cached_key(|candidate| {
+            ranks
+                .get(&candidate.agent_model)
+                .copied()
                 .unwrap_or(usize::MAX)
         });
     }

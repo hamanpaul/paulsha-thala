@@ -1208,14 +1208,20 @@ pub fn visit_job_results(
     claim: &ClaimId,
     visit: &mut dyn FnMut(JobResult),
 ) -> Result<(), StoreError> {
+    // 與最近結案相同，只排序列號，外層查詢開啟期間沿用同一份 snapshot。
     let mut statement = connection.prepare(
-        "SELECT r.binding_json, r.outcome, r.payload_json, r.failure_class, r.used_skills_json,
-                r.result_seq, r.terminal_exit
+        "SELECT r.rowid
          FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt
          WHERE j.claim_id = ?1 ORDER BY r.result_seq, r.job_id, r.attempt",
     )?;
     let mut rows = statement.query([claim.as_ref()])?;
-    while let Some(row) = rows.next()? {
+    let mut detail = connection.prepare(
+        "SELECT binding_json, outcome, payload_json, failure_class, used_skills_json,
+                result_seq, terminal_exit FROM job_results WHERE rowid = ?1",
+    )?;
+    while let Some(id) = rows.next()? {
+        let mut result = detail.query([id.get::<_, i64>(0)?])?;
+        let row = result.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         // 先依欄位順序核對型別，再按原本順序解析 JSON。
         let binding = text_column(row, 0)?;
         let outcome = text_column(row, 1)?;

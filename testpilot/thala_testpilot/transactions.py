@@ -356,8 +356,16 @@ def dispatch_cache(run: Run) -> dict:
     return {"baseline": rev, "cpu": int(cpu), **record(run, rows)}
 
 
-def snapshot_filters(run: Run) -> dict:
-    tool = compile_probe(run, "snapshot_filters")
+def snapshot_filters(run: Run, group: str = "predicates") -> dict:
+    check(group in ("predicates", "ordering"), "未知的 snapshot 查詢組合")
+    variants = (
+        ("current", "join", "empty", "inverse")
+        if group == "predicates"
+        else ("current", "sort", "table", "empty", "empty-sort", "empty-table")
+    )
+    tool = compile_probe(
+        run, "snapshot_filters", support=(PROBES / "cpu.rs").read_text()
+    )
     original = run.work / "seed.db"
     create_snapshots(run, compile_probe(run, "snapshots"), original, "30000")
     cpu = str(min(os.sched_getaffinity(0)))
@@ -387,14 +395,16 @@ def snapshot_filters(run: Run) -> dict:
                     conn.executescript("""
                         CREATE INDEX snapshot_order ON snapshots(observed_seq,snapshot_id);
                         CREATE INDEX snapshot_kind_order ON snapshots(kind,observed_seq,snapshot_id);""")
-            for variant in ("current", "join", "empty", "inverse"):
+            for variant in variants:
                 for mode in ("ids", "body"):
                     sample = run.run("taskset", "-c", cpu, tool, db, variant, mode, "3")
                     values = []
                     for line in sample.text().splitlines():
-                        slot, n, sha, ns = line.split()
+                        slot, n, sha, ns, cpu_ns = line.split()
                         check(
-                            int(n) == counts[int(slot)] and int(ns) > 0,
+                            int(n) == counts[int(slot)]
+                            and int(ns) > 0
+                            and int(cpu_ns) > 0,
                             "觀測列數或時間不符",
                         )
                         values.append(
@@ -402,6 +412,7 @@ def snapshot_filters(run: Run) -> dict:
                                 "slot": int(slot),
                                 "count": int(n),
                                 "sha256": sha,
+                                "cpu_ns": int(cpu_ns),
                                 "ns": int(ns),
                             }
                         )

@@ -1924,6 +1924,27 @@ fn verified_runtime_reads_on_writable_connections_follow_commits_and_rollbacks()
 }
 
 #[test]
+fn runtime_snapshot_isolation_changes_while_reusing_the_same_statement() {
+    use thala_store::connection::open_in_memory;
+    use thala_store::facts::load_runtime_agent_observations;
+    let db = open_in_memory().unwrap();
+    let snapshot = Snapshot::new(SnapshotKind::Quota, Seq(7), quota_body(7)).unwrap();
+    thala_store::write::insert_snapshot(&db, &snapshot).unwrap();
+    db.execute_batch("CREATE TEMP TABLE isolated_snapshots(snapshot_id TEXT)")
+        .unwrap();
+    let count = || load_runtime_agent_observations(&db).unwrap().1.len();
+    assert_eq!(count(), 1);
+    db.execute_batch("INSERT INTO isolated_snapshots VALUES(NULL), ('other')")
+        .unwrap();
+    assert_eq!(count(), 1);
+    db.execute_batch("INSERT INTO isolated_snapshots SELECT snapshot_id FROM snapshots")
+        .unwrap();
+    assert_eq!(count(), 0);
+    db.execute_batch("DELETE FROM isolated_snapshots").unwrap();
+    assert_eq!(count(), 1);
+}
+
+#[test]
 fn verified_runtime_reads_respect_changes_to_the_read_authorizer() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use thala_store::connection::{open_checked, open_path};

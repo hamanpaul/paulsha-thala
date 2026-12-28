@@ -1,0 +1,17 @@
+id: measure-test-binaries
+name: 量測工作區整合測試實際建出的七個執行檔
+tools:
+- cargo
+- size
+steps:
+- id: run
+  command:
+  - test-binaries
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    count: 7
+  at_least:
+    total_bytes: 1
+    text_bytes: 1

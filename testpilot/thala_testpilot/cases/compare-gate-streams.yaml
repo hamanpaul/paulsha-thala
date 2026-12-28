@@ -1,0 +1,15 @@
+id: compare-gate-streams
+name: 比對跨緩衝區標記的每段遮蔽結果與讀取狀態
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - gate-streams
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    checks: 32768
+    chunks: 4515556

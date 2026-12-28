@@ -8,8 +8,9 @@ import platform
 import re
 import shlex
 import tarfile
+from pathlib import Path
 
-from .build import BINS, digest, release
+from .build import BINS, artifacts, digest, release
 from .process import Run, check
 
 
@@ -24,15 +25,7 @@ def validate_manifest(manifest: dict, sha: str) -> None:
     )
 
 
-def inspect_bins(run: Run, arch: str, *, binaries=None) -> dict:
-    target = None if arch == "native" else arch
-    if binaries is None:
-        binaries = release(run, *BINS, target=target)
-    tree = run.run("git", "rev-parse", "HEAD^{tree}").text().strip()
-    runner = []
-    if target:
-        key = "CARGO_TARGET_" + target.replace("-", "_").upper() + "_RUNNER"
-        runner = shlex.split(run.env.get(key, ""))
+def binary_sizes(run: Run, binaries: dict) -> dict:
     info = {}
     for name, path in binaries.items():
         sections = run.run("size", "-A", "-d", path)
@@ -47,6 +40,57 @@ def inspect_bins(run: Run, arch: str, *, binaries=None) -> dict:
             "sections": sizes,
         }
     (run.out / "binaries.json").write_text(json.dumps(info, indent=2) + "\n")
+    return info
+
+
+def size_totals(info: dict) -> dict:
+    return {
+        "count": len(info),
+        "total_bytes": sum(v["size"] for v in info.values()),
+        "text_bytes": sum(v["sections"][".text"] for v in info.values()),
+    }
+
+
+def test_binaries(run: Run) -> dict:
+    # Cargo 同時回報單元測試入口和整合測試使用的二進位檔。只取後者。
+    build = run.run(
+        "cargo",
+        "test",
+        "--locked",
+        "--workspace",
+        "--features",
+        "thala-daemon/test-support",
+        "--no-run",
+        "--message-format=json-render-diagnostics",
+    )
+    executables = {}
+    for item in artifacts(build):
+        name = item["target"]["name"]
+        if (
+            name in BINS
+            and item["target"]["kind"] == ["bin"]
+            and item["executable"]
+            and not item["profile"]["test"]
+        ):
+            path = Path(item["executable"])
+            check(executables.setdefault(name, path) == path, "同名測試執行檔不只一份")
+    check(
+        set(executables) == set(BINS),
+        "測試建置缺少 " + ", ".join(sorted(set(BINS) - set(executables))),
+    )
+    return size_totals(binary_sizes(run, executables))
+
+
+def inspect_bins(run: Run, arch: str, *, binaries=None) -> dict:
+    target = None if arch == "native" else arch
+    if binaries is None:
+        binaries = release(run, *BINS, target=target)
+    tree = run.run("git", "rev-parse", "HEAD^{tree}").text().strip()
+    runner = []
+    if target:
+        key = "CARGO_TARGET_" + target.replace("-", "_").upper() + "_RUNNER"
+        runner = shlex.split(run.env.get(key, ""))
+    info = binary_sizes(run, binaries)
 
     def metadata(name: str, option: str) -> dict:
         result = run.run(*runner, binaries[name], option, cwd=run.work)
@@ -95,9 +139,7 @@ def inspect_bins(run: Run, arch: str, *, binaries=None) -> dict:
     cli_bytes = json.dumps(calls, sort_keys=True).encode()
     (run.out / "cli.json").write_bytes(cli_bytes)
     return {
-        "count": len(info),
-        "total_bytes": sum(v["size"] for v in info.values()),
-        "text_bytes": sum(v["sections"][".text"] for v in info.values()),
+        **size_totals(info),
         "commands": len(commands),
         "cli_sha256": hashlib.sha256(cli_bytes).hexdigest(),
         **manifest,

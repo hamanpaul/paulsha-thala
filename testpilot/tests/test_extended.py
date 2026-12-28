@@ -9,6 +9,33 @@ from thala_testpilot.timings import LEDGERS, WAITS, record
 
 
 class ExtendedTests(unittest.TestCase):
+    def test_reservation_workloads_cover_holds_open_and_settled_queries(self):
+        import sqlite3
+        from contextlib import closing
+
+        from thala_testpilot.store_rows import RESERVATIONS, seed_reservations
+
+        self.assertEqual(
+            {mode for *_, mode in RESERVATIONS}, {"open", "hold", "settled"}
+        )
+        for mode in ("open", "hold", "settled"):
+            with closing(sqlite3.connect(":memory:")) as db:
+                seed_reservations(db, 4, 3, 2, 2, mode)
+                count = db.execute("select count(*) from budget_ledger").fetchone()[0]
+                self.assertEqual(count, 0 if mode == "hold" else 8)
+                self.assertEqual(
+                    db.execute("select count(*) from budget_holds").fetchone()[0],
+                    4 if mode == "hold" else 0,
+                )
+
+    def test_doctor_history_profiles_have_matching_outputs(self):
+        from thala_testpilot.doctor import COUNTS, VERDICTS
+
+        self.assertEqual(set(COUNTS), set(VERDICTS))
+        self.assertEqual(COUNTS["bad"], (20000, 0))
+        self.assertEqual(COUNTS["clean"], (1000000, 0))
+        self.assertGreater(COUNTS["sparse"][1], 0)
+
     def test_probe_build_locks_only_its_target_and_releases_after_failure(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

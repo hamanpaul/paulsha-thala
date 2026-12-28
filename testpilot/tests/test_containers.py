@@ -6,7 +6,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from thala_testpilot.containers import FLAVORS, inspect, tag
+from thala_testpilot.containers import (
+    FLAVORS,
+    harness_dependencies,
+    harness_packages,
+    inspect,
+    tag,
+)
 from thala_testpilot.process import CheckFailed
 from thala_testpilot.root import workflow_script
 
@@ -14,6 +20,44 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ContainerTests(unittest.TestCase):
+    def test_real_harness_uses_dockerfile_packages_without_running_its_commands(self):
+        source = (ROOT / "docker/Dockerfile").read_text()
+        for arch in ("x64", "arm64"):
+            items = harness_packages(source, arch)
+            self.assertIn(f"@github/copilot-linux-{arch}@latest", items)
+            self.assertIn(f"@anthropic-ai/claude-code-linux-{arch}@latest", items)
+            self.assertIn("@openai/codex@latest", items)
+            self.assertEqual(len(items), len(set(items)))
+        for bad in (
+            "",
+            source + "\n" + source,
+            "cd /opt/harness && npm install ./local",
+        ):
+            with self.assertRaises(CheckFailed):
+                harness_packages(bad, "x64")
+
+    def test_harness_resolution_requires_every_platform_package(self):
+        import json
+        from tempfile import TemporaryDirectory
+
+        def install(*args, cwd, **kwargs):
+            manifest = json.loads((cwd / "package.json").read_bytes())
+            self.assertIn("--ignore-scripts", args)
+            self.assertIn("--package-lock-only", args)
+            self.assertTrue(manifest["optionalDependencies"])
+            packages = {
+                "node_modules/" + key: {"version": "1.0.0"}
+                for key in manifest["dependencies"]
+            }
+            (cwd / "package-lock.json").write_text(json.dumps({"packages": packages}))
+            return Mock(exit_code=0)
+
+        with TemporaryDirectory() as directory:
+            run = Mock(root=ROOT, work=Path(directory))
+            run.run.side_effect = install
+            with self.assertRaisesRegex(CheckFailed, "缺少"):
+                harness_dependencies(run)
+
     def test_reuse_requires_matching_tree_and_flavor(self):
         run = Mock()
         tree = "a" * 40

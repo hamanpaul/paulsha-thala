@@ -10,17 +10,17 @@
 
 ## 測試
 
-在兩份乾淨的工作目錄分別執行下列指令。首次含建置，第二次沿用建置結果。讓 Cargo 使用各自的預設 target 目錄，避免舊版 installer 測試使用別次建置的執行檔。
+先在候選版安裝 plugin。設定 `THALA_TESTPILOT_REPO` 指向待測目錄，兩版各自沿用該目錄的 Cargo target。TestPilot 為每個案例建立拋棄式 HOME。第一次可能含建置，之後沿用建置結果。若要比較三輪熱建置，先用相同設定跑過一次。
 
 ```bash
 umask 022
-export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-work=$(mktemp -d)
-export HOME="$work/home" CARGO_BUILD_JOBS=10 RUST_TEST_THREADS=4 PROPTEST_CASES=512
-mkdir "$HOME"
-unset THALA_TEST_SKIP_WALL_CLOCK
-/usr/bin/time -v bash scripts/gates.sh . test
-/usr/bin/time -v bash scripts/gates.sh . test
+bash testpilot/verify.sh
+tp="$PWD/target/testpilot/venv/bin/testpilot"
+out="$PWD/target/testpilot"
+export THALA_TESTPILOT_REPO="$PWD"
+export CARGO_BUILD_JOBS=10 RUST_TEST_THREADS=4 PROPTEST_CASES=512
+unset THALA_TEST_SKIP_WALL_CLOCK THALA_TESTPILOT_TARGET
+"$tp" --root "$out" run thala --case gate-test --repeat 3
 ```
 
 測試建置省略 DWARF 和符號表，開啟 SQLite、rusqlite、serde_json、store 與 domain 的編譯最佳化。測試斷言、溢位檢查、案例數及逾時條件維持原設定。若要在測試失敗時查看帶函式名稱與行號的堆疊，可用 `CARGO_PROFILE_TEST_STRIP=none CARGO_PROFILE_TEST_DEBUG=2 RUST_BACKTRACE=1 cargo test` 重新建置。
@@ -73,42 +73,26 @@ cargo test -p thala-daemon --features test-support --bin thala-fake-gh --test gi
 比照 Dockerfile 的正式建置，記錄七個未壓縮執行檔的個別與合計位元組數。不要把舊檔、測試工具、共用快取或編譯中間檔計入。
 
 ```bash
-cargo build --locked --release -p thala-init --bin thala-init \
-  -p thala-daemon --bin thala-daemon --bin thala-core --bin thala \
-  --bin thala-installer --bin thala-isolation-probe --bin thala-judgment-proxy
-bin="$PWD/target/release"
-stat -c '%s %n' "$bin"/thala{,-core,-daemon,-init,-installer,-isolation-probe,-judgment-proxy} \
-  | awk '{print; total += $1} END {print total}'
+"$tp" --root "$out" run thala --case compare-release-native
+"$tp" --root "$out" run thala --case measure-test-binaries
 ```
 
-測試建置的執行檔另外計算。跑完測試 gate 後，以上面同一組檔名和指令量 `target/debug`。不要混入後續不同 feature 或開發建置的結果。兩組各自對照相同 profile 的舊版。
+`measure-test-binaries` 依 Cargo 這一次的測試建置清單逐檔記錄摘要、大小及 ELF 區段。兩版分開執行，測試產物和正式產物各自比較。
 
 ## 執行時間與峰值記憶體
 
-沿用前面的暫存 HOME。兩版採用同一份 `crates/thala-daemon/examples/measure.rs`，可在舊版的拋棄式工作目錄建完正式執行檔後，將範例複製到相同位置再編譯。用 `/usr/bin/time -v` 記錄行程耗時與最大常駐記憶體（KiB）。固定在同一 CPU 上執行時，可在指令前加上 `taskset -c` 與可用的 CPU 編號。
+兩版使用相同的 `crates/thala-daemon/examples/measure.rs`。TestPilot 在暫存目錄取得基準版與建立合成資料，逐項比對輸出。
 
 ```bash
-cargo build --locked --release -p thala-daemon --example measure
-measure="$bin/examples/measure"
-/usr/bin/time -v "$measure" derive > "$work/steps"
-/usr/bin/time -v "$measure" compare > "$work/comparisons"
-git init -q "$work/repo"
-truncate -s 256M "$work/repo/large"
-git -C "$work/repo" add large
-/usr/bin/time -v "$measure" git "$work/repo" > "$work/files"
-
-for mode in prepare prepare-dense; do
-  dir="$work/$mode"
-  "$measure" "$mode" "$dir"
-  /usr/bin/time -v "$measure" doctor "$dir" > "$dir/doctor"
-  /usr/bin/time -v "$bin/thala" --config "$dir/config.json" trial egress-verdict \
-    < "$dir/input.json" > "$dir/output.json"
-done
+"$tp" --root "$out" run thala --case compare-derive --case compare-compare --repeat 3
+"$tp" --root "$out" run thala --case compare-git --case compare-doctor --repeat 3
+"$tp" --root "$out" run thala --case compare-egress-pinned
+"$tp" --root "$out" run thala --case compare-snapshot-tick --repeat 3
 ```
 
 - `derive` 以 testkit 的 scenario A 擴充為 1,024 項驗收標準，保留整合 gate，為其餘標準提供相符的 gate 或審查 evidence。驗證資料後計時推導三次，在計時區間外輸出完整 JSON。以 `cmp` 核對結果。
 - `compare` 以 1,024 個已接受的 candidate 和循環賽 plan 量測首輪審查前的進度。先驗證資料，計時三次並在每次結束後核對完成數為 0、需要 523,776 次比較。這個情境只量到還沒有審查紀錄的情況。
-- Git 與 doctor 各在單一行程內計時三次，分別讀取 256 MiB 的追蹤檔案及 1,500 個 job 的隔離探針和 worktree 摘要。用 `cmp` 比對兩版輸出。daemon 啟動與每輪寫檔前，先以既有 doctor 項目為索引，依序加入由 store 推導且尚未列出的項目。原有重複項目與容器警告保持不變。推導外連訊息時只暫存可疑項目的內容，依同一 job 或容器的全部歷史決定嚴重度。任何一列讀取失敗，就像原本整批讀取失敗一樣，不輸出這批外連訊息。
+- Git 與 doctor 各在單一行程內計時三次，分別讀取 256 MiB 的追蹤檔案及 1,500 個 job 的隔離探針和 worktree 摘要。由案例核對兩版輸出摘要。daemon 啟動與每輪寫檔前，先以既有 doctor 項目為索引，依序加入由 store 推導且尚未列出的項目。原有重複項目與容器警告保持不變。推導外連訊息時只暫存可疑項目的內容，依同一 job 或容器的全部歷史決定嚴重度。任何一列讀取失敗，就像原本整批讀取失敗一樣，不輸出這批外連訊息。
 - `prepare` 產生 512 個 job、131,072 筆取樣和 2,048 筆事件。`prepare-dense` 產生 128 個 job，每個 job 每輪 16 個 socket，共 1,200 輪、2,457,600 筆取樣和 512 筆事件。範例在計時前建好資料，目錄必須是新的。
 - 每次重跑 CLI 都要用新目錄重新建立資料，避免量到已寫入判定的重送。比對輸入、輸出、錯誤訊息、退出碼和 `egress_verdicts`。依 `verdict_id` 排序，比對除實際寫入時間 `recorded_unix` 以外的所有欄位。兩組預期分別有 513 與 129 筆，包括容器的判定。
 

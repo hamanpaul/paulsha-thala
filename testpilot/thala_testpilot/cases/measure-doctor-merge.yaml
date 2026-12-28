@@ -1,0 +1,17 @@
+id: measure-doctor-merge
+name: 核對原有 doctor 記錄與 store 衍生記錄的去重及順序
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - domain
+  - doctor_merge
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 6
+    workloads: 6

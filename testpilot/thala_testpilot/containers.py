@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -220,3 +221,81 @@ def container_suite(run: Run, suite: str) -> dict:
         else:
             check("PASS F-X0a" in output, "正式映像彙總驗收沒有通過")
     return metrics
+
+
+def harness_packages(source: str, arch: str) -> list[str]:
+    check(arch in ("x64", "arm64"), "不支援的 npm 平台")
+    lines = [
+        line
+        for line in source.splitlines()
+        if "cd /opt/harness && npm install " in line
+    ]
+    check(len(lines) == 1, "找不到唯一的 real-harness 安裝步驟")
+    command = lines[0].split("npm install ", 1)[1].split("&&", 1)[0]
+    packages = [
+        word.replace("${npm_arch}", arch)
+        for word in command.split()
+        if not word.startswith("--")
+    ]
+    check(
+        bool(packages)
+        and all(re.fullmatch(r"@[\w.-]+/[\w.-]+@[\w.-]+", word) for word in packages),
+        "無法解析 real-harness 套件",
+    )
+    return packages
+
+
+def harness_dependencies(run: Run) -> dict:
+    # 先解析相依版本，不執行安裝腳本。兩個平台皆使用全新的暫存目錄。
+    source = (run.root / "docker/Dockerfile").read_text()
+    resolved = {}
+    failed = []
+    for arch in ("x64", "arm64"):
+        root = run.work / arch
+        root.mkdir()
+        packages = harness_packages(source, arch)
+        dependencies = dict(spec.rsplit("@", 1) for spec in packages)
+        # npm 只對 optionalDependencies 使用 --cpu，其他項目會依主機架構檢查。
+        # 僅在這份暫存清單將平台套件分列，解析後仍逐一要求所有套件都在 lockfile。
+        manifest = {"private": True, "dependencies": {}, "optionalDependencies": {}}
+        for name, version in dependencies.items():
+            group = (
+                "optionalDependencies"
+                if name.endswith("-linux-" + arch)
+                else "dependencies"
+            )
+            manifest[group][name] = version
+        (root / "package.json").write_text(json.dumps(manifest))
+        result = run.run(
+            "npm",
+            "install",
+            "--no-audit",
+            "--no-fund",
+            "--package-lock-only",
+            "--ignore-scripts",
+            "--os=linux",
+            f"--cpu={arch}",
+            "--libc=glibc",
+            cwd=root,
+            env={
+                "NPM_CONFIG_USERCONFIG": str(root / "user.npmrc"),
+                "NPM_CONFIG_GLOBALCONFIG": str(root / "global.npmrc"),
+            },
+            require_success=False,
+        )
+        if result.exit_code:
+            failed.append(f"{arch} {result.stderr.name}")
+            continue
+        versions = json.loads((root / "package-lock.json").read_bytes())["packages"]
+        resolved[arch] = {}
+        for name in dependencies:
+            item = versions.get("node_modules/" + name, {})
+            check(bool(item.get("version")), f"缺少 {name} 版本")
+            for key, expected in (("os", "linux"), ("cpu", arch), ("libc", "glibc")):
+                allowed = item.get(key, [])
+                if isinstance(allowed, str):
+                    allowed = [allowed]
+                check(not allowed or expected in allowed, f"{name} 不支援 {expected}")
+            resolved[arch][name] = item["version"]
+    check(not failed, "npm 無法解析 real-harness 相依套件，請查閱 " + "、".join(failed))
+    return {"platforms": len(resolved), "resolved": resolved}

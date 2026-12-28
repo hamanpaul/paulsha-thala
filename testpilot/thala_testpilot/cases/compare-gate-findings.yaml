@@ -1,0 +1,17 @@
+id: compare-gate-findings
+name: 比對 gate 取回的失敗資訊、截斷、敏感值遮蔽及兩個輸出串流
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - gate-findings
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 2254
+    samples: 90
+    workloads: 5

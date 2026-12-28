@@ -1,0 +1,306 @@
+"""核對 doctor 啟動時的衍生、合併及整檔寫出。"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import sqlite3
+from contextlib import closing
+
+from .build import compile_probe, digest
+from .compare import baseline
+from .distribution import samples
+from .domain import extract, functions
+from .measure import example
+from .process import Run, check
+from .timings import record
+
+# 輸入列數、去重後由 store 產生的記錄數。
+COUNTS = {
+    "alert": (16384, 16384),
+    "model": (12000, 12000),
+    "repeat": (100000, 40),
+    "clean": (1000000, 0),
+    "sparse": (1000000, 10),
+    "bad": (20000, 0),
+}
+VERDICTS = {
+    "alert": (
+        "NULL",
+        "NULL",
+        "1",
+        """json_object('judgment_proxy_bypass',json_object('local_addrs',json_array(printf('192.0.2.1:%d',n+10000)),'hosts',json_array()))""",
+    ),
+    "model": (
+        "'job-'||(1+(n%20))",
+        "1",
+        "1",
+        """json_object('violation',json_object('job',NULL,'remote_addrs',json_array(printf('192.0.2.1:%d',n+10000)),'hosts',json_array('test.example')))""",
+    ),
+    "repeat": (
+        "'job-'||(1+(n%20))",
+        "1",
+        "1",
+        """CASE WHEN n%3=0 THEN '"clean"' ELSE '{"violation":{"job":null,"remote_addrs":["192.0.2.10:443"],"hosts":[]}}' END""",
+    ),
+    "clean": ("'job-'||(1+(n%20))", "1", "0", """'"clean"'"""),
+    "sparse": (
+        "'job-'||(1+(n%20))",
+        "1",
+        "n%2048=0",
+        """CASE WHEN n%4096=0 THEN '{"violation":{"job":null,"remote_addrs":["192.0.2.10:443"],"hosts":[]}}' ELSE '"clean"' END""",
+    ),
+    "bad": (
+        "NULL",
+        "NULL",
+        "1",
+        """CASE WHEN n=20000 THEN '"invalid"' ELSE '"no_samples"' END""",
+    ),
+}
+
+
+def fill(db, kind: str, n: int):
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        samples(conn, "mini", 4)
+        job, attempt, suspect, value = VERDICTS[kind]
+        conn.execute(
+            f"""WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<?)
+            INSERT INTO egress_verdicts(session,job_id,attempt,egress_suspect,verdict_json,recorded_unix,recorded_seq)
+            SELECT 'session-'||n,{job},{attempt},{suspect},{value},1700000000+n,n from ids""",
+            (n,),
+        )
+        conn.execute(
+            "UPDATE state_witness SET expected_rows=? WHERE table_name='egress_verdicts'",
+            (n,),
+        )
+        conn.execute("UPDATE sequence SET next=? WHERE name='facts'", (n + 1,))
+        check(
+            conn.execute("SELECT count(*) FROM egress_verdicts").fetchone() == (n,),
+            "外連記錄筆數不符",
+        )
+        check(
+            conn.execute("PRAGMA quick_check").fetchall() == [("ok",)],
+            "doctor 輸入不完整",
+        )
+
+
+def doctor_cycle(run: Run) -> dict:
+    before, rev = baseline(run)
+    main = "crates/thala-daemon/src/bin/thala-daemon.rs"
+    # 中間組使用新版讀取，合併和寫檔仍以本次指定的基準為準。
+    src = (before.root / main).read_text()
+
+    def merge(text):
+        return """
+        use std::collections::BTreeSet;
+        fn finish(state: &str, mut entries: Vec<DoctorEntry>, derived: Vec<DoctorEntry>, container: Option<DoctorEntry>) {
+            merge_store_doctor_entries(&mut entries, derived);
+            write_daemon_doctor(state, entries, container).unwrap();
+        }
+        """ + functions(text, "write_daemon_doctor merge_store_doctor_entries")
+
+    if "fn merge_store_doctor_entries(" in src:
+        support = merge(src)
+    else:
+        support = (
+            functions(src, "write_daemon_doctor merge_container_doctor_entry")
+            + """
+        fn finish(state: &str, mut entries: Vec<DoctorEntry>, derived: Vec<DoctorEntry>, container: Option<DoctorEntry>) {
+            for entry in derived {
+                if !entries.contains(&entry) { entries.push(entry); }
+            }
+            write_daemon_doctor(state,&entries,container).unwrap();
+        }
+        """
+        )
+    support = (
+        "mod original {\nuse super::*;\n"
+        + support.replace("fn finish(", "pub(super) fn finish(")
+        + "\n}\n"
+    )
+    old = compile_probe(
+        before, "doctor_cycle", support=support + "use original::finish;"
+    )
+    new = compile_probe(
+        run, "doctor_cycle", support=support + merge((run.root / main).read_text())
+    )
+    init = example(run)
+    tools = {"baseline": (before, old), "read": (run, new), "candidate": (run, new)}
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    for name, (count, expected) in COUNTS.items():
+        root = run.work / name
+        run.run(init, "prepare-jobs", root, "20", "60", "30", "claude")
+        db = root / "db"
+        fill(db, name, count)
+        reference = None
+        path = root / "daemon-doctor.json"
+        for trial, order in enumerate(itertools.permutations(tools), 1):
+            for version in order:
+                ctx, tool = tools[version]
+                path.unlink(missing_ok=True)
+                sample = ctx.run("taskset", "-c", cpu, tool, db, root, version)
+                derived, read, total = map(int, sample.text().split())
+                check(
+                    derived == expected and 0 < read <= total,
+                    "doctor 衍生筆數或時間不符",
+                )
+                sha = digest(path)
+                if reference is None:
+                    output = json.loads(path.read_bytes())
+                    check(
+                        len(output) == expected + 2
+                        and output[0]["detail"] == "begin"
+                        and output[-1]["detail"] == "end",
+                        "doctor 原有條目或容器條目不符",
+                    )
+                    reference = sha
+                check(reference == sha, "doctor 檔案內容或順序不符")
+                rows.append(
+                    {
+                        "workload": name,
+                        "version": version,
+                        "round": trial,
+                        "ns": total,
+                        "read_ns": read,
+                        "entries": derived,
+                        "sha256": sha,
+                        **sample.metrics(),
+                    }
+                )
+    return {"baseline": rev, "cpu": int(cpu), **record(run, rows)}
+
+
+def history_source(ctx: Run) -> str:
+    base = ctx.root / "crates/thala-daemon/src"
+    folder = base / "cli_m5/report"
+    draft = (folder / "evidence_draft.rs").read_text()
+    src = (folder / "finalize.rs").read_text().replace("pub(super)", "pub(crate)")
+    helpers = (
+        "egress_finding_line history_findings disclosed_lines host_protection_targets"
+    )
+    parts = [
+        extract(
+            src,
+            r"^#\[derive\(Clone, Serialize, Deserialize\)\]\n#\[serde\(deny_unknown_fields\)\]\npub\(crate\) struct RouteIsolationEvidence \{.*?^\}$",
+            "RouteIsolationEvidence",
+        ),
+        extract(src, r"^pub\(crate\) struct TrialJob \{.*?^\}$", "TrialJob"),
+        functions(src, helpers),
+    ]
+    if "fn clean_routes(" in draft:
+        parts.append(functions(draft, "clean_route clean_routes"))
+    else:
+        parts.append(functions(draft, "last_probe clean_route"))
+        parts.append("""fn clean_routes(jobs:&[TrialJob],probes:&[IsolationProbeRecord])->Vec<RouteIsolationEvidence>{
+            jobs.iter().filter_map(|job| clean_route(job,probes)).collect()
+        }""")
+    if "fn report_history(" in src:
+        parts.extend(
+            [
+                functions(src, "report_history"),
+                extract(
+                    src,
+                    r"^#\[derive\(Default\)\]\npub\(in crate::cli_m5\) struct DistinctLines[^\n]*\n\nimpl DistinctLines \{.*?^\}$",
+                    "DistinctLines",
+                ),
+                extract(
+                    (base / "trial_sampler.rs").read_text(),
+                    r"^pub\(crate\) struct EgressHistory<'a>[^\n]*\n\nimpl<'a> EgressHistory<'a> \{.*?^\}$",
+                    "EgressHistory",
+                ),
+                """
+            fn findings(rows:&[EgressVerdictRecord],jobs:&[TrialJob])->Vec<(Option<String>,Vec<String>)>{
+                let history=EgressHistory::new(rows);
+                let mut out=Vec::new();
+                for j in jobs{
+                    out.push(history_findings(j.job.job.as_ref(),history.records(Some(&j.job))));
+                }
+                out.push(history_findings("container",&history.container(0,1800000000)));
+                out
+            }""",
+            ]
+        )
+    else:
+        parts.extend(
+            [
+                functions(src, "job_history_records container_history_records"),
+                """
+        fn report_history(db:&Connection,_:&[TrialJob],_:u64,_:u64)->Result<Vec<EgressVerdictRecord>,StoreError>{
+            facts::load_egress_verdicts(db,None)
+        }
+        fn findings(rows:&[EgressVerdictRecord],jobs:&[TrialJob])->Vec<(Option<String>,Vec<String>)>{
+            let mut out=Vec::new();
+            for j in jobs{
+                out.push(history_findings(j.job.job.as_ref(),&job_history_records(rows,&j.job)));
+            }
+            out.push(history_findings("container",&container_history_records(rows,0,1800000000)));
+            out
+        }""",
+            ]
+        )
+    return (
+        "\n".join(parts)
+        .replace("pub(in crate::cli_m5)", "pub(crate)")
+        .replace("pub(super)", "pub(crate)")
+    )
+
+
+def history(run: Run) -> dict:
+    before, rev = baseline(run)
+    tools = [
+        (label, ctx, compile_probe(ctx, "history", support=history_source(ctx)))
+        for label, ctx in (("baseline", before), ("candidate", run))
+    ]
+    init = example(run)
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    for kind in (256, 2048, 8192, 16384, *COUNTS):
+        if isinstance(kind, int):
+            params = ("probes", str(kind))
+            key = f"probes-{kind}"
+        else:
+            root = run.work / kind
+            run.run(init, "prepare-jobs", root, "20", "60", "30", "claude")
+            fill(root / "db", kind, COUNTS[kind][0])
+            params = (root / "db",)
+            key = kind
+        expected = None
+        for trial in range(6):
+            for label, ctx, tool in tools[::-1] if trial % 2 else tools:
+                sample = ctx.run("taskset", "-c", cpu, tool, *params)
+                sha = digest(sample.stdout)
+                if expected is None:
+                    expected = sha
+                check(sha == expected, "歷史記錄的阻擋原因、揭露或順序不同")
+                count, outputs, t = map(int, sample.stderr.read_text().split())
+                with sample.stdout.open("rb") as stream:
+                    check(
+                        (stream.read(6) == b"error:") == (key == "bad"), "錯誤輸出不符"
+                    )
+                if isinstance(kind, int):
+                    check(
+                        count == kind * 2 + 2 * ((kind + 52) // 53)
+                        and outputs == kind - (kind + 52) // 53,
+                        "乾淨路線的探針結果不符",
+                    )
+                else:
+                    check(
+                        outputs == (0 if key == "bad" else 21),
+                        "歷史每個 job 或容器的結果數不符",
+                    )
+                rows.append(
+                    {
+                        "workload": key,
+                        "version": label,
+                        "round": trial + 1,
+                        "ns": t,
+                        "records": count,
+                        "outputs": outputs,
+                        "sha256": sha,
+                        **sample.metrics(),
+                    }
+                )
+    return {"baseline": rev, "cpu": int(cpu), **record(run, rows)}

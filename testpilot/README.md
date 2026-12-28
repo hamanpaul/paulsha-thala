@@ -10,7 +10,7 @@ tp="$PWD/target/testpilot/venv/bin/testpilot"
 out="$PWD/target/testpilot"
 "$tp" --root "$out" list-plugins
 "$tp" --root "$out" list-cases thala
-"$tp" --root "$out" ./testpilot --case gate-domain-deps --repeat 2
+"$tp" --root "$out" run thala --case gate-domain-deps --repeat 2
 ```
 
 安裝腳本驗證官方 wheel 的 SHA-256，在 `target/testpilot/venv` 安裝本次建出的 plugin wheel，離開 checkout 驗證案例探索、重複執行、錯誤分類和逾時。以路徑 `./testpilot` 執行時會讀取目前 checkout 的 plugin。從已安裝的 wheel 執行可用 `"$tp" --root "$out" run thala --case gate-fmt`。換了程式或案例後，重新建 wheel 再執行。
@@ -33,15 +33,29 @@ out="$PWD/target/testpilot"
 | 認領、觀測與空白資料庫 | `measure-snapshot-facts`、`measure-snapshot-open` |
 | 下一步、審查、Git 和 doctor | `measure-derive`、`measure-compare`、`measure-git`、`measure-doctor` |
 | spec 輸入、skill、ship candidate 及訂閱額度 | `probe-spec-inputs`、`probe-skill-lookup`、`probe-ship-paths`、`probe-subscription-quota` |
+| job、candidate 來源及待派工結果 | `measure-job-lookup`、`measure-candidate-stage`、`compare-pending-ready` |
+| job 與帳本、預留及 merge queue | `compare-job-rows`、`compare-reservations`、`compare-merge-queue` |
+| provider 冷卻與 gate 失敗記錄 | `compare-provider-deadlines`、`compare-gate-findings`、`compare-gate-streams` |
+| doctor、隔離證據與歷史報表 | `test-isolation`、`measure-doctor-merge`、`compare-doctor-cycle`、`compare-report-history` |
+| 解析 Dockerfile 中的 npm 相依套件與驗證安裝 | `check-harness-dependencies`、`test-locked-install` |
+| 整合測試用的七個執行檔 | `measure-test-binaries` |
 
 ```bash
-"$tp" --root "$out" ./testpilot --case gate-test
-"$tp" --root "$out" ./testpilot --case measure-egress-dense --case measure-egress-evidence
-"$tp" --root "$out" ./testpilot --case measure-snapshot-tick --repeat 3
-"$tp" --root "$out" ./testpilot --case release-native
+"$tp" --root "$out" run thala --case gate-test
+"$tp" --root "$out" run thala --case measure-egress-dense --case measure-egress-evidence
+"$tp" --root "$out" run thala --case measure-snapshot-tick --repeat 3
+"$tp" --root "$out" run thala --case release-native
 ```
 
 Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Linux 在其他架構需提供 Cargo 的 linker、runner、CC 和 AR。傳輸包案例另需 GNU tar 與支援對應指令集的 xz。原本的忽略條件、錯誤和時間限制照常生效。每個案例只嘗試一次，失敗留在當輪紀錄。
+
+### SQLite、告警與歷史報表
+
+- `compare-doctor-cycle` 使用六組外連記錄，包含一百萬筆正常記錄、稀疏告警、重複告警與最後一筆資料損壞。原版、只換讀取路徑、兩部分都更新的版本依六種次序交錯執行。三者的 `daemon-doctor.json` 必須逐位元組相同。`samples.json` 中的 `read_ns` 是衍生告警的時間，`ns` 還包含合併與寫檔。
+- `compare-report-history` 重用相同資料，另核對 256 至 16,384 個 job 的隔離探針。`compare-merge-queue` 比對 8,192 組查詢，包含無效文字、負序號與 SQLite 型別錯誤。10 萬列的首筆查詢比較整個行程，較小資料集比較執行緒 CPU 時間。
+- `compare-provider-deadlines` 和 `compare-reservations` 各比對 4,096 組，包括錯誤內容和順序。`compare-gate-streams` 使用合成文字，核對每次讀取後的遮蔽狀態。`compare-gate-findings` 再從 stdout、stderr 檔案核對結果。
+- `measure-test-binaries` 使用目前工作區的 Cargo 測試建置清單。只計整合測試實際使用的七個執行檔。兩版要分別指定各自的 checkout 與建置目錄。
+- `check-harness-dependencies` 需要 npm 和網路。在獨立的暫存目錄為 Linux x64 及 arm64 解析 real-harness 的相依版本，停用安裝腳本。為了讓 npm 依指定架構處理平台套件，僅在預檢的暫存清單使用 `optionalDependencies`，再逐一要求 Dockerfile 指定的套件都出現在鎖定檔且符合指定平台。完整安裝驗收仍由 `test-locked-install` 執行。
 
 ## 判讀與比較
 
@@ -63,9 +77,9 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 預設用本機 Git 的 `c3e5bb0b1bef2f79de677d3847c54babdca30ef8`。指定其他基準時將 `THALA_TESTPILOT_BASE` 設成完整的 40 位 commit SHA。兩個版本各有測試目錄、Cargo target 和暫存 HOME。基準版從本機複製到暫存目錄，量測範例以候選版的同一份程式碼執行。執行前請確認本機已有該 commit。
 
 ```bash
-"$tp" --root "$out" ./testpilot --case compare-release-native
-"$tp" --root "$out" ./testpilot --case compare-egress-dense --case compare-egress-evidence
-"$tp" --root "$out" ./testpilot --case compare-test-inventory
+"$tp" --root "$out" run thala --case compare-release-native
+"$tp" --root "$out" run thala --case compare-egress-dense --case compare-egress-evidence
+"$tp" --root "$out" run thala --case compare-test-inventory
 ```
 
 - 對照外連、tick、Git、doctor 或下一步時，將案例名稱的 `measure-` 改成 `compare-`。另有 `compare-release-native` 與 `compare-release-x86-64`。先跑基準，接著跑候選。輸出摘要或契約欄位不一致時保留兩邊的 `pair.json` 資料並回報失敗。各項倍率為基準值除以候選值。
@@ -109,9 +123,9 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生報告的 `--root` 請放在 repo 外或忽略的 `target/` 下。建置正式映像時，`THALA_AGY_FILE` 可指定 agy 程式，預設從 PATH 查找。建置過程沿用 repo 既有的 Docker 入口和相依套件來源。
 
 ```bash
-"$tp" --root "$out" ./testpilot --case build-image-ci-release --case build-image-ci-test --case build-image-prod
-"$tp" --root "$out" ./testpilot --case docker-images --case docker-wp9
-"$tp" --root "$out" ./testpilot --case root-ci --case root-layout --case root-rc --case root-more
+"$tp" --root "$out" run thala --case build-image-ci-release --case build-image-ci-test --case build-image-prod
+"$tp" --root "$out" run thala --case docker-images --case docker-wp9
+"$tp" --root "$out" run thala --case root-ci --case root-layout --case root-rc --case root-more
 ```
 
 - 依 Git 來源樹產生三個本機標籤。已有同一標籤時，驗證來源、類型與七個檔案並回報 `built: false`。首次建置 prod 時也驗證替換安裝程式的來源與 SHA-256。映像會保留供後續測試使用。
@@ -137,8 +151,8 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 建立開機環境的案例只需執行一次。使用新的 `THALA_TESTPILOT_TARGET` 可從頭建置。量測時保留相同 target。從 ARM64 Linux 執行 IPv4 和 IPv6 案例需要 KVM、Docker、tar 和 mke2fs。
 
 ```bash
-"$tp" --root "$out" ./testpilot --case prepare-arm-guest
-"$tp" --root "$out" ./testpilot --case test-ipv4 --case test-ipv6
+"$tp" --root "$out" run thala --case prepare-arm-guest
+"$tp" --root "$out" run thala --case test-ipv4 --case test-ipv6
 ```
 
 - `prepare-arm-guest` 使用 repo 的 Ubuntu 版本、映像摘要、快照和 ci-release 的憑證鏈，從 [Dockerfile](thala_testpilot/probes/arm.Dockerfile) 建置來賓磁碟與 QEMU。可透過 `THALA_TESTPILOT_ARM_DISK_IMAGE` 和 `THALA_TESTPILOT_ARM_QEMU_IMAGE` 指定現有的建置映像與工具映像。可改用含有 kernel、initrd 和 check.ext4 的 `THALA_TESTPILOT_ARM_BOOT`。來賓以 [arm-init.sh](thala_testpilot/probes/arm-init.sh) 啟動。

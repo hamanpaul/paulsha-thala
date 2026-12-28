@@ -117,7 +117,8 @@ def _compile_probe(run: Run, name: str, support: str) -> Path:
         probe.write_text(source)
     crates = set(
         re.findall(
-            r"\b(thala_\w+|serde_json|rusqlite|libc|sha2|tempfile|rustix)::", source
+            r"\b(thala_\w+|serde_json|serde|rusqlite|libc|memchr|sha2|tempfile|rustix)::",
+            source,
         )
     )
     packages = sorted(c.replace("_", "-") for c in crates if c.startswith("thala_"))
@@ -131,6 +132,8 @@ def _compile_probe(run: Run, name: str, support: str) -> Path:
     ]
     for package in packages:
         args.extend(("-p", package))
+    if name in {"gate_streams", "gate_findings"}:
+        args.extend(("-p", "thala-daemon"))
     if name in {"raw_usage", "snapshot_encoding"}:
         args.extend(("-p", "thala-store"))
     if "rustix" in crates:

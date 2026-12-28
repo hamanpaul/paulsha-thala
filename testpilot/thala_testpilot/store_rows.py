@@ -1,0 +1,314 @@
+"""在兩版間比較 job、帳本、預留和 merge queue，保留讀取時的錯誤及列順序。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+from contextlib import closing
+
+from .build import PROBES, compile_probe, digest
+from .compare import baseline
+from .domain import functions
+from .process import Run, check
+from .timings import build_pair, record
+
+
+def job_rows(run: Run) -> dict:
+    before, rev = baseline(run)
+    tools = build_pair(run, before, "job_rows")
+    cpu = str(min(os.sched_getaffinity(0)))
+    sizes = [
+        ("job", 16, 7500),
+        ("job", 4000, 40),
+        ("ledger", 50, 3500),
+        ("ledger", 8000, 48),
+    ]
+    ready = [
+        (18, 3, 3, 500),
+        (12000, 1, 1, 3),
+        (40000, 250, 1, 1),
+        (5000, 100, 50, 6),
+        (400000, 250, 1, 1),
+    ]
+    rows = []
+
+    def compare(name, args, loops, count):
+        hashes = []
+        for version, ctx, tool in tools:
+            result = ctx.run(tool, *args("0"), cwd=run.work)
+            with result.stdout.open("rb") as stream:
+                check(sum(1 for line in stream) == count, "job 或帳本列數不符")
+            hashes.append(digest(result.stdout))
+        check(hashes[0] == hashes[1], "job、帳本內容或順序不符")
+        for trial in range(5):
+            for label, ctx, tool in tools[::-1] if trial % 2 else tools:
+                sample = ctx.run(
+                    "taskset", "-c", cpu, tool, *args(str(loops)), cwd=run.work
+                )
+                rows.append(
+                    {
+                        "workload": name,
+                        "round": trial + 1,
+                        "version": label,
+                        "ns": int(sample.text()),
+                        "iterations": loops,
+                        "sha256": hashes[0],
+                        **sample.metrics(),
+                    }
+                )
+
+    for mode, n, loops in sizes:
+        compare(f"{mode}-{n}", lambda reps, m=mode, n=n: (m, str(n), reps), loops, n)
+    for n, claims, per, loops in ready:
+        params = tuple(map(str, (n, claims, per)))
+        before.run(tools[0][2], "seed", *params, cwd=run.work)
+        compare(
+            f"ready-{n}-{claims}-{per}",
+            lambda reps, p=params: (reps, *p),
+            loops,
+            claims * per,
+        )
+    return {
+        "baseline": rev,
+        "cpu": int(cpu),
+        "checks": len(sizes) + len(ready),
+        **record(run, rows),
+    }
+
+
+def merge_queue(run: Run) -> dict:
+    before, rev = baseline(run)
+    src = "crates/thala-store/src/merge_queue.rs"
+    support = "mod facts {use std::borrow::Cow;use rusqlite::Row;\n"
+    support += (
+        functions(
+            (run.root / "crates/thala-store/src/facts.rs").read_text(), "text_column"
+        )
+        + "\n}\n"
+    )
+    support += functions((before.root / src).read_text(), "load") + "\n"
+    support += functions((run.root / src).read_text(), "load_through") + "\n"
+    support += (PROBES / "cpu.rs").read_text()
+    tool = compile_probe(run, "merge_queue", support=support)
+    checks = int(run.run(tool).text())
+    rows = []
+    for n in (0, 1, 128, 32768, 100000):
+        path = run.work / f"queue-{n}.db"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(
+                "CREATE TABLE merge_queue(repo,target_branch,claim_id,ready_seq)"
+            )
+            db.execute(
+                "CREATE INDEX queue_sequence ON merge_queue(repo,target_branch,ready_seq)"
+            )
+            extra = "a" * (512 if n >= 100000 else 40)
+            db.executemany(
+                "INSERT INTO merge_queue VALUES ('r','b',?,?)",
+                ((f"{i:06}{extra}", i) for i in range(n)),
+            )
+        if n == 100000:
+            for mode in ("before", "after"):
+                sample = run.run(tool, path, str(n), mode)
+                check(sample.text().strip() == f"{n} true", "merge queue 首項位置不符")
+                rows.append(
+                    {
+                        "workload": f"head-{n}",
+                        "version": "baseline" if mode == "before" else "candidate",
+                        "ns": sample.elapsed_ns,
+                        **sample.metrics(),
+                    }
+                )
+        else:
+            sample = run.run(tool, path, str(n))
+            for line in sample.text().splitlines():
+                label, old, new = line.split()
+                for version, t in (("baseline", old), ("candidate", new)):
+                    rows.append({"workload": label, "version": version, "ns": int(t)})
+    return {"baseline": rev, "checks": checks, **record(run, rows)}
+
+
+def reservations(run: Run) -> dict:
+    before, rev = baseline(run)
+    tools = build_pair(run, before, "reservations")
+    left, right = (ctx.run(tool) for _, ctx, tool in tools)
+    check(digest(left.stdout) == digest(right.stdout), "預留判斷或錯誤結果不同")
+    lines = left.text().splitlines()
+    errors = sum(" error=" in line for line in lines)
+    check(0 < errors < len(lines), "預留組合須同時覆蓋成功與資料損壞")
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    for n, subs, budgets, repeats, mode in RESERVATIONS:
+        key = f"{mode}-{n}-{subs}-{budgets}-{repeats}"
+        path = run.work / (key + ".db")
+        with closing(sqlite3.connect(path)) as db, db:
+            seed_reservations(db, n, subs, budgets, repeats, mode)
+        expected = None
+        for trial in range(4):
+            for label, ctx, tool in tools[::-1] if trial % 2 else tools:
+                sample = ctx.run("taskset", "-c", cpu, tool, path)
+                elapsed, out = sample.stdout.read_bytes().split(b"\n", 1)
+                if expected is None:
+                    check(bool(json.loads(out)), "預留查詢回傳空值")
+                    expected = out
+                check(expected == out, "預留、用量及順序不符")
+                if trial:
+                    rows.append(
+                        {
+                            "workload": key,
+                            "version": label,
+                            "round": trial,
+                            "ns": int(elapsed),
+                            "sha256": hashlib.sha256(out).hexdigest(),
+                            **sample.metrics(),
+                        }
+                    )
+    return {
+        "baseline": rev,
+        "checks": len(lines),
+        "errors": errors,
+        "cpu": int(cpu),
+        **record(run, rows),
+    }
+
+
+RESERVATIONS = [
+    (12, 8, 1, 2, "settled"),
+    (16384, 0, 1, 2, "settled"),
+    (6144, 6144, 1, 2, "settled"),
+    (8192, 8192, 1, 1, "open"),
+    (16384, 0, 1, 1, "open"),
+    (49152, 0, 1, 4, "settled"),
+    (12288, 0, 128, 1, "open"),
+    (8192, 0, 1, 2, "hold"),
+]
+
+
+def seed_reservations(c, n, subs, budgets, repeats, mode):
+    c.executescript((PROBES / "reservations.sql").read_text())
+    c.executemany(
+        "INSERT INTO budgets VALUES(?,?,?,?)",
+        ((str(i), "claim", None, 300000) for i in range(budgets)),
+    )
+    if mode != "hold":
+        c.executemany(
+            "INSERT INTO jobs VALUES(?,1,?,?,?)",
+            (
+                (f"job-{i}", "launched" if i % 7 else "terminal", "c", i % 150)
+                for i in range(n)
+            ),
+        )
+        c.executemany(
+            "INSERT INTO job_result_clock VALUES(?,1,?)",
+            ((f"job-{i}", i % 150 + 10) for i in range(n)),
+        )
+        c.executemany(
+            "INSERT INTO job_results VALUES(?,1)",
+            ((f"job-{i}",) for i in range(0, n, 5)),
+        )
+        c.executemany(
+            "INSERT INTO subscription_reservations VALUES(?,1,?,?,?)",
+            (
+                (f"job-{i}", "q" + str(i % 8), f"r-{i}", i if i % 5 else None)
+                for i in range(subs)
+            ),
+        )
+
+        def ledger():
+            for i in range(n):
+                for j in range(repeats):
+                    kind = (
+                        "reserve"
+                        if j == 0
+                        else "release"
+                        if j == repeats - 1
+                        else "settle"
+                        if j == 1
+                        else "usage"
+                    )
+                    yield (
+                        f"e-{i}-{j}",
+                        str(i % budgets),
+                        f"r-{i}",
+                        kind,
+                        3 if j == 0 else 1,
+                        f"job-{i}",
+                        1,
+                        i * repeats + j,
+                    )
+
+        c.executemany("INSERT INTO budget_ledger VALUES(?,?,?,?,?,?,?,?)", ledger())
+    else:
+        c.executemany(
+            "INSERT INTO budget_holds VALUES('0',?,'hold',10,?)",
+            ((f"hold:{i}", i) for i in range(n)),
+        )
+
+
+def deadlines(run: Run) -> dict:
+    before, rev = baseline(run)
+    tools = []
+    for label, ctx in (("baseline", before), ("candidate", run)):
+        src = (ctx.root / "crates/thala-daemon/src/harvest/throttle.rs").read_text()
+        names = "throttle_observed_by derive_throttle_state provider_throttle_deadlines provider_throttle_deadlines_in provider_successes classified_provider"
+        if "fn derive_sorted_throttle_state(" in src:
+            names += " derive_sorted_throttle_state"
+        code = "\n".join(
+            line
+            for line in src.splitlines()
+            if line.startswith(
+                ("const RETRY_AFTER_CAP_SECS:", "const THROTTLE_CLOCK_SKEW_SECS:")
+            )
+        )
+        tools.append(
+            (
+                label,
+                ctx,
+                compile_probe(
+                    ctx,
+                    "provider_deadlines",
+                    support=code + "\n" + functions(src, names),
+                ),
+            )
+        )
+    a, b = (ctx.run(tool) for _, ctx, tool in tools)
+    check(digest(a.stdout) == digest(b.stdout), "provider 退避期限或錯誤內容不符")
+    checks = a.text().splitlines()
+    errors = sum(" Err(" in line for line in checks)
+    rows = []
+    cpu = str(min(os.sched_getaffinity(0)))
+    for n, size, successes in [
+        (8, 24, 4),
+        (16384, 24, 2048),
+        (262144, 24, 0),
+        (32768, 2048, 0),
+        (16384, 24, 30000),
+    ]:
+        key = f"events-{n}-bytes-{size}-completed-{successes}"
+        params = (str(n), str(size), str(successes), run.work / (key + ".db"))
+        before.run(tools[0][2], "seed", *params)
+        expected = None
+        for trial in range(8):
+            for label, ctx, tool in tools[::-1] if trial % 2 else tools:
+                sample = ctx.run("taskset", "-c", cpu, tool, "read", *params)
+                if expected is None:
+                    expected = sample.text()
+                check(expected and sample.text() == expected, "provider 期限不一致")
+                if trial:
+                    rows.append(
+                        {
+                            "workload": key,
+                            "round": trial,
+                            "version": label,
+                            "ns": int(sample.stderr.read_text()),
+                            **sample.metrics(),
+                        }
+                    )
+    return {
+        "baseline": rev,
+        "cpu": int(cpu),
+        "checks": len(checks),
+        "errors": errors,
+        **record(run, rows),
+    }

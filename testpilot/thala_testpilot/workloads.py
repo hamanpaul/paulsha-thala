@@ -8,10 +8,12 @@ from .build import probe_case
 from .ci import policy, python_checks, source_tree_contract, t0, workspace
 from .closures import closures
 from .compare import compare
-from .containers import build_image, container_suite
+from .containers import build_image, container_suite, harness_dependencies
 from .distribution import distribution
+from .doctor import doctor_cycle, history
 from .domain import daemon_pair, domain, order_pair, snapshot_encoding
 from .footprint import memory
+from .gate_findings import gate_findings, gate_streams
 from .inventory import summary
 from .measure import egress, measure, snapshot
 from .models import model_queries
@@ -20,10 +22,11 @@ from .process import Run, check
 from .profiles import profiles
 from .randomized import randomized
 from .raw_usage import raw_usage
-from .release import bundle, inspect_bins, symbol_sizes
+from .release import bundle, inspect_bins, symbol_sizes, test_binaries
 from .report import report
 from .root import root_suite
 from .shadow import shadow
+from .store_rows import deadlines, job_rows, merge_queue, reservations
 from .tables import tables
 from .timings import (
     job_windows,
@@ -87,6 +90,15 @@ actions = {
     "symbols": symbol_sizes,
     "ship-paths": ship_paths,
     "domain": domain,
+    "doctor-cycle": doctor_cycle,
+    "history": history,
+    "job-rows": job_rows,
+    "merge-queue": merge_queue,
+    "reservations": reservations,
+    "provider-deadlines": deadlines,
+    "gate-findings": gate_findings,
+    "gate-streams": gate_streams,
+    "harness-dependencies": harness_dependencies,
     "mappings": memory,
     "shadow": shadow,
     "ledger-store": ledger_store,
@@ -122,6 +134,7 @@ actions = {
     "subscriptions": subscriptions,
     "compare": compare,
     "release": inspect_bins,
+    "test-binaries": test_binaries,
     "archive": bundle,
     "measure": measure,
     "egress": egress,

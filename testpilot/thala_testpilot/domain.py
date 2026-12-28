@@ -30,6 +30,8 @@ FUNCTIONS = {
         "budget": "apply_amount balance_for_entries",
     },
     "running_jobs": {"next_step": "running_job_for_stage"},
+    "job_lookup": {"next_step": "job_lookup jobs_by_reference"},
+    "candidate_stage": {"next_step": "candidate_stage_lookup id_lookup"},
 }
 
 
@@ -52,6 +54,11 @@ def functions(source: str, names: str) -> str:
 
 
 def domain(run: Run, name: str) -> dict:
+    if name == "doctor_merge":
+        source = (run.root / "crates/thala-daemon/src/bin/thala-daemon.rs").read_text()
+        return probe(
+            run, name, functions(source, "merge_store_doctor_entries"), clock="wall"
+        )
     check(name in FUNCTIONS, "沒有這組領域量測")
     folder = run.root / "crates/thala-domain/src"
     code = "\n".join(
@@ -199,8 +206,24 @@ def sample_windows(run: Run) -> str:
     )
 
 
+def pending_ready(run: Run) -> str:
+    src = (run.root / "crates/thala-domain/src/job.rs").read_text()
+    code = "use thala_domain::{job::*,ids::StageId};use std::collections::{BTreeMap,BTreeSet};\n"
+    names = "reconcile_pending_ready ready_action_same_binding"
+    if "fn ready_actions_by_stage(" in src:
+        code += extract(src, r"^struct ReadyActions<.*?^\}$", "ReadyActions") + "\n"
+        names += " ready_actions_by_stage"
+    else:
+        names += " duplicate_ready_stage_conflicts deduplicate_ready_actions"
+    return code + functions(src, names)
+
+
 def order_pair(run: Run, name: str) -> dict:
-    sources = {"sample_windows": sample_windows, "review_order": review_order}
+    sources = {
+        "sample_windows": sample_windows,
+        "review_order": review_order,
+        "pending_ready": pending_ready,
+    }
     check(name in sources, "未知的順序比對")
     before, rev = baseline(run)
     code = "\n".join(

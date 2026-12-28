@@ -1,0 +1,17 @@
+id: compare-pending-ready
+name: 比對派工前各 stage 的保留、取代、等待和派工結果
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - order-pair
+  - pending_ready
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 8192
+    workloads: 30

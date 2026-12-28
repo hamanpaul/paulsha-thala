@@ -1,0 +1,17 @@
+id: compare-job-rows
+name: 比對 job、帳本和可派工的 job 順序及內容
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - job-rows
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 9
+    samples: 90
+    workloads: 9

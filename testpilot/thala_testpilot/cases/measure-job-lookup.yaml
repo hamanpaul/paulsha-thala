@@ -1,0 +1,17 @@
+id: measure-job-lookup
+name: 核對有無 stage 篩選時的第一個 job、attempt 及相同參照
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - domain
+  - job_lookup
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 327680
+    workloads: 27

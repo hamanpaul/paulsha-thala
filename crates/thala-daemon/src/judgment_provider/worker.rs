@@ -314,15 +314,12 @@ pub(crate) fn worker_tick(
     ));
     // 只有整批呼叫紀錄通過驗證、且不會回寫逾期輸入時才有可重用的版本。
     let checked_version = pending.values().next().map(|(version, _)| *version);
-    let mut candidates = Vec::new();
-
-    // 只保留各路由最早的輸入。其他決策點不可擋住該路由，後續列也必須通過驗證。
-    for (&point, provider_id) in &table.routes {
+    // 每條路由只回傳最早一筆。選出最小鍵仍會走完全部路由，保留驗證和診斷順序。
+    let candidates = table.routes.iter().filter_map(|(&point, provider_id)| {
         // 上次核對之後只有讀取。若另一連線提交過，仍照常重新驗證整批。
         if let Some((version, input)) = pending.remove(&point) {
             if input_version(connection) == Some(version) {
-                candidates.push((input, (point, provider_id.clone())));
-                continue;
+                return Some((input, point, provider_id));
             }
         }
         let mut first = None;
@@ -342,17 +339,17 @@ pub(crate) fn worker_tick(
                 thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
                 "無法讀取未收斂的判斷輸入",
             ));
-        } else if let Some(input) = first {
-            candidates.push((input, (point, provider_id.clone())));
+            return None;
         }
-    }
-    candidates
-        .sort_by_key(|(input, (point, provider))| (input.recorded_seq, *point, provider.clone()));
-    let Some((input, (point, provider_id))) = candidates.into_iter().next() else {
+        first.map(|input| (input, point, provider_id))
+    });
+    let Some((input, point, provider_id)) =
+        candidates.min_by_key(|(input, point, provider)| (input.recorded_seq, *point, *provider))
+    else {
         return doctors;
     };
 
-    let Ok(matching_calls) = calls_for_input(connection, &input.id, &provider_id, checked_version)
+    let Ok(matching_calls) = calls_for_input(connection, &input.id, provider_id, checked_version)
     else {
         doctors.push(worker_doctor(
             thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
@@ -362,26 +359,24 @@ pub(crate) fn worker_tick(
     };
     let route = table.route(point);
     let route = match route {
-        Ok(_) if state.calls.is_disabled(&provider_id) => {
+        Ok(_) if state.calls.is_disabled(provider_id) => {
             Err(JudgmentCallDeferralReason::ProviderNotRegistered)
         }
         other => other,
     };
     let route_callable = route.is_ok();
-    let (usage_calls, usage_cost) = match thala_store::facts::judgment_provider_usage(
-        connection,
-        &provider_id,
-        env.now_unix_ms,
-    ) {
-        Ok(usage) => usage,
-        Err(_) => {
-            doctors.push(worker_doctor(
-                thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
-                "無法讀取判斷提供者用量",
-            ));
-            return doctors;
-        }
-    };
+    let (usage_calls, usage_cost) =
+        match thala_store::facts::judgment_provider_usage(connection, provider_id, env.now_unix_ms)
+        {
+            Ok(usage) => usage,
+            Err(_) => {
+                doctors.push(worker_doctor(
+                    thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+                    "無法讀取判斷提供者用量",
+                ));
+                return doctors;
+            }
+        };
     let decision = next_step_for_input(
         &input,
         route,
@@ -403,7 +398,7 @@ pub(crate) fn worker_tick(
         }
         WorkerStep::WriteExpired { deferral } => {
             // 無已註冊 provider 時用佔位身分收尾，輸入不會永久 pending。
-            let record = &expiry_record(table, &provider_id);
+            let record = &expiry_record(table, provider_id);
             let now = env.now_unix_ms;
             let mut call =
                 terminal_call(record, &input.id, JudgmentCallOutcomeKind::Expired, 0, now);
@@ -449,13 +444,13 @@ pub(crate) fn worker_tick(
             }
         }
         WorkerStep::Call { attempt, body } => {
-            let Some(port) = table.ports.get(&provider_id).cloned() else {
+            let Some(port) = table.ports.get(provider_id).cloned() else {
                 state
                     .backoff
                     .record_deferral(&input.id, JudgmentCallDeferralReason::ProviderNotRegistered);
                 return doctors;
             };
-            let Some(record) = table.records.get(&provider_id) else {
+            let Some(record) = table.records.get(provider_id) else {
                 state
                     .backoff
                     .record_deferral(&input.id, JudgmentCallDeferralReason::ProviderNotRegistered);
@@ -512,7 +507,7 @@ pub(crate) fn worker_tick(
                     let peer_unresolved = refusal == JudgmentProxyRefusalReason::PeerUnresolved;
                     let (doctor, _) = state.backoff.record_proxy_refused(
                         &input.id,
-                        &provider_id,
+                        provider_id,
                         env.now_unix_ms / 1_000,
                         peer_unresolved,
                     );
@@ -529,7 +524,7 @@ pub(crate) fn worker_tick(
                     call.proxy_event = None;
                     if call.local_addr.is_some() {
                         doctors.push(doctor(
-                            &provider_id,
+                            provider_id,
                             "判斷回覆已解析為 Answer，但找不到唯一可用的 proxy 事件（事件缺失、符合事件不唯一或讀取失敗）；已記為 malformed_reply",
                         ));
                     }
@@ -539,7 +534,7 @@ pub(crate) fn worker_tick(
             state.backoff.clear_deferral(&input.id);
             state.backoff.record_failure(
                 &input.id,
-                &provider_id,
+                provider_id,
                 env.now_unix_ms / 1_000,
                 call.outcome,
                 call.http_status,

@@ -948,6 +948,10 @@ fn status_after_watermark(
             Err(_) => return MonitorReply::Error(MonitorError::Malformed),
         }
     }
+    // 清單已略過損壞的 view，只讀本次要回傳的 claim。各項解碼失敗仍回報 Malformed。
+    if facts::load_status_answers(connection, &mut claim_statuses).is_err() {
+        return MonitorReply::Error(MonitorError::Malformed);
+    }
     let runtime = match runtime_status_view(connection) {
         Ok(runtime) => runtime,
         Err(_) => return MonitorReply::Error(MonitorError::Malformed),
@@ -972,18 +976,6 @@ fn claim_status(
         _ => {}
     })?;
     let launch_refusals = facts::load_launch_refusals(connection, &view.claim)?;
-    let pending_answers = u32::try_from(facts::count_pending_answer_requests(
-        connection,
-        &view.claim,
-    )?)
-    .map_err(|_| thala_store::connection::StoreError::InvalidData("回答要求數量超出範圍".into()))?;
-    let mut outcomes = connection.prepare_cached(
-        "SELECT outcome FROM answer_requests WHERE claim_id = ?1 AND outcome IS NOT NULL
-         ORDER BY requested_seq DESC, request_id DESC",
-    )?;
-    let recent_answer_outcomes = outcomes
-        .query_map([view.claim.as_ref()], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
     let lane = facts::load_claim_lane(connection, &view.claim)?;
     let (kind, payload, closure_unix): (Option<String>, Option<String>, Option<u64>) = connection
         .prepare_cached(
@@ -1020,8 +1012,8 @@ fn claim_status(
         running_jobs,
         pending_launch,
         launch_refusals,
-        pending_answers,
-        recent_answer_outcomes,
+        pending_answers: 0,
+        recent_answer_outcomes: Vec::new(),
         fallback: None,
         cost: None,
         lane,
@@ -1587,6 +1579,100 @@ mod tests {
                 MonitorReply::Error(super::MonitorError::Malformed)
             );
         }
+    }
+
+    #[test]
+    fn status_keeps_answers_scoped_and_ordered_across_claims() {
+        let (_root, db, claim, template) = fixture();
+        let question =
+            serde_json::to_string(&Question::FinalApproval(ShipCandidateId::from("ship"))).unwrap();
+        let answer = serde_json::to_string(&AnswerRecord::Approve).unwrap();
+        // 不在清單內的 view 即使有損壞的回答也不得污染其他 claim。
+        db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        for i in 0..=513 {
+            let mut view = template.clone();
+            view.claim = ClaimId::from(format!("案'{i:03}"));
+            tx.execute(
+                "INSERT INTO derived_views VALUES (?1,?2,?3,'test',?4)",
+                rusqlite::params![
+                    view.claim.as_ref(),
+                    view.facts_seq.0,
+                    serde_json::to_string(&view).unwrap(),
+                    view.derived_unix
+                ],
+            )
+            .unwrap();
+            let id = view.claim.as_ref();
+            tx.execute(
+                "INSERT INTO answer_requests VALUES (?1,?2,?3,?4,'main_agent_cli',1,NULL,NULL)",
+                rusqlite::params![
+                    format!("q{i}"),
+                    id,
+                    question,
+                    if i == 513 { "{" } else { &answer }
+                ],
+            )
+            .unwrap();
+            if i % 3 == 0 {
+                tx.execute(
+                    "INSERT INTO answer_requests VALUES
+                     (?1,?2,'{','{','main_agent_cli',3,'applied',1),
+                     (?3,?2,'{','{','main_agent_cli',2,'unsupported',2),
+                     (?4,?2,'{','{','main_agent_cli',3,'claim_closed',3)",
+                    rusqlite::params![format!("a{i}"), id, format!("z{i}"), format!("c{i}")],
+                )
+                .unwrap();
+            }
+        }
+        tx.execute(
+            "UPDATE derived_views SET view_json='{' WHERE claim_id=?1",
+            ["案'513"],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let MonitorReply::Status(status) = super::status(&db, None) else {
+            panic!("跨 claim 的 status 查詢失敗");
+        };
+        assert_eq!(status.claims.len(), 514);
+        for item in &status.claims {
+            if item.claim == claim {
+                assert_eq!(item.pending_answers, 0);
+                assert!(item.recent_answer_outcomes.is_empty());
+                continue;
+            }
+            let index: usize = item
+                .claim
+                .as_ref()
+                .strip_prefix("案'")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_ne!(index, 513);
+            assert_eq!(item.pending_answers, 1);
+            if index % 3 == 0 {
+                assert_eq!(
+                    item.recent_answer_outcomes,
+                    ["claim_closed", "applied", "unsupported"]
+                );
+            } else {
+                assert!(item.recent_answer_outcomes.is_empty());
+            }
+        }
+        db.execute(
+            "INSERT INTO answer_requests VALUES
+             ('bad',?1,?2,'{','main_agent_cli',4,NULL,NULL)",
+            rusqlite::params!["案'512", question],
+        )
+        .unwrap();
+        assert_eq!(
+            super::status(&db, None),
+            MonitorReply::Error(super::MonitorError::Malformed)
+        );
+        assert!(matches!(
+            super::status(&db, Some(&claim)),
+            MonitorReply::Status(_)
+        ));
     }
 
     #[test]

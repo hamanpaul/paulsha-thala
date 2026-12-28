@@ -39,9 +39,9 @@ use thala_domain::merge_queue::{MergeQueue, MergeQueueEntry};
 use thala_domain::persona::Persona;
 use thala_domain::plan::Plan;
 use thala_domain::projection::{
-    AgentStatusView, ClosureCursorView, ClosureView, DerivedViewRecord, DoctorEntry, DoctorKind,
-    DoctorView, MonitorCursor, MonitorError, NotificationKind, NotificationRecord,
-    RuntimeStatusView, SkillStatusView,
+    AgentStatusView, ClaimStatusView, ClosureCursorView, ClosureView, DerivedViewRecord,
+    DoctorEntry, DoctorKind, DoctorView, MonitorCursor, MonitorError, NotificationKind,
+    NotificationRecord, RuntimeStatusView, SkillStatusView,
 };
 use thala_domain::resource::{decide_availability, AvailabilityDecision};
 use thala_domain::resource::{
@@ -2173,46 +2173,79 @@ pub fn load_pending_answer_requests(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<(String, thala_domain::decision::AnswerRequest)>, StoreError> {
-    let mut pending = Vec::new();
-    visit_pending_answer_requests(connection, claim, &mut |id, request| {
-        pending.push((id, request));
-    })?;
-    Ok(pending)
-}
-
-/// 狀態只需要數量，但仍要逐筆驗證問題、回答與來源，保留損壞時的錯誤。
-pub fn count_pending_answer_requests(
-    connection: &Connection,
-    claim: &ClaimId,
-) -> Result<usize, StoreError> {
-    let mut count = 0;
-    visit_pending_answer_requests(connection, claim, &mut |_, _| count += 1)?;
-    Ok(count)
-}
-
-fn visit_pending_answer_requests(
-    connection: &Connection,
-    claim: &ClaimId,
-    visit: &mut dyn FnMut(String, thala_domain::decision::AnswerRequest),
-) -> Result<(), StoreError> {
     let mut statement = connection.prepare_cached(
         "SELECT request_id, question_json, answer_json, origin FROM answer_requests
          WHERE claim_id = ?1 AND outcome IS NULL ORDER BY requested_seq, request_id",
     )?;
-    let mut rows = statement.query([claim.as_ref()])?;
-    while let Some(row) = rows.next()? {
-        let id = row.get(0)?;
-        let question = text_column(row, 1)?;
-        let answer = text_column(row, 2)?;
-        let origin = row.get(3)?;
-        let request = thala_domain::decision::AnswerRequest {
-            claim: claim.clone(),
-            // 與監控協定共用問題的 JSON 解碼，SQLite 仍先檢查文字欄位。
-            question: serde_json::from_slice(question.as_bytes())?,
-            answer: decode(&answer)?,
-            origin: serde_json::from_value(serde_json::Value::String(origin))?,
-        };
-        visit(id, request);
+    let pending = statement.query_and_then([claim.as_ref()], |row| pending_answer(row, claim))?;
+    pending.collect()
+}
+
+fn pending_answer(
+    row: &Row<'_>,
+    claim: &ClaimId,
+) -> Result<(String, thala_domain::decision::AnswerRequest), StoreError> {
+    let id = row.get(0)?;
+    let question = text_column(row, 1)?;
+    let answer = text_column(row, 2)?;
+    let origin = row.get(3)?;
+    let request = thala_domain::decision::AnswerRequest {
+        claim: claim.clone(),
+        // 與監控協定共用問題的 JSON 解碼，SQLite 仍先檢查文字欄位。
+        question: serde_json::from_slice(question.as_bytes())?,
+        answer: decode(&answer)?,
+        origin: serde_json::from_value(serde_json::Value::String(origin))?,
+    };
+    Ok((id, request))
+}
+
+/// 監控依 claim_id 升冪取得唯一的 view，略過損壞的 view 後順序不變。
+/// 就地填入這批 view 的待答數和回答結果，避免另存一份 claim 索引。
+pub fn load_status_answers(
+    connection: &Connection,
+    statuses: &mut [ClaimStatusView],
+) -> Result<(), StoreError> {
+    fn find<'a>(
+        group: &'a mut [ClaimStatusView],
+        claim: &str,
+    ) -> rusqlite::Result<&'a mut ClaimStatusView> {
+        let index = group
+            .binary_search_by(|view| view.claim.as_ref().cmp(claim))
+            .map_err(|_| rusqlite::Error::QueryReturnedNoRows)?;
+        Ok(&mut group[index])
+    }
+
+    // answer_requests 沒有 claim_id 索引。分批查詢並只綁定值，避免每個 claim 各掃兩次全表。
+    for group in statuses.chunks_mut(512) {
+        let keys = vec!["?"; group.len()].join(",");
+        // 尚未回答的內容仍逐列驗證，只計數，不讓排序暫存整批問題與回答。
+        let mut pending = connection.prepare_cached(&format!(
+            "SELECT request_id, question_json, answer_json, origin, claim_id FROM answer_requests
+             WHERE claim_id IN ({keys}) AND outcome IS NULL"
+        ))?;
+        let mut rows = pending.query(rusqlite::params_from_iter(
+            group.iter().map(|view| view.claim.as_ref()),
+        ))?;
+        while let Some(row) = rows.next()? {
+            let view = find(group, &text_column(row, 4)?)?;
+            pending_answer(row, &view.claim)?;
+            view.pending_answers = view
+                .pending_answers
+                .checked_add(1)
+                .ok_or_else(|| StoreError::InvalidData("回答要求數量超出範圍".into()))?;
+        }
+        let mut processed = connection.prepare_cached(&format!(
+            "SELECT claim_id, outcome FROM answer_requests
+             WHERE claim_id IN ({keys}) AND outcome IS NOT NULL
+             ORDER BY requested_seq DESC, request_id DESC"
+        ))?;
+        let mut rows = processed.query(rusqlite::params_from_iter(
+            group.iter().map(|view| view.claim.as_ref()),
+        ))?;
+        while let Some(row) = rows.next()? {
+            let view = find(group, &text_column(row, 0)?)?;
+            view.recent_answer_outcomes.push(row.get(1)?);
+        }
     }
     Ok(())
 }

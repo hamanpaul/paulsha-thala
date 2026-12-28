@@ -35,7 +35,6 @@ use thala_domain::job::{
 use thala_domain::judgment::{
     AskReason, Judgment, JudgmentOutcome, JudgmentReply, JudgmentRequest, QualificationKey,
 };
-use thala_domain::merge_queue::{MergeQueue, MergeQueueEntry};
 use thala_domain::persona::Persona;
 use thala_domain::plan::Plan;
 use thala_domain::projection::{
@@ -2986,33 +2985,8 @@ fn load_queue(
     claim: &Claim,
     snapshots: &BTreeMap<SnapshotKind, Snapshot>,
 ) -> Result<thala_domain::merge_queue::MergeQueueView, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT claim_id, ready_seq FROM merge_queue WHERE repo = ?1 AND target_branch = ?2 ORDER BY ready_seq",
-    )?;
-    let rows = statement.query_map(
-        params![claim.repo.as_ref(), claim.target_branch.as_ref()],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-    )?;
-    let entries = rows
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|(id, ready_seq)| {
-            let ready_seq = u64::try_from(ready_seq).map_err(|_| {
-                StoreError::InvalidData(format!("merge queue 序號為負值：{ready_seq}"))
-            })?;
-            Ok(MergeQueueEntry {
-                claim: ClaimId::from(id),
-                ready_seq: Seq(ready_seq),
-            })
-        })
-        .collect::<Result<Vec<_>, StoreError>>()?;
-    let queue = MergeQueue {
-        key: thala_domain::merge_queue::MergeQueueKey {
-            repo: claim.repo.clone(),
-            branch: claim.target_branch.clone(),
-        },
-        entries,
-    };
+    let key = crate::merge_queue::key_for(claim.repo.clone(), claim.target_branch.clone());
+    let queue = crate::merge_queue::load_through(connection, key, Some(&claim.id))?;
     let tip = snapshots
         .get(&SnapshotKind::GitTargetTip)
         .and_then(|snapshot| match &snapshot.body {

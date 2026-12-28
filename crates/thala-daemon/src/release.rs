@@ -394,7 +394,8 @@ pub fn restore_database(
                     |r| r.get(0),
                 )
                 .map_err(store)?;
-            let manifest: ReleaseManifestRecord = serde_json::from_str(&json).map_err(store)?;
+            let manifest: ReleaseManifestRecord =
+                serde_json::from_slice(json.as_bytes()).map_err(store)?;
             if saved.0 != manifest.schema_version {
                 return Err(invalid("backup schema differs from previous release"));
             }

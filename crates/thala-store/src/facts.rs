@@ -129,7 +129,7 @@ impl_from_json!(
     thala_domain::budget::UsageRecord,
     thala_domain::job::UidLeaseRecord,
     thala_domain::job::CredentialGrantRecord,
-    thala_domain::release::ReleaseManifestRecord,
+    thala_domain::release::PromotionStateKind,
     thala_domain::release::ReleasePromotionRecord,
     thala_domain::release::ReleaseRequestRecord,
     thala_domain::release::RefreshFreshnessRecord,
@@ -3955,6 +3955,7 @@ pub fn load_cost_view(
     })
 }
 
+// 逐列借用 JSON，先遇到內容錯誤也讀完其餘欄位，保留 SQLite 錯誤優先的順序。
 /// Load installed release manifests in install order.
 pub fn load_release_manifests(
     connection: &Connection,
@@ -3962,22 +3963,24 @@ pub fn load_release_manifests(
     let mut statement = connection.prepare(
         "SELECT manifest_json, binary_sha256 FROM release_records ORDER BY installed_seq, release_id",
     )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter()
-        .map(|(manifest_json, digest)| {
-            let manifest: thala_domain::release::ReleaseManifestRecord = decode(&manifest_json)?;
-            if manifest.binary_sha256.to_string() != digest {
+    let mut rows = statement.query([])?;
+    let mut result = Ok(Vec::new());
+    while let Some(row) = rows.next()? {
+        let json = text_column(row, 0)?;
+        let expected = text_column(row, 1)?;
+        result = result.and_then(|mut manifests| {
+            let manifest: thala_domain::release::ReleaseManifestRecord =
+                serde_json::from_slice(json.as_bytes())?;
+            if !manifest.binary_sha256.matches_hex(&expected) {
                 return Err(StoreError::InvalidData(
                     "release manifest binary_sha256 與索引欄位不一致".into(),
                 ));
             }
-            Ok(manifest)
-        })
-        .collect()
+            manifests.push(manifest);
+            Ok(manifests)
+        });
+    }
+    result
 }
 
 /// Load release requests, optionally limiting the result to requests not yet processed.
@@ -3992,22 +3995,23 @@ pub fn load_release_requests(
         "SELECT request_seq, payload_json FROM release_requests ORDER BY request_seq"
     };
     let mut statement = connection.prepare(sql)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter()
-        .map(|(request_seq, payload)| {
+    let mut rows = statement.query([])?;
+    let mut result = Ok(Vec::new());
+    while let Some(row) = rows.next()? {
+        let request_seq = row.get::<_, i64>(0)?;
+        let payload = text_column(row, 1)?;
+        result = result.and_then(|mut requests| {
             let request: thala_domain::release::ReleaseRequestRecord = decode(&payload)?;
             if sqlite_seq_from_record(request.requested_seq)? != request_seq {
                 return Err(StoreError::InvalidData(
                     "release request payload sequence 與索引欄位不一致".into(),
                 ));
             }
-            Ok(request)
-        })
-        .collect()
+            requests.push(request);
+            Ok(requests)
+        });
+    }
+    result
 }
 
 /// Load release promotion history.
@@ -4019,60 +4023,43 @@ pub fn load_release_promotions(
                 backup_path, backup_sha256, reason, requested_seq, updated_seq
          FROM release_promotions ORDER BY requested_seq, promotion_id",
     )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, i64>(9)?,
-                row.get::<_, i64>(10)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter()
-        .map(|row| {
-            let (
-                id,
-                from,
-                to,
-                approved_sha,
-                origin,
-                state,
-                backup,
-                backup_sha,
-                reason,
-                requested,
-                updated,
-            ) = row;
+    let mut rows = statement.query([])?;
+    let mut result = Ok(Vec::new());
+    while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        let from: Option<String> = row.get(1)?;
+        let to = row.get(2)?;
+        let approved_sha = text_column(row, 3)?;
+        let origin = row.get(4)?;
+        let state = text_column(row, 5)?;
+        let backup = row.get(6)?;
+        let backup_sha = optional_text_column(row, 7)?;
+        let reason = row.get(8)?;
+        let requested = row.get(9)?;
+        let updated = row.get(10)?;
+        result = result.and_then(|mut promotions| {
             let seq = |value: i64, label: &str| {
                 u64::try_from(value)
                     .map(Seq)
                     .map_err(|_| StoreError::InvalidData(format!("{label} 為負值")))
             };
-            Ok(thala_domain::release::ReleasePromotionRecord {
+            promotions.push(thala_domain::release::ReleasePromotionRecord {
                 id: thala_domain::release::PromotionId(id),
                 from: from.map(thala_domain::release::ReleaseId),
                 to: thala_domain::release::ReleaseId(to),
-                approved_sha256: serde_json::from_str(&format!("\"{approved_sha}\""))?,
+                approved_sha256: digest(&approved_sha)?,
                 origin,
-                state: serde_json::from_str(&format!("\"{state}\""))?,
+                state: decode_quoted(&state)?,
                 backup,
-                backup_sha256: backup_sha
-                    .map(|value| serde_json::from_str(&format!("\"{value}\"")))
-                    .transpose()?,
+                backup_sha256: backup_sha.as_deref().map(digest).transpose()?,
                 reason,
                 requested_seq: seq(requested, "promotion requested sequence")?,
                 updated_seq: seq(updated, "promotion updated sequence")?,
-            })
-        })
-        .collect()
+            });
+            Ok(promotions)
+        });
+    }
+    result
 }
 
 /// Healthy promotions after a freeze: (build, effective facts sequence, display unix time).
@@ -5303,6 +5290,51 @@ mod tests {
                 old.to_string()
             );
         }
+    }
+
+    #[test]
+    fn release_history_checks_later_sqlite_columns_before_reporting_json_errors() {
+        use super::{
+            load_release_manifests, load_release_promotions, load_release_requests, StoreError,
+        };
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE release_records(release_id, manifest_json, binary_sha256, installed_seq);
+             INSERT INTO release_records VALUES ('a', '{', 'bad', 1), ('b', '{}', x'ff', 2);
+             CREATE TABLE release_requests(request_seq, payload_json, processed_unix);
+             INSERT INTO release_requests VALUES (1, '{', NULL), (2, x'ff', 1);
+             CREATE TABLE release_promotions(promotion_id, from_release, to_release,
+                approved_sha256, origin, state, backup_path, backup_sha256, reason, requested_seq, updated_seq);
+             INSERT INTO release_promotions VALUES
+                ('a',NULL,'r','bad','cli','requested',NULL,NULL,NULL,1,1),
+                ('b',NULL,'r','bad','cli','requested',NULL,x'ff',NULL,2,2);",
+        ).unwrap();
+        for (error, column) in [
+            (load_release_manifests(&db).unwrap_err(), 1),
+            (load_release_requests(&db, false).unwrap_err(), 1),
+            (load_release_promotions(&db).unwrap_err(), 7),
+        ] {
+            assert!(matches!(error, StoreError::Sqlite(
+                rusqlite::Error::InvalidColumnType(index, _, rusqlite::types::Type::Blob)
+            ) if index == column));
+        }
+        assert!(matches!(
+            load_release_requests(&db, true),
+            Err(StoreError::Json(_))
+        ));
+        db.execute_batch(
+            "DELETE FROM release_records WHERE installed_seq = 2;
+             DELETE FROM release_promotions WHERE requested_seq = 2;",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_release_manifests(&db),
+            Err(StoreError::Json(_))
+        ));
+        assert!(matches!(
+            load_release_promotions(&db),
+            Err(StoreError::Json(_))
+        ));
     }
 
     #[test]

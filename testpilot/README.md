@@ -58,7 +58,7 @@ out="$PWD/target/testpilot"
 | 歷史 job、重啟與 watch 取樣 | `compare-prior-jobs`、`compare-restart-report`、`compare-runtime-history`、`compare-report-samples` |
 | 報表附錄、job、摘要文字與長篇內容 | `compare-report-gates`、`test-report-jobs`、`compare-digest-text`、`compare-claim-definitions` |
 | 派送輸入、帳本查詢與 worker 歷史 | `compare-dispatch-inputs`、`probe-ledger-joins`、`compare-worker-history` |
-| 七個執行檔的相依套件建置設定 | `compare-profiles-libraries` |
+| 七個執行檔的相依套件建置設定 | `compare-profiles-libraries`、`compare-profiles-domain` |
 | job 輸入、用量與子 claim 帳本 | `compare-job-inputs`、`compare-trial-usage`、`compare-subtree-budgets` |
 | 試跑與對照樣本的用量 | `compare-envelope-usage`、`compare-control-usage` |
 | 代理、shadow 提交與摘要 | `compare-proxy-lookup`、`compare-shadow-commit`、`compare-write-json` |
@@ -106,6 +106,7 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 - `compare-digest-text` 核對 8,832 組摘要，分別量測讀、寫、跳脫字元與首尾錯誤。`compare-claim-definitions` 核對 spec 和 plan 直至 8 MiB，分開記錄實際經過時間、CPU 及峰值 RSS。
 - `compare-dispatch-inputs` 核對 688 組帳本、預留和錯誤順序。`probe-ledger-joins` 對 13 種資料分布比較原查詢和五種候選查詢，保存執行計畫，核對九欄內容及列序。後者只在暫存資料庫測試不同 SQL。
 - `compare-worker-history` 在兩個暫存 checkout 的同一個測試模組附加相同的量測函式，核對原檔與其他追蹤檔案，執行指定的單一測試。四種歷史長度各新增 11 次，另以 512 筆資料比較保留或移除 provider 後重讀三次的成本。檢查通知數、呼叫次數與輸入、結果、呼叫三表筆數。
+- `compare-profiles-domain` 對照目前的正式設定、只把 `thala-domain` 設為 z，以及擴大套用至 Git、CLI 等套件的結果。每一組都檢查七個執行檔，兩種工作負載各做六輪順序互換量測。
 - `compare-profiles-libraries` 比較預設、指定套件及相依套件以 z 最小化大小的設定。核對 21 個執行檔、CLI 及兩組外連輸出，記錄 36 筆時間、CPU 和峰值 RSS。
 - `compare-job-inputs`、`compare-trial-usage` 分別比對 2,048 組 job 輸入、4,000 組單筆與分組用量。兩案都記錄實際經過時間和執行緒 CPU 時間。`compare-subtree-budgets` 核對 2,060 組子 claim 的 budget、帳本、文字編碼與錯誤順序。
 - `compare-envelope-usage` 比對 6,000 組試跑輸入和 58,524 次費率。`compare-control-usage` 比對 6,000 組、42,215 筆對照樣本，沿用測試的 freeze 和預留資料。基準版以估算副本計量，呈現估計標記時仍讀原樣本。

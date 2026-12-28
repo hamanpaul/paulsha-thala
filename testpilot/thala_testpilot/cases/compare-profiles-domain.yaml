@@ -1,0 +1,20 @@
+id: compare-profiles-domain
+name: 比較領域、領域加 CLI 套件最佳化的大小、CPU 與峰值記憶體
+tools:
+- cc
+- size
+- cargo
+- taskset
+steps:
+- id: run
+  command:
+  - profiles
+  - code
+  - domain
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    profiles: 3
+    files: 21
+    samples: 36

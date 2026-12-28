@@ -83,6 +83,34 @@ class ReportTests(unittest.TestCase):
         self.assertFalse(manifest["attempts"][-1]["identified"])
         self.assertIn("results.jsonl", manifest["files"]["example"])
 
+    def test_replay_from_archived_sources_preserves_failures_and_omits_other_files(
+        self,
+    ):
+        summary = self.root / "summary"
+        (self.folder / "other.out").write_text("irrelevant")
+        data, manifest = collect(
+            [self.root], self.rev, self.tree, self.base, archive=summary
+        )
+        copied = summary / self.dir.relative_to(self.root)
+        self.assertFalse(list(copied.rglob("other.out")))
+        self.assertEqual(
+            {str(f.relative_to(copied)) for f in copied.rglob("*") if f.is_file()},
+            set(manifest["files"]["example"]),
+        )
+        (self.folder / "pair.json").unlink()
+        replay, again = self.read(summary)
+        self.assertEqual(render(data, manifest), render(replay, again))
+        self.assertEqual(manifest, again)
+
+    def test_successful_test_commands_keep_counts_and_elapsed_time(self):
+        path = self.folder / "metrics.json"
+        payload = json.loads(path.read_text())
+        payload.update(passed=42, ignored=2, python_tests=7, elapsed_ns=1_125_000_000)
+        path.write_text(json.dumps(payload))
+        md, _ = render(*self.read())
+        self.assertIn("| run | 42 | 2 | 7 | 1.125 |", md)
+        self.assertEqual(md.count("| gate-test |"), 1)
+
     def test_rejects_duplicate_inputs_and_wrong_tree(self):
         with self.assertRaises(CheckFailed):
             self.read(self.root, self.root)

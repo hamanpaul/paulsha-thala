@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 
 from .process import Run, Sample, check
@@ -75,7 +77,32 @@ def release(
     return {name: executable(build, name) for name in bins}
 
 
+@contextmanager
+def probe_build(target: Path, end: float):
+    # Cargo 會將不同 features 的 rlib 連到同一個未帶雜湊的檔名。連結量測程式
+    # 前若另一個案例覆寫它，rustc 會同時載入兩份不同的領域型別。
+    import fcntl
+
+    target.mkdir(parents=True, exist_ok=True)
+    with (target / ".thala-testpilot-probe.lock").open("a") as file:
+        while True:
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("等待同一建置目錄的量測程式逾時") from None
+                time.sleep(min(0.05, remaining))
+        yield
+
+
 def compile_probe(run: Run, name: str, *, support: str = "") -> Path:
+    with probe_build(run.target, run.end):
+        return _compile_probe(run, name, support)
+
+
+def _compile_probe(run: Run, name: str, support: str) -> Path:
     check(re.fullmatch(r"[a-z][a-z0-9_]*", name) is not None, "無效的量測程式名稱")
     probe = PROBES / f"{name}.rs"
     source = probe.read_text()
@@ -104,12 +131,12 @@ def compile_probe(run: Run, name: str, *, support: str = "") -> Path:
     ]
     for package in packages:
         args.extend(("-p", package))
-    if name == "raw_usage":
+    if name in {"raw_usage", "snapshot_encoding"}:
         args.extend(("-p", "thala-store"))
     if "rustix" in crates:
         # 沿用 repo 已鎖定的 rustix，安全讀取執行緒 CPU 時鐘。
         args.extend(("-p", "thala-daemon", "--features", "rustix/time"))
-    if name in {"authorizer", "transactions"}:
+    if name in {"authorizer", "transactions", "dispatch"}:
         args.extend(("--features", "test-support"))
     if name == "authorizer":
         # 基準版需要同樣的 rusqlite 授權回呼介面，僅這項測試啟用。

@@ -1,0 +1,21 @@
+id: compare-linkers
+name: 比較預設 linker、LLD 與安全的相同程式碼折疊
+tools:
+- cc
+- size
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - profiles
+  - lld
+  - safe
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    profiles: 3
+    files: 21
+    samples: 36

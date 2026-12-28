@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 
 from .build import PROBES, compile_probe
 from .compare import baseline
+from .measure import create_snapshots
 from .process import Run, check
+from .timings import record
 
 FUNCTIONS = {
     "selector_reviews": {"next_step": "id_lookup has_selector_review"},
@@ -125,4 +128,141 @@ def daemon_pair(run: Run, name: str) -> dict:
             code,
             clock="wall" if name == "provider_throttle" else "thread_cpu",
         ),
+    }
+
+
+def extract(source: str, pattern: str, label: str) -> str:
+    matches = re.findall(pattern, source, re.MULTILINE | re.DOTALL)
+    check(len(matches) == 1, f"缺少唯一的 {label}")
+    return matches[0]
+
+
+def review_order(run: Run) -> str:
+    src = (run.root / "crates/thala-domain/src/next_step.rs").read_text()
+    names = "evidence_order latest_evidence_by_identity"
+    if "fn evidence_order_sequence_complete(" in src:
+        names += " evidence_order_sequence_complete"
+        start = r"let use_evidence_seq = evidence_order_sequence_complete\(facts, &seen_evidence\);"
+    else:
+        start = r"if applicable.len\(\) == seen_evidence.len\(\) \{"
+    sort = extract(
+        src,
+        rf"^        {start}.*?(?=^        for evidence in seen_evidence \{{)",
+        "審查 evidence 排序",
+    )
+    if "evidence_order_sequence_complete" in names:
+        # 早期實作在排序後才逐筆排除已納入的審查。只取該分支的篩選條件。
+        skip = extract(
+            src,
+            r"^                if (!applicable\s+\.iter\(\)\s+\.any\(\|applicable\| applicable.id == evidence.id\))\s+\{",
+            "審查 ID 比對",
+        )
+        sort += "\nseen_evidence.retain(|evidence| " + skip + ");"
+    return (
+        functions(src, names)
+        + """
+    pub(super) fn diagnostics<'a>(
+      facts: &'a ClaimFacts, mut seen_evidence: Vec<&'a Evidence>, applicable: &[&'a Evidence]
+    ) -> Vec<&'a Evidence>{
+    """
+        + sort
+        + "\nseen_evidence\n}"
+    )
+
+
+def sample_windows(run: Run) -> str:
+    src = (run.root / "crates/thala-daemon/src/trial_sampler.rs").read_text()
+    period = extract(src, r"^const SAMPLE_PERIOD_MS:[^\n]+;$", "取樣間隔")
+    matches = functions(src, "sample_matches").replace(
+        "fn sample_matches(", "pub(super) fn sample_matches("
+    )
+    index = extract(
+        src, r"^struct SampleIndex<'a>.*?^impl<'a> SampleIndex<'a> \{.*?^\}", "樣本索引"
+    )
+    order = ""
+    if "EventOrder" in index:
+        order = extract(
+            src,
+            r"^#\[derive\([^\n]+\)\]\nenum EventOrder \{.*?^impl EventOrder \{.*?^\}",
+            "事件順序",
+        )
+    return "\n".join(
+        [
+            period,
+            matches,
+            order,
+            "pub(super) "
+            + index.replace("    fn new(", "    pub(super) fn new(").replace(
+                "    fn matching<", "    pub(super) fn matching<"
+            ),
+        ]
+    )
+
+
+def order_pair(run: Run, name: str) -> dict:
+    sources = {"sample_windows": sample_windows, "review_order": review_order}
+    check(name in sources, "未知的順序比對")
+    before, rev = baseline(run)
+    code = "\n".join(
+        "mod " + key + " {\nuse super::*;\n" + sources[name](ctx) + "\n}"
+        for key, ctx in (("original", before), ("candidate", run))
+    )
+    return {"baseline": rev, **probe(run, name, code, clock="thread_cpu")}
+
+
+def snapshot_encoding(run: Run) -> dict:
+    src = (run.root / "crates/thala-domain/src/snapshot.rs").read_text()
+    fields = extract(src, r"^macro_rules! sorted_fields \{.*?^\}", "snapshot 欄位順序")
+    method = extract(
+        src, r"^    fn append_canonical\(&self,.*?^    \}", "snapshot 編碼"
+    )
+    support = (
+        fields
+        + "\n"
+        + functions(src, "append_quota append_discovery")
+        + "\nimpl Canonical for SnapshotBody {\n"
+        + method
+        + "\n}"
+    )
+    db = run.work / "data.db"
+    create_snapshots(run, compile_probe(run, "snapshots"), db, "30000")
+    tool = compile_probe(run, "snapshot_encoding", support=support)
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    checks = 0
+    rounds = 8
+    for kind, count in (("quota", 24000), ("agent_capability", 6000)):
+        trial = run.run("taskset", "-c", cpu, tool, db, kind, str(rounds))
+        status = trial.stderr.read_text().split()
+        check(
+            status[:3] == ["checked", kind, str(count)]
+            and len(status) == 4
+            and int(status[-1]) > 0,
+            "未核對全部 snapshot",
+        )
+        checks += count
+        for idx, line in enumerate(trial.text().splitlines()):
+            label, seq, mode, ns = line.split()
+            current, offset = divmod(idx, 4)
+            variant = (current + offset) % 4
+            check(
+                (label, int(seq), int(mode)) == (kind, current, variant)
+                and int(ns) > 0,
+                "編碼計時順序不同",
+            )
+            rows.append(
+                {
+                    "workload": kind + ("-reuse" if variant >= 2 else "-fresh"),
+                    "version": "candidate" if variant % 2 else "baseline",
+                    "round": current + 1,
+                    "ns": int(ns),
+                    "bytes": int(status[3]),
+                }
+            )
+        check(len(trial.text().splitlines()) == rounds * 4, "編碼計時輪數不足")
+    return {
+        "cpu": int(cpu),
+        "checks": checks,
+        "source_sha256": hashlib.sha256(support.encode()).hexdigest(),
+        **record(run, rows),
     }

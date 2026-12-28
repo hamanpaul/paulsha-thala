@@ -35,11 +35,11 @@ def request(query: str, **kwargs) -> bytes:
 
 
 @contextmanager
-def server(run: Run, tool: Path, root: Path):
+def server(run: Run, tool: Path, root: Path, *, launcher=()):
     # 等待實際 socket 建立，記憶體讀取和建立資料均不包含在請求計時中。
     with tempfile.TemporaryFile(dir=root) as errors:
         proc = subprocess.Popen(
-            [tool, "server", root],
+            [*launcher, tool, "server", root],
             cwd=root,
             env=run.env,
             stdin=subprocess.PIPE,

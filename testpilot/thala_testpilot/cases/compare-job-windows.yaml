@@ -1,0 +1,17 @@
+id: compare-job-windows
+name: 核對 8,192 組 job 時窗、容器外連判定和回呼順序
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - job-windows
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    checks: 8192
+    samples: 420
+    workloads: 30

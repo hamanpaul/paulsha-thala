@@ -50,3 +50,13 @@ class FixtureTests(unittest.TestCase):
         pages = list(matrix())
         self.assertEqual(len(set(pages)), 476)
         self.assertIn(("nulls", 2**32 - 1, (2**64 - 1, 2**64 - 1), 1, 1), pages)
+
+    def test_monitor_table_inputs_include_typed_filters_and_cursor_edges(self):
+        from thala_testpilot.tables import page_inputs, query
+
+        rows = set(page_inputs())
+        self.assertEqual(len(rows), 178)
+        self.assertIn(query("choice", 2**32 - 1, 2**63 - 1), rows)
+        self.assertIn(query("normal", 0, -1), rows)
+        for value in (None, 0, True, "", "中文"):
+            self.assertIn(query("choice", filters={'field"\n': value}), rows)

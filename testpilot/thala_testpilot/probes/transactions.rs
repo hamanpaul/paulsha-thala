@@ -19,6 +19,9 @@ fn main() {
         migrates_to: None,
     };
     let c = open_checked(path, &s, mode != "ro").unwrap();
+    if let Some(cap) = args.get(4).filter(|cap| *cap != "default") {
+        c.set_prepared_statement_cache_capacity(cap.parse().unwrap());
+    }
     let open = load_open_claims(&c).unwrap();
     assert_eq!(open.len(), 1);
     let started = Instant::now();
@@ -54,6 +57,9 @@ fn main() {
         }
     }
     assert_eq!(load_runtime_agent_observations(&c).unwrap(), all);
+    if args.get(4).is_some() {
+        eprintln!("{one:?} {all:?}");
+    }
     println!(
         "{} {} {} {} {}",
         first,

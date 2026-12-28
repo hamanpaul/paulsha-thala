@@ -56,6 +56,12 @@ Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時�
 
 F-C8C3 在新舊容器各自啟動並回收短命子程序，讓兩個命名空間盡量從同一個 PID 開始測試。舊容器仍須先刪除，兩個實際程序的 PID 必須相同且啟動時刻不同，最後用產品探測確認為 ForeignProcess。重建 20 次仍未重用就失敗。
 
+模擬 GitHub 的工具逐行檢查整份呼叫記錄，遇到無效 UTF-8 仍回報讀取失敗。監控測試沿用 10 秒期限，等第一筆呼叫開始寫入後，再核對次數、內容與請求計數。403 的退避測試仍依序等待 60 和 120 秒。
+
+```bash
+cargo test -p thala-daemon --features test-support --bin thala-fake-gh --test github_refresh
+```
+
 ## 執行檔
 
 比照 Dockerfile 的正式建置，記錄七個未壓縮執行檔的個別與合計位元組數。不要把舊檔、測試工具、共用快取或編譯中間檔計入。
@@ -251,6 +257,12 @@ cargo test -p thala-domain --lib evidence_order_falls_back
 cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_unrelated_call
 ```
 
+同一筆 evidence 有多項審查結果時，依 claim 和 evidence 找出各項最新的判斷，序號相同取最後一筆。保持需要修正、重新審查、spec 問題和駁回的優先順序，駁回理由沿用原序。首次查詢 candidate ref 直接查找，重複查找較長的清單才按編號排序。子 claim 名稱須同時出現在 stage 輸入、驗收標準對應和已建立的子 claim 中，取交集後按名稱列一次。
+
+```bash
+cargo test -p thala-domain --lib -- finding_overrides candidate_refs_preserve integrator_names
+```
+
 ## 試跑用量
 
 同一批 job 按原順序核對用量，只有第一筆符合條件時才準備明細查詢。下次呼叫重新核對讀取權限。依 harness、profile 和模型分組，保留未指定模型的共用列與重複列。對照臂樣本沒有 profile，必須能歸到唯一一列。先驗證所有 review 的完整性與歸屬，再依樣本順序讀取不可觀測用量的配對預留。兩臂的共用週額度仍按模型分別合計後換算。
@@ -281,6 +293,15 @@ X3 逐列檢查 job result 的原始文字，遇到無法解析的 JSON 也照�
 定稿時分段核對現有檔案，同一次讀取同步計算 SHA-256 與檢查 F-SEC1。保留跨段的前後文，到檔尾再判定尚未檢查的位置。找到符合項目仍讀到檔尾，保留錯誤與代碼順序。可用 `cargo test -p thala-daemon --features test-support --lib -- evidence_digest_and_patterns evidence_read_error` 驗證短讀、跨段規則與中途錯誤。
 
 以 `cargo test -p thala-daemon --features test-support --test m5_report` 驗證輸出，再執行 `cargo test -p thala-daemon --features test-support --lib -- report::` 和 `cargo test -p thala-store --test runtime_facts result_acceptances`，檢查重啟、損壞欄位和取樣邊界。
+
+報表的 evidence 草稿先排除與任何認證視窗都不相交的 job，再按開始時間、job 編號與嘗試次數降序挑選配對。先查能否沿用已收錄的 job，新增數量相同時保留第一對。每一對都要通過原有的 job、UID、時間、repo 和根 claim 檢查。定稿時仍獨立核對。
+
+簽收稽核保留稽核窗外的計數。多次查找大量操作時，先按操作編號排序，在同編號中比對簽收並重算內容摘要。沿用 hook 的 JSON 格式，連續 ASCII 直接送入 SHA-256，DEL 及非 ASCII 字元仍按 UTF-16 跳脫。
+
+```bash
+cargo test -p thala-daemon --features test-support --lib cli_m5::
+cargo test -p thala-daemon --features test-support --test m5_report --test m5_ops_hook_scripts
+```
 
 ## Core 鎖探測
 
@@ -329,6 +350,16 @@ cargo test -p thala-daemon --features test-support --test m5_shadow
 cargo test -p thala-daemon --features test-support --lib judgment_provider::scan::
 cargo test -p thala-daemon --features test-support --lib judgment_provider::jev::
 cargo test -p thala-daemon --features test-support --test m5_judgment_provider --test m5_judgment_proxy
+```
+
+## Skill 目錄
+
+先按作業系統的原始檔名排序，再按原有規則檢查路徑與正規化。計算摘要時若名稱或完整路徑已排序，直接沿用原順序。未排序的輸入仍保留同名項目的相對順序。
+
+```bash
+cargo test -p thala-domain --lib --test s9_skill_pinning
+cargo test -p thala-daemon --features test-support --lib skill
+cargo test -p thala-daemon --features test-support --test skills
 ```
 
 ## 設定檔與安裝

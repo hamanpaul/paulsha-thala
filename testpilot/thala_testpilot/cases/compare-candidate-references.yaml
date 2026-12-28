@@ -1,0 +1,16 @@
+id: compare-candidate-references
+name: 核對 candidate 的 Git 操作、已回收的參照和待建立順序
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - next-steps
+  - candidate_references
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 4096
+    workloads: 38

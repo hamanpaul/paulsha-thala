@@ -1,0 +1,18 @@
+id: compare-installer-files
+name: 核對安裝交接檔及退役檔案的摘要、大小和錯誤
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - files
+  - installer_files
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 244
+    workloads: 3
+    samples: 24

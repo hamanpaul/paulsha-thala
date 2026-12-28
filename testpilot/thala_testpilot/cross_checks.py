@@ -68,7 +68,7 @@ def gate_paths(run: Run) -> dict:
     }
 
 
-def acceptances(run: Run) -> dict:
+def result_rows(run: Run, name: str = "acceptances") -> dict:
     before, rev = baseline(run)
     original = """
     fn visit(
@@ -81,16 +81,28 @@ def acceptances(run: Run) -> dict:
         Ok(())
     }
     """
+    if name == "job_results":
+        original = """
+        fn visit(
+            db:&Connection,claim:&ClaimId,
+            f:&mut dyn FnMut(thala_domain::job::JobResult)
+        )->Result<(),thala_store::connection::StoreError> {
+            for row in facts::load_job_results(db,claim)? { f(row); }
+            Ok(())
+        }
+        """
+        visitor = "visit_job_results"
+        settings = [(32, 0), (32768, 128), (16384, 4096)]
+    else:
+        check(name == "acceptances", "未知的 job result 比較")
+        visitor = "visit_job_result_acceptances"
+        settings = [(32, 0), (50000, 40), (150000, 512)]
     tools = [
-        ("baseline", before, compile_probe(before, "acceptances", support=original)),
+        ("baseline", before, compile_probe(before, name, support=original)),
         (
             "candidate",
             run,
-            compile_probe(
-                run,
-                "acceptances",
-                support="use facts::visit_job_result_acceptances as visit;",
-            ),
+            compile_probe(run, name, support=f"use facts::{visitor} as visit;"),
         ),
     ]
     a, b = (ctx.run(tool).stdout for _, ctx, tool in tools)
@@ -103,14 +115,18 @@ def acceptances(run: Run) -> dict:
     )
     cpu = str(min(os.sched_getaffinity(0)))
     rows = []
-    for n, width in [(32, 0), (50000, 40), (150000, 512)]:
-        path = run.work / f"accept-{n}.db"
-        expected = seed_acceptances(path, n, width)
+    for n, width in settings:
+        path = run.work / f"{name}-{n}.db"
+        if name == "job_results":
+            run.run(tools[1][2], path, str(n), str(width))
+            expected = 3 * n + (n - n // 7) * width
+        else:
+            expected = seed_acceptances(path, n, width)
         for trial in range(4):
             for label, ctx, tool in tools[::-1] if trial % 2 else tools:
                 sample = ctx.run("taskset", "-c", cpu, tool, path)
                 count, ns = map(int, sample.text().split())
-                check(count == expected, "已套用且含 build_id 的 job result 筆數不同")
+                check(count == expected, "job result 彙總不同")
                 rows.append(
                     {
                         "workload": f"{n}-{width}",
@@ -195,7 +211,10 @@ def migrations(run: Run) -> dict:
 
 def plans(run: Run, name: str) -> dict:
     before, rev = baseline(run)
-    check(name in ("plan_gates", "authorizations"), "未知的 plan 或授權比較")
+    check(
+        name in ("plan_gates", "authorizations", "planner_outputs"),
+        "未知的 plan 或授權比較",
+    )
     tools = build_pair(run, before, name)
     a, b = (ctx.run(tool).stdout for _, ctx, tool in tools)
     entries = a.read_bytes().splitlines()
@@ -212,6 +231,19 @@ def plans(run: Run, name: str) -> dict:
             (mode, n, repeat)
             for mode in ("boot", "plan", "skill")
             for n, repeat in ((4, 100), (128, 3), (1024, 1))
+        ]
+    elif name == "planner_outputs":
+        settings = [
+            (n, width, mode, repeat)
+            for mode in (
+                "all",
+                "latest",
+                "review",
+                "stage",
+                "unmatched",
+                "tail-invalid",
+            )
+            for n, width, repeat in ((16, 32, 32), (1024, 512, 1))
         ]
     else:
         settings = [
@@ -233,7 +265,9 @@ def plans(run: Run, name: str) -> dict:
                 if expected is None:
                     expected = observed
                 check(
-                    observed == expected and ns > 0 and observed > 0,
+                    observed == expected
+                    and ns > 0
+                    and (observed == 0 if "unmatched" in args else observed > 0),
                     "plan 或授權筆數不符",
                 )
                 rows.append(

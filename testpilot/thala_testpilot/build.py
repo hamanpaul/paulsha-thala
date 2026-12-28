@@ -132,9 +132,9 @@ def _compile_probe(run: Run, name: str, support: str) -> Path:
     ]
     for package in packages:
         args.extend(("-p", package))
-    if name in {"gate_streams", "gate_findings"}:
+    if name in {"gate_streams", "gate_findings", "probe_child", "installer_files"}:
         args.extend(("-p", "thala-daemon"))
-    if name in {"raw_usage", "snapshot_encoding"}:
+    if name in {"raw_usage", "snapshot_encoding", "snapshot_filters"}:
         args.extend(("-p", "thala-store"))
     if "rustix" in crates:
         # 沿用 repo 已鎖定的 rustix，安全讀取執行緒 CPU 時鐘。

@@ -289,3 +289,56 @@ def snapshot_encoding(run: Run) -> dict:
         "source_sha256": hashlib.sha256(support.encode()).hexdigest(),
         **record(run, rows),
     }
+
+
+def next_steps(run: Run, name: str) -> dict:
+    check(
+        name in ("candidate_references", "finding_order", "child_names"),
+        "沒有這組下一步量測",
+    )
+    before, rev = baseline(run)
+    modules = []
+    for label, ctx in (("old", before), ("new", run)):
+        text = (ctx.root / "crates/thala-domain/src/next_step.rs").read_text()
+        if name == "child_names":
+            code = functions(
+                text, "builder_stage integrator_stage spawned_integrator_child_names"
+            ).replace(
+                "fn spawned_integrator_child_names(",
+                "pub(super) fn spawned_integrator_child_names(",
+            )
+        elif name == "candidate_references":
+            names = "candidate_ref_producers"
+            if "fn candidates_without_ref(" in text:
+                names += " candidates_without_ref id_lookup"
+                missing = extract(
+                    text,
+                    r"^        && (candidates_without_ref\(facts\)\.next\(\).is_some\(\));$",
+                    "未建立的 candidate ref",
+                )
+            else:
+                missing = extract(
+                    text,
+                    r"^        && (facts\.candidates\.iter\(\).any\(\|candidate\| \{\n            candidate\.accepted\.is_some\(\).*?^        \}\));$",
+                    "未建立的 candidate ref",
+                )
+            code = functions(text, names).replace(
+                "fn candidate_ref_producers(", "pub(super) fn candidate_ref_producers("
+            )
+            code += "\npub(super) fn missing(facts:&ClaimFacts)->bool{" + missing + "}"
+        else:
+            names = "evidence_dispositions first_spec_issue_finding "
+            names += (
+                "effective_findings"
+                if "fn effective_findings" in text
+                else "effective_finding_disposition"
+            )
+            code = functions(text, names).replace(
+                "fn evidence_dispositions(", "pub(super) fn evidence_dispositions("
+            )
+        modules += [
+            "mod " + label + " { use super::*;",
+            code.replace("crate::", "thala_domain::"),
+            "}",
+        ]
+    return {"baseline": rev, **probe(run, name, "\n".join(modules), clock="thread_cpu")}

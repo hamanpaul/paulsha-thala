@@ -93,7 +93,57 @@ def fill(db, kind: str, n: int):
         )
 
 
-def doctor_cycle(run: Run) -> dict:
+# 末列損壞時使用 97 個 job，使原有一筆摘要不一致與一筆隔離告警都應該保留。
+WITNESSES = {
+    "short": (16, 16),
+    "many": (4096, 4096),
+    "all": (16384, 16384),
+    "repeated": (4096, 2048),
+    "unrelated": (50000, 0),
+    "broken": (4096, 2),
+    "mixed": (4096, 1024),
+}
+
+
+def fill_witness(db, kind: str, n: int):
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(
+            """WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<?1)
+          INSERT INTO interventions(intervention_id,taxonomy_revision,kind,source,
+               actions_json,detail,detection_key,occurred_unix,recorded_unix,recorded_seq)
+          SELECT 'int-'||n,'r1','break_glass','detected_by_witness',
+            CASE WHEN ?2='broken' AND n=?1 THEN '["invalid"]' ELSE '["direct_db"]' END,
+            CASE WHEN ?2='unrelated' THEN hex(zeroblob(1024)) ELSE 'detail' END,
+            CASE
+              WHEN ?2='unrelated' THEN 'ops:'||n
+              WHEN ?2='mixed' AND n%4=1 THEN 'worktree:no-attempt-'||n
+              WHEN ?2='mixed' AND n%4=2 THEN 'worktree:task-'||n||':bad'
+              WHEN ?2='mixed' AND n%4=3 THEN 'ops:'||n
+              WHEN ?2='repeated' THEN 'worktree:job-'||((n+1)/2)||CASE WHEN n%2=0 THEN ':01' ELSE ':1' END
+              WHEN ?2='mixed' THEN 'worktree:job:with:colon-'||n||':2'
+              ELSE 'worktree:job-'||n||':1' END,
+            n,n,n FROM ids""",
+            (n, kind),
+        )
+        conn.execute(
+            "UPDATE state_witness SET expected_rows=? WHERE table_name='interventions'",
+            (n,),
+        )
+        conn.execute("UPDATE sequence SET next=? WHERE name='facts'", (n + 1,))
+        check(
+            conn.execute("SELECT count(*) FROM interventions").fetchone() == (n,),
+            "介入紀錄筆數不符",
+        )
+        check(
+            conn.execute("PRAGMA quick_check").fetchall() == [("ok",)],
+            "介入紀錄輸入不完整",
+        )
+
+
+def doctor_cycle(run: Run, source: str = "egress") -> dict:
+    check(source in ("witness", "egress"), "未知的 doctor 資料來源")
+    counts, seed = (WITNESSES, fill_witness) if source == "witness" else (COUNTS, fill)
     before, rev = baseline(run)
     main = "crates/thala-daemon/src/bin/thala-daemon.rs"
     # 中間組使用新版讀取，合併和寫檔仍以本次指定的基準為準。
@@ -137,11 +187,19 @@ def doctor_cycle(run: Run) -> dict:
     tools = {"baseline": (before, old), "read": (run, new), "candidate": (run, new)}
     cpu = str(min(os.sched_getaffinity(0)))
     rows = []
-    for name, (count, expected) in COUNTS.items():
+    for name, (count, expected) in counts.items():
         root = run.work / name
-        run.run(init, "prepare-jobs", root, "20", "60", "30", "claude")
+        run.run(
+            init,
+            "prepare-jobs",
+            root,
+            "97" if name == "broken" else "20",
+            "60",
+            "30",
+            "claude",
+        )
         db = root / "db"
-        fill(db, name, count)
+        seed(db, name, count)
         reference = None
         path = root / "daemon-doctor.json"
         for trial, order in enumerate(itertools.permutations(tools), 1):

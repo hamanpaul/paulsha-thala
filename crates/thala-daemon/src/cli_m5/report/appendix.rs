@@ -74,10 +74,11 @@ pub(super) fn populate(
         .iter()
         .flat_map(|item| item.claims.iter().chain(&item.child_claims))
         .collect();
-    let jobs = claims.iter().try_fold(Vec::new(), |mut jobs, claim| {
-        facts::visit_jobs(connection, claim, &mut |job| jobs.push(job.r#ref)).ok()?;
-        Some(jobs)
-    });
+    let JobMetrics {
+        jobs,
+        auth_failures,
+        gate_scopes,
+    } = job_metrics(connection, &claims);
     let metrics = SideMetrics {
         throttles: throttles(connection, installed_unix),
         suspensions: suspensions(connection, freeze, now),
@@ -87,8 +88,8 @@ pub(super) fn populate(
         refreshed_grants: jobs
             .as_deref()
             .and_then(|jobs| refreshed_grants(connection, jobs)),
-        auth_failures: auth_failures(connection, &claims),
-        gate_scopes: gate_scopes(connection, &claims),
+        auth_failures,
+        gate_scopes,
         lane_results: facts::load_lane_root_results(connection, now)
             .unwrap_or_else(|_| vec![serde_json::json!({"error":"lane results unavailable"})]),
         load: match out {
@@ -107,41 +108,62 @@ pub(super) fn populate(
     metrics
 }
 
-fn gate_scopes(connection: &Connection, claims: &BTreeSet<&ClaimId>) -> Vec<serde_json::Value> {
-    let mut rows = Vec::new();
+struct JobMetrics {
+    jobs: Option<Vec<JobRef>>,
+    auth_failures: Option<u32>,
+    gate_scopes: Vec<serde_json::Value>,
+}
+
+// 每個 claim 的 job 和結果各讀一次。兩個資料來源可以各自損壞，失敗時只撤回相依的欄位。
+fn job_metrics(connection: &Connection, claims: &BTreeSet<&ClaimId>) -> JobMetrics {
+    let mut jobs = Some(Vec::new());
+    let mut auth_failures = Some(0u32);
+    let mut gate_scopes = Vec::new();
     let local = thala_domain::authorization::AgentModel::local_gate();
     for claim in claims {
         let mut gates = BTreeSet::new();
         if facts::visit_jobs(connection, claim, &mut |job| {
             if job.agent_model == local {
-                gates.insert(job.r#ref);
+                gates.insert(job.r#ref.clone());
+            }
+            if let Some(jobs) = &mut jobs {
+                jobs.push(job.r#ref);
             }
         })
         .is_err()
         {
-            continue;
+            jobs = None;
+            gates.clear();
         }
-        // 保留原結果順序，同一個 job 的不同 attempt 分開核對。壞列只使該 claim 的範圍失效。
-        let start = rows.len();
-        let loaded = facts::visit_job_results(connection, claim, &mut |result| {
-            let JobOutcome::Completed { payload } = result.outcome else {
-                return;
-            };
-            if gates.contains(&result.binding.job) {
-                if let Some(scope) = payload.get("gate_scope") {
-                    rows.push(serde_json::json!({
-                        "claim": claim,
-                        "job": result.binding.job,
-                        "scope": scope,
-                    }));
+        let start = gate_scopes.len();
+        let loaded =
+            facts::visit_job_results(connection, claim, &mut |result| match result.outcome {
+                JobOutcome::Failed(FailureClass::Auth) => {
+                    if let Some(n) = &mut auth_failures {
+                        *n = n.saturating_add(1);
+                    }
                 }
-            }
-        });
+                JobOutcome::Completed { payload } if gates.contains(&result.binding.job) => {
+                    if let Some(scope) = payload.get("gate_scope") {
+                        gate_scopes.push(serde_json::json!({
+                            "claim": claim,
+                            "job": result.binding.job,
+                            "scope": scope,
+                        }));
+                    }
+                }
+                _ => {}
+            });
         if loaded.is_err() {
-            rows.truncate(start);
+            auth_failures = None;
+            gate_scopes.truncate(start);
         }
     }
-    rows
+    JobMetrics {
+        jobs,
+        auth_failures,
+        gate_scopes,
+    }
 }
 
 fn throttles(
@@ -215,28 +237,17 @@ fn quota_skips(connection: &Connection, jobs: &[JobRef]) -> Option<u32> {
 
 /// doctor `CredentialRefreshedInAttempt` 的持久來源：授予紀錄 `refreshed_in_attempt=true`。
 fn refreshed_grants(connection: &Connection, jobs: &[JobRef]) -> Option<u32> {
-    let jobs: BTreeSet<&JobRef> = jobs.iter().collect();
     let grants = facts::load_credential_grants(connection, None).ok()?;
+    if grants.is_empty() {
+        return Some(0);
+    }
+    let jobs: BTreeSet<&JobRef> = jobs.iter().collect();
     Some(count(
         grants
             .iter()
             .filter(|grant| grant.refreshed_in_attempt == Some(true) && jobs.contains(&grant.job))
             .count(),
     ))
-}
-
-/// 登入失效：job result 以 auth 失敗結束（harvest 據此把該 harness 標為登出）。
-fn auth_failures(connection: &Connection, claims: &BTreeSet<&ClaimId>) -> Option<u32> {
-    let mut failures = 0_usize;
-    for claim in claims {
-        facts::visit_job_results(connection, claim, &mut |result| {
-            if result.outcome == JobOutcome::Failed(FailureClass::Auth) {
-                failures += 1;
-            }
-        })
-        .ok()?;
-    }
-    Some(count(failures))
 }
 
 fn load_samples(path: &Path) -> Result<LoadSamples, &'static str> {
@@ -395,6 +406,36 @@ mod tests {
             lane_results: Vec::new(),
             load,
         }
+    }
+
+    #[test]
+    fn job_and_result_errors_affect_only_their_own_counts() {
+        let c = Connection::open_in_memory().unwrap();
+        let id = ClaimId::from("c");
+        let claims = BTreeSet::from([&id]);
+        // 結果仍能依 job_id、attempt、claim_id 讀取，job 的其他欄位則遺失。
+        c.execute_batch("CREATE TABLE jobs(job_id,attempt,claim_id);
+            INSERT INTO jobs VALUES('j',1,'c');
+            CREATE TABLE job_results(job_id,attempt,binding_json,outcome,payload_json,failure_class,used_skills_json,result_seq,terminal_exit);").unwrap();
+        let binding = serde_json::json!({
+            "job":{"job":"j","attempt":1},
+            "stage_contract_digest":"0".repeat(64),
+            "input_manifest_digest":"1".repeat(64),
+            "runtime_instance_id":"r",
+            "resolved_agent_model":{"harness":"h","model":"m"}
+        });
+        c.execute(
+            "INSERT INTO job_results VALUES('j',1,?1,'failed',NULL,'auth','[]',1,0)",
+            [binding.to_string()],
+        )
+        .unwrap();
+        let metrics = job_metrics(&c, &claims);
+        assert!(metrics.jobs.is_none());
+        assert_eq!(metrics.auth_failures, Some(1));
+        assert!(metrics.gate_scopes.is_empty());
+        c.execute_batch("UPDATE job_results SET used_skills_json='['")
+            .unwrap();
+        assert_eq!(job_metrics(&c, &claims).auth_failures, None);
     }
 
     #[test]

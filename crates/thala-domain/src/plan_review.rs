@@ -298,12 +298,7 @@ fn repair(facts: &ClaimFacts, reconciled: &Reconciled, planner: &Job) -> Vec<Pro
             BlockedReason::RetryExhausted(planner.stage.clone()),
         ))];
     }
-    let reason = if reconciled.running_current.iter().any(|r| {
-        facts
-            .jobs
-            .iter()
-            .any(|j| j.r#ref == *r && j.stage == planner.stage)
-    }) {
+    let reason = if stage_running_current(facts, reconciled, &planner.stage) {
         ProduceReason::AlreadyRunning
     } else {
         ProduceReason::SemanticRepair {

@@ -5539,16 +5539,11 @@ pub(crate) fn apply_authorization(
                 reason,
             } => {
                 if reason == ProduceReason::AlreadyRunning {
-                    let running_job = reconciled
-                        .running_current
-                        .iter()
-                        .find(|job| {
-                            facts
-                                .jobs
-                                .iter()
-                                .any(|record| record.r#ref == **job && record.stage == stage)
-                        })
-                        .and_then(|job_ref| facts.jobs.iter().find(|job| &job.r#ref == job_ref));
+                    let running_job =
+                        running_job_for_stage(&facts.jobs, &reconciled.running_current, &stage)
+                            .and_then(|job_ref| {
+                                facts.jobs.iter().find(|job| &job.r#ref == job_ref)
+                            });
                     if let Some(job) = running_job {
                         kept.push(AuthorizedProducer::Stage {
                             stage: stage.clone(),
@@ -8258,15 +8253,44 @@ fn unmapped_gate_failure(
     integration_failure_producer(facts, reconciled, plan, evidence, gate_stage)
 }
 
+/// 依執行中 job 的原始順序選出第一個符合 stage 的 job 與 attempt。
+fn running_job_for_stage<'a>(
+    jobs: &[Job],
+    running: &'a [JobRef],
+    stage: &StageId,
+) -> Option<&'a JobRef> {
+    let (first, rest) = running.split_at(running.len().min(2));
+    let in_stage = |r: &JobRef| {
+        jobs.iter()
+            .any(|job| &job.r#ref == r && &job.stage == stage)
+    };
+    if let Some(r) = first.iter().find(|r| in_stage(r)) {
+        return Some(r);
+    }
+    // 少量 job 直接比對。重建的記錄通常已排序，其他輸入仍依原順序選取。
+    if rest.len() < 8 || rest.windows(2).any(|pair| pair[0] > pair[1]) {
+        return rest.iter().find(|r| in_stage(r));
+    }
+    // 命中後只需找排在這筆之前的 job，仍以 running 的順序為準。
+    let mut earlier = rest;
+    for job in jobs
+        .iter()
+        .filter(|job| &job.stage == stage && job.r#ref >= rest[0])
+    {
+        if let Ok(pos) = earlier.binary_search(&job.r#ref) {
+            if pos == 0 {
+                return rest.first();
+            }
+            earlier = &earlier[..pos];
+        }
+    }
+    rest.get(earlier.len())
+}
+
 /// 該 stage 是否有 current、仍 Launched 且輸入仍有效的 job（`reconciled.running_current`）。
 /// process tree 已結束但 harvest 尚未收取的 job 仍在其中。
 fn stage_running_current(facts: &ClaimFacts, reconciled: &Reconciled, stage: &StageId) -> bool {
-    reconciled.running_current.iter().any(|reference| {
-        facts
-            .jobs
-            .iter()
-            .any(|job| job.r#ref == *reference && job.stage == *stage)
-    })
+    running_job_for_stage(&facts.jobs, &reconciled.running_current, stage).is_some()
 }
 
 fn stage_reason_for_facts(
@@ -10374,6 +10398,55 @@ mod wp5_domain_rule_tests {
         )
         .unwrap();
         serde_json::from_value(encoded).unwrap()
+    }
+
+    #[test]
+    fn running_stage_keeps_reference_order_then_first_record_for_that_attempt() {
+        let mut facts = development_candidate();
+        let mut state = reconcile_from_facts(&facts);
+        let stage = StageId::from("run");
+        let mut later = facts.jobs[0].clone();
+        later.stage = stage.clone();
+        later.r#ref = JobRef {
+            job: JobId::from("z"),
+            attempt: 3,
+        };
+        let mut earlier = later.clone();
+        earlier.r#ref = JobRef {
+            job: JobId::from("a"),
+            attempt: 2,
+        };
+        let mut duplicate = earlier.clone();
+        duplicate.stage = StageId::from("other");
+        duplicate.stage_contract_digest = Digest::of("other");
+        let mut missing = earlier.r#ref.clone();
+        missing.attempt = 1;
+        facts.jobs = vec![later.clone(), duplicate.clone(), earlier.clone()];
+        state.running_current = vec![missing; 12];
+        assert!(!stage_running_current(&facts, &state, &stage));
+        state.running_current.extend([
+            earlier.r#ref.clone(),
+            earlier.r#ref.clone(),
+            later.r#ref.clone(),
+        ]);
+        for expected in [&duplicate, &later] {
+            assert!(stage_running_current(&facts, &state, &stage));
+            let authorized = apply_authorization(
+                &facts,
+                &state,
+                vec![Producer::Stage {
+                    stage: stage.clone(),
+                    input: StageInput::Spec,
+                    reason: ProduceReason::AlreadyRunning,
+                }],
+                &DeterministicFallback,
+            );
+            assert!(matches!(authorized.kept.as_slice(),
+                [AuthorizedProducer::Stage { attempt, stage_contract_digest, .. }]
+                    if *attempt == expected.r#ref.attempt && *stage_contract_digest == expected.stage_contract_digest
+            ));
+            state.running_current[12..].reverse();
+        }
     }
 
     fn definitions_ok() -> DefinitionStatus {

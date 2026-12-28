@@ -1,7 +1,8 @@
 //! Test-support `gh api --include` substitute for offline forge fixtures.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde::Deserialize;
@@ -51,18 +52,13 @@ fn run() -> io::Result<()> {
     let log_path = std::env::var_os("THALA_FAKE_GH_LOG").ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "THALA_FAKE_GH_LOG is required")
     })?;
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     let invocation = serde_json::json!({
-        "args": std::env::args().skip(1).collect::<Vec<_>>(),
-        "if_none_match": request_header("If-None-Match"),
+        "args": arguments,
+        "if_none_match": header_from_args(&arguments, "If-None-Match"),
         "token_present": std::env::var_os("GH_TOKEN").is_some(),
     });
-    let index = fs::read_to_string(&log_path)
-        .map(|contents| contents.lines().count())
-        .or_else(|error| {
-            (error.kind() == io::ErrorKind::NotFound)
-                .then_some(0)
-                .ok_or(error)
-        })?;
+    let index = invocation_count(Path::new(&log_path))?;
     let response = scenario
         .responses
         .get(index)
@@ -70,17 +66,30 @@ fn run() -> io::Result<()> {
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "scenario requires responses")
         })?;
+    // 先組好一整筆記錄，縮短建立檔案到寫入之間的空檔。
+    let line = format!("{invocation}\n");
     let mut log = OpenOptions::new()
         .create(true)
         .append(true)
         .open(log_path)?;
-    writeln!(log, "{invocation}")?;
+    log.write_all(line.as_bytes())?;
     print_response(response);
     Ok(())
 }
 
-fn request_header(name: &str) -> Option<String> {
-    header_from_args(&std::env::args().skip(1).collect::<Vec<_>>(), name)
+fn invocation_count(log_path: &Path) -> io::Result<usize> {
+    let mut log = match fs::File::open(log_path) {
+        Ok(file) => BufReader::new(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut count = 0;
+    let mut line = String::new();
+    while log.read_line(&mut line)? != 0 {
+        count += 1;
+        line.clear();
+    }
+    Ok(count)
 }
 
 fn header_from_args(arguments: &[String], name: &str) -> Option<String> {
@@ -130,6 +139,22 @@ fn print_response(response: &Response) {
 #[cfg(test)]
 mod tests {
     use super::header_from_args;
+
+    #[test]
+    fn invocation_index_preserves_empty_lines_and_checks_the_entire_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("calls");
+        assert_eq!(super::invocation_count(&log).unwrap(), 0);
+        for text in ["", "\n", "\n{}\n", "{}\r\n{}\r", "一\n二", "{}\n\n{}"] {
+            std::fs::write(&log, text).unwrap();
+            assert_eq!(super::invocation_count(&log).unwrap(), text.lines().count());
+        }
+        std::fs::write(&log, b"{}\n{}\n\xff").unwrap();
+        assert_eq!(
+            super::invocation_count(&log).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn gh_header_parser_accepts_the_conditional_request_shape() {

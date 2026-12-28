@@ -1609,9 +1609,9 @@ fn load_claim_facts_with_runtime_and_quota_ttl_in_transaction(
 /// Count pending dispatches, uncollected processes, and worktree use in one SQLite snapshot.
 pub fn load_slot_usage(connection: &Connection) -> Result<SlotUsage, StoreError> {
     let (pending_ready_global, pending_ready_per_subscription) =
-        count_job_groups(connection, "state = 'ready' AND is_current = 1")?;
+        count_job_groups(connection, JobGroup::CurrentReady)?;
     let (launched_global, launched_per_subscription) =
-        count_job_groups(connection, "state = 'launched' AND terminal_collected = 0")?;
+        count_job_groups(connection, JobGroup::UncollectedLaunched)?;
     let live_worktrees: i64 = connection.query_row(
         "SELECT count(*) FROM worktrees w
          WHERE w.deleted_seq IS NULL AND EXISTS (
@@ -1717,24 +1717,43 @@ fn provider_counts(
     counts
 }
 
+enum JobGroup {
+    CurrentReady,
+    CurrentLaunched,
+    UncollectedLaunched,
+}
+
 fn count_job_groups(
     connection: &Connection,
-    predicate: &str,
+    group: JobGroup,
 ) -> Result<(u32, BTreeMap<String, u32>), StoreError> {
-    let sql = format!(
-        "SELECT agent_harness, count(*) FROM jobs WHERE {predicate} GROUP BY agent_harness"
-    );
-    let mut statement = connection.prepare_cached(&sql)?;
-    let rows = statement.query_map([], |row| {
+    // 目前的 ready 和 launched 共用陳述式，未收取的 launched 仍包含已被取代的 job。
+    const CURRENT: &str = "SELECT agent_harness, count(*) FROM jobs WHERE state = ?1 AND is_current = 1 GROUP BY agent_harness";
+    let (sql, state) = match group {
+        JobGroup::CurrentReady => (CURRENT, "ready"),
+        JobGroup::CurrentLaunched => (CURRENT, "launched"),
+        JobGroup::UncollectedLaunched => (
+            "SELECT agent_harness, count(*) FROM jobs WHERE state = ?1 AND terminal_collected = 0 GROUP BY agent_harness",
+            "launched",
+        ),
+    };
+    let mut statement = connection.prepare_cached(sql)?;
+    let rows = statement.query_map([state], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
+    let running = matches!(group, JobGroup::CurrentLaunched);
     let mut total = 0u32;
     let mut by_subscription = BTreeMap::new();
     for row in rows {
         let (harness, count) = row?;
-        let count = checked_count(count, "job")?;
+        let count = if running {
+            u32::try_from(count)
+                .map_err(|_| StoreError::InvalidData("running job count 超出 u32 範圍".into()))?
+        } else {
+            checked_count(count, "job")?
+        };
         total = total.saturating_add(count);
-        if harness != "local" {
+        if running || harness != "local" {
             by_subscription.insert(harness, count);
         }
     }
@@ -3466,21 +3485,8 @@ fn load_resources(
     };
     // This query runs inside the read transaction opened by `load_claim_facts`, so counts for
     // every claim share the same SQLite snapshot as the rest of ClaimFacts.
-    let mut running_statement = connection.prepare_cached(
-        "SELECT agent_harness, count(*) FROM jobs WHERE state = 'launched' AND is_current = 1 GROUP BY agent_harness",
-    )?;
-    let running_rows = running_statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-    })?;
-    let mut per_subscription = BTreeMap::new();
-    let mut running_global = 0u32;
-    for row in running_rows {
-        let (harness, count) = row?;
-        let count = u32::try_from(count)
-            .map_err(|_| StoreError::InvalidData("running job count 超出 u32 範圍".into()))?;
-        running_global = running_global.saturating_add(count);
-        per_subscription.insert(harness, count);
-    }
+    let (running_global, per_subscription) =
+        count_job_groups(connection, JobGroup::CurrentLaunched)?;
     let api_budget_remaining = load_api_budget_remaining(connection)?;
     let subscription_reservations = load_subscription_reservations(connection, reservations)?;
     let active_worktrees: i64 = connection.query_row(

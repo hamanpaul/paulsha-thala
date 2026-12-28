@@ -884,6 +884,46 @@ fn supersede_ready_job_rejects_launched_jobs_without_mutation() {
 }
 
 #[test]
+fn current_and_uncollected_job_counts_keep_local_distinct() {
+    use std::collections::BTreeMap;
+
+    let (db, facts, _) = seeded_m3(8);
+    // 其他 claim 的 job 只會影響全域和訂閱計數。依序重讀，確認陳述式的狀態參數沒有沿用前一次的值。
+    db.execute_batch(
+        "CREATE TEMP TABLE jobs AS SELECT * FROM main.jobs WHERE 0;
+         INSERT INTO jobs(claim_id, agent_harness, state, is_current, terminal_collected) VALUES
+            ('other','local','ready',1,0),
+            ('other','codex','ready',1,0),
+            ('other','codex','ready',0,0),
+            ('other','local','launched',1,0),
+            ('other','codex','launched',1,0),
+            ('other','codex','launched',0,0);",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let usage = load_slot_usage(&db).unwrap();
+        assert_eq!(usage.pending_ready_global, 2);
+        assert_eq!(usage.launched_global, 3);
+        assert_eq!(
+            usage.pending_ready_per_subscription,
+            BTreeMap::from([("codex".to_string(), 1)])
+        );
+        assert_eq!(
+            usage.launched_per_subscription,
+            BTreeMap::from([("codex".to_string(), 2)])
+        );
+        let resources = thala_store::facts::load_claim_facts(&db, &facts.claim.id)
+            .unwrap()
+            .resources;
+        assert_eq!(resources.running_jobs_global, 2);
+        assert_eq!(
+            resources.running_jobs_per_subscription,
+            BTreeMap::from([("local".to_string(), 1), ("codex".to_string(), 1)])
+        );
+    }
+}
+
+#[test]
 fn load_slot_usage_counts_ready_and_uncollected_launched() {
     let (connection, facts, budget) = seeded_m3(2);
     let launched = dispatch_record(&facts, &budget, "slot-launched", 1);

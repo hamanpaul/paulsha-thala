@@ -239,9 +239,50 @@ pub(crate) fn install_mutation_attest(
 
 /// 開啟 in-memory 資料庫，套用連線契約與全部 migration。
 pub fn open_in_memory() -> Result<Connection, StoreError> {
+    new_in_memory(migrate)
+}
+
+/// 只有 fixture 會反覆建立相同的起始狀態。每個案例仍取得自己的連線、TEMP 觸發器和資料列。
+#[cfg(feature = "fixtures")]
+pub fn open_fixture_in_memory() -> Result<Connection, StoreError> {
+    use rusqlite::backup::{Backup, StepResult};
+    use std::sync::Mutex;
+
+    fn copy_main(from: &Connection, to: &mut Connection) -> bool {
+        matches!(
+            Backup::new(from, to).and_then(|backup| backup.step(-1)),
+            Ok(StepResult::Done)
+        )
+    }
+
+    // 只保留空白 main 的副本，不保留第一次測試的連線、TEMP 觸發器或解析過的 schema。
+    static EMPTY: Mutex<Option<Connection>> = Mutex::new(None);
+    new_in_memory(|conn| {
+        // 其他測試正在初始化或無法複製時，沿用原先的完整初始化。
+        let Ok(mut seed) = EMPTY.try_lock() else {
+            return migrate(conn);
+        };
+        if let Some(template) = seed.as_ref() {
+            return if copy_main(template, conn) {
+                Ok(())
+            } else {
+                migrate(conn)
+            };
+        }
+        migrate(conn)?;
+        *seed = Connection::open_in_memory()
+            .ok()
+            .and_then(|mut template| copy_main(conn, &mut template).then_some(template));
+        Ok(())
+    })
+}
+
+fn new_in_memory(
+    initialize: impl FnOnce(&mut Connection) -> Result<(), StoreError>,
+) -> Result<Connection, StoreError> {
     let mut conn = Connection::open_in_memory()?;
     configure(&conn, false)?;
-    migrate(&mut conn)?;
+    initialize(&mut conn)?;
     install_mutation_attest(&conn, true)?;
     assert_foreign_keys_enabled(&conn)?;
     Ok(conn)
@@ -821,6 +862,63 @@ fn assert_foreign_keys_enabled(conn: &Connection) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::effective_uid_from_status;
+
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_copies_have_the_migrated_schema_and_independent_state() {
+        use rusqlite::Connection;
+
+        fn schema(conn: &Connection) -> Vec<(String, String)> {
+            conn.prepare(
+                "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL
+                 UNION ALL SELECT name, sql FROM sqlite_temp_master WHERE sql IS NOT NULL
+                 ORDER BY name, sql",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+        }
+
+        fn next(conn: &Connection) -> i64 {
+            conn.query_row("SELECT next FROM sequence WHERE name='facts'", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        }
+
+        let regular = super::open_in_memory().unwrap();
+        let first = super::open_fixture_in_memory().unwrap();
+        let second = super::open_fixture_in_memory().unwrap();
+        assert_eq!(schema(&regular), schema(&first));
+        assert_eq!(schema(&regular), schema(&second));
+        for name in [
+            "user_version",
+            "foreign_keys",
+            "recursive_triggers",
+            "busy_timeout",
+        ] {
+            let value = |conn: &Connection| {
+                conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            assert_eq!(value(&regular), value(&first), "{name}");
+            assert_eq!(value(&regular), value(&second), "{name}");
+        }
+        first
+            .execute(
+                "UPDATE sequence SET next = next + 1 WHERE name = 'facts'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(next(&first), next(&regular) + 1);
+        assert_eq!(next(&second), next(&regular));
+        assert_eq!(
+            next(&super::open_fixture_in_memory().unwrap()),
+            next(&regular)
+        );
+    }
 
     #[test]
     fn c8_d3_closed_connection_releases_inherited_maintenance_descriptor() {

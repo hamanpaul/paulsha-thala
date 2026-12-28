@@ -645,6 +645,15 @@ pub(super) struct CertifiedWindows {
 }
 
 impl CertifiedWindows {
+    // 若連單一 job 都碰不到任何認證視窗，該 job 不可能與別人形成合格的重疊。
+    pub(super) fn intersects(&self, [start, end]: [u64; 2]) -> bool {
+        start < end
+            && self
+                .windows
+                .iter()
+                .any(|window| window.window_ms[0] < end && start < window.window_ms[1])
+    }
+
     /// finalize (q) 與 evidence-draft 共用的轉換入口：`windows` 為 `load_parallel_windows` 的結果
     /// （finalize 取 `report.parallel_windows`，與 (j) 同源），`jobs` 為 `trial_jobs` 的結果。
     pub(super) fn for_freeze(
@@ -739,6 +748,12 @@ pub(super) fn route_key(model: &AgentModel) -> (String, String) {
     (model.harness.clone(), model.model.clone())
 }
 
+impl RouteIsolationEvidence {
+    pub(super) fn matches_route(&self, key: &(String, String)) -> bool {
+        self.agent_model.harness == key.0 && self.agent_model.model == key.1
+    }
+}
+
 /// 兩個 job 的視窗以正長度重疊，且整段重疊都落在某個目標 repo 的認證並行視窗內（毫秒），兩個 job 的
 /// 根 claim 都屬於該視窗（P8b）。
 pub(super) fn overlap_in_certified_window(
@@ -772,7 +787,8 @@ pub(super) fn concurrent_routes(
 ) -> bool {
     required.iter().all(|key| {
         routes.iter().any(|route| {
-            route_key(&route.agent_model) == *key
+            route.matches_route(key)
+                && certified.intersects(route.window_ms)
                 && routes
                     .iter()
                     .any(|other| isolated_overlap(route, other, certified))

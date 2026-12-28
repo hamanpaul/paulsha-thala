@@ -1441,7 +1441,7 @@ fn planner_plan_output(
     if !payload.is_object() {
         return Err(invalid(PlannerPlanErrorCode::PayloadNotObject));
     }
-    let plan = serde_json::from_value::<Plan>(payload.clone())
+    let plan = <Plan as serde::Deserialize>::deserialize(payload)
         .map_err(|_| invalid(PlannerPlanErrorCode::PlanParseFailed))?;
     if &plan.claim != claim || plan.claim != job.claim {
         return Err(invalid(PlannerPlanErrorCode::PlanClaimMismatch));

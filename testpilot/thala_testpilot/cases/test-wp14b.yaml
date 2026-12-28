@@ -1,0 +1,23 @@
+id: test-wp14b
+name: WP14b 的候選執行檔、建置識別與回復時限
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - wp14b
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1

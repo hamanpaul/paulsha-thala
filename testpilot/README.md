@@ -24,6 +24,7 @@ out="$PWD/target/testpilot"
 | 工作區 gate，含測試、Python、格式、依賴、Clippy、Windows GNU 編譯 | `gate-all` |
 | 工作區測試與 test-support | `gate-test` |
 | Cargo 原始測試流程 | `test-workspace`、`test-workspace-all`、`test-daemon-support` |
+| WP14b 建置識別、Core 的 provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8` |
 | GitHub 實際退避時間 | `test-github-backoff` |
 | 七個正式執行檔、ELF 各區段、CLI 和建置身分 | `release-native`、`release-x86-64` |
 | 七檔壓縮順序與逐檔還原 | `release-archive` |
@@ -169,6 +170,7 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 
 | 案例 | 核對與記錄 |
 | --- | --- |
+| `compare-model-evidence`、`compare-model-performance` | 取出兩版的模型查詢，比對 8,192 組 evidence 與 4,096 組統計的結果、順序與錯誤，含 752 組錯誤。再以九種資料分布交錯執行 120 次計時。 |
 | `compare-usage-cost` | 比較十二組用量、單價與預留順序。240 次計時逐次核對總金額、估計與缺價筆數。記下經過時間 `ns` 和執行緒 CPU 時間 `cpu_ns`。 |
 | `compare-raw-usage` | 以固定種子比較 3,072 組建置及審查紀錄，含七種錯誤。另對七種資料量各跑九輪，包含 30 萬行進度、8 MiB 單行及連續兩個長結果。 |
 | `compare-provider-throttle` | 取出兩版限流函式，核對 65,536 組成功事件、429、冷卻與時鐘邊界。另計時五種事件數與順序。 |

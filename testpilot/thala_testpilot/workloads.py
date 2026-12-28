@@ -14,6 +14,7 @@ from .domain import daemon_pair, domain
 from .footprint import memory
 from .inventory import summary
 from .measure import egress, measure, snapshot
+from .models import model_queries
 from .monitor import connection_memory, events, monitor_input, status, subscriptions
 from .process import Run, check
 from .profiles import profiles
@@ -64,6 +65,7 @@ def regressions(run: Run, script: str, *options: str) -> dict:
 
 
 actions = {
+    "model-queries": model_queries,
     "report": report,
     "daemon-pair": daemon_pair,
     "raw-usage": raw_usage,

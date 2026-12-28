@@ -392,3 +392,118 @@ def gate_records(run: Run) -> dict:
                         }
                     )
     return {"baseline": rev, "checks": checks, "cpu": int(cpu), **record(run, rows)}
+
+
+def proxy_lookup(run: Run) -> dict:
+    before, rev = baseline(run)
+    tools = []
+    for label, ctx in (("baseline", before), ("candidate", run)):
+        text = (
+            ctx.root / "crates/thala-daemon/src/judgment_provider/worker.rs"
+        ).read_text()
+        names = "matching_proxy_event"
+        if "initial_version(" in functions(text, names):
+            names += " input_version initial_version"
+        tools.append(
+            (
+                label,
+                ctx,
+                compile_probe(ctx, "proxy_lookup", support=functions(text, names)),
+            )
+        )
+    migration = (run.root / "crates/thala-store/migrations/0006_m5.sql").read_text()
+    schema = extract(
+        migration,
+        r"^CREATE TABLE judgment_proxy_events \(.*?^CREATE INDEX judgment_proxy_events_peer [^\n]+;$",
+        "判斷代理事件",
+    )
+    small = [
+        [],
+        ["ok"],
+        ["ok", "ok"],
+        ["ok", "bad"],
+        ["ok", "ok", "bad"],
+        ["3999", "6021"],
+        ["4000"],
+        ["6020"],
+        ["refuse"],
+        ["bad"],
+    ]
+    sizes = [(f"short-{i}", i * 8, entries, 1) for i, entries in enumerate(small)]
+    sizes += [
+        ("unique", 131072, ["ok"], 5),
+        ("ambiguous", 131072, ["ok", "ok"], 5),
+        ("wait-4096", 4096, [], 6),
+        ("wait-32768", 32768, [], 5),
+        ("million", 1048576, ["ok"], 5),
+        ("damaged", 1048576, ["ok", "ok", "bad"], 3),
+        ("window", 1048576, ["4000", "6021"], 3),
+    ]
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    waits = 0
+    db = run.work / "events.db"
+    for name, size, spec, reps in sizes:
+        mode = "wait" if name.startswith("wait-") else "once"
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.executescript(schema)
+            proxy_events(conn, size, spec)
+        expected = None
+        for trial in range(reps):
+            for version, ctx, tool in tools[::-1] if trial % 2 else tools:
+                sample = ctx.run("taskset", "-c", cpu, tool, db, mode)
+                ns = int(sample.stderr.read_text())
+                value = sample.text().strip()
+                if expected is None:
+                    expected = value
+                check(
+                    expected == value and value.startswith(("Ok(", "Err(")),
+                    "判斷代理事件不符",
+                )
+                if mode == "wait":
+                    check(
+                        ns >= 1_000_000_000 and value == "Ok(None)",
+                        "代理無符合事件時提早結束",
+                    )
+                    waits += 1
+                rows.append(
+                    {
+                        "workload": name,
+                        "round": trial + 1,
+                        "version": version,
+                        "ns": ns,
+                        "answer": value,
+                        **sample.metrics(),
+                    }
+                )
+        db.unlink()
+    return {"baseline": rev, "cpu": int(cpu), "waits": waits, **record(run, rows)}
+
+
+def proxy_events(conn, size, rowspec):
+    if size:
+        conn.execute(
+            """WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<?1)
+            INSERT INTO judgment_proxy_events SELECT 'evt-'||i,'127.0.0.1:11880',23013,'api.typesafe.ai:443',NULL,
+              '127.0.0.1:44330','203.0.113.5:443',4021,5020,32,15,i FROM rows""",
+            (size,),
+        )
+    for i, item in enumerate(rowspec):
+        t = 5000 if item in ("ok", "bad", "refuse") else int(item)
+        conn.execute(
+            "insert into judgment_proxy_events values(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                f"new-{i}",
+                "127.0.0.1:43210",
+                2**32 if item == "bad" else 23013,
+                None if item == "refuse" else "api.typesafe.ai:443",
+                "peer_uid_not_allowed" if item == "refuse" else None,
+                None,
+                None,
+                t,
+                t,
+                0,
+                0,
+                size + i + 1,
+            ),
+        )

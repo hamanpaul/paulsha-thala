@@ -1,0 +1,17 @@
+id: compare-shadow-commit
+name: 比對 shadow 寫入、回覆與交易持有時間
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - shadow-commit
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 64
+    workloads: 20
+    samples: 400

@@ -205,6 +205,32 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(CheckFailed):
             list(sample_pairs("compare-merge-queue", rows, m))
 
+    def test_elapsed_and_cpu_time_preserve_both_clocks(self):
+        rows = [
+            {"workload": "0", "version": v, "round": 1, "ns": 24, "cpu_ns": 11}
+            for v in ("baseline", "candidate")
+        ]
+
+        def read():
+            return list(
+                sample_pairs(
+                    "compare-trial-usage",
+                    rows,
+                    {"samples": 2, "workloads": 1, "ratios": {"0": 1}},
+                )
+            )
+
+        self.assertEqual(
+            read(),
+            [
+                ("compare-trial-usage/0", "ns", 24, 24),
+                ("compare-trial-usage/0", "cpu_ns", 11, 11),
+            ],
+        )
+        del rows[0]["cpu_ns"]
+        with self.assertRaises(CheckFailed):
+            read()
+
     def test_comparisons_inside_one_process_keep_clock_and_require_a_baseline(self):
         item = {
             "baseline": self.base,

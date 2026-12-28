@@ -54,6 +54,20 @@ def functions(source: str, names: str) -> str:
 
 
 def domain(run: Run, name: str) -> dict:
+    if name == "stable_order":
+        return probe(run, name, "", clock="thread_cpu")
+    if name == "json_input":
+        code = "\n".join(
+            f'const {key}:&str=include_str!(r#"{run.root / path}"#);'
+            for key, path in (
+                ("PLAN", "crates/thala-testkit/plans/development_m2.json"),
+                (
+                    "WORKFLOW",
+                    "crates/thala-domain/tests/fixtures/workflow/development.json",
+                ),
+            )
+        )
+        return probe(run, name, code, clock="thread_cpu")
     if name == "doctor_merge":
         source = (run.root / "crates/thala-daemon/src/bin/thala-daemon.rs").read_text()
         return probe(

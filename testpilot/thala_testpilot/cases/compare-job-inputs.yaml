@@ -1,0 +1,18 @@
+id: compare-job-inputs
+name: 核對 job 輸入、不同長度及異常欄位的錯誤順序和 CPU 用量
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - job_inputs
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 2048
+    samples: 72
+    workloads: 9

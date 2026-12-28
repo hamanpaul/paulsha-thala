@@ -1,0 +1,16 @@
+id: probe-stable-order
+name: 比對標準穩定排序與只排序索引的順序及 CPU 用量
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - domain
+  - stable_order
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 160
+    workloads: 160

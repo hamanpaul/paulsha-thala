@@ -89,8 +89,11 @@ def sample_pairs(case, samples, metrics):
         yield label, "cpu_ns" if clock == "thread_cpu" else "ns", a["ns"], b["ns"]
         if "peak_rss_kib" in a or "peak_rss_kib" in b:
             yield label, "peak_rss_kib", a["peak_rss_kib"], b["peak_rss_kib"]
-        if case == "compare-usage-cost":
-            yield label, "cpu_ns", a["cpu_ns"], b["cpu_ns"]
+        if case == "compare-usage-cost" or "cpu_ns" in a or "cpu_ns" in b:
+            check(
+                clock == "wall" and "cpu_ns" in a and "cpu_ns" in b, "CPU 計時沒有配對"
+            )
+            yield label, "cpu_ns", positive(a["cpu_ns"]), positive(b["cpu_ns"])
 
 
 def pairs(case: str, folder: Path, metrics: dict, read):

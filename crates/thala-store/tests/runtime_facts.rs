@@ -1542,6 +1542,70 @@ fn verified_runtime_reads_do_not_cross_connections_or_shadowed_tables() {
 }
 
 #[test]
+fn runtime_status_preserves_per_model_verification_and_first_match_errors() {
+    let db = thala_store::connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TEMP TABLE jobs AS SELECT * FROM main.jobs WHERE 0;
+         CREATE UNIQUE INDEX temp.job_attempt ON jobs(job_id, attempt);
+         CREATE TEMP TABLE job_results AS SELECT * FROM main.job_results WHERE 0;",
+    )
+    .unwrap();
+    for at in 1..=12 {
+        let SnapshotBody::Quota(mut quota) = quota_body(at) else {
+            unreachable!()
+        };
+        quota.subscription = format!("team-{at:02}");
+        quota.agent_model.harness = "codex".into();
+        quota.agent_model.model = format!("model-{}", at % 4);
+        let row = Snapshot::new(SnapshotKind::Quota, Seq(at), SnapshotBody::Quota(quota)).unwrap();
+        thala_store::write::insert_snapshot(&db, &row).unwrap();
+    }
+    let compare = || {
+        // 單次查詢沿用逐一判定，在同一份 snapshot 內才合併多個模型。
+        let read = |connection: &rusqlite::Connection| {
+            load_runtime_status(connection, 100)
+                .map(|view| view.agents)
+                .map_err(|e| e.to_string())
+        };
+        let expected = read(&db);
+        let tx = db.unchecked_transaction().unwrap();
+        assert_eq!(read(&tx), expected);
+        expected
+    };
+    assert!(compare().unwrap().iter().all(|agent| !agent.verified));
+    db.execute_batch(
+        "INSERT INTO jobs(job_id, attempt, agent_harness, agent_model)
+         VALUES ('j',1,'codex','model-1'), ('j',2,'codex','model-2'),
+                ('k',1,'codex','model-0'), ('k',2,'codex','model-3');
+         INSERT INTO job_results(job_id, attempt, binding_json, acceptance)
+         VALUES ('j',1,'{\"resolved_agent_model\":{\"harness\":\"codex\",\"model\":\"model-1\"}}','applied'),
+                ('j',2,'{\"resolved_agent_model\":{\"harness\":\"codex\",\"model\":\"model-1\"}}','applied'),
+                ('k',1,'{\"resolved_agent_model\":{\"harness\":\"claude\",\"model\":\"model-0\"}}','applied'),
+                ('k',2,'{\"resolved_agent_model\":{\"harness\":\"codex\",\"model\":\"model-3\"}}','history_only'),
+                ('k',2,'!','history_only');",
+    )
+    .unwrap();
+    let agents = compare().unwrap();
+    assert_eq!(agents.len(), 12);
+    for agent in agents {
+        assert_eq!(agent.verified, agent.agent_model.model == "model-1");
+    }
+    db.execute_batch(
+        "INSERT INTO job_results(job_id, attempt, binding_json, acceptance)
+         SELECT job_id, attempt, json_object('resolved_agent_model',
+             json_object('harness', agent_harness, 'model', agent_model)), 'applied' FROM jobs;
+         INSERT INTO job_results(job_id, attempt, binding_json, acceptance)
+         VALUES ('j',1,'!','applied');",
+    )
+    .unwrap();
+    // 各模型都已找到符合的結果時，最後一筆損壞記錄不影響判定。
+    assert!(compare().unwrap().iter().all(|agent| agent.verified));
+    db.execute("UPDATE job_results SET binding_json='!' WHERE rowid=1", [])
+        .unwrap();
+    assert!(compare().is_err());
+}
+
+#[test]
 fn quota_batches_keep_each_subscription_when_the_worker_count_grows() {
     let db = thala_store::connection::open_in_memory().unwrap();
     let mut expected = Vec::new();

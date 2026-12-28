@@ -1780,55 +1780,69 @@ pub fn load_runtime_agent_observations(
 }
 
 fn runtime_subscriptions(
-    mut quotas: RuntimeQuotas,
+    quotas: RuntimeQuotas,
     discoveries: &BTreeMap<HarnessKind, DiscoveryRecord>,
     now_unix: u64,
     weekly_quota_ttl_secs: u64,
 ) -> Vec<SubscriptionAvailability> {
-    for discovery in discoveries.values() {
-        for model in &discovery.available_models {
-            let key = (
-                harness_name(discovery.harness).to_owned(),
-                AgentModel {
-                    harness: harness_name(discovery.harness).to_owned(),
-                    model: model.clone(),
-                },
-            );
-            quotas.entry(key).or_insert_with(|| {
-                availability_inputs(discovery, harness_name(discovery.harness), model, None)
-            });
-        }
+    fn key(row: &SubscriptionAvailability) -> (&str, &str, &str) {
+        (
+            &row.subscription,
+            &row.agent_model.harness,
+            &row.agent_model.model,
+        )
     }
     let mut rows: Vec<_> = quotas.into_values().collect();
+    let stored = rows.len();
+    for discovery in discoveries.values() {
+        let harness = harness_name(discovery.harness);
+        // 每個工具只有一筆探索結果，先依借用的模型名稱去重，不複製查找鍵。
+        let mut seen = BTreeSet::new();
+        for model in &discovery.available_models {
+            let wanted = (harness, harness, model.as_str());
+            if seen.insert(model.as_str())
+                && rows[..stored]
+                    .binary_search_by(|row| key(row).cmp(&wanted))
+                    .is_err()
+            {
+                rows.push(availability_inputs(discovery, harness, model, None));
+            }
+        }
+    }
+    // 既有額度按訂閱與模型排序，新增項目後才須重新排列。
+    if rows.len() != stored {
+        rows.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
+    }
     thala_domain::resource::share_subscription_quota(&mut rows);
-    // BTreeMap 已依訂閱與模型排序。合併額度只改動觀測值，不改排序鍵。
     for row in &mut rows {
         // Weekly and five-hour quota observations have independent clocks. A shared
         // legacy valid_until value must not erase a still-current window. Preserve the
         // legacy expiry behavior only for the independent rate-limit observation.
-        let stored = &*row;
-        let legacy_valid_until = stored.valid_until_unix;
+        let legacy_valid_until = row.valid_until_unix;
         let has_window_observations =
-            stored.weekly_observed_unix.is_some() || stored.five_hour_observed_unix.is_some();
-        let mut stored = merge_quota_windows(stored, &[], now_unix, weekly_quota_ttl_secs);
-        if legacy_valid_until.is_some_and(|expires_at| now_unix >= expires_at) {
-            stored.rate_limited_retry_after_secs = None;
-        }
-        if !has_window_observations
-            && stored.weekly_remaining_pct.is_none()
-            && !stored.five_hour_exhausted
+            row.weekly_observed_unix.is_some() || row.five_hour_observed_unix.is_some();
+        // 只有探索結果、沒有額度時，合併空時窗再恢復舊期限會得到相同的值。
+        if has_window_observations || row.weekly_remaining_pct.is_some() || row.five_hour_exhausted
         {
-            stored.valid_until_unix = legacy_valid_until;
+            *row = merge_quota_windows(row, &[], now_unix, weekly_quota_ttl_secs);
+            if !has_window_observations
+                && row.weekly_remaining_pct.is_none()
+                && !row.five_hour_exhausted
+            {
+                row.valid_until_unix = legacy_valid_until;
+            }
+        }
+        if legacy_valid_until.is_some_and(|expires_at| now_unix >= expires_at) {
+            row.rate_limited_retry_after_secs = None;
         }
         if let Some(record) = discoveries
             .values()
-            .find(|record| harness_name(record.harness) == stored.subscription)
+            .find(|record| harness_name(record.harness) == row.subscription)
         {
-            stored.cli_present = record.cli_present;
-            stored.credential_ok =
+            row.cli_present = record.cli_present;
+            row.credential_ok =
                 record.cli_present && record.login != thala_domain::agent::LoginState::LoggedOut;
         }
-        *row = stored;
     }
     rows
 }
@@ -2280,11 +2294,98 @@ pub fn load_status_answers(
     Ok(())
 }
 
+// 同一份 snapshot 可能有許多訂閱，原本每次 EXISTS 都要從頭讀取 job 結果。
+// 只為本次查詢的模型保留鍵，避免記下不相關的歷史模型。
+fn verified_models(
+    connection: &Connection,
+    subscriptions: &[SubscriptionAvailability],
+) -> rusqlite::Result<Vec<bool>> {
+    fn key(subscription: &SubscriptionAvailability) -> (&str, &str) {
+        let model = &subscription.agent_model;
+        (&model.harness, &model.model)
+    }
+
+    if subscriptions.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !connection.is_autocommit() && subscriptions.len() >= 8 {
+        let mut pending = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let mut statement = connection.prepare_cached(
+            "SELECT CASE WHEN json_valid(r.binding_json) THEN coalesce(
+                     json_extract(r.binding_json, '$.resolved_agent_model.harness') = j.agent_harness
+                     AND json_extract(r.binding_json, '$.resolved_agent_model.model') = j.agent_model, 0)
+                   END, j.agent_harness, j.agent_model
+             FROM job_results r LEFT JOIN jobs j
+               ON j.job_id = r.job_id AND j.attempt = r.attempt
+             WHERE r.acceptance = 'applied'",
+        )?;
+        let mut rows = statement.query([])?;
+        loop {
+            let Some(row) = rows.next()? else {
+                if pending.is_empty() {
+                    return Ok(vec![false; subscriptions.len()]);
+                }
+                return Ok(subscriptions
+                    .iter()
+                    .map(key)
+                    .map(|(harness, model)| !pending[harness].contains(model))
+                    .collect());
+            };
+            match row.get::<_, Option<bool>>(0)? {
+                // EXISTS 在第一個符合的結果就會停下來。遇到不合法的 JSON 時，
+                // 仍由原查詢決定是否需要讀到該筆，以及應回報的錯誤。
+                None => break,
+                Some(true) => {
+                    // 可能沒有任何符合的 job 結果。找到第一筆時才整理待核對的模型。
+                    if pending.is_empty() {
+                        for (harness, model) in subscriptions.iter().map(key) {
+                            pending.entry(harness).or_default().insert(model);
+                        }
+                    }
+                    if let (Ok(harness), Ok(model)) =
+                        (row.get_ref(1)?.as_str(), row.get_ref(2)?.as_str())
+                    {
+                        if let Some(models) = pending.get_mut(harness) {
+                            models.remove(model);
+                        }
+                    }
+                }
+                Some(false) => {}
+            }
+        }
+    }
+
+    let mut statement = connection.prepare_cached(
+        "SELECT EXISTS(
+           SELECT 1 FROM jobs j JOIN job_results r
+             ON r.job_id = j.job_id AND r.attempt = j.attempt
+           WHERE j.agent_harness = ?1 AND j.agent_model = ?2
+             AND r.acceptance = 'applied'
+             AND json_extract(r.binding_json, '$.resolved_agent_model.harness') = j.agent_harness
+             AND json_extract(r.binding_json, '$.resolved_agent_model.model') = j.agent_model
+         )",
+    )?;
+    subscriptions
+        .iter()
+        .map(|s| statement.query_row(key(s), |row| row.get(0)))
+        .collect()
+}
+
 /// Load the latest persisted runtime observations without running discovery.
 pub fn load_runtime_status(
     connection: &Connection,
     now_unix: u64,
 ) -> Result<RuntimeStatusView, StoreError> {
+    load_runtime_status_with_limit(connection, now_unix, usize::MAX).map(|(view, _)| view)
+}
+
+/// 監控回覆若僅重複的版本和模型名稱就已超過行長上限，略過模型與訂閱清單的組裝。
+/// 第二個回傳值為 true 時，只供完成同一份 snapshot 的其餘檢查，不得送出這份檢視。
+pub fn load_runtime_status_with_limit(
+    connection: &Connection,
+    now_unix: u64,
+    max_json_line: usize,
+) -> Result<(RuntimeStatusView, bool), StoreError> {
     let discoveries = load_runtime_discoveries(connection, Some(now_unix))?;
     let subscriptions = runtime_subscriptions(
         load_runtime_quotas(connection)?,
@@ -2292,55 +2393,69 @@ pub fn load_runtime_status(
         now_unix,
         21_600,
     );
-    let subscription_quotas =
-        thala_domain::projection::subscription_quota_views(&subscriptions, now_unix);
-    let agents = subscriptions.into_iter()
-        .map(|availability| {
-            let discovery = discoveries
-                .values()
-                .find(|record| harness_name(record.harness) == availability.subscription);
-            let decision = decide_availability(&availability);
-            let label = match &decision {
-                AvailabilityDecision::Available if discovery.is_some_and(|record| {
-                    record.login == thala_domain::agent::LoginState::Unknown
-                }) => "登入未知",
-                AvailabilityDecision::Available => "可用",
-                AvailabilityDecision::AvailableQuotaUnknown
-                    if discovery.is_some_and(|record| {
-                        record.login == thala_domain::agent::LoginState::Unknown
-                    }) => "登入未知",
-                AvailabilityDecision::AvailableQuotaUnknown => "額度未知",
-                AvailabilityDecision::SkipToNext => "跳下一個訂閱",
-                AvailabilityDecision::TemporarilyUnavailable => "暫時不可用",
-                AvailabilityDecision::WaitingOnly { .. } => "只等待",
-                AvailabilityDecision::UnavailableDoctor => "不可用",
-            };
-            let verified: bool = connection
-                .query_row(
-                    "SELECT EXISTS(
-                       SELECT 1 FROM jobs j JOIN job_results r
-                         ON r.job_id = j.job_id AND r.attempt = j.attempt
-                       WHERE j.agent_harness = ?1 AND j.agent_model = ?2
-                         AND r.acceptance = 'applied'
-                         AND json_extract(r.binding_json, '$.resolved_agent_model.harness') = j.agent_harness
-                         AND json_extract(r.binding_json, '$.resolved_agent_model.model') = j.agent_model
-                     )",
-                    params![availability.agent_model.harness, availability.agent_model.model],
-                    |row| row.get(0),
-                )?;
-            Ok(AgentStatusView {
-                agent_model: availability.agent_model,
-                subscription: availability.subscription,
-                decision,
-                label: label.to_owned(),
-                verified,
-                discovery: discovery.cloned(),
-                observed_unix: availability.observed_unix.or_else(|| {
-                    discovery.map(|record| record.observed_unix)
-                }),
+    // 每個訂閱的 discovery 都會列出該 harness 的所有模型。只算版本和模型的 UTF-8 與引號，
+    // 跳脫字元、分隔符號和其他欄位只會再增加長度。未超過時仍由實際編碼判斷。
+    let too_large = max_json_line != usize::MAX
+        && discoveries.values().any(|record| {
+            let count = subscriptions
+                .iter()
+                .filter(|row| row.subscription == harness_name(record.harness))
+                .count();
+            let version = record.version.as_ref().map_or(0, String::len);
+            let bytes = record
+                .available_models
+                .iter()
+                .fold(version, |total, model| {
+                    total.saturating_add(model.len()).saturating_add(2)
+                });
+            bytes.saturating_mul(count) > max_json_line
+        });
+    let verified = verified_models(connection, &subscriptions)?;
+    let (subscription_quotas, agents) = if too_large {
+        // 繼續讀取其他狀態，略過不會送出的兩份模型清單。
+        (Vec::new(), Vec::new())
+    } else {
+        let subscription_quotas =
+            thala_domain::projection::subscription_quota_views(&subscriptions, now_unix);
+        let agents = subscriptions
+            .into_iter()
+            .zip(verified)
+            .map(|(availability, verified)| {
+                let discovery = discoveries
+                    .values()
+                    .find(|record| harness_name(record.harness) == availability.subscription);
+                let decision = decide_availability(&availability);
+                let label = match &decision {
+                    AvailabilityDecision::Available
+                    | AvailabilityDecision::AvailableQuotaUnknown
+                        if discovery.is_some_and(|record| {
+                            record.login == thala_domain::agent::LoginState::Unknown
+                        }) =>
+                    {
+                        "登入未知"
+                    }
+                    AvailabilityDecision::Available => "可用",
+                    AvailabilityDecision::AvailableQuotaUnknown => "額度未知",
+                    AvailabilityDecision::SkipToNext => "跳下一個訂閱",
+                    AvailabilityDecision::TemporarilyUnavailable => "暫時不可用",
+                    AvailabilityDecision::WaitingOnly { .. } => "只等待",
+                    AvailabilityDecision::UnavailableDoctor => "不可用",
+                };
+                AgentStatusView {
+                    agent_model: availability.agent_model,
+                    subscription: availability.subscription,
+                    decision,
+                    label: label.to_owned(),
+                    verified,
+                    discovery: discovery.cloned(),
+                    observed_unix: availability
+                        .observed_unix
+                        .or_else(|| discovery.map(|record| record.observed_unix)),
+                }
             })
-        })
-        .collect::<Result<Vec<_>, StoreError>>()?;
+            .collect();
+        (subscription_quotas, agents)
+    };
 
     let scanned_unix = connection
         .query_row(
@@ -2354,26 +2469,25 @@ pub fn load_runtime_status(
                 .map_err(|_| StoreError::InvalidData("skill scan 時間為負值".into()))
         })
         .transpose()?;
-    let skills = latest_skill_list(connection)?.map(|(_, list)| SkillStatusView {
-        list_digest: list.list_digest(),
-        valid: list
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry.validation, SkillValidation::Valid))
-            .map(|entry| (entry.name.clone(), entry.digest))
-            .collect(),
-        invalid: list
-            .entries
-            .into_iter()
-            .filter_map(|entry| match entry.validation {
-                SkillValidation::Valid => None,
-                SkillValidation::Invalid { reason } => Some((entry.name, reason)),
-            })
-            .collect(),
-        scanned_unix,
+    let skills = latest_skill_list(connection)?.map(|(_, list)| {
+        let list_digest = list.list_digest();
+        let mut valid = Vec::new();
+        let mut invalid = Vec::new();
+        for entry in list.entries {
+            match entry.validation {
+                SkillValidation::Valid => valid.push((entry.name, entry.digest)),
+                SkillValidation::Invalid { reason } => invalid.push((entry.name, reason)),
+            }
+        }
+        SkillStatusView {
+            list_digest,
+            valid,
+            invalid,
+            scanned_unix,
+        }
     });
     let (active_claims_per_repo, active_jobs_per_repo) = load_repo_concurrency(connection)?;
-    Ok(RuntimeStatusView {
+    let status = RuntimeStatusView {
         runtime_instance_id: load_runtime_instance(connection)?
             .map(|instance| instance.runtime_instance_id),
         isolation: None,
@@ -2396,7 +2510,8 @@ pub fn load_runtime_status(
                     .to_string();
             digest[..32].to_owned()
         }),
-    })
+    };
+    Ok((status, too_large))
 }
 
 type RepoCounts = BTreeMap<String, u32>;

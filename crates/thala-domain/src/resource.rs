@@ -210,6 +210,9 @@ pub fn share_subscription_quota(rows: &mut [SubscriptionAvailability]) {
         let five_time = row
             .five_hour_observed_unix
             .or_else(|| row.five_hour_exhausted.then_some(legacy).flatten());
+        if weekly_time.is_none() && five_time.is_none() {
+            continue;
+        }
         let entry = groups
             .entry((row.subscription.clone(), row.agent_model.harness.clone()))
             .or_insert((None, None));
@@ -229,6 +232,9 @@ pub fn share_subscription_quota(rows: &mut [SubscriptionAvailability]) {
                 entry.1 = Some(candidate);
             }
         }
+    }
+    if groups.is_empty() {
+        return;
     }
     for row in rows.iter_mut() {
         if let Some((weekly, five)) =

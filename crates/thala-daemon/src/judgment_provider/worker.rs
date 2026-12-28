@@ -709,18 +709,14 @@ fn expire_unrouted_inputs(
 
     // 路由移除後，已由其他 provider 收斂的輸入仍不能再標記為逾期。
     // 每輪只保留交集，沒有候選輸入時仍讀完所有 provider 以檢查損壞。
-    let mut provider_ids = BTreeSet::from([UNROUTED_PROVIDER_ID.to_owned()]);
-    provider_ids.extend(table.records.keys().cloned());
-    if facts::visit_judgment_provider_calls(connection, &mut |call| {
-        provider_ids.insert(call.provider_id);
-    })
-    .is_err()
-    {
+    let Ok(mut provider_ids) = facts::load_judgment_provider_ids(connection) else {
         return vec![worker_doctor(
             thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
             "無法讀取判斷提供者呼叫紀錄",
         )];
-    }
+    };
+    provider_ids.insert(UNROUTED_PROVIDER_ID.to_owned());
+    provider_ids.extend(table.records.keys().cloned());
     // 沒有須寫回的逾期輸入才可重用。此處與派送各自按 provider 核對同一份清單。
     let reuse = initial.filter(|_| inputs.is_empty() && !table.routes.is_empty());
     for provider_id in provider_ids {

@@ -985,7 +985,7 @@ pub fn stat_summary(values: &[u64]) -> Option<StatSummaryView> {
 }
 
 /// micros＝Σ tokens × 每百萬 token 單價，無條件進位到整數 micro。
-fn micros_for(tokens_and_rates: &[(u64, u64)]) -> u64 {
+fn micros_for<const N: usize>(tokens_and_rates: &[(u64, u64); N]) -> u64 {
     let total = tokens_and_rates.iter().fold(0_u128, |sum, (tokens, rate)| {
         sum + u128::from(*tokens) * u128::from(*rate)
     });
@@ -1010,7 +1010,11 @@ pub fn normalized_cost(
     let mut price_for = first_by_key(&table.entries, |row| &row.agent_model);
     let mut upper_for = first_by_key(reserve_upper, |row| &row.0);
     for record in usage {
-        let Some(price) = price_for(&record.agent_model) else {
+        let matching_price = match table.entries.as_slice() {
+            [price] => (price.agent_model == record.agent_model).then_some(price),
+            _ => price_for(&record.agent_model),
+        };
+        let Some(price) = matching_price else {
             cost.unpriced_jobs += 1;
             continue;
         };

@@ -9,6 +9,7 @@
 ### Changed
 
 - 監控服務讀取請求時省去行首與行尾的空格配置，保留字串內的空格、4 MiB 行長限制和原有錯誤處理。
+- 加入 TestPilot 案例，核對 Core 重啟、plan 驗證、子 claim 授權、隔離證據和稽核簽收。報告列出同一個行程內比對的各項時間。
 - 以 TestPilot 比對 gate 路徑、job 接受狀態、資料庫 migration 與編譯設定。報告另外核對 doctor 三組輸出，區分 CPU 和全程計時。
 - 用 TestPilot 核對 job 與預留查詢、provider 退避、gate 輸出遮蔽、doctor 和歷史報表，並分開量測測試與正式建置的七檔大小。
 - 提供 TestPilot Core 1.0.0 與 SDK 2.0 的 thala plugin，保留核對過的來源以重建效能報告。涵蓋模型查詢、建置識別、dispatch 時限、用量核算、派工餘額、限流與連線名稱比對，從候選版執行 gate、CI 與隔離容器測試、核對行為並量測耗時、峰值記憶體和執行檔大小。加入依版本逐項比對測試清單、monitor 表格、訂閱、外連時窗與證據、審查順序、snapshot 編碼、SQLite 快取與連結設定的案例。共用建置目錄時隔離不同設定的量測程式連結。

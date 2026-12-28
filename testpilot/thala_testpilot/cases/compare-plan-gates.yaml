@@ -1,0 +1,18 @@
+id: compare-plan-gates
+name: 核對 plan 的 gate 版本、技能、驗證錯誤和來源查詢次序
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - plans
+  - plan_gates
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 4096
+    samples: 72
+    workloads: 9

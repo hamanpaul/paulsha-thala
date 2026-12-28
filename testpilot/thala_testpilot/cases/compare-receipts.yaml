@@ -1,0 +1,16 @@
+id: compare-receipts
+name: 核對簽收、稽核時窗、文字輸出與重複編號
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - evidence
+  - receipts
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 4096
+    workloads: 8

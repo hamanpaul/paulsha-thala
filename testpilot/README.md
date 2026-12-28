@@ -24,7 +24,7 @@ out="$PWD/target/testpilot"
 | 工作區 gate，含測試、Python、格式、依賴、Clippy、Windows GNU 編譯 | `gate-all` |
 | 工作區測試與 test-support | `gate-test` |
 | Cargo 原始測試流程 | `test-workspace`、`test-workspace-all`、`test-daemon-support` |
-| WP14b 建置識別、Core 的 provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8` |
+| WP14b 建置識別、Core 重啟、provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8`、`test-core-restart` |
 | GitHub 實際退避時間 | `test-github-backoff` |
 | 七個正式執行檔、ELF 各區段、CLI 和建置身分 | `release-native`、`release-x86-64` |
 | 七檔壓縮順序與逐檔還原 | `release-archive` |
@@ -36,6 +36,8 @@ out="$PWD/target/testpilot"
 | job、candidate 來源及待派工結果 | `measure-job-lookup`、`measure-candidate-stage`、`compare-pending-ready` |
 | job 與帳本、預留及 merge queue | `compare-job-rows`、`compare-reservations`、`compare-merge-queue` |
 | gate 目錄與變更路徑 | `compare-gate-paths` |
+| plan 驗證與子 claim 授權 | `compare-plan-gates`、`compare-authorizations` |
+| 並行時窗、隔離證據與稽核簽收 | `compare-route-evidence`、`compare-receipts` |
 | job 接受狀態與資料庫結構 | `compare-acceptances`、`compare-migrations` |
 | LLVM 重複指令、daemon 測試建置 | `compare-profiles-outline`、`compare-test-profiles` |
 | provider 冷卻與 gate 失敗記錄 | `compare-provider-deadlines`、`compare-gate-findings`、`compare-gate-streams` |
@@ -55,6 +57,8 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 ### SQLite、告警與歷史報表
 
 - `compare-gate-paths` 以公開的 Gate 介面逐項核對 3,148,800 組實作與變更路徑，以及 349,525 種路徑驗證。計時報告使用 Linux 執行緒 CPU 時間，首項命中每批 20 萬次。
+- `compare-plan-gates`、`compare-authorizations` 各驗證 4,096 組，核對 gate、技能、查詢次序及父項變更的影響。這兩案交錯執行兩版程式，在各自的行程量測。
+- `compare-route-evidence` 檢查 8,192 組並行時窗與隔離證據。`compare-receipts` 檢查 4,096 組簽收判定與稽核文字。兩案在同一個行程內計算兩版函式的執行緒 CPU 時間。
 - `compare-acceptances` 先比對 2,400 組儲存欄位，再用三種資料量核對逐列與整批讀取。`compare-migrations` 在兩版分別建立空資料庫，比對所有主表、索引和暫存物件定義，核對外鍵、遞迴觸發器與 schema 版本。
 - `compare-profiles-outline` 使用工具鏈的 LLVM 選項，三種編譯設定都要核對七個執行檔與兩組外連輸出。`compare-test-profiles` 在各自新的目錄建置 daemon 的 lib、lifecycle、release、m5_trial_gate 四個測試目標，照原命令完整執行，再比對兩者的測試清單及忽略狀態。`test-profiles.json` 分別記錄冷建置、沿用建置的測試時間和大小。
 - `compare-doctor-cycle` 使用七組外連記錄，包含一百萬筆正常記錄、稀疏告警、重複告警、只有最後兩筆重複與最後一筆資料損壞。原版、只換讀取路徑、兩部分都更新的版本依六種次序交錯執行。三者的 `daemon-doctor.json` 必須逐位元組相同。`samples.json` 中的 `read_ns` 是衍生告警的時間，`ns` 還包含合併與寫檔。

@@ -9,10 +9,11 @@ from .ci import policy, python_checks, source_tree_contract, t0, workspace
 from .closures import closures
 from .compare import compare
 from .containers import build_image, container_suite, harness_dependencies
-from .cross_checks import acceptances, gate_paths, migrations
+from .cross_checks import acceptances, gate_paths, migrations, plans
 from .distribution import distribution
 from .doctor import doctor_cycle, history
 from .domain import daemon_pair, domain, order_pair, snapshot_encoding
+from .evidence import evidence
 from .footprint import memory
 from .gate_findings import gate_findings, gate_streams
 from .inventory import summary
@@ -92,6 +93,7 @@ actions = {
     "symbols": symbol_sizes,
     "ship-paths": ship_paths,
     "domain": domain,
+    "evidence": evidence,
     "doctor-cycle": doctor_cycle,
     "history": history,
     "job-rows": job_rows,
@@ -101,6 +103,7 @@ actions = {
     "gate-findings": gate_findings,
     "gate-streams": gate_streams,
     "gate-paths": gate_paths,
+    "plans": plans,
     "migrations": migrations,
     "acceptances": acceptances,
     "harness-dependencies": harness_dependencies,

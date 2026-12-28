@@ -326,11 +326,16 @@ pub(crate) fn worker_tick(
             }
         }
         let mut first = None;
-        if facts::visit_unconverged_shadow_inputs(connection, provider_id, u32::MAX, &mut |input| {
-            if first.is_none() && input.request.point == point {
-                first = Some(input);
-            }
-        })
+        if facts::visit_unconverged_shadow_inputs_unordered(
+            connection,
+            provider_id,
+            u32::MAX,
+            &mut |input| {
+                if input.request.point == point && earlier_input(&input, first.as_ref()) {
+                    first = Some(input);
+                }
+            },
+        )
         .is_err()
         {
             doctors.push(worker_doctor(
@@ -621,6 +626,13 @@ fn expiry_record(table: &ProviderTable, provider_id: &str) -> JudgmentProviderRe
     }
 }
 
+// 與 store 的 ORDER BY recorded_seq, shadow_id 相同。不同路由各自只保留第一筆。
+fn earlier_input(input: &ShadowInputRecord, first: Option<&ShadowInputRecord>) -> bool {
+    first.map_or(true, |previous| {
+        (input.recorded_seq, &input.id) < (previous.recorded_seq, &previous.id)
+    })
+}
+
 // 到期處理已逐筆驗證所有呼叫。只有查完該組紀錄後版本仍一致，才可重用驗證結果。
 // 其他連線提交過、無法判斷版本或索引查詢失敗時，仍逐筆核對全部紀錄。
 fn calls_for_input(
@@ -685,7 +697,7 @@ fn expire_unrouted_inputs(
     let mut initial = None;
     let mut checked = 0_u64;
     let mut inputs = Vec::new();
-    if facts::visit_unconverged_shadow_inputs(
+    if facts::visit_unconverged_shadow_inputs_unordered(
         connection,
         UNROUTED_PROVIDER_ID,
         u32::MAX,
@@ -698,7 +710,7 @@ fn expire_unrouted_inputs(
             if !table.routes.contains_key(&input.request.point)
                 && (now / 1_000).saturating_sub(input.recorded_unix) >= env.result_deadline_secs
             {
-                inputs.push(input.id);
+                inputs.push((input.recorded_seq, input.id, false));
             }
         },
     )
@@ -719,24 +731,29 @@ fn expire_unrouted_inputs(
     provider_ids.extend(table.records.keys().cloned());
     // 沒有須寫回的逾期輸入才可重用。此處與派送各自按 provider 核對同一份清單。
     let reuse = initial.filter(|_| inputs.is_empty() && !table.routes.is_empty());
+    // 只標記可能到期的項目，不必為每個 provider 建立所有未收斂識別碼的集合。
+    inputs.sort_unstable_by(|a, b| a.1.cmp(&b.1));
     for provider_id in provider_ids {
         if provider_id == UNROUTED_PROVIDER_ID
             && initial.is_some_and(|v| input_version(connection) == Some(v))
         {
             continue;
         }
-        let mut pending = BTreeSet::new();
-        if facts::visit_unconverged_shadow_inputs(
+        if facts::visit_unconverged_shadow_inputs_unordered(
             connection,
             &provider_id,
             u32::MAX,
             &mut |input| {
                 if !inputs.is_empty() {
-                    pending.insert(input.id);
+                    if let Ok(i) = inputs.binary_search_by(|(_, id, _)| id.cmp(&input.id)) {
+                        inputs[i].2 = true;
+                    }
                 } else if let Some(version) = reuse {
                     let point = input.request.point;
-                    if table.routes.get(&point) == Some(&provider_id) {
-                        routes.entry(point).or_insert((version, input));
+                    if table.routes.get(&point) == Some(&provider_id)
+                        && earlier_input(&input, routes.get(&point).map(|(_, seen)| seen))
+                    {
+                        routes.insert(point, (version, input));
                     }
                 }
             },
@@ -746,10 +763,11 @@ fn expire_unrouted_inputs(
             routes.clear();
             return vec![read_error()];
         }
-        inputs.retain(|id| pending.contains(id));
+        inputs.retain_mut(|(_, _, pending)| std::mem::take(pending));
     }
     let record = expiry_record(table, UNROUTED_PROVIDER_ID);
-    for id in inputs {
+    inputs.sort_unstable();
+    for (_, id, _) in inputs {
         let mut call = terminal_call(&record, &id, JudgmentCallOutcomeKind::Expired, 0, now);
         call.deferral = Some(JudgmentCallDeferralReason::Disabled);
         let result = unavailable_result(&id, &record, now / 1_000);
@@ -4833,6 +4851,57 @@ mod tests {
             .execute_batch("DETACH other; CREATE TEMP TABLE local_copy(value)")
             .unwrap();
         assert!(check().is_none());
+    }
+
+    #[test]
+    fn unordered_expiry_and_dispatch_keep_sequence_and_id_order() {
+        for count in [4, 36] {
+            let (_dir, connection, facts) = worker_store();
+            let first = record_sizing_input(&connection, &facts, 0, serde_json::json!({}), None);
+            for index in 1..count {
+                record_sizing_input(&connection, &facts, index, serde_json::json!({}), None);
+            }
+            // 最後插入的兩筆有相同序號，排序時應先取較小的識別碼。
+            for (id, byte) in [("a", "0"), ("b", "1")] {
+                connection.execute(
+                    "INSERT INTO judgment_shadow_inputs(shadow_id, claim_id, point, request_json,
+                         request_digest, actual_json, feature_schema_revision, recorded_unix, recorded_seq)
+                     SELECT ?1, claim_id, point, request_json, ?2, actual_json,
+                         feature_schema_revision, recorded_unix, recorded_seq
+                     FROM judgment_shadow_inputs WHERE shadow_id = ?3",
+                    rusqlite::params![id, byte.repeat(64), &first],
+                ).unwrap();
+            }
+            connection
+                .pragma_update(None, "reverse_unordered_selects", true)
+                .unwrap();
+            let expected = thala_store::facts::load_shadow_inputs(&connection).unwrap();
+            assert_eq!(expected[0].id, "a");
+            let record = provider_record(1_000);
+            let fake = Arc::new(FakeJudgmentPort::new(
+                "jev",
+                record.points.clone(),
+                record.qualification.clone(),
+                [FakeJudgmentBehaviorKind::Outcome(
+                    JudgmentCallOutcomeKind::Unavailable,
+                )],
+            ));
+            let table = provider_table(fake, record);
+            let now = now_unix_ms();
+            let mut state = WorkerState::default();
+            let env = worker_env(now, BTreeSet::new(), scan_context());
+            assert!(worker_tick(&connection, &table, &[], &mut state, &env).is_empty());
+            let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].shadow, "a");
+            let env = worker_env(now + 20_000_000, BTreeSet::new(), scan_context());
+            assert!(worker_tick(&connection, &empty_table(), &[], &mut state, &env).is_empty());
+            let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+            assert_eq!(calls.len(), expected.len());
+            for (call, input) in calls.iter().zip(expected) {
+                assert_eq!(call.shadow, input.id);
+            }
+        }
     }
 
     #[test]

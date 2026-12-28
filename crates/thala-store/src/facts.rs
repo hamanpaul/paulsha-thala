@@ -4497,18 +4497,29 @@ fn visit_shadow_input_rows(
     while let Some(key) = rows.next()? {
         let mut input = detail.query([key.get::<_, i64>(0)?])?;
         let row = input.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        let id = row.get(0)?;
-        let claim: String = row.get(1)?;
-        let job: Option<String> = row.get(2)?;
-        let attempt = row.get(3)?;
-        let request = text_column(row, 4)?;
-        let digest_text = text_column(row, 5)?;
-        let actual = text_column(row, 6)?;
-        let revision = row.get(7)?;
-        let unix: i64 = row.get(8)?;
-        let recorded = row.get(9)?;
-        result = result.and_then(|_| {
-            visit(thala_domain::capability::ShadowInputRecord {
+        visit_shadow_input_row(row, visit, &mut result)?;
+    }
+    result
+}
+
+fn visit_shadow_input_row(
+    row: &Row<'_>,
+    visit: &mut dyn FnMut(thala_domain::capability::ShadowInputRecord),
+    result: &mut Result<(), StoreError>,
+) -> rusqlite::Result<()> {
+    let id = row.get(0)?;
+    let claim: String = row.get(1)?;
+    let job: Option<String> = row.get(2)?;
+    let attempt = row.get(3)?;
+    let request = text_column(row, 4)?;
+    let digest_text = text_column(row, 5)?;
+    let actual = text_column(row, 6)?;
+    let revision = row.get(7)?;
+    let unix: i64 = row.get(8)?;
+    let recorded = row.get(9)?;
+    if result.is_ok() {
+        let input = || {
+            Ok(thala_domain::capability::ShadowInputRecord {
                 id,
                 claim: ClaimId::from(claim),
                 job: match (job, attempt) {
@@ -4525,9 +4536,46 @@ fn visit_shadow_input_rows(
                 recorded_unix: u64::try_from(unix)
                     .map_err(|_| StoreError::InvalidData("recorded_unix 為負值".into()))?,
                 recorded_seq: seq(recorded)?,
-            });
-            Ok(())
-        });
+            })
+        };
+        *result = input().map(visit);
+    }
+    Ok(())
+}
+
+/// 檢查逾期時不用保留全部輸入的順序。需要寫回的項目由呼叫端依序號與識別碼排列。
+/// 上限可能截斷資料時仍先排序再取前幾筆。失敗時應丟棄已收集的資料。
+pub fn visit_unconverged_shadow_inputs_unordered(
+    connection: &Connection,
+    provider_id: &str,
+    limit: u32,
+    visit: &mut dyn FnMut(thala_domain::capability::ShadowInputRecord),
+) -> Result<(), StoreError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT i.shadow_id, i.claim_id, i.job_id, i.attempt, i.request_json, i.request_digest,
+                i.actual_json, i.feature_schema_revision, i.recorded_unix, i.recorded_seq
+         FROM judgment_shadow_inputs i
+         LEFT JOIN judgment_shadow_results r ON r.shadow_id = i.shadow_id AND r.provider_id = ?1
+         WHERE r.shadow_id IS NULL",
+    )?;
+    let mut rows = statement.query([provider_id])?;
+    let Some(first) = rows.next()? else {
+        return Ok(());
+    };
+    // 第一筆已固定讀取的 snapshot。無法確認時保留有序查詢。
+    if !crate::connection::main_reads_are_isolated(connection).unwrap_or(false)
+        || !connection
+            .query_row("SELECT count(*) FROM judgment_shadow_inputs", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .is_ok_and(|count| count <= i64::from(limit))
+    {
+        return visit_unconverged_shadow_inputs(connection, provider_id, limit, visit);
+    }
+    let mut result = Ok(());
+    visit_shadow_input_row(first, visit, &mut result)?;
+    while let Some(row) = rows.next()? {
+        visit_shadow_input_row(row, visit, &mut result)?;
     }
     result
 }

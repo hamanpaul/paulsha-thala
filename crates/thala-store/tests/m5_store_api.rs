@@ -2080,6 +2080,39 @@ fn shadow_input_scans_keep_order_limit_and_column_error_priority() {
 }
 
 #[test]
+fn unordered_shadow_scan_keeps_the_same_pending_inputs_at_the_limit() {
+    let (conn, sample, _) = seeded_m3(2);
+    for index in 0..4 {
+        let input = shadow_input(&sample.claim.id, index, serde_json::json!({"index": index}));
+        write::record_shadow_input(&conn, &input).unwrap().unwrap();
+    }
+    conn.pragma_update(None, "reverse_unordered_selects", true)
+        .unwrap();
+    let scan = |limit| {
+        let mut inputs = Vec::new();
+        facts::visit_unconverged_shadow_inputs_unordered(&conn, "jev", limit, &mut |input| {
+            inputs.push(input)
+        })?;
+        inputs.sort_unstable_by_key(|input| input.recorded_seq);
+        Ok::<_, StoreError>(inputs)
+    };
+    for limit in [0, 1, 3, 4, u32::MAX] {
+        assert_eq!(
+            scan(limit).unwrap(),
+            facts::load_unconverged_shadow_inputs(&conn, "jev", limit).unwrap()
+        );
+    }
+    conn.execute_batch(
+        "CREATE TEMP TABLE judgment_shadow_inputs AS SELECT * FROM main.judgment_shadow_inputs;
+         UPDATE judgment_shadow_inputs SET request_json='{' WHERE recorded_seq =
+            (SELECT max(recorded_seq) FROM judgment_shadow_inputs);",
+    )
+    .unwrap();
+    assert_eq!(scan(3).unwrap().len(), 3);
+    assert!(matches!(scan(u32::MAX), Err(StoreError::Json(_))));
+}
+
+#[test]
 fn judgment_calls_for_shadow_preserve_order_and_filter_both_keys() {
     use thala_domain::judgment_provider::JudgmentCallOutcomeKind as Outcome;
     let (conn, sample, _) = seeded_m3(2);

@@ -522,6 +522,24 @@ fn x8_shadow_export_since_filters_by_recorded_seq() {
 }
 
 #[test]
+fn shadow_export_preserves_nested_values_and_since_above_sqlite_integer() {
+    let fixture = Fixture::new();
+    let first = fixture.input(0, json!({"old": "甲".repeat(8192)}));
+    let next = fixture.input(1, json!({"乙": [{"a": "\n\t"}, null, 7, true]}));
+    for (since, inputs) in [(first.recorded_seq.0, vec![next]), (u64::MAX, Vec::new())] {
+        let expected = json!({
+            "since": since, "inputs": inputs, "results": [], "calls": [],
+            "secret_scan_skipped_files": 0
+        });
+        let raw = succeed(fixture.run(&["shadow", "export", "--since", &since.to_string()]));
+        assert_eq!(
+            raw,
+            format!("{}\n", serde_json::to_string_pretty(&expected).unwrap())
+        );
+    }
+}
+
+#[test]
 fn x8_shadow_export_reports_unreadable_credential_store() {
     let fixture = Fixture::new();
     fixture.remove_credential_cache();

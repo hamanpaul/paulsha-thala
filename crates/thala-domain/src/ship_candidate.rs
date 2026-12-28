@@ -342,12 +342,13 @@ pub fn resolution_within_hunks(
     // 只有在反覆完整掃描時才需要索引，查詢順序仍決定第一個違規區段。
     let mut remaining = hunks.len().saturating_mul(4);
     let mut last = 0_usize;
+    let mut by_start = false;
     let mut index = None;
     for region in &resolution.regions {
+        let covers = |h: &ConflictHunk| {
+            h.start <= region.start && region.end <= h.end && h.file == region.file
+        };
         let inside = if hunks.len() <= 32 || remaining > 0 {
-            let covers = |h: &ConflictHunk| {
-                h.start <= region.start && region.end <= h.end && h.file == region.file
-            };
             if hunks.len() > 32 {
                 let start = last.saturating_sub(1);
                 if let Some(offset) = hunks[start..(last + 2).min(hunks.len())]
@@ -362,9 +363,21 @@ pub fn resolution_within_hunks(
             if let Some(i) = found {
                 last = i;
                 remaining = remaining.saturating_sub(i + 1);
+                by_start = remaining == 0
+                    && hunks.len() > 32
+                    && hunks.windows(2).all(|pair| pair[0].start <= pair[1].start);
             }
             found.is_some()
         } else {
+            // 已按起點排列時，先查最晚的可能區段。若它不涵蓋整段，
+            // 仍須檢查更早開始的區段以及同起點的其他檔案。
+            if by_start {
+                let end = hunks.partition_point(|h| h.start <= region.start);
+                if hunks[..end].last().is_some_and(covers) {
+                    continue;
+                }
+                by_start = false;
+            }
             let sorted = index.get_or_insert_with(|| {
                 let mut sorted: Vec<_> = hunks
                     .iter()
@@ -2284,6 +2297,14 @@ mod tests {
             });
         }
         let mut diff = ResolutionDiff { regions };
+        // 同一批資料再依起點排序。最後一個起點 3 的區段屬於另一個檔案，
+        // 不能蓋掉前面起點同為 3、終點為 22 的區段。
+        let mut ordered = hunks.clone();
+        ordered.sort_by_key(|h| h.start);
+        assert_eq!(
+            resolution_within_hunks(&diff, &ordered),
+            ResolutionSurface::WithinHunks
+        );
         assert_eq!(
             resolution_within_hunks(&diff, &hunks),
             ResolutionSurface::WithinHunks

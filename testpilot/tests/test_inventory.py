@@ -1,0 +1,102 @@
+"""成對量測需正確排除子程序摘要，保留失敗證據。"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from collections import Counter
+from pathlib import Path
+from unittest.mock import patch
+
+from thala_testpilot.compare import BASE, baseline, paired
+from thala_testpilot.inventory import compare_inventory, reports, summary
+from thala_testpilot.process import CheckFailed, Run, Sample
+
+
+class BaselineTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name)
+        self.run_ctx = Run(self.path, self.path / "work", self.path / "out", 30)
+
+    def test_local_git_revision_does_not_modify_checkout(self):
+        run = self.run_ctx
+        run.run("git", "init", "--quiet")
+        source = self.path / "state"
+        source.write_text("baseline")
+        run.run("git", "add", "state")
+        run.run(
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "test",
+        )
+        rev = run.run("git", "rev-parse", "HEAD").text().strip()
+        source.write_text("candidate")
+        with patch.dict("os.environ", THALA_TESTPILOT_BASE=rev):
+            before, sha = baseline(run)
+        self.assertEqual(sha, rev)
+        self.assertEqual((before.root / "state").read_text(), "baseline")
+        self.assertEqual(source.read_text(), "candidate")
+        self.assertNotEqual(before.env["HOME"], run.env["HOME"])
+        self.assertNotEqual(before.target, run.target)
+        self.assertTrue(before.target.is_relative_to(run.target))
+        with (
+            patch.dict("os.environ", THALA_TESTPILOT_BASE=BASE + "^"),
+            self.assertRaises(CheckFailed),
+        ):
+            baseline(run)
+
+    def test_nested_summary(self):
+        output = self.path / "out.log"
+        output.write_text(
+            "     Running tests/ok.rs (target/debug/deps/ok-1122334455667788)\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.01s\n"
+            "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.03s\n"
+            "   Doc-tests thala\n"
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+            "GATE test rc=0\n"
+        )
+        result = summary(Sample(0, 23, 1.0, 0.5, 3000, output, output))
+        self.assertEqual(
+            (result["passed"], result["ignored"], result["gates"]), (2, 1, 1)
+        )
+        with self.assertRaises(CheckFailed):
+            list(reports("   Doc-tests thala\n"))
+
+    def test_moved_to_ignored_and_duplicate(self):
+        def counts(times, skipped):
+            return {
+                "targets": Counter(x=1),
+                "tests": Counter(case=times),
+                "ignored": Counter(case=skipped),
+            }, {"elapsed_ns": 100, "passed": times - skipped, "ignored": skipped}
+
+        with patch(
+            "thala_testpilot.inventory.inventory",
+            side_effect=[counts(2, 0), counts(1, 1)],
+        ):
+            result = compare_inventory(self.run_ctx, self.run_ctx)
+        self.assertEqual(result["tests_removed"], 1)
+        self.assertEqual(result["active_removed"], 2)
+        self.assertEqual(result["ignored_added"], 1)
+
+    def test_inconsistent_result_keeps_both_outputs(self):
+        run = self.run_ctx
+        a = {"elapsed_ns": 1000, "peak_rss_kib": 9000, "exit_code": 0, "sha256": "a"}
+        b = {"elapsed_ns": 400, "peak_rss_kib": 3000, "exit_code": 0, "sha256": "b"}
+        with self.assertRaises(CheckFailed):
+            paired(run, {}, a, b)
+        pair = json.loads((run.out / "pair.json").read_text())
+        self.assertEqual(pair, {"before": a, "after": b})
+        result = paired(run, {}, a, b | {"sha256": "a"})
+        self.assertEqual(result["time_ratio"], 2.5)
+        self.assertEqual(result["rss_ratio"], 3)
+        self.assertEqual(result["equal_fields"], 2)

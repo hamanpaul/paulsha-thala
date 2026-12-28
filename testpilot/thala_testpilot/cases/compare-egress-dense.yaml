@@ -1,0 +1,24 @@
+id: compare-egress-dense
+name: 基準對照 128 個 job 的密集外連判定
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - compare
+  - egress
+  - dense
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    input_sha256: 5c14af15e5e3913dbe95bfbbd4d309c6fc63e0aba9ef96404c18cacdddce5378
+    stdout_sha256: 9a26f875c8830344b6e544a4aaab2779d52fdd6225c8e2146066373bfb649a2f
+    stderr_bytes: 0
+    verdicts: 129
+    verdict_sha256: ed364792130f63ac82690c8ea68e7567607bd55804426af1a112c62546d315c2
+  at_least:
+    equal_fields: 1
+    elapsed_ns: 1
+    peak_rss_kib: 1

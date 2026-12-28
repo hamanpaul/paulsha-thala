@@ -1,0 +1,22 @@
+id: compare-snapshot-open
+name: 基準對照 反覆建立隔離的記憶體資料庫
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - compare
+  - snapshot
+  - open
+  - '30000'
+  - '100'
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    equal_fields: 1
+    elapsed_ns: 1
+    peak_rss_kib: 1

@@ -19,3 +19,5 @@ pass_criteria:
     open_claims: 1
     agent_capability: 6000
     quota: 24000
+    git_target_tip: 1
+    skill_list: 1

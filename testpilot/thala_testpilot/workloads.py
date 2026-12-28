@@ -5,35 +5,11 @@ from __future__ import annotations
 import re
 
 from .build import probe_case
+from .compare import compare
+from .inventory import summary
 from .measure import egress, measure, snapshot
-from .process import Run, Sample, check
+from .process import Run, check
 from .release import bundle, inspect_bins
-
-
-def summary(result: Sample) -> dict:
-    metrics = result.metrics()
-    passed = failed = ignored = python = gates = 0
-    with result.stdout.open(errors="replace") as log:
-        for line in log:
-            if tests := re.match(
-                r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;", line
-            ):
-                ok, bad, skipped = map(int, tests.groups())
-                passed += ok
-                failed += bad
-                ignored += skipped
-            elif tests := re.match(r"Ran (\d+) tests? in ", line):
-                python += int(tests.group(1))
-            elif re.fullmatch(r"GATE \S+ rc=0\n?", line):
-                gates += 1
-    return dict(
-        metrics,
-        passed=passed,
-        failed=failed,
-        ignored=ignored,
-        python_tests=python,
-        gates=gates,
-    )
 
 
 def gate(run: Run, name: str) -> dict:
@@ -63,6 +39,7 @@ def regressions(run: Run, script: str, *options: str) -> dict:
 
 
 actions = {
+    "compare": compare,
     "release": inspect_bins,
     "archive": bundle,
     "measure": measure,

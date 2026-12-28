@@ -54,3 +54,16 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 - 輸出摘要取自 [效能量測](../docs/performance.md) 中相同輸入的原始結果。外連判定按 `verdict_id` 排序，排除執行當下才決定的 `recorded_unix`，核對其他欄位、輸出、錯誤與輸入摘要。
 
 子程序使用獨立的暫存 HOME，只繼承需要的工具鏈及測試資源設定。重讀案例先自行建立合成 SQLite 資料庫，所有寫入都在測試目錄中執行。若命令逾時或中斷，保留結果未確認的狀態，不重新執行同一次嘗試。
+
+## 基準與候選版對照
+
+預設用本機 Git 的 `c3e5bb0b1bef2f79de677d3847c54babdca30ef8`。指定其他基準時將 `THALA_TESTPILOT_BASE` 設成完整的 40 位 commit SHA。兩個版本各有測試目錄、Cargo target 和暫存 HOME。基準版從本機複製到暫存目錄，量測範例以候選版的同一份程式碼執行。執行前請確認本機已有該 commit。
+
+```bash
+"$tp" --root "$out" ./testpilot --case compare-release-native
+"$tp" --root "$out" ./testpilot --case compare-egress-dense --case compare-egress-evidence
+"$tp" --root "$out" ./testpilot --case compare-test-inventory
+```
+
+- 每個 `measure-*` 均有對應的 `compare-*`。另有 `compare-release-native` 與 `compare-release-x86-64`。先跑基準，接著跑候選。輸出摘要或契約欄位不一致時保留兩邊的 `pair.json` 資料並回報失敗。各項倍率為基準值除以候選值。
+- `compare-test-inventory` 執行兩版完整的 test gate，再逐個執行檔列舉測試和忽略項目，保留重複次數。計時只包含 gate。可在 `inventory.json`、`baseline/inventory.json`、`differences.json` 查看新增、移除與轉為忽略的測試。原有案例、目標或原本會執行的次數減少，以及忽略清單改變都會導致失敗。

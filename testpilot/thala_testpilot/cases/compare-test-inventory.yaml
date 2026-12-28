@@ -1,0 +1,25 @@
+id: compare-test-inventory
+name: 逐個核對基準與候選的測試名稱、執行次數及忽略狀態
+tools:
+- cargo
+- bash
+- python3
+steps:
+- id: run
+  command:
+  - compare
+  - inventory
+  timeout: 21600
+pass_criteria:
+- step: run
+  equals:
+    targets_removed: 0
+    tests_removed: 0
+    active_removed: 0
+    ignored_removed: 0
+    ignored_added: 0
+    failed: 0
+    gates: 1
+  at_least:
+    passed: 1
+    baseline_passed: 1

@@ -18,3 +18,6 @@ pass_criteria:
     checks: 3
     agent_capability: 6000
     quota: 24000
+    git_target_tip: 1
+    skill_list: 1
+    sha256: a4c90119be478528ba7c6746b55468862c4f094aeb08b861fb91349b1d716d6d

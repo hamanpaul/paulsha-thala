@@ -1,0 +1,28 @@
+id: compare-snapshot-tick
+name: 基準對照 30,000 筆觀測與 25 輪 tick 重讀
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - compare
+  - snapshot
+  - tick
+  - '30000'
+  - '25'
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    replays: 25
+    open_claims: 1
+    agent_capability: 6000
+    quota: 24000
+    git_target_tip: 1
+    skill_list: 1
+  at_least:
+    equal_fields: 1
+    elapsed_ns: 1
+    peak_rss_kib: 1

@@ -338,19 +338,46 @@ pub fn resolution_within_hunks(
     resolution: &ResolutionDiff,
     hunks: &[ConflictHunk],
 ) -> ResolutionSurface {
-    // 大量重複掃描時才建索引。先找到違規區段或只查前幾筆時不用排序。
+    // 同一檔案中連續的修改通常落在上一次命中的區段或相鄰區段。
+    // 只有在反覆完整掃描時才需要索引，查詢順序仍決定第一個違規區段。
     let mut remaining = hunks.len().saturating_mul(4);
+    let mut last = 0_usize;
+    let mut by_start = false;
     let mut index = None;
     for region in &resolution.regions {
+        let covers = |h: &ConflictHunk| {
+            h.start <= region.start && region.end <= h.end && h.file == region.file
+        };
         let inside = if hunks.len() <= 32 || remaining > 0 {
-            let found = hunks.iter().position(|hunk| {
-                hunk.file == region.file && hunk.start <= region.start && region.end <= hunk.end
-            });
+            if hunks.len() > 32 {
+                let start = last.saturating_sub(1);
+                if let Some(offset) = hunks[start..(last + 2).min(hunks.len())]
+                    .iter()
+                    .position(covers)
+                {
+                    last = start + offset;
+                    continue;
+                }
+            }
+            let found = hunks.iter().position(covers);
             if let Some(i) = found {
+                last = i;
                 remaining = remaining.saturating_sub(i + 1);
+                by_start = remaining == 0
+                    && hunks.len() > 32
+                    && hunks.windows(2).all(|pair| pair[0].start <= pair[1].start);
             }
             found.is_some()
         } else {
+            // 已按起點排列時，先查最晚的可能區段。若它不涵蓋整段，
+            // 仍須檢查更早開始的區段以及同起點的其他檔案。
+            if by_start {
+                let end = hunks.partition_point(|h| h.start <= region.start);
+                if hunks[..end].last().is_some_and(covers) {
+                    continue;
+                }
+                by_start = false;
+            }
             let sorted = index.get_or_insert_with(|| {
                 let mut sorted: Vec<_> = hunks
                     .iter()
@@ -2229,6 +2256,72 @@ mod tests {
         );
         let first = region("a", 19, 21);
         diff.regions.extend([first.clone(), region("c", 0, 1)]);
+        assert_eq!(
+            resolution_within_hunks(&diff, &hunks),
+            ResolutionSurface::OutsideHunks {
+                first_violation: first
+            }
+        );
+    }
+
+    #[test]
+    fn non_adjacent_hunks_keep_the_longest_prefix_in_each_file() {
+        let mut hunks: Vec<_> = (0..80)
+            .map(|start| ConflictHunk {
+                file: "a".into(),
+                start,
+                end: start + 1,
+            })
+            .collect();
+        let mut regions: Vec<_> = [65, 77]
+            .into_iter()
+            .cycle()
+            .take(12)
+            .map(|start| DiffRegion {
+                file: "a".into(),
+                start,
+                end: start + 1,
+            })
+            .collect();
+        // 反覆跨越不相鄰的區段後，核對同起點、被包含、局部重疊與換檔。
+        for (file, start, end) in [("a", 3, 20), ("a", 3, 22), ("a", 17, 27), ("b", 3, 8)] {
+            hunks.push(ConflictHunk {
+                file: file.into(),
+                start,
+                end,
+            });
+            regions.push(DiffRegion {
+                file: file.into(),
+                start,
+                end,
+            });
+        }
+        let mut diff = ResolutionDiff { regions };
+        // 同一批資料再依起點排序。最後一個起點 3 的區段屬於另一個檔案，
+        // 不能蓋掉前面起點同為 3、終點為 22 的區段。
+        let mut ordered = hunks.clone();
+        ordered.sort_by_key(|h| h.start);
+        assert_eq!(
+            resolution_within_hunks(&diff, &ordered),
+            ResolutionSurface::WithinHunks
+        );
+        assert_eq!(
+            resolution_within_hunks(&diff, &hunks),
+            ResolutionSurface::WithinHunks
+        );
+        let first = DiffRegion {
+            file: "a".into(),
+            start: 3,
+            end: 23,
+        };
+        diff.regions.extend([
+            first.clone(),
+            DiffRegion {
+                file: "b".into(),
+                start: 3,
+                end: 22,
+            },
+        ]);
         assert_eq!(
             resolution_within_hunks(&diff, &hunks),
             ResolutionSurface::OutsideHunks {

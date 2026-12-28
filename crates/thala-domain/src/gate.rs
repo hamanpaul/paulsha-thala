@@ -105,21 +105,53 @@ pub fn gate_self_modification(
     gate: &Gate,
     touched: Option<&BTreeSet<String>>,
 ) -> Result<(), String> {
-    if gate.implementation_paths.is_empty() {
+    let implementations = &gate.implementation_paths;
+    let Some(first) = implementations.first() else {
         return Ok(());
-    }
+    };
     let Some(touched) = touched else {
         return Err("<unknown>".to_owned());
     };
+    let Some(path) = touched.first() else {
+        return Ok(());
+    };
+    let matches = |path: &str, implementation: &str| {
+        path == implementation
+            || (implementation.ends_with('/') && path.starts_with(implementation))
+    };
+    // 兩邊都是原順序的第一筆，命中時不必再查找任何前綴。
+    if matches(path, first) {
+        return Err(first.clone());
+    }
+    if implementations.len() == 1 && (touched.len() == 1 || path > first) {
+        return Ok(());
+    }
+    // 兩組數量接近時，依序推進兩邊。已經小於當前實作路徑的變更不會匹配後續項目。
+    if touched.len().max(implementations.len()) / 4 < touched.len().min(implementations.len()) {
+        let mut changes = touched.iter().skip(1);
+        let mut path = path;
+        for implementation in implementations {
+            while path < implementation {
+                let Some(next) = changes.next() else {
+                    return Ok(());
+                };
+                path = next;
+            }
+            if matches(path, implementation) {
+                return Err(implementation.clone());
+            }
+        }
+        return Ok(());
+    }
     // 命中多層目錄時，最短的目錄前綴在排序後最先出現。
-    if touched.len() < gate.implementation_paths.len() {
+    if touched.len() < implementations.len() {
         for path in touched {
             for (slash, _) in path.match_indices('/') {
-                if let Some(prefix) = gate.implementation_paths.get(&path[..=slash]) {
+                if let Some(prefix) = implementations.get(&path[..=slash]) {
                     return Err(prefix.clone());
                 }
             }
-            if gate.implementation_paths.contains(path) {
+            if implementations.contains(path) {
                 return Err(path.clone());
             }
         }
@@ -127,14 +159,11 @@ pub fn gate_self_modification(
     }
     // 目錄前綴在排序後涵蓋一段連續路徑。若有重疊，較短的前綴也會先命中，
     // 因此依實作路徑順序找第一個符合者，結果與先走訪變更路徑相同。
-    for implementation in &gate.implementation_paths {
+    for implementation in implementations {
         if touched
             .range::<String, _>(implementation..)
             .next()
-            .is_some_and(|path| {
-                path == implementation
-                    || (implementation.ends_with('/') && path.starts_with(implementation))
-            })
+            .is_some_and(|path| matches(path, implementation))
         {
             return Err(implementation.clone());
         }
@@ -205,6 +234,40 @@ mod tests {
         };
 
         assert_eq!(gate.identity(), pin.identity());
+    }
+
+    #[test]
+    fn first_gate_path_preserves_earliest_match_and_unknown_changes() {
+        let mut gate = Gate {
+            id: "checks".into(),
+            revision: GateRevision(1),
+            how_to_execute: "true".into(),
+            required_environment: String::new(),
+            evidence_surfaces: BTreeSet::from([Surface::WorkDiff]),
+            ship_required: false,
+            implementation_paths: BTreeSet::new(),
+        };
+        let paths = |list: &[&str]| list.iter().map(|s| s.to_string()).collect();
+        assert_eq!(gate_self_modification(&gate, None), Ok(()));
+        gate.implementation_paths = paths(&["checks/"]);
+        assert_eq!(gate_self_modification(&gate, None), Err("<unknown>".into()));
+        for (changed, expected) in [
+            (vec![], Ok(())),
+            (vec!["before"], Ok(())),
+            (vec!["checks/a"], Err("checks/".into())),
+            (vec!["before", "checks/a"], Err("checks/".into())),
+            (vec!["checks0", "later"], Ok(())),
+        ] {
+            assert_eq!(
+                gate_self_modification(&gate, Some(&paths(&changed))),
+                expected
+            );
+        }
+        gate.implementation_paths = paths(&["checks/", "checks/a", "later"]);
+        assert_eq!(
+            gate_self_modification(&gate, Some(&paths(&["checks/a", "later"]))),
+            Err("checks/".into())
+        );
     }
 }
 #[cfg(test)]

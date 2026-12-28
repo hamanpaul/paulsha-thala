@@ -381,6 +381,8 @@ fn read_json_line_with_hooks<R: BufRead>(
     wait: impl Fn(&R, Duration),
 ) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
+    let mut wire_len = 0usize;
+    let mut spaces = 0;
     let mut last_activity = Instant::now();
     loop {
         set_deadline(reader, last_activity + idle_timeout);
@@ -405,13 +407,14 @@ fn read_json_line_with_hooks<R: BufRead>(
             Err(error) => return Err(error),
         };
         if available.is_empty() {
-            return Ok((!line.is_empty()).then_some(line));
+            return Ok((wire_len != 0).then_some(line));
         }
         let consumed = available
             .iter()
             .position(|byte| *byte == b'\n')
             .map_or(available.len(), |index| index + 1);
-        if line.len().saturating_add(consumed) > max_json_line {
+        wire_len = wire_len.saturating_add(consumed);
+        if wire_len > max_json_line {
             reader.consume(consumed);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -419,10 +422,26 @@ fn read_json_line_with_hooks<R: BufRead>(
             ));
         }
         let has_newline = available[consumed - 1] == b'\n';
-        line.extend_from_slice(&available[..consumed]);
+        let chunk = &available[..consumed - usize::from(has_newline)];
+        // 上限按原始位元組算。先記下尾端空格數，跨段後仍有內容才補回，
+        // 因此字串內的空格保持原樣，行首與行尾的空格不用配置記憶體。
+        let start = if line.is_empty() {
+            chunk.iter().position(|&b| b != b' ').unwrap_or(chunk.len())
+        } else {
+            0
+        };
+        let body = &chunk[start..];
+        if let Some(last) = body.iter().rposition(|&b| b != b' ') {
+            line.resize(line.len() + spaces, b' ');
+            line.extend_from_slice(&body[..=last]);
+            spaces = body.len() - last - 1;
+        } else {
+            spaces += body.len();
+        }
         reader.consume(consumed);
         last_activity = Instant::now();
         if has_newline {
+            line.push(b'\n');
             return Ok(Some(line));
         }
     }
@@ -2381,6 +2400,68 @@ mod tests {
         let mut line = vec![b'x'; content_len];
         line.push(b'\n');
         line
+    }
+
+    #[test]
+    fn request_spaces_across_reads_preserve_strings_framing_and_errors() {
+        let stop = AtomicBool::new(false);
+        let request = br#"{"protocol":3,"query":{  "query":"status","claim":"a        b   "}}"#;
+        let mut wire = b"      ".to_vec();
+        wire.extend_from_slice(request);
+        wire.extend_from_slice(b"       \n");
+        let limit = wire.len();
+        wire.extend_from_slice(b"  {}   \n     ");
+        for capacity in 1..=limit + 2 {
+            let mut reader = io::BufReader::with_capacity(capacity, wire.as_slice());
+            let mut next = || {
+                read_json_line_with_timeout_hook(
+                    &mut reader,
+                    &stop,
+                    Duration::from_secs(1),
+                    limit,
+                    |_, _| {},
+                )
+                .unwrap()
+            };
+            let first = next().unwrap();
+            assert_eq!(first.strip_suffix(b"\n").unwrap(), request);
+            assert_eq!(next().unwrap(), b"{}\n");
+            let blank = next().expect("空白行不能當作 EOF");
+            assert!(serde_json::from_slice::<super::MonitorRequest>(&blank).is_err());
+            assert!(next().is_none());
+
+            let mut reader = io::BufReader::with_capacity(capacity, wire.as_slice());
+            let err = read_json_line_with_timeout_hook(
+                &mut reader,
+                &stop,
+                Duration::from_secs(1),
+                limit - 1,
+                |_, _| {},
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn subscription_at_wire_limit_does_not_retain_padding() {
+        let stop = AtomicBool::new(false);
+        let mut request = br#"{"protocol":3,"query":{"query":"subscribe","after":0}}"#.to_vec();
+        request.resize(MAX_JSON_LINE - 1, b' ');
+        request.push(b'\n');
+        let mut reader = io::BufReader::new(request.as_slice());
+        let line = read_json_line_with_timeout(&mut reader, &stop, Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        assert!(line.capacity() < 1024);
+        let parsed = serde_json::from_slice::<super::MonitorRequest>(&line).unwrap();
+        assert!(matches!(parsed.query, MonitorQuery::Subscribe { .. }));
+        request.push(b'\n');
+        request[MAX_JSON_LINE - 1] = b' ';
+        let err =
+            read_json_line_with_timeout(&mut request.as_slice(), &stop, Duration::from_secs(1))
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

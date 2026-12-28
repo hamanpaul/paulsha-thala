@@ -1243,61 +1243,6 @@ fn doctor(connection: &Connection) -> MonitorReply {
                 Ok(entries) => view.entries.extend(entries),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             }
-            for claim in match facts::load_open_claims(connection) {
-                Ok(claims) => claims,
-                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            } {
-                let jobs = match facts::load_jobs(connection, &claim.id) {
-                    Ok(jobs) => jobs,
-                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-                };
-                let results = match facts::load_job_results(connection, &claim.id) {
-                    Ok(results) => results,
-                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-                };
-                let latest = jobs
-                    .iter()
-                    .filter(|job| {
-                        job.persona == thala_domain::persona::Persona::Planner
-                            && matches!(
-                                job.state,
-                                thala_domain::job::JobState::Terminal { collected: true }
-                            )
-                    })
-                    .filter_map(|job| {
-                        results
-                            .iter()
-                            .find(|result| result.binding.job == job.r#ref)
-                            .map(|result| (job, result))
-                    })
-                    .max_by_key(|(_, result)| result.result_seq);
-                if let Some((job, result)) = latest {
-                    if matches!(
-                        result.outcome,
-                        thala_domain::job::JobOutcome::Failed(
-                            thala_domain::job::FailureClass::OutputInvalid
-                        )
-                    ) {
-                        match facts::planner_output_diagnostic(connection, &job.r#ref) {
-                            Ok(Some(path)) => view.entries.push(DoctorEntry {
-                                kind: DoctorKind::JobUndetermined,
-                                claim: Some(claim.id.clone()),
-                                job: Some(job.r#ref.clone()),
-                                detail: format!(
-                                    "planner 輸出無效；出錯欄位 path: {}",
-                                    if path.is_empty() {
-                                        "無法定位"
-                                    } else {
-                                        &path
-                                    }
-                                ),
-                            }),
-                            Ok(None) => {}
-                            Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-                        }
-                    }
-                }
-            }
             match facts::load_runtime_agent_observations(connection) {
                 Ok((records, _)) => view
                     .entries
@@ -1726,6 +1671,88 @@ mod tests {
         assert!(!super::status_view_claims(&db).unwrap().contains(&claim));
         assert!(
             matches!(super::status(&db, Some(&claim)), MonitorReply::Status(view) if view.claims.len() == 1)
+        );
+    }
+
+    #[test]
+    fn doctor_keeps_first_planner_result_and_job_order_for_ties() {
+        use thala_domain::ids::JobId;
+        use thala_domain::job::{
+            FailureClass, JobOutcome, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+        };
+        use thala_domain::persona::Persona;
+        use thala_store::write::{accept_job_result, insert_job};
+
+        let (root, db, claim, _) = fixture();
+        let mut job = ClaimFactsBuilder::scenario_a().jobs.remove(0);
+        job.claim = claim;
+        job.persona = Persona::Planner;
+        job.current = true;
+        job.state = JobState::Terminal { collected: true };
+        // 結果順序與建立順序相反，同序號的最新結果要選最後建立的 job。
+        for (name, seq) in [("b", 12), ("a", 11), ("z", 13), ("c", 13)] {
+            job.r#ref.job = JobId::from(name);
+            job.last_runtime_envelope = Some(RuntimeEnvelope {
+                runtime_instance_id: name.into(),
+                pid: 1,
+                process_start_time: 2,
+                process_group_id: 3,
+                nonce: name.into(),
+            });
+            insert_job(&db, &job).unwrap();
+            let outcome = if seq == 13 {
+                db.execute(
+                    "INSERT INTO planner_output_diagnostics VALUES (?1,?2,'/stage',?3)",
+                    rusqlite::params![name, job.r#ref.attempt, seq],
+                )
+                .unwrap();
+                JobOutcome::Failed(FailureClass::OutputInvalid)
+            } else {
+                JobOutcome::Completed {
+                    payload: serde_json::Value::Null,
+                }
+            };
+            let result = JobResult {
+                binding: JobResultBinding {
+                    job: job.r#ref.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    runtime_instance_id: name.into(),
+                    resolved_agent_model: job.agent_model.clone(),
+                    actual_build: job.input.expected_build,
+                },
+                outcome,
+                used_skills: vec![],
+                result_seq: Seq(seq),
+                terminal_exit: Some(0),
+            };
+            accept_job_result(&db, &job, &result).unwrap();
+        }
+        let copy_result = |seq, payload: &str| {
+            db.execute(
+            "INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,payload_json,acceptance,actual_build_id)
+             SELECT job_id,attempt,?1,binding_json,'completed',?2,'history_only',actual_build_id
+             FROM job_results WHERE job_id='a' AND result_seq=11",
+            rusqlite::params![seq,payload],
+        ).unwrap()
+        };
+        assert_eq!(copy_result(14, "null"), 1);
+        let doctor = || query(&db, &MonitorQuery::Doctor, root.path(), root.path());
+        let MonitorReply::Doctor(view) = doctor() else {
+            panic!("doctor 查詢失敗")
+        };
+        let jobs: Vec<_> = view
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == DoctorKind::JobUndetermined)
+            .map(|entry| entry.job.as_ref().unwrap().job.as_ref())
+            .collect();
+        assert_eq!(jobs, ["b", "a", "c"]);
+        // 命中後仍需驗證其餘結果。
+        assert_eq!(copy_result(15, "{"), 1);
+        assert_eq!(
+            doctor(),
+            MonitorReply::Error(super::MonitorError::Malformed)
         );
     }
 

@@ -1449,35 +1449,83 @@ fn planner_plan_output(
     Ok(Some(plan))
 }
 
-/// Reconstruct the diagnostic from durable results; no extra file or DB format,
-/// and no dependence on whether Core reached the post-harvest reporting tick.
+/// 由同一份 snapshot 重建 planner 診斷。先回報所有 claim 的採納錯誤，
+/// 再按 claim 次序列出最新一次收取的無效輸出。
 pub(crate) fn planner_output_doctor_entries(
     connection: &Connection,
-) -> io::Result<Vec<thala_domain::projection::DoctorEntry>> {
+) -> Result<Vec<thala_domain::projection::DoctorEntry>, thala_store::connection::StoreError> {
+    use thala_domain::job::JobState;
+    use thala_domain::persona::Persona;
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+    use thala_store::facts;
+
     let mut entries = Vec::new();
-    for claim in thala_store::facts::load_open_claims(connection).map_err(store_error)? {
-        let jobs = thala_store::facts::load_jobs(connection, &claim.id).map_err(store_error)?;
-        let results =
-            thala_store::facts::load_job_results(connection, &claim.id).map_err(store_error)?;
-        for job in &jobs {
-            if !matches!(
-                job.state,
-                thala_domain::job::JobState::Terminal { collected: true }
-            ) {
-                continue;
+    let mut diagnostics = Vec::new();
+    for claim in facts::load_open_claims(connection)? {
+        let mut jobs = Vec::new();
+        facts::visit_jobs(connection, &claim.id, &mut |job| {
+            if job.persona == Persona::Planner
+                && matches!(job.state, JobState::Terminal { collected: true })
+            {
+                jobs.push(job);
             }
-            if let Some(result) = results.iter().find(|r| r.binding.job == job.r#ref) {
-                if let Err(error) = planner_plan_output(&claim.id, job, result) {
-                    entries.push(thala_domain::projection::DoctorEntry {
-                        kind: thala_domain::projection::DoctorKind::JobUndetermined,
-                        claim: Some(claim.id.clone()),
-                        job: Some(job.r#ref.clone()),
-                        detail: format!("error: planner plan 採納失敗；{error}；需主 agent 處理"),
-                    });
-                }
+        })?;
+        let mut pending: Vec<_> = jobs
+            .iter()
+            .enumerate()
+            .map(|(index, job)| (&job.r#ref, Some(index)))
+            .collect();
+        pending.sort_unstable_by_key(|&(reference, _)| reference);
+        let mut errors = Vec::new();
+        let mut latest = None;
+        // 每個 job 只採用第一筆結果，後續結果仍須解碼。序號相同時取最後建立的 job。
+        facts::visit_job_results(connection, &claim.id, &mut |result| {
+            let Ok(at) =
+                pending.binary_search_by(|(reference, _)| (*reference).cmp(&result.binding.job))
+            else {
+                return;
+            };
+            let Some(index) = pending[at].1.take() else {
+                return;
+            };
+            if let Err(error) = planner_plan_output(&claim.id, &jobs[index], &result) {
+                errors.push((index, error));
+            }
+            let invalid = matches!(
+                result.outcome,
+                JobOutcome::Failed(FailureClass::OutputInvalid)
+            );
+            latest = latest.max(Some((result.result_seq, index, invalid)));
+        })?;
+        errors.sort_unstable_by_key(|(index, _)| *index);
+        for (_, error) in errors {
+            entries.push(DoctorEntry {
+                kind: DoctorKind::JobUndetermined,
+                claim: Some(claim.id.clone()),
+                detail: format!("error: planner plan 採納失敗；{error}；需主 agent 處理"),
+                job: Some(error.job),
+            });
+        }
+        if let Some((_, index, true)) = latest {
+            let job = &jobs[index].r#ref;
+            if let Some(path) = facts::planner_output_diagnostic(connection, job)? {
+                diagnostics.push(DoctorEntry {
+                    kind: DoctorKind::JobUndetermined,
+                    claim: Some(claim.id),
+                    job: Some(job.clone()),
+                    detail: format!(
+                        "planner 輸出無效；出錯欄位 path: {}",
+                        if path.is_empty() {
+                            "無法定位"
+                        } else {
+                            &path
+                        }
+                    ),
+                });
             }
         }
     }
+    entries.extend(diagnostics);
     Ok(entries)
 }
 

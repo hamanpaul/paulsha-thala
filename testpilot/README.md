@@ -113,3 +113,31 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 - 可以用 `THALA_IMAGE_CI_RELEASE`、`THALA_IMAGE_CI_TEST`、`THALA_IMAGE_PROD` 指定既有映像。來源樹或類型不符會失敗。`docker-images` 比對 prod 和 ci-release 的七個檔案，並以 `--include-ignored` 執行兩個容器測試目標。
 - `docker-wp4a1`、`docker-wp8`、`docker-wp9`、`docker-wp14`、`docker-wp14b` 和 `docker-wp14c` 沿用原本的驗收腳本和結束碼。WP14 的磁碟門檻不變。WP14c 只測無憑證的處理，核對六項延後、沒有送出 job、清理與輸出掃描成功。延後的登入案例不算通過。
 - root 案例使用暫存容器和唯讀掛載，網路關閉。從這次 Cargo 的 JSON 取得測試檔。`root-ci` 取用 workflow 裡列舉和執行測試的同一段腳本。`root-layout` 逐一執行其他目標的 worktree 權限測試。`root-rc` 從發版腳本讀取容器清單。`root-more` 補跑 core、monitor、權限和發版的額外案例。失敗時 `logs` 指向該批的完整輸出。
+
+## 重播帳本、監控輸入與子程序
+
+| 案例 | 核對項目 |
+| --- | --- |
+| `compare-ledger` | 比較兩版的 16,000 筆帳本和 32,768 筆預留結果，再檢查原有摘要。歷史包含反序、同序號與混合預算，七組輸入各交錯測七輪 |
+| `compare-monitor-input` | 32 組真實連線核對空格、無效字元、EOF、換行、後續請求和 4 MiB 邊界，比對兩版每筆回覆的摘要及長度 |
+| `test-monitor-server`、`test-monitor-wire` | 原有 monitor 函式庫與八個整合測試目標 |
+| `monitor-memory` | 同一份合成資料上開啟 32 條唯讀連線，分開記錄 SQLite schema、分頁和陳述式。另量測每條連線設定 64 KiB 分頁快取和主動歸還閒置頁的差異 |
+| `compare-wait` | 同一個 ci-release 映像和同一顆 CPU，依序核對帳號查詢、普通結束、非零結束、2 MiB 管線和延遲退出。五組各交錯測九輪 |
+| `test-wait-errors` | 以 strace 核對正常等待和五種實際錯誤注入。需 Linux 支援追蹤自己的子程序 |
+
+帳本和子程序比較的 `samples.json` 逐筆列出版本、輪數、次數和內部計時。倍率是相同輸入下兩版耗時中位數的比值。監控輸入的 `wire.jsonl` 另記錄 Linux 的行程統計。
+
+## 獨立 Linux 來賓
+
+建立開機環境的案例只需執行一次。使用新的 `THALA_TESTPILOT_TARGET` 可從頭建置。量測時保留相同 target。從 ARM64 Linux 執行 IPv4 和 IPv6 案例需要 KVM、Docker、tar 和 mke2fs。
+
+```bash
+"$tp" --root "$out" ./testpilot --case prepare-arm-guest
+"$tp" --root "$out" ./testpilot --case test-ipv4 --case test-ipv6
+```
+
+- `prepare-arm-guest` 使用 repo 的 Ubuntu 版本、映像摘要、快照和 ci-release 的憑證鏈，從 [Dockerfile](thala_testpilot/probes/arm.Dockerfile) 建置來賓磁碟與 QEMU。可透過 `THALA_TESTPILOT_ARM_DISK_IMAGE` 和 `THALA_TESTPILOT_ARM_QEMU_IMAGE` 指定現有的建置映像與工具映像。可改用含有 kernel、initrd 和 check.ext4 的 `THALA_TESTPILOT_ARM_BOOT`。來賓以 [arm-init.sh](thala_testpilot/probes/arm-init.sh) 啟動。
+- 每個案例將候選版的 Git 封存、Cargo 剛建出的測試程式與 ci-test 映像裝入暫存的唯讀磁碟。來賓的 Docker 使用獨立網路，不掛載主機的 Docker socket。IPv4 需要相容的 Linux ARM64 Docker CLI，可用 `THALA_TESTPILOT_ARM_DOCKER` 指定。IPv6 使用來賓內建的 CLI。核對[測試名稱](thala_testpilot/probes/network-tests.txt)、數目和正常關機訊號。IPv4 五項與 IPv6 一項分開計算。
+- `prepare-x86-guest` 從 `THALA_TESTPILOT_X86_PACKAGES` 指向的目錄核對 [13 個 Ubuntu amd64 套件的 SHA-256](thala_testpilot/probes/x86-packages.sha256)，使用 dpkg-deb 和 cpio 建置核心與來賓檔案系統。套件只解開到暫存目錄。也可透過 `THALA_TESTPILOT_X86_BOOT` 指向已有 kernel.img 和 base.cpio 的目錄。
+- `test-linux-x86-64` 需要 `THALA_TESTPILOT_X86_QEMU_IMAGE` 指向含 qemu-system-x86_64 的本機映像。交叉編譯沿用 Cargo linker、runner 及 cc 的目標環境變數。工作區執行 thala-domain、thala-store、thala-git，需完整 Linux 核心的[十三個目標](thala_testpilot/probes/x86-targets.txt) 各自使用隔離的虛擬機。再把同一批執行檔放入單一虛擬機重跑，逐一核對檔案摘要與測試計數。
+- `test-locked-install` 直接執行既有的 amd64 容器相依套件驗收。需要獨立 buildx 時，同時設定 `THALA_TESTPILOT_BUILDX_CONFIG` 和 `THALA_TESTPILOT_BUILDX_BUILDER`。請使用專用且不含個人登入資訊的 Docker 設定。

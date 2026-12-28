@@ -1,0 +1,13 @@
+thala_git
+auto_gc
+c7_git_surfaces
+commit_object_exists
+gc_readback
+history
+identity
+m5_r102_f20_commit_lookup
+nfc_paths
+operation
+safe_directory
+worktree_refs
+m5_store_api

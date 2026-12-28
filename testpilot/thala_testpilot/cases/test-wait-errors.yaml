@@ -1,0 +1,16 @@
+id: test-wait-errors
+name: 子程序正常等待及 pidfd_open 與 ppoll 的五種錯誤
+tools:
+- cargo
+- rustc
+- strace
+steps:
+- id: run
+  command:
+  - wait-errors
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    runs: 6
+    injected: 5

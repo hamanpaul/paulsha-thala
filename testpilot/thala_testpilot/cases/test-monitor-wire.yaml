@@ -1,0 +1,39 @@
+id: test-monitor-wire
+name: 監控與 CLI 的實際連線、版本和關閉行為
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --no-fail-fast
+  - --test
+  - monitor
+  - --test
+  - m5_monitor_wire_release
+  - --test
+  - m6_monitor_recent_closures
+  - --test
+  - m6_monitor_consumer
+  - --test
+  - m6_monitor_identity
+  - --test
+  - m6_monitor_job_terminal
+  - --test
+  - m6_monitor_table_rows
+  - --test
+  - m6_monitor_closure
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 20

@@ -1,0 +1,25 @@
+id: test-linux-x86-64
+name: 在 x86_64 Linux 執行 domain、store、git 並在同一台來賓核對 13 個目標
+tools:
+- cargo
+- docker
+- cpio
+- bash
+- sha256sum
+- timeout
+- python3
+steps:
+- id: run
+  command:
+  - linux-x86
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    guest_executables: 13
+    ignored: 1
+  at_least:
+    passed: 2146
+    guest_passed: 305

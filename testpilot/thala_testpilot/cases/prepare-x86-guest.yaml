@@ -1,0 +1,16 @@
+id: prepare-x86-guest
+name: 驗證 Linux 核心與 13 個套件，組成拋棄式 x86_64 來賓
+tools:
+- dpkg-deb
+- cpio
+- bash
+steps:
+- id: run
+  command:
+  - prepare-x86
+  timeout: 1200
+pass_criteria:
+- step: run
+  equals:
+    packages: 13
+    kernel_sha256: fd1bce36d1f445baf7e5c93bf05c0eb33ae48889dddc099401f7c7f3a90ceb65

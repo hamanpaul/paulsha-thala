@@ -12,11 +12,13 @@ from .containers import build_image, container_suite
 from .distribution import distribution
 from .inventory import summary
 from .measure import egress, measure, snapshot
-from .monitor import events, status, subscriptions
+from .monitor import connection_memory, events, monitor_input, status, subscriptions
 from .process import Run, check
 from .randomized import randomized
 from .release import bundle, inspect_bins
 from .root import root_suite
+from .timings import ledger, wait_errors, wait_pair
+from .virtual import locked_install, network, prepare_arm, prepare_x86, x86_linux
 
 
 def gate(run: Run, name: str) -> dict:
@@ -46,6 +48,16 @@ def regressions(run: Run, script: str, *options: str) -> dict:
 
 
 actions = {
+    "prepare-x86": prepare_x86,
+    "linux-x86": x86_linux,
+    "locked-install": locked_install,
+    "monitor-input": monitor_input,
+    "prepare-arm": prepare_arm,
+    "network": network,
+    "connection-memory": connection_memory,
+    "ledger": ledger,
+    "wait-errors": wait_errors,
+    "wait-pair": wait_pair,
     "root": root_suite,
     "docker-build": build_image,
     "docker": container_suite,

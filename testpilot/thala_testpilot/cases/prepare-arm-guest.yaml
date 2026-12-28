@@ -1,0 +1,13 @@
+id: prepare-arm-guest
+name: 建置隔離的 ARM64 來賓核心、initrd 和 ext4 磁碟
+tools:
+- docker
+steps:
+- id: run
+  command:
+  - prepare-arm
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    boot_files: 3

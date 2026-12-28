@@ -21,7 +21,7 @@ MORE = {
 }
 
 
-def test_executables(run: Run) -> dict[str, Path]:
+def test_executables(run: Run, *names: str) -> dict[str, Path]:
     build = run.run(
         "cargo",
         "test",
@@ -30,6 +30,7 @@ def test_executables(run: Run) -> dict[str, Path]:
         "thala-daemon",
         "--features",
         "test-support",
+        *(arg for name in names for arg in ("--test", name)),
         "--no-run",
         "--message-format=json-render-diagnostics",
     )
@@ -49,7 +50,8 @@ def test_executables(run: Run) -> dict[str, Path]:
         )
         check(name not in result, f"{name} 有多個同名執行檔")
         result[name] = exe
-    check(set(CI) | MORE | {"thala_daemon"} <= result.keys(), "未建齊 root 測試")
+    required = set(names) if names else set(CI) | MORE | {"thala_daemon"}
+    check(required <= result.keys(), "未建齊測試執行檔")
     return result
 
 

@@ -1,0 +1,17 @@
+id: test-locked-install
+name: 用 amd64 Docker 驗證鎖定版本的安裝流程
+tools:
+- cargo
+- docker
+steps:
+- id: run
+  command:
+  - locked-install
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    passed: 1
+    ignored: 0

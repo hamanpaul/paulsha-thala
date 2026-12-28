@@ -85,7 +85,7 @@ def compile_probe(run: Run, name: str) -> Path:
     ]
     for package in packages:
         args.extend(("-p", package))
-    if "thala_daemon" in crates and name not in {"monitor", "closures"}:
+    if "thala_daemon" in crates and name not in {"monitor", "closures", "wait"}:
         args.extend(("--features", "thala-daemon/test-support"))
     build = run.run(*args)
     deps = run.target / "release" / "deps"

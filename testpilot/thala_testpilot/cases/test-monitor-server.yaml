@@ -1,0 +1,25 @@
+id: test-monitor-server
+name: 監控輸入、行長、訂閱與逾時
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --no-fail-fast
+  - --lib
+  - 'monitor::server::tests::'
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 20

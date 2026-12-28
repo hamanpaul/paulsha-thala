@@ -365,3 +365,128 @@ def events(run: Run, amount: str) -> dict:
         "distinct": len(set(replies)),
         "server_peak_rss_kib": stats["VmHWM"],
     }
+
+
+def connection_memory(run: Run) -> dict:
+    from .closures import fixture
+    from .measure import example
+
+    tool = compile_probe(run, "connection_memory")
+    db = fixture(run, example(run), "small")
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO notifications(claim_id,kind,cursor_seq,event_id,created_at_core) VALUES(NULL,'claim_submitted',1,'n-1',1)"
+        )
+    records = {}
+    for mode in ("default", "small", "shrink"):
+        sample = run.run(tool, db, mode)
+        groups = [list(map(int, row.split())) for row in sample.text().splitlines()]
+        check(
+            len(groups) == 32
+            and all(len(row) == 3 and min(row) >= 0 for row in groups),
+            "SQLite 未提供所有連線的狀態",
+        )
+        records[mode] = dict(
+            sample.metrics(),
+            **{
+                field: sum(col)
+                for field, col in zip(
+                    ("schema_bytes", "cache_bytes", "statement_bytes"), zip(*groups)
+                )
+            },
+        )
+    return {"clients": 32, "modes": len(records), "memory": records}
+
+
+def wire_inputs():
+    # 每個一般請求再接一行，讓斷線、錯誤後未關閉及誤吃下一行都能被偵測。
+    ready = request("decision_queue")
+    for name, data in [
+        ("normal", ready),
+        ("crlf", b" " + ready[:-1] + b" \r\n"),
+        ("blank", b"   \n"),
+        ("incomplete", b'{"protocol": 3  \n'),
+        ("raw-control", b"\v" + ready),
+        ("tab", b"\t" + ready),
+        ("invalid-utf8", b"\xff" + ready),
+        ("unknown-field", ready[:-2] + b', "other":true}\n'),
+        ("escaped", request("status", claim='   字   "   \\   ')),
+        ("unescaped", b'{"protocol":3,"query":{"query":"status","claim":"a\t   b"}}\n'),
+    ]:
+        yield name, data + ready
+    for name, data in [
+        ("eof-blank", b" " * 32),
+        ("eof", ready[:-1]),
+        ("eof-spaces", ready[:-1] + b" " * 16384),
+        ("empty", b""),
+    ]:
+        yield name, data
+    for width in (8191, 8192, 8193, 65536):
+        # 空格在引號內、物件內及空白分隔處的語意各不相同。
+        spaces = b" " * width
+        yield (
+            f"claim-{width}",
+            request("status", claim="頭" + spaces.decode() + "尾") + ready,
+        )
+        yield f"object-{width}", ready[:1] + spaces + ready[1:] + ready
+        yield f"bad-{width}", ready[:1] + spaces + b"invalid\n" + ready
+    for width in (LIMIT - 1, LIMIT, LIMIT + 1):
+        padding = b" " * (width - len(ready))
+        for name, data in [
+            ("right", ready[:-1] + padding + b"\n"),
+            ("left", padding + ready),
+        ]:
+            yield f"{name}-{width}", data + (ready if width <= LIMIT else b"")
+
+
+def monitor_input(run: Run) -> dict:
+    import shutil
+
+    from .closures import fixture
+    from .compare import baseline
+    from .measure import example
+
+    before, rev = baseline(run)
+    source = fixture(run, example(run), "small")
+    rows = []
+    for ctx in (before, run):
+        tool = compile_probe(ctx, "monitor")
+        root = ctx.work / "wire"
+        root.mkdir(mode=0o700)
+        shutil.copyfile(source, root / "db")
+        outcomes = []
+        with server(ctx, tool, root) as pid, (ctx.out / "wire.jsonl").open("w") as log:
+            for label, data in wire_inputs():
+                start = time.perf_counter_ns()
+                with client(root) as sock, sock.makefile("rb") as stream:
+                    sock.sendall(data)
+                    sock.shutdown(socket.SHUT_WR)
+                    result = stream.read(2 * LIMIT + 1)
+                check(
+                    (result == b"") == (label == "empty"),
+                    "回覆為空或應關閉時回傳額外資料",
+                )
+                elapsed = time.perf_counter_ns() - start
+                check(len(result) <= 2 * LIMIT, "回覆超過兩行容量")
+                item = {
+                    "case": label,
+                    "bytes": len(data),
+                    "input": hashlib.sha256(data).hexdigest(),
+                    "reply": hashlib.sha256(result).hexdigest(),
+                    "reply_bytes": len(result),
+                    "lines": result.count(b"\n"),
+                }
+                if label in ("normal", f"right-{LIMIT}", f"left-{LIMIT}"):
+                    check(
+                        item["lines"] == 2 and MALFORMED not in result,
+                        "合法請求未保留下一行",
+                    )
+                if label in ("eof-blank", f"right-{LIMIT + 1}", f"left-{LIMIT + 1}"):
+                    check(result == MALFORMED, "未依合約拒絕空白或超長請求")
+                outcomes.append(item)
+                log.write(
+                    json.dumps({**item, **memory(pid), "elapsed_ns": elapsed}) + "\n"
+                )
+        rows.append(outcomes)
+    check(rows[0] == rows[1], "基準版和候選版的請求行為不一致")
+    return {"baseline": rev, "requests": len(rows[0]), "identical": True}

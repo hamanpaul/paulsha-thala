@@ -42,6 +42,7 @@ thala-store.workspace = true
 thala-git.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+memchr = "2.8"
 thiserror.workspace = true
 sha2.workspace = true
 unicode-normalization.workspace = true

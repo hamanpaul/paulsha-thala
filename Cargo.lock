@@ -674,6 +674,7 @@ dependencies = [
  "clap",
  "getrandom 0.3.4",
  "libc",
+ "memchr",
  "proptest",
  "rusqlite",
  "rustix",

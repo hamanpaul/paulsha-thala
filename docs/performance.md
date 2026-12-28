@@ -131,10 +131,12 @@ cargo test -p thala-domain --lib container_events_match
 
 配對連線名稱時，先依協定、容器位址和遠端位址分組。相鄰的同名證據只有在時窗重疊時才合併，保留首末時間。TCP 在時窗內找不到名稱時，仍收錄最近一個較早時刻的全部名稱。UDP 只看時窗內的證據。同一段證據重用已排序的名稱，遇到第一筆多名事件才展開事件清單。
 
+依遠端位址分組的樣本若按時間正序或倒序排列，只查詢 job 時窗與事件前後兩秒的交集。亂序樣本逐筆核對。比對時保留相同時間的所有資料及寫入順序，另測試時鐘倒退與時間上下限。
+
 固定事件數，分別量測全部同名、同一連線交替多個名稱、來源埠重用、亂序與各自不同連線。逐列比對時間、位址、名稱、session 及順序，並分開記錄峰值記憶體和展開後的列數。
 
 ```bash
-cargo test -p thala-daemon --features test-support --lib connection_names_
+cargo test -p thala-daemon --features test-support --lib -- connection_names_ sample_windows_preserve_
 cargo test -p thala-daemon --features test-support --test m5_egress_verdict_cli --test m5_gate_egress_cli --test r101_fix_f15_egress_verdict_chain
 ```
 
@@ -285,6 +287,15 @@ cargo test -p thala-domain --lib -- finding_overrides candidate_refs_preserve in
 ```bash
 cargo test -p thala-domain --lib -- job_lookup_keeps generate_select_matches producer_progress_requires latest_selection_keeps child_outputs_share_a_walk
 cargo test -p thala-domain --test m5_wp16_child_claims
+```
+
+審查驗收標準時，已適用的審查沿用原順序。其餘 evidence 的診斷順序仍以整組是否都有序號來決定。選擇 candidate 時，逐一核對 selector 的 job、attempt 與驗收標準，同 ID 的 candidate 分別核對內容。派工計算可用 budget 時，排除目前 stage 的 Ready job 預留帳戶，維持同序號的入帳順序。
+
+只查詢 claim 在 merge queue 的位置時，保留到第一筆命中為止。後續資料仍逐列檢查欄位型別、UTF-8 及負序號，維持原有錯誤優先順序。量測時分開比較隊首、中段、末尾與不在隊列的 claim。
+
+```bash
+cargo test -p thala-domain --lib -- review_diagnostics_use_ selector_review_checks_ stage_dispatch_balance_keeps_
+cargo test -p thala-store --lib queue_prefix_preserves_
 ```
 
 ## 派工與限流

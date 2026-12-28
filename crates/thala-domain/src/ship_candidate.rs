@@ -12,6 +12,7 @@ use crate::ids::{
     GateId, RepoId, Seq, ShipCandidateId, TreeId,
 };
 use crate::judgment::{JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply};
+use crate::lookup::first_by_key;
 use crate::next_step::{
     latest_evidence_by_identity, AcceptanceCriterionEvaluation, CriterionVerdict,
 };
@@ -246,28 +247,24 @@ fn lineage_relation(
     lineage: &[Candidate],
 ) -> LineageRelation {
     let mut cursor = src;
-    let mut visited = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut by_id = first_by_key(lineage, |candidate| &candidate.id);
     let mut conflict_resolution_seen = false;
-    let mut resync_only = true;
     loop {
         if &cursor.id == ancestor {
             return if conflict_resolution_seen {
                 LineageRelation::ConflictResolutionDescendant
-            } else if resync_only {
-                LineageRelation::ResyncDescendant
             } else {
-                LineageRelation::Unrelated
+                LineageRelation::ResyncDescendant
             };
         }
-        if visited.contains(&cursor.id) {
+        if !visited.insert(&cursor.id) {
             return LineageRelation::Unrelated;
         }
-        visited.push(cursor.id.clone());
         match &cursor.lineage.origin {
             crate::candidate::CandidateOrigin::Resync { .. } => {}
             crate::candidate::CandidateOrigin::ConflictResolution { .. } => {
                 conflict_resolution_seen = true;
-                resync_only = false;
             }
             _ => return LineageRelation::Unrelated,
         }
@@ -277,14 +274,11 @@ fn lineage_relation(
         if parent == ancestor {
             return if conflict_resolution_seen {
                 LineageRelation::ConflictResolutionDescendant
-            } else if resync_only {
-                LineageRelation::ResyncDescendant
             } else {
-                LineageRelation::Unrelated
+                LineageRelation::ResyncDescendant
             };
         }
-        let Some(parent_candidate) = lineage.iter().find(|candidate| &candidate.id == parent)
-        else {
+        let Some(parent_candidate) = by_id(parent) else {
             return LineageRelation::Unrelated;
         };
         cursor = parent_candidate;
@@ -297,10 +291,11 @@ fn resync_lineage(
     lineage: &[Candidate],
 ) -> Option<Vec<CandidateId>> {
     let mut path = Vec::new();
-    let mut visited = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut by_id = first_by_key(lineage, |candidate| &candidate.id);
     let mut cursor = src;
     loop {
-        if visited.contains(&cursor.id) {
+        if !visited.insert(&cursor.id) {
             return None;
         }
         if &cursor.id == ancestor {
@@ -313,9 +308,8 @@ fn resync_lineage(
         ) {
             return None;
         }
-        visited.push(cursor.id.clone());
         path.push(cursor.id.clone());
-        cursor = lineage.iter().find(|candidate| &candidate.id == parent)?;
+        cursor = by_id(parent)?;
     }
 }
 
@@ -344,10 +338,38 @@ pub fn resolution_within_hunks(
     resolution: &ResolutionDiff,
     hunks: &[ConflictHunk],
 ) -> ResolutionSurface {
+    // 大量重複掃描時才建索引。先找到違規區段或只查前幾筆時不用排序。
+    let mut remaining = hunks.len().saturating_mul(4);
+    let mut index = None;
     for region in &resolution.regions {
-        let inside = hunks.iter().any(|hunk| {
-            hunk.file == region.file && hunk.start <= region.start && region.end <= hunk.end
-        });
+        let inside = if hunks.len() <= 32 || remaining > 0 {
+            let found = hunks.iter().position(|hunk| {
+                hunk.file == region.file && hunk.start <= region.start && region.end <= hunk.end
+            });
+            if let Some(i) = found {
+                remaining = remaining.saturating_sub(i + 1);
+            }
+            found.is_some()
+        } else {
+            let sorted = index.get_or_insert_with(|| {
+                let mut sorted: Vec<_> = hunks
+                    .iter()
+                    .map(|h| (h.file.as_str(), h.start, h.end))
+                    .collect();
+                sorted.sort_unstable();
+                // 同檔、起點不晚於查詢起點的所有 hunk 中，有單一筆能包含整段
+                // 等價於其中最大的終點涵蓋查詢終點。相鄰 hunk 不會被視為一筆。
+                for i in 1..sorted.len() {
+                    if sorted[i].0 == sorted[i - 1].0 {
+                        sorted[i].2 = sorted[i].2.max(sorted[i - 1].2);
+                    }
+                }
+                sorted
+            });
+            let key = (region.file.as_str(), region.start);
+            let i = sorted.partition_point(|&(file, start, _)| (file, start) <= key);
+            i > 0 && sorted[i - 1].0 == region.file && region.end <= sorted[i - 1].2
+        };
         if !inside {
             return ResolutionSurface::OutsideHunks {
                 first_violation: region.clone(),
@@ -2055,6 +2077,63 @@ mod tests {
     }
 
     #[test]
+    fn approval_follows_first_matching_parents_and_requires_the_ancestor_for_reuse() {
+        let ancestor = source();
+        let approval = FinalApproval {
+            work_diff: WorkDiffId::from("diff"),
+            spec_version: 1,
+            source_candidate: ancestor.id.clone(),
+            ship_candidate_id: None,
+        };
+        let mut path = vec![ancestor];
+        for i in 0..64 {
+            let parent = path.last().unwrap().id.clone();
+            let mut child = source();
+            child.id = CandidateId(format!("child-{i}"));
+            child.lineage = Lineage {
+                parent: Some(parent.clone()),
+                origin: CandidateOrigin::Resync {
+                    from: parent,
+                    new_base: CommitId::from("base"),
+                },
+            };
+            path.push(child);
+        }
+        let src = path.pop().unwrap();
+        let check = |rows: &[Candidate]| approval_applicability(&approval, &src, rows, 1, Ok(()));
+        let changed = |lineage| {
+            ApprovalApplicability::NeedsRenewal(ApprovalRenewalReason::SourceCandidateChanged {
+                lineage,
+            })
+        };
+        assert_eq!(
+            check(&path[1..]),
+            changed(LineageRelation::ResyncDescendant)
+        );
+        let via = std::iter::once(&src)
+            .chain(path[1..].iter().rev())
+            .map(|c| c.id.clone())
+            .collect();
+        let mut other = path[1].clone();
+        other.lineage.origin = CandidateOrigin::ConflictResolution {
+            from: path[0].id.clone(),
+            ship_candidate: ShipCandidateId("ship".into()),
+        };
+        path.push(other);
+        assert_eq!(
+            check(&path),
+            ApprovalApplicability::ReusableByLineage { via }
+        );
+        path.swap(1, 64);
+        assert_eq!(
+            check(&path),
+            changed(LineageRelation::ConflictResolutionDescendant)
+        );
+        path[1].lineage.parent = Some(src.id.clone());
+        assert_eq!(check(&path), changed(LineageRelation::Unrelated));
+    }
+
+    #[test]
     fn resync_lineage_rejects_parent_cycles() {
         let mut first = source();
         let second = Candidate::new(
@@ -2112,6 +2191,50 @@ mod tests {
         );
         assert_eq!(surfaces.surfaces[&Surface::Spec], Digest([9; 32]));
         assert_eq!(surfaces.observed_seq, Seq(0));
+    }
+
+    #[test]
+    fn indexed_hunks_require_one_enclosing_range_and_keep_first_violation() {
+        let mut hunks: Vec<_> = (0..64)
+            .rev()
+            .map(|i| ConflictHunk {
+                file: "a".into(),
+                start: i,
+                end: i + 1,
+            })
+            .collect();
+        hunks.push(ConflictHunk {
+            file: "b".into(),
+            start: 0,
+            end: u32::MAX,
+        });
+        hunks.push(ConflictHunk {
+            file: "a".into(),
+            start: 1,
+            end: 20,
+        });
+        let region = |file: &str, start, end| DiffRegion {
+            file: file.into(),
+            start,
+            end,
+        };
+        let mut diff = ResolutionDiff {
+            regions: vec![region("a", 0, 1); 10],
+        };
+        diff.regions
+            .extend([region("a", 15, 20), region("b", 0, u32::MAX)]);
+        assert_eq!(
+            resolution_within_hunks(&diff, &hunks),
+            ResolutionSurface::WithinHunks
+        );
+        let first = region("a", 19, 21);
+        diff.regions.extend([first.clone(), region("c", 0, 1)]);
+        assert_eq!(
+            resolution_within_hunks(&diff, &hunks),
+            ResolutionSurface::OutsideHunks {
+                first_violation: first
+            }
+        );
     }
 
     #[test]

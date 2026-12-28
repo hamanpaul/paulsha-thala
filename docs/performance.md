@@ -316,6 +316,8 @@ cargo test -p thala-domain --test m3_pending_ready
 cargo test -p thala-daemon --features test-support --lib --test m5_trial_gate --test m5_report --test m5_github -- throttle m5_thr
 ```
 
+核對 ship candidate 的父節點時保留最早同名 candidate，並依序檢查是否循環。衝突解法反覆比對大量區段時，按檔名和起點排序並記住同檔先前最大的終點。每個修改區段都必須由單一原始區段完整涵蓋，仍按輸入順序回報第一個違規區段。
+
 ## 試跑用量
 
 同一批 job 按原順序核對用量，只有第一筆符合條件時才準備明細查詢。下次呼叫重新核對讀取權限。依 harness、profile 和模型分組，保留未指定模型的共用列與重複列。對照臂樣本沒有 profile，必須能歸到唯一一列。先驗證所有 review 的完整性與歸屬，再依樣本順序讀取不可觀測用量的配對預留。兩臂的共用週額度仍按模型分別合計後換算。

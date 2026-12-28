@@ -262,8 +262,18 @@ impl SecretScan {
     }
 
     fn check(&mut self, text: &[u8], starts: std::ops::Range<usize>) {
+        // 結果依規則編號輸出，掃描中的命中次序不影響結果。仍讀完檔案並計算摘要。
+        use memchr::memchr3_iter;
         let hits = &mut self.hits;
-        for start in starts {
+        if starts.is_empty() || hits.iter().all(|hit| *hit) {
+            return;
+        }
+        let bytes = &text[starts.clone()];
+        let candidates = memchr3_iter(b's', b'b', b'g', bytes)
+            .chain(memchr3_iter(b'S', b'B', b'G', bytes))
+            .chain(memchr3_iter(b'-', b'/', b':', bytes));
+        for offset in candidates {
+            let start = starts.start + offset;
             let rest = &text[start..];
             match rest[0].to_ascii_lowercase() {
                 b's' if begins(rest, b"sk-") => {

@@ -264,53 +264,10 @@ impl SecretScan {
     fn check(&mut self, text: &[u8], starts: std::ops::Range<usize>) {
         // 結果依規則編號輸出，掃描中的命中次序不影響結果。仍讀完檔案並計算摘要。
         use memchr::memchr3_iter;
-        let hits = &mut self.hits;
-        if starts.is_empty() || hits.iter().all(|hit| *hit) {
+        if starts.is_empty() || self.hits.iter().all(|hit| *hit) {
             return;
         }
         let bytes = &text[starts.clone()];
-        let mut check = |start: usize| {
-            let rest = &text[start..];
-            match rest[0].to_ascii_lowercase() {
-                b's' if begins(rest, b"sk-") => {
-                    hits[0] |= begins(&rest[3..], b"ant-");
-                    hits[1] |= begins(&rest[3..], b"proj-");
-                    hits[2] |= rest
-                        .get(3..=LOOK_AHEAD)
-                        .is_some_and(|s| s.iter().all(|&b| is_word(b) || b == b'-'));
-                }
-                b'b' if begins(rest, b"bearer") => {
-                    hits[3] |= (start == 0 || !is_word(text[start - 1]))
-                        && !rest.get(6).copied().is_some_and(is_word);
-                }
-                b'g' => {
-                    hits[4] |= begins(rest, b"ghp_");
-                    hits[5] |= begins(rest, b"github_pat_");
-                }
-                b'-' => hits[6] |= begins(rest, b"-----begin"),
-                b'/' if starts_absolute(text, start) => {
-                    hits[7] |= [concat!("/ho", "me/"), concat!("/us", "ers/")]
-                        .iter()
-                        .any(|root| {
-                            begins(rest, root.as_bytes())
-                                && rest.get(root.len()).copied().is_some_and(is_name)
-                        });
-                }
-                b':' if start > 0
-                    && text[start - 1].is_ascii_alphabetic()
-                    && starts_absolute(text, start - 1) =>
-                {
-                    // 兩處分隔符都接受斜線、反斜線或 JSON 跳脫的雙反斜線。
-                    hits[7] |= after_separator(&rest[1..])
-                        .filter(|s| begins(s, b"users"))
-                        .and_then(|s| after_separator(&s[5..]))
-                        .and_then(|s| s.first())
-                        .copied()
-                        .is_some_and(is_name);
-                }
-                _ => {}
-            }
-        };
         // 起始字元密集時直接逐位元組判定，避免迭代器反覆搜尋相鄰位置。
         // 每段只看開頭決定走法，兩條路都會檢查整段。
         let dense = bytes.len() < 64
@@ -326,15 +283,62 @@ impl SecretScan {
                 >= 8;
         if dense {
             for start in starts {
-                check(start);
+                self.check_at(text, start);
             }
         } else {
             for offset in memchr3_iter(b's', b'b', b'g', bytes)
                 .chain(memchr3_iter(b'S', b'B', b'G', bytes))
                 .chain(memchr3_iter(b'-', b'/', b':', bytes))
             {
-                check(starts.start + offset);
+                self.check_at(text, starts.start + offset);
             }
+        }
+    }
+    #[inline(always)]
+    fn check_at(&mut self, text: &[u8], start: usize) {
+        let hits = &mut self.hits;
+        let rest = &text[start..];
+        match rest[0].to_ascii_lowercase() {
+            b's' if begins(rest, b"sk-") => {
+                hits[0] |= begins(&rest[3..], b"ant-");
+                hits[1] |= begins(&rest[3..], b"proj-");
+                hits[2] |= rest
+                    .get(3..=LOOK_AHEAD)
+                    .is_some_and(|s| s.iter().all(|&b| is_word(b) || b == b'-'));
+            }
+            b'b' if begins(rest, b"bearer") => {
+                hits[3] |= (start == 0 || !is_word(text[start - 1]))
+                    && !rest.get(6).copied().is_some_and(is_word);
+            }
+            b'g' => match rest.get(1) {
+                Some(b'h' | b'H') => hits[4] |= begins(rest, b"ghp_"),
+                Some(b'i' | b'I') => hits[5] |= begins(rest, b"github_pat_"),
+                _ => {}
+            },
+            b'-' if matches!(rest.get(5), Some(b'b' | b'B')) => {
+                hits[6] |= begins(rest, b"-----begin")
+            }
+            b'/' if starts_absolute(text, start) => {
+                hits[7] |= [concat!("/ho", "me/"), concat!("/us", "ers/")]
+                    .iter()
+                    .any(|root| {
+                        begins(rest, root.as_bytes())
+                            && rest.get(root.len()).copied().is_some_and(is_name)
+                    });
+            }
+            b':' if start > 0
+                && text[start - 1].is_ascii_alphabetic()
+                && starts_absolute(text, start - 1) =>
+            {
+                // 兩處分隔符都接受斜線、反斜線或 JSON 跳脫的雙反斜線。
+                hits[7] |= after_separator(&rest[1..])
+                    .filter(|s| begins(s, b"users"))
+                    .and_then(|s| after_separator(&s[5..]))
+                    .and_then(|s| s.first())
+                    .copied()
+                    .is_some_and(is_name);
+            }
+            _ => {}
         }
     }
 }

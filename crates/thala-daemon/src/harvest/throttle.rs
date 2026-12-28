@@ -28,8 +28,8 @@ fn throttle_observed_by(observed_unix: u64, now: u64) -> bool {
     observed_unix <= now.saturating_add(THROTTLE_CLOCK_SKEW_SECS)
 }
 
-pub(crate) fn derive_throttle_state(
-    events_for_provider: &[ProviderThrottleRecord],
+pub(crate) fn derive_throttle_state<'a>(
+    events_for_provider: impl IntoIterator<Item = &'a ProviderThrottleRecord>,
     successes_after: &[u64],
     now: u64,
     envelope: &TrialEnvelopeRecord,
@@ -39,21 +39,44 @@ pub(crate) fn derive_throttle_state(
     // Success resets the streak, preserving cooling already triggered.
     // 時刻只有秒精度；同秒成功先於 429，避免把同秒觀察到的 429 清掉。
     let mut observations: Vec<_> = events_for_provider
-        .iter()
-        .map(|event| (event.observed_unix, true))
-        .chain(successes_after.iter().map(|time| (*time, false)))
-        .filter(|(time, is_throttle)| {
-            *time <= now || (*is_throttle && throttle_observed_by(*time, now))
-        })
+        .into_iter()
+        .map(|event| event.observed_unix)
+        .filter(|&time| throttle_observed_by(time, now))
         .collect();
+    if observations.is_empty() {
+        return (0, 0, 0);
+    }
+    // store 依事件時刻讀取，成功紀錄則不保證順序。分別排序後依時間合併，
+    // 不需要複製事件編號、job 與所有成功紀錄。
     observations.sort_unstable();
+    derive_sorted_throttle_state(&observations, successes_after, now, envelope)
+}
+
+fn derive_sorted_throttle_state(
+    observations: &[u64],
+    successes_after: &[u64],
+    now: u64,
+    envelope: &TrialEnvelopeRecord,
+) -> (u32, u64, u64) {
+    let mut sorted;
+    let successes = if successes_after.windows(2).all(|w| w[0] <= w[1]) {
+        successes_after
+    } else {
+        sorted = successes_after.to_vec();
+        sorted.sort_unstable();
+        &sorted
+    };
+    let mut successes = successes
+        .iter()
+        .copied()
+        .take_while(|&t| t <= now)
+        .peekable();
     let mut consecutive = 0u32;
     let mut cooling = 0u64;
     let mut cooling_until = 0u64;
-    for (time, is_throttle) in observations {
-        if !is_throttle {
+    for &time in observations {
+        while successes.next_if(|&t| t <= time).is_some() {
             consecutive = 0;
-            continue;
         }
         consecutive = consecutive.saturating_add(1);
         // 與 domain `throttle_condition` 同為 `>=`：達門檻後每次 429 都續開冷卻；
@@ -64,6 +87,9 @@ pub(crate) fn derive_throttle_state(
                 cooling.saturating_add(until.min(now).saturating_sub(time.max(cooling_until)));
             cooling_until = cooling_until.max(until);
         }
+    }
+    if successes.next().is_some() {
+        consecutive = 0;
     }
     (consecutive, cooling, cooling_until)
 }
@@ -92,25 +118,21 @@ fn provider_throttle_deadlines_in(
     config: &DaemonConfig,
     now: u64,
 ) -> Result<BTreeMap<ProviderKind, u64>, StoreError> {
-    let events = thala_store::facts::load_provider_throttle_events(connection)?;
+    let mut events = BTreeMap::<ProviderKind, Vec<u64>>::new();
     let mut deadlines: BTreeMap<ProviderKind, u64> = BTreeMap::new();
-    for event in events
-        .iter()
-        .filter(|event| throttle_observed_by(event.observed_unix, now))
-    {
+    let mut capped = None;
+    thala_store::facts::visit_provider_throttle_events(connection, |event| {
+        if !throttle_observed_by(event.observed_unix, now) {
+            return;
+        }
+        events
+            .entry(event.provider)
+            .or_default()
+            .push(event.observed_unix);
         if let Some(retry) = event.retry_after_secs {
-            // 上游回傳的 retry-after 可能遠大於合理值（最大為 u32::MAX）；超過上限一律夾為 24 小時。
             let retry = u64::from(retry);
             if retry > RETRY_AFTER_CAP_SECS {
-                // 每次 tick 都會重算 deadline，只印一次診斷，避免洗版（同 suspend_after_throttle 的 WARNED 做法）。
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!(
-                        "警告：provider {:?} 的 retry-after 超過上限（{retry} 秒），已夾為 {RETRY_AFTER_CAP_SECS} 秒",
-                        event.provider
-                    );
-                }
+                capped.get_or_insert((event.provider, retry));
             }
             let until = event
                 .observed_unix
@@ -119,6 +141,15 @@ fn provider_throttle_deadlines_in(
                 let deadline = deadlines.entry(event.provider).or_default();
                 *deadline = (*deadline).max(until);
             }
+        }
+    })?;
+    // 原本讀完全部事件才印出第一筆超過上限的診斷。損壞的後續列不得消耗這次警告。
+    if let Some((provider, retry)) = capped {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "警告：provider {provider:?} 的 retry-after 超過上限（{retry} 秒），已夾為 {RETRY_AFTER_CAP_SECS} 秒"
+            );
         }
     }
     // A freeze supplies the trial's thresholds. Outside a trial the spec defaults
@@ -151,23 +182,14 @@ fn provider_throttle_deadlines_in(
         },
         |(freeze, installed)| (freeze.envelope, installed),
     );
-    let events: Vec<_> = events
-        .into_iter()
-        .filter(|event| {
-            event.observed_unix >= installed && throttle_observed_by(event.observed_unix, now)
-        })
-        .collect();
+    // retry-after 不受凍結起點限制。只有連續次數和冷卻時間從安裝當下算起。
+    events.retain(|_, times| times.last().is_some_and(|&time| time >= installed));
     if !events.is_empty() {
         let successes = provider_successes(connection, config, installed, now)?;
-        let providers: BTreeSet<_> = events.iter().map(|event| event.provider).collect();
-        for provider in providers {
-            let events: Vec<_> = events
-                .iter()
-                .filter(|event| event.provider == provider)
-                .cloned()
-                .collect();
-            let (_, _, until) = derive_throttle_state(
-                &events,
+        for (provider, times) in events {
+            let first = times.partition_point(|&time| time < installed);
+            let (_, _, until) = derive_sorted_throttle_state(
+                &times[first..],
                 successes.get(&provider).map_or(&[], Vec::as_slice),
                 now,
                 &envelope,
@@ -285,13 +307,8 @@ pub(crate) fn suspend_after_throttle(
     }
     let mut threshold = None;
     for provider in providers {
-        let provider_events: Vec<_> = events
-            .iter()
-            .filter(|event| event.provider == provider)
-            .cloned()
-            .collect();
         let (consecutive, cooling, cooling_until) = derive_throttle_state(
-            &provider_events,
+            events.iter().filter(|event| event.provider == provider),
             successes.get(&provider).map_or(&[], Vec::as_slice),
             now,
             &freeze.envelope,
@@ -1495,6 +1512,28 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn throttle_deadlines_still_validate_future_job_attempts() {
+        let root = tempfile::tempdir().unwrap();
+        let (connection, config, _) = throttle_fixture(root.path());
+        connection
+            .execute_batch(
+                "CREATE TEMP VIEW provider_throttle_events AS
+                 SELECT 'a' throttle_id, 'github' provider, 10 observed_unix,
+                        120 retry_after_secs, NULL job_id, NULL attempt
+                 UNION ALL SELECT 'b', 'github', 200, NULL, 'job', -1",
+            )
+            .unwrap();
+        assert!(matches!(
+            provider_throttle_deadlines(&connection, &config, 10),
+            Err(StoreError::Sqlite(
+                rusqlite::Error::IntegralValueOutOfRange(5, -1)
+            ))
+        ));
+        assert!(connection.is_autocommit());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn retry_after_deadline_is_capped_at_one_day() {
         let temp = tempfile::tempdir().unwrap();
         let (connection, config, _launch) = throttle_fixture(temp.path());
@@ -1747,6 +1786,19 @@ pub(super) mod tests {
         thala_testkit::m5_input::attach(&mut freeze, input);
         freeze.freeze_digest = freeze_digest(&freeze);
         freeze
+    }
+
+    #[test]
+    fn throttle_successes_reset_before_same_second_and_after_last_event() {
+        let mut envelope = throttle_envelope();
+        envelope.max_consecutive_429 = 2;
+        envelope.cooldown_secs = 8;
+        let observations = [10, 10, 12, 17, 18, 25];
+        let state = |now| {
+            derive_sorted_throttle_state(&observations, &[27, 17, 11, 10, 17], now, &envelope)
+        };
+        assert_eq!(state(20), (3, 10, 33));
+        assert_eq!(state(27), (0, 17, 33));
     }
 
     #[test]

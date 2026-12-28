@@ -1505,10 +1505,7 @@ pub fn decision_kind_for_op_id(
     row.map(|(kind, content)| {
         // 與 `load_decisions` 同一解碼：reject 只存 payload，其餘存完整 DecisionKind。
         if kind == "reject" {
-            let payload: serde_json::Value = serde_json::from_str(&content)?;
-            Ok(serde_json::from_value(
-                serde_json::json!({ "reject": payload }),
-            )?)
+            Ok(serde_json::from_value(super::tagged_reject(&content)?)?)
         } else {
             Ok(serde_json::from_str(&content)?)
         }

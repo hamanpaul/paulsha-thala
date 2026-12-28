@@ -3988,9 +3988,8 @@ pub(crate) fn dispatch_job_tx(
                 DispatchRefusalKind::SlotUsageUnavailable,
             ));
         };
-        let harness = (record.job.agent_model
-            != thala_domain::authorization::AgentModel::local_gate())
-        .then_some(record.job.agent_model.harness.as_str());
+        let harness = (!record.job.agent_model.is_local_gate())
+            .then_some(record.job.agent_model.harness.as_str());
         let Some(class) = thala_domain::measurement::ProviderClassKind::for_model(
             &record.job.agent_model,
             provider_of_model,
@@ -4915,9 +4914,7 @@ fn begin_launch_tx(
             harness: selected.0,
             model: selected.1,
         };
-        if model != thala_domain::authorization::AgentModel::local_gate()
-            && !input.required_routes.contains(&model)
-        {
+        if !model.is_local_gate() && !input.required_routes.contains(&model) {
             return Err(StoreError::InvalidData("REFUSED：job 超出量測名單".into()));
         }
     }
@@ -5027,9 +5024,7 @@ fn begin_launch_with_uid_pool_tx(
             harness: selected.0,
             model: selected.1,
         };
-        if model != thala_domain::authorization::AgentModel::local_gate()
-            && !input.required_routes.contains(&model)
-        {
+        if !model.is_local_gate() && !input.required_routes.contains(&model) {
             return Err(StoreError::InvalidData("REFUSED：job 超出量測名單".into()));
         }
     }
@@ -5043,8 +5038,7 @@ fn begin_launch_with_uid_pool_tx(
     }
     let persona: thala_domain::persona::Persona =
         serde_json::from_str(&format!("\"{persona_text}\""))?;
-    let local_gate = thala_domain::authorization::AgentModel { harness, model }
-        == thala_domain::authorization::AgentModel::local_gate();
+    let local_gate = thala_domain::authorization::AgentModel { harness, model }.is_local_gate();
     let pool_kind = thala_domain::job::uid_pool_for(persona, local_gate);
     let pool_tag = enum_tag(&pool_kind)?;
     let existing_lease: Option<(u32, u32, String)> = tx

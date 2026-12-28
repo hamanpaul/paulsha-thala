@@ -456,11 +456,16 @@ fn injection_issue(kind: InjectionKind) -> String {
 
 /// claim 的 workflow identity 是否為出貨的 SatisfyUntilDone workflow（daemon 提交路徑只使用出貨 workflow）。
 pub(crate) fn is_satisfy_until_done(identity: &crate::workflow::WorkflowIdentity) -> bool {
-    let shipped: crate::workflow::Workflow = serde_json::from_str(include_str!(
-        "../tests/fixtures/workflow/satisfy_until_done.json"
-    ))
-    .expect("出貨的 SatisfyUntilDone workflow 必可解析");
-    &shipped.identity() == identity
+    // 只保留編譯時內嵌的 workflow identity，所有輸入都比對同一份內容。
+    static SHIPPED: std::sync::OnceLock<crate::workflow::WorkflowIdentity> =
+        std::sync::OnceLock::new();
+    SHIPPED.get_or_init(|| {
+        let shipped: crate::workflow::Workflow = serde_json::from_str(include_str!(
+            "../tests/fixtures/workflow/satisfy_until_done.json"
+        ))
+        .expect("出貨的 SatisfyUntilDone workflow 必可解析");
+        shipped.identity()
+    }) == identity
 }
 
 /// 提交前純驗證（facts 由 store 預先讀出，不 I/O）。
@@ -537,8 +542,9 @@ pub fn validate_submit_m5(
         }
     };
 
+    let mut by_id = first_by_key(spec_inputs, |claim| &claim.id);
     for input in &placement.spec_inputs {
-        let Some(claim) = spec_inputs.iter().find(|claim| &claim.id == input) else {
+        let Some(claim) = by_id(input) else {
             return refuse();
         };
         if claim.parent.is_some()
@@ -1829,6 +1835,45 @@ pub(crate) mod tests {
             validate_submit_m5(&unbound, &none, None, None, 0, None, 0, &[]),
             Ok(CohortMembershipView::BeforeFreeze)
         );
+    }
+
+    #[test]
+    fn spec_inputs_use_the_first_matching_claim_even_out_of_order() {
+        let record = submit_record(None, WorkflowKind::SatisfyUntilDone, None, "main");
+        let mut research = crate::facts::tests::test_claim_facts().claim;
+        research.workflow = serde_json::from_str::<crate::workflow::Workflow>(include_str!(
+            "../tests/fixtures/workflow/multi_producer_integrate.json"
+        ))
+        .unwrap()
+        .identity();
+        research.closure = Some(crate::closure::Closure::Done(crate::closure::DoneRecord {
+            ship_candidate: ShipCandidateId::from("ship"),
+            merge_operation: crate::ids::OperationId::from("merge"),
+            merge_commit: crate::ids::CommitId::from("commit"),
+            closing_operations: Vec::new(),
+        }));
+        let mut claims: Vec<_> = (0..64)
+            .map(|i| Claim {
+                id: ClaimId(format!("input-{i:02}")),
+                ..research.clone()
+            })
+            .collect();
+        let placement = SubmitPlacementRecord {
+            lane: None,
+            spec_inputs: claims.iter().rev().map(|c| c.id.clone()).collect(),
+        };
+        let allowed = |rows: &[Claim]| {
+            validate_submit_m5(&record, &placement, None, None, 0, None, 0, rows).is_ok()
+        };
+        assert!(allowed(&claims));
+        assert!(!allowed(&claims[1..]));
+        claims.rotate_left(17);
+        let mut child = claims[0].clone();
+        child.parent = Some(ClaimId::from("parent"));
+        claims.push(child);
+        assert!(allowed(&claims));
+        claims.swap(0, 64);
+        assert!(!allowed(&claims));
     }
 
     #[test]

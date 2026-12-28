@@ -149,6 +149,55 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(CheckFailed):
             list(sample_pairs("compare-wait", rows, m))
 
+    def test_doctor_verifies_three_outputs_and_compares_endpoints(self):
+        rows = [
+            {
+                "workload": "rare",
+                "version": v,
+                "round": 1,
+                "sha256": "same",
+                "entries": 3,
+                "ns": t,
+                "read_ns": t - 1,
+            }
+            for v, t in [("baseline", 32), ("read", 64), ("candidate", 8)]
+        ]
+        m = {"samples": 3, "workloads": 1, "ratios": {"rare": 4}}
+        case = "compare-doctor-cycle"
+        self.assertEqual(
+            list(sample_pairs(case, rows, m)),
+            [(case + "/rare", "read_ns", 31, 7), (case + "/rare", "ns", 32, 8)],
+        )
+        for key, value in [
+            ("sha256", "changed"),
+            ("entries", 2),
+            ("read_ns", 65),
+            ("version", "other"),
+        ]:
+            broken = [rows[0], {**rows[1], key: value}, rows[2]]
+            with self.assertRaises(CheckFailed):
+                list(sample_pairs(case, broken, m))
+
+    def test_cpu_pairs_are_distinct_from_elapsed_time(self):
+        rows = [
+            {
+                "workload": "one",
+                "version": v,
+                "round": 1,
+                "clock": "thread_cpu",
+                "ns": 10,
+            }
+            for v in ("baseline", "candidate")
+        ]
+        m = {"samples": 2, "workloads": 1, "ratios": {"one": 1}}
+        self.assertEqual(
+            list(sample_pairs("compare-merge-queue", rows, m)),
+            [("compare-merge-queue/one", "cpu_ns", 10, 10)],
+        )
+        rows[1]["clock"] = "wall"
+        with self.assertRaises(CheckFailed):
+            list(sample_pairs("compare-merge-queue", rows, m))
+
     def test_missing_pair_is_not_silently_lost(self):
         (self.folder / "pair.json").unlink()
         with self.assertRaises(CheckFailed):

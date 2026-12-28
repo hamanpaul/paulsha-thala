@@ -18,7 +18,8 @@ from .process import CheckFailed, Run, check
 FIELDS = {
     "elapsed_ns": ("全程秒數", 10**9, 100),
     "ns": ("整批操作秒數", 10**9, 100),
-    "cpu_ns": ("整批 CPU 秒數", 10**9, 100),
+    "cpu_ns": ("CPU 秒數", 10**9, 100),
+    "read_ns": ("衍生告警秒數", 10**9, 100),
     "tick_ms": ("重讀秒數", 1000, 100),
     "peak_rss_kib": ("峰值 RSS (KiB)", 1, 50),
     "total_bytes": ("七檔合計 (bytes)", 1, 10),
@@ -54,8 +55,12 @@ def sample_pairs(case, samples, metrics):
             == {(m, i, None) for m in ("dense", "evidence") for i in (1, 2, 3)},
             "同核量測輪次不符",
         )
+    versions = {"baseline", "candidate"}
+    doctor = case == "compare-doctor-cycle"
+    if doctor:
+        versions.add("read")
     for (mode, index, _), group in rows.items():
-        check(group.keys() == {"baseline", "candidate"}, "基準與候選版沒有配對")
+        check(group.keys() == versions, "基準與候選版沒有配對")
         a, b = group["baseline"], group["candidate"]
         if pinned:
             check(
@@ -63,7 +68,24 @@ def sample_pairs(case, samples, metrics):
             )
         check(a.get("iterations") == b.get("iterations"), "重複次數不同")
         label = f"{case}/{mode}"
-        yield label, "ns", a["ns"], b["ns"]
+        if doctor:
+            check(
+                len({row["sha256"] for row in group.values()}) == 1
+                and len({row["entries"] for row in group.values()}) == 1,
+                "三組 doctor 的輸出不符",
+            )
+            for row in group.values():
+                check(
+                    positive(row["read_ns"]) <= positive(row["ns"]),
+                    "doctor 分段計時超出全程",
+                )
+            yield label, "read_ns", a["read_ns"], b["read_ns"]
+        clock = a.get("clock", "wall")
+        check(
+            clock == b.get("clock", "wall") and clock in ("thread_cpu", "wall"),
+            "同一輪計時方式不同",
+        )
+        yield label, "cpu_ns" if clock == "thread_cpu" else "ns", a["ns"], b["ns"]
         if "peak_rss_kib" in a or "peak_rss_kib" in b:
             yield label, "peak_rss_kib", a["peak_rss_kib"], b["peak_rss_kib"]
         if case == "compare-usage-cost":

@@ -115,6 +115,7 @@ def merge_queue(run: Run) -> dict:
                 rows.append(
                     {
                         "workload": f"head-{n}",
+                        "round": 1,
                         "version": "baseline" if mode == "before" else "candidate",
                         "ns": sample.elapsed_ns,
                         **sample.metrics(),
@@ -125,7 +126,15 @@ def merge_queue(run: Run) -> dict:
             for line in sample.text().splitlines():
                 label, old, new = line.split()
                 for version, t in (("baseline", old), ("candidate", new)):
-                    rows.append({"workload": label, "version": version, "ns": int(t)})
+                    rows.append(
+                        {
+                            "workload": label,
+                            "version": version,
+                            "ns": int(t),
+                            "clock": "thread_cpu",
+                            "round": 1,
+                        }
+                    )
     return {"baseline": rev, "checks": checks, **record(run, rows)}
 
 

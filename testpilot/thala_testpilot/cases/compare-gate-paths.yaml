@@ -1,0 +1,18 @@
+id: compare-gate-paths
+name: 比對 gate 路徑驗證、目錄前綴和第一個命中項目
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - gate-paths
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    cases: 3148800
+    paths: 349525
+    workloads: 10
+    samples: 160

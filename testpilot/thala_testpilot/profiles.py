@@ -10,11 +10,12 @@ import time
 from itertools import permutations
 from pathlib import Path
 
-from .build import BINS, release
+from .build import BINS, artifacts, release
 from .compare import paired
+from .inventory import inventory_result
 from .measure import example, trial
 from .process import Run, check
-from .release import inspect_bins
+from .release import binary_sizes, inspect_bins, size_totals
 from .timings import build_meter, read_clock
 
 SMALL = tuple(
@@ -52,6 +53,10 @@ def options(run: Run, name: str) -> tuple[str, ...]:
         return OPTIONS[name]
     # 使用工具鏈自帶的 ld.lld，避免安裝系統 linker，並只在這份建置啟用。
     flags = []
+    if name in ("outline", "outline-ir"):
+        flags.append("-Cllvm-args=-enable-machine-outliner=always")
+        if name == "outline-ir":
+            flags.append("-Cllvm-args=-ir-outliner")
     if name in ("merge", "merge-lld", "merge-safe"):
         flags.append("-Cllvm-args=-enable-merge-functions")
     if name in ("lld", "safe", "merge-lld", "merge-safe"):
@@ -154,4 +159,68 @@ def profiles(run: Run, first: str, second: str) -> dict:
         "samples": len(rows),
         "median": summary,
         "bytes": {name: result["total_bytes"] for name, result in builds.items()},
+    }
+
+
+def test_profiles(run: Run) -> dict:
+    # 與正式執行檔分開，以相同的四個 libtest 目標比較冷建置與完整執行。
+    selected = {"thala_daemon", "lifecycle", "release", "m5_trial_gate"}
+    profiles = {}
+    reference = None
+    for label, flags in (
+        ("default", ()),
+        ("opt1", ("--config", "profile.test.package.thala-daemon.opt-level=1")),
+    ):
+        ctx = Run(
+            run.root, run.work / label, run.out / label, run.end - time.monotonic()
+        )
+        ctx.target = ctx.work / "target"
+        ctx.env["CARGO_TARGET_DIR"] = str(ctx.target)
+        cargo = (
+            "cargo",
+            "test",
+            "--locked",
+            "-p",
+            "thala-daemon",
+            "--features",
+            "test-support",
+            "--lib",
+            "--test",
+            "lifecycle",
+            "--test",
+            "release",
+            "--test",
+            "m5_trial_gate",
+            *flags,
+        )
+        build = ctx.run(*cargo, "--no-run", "--message-format=json-render-diagnostics")
+        targets = {}
+        for item in artifacts(build):
+            if not item["profile"]["test"] or not item["executable"]:
+                continue
+            name = item["target"]["name"]
+            check(name not in targets, "重複的測試執行檔")
+            targets[name] = Path(item["executable"])
+        check(set(targets) == selected, "測試建置清單不同")
+        sizes = size_totals(binary_sizes(ctx, targets))
+        outcome = ctx.run(*cargo, "--no-fail-fast", merge=True)
+        counts, execution = inventory_result(ctx, outcome)
+        if reference is None:
+            reference = counts
+        check(
+            reference == counts and counts["targets"].total() == len(selected),
+            "測試名稱、次數或忽略狀態不同",
+        )
+        profiles[label] = {
+            "settings": flags,
+            "build": build.metrics(),
+            "test": execution,
+            "sizes": sizes,
+        }
+    (run.out / "test-profiles.json").write_text(json.dumps(profiles, indent=2) + "\n")
+    return {
+        "profiles": len(profiles),
+        "targets": len(selected),
+        "tests": reference["tests"].total(),
+        "skipped": reference["ignored"].total(),
     }

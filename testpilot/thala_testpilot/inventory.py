@@ -46,6 +46,11 @@ def inventory(run: Run) -> tuple[dict[str, Counter], dict]:
     result = run.run("bash", "scripts/gates.sh", ".", "test", merge=True)
     data = result.text()
     check("ALL_GATES_OK" in data.splitlines(), "測試 gate 未回報完成")
+    return inventory_result(run, result)
+
+
+def inventory_result(run: Run, result: Sample) -> tuple[dict[str, Counter], dict]:
+    data = result.text()
     counts = {"targets": Counter(), "tests": Counter(), "ignored": Counter()}
     for label, path, doc, row in reports(data):
         status, passed, failed, skipped, measured, filtered = row

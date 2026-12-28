@@ -20,6 +20,7 @@ from .timings import record
 COUNTS = {
     "alert": (16384, 16384),
     "model": (12000, 12000),
+    "rare": (16384, 16383),
     "repeat": (100000, 40),
     "clean": (1000000, 0),
     "sparse": (1000000, 10),
@@ -58,6 +59,12 @@ VERDICTS = {
         """CASE WHEN n=20000 THEN '"invalid"' ELSE '"no_samples"' END""",
     ),
 }
+
+# 最後兩筆才有相同內容，覆蓋大部分記錄都不同的情況。
+VERDICTS["rare"] = (
+    *VERDICTS["alert"][:3],
+    VERDICTS["alert"][3].replace("n+10000", "min(n,16383)+10000"),
+)
 
 
 def fill(db, kind: str, n: int):

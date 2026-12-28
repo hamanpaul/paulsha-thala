@@ -1,0 +1,17 @@
+id: compare-test-profiles
+name: 以相同四組測試核對 daemon 冷建置、測試程式大小和完整執行時間
+tools:
+- cargo
+- size
+steps:
+- id: run
+  command:
+  - test-profiles
+  timeout: 21600
+pass_criteria:
+- step: run
+  equals:
+    profiles: 2
+    targets: 4
+  at_least:
+    tests: 1

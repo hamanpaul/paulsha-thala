@@ -1,5 +1,5 @@
 id: compare-doctor-cycle
-name: 比對六種外連記錄下的 doctor 讀取、去重、合併與整檔寫出
+name: 比對七種外連記錄下的 doctor 讀取、去重、合併與整檔寫出
 tools:
 - cargo
 - rustc
@@ -12,5 +12,5 @@ steps:
 pass_criteria:
 - step: run
   equals:
-    samples: 108
-    workloads: 6
+    samples: 126
+    workloads: 7

@@ -35,6 +35,7 @@ class ExtendedTests(unittest.TestCase):
         self.assertEqual(COUNTS["bad"], (20000, 0))
         self.assertEqual(COUNTS["clean"], (1000000, 0))
         self.assertGreater(COUNTS["sparse"][1], 0)
+        self.assertEqual(COUNTS["rare"], (16384, 16383))
 
     def test_probe_build_locks_only_its_target_and_releases_after_failure(self):
         from pathlib import Path

@@ -9,6 +9,7 @@ from .ci import policy, python_checks, source_tree_contract, t0, workspace
 from .closures import closures
 from .compare import compare
 from .containers import build_image, container_suite, harness_dependencies
+from .cross_checks import acceptances, gate_paths, migrations
 from .distribution import distribution
 from .doctor import doctor_cycle, history
 from .domain import daemon_pair, domain, order_pair, snapshot_encoding
@@ -19,7 +20,7 @@ from .measure import egress, measure, snapshot
 from .models import model_queries
 from .monitor import connection_memory, events, monitor_input, status, subscriptions
 from .process import Run, check
-from .profiles import profiles
+from .profiles import profiles, test_profiles
 from .randomized import randomized
 from .raw_usage import raw_usage
 from .release import bundle, inspect_bins, symbol_sizes, test_binaries
@@ -86,6 +87,7 @@ actions = {
     "process-start": process_start,
     "pinned": pinned,
     "profiles": profiles,
+    "test-profiles": test_profiles,
     "startup": startup,
     "symbols": symbol_sizes,
     "ship-paths": ship_paths,
@@ -98,6 +100,9 @@ actions = {
     "provider-deadlines": deadlines,
     "gate-findings": gate_findings,
     "gate-streams": gate_streams,
+    "gate-paths": gate_paths,
+    "migrations": migrations,
+    "acceptances": acceptances,
     "harness-dependencies": harness_dependencies,
     "mappings": memory,
     "shadow": shadow,

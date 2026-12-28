@@ -1,0 +1,21 @@
+id: compare-profiles-outline
+name: 比較 LLVM 抽出重複指令前後的七檔大小、輸出與執行成本
+tools:
+- cc
+- size
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - profiles
+  - outline
+  - outline-ir
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    profiles: 3
+    files: 21
+    samples: 36

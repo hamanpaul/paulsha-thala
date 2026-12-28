@@ -6604,14 +6604,7 @@ fn produce(
             plan.required_closing_operations
                 .contains(&GitOperationKind::CreateCandidateRef)
         })
-        && facts.candidates.iter().any(|candidate| {
-            candidate.accepted.is_some()
-                && matches!(&candidate.identity, CandidateIdentity::Git { .. })
-                && candidate_ref_required(candidate, &facts.evidence, &facts.children)
-                && !facts.candidate_refs.iter().any(|reference| {
-                    reference.candidate == candidate.id && reference.recycled_by.is_none()
-                })
-        });
+        && candidates_without_ref(facts).next().is_some();
     if deferred_candidate_refs.is_empty() && !candidate_ref_missing {
         if let Some(record) = close_after_candidate_refs {
             return Derivation::Close(Closure::Done(record));
@@ -6849,6 +6842,47 @@ pub(crate) fn successful_closing_operations<'a>(
     operations
 }
 
+// 單筆查詢與短清單直接比對，重複查詢才為同一批 candidate 編號排序。
+fn candidate_id_lookup<'a>(
+    ids: impl Iterator<Item = &'a CandidateId> + Clone + 'a,
+    candidates: usize,
+) -> impl FnMut(&CandidateId) -> bool + 'a {
+    let short = candidates <= 16 || ids.size_hint().1.is_some_and(|n| n <= 16);
+    let mut first = true;
+    let mut index = None;
+    move |id| {
+        if first || short {
+            first = false;
+            return ids.clone().any(|other| other == id);
+        }
+        index
+            .get_or_insert_with(|| {
+                let mut all = ids.clone().collect::<Vec<_>>();
+                all.sort_unstable();
+                all
+            })
+            .binary_search(&id)
+            .is_ok()
+    }
+}
+
+fn candidates_without_ref(facts: &ClaimFacts) -> impl Iterator<Item = &Candidate> {
+    let mut live = candidate_id_lookup(
+        facts
+            .candidate_refs
+            .iter()
+            .filter(|reference| reference.recycled_by.is_none())
+            .map(|reference| &reference.candidate),
+        facts.candidates.len(),
+    );
+    facts.candidates.iter().filter(move |candidate| {
+        candidate.accepted.is_some()
+            && matches!(candidate.identity, CandidateIdentity::Git { .. })
+            && candidate_ref_required(candidate, &facts.evidence, &facts.children)
+            && !live(&candidate.id)
+    })
+}
+
 fn candidate_ref_producers(
     facts: &ClaimFacts,
     git: &dyn GitHistoryPort,
@@ -6867,44 +6901,31 @@ fn candidate_ref_producers(
         return Vec::new();
     }
 
-    let mut candidates = facts
-        .candidates
-        .iter()
-        .filter(|candidate| candidate.accepted.is_some())
-        .filter(|candidate| candidate_ref_required(candidate, &facts.evidence, &facts.children))
-        .filter(|candidate| {
-            !facts.candidate_refs.iter().any(|reference| {
-                reference.candidate == candidate.id && reference.recycled_by.is_none()
-            })
-        })
-        .filter(|candidate| {
-            !facts.git_operations.iter().any(|operation| {
-                operation.kind == GitOperationKind::CreateCandidateRef
-                    && operation.candidate.as_ref() == Some(&candidate.id)
-                    && (operation.result.is_none()
-                        || matches!(operation.result, Some(GitOperationResult::Succeeded { .. })))
-            })
-        })
-        .filter(|candidate| {
-            !existing.iter().any(|producer| {
-                matches!(
-                    producer,
-                    Producer::Git(GitOperationIntent::CreateCandidateRef {
-                        candidate: requested,
-                        ..
-                    }) if requested == &candidate.id
-                )
-            })
-        })
+    let operations = facts.git_operations.iter().filter_map(|operation| {
+        if operation.kind == GitOperationKind::CreateCandidateRef
+            && matches!(
+                operation.result,
+                None | Some(GitOperationResult::Succeeded { .. })
+            )
+        {
+            operation.candidate.as_ref()
+        } else {
+            None
+        }
+    });
+    let requests = existing.iter().filter_map(|producer| match producer {
+        Producer::Git(GitOperationIntent::CreateCandidateRef { candidate, .. }) => Some(candidate),
+        _ => None,
+    });
+    let mut requested = candidate_id_lookup(operations.chain(requests), facts.candidates.len());
+    let mut candidates = candidates_without_ref(facts)
+        .filter(|candidate| !requested(&candidate.id))
         .collect::<Vec<_>>();
     candidates.sort_by(|left, right| left.id.cmp(&right.id));
 
     candidates
         .into_iter()
         .filter_map(|candidate| {
-            let CandidateIdentity::Git { .. } = &candidate.identity else {
-                return None;
-            };
             let source_commit = git.commit_of_candidate(&candidate.identity)?;
             Some(Producer::Git(GitOperationIntent::CreateCandidateRef {
                 candidate: candidate.id.clone(),
@@ -10544,6 +10565,86 @@ mod wp5_domain_rule_tests {
             },
             Some(accepted),
         )
+    }
+
+    #[test]
+    fn candidate_refs_preserve_acceptance_order_retries_and_live_references() {
+        let mut facts = development_candidate();
+        let kind = GitOperationKind::CreateCandidateRef;
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .required_closing_operations
+            .insert(kind);
+        facts.authorization.allowed_git_operations.insert(kind);
+        let original = candidate(&facts);
+        let mut git = TestGit::default();
+        facts.candidates.clear();
+        for (id, commit) in [
+            ("z", "z"),
+            ("b", "first"),
+            ("a", "a"),
+            ("b", "second"),
+            ("unaccepted", "d"),
+            ("live", "l"),
+            ("pending", "p"),
+            ("requested", "r"),
+        ] {
+            let mut item = original.clone();
+            item.id = CandidateId::from(id);
+            let CandidateIdentity::Git { tree, .. } = &mut item.identity else {
+                unreachable!()
+            };
+            *tree = TreeId::from(commit);
+            git.candidate_commits
+                .push((item.identity.clone(), CommitId::from(commit)));
+            if id == "unaccepted" {
+                item.accepted = None;
+            }
+            facts.candidates.push(item);
+        }
+        let mut recycled = crate::worktree::m2_test_support::candidate_ref(&facts.candidates[2]);
+        recycled.recycled_by = Some(OperationId::from("recycled"));
+        facts.candidate_refs = vec![
+            recycled,
+            crate::worktree::m2_test_support::candidate_ref(&facts.candidates[5]),
+        ];
+        let mut failed = failed_resync_operation(
+            &facts,
+            &CommitId::from("z"),
+            &CommitId::from("T0"),
+            GitOperationFailure::Conflict,
+        );
+        failed.kind = kind;
+        failed.candidate = Some(CandidateId::from("z"));
+        let mut pending = failed.clone();
+        pending.id = OperationId::from("pending");
+        pending.candidate = Some(CandidateId::from("pending"));
+        pending.result = None;
+        facts.git_operations = vec![failed, pending];
+        let producer = |id: &str, commit: &str| {
+            Producer::Git(GitOperationIntent::CreateCandidateRef {
+                candidate: CandidateId::from(id),
+                source_commit: CommitId::from(commit),
+            })
+        };
+        let existing = [producer("requested", "r")];
+        let expected = [
+            producer("a", "a"),
+            producer("b", "first"),
+            producer("b", "second"),
+            producer("z", "z"),
+        ];
+        assert_eq!(candidate_ref_producers(&facts, &git, &existing), expected);
+        for _ in 0..17 {
+            facts.candidates.push(facts.candidates[5].clone());
+            facts.candidate_refs.push(facts.candidate_refs[0].clone());
+            facts.git_operations.push(facts.git_operations[1].clone());
+        }
+        assert_eq!(candidate_ref_producers(&facts, &git, &existing), expected);
+        facts.authorization.allowed_git_operations.remove(&kind);
+        assert!(candidate_ref_producers(&facts, &git, &existing).is_empty());
     }
 
     #[test]

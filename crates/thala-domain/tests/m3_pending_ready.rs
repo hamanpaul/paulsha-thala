@@ -2526,3 +2526,63 @@ mod launch_recheck_tests {
         );
     }
 }
+
+#[test]
+fn retained_ready_keeps_first_estimate_at_selected_position_and_actual_conflicts_block() {
+    let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
+    facts.jobs = vec![ready_job(7), ready_job(5)];
+    let mut first = ready(4);
+    first.estimated_units = Units(17);
+    let wait = NextAction::Waiting(WaitingCondition::AgentCapacity);
+    let mut chosen = ready(2);
+    chosen.estimated_units = Units(1);
+    let binding = [NextAction::ReadyJob(chosen.clone())];
+    let mut actions = [
+        NextAction::ReadyJob(first.clone()),
+        wait.clone(),
+        NextAction::ReadyJob(chosen.clone()),
+    ];
+    let outcome = reconcile_pending_ready(&facts, &actions, &binding);
+    first.attempt = 5;
+    assert_eq!(outcome.keep_pending, [ready_job(5).r#ref]);
+    assert_eq!(outcome.supersede, [ready_job(7).r#ref]);
+    assert_eq!(
+        outcome.effective_actions,
+        [wait.clone(), NextAction::ReadyJob(first)]
+    );
+    assert!(outcome.dispatch.is_empty());
+
+    chosen.stage_contract_digest = Digest([7; 32]);
+    actions[2] = NextAction::ReadyJob(chosen);
+    let conflict = reconcile_pending_ready(&facts, &actions, &binding);
+    assert!(conflict.keep_pending.is_empty());
+    assert_eq!(conflict.supersede, [ready_job(5).r#ref, ready_job(7).r#ref]);
+    assert!(
+        matches!(conflict.effective_actions.as_slice(), [NextAction::Blocked { .. }, action] if action == &wait)
+    );
+    assert!(conflict.dispatch.is_empty());
+}
+
+#[test]
+fn ready_attempt_shared_by_stages_preserves_pending_membership() {
+    let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
+    let mut alias = ready_job(3);
+    alias.stage = StageId::from("other");
+    alias.stage_contract_digest = Digest([8; 32]);
+    facts.jobs = vec![ready_job(3), alias];
+    let mut other = ready(7);
+    other.stage = StageId::from("other");
+    let actions = [
+        NextAction::ReadyJob(ready(5)),
+        NextAction::ReadyJob(other.clone()),
+    ];
+    let outcome = reconcile_pending_ready(&facts, &actions, &[]);
+    other.attempt = 3;
+    assert_eq!(outcome.keep_pending, [ready_job(3).r#ref]);
+    assert_eq!(outcome.supersede, [ready_job(3).r#ref]);
+    assert_eq!(
+        outcome.effective_actions,
+        [NextAction::ReadyJob(ready(3)), NextAction::ReadyJob(other)]
+    );
+    assert!(outcome.dispatch.is_empty());
+}

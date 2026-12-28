@@ -1123,11 +1123,10 @@ pub fn reconcile_pending_ready(
     actions: &[crate::next_step::NextAction],
     binding_actions: &[crate::next_step::NextAction],
 ) -> PendingReadyOutcome {
-    use crate::next_step::{NextAction as A, WaitingCondition as W};
+    use crate::next_step::{BlockedReason, Diagnostic, NextAction as A, WaitingCondition as W};
     let holds = stage_dispatch_holds(facts);
-    let action_conflicts = duplicate_ready_stage_conflicts(actions);
-    let binding_conflicts = duplicate_ready_stage_conflicts(binding_actions);
-    let normalized_actions = deduplicate_ready_actions(actions, &action_conflicts);
+    let actual = ready_actions_by_stage(actions);
+    let mut neutral = None;
     let mut dispatch = Vec::new();
     let mut keep_pending = Vec::new();
     let mut supersede = Vec::new();
@@ -1143,78 +1142,72 @@ pub fn reconcile_pending_ready(
             .then_with(|| left.r#ref.attempt.cmp(&right.r#ref.attempt))
             .then_with(|| left.r#ref.cmp(&right.r#ref))
     });
-    let mut kept_stages = BTreeSet::new();
+    let mut kept_stage = None;
     for job in &ready_jobs {
-        let has_actual_ready = actions
-            .iter()
-            .any(|action| matches!(action, A::ReadyJob(ready) if ready.stage == job.stage));
-        let actual_ready = actions.iter().find_map(|action| match action {
-            A::ReadyJob(ready) if ready.stage == job.stage => Some(ready),
-            _ => None,
-        });
-        let neutral_ready = (!binding_conflicts.contains(&job.stage))
-            .then(|| {
-                binding_actions.iter().find_map(|action| match action {
-                    A::ReadyJob(ready) if ready.stage == job.stage => Some(ready),
-                    _ => None,
-                })
+        // 有實際動作卻綁定衝突時不能改取容量中立的結果。
+        let candidate = actual
+            .get(&job.stage)
+            .or_else(|| {
+                neutral
+                    .get_or_insert_with(|| ready_actions_by_stage(binding_actions))
+                    .get(&job.stage)
             })
-            .flatten();
-        let candidate = if has_actual_ready {
-            (!action_conflicts.contains(&job.stage))
-                .then_some(actual_ready)
-                .flatten()
-        } else {
-            neutral_ready
-        };
+            .and_then(|choices| choices.selected);
         // 預留後策略啟用或授權修訂：即使新綁定相同也取代並重新派工（僅限有啟用策略）。
         let reselect = facts.scheduling.is_some() && ready_reselect_reason(facts, job).is_some();
         if !reselect
-            && candidate.is_some_and(|ready| ready_binding_eq(job, ready))
-            && kept_stages.insert(job.stage.clone())
+            && candidate.is_some_and(|(_, ready)| ready_binding_eq(job, ready))
+            && kept_stage != Some(&job.stage)
         {
+            kept_stage = Some(&job.stage);
             keep_pending.push(job.r#ref.clone());
         } else {
             supersede.push(job.r#ref.clone());
         }
     }
-    let mut effective_actions = normalized_actions;
-    let actions_to_apply = effective_actions.clone();
-    for action in &actions_to_apply {
-        let A::ReadyJob(ready) = action else { continue };
-        if let Some(job) = ready_jobs
+    // 重複的 job 與 attempt 仍依原來的 keep_pending 歸屬，不能只依 stage 取代。
+    let kept: BTreeSet<_> = keep_pending.iter().collect();
+    let mut effective_actions = Vec::with_capacity(actual.len());
+    for (index, action) in actions.iter().enumerate() {
+        let A::ReadyJob(ready) = action else {
+            effective_actions.push(action.clone());
+            continue;
+        };
+        let choices = &actual[&ready.stage];
+        let Some((selected, _)) = choices.selected else {
+            if index == choices.first.0 {
+                effective_actions.push(A::Blocked {
+                    reason: BlockedReason::NoLegalPath {
+                        diagnostics: vec![Diagnostic::ResourcePolicy(format!(
+                            "同一 stage 推導出兩個綁定不同的 job：{}",
+                            ready.stage
+                        ))],
+                    },
+                });
+            }
+            continue;
+        };
+        if index != selected {
+            continue;
+        }
+        let start = ready_jobs.partition_point(|job| job.stage < ready.stage);
+        if let Some(job) = ready_jobs[start..]
             .iter()
-            .find(|j| j.stage == ready.stage && keep_pending.contains(&j.r#ref))
+            .take_while(|job| job.stage == ready.stage)
+            .find(|job| kept.contains(&job.r#ref))
         {
-            if let Some(actual) = actions.iter().find_map(|action| match action {
-                A::ReadyJob(actual) if actual.stage == job.stage => Some(actual),
-                _ => None,
-            }) {
-                for effective in &mut effective_actions {
-                    if let A::ReadyJob(current) = effective {
-                        if current.stage == ready.stage {
-                            *current = actual.clone();
-                            current.attempt = job.r#ref.attempt;
-                        }
-                    }
-                }
-            }
-            continue;
+            // 沿用第一筆的估計用量，但顯示保留的 attempt，位置仍依入選動作。
+            let mut current = choices.first.1.clone();
+            current.attempt = job.r#ref.attempt;
+            effective_actions.push(A::ReadyJob(current));
+        } else if let Some((stage, reason)) = holds.get_key_value(&ready.stage) {
+            held.push((stage.clone(), reason.clone()));
+            let DispatchHoldReason::ExitUnconfirmed(reference) = reason;
+            effective_actions.push(A::Waiting(W::RunningJob(reference.clone())));
+        } else {
+            dispatch.push(ready.clone());
+            effective_actions.push(action.clone());
         }
-        if let Some((stage, reason)) = holds.get_key_value(&ready.stage) {
-            if !held.iter().any(|(held_stage, _)| held_stage == stage) {
-                held.push((stage.clone(), reason.clone()));
-            }
-            for effective in &mut effective_actions {
-                if matches!(effective, A::ReadyJob(x) if x.stage == ready.stage) {
-                    *effective = A::Waiting(W::RunningJob(match reason {
-                        DispatchHoldReason::ExitUnconfirmed(r) => r.clone(),
-                    }));
-                }
-            }
-            continue;
-        }
-        dispatch.push(ready.clone());
     }
     PendingReadyOutcome {
         dispatch,
@@ -1236,73 +1229,39 @@ fn ready_action_same_binding(
         && left.stage_contract_digest == right.stage_contract_digest
 }
 
-fn duplicate_ready_stage_conflicts(actions: &[crate::next_step::NextAction]) -> BTreeSet<StageId> {
-    use crate::next_step::NextAction::ReadyJob;
-    let mut first_by_stage = BTreeMap::<StageId, &crate::next_step::ReadyJob>::new();
-    let mut conflicts = BTreeSet::new();
-    for ready in actions.iter().filter_map(|action| match action {
-        ReadyJob(ready) => Some(ready),
-        _ => None,
-    }) {
-        if let Some(first) = first_by_stage.get(&ready.stage) {
-            if !ready_action_same_binding(first, ready) {
-                conflicts.insert(ready.stage.clone());
-            }
-        } else {
-            first_by_stage.insert(ready.stage.clone(), ready);
-        }
-    }
-    conflicts
+struct ReadyActions<'a> {
+    first: (usize, &'a crate::next_step::ReadyJob),
+    // 同一 stage 有不同綁定就無法選取，其他情況依 attempt、估計用量及原順序選取。
+    selected: Option<(usize, &'a crate::next_step::ReadyJob)>,
 }
 
-fn deduplicate_ready_actions(
+fn ready_actions_by_stage(
     actions: &[crate::next_step::NextAction],
-    conflicts: &BTreeSet<StageId>,
-) -> Vec<crate::next_step::NextAction> {
-    use crate::next_step::NextAction::ReadyJob;
-    use crate::next_step::{BlockedReason, Diagnostic, NextAction};
-    let mut selected = BTreeMap::<StageId, (usize, u32, u64)>::new();
-    let mut first_conflicting_action = BTreeMap::<StageId, usize>::new();
+) -> BTreeMap<&StageId, ReadyActions<'_>> {
+    let mut by_stage = BTreeMap::new();
     for (index, action) in actions.iter().enumerate() {
-        let ReadyJob(ready) = action else { continue };
-        if conflicts.contains(&ready.stage) {
-            first_conflicting_action
-                .entry(ready.stage.clone())
-                .or_insert(index);
+        let crate::next_step::NextAction::ReadyJob(ready) = action else {
             continue;
-        }
-        let candidate = (index, ready.attempt, ready.estimated_units.0);
-        selected
-            .entry(ready.stage.clone())
-            .and_modify(|current| {
-                if (candidate.1, candidate.2) < (current.1, current.2) {
-                    *current = candidate;
+        };
+        by_stage
+            .entry(&ready.stage)
+            .and_modify(|choices: &mut ReadyActions<'_>| {
+                if let Some((_, selected)) = choices.selected {
+                    if !ready_action_same_binding(choices.first.1, ready) {
+                        choices.selected = None;
+                    } else if (ready.attempt, ready.estimated_units.0)
+                        < (selected.attempt, selected.estimated_units.0)
+                    {
+                        choices.selected = Some((index, ready));
+                    }
                 }
             })
-            .or_insert(candidate);
+            .or_insert(ReadyActions {
+                first: (index, ready),
+                selected: Some((index, ready)),
+            });
     }
-    actions
-        .iter()
-        .enumerate()
-        .filter_map(|(index, action)| match action {
-            ReadyJob(ready) if conflicts.contains(&ready.stage) => (first_conflicting_action
-                .get(&ready.stage)
-                == Some(&index))
-            .then(|| NextAction::Blocked {
-                reason: BlockedReason::NoLegalPath {
-                    diagnostics: vec![Diagnostic::ResourcePolicy(format!(
-                        "同一 stage 推導出兩個綁定不同的 job：{}",
-                        ready.stage
-                    ))],
-                },
-            }),
-            ReadyJob(ready) => selected
-                .get(&ready.stage)
-                .is_some_and(|(selected_index, _, _)| selected_index == &index)
-                .then(|| action.clone()),
-            _ => Some(action.clone()),
-        })
-        .collect()
+    by_stage
 }
 
 pub fn capacity_neutral_facts(facts: &crate::facts::ClaimFacts) -> crate::facts::ClaimFacts {

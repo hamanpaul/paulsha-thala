@@ -2868,6 +2868,45 @@ fn m5_wp16_child_facts_reconcile_parent_integrator_plan_each_load() {
 }
 
 #[test]
+fn m5_wp16_latest_plan_preserves_parent_and_child_read_errors() {
+    let mut parent = parent(
+        "plan-read",
+        Some(allowance(&["research"], 30, 30, 1)),
+        false,
+    );
+    parent.spawn("research").unwrap();
+    let child = ClaimId::from("plan-read+research");
+    let db = &parent.conn;
+    // 只在這條連線以暫存表模擬無法通過正式寫入檢查的資料。
+    db.execute_batch(
+        "CREATE TEMP TABLE plans(claim_id, revision, content_json);
+         INSERT INTO plans VALUES ('plan-read', 3, '{');",
+    )
+    .unwrap();
+    assert!(matches!(
+        facts::load_claim_facts(db, &parent.facts.claim.id),
+        Err(StoreError::Json(_))
+    ));
+    assert_eq!(
+        facts::load_claim_facts(db, &child)
+            .unwrap()
+            .parent_declares_child_output,
+        Some(false)
+    );
+    db.execute("INSERT INTO plans VALUES ('plan-read', 4, 42)", [])
+        .unwrap();
+    for id in [&parent.facts.claim.id, &child] {
+        assert!(matches!(
+            facts::load_claim_facts(db, id),
+            Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(
+                0,
+                ..
+            )))
+        ));
+    }
+}
+
+#[test]
 fn m5_chd3_allowance_covered_child_spawned_by_core_with_core_decision() {
     let mut parent = parent("chd3", Some(allowance(&["research"], 40, 100, 3)), false);
     let intent = parent.intent("research").unwrap();

@@ -330,17 +330,25 @@ pub(crate) fn load_claim_row_is_open(
     )?)
 }
 
+// 在 SQLite 的文字欄位仍可借用時解碼。保留欄位讀取和內容解析兩層錯誤，
+// 父 claim 的 plan 允許內容無法解析，但不能忽略 SQL 或欄位型別錯誤。
+fn read_definition<T: FromJson>(row: &Row<'_>) -> rusqlite::Result<Result<T, StoreError>> {
+    Ok(decode(&text_column(row, 0)?))
+}
+
+const SELECT_LATEST_PLAN: &str =
+    "SELECT content_json FROM plans WHERE claim_id = ?1 ORDER BY revision DESC LIMIT 1";
+
 pub fn load_workflow(
     connection: &Connection,
     identity: &WorkflowIdentity,
 ) -> Result<Workflow, StoreError> {
     let key = workflow_identity_text(identity)?;
-    let source: String = connection.query_row(
+    let workflow: Workflow = connection.query_row(
         "SELECT definition_json FROM workflows WHERE workflow_identity = ?1",
         [&key],
-        |row| row.get(0),
-    )?;
-    let workflow: Workflow = decode(&source)?;
+        read_definition,
+    )??;
     if workflow.identity() != *identity {
         return Err(StoreError::InvalidData(format!(
             "workflow definition 與 identity 不一致：{key}"
@@ -350,12 +358,11 @@ pub fn load_workflow(
 }
 
 fn load_spec(connection: &Connection, id: &SpecId, version: u32) -> Result<Spec, StoreError> {
-    let source: String = connection.query_row(
+    let spec: Spec = connection.query_row(
         "SELECT content_json FROM specs WHERE spec_id = ?1 AND version = ?2",
         params![id.as_ref(), version],
-        |row| row.get(0),
-    )?;
-    let spec: Spec = decode(&source)?;
+        read_definition,
+    )??;
     if spec.id != *id || spec.version != version {
         return Err(StoreError::InvalidData(format!(
             "spec row 身分與版本不一致：預期 {id} v{version}，實際 {} v{}",
@@ -370,12 +377,11 @@ fn load_authorization(
     claim: &ClaimId,
     version: u32,
 ) -> Result<Authorization, StoreError> {
-    let source: String = connection.query_row(
+    connection.query_row(
         "SELECT content_json FROM authorization WHERE claim_id = ?1 AND version = ?2",
         params![claim.as_ref(), version],
-        |row| row.get(0),
-    )?;
-    decode(&source)
+        read_definition,
+    )?
 }
 
 pub fn load_candidates(
@@ -2692,14 +2698,10 @@ fn load_claim_base(
                 Ok((latest, None))
             }
         })?;
-    let plan_json: Option<String> = connection
-        .query_row(
-            "SELECT content_json FROM plans WHERE claim_id = ?1 ORDER BY revision DESC LIMIT 1",
-            [id.as_ref()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let plan: Option<Plan> = plan_json.as_deref().map(decode).transpose()?;
+    let plan: Option<Plan> = connection
+        .query_row(SELECT_LATEST_PLAN, [id.as_ref()], read_definition)
+        .optional()?
+        .transpose()?;
     let candidates = load_candidates(connection, id)?;
     let ship_candidates = load_ship_candidates(connection, id)?;
     let jobs = load_jobs(connection, id)?;
@@ -2726,21 +2728,17 @@ fn load_claim_base(
     };
     let parent_declares_child_output = match spawn_record.as_ref() {
         Some(spawn) => {
-            let parent_plan_json: Option<String> = connection
+            let plan = connection
                 .query_row(
-                    "SELECT content_json FROM plans WHERE claim_id = ?1 ORDER BY revision DESC LIMIT 1",
+                    SELECT_LATEST_PLAN,
                     [spawn.parent.as_ref()],
-                    |row| row.get(0),
+                    read_definition::<Plan>,
                 )
-                .optional()?;
-            Some(
-                parent_plan_json
-                    .as_deref()
-                    .and_then(|json| decode::<Plan>(json).ok())
-                    .is_some_and(|plan| {
-                        thala_domain::child_claim::plan_declares_child_output(&plan, &spawn.name)
-                    }),
-            )
+                .optional()?
+                .and_then(Result::ok);
+            Some(plan.is_some_and(|plan| {
+                thala_domain::child_claim::plan_declares_child_output(&plan, &spawn.name)
+            }))
         }
         None => None,
     };

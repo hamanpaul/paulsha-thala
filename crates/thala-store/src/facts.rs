@@ -553,6 +553,9 @@ pub fn visit_jobs(
     let mut statement = connection.prepare_cached(
         "SELECT job_id, attempt, stage_id, persona, agent_harness, agent_model, shell, stage_contract_digest, input_manifest_json, reservation_id, generation, state, is_current, terminal_collected, runtime_instance_id, pid, process_start_time, process_group_id, nonce FROM jobs WHERE claim_id = ?1 ORDER BY created_seq, job_id, attempt",
     )?;
+    // 同一份查詢常有連續的 job 共用短輸入。只保留一筆完整文字，逐位元組相等才重用。
+    let mut previous = String::new();
+    let mut cached = None;
     let rows = statement.query_and_then([claim.as_ref()], |row| {
         // 先按原欄位順序取值，再解析內容，保留欄位型別錯誤的優先順序。
         let job: String = row.get(0)?;
@@ -575,7 +578,22 @@ pub fn visit_jobs(
         let group = row.get(17)?;
         let nonce = row.get(18)?;
 
-        let input: InputManifest = decode(&manifest)?;
+        let input = match &cached {
+            Some(input) if previous == manifest => InputManifest::clone(input),
+            _ => {
+                let value: InputManifest = decode(&manifest)?;
+                if manifest.len() <= 1024 {
+                    if previous == manifest {
+                        cached = Some(value.clone());
+                    } else {
+                        previous.clear();
+                        previous.push_str(&manifest);
+                        cached = None;
+                    }
+                }
+                value
+            }
+        };
         let last_runtime = runtime_from_parts(runtime, pid, start, group, nonce)?;
         let state = match state.as_ref() {
             "ready" => JobState::Ready,
@@ -593,9 +611,19 @@ pub fn visit_jobs(
             },
             claim: claim.clone(),
             stage: StageId::from(stage),
-            persona: decode_quoted(&persona)?,
+            // 只直接辨識資料庫的標準標籤。跳脫與錯誤值保留完整的 JSON 解碼路徑。
+            persona: match persona.as_ref() {
+                "planner" => Persona::Planner,
+                "builder" => Persona::Builder,
+                "reviewer" => Persona::Reviewer,
+                _ => decode_quoted(&persona)?,
+            },
             agent_model: AgentModel { harness, model },
-            shell: decode_quoted(&shell)?,
+            shell: match shell.as_ref() {
+                "bash" => Shell::Bash,
+                "powershell" => Shell::PowerShell,
+                _ => decode_quoted(&shell)?,
+            },
             stage_contract_digest,
             input,
             reservation: ReservationId::from(reservation),
@@ -5259,6 +5287,49 @@ pub fn latest_planner_output_diagnostic(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn job_inputs_only_reuse_identical_text_in_the_same_read() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        let id = thala_domain::ids::ClaimId::from("c");
+        let input = serde_json::json!({"skill_list_digest":"ab".repeat(32),
+            "required_skill_digests":[],"seed_inputs":{},"candidate_input":null})
+        .to_string();
+        c.execute_batch("CREATE TABLE jobs AS SELECT '' AS job_id,1 AS attempt,'c' AS claim_id,'s' AS stage_id,'builder' AS persona,
+            'local' AS agent_harness,'gate' AS agent_model,'bash' AS shell,lower(hex(zeroblob(32))) AS stage_contract_digest,
+            '' AS input_manifest_json,'r' AS reservation_id,0 AS generation,'ready' AS state,1 AS is_current,0 AS terminal_collected,
+            NULL AS runtime_instance_id,NULL AS pid,NULL AS process_start_time,NULL AS process_group_id,NULL AS nonce,1 AS created_seq;
+            INSERT INTO jobs SELECT * FROM jobs;
+            INSERT INTO jobs SELECT * FROM jobs;
+            UPDATE jobs SET job_id='j'||rowid,created_seq=rowid;").unwrap();
+        c.execute("UPDATE jobs SET input_manifest_json=?1", [&input])
+            .unwrap();
+        let read = || super::load_jobs(&c, &id);
+        let base = read().unwrap();
+        assert_eq!(base.len(), 4);
+        let other = input.replace("abab", "cdcd");
+        c.execute(
+            "UPDATE jobs SET input_manifest_json=?1 WHERE job_id='j3'",
+            [&other],
+        )
+        .unwrap();
+        let jobs = read().unwrap();
+        assert_eq!(jobs[..2], base[..2]);
+        assert_ne!(jobs[2].input, base[2].input);
+        assert_eq!(jobs[3], base[3]);
+        c.execute("UPDATE jobs SET input_manifest_json=?1", [&other])
+            .unwrap();
+        assert_eq!(read().unwrap()[0].input, jobs[2].input);
+        c.execute(
+            "UPDATE jobs SET input_manifest_json=?1 WHERE job_id='j4'",
+            [format!("{other}x")],
+        )
+        .unwrap();
+        assert!(matches!(
+            read(),
+            Err(crate::connection::StoreError::Json(_))
+        ));
+    }
+
     use super::load_claim_facts;
     use crate::connection::open_in_memory;
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};

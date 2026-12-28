@@ -105,14 +105,14 @@ pub fn gate_self_modification(
     gate: &Gate,
     touched: Option<&BTreeSet<String>>,
 ) -> Result<(), String> {
-    let Some(first) = gate.implementation_paths.first() else {
+    let implementations = &gate.implementation_paths;
+    let Some(first) = implementations.first() else {
         return Ok(());
     };
     let Some(touched) = touched else {
         return Err("<unknown>".to_owned());
     };
-    let mut changes = touched.iter();
-    let Some(mut path) = changes.next() else {
+    let Some(path) = touched.first() else {
         return Ok(());
     };
     let matches = |path: &str, implementation: &str| {
@@ -123,12 +123,13 @@ pub fn gate_self_modification(
     if matches(path, first) {
         return Err(first.clone());
     }
-    if gate.implementation_paths.len() == 1 && (touched.len() == 1 || path > first) {
+    if implementations.len() == 1 && (touched.len() == 1 || path > first) {
         return Ok(());
     }
     // 兩組數量接近時，依序推進兩邊。已經小於當前實作路徑的變更不會匹配後續項目。
-    let implementations = &gate.implementation_paths;
     if touched.len().max(implementations.len()) / 4 < touched.len().min(implementations.len()) {
+        let mut changes = touched.iter().skip(1);
+        let mut path = path;
         for implementation in implementations {
             while path < implementation {
                 let Some(next) = changes.next() else {

@@ -10,7 +10,7 @@ from .closures import closures
 from .compare import compare
 from .containers import build_image, container_suite
 from .distribution import distribution
-from .domain import domain
+from .domain import daemon_pair, domain
 from .footprint import memory
 from .inventory import summary
 from .measure import egress, measure, snapshot
@@ -18,10 +18,20 @@ from .monitor import connection_memory, events, monitor_input, status, subscript
 from .process import Run, check
 from .profiles import profiles
 from .randomized import randomized
+from .raw_usage import raw_usage
 from .release import bundle, inspect_bins, symbol_sizes
 from .root import root_suite
 from .shadow import shadow
-from .timings import ledger, pinned, ship_paths, startup, wait_errors, wait_pair
+from .timings import (
+    ledger,
+    pinned,
+    process_start,
+    ship_paths,
+    startup,
+    usage_cost,
+    wait_errors,
+    wait_pair,
+)
 from .transactions import authorizer, ledger_store, transactions
 from .virtual import locked_install, network, prepare_arm, prepare_x86, x86_linux
 
@@ -53,6 +63,10 @@ def regressions(run: Run, script: str, *options: str) -> dict:
 
 
 actions = {
+    "daemon-pair": daemon_pair,
+    "raw-usage": raw_usage,
+    "usage-cost": usage_cost,
+    "process-start": process_start,
     "pinned": pinned,
     "profiles": profiles,
     "startup": startup,

@@ -6,7 +6,7 @@ import json
 import os
 import statistics
 
-from .build import compile_probe, digest
+from .build import PROBES, compile_probe, digest
 from .compare import baseline
 from .containers import images, key
 from .process import Run, check
@@ -40,12 +40,16 @@ def record(run: Run, rows: list[dict]) -> dict:
     return {"samples": len(rows), "ratios": ratios, "workloads": len(ratios)}
 
 
-def ledger(run: Run) -> dict:
-    before, rev = baseline(run)
-    variants = [
-        (label, ctx, compile_probe(ctx, "ledger"))
+def build_pair(run: Run, before: Run, name: str, *, support: str = "") -> list:
+    return [
+        (label, ctx, compile_probe(ctx, name, support=support))
         for label, ctx in (("baseline", before), ("candidate", run))
     ]
+
+
+def ledger(run: Run) -> dict:
+    before, rev = baseline(run)
+    variants = build_pair(run, before, "ledger")
     metrics = {"baseline": rev}
     for mode in ("diff", "hold"):
         a, b = (ctx.run(tool, mode) for _, ctx, tool in variants)
@@ -219,10 +223,7 @@ SHIP_PATHS = (
 def ship_paths(run: Run) -> dict:
     before, rev = baseline(run)
     cpu = str(min(os.sched_getaffinity(0)))
-    variants = [
-        (label, ctx, compile_probe(ctx, "ship_paths"))
-        for label, ctx in (("baseline", before), ("candidate", run))
-    ]
+    variants = build_pair(run, before, "ship_paths")
     first, second = (ctx.run(tool) for _, ctx, tool in variants)
     check(
         first.stdout.read_bytes() == second.stdout.read_bytes(),
@@ -273,7 +274,6 @@ STARTUP = (
 
 
 def build_meter(run: Run):
-    from .build import PROBES
 
     timer = run.work / "timer"
     run.run(
@@ -442,3 +442,105 @@ def pinned(run: Run) -> dict:
             for entry in group
         ]
     return {"baseline": rev, "cpus": list(cpus), **record(run, rows)}
+
+
+COSTS = (
+    ("sorted", 8, 120000),
+    ("sorted", 128, 3000),
+    ("sorted", 8192, 1),
+    ("reverse", 8192, 1),
+    ("shuffled", 8192, 1),
+    ("mixed", 8192, 2),
+    ("observed", 8192, 200),
+    ("rare", 8192, 200),
+    ("prices", 8192, 1),
+    ("shuffled", 32768, 1),
+    ("sorted", 32768, 1),
+    ("prices", 32768, 1),
+)
+
+
+def usage_cost(run: Run) -> dict:
+    before, rev = baseline(run)
+    variants = build_pair(
+        run, before, "usage_cost", support=(PROBES / "cpu.rs").read_text()
+    )
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    for mode, count, loops in COSTS:
+        expected = None
+        for index in range(7 if count == 32768 else 11):
+            for label, ctx, tool in variants[::-1] if index % 2 else variants:
+                sample = ctx.run(
+                    "taskset", "-c", cpu, tool, mode, str(count), str(loops)
+                )
+                ns, cpu_ns, *totals = map(int, sample.text().split())
+                if expected is None:
+                    expected = totals
+                check(
+                    ns > 0 and cpu_ns > 0 and len(totals) == 3 and totals == expected,
+                    "計價、估算或缺價筆數不一致",
+                )
+                rows.append(
+                    {
+                        "workload": f"{mode}-{count}",
+                        "iterations": loops,
+                        "round": index + 1,
+                        "version": label,
+                        "ns": ns,
+                        "totals": totals,
+                        "cpu_ns": cpu_ns,
+                        **sample.metrics(),
+                    }
+                )
+    return {"baseline": rev, "cpu": int(cpu), **record(run, rows)}
+
+
+def statx_count(lines: list[str]) -> int:
+    # 對開啟的檔案呼叫時，AT_EMPTY_PATH 的路徑是空字串。-y 提供描述元對應的檔名。
+    return sum(
+        s.startswith("statx(") and "/proc/" in s and ("/stat>" in s or '/stat"' in s)
+        for s in lines
+    )
+
+
+def process_start(run: Run) -> dict:
+    before, rev = baseline(run)
+    variants = build_pair(run, before, "process_start")
+    cpu = str(min(os.sched_getaffinity(0)))
+    traces = {}
+    for label, ctx, tool in variants:
+        path = ctx.out / "statx.trace"
+        result = ctx.run(
+            "strace", "-qq", "-y", "-e", "trace=statx,openat", "-o", path, tool, "200"
+        )
+        lines = path.read_text().splitlines()
+        check(
+            result.text().split()[0] == "200"
+            and sum("openat(" in s and '/stat"' in s for s in lines) == 201,
+            "未逐次讀取程序的 stat",
+        )
+        traces[label] = statx_count(lines)
+    rows = []
+    for index in range(10):
+        for label, ctx, tool in variants[::-1] if index % 2 else variants:
+            sample = ctx.run("taskset", "-c", cpu, tool, "160000")
+            calls, ns = map(int, sample.text().split())
+            check(calls == 160000 and ns > 0, "程序啟動時間查詢次數或計時不符")
+            rows.append(
+                {
+                    "workload": "procfs",
+                    "version": label,
+                    "round": index + 1,
+                    "iterations": calls,
+                    "ns": ns,
+                    **sample.metrics(),
+                }
+            )
+    return {
+        "baseline": rev,
+        "cpu": int(cpu),
+        "statx": traces,
+        "candidate_statx": traces["candidate"],
+        **record(run, rows),
+    }

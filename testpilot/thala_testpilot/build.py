@@ -104,6 +104,8 @@ def compile_probe(run: Run, name: str, *, support: str = "") -> Path:
     ]
     for package in packages:
         args.extend(("-p", package))
+    if name == "raw_usage":
+        args.extend(("-p", "thala-store"))
     if "rustix" in crates:
         # 沿用 repo 已鎖定的 rustix，安全讀取執行緒 CPU 時鐘。
         args.extend(("-p", "thala-daemon", "--features", "rustix/time"))
@@ -112,7 +114,12 @@ def compile_probe(run: Run, name: str, *, support: str = "") -> Path:
     if name == "authorizer":
         # 基準版需要同樣的 rusqlite 授權回呼介面，僅這項測試啟用。
         args.extend(("--features", "rusqlite/hooks"))
-    if "thala_daemon" in crates and name not in {"monitor", "closures", "wait"}:
+    if "thala_daemon" in crates and name not in {
+        "monitor",
+        "closures",
+        "wait",
+        "process_start",
+    }:
         args.extend(("--features", "thala-daemon/test-support"))
     if name == "shadow":
         args = [

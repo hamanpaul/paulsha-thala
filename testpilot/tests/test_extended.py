@@ -159,3 +159,33 @@ class ExtendedTests(unittest.TestCase):
             self.assertGreater(info["ns"], 0)
             self.assertGreater(info["peak_rss_kib"], 0)
             self.assertFalse((runner.work / "clock.json").exists())
+
+    def test_statx_counts_descriptor_and_path(self):
+        from thala_testpilot.timings import statx_count
+
+        rows = [
+            'statx(4</proc/10/stat>, "", AT_EMPTY_PATH, STATX_ALL, {}) = 0',
+            'statx(AT_FDCWD, "/proc/10/stat", 0, STATX_ALL, {}) = 0',
+            'statx(4</proc/10/status>, "", AT_EMPTY_PATH, STATX_ALL, {}) = 0',
+            'statx(AT_FDCWD, "/tmp/stat", 0, STATX_ALL, {}) = 0',
+            'openat(AT_FDCWD, "/proc/10/stat", O_RDONLY) = 4</proc/10/stat>',
+        ]
+        self.assertEqual([statx_count([row]) for row in rows], [1, 1, 0, 0, 0])
+
+    def test_raw_usage_corpus_is_reproducible(self):
+        import tempfile
+        from pathlib import Path
+
+        from thala_testpilot.raw_usage import EXPECTED, corpus
+
+        self.assertEqual(sum(EXPECTED.values()), 3072)
+        with tempfile.TemporaryDirectory(dir="/tmp") as work:
+            a, b = Path(work) / "a", Path(work) / "b"
+            for folder in (a, b):
+                folder.mkdir()
+                corpus(folder, 8)
+            self.assertEqual(len(list(a.rglob("input"))), 8)
+            for path in a.glob("*/*"):
+                self.assertEqual(
+                    path.read_bytes(), (b / path.relative_to(a)).read_bytes()
+                )

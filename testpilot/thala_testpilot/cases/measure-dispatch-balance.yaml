@@ -1,0 +1,17 @@
+id: measure-dispatch-balance
+name: 核對各 stage 派工預算的餘額、飽和運算與預留順序
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - domain
+  - dispatch_balance
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 8192
+    workloads: 8

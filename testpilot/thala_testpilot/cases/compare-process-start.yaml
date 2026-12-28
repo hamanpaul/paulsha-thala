@@ -1,0 +1,18 @@
+id: compare-process-start
+name: Linux 程序啟動時間同核讀取及系統呼叫
+tools:
+- cargo
+- rustc
+- taskset
+- strace
+steps:
+- id: run
+  command:
+  - process-start
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    samples: 20
+    workloads: 1
+    candidate_statx: 0

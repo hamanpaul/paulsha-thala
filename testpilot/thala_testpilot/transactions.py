@@ -14,7 +14,7 @@ from .build import compile_probe, digest
 from .compare import baseline
 from .measure import create_snapshots
 from .process import Run, check
-from .timings import record
+from .timings import build_pair, record
 
 
 def authorizer(run: Run) -> dict:
@@ -69,10 +69,7 @@ def transactions(run: Run) -> dict:
     before, rev = baseline(run)
     source = run.work / "entry.db"
     create_snapshots(run, compile_probe(run, "snapshots"), source, "30000")
-    variants = [
-        (label, ctx, compile_probe(ctx, "transactions"))
-        for label, ctx in (("baseline", before), ("candidate", run))
-    ]
+    variants = build_pair(run, before, "transactions")
     rows = []
     for mode, count, rounds in TRANSACTIONS:
         expected = None
@@ -108,10 +105,7 @@ def transactions(run: Run) -> dict:
 
 def ledger_store(run: Run) -> dict:
     before, rev = baseline(run)
-    variants = [
-        (label, ctx, compile_probe(ctx, "ledger_store"))
-        for label, ctx in (("baseline", before), ("candidate", run))
-    ]
+    variants = build_pair(run, before, "ledger_store")
     errors = ("negative", "type", "broken", "invalid", "utf8key")
     modes = (
         "ok",

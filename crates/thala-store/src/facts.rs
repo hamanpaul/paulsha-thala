@@ -583,9 +583,13 @@ pub fn visit_jobs(
             _ => {
                 let value: InputManifest = decode(&manifest)?;
                 if manifest.len() <= 1024 {
-                    previous.clear();
-                    previous.push_str(&manifest);
-                    cached = Some(value.clone());
+                    if previous == manifest {
+                        cached = Some(value.clone());
+                    } else {
+                        previous.clear();
+                        previous.push_str(&manifest);
+                        cached = None;
+                    }
                 }
                 value
             }

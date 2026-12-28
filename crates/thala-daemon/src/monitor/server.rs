@@ -306,14 +306,17 @@ fn serve_connection<C: MonitorConnection>(
         if let MonitorQuery::Subscribe { after } = &request.query {
             return subscribe(&database, &mut reader, *after, &stop, limits);
         }
-        let reply = query(
+        let reply = query_with_limit(
             &database,
             &request.query,
             Path::new(state_dir),
             Path::new(runtime_root),
+            || {},
+            || {},
+            limits.max_json_line,
         );
         drop(request);
-        if !write_reply(reader.get_mut(), &reply, &stop, limits)? {
+        if !write_reply(reader.get_mut(), reply.as_ref(), &stop, limits)? {
             return Ok(());
         }
         if stop.load(Ordering::Acquire) || maintenance_active() {
@@ -425,15 +428,15 @@ fn read_json_line_with_hooks<R: BufRead>(
     }
 }
 
-fn write_reply<C: MonitorConnection>(
+fn write_reply<'a, C: MonitorConnection>(
     writer: &mut C,
-    reply: &MonitorReply,
+    reply: impl Into<Option<&'a MonitorReply>>,
     stop: &AtomicBool,
     limits: ServeLimits,
 ) -> io::Result<bool> {
     write_reply_until_with_stop_and_hook(
         writer,
-        reply,
+        reply.into(),
         Instant::now() + limits.reply_write_timeout,
         Some(stop),
         limits.max_json_line,
@@ -460,7 +463,7 @@ fn write_reply_until_with_stop(
 ) -> io::Result<bool> {
     write_reply_until_with_stop_and_hook(
         writer,
-        reply,
+        Some(reply),
         deadline,
         stop,
         MAX_JSON_LINE,
@@ -469,20 +472,27 @@ fn write_reply_until_with_stop(
     )
 }
 
-fn reply_line(reply: &MonitorReply, max_json_line: usize) -> serde_json::Result<(Vec<u8>, bool)> {
-    let (size, mut line) = encode_json(reply, max_json_line)?;
-    let too_large = size.saturating_add(1) > max_json_line;
-    if too_large {
-        // 沿用既有協定，即使上限小於錯誤訊息本身仍要傳出錯誤。
-        line = encode_json(&MonitorReply::Error(MonitorError::Malformed), usize::MAX)?.1;
+// None 表示光是重複的模型名稱就已經超過上限。兩種超限都要傳出相同錯誤並關閉連線。
+fn reply_line<'a>(
+    reply: impl Into<Option<&'a MonitorReply>>,
+    max_json_line: usize,
+) -> serde_json::Result<(Vec<u8>, bool)> {
+    if let Some(reply) = reply.into() {
+        let (size, mut line) = encode_json(reply, max_json_line)?;
+        if size.saturating_add(1) <= max_json_line {
+            line.push(b'\n');
+            return Ok((line, false));
+        }
     }
+    // 沿用既有協定，即使上限小於錯誤訊息本身仍要傳出錯誤。
+    let mut line = encode_json(&MonitorReply::Error(MonitorError::Malformed), usize::MAX)?.1;
     line.push(b'\n');
-    Ok((line, too_large))
+    Ok((line, true))
 }
 
 fn write_reply_until_with_stop_and_hook<W: Write>(
     writer: &mut W,
-    reply: &MonitorReply,
+    reply: Option<&MonitorReply>,
     deadline: Instant,
     stop: Option<&AtomicBool>,
     max_json_line: usize,
@@ -762,25 +772,53 @@ fn query_with_snapshot_hooks(
     after_watermark: impl FnOnce(),
     after_snapshot: impl FnOnce(),
 ) -> MonitorReply {
+    query_with_limit(
+        connection,
+        request,
+        state_dir,
+        runtime_root,
+        after_watermark,
+        after_snapshot,
+        usize::MAX,
+    )
+    .expect("未限制回覆大小")
+}
+
+// 直接查詢不受傳輸行長限制。監控連線若一定超限，仍要先完成所有讀取與錯誤檢查。
+fn query_with_limit(
+    connection: &Connection,
+    request: &MonitorQuery,
+    state_dir: &Path,
+    runtime_root: &Path,
+    after_watermark: impl FnOnce(),
+    after_snapshot: impl FnOnce(),
+    max_json_line: usize,
+) -> Option<MonitorReply> {
     let transaction = match connection.unchecked_transaction() {
         Ok(transaction) => transaction,
-        Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+        Err(_) => return Some(MonitorReply::Error(MonitorError::Malformed)),
     };
-    let reply = match request {
-        MonitorQuery::Status { claim } => {
-            status_after_watermark(&transaction, claim.as_ref(), after_watermark)
-        }
-        _ => query_in_snapshot(&transaction, request),
-    };
+    let mut limit = ReplyLimit::new(max_json_line);
+    let reply = read_query(&transaction, request, after_watermark, &mut limit);
     let reply = super::m4::forge::augment_status(reply, &transaction, state_dir);
     let reply = super::m4::api_budget::augment_status(reply, &transaction, state_dir);
     let reply = super::m4::gates::augment_status(reply, &transaction);
     let reply = super::m4::release::augment_status(reply, &transaction);
     if transaction.commit().is_err() {
-        return MonitorReply::Error(MonitorError::Malformed);
+        return Some(MonitorReply::Error(MonitorError::Malformed));
     }
     after_snapshot();
-    augment_runtime_files(reply, request, state_dir, runtime_root)
+    let reply = augment_runtime_files(reply, request, state_dir, runtime_root);
+    if limit.exceeded
+        && matches!(
+            reply,
+            MonitorReply::Status(_) | MonitorReply::RuntimeStatus(_)
+        )
+    {
+        None
+    } else {
+        Some(reply)
+    }
 }
 
 fn bounded_recent_closures(
@@ -848,9 +886,21 @@ fn bounded_recent_closures(
     }
 }
 
+#[cfg(test)]
 fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> MonitorReply {
+    read_query(connection, request, || {}, &mut ReplyLimit::new(usize::MAX))
+}
+
+fn read_query(
+    connection: &Connection,
+    request: &MonitorQuery,
+    after_watermark: impl FnOnce(),
+    limit: &mut ReplyLimit,
+) -> MonitorReply {
     match request {
-        MonitorQuery::Status { claim } => status(connection, claim.as_ref()),
+        MonitorQuery::Status { claim } => {
+            status_after_watermark(connection, claim.as_ref(), after_watermark, limit)
+        }
         MonitorQuery::Inspect { claim, target } => inspect(connection, claim, target),
         MonitorQuery::NextStep { claim } => match load_view(connection, claim) {
             Ok(Some(view)) => MonitorReply::NextStep(view),
@@ -899,19 +949,29 @@ fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> Monitor
             limit,
         } => super::table_rows::table_rows(connection, table, filter, *before, *limit),
         MonitorQuery::Subscribe { .. } => MonitorReply::Error(MonitorError::Malformed),
-        MonitorQuery::RuntimeStatus => runtime_status(connection),
+        MonitorQuery::RuntimeStatus => match runtime_status_view(connection, limit) {
+            Ok(view) => MonitorReply::RuntimeStatus(view),
+            Err(_) => MonitorReply::Error(MonitorError::Malformed),
+        },
         MonitorQuery::Doctor => doctor(connection),
     }
 }
 
+#[cfg(test)]
 fn status(connection: &Connection, requested_claim: Option<&ClaimId>) -> MonitorReply {
-    status_after_watermark(connection, requested_claim, || {})
+    status_after_watermark(
+        connection,
+        requested_claim,
+        || {},
+        &mut ReplyLimit::new(usize::MAX),
+    )
 }
 
 fn status_after_watermark(
     connection: &Connection,
     requested_claim: Option<&ClaimId>,
     after_watermark: impl FnOnce(),
+    limit: &mut ReplyLimit,
 ) -> MonitorReply {
     let current_seq = match connection.query_row(
         "SELECT next - 1 FROM sequence WHERE name = 'facts'",
@@ -952,7 +1012,7 @@ fn status_after_watermark(
     if facts::load_status_answers(connection, &mut claim_statuses).is_err() {
         return MonitorReply::Error(MonitorError::Malformed);
     }
-    let runtime = match runtime_status_view(connection) {
+    let runtime = match runtime_status_view(connection, limit) {
         Ok(runtime) => runtime,
         Err(_) => return MonitorReply::Error(MonitorError::Malformed),
     };
@@ -1112,17 +1172,30 @@ fn load_job_runtime(runtime_root: &Path, job: &JobRef) -> Option<RuntimeRecord> 
     (runtime.job == *job).then_some(runtime)
 }
 
-fn runtime_status(connection: &Connection) -> MonitorReply {
-    match runtime_status_view(connection) {
-        Ok(view) => MonitorReply::RuntimeStatus(view),
-        Err(_) => MonitorReply::Error(MonitorError::Malformed),
+struct ReplyLimit {
+    max_json_line: usize,
+    exceeded: bool,
+}
+
+impl ReplyLimit {
+    fn new(max_json_line: usize) -> Self {
+        Self {
+            max_json_line,
+            exceeded: false,
+        }
     }
 }
 
 fn runtime_status_view(
     connection: &Connection,
+    limit: &mut ReplyLimit,
 ) -> Result<RuntimeStatusView, thala_store::connection::StoreError> {
-    let mut view = facts::load_runtime_status(connection, current_unix_seconds())?;
+    let (mut view, exceeded) = facts::load_runtime_status_with_limit(
+        connection,
+        current_unix_seconds(),
+        limit.max_json_line,
+    )?;
+    limit.exceeded = exceeded;
     super::m4::refresh::augment_runtime_status(&mut view, connection)?;
     super::m4::disk::augment_runtime_status(&mut view);
     Ok(view)
@@ -2022,6 +2095,77 @@ mod tests {
             },
         );
         assert!(matches!(reply, MonitorReply::RuntimeStatus(status) if status.tick == Some(tick)));
+    }
+
+    #[test]
+    fn repeated_discoveries_respect_the_wire_limit_and_later_errors() {
+        use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+        use thala_domain::projection::MonitorError;
+        use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+        let root = tempfile::tempdir().unwrap();
+        let db = thala_store::connection::open_in_memory().unwrap();
+        let models = (0..32).map(|n| format!("模型-{n}\\\"")).collect::<Vec<_>>();
+        let discovery = DiscoveryRecord {
+            harness: HarnessKind::Codex,
+            unavailable_reason: None,
+            cli_present: true,
+            version: None,
+            available_models: models.clone(),
+            login: LoginState::Unknown,
+            quota_readable: false,
+            skill_support: SkillSupport::Unknown,
+            signals: Default::default(),
+            observed_unix: super::current_unix_seconds(),
+            login_failure_valid_until_unix: None,
+        };
+        let snapshot = Snapshot::new(
+            SnapshotKind::AgentCapability,
+            Seq(1),
+            SnapshotBody::AgentCapability {
+                available: vec![],
+                discovered: vec![discovery],
+            },
+        )
+        .unwrap();
+        thala_store::write::insert_snapshot(&db, &snapshot).unwrap();
+        let read = |request: &MonitorQuery, limit| {
+            super::query_with_limit(&db, request, root.path(), root.path(), || {}, || {}, limit)
+        };
+        for request in [
+            MonitorQuery::RuntimeStatus,
+            MonitorQuery::Status { claim: None },
+        ] {
+            let full = query(&db, &request, root.path(), root.path());
+            let view = match &full {
+                MonitorReply::RuntimeStatus(view) => view,
+                MonitorReply::Status(status) => &status.runtime,
+                _ => panic!("缺少狀態回覆"),
+            };
+            assert_eq!(view.agents.len(), models.len());
+            assert!(view.agents.iter().all(|agent| agent
+                .discovery
+                .as_ref()
+                .unwrap()
+                .available_models
+                == models));
+            let len = serde_json::to_vec(&full).unwrap().len() + 1;
+            for limit in [0, 1024, len - 1, len, len + 1] {
+                let reply = read(&request, limit);
+                assert_eq!(reply.is_none(), limit <= 1024);
+                assert_eq!(
+                    super::reply_line(reply.as_ref(), limit).unwrap(),
+                    super::reply_line(&full, limit).unwrap()
+                );
+            }
+        }
+        // 超限時後續 gate 讀取仍須執行。一般錯誤能在回覆後繼續讀取同一條連線。
+        db.execute_batch("DROP TABLE dispatch_gates").unwrap();
+        let reply = read(&MonitorQuery::RuntimeStatus, 1024).unwrap();
+        assert!(matches!(
+            reply,
+            MonitorReply::Error(MonitorError::Malformed)
+        ));
+        assert!(!super::reply_line(&reply, 1024).unwrap().1);
     }
 
     #[test]

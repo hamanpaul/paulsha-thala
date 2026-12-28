@@ -3822,11 +3822,10 @@ pub fn load_job_selection_trace(
     job: &JobRef,
 ) -> Result<Option<thala_domain::resource::FallbackTrace>, StoreError> {
     let json: Option<String> = connection
-        .query_row(
+        .prepare_cached(
             "SELECT trace_json FROM job_selection_traces WHERE job_id = ?1 AND attempt = ?2",
-            params![job.job.as_ref(), job.attempt],
-            |row| row.get(0),
-        )
+        )?
+        .query_row(params![job.job.as_ref(), job.attempt], |row| row.get(0))
         .optional()?;
     json.map(|value| decode_selection_trace(&value)).transpose()
 }

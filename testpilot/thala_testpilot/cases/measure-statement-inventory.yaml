@@ -1,0 +1,16 @@
+id: measure-statement-inventory
+name: 在六種容量核對派送、重讀及每個 SQLite 預備陳述式的記憶體
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - statement-inventory
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    samples: 12
+    capacities: 6

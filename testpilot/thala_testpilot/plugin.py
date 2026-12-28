@@ -31,6 +31,20 @@ def repository() -> Path:
     return Path.cwd()
 
 
+def checkout_state(run: Run) -> tuple[list[str], bool]:
+    # 第一份輸出保留 commit 和 tree，供 report-performance 核對。
+    revision = run.run("git", "rev-parse", "HEAD", "HEAD^{tree}").text().splitlines()
+    status = run.run(
+        "git",
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=normal",
+    )
+    return revision, status.stdout.stat().st_size == 0
+
+
 class Plugin(PluginBase):
     api_version = "2.0"
     name = "thala"
@@ -124,13 +138,17 @@ class Plugin(PluginBase):
                 work = Path(directory)
                 out = Path(case.get("_artifact_dir", directory)) / step["id"]
                 run = Run(repository(), work, out, step["timeout"])
-                revision = (
-                    run.run("git", "rev-parse", "HEAD", "HEAD^{tree}")
-                    .text()
-                    .splitlines()
-                )
+                revision, clean = checkout_state(run)
                 metrics = actions[cmd](run, *args)
-                evidence = {"revision": revision[0], "tree": revision[1], **metrics}
+                after, still_clean = checkout_state(run)
+                if revision != after:
+                    raise CheckFailed("案例執行中切換了候選版本")
+                evidence = {
+                    **metrics,
+                    "revision": revision[0],
+                    "tree": revision[1],
+                    "checkout_clean": clean and still_clean,
+                }
                 (out / "metrics.json").write_text(
                     json.dumps(evidence, indent=2, ensure_ascii=False) + "\n"
                 )

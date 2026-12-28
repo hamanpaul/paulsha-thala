@@ -234,6 +234,8 @@ def collect(
                     check(
                         (m["revision"], m["tree"]) == (revision, tree), "來源版本不一致"
                     )
+                    # 舊的封存結果未記錄這個欄位，保留重播能力。
+                    check(m.get("checkout_clean", True) is True, "候選版有未提交的變更")
                     if case.startswith("compare-") and "baseline" in m:
                         check(m["baseline"] == base, "混用了不同的比較基準")
                     if "passed" in m and "elapsed_ns" in m:

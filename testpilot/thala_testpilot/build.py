@@ -141,6 +141,8 @@ def _compile_probe(run: Run, name: str, support: str) -> Path:
         args.extend(("-p", "thala-daemon", "--features", "rustix/time"))
     if name in {"authorizer", "transactions", "dispatch", "dispatch_inputs"}:
         args.extend(("--features", "test-support"))
+    if name == "fixture_triggers":
+        args.extend(("--features", "thala-store/fixtures"))
     if name == "shadow_commit":
         args.extend(("--features", "rusqlite/trace"))
     if name == "authorizer":
@@ -165,7 +167,7 @@ def _compile_probe(run: Run, name: str, support: str) -> Path:
             "m5_shadow",
             "--message-format=json-render-diagnostics",
         ]
-    build = run.run(*args)
+    build = run.run(*args) if crates else None
     deps = run.target / "release" / "deps"
     binary = run.work / name
     # 沿用各版本自己的 release 設定。沒有 LTO 的依賴不一定有 LLVM bitcode。
@@ -190,7 +192,7 @@ def _compile_probe(run: Run, name: str, support: str) -> Path:
         "-o",
         binary,
     ]
-    libraries = artifacts(build)
+    libraries = artifacts(build) if build else []
     for crate in sorted(crates):
         files = {
             f

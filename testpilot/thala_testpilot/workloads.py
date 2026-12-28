@@ -9,12 +9,12 @@ from .ci import policy, python_checks, source_tree_contract, t0, workspace
 from .closures import closures
 from .compare import compare
 from .containers import build_image, container_suite, harness_dependencies
-from .cross_checks import gate_paths, migrations, plans, result_rows
+from .cross_checks import fixture_triggers, gate_paths, migrations, plans, result_rows
 from .distribution import distribution
 from .doctor import doctor_cycle, doctor_output, history
 from .domain import daemon_pair, domain, next_steps, order_pair, snapshot_encoding
 from .evidence import evidence
-from .files import files
+from .files import files, skill_directory
 from .footprint import memory
 from .gate_findings import gate_findings, gate_streams
 from .inventory import summary
@@ -58,6 +58,7 @@ from .transactions import (
     ledger_store,
     snapshot_filters,
     statement_cache,
+    statement_inventory,
     transactions,
 )
 from .trial_rows import trial_rows
@@ -112,6 +113,7 @@ actions = {
     "next-steps": next_steps,
     "evidence": evidence,
     "files": files,
+    "skill-directory": skill_directory,
     "doctor-cycle": doctor_cycle,
     "doctor-output": doctor_output,
     "history": history,
@@ -127,6 +129,7 @@ actions = {
     "gate-paths": gate_paths,
     "plans": plans,
     "migrations": migrations,
+    "fixture-triggers": fixture_triggers,
     "acceptances": result_rows,
     "job-results": result_rows,
     "harness-dependencies": harness_dependencies,
@@ -139,6 +142,7 @@ actions = {
     "dispatch-cache": dispatch_cache,
     "job-windows": job_windows,
     "statement-cache": statement_cache,
+    "statement-inventory": statement_inventory,
     "authorizer": authorizer,
     "transactions": transactions,
     "snapshot-filters": snapshot_filters,

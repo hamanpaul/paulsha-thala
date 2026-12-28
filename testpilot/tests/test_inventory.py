@@ -14,6 +14,21 @@ from thala_testpilot.inventory import compare_inventory, reports, summary
 from thala_testpilot.process import CheckFailed, Run, Sample
 
 
+def commit_state(run):
+    run.run("git", "add", "state")
+    run.run(
+        "git",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "test",
+    )
+
+
 class BaselineTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir="/tmp")
@@ -21,23 +36,37 @@ class BaselineTests(unittest.TestCase):
         self.path = Path(temp.name)
         self.run_ctx = Run(self.path, self.path / "work", self.path / "out", 30)
 
+    def test_checkout_state_detects_changes_without_moving_head(self):
+        from thala_testpilot.plugin import checkout_state
+
+        repo = self.path / "checkout"
+        repo.mkdir()
+        run = Run(repo, self.path / "scratch", self.path / "artifacts", 30)
+        run.run("git", "init", "--quiet")
+        source = repo / "state"
+        source.write_text("a")
+        commit_state(run)
+        identity, clean = checkout_state(run)
+        self.assertTrue(clean)
+        extra = repo / "extra"
+        extra.touch()
+        self.assertEqual(checkout_state(run), (identity, False))
+        extra.unlink()
+        source.write_text("b")
+        self.assertEqual(checkout_state(run), (identity, False))
+        run.run("git", "add", "state")
+        self.assertEqual(checkout_state(run), (identity, False))
+        commit_state(run)
+        new, clean = checkout_state(run)
+        self.assertTrue(clean)
+        self.assertNotEqual(identity, new)
+
     def test_local_git_revision_does_not_modify_checkout(self):
         run = self.run_ctx
         run.run("git", "init", "--quiet")
         source = self.path / "state"
         source.write_text("baseline")
-        run.run("git", "add", "state")
-        run.run(
-            "git",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "--quiet",
-            "-m",
-            "test",
-        )
+        commit_state(run)
         rev = run.run("git", "rev-parse", "HEAD").text().strip()
         source.write_text("candidate")
         with patch.dict("os.environ", THALA_TESTPILOT_BASE=rev):

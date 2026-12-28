@@ -111,6 +111,17 @@ class ReportTests(unittest.TestCase):
         self.assertIn("| run | 42 | 2 | 7 | 1.125 |", md)
         self.assertEqual(md.count("| gate-test |"), 1)
 
+    def test_rejects_dirty_checkout_even_if_commit_matches(self):
+        path = self.folder / "metrics.json"
+        payload = json.loads(path.read_text())
+        payload["checkout_clean"] = False
+        path.write_text(json.dumps(payload))
+        with self.assertRaisesRegex(CheckFailed, "未提交"):
+            self.read()
+        payload["checkout_clean"] = True
+        path.write_text(json.dumps(payload))
+        self.assertTrue(self.read()[0])
+
     def test_rejects_duplicate_inputs_and_wrong_tree(self):
         with self.assertRaises(CheckFailed):
             self.read(self.root, self.root)

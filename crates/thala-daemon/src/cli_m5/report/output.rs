@@ -269,11 +269,7 @@ impl SecretScan {
             return;
         }
         let bytes = &text[starts.clone()];
-        let candidates = memchr3_iter(b's', b'b', b'g', bytes)
-            .chain(memchr3_iter(b'S', b'B', b'G', bytes))
-            .chain(memchr3_iter(b'-', b'/', b':', bytes));
-        for offset in candidates {
-            let start = starts.start + offset;
+        let mut check = |start: usize| {
             let rest = &text[start..];
             match rest[0].to_ascii_lowercase() {
                 b's' if begins(rest, b"sk-") => {
@@ -313,6 +309,31 @@ impl SecretScan {
                         .is_some_and(is_name);
                 }
                 _ => {}
+            }
+        };
+        // 起始字元密集時直接逐位元組判定，避免迭代器反覆搜尋相鄰位置。
+        // 每段只看開頭決定走法，兩條路都會檢查整段。
+        let dense = bytes.len() < 64
+            || bytes[..64]
+                .iter()
+                .filter(|b| {
+                    matches!(
+                        b.to_ascii_lowercase(),
+                        b's' | b'b' | b'g' | b'-' | b'/' | b':'
+                    )
+                })
+                .count()
+                >= 8;
+        if dense {
+            for start in starts {
+                check(start);
+            }
+        } else {
+            for offset in memchr3_iter(b's', b'b', b'g', bytes)
+                .chain(memchr3_iter(b'S', b'B', b'G', bytes))
+                .chain(memchr3_iter(b'-', b'/', b':', bytes))
+            {
+                check(starts.start + offset);
             }
         }
     }
@@ -402,6 +423,17 @@ mod tests {
                 assert_eq!(hash, digest);
                 assert_eq!(found, codes, "分段位置 {i}");
             }
+        }
+    }
+
+    #[test]
+    fn evidence_checks_late_matches_after_dense_and_sparse_prefixes() {
+        for byte in [b's', b'-', b'0', 0xff] {
+            let mut text = vec![byte; 65530];
+            text.extend_from_slice(b" BEARER ");
+            let (hash, codes) = scan_file(text.as_slice()).unwrap();
+            assert_eq!(hash, sha256_hex(&text));
+            assert_eq!(codes, vec!["R04"]);
         }
     }
 

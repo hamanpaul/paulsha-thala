@@ -136,24 +136,21 @@ pub fn load_measurement_freezes(
         "SELECT content_json, installed_unix, installed_seq, superseded_reason
          FROM measurement_freezes ORDER BY installed_seq, freeze_digest",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, Option<String>>(3)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (content, installed, installed_seq, reason) = row?;
-        Ok((
-            serde_json::from_str(&content)?,
+    let mut rows = statement.query([])?;
+    let mut freezes = Vec::new();
+    while let Some(row) = rows.next()? {
+        let content = super::text_column(row, 0)?;
+        let installed = row.get(1)?;
+        let installed_seq = row.get(2)?;
+        let reason = row.get(3)?;
+        freezes.push((
+            serde_json::from_slice(content.as_bytes())?,
             unsigned(installed, "installed_unix")?,
             seq_of(installed_seq)?,
             reason,
-        ))
-    })
-    .collect()
+        ));
+    }
+    Ok(freezes)
 }
 
 /// 作廢凍結的 digest、作廢序號與原因；保留實際作廢順序，不以 unix 時刻推估。
@@ -199,20 +196,18 @@ pub fn load_root_claim_submission_seqs(
 pub fn load_active_measurement_freeze(
     connection: &Connection,
 ) -> Result<Option<(MeasurementFreezeRecord, u64)>, StoreError> {
-    let row: Option<(String, i64)> = connection
-        .query_row(
-            "SELECT content_json, installed_unix FROM measurement_freezes WHERE active = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    row.map(|(content, installed)| {
-        Ok((
-            serde_json::from_str(&content)?,
-            unsigned(installed, "installed_unix")?,
-        ))
-    })
-    .transpose()
+    let mut statement = connection
+        .prepare("SELECT content_json, installed_unix FROM measurement_freezes WHERE active = 1")?;
+    let mut rows = statement.query([])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let content = super::text_column(row, 0)?;
+    let installed = row.get(1)?;
+    Ok(Some((
+        serde_json::from_slice(content.as_bytes())?,
+        unsigned(installed, "installed_unix")?,
+    )))
 }
 
 /// R105-F6：本次 active 凍結最近寫入的一列非對照臂用量觀測的時間。以安裝序號界定本次凍結（觀測 id

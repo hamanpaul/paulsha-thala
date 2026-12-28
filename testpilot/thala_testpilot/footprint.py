@@ -9,10 +9,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from testpilot.api import load_cases_dir
-
 from .build import compile_probe, release
-from .measure import create_snapshots, example, tick, tick_tool, trial
+from .measure import create_snapshots, example, tick, tick_tool, trial, trial_expected
 from .process import Run, check
 
 
@@ -36,7 +34,7 @@ def memory(run: Run) -> dict:
     source = run.work / "source.sqlite"
     create_snapshots(run, compile_probe(run, "snapshots"), source, "30000")
     demo = example(run)
-    cases = {c["id"]: c for c in load_cases_dir(Path(__file__).with_name("cases"))}
+    cases = trial_expected()
     modes = ("true", "info", "help", "tick-help", "evidence", "dense", "tick")
     groups = {}
     for mode in modes:
@@ -68,7 +66,7 @@ def memory(run: Run) -> dict:
                 shutil.copytree(original, root)
                 result = trial(ctx, cli, root, observe=observe)
                 shutil.rmtree(root)
-                expected = cases[f"measure-egress-{mode}"]["pass_criteria"][0]["equals"]
+                expected = cases[mode]
                 check(
                     all(result[k] == v for k, v in expected.items()),
                     "外連判定或摘要不符",

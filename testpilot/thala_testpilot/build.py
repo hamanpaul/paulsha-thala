@@ -47,7 +47,11 @@ def executable(output: Sample, name: str) -> Path:
 
 
 def release(
-    run: Run, *bins: str, target: str | None = None, env: dict | None = None
+    run: Run,
+    *bins: str,
+    target: str | None = None,
+    env: dict | None = None,
+    settings: tuple[str, ...] = (),
 ) -> dict[str, Path]:
     args = [
         "cargo",
@@ -56,6 +60,8 @@ def release(
         "--locked",
         "--message-format=json-render-diagnostics",
     ]
+    for setting in settings:
+        args.extend(("--config", setting))
     if target:
         args.extend(("--target", target))
     if "thala-init" in bins:

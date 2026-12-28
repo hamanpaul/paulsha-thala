@@ -1,0 +1,15 @@
+id: compare-startup
+name: 七種 CLI 查詢及錯誤的輸出、啟動耗時與峰值 RSS
+tools:
+- cargo
+- cc
+steps:
+- id: run
+  command:
+  - startup
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    samples: 714
+    workloads: 7

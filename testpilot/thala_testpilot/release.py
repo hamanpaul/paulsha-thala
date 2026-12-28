@@ -13,9 +13,21 @@ from .build import BINS, digest, release
 from .process import Run, check
 
 
-def inspect_bins(run: Run, arch: str) -> dict:
+def validate_manifest(manifest: dict, sha: str) -> None:
+    check(
+        manifest.pop("binary_sha256") == sha and manifest.pop("release") == sha[:16],
+        "Core 摘要不符",
+    )
+    check(
+        re.fullmatch("[0-9a-f]{64}", manifest.pop("source_tree")) is not None,
+        "Core 來源無效",
+    )
+
+
+def inspect_bins(run: Run, arch: str, *, binaries=None) -> dict:
     target = None if arch == "native" else arch
-    binaries = release(run, *BINS, target=target)
+    if binaries is None:
+        binaries = release(run, *BINS, target=target)
     tree = run.run("git", "rev-parse", "HEAD^{tree}").text().strip()
     runner = []
     if target:
@@ -55,14 +67,7 @@ def inspect_bins(run: Run, arch: str) -> dict:
         )
     manifest = metadata("thala-core", "--release-manifest")
     sha = info["thala-core"]["sha256"]
-    check(
-        manifest.pop("binary_sha256") == sha and manifest.pop("release") == sha[:16],
-        "Core 摘要不符",
-    )
-    check(
-        re.fullmatch("[0-9a-f]{64}", manifest.pop("source_tree")) is not None,
-        "Core 來源無效",
-    )
+    validate_manifest(manifest, sha)
     calls = []
 
     def cli(tool: str, *args: str) -> str:

@@ -259,3 +259,186 @@ def ship_paths(run: Run) -> dict:
         "sha256": digest(second.stdout),
         **record(run, rows),
     }
+
+
+STARTUP = (
+    ("thala", "--help"),
+    ("thala", "trial", "--help"),
+    ("thala", "--build-info"),
+    ("thala-installer", "--help"),
+    ("thala-core", "--release-manifest"),
+    ("thala-daemon", "--build-info"),
+    ("thala", "--not-an-option"),
+)
+
+
+def build_meter(run: Run):
+    from .build import PROBES
+
+    timer = run.work / "timer"
+    run.run(
+        "cc",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        PROBES / "meter.c",
+        "-o",
+        timer,
+    )
+    return timer
+
+
+def read_clock(directory) -> dict:
+    path = directory / "clock.json"
+    measured = json.loads(path.read_text())
+    path.unlink()
+    check(
+        measured["ns"] > 0 and measured["peak_rss_kib"] > 0,
+        "缺少有效的 CLI 計時或記憶體資訊",
+    )
+    return measured
+
+
+def startup(run: Run) -> dict:
+    from .build import release
+    from .release import validate_manifest
+
+    before, rev = baseline(run)
+    timer = build_meter(run)
+    variants = []
+    for label, ctx in (("baseline", before), ("candidate", run)):
+        tools = release(ctx, *sorted({args[0] for args in STARTUP}))
+        tree = ctx.run("git", "rev-parse", "HEAD^{tree}").text().strip()
+        variants.append((label, ctx, tools, tree, digest(tools["thala-core"])))
+    rows = []
+    for exe, *args in STARTUP:
+        reference = None
+        for index in range(52):
+            for label, ctx, tools, tree, sha in (
+                variants[::-1] if index % 2 else variants
+            ):
+                sample = ctx.run(
+                    timer,
+                    tools[exe],
+                    *args,
+                    cwd=ctx.work,
+                    require_success=False,
+                    limit=15,
+                )
+                check(
+                    sample.exit_code == (2 if args[-1] == "--not-an-option" else 0),
+                    "CLI 結束狀態不符",
+                )
+                output = sample.stdout.read_bytes()
+                if args[-1] == "--build-info":
+                    output = json.loads(output)
+                    check(
+                        output.pop("source_tree") == tree
+                        and output["build_flavor"] == "release",
+                        "執行檔來源不符",
+                    )
+                elif args[-1] == "--release-manifest":
+                    output = json.loads(output)
+                    validate_manifest(output, sha)
+                outcome = (output, sample.stderr.read_bytes())
+                if reference is None:
+                    reference = outcome
+                check(reference == outcome, "CLI 輸出或錯誤訊息不一致")
+                measured = read_clock(ctx.work)
+                if index:
+                    rows.append(
+                        {
+                            "version": label,
+                            "round": index,
+                            "workload": " ".join([exe, *args]),
+                            "exit_code": sample.exit_code,
+                            "stdout": sample.stdout.name,
+                            "stderr": sample.stderr.name,
+                            **measured,
+                        }
+                    )
+    return {"baseline": rev, **record(run, rows)}
+
+
+def paired_cpus(allowed):
+    # 同一核的第二輪只能在第一輪結束後開始。
+    cpus = sorted(allowed)
+    return (cpus[0], cpus[len(cpus) // 2], cpus[-1])
+
+
+def pinned(run: Run) -> dict:
+    import shutil
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from .build import release
+    from .measure import example, trial, trial_expected
+
+    before, rev = baseline(run)
+    timer = build_meter(run)
+    demo = example(run)
+    tools = {
+        version: release(ctx, "thala")["thala"]
+        for version, ctx in (("baseline", before), ("candidate", run))
+    }
+    modes = ("dense", "evidence")
+    expected = trial_expected()
+    for mode, command in zip(modes, ("prepare-dense", "prepare")):
+        run.run(demo, command, run.work / mode)
+
+    cpus = paired_cpus(os.sched_getaffinity(0))
+
+    def measure_cpu(cpu):
+        rows = []
+        for index, assigned in enumerate(cpus):
+            if assigned != cpu:
+                continue
+            label = f"round-{index + 1}"
+            ctx = Run(
+                run.root, run.work / label, run.out / label, run.end - time.monotonic()
+            )
+            for mode in modes[::-1] if index % 2 else modes:
+                folder = ctx.work / mode
+                source = run.work / mode
+                order = list(tools)
+                if bool(index % 2) != (mode == "dense"):
+                    order.reverse()
+                for version in order:
+                    shutil.copytree(source, folder)
+                    config = folder / "config.json"
+                    config.write_text(
+                        config.read_text().replace(str(source), str(folder))
+                    )
+                    result = trial(
+                        ctx,
+                        tools[version],
+                        folder,
+                        launcher=("taskset", "-c", str(cpu), timer),
+                    )
+                    measured = read_clock(folder)
+                    check(
+                        all(result[k] == v for k, v in expected[mode].items()),
+                        f"{mode} 輸出、外連判定或輸入摘要不符",
+                    )
+                    rows.append(
+                        {
+                            **result,
+                            **measured,
+                            "cpu": cpu,
+                            "version": version,
+                            "round": index + 1,
+                            "workload": mode,
+                        }
+                    )
+                    shutil.rmtree(folder)
+        return rows
+
+    with ThreadPoolExecutor(max_workers=len(set(cpus))) as pool:
+        rows = [
+            entry
+            for group in pool.map(measure_cpu, sorted(set(cpus)))
+            for entry in group
+        ]
+    return {"baseline": rev, "cpus": list(cpus), **record(run, rows)}

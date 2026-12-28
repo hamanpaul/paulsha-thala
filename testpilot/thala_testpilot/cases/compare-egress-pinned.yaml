@@ -1,0 +1,16 @@
+id: compare-egress-pinned
+name: 外連判定在三組 CPU 上交錯比較原版與候選版，逐輪比對輸入與輸出
+tools:
+- cargo
+- cc
+- taskset
+steps:
+- id: run
+  command:
+  - pinned
+  timeout: 21600
+pass_criteria:
+- step: run
+  equals:
+    samples: 12
+    workloads: 2

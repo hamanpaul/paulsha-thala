@@ -16,11 +16,12 @@ from .inventory import summary
 from .measure import egress, measure, snapshot
 from .monitor import connection_memory, events, monitor_input, status, subscriptions
 from .process import Run, check
+from .profiles import profiles
 from .randomized import randomized
 from .release import bundle, inspect_bins, symbol_sizes
 from .root import root_suite
 from .shadow import shadow
-from .timings import ledger, ship_paths, wait_errors, wait_pair
+from .timings import ledger, pinned, ship_paths, startup, wait_errors, wait_pair
 from .transactions import authorizer, ledger_store, transactions
 from .virtual import locked_install, network, prepare_arm, prepare_x86, x86_linux
 
@@ -52,6 +53,9 @@ def regressions(run: Run, script: str, *options: str) -> dict:
 
 
 actions = {
+    "pinned": pinned,
+    "profiles": profiles,
+    "startup": startup,
     "symbols": symbol_sizes,
     "ship-paths": ship_paths,
     "domain": domain,

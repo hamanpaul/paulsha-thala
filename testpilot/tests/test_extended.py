@@ -126,3 +126,36 @@ class ExtendedTests(unittest.TestCase):
                 "hunks",
             },
         )
+
+    def test_paired_cores_stay_in_affinity(self):
+        from thala_testpilot.timings import paired_cpus
+
+        self.assertEqual(paired_cpus({7}), (7, 7, 7))
+        self.assertEqual(paired_cpus({3, 8}), (3, 8, 8))
+        self.assertEqual(paired_cpus({4, 6, 9, 18, 19}), (4, 9, 19))
+
+    def test_child_clock_records_child_and_status(self):
+        import tempfile
+        from pathlib import Path
+
+        from thala_testpilot.process import Run
+        from thala_testpilot.timings import build_meter, read_clock
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            runner = Run(root, root / "work", root / "out", 30)
+            timer = build_meter(runner)
+            result = runner.run(
+                timer,
+                "/bin/sh",
+                "-c",
+                "echo 123; exit 2",
+                cwd=runner.work,
+                require_success=False,
+            )
+            self.assertEqual(result.exit_code, 2)
+            self.assertEqual(result.text(), "123\n")
+            info = read_clock(runner.work)
+            self.assertGreater(info["ns"], 0)
+            self.assertGreater(info["peak_rss_kib"], 0)
+            self.assertFalse((runner.work / "clock.json").exists())

@@ -163,3 +163,10 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 - `measure-child-outputs` 核對 4,096 張父子關係圖、131,072 次產出查找。
 - `measure-candidate-sources` 核對 4,096 組 candidate 來源、選擇和次序。
 - `measure-selector-reviews` 核對 8,192 組審查條件。此案例與前兩項使用 Linux 執行緒 CPU 時鐘。
+
+## 同核對照與編譯設定
+
+- `compare-egress-pinned` 以同一份輸入跑三輪外連判定，從可用 CPU 的頭、中、尾各取一個。每輪兩版綁定同一個 CPU，重複選到的 CPU 會依序執行。三輪各自驗證標準輸出、錯誤輸出、輸入與 SQLite 判定內容，資料庫要通過完整性檢查。每輪的順序會交錯，輸出量大，建議單獨執行。
+- `compare-startup` 先暖機，再對七種命令各交錯執行兩版 51 次。建置資訊與 release manifest 先各自核對來源樹或執行檔摘要，再比較固定欄位和結束狀態。一般命令和錯誤命令都逐位元組比對輸出。
+- `compare-profiles-code`、`compare-profiles-combined` 與 `compare-profiles-cold` 會以三種設定各建出七個執行檔。每組先核對 CLI、建置資訊及 manifest，再以六個排列各跑兩組外連判定。設定只經由 Cargo 的 `--config` 套用在各自的暫存建置，詳細設定、七檔大小與逐次紀錄在 `profiles.json` 及 `samples.json`。這裡的 `cold` 是調整編譯時的大小最佳化，與清空快取重建的計時分開。
+- 上述各項使用 [meter.c](thala_testpilot/probes/meter.c) 和系統的 `cc`。其中 `ns` 從 fork 前計到 wait4 回收子程序，CPU 秒數與 RSS 只計該子程序。執行命令的外層時間另列於 `commands.jsonl`。

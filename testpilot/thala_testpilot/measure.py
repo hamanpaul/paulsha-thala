@@ -72,6 +72,16 @@ def verdicts(db: Path) -> tuple[int, str]:
     return len(rows), hashlib.sha256(content).hexdigest()
 
 
+def trial_expected() -> dict:
+    from testpilot.api import load_cases_dir
+
+    cases = {c["id"]: c for c in load_cases_dir(Path(__file__).with_name("cases"))}
+    return {
+        mode: cases[f"measure-egress-{mode}"]["pass_criteria"][0]["equals"]
+        for mode in ("dense", "evidence")
+    }
+
+
 def egress(run: Run, mode: str) -> dict:
     binary = release(run, "thala")["thala"]
     root = run.work / "fixture"
@@ -79,9 +89,10 @@ def egress(run: Run, mode: str) -> dict:
     return trial(run, binary, root)
 
 
-def trial(run: Run, binary: Path, root: Path, **options) -> dict:
+def trial(run: Run, binary: Path, root: Path, *, launcher=(), **options) -> dict:
     source = root / "input.json"
     sample = run.run(
+        *launcher,
         binary,
         "--config",
         root / "config.json",

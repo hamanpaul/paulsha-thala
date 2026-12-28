@@ -123,6 +123,12 @@ done
 - daemon 啟動 job 時的 DNS 解析依完整主機名與正負 5 秒比對。逐列驗證代理事件，按上游位址和目標主機整理放行時窗。代理的上游連線與 DNS 查詢依事件前後各 500 毫秒核對，代理 UID 的 DNS 取樣依放行時窗前後各 2 秒判定。對不到事件的取樣仍逐筆驗證，先核對容器時窗、UID 和代理證據，再保留各位址第一次違規的取樣。
 - 以 `cargo test -p thala-daemon --features test-support --lib trial_sampler::` 驗證 257 筆請求與 8,192 筆事件的批次與逐筆判定。另用 512 筆解析和 1,152 筆事件，比對索引與逐筆掃描在正序、倒序、亂序、時間上限、零值與取樣被截斷時的結果。Linux 可在指令前加上 `taskset -c`，分別指定一個與多個可用 CPU。
 
+判定容器外連事件時，少量 job 或事件直接比對。遇到前幾個時窗無法涵蓋的事件才整理其餘時窗。測試包含起點、終點、重疊時窗和服務本身的連線。增大量測資料時固定事件內容，分別查找第一個 job、最後一個 job 和所有時窗之外的時間。
+
+```bash
+cargo test -p thala-domain --lib container_events_match
+```
+
 ## 歷史 snapshot
 
 在同一條唯讀連線或經 `open_checked` 開啟的可寫連線上，只有 SQLite 持有讀取交易、未開啟髒讀、沒有附加資料庫或會遮蔽主庫的暫存物件時，才會重用已核對的額度與探索結果。可寫連線的暫存稽核觸發器仍然啟用。
@@ -263,6 +269,18 @@ cargo test -p thala-daemon --features test-support --lib later_invalid_input_or_
 cargo test -p thala-domain --lib -- finding_overrides candidate_refs_preserve integrator_names
 ```
 
+## 派工與限流
+
+依執行中 job 的原順序選取各 stage 的工作。比對待派工動作時，保留原有的綁定衝突、同一 attempt 對應多個 stage，以及保留動作的估計用量和輸出位置。
+
+讀取限流事件時依觀測時間和編號逐筆檢查。派工只留每個 provider 的時間與最晚的 retry-after 期限。凍結生效前的 retry-after 仍有效。連續 429 次數和累計冷卻時間從凍結安裝後推導，同秒成功先於 429。額外以亂序成功、重疊冷卻、未來事件的損壞欄位驗證期限和錯誤。
+
+```bash
+cargo test -p thala-domain --lib running_stage
+cargo test -p thala-domain --test m3_pending_ready
+cargo test -p thala-daemon --features test-support --lib --test m5_trial_gate --test m5_report --test m5_github -- throttle m5_thr
+```
+
 ## 試跑用量
 
 同一批 job 按原順序核對用量，只有第一筆符合條件時才準備明細查詢。下次呼叫重新核對讀取權限。依 harness、profile 和模型分組，保留未指定模型的共用列與重複列。對照臂樣本沒有 profile，必須能歸到唯一一列。先驗證所有 review 的完整性與歸屬，再依樣本順序讀取不可觀測用量的配對預留。兩臂的共用週額度仍按模型分別合計後換算。
@@ -301,6 +319,15 @@ X3 逐列檢查 job result 的原始文字，遇到無法解析的 JSON 也照�
 ```bash
 cargo test -p thala-daemon --features test-support --lib cli_m5::
 cargo test -p thala-daemon --features test-support --test m5_report --test m5_ops_hook_scripts
+```
+
+模型報表按 claim 和 stage 各求一次最早接受的審查序號，保留並列的 evidence。按原來的順序逐筆讀取全部審查，未列入統計的後續資料若損壞仍回報錯誤。量測時分別增加同一組的審查次數、無關的 evidence 筆數與單筆審查大小。
+
+一般 gate 輸出的完整行可一起掃描 PEM 標記。保留不完整的尾行、失敗測試、panic 與其後首個非空行的處理。核對 job 環境覆蓋同名設定時也測試空字串。
+
+```bash
+cargo test -p thala-store --test m5_store_api r23_model_evidence
+cargo test -p thala-daemon --features test-support --lib -- gate_findings feedback::
 ```
 
 ## Core 鎖探測

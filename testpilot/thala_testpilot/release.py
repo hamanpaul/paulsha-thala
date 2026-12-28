@@ -158,3 +158,81 @@ def bundle(run: Run, *args: str) -> dict:
         "smallest_bytes": min(v["bytes"] for v in archives),
         "total_bytes": sum(p.stat().st_size for p in paths.values()),
     }
+
+
+def symbol_sizes(run: Run) -> dict:
+    from collections import Counter, defaultdict
+
+    # 用另一份 target 保留 Rust 函式名稱。不可將這份額外建置當成正式檔案大小。
+    binaries = release(
+        run,
+        *BINS,
+        env={
+            "CARGO_TARGET_DIR": str(run.target / "testpilot-symbols"),
+            "CARGO_PROFILE_RELEASE_STRIP": "none",
+            "RUSTFLAGS": "-Csymbol-mangling-version=v0",
+        },
+    )
+    shared = defaultdict(dict)
+    results = {}
+    pattern = re.compile(r"serde_json::read::(StrRead|SliceRead|IoRead)")
+    for name, path in binaries.items():
+        listing = run.run(
+            "nm", "-S", "-C", "-t", "d", "--size-sort", "--reverse-sort", path
+        )
+        seen = set()
+        sums = Counter()
+        split = defaultdict(dict)
+        with listing.stdout.open(errors="replace") as stream:
+            for line in stream:
+                fields = line.rstrip().split(maxsplit=3)
+                if len(fields) != 4:
+                    continue
+                addr, length, kind, symbol = fields
+                if (
+                    kind.lower() not in ("t", "r")
+                    or not addr.isdecimal()
+                    or addr in seen
+                ):
+                    continue
+                seen.add(addr)
+                size = int(length)
+                sums["all"] += size
+                shared[symbol][name] = size
+                readers = set(pattern.findall(symbol))
+                for key in readers:
+                    sums[key] += size
+                if len(readers) == 1:
+                    split[pattern.sub("Reader", symbol)][readers.pop()] = size
+                for key in ("serde_json::value", "serde_json::ser", "rusqlite::"):
+                    if key in symbol:
+                        sums[key] += size
+        check(seen and sums["all"] > 0, "找不到 ELF 程式或唯讀資料符號")
+        pairs = sorted(
+            (
+                (min(item["StrRead"], item["SliceRead"]), symbol)
+                for symbol, item in split.items()
+                if "StrRead" in item and "SliceRead" in item
+            ),
+            reverse=True,
+        )
+        with (run.out / (name + ".pairs")).open("w") as file:
+            for size, symbol in pairs:
+                print(size, symbol, file=file)
+        results[name] = {
+            "symbols": len(seen),
+            "bytes": sums,
+            "pairs": len(pairs),
+            "pair_bytes": sum(size for size, _ in pairs),
+        }
+    counts = Counter()
+    for files in shared.values():
+        counts[",".join(sorted(files))] += min(files.values())
+    (run.out / "symbols.json").write_text(
+        json.dumps({"binaries": results, "groups": counts}, indent=2) + "\n"
+    )
+    return {
+        "files": len(binaries),
+        "unique_symbols": len(shared),
+        "pair_bytes": sum(item["pair_bytes"] for item in results.values()),
+    }

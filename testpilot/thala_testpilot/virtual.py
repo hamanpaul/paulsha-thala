@@ -242,6 +242,14 @@ def network(run: Run, family: str) -> dict:
     }
 
 
+def executables(entries):
+    # Cargo 的 Doc-tests 無獨立執行檔，整份 suite 仍需計入其結果。
+    for _, path, doc, row in entries:
+        if not doc:
+            check(bool(path), "測試報告缺少執行檔路徑")
+            yield path, row
+
+
 def x86_linux(run: Run) -> dict:
     import shlex
 
@@ -296,7 +304,7 @@ def x86_linux(run: Run) -> dict:
     )
     text = suite.text()
     selected = {}
-    for _, path, _, row in reports(text):
+    for path, row in executables(reports(text)):
         exe = (run.root / path).resolve()
         name = exe.name.rsplit("-", 1)[0]
         if name not in expected:

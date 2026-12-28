@@ -141,3 +141,25 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 - `prepare-x86-guest` 從 `THALA_TESTPILOT_X86_PACKAGES` 指向的目錄核對 [13 個 Ubuntu amd64 套件的 SHA-256](thala_testpilot/probes/x86-packages.sha256)，使用 dpkg-deb 和 cpio 建置核心與來賓檔案系統。套件只解開到暫存目錄。也可透過 `THALA_TESTPILOT_X86_BOOT` 指向已有 kernel.img 和 base.cpio 的目錄。
 - `test-linux-x86-64` 需要 `THALA_TESTPILOT_X86_QEMU_IMAGE` 指向含 qemu-system-x86_64 的本機映像。交叉編譯沿用 Cargo linker、runner 及 cc 的目標環境變數。工作區執行 thala-domain、thala-store、thala-git，需完整 Linux 核心的[十三個目標](thala_testpilot/probes/x86-targets.txt) 各自使用隔離的虛擬機。再把同一批執行檔放入單一虛擬機重跑，逐一核對檔案摘要與測試計數。
 - `test-locked-install` 直接執行既有的 amd64 容器相依套件驗收。需要獨立 buildx 時，同時設定 `THALA_TESTPILOT_BUILDX_CONFIG` 和 `THALA_TESTPILOT_BUILDX_BUILDER`。請使用專用且不含個人登入資訊的 Docker 設定。
+
+## SQLite、記憶體與執行檔
+
+| 案例 | 核對與記錄 |
+| --- | --- |
+| `compare-snapshot-authorization` | 兩版都要在撤銷讀取授權後拒絕讀取，恢復後取得同一份資料。包含兩個資料表、唯讀及可寫連線和六種設定。 |
+| `compare-snapshot-transactions` | 從相同的 30,000 筆觀測開始，在七種交易模式下交錯執行 82 次。每次核對重讀、資料庫結構、寫入筆數及完整性。 |
+| `compare-ledger-store` | 39 組帳本輸出與錯誤，再以 4 至 120 萬列交錯量測載入、取代與啟動。每次操作都還原同一份資料庫。 |
+| `compare-shadow-export` | 沿用 `m5_shadow` 的測試資料建立流程，逐一比對三種資料量的邊界序號、標準輸出與錯誤輸出。最大的資料庫有 4,096 筆大型輸入，需要約 1 GiB 暫存空間。 |
+| `measure-mappings` | 逐一跑空白程式、CLI 建置資訊與說明、tick 說明、兩組外連及 tick。每組三輪，`mappings.json` 分開保留 GNU time 的峰值 RSS 與每 4 毫秒從 Linux smaps 取得的最大樣本。短命令可能來不及取樣。 |
+| `measure-symbols` | 另建保留符號的七個執行檔，以 GNU nm 分組，將同名不同 JSON reader 的符號記在 `*.pairs`。同名不保證機器碼相同，正式大小以 `compare-release-native` 為準。 |
+
+## 領域規則
+
+`compare-ship-paths` 先比對 1,537 行結果和摘要，再將兩版固定在相同 CPU 上交替執行。父節點和衝突區段各有四種規模，另核對正序、重複、打散、依檔名分組與每段不同檔名的修改。每輪都計算在 `samples.json`。
+
+下列四種案例從待測 checkout 取出私有函式，與量測程式一起在暫存目錄編譯。參考算法用於驗證輸出，和指定 git 基準的兩版比較分開記錄。沒有對應的函式時，案例會失敗。每個案例的 `metrics.json` 保存取用原始碼的摘要、時鐘類別與各種輸入的每次耗時。
+
+- `measure-running-jobs` 核對 8,192 組輸入中各 stage 的第一個執行中 job，記錄經過時間。
+- `measure-child-outputs` 核對 4,096 張父子關係圖、131,072 次產出查找。
+- `measure-candidate-sources` 核對 4,096 組 candidate 來源、選擇和次序。
+- `measure-selector-reviews` 核對 8,192 組審查條件。此案例與前兩項使用 Linux 執行緒 CPU 時鐘。

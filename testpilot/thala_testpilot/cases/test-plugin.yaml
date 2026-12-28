@@ -13,4 +13,4 @@ pass_criteria:
   equals:
     exit_code: 0
   at_least:
-    python_tests: 17
+    python_tests: 22

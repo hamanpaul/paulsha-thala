@@ -1,0 +1,15 @@
+id: compare-snapshot-transactions
+name: snapshot 七種交易模式的重讀、回復與資料庫結構
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - transactions
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    workloads: 7
+    samples: 82

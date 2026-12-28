@@ -56,3 +56,73 @@ class ExtendedTests(unittest.TestCase):
             totals = record(SimpleNamespace(out=Path(directory)), rows)
             self.assertEqual(totals["ratios"], dict.fromkeys(WAITS, 3))
             self.assertEqual(len(set(LEDGERS)), 7)
+
+    def test_doc_tests_count_without_executable(self):
+        from thala_testpilot.inventory import reports
+        from thala_testpilot.virtual import executables
+
+        output = (
+            "     Running tests/a.rs (target/debug/deps/a-1234)\n"
+            "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.60s\n"
+            "   Doc-tests thala_store\n"
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        )
+        entries = list(reports(output))
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(
+            list(executables(entries)), [("target/debug/deps/a-1234", entries[0][-1])]
+        )
+
+    def test_transaction_matrix_includes_writes_and_both_rollbacks(self):
+        from thala_testpilot.transactions import TRANSACTIONS
+
+        self.assertEqual(
+            {key for key, _, _ in TRANSACTIONS},
+            {"checked", "ro", "empty-write", "self", "cross", "deferred", "immediate"},
+        )
+        self.assertEqual(sum(rounds * 2 for _, _, rounds in TRANSACTIONS), 82)
+
+    def test_private_function_requires_unique_top_level_definition(self):
+        from thala_testpilot.domain import functions
+        from thala_testpilot.process import CheckFailed
+
+        source = "pub(crate) fn example() {\n    if true {\n    }\n}\n"
+        self.assertEqual(functions(source, "example"), source.strip())
+        for invalid in (
+            "",
+            source + source,
+            "fn example() {}\nfn other() {\n}\n",
+            "    " + source,
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(CheckFailed):
+                functions(invalid, "example")
+
+    def test_smaps_only_counts_rss(self):
+        from thala_testpilot.footprint import mappings
+
+        data = (
+            "0000-1000 r-xp 0 00:00 0 /bin/thala\nSize: 16 kB\nRss: 4 kB\nPss: 1 kB\n"
+            "1000-3000 rw-p 0 00:00 0\nRss: 8 kB\n"
+            "3000-4000 r-xp 0 00:00 1 /lib/libc.so.6\nRss: 4 kB\n"
+            "4000-5000 r--p 0 00:00 0 /bin/thala\nRss: 4 kB\n"
+        )
+        self.assertEqual(
+            mappings(data), {"thala": 8, "anon": 8, "dynamic": 4, "total": 20}
+        )
+
+    def test_ship_matrix_keeps_every_order(self):
+        from thala_testpilot.timings import SHIP_PATHS
+
+        self.assertEqual(sum(2 * rounds for *_, rounds in SHIP_PATHS), 138)
+        self.assertEqual(
+            {mode for mode, n, _, _ in SHIP_PATHS if n == 32768},
+            {
+                "grouped",
+                "shuffled",
+                "unique",
+                "repeated",
+                "forward",
+                "lineage",
+                "hunks",
+            },
+        )

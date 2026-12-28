@@ -102,6 +102,7 @@ class Run:
         require_success: bool = True,
         merge: bool = False,
         limit: float | None = None,
+        observe=None,
     ) -> Sample:
         name = f"{len(self.samples) + 1:03}"
         stdout = self.out / f"{name}.out"
@@ -141,29 +142,40 @@ class Run:
                 umask=0o022,
             )
             try:
-                # Linux 的 wait(timeout) 會退避輪詢，短工作容易被多算數毫秒。
-                if hasattr(os, "pidfd_open"):
-                    try:
-                        fd = os.pidfd_open(proc.pid)
-                    except OSError:
-                        rc = proc.wait(timeout=seconds)
-                    else:
-                        try:
-                            poller = select.poll()
-                            poller.register(fd, select.POLLIN)
-                            if not poller.poll(math.ceil(seconds * 1000)):
-                                raise subprocess.TimeoutExpired(command, seconds)
-                            rc = proc.wait()
-                        finally:
-                            os.close(fd)
+                if observe is not None:
+                    deadline = time.monotonic() + seconds
+                    while proc.poll() is None:
+                        if time.monotonic() >= deadline:
+                            raise subprocess.TimeoutExpired(command, seconds)
+                        observe(proc.pid)
+                        time.sleep(0.004)
+                    rc = proc.returncode
                 else:
-                    rc = proc.wait(timeout=seconds)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+                    # Linux 的 wait(timeout) 會退避輪詢，短工作容易被多算數毫秒。
+                    if hasattr(os, "pidfd_open"):
+                        try:
+                            fd = os.pidfd_open(proc.pid)
+                        except OSError:
+                            rc = proc.wait(timeout=seconds)
+                        else:
+                            try:
+                                poller = select.poll()
+                                poller.register(fd, select.POLLIN)
+                                if not poller.poll(math.ceil(seconds * 1000)):
+                                    raise subprocess.TimeoutExpired(command, seconds)
+                                rc = proc.wait()
+                            finally:
+                                os.close(fd)
+                    else:
+                        rc = proc.wait(timeout=seconds)
+            except BaseException as exc:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 proc.wait()
+                if not isinstance(exc, (subprocess.TimeoutExpired, KeyboardInterrupt)):
+                    raise
                 raise OutcomeUnknown(f"{name} 執行逾時或中斷，結果未確認") from exc
             elapsed_ns = time.perf_counter_ns() - start
         if rc < 0 or 128 < rc <= 128 + signal.SIGRTMAX:

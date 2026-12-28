@@ -1,0 +1,17 @@
+id: measure-candidate-sources
+name: 目前 candidate 的選擇和順序的正確性與計時
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - domain
+  - candidate_sources
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 4096
+    workloads: 10

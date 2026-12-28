@@ -76,6 +76,10 @@ def egress(run: Run, mode: str) -> dict:
     binary = release(run, "thala")["thala"]
     root = run.work / "fixture"
     run.run(example(run), {"dense": "prepare-dense", "evidence": "prepare"}[mode], root)
+    return trial(run, binary, root)
+
+
+def trial(run: Run, binary: Path, root: Path, **options) -> dict:
     source = root / "input.json"
     sample = run.run(
         binary,
@@ -85,6 +89,7 @@ def egress(run: Run, mode: str) -> dict:
         "egress-verdict",
         cwd=root,
         stdin=source,
+        **options,
     )
     count, sha = verdicts(root / "state/state.sqlite")
     return {
@@ -137,6 +142,10 @@ def snapshot(run: Run, mode: str, size: str, count: str) -> dict:
             "sha256": digest(sample.stdout),
         }
     check(mode == "tick", "未知的 snapshot 量測")
+    return {**rows, **tick(run, tick_tool(run), db, count)}
+
+
+def tick_tool(run: Run) -> Path:
     target = "prod_snapshot_tick_bench"
     build = run.run(
         "cargo",
@@ -150,8 +159,12 @@ def snapshot(run: Run, mode: str, size: str, count: str) -> dict:
         "--no-run",
         "--message-format=json-render-diagnostics",
     )
+    return executable(build, target)
+
+
+def tick(run: Run, binary: Path, db: Path, count: str, **options) -> dict:
     sample = run.run(
-        executable(build, target),
+        binary,
         "--ignored",
         "--nocapture",
         cwd=run.work,
@@ -161,13 +174,13 @@ def snapshot(run: Run, mode: str, size: str, count: str) -> dict:
             "THALA_PROD_TICK_REPLAY_COUNT": count,
             "THALA_PROD_TICK_NOW": "1700000000",
         },
+        **options,
     )
     lines = [s for s in sample.text().splitlines() if '"total_ms"' in s]
     check(len(lines) == 1, "tick 未輸出唯一的計時結果")
     tick = json.loads(lines[0][lines[0].index("{") :])
     return {
         **sample.metrics(),
-        **rows,
         "replays": tick["replays"],
         "open_claims": tick["open_claims"],
         "tick_ms": tick["total_ms"],

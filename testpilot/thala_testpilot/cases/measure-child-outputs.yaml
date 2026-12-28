@@ -1,0 +1,17 @@
+id: measure-child-outputs
+name: 子 claim 產出追溯的正確性與計時
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - domain
+  - child_outputs
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 131072
+    workloads: 15

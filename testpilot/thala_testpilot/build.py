@@ -46,7 +46,9 @@ def executable(output: Sample, name: str) -> Path:
     return Path(paths.pop())
 
 
-def release(run: Run, *bins: str, target: str | None = None) -> dict[str, Path]:
+def release(
+    run: Run, *bins: str, target: str | None = None, env: dict | None = None
+) -> dict[str, Path]:
     args = [
         "cargo",
         "build",
@@ -63,16 +65,27 @@ def release(run: Run, *bins: str, target: str | None = None) -> dict[str, Path]:
     for name in bins:
         args.extend(("--bin", name))
     tree = run.run("git", "rev-parse", "HEAD^{tree}").text().strip()
-    build = run.run(*args, env={"THALA_BUILD_SOURCE_TREE": tree})
+    build = run.run(*args, env={**(env or {}), "THALA_BUILD_SOURCE_TREE": tree})
     return {name: executable(build, name) for name in bins}
 
 
-def compile_probe(run: Run, name: str) -> Path:
+def compile_probe(run: Run, name: str, *, support: str = "") -> Path:
     check(re.fullmatch(r"[a-z][a-z0-9_]*", name) is not None, "無效的量測程式名稱")
     probe = PROBES / f"{name}.rs"
     source = probe.read_text()
+    if name == "shadow":
+        # 與 repo 原有的 Fixture 一起編譯，不修改原始測試或替換斷言。
+        fixture = run.root / "crates/thala-daemon/tests/m5_shadow.rs"
+        source = fixture.read_text() + "\n" + source
+    if support:
+        source += "\n" + support
+    if support or name == "shadow":
+        probe = run.work / probe.name
+        probe.write_text(source)
     crates = set(
-        re.findall(r"\b(thala_\w+|serde_json|rusqlite|libc|sha2|tempfile)::", source)
+        re.findall(
+            r"\b(thala_\w+|serde_json|rusqlite|libc|sha2|tempfile|rustix)::", source
+        )
     )
     packages = sorted(c.replace("_", "-") for c in crates if c.startswith("thala_"))
     args = [
@@ -85,8 +98,28 @@ def compile_probe(run: Run, name: str) -> Path:
     ]
     for package in packages:
         args.extend(("-p", package))
+    if "rustix" in crates:
+        # 沿用 repo 已鎖定的 rustix，安全讀取執行緒 CPU 時鐘。
+        args.extend(("-p", "thala-daemon", "--features", "rustix/time"))
+    if name in {"authorizer", "transactions"}:
+        args.extend(("--features", "test-support"))
+    if name == "authorizer":
+        # 基準版需要同樣的 rusqlite 授權回呼介面，僅這項測試啟用。
+        args.extend(("--features", "rusqlite/hooks"))
     if "thala_daemon" in crates and name not in {"monitor", "closures", "wait"}:
         args.extend(("--features", "thala-daemon/test-support"))
+    if name == "shadow":
+        args = [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "thala-daemon",
+            "--test",
+            "m5_shadow",
+            "--message-format=json-render-diagnostics",
+        ]
     build = run.run(*args)
     deps = run.target / "release" / "deps"
     binary = run.work / name
@@ -123,7 +156,12 @@ def compile_probe(run: Run, name: str) -> Path:
         }
         check(len(files) == 1, f"缺少或無法區分 {crate} 的候選版函式庫")
         rust.extend(("--extern", f"{crate}={files.pop()}"))
-    run.run(*rust, probe)
+    env = (
+        {"CARGO_BIN_EXE_thala": str(executable(build, "thala"))}
+        if name == "shadow"
+        else {}
+    )
+    run.run(*rust, probe, env=env)
     return binary
 
 

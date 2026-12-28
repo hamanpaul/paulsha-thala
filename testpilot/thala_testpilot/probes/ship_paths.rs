@@ -161,8 +161,30 @@ fn main() {
     let count: usize = args.next().unwrap().parse().unwrap();
     assert!(n > 0 && count > 0);
     let elapsed = match which.as_str() {
-        "hunks" => {
-            let (diff, hunks) = ranges(n);
+        "hunks" | "forward" | "repeated" | "shuffled" | "grouped" | "unique" => {
+            let (mut diff, mut hunks) = ranges(n);
+            match which.as_str() {
+                "forward" => diff.regions.reverse(),
+                "repeated" => {
+                    let center = diff.regions[n / 2].clone();
+                    diff.regions.fill(center);
+                }
+                "grouped" => hunks.sort_by(|left, right| left.file.cmp(&right.file)),
+                "shuffled" | "unique" => {
+                    if which == "unique" {
+                        for (h, region) in hunks.iter_mut().zip(diff.regions.iter_mut().rev()) {
+                            h.file = format!("檔案{}.rs", h.start);
+                            region.file.clone_from(&h.file);
+                        }
+                    }
+                    let mut state = 0x1593_11c9_u64;
+                    for i in (1..n).rev() {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        diff.regions.swap(i, (state >> 32) as usize % (i + 1));
+                    }
+                }
+                _ => {}
+            }
             let start = Instant::now();
             for _ in 0..count {
                 assert_eq!(

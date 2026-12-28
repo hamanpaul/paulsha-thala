@@ -1,0 +1,15 @@
+id: compare-shadow-export
+name: 以三組不同大小的資料對照 shadow 匯出和 seq 邊界
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - shadow
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    workloads: 3
+    samples: 264

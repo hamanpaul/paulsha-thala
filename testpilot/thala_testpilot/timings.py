@@ -197,3 +197,65 @@ def wait_pair(run: Run) -> dict:
         )
     check(len(rows) == len(commands), "容器未執行所有測試")
     return {"baseline": rev, "cpu": int(cpu), **record(run, rows)}
+
+
+SHIP_PATHS = (
+    ("lineage", 16, 40000, 6),
+    ("lineage", 128, 1000, 6),
+    ("lineage", 4096, 2, 5),
+    ("lineage", 32768, 1, 5),
+    ("hunks", 16, 100000, 6),
+    ("hunks", 128, 3500, 6),
+    ("hunks", 4096, 2, 5),
+    ("hunks", 32768, 1, 5),
+    ("forward", 32768, 1, 5),
+    ("repeated", 32768, 1, 5),
+    ("grouped", 32768, 1, 5),
+    ("shuffled", 32768, 1, 5),
+    ("unique", 32768, 1, 5),
+)
+
+
+def ship_paths(run: Run) -> dict:
+    before, rev = baseline(run)
+    cpu = str(min(os.sched_getaffinity(0)))
+    variants = [
+        (label, ctx, compile_probe(ctx, "ship_paths"))
+        for label, ctx in (("baseline", before), ("candidate", run))
+    ]
+    first, second = (ctx.run(tool) for _, ctx, tool in variants)
+    check(
+        first.stdout.read_bytes() == second.stdout.read_bytes(),
+        "父節點或衝突區段核對失敗",
+    )
+    rows = []
+    for mode, n, iterations, rounds in SHIP_PATHS:
+        for trial in range(rounds):
+            for label, ctx, tool in variants[::-1] if trial % 2 else variants:
+                sample = ctx.run(
+                    "taskset", "-c", cpu, tool, mode, str(n), str(iterations)
+                )
+                fields = sample.text().split()
+                check(
+                    len(fields) == 5
+                    and fields[:3] == [str(n), mode, str(iterations)]
+                    and fields[-1] == "ok",
+                    "ship candidate 量測回覆有誤",
+                )
+                rows.append(
+                    {
+                        "workload": f"{mode}-{n}",
+                        "version": label,
+                        "round": trial + 1,
+                        "iterations": iterations,
+                        "ns": int(fields[3]),
+                        **sample.metrics(),
+                    }
+                )
+    return {
+        "baseline": rev,
+        "cpu": int(cpu),
+        "lines": len(second.text().splitlines()),
+        "sha256": digest(second.stdout),
+        **record(run, rows),
+    }

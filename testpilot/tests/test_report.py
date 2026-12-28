@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from thala_testpilot.process import CheckFailed
-from thala_testpilot.report import collect, positive, render, sample_pairs
+from thala_testpilot.report import collect, pairs, positive, render, sample_pairs
 
 
 class ReportTests(unittest.TestCase):
@@ -197,6 +197,30 @@ class ReportTests(unittest.TestCase):
         rows[1]["clock"] = "wall"
         with self.assertRaises(CheckFailed):
             list(sample_pairs("compare-merge-queue", rows, m))
+
+    def test_comparisons_inside_one_process_keep_clock_and_require_a_baseline(self):
+        item = {
+            "baseline": self.base,
+            "clock": "thread_cpu",
+            "workloads": 1,
+            "samples": {"route-1": {"reference_ns": 50, "candidate_ns": 12}},
+        }
+
+        def collect_pair():
+            return list(pairs("compare-route-evidence", self.folder, item, None))
+
+        self.assertEqual(
+            collect_pair(), [("compare-route-evidence/route-1", "cpu_ns", 50, 12)]
+        )
+        item["clock"] = "wall"
+        self.assertEqual(collect_pair()[0][1], "probe_ns")
+        item["workloads"] = 2
+        with self.assertRaises(CheckFailed):
+            collect_pair()
+        item["workloads"] = 1
+        del item["baseline"]
+        with self.assertRaises(CheckFailed):
+            collect_pair()
 
     def test_missing_pair_is_not_silently_lost(self):
         (self.folder / "pair.json").unlink()

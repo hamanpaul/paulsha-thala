@@ -191,3 +191,66 @@ def migrations(run: Run) -> dict:
         "objects": rows[0]["objects"],
         **record(run, rows),
     }
+
+
+def plans(run: Run, name: str) -> dict:
+    before, rev = baseline(run)
+    check(name in ("plan_gates", "authorizations"), "未知的 plan 或授權比較")
+    tools = build_pair(run, before, name)
+    a, b = (ctx.run(tool).stdout for _, ctx, tool in tools)
+    entries = a.read_bytes().splitlines()
+    checks = len(entries)
+    check(
+        checks == 4096
+        and all(line.startswith(f"{i} ".encode()) for i, line in enumerate(entries))
+        and digest(a) == digest(b),
+        "plan、授權結果或回呼順序不符",
+    )
+    cpu = str(min(os.sched_getaffinity(0)))
+    if name == "plan_gates":
+        settings = [
+            (mode, n, repeat)
+            for mode in ("boot", "plan", "skill")
+            for n, repeat in ((4, 100), (128, 3), (1024, 1))
+        ]
+    else:
+        settings = [
+            (1, 1, "plain", 500),
+            (32, 35, "derived", 50),
+            (512, 512, "many", 3),
+            (8192, 256, "plain", 1),
+            (256, 8192, "derived", 1),
+            (48, 64, "unrelated", 8),
+        ]
+    rows = []
+    for *conditions, loops in settings:
+        args = tuple(map(str, conditions))
+        expected = None
+        for trial in range(4):
+            for label, ctx, tool in tools[::-1] if trial % 2 else tools:
+                sample = ctx.run("taskset", "-c", cpu, tool, *args, str(loops))
+                observed, ns = map(int, sample.text().split())
+                if expected is None:
+                    expected = observed
+                check(
+                    observed == expected and ns > 0 and observed > 0,
+                    "plan 或授權筆數不符",
+                )
+                rows.append(
+                    {
+                        "workload": "-".join(args),
+                        "round": trial + 1,
+                        "version": label,
+                        "ns": ns,
+                        "iterations": loops,
+                        "results": observed,
+                        **sample.metrics(),
+                    }
+                )
+    return {
+        "baseline": rev,
+        "cpu": int(cpu),
+        "checks": checks,
+        "sha256": digest(a),
+        **record(run, rows),
+    }

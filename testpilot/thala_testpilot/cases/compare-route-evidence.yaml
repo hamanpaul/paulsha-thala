@@ -1,0 +1,16 @@
+id: compare-route-evidence
+name: 核對並行視窗、同一 UID、重複 job 及隔離證據
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - evidence
+  - routes
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 8192
+    workloads: 11

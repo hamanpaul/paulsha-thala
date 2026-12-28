@@ -1,0 +1,25 @@
+id: test-core-restart
+name: 檢查 Core 十次快速終止後的退避、告警與 daemon 存活
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - lifecycle
+  - --
+  - --exact
+  - c8_a_core_restart_backoff_stops_after_ten_fast_deaths
+  timeout: 1800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    passed: 1

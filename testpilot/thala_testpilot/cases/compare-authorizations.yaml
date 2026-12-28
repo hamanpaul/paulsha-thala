@@ -1,0 +1,18 @@
+id: compare-authorizations
+name: 核對子 claim 的授權版本、父項變更、回復事件與讀取錯誤
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - plans
+  - authorizations
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 4096
+    samples: 48
+    workloads: 6

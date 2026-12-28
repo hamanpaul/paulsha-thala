@@ -19,6 +19,7 @@ FIELDS = {
     "elapsed_ns": ("全程秒數", 10**9, 100),
     "ns": ("整批操作秒數", 10**9, 100),
     "cpu_ns": ("CPU 秒數", 10**9, 100),
+    "probe_ns": ("內部計時秒數", 10**9, 100),
     "read_ns": ("衍生告警秒數", 10**9, 100),
     "tick_ms": ("重讀秒數", 1000, 100),
     "peak_rss_kib": ("峰值 RSS (KiB)", 1, 50),
@@ -95,6 +96,20 @@ def sample_pairs(case, samples, metrics):
 def pairs(case: str, folder: Path, metrics: dict, read):
     if case == "compare-test-inventory":
         yield case, "elapsed_ns", metrics["baseline_elapsed_ns"], metrics["elapsed_ns"]
+    elif case.startswith("compare-") and isinstance(metrics.get("samples"), dict):
+        # 同一個測試程式內交錯呼叫兩版的函式。只比較明確標示基準的資料。
+        samples = metrics["samples"]
+        clock = metrics["clock"]
+        check(
+            "baseline" in metrics and clock in ("thread_cpu", "wall"),
+            "缺少比較基準或計時方式",
+        )
+        check(
+            samples and len(samples) == metrics["workloads"], "函式量測工作量清單不完整"
+        )
+        field = "cpu_ns" if clock == "thread_cpu" else "probe_ns"
+        for name, value in samples.items():
+            yield f"{case}/{name}", field, value["reference_ns"], value["candidate_ns"]
     elif case.startswith("compare-") and "ratios" in metrics:
         yield from sample_pairs(case, read(folder / "samples.json"), metrics)
     elif case.startswith("compare-") and "equal_fields" in metrics:

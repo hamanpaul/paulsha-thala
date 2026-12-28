@@ -209,7 +209,7 @@ pub fn ledger_apply(
     next: &LedgerEntry,
 ) -> Result<(), LedgerError> {
     validate_transition(budget, history, next)?;
-    let balance = balance_with_next(budget, history, Some(next));
+    let balance = balance_for_entries(budget, history, Some(next), |_| true);
     check_limit(budget, (balance.reserved.0, balance.settled.0))
 }
 
@@ -455,7 +455,7 @@ pub struct Balance {
 }
 
 pub fn balance(budget: &Budget, history: &[LedgerEntry]) -> Balance {
-    balance_with_next(budget, history, None)
+    balance_for_entries(budget, history, None, |_| true)
 }
 
 fn apply_amount((reserved, settled): (u64, u64), entry: &LedgerEntry) -> (u64, u64) {
@@ -474,10 +474,11 @@ fn apply_amount((reserved, settled): (u64, u64), entry: &LedgerEntry) -> (u64, u
     }
 }
 
-fn balance_with_next(
+pub(crate) fn balance_for_entries(
     budget: &Budget,
     history: &[LedgerEntry],
     next: Option<&LedgerEntry>,
+    counted: impl Fn(&LedgerEntry) -> bool,
 ) -> Balance {
     // 飽和加減不能交換順序。遇到逆序才從頭穩定排序，待驗證紀錄排在同序號的最後。
     let entries = history.iter().chain(next).filter(|entry| {
@@ -485,6 +486,7 @@ fn balance_with_next(
             entry.kind,
             LedgerKind::Estimate | LedgerKind::Bind | LedgerKind::Usage
         ) && entry.budget == budget.id
+            && counted(entry)
     });
     let mut previous = Seq(0);
     let mut totals = (0, 0);

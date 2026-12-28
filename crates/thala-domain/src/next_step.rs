@@ -1,6 +1,6 @@
 use crate::agent::is_gate_stage;
 use crate::authorization::{AgentModel, ApiFallback, IndependenceRequirement};
-use crate::budget::{balance, BudgetOwner, BudgetScope, Units};
+use crate::budget::{balance_for_entries, BudgetOwner, BudgetScope, LedgerEntry, Units};
 use crate::candidate::{
     candidate_ref_required, Candidate, CandidateIdentity, CandidateOrigin, SubjectSurfaces, Surface,
 };
@@ -1224,6 +1224,60 @@ mod m3_wp1_selection_tests {
             matches!(producer, Producer::Stage { stage, .. } if stage == &build.id)
                 && *reason == BlockedReason::BudgetExhausted(BudgetScope::Claim)
         }));
+    }
+
+    #[test]
+    fn stage_dispatch_balance_keeps_saturation_and_equal_sequence_order() {
+        use crate::budget::{balance, Budget, LedgerKind};
+        use crate::ids::{BudgetId, ReservationId, Seq};
+
+        let mut facts = development_facts("dispatch-balance");
+        let stage = StageId::from("review");
+        let budget = Budget::new(
+            BudgetId::from("active"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(30),
+        )
+        .unwrap();
+        let ready = budget_test_job(&facts, "review", "ready", "excluded", JobState::Ready, true);
+        let mut other = ready.clone();
+        other.r#ref.job = "second".into();
+        append_budget_account(
+            &mut facts.ledger,
+            &budget.id,
+            &ready.reservation,
+            &ready.r#ref,
+            4,
+            false,
+        );
+        facts.jobs.extend([other, ready]);
+        let mut entry = facts.ledger.pop().unwrap();
+        entry.reservation = ReservationId::from("retained");
+        let mut retained = Vec::new();
+        for (seq, kind, amount) in [
+            (2, LedgerKind::Reserve, 17),
+            (1, LedgerKind::Reserve, u64::MAX),
+            (1, LedgerKind::Reserve, 5),
+            (1, LedgerKind::Release, u64::MAX),
+            (2, LedgerKind::Settle, 3),
+        ] {
+            entry.seq = Seq(seq);
+            entry.kind = kind;
+            entry.amount = Units(amount);
+            retained.push(entry.clone());
+        }
+        entry.budget = BudgetId::from("elsewhere");
+        facts.ledger.push(entry);
+        facts.ledger.extend_from_slice(&retained);
+        let expected = balance(&budget, &retained);
+        assert_eq!(expected.remaining, Units(13));
+        assert_eq!(stage_dispatch_balance(&facts, &stage, &budget), expected);
+        facts.jobs.clear();
+        assert_eq!(
+            stage_dispatch_balance(&facts, &stage, &budget),
+            balance(&budget, &facts.ledger),
+        );
     }
 
     #[test]
@@ -5454,11 +5508,12 @@ fn find_producers_inner(
     )
 }
 
-fn budget_ledger_for_stage_dispatch<'a>(
+// 只排除目前 claim 與 stage 的 Ready job。整個預留帳戶都不再重複計入。
+fn stage_budget_filter<'a>(
     facts: &'a ClaimFacts,
     stage: &StageId,
-) -> Cow<'a, [crate::budget::LedgerEntry]> {
-    let current_stage_reservations = facts
+) -> Option<impl Fn(&LedgerEntry) -> bool + 'a> {
+    let mut reservations = facts
         .jobs
         .iter()
         .filter(|job| {
@@ -5468,15 +5523,39 @@ fn budget_ledger_for_stage_dispatch<'a>(
                 && &job.stage == stage
         })
         .map(|job| &job.reservation)
-        .collect::<BTreeSet<_>>();
-    if current_stage_reservations.is_empty() {
-        return Cow::Borrowed(&facts.ledger);
+        .collect::<Vec<_>>();
+    if reservations.is_empty() {
+        return None;
     }
+    reservations.sort_unstable();
+    Some(move |entry: &LedgerEntry| reservations.binary_search(&&entry.reservation).is_err())
+}
+
+fn stage_dispatch_balance(
+    facts: &ClaimFacts,
+    stage: &StageId,
+    budget: &crate::budget::Budget,
+) -> crate::budget::Balance {
+    match stage_budget_filter(facts, stage) {
+        Some(counted) => balance_for_entries(budget, &facts.ledger, None, counted),
+        None => crate::budget::balance(budget, &facts.ledger),
+    }
+}
+
+// 測試需逐列核對原始帳戶，正式派工直接以相同條件讀取帳本。
+#[cfg(test)]
+fn budget_ledger_for_stage_dispatch<'a>(
+    facts: &'a ClaimFacts,
+    stage: &StageId,
+) -> Cow<'a, [LedgerEntry]> {
+    let Some(counted) = stage_budget_filter(facts, stage) else {
+        return Cow::Borrowed(&facts.ledger);
+    };
     Cow::Owned(
         facts
             .ledger
             .iter()
-            .filter(|entry| !current_stage_reservations.contains(&entry.reservation))
+            .filter(|entry| counted(entry))
             .cloned()
             .collect(),
     )
@@ -6099,8 +6178,7 @@ pub(crate) fn apply_authorization(
                         && matches!(&budget.owner, BudgetOwner::Claim(owner) if owner == &facts.claim.id)
                 });
                 if budget.map_or(true, |budget| {
-                    let budget_ledger = budget_ledger_for_stage_dispatch(facts, &stage);
-                    balance(budget, &budget_ledger).remaining.0 < 1
+                    stage_dispatch_balance(facts, &stage, budget).remaining.0 < 1
                 }) {
                     removed.push((producer, BlockedReason::BudgetExhausted(BudgetScope::Claim)));
                     continue;

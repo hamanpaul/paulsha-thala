@@ -146,6 +146,8 @@ cargo test -p thala-daemon --features test-support --test m5_egress_verdict_cli 
 
 每類讀取期間都保持 `PRAGMA main.data_version` 的游標開啟。其他連線提交讓版本改變，同一條可寫連線則透過提交回呼記錄變動。任一情形都清除兩類結果，重新核對歷史。更改 SQLite 讀取授權會使預備陳述式失效，即使版本沒變，版本查詢被重新編譯或淘汰時也會重新核對。寫入交易內、可變借用過的連線、呼叫端取代或移除提交回呼後，以及超過暫存門檻的資料，仍完整讀取。
 
+重讀 runtime 觀測前，SQLite 在原查詢內先確認隔離表是否為空。表中有資料時仍按 snapshot 的識別碼逐筆排除。每次執行重新確認隔離狀態，不跨交易保存。`probe-snapshot-order` 記錄排序和隔離條件對 CPU、執行時間與結果順序的影響。
+
 帶時間的探索結果只在所有登入失敗期限都未跨越的時間區間內重用。同一輪可一併保存各工具最後一筆原始觀測。依時間合併登入狀態時，各工具仍遵循觀測的先後順序。訂閱的額度時效每次重新計算。
 
 重播 tick 時，每輪仍依序掃描所有未隔離的 snapshot、模型探索和額度資料。每列從 SQLite 借用文字並驗證 UTF-8，只保留筆數。用 `cargo test -p thala-store --test prod_snapshot_tick_bench id_scans_filter` 核對隔離條件及無效欄位的錯誤。

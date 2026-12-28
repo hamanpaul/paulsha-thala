@@ -413,8 +413,9 @@ fn visit(
 ) -> Result<(), StoreError> {
     let mut statement = connection.prepare_cached(
         "SELECT s.snapshot_id, s.observed_seq, s.body_json, s.body_digest
-         FROM snapshots s WHERE s.kind = ?1 AND NOT EXISTS (
-           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+         FROM snapshots s WHERE s.kind = ?1 AND (
+           NOT EXISTS (SELECT snapshot_id FROM isolated_snapshots)
+           OR NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
          )
          ORDER BY s.observed_seq, s.snapshot_id",
     )?;

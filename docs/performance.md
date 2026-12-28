@@ -298,6 +298,8 @@ cargo test -p thala-domain --lib -- review_diagnostics_use_ selector_review_chec
 cargo test -p thala-store --lib queue_prefix_preserves_
 ```
 
+驗證提交的 spec 輸入時，每次都核對 claim 的父節點、結案和 workflow。內嵌的 workflow 在同一個程序只計算一次識別值。查找以原始順序的第一筆為準。測試 `spec_inputs_use_the_first_matching_claim_even_out_of_order` 涵蓋反序、遺漏和重複 ID。
+
 ## 派工與限流
 
 依執行中 job 的原順序選取各 stage 的工作。比對待派工動作時，保留原有的綁定衝突、同一 attempt 對應多個 stage，以及保留動作的估計用量和輸出位置。

@@ -3929,6 +3929,7 @@ fn has_selector_review(
         facts.evidence.len(),
     );
     let mut by_id = None;
+    let mut first_surfaces = None;
     let mut spec = None;
     facts.evidence.iter().any(|item| {
         let (EvidenceSubject::Candidate(id), EvidenceProducer::Reviewer { .. }) =
@@ -3936,36 +3937,42 @@ fn has_selector_review(
         else {
             return false;
         };
-        if !item.accepted || !mapped.is_subset(&item.criteria) || !from_selector(&item.origin) {
+        if !item.accepted {
             return false;
         }
-        let mut applies = |candidate: &Candidate| {
-            let digest = spec.get_or_insert_with(|| {
-                facts
-                    .latest_spec
-                    .as_ref()
-                    .unwrap_or(&facts.spec)
-                    .content_digest()
+        let mut applies = |candidate: &Candidate, current: &mut Option<SubjectSurfaces>| {
+            if !mapped.is_subset(&item.criteria) || !from_selector(&item.origin) {
+                return false;
+            }
+            let current = current.get_or_insert_with(|| {
+                let digest = spec.get_or_insert_with(|| {
+                    facts
+                        .latest_spec
+                        .as_ref()
+                        .unwrap_or(&facts.spec)
+                        .content_digest()
+                });
+                SubjectSurfaces::new(candidate.surfaces(*digest).surfaces, facts.observed_seq)
             });
-            let surfaces =
-                SubjectSurfaces::new(candidate.surfaces(*digest).surfaces, facts.observed_seq);
-            evidence_applicability(item, &item.subject, &surfaces, &[]) == Applicability::Applicable
+            evidence_applicability(item, &item.subject, current, &[]) == Applicability::Applicable
         };
-        // 首筆命中不建索引。同 ID 的其餘 candidate 仍各自核對 surfaces。
-        if &first.id == id && applies(first) {
+        // 首筆命中不建索引。同一筆 candidate 的多次審查共用 surfaces，同 ID 的不同列分開核對。
+        if &first.id == id && applies(first, &mut first_surfaces) {
             return true;
         }
+        if rest.is_empty() {
+            return false;
+        }
         let sorted = by_id.get_or_insert_with(|| {
-            let mut sorted = rest.to_vec();
-            sorted.sort_unstable_by_key(|candidate| &candidate.id);
+            let mut sorted = rest.iter().map(|&c| (c, None)).collect::<Vec<_>>();
+            sorted.sort_unstable_by_key(|(candidate, _)| &candidate.id);
             sorted
         });
-        let start = sorted.partition_point(|candidate| &candidate.id < id);
+        let start = sorted.partition_point(|(candidate, _)| &candidate.id < id);
         sorted[start..]
-            .iter()
-            .copied()
-            .take_while(|candidate| &candidate.id == id)
-            .any(applies)
+            .iter_mut()
+            .take_while(|(candidate, _)| &candidate.id == id)
+            .any(|(candidate, current)| applies(candidate, current))
     })
 }
 
@@ -14526,6 +14533,44 @@ mod wp5_domain_rule_tests {
         assert_eq!(missing(&facts), StageId::from("build-2"));
         facts.jobs.push(other);
         assert_eq!(missing(&facts), StageId::from("build-3"));
+    }
+
+    #[test]
+    fn selector_review_reuses_surfaces_but_checks_each_review() {
+        let mut facts = development_candidate();
+        let source = candidate(&facts);
+        let stage = StageId::from("review");
+        let mut job = facts.jobs[0].clone();
+        let mut review = facts.evidence[1].clone();
+        job.r#ref = review.origin.clone();
+        job.stage = stage.clone();
+        facts.jobs = vec![job];
+        review.required_surfaces = source.surfaces(facts.spec.content_digest()).surfaces;
+        let mut other = source.clone();
+        other.id = CandidateId::from("other");
+        let mut mismatch = review.clone();
+        mismatch
+            .required_surfaces
+            .insert(Surface::Spec, Digest([99; 32]));
+        let mut different = mismatch.clone();
+        different.subject = EvidenceSubject::Candidate(other.id.clone());
+        facts.evidence = vec![mismatch.clone(), different, mismatch];
+        for candidates in [[&source, &other], [&other, &source]] {
+            assert!(!has_selector_review(
+                &facts,
+                &stage,
+                &candidates,
+                &review.criteria
+            ));
+            facts.evidence.push(review.clone());
+            assert!(has_selector_review(
+                &facts,
+                &stage,
+                &candidates,
+                &review.criteria
+            ));
+            facts.evidence.pop();
+        }
     }
 
     #[test]

@@ -289,12 +289,12 @@ cargo test -p thala-domain --lib -- job_lookup_keeps generate_select_matches pro
 cargo test -p thala-domain --test m5_wp16_child_claims
 ```
 
-審查驗收標準時，已適用的審查沿用原順序。其餘 evidence 的診斷順序仍以整組是否都有序號來決定。選擇 candidate 時，逐一核對 selector 的 job、attempt 與驗收標準，同 ID 的 candidate 分別核對內容。派工計算可用 budget 時，排除目前 stage 的 Ready job 預留帳戶，維持同序號的入帳順序。
+審查驗收標準時，已適用的審查沿用原順序。其餘 evidence 的診斷順序仍以整組是否都有序號來決定。選擇 candidate 時，逐一核對 selector 的 job、attempt 與驗收標準，同 ID 的 candidate 分別核對內容。同一筆 candidate 在這次選擇中只建立一次內容摘要，每筆審查仍核對所需的內容與時效。派工計算可用 budget 時，排除目前 stage 的 Ready job 預留帳戶，維持同序號的入帳順序。
 
 只查詢 claim 在 merge queue 的位置時，保留到第一筆命中為止。後續資料仍逐列檢查欄位型別、UTF-8 及負序號，維持原有錯誤優先順序。量測時分開比較隊首、中段、末尾與不在隊列的 claim。
 
 ```bash
-cargo test -p thala-domain --lib -- review_diagnostics_use_ selector_review_checks_ stage_dispatch_balance_keeps_
+cargo test -p thala-domain --lib -- review_diagnostics_use_ selector_review_checks_ selector_review_reuses_ stage_dispatch_balance_keeps_
 cargo test -p thala-store --lib queue_prefix_preserves_
 ```
 

@@ -168,6 +168,32 @@ fn seq(value: i64) -> Result<Seq, StoreError> {
         .map_err(|_| StoreError::InvalidData(format!("SQLite 序號為負值：{value}")))
 }
 
+// reject 在資料庫只存內容。把解碼後的值移入外層物件，保留重複欄位取最後一筆的規則。
+fn tagged_reject(source: &str) -> Result<serde_json::Value, StoreError> {
+    let mut fields = serde_json::Map::new();
+    fields.insert("reject".into(), decode(source)?);
+    Ok(serde_json::Value::Object(fields))
+}
+
+fn decode_reject<T: FromJson>(
+    source: &str,
+    from_value: impl FnOnce(serde_json::Value) -> serde_json::Result<T>,
+) -> Result<T, StoreError> {
+    let mut tagged = tagged_reject(source)?;
+    // 一般紀錄只有字串欄位。非標準結構和錯誤仍經過原有的文字解碼，
+    // 保留巢狀上限、型別檢查和錯誤位置。
+    if tagged["reject"]
+        .as_object()
+        .is_some_and(|fields| fields.values().all(serde_json::Value::is_string))
+    {
+        if let Ok(value) = from_value(tagged) {
+            return Ok(value);
+        }
+        tagged = tagged_reject(source)?;
+    }
+    decode(&tagged.to_string())
+}
+
 fn workflow_identity_text(identity: &WorkflowIdentity) -> Result<String, StoreError> {
     Ok(serde_json::from_value(serde_json::to_value(identity)?)?)
 }
@@ -197,7 +223,7 @@ fn claim_from_row(row: &Row<'_>) -> Result<Claim, StoreError> {
         row.get::<_, u32>(8)?,
         row.get::<_, String>(9)?,
         row.get::<_, Option<String>>(10)?,
-        row.get::<_, Option<String>>(11)?,
+        optional_text_column(row, 11)?,
     );
     let workflow: WorkflowIdentity = decode_quoted(&row.9)?;
     Ok(Claim {
@@ -219,8 +245,7 @@ fn claim_from_row(row: &Row<'_>) -> Result<Claim, StoreError> {
             .map(|source| {
                 let kind = required(row.10, "closure_kind")?;
                 if kind == "reject" {
-                    let payload: serde_json::Value = decode(source)?;
-                    decode(&serde_json::json!({"reject": payload}).to_string())
+                    decode_reject(source, serde_json::from_value)
                 } else {
                     decode(source)
                 }
@@ -278,11 +303,7 @@ pub fn visit_recent_closures(
         let root: String = row.get(9)?;
         let closure = match kind.as_ref() {
             "done" => serde_json::from_str(&payload)?,
-            "reject" => {
-                let mut fields = serde_json::Map::new();
-                fields.insert("reject".into(), serde_json::from_str(&payload)?);
-                serde_json::from_value(serde_json::Value::Object(fields))?
-            }
+            "reject" => serde_json::from_value(tagged_reject(&payload)?)?,
             _ => return Err(StoreError::InvalidData("結案資料不一致".into())),
         };
         visit(ClosureView {
@@ -476,30 +497,26 @@ pub fn load_decisions(
     let mut statement = connection.prepare(
         "SELECT decision_id, claim_id, kind, content_json, created_seq FROM decisions WHERE claim_id = ?1 ORDER BY created_seq, decision_id",
     )?;
-    let rows = statement.query_map([claim.as_ref()], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, i64>(4)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let row = row?;
-        Ok(Decision {
-            id: DecisionId::from(row.0),
-            claim: row.1.map(ClaimId::from),
-            kind: if row.2 == "reject" {
-                let payload: serde_json::Value = decode(&row.3)?;
-                decode(&serde_json::json!({"reject": payload}).to_string())?
+    let mut rows = statement.query([claim.as_ref()])?;
+    let mut decisions = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let claim: Option<String> = row.get(1)?;
+        let kind = text_column(row, 2)?;
+        let content = text_column(row, 3)?;
+        let created = row.get(4)?;
+        decisions.push(Decision {
+            id: DecisionId::from(id),
+            claim: claim.map(ClaimId::from),
+            kind: if kind == "reject" {
+                decode_reject(&content, serde_json::from_value)?
             } else {
-                decode::<DecisionKind>(&row.3)?
+                decode::<DecisionKind>(&content)?
             },
-            seq: seq(row.4)?,
-        })
-    })
-    .collect()
+            seq: seq(created)?,
+        });
+    }
+    Ok(decisions)
 }
 
 pub fn load_jobs(connection: &Connection, claim: &ClaimId) -> Result<Vec<Job>, StoreError> {
@@ -2984,10 +3001,7 @@ fn load_children(
         ).optional()?;
         let closure = match (closure_kind.as_deref(), closure_json.as_deref()) {
             (None, None) => None,
-            (Some("reject"), Some(source)) => {
-                let payload: serde_json::Value = decode(source)?;
-                Some(decode(&serde_json::json!({"reject": payload}).to_string())?)
-            }
+            (Some("reject"), Some(source)) => Some(decode_reject(source, serde_json::from_value)?),
             (Some("done"), Some(source)) => Some(decode(source)?),
             (Some(kind), Some(_)) => {
                 return Err(StoreError::InvalidData(format!(
@@ -5048,6 +5062,41 @@ mod tests {
     use super::load_claim_facts;
     use crate::connection::open_in_memory;
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    #[test]
+    fn reject_read_preserves_normalized_values_and_error_locations() {
+        use super::{decode, decode_reject, Closure, DecisionKind};
+
+        for source in [
+            r#"{"reason":"  退回\n重審  ","decided_by":"d"}"#,
+            r#"{"reason":"原","reason":"新","decided_by":""}"#,
+            r#"{"reason":"\t","decided_by":"d"}"#,
+            r#"{"reason":"原因"}"#,
+            r#"{"decided_by":false,"reason":["x"]}"#,
+            r#"{"reason":"保留","other":{"key":"值"},"decided_by":"d"}"#,
+            r#"["拒絕","d"]"#,
+            r#"{"reason":"未結束"#,
+            "null",
+        ] {
+            let normalized = || {
+                let payload: serde_json::Value = decode(source)?;
+                Ok::<_, super::StoreError>(serde_json::json!({"reject": payload}).to_string())
+            };
+            let closure: Result<Closure, _> = normalized().and_then(|text| decode(&text));
+            assert_eq!(
+                decode_reject::<Closure>(source, serde_json::from_value).map_err(|e| e.to_string()),
+                closure.map_err(|e| e.to_string()),
+                "{source}"
+            );
+            let decision: Result<DecisionKind, _> = normalized().and_then(|text| decode(&text));
+            assert_eq!(
+                decode_reject::<DecisionKind>(source, serde_json::from_value)
+                    .map_err(|e| e.to_string()),
+                decision.map_err(|e| e.to_string()),
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn evidence_gate_reads_still_check_later_rows_and_reviewers() {

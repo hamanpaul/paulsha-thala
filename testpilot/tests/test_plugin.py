@@ -15,7 +15,7 @@ from unittest.mock import patch
 from testpilot.api import API_VERSION, CaseValidationError, OutcomeUnknown
 
 from thala_testpilot.plugin import Plugin
-from thala_testpilot.process import Run, environment
+from thala_testpilot.process import Run, cargo_target, environment
 
 ROOT = Path(__file__).resolve().parents[2]
 CLI = Path(sys.executable).with_name("testpilot")
@@ -95,6 +95,44 @@ class PluginTests(unittest.TestCase):
             result = {"steps": {"run": {"success": True, "metrics": metrics}}}
             self.assertIs(self.plugin.evaluate(dict(case), result), metrics is good)
         self.assertIs(self.plugin.evaluate(dict(case), {"steps": {}}), False)
+
+    def test_local_and_linked_cargo_targets(self):
+        first, second, shared = (
+            self.path / name for name in ("first", "second", "shared")
+        )
+        first.mkdir()
+        second.mkdir()
+        shared.mkdir()
+        with patch.dict(os.environ, {"THALA_TESTPILOT_TARGET": ""}):
+            self.assertEqual(cargo_target(first), first / "target")
+            for root in (first, second):
+                (root / "target").symlink_to(shared, target_is_directory=True)
+            self.assertNotEqual(cargo_target(first), cargo_target(second))
+            alias = self.path / "alias"
+            alias.symlink_to(first, target_is_directory=True)
+            self.assertEqual(cargo_target(alias), cargo_target(first))
+        with patch.dict(os.environ, {"THALA_TESTPILOT_TARGET": str(shared)}):
+            self.assertTrue(cargo_target(first).is_relative_to(shared))
+            self.assertNotEqual(cargo_target(first), cargo_target(second))
+
+    def test_cargo_does_not_reuse_another_checkout_with_older_sources(self):
+        with patch.dict(
+            os.environ, {"THALA_TESTPILOT_TARGET": str(self.path / "builds")}
+        ):
+            for idx, name in enumerate(("left", "right")):
+                repo = self.path / name
+                (repo / "src").mkdir(parents=True)
+                (repo / "Cargo.toml").write_text(
+                    '[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n'
+                )
+                src = repo / "src/main.rs"
+                src.write_text('fn main(){println!("' + name + '");}\n')
+                timestamp = 1700000000 - idx
+                os.utime(src, (timestamp, timestamp))
+                work = self.path / ("run-" + name)
+                run = Run(repo, work, work / "artifacts", 120)
+                result = run.run("cargo", "run", "--offline", "--quiet")
+                self.assertEqual(result.text().strip(), name)
 
     def test_isolated_home_and_deadline(self):
         with patch.dict(

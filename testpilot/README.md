@@ -19,6 +19,8 @@ out="$PWD/target/testpilot"
 
 每個 [YAML](thala_testpilot/cases) 對應一個案例，檔名去掉副檔名就是 `--case` 的值。可多次指定 `--case`。使用 Core 的 `--repeat` 重測。Core 逐案執行，各案例中的 Cargo、測試執行器和 gate 仍採用原本的平行方式。平行跑獨立工作時，為每個程序建立不同的 `--root` 目錄和 `THALA_TESTPILOT_TARGET`。比較耗時時，請固定 CPU 和系統負載。
 
+預設沿用每份 checkout 的 `target`。指定外部 `THALA_TESTPILOT_TARGET` 或讓 `target` 指向共用目錄時，plugin 在該目錄下以 `testpilot-worktrees/<路徑摘要>` 分開各份 checkout 的 Cargo 產物。相同 checkout 仍可重用建置。基準版另依 commit 隔離。
+
 | 要核對的項目 | 案例 |
 | --- | --- |
 | 工作區 gate，含測試、Python、格式、依賴、Clippy、Windows GNU 編譯 | `gate-all` |

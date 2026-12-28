@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::cli::CliError;
+use crate::cli::{CliError, Deferred};
 use crate::config::DaemonConfig;
 
 pub mod admin;
@@ -35,7 +35,7 @@ pub(crate) enum M4Command {
     #[command(about = "開放或關閉 intake（尚未實作）", hide = true)]
     Intake(intake::IntakeArgs),
     #[command(about = "release 安裝、相容判定與採用管理")]
-    Release(release::ReleaseArgs),
+    Release(Deferred<release::ReleaseArgs>),
     #[command(about = "API budget 管理（尚未實作）", hide = true)]
     Budget(budget::BudgetArgs),
     #[command(about = "retention 與 log 管理（尚未實作）", hide = true)]
@@ -45,7 +45,7 @@ pub(crate) enum M4Command {
     #[command(about = "容器健康判定")]
     Health(health::HealthArgs),
     #[command(about = "管理性檢查與修復")]
-    Admin(admin::AdminArgs),
+    Admin(Deferred<admin::AdminArgs>),
     #[command(about = "volume 身分與還原（尚未實作）", hide = true)]
     Volume(volume::VolumeArgs),
     #[command(about = "還原備份（尚未實作）", hide = true)]

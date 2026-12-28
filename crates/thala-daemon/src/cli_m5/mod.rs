@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use thala_domain::agent::HarnessKind;
 
-use crate::cli::CliError;
+use crate::cli::{CliError, Deferred};
 use crate::config::DaemonConfig;
 
 mod trial;
@@ -64,15 +64,15 @@ pub(crate) enum M5Command {
     #[command(
         about = "試跑 preflight、freeze、lane、issue、envelope、throttle、parallel-window、reservation、egress-verdict、isolation"
     )]
-    Trial(trial::TrialArgs),
+    Trial(Deferred<trial::TrialArgs>),
     #[command(about = "介入紀錄、follow-up、witness 確認與沖銷")]
-    Intervene(intervene::InterveneArgs),
+    Intervene(Deferred<intervene::InterveneArgs>),
     #[command(about = "試跑 cohort 報表、成本對照與定稿")]
     Report(report::ReportArgs),
     #[command(about = "shadow 匯出與稽核")]
-    Shadow(shadow::ShadowArgs),
+    Shadow(Deferred<shadow::ShadowArgs>),
     #[command(about = "ops 鏈簽收（由 thala-ctl hook 呼叫，不給人工使用）")]
-    Ops(ops::OpsArgs),
+    Ops(Deferred<ops::OpsArgs>),
     #[command(about = "M5 root 專用檢查")]
     M5 {
         #[command(subcommand)]

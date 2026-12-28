@@ -37,6 +37,13 @@ pub struct SkillSourceRecord {
 }
 
 impl SkillListSnapshot {
+    pub(crate) fn by_name<'a>(&'a self) -> impl FnMut(&String) -> Option<&'a SkillListEntry> {
+        crate::lookup::first_by_key(&self.entries, |entry| &entry.name)
+    }
+    pub(crate) fn by_digest<'a>(&'a self) -> impl FnMut(&Digest) -> Option<&'a SkillListEntry> {
+        crate::lookup::first_by_key(&self.entries, |entry| &entry.digest)
+    }
+
     pub fn list_digest(&self) -> Digest {
         digest_by_key(&self.entries, |entry| &entry.name)
     }

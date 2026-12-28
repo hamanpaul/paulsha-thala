@@ -412,6 +412,8 @@ cargo test -p thala-daemon --features test-support --test m5_judgment_provider -
 
 先按作業系統的原始檔名排序，再按原有規則檢查路徑與正規化。計算摘要時若名稱或完整路徑已排序，直接沿用原順序。未排序的輸入仍保留同名項目的相對順序。
 
+建立 job 時直接借用該次推導所讀的清單。plan 驗證和派工用名稱或 digest 查找第一筆符合的項目，與用量計價共用查找方式。即使清單未排序、存在同名或同 digest 的項目，仍按原來的順序回報錯誤。名稱解析只採用第一筆，移除採信時的舊 digest 則涵蓋全部同名項目。量測時分開記錄少量指定、全數指定、反序清單與重複名稱。
+
 ```bash
 cargo test -p thala-domain --lib --test s9_skill_pinning
 cargo test -p thala-daemon --features test-support --lib skill

@@ -160,9 +160,9 @@ pub struct InputManifest {
 
 impl InputManifest {
     pub fn new(manifest: Self, list: &SkillListSnapshot) -> Result<Self, DomainError> {
+        let mut by_digest = list.by_digest();
         for digest in &manifest.required_skill_digests {
-            let entry = list.entries.iter().find(|entry| entry.digest == *digest);
-            match entry {
+            match by_digest(digest) {
                 None => {
                     return Err(DomainError::RequiredSkillMissing {
                         name: digest.to_string(),
@@ -196,16 +196,7 @@ pub fn stage_required_skill_digests(
     stage: &Stage,
     list: &SkillListSnapshot,
 ) -> Result<BTreeSet<Digest>, DomainError> {
-    let named = resolve_required_skills(&stage.required_skill_names, list)?;
-    let known: BTreeSet<Digest> = list.entries.iter().map(|entry| entry.digest).collect();
-    let retire_unknown = !stage.required_skill_names.is_empty();
-    Ok(stage
-        .required_skill_digests
-        .iter()
-        .copied()
-        .filter(|digest| !retire_unknown || known.contains(digest))
-        .chain(named)
-        .collect())
+    stage_required_skill_digests_with_adopted(stage, list, None)
 }
 
 /// M3 preserves explicit pins while retiring digests that were resolved from names at adoption.
@@ -215,41 +206,32 @@ pub fn stage_required_skill_digests_with_adopted(
     latest: &SkillListSnapshot,
     adopted: Option<&SkillListSnapshot>,
 ) -> Result<BTreeSet<Digest>, DomainError> {
-    if adopted.is_none() {
-        return stage_required_skill_digests(stage, latest);
+    if stage.required_skill_names.is_empty() {
+        return Ok(stage.required_skill_digests.clone());
     }
-    let resolved = resolve_required_skills(&stage.required_skill_names, latest)?;
-    let current_names: BTreeSet<Digest> = stage
-        .required_skill_names
-        .iter()
-        .filter_map(|name| {
-            latest
-                .entries
-                .iter()
-                .find(|entry| {
-                    &entry.name == name
-                        && matches!(entry.validation, crate::skill::SkillValidation::Valid)
-                })
-                .map(|entry| entry.digest)
-        })
-        .collect();
-    let adopted_name_digests: BTreeSet<Digest> = adopted
-        .into_iter()
-        .flat_map(|list| {
-            list.entries
-                .iter()
-                .filter(|entry| stage.required_skill_names.contains(&entry.name))
-                .map(|entry| entry.digest)
-        })
-        .collect();
-    Ok(stage
-        .required_skill_digests
-        .iter()
-        .copied()
-        .filter(|digest| !adopted_name_digests.contains(digest))
-        .chain(current_names)
-        .chain(resolved)
-        .collect())
+    // 名稱解析成功時，第一筆同名記錄必定有效，毋須再次查找有效的同名項目。
+    let mut required = resolve_required_skills(&stage.required_skill_names, latest)?;
+    if stage.required_skill_digests.is_empty() {
+        return Ok(required);
+    }
+    if let Some(adopted) = adopted {
+        // 採信時的同名項目全部退休，包含重複名稱或已失效的項目。新解析的 digest 仍保留。
+        let mut pins = stage.required_skill_digests.clone();
+        for entry in &adopted.entries {
+            if stage.required_skill_names.contains(&entry.name) {
+                pins.remove(&entry.digest);
+            }
+        }
+        required.extend(pins);
+    } else {
+        // 無採信清單時只保留最新清單中仍存在的舊 digest。
+        for entry in &latest.entries {
+            if stage.required_skill_digests.contains(&entry.digest) {
+                required.insert(entry.digest);
+            }
+        }
+    }
+    Ok(required)
 }
 
 pub fn input_manifest_covers_stage(
@@ -1431,6 +1413,90 @@ mod tests {
         );
         let valid = manifest(BTreeSet::from([Digest([4; 32])]));
         assert!(InputManifest::new(valid, &list(SkillValidation::Valid)).is_ok());
+    }
+
+    #[test]
+    fn skill_lookup_keeps_first_name_and_digest_on_unsorted_snapshots() {
+        let mut skills = list(SkillValidation::Valid);
+        skills.entries = (0..64)
+            .rev()
+            .map(|i| SkillListEntry {
+                name: format!("skill-{i:02}"),
+                digest: Digest([i; 32]),
+                description: String::new(),
+                validation: SkillValidation::Valid,
+            })
+            .collect();
+        let names = skills
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        let required = skills.valid_digests();
+        let mut duplicate = skills.entries[12].clone();
+        duplicate.validation = SkillValidation::Invalid {
+            reason: "bad".into(),
+        };
+        skills.entries.push(duplicate.clone());
+        assert_eq!(
+            resolve_required_skills(&names, &skills),
+            Ok(required.clone())
+        );
+        assert!(InputManifest::new(manifest(required.clone()), &skills).is_ok());
+        skills.entries.insert(0, duplicate.clone());
+        assert_eq!(
+            resolve_required_skills(&names, &skills),
+            Err(DomainError::RequiredSkillUnresolved {
+                name: duplicate.name.clone()
+            })
+        );
+        assert_eq!(
+            InputManifest::new(manifest(required), &skills),
+            Err(DomainError::RequiredSkillInvalid {
+                name: duplicate.name,
+                reason: "bad".into()
+            })
+        );
+    }
+
+    #[test]
+    fn stage_retires_every_adopted_name_and_keeps_the_resolved_and_explicit_digests() {
+        let mut latest = list(SkillValidation::Valid);
+        let mut adopted = latest.clone();
+        let retired = Digest([7; 32]);
+        let pin = Digest([9; 32]);
+        let current = latest.entries[0].digest;
+        let mut old = latest.entries[0].clone();
+        old.digest = retired;
+        old.validation = SkillValidation::Invalid {
+            reason: "old".into(),
+        };
+        adopted.entries.push(old.clone());
+        old.name = "elsewhere".into();
+        latest.entries.push(old);
+        let mut stage = Stage {
+            id: StageId::from("planning"),
+            persona: Persona::Planner,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            required_skill_digests: BTreeSet::from([current, retired, pin]),
+            required_skill_names: BTreeSet::from(["must".into()]),
+        };
+        assert_eq!(
+            stage_required_skill_digests_with_adopted(&stage, &latest, Some(&adopted)),
+            Ok(BTreeSet::from([current, pin]))
+        );
+        assert_eq!(
+            stage_required_skill_digests(&stage, &latest),
+            Ok(BTreeSet::from([current, retired]))
+        );
+        stage.required_skill_names.clear();
+        for snapshot in [Some(&adopted), None] {
+            assert_eq!(
+                stage_required_skill_digests_with_adopted(&stage, &latest, snapshot),
+                Ok(stage.required_skill_digests.clone())
+            );
+        }
     }
 
     #[test]

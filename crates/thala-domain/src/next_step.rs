@@ -9073,16 +9073,14 @@ fn input_manifest(
     reconciled: &Reconciled,
 ) -> Result<InputManifest, crate::ids::DomainError> {
     let snapshot = facts.snapshots.get(&SnapshotKind::SkillList);
+    let empty = crate::skill::SkillListSnapshot {
+        entries: Vec::new(),
+        scanned_seq: facts.observed_seq,
+        source: None,
+    };
     let (list, list_digest) = match snapshot.map(|snapshot| &snapshot.body) {
-        Some(SnapshotBody::SkillList(list)) => (list.clone(), list.list_digest()),
-        _ => (
-            crate::skill::SkillListSnapshot {
-                entries: Vec::new(),
-                scanned_seq: facts.observed_seq,
-                source: None,
-            },
-            Digest::of("missing-skill-list"),
-        ),
+        Some(SnapshotBody::SkillList(list)) => (list, list.list_digest()),
+        _ => (&empty, Digest::of("missing-skill-list")),
     };
     // r7c（(i)）：spawned 子 claim 的子產出經 child_inputs（integrator stage 宣告的全部名稱），
     // candidate_input＝None；無 spawn 列的 legacy 照舊取該子 claim 的 terminal candidate。
@@ -9111,7 +9109,7 @@ fn input_manifest(
     };
     // §13.8 wp5-dev-13：名稱解析用最新清單，舊 digest 不在清單且 stage 有名稱宣告 → 退休（新 job 用新 digest）。
     let required_skill_digests =
-        stage_required_skill_digests_with_adopted(stage, &list, facts.adopted_skill_list.as_ref())?;
+        stage_required_skill_digests_with_adopted(stage, list, facts.adopted_skill_list.as_ref())?;
     let expected_build = match stage_input {
         StageInput::Spec => None,
         StageInput::CurrentCandidate | StageInput::ChildOutput(_) => candidate_input
@@ -9156,11 +9154,11 @@ fn input_manifest(
             .filter_map(|(name, readiness)| Some((name, readiness.ok()?)))
             .collect(),
     };
-    let manifest = InputManifest::new(manifest, &list)?;
+    let manifest = InputManifest::new(manifest, list)?;
     crate::job::input_manifest_covers_stage_with_adopted(
         &manifest,
         stage,
-        &list,
+        list,
         facts.adopted_skill_list.as_ref(),
     )?;
     Ok(manifest)

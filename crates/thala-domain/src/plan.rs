@@ -13,7 +13,7 @@ use crate::spec::{Spec, VerificationKind};
 use crate::workflow::{ProducerName, Workflow, WorkflowIdentity};
 use crate::{
     evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict},
-    skill::{SkillListSnapshot, SkillValidation},
+    skill::{SkillListEntry, SkillListSnapshot, SkillValidation},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -200,9 +200,16 @@ pub fn resolve_required_skills(
     names: &BTreeSet<String>,
     list: &SkillListSnapshot,
 ) -> Result<BTreeSet<Digest>, DomainError> {
+    resolve_names(names, &mut list.by_name())
+}
+
+fn resolve_names<'a>(
+    names: &BTreeSet<String>,
+    lookup: &mut impl FnMut(&String) -> Option<&'a SkillListEntry>,
+) -> Result<BTreeSet<Digest>, DomainError> {
     let mut resolved = BTreeSet::new();
     for name in names {
-        let Some(entry) = list.entries.iter().find(|entry| &entry.name == name) else {
+        let Some(entry) = lookup(name) else {
             return Err(DomainError::RequiredSkillUnresolved { name: name.clone() });
         };
         match &entry.validation {
@@ -298,8 +305,10 @@ pub fn validate_plan_against_gates(
     }
 
     let mut skill_list_digest = None;
+    let mut by_name = skills.by_name();
+    let mut by_digest = skills.by_digest();
     for stage in &plan.stages {
-        match resolve_required_skills(&stage.required_skill_names, skills) {
+        match resolve_names(&stage.required_skill_names, &mut by_name) {
             Err(error) => {
                 let name = match error {
                     DomainError::RequiredSkillUnresolved { name } => name,
@@ -320,8 +329,7 @@ pub fn validate_plan_against_gates(
                     continue;
                 }
                 for digest in resolved.difference(&stage.required_skill_digests) {
-                    if let Some(entry) = skills.entries.iter().find(|entry| entry.digest == *digest)
-                    {
+                    if let Some(entry) = by_digest(digest) {
                         errors.push(PlanValidationError::RequiredSkillUnresolved {
                             stage: stage.id.clone(),
                             name: entry.name.clone(),

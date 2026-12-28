@@ -1885,44 +1885,62 @@ pub(crate) fn subtree_budgets_and_ledger(
     connection: &Connection,
     claims: &[(ClaimId, bool)],
 ) -> Result<(Vec<Budget>, Vec<LedgerEntry>), StoreError> {
+    // subtree_claims 依 claim_id 排序且不重複，budget_id 是主鍵。
+    // 每批只展開參數位置，避免為每個 claim 與 budget 各掃一遍全表。
+    const BATCH: usize = 256;
     let mut budgets = Vec::new();
-    let mut ledger = Vec::new();
-    for (claim, _) in claims {
-        for budget in super::load_budgets(connection, claim)? {
-            if budget.scope == BudgetScope::Api
-                || budgets.iter().any(|known: &Budget| known.id == budget.id)
-            {
-                continue;
+    for group in claims.chunks(BATCH) {
+        if let [(claim, _)] = group {
+            budgets.extend(
+                super::load_budgets(connection, claim)?
+                    .into_iter()
+                    .filter(|b| b.scope != BudgetScope::Api),
+            );
+            continue;
+        }
+        // API 列仍須解碼，與第一個 claim 一同依 budget_id 排序，保留先遇到的欄位錯誤。
+        let keys = vec!["?"; group.len()].join(",");
+        let mut statement = connection.prepare_cached(&format!(
+            "SELECT budget_id, scope, claim_id, preparation_id, round_no, provider, limit_units
+             FROM budgets WHERE claim_id IN ({keys}) OR scope = 'api'
+             ORDER BY CASE WHEN scope = 'api' THEN ?1 ELSE claim_id END, budget_id"
+        ))?;
+        let args = rusqlite::params_from_iter(group.iter().map(|(claim, _)| claim.as_ref()));
+        for row in statement.query_and_then(args, super::budget_row)? {
+            let budget = row?;
+            if budget.scope != BudgetScope::Api {
+                budgets.push(budget);
             }
-            budgets.push(budget);
         }
     }
-    for budget in &budgets {
-        let mut statement = connection.prepare(
-            "SELECT entry_id, reservation_id, kind, amount, job_id, attempt, settlement_key, seq
-             FROM budget_ledger WHERE budget_id = ?1 ORDER BY seq, entry_id",
-        )?;
-        let rows = statement.query_map([budget.id.as_ref()], |row| {
-            Ok((
-                (
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ),
-                row.get::<_, i64>(3)?,
-                (
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<u32>>(5)?,
-                ),
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, i64>(7)?,
-            ))
-        })?;
-        for row in rows {
-            let ((id, reservation, kind), amount, (job, attempt), key, entry_seq) = row?;
+    let mut ledger = Vec::new();
+    for group in budgets.chunks(BATCH) {
+        let keys = vec!["?"; group.len()].join(",");
+        // 依 claim、budget、序號解碼。只查詢一個 budget 時不需要再讀取它的 claim。
+        let order = if group.len() == 1 {
+            ""
+        } else {
+            "(SELECT claim_id FROM budgets b WHERE b.budget_id = budget_ledger.budget_id), budget_id,"
+        };
+        let mut statement = connection.prepare_cached(&format!(
+            "SELECT entry_id, reservation_id, kind, amount, job_id, attempt, settlement_key, seq, budget_id
+             FROM budget_ledger WHERE budget_id IN ({keys}) ORDER BY {order} seq, entry_id"
+        ))?;
+        let args = rusqlite::params_from_iter(group.iter().map(|b| b.id.as_ref()));
+        let mut rows = statement.query(args)?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let reservation: String = row.get(1)?;
+            let kind: String = row.get(2)?;
+            let amount = row.get(3)?;
+            let job: Option<String> = row.get(4)?;
+            let attempt = row.get(5)?;
+            let key: Option<String> = row.get(6)?;
+            let entry_seq = row.get(7)?;
+            let budget: String = row.get(8)?;
             ledger.push(LedgerEntry {
                 id: LedgerEntryId::from(id),
-                budget: budget.id.clone(),
+                budget: BudgetId::from(budget),
                 reservation: ReservationId::from(reservation),
                 kind: untag!(&kind)?,
                 amount: Units(unsigned(amount, "ledger amount")?),
@@ -3078,6 +3096,49 @@ pub(crate) fn follow_up_registered(
         params![repo, issue],
         |row| row.get(0),
     )?)
+}
+
+#[test]
+fn subtree_budgets_keep_claim_order_and_validate_api_before_ledger() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE claims(claim_id TEXT PRIMARY KEY, parent_claim_id TEXT, closure_kind TEXT);
+         CREATE TABLE budgets(budget_id TEXT PRIMARY KEY, scope, claim_id, preparation_id, round_no, provider, limit_units);
+         CREATE TABLE budget_ledger(entry_id, budget_id, reservation_id, kind, amount, job_id, attempt, settlement_key, seq);
+         WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i<512)
+         INSERT INTO claims SELECT printf('c%03d',i), CASE WHEN i>0 THEN 'c000' END, NULL FROM ids;
+         INSERT INTO budgets SELECT printf('b%03d',513-rowid), 'claim', claim_id,NULL,NULL,NULL,5 FROM claims;
+         INSERT INTO budgets VALUES ('r','round','c000',NULL,2,NULL,4),
+             ('api','api',NULL,NULL,NULL,'p',12), ('other','claim','else',NULL,NULL,NULL,50);
+         INSERT INTO budget_ledger SELECT 'b-'||budget_id,budget_id,'x','reserve',1,NULL,NULL,NULL,1 FROM budgets;
+         INSERT INTO budget_ledger VALUES ('a','b512','y','reserve',2,NULL,NULL,NULL,1),
+              ('z','b512','y','reserve',1,NULL,NULL,NULL,0);"
+    ).unwrap();
+    let claims = subtree_claims(&db, &ClaimId::from("c000")).unwrap();
+    let read = || subtree_budgets_and_ledger(&db, &claims);
+    let (budgets, ledger) = read().unwrap();
+    let mut expected: Vec<_> = (0..=512).rev().map(|i| format!("b{i:03}")).collect();
+    expected.insert(1, "r".into());
+    assert!(budgets.iter().map(|b| b.id.as_ref()).eq(&expected));
+    assert_eq!(ledger[0].id.as_ref(), "z");
+    assert_eq!(ledger[1].id.as_ref(), "a");
+    assert!(ledger[2..].iter().map(|l| l.budget.as_ref()).eq(&expected));
+
+    // 同時有壞掉的 API budget 和帳本時，讀完 budget 以前不可先回報帳本的錯誤。
+    db.execute_batch(
+        "UPDATE budgets SET provider=NULL WHERE scope='api';
+         UPDATE budget_ledger SET amount=-1 WHERE budget_id IN ('b512','b000');
+         UPDATE budget_ledger SET amount=-2 WHERE budget_id='b000';",
+    )
+    .unwrap();
+    assert!(
+        matches!(read(), Err(StoreError::InvalidData(message)) if message.contains("api provider"))
+    );
+    db.execute("UPDATE budgets SET provider='p' WHERE scope='api'", [])
+        .unwrap();
+    assert!(
+        matches!(read(), Err(StoreError::InvalidData(message)) if message=="ledger amount 為負值：-1")
+    );
 }
 
 #[cfg(test)]

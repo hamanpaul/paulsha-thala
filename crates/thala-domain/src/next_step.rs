@@ -4049,11 +4049,10 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
     }
 }
 
-fn selected_current_candidate(
+fn candidate_selections(
     facts: &ClaimFacts,
-    candidates: &[&Candidate],
-) -> Option<CandidateId> {
-    let selected = facts
+) -> impl DoubleEndedIterator<Item = (Seq, &CandidateId)> {
+    facts
         .decisions
         .iter()
         .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
@@ -4062,15 +4061,20 @@ fn selected_current_candidate(
                 selected,
                 spec_version,
                 ..
-            } if *spec_version == facts.spec.version => Some((decision.seq, selected.clone())),
+            } if *spec_version == facts.spec.version => Some((decision.seq, selected)),
             _ => None,
         })
-        .max_by_key(|(seq, _)| *seq)
-        .map(|(_, selected)| selected)?;
+}
+
+fn selected_current_candidate(
+    facts: &ClaimFacts,
+    candidates: &[&Candidate],
+) -> Option<CandidateId> {
+    let (_, selected) = candidate_selections(facts).max_by_key(|(seq, _)| *seq)?;
     candidates
         .iter()
-        .any(|candidate| candidate.id == selected)
-        .then_some(selected)
+        .any(|candidate| &candidate.id == selected)
+        .then(|| selected.clone())
 }
 
 #[allow(clippy::type_complexity)]
@@ -9787,27 +9791,43 @@ pub(crate) fn latest_current_selection<'a>(
     facts: &'a ClaimFacts,
     candidates: &[&Candidate],
 ) -> Option<&'a CandidateId> {
-    facts
-        .decisions
-        .iter()
-        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
-        .filter_map(|decision| match &decision.kind {
-            DecisionKind::CandidateSelected {
-                selected,
-                spec_version,
-                ..
-            } if *spec_version == facts.spec.version
-                && candidates.iter().any(|candidate| &candidate.id == selected) =>
-            {
-                Some((decision.seq, selected))
-            }
-            _ => None,
-        })
-        .max_by_key(|(seq, _)| *seq)
-        .map(|(_, selected)| selected)
+    let mut current = id_lookup(
+        candidates.iter().map(|candidate| &candidate.id),
+        facts.decisions.len(),
+    );
+    // 由後往前看，序號相同時保留最後一筆。只有可能取代目前選擇時才查 candidate。
+    let mut latest = None;
+    for (seq, selected) in candidate_selections(facts).rev() {
+        if latest.is_some_and(|(best, _)| best >= seq) {
+            continue;
+        }
+        if current(selected) {
+            latest = Some((seq, selected));
+        }
+    }
+    latest.map(|(_, selected)| selected)
+}
+
+fn candidate_order(candidate: &Candidate) -> (u64, &CandidateId) {
+    (
+        candidate
+            .accepted
+            .as_ref()
+            .map_or(0, |accepted| accepted.seq.0),
+        &candidate.id,
+    )
 }
 
 pub(crate) fn candidates_current_for_facts<'a>(
+    facts: &'a ClaimFacts,
+    contract_violation_jobs: &BTreeSet<JobRef>,
+) -> Vec<&'a Candidate> {
+    let mut candidates = current_candidates_unordered(facts, contract_violation_jobs);
+    candidates.sort_by(|left, right| candidate_order(left).cmp(&candidate_order(right)));
+    candidates
+}
+
+fn current_candidates_unordered<'a>(
     facts: &'a ClaimFacts,
     contract_violation_jobs: &BTreeSet<JobRef>,
 ) -> Vec<&'a Candidate> {
@@ -9827,7 +9847,7 @@ pub(crate) fn candidates_current_for_facts<'a>(
                 });
         candidate_descendants(&facts.candidates, roots)
     };
-    let mut candidates = facts
+    facts
         .candidates
         .iter()
         .filter(|candidate| {
@@ -9836,18 +9856,7 @@ pub(crate) fn candidates_current_for_facts<'a>(
                 && candidate.accepted.is_some()
                 && !excluded.contains(&candidate.id)
         })
-        .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| {
-        (
-            left.accepted.as_ref().map_or(0, |accepted| accepted.seq.0),
-            &left.id,
-        )
-            .cmp(&(
-                right.accepted.as_ref().map_or(0, |accepted| accepted.seq.0),
-                &right.id,
-            ))
-    });
-    candidates
+        .collect()
 }
 
 fn latest_ship_for_current_source(
@@ -9922,34 +9931,36 @@ fn current_source_for(
     facts: &ClaimFacts,
     contract_violation_jobs: &BTreeSet<JobRef>,
 ) -> Option<CandidateId> {
-    let candidates = candidates_current_for_facts(facts, contract_violation_jobs);
-    let selected = latest_current_selection(facts, &candidates);
-    let lineage_candidates = if let Some(selected) = selected {
+    let mut candidates = current_candidates_unordered(facts, contract_violation_jobs);
+    if let Some(selected) = latest_current_selection(facts, &candidates) {
+        // 已選到本輪的 candidate，若沒有直接後代，也就沒有能取代它的後代。
+        if !facts
+            .candidates
+            .iter()
+            .any(|candidate| candidate.lineage.parent.as_ref() == Some(selected))
+        {
+            return Some(selected.clone());
+        }
         let descendants = candidate_descendants(&facts.candidates, [selected]);
-        candidates
-            .into_iter()
-            .filter(|candidate| descendants.contains(&candidate.id))
-            .collect::<Vec<_>>()
-    } else {
-        candidates
-    };
-    let replaced = lineage_candidates
-        .iter()
-        .filter_map(|candidate| {
-            matches!(
-                candidate.lineage.origin,
-                CandidateOrigin::Resync { .. }
-                    | CandidateOrigin::ConflictResolution { .. }
-                    | CandidateOrigin::Archive { .. }
-            )
-            .then(|| candidate.lineage.parent.clone())
-            .flatten()
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-    lineage_candidates
+        candidates.retain(|candidate| descendants.contains(&candidate.id));
+    }
+    let mut replaced = BTreeSet::new();
+    for candidate in &candidates {
+        if matches!(
+            candidate.lineage.origin,
+            CandidateOrigin::Resync { .. }
+                | CandidateOrigin::ConflictResolution { .. }
+                | CandidateOrigin::Archive { .. }
+        ) {
+            if let Some(parent) = &candidate.lineage.parent {
+                replaced.insert(parent);
+            }
+        }
+    }
+    candidates
         .into_iter()
-        .rev()
-        .find(|candidate| !replaced.contains(&candidate.id))
+        .filter(|candidate| !replaced.contains(&candidate.id))
+        .max_by_key(|candidate| candidate_order(candidate))
         .map(|candidate| candidate.id.clone())
 }
 
@@ -14663,6 +14674,47 @@ mod wp5_domain_rule_tests {
         assert!(!integrated(&other));
         assert!(integrated(&output));
         assert!(integrated(&facts.candidates[1].id));
+    }
+
+    #[test]
+    fn latest_selection_keeps_the_last_equal_sequence_among_current_candidates() {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            2,
+        );
+        let a = facts.candidates[0].id.clone();
+        let b = facts.candidates[1].id.clone();
+        let choice = |name: &str, seq: u64, selected: &CandidateId| Decision {
+            id: DecisionId::from(name),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::CandidateSelected {
+                selected: selected.clone(),
+                considered: BTreeSet::new(),
+                selection_evidence: BTreeSet::new(),
+                spec_version: facts.spec.version,
+            },
+            seq: Seq(seq),
+        };
+        facts.decisions = vec![
+            choice("first", 21, &a),
+            choice("last", 21, &b),
+            choice("earlier", 20, &a),
+            choice("stale", 22, &CandidateId::from("expired")),
+        ];
+        let current = candidates_current_for_facts(&facts, &BTreeSet::new());
+        assert_eq!(selected_current_candidate(&facts, &current), None);
+        assert_eq!(latest_current_selection(&facts, &current), Some(&b));
+        assert_eq!(current_source_from_facts(&facts), Some(b.clone()));
+
+        facts.decisions.clear();
+        for candidate in &mut facts.candidates {
+            candidate.accepted.as_mut().unwrap().seq = Seq(20);
+        }
+        facts
+            .candidates
+            .sort_by(|left, right| right.id.cmp(&left.id));
+        assert_eq!(current_source_from_facts(&facts), Some(a.max(b)));
     }
 
     #[test]

@@ -103,9 +103,17 @@ impl Digest {
     }
 
     fn encode<'a>(&self, buffer: &'a mut [u8; 64]) -> &'a str {
+        const PAIRS: [[u8; 2]; 256] = {
+            let mut pairs = [[0; 2]; 256];
+            let mut i = 0;
+            while i < pairs.len() {
+                pairs[i] = [Digest::HEX[i >> 4], Digest::HEX[i & 0x0f]];
+                i += 1;
+            }
+            pairs
+        };
         for (&byte, pair) in self.0.iter().zip(buffer.chunks_exact_mut(2)) {
-            pair[0] = Self::HEX[usize::from(byte >> 4)];
-            pair[1] = Self::HEX[usize::from(byte & 0x0f)];
+            pair.copy_from_slice(&PAIRS[usize::from(byte)]);
         }
         std::str::from_utf8(buffer).expect("十六進位字元均為 ASCII")
     }

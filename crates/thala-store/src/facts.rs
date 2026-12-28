@@ -1954,7 +1954,7 @@ pub fn load_derived_view(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Option<DerivedViewRecord>, StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT facts_seq, view_json, derived_unix FROM derived_views WHERE claim_id = ?1",
     )?;
     let mut rows = statement.query([claim.as_ref()])?;
@@ -2148,7 +2148,7 @@ pub fn load_launch_refusals(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<(JobRef, Vec<LaunchRefusal>)>, StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT r.job_id, r.attempt, r.refusals_json
          FROM launch_refusals r JOIN jobs j USING(job_id, attempt)
          WHERE j.claim_id = ?1 ORDER BY r.observed_seq, r.job_id, r.attempt",
@@ -2174,12 +2174,33 @@ pub fn load_pending_answer_requests(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<(String, thala_domain::decision::AnswerRequest)>, StoreError> {
-    let mut statement = connection.prepare(
+    let mut pending = Vec::new();
+    visit_pending_answer_requests(connection, claim, &mut |id, request| {
+        pending.push((id, request));
+    })?;
+    Ok(pending)
+}
+
+/// 狀態只需要數量，但仍要逐筆驗證問題、回答與來源，保留損壞時的錯誤。
+pub fn count_pending_answer_requests(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<usize, StoreError> {
+    let mut count = 0;
+    visit_pending_answer_requests(connection, claim, &mut |_, _| count += 1)?;
+    Ok(count)
+}
+
+fn visit_pending_answer_requests(
+    connection: &Connection,
+    claim: &ClaimId,
+    visit: &mut dyn FnMut(String, thala_domain::decision::AnswerRequest),
+) -> Result<(), StoreError> {
+    let mut statement = connection.prepare_cached(
         "SELECT request_id, question_json, answer_json, origin FROM answer_requests
          WHERE claim_id = ?1 AND outcome IS NULL ORDER BY requested_seq, request_id",
     )?;
     let mut rows = statement.query([claim.as_ref()])?;
-    let mut pending = Vec::new();
     while let Some(row) = rows.next()? {
         let id = row.get(0)?;
         let question = text_column(row, 1)?;
@@ -2192,9 +2213,9 @@ pub fn load_pending_answer_requests(
             answer: decode(&answer)?,
             origin: serde_json::from_value(serde_json::Value::String(origin))?,
         };
-        pending.push((id, request));
+        visit(id, request);
     }
-    Ok(pending)
+    Ok(())
 }
 
 /// Load the latest persisted runtime observations without running discovery.
@@ -3867,11 +3888,8 @@ pub fn load_cost_view(
     claim: &ClaimId,
 ) -> Result<thala_domain::budget::CostView, StoreError> {
     let root: String = connection
-        .query_row(
-            "SELECT root_claim_id FROM claims WHERE claim_id = ?1",
-            [claim.as_ref()],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT root_claim_id FROM claims WHERE claim_id = ?1")?
+        .query_row([claim.as_ref()], |row| row.get(0))
         .optional()?
         .ok_or_else(|| StoreError::InvalidData(format!("claim 不存在：{claim}")))?;
     let tokens_for = |root_scope: bool| -> Result<u64, StoreError> {
@@ -3888,41 +3906,43 @@ pub fn load_cost_view(
         } else {
             claim.as_ref()
         };
-        let tokens: i64 = connection.query_row(sql, [id], |row| row.get(0))?;
+        let tokens: i64 = connection
+            .prepare_cached(sql)?
+            .query_row([id], |row| row.get(0))?;
         u64::try_from(tokens)
             .map_err(|_| StoreError::InvalidData("usage token total overflow".into()))
     };
     let claim_tokens = tokens_for(false)?;
     let root_tokens = tokens_for(true)?;
-    let claim_jobs_settled: i64 = connection.query_row(
-        "SELECT coalesce(sum(l.amount), 0) FROM budget_ledger l
+    let claim_jobs_settled: i64 = connection
+        .prepare_cached(
+            "SELECT coalesce(sum(l.amount), 0) FROM budget_ledger l
          JOIN budgets b USING(budget_id) JOIN jobs j USING(job_id, attempt)
          WHERE j.claim_id = ?1 AND l.kind = 'settle' AND b.scope <> 'api'
            AND b.unit_kind = 'job_units'",
-        [claim.as_ref()],
-        |row| row.get(0),
-    )?;
-    let api_settled: i64 = connection.query_row(
-        "SELECT coalesce(sum(l.amount), 0) FROM budget_ledger l
+        )?
+        .query_row([claim.as_ref()], |row| row.get(0))?;
+    let api_settled: i64 = connection
+        .prepare_cached(
+            "SELECT coalesce(sum(l.amount), 0) FROM budget_ledger l
          JOIN budgets b USING(budget_id) JOIN jobs j USING(job_id, attempt)
          JOIN job_api_reservations r USING(job_id, attempt)
          WHERE j.claim_id = ?1 AND l.kind = 'settle' AND b.scope = 'api'",
-        [claim.as_ref()],
-        |row| row.get(0),
-    )?;
+        )?
+        .query_row([claim.as_ref()], |row| row.get(0))?;
     let (api_overrun, unobserved_jobs, cost_micros, usage_rows, priced_rows): (
         i64,
         i64,
         i64,
         i64,
         i64,
-    ) = connection.query_row(
+    ) = connection.prepare_cached(
         "SELECT coalesce(sum(CASE WHEN r.job_id IS NOT NULL THEN u.overrun_units ELSE 0 END), 0),
                     coalesce(sum(CASE WHEN u.source = 'unobservable' THEN 1 ELSE 0 END), 0),
                     coalesce(sum(u.cost_micros), 0), count(*), count(u.cost_micros)
              FROM job_usage u JOIN jobs j USING(job_id, attempt)
              LEFT JOIN job_api_reservations r USING(job_id, attempt)
-             WHERE j.claim_id = ?1",
+             WHERE j.claim_id = ?1")?.query_row(
         [claim.as_ref()],
         |row| {
             Ok((

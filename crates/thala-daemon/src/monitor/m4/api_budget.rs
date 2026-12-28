@@ -74,7 +74,7 @@ pub(crate) fn augment_status(
             if let Err(error) = fill_runtime_budgets(&mut status.runtime, connection) {
                 eprintln!("API budget 狀態無法載入：{error}");
             }
-            fill_claim_budget_views(&mut status.claims, connection, state_dir);
+            fill_claim_budget_views(&mut status.claims, connection);
         }
         MonitorReply::RuntimeStatus(status) => {
             if let Err(error) = fill_runtime_budgets(status, connection) {
@@ -111,24 +111,14 @@ fn fill_runtime_budgets(
     Ok(())
 }
 
-fn fill_claim_budget_views(
-    claims: &mut [ClaimStatusView],
-    connection: &rusqlite::Connection,
-    state_dir: &Path,
-) {
-    let _ = state_dir;
+fn fill_claim_budget_views(claims: &mut [ClaimStatusView], connection: &rusqlite::Connection) {
     for claim in claims {
         match thala_store::facts::load_cost_view(connection, &claim.claim) {
             Ok(cost) => claim.cost = Some(cost),
             Err(error) => eprintln!("成本視圖無法載入：{error}"),
         }
-        match thala_store::facts::load_derived_view(connection, &claim.claim) {
-            Ok(Some(view)) => {
-                claim.fallback = view.rendered.selection_traces.values().next().cloned()
-            }
-            Ok(None) => {}
-            Err(error) => eprintln!("fallback trace 無法載入：{error}"),
-        }
+        // status 已在同一份 snapshot 驗證並保留 rendered，不必再解碼整筆 view。
+        claim.fallback = claim.rendered.selection_traces.values().next().cloned();
     }
 }
 

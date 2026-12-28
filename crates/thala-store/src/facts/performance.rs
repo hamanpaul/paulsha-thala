@@ -28,10 +28,10 @@ pub fn load_model_performance(conn: &Connection) -> Result<PerformanceSummaryVie
             let persona: String = row.get(2)?;
             let has_result: Option<u64> = row.get(3)?;
             let entry = models
-                .entry((harness.clone(), model.clone()))
-                .or_insert_with(|| ModelPerformanceView {
-                    harness,
-                    model,
+                .entry((harness, model))
+                .or_insert_with_key(|(harness, model)| ModelPerformanceView {
+                    harness: harness.clone(),
+                    model: model.clone(),
                     planner_progress: empty_metric(),
                     builder_progress: empty_metric(),
                     reviewer_progress: empty_metric(),
@@ -58,7 +58,45 @@ pub fn load_model_performance(conn: &Connection) -> Result<PerformanceSummaryVie
         }
     }
     {
-        let mut stmt = tx.prepare("WITH relevant AS (SELECT CASE WHEN e.subject_kind='candidate' THEN e.subject_id ELSE s.source_candidate_id END AS candidate_id,e.producer_kind,e.gate_identity,e.verdict,e.findings_json,e.accepted_seq,j.stage_id,e.evidence_id FROM evidence e LEFT JOIN ship_candidates s ON e.subject_kind='ship_candidate' AND s.ship_candidate_id=e.subject_id JOIN jobs j ON j.job_id=e.origin_job_id AND j.attempt=e.origin_attempt WHERE e.accepted=1 AND e.subject_kind IN ('candidate','ship_candidate')), ranked AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY candidate_id,producer_kind,CASE WHEN producer_kind='gate' THEN gate_identity ELSE stage_id END ORDER BY accepted_seq,evidence_id) AS rn FROM relevant), grouped AS (SELECT candidate_id,SUM(CASE WHEN producer_kind='gate' AND rn=1 THEN 1 ELSE 0 END) gates,SUM(CASE WHEN producer_kind='gate' AND rn=1 AND verdict<>'pass' THEN 1 ELSE 0 END) failed,SUM(CASE WHEN producer_kind='reviewer' AND rn=1 THEN 1 ELSE 0 END) reviews,SUM(CASE WHEN producer_kind='reviewer' AND rn=1 THEN json_array_length(findings_json) ELSE 0 END) findings FROM ranked GROUP BY candidate_id) SELECT j.agent_harness,j.agent_model,COALESCE(g.gates,0),COALESCE(g.failed,0),COALESCE(g.reviews,0),COALESCE(g.findings,0) FROM candidates c JOIN jobs j ON j.job_id=c.accepted_job_id AND j.attempt=c.accepted_attempt LEFT JOIN grouped g ON g.candidate_id=c.candidate_id WHERE c.accepted_seq IS NOT NULL AND j.state<>'ready' AND j.persona='builder'")?;
+        // 依 candidate 和 gate 或審查 stage 取第一筆。排序只攜帶列號，
+        // 選定後才讀取該筆審查的 findings，後續紀錄的 JSON 仍不參與統計。
+        // 兩側 ID 都來自 TEXT 欄位。右側的一元 + 保留值，移除欄位的型別親和性，
+        // 讓 SQLite 能為左側 CASE 的結果建立暫時索引，避免逐一掃描全部統計。
+        let mut stmt = tx.prepare(
+            "WITH relevant AS (
+                SELECT CASE WHEN e.subject_kind='candidate' THEN e.subject_id
+                            ELSE s.source_candidate_id END AS candidate_id,
+                       e.producer_kind, e.gate_identity, e.verdict, e.accepted_seq,
+                       j.stage_id, e.evidence_id, e.rowid AS evidence_row
+                FROM evidence e
+                LEFT JOIN ship_candidates s
+                  ON e.subject_kind='ship_candidate' AND s.ship_candidate_id=e.subject_id
+                JOIN jobs j ON j.job_id=e.origin_job_id AND j.attempt=e.origin_attempt
+                WHERE e.accepted=1 AND e.subject_kind IN ('candidate','ship_candidate')
+             ), ranked AS (
+                SELECT *, ROW_NUMBER() OVER (
+                    PARTITION BY candidate_id, producer_kind,
+                                 CASE WHEN producer_kind='gate' THEN gate_identity ELSE stage_id END
+                    ORDER BY accepted_seq, evidence_id
+                ) AS rn FROM relevant
+             ), grouped AS (
+                SELECT candidate_id,
+                       SUM(CASE WHEN producer_kind='gate' THEN 1 ELSE 0 END) AS gates,
+                       SUM(CASE WHEN producer_kind='gate' AND verdict<>'pass' THEN 1 ELSE 0 END) AS failed,
+                       SUM(CASE WHEN producer_kind='reviewer' THEN 1 ELSE 0 END) AS reviews,
+                       SUM(CASE WHEN producer_kind='reviewer' THEN (
+                           SELECT json_array_length(e.findings_json)
+                           FROM evidence e WHERE e.rowid=ranked.evidence_row
+                       ) ELSE 0 END) AS findings
+                FROM ranked WHERE rn=1 GROUP BY candidate_id
+             )
+             SELECT j.agent_harness, j.agent_model, COALESCE(g.gates,0), COALESCE(g.failed,0),
+                    COALESCE(g.reviews,0), COALESCE(g.findings,0)
+             FROM candidates c
+             JOIN jobs j ON j.job_id=c.accepted_job_id AND j.attempt=c.accepted_attempt
+             LEFT JOIN grouped g ON g.candidate_id=+c.candidate_id
+             WHERE c.accepted_seq IS NOT NULL AND j.state<>'ready' AND j.persona='builder'",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let key = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);

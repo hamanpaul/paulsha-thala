@@ -6,6 +6,8 @@
 
 [案例與執行方式](../testpilot/README.md) 使用 TestPilot Core 1.0.0 的 SDK 2.0。每個案例都會記下這次使用的 git 版本和來源樹。執行檔、資料準備、被量測的操作各有獨立紀錄。要重現測試時間，選 `gate-test`，保留原本的退避等待和逾時。要比較執行時間與記憶體，可先選 `measure-egress-dense`、`measure-egress-evidence` 和 `measure-snapshot-tick`。
 
+要從 TestPilot 原始紀錄產生統計，見[產生效能報告](../testpilot/README.md#產生效能報告)。使用已安裝的 plugin，輸入同一候選版、同一基準和同一份 wheel 的結果。各工作量獨立判定，失敗輪次一併列出。
+
 ## 測試
 
 在兩份乾淨的工作目錄分別執行下列指令。首次含建置，第二次沿用建置結果。讓 Cargo 使用各自的預設 target 目錄，避免舊版 installer 測試使用別次建置的執行檔。

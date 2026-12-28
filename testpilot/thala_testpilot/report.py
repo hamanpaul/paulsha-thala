@@ -1,0 +1,290 @@
+"""從已完成的 TestPilot 報告計算同版、同一工作量的中位數。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+from statistics import median
+
+from .compare import BASE
+from .process import CheckFailed, Run, check
+
+# 欄位名稱、顯示單位、原始值除數與目標倍率。
+FIELDS = {
+    "elapsed_ns": ("全程秒數", 10**9, 100),
+    "ns": ("整批操作秒數", 10**9, 100),
+    "cpu_ns": ("整批 CPU 秒數", 10**9, 100),
+    "tick_ms": ("重讀秒數", 1000, 100),
+    "peak_rss_kib": ("峰值 RSS (KiB)", 1, 50),
+    "total_bytes": ("七檔合計 (bytes)", 1, 10),
+}
+
+
+def positive(value):
+    check(
+        type(value) in (int, float) and value > 0 and math.isfinite(value),
+        "量測數字不正確",
+    )
+    return value
+
+
+def sample_pairs(case, samples, metrics):
+    count = metrics["samples"]
+    check(len(samples) == count and count > 0, "成對量測清單不完整")
+    rows = defaultdict(dict)
+    for row in samples:
+        key = (row["workload"], row["round"], row.get("since"))
+        version = row["version"]
+        check(version not in rows[key], "成對量測輪次重複")
+        rows[key][version] = row
+    modes = {key[0] for key in rows}
+    check(
+        modes == metrics["ratios"].keys() and len(modes) == metrics["workloads"],
+        "工作量清單不一致",
+    )
+    pinned = case == "compare-egress-pinned"
+    if pinned:
+        check(
+            set(rows)
+            == {(m, i, None) for m in ("dense", "evidence") for i in (1, 2, 3)},
+            "同核量測輪次不符",
+        )
+    for (mode, index, _), group in rows.items():
+        check(group.keys() == {"baseline", "candidate"}, "基準與候選版沒有配對")
+        a, b = group["baseline"], group["candidate"]
+        if pinned:
+            check(
+                a["cpu"] == b["cpu"] == metrics["cpus"][index - 1], "同一輪的處理器不符"
+            )
+        check(a.get("iterations") == b.get("iterations"), "重複次數不同")
+        label = f"{case}/{mode}"
+        yield label, "ns", a["ns"], b["ns"]
+        if "peak_rss_kib" in a or "peak_rss_kib" in b:
+            yield label, "peak_rss_kib", a["peak_rss_kib"], b["peak_rss_kib"]
+        if case == "compare-usage-cost":
+            yield label, "cpu_ns", a["cpu_ns"], b["cpu_ns"]
+
+
+def pairs(case: str, folder: Path, metrics: dict, read):
+    if case == "compare-test-inventory":
+        yield case, "elapsed_ns", metrics["baseline_elapsed_ns"], metrics["elapsed_ns"]
+    elif case.startswith("compare-") and "ratios" in metrics:
+        yield from sample_pairs(case, read(folder / "samples.json"), metrics)
+    elif case.startswith("compare-") and "equal_fields" in metrics:
+        check((folder / "pair.json").is_file(), "成對量測資料遺失")
+        pair = read(folder / "pair.json")
+        check(metrics["baseline"] == pair["baseline"], "量測基準不一致")
+        a, b = pair["before"], pair["after"]
+        # 排除編譯成本和執行檔檢查工具自身的記憶體。
+        fields = (
+            ["total_bytes"]
+            if case.startswith("compare-release-")
+            else ["elapsed_ns", "peak_rss_kib"]
+        )
+        if case == "compare-snapshot-tick":
+            fields.append("tick_ms")
+        for field in fields:
+            check(metrics[field] == b[field], "成對量測與案例結果不一致")
+            yield case, field, a[field], b[field]
+
+
+def collect(roots: list[Path], revision: str, tree: str, base: str):
+    attempts = []
+    data = defaultdict(list)
+    files = {}
+    seen = set()
+    wheels = set()
+    case_hashes = {}
+    for root in roots:
+        listing = root / "plugins/thala/reports"
+        dirs = sorted(p.parent for p in listing.glob("*/run.json"))
+        check(bool(dirs), "輸入目錄找不到 thala 的 TestPilot 報告")
+        for directory in dirs:
+            hashes = {}
+
+            def read(
+                path, *, lines=False, plain=False, hashes=hashes, directory=directory
+            ):
+                raw = path.read_bytes()
+                hashes[str(path.relative_to(directory))] = hashlib.sha256(
+                    raw
+                ).hexdigest()
+                if plain:
+                    return raw.decode()
+                return (
+                    [json.loads(s) for s in raw.splitlines()]
+                    if lines
+                    else json.loads(raw)
+                )
+
+            info = read(directory / "run.json")
+            rid = info["run_id"]
+            check(
+                info["plugin_name"] == "thala"
+                and rid == directory.name
+                and rid not in seen,
+                "重複或不符的執行識別",
+            )
+            seen.add(rid)
+            check(
+                info["status"] == "ok" and not info["unfinished_case_ids"],
+                "來源報告尚未完整結束",
+            )
+            p = info["provenance"]
+            check(
+                p["source_fixed"] is True
+                and p["sdk"] == "2.0"
+                and p["core"]["version"] == "1.0.0",
+                "來源有異動或 Core 與 SDK 版本不同",
+            )
+            wheels.add((p["core"]["sha256"], p["plugin"]["sha256"]))
+            entries = read(directory / "results.jsonl", lines=True)
+            check(
+                Counter(x["case_id"] for x in entries)
+                == Counter(info["selected_case_ids"])
+                and entries,
+                "案例清單與實際結果不一致",
+            )
+            check(
+                all(x["result"] == "Pass" for x in entries)
+                == (info["overall"] == "PASS"),
+                "來源報告的總結果不一致",
+            )
+            for x in entries:
+                case = x["case_id"]
+                check(
+                    re.fullmatch("[a-z0-9-]+", case) and case != "report-performance",
+                    "來源案例識別無效",
+                )
+                fingerprint = p["cases"][case]
+                check(
+                    case_hashes.setdefault(case, fingerprint) == fingerprint,
+                    "同名案例定義已改變",
+                )
+                case_dir = directory / "artifacts" / case
+                steps = sorted(f.parent for f in case_dir.glob("*/001.out"))
+                ok = x["result"] == "Pass"
+                check(bool(steps) or not ok, "通過的案例缺少版本紀錄")
+                for folder in steps:
+                    identity = read(folder / "001.out", plain=True).split()
+                    check(
+                        identity == [revision, tree], "報告與目前候選版本或來源樹不符"
+                    )
+                    if not ok:
+                        continue
+                    m = read(folder / "metrics.json")
+                    check(
+                        (m["revision"], m["tree"]) == (revision, tree), "來源版本不一致"
+                    )
+                    if case.startswith("compare-") and "baseline" in m:
+                        check(m["baseline"] == base, "混用了不同的比較基準")
+                    for label, field, old, new in pairs(case, folder, m, read):
+                        data[label, field].append((positive(old), positive(new)))
+                attempts.append(
+                    {
+                        "run": rid,
+                        "case": case,
+                        "passed": ok,
+                        "attempts": x["attempts_used"],
+                        "round": x["round"],
+                        "identified": bool(steps),
+                    }
+                )
+            files[rid] = hashes
+    check(len(wheels) == 1, "同一份比較需要相同的 Core 和 plugin 內容")
+    core, plugin = wheels.pop()
+    return data, {
+        "revision": revision,
+        "tree": tree,
+        "baseline": base,
+        "core_sha256": core,
+        "plugin_sha256": plugin,
+        "files": files,
+        "attempts": attempts,
+    }
+
+
+def render(data, manifest):
+    attempts = manifest["attempts"]
+    failed = sum(not x["passed"] for x in attempts)
+    md = [
+        "# Linux 效能與驗證紀錄",
+        "",
+        f"基準 `{manifest['baseline']}`，候選版 `{manifest['revision']}`，來源樹 `{manifest['tree']}`。",
+        "",
+        f"TestPilot Core 1.0.0，SDK 2.0。共 {len(attempts)} 筆案例結果，其中 {failed} 筆未通過。只取通過的成對量測，兩版各取中位數，再以基準除以候選版。倍率只適用於表列的工作量。",
+        "",
+        "| 案例 | 項目 | 量測組數 | 基準 | 候選版 | 倍率 | 目標 | 達標 |",
+        "|:---|:---|---:|---:|---:|---:|---:|:---|",
+    ]
+    results = []
+    for (case, field), values in sorted(data.items()):
+        label, scale, goal = FIELDS[field]
+        a, b = map(median, zip(*values))
+        ratio = a / b
+        met = ratio >= goal
+        results.append(
+            {
+                "case": case,
+                "field": field,
+                "pairs": len(values),
+                "before": a,
+                "after": b,
+                "ratio": ratio,
+                "goal": goal,
+                "met": met,
+            }
+        )
+        md.append(
+            f"| {case} | {label} | {len(values)} | {a / scale:,.9g} | {b / scale:,.9g} | {ratio:,.2f}× | {goal}× | {'是' if met else '否'} |"
+        )
+    md += [
+        "",
+        "## 各輪結果",
+        "",
+        "| 執行識別 | 案例 | 輪次 | 嘗試次數 | 版本已核對 | 結果 |",
+        "|:---|:---|---:|---:|:---|:---|",
+    ]
+    for x in attempts:
+        md.append(
+            f"| {x['run']} | {x['case']} | {x['round']} | {x['attempts']} | {'是' if x['identified'] else '否'} | {'通過' if x['passed'] else '未通過'} |"
+        )
+    manifest["measurements"] = results
+    return "\n".join(md) + "\n", {
+        "cases": len(attempts),
+        "failed": failed,
+        "measurements": len(results),
+        "goals_met": sum(x["met"] for x in results),
+    }
+
+
+def report(run: Run) -> dict:
+    paths = os.environ.get("THALA_TESTPILOT_REPORTS", "").split(os.pathsep)
+    if not all(paths):
+        raise FileNotFoundError("THALA_TESTPILOT_REPORTS")
+    roots = [Path(x).resolve(strict=True) for x in paths]
+    revision, tree = run.run("git", "rev-parse", "HEAD", "HEAD^{tree}").text().split()
+    base = os.environ.get("THALA_TESTPILOT_BASE", BASE)
+    check(re.fullmatch("[0-9a-f]{40}", base), "比較基準無效")
+    try:
+        data, manifest = collect(roots, revision, tree, base)
+        text, metrics = render(data, manifest)
+    except (
+        KeyError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        IndexError,
+        OverflowError,
+    ) as exc:
+        raise CheckFailed("量測報告格式無效或遺失必要資料") from exc
+    (run.out / "RESULTS.md").write_text(text)
+    (run.out / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    )
+    return {"baseline": base, **metrics}

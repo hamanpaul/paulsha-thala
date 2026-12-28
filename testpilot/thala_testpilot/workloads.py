@@ -20,6 +20,7 @@ from .profiles import profiles
 from .randomized import randomized
 from .raw_usage import raw_usage
 from .release import bundle, inspect_bins, symbol_sizes
+from .report import report
 from .root import root_suite
 from .shadow import shadow
 from .timings import (
@@ -63,6 +64,7 @@ def regressions(run: Run, script: str, *options: str) -> dict:
 
 
 actions = {
+    "report": report,
     "daemon-pair": daemon_pair,
     "raw-usage": raw_usage,
     "usage-cost": usage_cost,

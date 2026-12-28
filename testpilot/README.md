@@ -181,3 +181,18 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 - `compare-startup` 先暖機，再對七種命令各交錯執行兩版 51 次。建置資訊與 release manifest 先各自核對來源樹或執行檔摘要，再比較固定欄位和結束狀態。一般命令和錯誤命令都逐位元組比對輸出。
 - `compare-profiles-code`、`compare-profiles-combined` 與 `compare-profiles-cold` 會以三種設定各建出七個執行檔。每組先核對 CLI、建置資訊及 manifest，再以六個排列各跑兩組外連判定。設定只經由 Cargo 的 `--config` 套用在各自的暫存建置，詳細設定、七檔大小與逐次紀錄在 `profiles.json` 及 `samples.json`。這裡的 `cold` 是調整編譯時的大小最佳化，與清空快取重建的計時分開。
 - 上述各項使用 [meter.c](thala_testpilot/probes/meter.c) 和系統的 `cc`。其中 `ns` 從 fork 前計到 wait4 回收子程序，CPU 秒數與 RSS 只計該子程序。執行命令的外層時間另列於 `commands.jsonl`。
+
+## 產生效能報告
+
+先在欲核對的候選版執行 `bash testpilot/verify.sh`。使用安裝好的同一份 wheel，為每批量測指定新的輸出目錄。在前述安裝與驗證設定的 `tp`、`out` 下執行。
+
+```bash
+results=$(mktemp -d "$out/measurements.XXXXXXXX")
+summary=$(mktemp -d "$out/summary.XXXXXXXX")
+"$tp" --root "$results" run thala --case compare-release-native --case compare-snapshot-tick
+THALA_TESTPILOT_REPORTS="$results" "$tp" --root "$summary" run thala --case report-performance
+```
+
+`THALA_TESTPILOT_REPORTS` 可列出以冒號分隔的多個量測目錄。彙整時指定同一個 checkout 與 `THALA_TESTPILOT_BASE`。報告拒絕來源有異動、不同的 Core 或 plugin、尚未結束、重複輪次和缺少配對的資料。各案例通過與否都會列出。若來源有失敗，仍產生報告並讓報告案例回報失敗。只有通過的成對量測納入倍率。尚未進入步驟就失敗的案例會標示無法核對版本。
+
+在 `plugins/thala/reports/<執行識別>/artifacts/report-performance/run/` 讀取 `RESULTS.md` 與 `manifest.json`。前者分工作量列出兩版中位數、樣本組數與目標，後者保存版本、逐輪結果、讀取檔案的 SHA-256 及計算值。執行檔比較採七檔合計，測試採完整 test gate，tick 的重讀和全程分開。每批操作的時間含該案例設定的重複次數。量測目標未達會在表內標示。

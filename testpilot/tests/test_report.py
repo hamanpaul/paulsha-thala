@@ -1,0 +1,127 @@
+"""驗證彙整時保留失敗紀錄，拒絕不同來源、重複或不對稱的量測。"""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from thala_testpilot.process import CheckFailed
+from thala_testpilot.report import collect, positive, render, sample_pairs
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.dir = self.root / "plugins/thala/reports/example"
+        self.case = "compare-release-native"
+        self.folder = self.dir / "artifacts" / self.case / "run"
+        self.folder.mkdir(parents=True)
+        self.info = {
+            "run_id": "example",
+            "plugin_name": "thala",
+            "status": "ok",
+            "overall": "FAIL",
+            "unfinished_case_ids": [],
+            "selected_case_ids": [self.case, "gate-test"],
+            "provenance": {
+                "core": {"sha256": "a" * 64, "version": "1.0.0"},
+                "plugin": {"sha256": "b" * 64},
+                "sdk": "2.0",
+                "source_fixed": True,
+                "cases": {self.case: "c" * 64, "gate-test": "d" * 64},
+            },
+        }
+        self.rev, self.tree, self.base = ("1" * 40, "2" * 40, "3" * 40)
+        self.save()
+        rows = [
+            {"case_id": name, "result": result, "round": 1, "attempts_used": 1}
+            for name, result in [(self.case, "Pass"), ("gate-test", "Fail")]
+        ]
+        (self.dir / "results.jsonl").write_text(
+            "".join(json.dumps(x) + "\n" for x in rows)
+        )
+        (self.folder / "001.out").write_text(self.rev + "\n" + self.tree + "\n")
+        (self.folder / "metrics.json").write_text(
+            json.dumps(
+                {
+                    "revision": self.rev,
+                    "tree": self.tree,
+                    "baseline": self.base,
+                    "total_bytes": 300,
+                    "equal_fields": 4,
+                }
+            )
+        )
+        (self.folder / "pair.json").write_text(
+            json.dumps(
+                {
+                    "baseline": self.base,
+                    "before": {"total_bytes": 3000},
+                    "after": {"total_bytes": 300},
+                }
+            )
+        )
+
+    def save(self):
+        (self.dir / "run.json").write_text(json.dumps(self.info))
+
+    def read(self, *paths):
+        return collect(list(paths) or [self.root], self.rev, self.tree, self.base)
+
+    def test_failed_round_is_retained_without_polluting_medians(self):
+        data, manifest = self.read()
+        self.assertEqual(len(data), 1)
+        data[self.case, "total_bytes"].extend([(2, 1), (4000, 500)])
+        md, result = render(data, manifest)
+        self.assertEqual(
+            result, {"cases": 2, "failed": 1, "goals_met": 1, "measurements": 1}
+        )
+        self.assertIn("10.00×", md)
+        self.assertIn("gate-test", md)
+        self.assertFalse(manifest["attempts"][-1]["identified"])
+        self.assertIn("results.jsonl", manifest["files"]["example"])
+
+    def test_rejects_duplicate_inputs_and_wrong_tree(self):
+        with self.assertRaises(CheckFailed):
+            self.read(self.root, self.root)
+        with self.assertRaises(CheckFailed):
+            collect([self.root], self.rev, self.rev, self.base)
+        with self.assertRaises(CheckFailed):
+            collect([self.root], self.rev, self.tree, self.rev)
+
+    def test_rejects_unfinished_or_modified_sources(self):
+        self.info["unfinished_case_ids"] = [self.case]
+        self.save()
+        with self.assertRaises(CheckFailed):
+            self.read()
+        self.info["unfinished_case_ids"] = []
+        self.info["provenance"]["source_fixed"] = False
+        self.save()
+        with self.assertRaises(CheckFailed):
+            self.read()
+
+    def test_unpaired_samples_and_invalid_clocks(self):
+        for n in (True, 0, -1, float("inf"), float("nan")):
+            with self.assertRaises(CheckFailed):
+                positive(n)
+        rows = [
+            {"workload": "one", "version": v, "round": 1, "ns": 5}
+            for v in ("baseline", "candidate")
+        ]
+        m = {"samples": 2, "workloads": 1, "ratios": {"one": 1}}
+        self.assertEqual(
+            list(sample_pairs("compare-wait", rows, m)),
+            [("compare-wait/one", "ns", 5, 5)],
+        )
+        with self.assertRaises(CheckFailed):
+            list(sample_pairs("compare-wait", [rows[0], rows[0]], m))
+        rows[-1]["round"] = 2
+        with self.assertRaises(CheckFailed):
+            list(sample_pairs("compare-wait", rows, m))
+
+    def test_missing_pair_is_not_silently_lost(self):
+        (self.folder / "pair.json").unlink()
+        with self.assertRaises(CheckFailed):
+            self.read()

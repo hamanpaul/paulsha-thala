@@ -1290,6 +1290,40 @@ fn evidence_checks_all_result_bindings_before_unrelated_acceptance() {
 }
 
 #[test]
+fn evidence_acceptance_uses_binding_key_even_when_the_result_row_disagrees() {
+    let (connection, facts) = seeded_facts();
+    let mut evidence = facts.evidence[0].clone();
+    evidence.id = EvidenceId::from("evidence-key");
+    insert_origin_result(
+        &connection,
+        &facts,
+        &mut evidence,
+        "key",
+        JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        },
+        Some(0),
+    );
+    thala_store::write::insert_evidence(&connection, &evidence).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TEMP TABLE job_results AS SELECT * FROM main.job_results;
+         UPDATE job_results SET binding_json=replace(binding_json,'evidence-origin-key','absent')
+         WHERE job_id='evidence-origin-key';",
+        )
+        .unwrap();
+    let accept = || thala_store::write::accept_evidence(&connection, &evidence.id);
+    assert!(matches!(
+        accept(),
+        Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    ));
+    connection
+        .execute_batch("DROP TABLE temp.job_results")
+        .unwrap();
+    accept().unwrap();
+}
+
+#[test]
 fn accept_evidence_rejects_failed_origin() {
     let (connection, facts) = seeded_facts();
     let mut evidence = facts.evidence[0].clone();

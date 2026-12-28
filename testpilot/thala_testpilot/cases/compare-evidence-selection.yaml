@@ -1,0 +1,19 @@
+id: compare-evidence-selection
+name: 核對 evidence 驗收與無關 job result 錯誤順序、時間及峰值記憶體
+tools:
+- cargo
+- rustc
+- git
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - evidence_selection
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 64
+    workloads: 6
+    samples: 48

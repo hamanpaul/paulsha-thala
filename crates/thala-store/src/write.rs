@@ -7441,27 +7441,22 @@ fn evidence_origin_results_tx(
     tx: &Transaction<'_>,
     evidence: &Evidence,
 ) -> Result<Vec<(JobResult, ResultAcceptance)>, StoreError> {
-    // 先按原序解碼所有結果，再依 binding 逐筆核對採信狀態。
-    // 非來源 job 的內容不參與驗收，解碼後只需留下查詢鍵。
-    let mut keys = Vec::new();
-    crate::facts::visit_job_results(tx, &evidence.claim, &mut |result| {
-        let seq = result.result_seq;
-        if result.binding.job == evidence.origin {
-            keys.push((result.binding.job.clone(), seq, Some(Box::new(result))));
-        } else {
-            keys.push((result.binding.job, seq, None));
-        }
-    })?;
+    let mut statement = None;
     let mut paired_results = Vec::new();
-    if keys.is_empty() {
-        return Ok(paired_results);
-    }
-    let mut statement = tx.prepare(
-        "SELECT acceptance, mismatch_json FROM job_results WHERE job_id = ?1 AND attempt = ?2 AND result_seq = ?3",
-    )?;
-    for (job, seq, result) in keys {
-        let (acceptance, mismatch): (String, Option<String>) = statement.query_row(
-            params![job.job.as_ref(), job.attempt, sqlite_seq(seq)?],
+    let mut classify = |result: JobResult| -> Result<(), StoreError> {
+        let query = match &mut statement {
+            Some(prepared) => prepared,
+            None => statement.insert(tx.prepare(
+                "SELECT acceptance, mismatch_json FROM job_results WHERE job_id = ?1 AND attempt = ?2 AND result_seq = ?3",
+            )?),
+        };
+        let job = &result.binding.job;
+        let (acceptance, mismatch): (String, Option<String>) = query.query_row(
+            params![
+                job.job.as_ref(),
+                job.attempt,
+                sqlite_seq(result.result_seq)?
+            ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let acceptance = match acceptance.as_str() {
@@ -7479,10 +7474,20 @@ fn evidence_origin_results_tx(
                 )))
             }
         };
-        if let Some(result) = result {
-            paired_results.push((*result, acceptance));
+        if *job == evidence.origin {
+            paired_results.push((result, acceptance));
         }
-    }
+        Ok(())
+    };
+    // 同一交易內逐筆核對 binding 指向的採信狀態。先記下第一個採信錯誤，
+    // 仍解碼剩餘結果，讓後續 job result 的讀取失敗維持原本的優先順序。
+    let mut status = Ok(());
+    crate::facts::visit_job_results(tx, &evidence.claim, &mut |result| {
+        if status.is_ok() {
+            status = classify(result);
+        }
+    })?;
+    status?;
     Ok(paired_results)
 }
 

@@ -18,6 +18,14 @@ impl PemStream {
     /// True when any part of this chunk touches a PEM block. The caller conservatively
     /// redacts the entire retained line, even when BEGIN occurs only in its discarded tail.
     pub(crate) fn observe(&mut self, bytes: &[u8]) -> bool {
+        // 完整標記及長度至少五的前綴都含五個短橫線，較短的未完成前綴必以短橫線結尾。
+        if self.pending.is_empty()
+            && (!self.inside || self.end.is_some())
+            && !bytes.ends_with(b"-")
+            && memchr::memmem::find(bytes, b"-----").is_none()
+        {
+            return self.inside;
+        }
         let mut sensitive = self.inside;
         for &byte in bytes {
             if !self.inside {
@@ -73,7 +81,7 @@ impl PemStream {
 /// Same credential values and token/PEM patterns as thala-ctl m5 watch (plus API key patterns
 /// already used by m5 preflight). Scrub before truncation so a token cannot leak a prefix.
 pub(crate) fn scrub(text: &str, environment: &BTreeMap<String, String>) -> String {
-    scrub_stream(text, environment, &mut None)
+    scrub_stream(text, environment, &BTreeMap::new(), &mut None)
 }
 
 /// Carry PEM state across bounded log lines, including lines discarded by the findings parser.
@@ -81,6 +89,7 @@ pub(crate) fn scrub(text: &str, environment: &BTreeMap<String, String>) -> Strin
 pub(crate) fn scrub_stream(
     text: &str,
     environment: &BTreeMap<String, String>,
+    launch: &BTreeMap<String, String>,
     pem_end: &mut Option<String>,
 ) -> String {
     let mut output = String::new();
@@ -125,7 +134,9 @@ pub(crate) fn scrub_stream(
         "GOOGLE_CLOUD_API_KEY",
         "VERTEX_API_KEY",
     ] {
-        if let Some(value) = environment.get(key).filter(|value| !value.is_empty()) {
+        // job 設定覆蓋同名環境值，包括明確給空字串的情況。
+        let value = launch.get(key).or_else(|| environment.get(key));
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
             text = text.replace(value, "[REDACTED]");
         }
     }

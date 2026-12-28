@@ -178,6 +178,8 @@ cargo test -p thala-store --lib -- evidence_gate_reads selected_evidence_and_can
 cargo test -p thala-store --test write_transitions -- evidence_checks_all plan_adoption_checks_gate
 ```
 
+授權還原後，依序核對相鄰兩個子版本之間的父版本，排除兩端同序號的版本。從還原事件和變更決定各讀一次版本集合。遇到損壞的變更資料時沿用逐版查詢，保留第一個命中就停止的行為。可用 `cargo test -p thala-store --test m5_store_api --test m6_authorization_revisions -- authorization_revisions_only revisions_require` 核對。
+
 Core 每輪都讀取 provider 冷卻期限。只有符合的 pi 模型需從授權清單移除，其他模型用訂閱資料判斷是否可派工。第二次推導等待時還原原有訂閱，保留已收窄的授權。Git 目標、gate 和新授權同時生效時，推導共用一份 claim 資料。子 claim 預演離開合併佇列時，只覆寫就緒檢查所見的佇列位置。可用以下命令核對原始資料、派工、等待和排除原因。比對無關冷卻前後的完整推導時，共用同一個 Git 提交，避免建立時間不同導致目標版本相異。
 
 ```bash

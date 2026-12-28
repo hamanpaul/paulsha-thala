@@ -7362,6 +7362,59 @@ use thala_domain::facts::AuthorizationRevisionSourceKind as Source;
 use thala_testkit::builders::write_expiring_authorization_fixture;
 
 #[test]
+fn authorization_revisions_only_match_strictly_between_child_versions() {
+    let fixture = RevisionFixture::restored("rev-equal-seq");
+    let conn = &fixture.parent.conn;
+    let claim = fixture.claim();
+    let (_, mut parent) = latest_authorization(conn, &claim);
+    let (_, mut child) = latest_authorization(conn, &fixture.child);
+    let insert = |id: &ClaimId, auth: &Authorization, seq: u32| {
+        conn.execute(
+            "INSERT INTO authorization(claim_id, version, content_json, content_digest, created_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id.as_ref(), auth.version, serde_json::to_string(auth).unwrap(), auth.content_digest().to_string(), seq],
+        ).unwrap();
+    };
+
+    // 父 v5 與子 v5 同序，父 v6 與前一筆子版本同序，兩者都不能把新子版本判為自動收窄。
+    // 父 v7、v8 同序且都落在區間內，只有 v8 吻合。父 v9 在最後一個子版本之後。
+    for (version, seq, child_seq) in [
+        (5, 1000, Some(1000)),
+        (6, 1000, Some(1001)),
+        (7, 1002, None),
+        (8, 1002, Some(1003)),
+        (9, 1004, None),
+    ] {
+        parent.version = version;
+        parent.blocked_ask_after_secs = Some(u64::from(version));
+        insert(&claim, &parent, seq);
+        if let Some(child_seq) = child_seq {
+            child = thala_domain::child_claim::rederive_child_authorization(&parent, &child);
+            insert(&fixture.child, &child, child_seq);
+        }
+    }
+    let records = facts::load_authorization_revisions(conn, &fixture.child).unwrap();
+    let sources: Vec<_> = records
+        .iter()
+        .filter(|record| record.seq.0 >= 1000)
+        .map(|record| (record.authorization.version, record.source))
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            (5, Source::Explicit),
+            (5, Source::Parent),
+            (6, Source::Parent),
+            (6, Source::Explicit),
+            (7, Source::Parent),
+            (8, Source::Parent),
+            (7, Source::Automatic),
+            (9, Source::Parent)
+        ]
+    );
+}
+
+#[test]
 fn authorization_revisions_mark_allowance_supplement_and_follow_parent_revision() {
     // 核准另一個子名稱只補父 allowance：父新版本是 Automatic，子清單不變、不取消。
     let fixture = RevisionFixture::restored("rev-approve");

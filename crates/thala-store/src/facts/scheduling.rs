@@ -215,37 +215,48 @@ pub fn load_due_authorization_expiries(
     Ok(due)
 }
 
-/// 該 claim 的全部授權版本（seq、內容、是否由 Core 寫入）；Core 寫入指有 authorization_restored 事件，
+/// 該 claim 的授權版本依 seq、版本號排序。Core 寫入指有 authorization_restored 事件，
 /// 或有 authorization_changed 決定（核准子 claim 時補 allowance）。
 fn load_claim_authorization_versions(
     conn: &Connection,
     claim: &ClaimId,
-) -> Result<Vec<(Seq, bool, thala_domain::authorization::Authorization)>, StoreError> {
-    let mut stmt = conn.prepare(
+) -> Result<Vec<AuthorizationRevisionRecord>, StoreError> {
+    // 還原和變更各取一次版本集合，未指定版本不算命中。
+    // 遇到損壞的決定時保留原先 EXISTS 的停止位置，避免誤報命中之後的解析錯誤。
+    let mut stmt = conn.prepare_cached(
         "SELECT a.created_seq, a.content_json,
-           EXISTS(SELECT 1 FROM scheduling_events e WHERE e.claim_id = a.claim_id
-                    AND e.kind = 'authorization_restored' AND e.authorization_version = a.version)
-           OR EXISTS(SELECT 1 FROM decisions d WHERE d.claim_id = a.claim_id
-                    AND d.kind = 'authorization_changed'
-                    AND json_extract(d.content_json, '$.authorization_changed.version') = a.version)
+           (a.version IN (SELECT e.authorization_version FROM scheduling_events e
+                          WHERE e.claim_id = ?1 AND e.kind = 'authorization_restored')) IS TRUE
+           OR CASE WHEN EXISTS(SELECT 1 FROM decisions WHERE claim_id = ?1
+                               AND kind = 'authorization_changed' AND NOT json_valid(content_json))
+              THEN EXISTS(SELECT 1 FROM decisions d WHERE d.claim_id = a.claim_id
+                           AND d.kind = 'authorization_changed'
+                           AND json_extract(d.content_json, '$.authorization_changed.version') = a.version)
+              ELSE (a.version IN (SELECT json_extract(content_json, '$.authorization_changed.version')
+                                  FROM decisions WHERE claim_id = ?1 AND kind = 'authorization_changed')) IS TRUE
+              END
          FROM authorization a WHERE a.claim_id = ?1 ORDER BY a.created_seq, a.version",
     )?;
-    let rows = stmt.query_map([claim.as_ref()], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, bool>(2)?,
-        ))
-    })?;
+    let mut rows = stmt.query([claim.as_ref()])?;
     let mut versions = Vec::new();
-    for row in rows {
-        let (seq, content, automatic) = row?;
+    while let Some(row) = rows.next()? {
+        let seq: i64 = row.get(0)?;
+        let content = text_column(row, 1)?;
+        let automatic: bool = row.get(2)?;
         let seq = u64::try_from(seq)
             .map(Seq)
             .map_err(|_| StoreError::InvalidData("authorization created_seq 超出範圍".into()))?;
         let authorization = serde_json::from_str(&content)
             .map_err(|e| StoreError::InvalidData(format!("authorization 內容無法解析：{e}")))?;
-        versions.push((seq, automatic, authorization));
+        versions.push(AuthorizationRevisionRecord {
+            seq,
+            source: if automatic {
+                AuthorizationRevisionSourceKind::Automatic
+            } else {
+                AuthorizationRevisionSourceKind::Explicit
+            },
+            authorization,
+        });
     }
     Ok(versions)
 }
@@ -272,50 +283,48 @@ pub fn load_authorization_revisions(
     if !restored {
         return Ok(Vec::new());
     }
-    let own = load_claim_authorization_versions(conn, claim)?;
-    let mut records = Vec::new();
+    let mut records = load_claim_authorization_versions(conn, claim)?;
     let spawn = super::m5::load_spawn_record(conn, claim)?;
-    let parent_versions = match (&spawn, own.first()) {
-        (Some(spawn), Some((first_seq, _, _))) => {
-            load_claim_authorization_versions(conn, &spawn.parent)?
-                .into_iter()
-                .filter(|(seq, automatic, _)| seq > first_seq && !automatic)
-                .collect::<Vec<_>>()
-        }
-        _ => Vec::new(),
+    let (Some(spawn), Some((first, rest))) = (spawn, records.split_first_mut()) else {
+        return Ok(records);
     };
-    for (index, (seq, automatic, authorization)) in own.iter().enumerate() {
-        // 父版本收窄子版本：父版本 seq 介於前一個子版本與本版之間，且內容等於重推結果。
-        let narrowed = index > 0 && {
-            let (previous_seq, _, previous) = &own[index - 1];
-            parent_versions.iter().any(|(parent_seq, _, parent)| {
-                parent_seq > previous_seq && parent_seq < seq && {
-                    let mut derived =
-                        thala_domain::child_claim::rederive_child_authorization(parent, previous);
-                    derived.version = authorization.version;
-                    let mut before = previous.clone();
-                    before.version = authorization.version;
-                    derived == *authorization && derived != before
-                }
-            })
-        };
-        records.push(AuthorizationRevisionRecord {
-            seq: *seq,
-            source: if *automatic || narrowed {
-                AuthorizationRevisionSourceKind::Automatic
-            } else {
-                AuthorizationRevisionSourceKind::Explicit
-            },
-            authorization: authorization.clone(),
-        });
+    let mut parents = load_claim_authorization_versions(conn, &spawn.parent)?;
+    parents.retain_mut(|parent| {
+        if parent.seq <= first.seq || parent.source == AuthorizationRevisionSourceKind::Automatic {
+            return false;
+        }
+        parent.source = AuthorizationRevisionSourceKind::Parent;
+        true
+    });
+
+    // 相鄰子版本之間的開區間互不重疊，每筆父版本只需判斷一次。
+    let mut pending = parents.iter().peekable();
+    let mut previous = first;
+    for current in rest {
+        while let Some(parent) = pending.next_if(|parent| parent.seq < current.seq) {
+            if parent.seq <= previous.seq
+                || current.source == AuthorizationRevisionSourceKind::Automatic
+            {
+                continue;
+            }
+            let mut derived = thala_domain::child_claim::rederive_child_authorization(
+                &parent.authorization,
+                &previous.authorization,
+            );
+            // 只改版號不算收窄。比對時各自對齊前後版本號。
+            derived.version = previous.authorization.version;
+            if derived == previous.authorization {
+                continue;
+            }
+            derived.version = current.authorization.version;
+            if derived == current.authorization {
+                current.source = AuthorizationRevisionSourceKind::Automatic;
+            }
+        }
+        previous = current;
     }
-    for (seq, _, authorization) in parent_versions {
-        records.push(AuthorizationRevisionRecord {
-            seq,
-            source: AuthorizationRevisionSourceKind::Parent,
-            authorization,
-        });
-    }
+    // 同 seq 時，維持子版本在父版本之前，以及各自的版本順序。
+    records.extend(parents);
     records.sort_by_key(|record| record.seq);
     Ok(records)
 }

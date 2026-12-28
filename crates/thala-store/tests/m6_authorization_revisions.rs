@@ -167,3 +167,45 @@ fn skipped_expiry_keeps_list_empty_and_later_restore_does_not_lift_revocation() 
     );
     assert!(cancels(&restored));
 }
+
+#[test]
+fn revisions_require_a_matching_version_and_stop_before_later_broken_json() {
+    let (conn, facts, _) = seeded_m3(2);
+    let id = &facts.claim.id;
+    conn.execute(
+        "INSERT INTO scheduling_events(kind, input_digest, reason, claim_id, detail_json, recorded_unix, recorded_seq)
+         VALUES ('authorization_restored', ?1, 'restore', ?2, '{}', 0, 1)",
+        rusqlite::params!["a".repeat(64), id.as_ref()],
+    )
+    .unwrap();
+    let change = |name: &str, content: &str| {
+        conn.execute(
+            "INSERT INTO decisions(decision_id, claim_id, kind, content_json, created_seq)
+             VALUES (?1, ?2, 'authorization_changed', ?3, 2)",
+            rusqlite::params![name, id.as_ref(), content],
+        )
+        .unwrap();
+    };
+    let revisions = || thala_store::facts::load_authorization_revisions(&conn, id);
+
+    // 還原事件和變更決定都沒有指定版本。
+    change("no-version", "{}");
+    let records = revisions().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].source, Source::Explicit);
+
+    // 沿用 SQLite 將文字與整數版本比較的規則，第一個命中後就停止。
+    change("match", r#"{"authorization_changed":{"version":"01"}}"#);
+    let matched = revisions().unwrap();
+    assert_eq!(matched[0].source, Source::Automatic);
+    change("broken", "{");
+    assert_eq!(revisions().unwrap(), matched);
+
+    // 下一個版本沒有提早命中，仍須回報 JSON 損壞。
+    let v2 = explicit(&facts.authorization, 2, vec![model("a")]);
+    insert_authorization_version(&conn, id, 2, &v2).unwrap();
+    assert!(revisions()
+        .unwrap_err()
+        .to_string()
+        .contains("malformed JSON"));
+}

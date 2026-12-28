@@ -1,6 +1,38 @@
-pub(crate) fn first_by_key<'a, T, K: Ord + 'a>(
+use std::borrow::Borrow;
+use std::collections::HashSet;
+use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
+use std::marker::PhantomData;
+
+// 以欄位作為查詢鍵，只保存原始列的參照。所有呼叫端的欄位選擇函式均不捕捉資料。
+struct Row<'a, T, F, K> {
+    value: &'a T,
+    key: F,
+    marker: PhantomData<&'a K>,
+}
+
+impl<T, F: Fn(&T) -> &K, K> Borrow<K> for Row<'_, T, F, K> {
+    fn borrow(&self) -> &K {
+        (self.key)(self.value)
+    }
+}
+
+impl<T, F: Fn(&T) -> &K, K: Hash> Hash for Row<'_, T, F, K> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.key)(self.value).hash(state);
+    }
+}
+
+impl<T, F: Fn(&T) -> &K, K: Eq> PartialEq for Row<'_, T, F, K> {
+    fn eq(&self, other: &Self) -> bool {
+        (self.key)(self.value) == (other.key)(other.value)
+    }
+}
+
+impl<T, F: Fn(&T) -> &K, K: Eq> Eq for Row<'_, T, F, K> {}
+
+pub(crate) fn first_by_key<'a, T, K: Ord + Hash + 'a>(
     rows: &'a [T],
-    key: impl Fn(&T) -> &K,
+    key: impl Fn(&T) -> &K + Copy,
 ) -> impl FnMut(&K) -> Option<&'a T> {
     // 每張表先直接查找。僅在反覆查大表時建立索引，以免少量查詢多配置記憶體。
     let mut next = 0;
@@ -18,13 +50,45 @@ pub(crate) fn first_by_key<'a, T, K: Ord + 'a>(
             direct = direct.saturating_sub(1);
             return rows.iter().find(|row| key(row) == id);
         }
-        let ordered = index.get_or_insert_with(|| {
-            let mut ordered: Vec<_> = rows.iter().collect();
-            // 穩定排序後取第一筆，維持原本重複鍵的選擇順序。
-            ordered.sort_by(|a, b| key(a).cmp(key(b)));
-            ordered
+        let first = index.get_or_insert_with(|| {
+            let mut first = HashSet::with_capacity_and_hasher(
+                rows.len(),
+                BuildHasherDefault::<DefaultHasher>::default(),
+            );
+            // 只按鍵讀取。相同鍵保留原順序的第一筆，不依索引排列輸出。
+            for row in rows {
+                first.insert(Row {
+                    value: row,
+                    key,
+                    marker: PhantomData,
+                });
+            }
+            first
         });
-        let i = ordered.partition_point(|row| key(row) < id);
-        ordered.get(i).copied().filter(|row| key(row) == id)
+        first.get(id).map(|row| row.value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+    struct Key(usize);
+
+    impl Hash for Key {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            state.write_u8(0);
+        }
+    }
+
+    #[test]
+    fn collisions_preserve_first_row_and_missing_keys() {
+        let rows: Vec<_> = (0..80).map(|i| (Key(i % 40), i)).collect();
+        let mut find = first_by_key(&rows, |row| &row.0);
+        for id in (0..=40).rev().chain(0..=40) {
+            let key = Key(id);
+            assert_eq!(find(&key), rows.iter().find(|row| row.0 == key));
+        }
     }
 }

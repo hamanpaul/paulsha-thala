@@ -1301,53 +1301,50 @@ pub fn visit_job_result_acceptances(
 }
 
 pub fn load_budgets(connection: &Connection, claim: &ClaimId) -> Result<Vec<Budget>, StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT budget_id, scope, claim_id, preparation_id, round_no, provider, limit_units FROM budgets WHERE claim_id = ?1 OR scope = 'api' ORDER BY budget_id",
     )?;
-    let rows = statement.query_map([claim.as_ref()], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, Option<u32>>(4)?,
-            row.get::<_, Option<String>>(5)?,
-            row.get::<_, i64>(6)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let row = row?;
-        let scope: BudgetScope = decode_quoted(&row.1)?;
-        let owner = match row.1.as_str() {
-            "preparation" => BudgetOwner::Preparation(thala_domain::ids::PreparationId::from(
-                required(row.3, "preparation owner")?,
-            )),
-            "claim" => BudgetOwner::Claim(ClaimId::from(required(row.2, "claim owner")?)),
-            "round" => BudgetOwner::Round {
-                claim: ClaimId::from(required(row.2, "round claim owner")?),
-                round: required(row.4, "round owner number")?,
-            },
-            "api" => BudgetOwner::Api {
-                provider: required(row.5, "api provider")?,
-            },
-            value => {
-                return Err(StoreError::InvalidData(format!(
-                    "未知 budget scope：{value}"
-                )))
-            }
-        };
-        Budget::new(
-            BudgetId::from(row.0),
-            scope,
-            owner,
-            Units(
-                u64::try_from(row.6)
-                    .map_err(|_| StoreError::InvalidData("budget limit 為負值".into()))?,
-            ),
-        )
-        .map_err(|error| StoreError::InvalidData(error.to_string()))
-    })
-    .collect()
+    let rows = statement.query_and_then([claim.as_ref()], budget_row)?;
+    rows.collect()
+}
+
+fn budget_row(row: &Row<'_>) -> Result<Budget, StoreError> {
+    let id: String = row.get(0)?;
+    let scope_name = text_column(row, 1)?;
+    let claim: Option<String> = row.get(2)?;
+    let preparation: Option<String> = row.get(3)?;
+    let round = row.get(4)?;
+    let provider = row.get(5)?;
+    let limit: i64 = row.get(6)?;
+    let scope: BudgetScope = decode_quoted(&scope_name)?;
+    let owner = match scope_name.as_ref() {
+        "preparation" => BudgetOwner::Preparation(thala_domain::ids::PreparationId::from(
+            required(preparation, "preparation owner")?,
+        )),
+        "claim" => BudgetOwner::Claim(ClaimId::from(required(claim, "claim owner")?)),
+        "round" => BudgetOwner::Round {
+            claim: ClaimId::from(required(claim, "round claim owner")?),
+            round: required(round, "round owner number")?,
+        },
+        "api" => BudgetOwner::Api {
+            provider: required(provider, "api provider")?,
+        },
+        value => {
+            return Err(StoreError::InvalidData(format!(
+                "未知 budget scope：{value}"
+            )))
+        }
+    };
+    Budget::new(
+        BudgetId::from(id),
+        scope,
+        owner,
+        Units(
+            u64::try_from(limit)
+                .map_err(|_| StoreError::InvalidData("budget limit 為負值".into()))?,
+        ),
+    )
+    .map_err(|error| StoreError::InvalidData(error.to_string()))
 }
 
 pub fn load_ledger(

@@ -187,6 +187,8 @@ cargo test -p thala-domain --lib -- live_tip_and_revised queued_child_checks m5_
 
 循環賽依 candidate 配對核對已接受的審查，第一個缺漏之後的有效比較仍計入進度。淘汰賽在第一個缺漏停止，保留輪空順序。相同排序鍵仍取最後一筆可用的 evidence。沿 candidate 來源查找時，同一 ID 以輸入的第一筆為準，遇到循環停止。相同 stage 的違規結果共用最後失敗紀錄，逐筆判斷重試。
 
+讀取子 claim 及其後代的 budget 與帳本時，依 claim 和 budget 順序每批最多查詢 256 個編號。所有 budget 都先解碼，包括不列入子樹的 API 項目，再按原順序讀取帳本。用 `cargo test -p thala-store --lib subtree_budgets_keep` 比對跨批次順序、同序號分錄與欄位錯誤。
+
 budget 試算借用既有紀錄，按照序號套用飽和加減。若會改變餘額的紀錄出現逆序，才將這些紀錄連同待驗證的金額一起穩定排序。同序號時沿用輸入順序，待驗證的紀錄排最後。派送時若無本 stage 的當前 Ready job，就直接使用原本的帳本。可執行 `cargo test -p thala-domain --lib budget` 核對相同序號、金額上限、綁定順序、子 claim 結算及重複預留的情形。
 
 啟動或取代 job 時，沿用原帳本查詢和排序，每筆都先解碼，再保留相關預留。核對新分錄時，按同一順序累計餘額並檢查結算。寫入後再次讀取，才能看到同一筆交易內的變更。完整帳本查詢仍回傳全部分錄。用 `cargo test -p thala-store --test dispatch --test runtime_facts` 核對寫入、損壞欄位與錯誤順序。

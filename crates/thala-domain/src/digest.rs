@@ -43,6 +43,8 @@ impl<'de> Deserialize<'de> for Digest {
 }
 
 impl Digest {
+    const HEX: &'static [u8; 16] = b"0123456789abcdef";
+
     pub fn of<T: Serialize + ?Sized>(value: &T) -> Self {
         Self::of_canonical_bytes(&canonical_json(value))
     }
@@ -70,19 +72,27 @@ impl Digest {
 
     /// 直接解析資料庫或 JSON 使用的 64 個小寫十六進位字元。
     pub fn from_lower_hex(value: &str) -> Option<Self> {
-        fn digit(byte: u8) -> Option<u8> {
-            match byte {
-                b'0'..=b'9' => Some(byte - b'0'),
-                b'a'..=b'f' => Some(byte - b'a' + 10),
-                _ => None,
+        // 每個十六進位字元對應 0..=15。其他輸入標為 0xff，任一字元不符就拒絕整筆。
+        const DIGITS: [u8; 256] = {
+            let mut digits = [0xff; 256];
+            let mut i = 0;
+            while i < 16 {
+                digits[Digest::HEX[i] as usize] = i as u8;
+                i += 1;
             }
-        }
+            digits
+        };
         if value.len() != 64 {
             return None;
         }
         let mut bytes = [0; 32];
         for (out, pair) in bytes.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
-            *out = digit(pair[0])? << 4 | digit(pair[1])?;
+            let hi = DIGITS[usize::from(pair[0])];
+            let lo = DIGITS[usize::from(pair[1])];
+            if hi | lo == 0xff {
+                return None;
+            }
+            *out = hi << 4 | lo;
         }
         Some(Self(bytes))
     }
@@ -93,7 +103,18 @@ impl Digest {
     }
 
     fn encode<'a>(&self, buffer: &'a mut [u8; 64]) -> &'a str {
-        hex::encode_to_slice(self.0, buffer).expect("32 位元組正好編成 64 個十六進位字元");
+        const PAIRS: [[u8; 2]; 256] = {
+            let mut pairs = [[0; 2]; 256];
+            let mut i = 0;
+            while i < pairs.len() {
+                pairs[i] = [Digest::HEX[i >> 4], Digest::HEX[i & 0x0f]];
+                i += 1;
+            }
+            pairs
+        };
+        for (&byte, pair) in self.0.iter().zip(buffer.chunks_exact_mut(2)) {
+            pair.copy_from_slice(&PAIRS[usize::from(byte)]);
+        }
         std::str::from_utf8(buffer).expect("十六進位字元均為 ASCII")
     }
 }
@@ -146,6 +167,23 @@ mod tests {
             let mut text = "0".repeat(64 - bad.len());
             text.push_str(bad);
             assert_eq!(Digest::from_lower_hex(&text), None);
+        }
+    }
+
+    #[test]
+    fn lowercase_hex_checks_both_digits_at_every_position() {
+        let mut input = [b'0'; 64];
+        for position in 0..input.len() {
+            for byte in 0..=127 {
+                input[position] = byte;
+                let parsed = Digest::from_lower_hex(std::str::from_utf8(&input).unwrap());
+                if byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) {
+                    assert_eq!(parsed.unwrap().to_string().as_bytes(), &input);
+                } else {
+                    assert_eq!(parsed, None);
+                }
+            }
+            input[position] = b'0';
         }
     }
 

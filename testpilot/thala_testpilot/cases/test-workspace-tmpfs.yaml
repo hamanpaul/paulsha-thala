@@ -1,0 +1,21 @@
+id: test-workspace-tmpfs
+name: 僅將 TMPDIR 指向 tmpfs，執行測試 gate 並逐一核對實際清單
+tools:
+- bash
+- cargo
+- python3
+- findmnt
+steps:
+- id: run
+  command:
+  - tmpfs
+  - workspace
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    gates: 1
+    passed: 1

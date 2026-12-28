@@ -922,30 +922,27 @@ fn status_after_watermark(
         _ => return MonitorReply::Error(MonitorError::Malformed),
     };
     after_watermark();
-    let claims = if let Some(claim) = requested_claim {
-        match load_view(connection, claim) {
-            Ok(Some(view)) => vec![view],
-            Ok(None) => return MonitorReply::Error(MonitorError::NotFound),
-            Err(error) => return view_error(claim, error),
-        }
-    } else {
-        let claims = match status_view_claims(connection) {
-            Ok(claims) => claims,
-            Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-        };
-        let mut views = Vec::with_capacity(claims.len());
-        for claim in claims {
-            match load_view(connection, &claim) {
-                Ok(Some(view)) => views.push(view),
-                Ok(None) => {}
-                Err(error) if is_corrupt_view(&error) => {}
+    let all;
+    let claims = match requested_claim {
+        Some(claim) => std::slice::from_ref(claim),
+        None => {
+            all = match status_view_claims(connection) {
+                Ok(claims) => claims,
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            }
+            };
+            &all
         }
-        views
     };
+    // 每次只保留一份完整的 view。清單略過損壞的資料，指定 claim 則回報原錯誤。
     let mut claim_statuses = Vec::with_capacity(claims.len());
-    for view in claims {
+    for claim in claims {
+        let view = match load_view(connection, claim) {
+            Ok(Some(view)) => view,
+            Ok(None) if requested_claim.is_none() => continue,
+            Ok(None) => return MonitorReply::Error(MonitorError::NotFound),
+            Err(error) if requested_claim.is_none() && is_corrupt_view(&error) => continue,
+            Err(error) => return view_error(claim, error),
+        };
         match claim_status(connection, view, current_seq) {
             Ok(status) => claim_statuses.push(status),
             Err(_) => return MonitorReply::Error(MonitorError::Malformed),
@@ -967,24 +964,20 @@ fn claim_status(
     view: thala_domain::projection::DerivedViewRecord,
     current_seq: u64,
 ) -> Result<ClaimStatusView, thala_store::connection::StoreError> {
-    let jobs = facts::load_jobs(connection, &view.claim)?;
-    let running_jobs = jobs
-        .iter()
-        .filter(|job| matches!(job.state, JobState::Launched(_)))
-        .map(|job| job.r#ref.clone())
-        .collect();
-    let pending_launch = jobs
-        .iter()
-        .filter(|job| matches!(job.state, JobState::Ready) && job.current)
-        .map(|job| job.r#ref.clone())
-        .collect();
+    let mut running_jobs = Vec::new();
+    let mut pending_launch = Vec::new();
+    facts::visit_jobs(connection, &view.claim, &mut |job| match job.state {
+        JobState::Launched(_) => running_jobs.push(job.r#ref),
+        JobState::Ready if job.current => pending_launch.push(job.r#ref),
+        _ => {}
+    })?;
     let launch_refusals = facts::load_launch_refusals(connection, &view.claim)?;
-    let pending_answers =
-        u32::try_from(facts::load_pending_answer_requests(connection, &view.claim)?.len())
-            .map_err(|_| {
-                thala_store::connection::StoreError::InvalidData("回答要求數量超出範圍".into())
-            })?;
-    let mut outcomes = connection.prepare(
+    let pending_answers = u32::try_from(facts::count_pending_answer_requests(
+        connection,
+        &view.claim,
+    )?)
+    .map_err(|_| thala_store::connection::StoreError::InvalidData("回答要求數量超出範圍".into()))?;
+    let mut outcomes = connection.prepare_cached(
         "SELECT outcome FROM answer_requests WHERE claim_id = ?1 AND outcome IS NOT NULL
          ORDER BY requested_seq DESC, request_id DESC",
     )?;
@@ -993,11 +986,12 @@ fn claim_status(
         .collect::<Result<Vec<_>, _>>()?;
     let lane = facts::load_claim_lane(connection, &view.claim)?;
     let (kind, payload, closure_unix): (Option<String>, Option<String>, Option<u64>) = connection
-        .query_row(
+        .prepare_cached(
             "SELECT closure_kind, closure_json, closure_unix FROM claims WHERE claim_id = ?1",
-            [view.claim.as_ref()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        )?
+        .query_row([view.claim.as_ref()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()?
         .unwrap_or((None, None, None));
     let closure = match (kind.as_deref(), payload.as_deref()) {
@@ -1567,6 +1561,38 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected
         );
+    }
+
+    #[test]
+    fn status_validates_pending_answers_even_when_only_the_count_is_requested() {
+        let (_root, db, claim, _) = fixture();
+        let insert = |seq: i64, answer: &str| {
+            db.execute(
+                "INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq)
+                 VALUES (?1, ?2, ?3, ?4, 'main_agent_cli', ?5)",
+                rusqlite::params![
+                    format!("request-{seq}"),
+                    claim.as_ref(),
+                    serde_json::to_string(&Question::FinalApproval(ShipCandidateId::from("ship"))).unwrap(),
+                    answer,
+                    seq,
+                ],
+            ).unwrap();
+        };
+        let answer = serde_json::to_string(&AnswerRecord::Approve).unwrap();
+        insert(1, &answer);
+        insert(2, &answer);
+        let MonitorReply::Status(status) = super::status(&db, Some(&claim)) else {
+            panic!("status 查詢失敗");
+        };
+        assert_eq!(status.claims[0].pending_answers, 2);
+        insert(3, "{");
+        for target in [None, Some(&claim)] {
+            assert_eq!(
+                super::status(&db, target),
+                MonitorReply::Error(super::MonitorError::Malformed)
+            );
+        }
     }
 
     #[test]

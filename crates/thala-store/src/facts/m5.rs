@@ -359,11 +359,8 @@ pub fn load_claim_lane(
     claim: &ClaimId,
 ) -> Result<Option<String>, StoreError> {
     Ok(connection
-        .query_row(
-            "SELECT lane_id FROM claim_lanes WHERE claim_id = ?1",
-            [claim.as_ref()],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT lane_id FROM claim_lanes WHERE claim_id = ?1")?
+        .query_row([claim.as_ref()], |row| row.get(0))
         .optional()?)
 }
 

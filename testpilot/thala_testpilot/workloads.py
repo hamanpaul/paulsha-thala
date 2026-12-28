@@ -18,7 +18,7 @@ from .evidence import evidence
 from .files import files, skill_directory
 from .footprint import memory
 from .gate_findings import gate_findings, gate_streams
-from .inventory import summary
+from .inventory import inventory, summary
 from .measure import egress, measure, snapshot
 from .models import model_queries
 from .monitor import connection_memory, events, monitor_input, status, subscriptions
@@ -95,6 +95,7 @@ def regressions(run: Run, script: str, *options: str) -> dict:
 actions = {
     "model-queries": model_queries,
     "report": report,
+    "workspace-inventory": lambda run: inventory(run)[1],
     "report-inputs": report_inputs,
     "daemon-pair": daemon_pair,
     "order-pair": order_pair,

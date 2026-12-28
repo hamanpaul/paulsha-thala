@@ -172,6 +172,17 @@ def support(ctx: Run, name: str):
         )
     if name in ("trial_usage", "digest_text", "claim_definitions"):
         return (PROBES / "cpu.rs").read_text()
+    if name == "provider_history":
+        facts = (ctx.root / "crates/thala-store/src/facts.rs").read_text()
+        body = "thala_store::facts::load_judgment_provider_ids(c)"
+        if "pub fn load_judgment_provider_ids(" not in facts:
+            body = "Ok(load_judgment_provider_calls(c)?.into_iter().map(|call|call.provider_id).collect())"
+        return (
+            (PROBES / "cpu.rs").read_text()
+            + "fn ids(c:&Connection)->Result<BTreeSet<String>,StoreError>{"
+            + body
+            + "}"
+        )
     if name == "prior_jobs":
         return ""
     check(name == "restart_report", "未知的報表比對")
@@ -301,6 +312,23 @@ def report_inputs(run: Run, name: str) -> dict:
                 ("wide", 1024, 3),
             ]
         )
+    elif name == "provider_history":
+        checks = 19 * 14 + (13 + 7) * 3
+        sizes = []
+        _, ctx, tool = tools[0]
+        for n, providers, width, repeat in [
+            (0, 1, 12, 1200),
+            (8, 2, 12, 500),
+            (4096, 2, 12, 6),
+            (65536, 2, 12, 1),
+            (8192, 8192, 12, 2),
+            (2048, 2, 8192, 1),
+        ]:
+            key = f"{n}-{providers}-{width}"
+            path = run.work / (key + ".sqlite")
+            ctx.run(tool, "seed", path, str(n), str(providers), str(width))
+            for mode in ("ids", "records", "usage", "month", "border"):
+                sizes.append((f"{mode}-{key}", (mode, path, str(repeat))))
     elif name == "trial_usage":
         checks = 4000
         sizes = (
@@ -373,6 +401,7 @@ def report_inputs(run: Run, name: str) -> dict:
                     ("ns", "cpu_ns")
                     if name
                     in (
+                        "provider_history",
                         "trial_usage",
                         "job_inputs",
                         "digest_text",

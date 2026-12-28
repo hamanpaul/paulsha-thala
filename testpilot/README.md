@@ -242,6 +242,7 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 | `compare-model-evidence`、`compare-model-performance` | 取出兩版的模型查詢，比對 8,192 組 evidence 與 4,096 組統計的結果、順序與錯誤，含 752 組錯誤。再以九種資料分布交錯執行 120 次計時。 |
 | `compare-usage-cost` | 比較十二組用量、單價與預留順序。240 次計時逐次核對總金額、估計與缺價筆數。記下經過時間 `ns` 和執行緒 CPU 時間 `cpu_ns`。 |
 | `compare-raw-usage` | 以固定種子比較 3,072 組建置及審查紀錄，含七種錯誤。另對七種資料量各跑九輪，包含 30 萬行進度、8 MiB 單行及連續兩個長結果。 |
+| `compare-provider-history` | 核對 326 組 provider 清單、完整呼叫、時間與費用邊界和錯誤。另以不同筆數、模型名稱長度、月初和最近一小時等條件交錯量測 30 組。 |
 | `compare-provider-throttle` | 取出兩版限流函式，核對 65,536 組成功事件、429、冷卻與時鐘邊界。另計時五種事件數與順序。 |
 | `compare-connection-names` | 取出兩版 TCP 與 UDP 名稱關聯函式，核對 16,384 組借用與移交資料的結果，再以執行緒 CPU 時鐘比較十一組輸入。 |
 | `compare-process-start` | 用 `strace -y` 記錄 201 次程序查詢的檔名和描述元，確認候選版省去額外的 statx。兩版限定相同 CPU 各執行十輪，每輪 160,000 次查詢。 |

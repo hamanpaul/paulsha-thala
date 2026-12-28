@@ -2508,6 +2508,58 @@ fn missing_quality() -> thala_domain::evidence::QualityCaptureKind {
 /// F-RQ5 的 store 替代情境：同 DB 三份 reviewer evidence 各一列，重複 evidence_id 拒絕。
 /// 真 Core 的 harvest／重放／非 reviewer 分支由 daemon 的 F-RQ5 fixture 負責。
 #[test]
+fn provider_usage_rechecks_independent_windows_after_writes_and_schema_changes() {
+    let c = Connection::open_in_memory().unwrap();
+    // 1970-02-01 00:00 UTC。前一小時跨月，attempt 0 只計費。
+    const MONTH: u64 = 31 * 86_400_000;
+    c.execute_batch(
+        "CREATE TABLE judgment_provider_calls(provider_id, started_unix_ms, attempt, cost_micros);
+         INSERT INTO judgment_provider_calls VALUES
+           ('a', 2674799999, 1, 64), ('a', 2674800000, 1, 32), ('a', 2678399999, 1, 16),
+           ('a', 2678400000, 0, 8), ('b', 2678400000, 1, 4);",
+    )
+    .unwrap();
+    let usage = |time| facts::judgment_provider_usage(&c, "a", time);
+    assert_eq!(usage(MONTH).unwrap(), (2, 8));
+    assert_eq!(usage(MONTH + 1).unwrap(), (1, 8));
+    c.execute(
+        "INSERT INTO judgment_provider_calls VALUES ('a', ?1, 1, 2)",
+        [MONTH + 1],
+    )
+    .unwrap();
+    assert_eq!(usage(MONTH + 1).unwrap(), (2, 10));
+    assert_eq!(usage(MONTH + 3_600_002).unwrap(), (0, 10));
+    c.execute_batch("CREATE TEMP TABLE judgment_provider_calls AS SELECT * FROM main.judgment_provider_calls WHERE 0").unwrap();
+    assert_eq!(usage(MONTH).unwrap(), (0, 0));
+    c.execute_batch("DROP TABLE temp.judgment_provider_calls")
+        .unwrap();
+    assert_eq!(usage(MONTH).unwrap(), (3, 10));
+    c.execute(
+        "INSERT INTO judgment_provider_calls VALUES ('a', ?1, 1, 1.25)",
+        [MONTH],
+    )
+    .unwrap();
+    assert!(matches!(usage(MONTH),
+        Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(1, name, rusqlite::types::Type::Real)))
+        if name=="(SELECT coalesce(sum(cost_micros), 0) FROM judgment_provider_calls WHERE provider_id = ?1 AND started_unix_ms >= ?3)"
+    ));
+    c.execute(
+        "DELETE FROM judgment_provider_calls WHERE cost_micros=1.25",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO judgment_provider_calls VALUES ('a', ?1, 1, ?2)",
+        params![MONTH, i64::MAX],
+    )
+    .unwrap();
+    assert!(matches!(
+        usage(MONTH),
+        Err(thala_store::connection::StoreError::Sqlite(_))
+    ));
+}
+
+#[test]
 fn r23_three_reviewer_evidence_have_unique_quality_rows() {
     let conn = common::seeded();
     for (round, id) in [(1, "rq5-round-1"), (2, "rq5-round-2"), (3, "rq5-round-3")] {

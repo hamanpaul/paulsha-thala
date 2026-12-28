@@ -4843,13 +4843,16 @@ pub fn judgment_provider_usage(
 ) -> Result<(u32, u64), StoreError> {
     let hour_ago = i64::try_from(now_unix_ms.saturating_sub(3_600_000)).unwrap_or(i64::MAX);
     let month_start = i64::try_from(utc_month_start_ms(now_unix_ms)).unwrap_or(i64::MAX);
-    let (calls, cost): (i64, i64) = connection.query_row(
+    // SQLite 的型別錯誤會附上欄名，保留原查詢文字。重用陳述式，每次仍讀取兩個時間區間。
+    let mut statement = connection.prepare_cached(
         "SELECT
            (SELECT count(*) FROM judgment_provider_calls WHERE provider_id = ?1 AND attempt >= 1 AND started_unix_ms >= ?2),
            (SELECT coalesce(sum(cost_micros), 0) FROM judgment_provider_calls WHERE provider_id = ?1 AND started_unix_ms >= ?3)",
-        params![provider_id, hour_ago, month_start],
-        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let (calls, cost): (i64, i64) = statement
+        .query_row(params![provider_id, hour_ago, month_start], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
     Ok((
         u32::try_from(calls).unwrap_or(u32::MAX),
         u64::try_from(cost).unwrap_or(0),

@@ -1035,6 +1035,23 @@ pub fn store_derived_doctor_entries(
     };
     // 告警按第一次出現的順序存放。索引只留位置，雜湊相同時仍比對整筆內容。
     use std::hash::{BuildHasher, RandomState};
+    fn push_unique<T: Eq>(
+        entries: &mut Vec<T>,
+        positions: &mut hashbrown::HashTable<usize>,
+        entry: T,
+        hash: impl Fn(&T) -> u64,
+    ) {
+        positions
+            .entry(
+                hash(&entry),
+                |&i| entries[i] == entry,
+                |&i| hash(&entries[i]),
+            )
+            .or_insert_with(|| {
+                entries.push(entry);
+                entries.len() - 1
+            });
+    }
     let hasher = RandomState::new();
     let hash = |entry: &DoctorEntry| {
         hasher.hash_one((
@@ -1046,18 +1063,7 @@ pub fn store_derived_doctor_entries(
     };
     let mut entries = Vec::new();
     let mut positions = hashbrown::HashTable::<usize>::new();
-    let mut push = |entry: DoctorEntry| {
-        positions
-            .entry(
-                hash(&entry),
-                |&i| entries[i] == entry,
-                |&i| hash(&entries[i]),
-            )
-            .or_insert_with(|| {
-                entries.push(entry);
-                entries.len() - 1
-            });
-    };
+    let mut push = |entry: DoctorEntry| push_unique(&mut entries, &mut positions, entry, hash);
 
     if let Ok(probes) = thala_store::facts::load_isolation_probes(connection) {
         // 每個檢查點只能寫一次。同輪已讀取全部探針，依 job 首次出現的順序判定。
@@ -1152,7 +1158,7 @@ pub fn store_derived_doctor_entries(
     }
     // 完成整批解碼才查詢 claim。任一列解碼失敗仍保留前面的 worktree 摘要。
     let digests = worktree_jobs.len();
-    let mut seen = None;
+    let mut seen = hashbrown::HashTable::<usize>::new();
     let result = thala_store::facts::visit_interventions(connection, &mut |record| {
         if record.source != InterventionSourceKind::DetectedByWitness {
             return;
@@ -1172,11 +1178,14 @@ pub fn store_derived_doctor_entries(
             job: JobId::from(job),
             attempt,
         };
-        let index =
-            seen.get_or_insert_with(|| worktree_jobs.iter().cloned().collect::<BTreeSet<_>>());
-        if index.insert(job.clone()) {
-            worktree_jobs.push(job);
+        // 摘要已按 job 去重，確實要合併第一筆介入時才索引它們。
+        let job_hash = |job: &JobRef| hasher.hash_one(job);
+        if seen.is_empty() {
+            for (i, existing) in worktree_jobs.iter().enumerate() {
+                seen.insert_unique(job_hash(existing), i, |&j| job_hash(&worktree_jobs[j]));
+            }
         }
+        push_unique(&mut worktree_jobs, &mut seen, job, job_hash);
     });
     drop(seen);
     if result.is_err() {

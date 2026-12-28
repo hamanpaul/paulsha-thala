@@ -92,10 +92,7 @@ fn x8_monitor_queries_never_call_forge() {
     let mut daemon = common::daemon::spawn_daemon(&runtime, &config)
         .expect("start daemon with configured forge worker");
     assert!(
-        // fake gh 建立檔案時仍可能尚未寫入第一筆呼叫紀錄。
-        common::poll_until(Duration::from_secs(10), || log
-            .metadata()
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)),
+        common::poll_until(Duration::from_secs(10), || log.is_file()),
         "scheduled forge worker did not reach fake gh: {}",
         common::daemon::core_restart_diagnostic(&mut daemon, &runtime)
     );

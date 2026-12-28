@@ -66,15 +66,34 @@ fn run() -> io::Result<()> {
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "scenario requires responses")
         })?;
-    // 先組好一整筆記錄，縮短建立檔案到寫入之間的空檔。
     let line = format!("{invocation}\n");
-    let mut log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)?;
-    log.write_all(line.as_bytes())?;
+    append_invocation(Path::new(&log_path), line.as_bytes(), index == 0)?;
     print_response(response);
     Ok(())
+}
+
+fn append_invocation(path: &Path, line: &[u8], first: bool) -> io::Result<()> {
+    // 監控端在檔案出現時就會讀取。先寫好首筆再連結，避免覆蓋其他程序的記錄。
+    if first && !path.exists() {
+        let pending = path.with_file_name(format!(".thala-fake-gh-{}", std::process::id()));
+        if pending != path {
+            if let Ok(mut file) = fs::File::create_new(&pending) {
+                let written = file.write_all(line);
+                drop(file);
+                let linked = written.and_then(|_| fs::hard_link(&pending, path));
+                let _ = fs::remove_file(pending);
+                if linked.is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    // 已有記錄或檔案系統不支援硬連結時，沿用附加寫入。
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(line)
 }
 
 fn invocation_count(log_path: &Path) -> io::Result<usize> {
@@ -154,6 +173,25 @@ mod tests {
             super::invocation_count(&log).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn first_invocation_preserves_existing_records_and_unrelated_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("calls");
+        let pending = directory
+            .path()
+            .join(format!(".thala-fake-gh-{}", std::process::id()));
+        super::append_invocation(&log, b"1\n", true).unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"1\n");
+        assert!(!pending.exists());
+        super::append_invocation(&log, b"2\n", true).unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"1\n2\n");
+        std::fs::remove_file(&log).unwrap();
+        std::fs::write(&pending, b"other").unwrap();
+        super::append_invocation(&log, b"3\n", true).unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"3\n");
+        assert_eq!(std::fs::read(&pending).unwrap(), b"other");
     }
 
     #[test]

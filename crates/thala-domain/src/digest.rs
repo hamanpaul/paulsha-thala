@@ -43,6 +43,8 @@ impl<'de> Deserialize<'de> for Digest {
 }
 
 impl Digest {
+    const HEX: &'static [u8; 16] = b"0123456789abcdef";
+
     pub fn of<T: Serialize + ?Sized>(value: &T) -> Self {
         Self::of_canonical_bytes(&canonical_json(value))
     }
@@ -70,12 +72,12 @@ impl Digest {
 
     /// 直接解析資料庫或 JSON 使用的 64 個小寫十六進位字元。
     pub fn from_lower_hex(value: &str) -> Option<Self> {
-        // 每個半位元組只能是 0..=15，其他輸入用高位標記，任一字元不符就拒絕整筆。
+        // 每個十六進位字元對應 0..=15。其他輸入標為 0xff，任一字元不符就拒絕整筆。
         const DIGITS: [u8; 256] = {
             let mut digits = [0xff; 256];
             let mut i = 0;
             while i < 16 {
-                digits[b"0123456789abcdef"[i] as usize] = i as u8;
+                digits[Digest::HEX[i] as usize] = i as u8;
                 i += 1;
             }
             digits
@@ -101,7 +103,10 @@ impl Digest {
     }
 
     fn encode<'a>(&self, buffer: &'a mut [u8; 64]) -> &'a str {
-        hex::encode_to_slice(self.0, buffer).expect("32 位元組正好編成 64 個十六進位字元");
+        for (&byte, pair) in self.0.iter().zip(buffer.chunks_exact_mut(2)) {
+            pair[0] = Self::HEX[usize::from(byte >> 4)];
+            pair[1] = Self::HEX[usize::from(byte & 0x0f)];
+        }
         std::str::from_utf8(buffer).expect("十六進位字元均為 ASCII")
     }
 }

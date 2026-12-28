@@ -3,7 +3,6 @@
 use crate::agent::DiscoveryRecord;
 use crate::authorization::{AgentModel, Authorization, IndependenceRequirement};
 use crate::budget::Budget;
-use crate::candidate::CandidateOrigin;
 use crate::digest::Digest;
 use crate::evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict};
 use crate::facts::ClaimFacts;
@@ -183,10 +182,18 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
             }
         }
         WorkflowKind::MultiProducerIntegrate => {
+            let mut has_candidate = next_step::candidate_stage_lookup(
+                &facts.jobs,
+                facts.candidates.iter().filter(|candidate| {
+                    candidate.accepted.is_some() && candidate.spec_version == facts.spec.version
+                }),
+            );
             let done = workflow
                 .producers
                 .iter()
-                .filter(|producer| producer_complete(&producer.name, producer.output, facts))
+                .filter(|producer| {
+                    producer_complete(&producer.name, producer.output, facts, &mut has_candidate)
+                })
                 .count();
             WorkflowProgress::Producers {
                 done,
@@ -1034,29 +1041,20 @@ fn producer_complete(
     name: &str,
     output: crate::workflow::ProducerOutput,
     facts: &ClaimFacts,
+    has_candidate: &mut impl FnMut(&crate::ids::StageId) -> bool,
 ) -> bool {
-    let Some(stage) = facts.plan.as_ref().and_then(|plan| {
-        plan.stages
-            .iter()
-            .find(|stage| stage.id == crate::ids::StageId::from(name))
-    }) else {
+    let Some(stage) = facts
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.stages.iter().find(|stage| stage.id.0 == name))
+    else {
         return false;
     };
     match output {
         crate::workflow::ProducerOutput::Plan => {
             stage.outputs.contains(&crate::plan::StageOutput::Plan)
         }
-        crate::workflow::ProducerOutput::Candidate => facts.candidates.iter().any(|candidate| {
-            candidate.accepted.is_some()
-                && candidate.spec_version == facts.spec.version
-                && facts.jobs.iter().any(|job| {
-                    job.stage == stage.id
-                        && matches!(
-                            &candidate.lineage.origin,
-                            CandidateOrigin::JobOutput(origin) if origin == &job.r#ref
-                        )
-                })
-        }),
+        crate::workflow::ProducerOutput::Candidate => has_candidate(&stage.id),
         crate::workflow::ProducerOutput::Review => {
             if !stage.outputs.iter().any(|output| {
                 matches!(
@@ -1298,6 +1296,42 @@ mod wp5_projection_tests {
             ship_blocker_label(&crate::ship_candidate::ShipBlocker::SelectionMissing),
             Some("尚無 candidate 選擇")
         );
+    }
+
+    #[test]
+    fn producer_progress_requires_an_accepted_candidate_of_the_current_spec_and_attempt() {
+        let encoded = serde_json::to_value(
+            ClaimFactsBuilder::development_m2()
+                .accepted_candidate("tree", "T0")
+                .build(),
+        )
+        .unwrap();
+        let mut facts: ClaimFacts = serde_json::from_value(encoded).unwrap();
+        facts.workflow.kind = WorkflowKind::MultiProducerIntegrate;
+        facts
+            .workflow
+            .producers
+            .retain(|role| role.output == crate::workflow::ProducerOutput::Candidate);
+        let count = |facts: &ClaimFacts| workflow_progress(&facts.workflow, facts);
+        let empty = WorkflowProgress::Producers { done: 0, total: 1 };
+        assert_eq!(
+            count(&facts),
+            WorkflowProgress::Producers { done: 1, total: 1 }
+        );
+        let mut unaccepted = facts.candidates[0].clone();
+        unaccepted.accepted = None;
+        facts.candidates[0].spec_version += 1;
+        facts.candidates.push(unaccepted);
+        assert_eq!(count(&facts), empty);
+        facts.candidates[0].spec_version = facts.spec.version;
+        facts
+            .jobs
+            .iter_mut()
+            .find(|job| job.stage.0 == "build")
+            .unwrap()
+            .r#ref
+            .attempt += 1;
+        assert_eq!(count(&facts), empty);
     }
 
     #[test]

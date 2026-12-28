@@ -3836,6 +3836,22 @@ fn find_producers_with_trace(
     trace
 }
 
+pub(crate) fn candidate_stage_lookup<'a>(
+    jobs: &'a [Job],
+    candidates: impl Iterator<Item = &'a Candidate> + Clone + 'a,
+) -> impl FnMut(&StageId) -> bool + 'a {
+    let origins = candidates.filter_map(|candidate| match &candidate.lineage.origin {
+        CandidateOrigin::JobOutput(origin) => Some(origin),
+        _ => None,
+    });
+    let mut has_output = id_lookup(origins, jobs.len());
+    // 同一個 job 與 attempt 可以屬於多個 stage。逐一核對該 stage 的所有 job。
+    move |stage| {
+        jobs.iter()
+            .any(|job| &job.stage == stage && has_output(&job.r#ref))
+    }
+}
+
 fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>, Vec<Diagnostic>)> {
     match (&facts.workflow.kind, &facts.workflow.params) {
         (
@@ -3847,62 +3863,30 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
         ) => {
             let candidates =
                 candidates_current_for_facts(facts, &agent_model_contract_violation_jobs(facts));
-            let generator_roles = facts
+            let mut complete = candidate_stage_lookup(&facts.jobs, candidates.iter().copied());
+            let missing = facts
                 .workflow
                 .producers
                 .iter()
                 .filter(|role| role.output == crate::workflow::ProducerOutput::Candidate)
                 .flat_map(|role| crate::plan::producer_stage_ids(&facts.workflow, &role.name))
                 .filter_map(|id| plan.stages.iter().find(|stage| stage.id == id))
-                .collect::<Vec<_>>();
-            let complete_roles = generator_roles
-                .iter()
-                .filter(|role| {
-                    candidates.iter().any(|candidate| {
-                        let CandidateOrigin::JobOutput(origin) = &candidate.lineage.origin else {
-                            return false;
-                        };
-                        facts
-                            .jobs
-                            .iter()
-                            .any(|job| &job.r#ref == origin && job.stage == role.id)
-                    })
-                })
-                .count();
-            if candidates.len() < usize::from(*generators) || complete_roles < generator_roles.len()
-            {
-                if let Some(role) = generator_roles.iter().find(|role| {
-                    !candidates.iter().any(|candidate| {
-                        let CandidateOrigin::JobOutput(origin) = &candidate.lineage.origin else {
-                            return false;
-                        };
-                        facts
-                            .jobs
-                            .iter()
-                            .any(|job| &job.r#ref == origin && job.stage == role.id)
-                    })
-                }) {
-                    let stage = plan.stages.iter().find(|stage| stage.id == role.id);
-                    return Some((
-                        vec![Producer::Stage {
-                            stage: role.id.clone(),
-                            input: stage
-                                .and_then(|stage| stage.inputs.first())
-                                .cloned()
-                                .unwrap_or(StageInput::Spec),
-                            reason: stage
-                                .map(|stage| {
-                                    stage_reason_for_facts(
-                                        facts,
-                                        &reconcile_from_facts(facts),
-                                        &stage.id,
-                                    )
-                                })
-                                .unwrap_or(ProduceReason::Initial),
-                        }],
-                        Vec::new(),
-                    ));
-                }
+                .find(|stage| !complete(&stage.id));
+            if let Some(stage) = missing {
+                return Some((
+                    vec![Producer::Stage {
+                        stage: stage.id.clone(),
+                        input: stage.inputs.first().cloned().unwrap_or(StageInput::Spec),
+                        reason: stage_reason_for_facts(
+                            facts,
+                            &reconcile_from_facts(facts),
+                            &stage.id,
+                        ),
+                    }],
+                    Vec::new(),
+                ));
+            }
+            if candidates.len() < usize::from(*generators) {
                 if let Some(stage) = builder_stage(plan) {
                     return Some((
                         vec![Producer::Stage {
@@ -3923,21 +3907,19 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                 .spec
                 .acceptance_criteria
                 .iter()
-                .map(|criterion| criterion.id.clone())
+                .map(|criterion| &criterion.id)
                 .collect::<BTreeSet<_>>();
-            let mapped = selection
-                .criteria
-                .iter()
-                .filter(|criterion| spec_ids.contains(*criterion))
-                .cloned()
-                .collect::<BTreeSet<_>>();
-            let diagnostics = selection
-                .criteria
-                .iter()
-                .filter(|criterion| !spec_ids.contains(*criterion))
-                .cloned()
-                .map(|criterion| Diagnostic::SelectionCriterionUnmapped { criterion })
-                .collect::<Vec<_>>();
+            let mut mapped = BTreeSet::new();
+            let mut diagnostics = Vec::new();
+            for criterion in &selection.criteria {
+                if spec_ids.contains(criterion) {
+                    mapped.insert(criterion.clone());
+                } else {
+                    diagnostics.push(Diagnostic::SelectionCriterionUnmapped {
+                        criterion: criterion.clone(),
+                    });
+                }
+            }
             if selected_current_candidate(facts, &candidates).is_some() {
                 return Some((Vec::new(), diagnostics));
             }
@@ -6861,12 +6843,12 @@ pub(crate) fn successful_closing_operations<'a>(
     operations
 }
 
-// 單筆查詢與短清單直接比對，重複查詢才為同一批 candidate 編號排序。
-fn candidate_id_lookup<'a>(
-    ids: impl Iterator<Item = &'a CandidateId> + Clone + 'a,
-    candidates: usize,
-) -> impl FnMut(&CandidateId) -> bool + 'a {
-    let short = candidates <= 16 || ids.size_hint().1.is_some_and(|n| n <= 16);
+// 單筆查詢與短清單直接比對，重複查詢才將同一批編號排序。
+fn id_lookup<'a, T: Ord + 'a>(
+    ids: impl Iterator<Item = &'a T> + Clone + 'a,
+    queries: usize,
+) -> impl FnMut(&T) -> bool + 'a {
+    let short = queries <= 16 || ids.size_hint().1.is_some_and(|n| n <= 16);
     let mut first = true;
     let mut index = None;
     move |id| {
@@ -6886,7 +6868,7 @@ fn candidate_id_lookup<'a>(
 }
 
 fn candidates_without_ref(facts: &ClaimFacts) -> impl Iterator<Item = &Candidate> {
-    let mut live = candidate_id_lookup(
+    let mut live = id_lookup(
         facts
             .candidate_refs
             .iter()
@@ -6936,7 +6918,7 @@ fn candidate_ref_producers(
         Producer::Git(GitOperationIntent::CreateCandidateRef { candidate, .. }) => Some(candidate),
         _ => None,
     });
-    let mut requested = candidate_id_lookup(operations.chain(requests), facts.candidates.len());
+    let mut requested = id_lookup(operations.chain(requests), facts.candidates.len());
     let mut candidates = candidates_without_ref(facts)
         .filter(|candidate| !requested(&candidate.id))
         .collect::<Vec<_>>();
@@ -14321,6 +14303,59 @@ mod wp5_domain_rule_tests {
             "incomplete sequence set must use M1 order: {:?}; diagnostics={diagnostics:?}",
             evaluation.verdict
         );
+    }
+
+    #[test]
+    fn generate_select_matches_every_stage_of_the_same_attempt_in_producer_order() {
+        let mut facts = workflow_facts(
+            WorkflowKind::GenerateSelect,
+            KindParams::GenerateSelect {
+                generators: 3,
+                selection: crate::workflow::SelectionContract {
+                    selector: "review".into(),
+                    criteria: Vec::new(),
+                },
+            },
+            1,
+        );
+        let plan = facts.plan.as_mut().unwrap();
+        let build = plan
+            .stages
+            .iter()
+            .find(|stage| stage.id.0 == "build")
+            .unwrap()
+            .clone();
+        for name in ["build-3", "build-2"] {
+            let mut stage = build.clone();
+            stage.id = StageId::from(name);
+            plan.stages.push(stage);
+        }
+        let mut other = facts
+            .jobs
+            .iter()
+            .find(|job| job.stage == build.id)
+            .unwrap()
+            .clone();
+        other.stage = StageId::from("build-2");
+        let mut retry = other.clone();
+        retry.r#ref.attempt += 1;
+        // 讓同一案例也走到重複查詢的排序路徑。
+        facts.jobs.extend(vec![retry; 17]);
+        facts
+            .candidates
+            .extend(vec![facts.candidates[0].clone(); 17]);
+        let missing = |facts: &ClaimFacts| {
+            let (producers, diagnostics) =
+                workflow_producers(facts, facts.plan.as_ref().unwrap()).unwrap();
+            assert!(diagnostics.is_empty());
+            let [Producer::Stage { stage, .. }] = producers.as_slice() else {
+                panic!("應只派出第一個缺少 candidate 的 stage");
+            };
+            stage.clone()
+        };
+        assert_eq!(missing(&facts), StageId::from("build-2"));
+        facts.jobs.push(other);
+        assert_eq!(missing(&facts), StageId::from("build-3"));
     }
 
     #[test]

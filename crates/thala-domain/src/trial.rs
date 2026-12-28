@@ -566,9 +566,9 @@ fn during_allowed_proxy(at: u64, proxy: &JudgmentProxyEventRecord, slack_ms: u64
 
 // 依起點排序後，保留截至每一筆最晚的終點。包含、交疊、亂序的時窗都只須搜尋一次。
 #[derive(Default)]
-struct ProxyWindows(Vec<(u64, u64)>);
+struct EventWindows(Vec<(u64, u64)>);
 
-impl ProxyWindows {
+impl EventWindows {
     fn push(&mut self, window: (u64, u64)) {
         if let Some(last) = self.0.last_mut() {
             if within(window.0, *last) {
@@ -598,10 +598,10 @@ impl ProxyWindows {
 /// 位址依原字串比對。只有 DNS 查詢名和代理目標忽略 ASCII 大小寫。
 #[derive(Default)]
 pub struct JudgmentProxyFacts {
-    upstreams: BTreeMap<String, ProxyWindows>,
-    queries: BTreeMap<String, ProxyWindows>,
+    upstreams: BTreeMap<String, EventWindows>,
+    queries: BTreeMap<String, EventWindows>,
     remotes: BTreeSet<String>,
-    dns_samples: ProxyWindows,
+    dns_samples: EventWindows,
 }
 
 impl<T: std::borrow::Borrow<JudgmentProxyEventRecord>> FromIterator<T> for JudgmentProxyFacts {
@@ -964,6 +964,37 @@ impl JudgmentProxyFacts {
             .filter(|event| within(event.observed_unix_ms, window))
             .peekable();
         let no_events = events.peek().is_none();
+        // 少量事件或 job 直接比對。前幾個時窗就能歸屬的事件不必為其餘 job 建索引。
+        let cut = if host_events.len() < 16 || job_windows.len() < 16 {
+            job_windows.len()
+        } else {
+            8
+        };
+        let (first, rest) = job_windows.split_at(cut);
+        let mut times = None;
+        let mut in_job = |at| {
+            if first
+                .iter()
+                .any(|&(_, start, end)| within(at, (start, end)))
+            {
+                return true;
+            }
+            if rest.is_empty() {
+                return false;
+            }
+            times
+                .get_or_insert_with(|| {
+                    let mut indexed = EventWindows::default();
+                    for &(_, start, end) in rest {
+                        if start <= end {
+                            indexed.push((start, end));
+                        }
+                    }
+                    indexed.index();
+                    indexed
+                })
+                .contains(at)
+        };
         let mut bypass_addrs = Distinct::default();
         let mut bypass_hosts = Distinct::default();
         let mut remote_addrs = Distinct::default();
@@ -980,11 +1011,7 @@ impl JudgmentProxyFacts {
             if daemon_allowed(event) {
                 continue;
             }
-            if !service_owned(event)
-                && job_windows
-                    .iter()
-                    .any(|(_, start, end)| within(event.observed_unix_ms, (*start, *end)))
-            {
+            if !service_owned(event) && in_job(event.observed_unix_ms) {
                 continue;
             }
             remote_addrs.push(&event.remote_addr);
@@ -1327,6 +1354,57 @@ mod tests {
             EgressVerdict::NoHostEvidence,
             "時窗外事件不算"
         );
+    }
+
+    #[test]
+    fn container_events_match_inclusive_job_windows_and_keep_service_ownership() {
+        let mut windows = (0..128)
+            .rev()
+            .map(|n| (job("j"), n * 5, n * 5 + 2))
+            .collect::<Vec<_>>();
+        windows.extend([
+            (job("empty"), 701, 700),
+            (job("one"), 722, 722),
+            (job("outer"), 67, 108),
+            (job("inner"), 70, 72),
+            (job("max"), u64::MAX, u64::MAX),
+        ]);
+        let events = [799, 788, 785, 771, 770, u64::MAX, u64::MAX - 1]
+            .into_iter()
+            .chain(0..750)
+            .map(|at| host(at, "local", &at.to_string(), None))
+            .collect::<Vec<_>>();
+        for count in [0, 1, 15, 16, 17, 32, windows.len()] {
+            let jobs = &windows[..count];
+            let expected = events
+                .iter()
+                .filter(|event| {
+                    let at = event.observed_unix_ms;
+                    at % 7 != 0
+                        && (at % 11 == 0 || !jobs.iter().any(|&(_, lo, hi)| lo <= at && at <= hi))
+                })
+                .map(|event| event.remote_addr.clone())
+                .collect();
+            let actual = JudgmentProxyFacts::default().container_verdict(
+                (0, u64::MAX),
+                &events,
+                &[],
+                &BTreeSet::new(),
+                23_013,
+                jobs,
+                |event| event.observed_unix_ms % 7 == 0,
+                |event| event.observed_unix_ms % 11 == 0,
+            );
+            assert_eq!(
+                actual,
+                vec![EgressVerdict::Violation {
+                    job: None,
+                    remote_addrs: expected,
+                    hosts: Vec::new(),
+                }],
+                "{count}"
+            );
+        }
     }
 
     #[test]

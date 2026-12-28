@@ -1554,6 +1554,83 @@ fn m5_mut9_rollup_only_balanced_ranges_without_active_freeze() {
 // ---- F-RSV4、F-PAR5、F-PAR10、F-QUE4 ----
 
 #[test]
+fn reservation_audit_counts_each_ledger_entry_once_for_a_shared_id() {
+    let conn = common::seeded();
+    par_job(&conn, "claim-2", "job-2", 2, 3);
+    conn.execute_batch(
+        "INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, seq)
+           VALUES ('e1','b-1','res-1','reserve',10,10),
+                  ('e2','b-1','res-1','release',3,11),
+                  ('e3','b-1','res-2','reserve',5,12);
+         INSERT INTO subscription_reservations
+           (job_id,attempt,subscription,slot,quota_pct,ledger_reservation_id,reserved_seq)
+           VALUES ('job-1',1,'z',0,10,'res-1',7), ('job-2',1,'a',1,10,'res-1',8);",
+    )
+    .unwrap();
+    for reverse in [false, true] {
+        conn.pragma_update(None, "reverse_unordered_selects", reverse)
+            .unwrap();
+        let first: String = conn.query_row(
+            "SELECT subscription FROM subscription_reservations WHERE ledger_reservation_id='res-1'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        let audit = facts::load_reservation_audit(&conn, 100).unwrap();
+        assert_eq!(audit.len(), 2);
+        let subscription = audit.iter().find(|view| view.scope == first).unwrap();
+        assert_eq!(subscription.reserved_total, 10);
+        assert_eq!(subscription.released_total, 3);
+        let claim = audit.iter().find(|view| view.scope == "claim").unwrap();
+        assert_eq!(claim.reserved_total, 5);
+    }
+}
+
+#[test]
+fn reservation_audit_counts_overlaps_but_not_touching_or_empty_intervals() {
+    let conn = common::seeded();
+    conn.execute(
+        "INSERT INTO budget_ledger(entry_id,budget_id,reservation_id,kind,amount,seq)
+         VALUES ('e1','b-1','res-1','reserve',10,10)",
+        [],
+    )
+    .unwrap();
+    par_job(&conn, "claim-1", "first", 1, 3);
+    par_job(&conn, "claim-1", "next", 3, 7);
+    par_job(&conn, "claim-2", "empty", 4, 4);
+    par_job(&conn, "claim-2", "reversed", 5, 1);
+    let peak = || facts::load_reservation_audit(&conn, 100).unwrap()[0].slots_peak;
+    assert_eq!(peak(), 1);
+    par_job(&conn, "claim-2", "overlap", 2, 5);
+    assert_eq!(peak(), 2);
+}
+
+#[test]
+fn reservation_audit_reports_the_same_subscription_column_for_invalid_types() {
+    let conn = common::seeded();
+    conn.execute_batch(
+        "INSERT INTO budget_ledger(entry_id,budget_id,reservation_id,kind,amount,seq)
+           VALUES ('e1','b-1','res-1','reserve',10,10);
+         INSERT INTO subscription_reservations
+           (job_id,attempt,subscription,slot,quota_pct,ledger_reservation_id,reserved_seq)
+           VALUES ('job-1',1,x'80',0,10,'res-1',7);",
+    )
+    .unwrap();
+    let error = facts::load_reservation_audit(&conn, 100).unwrap_err();
+    let StoreError::Sqlite(rusqlite::Error::InvalidColumnType(
+        6,
+        name,
+        rusqlite::types::Type::Blob,
+    )) = error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        name,
+        "(SELECT s.subscription FROM subscription_reservations s WHERE s.ledger_reservation_id = l.reservation_id)"
+    );
+}
+
+#[test]
 fn s12a_reservation_audit_no_double_settle_across_restart() {
     let conn = common::seeded();
     let entry = |id: &str, kind: &str, amount: i64, key: Option<&str>, seq: i64| {

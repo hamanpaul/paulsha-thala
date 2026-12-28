@@ -1,0 +1,19 @@
+id: compare-runtime-history
+name: 比對安裝前後的 runtime instance 變更、時間、錯誤順序與峰值記憶體
+tools:
+- cargo
+- rustc
+- git
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - runtime_history
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 192
+    workloads: 10
+    samples: 80

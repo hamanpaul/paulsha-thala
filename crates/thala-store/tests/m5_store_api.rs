@@ -5789,6 +5789,59 @@ mod m5_report_facts {
     }
 
     #[test]
+    fn runtime_restarts_cross_installation_and_validate_every_column() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_instances(runtime_instance_id, source, epoch, created_unix, created_seq);
+             INSERT INTO runtime_instances VALUES
+                ('c','boot_epoch','third',15,5),('a','injected','first',11,3),
+                ('b','injected','second',12,5),('','injected','last',16,6);",
+        ).unwrap();
+        for seq in [0, 3, 4, 5, 6, 7] {
+            let all = facts::load_runtime_instances(&db).unwrap();
+            let expected = all
+                .windows(2)
+                .filter(|pair| pair[1].1 > Seq(seq))
+                .map(|pair| {
+                    (
+                        pair[0].0.runtime_instance_id.clone(),
+                        pair[1].0.runtime_instance_id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut actual = Vec::new();
+            facts::visit_runtime_restarts(&db, Seq(seq), &mut |a, b| {
+                actual.push((a.to_owned(), b.to_owned()))
+            })
+            .unwrap();
+            assert_eq!(expected, actual);
+        }
+        for data in [
+            "x'ff','injected','e',17,9",
+            "'d','invalid','e',17,9",
+            "'d','boot_epoch',x'ff',17,9",
+            "'d','injected',cast(x'ff' as text),17,9",
+            "'d','injected','e',-1,9",
+            "'d','injected','e',17,-1",
+            "'d','invalid','e',-1,'bad'",
+            "'d','invalid',NULL,-1,9",
+        ] {
+            db.execute_batch(&format!(
+                "SAVEPOINT invalid; INSERT INTO runtime_instances VALUES ({data})"
+            ))
+            .unwrap();
+            let expected = facts::load_runtime_instances(&db).unwrap_err();
+            let actual = facts::visit_runtime_restarts(&db, Seq(u64::MAX), &mut |_, _| {
+                panic!("安裝前不計重啟")
+            })
+            .unwrap_err();
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            db.execute_batch("ROLLBACK TO invalid; RELEASE invalid")
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn runtime_instances_list_every_instance_change_in_creation_order() {
         use thala_domain::job::RuntimeInstanceSource;
 

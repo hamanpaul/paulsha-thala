@@ -1991,33 +1991,66 @@ pub fn load_runtime_instance(
 pub fn load_runtime_instances(
     connection: &Connection,
 ) -> Result<Vec<(RuntimeInstanceRecord, Seq)>, StoreError> {
+    let mut instances = Vec::new();
+    visit_runtime_instances(connection, &mut |id, source, epoch, created_unix, seq| {
+        instances.push((
+            RuntimeInstanceRecord {
+                runtime_instance_id: id.to_owned(),
+                source,
+                epoch: epoch.to_owned(),
+                created_unix,
+            },
+            seq,
+        ));
+    })?;
+    Ok(instances)
+}
+
+/// 依建立順序交付相鄰的 runtime instance。後一筆必須晚於安裝，前一筆可以跨過安裝點。
+pub fn visit_runtime_restarts(
+    connection: &Connection,
+    installed_seq: Seq,
+    visit: &mut dyn FnMut(&str, &str),
+) -> Result<(), StoreError> {
+    let mut previous: Option<String> = None;
+    visit_runtime_instances(connection, &mut |id, _, _, _, seq| {
+        if let Some(before) = &mut previous {
+            if seq > installed_seq {
+                visit(before.as_str(), id);
+            }
+            id.clone_into(before);
+        } else {
+            previous = Some(id.to_owned());
+        }
+    })
+}
+
+fn visit_runtime_instances(
+    connection: &Connection,
+    visit: &mut dyn FnMut(&str, RuntimeInstanceSource, &str, u64, Seq),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT runtime_instance_id, source, epoch, created_unix, created_seq
          FROM runtime_instances ORDER BY created_seq, runtime_instance_id",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (runtime_instance_id, source, epoch, created_unix, created_seq) = row?;
-        Ok((
-            RuntimeInstanceRecord {
-                runtime_instance_id,
-                source: decode_quoted(&source)?,
-                epoch,
-                created_unix: u64::try_from(created_unix)
-                    .map_err(|_| StoreError::InvalidData("runtime instance 時間為負值".into()))?,
-            },
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        // 即使呼叫端只用識別碼，仍按原順序核對五個欄位及其內容。
+        let id = text_column(row, 0)?;
+        let source = text_column(row, 1)?;
+        let epoch = text_column(row, 2)?;
+        let created_unix: i64 = row.get(3)?;
+        let created_seq = row.get(4)?;
+        visit(
+            &id,
+            decode_quoted(&source)?,
+            &epoch,
+            u64::try_from(created_unix)
+                .map_err(|_| StoreError::InvalidData("runtime instance 時間為負值".into()))?,
             seq(created_seq)?,
-        ))
-    })
-    .collect()
+        );
+    }
+    Ok(())
 }
 
 /// Load Core's persisted monitor projection for one claim.

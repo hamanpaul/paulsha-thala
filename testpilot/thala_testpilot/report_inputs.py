@@ -129,6 +129,25 @@ def support(ctx: Run, name: str):
         return "mod appendix {\n" + appendix + "\n" + render + "\n}"
     if name == "subtree_budgets":
         return subtree(ctx)
+    if name == "runtime_history":
+        facts = (ctx.root / "crates/thala-store/src/facts.rs").read_text()
+        body = "thala_store::facts::visit_runtime_restarts(c,seq,send)"
+        if "pub fn visit_runtime_restarts(" not in facts:
+            body = """
+            let all=thala_store::facts::load_runtime_instances(c)?;
+            for pair in all.windows(2).filter(|p|p[1].1>seq){
+                send(&pair[0].0.runtime_instance_id,&pair[1].0.runtime_instance_id);
+            }
+            Ok(())
+            """
+        return (
+            (PROBES / "cpu.rs").read_text()
+            + """
+            fn visit(c:&Connection, seq:Seq, send:&mut dyn FnMut(&str,&str))->Result<(),StoreError>{
+        """
+            + body
+            + "}"
+        )
     if name == "dispatch_inputs":
         m3 = (ctx.root / "crates/thala-store/tests/common/m3.rs").read_text()
         return (
@@ -184,7 +203,12 @@ def support(ctx: Run, name: str):
         parts = extract(
             x, r"^struct Launch \{.*?^struct StageJobs \{.*?^\}$", "重啟狀態"
         )
-        parts += functions(x, "record_job restart_lost_jobs")
+        streaming = "fn count_restart_losses" in x
+        parts += functions(
+            x,
+            "record_job "
+            + ("count_restart_losses" if streaming else "restart_lost_jobs"),
+        )
         parts += """
         type Collected=BTreeMap<(ClaimId,StageId),StageJobs>;
         fn push(data:&mut Collected,job:Job){record_job(data,job);}
@@ -192,8 +216,19 @@ def support(ctx: Run, name: str):
             thala_store::facts::visit_jobs(c,id,&mut|j|push(data,j)).unwrap();
         }
         fn count(data:&Collected,exits:&BTreeMap<JobRef,String>,rs:&[(String,String)])->u32{
-            restart_lost_jobs(data,exits,rs.iter().map(|(a,b)|(a.as_str(),b.as_str())))
-        }"""
+        """
+        if streaming:
+            parts += """
+                let mut lost = 0;
+                let mut count = count_restart_losses(data,exits,&mut lost);
+                for (a,b) in rs {count(a,b);}
+                drop(count);
+                lost
+            }"""
+        else:
+            parts += """
+                restart_lost_jobs(data,exits,rs.iter().map(|(a,b)|(a.as_str(),b.as_str())))
+            }"""
     else:
         parts = functions(x, "restart_lost_jobs recovered")
         parts += """
@@ -248,6 +283,24 @@ def report_inputs(run: Run, name: str) -> dict:
     elif name == "restart_report":
         checks = 32768
         sizes = restart_sizes(run, tools)
+    elif name == "runtime_history":
+        checks = 16 * 12
+        sizes = []
+        _, ctx, tool = tools[0]
+        for n, width, repeat in [
+            (0, 16, 1500),
+            (1, 16, 1500),
+            (10, 16, 500),
+            (2048, 16, 8),
+            (65536, 16, 1),
+            (262144, 16, 1),
+            (2048, 8192, 1),
+        ]:
+            key = f"{n}-{width}"
+            path = run.work / (key + ".sqlite")
+            ctx.run(tool, "seed", path, str(n), str(width))
+            for seq in [0, n] if n in (65536, 2048) else [0]:
+                sizes.append((f"{key}-{seq}", ("read", path, str(seq), str(repeat))))
     elif name == "dispatch_inputs":
         checks = (48 + 72) * 3 + 72 + 128 * 2
         sizes = (
@@ -379,6 +432,7 @@ def report_inputs(run: Run, name: str) -> dict:
                         "report_gates",
                         "claim_definitions",
                         "dispatch_inputs",
+                        "runtime_history",
                     )
                     else ("ns",)
                 )

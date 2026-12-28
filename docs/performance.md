@@ -150,10 +150,13 @@ Linux 使用 `poll` 等待監控連線或非阻塞 socket 就緒。每次最多�
 
 驗證 plan 時，每個 gate 的身分只需計算一次。相同版本保留第一筆，重複的 pin 仍按輸入順序逐次核對來源。多個 stage 需要技能時共用同一份清單的摘要。比對實作路徑和變更路徑時，依兩組路徑的數量選擇走訪方向，回報原順序中第一條命中的實作路徑。
 
+判斷 evidence 時，gate 和 candidate 按原順序查找，遇到重複識別時取第一筆。驗收接受任一相符的 pin，變更核准仍看同名的第一個 pin。比較時保留重複名稱、不同版本、找不到 gate 以及 lineage 祖先與子 candidate 分別核准的情形。
+
 採用 plan、讀取 claim 和驗收 evidence 共用 gate 欄位解碼，各自保留原有檢查。驗收會先解碼全部 job 結果，再依原順序核對採信狀態。只有來源 job 需保留完整結果。比對前後版本時，固定相符的 evidence、candidate 和 job 筆數，增添其他歷史資料，再分別量測耗時與峰值 RSS。另將末筆改為無效資料，比對兩版的第一個錯誤。
 
 ```bash
 cargo test -p thala-domain --lib -- gate_checks_keep_pin_order gate_changes_report_first
+cargo test -p thala-domain --lib -- criterion_accepts_any_pinned_revision evidence_lookups_keep_first_match
 cargo test -p thala-store --lib -- evidence_gate_reads selected_evidence_and_candidates
 cargo test -p thala-store --test write_transitions -- evidence_checks_all plan_adoption_checks_gate
 ```
@@ -225,6 +228,8 @@ Unix 上 daemon 探測 Core 鎖成功後立即解鎖，以免同時啟動的子�
 
 ## 容器監看
 
+擷取事件和診斷訊息使用不同的管線。測試在原有五秒期限內等到診斷檔有內容，仍核對每個檔案的權限與診斷文字。
+
 `thala-ctl m5 egress-capture` 每次都重新讀取狀態檔。一般短檔由 Bash 直接取第一個符合的欄位，保留等號、反斜線與空白。檔案缺失、過長或含特殊位元組時沿用原有管線與錯誤輸出。收到 extcap 診斷時才載入對應的正規表示式。分段訊息仍須在原來的一秒內補齊整行。
 
 `thala-ctl m5 watch` 每輪取樣時收集一次呼叫端的函式定義，在一個 Bash 子程序內查詢含有 heredoc 的函式來源。若準備失敗，各指令自行收集。磁碟警示由產生取樣紀錄的 Python 程序一起回傳。該輪磁碟空間不足時，交接程序沿用同一份函式定義。單獨呼叫交接程序時重新收集。檔名間以 NUL 分隔，保留路徑內的空白和換行。每次呼叫仍有各自的私有暫存目錄、來源檔案、覆寫函式和期限。使用 `strace -f -e trace=process` 可核對子程序數。
@@ -242,6 +247,10 @@ cargo test -p thala-daemon --test m5_thala_ctl_scripts --test m6_a4_direct_ctl -
 
 派工只保留每個路由最早的輸入。同一輪若沒有需要寫回的逾期輸入，且連線可隔離讀取、提交版本相同，才重用這批結果。等待代理寫入時，已核對過整批仍無符合事件，版本未變便沿用先前結果。遇到多筆符合的事件仍要讀到最後，避免漏報損壞。各次等待間隔與期限照舊。
 
+處理逾期輸入時已經逐列核對呼叫紀錄。這一輪沒有回寫，且讀取隔離和版本檢查都通過，派工就只需依輸入和 provider 重讀呼叫。若其他連線有提交，或查詢失敗，仍重新核對全部紀錄。讀取量測凍結時借用 SQLite 的文字，依原順序檢查欄位型別、JSON 和整數範圍。
+
+比較 `thala shadow export --since SEQ` 時，兩版讀取同一份隔離資料庫，分別傳入第一筆以前、輸入、呼叫與結果各自的序號，以及 `18446744073709551615`。逐位元組比對輸出與錯誤，並核對退出碼。舊列仍要通過驗證，符合游標的資料才留到輸出。外送掃描會檢查原始位元組與解碼後的字串，匯出的物件鍵另行掃描。比對包含跳脫字元、相鄰字串、重疊命中和非 UTF-8 輸入。
+
 保存 plan 和判斷請求時核對正式寫入的 JSON 位元組及摘要。請求摘要不符時，保留原本的錯誤和序號。
 
 每次讀取最多 8 KiB。前 65,537 bytes 用於解析回覆和判定是否超過 64 KiB，其餘只保留末尾 2,048 bytes，以取得 curl 輸出的連線狀態。Linux 沿用短指令的子程序退出通知，逾時仍會終止並回收原程序組。
@@ -252,6 +261,9 @@ cargo test -p thala-daemon --test m5_thala_ctl_scripts --test m6_a4_direct_ctl -
 cargo test -p thala-daemon --features test-support --lib cli_m5::trial_preflight::
 cargo test -p thala-daemon --features test-support --lib judgment_provider::worker::
 cargo test -p thala-store --test m5_store_api plan_and_shadow_preserve_canonical_bytes_and_digests
+cargo test -p thala-store --test m5_store_api -- judgment_calls_for_shadow measurement_freeze_views
+cargo test -p thala-daemon --features test-support --test m5_shadow
+cargo test -p thala-daemon --features test-support --lib judgment_provider::scan::
 cargo test -p thala-daemon --features test-support --lib judgment_provider::jev::
 cargo test -p thala-daemon --features test-support --test m5_judgment_provider --test m5_judgment_proxy
 ```

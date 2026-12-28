@@ -4682,6 +4682,11 @@ pub fn load_judgment_provider_ids(connection: &Connection) -> Result<BTreeSet<St
     Ok(ids)
 }
 
+// 這些列舉在 SQLite 儲存的是已解碼的字串，直接交給 serde 核對。
+fn provider_tag<T: serde::de::DeserializeOwned>(tag: &str) -> Result<T, serde_json::Error> {
+    T::deserialize(serde::de::value::StrDeserializer::new(tag))
+}
+
 fn visit_provider_calls(
     connection: &Connection,
     key: Option<(&str, &str)>,
@@ -4704,49 +4709,30 @@ fn visit_provider_calls(
                 cost_micros, cost_estimated, deferral, recorded_seq
          FROM judgment_provider_calls {selection} {order}"
     ))?;
-    let rows = match key {
+    let mut rows = match key {
         Some(pair) => statement.query(pair),
         None => statement.query([]),
     }?;
-    let rows = rows.mapped(|row| {
-        Ok((
-            [
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(11)?,
-                row.get::<_, String>(12)?,
-            ],
-            (row.get::<_, u32>(4)?, row.get::<_, Option<u16>>(6)?),
-            [
-                row.get::<_, i64>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, i64>(15)?,
-                row.get::<_, i64>(16)?,
-                row.get::<_, i64>(18)?,
-            ],
-            [
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                row.get::<_, Option<String>>(17)?,
-            ],
-            (
-                row.get::<_, Option<i64>>(13)?,
-                row.get::<_, Option<i64>>(14)?,
-            ),
-        ))
-    });
-    for row in rows {
-        let (
-            [call_id, provider_id, kind, shadow, outcome, endpoint_host, model],
-            (attempt, http_status),
-            [started, finished, cost, estimated, recorded],
-            [local_addr, proxy_event, deferral],
-            (input, output),
-        ) = row?;
-        let tag = serde_json::Value::String;
+    while let Some(row) = rows.next()? {
+        let call_id = row.get(0)?;
+        let provider_id = row.get(1)?;
+        let kind = text_column(row, 2)?;
+        let shadow = row.get(3)?;
+        let outcome = text_column(row, 5)?;
+        let endpoint_host = row.get(11)?;
+        let model = row.get(12)?;
+        let attempt = row.get(4)?;
+        let http_status = row.get(6)?;
+        let started = row.get(7)?;
+        let finished = row.get(8)?;
+        let cost = row.get(15)?;
+        let estimated: i64 = row.get(16)?;
+        let recorded = row.get(18)?;
+        let local_addr = row.get(9)?;
+        let proxy_event = row.get(10)?;
+        let deferral = optional_text_column(row, 17)?;
+        let input: Option<i64> = row.get(13)?;
+        let output: Option<i64> = row.get(14)?;
         let nonneg = |value: i64| {
             u64::try_from(value)
                 .map_err(|_| StoreError::InvalidData("provider 呼叫數值為負".into()))
@@ -4755,10 +4741,10 @@ fn visit_provider_calls(
             thala_domain::judgment_provider::JudgmentProviderCallRecord {
                 call_id,
                 provider_id,
-                kind: serde_json::from_value(tag(kind))?,
+                kind: provider_tag(&kind)?,
                 shadow,
                 attempt,
-                outcome: serde_json::from_value(tag(outcome))?,
+                outcome: provider_tag(&outcome)?,
                 http_status,
                 started_unix_ms: nonneg(started)?,
                 finished_unix_ms: nonneg(finished)?,
@@ -4770,9 +4756,7 @@ fn visit_provider_calls(
                 output_tokens: output.map(nonneg).transpose()?,
                 cost_micros: nonneg(cost)?,
                 cost_estimated: estimated == 1,
-                deferral: deferral
-                    .map(|value| serde_json::from_value(tag(value)))
-                    .transpose()?,
+                deferral: deferral.as_deref().map(provider_tag).transpose()?,
                 recorded_seq: seq(recorded)?,
             },
         );
@@ -4987,20 +4971,18 @@ fn load_shadow_audit_with_scope(
              JOIN judgment_shadow_inputs i USING(shadow_id) JOIN judgment_provider_calls c ON c.call_id = r.final_call_id
              WHERE i.point = ?1 AND r.reply_kind <> 'answer'",
         )?;
-        let rows = statement.query_map([&tag], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        for row in rows {
-            let (outcome, deferral) = row?;
-            let outcome: JudgmentCallOutcomeKind =
-                serde_json::from_value(serde_json::Value::String(outcome))?;
-            *missing_results.entry(outcome).or_default() += 1;
+        let mut rows = statement.query([&tag])?;
+        while let Some(row) = rows.next()? {
+            let outcome = text_column(row, 0)?;
+            let deferral = optional_text_column(row, 1)?;
+            *missing_results.entry(provider_tag(&outcome)?).or_default() += 1;
             if let Some(deferral) = deferral {
-                let deferral: JudgmentCallDeferralReason =
-                    serde_json::from_value(serde_json::Value::String(deferral))?;
-                *expired_by_deferral.entry(deferral).or_default() += 1;
+                *expired_by_deferral
+                    .entry(provider_tag(&deferral)?)
+                    .or_default() += 1;
             }
         }
+        drop(rows);
         drop(statement);
         let (calls, cost): (i64, i64) = connection.query_row(
             &format!("{scope}SELECT count(*) FILTER (WHERE c.attempt >= 1), coalesce(sum(c.cost_micros), 0)
@@ -5095,6 +5077,36 @@ mod tests {
     use super::load_claim_facts;
     use crate::connection::open_in_memory;
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    #[test]
+    fn provider_tags_preserve_plain_strings_and_unknown_variant_errors() {
+        use thala_domain::judgment_provider::{
+            JudgmentCallDeferralReason, JudgmentCallOutcomeKind, JudgmentProviderKind,
+        };
+
+        fn compare<T: serde::de::DeserializeOwned + std::fmt::Debug>(tag: &str) {
+            let expected = serde_json::from_value::<T>(serde_json::Value::String(tag.to_owned()));
+            assert_eq!(
+                format!("{:?}", super::provider_tag::<T>(tag)),
+                format!("{expected:?}")
+            );
+        }
+        for tag in [
+            "jev",
+            "timeout",
+            "rate_limited",
+            "disabled",
+            "provider_not_registered",
+            "",
+            r#""jev""#,
+            r"\u006aev",
+            "錯誤\n類別",
+        ] {
+            compare::<JudgmentProviderKind>(tag);
+            compare::<JudgmentCallOutcomeKind>(tag);
+            compare::<JudgmentCallDeferralReason>(tag);
+        }
+    }
 
     #[test]
     fn reject_read_preserves_normalized_values_and_error_locations() {

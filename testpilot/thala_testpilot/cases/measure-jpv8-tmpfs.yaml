@@ -1,0 +1,21 @@
+id: measure-jpv8-tmpfs
+name: 在 tmpfs 執行派送時限測試並記錄 SQLite 寫入鎖與落盤時間
+tools:
+- cargo
+- strace
+- findmnt
+steps:
+- id: run
+  command:
+  - tmpfs
+  - jpv8
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 3
+    syncs: 1
+    writes: 1

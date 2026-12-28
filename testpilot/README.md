@@ -28,6 +28,7 @@ out="$PWD/target/testpilot"
 | 歷史測試斷言和允許的變更清單 | `test-historical-assertions` |
 | skill 目錄、TEMP 稽核觸發器及預備陳述式 | `compare-skill-directory`、`probe-fixture-triggers`、`measure-statement-inventory` |
 | Cargo 原始測試流程 | `test-workspace`、`test-workspace-all`、`test-daemon-support` |
+| Linux 派送延遲與暫存目錄 | `measure-jpv8-io`、`measure-jpv8-tmpfs`、`test-workspace-tmpfs` |
 | WP14b 建置識別、Core 重啟、provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8`、`test-core-restart` |
 | GitHub 實際退避時間 | `test-github-backoff` |
 | 七個正式執行檔、ELF 各區段、CLI 和建置身分 | `release-native`、`release-x86-64` |
@@ -108,6 +109,11 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 - `compare-envelope-usage` 比對 6,000 組試跑輸入和 58,524 次費率。`compare-control-usage` 比對 6,000 組、42,215 筆對照樣本，沿用測試的 freeze 和預留資料。基準版以估算副本計量，呈現估計標記時仍讀原樣本。
 - `compare-proxy-lookup` 交錯驗證唯一、重複、損壞事件、時間窗及等待期限，22 次無命中的 TransportError 都要實等至少 1 秒。`compare-shadow-commit` 透過 rusqlite 的 profile 回呼量測 BEGIN 完成到 COMMIT 完成的時間，同時記錄完整寫入時間。`compare-write-json` 在同一行程內比對分開與合併產生 JSON 及摘要的結果。
 - `probe-json-input` 比對 118,784 組 JSON 的解碼結果、錯誤類別、位置及訊息。`probe-stable-order` 探索 160 種排序工作量，確認相同鍵仍按輸入次序排列。這兩個案例只比較處理方法。`test-daemon-lint` 執行原有 lint 測試，核對程序探針和 workspace 的 Cargo 鎖檔。
+
+## 派送延遲與暫存目錄
+
+- `measure-jpv8-io` 以 `strace` 追蹤當次 Cargo 建出的 JPV8，保留測試的派送 p99、寫入速率與重試門檻。`io.json` 依執行緒列出 WAL 同步與寫入鎖區間的微秒數。兩次 `fcntl` 的進入時間差含追蹤成本。`busy` 只計核心回報 `EAGAIN` 的寫入鎖要求，同一程序內也可能在 SQLite 中等待。`sleeps_ns_us` 記錄 1～100 毫秒的短等待，每對值依序為要求的奈秒數和系統呼叫經過的微秒數。
+- `measure-jpv8-tmpfs` 僅將子程序的 `TMPDIR` 指向 `/dev/shm` 下的獨立目錄。`test-workspace-tmpfs` 用相同暫存方式執行原有測試 gate、列出每個目標與忽略項目。這兩項需 `findmnt` 和允許執行程式的 tmpfs，單獨報告。正式測試的 `TMPDIR` 和 SQLite 同步設定維持原狀。
 
 ## 判讀與比較
 

@@ -1,0 +1,76 @@
+id: test-fixture-main
+name: 核對獨立的記憶體資料庫、稽核和 JSON 與 SQLite 兩條路徑
+tools:
+- cargo
+steps:
+- id: schema
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-store
+  - --features
+  - fixtures
+  - --lib
+  - --
+  - fixture_copies_
+  timeout: 3600
+- id: audit
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-store
+  - --test
+  - m5_store_api
+  - --
+  - m5_mut8_attest_helper_covers_every_writable_open_path
+  timeout: 3600
+- id: kit
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-testkit
+  - --lib
+  timeout: 3600
+- id: domain
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-domain
+  - --test
+  - invalidation_matrix
+  - --test
+  - c2_lineage_chain
+  timeout: 3600
+pass_criteria:
+- step: schema
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 2
+- step: audit
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1
+- step: kit
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 118
+- step: domain
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 41

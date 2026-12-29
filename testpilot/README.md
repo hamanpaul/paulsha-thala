@@ -317,6 +317,8 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 
 - `test-historical-assertions` 執行既有的 `m5_chd12`，檢查 M1 至 M4 測試與變更清單。需要完整的 Git 歷史。
 - `compare-skill-directory` 從兩版的 skill 掃描程式擷取讀取和排序邏輯。核對不存在的目錄、0 至 16,384 筆的路徑順序、非 UTF-8 名稱及兩種 Unicode 組字方式。暖機後各跑 15 輪，共 150 筆。
+- `test-fixture-main` 核對記憶體副本的 schema、併發開啟與寫入隔離、稽核，以及比對 JSON 與 SQLite 的測試。
+- `compare-fixture-threads` 用 1、4、10 個執行緒各開啟 8 個獨立資料庫。兩個版本各跑四輪，逐次核對外鍵、相同主鍵寫入與兩筆稽核。以 `total_changes()` 區分新連線是否執行了 migration，將次數及時間記在 `samples.json`。基準版若沒有 `open_fixture_in_memory`，則使用該版的 `open_in_memory`。
 - `probe-fixture-triggers` 在獨立副本比較一般安裝、交易內安裝與複製 TEMP 後再檢查三種方法。核對每個稽核觸發器的順序、名稱及內容，寫入 dispatch gate，檢查稽核與回滾。`fixtures.json` 記錄 TEMP 結構版本，`samples.json` 記錄每種方法各九輪 CPU 時間。
 - `measure-statement-inventory` 使用與 `compare-dispatch-cache` 相同的六種容量與測試資料。在派送及重讀結束時計算每條 SQLite 預備陳述式的用量，與整條連線的用量核對。`statements.json` 保存查詢、位元組數、p50、p99 與結果摘要。
 

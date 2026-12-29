@@ -165,6 +165,9 @@ def _compile_probe(run: Run, name: str, support: str) -> Path:
         "harvest_ledger",
     }:
         args.extend(("--features", "test-support"))
+    if name == "fixture_threads":
+        # 只建置 thala-store 時，直接啟用本身的 feature，避免選到同名開發依賴。
+        args.extend(("--features", "fixtures"))
     if name == "fixture_triggers":
         args.extend(("--features", "thala-store/fixtures"))
     if name == "shadow_commit":

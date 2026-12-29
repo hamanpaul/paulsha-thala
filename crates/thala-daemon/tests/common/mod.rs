@@ -1959,39 +1959,54 @@ impl RepoFixture {
         let fixture = Self {
             root: root.to_path_buf(),
         };
+        let new_repo = cfg!(target_os = "linux")
+            && matches!(fs::symlink_metadata(root.join(".git")), Err(e) if e.kind() == io::ErrorKind::NotFound);
         fixture.git(
             home,
             global_config,
             xdg_config,
             &["init", "--quiet", "--initial-branch=main"],
         )?;
-        // 關閉 git 自動 gc／maintenance：否則 commit 會在背景建立又刪除
-        // .git/objects/maintenance.lock，與 root 模式的遞迴 chown 競態。設定寫入此 repo 的
-        // .git/config，不碰使用者全域設定。
-        fixture.git(
-            home,
-            global_config,
-            xdg_config,
-            &["config", "--local", "gc.auto", "0"],
-        )?;
-        fixture.git(
-            home,
-            global_config,
-            xdg_config,
-            &["config", "--local", "maintenance.auto", "false"],
-        )?;
-        fixture.git(
-            home,
-            global_config,
-            xdg_config,
-            &["config", "user.name", "Test Fixture"],
-        )?;
-        fixture.git(
-            home,
-            global_config,
-            xdg_config,
-            &["config", "user.email", "fixture@example.invalid"],
-        )?;
+        // 在 commit 前關閉背景 gc 和 maintenance，避免與 root 模式的遞迴 chown 爭用 maintenance.lock。
+        let settings = [
+            ("gc", "auto", "0"),
+            ("maintenance", "auto", "false"),
+            ("user", "name", "Test Fixture"),
+            ("user", "email", "fixture@example.invalid"),
+        ];
+        let config = root.join(".git/config");
+        if new_repo
+            && fs::symlink_metadata(&config).is_ok_and(|m| m.is_file())
+            && fs::read(&config).is_ok_and(|raw| {
+                raw.starts_with(b"[core]\n") && raw.ends_with(b"\n") && !raw[1..].contains(&b'[')
+            })
+        {
+            // 測試自己的新 repo 只有 Git 寫入的 core 設定，依 Git 格式合併追加四個固定值。
+            use std::io::Write;
+            let mut extra = Vec::new();
+            let mut previous = "";
+            for (section, key, value) in settings {
+                if section != previous {
+                    writeln!(extra, "[{section}]")?;
+                    previous = section;
+                }
+                writeln!(extra, "\t{key} = {value}")?;
+            }
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&config)?
+                .write_all(&extra)?;
+        } else {
+            // 已有設定或非預設模板仍由 Git 處理同名鍵。
+            for (section, key, value) in settings {
+                fixture.git(
+                    home,
+                    global_config,
+                    xdg_config,
+                    &["config", &format!("{section}.{key}"), value],
+                )?;
+            }
+        }
         fs::write(root.join("README.md"), "temporary repository fixture\n")?;
         fixture.git(home, global_config, xdg_config, &["add", "README.md"])?;
         fixture.git(

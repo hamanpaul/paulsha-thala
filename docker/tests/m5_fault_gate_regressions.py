@@ -39,12 +39,79 @@ CLAIM_TEMPLATE = Path(__file__).with_name("fixtures") / "m5-fault-gate" / "injec
 SUCCESS_TIMEOUT_S = 12.0
 TIMEOUT_PATH_S = 0.05
 
+# 模擬指令各自啟動數千次，只需要標準 JSON 的預設格式。可用時直接使用
+# CPython 的同一組編解碼器，避免每次匯入正規表示式。其他版本照常用 json。
+FAKE_PYTHON = r'''#!@PYTHON@ -ISB
+import os, sys
+try:
+    import _json
+    from types import SimpleNamespace
+    _scan = _json.make_scanner(SimpleNamespace(
+        strict=True, object_hook=None, object_pairs_hook=None,
+        parse_int=int, parse_float=float, parse_constant=float,
+    ))
+    _encode = _json.make_encoder(
+        {}, None, _json.encode_basestring_ascii, None, ': ', ', ', False, False, True,
+    )
+except (ImportError, AttributeError, TypeError):
+    import json
+else:
+    def _read(text):
+        if isinstance(text, str):
+            try:
+                value, end = _scan(text, 0)
+                if not text[end:].strip(' \r\n\t'):
+                    return value
+            except (StopIteration, ValueError, RecursionError):
+                pass
+        import json
+        return json.loads(text)
+
+    def _write(value):
+        try:
+            return ''.join(_encode(value, 0))
+        except (ValueError, TypeError, RecursionError):
+            import json
+            return json.dumps(value)
+
+    def _dump(value, target):
+        target.write(_write(value))
+
+    json = SimpleNamespace(loads=_read, dumps=_write, load=lambda f: _read(f.read()), dump=_dump)
+'''
+
+
+class FakeJsonTests(unittest.TestCase):
+    def test_fixture_defaults_match_json(self):
+        scope = {}
+        with patch.dict(sys.modules, {"_json": None}):
+            exec(FAKE_PYTHON, scope)
+            self.assertIs(scope["json"], json)
+        exec(FAKE_PYTHON, scope)
+        codec = scope["json"]
+        for text in (
+            '{"name":"測試😀","values":[1,0,-1.25,null,true,false]}',
+            r'{"key":1,"key":2,"quote":"\"\\\n","escaped":"\ud83d\ude00"}',
+            ' [1,2] ', '{}\n', 'NaN', 'Infinity', '-Infinity',
+        ):
+            expected = json.dumps(json.loads(text))
+            self.assertEqual(codec.dumps(codec.loads(text)), expected)
+            output = io.StringIO()
+            self.assertIsNone(codec.dump(codec.load(io.StringIO(text)), output))
+            self.assertEqual(output.getvalue(), expected)
+        for text in ('', '[1,]', 'null 2', '{"x":'):
+            with self.assertRaises(json.JSONDecodeError) as standard:
+                json.loads(text)
+            with self.assertRaises(json.JSONDecodeError) as fake:
+                codec.loads(text)
+            self.assertEqual(str(fake.exception), str(standard.exception))
+
+
 # Fake docker: state lives in a directory baked in at generation time, because
 # the host passes docker only a filtered environment (wp14.py convention).
 # Responses come from spec.json by verb or by fixture mode (the argument after
 # `-c <source>`); a list answers successive calls and repeats its last entry.
-FAKE_DOCKER = r'''#!@PYTHON@ -ISB
-import json, os, sys, time
+FAKE_DOCKER = FAKE_PYTHON + r'''import time
 STATE = @STATE@
 args = sys.argv[1:]
 with open(os.path.join(STATE, "calls.jsonl"), "a") as log:
@@ -560,9 +627,7 @@ FREEZE_LINE = (f"freeze={DIGEST} rc_build_id={'b' * 64} trial_branch=m5-trial in
 # Fake thala-ctl: argv joined by spaces selects the response; a list answers
 # successive calls and repeats its last entry (like FAKE_DOCKER).
 # 這些模擬指令只使用標準函式庫。隔離 Python 搜尋路徑，省去每次載入 site 和寫入 bytecode。
-FAKE_CTL = r'''#!@PYTHON@ -ISB
-import json, os, sys
-argv = sys.argv[1:]
+FAKE_CTL = FAKE_PYTHON + r'''argv = sys.argv[1:]
 with open(os.environ['FAKE_CTL_LOG'], 'a') as target:
     target.write(json.dumps(argv) + '\n')
 with open(os.environ['FAKE_CTL_RESPONSES']) as source:
@@ -2943,9 +3008,7 @@ class InjectionDriverTests(unittest.TestCase):
         self.docker = FakeDocker(self.root / 'docker')
         # Injection docker has its own tiny protocol: container inspect, then the
         # actual support source on `python -c` with a named operation and JSON stdin.
-        (self.docker.bin / 'docker').write_text('''#!@PYTHON@ -ISB
-import json, os, sys
-root = @ROOT@
+        (self.docker.bin / 'docker').write_text((FAKE_PYTHON + '''root = @ROOT@
 a = sys.argv[1:]
 p = json.loads(sys.stdin.read() or '{}') if a[0] == 'exec' else {}
 with open(os.path.join(root, 'injection-calls.jsonl'), 'a') as f:
@@ -2967,7 +3030,7 @@ if isinstance(value, list):
     value = value[min(n, len(value)-1)]
 print(json.dumps(value.get('body', {})))
 sys.exit(value.get('rc', 0))
-'''.replace('@PYTHON@', sys.executable).replace('@ROOT@', repr(str(self.root))))
+''').replace('@PYTHON@', sys.executable).replace('@ROOT@', repr(str(self.root))))
         self.env['PATH'] = str(self.docker.bin) + os.pathsep + os.defpath
         self.env['THALA_CONTAINER'] = 'ci-injection'
         report = {'job': 'job-injected@1', 'uid': 24000, 'state_read_errno': 13,

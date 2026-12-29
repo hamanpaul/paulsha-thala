@@ -30,7 +30,20 @@ def groups(artifacts, slow):
 
     # --workspace --test 會涵蓋各 crate 的同名目標。慢測試先排，其他目標分批攤平 Cargo 啟動成本。
     batches = [["--lib"], ["--bins"]]
-    for name in slow:
+    # 這些目標在完整測試中耗時較久，依字母分組還會讓最後幾批各自串起多個長測試。
+    for name in (
+        *slow,
+        "m5_egress_capture_scripts",
+        "m5_report",
+        "wp12b_r6_rulings",
+        "lifecycle",
+        "c9_installer_process",
+        "dual_writer",
+        "regression",
+        "invalidation_matrix",
+        "wp7_r11_rulings",
+        "wp14d_r4_scripts",
+    ):
         if name in tests:
             tests.remove(name)
             batches.append(["--test", name])

@@ -52,7 +52,7 @@ F-CHD12 依輸入順序驗證所有原始碼，包含未被引用的檔案。走
 
 Linux 測試會以同一支可執行檔單獨執行 `m5_p8a_r83_held_probe_socket_blocks_port_reuse_until_released`，避免其他案例在 fork 時繼承 socket。釋放前仍需拒絕綁定，釋放後立即綁回，沒有重試。兩個並行派工案例先用 `open_path` 在新副本啟用 WAL。工作執行緒各自開啟連線，在原同步點同時開始交易，仍須各有一個成功和一個因容量拒絕的結果。可用 `cargo test -p thala-store --test m6_shared_quota --test m6_dispatch_guard_line` 核對。
 
-測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單只決定順序。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。未設定 `RUST_TEST_THREADS` 時，`--lib` 批次內最多使用 10 個執行緒，其餘批次最多 3 個，且均不超過可同時執行的批數。已指定的執行緒數維持原值。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
+測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。優先安排慢測試清單中的目標，再將完整測試中耗時較長的 10 個目標各自排成一批。清單只影響排程，實際建置清單決定要執行的目標，重複出現的名稱只需分派一次。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。未設定 `RUST_TEST_THREADS` 時，`--lib` 批次內最多使用 10 個執行緒，其餘批次最多 3 個，且均不超過可同時執行的批數。已指定的執行緒數維持原值。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
 
 Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時執行各個 gate。Cargo 仍負責協調同一建置目錄的存取。Python 的六組測試各自在隔離的 HOME 執行，沿用原有探索條件與每組的 900 秒期限。輸出依既有順序排列，任何一組失敗都會使整體失敗。需要逐一執行時，可指定 `RUST_TEST_THREADS=1`。
 

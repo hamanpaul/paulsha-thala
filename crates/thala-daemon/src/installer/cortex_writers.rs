@@ -46,6 +46,11 @@ pub struct CortexAuthorityRef {
 
 /// 可替換的系統存取介面（`/proc`、`/proc/locks`、systemctl、檔案 inode）。
 pub trait WriterProbePort {
+    /// 單元測試可以只替這一個探測器推進關機時間。
+    #[cfg(test)]
+    fn shutdown_clock(&self) -> Option<&std::cell::Cell<std::time::Instant>> {
+        None
+    }
     /// 檔案的 inode；檔案不存在回 `Ok(None)`。
     fn inode_of(&self, path: &Path) -> Result<Option<u64>, String>;
     /// `/proc/locks` 全文。

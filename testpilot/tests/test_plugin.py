@@ -60,6 +60,8 @@ class PluginTests(unittest.TestCase):
                 "measure-daemon-intervals",
                 "test-installer-clock",
                 "test-installer-wall",
+                "test-shutdown-clock",
+                "test-shutdown-wall",
                 "test-installer-process",
                 "release-native",
                 "measure-egress-dense",

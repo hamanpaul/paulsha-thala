@@ -358,6 +358,8 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         }
     }
     if !fresh.is_empty() {
+        // 剛超過容量時陣列最多空一半。開第二條連線前先退回用不到的空間。
+        fresh.shrink_to_fit();
         let writer = thala_store::connection::open_checked(
             Path::new(&config.paths.state_db),
             &crate::cli::current_schema_range(),

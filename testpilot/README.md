@@ -87,6 +87,7 @@ out="$PWD/target/testpilot"
 | job result 欄位與隔離的 snapshot | `compare-job-results`、`probe-snapshot-filters`、`probe-snapshot-order`、`probe-snapshot-scan`、`probe-snapshot-pages`、`test-snapshot-scans` |
 | 探針本地埠的繼承和釋放 | `test-probe-inheritance` |
 | doctor 寫檔與 gate 歷史 | `test-envelope`、`compare-doctor-output`、`compare-gate-records` |
+| 報表中的介入歸屬、原序與計數 | `compare-cohort-interventions` |
 | 歷史 job、重啟與 watch 取樣 | `compare-prior-jobs`、`compare-restart-report`、`compare-runtime-history`、`compare-report-samples` |
 | 報表附錄、job、摘要文字與長篇內容 | `compare-report-gates`、`test-report-jobs`、`compare-digest-text`、`compare-claim-definitions` |
 | 派送輸入、帳本查詢與 worker 歷史 | `compare-dispatch-inputs`、`compare-harvest-ledger`、`probe-ledger-joins`、`compare-worker-history` |

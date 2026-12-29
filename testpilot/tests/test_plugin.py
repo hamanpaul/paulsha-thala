@@ -107,6 +107,7 @@ class PluginTests(unittest.TestCase):
                 "measure-monitor-open",
                 "probe-snapshot-pages",
                 "probe-readonly-open",
+                "compare-cohort-interventions",
                 "probe-egress-cache",
                 "compare-symbols-native",
                 "compare-symbols-x86-64",

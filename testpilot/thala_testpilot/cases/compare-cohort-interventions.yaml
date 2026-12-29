@@ -1,0 +1,17 @@
+id: compare-cohort-interventions
+name: 比對報表中各組 claim 的介入內容、順序、計數及記憶體
+tools:
+- cargo
+- rustc
+- taskset
+- git
+steps:
+- id: run
+  command:
+  - cohort-interventions
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    workloads: 5
+    samples: 50

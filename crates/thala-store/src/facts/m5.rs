@@ -2076,8 +2076,13 @@ pub fn load_cohort_items(
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
-    let interventions = load_interventions(connection)?;
-    let counted = counted_intervention_kinds();
+    // 仍須先解碼整份介入紀錄。沒有根 claim 或沒有歸屬時不必保留內容。
+    let mut interventions = Vec::new();
+    visit_interventions(connection, &mut |record| {
+        if !roots.is_empty() && record.claim.is_some() {
+            interventions.push(record);
+        }
+    })?;
     let mut items: BTreeMap<CohortItemKey, Vec<(Claim, ClaimClockView)>> = BTreeMap::new();
     for root in roots {
         let id = ClaimId::from(root);
@@ -2107,10 +2112,12 @@ pub fn load_cohort_items(
         let clock = load_claim_clock_view(connection, &id, freeze, now_unix)?;
         items.entry(key).or_default().push((claim, clock));
     }
-    let mut views = Vec::new();
+    let mut views = Vec::with_capacity(items.len());
+    let mut owners = BTreeMap::<ClaimId, Vec<usize>>::new();
     for (key, mut claims) in items {
-        claims.sort_by_key(|(claim, clock)| {
-            (clock.submitted_unix.unwrap_or(u64::MAX), claim.id.clone())
+        claims.sort_by(|(left, a), (right, b)| {
+            (a.submitted_unix.unwrap_or(u64::MAX), &left.id)
+                .cmp(&(b.submitted_unix.unwrap_or(u64::MAX), &right.id))
         });
         let mut outcomes = Vec::new();
         for (claim, clock) in &claims {
@@ -2131,21 +2138,11 @@ pub fn load_cohort_items(
             }
         }
         let members: BTreeSet<&ClaimId> = root_ids.iter().chain(child_ids.iter()).collect();
-        let item_interventions: Vec<InterventionRecord> = interventions
-            .iter()
-            .filter(|record| {
-                record
-                    .claim
-                    .as_ref()
-                    .is_some_and(|claim| members.contains(claim))
-            })
-            .cloned()
-            .collect();
-        let counted_rows: Vec<&InterventionRecord> = item_interventions
-            .iter()
-            .filter(|record| counted.contains(&record.kind))
-            .collect();
-        let distinct: BTreeSet<_> = counted_rows.iter().map(|record| record.kind).collect();
+        if !interventions.is_empty() {
+            for &claim in &members {
+                owners.entry(claim.clone()).or_default().push(views.len());
+            }
+        }
         let raw = claims.iter().try_fold(0_u64, |sum, (_, clock)| {
             clock.raw_wall_secs.map(|value| sum.saturating_add(value))
         });
@@ -2167,15 +2164,41 @@ pub fn load_cohort_items(
             clocks: claims.into_iter().map(|(_, clock)| clock).collect(),
             raw_wall_secs: raw,
             adjusted_wall_secs: adjusted,
-            counted_interventions: u32::try_from(counted_rows.len()).unwrap_or(u32::MAX),
-            distinct_counted_kinds: u32::try_from(distinct.len()).unwrap_or(u32::MAX),
-            interventions: item_interventions,
+            counted_interventions: 0,
+            distinct_counted_kinds: 0,
+            interventions: Vec::new(),
             first_review_pass,
             review_rounds,
             rework_attempts,
             cost,
             regression_found: None,
         });
+    }
+    // 依原先的 recorded_seq、intervention_id 順序逐筆分配。子樹重疊時，
+    // 同一筆仍須出現在各自的項目，只有這種情況需要複製。
+    for record in interventions {
+        if let Some((last, others)) = record
+            .claim
+            .as_ref()
+            .and_then(|claim| owners.get(claim))
+            .and_then(|indices| indices.split_last())
+        {
+            for &index in others {
+                views[index].interventions.push(record.clone());
+            }
+            views[*last].interventions.push(record);
+        }
+    }
+    let counted = counted_intervention_kinds();
+    for view in &mut views {
+        let mut distinct = BTreeSet::new();
+        for record in &view.interventions {
+            if counted.contains(&record.kind) {
+                view.counted_interventions = view.counted_interventions.saturating_add(1);
+                distinct.insert(record.kind);
+            }
+        }
+        view.distinct_counted_kinds = u32::try_from(distinct.len()).unwrap_or(u32::MAX);
     }
     Ok(views)
 }

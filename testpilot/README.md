@@ -173,6 +173,7 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 
 - 對照外連、tick、Git、doctor 或下一步時，將案例名稱的 `measure-` 改成 `compare-`。另有 `compare-release-native` 與 `compare-release-x86-64`。先跑基準，接著跑候選。輸出摘要或契約欄位不一致時保留兩邊的 `pair.json` 資料並回報失敗。各項倍率為基準值除以候選值。
 - `compare-test-inventory` 執行兩版完整的 test gate，再逐個執行檔列舉測試和忽略項目，保留重複次數。計時只包含 gate。可在 `inventory.json`、`baseline/inventory.json`、`differences.json` 查看新增、移除與轉為忽略的測試。原有案例、目標或原本會執行的次數減少，以及忽略清單改變都會導致失敗。
+- `compare-test-coverage` 可在原版難以重跑時獨立核對測試覆蓋範圍。用 `THALA_TESTPILOT_REPORTS="$reference:$current"` 依序指定原本通過的 `compare-test-inventory` 執行目錄，以及本次通過的 `test-workspace-inventory` 或 `measure-workspace-cpu` 執行目錄。各目錄限一份完整清單，兩者都必須使用乾淨的 checkout。先核對原報告中的基準 commit 與目前設定一致，再比對其 `baseline/inventory.json` 和候選清單。可使用不同版本的外掛。只輸出清單差異和兩份來源紀錄，不以這兩次的耗時計算倍率。
 
 ## Monitor 與外連判定
 

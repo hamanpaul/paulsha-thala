@@ -54,6 +54,7 @@ class PluginTests(unittest.TestCase):
                 "test-fault-gate-scripts",
                 "test-rc-scripts",
                 "report-test-clocks",
+                "compare-test-coverage",
                 "test-github-backoff",
                 "test-github-backoff-deadline",
                 "measure-github-backoff",

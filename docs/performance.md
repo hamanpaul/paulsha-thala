@@ -34,6 +34,8 @@ unset THALA_TEST_SKIP_WALL_CLOCK THALA_TESTPILOT_TARGET
 安裝仍只讀取 `/proc/locks`。若未命中且相鄰兩次清單不同，最多讀取 8 次。
 這能降低分段讀取時其他鎖消失導致的漏失，無法保證取得同一瞬間的全系統鎖清單。
 
+有兩份分開完成的測試清單時，用 `compare-test-coverage` 逐項核對測試名稱、執行次數與忽略狀態。只採用成功實跑的來源，舊清單僅用於覆蓋範圍核對。兩版一起執行及計時仍用 `compare-test-inventory`。輸入方式見 [TestPilot 說明](../testpilot/README.md)。
+
 用 `measure-workspace-cpu` 逐一記錄完整測試中各執行檔的耗時、CPU 與記憶體。多個 gate 同時壓測時，可分開用 `test-jpv8`、`test-core-restart` 和 `test-install-lock-writers` 核對派工 p99、快速重啟告警和鎖的持有者，再重跑完整測試。
 
 `test-workspace-inventory` 保存候選版的完整測試與忽略清單。用 [TestPilot 核對預設忽略的測試](../testpilot/README.md#核對預設忽略的測試) 連結 root、來賓和容器的額外執行紀錄。缺項和失敗均會讓核對失敗。

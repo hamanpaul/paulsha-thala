@@ -251,17 +251,8 @@ def save(path: Path, counts: dict) -> None:
 def compare_inventory(run: Run, before: Run) -> dict:
     old, old_time = inventory(before)
     new, new_time = inventory(run)
-    diff = {}
-    for key, cases in old.items():
-        diff[key + "_removed"] = cases - new[key]
-        diff[key + "_added"] = new[key] - cases
-    # 將原本有跑的測試挪成 ignored 也會造成覆蓋率下降。
-    diff["active_removed"] = (old["tests"] - old["ignored"]) - (
-        new["tests"] - new["ignored"]
-    )
-    save(run.out / "differences.json", diff)
     return {
-        **{k: v.total() for k, v in diff.items()},
+        **differences(run.out, old, new),
         **{
             k: v
             for k, v in new_time.items()
@@ -275,3 +266,44 @@ def compare_inventory(run: Run, before: Run) -> dict:
         "elapsed_ns": new_time["elapsed_ns"],
         "time_ratio": old_time["elapsed_ns"] / new_time["elapsed_ns"],
     }
+
+
+def differences(folder: Path, old: dict, new: dict) -> dict:
+    diff = {}
+    for key, cases in old.items():
+        diff[key + "_removed"] = cases - new[key]
+        diff[key + "_added"] = new[key] - cases
+    # 將原本有跑的測試挪成 ignored 也會造成覆蓋率下降。
+    diff["active_removed"] = (old["tests"] - old["ignored"]) - (
+        new["tests"] - new["ignored"]
+    )
+    save(folder / "differences.json", diff)
+    return {k: v.total() for k, v in diff.items()}
+
+
+def checked_counts(raw: dict, passed: int, ignored: int) -> dict:
+    check(set(raw) == {"targets", "tests", "ignored"}, "測試清單種類不符")
+    counts = {}
+    for key, pairs in raw.items():
+        entries = Counter()
+        for parts, amount in pairs:
+            check(
+                isinstance(parts, list)
+                and len(parts) == (2 if key == "targets" else 3)
+                and all(isinstance(name, str) and name for name in parts)
+                and type(amount) is int
+                and amount > 0
+                and tuple(parts) not in entries,
+                "測試清單格式錯誤或重複列出同一筆",
+            )
+            entries[tuple(parts)] = amount
+        counts[key] = entries
+    check(
+        passed > 0
+        and counts["tests"].total() == passed + ignored
+        and counts["ignored"].total() == ignored
+        and counts["ignored"] <= counts["tests"]
+        and all(test[:2] in counts["targets"] for test in counts["tests"]),
+        "測試清單與結果不符",
+    )
+    return counts

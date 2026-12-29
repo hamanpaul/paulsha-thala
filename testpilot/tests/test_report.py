@@ -6,7 +6,14 @@ import unittest
 from pathlib import Path
 
 from thala_testpilot.process import CheckFailed
-from thala_testpilot.report import collect, pairs, positive, render, sample_pairs
+from thala_testpilot.report import (
+    collect,
+    coverage,
+    pairs,
+    positive,
+    render,
+    sample_pairs,
+)
 
 
 class ReportTests(unittest.TestCase):
@@ -69,6 +76,81 @@ class ReportTests(unittest.TestCase):
 
     def read(self, *paths):
         return collect(list(paths) or [self.root], self.rev, self.tree, self.base)
+
+    def test_archived_coverage_keeps_multiplicity_and_excludes_timings(self):
+        def record(name, case, rev, count, skipped):
+            root = self.root / name
+            directory = root / "plugins/thala/reports" / name
+            folder = directory / "artifacts" / case / "run"
+            folder.mkdir(parents=True)
+            info = dict(
+                self.info, run_id=name, overall="PASS", selected_case_ids=[case]
+            )
+            info["provenance"]["cases"] = {case: "c" * 64}
+            (directory / "run.json").write_text(json.dumps(info))
+            (directory / "results.jsonl").write_text(
+                json.dumps(
+                    {"case_id": case, "result": "Pass", "round": 1, "attempts_used": 1}
+                )
+            )
+            (folder / "001.out").write_text(rev + " " + self.tree)
+            metrics = {
+                "revision": rev,
+                "tree": self.tree,
+                "checkout_clean": True,
+                "passed": count - skipped,
+                "ignored": skipped,
+                "failed": 0,
+                "gates": 1,
+                "elapsed_ns": 31,
+            }
+            destination = folder
+            if case == "compare-test-inventory":
+                metrics.update(
+                    baseline=self.base,
+                    baseline_passed=count - skipped,
+                    baseline_ignored=skipped,
+                    baseline_elapsed_ns=208,
+                )
+                destination = folder / "baseline"
+                destination.mkdir()
+            (folder / "metrics.json").write_text(json.dumps(metrics))
+            case_name = ["src/lib.rs", "lib", "example"]
+            (destination / "inventory.json").write_text(
+                json.dumps(
+                    {
+                        "targets": [[case_name[:2], 1]],
+                        "tests": [[case_name, count]],
+                        "ignored": [[case_name, skipped]] if skipped else [],
+                    }
+                )
+            )
+            return root
+
+        reference = record("ref", "compare-test-inventory", "f" * 40, 3, 0)
+        current = record("now", "measure-workspace-cpu", self.rev, 2, 1)
+        roots = [reference, current]
+        result = coverage(roots, self.root, self.rev, self.tree, self.base)
+        self.assertEqual(
+            (
+                result["tests_removed"],
+                result["active_removed"],
+                result["ignored_added"],
+            ),
+            (1, 2, 1),
+        )
+        self.assertNotIn("time_ratio", result)
+        self.assertNotIn("elapsed_ns", result)
+        with self.assertRaises(CheckFailed):
+            coverage(roots, self.root / "bad", self.rev, self.tree, "0" * 40)
+        with self.assertRaises(CheckFailed):
+            coverage(roots, self.root / "dirty", self.rev, "1" * 40, self.base)
+        file = next(current.rglob("inventory.json"))
+        payload = json.loads(file.read_text())
+        payload["tests"][0][1] = 3
+        file.write_text(json.dumps(payload))
+        with self.assertRaises(CheckFailed):
+            coverage(roots, self.root / "wrong", self.rev, self.tree, self.base)
 
     def test_failed_round_is_retained_without_polluting_medians(self):
         data, manifest = self.read()

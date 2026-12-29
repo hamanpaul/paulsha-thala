@@ -35,7 +35,7 @@ def groups(artifacts, slow):
     for name in (
         *(name for name in slow if name not in {"github_refresh", "m5_trial_gate"}),
         "m5_egress_capture_scripts",
-        "c9_installer_process",
+        "m5_pair_run_script",
         "wp14d_r4_scripts",
         "m5_report",
         "wp12b_r6_rulings",

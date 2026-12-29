@@ -55,6 +55,16 @@ def test_database_targets_remain_in_the_slow_queue_after_scripts():
                         "m5_egress_capture_scripts", "github_refresh", "m5_trial_gate", "other"]
 
 
+def test_script_starts_early_and_installer_stays_in_the_full_suite():
+    names = ["m5_pair_run_script", "c9_installer_process", "other", "github_refresh"]
+    batches = gate.groups([artifact(name) for name in names], ["github_refresh"])
+    assert batches[2:-1] == [
+        ["--test", "m5_pair_run_script"],
+        ["--test", "github_refresh"],
+        ["--test", "c9_installer_process", "--test", "other"],
+    ]
+
+
 def test_parallel_batches_respect_cpu_affinity_and_limit(monkeypatch):
     monkeypatch.setattr(gate.sys, "platform", "linux")
     for cpus, batches in [(1, 1), (3, 1), (4, 2), (10, 6), (20, 12), (200, 12)]:

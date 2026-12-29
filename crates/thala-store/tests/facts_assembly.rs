@@ -22,7 +22,7 @@ use thala_domain::worktree::{
     worktree_cleanup, worktree_condition, WorktreeEvent, WorktreeIntent, WorktreeOutcome,
     WorktreeReason, WorktreeRecord,
 };
-use thala_store::connection::{open_fixture_in_memory, StoreError};
+use thala_store::connection::{open_in_memory, StoreError};
 use thala_store::facts::load_claim_facts;
 use thala_testkit::builders::{
     assert_both_paths, facts_git_for_test, reviewer_model, write_claim_facts_fixture,
@@ -30,7 +30,7 @@ use thala_testkit::builders::{
 };
 
 fn assert_materialized_facts(facts: thala_domain::facts::ClaimFacts) {
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &facts).unwrap();
 
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
@@ -163,7 +163,7 @@ fn m2_adv_16_sqlite_facts_keep_accepted_output_without_candidate_ref() {
     };
     facts.worktrees.push(worktree.clone());
 
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let mut loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
     loaded.current_runtime_instance_id = "current-runtime".into();
@@ -326,7 +326,7 @@ fn m2_adv_16_sqlite_live_candidate_ref_allows_worktree_cleanup() {
     let worktree = worktree_for_candidate(&mut facts, &candidate, "live-ref");
     facts.worktrees.push(worktree.clone());
     add_live_candidate_ref(&mut facts, &candidate, "live");
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
 
     let loaded = check_loaded_worktree_outcome(
@@ -363,7 +363,7 @@ fn m2_adv_16_sqlite_candidate_not_retained_allows_unaccepted_output_cleanup() {
         },
         seq: Seq(facts.observed_seq.0 + 15),
     });
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
 
     let loaded = check_loaded_worktree_outcome(
@@ -412,7 +412,7 @@ fn m2_adv_29_sqlite_conflict_resolution_output_tracks_accepted_job_and_reference
     }
 
     let (facts, candidate, _, worktree) = prepared();
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let loaded = check_loaded_worktree_outcome(
         &connection,
@@ -461,7 +461,7 @@ fn m2_adv_29_sqlite_conflict_resolution_output_tracks_accepted_job_and_reference
     facts.jobs.push(current);
     assert_eq!(worktree.intent.job, producer);
 
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let loaded = check_loaded_worktree_outcome(
         &connection,
@@ -497,7 +497,7 @@ fn m2_adv_30_sqlite_builder_without_candidate_or_decision_keeps_worktree() {
     let worktree = worktree_for_job_ref(&mut facts, &producer, "empty-output");
     facts.worktrees.push(worktree.clone());
 
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &facts).unwrap();
     let loaded = check_loaded_worktree_outcome(
         &connection,
@@ -571,7 +571,7 @@ fn m2_adv_34_sqlite_intent_only_builder_worktree_recycles_without_disposition() 
     assert_eq!(worktree.events[0].1, WorktreeEvent::Intended);
     facts.worktrees.push(worktree.clone());
 
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     thala_store::write::append_worktree_event(
         &connection,
@@ -703,7 +703,7 @@ fn cross_claim_worktree_fixture(
         add_live_candidate_ref(&mut child, &child_candidate, "cross-claim");
     }
 
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &parent).unwrap();
     write_claim_facts_fixture(&connection, &child).unwrap();
     connection
@@ -901,7 +901,7 @@ fn store_loads_latest_authorization_content_and_version() {
     latest.max_concurrent_jobs_global = 3;
     facts.authorization_latest_version = 2;
     facts.latest_authorization = Some(latest.clone());
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     let expected = write_claim_facts_fixture(&connection, &facts).unwrap();
 
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
@@ -918,7 +918,7 @@ fn store_loads_latest_spec_content_and_version() {
     latest.scope.push_str(" revised");
     facts.spec_latest_version = latest.version;
     facts.latest_spec = Some(latest.clone());
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     let expected = write_claim_facts_fixture(&connection, &facts).unwrap();
 
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
@@ -932,7 +932,7 @@ fn store_loads_latest_spec_content_and_version() {
 fn missing_target_tip_snapshot_is_an_explicit_store_error() {
     let mut facts = ClaimFactsBuilder::t0();
     facts.snapshots.remove(&SnapshotKind::GitTargetTip);
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
 
     let error = load_claim_facts(&connection, &facts.claim.id).unwrap_err();
@@ -944,7 +944,7 @@ fn missing_target_tip_snapshot_is_an_explicit_store_error() {
 
 #[test]
 fn target_tip_snapshot_selection_is_scoped_to_the_claim() {
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
     let own_tip = facts.snapshots[&SnapshotKind::GitTargetTip].clone();
     for (repo, branch, commit, seq) in [
@@ -1033,7 +1033,7 @@ fn target_tip_snapshot_selection_is_scoped_to_the_claim() {
 
 #[test]
 fn store_does_not_infer_current_runtime_instance_from_historical_jobs() {
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
 
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
@@ -1059,7 +1059,7 @@ fn workspace_capacity_from_worktrees() {
             (Seq(2), WorktreeEvent::Created),
         ],
     });
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
 
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
@@ -1077,7 +1077,7 @@ fn assemble_gates_reads_all_gate_rows_not_synthesized() {
     facts
         .gate_sources
         .insert(second.identity(), second_source.clone());
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
 
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
@@ -1094,7 +1094,7 @@ fn assemble_gates_reads_all_gate_rows_not_synthesized() {
     let mut no_gates = ClaimFactsBuilder::t0();
     no_gates.gates.clear();
     no_gates.gate_sources.clear();
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &no_gates).unwrap();
     assert!(load_claim_facts(&connection, &no_gates.claim.id)
         .unwrap()
@@ -1122,7 +1122,7 @@ fn assemble_gates_ordered_by_id_then_revision() {
     .into_iter()
     .collect();
 
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
     let mut expected = facts.gates.clone();
@@ -1148,7 +1148,7 @@ fn gate_sources_filled_from_source_commit() {
     facts
         .gate_sources
         .insert(facts.gates[0].identity(), source.clone());
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
 
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
@@ -1163,7 +1163,7 @@ fn candidate_touched_paths_filled() {
     facts
         .candidate_touched_paths
         .insert(candidate.clone(), paths.clone());
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
 
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
@@ -1172,7 +1172,7 @@ fn candidate_touched_paths_filled() {
 
 #[test]
 fn evidence_seq_filled_from_created_seq() {
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
     for evidence in &loaded.evidence {
@@ -1189,7 +1189,7 @@ fn evidence_seq_filled_from_created_seq() {
 
 #[test]
 fn watermark_above_content_is_invalid_data() {
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
     connection
         .execute(
@@ -1211,7 +1211,7 @@ fn watermark_above_content_is_invalid_data() {
 
 #[test]
 fn authorization_watermark_above_content_is_invalid_data() {
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
     let mut mismatched = facts.authorization.clone();
     mismatched.version = 1;
@@ -1248,7 +1248,7 @@ fn assert_other_claim_job_blocks_with_limits(
     subscription_limit: u32,
     mixed_gate_outputs: bool,
 ) {
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     let mut seed = ClaimFactsBuilder::new("claim-capacity-b").build();
     seed.budgets.push(
         Budget::new(
@@ -1344,7 +1344,7 @@ fn assert_other_claim_job_blocks_with_limits(
 
 #[test]
 fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = open_in_memory().unwrap();
     let astra = AgentModel {
         harness: "codex".into(),
         model: "gpt-6-astra".into(),
@@ -1519,7 +1519,7 @@ fn load_with_revision(
             (Seq(2), WorktreeEvent::Created),
         ],
     });
-    let connection = open_fixture_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let mut next = facts.authorization.clone();
     next.version += 1;

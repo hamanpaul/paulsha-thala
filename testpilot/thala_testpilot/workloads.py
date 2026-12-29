@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
+from pathlib import Path
 
 from .build import probe_case
 from .ci import policy, python_checks, source_tree_contract, t0, workspace
@@ -104,6 +107,37 @@ def cargo(run: Run, subcommand: str, *args: str) -> dict:
         subcommand in {"test", "check", "fmt", "clippy", "build"}, "不支援的 Cargo 命令"
     )
     return summary(run.run("cargo", subcommand, *args, merge=True))
+
+
+def build_storage(run: Run) -> dict:
+    # Cargo 的回報須與這份 checkout 的專屬目錄一致。禁止以另一份建置的結果充數。
+    meta = run.run(
+        "cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version=1"
+    )
+    target = Path(json.loads(meta.text())["target_directory"]).resolve()
+    check(target == run.target.resolve(), "Cargo 實際建置目錄和指定目錄不符")
+    target.mkdir(parents=True, exist_ok=True)
+    storage = {}
+    for key, path in (
+        ("root", Path("/")),
+        ("repo", run.root),
+        ("target", target),
+        ("scratch", run.work),
+        ("tmp", Path(run.env["TMPDIR"])),
+    ):
+        device = path.stat().st_dev
+        if key in {"target", "scratch", "tmp"}:
+            with tempfile.TemporaryFile(dir=path) as probe:
+                check(
+                    os.fstat(probe.fileno()).st_dev == device, f"{key} 暫存檔裝置不符"
+                )
+        stats = os.statvfs(path)
+        storage[key] = {
+            "device": device,
+            "total_bytes": stats.f_blocks * stats.f_frsize,
+            "available_bytes": stats.f_bavail * stats.f_frsize,
+        }
+    return {**meta.metrics(), "storage": storage, "locations": len(storage)}
 
 
 def fixture_cleanup(run: Run) -> dict:
@@ -381,6 +415,7 @@ actions = {
     "probe": probe_case,
     "gate": gate,
     "cargo": cargo,
+    "build-storage": build_storage,
     "fixture-cleanup": fixture_cleanup,
     "forge-timing": forge_timing,
     "installer-probes": installer_probes,

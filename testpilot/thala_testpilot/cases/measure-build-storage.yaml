@@ -1,0 +1,14 @@
+id: measure-build-storage
+name: 核對 Cargo 建置目錄與測試暫存檔的裝置，記錄可用空間
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - build-storage
+  timeout: 120
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    locations: 5

@@ -295,3 +295,22 @@ def test_default_batch_threads_follow_worker_limit(monkeypatch):
             assert threads == {"--lib": lib_threads, "--bins": other_threads,
                                "--test": other_threads, "--doc": other_threads}
     assert "RUST_TEST_THREADS" not in os.environ
+
+
+def test_release_can_run_independent_databases_together(monkeypatch):
+    monkeypatch.setattr(gate, "slow_tests", lambda: ["release"])
+    out = b"\n".join(json.dumps(artifact(name)).encode() for name in ["release", "other"])
+    build = subprocess.CompletedProcess([], 0, out)
+    for workers, explicit, expected in [(12, None, "6"), (4, None, "4"), (12, "2", "2")]:
+        monkeypatch.setattr(gate, "worker_count", lambda n=workers: n)
+        if explicit:
+            monkeypatch.setenv("RUST_TEST_THREADS", explicit)
+        else:
+            monkeypatch.delenv("RUST_TEST_THREADS", raising=False)
+        with patch.object(subprocess, "run", return_value=build), \
+                patch.object(subprocess, "call", return_value=0) as execute:
+            assert gate.main(["cargo", "test", "--workspace", "--no-fail-fast"]) == 0
+            batches = [(call.args[0][4:], call.kwargs["env"]["RUST_TEST_THREADS"])
+                       for call in execute.call_args_list if "--test" in call.args[0]]
+        assert sorted(batches) == [(["--test", "other"], explicit or "3"),
+                                   (["--test", "release"], expected)]

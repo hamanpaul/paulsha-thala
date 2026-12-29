@@ -92,7 +92,9 @@ def main(cargo):
 
     def run(batch):
         env = os.environ.copy()
-        env.setdefault("RUST_TEST_THREADS", str(min(workers, 10 if batch == ["--lib"] else 3)))
+        # release 的獨立資料庫準備可以與還原鎖的等待重疊。
+        limit = 10 if batch == ["--lib"] else 6 if batch == ["--test", "release"] else 3
+        env.setdefault("RUST_TEST_THREADS", str(min(workers, limit)))
         # 各批完成時整段印出，避免不同測試的錯誤訊息交錯。
         with tempfile.TemporaryFile() as log:
             status = subprocess.call([*cargo, *batch, *harness], env=env, stdout=log, stderr=subprocess.STDOUT)

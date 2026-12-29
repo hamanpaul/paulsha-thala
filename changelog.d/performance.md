@@ -1,6 +1,7 @@
 ### Changed
 
 - TestPilot 新增 probe-process-scope，核對 procfs 和目前 PID，記錄可見程序數與可用 CPU，供安裝演練和完整測試對照。
+- Linux 工作區測試將獨立 release 批次的預設並行上限調到 6 條執行緒，仍遵循可用 CPU 和呼叫端的執行緒設定。
 - TestPilot 新增 probe-build-device，僅透過 Linux 核心資訊核對裝置是否離線、是否有可寫掛載及 ext4 緊急唯讀狀態。
 - 外連判定讀完歷史後釋放專用唯讀連線的 SQLite schema 暫存，維護鎖仍持有到指令結束。
 - TestPilot 新增 probe-egress-cache，核對外連歷史讀取後的 schema 記憶體、唯讀設定及維護共享鎖。

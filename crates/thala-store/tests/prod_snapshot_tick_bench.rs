@@ -54,9 +54,13 @@ where
 }
 
 // 每輪照原順序走完查詢並驗證每個 ID，只計數，不保留整批字串。
-fn scan_ids(conn: &Connection, sql: &str) -> rusqlite::Result<usize> {
+fn scan_ids(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<usize> {
     let mut statement = conn.prepare(sql)?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query(params)?;
     let mut count = 0;
     while let Some(row) = rows.next()? {
         // 有效的文字直接借用。欄位型別或 UTF-8 不符時仍讓原解碼器回報相同的錯誤。
@@ -68,40 +72,23 @@ fn scan_ids(conn: &Connection, sql: &str) -> rusqlite::Result<usize> {
     Ok(count)
 }
 
-fn scan_snapshot_ids(conn: &Connection) -> usize {
-    scan_ids(
-        conn,
+// 和 runtime 相同，每次查詢在同一個 SQLite snapshot 判斷隔離表是否為空。
+// 三組掃描仍逐列核對 ID，保留原有的排序與觀測種類條件。
+fn scan_snapshot_ids(conn: &Connection, kind: Option<&str>) -> usize {
+    let filter = if kind.is_some() {
+        "s.kind = ?1 AND"
+    } else {
+        ""
+    };
+    let sql = format!(
         "SELECT s.snapshot_id FROM snapshots s
-             WHERE NOT EXISTS (
-               SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
-             )
-             ORDER BY s.observed_seq, s.snapshot_id",
-    )
-    .unwrap()
-}
-
-fn scan_runtime_discovery_ids(conn: &Connection) -> usize {
-    scan_ids(
-        conn,
-        "SELECT s.snapshot_id FROM snapshots s
-             WHERE s.kind = 'agent_capability' AND NOT EXISTS (
-               SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
-             )
-             ORDER BY s.observed_seq, s.snapshot_id",
-    )
-    .unwrap()
-}
-
-fn scan_runtime_subscription_ids(conn: &Connection) -> usize {
-    scan_ids(
-        conn,
-        "SELECT s.snapshot_id FROM snapshots s
-             WHERE s.kind = 'quota' AND NOT EXISTS (
-               SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
-             )
-             ORDER BY s.observed_seq, s.snapshot_id",
-    )
-    .unwrap()
+         WHERE {filter} (
+           NOT EXISTS (SELECT snapshot_id FROM isolated_snapshots)
+           OR NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
+         )
+         ORDER BY s.observed_seq, s.snapshot_id"
+    );
+    scan_ids(conn, &sql, rusqlite::params_from_iter(kind)).unwrap()
 }
 
 #[test]
@@ -116,9 +103,22 @@ fn id_scans_filter_isolated_snapshots_and_preserve_decoding_errors() {
          INSERT INTO isolated_snapshots VALUES (x'ff');",
     )
     .unwrap();
-    assert_eq!(scan_snapshot_ids(&conn), 4);
-    assert_eq!(scan_runtime_subscription_ids(&conn), 2);
-    assert_eq!(scan_runtime_discovery_ids(&conn), 1);
+    assert_eq!(scan_snapshot_ids(&conn, None), 4);
+    assert_eq!(scan_snapshot_ids(&conn, Some("quota")), 2);
+    assert_eq!(scan_snapshot_ids(&conn, Some("agent_capability")), 1);
+    conn.execute_batch(
+        "DELETE FROM snapshots WHERE typeof(snapshot_id) = 'blob';
+         DELETE FROM isolated_snapshots;",
+    )
+    .unwrap();
+    assert_eq!(scan_snapshot_ids(&conn, None), 4);
+    assert_eq!(scan_snapshot_ids(&conn, Some("quota")), 2);
+    assert_eq!(scan_snapshot_ids(&conn, Some("agent_capability")), 1);
+    conn.execute("INSERT INTO isolated_snapshots VALUES ('中文')", [])
+        .unwrap();
+    assert_eq!(scan_snapshot_ids(&conn, None), 3);
+    assert_eq!(scan_snapshot_ids(&conn, Some("quota")), 1);
+    assert_eq!(scan_snapshot_ids(&conn, Some("agent_capability")), 1);
     for invalid in ["NULL", "1", "1.5", "x'ff'", "CAST(x'ff' AS TEXT)"] {
         let sql = format!("SELECT 'ok' UNION ALL SELECT {invalid}");
         let expected = conn
@@ -128,7 +128,7 @@ fn id_scans_filter_isolated_snapshots_and_preserve_decoding_errors() {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap_err();
-        let actual = scan_ids(&conn, &sql).unwrap_err();
+        let actual = scan_ids(&conn, &sql, []).unwrap_err();
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{invalid}");
     }
 }
@@ -218,19 +218,19 @@ fn prod_snapshot_tick_load_path_benchmark() {
 
             let _ = time_step(&mut per_replay, "snapshots_scan", || {
                 let start = Instant::now();
-                let count = scan_snapshot_ids(&connection);
+                let count = scan_snapshot_ids(&connection, None);
                 debug_assert!(count > 0);
                 start.elapsed()
             });
             let _ = time_step(&mut per_replay, "runtime_discovery_scan", || {
                 let start = Instant::now();
-                let count = scan_runtime_discovery_ids(&connection);
+                let count = scan_snapshot_ids(&connection, Some("agent_capability"));
                 debug_assert!(count > 0);
                 start.elapsed()
             });
             let _ = time_step(&mut per_replay, "runtime_subscription_scan", || {
                 let start = Instant::now();
-                let count = scan_runtime_subscription_ids(&connection);
+                let count = scan_snapshot_ids(&connection, Some("quota"));
                 debug_assert!(count > 0);
                 start.elapsed()
             });

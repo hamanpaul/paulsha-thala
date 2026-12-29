@@ -9,7 +9,7 @@ use thala_store::{facts, write};
 /// Startup step 9: read persisted gates. A down-origin drain is closed later by
 /// `dispatch_open`, after the current runtime has reconciled and Core is running.
 pub fn load(connection: &Connection) -> io::Result<()> {
-    facts::load_dispatch_gates(connection)
+    facts::load_open_dispatch_gates(connection)
         .map(|_| ())
         .map_err(store_io)
 }
@@ -18,7 +18,7 @@ pub fn load(connection: &Connection) -> io::Result<()> {
 /// in its write transaction, so a gate committed after this read still blocks launch.
 pub fn dispatch_open(connection: &Connection) -> io::Result<bool> {
     reconcile_after_core_ready(connection)?;
-    facts::load_dispatch_gates(connection)
+    facts::load_open_dispatch_gates(connection)
         .map(|gates| launch_allowed(&gates))
         .map_err(store_io)
 }
@@ -32,7 +32,7 @@ pub(crate) fn reconcile_after_core_ready(connection: &Connection) -> io::Result<
 
 /// Guard all externally visible Git operations while a release switch is open.
 pub fn git_effects_open(connection: &Connection) -> io::Result<bool> {
-    facts::load_dispatch_gates(connection)
+    facts::load_open_dispatch_gates(connection)
         .map(|gates| git_effects_allowed(&gates))
         .map_err(store_io)
 }

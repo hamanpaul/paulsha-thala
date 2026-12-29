@@ -224,7 +224,7 @@ fn read_store(config: &DaemonConfig) -> Result<Option<StoreSnapshot>, CliError> 
     }
     let connection = thala_store::connection::open_read_only(path)
         .map_err(|_| health_unhealthy("狀態庫無法讀取"))?;
-    let gates = thala_store::facts::load_dispatch_gates(&connection)
+    let gates = thala_store::facts::load_open_dispatch_gates(&connection)
         .map_err(|_| health_unhealthy("狀態庫無法讀取"))?;
     let refresh = thala_store::facts::load_refresh_freshness(&connection)
         .map_err(|_| health_unhealthy("狀態庫無法讀取"))?;

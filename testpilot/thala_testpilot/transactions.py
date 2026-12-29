@@ -305,6 +305,74 @@ def statement_inventory(run: Run) -> dict:
     return {"cpu": cpu, "samples": len(data), "capacities": len(CAPACITIES)}
 
 
+def dispatch_gates(run: Run) -> dict:
+    before, revision = baseline(run)
+    original = """
+fn open_gates(db: &Connection) -> Result<Vec<thala_domain::release::DispatchGateRecord>, thala_store::connection::StoreError> {
+    Ok(load_dispatch_gates(db)?.into_iter().filter(|g| g.closed_seq.is_none()).collect())
+}"""
+    current = "use thala_store::facts::load_open_dispatch_gates as open_gates;"
+    variants = [
+        (version, ctx, compile_probe(ctx, "dispatch_gates", support=support))
+        for version, ctx, support in (
+            ("baseline", before, original),
+            ("candidate", run, current),
+        )
+    ]
+    reference, actual = [ctx.run(tool, "check").text() for _, ctx, tool in variants]
+    checks = len(reference.splitlines())
+    check(checks == 169 and actual == reference, "派工 gate 順序或錯誤不符")
+    cpu = str(min(os.sched_getaffinity(0)))
+    samples = []
+    for count, width, reps in (
+        (0, 0, 1000),
+        (128, 64, 100),
+        (16384, 128, 5),
+        (8192, 4096, 1),
+    ):
+        db = run.work / f"gates-{count}.db"
+        with closing(sqlite3.connect(db)) as c, c:
+            c.executescript("""
+                CREATE TABLE dispatch_gates(gate_id TEXT PRIMARY KEY,reason TEXT NOT NULL,
+                    origin TEXT NOT NULL,detail TEXT NOT NULL,opened_seq INTEGER NOT NULL,closed_seq INTEGER);
+                CREATE UNIQUE INDEX dispatch_gates_one_open_per_reason ON dispatch_gates(reason) WHERE closed_seq IS NULL;
+                INSERT INTO dispatch_gates VALUES ('b','drain','down','查核',5,NULL),('a','intake_closed','manual','',5,NULL);""")
+            c.execute(
+                """WITH RECURSIVE n(i) AS (SELECT 1 WHERE ?1>0 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                INSERT INTO dispatch_gates SELECT 'c'||i,'disk_critical','daemon',?2,2*i,2*i+1 FROM n""",
+                (count, "x" * width),
+            )
+            check(
+                c.execute("SELECT count(*) FROM dispatch_gates").fetchone()[0]
+                == count + 2,
+                "gate 歷史筆數不符",
+            )
+        expected = None
+        for i in range(5):
+            for label, ctx, tool in variants[::-1] if i % 2 else variants:
+                result = ctx.run("taskset", "-c", cpu, tool, db, str(reps))
+                value = result.text()
+                if expected is None:
+                    expected = value
+                check(value == expected, "尚未關閉的 gate 不符")
+                samples.append(
+                    {
+                        "workload": f"closed-{count}-{width}",
+                        "version": label,
+                        "repetitions": reps,
+                        "ns": int(result.stderr.read_text()),
+                        "round": i,
+                        **result.metrics(),
+                    }
+                )
+    return {
+        "baseline": revision,
+        "checks": checks,
+        "cpu": int(cpu),
+        **record(run, samples),
+    }
+
+
 def dispatch_cache(run: Run) -> dict:
     before, rev = baseline(run)
     variants = [

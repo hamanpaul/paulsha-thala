@@ -296,11 +296,8 @@ fn drain_status(connection: &rusqlite::Connection) -> Result<DrainStatus, CliErr
             |row| row.get(0),
         )
         .map_err(|_| CliError::Store)?;
-    let gates = thala_store::facts::load_dispatch_gates(connection)
-        .map_err(|_| CliError::Store)?
-        .into_iter()
-        .filter(|gate| gate.closed_seq.is_none())
-        .collect();
+    let gates =
+        thala_store::facts::load_open_dispatch_gates(connection).map_err(|_| CliError::Store)?;
     Ok(DrainStatus {
         active_jobs: u64::try_from(active_jobs).map_err(|_| CliError::Store)?,
         pending_git_operations: u64::try_from(pending_git_operations)

@@ -644,23 +644,17 @@ pub fn set_dispatch_gate_tx(
     }
 }
 
-fn dispatch_gates_tx(
-    tx: &rusqlite::Connection,
-) -> Result<Vec<thala_domain::release::DispatchGateRecord>, StoreError> {
-    crate::facts::load_dispatch_gates(tx)
-}
-
 fn launch_gate_open_tx(tx: &rusqlite::Connection) -> Result<bool, StoreError> {
-    Ok(thala_domain::release::launch_allowed(&dispatch_gates_tx(
-        tx,
-    )?))
+    Ok(thala_domain::release::launch_allowed(
+        &crate::facts::load_open_dispatch_gates(tx)?,
+    ))
 }
 
 fn require_no_release_switch(tx: &Transaction<'_>) -> Result<(), StoreError> {
-    if dispatch_gates_tx(tx)?.iter().any(|gate| {
-        gate.reason == thala_domain::release::DispatchGateReason::ReleaseSwitch
-            && gate.closed_seq.is_none()
-    }) {
+    if crate::facts::load_open_dispatch_gates(tx)?
+        .iter()
+        .any(|gate| gate.reason == thala_domain::release::DispatchGateReason::ReleaseSwitch)
+    {
         Err(StoreError::ReleaseSwitchInProgress)
     } else {
         Ok(())
@@ -668,15 +662,15 @@ fn require_no_release_switch(tx: &Transaction<'_>) -> Result<(), StoreError> {
 }
 
 fn require_submit_open(tx: &Transaction<'_>, smoke: bool) -> Result<(), StoreError> {
-    let gates = dispatch_gates_tx(tx)?;
+    let gates = crate::facts::load_open_dispatch_gates(tx)?;
     let claims = tx.query_row("SELECT count(*) FROM claims", [], |row| {
         row.get::<_, i64>(0)
     })?;
     if !thala_domain::release::submit_allowed(&gates, claims as u32, smoke) {
-        if gates.iter().any(|gate| {
-            gate.reason == thala_domain::release::DispatchGateReason::ReleaseSwitch
-                && gate.closed_seq.is_none()
-        }) {
+        if gates
+            .iter()
+            .any(|gate| gate.reason == thala_domain::release::DispatchGateReason::ReleaseSwitch)
+        {
             return Err(StoreError::ReleaseSwitchInProgress);
         }
         return Err(StoreError::IntakeClosed);
@@ -2171,10 +2165,9 @@ pub fn submit_smoke_claim(
         if claim_count != 0 {
             return Err(StoreError::IntakeClosed);
         }
-        let intake_closed = dispatch_gates_tx(tx)?.iter().any(|gate| {
-            gate.reason == thala_domain::release::DispatchGateReason::IntakeClosed
-                && gate.closed_seq.is_none()
-        });
+        let intake_closed = crate::facts::load_open_dispatch_gates(tx)?
+            .iter()
+            .any(|gate| gate.reason == thala_domain::release::DispatchGateReason::IntakeClosed);
         if !intake_closed {
             return Err(StoreError::IntakeClosed);
         }

@@ -128,6 +128,7 @@ impl_from_json!(
     thala_domain::budget::UsageRecord,
     thala_domain::job::UidLeaseRecord,
     thala_domain::job::CredentialGrantRecord,
+    thala_domain::release::DispatchGateReason,
     thala_domain::release::PromotionStateKind,
     thala_domain::release::ReleasePromotionRecord,
     thala_domain::release::ReleaseRequestRecord,
@@ -3371,43 +3372,59 @@ fn visit_gate_rows(
     Ok(())
 }
 
-/// Load the durable M4 gate history used by dispatch and external-effect guards.
+/// 載入完整 gate 歷史，包含已關閉的記錄。
 pub fn load_dispatch_gates(
     connection: &Connection,
+) -> Result<Vec<thala_domain::release::DispatchGateRecord>, StoreError> {
+    read_dispatch_gates(connection, false)
+}
+
+/// 核對同樣的歷史，但只保留尚未關閉的 gate，供派工與 git 操作等判斷使用。
+pub fn load_open_dispatch_gates(
+    connection: &Connection,
+) -> Result<Vec<thala_domain::release::DispatchGateRecord>, StoreError> {
+    read_dispatch_gates(connection, true)
+}
+
+fn read_dispatch_gates(
+    connection: &Connection,
+    open_only: bool,
 ) -> Result<Vec<thala_domain::release::DispatchGateRecord>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT reason, opened_seq, closed_seq, detail FROM dispatch_gates
          ORDER BY opened_seq, gate_id",
     )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-    rows.into_iter()
-        .map(|row| {
-            let (reason, opened_seq, closed_seq, detail) = row;
-            Ok(thala_domain::release::DispatchGateRecord {
-                reason: serde_json::from_str(&format!("\"{reason}\""))?,
-                opened_seq: Seq(u64::try_from(opened_seq)
-                    .map_err(|_| StoreError::InvalidData("dispatch gate 序號為負值".into()))?),
-                closed_seq: closed_seq
-                    .map(|value| {
-                        u64::try_from(value).map(Seq).map_err(|_| {
-                            StoreError::InvalidData("dispatch gate close 序號為負值".into())
-                        })
+    let mut rows = statement.query([])?;
+    let mut gates = Ok(Vec::new());
+    while let Some(row) = rows.next()? {
+        // 原本先取出所有欄位才解碼。保留第一個解碼錯誤，後續 SQLite 欄位錯誤仍優先回報。
+        let reason = text_column(row, 0)?;
+        let opened_seq = row.get::<_, i64>(1)?;
+        let closed_seq = row.get::<_, Option<i64>>(2)?;
+        let detail = text_column(row, 3)?;
+        gates = gates.and_then(|mut records| {
+            let reason = decode_quoted(&reason)?;
+            let opened_seq = Seq(u64::try_from(opened_seq)
+                .map_err(|_| StoreError::InvalidData("dispatch gate 序號為負值".into()))?);
+            let closed_seq = closed_seq
+                .map(|value| {
+                    u64::try_from(value).map(Seq).map_err(|_| {
+                        StoreError::InvalidData("dispatch gate close 序號為負值".into())
                     })
-                    .transpose()?,
-                detail,
-            })
-        })
-        .collect()
+                })
+                .transpose()?;
+            if !open_only || closed_seq.is_none() {
+                records.push(thala_domain::release::DispatchGateRecord {
+                    reason,
+                    opened_seq,
+                    closed_seq,
+                    detail: detail.into_owned(),
+                });
+            }
+            Ok(records)
+        });
+    }
+    gates
 }
 
 fn load_evidence_seq(
@@ -5342,6 +5359,52 @@ pub fn latest_planner_output_diagnostic(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_dispatch_gates_validate_closed_rows_and_sqlite_errors_first() {
+        use super::{load_dispatch_gates, load_open_dispatch_gates, StoreError};
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE dispatch_gates(gate_id, reason, opened_seq, closed_seq, detail);
+               INSERT INTO dispatch_gates VALUES
+               ('c', 'release_switch', 2, NULL, '第三筆'),
+               ('a', 'dr\u0061in', 1, 2, '已關閉'),
+               ('b', 'intake_closed', 2, NULL, '第二筆');"#,
+        )
+        .unwrap();
+        let all = load_dispatch_gates(&db).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all[0].reason,
+            thala_domain::release::DispatchGateReason::Drain
+        );
+        assert_eq!(all[1].detail, "第二筆");
+        assert_eq!(all[2].detail, "第三筆");
+        assert_eq!(load_open_dispatch_gates(&db).unwrap(), all[1..]);
+
+        for load in [load_dispatch_gates, load_open_dispatch_gates] {
+            let tx = db.unchecked_transaction().unwrap();
+            tx.execute_batch("UPDATE dispatch_gates SET closed_seq=-1 WHERE gate_id='a'")
+                .unwrap();
+            assert!(
+                matches!(load(&tx), Err(StoreError::InvalidData(message)) if message=="dispatch gate close 序號為負值")
+            );
+            tx.execute_batch("UPDATE dispatch_gates SET reason='?' WHERE gate_id='a'")
+                .unwrap();
+            assert!(matches!(load(&tx), Err(StoreError::Json(_))));
+            tx.execute_batch(
+                "UPDATE dispatch_gates SET detail=CAST(X'FF' AS TEXT) WHERE gate_id='c'",
+            )
+            .unwrap();
+            assert!(matches!(
+                load(&tx),
+                Err(StoreError::Sqlite(
+                    rusqlite::Error::FromSqlConversionFailure(3, _, _)
+                ))
+            ));
+        }
+        assert_eq!(load_dispatch_gates(&db).unwrap(), all);
+    }
+
     #[test]
     fn job_inputs_only_reuse_identical_text_in_the_same_read() {
         let c = rusqlite::Connection::open_in_memory().unwrap();

@@ -664,10 +664,10 @@ fn apply_watermarks(
     if volumes.is_empty() {
         return Ok(());
     }
-    let gate_open = thala_store::facts::load_dispatch_gates(connection)
+    let gate_open = thala_store::facts::load_open_dispatch_gates(connection)
         .map_err(|error| io::Error::other(error.to_string()))?
         .iter()
-        .any(|gate| gate.reason == DispatchGateReason::DiskCritical && gate.closed_seq.is_none());
+        .any(|gate| gate.reason == DispatchGateReason::DiskCritical);
     let report = state.report.get_or_insert_with(DiskReport::default);
     for usage in &mut volumes {
         usage.thala_bytes = report

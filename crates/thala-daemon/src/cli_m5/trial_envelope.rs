@@ -1234,9 +1234,9 @@ fn cause_label(cause: SuspensionCauseKind) -> &'static str {
 }
 
 fn intake_closed(conn: &Connection) -> Result<bool, StoreError> {
-    Ok(thala_store::facts::load_dispatch_gates(conn)?
+    Ok(thala_store::facts::load_open_dispatch_gates(conn)?
         .iter()
-        .any(|gate| gate.reason == DispatchGateReason::IntakeClosed && gate.closed_seq.is_none()))
+        .any(|gate| gate.reason == DispatchGateReason::IntakeClosed))
 }
 
 fn map_store(error: StoreError) -> CliError {

@@ -103,6 +103,7 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 - `probe-snapshot-order` 比對六種查詢的 ID 與完整內容，包含隔離表為空和有資料的情形。每項取三次的執行時間和執行緒 CPU 中位數。觀測索引只建立在暫存副本。
 - `probe-snapshot-filters` 只在合成副本建立兩個索引。各用有、無隔離紀錄的副本比較四種查詢，核對每個欄位的內容、順序和筆數。`scans.json` 記錄副本大小與每組計時，不列入正式版重讀成績。
 - `test-envelope` 分別跑寫檔單元測試和 envelope 整合測試。`compare-doctor-output` 比對五種報告的內容和權限，另驗證寫入超過檔案大小上限、目標是目錄及暫存檔已存在時的行為。
+- `compare-dispatch-gates` 對照 169 組歷史與啟用中的 gate，包含同序號、跳脫字元、負值、無效型別和損壞的 UTF-8。四種歷史長度各交錯量測五輪，記錄相同 CPU 的時間和程序峰值 RSS。
 - `compare-gate-records` 比對 15,688 組 gate 歷史及各欄位解碼失敗的次序。三種資料規模各量測全部記錄、指定記錄及 review 查詢，記錄每組的時間與峰值記憶體。
 - `compare-evidence-selection` 比對 64 組採信與解碼錯誤的排列。每筆效能樣本從相同資料庫的獨立副本開始，計時不含複製與清理，最多加入 65,536 筆無關結果。
 - `compare-installer-files` 核對 244 種長度，另核對目錄、檔案不存在與符號連結。`compare-evidence-files` 核對 64,938 組輸入、短讀取與區段交界，並量測二進位、文字、JSON、密集標點及八種樣式均命中的輸入。兩案都以同一檔案的摘要核對輸出。

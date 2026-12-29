@@ -18,6 +18,7 @@ steps:
   - 'cred::'
   - 'skills::'
   - 'wrapper::'
+  - 'agents::tests::harness_table_paths_'
   timeout: 3600
 pass_criteria:
 - step: run
@@ -26,4 +27,4 @@ pass_criteria:
     failed: 0
     ignored: 1
   at_least:
-    passed: 55
+    passed: 56

@@ -932,6 +932,52 @@ mod tests {
     }
 
     #[test]
+    fn harness_table_paths_keep_priority_and_first_unknown_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for name in ["copilot", "agy", "claude", "pi", "codex"] {
+            let file = format!("{name}.json");
+            std::fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("harness")
+                    .join(&file),
+                root.join(&file),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("skip.JSON"), "").unwrap();
+        std::fs::create_dir(root.join("abc.json")).unwrap();
+        let kinds = load_harness_command_tables(root)
+            .unwrap()
+            .into_iter()
+            .map(|table| table.harness)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                HarnessKind::Codex,
+                HarnessKind::Claude,
+                HarnessKind::Agy,
+                HarnessKind::Pi,
+                HarnessKind::Copilot
+            ]
+        );
+        for name in ["z", "a"] {
+            std::fs::write(root.join(format!("{name}.json")), "").unwrap();
+        }
+        assert_eq!(
+            load_harness_command_tables(root).unwrap_err().to_string(),
+            "unknown harness filename: a"
+        );
+        // 已知名稱的內容錯誤仍在未知名稱之前。
+        std::fs::copy(root.join("codex.json"), root.join("pi.json")).unwrap();
+        assert_eq!(
+            load_harness_command_tables(root).unwrap_err().to_string(),
+            "harness filename pi does not match table identity"
+        );
+    }
+
+    #[test]
     fn scheduling_adapter_declarations_include_disabled_models() {
         let tables: Vec<_> = ["claude", "codex", "agy", "copilot", "pi"]
             .iter()

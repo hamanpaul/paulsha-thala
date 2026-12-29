@@ -52,6 +52,8 @@ def fake_harness(run: Run) -> Path:
     build = run.run(
         "cargo",
         "build",
+        "--profile",
+        "test",
         "--locked",
         "-p",
         "thala-daemon",

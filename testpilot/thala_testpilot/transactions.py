@@ -429,12 +429,25 @@ def snapshot_filters(run: Run, group: str = "predicates") -> dict:
         "predicates": ("current", "join", "empty", "inverse"),
         "ordering": ("current", "sort", "table", "empty", "empty-sort", "empty-table"),
         "ascending": ("empty", "checked", "by-seq", "checked-reverse"),
+        "pages": (
+            "by-seq",
+            "cache64",
+            "cache256",
+            "cache1024",
+            "cache32768",
+            "map512",
+            "map1024",
+            "map2048",
+            "map4096",
+            "map32768",
+        ),
     }
     check(group in groups, "未知的 snapshot 查詢組合")
     variants = groups[group]
-    modes = ("ids",) if group == "ascending" else ("ids", "body")
+    ordered = group in {"ascending", "pages"}
+    modes = ("ids",) if ordered else ("ids", "body")
     support = (PROBES / "cpu.rs").read_text()
-    if group == "ascending":
+    if ordered:
         # 直接驗證候選版的排序檢查。其他兩組仍可用於先前的版本。
         source = run.root / "crates/thala-store/tests/common/snapshot_scan.rs"
         tool = compile_probe(
@@ -465,7 +478,7 @@ def snapshot_filters(run: Run, group: str = "predicates") -> dict:
             ]
             check(counts[0] >= 28000 and min(counts[1:]) > 0, "觀測筆數不符")
         expected = {}
-        for index in (False, True):
+        for index in (False,) if group == "pages" else (False, True):
             if index:
                 with closing(sqlite3.connect(db)) as conn, conn:
                     conn.executescript("""
@@ -473,7 +486,10 @@ def snapshot_filters(run: Run, group: str = "predicates") -> dict:
                         CREATE INDEX snapshot_kind_order ON snapshots(kind,observed_seq,snapshot_id);""")
             for variant in variants:
                 for mode in modes:
-                    sample = run.run("taskset", "-c", cpu, tool, db, variant, mode, "3")
+                    repeats = "7" if group == "pages" else "3"
+                    sample = run.run(
+                        "taskset", "-c", cpu, tool, db, variant, mode, repeats
+                    )
                     values = []
                     for line in sample.text().splitlines():
                         slot, n, sha, ns, cpu_ns = line.split()

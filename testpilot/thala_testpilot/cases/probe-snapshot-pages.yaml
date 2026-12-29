@@ -1,0 +1,17 @@
+id: probe-snapshot-pages
+name: 核對 snapshot 相同掃描在不同 SQLite 頁面快取及檔案映射上限的結果與成本
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - snapshot-filters
+  - pages
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    checks: 60
+    samples: 20

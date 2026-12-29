@@ -13,6 +13,23 @@ fn main() {
         db.pragma_update(None, "reverse_unordered_selects", true)
             .unwrap();
     }
+    // 只在 pages 量測中更動唯讀連線。檔案映射搭配小快取，另有相同快取上限的對照。
+    let cache = name.strip_prefix("cache");
+    let map = name.strip_prefix("map");
+    if let Some(amount) = cache {
+        db.pragma_update(None, "cache_size", -amount.parse::<i64>().unwrap())
+            .unwrap();
+    }
+    if let Some(amount) = map {
+        let bytes = amount.parse::<i64>().unwrap() * 1024;
+        db.pragma_update(None, "cache_size", -64).unwrap();
+        db.pragma_update(None, "mmap_size", bytes).unwrap();
+        let actual: i64 = db
+            .pragma_query_value(None, "mmap_size", |r| r.get(0))
+            .unwrap();
+        assert_eq!(actual, bytes);
+    }
+    let by_seq = name == "by-seq" || cache.is_some() || map.is_some();
     let predicate = "(NOT EXISTS (SELECT snapshot_id FROM isolated_snapshots)
         OR NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id))";
     for (index, cond) in [
@@ -24,8 +41,8 @@ fn main() {
     .enumerate()
     {
         let sorted = format!("SELECT s.snapshot_id FROM snapshots s WHERE {cond}{predicate} ORDER BY s.observed_seq, s.snapshot_id");
-        let index_hint = if name == "by-seq" { "" } else { "NOT INDEXED" };
-        let order = if name == "by-seq" && index != 0 {
+        let index_hint = if by_seq { "" } else { "NOT INDEXED" };
+        let order = if by_seq && index != 0 {
             "ORDER BY s.observed_seq"
         } else {
             ""

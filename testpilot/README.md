@@ -63,7 +63,7 @@ out="$PWD/target/testpilot"
 | 介入紀錄、worktree 與 doctor | `test-interventions`、`compare-doctor-witness` |
 | evidence 的來源與採信順序 | `compare-evidence-selection` |
 | 安裝交接檔、報表檔與分段檢查 | `compare-installer-files`、`compare-evidence-files`、`test-report-evidence` |
-| job result 欄位與隔離的 snapshot | `compare-job-results`、`probe-snapshot-filters`、`probe-snapshot-order`、`probe-snapshot-scan` |
+| job result 欄位與隔離的 snapshot | `compare-job-results`、`probe-snapshot-filters`、`probe-snapshot-order`、`probe-snapshot-scan`、`probe-snapshot-pages` |
 | 探針本地埠的繼承和釋放 | `test-probe-inheritance` |
 | doctor 寫檔與 gate 歷史 | `test-envelope`、`compare-doctor-output`、`compare-gate-records` |
 | 歷史 job、重啟與 watch 取樣 | `compare-prior-jobs`、`compare-restart-report`、`compare-runtime-history`、`compare-report-samples` |
@@ -103,6 +103,7 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 - `compare-doctor-witness` 依序驗證 7 組介入紀錄，含同一 attempt 的兩種數字寫法、job 內含冒號、無關記錄、末筆解碼失敗。每種組合完整核對 18 次輸出。另以 `test-interventions` 跑原有整合測試。
 - `compare-planner-outputs`、`compare-child-names`、`compare-candidate-references`、`compare-finding-order` 各比對 4,096 組結果。前者分別執行兩個版本。後三者取出兩版的實際函式，使用相同的輸入交錯執行，以執行緒 CPU 時間比較。
 - `compare-job-results` 核對 1,470 組欄位型別、JSON 和解碼順序，另用三種筆數與長度比對整批載入及逐列處理。
+- `probe-snapshot-pages` 只用原有索引，以相同的讀取順序、種類和隔離條件核對 20 組查詢。預設連線為 `by-seq`。`cacheN` 的頁面快取建議上限為 N KiB，`mapN` 的映射上限為 N KiB，頁面快取建議上限為 64 KiB。每組先核對順序與內容，再取七次耗時和執行緒 CPU 的中位數。峰值 RSS 是該組獨立程序的最高值，記在 `scans.json`。
 - `probe-snapshot-scan` 沿用 `probe-snapshot-order` 的隔離及索引組合，直接編譯候選版的重播檢查，對照完整 SQL 排序、全表掃描、按種類用觀測序號排序及強制逆序後回到原查詢四種方式。16 組樣本各核對三個查詢的筆數及依序計算的 SHA-256。
 - `probe-snapshot-order` 比對六種查詢的 ID 與完整內容，包含隔離表為空和有資料的情形。每項取三次的執行時間和執行緒 CPU 中位數。觀測索引只建立在暫存副本。
 - `probe-snapshot-filters` 只在合成副本建立兩個索引。各用有、無隔離紀錄的副本比較四種查詢，核對每個欄位的內容、順序和筆數。`scans.json` 記錄副本大小與每組計時，不列入正式版重讀成績。

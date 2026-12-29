@@ -80,7 +80,7 @@ out="$PWD/target/testpilot"
 | 報表附錄、job、摘要文字與長篇內容 | `compare-report-gates`、`test-report-jobs`、`compare-digest-text`、`compare-claim-definitions` |
 | 派送輸入、帳本查詢與 worker 歷史 | `compare-dispatch-inputs`、`compare-harvest-ledger`、`probe-ledger-joins`、`compare-worker-history` |
 | 連結器、相同程式碼折疊與 ELF 載入需求 | `compare-linkers`、`compare-linkers-merge`、`compare-loader` |
-| 七個執行檔的相依套件建置設定 | `compare-profiles-libraries`、`compare-profiles-domain` |
+| 七個執行檔的相依套件建置設定 | `compare-profiles-libraries`、`compare-profiles-domain`、`compare-profiles-parsing` |
 | job 輸入、用量與子 claim 帳本 | `compare-job-inputs`、`compare-trial-usage`、`compare-subtree-budgets` |
 | 試跑與對照樣本的用量 | `compare-envelope-usage`、`compare-control-usage` |
 | 代理、shadow 提交與摘要 | `compare-proxy-lookup`、`compare-shadow-commit`、`compare-write-json` |
@@ -138,6 +138,7 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 - `compare-linkers` 和 `compare-linkers-merge` 比對工具鏈預設、LLD 及 LLD 安全折疊相同程式碼的結果。後者另開啟 LLVM 函式合併。
 - `compare-loader` 比較預設連結、LLD 和 LLD 加上 RELR。以 `readelf` 核對 21 個檔案，在 `loaders.json` 保留解譯器、相依庫及各庫版本需求與 RELR 標記。三種設定都要比對 CLI、外連判定及 36 筆量測。案例通過仍須檢查載入需求差異。
 - `compare-profiles-domain` 對照目前的正式設定、只把 `thala-domain` 設為 z，以及擴大套用至 CLI 和文字處理等套件的結果。每一組都檢查七個執行檔，兩種工作負載各做六輪順序互換量測。
+- `compare-profiles-parsing` 每次只將 rusqlite 或 serde_json 的正式建置設為等級 z，固定 SQLite 與其他套件設定，核對七支執行檔、命令輸出與兩種外連判定成本。
 - `compare-profiles-libraries` 比較預設、指定套件及相依套件以 z 最小化大小的設定。核對 21 個執行檔、CLI 及兩組外連輸出，記錄 36 筆時間、CPU 和峰值 RSS。
 - `compare-cancel-claims` 比對 48 組取消檢查的 claim 清單與錯誤。兩版都讀取同一份資料庫，核對 8 種資料分布、64 筆量測的結果與順序。
 - `compare-job-inputs`、`compare-trial-usage` 分別比對 2,048 組 job 輸入、4,000 組單筆與分組用量。兩案都記錄實際經過時間和執行緒 CPU 時間。`compare-subtree-budgets` 核對 2,060 組子 claim 的 budget、帳本、文字編碼與錯誤順序。

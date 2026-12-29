@@ -207,13 +207,11 @@ def bundle(run: Run, *args: str) -> dict:
     }
 
 
-def symbol_sizes(run: Run, *, target: str | None = None, sizes=None) -> dict:
-    from collections import Counter, defaultdict
-
+def symbol_build(run: Run, *bins: str, target: str | None = None) -> dict[str, Path]:
     # 用另一份 target 保留 Rust 函式名稱。不可將這份額外建置當成正式檔案大小。
-    binaries = release(
+    return release(
         run,
-        *BINS,
+        *bins,
         target=target,
         env={
             "CARGO_TARGET_DIR": str(run.target / "testpilot-symbols"),
@@ -221,6 +219,12 @@ def symbol_sizes(run: Run, *, target: str | None = None, sizes=None) -> dict:
             "RUSTFLAGS": "-Csymbol-mangling-version=v0",
         },
     )
+
+
+def symbol_sizes(run: Run, *, target: str | None = None, sizes=None) -> dict:
+    from collections import Counter, defaultdict
+
+    binaries = symbol_build(run, *BINS, target=target)
     shared = defaultdict(dict)
     results = {}
     pattern = re.compile(r"serde_json::read::(StrRead|SliceRead|IoRead)")

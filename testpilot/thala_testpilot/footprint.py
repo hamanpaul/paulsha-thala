@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import statistics
 import time
@@ -12,6 +14,7 @@ from pathlib import Path
 from .build import compile_probe, release
 from .measure import create_snapshots, example, tick, tick_tool, trial, trial_expected
 from .process import Run, check
+from .release import symbol_build
 
 
 def mappings(data: str) -> dict:
@@ -105,4 +108,43 @@ def memory(run: Run) -> dict:
             k: statistics.median(row["peak_rss_kib"] for row in v)
             for k, v in groups.items()
         },
+    }
+
+
+def peak_heap(data: str) -> dict:
+    snapshots = re.split(r"^snapshot=\d+$", data, flags=re.MULTILINE)[1:]
+    peaks = [item for item in snapshots if "\nheap_tree=peak\n" in item]
+    check(len(peaks) == 1, "需要唯一的 Massif 尖峰")
+    fields = re.findall(r"^mem_(heap|heap_extra)_B=(\d+)$", peaks[0], re.MULTILINE)
+    values = {k + "_bytes": int(v) for k, v in fields}
+    check(
+        len(fields) == len(values) == 2 and values["heap_bytes"] > 0,
+        "缺少 Massif 尖峰位元組數",
+    )
+    return values
+
+
+def evidence_heap(run: Run) -> dict:
+    cli = symbol_build(run, "thala")["thala"]
+    root = run.work / "evidence"
+    run.run(example(run), "prepare", root)
+    trace = run.out / "massif.out"
+    result = trial(
+        run,
+        cli,
+        root,
+        launcher=(
+            "valgrind",
+            "--tool=massif",
+            "--peak-inaccuracy=0.1",
+            f"--log-file={run.out / 'massif.log'}",
+            f"--massif-out-file={trace}",
+        ),
+        env={k: os.environ[k] for k in ("VALGRIND_LIB",) if k in os.environ},
+    )
+    expected = trial_expected()["evidence"]
+    check(all(result[k] == v for k, v in expected.items()), "外連判定或摘要不符")
+    return {
+        **peak_heap(trace.read_text(errors="replace")),
+        **{k: result[k] for k in expected},
     }

@@ -330,6 +330,62 @@ fn launchable_jobs_still_validate_unselected_history_in_column_order() {
 }
 
 #[test]
+fn ledger_kinds_and_optional_columns_keep_json_and_sqlite_decoding() {
+    use thala_domain::budget::LedgerKind::*;
+    use thala_store::connection::StoreError;
+    use thala_store::facts::load_ledger;
+
+    let (connection, facts, budget) = seeded_m3(3);
+    let record = dispatch_record(&facts, &budget, "ledger", 1);
+    assert_eq!(
+        dispatch_job(&connection, &record, 8, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    connection
+        .execute_batch(
+            "CREATE TEMP TABLE budget_ledger AS SELECT * FROM main.budget_ledger LIMIT 1;
+         UPDATE temp.budget_ledger SET job_id='job-測試', attempt=3, settlement_key='鍵';",
+        )
+        .unwrap();
+    let read = || load_ledger(&connection, &facts.claim.id);
+    for kind in [
+        Estimate,
+        Reserve,
+        Bind,
+        Usage,
+        Settle,
+        Release,
+        Hold,
+        HoldSettle,
+        HoldRelease,
+    ] {
+        let encoded = serde_json::to_string(&kind).unwrap();
+        connection
+            .execute(
+                "UPDATE temp.budget_ledger SET kind=?1",
+                [encoded.trim_matches('"')],
+            )
+            .unwrap();
+        let entry = read().unwrap().pop().unwrap();
+        assert_eq!(entry.kind, kind);
+        let job = entry.job.unwrap();
+        assert_eq!((job.job.as_ref(), job.attempt), ("job-測試", 3));
+        assert_eq!(entry.settlement_key.unwrap().as_str(), "鍵");
+    }
+    for (column, index) in [("settlement_key", 7), ("job_id", 5)] {
+        connection
+            .execute(
+                &format!("UPDATE temp.budget_ledger SET {column}=x'ff', kind='bad', seq='bad'"),
+                [],
+            )
+            .unwrap();
+        assert!(
+            matches!(read(), Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(i,name,_))) if i==index && name==column)
+        );
+    }
+}
+
+#[test]
 fn ledger_loading_keeps_column_errors_ahead_of_invalid_kind() {
     use thala_store::connection::StoreError;
     use thala_store::facts::load_ledger;

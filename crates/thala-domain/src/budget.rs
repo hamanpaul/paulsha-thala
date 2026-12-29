@@ -187,6 +187,55 @@ pub struct LedgerEntry {
     pub seq: Seq,
 }
 
+/// 讀取期間借用已驗證的文字，僅在轉移或結算需要保存分錄時才複製。
+#[derive(Clone, Copy)]
+pub struct LedgerEntryRef<'a> {
+    pub id: &'a str,
+    pub budget: &'a str,
+    pub reservation: &'a str,
+    pub kind: LedgerKind,
+    pub amount: Units,
+    pub job: Option<(&'a str, u32)>,
+    pub settlement_key: Option<&'a str>,
+    pub seq: Seq,
+}
+
+impl From<LedgerEntryRef<'_>> for LedgerEntry {
+    fn from(entry: LedgerEntryRef<'_>) -> Self {
+        Self {
+            id: entry.id.into(),
+            budget: entry.budget.into(),
+            reservation: entry.reservation.into(),
+            kind: entry.kind,
+            amount: entry.amount,
+            job: entry.job.map(|(job, attempt)| JobRef {
+                job: job.into(),
+                attempt,
+            }),
+            settlement_key: entry.settlement_key.map(SettlementKey::new),
+            seq: entry.seq,
+        }
+    }
+}
+
+impl<'a> From<&'a LedgerEntry> for LedgerEntryRef<'a> {
+    fn from(entry: &'a LedgerEntry) -> Self {
+        Self {
+            id: entry.id.as_ref(),
+            budget: entry.budget.as_ref(),
+            reservation: entry.reservation.as_ref(),
+            kind: entry.kind,
+            amount: entry.amount,
+            job: entry
+                .job
+                .as_ref()
+                .map(|job| (job.job.as_ref(), job.attempt)),
+            settlement_key: entry.settlement_key.as_ref().map(SettlementKey::as_str),
+            seq: entry.seq,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LedgerError {
@@ -269,7 +318,19 @@ impl<'a> SettlementLedgerFacts<'a> {
     }
 
     pub fn push(&mut self, entry: LedgerEntry) {
-        if entry.budget == *self.budget
+        if self.record((&entry).into()) {
+            self.related.push(entry);
+        }
+    }
+
+    pub fn push_ref(&mut self, entry: LedgerEntryRef<'_>) {
+        if self.record(entry) {
+            self.related.push(entry.into());
+        }
+    }
+
+    fn record(&mut self, entry: LedgerEntryRef<'_>) -> bool {
+        if entry.budget == self.budget.as_ref()
             && !matches!(
                 entry.kind,
                 LedgerKind::Estimate | LedgerKind::Bind | LedgerKind::Usage
@@ -284,14 +345,13 @@ impl<'a> SettlementLedgerFacts<'a> {
                 self.amounts.push(amount);
             }
         }
-        if entry.reservation == *self.reservation
-            || entry
-                .settlement_key
-                .as_ref()
-                .is_some_and(|key| self.keys.contains(&Some(key)))
-        {
-            self.related.push(entry);
-        }
+        entry.reservation == self.reservation.as_ref()
+            || entry.settlement_key.is_some_and(|key| {
+                self.keys
+                    .iter()
+                    .flatten()
+                    .any(|other| key == other.as_str())
+            })
     }
 
     /// 沿用輸入順序，其他預留的重複結算鍵不參與最後一筆的判定。
@@ -347,7 +407,19 @@ impl<'a> ReservationLedgerFacts<'a> {
 
     /// 與帳本相同，須按序號遞增輸入，同序號保留原順序。
     pub fn push(&mut self, entry: LedgerEntry) {
-        let same_budget = entry.budget == self.estimate.budget;
+        if self.record((&entry).into()) {
+            self.previous = Some(entry);
+        }
+    }
+
+    pub fn push_ref(&mut self, entry: LedgerEntryRef<'_>) {
+        if self.record(entry) {
+            self.previous = Some(entry.into());
+        }
+    }
+
+    fn record(&mut self, entry: LedgerEntryRef<'_>) -> bool {
+        let same_budget = entry.budget == self.estimate.budget.as_ref();
         if same_budget {
             let before = self.totals.0;
             if matches!(
@@ -360,14 +432,11 @@ impl<'a> ReservationLedgerFacts<'a> {
             {
                 self.debits.push((entry.seq, before, entry.amount.0));
             }
-            self.totals = apply_amount(self.totals, &entry);
+            self.totals = apply_units(self.totals, entry.kind, entry.amount);
         }
         // Estimate 只允許全新的預留。有既有分錄就不合法，跨 budget 的錯誤優先。
-        if entry.reservation == self.estimate.reservation
+        entry.reservation == self.estimate.reservation.as_ref()
             && (self.previous.is_none() || !same_budget)
-        {
-            self.previous = Some(entry);
-        }
     }
 
     pub fn check_estimate(&self, budget: &Budget) -> Result<(), LedgerError> {
@@ -1298,6 +1367,25 @@ mod tests {
             ledger_apply(&budget, &history, &next),
             Err(LedgerError::Overspend)
         );
+    }
+
+    #[test]
+    fn ledger_entry_borrow_preserves_optional_fields_and_amounts() {
+        for job in [None, Some(job())] {
+            for key in [None, Some(SettlementKey::new("鍵"))] {
+                let row = entry_for(
+                    u64::MAX,
+                    "量",
+                    "預留",
+                    LedgerKind::Settle,
+                    u64::MAX,
+                    job.clone(),
+                    key,
+                );
+                let borrowed = LedgerEntryRef::from(&row);
+                assert_eq!(LedgerEntry::from(borrowed), row);
+            }
+        }
     }
 
     #[test]

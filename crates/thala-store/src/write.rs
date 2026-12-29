@@ -3961,7 +3961,7 @@ pub(crate) fn dispatch_job_tx(
         let mut ledger = ReservationLedgerFacts::new(&record.estimate);
         let facts =
             crate::facts::load_claim_facts_for_dispatch(tx, &record.job.claim, &mut |entry| {
-                ledger.push(entry)
+                ledger.push_ref(entry)
             })?;
         if facts.claim.closure.is_some() {
             return Err(StoreError::InvalidData("已結案 claim 不可派工".into()));
@@ -4657,7 +4657,7 @@ fn read_reservation_ledger<'a>(
     estimate: &'a LedgerEntry,
 ) -> Result<ReservationLedgerFacts<'a>, StoreError> {
     let mut ledger = ReservationLedgerFacts::new(estimate);
-    crate::facts::visit_ledger(tx, claim, None, &mut |entry| ledger.push(entry))?;
+    crate::facts::visit_ledger(tx, claim, None, &mut |entry| ledger.push_ref(entry))?;
     Ok(ledger)
 }
 
@@ -4723,7 +4723,7 @@ fn validate_stored_ledger(
     step: &str,
 ) -> Result<(), StoreError> {
     thala_domain::budget::ledger_apply_in_order(budget, entry, |visit| {
-        crate::facts::visit_ledger(tx, claim, None, visit)
+        crate::facts::visit_ledger(tx, claim, None, &mut |entry| visit(entry.into()))
     })?
     .map_err(|error| ledger_store_error(step, error))
 }
@@ -8652,7 +8652,7 @@ where
                 let mut settle = settle.clone();
                 settle.seq = Seq(allocate_seq(tx)? as u64);
                 crate::facts::visit_ledger(tx, &claim, None, &mut |entry| {
-                    current_history.push(entry)
+                    current_history.push_ref(entry)
                 })?;
                 current_history
                     .check(&budget, &settle)
@@ -8739,7 +8739,9 @@ fn settle_api_reservation_tx(
     ));
     let mut current_history =
         SettlementLedgerFacts::new(&budget_id, &reservation_id, [Some(&key), None]);
-    crate::facts::visit_ledger(tx, claim, None, &mut |entry| current_history.push(entry))?;
+    crate::facts::visit_ledger(tx, claim, None, &mut |entry| {
+        current_history.push_ref(entry)
+    })?;
     let last = current_history
         .last()
         .ok_or_else(|| StoreError::InvalidData("API reservation 缺少 ledger 歷程".into()))?;

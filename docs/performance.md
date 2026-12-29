@@ -264,7 +264,7 @@ cargo test -p thala-domain --lib -- live_tip_and_revised queued_child_checks m5_
 
 budget 試算借用既有紀錄，按照序號套用飽和加減。若會改變餘額的紀錄出現逆序，才將這些紀錄連同待驗證的金額一起穩定排序。同序號時沿用輸入順序，待驗證的紀錄排最後。派送時若無本 stage 的當前 Ready job，就直接使用原本的帳本。可執行 `cargo test -p thala-domain --lib budget` 核對相同序號、金額上限、綁定順序、子 claim 結算及重複預留的情形。
 
-啟動或取代 job 時，沿用原帳本查詢和排序，每筆都先解碼，再保留相關預留。核對新分錄時，按同一順序累計餘額並檢查結算。寫入後再次讀取，才能看到同一筆交易內的變更。完整帳本查詢仍回傳全部分錄。用 `cargo test -p thala-store --test dispatch --test runtime_facts` 核對寫入、損壞欄位與錯誤順序。
+啟動或取代 job 時，沿用原帳本查詢和排序，每筆都先解碼，再保留相關預留。派工與結算只在讀取該列期間借用文字，保留分錄時才複製。種類先由同一個 serde 列舉辨識，包含跳脫字元或未知名稱時回到原本的 JSON 解碼。TestPilot 的 `compare-dispatch-inputs`、`compare-harvest-ledger` 及 `compare-ledger-store` 分別比對派工輸入、結算和啟動或取代 job 的結果。核對新分錄時，按同一順序累計餘額並檢查結算。寫入後再次讀取，才能看到同一筆交易內的變更。完整帳本查詢仍回傳全部分錄。用 `cargo test -p thala-store --test dispatch --test runtime_facts` 核對寫入、損壞欄位與錯誤順序。
 
 收取 job 時，claim 與 API 的結算各自讀取當時的帳本。只保存同一筆預留或相同結算鍵的完整分錄，其餘影響同一個 budget 的列只需記住序號、種類和金額。相同序號維持輸入順序，新的分錄依實際取得的序號加入，逐步核對預留、結算與釋放。`compare-harvest-ledger` 比較兩版的結果、帳本與回滾狀態。
 

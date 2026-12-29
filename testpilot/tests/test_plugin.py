@@ -115,6 +115,8 @@ class PluginTests(unittest.TestCase):
                 "probe-readonly-open",
                 "compare-cohort-interventions",
                 "compare-capture-receipts",
+                "compare-host-verdict",
+                "test-host-verdict",
                 "test-egress-capture",
                 "test-capture-receipts",
                 "probe-egress-cache",

@@ -70,6 +70,7 @@ from .store_rows import (
 from .tables import tables
 from .timings import (
     capture_receipts,
+    host_verdict,
     installer_processes,
     job_windows,
     ledger,
@@ -426,6 +427,7 @@ actions = {
     "probe-child": probe_child,
     "pinned": pinned,
     "capture-receipts": capture_receipts,
+    "host-verdict": host_verdict,
     "snapshot-starts": snapshot_starts,
     "profiles": profiles,
     "test-profiles": test_profiles,

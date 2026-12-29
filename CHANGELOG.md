@@ -12,6 +12,7 @@
 - 新增 TestPilot 的 `compare-egress-frequent`，分開比較 8,192 筆 host 事件時的外連判定、執行時間與峰值記憶體。
 - TestPilot 可重複執行 claim 關閉與工作目錄清理，核對首次 gate evidence 及實際清理結果。
 - store 三個共用測試函式複製已完成 migration 的空白記憶體資料庫，每個案例仍獨立建立種子資料和 TEMP 稽核觸發器。
+- 外連判定共用重複的 job 取樣內容，分別保留每次時刻和順序，寫入前釋放讀取快取。TestPilot 的 `test-trial-sampler` 核對時窗、歸屬、揭露與 CLI。
 - TestPilot 用 Massif 量測 512 個 job 的外連判定配置尖峰，逐一核對輸入、輸出及判定摘要。
 - TestPilot 新增週期探索整組驗證，保留單一工具停滯時的進度及錯誤紀錄期限。
 - TestPilot 的 WP14d r3 案例計入安裝模組新增的 PID 檔案測試，逐一要求 27 項通過、零失敗及 3 項預設忽略。

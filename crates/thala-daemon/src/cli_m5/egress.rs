@@ -329,6 +329,9 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     })
     .map_err(|_| CliError::Store)?;
     tx.commit().map_err(|_| CliError::Store)?;
+    // 之後不再讀取。釋放讀取用的敘述與分頁，連線和維護共享鎖仍持有至函式結束。
+    connection.flush_prepared_statement_cache();
+    let _ = connection.execute_batch("PRAGMA shrink_memory");
     // 先寫判定，已記錄且未變者不重寫（冪等）。
     let mut fresh = Vec::new();
     for (v, prior) in report.jobs.iter_mut().zip(&history.jobs) {

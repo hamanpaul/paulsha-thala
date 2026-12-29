@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from bisect import bisect_left
 from collections import Counter
 from pathlib import Path
 
@@ -50,6 +52,70 @@ def summary(result: Sample) -> dict:
             int(n) for n in re.findall(r"^Ran (\d+) tests? in ", data, re.MULTILINE)
         ),
         gates=len(re.findall(r"^GATE \S+ rc=0$", data, re.MULTILINE)),
+    )
+
+
+def observed_intervals(data: bytes, offsets: list[tuple[int, int]]) -> list:
+    """用單執行緒 libtest 各行完成時的輸出長度定位時間。"""
+    start = re.search(rb"^running (\d+) tests?\r?\n", data, re.MULTILINE)
+    check(start is not None, "找不到 libtest 開始列")
+
+    def stamp(length: int) -> int:
+        pos = bisect_left(offsets, (length,))
+        check(pos < len(offsets), "測試輸出的取樣不完整")
+        return offsets[pos][1]
+
+    last = stamp(start.end())
+    rows = []
+    total = 0
+    # 隔離子程序會在父項的「... 」和單獨一行「ok」之間印出自己的測試摘要。
+    for line in re.finditer(
+        rb"^test (\S+) \.\.\. (?:(ok|ignored(?:, [^\n]*)?)\r?\n|[^\n]*\n(?s:.*?)^ok\r?\n)",
+        data,
+        re.MULTILINE,
+    ):
+        if line.start() < start.end():
+            continue
+        total += 1
+        now = stamp(line.end())
+        if line[2] in (None, b"ok"):
+            rows.append([line[1].decode(), now - last])
+        last = now
+    check(total == int(start[1]), "單項測試與 libtest 宣告數不符")
+    return rows
+
+
+def daemon_intervals(run: Run) -> dict:
+    stdout = run.next_stdout
+    offsets = []
+
+    def sample(_pid):
+        size = stdout.stat().st_size
+        if not offsets or size != offsets[-1][0]:
+            offsets.append((size, time.perf_counter_ns()))
+
+    result = run.run(
+        "cargo",
+        "test",
+        "-p",
+        "thala-daemon",
+        "--features",
+        "test-support",
+        "--lib",
+        "--",
+        "--test-threads=1",
+        "--format=pretty",
+        merge=True,
+        observe=sample,
+    )
+    sample(None)
+    metrics = summary(result)
+    (run.out / "offsets.json").write_text(json.dumps(offsets) + "\n")
+    rows = observed_intervals(stdout.read_bytes(), offsets)
+    check(len(rows) == metrics["passed"] > 0, "單項測試與 libtest 通過數不符")
+    (run.out / "intervals.json").write_text(json.dumps(rows, indent=2) + "\n")
+    return dict(
+        metrics, timed=len(rows), longest_ns=sorted(rows, key=lambda r: -r[1])[:20]
     )
 
 

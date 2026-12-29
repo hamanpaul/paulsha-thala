@@ -56,6 +56,7 @@ class PluginTests(unittest.TestCase):
                 "test-stall-wall",
                 "test-release-restore",
                 "test-daemon-lib",
+                "measure-daemon-intervals",
                 "test-installer-clock",
                 "test-installer-wall",
                 "test-installer-process",

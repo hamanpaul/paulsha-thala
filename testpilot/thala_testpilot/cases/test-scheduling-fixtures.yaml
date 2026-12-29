@@ -1,0 +1,26 @@
+id: test-scheduling-fixtures
+name: 核對同一 repo 的並行派工、調度策略與授權還原
+tools:
+- cargo
+steps:
+- id: store
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-store
+  - --test
+  - m5_concurrency_queue
+  - --test
+  - m6_authorization_restore
+  - --test
+  - m6_scheduling_store
+  timeout: 3600
+pass_criteria:
+- step: store
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 59

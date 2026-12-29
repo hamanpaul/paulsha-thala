@@ -2,7 +2,7 @@ mod common;
 
 use thala_domain::ids::NonEmptyString;
 use thala_domain::scheduling::{ProfileNameKind, SchedulingEventOutcome, SchedulingPolicyRecord};
-use thala_store::{connection::open_in_memory, facts, write};
+use thala_store::{connection::open_fixture_in_memory, facts, write};
 
 fn snapshot(conn: &rusqlite::Connection, table: &str) -> (Vec<String>, (i64, Option<i64>)) {
     let columns = match table {
@@ -30,7 +30,7 @@ fn snapshot(conn: &rusqlite::Connection, table: &str) -> (Vec<String>, (i64, Opt
 
 #[test]
 fn policy_versions_and_activation_are_idempotent() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let policy =
         SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
     assert!(write::record_scheduling_policy_version(&conn, &policy, 1).unwrap());
@@ -79,7 +79,7 @@ fn policy_versions_and_activation_are_idempotent() {
 
 #[test]
 fn version_validation_tampering_and_activation_sequence() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let a = SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
     let mut invalid = a.clone();
     invalid.schema_version = 2;
@@ -214,7 +214,7 @@ fn concurrent_activation_accepts_only_one_expected_sequence() {
 #[test]
 fn release_switch_blocks_scheduling_writes() {
     use thala_domain::release::DispatchGateReason;
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let policy =
         SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
     write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
@@ -249,7 +249,7 @@ fn release_switch_blocks_scheduling_writes() {
 
 #[test]
 fn activation_rejects_same_key_with_different_optional_content() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let policy =
         SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
     write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
@@ -273,7 +273,7 @@ fn activation_rejects_same_key_with_different_optional_content() {
 
 #[test]
 fn snapshots_detect_changed_row_contents() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let policy =
         SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
     write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
@@ -316,7 +316,7 @@ fn snapshots_detect_changed_row_contents() {
 #[test]
 fn scheduling_events_round_trip_and_rollback() {
     use thala_domain::scheduling::{SchedulingEventIntent, SchedulingEventKind};
-    let mut conn = open_in_memory().unwrap();
+    let mut conn = open_fixture_in_memory().unwrap();
     let event = SchedulingEventIntent {
         kind: SchedulingEventKind::SelectionAsked,
         input_digest: thala_domain::digest::Digest::of(&"輸入"),
@@ -376,7 +376,7 @@ fn asked(claim: &str) -> thala_domain::scheduling::SchedulingEventIntent {
 #[test]
 fn event_deduplication_filters_and_validation() {
     use thala_domain::{job::JobRef, scheduling::SchedulingEventKind};
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     event_fixture(&conn);
     let event = asked("a");
     let seq = match write::record_scheduling_event(&conn, &event, 5).unwrap() {
@@ -447,7 +447,7 @@ fn event_deduplication_filters_and_validation() {
 
 #[test]
 fn event_transaction_witness_and_direct_insert() {
-    let mut conn = open_in_memory().unwrap();
+    let mut conn = open_fixture_in_memory().unwrap();
     event_fixture(&conn);
     let event = asked("a");
     let before = snapshot(&conn, "scheduling_events");
@@ -474,7 +474,7 @@ fn event_transaction_witness_and_direct_insert() {
 #[test]
 fn scheduling_preserves_existing_selection_trace() {
     use thala_domain::{job::JobRef, resource::FallbackTrace};
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     event_fixture(&conn);
     let job = JobRef {
         job: "j".into(),
@@ -531,7 +531,7 @@ fn scheduling_preserves_existing_selection_trace() {
 #[test]
 fn event_kind_fields_are_independently_rejected() {
     use thala_domain::{job::JobRef, scheduling::SchedulingEventKind::*};
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     event_fixture(&conn);
     conn.execute("INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,generation,state,is_current,terminal_collected,created_seq) SELECT 'l',attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,generation,state,is_current,terminal_collected,7 FROM jobs WHERE job_id = 'j'", []).unwrap();
     write::witness_bump(&conn, "jobs", 1).unwrap();
@@ -653,7 +653,7 @@ fn inserted(outcome: SchedulingEventOutcome) -> Seq {
 
 #[test]
 fn deactivate_returns_to_no_policy_and_reactivation_gets_new_seq() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     assert_eq!(facts::load_scheduling_state_seq(&conn).unwrap(), None);
     let first = inserted(activate_fast(&conn, None, 2));
     assert_eq!(
@@ -693,7 +693,7 @@ fn deactivate_returns_to_no_policy_and_reactivation_gets_new_seq() {
 
 #[test]
 fn deactivate_resend_is_duplicate_and_adds_no_event() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let first = inserted(activate_fast(&conn, None, 2));
     let off =
         inserted(write::deactivate_scheduling_policy(&conn, first, &reason("停用"), 3).unwrap());
@@ -708,7 +708,7 @@ fn deactivate_resend_is_duplicate_and_adds_no_event() {
 #[test]
 fn deactivate_refusals_write_nothing() {
     use thala_domain::release::DispatchGateReason;
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     // 沒有任何策略。
     assert!(write::deactivate_scheduling_policy(&conn, Seq(1), &reason("停用"), 2).is_err());
     let first = inserted(activate_fast(&conn, None, 2));
@@ -734,7 +734,7 @@ fn deactivate_refusals_write_nothing() {
     ));
     assert_eq!(before, snapshot(&conn, "scheduling_events"));
     // 已停用後再停用（沒有啟用策略）。
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let first = inserted(activate_fast(&conn, None, 2));
     let off =
         inserted(write::deactivate_scheduling_policy(&conn, first, &reason("停用"), 3).unwrap());
@@ -745,7 +745,7 @@ fn deactivate_refusals_write_nothing() {
 
 #[test]
 fn activation_with_pre_deactivation_seq_is_refused() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let first = inserted(activate_fast(&conn, None, 2));
     inserted(write::deactivate_scheduling_policy(&conn, first, &reason("停用"), 3).unwrap());
     let before = snapshot(&conn, "scheduling_events");
@@ -764,7 +764,7 @@ fn activation_with_pre_deactivation_seq_is_refused() {
 
 #[test]
 fn general_event_writer_refuses_deactivation_kind() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let first = inserted(activate_fast(&conn, None, 2));
     let mut intent = facts::load_scheduling_events(&conn, None, None)
         .unwrap()

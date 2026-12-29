@@ -28,6 +28,22 @@ FIELDS = {
 }
 
 
+def longest_target(metrics):
+    times = metrics.get("target_seconds", [])
+    if not times:
+        return ""
+    for target, seconds in times:
+        check(
+            re.fullmatch(r"(?:Doc-tests )?[\w.-]+", target)
+            and type(seconds) in (int, float)
+            and math.isfinite(seconds)
+            and seconds >= 0,
+            "測試目標或時間不正確",
+        )
+    target, seconds = max(times, key=lambda item: item[1])
+    return f"{target} ({seconds:.2f} s)"
+
+
 def positive(value):
     check(
         type(value) in (int, float) and value > 0 and math.isfinite(value),
@@ -251,6 +267,7 @@ def collect(
                                 "ignored": m.get("ignored"),
                                 "python": m.get("python_tests"),
                                 "ns": positive(m["elapsed_ns"]),
+                                "longest": longest_target(m),
                             }
                         )
                     for label, field, old, new in pairs(case, folder, m, read):
@@ -321,16 +338,16 @@ def render(data, manifest):
             "",
             "## 通過的測試流程",
             "",
-            "每列保留當次命令的完整時間，包括建置。不同命令可能執行相同測試，數目分列。空白表示該步驟未提供數值。",
+            "每列保留當次命令的完整時間，包括建置。最久的目標採 Rust 測試框架回報的時間，不含建置。平行目標會重疊，不可加總。不同命令可能執行相同測試，數目分列。空白表示該步驟未提供數值。",
             "",
-            "| 執行識別 | 案例 | 步驟 | 通過 | 忽略 | Python | 秒 |",
-            "|:---|:---|:---|---:|---:|---:|---:|",
+            "| 執行識別 | 案例 | 步驟 | 通過 | 忽略 | Python | 秒 | 最久的目標 |",
+            "|:---|:---|:---|---:|---:|---:|---:|:---|",
         ]
         for x, t in tests:
             ignored = t["ignored"] if t["ignored"] is not None else ""
             python = t["python"] if t["python"] is not None else ""
             md.append(
-                f"| {x['run']} | {x['case']} | {t['step']} | {t['passed']} | {ignored} | {python} | {t['ns'] / 1e9:.3f} |"
+                f"| {x['run']} | {x['case']} | {t['step']} | {t['passed']} | {ignored} | {python} | {t['ns'] / 1e9:.3f} | {t['longest']} |"
             )
     md += [
         "",

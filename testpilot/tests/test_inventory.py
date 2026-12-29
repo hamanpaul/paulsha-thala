@@ -113,8 +113,25 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(
             (result["passed"], result["ignored"], result["gates"]), (2, 1, 1)
         )
+        self.assertEqual(
+            result["target_seconds"], [["ok", 0.03], ["Doc-tests thala", 0]]
+        )
         with self.assertRaises(CheckFailed):
             list(reports("   Doc-tests thala\n"))
+
+    def test_target_times_keep_repeats_without_creating_times_for_missing_data(self):
+        output = self.path / "mixed.log"
+        line = "     Running tests/a.rs (target/debug/deps/a-0123456789abcdef)\n"
+        status = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+        output.write_text(
+            "".join(
+                f"{line}{status}{suffix}\n"
+                for suffix in (" finished in 0.76s", "", " finished in 31.12s")
+            )
+        )
+        result = summary(Sample(0, 123, 1.0, 0.5, 3000, output, output))
+        self.assertEqual(result["passed"], 3)
+        self.assertEqual(result["target_seconds"], [["a", 31.12], ["a", 0.76]])
 
     def test_moved_to_ignored_and_duplicate(self):
         def counts(times, skipped):

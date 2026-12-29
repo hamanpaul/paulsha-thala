@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
@@ -135,13 +136,15 @@ def create_snapshots(run: Run, tool: Path, db: Path, size: str) -> None:
 
 
 def snapshot(run: Run, mode: str, size: str, count: str) -> dict:
-    tool = compile_probe(run, "snapshots")
+    tool = compile_probe(run, "snapshots", symbols=mode == "samples")
     db = run.work / "snapshot.sqlite"
     if mode == "open":
         return run.run(tool, "open", db, count).metrics()
     create_snapshots(run, tool, db, size)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         rows = dict(conn.execute("SELECT kind, count(*) FROM snapshots GROUP BY kind"))
+    if mode == "samples":
+        return {**rows, **sample_facts(run, tool, db, count)}
     if mode == "facts":
         sample = run.run(tool, "tick", db, count)
         with sample.stdout.open("rb") as f:
@@ -154,6 +157,69 @@ def snapshot(run: Run, mode: str, size: str, count: str) -> dict:
         }
     check(mode == "tick", "未知的 snapshot 量測")
     return {**rows, **tick(run, tick_tool(run), db, count)}
+
+
+def cpu_symbols(lines) -> Counter:
+    symbols = Counter()
+    for line in lines:
+        check("PERF_RECORD_LOST" not in line, "取樣期間遺失 CPU 事件")
+        event = line.strip()
+        if not event or event.startswith("#"):
+            continue
+        address, *name = event.split(maxsplit=1)
+        check(
+            all(c in "0123456789abcdefABCDEF" for c in address), "CPU 樣本位址格式錯誤"
+        )
+        symbols[name[0] if name else "[unknown]"] += 1
+    check(symbols, "未收到 CPU 樣本")
+    return symbols
+
+
+def sample_facts(run: Run, tool: Path, db: Path, count: str) -> dict:
+    # 每輪新開一條連線，僅對候選版讀取程序取樣。保留符號的建置不列入正式計時。
+    symbols = Counter()
+    outputs = set()
+    checks = 0
+    trace = run.work / "facts.data"
+    for _ in range(5):
+        sample = run.run(
+            "perf",
+            "record",
+            "-q",
+            "-B",
+            "-N",
+            "-e",
+            "cpu-clock:u",
+            "-F",
+            "1999",
+            "-o",
+            trace,
+            "--",
+            tool,
+            "tick",
+            db,
+            count,
+        )
+        outputs.add(digest(sample.stdout))
+        checks += len(sample.text().splitlines())
+        events = run.run(
+            "perf",
+            "script",
+            "--show-lost-events",
+            "-F",
+            "ip,sym",
+            "-i",
+            trace,
+        )
+        with events.stdout.open(errors="replace") as lines:
+            symbols.update(cpu_symbols(lines))
+        trace.unlink()
+    check(any("sqlite3" in name for name in symbols), "找不到 SQLite 的 CPU 樣本")
+    check(len(outputs) == 1, "重複載入的 snapshot 結果不同")
+    (run.out / "symbols.json").write_text(
+        json.dumps(symbols.most_common(), indent=2) + "\n"
+    )
+    return {"checks": checks, "sha256": outputs.pop(), "samples": symbols.total()}
 
 
 def tick_tool(run: Run) -> Path:

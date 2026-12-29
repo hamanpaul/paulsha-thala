@@ -115,12 +115,14 @@ def probe_build(target: Path, end: float):
         yield
 
 
-def compile_probe(run: Run, name: str, *, support: str = "") -> Path:
+def compile_probe(
+    run: Run, name: str, *, support: str = "", symbols: bool = False
+) -> Path:
     with probe_build(run.target, run.end):
-        return _compile_probe(run, name, support)
+        return _compile_probe(run, name, support, symbols)
 
 
-def _compile_probe(run: Run, name: str, support: str) -> Path:
+def _compile_probe(run: Run, name: str, support: str, symbols: bool) -> Path:
     check(re.fullmatch(r"[a-z][a-z0-9_]*", name) is not None, "無效的量測程式名稱")
     probe = PROBES / f"{name}.rs"
     source = probe.read_text()
@@ -214,7 +216,7 @@ def _compile_probe(run: Run, name: str, support: str) -> Path:
         "--edition=2021",
         *flags,
         "-C",
-        "strip=symbols",
+        "strip=none" if symbols else "strip=symbols",
         "-L",
         f"dependency={deps}",
         "-o",

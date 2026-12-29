@@ -1,0 +1,25 @@
+id: measure-snapshot-cpu
+name: 取樣首次讀取 snapshot 及其後兩次重讀的 CPU 時間
+tools:
+- cargo
+- rustc
+- perf
+steps:
+- id: run
+  command:
+  - snapshot
+  - samples
+  - '30000'
+  - '3'
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    checks: 15
+    agent_capability: 6000
+    quota: 24000
+    git_target_tip: 1
+    skill_list: 1
+    sha256: a4c90119be478528ba7c6746b55468862c4f094aeb08b861fb91349b1d716d6d
+  at_least:
+    samples: 1

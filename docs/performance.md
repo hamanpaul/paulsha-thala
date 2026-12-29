@@ -243,7 +243,7 @@ store 直接以 serde 的 DeserializeOwned 限定 JSON 解碼型別，省去逐�
 
 用 `cargo test -p thala-store --test runtime_facts verified_` 核對同一連線和跨連線提交、回滾、隔離、損壞、暫存遮蔽、授權改變及登入期限。量測首次讀取時只重播一次，記錄 `load_claim_facts_with_runtime`。重讀計時使用原有 `total_ms`，另記整個測試程序的時間。
 
-計算額度與探索紀錄的摘要時，按既有 JSON 鍵名順序寫出欄位，省去為每筆建立完整物件和重新排序。用 `cargo test -p thala-domain --lib -- snapshot:: digest::` 核對字串跳脫、選填欄位的省略和 null、完整 JSON 位元組及摘要。
+計算額度與探索紀錄的摘要時，按既有 JSON 鍵名順序寫出欄位，省去為每筆建立完整物件和重新排序。兩種觀測共用相同的模型欄位編碼，鍵名固定，字串仍由 serde 處理跳脫。`measure-snapshot-encoding` 逐筆比對 30,000 筆完整 JSON，並分開量測新建和重用緩衝區的成本。用 `cargo test -p thala-domain --lib -- snapshot:: digest::` 核對字串跳脫、選填欄位的省略和 null、完整 JSON 位元組及摘要。
 
 Linux ARM64 上的 `sha2` 由共用的 domain 啟用原有的 `asm` 功能，函式庫在執行時檢查處理器支援。單獨建置 store 和整個 workspace 使用相同設定。可執行 `cargo tree --locked -p thala-store -i sha2 -e features` 核對。
 

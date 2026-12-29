@@ -2,8 +2,8 @@ use rusqlite::{Connection, OpenFlags};
 use std::hint::black_box;
 use std::time::Instant;
 use thala_domain::{
-    agent::DiscoveryRecord, digest::canonical_json, resource::SubscriptionAvailability,
-    snapshot::SnapshotBody,
+    agent::DiscoveryRecord, authorization::AgentModel, digest::canonical_json,
+    resource::SubscriptionAvailability, snapshot::SnapshotBody,
 };
 // 候選版取自 snapshot.rs。逐筆比較原本的 JSON 鍵序，包括可省略的欄位。
 trait Canonical {

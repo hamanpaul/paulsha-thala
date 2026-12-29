@@ -81,7 +81,7 @@ pub fn write_evidence(
         })
         .collect();
     if !refusals.is_empty() {
-        refusals.sort();
+        refusals.sort_unstable();
         return Err(refusals);
     }
     let count = files.len();

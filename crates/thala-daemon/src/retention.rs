@@ -424,7 +424,7 @@ fn skill_cache(pass: &mut Pass<'_, '_>) {
             candidates.push(entry.path());
         }
     }
-    candidates.sort();
+    candidates.sort_unstable();
     for path in candidates {
         pass.delete(Category::SkillCache, &path, None);
     }
@@ -555,7 +555,7 @@ pub(crate) fn prune_backups(
         .filter_map(|promotion| promotion.backup)
         .filter_map(|backup| Path::new(&backup).file_name().map(|name| name.to_owned()))
         .collect::<BTreeSet<OsString>>();
-    files.sort();
+    files.sort_unstable();
     let mut remaining = files.len();
     for (_, path) in files {
         if remaining <= keep {

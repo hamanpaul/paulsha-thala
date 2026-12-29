@@ -77,7 +77,7 @@ pub fn freeze(draft: &Path, out: &Path, path: Option<&std::ffi::OsStr>) -> Resul
                         .map_err(|_| io_error("子項名稱不是 UTF-8"))?;
                     names.push(format!("{}/{}", entry.path, name));
                 }
-                names.sort();
+                names.sort_unstable();
                 if entry.kind == EntryKind::EmptyDirectory && !names.is_empty() {
                     return Err(io_error("目錄不是空的"));
                 }

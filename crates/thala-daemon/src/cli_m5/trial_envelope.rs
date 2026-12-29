@@ -863,7 +863,7 @@ fn load_control_samples(dir: &Path) -> Result<Vec<ControlSampleRecord>, CliError
             }
         }
     }
-    paths.sort();
+    paths.sort_unstable();
     let mut samples = Vec::with_capacity(paths.len());
     for path in paths {
         let name = path

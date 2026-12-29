@@ -1894,7 +1894,7 @@ fn adopt_mechanically_observed_skills(
                 .any(|(observed_name, _)| observed_name == name)
         });
         collected.used_skills.extend(mechanically_observed);
-        collected.used_skills.sort();
+        collected.used_skills.sort_unstable();
         collected.used_skills.dedup();
     }
     collected.skill_usage_reported = true;

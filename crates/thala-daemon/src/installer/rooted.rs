@@ -350,7 +350,7 @@ impl Root {
                 let mut entries = fs::read_dir(anchor(&file))?
                     .map(|e| e.map(|e| e.file_name()))
                     .collect::<std::io::Result<Vec<_>>>()?;
-                entries.sort();
+                entries.sort_unstable();
                 Ok(Some(entries))
             })();
             match result {

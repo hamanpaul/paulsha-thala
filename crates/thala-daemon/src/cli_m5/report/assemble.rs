@@ -86,7 +86,7 @@ pub(crate) fn load_report_groups(
         }
     }
     for cohort in &mut build_cohorts {
-        cohort.items.sort();
+        cohort.items.sort_unstable();
         cohort.items.dedup();
     }
     let rc_build_ids = build_cohorts.iter().map(|cohort| cohort.build).collect();

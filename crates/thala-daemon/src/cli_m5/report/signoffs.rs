@@ -73,7 +73,7 @@ pub(super) fn verify_authors(
         .filter(|record| !verified.contains(record))
         .map(|record| format!("{AUTHOR_UNVERIFIED}:{}", record.signoff_id))
         .collect();
-    gaps.sort();
+    gaps.sort_unstable();
     gaps.dedup();
     let usable = if owners.is_empty() {
         records.to_vec()
@@ -331,7 +331,7 @@ fn signoff_gaps(
         .map(|(subject, subject_ref, _)| format!("{}:{subject_ref}", subject_tag(*subject)))
         .chain(author_gaps.iter().cloned())
         .collect();
-    gaps.sort();
+    gaps.sort_unstable();
     gaps.dedup();
     gaps
 }

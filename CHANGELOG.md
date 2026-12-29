@@ -36,6 +36,7 @@
 - TestPilot 增加歷史測試清單、skill 排序、TEMP 稽核觸發器及 SQLite 預備陳述式量測。記錄步驟開始和結束時的 Git 狀態，拒絕彙整有未提交變更的量測。
 - Linux 工作區將 10 個耗時較長的測試目標各自排入獨立批次，避免最後幾批才依序跑完。
 - 以 TestPilot 比對 doctor 寫檔與 gate 歷史，核對輸出權限、寫入失敗和欄位解碼失敗的順序。
+- Linux 測試提早分派耗時較長的目標，先安排離線腳本與跨程序等待，減少 JPV8 取樣時的磁碟競爭。保留同名目標去重和文件測試。
 - 離線故障測試優先啟動需要逐一驗證多種情境的類別。TestPilot 可分開執行故障 gate 和 RC 回歸。
 - TestPilot 在外部建置目錄內區分不同 checkout，避免平行測試沿用另一版本的 Cargo 產物。
 - 以 TestPilot 核對 planner、子 claim、candidate 參照、finding、job result、介入紀錄、探針埠及檔案掃描，另在合成資料副本量測 snapshot 查詢。

@@ -50,6 +50,7 @@ out="$PWD/target/testpilot"
 | 七個正式執行檔、ELF 各區段、CLI 和建置身分 | `release-native`、`release-x86-64` |
 | 七檔壓縮順序與逐檔還原 | `release-archive` |
 | 離線 gh 呼叫記錄 | `compare-forge-log` |
+| 每 16 輪取樣提供一筆 host 事件 | `compare-egress-frequent` |
 | 外連判定與 SQLite 寫入 | `measure-egress-dense`、`measure-egress-evidence` |
 | 30,000 筆觀測的合成資料與 25 輪 tick 重讀 | `measure-snapshot-tick` |
 | 額度及模型觀測分批邊界 | `test-runtime-batches` |

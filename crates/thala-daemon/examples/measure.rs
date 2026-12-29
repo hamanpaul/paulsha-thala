@@ -45,7 +45,7 @@ fn write_config(root: &Path) {
     fs::write(root.join("config.json"), config.to_string()).unwrap();
 }
 
-fn prepare(root: &Path, many_sockets: bool) {
+fn prepare(root: &Path, many_sockets: bool, event_rounds: &[usize]) {
     // 只接受新目錄，避免覆蓋既有的資料或設定。
     fs::create_dir(root).unwrap();
     let root = root.canonicalize().unwrap();
@@ -77,7 +77,7 @@ fn prepare(root: &Path, many_sockets: bool) {
     write_config(&root);
     let mut events = Vec::new();
     for i in 1..=job_count {
-        for j in [0, 10, 50, 160] {
+        for &j in event_rounds {
             events.push(json!({
                 "observed_unix_ms": (1000+i+2*j)*1000+301,
                 "container_addr": format!("172.18.0.2:{}",40000+i),
@@ -182,7 +182,7 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let mode = args
         .next()
-        .expect("請指定 prepare、prepare-dense、derive、compare、git 或 doctor");
+        .expect("請指定 prepare、prepare-dense、prepare-frequent、derive、compare、git 或 doctor");
     if mode == "derive" {
         return derive();
     }
@@ -192,7 +192,10 @@ fn main() {
     let path = args.next().expect("請指定測試目錄");
     let path = Path::new(&path);
     if mode == "prepare" || mode == "prepare-dense" {
-        prepare(path, mode == "prepare-dense");
+        prepare(path, mode == "prepare-dense", &[0, 10, 50, 160]);
+    } else if mode == "prepare-frequent" {
+        // 沿用同樣的 512 個 job 與取樣，每 16 輪提供一筆 host 事件。
+        prepare(path, false, &(0..256).step_by(16).collect::<Vec<_>>());
     } else if mode == "prepare-jobs" {
         let mut values = args.map(|v| v.into_string().unwrap());
         let n = values.next().unwrap().parse().unwrap();
@@ -226,6 +229,6 @@ fn main() {
             }
         }
     } else {
-        panic!("請指定 prepare、prepare-dense、derive、compare、git 或 doctor");
+        panic!("請指定 prepare、prepare-dense、prepare-frequent、derive、compare、git 或 doctor");
     }
 }

@@ -1,0 +1,20 @@
+id: compare-profiles-parsing
+name: 分別核對 rusqlite 和 serde_json 的執行檔大小與執行成本
+tools:
+- cc
+- size
+- cargo
+- taskset
+steps:
+- id: run
+  command:
+  - profiles
+  - rusqlite
+  - serde_json
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    profiles: 3
+    files: 21
+    samples: 36

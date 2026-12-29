@@ -55,6 +55,8 @@ OPTIONS = {
     ),
     # 明列的套件仍採用 Cargo.toml 設定，包含 SQLite。
     "libraries": ('profile.release.package."*".opt-level="z"',),
+    "rusqlite": ('profile.release.package.rusqlite.opt-level="z"',),
+    "serde_json": ('profile.release.package.serde_json.opt-level="z"',),
     "sql": SQLITE,
     "combined": (*SMALL, *SQLITE),
     "deps": (*SMALL, 'profile.release.package.thala-store.opt-level="z"'),

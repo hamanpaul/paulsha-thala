@@ -8,6 +8,7 @@
 
 ### Changed
 
+- 新增 TestPilot 案例，在其他建置參數固定時分別比較 rusqlite 與 serde_json 對執行檔大小及外連判定的影響。
 - 新增完整 GitHub 更新的 TestPilot 案例，分開核對 403、429 與無效回應的監控基準及延遲。
 - 離線故障測試的模擬指令重用 CPython 的 JSON 加速器，保留逐次執行、回覆次序和命令紀錄，並對照標準 JSON 的輸出與錯誤。
 - 新增 TestPilot 案例，核對本次 daemon 函式庫測試執行檔，逐次記錄 Linux 記憶體峰值與執行緒名稱。

@@ -30,19 +30,21 @@ def groups(artifacts, slow):
 
     # --workspace --test 會涵蓋各 crate 的同名目標。慢測試先排，其他目標分批攤平 Cargo 啟動成本。
     batches = [["--lib"], ["--bins"]]
-    # 這些目標在完整測試中耗時較久，依字母分組還會讓最後幾批各自串起多個長測試。
+    # 函式庫測試一開始會量派工延遲。先讓離線腳本、跨程序等待和它並行，
+    # 大量寫 SQLite 的測試仍排在一般批次之前，錯開這段取樣。
     for name in (
-        *slow,
+        *(name for name in slow if name not in {"github_refresh", "m5_trial_gate"}),
         "m5_egress_capture_scripts",
+        "c9_installer_process",
+        "wp14d_r4_scripts",
         "m5_report",
         "wp12b_r6_rulings",
         "lifecycle",
-        "c9_installer_process",
+        *slow,
         "dual_writer",
         "regression",
         "invalidation_matrix",
         "wp7_r11_rulings",
-        "wp14d_r4_scripts",
     ):
         if name in tests:
             tests.remove(name)

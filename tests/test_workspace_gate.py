@@ -46,6 +46,15 @@ def test_long_targets_get_their_own_batch_even_when_also_in_plan():
     ]
 
 
+def test_database_targets_remain_in_the_slow_queue_after_scripts():
+    slow = ["release", "github_refresh", "m5_trial_gate", "m5_fault_gate_scripts", "m5_rc_scripts"]
+    names = [*slow, "m5_egress_capture_scripts", "other"]
+    batches = gate.groups([artifact(n) for n in names], slow)
+    selected = [batch[1] for batch in batches[2:-1]]
+    assert selected == ["release", "m5_fault_gate_scripts", "m5_rc_scripts",
+                        "m5_egress_capture_scripts", "github_refresh", "m5_trial_gate", "other"]
+
+
 def test_parallel_batches_respect_cpu_affinity_and_limit(monkeypatch):
     monkeypatch.setattr(gate.sys, "platform", "linux")
     for cpus, batches in [(1, 1), (3, 1), (4, 2), (10, 6), (20, 12), (200, 12)]:

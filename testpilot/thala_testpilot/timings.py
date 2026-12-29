@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import statistics
@@ -734,3 +735,90 @@ def probe_child(run: Run) -> dict:
         "source_sha256": digest(src),
         **sample.metrics(),
     }
+
+
+def capture_receipts(run: Run) -> dict:
+    """只產生一次輸入，兩版都核對原始內容、完整收據與封存後改動。"""
+    before, revision = baseline(run)
+    session = "20261001000000-0001"
+    path = run.work / f"{session}.jsonl"
+    for source in ("conntrack", "docker0"):
+        path.with_suffix(f".jsonl.{source}.stderr").touch()
+        path.with_suffix(f".jsonl.{source}.drained").write_bytes(b"complete\n")
+    identity = ("test", "192.0.2.1")
+    # 每一筆的時間、位址和連接埠都由序號決定，不依賴外部流量或容器。
+    count = 524288
+    events = hashlib.sha256(b"[")
+    with path.open("wb") as stream:
+        for n in range(count):
+            event = {
+                "observed_unix_ms": 1790812800000 + n,
+                "container_addr": f"192.0.2.1:{10000 + n % 50000}",
+                "remote_addr": f"198.51.100.{1 + n % 254}:443",
+                "proto": "tcp",
+                "sni": "test.example" if n % 2 else None,
+                "dns_qname": None,
+                "session": session,
+            }
+            stream.write(json.dumps(event).encode() + b"\n")
+            if n:
+                events.update(b",")
+            events.update(
+                json.dumps(event, sort_keys=True, separators=(",", ":")).encode()
+            )
+    events.update(b"]")
+    raw = digest(path)
+    rows = []
+    for version, ctx in (("baseline", before), ("candidate", run)):
+        tool = ctx.root / "scripts/container/thala-ctl.d/capture-integrity.py"
+        cmd = ("python3", "-I", "-B", tool)
+        ctx.run(*cmd, "start", path, *identity, str(os.getpid()))
+        receipt = path.with_suffix(".jsonl.integrity.json")
+        started = json.loads(receipt.read_bytes())
+        sealed = ctx.run(*cmd, "seal", path, *identity)
+        expected = dict(
+            started,
+            events_sha256=raw,
+            events_digest=events.hexdigest(),
+            ended_unix_ms=started["checked_unix_ms"],
+        )
+        check(json.loads(receipt.read_bytes()) == expected, "封存內容不同")
+        verified = ctx.run(*cmd, "verify", path)
+        for result in (sealed, verified):
+            check(
+                not result.text() and not result.stderr.stat().st_size, "有未預期的輸出"
+            )
+        with path.open("r+b") as stream:
+            stream.seek(-1, os.SEEK_END)
+            stream.write(b" ")
+        changed = ctx.run(*cmd, "verify", path, require_success=False)
+        check(
+            changed.exit_code == 1
+            and not changed.text()
+            and not changed.stderr.stat().st_size,
+            "未拒絕長度相同但位元組不同的外連紀錄",
+        )
+        check(json.loads(receipt.read_bytes()) == expected, "驗證改寫了收據")
+        for workload, sample in (("seal", sealed), ("verify", verified)):
+            rows.append(
+                dict(
+                    sample.metrics(),
+                    workload=workload,
+                    version=version,
+                    round=1,
+                    ns=sample.elapsed_ns,
+                )
+            )
+        receipt.unlink()
+        with path.open("r+b") as stream:
+            stream.seek(-1, os.SEEK_END)
+            stream.write(b"\n")
+        check(digest(path) == raw, "外連紀錄未還原")
+    return dict(
+        baseline=revision,
+        records=count,
+        input_bytes=path.stat().st_size,
+        input_sha256=raw,
+        events_digest=events.hexdigest(),
+        **record(run, rows),
+    )

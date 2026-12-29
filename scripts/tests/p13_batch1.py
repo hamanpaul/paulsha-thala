@@ -1,5 +1,7 @@
 """P13 regressions: local files and shell functions only, no Docker invocation."""
+import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -277,6 +279,83 @@ thala_ctl_upgrade_capture_ready session && echo REOPENED
             Path(str(path) + f'.{source}.stderr').write_text('')
         capture.receipt('start', path, ['container', '172.17.0.2'], [os.getpid()])
         return path
+
+    def test_capture_seal_preserves_raw_bytes_and_canonical_array(self):
+        ident = ['container', '172.17.0.2']
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            for source in ('conntrack', 'docker0'):
+                Path(f'{path}.{source}.drained').write_text('complete\n')
+            # 同時涵蓋跨區塊的多位元字元、超長紀錄、重複鍵、空行及不同換行符號。
+            small = '{"session":"session","n":0,"n":2}'
+            big = json.dumps({'session': 'session', 'nested': [{'測試': '葉' * 50000}]},
+                             ensure_ascii=False)
+            raw = ('\r\n' + ((small + '\r\n') * 2048) + big + '\u2028' + small
+                   + '\x0b \r' + small + '\x1e' + small).encode()
+            path.write_bytes(raw)
+            expected = [json.loads(line) for line in raw.decode().splitlines() if line.strip()]
+            canonical = json.dumps(expected, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
+            self.assertTrue(capture.receipt('check', path, ident))
+            self.assertTrue(capture.receipt('seal', path, ident))
+            receipt = Path(f'{path}.integrity.json')
+            data = json.loads(receipt.read_bytes())
+            self.assertEqual(data['events_sha256'], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(data['events_digest'], hashlib.sha256(canonical).hexdigest())
+            self.assertTrue(capture.receipt('verify', path, []))
+            path.write_bytes(raw + b'\xff')
+            self.assertFalse(capture.receipt('verify', path, []))
+            self.assertEqual(json.loads(receipt.read_bytes()), data)
+            self.assertFalse(capture.receipt('check', path, ident))
+            data = json.loads(receipt.read_bytes())
+            self.assertEqual(data['invalid'], ['sealed capture changed', 'capture event parse failed'])
+            self.assertEqual(data['events_digest'], hashlib.sha256(b'[]').hexdigest())
+
+    def test_capture_parse_failure_discards_previous_events_and_errors(self):
+        ident = ['container', '172.17.0.2']
+        for bad in [b'{', b'\xff']:
+            for first in [b'{"session":"other"}', b'null', b'{"session":"\\ud800"}']:
+                with self.subTest(first=first, bad=bad), tempfile.TemporaryDirectory() as root:
+                    path = self.fixture(root)
+                    path.write_bytes(first + b'\n' + b'{"session":"session"}\n' * 8000 + bad)
+                    self.assertFalse(capture.receipt('check', path, ident))
+                    data = json.loads(Path(f'{path}.integrity.json').read_bytes())
+                    self.assertEqual(data['invalid'], ['capture event parse failed'])
+                    self.assertEqual(data['events_digest'], hashlib.sha256(b'[]').hexdigest())
+
+    def test_capture_session_and_encoding_errors_keep_priority(self):
+        ident = ['container', '172.17.0.2']
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            path.write_bytes(b'null')
+            with self.assertRaises(AttributeError):
+                capture.receipt('check', path, ident)
+            path.write_bytes(b'{"session":"session","value":"\\ud800"}')
+            with self.assertRaises(UnicodeEncodeError):
+                capture.receipt('check', path, ident)
+            # 第一筆 session 不符，後面的非物件仍要計入摘要，但不用再取其 session。
+            path.write_bytes(b'{}\nnull')
+            self.assertFalse(capture.receipt('check', path, ident))
+            data = json.loads(Path(f'{path}.integrity.json').read_bytes())
+            self.assertEqual(data['invalid'], ['event session mismatch'])
+            self.assertEqual(data['events_digest'], hashlib.sha256(b'[{},null]').hexdigest())
+
+    def test_capture_seal_and_verify_use_less_memory_than_the_event_file(self):
+        import tracemalloc
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            for source in ('conntrack', 'docker0'):
+                Path(f'{path}.{source}.drained').write_text('complete\n')
+            line = json.dumps({'session': 'session', 'value': 'x' * 512}).encode() + b'\n'
+            path.write_bytes(line * 8192)
+            size = path.stat().st_size
+            for action in ['check', 'seal', 'verify']:
+                with self.subTest(action=action):
+                    tracemalloc.start()
+                    try:
+                        self.assertTrue(capture.receipt(action, path, ['container', '172.17.0.2']))
+                        self.assertLess(tracemalloc.get_traced_memory()[1], size)
+                    finally:
+                        tracemalloc.stop()
 
     def test_capture_identity_change_invalidates_session(self):
         with tempfile.TemporaryDirectory() as root:

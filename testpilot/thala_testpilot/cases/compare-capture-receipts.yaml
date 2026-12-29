@@ -1,0 +1,16 @@
+id: compare-capture-receipts
+name: 比對 524288 筆外連紀錄的封存、驗證與收據
+tools:
+- python3
+- git
+steps:
+- id: run
+  command:
+  - capture-receipts
+  timeout: 900
+pass_criteria:
+- step: run
+  equals:
+    records: 524288
+    workloads: 2
+    samples: 4

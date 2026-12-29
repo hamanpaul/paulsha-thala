@@ -1,0 +1,27 @@
+id: test-egress-capture
+name: 核對外連擷取的啟停、排空、收據與串接結果
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_egress_capture_scripts
+  - --test
+  - m5_p13_capture
+  - --test
+  - r101_fix_f15_capture_chain
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1

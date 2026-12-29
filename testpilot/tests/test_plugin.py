@@ -82,6 +82,7 @@ class PluginTests(unittest.TestCase):
                 "test-fixture-cleanup",
                 "measure-build-storage",
                 "probe-build-device",
+                "probe-process-scope",
                 "test-daemon-lib",
                 "measure-daemon-intervals",
                 "measure-daemon-memory",
@@ -211,6 +212,28 @@ class PluginTests(unittest.TestCase):
                 run = Run(repo, work, work / "artifacts", 120)
                 result = run.run("cargo", "run", "--offline", "--quiet")
                 self.assertEqual(result.text().strip(), name)
+
+    def test_process_scope_detects_a_mismatched_proc_mount(self):
+        from thala_testpilot.workloads import process_scope
+
+        proc = self.path / "proc"
+        (proc / "1").mkdir(parents=True)
+        (proc / "23" / "ns").mkdir(parents=True)
+        (proc / "23" / "ns" / "pid").symlink_to("pid:[1234]")
+        (proc / "self").symlink_to("23")
+        (proc / "stat").touch()
+        with (
+            patch("os.sched_getaffinity", return_value={2, 6}),
+            patch("os.getpid", return_value=23),
+        ):
+            info = process_scope(None, proc)
+        self.assertTrue(info["same_pid"])
+        self.assertEqual(info["visible_processes"], 2)
+        self.assertEqual(info["pid_namespace"], "pid:[1234]")
+        self.assertEqual(info["cpus"], [2, 6])
+        self.assertEqual(info["cpu_count"], 2)
+        with patch("os.getpid", return_value=113):
+            self.assertFalse(process_scope(None, proc)["same_pid"])
 
     def test_build_device_offline_and_emergency_read_only(self):
         from thala_testpilot.workloads import device_status

@@ -12,6 +12,8 @@
 
 ## 測試
 
+比較主機與容器的安裝測試時，在兩個環境分別選 `--case probe-process-scope --case test-installer-clock --case test-installer-process-clock --repeat 3`。安裝程式逐次清查可見的程序。案例核對 `/proc/self` 和目前 PID，並記錄 PID namespace、當下可見程序數與 CPU 清單，不擷取其他程序的命令列。使用獨立 PID namespace 時也要在該環境內掛載 procfs。一般測試與隔離測試各自報告，保留所有檢查。
+
 使用副碟建置時，先以 [`measure-build-storage`](../testpilot/README.md) 核對 Cargo 與測試暫存所在裝置。切換磁碟後，另以 `measure-jpv8-phases` 檢查寫鎖和提交耗時，再比較測試時間。
 
 `test-fixture-cleanup` 在專用暫存目錄執行四項回歸，涵蓋技能快取、掛載、release 與 Dockerfile 生成的唯讀目錄。四項都要通過，連結指向的外部檔案和目錄權限必須保持原狀，結束時 `remaining` 必須是零。請以一般帳號執行，root 可以刪除唯讀目錄中的檔案。

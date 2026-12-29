@@ -110,6 +110,19 @@ def cargo(run: Run, subcommand: str, *args: str) -> dict:
     return summary(run.run("cargo", subcommand, *args, merge=True))
 
 
+def process_scope(run: Run, proc: Path = Path("/proc")) -> dict:
+    # 隔離 PID 時若沿用外層的 procfs，/proc/self 會指向外層 PID。
+    # 只計數，毋須開啟其他程序的資料或記錄命令列。
+    cpus = sorted(os.sched_getaffinity(0))
+    return {
+        "same_pid": os.readlink(proc / "self") == str(os.getpid()),
+        "pid_namespace": os.readlink(proc / "self/ns/pid"),
+        "visible_processes": sum(name.isdecimal() for name in os.listdir(proc)),
+        "cpus": cpus,
+        "cpu_count": len(cpus),
+    }
+
+
 def device_status(block: Path, ext4: Path, mounts: str) -> dict:
     # 只讀 Linux 核心提供的資訊。裝置離線後，掛載列仍可能同時列出 rw 和 emergency_ro。
     dev = (block / "dev").read_text().strip()
@@ -475,6 +488,7 @@ actions = {
     "cargo": cargo,
     "build-storage": build_storage,
     "build-device": build_device,
+    "process-scope": process_scope,
     "fixture-cleanup": fixture_cleanup,
     "forge-timing": forge_timing,
     "installer-probes": installer_probes,

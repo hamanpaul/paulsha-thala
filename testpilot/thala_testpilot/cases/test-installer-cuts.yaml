@@ -1,0 +1,25 @@
+id: test-installer-cuts
+name: C9 核對替換安裝的全部 17 種中斷點與復原
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - --exact
+  - installer::tests::c9_crash_at_each_step_resumes_safely
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 1
+    failed: 0
+    ignored: 0

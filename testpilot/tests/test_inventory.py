@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from thala_testpilot.ci import python_checks
+from thala_testpilot.ci import python_checks, successful_programs
 from thala_testpilot.compare import BASE, baseline, paired
 from thala_testpilot.inventory import (
     compare_inventory,
@@ -69,6 +69,23 @@ def commit_state(run):
 
 
 class IntervalTests(unittest.TestCase):
+    def test_exec_counts_only_comm_exec_and_rejects_lost_events(self):
+        lines = [
+            "0.001: PERF_RECORD_COMM exec: sh:123/123",
+            "0.002: PERF_RECORD_COMM exec: sh:456/456",
+            "0.003: PERF_RECORD_COMM exec: git:123/123",
+            "0.004: PERF_RECORD_COMM: worker:123/123",
+            "0.005: PERF_RECORD_EXIT(123:123):(12:12)",
+        ]
+        self.assertEqual(
+            successful_programs(lines),
+            {"execs": 3, "programs": {"sh": 2, "git": 1}},
+        )
+        with self.assertRaises(CheckFailed):
+            successful_programs(lines[3:])
+        with self.assertRaises(CheckFailed):
+            successful_programs([*lines, "0.006: PERF_RECORD_LOST 32"])
+
     def test_rc_clock_only_changes_the_child_environment(self):
         for name, wall in (("rc", "0"), ("rc-wall", "1"), ("fault_gate", None)):
             with self.subTest(name=name):

@@ -21,6 +21,7 @@
 - 新增 TestPilot 案例 `test-installer-cuts`，可獨立量測 C9 依序驗證 17 個安裝中斷點的復原時間。
 - RC 離線回歸以測試時鐘核對三個 job 的輪詢次數與並行時間。TestPilot 另提供實等對照和完整 RC 腳本測試。
 - 關機測試時鐘限於單一測試執行緒，讓 WP14d 整合測試也能直接載入安裝模組。新增 TestPilot 案例 `test-wp14d-r3`。
+- TestPilot 可用 Linux perf 核對離線故障回歸執行的程式，統計各程序名稱與次數。
 - TestPilot 在唯讀副本核對 SQLite 頁面快取及檔案映射不同上限的查詢結果、時間和峰值記憶體。
 - TestPilot 檢查唯讀連線在檔案缺失、獨占鎖、讀取成功與內容損壞時的行為，確認首次查詢前尚未載入 schema。
 - TestPilot 逐段記錄監控的唯讀連線成本，比對 200 條連線初次與再次讀取的 facts 序號。

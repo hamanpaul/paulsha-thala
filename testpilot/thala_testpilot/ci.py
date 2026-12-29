@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sys
+from collections import Counter
 from pathlib import Path
 
 from .build import fake_harness, release
@@ -27,12 +28,53 @@ def workspace(run: Run, *options: str) -> dict:
     )
 
 
+def successful_programs(lines) -> dict:
+    counts = Counter()
+    for line in lines:
+        check("PERF_RECORD_LOST" not in line, "追蹤期間遺失程序事件")
+        match = re.search(r"PERF_RECORD_COMM exec: (.+):\d+/\d+$", line)
+        if match:
+            counts[match[1]] += 1
+    check(bool(counts), "未追蹤到成功的 exec")
+    return {"execs": counts.total(), "programs": dict(counts.most_common(32))}
+
+
+def exec_events(run: Run, trace: Path) -> dict:
+    events = run.run(
+        "perf", "script", "--show-task-events", "--show-lost-events", "-i", trace
+    )
+    with events.stdout.open(errors="replace") as lines:
+        return successful_programs(lines)
+
+
 def python_checks(run: Run, name: str) -> dict:
-    if name in {"fault_gate", "rc", "rc-wall"}:
-        group = name.removesuffix("-wall")
+    if name in {"fault_gate", "rc", "rc-wall", "fault_gate-exec"}:
+        group = name.removesuffix("-wall").removesuffix("-exec")
+        prefix = []
+        if name.endswith("-exec"):
+            # 只追蹤這次回歸及子程序。避免 ptrace 改變 SIGSTOP 的可見狀態。
+            trace = run.work / "exec.data"
+            perf = [
+                "perf",
+                "record",
+                "-q",
+                "-B",
+                "-N",
+                "-n",
+                "-e",
+                "dummy:u",
+                "-m",
+                "2M",
+                "-o",
+            ]
+            trial = run.work / "check.data"
+            run.run(*perf, trial, "--", "/bin/sh", "-c", "exec /bin/true")
+            check(exec_events(run, trial)["execs"] == 2, "無法核對接續的 exec")
+            prefix = [*perf, trace, "--"]
         script = run.root / "docker/tests" / f"m5_{group}_regressions.py"
-        return summary(
+        result = summary(
             run.run(
+                *prefix,
                 "python3",
                 "-I",
                 "scripts/run_regressions.py",
@@ -43,6 +85,9 @@ def python_checks(run: Run, name: str) -> dict:
                 merge=True,
             )
         )
+        if prefix:
+            result.update(exec_events(run, trace))
+        return result
     if name == "pytest":
         result = run.run(
             "python3",

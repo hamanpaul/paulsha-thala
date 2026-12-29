@@ -10,7 +10,8 @@ from bisect import bisect_left
 from collections import Counter
 from pathlib import Path
 
-from .build import fake_harness
+from .build import executable, fake_harness
+from .monitor import memory
 from .process import Run, Sample, check
 
 TARGET = re.compile(
@@ -88,8 +89,59 @@ def observed_intervals(data: bytes, offsets: list[tuple[int, int]]) -> list:
     return rows
 
 
+def lib_test_child(parent: int, binary: Path, proc=Path("/proc")) -> int | None:
+    # GNU time → Cargo → 函式庫測試。只取 Cargo 這次實際建出的檔案。
+    for _ in range(2):
+        children = (
+            (proc / str(parent) / "task" / str(parent) / "children").read_text().split()
+        )
+        if len(children) != 1:
+            return None
+        parent = int(children[0])
+    return parent if (proc / str(parent) / "exe").samefile(binary) else None
+
+
+def daemon_memory(run: Run, args: tuple[str, ...]) -> dict:
+    build = run.run(*args, "--no-run", "--message-format=json-render-diagnostics")
+    binary = executable(build, "thala_daemon")
+    stdout = run.next_stdout
+    rows = []
+    start = time.perf_counter_ns()
+
+    def sample(parent):
+        try:
+            pid = lib_test_child(parent, binary)
+            if pid is None:
+                return
+            stats = memory(pid)
+            # 持續保留新的峰值。Linux 的執行緒名稱可能被截短。
+            if rows and stats["VmHWM"] <= rows[-1]["VmHWM"]:
+                return
+            row = dict(
+                stats,
+                elapsed_ns=time.perf_counter_ns() - start,
+                output_bytes=stdout.stat().st_size,
+                names=[],
+            )
+            rows.append(row)
+            for name in Path(f"/proc/{pid}/task").glob("*/comm"):
+                try:
+                    row["names"].append(name.read_text(errors="replace").strip())
+                except (ProcessLookupError, FileNotFoundError):
+                    pass
+        except (ProcessLookupError, FileNotFoundError):
+            pass
+
+    try:
+        result = run.run(*args, merge=True, observe=sample)
+    finally:
+        (run.out / "peaks.json").write_text(json.dumps(rows, indent=2) + "\n")
+    check(rows and rows[-1]["VmHWM"] > 0, "未取樣到本次 daemon 函式庫測試")
+    return dict(summary(result), daemon_peak_kib=rows[-1]["VmHWM"], peaks=len(rows))
+
+
 def daemon_lib(run: Run, mode: str = "all") -> dict:
-    check(mode in {"all", "intervals"}, "未知的 daemon 函式庫測試方式")
+    check(mode in {"all", "intervals", "memory"}, "未知的 daemon 函式庫測試方式")
     # --lib 不會自動建置 discovery 測試依賴的獨立執行檔。
     fake_harness(run)
     args = (
@@ -101,6 +153,8 @@ def daemon_lib(run: Run, mode: str = "all") -> dict:
         "test-support",
         "--lib",
     )
+    if mode == "memory":
+        return daemon_memory(run, args)
     if mode == "all":
         return summary(run.run(*args, merge=True))
 

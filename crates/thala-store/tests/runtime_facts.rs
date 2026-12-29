@@ -1805,6 +1805,46 @@ fn quota_batches_keep_the_last_record_for_each_subscription_and_model() {
 }
 
 #[test]
+fn quota_batches_keep_sqlite_text_errors_before_decoding_json() {
+    use thala_store::connection::{open_fixture_in_memory, StoreError};
+    use thala_store::facts::load_runtime_agent_observations;
+
+    let db = open_fixture_in_memory().unwrap();
+    for at in 1..=512 {
+        let row = Snapshot::new(SnapshotKind::Quota, Seq(at), quota_body(at)).unwrap();
+        thala_store::write::insert_snapshot(&db, &row).unwrap();
+    }
+    // SQLite 的 TEXT 不一定是合法 UTF-8。序號相異，讓批次路徑也讀到這兩個欄位。
+    db.execute_batch(
+        "INSERT INTO snapshots(snapshot_id,kind,observed_seq,freshness_class,body_json,body_digest)
+         VALUES ('bad-body','quota',513,'resource_race',CAST(X'7BFF' AS TEXT),CAST(X'FF' AS TEXT)),
+                ('bad-digest','quota',514,'resource_race','{',CAST(X'FF' AS TEXT))",
+    )
+    .unwrap();
+    for (id, index) in [("bad-body", 2), ("bad-digest", 3)] {
+        let error = db
+            .query_row(
+                "SELECT snapshot_id,observed_seq,body_json,body_digest FROM snapshots WHERE snapshot_id=?1",
+                [id],
+                |row| row.get::<_, String>(index),
+            )
+            .unwrap_err();
+        let expected = StoreError::InvalidData(format!(
+            "snapshot {id} 無法載入：{}",
+            StoreError::from(error)
+        ));
+        assert_eq!(
+            load_runtime_agent_observations(&db)
+                .unwrap_err()
+                .to_string(),
+            expected.to_string()
+        );
+        isolate_snapshot(&db, &id.into(), "fixture").unwrap();
+    }
+    load_runtime_agent_observations(&db).unwrap();
+}
+
+#[test]
 fn quota_batches_keep_the_first_failure_and_resume_after_isolation() {
     use rusqlite::{types::Type, Error};
     use thala_store::connection::{open_fixture_in_memory, StoreError};

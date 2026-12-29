@@ -99,10 +99,14 @@ impl Digest {
 
     /// 與 Display 完全相同的 64 個小寫十六進位字元，不配置暫存字串。
     pub fn matches_hex(&self, expected: &str) -> bool {
-        self.encode(&mut [0; 64]) == expected
+        self.encode_bytes(&mut [0; 64]) == expected.as_bytes()
     }
 
     fn encode<'a>(&self, buffer: &'a mut [u8; 64]) -> &'a str {
+        std::str::from_utf8(self.encode_bytes(buffer)).expect("十六進位字元均為 ASCII")
+    }
+
+    fn encode_bytes<'a>(&self, buffer: &'a mut [u8; 64]) -> &'a [u8; 64] {
         const PAIRS: [[u8; 2]; 256] = {
             let mut pairs = [[0; 2]; 256];
             let mut i = 0;
@@ -115,7 +119,7 @@ impl Digest {
         for (&byte, pair) in self.0.iter().zip(buffer.chunks_exact_mut(2)) {
             pair.copy_from_slice(&PAIRS[usize::from(byte)]);
         }
-        std::str::from_utf8(buffer).expect("十六進位字元均為 ASCII")
+        buffer
     }
 }
 
@@ -158,6 +162,9 @@ mod tests {
             let value = Digest(std::array::from_fn(|i| (start + i) as u8));
             let text = hex::encode(value.0);
             assert_eq!(Digest::from_lower_hex(&text), Some(value));
+            assert!(value.matches_hex(&text));
+            assert!(!value.matches_hex(&text[..63]));
+            assert!(!value.matches_hex(&(text.clone() + "0")));
             assert_eq!(
                 serde_json::from_str::<Digest>(&format!("\"{text}\"")).unwrap(),
                 value

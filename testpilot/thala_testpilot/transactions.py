@@ -357,15 +357,23 @@ def dispatch_cache(run: Run) -> dict:
 
 
 def snapshot_filters(run: Run, group: str = "predicates") -> dict:
-    check(group in ("predicates", "ordering"), "未知的 snapshot 查詢組合")
-    variants = (
-        ("current", "join", "empty", "inverse")
-        if group == "predicates"
-        else ("current", "sort", "table", "empty", "empty-sort", "empty-table")
-    )
-    tool = compile_probe(
-        run, "snapshot_filters", support=(PROBES / "cpu.rs").read_text()
-    )
+    groups = {
+        "predicates": ("current", "join", "empty", "inverse"),
+        "ordering": ("current", "sort", "table", "empty", "empty-sort", "empty-table"),
+        "ascending": ("empty", "checked", "by-seq", "checked-reverse"),
+    }
+    check(group in groups, "未知的 snapshot 查詢組合")
+    variants = groups[group]
+    modes = ("ids",) if group == "ascending" else ("ids", "body")
+    support = (PROBES / "cpu.rs").read_text()
+    if group == "ascending":
+        # 直接驗證候選版的排序檢查。其他兩組仍可用於先前的版本。
+        source = run.root / "crates/thala-store/tests/common/snapshot_scan.rs"
+        tool = compile_probe(
+            run, "snapshot_scan", support=support + "\n" + source.read_text()
+        )
+    else:
+        tool = compile_probe(run, "snapshot_filters", support=support)
     original = run.work / "seed.db"
     create_snapshots(run, compile_probe(run, "snapshots"), original, "30000")
     cpu = str(min(os.sched_getaffinity(0)))
@@ -396,7 +404,7 @@ def snapshot_filters(run: Run, group: str = "predicates") -> dict:
                         CREATE INDEX snapshot_order ON snapshots(observed_seq,snapshot_id);
                         CREATE INDEX snapshot_kind_order ON snapshots(kind,observed_seq,snapshot_id);""")
             for variant in variants:
-                for mode in ("ids", "body"):
+                for mode in modes:
                     sample = run.run("taskset", "-c", cpu, tool, db, variant, mode, "3")
                     values = []
                     for line in sample.text().splitlines():

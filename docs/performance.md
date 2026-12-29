@@ -4,7 +4,7 @@
 
 ## TestPilot
 
-[案例與執行方式](../testpilot/README.md) 使用 TestPilot Core 1.0.0 的 SDK 2.0。每個案例都會記下這次使用的 git 版本和來源樹。執行檔、資料準備、被量測的操作各有獨立紀錄。要重現測試時間，選 `gate-test`，保留原本的退避等待和逾時。要比較執行時間與記憶體，可先選 `measure-egress-dense`、`measure-egress-evidence` 和 `measure-snapshot-tick`。
+[案例與執行方式](../testpilot/README.md) 使用 TestPilot Core 1.0.0 的 SDK 2.0。每個案例都會記下這次使用的 git 版本和來源樹。執行檔、資料準備、被量測的操作各有獨立紀錄。要重現測試時間，選 `gate-test`，GitHub 403 的期限採下述測試時鐘，其餘逾時仍使用原本設定。要比較執行時間與記憶體，可先選 `measure-egress-dense`、`measure-egress-evidence` 和 `measure-snapshot-tick`。
 
 要從 TestPilot 原始紀錄產生統計，見[產生效能報告](../testpilot/README.md#產生效能報告)。使用已安裝的 plugin，輸入同一候選版、同一基準和同一份 wheel 的結果。各工作量獨立判定，失敗輪次一併列出。
 
@@ -62,7 +62,9 @@ Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時�
 
 檢查 JPV8 的 SQLite 同步與寫入鎖延遲時，使用 [TestPilot 派送延遲與暫存目錄](../testpilot/README.md#派送延遲與暫存目錄) 的三個診斷案例。追蹤和 tmpfs 的數字與一般磁碟的測試分開列示。
 
-`github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 會等待實際的 60 秒、120 秒退避期限。保留這個案例的行為時，整套測試至少要涵蓋這兩段等待。
+`github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 只在 test-support 的這個 daemon 內推進 GitHub 時間。每段 403 都要由 worker 呼叫模擬 gh，從回應完成時間算出 60、120、240 秒的期限，並自行寫入 SQLite。測試在每段到期前一秒等到 worker 確實判定退避，核對沒有新增呼叫或計費。前兩段推到到期當秒，要求各發生一次重試。第一段跨過整點。監控的 100 次查詢和 p95、三個 claim 的進度、job 和等候逾時仍在真實時間下驗證。
+
+TestPilot 的 `test-github-backoff` 執行整組。用 `test-github-backoff-deadline` 單獨重跑 403，或以 `test-github-backoff-wall` 在同一候選版實等 60 秒和 120 秒，兩組結果分開記錄。
 
 容器驗收中，WP4a-1 和 WP8 都會在 Docker bridge 的閘道位址開啟同一個模擬 Docker API 連接埠 2375。依 CI 順序執行這兩組，避免同時占用。WP4a-1 核對程序關係時，依就緒紀錄的 PID 和完整執行路徑辨識 daemon。剛 fork 的子程序可能暫時帶著相同命令列，列舉先後不應影響結果。WP8 的 wrapper-dead 案例使用既有的測試暫停點，在 Core 收取提交後、下一次派工前停止 Core，再核對下一個 claim 的 UID。WP14 的 F-DR4 在升級後重新派工，已登記且尚未交付的 worktree 可能暫時只有 root 能讀。最終的 `doctor --strict` 在交付後以 Core 身分執行一次。沒有 worktree 的待派 job、其他 attempt 及已刪除的 worktree 不影響這項等待。
 

@@ -15,9 +15,9 @@ use std::time::Instant;
 
 use common::skills::{
     create_dangling_directory_link, create_directory_link, create_skill,
-    create_skill_with_manifest, current_owner, make_tree_writable, make_writable, run_bounded,
-    write_skill_file, WritableTreeGuard,
+    create_skill_with_manifest, current_owner, make_writable, run_bounded, write_skill_file,
 };
+use common::writable::{make_tree_writable, WritableTreeGuard};
 use common::{launch_record, TestRuntime};
 use thala_daemon::skills::{
     cache_skill_directory, copy_credentials, inspect_skill_directory, materialize_skills,

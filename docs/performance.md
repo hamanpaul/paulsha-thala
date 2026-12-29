@@ -130,6 +130,8 @@ cargo test -p thala-daemon --features test-support --bin thala-fake-gh --test gi
 
 若要單獨重跑歷史斷言、目錄、稽核觸發器或預備陳述式，請見 [TestPilot 稽核與目錄量測](../testpilot/README.md#稽核與目錄量測)。量測時保持 Git 工作目錄乾淨，輸出放到 `target/` 或 repo 外。
 
+用 `test-gate-cargo` 驗證路徑信任、工作目錄、分段建置和測試環境，`test-directory-inputs` 另核對啟動時的原始檔名和追蹤檔案差異。
+
 用 `compare-tracked-paths` 比對候選版與基準版各自的追蹤檔案差異函式。逐一核對兩側各有零至三筆的 7,225 種路徑、模式與摘要組合，再用六種輸入核對前 16 筆及有無省略的判定。計時不含建立檔案清單，異序輸入每輪重新準備。
 
 ## 執行檔

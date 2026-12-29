@@ -83,6 +83,7 @@ class PluginTests(unittest.TestCase):
                 "test-daemon-fixtures",
                 "test-daemon-services",
                 "test-directory-inputs",
+                "test-gate-cargo",
                 "test-trial-sampler",
                 "test-daemon-seeds",
                 "test-harvest-recovery",

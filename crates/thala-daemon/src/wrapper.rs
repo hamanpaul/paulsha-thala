@@ -1467,9 +1467,7 @@ fn measure_worktree_as_current_uid(
     };
     let tracked_matches_baseline = match (baseline, current) {
         (Some(mut before), Some(mut after)) => {
-            let mismatches = baseline_mismatch_paths(&mut before, &mut after)
-                .take(17)
-                .collect::<Vec<_>>();
+            let mismatches = baseline_mismatch_paths(&mut before, &mut after);
             if !mismatches.is_empty() {
                 diagnostics.push(format!(
                     "tracked file baseline differs at paths: {:?}{}",
@@ -1785,7 +1783,11 @@ fn collect_tree_facts(
 fn baseline_mismatch_paths<'a>(
     left: &'a mut [TrackedFileBaseline],
     right: &'a mut [TrackedFileBaseline],
-) -> impl Iterator<Item = &'a str> {
+) -> Vec<&'a str> {
+    if left == right {
+        return Vec::new();
+    }
+
     // 正常輸入已依路徑排序。異序輸入穩定排序，相同路徑沿用最後一筆。
     fn ordered(items: &mut [TrackedFileBaseline]) -> impl Iterator<Item = &TrackedFileBaseline> {
         if items.windows(2).any(|pair| pair[0].path > pair[1].path) {
@@ -1798,16 +1800,19 @@ fn baseline_mismatch_paths<'a>(
 
     let mut left = ordered(left).peekable();
     let mut right = ordered(right).peekable();
-    std::iter::from_fn(move || loop {
+    // 多取一筆即可判斷診斷是否省略後續路徑。
+    let mut paths = Vec::new();
+    while paths.len() < 17 {
         let path = match (left.peek().copied(), right.peek().copied()) {
             (Some(a), Some(b)) => a.path.as_str().min(b.path.as_str()),
             (Some(item), None) | (None, Some(item)) => item.path.as_str(),
-            (None, None) => return None,
+            (None, None) => break,
         };
         if left.next_if(|item| item.path == path) != right.next_if(|item| item.path == path) {
-            return Some(path);
+            paths.push(path);
         }
-    })
+    }
+    paths
 }
 
 fn payload_is_unparseable(path: &Path, launch: &LaunchRecord) -> bool {

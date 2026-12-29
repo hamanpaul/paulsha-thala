@@ -1,0 +1,34 @@
+id: test-gate-cargo
+name: Cargo gate 的路徑信任、工作目錄、建置產物與測試設定
+tools:
+- cargo
+- git
+- python3
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - trust
+  - --test
+  - worktree
+  - --test
+  - m6_gate_split
+  - --test
+  - m6_gate_cargo_env
+  - --test
+  - ship_gate_test_support
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 100

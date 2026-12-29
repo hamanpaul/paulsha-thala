@@ -678,7 +678,14 @@ pub fn load_snapshot(connection: &Connection, id: &SnapshotId) -> Result<Snapsho
     let kind = text_column(row, 0)?;
     let (observed, body, digest) = snapshot_fields(row)?;
     let kind = decode_quoted(&kind)?;
-    verify_snapshot(kind, observed, &body, &digest, id.as_ref(), &mut Vec::new())
+    let (observed_seq, body) =
+        verify_snapshot(kind, observed, &body, &digest, id.as_ref(), &mut Vec::new())?;
+    Ok(Snapshot {
+        id: id.clone(),
+        kind,
+        observed_seq,
+        body,
+    })
 }
 
 pub(crate) fn snapshot_tags(snapshot: SnapshotKind) -> (&'static str, &'static str) {
@@ -727,12 +734,12 @@ fn verify_snapshot(
     body_digest: &str,
     id: &str,
     buffer: &mut Vec<u8>,
-) -> Result<Snapshot, StoreError> {
+) -> Result<(Seq, SnapshotBody), StoreError> {
     let body: SnapshotBody = decode(body_json)?;
-    let (snapshot, expected_digest) =
-        Snapshot::new_with_body_digest_in(kind, seq(observed)?, body, buffer)
-            .map_err(|error| StoreError::InvalidData(error.to_string()))?;
-    if snapshot.id.as_ref() != id {
+    let observed_seq = seq(observed)?;
+    let (expected_id, expected_digest) = Snapshot::digests_in(kind, observed_seq, &body, buffer)
+        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    if !expected_id.matches_hex(id) {
         return Err(StoreError::InvalidData("snapshot id 不符合 body".into()));
     }
     if !expected_digest.matches_hex(body_digest) {
@@ -740,7 +747,7 @@ fn verify_snapshot(
             "snapshot body digest 不一致".into(),
         ));
     }
-    Ok(snapshot)
+    Ok((observed_seq, body))
 }
 
 /// Read the immutable skill-list snapshot referenced by a job's launch-time digest.

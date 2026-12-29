@@ -2130,3 +2130,40 @@ fn cancellation_claims_keep_validation_of_unselected_jobs_and_duplicate_rows() {
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{sql}");
     }
 }
+
+#[test]
+fn snapshot_load_checks_exact_id_before_body_digest() {
+    use thala_store::connection::{open_in_memory, StoreError};
+    use thala_store::facts::load_snapshot;
+
+    let conn = open_in_memory().unwrap();
+    let value = Snapshot::new(SnapshotKind::Quota, Seq(700), quota_body(700)).unwrap();
+    let id = value.id.as_ref();
+    let digest = value.body.body_digest().to_string();
+    let body = serde_json::to_string(&value.body).unwrap();
+    let insert = |key: &str, hash: &str| {
+        conn.execute(
+            "INSERT INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+             VALUES (?1, 'quota', 700, 'resource_race', ?2, ?3)",
+            [key, &body, hash],
+        )
+        .unwrap();
+    };
+    for key in [id.to_uppercase(), id[..63].to_owned(), format!("{id}0")] {
+        assert_ne!(id, key);
+        insert(&key, "invalid");
+        assert!(matches!(
+            load_snapshot(&conn, &key.into()),
+            Err(StoreError::InvalidData(msg)) if msg == "snapshot id 不符合 body"
+        ));
+    }
+    assert_ne!(digest, digest.to_uppercase());
+    insert(id, &digest.to_uppercase());
+    assert!(matches!(
+        load_snapshot(&conn, &value.id),
+        Err(StoreError::InvalidData(msg)) if msg == "snapshot body digest 不一致"
+    ));
+    let good = Snapshot::new(SnapshotKind::Quota, Seq(701), quota_body(701)).unwrap();
+    thala_store::write::insert_snapshot(&conn, &good).unwrap();
+    assert_eq!(load_snapshot(&conn, &good.id).unwrap(), good);
+}

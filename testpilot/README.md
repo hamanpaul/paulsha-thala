@@ -266,6 +266,7 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 | --- | --- |
 | `compare-snapshot-authorization` | 兩版都要在撤銷讀取授權後拒絕讀取，恢復後取得同一份資料。包含兩個資料表、唯讀及可寫連線和六種設定。 |
 | `compare-snapshot-readers` | 以 1、2、4、5 條共存連線讀取 30,000 筆觀測，主連線重讀六次。交錯量測兩版共 32 組，核對完整結果摘要、資料庫結構、經過時間與程序 CPU 時間。 |
+| `test-snapshot-digests` | 核對摘要格式、snapshot 識別碼與內容、錯誤優先順序及完整 runtime 觀測測試。 |
 | `test-runtime-readers` | 逐條檢查交易、授權、連線登記及重讀結果。 |
 | `compare-snapshot-transactions` | 從相同的 30,000 筆觀測開始，在七種交易模式下交錯執行 82 次。每次核對重讀、資料庫結構、寫入筆數及完整性。 |
 | `compare-ledger-store` | 39 組帳本輸出與錯誤，再以 4 至 120 萬列交錯量測載入、取代與啟動。每次操作都還原同一份資料庫。 |

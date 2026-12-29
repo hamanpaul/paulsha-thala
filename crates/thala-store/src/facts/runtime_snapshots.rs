@@ -286,7 +286,7 @@ impl Batch {
         let mut results = Vec::with_capacity(self.rows.len());
         for (observed, body, digest, end) in self.rows {
             let id = &self.text[start..body];
-            let snapshot = verify_snapshot(
+            let (_, verified) = verify_snapshot(
                 kind,
                 observed,
                 &self.text[body..digest],
@@ -297,7 +297,7 @@ impl Batch {
             .map_err(|error| invalid(id, error))?;
             // 相鄰且訂閱、模型都相同的額度只會保留最後一筆。每筆仍先完整驗證，
             // 探索紀錄則有登入期限的合併規則，須全部按序回傳。
-            project(snapshot.body, &mut |record| {
+            project(verified, &mut |record| {
                 if let (Some(Observation::Quota(last)), Observation::Quota(next)) =
                     (results.last(), &record)
                 {
@@ -403,13 +403,13 @@ impl Workers {
             self.drain(kind, emit)?;
         }
         let (observed, body, digest) = fields.map_err(|error| invalid(id, error.into()))?;
-        let snapshot = verify_snapshot(kind, observed, &body, &digest, id, &mut self.buffer)
+        let (_, verified) = verify_snapshot(kind, observed, &body, &digest, id, &mut self.buffer)
             .map_err(|error| invalid(id, error))?;
         // 大列直讀後釋放暫存，避免後續整輪保留尖峰配置。
         if self.buffer.capacity() > Batch::BYTES {
             self.buffer = Vec::new();
         }
-        project(snapshot.body, emit);
+        project(verified, emit);
         Ok(())
     }
 }

@@ -41,6 +41,7 @@ out="$PWD/target/testpilot"
 | 離線 gh 呼叫記錄 | `compare-forge-log` |
 | 外連判定與 SQLite 寫入 | `measure-egress-dense`、`measure-egress-evidence` |
 | 30,000 筆觀測的合成資料與 25 輪 tick 重讀 | `measure-snapshot-tick` |
+| 額度及模型觀測分批邊界 | `test-runtime-batches` |
 | 認領、觀測與空白資料庫 | `measure-snapshot-facts`、`measure-snapshot-open` |
 | 下一步、審查、Git 和 doctor | `measure-derive`、`measure-compare`、`measure-git`、`measure-doctor` |
 | spec 輸入、skill、ship candidate 及訂閱額度 | `probe-spec-inputs`、`probe-skill-lookup`、`probe-ship-paths`、`probe-subscription-quota` |

@@ -970,6 +970,28 @@ fn cohort_interventions_preserve_ties_counts_and_unrelated_errors() {
         ),
         (0, 0)
     );
+
+    // 同一份歷史在第二張為子 claim 時應回到父項，依原序插入。
+    db.execute_batch("CREATE TEMP TABLE claims AS SELECT * FROM main.claims")
+        .unwrap();
+    db.execute(
+        "UPDATE claims SET parent_claim_id=?1, root_claim_id=?1 WHERE claim_id=?2",
+        params![items[0].claims[0].as_ref(), items[1].claims[0].as_ref()],
+    )
+    .unwrap();
+    let combined = load().unwrap();
+    assert_eq!(combined.len(), 1);
+    assert_eq!(combined[0].child_claims, items[1].claims);
+    assert_eq!(
+        combined[0]
+            .interventions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "c", "b", "d", "e"]
+    );
+    assert_eq!(combined[0].counted_interventions, 3);
+    assert_eq!(combined[0].distinct_counted_kinds, 2);
 }
 
 #[test]

@@ -56,7 +56,7 @@ out="$PWD/target/testpilot"
 | 並行時窗、隔離證據與稽核簽收 | `compare-route-evidence`、`compare-receipts` |
 | job 接受狀態與資料庫結構 | `compare-acceptances`、`compare-migrations` |
 | LLVM 重複指令、daemon 測試建置 | `compare-profiles-outline`、`compare-test-profiles` |
-| provider 冷卻與 gate 失敗記錄 | `test-provider-throttle`、`compare-provider-states`、`compare-provider-deadlines`、`compare-gate-findings`、`compare-gate-streams` |
+| provider 冷卻與 gate 失敗記錄 | `test-throttle-suspension`、`test-provider-throttle`、`compare-provider-states`、`compare-provider-deadlines`、`compare-gate-findings`、`compare-gate-streams` |
 | doctor、隔離證據與歷史報表 | `test-isolation`、`measure-doctor-merge`、`compare-doctor-cycle`、`compare-report-history` |
 | planner 輸出、子 claim、candidate 參照、finding | `compare-planner-outputs`、`compare-child-names`、`compare-candidate-references`、`compare-finding-order` |
 | 介入紀錄、worktree 與 doctor | `test-interventions`、`compare-doctor-witness` |
@@ -96,6 +96,7 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 - `compare-profiles-outline` 使用工具鏈的 LLVM 選項，三種編譯設定都要核對七個執行檔與兩組外連輸出。`compare-test-profiles` 在各自新的目錄建置 daemon 的 lib、lifecycle、release、m5_trial_gate 四個測試目標，照原命令完整執行，再比對兩者的測試清單及忽略狀態。`test-profiles.json` 分別記錄冷建置、沿用建置的測試時間和大小。
 - `compare-doctor-cycle` 使用七組外連記錄，包含一百萬筆正常記錄、稀疏告警、重複告警、只有最後兩筆重複與最後一筆資料損壞。原版、只換讀取路徑、兩部分都更新的版本依六種次序交錯執行。三者的 `daemon-doctor.json` 必須逐位元組相同。`samples.json` 中的 `read_ns` 是衍生告警的時間，`ns` 還包含合併與寫檔。
 - `compare-report-history` 重用相同資料，另核對 256 至 16,384 個 job 的隔離探針。`compare-merge-queue` 比對 8,192 組查詢，包含無效文字、負序號與 SQLite 型別錯誤。10 萬列的首筆查詢比較整個行程，較小資料集比較執行緒 CPU 時間。
+- `test-throttle-suspension` 以單一測試執行緒執行暫停判斷的十一項案例。可比較相同 CPU 上暖建置的執行時間和 CPU 秒數，包含 150 筆重疊與同時發生的限流事件。
 - `test-provider-throttle` 涵蓋 daemon、試行 gate、報表和 GitHub 的限流案例。`compare-provider-states` 比對讀取限流和成功紀錄後的狀態，包含 4,096 組輸入中的 1,904 組錯誤。另以五組資料各量七對樣本，分開檢視耗時與峰值 RSS。
 - `compare-provider-deadlines` 和 `compare-reservations` 各比對 4,096 組，包括錯誤內容和順序。`compare-gate-streams` 使用合成文字，核對每次讀取後的遮蔽狀態。`compare-gate-findings` 再從 stdout、stderr 檔案核對結果。
 - `compare-doctor-witness` 依序驗證 7 組介入紀錄，含同一 attempt 的兩種數字寫法、job 內含冒號、無關記錄、末筆解碼失敗。每種組合完整核對 18 次輸出。另以 `test-interventions` 跑原有整合測試。

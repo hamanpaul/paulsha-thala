@@ -381,7 +381,8 @@ class GcReadbackTests(unittest.TestCase):
         self.log = self.root / "calls.jsonl"
         self.responses = self.root / "responses.json"
         self.ctl = self.root / "thala-ctl"
-        self.ctl.write_text(FAKE_PYTHON.replace("@PYTHON@",sys.executable) + """with open(os.environ['FAKE_CTL_LOG'], 'a') as target:
+        self.ctl.write_text(FAKE_PYTHON.replace("@PYTHON@", sys.executable) + """
+with open(os.environ['FAKE_CTL_LOG'], 'a') as target:
     target.write(json.dumps(sys.argv[1:]) + '\\n')
 with open(os.environ['FAKE_CTL_RESPONSES']) as source:
     responses = json.load(source)
@@ -1529,12 +1530,16 @@ def load(name):
         with open(path) as source:
             return json.load(source)
 
-def reply(details):
+def reply(details, report_missing=False):
     with open(os.path.join(STATE, "ctl-calls.jsonl"), "a") as log:
-        log.write(json.dumps({"argv": args, **details}) + "\n")
+        log.write(json.dumps({"argv": args, **details()}) + "\n")
     key = " ".join(args)
     with open(os.path.join(STATE, "ctl-spec.json")) as source:
         entry = json.load(source).get(key)
+    if entry is None:
+        if report_missing:
+            sys.stderr.write("missing " + key + "\n")
+        sys.exit(99)
     if isinstance(entry, list):
         path = os.path.join(STATE, "ctl-counts.json")
         seen = {}
@@ -1550,12 +1555,10 @@ def reply(details):
 '''
 
 
-FAKE_HOST_CTL = SCRIPTED_CTL + r'''entry = reply({
+FAKE_HOST_CTL = SCRIPTED_CTL + r'''entry = reply(lambda: {
     "container": os.environ.get("THALA_CONTAINER"),
     "cohort": load("m5-inject/m5-inj12-cohort.json"),
 })
-if entry is None:
-    sys.exit(99)
 sys.stdout.write(entry["stdout"])
 sys.exit(entry["rc"])
 '''
@@ -1924,14 +1927,11 @@ GC_CLAIM = "m5-gc-cohort"
 GC_OID = "ab" * 20
 # Fake thala-ctl for F-GC2 / F-GC4. It records the ordinary claim and daemon.json
 # the host wrote, then answers each argv from ctl-spec.json (a list walks calls).
-GC_FAKE_CTL = SCRIPTED_CTL + r'''entry = reply({
+GC_FAKE_CTL = SCRIPTED_CTL + r'''entry = reply(lambda: {
     "claim": load("m5-gc/m5-gc-cohort.json"),
     "daemon": load("daemon.json"),
     "freeze": load("m5-exit/freeze.json"),
-})
-if entry is None:
-    sys.stderr.write("missing " + " ".join(args) + "\n")
-    sys.exit(99)
+}, report_missing=True)
 sys.stdout.write(entry.get("stdout", ""))
 sys.stderr.write(entry.get("stderr", ""))
 sys.exit(entry.get("rc", 0))

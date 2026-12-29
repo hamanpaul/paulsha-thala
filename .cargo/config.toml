@@ -2,3 +2,7 @@
 linker = "x86_64-w64-mingw32-gcc"
 [env]
 CC_x86_64_pc_windows_gnu = "x86_64-w64-mingw32-gcc"
+
+# Thala 只用單一連線的 release_memory，不使用 SQLite 全域記憶體配置統計或 heap limit。
+# 避免各監控連線的每次配置與釋放爭用同一把鎖。外部指定的編譯選項仍優先。
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"

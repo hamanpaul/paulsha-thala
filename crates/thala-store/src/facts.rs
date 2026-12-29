@@ -605,7 +605,7 @@ pub fn load_snapshot(connection: &Connection, id: &SnapshotId) -> Result<Snapsho
     let mut rows = statement.query([id.as_ref()])?;
     let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let kind = text_column(row, 0)?;
-    let (observed, body, digest) = snapshot_fields(row)?;
+    let (observed, body, digest) = snapshot_fields(row, None)?;
     let kind = decode_quoted(&kind)?;
     let (observed_seq, body) =
         verify_snapshot(kind, observed, &body, &digest, id.as_ref(), &mut Vec::new())?;
@@ -652,8 +652,15 @@ fn optional_text_column<'a>(
     }
 }
 
-fn snapshot_fields<'a>(row: &'a Row<'_>) -> rusqlite::Result<(i64, Cow<'a, str>, Cow<'a, str>)> {
-    Ok((row.get(1)?, text_column(row, 2)?, text_column(row, 3)?))
+fn snapshot_fields<'a>(
+    row: &'a Row<'_>,
+    observed: Option<i64>,
+) -> rusqlite::Result<(i64, Cow<'a, str>, Cow<'a, str>)> {
+    let observed = match observed {
+        Some(seq) => seq,
+        None => row.get(1)?,
+    };
+    Ok((observed, text_column(row, 2)?, text_column(row, 3)?))
 }
 
 fn verify_snapshot(

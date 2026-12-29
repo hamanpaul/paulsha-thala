@@ -47,6 +47,7 @@ class PluginTests(unittest.TestCase):
                 "gate-test",
                 "test-workspace",
                 "test-runtime-batches",
+                "test-registry-order",
                 "test-runtime-readers",
                 "test-snapshot-digests",
                 "compare-snapshot-starts",

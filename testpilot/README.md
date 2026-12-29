@@ -55,6 +55,7 @@ out="$PWD/target/testpilot"
 | 每 16 輪取樣提供一筆 host 事件 | `compare-egress-frequent`、`compare-egress-frequent-pinned` |
 | 外連判定與 SQLite 寫入 | `measure-egress-dense`、`measure-egress-evidence` |
 | 30,000 筆觀測的合成資料與 25 輪 tick 重讀 | `measure-snapshot-tick` |
+| 凍結後的登記順序、同編號及已跳過的 issue | `test-registry-order` |
 | 額度及模型觀測分批邊界 | `test-runtime-batches` |
 | 認領、觀測與空白資料庫 | `measure-snapshot-facts`、`measure-snapshot-open` |
 | Linux perf 對同一組 snapshot 讀取的 CPU 取樣 | `measure-snapshot-cpu` |

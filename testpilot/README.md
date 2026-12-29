@@ -30,6 +30,7 @@ out="$PWD/target/testpilot"
 | Cargo 原始測試流程 | `test-workspace`、`test-workspace-all`、`test-daemon-support` |
 | Linux 派送延遲與暫存目錄 | `measure-jpv8-io`、`measure-jpv8-tmpfs`、`test-workspace-tmpfs` |
 | 安裝時其他程序反覆變更檔案鎖，持鎖者須持續可見（Linux） | `test-install-lock-churn` |
+| 唯讀連線開啟、首次讀取、獨占鎖和損壞檔案 | `probe-readonly-open` |
 | 安裝時舊環境仍在寫入的程序、鎖與服務 | `test-install-lock-writers` |
 | WP14b 建置識別、Core 重啟、provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8`、`test-core-restart` |
 | GitHub 限流、重試與監控 | `test-github-backoff` |

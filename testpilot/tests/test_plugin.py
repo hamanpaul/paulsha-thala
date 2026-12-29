@@ -69,6 +69,7 @@ class PluginTests(unittest.TestCase):
                 "measure-daemon-intervals",
                 "measure-workspace-cpu",
                 "measure-monitor-open",
+                "probe-readonly-open",
                 "compare-symbols-native",
                 "compare-symbols-x86-64",
                 "test-install-lock-writers",

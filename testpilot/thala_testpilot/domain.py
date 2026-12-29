@@ -275,7 +275,7 @@ def snapshot_encoding(run: Run) -> dict:
     support = (
         fields
         + "\n"
-        + functions(src, "append_quota append_discovery")
+        + functions(src, "append_array append_model append_quota append_discovery")
         + "\nimpl Canonical for SnapshotBody {\n"
         + method
         + "\n}"

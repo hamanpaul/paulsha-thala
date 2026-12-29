@@ -95,17 +95,23 @@ impl<'de> Deserialize<'de> for Snapshot {
     }
 }
 
-// 這兩種紀錄的欄位名皆為 ASCII，巢狀物件只有已依鍵名排序的 AgentModel。
+// 這些紀錄的欄位名皆為 ASCII。鍵名直接寫入，字串值仍交給 serde 處理跳脫。
 // 完整解構使增減欄位時編譯器能提醒這裡同步更新。選填欄位沿用 serde 的省略條件。
 macro_rules! sorted_fields {
     ($out:expr, $value:expr, $ty:ident { $first:ident, $($field:ident $(if $cond:ident)?),+ $(,)? }) => {{
         let $ty { $first, $($field),+ } = $value;
         let out = &mut *$out;
         out.extend_from_slice(concat!("{\"", stringify!($first), "\":").as_bytes());
-        serde_json::to_writer(&mut *out, $first).expect("欄位可序列化");
+        sorted_fields!(@first out, $first, $first);
         $(sorted_fields!(@field out, $field $(if $cond)?);)+
         out.push(b'}');
     }};
+    (@first $out:ident, agent_model, $value:expr) => {
+        append_model($out, $value);
+    };
+    (@first $out:ident, $name:ident, $value:expr) => {
+        serde_json::to_writer(&mut *$out, $value).expect("欄位可序列化");
+    };
     (@field $out:ident, $field:ident if $cond:ident) => {
         if $field.$cond() {
             sorted_fields!(@field $out, $field);
@@ -115,6 +121,21 @@ macro_rules! sorted_fields {
         $out.extend_from_slice(concat!(",\"", stringify!($field), "\":").as_bytes());
         serde_json::to_writer(&mut *$out, $field).expect("欄位可序列化");
     };
+}
+
+fn append_model(bytes: &mut Vec<u8>, value: &AgentModel) {
+    sorted_fields!(bytes, value, AgentModel { harness, model });
+}
+
+fn append_array<T>(bytes: &mut Vec<u8>, values: &[T], append: impl Fn(&mut Vec<u8>, &T)) {
+    bytes.push(b'[');
+    for (index, item) in values.iter().enumerate() {
+        if index != 0 {
+            bytes.push(b',');
+        }
+        append(bytes, item);
+    }
+    bytes.push(b']');
 }
 
 fn append_quota(bytes: &mut Vec<u8>, value: &SubscriptionAvailability) {
@@ -170,17 +191,10 @@ impl SnapshotBody {
         } = self
         {
             bytes.extend_from_slice(br#"{"agent_capability":{"available":"#);
-            serde_json::to_writer(&mut *bytes, available).expect("模型可序列化");
+            append_array(bytes, available, append_model);
             if !discovered.is_empty() {
                 bytes.extend_from_slice(br#","discovered":"#);
-                bytes.push(b'[');
-                for (index, record) in discovered.iter().enumerate() {
-                    if index != 0 {
-                        bytes.push(b',');
-                    }
-                    append_discovery(bytes, record);
-                }
-                bytes.push(b']');
+                append_array(bytes, discovered, append_discovery);
             }
             bytes.extend_from_slice(b"}}");
         } else {

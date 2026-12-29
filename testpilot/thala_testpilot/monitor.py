@@ -136,6 +136,37 @@ def percentiles(samples: list[int]) -> dict:
     return {f"p{k}_ns": ordered[k - 1] for k in (50, 95, 99)}
 
 
+def status_fixture(run: Run, tool: Path, root: Path, models: int) -> None:
+    if models:
+        agents(run, tool, root, models, 8, "plain", 1)
+    else:
+        run.run(tool, "empty", root)
+
+
+def monitor_open(run: Run) -> dict:
+    names = ("open", "first", "repeat", "close")
+    tool = compile_probe(run, "monitor")
+    results = []
+    for models in (0, 8):
+        with tempfile.TemporaryDirectory(dir=run.work) as directory:
+            root = Path(directory)
+            status_fixture(run, tool, root, models)
+            times = json.loads(run.run(tool, "open", root).text())
+            columns = dict(zip(names, zip(*times, strict=True), strict=True))
+            results.append(
+                {
+                    "models": models,
+                    "samples_ns": times,
+                    **{k: percentiles(list(v)) for k, v in columns.items()},
+                }
+            )
+    (run.out / "open.json").write_text(json.dumps(results, indent=2) + "\n")
+    return {
+        "connections": sum(len(row["samples_ns"]) for row in results),
+        "p50_ns": {key: [row[key]["p50_ns"] for row in results] for key in names},
+    }
+
+
 def status_latency(run: Run) -> dict:
     """每條連線依序送兩筆相同請求，分開計時。原有的 403 壓力測試仍逐筆重連。"""
     tool = compile_probe(run, "monitor")
@@ -144,10 +175,7 @@ def status_latency(run: Run) -> dict:
     for models in (0, 8):
         with tempfile.TemporaryDirectory(dir=run.work) as directory:
             root = Path(directory)
-            if models:
-                agents(run, tool, root, models, 8, "plain", 1)
-            else:
-                run.run(tool, "empty", root)
+            status_fixture(run, tool, root, models)
             with server(run, tool, root) as pid:
                 expected = None
                 for batch in range(4):

@@ -11,11 +11,56 @@ use thala_domain::{
     snapshot::{Snapshot, SnapshotBody, SnapshotKind},
 };
 
+// 分開量測建立 SQLite 連線和第一次讀取，沿用監控的維護鎖與序號查詢。
+fn open_times(path: &std::path::Path) {
+    use std::time::Instant;
+    let mut expected = None;
+    let mut samples = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let start = Instant::now();
+        let registration = thala_daemon::release::register_connection(path).unwrap();
+        let db = thala_store::connection::open_read_only(path).unwrap();
+        let opened = Instant::now();
+        let read = || {
+            let tx = db.unchecked_transaction().unwrap();
+            let seq: i64 = tx
+                .query_row(
+                    "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            tx.commit().unwrap();
+            seq
+        };
+        let first = read();
+        let loaded = Instant::now();
+        let next = read();
+        let repeated = Instant::now();
+        drop(db);
+        drop(registration);
+        let closed = Instant::now();
+        assert!(first >= 0);
+        assert_eq!(first, next);
+        assert_eq!(*expected.get_or_insert(first), first);
+        samples.push([
+            (opened - start).as_nanos(),
+            (loaded - opened).as_nanos(),
+            (repeated - loaded).as_nanos(),
+            (closed - repeated).as_nanos(),
+        ]);
+    }
+    println!("{}", serde_json::to_string(&samples).unwrap());
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap();
     let root = args.next().unwrap();
     let path = format!("{root}/db");
+    if cmd == "open" {
+        return open_times(std::path::Path::new(&path));
+    }
     if cmd == "server" {
         let stop = Arc::new(AtomicBool::new(false));
         let end = stop.clone();

@@ -218,7 +218,7 @@ pub use host::run_cli;
 #[cfg(all(unix, feature = "test-support"))]
 pub use host::run_fake_legacy;
 #[cfg(all(unix, feature = "test-support"))]
-pub use host::run_fixture_cli;
+pub use host::{run_fixture_cli, run_fixture_cli_with_sleep};
 #[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 pub mod direct_target;
 #[cfg(all(test, unix, feature = "test-support"))]

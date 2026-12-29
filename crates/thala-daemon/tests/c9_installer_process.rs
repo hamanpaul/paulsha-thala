@@ -88,11 +88,26 @@ fn c9_engine_process_entry() {
         "--legacy-root".into(),
         std::env::var_os("THALA_C9_ROOT").unwrap(),
     ]);
-    let rc = thala_daemon::installer::run_fixture_cli(
+    fn wait_for_parent(duration: Duration) {
+        assert_eq!(duration, Duration::from_millis(100));
+        std::io::stderr().write_all(&[100]).unwrap();
+        let mut ack = [0; 1];
+        std::io::stdin()
+            .read_exact(&mut ack)
+            .expect("超出預期的重啟觀察窗");
+        assert_eq!(ack, [1]);
+    }
+    let sleep: fn(Duration) = if std::env::var_os("THALA_C9_TEST_CLOCK").is_some() {
+        wait_for_parent
+    } else {
+        std::thread::sleep
+    };
+    let rc = thala_daemon::installer::run_fixture_cli_with_sleep(
         args,
         std::env::vars().collect(),
         std::env::current_dir().unwrap(),
         &PendingTarget,
+        sleep,
     );
     std::process::exit(i32::from(rc));
 }

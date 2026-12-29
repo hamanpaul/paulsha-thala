@@ -47,6 +47,7 @@ out="$PWD/target/testpilot"
 | GitHub 限流、重試與監控 | `test-github-backoff`、`measure-github-refresh` |
 | 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall`、`measure-github-backoff` |
 | 外連取樣、socket 歸屬、時窗和 CLI 判定 | `test-trial-sampler` |
+| 獨立程序群組退出、父程序回收與 Skill 期限（Linux） | `test-isolated-group`、`test-process-tree` |
 | daemon 限流、判斷、取樣與暫存資料庫隔離（Linux） | `test-daemon-fixtures`、`test-daemon-seeds` |
 | daemon 函式庫全套與安裝跨程序觀察 | `test-daemon-lib`、`measure-daemon-intervals`、`measure-daemon-memory`、`test-installer-process`、`test-installer-process-clock`、`test-installer-probes`、`test-installer-pid` |
 | WP14d r3 還原、符號連結與繼承輸出管線的子程序截止時間 | `test-wp14d-r3` |

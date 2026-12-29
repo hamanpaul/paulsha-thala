@@ -129,6 +129,8 @@ class PluginTests(unittest.TestCase):
                 "test-install-host",
                 "compare-installer-processes",
                 "test-installer-pid",
+                "test-isolated-group",
+                "test-process-tree",
                 "test-installer-process",
                 "test-installer-process-clock",
                 "test-installer-probes",

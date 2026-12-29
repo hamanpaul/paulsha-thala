@@ -1,0 +1,25 @@
+id: test-isolated-group
+name: 核對獨立程序群組已退出且仍由測試端回收主程序
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - isolated_group_cleanup_waits_for_exit_but_leaves_reaping_to_parent
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 1
+    failed: 0
+    ignored: 0

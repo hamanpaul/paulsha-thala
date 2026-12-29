@@ -100,6 +100,8 @@ C9 跨程序測試預設以 `test-installer-process-clock` 逐次回覆第 9 步
 
 TestPilot 的 `test-release-restore` 執行整個 release 測試目標。各案例使用獨立的暫存目錄、資料庫和 Core，持有共用讀鎖。需要全域 monitor 狀態或跨程序檔案描述元的案例持有獨占寫鎖。`test-release-fixtures` 單獨啟動測試程序，在第一份資料庫仍開啟時準備第二份，並驗證讀寫雙向排斥。F-REL34(a) 的兩個入口仍照原順序各實等至少 30 秒，保留讀取程序持有的維護鎖，比對還原前的檔案識別碼、資料庫和 WAL 內容，再驗證解鎖後的還原結果。
 
+在 Linux 另開 session 的程序樹測試清理時，整組只送一次 SIGKILL，等待同一 session 和程序群組內的存活成員退出，最多兩秒。主程序仍由持有 Child 的測試回收。TestPilot 的 `test-isolated-group` 核對退出與回收順序，`test-process-tree` 連同 Skill 測試驗證。僅建立程序群組的 Skill 測試仍沿用自己的期限。
+
 Linux 測試會以同一支可執行檔單獨執行 `m5_p8a_r83_held_probe_socket_blocks_port_reuse_until_released`，避免其他案例在 fork 時繼承 socket。釋放前仍需拒絕綁定，釋放後立即綁回，沒有重試。兩個並行派工案例先用 `open_path` 在新副本啟用 WAL。工作執行緒各自開啟連線，在原同步點同時開始交易，仍須各有一個成功和一個因容量拒絕的結果。可用 `cargo test -p thala-store --test m6_shared_quota --test m6_dispatch_guard_line` 核對。
 
 TestPilot 的 root 驗證使用 Cargo 回報的測試執行檔。`root-layout` 保留所有目標以尋找同名測試。CI、RC 及其餘清單能先確定目標時，只要求 Cargo 建置清單中的目標，仍根據實際執行檔列舉忽略項目。

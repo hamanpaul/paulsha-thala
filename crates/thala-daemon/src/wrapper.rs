@@ -1465,13 +1465,15 @@ fn measure_worktree_as_current_uid(
         }
         None => None,
     };
-    let tracked_matches_baseline = match (baseline.as_ref(), current.as_ref()) {
-        (Some(before), Some(after)) => {
-            let mismatches = baseline_mismatch_paths(before, after);
+    let tracked_matches_baseline = match (baseline, current) {
+        (Some(mut before), Some(mut after)) => {
+            let mismatches = baseline_mismatch_paths(&mut before, &mut after)
+                .take(17)
+                .collect::<Vec<_>>();
             if !mismatches.is_empty() {
                 diagnostics.push(format!(
                     "tracked file baseline differs at paths: {:?}{}",
-                    mismatches.iter().take(16).collect::<Vec<_>>(),
+                    &mismatches[..mismatches.len().min(16)],
                     if mismatches.len() > 16 {
                         " (additional paths omitted)"
                     } else {
@@ -1780,25 +1782,32 @@ fn collect_tree_facts(
     Ok(())
 }
 
-fn baseline_mismatch_paths(
-    left: &[TrackedFileBaseline],
-    right: &[TrackedFileBaseline],
-) -> Vec<String> {
-    let as_map = |items: &[TrackedFileBaseline]| {
+fn baseline_mismatch_paths<'a>(
+    left: &'a mut [TrackedFileBaseline],
+    right: &'a mut [TrackedFileBaseline],
+) -> impl Iterator<Item = &'a str> {
+    // 正常輸入已依路徑排序。異序輸入穩定排序，相同路徑沿用最後一筆。
+    fn ordered(items: &mut [TrackedFileBaseline]) -> impl Iterator<Item = &TrackedFileBaseline> {
+        if items.windows(2).any(|pair| pair[0].path > pair[1].path) {
+            items.sort_by(|a, b| a.path.cmp(&b.path));
+        }
         items
-            .iter()
-            .map(|item| (item.path.clone(), (item.mode, item.digest)))
-            .collect::<BTreeMap<_, _>>()
-    };
-    let left = as_map(left);
-    let right = as_map(right);
-    left.keys()
-        .chain(right.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|path| left.get(path) != right.get(path))
-        .collect()
+            .chunk_by(|a, b| a.path == b.path)
+            .filter_map(|chunk| chunk.last())
+    }
+
+    let mut left = ordered(left).peekable();
+    let mut right = ordered(right).peekable();
+    std::iter::from_fn(move || loop {
+        let path = match (left.peek().copied(), right.peek().copied()) {
+            (Some(a), Some(b)) => a.path.as_str().min(b.path.as_str()),
+            (Some(item), None) | (None, Some(item)) => item.path.as_str(),
+            (None, None) => return None,
+        };
+        if left.next_if(|item| item.path == path) != right.next_if(|item| item.path == path) {
+            return Some(path);
+        }
+    })
 }
 
 fn payload_is_unparseable(path: &Path, launch: &LaunchRecord) -> bool {

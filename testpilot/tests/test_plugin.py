@@ -69,6 +69,7 @@ class PluginTests(unittest.TestCase):
                 "compare-dispatch-gates",
                 "compare-job-history",
                 "compare-workflow-cycles",
+                "compare-tracked-paths",
                 "compare-provider-states",
                 "test-throttle-suspension",
                 "test-provider-throttle",

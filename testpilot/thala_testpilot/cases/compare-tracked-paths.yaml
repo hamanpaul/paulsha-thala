@@ -1,0 +1,18 @@
+id: compare-tracked-paths
+name: 比對追蹤檔案異動的路徑、順序、重複檔名與省略判定
+tools:
+- cargo
+- rustc
+- taskset
+- git
+steps:
+- id: run
+  command:
+  - tracked-paths
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    checks: 7225
+    samples: 84
+    workloads: 6

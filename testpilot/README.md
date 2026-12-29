@@ -196,6 +196,7 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 | 案例 | 核對項目 |
 | --- | --- |
 | `compare-table-rows` | 用 Unix socket 逐筆比對 178 種表格查詢與後續回覆。對 11 組資料交錯執行 158 次，含二進位、跳脫字元、4 MiB 邊界和過長欄名。 |
+| `compare-workflow-cycles` | 比對五個 producer 的 16,807 種工作流程驗證結果。單核交錯量測六種依賴圖，包含長鏈、共用來源和循環。 |
 | `compare-job-windows`、`compare-sample-windows` | 比對 8,192 組 job 時窗與回呼次序，以及 262,144 個 socket 時窗的取樣順序。 |
 | `measure-monitor-open` | 空資料和八個模型各開 100 條 SQLite 唯讀連線，分開記錄開啟、兩次查詢同一個序號與關閉。每筆都須與初始序號相同。 |
 | `measure-monitor-p95` | 空資料和八個模型各跑四輪，每輪 100 條新連線，每條連續兩筆狀態回覆。保存 1,600 筆耗時、回覆摘要與伺服器記憶體。 |

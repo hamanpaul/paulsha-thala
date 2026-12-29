@@ -1,0 +1,26 @@
+id: test-github-backoff-deadline
+name: 核對 GitHub 403 跨整點退避、期限前一秒與到期當秒的排程
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - github_refresh
+  - --
+  - --exact
+  - c6_subset_github_403_backoff_monitor_responsive
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 1
+    failed: 0
+    ignored: 0

@@ -30,7 +30,8 @@ out="$PWD/target/testpilot"
 | Cargo 原始測試流程 | `test-workspace`、`test-workspace-all`、`test-daemon-support` |
 | Linux 派送延遲與暫存目錄 | `measure-jpv8-io`、`measure-jpv8-tmpfs`、`test-workspace-tmpfs` |
 | WP14b 建置識別、Core 重啟、provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8`、`test-core-restart` |
-| GitHub 實際退避時間 | `test-github-backoff` |
+| GitHub 限流、重試與監控 | `test-github-backoff` |
+| 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall` |
 | 七個正式執行檔、ELF 各區段、CLI 和建置身分 | `release-native`、`release-x86-64` |
 | 七檔壓縮順序與逐檔還原 | `release-archive` |
 | 離線 gh 呼叫記錄 | `compare-forge-log` |
@@ -127,6 +128,7 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 
 - `result` 只代表 YAML 的判定條件。失敗、缺少環境、設定無效與結果不明分開記錄。量測成功並不表示已達到效能目標。
 - `artifacts/<案例>/<步驟>/commands.jsonl` 逐條記錄參數、結束碼、經過時間、CPU 時間和峰值 RSS。對應的 `.out`、`.err`、`.time` 保留輸出和 GNU time 原始數值。建置與準備資料另外記時。
+- `gate-test`、`test-github-backoff-deadline` 等 Rust 測試會將各目標最末一列摘要中的秒數寫入 `metrics.json` 的 `target_seconds`，依耗時遞減排列。保留重複執行的每一筆，缺少時間的目標仍計入測試數。`compare-test-inventory` 另記 `baseline_target_seconds`。`report-performance` 分列命令全程與最久的目標。平行目標的時間會重疊。
 - `metrics.json` 會記錄候選版 commit、來源樹和該案例的核對結果。`elapsed_ns` 包含啟動計時命令的時間，`peak_rss_kib` 是 GNU time 觀察到的最大常駐記憶體。多行程案例的 RSS 不可當作整個系統的記憶體總和。
 - `samples.json` 的 `ns_per_op` 為各量測程式自行計算的操作耗時。tick 的 `tick_ms` 只包括重讀。報告中的整案時間包含編譯、資料建立和驗證。
 - `binaries.json` 是各執行檔的實際大小、摘要和區段。`archives.json` 是傳輸大小。對照原版時分別計算同一項目的中位數，再以原版除以候選版。

@@ -393,7 +393,7 @@ mod tests {
     fn drain_open_reports_its_sequence() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
-        let db = open_path(&path).unwrap();
+        let db = crate::migrated_store::open(&path);
         let config = test_config(dir.path(), &path);
         let args = DrainArgs {
             reason: None,
@@ -568,7 +568,7 @@ mod tests {
     }
 
     fn seed_database(path: &Path) -> String {
-        let connection = open_path(path).expect("open fixture database");
+        let connection = crate::migrated_store::open(path);
         let facts = ClaimFactsBuilder::development_m3().build();
         write_claim_facts_fixture(&connection, &facts).expect("write claim fixture");
         facts.claim.id.to_string()

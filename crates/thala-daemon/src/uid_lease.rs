@@ -2833,7 +2833,7 @@ mod tests {
         root: &Path,
         install_freeze: bool,
     ) -> thala_store::connection::StoreConnectionReceipt {
-        let connection = thala_store::connection::open_path(&root.join("state.db")).unwrap();
+        let connection = crate::migrated_store::open(&root.join("state.db"));
         if install_freeze {
             let freeze = crate::harvest::throttle_freeze();
             thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();

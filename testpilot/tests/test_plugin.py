@@ -100,6 +100,7 @@ class PluginTests(unittest.TestCase):
                 "measure-egress-dense",
                 "measure-egress-evidence",
                 "measure-snapshot-tick",
+                "measure-snapshot-cpu",
                 "probe-ship-paths",
             }
             <= names

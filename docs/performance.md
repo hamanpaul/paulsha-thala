@@ -186,6 +186,8 @@ cargo test -p thala-daemon --features test-support --test m5_egress_verdict_cli 
 
 ## 歷史 snapshot
 
+在 Linux 允許 perf 對子程序取樣時，`measure-snapshot-cpu` 沿用 `measure-snapshot-facts` 的 30,000 筆合成資料。五輪各自開啟讀取程序，各載入三次，核對完整輸出摘要。取樣涵蓋開啟、首次讀取、兩次重讀及寫出結果。依函式名稱合計的樣本數在 `symbols.json`，原始輸出另存。取樣時保留符號，耗時和記憶體不列入倍率。
+
 資料庫與 JSON 的摘要使用同一張唯讀表解析。只接受 64 個小寫十六進位字元，保持原始的 JSON 解碼錯誤與欄位位置。
 
 在同一條唯讀連線或經 `open_checked` 開啟的可寫連線上，只有 SQLite 持有讀取交易、未開啟髒讀、沒有附加資料庫或會遮蔽主庫的暫存物件時，才會重用已核對的額度與探索結果。可寫連線的暫存稽核觸發器仍然啟用。

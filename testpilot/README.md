@@ -52,6 +52,7 @@ out="$PWD/target/testpilot"
 | 30,000 筆觀測的合成資料與 25 輪 tick 重讀 | `measure-snapshot-tick` |
 | 額度及模型觀測分批邊界 | `test-runtime-batches` |
 | 認領、觀測與空白資料庫 | `measure-snapshot-facts`、`measure-snapshot-open` |
+| Linux perf 對同一組 snapshot 讀取的 CPU 取樣 | `measure-snapshot-cpu` |
 | 下一步、審查、Git 和 doctor | `measure-derive`、`measure-compare`、`measure-git`、`measure-doctor` |
 | spec 輸入、skill、ship candidate 及訂閱額度 | `probe-spec-inputs`、`probe-skill-lookup`、`probe-ship-paths`、`probe-subscription-quota` |
 | job、candidate 來源及待派工結果 | `measure-job-lookup`、`measure-candidate-stage`、`compare-pending-ready` |

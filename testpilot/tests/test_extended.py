@@ -22,6 +22,30 @@ class ExtendedTests(unittest.TestCase):
                 ("thala", "--config", "unused", "trial", *path, "--help"), commands
             )
 
+    def test_snapshot_cpu_counts_symbols_across_addresses_and_rejects_bad_events(self):
+        from thala_testpilot.measure import cpu_symbols
+        from thala_testpilot.process import CheckFailed
+
+        rows = [
+            "  abcd sqlite3VdbeExec",
+            "   0A9 sqlite3VdbeExec",
+            "  b10 <S as T>::f",
+            "10",
+            " ",
+            "# header",
+        ]
+        self.assertEqual(
+            cpu_symbols(rows), {"sqlite3VdbeExec": 2, "<S as T>::f": 1, "[unknown]": 1}
+        )
+        for bad in (
+            [],
+            [""],
+            ["no-address sqlite3VdbeExec"],
+            [*rows, "0.006: PERF_RECORD_LOST 32"],
+        ):
+            with self.assertRaises(CheckFailed):
+                cpu_symbols(bad)
+
     def test_symbol_changes_keep_additions_removals_and_stable_order(self):
         from thala_testpilot.process import CheckFailed
         from thala_testpilot.release import symbol_changes

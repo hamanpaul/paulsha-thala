@@ -44,7 +44,9 @@ class IntervalTests(unittest.TestCase):
                 with self.assertRaisesRegex(CheckFailed, "build"):
                     daemon_lib(Mock(spec=Run, run=command), mode)
                 command.assert_called_once()
-                self.assertEqual(command.call_args.args[:2], ("cargo", "build"))
+                self.assertEqual(
+                    command.call_args.args[:4], ("cargo", "build", "--profile", "test")
+                )
                 self.assertIn("thala-fake-harness", command.call_args.args)
 
     def test_uses_complete_lines_and_excludes_ignored(self):

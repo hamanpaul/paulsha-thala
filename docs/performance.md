@@ -178,7 +178,7 @@ Linux ARM64 上的 `sha2` 由共用的 domain 啟用原有的 `asm` 功能，函
 
 核對 snapshot 時，逐列清空並重用寫入 JSON 的緩衝區。每批各自配置緩衝區，直接處理大列時在使用後釋放超過單批上限的暫存空間。每筆都核對種類、序號、識別碼與摘要。同批相鄰的額度若訂閱、工具及模型都相同，只需將最後一筆送回原執行緒。探索紀錄依序交付，保留登入狀態與失效時間的合併規則。
 
-可在 Linux 分別用 `taskset` 限制一個 CPU 與開放多個 CPU，執行 `cargo test -p thala-store --test runtime_facts batches`。兩條路徑都要驗證相同序號、失敗期限、超大列、隔離與損壞回報順序。效能比較要同時記錄行程最大常駐記憶體與耗時，因為多個執行緒會各自保留一批資料。
+可在 Linux 分別用 `taskset` 限制一個 CPU 與開放多個 CPU，執行 TestPilot 的 `test-runtime-batches`，直接核對 `runtime_facts` 的四個分批測試。兩條路徑都要驗證相同序號、失敗期限、超大列、隔離與損壞回報順序。效能比較要同時記錄行程最大常駐記憶體與耗時，因為多個執行緒會各自保留一批資料。
 
 父 claim 與未結案的子 claim 在同一筆交易內依序使用已讀取的訂閱。父端若採用 runtime 的驗證、排序與時效規則，第一個未結案的子 claim 會依儲存的觀測順序載入訂閱。下一筆交易會重新讀取，仍會看到新增與隔離的 snapshot。以 `cargo test -p thala-store --test m5_store_api child_outputs_keep_parent_subscriptions` 驗證同序號與重新讀取的情況。
 

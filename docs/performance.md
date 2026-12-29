@@ -356,6 +356,10 @@ cargo test -p thala-store --lib queue_prefix_preserves_
 
 讀取限流事件時依觀測時間和編號逐筆檢查。派工只留每個 provider 的時間與最晚的 retry-after 期限。凍結生效前的 retry-after 仍有效。連續 429 次數和累計冷卻時間從凍結安裝後推導，同秒成功先於 429。額外以亂序成功、重疊冷卻、未來事件的損壞欄位驗證期限和錯誤。
 
+暫停判斷與試行報表依同一套規則彙整各 provider 的連續次數、累計冷卻秒數與結束時間，僅暫存從凍結生效到允許時鐘誤差上限的事件時間。附錄逐筆累計。範圍外的事件仍須通過全部欄位檢查，確認沒有事件時也會讀取成功紀錄。
+
+TestPilot 的 `test-provider-throttle` 執行限流相關測試。`compare-provider-states` 對照完整讀取路徑，以 4,096 組輸入逐一比對推導結果及錯誤。另以不同記錄長度、事件數和完成數量分成五組，各量七對時間及峰值 RSS。
+
 ```bash
 cargo test -p thala-domain --lib running_stage
 cargo test -p thala-domain --test m3_pending_ready

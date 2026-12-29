@@ -9527,7 +9527,7 @@ pub(crate) mod m5_probe_harvest {
 mod throttle;
 
 pub(crate) use throttle::{
-    classified_provider, derive_throttle_state, provider_successes, provider_throttle_deadlines,
+    classified_provider, provider_throttle_deadlines, provider_throttle_states,
     suspend_after_throttle,
 };
 

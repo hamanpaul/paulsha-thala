@@ -170,9 +170,9 @@ fn throttles(
     installed_unix: u64,
 ) -> Option<BTreeMap<ProviderKind, ThrottleTally>> {
     let mut tallies = BTreeMap::<_, ThrottleTally>::new();
-    for event in facts::load_provider_throttle_events(connection).ok()? {
+    facts::visit_provider_throttle_events(connection, |event| {
         if event.observed_unix < installed_unix {
-            continue;
+            return;
         }
         let tally = tallies.entry(event.provider).or_default();
         tally.events = tally.events.saturating_add(1);
@@ -182,7 +182,8 @@ fn throttles(
             }
             None => tally.without_retry_after = tally.without_retry_after.saturating_add(1),
         }
-    }
+    })
+    .ok()?;
     Some(tallies)
 }
 

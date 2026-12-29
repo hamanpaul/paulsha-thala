@@ -39,6 +39,7 @@ out="$PWD/target/testpilot"
 | daemon 限流、判斷、取樣與暫存資料庫隔離（Linux） | `test-daemon-fixtures`、`test-daemon-seeds` |
 | daemon 函式庫全套與安裝跨程序觀察 | `test-daemon-lib`、`measure-daemon-intervals`、`test-installer-process`、`test-installer-pid` |
 | WP14d r3 還原、符號連結與繼承輸出管線的子程序截止時間 | `test-wp14d-r3` |
+| WP14d r4 升級、回退及失敗時的第一行結論與復原狀態 | `test-wp14d-r4` |
 | 關機未確認時拒絕移除，核對 30 秒期限內的探測及系統時間 | `test-shutdown-clock`、`test-shutdown-wall` |
 | C9 依序驗證安裝中斷後的 17 種復原情境 | `test-installer-cuts` |
 | 替換安裝的成功、續跑、程序標記、正式替換、停用與退役紀錄，核對第 9 步的累計等待和實際等待 | `test-installer-clock`、`test-installer-wall` |

@@ -75,6 +75,7 @@ class PluginTests(unittest.TestCase):
                 "test-daemon-fixtures",
                 "test-daemon-seeds",
                 "test-harvest-recovery",
+                "test-wp14d-r4",
                 "compare-fixture-threads",
                 "test-fixture-main",
                 "measure-workspace-cpu",

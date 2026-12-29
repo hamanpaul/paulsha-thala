@@ -202,14 +202,23 @@ impl Snapshot {
         observed_seq: Seq,
         body: SnapshotBody,
     ) -> Result<Self, DomainError> {
-        Ok(Self::with_identity(
+        let mut bytes = Vec::with_capacity(128);
+        Self::encode(kind, observed_seq, &body, &mut bytes)?;
+        Ok(Self::from_digest(
             kind,
             observed_seq,
             body,
-            &mut Vec::with_capacity(128),
-            |_, _| (),
-        )?
-        .0)
+            Digest::of_canonical_bytes(&bytes),
+        ))
+    }
+
+    fn from_digest(kind: SnapshotKind, observed_seq: Seq, body: SnapshotBody, id: Digest) -> Self {
+        Self {
+            id: SnapshotId(id.to_string()),
+            kind,
+            observed_seq,
+            body,
+        }
     }
 
     /// 同一份已排序的 JSON 同時核對 snapshot id 與 body 摘要，避免重編整個 body。
@@ -228,18 +237,28 @@ impl Snapshot {
         body: SnapshotBody,
         buffer: &mut Vec<u8>,
     ) -> Result<(Self, Digest), DomainError> {
-        Self::with_identity(kind, observed_seq, body, buffer, |body, bytes| {
-            body.digest_with(|| Digest::of_canonical_bytes(bytes))
-        })
+        let (id, digest) = Self::digests_in(kind, observed_seq, &body, buffer)?;
+        Ok((Self::from_digest(kind, observed_seq, body, id), digest))
     }
 
-    fn with_identity<T>(
+    /// 重讀時以兩份摘要直接核對已儲存的文字，省去每筆重建 SnapshotId 的配置。
+    pub fn digests_in(
         kind: SnapshotKind,
         observed_seq: Seq,
-        body: SnapshotBody,
+        body: &SnapshotBody,
         bytes: &mut Vec<u8>,
-        inspect: impl FnOnce(&SnapshotBody, &[u8]) -> T,
-    ) -> Result<(Self, T), DomainError> {
+    ) -> Result<(Digest, Digest), DomainError> {
+        let range = Self::encode(kind, observed_seq, body, bytes)?;
+        let digest = body.digest_with(|| Digest::of_canonical_bytes(&bytes[range]));
+        Ok((Digest::of_canonical_bytes(bytes), digest))
+    }
+
+    fn encode(
+        kind: SnapshotKind,
+        observed_seq: Seq,
+        body: &SnapshotBody,
+        bytes: &mut Vec<u8>,
+    ) -> Result<std::ops::Range<usize>, DomainError> {
         body.validate_kind(kind)?;
         // canonical_json 的 tuple 是無空白的 JSON 陣列。接上第三項前先記住其起點。
         // 前兩項只有字串和整數，沒有需要重新排列的物件鍵。
@@ -248,18 +267,9 @@ impl Snapshot {
         *bytes.last_mut().expect("JSON 陣列必有右括號") = b',';
         let start = bytes.len();
         body.append_canonical(bytes);
-        let result = inspect(&body, &bytes[start..]);
+        let range = start..bytes.len();
         bytes.push(b']');
-        let id = SnapshotId(Digest::of_canonical_bytes(bytes).to_string());
-        Ok((
-            Self {
-                id,
-                kind,
-                observed_seq,
-                body,
-            },
-            result,
-        ))
+        Ok(range)
     }
 }
 

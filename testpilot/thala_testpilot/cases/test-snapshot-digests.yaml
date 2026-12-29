@@ -1,0 +1,41 @@
+id: test-snapshot-digests
+name: 核對 snapshot 識別碼、摘要、錯誤順序與執行環境觀測
+tools:
+- cargo
+steps:
+- id: domain
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-domain
+  - --lib
+  - --
+  - 'snapshot::'
+  - 'digest::'
+  timeout: 3600
+- id: store
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-store
+  - --test
+  - runtime_facts
+  timeout: 3600
+pass_criteria:
+- step: domain
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 14
+- step: store
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+  at_least:
+    passed: 43

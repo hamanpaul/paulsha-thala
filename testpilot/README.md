@@ -48,6 +48,7 @@ out="$PWD/target/testpilot"
 | C9 依序驗證安裝中斷後的 17 種復原情境 | `test-installer-cuts` |
 | 替換安裝的成功、續跑、程序標記、正式替換、停用與退役紀錄，核對第 9 步的累計等待和實際等待 | `test-installer-clock`、`test-installer-wall` |
 | 真實 SQLite 寫鎖、重試期限與解鎖後恢復 | `test-stall-deadline`、`test-stall-wall`、`test-trial-gate` |
+| 驗證兩個資料庫獨立準備 | `test-release-fixtures` |
 | 完整 release 測試，含自動還原的兩個連線入口與 30 秒實等 | `test-release-restore` |
 | 七個正式執行檔、ELF 各區段、CLI 和建置身分 | `release-native`、`release-x86-64` |
 | 七檔壓縮順序與逐檔還原 | `release-archive` |

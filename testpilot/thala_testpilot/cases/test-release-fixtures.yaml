@@ -1,0 +1,26 @@
+id: test-release-fixtures
+name: 兩份獨立的 release 資料庫可以同時準備
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - release
+  - '--'
+  - --exact
+  - lifecycle::separate_release_databases_can_be_prepared_together
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+    passed: 1

@@ -78,6 +78,7 @@ class PluginTests(unittest.TestCase):
                 "test-stall-deadline",
                 "test-stall-wall",
                 "test-release-restore",
+                "test-release-fixtures",
                 "test-fixture-cleanup",
                 "test-daemon-lib",
                 "measure-daemon-intervals",

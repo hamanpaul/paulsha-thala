@@ -74,7 +74,7 @@ Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時�
 
 離線故障測試中直接指定 Python 路徑且只用標準函式庫的模擬指令使用 `-ISB`。每次仍啟動獨立程序，沿用原始參數與檔案，隔離套件搜尋路徑，省去載入 site 與寫入 bytecode。用 `python3 -m pytest tests/test_workspace_gate.py` 核對核心數、循序執行、案例清單與失敗回報。請在已安裝專案測試相依套件的環境執行。
 
-離線故障與 RC 測試在 Linux 有至少 8 個可用核心時，由 `scripts/run_regressions.py` 以原本的 unittest 類別分組，同時執行的組數為可用 CPU 數的一半，無條件捨去且最多 8 組。依方法數估計每組耗時，另將宣告 `SCENARIOS` 的類別乘上情境數，優先啟動耗時較長的類別。每組有獨立的暫存 HOME，依原順序執行該組所有案例和類別的初始化與清理。TestPilot 的 `test-regressions-fault-gate`、`test-regressions-rc` 可單獨執行兩組回歸。任何一組失敗都會使整體失敗，其餘組仍跑完。指定 `RUST_TEST_THREADS=1` 時，直接執行各自的原始測試檔案。
+離線故障與 RC 測試在 Linux 有至少 8 個可用核心時，由 `scripts/run_regressions.py` 預設以 unittest 類別分組，同時執行的組數為可用 CPU 數的一半，無條件捨去且最多 8 組。依方法數估計每組耗時，另將宣告 `SCENARIOS` 的類別乘上情境數，優先啟動耗時較長的類別。故障回歸的 `LostJobsMeasurementTests` 每個方法都建立獨立目錄和資料庫，明確設定 `PARALLEL_METHODS` 才按方法分組。子類別不繼承分組設定，各方法內十個情境的順序保持不變。每組有獨立的暫存 HOME，依原順序執行該組所有案例和類別的初始化與清理。TestPilot 的 `test-regressions-fault-gate`、`test-regressions-rc` 可單獨執行兩組回歸。任何一組失敗都會使整體失敗，其餘組仍跑完。指定 `RUST_TEST_THREADS=1` 時，直接執行各自的原始測試檔案。
 
 `test-regressions-rc` 的外連判定使用已寫好的擷取檔時，只推進該測試私有模組內的單調時鐘。三個 job 在前兩次查詢都必須仍在執行，第三次才結束。每次間隔一秒，重疊時間必須剛好一秒。延遲建立擷取檔、逾時清理和 `--self-test` 子程序仍用系統時間。用 `test-regressions-rc-wall` 在同一版實等兩次輪詢間隔。用 `test-rc-scripts` 包含 Rust 整合測試和候選 CLI。
 

@@ -1,0 +1,26 @@
+id: test-fault-gate-scripts
+name: 透過 Rust 驗證完整故障 gate 腳本與離線回歸
+tools:
+- cargo
+- python3
+- git
+- bash
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_fault_gate_scripts
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+    passed: 9

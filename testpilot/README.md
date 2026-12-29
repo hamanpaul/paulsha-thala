@@ -193,8 +193,9 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 | --- | --- |
 | `check-host`、`check-windows-gnu` | 主機與 Windows GNU 跨平台編譯 |
 | `test-regressions-rc-wall` | 跑同一組 RC 離線回歸，由系統時鐘實等三個 job 的兩次輪詢間隔 |
+| `test-fault-gate-scripts` | 在 Rust 執行全部 9 項故障 gate 腳本測試，包含離線回歸 |
 | `test-rc-scripts` | 跑 Rust 的整個 `m5_rc_scripts`，包括候選 CLI 的外連判定和腳本入口 |
-| `test-regressions-fault-gate`、`test-regressions-rc` | 經由 Rust 的回歸入口分別執行故障 gate 和 RC 的完整離線測試，保存各類別的 unittest 輸出與總耗時 |
+| `test-regressions-fault-gate`、`test-regressions-rc` | 經由 Rust 的回歸入口分別執行故障 gate 和 RC 的完整離線測試，保存各組的 unittest 輸出與總耗時。[分組方式](../docs/performance.md#測試) 保留每個方法內的原始順序 |
 | `test-python-home`、`test-linux-workflow` | HOME 隔離與 workflow 的失敗處理 |
 | `test-agent-unpin`、`test-native-arch`、`test-monitor-consumer` | 各自重跑 repo 的回歸程式 |
 | `test-build-identity` | 在暫存副本檢查正例，另驗證三種錯誤都會被攔下 |

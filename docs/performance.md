@@ -46,7 +46,7 @@ unset THALA_TEST_SKIP_WALL_CLOCK THALA_TESTPILOT_TARGET
 
 Linux 的 daemon 測試建立暫存 repo 時，若 Git 初始化的設定檔只有 core 區段，會一次寫入測試帳號、停用自動清理與背景維護的固定值。已有 repo 或不同模板仍交給 Git 設定。用 TestPilot 的 `test-repo-fixture` 核對設定檔位元組和既有鍵的更新。
 
-報表和試跑 gate 的磁碟測試以本版 `open_path` 建立起始資料庫。在 WAL checkpoint 完成並關閉連線後，才讀取空白資料庫的位元組。每個測試在自己的暫存目錄以排他方式建立新檔，寫入並同步後仍經過 `open_path`，各自取得維護鎖、WAL 和 TEMP 稽核觸發器。`test-report-jobs` 比對全新和複製的資料庫設定、稽核成對紀錄與寫入隔離。`test-trial-gate` 保留完整 CLI 與 SQLite 爭鎖測試。migration 和復原案例仍從原本指定的起點執行。
+報表、試跑 gate 與 daemon 限流、判斷及取樣的磁碟測試以本版 `open_path` 建立起始資料庫。在 WAL checkpoint 完成並關閉連線後，才讀取空白資料庫的位元組。每個測試在自己的暫存目錄以排他方式建立新檔，寫入並同步後仍經過 `open_path`，各自取得維護鎖、WAL 和 TEMP 稽核觸發器。`test-report-jobs` 比對全新和複製的資料庫設定、稽核成對紀錄與寫入隔離。`test-daemon-fixtures` 一併執行這項核對和受影響的 daemon 測試。`test-trial-gate` 保留完整 CLI 與 SQLite 爭鎖測試。migration 和復原案例仍從原本指定的起點執行。
 
 記憶體資料庫中，只有比對 JSON 和 SQLite 兩條路徑的測試會複製已完成 migration 的空白 main。範本與各案例都經過同一個開啟流程，連線設定、TEMP 稽核觸發器及後續寫入彼此獨立。若範本正在使用或複製失敗，該案例仍執行完整 migration。用下列指令核對初始化、稽核和兩條路徑。
 

@@ -795,7 +795,7 @@ pub(super) mod tests {
         }
 
         let db_path = root.join("state.db");
-        let connection = thala_store::connection::open_path(&db_path).unwrap();
+        let connection = crate::migrated_store::open(&db_path);
         let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("claim-thr1").build();
         let model = AgentModel {
             harness: "pi".into(),
@@ -1646,7 +1646,12 @@ pub(super) mod tests {
         LaunchRecord,
     ) {
         let db_path = root.join("state.db");
-        let connection = thala_store::connection::open_path(&db_path).unwrap();
+        // F-THR1 在子程序中斷後重開同一份資料庫及 WAL，只有空目錄才建立新檔。
+        let connection = if db_path.try_exists().unwrap() {
+            thala_store::connection::open_path(&db_path).unwrap()
+        } else {
+            crate::migrated_store::open(&db_path)
+        };
         let mut config: DaemonConfig = serde_json::from_value(serde_json::json!({
             "paths": {
                 "state_dir": root,

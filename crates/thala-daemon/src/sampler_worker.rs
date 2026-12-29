@@ -231,7 +231,7 @@ mod tests {
         .unwrap();
         config.paths = paths;
         config.egress_sampling = egress_sampling;
-        let store = thala_store::connection::open_path(&state_db).unwrap();
+        let store = crate::migrated_store::open(&state_db);
         store
             .execute_batch(&format!(
                 "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)

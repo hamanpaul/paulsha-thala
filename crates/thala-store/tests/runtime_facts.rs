@@ -1431,6 +1431,42 @@ fn verified_quota_batches_recheck_ties_and_later_invalid_ids() {
 }
 
 #[test]
+fn verified_scan_preserves_live_cursor_and_caller_cache_size() {
+    use thala_store::connection::{open_fixture_in_memory, open_path, open_read_only};
+    use thala_store::facts::load_runtime_agent_observations;
+    use thala_store::write::insert_snapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scans.db");
+    let seed = open_fixture_in_memory().unwrap();
+    let quota = |at| Snapshot::new(SnapshotKind::Quota, Seq(at), quota_body(at)).unwrap();
+    for at in 1..=1537 {
+        insert_snapshot(&seed, &quota(at)).unwrap();
+    }
+    seed.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+        .unwrap();
+    let writer = open_path(&path).unwrap();
+    let reader = open_read_only(&path).unwrap();
+    reader.pragma_update(None, "cache_size", -317).unwrap();
+    let observed = || load_runtime_agent_observations(&reader).unwrap().1[0].observed_unix;
+    {
+        let mut cursor = reader
+            .prepare("SELECT observed_seq FROM snapshots WHERE kind='quota' ORDER BY observed_seq")
+            .unwrap();
+        let mut rows = cursor.query_map([], |row| row.get::<_, u64>(0)).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap(), 1);
+        insert_snapshot(&writer, &quota(1538)).unwrap();
+        assert_eq!(observed(), Some(1537));
+        assert!(rows.map(Result::unwrap).eq(2..=1537));
+    }
+    assert_eq!(observed(), Some(1538));
+    let limit: i64 = reader
+        .pragma_query_value(None, "cache_size", |r| r.get(0))
+        .unwrap();
+    assert_eq!(limit, -317);
+}
+
+#[test]
 fn verified_runtime_reads_follow_the_transaction_and_recheck_corruption() {
     use thala_store::connection::{open_checked, open_path};
     use thala_store::facts::load_runtime_agent_observations;

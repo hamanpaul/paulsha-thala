@@ -281,6 +281,7 @@ fn invalid(id: &str, error: StoreError) -> StoreError {
 struct Batch {
     text: String,
     rows: Vec<(i64, usize, usize, usize)>,
+    records: Vec<Observation>,
 }
 
 impl Batch {
@@ -301,10 +302,9 @@ impl Batch {
             .push((observed, body_start, digest_start, self.text.len()));
     }
 
-    fn verify(mut self, kind: SnapshotKind) -> VerifiedBatch {
+    fn verify(mut self, kind: SnapshotKind, buffer: &mut Vec<u8>) -> Result<Self, StoreError> {
         let mut start = 0;
-        let mut buffer = Vec::new();
-        let mut results = Vec::with_capacity(self.rows.len());
+        let results = &mut self.records;
         for (observed, body, digest, end) in self.rows.drain(..) {
             let id = &self.text[start..body];
             let (_, verified) = verify_snapshot(
@@ -313,7 +313,7 @@ impl Batch {
                 &self.text[body..digest],
                 &self.text[digest..end],
                 id,
-                &mut buffer,
+                buffer,
             )
             .map_err(|error| invalid(id, error))?;
             // 相鄰且訂閱、模型都相同的額度只會保留最後一筆。每筆仍先完整驗證，
@@ -333,15 +333,21 @@ impl Batch {
             start = end;
         }
         self.text.clear();
-        Ok((self, results))
+        Ok(self)
+    }
+
+    fn emit(&mut self, emit: &mut dyn FnMut(Observation)) {
+        self.records.drain(..).for_each(emit);
+        // 一筆觀測可能包含大量探索紀錄，不讓它們的空間留在後續批次。
+        if self.records.capacity() > Self::ROWS.next_power_of_two() {
+            self.records = Vec::new();
+        }
     }
 }
 
-type VerifiedBatch = Result<(Batch, Vec<Observation>), StoreError>;
-
 struct Worker {
     input: SyncSender<Batch>,
-    output: Receiver<VerifiedBatch>,
+    output: Receiver<Result<Batch, StoreError>>,
 }
 
 impl Worker {
@@ -349,8 +355,13 @@ impl Worker {
         let (input, batches) = sync_channel::<Batch>(1);
         let (return_results, output) = sync_channel(1);
         thread::Builder::new().spawn_scoped(scope, move || {
+            let mut buffer = Vec::new();
             for batch in batches {
-                if return_results.send(batch.verify(kind)).is_err() {
+                let verified = batch.verify(kind, &mut buffer);
+                if buffer.capacity() > Batch::BYTES {
+                    buffer = Vec::new();
+                }
+                if return_results.send(verified).is_err() {
                     break;
                 }
             }
@@ -371,10 +382,10 @@ impl Workers {
     // 每個執行緒至多持有一批，先交付的先合併。發現損壞時也依這個順序回報。
     fn receive(&mut self, emit: &mut dyn FnMut(Observation)) -> Result<Batch, StoreError> {
         let first = self.pending.pop_front().expect("有待收取的 snapshot");
-        let (empty, records) = first.output.recv().expect("snapshot 執行緒提前結束")?;
+        let mut batch = first.output.recv().expect("snapshot 執行緒提前結束")?;
         self.idle.push(first);
-        records.into_iter().for_each(emit);
-        Ok(empty)
+        batch.emit(emit);
+        Ok(batch)
     }
 
     fn drain(
@@ -386,8 +397,7 @@ impl Workers {
             self.receive(emit)?;
         }
         let tail = std::mem::take(&mut self.batch);
-        let (_, records) = tail.verify(kind)?;
-        records.into_iter().for_each(emit);
+        tail.verify(kind, &mut self.buffer)?.emit(emit);
         Ok(())
     }
 

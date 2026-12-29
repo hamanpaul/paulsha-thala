@@ -211,6 +211,25 @@ mod lifecycle {
         }
     }
     #[test]
+    fn separate_release_databases_can_be_prepared_together() {
+        // 單獨啟動這個測試，排除同一測試程式中的 monitor 獨占期間。
+        if crate::common::isolated_release_probe() {
+            return;
+        }
+        let first = Fixture::new();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let second = Fixture::new();
+            sender.send(second.config.paths.state_db.clone()).unwrap();
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(10));
+        let first_db = first.config.paths.state_db.clone();
+        drop(first);
+        other.join().unwrap();
+        assert_ne!(result.expect("獨立的 release 資料庫應能同時準備"), first_db);
+    }
+
+    #[test]
     fn s17c_9_lifecycle_install_recovers_from_transient_etxtbsy() {
         if crate::common::isolated_release_probe() {
             return;

@@ -143,30 +143,56 @@ fn probe_err<T>(path: &str, reason: String) -> Result<T, CortexScanError> {
     err(Path::new(path), reason)
 }
 
-/// 解析 `/proc/locks`：回傳 inode → 持有者 pid（只含已持有的 FLOCK，略過等待者）。
-fn parse_flock_holders(text: &str) -> Result<Vec<(u64, u32)>, String> {
-    let mut out = Vec::new();
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.get(1) == Some(&"->") {
-            continue; // 等待者不是持有者
+// Linux 依位置接續列出 /proc/locks。換頁時若前方有其他鎖釋放，下一批
+// 可能漏掉一直持有的鎖。沒有命中且清單仍在變時重新從頭讀，連續兩份
+// 相同即停。限制讀取次數，避免其他程序持續上鎖時讓安裝一直等候。
+pub(super) fn lock_holders(
+    existing: &[(PathBuf, u64)],
+    mut read: impl FnMut() -> Result<String, String>,
+) -> Result<BTreeSet<(usize, u32)>, String> {
+    const MAX_SCANS: usize = 8;
+    let mut previous = String::new();
+    let mut matches = BTreeSet::new();
+    for _ in 0..MAX_SCANS {
+        let text = read()?;
+        if text == previous {
+            break;
         }
-        let bad = || format!("無法解析 /proc/locks 行：{line}");
-        if f.len() < 6 {
-            return Err(bad());
+        // 保留原本的路徑次序與 PID 去重，無關的 inode 不必收集。
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            if fields.next().is_none() {
+                continue;
+            }
+            let bad = || format!("無法解析 /proc/locks 行：{line}");
+            let kind = fields.next().ok_or_else(bad)?;
+            if kind == "->" {
+                continue; // 等待者不是持有者
+            }
+            let pid = fields.nth(2).ok_or_else(bad)?;
+            let file = fields.next().ok_or_else(bad)?;
+            if kind != "FLOCK" {
+                continue;
+            }
+            let pid: u32 = pid.parse().map_err(|_| bad())?;
+            let ino: u64 = file
+                .rsplit(':')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(bad)?;
+            for (index, (_, expected)) in existing.iter().enumerate() {
+                if *expected == ino {
+                    matches.insert((index, pid));
+                }
+            }
         }
-        if f[1] != "FLOCK" {
-            continue;
+        // 先確認後續各列沒有解碼錯誤。不同掃描的持有者不混在同一份結果。
+        if !matches.is_empty() {
+            break;
         }
-        let pid: u32 = f[4].parse().map_err(|_| bad())?;
-        let ino: u64 = f[5]
-            .rsplit(':')
-            .next()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(bad)?;
-        out.push((ino, pid));
+        previous = text;
     }
-    Ok(out)
+    Ok(matches)
 }
 
 /// 偵測某根的三個鎖是否被持有。
@@ -193,22 +219,12 @@ pub fn detect_lock_writers(
     if existing.is_empty() {
         return Ok(Vec::new());
     }
-    let text = probe
-        .proc_locks()
-        .or_else(|e| probe_err("/proc/locks", e))?;
-    let holders = parse_flock_holders(&text).or_else(|e| probe_err("/proc/locks", e))?;
-    let mut out = Vec::new();
-    for (p, ino) in &existing {
-        let pids: BTreeSet<u32> = holders
-            .iter()
-            .filter(|h| h.0 == *ino)
-            .map(|h| h.1)
-            .collect();
-        for pid in pids {
-            out.push(format!("lock:{} pid={pid}", p.display()));
-        }
-    }
-    Ok(out)
+    let holders =
+        lock_holders(&existing, || probe.proc_locks()).or_else(|e| probe_err("/proc/locks", e))?;
+    Ok(holders
+        .into_iter()
+        .map(|(index, pid)| format!("lock:{} pid={pid}", existing[index].0.display()))
+        .collect())
 }
 
 /// 從命令列取出 cortex 模組名（去除參數值）；不含 `paulsha_cortex` 回 None。

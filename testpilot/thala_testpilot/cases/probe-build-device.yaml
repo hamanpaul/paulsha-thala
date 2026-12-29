@@ -1,0 +1,11 @@
+id: probe-build-device
+name: 唯讀檢查 Linux 建置用磁碟是否在線及可寫掛載狀態
+steps:
+- id: run
+  command:
+  - build-device
+  timeout: 60
+pass_criteria:
+- step: run
+  equals:
+    ready: true

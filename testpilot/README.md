@@ -40,7 +40,7 @@ out="$PWD/target/testpilot"
 | 下一步、審查、Git 和 doctor | `measure-derive`、`measure-compare`、`measure-git`、`measure-doctor` |
 | spec 輸入、skill、ship candidate 及訂閱額度 | `probe-spec-inputs`、`probe-skill-lookup`、`probe-ship-paths`、`probe-subscription-quota` |
 | job、candidate 來源及待派工結果 | `measure-job-lookup`、`measure-candidate-stage`、`compare-pending-ready` |
-| job 與帳本、預留及 merge queue | `compare-job-rows`、`compare-reservations`、`compare-merge-queue` |
+| job 與帳本、預留及 merge queue | `compare-job-rows`、`compare-cancel-claims`、`compare-reservations`、`compare-merge-queue` |
 | gate 目錄與變更路徑 | `compare-gate-paths` |
 | plan 驗證與子 claim 授權 | `compare-plan-gates`、`compare-authorizations` |
 | 並行時窗、隔離證據與稽核簽收 | `compare-route-evidence`、`compare-receipts` |
@@ -109,6 +109,7 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 - `compare-worker-history` 在兩個暫存 checkout 的同一個測試模組附加相同的量測函式，核對原檔與其他追蹤檔案，執行指定的單一測試。四種歷史長度各新增 11 次，另以 512 筆資料比較保留或移除 provider 後重讀三次的成本。檢查通知數、呼叫次數與輸入、結果、呼叫三表筆數。
 - `compare-profiles-domain` 對照目前的正式設定、只把 `thala-domain` 設為 z，以及擴大套用至 Git、CLI 等套件的結果。每一組都檢查七個執行檔，兩種工作負載各做六輪順序互換量測。
 - `compare-profiles-libraries` 比較預設、指定套件及相依套件以 z 最小化大小的設定。核對 21 個執行檔、CLI 及兩組外連輸出，記錄 36 筆時間、CPU 和峰值 RSS。
+- `compare-cancel-claims` 比對 48 組取消檢查的 claim 清單與錯誤。兩版都讀取同一份資料庫，核對 8 種資料分布、64 筆量測的結果與順序。
 - `compare-job-inputs`、`compare-trial-usage` 分別比對 2,048 組 job 輸入、4,000 組單筆與分組用量。兩案都記錄實際經過時間和執行緒 CPU 時間。`compare-subtree-budgets` 核對 2,060 組子 claim 的 budget、帳本、文字編碼與錯誤順序。
 - `compare-envelope-usage` 比對 6,000 組試跑輸入和 58,524 次費率。`compare-control-usage` 比對 6,000 組、42,215 筆對照樣本，沿用測試的 freeze 和預留資料。基準版以估算副本計量，呈現估計標記時仍讀原樣本。
 - `compare-proxy-lookup` 交錯驗證唯一、重複、損壞事件、時間窗及等待期限，22 次無命中的 TransportError 都要實等至少 1 秒。`compare-shadow-commit` 透過 rusqlite 的 profile 回呼量測 BEGIN 完成到 COMMIT 完成的時間，同時記錄完整寫入時間。`compare-write-json` 在同一行程內比對分開與合併產生 JSON 及摘要的結果。

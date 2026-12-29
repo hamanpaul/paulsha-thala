@@ -1,0 +1,19 @@
+id: compare-cancel-claims
+name: 比對 Core 檢查取消條件的 claim 清單、資料錯誤與記憶體
+tools:
+- cargo
+- rustc
+- git
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - cancel_claims
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 48
+    workloads: 8
+    samples: 64

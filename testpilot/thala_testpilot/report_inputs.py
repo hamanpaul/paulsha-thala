@@ -129,6 +129,21 @@ def support(ctx: Run, name: str):
         return "mod appendix {\n" + appendix + "\n" + render + "\n}"
     if name == "subtree_budgets":
         return subtree(ctx)
+    if name == "cancel_claims":
+        facts = (ctx.root / "crates/thala-store/src/facts.rs").read_text()
+        body = "thala_store::facts::load_uncollected_launched_claims(c)"
+        if "pub fn load_uncollected_launched_claims(" not in facts:
+            body = """let jobs = thala_store::facts::load_uncollected_launched_jobs(c)?;
+            Ok(jobs.iter().map(|job| job.claim.clone()).collect())"""
+        return "\n".join(
+            (
+                functions((PROBES / "job_rows.rs").read_text(), "seed"),
+                (PROBES / "cpu.rs").read_text(),
+                "fn load(c:&Connection)->Result<BTreeSet<ClaimId>,StoreError>{"
+                + body
+                + "}",
+            )
+        )
     if name == "runtime_history":
         facts = (ctx.root / "crates/thala-store/src/facts.rs").read_text()
         body = "thala_store::facts::visit_runtime_restarts(c,seq,send)"
@@ -303,6 +318,24 @@ def report_inputs(run: Run, name: str) -> dict:
     elif name == "restart_report":
         checks = 32768
         sizes = restart_sizes(run, tools)
+    elif name == "cancel_claims":
+        checks = 3 * 16
+        sizes = []
+        _, ctx, tool = tools[0]
+        for n, claims, repeat in [
+            (0, 1, 4000),
+            (1, 1, 1500),
+            (12, 4, 600),
+            (384, 8, 90),
+            (6144, 32, 4),
+            (65536, 1, 1),
+            (65536, 256, 1),
+            (65536, 192, 1),
+        ]:
+            key = f"{n}-{claims}"
+            path = run.work / (key + ".sqlite")
+            ctx.run(tool, "seed", path, str(n), str(claims))
+            sizes.append((key, ("read", path, str(repeat))))
     elif name == "runtime_history":
         checks = 16 * 12
         sizes = []
@@ -487,6 +520,7 @@ def report_inputs(run: Run, name: str) -> dict:
                         "report_gates",
                         "claim_definitions",
                         "dispatch_inputs",
+                        "cancel_claims",
                         "runtime_history",
                     )
                     else ("ns",)

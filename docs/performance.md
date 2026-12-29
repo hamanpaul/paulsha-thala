@@ -224,6 +224,8 @@ cargo test -p thala-domain --test m6_scheduling --test m6_reassign_ready --test 
 
 依狀態查找 job 時，按原來的派工順序記下要回傳的位置，再按 claim 首次出現的順序核對全部歷史。只保留查詢所需的 job 和 attempt。寫入時若只找一筆，仍讀到該 claim 的最後一列，保留第一筆符合的結果。讀取 job 與 budget 帳本時，先依欄位順序檢查 SQLite 型別，再解析 JSON。用 `cargo test -p thala-store --lib --test runtime_facts` 核對未選列損壞、重複鍵、跳脫字元與錯誤順序。
 
+Core 每輪檢查取消條件時，只在記憶體保留未收取的 job 所屬 claim。每個 claim 共用一份回傳位置清單，仍按原次序讀取與核對所有相關的歷史 job，包含已結案的 claim。TestPilot 的 `compare-cancel-claims` 比對新舊兩版在重複列、未選中歷史損壞和空清單等情況下的結果，記錄八種資料分布的耗時與峰值記憶體。
+
 比較記憶體用量時，分別準備全部 job 待派、每個 claim 僅一筆待派，以及同一 claim 只有一筆待派的資料庫。用正式建置的 store 對同一副本執行 `load_launchable_jobs`，在計時前逐筆比對結果與順序。固定待派筆數，增加已結束的 job 數並量測峰值 RSS。
 
 單一價格列先核對模型，依用量欄位數直接計算各項乘積。用量計價在鍵嚴格遞增、順序一致時直接讀取下一筆。小表與前八次其他查找依原始順序進行，之後才為超過 32 列的表依原順序建立首筆參照的索引，重複鍵一律取第一筆。以 `u128` 加總後按實際寬度選用 `u64` 或 `u128` 做無條件進位。用 `cargo test -p thala-domain --lib measurement::` 核對重複鍵、缺漏、反序與金額邊界。量測分開記錄按序、逆序、打亂順序與只有一筆需要預留上限的用量。

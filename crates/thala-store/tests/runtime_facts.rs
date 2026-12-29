@@ -1981,3 +1981,42 @@ fn verified_runtime_reads_respect_changes_to_the_read_authorizer() {
         }
     }
 }
+
+#[test]
+fn cancellation_claims_keep_validation_of_unselected_jobs_and_duplicate_rows() {
+    use thala_store::facts::load_uncollected_launched_claims;
+
+    let (connection, facts, budget) = seeded_m3(3);
+    let current = dispatch_record(&facts, &budget, "running", 1).job;
+    thala_store::write::insert_job(&connection, &current).unwrap();
+    assert!(load_uncollected_launched_claims(&connection)
+        .unwrap()
+        .is_empty());
+    // 用暫存表涵蓋同一個 job 出現兩次，以及未選到的歷史列損壞。
+    connection
+        .execute_batch(
+            "CREATE TEMP TABLE jobs AS SELECT * FROM main.jobs;
+         UPDATE temp.jobs SET state='launched', runtime_instance_id='runner', pid=101,
+              process_start_time=201, process_group_id=101, nonce='n';
+         INSERT INTO temp.jobs SELECT * FROM temp.jobs;
+         INSERT INTO temp.jobs SELECT * FROM main.jobs;
+         UPDATE temp.jobs SET job_id='old', is_current=0 WHERE state='ready';",
+        )
+        .unwrap();
+    let jobs = load_uncollected_launched_jobs(&connection).unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(
+        load_uncollected_launched_claims(&connection).unwrap(),
+        BTreeSet::from([facts.claim.id])
+    );
+    for sql in [
+        "UPDATE temp.jobs SET input_manifest_json='{', nonce=x'ff' WHERE job_id='old'",
+        "UPDATE temp.jobs SET nonce=NULL WHERE job_id='old'",
+        "UPDATE temp.jobs SET is_current=x'ff' WHERE state='launched'",
+    ] {
+        connection.execute(sql, []).unwrap();
+        let expected = load_uncollected_launched_jobs(&connection).unwrap_err();
+        let actual = load_uncollected_launched_claims(&connection).unwrap_err();
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{sql}");
+    }
+}

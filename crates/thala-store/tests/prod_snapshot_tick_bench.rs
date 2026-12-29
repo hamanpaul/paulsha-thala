@@ -106,27 +106,18 @@ fn scan_snapshot_ids(conn: &Connection, kind: Option<&str>) -> usize {
     scan_ids(conn, &sorted, rusqlite::params_from_iter(kind)).unwrap()
 }
 
-fn measured_scan(connection: &Connection, kind: Option<&str>) -> (usize, Duration) {
-    let start = Instant::now();
-    let count = scan_snapshot_ids(connection, kind);
-    (count, start.elapsed())
-}
-
-fn scan_round(connection: &Connection, stats: &mut BTreeMap<String, StepTiming>) -> [usize; 3] {
-    let results = [
-        measured_scan(connection, None),
-        measured_scan(connection, Some("agent_capability")),
-        measured_scan(connection, Some("quota")),
-    ];
-    let names = [
-        "snapshots_scan",
-        "runtime_discovery_scan",
-        "runtime_subscription_scan",
-    ];
-    for (name, (_, time)) in names.into_iter().zip(results) {
-        record_timing(stats, name, time);
-    }
-    results.map(|(count, _)| count)
+// 每組在下一次掃描開始前交回結果，讓呼叫端依原順序檢查筆數。
+fn scan_round<'a>(
+    connection: &'a Connection,
+    stats: &'a mut BTreeMap<String, StepTiming>,
+) -> impl Iterator<Item = usize> + 'a {
+    [
+        ("snapshots_scan", None),
+        ("runtime_discovery_scan", Some("agent_capability")),
+        ("runtime_subscription_scan", Some("quota")),
+    ]
+    .into_iter()
+    .map(|(name, kind)| time_step(stats, name, || scan_snapshot_ids(connection, kind)))
 }
 
 #[test]
@@ -178,9 +169,15 @@ fn scan_round_keeps_three_counts_and_sees_new_isolations() {
     }
     let reader = open_read_only(&path).unwrap();
     let mut stats = BTreeMap::new();
-    assert_eq!(scan_round(&reader, &mut stats), [3, 1, 2]);
+    assert_eq!(
+        scan_round(&reader, &mut stats).collect::<Vec<_>>(),
+        [3, 1, 2]
+    );
     isolate_snapshot(&writer, &capability.id, "fixture").unwrap();
-    assert_eq!(scan_round(&reader, &mut stats), [2, 0, 2]);
+    assert_eq!(
+        scan_round(&reader, &mut stats).collect::<Vec<_>>(),
+        [2, 0, 2]
+    );
     for name in [
         "snapshots_scan",
         "runtime_discovery_scan",

@@ -75,7 +75,7 @@ out="$PWD/target/testpilot"
 | 介入紀錄、worktree 與 doctor | `test-interventions`、`compare-doctor-witness` |
 | evidence 的來源與採信順序 | `compare-evidence-selection` |
 | 安裝交接檔、報表檔與分段檢查 | `compare-installer-files`、`compare-evidence-files`、`test-report-evidence` |
-| job result 欄位與隔離的 snapshot | `compare-job-results`、`probe-snapshot-filters`、`probe-snapshot-order`、`probe-snapshot-scan`、`probe-snapshot-pages` |
+| job result 欄位與隔離的 snapshot | `compare-job-results`、`probe-snapshot-filters`、`probe-snapshot-order`、`probe-snapshot-scan`、`probe-snapshot-pages`、`test-snapshot-scans` |
 | 探針本地埠的繼承和釋放 | `test-probe-inheritance` |
 | doctor 寫檔與 gate 歷史 | `test-envelope`、`compare-doctor-output`、`compare-gate-records` |
 | 歷史 job、重啟與 watch 取樣 | `compare-prior-jobs`、`compare-restart-report`、`compare-runtime-history`、`compare-report-samples` |

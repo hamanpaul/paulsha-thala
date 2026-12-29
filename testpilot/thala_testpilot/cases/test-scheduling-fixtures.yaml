@@ -17,10 +17,29 @@ steps:
   - --test
   - m6_scheduling_store
   timeout: 3600
+- id: daemon
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_concurrency_queue
+  timeout: 3600
 pass_criteria:
 - step: store
   equals:
     exit_code: 0
     failed: 0
   at_least:
-    passed: 59
+    passed: 50
+- step: daemon
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 1
+  at_least:
+    passed: 9

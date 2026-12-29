@@ -49,7 +49,7 @@ pub(super) fn populate(
         .filter(|record| violates_direct_rescue(record, &retracted))
         .map(|record| record.id.clone())
         .collect();
-    violations.sort();
+    violations.sort_unstable();
     report.direct_rescue_violations = violations;
     report.break_glass_events = u32::try_from(
         break_glass_events(&rows, &retracted, freeze.break_glass_event_gap_secs).len(),

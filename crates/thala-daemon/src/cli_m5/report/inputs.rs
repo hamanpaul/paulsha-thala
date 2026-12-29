@@ -117,7 +117,7 @@ pub(crate) fn load_control_samples(
             paths.push(path);
         }
     }
-    paths.sort();
+    paths.sort_unstable();
 
     let mut samples = Vec::new();
     for path in paths {

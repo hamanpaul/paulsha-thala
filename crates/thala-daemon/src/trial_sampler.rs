@@ -661,7 +661,7 @@ pub(crate) fn visit_host_events(
                 .is_some_and(|extension| extension == "jsonl")
         })
         .collect();
-    files.sort();
+    files.sort_unstable();
     for file in files {
         let text = fs::read_to_string(&file)?;
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
@@ -945,7 +945,7 @@ fn load_host_events_inner(
     let mut paths = fs::read_dir(dir)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<Vec<_>, _>>()?;
-    paths.sort();
+    paths.sort_unstable();
     let mut events = Vec::new();
     for path in paths {
         if path.extension().map_or(true, |e| e != "jsonl") {

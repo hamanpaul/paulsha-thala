@@ -1406,7 +1406,7 @@ fn same_gate_pin_set(value: &serde_json::Value, expected: &serde_json::Value) ->
             .iter()
             .map(|item| item.to_string())
             .collect::<Vec<_>>();
-        keys.sort();
+        keys.sort_unstable();
         keys
     };
     value.len() == expected.len() && canonical(value) == canonical(expected)

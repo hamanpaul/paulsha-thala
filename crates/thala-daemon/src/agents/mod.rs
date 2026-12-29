@@ -138,7 +138,7 @@ pub fn adapter_supported_models(tables: &[HarnessCommandTable]) -> Vec<AgentMode
             })
         })
         .collect();
-    models.sort();
+    models.sort_unstable();
     models.dedup();
     models
 }
@@ -149,7 +149,7 @@ pub fn dispatch_disabled_harnesses(tables: &[HarnessCommandTable]) -> Vec<String
         .filter(|table| !table.dispatch_enabled)
         .map(|table| scheduling_harness_name(table.harness).to_owned())
         .collect();
-    harnesses.sort();
+    harnesses.sort_unstable();
     harnesses.dedup();
     harnesses
 }

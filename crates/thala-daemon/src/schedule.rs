@@ -101,7 +101,7 @@ fn harness_credential_version(
         };
         files.push((file, json_byte_array_digest(content.as_slice())?));
     }
-    files.sort();
+    files.sort_unstable();
     Ok(Some(Digest::of(&files)))
 }
 

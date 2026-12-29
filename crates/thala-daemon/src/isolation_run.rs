@@ -428,7 +428,7 @@ fn checkpoint_spec_in(
                     .ok_or_else(|| ProbeError::Input("探針輸出位置含非 UTF-8 名稱".to_string()))?;
                 dir.expected_names.push(name.to_owned());
             }
-            dir.expected_names.sort();
+            dir.expected_names.sort_unstable();
             dir.expected_names.dedup();
         }
     }

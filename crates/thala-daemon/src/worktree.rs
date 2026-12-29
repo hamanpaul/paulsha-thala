@@ -1730,7 +1730,7 @@ fn mark_eligible_worktrees_deleted(
         .filter(|record| !record.is_deleted())
         .map(|record| record.intent.claim.clone())
         .collect::<Vec<_>>();
-    claims.sort();
+    claims.sort_unstable();
     claims.dedup();
 
     for claim in claims {

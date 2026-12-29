@@ -1,6 +1,21 @@
 //! WP11 fixtures. Ordinary Linux cases run with cargo test; process cases use test-support.
 #[cfg(unix)]
-static RELEASE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct ReleaseTests {
+    fixtures: std::sync::RwLock<()>,
+}
+
+#[cfg(unix)]
+impl ReleaseTests {
+    // monitor 會改動程序共用的維護旗標，這些案例仍獨占整個測試程序。
+    fn lock(&self) -> std::sync::LockResult<std::sync::RwLockWriteGuard<'_, ()>> {
+        self.fixtures.write()
+    }
+}
+
+#[cfg(unix)]
+static RELEASE_TESTS: ReleaseTests = ReleaseTests {
+    fixtures: std::sync::RwLock::new(()),
+};
 #[cfg(all(unix, feature = "test-support"))]
 mod common;
 #[cfg(all(unix, feature = "test-support"))]
@@ -16,7 +31,7 @@ mod lifecycle {
     use thala_store::connection::StoreConnectionReceipt;
 
     struct Fixture {
-        serial: Option<std::sync::MutexGuard<'static, ()>>,
+        _guard: std::sync::RwLockReadGuard<'static, ()>,
         root: tempfile::TempDir,
         config: DaemonConfig,
         path: PathBuf,
@@ -41,8 +56,10 @@ mod lifecycle {
     }
     impl Fixture {
         fn new() -> Self {
-            let serial = super::RELEASE_TESTS
-                .lock()
+            // 每份資料庫、目錄和 Core 都屬於單一案例，可同時使用不同的資料庫。
+            let guard = super::RELEASE_TESTS
+                .fixtures
+                .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let root = tempfile::tempdir().unwrap();
             let r = root.path().to_str().unwrap();
@@ -61,7 +78,7 @@ mod lifecycle {
             let path = root.path().join("daemon.json");
             fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
             Self {
-                serial: Some(serial),
+                _guard: guard,
                 root,
                 config,
                 path,
@@ -223,10 +240,19 @@ mod lifecycle {
             sender.send(second.config.paths.state_db.clone()).unwrap();
         });
         let result = receiver.recv_timeout(Duration::from_secs(10));
+        assert!(matches!(
+            super::RELEASE_TESTS.fixtures.try_write(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
         let first_db = first.config.paths.state_db.clone();
         drop(first);
         other.join().unwrap();
         assert_ne!(result.expect("獨立的 release 資料庫應能同時準備"), first_db);
+        let _exclusive = super::RELEASE_TESTS.lock().unwrap();
+        assert!(matches!(
+            super::RELEASE_TESTS.fixtures.try_read(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
     }
 
     #[test]
@@ -2913,9 +2939,6 @@ mod lifecycle {
             .unwrap()
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
             .unwrap();
-        // 準備完成後只操作這個目錄與資料庫。其他案例可開始準備，
-        // 讀取程序仍須持有真正的維護鎖，兩個入口各自等滿 30 秒。
-        drop(f.serial.take());
         f
     }
 

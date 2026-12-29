@@ -419,11 +419,12 @@ impl Workers {
     fn process(
         &mut self,
         row: &Row<'_>,
+        observed: Option<i64>,
         id: &str,
         kind: SnapshotKind,
         emit: &mut dyn FnMut(Observation),
     ) -> Result<(), StoreError> {
-        let fields = snapshot_fields(row);
+        let fields = snapshot_fields(row, observed);
         if !self.idle.is_empty() || !self.pending.is_empty() {
             if let Ok((observed, body, digest)) = &fields {
                 let size = id.len() + body.len() + digest.len();
@@ -509,7 +510,8 @@ fn visit(
                     Err(_) => limit = 0,
                 }
             }
-            result = workers.process(row, &id, kind, emit);
+            // 依序號掃描時已讀過這一列。由 SQL 處理同序號排序時才在 process 讀取。
+            result = workers.process(row, previous, &id, kind, emit);
         }
         result?;
         workers.drain(kind, emit)?;

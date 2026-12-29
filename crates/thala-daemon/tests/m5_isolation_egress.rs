@@ -2639,7 +2639,7 @@ fn m5_iso2_four_concurrent_leased_uids_danger_full_access_argv_cannot_read_peers
 
 /// 已遷移的 store：job-1（attempt 1）與其 active 租約（uid 24100）。
 fn egr_store() -> rusqlite::Connection {
-    let connection = thala_store::connection::open_in_memory().expect("store");
+    let connection = thala_store::connection::open_fixture_in_memory().expect("store");
     connection
         .execute_batch(
             "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)

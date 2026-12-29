@@ -29,7 +29,7 @@ use thala_store::facts::{
 use thala_testkit::builders::{builder_model, write_claim_facts_fixture, ClaimFactsBuilder};
 
 fn seeded() -> (rusqlite::Connection, thala_domain::facts::ClaimFacts) {
-    let connection = open_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
     (connection, facts)
 }

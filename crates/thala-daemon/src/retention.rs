@@ -1076,7 +1076,7 @@ mod tests {
         fn new() -> Self {
             let temporary = tempfile::tempdir().unwrap();
             let root = temporary.path().to_path_buf();
-            let connection = open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let facts = ClaimFactsBuilder::development_m3().build();
             write_claim_facts_fixture(&connection, &facts).unwrap();
             let plan = facts.plan.as_ref().unwrap();

@@ -71,7 +71,7 @@ pub use scheduling::*;
 type RuntimeQuotas = BTreeMap<(String, AgentModel), SubscriptionAvailability>;
 
 fn decode<T: DeserializeOwned>(source: &str) -> Result<T, StoreError> {
-    Ok(serde_json::from_slice(source.as_bytes())?)
+    Ok(serde_json::from_str(source)?)
 }
 
 // 沿用 SQL 欄位原有的引號與 JSON 跳脫規則。常見列舉值和 64 字元摘要不用配置暫存字串。
@@ -81,7 +81,7 @@ fn decode_quoted<T: DeserializeOwned>(source: &str) -> Result<T, StoreError> {
     }
     let mut bytes = [b'"'; 66];
     bytes[1..1 + source.len()].copy_from_slice(source.as_bytes());
-    Ok(serde_json::from_slice(&bytes[..source.len() + 2])?)
+    decode(std::str::from_utf8(&bytes[..source.len() + 2]).expect("在 UTF-8 兩側加引號"))
 }
 
 fn digest(source: &str) -> Result<Digest, StoreError> {

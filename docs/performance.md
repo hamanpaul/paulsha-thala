@@ -199,7 +199,7 @@ Linux 安裝 Valgrind 後，可使用 `measure-egress-heap`。它以保留符號
 
 在 Linux 允許 perf 對子程序取樣時，`measure-snapshot-cpu` 沿用 `measure-snapshot-facts` 的 30,000 筆合成資料。五輪各自開啟讀取程序，各載入三次，核對完整輸出摘要。取樣涵蓋開啟、首次讀取、兩次重讀及寫出結果。依函式名稱合計的樣本數在 `symbols.json`，原始輸出另存。取樣時保留符號，耗時和記憶體不列入倍率。
 
-store 從 SQLite 讀取文字後，與檔案輸入共用 serde_json 的位元組解碼。原本由 SQLite 檢查的文字型別與 UTF-8 仍先檢查。`test-store` 包含中文字元、跳脫、重複鍵、巢狀上限及錯誤位置的對照。
+store 直接以 serde 的 DeserializeOwned 限定 JSON 解碼型別，省去逐一列舉型別的實作。保留 SQLite 的文字檢查與 serde_json 字串解碼。`test-store` 包含中文字元、跳脫、重複鍵、巢狀上限及錯誤位置的對照。
 
 資料庫與 JSON 的摘要使用同一張唯讀表解析。只接受 64 個小寫十六進位字元，保持原始的 JSON 解碼錯誤與欄位位置。
 

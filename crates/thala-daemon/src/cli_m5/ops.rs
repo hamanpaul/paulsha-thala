@@ -873,7 +873,7 @@ mod tests {
     /// A-03：最終核准的 decision 沒有 op_id 時，以 claim＋origin＋時間窗後備對應，並被判為不計入。
     #[test]
     fn m5_exit_a03_final_approval_without_op_id_maps_by_claim_and_time() {
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         insert_core_decision(&connection, "answer-1", "claim-a", 1_000, None);
         let actions = vec![exit_action(
             "999500-0",
@@ -903,7 +903,7 @@ mod tests {
     #[test]
     fn m5_exit_a03_ambiguous_or_unrelated_decisions_stay_unclassified() {
         // 候選不唯一（同 claim 窗內兩筆）。
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         insert_core_decision(&connection, "answer-1", "claim-a", 1_000, None);
         insert_core_decision(&connection, "answer-2", "claim-a", 1_005, None);
         let actions = vec![exit_action(
@@ -917,7 +917,7 @@ mod tests {
             .is_empty());
 
         // 時間窗外（早於 op、晚於窗）、別的 claim。
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         insert_core_decision(&connection, "early", "claim-a", 900, None);
         insert_core_decision(&connection, "late", "claim-a", 1_100, None);
         insert_core_decision(&connection, "other", "claim-b", 1_000, None);
@@ -926,13 +926,13 @@ mod tests {
             .is_empty());
 
         // decision 已有自己的 op_id：不屬於此 op。
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         insert_core_decision(&connection, "owned", "claim-a", 1_000, Some("other-op"));
         let kinds = load_decision_kinds_for_actions(&connection, &actions).unwrap();
         assert!(!kinds.contains_key("999500-0"));
 
         // 兩個 op 競爭同一筆 decision：都不採用。
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         insert_core_decision(&connection, "answer-1", "claim-a", 1_000, None);
         let two = vec![
             exit_action("999500-0", 999_500, "exec decide", Some("claim-a")),
@@ -943,7 +943,7 @@ mod tests {
             .is_empty());
 
         // 沒有 --claim 的 op、非 decide 的 op：不後備對應。
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         insert_core_decision(&connection, "answer-1", "claim-a", 1_000, None);
         let others = vec![
             exit_action("999500-0", 999_500, "exec decide", None),

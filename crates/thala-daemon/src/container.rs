@@ -1519,7 +1519,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn managed_local_close_write_failure_is_reported_and_retried() {
-        let db = thala_store::connection::open_in_memory().unwrap();
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
         let bad = rusqlite::Connection::open_in_memory().unwrap();
         let mut state = ProbeState::default();
         for (round, result) in [Err(io::Error::other("probe failed")), Ok(false), Ok(false)]
@@ -1559,7 +1559,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn managed_local_failure_remains_visible_while_next_probe_is_pending() {
-        let db = thala_store::connection::open_in_memory().unwrap();
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
         let mut state = ProbeState::default();
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Err(io::Error::other("previous failure"))).unwrap();
@@ -1585,7 +1585,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn managed_local_reachable_gate_write_is_retried() {
-        let db = thala_store::connection::open_in_memory().unwrap();
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
         let bad = rusqlite::Connection::open_in_memory().unwrap();
         let mut state = ProbeState::default();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1617,7 +1617,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn managed_local_failure_opens_gate_and_reports_error() {
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let mut state = ProbeState::default();
         let (sender, receiver) = std::sync::mpsc::channel();
         sender
@@ -1643,7 +1643,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn managed_local_failure_modes_retry_ack_and_recovery() {
         for mode in 0..3 {
-            let db = thala_store::connection::open_in_memory().unwrap();
+            let db = thala_store::connection::open_fixture_in_memory().unwrap();
             let mut state = ProbeState::default();
             let (sender, receiver) = std::sync::mpsc::channel();
             if mode == 0 {
@@ -1692,7 +1692,7 @@ mod tests {
             }
         }
         for ack in [false, true] {
-            let db = thala_store::connection::open_in_memory().unwrap();
+            let db = thala_store::connection::open_fixture_in_memory().unwrap();
             let bad = rusqlite::Connection::open_in_memory().unwrap();
             let mut state = ProbeState::default();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -2198,7 +2198,7 @@ mod tests {
         let bare = rusqlite::Connection::open_in_memory().unwrap();
         assert!(flush_probe_evidence(&bare, &buffer).is_err());
         assert_eq!(buffer.lock().unwrap().len(), 2, "寫入失敗不得丟掉探針證據");
-        let store = thala_store::connection::open_in_memory().unwrap();
+        let store = thala_store::connection::open_fixture_in_memory().unwrap();
         assert_eq!(flush_probe_evidence(&store, &buffer).unwrap(), 2);
         assert!(buffer.lock().unwrap().is_empty());
         assert_eq!(
@@ -2224,7 +2224,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(sample.clone());
-        let store = thala_store::connection::open_in_memory().unwrap();
+        let store = thala_store::connection::open_fixture_in_memory().unwrap();
         probe_tick(&store).unwrap();
         probe_tick(&store).unwrap();
         let written = thala_store::facts::load_egress_samples(&store).unwrap();

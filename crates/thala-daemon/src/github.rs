@@ -1899,7 +1899,7 @@ mod tests {
     fn m5_thr5_throttle_write_failure_does_not_stop_the_same_pass() {
         // 限流事件是第二筆交易（審查 #4，編排者追認位置）：它寫入失敗只記 log，不得讓
         // service_pending 回 Err，也不得讓同輪後面排隊的請求被丟下。
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         connection
             .execute_batch(
                 "CREATE TRIGGER fixture_throttle_write_fails BEFORE INSERT ON provider_throttle_events
@@ -2615,7 +2615,7 @@ mod tests {
 
     #[test]
     fn forge_doctor_from_store_needs_no_token_and_only_reports_pending_budget() {
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let access = access(1);
         assert_eq!(
             thala_store::write::reserve_forge_api_request(&connection, 10, 1, 3_600).unwrap(),
@@ -3479,7 +3479,7 @@ mod tests {
             "permission 403 with quota left is not a throttle"
         );
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         request(&connection, "provider:github");
         let port = ScriptedForgePort::new([not_exhausted(), not_exhausted()]);
         service_pending(&connection, &access(5), 1_000, &port).unwrap();
@@ -3513,7 +3513,7 @@ mod tests {
         // 反例：同樣的權限訊息，但 x-ratelimit-remaining 為 0，判定為限流並記一筆事件。
         let exhausted = permission_403("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 4000\r\n");
         assert!(exhausted.rate_limited);
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         request(&connection, "provider:github");
         let port = ScriptedForgePort::new([exhausted]);
         service_pending(&connection, &access(5), 1_000, &port).unwrap();
@@ -3555,7 +3555,7 @@ mod tests {
         };
         use thala_domain::measurement::{CohortItemKey, TAXONOMY_REVISION};
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let intervention = thala_store::write::record_intervention(
             &connection,
             &InterventionRecord {
@@ -3888,7 +3888,7 @@ mod tests {
         use thala_domain::intervention::FollowUpFetchKind;
         use thala_domain::measurement::CohortItemKey;
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         ghr8_seed_provider_snapshot(&connection);
         let marker = thala_domain::intervention::follow_up_issue_marker(&ghr8_register_follow_up(
             &connection,
@@ -4005,7 +4005,7 @@ mod tests {
             ),
         ];
         for (label, response, issue, fetch, outcome) in cases {
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             ghr8_register_follow_up(&connection);
             let port = ScriptedForgePort::new([ForgeFetchRecord {
                 response,
@@ -4074,7 +4074,7 @@ mod tests {
         ];
         for response in cases {
             let label = format!("{response:?}");
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             ghr8_register_follow_up(&connection);
             let port = ScriptedForgePort::new([ForgeFetchRecord {
                 response: response.clone(),
@@ -4131,7 +4131,7 @@ mod tests {
         use thala_domain::intervention::FollowUpFetchKind;
         use thala_domain::measurement::CohortItemKey;
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let marker = thala_domain::intervention::follow_up_issue_marker(&ghr8_register_follow_up(
             &connection,
         ));
@@ -4233,7 +4233,7 @@ mod tests {
 
     /// (4) 未登記 issue：不寫 check、標 served、不再取。
     fn ghr8_unregistered_issue_is_served_without_a_check_or_retry() {
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let key = "issue:example/thala#99";
         request(&connection, key);
         let port = ScriptedForgePort::new([ForgeFetchRecord {
@@ -4269,7 +4269,7 @@ mod tests {
     /// 審查 #8：endpoint_for 拒絕的 issue key 不送請求、標 Malformed 已服務、不重試。
     fn ghr8_invalid_issue_key_is_malformed_without_a_request() {
         for key in ["issue:o#1", "issue:a/b/c#1"] {
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             request(&connection, key);
             let port = ScriptedForgePort::new([]);
             ghr8_service(&connection, &port);
@@ -4305,7 +4305,7 @@ mod tests {
             "issue:o/r",
             "issue:o/r#99999999999999999999",
         ] {
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             request(&connection, key);
             request(&connection, "pr:o/r#7");
             let port = ScriptedForgePort::new([ForgeFetchRecord {
@@ -4344,7 +4344,7 @@ mod tests {
     fn ghr8_replay_of_served_issue_only_updates_the_window() {
         use thala_domain::intervention::FollowUpFetchKind;
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let marker = thala_domain::intervention::follow_up_issue_marker(&ghr8_register_follow_up(
             &connection,
         ));
@@ -4432,7 +4432,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         ghr8_seed_provider_snapshot(&connection);
         ghr8_register_follow_up(&connection);
         let snapshots = ghr8_count(&connection, "SELECT COUNT(*) FROM snapshots");

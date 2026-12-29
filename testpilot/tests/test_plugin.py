@@ -77,6 +77,7 @@ class PluginTests(unittest.TestCase):
                 "measure-daemon-intervals",
                 "measure-daemon-memory",
                 "test-daemon-fixtures",
+                "test-daemon-services",
                 "test-trial-sampler",
                 "test-daemon-seeds",
                 "test-harvest-recovery",

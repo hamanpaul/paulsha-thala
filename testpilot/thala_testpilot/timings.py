@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import statistics
+from collections.abc import Callable
 
 from .build import PROBES, compile_probe, digest
 from .compare import baseline
@@ -40,9 +41,17 @@ def record(run: Run, rows: list[dict]) -> dict:
     return {"samples": len(rows), "ratios": ratios, "workloads": len(ratios)}
 
 
-def build_pair(run: Run, before: Run, name: str, *, support: str = "") -> list:
+def build_pair(
+    run: Run, before: Run, name: str, *, support: str | Callable[[Run], str] = ""
+) -> list:
     return [
-        (label, ctx, compile_probe(ctx, name, support=support))
+        (
+            label,
+            ctx,
+            compile_probe(
+                ctx, name, support=support(ctx) if callable(support) else support
+            ),
+        )
         for label, ctx in (("baseline", before), ("candidate", run))
     ]
 
@@ -654,10 +663,16 @@ def workflow_cycles(run: Run) -> dict:
 
 
 def paired_outputs(
-    run: Run, probe: str, title: str, checks: int, workloads: int
+    run: Run,
+    probe: str,
+    title: str,
+    checks: int,
+    workloads: int,
+    *,
+    support: str | Callable[[Run], str] = "",
 ) -> dict:
     before, rev = baseline(run)
-    variants = build_pair(run, before, probe)
+    variants = build_pair(run, before, probe, support=support)
     hashes = []
     for _, ctx, tool in variants:
         output = ctx.run(tool)

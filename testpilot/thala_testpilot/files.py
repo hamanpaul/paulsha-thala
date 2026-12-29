@@ -9,7 +9,7 @@ from .build import compile_probe, digest, executable
 from .compare import baseline
 from .domain import extract, functions
 from .process import Run, check
-from .timings import record
+from .timings import paired_outputs, record
 
 
 def installer_locks(run: Run) -> dict:
@@ -347,3 +347,11 @@ def forge_log(run: Run) -> dict:
                         }
                     )
     return {"baseline": rev, "checks": checks, "cpu": int(cpu), **record(run, rows)}
+
+
+def tracked_paths(run: Run) -> dict:
+    def source(ctx: Run) -> str:
+        path = ctx.root / "crates/thala-daemon/src/wrapper.rs"
+        return functions(path.read_text(), "baseline_mismatch_paths")
+
+    return paired_outputs(run, "tracked_paths", "追蹤檔案差異", 7225, 6, support=source)

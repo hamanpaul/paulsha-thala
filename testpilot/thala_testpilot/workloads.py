@@ -26,7 +26,14 @@ from .distribution import distribution
 from .doctor import doctor_cycle, doctor_output, history
 from .domain import daemon_pair, domain, next_steps, order_pair, snapshot_encoding
 from .evidence import evidence
-from .files import files, forge_log, installer_locks, skill_directory, tracked_paths
+from .files import (
+    files,
+    forge_log,
+    host_audit,
+    installer_locks,
+    skill_directory,
+    tracked_paths,
+)
 from .footprint import evidence_heap, memory
 from .gate_findings import gate_findings, gate_streams
 from .inventory import daemon_lib, inventory, summary, workspace_cpu
@@ -407,6 +414,7 @@ actions = {
     "forge-log": forge_log,
     "skill-directory": skill_directory,
     "tracked-paths": tracked_paths,
+    "host-audit": host_audit,
     "doctor-cycle": doctor_cycle,
     "doctor-output": doctor_output,
     "history": history,

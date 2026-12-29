@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 
 from .build import compile_probe, digest, executable
-from .compare import baseline
+from .compare import baseline, paired
 from .domain import extract, functions
 from .process import Run, check
 from .timings import paired_outputs, record
@@ -355,3 +356,88 @@ def tracked_paths(run: Run) -> dict:
         return functions(path.read_text(), "baseline_mismatch_paths")
 
     return paired_outputs(run, "tracked_paths", "追蹤檔案差異", 7225, 6, support=source)
+
+
+def audit_entry(seq: int, previous: str) -> tuple[bytes, str]:
+    # 固定未來的時間，讓兩次執行都必須延續同毫秒的序號。
+    item = {
+        "at_unix_ms": 4102444800000,
+        "claim": None,
+        "command": "advance-target",
+        "declared_purpose": "c7_injection",
+        "flag_names": [],
+        "mutating": True,
+        "op_id": f"4102444800000-{seq}",
+        "prev_hash": previous,
+    }
+    payload = json.dumps(item, sort_keys=True, separators=(",", ":"))
+    head = hashlib.sha256(f"{previous}\n{payload}".encode()).hexdigest()
+    item["hash"] = head
+    return json.dumps(
+        item, sort_keys=True, separators=(",", ":")
+    ).encode() + b"\n", head
+
+
+def host_audit(run: Run, mode: str) -> dict:
+    check(mode in {"ops", "manifest"}, "未知的主機稽核量測")
+    before, revision = baseline(run)
+    root = run.work / "fixture"
+    audit = root / "audit"
+    audit.mkdir(parents=True)
+    path = audit / "ops.jsonl" if mode == "ops" else root / "evidence"
+    count = 1 << 20
+    with path.open("wb") as stream:
+        if mode == "ops":
+            previous = "0" * 64
+            for n in range(count):
+                entry, previous = audit_entry(n, previous)
+                stream.write(entry)
+            expected, head = audit_entry(count, previous)
+        else:
+            stream.truncate(1 << 30)
+    size = path.stat().st_size
+    original = digest(path)
+    if mode == "manifest":
+        (root / "manifest.json").write_text(json.dumps({path.name: original}))
+
+    def measure(ctx: Run) -> dict:
+        directory = ctx.root / "scripts/container/thala-ctl.d"
+        if mode == "ops":
+            # 只替換容器簽收，不接觸實際 HOME 或容器。
+            sample = ctx.run(
+                "bash",
+                "-c",
+                r"""
+set -eu
+source "$1"
+thala_ctl_ops_receipt_or_defer() { printf '%s %s\n' "$1" "$2"; }
+thala_ctl_is_direct() { return 1; }
+thala_ctl_ops_hook advance-target
+""",
+                "test",
+                directory / "ops-log.sh",
+                env={"THALA_HOST_ROOT": str(root)},
+            )
+            check(sample.text() == f"4102444800000-{count} {head}\n", "簽收參數不符")
+            with path.open("r+b") as stream:
+                stream.seek(size)
+                check(stream.read() == expected, "追加內容不同")
+                stream.truncate(size)
+        else:
+            sample = ctx.run(
+                "python3",
+                "-I",
+                "-B",
+                "-c",
+                "import runpy,sys,pathlib;runpy.run_path(sys.argv[1])['verify'](pathlib.Path(sys.argv[2]))",
+                directory / "m5-finalize.py",
+                root,
+            )
+            check(not sample.text(), "清單驗證有額外輸出")
+        check(
+            not sample.stderr.stat().st_size and digest(path) == original,
+            "內容遭修改或有診斷",
+        )
+        return dict(sample.metrics(), input_bytes=size, input_sha256=original)
+
+    return paired(run, {"baseline": revision}, measure(before), measure(run))

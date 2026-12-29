@@ -1,0 +1,27 @@
+id: test-ops-scripts
+name: 核對稽核紀錄、待簽、憑證隔離和主機命令
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_ops_hook_scripts
+  - --test
+  - m5_thala_ctl_scripts
+  - --test
+  - m6_a4_direct_ctl
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1

@@ -1,0 +1,20 @@
+id: compare-host-ops
+name: 比對追加一筆到 1,048,576 筆主機稽核紀錄的結果、耗時與記憶體
+tools:
+- git
+- bash
+- python3
+steps:
+- id: run
+  command:
+  - host-audit
+  - ops
+  timeout: 900
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    equal_fields: 3
+    elapsed_ns: 1
+    peak_rss_kib: 1

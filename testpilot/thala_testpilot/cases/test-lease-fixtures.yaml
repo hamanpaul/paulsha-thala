@@ -1,0 +1,41 @@
+id: test-lease-fixtures
+name: 核對 UID 租約、M5 寫入及原有資料庫初始化
+tools:
+- cargo
+steps:
+- id: leases
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - 'uid_lease::tests::'
+  timeout: 3600
+- id: store
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-store
+  - --test
+  - m5_store_api
+  timeout: 3600
+pass_criteria:
+- step: leases
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 90
+- step: store
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 124

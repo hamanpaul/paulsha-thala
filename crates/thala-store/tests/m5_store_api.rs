@@ -60,7 +60,9 @@ use thala_domain::worktree::{
     worktree_cleanup, worktree_condition, WorktreeEvent, WorktreeIntent, WorktreeOutcome,
     WorktreeReason,
 };
-use thala_store::connection::{open_in_memory, StoreConnectionReceipt, StoreError};
+use thala_store::connection::{
+    open_fixture_in_memory, open_in_memory, StoreConnectionReceipt, StoreError,
+};
 use thala_store::facts;
 use thala_store::write;
 use thala_testkit::builders::{facts_git_for_test, reviewer_model, ClaimFactsBuilder};
@@ -343,7 +345,7 @@ fn step_asking(question: Question) -> NextStep {
 
 #[test]
 fn measurement_freeze_views_keep_column_and_json_error_order() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     assert_eq!(facts::load_active_measurement_freeze(&conn).unwrap(), None);
     assert!(facts::load_measurement_freezes(&conn).unwrap().is_empty());
     let freeze = installed(&conn);
@@ -385,7 +387,7 @@ fn measurement_freeze_views_keep_column_and_json_error_order() {
 
 #[test]
 fn s18_1_development_submit_refused_without_matching_freeze_digest() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let issues = registry(&[7]);
     let missing = submission(
@@ -438,7 +440,7 @@ fn s18_1_development_submit_refused_without_matching_freeze_digest() {
 
 #[test]
 fn m5_lne2_lane_must_be_open_before_submit() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let coverage = |id: &str| {
         frozen(
@@ -490,7 +492,7 @@ fn m5_lne2_lane_must_be_open_before_submit() {
 
 #[test]
 fn s18_1_lane_kind_constrains_workflow_and_issue() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let coverage =
         write::open_measurement_lane(&conn, LaneKind::Coverage, "cov", None, "so-1", 600).unwrap();
@@ -568,7 +570,7 @@ fn s18_1_lane_kind_constrains_workflow_and_issue() {
 
 #[test]
 fn m5_tgt1_cohort_claim_target_must_be_trial_branch() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let issues = registry(&[7]);
     let main = frozen(
@@ -592,7 +594,7 @@ fn m5_tgt1_cohort_claim_target_must_be_trial_branch() {
 
 #[test]
 fn m5_tgt2_fault_lane_claim_must_target_inject_branch() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let fault = write::open_measurement_lane(
         &conn,
@@ -639,7 +641,7 @@ fn m5_tgt2_fault_lane_claim_must_target_inject_branch() {
 
 #[test]
 fn m5_clk1_submitted_unix_written_same_tx_as_submit() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     // 交易中途失敗（spec 輸入指向不存在的 claim 被 trigger 拒）→ 整體回滾、無 claim_clock。
     conn.execute_batch(
         "CREATE TEMP TRIGGER inject_clock_failure BEFORE INSERT ON main.claim_clock
@@ -659,7 +661,7 @@ fn m5_clk1_submitted_unix_written_same_tx_as_submit() {
 
 #[test]
 fn p3_spec_input_requires_done_non_development_claim() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let research = submission(
         "wf3-research",
         workflow_fixture("multi_producer_integrate"),
@@ -755,7 +757,7 @@ fn m5_chd1_submit_parent_flag_refused() {
             "{json}"
         );
     }
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let submission = submission("chd1", workflow_fixture("sud"), None, "main");
     let claim = submit(&conn, &submission, &SubmitPlacementRecord::default(), &[]).unwrap();
     let parent: Option<String> = conn
@@ -851,7 +853,7 @@ fn intervention(
 
 #[test]
 fn m5_wp14_terminal_claim_ids_are_closed_only_and_sorted() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let issues = registry(&[7, 8, 9]);
     let mut ids = Vec::new();
@@ -885,7 +887,7 @@ fn m5_wp14_terminal_claim_ids_are_closed_only_and_sorted() {
 
 #[test]
 fn m5_rpt8_withdrawn_derived_from_cancel_decision() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let issues = registry(&[7, 8]);
     let first = frozen(
@@ -1706,7 +1708,7 @@ fn par_job(conn: &Connection, claim: &str, job: &str, start: i64, end: i64) {
 fn s12a_parallel_window_requires_three_active_jobs_thirty_minutes() {
     let freeze = sample_freeze("org/repo");
     // 29 分鐘 → 不算
-    let short = open_in_memory().unwrap();
+    let short = open_fixture_in_memory().unwrap();
     par_seed(&short, &["a", "b", "c"]);
     for claim in ["a", "b", "c"] {
         par_job(&short, claim, &format!("{claim}-1"), 1_000, 1_000 + 29 * 60);
@@ -1715,7 +1717,7 @@ fn s12a_parallel_window_requires_three_active_jobs_thirty_minutes() {
         .unwrap()
         .is_empty());
     // 31 分鐘 → 一個時段，min 3
-    let long = open_in_memory().unwrap();
+    let long = open_fixture_in_memory().unwrap();
     par_seed(&long, &["a", "b", "c"]);
     for claim in ["a", "b", "c"] {
         par_job(&long, claim, &format!("{claim}-1"), 1_000, 1_000 + 31 * 60);
@@ -1726,7 +1728,7 @@ fn s12a_parallel_window_requires_three_active_jobs_thirty_minutes() {
     assert_eq!(windows[0].claims.len(), 3);
     assert!(!windows[0].certified, "沒有探針與摘要的並行不得 certified");
     // 3 claim 皆 awaiting（無 active job）→ 不算
-    let awaiting = open_in_memory().unwrap();
+    let awaiting = open_fixture_in_memory().unwrap();
     par_seed(&awaiting, &["a", "b", "c"]);
     assert!(facts::load_parallel_windows(&awaiting, &freeze, 10_000)
         .unwrap()
@@ -1737,7 +1739,7 @@ fn s12a_parallel_window_requires_three_active_jobs_thirty_minutes() {
 fn s12a_parallel_window_tolerates_frozen_gap() {
     let freeze = sample_freeze("org/repo");
     let build = |gap: i64, awaiting: bool| {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         par_seed(&conn, &["a", "b", "c"]);
         for claim in ["a", "b", "c"] {
             // 每張 claim 三個 job，中間兩段空檔。
@@ -1787,7 +1789,7 @@ fn s12a_queue_telemetry_counts_resync_and_wait() {
 
 #[test]
 fn s16_tier_set_loaded_once_per_revision() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let set = thala_domain::capability::CapabilityTierSetRecord {
         revision: "tier-1".into(),
         entries: vec![thala_domain::capability::ModelCapabilityRecord {
@@ -1972,7 +1974,7 @@ fn shadow_audit_counts_pending_inputs_once_with_multiple_providers() {
     use thala_domain::judgment::{JudgmentPoint, JudgmentReply};
     use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
 
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let item = frozen(
         submission(
@@ -2717,7 +2719,7 @@ fn parent_declaring(
     children: Vec<ChildClaimDeclaration>,
 ) -> Parent {
     parent_declaring_with_connection(
-        TestConnection::InMemory(open_in_memory().unwrap()),
+        TestConnection::InMemory(open_fixture_in_memory().unwrap()),
         id,
         allowance,
         lane,
@@ -3563,7 +3565,7 @@ impl Family {
 
 fn family(id: &str, names: &[&'static str]) -> Family {
     family_with_connection(
-        TestConnection::InMemory(open_in_memory().unwrap()),
+        TestConnection::InMemory(open_fixture_in_memory().unwrap()),
         id,
         names,
     )
@@ -4877,7 +4879,7 @@ fn m5_bud9_every_ledger_apply_site_sees_holds() {
 #[test]
 fn m5_wp3_record_forge_issue_response_writes_check_and_applies_served_rule() {
     use thala_domain::forge::{ForgeObjectKey, ForgeResponseKind};
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let record = intervention(
         None,
         InterventionKind::BreakGlass,
@@ -4992,7 +4994,7 @@ fn m5_wp3_record_forge_issue_response_writes_check_and_applies_served_rule() {
 
 #[test]
 fn m5_wp3_cohort_issue_event_requires_active_freeze() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let event = thala_domain::measurement::CohortIssueEventRecord {
         freeze: Digest([1; 32]),
         issue: CohortItemKey {
@@ -5477,7 +5479,7 @@ fn m5_i0_store_suspension_unknown_cause_fails_closed() {
 
 #[test]
 fn m5_sus1_start_if_none_refuses_second_open_span_without_writing() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     installed(&conn);
     let first = write::start_suspension_if_none(&conn, SuspensionCauseKind::Manual, "first", 1_000)
         .unwrap();
@@ -5495,7 +5497,7 @@ fn m5_sus1_start_if_none_refuses_second_open_span_without_writing() {
 
 #[test]
 fn m5_sus2_start_if_none_requires_active_freeze_and_reason() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     assert!(is_refused(write::start_suspension_if_none(
         &conn,
         SuspensionCauseKind::Manual,
@@ -5592,7 +5594,7 @@ mod m5_report_facts {
 
     #[test]
     fn supersessions_retain_reason_and_sequence_and_exclude_active_freeze() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         let first = installed(&conn);
         assert!(facts::load_measurement_freeze_supersessions(&conn)
             .unwrap()
@@ -5737,7 +5739,7 @@ mod m5_report_facts {
 
     #[test]
     fn healthy_builds_use_updated_sequence_and_only_linked_processed_time() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         let older = requested(&conn, "older", Some(BuildId(Digest([1; 32]))), true);
         let cutoff = healthy(&conn, &older);
         let first = requested(&conn, "first", Some(BuildId(Digest([2; 32]))), true);
@@ -5757,7 +5759,7 @@ mod m5_report_facts {
 
     #[test]
     fn healthy_builds_use_builtin_mapping_if_manifest_has_no_source_tree() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         let id = requested(&conn, "builtin", None, false);
         let build = BuildId(Digest([5; 32]));
         write::record_image_builtin_release(&conn, &build, &ReleaseId("builtin".into())).unwrap();
@@ -5770,7 +5772,7 @@ mod m5_report_facts {
 
     #[test]
     fn healthy_builds_refuse_unknown_build_instead_of_dropping_promotion() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         let id = requested(&conn, "unknown", None, false);
         healthy(&conn, &id);
         assert!(matches!(
@@ -5897,7 +5899,7 @@ mod m5_report_facts {
     fn runtime_instances_list_every_instance_change_in_creation_order() {
         use thala_domain::job::RuntimeInstanceSource;
 
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         assert!(facts::load_runtime_instances(&conn).unwrap().is_empty());
         let first = write::record_runtime_instance(
             &conn,
@@ -5937,7 +5939,7 @@ mod m5_report_facts {
 
 #[test]
 fn rv5_2_harvest_digest_request_answer_consume_state_machine() {
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     par_seed(&connection, &["hd-claim"]);
     par_job(&connection, "hd-claim", "hd-job", 1, 2);
     let job = thala_domain::job::JobRef {
@@ -7111,7 +7113,7 @@ fn m5_iso5_facts_loaded_incident_blocks_claim_until_owner_resolution() {
 // P13 G2: no mutable derived views or notifications as historical clocks.
 #[test]
 fn select_wait_breaks_parallel_gap() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     par_seed(&conn, &["a", "b", "c"]);
     for claim in ["a", "b", "c"] {
         par_job(&conn, claim, &format!("selector-{claim}"), 1000, 2000);
@@ -7126,7 +7128,7 @@ fn select_wait_breaks_parallel_gap() {
 
 #[test]
 fn ordinary_handoff_within_tolerance_remains_active() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     par_seed(&conn, &["a", "b", "c"]);
     for claim in ["a", "b", "c"] {
         par_job(&conn, claim, &format!("{claim}-1"), 1000, 2000);
@@ -7142,7 +7144,7 @@ fn ordinary_handoff_within_tolerance_remains_active() {
 
 #[test]
 fn rotating_claim_members_preserve_window() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     par_seed(&conn, &["a", "b", "c", "d"]);
     par_job(&conn, "a", "a1", 1000, 4000);
     par_job(&conn, "b", "b1", 1000, 4000);
@@ -7155,7 +7157,7 @@ fn rotating_claim_members_preserve_window() {
 
 #[test]
 fn historical_window_cannot_satisfy_current_freeze() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     par_seed(&conn, &["a", "b", "c"]);
     for claim in ["a", "b", "c"] {
         par_job(&conn, claim, claim, 1000, 4000);
@@ -7204,7 +7206,7 @@ fn throttle_fence_retries_after_restart() {
 
 #[test]
 fn old_submission_does_not_satisfy_registry_order() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let old = submission("old-root", workflow_fixture("sud"), Some("#1"), "main");
     write::submit_claim(&conn, &old.record, &old.workflow).unwrap();
     let freeze = sample_freeze(&repo());
@@ -7224,7 +7226,7 @@ fn old_submission_does_not_satisfy_registry_order() {
 
 #[test]
 fn coverage_cap_spans_multiple_lanes() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let mut freeze = sample_freeze(&repo());
     freeze.lane_caps.insert(LaneKind::Coverage, 1);
     freeze.freeze_digest = freeze_digest(&freeze);
@@ -7261,7 +7263,7 @@ fn coverage_cap_spans_multiple_lanes() {
 
 #[test]
 fn f_f10_revise_freeze_is_atomic_and_uses_active_snapshot() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let submission = frozen(
         submission(
@@ -7327,7 +7329,7 @@ fn f_f10_revise_freeze_is_atomic_and_uses_active_snapshot() {
 
 #[test]
 fn f_f10_store_snapshot_shape_digest_and_rollback() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let valid = sample_freeze(&repo());
     let baseline = count(&conn, "SELECT next FROM sequence WHERE name='facts'");
     for fault in 0..5 {
@@ -7798,7 +7800,7 @@ fn authorization_revisions_mark_allowance_supplement_and_follow_parent_revision(
 fn temporary_authorization_target_must_satisfy_the_active_freeze() {
     use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
     use thala_store::write::{restore_expired_authorization, AuthorizationRestoreOutcome};
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = sample_freeze(&repo());
     let base = submission("freeze-target", workflow_fixture("sud"), None, "main");
     // v1 沒有綁定凍結；v2 已綁定；安裝凍結前都能寫入。

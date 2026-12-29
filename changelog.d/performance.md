@@ -2,6 +2,7 @@
 
 - TestPilot 以 `compare-egress-frequent-pinned` 交錯比較事件密集時的外連判定，驗證每輪的處理器、配對及判定摘要。
 - 同一份讀取交易內依原有索引核對額度及探索觀測。序號相同或無法確認順序時維持完整排序。TestPilot 報告分列首次讀取與重讀時間。
+- 部分 UID 租約及 M5 store 測試使用獨立的空白資料庫副本，保留完整遷移與歷史斷言。TestPilot 以 `test-lease-fixtures` 核對兩組共 214 項測試。
 - 隔離、保留、派工和寫入測試複製已完成 migration 的空白 main，仍各自建置資料與稽核。TestPilot 的 `test-memory-fixtures` 執行三組共 334 項測試。
 - 新增 TestPilot 的 `compare-egress-frequent`，分開比較 8,192 筆 host 事件時的外連判定、執行時間與峰值記憶體。
 - TestPilot 可重複執行 claim 關閉與工作目錄清理，核對首次 gate evidence 及實際清理結果。

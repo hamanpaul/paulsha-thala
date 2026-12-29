@@ -325,6 +325,22 @@ THALA_TESTPILOT_REPORTS="$results" "$tp" --root "$summary" run thala --case repo
 
 `THALA_TESTPILOT_REPORTS` 可列出以冒號分隔的多個量測目錄。彙整時指定同一個 checkout 與 `THALA_TESTPILOT_BASE`。每個步驟開始及結束時都核對 commit 和來源樹。若切換版本，該步驟失敗。若有已暫存、未暫存或未追蹤的檔案，仍可做開發測試，但 `checkout_clean` 為 `false` 的量測不能納入正式報告。舊封存資料缺少這個欄位時沿用原檢查。報告拒絕來源有異動、不同的 Core 或 plugin、尚未結束、重複輪次和缺少配對的資料。各案例通過與否都會列出。若來源有失敗，仍產生報告並讓報告案例回報失敗。只有通過的成對量測納入倍率。尚未進入步驟就失敗的案例會標示無法核對版本。
 
+### 核對同版實等與快速測試
+
+`report-test-clocks` 讀取同一個 commit、來源樹及外掛產生的測試結果。每組都須同時提供系統時間與快速版。Rust 另核對目標、每個通過的測試名稱及重複次數，Python RC 核對回歸數量。可只比較一組，也可合併 403、SQLite 爭鎖、替換安裝、關機與 RC 五組。任何來源失敗、缺少對照或內容不同都無法通過。
+
+```bash
+wall=$(mktemp -d "$out/wall.XXXXXXXX")
+fast=$(mktemp -d "$out/fast.XXXXXXXX")
+"$tp" --root "$wall" run thala --case test-github-backoff-wall
+"$tp" --root "$fast" run thala --case test-github-backoff-deadline --repeat 5
+THALA_TESTPILOT_REPORTS="$wall:$fast" "$tp" --root "$summary" run thala --case report-test-clocks
+```
+
+在 `artifacts/report-test-clocks/run/RESULTS.md` 查看各組輪數、中位數和倍率。命令耗時包括建置，Rust 測試時間取自各目標的測試摘要。兩者各自比較，不混入跨版本的目標倍率。原始數值與核對使用的檔案列在 `manifest.json`。
+
+### 讀取及重播效能報告
+
 在 `plugins/thala/reports/<執行識別>/artifacts/report-performance/run/` 讀取 `RESULTS.md` 與 `manifest.json`。前者分工作量列出兩版中位數、樣本組數與目標，後者保存版本、逐輪結果、讀取檔案的 SHA-256 及計算值。執行檔比較採七檔合計，測試採完整 test gate，tick 的重讀和全程分開。每批操作的時間含該案例設定的重複次數。量測目標未達會在表內標示。
 
 同目錄的 `sources/` 只收錄生成報告所讀取的檔案，每份都可依 `manifest.json` 核對 SHA-256。彙整後可直接把 `THALA_TESTPILOT_REPORTS` 設為這個 `sources/` 目錄，在相同的候選版執行 `report-performance` 重建相同報告。原始完整命令、建置及失敗日誌仍留在各自的 Core 執行目錄。報告另外列出通過測試的數目和各命令耗時，保留每輪失敗。

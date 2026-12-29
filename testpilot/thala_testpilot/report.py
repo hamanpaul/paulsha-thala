@@ -13,6 +13,7 @@ from statistics import median
 
 from .compare import BASE
 from .ignored import IgnoredReview
+from .inventory import PASSED_CASE
 from .process import CheckFailed, Run, check
 
 # 欄位名稱、顯示單位、原始值除數與目標倍率。
@@ -26,6 +27,38 @@ FIELDS = {
     "peak_rss_kib": ("峰值 RSS (KiB)", 1, 50),
     "total_bytes": ("七檔合計 (bytes)", 1, 10),
 }
+
+
+# 左側案例使用系統時間，右側只推進該測試指定的時鐘。
+CLOCKS = {
+    "test-github-backoff-wall": "test-github-backoff-deadline",
+    "test-stall-wall": "test-stall-deadline",
+    "test-installer-wall": "test-installer-clock",
+    "test-shutdown-wall": "test-shutdown-clock",
+    "test-regressions-rc-wall": "test-regressions-rc",
+}
+
+
+CLOCK_CASES = set(CLOCKS) | set(CLOCKS.values())
+
+
+def clock_sample(case, metrics, folder, read):
+    check(metrics["ignored"] == metrics["failed"] == 0, "時鐘案例有失敗或忽略項目")
+    if case.startswith("test-regressions-"):
+        check(
+            metrics["python_tests"] > 0 and metrics["passed"] == 0, "缺少 RC 回歸摘要"
+        )
+        return {}
+    check(
+        len(metrics["target_seconds"]) == 1
+        and re.fullmatch(r"\d+\.out", metrics["stdout"]),
+        "時鐘案例需要單一 Rust 目標",
+    )
+    log = read(folder / metrics["stdout"], plain=True)
+    names = sorted(PASSED_CASE.findall(log))
+    check(len(names) == metrics["passed"] > 0, "Rust 測試名稱與通過數不符")
+    target, seconds = metrics["target_seconds"][0]
+    return {"names": names, "target": target, "seconds": seconds}
 
 
 def longest_target(metrics):
@@ -158,6 +191,7 @@ def collect(
     *,
     archive: Path | None = None,
     review: IgnoredReview | None = None,
+    clocks: bool = False,
 ):
     attempts = []
     data = defaultdict(list)
@@ -229,7 +263,12 @@ def collect(
                 case = x["case_id"]
                 check(
                     re.fullmatch("[a-z0-9-]+", case)
-                    and case not in ("report-performance", "report-ignored"),
+                    and case
+                    not in (
+                        "report-performance",
+                        "report-ignored",
+                        "report-test-clocks",
+                    ),
                     "來源案例識別無效",
                 )
                 fingerprint = p["cases"][case]
@@ -270,6 +309,8 @@ def collect(
                                 "longest": longest_target(m),
                             }
                         )
+                        if clocks and case in CLOCK_CASES:
+                            tests[-1].update(clock_sample(case, m, folder, read))
                     for label, field, old, new in pairs(case, folder, m, read):
                         data[label, field].append((positive(old), positive(new)))
                 attempts.append(
@@ -298,21 +339,83 @@ def collect(
     }
 
 
-def render(data, manifest):
-    attempts = manifest["attempts"]
-    failed = sum(not x["passed"] for x in attempts)
+def render_clocks(manifest):
+    rows = defaultdict(list)
+    for item in manifest["attempts"]:
+        if item["passed"] and item["case"] in CLOCK_CASES:
+            check(len(item["tests"]) == 1, "時鐘案例缺少唯一的測試摘要")
+            rows[item["case"]].append(item["tests"][0])
     md = [
-        "# Linux 效能與驗證紀錄",
         "",
-        f"基準 `{manifest['baseline']}`，候選版 `{manifest['revision']}`，來源樹 `{manifest['tree']}`。",
+        "## 實等與快速測試",
         "",
-        f"TestPilot Core 1.0.0，SDK 2.0。共 {len(attempts)} 筆案例結果，其中 {failed} 筆未通過。只取通過的成對量測，兩版各取中位數，再以基準除以候選版。倍率只適用於表列的工作量。",
+        "輪數與中位秒數都先列系統時間，再列快速版。命令時間含建置，Rust 測試時間只取測試框架的摘要。若測試框架報告零秒，該列不計算倍率。",
         "",
-        "| 案例 | 項目 | 量測組數 | 基準 | 候選版 | 倍率 | 目標 | 達標 |",
-        "|:---|:---|---:|---:|---:|---:|---:|:---|",
+        "| 系統時間案例 | 快速版案例 | 計時範圍 | 輪數 | 系統時間（秒） | 快速版（秒） | 倍率 |",
+        "|:---|:---|:---|---:|---:|---:|---:|",
     ]
     results = []
-    for (case, field), values in sorted(data.items()):
+    for wall, fast in CLOCKS.items():
+        if wall not in rows and fast not in rows:
+            continue
+        check(rows[wall] and rows[fast], f"{wall} 與 {fast} 必須同時提供")
+        both = (rows[wall], rows[fast])
+        signatures = {
+            (t["passed"], t["python"], t.get("target"), tuple(t.get("names", ())))
+            for group in both
+            for t in group
+        }
+        check(len(signatures) == 1, f"{wall} 與 {fast} 的測試內容不符")
+        counts = list(map(len, both))
+        for field, label, scale in (("ns", "命令", 1e9), ("seconds", "Rust 測試", 1)):
+            if field not in rows[wall][0]:
+                continue
+            a, b = (median(t[field] for t in group) / scale for group in both)
+            ratio = a / b if a and b else None
+            value = f"{ratio:.2f}×" if ratio is not None else "—"
+            md.append(
+                f"| {wall} | {fast} | {label} | {counts[0]} / {counts[1]} | {a:.3f} | {b:.3f} | {value} |"
+            )
+            results.append(
+                {
+                    "wall": wall,
+                    "fast": fast,
+                    "scope": label,
+                    "counts": counts,
+                    "wall_s": a,
+                    "fast_s": b,
+                    "ratio": ratio,
+                }
+            )
+    manifest["clock_results"] = results
+    return md
+
+
+def render(data, manifest, *, clocks=False):
+    attempts = manifest["attempts"]
+    failed = sum(not x["passed"] for x in attempts)
+    if clocks:
+        md = [
+            "# Linux 測試時鐘對照",
+            "",
+            f"候選版 `{manifest['revision']}`，來源樹 `{manifest['tree']}`。",
+            "",
+            f"TestPilot Core 1.0.0，SDK 2.0。共 {len(attempts)} 筆案例結果，其中 {failed} 筆未通過。只比較同一候選版通過的案例。",
+            *render_clocks(manifest),
+        ]
+    else:
+        md = [
+            "# Linux 效能與驗證紀錄",
+            "",
+            f"基準 `{manifest['baseline']}`，候選版 `{manifest['revision']}`，來源樹 `{manifest['tree']}`。",
+            "",
+            f"TestPilot Core 1.0.0，SDK 2.0。共 {len(attempts)} 筆案例結果，其中 {failed} 筆未通過。只取通過的成對量測，兩版各取中位數，再以基準除以候選版。倍率只適用於表列的工作量。",
+            "",
+            "| 案例 | 項目 | 量測組數 | 基準 | 候選版 | 倍率 | 目標 | 達標 |",
+            "|:---|:---|---:|---:|---:|---:|---:|:---|",
+        ]
+    results = []
+    for (case, field), values in sorted(data.items()) if not clocks else ():
         label, scale, goal = FIELDS[field]
         a, b = map(median, zip(*values))
         ratio = a / b
@@ -370,7 +473,7 @@ def render(data, manifest):
 
 
 def report(run: Run, mode: str = "performance") -> dict:
-    check(mode in {"performance", "ignored"}, "報告種類無效")
+    check(mode in {"performance", "ignored", "clocks"}, "報告種類無效")
     review = IgnoredReview() if mode == "ignored" else None
     paths = os.environ.get("THALA_TESTPILOT_REPORTS", "").split(os.pathsep)
     if not all(paths):
@@ -381,11 +484,21 @@ def report(run: Run, mode: str = "performance") -> dict:
     check(re.fullmatch("[0-9a-f]{40}", base), "比較基準無效")
     try:
         data, manifest = collect(
-            roots, revision, tree, base, archive=run.out / "sources", review=review
+            roots,
+            revision,
+            tree,
+            base,
+            archive=run.out / "sources",
+            review=review,
+            clocks=mode == "clocks",
         )
         text, metrics = (
-            review.render(manifest) if review is not None else render(data, manifest)
+            review.render(manifest)
+            if review is not None
+            else render(data, manifest, clocks=mode == "clocks")
         )
+        if mode == "clocks":
+            metrics["clock_pairs"] = len({x["wall"] for x in manifest["clock_results"]})
     except (
         KeyError,
         ValueError,

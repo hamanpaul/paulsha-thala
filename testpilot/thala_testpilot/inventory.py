@@ -19,6 +19,7 @@ RESULT = re.compile(
     r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;",
     re.MULTILINE,
 )
+PASSED_CASE = re.compile(r"^test (\S+) \.\.\. ok\s*$", re.MULTILINE)
 FINISHED = re.compile(r" finished in (\d+(?:\.\d+)?)s\b")
 
 

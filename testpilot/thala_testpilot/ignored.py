@@ -6,7 +6,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from .inventory import RESULT, TARGET
+from .inventory import PASSED_CASE, RESULT, TARGET
 from .process import check
 from .root import CI
 
@@ -128,7 +128,7 @@ class IgnoredReview:
                     if name != LAYOUT:
                         self.note(case, name)
             else:
-                names = re.findall(r"^test (\S+) \.\.\. ok\s*$", text, re.MULTILINE)
+                names = PASSED_CASE.findall(text)
                 if case == "root-ci":
                     check(names.count(LAYOUT) == len(CI), "CI root 的 layout 數量不符")
                     for target in CI:

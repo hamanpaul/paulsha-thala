@@ -95,15 +95,11 @@ impl HostOpsPort for FakeHost {
 }
 #[derive(Default)]
 struct FakeWriter {
-    clock: Option<Cell<std::time::Instant>>,
     remaining: Cell<usize>,
     delay_ms: u64,
     unit_calls: Cell<usize>,
 }
 impl WriterProbePort for FakeWriter {
-    fn shutdown_clock(&self) -> Option<&Cell<std::time::Instant>> {
-        self.clock.as_ref()
-    }
     fn inode_of(&self, _: &Path) -> Result<Option<u64>, String> {
         Ok(None)
     }
@@ -698,14 +694,18 @@ fn removal_refuses_unconfirmed_shutdown_without_mutation() {
             rewritten_until_stop: false,
         });
     a.writer.remaining.set(usize::MAX);
+    use super::cortex::SHUTDOWN_CLOCK;
     let start = std::time::Instant::now();
-    if !matches!(option_env!("THALA_TEST_INSTALLER_WALL_CLOCK"), Some("1")) {
-        a.writer.clock = Some(Cell::new(start));
+    let wall = matches!(option_env!("THALA_TEST_INSTALLER_WALL_CLOCK"), Some("1"));
+    if !wall {
+        assert!(SHUTDOWN_CLOCK.replace(Some(start)).is_none());
     }
-    assert!(a.remove_all().is_err());
+    let result = a.remove_all();
+    let end = SHUTDOWN_CLOCK.take();
+    assert!(result.is_err());
     let timeout = std::time::Duration::from_secs(30);
-    if let Some(clock) = &a.writer.clock {
-        assert_eq!(clock.get() - start, timeout);
+    if !wall {
+        assert_eq!(end, Some(start + timeout));
         // 每 100 毫秒各查一次程序、系統及使用者服務，到期當下不再發出探測。
         assert_eq!(usize::MAX - a.writer.remaining.get(), 300);
         assert_eq!(a.writer.unit_calls.get(), 600);

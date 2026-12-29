@@ -286,7 +286,9 @@ pub(crate) fn digest_without<T: Serialize>(value: &T, field: &str) -> Digest {
     if let Some(object) = json.as_object_mut() {
         object.remove(field);
     }
-    Digest::of(&json)
+    // 已經過與 canonical_json 相同的排序。移除欄位不改變其餘鍵的順序，
+    // 直接寫出這份 JSON，避免再複製一遍所有物件與字串。
+    Digest::of_canonical_bytes(&serde_json::to_vec(&json).expect("領域型別必可序列化為 JSON"))
 }
 
 /// r2：凍結的 target 規則（與 SQL 觸發器 claim_lanes_target_branch_rule／claim_clock_target_branch_rule 同義）。
@@ -1523,6 +1525,26 @@ pub(crate) mod tests {
     use crate::workflow::WorkflowKind;
 
     pub(crate) const HOUR: u64 = 3_600;
+
+    #[test]
+    fn digest_without_matches_canonical_json_after_removing_only_the_top_field() {
+        let mut freeze = sample_freeze();
+        freeze.target_repo = "測試/\"a\\b\n".into();
+        let mut json = serde_json::to_value(&freeze).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("freeze_digest")
+            .unwrap();
+        assert_eq!(freeze_digest(&freeze), Digest::of(&json));
+
+        let nested = serde_json::json!({"z": [null, -1, {"id": "保留", "a": "🦀"}], "id": "移除"});
+        assert_eq!(
+            digest_without(&nested, "id"),
+            Digest::of(&serde_json::json!({"z":nested["z"]}))
+        );
+        assert_eq!(digest_without(&nested, "missing"), Digest::of(&nested));
+        assert_eq!(digest_without(&nested["z"], "id"), Digest::of(&nested["z"]));
+    }
 
     pub(crate) fn sample_freeze() -> MeasurementFreezeRecord {
         let mut freeze = MeasurementFreezeRecord {

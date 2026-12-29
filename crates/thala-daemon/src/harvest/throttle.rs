@@ -224,18 +224,18 @@ pub(crate) fn provider_throttle_states(
         }
     })?;
     let successes = provider_successes(connection, config, installed, now)?;
-    Ok(events
-        .into_iter()
-        .map(|(provider, times)| {
-            let state = derive_sorted_throttle_state(
-                &times,
-                successes.get(&provider).map_or(&[], Vec::as_slice),
-                now,
-                envelope,
-            );
-            (provider, state)
-        })
-        .collect())
+    // events 已按 provider 排序，逐一加入，避免 collect 另建排序用的向量。
+    let mut states = BTreeMap::new();
+    for (provider, times) in events {
+        let state = derive_sorted_throttle_state(
+            &times,
+            successes.get(&provider).map_or(&[], Vec::as_slice),
+            now,
+            envelope,
+        );
+        states.insert(provider, state);
+    }
+    Ok(states)
 }
 
 pub(crate) fn provider_successes(
@@ -291,19 +291,6 @@ fn builder_providers(
         .collect())
 }
 
-/// 凍結包絡推不出任何可分類的 builder provider 時，暫停規則無從判定（不得靜默放行）。
-fn builder_roster_gap(
-    config: &DaemonConfig,
-    freeze: &thala_domain::measurement::MeasurementFreezeRecord,
-) -> Option<String> {
-    builder_providers(config, freeze).is_ok_and(|p| p.is_empty()).then(|| {
-        format!(
-            "凍結 {} 的包絡找不到可分類 provider 的 builder 候選；provider 限流暫停規則無法判定，請檢查 per_harness 與 api profile",
-            freeze.freeze_digest
-        )
-    })
-}
-
 pub(crate) fn suspend_after_throttle(
     connection: &Connection,
     config: &DaemonConfig,
@@ -318,21 +305,22 @@ pub(crate) fn suspend_after_throttle(
     if thala_domain::measurement::is_legacy_freeze_without_input(&freeze) {
         return Ok(());
     }
-    thala_domain::measurement::measurement_input(&freeze).map_err(StoreError::InvalidData)?;
+    // 在讀取暫停和事件前照常驗證凍結。沿用這次驗證的結果，避免重算同份凍結的摘要。
+    let providers = builder_providers(config, &freeze)?;
     // rv6 #1 裁決 (a)：同一時間至多一筆未結束暫停。任何 cause 已開都視為已暫停，不另開；
     // 原暫停結束後若仍在限流，下一 tick 再開 provider_throttle。
     if has_open_suspension(connection, &freeze)? {
         return Ok(());
     }
     let states = provider_throttle_states(connection, config, installed, now, &freeze.envelope)?;
-    let providers = builder_providers(config, &freeze)?;
     if providers.is_empty() {
-        // 診斷只印一次，避免每個 tick 洗版；規則仍無法判定，不暫停。
+        // 所有歷史均已驗證後才印一次警告。
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if let Some(gap) = builder_roster_gap(config, &freeze) {
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!("警告：{gap}");
-            }
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "警告：凍結 {} 的包絡找不到可分類 provider 的 builder 候選；provider 限流暫停規則無法判定，請檢查 per_harness 與 api profile",
+                freeze.freeze_digest
+            );
         }
         return Ok(());
     }

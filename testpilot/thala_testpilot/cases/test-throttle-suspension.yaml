@@ -1,0 +1,26 @@
+id: test-throttle-suspension
+name: 單執行緒核對凍結名單與限流暫停判斷
+tools:
+- cargo
+steps:
+- id: unit
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - --test-threads=1
+  - m5_thr4_
+  timeout: 3600
+pass_criteria:
+- step: unit
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 11

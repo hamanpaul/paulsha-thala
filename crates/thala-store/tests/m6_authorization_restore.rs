@@ -1,8 +1,8 @@
-use thala_store::{connection::open_in_memory, facts::load_due_authorization_expiries};
+use thala_store::{connection::open_fixture_in_memory, facts::load_due_authorization_expiries};
 
 #[test]
 fn empty_database_has_no_due_authorization_expiries() {
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     assert!(load_due_authorization_expiries(&connection, 42)
         .unwrap()
         .is_empty());
@@ -12,7 +12,7 @@ fn empty_database_has_no_due_authorization_expiries() {
 fn due_query_ignores_invalid_json_and_parent_expiry() {
     use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = ClaimFactsBuilder::new("expiry-query").build();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let mut authorization = facts.authorization.clone();
@@ -42,7 +42,7 @@ fn due_authorization_restores_once() {
     use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
     use thala_store::write::{restore_expired_authorization, AuthorizationRestoreOutcome};
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = ClaimFactsBuilder::new("expiry-restore").build();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let mut authorization = facts.authorization.clone();
@@ -73,7 +73,7 @@ fn event_failure_rolls_back_and_retry_restores() {
     use thala_testkit::builders::{
         write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
     };
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = ClaimFactsBuilder::new("expiry-rollback").build();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let mut authorization = facts.authorization.clone();
@@ -108,7 +108,7 @@ fn superseded_expiry_is_skipped_once() {
     use thala_testkit::builders::{
         write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
     };
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = ClaimFactsBuilder::new("expiry-skipped").build();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let mut authorization = facts.authorization.clone();
@@ -207,7 +207,7 @@ fn invalid_restore_targets_are_refused_without_writes() {
         write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
     };
     for target_has_expiry in [false, true] {
-        let connection = open_in_memory().unwrap();
+        let connection = open_fixture_in_memory().unwrap();
         let facts = ClaimFactsBuilder::new("expiry-invalid-target").build();
         write_claim_facts_fixture(&connection, &facts).unwrap();
         let mut authorization = facts.authorization.clone();
@@ -246,7 +246,7 @@ fn restored_contents_events_and_retry_are_atomic() {
     use thala_testkit::builders::{
         write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
     };
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = ClaimFactsBuilder::new("restore-content").build();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let mut temporary = facts.authorization.clone();
@@ -321,7 +321,7 @@ fn extended_expiry_is_skipped_then_restored() {
     use thala_testkit::builders::{
         write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
     };
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = ClaimFactsBuilder::new("expiry-extended").build();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let mut temporary = facts.authorization.clone();
@@ -368,7 +368,7 @@ fn notification_failure_rolls_back_restoration() {
     use thala_testkit::builders::{
         write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
     };
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = ClaimFactsBuilder::new("notification-rollback").build();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let mut temporary = facts.authorization.clone();
@@ -399,7 +399,7 @@ fn closed_and_parent_expiry_are_unchanged() {
         write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
     };
     for closed in [false, true] {
-        let connection = open_in_memory().unwrap();
+        let connection = open_fixture_in_memory().unwrap();
         let facts = ClaimFactsBuilder::new("no-restore").build();
         write_claim_facts_fixture(&connection, &facts).unwrap();
         let mut temporary = facts.authorization.clone();
@@ -441,7 +441,7 @@ fn release_switch_refuses_without_writes() {
     use thala_testkit::builders::{
         write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
     };
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = ClaimFactsBuilder::new("restore-release-switch").build();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let mut temporary = facts.authorization.clone();

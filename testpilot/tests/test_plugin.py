@@ -83,6 +83,7 @@ class PluginTests(unittest.TestCase):
                 "compare-fixture-threads",
                 "test-fixture-main",
                 "test-memory-fixtures",
+                "test-scheduling-fixtures",
                 "test-lease-fixtures",
                 "compare-sqlite-counters",
                 "measure-workspace-cpu",

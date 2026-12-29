@@ -1002,10 +1002,64 @@ fn retry_immediate<T>(
     connection: &rusqlite::Connection,
     stall_timeout: Duration,
     max_wait: Duration,
-    mut observe_commits: impl FnMut() -> Option<i64>,
-    mut on_busy: impl FnMut(),
+    observe_commits: impl FnMut() -> Option<i64>,
+    on_busy: impl FnMut(),
     operation: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
+    let acquired = acquire_immediate(
+        connection,
+        stall_timeout,
+        max_wait,
+        observe_commits,
+        on_busy,
+    )?;
+    let witness = WitnessScope::enter(connection);
+    let result = operation(&acquired.tx)?;
+    witness.flush(&acquired.tx)?;
+    drop(witness);
+    acquired.commit()?;
+    Ok(result)
+}
+
+// 取鎖、重試和提交與寫入結果的型別無關，所有寫入操作共用同一份程式碼。
+struct ImmediateTransaction<'a> {
+    tx: Transaction<'a>,
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    timing: Option<(Instant, Instant, u64)>,
+}
+
+impl ImmediateTransaction<'_> {
+    fn commit(self) -> Result<(), StoreError> {
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        let commit = self
+            .timing
+            .map(|(started, held, busy)| (started, held, busy, Instant::now()));
+        self.tx.commit()?;
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        if let Some((started, held, busy, committing)) = commit {
+            let ended = Instant::now();
+            TX_TIMINGS.with_borrow_mut(|rows| {
+                rows.as_mut().unwrap().push([
+                    (held - started).as_nanos(),
+                    (committing - held).as_nanos(),
+                    (ended - committing).as_nanos(),
+                    u128::from(busy),
+                ])
+            });
+        }
+        trace_tx(|trace| trace.commits += 1);
+        Ok(())
+    }
+}
+
+#[inline(never)]
+fn acquire_immediate(
+    connection: &rusqlite::Connection,
+    stall_timeout: Duration,
+    max_wait: Duration,
+    mut observe_commits: impl FnMut() -> Option<i64>,
+    mut on_busy: impl FnMut(),
+) -> Result<ImmediateTransaction<'_>, StoreError> {
     let configured_timeout_ms: i64 =
         connection.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
     let configured_timeout = Duration::from_millis(configured_timeout_ms.max(0) as u64);
@@ -1061,27 +1115,11 @@ fn retry_immediate<T>(
                 });
                 connection.busy_timeout(configured_timeout)?;
                 trace_tx(|trace| trace.begins += 1);
-                let witness = WitnessScope::enter(connection);
-                let result = operation(&tx)?;
-                witness.flush(&tx)?;
-                drop(witness);
-                #[cfg(all(feature = "test-support", debug_assertions))]
-                let commit = acquired.map(|(held, busy)| (held, busy, Instant::now()));
-                tx.commit()?;
-                #[cfg(all(feature = "test-support", debug_assertions))]
-                if let Some((held, busy, committing)) = commit {
-                    let ended = Instant::now();
-                    TX_TIMINGS.with_borrow_mut(|rows| {
-                        rows.as_mut().unwrap().push([
-                            (held - started).as_nanos(),
-                            (committing - held).as_nanos(),
-                            (ended - committing).as_nanos(),
-                            u128::from(busy),
-                        ])
-                    });
-                }
-                trace_tx(|trace| trace.commits += 1);
-                return Ok(result);
+                return Ok(ImmediateTransaction {
+                    tx,
+                    #[cfg(all(feature = "test-support", debug_assertions))]
+                    timing: acquired.map(|(held, busy)| (started, held, busy)),
+                });
             }
             Err(error) if is_busy_or_locked(&error) => {
                 // 其他連線仍在提交代表佇列在前進：停滯期限順延；總上限 hard_deadline 不受影響。

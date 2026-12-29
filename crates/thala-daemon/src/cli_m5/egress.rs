@@ -333,33 +333,40 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     connection.flush_prepared_statement_cache();
     let _ = connection.execute_batch("PRAGMA shrink_memory");
     // 先寫判定，已記錄且未變者不重寫（冪等）。
-    let mut fresh = Vec::new();
-    for (v, prior) in report.jobs.iter_mut().zip(&history.jobs) {
-        v.egress_suspect |= prior.status.suspect();
-        if prior.latest_matching_suspect != Some(v.egress_suspect) {
-            fresh.push(record(
-                &report.session,
-                Some(&v.job),
-                v.egress_suspect,
-                &v.verdict,
-                recorded_unix,
-            ));
-        }
+    for (job, prior) in report.jobs.iter_mut().zip(&history.jobs) {
+        job.egress_suspect |= prior.status.suspect();
     }
-    for (verdict, &known) in report.container.iter().zip(&history.known) {
-        if !known {
-            fresh.push(record(
-                &report.session,
-                None,
-                suspicious(verdict),
-                verdict,
-                recorded_unix,
-            ));
-        }
+    let jobs = report
+        .jobs
+        .iter()
+        .zip(&history.jobs)
+        .filter(|(job, prior)| prior.latest_matching_suspect != Some(job.egress_suspect));
+    let container = report
+        .container
+        .iter()
+        .zip(&history.known)
+        .filter(|(_, known)| !**known);
+    // 先數實際要寫的列。剛多一筆就倍增容量會讓寫入期間保留整批額外空間。
+    let mut fresh = Vec::with_capacity(jobs.clone().count() + container.clone().count());
+    for (job, _) in jobs {
+        fresh.push(record(
+            &report.session,
+            Some(&job.job),
+            job.egress_suspect,
+            &job.verdict,
+            recorded_unix,
+        ));
+    }
+    for (verdict, _) in container {
+        fresh.push(record(
+            &report.session,
+            None,
+            suspicious(verdict),
+            verdict,
+            recorded_unix,
+        ));
     }
     if !fresh.is_empty() {
-        // 剛超過容量時陣列最多空一半。開第二條連線前先退回用不到的空間。
-        fresh.shrink_to_fit();
         let writer = thala_store::connection::open_checked(
             Path::new(&config.paths.state_db),
             &crate::cli::current_schema_range(),

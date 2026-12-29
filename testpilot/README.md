@@ -177,6 +177,7 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 | 案例 | 驗收內容 |
 | --- | --- |
 | `check-host`、`check-windows-gnu` | 主機與 Windows GNU 跨平台編譯 |
+| `test-regressions-fault-gate`、`test-regressions-rc` | 經由 Rust 的回歸入口分別執行故障 gate 和 RC 的完整離線測試，保存各類別的 unittest 輸出與總耗時 |
 | `test-python-home`、`test-linux-workflow` | HOME 隔離與 workflow 的失敗處理 |
 | `test-agent-unpin`、`test-native-arch`、`test-monitor-consumer` | 各自重跑 repo 的回歸程式 |
 | `test-build-identity` | 在暫存副本檢查正例，另驗證三種錯誤都會被攔下 |

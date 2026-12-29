@@ -173,6 +173,29 @@ def test_regression_workers_keep_serial_mode_and_follow_cpu_affinity(monkeypatch
     assert run_regressions.worker_count() == 1
 
 
+def test_scenario_groups_start_early_without_consuming_cases():
+    import unittest
+    from scripts import run_regressions
+
+    class Scenarios(unittest.TestCase):
+        SCENARIOS = ("a", "b", "c")
+
+        def test_loop(self):
+            pass
+
+    class Simple(unittest.TestCase):
+        def test_a(self):
+            pass
+
+        def test_b(self):
+            pass
+
+    groups = [unittest.defaultTestLoader.loadTestsFromTestCase(t) for t in (Simple, Scenarios)]
+    original = [list(group) for group in groups]
+    assert sorted(groups, key=run_regressions.group_cost, reverse=True) == groups[::-1]
+    assert [list(group) for group in groups] == original
+
+
 def test_regression_classes_keep_all_cases_and_failures(tmp_path):
     script = tmp_path / "example.py"
     script.write_text("""

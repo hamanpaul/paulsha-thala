@@ -46,6 +46,8 @@ class PluginTests(unittest.TestCase):
                 "gate-all",
                 "gate-test",
                 "test-workspace",
+                "test-regressions-fault-gate",
+                "test-regressions-rc",
                 "test-github-backoff",
                 "test-github-backoff-deadline",
                 "test-github-backoff-wall",

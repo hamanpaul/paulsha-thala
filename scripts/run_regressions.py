@@ -17,6 +17,12 @@ def worker_count():
     return min(8, cpus // 2) if cpus >= 8 else 1
 
 
+def group_cost(part):
+    # 只影響啟動順序，類別、方法與 subTest 仍由原腳本完整執行。
+    scenarios = getattr(type(next(iter(part))), "SCENARIOS", ())
+    return part.countTestCases() * max(1, len(scenarios))
+
+
 def main(script):
     command = [sys.executable, "-I", script]
     workers = worker_count()
@@ -31,7 +37,10 @@ def main(script):
     suite = unittest.defaultTestLoader.loadTestsFromModule(module)
     if not suite.countTestCases():
         return 5  # 與 unittest.main 一致，零案例不可通過。
-    classes = sorted(suite, key=lambda part: part.countTestCases(), reverse=True)
+    # 例如 lost_jobs 的幾個方法會各自跑完整的注入情境，單看方法數會把這一組排到最後。
+    classes = sorted(
+        (part for part in suite if part.countTestCases()), key=group_cost, reverse=True
+    )
 
     def run(part):
         names = [case.id().removeprefix(module.__name__ + ".") for case in part]
@@ -44,7 +53,7 @@ def main(script):
 
     failed = False
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for result in pool.map(run, (part for part in classes if part.countTestCases())):
+        for result in pool.map(run, classes):
             sys.stderr.buffer.write(result.stdout)
             if result.returncode:
                 failed = True

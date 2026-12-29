@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import statistics
 import time
@@ -73,13 +74,15 @@ def options(run: Run, name: str) -> tuple[str, ...]:
         return OPTIONS[name]
     # 使用工具鏈自帶的 ld.lld，避免安裝系統 linker，並只在這份建置啟用。
     flags = []
+    if name == "relr":
+        flags.append("-Clink-arg=-Wl,-z,pack-relative-relocs")
     if name in ("outline", "outline-ir"):
         flags.append("-Cllvm-args=-enable-machine-outliner=always")
         if name == "outline-ir":
             flags.append("-Cllvm-args=-ir-outliner")
     if name in ("merge", "merge-lld", "merge-safe"):
         flags.append("-Cllvm-args=-enable-merge-functions")
-    if name in ("lld", "safe", "merge-lld", "merge-safe"):
+    if name in ("lld", "relr", "safe", "merge-lld", "merge-safe"):
         lib = Path(run.run("rustc", "--print", "target-libdir").text().strip())
         tools = lib.parent / "bin" / "gcc-ld"
         check(os.access(tools / "ld.lld", os.X_OK), "需要工具鏈的 ld.lld")
@@ -88,6 +91,37 @@ def options(run: Run, name: str) -> tuple[str, ...]:
             flags.append("-Clink-arg=-Wl,--icf=safe")
     check(bool(flags), "未知的建置設定")
     return ("build.rustflags=" + json.dumps(flags, ensure_ascii=False),)
+
+
+def loader_info(output: str) -> dict:
+    """取 readelf 的載入器、相依庫、版本需求與相對重定位表。"""
+    interp = re.findall(r"Requesting program interpreter: ([^\]]+)\]", output)
+    needed = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", output)
+    versions = {}
+    remaining = 0
+    for line in output.splitlines():
+        if file := re.search(r"\bFile: (\S+)\s+Cnt: (\d+)", line):
+            check(remaining == 0, "前一個相依庫的版本需求不完整")
+            library = file[1]
+            check(
+                library in needed and library not in versions, "無法配對 ELF 版本需求"
+            )
+            versions[library] = []
+            remaining = int(file[2])
+        elif version := re.search(r"\bName: (\S+)\s+Flags:", line):
+            check(remaining > 0, "相依庫的版本需求超過宣告數量")
+            versions[library].append(version[1])
+            remaining -= 1
+    check(
+        len(interp) == 1 and needed and versions and remaining == 0,
+        "ELF 載入資訊不完整",
+    )
+    return {
+        "interpreter": interp[0],
+        "needed": needed,
+        "versions": {k: sorted(v) for k, v in versions.items()},
+        "relr": "(RELR)" in output,
+    }
 
 
 def profiles(run: Run, first: str, second: str) -> dict:
@@ -101,6 +135,7 @@ def profiles(run: Run, first: str, second: str) -> dict:
     timer = build_meter(run)
     envs = {}
     builds = {}
+    loaders = {}
     for name in labels:
         ctx = Run(run.root, run.work / name, run.out / name, run.end - time.monotonic())
         target = ctx.target / "testpilot-profiles" / name
@@ -108,9 +143,27 @@ def profiles(run: Run, first: str, second: str) -> dict:
             ctx, *BINS, env={"CARGO_TARGET_DIR": str(target)}, settings=settings[name]
         )
         builds[name] = inspect_bins(ctx, "native", binaries=tools)
+        if "relr" in labels:
+            loaders[name] = {
+                key: loader_info(
+                    ctx.run("readelf", "-W", "-l", "-d", "-V", path).text()
+                )
+                for key, path in tools.items()
+            }
+            if name == "relr":
+                check(
+                    all(info["relr"] for info in loaders[name].values()), "未啟用 RELR"
+                )
         if name != labels[0]:
             paired(ctx, {}, builds[labels[0]], builds[name])
         envs[name] = (ctx, tools["thala"])
+    extra = {}
+    if loaders:
+        extra["loader_changes"] = {
+            name: [tool for tool in BINS if info[tool] != loaders[labels[0]][tool]]
+            for name, info in loaders.items()
+        }
+        (run.out / "loaders.json").write_text(json.dumps(loaders, indent=2) + "\n")
     seed = example(run)
     rows = []
     summary = {}
@@ -179,6 +232,7 @@ def profiles(run: Run, first: str, second: str) -> dict:
         "files": sum(item["count"] for item in builds.values()),
         "samples": len(rows),
         "median": summary,
+        **extra,
         "bytes": {name: result["total_bytes"] for name, result in builds.items()},
     }
 

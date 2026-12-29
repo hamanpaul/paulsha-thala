@@ -130,6 +130,76 @@ def exchange(root: Path, query: bytes):
         return first, more, elapsed
 
 
+def percentiles(samples: list[int]) -> dict:
+    check(len(samples) == 100 and min(samples) > 0, "每輪必須有 100 筆正的耗時")
+    ordered = sorted(samples)
+    return {f"p{k}_ns": ordered[k - 1] for k in (50, 95, 99)}
+
+
+def status_latency(run: Run) -> dict:
+    """每條連線依序送兩筆相同請求，分開計時。原有的 403 壓力測試仍逐筆重連。"""
+    tool = compile_probe(run, "monitor")
+    query = request("status", claim=None)
+    records = []
+    for models in (0, 8):
+        with tempfile.TemporaryDirectory(dir=run.work) as directory:
+            root = Path(directory)
+            if models:
+                agents(run, tool, root, models, 8, "plain", 1)
+            else:
+                run.run(tool, "empty", root)
+            with server(run, tool, root) as pid:
+                expected = None
+                for batch in range(4):
+                    samples = {"new": [], "same": []}
+                    for _ in range(100):
+                        start = time.perf_counter_ns()
+                        with client(root) as sock, sock.makefile("rb") as reader:
+                            for mode in ("new", "same"):
+                                if mode == "same":
+                                    start = time.perf_counter_ns()
+                                sock.sendall(query)
+                                reply = reader.readline(LIMIT + 1)
+                                samples[mode].append(time.perf_counter_ns() - start)
+                                check(
+                                    reply.endswith(b"\n") and len(reply) <= LIMIT,
+                                    "狀態回覆不完整",
+                                )
+                                if expected is None:
+                                    status = json.loads(reply)["status"]
+                                    check(
+                                        not status["degraded"]
+                                        and status["claims"] == [],
+                                        "非預期的狀態",
+                                    )
+                                    check(
+                                        len(status["runtime"]["agents"]) == models,
+                                        "探索模型數不符",
+                                    )
+                                    expected = reply
+                                check(reply == expected, "相同資料的狀態回覆有異")
+                    records.append(
+                        {
+                            "models": models,
+                            "round": batch + 1,
+                            "sha256": hashlib.sha256(expected).hexdigest(),
+                            "memory": memory(pid),
+                            "samples_ns": samples,
+                            **{
+                                key: percentiles(values)
+                                for key, values in samples.items()
+                            },
+                        }
+                    )
+    (run.out / "latency.json").write_text(json.dumps(records, indent=2) + "\n")
+    return {
+        "rounds": len(records),
+        "connections": sum(len(r["samples_ns"]["new"]) for r in records),
+        "replies": sum(len(v) for r in records for v in r["samples_ns"].values()),
+        "p95_ns": {key: [r[key]["p95_ns"] for r in records] for key in ("new", "same")},
+    }
+
+
 def agents(
     run: Run, tool: Path, root: Path, count: int, width: int, mode: str, version: int
 ):

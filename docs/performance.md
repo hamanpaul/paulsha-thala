@@ -182,6 +182,10 @@ Linux ARM64 上的 `sha2` 由共用的 domain 啟用原有的 `asm` 功能，函
 
 父 claim 與未結案的子 claim 在同一筆交易內依序使用已讀取的訂閱。父端若採用 runtime 的驗證、排序與時效規則，第一個未結案的子 claim 會依儲存的觀測順序載入訂閱。下一筆交易會重新讀取，仍會看到新增與隔離的 snapshot。以 `cargo test -p thala-store --test m5_store_api child_outputs_keep_parent_subscriptions` 驗證同序號與重新讀取的情況。
 
+## 監控連線延遲
+
+`measure-monitor-p95` 使用正式 Unix socket 監控服務。每條連線先量測建立連線、發出請求到讀完首行的總時間，再從送出第二筆相同請求量到讀完回覆。兩次計時都不含比對回覆所花的時間。每輪取 100 筆排序後的第 95 筆，原始耗時與百分位數保存在 `latency.json`。這項診斷使用固定的測試資料。GitHub 403 整合測試仍逐筆重新連線，以當下的 daemon 和 Core 狀態量測。
+
 ## 監控查詢
 
 doctor 與 witness 依序解碼每筆介入紀錄，只保留本次需要的鍵和條目。doctor 先從 worktree 摘要收集 job，遇到第一個有效的 worktree 偵測鍵才建立索引。同一 job 的不同 attempt 分開處理。介入紀錄任一欄解碼失敗時，捨棄這次從介入紀錄取得的整批 job，仍顯示來自摘要的項目。Unix 將報告逐段寫入同目錄的私有暫存檔，避免再配置完整 JSON。檔案同步、擁有者、0640 權限、改名與目錄同步維持原順序。

@@ -4,7 +4,7 @@ import subprocess
 import unittest
 
 from thala_testpilot.build import PROBES
-from thala_testpilot.monitor import LIMIT, request, wire_inputs
+from thala_testpilot.monitor import LIMIT, percentiles, request, wire_inputs
 from thala_testpilot.timings import LEDGERS, WAITS, record
 
 
@@ -106,6 +106,18 @@ class ExtendedTests(unittest.TestCase):
         self.assertEqual(len(targets), 13)
         for line in (PROBES / "x86-packages.sha256").read_text().splitlines():
             self.assertRegex(line, r"^[a-f0-9]{64}  [^/ ]+_amd64\.deb$")
+
+    def test_monitor_latency_uses_same_rank_as_403(self):
+        from thala_testpilot.process import CheckFailed
+
+        samples = list(range(100, 0, -1))
+        self.assertEqual(
+            percentiles(samples), {"p50_ns": 50, "p95_ns": 95, "p99_ns": 99}
+        )
+        self.assertEqual(samples[0], 100)
+        for truncated in (samples[:99], [0] + samples[:99], samples + [101]):
+            with self.assertRaises(CheckFailed):
+                percentiles(truncated)
 
     def test_wire_inputs_include_exact_boundaries(self):
         cases = dict(wire_inputs())

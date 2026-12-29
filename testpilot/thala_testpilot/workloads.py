@@ -21,7 +21,14 @@ from .gate_findings import gate_findings, gate_streams
 from .inventory import inventory, summary
 from .measure import egress, measure, snapshot
 from .models import model_queries
-from .monitor import connection_memory, events, monitor_input, status, subscriptions
+from .monitor import (
+    connection_memory,
+    events,
+    monitor_input,
+    status,
+    status_latency,
+    subscriptions,
+)
 from .process import Run, check
 from .profiles import profiles, test_profiles
 from .randomized import randomized
@@ -153,6 +160,7 @@ actions = {
     "linux-x86": x86_linux,
     "locked-install": locked_install,
     "monitor-input": monitor_input,
+    "monitor-latency": status_latency,
     "table-rows": tables,
     "prepare-arm": prepare_arm,
     "network": network,

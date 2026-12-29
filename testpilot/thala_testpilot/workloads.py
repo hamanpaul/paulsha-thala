@@ -18,7 +18,7 @@ from .evidence import evidence
 from .files import files, forge_log, skill_directory
 from .footprint import memory
 from .gate_findings import gate_findings, gate_streams
-from .inventory import daemon_lib, inventory, summary
+from .inventory import daemon_lib, inventory, summary, workspace_cpu
 from .measure import egress, measure, snapshot
 from .models import model_queries
 from .monitor import (
@@ -104,6 +104,7 @@ actions = {
     "model-queries": model_queries,
     "report": report,
     "daemon-lib": daemon_lib,
+    "workspace-cpu": workspace_cpu,
     "workspace-inventory": lambda run: inventory(run)[1],
     "report-inputs": report_inputs,
     "daemon-pair": daemon_pair,

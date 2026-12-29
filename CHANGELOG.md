@@ -10,6 +10,7 @@
 
 - Core 取消檢查只保留未收取 job 的 claim 識別碼，保留完整的歷史驗證和跨 claim 錯誤順序。
 - TestPilot 單獨執行 daemon 函式庫測試和逐項計時前，會先以 Cargo 的 test 設定建置同一候選版本的 thala-fake-harness。WP4a2 共用這個建置步驟。
+- TestPilot 可量測每個測試執行檔的 CPU、耗時與峰值記憶體，核對完整 gate 的執行次數及清單。
 - TestPilot 可逐筆記錄單執行緒 daemon 函式庫測試的完成間隔，保留原始輸出並核對通過與忽略數。
 - 單獨執行已知的 root 測試清單時，TestPilot 只建置對應的 Cargo 目標。目錄權限驗證仍探索全部目標。
 - Linux 上的新建測試 repo 合併寫入四個本地 Git 設定，TestPilot 與逐項設定的結果核對。

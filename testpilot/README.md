@@ -29,6 +29,7 @@ out="$PWD/target/testpilot"
 | skill 目錄、TEMP 稽核觸發器及預備陳述式 | `compare-skill-directory`、`probe-fixture-triggers`、`measure-statement-inventory` |
 | Cargo 原始測試流程 | `test-workspace`、`test-workspace-all`、`test-daemon-support` |
 | Linux 派送延遲與暫存目錄 | `measure-jpv8-io`、`measure-jpv8-tmpfs`、`test-workspace-tmpfs` |
+| 安裝時舊環境仍在寫入的程序、鎖與服務 | `test-install-lock-writers` |
 | WP14b 建置識別、Core 重啟、provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8`、`test-core-restart` |
 | GitHub 限流、重試與監控 | `test-github-backoff` |
 | 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall` |
@@ -304,6 +305,8 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 - `measure-statement-inventory` 使用與 `compare-dispatch-cache` 相同的六種容量與測試資料。在派送及重讀結束時計算每條 SQLite 預備陳述式的用量，與整條連線的用量核對。`statements.json` 保存查詢、位元組數、p50、p99 與結果摘要。
 
 ## 核對預設忽略的測試
+
+使用 `measure-workspace-cpu` 找出耗用 CPU 最多的測試執行檔。它以 GNU time 作為 Cargo 的本機 runner，進入各測試前移除該 runner，讓內部啟動的 Cargo 沿用原設定。照常執行測試 gate，核對每次啟動的檔名、次數和各目標的測試及忽略清單。`executables.json` 依使用者與系統 CPU 時間合計排序，時間單位為秒，峰值 RSS 單位為 KiB。不同目標同時執行，實際時間和峰值不可相加。文件測試仍須通過，沒有獨立的 runner 計時。即使 gate 失敗也保留已有的 `executables.time` 原始紀錄。此案例用於診斷，正式總耗時使用未加計時程序的 gate。
 
 `test-workspace-inventory` 在候選版執行完整測試 gate，保存實際執行目標與 `--ignored --list` 的清單。也可用 `compare-test-inventory` 的候選版清單。用同一候選版和相同的外掛 wheel 收集下列結果，把各次執行所用的 `--root` 以冒號連接成 `THALA_TESTPILOT_REPORTS`。
 

@@ -447,7 +447,9 @@ impl SessionHistory {
 
 fn release_read_cache(connection: &rusqlite::Connection) {
     connection.flush_prepared_statement_cache();
-    let _ = connection.execute_batch("PRAGMA shrink_memory");
+    // 這條專用唯讀連線已結束最後一筆交易。RESET 會維持 schema 寫入關閉，
+    // 並丟棄本連線已解析的 schema。保留 SQLite 連線和維護鎖原本的關閉時機。
+    let _ = connection.execute_batch("PRAGMA writable_schema=RESET; PRAGMA shrink_memory");
 }
 
 /// R84：把本次判定、各 job 的歷史 suspect 與容器層歷史判定分成揭露與擋出關兩類，與定稿鎖 (t) 同一規則。

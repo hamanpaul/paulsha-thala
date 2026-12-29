@@ -8,6 +8,7 @@
 
 ### Changed
 
+- 安裝時遇到跨頁的 Linux 鎖清單，即使連續兩次都找不到持有者也再次核對，避免其他程序同時釋放鎖而漏列。
 - Core 取消檢查只保留未收取 job 的 claim 識別碼，保留完整的歷史驗證和跨 claim 錯誤順序。
 - TestPilot 單獨執行 daemon 函式庫測試和逐項計時前，會先以 Cargo 的 test 設定建置同一候選版本的 thala-fake-harness。WP4a2 共用這個建置步驟。
 - TestPilot 可量測每個測試執行檔的 CPU、耗時與峰值記憶體，核對完整 gate 的執行次數及清單。

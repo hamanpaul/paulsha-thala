@@ -40,7 +40,7 @@ out="$PWD/target/testpilot"
 | 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall`、`measure-github-backoff` |
 | 外連取樣、socket 歸屬、時窗和 CLI 判定 | `test-trial-sampler` |
 | daemon 限流、判斷、取樣與暫存資料庫隔離（Linux） | `test-daemon-fixtures`、`test-daemon-seeds` |
-| daemon 函式庫全套與安裝跨程序觀察 | `test-daemon-lib`、`measure-daemon-intervals`、`measure-daemon-memory`、`test-installer-process`、`test-installer-process-clock`、`test-installer-pid` |
+| daemon 函式庫全套與安裝跨程序觀察 | `test-daemon-lib`、`measure-daemon-intervals`、`measure-daemon-memory`、`test-installer-process`、`test-installer-process-clock`、`test-installer-probes`、`test-installer-pid` |
 | WP14d r3 還原、符號連結與繼承輸出管線的子程序截止時間 | `test-wp14d-r3` |
 | WP14d r4 升級、回退及失敗時的第一行結論與復原狀態 | `test-wp14d-r4` |
 | 關機未確認時拒絕移除，核對 30 秒期限內的探測及系統時間 | `test-shutdown-clock`、`test-shutdown-wall` |
@@ -331,6 +331,7 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 - `test-historical-assertions` 執行既有的 `m5_chd12`，檢查 M1 至 M4 測試與變更清單。需要完整的 Git 歷史。
 - `compare-skill-directory` 從兩版的 skill 掃描程式擷取讀取和排序邏輯。核對不存在的目錄、0 至 16,384 筆的路徑順序、非 UTF-8 名稱及兩種 Unicode 組字方式。暖機後各跑 15 輪，共 150 筆。
 - `test-fixture-main` 核對記憶體副本的 schema、併發開啟與寫入隔離、稽核，以及比對 JSON 與 SQLite 的測試。
+- `test-installer-probes` 在獨立暫存目錄複製候選版，先跑第 25 秒重啟、完整 30 秒和最後一次探測。另把觀察窗改短為 29 秒、略過最後一次探測，各自確認失敗的測試名稱、通過數和退出碼。測試結束即刪除該目錄。
 - `test-daemon-services` 在 Linux 執行 daemon 的 GitHub、容器、操作紀錄與試營運準備測試。各項自行開啟資料庫，原有的空白或損壞資料庫情境仍使用各自的初始狀態。
 - `test-facts-fixtures` 執行 store 組裝 facts、runtime 觀測及寫入交易的三個完整測試目標。每次取得獨立的記憶體連線，保留資料損壞、交易回滾和多連線的檢查。
 - `test-scheduling-fixtures` 分開核對 store 與 daemon 的同名並行派工測試。含調度策略與授權還原，store 50 項、daemon 9 項，另有 1 項維持原有忽略設定。

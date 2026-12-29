@@ -33,6 +33,7 @@ out="$PWD/target/testpilot"
 | 唯讀連線開啟、首次讀取、獨占鎖和損壞檔案 | `probe-readonly-open` |
 | 安裝時舊環境仍在寫入的程序、鎖與服務 | `test-install-lock-writers` |
 | K6 收取中斷與重啟，核對交易與工作目錄 | `test-harvest-recovery` |
+| 週期探索、登入狀態、停滯與錯誤紀錄 | `test-periodic-discovery` |
 | WP14b 建置識別、Core 重啟、provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8`、`test-core-restart` |
 | GitHub 限流、重試與監控 | `test-github-backoff` |
 | 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall`、`measure-github-backoff` |

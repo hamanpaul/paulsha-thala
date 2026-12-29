@@ -30,7 +30,11 @@ def test_executables(run: Run, *names: str) -> dict[str, Path]:
         "thala-daemon",
         "--features",
         "test-support",
-        *(arg for name in names for arg in ("--test", name)),
+        *(
+            arg
+            for name in names
+            for arg in (("--lib",) if name == "thala_daemon" else ("--test", name))
+        ),
         "--no-run",
         "--message-format=json-render-diagnostics",
     )
@@ -108,16 +112,19 @@ def ci_root(run: Run, base: list, image: str, tests: dict) -> dict:
     return {**result.metrics(), "passed": int(counts[0])}
 
 
-def selections(run: Run, tests: dict, mode: str) -> list[tuple[Path, str]]:
+def selections(run: Run, mode: str) -> list[tuple[Path, str]]:
     script = (run.root / "docker/tests/m5-rc-root.sh").read_text()
     rows = re.search(r"^container_rows=\((.*?)^\)", script, re.MULTILINE | re.DOTALL)
     check(rows is not None, "缺少容器 root 清單")
     rc = set(re.findall(r"'(\w+)\|(\w+)\|", rows[1]))
-    targets = {
-        "layout": tests.keys() - set(CI),
-        "rc": {name for name, _ in rc},
-        "more": MORE,
-    }[mode]
+    # layout 要找出所有專案裡重名的權限案例，仍由 Cargo 列出全部目標。
+    if mode == "layout":
+        tests = test_executables(run)
+        targets = tests.keys() - set(CI)
+    else:
+        targets = {name for name, _ in rc} if mode == "rc" else MORE
+        check(targets, "root 測試目標為空")
+        tests = test_executables(run, *sorted(targets))
     selected = []
     for name in sorted(targets):
         tests_list = run.run(tests[name], "--ignored", "--list").text().splitlines()
@@ -144,7 +151,6 @@ def root_suite(run: Run, mode: str) -> dict:
     check(mode in {"ci", "layout", "rc", "more"}, "不支援的 root 測試")
     flavor = "ci-release" if mode == "rc" else "ci-test"
     image = images(run, flavor)[key(flavor)]
-    tests = test_executables(run)
     base = [
         "docker",
         "run",
@@ -163,8 +169,8 @@ def root_suite(run: Run, mode: str) -> dict:
         f"CARGO_TARGET_DIR={run.target}",
     ]
     if mode == "ci":
-        return ci_root(run, base, image, tests)
-    items = selections(run, tests, mode)
+        return ci_root(run, base, image, test_executables(run, *CI, "thala_daemon"))
+    items = selections(run, mode)
     base.extend(
         (
             "--read-only",

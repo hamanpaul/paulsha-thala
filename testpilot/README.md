@@ -201,7 +201,7 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 - 依 Git 來源樹產生三個本機標籤。已有同一標籤時，驗證來源、類型與七個檔案並回報 `built: false`。首次建置 prod 時也驗證替換安裝程式的來源與 SHA-256。映像會保留供後續測試使用。
 - 可以用 `THALA_IMAGE_CI_RELEASE`、`THALA_IMAGE_CI_TEST`、`THALA_IMAGE_PROD` 指定既有映像。來源樹或類型不符會失敗。`docker-images` 比對 prod 和 ci-release 的七個檔案，並以 `--include-ignored` 執行兩個容器測試目標。
 - `docker-wp4a1`、`docker-wp8`、`docker-wp9`、`docker-wp14`、`docker-wp14b` 和 `docker-wp14c` 沿用原本的驗收腳本和結束碼。WP14 的磁碟門檻不變。WP14c 只測無憑證的處理，核對六項延後、沒有送出 job、清理與輸出掃描成功。延後的登入案例不算通過。
-- root 案例使用暫存容器和唯讀掛載，網路關閉。從這次 Cargo 的 JSON 取得測試檔。`root-ci` 取用 workflow 裡列舉和執行測試的同一段腳本。`root-layout` 逐一執行其他目標的 worktree 權限測試。`root-rc` 從發版腳本讀取容器清單。`root-more` 補跑 core、monitor、權限和發版的額外案例。失敗時 `logs` 指向該批的完整輸出。
+- root 案例使用暫存容器和唯讀掛載，網路關閉。從這次 Cargo 的 JSON 取得測試檔。單獨跑 CI、RC 或其他已知目標時，只建置對應的函式庫測試和整合測試。layout 仍探索所有目標，以保留重名和新加入的權限案例。`root-ci` 取用 workflow 裡列舉和執行測試的同一段腳本。`root-layout` 逐一執行其他目標的 worktree 權限測試。`root-rc` 從發版腳本讀取容器清單。`root-more` 補跑 core、monitor、權限和發版的額外案例。失敗時 `logs` 指向該批的完整輸出。
 
 ## 重播帳本、監控輸入與子程序
 

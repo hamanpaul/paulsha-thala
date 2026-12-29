@@ -9,6 +9,42 @@ from thala_testpilot.timings import LEDGERS, WAITS, record
 
 
 class ExtendedTests(unittest.TestCase):
+    def test_elf_loader_keeps_symbol_versions_per_library(self):
+        from thala_testpilot.process import CheckFailed
+        from thala_testpilot.profiles import loader_info
+
+        text = """
+      [Requesting program interpreter: /lib/ld.so]
+ 0x0001 (NEEDED) Shared library: [libc.so.6]
+ 0x0001 (NEEDED) Shared library: [libgcc_s.so.1]
+ 0x0024 (RELR) 0xa20
+ 0x0000: Version: 1 File: libgcc_s.so.1  Cnt: 1
+ 0x0010: Name: GCC_3.0 Flags: none Version: 7
+ 0x0020: Version: 1 File: libc.so.6  Cnt: 2
+ 0x0030: Name: GLIBC_ABI_DT_RELR Flags: none Version: 5
+ 0x0040: Name: GLIBC_2.34 Flags: none Version: 2
+"""
+        info = loader_info(text)
+        self.assertEqual(info["interpreter"], "/lib/ld.so")
+        self.assertEqual(info["needed"], ["libc.so.6", "libgcc_s.so.1"])
+        self.assertEqual(
+            info["versions"],
+            {
+                "libc.so.6": ["GLIBC_2.34", "GLIBC_ABI_DT_RELR"],
+                "libgcc_s.so.1": ["GCC_3.0"],
+            },
+        )
+        self.assertTrue(info["relr"])
+        self.assertFalse(loader_info(text.replace("(RELR)", "(RELA)"))["relr"])
+        for bad in (
+            text.replace("Cnt: 1", "Cnt: 2"),
+            text.replace("Cnt: 2", "Cnt: 1"),
+            text.replace("Cnt: 2", "Cnt: 3"),
+            text.replace("File: libc", "File: missing"),
+        ):
+            with self.assertRaises(CheckFailed):
+                loader_info(bad)
+
     def test_reservation_workloads_cover_holds_open_and_settled_queries(self):
         import sqlite3
         from contextlib import closing

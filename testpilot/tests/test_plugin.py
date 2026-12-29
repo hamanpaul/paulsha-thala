@@ -81,6 +81,7 @@ class PluginTests(unittest.TestCase):
                 "test-release-fixtures",
                 "test-fixture-cleanup",
                 "measure-build-storage",
+                "probe-build-device",
                 "test-daemon-lib",
                 "measure-daemon-intervals",
                 "measure-daemon-memory",
@@ -209,6 +210,43 @@ class PluginTests(unittest.TestCase):
                 run = Run(repo, work, work / "artifacts", 120)
                 result = run.run("cargo", "run", "--offline", "--quiet")
                 self.assertEqual(result.text().strip(), name)
+
+    def test_build_device_offline_and_emergency_read_only(self):
+        from thala_testpilot.workloads import device_status
+
+        disk = self.path / "disk"
+        device = disk / "device"
+        part = disk / "disk1"
+        device.mkdir(parents=True)
+        part.mkdir()
+        (part / "partition").write_text("1")
+        (part / "dev").write_text("8:17")
+        (part / "ro").write_text("0")
+        (device / "state").write_text("live")
+        (device / "ioerr_cnt").write_text("0x4")
+        fs = self.path / "ext4" / part.name
+        fs.mkdir(parents=True)
+        (fs / "errors_count").write_text("19")
+        mounts = "1 0 8:17 / / rw - ext4 /dev/disk1 rw"
+
+        def read(info):
+            return device_status(part, self.path / "ext4", info)
+
+        self.assertTrue(read(mounts)["ready"])
+        self.assertFalse(read(mounts.replace("8:17", "8:1"))["ready"])
+        self.assertFalse(read(mounts.replace(" / rw ", " / ro "))["ready"])
+        (part / "ro").write_text("1")
+        self.assertFalse(read(mounts)["ready"])
+        (part / "ro").write_text("0")
+        (device / "state").write_text("running")
+        self.assertTrue(read(mounts)["ready"])
+        fault = read(mounts + ",emergency_ro")
+        self.assertTrue(fault["emergency_ro"])
+        self.assertFalse(fault["ready"])
+        (device / "state").write_text("offline")
+        fault = read(mounts)
+        self.assertFalse(fault["ready"])
+        self.assertEqual((fault["io_errors"], fault["ext4_errors"]), (4, 19))
 
     def test_build_storage_checks_real_cargo_output_and_free_space(self):
         from thala_testpilot.process import CheckFailed

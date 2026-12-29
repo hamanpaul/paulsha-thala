@@ -21,11 +21,14 @@ out="$PWD/target/testpilot"
 
 預設沿用每份 checkout 的 `target`。指定外部 `THALA_TESTPILOT_TARGET` 或讓 `target` 指向共用目錄時，plugin 在該目錄下以 `testpilot-worktrees/<路徑摘要>` 分開各份 checkout 的 Cargo 產物。相同 checkout 仍可重用建置。基準版另依 commit 隔離。
 
+若磁碟疑似離線，先從正常的檔案系統執行 `--case probe-build-device`。預設檢查原始碼所在裝置，也可用 `THALA_TESTPILOT_STORAGE_DEVICE` 指定 Linux 裝置名稱，例如 `sdb` 或 `nvme0n1p2`。只讀 sysfs 和程序的掛載資訊，不開啟待查的資料區塊或在該掛載點試寫。適用於直接掛載的 SCSI 或 NVMe 磁碟及分割區。裝置離線、無可寫掛載、唯讀或 ext4 緊急唯讀保護都會使案例失敗。歷史錯誤計數另列，無法據此判定資料完整性。
+
 可先指定 `THALA_TESTPILOT_TARGET`，再執行 `--case measure-build-storage`。案例向 Cargo 核對實際建置目錄，在建置、案例工作與測試暫存目錄各開啟一份會自動清除的暫存檔，寫入後執行 `fsync` 並讀回比對。同步或讀取時的 I/O 錯誤會使本次檢查失敗。這項檢查只涵蓋當下的檔案操作。執行結果 `metrics.json` 的 `storage` 分別記錄根目錄（`root`）、原始碼（`repo`）、Cargo（`target`）、案例（`scratch`）和子程序暫存（`tmp`）的裝置編號、總位元組數及一般帳號可用位元組數。相同裝置的可用空間不可重複加總。外部 Cargo 目錄只影響建置。子程序使用 `/tmp` 以保留既有路徑與 Unix socket 長度限制，若需一起移到副碟，可在只對本次程序生效的掛載命名空間內將專用暫存目錄綁至 `/tmp`。
 
 | 要核對的項目 | 案例 |
 | --- | --- |
 | 建置、測試與暫存目錄所在裝置與可用空間 | `measure-build-storage` |
+| 唯讀檢查 Linux 裝置、可寫掛載和 ext4 緊急唯讀狀態 | `probe-build-device` |
 | 工作區 gate，含測試、Python、格式、依賴、Clippy、Windows GNU 編譯 | `gate-all` |
 | 工作區測試與 test-support | `gate-test` |
 | 歷史測試斷言和允許的變更清單 | `test-historical-assertions` |

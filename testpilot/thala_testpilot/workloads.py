@@ -109,6 +109,56 @@ def cargo(run: Run, subcommand: str, *args: str) -> dict:
     return summary(run.run("cargo", subcommand, *args, merge=True))
 
 
+def device_status(block: Path, ext4: Path, mounts: str) -> dict:
+    # 只讀 Linux 核心提供的資訊。裝置離線後，掛載列仍可能同時列出 rw 和 emergency_ro。
+    dev = (block / "dev").read_text().strip()
+    disk = block.parent if (block / "partition").exists() else block
+    device = disk / "device"
+    state = (device / "state").read_text().strip()
+    options = [
+        (fields[5].split(","), fields[-1].split(","))
+        for fields in map(str.split, mounts.splitlines())
+        if len(fields) >= 10 and fields[2] == dev
+    ]
+    emergency = any("emergency_ro" in fs for _, fs in options)
+    writable = any("rw" in mount and "rw" in fs for mount, fs in options)
+    read_only = int((block / "ro").read_text()) != 0
+
+    def counter(path):
+        return int(path.read_text().strip(), 0) if path.is_file() else None
+
+    return {
+        "device": block.name,
+        "state": state,
+        "io_errors": counter(device / "ioerr_cnt"),
+        "ext4_errors": counter(ext4 / block.name / "errors_count"),
+        "read_only": read_only,
+        "emergency_ro": emergency,
+        "mounted_rw": writable,
+        "ready": state in {"live", "running"}
+        and writable
+        and not (emergency or read_only),
+    }
+
+
+def build_device(run: Run) -> dict:
+    name = os.environ.get("THALA_TESTPILOT_STORAGE_DEVICE")
+    if name is None:
+        dev = run.root.stat().st_dev
+        block = Path(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}")
+    else:
+        check(
+            re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name) is not None,
+            "請指定 Linux 區塊裝置名稱",
+        )
+        block = Path("/sys/class/block") / name
+    return device_status(
+        block.resolve(strict=True),
+        Path("/sys/fs/ext4"),
+        Path("/proc/self/mountinfo").read_text(errors="replace"),
+    )
+
+
 def build_storage(run: Run) -> dict:
     # Cargo 的回報須與這份 checkout 的專屬目錄一致。禁止以另一份建置的結果充數。
     meta = run.run(
@@ -422,6 +472,7 @@ actions = {
     "gate": gate,
     "cargo": cargo,
     "build-storage": build_storage,
+    "build-device": build_device,
     "fixture-cleanup": fixture_cleanup,
     "forge-timing": forge_timing,
     "installer-probes": installer_probes,

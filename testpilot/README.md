@@ -34,6 +34,7 @@ out="$PWD/target/testpilot"
 | 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall` |
 | daemon 函式庫全套與安裝跨程序觀察 | `test-daemon-lib`、`test-installer-process` |
 | 替換安裝成功、續跑與退役紀錄，分別累計第 9 步等待和實際等待 | `test-installer-clock`、`test-installer-wall` |
+| 真實 SQLite 寫鎖、重試期限與解鎖後恢復 | `test-stall-deadline`、`test-stall-wall`、`test-trial-gate` |
 | 完整 release 測試，含自動還原的兩個連線入口與 30 秒實等 | `test-release-restore` |
 | 七個正式執行檔、ELF 各區段、CLI 和建置身分 | `release-native`、`release-x86-64` |
 | 七檔壓縮順序與逐檔還原 | `release-archive` |

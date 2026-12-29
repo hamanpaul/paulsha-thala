@@ -1,0 +1,23 @@
+id: test-trial-gate
+name: 核對完整的試跑 gate 測試
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_trial_gate
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1

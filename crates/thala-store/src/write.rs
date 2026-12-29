@@ -953,6 +953,29 @@ fn immediate_with_retry_timeout_and_busy_hook<T>(
     )
 }
 
+// 僅在這條測試執行緒的真實寫鎖競爭中推進停滯時鐘。SQLite 本身仍照常等鎖。
+#[cfg(feature = "test-support")]
+thread_local! {
+    static STALL_POLLS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn with_stalled_writer_clock_for_test<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            STALL_POLLS.set(None);
+        }
+    }
+    assert!(STALL_POLLS.get().is_none());
+    let _reset = Reset;
+    STALL_POLLS.set(Some(0));
+    let result = f();
+    assert_eq!(STALL_POLLS.get(), Some(2), "停滯期限前須再嘗試一次實際寫入");
+    result
+}
+
 /// Retry `BEGIN IMMEDIATE` until it succeeds or the wait ends. The stall deadline restarts whenever the
 /// observed commit version moves (another connection committed); `max_wait` caps the whole wait.
 fn retry_immediate<T>(
@@ -967,6 +990,22 @@ fn retry_immediate<T>(
         connection.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
     let configured_timeout = Duration::from_millis(configured_timeout_ms.max(0) as u64);
     let started = Instant::now();
+    #[cfg(feature = "test-support")]
+    let retry_now = |busy: bool| {
+        if let Some(polls) = STALL_POLLS.get() {
+            let polls = polls + u8::from(busy);
+            STALL_POLLS.set(Some(polls));
+            match polls {
+                0 => return started,
+                1 => return started + Duration::from_millis(119_999),
+                2 => return started + Duration::from_secs(120),
+                _ => panic!("已達 120 秒停滯期限，仍在重試"),
+            }
+        }
+        Instant::now()
+    };
+    #[cfg(not(feature = "test-support"))]
+    let retry_now = |_: bool| Instant::now();
     let hard_deadline = started + max_wait;
     let mut stall_deadline = started + stall_timeout;
     let mut observed = observe_commits();
@@ -974,7 +1013,7 @@ fn retry_immediate<T>(
 
     loop {
         let deadline = stall_deadline.min(hard_deadline);
-        let now = Instant::now();
+        let now = retry_now(false);
         if now >= deadline {
             if let Some(error) = last_busy.take() {
                 connection.busy_timeout(configured_timeout)?;
@@ -1006,7 +1045,7 @@ fn retry_immediate<T>(
                     stall_deadline = Instant::now() + stall_timeout;
                 }
                 let deadline = stall_deadline.min(hard_deadline);
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let remaining = deadline.saturating_duration_since(retry_now(true));
                 if remaining.is_zero() {
                     connection.busy_timeout(configured_timeout)?;
                     return Err(StoreError::Sqlite(error));
@@ -1064,6 +1103,21 @@ fn busy_retry_delay() -> Duration {
 mod immediate_retry_tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn stalled_writer_clock_is_local_and_resets_on_unwind() {
+        let result = std::panic::catch_unwind(|| {
+            with_stalled_writer_clock_for_test(|| {
+                assert_eq!(STALL_POLLS.get(), Some(0));
+                assert_eq!(thread::spawn(|| STALL_POLLS.get()).join().unwrap(), None);
+                panic!("模擬 tick 失敗");
+            });
+        });
+        let error = result.expect_err("測試的 panic 應照常傳出");
+        assert_eq!(error.downcast_ref::<&str>(), Some(&"模擬 tick 失敗"));
+        assert_eq!(STALL_POLLS.get(), None);
+    }
 
     #[test]
     fn immediate_returns_busy_when_lock_outlasts_injected_deadline() {

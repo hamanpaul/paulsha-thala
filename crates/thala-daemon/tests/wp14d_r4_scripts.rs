@@ -8,27 +8,30 @@ fn executable(path: &Path, source: &str) {
 }
 
 const DOCKER: &str = r#"#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-root=Path(os.environ['THALA_HOST_ROOT']); a=sys.argv[1:]
+import os, sys
+root=os.environ['THALA_HOST_ROOT']; a=sys.argv[1:]
 if a[0]=='inspect':
-    if '--format' not in a: sys.exit(0 if (root/a[-1]).exists() else 1)
+    if '--format' not in a: sys.exit(0 if os.path.exists(os.path.join(root, a[-1])) else 1)
     fmt=a[a.index('--format')+1]
     if 'installer-run' in fmt: print('r4-run')
     elif 'Health' in fmt: print('unhealthy' if os.environ.get('HEALTH_FAIL') else 'healthy')
-    elif 'Running' in fmt: print('false' if (root/'stopped').exists() else 'true')
+    elif 'Running' in fmt: print('false' if os.path.exists(os.path.join(root,'stopped')) else 'true')
     else: print('old:image')
 elif a[0]=='image':
     if 'thala.control-evidence' in ' '.join(a): print('m5-control-2'); sys.exit(0)
+    import json
     print(json.dumps({'org.opencontainers.image.revision':'ab'*20, 'thala.flavor':'prod',
         'thala.daemon-protocol':'1', 'thala.monitor-wire':'2', 'thala.schema-range':'5..=5'}))
 elif a[0]=='volume': print('r4-run')
-elif a[0]=='stop': (root/'stopped').touch()
-elif a[0]=='start':
-    if os.environ.get('START_FAIL'): sys.exit(1)
-    (root/'stopped').unlink(missing_ok=True)
-elif a[0]=='rm': (root/a[-1]).unlink(missing_ok=True)
-elif a[0]=='rename': (root/a[1]).rename(root/a[2])
+elif a[0] in ('stop', 'start', 'rm', 'rename'):
+    from pathlib import Path
+    base=Path(root)
+    if a[0]=='stop': (base/'stopped').touch()
+    elif a[0]=='start':
+        if os.environ.get('START_FAIL'): sys.exit(1)
+        (base/'stopped').unlink(missing_ok=True)
+    elif a[0]=='rm': (base/a[-1]).unlink(missing_ok=True)
+    elif a[0]=='rename': (base/a[1]).rename(base/a[2])
 elif a[0]=='exec':
     if os.environ['FAIL']=='backup': print('FAILED backup diagnostic'); sys.exit(4)
     print('OK backup diagnostic')
@@ -42,9 +45,8 @@ else: raise SystemExit('unexpected Docker call '+str(a))
 "#;
 const CTL: &str = r#"#!/usr/bin/env python3
 import os, sys
-from pathlib import Path
-root=Path(os.environ['THALA_HOST_ROOT']); a=sys.argv[1:]
-with open(root/'calls','a') as f: f.write(' '.join(a)+'\n')
+root=os.environ['THALA_HOST_ROOT']; a=sys.argv[1:]
+with open(os.path.join(root, 'calls'),'a') as f: f.write(' '.join(a)+'\n')
 key=a[0]
 if key=='health':
     # Host health is degraded (exit 2) whenever the Drain gate is closed.
@@ -58,7 +60,8 @@ if os.environ['FAIL']==key:
     print('FAILED inner diagnostic'); print('OK earlier child succeeded'); print('diagnostic-tail')
     sys.exit(int(os.environ['FAIL_RC']))
 if key=='volume-key': print('OK volume_set=r4-key state=complete'); sys.exit(0)
-if key=='up': (root/'thala-runtime').write_text('replacement')
+if key=='up':
+    with open(os.path.join(root, 'thala-runtime'), 'w') as f: f.write('replacement')
 if key=='drain': print('opened=true')
 print('OK inner succeeded'); print('diagnostic-tail')
 "#;

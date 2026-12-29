@@ -1,0 +1,26 @@
+id: test-wp14d-r4
+name: WP14d r4 核對升級、回退、失敗與拒絕時的第一行結論
+tools:
+- cargo
+- bash
+- python3
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - wp14d_r4_scripts
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+    passed: 7

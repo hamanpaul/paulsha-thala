@@ -1385,6 +1385,52 @@ fn runtime_schema_range() -> thala_domain::release::SchemaRangeRecord {
 }
 
 #[test]
+fn verified_quota_batches_recheck_ties_and_later_invalid_ids() {
+    use thala_store::connection::{open_path, open_read_only, StoreError};
+    use thala_store::facts::load_runtime_agent_observations;
+    use thala_store::write::insert_snapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let seed = thala_store::connection::open_fixture_in_memory().unwrap();
+    let quota = |seq, at| Snapshot::new(SnapshotKind::Quota, Seq(seq), quota_body(at)).unwrap();
+    // 已送出好幾批後才出現重複序號。索引內同序號的走訪順序與 ID 排序相反。
+    for at in 1..=800 {
+        insert_snapshot(&seed, &quota(at, at)).unwrap();
+    }
+    let mut tied = [quota(801, 900), quota(801, 901)];
+    tied.sort_by(|a, b| a.id.cmp(&b.id));
+    for row in &tied {
+        insert_snapshot(&seed, row).unwrap();
+    }
+    seed.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+        .unwrap();
+    let writer = open_path(&path).unwrap();
+    let reader = open_read_only(&path).unwrap();
+    let load = || load_runtime_agent_observations(&reader);
+    let SnapshotBody::Quota(last) = &tied[1].body else {
+        unreachable!()
+    };
+    for _ in 0..2 {
+        assert_eq!(load().unwrap().1, std::slice::from_ref(last));
+    }
+    // 原排序先讀到字典序較小的壞資料。後面若再有無法解碼的 ID，仍優先回報。
+    writer
+        .execute_batch(
+            "INSERT INTO snapshots VALUES ('a','quota',802,'resource_race','bad','bad'),
+                                      ('z','quota',802,'resource_race','bad','bad');",
+        )
+        .unwrap();
+    assert!(load().unwrap_err().to_string().contains("snapshot a "));
+    writer
+        .execute_batch(
+            "INSERT INTO snapshots VALUES (x'FF','quota',803,'resource_race','bad','bad');",
+        )
+        .unwrap();
+    assert!(matches!(load(), Err(StoreError::Sqlite(_))));
+}
+
+#[test]
 fn verified_runtime_reads_follow_the_transaction_and_recheck_corruption() {
     use thala_store::connection::{open_checked, open_path};
     use thala_store::facts::load_runtime_agent_observations;

@@ -120,6 +120,13 @@ def sample_pairs(case, samples, metrics):
             )
         check(a.get("iterations") == b.get("iterations"), "重複次數不同")
         label = f"{case}/{mode}"
+        if case in ("compare-snapshot-readers", "compare-snapshot-transactions"):
+            yield (
+                label,
+                "first_ns",
+                positive(a.get("first_ns")),
+                positive(b.get("first_ns")),
+            )
         if case == "compare-installer-processes":
             for row in (a, b):
                 check(

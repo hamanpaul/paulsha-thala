@@ -124,20 +124,38 @@ fn with_verified<T>(
     load(Some(&mut facts))
 }
 
+// 有讀取交易時，先沿 (kind, observed_seq) 索引走訪。若序號重複或無法核對順序，
+// 丟棄整次累計，在同一份 SQLite snapshot 依序號與 ID 重讀。完整排序前不保存部分結果。
+fn ordered<T>(
+    connection: &Connection,
+    load: impl Fn(Option<&mut RuntimeSnapshotFacts>, bool) -> Result<Option<T>, StoreError>,
+) -> Result<T, StoreError> {
+    with_verified(connection, |mut reader| {
+        if let Some(facts) = reader.as_deref_mut() {
+            if let Some(result) = load(Some(facts), false)? {
+                return Ok(result);
+            }
+        }
+        Ok(load(reader, true)?.expect("完整排序一定產生結果"))
+    })
+}
+
 pub(super) fn load_runtime_quotas(connection: &Connection) -> Result<RuntimeQuotas, StoreError> {
-    with_verified(connection, |reader| {
+    ordered(connection, |reader, by_id| {
         if let Some(quotas) = reader.as_ref().and_then(|r| r.quotas.as_ref()) {
-            return Ok(quotas.clone());
+            return Ok(Some(quotas.clone()));
         }
         let mut quotas = BTreeMap::new();
-        visit(connection, SnapshotKind::Quota, &mut |observation| {
+        if !visit(connection, SnapshotKind::Quota, by_id, &mut |observation| {
             if let Observation::Quota(value) = observation {
                 quotas.insert(
                     (value.subscription.clone(), value.agent_model.clone()),
                     value,
                 );
             }
-        })?;
+        })? {
+            return Ok(None);
+        }
         if let Some(facts) = reader.filter(|_| {
             quotas.len() <= Batch::ROWS
                 && quotas
@@ -148,7 +166,7 @@ pub(super) fn load_runtime_quotas(connection: &Connection) -> Result<RuntimeQuot
         }) {
             facts.quotas = Some(quotas.clone());
         }
-        Ok(quotas)
+        Ok(Some(quotas))
     })
 }
 
@@ -157,7 +175,7 @@ pub(super) fn load_runtime_discoveries(
     connection: &Connection,
     now_unix: Option<u64>,
 ) -> Result<BTreeMap<HarnessKind, DiscoveryRecord>, StoreError> {
-    with_verified(connection, |reader| {
+    ordered(connection, |reader, by_id| {
         if let Some(rows) = reader.as_ref().and_then(|r| match now_unix {
             Some(now) => r
                 .discoveries
@@ -166,7 +184,7 @@ pub(super) fn load_runtime_discoveries(
                 .map(|(_, rows)| rows),
             None => r.raw.as_ref(),
         }) {
-            return Ok(rows.clone());
+            return Ok(Some(rows.clone()));
         }
         let mut discoveries = BTreeMap::new();
         let (mut start, mut end) = (0, u64::MAX);
@@ -198,9 +216,10 @@ pub(super) fn load_runtime_discoveries(
         // 合併前一筆，保留各自的順序。這樣只複製最後一組，不必再掃整段歷史。
         let mut raw = Discoveries::new();
         let mut save_raw = now_unix.is_some() && reader.as_ref().is_some_and(|r| r.raw.is_none());
-        visit(
+        if !visit(
             connection,
             SnapshotKind::AgentCapability,
+            by_id,
             &mut |observation| {
                 if let Observation::Discovery(fresh) = observation {
                     if save_raw && !bounded(&fresh) {
@@ -217,7 +236,9 @@ pub(super) fn load_runtime_discoveries(
                     }
                 }
             },
-        )?;
+        )? {
+            return Ok(None);
+        }
         if let Some(facts) = reader {
             if save_raw {
                 raw.values().cloned().for_each(merge);
@@ -230,7 +251,7 @@ pub(super) fn load_runtime_discoveries(
                 }
             }
         }
-        Ok(discoveries)
+        Ok(Some(discoveries))
     })
 }
 
@@ -417,16 +438,20 @@ impl Workers {
 fn visit(
     connection: &Connection,
     kind: SnapshotKind,
+    by_id: bool,
     emit: &mut dyn FnMut(Observation),
-) -> Result<(), StoreError> {
-    let mut statement = connection.prepare_cached(
-        "SELECT s.snapshot_id, s.observed_seq, s.body_json, s.body_digest
+) -> Result<bool, StoreError> {
+    let sql = "SELECT s.snapshot_id, s.observed_seq, s.body_json, s.body_digest
          FROM snapshots s WHERE s.kind = ?1 AND (
            NOT EXISTS (SELECT snapshot_id FROM isolated_snapshots)
            OR NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
          )
-         ORDER BY s.observed_seq, s.snapshot_id",
-    )?;
+         ORDER BY s.observed_seq";
+    let mut statement = if by_id {
+        connection.prepare_cached(&format!("{sql}, s.snapshot_id"))?
+    } else {
+        connection.prepare_cached(sql)?
+    };
     let (name, _) = snapshot_tags(kind);
     let mut rows = statement.query([name])?;
     thread::scope(|scope| {
@@ -435,9 +460,23 @@ fn visit(
         const DIRECT_ROWS: usize = 256;
         let mut count = 0usize;
         let mut limit = 0;
+        let mut previous = None;
         while let Some(row) = rows.next()? {
+            if !by_id {
+                let Ok(seq) = row.get::<_, i64>(1) else {
+                    return Ok(false);
+                };
+                if previous.is_some_and(|last| seq <= last) {
+                    return Ok(false);
+                }
+                previous = Some(seq);
+            }
             // 舊路徑先讀取全部 id。後續的 id 讀取錯誤優先於已發現的 body 錯誤。
-            let id = text_column(row, 0)?;
+            let id = match text_column(row, 0) {
+                Ok(id) => id,
+                Err(_) if !by_id => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
             if result.is_err() {
                 continue;
             }
@@ -456,6 +495,7 @@ fn visit(
             result = workers.process(row, &id, kind, emit);
         }
         result?;
-        workers.drain(kind, emit)
+        workers.drain(kind, emit)?;
+        Ok(true)
     })
 }

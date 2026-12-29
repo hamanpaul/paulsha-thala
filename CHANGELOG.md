@@ -8,6 +8,7 @@
 
 ### Changed
 
+- 同一份讀取交易內依原有索引核對額度及探索觀測。序號相同或無法確認順序時維持完整排序。TestPilot 報告分列首次讀取與重讀時間。
 - 隔離、保留、派工和寫入測試複製已完成 migration 的空白 main，仍各自建置資料與稽核。TestPilot 的 `test-memory-fixtures` 執行三組共 334 項測試。
 - TestPilot 可重複執行 claim 關閉與工作目錄清理，核對首次 gate evidence 及實際清理結果。
 - store 三個共用測試函式複製已完成 migration 的空白記憶體資料庫，每個案例仍獨立建立種子資料和 TEMP 稽核觸發器。

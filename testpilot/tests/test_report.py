@@ -386,6 +386,20 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(CheckFailed):
             list(sample_pairs("compare-merge-queue", rows, m))
 
+    def test_first_snapshot_read_is_separate_from_replays(self):
+        rows = [
+            {"workload": "ro", "version": v, "round": 1, "ns": 10, "first_ns": n}
+            for v, n in [("baseline", 30), ("candidate", 20)]
+        ]
+        m = {"samples": 2, "workloads": 1, "ratios": {"ro": 1}}
+        for case in ("compare-snapshot-readers", "compare-snapshot-transactions"):
+            self.assertEqual(
+                list(sample_pairs(case, rows, m)),
+                [(f"{case}/ro", "first_ns", 30, 20), (f"{case}/ro", "ns", 10, 10)],
+            )
+            with self.assertRaises(CheckFailed):
+                list(sample_pairs(case, [rows[0], {**rows[1], "first_ns": 0}], m))
+
     def test_process_scan_uses_each_versions_record_count(self):
         rows = [
             {

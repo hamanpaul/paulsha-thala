@@ -465,6 +465,12 @@ def events(run: Run, amount: str) -> dict:
     }
 
 
+def readonly_open(run: Run) -> dict:
+    tool = compile_probe(run, "connection_memory")
+    sample = run.run(tool, run.work / "state.db", "open")
+    return {**sample.metrics(), **json.loads(sample.text())}
+
+
 def connection_memory(run: Run) -> dict:
     from .closures import fixture
     from .measure import example

@@ -1,0 +1,18 @@
+id: probe-readonly-open
+name: 檢查唯讀連線在檔案缺失、獨占鎖、正常讀取和損壞時的開啟時機
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - readonly-open
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    schema_before: 0
+    checked: 4
+  at_least:
+    locked_open_ns: 1
+    schema_after: 1

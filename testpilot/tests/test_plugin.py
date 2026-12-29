@@ -71,6 +71,7 @@ class PluginTests(unittest.TestCase):
                 "measure-workspace-cpu",
                 "measure-monitor-open",
                 "probe-snapshot-pages",
+                "probe-readonly-open",
                 "compare-symbols-native",
                 "compare-symbols-x86-64",
                 "test-install-lock-writers",

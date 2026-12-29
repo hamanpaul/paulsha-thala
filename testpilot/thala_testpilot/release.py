@@ -221,6 +221,20 @@ def symbol_build(run: Run, *bins: str, target: str | None = None) -> dict[str, P
     )
 
 
+def generic_symbols(symbols: dict[str, int]) -> list[list]:
+    groups = {}
+    for symbol, size in symbols.items():
+        prefix, separator, _ = symbol.partition("::<")
+        if separator:
+            group = groups.setdefault(prefix, [0, 0, prefix])
+            group[0] += size
+            group[1] += 1
+    return sorted(
+        (row for row in groups.values() if row[1] > 1),
+        key=lambda row: (-row[0], row[2]),
+    )
+
+
 def symbol_sizes(run: Run, *, target: str | None = None, sizes=None) -> dict:
     from collections import Counter, defaultdict
 
@@ -234,8 +248,9 @@ def symbol_sizes(run: Run, *, target: str | None = None, sizes=None) -> dict:
         )
         seen = set()
         sums = Counter()
+        named = Counter()
         if sizes is not None:
-            sizes[name] = Counter()
+            sizes[name] = named
         split = defaultdict(dict)
         with listing.stdout.open(errors="replace") as stream:
             for line in stream:
@@ -253,9 +268,8 @@ def symbol_sizes(run: Run, *, target: str | None = None, sizes=None) -> dict:
                 size = int(length)
                 sums["all"] += size
                 shared[symbol][name] = size
-                if sizes is not None:
-                    # 同名但位址不同的本機符號都佔空間。別名已由 seen 排除。
-                    sizes[name][symbol] += size
+                # 同名但位址不同的本機符號都佔空間。別名已由 seen 排除。
+                named[symbol] += size
                 readers = set(pattern.findall(symbol))
                 for key in readers:
                     sums[key] += size
@@ -278,6 +292,7 @@ def symbol_sizes(run: Run, *, target: str | None = None, sizes=None) -> dict:
                 print(size, symbol, file=file)
         results[name] = {
             "symbols": len(seen),
+            "generic_symbols": generic_symbols(named),
             "bytes": sums,
             "pairs": len(pairs),
             "pair_bytes": sum(size for size, _ in pairs),

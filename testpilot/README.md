@@ -284,7 +284,7 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 | `measure-egress-heap` | 用 Valgrind Massif 量測 512 個 job 外連判定的配置尖峰，保留 `massif.out`、`massif.log` 和判定摘要。 |
 | `measure-mappings` | 逐一跑空白程式、CLI 建置資訊與說明、tick 說明、兩組外連及 tick。每組三輪，`mappings.json` 分開保留 GNU time 的峰值 RSS 與每 4 毫秒從 Linux smaps 取得的最大樣本。短命令可能來不及取樣。 |
 | `compare-symbols-native`、`compare-symbols-x86-64` | 以相同平台和符號設定獨立建置基準與候選。`changes.json` 為每支執行檔的位元組增減與符號名稱，依絕對差異排序。 |
-| `measure-symbols` | 另建保留符號的七個執行檔，以 GNU nm 分組，將同名不同 JSON reader 的符號記在 `*.pairs`。同名不保證機器碼相同，正式大小以 `compare-release-native` 為準。 |
+| `measure-symbols` | 另建保留符號的七個執行檔，以 GNU nm 分組，將同名不同 JSON reader 的符號記在 `*.pairs`。`symbols.json` 的 `generic_symbols` 按首個 `::<` 之前的函式名稱分組，列出位元組合計、不同完整名稱數與前綴。這些數字只用來找出重複例化較多的函式。同名不保證機器碼相同，正式大小以 `compare-release-native` 為準。 |
 
 ## 領域規則
 

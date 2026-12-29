@@ -66,6 +66,23 @@ class ExtendedTests(unittest.TestCase):
             with self.assertRaises(CheckFailed):
                 cpu_symbols(bad)
 
+    def test_generic_symbols_group_by_outer_call_and_exclude_singletons(self):
+        from thala_testpilot.release import generic_symbols
+
+        sizes = {
+            "f::<Vec<u8>>": 10,
+            "f::<wrap::<usize>>": 6,
+            "z::<u8>": 16,
+            "z::<u32>": 12,
+            "a::<i16>": 7,
+            "a::<u16>": 9,
+            "only::<bool>": 900,
+            "f": 100,
+        }
+        self.assertEqual(
+            generic_symbols(sizes), [[28, 2, "z"], [16, 2, "a"], [16, 2, "f"]]
+        )
+
     def test_symbol_changes_keep_additions_removals_and_stable_order(self):
         from thala_testpilot.process import CheckFailed
         from thala_testpilot.release import symbol_changes

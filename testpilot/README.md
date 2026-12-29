@@ -137,6 +137,7 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 
 - `result` 只代表 YAML 的判定條件。失敗、缺少環境、設定無效與結果不明分開記錄。量測成功並不表示已達到效能目標。
 - `artifacts/<案例>/<步驟>/commands.jsonl` 逐條記錄參數、結束碼、經過時間、CPU 時間和峰值 RSS。對應的 `.out`、`.err`、`.time` 保留輸出和 GNU time 原始數值。建置與準備資料另外記時。
+- `test-daemon-lib` 與 `measure-daemon-intervals` 都先建置同一候選版本的 `thala-fake-harness`，供 discovery 測試使用。建置時間另存。
 - `measure-daemon-intervals` 使用 libtest 單執行緒完整執行 daemon 函式庫測試。以約 4 ms 間隔觀測輸出長度，依序記錄通過項目的名稱與兩次完成間隔（奈秒）到 `intervals.json`，並列出最長的 20 項。單次取樣內可能有多筆完成，後幾筆記為零。這是含排程延遲的近似值，僅用來找出耗時項目。
 - `gate-test`、`test-github-backoff-deadline` 等 Rust 測試會將各目標最末一列摘要中的秒數寫入 `metrics.json` 的 `target_seconds`，依耗時遞減排列。保留重複執行的每一筆，缺少時間的目標仍計入測試數。`compare-test-inventory` 另記 `baseline_target_seconds`。`report-performance` 分列命令全程與最久的目標。平行目標的時間會重疊。
 - `metrics.json` 會記錄候選版 commit、來源樹和該案例的核對結果。`elapsed_ns` 包含啟動計時命令的時間，`peak_rss_kib` 是 GNU time 觀察到的最大常駐記憶體。多行程案例的 RSS 不可當作整個系統的記憶體總和。

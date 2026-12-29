@@ -8,7 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from .build import executable, release
+from .build import fake_harness, release
 from .inventory import summary
 from .process import Run, check
 
@@ -84,19 +84,7 @@ def python_checks(run: Run, name: str) -> dict:
         )
         return summary(result)
     check(name == "wp4a2", "未支援的 Python 測試")
-    build = run.run(
-        "cargo",
-        "build",
-        "--locked",
-        "-p",
-        "thala-daemon",
-        "--features",
-        "test-support",
-        "--bin",
-        "thala-fake-harness",
-        "--message-format=json-render-diagnostics",
-    )
-    harness = executable(build, "thala-fake-harness")
+    harness = fake_harness(run)
     return summary(
         run.run(
             "python3",

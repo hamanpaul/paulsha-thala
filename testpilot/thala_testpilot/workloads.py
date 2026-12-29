@@ -18,7 +18,7 @@ from .evidence import evidence
 from .files import files, forge_log, skill_directory
 from .footprint import memory
 from .gate_findings import gate_findings, gate_streams
-from .inventory import daemon_intervals, inventory, summary
+from .inventory import daemon_lib, inventory, summary
 from .measure import egress, measure, snapshot
 from .models import model_queries
 from .monitor import (
@@ -102,7 +102,7 @@ def regressions(run: Run, script: str, *options: str) -> dict:
 actions = {
     "model-queries": model_queries,
     "report": report,
-    "daemon-intervals": daemon_intervals,
+    "daemon-lib": daemon_lib,
     "workspace-inventory": lambda run: inventory(run)[1],
     "report-inputs": report_inputs,
     "daemon-pair": daemon_pair,

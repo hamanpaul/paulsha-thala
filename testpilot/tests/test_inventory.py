@@ -7,11 +7,12 @@ import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from thala_testpilot.compare import BASE, baseline, paired
 from thala_testpilot.inventory import (
     compare_inventory,
+    daemon_lib,
     observed_intervals,
     reports,
     summary,
@@ -35,6 +36,17 @@ def commit_state(run):
 
 
 class IntervalTests(unittest.TestCase):
+    def test_daemon_lib_builds_the_harness_before_either_run(self):
+        for mode in ("all", "intervals"):
+            with self.subTest(mode=mode):
+                command = Mock()
+                command.side_effect = CheckFailed("build")
+                with self.assertRaisesRegex(CheckFailed, "build"):
+                    daemon_lib(Mock(spec=Run, run=command), mode)
+                command.assert_called_once()
+                self.assertEqual(command.call_args.args[:2], ("cargo", "build"))
+                self.assertIn("thala-fake-harness", command.call_args.args)
+
     def test_uses_complete_lines_and_excludes_ignored(self):
         header = b"prefix\nrunning 4 tests\n"
         first = header + b"test foo ... ok\n"

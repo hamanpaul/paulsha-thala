@@ -9,6 +9,7 @@ from bisect import bisect_left
 from collections import Counter
 from pathlib import Path
 
+from .build import fake_harness
 from .process import Run, Sample, check
 
 TARGET = re.compile(
@@ -85,7 +86,22 @@ def observed_intervals(data: bytes, offsets: list[tuple[int, int]]) -> list:
     return rows
 
 
-def daemon_intervals(run: Run) -> dict:
+def daemon_lib(run: Run, mode: str = "all") -> dict:
+    check(mode in {"all", "intervals"}, "未知的 daemon 函式庫測試方式")
+    # --lib 不會自動建置 discovery 測試依賴的獨立執行檔。
+    fake_harness(run)
+    args = (
+        "cargo",
+        "test",
+        "-p",
+        "thala-daemon",
+        "--features",
+        "test-support",
+        "--lib",
+    )
+    if mode == "all":
+        return summary(run.run(*args, merge=True))
+
     stdout = run.next_stdout
     offsets = []
 
@@ -95,13 +111,7 @@ def daemon_intervals(run: Run) -> dict:
             offsets.append((size, time.perf_counter_ns()))
 
     result = run.run(
-        "cargo",
-        "test",
-        "-p",
-        "thala-daemon",
-        "--features",
-        "test-support",
-        "--lib",
+        *args,
         "--",
         "--test-threads=1",
         "--format=pretty",

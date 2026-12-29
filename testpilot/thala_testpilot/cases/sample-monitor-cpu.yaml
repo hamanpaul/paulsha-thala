@@ -1,0 +1,30 @@
+id: sample-monitor-cpu
+name: 取樣 403 退避測試中監控連線執行緒的 CPU 時間
+tools:
+- cargo
+- perf
+steps:
+- id: run
+  command:
+  - monitor-cpu
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - github_refresh
+  - --
+  - --show-output
+  - --exact
+  - c6_subset_github_403_backoff_monitor_responsive
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 1
+    failed: 0
+    ignored: 0
+    phases: 14
+  at_least:
+    samples: 1

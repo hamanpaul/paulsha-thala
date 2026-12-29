@@ -48,6 +48,7 @@ class PluginTests(unittest.TestCase):
                 "test-workspace",
                 "test-runtime-batches",
                 "test-regressions-fault-gate",
+                "measure-fault-exec",
                 "test-regressions-rc",
                 "test-regressions-rc-wall",
                 "test-fault-gate-scripts",

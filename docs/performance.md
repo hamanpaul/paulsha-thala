@@ -283,7 +283,7 @@ doctor 與 witness 依序解碼每筆介入紀錄，只保留本次需要的鍵�
 
 可用 `cargo test -p thala-daemon --features test-support --lib monitor::` 驗證資料損壞與並行變更。量測時固定回覆內容，分別增加其他 job、candidate、evidence 或隔離事故的數量，逐位元組核對回覆及錯誤。
 
-讀取 claim 與決定的退回理由時，直接使用解碼後的字串。結構不符或型別錯誤時，仍經過原本的 JSON 轉換，以保留重複鍵、巢狀上限和錯誤位置。載入待答問題時先核對所有 SQLite 欄位，再使用監控協定的問題解碼器。可執行 `cargo test -p thala-store --lib reject_read_preserves_normalized_values_and_error_locations` 核對退回理由。
+讀取 claim 與決定的退回理由時，直接使用解碼後的字串。結構不符或型別錯誤時，仍經過原本的 JSON 轉換，以保留重複鍵、巢狀上限和錯誤位置。載入待答問題時先核對所有 SQLite 欄位，再使用監控協定的問題解碼器。可執行 `cargo test -p thala-store --lib reject_read_preserves_normalized_values_and_error_locations` 核對退回理由。決定列的種類為 `reject` 時，只從 JSON 值解碼已確定的退回變體。TestPilot 的 `test-store` 包含 `reject_decisions_keep_both_readers_values_and_errors`，同時核對依 claim 和依操作讀取的值與錯誤，包含兩條路徑各自的錯誤位置。
 
 讀取已儲存的投影時，先借用 SQLite 文字欄位，確認後續欄位的型別，再將原文字的 UTF-8 位元組交給監控連線使用的解碼器。用 `cargo test -p thala-store --test monitor_facts` 核對多位元組文字、無效跳脫字元、型別與錯誤順序。
 

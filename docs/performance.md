@@ -156,7 +156,7 @@ cargo test -p thala-daemon --features test-support --bin thala-fake-gh --test gi
 
 ## 多個 job 的外連判定
 
-TestPilot 的 `compare-egress-frequent` 另測 host 事件較多的情境。每個 job 仍有 256 輪取樣，每 16 輪增加一筆事件，總共 512 個 job、131,072 筆取樣和 8,192 筆 host 事件。兩版共用量測程式，核對輸入、輸出、錯誤輸出和 513 筆判定。原有兩組資料與摘要仍各自核對。
+TestPilot 的 `compare-egress-frequent` 另測 host 事件較多的情境。每個 job 仍有 256 輪取樣，每 16 輪增加一筆事件，總共 512 個 job、131,072 筆取樣和 8,192 筆 host 事件。兩版共用量測程式，核對輸入、輸出、錯誤輸出和 513 筆判定。用 `compare-egress-frequent-pinned` 在同一個 CPU 上交錯量測兩版。原有兩組資料與摘要仍各自核對。
 
 定稿核對用量原始檔時，逐行計算摘要，保留最後一個 `result` 的判定。`parse_harness_usage` 只為 Claude 呼叫 `parse_claude_stream_json` 讀取用量欄位。遇到無效 JSON 仍讀到檔尾，沿用讀檔、摘要、審查判定和用量的錯誤順序。用 `cargo test -p thala-daemon --features test-support --lib report::usage::` 核對。比較記憶體時，分開量測單行、多行進度後接一筆結果、連續兩個長結果及最後一行損壞的情況。
 

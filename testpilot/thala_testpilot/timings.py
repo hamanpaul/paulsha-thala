@@ -400,13 +400,13 @@ def paired_cpus(allowed):
     return (cpus[0], cpus[len(cpus) // 2], cpus[-1])
 
 
-def pinned(run: Run) -> dict:
+def pinned(run: Run, *modes: str) -> dict:
     import shutil
     import time
     from concurrent.futures import ThreadPoolExecutor
 
     from .build import release
-    from .measure import example, trial, trial_expected
+    from .measure import EGRESS_COMMANDS, example, trial, trial_expected
 
     before, rev = baseline(run)
     timer = build_meter(run)
@@ -415,10 +415,10 @@ def pinned(run: Run) -> dict:
         version: release(ctx, "thala")["thala"]
         for version, ctx in (("baseline", before), ("candidate", run))
     }
-    modes = ("dense", "evidence")
+    modes = modes or ("dense", "evidence")
     expected = trial_expected()
-    for mode, command in zip(modes, ("prepare-dense", "prepare")):
-        run.run(demo, command, run.work / mode)
+    for mode in modes:
+        run.run(demo, EGRESS_COMMANDS[mode], run.work / mode)
 
     cpus = paired_cpus(os.sched_getaffinity(0))
 

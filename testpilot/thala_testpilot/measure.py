@@ -73,25 +73,31 @@ def verdicts(db: Path) -> tuple[int, str]:
     return len(rows), hashlib.sha256(content).hexdigest()
 
 
+EGRESS_COMMANDS = {
+    "dense": "prepare-dense",
+    "evidence": "prepare",
+    "frequent": "prepare-frequent",
+}
+
+
 def trial_expected() -> dict:
     from testpilot.api import load_cases_dir
 
     cases = {c["id"]: c for c in load_cases_dir(Path(__file__).with_name("cases"))}
     return {
-        mode: cases[f"measure-egress-{mode}"]["pass_criteria"][0]["equals"]
-        for mode in ("dense", "evidence")
+        mode: cases[case]["pass_criteria"][0]["equals"]
+        for mode, case in (
+            ("dense", "measure-egress-dense"),
+            ("evidence", "measure-egress-evidence"),
+            ("frequent", "compare-egress-frequent"),
+        )
     }
 
 
 def egress(run: Run, mode: str) -> dict:
     binary = release(run, "thala")["thala"]
     root = run.work / "fixture"
-    command = {
-        "dense": "prepare-dense",
-        "evidence": "prepare",
-        "frequent": "prepare-frequent",
-    }
-    run.run(example(run), command[mode], root)
+    run.run(example(run), EGRESS_COMMANDS[mode], root)
     return trial(run, binary, root)
 
 

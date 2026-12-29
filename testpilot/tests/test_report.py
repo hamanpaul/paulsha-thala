@@ -366,6 +366,30 @@ class ReportTests(unittest.TestCase):
             with self.assertRaises(CheckFailed):
                 list(sample_pairs(case, broken, m))
 
+    def test_pinned_egress_requires_each_workload_round_and_matching_cpu(self):
+        for case, modes in [
+            ("compare-egress-pinned", ["dense", "evidence"]),
+            ("compare-egress-frequent-pinned", ["frequent"]),
+        ]:
+            rows = [
+                {"workload": mode, "round": i, "cpu": cpu, "version": v, "ns": 10}
+                for mode in modes
+                for i, cpu in enumerate([3, 8, 8], 1)
+                for v in ("baseline", "candidate")
+            ]
+            m = {
+                "samples": len(rows),
+                "workloads": len(modes),
+                "ratios": dict.fromkeys(modes, 1),
+                "cpus": [3, 8, 8],
+            }
+            self.assertEqual(len(list(sample_pairs(case, rows, m))), len(rows) // 2)
+            with self.assertRaises(CheckFailed):
+                list(sample_pairs(case, rows[2:], {**m, "samples": len(rows) - 2}))
+            rows[0]["cpu"] = 8
+            with self.assertRaises(CheckFailed):
+                list(sample_pairs(case, rows, m))
+
     def test_cpu_pairs_are_distinct_from_elapsed_time(self):
         rows = [
             {

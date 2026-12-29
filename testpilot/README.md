@@ -51,7 +51,7 @@ out="$PWD/target/testpilot"
 | 七個正式執行檔、ELF 各區段、CLI 和建置身分 | `release-native`、`release-x86-64` |
 | 七檔壓縮順序與逐檔還原 | `release-archive` |
 | 離線 gh 呼叫記錄 | `compare-forge-log` |
-| 每 16 輪取樣提供一筆 host 事件 | `compare-egress-frequent` |
+| 每 16 輪取樣提供一筆 host 事件 | `compare-egress-frequent`、`compare-egress-frequent-pinned` |
 | 外連判定與 SQLite 寫入 | `measure-egress-dense`、`measure-egress-evidence` |
 | 30,000 筆觀測的合成資料與 25 輪 tick 重讀 | `measure-snapshot-tick` |
 | 額度及模型觀測分批邊界 | `test-runtime-batches` |
@@ -316,6 +316,7 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 ## 同核對照與編譯設定
 
 - `compare-egress-pinned` 以同一份輸入跑三輪外連判定，從可用 CPU 的頭、中、尾各取一個。每輪兩版綁定同一個 CPU，重複選到的 CPU 會依序執行。三輪各自驗證標準輸出、錯誤輸出、輸入與 SQLite 判定內容，資料庫要通過完整性檢查。每輪的順序會交錯，輸出量大，建議單獨執行。
+- `compare-egress-frequent-pinned` 對 8,192 筆 host 事件採用相同的三輪同核對照。每輪都核對兩版各自的輸入、輸出及資料庫判定。
 - `compare-trial-cli` 比較 27 條試跑路徑的兩種說明語法、全域 `--config` 與無效選項。暖機後每條指令交錯量測兩版各 7 輪，共 1,512 筆，逐次核對結束狀態、標準輸出及錯誤訊息。
 - `compare-startup` 先暖機，再對七種命令各交錯執行兩版 51 次。建置資訊與 release manifest 先各自核對來源樹或執行檔摘要，再比較固定欄位和結束狀態。一般命令和錯誤命令都逐位元組比對輸出。
 - `compare-linkers` 比較預設 linker、工具鏈附帶的 LLD、LLD 加 `--icf=safe`。`compare-linkers-merge` 會增加 LLVM 的 `-enable-merge-functions` 後再測同一組連結設定。使用下列建置設定案例相同的 CLI、外連判定和七檔量測。

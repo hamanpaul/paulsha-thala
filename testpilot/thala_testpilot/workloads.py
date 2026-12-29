@@ -106,6 +106,34 @@ def cargo(run: Run, subcommand: str, *args: str) -> dict:
     return summary(run.run("cargo", subcommand, *args, merge=True))
 
 
+def fixture_cleanup(run: Run) -> dict:
+    scratch = run.work / "fixtures"
+    scratch.mkdir()
+    sample = run.run(
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "thala-daemon",
+        "--features",
+        "test-support",
+        "--test",
+        "skills",
+        "--test",
+        "m5_dockerfile_lint",
+        "--",
+        "--exact",
+        "runtime_removes_readonly_directories_without_changing_link_targets",
+        "m5_iso11_builtin_release_includes_isolation_probe_digest",
+        "builtin_schema_follows_daemon_contract",
+        "builtin_schema_rejects_invalid_contracts_and_core",
+        env={"TMPDIR": str(scratch)},
+        merge=True,
+        require_success=False,
+    )
+    return {**summary(sample), "remaining": sum(1 for _ in scratch.iterdir())}
+
+
 def installer_probes(run: Run) -> dict:
     # 只修改暫存 checkout，同一個測試目標先驗候選版本身，再跑兩種錯誤版本。
     repo = run.work / "candidate"
@@ -352,6 +380,7 @@ actions = {
     "probe": probe_case,
     "gate": gate,
     "cargo": cargo,
+    "fixture-cleanup": fixture_cleanup,
     "forge-timing": forge_timing,
     "installer-probes": installer_probes,
     "regressions": regressions,

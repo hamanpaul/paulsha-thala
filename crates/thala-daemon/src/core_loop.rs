@@ -4262,7 +4262,7 @@ mod tests {
             .cli
             .tree_of(&facts.merge_queue.current_tip)
             .is_some());
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         write_claim_facts_fixture(&connection, &facts).unwrap();
         (fixture, connection, facts, intent)
     }
@@ -6022,7 +6022,7 @@ mod tests {
         use thala_domain::job::InputManifest;
         use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let facts = ClaimFactsBuilder::new(claim_id).build();
         write_claim_facts_fixture(&connection, &facts).unwrap();
         let claim_budget = Budget::new(

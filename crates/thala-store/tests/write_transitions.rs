@@ -41,7 +41,7 @@ fn seeded_facts() -> (
     thala_store::connection::Connection,
     thala_domain::facts::ClaimFacts,
 ) {
-    let connection = open_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::scenario_a()).unwrap();
     (connection, facts)
 }

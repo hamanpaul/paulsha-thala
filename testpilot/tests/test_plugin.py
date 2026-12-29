@@ -80,6 +80,7 @@ class PluginTests(unittest.TestCase):
                 "test-wp14d-r4",
                 "compare-fixture-threads",
                 "test-fixture-main",
+                "test-memory-fixtures",
                 "compare-sqlite-counters",
                 "measure-workspace-cpu",
                 "measure-monitor-open",

@@ -1611,7 +1611,7 @@ pub(crate) mod tests {
 
     /// 以 store 的真 schema 建一個 job 列（`isolation_probes` 的外鍵需要）；不碰真實 HOME。
     fn seeded_connection() -> rusqlite::Connection {
-        let connection = thala_store::connection::open_in_memory().expect("store");
+        let connection = thala_store::connection::open_fixture_in_memory().expect("store");
         seed_job_rows(&connection);
         connection
     }

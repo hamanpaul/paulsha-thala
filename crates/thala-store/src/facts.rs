@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use thala_domain::agent::{availability_inputs, DiscoveryRecord, HarnessKind};
 use thala_domain::authorization::{AgentModel, Authorization};
-use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, SettlementKey, Units};
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerEntryRef, Units};
 use thala_domain::candidate::{
     AcceptanceRecord, Candidate, CandidateIdentity, CandidateRefRecord, Lineage, Surface,
 };
@@ -25,7 +25,7 @@ use thala_domain::git_operation::{
 };
 use thala_domain::ids::{
     AcceptanceCriterionId, BranchName, BudgetId, CandidateId, ClaimId, CommitId, DecisionId,
-    EvidenceId, JobId, JudgmentId, LedgerEntryId, OperationId, PlanId, RepoId, ReservationId, Seq,
+    EvidenceId, JobId, JudgmentId, OperationId, PlanId, RepoId, ReservationId, Seq,
     ShipCandidateId, SnapshotId, SpecId, SpecVersionRef, StageId, TreeId, WorkDiffId, WorktreeId,
 };
 use thala_domain::job::{
@@ -1408,7 +1408,9 @@ fn read_ledger(
     only: Option<&ReservationId>,
 ) -> Result<Vec<LedgerEntry>, StoreError> {
     let mut entries = Vec::new();
-    visit_ledger(connection, claim, only, &mut |entry| entries.push(entry))?;
+    visit_ledger(connection, claim, only, &mut |entry| {
+        entries.push(entry.into())
+    })?;
     Ok(entries)
 }
 
@@ -1416,7 +1418,7 @@ pub(crate) fn visit_ledger(
     connection: &Connection,
     claim: &ClaimId,
     only: Option<&ReservationId>,
-    visit: &mut dyn FnMut(LedgerEntry),
+    visit: &mut dyn FnMut(LedgerEntryRef<'_>),
 ) -> Result<(), StoreError> {
     // §13.5 第 10 列（m5-owner-23）：v6 起 UNION budget_holds（同 claim 條件、同排序；hold 列的 job 欄為 NULL）；
     // 既有 job 類列的讀出結果逐列不變。schema < 6 沒有 budget_holds，沿用原查詢。
@@ -1447,20 +1449,19 @@ pub(crate) fn visit_ledger(
         let reservation = text_column(row, 2)?;
         let kind = text_column(row, 3)?;
         let amount: i64 = row.get(4)?;
-        let job: Option<String> = row.get(5)?;
+        let job = optional_text_column(row, 5)?;
         let attempt = row.get(6)?;
-        let key: Option<String> = row.get(7)?;
+        let key = optional_text_column(row, 7)?;
         let sequence = row.get(8)?;
-        let kind = decode_quoted(&kind)?;
+        // 直接由同一個 serde 列舉讀取名稱。有 JSON 跳脫或未知名稱時保留原解碼與錯誤。
+        let name = serde::de::value::BorrowedStrDeserializer::<serde::de::value::Error>::new(&kind);
+        let kind = serde::Deserialize::deserialize(name).or_else(|_| decode_quoted(&kind))?;
         let amount = Units(
             u64::try_from(amount)
                 .map_err(|_| StoreError::InvalidData("ledger amount 為負值".into()))?,
         );
-        let job = match (job, attempt) {
-            (Some(job), Some(attempt)) => Some(JobRef {
-                job: JobId::from(job),
-                attempt,
-            }),
+        let job = match (job.as_deref(), attempt) {
+            (Some(job), Some(attempt)) => Some((job, attempt)),
             (None, None) => None,
             _ => {
                 return Err(StoreError::InvalidData(
@@ -1472,14 +1473,14 @@ pub(crate) fn visit_ledger(
         if only.is_some_and(|wanted| wanted.0 != reservation) {
             continue;
         }
-        visit(LedgerEntry {
-            id: LedgerEntryId::from(entry.into_owned()),
-            budget: BudgetId::from(budget.into_owned()),
-            reservation: ReservationId::from(reservation.into_owned()),
+        visit(LedgerEntryRef {
+            id: &entry,
+            budget: &budget,
+            reservation: &reservation,
             kind,
             amount,
             job,
-            settlement_key: key.map(SettlementKey::new),
+            settlement_key: key.as_deref(),
             seq,
         });
     }
@@ -2811,13 +2812,13 @@ pub(crate) fn load_claim_facts_in_transaction(
 pub(crate) fn load_claim_facts_for_dispatch(
     connection: &Connection,
     id: &ClaimId,
-    ledger: &mut dyn FnMut(LedgerEntry),
+    ledger: &mut dyn FnMut(LedgerEntryRef<'_>),
 ) -> Result<ClaimFacts, StoreError> {
     load_claim_with_children(connection, id, ClaimRead::Dispatch(ledger))
 }
 
 enum ClaimRead<'a> {
-    Dispatch(&'a mut dyn FnMut(LedgerEntry)),
+    Dispatch(&'a mut dyn FnMut(LedgerEntryRef<'_>)),
     Stored(Option<Vec<SubscriptionAvailability>>),
     Runtime(&'a mut Result<RuntimeQuotas, StoreError>),
 }

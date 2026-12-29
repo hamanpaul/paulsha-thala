@@ -2,6 +2,8 @@
 
 #[cfg(all(unix, feature = "test-support"))]
 mod common;
+#[path = "common/migrated_store.rs"]
+mod migrated_store;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -139,6 +141,40 @@ fn now() -> u64 {
 /// 見 `Fixture::settle_daemon_clock`：可容忍的牆鐘倒退幅度上限（秒）。
 const DAEMON_CLOCK_MARGIN_SECS: u64 = 2;
 
+#[test]
+fn report_store_copies_keep_the_schema_audit_and_independent_writes() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let reference = open_path(&a.path().join("fresh.sqlite")).unwrap();
+    let first = migrated_store::open(&a.path().join("state.sqlite"));
+    let second = migrated_store::open(&b.path().join("state.sqlite"));
+    for key in [
+        "journal_mode",
+        "foreign_keys",
+        "recursive_triggers",
+        "synchronous",
+        "schema_version",
+        "user_version",
+        "busy_timeout",
+    ] {
+        let value = |db: &rusqlite::Connection| {
+            db.pragma_query_value(None, key, |row| row.get::<_, rusqlite::types::Value>(0))
+                .unwrap()
+        };
+        assert_eq!(value(&first), value(&reference), "{key}");
+        assert_eq!(value(&second), value(&reference), "{key}");
+    }
+    let count =
+        |db: &rusqlite::Connection, sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    let audit = "SELECT count(*) FROM mutation_audit WHERE table_name = 'dispatch_gates'";
+    for connection in [&reference, &first] {
+        connection.execute("INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq) VALUES ('report', 'intake_closed', 'installer', 'check', 1)", []).unwrap();
+        assert_eq!(count(connection, audit), 2);
+    }
+    assert_eq!(count(&second, audit), 0);
+    assert_eq!(count(&second, "SELECT count(*) FROM dispatch_gates"), 0);
+}
+
 struct Fixture {
     root: TempDir,
     store: StoreConnectionReceipt,
@@ -173,7 +209,7 @@ impl Fixture {
     /// 安裝前先調整凍結內容（bypass audit 需要真實的 `base_commit`）。
     fn with_freeze(edit: impl FnOnce(&mut MeasurementFreezeRecord)) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let store = open_path(&root.path().join("state.sqlite")).unwrap();
+        let store = migrated_store::open(&root.path().join("state.sqlite"));
         let mut freeze = sample_freeze("owner/repo");
         edit(&mut freeze);
         if freeze.route_version == RouteVersionKind::NoCopilot {

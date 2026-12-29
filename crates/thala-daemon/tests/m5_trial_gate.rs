@@ -3,6 +3,8 @@
 //! M5 WP4（`m5-trial-gate`）的 CLI 測試。WP4-1 只驗參數樹與退出碼；各 handler 的實際行為由後續子任務補上。
 
 mod common;
+#[path = "common/migrated_store.rs"]
+mod migrated_store;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -378,9 +380,7 @@ impl Site {
         let releases = runtime.root.path().join("releases");
         config.paths.release_root = releases.to_string_lossy().into_owned();
 
-        common::initialize_test_store(&config).expect("initialize test store");
-        let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-            .expect("open test store");
+        let connection = migrated_store::open(Path::new(&config.paths.state_db));
         let rc_build = build_id_of_tree(&tree);
         let manifest = release_manifest(rc_build);
         thala_store::write::record_release_manifest(&connection, &manifest)

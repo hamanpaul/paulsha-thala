@@ -8,7 +8,9 @@ pub fn make_tree_writable(path: &Path) -> io::Result<()> {
     if metadata.file_type().is_symlink() {
         return Ok(());
     }
+    // Windows 只解除唯讀屬性。Unix 另以 mode 只補擁有者寫入權限。
     #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
     if metadata.permissions().readonly() {
         let mut permissions = metadata.permissions();
         permissions.set_readonly(false);

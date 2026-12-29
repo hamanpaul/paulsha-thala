@@ -873,13 +873,14 @@ fn run_cargo_test(
                         .get("package_id")
                         .and_then(serde_json::Value::as_str)
                     {
-                        build_scripts.insert(id.to_owned(), message.clone());
+                        build_scripts.insert(id.to_owned(), message);
                     }
                 }
                 _ => {}
             }
         }
     }
+    drop(output);
     let success = !timed_out && build_exit == Some(0) && build_finished == Some(true);
     if !success {
         gate_diagnostic(stderr_log, format_args!(
@@ -905,13 +906,12 @@ fn run_cargo_test(
             stragglers_killed,
         ));
     }
-    executables.sort_by_key(|(path, _, _)| {
-        path.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-    });
+    // Cargo 的 JSON 路徑已是有效 UTF-8。同檔名仍沿用 Cargo 回報的順序。
+    executables.sort_by(|a, b| a.0.file_name().cmp(&b.0.file_name()));
     let worktree_root = worktree.canonicalize()?;
     let target_root = target.canonicalize()?;
     let baseline = read_baseline(runtime_dir, launch)?;
+    let tracked = tracked_paths(&baseline, executables.len());
     let mut artifacts = Vec::new();
     for (executable, _, _) in &executables {
         let canonical = match executable.canonicalize() {
@@ -955,10 +955,7 @@ fn run_cargo_test(
         }
         let relative_text = canonical_relative_path(&canonical, &worktree_root)
             .ok_or_else(|| invalid_input("artifact escaped worktree"))?;
-        if baseline
-            .iter()
-            .any(|entry| same_relative_path(&entry.path, &relative_text))
-        {
+        if tracked(&relative_text) {
             gate_diagnostic(
                 stderr_log,
                 "CargoTest artifact overwrote a tracked baseline file",
@@ -1000,6 +997,7 @@ fn run_cargo_test(
             unchanged_after_run: false,
         });
     }
+    drop(baseline);
     if artifacts.is_empty() {
         gate_diagnostic(stderr_log, "CargoTest build produced no test executables")?;
         crate::envelope_io::write_json_atomic(runtime_dir.join("gate-artifacts.json"), &artifacts)?;
@@ -1622,6 +1620,27 @@ fn canonical_relative_path(path: &Path, root: &Path) -> Option<String> {
     }
 }
 
+fn tracked_paths(
+    baseline: &[thala_domain::job::TrackedFileBaseline],
+    queries: usize,
+) -> impl Fn(&str) -> bool + Copy + '_ {
+    // Windows 仍須處理分隔符與大小寫。逐位元組比對的平台先核對 Git 路徑順序。
+    let sorted = cfg!(not(windows))
+        && queries > 1
+        && baseline.windows(2).all(|pair| pair[0].path <= pair[1].path);
+    move |path| {
+        if sorted {
+            baseline
+                .binary_search_by(|entry| entry.path.as_str().cmp(path))
+                .is_ok()
+        } else {
+            baseline
+                .iter()
+                .any(|entry| same_relative_path(&entry.path, path))
+        }
+    }
+}
+
 fn same_relative_path(left: &str, right: &str) -> bool {
     #[cfg(windows)]
     {
@@ -1644,4 +1663,31 @@ pub fn capture_with_adopted_reaping_for_test(
     stderr_log: &mut File,
 ) -> io::Result<(Option<i32>, bool, Vec<u8>, u32)> {
     run_capture_with_adopted_reaping(command, launch, 1, runtime_dir, stderr_log, true)
+}
+
+#[cfg(test)]
+mod path_tests {
+    #[test]
+    fn tracked_paths_preserve_unsorted_duplicates_and_platform_rules() {
+        let mut files =
+            ["a", "b/c", "b/c", "z", "目錄/d"].map(|path| thala_domain::job::TrackedFileBaseline {
+                path: path.to_owned(),
+                mode: 0o644,
+                digest: thala_domain::digest::Digest([1; 32]),
+            });
+        for _ in 0..2 {
+            for queries in [1, 5] {
+                let tracked = super::tracked_paths(&files, queries);
+                for entry in &files {
+                    assert!(tracked(&entry.path));
+                }
+                for missing in ["", "b", "b/cd", "z/a", "目錄"] {
+                    assert!(!tracked(missing));
+                }
+                assert_eq!(tracked("B/c"), cfg!(windows));
+                assert_eq!(tracked(r"b\c"), cfg!(windows));
+            }
+            files.reverse();
+        }
+    }
 }

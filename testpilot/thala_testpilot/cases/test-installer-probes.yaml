@@ -1,0 +1,15 @@
+id: test-installer-probes
+name: C9 跨程序重啟測試能抓到 29 秒觀察窗與缺漏的最後一次探測
+tools:
+- git
+- cargo
+steps:
+- id: run
+  command:
+  - installer-probes
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    candidate_passed: 3
+    detected: 2

@@ -106,6 +106,8 @@ class PluginTests(unittest.TestCase):
                 "compare-installer-processes",
                 "test-installer-pid",
                 "test-installer-process",
+                "test-installer-process-clock",
+                "test-installer-probes",
                 "release-native",
                 "measure-egress-dense",
                 "measure-egress-evidence",

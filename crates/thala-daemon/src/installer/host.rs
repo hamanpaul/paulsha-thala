@@ -1324,13 +1324,43 @@ pub fn run_fixture_cli(
     current_dir: PathBuf,
     target: &dyn InstallTargetPort,
 ) -> u8 {
-    run_cli_inner(arguments, environment, current_dir, Some(target))
+    run_fixture_cli_with_sleep(
+        arguments,
+        environment,
+        current_dir,
+        target,
+        std::thread::sleep,
+    )
 }
+
+struct Fixture<'a> {
+    target: &'a dyn InstallTargetPort,
+    #[cfg(feature = "test-support")]
+    sleep: fn(Duration),
+}
+
+/// 跨程序測試以同一個安裝流程執行，在父程序核對每個等待要求後才繼續。
+#[cfg(feature = "test-support")]
+pub fn run_fixture_cli_with_sleep(
+    arguments: Vec<OsString>,
+    environment: BTreeMap<String, String>,
+    current_dir: PathBuf,
+    target: &dyn InstallTargetPort,
+    sleep: fn(Duration),
+) -> u8 {
+    run_cli_inner(
+        arguments,
+        environment,
+        current_dir,
+        Some(Fixture { target, sleep }),
+    )
+}
+
 fn run_cli_inner(
     arguments: Vec<OsString>,
     environment: BTreeMap<String, String>,
     current_dir: PathBuf,
-    target: Option<&dyn InstallTargetPort>,
+    target: Option<Fixture<'_>>,
 ) -> u8 {
     if arguments.get(1).and_then(|s| s.to_str()) == Some("--build-info") {
         println!(
@@ -1506,8 +1536,9 @@ fn dispatch_with_target(
     state: &Path,
     environment: &BTreeMap<String, String>,
     current_dir: &Path,
-    target_override: Option<&dyn InstallTargetPort>,
+    fixture: Option<Fixture<'_>>,
 ) -> Result<u8, InstallerError> {
+    let target_override = fixture.as_ref().map(|f| f.target);
     if matches!(command, Command::Status) {
         let run: InstallerRunRecord = read_json(&state.join("journal.json"))?;
         println!("{}", serde_json::to_string_pretty(&run).map_err(io_error)?);
@@ -1699,7 +1730,7 @@ fn dispatch_with_target(
                     legacy_root: Some(root),
                     legacy: &legacy,
                     target: selected,
-                    sleep: std::thread::sleep,
+                    sleep: fixture.as_ref().map_or(std::thread::sleep, |f| f.sleep),
                     now: monotonic_now,
                     kill_seq: installer_kill_seq(environment),
                     kill_point: installer_kill_point(environment),

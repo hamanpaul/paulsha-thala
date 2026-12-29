@@ -35,6 +35,7 @@ FIELDS = {
 CLOCKS = {
     "test-github-backoff-wall": "test-github-backoff-deadline",
     "test-stall-wall": "test-stall-deadline",
+    "test-installer-process": "test-installer-process-clock",
     "test-installer-wall": "test-installer-clock",
     "test-shutdown-wall": "test-shutdown-clock",
     "test-regressions-rc-wall": "test-regressions-rc",

@@ -8,7 +8,7 @@ import re
 from .build import probe_case
 from .ci import policy, python_checks, source_tree_contract, t0, workspace
 from .closures import closures
-from .compare import compare
+from .compare import checkout, compare
 from .containers import build_image, container_suite, harness_dependencies
 from .cross_checks import (
     fixture_threads,
@@ -102,6 +102,68 @@ def cargo(run: Run, subcommand: str, *args: str) -> dict:
         subcommand in {"test", "check", "fmt", "clippy", "build"}, "不支援的 Cargo 命令"
     )
     return summary(run.run("cargo", subcommand, *args, merge=True))
+
+
+def installer_probes(run: Run) -> dict:
+    # 只修改暫存 checkout，同一個測試目標先驗候選版本身，再跑兩種錯誤版本。
+    repo = run.work / "candidate"
+    checkout(run, repo, run.run("git", "rev-parse", "HEAD").text().strip())
+    path = repo / "crates/thala-daemon/src/installer/host.rs"
+    source = path.read_text()
+    minimum = "legacy.restart_period_secs().saturating_mul(2).max(30)"
+    probes = "for tick in 0..=window.saturating_mul(10)"
+    check(
+        source.count(minimum) == source.count(probes) == 1,
+        "找不到唯一的 C9 觀察窗和探測迴圈",
+    )
+    prefix = "c9_restart_check_window_"
+    full = prefix + "observes_full_thirty_seconds"
+    last = prefix + "checks_last_probe"
+    writer = prefix + "uses_adapter_period_other_process"
+    results = {}
+    for scenario, code, failures in [
+        ("candidate", source, set()),
+        ("29s", source.replace(minimum, minimum.replace("(30)", "(29)")), {full, last}),
+        ("no_final_probe", source.replace(probes, probes.replace("..=", "..")), {last}),
+    ]:
+        if scenario != "candidate":
+            path.write_text(code)
+        sample = run.run(
+            "cargo",
+            "test",
+            "--locked",
+            "-p",
+            "thala-daemon",
+            "--features",
+            "test-support",
+            "--test",
+            "c9_installer_process",
+            "--",
+            prefix,
+            cwd=repo,
+            merge=True,
+            require_success=False,
+            env={"CARGO_TARGET_DIR": str(run.work / "target")},
+        )
+        stats = summary(sample)
+        tests = re.findall(
+            r"^test (\S+) \.\.\. (ok|FAILED)$", sample.text(), re.MULTILINE
+        )
+        expected = {
+            name: "FAILED" if name in failures else "ok"
+            for name in (full, last, writer)
+        }
+        check(
+            len(tests) == 3
+            and dict(tests) == expected
+            and stats["ignored"] == 0
+            and stats["failed"] == len(failures)
+            and stats["passed"] == 3 - len(failures)
+            and stats["exit_code"] == (101 if failures else 0),
+            f"C9 {scenario} 的通過與失敗項目不符，請檢查 {sample.stdout.name}",
+        )
+        results[scenario] = dict(tests)
+    return {"candidate_passed": 3, "detected": 2, "scenarios": results}
 
 
 def forge_phases(output: str, rounds: int = 3) -> dict:
@@ -287,5 +349,6 @@ actions = {
     "gate": gate,
     "cargo": cargo,
     "forge-timing": forge_timing,
+    "installer-probes": installer_probes,
     "regressions": regressions,
 }

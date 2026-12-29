@@ -65,7 +65,7 @@ class IgnoredReview:
             self.note(case, name, status == "ok", target)
             start = result.end()
 
-    def inspect(self, case, ok, folder, read):
+    def inspect(self, case, ok, folder, read, _metrics=None):
         if case not in INVENTORIES | CARGO | ROOT | GUEST | {
             "compare-snapshot-tick",
             "measure-snapshot-tick",

@@ -13,7 +13,7 @@ from statistics import median
 
 from .compare import BASE
 from .ignored import IgnoredReview
-from .inventory import PASSED_CASE
+from .inventory import PASSED_CASE, checked_counts, differences
 from .process import CheckFailed, Run, check
 
 # 欄位名稱、顯示單位、原始值除數與目標倍率。
@@ -190,7 +190,7 @@ def collect(
     base: str,
     *,
     archive: Path | None = None,
-    review: IgnoredReview | None = None,
+    inspect=None,
     clocks: bool = False,
 ):
     attempts = []
@@ -286,11 +286,11 @@ def collect(
                     check(
                         identity == [revision, tree], "報告與目前候選版本或來源樹不符"
                     )
-                    if review is not None:
-                        review.inspect(case, ok, folder, read)
+                    m = read(folder / "metrics.json") if ok else None
+                    if inspect is not None:
+                        inspect(case, ok, folder, read, m)
                     if not ok:
                         continue
-                    m = read(folder / "metrics.json")
                     check(
                         (m["revision"], m["tree"]) == (revision, tree), "來源版本不一致"
                     )
@@ -472,8 +472,75 @@ def render(data, manifest, *, clocks=False):
     }
 
 
+def coverage(roots, out, revision, tree, base):
+    # 舊報告只提供基準清單。兩次執行可以用不同版本的外掛，不跨報告比較耗時。
+    check(len(roots) == 2, "依序提供基準清單與候選清單的兩個執行目錄")
+    identities = list(
+        (roots[0] / "plugins/thala/reports").glob(
+            "*/artifacts/compare-test-inventory/run/001.out"
+        )
+    )
+    check(len(identities) == 1, "需要一份成功的原版清單")
+    inventories = []
+    manifests = []
+    for previous, root, identity in [
+        (True, roots[0], identities[0].read_text().split()),
+        (False, roots[1], [revision, tree]),
+    ]:
+
+        def inspect(case, ok, folder, read, m, previous=previous):
+            check(ok and folder.name == "run", "測試清單來源執行失敗")
+            if previous:
+                check(case == "compare-test-inventory", "缺少原版清單")
+                source, prefix = folder / "baseline", "baseline_"
+            else:
+                check(
+                    case in {"test-workspace-inventory", "measure-workspace-cpu"},
+                    "缺少候選版清單",
+                )
+                source, prefix = folder, ""
+            check(
+                m["gates"] == 1 and m["failed"] == 0 and m["checkout_clean"] is True,
+                "需要乾淨版本通過完整測試",
+            )
+            if previous:
+                check(m["baseline"] == base, "原版清單的基準不同")
+            inventories.append(
+                checked_counts(
+                    read(source / "inventory.json"),
+                    m[prefix + "passed"],
+                    m[prefix + "ignored"],
+                )
+            )
+
+        rev, source_tree = identity
+        _, manifest = collect(
+            [root],
+            rev,
+            source_tree,
+            base,
+            archive=out / ("reference" if previous else "candidate"),
+            inspect=inspect,
+        )
+        check(len(manifest["attempts"]) == 1, "每個執行目錄只能有一份測試清單")
+        manifests.append(manifest)
+    check(len(inventories) == 2, "測試清單缺漏或重複")
+    (out / "manifest.json").write_text(
+        json.dumps(manifests, indent=2, sort_keys=True) + "\n"
+    )
+    old, new = inventories
+    return {
+        "baseline": base,
+        "baseline_tests": old["tests"].total(),
+        "tests": new["tests"].total(),
+        "ignored": new["ignored"].total(),
+        "targets": new["targets"].total(),
+        **differences(out, old, new),
+    }
+
+
 def report(run: Run, mode: str = "performance") -> dict:
-    check(mode in {"performance", "ignored", "clocks"}, "報告種類無效")
+    check(mode in {"performance", "ignored", "clocks", "coverage"}, "報告種類無效")
     review = IgnoredReview() if mode == "ignored" else None
     paths = os.environ.get("THALA_TESTPILOT_REPORTS", "").split(os.pathsep)
     if not all(paths):
@@ -483,13 +550,15 @@ def report(run: Run, mode: str = "performance") -> dict:
     base = os.environ.get("THALA_TESTPILOT_BASE", BASE)
     check(re.fullmatch("[0-9a-f]{40}", base), "比較基準無效")
     try:
+        if mode == "coverage":
+            return coverage(roots, run.out, revision, tree, base)
         data, manifest = collect(
             roots,
             revision,
             tree,
             base,
             archive=run.out / "sources",
-            review=review,
+            inspect=review.inspect if review else None,
             clocks=mode == "clocks",
         )
         text, metrics = (

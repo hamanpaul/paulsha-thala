@@ -30,7 +30,8 @@ out="$PWD/target/testpilot"
 | Cargo 原始測試流程 | `test-workspace`、`test-workspace-all`、`test-daemon-support` |
 | Linux 派送延遲與暫存目錄 | `measure-jpv8-io`、`measure-jpv8-tmpfs`、`test-workspace-tmpfs` |
 | WP14b 建置識別、Core 重啟、provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8`、`test-core-restart` |
-| GitHub 實際退避時間 | `test-github-backoff` |
+| GitHub 限流、重試與監控 | `test-github-backoff` |
+| 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall` |
 | 七個正式執行檔、ELF 各區段、CLI 和建置身分 | `release-native`、`release-x86-64` |
 | 七檔壓縮順序與逐檔還原 | `release-archive` |
 | 離線 gh 呼叫記錄 | `compare-forge-log` |

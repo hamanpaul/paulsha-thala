@@ -457,14 +457,24 @@ where
             break;
         }
         let request_now = now_unix();
-        match thala_store::write::reserve_forge_api_request(
+        let verdict = thala_store::write::reserve_forge_api_request(
             connection,
             request_now,
             access.hourly_request_limit,
             FORGE_WINDOW_SECS,
         )
-        .map_err(store_error)?
-        {
+        .map_err(store_error)?;
+        #[cfg(feature = "test-support")]
+        if let ForgeRefreshVerdict::Deferred { until_unix } = verdict {
+            // 回報實際核對的時刻與資料庫期限，讓測試等到這一輪判斷完成。
+            if let Some(clock) = test_forge_clock() {
+                fs::write(
+                    clock.with_extension("deferred"),
+                    format!("{request_now} {until_unix}"),
+                )?;
+            }
+        }
+        match verdict {
             ForgeRefreshVerdict::Allowed => {
                 let first = service_request(
                     connection,
@@ -952,7 +962,19 @@ fn store_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
 
+#[cfg(feature = "test-support")]
+fn test_forge_clock() -> Option<PathBuf> {
+    std::env::var_os("THALA_TEST_FORGE_CLOCK").map(PathBuf::from)
+}
+
 fn unix_now() -> u64 {
+    #[cfg(feature = "test-support")]
+    if let Some(clock) = test_forge_clock() {
+        return fs::read_to_string(clock)
+            .expect("讀取測試用的 GitHub 時鐘")
+            .parse()
+            .expect("GitHub 時鐘必須是 Unix 秒數");
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())

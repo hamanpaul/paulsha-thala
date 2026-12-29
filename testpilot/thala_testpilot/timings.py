@@ -536,6 +536,34 @@ def statx_count(lines: list[str]) -> int:
     )
 
 
+def installer_processes(run: Run) -> dict:
+    before, rev = baseline(run)
+    variants = build_pair(run, before, "installer_processes")
+    cpu = str(min(os.sched_getaffinity(0)))
+    rows = []
+    for index in range(8):
+        for label, ctx, tool in variants[::-1] if index % 2 else variants:
+            sample = ctx.run("taskset", "-c", cpu, tool, "32", "命令  參數", " ")
+            scans, seen, elapsed, cpu_ns = map(int, sample.text().split())
+            check(
+                scans == 32 and seen >= scans and min(elapsed, cpu_ns) > 0,
+                "程序清查次數、筆數或計時不符",
+            )
+            rows.append(
+                {
+                    "workload": "installer-process-cpu",
+                    "version": label,
+                    "round": index + 1,
+                    "iterations": scans,
+                    "records": seen,
+                    "ns": elapsed,
+                    "cpu_ns": cpu_ns,
+                    **sample.metrics(),
+                }
+            )
+    return {"baseline": rev, "cpu": int(cpu), **record(run, rows)}
+
+
 def process_start(run: Run) -> dict:
     before, rev = baseline(run)
     variants = build_pair(run, before, "process_start")

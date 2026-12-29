@@ -26,6 +26,12 @@ use super::cortex_writers::{
 use super::{InstallerError, LegacyAdapterPort};
 use thala_domain::replacement_fence::LegacyScanRecord;
 
+// 整合測試也會直接載入此模組，並沿用正式函式庫的 WriterProbePort。
+#[cfg(test)]
+thread_local! {
+    pub(super) static SHUTDOWN_CLOCK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
 /// 交接時凍結的清冊與探測設定。
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -347,9 +353,7 @@ impl<
     fn shutdown_acknowledged(&self, timeout_secs: u64) -> Result<bool, InstallerError> {
         let now = Instant::now;
         #[cfg(test)]
-        let clock = self.writer.shutdown_clock();
-        #[cfg(test)]
-        let now = || clock.map_or_else(now, std::cell::Cell::get);
+        let now = || SHUTDOWN_CLOCK.get().unwrap_or_else(now);
         let deadline = now()
             .checked_add(Duration::from_secs(timeout_secs))
             .ok_or_else(|| InstallerError::Adapter("期限溢位".into()))?;
@@ -377,8 +381,8 @@ impl<
             }
             let wait = remaining.min(Duration::from_millis(100));
             #[cfg(test)]
-            if let Some(clock) = clock {
-                clock.set(clock.get() + wait);
+            if let Some(time) = SHUTDOWN_CLOCK.get() {
+                SHUTDOWN_CLOCK.set(Some(time + wait));
                 continue;
             }
             std::thread::sleep(wait);

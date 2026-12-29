@@ -63,6 +63,7 @@ from .timings import (
 from .transactions import (
     authorizer,
     dispatch_cache,
+    dispatch_gates,
     ledger_store,
     snapshot_filters,
     statement_cache,
@@ -130,6 +131,7 @@ actions = {
     "history": history,
     "job-rows": job_rows,
     "gate-records": gate_records,
+    "dispatch-gates": dispatch_gates,
     "merge-queue": merge_queue,
     "ledger-joins": ledger_joins,
     "reservations": reservations,

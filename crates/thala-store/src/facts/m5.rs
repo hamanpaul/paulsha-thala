@@ -269,7 +269,7 @@ pub fn launch_permitted(connection: &Connection, now_unix: u64) -> Result<bool, 
         thala_domain::measurement::measurement_input(&freeze).map_err(StoreError::InvalidData)?;
     }
     Ok(
-        thala_domain::release::launch_allowed(&crate::facts::load_dispatch_gates(connection)?)
+        thala_domain::release::launch_allowed(&crate::facts::load_open_dispatch_gates(connection)?)
             && envelope_observation_fresh(connection, now_unix)?,
     )
 }

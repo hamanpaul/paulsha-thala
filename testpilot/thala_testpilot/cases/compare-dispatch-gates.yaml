@@ -1,0 +1,18 @@
+id: compare-dispatch-gates
+name: 對照派工 gate 完整歷史、尚未關閉的記錄及錯誤優先順序
+tools:
+- cargo
+- rustc
+- taskset
+- git
+steps:
+- id: run
+  command:
+  - dispatch-gates
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    checks: 169
+    workloads: 4
+    samples: 40

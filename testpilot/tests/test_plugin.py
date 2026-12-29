@@ -52,6 +52,7 @@ class PluginTests(unittest.TestCase):
                 "test-github-backoff",
                 "test-github-backoff-deadline",
                 "test-github-backoff-wall",
+                "compare-dispatch-gates",
                 "test-trial-gate",
                 "test-stall-deadline",
                 "test-stall-wall",

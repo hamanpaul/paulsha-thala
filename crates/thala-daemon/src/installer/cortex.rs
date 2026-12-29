@@ -345,32 +345,43 @@ impl<
         Ok(())
     }
     fn shutdown_acknowledged(&self, timeout_secs: u64) -> Result<bool, InstallerError> {
-        let deadline = Instant::now()
+        let now = Instant::now;
+        #[cfg(test)]
+        let clock = self.writer.shutdown_clock();
+        #[cfg(test)]
+        let now = || clock.map_or_else(now, std::cell::Cell::get);
+        let deadline = now()
             .checked_add(Duration::from_secs(timeout_secs))
             .ok_or_else(|| InstallerError::Adapter("期限溢位".into()))?;
         loop {
             // 同步探測若本身卡住，無法在此強制中斷。
-            if Instant::now() >= deadline {
+            if now() >= deadline {
                 return Ok(false);
             }
             let processes = detect_process_writers(&self.writer)
                 .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
-            if Instant::now() >= deadline {
+            if now() >= deadline {
                 return Ok(false);
             }
             let units = detect_systemd_writers(&self.writer)
                 .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
-            if Instant::now() >= deadline {
+            if now() >= deadline {
                 return Ok(false);
             }
             if processes.is_empty() && units.is_empty() {
                 return Ok(true);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(now());
             if remaining.is_zero() {
                 return Ok(false);
             }
-            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+            let wait = remaining.min(Duration::from_millis(100));
+            #[cfg(test)]
+            if let Some(clock) = clock {
+                clock.set(clock.get() + wait);
+                continue;
+            }
+            std::thread::sleep(wait);
         }
     }
     fn authority_scan(&self) -> Result<LegacyScanRecord, InstallerError> {

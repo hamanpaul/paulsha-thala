@@ -1224,6 +1224,7 @@ impl Drop for Children {
 
 #[test]
 fn rehearsal_stops_only_marked_process() {
+    let _windows = super::tests::RestartWindows::expect(1);
     use super::InstallerStepKind;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;

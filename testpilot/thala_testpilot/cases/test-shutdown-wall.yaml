@@ -1,0 +1,27 @@
+id: test-shutdown-wall
+name: 以系統時間實等 30 秒，關機未確認時保留檔案與刪除紀錄
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --config
+  - 'env.THALA_TEST_INSTALLER_WALL_CLOCK="1"'
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - --exact
+  - installer::cortex_tests::removal_refuses_unconfirmed_shutdown_without_mutation
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+    passed: 1

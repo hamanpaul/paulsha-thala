@@ -61,6 +61,8 @@ cargo test -p thala-testkit --lib
 cargo test -p thala-domain --test invalidation_matrix --test c2_lineage_chain
 ```
 
+`test-harvest-recovery` 執行 K6 兩個收取中斷案例。重啟 daemon 後，Core 仍須完成收取並寫入唯一的結果。若 daemon 先於測試讀回結果就要清理，會在記錄 Deleted 前暫停。測試讀到暫停標記時要求 terminal 已收取，工作目錄及 Git 登記仍存在。原有的 claim 結案與清理檢查照常執行。
+
 F-CT7 啟動時，daemon 可能早於 Core 回報就緒。測試等候首次發布 `core-runtime.json`，逾時或內容損壞仍會失敗。已觀測到 PID 的 F-C8C2 不等待替代程序。
 
 容器 F-C8C2 沿用 F-CT7 的暫停方式，確認仍是觀測到的 Core，再取得 SQLite 寫入鎖並暫停該程序。釋放寫入鎖之後才呼叫 drain，讓寫入 terminal、重建與收取維持原有順序。

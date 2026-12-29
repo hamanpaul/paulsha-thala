@@ -72,6 +72,7 @@ class PluginTests(unittest.TestCase):
                 "measure-daemon-intervals",
                 "test-daemon-fixtures",
                 "test-daemon-seeds",
+                "test-harvest-recovery",
                 "measure-workspace-cpu",
                 "measure-monitor-open",
                 "probe-snapshot-pages",

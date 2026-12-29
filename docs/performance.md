@@ -211,6 +211,12 @@ cargo test -p thala-daemon --features test-support --lib -- connection_names_ sa
 cargo test -p thala-daemon --features test-support --test m5_egress_verdict_cli --test m5_gate_egress_cli --test r101_fix_f15_egress_verdict_chain
 ```
 
+### 外連事件收據
+
+檢查、封存和驗證收據時分段讀取事件檔。檢查及封存每次讀取 32 KiB 再延伸到換行，依原有分行規則剖析各筆事件。原始位元組與重新編碼的 JSON 陣列各自計算摘要。封存仍在檢查兩個來源已排空之後另讀一次原始檔。記憶體用量仍受單筆特長資料影響。
+
+`compare-capture-receipts` 讓兩版各自對同一份 524,288 筆的合成輸入建立收據，分別量封存和驗證耗時、峰值 RSS，核對收據內容，再確認修改一個位元組且長度相同時驗證會失敗。`test-capture-receipts` 涵蓋跨批次資料、混合換行、末筆毀損時的錯誤順序和記憶體用量。`test-egress-capture` 跑完整外連擷取腳本整合測試。
+
 ## 歷史 snapshot
 
 `test-snapshot-scans` 核對全部、能力及額度三組掃描，涵蓋列順序、錯誤、隔離狀態與每輪呼叫次數。用 `compare-snapshot-tick` 比較讀取三萬筆觀測並完整重播 25 輪的時間和峰值記憶體。

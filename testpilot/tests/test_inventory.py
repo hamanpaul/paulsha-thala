@@ -191,6 +191,30 @@ class IntervalTests(unittest.TestCase):
             [["parent", 12]],
         )
 
+    def test_failed_intervals_keep_the_exit_code_and_child_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            path = out / "004.out"
+            path.write_text(
+                "     Running unittests src/lib.rs (target/debug/deps/thala_daemon)\n"
+                "running 4 tests\ntest bad ... FAILED\ntest skip ... ignored\n"
+                "test parent ... \nrunning 1 test\ntest child ... FAILED\n"
+                "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+                "FAILED\ntest last ... ok\n"
+                "test result: FAILED. 1 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out;\n"
+            )
+            run = Mock(out=out, next_stdout=path)
+            run.run.return_value = Sample(101, 10, 0, 0, 1, path, out / "004.err")
+            with patch("thala_testpilot.inventory.fake_harness"):
+                result = daemon_lib(run, "intervals")
+            self.assertFalse(run.run.call_args.kwargs["require_success"])
+            self.assertEqual((result["exit_code"], result["failed"]), (101, 2))
+            self.assertEqual(result["timed"], 1)
+            self.assertEqual(
+                json.loads((out / "intervals.json").read_text()), [["last", 0]]
+            )
+            self.assertEqual(result["failed_ns"], [["bad", 0], ["parent", 0]])
+
     def test_missing_or_truncated_output_is_not_a_valid_timing(self):
         for data, available in [
             (b"test foo ... ok\n", 100),

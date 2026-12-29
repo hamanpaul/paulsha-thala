@@ -59,7 +59,9 @@ def summary(result: Sample) -> dict:
     )
 
 
-def observed_intervals(data: bytes, offsets: list[tuple[int, int]]) -> list:
+def observed_intervals(
+    data: bytes, offsets: list[tuple[int, int]], failed: list | None = None
+) -> list:
     """用單執行緒 libtest 各行完成時的輸出長度定位時間。"""
     start = re.search(rb"^running (\d+) tests?\r?\n", data, re.MULTILINE)
     check(start is not None, "找不到 libtest 開始列")
@@ -74,7 +76,7 @@ def observed_intervals(data: bytes, offsets: list[tuple[int, int]]) -> list:
     total = 0
     # 隔離子程序會在父項的「... 」和單獨一行「ok」之間印出自己的測試摘要。
     for line in re.finditer(
-        rb"^test (\S+) \.\.\. (?:(ok|ignored(?:, [^\n]*)?)\r?\n|[^\n]*\n(?s:.*?)^ok\r?\n)",
+        rb"^test (\S+) \.\.\. (?:(ok|FAILED|ignored(?:, [^\n]*)?)\r?\n|[^\n]*\n(?s:.*?)^(ok|FAILED)\r?\n)",
         data,
         re.MULTILINE,
     ):
@@ -82,8 +84,12 @@ def observed_intervals(data: bytes, offsets: list[tuple[int, int]]) -> list:
             continue
         total += 1
         now = stamp(line.end())
-        if line[2] in (None, b"ok"):
+        status = line[2] or line[3]
+        if status == b"ok":
             rows.append([line[1].decode(), now - last])
+        elif status == b"FAILED":
+            check(failed is not None, "測試有失敗項目")
+            failed.append([line[1].decode(), now - last])
         last = now
     check(total == int(start[1]), "單項測試與 libtest 宣告數不符")
     return rows
@@ -172,16 +178,23 @@ def daemon_lib(run: Run, mode: str = "all") -> dict:
         "--test-threads=1",
         "--format=pretty",
         merge=True,
+        require_success=False,
         observe=sample,
     )
     sample(None)
-    metrics = summary(result)
     (run.out / "offsets.json").write_text(json.dumps(offsets) + "\n")
-    rows = observed_intervals(stdout.read_bytes(), offsets)
-    check(len(rows) == metrics["passed"] > 0, "單項測試與 libtest 通過數不符")
+    metrics = summary(result)
+    failed = []
+    rows = observed_intervals(stdout.read_bytes(), offsets, failed)
+    check(len(rows) == metrics["passed"], "單項測試與 libtest 通過數不符")
+    check(len(failed) == metrics["failed"], "單項測試與 libtest 失敗數不符")
+    check(rows or failed, "未計時任何測試")
     (run.out / "intervals.json").write_text(json.dumps(rows, indent=2) + "\n")
     return dict(
-        metrics, timed=len(rows), longest_ns=sorted(rows, key=lambda r: -r[1])[:20]
+        metrics,
+        timed=len(rows),
+        failed_ns=failed,
+        longest_ns=sorted(rows, key=lambda r: -r[1])[:20],
     )
 
 

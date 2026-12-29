@@ -3884,38 +3884,34 @@ pub fn load_uid_leases(
          FROM uid_leases WHERE released_seq IS NULL ORDER BY leased_seq, lease_id"
     };
     let mut statement = connection.prepare(sql)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, u32>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, Option<i64>>(7)?,
-                row.get::<_, Option<i64>>(8)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter()
-        .map(|row| {
-            let (id, pool, uid, gid, job, attempt, leased, cleared, released) = row;
+    let mut rows = statement.query([])?;
+    let mut leases = Ok(Vec::new());
+    while let Some(row) = rows.next()? {
+        let id = text_column(row, 0)?;
+        let pool = text_column(row, 1)?;
+        let uid = row.get::<_, i64>(2)?;
+        let gid = row.get::<_, i64>(3)?;
+        let job = text_column(row, 4)?;
+        let attempt = row.get::<_, u32>(5)?;
+        let leased = row.get::<_, i64>(6)?;
+        let cleared = row.get::<_, Option<i64>>(7)?;
+        let released = row.get::<_, Option<i64>>(8)?;
+        // 同 dispatch gate，後續 SQLite 欄位錯誤優先於已遇到的資料錯誤。
+        leases = leases.and_then(|mut records| {
             let seq = |value: i64, label: &str| {
                 u64::try_from(value)
                     .map(Seq)
                     .map_err(|_| StoreError::InvalidData(format!("{label} 為負值")))
             };
-            Ok(thala_domain::job::UidLeaseRecord {
-                id: thala_domain::job::UidLeaseId(id),
+            records.push(thala_domain::job::UidLeaseRecord {
+                id: thala_domain::job::UidLeaseId(id.into_owned()),
                 pool: decode_quoted(&pool)?,
                 uid: u32::try_from(uid)
                     .map_err(|_| StoreError::InvalidData("UID lease uid 超出 u32".into()))?,
                 gid: u32::try_from(gid)
                     .map_err(|_| StoreError::InvalidData("UID lease gid 超出 u32".into()))?,
                 job: JobRef {
-                    job: JobId::from(job),
+                    job: JobId::from(job.into_owned()),
                     attempt,
                 },
                 leased_seq: seq(leased, "UID lease sequence")?,
@@ -3925,9 +3921,11 @@ pub fn load_uid_leases(
                 released_seq: released
                     .map(|value| seq(value, "UID release sequence"))
                     .transpose()?,
-            })
-        })
-        .collect()
+            });
+            Ok(records)
+        });
+    }
+    leases
 }
 
 /// Load credential grants for one attempt in durable sequence order.
@@ -3942,54 +3940,47 @@ pub fn load_credential_grants(
          WHERE (?1 IS NULL OR (job_id = ?1 AND attempt = ?2))
          ORDER BY seq, grant_id",
     )?;
-    let rows = statement
-        .query_map(
-            params![
-                job.map(|value| value.job.as_ref()),
-                job.map(|value| value.attempt)
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u32>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, Option<i64>>(6)?,
-                    row.get::<_, i64>(7)?,
-                ))
-            },
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter()
-        .map(
-            |(id, job_id, attempt, harness, files, state, refreshed, seq_value)| {
-                Ok(thala_domain::job::CredentialGrantRecord {
-                    id: thala_domain::job::CredentialGrantId(id),
-                    job: JobRef {
-                        job: JobId::from(job_id),
-                        attempt,
-                    },
-                    harness: decode_quoted(&harness)?,
-                    files: serde_json::from_str(&files)?,
-                    state: decode_quoted(&state)?,
-                    refreshed_in_attempt: refreshed
-                        .map(|value| match value {
-                            0 => Ok(false),
-                            1 => Ok(true),
-                            _ => Err(StoreError::InvalidData(
-                                "credential refreshed_in_attempt 值無效".into(),
-                            )),
-                        })
-                        .transpose()?,
-                    seq: Seq(u64::try_from(seq_value).map_err(|_| {
-                        StoreError::InvalidData("credential grant sequence 為負值".into())
-                    })?),
-                })
-            },
-        )
-        .collect()
+    let mut rows = statement.query(params![
+        job.map(|value| value.job.as_ref()),
+        job.map(|value| value.attempt)
+    ])?;
+    let mut grants = Ok(Vec::new());
+    while let Some(row) = rows.next()? {
+        let id = text_column(row, 0)?;
+        let job_id = text_column(row, 1)?;
+        let attempt = row.get::<_, u32>(2)?;
+        let harness = text_column(row, 3)?;
+        let files = text_column(row, 4)?;
+        let state = text_column(row, 5)?;
+        let refreshed = row.get::<_, Option<i64>>(6)?;
+        let seq_value = row.get::<_, i64>(7)?;
+        grants = grants.and_then(|mut records| {
+            records.push(thala_domain::job::CredentialGrantRecord {
+                id: thala_domain::job::CredentialGrantId(id.into_owned()),
+                job: JobRef {
+                    job: JobId::from(job_id.into_owned()),
+                    attempt,
+                },
+                harness: decode_quoted(&harness)?,
+                files: serde_json::from_str(&files)?,
+                state: decode_quoted(&state)?,
+                refreshed_in_attempt: refreshed
+                    .map(|value| match value {
+                        0 => Ok(false),
+                        1 => Ok(true),
+                        _ => Err(StoreError::InvalidData(
+                            "credential refreshed_in_attempt 值無效".into(),
+                        )),
+                    })
+                    .transpose()?,
+                seq: Seq(u64::try_from(seq_value).map_err(|_| {
+                    StoreError::InvalidData("credential grant sequence 為負值".into())
+                })?),
+            });
+            Ok(records)
+        });
+    }
+    grants
 }
 
 /// Load the immutable singleton database volume identity.

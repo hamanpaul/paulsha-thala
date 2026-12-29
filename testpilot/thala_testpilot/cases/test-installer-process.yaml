@@ -1,0 +1,24 @@
+id: test-installer-process
+name: C9 安裝跨程序回歸，含第 25 秒重啟與完整 30 秒實等
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - c9_installer_process
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+  at_least:
+    passed: 7

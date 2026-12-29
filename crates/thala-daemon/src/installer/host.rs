@@ -1178,10 +1178,24 @@ impl Engine<'_> {
     }
 }
 
+// 只讓明確選用的單元測試接管第 9 步的等待。每次仍呼叫實際的重啟探測。
+#[cfg(test)]
+thread_local! {
+    pub(super) static RESTART_WAIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn observe_restart(
     legacy: &dyn LegacyAdapterPort,
     sleep: &mut dyn FnMut(Duration),
 ) -> Result<Option<InstallerStopReason>, InstallerError> {
+    #[cfg(test)]
+    let sleep = &mut |duration| match RESTART_WAIT.get() {
+        Some(elapsed) => {
+            assert_eq!(duration, Duration::from_millis(100));
+            RESTART_WAIT.set(Some(elapsed + duration));
+        }
+        None => sleep(duration),
+    };
     let window = legacy.restart_period_secs().saturating_mul(2).max(30);
     for tick in 0..=window.saturating_mul(10) {
         for (writer, can_restart) in legacy.writers_can_restart()? {

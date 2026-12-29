@@ -50,6 +50,8 @@ F-CHD12 依輸入順序驗證所有原始碼，包含未被引用的檔案。走
 
 4 個驗證 release 探測次數的案例各自啟動同一份測試執行檔，以 `--exact` 執行自身，並確認子行程恰好通過 1 例。這樣可避免其他案例在 fork 時繼承尚未關閉的寫入描述元。原本注入一次 `ETXTBSY`、探測三次的斷言仍須通過。
 
+替換安裝的三個單元測試在第 9 步仍逐次檢查舊服務能否重啟。每次等待須為 100 毫秒，成功路徑合計 30 秒，第十步故障續跑與退役紀錄復原各合計 60 秒。只有這三個執行緒會累計要求的時長，其他步驟沿用原始時鐘。TestPilot 的 `test-installer-clock` 與 `test-installer-wall` 跑相同三例，後者由 Cargo 在編譯單元測試時選定系統時間並驗證耗時下限。比較時以 Rust 測試摘要區分執行和重編譯時間。`test-daemon-lib` 包含第 9 步即時注入，`test-installer-process` 仍在第 25 秒啟動程序並另外核對完整 30 秒的觀察窗。
+
 TestPilot 的 `test-release-restore` 執行整個 release 測試目標。F-REL34 的準備流程在各自的暫存目錄完成 migration 和 WAL checkpoint 之後，釋放測試程序內共用的準備鎖。其他案例可以同時準備。F-REL34(a) 的兩個入口仍照原順序各實等至少 30 秒，保留讀取程序持有的維護鎖，比對還原前的檔案識別碼、資料庫和 WAL 內容，再驗證解鎖後的還原結果。
 
 Linux 測試會以同一支可執行檔單獨執行 `m5_p8a_r83_held_probe_socket_blocks_port_reuse_until_released`，避免其他案例在 fork 時繼承 socket。釋放前仍需拒絕綁定，釋放後立即綁回，沒有重試。兩個並行派工案例先用 `open_path` 在新副本啟用 WAL。工作執行緒各自開啟連線，在原同步點同時開始交易，仍須各有一個成功和一個因容量拒絕的結果。可用 `cargo test -p thala-store --test m6_shared_quota --test m6_dispatch_guard_line` 核對。

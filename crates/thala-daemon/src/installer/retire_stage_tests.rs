@@ -542,6 +542,7 @@ impl RetireHostPort for SharedHost {
 
 #[test]
 fn dispatch_retire_journal_survives_engine_saves_and_recovery() {
+    let _windows = super::tests::RestartWindows::expect(2);
     use super::cortex::CortexInstallConfigRecord;
     use thala_domain::replacement_fence::{
         InstallerItemScopeKind, InstallerRunRecord, OwnerSignoffRecord,

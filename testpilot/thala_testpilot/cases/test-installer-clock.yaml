@@ -1,0 +1,27 @@
+id: test-installer-clock
+name: 核對替換安裝觀察窗、第十步續跑與退役紀錄
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - --exact
+  - installer::cortex_rehearsal_tests::rehearsal_full_success
+  - installer::cortex_rehearsal_tests::rehearsal_step10_fault_then_recover
+  - installer::retire_stage_tests::dispatch_retire_journal_survives_engine_saves_and_recovery
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+    passed: 3

@@ -1,0 +1,14 @@
+id: measure-monitor-open
+name: 分別量測監控唯讀連線、初次與再次查詢及關閉
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - monitor-open
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    connections: 200

@@ -177,6 +177,7 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 | --- | --- |
 | `compare-table-rows` | 用 Unix socket 逐筆比對 178 種表格查詢與後續回覆。對 11 組資料交錯執行 158 次，含二進位、跳脫字元、4 MiB 邊界和過長欄名。 |
 | `compare-job-windows`、`compare-sample-windows` | 比對 8,192 組 job 時窗與回呼次序，以及 262,144 個 socket 時窗的取樣順序。 |
+| `measure-monitor-open` | 空資料和八個模型各開 100 條 SQLite 唯讀連線，分開記錄開啟、兩次查詢同一個序號與關閉。每筆都須與初始序號相同。 |
 | `measure-monitor-p95` | 空資料和八個模型各跑四輪，每輪 100 條新連線，每條連續兩筆狀態回覆。保存 1,600 筆耗時、回覆摘要與伺服器記憶體。 |
 | `monitor-status`、`monitor-history` | 34 組狀態和 11 組歷史查詢。用 Unix socket 驗證回覆、錯誤、後續請求、EOF 和 4 MiB 上下各一個 byte |
 | `monitor-stream`、`monitor-large`、`monitor-pages` | 分段讀寫與 230 筆請求、7 組大型回覆、和原版逐頁比對 476 組分頁及錯誤 |

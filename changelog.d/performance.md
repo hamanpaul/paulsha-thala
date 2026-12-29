@@ -1,5 +1,6 @@
 ### Changed
 
+- 外連判定共用重複的 job 取樣內容，分別保留每次時刻和順序，寫入前釋放讀取快取。TestPilot 的 `test-trial-sampler` 核對時窗、歸屬、揭露與 CLI。
 - TestPilot 用 Massif 量測 512 個 job 的外連判定配置尖峰，逐一核對輸入、輸出及判定摘要。
 - TestPilot 的 WP14d r3 案例計入安裝模組新增的 PID 檔案測試，逐一要求 27 項通過、零失敗及 3 項預設忽略。
 - 核對 snapshot 歷史時直接比對識別碼和內容摘要，省去逐筆重建識別碼字串。TestPilot 核對格式、損壞情境和錯誤順序。

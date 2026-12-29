@@ -1182,14 +1182,24 @@ enum EventOwner<'a> {
 
 /// 樣本與事件是否為同一個 socket：協定相容、遠端相同、容器端位址相同（舊樣本缺 local_addr 時不比對）、
 /// 樣本在 `window` 內且距事件不超過一個取樣週期。
+#[cfg(test)]
 fn sample_matches(
     sample: &EgressSampleRecord,
     event: &EgressHostEventRecord,
     window: (u64, u64),
 ) -> bool {
-    (window.0..=window.1).contains(&sample.observed_unix_ms)
+    sample_matches_at(sample, sample.observed_unix_ms, event, window)
+}
+
+fn sample_matches_at(
+    sample: &EgressSampleRecord,
+    at: u64,
+    event: &EgressHostEventRecord,
+    window: (u64, u64),
+) -> bool {
+    (window.0..=window.1).contains(&at)
         // §9.3(3) 每 2 秒取樣：整個時窗中重用同一五元組不足以證明事件 owner。
-        && sample.observed_unix_ms.abs_diff(event.observed_unix_ms) <= SAMPLE_PERIOD_MS
+        && at.abs_diff(event.observed_unix_ms) <= SAMPLE_PERIOD_MS
         && sample.remote_addr == event.remote_addr
         && matches!(
             (sample.proto.as_str(), event.proto.as_str()),
@@ -1208,26 +1218,39 @@ struct SampleIndex<'a>(BTreeMap<&'a str, RemoteSamples<'a>>);
 
 #[derive(Default)]
 struct RemoteSamples<'a> {
-    samples: Vec<&'a EgressSampleRecord>,
+    samples: Vec<(u64, &'a EgressSampleRecord)>,
     order: EventOrder,
 }
 
 impl<'a> SampleIndex<'a> {
     fn new(samples: &'a [EgressSampleRecord]) -> Self {
+        Self::with_repeats(samples, &[])
+    }
+
+    fn with_repeats(samples: &'a [EgressSampleRecord], repeats: &[(usize, usize, u64)]) -> Self {
         let mut index = BTreeMap::new();
-        for sample in samples.iter().filter(|sample| !docker_probe_sample(sample)) {
+        let mut add = |sample: &'a EgressSampleRecord, at| {
             let group = index
                 .entry(sample.remote_addr.as_str())
                 .or_insert_with(RemoteSamples::default);
-            group.samples.push(sample);
+            group.samples.push((at, sample));
+        };
+        let mut repeats = repeats.iter().peekable();
+        for (i, sample) in samples.iter().enumerate() {
+            if !docker_probe_sample(sample) {
+                add(sample, sample.observed_unix_ms);
+            }
+            while let Some(&(_, source, at)) = repeats.next_if(|&&(after, _, _)| after == i) {
+                add(&samples[source], at);
+            }
         }
         for group in index.values_mut() {
-            group.order = EventOrder::by_time(&group.samples, |s| s.observed_unix_ms);
+            group.order = EventOrder::by_time(&group.samples, |s| s.0);
         }
         Self(index)
     }
 
-    /// 與事件為同一個 socket 的樣本（見 [`sample_matches`]），保留寫入順序。
+    /// 依實際取樣時刻配對，保留每次寫入的順序。回傳的紀錄只供讀取 socket 和持有者。
     fn matching<'s>(
         &'s self,
         event: &'s EgressHostEventRecord,
@@ -1245,15 +1268,12 @@ impl<'a> SampleIndex<'a> {
                 let at = event.observed_unix_ms;
                 let from = window.0.max(at.saturating_sub(SAMPLE_PERIOD_MS));
                 let to = window.1.min(at.saturating_add(SAMPLE_PERIOD_MS));
-                let range = group
-                    .order
-                    .time_range(samples, (from, to), 0, |s| s.observed_unix_ms);
+                let range = group.order.time_range(samples, (from, to), 0, |s| s.0);
                 &samples[range]
             });
-        matches
-            .iter()
-            .copied()
-            .filter(move |sample| sample_matches(sample, event, window))
+        matches.iter().filter_map(move |&(at, sample)| {
+            sample_matches_at(sample, at, event, window).then_some(sample)
+        })
     }
 }
 
@@ -1437,6 +1457,8 @@ impl HarnessUnion {
 pub(crate) struct EgressSamples {
     by_job: BTreeMap<JobRef, Vec<u64>>,
     records: Vec<EgressSampleRecord>,
+    // 依寫入順序保存（排在哪筆完整紀錄後、共用哪筆紀錄、實際取樣時刻）。
+    repeats: Vec<(usize, usize, u64)>,
     judgment_uid: u32,
     container_window: (u64, u64),
 }
@@ -1493,6 +1515,8 @@ impl EgressSamples {
         }
         let mut by_job = BTreeMap::<JobRef, Vec<u64>>::new();
         let mut records = Vec::new();
+        let mut repeats = Vec::new();
+        let mut previous = vec![None::<usize>; groups.len()];
         let mut judgment_addrs = BTreeSet::new();
         let mut proxy_addrs = BTreeSet::new();
         let mut dns_times = None;
@@ -1541,12 +1565,29 @@ impl EgressSamples {
             }
             // 只排除 sample_matches 必然不匹配的時間或位址。協定和 job 時窗仍由原判定核對。
             let key = (sample.remote_addr.as_str(), sample.local_addr.as_deref());
-            if !times.get(&key).is_some_and(|&i| {
+            if let Some(&i) = times.get(&key).filter(|&&i| {
                 has_event_at(
                     &groups[i].stamps,
                     at.saturating_sub(SAMPLE_PERIOD_MS)..=at.saturating_add(SAMPLE_PERIOD_MS),
                 )
             }) {
+                // 同一個 socket 上連續相同的 job 取樣只存一次字串。時刻、重複次數與
+                // 順序仍逐筆保留。容器需要揭露的取樣須以原時刻判定，保留完整紀錄。
+                if sample.job.is_some() && !proxy_evidence.disclose(judgment_uid, sample) {
+                    if let Some(source) = previous[i] {
+                        let first: &EgressSampleRecord = &records[source];
+                        if sample.job == first.job
+                            && sample.proto == first.proto
+                            && sample.socket_state == first.socket_state
+                            && sample.uid == first.uid
+                        {
+                            repeats.push((records.len() - 1, source, at));
+                            return;
+                        }
+                    }
+                    previous[i] = Some(records.len());
+                }
+            } else {
                 // 無對應事件的取樣只參與容器判定。同一時窗內，判斷與代理各依遠端位址
                 // 第一次違規的順序揭露。先核對代理 DNS 放行時窗，再依位址去重。
                 if !(container_window.0..=container_window.1).contains(&at)
@@ -1569,6 +1610,7 @@ impl EgressSamples {
         Ok(Self {
             by_job,
             records,
+            repeats,
             judgment_uid,
             container_window,
         })
@@ -1717,7 +1759,11 @@ impl<'a> EgressEvidence<'a> {
             }
             true
         });
-        let index = SampleIndex::new(&samples.records);
+        let index = if samples.repeats.is_empty() {
+            SampleIndex::new(&samples.records)
+        } else {
+            SampleIndex::with_repeats(&samples.records, &samples.repeats)
+        };
         let probes = DockerProbeEvidence::new(&samples.records);
         Self {
             samples,
@@ -2666,6 +2712,96 @@ mod tests {
     }
 
     #[test]
+    fn repeated_job_samples_preserve_time_order_ownership_and_disclosure() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto, socket_state,
+             observed_unix_ms, remote_addr, uid, local_addr);",
+        ).unwrap();
+        let events = [host_event(4_000), host_event(10_000), host_event(12_001)];
+        // 同時刻、回撥、另一筆取樣穿插、不同持有者、無來源位址與可揭露的 UID。
+        for (at, owner, uid, local) in [
+            (2_000, "job", 24_100, true),
+            (4_000, "old", 24_102, false),
+            (12_000, "job", 24_100, true),
+            (10_000, "job", 24_100, true),
+            (10_000, "job", 24_100, true),
+            (10_001, "other", 24_101, true),
+            (11_000, "job", 24_100, true),
+            (10_000, "job", 31_001, true),
+            (10_000, "job", 31_001, true),
+            (10_002, "job", 23_014, true),
+            (10_002, "job", 23_014, true),
+            (12_000, "old", 24_102, false),
+        ] {
+            db.execute(
+                "INSERT INTO egress_samples VALUES (NULL, ?1, 1, 'tcp', 'ESTABLISHED', ?2, ?3, ?4, ?5)",
+                rusqlite::params![owner, at, &events[0].remote_addr, uid, local.then_some(&events[0].container_addr)],
+            ).unwrap();
+        }
+        let job = JobRef {
+            job: "job".into(),
+            attempt: 1,
+        };
+        let windows = [
+            (0, 20_000),
+            (2_001, 12_000),
+            (10_000, 10_000),
+            (10_001, 11_000),
+            (12_000, 12_000),
+            (12_001, 20_000),
+        ];
+        let proxy = JudgmentProxyFacts::default();
+        let selected = EgressSamples::load(
+            &db,
+            &events,
+            31_001,
+            windows[0],
+            &proxy,
+            windows.map(|w| (&job, w)),
+        )
+        .unwrap();
+        let all = EgressSamples {
+            records: thala_store::facts::load_egress_samples(&db).unwrap(),
+            repeats: Vec::new(),
+            by_job: selected.by_job.clone(),
+            judgment_uid: selected.judgment_uid,
+            container_window: selected.container_window,
+        };
+        assert_eq!(selected.repeats.len(), 4);
+        assert_eq!(
+            selected.records.len() + selected.repeats.len(),
+            all.records.len()
+        );
+        let hosts = BTreeSet::new();
+        let services = BTreeSet::new();
+        let evidence =
+            |s| EgressEvidence::new(s, &[], events.as_slice().into(), &proxy, &hosts, &services);
+        let a = evidence(&selected);
+        let b = evidence(&all);
+        for w in windows {
+            for event in &events {
+                let owners = |e: &EgressEvidence<'_>| {
+                    e.index
+                        .matching(event, w)
+                        .map(|s| (s.job.clone(), s.uid, s.local_addr.is_some()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(owners(&a), owners(&b), "{event:?} {w:?}");
+            }
+            let allowed = Some((&hosts, &hosts));
+            assert_eq!(
+                a.job_verdict(&job, w, allowed),
+                b.job_verdict(&job, w, allowed)
+            );
+        }
+        assert_eq!(
+            a.container_verdict(&hosts, &[]),
+            b.container_verdict(&hosts, &[])
+        );
+    }
+
+    #[test]
     fn sample_presence_matches_all_rows_for_every_requested_window() {
         let proxy_evidence = JudgmentProxyFacts::default();
         let db = Connection::open_in_memory().unwrap();
@@ -2969,6 +3105,7 @@ mod tests {
         let samples = EgressSamples {
             by_job: BTreeMap::from([(job.clone(), vec![17])]),
             records: Vec::new(),
+            repeats: Vec::new(),
             judgment_uid: 31_001,
             container_window: (0, u64::MAX),
         };
@@ -3034,6 +3171,7 @@ mod tests {
         let mut samples = EgressSamples {
             by_job: BTreeMap::from([(job(1), times.to_vec()), (job(2), times.to_vec())]),
             records: Vec::new(),
+            repeats: Vec::new(),
             judgment_uid: 23_013,
             container_window: (0, max),
         };
@@ -3157,6 +3295,7 @@ mod tests {
         let samples = EgressSamples {
             by_job: BTreeMap::new(),
             records: Vec::new(),
+            repeats: Vec::new(),
             judgment_uid: 31_001,
             container_window: (0, u64::MAX),
         };
@@ -3325,6 +3464,7 @@ mod tests {
             let selected = EgressSamples {
                 by_job: BTreeMap::new(),
                 records: samples.clone(),
+                repeats: Vec::new(),
                 judgment_uid: 23_013,
                 container_window: (0, 20_000),
             };

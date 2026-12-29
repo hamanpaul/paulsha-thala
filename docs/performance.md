@@ -154,7 +154,7 @@ cargo test -p thala-daemon --features test-support --bin thala-fake-gh --test gi
 
 定稿核對用量原始檔時，逐行計算摘要，保留最後一個 `result` 的判定。`parse_harness_usage` 只為 Claude 呼叫 `parse_claude_stream_json` 讀取用量欄位。遇到無效 JSON 仍讀到檔尾，沿用讀檔、摘要、審查判定和用量的錯誤順序。用 `cargo test -p thala-daemon --features test-support --lib report::usage::` 核對。比較記憶體時，分開量測單行、多行進度後接一筆結果、連續兩個長結果及最後一行損壞的情況。
 
-`trial egress-verdict` 的唯讀連線把 `cache_size` 設為 `-256`，建議 SQLite 使用 256 KiB 的分頁快取。此值只對該連線有效。核對兩版的輸出、錯誤、判定列與 `PRAGMA default_cache_size`，並分別記錄密集取樣與分散取樣的耗時與峰值 RSS。
+`trial egress-verdict` 的唯讀連線把 `cache_size` 設為 `-256`，建議 SQLite 使用 256 KiB 的分頁快取。此值只對該連線有效。判定完成並讀完歷史後，先結束讀取交易、釋放預備敘述並請 SQLite 收回不用的分頁，再建立寫入連線。原本的維護共享鎖仍持有到函式結束。核對兩版的輸出、錯誤、判定列與 `PRAGMA default_cache_size`，並分別記錄密集取樣與分散取樣的耗時與峰值 RSS。
 
 `trial egress-verdict` 和 `report --evidence-draft` 在同一份 SQLite snapshot 中讀取證據。兩者都按 job 原序收回結果。前者在讀取歷史前先釋放樣本和證據索引，在輸出前釋放歷史狀態。讀取連線的維護鎖仍持有到指令結束。按 job 數和事件數估計工作量，執行緒上限取可用 CPU 數、16、job 數除以 16 和估計比對次數除以 50 萬的最小值。工作量不足、只有單核或無法建立執行緒時，由原執行緒完成。SQLite 連線、資料庫寫入與輸出只在原執行緒處理。定稿時逐一比對摘要，不保留所有重算的判定。
 
@@ -163,6 +163,7 @@ cargo test -p thala-daemon --features test-support --bin thala-fake-gh --test gi
 - 草稿依排序好的 job 和 attempt 對照隔離探針，各檢查點都取讀取順序的最後一筆，仍依原序核對 UID、權限和重疊時窗。
 - 事件時間遞增或遞減時，依原序合併該 job 持有的事件與無主事件。靠近時窗邊界時，仍逐筆重新判斷歸屬。事件時間亂序時，保留所有可能的持有者，逐一核對時窗。
 - 對所有 job 都放行的無主事件，只需一筆證明有主機證據。其他無主事件須有相同遠端位址、主機名稱和代理判定，且兩筆事件前後的取樣週期均在時窗內，才可省略重複比對。服務 UID 持有的提供者事件仍要核對代理證據。
+- 同一對本地與遠端位址的重複 job 取樣，僅在 job、attempt、UID、協定與狀態都相同時共用內容。每次寫入的順序與時刻仍分別記下，逐一核對事件時窗。需揭露的取樣及探針各自保留。用 `test-trial-sampler` 比對完整紀錄和共用內容的歸屬與判定，涵蓋同時刻、時鐘回撥、不同持有者及缺少本地位址。
 - Docker 探針仍逐筆解碼。TCP 依本地與遠端位址、DNS 依全部 host 事件的時間檢查是否可能匹配，每個事件時刻只需一筆符合的探針。時窗重疊時只保留能涵蓋新時刻的樣本，再按排序後的探針時間查找。保留時窗兩端、事件形狀、協定與 job 持有 socket 的原有判斷。即使沒有事件，損壞的探針樣本仍會回報錯誤。
 - daemon 啟動 job 時的 DNS 解析依完整主機名與正負 5 秒比對。逐列驗證代理事件，按上游位址和目標主機整理放行時窗。代理的上游連線與 DNS 查詢依事件前後各 500 毫秒核對，代理 UID 的 DNS 取樣依放行時窗前後各 2 秒判定。對不到事件的取樣仍逐筆驗證，先核對容器時窗、UID 和代理證據，再保留各位址第一次違規的取樣。
 - 以 `cargo test -p thala-daemon --features test-support --lib trial_sampler::` 驗證 257 筆請求與 8,192 筆事件的批次與逐筆判定。另用 512 筆解析和 1,152 筆事件，比對索引與逐筆掃描在正序、倒序、亂序、時間上限、零值與取樣被截斷時的結果。Linux 可在指令前加上 `taskset -c`，分別指定一個與多個可用 CPU。

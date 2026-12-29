@@ -1,0 +1,47 @@
+id: test-trial-sampler
+name: 核對外連取樣、socket 歸屬、時窗和 CLI 判定
+tools:
+- cargo
+steps:
+- id: sampler
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - 'trial_sampler::'
+  timeout: 3600
+- id: cli
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_egress_verdict_cli
+  - --test
+  - m5_gate_egress_cli
+  - --test
+  - r101_fix_f15_egress_verdict_chain
+  timeout: 3600
+pass_criteria:
+- step: sampler
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 25
+- step: cli
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 24

@@ -210,7 +210,10 @@ def review_order(run: Run) -> str:
 def sample_windows(run: Run) -> str:
     src = (run.root / "crates/thala-daemon/src/trial_sampler.rs").read_text()
     period = extract(src, r"^const SAMPLE_PERIOD_MS:[^\n]+;$", "取樣間隔")
-    matches = functions(src, "sample_matches").replace(
+    names = "sample_matches"
+    if "fn sample_matches_at(" in src:
+        names += " sample_matches_at"
+    matches = functions(src, names).replace(
         "fn sample_matches(", "pub(super) fn sample_matches("
     )
     index = extract(

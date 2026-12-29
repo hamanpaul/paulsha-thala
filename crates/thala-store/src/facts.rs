@@ -5296,6 +5296,87 @@ pub fn latest_planner_output_diagnostic(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn uid_history_checks_later_sqlite_errors_before_invalid_ids() {
+        use super::{load_uid_leases, StoreError};
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE uid_leases(lease_id,pool,uid,gid,job_id,attempt,
+                 leased_seq,processes_cleared_seq,released_seq);
+             INSERT INTO uid_leases VALUES
+                 ('b','builder',3,4,'job',2,5,NULL,NULL),
+                 ('a','candidate_test',1,2,'job',1,5,6,7);",
+        )
+        .unwrap();
+        let leases = load_uid_leases(&db, true).unwrap();
+        assert_eq!(leases.len(), 2);
+        assert_eq!(leases[0].id.0, "a");
+        assert_eq!(leases[0].processes_cleared_seq, Some(super::Seq(6)));
+        assert_eq!(leases[0].released_seq, Some(super::Seq(7)));
+        assert_eq!(load_uid_leases(&db, false).unwrap(), leases[1..]);
+        db.execute("UPDATE uid_leases SET uid=-1 WHERE lease_id='a'", [])
+            .unwrap();
+        assert!(matches!(load_uid_leases(&db, true),
+            Err(StoreError::InvalidData(message)) if message=="UID lease uid 超出 u32"));
+        assert_eq!(load_uid_leases(&db, false).unwrap(), leases[1..]);
+        db.execute(
+            "UPDATE uid_leases SET pool=CAST(X'FF' AS TEXT) WHERE lease_id='b'",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(
+            load_uid_leases(&db, true),
+            Err(StoreError::Sqlite(
+                rusqlite::Error::FromSqlConversionFailure(1, _, _)
+            ))
+        ));
+    }
+
+    #[test]
+    fn credential_history_checks_later_sqlite_errors_before_invalid_json() {
+        use super::{load_credential_grants, StoreError};
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE credential_grants(grant_id,job_id,attempt,harness,
+                   files_json,state,refreshed_in_attempt,seq);
+               INSERT INTO credential_grants VALUES
+                   ('b','job',2,'claude','[]','intended',NULL,5),
+                   ('a','job',1,'codex','["檔案","a\tb"]','revoked',0,5);"#,
+        )
+        .unwrap();
+        let grants = load_credential_grants(&db, None).unwrap();
+        assert_eq!(grants.len(), 2);
+        assert_eq!(grants[0].id.0, "a");
+        assert_eq!(grants[0].files, ["檔案", "a\tb"]);
+        assert_eq!(grants[0].refreshed_in_attempt, Some(false));
+        assert_eq!(grants[1].refreshed_in_attempt, None);
+        let job = &grants[1].job;
+        assert_eq!(load_credential_grants(&db, Some(job)).unwrap(), grants[1..]);
+        db.execute(
+            "UPDATE credential_grants SET files_json='?' WHERE grant_id='a'",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(
+            load_credential_grants(&db, None),
+            Err(StoreError::Json(_))
+        ));
+        assert_eq!(load_credential_grants(&db, Some(job)).unwrap(), grants[1..]);
+        db.execute(
+            "UPDATE credential_grants SET files_json=X'00' WHERE grant_id='b'",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(
+            load_credential_grants(&db, None),
+            Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(
+                4,
+                _,
+                _
+            )))
+        ));
+    }
+
+    #[test]
     fn open_dispatch_gates_validate_closed_rows_and_sqlite_errors_first() {
         use super::{load_dispatch_gates, load_open_dispatch_gates, StoreError};
         let db = rusqlite::Connection::open_in_memory().unwrap();

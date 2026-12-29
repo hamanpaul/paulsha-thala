@@ -5,10 +5,23 @@ import unittest
 
 from thala_testpilot.build import PROBES
 from thala_testpilot.monitor import LIMIT, percentiles, request, wire_inputs
-from thala_testpilot.timings import LEDGERS, WAITS, record
+from thala_testpilot.timings import LEDGERS, WAITS, record, trial_commands
 
 
 class ExtendedTests(unittest.TestCase):
+    def test_trial_commands_cover_each_path_in_all_four_forms(self):
+        commands = list(trial_commands())
+        self.assertEqual(len(commands), 108)
+        self.assertEqual(len(set(commands)), len(commands))
+        paths = {cmd[3:] for cmd in commands if cmd[:3] == ("thala", "help", "trial")}
+        self.assertEqual(len(paths), 27)
+        for path in paths:
+            self.assertIn(("thala", "trial", *path, "--help"), commands)
+            self.assertIn(("thala", "trial", *path, "--not-an-option"), commands)
+            self.assertIn(
+                ("thala", "--config", "unused", "trial", *path, "--help"), commands
+            )
+
     def test_elf_loader_keeps_symbol_versions_per_library(self):
         from thala_testpilot.process import CheckFailed
         from thala_testpilot.profiles import loader_info

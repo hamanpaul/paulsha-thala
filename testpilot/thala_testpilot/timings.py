@@ -301,21 +301,53 @@ def read_clock(directory) -> dict:
     return measured
 
 
-def startup(run: Run) -> dict:
+def trial_commands():
+    paths = [(), ("judgment-status",), ("preflight",), ("egress-verdict",)]
+    for name, leaves in {
+        "freeze": ("install", "status", "supersede"),
+        "lane": ("open", "close"),
+        "issue": ("skip", "add-rc-defect"),
+        "envelope": ("status", "suspend", "resume"),
+        "throttle": ("status",),
+        "parallel-window": ("certify",),
+        "reservation": ("audit",),
+        "isolation": ("resolve", "list"),
+    }.items():
+        paths.append((name,))
+        paths.extend((name, part) for part in leaves)
+    for path in paths:
+        yield "thala", "trial", *path, "--help"
+        yield "thala", "help", "trial", *path
+        yield "thala", "--config", "unused", "trial", *path, "--help"
+        yield "thala", "trial", *path, "--not-an-option"
+
+
+def startup(run: Run, group: str = "default") -> dict:
     from .build import release
     from .release import validate_manifest
 
+    check(group in ("default", "trial"), "未知的 CLI 量測組合")
+    commands = STARTUP if group == "default" else tuple(trial_commands())
     before, rev = baseline(run)
     timer = build_meter(run)
     variants = []
+    rounds = 51 if group == "default" else 7
     for label, ctx in (("baseline", before), ("candidate", run)):
-        tools = release(ctx, *sorted({args[0] for args in STARTUP}))
+        tools = release(ctx, *sorted({args[0] for args in commands}))
         tree = ctx.run("git", "rev-parse", "HEAD^{tree}").text().strip()
-        variants.append((label, ctx, tools, tree, digest(tools["thala-core"])))
+        variants.append(
+            (
+                label,
+                ctx,
+                tools,
+                tree,
+                digest(tools["thala-core"]) if "thala-core" in tools else None,
+            )
+        )
     rows = []
-    for exe, *args in STARTUP:
+    for exe, *args in commands:
         reference = None
-        for index in range(52):
+        for index in range(rounds + 1):
             for label, ctx, tools, tree, sha in (
                 variants[::-1] if index % 2 else variants
             ):
@@ -345,7 +377,7 @@ def startup(run: Run) -> dict:
                 outcome = (output, sample.stderr.read_bytes())
                 if reference is None:
                     reference = outcome
-                check(reference == outcome, "CLI 輸出或錯誤訊息不一致")
+                check(reference == outcome, f"{exe} {args} 輸出或錯誤訊息不一致")
                 measured = read_clock(ctx.work)
                 if index:
                     rows.append(

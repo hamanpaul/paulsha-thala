@@ -31,7 +31,7 @@ use thala_domain::judgment::{
 use thala_domain::merge_queue::{MergeQueueEvent, MergeQueueKey};
 use thala_domain::ports::{DeterministicFallback, GitHistoryPort, GitOperationPort};
 use thala_domain::ship_candidate::TargetTip;
-use thala_store::connection::{open_in_memory, StoreError};
+use thala_store::connection::{open_fixture_in_memory, StoreError};
 use thala_store::facts::{
     load_claim_facts, load_decisions, load_git_operations, load_job_results, load_ledger,
 };
@@ -41,7 +41,7 @@ fn seeded_facts() -> (
     thala_store::connection::Connection,
     thala_domain::facts::ClaimFacts,
 ) {
-    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::scenario_a()).unwrap();
     (connection, facts)
 }
@@ -519,7 +519,7 @@ fn adopt_plan_rejects_unpinned_ship_gate() {
         .insert(ship_gate.identity(), input.merge_queue.current_tip.clone());
     input.gates.push(ship_gate);
 
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &input).unwrap();
     let plan = facts.plan.as_ref().unwrap();
     let decision = plan_adoption_decision(
@@ -620,7 +620,7 @@ fn adopt_plan_rejects_ship_gate_pinned_to_older_revision() {
         .gate_sources
         .insert(newest_identity, input.merge_queue.current_tip.clone());
 
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &input).unwrap();
     let plan = facts.plan.as_ref().unwrap();
     let decision = plan_adoption_decision(
@@ -652,7 +652,7 @@ fn adopt_plan_rejects_missing_plan_review_on_high_risk() {
         .unwrap()
         .planning_risk
         .privileged_git_operation = true;
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &input).unwrap();
     let plan = facts.plan.as_ref().unwrap();
     let decision = plan_adoption_decision(
@@ -685,7 +685,7 @@ fn m2_adv_03_uncompleted_builder_cannot_supply_plan_review() {
         .unwrap()
         .planning_risk
         .privileged_git_operation = true;
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &input).unwrap();
     let plan = facts.plan.as_ref().unwrap();
 
@@ -860,7 +860,7 @@ fn m2_adv_01_selector_ready_job_result_and_evidence_admission_reach_selection() 
         .unwrap()
         .inputs = vec![thala_domain::plan::StageInput::Spec];
 
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &facts).unwrap();
     let git = facts_git_for_test(&facts);
     let thala_domain::next_step::Derivation::Continue(before) =
@@ -987,7 +987,7 @@ fn m2_adv_01_selector_ready_job_result_and_evidence_admission_reach_selection() 
 
 #[test]
 fn m2_adv_26_selector_seed_gate_evidence_is_rejected_by_both_store_paths() {
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let mut facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("m2-adv-26-selector-tree", "T0")
         .build();
@@ -3532,7 +3532,7 @@ fn git_job_result_and_ledger_writes_persist_once() {
     let mut input = ClaimFactsBuilder::scenario_a();
     input.evidence.clear();
     input.evidence_seq.clear();
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &input).unwrap();
     let operation = GitOperation {
         id: OperationId::from("operation-result"),
@@ -3640,7 +3640,7 @@ fn git_job_result_and_ledger_writes_persist_once() {
 
 #[test]
 fn merge_queue_apply_event_persists_and_replays_queue_state() {
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::scenario_c()).unwrap();
     let key = MergeQueueKey {
         repo: facts.claim.repo.clone(),
@@ -3670,7 +3670,7 @@ fn merge_queue_apply_event_persists_and_replays_queue_state() {
 
 #[test]
 fn replayed_and_stale_head_merged_events_preserve_the_new_head() {
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::scenario_c()).unwrap();
     let key = MergeQueueKey {
         repo: facts.claim.repo.clone(),
@@ -3759,7 +3759,7 @@ fn derived_approval_fixture() -> (
     thala_domain::facts::ClaimFacts,
     DecisionKind,
 ) {
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let mut facts = ClaimFactsBuilder::scenario_a();
     facts.observed_seq = Seq(200);
     let source = facts.candidates[0].clone();
@@ -3982,7 +3982,7 @@ fn c2_501_zero_churn_store_rows_stable() {
     use thala_domain::persona::Persona;
     use thala_testkit::builders::{assert_both_paths, reviewer_model};
 
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let mut input = ClaimFactsBuilder::development_m2()
         .accepted_candidate("c2-501-zero-churn-tree", "T0")
         .build();
@@ -4182,7 +4182,7 @@ fn c2_501_zero_churn_store_rows_stable() {
         .verdict = EvidenceVerdict::Fail {
         findings: Vec::new(),
     };
-    let failed_connection = open_in_memory().unwrap();
+    let failed_connection = open_fixture_in_memory().unwrap();
     let failed_facts = write_claim_facts_fixture(&failed_connection, &failed_input).unwrap();
     let failed_jobs_len = failed_facts.jobs.len();
     let failed_evidence_len = failed_facts.evidence.len();
@@ -4282,7 +4282,7 @@ fn c4_1302_store_rejects_accepted_history_only_evidence() {
     use thala_domain::persona::Persona;
     use thala_testkit::builders::reviewer_model;
 
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("c4-store-runtime-pin-tree", "T0")
         .build();
@@ -4530,7 +4530,7 @@ fn c4_1289_store_acceptance_checks_gate_surfaces() {
             true,
         ),
     ] {
-        let connection = open_in_memory().unwrap();
+        let connection = open_fixture_in_memory().unwrap();
         let mut input = ClaimFactsBuilder::development_m2()
             .accepted_candidate("c4-1289-store-surface-tree", "T0")
             .build();
@@ -4616,7 +4616,7 @@ fn c4_380_store_adopt_plan_checks_automated_gate_pin() {
             unit_pin.revision = GateRevision(2);
         }
 
-        let connection = open_in_memory().unwrap();
+        let connection = open_fixture_in_memory().unwrap();
         let facts = write_claim_facts_fixture(&connection, &input).unwrap();
         let plan = facts.plan.as_ref().unwrap();
         let decision = plan_adoption_decision(

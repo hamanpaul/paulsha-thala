@@ -6,7 +6,7 @@
 
 [案例與執行方式](../testpilot/README.md) 使用 TestPilot Core 1.0.0 的 SDK 2.0。每個案例都會記下這次使用的 git 版本和來源樹。執行檔、資料準備、被量測的操作各有獨立紀錄。要重現測試時間，選 `gate-test`，GitHub 403 的期限採下述測試時鐘，其餘逾時仍使用原本設定。要比較執行時間與記憶體，可先選 `measure-egress-dense`、`measure-egress-evidence` 和 `measure-snapshot-tick`。
 
-要從 TestPilot 原始紀錄產生統計，見[產生效能報告](../testpilot/README.md#產生效能報告)。使用已安裝的 plugin，輸入同一候選版、同一基準和同一份 wheel 的結果。各工作量獨立判定，失敗輪次一併列出。
+要從 TestPilot 原始紀錄產生統計，見[產生效能報告](../testpilot/README.md#產生效能報告)。使用已安裝的 plugin，輸入同一候選版、同一基準和同一份 wheel 的結果。各工作量獨立判定，失敗輪次一併列出。測試欄同時列出包含建置的全程時間，以及 Rust 測試框架回報耗時最長的目標。
 
 工作量要分開判讀。例如相同的帳本查詢在舊紀錄多、budget 少時與相反分布的成本不同。TestPilot 的 `probe-ledger-joins` 保存六種查詢的執行計畫與輸出比對，`compare-dispatch-inputs` 在兩個版本核對產品實際的派送輸入。`compare-worker-history` 將資料準備排除於每次計時之外，使用同一個 CPU 比對新增和重讀。
 

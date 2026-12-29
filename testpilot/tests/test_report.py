@@ -110,6 +110,14 @@ class ReportTests(unittest.TestCase):
         md, _ = render(*self.read())
         self.assertIn("| run | 42 | 2 | 7 | 1.125 |", md)
         self.assertEqual(md.count("| gate-test |"), 1)
+        payload["target_seconds"] = [["github_refresh", 0.42], ["m5_trial_gate", 1.01]]
+        path.write_text(json.dumps(payload))
+        md, _ = render(*self.read())
+        self.assertIn("| 1.125 | m5_trial_gate (1.01 s) |", md)
+        payload["target_seconds"] = [["invalid|name", 0.2]]
+        path.write_text(json.dumps(payload))
+        with self.assertRaisesRegex(CheckFailed, "測試目標"):
+            self.read()
 
     def test_rejects_dirty_checkout_even_if_commit_matches(self):
         path = self.folder / "metrics.json"

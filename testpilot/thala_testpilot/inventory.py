@@ -16,22 +16,33 @@ RESULT = re.compile(
     r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;",
     re.MULTILINE,
 )
+FINISHED = re.compile(r" finished in (\d+(?:\.\d+)?)s\b")
 
 
-def reports(data: str):
+def target_name(path: str) -> str:
+    return re.sub(r"-[0-9a-f]{16}$", "", Path(path).name)
+
+
+def reports(data: str, *, times=None):
     parts = TARGET.split(data)
     # 故障隔離的子測試可以自己輸出摘要。最後一列才是這個執行檔的總計。
     for target, path, doc, block in zip(*[iter(parts[1:])] * 4):
-        results = RESULT.findall(block)
+        results = list(RESULT.finditer(block))
         check(bool(results), f"{target or doc} 缺少測試摘要")
-        yield target, path, doc, results[-1]
+        final = results[-1]
+        if times is not None and (match := FINISHED.match(block, final.end())):
+            name = f"Doc-tests {doc}" if doc else target_name(path)
+            times.append([name, float(match[1])])
+        yield target, path, doc, final.groups()
 
 
 def summary(result: Sample) -> dict:
     data = result.text()
-    totals = [row for *_, row in reports(data)]
+    times = []
+    totals = [row for *_, row in reports(data, times=times)]
     return dict(
         result.metrics(),
+        target_seconds=sorted(times, key=lambda record: -record[1]),
         passed=sum(int(r[1]) for r in totals),
         failed=sum(int(r[2]) for r in totals),
         ignored=sum(int(r[3]) for r in totals),
@@ -58,11 +69,7 @@ def inventory_result(run: Run, result: Sample) -> tuple[dict[str, Counter], dict
             status == "ok" and failed == measured == filtered == "0",
             f"{label or doc} 失敗或過濾了測試",
         )
-        target = (
-            ("doc", doc)
-            if doc
-            else (label, re.sub(r"-[0-9a-f]{16}$", "", Path(path).name))
-        )
+        target = ("doc", doc) if doc else (label, target_name(path))
         counts["targets"][target] += 1
         if doc:
             check(passed == skipped == "0", "有待比對的文件測試")
@@ -125,6 +132,8 @@ def compare_inventory(run: Run, before: Run) -> dict:
         },
         "baseline_passed": old_time["passed"],
         "baseline_ignored": old_time["ignored"],
+        "baseline_target_seconds": old_time.get("target_seconds", []),
+        "target_seconds": new_time.get("target_seconds", []),
         "baseline_elapsed_ns": old_time["elapsed_ns"],
         "elapsed_ns": new_time["elapsed_ns"],
         "time_ratio": old_time["elapsed_ns"] / new_time["elapsed_ns"],

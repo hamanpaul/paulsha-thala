@@ -82,7 +82,13 @@ impl FixtureLegacy {
         for name in ["writer", "supervisor"] {
             let pidfile = format!("{name}.json");
             if self.files.exists(&pidfile)? {
-                let pid: u32 = self.files.read_json(&pidfile)?;
+                let pid: u32 = if name == "writer" {
+                    self.files.fixture_writer_pid(|| {
+                        std::thread::sleep(Duration::from_millis(1));
+                    })?
+                } else {
+                    self.files.read_json(&pidfile)?
+                };
                 let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
                 if let Ok(stat) = stat {
                     if stat

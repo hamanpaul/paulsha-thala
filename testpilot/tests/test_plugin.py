@@ -89,6 +89,7 @@ class PluginTests(unittest.TestCase):
                 "test-shutdown-wall",
                 "test-install-host",
                 "compare-installer-processes",
+                "test-installer-pid",
                 "test-installer-process",
                 "release-native",
                 "measure-egress-dense",

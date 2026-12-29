@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use thala_domain::authorization::Authorization;
 use thala_domain::budget::{
     ledger_apply, Budget, BudgetOwner, LedgerEntry, LedgerError, ReservationLedgerFacts,
+    SettlementLedgerFacts,
 };
 use thala_domain::candidate::{
     candidate_ref_recyclable, Candidate, CandidateIdentity, CandidateOrigin, CandidateRefRecord,
@@ -8640,17 +8641,29 @@ where
                         "harvest Settle／Release 欄位不一致".into(),
                     ));
                 }
+                let mut current_history = SettlementLedgerFacts::new(
+                    &budget.id,
+                    &stored.reservation,
+                    [
+                        settle.settlement_key.as_ref(),
+                        release.settlement_key.as_ref(),
+                    ],
+                );
                 let mut settle = settle.clone();
                 settle.seq = Seq(allocate_seq(tx)? as u64);
-                let mut current_history = crate::facts::load_ledger(tx, &claim)?;
-                ledger_apply(&budget, &current_history, &settle)
+                crate::facts::visit_ledger(tx, &claim, None, &mut |entry| {
+                    current_history.push(entry)
+                })?;
+                current_history
+                    .check(&budget, &settle)
                     .map_err(|error| ledger_store_error("Settle", error))?;
                 insert_ledger_entry_tx(tx, &settle)?;
                 current_history.push(settle);
 
                 let mut release = release.clone();
                 release.seq = Seq(allocate_seq(tx)? as u64);
-                ledger_apply(&budget, &current_history, &release)
+                current_history
+                    .check(&budget, &release)
                     .map_err(|error| ledger_store_error("Release", error))?;
                 insert_ledger_entry_tx(tx, &release)?;
             }
@@ -8720,11 +8733,15 @@ fn settle_api_reservation_tx(
     };
     let budget_id = thala_domain::ids::BudgetId::from(budget_id);
     let reservation_id = thala_domain::ids::ReservationId::from(reservation_id);
-    let history = crate::facts::load_ledger(tx, claim)?;
-    let last = history
-        .iter()
-        .rev()
-        .find(|entry| entry.reservation == reservation_id)
+    let key = thala_domain::budget::SettlementKey::new(format!(
+        "{}:{}:terminal:api",
+        job.job, job.attempt
+    ));
+    let mut current_history =
+        SettlementLedgerFacts::new(&budget_id, &reservation_id, [Some(&key), None]);
+    crate::facts::visit_ledger(tx, claim, None, &mut |entry| current_history.push(entry))?;
+    let last = current_history
+        .last()
         .ok_or_else(|| StoreError::InvalidData("API reservation 缺少 ledger 歷程".into()))?;
     if !matches!(
         last.kind,
@@ -8744,7 +8761,6 @@ fn settle_api_reservation_tx(
         ));
     }
     let outcome = job_usage_settlement_tx(tx, usage)?;
-    let mut current_history = history;
     if let Some(observed) = outcome.usage {
         let observed_usage = LedgerEntry {
             id: LedgerEntryId::from(format!("{}:{}:api-usage", job.job, job.attempt)),
@@ -8756,7 +8772,8 @@ fn settle_api_reservation_tx(
             settlement_key: None,
             seq: Seq(allocate_seq(tx)? as u64),
         };
-        ledger_apply(&budget, &current_history, &observed_usage)
+        current_history
+            .check(&budget, &observed_usage)
             .map_err(|error| ledger_store_error("API Usage", error))?;
         insert_ledger_entry_tx(tx, &observed_usage)?;
         current_history.push(observed_usage);
@@ -8768,27 +8785,26 @@ fn settle_api_reservation_tx(
         kind: thala_domain::budget::LedgerKind::Settle,
         amount: outcome.settle,
         job: Some(job.clone()),
-        settlement_key: Some(thala_domain::budget::SettlementKey::new(format!(
-            "{}:{}:terminal:api",
-            job.job, job.attempt
-        ))),
+        settlement_key: Some(key.clone()),
         seq: Seq(allocate_seq(tx)? as u64),
     };
-    ledger_apply(&budget, &current_history, &settlement)
+    current_history
+        .check(&budget, &settlement)
         .map_err(|error| ledger_store_error("API Settle", error))?;
     insert_ledger_entry_tx(tx, &settlement)?;
     current_history.push(settlement);
     let release = LedgerEntry {
         id: LedgerEntryId::from(format!("{}:{}:api-release", job.job, job.attempt)),
-        budget: budget_id,
-        reservation: reservation_id,
+        budget: budget_id.clone(),
+        reservation: reservation_id.clone(),
         kind: thala_domain::budget::LedgerKind::Release,
         amount: outcome.release,
         job: None,
         settlement_key: None,
         seq: Seq(allocate_seq(tx)? as u64),
     };
-    ledger_apply(&budget, &current_history, &release)
+    current_history
+        .check(&budget, &release)
         .map_err(|error| ledger_store_error("API Release", error))?;
     insert_ledger_entry_tx(tx, &release)?;
     record_job_usage_tx(tx, usage, outcome.settle, outcome.overrun)?;

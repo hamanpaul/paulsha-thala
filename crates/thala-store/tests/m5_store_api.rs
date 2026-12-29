@@ -7227,6 +7227,45 @@ fn registry_order_keeps_repo_and_input_order_for_equal_numbers() {
 }
 
 #[test]
+fn registry_order_still_checks_events_after_a_matching_rc_defect() {
+    let conn = open_fixture_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let record = frozen(
+        submission("defect", workflow_fixture("sud"), Some("#7"), "m5-trial"),
+        &freeze,
+    );
+    let run = || submit(&conn, &record, &SubmitPlacementRecord::default(), &[]);
+    assert!(is_refused(run()));
+    write::record_cohort_issue_event(
+        &conn,
+        &thala_domain::measurement::CohortIssueEventRecord {
+            freeze: freeze.freeze_digest,
+            issue: registry(&[7]).pop().unwrap().issue,
+            kind: CohortIssueEventKind::RcDefectAdded,
+            reason: NonEmptyString::new("rc defect").unwrap(),
+            skip_reason: None,
+            evidence: None,
+            signoff: None,
+            recorded_unix: 700,
+            recorded_seq: Seq(0),
+        },
+    )
+    .unwrap();
+    conn.execute_batch(
+        "CREATE TEMP TABLE cohort_issue_events AS SELECT * FROM main.cohort_issue_events;
+         INSERT INTO cohort_issue_events SELECT 'bad',freeze_digest,repo,'8',kind,reason,
+           skip_reason,evidence,signoff,recorded_unix,recorded_seq+1 FROM main.cohort_issue_events;
+         UPDATE cohort_issue_events SET kind='invalid' WHERE event_id='bad'",
+    )
+    .unwrap();
+    let expected = facts::load_cohort_issue_events(&conn).unwrap_err();
+    assert_eq!(run().unwrap_err().to_string(), expected.to_string());
+    conn.execute_batch("DROP TABLE temp.cohort_issue_events")
+        .unwrap();
+    run().unwrap();
+}
+
+#[test]
 fn registry_order_resolves_only_submitted_and_skipped_predecessors() {
     let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);

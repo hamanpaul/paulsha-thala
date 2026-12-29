@@ -2689,9 +2689,19 @@ pub fn load_launchable_jobs(connection: &Connection) -> Result<Vec<Job>, StoreEr
     load_jobs_by_state(connection, "state = 'ready' AND is_current = 1")
 }
 
+const UNCOLLECTED_LAUNCHED: &str = "state = 'launched' AND terminal_collected = 0";
+
 /// Every uncollected launched row remains eligible for reattach/harvest, including closed claims.
 pub fn load_uncollected_launched_jobs(connection: &Connection) -> Result<Vec<Job>, StoreError> {
-    load_jobs_by_state(connection, "state = 'launched' AND terminal_collected = 0")
+    load_jobs_by_state(connection, UNCOLLECTED_LAUNCHED)
+}
+
+/// Core 核對取消條件時只需要 claim。仍須回讀每個 claim 的全部 job，包含已結案的 claim。
+pub fn load_uncollected_launched_claims(
+    connection: &Connection,
+) -> Result<BTreeSet<ClaimId>, StoreError> {
+    let claims = project_jobs_by_state(connection, UNCOLLECTED_LAUNCHED, |job| job.claim)?;
+    Ok(claims.into_iter().collect())
 }
 
 /// Launched jobs for the daemon's rediscovery (m3-wp12b-r6-rulings (b)): every uncollected launched row, as
@@ -2726,6 +2736,14 @@ pub fn load_launched_jobs_awaiting_exit(connection: &Connection) -> Result<Vec<J
 }
 
 fn load_jobs_by_state(connection: &Connection, predicate: &str) -> Result<Vec<Job>, StoreError> {
+    project_jobs_by_state(connection, predicate, std::convert::identity)
+}
+
+fn project_jobs_by_state<T: Clone>(
+    connection: &Connection,
+    predicate: &str,
+    project: fn(Job) -> T,
+) -> Result<Vec<T>, StoreError> {
     let sql = format!(
         "SELECT job_id, attempt, claim_id FROM jobs WHERE {predicate}
          ORDER BY created_seq, job_id, attempt"
@@ -2743,32 +2761,32 @@ fn load_jobs_by_state(connection: &Connection, predicate: &str) -> Result<Vec<Jo
     drop(statement);
     // 按首次出現的順序回讀各 claim 的全部 job，仍會檢查未選中的歷史列。
     // 僅保留符合查詢的結果。等所有 claim 驗證完，才依原順序回報無法回讀的 job。
-    let mut by_claim = BTreeMap::<&str, BTreeMap<_, Vec<usize>>>::new();
-    for (index, (job, attempt, claim)) in ordered.iter().enumerate() {
-        by_claim
-            .entry(claim)
-            .or_default()
-            .entry((job.as_str(), *attempt))
-            .or_default()
-            .push(index);
+    let mut by_claim = BTreeMap::<&str, Vec<usize>>::new();
+    for (index, (_, _, claim)) in ordered.iter().enumerate() {
+        by_claim.entry(claim).or_default().push(index);
     }
     let mut found = vec![None; ordered.len()];
+    let key = |&index: &usize| (ordered[index].0.as_str(), ordered[index].1);
     for (_, _, claim) in &ordered {
-        let Some(positions) = by_claim.remove(claim.as_str()) else {
+        let Some(mut positions) = by_claim.remove(claim.as_str()) else {
             continue;
         };
+        // 每個 claim 只存一份位置清單。同一個 job 出現多次時，所有位置都留給最後讀到的列。
+        positions.sort_unstable_by_key(key);
         visit_jobs(connection, &ClaimId::from(claim.clone()), &mut |job| {
-            let key = (job.r#ref.job.as_ref(), job.r#ref.attempt);
-            if let Some((&first, rest)) = positions
-                .get(&key)
-                .and_then(|indices| indices.split_first())
-            {
-                for &index in rest {
-                    found[index] = Some(job.clone());
+            let target = (job.r#ref.job.as_ref(), job.r#ref.attempt);
+            let start = positions.partition_point(|i| key(i) < target);
+            let mut matches = positions[start..].iter().take_while(|i| key(i) == target);
+            if let Some(&first) = matches.next() {
+                for &index in matches {
+                    found[index] = Some(project(job.clone()));
                 }
-                found[first] = Some(job);
+                found[first] = Some(project(job));
             }
         })?;
+        if by_claim.is_empty() {
+            break;
+        }
     }
     found
         .into_iter()

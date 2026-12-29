@@ -525,17 +525,13 @@ fn request_job_cancellations(
     isolation: JobIsolation,
     now: u64,
 ) {
-    let jobs = match thala_store::facts::load_uncollected_launched_jobs(connection) {
-        Ok(jobs) => jobs,
+    let claims = match thala_store::facts::load_uncollected_launched_claims(connection) {
+        Ok(claims) => claims,
         Err(error) => {
             eprintln!("Core could not load launched jobs for cancellation: {error}");
             return;
         }
     };
-    let claims = jobs
-        .iter()
-        .map(|job| job.claim.clone())
-        .collect::<std::collections::BTreeSet<_>>();
     for claim in claims {
         let facts = match thala_store::facts::load_claim_facts_with_runtime(
             connection,

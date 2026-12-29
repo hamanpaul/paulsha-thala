@@ -3392,8 +3392,7 @@ mod tests {
         thala_domain::facts::ClaimFacts,
     ) {
         let dir = tempfile::tempdir_in(".").expect("temp store directory");
-        let connection = thala_store::connection::open_path(&dir.path().join("state.db"))
-            .expect("open temp store");
+        let connection = crate::migrated_store::open(&dir.path().join("state.db"));
         let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3().build();
         thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
             .expect("write claim facts");
@@ -3475,8 +3474,7 @@ mod tests {
         WorkerEnv,
     ) {
         let dir = tempfile::tempdir_in(".").expect("temp store directory");
-        let connection = thala_store::connection::open_path(&dir.path().join("state.db"))
-            .expect("open temp store");
+        let connection = crate::migrated_store::open(&dir.path().join("state.db"));
         let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3()
             .accepted_candidate("tree-shadow-derive", "base")
             .build();

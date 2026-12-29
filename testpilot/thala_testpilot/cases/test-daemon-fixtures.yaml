@@ -1,0 +1,31 @@
+id: test-daemon-fixtures
+name: 核對 daemon 限流、判斷、取樣與各份暫存資料庫的稽核隔離
+tools:
+- cargo
+steps:
+- id: unit
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --test
+  - m5_report
+  - --
+  - 'harvest::throttle::'
+  - 'judgment_provider::worker::'
+  - 'sampler_worker::'
+  - 'core_loop::tests::m5_thr'
+  - report_store_copies_keep_the_schema_audit_and_independent_writes
+  timeout: 3600
+pass_criteria:
+- step: unit
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 90

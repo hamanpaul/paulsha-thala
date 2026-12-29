@@ -30,6 +30,9 @@ pub mod judgment_provider;
 pub mod launch;
 pub mod layout;
 pub mod merge;
+#[cfg(test)]
+#[path = "../tests/common/migrated_store.rs"]
+mod migrated_store;
 pub mod monitor;
 pub mod objects_import;
 pub mod platform;

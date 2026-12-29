@@ -66,6 +66,7 @@ class PluginTests(unittest.TestCase):
                 "test-release-restore",
                 "test-daemon-lib",
                 "measure-daemon-intervals",
+                "test-daemon-fixtures",
                 "measure-workspace-cpu",
                 "test-install-lock-writers",
                 "test-installer-clock",

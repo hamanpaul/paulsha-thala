@@ -107,12 +107,11 @@ pub(crate) fn latest_authorization(
     claim: &ClaimId,
 ) -> Result<Option<AuthorizedVersion>, StoreError> {
     let row: Option<(u32, String)> = connection
-        .query_row(
+        .prepare_cached(
             "SELECT version, content_json FROM authorization WHERE claim_id = ?1
              ORDER BY version DESC LIMIT 1",
-            [claim.as_ref()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        )?
+        .query_row([claim.as_ref()], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     row.map(|(version, source)| Ok((version, serde_json::from_str(&source)?)))
         .transpose()
@@ -308,11 +307,10 @@ pub fn load_measurement_lane(
     lane_id: &str,
 ) -> Result<Option<MeasurementLaneRecord>, StoreError> {
     let row = connection
-        .query_row(
-            &format!("SELECT {LANE_COLUMNS} FROM measurement_lanes WHERE lane_id = ?1"),
-            [lane_id],
-            lane_row,
-        )
+        .prepare_cached(&format!(
+            "SELECT {LANE_COLUMNS} FROM measurement_lanes WHERE lane_id = ?1"
+        ))?
+        .query_row([lane_id], lane_row)
         .optional()?;
     row.map(|(a, b, c, d, e, f, g, h)| lane_from_row((a, b, c, d, e, f, g, h)))
         .transpose()
@@ -427,11 +425,8 @@ pub fn load_claim_clock(
     claim: &ClaimId,
 ) -> Result<Option<u64>, StoreError> {
     connection
-        .query_row(
-            "SELECT submitted_unix FROM claim_clock WHERE claim_id = ?1",
-            [claim.as_ref()],
-            |row| row.get::<_, i64>(0),
-        )
+        .prepare_cached("SELECT submitted_unix FROM claim_clock WHERE claim_id = ?1")?
+        .query_row([claim.as_ref()], |row| row.get::<_, i64>(0))
         .optional()?
         .map(|value| unsigned(value, "submitted_unix"))
         .transpose()
@@ -442,7 +437,7 @@ pub fn load_approval_waits(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<ApprovalWaitRecord>, StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT ship_candidate_id, opened_unix, opened_seq FROM approval_waits
          WHERE claim_id = ?1 ORDER BY opened_seq, ship_candidate_id",
     )?;
@@ -474,12 +469,17 @@ fn approval_wait_spans(
     let mut spans = Vec::new();
     for wait in load_approval_waits(connection, claim)? {
         let end: Option<i64> = connection
-            .query_row(
+            .prepare_cached(
                 "SELECT k.decided_unix FROM decisions d LEFT JOIN decision_clock k USING(decision_id)
                  WHERE d.claim_id = ?1 AND d.created_seq > ?2
                    AND d.kind IN ('final_approval','derived_approval','reject')
                  ORDER BY d.created_seq LIMIT 1",
-                params![claim.as_ref(), i64::try_from(wait.opened_seq.0).unwrap_or(i64::MAX)],
+            )?
+            .query_row(
+                params![
+                    claim.as_ref(),
+                    i64::try_from(wait.opened_seq.0).unwrap_or(i64::MAX)
+                ],
                 |row| row.get(0),
             )
             .optional()?
@@ -498,7 +498,7 @@ pub fn load_suspension_spans(
     connection: &Connection,
     freeze: &Digest,
 ) -> Result<Vec<SuspensionSpan>, StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT span_id, cause, started_unix, ended_unix FROM suspension_spans
          WHERE freeze_digest = ?1 ORDER BY started_unix, span_id",
     )?;
@@ -533,11 +533,8 @@ pub fn load_claim_clock_view(
 ) -> Result<ClaimClockView, StoreError> {
     let submitted = load_claim_clock(connection, claim)?;
     let closure: Option<i64> = connection
-        .query_row(
-            "SELECT closure_unix FROM claims WHERE claim_id = ?1",
-            [claim.as_ref()],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT closure_unix FROM claims WHERE claim_id = ?1")?
+        .query_row([claim.as_ref()], |row| row.get(0))
         .optional()?
         .flatten();
     let closure = closure
@@ -586,46 +583,37 @@ pub fn load_claim_clock_view(
 const INTERVENTION_COLUMNS: &str = "intervention_id, claim_id, freeze_digest, taxonomy_revision, kind, source,
      actions_json, detail, decision_id, op_id, signoff, detection_key, occurred_unix, recorded_unix, recorded_seq";
 
-#[allow(clippy::type_complexity)]
-fn intervention_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<[Option<String>; 12]> {
-    Ok([
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-        row.get(10)?,
-        row.get(11)?,
-    ])
+fn intervention_from_row(row: &rusqlite::Row<'_>) -> Result<InterventionRecord, StoreError> {
+    // 先按欄位順序核對所有 SQLite 型別，再解析內容。只複製回傳紀錄仍要持有的文字。
+    let mut fields: [Option<std::borrow::Cow<'_, str>>; 12] = Default::default();
+    for (column, field) in fields.iter_mut().enumerate() {
+        *field = super::optional_text_column(row, column)?;
+    }
+    decode_intervention(fields, (row.get(12)?, row.get(13)?, row.get(14)?))
 }
 
-fn decode_intervention(
-    fields: [Option<String>; 12],
+fn decode_intervention<T: AsRef<str> + Into<String>>(
+    fields: [Option<T>; 12],
     times: (i64, i64, i64),
 ) -> Result<InterventionRecord, StoreError> {
     let [id, claim, freeze, taxonomy, kind, source, actions, detail, decision, op_id, signoff, detection] =
         fields;
-    let required = |value: Option<String>, name: &str| {
+    let required = |value: Option<T>, name: &str| {
         value.ok_or_else(|| StoreError::InvalidData(format!("介入列缺 {name}")))
     };
     Ok(InterventionRecord {
-        id: required(id, "intervention_id")?,
-        claim: claim.map(ClaimId::from),
-        freeze: freeze.map(untag).transpose()?,
-        taxonomy_revision: required(taxonomy, "taxonomy_revision")?,
-        kind: untag(required(kind, "kind")?)?,
-        source: untag(required(source, "source")?)?,
-        actions: serde_json::from_str(&required(actions, "actions_json")?)?,
-        detail: non_empty(&required(detail, "detail")?)?,
-        decision: decision.map(DecisionId::from),
-        op_id,
-        signoff,
-        detection_key: detection,
+        id: required(id, "intervention_id")?.into(),
+        claim: claim.map(|v| ClaimId(v.into())),
+        freeze: freeze.map(|v| super::decode_tag(v.as_ref())).transpose()?,
+        taxonomy_revision: required(taxonomy, "taxonomy_revision")?.into(),
+        kind: super::decode_tag(required(kind, "kind")?.as_ref())?,
+        source: super::decode_tag(required(source, "source")?.as_ref())?,
+        actions: serde_json::from_str(required(actions, "actions_json")?.as_ref())?,
+        detail: non_empty(required(detail, "detail")?.as_ref())?,
+        decision: decision.map(|v| DecisionId(v.into())),
+        op_id: op_id.map(Into::into),
+        signoff: signoff.map(Into::into),
+        detection_key: detection.map(Into::into),
         occurred_unix: unsigned(times.0, "occurred_unix")?,
         recorded_unix: unsigned(times.1, "recorded_unix")?,
         recorded_seq: seq_of(times.2)?,
@@ -647,19 +635,9 @@ pub fn visit_interventions(
     let mut statement = connection.prepare(&format!(
         "SELECT {INTERVENTION_COLUMNS} FROM interventions ORDER BY recorded_seq, intervention_id"
     ))?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            intervention_from_row(row)?,
-            (
-                row.get::<_, i64>(12)?,
-                row.get::<_, i64>(13)?,
-                row.get::<_, i64>(14)?,
-            ),
-        ))
-    })?;
-    for row in rows {
-        let (fields, times) = row?;
-        visit(decode_intervention(fields, times)?);
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        visit(intervention_from_row(row)?);
     }
     Ok(())
 }
@@ -669,24 +647,11 @@ pub fn load_intervention(
     connection: &Connection,
     id: &str,
 ) -> Result<Option<InterventionRecord>, StoreError> {
-    let row = connection
-        .query_row(
-            &format!("SELECT {INTERVENTION_COLUMNS} FROM interventions WHERE intervention_id = ?1"),
-            [id],
-            |row| {
-                Ok((
-                    intervention_from_row(row)?,
-                    (
-                        row.get::<_, i64>(12)?,
-                        row.get::<_, i64>(13)?,
-                        row.get::<_, i64>(14)?,
-                    ),
-                ))
-            },
-        )
-        .optional()?;
-    row.map(|(fields, times)| decode_intervention(fields, times))
-        .transpose()
+    let mut statement = connection.prepare(&format!(
+        "SELECT {INTERVENTION_COLUMNS} FROM interventions WHERE intervention_id = ?1"
+    ))?;
+    let mut rows = statement.query([id])?;
+    rows.next()?.map(intervention_from_row).transpose()
 }
 
 /// 全部 follow-up 登記。
@@ -1900,7 +1865,7 @@ pub(crate) fn subtree_claims(
     connection: &Connection,
     root: &ClaimId,
 ) -> Result<Vec<(ClaimId, bool)>, StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "WITH RECURSIVE subtree(claim_id) AS (
            SELECT ?1 UNION SELECT c.claim_id FROM claims c JOIN subtree s ON c.parent_claim_id = s.claim_id)
          SELECT c.claim_id, c.closure_kind IS NOT NULL FROM claims c JOIN subtree s USING(claim_id)
@@ -2015,14 +1980,14 @@ fn cohort_outcome(
     clock: &ClaimClockView,
     wall_limit_secs: u64,
 ) -> Result<CohortOutcomeKind, StoreError> {
-    let decision_clock_missing: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM approval_waits w WHERE w.claim_id = ?1 AND EXISTS(
-           SELECT 1 FROM decisions d WHERE d.claim_id = w.claim_id AND d.created_seq > w.opened_seq
-             AND d.kind IN ('final_approval','derived_approval','reject')
-             AND NOT EXISTS (SELECT 1 FROM decision_clock k WHERE k.decision_id = d.decision_id)))",
-        [claim.id.as_ref()],
-        |row| row.get(0),
-    )?;
+    let decision_clock_missing: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM approval_waits w WHERE w.claim_id = ?1 AND EXISTS(
+               SELECT 1 FROM decisions d WHERE d.claim_id = w.claim_id AND d.created_seq > w.opened_seq
+                 AND d.kind IN ('final_approval','derived_approval','reject')
+                 AND NOT EXISTS (SELECT 1 FROM decision_clock k WHERE k.decision_id = d.decision_id)))",
+        )?
+        .query_row([claim.id.as_ref()], |row| row.get(0))?;
     let closed_without_time = claim.closure.is_some() && clock.closure_unix.is_none();
     let Some(raw) = clock.raw_wall_secs else {
         return Ok(CohortOutcomeKind::Unmeasurable);
@@ -2077,12 +2042,21 @@ pub fn load_cohort_items(
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     // 仍須先解碼整份介入紀錄。沒有根 claim 或沒有歸屬時不必保留內容。
+    // 分批保存，分配完一批就歸還該批的空間，避免新舊兩份完整陣列同時存活。
+    const BATCH: usize = 128;
     let mut interventions = Vec::new();
+    let mut batch = Vec::new();
     visit_interventions(connection, &mut |record| {
         if !roots.is_empty() && record.claim.is_some() {
-            interventions.push(record);
+            if batch.len() == BATCH {
+                interventions.push(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)));
+            }
+            batch.push(record);
         }
     })?;
+    if !batch.is_empty() {
+        interventions.push(batch);
+    }
     let mut items: BTreeMap<CohortItemKey, Vec<(Claim, ClaimClockView)>> = BTreeMap::new();
     for root in roots {
         let id = ClaimId::from(root);
@@ -2176,7 +2150,7 @@ pub fn load_cohort_items(
     }
     // 依原先的 recorded_seq、intervention_id 順序逐筆分配。子樹重疊時，
     // 同一筆仍須出現在各自的項目，只有這種情況需要複製。
-    for record in interventions {
+    for record in interventions.into_iter().flatten() {
         if let Some((last, others)) = record
             .claim
             .as_ref()
@@ -2211,7 +2185,7 @@ fn review_summary(
     let mut first: Option<(i64, bool)> = None;
     let mut rounds = 0_u32;
     for claim in claims {
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT accepted_seq, verdict, accepted FROM evidence
              WHERE claim_id = ?1 AND producer_kind = 'reviewer' ORDER BY created_seq",
         )?;
@@ -2240,11 +2214,11 @@ fn review_summary(
 fn rework_attempts(connection: &Connection, claims: &[ClaimId]) -> Result<u32, StoreError> {
     let mut total = 0_u32;
     for claim in claims {
-        let count: i64 = connection.query_row(
-            "SELECT count(*) FROM jobs WHERE claim_id = ?1 AND persona = 'builder'",
-            [claim.as_ref()],
-            |row| row.get(0),
-        )?;
+        let count: i64 = connection
+            .prepare_cached(
+                "SELECT count(*) FROM jobs WHERE claim_id = ?1 AND persona = 'builder'",
+            )?
+            .query_row([claim.as_ref()], |row| row.get(0))?;
         total =
             total.saturating_add(u32::try_from(count.saturating_sub(1).max(0)).unwrap_or(u32::MAX));
     }

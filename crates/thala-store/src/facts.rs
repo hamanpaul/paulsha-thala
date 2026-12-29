@@ -4902,7 +4902,7 @@ pub fn load_judgment_provider_ids(connection: &Connection) -> Result<BTreeSet<St
 }
 
 // 這些列舉在 SQLite 儲存的是已解碼的字串，直接交給 serde 核對。
-fn provider_tag<T: serde::de::DeserializeOwned>(tag: &str) -> Result<T, serde_json::Error> {
+fn decode_tag<T: serde::de::DeserializeOwned>(tag: &str) -> Result<T, serde_json::Error> {
     T::deserialize(serde::de::value::StrDeserializer::new(tag))
 }
 
@@ -4960,10 +4960,10 @@ fn visit_provider_calls(
             thala_domain::judgment_provider::JudgmentProviderCallRecord {
                 call_id,
                 provider_id,
-                kind: provider_tag(&kind)?,
+                kind: decode_tag(&kind)?,
                 shadow,
                 attempt,
-                outcome: provider_tag(&outcome)?,
+                outcome: decode_tag(&outcome)?,
                 http_status,
                 started_unix_ms: nonneg(started)?,
                 finished_unix_ms: nonneg(finished)?,
@@ -4975,7 +4975,7 @@ fn visit_provider_calls(
                 output_tokens: output.map(nonneg).transpose()?,
                 cost_micros: nonneg(cost)?,
                 cost_estimated: estimated == 1,
-                deferral: deferral.as_deref().map(provider_tag).transpose()?,
+                deferral: deferral.as_deref().map(decode_tag).transpose()?,
                 recorded_seq: seq(recorded)?,
             },
         );
@@ -5194,10 +5194,10 @@ fn load_shadow_audit_with_scope(
         while let Some(row) = rows.next()? {
             let outcome = text_column(row, 0)?;
             let deferral = optional_text_column(row, 1)?;
-            *missing_results.entry(provider_tag(&outcome)?).or_default() += 1;
+            *missing_results.entry(decode_tag(&outcome)?).or_default() += 1;
             if let Some(deferral) = deferral {
                 *expired_by_deferral
-                    .entry(provider_tag(&deferral)?)
+                    .entry(decode_tag(&deferral)?)
                     .or_default() += 1;
             }
         }
@@ -5469,6 +5469,7 @@ mod tests {
 
     #[test]
     fn provider_tags_preserve_plain_strings_and_unknown_variant_errors() {
+        use thala_domain::intervention::{InterventionKind, InterventionSourceKind};
         use thala_domain::judgment_provider::{
             JudgmentCallDeferralReason, JudgmentCallOutcomeKind, JudgmentProviderKind,
         };
@@ -5476,12 +5477,17 @@ mod tests {
         fn compare<T: serde::de::DeserializeOwned + std::fmt::Debug>(tag: &str) {
             let expected = serde_json::from_value::<T>(serde_json::Value::String(tag.to_owned()));
             assert_eq!(
-                format!("{:?}", super::provider_tag::<T>(tag)),
+                format!("{:?}", super::decode_tag::<T>(tag)),
                 format!("{expected:?}")
             );
         }
         for tag in [
             "jev",
+            "main_agent_declared",
+            "classified_from_operator_action",
+            "takeover",
+            "break_glass",
+            &"ab".repeat(32),
             "timeout",
             "rate_limited",
             "disabled",
@@ -5494,6 +5500,9 @@ mod tests {
             compare::<JudgmentProviderKind>(tag);
             compare::<JudgmentCallOutcomeKind>(tag);
             compare::<JudgmentCallDeferralReason>(tag);
+            compare::<InterventionKind>(tag);
+            compare::<InterventionSourceKind>(tag);
+            compare::<thala_domain::digest::Digest>(tag);
         }
     }
 

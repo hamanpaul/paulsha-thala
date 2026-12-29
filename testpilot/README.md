@@ -162,7 +162,7 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 - `test-daemon-lib`、`measure-daemon-intervals`、`measure-daemon-memory` 和 `test-wp4a2` 都先以 Cargo 的 `--profile test` 建置同一候選版本的 `thala-fake-harness`。該設定與整合測試一致，建置時間另存。
 - `test-repo-fixture` 執行完整的 fixture_atomicity 目標，對照全新及已存在的暫存 repo 與逐項 Git 指令產生的本地設定，另保留共用模組內需要 root 的測試。
 - `measure-daemon-memory` 先由 Cargo 確認本次函式庫測試檔案，再照常執行所有預設的 daemon 函式庫測試。Linux 上比對執行檔身分後讀取 VmHWM 和 VmRSS。`peaks.json` 列出峰值上升時的執行緒名稱、耗時及輸出長度。名稱可能被截短，多個測試同時執行時不能把峰值歸因於單一測試。
-- `measure-daemon-intervals` 使用 libtest 單執行緒完整執行 daemon 函式庫測試。以約 4 ms 間隔觀測輸出長度，依序記錄通過項目的名稱與兩次完成間隔（奈秒）到 `intervals.json`，並列出最長的 20 項。單次取樣內可能有多筆完成，後幾筆記為零。這是含排程延遲的近似值，僅用來找出耗時項目。
+- `measure-daemon-intervals` 使用 libtest 單執行緒完整執行 daemon 函式庫測試。以約 4 ms 間隔觀測輸出長度，依序記錄通過項目的名稱與兩次完成間隔（奈秒）到 `intervals.json`，並列出最長的 20 項。執行失敗時保留完成間隔，另以 `failed_ns` 列出失敗項目及其間隔，仍須檢查結束碼與失敗數。單次取樣內可能有多筆完成，後幾筆記為零。這是含排程延遲的近似值，僅用來找出耗時項目。
 - `gate-test`、`test-github-backoff-deadline` 等 Rust 測試會將各目標最末一列摘要中的秒數寫入 `metrics.json` 的 `target_seconds`，依耗時遞減排列。保留重複執行的每一筆，缺少時間的目標仍計入測試數。`compare-test-inventory` 另記 `baseline_target_seconds`。`report-performance` 分列命令全程與最久的目標。平行目標的時間會重疊。
 - `metrics.json` 會記錄候選版 commit、來源樹和該案例的核對結果。`elapsed_ns` 包含啟動計時命令的時間，`peak_rss_kib` 是 GNU time 觀察到的最大常駐記憶體。多行程案例的 RSS 不可當作整個系統的記憶體總和。
 - `samples.json` 的 `ns_per_op` 為各量測程式自行計算的操作耗時。tick 的 `tick_ms` 只包括重讀。報告中的整案時間包含編譯、資料建立和驗證。

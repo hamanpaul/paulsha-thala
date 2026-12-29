@@ -301,11 +301,11 @@ impl Batch {
             .push((observed, body_start, digest_start, self.text.len()));
     }
 
-    fn verify(self, kind: SnapshotKind) -> Result<Vec<Observation>, StoreError> {
+    fn verify(mut self, kind: SnapshotKind) -> VerifiedBatch {
         let mut start = 0;
         let mut buffer = Vec::new();
         let mut results = Vec::with_capacity(self.rows.len());
-        for (observed, body, digest, end) in self.rows {
+        for (observed, body, digest, end) in self.rows.drain(..) {
             let id = &self.text[start..body];
             let (_, verified) = verify_snapshot(
                 kind,
@@ -332,13 +332,16 @@ impl Batch {
             });
             start = end;
         }
-        Ok(results)
+        self.text.clear();
+        Ok((self, results))
     }
 }
 
+type VerifiedBatch = Result<(Batch, Vec<Observation>), StoreError>;
+
 struct Worker {
     input: SyncSender<Batch>,
-    output: Receiver<Result<Vec<Observation>, StoreError>>,
+    output: Receiver<VerifiedBatch>,
 }
 
 impl Worker {
@@ -366,12 +369,12 @@ struct Workers {
 
 impl Workers {
     // 每個執行緒至多持有一批，先交付的先合併。發現損壞時也依這個順序回報。
-    fn receive(&mut self, emit: &mut dyn FnMut(Observation)) -> Result<(), StoreError> {
+    fn receive(&mut self, emit: &mut dyn FnMut(Observation)) -> Result<Batch, StoreError> {
         let first = self.pending.pop_front().expect("有待收取的 snapshot");
-        let records = first.output.recv().expect("snapshot 執行緒提前結束")?;
+        let (empty, records) = first.output.recv().expect("snapshot 執行緒提前結束")?;
         self.idle.push(first);
         records.into_iter().for_each(emit);
-        Ok(())
+        Ok(empty)
     }
 
     fn drain(
@@ -383,18 +386,22 @@ impl Workers {
             self.receive(emit)?;
         }
         let tail = std::mem::take(&mut self.batch);
-        tail.verify(kind)?.into_iter().for_each(emit);
+        let (_, records) = tail.verify(kind)?;
+        records.into_iter().for_each(emit);
         Ok(())
     }
 
     fn submit(&mut self, emit: &mut dyn FnMut(Observation)) -> Result<(), StoreError> {
-        if self.idle.is_empty() {
-            self.receive(emit)?;
-        }
+        // 收到最早一批的結果時，輸入已清空。把同一塊空間交回讀取端填下一批。
+        let empty = if self.idle.is_empty() {
+            self.receive(emit)?
+        } else {
+            Batch::default()
+        };
         let worker = self.idle.pop().expect("至少有一個閒置執行緒");
         worker
             .input
-            .send(std::mem::take(&mut self.batch))
+            .send(std::mem::replace(&mut self.batch, empty))
             .expect("snapshot 執行緒提前結束");
         self.pending.push_back(worker);
         Ok(())

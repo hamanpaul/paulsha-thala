@@ -1,6 +1,7 @@
 ### Changed
 
 - Linux 測試排程提早分派耗時較長的目標，保留同名目標去重和文件測試。
+- TestPilot 單獨執行 daemon 函式庫測試和逐項計時前，會先建置同一候選版本的 thala-fake-harness。
 - TestPilot 可逐筆記錄單執行緒 daemon 函式庫測試的完成間隔，保留原始輸出並核對通過與忽略數。
 - 單獨執行已知的 root 測試清單時，TestPilot 只建置對應的 Cargo 目標。目錄權限驗證仍探索全部目標。
 - TestPilot 納入四項額度與模型觀測分批邊界測試，可在單核心及多核心核對。

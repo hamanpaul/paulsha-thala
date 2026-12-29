@@ -48,6 +48,22 @@ def executable(output: Sample, name: str) -> Path:
     return Path(paths.pop())
 
 
+def fake_harness(run: Run) -> Path:
+    build = run.run(
+        "cargo",
+        "build",
+        "--locked",
+        "-p",
+        "thala-daemon",
+        "--features",
+        "test-support",
+        "--bin",
+        "thala-fake-harness",
+        "--message-format=json-render-diagnostics",
+    )
+    return executable(build, "thala-fake-harness")
+
+
 def release(
     run: Run,
     *bins: str,

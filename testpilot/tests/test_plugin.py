@@ -63,6 +63,7 @@ class PluginTests(unittest.TestCase):
                 "test-github-backoff",
                 "test-github-backoff-deadline",
                 "measure-github-backoff",
+                "measure-github-refresh",
                 "test-github-backoff-wall",
                 "compare-dispatch-gates",
                 "compare-provider-states",

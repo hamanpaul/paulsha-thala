@@ -1,0 +1,25 @@
+id: measure-github-refresh
+name: 執行完整 GitHub 更新測試並量測三組退避期間的監控延遲
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - forge-timing
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - github_refresh
+  - --
+  - --show-output
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 15
+    failed: 0
+    ignored: 1
+    phases: 26

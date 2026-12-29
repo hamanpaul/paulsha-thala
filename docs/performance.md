@@ -106,6 +106,8 @@ Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時�
 
 `github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 只在 test-support 的這個 daemon 內推進 GitHub 時間。時鐘檔案路徑只由 daemon 入口讀取，不傳給其他 job。每段 403 都要由 worker 呼叫模擬 gh，從回應完成時間算出 60、120、240 秒的期限，並自行寫入 SQLite。測試在每段到期前一秒等到 worker 確實判定退避，核對沒有新增呼叫或計費。前兩段推到到期當秒，要求各發生一次重試。第一段跨過整點。監控的 100 次查詢和 p95、三個 claim 的進度、job 和等候逾時仍在真實時間下驗證。
 
+`measure-github-refresh` 執行完整的 github_refresh 測試，依測試名稱分開核對 403、429 和無效回應的 26 個階段，各自以同一個 daemon 的基準判定 p95。保留 X8 的 3,000 次獨立請求。
+
 TestPilot 的 `measure-github-backoff` 量測同一個快速版的 14 個階段。啟動與監控基準之後，每筆 403 分別記錄回應、100 次監控請求、claim 進度和退避期限。全部斷言完成後才輸出結果。各段時間不含測試結束後的清理。
 
 TestPilot 的 `test-github-backoff` 執行整組。用 `test-github-backoff-deadline` 單獨重跑 403，或以 `test-github-backoff-wall` 在同一候選版實等 60 秒和 120 秒，兩組結果分開記錄。用 [TestPilot 核對同版實等與快速測試](../testpilot/README.md#核對同版實等與快速測試) 匯總多輪結果。

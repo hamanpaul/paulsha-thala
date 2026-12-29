@@ -1,5 +1,6 @@
 ### Changed
 
+- TestPilot 的 measure-build-storage 在各暫存目錄寫入、同步並讀回檔案，檢出延遲回報的 I/O 錯誤。
 - TestPilot 新增 measure-build-storage，核對 Cargo 的實際建置路徑與測試暫存裝置，記錄各檔案系統的可用空間。
 - 測試暫存樹只在 Windows 分支解除唯讀屬性並標明 Clippy 例外，Unix 繼續只恢復擁有者的目錄寫入權限。
 - 以 TestPilot 逐輪核對三種 snapshot 識別碼掃描，保留原有的順序、錯誤與隔離條件。

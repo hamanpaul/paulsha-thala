@@ -131,6 +131,12 @@ def build_storage(run: Run) -> dict:
                 check(
                     os.fstat(probe.fileno()).st_dev == device, f"{key} 暫存檔裝置不符"
                 )
+                # 空檔能開啟時，寫入錯誤仍可能延到同步時才回報。
+                probe.write(b"testpilot")
+                probe.flush()
+                os.fsync(probe.fileno())
+                probe.seek(0)
+                check(probe.read() == b"testpilot", f"{key} 暫存檔讀回不符")
         stats = os.statvfs(path)
         storage[key] = {
             "device": device,

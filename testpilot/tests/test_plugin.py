@@ -236,6 +236,38 @@ class PluginTests(unittest.TestCase):
             with self.assertRaisesRegex(CheckFailed, "Cargo"):
                 build_storage(run)
 
+    def test_build_storage_detects_delayed_write_errors(self):
+        from thala_testpilot.workloads import build_storage
+
+        with patch.dict(
+            os.environ, {"THALA_TESTPILOT_TARGET": str(self.path / "builds")}
+        ):
+            run = Run(ROOT, self.path, self.path / "results", 120)
+            with (
+                patch("os.fsync", side_effect=OSError("同步寫入失敗")),
+                self.assertRaisesRegex(OSError, "同步寫入失敗"),
+            ):
+                build_storage(run)
+            self.assertEqual(list(run.target.iterdir()), [])
+            synced = []
+            sync = os.fsync
+
+            def check_write(fd):
+                self.assertGreater(os.fstat(fd).st_size, 0)
+                sync(fd)
+                synced.append(os.fstat(fd).st_dev)
+
+            with patch("os.fsync", side_effect=check_write):
+                metrics = build_storage(run)
+            self.assertEqual(
+                synced,
+                [
+                    metrics["storage"][key]["device"]
+                    for key in ("target", "scratch", "tmp")
+                ],
+            )
+            self.assertEqual(list(run.target.iterdir()), [])
+
     def test_isolated_home_and_deadline(self):
         with patch.dict(
             os.environ,

@@ -12,6 +12,12 @@ from .process import Run, check
 from .timings import record
 
 
+def installer_locks(run: Run) -> dict:
+    tool = compile_probe(run, "installer_locks")
+    sample = run.run(tool, run.work)
+    return {**sample.metrics(), **json.loads(sample.text())}
+
+
 def installer(ctx: Run) -> str:
     folder = ctx.root / "crates/thala-daemon/src/installer"
     handoff = (folder / "handoff.rs").read_text()

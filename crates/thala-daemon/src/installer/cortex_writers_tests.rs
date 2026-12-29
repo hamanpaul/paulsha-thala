@@ -103,6 +103,56 @@ fn each_lock_unheld_or_missing_is_not_writer() {
 }
 
 #[test]
+fn lock_scan_rechecks_changing_list_and_keeps_inode_and_pid_order() {
+    let files = [("a".into(), 7), ("b".into(), 5), ("c".into(), 7)];
+    let mut reads = [
+        flock_line(72, 82),
+        flock_line(71, 82),
+        [
+            flock_line(3, 7),
+            flock_line(6, 5),
+            flock_line(1, 7),
+            flock_line(3, 7),
+        ]
+        .concat(),
+    ]
+    .into_iter();
+    let result = lock_holders(&files, || Ok(reads.next().unwrap())).unwrap();
+    assert_eq!(
+        result.into_iter().collect::<Vec<_>>(),
+        [(0, 1), (0, 3), (1, 6), (2, 1), (2, 3)]
+    );
+
+    let mut stable = [flock_line(1, 8), flock_line(1, 8)].into_iter();
+    assert!(lock_holders(&files, || Ok(stable.next().unwrap()))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn lock_scan_keeps_late_errors_and_stops_on_unrelated_churn() {
+    let files = [("a".into(), 7)];
+    let mut reads = [Ok(flock_line(1, 5)), Err("讀取失敗".to_owned())].into_iter();
+    assert_eq!(
+        lock_holders(&files, || reads.next().unwrap()).unwrap_err(),
+        "讀取失敗"
+    );
+    for bad in ["1: POSIX ADVISORY WRITE 7", "1: FLOCK ADVISORY WRITE 7 bad"] {
+        let data = flock_line(1, 7) + bad;
+        assert!(lock_holders(&files, || Ok(data.clone())).is_err());
+    }
+    let mut passes = 0;
+    let result = lock_holders(&files, || {
+        passes += 1;
+        assert!(passes <= 8);
+        Ok(flock_line(passes, 5))
+    })
+    .unwrap();
+    assert!(result.is_empty());
+    assert_eq!(passes, 8);
+}
+
+#[test]
 fn no_control_skips_manager_lock() {
     let (_t, c, k) = dirs();
     let mut f = Fake::clean();

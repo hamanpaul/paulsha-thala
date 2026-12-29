@@ -174,6 +174,7 @@ def _compile_probe(run: Run, name: str, support: str) -> Path:
         args.extend(("--features", "rusqlite/hooks"))
     if "thala_daemon" in crates and name not in {
         "monitor",
+        "installer_locks",
         "closures",
         "wait",
         "process_start",

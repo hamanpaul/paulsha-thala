@@ -16,7 +16,7 @@ from .distribution import distribution
 from .doctor import doctor_cycle, doctor_output, history
 from .domain import daemon_pair, domain, next_steps, order_pair, snapshot_encoding
 from .evidence import evidence
-from .files import files, forge_log, skill_directory
+from .files import files, forge_log, installer_locks, skill_directory
 from .footprint import memory
 from .gate_findings import gate_findings, gate_streams
 from .inventory import daemon_lib, inventory, summary, workspace_cpu
@@ -200,6 +200,7 @@ actions = {
     "prepare-x86": prepare_x86,
     "linux-x86": x86_linux,
     "locked-install": locked_install,
+    "installer-locks": installer_locks,
     "monitor-input": monitor_input,
     "monitor-latency": status_latency,
     "monitor-open": monitor_open,

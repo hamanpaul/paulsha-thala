@@ -1,0 +1,18 @@
+id: test-install-lock-churn
+name: 檢查 Linux 鎖清單跨頁變動時是否仍辨識一直持鎖的安裝程序
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - installer-locks
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    checks: 512
+    missed: 0
+    wrong: 0
+  at_least:
+    cycles: 1

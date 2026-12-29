@@ -69,6 +69,7 @@ class PluginTests(unittest.TestCase):
                 "measure-workspace-cpu",
                 "measure-monitor-open",
                 "test-install-lock-writers",
+                "test-install-lock-churn",
                 "test-installer-clock",
                 "test-installer-wall",
                 "test-shutdown-clock",

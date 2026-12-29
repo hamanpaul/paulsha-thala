@@ -104,39 +104,71 @@ def cargo(run: Run, subcommand: str, *args: str) -> dict:
     return summary(run.run("cargo", subcommand, *args, merge=True))
 
 
-def forge_phases(output: str) -> dict:
+def forge_phases(output: str, rounds: int = 3) -> dict:
     lines = re.findall(r"^forge_timings_ns=(.+)$", output, re.MULTILINE)
-    check(len(lines) == 1, "403 退避須有一份分段計時")
+    check(len(lines) == 1, "GitHub 更新須有一份分段計時")
     try:
         rows = json.loads(lines[0])
     except json.JSONDecodeError as exc:
-        raise CheckFailed("403 分段計時並非 JSON") from exc
+        raise CheckFailed("GitHub 分段計時並非 JSON") from exc
     check(
         isinstance(rows, list)
         and all(isinstance(r, list) and len(r) == 3 for r in rows),
-        "403 分段計時欄位不完整",
+        "GitHub 分段計時欄位不完整",
     )
-    expected = ["setup", "baseline"] + ["response", "monitor", "claims", "deadline"] * 3
-    check([r[0] for r in rows] == expected, "403 退避階段遺漏、重複或順序不符")
+    expected = ["setup", "baseline"] + [
+        "response",
+        "monitor",
+        "claims",
+        "deadline",
+    ] * rounds
+    check([r[0] for r in rows] == expected, "GitHub 更新階段遺漏、重複或順序不符")
     durations = {}
     p95 = []
     for phase, elapsed, latency in rows:
-        check(type(elapsed) is int and elapsed >= 0, "403 階段耗時無效")
+        check(type(elapsed) is int and elapsed >= 0, "GitHub 階段耗時無效")
         durations.setdefault(phase, []).append(elapsed)
         if phase in ("baseline", "monitor"):
-            check(type(latency) is int and 0 <= latency <= elapsed, "403 監控 p95 無效")
+            check(
+                type(latency) is int and 0 <= latency <= elapsed, "GitHub 監控 p95 無效"
+            )
             p95.append(latency)
         else:
             check(latency is None, "非監控階段出現 p95")
-    check(max(p95[1:]) <= 2 * p95[0], "403 監控超過基準兩倍")
+    check(max(p95[1:]) <= 2 * p95[0], "GitHub 監控超過基準兩倍")
     return {"phase_ns": durations, "monitor_p95_ns": p95, "phases": len(rows)}
+
+
+def forge_suite(output: str) -> dict:
+    # Cargo --show-output 標明每筆測試的名稱，並行時完成順序不固定。
+    cases = {
+        "c6_subset_github_403_backoff_monitor_responsive": 3,
+        "c6_subset_github_429_waits_only_dependent_claim": 1,
+        "c6_subset_malformed_pr_observation_isolated": 1,
+    }
+    sections = re.split(r"^---- (\S+) stdout ----$", output, flags=re.MULTILINE)
+    timings = {}
+    for name, block in zip(sections[1::2], sections[2::2]):
+        if name in cases:
+            check(name not in timings, "GitHub 測試計時重複")
+            timings[name] = forge_phases(block, cases[name])
+    check(
+        timings.keys() == cases.keys()
+        and output.count("forge_timings_ns=") == len(cases),
+        "GitHub 測試計時缺漏或重複",
+    )
+    return {
+        "timings": timings,
+        "phases": sum(row["phases"] for row in timings.values()),
+    }
 
 
 def forge_timing(run: Run, *args: str) -> dict:
     sample = run.run(
         "cargo", "test", *args, env={"THALA_TEST_FORGE_TIMINGS": "1"}, merge=True
     )
-    return {**summary(sample), **forge_phases(sample.text())}
+    parse = forge_phases if "--exact" in args else forge_suite
+    return {**summary(sample), **parse(sample.text())}
 
 
 def regressions(run: Run, script: str, *options: str) -> dict:

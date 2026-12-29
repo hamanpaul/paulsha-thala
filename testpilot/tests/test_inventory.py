@@ -21,10 +21,35 @@ from thala_testpilot.inventory import (
     workspace_cpu,
 )
 from thala_testpilot.process import CheckFailed, Run, Sample
-from thala_testpilot.workloads import forge_phases
+from thala_testpilot.workloads import forge_phases, forge_suite
 
 
 class ForgeTimingTests(unittest.TestCase):
+    def test_complete_forge_timings_require_correct_case_and_order_within_each(self):
+        def section(name, count):
+            rows = [["setup", 4, None], ["baseline", 30, 10]]
+            rows += [
+                ["response", 8, None],
+                ["monitor", 32, 19],
+                ["claims", 13, None],
+                ["deadline", 5, None],
+            ] * count
+            return f"---- c6_subset_{name} stdout ----\nforge_timings_ns={json.dumps(rows)}\n"
+
+        a = section("github_403_backoff_monitor_responsive", 3)
+        b = section("github_429_waits_only_dependent_claim", 1)
+        c = section("malformed_pr_observation_isolated", 1)
+        self.assertEqual(forge_suite(c + a + b)["phases"], 26)
+        for bad in (
+            a + b,
+            a + a + b + c,
+            a + c + c,
+            a + b + c.replace("19", "21"),
+            a + b + c + "forge_timings_ns=[]",
+        ):
+            with self.assertRaises(CheckFailed):
+                forge_suite(bad)
+
     def test_forge_phases_require_all_three_deadlines_and_p95(self):
         def capture(data):
             return "forge_timings_ns=" + json.dumps(data) + "\n"

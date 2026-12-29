@@ -36,7 +36,7 @@ out="$PWD/target/testpilot"
 | K6 收取中斷與重啟，核對交易與工作目錄 | `test-harvest-recovery` |
 | 週期探索、登入狀態、停滯與錯誤紀錄 | `test-periodic-discovery` |
 | WP14b 建置識別、Core 重啟、provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8`、`test-core-restart` |
-| GitHub 限流、重試與監控 | `test-github-backoff` |
+| GitHub 限流、重試與監控 | `test-github-backoff`、`measure-github-refresh` |
 | 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall`、`measure-github-backoff` |
 | 外連取樣、socket 歸屬、時窗和 CLI 判定 | `test-trial-sampler` |
 | daemon 限流、判斷、取樣與暫存資料庫隔離（Linux） | `test-daemon-fixtures`、`test-daemon-seeds` |

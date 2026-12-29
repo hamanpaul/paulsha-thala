@@ -1,5 +1,6 @@
 ### Changed
 
+- Linux 工作區測試將獨立 release 批次的預設並行上限調到 6 條執行緒，仍遵循可用 CPU 和呼叫端的執行緒設定。
 - TestPilot 新增 probe-build-device，僅透過 Linux 核心資訊核對裝置是否離線、是否有可寫掛載及 ext4 緊急唯讀狀態。
 - TestPilot 的 measure-build-storage 在各暫存目錄寫入、同步並讀回檔案，檢出延遲回報的 I/O 錯誤。
 - 額度與模型探索的 snapshot 共用模型欄位和陣列的 JSON 編碼，保留字串跳脫、欄位順序及既有摘要。

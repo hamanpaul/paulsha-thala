@@ -1,0 +1,24 @@
+id: test-release-restore
+name: 完整 release 測試，含唯讀和版本檢查連線的自動還原鎖
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - release
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 1
+  at_least:
+    passed: 42

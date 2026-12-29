@@ -49,6 +49,7 @@ class PluginTests(unittest.TestCase):
                 "test-github-backoff",
                 "test-github-backoff-deadline",
                 "test-github-backoff-wall",
+                "test-release-restore",
                 "release-native",
                 "measure-egress-dense",
                 "measure-egress-evidence",

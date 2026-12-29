@@ -16,7 +16,7 @@ mod lifecycle {
     use thala_store::connection::StoreConnectionReceipt;
 
     struct Fixture {
-        _serial: std::sync::MutexGuard<'static, ()>,
+        serial: Option<std::sync::MutexGuard<'static, ()>>,
         root: tempfile::TempDir,
         config: DaemonConfig,
         path: PathBuf,
@@ -61,7 +61,7 @@ mod lifecycle {
             let path = root.path().join("daemon.json");
             fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
             Self {
-                _serial: serial,
+                serial: Some(serial),
                 root,
                 config,
                 path,
@@ -2894,6 +2894,9 @@ mod lifecycle {
             .unwrap()
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
             .unwrap();
+        // 準備完成後只操作這個目錄與資料庫。其他案例可開始準備，
+        // 讀取程序仍須持有真正的維護鎖，兩個入口各自等滿 30 秒。
+        drop(f.serial.take());
         f
     }
 

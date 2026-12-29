@@ -50,6 +50,8 @@ F-CHD12 依輸入順序驗證所有原始碼，包含未被引用的檔案。走
 
 4 個驗證 release 探測次數的案例各自啟動同一份測試執行檔，以 `--exact` 執行自身，並確認子行程恰好通過 1 例。這樣可避免其他案例在 fork 時繼承尚未關閉的寫入描述元。原本注入一次 `ETXTBSY`、探測三次的斷言仍須通過。
 
+TestPilot 的 `test-release-restore` 執行整個 release 測試目標。F-REL34 的準備流程在各自的暫存目錄完成 migration 和 WAL checkpoint 之後，釋放測試程序內共用的準備鎖。其他案例可以同時準備。F-REL34(a) 的兩個入口仍照原順序各實等至少 30 秒，保留讀取程序持有的維護鎖，比對還原前的檔案識別碼、資料庫和 WAL 內容，再驗證解鎖後的還原結果。
+
 Linux 測試會以同一支可執行檔單獨執行 `m5_p8a_r83_held_probe_socket_blocks_port_reuse_until_released`，避免其他案例在 fork 時繼承 socket。釋放前仍需拒絕綁定，釋放後立即綁回，沒有重試。兩個並行派工案例先用 `open_path` 在新副本啟用 WAL。工作執行緒各自開啟連線，在原同步點同時開始交易，仍須各有一個成功和一個因容量拒絕的結果。可用 `cargo test -p thala-store --test m6_shared_quota --test m6_dispatch_guard_line` 核對。
 
 測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。優先安排慢測試清單中的目標，再將完整測試中耗時較長的 10 個目標各自排成一批。清單只影響排程，實際建置清單決定要執行的目標，重複出現的名稱只需分派一次。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。未設定 `RUST_TEST_THREADS` 時，`--lib` 批次內最多使用 10 個執行緒，其餘批次最多 3 個，且均不超過可同時執行的批數。已指定的執行緒數維持原值。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
@@ -70,7 +72,7 @@ TestPilot 的 `test-github-backoff` 執行整組。用 `test-github-backoff-dead
 
 F-C8C3 在新舊容器各自啟動並回收短命子程序，讓兩個命名空間盡量從同一個 PID 開始測試。舊容器仍須先刪除，兩個實際程序的 PID 必須相同且啟動時刻不同，最後用產品探測確認為 ForeignProcess。重建 20 次仍未重用就失敗。
 
-TestPilot 的 `compare-forge-log` 對照兩版模擬指令輸出與執行後的記錄。模擬 GitHub 的工具逐行檢查整份呼叫記錄，遇到無效 UTF-8 仍回報讀取失敗。監控測試仍在檔案出現時立即讀取，期限為 10 秒。模擬工具先在同目錄寫完首筆記錄，再以硬連結建立記錄檔。若檔案已存在或環境不支援硬連結，仍依原方式附加寫入。403 的退避測試仍依序等待 60 和 120 秒。
+TestPilot 的 `compare-forge-log` 對照兩版模擬指令輸出與執行後的記錄。模擬 GitHub 的工具逐行檢查整份呼叫記錄，遇到無效 UTF-8 仍回報讀取失敗。監控測試仍在檔案出現時立即讀取，期限為 10 秒。模擬工具先在同目錄寫完首筆記錄，再以硬連結建立記錄檔。若檔案已存在或環境不支援硬連結，仍依原方式附加寫入。
 
 ```bash
 cargo test -p thala-daemon --features test-support --bin thala-fake-gh --test github_refresh

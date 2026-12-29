@@ -32,6 +32,7 @@ out="$PWD/target/testpilot"
 | WP14b 建置識別、Core 重啟、provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8`、`test-core-restart` |
 | GitHub 限流、重試與監控 | `test-github-backoff` |
 | 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall` |
+| 完整 release 測試，含自動還原的兩個連線入口與 30 秒實等 | `test-release-restore` |
 | 七個正式執行檔、ELF 各區段、CLI 和建置身分 | `release-native`、`release-x86-64` |
 | 七檔壓縮順序與逐檔還原 | `release-archive` |
 | 離線 gh 呼叫記錄 | `compare-forge-log` |

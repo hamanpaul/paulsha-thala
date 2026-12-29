@@ -276,9 +276,12 @@ fn first_duplicate<'a>(mut values: impl Iterator<Item = &'a str>) -> Option<&'a 
 fn find_cycle<'a>(mut graph: BTreeMap<&'a str, &'a str>) -> Option<Vec<&'a str>> {
     // 每個名稱只有一條出邊。從最小的剩餘名稱出發，已走過且沒有環的路徑可直接略過。
     let mut path = Vec::new();
-    while let Some((&start, _)) = graph.first_key_value() {
+    while let Some((start, mut current)) = graph.pop_first() {
+        if graph.is_empty() {
+            return (start == current).then(|| vec![start, current]);
+        }
         path.clear();
-        let mut current = start;
+        path.push(start);
         while let Some(next) = graph.remove(current) {
             path.push(current);
             current = next;

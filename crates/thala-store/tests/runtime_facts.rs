@@ -1555,7 +1555,9 @@ fn unreadable_overflow_page_names_the_snapshot_until_isolated() {
         capability(700, "a"),
         capability(701, "b"),
         capability(702, "c"),
+        capability(703, "d"),
     ];
+    // 取最新一筆時會連同前一筆讀出，以比較序號。毀損的那筆放在更早的位置。
     // 前一筆內容錯誤時，後面的壞頁不能蓋掉它。兩筆須依序回報並隔離。
     for first_bad in [1, 0] {
         let (seed, facts, _) = seeded_m3(2);
@@ -1604,10 +1606,10 @@ fn unreadable_overflow_page_names_the_snapshot_until_isolated() {
             }
             isolate_snapshot(&db, &row.id, "fixture").unwrap();
         }
-        assert_eq!(load().unwrap().snapshots[&rows[2].kind], rows[2]);
+        assert_eq!(load().unwrap().snapshots[&rows[3].kind], rows[3]);
         assert_eq!(
             observations().unwrap().0[0].version,
-            Some("c".repeat(50_000))
+            Some("d".repeat(50_000))
         );
     }
 }

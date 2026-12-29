@@ -80,13 +80,8 @@ macro_rules! tag {
 pub(crate) use tag;
 
 /// 由 snake_case 標籤（或 digest 十六進位字串）還原。
-macro_rules! untag {
-    ($value:expr $(,)?) => {
-        serde_json::from_value(serde_json::Value::String(
-            ::std::string::ToString::to_string($value),
-        ))
-        .map_err(crate::connection::StoreError::from)
-    };
+fn untag<T: serde::de::DeserializeOwned>(tag: String) -> Result<T, StoreError> {
+    serde_json::from_value(serde_json::Value::String(tag)).map_err(StoreError::from)
 }
 
 pub(crate) fn unsigned(value: i64, label: &str) -> Result<u64, StoreError> {
@@ -170,7 +165,7 @@ pub fn load_measurement_freeze_supersessions(
     })?;
     rows.map(|row| {
         let (digest, seq, reason) = row?;
-        Ok((untag!(&digest)?, seq_of(seq)?, reason))
+        Ok((untag(digest)?, seq_of(seq)?, reason))
     })
     .collect()
 }
@@ -278,10 +273,10 @@ fn lane_from_row(fields: LaneFields) -> Result<MeasurementLaneRecord, StoreError
     let (lane_id, freeze, kind, reason, scenario, signoff, opened, closed) = fields;
     Ok(MeasurementLaneRecord {
         lane_id,
-        freeze: untag!(&freeze)?,
-        kind: untag!(&kind)?,
+        freeze: untag(freeze)?,
+        kind: untag(kind)?,
         reason: non_empty(&reason)?,
-        scenario: scenario.as_deref().map(|value| untag!(value)).transpose()?,
+        scenario: scenario.map(untag).transpose()?,
         signoff,
         opened_unix: unsigned(opened.0, "opened_unix")?,
         opened_seq: seq_of(opened.1)?,
@@ -401,11 +396,11 @@ pub fn load_cohort_issue_events(
     rows.map(|row| {
         let (freeze, repo, issue, kind, reason, skip, evidence, signoff, (unix, seq)) = row?;
         Ok(CohortIssueEventRecord {
-            freeze: untag!(&freeze)?,
+            freeze: untag(freeze)?,
             issue: CohortItemKey { repo, issue },
-            kind: untag!(&kind)?,
+            kind: untag(kind)?,
             reason: non_empty(&reason)?,
-            skip_reason: skip.as_deref().map(|value| untag!(value)).transpose()?,
+            skip_reason: skip.map(untag).transpose()?,
             evidence,
             signoff,
             recorded_unix: unsigned(unix, "recorded_unix")?,
@@ -510,7 +505,7 @@ pub fn load_suspension_spans(
         let (id, cause, started, ended) = row?;
         Ok((
             id,
-            untag!(&cause)?,
+            untag(cause)?,
             unsigned(started, "started_unix")?,
             ended
                 .map(|value| unsigned(value, "ended_unix"))
@@ -612,10 +607,10 @@ fn decode_intervention(
     Ok(InterventionRecord {
         id: required(id, "intervention_id")?,
         claim: claim.map(ClaimId::from),
-        freeze: freeze.as_deref().map(|value| untag!(value)).transpose()?,
+        freeze: freeze.map(untag).transpose()?,
         taxonomy_revision: required(taxonomy, "taxonomy_revision")?,
-        kind: untag!(&required(kind, "kind")?)?,
-        source: untag!(&required(source, "source")?)?,
+        kind: untag(required(kind, "kind")?)?,
+        source: untag(required(source, "source")?)?,
         actions: serde_json::from_str(&required(actions, "actions_json")?)?,
         detail: non_empty(&required(detail, "detail")?)?,
         decision: decision.map(DecisionId::from),
@@ -754,7 +749,7 @@ pub fn load_follow_up_issue_checks(
             [author, state, body, etag],
             (checked, seq),
         ) = row?;
-        let fetch: FollowUpFetchKind = untag!(&fetch)?;
+        let fetch: FollowUpFetchKind = untag(fetch)?;
         Ok(FollowUpIssueCheckRecord {
             check_id: check,
             issue: CohortItemKey { repo, issue },
@@ -773,7 +768,7 @@ pub fn load_follow_up_issue_checks(
             author_login: author,
             state,
             markers: serde_json::from_str(&markers)?,
-            body_digest: body.as_deref().map(|value| untag!(value)).transpose()?,
+            body_digest: body.map(untag).transpose()?,
             etag,
             checked_unix: unsigned(checked, "checked_unix")?,
             recorded_seq: seq_of(seq)?,
@@ -909,7 +904,7 @@ pub fn load_mutation_audit_rollups(
             last_audit_id: last,
             row_count: unsigned(count, "row_count")?,
             per_table: serde_json::from_str(&per_table)?,
-            rows_digest: untag!(&digest)?,
+            rows_digest: untag(digest)?,
             recorded_unix: unsigned(unix, "recorded_unix")?,
             recorded_seq: seq_of(seq)?,
         })
@@ -1059,7 +1054,7 @@ pub fn load_worktree_digests(
                 job: JobId::from(job),
                 attempt,
             },
-            checkpoint: untag!(&checkpoint)?,
+            checkpoint: untag(checkpoint)?,
             head_commit: head,
             tree_digest: tree,
             recorded_unix: unsigned(unix, "recorded_unix")?,
@@ -1363,7 +1358,7 @@ pub fn load_isolation_probes(
                 job: JobId::from(job),
                 attempt,
             },
-            checkpoint: untag!(&checkpoint)?,
+            checkpoint: untag(checkpoint)?,
             uid,
             attempts,
             denied,
@@ -1461,7 +1456,7 @@ pub fn load_egress_resolutions(
                 job: JobId::from(job),
                 attempt,
             },
-            harness: untag!(&harness)?,
+            harness: untag(harness)?,
             hosts: serde_json::from_str(&hosts)?,
             ips: serde_json::from_str(&ips)?,
             unresolved: serde_json::from_str(&unresolved)?,
@@ -1629,7 +1624,7 @@ pub fn visit_provider_throttle_events(
         let (id, provider, observed, retry, job, attempt) = row?;
         visit(ProviderThrottleRecord {
             id,
-            provider: untag!(&provider)?,
+            provider: untag(provider)?,
             observed_unix: unsigned(observed, "observed_unix")?,
             retry_after_secs: retry,
             job: match (job, attempt) {
@@ -1678,12 +1673,12 @@ pub fn load_envelope_observations(
     rows.map(|row| {
         let (harness, profile, model, used, exhausted, condition, observed) = row?;
         Ok(EnvelopeUsageView {
-            harness: untag!(&harness)?,
+            harness: untag(harness)?,
             profile,
             model,
             trial_used_basis_points: used,
             account_exhausted: exhausted == 1,
-            condition: untag!(&condition)?,
+            condition: untag(condition)?,
             observed_unix: unsigned(observed, "observed_unix")?,
         })
     })
@@ -1763,9 +1758,10 @@ fn visit_review_quality(
                 })?)?,
             },
             _ => QualityCaptureKind::Missing {
-                reason: untag!(missing
-                    .as_deref()
-                    .ok_or_else(|| StoreError::InvalidData("missing quality 缺原因".into()))?,)?,
+                reason: untag(
+                    missing
+                        .ok_or_else(|| StoreError::InvalidData("missing quality 缺原因".into()))?,
+                )?,
             },
         };
         visit(ReviewQualityRecord {
@@ -1876,13 +1872,13 @@ fn child_spawn_rows(
             child: ClaimId::from(child),
             parent: ClaimId::from(parent),
             name: ChildName::from(name),
-            source: untag!(&source)?,
+            source: untag(source)?,
             decision: DecisionId::from(decision),
-            child_authorization_digest: untag!(&auth_digest)?,
+            child_authorization_digest: untag(auth_digest)?,
             parent_authorization_version: version,
             budget_units: Units(unsigned(units, "budget_units")?),
             parent_reservation: ReservationId::from(reservation),
-            intent_digest: untag!(&intent)?,
+            intent_digest: untag(intent)?,
             recorded_unix: unsigned(unix, "recorded_unix")?,
             recorded_seq: seq_of(seq)?,
         })
@@ -1972,7 +1968,7 @@ pub(crate) fn subtree_budgets_and_ledger(
                 id: LedgerEntryId::from(id),
                 budget: BudgetId::from(budget),
                 reservation: ReservationId::from(reservation),
-                kind: untag!(&kind)?,
+                kind: untag(kind)?,
                 amount: Units(unsigned(amount, "ledger amount")?),
                 job: match (job, attempt) {
                     (Some(job), Some(attempt)) => Some(JobRef {
@@ -3130,6 +3126,45 @@ pub(crate) fn follow_up_registered(
         params![repo, issue],
         |row| row.get(0),
     )?)
+}
+
+#[cfg(test)]
+#[test]
+fn trial_tags_keep_json_errors_and_missing_values() {
+    use thala_domain::trial::ProviderKind;
+
+    assert_eq!(
+        untag::<ProviderKind>("open_ai".into()).unwrap(),
+        ProviderKind::OpenAi
+    );
+    assert_eq!(
+        untag::<Digest>("a5".repeat(32)).unwrap(),
+        Digest([0xa5; 32])
+    );
+    for text in ["", "null", "OpenAi", "a5", "錯誤"] {
+        assert!(matches!(
+            untag::<ProviderKind>(text.into()),
+            Err(StoreError::Json(_))
+        ));
+        assert!(matches!(
+            untag::<Digest>(text.into()),
+            Err(StoreError::Json(_))
+        ));
+    }
+    let fields = |value: Option<&str>| {
+        let mut row: [Option<String>; 12] = Default::default();
+        row[0] = Some("i".into());
+        row[2] = value.map(String::from);
+        row
+    };
+    assert!(matches!(
+        decode_intervention(fields(Some("")), (0, 0, 0)),
+        Err(StoreError::Json(_))
+    ));
+    assert!(matches!(
+        decode_intervention(fields(None), (0, 0, 0)),
+        Err(StoreError::InvalidData(reason)) if reason == "介入列缺 taxonomy_revision"
+    ));
 }
 
 #[cfg(test)]

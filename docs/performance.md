@@ -371,6 +371,8 @@ cargo test -p thala-store --lib queue_prefix_preserves_
 
 依執行中 job 的原順序選取各 stage 的工作。比對待派工動作時，保留原有的綁定衝突、同一 attempt 對應多個 stage，以及保留動作的估計用量和輸出位置。
 
+讀取 SQLite 試跑資料時，將列舉標籤或摘要字串直接交給原有 JSON 解碼器。選填欄位仍區分 NULL 和空字串，無效標籤或摘要仍回報 JSON 解碼錯誤。用 `test-store` 和 `compare-provider-states` 核對。
+
 讀取限流事件時依觀測時間和編號逐筆檢查。派工只留每個 provider 的時間與最晚的 retry-after 期限。凍結生效前的 retry-after 仍有效。連續 429 次數和累計冷卻時間從凍結安裝後推導，同秒成功先於 429。額外以亂序成功、重疊冷卻、未來事件的損壞欄位驗證期限和錯誤。
 
 計算凍結或子 claim 的摘要時，從已按鍵排序的 JSON 移除頂層摘要欄，保留同名的巢狀欄位。判斷暫停時，每次都讀取及驗證最新凍結，沿用這次驗證的 builder 名單。暫停、成功紀錄和事件仍逐項檢查。使用 `test-throttle-suspension` 核對重疊冷卻、無凍結、名單變化與寫入失敗。

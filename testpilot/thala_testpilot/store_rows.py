@@ -10,7 +10,7 @@ from contextlib import closing
 
 from .build import PROBES, compile_probe, digest
 from .compare import baseline
-from .domain import extract, functions
+from .domain import extract, functions, throttle_functions
 from .process import Run, check
 from .timings import build_pair, record
 
@@ -281,9 +281,8 @@ def deadlines(run: Run, mode: str = "deadlines") -> dict:
     tools = []
     for label, ctx in (("baseline", before), ("candidate", run)):
         src = (ctx.root / "crates/thala-daemon/src/harvest/throttle.rs").read_text()
-        names = "throttle_observed_by derive_throttle_state provider_throttle_deadlines provider_throttle_deadlines_in provider_successes classified_provider"
-        if "fn derive_sorted_throttle_state(" in src:
-            names += " derive_sorted_throttle_state"
+        names = throttle_functions(src)
+        names += " provider_throttle_deadlines provider_throttle_deadlines_in provider_successes classified_provider"
         code = "\n".join(
             line
             for line in src.splitlines()

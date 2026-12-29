@@ -1,5 +1,5 @@
+use crate::platform::sorted_children;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -32,14 +32,6 @@ struct WalkState {
     symlink_outside_root: bool,
     unreadable: bool,
     directory_stack: Vec<PathBuf>,
-}
-
-fn sorted_children(directory: &Path) -> io::Result<Vec<OsString>> {
-    let mut names = fs::read_dir(directory)?
-        .map(|entry| entry.map(|child| child.file_name()))
-        .collect::<io::Result<Vec<_>>>()?;
-    names.sort_unstable();
-    Ok(names)
 }
 
 /// Inspect one skills-root entry, following only symlinks that remain inside the resolved entry.

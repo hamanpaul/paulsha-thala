@@ -679,10 +679,8 @@ fn credential_fingerprint(root: &Path, include_contents: bool) -> io::Result<Dig
     let mut pending = vec![root.to_path_buf()];
     let mut records = Vec::new();
     while let Some(directory) = pending.pop() {
-        let mut entries = fs::read_dir(&directory)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
+        for name in crate::platform::sorted_children(&directory)? {
+            let path = directory.join(name);
             let metadata = fs::symlink_metadata(&path)?;
             let relative = path
                 .strip_prefix(root)
@@ -715,8 +713,8 @@ fn credential_fingerprint(root: &Path, include_contents: bool) -> io::Result<Dig
             records.push((relative, metadata.len(), modified, inode, content));
         }
     }
-    records.sort();
-    Ok(Digest::of(&records))
+    records.sort_unstable();
+    Ok(Digest::of_slice(&records))
 }
 
 /// Content comparison intentionally excludes inode and mtime. Cache publication necessarily
@@ -736,10 +734,8 @@ fn credential_contents_fingerprint(root: &Path) -> io::Result<Digest> {
     let mut pending = vec![root.to_path_buf()];
     let mut records = Vec::new();
     while let Some(directory) = pending.pop() {
-        let mut entries = fs::read_dir(&directory)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
+        for name in crate::platform::sorted_children(&directory)? {
+            let path = directory.join(name);
             let metadata = fs::symlink_metadata(&path)?;
             let relative = path
                 .strip_prefix(root)
@@ -766,8 +762,8 @@ fn credential_contents_fingerprint(root: &Path) -> io::Result<Digest> {
             }
         }
     }
-    records.sort();
-    Ok(Digest::of(&records))
+    records.sort_unstable();
+    Ok(Digest::of_slice(&records))
 }
 
 #[cfg(unix)]
@@ -785,6 +781,38 @@ fn inode(_metadata: &fs::Metadata) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_fingerprints_keep_directory_order_and_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("codex");
+        fs::create_dir(&home).unwrap();
+        for name in ["z", "a", "a-1", "文"] {
+            fs::write(home.join(name), name.as_bytes()).unwrap();
+        }
+        let mut records = vec![(".codex".to_string(), None)];
+        for name in ["a", "a-1", "z", "文"] {
+            records.push((
+                Path::new(".codex")
+                    .join(name)
+                    .to_string_lossy()
+                    .into_owned(),
+                Some(Digest::of(name.as_bytes())),
+            ));
+        }
+        assert_eq!(
+            credential_contents_fingerprint(root).unwrap(),
+            Digest::of(&records)
+        );
+        let before = credential_fingerprint(root, true).unwrap();
+        fs::write(home.join("z"), b"changed").unwrap();
+        assert_ne!(credential_fingerprint(root, true).unwrap(), before);
+        assert_ne!(
+            credential_contents_fingerprint(root).unwrap(),
+            Digest::of(&records)
+        );
+    }
 
     #[test]
     fn login_required_version_rules() {

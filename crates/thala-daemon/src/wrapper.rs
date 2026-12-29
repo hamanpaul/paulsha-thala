@@ -1749,10 +1749,8 @@ fn collect_tree_facts(
     directory: &Path,
     facts: &mut Vec<(String, u32, Digest)>,
 ) -> io::Result<()> {
-    let mut children = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
-    children.sort_by_key(|entry| entry.file_name());
-    for entry in children {
-        let path = entry.path();
+    for name in crate::platform::sorted_children(directory)? {
+        let path = directory.join(name);
         let metadata = fs::symlink_metadata(&path)?;
         if metadata.file_type().is_symlink() {
             return Err(invalid_data("seed tree contains a symlink"));

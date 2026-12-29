@@ -32,6 +32,7 @@ out="$PWD/target/testpilot"
 | 安裝時其他程序反覆變更檔案鎖，持鎖者須持續可見（Linux） | `test-install-lock-churn` |
 | 唯讀連線開啟、首次讀取、獨占鎖和損壞檔案 | `probe-readonly-open` |
 | 安裝時舊環境仍在寫入的程序、鎖與服務 | `test-install-lock-writers` |
+| K6 收取中斷與重啟，核對交易與工作目錄 | `test-harvest-recovery` |
 | WP14b 建置識別、Core 重啟、provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8`、`test-core-restart` |
 | GitHub 限流、重試與監控 | `test-github-backoff` |
 | 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall`、`measure-github-backoff` |

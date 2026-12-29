@@ -1,0 +1,26 @@
+id: test-process-tree
+name: 核對程序樹身分、退出、回收與 Skill 子程序期限
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - process_tree
+  - --test
+  - skills
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 55

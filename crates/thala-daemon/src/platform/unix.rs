@@ -369,13 +369,26 @@ pub(crate) fn kill_process_group(group_id: u32) -> io::Result<()> {
 
 #[cfg(feature = "test-support")]
 pub fn kill_test_process_group(group_id: u32) -> io::Result<()> {
-    // SAFETY: this test-only helper receives the isolated process group created
-    // by spawn_in_new_session and signals the group, never an individual PID.
-    if unsafe { libc::kill(-(group_id as i32), libc::SIGKILL) } == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    kill_process_group(group_id)?;
+    // 只有另開 session 的測試會緊接著檢查存活數。技能測試自行處理群組的期限。
+    if !matches!(read_proc_stat(group_id)?, Some(stat) if stat.session == group_id) {
+        return Ok(());
     }
+    // SIGKILL 只保證已送出。等同組成員退出，保留主程序給持有 Child 的測試回收。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while process_map()?
+        .values()
+        .any(|stat| stat.session == group_id && stat.pgrp == group_id && !stat.zombie)
+    {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "測試程序群組未在期限內退出",
+            ));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "test-support")]
@@ -1518,6 +1531,20 @@ mod process_entry_tests {
         fields[3] = pid.to_string();
         fields[19] = "12345".into();
         format!("{pid} (fixture) {}", fields.join(" "))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn isolated_group_cleanup_waits_for_exit_but_leaves_reaping_to_parent() {
+        use std::os::unix::process::ExitStatusExt;
+        for _ in 0..4 {
+            let mut child = super::spawn_in_new_session("sleep", &["30"]).unwrap();
+            let pid = child.id();
+            super::kill_test_process_group(pid).unwrap();
+            let identity = super::read_identity(pid);
+            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+            assert!(identity.unwrap().is_none());
+        }
     }
 
     #[test]

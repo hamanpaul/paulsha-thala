@@ -375,6 +375,15 @@ pub fn load_claim_spec_inputs(
 pub fn load_cohort_issue_events(
     connection: &Connection,
 ) -> Result<Vec<CohortIssueEventRecord>, StoreError> {
+    let mut events = Vec::new();
+    visit_cohort_issue_events(connection, &mut |event| events.push(event))?;
+    Ok(events)
+}
+
+pub(crate) fn visit_cohort_issue_events(
+    connection: &Connection,
+    visit: &mut dyn FnMut(CohortIssueEventRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT freeze_digest, repo, issue, kind, reason, skip_reason, evidence, signoff,
                 recorded_unix, recorded_seq
@@ -393,9 +402,9 @@ pub fn load_cohort_issue_events(
             (row.get::<_, i64>(8)?, row.get::<_, i64>(9)?),
         ))
     })?;
-    rows.map(|row| {
+    for row in rows {
         let (freeze, repo, issue, kind, reason, skip, evidence, signoff, (unix, seq)) = row?;
-        Ok(CohortIssueEventRecord {
+        visit(CohortIssueEventRecord {
             freeze: untag(freeze)?,
             issue: CohortItemKey { repo, issue },
             kind: untag(kind)?,
@@ -405,9 +414,9 @@ pub fn load_cohort_issue_events(
             signoff,
             recorded_unix: unsigned(unix, "recorded_unix")?,
             recorded_seq: seq_of(seq)?,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(())
 }
 
 // ---- 時鐘 ----

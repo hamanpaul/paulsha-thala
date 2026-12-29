@@ -107,19 +107,23 @@ fn registry_order(
     else {
         return Ok((None, 0));
     };
-    let events = m5_facts::load_cohort_issue_events(tx)?;
-    let in_freeze = |kind: CohortIssueEventKind, issue: &CohortItemKey| {
-        events.iter().any(|event| {
-            event.freeze == freeze.freeze_digest && event.kind == kind && &event.issue == issue
-        })
-    };
-    if in_freeze(CohortIssueEventKind::RcDefectAdded, &key) {
+    // 仍依序驗證每筆事件，含其他凍結與 RC 缺陷之後的紀錄。
+    let mut resolved = BTreeSet::new();
+    let mut added = false;
+    m5_facts::visit_cohort_issue_events(tx, &mut |event| {
+        if event.freeze == freeze.freeze_digest {
+            match event.kind {
+                CohortIssueEventKind::RcDefectAdded => added |= event.issue == key,
+                CohortIssueEventKind::Skip => {
+                    resolved.insert(event.issue);
+                }
+            }
+        }
+    })?;
+    if added {
         return Ok((Some(u32::try_from(registry.len()).unwrap_or(u32::MAX)), 0));
     }
-    let number = |issue: &CohortItemKey| issue.issue.parse::<u64>().unwrap_or(u64::MAX);
-    let mut ordered: Vec<&RegisteredIssueRecord> = registry.iter().collect();
-    ordered.sort_by_key(|entry| (number(&entry.issue), entry.issue.repo.clone()));
-    let Some(position) = ordered.iter().position(|entry| entry.issue == key) else {
+    let Some(first) = registry.iter().position(|entry| entry.issue == key) else {
         return Ok((None, 0));
     };
     let mut statement = tx.prepare(
@@ -131,22 +135,26 @@ fn registry_order(
            AND k.submitted_unix>=f.installed_unix
            AND NOT EXISTS(SELECT 1 FROM claim_lanes l WHERE l.claim_id=c.claim_id)",
     )?;
-    let submitted: BTreeSet<CohortItemKey> = statement
-        .query_map([freeze.freeze_digest.to_string()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter_map(|(repo, issue)| cohort_item_key(&repo, &issue))
-        .collect();
-    drop(statement);
-    let unresolved = ordered[..position]
-        .iter()
-        .filter(|entry| {
-            !submitted.contains(&entry.issue)
-                && !in_freeze(CohortIssueEventKind::Skip, &entry.issue)
-        })
-        .count();
+    let mut rows = statement.query([freeze.freeze_digest.to_string()])?;
+    while let Some(row) = rows.next()? {
+        let repo = crate::facts::text_column(row, 0)?;
+        let issue = crate::facts::text_column(row, 1)?;
+        if let Some(key) = cohort_item_key(&repo, &issue) {
+            resolved.insert(key);
+        }
+    }
+
+    // 只需知道有幾筆排在目標前面。同編號且同 repo 時，原始位置決定穩定順序。
+    let number = |issue: &CohortItemKey| issue.issue.parse::<u64>().unwrap_or(u64::MAX);
+    let target = (number(&key), &key.repo, first);
+    let mut position = 0usize;
+    let mut unresolved = 0usize;
+    for (index, entry) in registry.iter().enumerate() {
+        if (number(&entry.issue), &entry.issue.repo, index) < target {
+            position += 1;
+            unresolved += usize::from(!resolved.contains(&entry.issue));
+        }
+    }
     Ok((
         Some(u32::try_from(position).unwrap_or(u32::MAX)),
         u32::try_from(unresolved).unwrap_or(u32::MAX),

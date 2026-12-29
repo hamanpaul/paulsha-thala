@@ -459,6 +459,8 @@ cargo test -p thala-daemon --features test-support --test m5_trial_gate control_
 
 ## 報表
 
+`compare-cohort-interventions` 以五份合成資料庫各執行五對交錯讀取。每對沿用同一資料庫與 CPU，兩版各開一個新程序。測試涵蓋沒有根 claim、單一 claim 的長短紀錄、沒有介入的 128 組，以及 512 組共 32,768 筆介入。計時只含報表載入。比較全部輸出的摘要，包括同序號的順序、計數、未計數項。峰值 RSS 包含開啟資料庫及輸出摘要。
+
 同一份唯讀交易內，附錄逐個 claim 讀取一次 job 和 job result。讀不到 job 時，依賴完整 job 清單的兩個計數顯示無資料。任一結果損壞時，登入失效計數顯示無資料。任一來源損壞都只撤回該 claim 的 gate 範圍。依 job 查詢選模紀錄只重用 SQL 敘述，每次都重新讀取並解析當前資料。
 
 報表的樣式檢查若同一段有大量可能的起點，會逐位元組檢查。較稀疏時分組搜尋大小寫字母及標點，輸出仍按代號順序。八項都命中後，仍完整讀至檔尾並核對摘要與讀取錯誤。用 TestPilot `compare-evidence-files` 比較兩版的分段行為和檔案結果。

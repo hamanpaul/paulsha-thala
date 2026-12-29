@@ -886,6 +886,93 @@ fn m5_wp14_terminal_claim_ids_are_closed_only_and_sorted() {
 }
 
 #[test]
+fn cohort_interventions_preserve_ties_counts_and_unrelated_errors() {
+    let db = open_fixture_in_memory().unwrap();
+    let freeze = installed(&db);
+    let table = thala_domain::measurement::PriceTableRecord {
+        revision: "p".into(),
+        effective_date: "2026-10-01".into(),
+        currency: "USD".into(),
+        entries: Vec::new(),
+    };
+    let load = || facts::load_cohort_items(&db, &freeze, 500, &table, 1_200);
+    // 即使沒有根 claim，也必須解碼未歸屬的列。
+    db.execute_batch(
+        "CREATE TEMP TABLE interventions AS SELECT * FROM main.interventions WHERE 0;
+        INSERT INTO interventions(intervention_id,taxonomy_revision,kind,source,actions_json,detail,
+                                  occurred_unix,recorded_unix,recorded_seq)
+        VALUES ('broken','v1','break_glass','main_agent_declared','bad','x',1,1,0)",
+    )
+    .unwrap();
+    let expected = facts::load_interventions(&db).unwrap_err().to_string();
+    assert_eq!(load().unwrap_err().to_string(), expected);
+    db.execute_batch("DROP TABLE temp.interventions").unwrap();
+    let first = m5_i0_submit_cohort_claim(&db, &freeze, "cohort-first");
+    let second = frozen(
+        submission(
+            "cohort-second",
+            workflow_fixture("sud"),
+            Some("#2"),
+            "m5-trial",
+        ),
+        &freeze,
+    );
+    let second = submit(
+        &db,
+        &second,
+        &SubmitPlacementRecord::default(),
+        &registry(&[2]),
+    )
+    .unwrap();
+    db.execute_batch("CREATE TEMP TABLE interventions AS SELECT * FROM main.interventions WHERE 0")
+        .unwrap();
+    for (id, claim, kind, seq) in [
+        ("e", Some(&first), "takeover", 3),
+        ("c", Some(&second), "submission", 1),
+        ("d", Some(&first), "manual_retry", 2),
+        ("f", None, "break_glass", 2),
+        ("b", Some(&first), "manual_retry", 2),
+        ("a", Some(&first), "submission", 1),
+    ] {
+        db.execute(
+            "INSERT INTO interventions(intervention_id,claim_id,taxonomy_revision,kind,source,
+                 actions_json,detail,occurred_unix,recorded_unix,recorded_seq)
+                VALUES (?1,?2,'v1',?3,'main_agent_declared','[]','x',1,1,?4)",
+            params![id, claim.map(ClaimId::as_ref), kind, seq],
+        )
+        .unwrap();
+    }
+    let items = load().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].claims, [first]);
+    assert_eq!(
+        items[0]
+            .interventions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "d", "e"]
+    );
+    assert_eq!(
+        (
+            items[0].counted_interventions,
+            items[0].distinct_counted_kinds
+        ),
+        (3, 2)
+    );
+    assert_eq!(items[1].claims, [second]);
+    assert_eq!(items[1].interventions.len(), 1);
+    assert_eq!(items[1].interventions[0].id, "c");
+    assert_eq!(
+        (
+            items[1].counted_interventions,
+            items[1].distinct_counted_kinds
+        ),
+        (0, 0)
+    );
+}
+
+#[test]
 fn m5_rpt8_withdrawn_derived_from_cancel_decision() {
     let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);

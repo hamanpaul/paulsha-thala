@@ -8,6 +8,7 @@
 
 ### Changed
 
+- TestPilot 新增 compare-cohort-interventions，以相同資料庫比對兩版報表的介入內容、順序、計數與記憶體。
 - TestPilot 新增 probe-build-device，僅透過 Linux 核心資訊核對裝置是否離線、是否有可寫掛載及 ext4 緊急唯讀狀態。
 - 外連判定讀完歷史後釋放專用唯讀連線的 SQLite schema 暫存，維護鎖仍持有到指令結束。
 - TestPilot 新增 probe-egress-cache，核對外連歷史讀取後的 schema 記憶體、唯讀設定及維護共享鎖。

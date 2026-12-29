@@ -78,6 +78,7 @@ from .timings import (
 )
 from .transactions import (
     authorizer,
+    cohort_interventions,
     dispatch_cache,
     dispatch_gates,
     egress_cache,
@@ -399,6 +400,7 @@ actions = {
     "job-rows": job_rows,
     "gate-records": gate_records,
     "dispatch-gates": dispatch_gates,
+    "cohort-interventions": cohort_interventions,
     "job-history": job_history,
     "merge-queue": merge_queue,
     "ledger-joins": ledger_joins,

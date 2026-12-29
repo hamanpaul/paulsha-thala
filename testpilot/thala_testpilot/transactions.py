@@ -361,13 +361,45 @@ def job_history(run: Run) -> dict:
                 CASE WHEN released_seq IS NULL THEN 'materialized' ELSE 'revoked' END,
                 uid%2,leased_seq FROM uid_leases;
         """)
+    workloads = [(key, db, key) for key in ("leases", "active", "grants", "attempt")]
+    return history_pairs(rev, run, variants, workloads)
+
+
+def cohort_interventions(run: Run) -> dict:
+    before, rev = baseline(run)
+    from .shadow import fixture
+
+    support = fixture(
+        run, "sample_freeze submission frozen submit repo registry installed"
+    )
+    workflow = (
+        run.root / "crates/thala-domain/tests/fixtures/workflow/satisfy_until_done.json"
+    )
+    support += f'\nconst WORKFLOW:&str=include_str!(r#"{workflow}"#);'
+    variants = build_pair(run, before, "cohort", support=support)
+    workloads = []
+    for items, total, size in (
+        (0, 8192, 1024),
+        (1, 8, 16),
+        (1, 8192, 1024),
+        (128, 0, 16),
+        (512, 32768, 128),
+    ):
+        key = f"{items}-{total}-{size}"
+        db = run.work / f"{key}.db"
+        run.run(variants[1][2], db, str(items), str(total), str(size))
+        workloads.append((key, db, str(items)))
+    return history_pairs(rev, run, variants, workloads)
+
+
+def history_pairs(rev, run: Run, variants, workloads) -> dict:
     cpu = str(min(os.sched_getaffinity(0)))
     samples = []
-    for mode in ("leases", "active", "grants", "attempt"):
+    for mode, db, argument in workloads:
         results = set()
         for i in range(5):
             for label, ctx, tool in variants[::-1] if i % 2 else variants:
-                result = ctx.run("taskset", "-c", cpu, tool, db, mode)
+                result = ctx.run("taskset", "-c", cpu, tool, db, argument)
                 results.add(result.text())
                 samples.append(
                     {
@@ -378,7 +410,7 @@ def job_history(run: Run) -> dict:
                         **result.metrics(),
                     }
                 )
-        check(len(results) == 1, f"租約或憑證授權內容及順序不同 {mode}")
+        check(len(results) == 1, f"讀取內容及順序不同 {mode}")
     return {"baseline": rev, "cpu": int(cpu), **record(run, samples)}
 
 

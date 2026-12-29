@@ -40,7 +40,7 @@ out="$PWD/target/testpilot"
 | 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall`、`measure-github-backoff` |
 | 外連取樣、socket 歸屬、時窗和 CLI 判定 | `test-trial-sampler` |
 | daemon 限流、判斷、取樣與暫存資料庫隔離（Linux） | `test-daemon-fixtures`、`test-daemon-seeds` |
-| daemon 函式庫全套與安裝跨程序觀察 | `test-daemon-lib`、`measure-daemon-intervals`、`test-installer-process`、`test-installer-pid` |
+| daemon 函式庫全套與安裝跨程序觀察 | `test-daemon-lib`、`measure-daemon-intervals`、`measure-daemon-memory`、`test-installer-process`、`test-installer-pid` |
 | WP14d r3 還原、符號連結與繼承輸出管線的子程序截止時間 | `test-wp14d-r3` |
 | WP14d r4 升級、回退及失敗時的第一行結論與復原狀態 | `test-wp14d-r4` |
 | 關機未確認時拒絕移除，核對 30 秒期限內的探測及系統時間 | `test-shutdown-clock`、`test-shutdown-wall` |
@@ -157,8 +157,9 @@ Core 的報告在 `$out/plugins/thala/reports/`。正式比較前先確認各輪
 
 - `result` 只代表 YAML 的判定條件。失敗、缺少環境、設定無效與結果不明分開記錄。量測成功並不表示已達到效能目標。
 - `artifacts/<案例>/<步驟>/commands.jsonl` 逐條記錄參數、結束碼、經過時間、CPU 時間和峰值 RSS。對應的 `.out`、`.err`、`.time` 保留輸出和 GNU time 原始數值。建置與準備資料另外記時。
-- `test-daemon-lib`、`measure-daemon-intervals` 和 `test-wp4a2` 都先以 Cargo 的 `--profile test` 建置同一候選版本的 `thala-fake-harness`。該設定與整合測試一致，建置時間另存。
+- `test-daemon-lib`、`measure-daemon-intervals`、`measure-daemon-memory` 和 `test-wp4a2` 都先以 Cargo 的 `--profile test` 建置同一候選版本的 `thala-fake-harness`。該設定與整合測試一致，建置時間另存。
 - `test-repo-fixture` 執行完整的 fixture_atomicity 目標，對照全新及已存在的暫存 repo 與逐項 Git 指令產生的本地設定，另保留共用模組內需要 root 的測試。
+- `measure-daemon-memory` 先由 Cargo 確認本次函式庫測試檔案，再照常執行所有預設的 daemon 函式庫測試。Linux 上比對執行檔身分後讀取 VmHWM 和 VmRSS。`peaks.json` 列出峰值上升時的執行緒名稱、耗時及輸出長度。名稱可能被截短，多個測試同時執行時不能把峰值歸因於單一測試。
 - `measure-daemon-intervals` 使用 libtest 單執行緒完整執行 daemon 函式庫測試。以約 4 ms 間隔觀測輸出長度，依序記錄通過項目的名稱與兩次完成間隔（奈秒）到 `intervals.json`，並列出最長的 20 項。單次取樣內可能有多筆完成，後幾筆記為零。這是含排程延遲的近似值，僅用來找出耗時項目。
 - `gate-test`、`test-github-backoff-deadline` 等 Rust 測試會將各目標最末一列摘要中的秒數寫入 `metrics.json` 的 `target_seconds`，依耗時遞減排列。保留重複執行的每一筆，缺少時間的目標仍計入測試數。`compare-test-inventory` 另記 `baseline_target_seconds`。`report-performance` 分列命令全程與最久的目標。平行目標的時間會重疊。
 - `metrics.json` 會記錄候選版 commit、來源樹和該案例的核對結果。`elapsed_ns` 包含啟動計時命令的時間，`peak_rss_kib` 是 GNU time 觀察到的最大常駐記憶體。多行程案例的 RSS 不可當作整個系統的記憶體總和。

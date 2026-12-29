@@ -15,6 +15,7 @@ from thala_testpilot.inventory import (
     compare_inventory,
     daemon_lib,
     executable_costs,
+    lib_test_child,
     observed_intervals,
     reports,
     summary,
@@ -69,6 +70,23 @@ def commit_state(run):
 
 
 class IntervalTests(unittest.TestCase):
+    def test_only_count_the_current_library_test_child(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc = Path(root)
+            exe = proc / "daemon-lib"
+            exe.touch()
+            for pid in (1, 2):
+                task = proc / str(pid) / "task" / str(pid)
+                task.mkdir(parents=True)
+                (task / "children").write_text(f"{pid + 1} ")
+            (proc / "3").mkdir()
+            (proc / "3" / "exe").symlink_to(exe)
+            self.assertEqual(lib_test_child(1, exe, proc), 3)
+            self.assertIsNone(lib_test_child(1, proc / "3", proc))
+            for children in ("", "3 4 "):
+                (task / "children").write_text(children)
+                self.assertIsNone(lib_test_child(1, exe, proc))
+
     def test_exec_counts_only_comm_exec_and_rejects_lost_events(self):
         lines = [
             "0.001: PERF_RECORD_COMM exec: sh:123/123",
@@ -109,7 +127,7 @@ class IntervalTests(unittest.TestCase):
                 self.assertEqual(kwargs["env"].get("THALA_TEST_RC_WALL_CLOCK"), wall)
 
     def test_daemon_lib_builds_the_harness_before_either_run(self):
-        for mode in ("all", "intervals"):
+        for mode in ("all", "intervals", "memory"):
             with self.subTest(mode=mode):
                 command = Mock()
                 command.side_effect = CheckFailed("build")

@@ -28,6 +28,7 @@ out="$PWD/target/testpilot"
 | 要核對的項目 | 案例 |
 | --- | --- |
 | 建置、測試與暫存目錄所在裝置與可用空間 | `measure-build-storage` |
+| 比對測試使用的 Linux PID namespace、可見程序數和 CPU 清單 | `probe-process-scope` |
 | 唯讀檢查 Linux 裝置、可寫掛載和 ext4 緊急唯讀狀態 | `probe-build-device` |
 | 工作區 gate，含測試、Python、格式、依賴、Clippy、Windows GNU 編譯 | `gate-all` |
 | 工作區測試與 test-support | `gate-test` |

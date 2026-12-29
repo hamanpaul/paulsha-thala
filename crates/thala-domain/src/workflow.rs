@@ -594,6 +594,51 @@ mod tests {
     }
 
     #[test]
+    fn workflow_cycle_starts_at_first_repeat_of_first_path_in_name_order() {
+        let mut value = test_satisfy_until_done();
+        value.bindings.clear();
+        let mut set_edges = |edges: &[(&str, &str)]| {
+            value.producers = edges
+                .iter()
+                .map(|&(from, to)| ProducerRole {
+                    name: from.into(),
+                    persona: Persona::Builder,
+                    input: if to.is_empty() {
+                        ProducerInput::Spec
+                    } else {
+                        ProducerInput::CandidateOf(to.into())
+                    },
+                    output: ProducerOutput::Candidate,
+                })
+                .collect();
+            value.validate()
+        };
+        use WorkflowError::{CycleInChaining, ProducerNameDuplicate, UnknownProducerRef};
+        let cycle =
+            |names: &[&str]| CycleInChaining(names.iter().map(|name| (*name).into()).collect());
+        assert_eq!(
+            set_edges(&[("b", "z"), ("z", ""), ("a", "b"), ("c", "b")]),
+            Ok(())
+        );
+        // 最早的起點 a 通到 z、y。即使 b 自己成環，仍須先報 z、y、z。
+        assert_eq!(
+            set_edges(&[("b", "b"), ("y", "z"), ("z", "y"), ("a", "z")]),
+            Err(vec![cycle(&["z", "y", "z"])])
+        );
+        assert_eq!(
+            set_edges(&[("a", "c"), ("b", "c"), ("c", "missing"), ("d", "d")]),
+            Err(vec![
+                cycle(&["d", "d"]),
+                UnknownProducerRef("missing".into())
+            ])
+        );
+        assert_eq!(
+            set_edges(&[("a", "a"), ("a", "b"), ("b", "b")]),
+            Err(vec![cycle(&["b", "b"]), ProducerNameDuplicate("a".into())])
+        );
+    }
+
+    #[test]
     fn workflow_validate_reports_cycle_and_cross_validation_minimum() {
         let mut value = test_satisfy_until_done();
         value.producers[0].input = ProducerInput::CandidateOf("review".to_owned());

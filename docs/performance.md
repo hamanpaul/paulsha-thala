@@ -189,6 +189,8 @@ cargo test -p thala-daemon --features test-support --test m5_egress_verdict_cli 
 
 帶時間的探索結果只在所有登入失敗期限都未跨越的時間區間內重用。同一輪可一併保存各工具最後一筆原始觀測。依時間合併登入狀態時，各工具仍遵循觀測的先後順序。訂閱的額度時效每次重新計算。
 
+用 `probe-snapshot-pages` 比較同一份合成資料在十種頁面快取與檔案映射設定下的讀取時間和記憶體。隔離表為空和不為空時各核對三組識別碼的筆數及有序摘要。設定只用於該組唯讀連線。
+
 重播 tick 時，每輪仍依序掃描所有未隔離的 snapshot、模型探索和額度資料。三種掃描共用查詢。當隔離表為空，只需在各自的查詢中確認一次。表中有資料時仍逐一排除。每列從 SQLite 借用文字並驗證 UTF-8。重播量測只保留上一筆的觀測序號、識別碼與累計筆數。按種類篩選時先依觀測序號讀取，三種查詢都逐筆核對序號及同序號的識別碼順序。若順序不符、欄位無效或識別碼長於 64 bytes，就保留讀取游標，在同一交易重新執行原有的完整 SQL 排序與解碼。這項變更只影響重播量測，正式資料庫沒有增加索引。`probe-snapshot-scan` 在暫存副本核對 48 組筆數與有序摘要。用 `cargo test -p thala-store --test prod_snapshot_tick_bench id_scans_filter` 核對隔離條件及無效欄位的錯誤。
 
 用 `cargo test -p thala-store --test runtime_facts verified_` 核對同一連線和跨連線提交、回滾、隔離、損壞、暫存遮蔽、授權改變及登入期限。量測首次讀取時只重播一次，記錄 `load_claim_facts_with_runtime`。重讀計時使用原有 `total_ms`，另記整個測試程序的時間。

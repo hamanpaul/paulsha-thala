@@ -229,6 +229,23 @@ impl Root {
             .map_err(error)?;
         serde_json::from_slice(&bytes).map_err(|e| InstallerError::Adapter(e.to_string()))
     }
+    // 跨程序的測試會在第 25 秒建立 writer.json。檔案若剛建立而尚未寫入，
+    // 只在原本已核對的檔案上再讀一次。不得重開路徑或略過 JSON 驗證。
+    #[cfg(feature = "test-support")]
+    pub(in crate::installer) fn fixture_writer_pid(
+        &self,
+        on_empty: impl FnOnce(),
+    ) -> Result<u32, InstallerError> {
+        let mut file = self.file(Path::new("writer.json"), false)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(error)?;
+        if bytes.is_empty() {
+            on_empty();
+            file.read_to_end(&mut bytes).map_err(error)?;
+        }
+        serde_json::from_slice(&bytes).map_err(|e| InstallerError::Adapter(e.to_string()))
+    }
+
     pub(in crate::installer) fn write(
         &self,
         path: &str,
@@ -624,6 +641,45 @@ mod in_directory_surface {
         let root = Root::open(dir.path()).unwrap();
         root.mkdir("workspace").unwrap();
         (dir, root)
+    }
+
+    #[test]
+    fn fixture_writer_pid_rechecks_only_the_original_empty_file() {
+        let (dir, root) = root_with_workspace();
+        let path = dir.path().join("writer.json");
+        fs::write(&path, b"").unwrap();
+        assert_eq!(
+            root.fixture_writer_pid(|| fs::write(&path, b"42").unwrap())
+                .unwrap(),
+            42
+        );
+        assert_eq!(
+            root.fixture_writer_pid(|| panic!("完整 PID 不應再等"))
+                .unwrap(),
+            42
+        );
+
+        fs::write(&path, b"42x").unwrap();
+        let expected = root.read_json::<u32>("writer.json").unwrap_err();
+        let actual = root
+            .fixture_writer_pid(|| panic!("格式錯誤不應再等"))
+            .unwrap_err();
+        assert_eq!(actual.to_string(), expected.to_string());
+
+        fs::write(&path, b"").unwrap();
+        assert!(root.fixture_writer_pid(|| {}).is_err());
+        let other = dir.path().join("other");
+        fs::write(&other, b"123").unwrap();
+        assert!(root
+            .fixture_writer_pid(|| fs::rename(&other, &path).unwrap())
+            .is_err());
+        assert_eq!(root.read_json::<u32>("writer.json").unwrap(), 123);
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("fixture.json", &path).unwrap();
+        fs::write(dir.path().join("fixture.json"), b"7").unwrap();
+        assert!(root
+            .fixture_writer_pid(|| panic!("不可跟隨符號連結"))
+            .is_err());
     }
 
     #[test]

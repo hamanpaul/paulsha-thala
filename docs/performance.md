@@ -75,7 +75,7 @@ R105-F6 的 `test-stall-deadline` 仍由另一條 SQLite 連線持有 `BEGIN IMM
 
 `test-stall-wall` 以系統單調時鐘跑同一案例，另要求實際經過至少 120 秒。`test-trial-gate` 執行整個目標。測試時鐘只在 `test-support` 中提供，離開指定的 tick 就清除。
 
-`test-installer-process` 保留跨程序的真實時間。第 25 秒啟動的程序將 PID 完整寫入同目錄的暫存檔後才更名，讓同步讀取的安裝程序只會看到完整的識別碼。另一項測試仍要求實際觀察至少 30 秒。
+`test-installer-process` 保留第 25 秒重啟和完整 30 秒實等。僅在 test-support 的安裝測試資料讀取端，若剛開啟的 `writer.json` 沒有任何位元組，等 1 毫秒後從同一個已核對的檔案再讀一次。`test-installer-pid` 驗證寫入完成、仍空白、格式錯誤、路徑遭替換與符號連結的行為。
 
 替換安裝的六個單元測試在第 9 步仍逐次檢查舊服務能否重啟。每次等待須為 100 毫秒，成功路徑、程序標記、正式替換與停用紀錄復原各合計 30 秒，第十步故障續跑與退役紀錄復原各合計 60 秒。標記測試仍建立兩個實際程序，確認只停止帶有指定標記的那個。只有這六個測試的執行緒會累計要求的時長，其他步驟沿用原始時鐘。TestPilot 的 `test-installer-clock` 與 `test-installer-wall` 跑相同六例，後者由 Cargo 在編譯單元測試時選定系統時間並驗證耗時下限。比較時以 Rust 測試摘要區分執行和重編譯時間。`test-daemon-lib` 包含第 9 步即時注入，`test-installer-process` 仍在第 25 秒啟動程序並另外核對完整 30 秒的觀察窗。
 

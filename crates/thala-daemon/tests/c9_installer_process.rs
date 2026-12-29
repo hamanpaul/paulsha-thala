@@ -173,10 +173,11 @@ fn c9_restart_check_window_uses_adapter_period_other_process() {
     // A residual process revives in second 25, despite the ordinary supervisor having stopped.
     std::thread::sleep(Duration::from_secs(25));
     let writer = Process(Command::new("sleep").arg("60").spawn().unwrap());
-    // 安裝程序同時檢查 PID。寫完才發布，避免把半份 JSON 當成舊系統讀取失敗。
-    let next = root.join("writer.json.next");
-    fs::write(&next, serde_json::to_vec(&writer.0.id()).unwrap()).unwrap();
-    fs::rename(next, root.join("writer.json")).unwrap();
+    fs::write(
+        root.join("writer.json"),
+        serde_json::to_vec(&writer.0.id()).unwrap(),
+    )
+    .unwrap();
     let mut first = first;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -187,11 +188,10 @@ fn c9_restart_check_window_uses_adapter_period_other_process() {
         assert!(Instant::now() < deadline, "late writer was not observed");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let stopped = journal(&state).stopped;
-    assert!(
-        matches!(stopped, Some(InstallerStopReason::WriterCanRestart { .. })),
-        "第 25 秒重啟後的停止原因為 {stopped:?}"
-    );
+    assert!(matches!(
+        journal(&state).stopped,
+        Some(InstallerStopReason::WriterCanRestart { .. })
+    ));
     assert!(root.join("state/authority.json").is_file());
 }
 #[test]

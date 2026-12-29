@@ -52,6 +52,7 @@ from .store_rows import (
 )
 from .tables import tables
 from .timings import (
+    installer_processes,
     job_windows,
     ledger,
     pinned,
@@ -151,6 +152,7 @@ actions = {
     "raw-usage": raw_usage,
     "usage-cost": usage_cost,
     "trial-rows": trial_rows,
+    "installer-processes": installer_processes,
     "process-start": process_start,
     "probe-child": probe_child,
     "pinned": pinned,

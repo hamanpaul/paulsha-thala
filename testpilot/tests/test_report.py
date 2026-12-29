@@ -386,6 +386,40 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(CheckFailed):
             list(sample_pairs("compare-merge-queue", rows, m))
 
+    def test_process_scan_uses_each_versions_record_count(self):
+        rows = [
+            {
+                "workload": "scan",
+                "version": v,
+                "round": 1,
+                "iterations": 32,
+                "records": count,
+                "ns": 300,
+                "cpu_ns": 256,
+            }
+            for v, count in (("baseline", 32), ("candidate", 64))
+        ]
+        case = "compare-installer-processes"
+
+        def read():
+            return list(
+                sample_pairs(
+                    case, rows, {"samples": 2, "workloads": 1, "ratios": {"scan": 1}}
+                )
+            )
+
+        self.assertEqual(
+            read(),
+            [
+                (case + "/scan", "cpu_per_record_ns", 8, 4),
+                (case + "/scan", "ns", 300, 300),
+                (case + "/scan", "cpu_ns", 256, 256),
+            ],
+        )
+        rows[0]["records"] = 31
+        with self.assertRaises(CheckFailed):
+            read()
+
     def test_elapsed_and_cpu_time_preserve_both_clocks(self):
         rows = [
             {"workload": "0", "version": v, "round": 1, "ns": 24, "cpu_ns": 11}

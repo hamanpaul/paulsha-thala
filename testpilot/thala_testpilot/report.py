@@ -21,6 +21,7 @@ FIELDS = {
     "elapsed_ns": ("全程秒數", 10**9, 100),
     "ns": ("整批操作秒數", 10**9, 100),
     "cpu_ns": ("CPU 秒數", 10**9, 100),
+    "cpu_per_record_ns": ("每筆 CPU 奈秒", 1, 100),
     "probe_ns": ("內部計時秒數", 10**9, 100),
     "read_ns": ("衍生告警秒數", 10**9, 100),
     "tick_ms": ("重讀秒數", 1000, 100),
@@ -119,6 +120,20 @@ def sample_pairs(case, samples, metrics):
             )
         check(a.get("iterations") == b.get("iterations"), "重複次數不同")
         label = f"{case}/{mode}"
+        if case == "compare-installer-processes":
+            for row in (a, b):
+                check(
+                    row.get("iterations") == 32
+                    and type(row.get("records")) is int
+                    and row["records"] >= 32,
+                    "程序清查次數或筆數不符",
+                )
+            yield (
+                label,
+                "cpu_per_record_ns",
+                positive(a.get("cpu_ns")) / a["records"],
+                positive(b.get("cpu_ns")) / b["records"],
+            )
         if doctor:
             check(
                 len({row["sha256"] for row in group.values()}) == 1

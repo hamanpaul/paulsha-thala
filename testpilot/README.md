@@ -297,6 +297,8 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 | `compare-provider-history` | 核對 326 組 provider 清單、完整呼叫、時間與費用邊界和錯誤。另以不同筆數、模型名稱長度、月初和最近一小時等條件交錯量測 30 組。 |
 | `compare-provider-throttle` | 分別依兩版限流函式的介面傳入迭代器或複製後的切片，核對 65,536 組成功事件、429、冷卻與時鐘邊界。另計時五種事件數與順序。 |
 | `compare-connection-names` | 取出兩版 TCP 與 UDP 名稱關聯函式，核對 16,384 組借用與移交資料的結果，再以執行緒 CPU 時鐘比較十一組輸入。 |
+| `test-install-host` | 安裝時的服務停用、恢復、程序身分與啟動時間檢查。 |
+| `compare-installer-processes` | 兩版在同一個 Linux CPU 上交錯執行 8 對，每次清查 32 輪。逐輪檢查測試程序本身的啟動時間、身分與命令列，報告保留耗時與筆數。 |
 | `compare-process-start` | 用 `strace -y` 記錄 201 次程序查詢的檔名和描述元，確認候選版省去額外的 statx。兩版限定相同 CPU 各執行十輪，每輪 160,000 次查詢。 |
 
 ## 同核對照與編譯設定

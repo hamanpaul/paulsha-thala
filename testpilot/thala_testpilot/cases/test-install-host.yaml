@@ -1,0 +1,24 @@
+id: test-install-host
+name: 核對安裝停用、恢復、程序身分及啟動時間
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - 'installer::cortex_disable_exec_tests::'
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 8

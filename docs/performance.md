@@ -536,6 +536,8 @@ Linux 等候短指令、gate、隔離探針、Docker API 的 DNS 查詢和帳號
 
 探索 harness 時也會在 Linux 使用退出通知。若程序已退出而後代仍持有標準錯誤管線，會等候剩下的輸出，沿用每輪最多 20 毫秒與原本的總期限。以 `cargo test -p thala-daemon --features test-support --lib --test github_refresh -- linux_discovery_` 檢查兩條管線、非零退出及逾時後的回收。
 
+`test-install-host` 核對安裝期間停用與恢復主機服務的行為。`compare-installer-processes` 在 Linux 同一處理器上交錯清查兩版的程序清單，每輪必須找到量測程序並確認 PID、UID、啟動 ticks 和命令列。主機上的程序數會變動，報告同時列出整批經過時間、CPU 時間及按各次實際筆數換算的每筆 CPU 時間。量測程式不輸出其他程序的命令列。
+
 設定檔和 harness 指令表保留原有的 JSON 解析器與錯誤位置。Linux 安裝流程每次讀取程序命令列的前後都核對身分，重用讀取空間。讀取 procfs 時不依賴檔案大小，持續讀到結尾。程序狀態依最後一個右括號定位，逐欄取得程序身分。可用 `cargo test -p thala-daemon --lib process_entry_tests` 檢查長命令列、非 UTF-8 名稱與缺少欄位的情況。寫入安裝紀錄時，排空緩衝區後依序同步檔案、重新命名、同步目錄。可用下列案例檢查跨緩衝區的解析錯誤、寫入中途失敗和程序身分。
 
 ```bash

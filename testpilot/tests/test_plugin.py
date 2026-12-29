@@ -83,6 +83,7 @@ class PluginTests(unittest.TestCase):
                 "test-harvest-recovery",
                 "test-cleanup-flow",
                 "test-wp14d-r4",
+                "test-pair-run",
                 "compare-fixture-threads",
                 "test-fixture-main",
                 "test-memory-fixtures",

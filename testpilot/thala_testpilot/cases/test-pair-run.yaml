@@ -1,0 +1,27 @@
+id: test-pair-run
+name: 驗證配對腳本、映像檢查、隔離、整合 gate 與拒絕路徑
+tools:
+- cargo
+- python3
+- git
+- bash
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_pair_run_script
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+    passed: 26

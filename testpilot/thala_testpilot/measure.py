@@ -86,7 +86,12 @@ def trial_expected() -> dict:
 def egress(run: Run, mode: str) -> dict:
     binary = release(run, "thala")["thala"]
     root = run.work / "fixture"
-    run.run(example(run), {"dense": "prepare-dense", "evidence": "prepare"}[mode], root)
+    command = {
+        "dense": "prepare-dense",
+        "evidence": "prepare",
+        "frequent": "prepare-frequent",
+    }
+    run.run(example(run), command[mode], root)
     return trial(run, binary, root)
 
 

@@ -9,6 +9,7 @@
 ### Changed
 
 - 隔離、保留、派工和寫入測試複製已完成 migration 的空白 main，仍各自建置資料與稽核。TestPilot 的 `test-memory-fixtures` 執行三組共 334 項測試。
+- 新增 TestPilot 的 `compare-egress-frequent`，分開比較 8,192 筆 host 事件時的外連判定、執行時間與峰值記憶體。
 - TestPilot 可重複執行 claim 關閉與工作目錄清理，核對首次 gate evidence 及實際清理結果。
 - store 三個共用測試函式複製已完成 migration 的空白記憶體資料庫，每個案例仍獨立建立種子資料和 TEMP 稽核觸發器。
 - TestPilot 用 Massif 量測 512 個 job 的外連判定配置尖峰，逐一核對輸入、輸出及判定摘要。

@@ -203,7 +203,7 @@ Linux 安裝 Valgrind 後，可使用 `measure-egress-heap`。它以保留符號
 
 在同一條唯讀連線或經 `open_checked` 開啟的可寫連線上，只有 SQLite 持有讀取交易、未開啟髒讀、沒有附加資料庫或會遮蔽主庫的暫存物件時，才會重用已核對的額度與探索結果。可寫連線的暫存稽核觸發器仍然啟用。
 
-第一次讀取額度和模型觀測時，若已確認有同一份讀取交易，先使用既有索引依觀測序號逐列核對。遇到相同序號、無法解碼的序號或 ID 時，丟棄暫存的累計值，仍在同一個交易內依序號和 ID 重新讀取。其他連線一開始就以兩欄排序。TestPilot 的 `compare-snapshot-transactions` 和 `compare-snapshot-readers` 用 `first_ns` 分開記錄首次讀取和之後的重讀。
+第一次讀取額度和模型觀測時，若已確認有同一份讀取交易，先使用既有索引依觀測序號逐列核對。遇到相同序號、無法解碼的序號或 ID 時，丟棄暫存的累計值，仍在同一個交易內依序號和 ID 重新讀取。其他連線一開始就以兩欄排序。TestPilot 的 `compare-snapshot-transactions` 和 `compare-snapshot-readers` 用 `first_ns` 分開記錄首次讀取和之後的重讀。`report-performance` 會把首次讀取、整批重讀和 CPU 時間換算成秒數，逐項列出中位數和倍率。
 
 每個執行緒最多登記四條連線，僅保存弱參照。額度和探索結果由各自的連線持有，互不共用。開啟連線會優先重用空位，滿時取消最早的登記。未登記的連線仍逐筆核對。用 `test-runtime-readers` 驗證舊交易、其他連線提交、撤銷授權與位置重用，用 `compare-snapshot-readers` 比較不同連線數下的結果、耗時與程序 CPU 時間。
 

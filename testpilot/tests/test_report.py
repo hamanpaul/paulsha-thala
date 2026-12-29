@@ -436,6 +436,32 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(CheckFailed):
             results()
 
+    def test_snapshot_seconds_render_first_read_replays_and_cpu_time(self):
+        data, manifest = self.read()
+        data.clear()
+        rows = [
+            {
+                "workload": "ro",
+                "version": v,
+                "round": 1,
+                "ns": 10_000_000,
+                "cpu_ns": 12_000_000,
+                "first_ns": n,
+            }
+            for v, n in [("baseline", 30_000_000), ("candidate", 20_000_000)]
+        ]
+        metrics = {"samples": 2, "workloads": 1, "ratios": {"ro": 1}}
+        for case in ("compare-snapshot-readers", "compare-snapshot-transactions"):
+            for label, field, old, new in sample_pairs(case, rows, metrics):
+                data[label, field].append((old, new))
+        md, stats = render(data, manifest)
+        self.assertEqual(stats["measurements"], 6)
+        self.assertEqual(
+            md.count("| 首次讀取秒數 | 1 | 0.03 | 0.02 | 1.50× | 100× |"), 2
+        )
+        self.assertEqual(md.count("| 整批操作秒數 | 1 | 0.01 | 0.01 |"), 2)
+        self.assertEqual(md.count("| CPU 秒數 | 1 | 0.012 | 0.012 |"), 2)
+
     def test_first_snapshot_read_is_separate_from_replays(self):
         rows = [
             {"workload": "ro", "version": v, "round": 1, "ns": 10, "first_ns": n}

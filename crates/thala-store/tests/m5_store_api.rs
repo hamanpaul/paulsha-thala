@@ -885,16 +885,110 @@ fn m5_wp14_terminal_claim_ids_are_closed_only_and_sorted() {
     );
 }
 
-#[test]
-fn cohort_interventions_preserve_ties_counts_and_unrelated_errors() {
-    let db = open_fixture_in_memory().unwrap();
-    let freeze = installed(&db);
-    let table = thala_domain::measurement::PriceTableRecord {
+fn cohort_price_table() -> thala_domain::measurement::PriceTableRecord {
+    thala_domain::measurement::PriceTableRecord {
         revision: "p".into(),
         effective_date: "2026-10-01".into(),
         currency: "USD".into(),
         entries: Vec::new(),
-    };
+    }
+}
+
+#[test]
+fn cohort_intervention_batches_keep_order_and_first_error() {
+    let db = open_fixture_in_memory().unwrap();
+    let freeze = installed(&db);
+    let claim = m5_i0_submit_cohort_claim(&db, &freeze, "many-interventions");
+    let table = cohort_price_table();
+    let load = || facts::load_cohort_items(&db, &freeze, 500, &table, 1_200);
+    db.execute_batch("CREATE TEMP TABLE interventions AS SELECT * FROM main.interventions WHERE 0")
+        .unwrap();
+    db.execute(
+        "WITH RECURSIVE nums(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM nums WHERE n<256)
+         INSERT INTO interventions(intervention_id,claim_id,taxonomy_revision,kind,source,
+                  actions_json,detail,occurred_unix,recorded_unix,recorded_seq)
+         SELECT 'entry-'||n, ?1, 'v1', 'manual_retry', 'main_agent_declared',
+                '[]','測試 '||n,1,1, n/7 FROM nums",
+        [claim.as_ref()],
+    )
+    .unwrap();
+    let records = facts::load_interventions(&db).unwrap();
+    let items = load().unwrap();
+    assert_eq!(records.len(), 257);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].counted_interventions, 257);
+    assert_eq!(items[0].interventions, records);
+    for row in [0, 127, 128, 255, 256] {
+        let record = &records[row];
+        assert_eq!(
+            facts::load_intervention(&db, &record.id).unwrap().as_ref(),
+            Some(record)
+        );
+    }
+    assert_eq!(facts::load_intervention(&db, "missing").unwrap(), None);
+    let id = &records[128].id;
+    // 同一列的欄位型別錯誤先於內容錯誤。完整讀取與指定 id 讀取要回報同一個錯誤。
+    for (assign, expected) in [
+        ("kind='bad',recorded_unix='bad'", "recorded_unix"),
+        ("recorded_unix=1,actions_json='bad'", "unknown variant"),
+        ("kind='takeover',detail=CAST(x'ff' AS TEXT)", "utf-8"),
+        ("detail='測試'", "expected value"),
+        ("actions_json='[]',detail=NULL", "介入列缺 detail"),
+    ] {
+        db.execute(
+            &format!("UPDATE interventions SET {assign} WHERE intervention_id=?1"),
+            [id],
+        )
+        .unwrap();
+        let error = facts::load_intervention(&db, id).unwrap_err().to_string();
+        assert!(error.to_lowercase().contains(expected), "{error}");
+        assert_eq!(load().unwrap_err().to_string(), error);
+    }
+}
+
+#[test]
+fn cohort_queries_reread_clocks_reviews_and_errors_on_the_same_connection() {
+    let db = open_fixture_in_memory().unwrap();
+    let freeze = installed(&db);
+    let claim = m5_i0_submit_cohort_claim(&db, &freeze, "cohort-clock");
+    let table = cohort_price_table();
+    let load = || facts::load_cohort_items(&db, &freeze, 500, &table, 3_000);
+    let original = load().unwrap();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].review_rounds, 0);
+    db.execute_batch(
+        "SAVEPOINT revised;
+         CREATE TEMP TABLE claim_clock AS SELECT * FROM main.claim_clock;
+         UPDATE claim_clock SET submitted_unix = 1800;
+         CREATE TEMP TABLE evidence(claim_id,producer_kind,created_seq,accepted_seq,verdict,accepted);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO evidence VALUES (?1, 'reviewer', 5, 6, 'pass', 1)",
+        [claim.as_ref()],
+    )
+    .unwrap();
+    let changed = load().unwrap();
+    assert_eq!(changed[0].raw_wall_secs, Some(1_200));
+    assert_eq!(changed[0].review_rounds, 1);
+    assert_eq!(changed[0].first_review_pass, Some(true));
+    db.execute_batch("UPDATE evidence SET accepted='bad'")
+        .unwrap();
+    assert!(load().is_err());
+    db.execute_batch("UPDATE claim_clock SET submitted_unix=-1")
+        .unwrap();
+    let error = facts::load_claim_clock(&db, &claim).unwrap_err();
+    assert_eq!(load().unwrap_err().to_string(), error.to_string());
+    db.execute_batch("ROLLBACK TO revised; RELEASE revised")
+        .unwrap();
+    assert_eq!(load().unwrap(), original);
+}
+
+#[test]
+fn cohort_interventions_preserve_ties_counts_and_unrelated_errors() {
+    let db = open_fixture_in_memory().unwrap();
+    let freeze = installed(&db);
+    let table = cohort_price_table();
     let load = || facts::load_cohort_items(&db, &freeze, 500, &table, 1_200);
     // 即使沒有根 claim，也必須解碼未歸屬的列。
     db.execute_batch(

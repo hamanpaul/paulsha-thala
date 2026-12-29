@@ -9,6 +9,9 @@
 //! 3. Dockerfile 各 stage 建置、複製、chmod 0555、chmod a-w 順序與不可竄改檢查。
 //! 4. 真 container image 驗收明確 ignore，由 WP18 以 docker/tests/m5-isolation-egress.sh 執行。
 
+#[path = "common/writable.rs"]
+mod writable;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -114,6 +117,7 @@ fn verify_builtin_release_includes_isolation_probe() {
     // 正例：mock 目錄內包含 thala-core 與 thala-isolation-probe
     let temp_dir = tempfile::tempdir().expect("create tempdir");
     let root = temp_dir.path();
+    let _builtin = writable::WritableTreeGuard::new(&root.join("builtin-release"));
     let bin_dir = root.join("bin");
     fs::create_dir_all(&bin_dir).expect("create bin dir");
 
@@ -206,6 +210,8 @@ fn verify_builtin_release_includes_isolation_probe() {
         real_schema + 1
     );
     let test_support_root = tempfile::tempdir().expect("create tempdir");
+    let _support =
+        writable::WritableTreeGuard::new(&test_support_root.path().join("builtin-release"));
     let test_support_bin = test_support_root.path().join("bin");
     fs::create_dir_all(&test_support_bin).expect("create bin dir");
     fs::write(test_support_bin.join("thala-core"), fake_test_support).expect("write fake core");
@@ -313,6 +319,7 @@ assert image_build_id == expected_build_id, f'build_id mismatch: {image_build_id
     // 反例：若 bin 中缺少 thala-isolation-probe，生成的 image-build-id 必然不同（漏收偵測）
     let temp_dir_negative = tempfile::tempdir().expect("create tempdir negative");
     let root_neg = temp_dir_negative.path();
+    let _negative = writable::WritableTreeGuard::new(&root_neg.join("builtin-release"));
     let bin_dir_neg = root_neg.join("bin");
     fs::create_dir_all(&bin_dir_neg).expect("create bin dir negative");
 
@@ -1141,6 +1148,7 @@ fn builtin_schema_follows_daemon_contract() {
     for target in [8, 9] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let _builtin = writable::WritableTreeGuard::new(&root.join("builtin-release"));
         fs::create_dir(root.join("bin")).unwrap();
         for (name, body) in [("thala-core", format!("if [ \"$1\" = --release-manifest ]; then echo '{{\"schema_version\":{target}}}'; else echo '{{\"build_flavor\":\"release\",\"source_tree\":\"unknown\"}}'; fi")), ("thala-daemon", format!("echo '{{\"schema_contract\":{{\"range\":{{\"readable_min\":1,\"readable_max\":{target},\"writable_min\":1,\"writable_max\":{target},\"migrates_to\":null}},\"migration_target\":{target}}}}}'"))] {
             let path = root.join("bin").join(name);
@@ -1188,6 +1196,7 @@ fn builtin_schema_rejects_invalid_contracts_and_core() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let _builtin = writable::WritableTreeGuard::new(&root.join("builtin-release"));
         fs::create_dir(root.join("bin")).unwrap();
         for (name, body) in [("thala-core", format!("if [ \"$1\" = --release-manifest ]; then echo '{{\"schema_version\":{core}}}'; else echo '{{\"build_flavor\":\"{flavor}\",\"source_tree\":\"unknown\"}}'; fi")), ("thala-daemon", format!("printf '%s\\n' '{contract}'"))] {
             let path = root.join("bin").join(name);

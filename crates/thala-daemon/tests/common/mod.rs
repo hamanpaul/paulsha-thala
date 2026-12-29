@@ -18,6 +18,7 @@ pub mod wp10_core;
 pub mod wp10_harvest;
 pub mod wp13;
 pub mod wp7;
+pub mod writable;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(windows)]
 use std::ffi::{OsStr, OsString};
@@ -829,6 +830,18 @@ fn wait_for_spawned_wrapper_children(root: &Path) {
 impl Drop for TestRuntime {
     fn drop(&mut self) {
         wait_for_spawned_wrapper_children(self.root.path());
+        // 測試可改寫設定內的路徑。只處理自己暫存目錄下的固定子目錄。
+        #[cfg(unix)]
+        if self
+            .root
+            .path()
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            for name in ["skill-cache", "skill-mounts", "releases"] {
+                let _ = writable::make_tree_writable(&self.root.path().join(name));
+            }
+        }
     }
 }
 

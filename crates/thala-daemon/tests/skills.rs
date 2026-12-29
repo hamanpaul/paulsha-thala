@@ -15,9 +15,9 @@ use std::time::Instant;
 
 use common::skills::{
     create_dangling_directory_link, create_directory_link, create_skill,
-    create_skill_with_manifest, current_owner, make_tree_writable, make_writable, run_bounded,
-    write_skill_file, WritableTreeGuard,
+    create_skill_with_manifest, current_owner, make_writable, run_bounded, write_skill_file,
 };
+use common::writable::{make_tree_writable, WritableTreeGuard};
 use common::{launch_record, TestRuntime};
 use thala_daemon::skills::{
     cache_skill_directory, copy_credentials, inspect_skill_directory, materialize_skills,
@@ -57,6 +57,36 @@ fn runtime() -> SkillRuntime {
         _writable: WritableTreeGuard::new(runtime.root.path()),
         runtime,
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn runtime_removes_readonly_directories_without_changing_link_targets() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let outside = tempfile::tempdir().unwrap();
+    let marker = outside.path().join("marker");
+    fs::write(&marker, b"outside").unwrap();
+    fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let runtime = TestRuntime::new().unwrap();
+    let root = runtime.root.path().to_owned();
+    for tree in ["skill-cache", "skill-mounts", "releases"] {
+        let parent = root.join(tree).join("snapshot");
+        let nested = parent.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("content"), b"fixture").unwrap();
+        symlink(outside.path(), nested.join("link")).unwrap();
+        for dir in [nested, parent] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    }
+    drop(runtime);
+    assert_eq!(fs::read(&marker).unwrap(), b"outside");
+    assert_eq!(
+        fs::metadata(outside.path()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(!root.try_exists().unwrap(), "未能回收測試目錄");
 }
 
 fn test_job_ref(runtime: &TestRuntime) -> JobRef {

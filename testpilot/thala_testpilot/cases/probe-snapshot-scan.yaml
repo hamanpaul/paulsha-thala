@@ -1,0 +1,17 @@
+id: probe-snapshot-scan
+name: 核對 snapshot 依序掃描、反向讀取與原查詢的每筆識別碼和耗時
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - snapshot-filters
+  - ascending
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    checks: 48
+    samples: 16

@@ -1,3 +1,6 @@
+#[path = "common/snapshot_scan.rs"]
+mod snapshot_scan;
+
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::fs;
@@ -80,15 +83,27 @@ fn scan_snapshot_ids(conn: &Connection, kind: Option<&str>) -> usize {
     } else {
         ""
     };
-    let sql = format!(
-        "SELECT s.snapshot_id FROM snapshots s
-         WHERE {filter} (
+    let from = format!(
+        "FROM snapshots s WHERE {filter} (
            NOT EXISTS (SELECT snapshot_id FROM isolated_snapshots)
            OR NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
-         )
-         ORDER BY s.observed_seq, s.snapshot_id"
+         )"
     );
-    scan_ids(conn, &sql, rusqlite::params_from_iter(kind)).unwrap()
+    // 按種類讀取時先沿用 (kind, observed_seq) 索引。全表順序及序號相同時的
+    // ID 順序都要逐筆驗證，不能假設插入順序必然符合觀測順序。
+    let order = if kind.is_some() {
+        " ORDER BY s.observed_seq"
+    } else {
+        ""
+    };
+    let sql = format!("SELECT s.snapshot_id, s.observed_seq {from}{order}");
+    let mut statement = conn.prepare(&sql).unwrap();
+    let mut rows = statement.query(rusqlite::params_from_iter(kind)).unwrap();
+    if let Some(count) = snapshot_scan::ordered_ids(&mut rows, |_| {}).unwrap() {
+        return count;
+    }
+    let sorted = format!("SELECT s.snapshot_id {from} ORDER BY s.observed_seq, s.snapshot_id");
+    scan_ids(conn, &sorted, rusqlite::params_from_iter(kind)).unwrap()
 }
 
 #[test]
@@ -130,6 +145,35 @@ fn id_scans_filter_isolated_snapshots_and_preserve_decoding_errors() {
             .unwrap_err();
         let actual = scan_ids(&conn, &sql, []).unwrap_err();
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{invalid}");
+    }
+}
+
+#[test]
+fn id_order_accepts_sorted_ties_and_defers_out_of_order_or_invalid_rows() {
+    let conn = Connection::open_in_memory().unwrap();
+    let scan = |values: &str| {
+        let mut stmt = conn.prepare(&format!("VALUES {values}")).unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let mut seen = Vec::new();
+        snapshot_scan::ordered_ids(&mut rows, |id| seen.push(id.to_owned()))
+            .unwrap()
+            .map(|count| (count, seen))
+    };
+    assert_eq!(
+        scan("('b', 1), ('a', 2), ('中', 2)"),
+        Some((3, vec!["b".into(), "a".into(), "中".into()]))
+    );
+    for invalid in [
+        "('b', 1), ('a', 1)",
+        "('a', 2), ('b', 1)",
+        "('a', NULL)",
+        "('a', '2')",
+        "(NULL, 1)",
+        "(1, 1)",
+        "(CAST(x'ff' AS TEXT), 1)",
+        "(printf('%065d', 1), 1)",
+    ] {
+        assert_eq!(scan(invalid), None, "{invalid}");
     }
 }
 

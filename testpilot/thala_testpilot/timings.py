@@ -47,6 +47,45 @@ def build_pair(run: Run, before: Run, name: str, *, support: str = "") -> list:
     ]
 
 
+def snapshot_starts(run: Run) -> dict:
+    from .measure import create_snapshots
+
+    cpus = sorted(os.sched_getaffinity(0))[:8]
+    check(len(cpus) > 1, "單核與平行讀取對照至少要兩個可用的 CPU")
+    before, rev = baseline(run)
+    variants = build_pair(run, before, "snapshots")
+    db = run.work / "snapshot.sqlite"
+    create_snapshots(run, variants[1][2], db, "30000")
+    source = digest(db)
+    timer = build_meter(run)
+    outputs = set()
+    rows = []
+    # 每次都從新程序開啟同一份資料庫，避免連線內的重讀快取掩蓋首次成本。
+    for index in range(9):
+        for mode, group in (("single", cpus[:1]), ("parallel", cpus)):
+            mask = ",".join(map(str, group))
+            for label, ctx, tool in variants[::-1] if index % 2 else variants:
+                sample = ctx.run(
+                    "taskset", "-c", mask, timer, tool, "tick", db, "3", cwd=ctx.work
+                )
+                measured = read_clock(ctx.work)
+                outputs.add(digest(sample.stdout))
+                rows.append(
+                    {
+                        "workload": mode,
+                        "round": index + 1,
+                        "version": label,
+                        "cpus": group,
+                        "cpu_ns": round(
+                            (measured["user_s"] + measured["system_s"]) * 1e9
+                        ),
+                        **measured,
+                    }
+                )
+    check(len(outputs) == 1 and digest(db) == source, "snapshot 輸入或輸出不一致")
+    return {"baseline": rev, "cpus": cpus, "sha256": outputs.pop(), **record(run, rows)}
+
+
 def ledger(run: Run) -> dict:
     before, rev = baseline(run)
     variants = build_pair(run, before, "ledger")

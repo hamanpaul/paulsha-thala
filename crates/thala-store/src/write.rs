@@ -2066,7 +2066,7 @@ fn invalidate_spec_input_jobs_tx(tx: &Transaction<'_>, spec: &Spec) -> Result<()
         let Some(plan_json) = plan_json else {
             continue;
         };
-        let plan: Plan = serde_json::from_str(&plan_json)?;
+        let plan: Plan = serde_json::from_slice(plan_json.as_bytes())?;
         for stage in plan
             .stages
             .iter()
@@ -2992,7 +2992,7 @@ fn adopt_plan_tx(
             "plan revision 不存在或已採信".into(),
         ));
     };
-    let plan: Plan = serde_json::from_str(&target_json)?;
+    let plan: Plan = serde_json::from_slice(target_json.as_bytes())?;
     let decision_json: String = tx
             .query_row(
                 "SELECT content_json FROM decisions WHERE decision_id = ?1 AND claim_id = ?2 AND kind = 'plan_adopted'",
@@ -3000,7 +3000,7 @@ fn adopt_plan_tx(
                 |row| row.get(0),
             )
             .map_err(|_| StoreError::InvalidData("plan adoption decision 不存在".into()))?;
-    let decision_kind: DecisionKind = serde_json::from_str(&decision_json)?;
+    let decision_kind: DecisionKind = serde_json::from_slice(decision_json.as_bytes())?;
     let review_id = match decision_kind {
         DecisionKind::PlanAdopted {
             plan: decision_plan,
@@ -3031,8 +3031,8 @@ fn adopt_plan_tx(
         ));
     }
     if let Some(previous_json) = previous_json {
-        let previous: Plan = serde_json::from_str(&previous_json)?;
-        let target: Plan = serde_json::from_str(&target_json)?;
+        let previous: Plan = serde_json::from_slice(previous_json.as_bytes())?;
+        let target: Plan = serde_json::from_slice(target_json.as_bytes())?;
         invalidate_changed_gate_jobs_tx(tx, &claim_id, &previous, &target)?;
     }
     insert_notification_tx(
@@ -3061,9 +3061,9 @@ fn validate_plan_for_adoption_tx(
         params![plan.claim.as_ref(), plan.spec_version, identity_text(&plan.workflow)?],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
-    let spec: Spec = serde_json::from_str(&spec_json)?;
-    let workflow: Workflow = serde_json::from_str(&workflow_json)?;
-    let authorization: Authorization = serde_json::from_str(&auth_json)?;
+    let spec: Spec = serde_json::from_slice(spec_json.as_bytes())?;
+    let workflow: Workflow = serde_json::from_slice(workflow_json.as_bytes())?;
+    let authorization: Authorization = serde_json::from_slice(auth_json.as_bytes())?;
     let previous = previous_json
         .as_deref()
         .map(serde_json::from_str::<Plan>)
@@ -9460,7 +9460,7 @@ pub fn apply_answer_request_with_child_allowance_cap(
             serde_json::from_value(serde_json::Value::String(origin_text.clone()))?;
         let question: thala_domain::next_step::Question =
             serde_json::from_slice(question_json.as_bytes())?;
-        let answer: AnswerRecord = serde_json::from_str(&answer_json)?;
+        let answer: AnswerRecord = serde_json::from_slice(answer_json.as_bytes())?;
         let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
         let computed_outcome = if facts.claim.closure.is_some() {
             "claim_closed"
@@ -9747,7 +9747,7 @@ pub fn record_free_quota_windows(
             ).optional()?;
             let previous = body
                 .map(|body| -> Result<SubscriptionAvailability, StoreError> {
-                    match serde_json::from_str::<SnapshotBody>(&body)
+                    match serde_json::from_slice::<SnapshotBody>(body.as_bytes())
                         .map_err(|error| StoreError::InvalidData(error.to_string()))?
                     {
                         SnapshotBody::Quota(quota) => Ok(quota),

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::de::DeserializeOwned;
 use thala_domain::agent::{availability_inputs, DiscoveryRecord, HarnessKind};
 use thala_domain::authorization::{AgentModel, Authorization};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerEntryRef, Units};
@@ -11,12 +12,12 @@ use thala_domain::candidate::{
     AcceptanceRecord, Candidate, CandidateIdentity, CandidateRefRecord, Lineage, Surface,
 };
 use thala_domain::claim::Claim;
+#[cfg(test)]
 use thala_domain::closure::Closure;
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{
-    Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding, FreshnessRule,
-    Provenance,
+    Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, FreshnessRule, Provenance,
 };
 use thala_domain::facts::{ChildClaimFact, ClaimFacts};
 use thala_domain::gate::{Gate, GateIdentity, GateRecord};
@@ -29,8 +30,8 @@ use thala_domain::ids::{
     ShipCandidateId, SnapshotId, SpecId, SpecVersionRef, StageId, TreeId, WorkDiffId, WorktreeId,
 };
 use thala_domain::job::{
-    InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, LaunchRefusal,
-    RuntimeEnvelope, RuntimeInstanceRecord, RuntimeInstanceSource, Shell, SlotUsage,
+    InputManifest, Job, JobOutcome, JobRef, JobResult, JobState, LaunchRefusal, RuntimeEnvelope,
+    RuntimeInstanceRecord, RuntimeInstanceSource, Shell, SlotUsage,
 };
 use thala_domain::judgment::{
     AskReason, Judgment, JudgmentOutcome, JudgmentReply, JudgmentRequest, QualificationKey,
@@ -69,90 +70,18 @@ pub use scheduling::*;
 
 type RuntimeQuotas = BTreeMap<(String, AgentModel), SubscriptionAvailability>;
 
-trait FromJson: Sized {
-    fn from_json(source: &str) -> Result<Self, StoreError>;
-}
-
-macro_rules! impl_from_json {
-    ($($value_type:ty),+ $(,)?) => {
-        $(
-            impl FromJson for $value_type {
-                fn from_json(source: &str) -> Result<Self, StoreError> {
-                    Ok(serde_json::from_str::<Self>(source)?)
-                }
-            }
-        )+
-    };
-}
-
-impl_from_json!(
-    Digest,
-    WorkflowIdentity,
-    Closure,
-    Workflow,
-    Spec,
-    Authorization,
-    Lineage,
-    AcceptanceRecord,
-    ConflictInfo,
-    DecisionKind,
-    InputManifest,
-    Persona,
-    Shell,
-    SnapshotKind,
-    SnapshotBody,
-    Plan,
-    BTreeSet<AcceptanceCriterionId>,
-    BTreeMap<Surface, Digest>,
-    Provenance,
-    FreshnessRule,
-    Vec<Finding>,
-    JudgmentRequest,
-    JudgmentOutcome,
-    QualificationKey,
-    serde_json::Value,
-    MergeStrategy,
-    thala_domain::git_operation::GitOperationKind,
-    thala_domain::git_operation::GitOperationFailure,
-    thala_domain::job::FailureClass,
-    JobResultBinding,
-    Vec<(String, Digest)>,
-    BTreeSet<Surface>,
-    BTreeSet<String>,
-    Vec<LaunchRefusal>,
-    thala_domain::decision::AnswerRecord,
-    BudgetScope,
-    thala_domain::budget::LedgerKind,
-    RuntimeInstanceSource,
-    thala_domain::budget::UsageSourceKind,
-    thala_domain::budget::UsageRecord,
-    thala_domain::job::UidLeaseRecord,
-    thala_domain::job::CredentialGrantRecord,
-    thala_domain::release::DispatchGateReason,
-    thala_domain::release::PromotionStateKind,
-    thala_domain::release::ReleasePromotionRecord,
-    thala_domain::release::ReleaseRequestRecord,
-    thala_domain::release::RefreshFreshnessRecord,
-    thala_domain::release::VolumeSetKey,
-    thala_domain::merge_queue::MergeIntentRecord,
-    thala_domain::ship_candidate::ShipRefRecord,
-    thala_domain::forge::ForgeRefreshIntent,
-    thala_domain::forge::ForgeEtagRecord,
-    thala_domain::forge::ForgeResponseKind,
-);
-
-fn decode<T: FromJson>(source: &str) -> Result<T, StoreError> {
-    T::from_json(source)
+fn decode<T: DeserializeOwned>(source: &str) -> Result<T, StoreError> {
+    Ok(serde_json::from_slice(source.as_bytes())?)
 }
 
 // 沿用 SQL 欄位原有的引號與 JSON 跳脫規則。常見列舉值和 64 字元摘要不用配置暫存字串。
-fn decode_quoted<T: FromJson>(source: &str) -> Result<T, StoreError> {
+fn decode_quoted<T: DeserializeOwned>(source: &str) -> Result<T, StoreError> {
     if source.len() > 64 {
         return decode(&format!("\"{source}\""));
     }
     let mut bytes = [b'"'; 66];
     bytes[1..1 + source.len()].copy_from_slice(source.as_bytes());
-    decode(std::str::from_utf8(&bytes[..source.len() + 2]).expect("在 UTF-8 兩側加引號"))
+    Ok(serde_json::from_slice(&bytes[..source.len() + 2])?)
 }
 
 fn digest(source: &str) -> Result<Digest, StoreError> {
@@ -173,7 +102,7 @@ fn tagged_reject(source: &str) -> Result<serde_json::Value, StoreError> {
     Ok(serde_json::Value::Object(fields))
 }
 
-fn decode_reject<T: FromJson>(
+fn decode_reject<T: DeserializeOwned>(
     source: &str,
     from_value: impl FnOnce(serde_json::Value) -> serde_json::Result<T>,
 ) -> Result<T, StoreError> {
@@ -332,7 +261,7 @@ pub(crate) fn load_claim_row_is_open(
 
 // 在 SQLite 的文字欄位仍可借用時解碼。保留欄位讀取和內容解析兩層錯誤，
 // 父 claim 的 plan 允許內容無法解析，但不能忽略 SQL 或欄位型別錯誤。
-fn read_definition<T: FromJson>(row: &Row<'_>) -> rusqlite::Result<Result<T, StoreError>> {
+fn read_definition<T: DeserializeOwned>(row: &Row<'_>) -> rusqlite::Result<Result<T, StoreError>> {
     Ok(decode(&text_column(row, 0)?))
 }
 
@@ -5486,6 +5415,42 @@ mod tests {
             compare::<JudgmentProviderKind>(tag);
             compare::<JudgmentCallOutcomeKind>(tag);
             compare::<JudgmentCallDeferralReason>(tag);
+        }
+    }
+
+    #[test]
+    fn database_json_keeps_string_decoding_and_error_locations() {
+        fn check<T: serde::de::DeserializeOwned + std::fmt::Debug + PartialEq>(source: &str) {
+            let old = |value: &str| {
+                serde_json::from_str::<T>(value)
+                    .map_err(|error| super::StoreError::Json(error).to_string())
+            };
+            assert_eq!(
+                super::decode::<T>(source).map_err(|e| e.to_string()),
+                old(source)
+            );
+            assert_eq!(
+                super::decode_quoted::<T>(source).map_err(|e| e.to_string()),
+                old(&format!("\"{source}\""))
+            );
+        }
+
+        for value in [
+            r#"{"name":"測試😀","name":null}"#,
+            r#""\ud83d\ude00""#,
+            r#""\ud800""#,
+            r#"{"x":7,"x":,"text":true}"#,
+            r#"["重複","重複"]"#,
+            "[]\nα",
+            "0.3e400",
+            "字\t元",
+            &"x".repeat(64),
+            &"x".repeat(65),
+            &"[".repeat(129),
+        ] {
+            check::<serde_json::Value>(value);
+            check::<Vec<String>>(value);
+            check::<super::SnapshotBody>(value);
         }
     }
 

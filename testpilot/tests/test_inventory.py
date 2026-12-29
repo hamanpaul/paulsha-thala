@@ -9,6 +9,7 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from thala_testpilot.ci import python_checks
 from thala_testpilot.compare import BASE, baseline, paired
 from thala_testpilot.inventory import (
     compare_inventory,
@@ -36,6 +37,28 @@ def commit_state(run):
 
 
 class IntervalTests(unittest.TestCase):
+    def test_rc_clock_only_changes_the_child_environment(self):
+        for name, wall in (("rc", "0"), ("rc-wall", "1"), ("fault_gate", None)):
+            with self.subTest(name=name):
+                run = Mock(root=Path("repo"))
+                run.run.return_value.text.return_value = "Ran 79 tests in 11s"
+                run.run.return_value.metrics.return_value = {}
+                self.assertEqual(python_checks(run, name)["python_tests"], 79)
+                args, kwargs = run.run.call_args
+                script = (
+                    "m5_rc_regressions.py" if wall else "m5_fault_gate_regressions.py"
+                )
+                self.assertEqual(
+                    args,
+                    (
+                        "python3",
+                        "-I",
+                        "scripts/run_regressions.py",
+                        run.root / "docker/tests" / script,
+                    ),
+                )
+                self.assertEqual(kwargs["env"].get("THALA_TEST_RC_WALL_CLOCK"), wall)
+
     def test_daemon_lib_builds_the_harness_before_either_run(self):
         for mode in ("all", "intervals"):
             with self.subTest(mode=mode):

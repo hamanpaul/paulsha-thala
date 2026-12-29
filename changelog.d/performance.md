@@ -9,6 +9,7 @@
 - snapshot 重播量測逐筆核對觀測序號與識別碼，遇到逆序或無效資料沿用原查詢排序。TestPilot 同步核對四種讀取方式。
 - TestPilot 新增試跑命令的 108 組輸出與啟動成本對照。
 - 新增 TestPilot 案例 `test-installer-cuts`，可獨立量測 C9 依序驗證 17 個安裝中斷點的復原時間。
+- RC 離線回歸以測試時鐘核對三個 job 的輪詢次數與並行時間。TestPilot 另提供實等對照和完整 RC 腳本測試。
 - 關機測試時鐘限於單一測試執行緒，讓 WP14d 整合測試也能直接載入安裝模組。新增 TestPilot 案例 `test-wp14d-r3`。
 - TestPilot 帳本查詢對照增加稀疏資料，逐一核對 15 種分布、12 種查詢的九欄內容和順序。
 - Core 取消檢查逐筆回讀並保留 claim 識別碼，TestPilot 比對清單、錯誤和記憶體。

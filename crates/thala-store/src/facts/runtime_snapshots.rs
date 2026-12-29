@@ -1,7 +1,7 @@
 //! 依觀測順序完整核對歷史 snapshot。SQLite 連線和合併結果只由呼叫端持有。
 
 use super::*;
-use rusqlite::{types::ValueRef, StatementStatus};
+use rusqlite::StatementStatus;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -276,10 +276,10 @@ fn invalid(id: &str, error: StoreError) -> StoreError {
     StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}"))
 }
 
-// 一批只複製一段連續的位元組。讀取端先核對 ID，驗證端按順序核對兩個文字欄位。
+// 一批只複製一段連續的 UTF-8，避免為每列的三個字串配置記憶體。
 #[derive(Default)]
 struct Batch {
-    text: Vec<u8>,
+    text: String,
     rows: Vec<(i64, usize, usize, usize)>,
     records: Vec<Observation>,
 }
@@ -288,16 +288,16 @@ impl Batch {
     const ROWS: usize = 96;
     const BYTES: usize = 64 * 1024;
 
-    fn push(&mut self, observed: i64, id: &str, body: &[u8], digest: &[u8]) {
+    fn push(&mut self, observed: i64, id: &str, body: &str, digest: &str) {
         if self.rows.is_empty() {
             self.rows.reserve_exact(Self::ROWS);
             self.text.reserve_exact(Self::BYTES);
         }
-        self.text.extend_from_slice(id.as_bytes());
+        self.text.push_str(id);
         let body_start = self.text.len();
-        self.text.extend_from_slice(body);
+        self.text.push_str(body);
         let digest_start = self.text.len();
-        self.text.extend_from_slice(digest);
+        self.text.push_str(digest);
         self.rows
             .push((observed, body_start, digest_start, self.text.len()));
     }
@@ -306,23 +306,12 @@ impl Batch {
         let mut start = 0;
         let results = &mut self.records;
         for (observed, body, digest, end) in self.rows.drain(..) {
-            let id = std::str::from_utf8(&self.text[start..body]).expect("已核對 ID");
-            // 兩個欄位原本都先經過 rusqlite 的文字解碼，再解析 body 的 JSON。
-            let text = |index, range| {
-                std::str::from_utf8(&self.text[range]).map_err(|error| {
-                    let error = rusqlite::Error::FromSqlConversionFailure(
-                        index,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    );
-                    invalid(id, error.into())
-                })
-            };
+            let id = &self.text[start..body];
             let (_, verified) = verify_snapshot(
                 kind,
                 observed,
-                text(2, body..digest)?,
-                text(3, digest..end)?,
+                &self.text[body..digest],
+                &self.text[digest..end],
                 id,
                 buffer,
             )
@@ -435,12 +424,9 @@ impl Workers {
         kind: SnapshotKind,
         emit: &mut dyn FnMut(Observation),
     ) -> Result<(), StoreError> {
+        let fields = snapshot_fields(row, observed);
         if !self.idle.is_empty() || !self.pending.is_empty() {
-            if let (Ok(seq), Ok(ValueRef::Text(body)), Ok(ValueRef::Text(digest))) = (
-                observed.map_or_else(|| row.get(1), Ok),
-                row.get_ref(2),
-                row.get_ref(3),
-            ) {
+            if let Ok((observed, body, digest)) = &fields {
                 let size = id.len() + body.len() + digest.len();
                 if size <= Batch::BYTES {
                     if self.batch.rows.len() == Batch::ROWS
@@ -448,15 +434,14 @@ impl Workers {
                     {
                         self.submit(emit)?;
                     }
-                    self.batch.push(seq, id, body, digest);
+                    self.batch.push(*observed, id, body, digest);
                     return Ok(());
                 }
             }
             // 大列直接讀取。欄位錯誤仍須先確認前面沒有錯誤。
             self.drain(kind, emit)?;
         }
-        let (observed, body, digest) =
-            snapshot_fields(row, observed).map_err(|error| invalid(id, error.into()))?;
+        let (observed, body, digest) = fields.map_err(|error| invalid(id, error.into()))?;
         let (_, verified) = verify_snapshot(kind, observed, &body, &digest, id, &mut self.buffer)
             .map_err(|error| invalid(id, error))?;
         // 大列直讀後釋放暫存，避免後續整輪保留尖峰配置。

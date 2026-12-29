@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Private host capture receipts; failures are sticky across stop/restart."""
-import hashlib
 import json
 import os
-from pathlib import Path
+import stat
 import sys
 import time
 
@@ -12,6 +11,7 @@ BLOCK_BYTES = 32 * 1024
 
 
 def process_start(pid):
+    from pathlib import Path
     return Path(f"/proc/{int(pid)}/stat").read_text().rsplit(") ", 1)[1].split()[19]
 
 
@@ -26,22 +26,103 @@ def save(path, receipt):
 
 
 def file_sha256(path):
+    import hashlib
     digest = hashlib.sha256()
-    with path.open('rb') as stream:
+    with open(path, 'rb') as stream:
         for block in iter(lambda: stream.read(BLOCK_BYTES), b''):
             digest.update(block)
     return digest.hexdigest()
 
 
-def event_blocks(stream):
+def event_blocks(stream, newline=b'\n'):
     # 在 LF 處切批，保留原始位元組和完整 UTF-8。其餘分行符號仍由 splitlines 辨認。
-    for block in iter(lambda: stream.read(BLOCK_BYTES), b''):
-        if not block.endswith(b'\n'):
+    while True:
+        block = stream.read(BLOCK_BYTES)
+        if not block:
+            break
+        if not block.endswith(newline):
             block += stream.readline()
         yield block
 
 
+def request_events(path, name, output):
+    try:
+        stream = path.open()
+    except FileNotFoundError:
+        return
+    # 原本依序讀完整份文字、解析所有 JSON，最後才核對 session。保留這個錯誤順序。
+    first = True
+    mismatch = False
+    malformed = None
+    with stream:
+        try:
+            for block in event_blocks(stream, '\n'):
+                if malformed is not None:
+                    continue
+                try:
+                    events = [json.loads(line) for line in block.splitlines() if line.strip()]
+                except ValueError as error:
+                    malformed = error.with_traceback(None)
+                    continue
+                if not events or mismatch:
+                    continue
+                mismatch = any(not isinstance(event, dict) or event.get('session') != name
+                               for event in events)
+                if output and not mismatch:
+                    if not first:
+                        output.write(', ')
+                    output.write(json.dumps(events)[1:-1])
+                    first = False
+        except UnicodeDecodeError:
+            # 分段解碼只有區塊內的位置。錯誤路徑以同一個檔案取得完整偏移。
+            stream.seek(0)
+            stream.read()
+            raise
+    if malformed is not None:
+        raise malformed
+    if mismatch:
+        raise ValueError('session mismatch')
+
+
+def verdict_request(directory, complete, names, output):
+    from pathlib import Path
+    import shutil
+    import tempfile
+    # 沿用從舊到新的讀取順序，但請求先列本次資料。只暫存較早的 session。
+    with tempfile.SpooledTemporaryFile(max_size=BLOCK_BYTES, mode='w+', encoding='ascii') as previous:
+        for name in reversed(names):
+            if name == '!':
+                continue
+            path = directory / f'{name}.jsonl'
+            if not complete:
+                request_events(path, name, None)
+                continue
+            part = output if name == names[0] else previous
+            if part is previous and previous.tell():
+                previous.write(', ')
+            part.write('{"session": ' + json.dumps(name) + ', "events": [')
+            request_events(path, name, part)
+            receipt = json.loads(Path(f'{path}.integrity.json').read_text())
+            part.write('], "integrity": ' + json.dumps(receipt))
+            link = Path(f'{path}.chain.json')
+            if link.is_file():
+                part.write(', "link": ' + json.dumps(json.loads(link.read_text())))
+            if part is previous:
+                previous.write('}')
+        if not complete:
+            # 即使不送出部分證據，也必須讀完並驗證所有事件。
+            print(json.dumps(dict(session=names[0], events=[], integrity=None)), file=output)
+            return
+        if previous.tell():
+            output.write(', "previous": [')
+            previous.seek(0)
+            shutil.copyfileobj(previous, output, BLOCK_BYTES)
+            output.write(']')
+        output.write('}\n')
+
+
 def scan_events(path, data, invalid):
+    import hashlib
     raw = hashlib.sha256() if data.get('ended_unix_ms') is not None else None
     canonical = hashlib.sha256(b'[')
     have_events = malformed = mismatch = False
@@ -94,18 +175,39 @@ def scan_events(path, data, invalid):
     return canonical.hexdigest()
 
 
+def source_mode(path):
+    # 驗證收據時省去載入 pathlib。沿用 Path.is_file 與 exists 的錯誤判定，
+    # 僅查詢一次，避免重試時掩蓋權限或 I/O 錯誤。
+    try:
+        return os.stat(path).st_mode
+    except (FileNotFoundError, ValueError):
+        return None
+    except OSError as error:
+        import errno
+        if sys.version_info < (3, 14) and error.errno not in (errno.ENOTDIR, errno.EBADF, errno.ELOOP):
+            raise
+        return None
+
+
 def receipt(action, jsonl, identity, pids=()):
-    path = Path(str(jsonl) + ".integrity.json")
     if action == "verify":
-        data = json.loads(path.read_text())
+        with open(f"{jsonl}.integrity.json") as stream:
+            data = json.load(stream)
         if data["ended_unix_ms"] is None or data["invalid"]:
             return False
         if data.get("events_sha256") != file_sha256(jsonl):
             return False
-        return all(Path(str(jsonl) + f".{source}.stderr").is_file()
-                   and not Path(str(jsonl) + f".{source}.stderr").stat().st_size
-                   and not Path(str(jsonl) + f".{source}.stderr.pending").exists()
-                   for source in ("conntrack", "docker0"))
+        for source in ("conntrack", "docker0"):
+            stderr = f"{jsonl}.{source}.stderr"
+            if not stat.S_ISREG(source_mode(stderr) or 0) or os.stat(stderr).st_size:
+                return False
+            if source_mode(stderr + ".pending") is not None:
+                return False
+        return True
+
+    from pathlib import Path
+    jsonl = Path(jsonl)
+    path = Path(f"{jsonl}.integrity.json")
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     now = time.time_ns() // 1_000_000
     pending = False
@@ -157,8 +259,17 @@ def receipt(action, jsonl, identity, pids=()):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ['request']:
+        from pathlib import Path
+        try:
+            verdict_request(Path(sys.argv[2]), sys.argv[3] == 'true', sys.argv[4:], sys.stdout)
+            sys.stdout.flush()
+        except (OSError, ValueError) as error:
+            print('host egress evidence unreadable: ' + str(error), file=sys.stderr)
+            sys.exit(4)
+        sys.exit(0)
     try:
-        ok = receipt(sys.argv[1], Path(sys.argv[2]), sys.argv[3:5], sys.argv[5:])
+        ok = receipt(sys.argv[1], sys.argv[2], sys.argv[3:5], sys.argv[5:])
     except (OSError, ValueError, KeyError, IndexError) as error:
         print("capture integrity unavailable: " + type(error).__name__, file=sys.stderr)
         sys.exit(1)

@@ -81,8 +81,8 @@ out="$PWD/target/testpilot"
 | SQLite 全域記憶體統計在不同執行緒數下的成本 | `compare-sqlite-counters` |
 | SQLite 預設建置、唯讀游標快取釋放和交易隔離 | `probe-sqlite-memory` |
 | 403 退避期間監控連線的 CPU 取樣 | `sample-monitor-cpu` |
-| 外連收據與主機稽核 | `compare-capture-receipts`、`compare-host-ops`、`compare-host-manifest` |
-| 外連擷取、主機稽核及相關腳本回歸 | `test-capture-receipts`、`test-egress-capture`、`test-host-audit`、`test-ops-scripts` |
+| 外連收據與主機稽核 | `compare-capture-receipts`、`compare-host-verdict`、`compare-host-ops`、`compare-host-manifest` |
+| 外連擷取、主機稽核及相關腳本回歸 | `test-capture-receipts`、`test-host-verdict`、`test-egress-capture`、`test-host-audit`、`test-ops-scripts` |
 | provider 冷卻與 gate 失敗記錄 | `test-throttle-suspension`、`test-provider-throttle`、`compare-provider-states`、`compare-provider-deadlines`、`compare-gate-findings`、`compare-gate-streams` |
 | doctor、隔離證據與歷史報表 | `test-isolation`、`measure-doctor-merge`、`compare-doctor-cycle`、`compare-report-history` |
 | planner 輸出、子 claim、candidate 參照、finding | `compare-planner-outputs`、`compare-child-names`、`compare-candidate-references`、`compare-finding-order` |

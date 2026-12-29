@@ -9,7 +9,7 @@ import statistics
 from collections.abc import Callable
 
 from .build import PROBES, compile_probe, digest
-from .compare import baseline
+from .compare import baseline, paired
 from .containers import images, key
 from .process import Run, check
 
@@ -737,15 +737,11 @@ def probe_child(run: Run) -> dict:
     }
 
 
-def capture_receipts(run: Run) -> dict:
-    """只產生一次輸入，兩版都核對原始內容、完整收據與封存後改動。"""
-    before, revision = baseline(run)
-    session = "20261001000000-0001"
-    path = run.work / f"{session}.jsonl"
+def capture_events(path) -> tuple[int, str]:
+    session = path.stem
     for source in ("conntrack", "docker0"):
         path.with_suffix(f".jsonl.{source}.stderr").touch()
         path.with_suffix(f".jsonl.{source}.drained").write_bytes(b"complete\n")
-    identity = ("test", "192.0.2.1")
     # 每一筆的時間、位址和連接埠都由序號決定，不依賴外部流量或容器。
     count = 524288
     events = hashlib.sha256(b"[")
@@ -767,6 +763,16 @@ def capture_receipts(run: Run) -> dict:
                 json.dumps(event, sort_keys=True, separators=(",", ":")).encode()
             )
     events.update(b"]")
+    return count, events.hexdigest()
+
+
+def capture_receipts(run: Run) -> dict:
+    """只產生一次輸入，兩版都核對原始內容、完整收據與封存後改動。"""
+    before, revision = baseline(run)
+    session = "20261001000000-0001"
+    path = run.work / f"{session}.jsonl"
+    count, events = capture_events(path)
+    identity = ("test", "192.0.2.1")
     raw = digest(path)
     rows = []
     for version, ctx in (("baseline", before), ("candidate", run)):
@@ -779,7 +785,7 @@ def capture_receipts(run: Run) -> dict:
         expected = dict(
             started,
             events_sha256=raw,
-            events_digest=events.hexdigest(),
+            events_digest=events,
             ended_unix_ms=started["checked_unix_ms"],
         )
         check(json.loads(receipt.read_bytes()) == expected, "封存內容不同")
@@ -819,6 +825,74 @@ def capture_receipts(run: Run) -> dict:
         records=count,
         input_bytes=path.stat().st_size,
         input_sha256=raw,
-        events_digest=events.hexdigest(),
+        events_digest=events,
         **record(run, rows),
     )
+
+
+def host_verdict(run: Run) -> dict:
+    """共用一份已封存的事件，核對 Docker 接收到的完整請求和退出收據。"""
+    before, revision = baseline(run)
+    root = run.work / "host"
+    directory = root / "audit/egress"
+    directory.mkdir(parents=True)
+    path = directory / "session.jsonl"
+    count, events = capture_events(path)
+    raw = digest(path)
+    tool = run.root / "scripts/container/thala-ctl.d/capture-integrity.py"
+    identity = (path, "test", "192.0.2.1")
+    run.run("python3", "-I", "-B", tool, "start", *identity, str(os.getpid()))
+    run.run("python3", "-I", "-B", tool, "seal", *identity)
+    receipt = path.with_suffix(".jsonl.integrity.json")
+    data = json.loads(receipt.read_bytes())
+    check(
+        data["events_digest"] == events and data["events_sha256"] == raw, "封存摘要不符"
+    )
+    expected = hashlib.sha256(b'{"session": "session", "events": [')
+    with path.open("rb") as stream:
+        for n, line in enumerate(stream):
+            if n:
+                expected.update(b", ")
+            expected.update(line.rstrip(b"\n"))
+    expected.update(b'], "integrity": ' + json.dumps(data).encode() + b"}\n")
+
+    def measure(ctx: Run) -> dict:
+        sample = ctx.run(
+            "bash",
+            "-c",
+            r"""
+set -euo pipefail
+source "$1/common.sh"
+source "$1/egress-capture.sh"
+docker() {
+    [[ "$1 $2 $3 $4 $5" == "exec -i --user thala-core test" ]] || return 1
+    cat > "$THALA_HOST_ROOT/received" || return 1
+    echo ok
+    return 100
+}
+thala_ctl_egress_verdict --session session
+""",
+            "test",
+            ctx.root / "scripts/container/thala-ctl.d",
+            env={"THALA_HOST_ROOT": str(root), "THALA_CONTAINER": "test"},
+        )
+        check(
+            sample.text() == "OK 外連判定完成\nok\n"
+            and not sample.stderr.stat().st_size,
+            "退出收據不符",
+        )
+        sent = root / "received"
+        check(digest(sent) == expected.hexdigest(), "送入容器的位元組不符")
+        check(
+            digest(path) == raw and json.loads(receipt.read_bytes()) == data,
+            "改寫了證據",
+        )
+        sent.unlink()
+        return dict(
+            sample.metrics(),
+            input_bytes=path.stat().st_size,
+            records=count,
+            request_sha256=expected.hexdigest(),
+        )
+
+    return paired(run, {"baseline": revision}, measure(before), measure(run))

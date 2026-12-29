@@ -78,12 +78,12 @@ thala_ctl_egress_integrity() {
     thala_ctl_egress_state_field "${jsonl%/*}/.state" session active
   fi
   if [[ "$action" == check && ( -z "$active" || "$active" != "$(basename -- "$jsonl" .jsonl)" ) ]]; then
-    python3 "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" verify "$jsonl"
+    python3 -S "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" verify "$jsonl"
     return $?
   fi
   id="$(docker inspect --format '{{.Id}}' "$THALA_CONTAINER" 2>/dev/null)" || id=unavailable
   addr="$(thala_ctl_egress_capture_container_addr)" || addr=unavailable
-  python3 "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" "$action" "$jsonl" "$id" "$addr" "$@"
+  python3 -S "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" "$action" "$jsonl" "$id" "$addr" "$@"
 }
 
 # root 擷取行程對一般使用者 kill -0 會 EPERM；用 /proc 判斷是否還在。
@@ -964,45 +964,19 @@ PY
     [[ "$chain_session" != '!' ]] || { complete=false; continue; }
     thala_ctl_egress_capture_complete "$THALA_HOST_ROOT/audit/egress/$chain_session.jsonl" "$chain_session" || complete=false
   done
-  input="$(python3 - "$THALA_HOST_ROOT/audit/egress" "$complete" "${chain_sessions[@]}" <<'PY'
-import json, sys
-from pathlib import Path
-directory, complete, names = Path(sys.argv[1]), sys.argv[2] == 'true', sys.argv[3:]
-session = names[0]
-try:
-    def load(name):
-        path = directory / f'{name}.jsonl'
-        try:
-            text = path.read_text()
-        except FileNotFoundError:
-            text = ''
-        events = [json.loads(line) for line in text.splitlines() if line.strip()]
-        if any(not isinstance(event, dict) or event.get('session') != name for event in events):
-            raise ValueError('session mismatch')
-        part = {'session': name, 'events': events}
-        if complete:
-            part['integrity'] = json.loads(Path(str(path) + '.integrity.json').read_text())
-            link = Path(str(path) + '.chain.json')
-            if link.is_file():
-                part['link'] = json.loads(link.read_text())
-        return part
-    parts = [load(name) for name in reversed(names) if name != '!']
-    last = parts[-1]
-    # 部分事件仍留在 host 供稽核；判定端收到空集合，既有契約即記 NoHostEvidence。
-    if not complete:
-        payload = {'session': session, 'events': [], 'integrity': None}
-    else:
-        payload = {'session': session, 'events': last['events'], 'integrity': last['integrity']}
-        if 'link' in last:
-            payload['link'] = last['link']
-        if len(parts) > 1:
-            payload['previous'] = [{k: v for k, v in part.items()} for part in parts[:-1]]
-    print(json.dumps(payload))
-except (OSError, UnicodeError, ValueError) as error:
-    print('host egress evidence unreadable: ' + str(error), file=sys.stderr)
-    sys.exit(4)
-PY
-)" || thala_ctl_failed 'host 外連證據無法讀取或 JSON 格式錯誤'
+  # 讀寫分別持有從頭開始的描述元。先移除名稱才寫入，不在 Bash 變數保留全部證據。
+  # 所有 session 都通過核對後才執行 Docker，完整內容仍只經標準輸入交付。
+  local path writer failure='host 外連證據無法讀取或 JSON 格式錯誤'
+  path="$(mktemp)" || thala_ctl_failed "$failure"
+  if ! exec {input}<"$path" {writer}>"$path"; then
+    rm -f -- "$path"
+    thala_ctl_failed "$failure"
+  fi
+  rm -- "$path" || thala_ctl_failed "$failure"
+  python3 -S "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" request \
+    "$THALA_HOST_ROOT/audit/egress" "$complete" "${chain_sessions[@]}" >&"$writer" \
+    || thala_ctl_failed "$failure"
+  exec {writer}>&-
   # common.sh 的 exec helper 未開 -i；此入口只增加 stdin，沿用相同退出收據。
   out="$(docker exec -i --user thala-core "$THALA_CONTAINER" sh -c '
     if [ -f /etc/thala/daemon.json ]; then
@@ -1014,7 +988,8 @@ PY
     "$@"
     status=$?
     case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
-  ' thala-ctl thala trial egress-verdict <<<"$input" 2>&1)" || status=$?
+  ' thala-ctl thala trial egress-verdict <&"$input" {input}<&- 2>&1)" || status=$?
+  exec {input}<&-
   if (( status >= 100 && status <= 105 )); then
     status=$((status - 100))
   else

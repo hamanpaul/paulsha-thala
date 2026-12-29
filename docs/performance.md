@@ -223,6 +223,10 @@ cargo test -p thala-daemon --features test-support --test m5_egress_verdict_cli 
 
 `compare-capture-receipts` 讓兩版各自對同一份 524,288 筆的合成輸入建立收據，分別量封存和驗證耗時、峰值 RSS，核對收據內容，再確認修改一個位元組且長度相同時驗證會失敗。`test-capture-receipts` 涵蓋跨批次資料、混合換行、末筆毀損時的錯誤順序和記憶體用量。`test-egress-capture` 跑完整外連擷取腳本整合測試。
 
+主機外連判定從最早的 session 開始讀取，依序檢查讀取錯誤、JSON 和 session，核對完成後才執行 Docker。請求仍以當前 session 開頭，其餘紀錄依舊到新列於 `previous`。分批讀到完整行，單行超過批次大小時保留整行。部分證據只做檢查，仍送出空的事件清單。暫存請求在寫入前即移除檔名，透過獨立的讀取描述元交給標準輸入。暫存空間須足夠容納序列化的請求及較早的紀錄。
+
+`compare-host-verdict` 用相同的 524,288 筆已封存事件驗證兩版。以測試替身接收 Docker 標準輸入，核對每個位元組、退出收據、原始檔和封存內容。計時及峰值 RSS 涵蓋主機端的收據驗證、請求組裝與交付。容器內的判定另行量測。`test-host-verdict` 執行主機腳本整合測試，`test-capture-receipts` 另涵蓋跨 session 和換行、錯誤順序、權限及暫存空間的記憶體用量。
+
 ## 歷史 snapshot
 
 `test-snapshot-scans` 核對全部、能力及額度三組掃描，涵蓋列順序、錯誤、隔離狀態與每輪呼叫次數。用 `compare-snapshot-tick` 比較讀取三萬筆觀測並完整重播 25 輪的時間和峰值記憶體。

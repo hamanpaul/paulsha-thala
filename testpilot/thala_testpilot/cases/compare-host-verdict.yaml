@@ -1,0 +1,20 @@
+id: compare-host-verdict
+name: 比對 524288 筆已封存外連事件送入容器判定的完整請求
+tools:
+- git
+- bash
+- python3
+steps:
+- id: run
+  command:
+  - host-verdict
+  timeout: 900
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    records: 524288
+  at_least:
+    equal_fields: 4
+    elapsed_ns: 1
+    peak_rss_kib: 1

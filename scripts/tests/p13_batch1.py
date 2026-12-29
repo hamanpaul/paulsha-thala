@@ -357,6 +357,145 @@ thala_ctl_upgrade_capture_ready session && echo REOPENED
                     finally:
                         tracemalloc.stop()
 
+    def verdict(self, root, complete=True):
+        # 只替換 Docker 與收據有效性判定。使用正式鏈結讀取、輸入組裝和退出碼。
+        return subprocess.run(['bash', '-c', """
+set -euo pipefail
+source "$1/common.sh"
+source "$1/egress-capture.sh"
+THALA_HOST_ROOT="$2" THALA_CONTAINER=test
+thala_ctl_egress_capture_complete() { return "$status_fixture"; }
+docker() { cat > "$THALA_HOST_ROOT/stdin"; echo ok; return 100; }
+status_fixture="$3"
+thala_ctl_egress_verdict --session current
+""", '_', CTL, root, '0' if complete else '1'], capture_output=True, timeout=15)
+
+    def test_capture_verdict_keeps_bytes_across_blocks_and_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / 'audit/egress'
+            directory.mkdir(parents=True)
+            parts = []
+            for name in ('first', 'second', 'current'):
+                path = directory / f'{name}.jsonl'
+                row = '{"session":"bad","session":"' + name + '","sni":"分段🚲","dns_qname":null}'
+                long_row = json.dumps({'session': name, 'extra': '☃' * 40000}, ensure_ascii=False)
+                lines = (row + '\r\n') * 750 + '\u2028' + long_row + '\r\t\v' + row
+                path.write_text(lines)
+                receipt = {'session': name, 'checked': 123}
+                Path(f'{path}.integrity.json').write_text(json.dumps(receipt))
+                part = {'session': name, 'events': [json.loads(row)] * 750 + [json.loads(long_row), json.loads(row)],
+                        'integrity': receipt}
+                if parts:
+                    part['link'] = {'previous_session': parts[-1]['session'], 'source': '回滾'}
+                    Path(f'{path}.chain.json').write_text(json.dumps(part['link']))
+                parts.append(part)
+            expected = dict(parts[-1], previous=parts[:-1])
+            for complete, payload in ((True, expected),
+                                      (False, {'session': 'current', 'events': [], 'integrity': None})):
+                with self.subTest(complete=complete):
+                    result = self.verdict(root, complete)
+                    self.assertEqual((result.returncode, result.stderr), (0, b''))
+                    self.assertEqual((root / 'stdin').read_bytes(), (json.dumps(payload) + '\n').encode())
+
+    def test_capture_verdict_reports_read_then_json_then_session_errors_before_docker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / 'audit/egress'
+            directory.mkdir(parents=True)
+            path = directory / 'current.jsonl'
+            wrong = b'{"session":"other"}\n' * 4096
+            for suffix in (b'', b'{\n', b'{\n\xff', b'\xf0\x9f', b'[]\n'):
+                with self.subTest(suffix=suffix):
+                    path.write_bytes(wrong + suffix)
+                    try:
+                        events = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+                        if any(not isinstance(e, dict) or e.get('session') != 'current' for e in events):
+                            raise ValueError('session mismatch')
+                    except ValueError as error:
+                        expected = ('host egress evidence unreadable: ' + str(error) + '\n').encode()
+                    else:
+                        self.fail('應拒絕損壞的外連證據')
+                    for complete in (True, False):
+                        result = self.verdict(root, complete)
+                        self.assertEqual((result.returncode, result.stderr), (4, expected))
+                        self.assertFalse((root / 'stdin').exists())
+
+    def test_capture_verdict_missing_and_empty_previous_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / 'audit/egress'
+            directory.mkdir(parents=True)
+            for name in ('first', 'current'):
+                (directory / f'{name}.jsonl.integrity.json').write_text('{}')
+            link = {'previous_session': 'first'}
+            (directory / 'current.jsonl.chain.json').write_text(json.dumps(link))
+            (directory / 'current.jsonl').write_text('\r\n\t ')
+            result = self.verdict(root)
+            self.assertEqual((result.returncode, result.stderr), (0, b''))
+            part = {'session': 'first', 'events': [], 'integrity': {}}
+            expected = dict(part, session='current', link=link, previous=[part])
+            self.assertEqual((root / 'stdin').read_bytes(), (json.dumps(expected) + '\n').encode())
+
+    def test_capture_verdict_memory_stays_below_one_session(self):
+        import tracemalloc
+        with tempfile.TemporaryDirectory() as tmp, open(os.devnull, 'w') as sink:
+            root = Path(tmp)
+            names = ['current', 'old']
+            for name in names:
+                path = root / f'{name}.jsonl'
+                line = json.dumps({'session': name, 'value': 'x' * 512}).encode() + b'\n'
+                path.write_bytes(line * 8192)
+                Path(f'{path}.integrity.json').write_text('{}')
+            size = path.stat().st_size
+            for complete in (True, False):
+                with self.subTest(complete=complete):
+                    tracemalloc.start()
+                    try:
+                        capture.verdict_request(root, complete, names, sink)
+                        self.assertLess(tracemalloc.get_traced_memory()[1], size)
+                    finally:
+                        tracemalloc.stop()
+
+    def test_capture_verdict_pending_error_keeps_path_checks(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root:
+            path = self.fixture(root)
+            for source in ('conntrack', 'docker0'):
+                Path(f'{path}.{source}.drained').write_text('complete\n')
+            self.assertTrue(capture.receipt('seal', path, ['container', '172.17.0.2']))
+            pending = Path(f'{path}.docker0.stderr.pending')
+            real_stat = os.stat
+
+            for error in (PermissionError('pending'), OSError('pending')):
+                with self.subTest(error=type(error).__name__):
+                    calls = []
+
+                    def denied(file, *args, **kwargs):
+                        if os.fspath(file) == str(pending):
+                            calls.append(file)
+                            if len(calls) == 1:
+                                raise error
+                        return real_stat(file, *args, **kwargs)
+
+                    with patch.object(os, 'stat', denied):
+                        # 模擬只發生一次的錯誤，依執行環境的 Path.exists 核對。
+                        try:
+                            exists = pending.exists()
+                        except OSError:
+                            calls.clear()
+                            with self.assertRaises(type(error)):
+                                capture.receipt('verify', path, [])
+                        else:
+                            calls.clear()
+                            self.assertEqual(capture.receipt('verify', path, []), not exists)
+                    self.assertEqual(len(calls), 1)
+            pending.touch()
+            self.assertFalse(capture.receipt('verify', path, []))
+            pending.unlink()
+            pending.symlink_to(pending)
+            self.assertTrue(capture.receipt('verify', path, []))
+
     def test_capture_identity_change_invalidates_session(self):
         with tempfile.TemporaryDirectory() as root:
             path = self.fixture(root)

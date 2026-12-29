@@ -1,0 +1,23 @@
+id: test-host-verdict
+name: 核對外連判定只經標準輸入送出完整證據並保留失敗狀態
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_egress_verdict_scripts
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 2

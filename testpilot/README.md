@@ -108,7 +108,7 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 - `compare-report-gates` 在 504 組正常及損壞的 job、gate 資料核對附錄內容，獨立保留局部欄位的讀取錯誤。`test-report-jobs` 執行 daemon 既有的報表單元與整合測試。
 - `compare-digest-text` 核對 8,832 組摘要，分別量測讀、寫、跳脫字元與首尾錯誤。`compare-claim-definitions` 核對 spec 和 plan 直至 8 MiB，分開記錄實際經過時間、CPU 及峰值 RSS。
 - `compare-harvest-ledger` 從相同來源複製資料庫，實際收取 job，核對 claim 和 API 預留、結算鍵衝突及回滾，另量測 12 種工作量的時間與峰值 RSS。
-- `compare-dispatch-inputs` 核對 688 組帳本、預留和錯誤順序。`probe-ledger-joins` 對 13 種資料分布比較原查詢和五種候選查詢，保存執行計畫，核對九欄內容及列序。後者只在暫存資料庫測試不同 SQL。
+- `compare-dispatch-inputs` 核對 688 組帳本、預留和錯誤順序。`probe-ledger-joins` 對 15 種資料分布比較原查詢和十一種候選查詢，保存執行計畫，核對九欄內容及列序。後者只在暫存資料庫測試不同 SQL。
 - `compare-worker-history` 在兩個暫存 checkout 的同一個測試模組附加相同的量測函式，核對原檔與其他追蹤檔案，執行指定的單一測試。四種歷史長度各新增 11 次，另以 512 筆資料比較保留或移除 provider 後重讀三次的成本。檢查通知數、呼叫次數與輸入、結果、呼叫三表筆數。
 - `compare-profiles-domain` 對照目前的正式設定、只把 `thala-domain` 設為 z，以及擴大套用至 Git、CLI 等套件的結果。每一組都檢查七個執行檔，兩種工作負載各做六輪順序互換量測。
 - `compare-profiles-libraries` 比較預設、指定套件及相依套件以 z 最小化大小的設定。核對 21 個執行檔、CLI 及兩組外連輸出，記錄 36 筆時間、CPU 和峰值 RSS。

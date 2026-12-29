@@ -531,19 +531,40 @@ def ledger_joins(run: Run) -> dict:
     parts.append(selected)
     # 比較先篩選與逐列比對。小帳本避免預先掃描大量 budget。
     ledger = "JOIN budgets b ON b.budget_id = l.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api'"
-    test = "CASE WHEN (SELECT count(*) FROM budget_ledger) < 64 THEN 1 WHEN (SELECT count(*) FROM budgets) < 4 THEN 1 ELSE (SELECT count(*) FROM budget_ledger) < (SELECT count(*) FROM budgets) END"
+    # 使用相同的篩選條件，逐一量測 count(*)、到第 64 筆即停止，以及共用預先查詢的成本。
+    size = "(SELECT count(*) FROM budget_ledger)"
+    budgets = "(SELECT count(*) FROM budgets)"
+    at_least_64 = "EXISTS(SELECT 1 FROM budget_ledger LIMIT 1 OFFSET 63)"
+    matching = "(b.claim_id=?1 OR b.scope='api')"
+    join = f"JOIN budgets b ON b.budget_id=l.budget_id WHERE {matching}"
+    test = f"CASE WHEN {size} < 64 THEN 1 WHEN {budgets} < 4 THEN 1 ELSE {size} < {budgets} END"
+
+    def filter_rows(cheap):
+        return query.replace(
+            ledger, f"{join} AND ({cheap} OR l.budget_id IN ({lookup}))"
+        )
+
+    parts.append(filter_rows(test))
     parts.append(
         query.replace(
             ledger,
-            f"JOIN budgets b ON b.budget_id=l.budget_id WHERE (b.claim_id=?1 OR b.scope='api') AND ({test} OR l.budget_id IN ({lookup}))",
+            f"WHERE CASE WHEN {test} THEN EXISTS(SELECT 1 FROM budgets b WHERE b.budget_id=l.budget_id AND {matching}) ELSE l.budget_id IN ({lookup}) END",
         )
     )
-    parts.append(
-        query.replace(
-            ledger,
-            f"WHERE CASE WHEN {test} THEN EXISTS(SELECT 1 FROM budgets b WHERE b.budget_id=l.budget_id AND (b.claim_id=?1 OR b.scope='api')) ELSE l.budget_id IN ({lookup}) END",
+    parts.append(filter_rows(f"NOT {at_least_64}"))
+    for few in (f"NOT {at_least_64}", f"{size} < 64"):
+        parts.append(filter_rows(f"CASE WHEN {few} THEN 1 ELSE {size} < {budgets} END"))
+    selected_join = f"JOIN ({lookup} LIMIT -1) b ON b.budget_id=l.budget_id"
+    parts.append(query.replace(ledger, selected_join))
+    prefix, rest = query.split("UNION ALL", 1)
+    item = prefix[prefix.index("SELECT l.entry_id") :].split(ledger, 1)[0]
+    for large in (f"{size} >= 64", at_least_64):
+        parts.append(
+            f"WITH prefilter AS MATERIALIZED (SELECT ({large} AND {size} >= {budgets}) AS enabled) "
+            + prefix.replace(ledger, f"{join} AND NOT (SELECT enabled FROM prefilter)")
+            + f" UNION ALL {item} {selected_join} WHERE (SELECT enabled FROM prefilter) UNION ALL"
+            + rest
         )
-    )
     support = "\n".join(
         (
             functions((PROBES / "job_rows.rs").read_text(), "seed"),

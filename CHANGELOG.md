@@ -8,6 +8,7 @@
 
 ### Changed
 
+- TestPilot 可重複執行 claim 關閉與工作目錄清理，核對首次 gate evidence 及實際清理結果。
 - store 三個共用測試函式複製已完成 migration 的空白記憶體資料庫，每個案例仍獨立建立種子資料和 TEMP 稽核觸發器。
 - TestPilot 用 Massif 量測 512 個 job 的外連判定配置尖峰，逐一核對輸入、輸出及判定摘要。
 - TestPilot 新增週期探索整組驗證，保留單一工具停滯時的進度及錯誤紀錄期限。

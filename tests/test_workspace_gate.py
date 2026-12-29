@@ -36,6 +36,16 @@ def test_each_workspace_target_is_selected_once():
     assert gate.groups([artifact("new", "example"), *targets], []) == [[]]
 
 
+def test_long_targets_get_their_own_batch_even_when_also_in_plan():
+    names = ["lifecycle", "other", "wp7_r11_rulings", "wp12b_r6_rulings", "wp14d_r4_scripts"]
+    batches = gate.groups([artifact(name) for name in names], ["wp7_r11_rulings"])
+    assert batches[2] == ["--test", "wp7_r11_rulings"]
+    assert sorted(batches[2:-1]) == sorted(["--test", name] for name in names)
+    assert gate.groups([artifact("other")], []) == [
+        ["--lib"], ["--bins"], ["--test", "other"], ["--doc"]
+    ]
+
+
 def test_parallel_batches_respect_cpu_affinity_and_limit(monkeypatch):
     monkeypatch.setattr(gate.sys, "platform", "linux")
     for cpus, batches in [(1, 1), (3, 1), (4, 2), (10, 6), (20, 12), (200, 12)]:

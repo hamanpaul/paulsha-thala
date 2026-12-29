@@ -1,0 +1,22 @@
+id: measure-workspace-cpu
+name: 量測完整測試 gate 每個測試執行檔的 CPU、實際時間及記憶體
+tools:
+- bash
+- cargo
+- python3
+- rustc
+- /usr/bin/env
+steps:
+- id: run
+  command:
+  - workspace-cpu
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    gates: 1
+    timed: 1
+    passed: 1

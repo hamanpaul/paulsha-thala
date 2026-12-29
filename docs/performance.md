@@ -27,6 +27,8 @@ unset THALA_TEST_SKIP_WALL_CLOCK THALA_TESTPILOT_TARGET
 
 測試建置省略 DWARF 和符號表，開啟 SQLite、rusqlite、serde_json、store 與 domain 的編譯最佳化。測試斷言、溢位檢查、案例數及逾時條件維持原設定。若要在測試失敗時查看帶函式名稱與行號的堆疊，可用 `CARGO_PROFILE_TEST_STRIP=none CARGO_PROFILE_TEST_DEBUG=2 RUST_BACKTRACE=1 cargo test` 重新建置。
 
+用 `measure-workspace-cpu` 逐一記錄完整測試中各執行檔的耗時、CPU 與記憶體。多個 gate 同時壓測時，可分開用 `test-jpv8`、`test-core-restart` 和 `test-install-lock-writers` 核對派工 p99、快速重啟告警和鎖的持有者，再重跑完整測試。
+
 `test-workspace-inventory` 保存候選版的完整測試與忽略清單。用 [TestPilot 核對預設忽略的測試](../testpilot/README.md#核對預設忽略的測試) 連結 root、來賓和容器的額外執行紀錄。缺項和失敗均會讓核對失敗。
 
 若要找出 daemon 函式庫內較久的測試，另跑 [TestPilot](../testpilot/README.md) 的 `measure-daemon-intervals`。它會將測試改成單執行緒逐一完成，時間不併入完整測試的並行測量。

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from bisect import bisect_left
@@ -130,11 +131,70 @@ def daemon_lib(run: Run, mode: str = "all") -> dict:
     )
 
 
+def test_gate(run: Run, env=None) -> Sample:
+    result = run.run("bash", "scripts/gates.sh", ".", "test", merge=True, env=env)
+    check("ALL_GATES_OK" in result.text().splitlines(), "測試 gate 未回報完成")
+    return result
+
+
 def inventory(run: Run) -> tuple[dict[str, Counter], dict]:
-    result = run.run("bash", "scripts/gates.sh", ".", "test", merge=True)
-    data = result.text()
-    check("ALL_GATES_OK" in data.splitlines(), "測試 gate 未回報完成")
-    return inventory_result(run, result)
+    return inventory_result(run, test_gate(run))
+
+
+def executable_costs(log: str, timings: str) -> list[dict]:
+    expected = Counter(Path(path).name for _, path, doc, _ in reports(log) if not doc)
+    records = []
+    for line in timings.splitlines():
+        parts = line.split("|", 5)
+        check(len(parts) == 6 and parts[4] == "0", "測試計時缺漏或程序失敗")
+        wall, user, system = map(float, parts[:3])
+        peak = int(parts[3])
+        check(
+            all(math.isfinite(v) and v >= 0 for v in (wall, user, system, peak)),
+            "測試計時或記憶體數值無效",
+        )
+        records.append(
+            {
+                "executable": Path(parts[5]).name,
+                "elapsed_s": wall,
+                "user_s": user,
+                "system_s": system,
+                "cpu_s": round(user + system, 2),
+                "peak_kib": peak,
+            }
+        )
+    check(
+        bool(expected) and Counter(r["executable"] for r in records) == expected,
+        "執行檔計時與 Cargo 清單不符",
+    )
+    return sorted(records, key=lambda r: (-r["cpu_s"], r["executable"]))
+
+
+def workspace_cpu(run: Run) -> dict:
+    host = re.search(
+        r"^host: ([a-zA-Z0-9_-]+)$", run.run("rustc", "-vV").text(), re.MULTILINE
+    )
+    check(host is not None, "找不到 rustc 主機平台")
+    runner = "CARGO_TARGET_" + host[1].upper().replace("-", "_") + "_RUNNER"
+    check(runner not in run.env, "計時需要直接執行本機測試")
+    path = run.work / "workspace.time"
+    # Cargo 只為測試執行檔套用 runner。路徑使用獨立暫存目錄，容許輸出路徑含空白。
+    # 文件測試仍須通過 gate 和清單檢查。任何目標失敗也保留已完成的計時。
+    # 測試會另建暫存專案檢查 Cargo 失敗傳播。先清除外層 runner，避免帶進子測試。
+    try:
+        result = test_gate(
+            run,
+            {
+                runner: f"/usr/bin/env -u {runner} /usr/bin/time -a -q -o {path} -f %e|%U|%S|%M|%x|%C"
+            },
+        )
+    finally:
+        if path.is_file():
+            (run.out / "executables.time").write_bytes(path.read_bytes())
+    _, metrics = inventory_result(run, result)
+    rows = executable_costs(result.text(), path.read_text())
+    (run.out / "executables.json").write_text(json.dumps(rows, indent=2) + "\n")
+    return dict(metrics, timed=len(rows), highest_cpu=rows[:20])
 
 
 def inventory_result(run: Run, result: Sample) -> tuple[dict[str, Counter], dict]:

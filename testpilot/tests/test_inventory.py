@@ -14,9 +14,11 @@ from thala_testpilot.compare import BASE, baseline, paired
 from thala_testpilot.inventory import (
     compare_inventory,
     daemon_lib,
+    executable_costs,
     observed_intervals,
     reports,
     summary,
+    workspace_cpu,
 )
 from thala_testpilot.process import CheckFailed, Run, Sample
 
@@ -178,6 +180,65 @@ class BaselineTests(unittest.TestCase):
             self.assertRaises(CheckFailed),
         ):
             baseline(run)
+
+    def test_workspace_cpu_tracks_each_harness_and_excludes_docs(self):
+        def entry(exe):
+            return (
+                f"     Running tests/case.rs (target/debug/deps/{exe})\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s\n"
+            )
+
+        a = "case-1122334455667788"
+        b = "case-8877665544332211"
+        data = (
+            entry(a)
+            + entry(b)
+            + entry(a)
+            + "   Doc-tests crate\n"
+            + "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        )
+        once = f"0.05|0.02|0.01|1560|0|/tmp/fake dir/{a}\n"
+        longest = f"0.04|0.01|0.03|840|0|/tmp/work/{b}\n"
+        result = executable_costs(data, once * 2 + longest)
+        self.assertEqual([row["executable"] for row in result], [b, a, a])
+        self.assertEqual([row["cpu_s"] for row in result], [0.04, 0.03, 0.03])
+        self.assertEqual(result[1]["peak_kib"], 1560)
+        for bad in [
+            "",
+            once + longest,
+            once * 3,
+            once * 2 + longest * 2,
+            once * 2 + longest.replace("|0|", "|1|"),
+            once * 2 + longest.replace("0.04", "nan"),
+            "truncated",
+        ]:
+            with self.subTest(log=bad), self.assertRaises(CheckFailed):
+                executable_costs(data, bad)
+
+    def test_workspace_cpu_keeps_partial_timings_on_gate_failure(self):
+        run = Mock(work=self.path, out=self.path / "test results", env={})
+        run.out.mkdir()
+        run.run.return_value.text.return_value = "host: aarch64-unknown-linux-gnu\n"
+        key = "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER"
+
+        def fail(ctx, env):
+            self.assertIs(ctx, run)
+            self.assertTrue(
+                env[key].startswith(f"/usr/bin/env -u {key} /usr/bin/time ")
+            )
+            (ctx.work / "workspace.time").write_text("0.11|0.01|0.01|0|101|failure\n")
+            raise CheckFailed("gate failed")
+
+        with (
+            patch("thala_testpilot.inventory.test_gate", side_effect=fail),
+            self.assertRaisesRegex(CheckFailed, "gate failed"),
+        ):
+            workspace_cpu(run)
+        self.assertIn("|101|", (run.out / "executables.time").read_text())
+        self.assertFalse((run.out / "executables.json").exists())
+        run.env[key] = "existing"
+        with self.assertRaisesRegex(CheckFailed, "本機測試"):
+            workspace_cpu(run)
 
     def test_nested_summary(self):
         output = self.path / "out.log"

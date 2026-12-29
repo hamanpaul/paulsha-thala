@@ -161,6 +161,7 @@ def _compile_probe(run: Run, name: str, support: str, symbols: bool) -> Path:
         args.extend(("-p", "thala-daemon", "--features", "rustix/time"))
     if name in {
         "authorizer",
+        "egress_cache",
         "transactions",
         "dispatch",
         "dispatch_inputs",

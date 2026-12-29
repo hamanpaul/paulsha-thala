@@ -37,6 +37,7 @@ out="$PWD/target/testpilot"
 | Linux 派送延遲與暫存目錄 | `measure-jpv8-phases`、`measure-jpv8-io`、`measure-jpv8-tmpfs`、`test-workspace-tmpfs` |
 | 安裝時其他程序反覆變更檔案鎖，持鎖者須持續可見（Linux） | `test-install-lock-churn` |
 | 唯讀連線開啟、首次讀取、獨占鎖和損壞檔案 | `probe-readonly-open` |
+| 外連歷史讀完後的 SQLite schema 記憶體、唯讀限制和維護鎖 | `probe-egress-cache` |
 | 安裝時舊環境仍在寫入的程序、鎖與服務 | `test-install-lock-writers` |
 | claim 關閉、首次 gate evidence 和工作目錄清理 | `test-cleanup-flow` |
 | K6 收取中斷與重啟，核對交易與工作目錄 | `test-harvest-recovery` |

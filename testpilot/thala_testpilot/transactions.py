@@ -263,6 +263,19 @@ def statement_cache(run: Run) -> dict:
 CAPACITIES = ("default", "0", "16", "17", "32", "48")
 
 
+def egress_cache(run: Run) -> dict:
+    daemon = run.root / "crates/thala-daemon/src"
+    source = (daemon / "cli_m5/egress.rs").read_text()
+    helpers = [
+        functions((PROBES / "connection_memory.rs").read_text(), "used"),
+        functions((daemon / "cli.rs").read_text(), "current_schema_range"),
+        functions(source, "release_read_cache"),
+    ]
+    tool = compile_probe(run, "egress_cache", support="\n".join(helpers))
+    sample = run.run(tool, run.work / "state.db")
+    return {**sample.metrics(), **json.loads(sample.text())}
+
+
 def dispatch_tool(run: Run):
     source = (run.root / "crates/thala-store/tests/common/m3.rs").read_text()
     used = functions((PROBES / "connection_memory.rs").read_text(), "used")

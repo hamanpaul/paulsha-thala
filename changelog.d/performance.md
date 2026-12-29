@@ -1,5 +1,6 @@
 ### Changed
 
+- TestPilot 新增 sample-monitor-cpu，從 403 退避測試分析監控執行緒的 CPU 樣本，沿用原有 p95 上限。
 - 報表重用同一連線的查詢，分批釋放已分配的介入紀錄，保留欄位錯誤次序和交易可見範圍。
 - TestPilot 新增 probe-process-scope，核對 procfs 和目前 PID，記錄可見程序數與可用 CPU，供安裝演練和完整測試對照。
 - Linux 工作區測試將獨立 release 批次的預設並行上限調到 6 條執行緒，仍遵循可用 CPU 和呼叫端的執行緒設定。

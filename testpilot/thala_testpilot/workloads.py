@@ -30,7 +30,7 @@ from .files import files, forge_log, installer_locks, skill_directory, tracked_p
 from .footprint import evidence_heap, memory
 from .gate_findings import gate_findings, gate_streams
 from .inventory import daemon_lib, inventory, summary, workspace_cpu
-from .measure import egress, measure, snapshot
+from .measure import egress, measure, sample_cpu, save_cpu_symbols, snapshot
 from .models import model_queries
 from .monitor import (
     connection_memory,
@@ -368,6 +368,30 @@ def forge_timing(run: Run, *args: str) -> dict:
     return {**summary(sample), **parse(sample.text())}
 
 
+def monitor_cpu(run: Run, *args: str) -> dict:
+    # 取樣版保留符號，不列入正式計時。先建置，避免 perf 記錄整套工具鏈。
+    env = {"CARGO_PROFILE_TEST_STRIP": "none", "THALA_TEST_FORGE_TIMINGS": "1"}
+    run.run("cargo", "test", "--no-run", *args[: args.index("--")], env=env)
+    # Linux comm 只保留 thala-monitor-connection 的前 15 個位元組。
+    sample, symbols = sample_cpu(
+        run,
+        "cargo",
+        "test",
+        *args,
+        comm="thala-monitor-c",
+        env=env,
+        merge=True,
+        require_success=False,
+    )
+    count = save_cpu_symbols(run, symbols)
+    check(sample.exit_code == 0, "取樣時 403 退避測試未通過")
+    return {
+        **summary(sample),
+        **forge_phases(sample.text()),
+        "samples": count,
+    }
+
+
 def regressions(run: Run, script: str, *options: str) -> dict:
     check(
         re.fullmatch(r"(scripts|docker)/tests/[\w.-]+\.py", script) is not None,
@@ -493,6 +517,7 @@ actions = {
     "process-scope": process_scope,
     "fixture-cleanup": fixture_cleanup,
     "forge-timing": forge_timing,
+    "monitor-cpu": monitor_cpu,
     "installer-probes": installer_probes,
     "regressions": regressions,
 }

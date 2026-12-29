@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .build import compile_probe, digest, executable, release
-from .process import Run, check
+from .process import Run, Sample, check
 
 
 def example(run: Run) -> Path:
@@ -186,51 +186,67 @@ def cpu_symbols(lines) -> Counter:
     return symbols
 
 
+def sample_cpu(
+    run: Run, *command, comm: str | None = None, **options
+) -> tuple[Sample, Counter]:
+    trace = run.work / "cpu.data"
+    sample = run.run(
+        "perf",
+        "record",
+        "-q",
+        "-B",
+        "-N",
+        "-e",
+        "cpu-clock:u",
+        "-F",
+        "1999",
+        "-o",
+        trace,
+        "--",
+        *command,
+        **options,
+    )
+    selected = ("--comms", comm) if comm else ()
+    events = run.run(
+        "perf",
+        "script",
+        "--show-lost-events",
+        *selected,
+        "-F",
+        "ip,sym",
+        "-i",
+        trace,
+    )
+    with events.stdout.open(errors="replace") as lines:
+        symbols = cpu_symbols(lines)
+    trace.unlink()
+    return sample, symbols
+
+
+def save_cpu_symbols(run: Run, symbols: Counter) -> int:
+    check(any("sqlite3" in name for name in symbols), "找不到 SQLite 的 CPU 樣本")
+    (run.out / "symbols.json").write_text(
+        json.dumps(symbols.most_common(), indent=2) + "\n"
+    )
+    return symbols.total()
+
+
 def sample_facts(run: Run, tool: Path, db: Path, count: str) -> dict:
     # 每輪新開一條連線，僅對候選版讀取程序取樣。保留符號的建置不列入正式計時。
     symbols = Counter()
     outputs = set()
     checks = 0
-    trace = run.work / "facts.data"
     for _ in range(5):
-        sample = run.run(
-            "perf",
-            "record",
-            "-q",
-            "-B",
-            "-N",
-            "-e",
-            "cpu-clock:u",
-            "-F",
-            "1999",
-            "-o",
-            trace,
-            "--",
-            tool,
-            "tick",
-            db,
-            count,
-        )
+        sample, observed = sample_cpu(run, tool, "tick", db, count)
         outputs.add(digest(sample.stdout))
         checks += len(sample.text().splitlines())
-        events = run.run(
-            "perf",
-            "script",
-            "--show-lost-events",
-            "-F",
-            "ip,sym",
-            "-i",
-            trace,
-        )
-        with events.stdout.open(errors="replace") as lines:
-            symbols.update(cpu_symbols(lines))
-        trace.unlink()
-    check(any("sqlite3" in name for name in symbols), "找不到 SQLite 的 CPU 樣本")
+        symbols.update(observed)
     check(len(outputs) == 1, "重複載入的 snapshot 結果不同")
-    (run.out / "symbols.json").write_text(
-        json.dumps(symbols.most_common(), indent=2) + "\n"
-    )
-    return {"checks": checks, "sha256": outputs.pop(), "samples": symbols.total()}
+    return {
+        "checks": checks,
+        "sha256": outputs.pop(),
+        "samples": save_cpu_symbols(run, symbols),
+    }
 
 
 def tick_tool(run: Run) -> Path:

@@ -1,0 +1,29 @@
+id: test-daemon-seeds
+name: 核對 drain、plan 審查和隔離暫停測試的獨立資料庫
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - 'cli_m4::drain::tests::'
+  - 'core_loop::m5_plan_review_tests::'
+  - 'uid_lease::tests::m5_iso12_'
+  - 'unlaunched_incident::local_tick_preserves_scene_and_syncs_suspension'
+  - 'unlaunched_incident::local_tick_without_leases_closes_incident_suspension'
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 50

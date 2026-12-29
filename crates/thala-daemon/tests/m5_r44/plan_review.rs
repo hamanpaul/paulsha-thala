@@ -123,7 +123,7 @@ fn fixture_with(
         terminal_exit: Some(0),
     });
     facts.jobs.push(job);
-    let connection = thala_store::connection::open_path(&repo.dir.path().join("r44.db")).unwrap();
+    let connection = crate::migrated_store::open(&repo.dir.path().join("r44.db"));
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let config = super::tests::m4_fixture_config(&repo, &facts);
     (repo, connection, facts, plan, config)

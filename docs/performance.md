@@ -29,6 +29,8 @@ unset THALA_TEST_SKIP_WALL_CLOCK THALA_TESTPILOT_TARGET
 
 `test-workspace-inventory` 保存候選版的完整測試與忽略清單。用 [TestPilot 核對預設忽略的測試](../testpilot/README.md#核對預設忽略的測試) 連結 root、來賓和容器的額外執行紀錄。缺項和失敗均會讓核對失敗。
 
+若要找出 daemon 函式庫內較久的測試，另跑 [TestPilot](../testpilot/README.md) 的 `measure-daemon-intervals`。它會將測試改成單執行緒逐一完成，時間不併入完整測試的並行測量。
+
 若要比較預設併發，先執行 `unset RUST_TEST_THREADS`，兩個版本都沿用此環境。
 
 測試 gate 的子行程會遮蔽群組與其他使用者的寫入權限，保留呼叫端更嚴格的 umask。直接執行 Cargo 時，沿用上述的 `umask 022`，讓暫存目錄符合權限案例的前提。

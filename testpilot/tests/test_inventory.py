@@ -10,7 +10,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from thala_testpilot.compare import BASE, baseline, paired
-from thala_testpilot.inventory import compare_inventory, reports, summary
+from thala_testpilot.inventory import (
+    compare_inventory,
+    observed_intervals,
+    reports,
+    summary,
+)
 from thala_testpilot.process import CheckFailed, Run, Sample
 
 
@@ -27,6 +32,44 @@ def commit_state(run):
         "-m",
         "test",
     )
+
+
+class IntervalTests(unittest.TestCase):
+    def test_uses_complete_lines_and_excludes_ignored(self):
+        header = b"prefix\nrunning 4 tests\n"
+        first = header + b"test foo ... ok\n"
+        skip = first + b"test skip ... ignored, root only\n"
+        full = skip + "test x::乙 ... ok\ntest x::丙 ... ok\n".encode()
+        samples = [
+            (len(header), 9),
+            (len(first) - 1, 14),
+            (len(first), 17),
+            (len(skip), 19),
+            (len(full), 23),
+        ]
+        self.assertEqual(
+            observed_intervals(full, samples), [["foo", 8], ["x::乙", 4], ["x::丙", 0]]
+        )
+
+    def test_child_summaries_stay_in_the_parent_interval(self):
+        head = b"running 1 test\ntest parent ... \n"
+        child = b"running 1 test\ntest helper ... ok\ntest result: ok. 1 passed\n"
+        body = head + child * 2
+        self.assertEqual(
+            observed_intervals(
+                body + b"ok\n", [(len(head), 1), (len(body), 9), (len(body) + 3, 13)]
+            ),
+            [["parent", 12]],
+        )
+
+    def test_missing_or_truncated_output_is_not_a_valid_timing(self):
+        for data, available in [
+            (b"test foo ... ok\n", 100),
+            (b"running 2 tests\ntest foo ... ok\n", 100),
+            (b"running 1 test\ntest foo ... ok\n", 16),
+        ]:
+            with self.subTest(data=data), self.assertRaises(CheckFailed):
+                observed_intervals(data, [(available, 1)])
 
 
 class BaselineTests(unittest.TestCase):

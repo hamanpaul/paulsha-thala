@@ -103,6 +103,10 @@ class Run:
         self.out.mkdir(parents=True, exist_ok=True)
         self.samples = []
 
+    @property
+    def next_stdout(self) -> Path:
+        return self.out / f"{len(self.samples) + 1:03}.out"
+
     def run(
         self,
         *args: str | Path,
@@ -114,8 +118,8 @@ class Run:
         limit: float | None = None,
         observe=None,
     ) -> Sample:
-        name = f"{len(self.samples) + 1:03}"
-        stdout = self.out / f"{name}.out"
+        stdout = self.next_stdout
+        name = stdout.stem
         stderr = self.out / f"{name}.err"
         timing = self.out / f"{name}.time"
         command = [str(a) for a in args]

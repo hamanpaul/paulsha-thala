@@ -3126,7 +3126,7 @@ fn validate_plan_for_adoption_tx(
         .optional()?;
     let skill_digest = skill_digest
         .ok_or_else(|| StoreError::InvalidData("plan adoption 缺少 skill_list snapshot".into()))?;
-    let skill_digest: Digest = serde_json::from_str(&format!("\"{skill_digest}\""))?;
+    let skill_digest: Digest = crate::facts::decode_quoted(&skill_digest)?;
     let skills = crate::facts::load_skill_list_by_digest(tx, &skill_digest)?.ok_or_else(|| {
         StoreError::InvalidData("plan adoption skill_list snapshot 不存在".into())
     })?;
@@ -5174,8 +5174,7 @@ fn begin_launch_with_uid_pool_tx(
     if ready_reselect_reason_tx(tx, &claim, job)?.is_some() {
         return Ok(false);
     }
-    let persona: thala_domain::persona::Persona =
-        serde_json::from_str(&format!("\"{persona_text}\""))?;
+    let persona: thala_domain::persona::Persona = crate::facts::decode_quoted(&persona_text)?;
     let local_gate = thala_domain::authorization::AgentModel { harness, model }.is_local_gate();
     let pool_kind = thala_domain::job::uid_pool_for(persona, local_gate);
     let pool_tag = enum_tag(&pool_kind)?;

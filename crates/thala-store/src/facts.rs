@@ -75,7 +75,7 @@ fn decode<T: DeserializeOwned>(source: &str) -> Result<T, StoreError> {
 }
 
 // 沿用 SQL 欄位原有的引號與 JSON 跳脫規則。常見列舉值和 64 字元摘要不用配置暫存字串。
-fn decode_quoted<T: DeserializeOwned>(source: &str) -> Result<T, StoreError> {
+pub(crate) fn decode_quoted<T: DeserializeOwned>(source: &str) -> Result<T, StoreError> {
     if source.len() > 64 {
         return decode(&format!("\"{source}\""));
     }
@@ -3909,7 +3909,7 @@ pub fn load_uid_leases(
             };
             Ok(thala_domain::job::UidLeaseRecord {
                 id: thala_domain::job::UidLeaseId(id),
-                pool: serde_json::from_str(&format!("\"{pool}\""))?,
+                pool: decode_quoted(&pool)?,
                 uid: u32::try_from(uid)
                     .map_err(|_| StoreError::InvalidData("UID lease uid 超出 u32".into()))?,
                 gid: u32::try_from(gid)
@@ -3971,9 +3971,9 @@ pub fn load_credential_grants(
                         job: JobId::from(job_id),
                         attempt,
                     },
-                    harness: serde_json::from_str(&format!("\"{harness}\""))?,
+                    harness: decode_quoted(&harness)?,
                     files: serde_json::from_str(&files)?,
-                    state: serde_json::from_str(&format!("\"{state}\""))?,
+                    state: decode_quoted(&state)?,
                     refreshed_in_attempt: refreshed
                         .map(|value| match value {
                             0 => Ok(false),
@@ -4031,7 +4031,7 @@ pub fn load_refresh_freshness(
     rows.into_iter()
         .map(|(kind, last_ok, last_error)| {
             Ok(thala_domain::release::RefreshFreshnessRecord {
-                kind: serde_json::from_str(&format!("\"{kind}\""))?,
+                kind: decode_quoted(&kind)?,
                 last_ok_unix: last_ok
                     .map(|value| {
                         u64::try_from(value).map_err(|_| {
@@ -4405,7 +4405,7 @@ pub fn load_merge_intent(
             planned_commit: CommitId::from(commit),
             planned_tree: TreeId::from(tree),
             expected_old: CommitId::from(old),
-            strategy: serde_json::from_str(&format!("\"{strategy}\""))?,
+            strategy: decode_quoted(&strategy)?,
             created_seq: Seq(u64::try_from(created)
                 .map_err(|_| StoreError::InvalidData("merge intent sequence 為負值".into()))?),
         })
@@ -4581,7 +4581,7 @@ pub fn load_forge_refresh_requests(
         .map(|(key, reason, claim, requested)| {
             Ok(thala_domain::forge::ForgeRefreshIntent {
                 key: thala_domain::forge::ForgeObjectKey(key),
-                reason: serde_json::from_str(&format!("\"{reason}\""))?,
+                reason: decode_quoted(&reason)?,
                 claim: claim.map(ClaimId::from),
                 requested_seq: Seq(u64::try_from(requested).map_err(|_| {
                     StoreError::InvalidData("forge request sequence 為負值".into())

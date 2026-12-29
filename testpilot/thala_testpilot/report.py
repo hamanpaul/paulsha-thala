@@ -19,6 +19,7 @@ from .process import CheckFailed, Run, check
 # 欄位名稱、顯示單位、原始值除數與目標倍率。
 FIELDS = {
     "elapsed_ns": ("全程秒數", 10**9, 100),
+    "first_ns": ("首次讀取秒數", 10**9, 100),
     "ns": ("整批操作秒數", 10**9, 100),
     "cpu_ns": ("CPU 秒數", 10**9, 100),
     "cpu_per_record_ns": ("每筆 CPU 奈秒", 1, 100),

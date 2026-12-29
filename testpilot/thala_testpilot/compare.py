@@ -16,7 +16,7 @@ from .build import digest
 from .inventory import compare_inventory
 from .measure import egress, measure, snapshot
 from .process import Run, check
-from .release import inspect_bins
+from .release import compare_symbols, inspect_bins
 
 BASE = "c3e5bb0b1bef2f79de677d3847c54babdca30ef8"
 
@@ -103,6 +103,8 @@ def compare(run: Run, kind: str, *args: str) -> dict:
     use_example = kind in {"measure", "egress"}
     before, revision = baseline(run, isolated=kind == "inventory", example=use_example)
     meta = {"baseline": revision}
+    if kind == "symbols":
+        return {**meta, **compare_symbols(run, before, *args)}
     if kind == "inventory":
         return {**meta, **compare_inventory(run, before)}
     if use_example:

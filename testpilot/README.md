@@ -261,6 +261,7 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 | `compare-ledger-store` | 39 組帳本輸出與錯誤，再以 4 至 120 萬列交錯量測載入、取代與啟動。每次操作都還原同一份資料庫。 |
 | `compare-shadow-export` | 沿用 `m5_shadow` 的測試資料建立流程，逐一比對三種資料量的邊界序號、標準輸出與錯誤輸出。最大的資料庫有 4,096 筆大型輸入，需要約 1 GiB 暫存空間。 |
 | `measure-mappings` | 逐一跑空白程式、CLI 建置資訊與說明、tick 說明、兩組外連及 tick。每組三輪，`mappings.json` 分開保留 GNU time 的峰值 RSS 與每 4 毫秒從 Linux smaps 取得的最大樣本。短命令可能來不及取樣。 |
+| `compare-symbols-native`、`compare-symbols-x86-64` | 以相同平台和符號設定獨立建置基準與候選。`changes.json` 為每支執行檔的位元組增減與符號名稱，依絕對差異排序。 |
 | `measure-symbols` | 另建保留符號的七個執行檔，以 GNU nm 分組，將同名不同 JSON reader 的符號記在 `*.pairs`。同名不保證機器碼相同，正式大小以 `compare-release-native` 為準。 |
 
 ## 領域規則

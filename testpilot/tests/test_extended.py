@@ -22,6 +22,22 @@ class ExtendedTests(unittest.TestCase):
                 ("thala", "--config", "unused", "trial", *path, "--help"), commands
             )
 
+    def test_symbol_changes_keep_additions_removals_and_stable_order(self):
+        from thala_testpilot.process import CheckFailed
+        from thala_testpilot.release import symbol_changes
+
+        before = {"thala": {"gone": 12, "same": 9, "smaller": 7, "larger": 4}}
+        after = {"thala": {"new": 15, "same": 9, "smaller": 4, "larger": 7}}
+        self.assertEqual(
+            symbol_changes(before, after),
+            {"thala": [[15, "new"], [-12, "gone"], [3, "larger"], [-3, "smaller"]]},
+        )
+        self.assertEqual(symbol_changes(before, before), {"thala": []})
+        with self.assertRaises(CheckFailed):
+            symbol_changes(before, {"wrong": {}})
+        with self.assertRaises(CheckFailed):
+            symbol_changes({}, {})
+
     def test_elf_loader_keeps_symbol_versions_per_library(self):
         from thala_testpilot.process import CheckFailed
         from thala_testpilot.profiles import loader_info

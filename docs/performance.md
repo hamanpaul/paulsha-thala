@@ -111,6 +111,8 @@ cargo test -p thala-daemon --features test-support --bin thala-fake-gh --test gi
 
 ## 執行檔
 
+用 `compare-symbols-native` 和 `compare-symbols-x86-64` 核對兩次建置的 ELF 符號。程式和唯讀資料依位址去重後再加總同名項目。保留符號的建置可能改變最佳化與對齊，符號合計僅供定位。正式檔案的大小和各區段仍以 `compare-release-native` 和 `compare-release-x86-64` 為準。
+
 透過 `compare-loader` 同時檢查二進位檔大小和 ELF 載入需求。各組的 `loader_changes` 列出與預設建置不同的檔案，`loaders.json` 可用來判讀是否新增依賴或版本要求。測試用的連結選項只套用於該次建置。
 
 正式建置對 `thala-domain` 與 `clap_builder` 採 `opt-level = "z"`。其他 Rust 套件沿用 `s`，SQLite 維持等級 2。`compare-profiles-domain` 核對三種組合的 CLI 與外連判定，分別記錄 CPU、峰值 RSS 和大小。

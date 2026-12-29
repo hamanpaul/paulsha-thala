@@ -1,0 +1,17 @@
+id: compare-symbols-native
+name: 對照 native 七個執行檔的程式與唯讀資料符號
+tools:
+- cargo
+- nm
+steps:
+- id: run
+  command:
+  - compare
+  - symbols
+  - native
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    files: 7
+    arch: native

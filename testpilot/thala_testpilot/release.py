@@ -207,13 +207,14 @@ def bundle(run: Run, *args: str) -> dict:
     }
 
 
-def symbol_sizes(run: Run) -> dict:
+def symbol_sizes(run: Run, *, target: str | None = None, sizes=None) -> dict:
     from collections import Counter, defaultdict
 
     # 用另一份 target 保留 Rust 函式名稱。不可將這份額外建置當成正式檔案大小。
     binaries = release(
         run,
         *BINS,
+        target=target,
         env={
             "CARGO_TARGET_DIR": str(run.target / "testpilot-symbols"),
             "CARGO_PROFILE_RELEASE_STRIP": "none",
@@ -229,6 +230,8 @@ def symbol_sizes(run: Run) -> dict:
         )
         seen = set()
         sums = Counter()
+        if sizes is not None:
+            sizes[name] = Counter()
         split = defaultdict(dict)
         with listing.stdout.open(errors="replace") as stream:
             for line in stream:
@@ -246,6 +249,9 @@ def symbol_sizes(run: Run) -> dict:
                 size = int(length)
                 sums["all"] += size
                 shared[symbol][name] = size
+                if sizes is not None:
+                    # 同名但位址不同的本機符號都佔空間。別名已由 seen 排除。
+                    sizes[name][symbol] += size
                 readers = set(pattern.findall(symbol))
                 for key in readers:
                     sums[key] += size
@@ -282,4 +288,41 @@ def symbol_sizes(run: Run) -> dict:
         "files": len(binaries),
         "unique_symbols": len(shared),
         "pair_bytes": sum(item["pair_bytes"] for item in results.values()),
+    }
+
+
+def symbol_changes(before: dict, after: dict) -> dict:
+    check(bool(before) and before.keys() == after.keys(), "兩版 ELF 執行檔集合不同")
+    changes = {}
+    for name, a in before.items():
+        b = after[name]
+        keys = a.keys() | b.keys()
+        changes[name] = sorted(
+            ([delta, key] for key in keys if (delta := b.get(key, 0) - a.get(key, 0))),
+            key=lambda row: (-abs(row[0]), row[1]),
+        )
+        check(
+            sum(delta for delta, _ in changes[name])
+            == sum(b.values()) - sum(a.values()),
+            "符號差異總數不符",
+        )
+    return changes
+
+
+def compare_symbols(run: Run, before: Run, arch: str) -> dict:
+    check(arch in {"native", "x86_64-unknown-linux-gnu"}, "不支援的符號比較平台")
+    target = None if arch == "native" else arch
+    a, b = {}, {}
+    symbol_sizes(before, target=target, sizes=a)
+    symbol_sizes(run, target=target, sizes=b)
+    changes = symbol_changes(a, b)
+    (run.out / "changes.json").write_text(
+        json.dumps(changes, ensure_ascii=False) + "\n"
+    )
+    return {
+        "files": len(changes),
+        "arch": arch,
+        "delta_bytes": {
+            n: sum(size for size, _ in items) for n, items in changes.items()
+        },
     }

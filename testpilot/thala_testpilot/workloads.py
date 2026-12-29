@@ -24,7 +24,7 @@ from .doctor import doctor_cycle, doctor_output, history
 from .domain import daemon_pair, domain, next_steps, order_pair, snapshot_encoding
 from .evidence import evidence
 from .files import files, forge_log, installer_locks, skill_directory
-from .footprint import memory
+from .footprint import evidence_heap, memory
 from .gate_findings import gate_findings, gate_streams
 from .inventory import daemon_lib, inventory, summary, workspace_cpu
 from .measure import egress, measure, snapshot
@@ -197,6 +197,7 @@ actions = {
     "job-results": result_rows,
     "harness-dependencies": harness_dependencies,
     "mappings": memory,
+    "evidence-heap": evidence_heap,
     "shadow": shadow,
     "shadow-commit": shadow_commit,
     "worker-history": worker_history,

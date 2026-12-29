@@ -1,0 +1,17 @@
+id: measure-egress-heap
+name: 核對 512 個 job 的外連判定並以 Massif 記錄配置尖峰
+tools:
+- cargo
+- valgrind
+steps:
+- id: run
+  command:
+  - evidence-heap
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    verdicts: 513
+  at_least:
+    heap_bytes: 1

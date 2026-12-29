@@ -22,6 +22,26 @@ class ExtendedTests(unittest.TestCase):
                 ("thala", "--config", "unused", "trial", *path, "--help"), commands
             )
 
+    def test_massif_peak_requires_one_complete_snapshot(self):
+        from thala_testpilot.footprint import peak_heap
+        from thala_testpilot.process import CheckFailed
+
+        peak = "snapshot=0\nmem_heap_B=2017\nmem_heap_extra_B=0\nheap_tree=peak\n"
+        later = "snapshot=1\nmem_heap_B=32\nmem_heap_extra_B=8\nheap_tree=empty\n"
+        self.assertEqual(
+            peak_heap(peak + later), {"heap_bytes": 2017, "heap_extra_bytes": 0}
+        )
+        for invalid in (
+            later,
+            peak + peak,
+            peak.replace("2017", "-3"),
+            peak.replace("mem_heap_extra_B=0\n", "") + later,
+            peak + "mem_heap_B=3\n",
+            peak.replace("2017", "0"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(CheckFailed):
+                peak_heap(invalid)
+
     def test_snapshot_cpu_counts_symbols_across_addresses_and_rejects_bad_events(self):
         from thala_testpilot.measure import cpu_symbols
         from thala_testpilot.process import CheckFailed

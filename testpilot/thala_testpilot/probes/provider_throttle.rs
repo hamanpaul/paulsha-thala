@@ -41,18 +41,9 @@ fn main() {
         if round % 3 == 0 {
             successes.sort_unstable();
         }
-        let subset = events
-            .iter()
-            .filter(|e| e.provider == kind)
-            .cloned()
-            .collect::<Vec<_>>();
-        let a = original::derive_throttle_state(&subset, &successes, now, &envelope);
-        let b = candidate::derive_throttle_state(
-            events.iter().filter(|e| e.provider == kind),
-            &successes,
-            now,
-            &envelope,
-        );
+        let subset = || events.iter().filter(|e| e.provider == kind);
+        let a = original::derive(subset(), &successes, now, &envelope);
+        let b = candidate::derive(subset(), &successes, now, &envelope);
         assert_eq!(a, b, "{round}");
     }
     println!("65536");
@@ -93,20 +84,9 @@ fn main() {
                 for _ in 0..loops {
                     let it = black_box(&events).iter().filter(|e| e.provider == kind);
                     let result = if variant == 0 {
-                        let subset = it.cloned().collect::<Vec<_>>();
-                        original::derive_throttle_state(
-                            &subset,
-                            black_box(&successes),
-                            500000,
-                            &envelope,
-                        )
+                        original::derive(it, black_box(&successes), 500000, &envelope)
                     } else {
-                        candidate::derive_throttle_state(
-                            it,
-                            black_box(&successes),
-                            500000,
-                            &envelope,
-                        )
+                        candidate::derive(it, black_box(&successes), 500000, &envelope)
                     };
                     assert_eq!(result, *value.get_or_insert(result));
                 }

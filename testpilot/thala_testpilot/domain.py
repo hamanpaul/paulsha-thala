@@ -107,14 +107,19 @@ def probe(run: Run, name: str, code: str, *, clock: str) -> dict:
     }
 
 
+def throttle_functions(src: str) -> str:
+    names = "throttle_observed_by derive_throttle_state"
+    if "fn derive_sorted_throttle_state(" in src:
+        names += " derive_sorted_throttle_state"
+    return names
+
+
 def daemon_support(run: Run, name: str, ref: bool) -> str:
     root = run.root / "crates/thala-daemon/src"
     if name == "provider_throttle":
         src = (root / "harvest/throttle.rs").read_text()
         attrs = ["const THROTTLE_CLOCK_SKEW_SECS"]
-        names = "throttle_observed_by derive_throttle_state"
-        if not ref:
-            names += " derive_sorted_throttle_state"
+        names = throttle_functions(src)
     else:
         src = (root / "trial_sampler.rs").read_text()
         attrs = [
@@ -131,6 +136,17 @@ def daemon_support(run: Run, name: str, ref: bool) -> str:
     defs = functions(src, names).replace(
         "\nfn join_connection_names(", "\npub(super) fn join_connection_names("
     )
+    if name == "provider_throttle":
+        # 兩端都能是已支援迭代器的版本，只有接受切片的舊介面才需複製。
+        if "events_for_provider: &[ProviderThrottleRecord]" in defs:
+            adapter = functions(
+                (PROBES / "provider_states.rs").read_text(), "derive_from_slice"
+            )
+            defs += "\npub(crate) " + adapter.replace(
+                "fn derive_from_slice", "fn derive"
+            )
+        else:
+            defs += "\npub(crate) use derive_throttle_state as derive;"
     module = "original" if ref else "candidate"
     return (
         "mod " + module + " {\nuse super::*;\n" + "\n".join(lines) + "\n" + defs + "\n}"

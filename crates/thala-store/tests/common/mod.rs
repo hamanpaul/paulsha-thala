@@ -2,13 +2,13 @@
 //!
 //! `BASE_SEED` 建立：spec-1、wf-1、claim-1、claim-2、job-1（attempt 1）、budget b-1、
 //! 未採納的 git candidate cand-1（builder origin）、evidence ev-1（未採納）。
-//! 每個測試以 `open_in_memory()` 取得全新資料庫，不共享狀態。
+//! 每個測試在獨立的空白資料庫執行完整種子 SQL，只重用 migration 已完成的空白 main。
 
 #![allow(dead_code)]
 
 use rusqlite::ffi::ErrorCode;
 use rusqlite::Connection;
-use thala_store::connection::open_in_memory;
+use thala_store::connection::open_fixture_in_memory;
 
 pub mod m3;
 
@@ -44,7 +44,7 @@ INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_k
 
 /// 全新 in-memory 資料庫，已套用連線契約與 migration，並灌入 `BASE_SEED`。
 pub fn seeded() -> Connection {
-    let conn = open_in_memory().expect("open_in_memory");
+    let conn = open_fixture_in_memory().expect("open_fixture_in_memory");
     conn.execute_batch(BASE_SEED).expect("base seed");
     conn
 }

@@ -276,6 +276,42 @@ fn invalid(id: &str, error: StoreError) -> StoreError {
     StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}"))
 }
 
+// id 和內容在同一次查詢讀取。內容的分頁無法讀取時，SQLite 不會指出是哪一筆，
+// Core 便無從隔離。此時只讀全部 id，再依序逐筆核對，回報第一筆無效的 snapshot。
+// 逐筆重讀都成功代表錯誤已消失，沿用原本的錯誤，不隔離有效資料。
+fn locate_unreadable(connection: &Connection, kind: &str, error: rusqlite::Error) -> StoreError {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, SystemIoFailure};
+    if !matches!(
+        error.sqlite_error_code(),
+        Some(DatabaseCorrupt | SystemIoFailure)
+    ) {
+        return error.into();
+    }
+    let ids = connection
+        .prepare(
+            "SELECT s.snapshot_id FROM snapshots s
+             WHERE s.kind = ?1 AND NOT EXISTS (
+               SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+             )
+             ORDER BY s.observed_seq, s.snapshot_id",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([kind], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        });
+    let ids = match ids {
+        Ok(ids) => ids,
+        Err(error) => return error.into(),
+    };
+    for id in ids {
+        if let Err(error) = load_snapshot(connection, &SnapshotId::from(id.clone())) {
+            return invalid(&id, error);
+        }
+    }
+    error.into()
+}
+
 // 一批只複製一段連續的 UTF-8，避免為每列的三個字串配置記憶體。
 #[derive(Default)]
 struct Batch {
@@ -479,7 +515,10 @@ fn visit(
         let mut count = 0usize;
         let mut limit = 0;
         let mut previous = None;
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| locate_unreadable(connection, name, error))?
+        {
             if !by_id {
                 let Ok(seq) = row.get::<_, i64>(1) else {
                     return Ok(false);
@@ -504,7 +543,8 @@ fn visit(
                 limit = thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(7));
             }
             // 長歷史沿索引單向讀取。唯讀連線可交還已用完的頁面，保留仍在用的游標、
-            // 交易和呼叫端的快取設定。不在開檔時提早讀取資料庫。
+            // 交易和呼叫端的快取設定。不在開檔時提早讀取資料庫。隨附的 SQLite 由同一行程的
+            // 連線共用頁面配額，其他連線閒置的頁面也會一併釋放，之後須重新讀取。
             if count % DIRECT_ROWS == 0
                 && connection.is_readonly(rusqlite::MAIN_DB).unwrap_or(false)
             {

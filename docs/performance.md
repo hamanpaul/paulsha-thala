@@ -4,7 +4,7 @@
 
 ## TestPilot
 
-[案例與執行方式](../testpilot/README.md) 使用 TestPilot Core 1.0.0 的 SDK 2.0。每個案例都會記下這次使用的 git 版本和來源樹。執行檔、資料準備、被量測的操作各有獨立紀錄。要重現測試時間，選 `gate-test`，GitHub 403 的期限採下述測試時鐘，其餘逾時仍使用原本設定。要比較執行時間與記憶體，可先選 `measure-egress-dense`、`measure-egress-evidence` 和 `measure-snapshot-tick`。
+[案例與執行方式](../testpilot/README.md) 使用 TestPilot Core 1.0.0 的 SDK 2.0。每個案例都會記下這次使用的 git 版本和來源樹。執行檔、資料準備、被量測的操作各有獨立紀錄。要重現測試時間，選 `gate-test`，GitHub 403 退避、R105-F6 寫鎖、C9、替換安裝、關機確認與 RC 外連判定的期限採下述測試時鐘，其餘逾時仍使用原本設定。要比較執行時間與記憶體，可先選 `measure-egress-dense`、`measure-egress-evidence` 和 `measure-snapshot-tick`。
 
 要從 TestPilot 原始紀錄產生統計，見[產生效能報告](../testpilot/README.md#產生效能報告)。使用已安裝的 plugin，輸入同一候選版、同一基準和同一份 wheel 的結果。各工作量獨立判定，失敗輪次一併列出。測試欄同時列出包含建置的全程時間，以及 Rust 測試框架回報耗時最長的目標。
 
@@ -122,7 +122,7 @@ Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時�
 
 檢查 JPV8 的 SQLite 同步與寫入鎖延遲時，使用 [TestPilot 派送延遲與暫存目錄](../testpilot/README.md#派送延遲與暫存目錄) 的三個診斷案例。追蹤和 tmpfs 的數字與一般磁碟的測試分開列示。
 
-`github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 只在 test-support 的這個 daemon 內推進 GitHub 時間。時鐘檔案路徑只由 daemon 入口讀取，不傳給其他 job。每段 403 都要由 worker 呼叫模擬 gh，從回應完成時間算出 60、120、240 秒的期限，並自行寫入 SQLite。測試在每段到期前一秒等到 worker 確實判定退避，核對沒有新增呼叫或計費。前兩段推到到期當秒，要求各發生一次重試。第一段跨過整點。監控的 100 次查詢和 p95、三個 claim 的進度、job 和等候逾時仍在真實時間下驗證。
+`github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 只在 test-support 的這個 daemon 內推進 GitHub 時間。時鐘檔案路徑只由 daemon 入口讀取，不傳給其他 job。每段 403 都要由 worker 呼叫模擬 gh，從回應完成時間算出 60、120、240 秒的期限，並自行寫入 SQLite。測試在每段到期前一秒等到 worker 確實判定退避，核對沒有新增呼叫或計費。前兩段推到到期當秒，要求各發生一次重試。第一段跨過整點。監控的 100 次查詢和 p95、三個 claim 的進度、job 和等候逾時仍在真實時間下驗證。2026-12-29 的 owner 裁決允許在維持測試目的的前提下縮短這 180 秒等待。
 
 `measure-github-refresh` 執行完整的 github_refresh 測試，依測試名稱分開核對 403、429 和無效回應的 26 個階段，各自以同一個 daemon 的基準判定 p95。保留 X8 的 3,000 次獨立請求。
 

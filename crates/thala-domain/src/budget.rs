@@ -272,7 +272,10 @@ pub fn ledger_apply_in_order<E>(
     let mut totals = (0, 0);
     let mut pending = true;
     let mut related = Vec::new();
+    let mut last = Seq(0);
     read(&mut |entry| {
+        debug_assert!(last <= entry.seq, "帳本須依序號遞增讀取");
+        last = entry.seq;
         if pending && entry.seq > next.seq {
             totals = apply_amount(totals, next);
             pending = false;
@@ -390,6 +393,7 @@ impl<'a> SettlementLedgerFacts<'a> {
 pub struct ReservationLedgerFacts<'a> {
     estimate: &'a LedgerEntry,
     previous: Option<LedgerEntry>,
+    last: Seq,
     totals: (u64, u64),
     // 僅在扣減與新預留可能因飽和加減而無法交換順序時，記錄序號、扣減前餘額和扣減量。
     debits: Vec<(Seq, u64, u64)>,
@@ -400,6 +404,7 @@ impl<'a> ReservationLedgerFacts<'a> {
         Self {
             estimate,
             previous: None,
+            last: Seq(0),
             totals: (0, 0),
             debits: Vec::new(),
         }
@@ -419,6 +424,8 @@ impl<'a> ReservationLedgerFacts<'a> {
     }
 
     fn record(&mut self, entry: LedgerEntryRef<'_>) -> bool {
+        debug_assert!(self.last <= entry.seq, "帳本須依序號遞增讀取");
+        self.last = entry.seq;
         let same_budget = entry.budget == self.estimate.budget.as_ref();
         if same_budget {
             let before = self.totals.0;

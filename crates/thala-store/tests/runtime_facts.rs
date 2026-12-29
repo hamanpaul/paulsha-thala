@@ -1526,6 +1526,93 @@ fn verified_runtime_reads_follow_the_transaction_and_recheck_corruption() {
 }
 
 #[test]
+fn unreadable_overflow_page_names_the_snapshot_until_isolated() {
+    use thala_store::connection::{open_path, StoreError};
+    use thala_store::write::insert_snapshot;
+
+    // 內容跨多個溢位頁。切斷中間那筆的頁鏈後，SQLite 換列時就會失敗，沒有欄位可讀。
+    let capability = |at: u64, fill: &str| {
+        let discovered = DiscoveryRecord {
+            harness: HarnessKind::Codex,
+            unavailable_reason: None,
+            cli_present: true,
+            version: Some(fill.repeat(50_000)),
+            available_models: Vec::new(),
+            login: LoginState::Unknown,
+            quota_readable: false,
+            skill_support: SkillSupport::Unknown,
+            signals: BTreeSet::new(),
+            observed_unix: at,
+            login_failure_valid_until_unix: None,
+        };
+        let body = SnapshotBody::AgentCapability {
+            available: Vec::new(),
+            discovered: vec![discovered],
+        };
+        Snapshot::new(SnapshotKind::AgentCapability, Seq(at), body).unwrap()
+    };
+    let rows = [
+        capability(700, "a"),
+        capability(701, "b"),
+        capability(702, "c"),
+    ];
+    // 前一筆內容錯誤時，後面的壞頁不能蓋掉它。兩筆須依序回報並隔離。
+    for first_bad in [1, 0] {
+        let (seed, facts, _) = seeded_m3(2);
+        if first_bad == 0 {
+            seed.execute(
+                "INSERT INTO snapshots(snapshot_id,kind,observed_seq,freshness_class,body_json,body_digest)
+                 VALUES (?1,'agent_capability',700,'resource_race',?2,'invalid')",
+                [rows[0].id.as_ref(), &serde_json::to_string(&rows[0].body).unwrap()],
+            )
+            .unwrap();
+        } else {
+            insert_snapshot(&seed, &rows[0]).unwrap();
+        }
+        for row in &rows[1..] {
+            insert_snapshot(&seed, row).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        seed.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let page: usize = seed
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        // 溢位頁的前 4 個位元組是下一頁的頁碼，其餘都是內容。
+        let overflow = bytes
+            .chunks(page)
+            .enumerate()
+            .filter(|(_, chunk)| chunk[4..].iter().all(|byte| *byte == b'b'))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        assert!(overflow.len() > 2);
+        bytes[overflow[1] * page..][..4].fill(0);
+        std::fs::write(&path, bytes).unwrap();
+
+        let db = open_path(&path).unwrap();
+        let load = || load_claim_facts_with_runtime(&db, &facts.claim.id, "runtime", 800);
+        let observations = || thala_store::facts::load_runtime_agent_observations(&db);
+        for row in &rows[first_bad..2] {
+            for error in [load().unwrap_err(), observations().unwrap_err()] {
+                let prefix = format!("snapshot {} 無法載入：", row.id.as_ref());
+                assert!(
+                    matches!(&error, StoreError::InvalidData(message) if message.starts_with(&prefix)),
+                    "{error}"
+                );
+            }
+            isolate_snapshot(&db, &row.id, "fixture").unwrap();
+        }
+        assert_eq!(load().unwrap().snapshots[&rows[2].kind], rows[2]);
+        assert_eq!(
+            observations().unwrap().0[0].version,
+            Some("c".repeat(50_000))
+        );
+    }
+}
+
+#[test]
 fn verified_readers_keep_each_transaction_and_authorizer_separate() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use thala_store::connection::{open_path, open_read_only};

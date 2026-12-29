@@ -98,13 +98,17 @@ def main(cargo):
         env = os.environ.copy()
         limit = limits.get(tuple(batch), 3)
         env.setdefault("RUST_TEST_THREADS", str(min(workers, limit)))
-        # 各批完成時整段印出，避免不同測試的錯誤訊息交錯。
+        # 各批完成時整段印出，避免不同測試的錯誤訊息交錯。逾時中斷時，只有開始
+        # 而沒有結束的就是未完成的批次。
+        name = " ".join(batch)
+        print(f"開始 {name}", file=sys.stderr, flush=True)
         with tempfile.TemporaryFile() as log:
             status = subprocess.call([*cargo, *batch, *harness], env=env, stdout=log, stderr=subprocess.STDOUT)
             log.seek(0)
             with output:
                 shutil.copyfileobj(log, sys.stdout.buffer)
                 sys.stdout.buffer.flush()
+                print(f"結束 {name}，結束碼 {status}", file=sys.stderr, flush=True)
             return status
 
     with ThreadPoolExecutor(max_workers=workers) as pool:

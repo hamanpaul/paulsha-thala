@@ -85,6 +85,8 @@ def request_events(path, name, output):
 
 
 def verdict_request(directory, complete, names, output):
+    if not names:
+        raise ValueError('no capture session')
     from pathlib import Path
     import shutil
     import tempfile

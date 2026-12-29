@@ -437,6 +437,15 @@ thala_ctl_egress_verdict --session current
             expected = dict(part, session='current', link=link, previous=[part])
             self.assertEqual((root / 'stdin').read_bytes(), (json.dumps(expected) + '\n').encode())
 
+    def test_capture_verdict_rejects_an_empty_session_list(self):
+        import sys
+        with tempfile.TemporaryDirectory() as root:
+            for complete in ('true', 'false'):
+                result = subprocess.run([sys.executable, '-S', CTL / 'capture-integrity.py', 'request', root, complete],
+                                        capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (4, b'', b'host egress evidence unreadable: no capture session\n'))
+
     def test_capture_verdict_memory_stays_below_one_session(self):
         import tracemalloc
         with tempfile.TemporaryDirectory() as tmp, open(os.devnull, 'w') as sink:

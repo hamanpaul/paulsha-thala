@@ -62,7 +62,7 @@ Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時�
 
 檢查 JPV8 的 SQLite 同步與寫入鎖延遲時，使用 [TestPilot 派送延遲與暫存目錄](../testpilot/README.md#派送延遲與暫存目錄) 的三個診斷案例。追蹤和 tmpfs 的數字與一般磁碟的測試分開列示。
 
-`github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 只在 test-support 的這個 daemon 內推進 GitHub 時間。每段 403 都要由 worker 呼叫模擬 gh，從回應完成時間算出 60、120、240 秒的期限，並自行寫入 SQLite。測試在每段到期前一秒等到 worker 確實判定退避，核對沒有新增呼叫或計費。前兩段推到到期當秒，要求各發生一次重試。第一段跨過整點。監控的 100 次查詢和 p95、三個 claim 的進度、job 和等候逾時仍在真實時間下驗證。
+`github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 只在 test-support 的這個 daemon 內推進 GitHub 時間。時鐘檔案路徑只由 daemon 入口讀取，不傳給其他 job。每段 403 都要由 worker 呼叫模擬 gh，從回應完成時間算出 60、120、240 秒的期限，並自行寫入 SQLite。測試在每段到期前一秒等到 worker 確實判定退避，核對沒有新增呼叫或計費。前兩段推到到期當秒，要求各發生一次重試。第一段跨過整點。監控的 100 次查詢和 p95、三個 claim 的進度、job 和等候逾時仍在真實時間下驗證。
 
 TestPilot 的 `test-github-backoff` 執行整組。用 `test-github-backoff-deadline` 單獨重跑 403，或以 `test-github-backoff-wall` 在同一候選版實等 60 秒和 120 秒，兩組結果分開記錄。
 

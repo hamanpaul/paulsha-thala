@@ -158,6 +158,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     #[cfg(feature = "test-support")]
+    if let Some(path) = std::env::var_os("THALA_TEST_FORGE_CLOCK") {
+        thala_daemon::github::set_test_forge_clock(PathBuf::from(path));
+    }
+    #[cfg(feature = "test-support")]
     if let Err(error) = arm_pause_from_environment() {
         eprintln!("daemon error: {error}");
         return ExitCode::FAILURE;

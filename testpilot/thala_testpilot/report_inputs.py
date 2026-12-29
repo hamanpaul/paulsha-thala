@@ -148,6 +148,21 @@ def support(ctx: Run, name: str):
             + body
             + "}"
         )
+    if name == "harvest_ledger":
+        tests = ctx.root / "crates/thala-store/tests"
+        wp3 = (tests / "wp3_store_api.rs").read_text()
+        shared = (tests / "common/m3.rs").read_text()
+        imports = wp3.split("fn launched_record(", 1)[0].replace("mod common;", "")
+        return "\n".join(
+            (
+                "#[allow(dead_code)] mod common {pub mod m3 {",
+                shared,
+                "}}",
+                imports,
+                functions(wp3, "launched_record pi_dispatch_record api_budget"),
+                (PROBES / "cpu.rs").read_text(),
+            )
+        )
     if name == "dispatch_inputs":
         m3 = (ctx.root / "crates/thala-store/tests/common/m3.rs").read_text()
         return (
@@ -321,6 +336,23 @@ def report_inputs(run: Run, name: str) -> dict:
             ctx.run(tool, "seed", path, str(n), str(width))
             for seq in [0, n] if n in (65536, 2048) else [0]:
                 sizes.append((f"{key}-{seq}", ("read", path, str(seq), str(repeat))))
+    elif name == "harvest_ledger":
+        checks = 24
+        sizes = []
+        _, ctx, tool = tools[0]
+        for mode in ("claim", "api"):
+            for n, kind in [
+                (0, "balanced"),
+                (16, "balanced"),
+                (4096, "ties"),
+                (16384, "balanced"),
+                (131072, "pending"),
+                (131072, "balanced"),
+            ]:
+                key = f"{mode}-{n}-{kind}"
+                path = run.work / (key + ".sqlite")
+                ctx.run(tool, "seed", path, mode, str(n), kind)
+                sizes.append((key, ("read", path, mode)))
     elif name == "dispatch_inputs":
         checks = (48 + 72) * 3 + 72 + 128 * 2
         sizes = (
@@ -486,6 +518,7 @@ def report_inputs(run: Run, name: str) -> dict:
                         "digest_text",
                         "report_gates",
                         "claim_definitions",
+                        "harvest_ledger",
                         "dispatch_inputs",
                         "runtime_history",
                     )

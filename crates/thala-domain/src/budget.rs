@@ -243,6 +243,88 @@ pub fn ledger_apply_in_order<E>(
     Ok(validate_transition(budget, &related, next).and_then(|()| check_limit(budget, totals)))
 }
 
+/// 收取時逐筆驗證同一筆預留的 Usage、Settle 及 Release。只保留轉移、重複結算
+/// 所需的原列。其餘會影響此 budget 的分錄只記序號、種類與金額。
+pub struct SettlementLedgerFacts<'a> {
+    budget: &'a BudgetId,
+    reservation: &'a ReservationId,
+    keys: [Option<&'a SettlementKey>; 2],
+    related: Vec<LedgerEntry>,
+    amounts: Vec<(Seq, LedgerKind, Units)>,
+}
+
+impl<'a> SettlementLedgerFacts<'a> {
+    pub fn new(
+        budget: &'a BudgetId,
+        reservation: &'a ReservationId,
+        keys: [Option<&'a SettlementKey>; 2],
+    ) -> Self {
+        Self {
+            budget,
+            reservation,
+            keys,
+            related: Vec::new(),
+            amounts: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, entry: LedgerEntry) {
+        if entry.budget == *self.budget
+            && !matches!(
+                entry.kind,
+                LedgerKind::Estimate | LedgerKind::Bind | LedgerKind::Usage
+            )
+        {
+            let amount = (entry.seq, entry.kind, entry.amount);
+            // 同序號依原順序套用。新寫入的序號即使比現存列小，仍須依序做飽和加減。
+            if self.amounts.last().is_some_and(|a| a.0 > entry.seq) {
+                let at = self.amounts.partition_point(|a| a.0 <= entry.seq);
+                self.amounts.insert(at, amount);
+            } else {
+                self.amounts.push(amount);
+            }
+        }
+        if entry.reservation == *self.reservation
+            || entry
+                .settlement_key
+                .as_ref()
+                .is_some_and(|key| self.keys.contains(&Some(key)))
+        {
+            self.related.push(entry);
+        }
+    }
+
+    /// 沿用輸入順序，其他預留的重複結算鍵不參與最後一筆的判定。
+    pub fn last(&self) -> Option<&LedgerEntry> {
+        self.related
+            .iter()
+            .rev()
+            .find(|entry| entry.reservation == *self.reservation)
+    }
+
+    pub fn check(&self, budget: &Budget, next: &LedgerEntry) -> Result<(), LedgerError> {
+        if budget.id != *self.budget {
+            return Err(LedgerError::BudgetMismatch);
+        }
+        if next.reservation != *self.reservation
+            || next
+                .settlement_key
+                .as_ref()
+                .is_some_and(|key| !self.keys.contains(&Some(key)))
+        {
+            return Err(LedgerError::InvalidTransition);
+        }
+        validate_transition(budget, &self.related, next)?;
+        let at = self.amounts.partition_point(|a| a.0 <= next.seq);
+        let add = |totals, &(_, kind, amount): &(Seq, LedgerKind, Units)| {
+            apply_units(totals, kind, amount)
+        };
+        let before = self.amounts[..at].iter().fold((0, 0), add);
+        let after = apply_amount(before, next);
+        check_limit(budget, self.amounts[at..].iter().fold(after, add))
+    }
+}
+
 /// 派工新增 Estimate 和 Reserve 前依序核對帳本。實際入帳的序號在讀完後才分配。
 /// 既有 reservation 的轉移仍由 ledger_apply_in_order 核對。
 pub struct ReservationLedgerFacts<'a> {
@@ -458,17 +540,19 @@ pub fn balance(budget: &Budget, history: &[LedgerEntry]) -> Balance {
     balance_for_entries(budget, history, None, |_| true)
 }
 
-fn apply_amount((reserved, settled): (u64, u64), entry: &LedgerEntry) -> (u64, u64) {
-    match entry.kind {
-        LedgerKind::Reserve | LedgerKind::Hold => {
-            (reserved.saturating_add(entry.amount.0), settled)
-        }
+fn apply_amount(totals: (u64, u64), entry: &LedgerEntry) -> (u64, u64) {
+    apply_units(totals, entry.kind, entry.amount)
+}
+
+fn apply_units((reserved, settled): (u64, u64), kind: LedgerKind, amount: Units) -> (u64, u64) {
+    match kind {
+        LedgerKind::Reserve | LedgerKind::Hold => (reserved.saturating_add(amount.0), settled),
         LedgerKind::Settle | LedgerKind::HoldSettle => (
-            reserved.saturating_sub(entry.amount.0),
-            settled.saturating_add(entry.amount.0),
+            reserved.saturating_sub(amount.0),
+            settled.saturating_add(amount.0),
         ),
         LedgerKind::Release | LedgerKind::HoldRelease => {
-            (reserved.saturating_sub(entry.amount.0), settled)
+            (reserved.saturating_sub(amount.0), settled)
         }
         LedgerKind::Estimate | LedgerKind::Bind | LedgerKind::Usage => (reserved, settled),
     }
@@ -1111,6 +1195,83 @@ mod tests {
                 LedgerError::BudgetMismatch
             };
             assert_eq!(ledger.check_estimate(&claim_budget(1)), Err(error));
+        }
+    }
+
+    #[test]
+    fn settlement_facts_match_full_ledger_across_reordered_and_saturated_balances() {
+        use LedgerKind::*;
+        let key = SettlementKey::new("terminal");
+        let bad_key = SettlementKey::new("other-key");
+        let reservation = ReservationId("reservation".into());
+        for seed in 0u64..4096 {
+            let amount = [0, 1, 5, 19, u64::MAX][seed as usize % 5];
+            let budget = claim_budget([0, 6, 40, u64::MAX][(seed / 5) as usize % 4]);
+            let mut rows = vec![
+                entry(0, Estimate, 5, None, None),
+                entry(1, Reserve, 5, None, None),
+                entry(2, Bind, 0, Some(job()), None),
+            ];
+            let mut n = seed.wrapping_mul(6364136223846793005);
+            for _ in 0..15 {
+                n = n.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let kind = [
+                    Estimate,
+                    Reserve,
+                    Bind,
+                    Usage,
+                    Settle,
+                    Release,
+                    Hold,
+                    HoldSettle,
+                    HoldRelease,
+                ][(n >> 28) as usize % 9];
+                rows.push(entry_for(
+                    n >> 60,
+                    if n % 7 == 0 { "foreign" } else { "budget" },
+                    if n % 31 == 0 { "reservation" } else { "other" },
+                    kind,
+                    [0, 1, 5, u64::MAX][(n >> 49) as usize % 4],
+                    None,
+                    match n % 97 {
+                        0 => Some(key.clone()),
+                        1 => Some(bad_key.clone()),
+                        _ => None,
+                    },
+                ));
+            }
+            let mut facts =
+                SettlementLedgerFacts::new(&budget.id, &reservation, [Some(&key), Some(&bad_key)]);
+            for row in &rows {
+                facts.push(row.clone());
+            }
+            for next in [
+                entry(2, Usage, amount, Some(job()), None),
+                entry(seed % 13, Settle, amount, Some(job()), Some(key.clone())),
+                entry(
+                    seed % 11,
+                    Release,
+                    5u64.saturating_sub(amount),
+                    None,
+                    (seed % 29 == 0).then(|| bad_key.clone()),
+                ),
+            ] {
+                assert_eq!(
+                    facts.last(),
+                    rows.iter().rev().find(|e| e.reservation == reservation)
+                );
+                let expected = ledger_apply(&budget, &rows, &next);
+                assert_eq!(
+                    facts.check(&budget, &next),
+                    expected,
+                    "{seed} {:?}",
+                    next.kind
+                );
+                if expected.is_ok() {
+                    facts.push(next.clone());
+                    rows.push(next);
+                }
+            }
         }
     }
 

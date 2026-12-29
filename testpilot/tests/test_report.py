@@ -410,6 +410,32 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(CheckFailed):
             list(sample_pairs("compare-merge-queue", rows, m))
 
+    def test_snapshot_start_pairs_use_the_same_cores(self):
+        rows = [
+            {"workload": mode, "version": v, "round": i, "ns": 10, "cpus": cpus}
+            for mode, cpus in (("single", [2]), ("parallel", [2, 5]))
+            for i in range(1, 10)
+            for v in ("baseline", "candidate")
+        ]
+        metrics = {
+            "samples": 36,
+            "workloads": 2,
+            "ratios": {"single": 1, "parallel": 1},
+            "cpus": [2, 5],
+        }
+
+        def results():
+            return list(sample_pairs("compare-snapshot-starts", rows, metrics))
+
+        self.assertEqual(len(results()), 18)
+        rows[-1]["cpus"] = [2, 6]
+        with self.assertRaises(CheckFailed):
+            results()
+        del rows[-2:]
+        metrics["samples"] = 34
+        with self.assertRaises(CheckFailed):
+            results()
+
     def test_first_snapshot_read_is_separate_from_replays(self):
         rows = [
             {"workload": "ro", "version": v, "round": 1, "ns": 10, "first_ns": n}

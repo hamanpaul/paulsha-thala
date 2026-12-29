@@ -1,5 +1,6 @@
 ### Changed
 
+- 新增獨立程序的 snapshot 讀取對照，分開記錄單核與平行讀取的時間和記憶體。
 - TestPilot 以 `compare-egress-frequent-pinned` 交錯比較事件密集時的外連判定，驗證每輪的處理器、配對及判定摘要。
 - 同一份讀取交易內依原有索引核對額度及探索觀測。序號相同或無法確認順序時維持完整排序。TestPilot 報告分列首次讀取與重讀時間。
 - 部分 UID 租約及 M5 store 測試使用獨立的空白資料庫副本，保留完整遷移與歷史斷言。TestPilot 以 `test-lease-fixtures` 核對兩組共 214 項測試。

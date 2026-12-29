@@ -109,6 +109,15 @@ def sample_pairs(case, samples, metrics):
             set(rows) == {(m, i, None) for m in pinned for i in (1, 2, 3)},
             "同核量測輪次不符",
         )
+    starts = case == "compare-snapshot-starts"
+    if starts:
+        cpus = metrics["cpus"]
+        check(
+            len(set(cpus)) == len(cpus) > 1
+            and set(rows)
+            == {(m, i, None) for m in ("single", "parallel") for i in range(1, 10)},
+            "snapshot 程序對照的核心或輪次不符",
+        )
     versions = {"baseline", "candidate"}
     doctor = case in ("compare-doctor-cycle", "compare-doctor-witness")
     if doctor:
@@ -116,6 +125,9 @@ def sample_pairs(case, samples, metrics):
     for (mode, index, _), group in rows.items():
         check(group.keys() == versions, "基準與候選版沒有配對")
         a, b = group["baseline"], group["candidate"]
+        if starts:
+            expected = cpus[:1] if mode == "single" else cpus
+            check(a["cpus"] == b["cpus"] == expected, "snapshot 處理器不符")
         if pinned:
             check(
                 a["cpu"] == b["cpu"] == metrics["cpus"][index - 1], "同一輪的處理器不符"

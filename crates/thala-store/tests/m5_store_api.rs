@@ -7205,6 +7205,88 @@ fn throttle_fence_retries_after_restart() {
 }
 
 #[test]
+fn registry_order_keeps_repo_and_input_order_for_equal_numbers() {
+    let conn = open_fixture_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let record = frozen(
+        submission("ordered", workflow_fixture("sud"), Some("#2"), "m5-trial"),
+        &freeze,
+    );
+    let placement = SubmitPlacementRecord::default();
+    let run = |rows: &[RegisteredIssueRecord]| submit(&conn, &record, &placement, rows);
+    let mut rows = registry(&[3, 2, 2]);
+    rows[2].issue.repo = "0".into();
+    assert!(is_refused(run(&rows))); // 同編號但 repo 在前。
+    rows[2].issue = rows[1].issue.clone();
+    rows[2].issue.issue = "02".into();
+    rows.swap(1, 2);
+    assert!(is_refused(run(&rows))); // 數值同為 2，保留原清單先後。
+    rows.swap(1, 2);
+    rows.push(rows[1].clone()); // 完全相同的鍵以第一筆為準。
+    run(&rows).unwrap();
+}
+
+#[test]
+fn registry_order_resolves_only_submitted_and_skipped_predecessors() {
+    let conn = open_fixture_in_memory().unwrap();
+    let freeze = installed(&conn);
+    m5_i0_submit_cohort_claim(&conn, &freeze, "registry-first");
+    let large = std::env::var("THALA_TEST_REGISTRY_SCALE").as_deref() == Ok("1");
+    let last = if large { 8192 } else { 8 };
+    let mut item = registry(&[1]).pop().unwrap();
+    let rows: Vec<_> = (1..=last)
+        .rev()
+        .map(|i| {
+            item.issue.issue = i.to_string();
+            item.clone()
+        })
+        .collect();
+    let skip = |i: usize| {
+        write::record_cohort_issue_event(
+            &conn,
+            &thala_domain::measurement::CohortIssueEventRecord {
+                freeze: freeze.freeze_digest,
+                issue: rows[last - i].issue.clone(),
+                kind: CohortIssueEventKind::Skip,
+                reason: NonEmptyString::new("duplicate").unwrap(),
+                skip_reason: Some(thala_domain::measurement::IssueSkipReason::Duplicate),
+                evidence: Some("duplicate evidence".into()),
+                signoff: Some("reviewed".into()),
+                recorded_unix: 700,
+                recorded_seq: Seq(0),
+            },
+        )
+        .unwrap();
+    };
+    for i in 2..last - 1 {
+        skip(i);
+    }
+    let record = frozen(
+        submission(
+            "registry-last",
+            workflow_fixture("sud"),
+            Some(&format!("#{last}")),
+            "m5-trial",
+        ),
+        &freeze,
+    );
+    let run = || submit(&conn, &record, &SubmitPlacementRecord::default(), &rows);
+    let timer = std::time::Instant::now();
+    assert!(is_refused(run()));
+    let refused = timer.elapsed();
+    skip(last - 1);
+    let timer = std::time::Instant::now();
+    run().unwrap();
+    if large {
+        println!(
+            "registry rows={last} refused_ns={} accepted_ns={}",
+            refused.as_nanos(),
+            timer.elapsed().as_nanos()
+        );
+    }
+}
+
+#[test]
 fn old_submission_does_not_satisfy_registry_order() {
     let conn = open_fixture_in_memory().unwrap();
     let old = submission("old-root", workflow_fixture("sud"), Some("#1"), "main");

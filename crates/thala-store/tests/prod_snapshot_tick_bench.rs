@@ -106,6 +106,87 @@ fn scan_snapshot_ids(conn: &Connection, kind: Option<&str>) -> usize {
     scan_ids(conn, &sorted, rusqlite::params_from_iter(kind)).unwrap()
 }
 
+// 每組在下一次掃描開始前交回結果，讓呼叫端依原順序檢查筆數。
+fn scan_round<'a>(
+    connection: &'a Connection,
+    stats: &'a mut BTreeMap<String, StepTiming>,
+) -> impl Iterator<Item = usize> + 'a {
+    [
+        ("snapshots_scan", None),
+        ("runtime_discovery_scan", Some("agent_capability")),
+        ("runtime_subscription_scan", Some("quota")),
+    ]
+    .into_iter()
+    .map(|(name, kind)| time_step(stats, name, || scan_snapshot_ids(connection, kind)))
+}
+
+#[test]
+fn scan_round_keeps_three_counts_and_sees_new_isolations() {
+    use thala_domain::{
+        ids::Seq,
+        snapshot::{Snapshot, SnapshotBody, SnapshotKind},
+    };
+    use thala_store::{
+        connection::{open_path, open_read_only},
+        write::{insert_snapshot, isolate_snapshot},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scan.db");
+    let writer = open_path(&path).unwrap();
+    let quota = thala_domain::resource::SubscriptionAvailability {
+        subscription: "codex".into(),
+        agent_model: thala_testkit::builders::builder_model(),
+        weekly_remaining_pct: Some(50),
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: None,
+        valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
+    };
+    let capability = Snapshot::new(
+        SnapshotKind::AgentCapability,
+        Seq(1),
+        SnapshotBody::AgentCapability {
+            available: Vec::new(),
+            discovered: Vec::new(),
+        },
+    )
+    .unwrap();
+    insert_snapshot(&writer, &capability).unwrap();
+    for i in 2..=3 {
+        let snapshot = Snapshot::new(
+            SnapshotKind::Quota,
+            Seq(i),
+            SnapshotBody::Quota(quota.clone()),
+        )
+        .unwrap();
+        insert_snapshot(&writer, &snapshot).unwrap();
+    }
+    let reader = open_read_only(&path).unwrap();
+    let mut stats = BTreeMap::new();
+    assert_eq!(
+        scan_round(&reader, &mut stats).collect::<Vec<_>>(),
+        [3, 1, 2]
+    );
+    isolate_snapshot(&writer, &capability.id, "fixture").unwrap();
+    assert_eq!(
+        scan_round(&reader, &mut stats).collect::<Vec<_>>(),
+        [2, 0, 2]
+    );
+    for name in [
+        "snapshots_scan",
+        "runtime_discovery_scan",
+        "runtime_subscription_scan",
+    ] {
+        assert_eq!(stats[name].calls, 2);
+    }
+}
+
 #[test]
 fn id_scans_filter_isolated_snapshots_and_preserve_decoding_errors() {
     let conn = Connection::open_in_memory().unwrap();
@@ -260,24 +341,9 @@ fn prod_snapshot_tick_load_path_benchmark() {
             })
             .as_nanos();
 
-            let _ = time_step(&mut per_replay, "snapshots_scan", || {
-                let start = Instant::now();
-                let count = scan_snapshot_ids(&connection, None);
+            for count in scan_round(&connection, &mut per_replay) {
                 debug_assert!(count > 0);
-                start.elapsed()
-            });
-            let _ = time_step(&mut per_replay, "runtime_discovery_scan", || {
-                let start = Instant::now();
-                let count = scan_snapshot_ids(&connection, Some("agent_capability"));
-                debug_assert!(count > 0);
-                start.elapsed()
-            });
-            let _ = time_step(&mut per_replay, "runtime_subscription_scan", || {
-                let start = Instant::now();
-                let count = scan_snapshot_ids(&connection, Some("quota"));
-                debug_assert!(count > 0);
-                start.elapsed()
-            });
+            }
             let _ = time_step(&mut per_replay, "jobs_query", || {
                 let start = Instant::now();
                 let _ = raw_count(

@@ -209,6 +209,8 @@ cargo test -p thala-daemon --features test-support --test m5_egress_verdict_cli 
 
 ## 歷史 snapshot
 
+`test-snapshot-scans` 核對全部、能力及額度三組掃描，涵蓋列順序、錯誤、隔離狀態與每輪呼叫次數。用 `compare-snapshot-tick` 比較讀取三萬筆觀測並完整重播 25 輪的時間和峰值記憶體。
+
 Linux 安裝 Valgrind 後，可使用 `measure-egress-heap`。它以保留符號的 release 執行相同的 512 個 job，核對輸入、輸出與 513 筆判定摘要。`massif.out` 記錄呼叫堆疊，`heap_bytes` 和 `heap_extra_bytes` 分別是尖峰取樣的配置量及配置器估計的額外用量。程序的峰值 RSS 仍由 `measure-egress-evidence` 獨立量測。
 
 用 `compare-snapshot-starts` 比較開啟程序、首次讀取與兩次重讀的合計成本。單核及平行兩組各交錯執行九對，採用同一批 CPU 的第一核和全部可用核心（最多八核）。每對的兩個版本共用同一份合成資料庫，每次啟動新程序。報告分別列出牆鐘、CPU 時間與峰值 RSS。

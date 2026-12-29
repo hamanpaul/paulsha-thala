@@ -1,0 +1,22 @@
+id: test-snapshot-scans
+name: 核對掃描順序、解碼錯誤、隔離前後的三組 snapshot 筆數與每輪呼叫次數
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-store
+  - --test
+  - prod_snapshot_tick_bench
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 3
+    failed: 0
+    ignored: 1

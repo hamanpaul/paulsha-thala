@@ -50,6 +50,7 @@ class PluginTests(unittest.TestCase):
                 "test-registry-order",
                 "test-runtime-readers",
                 "test-snapshot-digests",
+                "test-snapshot-scans",
                 "compare-snapshot-starts",
                 "compare-snapshot-readers",
                 "test-regressions-fault-gate",

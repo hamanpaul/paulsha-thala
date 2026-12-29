@@ -512,6 +512,12 @@ cargo test -p thala-store --test m5_store_api r23_model_evidence
 cargo test -p thala-daemon --features test-support --lib -- gate_findings feedback::
 ```
 
+### 主機稽核與 evidence 清單
+
+續寫時在原有檔案鎖內逐行驗證 UTF-8，保留最後一筆非空紀錄及檔尾換行情形。凍結安裝前檢查和清單回讀以 64 KiB 分段計算檔案摘要。`test-host-audit` 涵蓋不同換行、空白、較早的 UTF-8 錯誤、檔尾改動與記憶體用量。`test-ops-scripts` 執行主機腳本整合測試。
+
+`compare-host-ops` 產生 1,048,576 筆相連的稽核紀錄，固定最後時間晚於測試時鐘，檢查追加內容、序號、前筆摘要及交付簽收的參數。只有容器簽收由測試替身接手。`compare-host-manifest` 驗證含一個 1 GiB 稀疏檔案的清單，檢查兩版輸入未被改動。兩項案例都只計算實際指令的時間和峰值 RSS，排除產生合成輸入的時間。
+
 ## Core 鎖探測
 
 Unix 上 daemon 探測 Core 鎖成功後立即解鎖，以免同時啟動的子程序繼承檔案描述元，讓探測用的鎖持續到子程序執行新程式。Core 自己持有的鎖不受影響。用 `cargo test -p thala-daemon --bin thala-daemon core_lock_probe_` 核對描述元仍有副本及另一個 Core 持有鎖的情境。

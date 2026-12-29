@@ -40,9 +40,17 @@ def pull(container, source, dest):
         run('tar', '-xf', '-', '-C', str(dest), '--strip-components=1', stdin=archive)
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(64 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def verify(root):
     manifest = json.loads((root / 'manifest.json').read_text())
-    actual = {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+    actual = {str(path.relative_to(root)): file_sha256(path)
               for path in root.rglob('*') if path.is_file() and not path.is_symlink()
               and path != root / 'manifest.json' and '.git' not in path.relative_to(root).parts}
     if manifest != actual:

@@ -1,0 +1,19 @@
+id: test-host-audit
+name: 驗證主機稽核紀錄續寫和 evidence 清單回讀
+tools:
+- python3
+- bash
+steps:
+- id: run
+  command:
+  - regressions
+  - scripts/tests/p13_batch2.py
+  - -k
+  - host_audit
+  timeout: 300
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    python_tests: 3

@@ -504,7 +504,10 @@ def freeze_preflight_digest(value):
         return None
     try:
         with open(os.path.join(bundle_dir, max(names)), "rb") as evidence:
-            return hashlib.sha256(evidence.read()).hexdigest()
+            digest = hashlib.sha256()
+            for block in iter(lambda: evidence.read(64 * 1024), b''):
+                digest.update(block)
+            return digest.hexdigest()
     except OSError:
         return None
 
@@ -527,17 +530,21 @@ with open(ops_file, "a+", encoding="utf-8") as f:
     except OSError:
         pass
     f.seek(0)
-    raw = f.read()
-    lines = [line.strip() for line in raw.split("\n") if line.strip()]
+    # 仍要從頭檢查 UTF-8。分別記住最後的非空紀錄及實際檔尾的換行。
+    last_line = None
+    line = ""
+    for line in f:
+        if not line.isspace():
+            last_line = line
 
     last_record = None
-    if lines:
+    if last_line is not None:
         # 最後一行毀損或檔尾缺換行（例如中途崩潰只寫一半）：拒絕，不從 genesis 重開鏈
-        if not raw.endswith("\n"):
+        if not line.endswith("\n"):
             sys.stderr.write("ops.jsonl 檔尾缺少換行，疑似寫入中斷\n")
             sys.exit(3)
         try:
-            last_record = json.loads(lines[-1])
+            last_record = json.loads(last_line.strip())
         except Exception:
             last_record = None
         if not isinstance(last_record, dict) or "hash" not in last_record:

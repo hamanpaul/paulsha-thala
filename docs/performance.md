@@ -27,6 +27,8 @@ unset THALA_TEST_SKIP_WALL_CLOCK THALA_TESTPILOT_TARGET
 
 測試建置省略 DWARF 和符號表，開啟 SQLite、rusqlite、serde_json、store 與 domain 的編譯最佳化。測試斷言、溢位檢查、案例數及逾時條件維持原設定。若要在測試失敗時查看帶函式名稱與行號的堆疊，可用 `CARGO_PROFILE_TEST_STRIP=none CARGO_PROFILE_TEST_DEBUG=2 RUST_BACKTRACE=1 cargo test` 重新建置。
 
+`compare-sqlite-counters` 在兩個新目錄各自建置 thala-testkit 的函式庫測試，分別指定 SQLite 的 `SQLITE_DEFAULT_MEMSTATUS` 為 1 和 0，並檢查靜態程式庫。使用 1、4 和 10 個執行緒，每組交錯執行四輪。每次均核對測試名稱、次數和忽略狀態，計時與記憶體記在 `samples.json`。關閉統計會影響 SQLite 的記憶體用量查詢，僅用於這個比較案例。
+
 `test-install-lock-churn` 在 Linux 暫存目錄建立 192 個無關檔案鎖，再持有安裝要檢查的鎖。
 另一執行緒反覆釋放及重新取得其中 96 個無關鎖。512 次探測都應回報正確的持有者，
 加鎖前與解鎖後應為空。若探測漏失，會以同一程序的 `fdinfo` 確認鎖仍在，

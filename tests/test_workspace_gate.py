@@ -205,6 +205,29 @@ def test_scenario_groups_start_early_without_consuming_cases():
     assert [list(group) for group in groups] == original
 
 
+def test_parallel_regression_methods_run_once_and_keep_other_classes_together():
+    import unittest
+    from scripts import run_regressions
+
+    class Independent(unittest.TestCase):
+        PARALLEL_METHODS = True
+
+        def test_first(self):
+            pass
+
+        def test_second(self):
+            pass
+
+    class Together(Independent):
+        @classmethod
+        def setUpClass(cls):
+            pass
+
+    groups = [unittest.defaultTestLoader.loadTestsFromTestCase(t) for t in (Independent, Together)]
+    first, second = groups[0]
+    assert list(run_regressions.regression_groups(groups)) == [(first,), (second,), groups[1]]
+
+
 def test_regression_classes_keep_all_cases_and_failures(tmp_path):
     script = tmp_path / "example.py"
     script.write_text("""

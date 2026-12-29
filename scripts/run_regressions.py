@@ -23,13 +23,24 @@ def group_cost(part):
     return part.countTestCases() * max(1, len(scenarios))
 
 
+def regression_groups(classes):
+    for part in classes:
+        # 只有明確標示、無共用初始化或清理的類別才逐方法執行。
+        cls = type(next(iter(part)))
+        if vars(cls).get("PARALLEL_METHODS", False):
+            for case in part:
+                yield (case,)
+        else:
+            yield part
+
+
 def main(script):
     command = [sys.executable, "-I", script]
     workers = worker_count()
     if workers == 1:
         os.execv(sys.executable, command)
 
-    # 只用候選檔案探索測試。各類別仍以原檔為主程式，一次執行整個類別。
+    # 只用候選檔案探索測試。每一組都以原檔為主程式。
     spec = importlib.util.spec_from_file_location("regressions", script)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -53,7 +64,7 @@ def main(script):
 
     failed = False
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for result in pool.map(run, classes):
+        for result in pool.map(run, regression_groups(classes)):
             sys.stderr.buffer.write(result.stdout)
             if result.returncode:
                 failed = True

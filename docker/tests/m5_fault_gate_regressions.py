@@ -381,8 +381,7 @@ class GcReadbackTests(unittest.TestCase):
         self.log = self.root / "calls.jsonl"
         self.responses = self.root / "responses.json"
         self.ctl = self.root / "thala-ctl"
-        self.ctl.write_text("""#!/usr/bin/env python3
-import json, os, sys
+        self.ctl.write_text(FAKE_PYTHON.replace("@PYTHON@", sys.executable) + """
 with open(os.environ['FAKE_CTL_LOG'], 'a') as target:
     target.write(json.dumps(sys.argv[1:]) + '\\n')
 with open(os.environ['FAKE_CTL_RESPONSES']) as source:
@@ -1520,24 +1519,46 @@ sys.stderr.write(spec.get("stderr", ""))
 sys.exit(spec["rc"])
 '''
 # Fake thala-ctl for the F-INJ-12 host (the driver it would run is faked above).
-FAKE_HOST_CTL = r'''#!@PYTHON@ -ISB
-import json, os, pathlib, sys
-STATE = pathlib.Path(@STATE@)
+# 兩個模擬 thala-ctl 共用讀檔、記錄及依次回覆的流程。每次呼叫仍另起程序。
+SCRIPTED_CTL = FAKE_PYTHON + r'''STATE = @STATE@
 args = sys.argv[1:]
-cohort = pathlib.Path(os.environ.get("THALA_HOST_ROOT", "/nonexistent")) / "config/m5-inject/m5-inj12-cohort.json"
-with (STATE / "ctl-calls.jsonl").open("a") as log:
-    log.write(json.dumps({"argv": args, "container": os.environ.get("THALA_CONTAINER"),
-                          "cohort": json.loads(cohort.read_text()) if cohort.exists() else None}) + "\n")
-entry = json.loads((STATE / "ctl-spec.json").read_text()).get(" ".join(args))
-if entry is None:
-    sys.exit(99)
-if isinstance(entry, list):
-    counts = STATE / "ctl-counts.json"
-    seen = json.loads(counts.read_text()) if counts.exists() else {}
-    index = seen.get(" ".join(args), 0)
-    seen[" ".join(args)] = index + 1
-    counts.write_text(json.dumps(seen))
-    entry = entry[min(index, len(entry) - 1)]
+root = os.path.join(os.environ.get("THALA_HOST_ROOT", "/nonexistent"), "config")
+
+def load(name):
+    path = os.path.join(root, name)
+    if os.path.exists(path):
+        with open(path) as source:
+            return json.load(source)
+
+def reply(details, report_missing=False):
+    with open(os.path.join(STATE, "ctl-calls.jsonl"), "a") as log:
+        log.write(json.dumps({"argv": args, **details()}) + "\n")
+    key = " ".join(args)
+    with open(os.path.join(STATE, "ctl-spec.json")) as source:
+        entry = json.load(source).get(key)
+    if entry is None:
+        if report_missing:
+            sys.stderr.write("missing " + key + "\n")
+        sys.exit(99)
+    if isinstance(entry, list):
+        path = os.path.join(STATE, "ctl-counts.json")
+        seen = {}
+        if os.path.exists(path):
+            with open(path) as source:
+                seen = json.load(source)
+        index = seen.get(key, 0)
+        seen[key] = index + 1
+        with open(path, "w") as target:
+            json.dump(seen, target)
+        entry = entry[min(index, len(entry) - 1)]
+    return entry
+'''
+
+
+FAKE_HOST_CTL = SCRIPTED_CTL + r'''entry = reply(lambda: {
+    "container": os.environ.get("THALA_CONTAINER"),
+    "cohort": load("m5-inject/m5-inj12-cohort.json"),
+})
 sys.stdout.write(entry["stdout"])
 sys.exit(entry["rc"])
 '''
@@ -1906,29 +1927,11 @@ GC_CLAIM = "m5-gc-cohort"
 GC_OID = "ab" * 20
 # Fake thala-ctl for F-GC2 / F-GC4. It records the ordinary claim and daemon.json
 # the host wrote, then answers each argv from ctl-spec.json (a list walks calls).
-GC_FAKE_CTL = r'''#!@PYTHON@ -ISB
-import json, os, pathlib, sys
-STATE = pathlib.Path(@STATE@)
-args = sys.argv[1:]
-root = pathlib.Path(os.environ.get("THALA_HOST_ROOT", "/nonexistent")) / "config"
-def load(path):
-    return json.loads(path.read_text()) if path.exists() else None
-with (STATE / "ctl-calls.jsonl").open("a") as log:
-    log.write(json.dumps({"argv": args, "claim": load(root / "m5-gc/m5-gc-cohort.json"),
-                          "daemon": load(root / "daemon.json"),
-                          "freeze": load(root / "m5-exit/freeze.json")}) + "\n")
-entry = json.loads((STATE / "ctl-spec.json").read_text()).get(" ".join(args))
-if entry is None:
-    sys.stderr.write("missing " + " ".join(args) + "\n")
-    sys.exit(99)
-if isinstance(entry, list):
-    counts = STATE / "ctl-counts.json"
-    seen = json.loads(counts.read_text()) if counts.exists() else {}
-    key = " ".join(args)
-    index = seen.get(key, 0)
-    seen[key] = index + 1
-    counts.write_text(json.dumps(seen))
-    entry = entry[min(index, len(entry) - 1)]
+GC_FAKE_CTL = SCRIPTED_CTL + r'''entry = reply(lambda: {
+    "claim": load("m5-gc/m5-gc-cohort.json"),
+    "daemon": load("daemon.json"),
+    "freeze": load("m5-exit/freeze.json"),
+}, report_missing=True)
 sys.stdout.write(entry.get("stdout", ""))
 sys.stderr.write(entry.get("stderr", ""))
 sys.exit(entry.get("rc", 0))
@@ -6025,16 +6028,14 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','model':'ge
 
 
 # Transport for the real thala-ctl: freeze status is canned, Git is a temporary repo.
-TARGET_FAKE_DOCKER = '''#!@PYTHON@ -ISB
-import json, subprocess, sys
-from pathlib import Path
-a=sys.argv[1:]
-with Path(@LOG@).open('a') as f:f.write(json.dumps(a)+'\\n')
+TARGET_FAKE_DOCKER = FAKE_PYTHON + '''a=sys.argv[1:]
+with open(@LOG@, 'a') as f:f.write(json.dumps(a)+'\\n')
 if a[:4]!=['exec','--user','thala-core',@CONTAINER@]:sys.exit(98)
 if a[4:6]==['sh','-c']:
  if 'exec thala trial freeze status' in a[6]:
   print('active=true inject_branch=m5-inject trial_branch=m5-trial');sys.exit(0)
  sys.exit(1) # no ops receipt capability: real hook defers, still logs
+import subprocess
 if a[4:6]==['sh','-lc']:
  command=a[6].replace('/git/repo',@REPO@)
  r=subprocess.run(['sh','-c',command],capture_output=True)

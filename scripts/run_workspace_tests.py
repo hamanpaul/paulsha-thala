@@ -45,6 +45,10 @@ def groups(artifacts, slow):
         "regression",
         "invalidation_matrix",
         "wp7_r11_rulings",
+        # 這三個目標各有約十秒的等待，留在字母排序末段會串在同批的其他測試後。
+        "m6_agy_quota",
+        "trust",
+        "wp5_periodic",
     ):
         if name in tests:
             tests.remove(name)

@@ -46,6 +46,16 @@ def test_long_targets_get_their_own_batch_even_when_also_in_plan():
     ]
 
 
+def test_slow_tail_starts_before_short_batches_without_duplicates():
+    tail = ["m6_agy_quota", "trust", "wp5_periodic"]
+    short = [f"case_{n}" for n in range(17)]
+    names = [*short, *tail, "trust", "release"]
+    batches = gate.groups([artifact(name) for name in names], ["release", "trust"])
+    assert batches[2:4] == [["--test", "release"], ["--test", "trust"]]
+    assert sorted(batches[4:6]) == [["--test", "m6_agy_quota"], ["--test", "wp5_periodic"]]
+    assert sorted(name for batch in batches[6:-1] for name in batch[1::2]) == sorted(short)
+
+
 def test_database_targets_remain_in_the_slow_queue_after_scripts():
     slow = ["release", "github_refresh", "m5_trial_gate", "m5_fault_gate_scripts", "m5_rc_scripts"]
     names = [*slow, "m5_egress_capture_scripts", "other"]

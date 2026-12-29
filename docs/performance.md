@@ -106,7 +106,7 @@ Linux 測試會以同一支可執行檔單獨執行 `m5_p8a_r83_held_probe_socke
 
 TestPilot 的 root 驗證使用 Cargo 回報的測試執行檔。`root-layout` 保留所有目標以尋找同名測試。CI、RC 及其餘清單能先確定目標時，只要求 Cargo 建置清單中的目標，仍根據實際執行檔列舉忽略項目。
 
-測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單與完整測試中另外 10 個耗時較長的目標各自排成一批。先啟動離線腳本和跨程序等待，讓函式庫開頭的 JPV8 在磁碟寫入較少時量測。清單中的 `github_refresh` 與 `m5_trial_gate` 延後幾批，仍在一般批次之前啟動。清單只影響排程，實際建置清單決定要執行的目標，重複出現的名稱只需分派一次。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。未設定 `RUST_TEST_THREADS` 時，`--lib` 批次內最多使用 10 個執行緒，單獨的 `release` 批次最多 6 個，`github_refresh` 批次最多 2 個，錯開三組監控量測的 job 啟動。其餘批次最多 3 個，且均不超過可同時執行的批數。已指定的執行緒數維持原值。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
+測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單與完整測試中另外 13 個耗時較長的目標各自排成一批。先啟動離線腳本和跨程序等待，讓函式庫開頭的 JPV8 在磁碟寫入較少時量測。清單中的 `github_refresh` 與 `m5_trial_gate` 延後幾批，仍在一般批次之前啟動。`m6_agy_quota`、`trust` 與 `wp5_periodic` 各有約十秒的等待，排在一般批次之前，以免拖長收尾。清單只影響排程，實際建置清單決定要執行的目標，重複出現的名稱只需分派一次。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。未設定 `RUST_TEST_THREADS` 時，`--lib` 批次內最多使用 10 個執行緒，單獨的 `release` 批次最多 6 個，`github_refresh` 批次最多 2 個，錯開三組監控量測的 job 啟動。其餘批次最多 3 個，且均不超過可同時執行的批數。已指定的執行緒數維持原值。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
 
 Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時執行各個 gate。Cargo 仍負責協調同一建置目錄的存取。Python 的六組測試各自在隔離的 HOME 執行，沿用原有探索條件與每組的 900 秒期限。輸出依既有順序排列，任何一組失敗都會使整體失敗。需要逐一執行時，可指定 `RUST_TEST_THREADS=1`。
 

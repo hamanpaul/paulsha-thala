@@ -102,6 +102,23 @@ fn tagged_reject(source: &str) -> Result<serde_json::Value, StoreError> {
     Ok(serde_json::Value::Object(fields))
 }
 
+// SQL 的 reject 列已確定種類。只為這個變體產生 Value 解碼，避免把其餘
+// DecisionKind 和相依資料的解碼器也各編譯一份。仍用外部標記保留型別錯誤。
+fn reject_decision(value: serde_json::Value) -> serde_json::Result<DecisionKind> {
+    #[derive(serde::Deserialize)]
+    #[serde(
+        rename_all = "snake_case",
+        expecting = "struct variant DecisionKind::Reject"
+    )]
+    enum Content {
+        Reject {
+            reason: thala_domain::ids::NonEmptyString,
+        },
+    }
+    let Content::Reject { reason } = serde_json::from_value(value)?;
+    Ok(DecisionKind::Reject { reason })
+}
+
 fn decode_reject<T: DeserializeOwned>(
     source: &str,
     from_value: impl FnOnce(serde_json::Value) -> serde_json::Result<T>,
@@ -443,7 +460,7 @@ pub fn load_decisions(
             id: DecisionId::from(id),
             claim: claim.map(ClaimId::from),
             kind: if kind == "reject" {
-                decode_reject(&content, serde_json::from_value)?
+                decode_reject(&content, reject_decision)?
             } else {
                 decode::<DecisionKind>(&content)?
             },
@@ -5539,6 +5556,59 @@ mod tests {
             check::<serde_json::Value>(value);
             check::<Vec<String>>(value);
             check::<super::SnapshotBody>(value);
+        }
+    }
+
+    #[test]
+    fn reject_decisions_keep_both_readers_values_and_errors() {
+        use super::{ClaimId, DecisionKind, StoreError};
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE decisions(decision_id, claim_id, kind, content_json, created_seq);
+             CREATE TABLE decision_clock(decision_id, op_id);
+             INSERT INTO decision_clock VALUES ('d', 'op');
+             INSERT INTO decisions VALUES ('d', 'claim', 'reject', NULL, 1);",
+        )
+        .unwrap();
+        let claim = ClaimId::from("claim");
+        let error = |err: StoreError| err.to_string();
+        for source in [
+            r#"{"reason":"第一筆","reason":"\t重審🙂\n","extra":"字串"}"#,
+            r#"{"reason":"第二筆","other":{"text":"忽略"}}"#,
+            r#"["一筆"]"#,
+            r#"["一筆","兩筆"]"#,
+            r#"{"reason":""}"#,
+            r#"{"reason":false}"#,
+            r#"{"extra":"無原因"}"#,
+            r#"{"reason":"\ud800"}"#,
+            "{}",
+            "[]",
+            "true",
+            "null",
+            "{",
+        ] {
+            db.execute("UPDATE decisions SET content_json=?1", [source])
+                .unwrap();
+            let tagged = || -> Result<serde_json::Value, StoreError> {
+                let value: serde_json::Value = serde_json::from_str(source)?;
+                Ok(serde_json::json!({"reject": value}))
+            };
+            let expected = tagged().and_then(|v| super::decode::<DecisionKind>(&v.to_string()));
+            assert_eq!(
+                super::load_decisions(&db, &claim)
+                    .map(|mut rows| rows.remove(0).kind)
+                    .map_err(error),
+                expected.map_err(error),
+                "{source}"
+            );
+            let expected = tagged().and_then(|v| Ok(serde_json::from_value::<DecisionKind>(v)?));
+            assert_eq!(
+                super::decision_kind_for_op_id(&db, "op")
+                    .map(Option::unwrap)
+                    .map_err(error),
+                expected.map_err(error),
+                "{source}"
+            );
         }
     }
 

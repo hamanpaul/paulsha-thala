@@ -168,6 +168,8 @@ def skill_paths(ctx: Run, label: str) -> str:
     scan = functions(source, "scan_skill_root")
     helper = ""
     if "let children = sorted_children(&scan_root)?;" in scan:
+        if "use crate::platform::sorted_children;" in source:
+            source = (ctx.root / "crates/thala-daemon/src/platform/mod.rs").read_text()
         helper = functions(source, "sorted_children")
         body = "Ok(sorted_children(&scan_root)?.into_iter().map(|name| scan_root.join(name)).collect())"
     else:

@@ -12,13 +12,23 @@ pub mod windows;
 pub mod windows_job;
 pub mod windows_pipe;
 
-use std::fs::File;
+use std::ffi::OsString;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use thala_domain::job::{LaunchRecord, ProcessFacts, RuntimeRecord};
+
+/// 先收齊原始檔名，保留檔案系統的字元表示，每項只取一次檔名。
+pub(crate) fn sorted_children(directory: &Path) -> io::Result<Vec<OsString>> {
+    let mut names = fs::read_dir(directory)?
+        .map(|entry| entry.map(|child| child.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    names.sort_unstable();
+    Ok(names)
+}
 
 /// Error returned by the platform process-tree implementation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

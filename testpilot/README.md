@@ -333,6 +333,7 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 - `compare-skill-directory` 從兩版的 skill 掃描程式擷取讀取和排序邏輯。核對不存在的目錄、0 至 16,384 筆的路徑順序、非 UTF-8 名稱及兩種 Unicode 組字方式。暖機後各跑 15 輪，共 150 筆。
 - `test-fixture-main` 核對記憶體副本的 schema、併發開啟與寫入隔離、稽核，以及比對 JSON 與 SQLite 的測試。
 - `test-installer-probes` 在獨立暫存目錄複製候選版，先跑第 25 秒重啟、完整 30 秒和最後一次探測。另把觀察窗改短為 29 秒、略過最後一次探測，各自確認失敗的測試名稱、通過數和退出碼。測試結束即刪除該目錄。
+- `test-directory-inputs` 在 Linux 以暫存資料核對 daemon 的目錄掃描、憑證來源與啟動輸入。需要 root 的測試保留原本的獨立驗證流程。
 - `test-daemon-services` 在 Linux 執行 daemon 的 GitHub、容器、操作紀錄與試營運準備測試。各項自行開啟資料庫，原有的空白或損壞資料庫情境仍使用各自的初始狀態。
 - `test-facts-fixtures` 執行 store 組裝 facts、runtime 觀測及寫入交易的三個完整測試目標。每次取得獨立的記憶體連線，保留資料損壞、交易回滾和多連線的檢查。
 - `test-scheduling-fixtures` 分開核對 store 與 daemon 的同名並行派工測試。含調度策略與授權還原，store 50 項、daemon 9 項，另有 1 項維持原有忽略設定。

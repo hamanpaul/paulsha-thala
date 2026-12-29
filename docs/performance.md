@@ -76,6 +76,8 @@ Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時�
 
 離線故障與 RC 測試在 Linux 有至少 8 個可用核心時，由 `scripts/run_regressions.py` 以原本的 unittest 類別分組，同時執行的組數為可用 CPU 數的一半，無條件捨去且最多 8 組。依方法數估計每組耗時，另將宣告 `SCENARIOS` 的類別乘上情境數，優先啟動耗時較長的類別。每組有獨立的暫存 HOME，依原順序執行該組所有案例和類別的初始化與清理。TestPilot 的 `test-regressions-fault-gate`、`test-regressions-rc` 可單獨執行兩組回歸。任何一組失敗都會使整體失敗，其餘組仍跑完。指定 `RUST_TEST_THREADS=1` 時，直接執行各自的原始測試檔案。
 
+`test-regressions-rc` 的外連判定使用已寫好的擷取檔時，只推進該測試私有模組內的單調時鐘。三個 job 在前兩次查詢都必須仍在執行，第三次才結束。每次間隔一秒，重疊時間必須剛好一秒。延遲建立擷取檔、逾時清理和 `--self-test` 子程序仍用系統時間。用 `test-regressions-rc-wall` 在同一版實等兩次輪詢間隔。用 `test-rc-scripts` 包含 Rust 整合測試和候選 CLI。
+
 檢查 JPV8 的 SQLite 同步與寫入鎖延遲時，使用 [TestPilot 派送延遲與暫存目錄](../testpilot/README.md#派送延遲與暫存目錄) 的三個診斷案例。追蹤和 tmpfs 的數字與一般磁碟的測試分開列示。
 
 `github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 只在 test-support 的這個 daemon 內推進 GitHub 時間。時鐘檔案路徑只由 daemon 入口讀取，不傳給其他 job。每段 403 都要由 worker 呼叫模擬 gh，從回應完成時間算出 60、120、240 秒的期限，並自行寫入 SQLite。測試在每段到期前一秒等到 worker 確實判定退避，核對沒有新增呼叫或計費。前兩段推到到期當秒，要求各發生一次重試。第一段跨過整點。監控的 100 次查詢和 p95、三個 claim 的進度、job 和等候逾時仍在真實時間下驗證。

@@ -28,14 +28,18 @@ def workspace(run: Run, *options: str) -> dict:
 
 
 def python_checks(run: Run, name: str) -> dict:
-    if name in {"fault_gate", "rc"}:
-        script = run.root / "docker/tests" / f"m5_{name}_regressions.py"
+    if name in {"fault_gate", "rc", "rc-wall"}:
+        group = name.removesuffix("-wall")
+        script = run.root / "docker/tests" / f"m5_{group}_regressions.py"
         return summary(
             run.run(
                 "python3",
                 "-I",
                 "scripts/run_regressions.py",
                 script,
+                env={"THALA_TEST_RC_WALL_CLOCK": "1" if name == "rc-wall" else "0"}
+                if group == "rc"
+                else {},
                 merge=True,
             )
         )

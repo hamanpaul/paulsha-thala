@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -943,10 +944,37 @@ class CodexRcEgressVerdictRegressions(unittest.TestCase):
             "pids=4242 4243\nstarted_unix=1700000000\n", encoding="utf-8")
 
     def run_flow(self, runner, capture_root, out):
-        return self.module.run_acceptance(self.module.Options(
+        options = self.module.Options(
             image="sha256:" + "a" * 64, out=Path(out), egress_session=self.SESSION,
             other_harness="claude", credential_source=None, root=ROOT, self_test=True,
-            egress_root=capture_root), runner=runner)
+            egress_root=capture_root)
+        # 這裡已有完整擷取檔。FakeExecutor 由查詢次數決定三個 job 的狀態，
+        # 前兩次皆為 launched，第三次才回 terminal。延遲擷取與逾時案例仍實等。
+        if os.environ.get("THALA_TEST_RC_WALL_CLOCK") == "1":
+            start = time.monotonic()
+            try:
+                return self.module.run_acceptance(options, runner=runner)
+            finally:
+                self.assertEqual(runner.polls, 3)
+                self.assertGreaterEqual(time.monotonic() - start, 2)
+
+        with patch.object(self.module, "time", wraps=time) as clock:
+            clock.monotonic.return_value = 0
+
+            def advance(seconds):
+                self.assertEqual(seconds, 1)
+                self.assertEqual(runner.polls, clock.monotonic.return_value + 1)
+                clock.monotonic.return_value += seconds
+
+            clock.sleep.side_effect = advance
+            try:
+                evidence = self.module.run_acceptance(options, runner=runner)
+            finally:
+                self.assertEqual(runner.polls, 3)
+                self.assertEqual(clock.monotonic.return_value, 2)
+        self.assertEqual(evidence["concurrent_window_ms"], 1000)
+        self.assertEqual([job["window_ms"] for job in evidence["jobs"]], [[0, 1000]] * 3)
+        return evidence
 
     def failing_flow(self, runner, expected_assertion):
         with tempfile.TemporaryDirectory() as capture, tempfile.TemporaryDirectory() as out:

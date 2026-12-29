@@ -8,6 +8,7 @@
 
 ### Changed
 
+- TestPilot 以 `compare-egress-frequent-pinned` 交錯比較事件密集時的外連判定，驗證每輪的處理器、配對及判定摘要。
 - 隔離、保留、派工和寫入測試複製已完成 migration 的空白 main，仍各自建置資料與稽核。TestPilot 的 `test-memory-fixtures` 執行三組共 334 項測試。
 - 新增 TestPilot 的 `compare-egress-frequent`，分開比較 8,192 筆 host 事件時的外連判定、執行時間與峰值記憶體。
 - TestPilot 可重複執行 claim 關閉與工作目錄清理，核對首次 gate evidence 及實際清理結果。

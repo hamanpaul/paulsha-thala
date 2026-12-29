@@ -103,6 +103,7 @@ class PluginTests(unittest.TestCase):
                 "measure-egress-dense",
                 "measure-egress-evidence",
                 "compare-egress-frequent",
+                "compare-egress-frequent-pinned",
                 "measure-snapshot-tick",
                 "measure-snapshot-cpu",
                 "measure-egress-heap",

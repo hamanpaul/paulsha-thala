@@ -100,11 +100,13 @@ def sample_pairs(case, samples, metrics):
         modes == metrics["ratios"].keys() and len(modes) == metrics["workloads"],
         "工作量清單不一致",
     )
-    pinned = case == "compare-egress-pinned"
+    pinned = {
+        "compare-egress-pinned": ("dense", "evidence"),
+        "compare-egress-frequent-pinned": ("frequent",),
+    }.get(case)
     if pinned:
         check(
-            set(rows)
-            == {(m, i, None) for m in ("dense", "evidence") for i in (1, 2, 3)},
+            set(rows) == {(m, i, None) for m in pinned for i in (1, 2, 3)},
             "同核量測輪次不符",
         )
     versions = {"baseline", "candidate"}

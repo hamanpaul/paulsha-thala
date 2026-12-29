@@ -67,6 +67,7 @@ class PluginTests(unittest.TestCase):
                 "measure-github-backoff",
                 "measure-github-refresh",
                 "sample-monitor-cpu",
+                "probe-sqlite-memory",
                 "test-github-backoff-wall",
                 "compare-dispatch-gates",
                 "compare-job-history",

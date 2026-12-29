@@ -33,7 +33,11 @@ unset THALA_TEST_SKIP_WALL_CLOCK THALA_TESTPILOT_TARGET
 
 測試建置省略 DWARF 和符號表，開啟 SQLite、rusqlite、serde_json、store 與 domain 的編譯最佳化。測試斷言、溢位檢查、案例數及逾時條件維持原設定。若要在測試失敗時查看帶函式名稱與行號的堆疊，可用 `CARGO_PROFILE_TEST_STRIP=none CARGO_PROFILE_TEST_DEBUG=2 RUST_BACKTRACE=1 cargo test` 重新建置。
 
-`compare-sqlite-counters` 在兩個新目錄各自建置 thala-testkit 的函式庫測試，分別指定 SQLite 的 `SQLITE_DEFAULT_MEMSTATUS` 為 1 和 0，並檢查靜態程式庫。使用 1、4 和 10 個執行緒，每組交錯執行四輪。每次均核對測試名稱、次數和忽略狀態，計時與記憶體記在 `samples.json`。關閉統計會影響 SQLite 的記憶體用量查詢，僅用於這個比較案例。
+`compare-sqlite-counters` 在兩個新目錄各自建置 thala-testkit 的函式庫測試，分別指定 SQLite 的 `SQLITE_DEFAULT_MEMSTATUS` 為 1 和 0，並檢查靜態程式庫。使用 1、4 和 10 個執行緒，每組交錯執行四輪。每次均核對測試名稱、次數和忽略狀態，計時與記憶體記在 `samples.json`。
+
+在本 repo 內建置時，隨附 SQLite 預設採 `SQLITE_DEFAULT_MEMSTATUS=0`。各監控執行緒仍各自開啟唯讀連線，各自持有維護鎖，配置與釋放時省去更新全域記憶體統計的互斥鎖。Thala 沒有使用 SQLite 的全域記憶體用量、峰值、全域狀態或軟硬 heap limit 介面。這些 SQLite 介面在這個設定下不生效。原本的單連線 `sqlite3_db_release_memory` 保留。若要對照原建置，可在呼叫 Cargo 時設定 `LIBSQLITE3_FLAGS=-DSQLITE_DEFAULT_MEMSTATUS=1`，外部提供的選項優先。
+
+`probe-sqlite-memory` 檢查預設編譯選項，以兩條正式連線驗證在唯讀游標讀到一半時，寫入端提交更新與新資料。讀取端歸還閒置頁面後，原本的游標仍必須看到先前的資料，後續查詢須看見更新，唯讀連線也必須繼續拒絕寫入。
 
 `test-install-lock-churn` 在 Linux 暫存目錄建立 192 個無關檔案鎖，再持有安裝要檢查的鎖。
 另一執行緒反覆釋放及重新取得其中 96 個無關鎖。512 次探測都應回報正確的持有者，
@@ -100,7 +104,7 @@ Linux 測試會以同一支可執行檔單獨執行 `m5_p8a_r83_held_probe_socke
 
 TestPilot 的 root 驗證使用 Cargo 回報的測試執行檔。`root-layout` 保留所有目標以尋找同名測試。CI、RC 及其餘清單能先確定目標時，只要求 Cargo 建置清單中的目標，仍根據實際執行檔列舉忽略項目。
 
-測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單與完整測試中另外 10 個耗時較長的目標各自排成一批。先啟動離線腳本和跨程序等待，讓函式庫開頭的 JPV8 在磁碟寫入較少時量測。清單中的 `github_refresh` 與 `m5_trial_gate` 延後幾批，仍在一般批次之前啟動。清單只影響排程，實際建置清單決定要執行的目標，重複出現的名稱只需分派一次。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。未設定 `RUST_TEST_THREADS` 時，`--lib` 批次內最多使用 10 個執行緒，單獨的 `release` 批次最多 6 個，其餘批次最多 3 個，且均不超過可同時執行的批數。已指定的執行緒數維持原值。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
+測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單與完整測試中另外 10 個耗時較長的目標各自排成一批。先啟動離線腳本和跨程序等待，讓函式庫開頭的 JPV8 在磁碟寫入較少時量測。清單中的 `github_refresh` 與 `m5_trial_gate` 延後幾批，仍在一般批次之前啟動。清單只影響排程，實際建置清單決定要執行的目標，重複出現的名稱只需分派一次。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。未設定 `RUST_TEST_THREADS` 時，`--lib` 批次內最多使用 10 個執行緒，單獨的 `release` 批次最多 6 個，`github_refresh` 批次最多 2 個，錯開三組監控量測的 job 啟動。其餘批次最多 3 個，且均不超過可同時執行的批數。已指定的執行緒數維持原值。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
 
 Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時執行各個 gate。Cargo 仍負責協調同一建置目錄的存取。Python 的六組測試各自在隔離的 HOME 執行，沿用原有探索條件與每組的 900 秒期限。輸出依既有順序排列，任何一組失敗都會使整體失敗。需要逐一執行時，可指定 `RUST_TEST_THREADS=1`。
 

@@ -314,3 +314,22 @@ def test_release_can_run_independent_databases_together(monkeypatch):
                        for call in execute.call_args_list if "--test" in call.args[0]]
         assert sorted(batches) == [(["--test", "other"], explicit or "3"),
                                    (["--test", "release"], expected)]
+
+
+def test_github_monitor_timing_limits_only_its_own_batch(monkeypatch):
+    monkeypatch.setattr(gate, "slow_tests", lambda: ["github_refresh"])
+    monkeypatch.setattr(gate, "worker_count", lambda: 12)
+    artifacts = "\n".join(json.dumps(artifact(name)) for name in ["other", "github_refresh"])
+    build = subprocess.CompletedProcess([], 0, artifacts.encode())
+    for explicit in (None, "4"):
+        if explicit:
+            monkeypatch.setenv("RUST_TEST_THREADS", explicit)
+        else:
+            monkeypatch.delenv("RUST_TEST_THREADS", raising=False)
+        with patch.object(subprocess, "run", return_value=build), \
+                patch.object(subprocess, "call", return_value=0) as execute:
+            assert gate.main(["cargo", "test"]) == 0
+        batches = [(call.args[0][2:], call.kwargs["env"]["RUST_TEST_THREADS"])
+                   for call in execute.call_args_list if "--test" in call.args[0]]
+        assert sorted(batches) == [(["--test", "github_refresh"], explicit or "2"),
+                                   (["--test", "other"], explicit or "3")]

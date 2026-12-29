@@ -90,10 +90,13 @@ def main(cargo):
     batches = groups(map(json.loads, build.stdout.splitlines()), slow_tests())
     output = threading.Lock()
 
+    # release 可在等還原鎖時準備獨立資料庫。github_refresh 內有三個監控延遲
+    # 測試，錯開 daemon 及 job 的啟動，其他批次繼續並行。
+    limits = {("--lib",): 10, ("--test", "release"): 6, ("--test", "github_refresh"): 2}
+
     def run(batch):
         env = os.environ.copy()
-        # release 的獨立資料庫準備可以與還原鎖的等待重疊。
-        limit = 10 if batch == ["--lib"] else 6 if batch == ["--test", "release"] else 3
+        limit = limits.get(tuple(batch), 3)
         env.setdefault("RUST_TEST_THREADS", str(min(workers, limit)))
         # 各批完成時整段印出，避免不同測試的錯誤訊息交錯。
         with tempfile.TemporaryFile() as log:

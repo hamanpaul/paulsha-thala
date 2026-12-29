@@ -330,8 +330,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     .map_err(|_| CliError::Store)?;
     tx.commit().map_err(|_| CliError::Store)?;
     // 之後不再讀取。釋放讀取用的敘述與分頁，連線和維護共享鎖仍持有至函式結束。
-    connection.flush_prepared_statement_cache();
-    let _ = connection.execute_batch("PRAGMA shrink_memory");
+    release_read_cache(&connection);
     // 先寫判定，已記錄且未變者不重寫（冪等）。
     for (job, prior) in report.jobs.iter_mut().zip(&history.jobs) {
         job.egress_suspect |= prior.status.suspect();
@@ -444,6 +443,11 @@ impl SessionHistory {
             }
         }
     }
+}
+
+fn release_read_cache(connection: &rusqlite::Connection) {
+    connection.flush_prepared_statement_cache();
+    let _ = connection.execute_batch("PRAGMA shrink_memory");
 }
 
 /// R84：把本次判定、各 job 的歷史 suspect 與容器層歷史判定分成揭露與擋出關兩類，與定稿鎖 (t) 同一規則。

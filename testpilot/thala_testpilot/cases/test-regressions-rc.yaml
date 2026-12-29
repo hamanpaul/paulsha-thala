@@ -1,0 +1,18 @@
+id: test-regressions-rc
+name: 依 Rust 測試使用的入口執行完整 RC 離線回歸
+tools:
+- python3
+- git
+- bash
+steps:
+- id: run
+  command:
+  - python
+  - rc
+  timeout: 4500
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    python_tests: 79

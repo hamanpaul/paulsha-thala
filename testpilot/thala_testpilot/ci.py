@@ -28,6 +28,17 @@ def workspace(run: Run, *options: str) -> dict:
 
 
 def python_checks(run: Run, name: str) -> dict:
+    if name in {"fault_gate", "rc"}:
+        script = run.root / "docker/tests" / f"m5_{name}_regressions.py"
+        return summary(
+            run.run(
+                "python3",
+                "-I",
+                "scripts/run_regressions.py",
+                script,
+                merge=True,
+            )
+        )
     if name == "pytest":
         result = run.run(
             "python3",

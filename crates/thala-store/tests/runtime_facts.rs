@@ -1305,9 +1305,9 @@ fn older_corrupt_observation_is_reported_until_isolated() {
 #[test]
 fn unreadable_snapshot_id_still_takes_precedence_over_an_earlier_invalid_body() {
     use rusqlite::{types::Type, Error};
-    use thala_store::connection::{open_in_memory, StoreError};
+    use thala_store::connection::{open_fixture_in_memory, StoreError};
 
-    let db = open_in_memory().unwrap();
+    let db = open_fixture_in_memory().unwrap();
     db.execute_batch(
         "INSERT INTO snapshots(snapshot_id,kind,observed_seq,freshness_class,body_json,body_digest)
          VALUES ('old','agent_capability',1,'resource_race','{}','bad'),
@@ -1656,7 +1656,7 @@ fn verified_discovery_keeps_raw_and_time_dependent_results_separate() {
 
 #[test]
 fn verified_runtime_reads_do_not_cross_connections_or_shadowed_tables() {
-    use thala_store::connection::{open_in_memory, open_path, open_read_only};
+    use thala_store::connection::{open_fixture_in_memory, open_path, open_read_only};
     use thala_store::facts::load_runtime_agent_observations;
     use thala_store::write::insert_snapshot;
 
@@ -1672,7 +1672,7 @@ fn verified_runtime_reads_do_not_cross_connections_or_shadowed_tables() {
     let mut reader = open_read_only(&path).unwrap();
     assert_eq!(count(&reader), 1);
     assert_eq!(count(&reader), 1);
-    let mut empty = open_in_memory().unwrap();
+    let mut empty = open_fixture_in_memory().unwrap();
     assert_eq!(count(&empty), 0);
     std::mem::swap(&mut *reader, &mut empty);
     assert_eq!(count(&reader), 0);
@@ -1699,7 +1699,7 @@ fn verified_runtime_reads_do_not_cross_connections_or_shadowed_tables() {
 
 #[test]
 fn runtime_status_preserves_per_model_verification_and_first_match_errors() {
-    let db = thala_store::connection::open_in_memory().unwrap();
+    let db = thala_store::connection::open_fixture_in_memory().unwrap();
     db.execute_batch(
         "CREATE TEMP TABLE jobs AS SELECT * FROM main.jobs WHERE 0;
          CREATE UNIQUE INDEX temp.job_attempt ON jobs(job_id, attempt);
@@ -1763,7 +1763,7 @@ fn runtime_status_preserves_per_model_verification_and_first_match_errors() {
 
 #[test]
 fn quota_batches_keep_each_subscription_when_the_worker_count_grows() {
-    let db = thala_store::connection::open_in_memory().unwrap();
+    let db = thala_store::connection::open_fixture_in_memory().unwrap();
     let mut expected = Vec::new();
     for at in 1..=1025 {
         let SnapshotBody::Quota(mut quota) = quota_body(at) else {
@@ -1783,7 +1783,7 @@ fn quota_batches_keep_each_subscription_when_the_worker_count_grows() {
 
 #[test]
 fn quota_batches_keep_the_last_record_for_each_subscription_and_model() {
-    let db = thala_store::connection::open_in_memory().unwrap();
+    let db = thala_store::connection::open_fixture_in_memory().unwrap();
     let mut expected = BTreeMap::new();
     for at in 1..=1100 {
         let SnapshotBody::Quota(mut quota) = quota_body(at) else {
@@ -1807,10 +1807,10 @@ fn quota_batches_keep_the_last_record_for_each_subscription_and_model() {
 #[test]
 fn quota_batches_keep_the_first_failure_and_resume_after_isolation() {
     use rusqlite::{types::Type, Error};
-    use thala_store::connection::{open_in_memory, StoreError};
+    use thala_store::connection::{open_fixture_in_memory, StoreError};
     use thala_store::facts::load_runtime_agent_observations;
 
-    let db = open_in_memory().unwrap();
+    let db = open_fixture_in_memory().unwrap();
     for at in 1..=1600 {
         let mut body = quota_body(at);
         if at == 1200 {
@@ -1868,7 +1868,7 @@ fn quota_batches_keep_the_first_failure_and_resume_after_isolation() {
 
 #[test]
 fn discovery_batches_preserve_snapshot_id_ties_and_login_deadlines() {
-    let db = thala_store::connection::open_in_memory().unwrap();
+    let db = thala_store::connection::open_fixture_in_memory().unwrap();
     let mut last = None;
     for at in 1..=1250 {
         let fresh = DiscoveryRecord {
@@ -1912,10 +1912,10 @@ fn discovery_batches_preserve_snapshot_id_ties_and_login_deadlines() {
 
 #[test]
 fn proxy_evidence_validates_even_the_last_refused_event() {
-    use thala_store::connection::{open_in_memory, StoreError};
+    use thala_store::connection::{open_fixture_in_memory, StoreError};
     use thala_store::facts::{load_judgment_proxy_events, load_judgment_proxy_evidence};
 
-    let db = open_in_memory().unwrap();
+    let db = open_fixture_in_memory().unwrap();
     // 最後一筆不會用於放行，但其 UID 超出 u32，仍須像讀取完整紀錄一樣報錯。
     db.execute_batch(
         "INSERT INTO judgment_proxy_events(event_id, peer_addr, peer_uid, target, refusal,
@@ -2081,9 +2081,9 @@ fn verified_runtime_reads_on_writable_connections_follow_commits_and_rollbacks()
 
 #[test]
 fn runtime_snapshot_isolation_changes_while_reusing_the_same_statement() {
-    use thala_store::connection::open_in_memory;
+    use thala_store::connection::open_fixture_in_memory;
     use thala_store::facts::load_runtime_agent_observations;
-    let db = open_in_memory().unwrap();
+    let db = open_fixture_in_memory().unwrap();
     let snapshot = Snapshot::new(SnapshotKind::Quota, Seq(7), quota_body(7)).unwrap();
     thala_store::write::insert_snapshot(&db, &snapshot).unwrap();
     db.execute_batch("CREATE TEMP TABLE isolated_snapshots(snapshot_id TEXT)")
@@ -2179,10 +2179,10 @@ fn cancellation_claims_keep_validation_of_unselected_jobs_and_duplicate_rows() {
 
 #[test]
 fn snapshot_load_checks_exact_id_before_body_digest() {
-    use thala_store::connection::{open_in_memory, StoreError};
+    use thala_store::connection::{open_fixture_in_memory, StoreError};
     use thala_store::facts::load_snapshot;
 
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let value = Snapshot::new(SnapshotKind::Quota, Seq(700), quota_body(700)).unwrap();
     let id = value.id.as_ref();
     let digest = value.body.body_digest().to_string();

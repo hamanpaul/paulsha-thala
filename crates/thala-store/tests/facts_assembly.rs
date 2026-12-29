@@ -30,7 +30,7 @@ use thala_testkit::builders::{
 };
 
 fn assert_materialized_facts(facts: thala_domain::facts::ClaimFacts) {
-    let connection = open_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &facts).unwrap();
 
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
@@ -703,7 +703,7 @@ fn cross_claim_worktree_fixture(
         add_live_candidate_ref(&mut child, &child_candidate, "cross-claim");
     }
 
-    let connection = open_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &parent).unwrap();
     write_claim_facts_fixture(&connection, &child).unwrap();
     connection
@@ -1248,7 +1248,7 @@ fn assert_other_claim_job_blocks_with_limits(
     subscription_limit: u32,
     mixed_gate_outputs: bool,
 ) {
-    let connection = open_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     let mut seed = ClaimFactsBuilder::new("claim-capacity-b").build();
     seed.budgets.push(
         Budget::new(
@@ -1519,7 +1519,7 @@ fn load_with_revision(
             (Seq(2), WorktreeEvent::Created),
         ],
     });
-    let connection = open_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     write_claim_facts_fixture(&connection, &facts).unwrap();
     let mut next = facts.authorization.clone();
     next.version += 1;

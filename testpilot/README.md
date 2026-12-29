@@ -330,6 +330,7 @@ Docker 案例需要乾淨的 Git 工作目錄和可用的本機 Docker。產生�
 - `test-historical-assertions` 執行既有的 `m5_chd12`，檢查 M1 至 M4 測試與變更清單。需要完整的 Git 歷史。
 - `compare-skill-directory` 從兩版的 skill 掃描程式擷取讀取和排序邏輯。核對不存在的目錄、0 至 16,384 筆的路徑順序、非 UTF-8 名稱及兩種 Unicode 組字方式。暖機後各跑 15 輪，共 150 筆。
 - `test-fixture-main` 核對記憶體副本的 schema、併發開啟與寫入隔離、稽核，以及比對 JSON 與 SQLite 的測試。
+- `test-facts-fixtures` 執行 store 組裝 facts、runtime 觀測及寫入交易的三個完整測試目標。每次取得獨立的記憶體連線，保留資料損壞、交易回滾和多連線的檢查。
 - `test-scheduling-fixtures` 分開核對 store 與 daemon 的同名並行派工測試。含調度策略與授權還原，store 50 項、daemon 9 項，另有 1 項維持原有忽略設定。
 - `test-lease-fixtures` 核對 UID 租約的 90 項與 M5 store 的 124 項測試，含完整初始化和每條連線稽核。
 - `test-memory-fixtures` 執行使用空白 main 副本的隔離、保留、派工、寫入轉換及往返測試，分開核對三組通過數。

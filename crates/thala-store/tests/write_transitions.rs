@@ -3759,7 +3759,7 @@ fn derived_approval_fixture() -> (
     thala_domain::facts::ClaimFacts,
     DecisionKind,
 ) {
-    let connection = open_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     let mut facts = ClaimFactsBuilder::scenario_a();
     facts.observed_seq = Seq(200);
     let source = facts.candidates[0].clone();

@@ -10,7 +10,14 @@ from .ci import policy, python_checks, source_tree_contract, t0, workspace
 from .closures import closures
 from .compare import compare
 from .containers import build_image, container_suite, harness_dependencies
-from .cross_checks import fixture_triggers, gate_paths, migrations, plans, result_rows
+from .cross_checks import (
+    fixture_threads,
+    fixture_triggers,
+    gate_paths,
+    migrations,
+    plans,
+    result_rows,
+)
 from .dispatch_io import jpv8_io, jpv8_phases, tmpfs
 from .distribution import distribution
 from .doctor import doctor_cycle, doctor_output, history
@@ -181,6 +188,7 @@ actions = {
     "gate-paths": gate_paths,
     "plans": plans,
     "migrations": migrations,
+    "fixture-threads": fixture_threads,
     "fixture-triggers": fixture_triggers,
     "acceptances": result_rows,
     "job-results": result_rows,

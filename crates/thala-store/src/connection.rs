@@ -240,11 +240,23 @@ pub(crate) fn install_mutation_attest(
 /// 開啟 in-memory 資料庫，套用連線契約與全部 migration。
 pub fn open_in_memory() -> Result<Connection, StoreError> {
     #[cfg(feature = "fixtures")]
-    let fixture = COPY_FIXTURE.replace(false);
+    let mut seed = {
+        // 只有 fixture 建立期間會共用範本。等到各自的 TEMP 觸發器就緒才讓下一個副本
+        // 初始化，避免多個執行緒同時編譯整組 DDL。回傳前釋放鎖，後續交易各自執行。
+        static EMPTY: Mutex<Option<Connection>> = Mutex::new(None);
+        if COPY_FIXTURE.replace(false) {
+            EMPTY.lock().ok()
+        } else {
+            None
+        }
+    };
     let mut conn = Connection::open_in_memory()?;
     configure(&conn, false)?;
     #[cfg(feature = "fixtures")]
-    let copied = fixture && copy_fixture_main(&mut conn)?;
+    let copied = match &mut seed {
+        Some(seed) => copy_fixture_main(seed, &mut conn)?,
+        None => false,
+    };
     #[cfg(not(feature = "fixtures"))]
     let copied = false;
     if !copied {
@@ -269,15 +281,12 @@ pub fn open_fixture_in_memory() -> Result<Connection, StoreError> {
 }
 
 #[cfg(feature = "fixtures")]
-fn copy_fixture_main(conn: &mut Connection) -> Result<bool, StoreError> {
+fn copy_fixture_main(
+    seed: &mut Option<Connection>,
+    conn: &mut Connection,
+) -> Result<bool, StoreError> {
     use rusqlite::backup::{Backup, StepResult};
-    use std::sync::Mutex;
 
-    static EMPTY: Mutex<Option<Connection>> = Mutex::new(None);
-    // 搶鎖失敗或複製失敗時仍可在新連線執行完整 migration。
-    let Ok(mut seed) = EMPTY.try_lock() else {
-        return Ok(false);
-    };
     let template = match seed.as_ref() {
         Some(template) => template,
         None => seed.insert(open_in_memory()?),
@@ -945,6 +954,31 @@ mod tests {
             next(&super::open_fixture_in_memory().unwrap()),
             next(&regular)
         );
+    }
+
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_copies_open_concurrently_without_repeating_migrations() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    let conn = super::open_fixture_in_memory().unwrap();
+                    let changes: i64 = conn
+                        .query_row("SELECT total_changes()", [], |row| row.get(0))
+                        .unwrap();
+                    assert_eq!(changes, 0);
+                    // 每個連線都從同一份空白狀態開始，可以寫入相同主鍵。
+                    conn.execute(
+                        "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+                         VALUES ('simultaneous', 'intake_closed', 'installer', 'x', 1)",
+                        [],
+                    )
+                    .unwrap();
+                });
+            }
+        });
     }
 
     #[test]

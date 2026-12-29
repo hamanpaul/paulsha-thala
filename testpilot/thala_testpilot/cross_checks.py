@@ -293,6 +293,46 @@ def plans(run: Run, name: str) -> dict:
     }
 
 
+def fixture_threads(run: Run) -> dict:
+    before, rev = baseline(run)
+    variants = []
+    openers = {}
+    for label, ctx in (("baseline", before), ("candidate", run)):
+        source = (ctx.root / "crates/thala-store/src/connection.rs").read_text()
+        name = (
+            "open_fixture_in_memory"
+            if "pub fn open_fixture_in_memory(" in source
+            else "open_in_memory"
+        )
+        openers[label] = name
+        support = f"use thala_store::connection::{name} as open_fixture;"
+        variants.append(
+            (label, ctx, compile_probe(ctx, "fixture_threads", support=support))
+        )
+    rows = []
+    for threads in (1, 4, 10):
+        for trial in range(4):
+            for label, ctx, tool in variants[::-1] if trial % 2 else variants:
+                sample = ctx.run(tool, str(threads), "8")
+                count, migrations, ns = map(int, sample.text().split())
+                check(
+                    count == threads * 8 and 0 <= migrations <= count and ns > 0,
+                    "測試連線數或耗時不符",
+                )
+                rows.append(
+                    {
+                        "workload": f"fixtures-{threads}",
+                        "round": trial + 1,
+                        "version": label,
+                        "connections": count,
+                        "migrations": migrations,
+                        "ns": ns,
+                        **sample.metrics(),
+                    }
+                )
+    return {"baseline": rev, "openers": openers, **record(run, rows)}
+
+
 def fixture_triggers(run: Run) -> dict:
     source = (run.root / "crates/thala-store/src/connection.rs").read_text()
     code = functions(

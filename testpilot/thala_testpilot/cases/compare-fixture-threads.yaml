@@ -1,0 +1,15 @@
+id: compare-fixture-threads
+name: 並行開啟獨立測試資料庫的耗時、migration 次數和稽核
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - fixture-threads
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    samples: 24
+    workloads: 3

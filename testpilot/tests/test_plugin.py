@@ -80,6 +80,7 @@ class PluginTests(unittest.TestCase):
                 "test-release-restore",
                 "test-release-fixtures",
                 "test-fixture-cleanup",
+                "measure-build-storage",
                 "test-daemon-lib",
                 "measure-daemon-intervals",
                 "measure-daemon-memory",
@@ -208,6 +209,32 @@ class PluginTests(unittest.TestCase):
                 run = Run(repo, work, work / "artifacts", 120)
                 result = run.run("cargo", "run", "--offline", "--quiet")
                 self.assertEqual(result.text().strip(), name)
+
+    def test_build_storage_checks_real_cargo_output_and_free_space(self):
+        from thala_testpilot.process import CheckFailed
+        from thala_testpilot.workloads import build_storage
+
+        with patch.dict(
+            os.environ, {"THALA_TESTPILOT_TARGET": str(self.path / "builds")}
+        ):
+            run = Run(ROOT, self.path, self.path / "results", 120)
+            result = build_storage(run)
+            for key, path in (
+                ("root", Path("/")),
+                ("repo", ROOT),
+                ("target", run.target),
+                ("scratch", run.work),
+                ("tmp", Path(run.env["TMPDIR"])),
+            ):
+                row = result["storage"][key]
+                self.assertEqual(row["device"], path.stat().st_dev)
+                self.assertGreater(row["total_bytes"], 0)
+                self.assertLessEqual(0, row["available_bytes"])
+                self.assertLessEqual(row["available_bytes"], row["total_bytes"])
+            self.assertEqual(list(run.target.iterdir()), [])
+            run.env["CARGO_TARGET_DIR"] = str(self.path / "different")
+            with self.assertRaisesRegex(CheckFailed, "Cargo"):
+                build_storage(run)
 
     def test_isolated_home_and_deadline(self):
         with patch.dict(

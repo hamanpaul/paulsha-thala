@@ -12,6 +12,8 @@
 
 ## 測試
 
+使用副碟建置時，先以 [`measure-build-storage`](../testpilot/README.md) 核對 Cargo 與測試暫存所在裝置。切換磁碟後，另以 `measure-jpv8-phases` 檢查寫鎖和提交耗時，再比較測試時間。
+
 `test-fixture-cleanup` 在專用暫存目錄執行四項回歸，涵蓋技能快取、掛載、release 與 Dockerfile 生成的唯讀目錄。四項都要通過，連結指向的外部檔案和目錄權限必須保持原狀，結束時 `remaining` 必須是零。請以一般帳號執行，root 可以刪除唯讀目錄中的檔案。
 
 先在候選版安裝 plugin。設定 `THALA_TESTPILOT_REPO` 指向待測目錄，兩版各自沿用該目錄的 Cargo target。TestPilot 為每個案例建立拋棄式 HOME。第一次可能含建置，之後沿用建置結果。若要比較三輪熱建置，先用相同設定跑過一次。

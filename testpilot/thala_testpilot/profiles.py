@@ -299,3 +299,51 @@ def test_profiles(run: Run) -> dict:
         "tests": reference["tests"].total(),
         "skipped": reference["ignored"].total(),
     }
+
+
+def sqlite_counters(run: Run) -> dict:
+    # 僅比較獨立的測試產物，避免改變正式版的統計介面或沿用其他 profile 的快取。
+    cargo = ("cargo", "test", "--locked", "-p", "thala-testkit", "--lib")
+    contexts = {}
+    for setting in (1, 0):
+        label = f"memstatus-{setting}"
+        ctx = Run(
+            run.root, run.work / label, run.out / label, run.end - time.monotonic()
+        )
+        ctx.target = ctx.work / "target"
+        ctx.env["CARGO_TARGET_DIR"] = str(ctx.target)
+        ctx.env["LIBSQLITE3_FLAGS"] = f"-DSQLITE_DEFAULT_MEMSTATUS={setting}"
+        ctx.run(*cargo, "--no-run")
+        libs = list(ctx.target.glob("debug/build/libsqlite3-sys-*/out/libsqlite3.a"))
+        check(len(libs) == 1, "找不到唯一的 SQLite 靜態程式庫")
+        disabled = b"DEFAULT_MEMSTATUS=0\x00" in libs[0].read_bytes()
+        check(disabled == (setting == 0), "SQLite 的記憶體統計選項不符")
+        contexts[setting] = ctx
+    reference = None
+    samples = []
+    for threads in (1, 4, 10):
+        for round_id in range(4):
+            for setting in (1, 0) if round_id % 2 == 0 else (0, 1):
+                ctx = contexts[setting]
+                outcome = ctx.run(*cargo, "--", f"--test-threads={threads}", merge=True)
+                counts, execution = inventory_result(ctx, outcome)
+                if reference is None:
+                    reference = counts
+                check(counts == reference, "測試名稱、次數或忽略狀態不同")
+                samples.append(
+                    dict(
+                        memstatus=setting,
+                        threads=threads,
+                        round=round_id + 1,
+                        **execution,
+                    )
+                )
+                (run.out / "samples.json").write_text(
+                    json.dumps(samples, indent=2) + "\n"
+                )
+    return {
+        "profiles": len(contexts),
+        "samples": len(samples),
+        "tests": reference["tests"].total(),
+        "skipped": reference["ignored"].total(),
+    }

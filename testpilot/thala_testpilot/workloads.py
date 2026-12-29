@@ -40,7 +40,7 @@ from .monitor import (
     subscriptions,
 )
 from .process import CheckFailed, Run, check
-from .profiles import profiles, test_profiles
+from .profiles import profiles, sqlite_counters, test_profiles
 from .randomized import randomized
 from .raw_usage import raw_usage
 from .release import bundle, inspect_bins, symbol_sizes, test_binaries
@@ -163,6 +163,7 @@ actions = {
     "pinned": pinned,
     "profiles": profiles,
     "test-profiles": test_profiles,
+    "sqlite-counters": sqlite_counters,
     "startup": startup,
     "symbols": symbol_sizes,
     "ship-paths": ship_paths,

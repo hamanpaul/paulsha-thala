@@ -59,6 +59,7 @@ out="$PWD/target/testpilot"
 | 並行時窗、隔離證據與稽核簽收 | `compare-route-evidence`、`compare-receipts` |
 | job 接受狀態與資料庫結構 | `compare-acceptances`、`compare-migrations` |
 | LLVM 重複指令、daemon 測試建置 | `compare-profiles-outline`、`compare-test-profiles` |
+| SQLite 全域記憶體統計在不同執行緒數下的成本 | `compare-sqlite-counters` |
 | provider 冷卻與 gate 失敗記錄 | `test-throttle-suspension`、`test-provider-throttle`、`compare-provider-states`、`compare-provider-deadlines`、`compare-gate-findings`、`compare-gate-streams` |
 | doctor、隔離證據與歷史報表 | `test-isolation`、`measure-doctor-merge`、`compare-doctor-cycle`、`compare-report-history` |
 | planner 輸出、子 claim、candidate 參照、finding | `compare-planner-outputs`、`compare-child-names`、`compare-candidate-references`、`compare-finding-order` |

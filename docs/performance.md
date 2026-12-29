@@ -34,6 +34,8 @@ unset THALA_TEST_SKIP_WALL_CLOCK THALA_TESTPILOT_TARGET
 安裝仍只讀取 `/proc/locks`。若未命中且相鄰兩次清單不同，最多讀取 8 次。
 這能降低分段讀取時其他鎖消失導致的漏失，無法保證取得同一瞬間的全系統鎖清單。
 
+用 `measure-jpv8-phases` 拆解同一個 p99 樣本中的兩筆寫入交易。Core 先在第一筆核對是否要關閉舊 runtime 的 down gate，再執行派工交易。兩者都先取得寫鎖。鎖等待時間與提交時間分開報告，取樣階段不輸出紀錄。若未達 JPV8 門檻，仍保留所有已完成的批次，並回報失敗。
+
 用 `measure-workspace-cpu` 逐一記錄完整測試中各執行檔的耗時、CPU 與記憶體。多個 gate 同時壓測時，可分開用 `test-jpv8`、`test-core-restart` 和 `test-install-lock-writers` 核對派工 p99、快速重啟告警和鎖的持有者，再重跑完整測試。
 
 `test-workspace-inventory` 保存候選版的完整測試與忽略清單。用 [TestPilot 核對預設忽略的測試](../testpilot/README.md#核對預設忽略的測試) 連結 root、來賓和容器的額外執行紀錄。缺項和失敗均會讓核對失敗。

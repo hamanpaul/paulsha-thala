@@ -1,5 +1,6 @@
 ### Changed
 
+- TestPilot 可記錄 JPV8 交錯派工的取得寫鎖、執行與提交耗時，核對各批寫入速率及原有 p99 判準。
 - Linux 測試提早分派耗時較長的目標，先安排離線腳本與跨程序等待，減少 JPV8 取樣時的磁碟競爭。保留同名目標去重和文件測試。
 - TestPilot 單獨執行 daemon 函式庫測試和逐項計時前，會先以 Cargo 的 test 設定建置同一候選版本的 thala-fake-harness。WP4a2 共用這個建置步驟。
 - TestPilot 可量測每個測試執行檔的 CPU、耗時與峰值記憶體，核對完整 gate 的執行次數及清單。

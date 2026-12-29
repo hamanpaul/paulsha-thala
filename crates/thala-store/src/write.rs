@@ -109,6 +109,32 @@ pub fn thread_tx_trace_for_test() -> TxTrace {
     TX_TRACE.with(std::cell::Cell::get)
 }
 
+// 只在量測期間記錄當前執行緒的交易，避免併入背景 worker 的等待。
+#[cfg(all(feature = "test-support", debug_assertions))]
+thread_local! {
+    static TX_TIMINGS: std::cell::RefCell<Option<Vec<[u128; 4]>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 依完成順序記錄取得寫鎖、執行、提交的奈秒數，以及取得寫鎖的 busy 回呼數。
+#[cfg(all(feature = "test-support", debug_assertions))]
+#[doc(hidden)]
+pub fn time_transactions_for_test<T>(operation: impl FnOnce() -> T) -> (T, Vec<[u128; 4]>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TX_TIMINGS.with_borrow_mut(|rows| *rows = None);
+        }
+    }
+    TX_TIMINGS.with_borrow_mut(|rows| {
+        assert!(rows.is_none());
+        *rows = Some(Vec::with_capacity(2));
+    });
+    let _reset = Reset;
+    let result = operation();
+    let times = TX_TIMINGS.with_borrow_mut(|rows| rows.take().unwrap());
+    (result, times)
+}
+
 /// busy handler：每次 SQLite 因寫鎖被佔用而回呼即計數，並在與原 busy_timeout 相同的期限內重試。
 #[cfg(debug_assertions)]
 fn counting_busy_handler(_attempts: i32) -> bool {
@@ -983,6 +1009,11 @@ fn retry_immediate<T>(
     let configured_timeout_ms: i64 =
         connection.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
     let configured_timeout = Duration::from_millis(configured_timeout_ms.max(0) as u64);
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    let timed = TX_TIMINGS.with_borrow(|rows| {
+        rows.is_some()
+            .then(|| thread_tx_trace_for_test().busy_waits)
+    });
     let started = Instant::now();
     #[cfg(feature = "test-support")]
     let retry_now = |busy: bool| {
@@ -1021,13 +1052,34 @@ fn retry_immediate<T>(
         install_counting_busy_handler(connection, busy_wait)?;
         match Transaction::new_unchecked(connection, TransactionBehavior::Immediate) {
             Ok(tx) => {
+                #[cfg(all(feature = "test-support", debug_assertions))]
+                let acquired = timed.map(|before| {
+                    (
+                        Instant::now(),
+                        thread_tx_trace_for_test().busy_waits - before,
+                    )
+                });
                 connection.busy_timeout(configured_timeout)?;
                 trace_tx(|trace| trace.begins += 1);
                 let witness = WitnessScope::enter(connection);
                 let result = operation(&tx)?;
                 witness.flush(&tx)?;
                 drop(witness);
+                #[cfg(all(feature = "test-support", debug_assertions))]
+                let commit = acquired.map(|(held, busy)| (held, busy, Instant::now()));
                 tx.commit()?;
+                #[cfg(all(feature = "test-support", debug_assertions))]
+                if let Some((held, busy, committing)) = commit {
+                    let ended = Instant::now();
+                    TX_TIMINGS.with_borrow_mut(|rows| {
+                        rows.as_mut().unwrap().push([
+                            (held - started).as_nanos(),
+                            (committing - held).as_nanos(),
+                            (ended - committing).as_nanos(),
+                            u128::from(busy),
+                        ])
+                    });
+                }
                 trace_tx(|trace| trace.commits += 1);
                 return Ok(result);
             }

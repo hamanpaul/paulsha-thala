@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import tempfile
+from statistics import median
 
 from .build import executable
 from .inventory import RESULT, inventory
@@ -47,6 +49,92 @@ def io_times(lines):
             elif (start := held.pop(key, None)) is not None and now >= start:
                 writes.append(now - start)
     return {"busy": busy, "sync_us": syncs, "write_us": writes, "sleeps_ns_us": sleeps}
+
+
+def dispatch_batches(output: str) -> list:
+    lines = re.findall(r"jpv8_timings=([^\r\n]+)", output)
+    check(len(lines) == 1, "JPV8 必須有一份交錯派工紀錄")
+    records = json.loads(lines[0])
+    check(isinstance(records, list) and 1 <= len(records) <= 3, "JPV8 批次數無效")
+    for number, (baseline, loaded, a, b, rate, passed) in enumerate(records, 1):
+        for samples, p99 in [(baseline, a), (loaded, b)]:
+            check(len(samples) == 120, "JPV8 取樣數不符")
+            for ns, rows in samples:
+                check(
+                    type(ns) is int
+                    and len(rows) == 2
+                    and all(
+                        len(row) == 4 and all(type(n) is int and n >= 0 for n in row)
+                        for row in rows
+                    )
+                    and ns >= sum(sum(row[:3]) for row in rows),
+                    "JPV8 派工交易的計數或時間不符",
+                )
+            check(
+                type(p99) is int and dispatch_costs(samples)["p99_ns"] == p99,
+                "JPV8 p99 與樣本不符",
+            )
+        check(
+            type(rate) in (float, int)
+            and math.isfinite(rate)
+            and rate >= 0
+            and passed is (rate >= 50 and b - a <= max(a // 10, 20_000_000)),
+            "JPV8 派工速率或延遲判定不符",
+        )
+        check(not passed or number == len(records), "JPV8 成功後不得另取樣")
+    return records
+
+
+def dispatch_costs(samples: list) -> dict:
+    # 同一筆 p99 樣本的兩筆交易才能和它的派工延遲對照。相同耗時按取樣順序。
+    ns, rows = sorted(samples, key=lambda item: item[0])[118]
+    return {
+        "p99_ns": ns,
+        "transactions": rows,
+        "median_lock_ns": [
+            median(row[1][index][0] for row in samples) for index in range(2)
+        ],
+    }
+
+
+def jpv8_phases(run: Run) -> dict:
+    result = run.run(
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "thala-daemon",
+        "--features",
+        "test-support",
+        "--lib",
+        "--",
+        "--show-output",
+        "--exact",
+        "core_loop::m5_wp14_tests::m5_jpv8_provider_unavailable_records_missing_never_blocks_dispatch",
+        env={"THALA_TEST_JPV8_TIMINGS": "1"},
+        merge=True,
+        require_success=False,
+    )
+    output = result.text()
+    rows = dispatch_batches(output)
+    (run.out / "dispatch.json").write_text(json.dumps(rows) + "\n")
+    summaries = RESULT.findall(output)
+    check(bool(summaries), "JPV8 缺少測試摘要")
+    _, passed, failed, ignored, _, _ = summaries[-1]
+    return dict(
+        result.metrics(),
+        passed=int(passed),
+        failed=int(failed),
+        ignored=int(ignored),
+        batches=len(rows),
+        samples=240 * len(rows),
+        met=rows[-1][-1],
+        costs=[
+            {"baseline": dispatch_costs(row[0]), "worker": dispatch_costs(row[1])}
+            for row in rows
+        ],
+        writes_per_second=[r[4] for r in rows],
+    )
 
 
 def jpv8_io(run: Run) -> dict:

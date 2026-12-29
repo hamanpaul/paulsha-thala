@@ -31,7 +31,7 @@ mod m5_pair_run_script {
     const HARNESS_VERSION: &str = "9.9.9-fixture";
 
     const DOCKER_STUB: &str = r#"#!/usr/bin/env python3
-import ctypes, json, os, subprocess, sys, threading
+import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["DOCKER_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\n")
@@ -88,6 +88,7 @@ if sub == "run":
         elif arg == "/opt/thala/cargo-vendor":
             arg = os.environ["FAKE_CARGO_VENDOR"]
         rest.append(arg)
+    import ctypes, subprocess, threading
     # Host 上沒有容器 init：用 subreaper 收割已知 fixture sleep，避免孤兒 zombie
     # 讓 gate 的 kill(pid, 0) 誤判。只 wait 這個 pid，不掃描或終止其他行程。
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:

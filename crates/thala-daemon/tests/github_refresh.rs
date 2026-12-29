@@ -754,6 +754,17 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
     use thala_domain::job::{JobOutcome, JobState};
     use thala_domain::projection::MonitorReply;
     use thala_domain::release::DispatchGateReason;
+    // 僅在量測案例記錄階段耗時。等到全部斷言結束才印出，避免干擾請求間隔。
+    let timed = std::env::var_os("THALA_TEST_FORGE_TIMINGS").is_some();
+    let mut timings = Vec::new();
+    let mut last = std::time::Instant::now();
+    let mut mark = |phase: &'static str, p95: Option<Duration>| {
+        if timed {
+            let end = std::time::Instant::now();
+            timings.push((phase, (end - last).as_nanos(), p95.map(|d| d.as_nanos())));
+            last = end;
+        }
+    };
     let (runtime, mut config, connection, template) = c6_runtime_fixture();
     let runtime = &runtime;
     let connection = &connection;
@@ -815,7 +826,9 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
                 .join("core-tick.json")
                 .is_file()
     });
+    mark("setup", None);
     let baseline = monitor_p95(&config.paths.monitor_endpoint);
+    mark("baseline", Some(baseline));
     assert!(!log.exists(), "baseline must not perform forge I/O");
     thala_store::write::set_dispatch_gate(
         connection,
@@ -845,7 +858,9 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
         );
         let calls = std::fs::read_to_string(&log).unwrap().lines().count();
         assert_eq!(calls, index + 1);
+        mark("response", None);
         let measured = monitor_p95(&config.paths.monitor_endpoint);
+        mark("monitor", Some(measured));
         assert!(
             measured <= baseline * 2,
             "same-runtime monitor p95 {measured:?} exceeds twice baseline {baseline:?}"
@@ -940,6 +955,7 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
                 "{claim} must retain a next step"
             );
         }
+        mark("claims", None);
         if controlled {
             // 讓真正的 worker 在到期前一秒核對 SQLite，包含最後一段 240 秒的退避。
             let deadline = until.unwrap();
@@ -967,6 +983,13 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
                 || charged_requests(connection) > calls as u64,
             );
         }
+        mark("deadline", None);
+    }
+    if timed {
+        println!(
+            "forge_timings_ns={}",
+            serde_json::to_string(&timings).unwrap()
+        );
     }
 }
 

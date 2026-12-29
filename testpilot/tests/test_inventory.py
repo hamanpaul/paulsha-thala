@@ -21,6 +21,36 @@ from thala_testpilot.inventory import (
     workspace_cpu,
 )
 from thala_testpilot.process import CheckFailed, Run, Sample
+from thala_testpilot.workloads import forge_phases
+
+
+class ForgeTimingTests(unittest.TestCase):
+    def test_forge_phases_require_all_three_deadlines_and_p95(self):
+        def capture(data):
+            return "forge_timings_ns=" + json.dumps(data) + "\n"
+
+        one = [
+            ["response", 12, None],
+            ["monitor", 31, 20],
+            ["claims", 11, None],
+            ["deadline", 3, None],
+        ]
+        rows = [["setup", 4, None], ["baseline", 30, 10]] + one * 3
+        text = capture(rows)
+        metrics = forge_phases(text)
+        self.assertEqual(metrics["phase_ns"]["deadline"], [3] * 3)
+        self.assertEqual(metrics["monitor_p95_ns"], [10, 20, 20, 20])
+        for bad in (
+            "",
+            text * 2,
+            "forge_timings_ns=[",
+            capture([[]]),
+            capture(rows[:-1]),
+            capture(rows[:1] + [["baseline", 30, 9]] + rows[2:]),
+            capture(rows[:-1] + [["deadline", -1, None]]),
+        ):
+            with self.assertRaises(CheckFailed):
+                forge_phases(bad)
 
 
 def commit_state(run):

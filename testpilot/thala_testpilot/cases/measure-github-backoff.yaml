@@ -1,0 +1,27 @@
+id: measure-github-backoff
+name: 逐段量測 403 退避、監控 p95、工作進度和期限核對
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - forge-timing
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - github_refresh
+  - --
+  - --show-output
+  - --exact
+  - c6_subset_github_403_backoff_monitor_responsive
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 1
+    failed: 0
+    ignored: 0
+    phases: 14

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 from .build import probe_case
@@ -29,7 +30,7 @@ from .monitor import (
     status_latency,
     subscriptions,
 )
-from .process import Run, check
+from .process import CheckFailed, Run, check
 from .profiles import profiles, test_profiles
 from .randomized import randomized
 from .raw_usage import raw_usage
@@ -90,6 +91,41 @@ def cargo(run: Run, subcommand: str, *args: str) -> dict:
         subcommand in {"test", "check", "fmt", "clippy", "build"}, "不支援的 Cargo 命令"
     )
     return summary(run.run("cargo", subcommand, *args, merge=True))
+
+
+def forge_phases(output: str) -> dict:
+    lines = re.findall(r"^forge_timings_ns=(.+)$", output, re.MULTILINE)
+    check(len(lines) == 1, "403 退避須有一份分段計時")
+    try:
+        rows = json.loads(lines[0])
+    except json.JSONDecodeError as exc:
+        raise CheckFailed("403 分段計時並非 JSON") from exc
+    check(
+        isinstance(rows, list)
+        and all(isinstance(r, list) and len(r) == 3 for r in rows),
+        "403 分段計時欄位不完整",
+    )
+    expected = ["setup", "baseline"] + ["response", "monitor", "claims", "deadline"] * 3
+    check([r[0] for r in rows] == expected, "403 退避階段遺漏、重複或順序不符")
+    durations = {}
+    p95 = []
+    for phase, elapsed, latency in rows:
+        check(type(elapsed) is int and elapsed >= 0, "403 階段耗時無效")
+        durations.setdefault(phase, []).append(elapsed)
+        if phase in ("baseline", "monitor"):
+            check(type(latency) is int and 0 <= latency <= elapsed, "403 監控 p95 無效")
+            p95.append(latency)
+        else:
+            check(latency is None, "非監控階段出現 p95")
+    check(max(p95[1:]) <= 2 * p95[0], "403 監控超過基準兩倍")
+    return {"phase_ns": durations, "monitor_p95_ns": p95, "phases": len(rows)}
+
+
+def forge_timing(run: Run, *args: str) -> dict:
+    sample = run.run(
+        "cargo", "test", *args, env={"THALA_TEST_FORGE_TIMINGS": "1"}, merge=True
+    )
+    return {**summary(sample), **forge_phases(sample.text())}
 
 
 def regressions(run: Run, script: str, *options: str) -> dict:
@@ -197,5 +233,6 @@ actions = {
     "probe": probe_case,
     "gate": gate,
     "cargo": cargo,
+    "forge-timing": forge_timing,
     "regressions": regressions,
 }

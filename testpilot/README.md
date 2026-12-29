@@ -31,7 +31,7 @@ out="$PWD/target/testpilot"
 | Linux 派送延遲與暫存目錄 | `measure-jpv8-io`、`measure-jpv8-tmpfs`、`test-workspace-tmpfs` |
 | WP14b 建置識別、Core 重啟、provider 故障和 dispatch 時限 | `test-wp14b`、`test-jpv8`、`test-core-restart` |
 | GitHub 限流、重試與監控 | `test-github-backoff` |
-| 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall` |
+| 403 退避前一秒和到期當秒，另保留原本實等流程 | `test-github-backoff-deadline`、`test-github-backoff-wall`、`measure-github-backoff` |
 | daemon 函式庫全套與安裝跨程序觀察 | `test-daemon-lib`、`measure-daemon-intervals`、`test-installer-process` |
 | WP14d r3 還原、符號連結與繼承輸出管線的子程序截止時間 | `test-wp14d-r3` |
 | 關機未確認時拒絕移除，核對 30 秒期限內的探測及系統時間 | `test-shutdown-clock`、`test-shutdown-wall` |
@@ -328,6 +328,8 @@ THALA_TESTPILOT_REPORTS="$results" "$tp" --root "$summary" run thala --case repo
 `THALA_TESTPILOT_REPORTS` 可列出以冒號分隔的多個量測目錄。彙整時指定同一個 checkout 與 `THALA_TESTPILOT_BASE`。每個步驟開始及結束時都核對 commit 和來源樹。若切換版本，該步驟失敗。若有已暫存、未暫存或未追蹤的檔案，仍可做開發測試，但 `checkout_clean` 為 `false` 的量測不能納入正式報告。舊封存資料缺少這個欄位時沿用原檢查。報告拒絕來源有異動、不同的 Core 或 plugin、尚未結束、重複輪次和缺少配對的資料。各案例通過與否都會列出。若來源有失敗，仍產生報告並讓報告案例回報失敗。只有通過的成對量測納入倍率。尚未進入步驟就失敗的案例會標示無法核對版本。
 
 ### 核對同版實等與快速測試
+
+用 `measure-github-backoff` 重跑 403 快速版並取得分段時間。結果中的 `phase_ns` 保留 14 段耗時，`monitor_p95_ns` 依次列出基準及三次 403 後的 p95，單位都是奈秒。四組各以 100 條新連線取樣。若漏掉一段、先後順序改變或任一組超過基準兩倍，案例失敗。
 
 `report-test-clocks` 讀取同一個 commit、來源樹及外掛產生的測試結果。每組都須同時提供系統時間與快速版。Rust 另核對目標、每個通過的測試名稱及重複次數，Python RC 核對回歸數量。可只比較一組，也可合併 403、SQLite 爭鎖、替換安裝、關機與 RC 五組。任何來源失敗、缺少對照或內容不同都無法通過。
 

@@ -1917,6 +1917,58 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod launch_validation_tests {
     #[test]
+    fn baseline_paths_keep_last_value_and_first_sixteen_plus_omission() {
+        use super::{baseline_mismatch_paths, Digest, TrackedFileBaseline};
+        let file = |path: &str, mode, byte| TrackedFileBaseline {
+            path: path.to_owned(),
+            mode,
+            digest: Digest([byte; 32]),
+        };
+        let mut left = vec![
+            file("z", 2, 3),
+            file("d", 2, 4),
+            file("a", 2, 1),
+            file("b", 2, 1),
+            file("c", 2, 1),
+            file("d", 2, 1),
+        ];
+        let mut right = vec![
+            file("a", 2, 3),
+            file("e", 2, 5),
+            file("c", 1, 1),
+            file("d", 2, 1),
+            file("a", 2, 1),
+            file("b", 2, 4),
+        ];
+        fn reported(items: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+            items
+                .into_iter()
+                .take(17)
+                .map(|p| p.as_ref().to_owned())
+                .collect()
+        }
+        assert_eq!(
+            reported(baseline_mismatch_paths(&mut left, &mut right)),
+            ["b", "c", "e", "z"]
+        );
+        let mut paths = (0..24)
+            .rev()
+            .map(|i| file(&format!("file-{i:02}"), 1, 2))
+            .collect::<Vec<_>>();
+        let mut equal = paths.clone();
+        assert!(reported(baseline_mismatch_paths(&mut paths, &mut equal)).is_empty());
+        let first = (0..17).map(|i| format!("file-{i:02}")).collect::<Vec<_>>();
+        assert_eq!(
+            reported(baseline_mismatch_paths(&mut paths, &mut [])),
+            first
+        );
+        assert_eq!(
+            reported(baseline_mismatch_paths(&mut [], &mut equal)),
+            first
+        );
+    }
+
+    #[test]
     fn s11_6_container_wrapper_refuses_same_uid_or_privileged_identity() {
         use thala_domain::job::JobIsolation::{SameUidOptIn, UidSeparated};
         let core = Some((23003, 23003));

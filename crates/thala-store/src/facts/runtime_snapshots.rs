@@ -503,6 +503,13 @@ fn visit(
             if count == DIRECT_ROWS + 1 {
                 limit = thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(7));
             }
+            // 長歷史沿索引單向讀取。唯讀連線可交還已用完的頁面，保留仍在用的游標、
+            // 交易和呼叫端的快取設定。不在開檔時提早讀取資料庫。
+            if count % DIRECT_ROWS == 0
+                && connection.is_readonly(rusqlite::MAIN_DB).unwrap_or(false)
+            {
+                let _ = connection.release_memory();
+            }
             // 前一批送出後才為下一批開執行緒，短查詢不必一次建立全部執行緒。
             if workers.pending.len() < limit && workers.idle.is_empty() {
                 match Worker::start(scope, kind) {

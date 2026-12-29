@@ -13,7 +13,7 @@ test-support = []
 
 [dependencies]
 thala-domain.workspace = true
-rusqlite = { workspace = true, features = ["hooks"] }
+rusqlite = { workspace = true, features = ["hooks", "release_memory"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

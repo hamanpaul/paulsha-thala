@@ -71,6 +71,7 @@ from .timings import (
     usage_cost,
     wait_errors,
     wait_pair,
+    workflow_cycles,
 )
 from .transactions import (
     authorizer,
@@ -303,6 +304,7 @@ actions = {
     "ledger-store": ledger_store,
     "dispatch-cache": dispatch_cache,
     "job-windows": job_windows,
+    "workflow-cycles": workflow_cycles,
     "statement-cache": statement_cache,
     "statement-inventory": statement_inventory,
     "authorizer": authorizer,

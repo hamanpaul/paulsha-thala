@@ -1,0 +1,18 @@
+id: compare-workflow-cycles
+name: 核對工作流程的依賴與循環診斷，對照共用路徑與長鏈耗時
+tools:
+- cargo
+- rustc
+- taskset
+- git
+steps:
+- id: run
+  command:
+  - workflow-cycles
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    checks: 16807
+    samples: 84
+    workloads: 6

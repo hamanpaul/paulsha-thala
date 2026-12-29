@@ -290,6 +290,8 @@ cargo test -p thala-store --test write_transitions job_results_keep_sequence_ord
 
 ## 下一步與判斷
 
+驗證工作流程時，依名稱順序從尚未檢查的 producer 出發，移除已走過的依賴。遇到走過的名稱時，只須比對目前路徑。第一次形成的循環仍從第一個重複的名稱開始報告。`compare-workflow-cycles` 對照全部五個位置各自不指定來源、指定任一位置或指定不存在的來源，另量測六組不同長度與形狀的依賴。
+
 推導時只在第二次按 job 查找 plan 輸出時建立索引。選取最新 plan 時倒序檢查，取得有效 plan 後跳過排序較早或同鍵的結果。其他審查仍依原順序選取。讀取 workflow、spec、授權與 plan 時直接借用 SQLite 欄位，保留父 claim 的 plan 內容無法解析與讀取失敗的不同處理。派工共用目前 job 的計數查詢，未收取的 job 仍包含已被取代的嘗試。
 
 ```bash

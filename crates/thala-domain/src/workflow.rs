@@ -186,7 +186,7 @@ impl Workflow {
                 _ => {}
             }
         }
-        if let Some(cycle) = find_cycle(&graph) {
+        if let Some(cycle) = find_cycle(graph) {
             errors.push(WorkflowError::CycleInChaining(
                 cycle.into_iter().map(str::to_owned).collect(),
             ));
@@ -273,18 +273,21 @@ fn first_duplicate<'a>(mut values: impl Iterator<Item = &'a str>) -> Option<&'a 
     values.find(|value| !seen.insert(*value))
 }
 
-fn find_cycle<'a>(graph: &BTreeMap<&'a str, &'a str>) -> Option<Vec<&'a str>> {
-    for start in graph.keys().copied() {
-        let mut path = Vec::new();
+fn find_cycle<'a>(mut graph: BTreeMap<&'a str, &'a str>) -> Option<Vec<&'a str>> {
+    // 每個名稱只有一條出邊。從最小的剩餘名稱出發，已走過且沒有環的路徑可直接略過。
+    let mut path = Vec::new();
+    while let Some((&start, _)) = graph.first_key_value() {
+        path.clear();
         let mut current = start;
-        while let Some(next) = graph.get(current).copied() {
-            if let Some(pos) = path.iter().position(|node| *node == current) {
-                let mut cycle = path[pos..].to_vec();
-                cycle.push(current);
-                return Some(cycle);
-            }
+        while let Some(next) = graph.remove(current) {
             path.push(current);
             current = next;
+        }
+        // 走到這次的路徑內才構成環，保留首次重複的名稱作為首尾。
+        if let Some(pos) = path.iter().position(|node| *node == current) {
+            path.drain(..pos);
+            path.push(current);
+            return Some(path);
         }
     }
     None

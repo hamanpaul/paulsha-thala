@@ -68,6 +68,7 @@ class PluginTests(unittest.TestCase):
                 "test-github-backoff-wall",
                 "compare-dispatch-gates",
                 "compare-job-history",
+                "compare-workflow-cycles",
                 "compare-provider-states",
                 "test-throttle-suspension",
                 "test-provider-throttle",

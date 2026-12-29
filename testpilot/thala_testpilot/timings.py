@@ -646,18 +646,28 @@ def process_start(run: Run) -> dict:
 
 
 def job_windows(run: Run) -> dict:
+    return paired_outputs(run, "job_windows", "容器與 job 時窗", 8192, 30)
+
+
+def workflow_cycles(run: Run) -> dict:
+    return paired_outputs(run, "workflow_cycles", "工作流程依賴", 16807, 6)
+
+
+def paired_outputs(
+    run: Run, probe: str, title: str, checks: int, workloads: int
+) -> dict:
     before, rev = baseline(run)
-    variants = build_pair(run, before, "job_windows")
+    variants = build_pair(run, before, probe)
     hashes = []
     for _, ctx, tool in variants:
         output = ctx.run(tool)
         with output.stdout.open("rb") as f:
             check(
-                sum(1 for line in f if line.startswith(b"[")) == 8192,
-                "容器與 job 時窗案例數不同",
+                sum(1 for line in f if line.startswith(b"[")) == checks,
+                f"{title}案例數不同",
             )
         hashes.append(digest(output.stdout))
-    check(hashes[0] == hashes[1], "容器判定或回呼順序不同")
+    check(hashes[0] == hashes[1], f"{title}輸出或順序不同")
     cpu = str(min(os.sched_getaffinity(0)))
     rows = []
     expected = {}
@@ -673,7 +683,7 @@ def job_windows(run: Run) -> dict:
                     and int(ns) > 0
                     and answer.startswith("[")
                     and expected.setdefault(name, answer) == answer,
-                    "job 時窗計時輸出或判定不同",
+                    f"{title}計時輸出或判定不同",
                 )
                 seen.add(name)
                 if trial:
@@ -687,12 +697,13 @@ def job_windows(run: Run) -> dict:
                         }
                     )
             check(
-                len(seen) == 30 and seen == expected.keys(), "job 時窗的量測資料不完整"
+                len(seen) == workloads and seen == expected.keys(),
+                f"{title}的量測資料不完整",
             )
     return {
         "baseline": rev,
         "cpu": int(cpu),
-        "checks": 8192,
+        "checks": checks,
         "sha256": hashes[0],
         **record(run, rows),
     }

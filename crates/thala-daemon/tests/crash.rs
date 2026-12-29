@@ -1638,21 +1638,32 @@ fn run_k6_core_crash_mid_harvest(kill_daemon_at_cut: bool) {
     );
     config.inherited_env.remove("THALA_TEST_CRASH_AT");
     if kill_daemon_at_cut {
+        // K6 檢查到 terminal 收取完成為止。daemon 可能在測試讀回結果前就完成下一次清理。
+        // 只在重啟的 daemon 準備寫入 Deleted 時暫停，Core 仍須自行完成收取。
+        let cleanup = thala_daemon::crash_point::CrashPoint::WorktreeAfterRefPersistedBeforeDeleted;
+        let cleanup_marker = pause_marker_path(&pause_dir, cleanup);
         let mut restarted = common::daemon::spawn_daemon_with_env(
             &runtime,
             &daemon_config,
-            &[("THALA_TEST_RUNTIME_EPOCH_FILE", k6_epoch_path.as_str())],
+            &[
+                ("THALA_TEST_RUNTIME_EPOCH_FILE", k6_epoch_path.as_str()),
+                ("THALA_TEST_PAUSE_AT", &serde_point_name(cleanup)),
+                ("THALA_TEST_PAUSE_DIR", pause_dir.to_str().unwrap()),
+            ],
         )
         .expect("restart the killed daemon to complete K6 recovery");
         assert!(
             common::poll_until(Duration::from_secs(10), || {
-                connection
+                let deleting = cleanup_marker.is_file();
+                let collected = connection
                     .query_row(
                         "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
                         rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
                         |row| row.get::<_, bool>(0),
                     )
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                assert!(!deleting || collected, "terminal 收取前不得清理工作目錄");
+                collected
             }),
             "restarted daemon did not collect the K6 terminal result; {}",
             common::daemon::core_restart_diagnostic(&mut restarted, &runtime)

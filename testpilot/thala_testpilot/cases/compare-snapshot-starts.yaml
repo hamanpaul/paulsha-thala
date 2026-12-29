@@ -1,0 +1,18 @@
+id: compare-snapshot-starts
+name: 以獨立程序交錯讀取三萬筆 snapshot，比較單核與平行讀取
+tools:
+- cargo
+- rustc
+- cc
+- taskset
+steps:
+- id: run
+  command:
+  - snapshot-starts
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    samples: 36
+    workloads: 2
+    sha256: a4c90119be478528ba7c6746b55468862c4f094aeb08b861fb91349b1d716d6d

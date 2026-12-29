@@ -1,0 +1,17 @@
+id: test-plugin
+name: 已安裝的 plugin 與 SDK 契約
+tools:
+- cargo
+- cc
+steps:
+- id: run
+  command:
+  - python
+  - plugin
+  timeout: 4500
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    python_tests: 24

@@ -1,6 +1,6 @@
 use crate::agent::is_gate_stage;
 use crate::authorization::{AgentModel, ApiFallback, IndependenceRequirement};
-use crate::budget::{balance, BudgetOwner, BudgetScope, Units};
+use crate::budget::{balance_for_entries, BudgetOwner, BudgetScope, LedgerEntry, Units};
 use crate::candidate::{
     candidate_ref_required, Candidate, CandidateIdentity, CandidateOrigin, SubjectSurfaces, Surface,
 };
@@ -8,8 +8,8 @@ use crate::closure::{Closure, DoneRecord};
 use crate::decision::DecisionKind;
 use crate::digest::Digest;
 use crate::evidence::{
-    evidence_admissible, evidence_applicability, Applicability, Evidence, EvidenceProducer,
-    EvidenceSubject, EvidenceVerdict, FindingDisposition, NotApplicableReason,
+    evidence_admissible_with_results, evidence_applicability, Applicability, Evidence,
+    EvidenceProducer, EvidenceSubject, EvidenceVerdict, FindingDisposition, NotApplicableReason,
 };
 use crate::facts::ClaimFacts;
 use crate::gate::{gate_self_modification, Gate, GateIdentity};
@@ -23,7 +23,7 @@ use crate::ids::{
 };
 use crate::job::{
     accept_job_result, stage_required_skill_digests_with_adopted, BindingMismatch, FailureClass,
-    InputManifest, JobOutcome, JobRef, JobResult, JobState, Recovery,
+    InputManifest, Job, JobOutcome, JobRef, JobResult, JobState, Recovery,
 };
 use crate::judgment::{
     promote, Judgment, JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply,
@@ -45,6 +45,8 @@ use crate::snapshot::{SnapshotBody, SnapshotKind};
 use crate::spec::VerificationKind;
 use crate::workflow::{ComparisonSchedule, KindParams, WorkflowKind};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "plan_review.rs"]
@@ -1225,6 +1227,60 @@ mod m3_wp1_selection_tests {
     }
 
     #[test]
+    fn stage_dispatch_balance_keeps_saturation_and_equal_sequence_order() {
+        use crate::budget::{balance, Budget, LedgerKind};
+        use crate::ids::{BudgetId, ReservationId, Seq};
+
+        let mut facts = development_facts("dispatch-balance");
+        let stage = StageId::from("review");
+        let budget = Budget::new(
+            BudgetId::from("active"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(30),
+        )
+        .unwrap();
+        let ready = budget_test_job(&facts, "review", "ready", "excluded", JobState::Ready, true);
+        let mut other = ready.clone();
+        other.r#ref.job = "second".into();
+        append_budget_account(
+            &mut facts.ledger,
+            &budget.id,
+            &ready.reservation,
+            &ready.r#ref,
+            4,
+            false,
+        );
+        facts.jobs.extend([other, ready]);
+        let mut entry = facts.ledger.pop().unwrap();
+        entry.reservation = ReservationId::from("retained");
+        let mut retained = Vec::new();
+        for (seq, kind, amount) in [
+            (2, LedgerKind::Reserve, 17),
+            (1, LedgerKind::Reserve, u64::MAX),
+            (1, LedgerKind::Reserve, 5),
+            (1, LedgerKind::Release, u64::MAX),
+            (2, LedgerKind::Settle, 3),
+        ] {
+            entry.seq = Seq(seq);
+            entry.kind = kind;
+            entry.amount = Units(amount);
+            retained.push(entry.clone());
+        }
+        entry.budget = BudgetId::from("elsewhere");
+        facts.ledger.push(entry);
+        facts.ledger.extend_from_slice(&retained);
+        let expected = balance(&budget, &retained);
+        assert_eq!(expected.remaining, Units(13));
+        assert_eq!(stage_dispatch_balance(&facts, &stage, &budget), expected);
+        facts.jobs.clear();
+        assert_eq!(
+            stage_dispatch_balance(&facts, &stage, &budget),
+            balance(&budget, &facts.ledger),
+        );
+    }
+
+    #[test]
     fn s7_2_budget_noncurrent_ready_and_launched_reservations_are_counted() {
         use crate::budget::{ledger_apply, Budget, BudgetOwner, BudgetScope};
         use crate::ids::{BudgetId, JobId, ReservationId};
@@ -1841,6 +1897,16 @@ impl NextStep {
         let mut actions = Vec::with_capacity(rest.len() + 1);
         actions.push(first);
         actions.extend(rest);
+        Self::from_actions(actions, diagnostics, trace)
+    }
+
+    // 已有完整清單時沿用原配置，保留至少一個動作的不變式。
+    fn from_actions(
+        actions: Vec<NextAction>,
+        diagnostics: Vec<Diagnostic>,
+        trace: DerivationTrace,
+    ) -> Self {
+        assert!(!actions.is_empty());
         Self {
             actions,
             diagnostics,
@@ -2262,14 +2328,17 @@ pub fn derive_next_step(
     }
 
     let live_tip = git.tip(&facts.claim.repo, &facts.claim.target_branch);
-    let mut current_facts = facts.clone();
-    current_facts.merge_queue.current_tip = live_tip.clone();
+    // tip 與授權通常已是最新。只有本輪需要覆寫時才複製整份資料。
+    let mut current_facts = Cow::Borrowed(facts);
+    if facts.merge_queue.current_tip != live_tip {
+        current_facts.to_mut().merge_queue.current_tip = live_tip.clone();
+    }
     let reconciled = reconcile(&current_facts, git);
     // 合併完成後的結案推導只認 plan 已釘選的 gate：合併後才進入受管分支的新 ship-required gate
     // 或已釘選 gate 的新 revision，不得讓已合併的 claim 變成 PlanInvalid（見 docs/gate-change-approval.md）。
     // facts-only 的畫面投影（evaluate_criteria_for_progress）另以收據事實套用同一規則。
     if merge_completed_for_claim(&current_facts, &reconciled) {
-        retain_pinned_gates(&mut current_facts);
+        retain_pinned_gates(current_facts.to_mut());
     }
     let definitions = check_definitions(&current_facts, &reconciled, Some(git));
     let (criteria, mut diagnostics) =
@@ -2303,14 +2372,19 @@ pub fn derive_next_step(
     if !facts.unresolved_isolation_incidents.is_empty() {
         return isolation_incident_blocked(facts, reconciled, definitions, criteria, diagnostics);
     }
-    let mut effective_facts = current_facts.clone();
+    // 目標或 gate 已更新時沿用同一份資料。只有排程階段暫時套用最新授權。
+    let mut effective_facts = current_facts;
+    let mut bound_authorization = None;
     if facts.authorization_latest_version > facts.claim.authorization_version {
         if let Some(latest) = facts
             .latest_authorization
             .as_ref()
             .filter(|authorization| authorization.version == facts.authorization_latest_version)
         {
-            effective_facts.authorization = latest.clone();
+            bound_authorization = Some(std::mem::replace(
+                &mut effective_facts.to_mut().authorization,
+                latest.clone(),
+            ));
             diagnostics.push(Diagnostic::ResourcePolicy(
                 "latest authorization applied to stage authorization and resource scheduling"
                     .into(),
@@ -2335,16 +2409,14 @@ pub fn derive_next_step(
     diagnostics.extend(producer_diagnostics);
     let authorized =
         apply_authorization(&effective_facts, &reconciled, producers.clone(), judgment);
-    diagnostics.extend(authorized.diagnostics.clone());
-    let scheduled = schedule_resources(&effective_facts, authorized.kept.clone());
-    diagnostics.extend(scheduled.diagnostics.clone());
+    let mut scheduled = schedule_resources(&effective_facts, authorized.kept.clone());
     let selection_traces = selection_traces_for(&effective_facts, &authorized, &scheduled);
-    let mut removed = authorized.removed.clone();
-    removed.extend(scheduled.removed.clone());
-    let mut judgments = producer_judgments
-        .into_iter()
-        .chain(authorized.judgments.clone())
-        .collect::<Vec<_>>();
+    diagnostics.extend(authorized.diagnostics);
+    diagnostics.append(&mut scheduled.diagnostics);
+    let mut removed = authorized.removed;
+    removed.append(&mut scheduled.removed);
+    let mut judgments = producer_judgments;
+    judgments.extend(authorized.judgments);
     judgments.sort_by(|left, right| left.id.cmp(&right.id));
     judgments.dedup_by(|left, right| left.id == right.id);
 
@@ -2381,25 +2453,19 @@ pub fn derive_next_step(
     let trace = DerivationTrace {
         reconciled,
         definitions,
-        criteria: criteria.clone(),
+        criteria,
         producers,
-        authorized: authorized.kept.clone(),
-        removed: removed.clone(),
+        authorized: authorized.kept,
+        removed,
         scheduled: trace_scheduled,
         judgments,
         queue_event,
         derived_approval,
     };
-    let reconciled_for_produce = trace.reconciled.clone();
-    let mut derivation = produce(
-        &current_facts,
-        &reconciled_for_produce,
-        &criteria,
-        scheduled,
-        removed,
-        diagnostics,
-        trace,
-    );
+    if let Some(bound) = bound_authorization {
+        effective_facts.to_mut().authorization = bound;
+    }
+    let mut derivation = produce(&effective_facts, scheduled, diagnostics, trace);
     if let Derivation::Continue(step) = &mut derivation {
         step.selection_traces = selection_traces;
     }
@@ -2512,8 +2578,7 @@ fn isolation_incident_blocked(
         queue_event: None,
         derived_approval: None,
     };
-    let first = actions.remove(0);
-    Derivation::Continue(NextStep::new(first, actions, diagnostics, trace))
+    Derivation::Continue(NextStep::from_actions(actions, diagnostics, trace))
 }
 
 // Project the authorization and scheduling decisions already made in this derivation.
@@ -2724,6 +2789,42 @@ pub(crate) fn reconcile_from_facts(facts: &ClaimFacts) -> Reconciled {
     reconcile_with_history(facts, None)
 }
 
+// 初次查找直接比對。只在實際有多筆查詢時才為同一批 job 建索引。
+pub(crate) fn job_lookup<'a>(
+    jobs: &'a [Job],
+    queries: usize,
+) -> impl FnMut(&JobRef) -> Option<&'a Job> {
+    let mut first = true;
+    let mut index = None;
+    move |id| {
+        if first || jobs.len() <= 48 {
+            first = false;
+            return jobs.iter().find(|job| &job.r#ref == id);
+        }
+        let find = index.get_or_insert_with(|| jobs_by_reference(jobs, queries));
+        find(id)
+    }
+}
+
+fn jobs_by_reference<'a>(
+    jobs: impl IntoIterator<Item = &'a Job> + Clone + 'a,
+    queries: usize,
+) -> impl Fn(&JobRef) -> Option<&'a Job> + 'a {
+    // 結果只有一、兩筆時直接搜尋。多次查詢才排序，同一 job 與 attempt 仍取第一筆。
+    let sorted = (queries > 2).then(|| {
+        let mut index = jobs.clone().into_iter().collect::<Vec<_>>();
+        index.sort_by(|left, right| left.r#ref.cmp(&right.r#ref));
+        index
+    });
+    move |id| {
+        let Some(index) = &sorted else {
+            return jobs.clone().into_iter().find(|job| &job.r#ref == id);
+        };
+        let i = index.partition_point(|job| &job.r#ref < id);
+        index.get(i).copied().filter(|job| &job.r#ref == id)
+    }
+}
+
 fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) -> Reconciled {
     let mut results = facts.pending_results.iter().collect::<Vec<_>>();
     results.sort_by(|left, right| {
@@ -2738,12 +2839,11 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
                 right.binding.job.attempt,
             ))
     });
-    let mut jobs = facts.jobs.iter().collect::<Vec<_>>();
-    jobs.sort_by(|left, right| left.r#ref.cmp(&right.r#ref));
+    let find_job = jobs_by_reference(&facts.jobs, results.len());
     let mut applied_results = Vec::new();
     let mut history_only = Vec::new();
     for result in results {
-        let Some(job) = jobs.iter().find(|job| job.r#ref == result.binding.job) else {
+        let Some(job) = find_job(&result.binding.job) else {
             history_only.push((result.binding.job.clone(), vec![BindingMismatch::JobId]));
             continue;
         };
@@ -2763,19 +2863,11 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         })
         .collect::<BTreeSet<_>>();
 
-    let mut operations = facts.git_operations.iter().collect::<Vec<_>>();
-    operations.sort_by(|left, right| {
-        (left.requested_seq, &left.id).cmp(&(right.requested_seq, &right.id))
-    });
     let mut pending_git_ops = Vec::new();
     let mut target_moved_to = None;
     let mut merge_reconciliation = None;
-    let mut merge_order = operations
-        .iter()
-        .rev()
-        .copied()
-        .filter(|operation| operation.kind == GitOperationKind::Merge);
-    if let Some(operation) = merge_order.next() {
+    // 原本取穩定升冪排序的最後一筆，鍵相同時仍以後者對帳。
+    if let Some(operation) = latest_merge(facts.git_operations.iter()) {
         match &operation.result {
             Some(GitOperationResult::Failed {
                 failure: GitOperationFailure::ExpectedTargetMismatch { actual },
@@ -2798,12 +2890,13 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
             }
         }
     }
-    for operation in &operations {
+    for operation in &facts.git_operations {
         if operation.kind != GitOperationKind::Merge && operation.result.is_none() {
             pending_git_ops.push(operation.id.clone());
         }
     }
-    pending_git_ops.sort();
+    // 後續依操作編號二分搜尋尚未完成的 git 操作。
+    pending_git_ops.sort_unstable();
 
     let current_source = current_source_for(facts, &contract_violation_jobs);
     let active_ship = current_source.as_ref().and_then(|source| {
@@ -2832,8 +2925,8 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         })
         .unwrap_or_default();
 
-    let mut retry_counts = BTreeMap::new();
-    let mut retry_counted_jobs = BTreeSet::new();
+    // 每個 job 與 attempt 只記一次，保留最先出現的 stage 和是否已符合重試條件。
+    let mut retry_jobs = BTreeMap::new();
     for result in &applied_results {
         if let JobOutcome::Failed(class) = result.outcome {
             if matches!(
@@ -2844,46 +2937,32 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
                     .isolation_retried_attempts
                     .contains(&result.binding.job))
             {
-                if let Some(job) = facts
-                    .jobs
-                    .iter()
-                    .find(|job| job.r#ref == result.binding.job)
-                {
-                    if retry_counted_jobs.insert(job.r#ref.clone()) {
-                        *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
-                    }
-                }
+                retry_jobs.insert(&result.binding.job, (None, true));
             }
         }
     }
-    for job_ref in &contract_violation_jobs {
-        if let Some(job) = jobs.iter().find(|job| &job.r#ref == job_ref) {
-            if retry_counted_jobs.insert(job.r#ref.clone()) {
-                *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
+    for job in &contract_violation_jobs {
+        retry_jobs.insert(job, (None, true));
+    }
+    for decision in &facts.decisions {
+        if let DecisionKind::CandidateNotRetained { job, .. } = &decision.kind {
+            retry_jobs.entry(job).or_default();
+        }
+    }
+    if !retry_jobs.is_empty() {
+        for job in &facts.jobs {
+            if let Some((stage, retry)) = retry_jobs.get_mut(&job.r#ref) {
+                stage.get_or_insert(&job.stage);
+                // candidate 未保留時，任一筆同次嘗試的已終止 builder 即符合條件。
+                *retry |= job.persona == Persona::Builder
+                    && matches!(job.state, JobState::Terminal { .. });
             }
         }
     }
-    let candidate_not_retained_jobs = facts
-        .decisions
-        .iter()
-        .filter_map(|decision| match &decision.kind {
-            DecisionKind::CandidateNotRetained { job, .. } => Some(job),
-            _ => None,
-        })
-        .filter(|job_ref| {
-            facts.jobs.iter().any(|job| {
-                job.r#ref == **job_ref
-                    && job.persona == Persona::Builder
-                    && matches!(job.state, JobState::Terminal { .. })
-            })
-        })
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    for job_ref in candidate_not_retained_jobs {
-        if let Some(job) = facts.jobs.iter().find(|job| job.r#ref == job_ref) {
-            if retry_counted_jobs.insert(job.r#ref.clone()) {
-                *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
-            }
+    let mut retry_counts = BTreeMap::new();
+    for (stage, retry) in retry_jobs.into_values() {
+        if let (Some(stage), true) = (stage, retry) {
+            *retry_counts.entry(stage.clone()).or_insert(0) += 1;
         }
     }
 
@@ -2917,7 +2996,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         })
         .map(|job| job.r#ref.clone())
         .collect::<Vec<_>>();
-    running_current.sort();
+    running_current.sort_unstable();
 
     let mut children_terminal = BTreeMap::new();
     for child in &facts.children {
@@ -3076,7 +3155,7 @@ pub(crate) fn check_definitions(
     if facts.workflow.validate().is_err() || facts.workflow.identity() != facts.claim.workflow {
         problems.push(DefinitionProblem::WorkflowMismatch);
     }
-    problems.sort_by_key(definition_problem_order);
+    problems.sort_unstable_by_key(definition_problem_order);
     problems.dedup();
     DefinitionStatus {
         ok: problems.is_empty(),
@@ -3125,57 +3204,100 @@ pub(crate) fn evaluate_criteria_for_progress(
     evaluate_criteria(facts, &reconciled, &definitions)
 }
 
+// 每輪只推進到已查過的最遠位置，重複的 identity 仍取原序第一個 gate。
+fn evidence_gates<'a>(gates: &'a [Gate]) -> impl FnMut(GateIdentity) -> Option<&'a Gate> {
+    let mut remaining = gates.iter();
+    let mut seen = BTreeMap::new();
+    move |identity| {
+        if let Some(&gate) = seen.get(&identity) {
+            return Some(gate);
+        }
+        for gate in remaining.by_ref() {
+            let key = gate.identity();
+            seen.entry(key).or_insert(gate);
+            if key == identity {
+                return Some(gate);
+            }
+        }
+        None
+    }
+}
+
+fn evidence_candidates<'a>(
+    candidates: &'a [Candidate],
+) -> impl FnMut(&CandidateId) -> Option<&'a Candidate> {
+    let mut by_id = None;
+    move |id| {
+        let first = candidates.first()?;
+        if &first.id == id {
+            return Some(first);
+        }
+        by_id
+            .get_or_insert_with(|| candidates_by_id(candidates))
+            .get(id)
+            .copied()
+    }
+}
+
 fn pending_result_evidence_admissibility(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
 ) -> (BTreeSet<EvidenceId>, Vec<Diagnostic>) {
     let mut inadmissible = BTreeSet::new();
     let mut diagnostics = Vec::new();
-    for evidence in &facts.evidence {
-        if !evidence.accepted {
-            continue;
+    if (facts.pending_results.is_empty() && reconciled.history_only.is_empty())
+        || !facts.evidence.iter().any(|item| item.accepted)
+    {
+        return (inadmissible, diagnostics);
+    }
+    let history = reconciled
+        .history_only
+        .iter()
+        .map(|(job, _)| job)
+        .collect::<BTreeSet<_>>();
+    // 每個 job 和 attempt 只配對一次。保留第一個同名 job 及結果原序，
+    // 讓同一來源的多筆 evidence 共用檢查結果，不複製 payload。
+    let mut pending = BTreeMap::new();
+    for item in &facts.evidence {
+        if item.accepted && !history.contains(&item.origin) {
+            pending.insert(&item.origin, (None, None));
         }
-        if reconciled
-            .history_only
-            .iter()
-            .any(|(job, _)| job == &evidence.origin)
-        {
-            inadmissible.insert(evidence.id.clone());
-            continue;
+    }
+    for job in &facts.jobs {
+        if let Some((origin, _)) = pending.get_mut(&job.r#ref) {
+            origin.get_or_insert(job);
         }
-        let matching_results = facts
-            .pending_results
-            .iter()
-            .filter(|result| result.binding.job == evidence.origin)
-            .cloned()
-            .collect::<Vec<_>>();
-        if matching_results.is_empty() {
-            continue;
-        }
-        let Some(origin) = facts.jobs.iter().find(|job| job.r#ref == evidence.origin) else {
-            inadmissible.insert(evidence.id.clone());
-            diagnostics.push(Diagnostic::NonApplicableEvidence {
-                evidence: evidence.id.clone(),
-                reason: NotApplicableReason::NotAccepted,
-            });
+    }
+    for result in &facts.pending_results {
+        let Some((job, results)) = pending.get_mut(&result.binding.job) else {
             continue;
         };
-        let result_acceptance = matching_results
-            .into_iter()
-            .map(|result| {
-                let acceptance = accept_job_result(origin, &result);
-                (result, acceptance)
-            })
-            .collect::<Vec<_>>();
-        if evidence_admissible(
-            evidence,
-            origin,
-            &result_acceptance,
-            &facts.gates,
-            &facts.candidates,
-        )
-        .is_err()
-        {
+        // 有結果但缺少 job 時要拒絕。沒有本輪結果的 evidence 則保留原判斷。
+        let matching = results.get_or_insert_with(Vec::new);
+        if let Some(job) = job {
+            matching.push((result, accept_job_result(job, result)));
+        }
+    }
+    let mut gate_by_identity = evidence_gates(&facts.gates);
+    let mut candidate_by_id = evidence_candidates(&facts.candidates);
+    for evidence in facts.evidence.iter().filter(|item| item.accepted) {
+        if history.contains(&evidence.origin) {
+            inadmissible.insert(evidence.id.clone());
+            continue;
+        }
+        let Some((job, Some(matching))) = pending.get(&evidence.origin) else {
+            continue;
+        };
+        if !job.is_some_and(|origin| {
+            evidence_admissible_with_results(
+                evidence,
+                origin,
+                matching,
+                &mut gate_by_identity,
+                &mut candidate_by_id,
+            )
+            .is_ok()
+        }) {
             inadmissible.insert(evidence.id.clone());
             diagnostics.push(Diagnostic::NonApplicableEvidence {
                 evidence: evidence.id.clone(),
@@ -3216,6 +3338,84 @@ fn criterion_subject(
     }
 }
 
+// 依輸入原序列出每項驗收標準已接受的 evidence。同 ID 的標準仍先取第一筆。
+// gate 變更核准會查看全部已接受資料，是否可用於驗收則另依本輪結果判斷。
+fn accepted_by_criterion(
+    facts: &ClaimFacts,
+) -> BTreeMap<&AcceptanceCriterionId, (&crate::spec::AcceptanceCriterion, Vec<&Evidence>)> {
+    let mut by_id = BTreeMap::new();
+    for criterion in &facts.spec.acceptance_criteria {
+        by_id
+            .entry(&criterion.id)
+            .or_insert((criterion, Vec::new()));
+    }
+    for item in facts.evidence.iter().filter(|item| item.accepted) {
+        for id in &item.criteria {
+            if let Some((_, evidence)) = by_id.get_mut(id) {
+                evidence.push(item);
+            }
+        }
+    }
+    by_id
+}
+
+fn usable_for_criterion(item: &Evidence, inadmissible: &BTreeSet<EvidenceId>) -> bool {
+    // pending_result_evidence_admissibility 已排除所有 HistoryOnly 的來源，
+    // 包含模型或 BuildId 不符的 attempt。
+    !inadmissible.contains(&item.id)
+        && !matches!(
+            (&item.subject, &item.verdict),
+            (
+                EvidenceSubject::Plan { .. } | EvidenceSubject::CandidatePair { .. },
+                _
+            ) | (_, EvidenceVerdict::Preferred { .. })
+        )
+}
+
+// 一輪驗收只會有一個 current candidate 和一個 ship candidate，兩者各自核對。
+// 只有 candidate 才重用上游 evidence。走過的 parent 包含最後一個已知 id，
+// 即使該 id 指向的 candidate 缺失，也沿用先比對 parent 才查找資料的規則。
+struct CriterionSurfaces<'a> {
+    facts: &'a ClaimFacts,
+    subject: EvidenceSubject,
+    current: SubjectSurfaces,
+    ancestors: OnceCell<BTreeSet<&'a CandidateId>>,
+}
+
+impl<'a> CriterionSurfaces<'a> {
+    fn new(facts: &'a ClaimFacts, reconciled: &Reconciled, subject: &EvidenceSubject) -> Self {
+        Self {
+            facts,
+            subject: subject.clone(),
+            current: subject_surfaces(facts, reconciled, subject),
+            ancestors: OnceCell::new(),
+        }
+    }
+
+    fn applicability_subject<'b>(&'b self, evidence: &'b Evidence) -> &'b EvidenceSubject {
+        let (EvidenceSubject::Candidate(current), EvidenceSubject::Candidate(ancestor)) =
+            (&self.subject, &evidence.subject)
+        else {
+            return &self.subject;
+        };
+        if LINEAGE_REUSE
+            && current != ancestor
+            && self
+                .ancestors
+                .get_or_init(|| {
+                    candidate_lineage(current, &self.facts.candidates)
+                        .filter_map(|candidate| candidate.lineage.parent.as_ref())
+                        .collect()
+                })
+                .contains(ancestor)
+        {
+            &evidence.subject
+        } else {
+            &self.subject
+        }
+    }
+}
+
 fn reviewer_evidence_for_current_criterion<'a>(
     facts: &'a ClaimFacts,
     reconciled: &Reconciled,
@@ -3225,24 +3425,15 @@ fn reviewer_evidence_for_current_criterion<'a>(
     let Some(subject) = criterion_subject(facts, reconciled, criterion) else {
         return Vec::new();
     };
-    let current_surfaces = subject_surfaces(facts, reconciled, &subject);
-    let pins = facts
-        .plan
-        .as_ref()
-        .map(|plan| {
-            plan.gate_pins
-                .iter()
-                .map(GatePin::identity)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let current_surfaces = CriterionSurfaces::new(facts, reconciled, &subject);
     reviewer_evidence_for_criterion(
-        facts,
         criterion,
-        &subject,
         &current_surfaces,
-        &pins,
-        inadmissible,
+        facts.evidence.iter().filter(|item| {
+            item.accepted
+                && item.criteria.contains(&criterion.id)
+                && usable_for_criterion(item, inadmissible)
+        }),
     )
 }
 
@@ -3289,7 +3480,27 @@ fn evaluate_criteria_with_diagnostics(
             diagnostics,
         );
     }
-    let mut evaluations = Vec::new();
+    // 同一輪的驗收標準只會引用本輪的 candidate 或 ship candidate。
+    // 依實際使用各計算一次，避免為每項標準重新計算整份 spec 的摘要。
+    let mut candidate_surfaces = None;
+    let mut ship_surfaces = None;
+    // 只有 gate 的 evidence 會問 pin。保留每一對名稱與 identity，重複釘選也比照原來的 any。
+    let pins = OnceCell::new();
+    let pins = || {
+        pins.get_or_init(|| {
+            let mut pairs = plan
+                .gate_pins
+                .iter()
+                .map(|pin| (pin.identity(), &pin.gate))
+                .collect::<Vec<_>>();
+            pairs.sort_unstable();
+            pairs
+        })
+    };
+    let accepted = accepted_by_criterion(facts);
+    let mut gate_by_identity = evidence_gates(&facts.gates);
+    let mut candidate_by_id = evidence_candidates(&facts.candidates);
+    let mut evaluations = Vec::with_capacity(facts.spec.acceptance_criteria.len());
     for criterion in &facts.spec.acceptance_criteria {
         match &criterion.verification {
             VerificationKind::GitSnapshot { kind } => {
@@ -3314,8 +3525,6 @@ fn evaluate_criteria_with_diagnostics(
             VerificationKind::MachineGate { .. } | VerificationKind::Review { .. } => {}
         }
 
-        let mapping = plan.acceptance_mapping.get(&criterion.id);
-        let integration = is_integration_criterion(facts, mapping, &criterion.id);
         let Some(subject) = criterion_subject(facts, reconciled, criterion) else {
             evaluations.push(AcceptanceCriterionEvaluation {
                 id: criterion.id.clone(),
@@ -3323,103 +3532,50 @@ fn evaluate_criteria_with_diagnostics(
             });
             continue;
         };
-        let current_surfaces = subject_surfaces(facts, reconciled, &subject);
-        let pins = plan
-            .gate_pins
-            .iter()
-            .map(|pin| pin.identity())
-            .collect::<Vec<_>>();
-        // c2-lint: contract-match
-        let mut applicable = if matches!(criterion.verification, VerificationKind::Review { .. }) {
-            reviewer_evidence_for_criterion(
-                facts,
-                criterion,
-                &subject,
-                &current_surfaces,
-                &pins,
-                &inadmissible_pending_evidence,
-            )
+        let integration = matches!(subject, EvidenceSubject::ShipCandidate(_));
+        let current_surfaces = if integration {
+            &mut ship_surfaces
         } else {
-            Vec::new()
-        };
-        let mut seen_evidence = facts
-            .evidence
+            &mut candidate_surfaces
+        }
+        .get_or_insert_with(|| CriterionSurfaces::new(facts, reconciled, &subject));
+        let mut seen_evidence = accepted[&criterion.id]
+            .1
             .iter()
-            .filter(|evidence| {
-                evidence.accepted
-                    && !inadmissible_pending_evidence.contains(&evidence.id)
-                    && evidence.criteria.contains(&criterion.id)
-                    && !reconciled.history_only.iter().any(|(job, mismatches)| {
-                        job == &evidence.origin
-                            && (mismatches.contains(&BindingMismatch::AgentModel)
-                                || mismatches.contains(&BindingMismatch::BuildId))
-                    })
-                    && !matches!(
-                        (&evidence.subject, &evidence.verdict),
-                        (
-                            EvidenceSubject::CandidatePair { .. },
-                            EvidenceVerdict::Preferred { .. }
-                        ) | (EvidenceSubject::Plan { .. }, _)
-                            | (EvidenceSubject::CandidatePair { .. }, _)
-                            | (_, EvidenceVerdict::Preferred { .. })
-                    )
-            })
+            .copied()
+            .filter(|item| usable_for_criterion(item, &inadmissible_pending_evidence))
             .collect::<Vec<_>>();
-        let use_evidence_seq = evidence_order_sequence_complete(facts, &seen_evidence);
-        seen_evidence.sort_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq));
-        for evidence in seen_evidence {
-            // c2-lint: contract-match
-            if matches!(criterion.verification, VerificationKind::Review { .. }) {
-                if !applicable
+        let mut applicable = reviewer_evidence_for_criterion(
+            criterion,
+            current_surfaces,
+            seen_evidence.iter().copied(),
+        );
+        // 審查已按原順序納入。診斷只排其餘項目，但是否回退到 job 序號
+        // 仍須以整組 evidence 判斷，包括已納入的審查及與它同 ID 的列。
+        if applicable.len() == seen_evidence.len() {
+            seen_evidence.clear();
+        } else if seen_evidence.len() > 1 {
+            let order = evidence_order(facts, &seen_evidence);
+            if !applicable.is_empty() {
+                let reviewer_ids = applicable
                     .iter()
-                    .any(|applicable| applicable.id == evidence.id)
-                {
-                    let applicability_subject = if LINEAGE_REUSE
-                        && !integration
-                        && evidence.subject != subject
-                        && evidence_subject_is_lineage_ancestor(facts, &subject, &evidence.subject)
-                    {
-                        &evidence.subject
-                    } else {
-                        &subject
-                    };
-                    let reason = match evidence_applicability(
-                        evidence,
-                        applicability_subject,
-                        &current_surfaces,
-                        &pins,
-                    ) {
-                        Applicability::NotApplicable(reason) => reason,
-                        Applicability::Applicable => NotApplicableReason::SubjectMismatch,
-                    };
-                    diagnostics.push(Diagnostic::NonApplicableEvidence {
-                        evidence: evidence.id.clone(),
-                        reason,
-                    });
-                }
-                continue;
+                    .map(|&item| &item.id)
+                    .collect::<BTreeSet<_>>();
+                seen_evidence.retain(|item| !reviewer_ids.contains(&item.id));
             }
-            let applicability_subject = if LINEAGE_REUSE
-                && !integration
-                && evidence.subject != subject
-                && evidence_subject_is_lineage_ancestor(facts, &subject, &evidence.subject)
-            {
-                &evidence.subject
-            } else {
-                &subject
-            };
-            let applicability =
-                evidence_applicability(evidence, applicability_subject, &current_surfaces, &pins);
+            seen_evidence.sort_by_cached_key(|evidence| order(evidence));
+        }
+        for evidence in seen_evidence {
+            let applicability = crate::evidence::evidence_applicability_with_pins(
+                evidence,
+                current_surfaces.applicability_subject(evidence),
+                &current_surfaces.current,
+                |id| pins().binary_search_by_key(id, |pair| pair.0).is_ok(),
+            );
             let contract_matches = match (&criterion.verification, evidence.producer) {
                 (VerificationKind::MachineGate { gate }, EvidenceProducer::Gate { identity }) => {
-                    plan.gate_pins
-                        .iter()
-                        .any(|pin| &pin.gate == gate && pin.identity() == identity)
+                    pins().binary_search(&(identity, gate)).is_ok()
                 }
-                (
-                    VerificationKind::Review { independence }, // c2-lint: contract-match
-                    EvidenceProducer::Reviewer { .. },
-                ) => review_is_independent(facts, applicability_subject, evidence, *independence),
                 _ => false,
             };
             if applicability == Applicability::Applicable && contract_matches {
@@ -3435,20 +3591,21 @@ fn evaluate_criteria_with_diagnostics(
                 });
             }
         }
-        let mut usable = Vec::new();
-        for evidence in applicable {
-            if matches!(evidence.producer, EvidenceProducer::Gate { .. }) {
-                if let Some(diagnostic) =
-                    gate_implementation_diagnostic_for(facts, &evidence.subject, evidence, &subject)
-                {
-                    diagnostics.push(diagnostic);
-                    continue;
-                }
+        applicable.retain(|evidence| {
+            if let Some(diagnostic) = gate_implementation_diagnostic_with(
+                facts,
+                &evidence.subject,
+                evidence,
+                &subject,
+                &mut gate_by_identity,
+                &mut candidate_by_id,
+            ) {
+                diagnostics.push(diagnostic);
+                return false;
             }
-            usable.push(evidence);
-        }
-        let use_evidence_seq = evidence_order_sequence_complete(facts, &usable);
-        let latest = latest_criterion_evidence(facts, Some(criterion), &usable);
+            true
+        });
+        let latest = latest_criterion_evidence(facts, Some(criterion), &applicable);
         let required_reviews = match (&facts.workflow.kind, &facts.workflow.params) {
             (
                 WorkflowKind::CrossValidation,
@@ -3470,10 +3627,10 @@ fn evaluate_criteria_with_diagnostics(
                     && matches!(evidence.verdict, EvidenceVerdict::Pass)
             })
             .collect::<Vec<_>>();
+        // 各組最新的 evidence 已按同一個順序排列，同鍵取最後一筆。
         let failed = latest
             .iter()
-            .filter(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }))
-            .max_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq));
+            .rfind(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }));
         let verdict = if let Some(evidence) = failed {
             CriterionVerdict::Failed {
                 evidence: evidence.id.clone(),
@@ -3481,18 +3638,12 @@ fn evaluate_criteria_with_diagnostics(
             }
         } else if required_reviews > 0 && passing_reviews.len() >= required_reviews {
             CriterionVerdict::Satisfied {
-                evidence: passing_reviews
-                    .iter()
-                    .max_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq))
-                    .expect("review count met")
-                    .id
-                    .clone(),
+                evidence: passing_reviews.last().expect("review count met").id.clone(),
             }
         } else if required_reviews == 0 {
             if let Some(evidence) = latest
                 .iter()
-                .filter(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass))
-                .max_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq))
+                .rfind(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass))
             {
                 CriterionVerdict::Satisfied {
                     evidence: evidence.id.clone(),
@@ -3568,48 +3719,23 @@ fn latest_reviewer_evidence_by_identity<'a>(
 }
 
 fn reviewer_evidence_for_criterion<'a>(
-    facts: &'a ClaimFacts,
     criterion: &crate::spec::AcceptanceCriterion,
-    subject: &EvidenceSubject,
-    current_surfaces: &SubjectSurfaces,
-    pins: &[GateIdentity],
-    inadmissible: &BTreeSet<EvidenceId>,
+    surfaces: &CriterionSurfaces<'a>,
+    evidence: impl Iterator<Item = &'a Evidence>,
 ) -> Vec<&'a Evidence> {
     let VerificationKind::Review { independence } = &criterion.verification else {
         return Vec::new();
     };
-    facts
-        .evidence
-        .iter()
+    evidence
         .filter(|evidence| {
-            if !evidence.accepted
-                || inadmissible.contains(&evidence.id)
-                || !evidence.criteria.contains(&criterion.id)
-                || !matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-                || matches!(
-                    (&evidence.subject, &evidence.verdict),
-                    (
-                        EvidenceSubject::CandidatePair { .. },
-                        EvidenceVerdict::Preferred { .. }
-                    ) | (EvidenceSubject::Plan { .. }, _)
-                        | (EvidenceSubject::CandidatePair { .. }, _)
-                        | (_, EvidenceVerdict::Preferred { .. })
-                )
-            {
+            if !matches!(evidence.producer, EvidenceProducer::Reviewer { .. }) {
                 return false;
             }
-            let applicability_subject = if LINEAGE_REUSE
-                && !matches!(subject, EvidenceSubject::ShipCandidate(_))
-                && evidence.subject != *subject
-                && evidence_subject_is_lineage_ancestor(facts, subject, &evidence.subject)
-            {
-                &evidence.subject
-            } else {
-                subject
-            };
-            evidence_applicability(evidence, applicability_subject, current_surfaces, pins)
+            let subject = surfaces.applicability_subject(evidence);
+            // 已篩成 reviewer，適用性不讀取 gate 的 pin。
+            evidence_applicability(evidence, subject, &surfaces.current, &[])
                 == Applicability::Applicable
-                && review_is_independent(facts, applicability_subject, evidence, *independence)
+                && review_is_independent(surfaces.facts, subject, evidence, *independence)
         })
         .collect()
 }
@@ -3665,42 +3791,51 @@ fn gate_implementation_diagnostic(
     gate_implementation_diagnostic_for(facts, subject, evidence, subject)
 }
 
-/// 自我修改檢查看證據原 subject；gate 變更核准則只查目前驗收 subject 的 source candidate，
-/// 因此 lineage 祖先的核准不會放行子 candidate，子 candidate 的核准也能解除子的問題。
 fn gate_implementation_diagnostic_for(
     facts: &ClaimFacts,
     subject: &EvidenceSubject,
     evidence: &Evidence,
     approval_subject: &EvidenceSubject,
 ) -> Option<Diagnostic> {
+    gate_implementation_diagnostic_with(
+        facts,
+        subject,
+        evidence,
+        approval_subject,
+        |identity| facts.gates.iter().find(|gate| gate.identity() == identity),
+        |id| {
+            facts
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.id == id)
+        },
+    )
+}
+
+/// 自我修改檢查看證據原 subject。gate 變更核准則只查目前驗收 subject 的 source candidate，
+/// 因此 lineage 祖先的核准不會放行子 candidate，子 candidate 的核准也能解除子的問題。
+fn gate_implementation_diagnostic_with<'a>(
+    facts: &ClaimFacts,
+    subject: &EvidenceSubject,
+    evidence: &Evidence,
+    approval_subject: &EvidenceSubject,
+    gate_by_identity: impl FnOnce(GateIdentity) -> Option<&'a Gate>,
+    candidate_by_id: impl FnOnce(&CandidateId) -> Option<&'a Candidate>,
+) -> Option<Diagnostic> {
     let EvidenceProducer::Gate { identity } = evidence.producer else {
         return None;
     };
-    let gate = facts
-        .gates
-        .iter()
-        .find(|gate| gate.identity() == identity)?;
-    let candidate_id = match subject {
-        EvidenceSubject::Candidate(candidate) => candidate.clone(),
-        EvidenceSubject::ShipCandidate(ship) => facts
-            .ship_candidates
-            .iter()
-            .find(|candidate| &candidate.id == ship)?
-            .source
-            .clone(),
-        EvidenceSubject::Spec(_)
-        | EvidenceSubject::CandidatePair { .. }
-        | EvidenceSubject::Plan { .. } => return None,
-    };
-    let candidate = facts
-        .candidates
-        .iter()
-        .find(|candidate| candidate.id == candidate_id)?;
+    let gate = gate_by_identity(identity)?;
+    let candidate_id = subject_source_candidate(facts, subject)?;
+    let candidate = candidate_by_id(&candidate_id)?;
     let mut touched = facts.candidate_touched_paths.get(&candidate_id);
     if let (CandidateIdentity::Git { work_diff, .. }, Some(paths)) = (&candidate.identity, touched)
     {
-        let empty_diff = WorkDiffId::from(Digest::of("empty").to_string());
-        if work_diff != &empty_diff && paths.is_empty() {
+        static EMPTY_DIFF: std::sync::OnceLock<WorkDiffId> = std::sync::OnceLock::new();
+        if paths.is_empty()
+            && work_diff
+                != EMPTY_DIFF.get_or_init(|| WorkDiffId::from(Digest::of("empty").to_string()))
+        {
             touched = None;
         }
     }
@@ -3735,7 +3870,12 @@ fn find_producers_with_trace(
     let mut pending_kinds = facts
         .git_operations
         .iter()
-        .filter(|operation| reconciled.pending_git_ops.contains(&operation.id))
+        .filter(|operation| {
+            reconciled
+                .pending_git_ops
+                .binary_search(&operation.id)
+                .is_ok()
+        })
         .map(|operation| operation.kind)
         .collect::<BTreeSet<_>>();
     if matches!(
@@ -3755,6 +3895,87 @@ fn find_producers_with_trace(
     trace
 }
 
+pub(crate) fn candidate_stage_lookup<'a>(
+    jobs: &'a [Job],
+    candidates: impl Iterator<Item = &'a Candidate> + Clone + 'a,
+) -> impl FnMut(&StageId) -> bool + 'a {
+    let origins = candidates.filter_map(|candidate| match &candidate.lineage.origin {
+        CandidateOrigin::JobOutput(origin) => Some(origin),
+        _ => None,
+    });
+    let mut has_output = id_lookup(origins, jobs.len());
+    // 同一個 job 與 attempt 可以屬於多個 stage。逐一核對該 stage 的所有 job。
+    move |stage| {
+        jobs.iter()
+            .any(|job| &job.stage == stage && has_output(&job.r#ref))
+    }
+}
+
+fn has_selector_review(
+    facts: &ClaimFacts,
+    stage: &StageId,
+    candidates: &[&Candidate],
+    mapped: &BTreeSet<AcceptanceCriterionId>,
+) -> bool {
+    let Some((first, rest)) = candidates.split_first() else {
+        return false;
+    };
+    let mut from_selector = id_lookup(
+        facts
+            .jobs
+            .iter()
+            .filter(|job| &job.stage == stage)
+            .map(|job| &job.r#ref),
+        facts.evidence.len(),
+    );
+    let mut by_id = None;
+    let mut first_surfaces = None;
+    let mut spec = None;
+    facts.evidence.iter().any(|item| {
+        let (EvidenceSubject::Candidate(id), EvidenceProducer::Reviewer { .. }) =
+            (&item.subject, &item.producer)
+        else {
+            return false;
+        };
+        if !item.accepted {
+            return false;
+        }
+        let mut applies = |candidate: &Candidate, current: &mut Option<SubjectSurfaces>| {
+            if !mapped.is_subset(&item.criteria) || !from_selector(&item.origin) {
+                return false;
+            }
+            let current = current.get_or_insert_with(|| {
+                let digest = spec.get_or_insert_with(|| {
+                    facts
+                        .latest_spec
+                        .as_ref()
+                        .unwrap_or(&facts.spec)
+                        .content_digest()
+                });
+                SubjectSurfaces::new(candidate.surfaces(*digest).surfaces, facts.observed_seq)
+            });
+            evidence_applicability(item, &item.subject, current, &[]) == Applicability::Applicable
+        };
+        // 首筆命中不建索引。同一筆 candidate 的多次審查共用 surfaces，同 ID 的不同列分開核對。
+        if &first.id == id && applies(first, &mut first_surfaces) {
+            return true;
+        }
+        if rest.is_empty() {
+            return false;
+        }
+        let sorted = by_id.get_or_insert_with(|| {
+            let mut sorted = rest.iter().map(|&c| (c, None)).collect::<Vec<_>>();
+            sorted.sort_unstable_by_key(|(candidate, _)| &candidate.id);
+            sorted
+        });
+        let start = sorted.partition_point(|(candidate, _)| &candidate.id < id);
+        sorted[start..]
+            .iter_mut()
+            .take_while(|(candidate, _)| &candidate.id == id)
+            .any(|(candidate, current)| applies(candidate, current))
+    })
+}
+
 fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>, Vec<Diagnostic>)> {
     match (&facts.workflow.kind, &facts.workflow.params) {
         (
@@ -3766,62 +3987,30 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
         ) => {
             let candidates =
                 candidates_current_for_facts(facts, &agent_model_contract_violation_jobs(facts));
-            let generator_roles = facts
+            let mut complete = candidate_stage_lookup(&facts.jobs, candidates.iter().copied());
+            let missing = facts
                 .workflow
                 .producers
                 .iter()
                 .filter(|role| role.output == crate::workflow::ProducerOutput::Candidate)
                 .flat_map(|role| crate::plan::producer_stage_ids(&facts.workflow, &role.name))
                 .filter_map(|id| plan.stages.iter().find(|stage| stage.id == id))
-                .collect::<Vec<_>>();
-            let complete_roles = generator_roles
-                .iter()
-                .filter(|role| {
-                    candidates.iter().any(|candidate| {
-                        let CandidateOrigin::JobOutput(origin) = &candidate.lineage.origin else {
-                            return false;
-                        };
-                        facts
-                            .jobs
-                            .iter()
-                            .any(|job| &job.r#ref == origin && job.stage == role.id)
-                    })
-                })
-                .count();
-            if candidates.len() < usize::from(*generators) || complete_roles < generator_roles.len()
-            {
-                if let Some(role) = generator_roles.iter().find(|role| {
-                    !candidates.iter().any(|candidate| {
-                        let CandidateOrigin::JobOutput(origin) = &candidate.lineage.origin else {
-                            return false;
-                        };
-                        facts
-                            .jobs
-                            .iter()
-                            .any(|job| &job.r#ref == origin && job.stage == role.id)
-                    })
-                }) {
-                    let stage = plan.stages.iter().find(|stage| stage.id == role.id);
-                    return Some((
-                        vec![Producer::Stage {
-                            stage: role.id.clone(),
-                            input: stage
-                                .and_then(|stage| stage.inputs.first())
-                                .cloned()
-                                .unwrap_or(StageInput::Spec),
-                            reason: stage
-                                .map(|stage| {
-                                    stage_reason_for_facts(
-                                        facts,
-                                        &reconcile_from_facts(facts),
-                                        &stage.id,
-                                    )
-                                })
-                                .unwrap_or(ProduceReason::Initial),
-                        }],
-                        Vec::new(),
-                    ));
-                }
+                .find(|stage| !complete(&stage.id));
+            if let Some(stage) = missing {
+                return Some((
+                    vec![Producer::Stage {
+                        stage: stage.id.clone(),
+                        input: stage.inputs.first().cloned().unwrap_or(StageInput::Spec),
+                        reason: stage_reason_for_facts(
+                            facts,
+                            &reconcile_from_facts(facts),
+                            &stage.id,
+                        ),
+                    }],
+                    Vec::new(),
+                ));
+            }
+            if candidates.len() < usize::from(*generators) {
                 if let Some(stage) = builder_stage(plan) {
                     return Some((
                         vec![Producer::Stage {
@@ -3838,25 +4027,25 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                 }
             }
 
-            let spec_ids = facts
-                .spec
-                .acceptance_criteria
-                .iter()
-                .map(|criterion| criterion.id.clone())
-                .collect::<BTreeSet<_>>();
-            let mapped = selection
-                .criteria
-                .iter()
-                .filter(|criterion| spec_ids.contains(*criterion))
-                .cloned()
-                .collect::<BTreeSet<_>>();
-            let diagnostics = selection
-                .criteria
-                .iter()
-                .filter(|criterion| !spec_ids.contains(*criterion))
-                .cloned()
-                .map(|criterion| Diagnostic::SelectionCriterionUnmapped { criterion })
-                .collect::<Vec<_>>();
+            let mut in_spec = id_lookup(
+                facts
+                    .spec
+                    .acceptance_criteria
+                    .iter()
+                    .map(|criterion| &criterion.id),
+                selection.criteria.len(),
+            );
+            let mut mapped = BTreeSet::new();
+            let mut diagnostics = Vec::new();
+            for criterion in &selection.criteria {
+                if in_spec(criterion) {
+                    mapped.insert(criterion.clone());
+                } else {
+                    diagnostics.push(Diagnostic::SelectionCriterionUnmapped {
+                        criterion: criterion.clone(),
+                    });
+                }
+            }
             if selected_current_candidate(facts, &candidates).is_some() {
                 return Some((Vec::new(), diagnostics));
             }
@@ -3864,43 +4053,8 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                 .stages
                 .iter()
                 .find(|stage| stage.id.0 == selection.selector);
-            let selector_evidence_exists = selector_stage.is_some_and(|stage| {
-                candidates.iter().any(|candidate| {
-                    let subject = EvidenceSubject::Candidate(candidate.id.clone());
-                    let surfaces = SubjectSurfaces::new(
-                        candidate
-                            .surfaces(
-                                facts
-                                    .latest_spec
-                                    .as_ref()
-                                    .unwrap_or(&facts.spec)
-                                    .content_digest(),
-                            )
-                            .surfaces,
-                        facts.observed_seq,
-                    );
-                    facts.evidence.iter().any(|evidence| {
-                        evidence.accepted
-                            && evidence.subject == subject
-                            && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-                            && facts
-                                .jobs
-                                .iter()
-                                .any(|job| job.r#ref == evidence.origin && job.stage == stage.id)
-                            && (mapped.is_empty() || mapped.is_subset(&evidence.criteria))
-                            && evidence_applicability(
-                                evidence,
-                                &subject,
-                                &surfaces,
-                                &plan
-                                    .gate_pins
-                                    .iter()
-                                    .map(GatePin::identity)
-                                    .collect::<Vec<_>>(),
-                            ) == Applicability::Applicable
-                    })
-                })
-            });
+            let selector_evidence_exists = selector_stage
+                .is_some_and(|stage| has_selector_review(facts, &stage.id, &candidates, &mapped));
             if let Some(stage) = selector_stage.filter(|_| !selector_evidence_exists) {
                 return Some((
                     vec![Producer::Stage {
@@ -3957,8 +4111,7 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                     Vec::new(),
                 ));
             }
-            let (_pairs, missing, winners) =
-                comparison_schedule_state(facts, &candidates, *comparisons);
+            let (_, missing, winners) = comparison_schedule_state(facts, &candidates, *comparisons);
             if missing.is_some() {
                 if let Some(stage) = comparison_stage(plan) {
                     return Some((
@@ -3995,11 +4148,10 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
     }
 }
 
-fn selected_current_candidate(
+fn candidate_selections(
     facts: &ClaimFacts,
-    candidates: &[&Candidate],
-) -> Option<CandidateId> {
-    let selected = facts
+) -> impl DoubleEndedIterator<Item = (Seq, &CandidateId)> {
+    facts
         .decisions
         .iter()
         .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
@@ -4008,15 +4160,20 @@ fn selected_current_candidate(
                 selected,
                 spec_version,
                 ..
-            } if *spec_version == facts.spec.version => Some((decision.seq, selected.clone())),
+            } if *spec_version == facts.spec.version => Some((decision.seq, selected)),
             _ => None,
         })
-        .max_by_key(|(seq, _)| *seq)
-        .map(|(_, selected)| selected)?;
+}
+
+fn selected_current_candidate(
+    facts: &ClaimFacts,
+    candidates: &[&Candidate],
+) -> Option<CandidateId> {
+    let (_, selected) = candidate_selections(facts).max_by_key(|(seq, _)| *seq)?;
     candidates
         .iter()
-        .any(|candidate| candidate.id == selected)
-        .then_some(selected)
+        .any(|candidate| &candidate.id == selected)
+        .then(|| selected.clone())
 }
 
 #[allow(clippy::type_complexity)]
@@ -4025,124 +4182,155 @@ pub(crate) fn comparison_schedule_state(
     candidates: &[&Candidate],
     schedule: ComparisonSchedule,
 ) -> (
-    Vec<(CandidateId, CandidateId)>,
+    usize,
     Option<(CandidateId, CandidateId)>,
     BTreeSet<CandidateId>,
 ) {
-    let mut candidates = candidates.to_vec();
-    candidates.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut ids: Vec<_> = candidates.iter().map(|candidate| &candidate.id).collect();
+    ids.sort_unstable();
+    // 進度只需完成數。循環賽仍須計入第一個缺漏之後的比較，淘汰賽則在缺漏處停止。
+    let mut done = 0;
+    let mut by_pair = comparison_evidence(facts);
+    if by_pair.is_empty() && ids.len() >= 2 {
+        return (0, Some((ids[0].clone(), ids[1].clone())), BTreeSet::new());
+    }
+    let preferred_winner = preferred_winners(facts);
     match schedule {
         ComparisonSchedule::RoundRobin => {
-            let mut pairs = Vec::new();
-            let mut wins = BTreeMap::<CandidateId, usize>::new();
-            let mut missing = None;
-            for left in 0..candidates.len() {
-                for right in (left + 1)..candidates.len() {
-                    let pair = (candidates[left].id.clone(), candidates[right].id.clone());
-                    pairs.push(pair.clone());
-                    match preferred_winner(facts, &pair) {
-                        Some(winner) => *wins.entry(winner).or_default() += 1,
-                        None => {
-                            missing.get_or_insert(pair);
-                        }
-                    };
-                }
+            let mut wins = BTreeMap::<&CandidateId, usize>::new();
+            // 只核對有審查紀錄的配對。相同 id 出現在多個位置時仍依位置計數。
+            let mut counts = BTreeMap::<_, usize>::new();
+            for &id in &ids {
+                *counts.entry(id).or_default() += 1;
             }
-            let winners = if missing.is_some() || wins.is_empty() {
-                BTreeSet::new()
-            } else {
-                let max = wins.values().copied().max().unwrap_or_default();
-                wins.into_iter()
-                    .filter_map(|(candidate, count)| (count == max).then_some(candidate))
-                    .collect()
-            };
-            (pairs, missing, winners)
+            by_pair.retain(|&(left, right), entries| {
+                let (Some(&n), Some(&m)) = (counts.get(left), counts.get(right)) else {
+                    return false;
+                };
+                let copies = if left == right {
+                    schedule.required_comparisons(n)
+                } else {
+                    n * m
+                };
+                if copies == 0 {
+                    return false;
+                }
+                let Some(winner) = preferred_winner(left, right, entries) else {
+                    return false;
+                };
+                done += copies;
+                *wins.entry(winner).or_default() += copies;
+                true
+            });
+            if done != schedule.required_comparisons(ids.len()) {
+                // 只需找到第一個缺漏，無須列出後面所有尚未比較的配對。
+                let missing = ids.iter().enumerate().find_map(|(i, &left)| {
+                    ids[i + 1..]
+                        .iter()
+                        .find(|&&right| !by_pair.contains_key(&(left, right)))
+                        .map(|&right| (left.clone(), right.clone()))
+                });
+                return (done, missing, BTreeSet::new());
+            }
+            let max = wins.values().copied().max().unwrap_or_default();
+            let winners = wins
+                .into_iter()
+                .filter(|(_, count)| *count == max)
+                .map(|(candidate, _)| candidate.clone())
+                .collect();
+            (done, None, winners)
         }
         ComparisonSchedule::SingleElimination => {
-            let mut round = candidates
-                .iter()
-                .map(|candidate| candidate.id.clone())
-                .collect::<Vec<_>>();
-            let mut pairs = Vec::new();
+            let mut round = ids;
             while round.len() > 1 {
-                let mut next = Vec::new();
+                let mut next = Vec::with_capacity(round.len().div_ceil(2));
                 let mut chunks = round.chunks_exact(2);
                 for pair in &mut chunks {
-                    let key = canonical_pair(pair[0].clone(), pair[1].clone());
-                    pairs.push(key.clone());
-                    let Some(winner) = preferred_winner(facts, &key) else {
-                        return (pairs, Some(key), BTreeSet::new());
+                    // 每組的勝者必為左右之一，故勝者和輪空的最後一位仍依 id 排序。
+                    let Some(winner) = by_pair
+                        .get_mut(&(pair[0], pair[1]))
+                        .and_then(|entries| preferred_winner(pair[0], pair[1], entries))
+                    else {
+                        return (
+                            done,
+                            Some((pair[0].clone(), pair[1].clone())),
+                            BTreeSet::new(),
+                        );
                     };
+                    done += 1;
                     next.push(winner);
                 }
-                if let Some(bye) = chunks.remainder().first() {
-                    next.push(bye.clone());
-                }
+                next.extend_from_slice(chunks.remainder());
                 round = next;
             }
-            let winners = round.into_iter().collect();
-            (pairs, None, winners)
+            (done, None, round.into_iter().cloned().collect())
         }
     }
 }
 
-fn canonical_pair(left: CandidateId, right: CandidateId) -> (CandidateId, CandidateId) {
-    if left < right {
-        (left, right)
-    } else {
-        (right, left)
+fn comparison_evidence(
+    facts: &ClaimFacts,
+) -> BTreeMap<(&CandidateId, &CandidateId), Vec<&Evidence>> {
+    let mut by_pair = BTreeMap::new();
+    for item in &facts.evidence {
+        if let (
+            EvidenceSubject::CandidatePair { left, right },
+            EvidenceProducer::Reviewer { .. },
+            EvidenceVerdict::Preferred { winner },
+        ) = (&item.subject, &item.producer, &item.verdict)
+        {
+            if item.accepted && left <= right && (winner == left || winner == right) {
+                by_pair
+                    .entry((left, right))
+                    .or_insert_with(|| Vec::with_capacity(1))
+                    .push(item);
+            }
+        }
     }
+    by_pair
 }
 
-pub(crate) fn preferred_winner(
-    facts: &ClaimFacts,
-    pair: &(CandidateId, CandidateId),
-) -> Option<CandidateId> {
-    let subject = EvidenceSubject::CandidatePair {
-        left: pair.0.clone(),
-        right: pair.1.clone(),
-    };
-    let surfaces = candidate_pair_surfaces(facts, pair)?;
-    let mut evidence = facts
-        .evidence
-        .iter()
-        .filter(|evidence| {
-            evidence.subject == subject
-                && evidence.accepted
-                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-                && matches!(&evidence.verdict, EvidenceVerdict::Preferred { winner }
-                    if winner == &pair.0 || winner == &pair.1)
-                && evidence_applicability(evidence, &subject, &surfaces, &[])
-                    == Applicability::Applicable
-        })
-        .collect::<Vec<_>>();
-    let use_evidence_seq = evidence_order_sequence_complete(facts, &evidence);
-    evidence.sort_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq));
-    evidence
-        .last()
-        .and_then(|evidence| match &evidence.verdict {
-            EvidenceVerdict::Preferred { winner } => Some(winner.clone()),
-            EvidenceVerdict::Pass | EvidenceVerdict::Fail { .. } => None,
-        })
-}
-
-fn candidate_pair_surfaces(
-    facts: &ClaimFacts,
-    pair: &(CandidateId, CandidateId),
-) -> Option<SubjectSurfaces> {
-    let left = facts
-        .candidates
-        .iter()
-        .find(|candidate| candidate.id == pair.0)?;
-    let right = facts
-        .candidates
-        .iter()
-        .find(|candidate| candidate.id == pair.1)?;
+fn preferred_winners<'a>(
+    facts: &'a ClaimFacts,
+) -> impl Fn(&CandidateId, &CandidateId, &mut Vec<&'a Evidence>) -> Option<&'a CandidateId> {
+    let by_id = candidates_by_id(&facts.candidates);
     let spec = facts
         .latest_spec
         .as_ref()
         .unwrap_or(&facts.spec)
         .content_digest();
+    move |left, right, entries| {
+        let surfaces = candidate_pair_surfaces(
+            by_id.get(left)?,
+            by_id.get(right)?,
+            spec,
+            facts.observed_seq,
+        );
+        // 序號是否齊全只由這組配對的可用 evidence 決定，相同排序鍵仍取最後一筆。
+        entries.retain(|item| {
+            evidence_applicability(item, &item.subject, &surfaces, &[]) == Applicability::Applicable
+        });
+        let latest = match entries.as_slice() {
+            [] => return None,
+            [item] => *item,
+            _ => {
+                let order = evidence_order(facts, entries);
+                entries.iter().copied().max_by_key(|item| order(item))?
+            }
+        };
+        match &latest.verdict {
+            EvidenceVerdict::Preferred { winner } => Some(winner),
+            EvidenceVerdict::Pass | EvidenceVerdict::Fail { .. } => None,
+        }
+    }
+}
+
+fn candidate_pair_surfaces(
+    left: &Candidate,
+    right: &Candidate,
+    spec: Digest,
+    observed_seq: Seq,
+) -> SubjectSurfaces {
     let mut surfaces = BTreeMap::from([(Surface::Spec, spec)]);
     if let (
         CandidateIdentity::Git {
@@ -4157,7 +4345,7 @@ fn candidate_pair_surfaces(
     {
         surfaces.insert(Surface::WorkDiff, Digest::of(&(left_diff, right_diff)));
     }
-    Some(SubjectSurfaces::new(surfaces, facts.observed_seq))
+    SubjectSurfaces::new(surfaces, observed_seq)
 }
 
 fn failed_resync_requires_p4(
@@ -4272,73 +4460,46 @@ fn resync_required(
     })
 }
 
-fn gate_change_needs_approval(
-    facts: &ClaimFacts,
+fn gate_change_needs_approval<'a>(
+    facts: &'a ClaimFacts,
     reconciled: &Reconciled,
     criterion: &crate::spec::AcceptanceCriterion,
-    verdict: &CriterionVerdict,
+    integration: bool,
+    surfaces: &mut Option<CriterionSurfaces<'a>>,
+    pins: &mut Option<BTreeMap<&'a crate::ids::GateId, GateIdentity>>,
+    accepted: &[&Evidence],
 ) -> Option<(crate::ids::GateId, CandidateId)> {
-    if matches!(
-        verdict,
-        CriterionVerdict::Satisfied { .. } | CriterionVerdict::Unknown(_)
-    ) {
-        return None;
-    }
     let VerificationKind::MachineGate { gate } = &criterion.verification else {
         return None;
     };
-    let mapped = facts.plan.as_ref()?.acceptance_mapping.get(&criterion.id);
-    let integration = is_integration_criterion(facts, mapped, &criterion.id);
     let subject = if integration {
         EvidenceSubject::ShipCandidate(reconciled.active_ship.as_ref()?.id.clone())
     } else {
         EvidenceSubject::Candidate(reconciled.current_source.as_ref()?.clone())
     };
-    let candidate = match &subject {
-        EvidenceSubject::Candidate(candidate) => candidate.clone(),
-        EvidenceSubject::ShipCandidate(ship) => facts
-            .ship_candidates
-            .iter()
-            .find(|item| &item.id == ship)?
-            .source
-            .clone(),
-        EvidenceSubject::Spec(_)
-        | EvidenceSubject::CandidatePair { .. }
-        | EvidenceSubject::Plan { .. } => return None,
-    };
-    let pin = facts
-        .plan
-        .as_ref()?
-        .gate_pins
-        .iter()
-        .find(|pin| &pin.gate == gate)?;
-    let identity = pin.identity();
-    let current_surfaces = subject_surfaces(facts, reconciled, &subject);
-    let pins = facts
-        .plan
-        .as_ref()?
-        .gate_pins
-        .iter()
-        .map(GatePin::identity)
-        .collect::<Vec<_>>();
-    let touched = facts.evidence.iter().any(|evidence| {
-        if !evidence.accepted
-            || !evidence.criteria.contains(&criterion.id)
-            || evidence.producer != (EvidenceProducer::Gate { identity })
-        {
+    let candidate = subject_source_candidate(facts, &subject)?;
+    let plan = facts.plan.as_ref()?;
+    // 核准沿用同名的第一個 pin，與驗收比對所有 pin 的規則不同。
+    let pins = pins.get_or_insert_with(|| {
+        let mut by_gate = BTreeMap::new();
+        for pin in &plan.gate_pins {
+            by_gate.entry(&pin.gate).or_insert_with(|| pin.identity());
+        }
+        by_gate
+    });
+    let &identity = pins.get(gate)?;
+    let touched = accepted.iter().copied().any(|evidence| {
+        if evidence.producer != (EvidenceProducer::Gate { identity }) {
             return false;
         }
-        let applicability_subject = if LINEAGE_REUSE
-            && !integration
-            && evidence.subject != subject
-            && evidence_subject_is_lineage_ancestor(facts, &subject, &evidence.subject)
-        {
-            &evidence.subject
-        } else {
-            &subject
-        };
-        evidence_applicability(evidence, applicability_subject, &current_surfaces, &pins)
-            == Applicability::Applicable
+        let surfaces =
+            surfaces.get_or_insert_with(|| CriterionSurfaces::new(facts, reconciled, &subject));
+        evidence_applicability(
+            evidence,
+            surfaces.applicability_subject(evidence),
+            &surfaces.current,
+            &[identity],
+        ) == Applicability::Applicable
             && gate_implementation_diagnostic_for(facts, &evidence.subject, evidence, &subject)
                 .is_some()
     });
@@ -4370,7 +4531,11 @@ fn find_producers_inner(
         match reconciliation {
             MergeReconciliation::Pending => {
                 if let Some(operation) = operation {
-                    if !reconciled.pending_git_ops.contains(&operation.id) {
+                    if reconciled
+                        .pending_git_ops
+                        .binary_search(&operation.id)
+                        .is_err()
+                    {
                         producers.push(Producer::WaitGit(operation.id.clone()));
                     }
                 }
@@ -4411,14 +4576,19 @@ fn find_producers_inner(
                             diagnostics,
                         );
                     }
-                    let mut eligibility_facts = facts.clone();
-                    eligibility_facts.merge_queue.current_tip = ship.expected_target.commit.clone();
-                    eligibility_facts.merge_queue.is_head = true;
                     let source_commit = operation.expected_source.clone().or_else(|| {
                         source_identity(facts, &ship.source)
                             .and_then(|identity| git.commit_of_candidate(identity))
                     });
                     if let Some(source_commit) = source_commit {
+                        let mut eligibility_facts = Cow::Borrowed(facts);
+                        if !facts.merge_queue.is_head
+                            || facts.merge_queue.current_tip != ship.expected_target.commit
+                        {
+                            let queue = &mut eligibility_facts.to_mut().merge_queue;
+                            queue.current_tip = ship.expected_target.commit.clone();
+                            queue.is_head = true;
+                        }
                         if matches!(
                             ship_eligibility(
                                 &eligibility_facts,
@@ -4517,17 +4687,25 @@ fn find_producers_inner(
         );
     };
 
+    // 同一 stage 的多個違規結果共用最後一次失敗。仍依原始順序處理每一筆，
+    // 同一 job 有多筆結果時也不得合併重試。
+    let mut jobs = None;
+    let mut failures = BTreeMap::new();
     for (job_ref, mismatches) in &reconciled.history_only {
         if !mismatches.contains(&BindingMismatch::AgentModel)
             && !mismatches.contains(&BindingMismatch::BuildId)
         {
             continue;
         }
-        let Some(job) = facts.jobs.iter().find(|job| &job.r#ref == job_ref) else {
+        let find_job = jobs
+            .get_or_insert_with(|| jobs_by_reference(&facts.jobs, reconciled.history_only.len()));
+        let Some(job) = find_job(job_ref) else {
             continue;
         };
-        if latest_stage_failure(facts, &job.stage)
-            != Some((FailureClass::ContractViolation, job_ref.clone()))
+        let latest = failures
+            .entry(&job.stage)
+            .or_insert_with(|| latest_stage_failure(facts, &job.stage));
+        if !matches!(latest.as_ref(), Some((FailureClass::ContractViolation, failed)) if failed == job_ref)
         {
             continue;
         }
@@ -4597,11 +4775,8 @@ fn find_producers_inner(
             }
             Some(true) => {
                 let was_queued = facts.merge_queue.position.is_some();
-                let mut output_facts = facts.clone();
-                output_facts.merge_queue.position = None;
-                output_facts.merge_queue.is_head = false;
-                output_facts.merge_queue.ahead.clear();
-                if crate::child_claim::child_output_ready(&output_facts).is_some() {
+                // 此處檢查離開佇列後的 child。其餘輸入仍使用本次推導的資料。
+                if crate::child_claim::child_output_at_queue_position(facts, None).is_some() {
                     if was_queued {
                         queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
                     }
@@ -4667,18 +4842,18 @@ fn find_producers_inner(
     let mut integration_missing = false;
     let mut integration_failed = false;
     let mut no_candidate_builder_produced = false;
+    let mut candidate_surfaces = None;
+    let mut ship_surfaces = None;
+    let mut pins = None;
+    let mut accepted = None;
     for evaluation in evaluations {
-        let Some(criterion) = facts
-            .spec
-            .acceptance_criteria
-            .iter()
-            .find(|criterion| criterion.id == evaluation.id)
-        else {
-            continue;
-        };
         if matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. }) {
             continue;
         }
+        let by_id = accepted.get_or_insert_with(|| accepted_by_criterion(facts));
+        let Some(&(criterion, ref evidence)) = by_id.get(&evaluation.id) else {
+            continue;
+        };
         let integration = is_integration_criterion(
             facts,
             plan.acceptance_mapping.get(&criterion.id),
@@ -4708,9 +4883,21 @@ fn find_producers_inner(
                 diagnostics,
             );
         }
-        if let Some((gate, candidate)) =
-            gate_change_needs_approval(facts, reconciled, criterion, &evaluation.verdict)
-        {
+        // 與驗收相同，分別重用本輪 candidate 和 ship candidate 的資料。
+        let surfaces = if integration {
+            &mut ship_surfaces
+        } else {
+            &mut candidate_surfaces
+        };
+        if let Some((gate, candidate)) = gate_change_needs_approval(
+            facts,
+            reconciled,
+            criterion,
+            integration,
+            surfaces,
+            &mut pins,
+            evidence,
+        ) {
             producers.push(Producer::Ask(Question::ApproveGateChange {
                 gate,
                 candidate,
@@ -4964,7 +5151,7 @@ fn find_producers_inner(
     };
 
     if let Some(conflict) = &ship.conflict {
-        let mut resolutions = facts
+        let Some(resolution) = facts
             .candidates
             .iter()
             .filter(|candidate| {
@@ -4974,18 +5161,16 @@ fn find_producers_inner(
                         if ship_candidate == &ship.id
                 )
             })
-            .collect::<Vec<_>>();
-        resolutions.sort_by(|left, right| {
-            (
-                left.accepted.as_ref().map_or(0, |accepted| accepted.seq.0),
-                &left.id,
-            )
-                .cmp(&(
-                    right.accepted.as_ref().map_or(0, |accepted| accepted.seq.0),
-                    &right.id,
-                ))
-        });
-        let Some(resolution) = resolutions.last().copied() else {
+            .max_by_key(|candidate| {
+                (
+                    candidate
+                        .accepted
+                        .as_ref()
+                        .map_or(0, |accepted| accepted.seq.0),
+                    &candidate.id,
+                )
+            })
+        else {
             if let Some(stage) = builder_stage(plan) {
                 producers.push(Producer::Stage {
                     stage: stage.id.clone(),
@@ -5077,7 +5262,7 @@ fn find_producers_inner(
         // 或孤兒結果者必在否決集合內，m2-adv-23）；未接受者由 evidence_applicability 的 NotAccepted 排除。
         let (denied_reviewer_evidence, _) =
             pending_result_evidence_admissibility(facts, reconciled);
-        let mut reviewer_evidence = facts
+        let reviewer_evidence = facts
             .evidence
             .iter()
             .filter(|evidence| {
@@ -5089,9 +5274,9 @@ fn find_producers_inner(
                     && review_is_independent(facts, &reviewer_subject, evidence, independence)
             })
             .collect::<Vec<_>>();
-        let use_evidence_seq = evidence_order_sequence_complete(facts, &reviewer_evidence);
-        reviewer_evidence.sort_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq));
-        let Some(reviewer_evidence) = reviewer_evidence.last().copied() else {
+        let order = evidence_order(facts, &reviewer_evidence);
+        let Some(reviewer_evidence) = reviewer_evidence.into_iter().max_by_key(|item| order(item))
+        else {
             if let Some(stage) = review_stage(plan) {
                 producers.push(Producer::Stage {
                     stage: stage.id.clone(),
@@ -5368,11 +5553,12 @@ fn find_producers_inner(
     )
 }
 
-fn budget_ledger_for_stage_dispatch(
-    facts: &ClaimFacts,
+// 只排除目前 claim 與 stage 的 Ready job。整個預留帳戶都不再重複計入。
+fn stage_budget_filter<'a>(
+    facts: &'a ClaimFacts,
     stage: &StageId,
-) -> Vec<crate::budget::LedgerEntry> {
-    let current_stage_reservations = facts
+) -> Option<impl Fn(&LedgerEntry) -> bool + 'a> {
+    let mut reservations = facts
         .jobs
         .iter()
         .filter(|job| {
@@ -5381,14 +5567,43 @@ fn budget_ledger_for_stage_dispatch(
                 && job.state == JobState::Ready
                 && &job.stage == stage
         })
-        .map(|job| job.reservation.clone())
-        .collect::<BTreeSet<_>>();
-    facts
-        .ledger
-        .iter()
-        .filter(|entry| !current_stage_reservations.contains(&entry.reservation))
-        .cloned()
-        .collect()
+        .map(|job| &job.reservation)
+        .collect::<Vec<_>>();
+    if reservations.is_empty() {
+        return None;
+    }
+    reservations.sort_unstable();
+    Some(move |entry: &LedgerEntry| reservations.binary_search(&&entry.reservation).is_err())
+}
+
+fn stage_dispatch_balance(
+    facts: &ClaimFacts,
+    stage: &StageId,
+    budget: &crate::budget::Budget,
+) -> crate::budget::Balance {
+    match stage_budget_filter(facts, stage) {
+        Some(counted) => balance_for_entries(budget, &facts.ledger, None, counted),
+        None => crate::budget::balance(budget, &facts.ledger),
+    }
+}
+
+// 測試需逐列核對原始帳戶，正式派工直接以相同條件讀取帳本。
+#[cfg(test)]
+fn budget_ledger_for_stage_dispatch<'a>(
+    facts: &'a ClaimFacts,
+    stage: &StageId,
+) -> Cow<'a, [LedgerEntry]> {
+    let Some(counted) = stage_budget_filter(facts, stage) else {
+        return Cow::Borrowed(&facts.ledger);
+    };
+    Cow::Owned(
+        facts
+            .ledger
+            .iter()
+            .filter(|entry| counted(entry))
+            .cloned()
+            .collect(),
+    )
 }
 
 fn conflict_builder_unchanged_attempts(
@@ -5458,16 +5673,11 @@ pub(crate) fn apply_authorization(
                 reason,
             } => {
                 if reason == ProduceReason::AlreadyRunning {
-                    let running_job = reconciled
-                        .running_current
-                        .iter()
-                        .find(|job| {
-                            facts
-                                .jobs
-                                .iter()
-                                .any(|record| record.r#ref == **job && record.stage == stage)
-                        })
-                        .and_then(|job_ref| facts.jobs.iter().find(|job| &job.r#ref == job_ref));
+                    let running_job =
+                        running_job_for_stage(&facts.jobs, &reconciled.running_current, &stage)
+                            .and_then(|job_ref| {
+                                facts.jobs.iter().find(|job| &job.r#ref == job_ref)
+                            });
                     if let Some(job) = running_job {
                         kept.push(AuthorizedProducer::Stage {
                             stage: stage.clone(),
@@ -5543,6 +5753,7 @@ pub(crate) fn apply_authorization(
                     _ => None,
                 };
                 let reassign_from = selection.reassign_from.clone();
+                let mut policy_candidates = None;
                 if !local_gate_stage {
                     let mut candidates = Vec::new();
                     let mut excluded = Vec::new();
@@ -5602,8 +5813,18 @@ pub(crate) fn apply_authorization(
                                 reassign_from.as_ref(),
                             ),
                         ) {
-                            let inputs = candidates.iter().filter(|candidate| candidate.reasons.iter().all(|reason| matches!(reason.kind, crate::scheduling::SelectionReasonKind::QuotaUnknownGuardNotEvaluated | crate::scheduling::SelectionReasonKind::RateLimited)))
-                                .filter_map(|candidate| crate::scheduling::candidate_order_facts(facts, &stage_definition, stage_definition.persona, &candidate.agent_model).ok())
+                            let inputs = candidates
+                                .iter()
+                                .filter(|candidate| eligible_or_rate_limited(&candidate.reasons))
+                                .filter_map(|candidate| {
+                                    crate::scheduling::candidate_order_facts(
+                                        facts,
+                                        &stage_definition,
+                                        stage_definition.persona,
+                                        &candidate.agent_model,
+                                    )
+                                    .ok()
+                                })
                                 .collect::<Vec<_>>();
                             let order =
                                 if matches!(selection_reason, ProduceReason::SemanticRepair { .. })
@@ -5616,10 +5837,12 @@ pub(crate) fn apply_authorization(
                                         &inputs,
                                     )
                                 };
+                            // 紀錄保留授權順序，選模再依策略排列同一批候選。
                             let mut reasons = candidates
-                                .into_iter()
-                                .flat_map(|candidate| candidate.reasons)
+                                .iter()
+                                .flat_map(|candidate| candidate.reasons.iter().cloned())
                                 .collect::<Vec<_>>();
+                            policy_candidates = Some(candidates);
                             reasons.extend(unauthorized);
                             for entry in &reasons {
                                 if let Some(model) = &entry.agent_model {
@@ -5656,10 +5879,46 @@ pub(crate) fn apply_authorization(
                         )
                     })
                 };
+                // 凍結的 stage 固定沿用預留的模型，不排序、不輪替、不進 API fallback。
+                let mut waiting_candidate = frozen_model.is_some();
                 let mut eligible = if local_gate_stage {
                     vec![AgentModel::local_gate()]
-                } else if let Some(model) = frozen_model.clone() {
-                    vec![model]
+                } else if let Some(model) = &frozen_model {
+                    vec![model.clone()]
+                } else if let Some(mut candidates) = policy_candidates {
+                    sort_scheduling_candidates(
+                        facts,
+                        &stage_definition,
+                        stage_definition.persona,
+                        &selection_reason,
+                        &mut candidates,
+                    );
+                    let first = candidates
+                        .iter()
+                        .find(|candidate| eligible_or_rate_limited(&candidate.reasons));
+                    if let Some(candidate) = first.filter(|candidate| {
+                        matches!(
+                            candidate.availability,
+                            AvailabilityDecision::WaitingOnly { .. }
+                        )
+                    }) {
+                        waiting_candidate = true;
+                        vec![candidate.agent_model.clone()]
+                    } else {
+                        let mut available = candidates
+                            .iter()
+                            .filter(|candidate| candidate.eligible)
+                            .map(|candidate| candidate.agent_model.clone())
+                            .collect::<Vec<_>>();
+                        // 只有訂閱或 provider 滿格時仍要等待容量，不得轉入 API。
+                        if available.is_empty() {
+                            if let Some(full) = candidates.iter().find(|c| slot_full_only(c)) {
+                                waiting_candidate = true;
+                                available.push(full.agent_model.clone());
+                            }
+                        }
+                        available
+                    }
                 } else {
                     facts
                         .authorization
@@ -5677,78 +5936,6 @@ pub(crate) fn apply_authorization(
                         .cloned()
                         .collect::<Vec<_>>()
                 };
-                // 凍結的 stage 固定沿用預留的模型：不排序、不輪替、不改選、不進 API fallback。
-                let mut waiting_candidate = frozen_model.is_some();
-                if !local_gate_stage
-                    && frozen_model.is_none()
-                    && selection_reason != ProduceReason::AlreadyRunning
-                {
-                    if let Some((mut candidates, _)) = scheduling_candidates_from(
-                        facts,
-                        &stage_definition,
-                        stage_definition.persona,
-                        &selection_reason,
-                        reassign_from.as_ref(),
-                    ) {
-                        use crate::scheduling::SelectionReasonKind as Kind;
-                        sort_scheduling_candidates(
-                            facts,
-                            &stage_definition,
-                            stage_definition.persona,
-                            &selection_reason,
-                            &mut candidates,
-                        );
-                        let first = candidates.iter().find(|candidate| {
-                            candidate.reasons.iter().all(|reason| {
-                                matches!(
-                                    reason.kind,
-                                    Kind::QuotaUnknownGuardNotEvaluated | Kind::RateLimited
-                                )
-                            })
-                        });
-                        if let Some(candidate) = first.filter(|candidate| {
-                            matches!(
-                                candidate.availability,
-                                AvailabilityDecision::WaitingOnly { .. }
-                            )
-                        }) {
-                            eligible = vec![candidate.agent_model.clone()];
-                            waiting_candidate = true;
-                        } else {
-                            eligible = candidates
-                                .iter()
-                                .filter(|candidate| candidate.eligible)
-                                .map(|candidate| candidate.agent_model.clone())
-                                .collect();
-                        }
-                    }
-                }
-                // 只因訂閱／provider 滿格而沒有可用候選：等待 AgentCapacity（選中後由 resource_capacity_wait
-                // 回等待），不得變成 NoEligibleAgentModel，也不得進入 API。SemanticRepair 的原模型同理。
-                if eligible.is_empty()
-                    && !local_gate_stage
-                    && selection_reason != ProduceReason::AlreadyRunning
-                {
-                    if let Some((mut candidates, _)) = scheduling_candidates_from(
-                        facts,
-                        &stage_definition,
-                        stage_definition.persona,
-                        &selection_reason,
-                        reassign_from.as_ref(),
-                    ) {
-                        sort_scheduling_candidates(
-                            facts,
-                            &stage_definition,
-                            stage_definition.persona,
-                            &selection_reason,
-                            &mut candidates,
-                        );
-                        if let Some(full) = candidates.iter().find(|c| slot_full_only(c)) {
-                            eligible = vec![full.agent_model.clone()];
-                            waiting_candidate = true;
-                        }
-                    }
-                }
                 // A valid SemanticRepair may reuse the exact model from its referenced failed
                 // attempt, including Pi. A missing reference must not open the generic Pi lane.
                 if eligible.is_empty()
@@ -6033,11 +6220,10 @@ pub(crate) fn apply_authorization(
                 };
                 let budget = facts.budgets.iter().find(|budget| {
                     budget.scope == BudgetScope::Claim
-                        && budget.owner == BudgetOwner::Claim(facts.claim.id.clone())
+                        && matches!(&budget.owner, BudgetOwner::Claim(owner) if owner == &facts.claim.id)
                 });
-                let budget_ledger = budget_ledger_for_stage_dispatch(facts, &stage);
                 if budget.map_or(true, |budget| {
-                    balance(budget, &budget_ledger).remaining.0 < 1
+                    stage_dispatch_balance(facts, &stage, budget).remaining.0 < 1
                 }) {
                     removed.push((producer, BlockedReason::BudgetExhausted(BudgetScope::Claim)));
                     continue;
@@ -6180,7 +6366,7 @@ pub(crate) fn schedule_resources(
                 let selection = model_selection_reason(facts, &reason_stage, &reason);
                 let selection_reason = selection.reason.clone();
                 let reassign_from = selection.reassign_from.as_ref();
-                let gate_stage = agent_model == AgentModel::local_gate();
+                let gate_stage = agent_model.is_local_gate();
                 let policy = facts
                     .scheduling
                     .as_ref()
@@ -6481,19 +6667,17 @@ pub(crate) fn schedule_resources(
     }
 }
 
-pub(crate) fn produce(
+fn produce(
     facts: &ClaimFacts,
-    _reconciled: &Reconciled,
-    evaluations: &[AcceptanceCriterionEvaluation],
     scheduled: Scheduled,
-    removed: Vec<(Producer, BlockedReason)>,
     diagnostics: Vec<Diagnostic>,
     mut trace: DerivationTrace,
 ) -> Derivation {
     let mut actions = Vec::new();
     let mut deferred_candidate_refs = Vec::new();
     let mut close_after_candidate_refs = None;
-    let mut missing_snapshots = evaluations
+    let mut missing_snapshots = trace
+        .criteria
         .iter()
         .filter(|evaluation| matches!(evaluation.verdict, CriterionVerdict::Missing))
         .filter_map(|evaluation| {
@@ -6512,7 +6696,7 @@ pub(crate) fn produce(
             }
         })
         .collect::<Vec<_>>();
-    missing_snapshots.sort();
+    missing_snapshots.sort_unstable();
     missing_snapshots.dedup();
     actions.extend(
         missing_snapshots
@@ -6548,21 +6732,14 @@ pub(crate) fn produce(
             plan.required_closing_operations
                 .contains(&GitOperationKind::CreateCandidateRef)
         })
-        && facts.candidates.iter().any(|candidate| {
-            candidate.accepted.is_some()
-                && matches!(&candidate.identity, CandidateIdentity::Git { .. })
-                && candidate_ref_required(candidate, &facts.evidence, &facts.children)
-                && !facts.candidate_refs.iter().any(|reference| {
-                    reference.candidate == candidate.id && reference.recycled_by.is_none()
-                })
-        });
+        && candidates_without_ref(facts).next().is_some();
     if deferred_candidate_refs.is_empty() && !candidate_ref_missing {
         if let Some(record) = close_after_candidate_refs {
             return Derivation::Close(Closure::Done(record));
         }
     }
     actions.extend(scheduled.waits.into_iter().map(NextAction::Waiting));
-    for (_, reason) in &removed {
+    for (_, reason) in &trace.removed {
         actions.push(NextAction::Blocked {
             reason: reason.clone(),
         });
@@ -6584,8 +6761,7 @@ pub(crate) fn produce(
         }
     }
     actions.extend(deferred_candidate_refs);
-    let first = actions.remove(0);
-    Derivation::Continue(NextStep::new(first, actions, diagnostics, trace))
+    Derivation::Continue(NextStep::from_actions(actions, diagnostics, trace))
 }
 
 // The following helpers keep the seven derivation stages pure and deterministic.
@@ -6600,62 +6776,76 @@ fn subject_candidate(subject: &EvidenceSubject) -> Option<CandidateId> {
     }
 }
 
-fn lineage_ids(
+// 與原先逐次 find 相同，重複 id 取原始順序第一筆，包含本輪以外的 candidate。
+pub(crate) fn candidates_by_id(candidates: &[Candidate]) -> BTreeMap<&CandidateId, &Candidate> {
+    let mut by_id = BTreeMap::new();
+    for candidate in candidates {
+        by_id.entry(&candidate.id).or_insert(candidate);
+    }
+    by_id
+}
+
+fn candidate_lineage<'a>(
     source: &CandidateId,
-    candidates: &[Candidate],
-) -> std::collections::BTreeSet<CandidateId> {
-    let mut ids = std::collections::BTreeSet::new();
-    let mut current = candidates.iter().find(|candidate| &candidate.id == source);
-    while let Some(candidate) = current {
-        if !ids.insert(candidate.id.clone()) {
-            break;
+    candidates: &'a [Candidate],
+) -> impl Iterator<Item = &'a Candidate> {
+    let first = candidates.iter().find(|candidate| &candidate.id == source);
+    let mut remaining = None;
+    std::iter::successors(first, move |candidate| {
+        let parent = candidate.lineage.parent.as_ref()?;
+        // 真的要沿 parent 走時才建索引。走過的 id 移除後，循環會和缺少 parent 一樣停止。
+        remaining
+            .get_or_insert_with(|| {
+                let mut by_id = candidates_by_id(candidates);
+                by_id.remove(&candidate.id);
+                by_id
+            })
+            .remove(parent)
+    })
+}
+
+fn lineage_ids<'a>(source: &CandidateId, candidates: &'a [Candidate]) -> BTreeSet<&'a CandidateId> {
+    candidate_lineage(source, candidates)
+        .map(|candidate| &candidate.id)
+        .collect()
+}
+
+fn evidence_order<'a>(
+    facts: &'a ClaimFacts,
+    evidence: &[&'a Evidence],
+) -> impl Fn(&'a Evidence) -> (u64, &'a EvidenceId) + 'a {
+    // 本輪任一筆缺少序號，整組改用來源 job。只為本輪涉及的 job 建立索引。
+    let recorded = evidence
+        .iter()
+        .all(|item| facts.evidence_seq.contains_key(&item.id));
+    let mut by_job = BTreeMap::new();
+    if !recorded {
+        for item in evidence {
+            by_job.insert(&item.origin, (false, 0));
         }
-        let Some(parent) = candidate.lineage.parent.as_ref() else {
-            break;
+        for result in &facts.pending_results {
+            if let Some(key) = by_job.get_mut(&result.binding.job) {
+                // 同一 job 先取最大的結果序號。即使為零，仍優先於 candidate 的接受序號。
+                *key = (*key).max((true, result.result_seq.0));
+            }
+        }
+        for accepted in facts.candidates.iter().filter_map(|c| c.accepted.as_ref()) {
+            if let Some(key) = accepted.by_job.as_ref().and_then(|job| by_job.get_mut(job)) {
+                *key = (*key).max((false, accepted.seq.0));
+            }
+        }
+    }
+    move |item| {
+        let seq = if recorded {
+            facts.evidence_seq[&item.id].0
+        } else {
+            by_job[&item.origin].1
         };
-        current = candidates.iter().find(|candidate| &candidate.id == parent);
+        (seq, &item.id)
     }
-    ids
 }
 
-pub(crate) fn evidence_order_sequence_complete(facts: &ClaimFacts, evidence: &[&Evidence]) -> bool {
-    evidence
-        .iter()
-        .all(|evidence| facts.evidence_seq.contains_key(&evidence.id))
-}
-
-pub(crate) fn evidence_order(
-    facts: &ClaimFacts,
-    evidence: &Evidence,
-    use_evidence_seq: bool,
-) -> (u64, EvidenceId) {
-    if use_evidence_seq {
-        if let Some(seq) = facts.evidence_seq.get(&evidence.id) {
-            return (seq.0, evidence.id.clone());
-        }
-    }
-    let result_seq = facts
-        .pending_results
-        .iter()
-        .filter(|result| result.binding.job == evidence.origin)
-        .map(|result| result.result_seq.0)
-        .max();
-    let accepted_seq = facts
-        .candidates
-        .iter()
-        .filter_map(|candidate| candidate.accepted.as_ref())
-        .filter(|accepted| accepted.by_job.as_ref() == Some(&evidence.origin))
-        .map(|accepted| accepted.seq.0)
-        .max();
-    (
-        result_seq.or(accepted_seq).unwrap_or_default(),
-        evidence.id.clone(),
-    )
-}
-
-/// Select one latest evidence per identity, choosing seq ordering independently for each
-/// identity. A missing seq on an unrelated gate or reviewer must not change another group's
-/// verdict ordering.
+/// 每個 gate 或 reviewer 只保留最新一筆，再依本輪共用的時間順序回傳。
 pub(crate) fn latest_evidence_by_identity<'a, Identity, Identify>(
     facts: &ClaimFacts,
     evidence: &[&'a Evidence],
@@ -6665,22 +6855,23 @@ where
     Identity: Ord,
     Identify: Fn(&Evidence) -> Identity,
 {
-    let use_evidence_seq = evidence_order_sequence_complete(facts, evidence);
-    let mut groups = BTreeMap::<Identity, Vec<&Evidence>>::new();
-    for item in evidence {
-        groups.entry(identify(item)).or_default().push(item);
+    if evidence.len() <= 1 {
+        return evidence.to_vec();
     }
-    let mut latest = groups
-        .into_values()
-        .filter_map(|group| {
-            group
-                .into_iter()
-                .max_by_key(|item| evidence_order(facts, item, use_evidence_seq))
-        })
-        .collect::<Vec<_>>();
-    // `BTreeMap` groups by reviewer/gate identity. Restore the common chronology before callers
-    // select a representative across identities (for example Failed or Satisfied evidence).
-    latest.sort_by_key(|item| evidence_order(facts, item, use_evidence_seq));
+    let order = evidence_order(facts, evidence);
+    let mut groups = BTreeMap::<Identity, &Evidence>::new();
+    for &item in evidence {
+        groups
+            .entry(identify(item))
+            .and_modify(|latest| {
+                if order(item) >= order(latest) {
+                    *latest = item;
+                }
+            })
+            .or_insert(item);
+    }
+    let mut latest = groups.into_values().collect::<Vec<_>>();
+    latest.sort_by_cached_key(|item| order(item));
     latest
 }
 
@@ -6703,16 +6894,17 @@ fn completed_ship<'a>(facts: &'a ClaimFacts, reconciled: &Reconciled) -> Option<
         })
 }
 
-fn merge_operation_for(facts: &ClaimFacts) -> Option<&GitOperation> {
-    let mut operations = facts
-        .git_operations
-        .iter()
+fn latest_merge<'a>(
+    operations: impl Iterator<Item = &'a GitOperation>,
+) -> Option<&'a GitOperation> {
+    operations
         .filter(|operation| operation.kind == GitOperationKind::Merge)
-        .collect::<Vec<_>>();
-    operations.sort_by(|left, right| {
-        (right.requested_seq, &right.id).cmp(&(left.requested_seq, &left.id))
-    });
-    operations.into_iter().next()
+        .max_by_key(|operation| (operation.requested_seq, &operation.id))
+}
+
+fn merge_operation_for(facts: &ClaimFacts) -> Option<&GitOperation> {
+    // 此處原本取穩定降冪排序的第一筆，反向掃描保留同鍵的首筆。
+    latest_merge(facts.git_operations.iter().rev())
 }
 
 fn rebuilt_ship_after_merge_failure(
@@ -6781,6 +6973,47 @@ pub(crate) fn successful_closing_operations<'a>(
     operations
 }
 
+// 單筆查詢與短清單直接比對，重複查詢才將同一批編號排序。
+fn id_lookup<'a, T: Ord + 'a>(
+    ids: impl Iterator<Item = &'a T> + Clone + 'a,
+    queries: usize,
+) -> impl FnMut(&T) -> bool + 'a {
+    let short = queries <= 16 || ids.size_hint().1.is_some_and(|n| n <= 16);
+    let mut first = true;
+    let mut index = None;
+    move |id| {
+        if first || short {
+            first = false;
+            return ids.clone().any(|other| other == id);
+        }
+        index
+            .get_or_insert_with(|| {
+                let mut all = ids.clone().collect::<Vec<_>>();
+                all.sort_unstable();
+                all
+            })
+            .binary_search(&id)
+            .is_ok()
+    }
+}
+
+fn candidates_without_ref(facts: &ClaimFacts) -> impl Iterator<Item = &Candidate> {
+    let mut live = id_lookup(
+        facts
+            .candidate_refs
+            .iter()
+            .filter(|reference| reference.recycled_by.is_none())
+            .map(|reference| &reference.candidate),
+        facts.candidates.len(),
+    );
+    facts.candidates.iter().filter(move |candidate| {
+        candidate.accepted.is_some()
+            && matches!(candidate.identity, CandidateIdentity::Git { .. })
+            && candidate_ref_required(candidate, &facts.evidence, &facts.children)
+            && !live(&candidate.id)
+    })
+}
+
 fn candidate_ref_producers(
     facts: &ClaimFacts,
     git: &dyn GitHistoryPort,
@@ -6799,44 +7032,31 @@ fn candidate_ref_producers(
         return Vec::new();
     }
 
-    let mut candidates = facts
-        .candidates
-        .iter()
-        .filter(|candidate| candidate.accepted.is_some())
-        .filter(|candidate| candidate_ref_required(candidate, &facts.evidence, &facts.children))
-        .filter(|candidate| {
-            !facts.candidate_refs.iter().any(|reference| {
-                reference.candidate == candidate.id && reference.recycled_by.is_none()
-            })
-        })
-        .filter(|candidate| {
-            !facts.git_operations.iter().any(|operation| {
-                operation.kind == GitOperationKind::CreateCandidateRef
-                    && operation.candidate.as_ref() == Some(&candidate.id)
-                    && (operation.result.is_none()
-                        || matches!(operation.result, Some(GitOperationResult::Succeeded { .. })))
-            })
-        })
-        .filter(|candidate| {
-            !existing.iter().any(|producer| {
-                matches!(
-                    producer,
-                    Producer::Git(GitOperationIntent::CreateCandidateRef {
-                        candidate: requested,
-                        ..
-                    }) if requested == &candidate.id
-                )
-            })
-        })
+    let operations = facts.git_operations.iter().filter_map(|operation| {
+        if operation.kind == GitOperationKind::CreateCandidateRef
+            && matches!(
+                operation.result,
+                None | Some(GitOperationResult::Succeeded { .. })
+            )
+        {
+            operation.candidate.as_ref()
+        } else {
+            None
+        }
+    });
+    let requests = existing.iter().filter_map(|producer| match producer {
+        Producer::Git(GitOperationIntent::CreateCandidateRef { candidate, .. }) => Some(candidate),
+        _ => None,
+    });
+    let mut requested = id_lookup(operations.chain(requests), facts.candidates.len());
+    let mut candidates = candidates_without_ref(facts)
+        .filter(|candidate| !requested(&candidate.id))
         .collect::<Vec<_>>();
     candidates.sort_by(|left, right| left.id.cmp(&right.id));
 
     candidates
         .into_iter()
         .filter_map(|candidate| {
-            let CandidateIdentity::Git { .. } = &candidate.identity else {
-                return None;
-            };
             let source_commit = git.commit_of_candidate(&candidate.identity)?;
             Some(Producer::Git(GitOperationIntent::CreateCandidateRef {
                 candidate: candidate.id.clone(),
@@ -6961,16 +7181,6 @@ fn is_integration_criterion(
     mapping: Option<&AcceptanceProducer>,
     criterion: &AcceptanceCriterionId,
 ) -> bool {
-    let gate = match facts
-        .spec
-        .acceptance_criteria
-        .iter()
-        .find(|item| &item.id == criterion)
-        .map(|item| &item.verification)
-    {
-        Some(VerificationKind::MachineGate { gate }) => Some(gate),
-        _ => None,
-    };
     match mapping {
         Some(AcceptanceProducer::Stage(stage_id)) => facts
             .plan
@@ -6984,8 +7194,15 @@ fn is_integration_criterion(
             })
             .and_then(|gate_id| pinned_gate(facts, gate_id))
             .is_some_and(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree)),
-        _ => gate
-            .and_then(|gate_id| pinned_gate(facts, gate_id))
+        _ => facts
+            .spec
+            .acceptance_criteria
+            .iter()
+            .find(|item| &item.id == criterion)
+            .and_then(|item| match &item.verification {
+                VerificationKind::MachineGate { gate } => pinned_gate(facts, gate),
+                _ => None,
+            })
             .is_some_and(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree)),
     }
 }
@@ -6999,46 +7216,6 @@ fn pinned_gate<'a>(facts: &'a ClaimFacts, gate_id: &crate::ids::GateId) -> Optio
         .find(|pin| &pin.gate == gate_id)?;
     let identity = pin.identity();
     facts.gates.iter().find(|gate| gate.identity() == identity)
-}
-
-fn evidence_subject_is_lineage_ancestor(
-    facts: &ClaimFacts,
-    current_subject: &EvidenceSubject,
-    evidence_subject: &EvidenceSubject,
-) -> bool {
-    let (EvidenceSubject::Candidate(current), EvidenceSubject::Candidate(ancestor)) =
-        (current_subject, evidence_subject)
-    else {
-        return false;
-    };
-    let Some(current_candidate) = facts
-        .candidates
-        .iter()
-        .find(|candidate| &candidate.id == current)
-    else {
-        return false;
-    };
-    let mut cursor = current_candidate;
-    let mut seen = std::collections::BTreeSet::new();
-    loop {
-        let Some(parent) = cursor.lineage.parent.as_ref() else {
-            return false;
-        };
-        if parent == ancestor {
-            return true;
-        }
-        if !seen.insert(parent.clone()) {
-            return false;
-        }
-        let Some(parent_candidate) = facts
-            .candidates
-            .iter()
-            .find(|candidate| &candidate.id == parent)
-        else {
-            return false;
-        };
-        cursor = parent_candidate;
-    }
 }
 
 pub(crate) fn review_is_independent(
@@ -7081,7 +7258,7 @@ fn candidate_builder_job<'a>(
     candidates: &'a [Candidate],
 ) -> Option<&'a JobRef> {
     let mut cursor = candidate;
-    let mut seen = std::collections::BTreeSet::new();
+    let mut remaining = None;
     loop {
         match &cursor.lineage.origin {
             CandidateOrigin::JobOutput(job) => return Some(job),
@@ -7090,12 +7267,9 @@ fn candidate_builder_job<'a>(
             | CandidateOrigin::ConflictResolution { .. }
             | CandidateOrigin::Archive { .. } => {
                 let parent = cursor.lineage.parent.as_ref()?;
-                if !seen.insert(parent.clone()) {
-                    return None;
-                }
-                cursor = candidates
-                    .iter()
-                    .find(|candidate| &candidate.id == parent)?;
+                cursor = remaining
+                    .get_or_insert_with(|| candidates_by_id(candidates))
+                    .remove(parent)?;
             }
             CandidateOrigin::ChildOutput(_) | CandidateOrigin::Imported => return None,
         }
@@ -7146,47 +7320,74 @@ pub(crate) fn reviewer_pass_count(
 }
 
 fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<FindingDisposition> {
+    use FindingDisposition::{Dismissed, ReReview, Repair, SpecIssue};
+
     let EvidenceVerdict::Fail { findings } = &evidence.verdict else {
         return Vec::new();
     };
-    let mut dispositions = findings
-        .iter()
-        .map(|finding| effective_finding_disposition(facts, &evidence.id, finding))
-        .collect::<Vec<_>>();
-    dispositions.sort_by_key(|disposition| match disposition {
-        FindingDisposition::Repair => 0,
-        FindingDisposition::ReReview => 1,
-        FindingDisposition::SpecIssue => 2,
-        FindingDisposition::Dismissed { .. } => 3,
-    });
+    let mut dispositions = Vec::with_capacity(findings.len());
+    let mut repairs = 0;
+    let mut reviews = 0;
+    for (_, disposition) in effective_findings(facts, &evidence.id, findings) {
+        match disposition {
+            Repair => repairs += 1,
+            ReReview => reviews += 1,
+            SpecIssue => {}
+            Dismissed { .. } => dispositions.push(disposition.clone()),
+        }
+    }
+    // 只有 Dismissed 帶理由，須保留相對順序。其餘三類依優先順序補齊。
+    let dismissed = dispositions.len();
+    dispositions.resize(dismissed + repairs, Repair);
+    dispositions.resize(dismissed + repairs + reviews, ReReview);
+    dispositions.resize(findings.len(), SpecIssue);
+    dispositions.rotate_left(dismissed);
     dispositions
 }
 
-/// 套用本 claim 最新的 `FindingDispositionOverride` 之後，這筆 finding 目前的 disposition。
-fn effective_finding_disposition(
-    facts: &ClaimFacts,
-    evidence: &EvidenceId,
-    finding: &crate::evidence::Finding,
-) -> FindingDisposition {
-    facts
+fn effective_findings<'a>(
+    facts: &'a ClaimFacts,
+    evidence: &'a EvidenceId,
+    findings: &'a [crate::evidence::Finding],
+) -> impl Iterator<Item = (&'a crate::evidence::Finding, &'a FindingDisposition)> {
+    let changes = facts
         .decisions
         .iter()
-        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
-        .filter_map(|decision| match &decision.kind {
+        .filter_map(move |decision| match &decision.kind {
             DecisionKind::FindingDispositionOverride {
-                evidence: overridden,
-                finding: finding_id,
+                evidence: target,
+                finding,
                 disposition,
-            } if overridden == evidence && finding_id == &finding.id => {
-                Some((decision.seq, disposition.clone()))
+            } if target == evidence && decision.claim.as_ref() == Some(&facts.claim.id) => {
+                Some((finding.as_str(), decision.seq, disposition))
             }
             _ => None,
-        })
-        .max_by_key(|(seq, _)| *seq)
-        .map_or_else(
-            || finding.disposition.clone(),
-            |(_, disposition)| disposition,
-        )
+        });
+    let mut latest = None;
+    findings.iter().enumerate().map(move |(index, finding)| {
+        // 第一個未處理的 SpecIssue 就可能結束查找，少量 finding 也不必建立索引。
+        let value = if index == 0 || findings.len() <= 16 {
+            changes
+                .clone()
+                .filter(|(id, _, _)| *id == finding.id)
+                .max_by_key(|(_, seq, _)| *seq)
+                .map(|(_, _, value)| value)
+        } else {
+            let lookup = latest.get_or_insert_with(|| {
+                let mut by_id = BTreeMap::new();
+                for (id, seq, disposition) in changes.clone() {
+                    let current = by_id.entry(id).or_insert((seq, disposition));
+                    // 與 max_by_key 相同，序號相同取最後一筆。
+                    if seq >= current.0 {
+                        *current = (seq, disposition);
+                    }
+                }
+                by_id
+            });
+            lookup.get(finding.id.as_str()).map(|(_, value)| *value)
+        };
+        (finding, value.unwrap_or(&finding.disposition))
+    })
 }
 
 /// M5 出關 P1（B-06，issue #41）：以 Disposition 回答 `ApproveSpecChange` 時要覆寫的 finding——
@@ -7199,12 +7400,9 @@ pub(crate) fn first_spec_issue_finding(
     let EvidenceVerdict::Fail { findings } = &failed.verdict else {
         return None;
     };
-    findings
-        .iter()
-        .find(|finding| {
-            effective_finding_disposition(facts, evidence, finding) == FindingDisposition::SpecIssue
-        })
-        .map(|finding| finding.id.clone())
+    effective_findings(facts, evidence, findings)
+        .find(|(_, disposition)| **disposition == FindingDisposition::SpecIssue)
+        .map(|(finding, _)| finding.id.clone())
 }
 
 // ---- M5 掛點（規格 §13.4；WP0 預留空函式，各包實作本體，不改既有行為）----
@@ -7341,31 +7539,50 @@ fn spawned_child_mapping(
 /// r7c (m5-owner-64): names whose spawned child output the parent's integrator explicitly
 /// consumes and whose acceptance criterion is mapped to that child.
 fn spawned_integrator_child_names(facts: &ClaimFacts, plan: &Plan) -> Option<Vec<ChildName>> {
+    // 兩邊各走一次。相同名稱可對應多條驗收標準，但每個子 claim 只列一次。
+    fn intersect(names: &mut Vec<&ChildName>, mut allowed: Vec<&ChildName>) {
+        allowed.sort_unstable();
+        let mut remaining = allowed.into_iter().peekable();
+        names.retain(|name| {
+            while remaining.next_if(|item| item < name).is_some() {}
+            remaining.peek() == Some(name)
+        });
+    }
+
+    if facts.child_spawns.is_empty() || plan.acceptance_mapping.is_empty() {
+        return None;
+    }
     let stage = integrator_stage(facts, plan)?;
-    let declared = stage
+    let mut names = stage
         .inputs
         .iter()
         .filter_map(|input| match input {
             StageInput::ChildOutput(name) => Some(name),
             _ => None,
         })
-        .collect::<BTreeSet<_>>();
-    let mut names = plan
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return None;
+    }
+    names.sort_unstable();
+    names.dedup();
+    let mapped = plan
         .acceptance_mapping
         .values()
         .filter_map(|producer| match producer {
-            AcceptanceProducer::ChildClaim(name)
-                if declared.contains(name)
-                    && facts.child_spawns.iter().any(|spawn| &spawn.name == name) =>
-            {
-                Some(name.clone())
-            }
+            AcceptanceProducer::ChildClaim(name) => Some(name),
             _ => None,
         })
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-    (!names.is_empty()).then_some(names)
+        .collect();
+    intersect(&mut names, mapped);
+    if names.is_empty() {
+        return None;
+    }
+    intersect(
+        &mut names,
+        facts.child_spawns.iter().map(|spawn| &spawn.name).collect(),
+    );
+    (!names.is_empty()).then(|| names.into_iter().cloned().collect())
 }
 
 /// Return true only when every applicable child output occurs in the current source lineage.
@@ -7374,6 +7591,7 @@ fn parent_child_outputs_integrated(
     source: &CandidateId,
     names: &[ChildName],
 ) -> bool {
+    let mut integrated = crate::child_claim::child_output_lookup(facts, source);
     names.iter().all(|name| {
         let Some(spawn) = facts.child_spawns.iter().find(|spawn| &spawn.name == name) else {
             return false;
@@ -7386,9 +7604,7 @@ fn parent_child_outputs_integrated(
             Some(Closure::Done(_)) => child.terminal_candidate.as_ref(),
             Some(Closure::Reject { .. }) => None,
         };
-        output.is_some_and(|output| {
-            crate::child_claim::child_output_integrated(facts, source, output)
-        })
+        output.is_some_and(&mut integrated)
     })
 }
 
@@ -8172,15 +8388,44 @@ fn unmapped_gate_failure(
     integration_failure_producer(facts, reconciled, plan, evidence, gate_stage)
 }
 
+/// 依執行中 job 的原始順序選出第一個符合 stage 的 job 與 attempt。
+fn running_job_for_stage<'a>(
+    jobs: &[Job],
+    running: &'a [JobRef],
+    stage: &StageId,
+) -> Option<&'a JobRef> {
+    let (first, rest) = running.split_at(running.len().min(2));
+    let in_stage = |r: &JobRef| {
+        jobs.iter()
+            .any(|job| &job.r#ref == r && &job.stage == stage)
+    };
+    if let Some(r) = first.iter().find(|r| in_stage(r)) {
+        return Some(r);
+    }
+    // 少量 job 直接比對。重建的記錄通常已排序，其他輸入仍依原順序選取。
+    if rest.len() < 8 || rest.windows(2).any(|pair| pair[0] > pair[1]) {
+        return rest.iter().find(|r| in_stage(r));
+    }
+    // 命中後只需找排在這筆之前的 job，仍以 running 的順序為準。
+    let mut earlier = rest;
+    for job in jobs
+        .iter()
+        .filter(|job| &job.stage == stage && job.r#ref >= rest[0])
+    {
+        if let Ok(pos) = earlier.binary_search(&job.r#ref) {
+            if pos == 0 {
+                return rest.first();
+            }
+            earlier = &earlier[..pos];
+        }
+    }
+    rest.get(earlier.len())
+}
+
 /// 該 stage 是否有 current、仍 Launched 且輸入仍有效的 job（`reconciled.running_current`）。
 /// process tree 已結束但 harvest 尚未收取的 job 仍在其中。
 fn stage_running_current(facts: &ClaimFacts, reconciled: &Reconciled, stage: &StageId) -> bool {
-    reconciled.running_current.iter().any(|reference| {
-        facts
-            .jobs
-            .iter()
-            .any(|job| job.r#ref == *reference && job.stage == *stage)
-    })
+    running_job_for_stage(&facts.jobs, &reconciled.running_current, stage).is_some()
 }
 
 fn stage_reason_for_facts(
@@ -8320,14 +8565,19 @@ fn resync_reason_for_stage(facts: &ClaimFacts, stage_id: &StageId) -> Option<Pro
 }
 
 fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureClass, JobRef)> {
+    if facts.pending_results.is_empty() {
+        return None;
+    }
+    // 同一 job 與 attempt 也可能有不同 stage 的紀錄，先限制 stage 才能保留第一筆。
+    let find_job = jobs_by_reference(
+        facts.jobs.iter().filter(|job| &job.stage == stage),
+        facts.pending_results.len(),
+    );
     let latest = facts
         .pending_results
         .iter()
         .filter_map(|result| {
-            let job = facts
-                .jobs
-                .iter()
-                .find(|job| job.r#ref == result.binding.job && job.stage == *stage)?;
+            let job = find_job(&result.binding.job)?;
             let failure = match accept_job_result(job, result) {
                 crate::job::ResultAcceptance::Applied => match &result.outcome {
                     JobOutcome::Failed(class) => Some(*class),
@@ -8341,15 +8591,11 @@ fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureC
                 }
                 crate::job::ResultAcceptance::HistoryOnly(_) => return None,
             };
-            Some((
-                job.r#ref.attempt,
-                result.result_seq,
-                job.r#ref.clone(),
-                failure,
-            ))
+            Some(((job.r#ref.attempt, result.result_seq, &job.r#ref), failure))
         })
-        .max_by_key(|(attempt, seq, job, _)| (*attempt, *seq, job.clone()))?;
-    latest.3.map(|failure| (failure, latest.2))
+        .max_by_key(|(key, _)| *key)?;
+    let ((_, _, job), failure) = latest;
+    failure.map(|failure| (failure, job.clone()))
 }
 
 // 最大 attempt 可能只是尚無結果的預留 job，不能代表造成本次改派的失敗。
@@ -8516,7 +8762,7 @@ fn model_selection_reason(
             job.stage == stage.id
                 && job.current
                 && job.state == JobState::Ready
-                && job.agent_model != AgentModel::local_gate()
+                && !job.agent_model.is_local_gate()
                 && job.agent_model != origin_model
                 && crate::job::ready_reselect_reason(facts, job).is_none()
                 && (repair_model_unusable(facts, stage, &job.agent_model).is_none()
@@ -8827,16 +9073,14 @@ fn input_manifest(
     reconciled: &Reconciled,
 ) -> Result<InputManifest, crate::ids::DomainError> {
     let snapshot = facts.snapshots.get(&SnapshotKind::SkillList);
+    let empty = crate::skill::SkillListSnapshot {
+        entries: Vec::new(),
+        scanned_seq: facts.observed_seq,
+        source: None,
+    };
     let (list, list_digest) = match snapshot.map(|snapshot| &snapshot.body) {
-        Some(SnapshotBody::SkillList(list)) => (list.clone(), list.list_digest()),
-        _ => (
-            crate::skill::SkillListSnapshot {
-                entries: Vec::new(),
-                scanned_seq: facts.observed_seq,
-                source: None,
-            },
-            Digest::of("missing-skill-list"),
-        ),
+        Some(SnapshotBody::SkillList(list)) => (list, list.list_digest()),
+        _ => (&empty, Digest::of("missing-skill-list")),
     };
     // r7c（(i)）：spawned 子 claim 的子產出經 child_inputs（integrator stage 宣告的全部名稱），
     // candidate_input＝None；無 spawn 列的 legacy 照舊取該子 claim 的 terminal candidate。
@@ -8865,7 +9109,7 @@ fn input_manifest(
     };
     // §13.8 wp5-dev-13：名稱解析用最新清單，舊 digest 不在清單且 stage 有名稱宣告 → 退休（新 job 用新 digest）。
     let required_skill_digests =
-        stage_required_skill_digests_with_adopted(stage, &list, facts.adopted_skill_list.as_ref())?;
+        stage_required_skill_digests_with_adopted(stage, list, facts.adopted_skill_list.as_ref())?;
     let expected_build = match stage_input {
         StageInput::Spec => None,
         StageInput::CurrentCandidate | StageInput::ChildOutput(_) => candidate_input
@@ -8910,11 +9154,11 @@ fn input_manifest(
             .filter_map(|(name, readiness)| Some((name, readiness.ok()?)))
             .collect(),
     };
-    let manifest = InputManifest::new(manifest, &list)?;
+    let manifest = InputManifest::new(manifest, list)?;
     crate::job::input_manifest_covers_stage_with_adopted(
         &manifest,
         stage,
-        &list,
+        list,
         facts.adopted_skill_list.as_ref(),
     )?;
     Ok(manifest)
@@ -9162,13 +9406,7 @@ fn scheduling_candidates_from(
             )
         };
         // 全域與 worktree 還有容量時才看訂閱／provider 滿格；上限與計數同 resource_capacity_wait。
-        if reasons.iter().all(|r| {
-            matches!(
-                r.kind,
-                Kind::QuotaUnknownGuardNotEvaluated | Kind::RateLimited
-            )
-        }) && scheduling_capacity_open(facts, model)
-        {
+        if eligible_or_rate_limited(&reasons) && scheduling_capacity_open(facts, model) {
             let (_, per_subscription, per_provider) = m5_actual_limit_hook(facts, model);
             let subscription_name = subscription.map(|s| s.subscription.clone());
             if let Some(limit) = per_subscription {
@@ -9305,6 +9543,16 @@ fn scheduling_capacity_open(facts: &ClaimFacts, model: &AgentModel) -> bool {
     facts.resources.running_jobs_global < global && facts.resources.workspace_capacity != 0
 }
 
+fn eligible_or_rate_limited(reasons: &[crate::scheduling::SelectionReasonRecord]) -> bool {
+    use crate::scheduling::SelectionReasonKind as Kind;
+    reasons.iter().all(|reason| {
+        matches!(
+            reason.kind,
+            Kind::QuotaUnknownGuardNotEvaluated | Kind::RateLimited
+        )
+    })
+}
+
 /// 其餘條件都合格、只因訂閱或 provider 滿格而被排除的候選。
 fn slot_full_only(candidate: &SchedulingCandidateRecord) -> bool {
     use crate::scheduling::SelectionReasonKind as Kind;
@@ -9360,10 +9608,15 @@ fn sort_scheduling_candidates(
             })
             .collect::<Vec<_>>();
         let order = crate::scheduling::order_candidates(scheduling, persona, &inputs);
-        candidates.sort_by_key(|candidate| {
-            order
-                .iter()
-                .position(|entry| entry.agent_model == candidate.agent_model)
+        // 同一模型以首次出現的名次為準，未入列的候選維持原順序。
+        let mut ranks = BTreeMap::new();
+        for (i, entry) in order.iter().enumerate() {
+            ranks.entry(&entry.agent_model).or_insert(i);
+        }
+        candidates.sort_by_cached_key(|candidate| {
+            ranks
+                .get(&candidate.agent_model)
+                .copied()
                 .unwrap_or(usize::MAX)
         });
     }
@@ -9572,10 +9825,10 @@ fn latest_reviewer_failed(facts: &ClaimFacts, reconciled: &Reconciled) -> bool {
                     .is_some_and(|candidate| lineage.contains(&candidate))
         })
         .collect::<Vec<_>>();
-    let use_evidence_seq = evidence_order_sequence_complete(facts, &reviewer_evidence);
+    let order = evidence_order(facts, &reviewer_evidence);
     reviewer_evidence
         .into_iter()
-        .max_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq))
+        .max_by_key(|item| order(item))
         .is_some_and(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }))
 }
 
@@ -9656,43 +9909,78 @@ pub(crate) fn current_source_from_facts(facts: &ClaimFacts) -> Option<CandidateI
     current_source_for(facts, &contract_violation_jobs)
 }
 
-pub(crate) fn current_candidate_ids_from_facts(facts: &ClaimFacts) -> Vec<CandidateId> {
-    let contract_violation_jobs = agent_model_contract_violation_jobs(facts);
-    candidates_current_for_facts(facts, &contract_violation_jobs)
-        .into_iter()
-        .map(|candidate| candidate.id.clone())
-        .collect()
+// 先排除已不在本輪的選擇，再取最新決策。選擇階段的 selected_current_candidate
+// 則先取最新決策才檢查它是否仍在本輪，兩者在最新選擇已過期時有別。
+pub(crate) fn latest_current_selection<'a>(
+    facts: &'a ClaimFacts,
+    candidates: &[&Candidate],
+) -> Option<&'a CandidateId> {
+    let mut current = id_lookup(
+        candidates.iter().map(|candidate| &candidate.id),
+        facts.decisions.len(),
+    );
+    // 由後往前看，序號相同時保留最後一筆。只有可能取代目前選擇時才查 candidate。
+    let mut latest = None;
+    for (seq, selected) in candidate_selections(facts).rev() {
+        if latest.is_some_and(|(best, _)| best >= seq) {
+            continue;
+        }
+        if current(selected) {
+            latest = Some((seq, selected));
+        }
+    }
+    latest.map(|(_, selected)| selected)
+}
+
+fn candidate_order(candidate: &Candidate) -> (u64, &CandidateId) {
+    (
+        candidate
+            .accepted
+            .as_ref()
+            .map_or(0, |accepted| accepted.seq.0),
+        &candidate.id,
+    )
 }
 
 pub(crate) fn candidates_current_for_facts<'a>(
     facts: &'a ClaimFacts,
     contract_violation_jobs: &BTreeSet<JobRef>,
 ) -> Vec<&'a Candidate> {
-    let mut candidates = facts
+    let mut candidates = current_candidates_unordered(facts, contract_violation_jobs);
+    candidates.sort_by(|left, right| candidate_order(left).cmp(&candidate_order(right)));
+    candidates
+}
+
+fn current_candidates_unordered<'a>(
+    facts: &'a ClaimFacts,
+    contract_violation_jobs: &BTreeSet<JobRef>,
+) -> Vec<&'a Candidate> {
+    let excluded = if contract_violation_jobs.is_empty() {
+        BTreeSet::new()
+    } else {
+        // 同一 id 的任一筆來源 job 違規，都會影響這個 id 和它的後代。
+        let roots =
+            facts
+                .candidates
+                .iter()
+                .filter_map(|candidate| match &candidate.lineage.origin {
+                    CandidateOrigin::JobOutput(job) if contract_violation_jobs.contains(job) => {
+                        Some(&candidate.id)
+                    }
+                    _ => None,
+                });
+        candidate_descendants(&facts.candidates, roots)
+    };
+    facts
         .candidates
         .iter()
         .filter(|candidate| {
             candidate.claim == facts.claim.id
                 && candidate.spec_version == facts.spec.version
                 && candidate.accepted.is_some()
-                && !candidate_depends_on_contract_violation(
-                    candidate,
-                    &facts.candidates,
-                    contract_violation_jobs,
-                )
+                && !excluded.contains(&candidate.id)
         })
-        .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| {
-        (
-            left.accepted.as_ref().map_or(0, |accepted| accepted.seq.0),
-            &left.id,
-        )
-            .cmp(&(
-                right.accepted.as_ref().map_or(0, |accepted| accepted.seq.0),
-                &right.id,
-            ))
-    });
-    candidates
+        .collect()
 }
 
 fn latest_ship_for_current_source(
@@ -9746,19 +10034,7 @@ fn nearest_unresolved_conflict_ship_for_source(
     facts: &ClaimFacts,
     source: &CandidateId,
 ) -> Option<ShipCandidate> {
-    let mut current = Some(source.clone());
-    let mut visited = BTreeSet::new();
-    while let Some(candidate_id) = current {
-        if !visited.insert(candidate_id.clone()) {
-            break;
-        }
-        let Some(candidate) = facts
-            .candidates
-            .iter()
-            .find(|candidate| candidate.id == candidate_id)
-        else {
-            break;
-        };
+    for candidate in candidate_lineage(source, &facts.candidates) {
         if let CandidateOrigin::ConflictResolution { ship_candidate, .. } =
             &candidate.lineage.origin
         {
@@ -9771,7 +10047,6 @@ fn nearest_unresolved_conflict_ship_for_source(
                 return Some(ship.clone());
             }
         }
-        current = candidate.lineage.parent.clone();
     }
     None
 }
@@ -9780,65 +10055,49 @@ fn current_source_for(
     facts: &ClaimFacts,
     contract_violation_jobs: &BTreeSet<JobRef>,
 ) -> Option<CandidateId> {
-    let candidates = candidates_current_for_facts(facts, contract_violation_jobs);
-    let selected = facts
-        .decisions
-        .iter()
-        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
-        .filter_map(|decision| match &decision.kind {
-            DecisionKind::CandidateSelected {
-                selected,
-                spec_version,
-                ..
-            } if *spec_version == facts.spec.version
-                && candidates.iter().any(|candidate| &candidate.id == selected) =>
-            {
-                Some((decision.seq, selected.clone()))
+    let mut candidates = current_candidates_unordered(facts, contract_violation_jobs);
+    if let Some(selected) = latest_current_selection(facts, &candidates) {
+        // 已選到本輪的 candidate，若沒有直接後代，也就沒有能取代它的後代。
+        if !facts
+            .candidates
+            .iter()
+            .any(|candidate| candidate.lineage.parent.as_ref() == Some(selected))
+        {
+            return Some(selected.clone());
+        }
+        let descendants = candidate_descendants(&facts.candidates, [selected]);
+        candidates.retain(|candidate| descendants.contains(&candidate.id));
+    }
+    let mut replaced = BTreeSet::new();
+    for candidate in &candidates {
+        if matches!(
+            candidate.lineage.origin,
+            CandidateOrigin::Resync { .. }
+                | CandidateOrigin::ConflictResolution { .. }
+                | CandidateOrigin::Archive { .. }
+        ) {
+            if let Some(parent) = &candidate.lineage.parent {
+                replaced.insert(parent);
             }
-            _ => None,
-        })
-        .max_by_key(|(seq, _)| *seq)
-        .map(|(_, selected)| selected);
-    let lineage_candidates = if let Some(selected) = selected {
-        candidates
-            .into_iter()
-            .filter(|candidate| {
-                candidate.id == selected
-                    || lineage_ids(&candidate.id, &facts.candidates).contains(&selected)
-            })
-            .collect::<Vec<_>>()
-    } else {
-        candidates
-    };
-    let replaced = lineage_candidates
-        .iter()
-        .filter_map(|candidate| {
-            matches!(
-                candidate.lineage.origin,
-                CandidateOrigin::Resync { .. }
-                    | CandidateOrigin::ConflictResolution { .. }
-                    | CandidateOrigin::Archive { .. }
-            )
-            .then(|| candidate.lineage.parent.clone())
-            .flatten()
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-    lineage_candidates
+        }
+    }
+    candidates
         .into_iter()
-        .rev()
-        .find(|candidate| !replaced.contains(&candidate.id))
+        .filter(|candidate| !replaced.contains(&candidate.id))
+        .max_by_key(|candidate| candidate_order(candidate))
         .map(|candidate| candidate.id.clone())
 }
 
 pub(crate) fn agent_model_contract_violation_jobs(facts: &ClaimFacts) -> BTreeSet<JobRef> {
+    if facts.pending_results.is_empty() {
+        return BTreeSet::new();
+    }
+    let find_job = jobs_by_reference(&facts.jobs, facts.pending_results.len());
     facts
         .pending_results
         .iter()
         .filter_map(|result| {
-            let job = facts
-                .jobs
-                .iter()
-                .find(|job| job.r#ref == result.binding.job)?;
+            let job = find_job(&result.binding.job)?;
             match accept_job_result(job, result) {
                 crate::job::ResultAcceptance::HistoryOnly(mismatches)
                     if mismatches.contains(&BindingMismatch::AgentModel)
@@ -9853,19 +10112,31 @@ pub(crate) fn agent_model_contract_violation_jobs(facts: &ClaimFacts) -> BTreeSe
         .collect()
 }
 
-fn candidate_depends_on_contract_violation(
-    candidate: &Candidate,
-    candidates: &[Candidate],
-    contract_violation_jobs: &BTreeSet<JobRef>,
-) -> bool {
-    let lineage = lineage_ids(&candidate.id, candidates);
-    candidates.iter().any(|ancestor| {
-        lineage.contains(&ancestor.id)
-            && matches!(
-                &ancestor.lineage.origin,
-                CandidateOrigin::JobOutput(job) if contract_violation_jobs.contains(job)
-            )
-    })
+// 原本逐一向上查 lineage 時遇到相同 id 會採用第一筆的 parent。
+// 依同一規則建立反向索引，從已知的起點走一次，包含起點並在遇到循環時停止。
+fn candidate_descendants<'a>(
+    candidates: &'a [Candidate],
+    roots: impl IntoIterator<Item = &'a CandidateId>,
+) -> BTreeSet<&'a CandidateId> {
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    let mut descendants = BTreeSet::new();
+    if pending.is_empty() {
+        return descendants;
+    }
+    let mut children = BTreeMap::<_, Vec<_>>::new();
+    for candidate in candidates_by_id(candidates).into_values() {
+        if let Some(parent) = &candidate.lineage.parent {
+            children.entry(parent).or_default().push(&candidate.id);
+        }
+    }
+    while let Some(id) = pending.pop() {
+        if descendants.insert(id) {
+            if let Some(next) = children.remove(id) {
+                pending.extend(next);
+            }
+        }
+    }
+    descendants
 }
 
 fn resource_capacity_wait(
@@ -10244,7 +10515,8 @@ mod wp5_domain_rule_tests {
     use crate::decision::{Decision, DecisionKind};
     use crate::digest::Digest;
     use crate::evidence::{
-        Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
+        evidence_admissible, Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict,
+        Provenance,
     };
     use crate::gate::Gate;
     use crate::git_operation::GitOperationKind;
@@ -10271,6 +10543,55 @@ mod wp5_domain_rule_tests {
         serde_json::from_value(encoded).unwrap()
     }
 
+    #[test]
+    fn running_stage_keeps_reference_order_then_first_record_for_that_attempt() {
+        let mut facts = development_candidate();
+        let mut state = reconcile_from_facts(&facts);
+        let stage = StageId::from("run");
+        let mut later = facts.jobs[0].clone();
+        later.stage = stage.clone();
+        later.r#ref = JobRef {
+            job: JobId::from("z"),
+            attempt: 3,
+        };
+        let mut earlier = later.clone();
+        earlier.r#ref = JobRef {
+            job: JobId::from("a"),
+            attempt: 2,
+        };
+        let mut duplicate = earlier.clone();
+        duplicate.stage = StageId::from("other");
+        duplicate.stage_contract_digest = Digest::of("other");
+        let mut missing = earlier.r#ref.clone();
+        missing.attempt = 1;
+        facts.jobs = vec![later.clone(), duplicate.clone(), earlier.clone()];
+        state.running_current = vec![missing; 12];
+        assert!(!stage_running_current(&facts, &state, &stage));
+        state.running_current.extend([
+            earlier.r#ref.clone(),
+            earlier.r#ref.clone(),
+            later.r#ref.clone(),
+        ]);
+        for expected in [&duplicate, &later] {
+            assert!(stage_running_current(&facts, &state, &stage));
+            let authorized = apply_authorization(
+                &facts,
+                &state,
+                vec![Producer::Stage {
+                    stage: stage.clone(),
+                    input: StageInput::Spec,
+                    reason: ProduceReason::AlreadyRunning,
+                }],
+                &DeterministicFallback,
+            );
+            assert!(matches!(authorized.kept.as_slice(),
+                [AuthorizedProducer::Stage { attempt, stage_contract_digest, .. }]
+                    if *attempt == expected.r#ref.attempt && *stage_contract_digest == expected.stage_contract_digest
+            ));
+            state.running_current[12..].reverse();
+        }
+    }
+
     fn definitions_ok() -> DefinitionStatus {
         DefinitionStatus {
             ok: true,
@@ -10281,6 +10602,138 @@ mod wp5_domain_rule_tests {
 
     fn candidate(facts: &ClaimFacts) -> Candidate {
         facts.candidates[0].clone()
+    }
+
+    #[test]
+    fn finding_overrides_keep_last_tie_first_spec_issue_and_dismissal_order() {
+        use crate::evidence::Finding;
+        use FindingDisposition::{Dismissed, ReReview, Repair, SpecIssue};
+
+        let mut facts = development_candidate();
+        let evidence = facts.evidence[0].id.clone();
+        let dismissed = |reason: &str| Dismissed {
+            reason: NonEmptyString::new(reason).unwrap(),
+        };
+        let finding = |id: &str, disposition| Finding {
+            id: id.to_string(),
+            disposition,
+        };
+        facts.evidence[0].verdict = EvidenceVerdict::Fail {
+            findings: vec![
+                finding("z", dismissed("first")),
+                finding("b", SpecIssue),
+                finding("x", Repair),
+                finding("a", SpecIssue),
+                finding("z", dismissed("second")),
+                finding("c", ReReview),
+                finding("b", ReReview),
+            ],
+        };
+        let claim = &facts.claim.id;
+        let change = |id: &str, claim, evidence, seq, disposition| Decision {
+            id: DecisionId::from(id),
+            claim,
+            kind: DecisionKind::FindingDispositionOverride {
+                evidence,
+                finding: "b".into(),
+                disposition,
+            },
+            seq: Seq(seq),
+        };
+        let same = Some(claim.clone());
+        facts.decisions = vec![
+            change("one", same.clone(), evidence.clone(), 4, ReReview),
+            change("tie", same.clone(), evidence.clone(), 4, Repair),
+            change("older", same.clone(), evidence.clone(), 3, SpecIssue),
+            change("no-claim", None, evidence.clone(), 7, SpecIssue),
+            change("other", same, EvidenceId::from("other"), 9, SpecIssue),
+        ];
+        let expected = vec![
+            Repair,
+            Repair,
+            Repair,
+            ReReview,
+            SpecIssue,
+            dismissed("first"),
+            dismissed("second"),
+        ];
+        assert_eq!(evidence_dispositions(&facts, &facts.evidence[0]), expected);
+        // 同時走過直接查找和建立索引的路徑。
+        let EvidenceVerdict::Fail { findings } = &mut facts.evidence[0].verdict else {
+            unreachable!()
+        };
+        findings.extend((0..16).map(|_| finding("b", SpecIssue)));
+        let result = evidence_dispositions(&facts, &facts.evidence[0]);
+        assert_eq!(result[..16], [const { Repair }; 16]);
+        assert_eq!(result[16..], expected);
+        assert_eq!(
+            first_spec_issue_finding(&facts, &evidence).as_deref(),
+            Some("a")
+        );
+        facts.decisions.clear();
+        assert_eq!(
+            first_spec_issue_finding(&facts, &evidence).as_deref(),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn evidence_order_falls_back_as_a_group_and_keeps_the_last_equal_key() {
+        let mut facts = development_candidate();
+        let job = &facts.jobs[0];
+        let evidence = |id: &str, attempt| {
+            let mut item = facts.evidence[0].clone();
+            item.id = EvidenceId::from(id);
+            item.origin = JobRef {
+                job: job.r#ref.job.clone(),
+                attempt,
+            };
+            item
+        };
+        let first = evidence("z", 1);
+        let second = evidence("b", 2);
+        let third = evidence("a", 3);
+        let mut last = second.clone();
+        last.verdict = EvidenceVerdict::Fail {
+            findings: Vec::new(),
+        };
+        let items = [&third, &second, &first, &last];
+        let source = candidate(&facts);
+        facts.candidates.clear();
+        for (item, seq) in [(&first, 99), (&second, 9), (&second, 1)] {
+            let mut accepted = source.clone();
+            let record = accepted.accepted.as_mut().unwrap();
+            record.by_job = Some(item.origin.clone());
+            record.seq = Seq(seq);
+            facts.candidates.push(accepted);
+        }
+        for (item, seq) in [(&first, 0), (&third, 10), (&third, 5)] {
+            facts.pending_results.push(JobResult {
+                binding: crate::job::JobResultBinding {
+                    job: item.origin.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    runtime_instance_id: "instance".into(),
+                    resolved_agent_model: job.agent_model.clone(),
+                    actual_build: job.input.expected_build,
+                },
+                outcome: JobOutcome::Completed {
+                    payload: serde_json::json!({}),
+                },
+                used_skills: Vec::new(),
+                result_seq: Seq(seq),
+                terminal_exit: Some(0),
+            });
+        }
+        // 序號不全時，同一 job 的結果（即使為 0）優先於 candidate，並區分每次嘗試。
+        facts.evidence_seq =
+            BTreeMap::from([(first.id.clone(), Seq(100)), (third.id.clone(), Seq(1))]);
+        let latest =
+            |facts: &ClaimFacts| latest_evidence_by_identity(facts, &items, |e| e.origin.attempt);
+        assert_eq!(latest(&facts), [&first, &last, &third]);
+        // 補齊序號後只用 evidence 本身的序號，同序號依識別字決定順序。
+        facts.evidence_seq.insert(second.id.clone(), Seq(1));
+        assert_eq!(latest(&facts), [&third, &last, &first]);
     }
 
     fn accepted_conflict_resolution(
@@ -10347,6 +10800,86 @@ mod wp5_domain_rule_tests {
             },
             Some(accepted),
         )
+    }
+
+    #[test]
+    fn candidate_refs_preserve_acceptance_order_retries_and_live_references() {
+        let mut facts = development_candidate();
+        let kind = GitOperationKind::CreateCandidateRef;
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .required_closing_operations
+            .insert(kind);
+        facts.authorization.allowed_git_operations.insert(kind);
+        let original = candidate(&facts);
+        let mut git = TestGit::default();
+        facts.candidates.clear();
+        for (id, commit) in [
+            ("z", "z"),
+            ("b", "first"),
+            ("a", "a"),
+            ("b", "second"),
+            ("unaccepted", "d"),
+            ("live", "l"),
+            ("pending", "p"),
+            ("requested", "r"),
+        ] {
+            let mut item = original.clone();
+            item.id = CandidateId::from(id);
+            let CandidateIdentity::Git { tree, .. } = &mut item.identity else {
+                unreachable!()
+            };
+            *tree = TreeId::from(commit);
+            git.candidate_commits
+                .push((item.identity.clone(), CommitId::from(commit)));
+            if id == "unaccepted" {
+                item.accepted = None;
+            }
+            facts.candidates.push(item);
+        }
+        let mut recycled = crate::worktree::m2_test_support::candidate_ref(&facts.candidates[2]);
+        recycled.recycled_by = Some(OperationId::from("recycled"));
+        facts.candidate_refs = vec![
+            recycled,
+            crate::worktree::m2_test_support::candidate_ref(&facts.candidates[5]),
+        ];
+        let mut failed = failed_resync_operation(
+            &facts,
+            &CommitId::from("z"),
+            &CommitId::from("T0"),
+            GitOperationFailure::Conflict,
+        );
+        failed.kind = kind;
+        failed.candidate = Some(CandidateId::from("z"));
+        let mut pending = failed.clone();
+        pending.id = OperationId::from("pending");
+        pending.candidate = Some(CandidateId::from("pending"));
+        pending.result = None;
+        facts.git_operations = vec![failed, pending];
+        let producer = |id: &str, commit: &str| {
+            Producer::Git(GitOperationIntent::CreateCandidateRef {
+                candidate: CandidateId::from(id),
+                source_commit: CommitId::from(commit),
+            })
+        };
+        let existing = [producer("requested", "r")];
+        let expected = [
+            producer("a", "a"),
+            producer("b", "first"),
+            producer("b", "second"),
+            producer("z", "z"),
+        ];
+        assert_eq!(candidate_ref_producers(&facts, &git, &existing), expected);
+        for _ in 0..17 {
+            facts.candidates.push(facts.candidates[5].clone());
+            facts.candidate_refs.push(facts.candidate_refs[0].clone());
+            facts.git_operations.push(facts.git_operations[1].clone());
+        }
+        assert_eq!(candidate_ref_producers(&facts, &git, &existing), expected);
+        facts.authorization.allowed_git_operations.remove(&kind);
+        assert!(candidate_ref_producers(&facts, &git, &existing).is_empty());
     }
 
     #[test]
@@ -11779,6 +12312,210 @@ mod wp5_domain_rule_tests {
             Some(&second_ship.id),
             "a multi-generation conflict must resume at the nearest unresolved parent ship"
         );
+    }
+
+    #[test]
+    fn criterion_accepts_any_pinned_revision_but_distinguishes_gate_mismatches() {
+        let mut facts = development_candidate();
+        let evaluate = |facts: &ClaimFacts| {
+            evaluate_criteria_with_diagnostics(
+                facts,
+                &reconcile_from_facts(facts),
+                &definitions_ok(),
+            )
+        };
+        let expected = evaluate(&facts);
+        assert!(expected.1.is_empty());
+        let pins = &mut facts.plan.as_mut().unwrap().gate_pins;
+        let mut alternate = pins
+            .iter()
+            .find(|pin| pin.gate == GateId::from("unit"))
+            .unwrap()
+            .clone();
+        alternate.revision.0 += 1;
+        pins.insert(0, alternate.clone());
+        assert_eq!(evaluate(&facts), expected);
+
+        let id = facts.evidence[0].id.clone();
+        alternate.gate = GateId::from("another");
+        let identity = alternate.identity();
+        facts.evidence[0].producer = EvidenceProducer::Gate { identity };
+        let reason = |facts: &ClaimFacts| {
+            evaluate(facts)
+                .1
+                .into_iter()
+                .find_map(|diagnostic| match diagnostic {
+                    Diagnostic::NonApplicableEvidence { evidence, reason } if evidence == id => {
+                        Some(reason)
+                    }
+                    _ => None,
+                })
+        };
+        assert_eq!(
+            reason(&facts),
+            Some(NotApplicableReason::GateNotPinned(identity))
+        );
+        facts.plan.as_mut().unwrap().gate_pins.push(alternate);
+        assert_eq!(reason(&facts), Some(NotApplicableReason::SubjectMismatch));
+    }
+
+    #[test]
+    fn criterion_evidence_preserves_subjects_and_review_diagnostic_ids() {
+        let mut facts = development_candidate();
+        let tip = facts.merge_queue.current_tip.clone();
+        ship_candidate_with_gate_passes(&mut facts, &tip, None);
+        let evaluate = |facts: &ClaimFacts| {
+            evaluate_criteria_with_diagnostics(
+                facts,
+                &reconcile_from_facts(facts),
+                &definitions_ok(),
+            )
+        };
+        let (expected, diagnostics) = evaluate(&facts);
+        assert!(diagnostics.is_empty());
+        assert!(expected
+            .iter()
+            .all(|e| matches!(e.verdict, CriterionVerdict::Satisfied { .. })));
+        let reviewer = &facts.evidence[1];
+        let mut duplicate = facts.evidence[0].clone();
+        duplicate.criteria = reviewer.criteria.clone();
+        duplicate.id = reviewer.id.clone();
+        facts.evidence.insert(0, duplicate);
+        assert_eq!(evaluate(&facts), (expected.clone(), Vec::new()));
+        facts.evidence[0].id = EvidenceId::from("unrelated-gate");
+        let (actual, diagnostics) = evaluate(&facts);
+        assert_eq!(actual, expected);
+        assert!(
+            matches!(&diagnostics[..], [Diagnostic::NonApplicableEvidence { evidence, .. }] if evidence == &facts.evidence[0].id)
+        );
+    }
+
+    #[test]
+    fn review_diagnostics_use_whole_group_before_removing_applicable_ids() {
+        let mut facts = development_candidate();
+        let tip = facts.merge_queue.current_tip.clone();
+        ship_candidate_with_gate_passes(&mut facts, &tip, None);
+        let reviewer = facts.evidence[1].clone();
+        facts.evidence_seq.remove(&reviewer.id);
+        for (id, seq) in [("z", 10), ("a", 20)] {
+            let mut gate = facts.evidence[0].clone();
+            gate.id = EvidenceId::from(id);
+            gate.criteria = reviewer.criteria.clone();
+            facts.evidence_seq.insert(gate.id.clone(), Seq(seq));
+            facts.evidence.push(gate);
+        }
+        let diagnostics = |facts: &ClaimFacts| {
+            evaluate_criteria_with_diagnostics(
+                facts,
+                &reconcile_from_facts(facts),
+                &definitions_ok(),
+            )
+            .1
+            .into_iter()
+            .map(|diagnostic| match diagnostic {
+                Diagnostic::NonApplicableEvidence { evidence, .. } => evidence,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+        };
+        // 兩筆 gate 來自同一 job，缺少審查序號時才以 ID 排序。
+        assert_eq!(
+            diagnostics(&facts),
+            [EvidenceId::from("a"), EvidenceId::from("z")]
+        );
+        facts.evidence_seq.insert(reviewer.id, Seq(30));
+        assert_eq!(
+            diagnostics(&facts),
+            [EvidenceId::from("z"), EvidenceId::from("a")]
+        );
+    }
+
+    #[test]
+    fn evidence_lookups_keep_first_match_after_a_later_hit_or_miss() {
+        let mut facts = development_candidate();
+        let first = facts.gates[0].clone();
+        let mut duplicate = first.clone();
+        duplicate.implementation_paths.insert("different.rs".into());
+        facts.gates.insert(1, duplicate);
+        let mut gates = evidence_gates(&facts.gates);
+        let last = facts.gates.last().unwrap();
+        assert_eq!(gates(last.identity()), Some(last));
+        assert_eq!(gates(GateIdentity(Digest([0; 32]))), None);
+        assert_eq!(gates(first.identity()), Some(&first));
+        let mut later = candidate(&facts);
+        later.id = CandidateId::from("later");
+        let mut duplicate = later.clone();
+        duplicate.accepted = None;
+        facts.candidates.extend([later.clone(), duplicate]);
+        let mut candidates = evidence_candidates(&facts.candidates);
+        assert_eq!(candidates(&CandidateId::from("absent")), None);
+        assert_eq!(candidates(&later.id), Some(&later));
+        assert_eq!(
+            candidates(&facts.candidates[0].id),
+            facts.candidates.first()
+        );
+    }
+
+    #[test]
+    fn pending_evidence_keeps_first_job_first_completed_result_and_diagnostic_order() {
+        let mut facts = development_candidate();
+        let mut first = facts.evidence[0].clone();
+        first.id = EvidenceId::from("z");
+        let mut second = first.clone();
+        second.id = EvidenceId::from("a");
+        let mut other_attempt = first.clone();
+        other_attempt.id = EvidenceId::from("another-attempt");
+        other_attempt.origin.attempt += 1;
+        facts.evidence = vec![first.clone(), other_attempt, second.clone()];
+        let mut job = facts.jobs[0].clone();
+        job.r#ref = first.origin.clone();
+        job.persona = first.provenance.persona;
+        job.agent_model = first.provenance.agent_model.clone();
+        job.input.candidate_input = Some(facts.candidates[0].id.clone());
+        job.last_runtime_envelope = Some(crate::job::RuntimeEnvelope {
+            runtime_instance_id: "unit".into(),
+            pid: 1,
+            process_start_time: 1,
+            process_group_id: 1,
+            nonce: "unit".into(),
+        });
+        let result = |seq, exit| JobResult {
+            binding: crate::job::JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: "unit".into(),
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: job.input.expected_build,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(seq),
+            terminal_exit: Some(exit),
+        };
+        facts.pending_results = vec![result(10, 0), result(1, 1)];
+        let mut duplicate = job.clone();
+        duplicate.last_runtime_envelope = None;
+        facts.jobs.extend([job, duplicate]);
+        let check = |facts: &ClaimFacts| {
+            pending_result_evidence_admissibility(facts, &reconcile_from_facts(facts))
+        };
+        assert_eq!(check(&facts), (BTreeSet::new(), Vec::new()));
+        facts.pending_results.reverse();
+        let ids = [first.id, second.id];
+        let expected = ids
+            .iter()
+            .cloned()
+            .map(|evidence| Diagnostic::NonApplicableEvidence {
+                evidence,
+                reason: NotApplicableReason::NotAccepted,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(check(&facts), (BTreeSet::from(ids.clone()), expected));
+        facts.jobs.reverse();
+        assert_eq!(check(&facts), (BTreeSet::from(ids), Vec::new()));
     }
 
     #[test]
@@ -13744,6 +14481,149 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
+    fn generate_select_matches_every_stage_of_the_same_attempt_in_producer_order() {
+        let mut facts = workflow_facts(
+            WorkflowKind::GenerateSelect,
+            KindParams::GenerateSelect {
+                generators: 3,
+                selection: crate::workflow::SelectionContract {
+                    selector: "review".into(),
+                    criteria: Vec::new(),
+                },
+            },
+            1,
+        );
+        let plan = facts.plan.as_mut().unwrap();
+        let build = plan
+            .stages
+            .iter()
+            .find(|stage| stage.id.0 == "build")
+            .unwrap()
+            .clone();
+        for name in ["build-3", "build-2"] {
+            let mut stage = build.clone();
+            stage.id = StageId::from(name);
+            plan.stages.push(stage);
+        }
+        let mut other = facts
+            .jobs
+            .iter()
+            .find(|job| job.stage == build.id)
+            .unwrap()
+            .clone();
+        other.stage = StageId::from("build-2");
+        let mut retry = other.clone();
+        retry.r#ref.attempt += 1;
+        // 讓同一案例也走到重複查詢的排序路徑。
+        facts.jobs.extend(vec![retry; 17]);
+        facts
+            .candidates
+            .extend(vec![facts.candidates[0].clone(); 17]);
+        let missing = |facts: &ClaimFacts| {
+            let (producers, diagnostics) =
+                workflow_producers(facts, facts.plan.as_ref().unwrap()).unwrap();
+            assert!(diagnostics.is_empty());
+            let [Producer::Stage { stage, .. }] = producers.as_slice() else {
+                panic!("應只派出第一個缺少 candidate 的 stage");
+            };
+            stage.clone()
+        };
+        assert_eq!(missing(&facts), StageId::from("build-2"));
+        facts.jobs.push(other);
+        assert_eq!(missing(&facts), StageId::from("build-3"));
+    }
+
+    #[test]
+    fn selector_review_reuses_surfaces_but_checks_each_review() {
+        let mut facts = development_candidate();
+        let source = candidate(&facts);
+        let stage = StageId::from("review");
+        let mut job = facts.jobs[0].clone();
+        let mut review = facts.evidence[1].clone();
+        job.r#ref = review.origin.clone();
+        job.stage = stage.clone();
+        facts.jobs = vec![job];
+        review.required_surfaces = source.surfaces(facts.spec.content_digest()).surfaces;
+        let mut other = source.clone();
+        other.id = CandidateId::from("other");
+        let mut mismatch = review.clone();
+        mismatch
+            .required_surfaces
+            .insert(Surface::Spec, Digest([99; 32]));
+        let mut different = mismatch.clone();
+        different.subject = EvidenceSubject::Candidate(other.id.clone());
+        facts.evidence = vec![mismatch.clone(), different, mismatch];
+        for candidates in [[&source, &other], [&other, &source]] {
+            assert!(!has_selector_review(
+                &facts,
+                &stage,
+                &candidates,
+                &review.criteria
+            ));
+            facts.evidence.push(review.clone());
+            assert!(has_selector_review(
+                &facts,
+                &stage,
+                &candidates,
+                &review.criteria
+            ));
+            facts.evidence.pop();
+        }
+    }
+
+    #[test]
+    fn selector_review_checks_every_candidate_surface_and_matching_attempt() {
+        let mut facts = development_candidate();
+        let review = facts.evidence[1].clone();
+        let stage = StageId::from("review");
+        let mut job = facts.jobs[0].clone();
+        job.r#ref = review.origin.clone();
+        job.stage = StageId::from("other");
+        facts.jobs = vec![job.clone()];
+        let source = candidate(&facts);
+        let mut different = source.clone();
+        different.identity = CandidateIdentity::Git {
+            tree: TreeId::from("other-tree"),
+            base: CommitId::from("other-base"),
+            work_diff: WorkDiffId::from("other-diff"),
+        };
+        let mut valid = review.clone();
+        valid.required_surfaces = source.surfaces(facts.spec.content_digest()).surfaces;
+        let mut unrelated = valid.clone();
+        unrelated.subject = EvidenceSubject::Candidate(CandidateId::from("other"));
+        facts.evidence = vec![unrelated, valid];
+        let both = [&different, &source];
+        assert!(!has_selector_review(
+            &facts,
+            &stage,
+            &both,
+            &review.criteria
+        ));
+        job.stage = stage.clone();
+        facts.jobs.push(job);
+        assert!(!has_selector_review(
+            &facts,
+            &stage,
+            &[&different],
+            &review.criteria
+        ));
+        assert!(has_selector_review(&facts, &stage, &both, &review.criteria));
+        assert!(!has_selector_review(
+            &facts,
+            &stage,
+            &both,
+            &BTreeSet::from([AcceptanceCriterionId::from("missing")])
+        ));
+        facts.evidence[1].accepted = false;
+        assert!(!has_selector_review(
+            &facts,
+            &stage,
+            &both,
+            &BTreeSet::new()
+        ));
+    }
+
+    #[test]
     fn generate_select_dispatches_selector_then_asks_for_selection() {
         let mut facts = workflow_facts(
             WorkflowKind::GenerateSelect,
@@ -14007,6 +14887,240 @@ mod wp5_domain_rule_tests {
                 Producer::Ask(Question::SelectCandidate { considered }) if considered.is_empty()
             )));
         }
+    }
+
+    #[test]
+    fn child_outputs_share_a_walk_through_duplicate_jobs_cycles_and_dangling_ids() {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            2,
+        );
+        let source = &facts.candidates[0].id;
+        let second = &facts.candidates[1].id;
+        let output = CandidateId::from("outside");
+        let other = CandidateId::from("later");
+        for (i, input) in [second, &output].into_iter().enumerate() {
+            let CandidateOrigin::JobOutput(origin) = &facts.candidates[i].lineage.origin else {
+                panic!("預期 candidate 由 job 產生");
+            };
+            let job = facts
+                .jobs
+                .iter_mut()
+                .find(|job| &job.r#ref == origin)
+                .unwrap();
+            job.input.candidate_input = Some(input.clone());
+            job.input
+                .child_inputs
+                .insert(ChildName::from("loop"), source.clone());
+            let mut duplicate = job.clone();
+            duplicate.input.candidate_input = Some(other.clone());
+            facts.jobs.push(duplicate);
+        }
+        let mut duplicate = facts.candidates[1].clone();
+        duplicate.lineage.origin = CandidateOrigin::Imported;
+        facts.candidates.push(duplicate);
+        let mut integrated =
+            crate::child_claim::child_output_lookup(&facts, &facts.candidates[0].id);
+        assert!(integrated(&facts.candidates[0].id));
+        assert!(integrated(&facts.candidates[1].id));
+        assert!(integrated(&output));
+        assert!(!integrated(&other));
+        assert!(integrated(&output));
+        assert!(integrated(&facts.candidates[1].id));
+    }
+
+    #[test]
+    fn latest_selection_keeps_the_last_equal_sequence_among_current_candidates() {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            2,
+        );
+        let a = facts.candidates[0].id.clone();
+        let b = facts.candidates[1].id.clone();
+        let choice = |name: &str, seq: u64, selected: &CandidateId| Decision {
+            id: DecisionId::from(name),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::CandidateSelected {
+                selected: selected.clone(),
+                considered: BTreeSet::new(),
+                selection_evidence: BTreeSet::new(),
+                spec_version: facts.spec.version,
+            },
+            seq: Seq(seq),
+        };
+        facts.decisions = vec![
+            choice("first", 21, &a),
+            choice("last", 21, &b),
+            choice("earlier", 20, &a),
+            choice("stale", 22, &CandidateId::from("expired")),
+        ];
+        let current = candidates_current_for_facts(&facts, &BTreeSet::new());
+        assert_eq!(selected_current_candidate(&facts, &current), None);
+        assert_eq!(latest_current_selection(&facts, &current), Some(&b));
+        assert_eq!(current_source_from_facts(&facts), Some(b.clone()));
+
+        facts.decisions.clear();
+        for candidate in &mut facts.candidates {
+            candidate.accepted.as_mut().unwrap().seq = Seq(20);
+        }
+        facts
+            .candidates
+            .sort_by(|left, right| right.id.cmp(&left.id));
+        assert_eq!(current_source_from_facts(&facts), Some(a.max(b)));
+    }
+
+    #[test]
+    fn candidate_lineage_keeps_first_parent_and_dangling_evidence_reference() {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            2,
+        );
+        let mut a = facts.candidates[0].clone();
+        let b = facts.candidates[1].clone();
+        let child = archive_child(&a);
+        let mut duplicate = child.clone();
+        duplicate.lineage.parent = Some(b.id.clone());
+        a.lineage.parent = Some(child.id.clone());
+        facts.candidates = vec![a.clone(), b.clone(), child.clone(), duplicate];
+        let cycle = BTreeSet::from([&a.id, &child.id]);
+        assert_eq!(lineage_ids(&child.id, &facts.candidates), cycle);
+        assert_eq!(candidate_descendants(&facts.candidates, [&a.id]), cycle);
+        assert_eq!(
+            candidate_descendants(&facts.candidates, [&b.id]),
+            BTreeSet::from([&b.id])
+        );
+
+        // 缺少 parent 時，只能重用直接記錄的 evidence 來源，不可憑空增加 candidate。
+        facts.candidates.remove(0);
+        assert_eq!(
+            lineage_ids(&child.id, &facts.candidates),
+            BTreeSet::from([&child.id])
+        );
+        let mut evidence = preferred_evidence(&facts, &child, &a);
+        evidence.subject = EvidenceSubject::Candidate(a.id);
+        let surfaces = CriterionSurfaces::new(
+            &facts,
+            &reconcile_from_facts(&facts),
+            &EvidenceSubject::Candidate(child.id),
+        );
+        assert_eq!(surfaces.applicability_subject(&evidence), &evidence.subject);
+    }
+
+    #[test]
+    fn comparison_progress_keeps_later_pairs_byes_and_tied_winners() {
+        use ComparisonSchedule::{RoundRobin, SingleElimination};
+        let fixture = ClaimFactsBuilder::development_m2()
+            .accepted_candidate("tree-a", "T0")
+            .accepted_candidate("tree-b", "T0")
+            .accepted_candidate("tree-c", "T0")
+            .build();
+        let mut facts: ClaimFacts =
+            serde_json::from_value(serde_json::to_value(fixture).unwrap()).unwrap();
+        let mut candidates = facts.candidates.clone();
+        candidates.sort_by_key(|candidate| candidate.id.clone());
+        let [a, b, c] = candidates.as_slice() else {
+            unreachable!()
+        };
+        let state =
+            |facts: &ClaimFacts, schedule| comparison_schedule_state(facts, &[c, b, a], schedule);
+        let missing = Some((a.id.clone(), b.id.clone()));
+        assert_eq!(
+            state(&facts, RoundRobin),
+            (0, missing.clone(), BTreeSet::new())
+        );
+
+        let mut bc = preferred_evidence(&facts, b, c);
+        bc.id = EvidenceId::from("bc");
+        facts.evidence.push(bc);
+        assert_eq!(
+            state(&facts, RoundRobin),
+            (1, missing.clone(), BTreeSet::new())
+        );
+        assert_eq!(
+            state(&facts, SingleElimination),
+            (0, missing, BTreeSet::new())
+        );
+
+        let mut ab = preferred_evidence(&facts, a, b);
+        ab.verdict = EvidenceVerdict::Preferred {
+            winner: b.id.clone(),
+        };
+        facts.evidence.push(ab);
+        assert_eq!(
+            state(&facts, SingleElimination),
+            (2, None, BTreeSet::from([b.id.clone()]))
+        );
+
+        let mut ac = preferred_evidence(&facts, a, c);
+        ac.id = EvidenceId::from("ac");
+        facts.evidence.push(ac);
+        assert_eq!(
+            state(&facts, RoundRobin),
+            (3, None, BTreeSet::from([b.id.clone()]))
+        );
+        // b 擊敗 a，a 擊敗 c，改由 c 擊敗 b 時三方同分。
+        let mut cb = preferred_evidence(&facts, b, c);
+        cb.id = EvidenceId::from("cb");
+        cb.verdict = EvidenceVerdict::Preferred {
+            winner: c.id.clone(),
+        };
+        facts.evidence.push(cb);
+        assert_eq!(
+            state(&facts, RoundRobin),
+            (
+                3,
+                None,
+                BTreeSet::from([a.id.clone(), b.id.clone(), c.id.clone()])
+            )
+        );
+        assert_eq!(
+            state(&facts, SingleElimination),
+            (2, None, BTreeSet::from([c.id.clone()]))
+        );
+    }
+
+    #[test]
+    fn comparison_orders_only_applicable_evidence_for_the_pair() {
+        let schedule = ComparisonSchedule::RoundRobin;
+        let mut facts = workflow_facts(
+            WorkflowKind::CompareTournament,
+            KindParams::CompareTournament {
+                comparisons: schedule,
+            },
+            2,
+        );
+        let mut candidates = facts.candidates.clone();
+        candidates.sort_by_key(|candidate| candidate.id.clone());
+        let [a, b] = candidates.as_slice() else {
+            unreachable!()
+        };
+        let state = |facts: &ClaimFacts| comparison_schedule_state(facts, &[a, b], schedule);
+        let mut first = preferred_evidence(&facts, a, b);
+        first.id = EvidenceId::from("a");
+        let mut second = first.clone();
+        second.id = EvidenceId::from("b");
+        second.verdict = EvidenceVerdict::Preferred {
+            winner: b.id.clone(),
+        };
+        let mut stale = second.clone();
+        stale.id = EvidenceId::from("stale");
+        stale
+            .required_surfaces
+            .insert(Surface::Spec, Digest([99; 32]));
+        facts.evidence_seq =
+            BTreeMap::from([(first.id.clone(), Seq(5)), (second.id.clone(), Seq(1))]);
+        facts.evidence = vec![first.clone(), second.clone(), stale];
+        assert_eq!(state(&facts), (1, None, BTreeSet::from([a.id.clone()])));
+
+        // 可用資料才影響整組序號回退。同一來源和識別字並列時取最後一筆。
+        facts.evidence_seq.remove(&second.id);
+        assert_eq!(state(&facts), (1, None, BTreeSet::from([b.id.clone()])));
+        first.id = second.id;
+        facts.evidence.push(first);
+        assert_eq!(state(&facts), (1, None, BTreeSet::from([a.id.clone()])));
     }
 
     #[test]
@@ -14284,6 +15398,39 @@ mod wp5_domain_rule_tests {
         ship
     }
 
+    #[test]
+    fn latest_merge_preserves_ties_and_pending_non_merge_operations() {
+        let (_, source, _, target) = target_history();
+        let mut facts = resync_facts();
+        let mut first =
+            failed_resync_operation(&facts, &source, &target, GitOperationFailure::Conflict);
+        first.kind = GitOperationKind::Merge;
+        first.id = OperationId::from("merge-b");
+        let mut last = first.clone();
+        last.result = Some(GitOperationResult::Failed {
+            failure: GitOperationFailure::ExpectedTargetMismatch {
+                actual: target.clone(),
+            },
+            completed_seq: Seq(221),
+        });
+        let mut earlier = first.clone();
+        earlier.id = OperationId::from("merge-a");
+        let mut pending = first.clone();
+        pending.kind = GitOperationKind::Resync;
+        pending.requested_seq = Seq(222);
+        pending.id = OperationId::from("pending");
+        pending.result = None;
+        let mut other = pending.clone();
+        other.id = OperationId::from("another");
+        other.requested_seq = Seq(223);
+        facts.git_operations = vec![first.clone(), last, earlier, pending.clone(), other.clone()];
+
+        assert_eq!(merge_operation_for(&facts), Some(&first));
+        let reconciled = reconcile_from_facts(&facts);
+        assert_eq!(reconciled.target_moved_to, Some(target));
+        assert_eq!(reconciled.pending_git_ops, vec![other.id, pending.id]);
+    }
+
     fn failed_resync_operation(
         facts: &ClaimFacts,
         source_commit: &CommitId,
@@ -14433,6 +15580,36 @@ mod wp5_domain_rule_tests {
             conflicts: false,
         };
         (git, source, t0, t1)
+    }
+
+    #[test]
+    fn live_tip_and_revised_authorization_apply_only_to_this_derivation() {
+        let (git, _, previous, current) = target_history();
+        let mut facts = resync_facts();
+        facts.merge_queue.current_tip = previous;
+        ship_candidate_with_gate_passes(&mut facts, &current, None);
+        let ready = |facts: &ClaimFacts| {
+            let Derivation::Continue(step) = derive_next_step(facts, &git, &DeterministicFallback)
+            else {
+                panic!("預期 claim 仍有下一步");
+            };
+            step.actions().iter().any(|action| {
+                matches!(action, NextAction::GitOperation(GitOperationIntent::Resync { new_base, .. }) if new_base.commit == current)
+            })
+        };
+        assert!(ready(&facts));
+        let mut revised = facts.authorization.clone();
+        revised.version = facts.claim.authorization_version + 1;
+        revised
+            .allowed_git_operations
+            .remove(&GitOperationKind::Resync);
+        facts.authorization_latest_version = revised.version;
+        facts.latest_authorization = Some(revised);
+        let before = facts.clone();
+        assert!(!ready(&facts));
+        assert_eq!(facts, before);
+        facts.latest_authorization = None;
+        assert!(ready(&facts));
     }
 
     #[test]
@@ -14977,6 +16154,62 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
+    fn job_lookup_keeps_the_first_reference_with_or_without_a_stage_filter() {
+        let (_, job) = sandbox_failure_facts();
+        let mut other = job.clone();
+        other.stage = StageId::from("other");
+        let mut retry = job.clone();
+        retry.r#ref.attempt += 1;
+        let jobs = [other, retry, job.clone(), job.clone()];
+        let mut missing = job.r#ref.clone();
+        missing.attempt += 2;
+        for queries in [1, 2, 3] {
+            let all = jobs_by_reference(&jobs, queries);
+            let stage = jobs_by_reference(jobs.iter().filter(|j| j.stage == job.stage), queries);
+            assert!(std::ptr::eq(all(&job.r#ref).unwrap(), &jobs[0]));
+            assert!(std::ptr::eq(stage(&job.r#ref).unwrap(), &jobs[2]));
+            assert!(std::ptr::eq(stage(&jobs[1].r#ref).unwrap(), &jobs[1]));
+            assert!(all(&missing).is_none());
+            assert!(stage(&missing).is_none());
+        }
+    }
+
+    #[test]
+    fn latest_stage_failure_matches_first_job_in_stage_and_last_equal_result() {
+        let (mut facts, job) = sandbox_failure_facts();
+        let mut other = job.clone();
+        other.stage = StageId::from("review");
+        other.agent_model.model.push_str("-other");
+        facts.jobs.insert(0, other.clone());
+        let mut duplicate = other.clone();
+        duplicate.stage = job.stage.clone();
+        facts.jobs.push(duplicate);
+        assert_eq!(
+            agent_model_contract_violation_jobs(&facts),
+            BTreeSet::from([job.r#ref.clone()])
+        );
+        assert_eq!(
+            latest_stage_failure(&facts, &other.stage),
+            Some((FailureClass::ContractViolation, job.r#ref.clone()))
+        );
+        assert_eq!(
+            latest_stage_failure(&facts, &job.stage),
+            Some((FailureClass::Sandbox, job.r#ref.clone()))
+        );
+
+        let mut later = facts.pending_results[0].clone();
+        later.outcome = JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        };
+        facts.pending_results.push(later);
+        assert_eq!(latest_stage_failure(&facts, &job.stage), None);
+        assert_eq!(
+            latest_stage_failure(&facts, &other.stage),
+            Some((FailureClass::ContractViolation, job.r#ref))
+        );
+    }
+
+    #[test]
     fn m5_wp8_retry_resolved_sandbox_failure_dispatches_next_stage_attempt() {
         let (mut facts, job) = sandbox_failure_facts();
         facts.isolation_retried_attempts.insert(job.r#ref.clone());
@@ -15154,6 +16387,49 @@ mod wp5_domain_rule_tests {
                     if ready.stage == job.stage && ready.attempt == job.r#ref.attempt + 1
             ),
             "builder crash must dispatch the next same-stage attempt: {step:#?}"
+        );
+    }
+
+    #[test]
+    fn candidate_not_retained_counts_the_first_matching_stage_once_per_attempt() {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            1,
+        );
+        facts.pending_results.clear();
+        let builder = facts
+            .jobs
+            .iter()
+            .find(|job| job.stage == StageId::from("build"))
+            .unwrap()
+            .clone();
+        let mut first = builder.clone();
+        first.stage = StageId::from("first");
+        first.state = JobState::Ready;
+        first.persona = Persona::Reviewer;
+        let mut later = builder.clone();
+        later.r#ref.attempt += 1;
+        facts.jobs = vec![first.clone(), later];
+        for seq in [501, 502] {
+            facts.decisions.push(Decision {
+                id: DecisionId::from(format!("discard-{seq}")),
+                claim: Some(facts.claim.id.clone()),
+                kind: DecisionKind::CandidateNotRetained {
+                    commit: CommitId::from("unretained"),
+                    job: builder.r#ref.clone(),
+                    reason: NonEmptyString::new("unretained").unwrap(),
+                },
+                seq: Seq(seq),
+            });
+        }
+        assert!(reconcile_from_facts(&facts).retry_counts.is_empty());
+
+        // 同一次嘗試只要有已終止的 builder 即符合，重試歸到輸入順序的第一筆。
+        facts.jobs.push(builder);
+        assert_eq!(
+            reconcile_from_facts(&facts).retry_counts,
+            BTreeMap::from([(first.stage, 1)])
         );
     }
 
@@ -15472,6 +16748,38 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
+    fn integrator_names_require_mapping_declaration_and_spawn_once() {
+        let (mut facts, _) = wp16_parent_with_child_output(0, false);
+        let research = ChildName::from("research");
+        let analysis = ChildName::from("analysis");
+        let mut plan = facts.plan.clone().unwrap();
+        plan.acceptance_mapping.insert(
+            AcceptanceCriterionId::from("other"),
+            AcceptanceProducer::ChildClaim(research.clone()),
+        );
+        facts.child_spawns.push(facts.child_spawns[0].clone());
+        let names = spawned_integrator_child_names;
+        assert_eq!(
+            names(&facts, &plan),
+            Some(vec![analysis.clone(), research.clone()])
+        );
+        facts.child_spawns.retain(|spawn| spawn.name == research);
+        assert_eq!(names(&facts, &plan), Some(vec![research.clone()]));
+        let undeclared = StageInput::ChildOutput(research);
+        for stage in &mut plan.stages {
+            stage.inputs.retain(|input| input != &undeclared);
+        }
+        assert_eq!(names(&facts, &plan), None);
+        facts.child_spawns.push(wp16_spawn_record(
+            &facts.claim.id,
+            &ClaimId::from("unused"),
+            "analysis",
+        ));
+        plan.acceptance_mapping.clear();
+        assert_eq!(names(&facts, &plan), None);
+    }
+
+    #[test]
     fn m5_wp16_ready_child_does_not_resync_when_target_moves() {
         let (git, _, _, t1) = target_history();
         let mut facts = resync_facts();
@@ -15499,6 +16807,42 @@ mod wp5_domain_rule_tests {
             action,
             NextAction::GitOperation(GitOperationIntent::Resync { .. })
         )));
+    }
+
+    #[test]
+    fn queued_child_checks_current_and_projected_positions_independently() {
+        let (git, _, _, tip) = target_history();
+        let mut facts = resync_facts();
+        facts.merge_queue.current_tip = tip.clone();
+        ship_candidate_with_gate_passes(&mut facts, &tip, None);
+        wp16_make_child_output_ready(&mut facts);
+        let parent = ClaimId::from("parent");
+        facts.spawn_record = Some(wp16_spawn_record(
+            &parent,
+            &ClaimId::from("parent+research"),
+            "research",
+        ));
+        facts.parent_declares_child_output = Some(true);
+        facts.merge_queue.position = Some(1);
+        facts.merge_queue.is_head = false;
+        facts.merge_queue.ahead = vec![ClaimId::from("first")];
+        let before = facts.clone();
+        assert_eq!(crate::child_claim::child_output_ready(&facts), None);
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("預期子 claim 等待合併");
+        };
+        assert_eq!(
+            step.trace.queue_event,
+            Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()))
+        );
+        assert!(step.actions().contains(&NextAction::Waiting(
+            WaitingCondition::ParentIntegration(parent)
+        )));
+        assert_eq!(facts, before);
+        facts.merge_queue.position = None;
+        facts.merge_queue.ahead.clear();
+        assert!(crate::child_claim::child_output_ready(&facts).is_some());
     }
 
     #[test]

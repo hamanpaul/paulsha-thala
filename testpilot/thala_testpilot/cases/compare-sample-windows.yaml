@@ -1,0 +1,17 @@
+id: compare-sample-windows
+name: 核對多種時間順序及邊界下的 socket 取樣
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - order-pair
+  - sample_windows
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 262144
+    workloads: 16

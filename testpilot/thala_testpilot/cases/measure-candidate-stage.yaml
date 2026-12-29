@@ -1,0 +1,17 @@
+id: measure-candidate-stage
+name: 核對多個 stage 共用 job 與 attempt 時的 candidate 來源
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - domain
+  - candidate_stage
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 131072
+    workloads: 6

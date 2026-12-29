@@ -1,0 +1,15 @@
+id: test-probe-inheritance
+name: 驗證探針拒絕連線時，子行程繼承和釋放本地埠
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - probe-child
+  timeout: 1800
+pass_criteria:
+- step: run
+  equals:
+    checks: 100
+    exit_code: 0

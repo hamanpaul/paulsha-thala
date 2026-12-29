@@ -1,0 +1,18 @@
+id: gate-windows
+name: Windows GNU 跨平台編譯
+tools:
+- bash
+- python3
+- cargo
+steps:
+- id: run
+  command:
+  - gate
+  - windows
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    gates: 2

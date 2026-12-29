@@ -1,0 +1,17 @@
+id: test-wp4a2
+name: 用候選版的測試執行檔跑 WP4a-2
+tools:
+- python3
+- cargo
+steps:
+- id: run
+  command:
+  - python
+  - wp4a2
+  timeout: 4500
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    python_tests: 30

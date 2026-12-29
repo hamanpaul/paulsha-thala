@@ -20,6 +20,7 @@ pub mod intervention;
 pub mod job;
 pub mod judgment;
 pub mod judgment_provider;
+mod lookup;
 pub mod measurement;
 pub mod merge_queue;
 pub mod naming;

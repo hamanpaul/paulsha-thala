@@ -1,0 +1,17 @@
+id: compare-doctor-witness
+name: 比對 doctor 讀取介入紀錄、worktree 去重與損壞列處理
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - doctor-cycle
+  - witness
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    samples: 126
+    workloads: 7

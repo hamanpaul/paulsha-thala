@@ -80,13 +80,8 @@ macro_rules! tag {
 pub(crate) use tag;
 
 /// 由 snake_case 標籤（或 digest 十六進位字串）還原。
-macro_rules! untag {
-    ($value:expr $(,)?) => {
-        serde_json::from_value(serde_json::Value::String(
-            ::std::string::ToString::to_string($value),
-        ))
-        .map_err(crate::connection::StoreError::from)
-    };
+fn untag<T: serde::de::DeserializeOwned>(tag: String) -> Result<T, StoreError> {
+    serde_json::from_value(serde_json::Value::String(tag)).map_err(StoreError::from)
 }
 
 pub(crate) fn unsigned(value: i64, label: &str) -> Result<u64, StoreError> {
@@ -112,12 +107,11 @@ pub(crate) fn latest_authorization(
     claim: &ClaimId,
 ) -> Result<Option<AuthorizedVersion>, StoreError> {
     let row: Option<(u32, String)> = connection
-        .query_row(
+        .prepare_cached(
             "SELECT version, content_json FROM authorization WHERE claim_id = ?1
              ORDER BY version DESC LIMIT 1",
-            [claim.as_ref()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        )?
+        .query_row([claim.as_ref()], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     row.map(|(version, source)| Ok((version, serde_json::from_str(&source)?)))
         .transpose()
@@ -136,24 +130,21 @@ pub fn load_measurement_freezes(
         "SELECT content_json, installed_unix, installed_seq, superseded_reason
          FROM measurement_freezes ORDER BY installed_seq, freeze_digest",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, Option<String>>(3)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (content, installed, installed_seq, reason) = row?;
-        Ok((
-            serde_json::from_str(&content)?,
+    let mut rows = statement.query([])?;
+    let mut freezes = Vec::new();
+    while let Some(row) = rows.next()? {
+        let content = super::text_column(row, 0)?;
+        let installed = row.get(1)?;
+        let installed_seq = row.get(2)?;
+        let reason = row.get(3)?;
+        freezes.push((
+            serde_json::from_slice(content.as_bytes())?,
             unsigned(installed, "installed_unix")?,
             seq_of(installed_seq)?,
             reason,
-        ))
-    })
-    .collect()
+        ));
+    }
+    Ok(freezes)
 }
 
 /// 作廢凍結的 digest、作廢序號與原因；保留實際作廢順序，不以 unix 時刻推估。
@@ -173,7 +164,7 @@ pub fn load_measurement_freeze_supersessions(
     })?;
     rows.map(|row| {
         let (digest, seq, reason) = row?;
-        Ok((untag!(&digest)?, seq_of(seq)?, reason))
+        Ok((untag(digest)?, seq_of(seq)?, reason))
     })
     .collect()
 }
@@ -199,20 +190,18 @@ pub fn load_root_claim_submission_seqs(
 pub fn load_active_measurement_freeze(
     connection: &Connection,
 ) -> Result<Option<(MeasurementFreezeRecord, u64)>, StoreError> {
-    let row: Option<(String, i64)> = connection
-        .query_row(
-            "SELECT content_json, installed_unix FROM measurement_freezes WHERE active = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    row.map(|(content, installed)| {
-        Ok((
-            serde_json::from_str(&content)?,
-            unsigned(installed, "installed_unix")?,
-        ))
-    })
-    .transpose()
+    let mut statement = connection
+        .prepare("SELECT content_json, installed_unix FROM measurement_freezes WHERE active = 1")?;
+    let mut rows = statement.query([])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let content = super::text_column(row, 0)?;
+    let installed = row.get(1)?;
+    Ok(Some((
+        serde_json::from_slice(content.as_bytes())?,
+        unsigned(installed, "installed_unix")?,
+    )))
 }
 
 /// R105-F6：本次 active 凍結最近寫入的一列非對照臂用量觀測的時間。以安裝序號界定本次凍結（觀測 id
@@ -274,7 +263,7 @@ pub fn launch_permitted(connection: &Connection, now_unix: u64) -> Result<bool, 
         thala_domain::measurement::measurement_input(&freeze).map_err(StoreError::InvalidData)?;
     }
     Ok(
-        thala_domain::release::launch_allowed(&crate::facts::load_dispatch_gates(connection)?)
+        thala_domain::release::launch_allowed(&crate::facts::load_open_dispatch_gates(connection)?)
             && envelope_observation_fresh(connection, now_unix)?,
     )
 }
@@ -283,10 +272,10 @@ fn lane_from_row(fields: LaneFields) -> Result<MeasurementLaneRecord, StoreError
     let (lane_id, freeze, kind, reason, scenario, signoff, opened, closed) = fields;
     Ok(MeasurementLaneRecord {
         lane_id,
-        freeze: untag!(&freeze)?,
-        kind: untag!(&kind)?,
+        freeze: untag(freeze)?,
+        kind: untag(kind)?,
         reason: non_empty(&reason)?,
-        scenario: scenario.as_deref().map(|value| untag!(value)).transpose()?,
+        scenario: scenario.map(untag).transpose()?,
         signoff,
         opened_unix: unsigned(opened.0, "opened_unix")?,
         opened_seq: seq_of(opened.1)?,
@@ -318,11 +307,10 @@ pub fn load_measurement_lane(
     lane_id: &str,
 ) -> Result<Option<MeasurementLaneRecord>, StoreError> {
     let row = connection
-        .query_row(
-            &format!("SELECT {LANE_COLUMNS} FROM measurement_lanes WHERE lane_id = ?1"),
-            [lane_id],
-            lane_row,
-        )
+        .prepare_cached(&format!(
+            "SELECT {LANE_COLUMNS} FROM measurement_lanes WHERE lane_id = ?1"
+        ))?
+        .query_row([lane_id], lane_row)
         .optional()?;
     row.map(|(a, b, c, d, e, f, g, h)| lane_from_row((a, b, c, d, e, f, g, h)))
         .transpose()
@@ -364,11 +352,8 @@ pub fn load_claim_lane(
     claim: &ClaimId,
 ) -> Result<Option<String>, StoreError> {
     Ok(connection
-        .query_row(
-            "SELECT lane_id FROM claim_lanes WHERE claim_id = ?1",
-            [claim.as_ref()],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT lane_id FROM claim_lanes WHERE claim_id = ?1")?
+        .query_row([claim.as_ref()], |row| row.get(0))
         .optional()?)
 }
 
@@ -388,6 +373,15 @@ pub fn load_claim_spec_inputs(
 pub fn load_cohort_issue_events(
     connection: &Connection,
 ) -> Result<Vec<CohortIssueEventRecord>, StoreError> {
+    let mut events = Vec::new();
+    visit_cohort_issue_events(connection, &mut |event| events.push(event))?;
+    Ok(events)
+}
+
+pub(crate) fn visit_cohort_issue_events(
+    connection: &Connection,
+    visit: &mut dyn FnMut(CohortIssueEventRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT freeze_digest, repo, issue, kind, reason, skip_reason, evidence, signoff,
                 recorded_unix, recorded_seq
@@ -406,21 +400,21 @@ pub fn load_cohort_issue_events(
             (row.get::<_, i64>(8)?, row.get::<_, i64>(9)?),
         ))
     })?;
-    rows.map(|row| {
+    for row in rows {
         let (freeze, repo, issue, kind, reason, skip, evidence, signoff, (unix, seq)) = row?;
-        Ok(CohortIssueEventRecord {
-            freeze: untag!(&freeze)?,
+        visit(CohortIssueEventRecord {
+            freeze: untag(freeze)?,
             issue: CohortItemKey { repo, issue },
-            kind: untag!(&kind)?,
+            kind: untag(kind)?,
             reason: non_empty(&reason)?,
-            skip_reason: skip.as_deref().map(|value| untag!(value)).transpose()?,
+            skip_reason: skip.map(untag).transpose()?,
             evidence,
             signoff,
             recorded_unix: unsigned(unix, "recorded_unix")?,
             recorded_seq: seq_of(seq)?,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(())
 }
 
 // ---- 時鐘 ----
@@ -431,11 +425,8 @@ pub fn load_claim_clock(
     claim: &ClaimId,
 ) -> Result<Option<u64>, StoreError> {
     connection
-        .query_row(
-            "SELECT submitted_unix FROM claim_clock WHERE claim_id = ?1",
-            [claim.as_ref()],
-            |row| row.get::<_, i64>(0),
-        )
+        .prepare_cached("SELECT submitted_unix FROM claim_clock WHERE claim_id = ?1")?
+        .query_row([claim.as_ref()], |row| row.get::<_, i64>(0))
         .optional()?
         .map(|value| unsigned(value, "submitted_unix"))
         .transpose()
@@ -446,7 +437,7 @@ pub fn load_approval_waits(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<ApprovalWaitRecord>, StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT ship_candidate_id, opened_unix, opened_seq FROM approval_waits
          WHERE claim_id = ?1 ORDER BY opened_seq, ship_candidate_id",
     )?;
@@ -478,12 +469,17 @@ fn approval_wait_spans(
     let mut spans = Vec::new();
     for wait in load_approval_waits(connection, claim)? {
         let end: Option<i64> = connection
-            .query_row(
+            .prepare_cached(
                 "SELECT k.decided_unix FROM decisions d LEFT JOIN decision_clock k USING(decision_id)
                  WHERE d.claim_id = ?1 AND d.created_seq > ?2
                    AND d.kind IN ('final_approval','derived_approval','reject')
                  ORDER BY d.created_seq LIMIT 1",
-                params![claim.as_ref(), i64::try_from(wait.opened_seq.0).unwrap_or(i64::MAX)],
+            )?
+            .query_row(
+                params![
+                    claim.as_ref(),
+                    i64::try_from(wait.opened_seq.0).unwrap_or(i64::MAX)
+                ],
                 |row| row.get(0),
             )
             .optional()?
@@ -502,7 +498,7 @@ pub fn load_suspension_spans(
     connection: &Connection,
     freeze: &Digest,
 ) -> Result<Vec<SuspensionSpan>, StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT span_id, cause, started_unix, ended_unix FROM suspension_spans
          WHERE freeze_digest = ?1 ORDER BY started_unix, span_id",
     )?;
@@ -518,7 +514,7 @@ pub fn load_suspension_spans(
         let (id, cause, started, ended) = row?;
         Ok((
             id,
-            untag!(&cause)?,
+            untag(cause)?,
             unsigned(started, "started_unix")?,
             ended
                 .map(|value| unsigned(value, "ended_unix"))
@@ -537,11 +533,8 @@ pub fn load_claim_clock_view(
 ) -> Result<ClaimClockView, StoreError> {
     let submitted = load_claim_clock(connection, claim)?;
     let closure: Option<i64> = connection
-        .query_row(
-            "SELECT closure_unix FROM claims WHERE claim_id = ?1",
-            [claim.as_ref()],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT closure_unix FROM claims WHERE claim_id = ?1")?
+        .query_row([claim.as_ref()], |row| row.get(0))
         .optional()?
         .flatten();
     let closure = closure
@@ -590,46 +583,37 @@ pub fn load_claim_clock_view(
 const INTERVENTION_COLUMNS: &str = "intervention_id, claim_id, freeze_digest, taxonomy_revision, kind, source,
      actions_json, detail, decision_id, op_id, signoff, detection_key, occurred_unix, recorded_unix, recorded_seq";
 
-#[allow(clippy::type_complexity)]
-fn intervention_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<[Option<String>; 12]> {
-    Ok([
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-        row.get(10)?,
-        row.get(11)?,
-    ])
+fn intervention_from_row(row: &rusqlite::Row<'_>) -> Result<InterventionRecord, StoreError> {
+    // 先按欄位順序核對所有 SQLite 型別，再解析內容。只複製回傳紀錄仍要持有的文字。
+    let mut fields: [Option<std::borrow::Cow<'_, str>>; 12] = Default::default();
+    for (column, field) in fields.iter_mut().enumerate() {
+        *field = super::optional_text_column(row, column)?;
+    }
+    decode_intervention(fields, (row.get(12)?, row.get(13)?, row.get(14)?))
 }
 
-fn decode_intervention(
-    fields: [Option<String>; 12],
+fn decode_intervention<T: AsRef<str> + Into<String>>(
+    fields: [Option<T>; 12],
     times: (i64, i64, i64),
 ) -> Result<InterventionRecord, StoreError> {
     let [id, claim, freeze, taxonomy, kind, source, actions, detail, decision, op_id, signoff, detection] =
         fields;
-    let required = |value: Option<String>, name: &str| {
+    let required = |value: Option<T>, name: &str| {
         value.ok_or_else(|| StoreError::InvalidData(format!("介入列缺 {name}")))
     };
     Ok(InterventionRecord {
-        id: required(id, "intervention_id")?,
-        claim: claim.map(ClaimId::from),
-        freeze: freeze.as_deref().map(|value| untag!(value)).transpose()?,
-        taxonomy_revision: required(taxonomy, "taxonomy_revision")?,
-        kind: untag!(&required(kind, "kind")?)?,
-        source: untag!(&required(source, "source")?)?,
-        actions: serde_json::from_str(&required(actions, "actions_json")?)?,
-        detail: non_empty(&required(detail, "detail")?)?,
-        decision: decision.map(DecisionId::from),
-        op_id,
-        signoff,
-        detection_key: detection,
+        id: required(id, "intervention_id")?.into(),
+        claim: claim.map(|v| ClaimId(v.into())),
+        freeze: freeze.map(|v| super::decode_tag(v.as_ref())).transpose()?,
+        taxonomy_revision: required(taxonomy, "taxonomy_revision")?.into(),
+        kind: super::decode_tag(required(kind, "kind")?.as_ref())?,
+        source: super::decode_tag(required(source, "source")?.as_ref())?,
+        actions: serde_json::from_str(required(actions, "actions_json")?.as_ref())?,
+        detail: non_empty(required(detail, "detail")?.as_ref())?,
+        decision: decision.map(|v| DecisionId(v.into())),
+        op_id: op_id.map(Into::into),
+        signoff: signoff.map(Into::into),
+        detection_key: detection.map(Into::into),
         occurred_unix: unsigned(times.0, "occurred_unix")?,
         recorded_unix: unsigned(times.1, "recorded_unix")?,
         recorded_seq: seq_of(times.2)?,
@@ -638,24 +622,24 @@ fn decode_intervention(
 
 /// 全部介入列（依 recorded_seq）。
 pub fn load_interventions(connection: &Connection) -> Result<Vec<InterventionRecord>, StoreError> {
+    let mut records = Vec::new();
+    visit_interventions(connection, &mut |row| records.push(row))?;
+    Ok(records)
+}
+
+/// 依 load_interventions 的次序逐筆解碼。任何一列讀取失敗，呼叫端要捨棄已累計的結果。
+pub fn visit_interventions(
+    connection: &Connection,
+    visit: &mut dyn FnMut(InterventionRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(&format!(
         "SELECT {INTERVENTION_COLUMNS} FROM interventions ORDER BY recorded_seq, intervention_id"
     ))?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            intervention_from_row(row)?,
-            (
-                row.get::<_, i64>(12)?,
-                row.get::<_, i64>(13)?,
-                row.get::<_, i64>(14)?,
-            ),
-        ))
-    })?;
-    rows.map(|row| {
-        let (fields, times) = row?;
-        decode_intervention(fields, times)
-    })
-    .collect()
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        visit(intervention_from_row(row)?);
+    }
+    Ok(())
 }
 
 /// 單一介入列。
@@ -663,24 +647,11 @@ pub fn load_intervention(
     connection: &Connection,
     id: &str,
 ) -> Result<Option<InterventionRecord>, StoreError> {
-    let row = connection
-        .query_row(
-            &format!("SELECT {INTERVENTION_COLUMNS} FROM interventions WHERE intervention_id = ?1"),
-            [id],
-            |row| {
-                Ok((
-                    intervention_from_row(row)?,
-                    (
-                        row.get::<_, i64>(12)?,
-                        row.get::<_, i64>(13)?,
-                        row.get::<_, i64>(14)?,
-                    ),
-                ))
-            },
-        )
-        .optional()?;
-    row.map(|(fields, times)| decode_intervention(fields, times))
-        .transpose()
+    let mut statement = connection.prepare(&format!(
+        "SELECT {INTERVENTION_COLUMNS} FROM interventions WHERE intervention_id = ?1"
+    ))?;
+    let mut rows = statement.query([id])?;
+    rows.next()?.map(intervention_from_row).transpose()
 }
 
 /// 全部 follow-up 登記。
@@ -752,7 +723,7 @@ pub fn load_follow_up_issue_checks(
             [author, state, body, etag],
             (checked, seq),
         ) = row?;
-        let fetch: FollowUpFetchKind = untag!(&fetch)?;
+        let fetch: FollowUpFetchKind = untag(fetch)?;
         Ok(FollowUpIssueCheckRecord {
             check_id: check,
             issue: CohortItemKey { repo, issue },
@@ -771,7 +742,7 @@ pub fn load_follow_up_issue_checks(
             author_login: author,
             state,
             markers: serde_json::from_str(&markers)?,
-            body_digest: body.as_deref().map(|value| untag!(value)).transpose()?,
+            body_digest: body.map(untag).transpose()?,
             etag,
             checked_unix: unsigned(checked, "checked_unix")?,
             recorded_seq: seq_of(seq)?,
@@ -907,7 +878,7 @@ pub fn load_mutation_audit_rollups(
             last_audit_id: last,
             row_count: unsigned(count, "row_count")?,
             per_table: serde_json::from_str(&per_table)?,
-            rows_digest: untag!(&digest)?,
+            rows_digest: untag(digest)?,
             recorded_unix: unsigned(unix, "recorded_unix")?,
             recorded_seq: seq_of(seq)?,
         })
@@ -961,6 +932,23 @@ pub fn mutation_audit_findings(connection: &Connection) -> Result<Vec<WitnessVer
     Ok(findings)
 }
 
+// 同一個 statement 的兩個純量子查詢共用同一份資料。SQLite 可以分別取 B-tree 筆數
+// 與最大 rowid，避免混合兩個彙總時逐列執行。
+pub(crate) fn witness_counts(
+    connection: &Connection,
+    table: &str,
+) -> Result<(i64, i64), StoreError> {
+    let table = checked_table_name(table)?;
+    Ok(connection.query_row(
+        &format!(
+            "SELECT (SELECT count(*) FROM main.{table}),
+                    (SELECT coalesce(max(rowid), 0) FROM main.{table})"
+        ),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
 /// §6.6 第 3 點：在**同一個 read transaction** 內讀 state_witness、各表 count(*)／max(rowid)、mutation audit 彙總
 /// 與沖銷、sqlite_master 觸發器集合，回傳所有不一致（空＝全部 Consistent）。不寫任何列。
 pub fn witness_check(connection: &Connection) -> Result<Vec<WitnessVerdict>, StoreError> {
@@ -977,11 +965,7 @@ pub fn witness_check(connection: &Connection) -> Result<Vec<WitnessVerdict>, Sto
         if !exists {
             continue;
         }
-        let (count, max_rowid): (i64, i64) = transaction.query_row(
-            &format!("SELECT count(*), coalesce(max(rowid), 0) FROM main.{table}"),
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (count, max_rowid) = witness_counts(&transaction, table)?;
         actual.insert(
             witness.table.clone(),
             (unsigned(count, "count")?, unsigned(max_rowid, "max rowid")?),
@@ -1044,7 +1028,7 @@ pub fn load_worktree_digests(
                 job: JobId::from(job),
                 attempt,
             },
-            checkpoint: untag!(&checkpoint)?,
+            checkpoint: untag(checkpoint)?,
             head_commit: head,
             tree_digest: tree,
             recorded_unix: unsigned(unix, "recorded_unix")?,
@@ -1240,12 +1224,39 @@ pub(crate) fn load_claim_isolation_retried_attempts(
         .map_err(StoreError::from)
 }
 
+/// ISO-3：含已裁決和已清理的事故，命中後仍要檢查後續資料。
+pub fn has_isolation_incident(connection: &Connection, job: &JobRef) -> Result<bool, StoreError> {
+    let mut found = false;
+    visit_isolation_incidents_by_status(connection, false, false, None, &mut |incident| {
+        found |= incident.1 == *job;
+    })?;
+    Ok(found)
+}
+
 fn load_isolation_incidents_by_status(
     connection: &Connection,
     unresolved_only: bool,
     pending_cleanup_only: bool,
     claim: Option<&ClaimId>,
 ) -> Result<Vec<IsolationIncidentRow>, StoreError> {
+    let mut incidents = Vec::new();
+    visit_isolation_incidents_by_status(
+        connection,
+        unresolved_only,
+        pending_cleanup_only,
+        claim,
+        &mut |incident| incidents.push(incident),
+    )?;
+    Ok(incidents)
+}
+
+fn visit_isolation_incidents_by_status(
+    connection: &Connection,
+    unresolved_only: bool,
+    pending_cleanup_only: bool,
+    claim: Option<&ClaimId>,
+    visit: &mut dyn FnMut(IsolationIncidentRow),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT i.incident_id, i.job_id, i.attempt, i.claim_id, i.phase, i.kind, i.reason,
                 i.detected_unix, i.detected_seq FROM isolation_incidents i
@@ -1275,9 +1286,9 @@ fn load_isolation_incidents_by_status(
             ))
         },
     )?;
-    rows.map(|row| {
+    for row in rows {
         let (id, job, claim, phase, kind, reason, unix, seq) = row?;
-        Ok((
+        visit((
             id,
             job,
             claim,
@@ -1286,9 +1297,9 @@ fn load_isolation_incidents_by_status(
             reason,
             unsigned(unix, "detected_unix")?,
             seq_of(seq)?,
-        ))
-    })
-    .collect()
+        ));
+    }
+    Ok(())
 }
 
 /// 全部隔離探針結果。
@@ -1321,7 +1332,7 @@ pub fn load_isolation_probes(
                 job: JobId::from(job),
                 attempt,
             },
-            checkpoint: untag!(&checkpoint)?,
+            checkpoint: untag(checkpoint)?,
             uid,
             attempts,
             denied,
@@ -1334,41 +1345,61 @@ pub fn load_isolation_probes(
 
 /// 全部外連樣本（依 sample_id）。
 pub fn load_egress_samples(connection: &Connection) -> Result<Vec<EgressSampleRecord>, StoreError> {
+    let mut samples = Vec::new();
+    visit_egress_samples(connection, |sample| samples.push(sample.clone()))?;
+    Ok(samples)
+}
+
+/// 依 sample_id 逐列解碼，包含呼叫者最後不採用的樣本。任何一列失敗仍中止整次讀取。
+pub fn visit_egress_samples(
+    connection: &Connection,
+    mut visit: impl FnMut(&EgressSampleRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT job_id, attempt, proto, socket_state, observed_unix_ms, remote_addr, uid, local_addr
          FROM egress_samples ORDER BY sample_id",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<u32>>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, Option<u32>>(6)?,
-            row.get::<_, Option<String>>(7)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (job, attempt, proto, state, observed, remote, uid, local_addr) = row?;
-        Ok(EgressSampleRecord {
-            job: match (job, attempt) {
-                (Some(job), Some(attempt)) => Some(JobRef {
-                    job: JobId::from(job),
-                    attempt,
-                }),
-                _ => None,
-            },
-            proto,
-            socket_state: state,
-            observed_unix_ms: unsigned(observed, "observed_unix_ms")?,
-            remote_addr: remote,
-            uid,
-            local_addr,
-        })
-    })
-    .collect()
+    // 串流判定只會留下少數樣本。重用上一列的字串容量，必要時才複製整列。
+    let mut sample = EgressSampleRecord {
+        job: None,
+        proto: String::new(),
+        socket_state: String::new(),
+        observed_unix_ms: 0,
+        remote_addr: String::new(),
+        uid: None,
+        local_addr: None,
+    };
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let text = |column| super::text_column(row, column);
+        let job = super::optional_text_column(row, 0)?;
+        let attempt = row.get::<_, Option<u32>>(1)?;
+        if let (Some(id), Some(attempt)) = (job, attempt) {
+            let current = sample.job.get_or_insert_with(|| JobRef {
+                job: JobId(String::new()),
+                attempt,
+            });
+            id.as_ref().clone_into(&mut current.job.0);
+            current.attempt = attempt;
+        } else {
+            sample.job = None;
+        }
+        text(2)?.as_ref().clone_into(&mut sample.proto);
+        text(3)?.as_ref().clone_into(&mut sample.socket_state);
+        let observed: i64 = row.get(4)?;
+        text(5)?.as_ref().clone_into(&mut sample.remote_addr);
+        sample.uid = row.get(6)?;
+        if let Some(local) = super::optional_text_column(row, 7)? {
+            local
+                .as_ref()
+                .clone_into(sample.local_addr.get_or_insert_with(String::new));
+        } else {
+            sample.local_addr = None;
+        }
+        sample.observed_unix_ms = unsigned(observed, "observed_unix_ms")?;
+        visit(&sample);
+    }
+    Ok(())
 }
 
 /// WP8 第四次審查裁決：launch 白名單解析（job 為 None → 全部）。
@@ -1399,7 +1430,7 @@ pub fn load_egress_resolutions(
                 job: JobId::from(job),
                 attempt,
             },
-            harness: untag!(&harness)?,
+            harness: untag(harness)?,
             hosts: serde_json::from_str(&hosts)?,
             ips: serde_json::from_str(&ips)?,
             unresolved: serde_json::from_str(&unresolved)?,
@@ -1415,6 +1446,17 @@ pub fn load_egress_verdicts(
     connection: &Connection,
     session: Option<&str>,
 ) -> Result<Vec<EgressVerdictRecord>, StoreError> {
+    let mut records = Vec::new();
+    visit_egress_verdicts(connection, session, |record| records.push(record))?;
+    Ok(records)
+}
+
+/// 依 verdict_id 讀取判定。呼叫端可逐筆累計歷史狀態，任何一列解碼失敗都要捨棄累計結果。
+pub fn visit_egress_verdicts(
+    connection: &Connection,
+    session: Option<&str>,
+    mut visit: impl FnMut(EgressVerdictRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT session, job_id, attempt, egress_suspect, verdict_json, recorded_unix, recorded_seq
          FROM egress_verdicts WHERE (?1 IS NULL OR session = ?1) ORDER BY verdict_id",
@@ -1429,9 +1471,9 @@ pub fn load_egress_verdicts(
             (row.get::<_, i64>(5)?, row.get::<_, i64>(6)?),
         ))
     })?;
-    rows.map(|row| {
+    for row in rows {
         let (session, job, attempt, suspect, verdict, (unix, seq)) = row?;
-        Ok(EgressVerdictRecord {
+        visit(EgressVerdictRecord {
             session,
             job: match (job, attempt) {
                 (Some(job), Some(attempt)) => Some(JobRef {
@@ -1444,9 +1486,9 @@ pub fn load_egress_verdicts(
             verdict: serde_json::from_str(&verdict)?,
             recorded_unix: unsigned(unix, "recorded_unix")?,
             recorded_seq: seq_of(seq)?,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(())
 }
 
 /// m5-contract-plus（§6.4 第 3 點；F-AUD4／F-AUD10）：以 `decision_clock.op_id` 對到 `decisions`，回傳該 decision 的
@@ -1466,10 +1508,7 @@ pub fn decision_kind_for_op_id(
     row.map(|(kind, content)| {
         // 與 `load_decisions` 同一解碼：reject 只存 payload，其餘存完整 DecisionKind。
         if kind == "reject" {
-            let payload: serde_json::Value = serde_json::from_str(&content)?;
-            Ok(serde_json::from_value(
-                serde_json::json!({ "reject": payload }),
-            )?)
+            Ok(super::reject_decision(super::tagged_reject(&content)?)?)
         } else {
             Ok(serde_json::from_str(&content)?)
         }
@@ -1505,13 +1544,19 @@ pub fn trial_job_usage_since_freeze(
         ))
     })?;
     let mut grouped: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    // 讀到第一筆有效鍵才準備明細查詢。每次呼叫都重新核對讀取權限，空集合不讀明細。
+    let mut detail = None;
     for row in rows {
         let (job, attempt, profile) = row?;
         let job = JobRef {
             job: JobId::from(job),
             attempt,
         };
-        let record = super::load_job_usage(connection, &job)?
+        let statement = match &mut detail {
+            Some(statement) => statement,
+            None => detail.insert(connection.prepare(super::SELECT_JOB_USAGE)?),
+        };
+        let record = super::read_job_usage(statement, &job)?
             .ok_or_else(|| StoreError::InvalidData(format!("job_usage 讀取不一致：{}", job.job)))?;
         grouped
             .entry((record.agent_model.harness.clone(), profile))
@@ -1525,6 +1570,16 @@ pub fn trial_job_usage_since_freeze(
 pub fn load_provider_throttle_events(
     connection: &Connection,
 ) -> Result<Vec<ProviderThrottleRecord>, StoreError> {
+    let mut events = Vec::new();
+    visit_provider_throttle_events(connection, |event| events.push(event))?;
+    Ok(events)
+}
+
+/// 依觀測時刻、事件編號逐筆交付。後續資料有誤時須丟棄先前的結果。
+pub fn visit_provider_throttle_events(
+    connection: &Connection,
+    mut visit: impl FnMut(ProviderThrottleRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT throttle_id, provider, observed_unix, retry_after_secs, job_id, attempt
          FROM provider_throttle_events ORDER BY observed_unix, throttle_id",
@@ -1539,11 +1594,11 @@ pub fn load_provider_throttle_events(
             row.get::<_, Option<u32>>(5)?,
         ))
     })?;
-    rows.map(|row| {
+    for row in rows {
         let (id, provider, observed, retry, job, attempt) = row?;
-        Ok(ProviderThrottleRecord {
+        visit(ProviderThrottleRecord {
             id,
-            provider: untag!(&provider)?,
+            provider: untag(provider)?,
             observed_unix: unsigned(observed, "observed_unix")?,
             retry_after_secs: retry,
             job: match (job, attempt) {
@@ -1553,9 +1608,9 @@ pub fn load_provider_throttle_events(
                 }),
                 _ => None,
             },
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(())
 }
 
 /// 本次 active 凍結之後最近成功的對照組回報；daemon 觀測不刷新此時刻。
@@ -1592,12 +1647,12 @@ pub fn load_envelope_observations(
     rows.map(|row| {
         let (harness, profile, model, used, exhausted, condition, observed) = row?;
         Ok(EnvelopeUsageView {
-            harness: untag!(&harness)?,
+            harness: untag(harness)?,
             profile,
             model,
             trial_used_basis_points: used,
             account_exhausted: exhausted == 1,
-            condition: untag!(&condition)?,
+            condition: untag(condition)?,
             observed_unix: unsigned(observed, "observed_unix")?,
         })
     })
@@ -1629,6 +1684,16 @@ pub fn load_terminal_claim_ids(connection: &Connection) -> Result<Vec<ClaimId>, 
 pub fn load_review_quality(
     connection: &Connection,
 ) -> Result<Vec<ReviewQualityRecord>, StoreError> {
+    let mut records = Vec::new();
+    visit_review_quality(connection, |record| records.push(record))?;
+    Ok(records)
+}
+
+// 依原順序檢查所有列，包含未列入報表的後續審查。
+fn visit_review_quality(
+    connection: &Connection,
+    mut visit: impl FnMut(ReviewQualityRecord),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT evidence_id, claim_id, stage_id, reviewer_harness, reviewer_model, builder_harness,
                 builder_model, capture, scores_json, missing_reason, prompt_revision, recorded_seq
@@ -1654,7 +1719,7 @@ pub fn load_review_quality(
             row.get::<_, i64>(11)?,
         ))
     })?;
-    rows.map(|row| {
+    for row in rows {
         let (
             [evidence, claim, stage, reviewer_harness, reviewer_model, capture, prompt],
             [builder_harness, builder_model, scores, missing],
@@ -1667,12 +1732,13 @@ pub fn load_review_quality(
                 })?)?,
             },
             _ => QualityCaptureKind::Missing {
-                reason: untag!(missing
-                    .as_deref()
-                    .ok_or_else(|| StoreError::InvalidData("missing quality 缺原因".into()))?,)?,
+                reason: untag(
+                    missing
+                        .ok_or_else(|| StoreError::InvalidData("missing quality 缺原因".into()))?,
+                )?,
             },
         };
-        Ok(ReviewQualityRecord {
+        visit(ReviewQualityRecord {
             evidence: EvidenceId::from(evidence),
             claim: ClaimId::from(claim),
             stage: StageId::from(stage),
@@ -1689,9 +1755,9 @@ pub fn load_review_quality(
             capture,
             prompt_revision: prompt,
             recorded_seq: seq_of(seq)?,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(())
 }
 
 // ---- 子 claim ----
@@ -1720,19 +1786,25 @@ pub(crate) fn load_spawn_record(
 /// §13.5 第 33 列（m5-owner-64）：父端 `ClaimFacts.child_outputs`。對每個未結案、有 spawn 列的子 claim 以同一
 /// 交易載入其 facts（深度 1：不推導子 claim 自己的 child_outputs），呼叫與子 claim 端相同的 `child_output_ready`；
 /// 每次載入重新推導，不持久化。
-pub(crate) fn load_child_outputs(
+pub(super) fn load_child_outputs(
     connection: &Connection,
     spawns: &[ChildClaimSpawnRecord],
+    subscriptions: &mut Option<Vec<super::SubscriptionAvailability>>,
 ) -> Result<BTreeMap<ClaimId, CandidateId>, StoreError> {
     let mut outputs = BTreeMap::new();
     for spawn in spawns {
         if claim_row(connection, &spawn.child)?.closure.is_some() {
             continue;
         }
-        let facts = super::load_claim_facts_without_child_outputs(connection, &spawn.child)?;
+        let facts = super::load_claim_base(
+            connection,
+            &spawn.child,
+            super::ClaimRead::Stored(subscriptions.take()),
+        )?;
         if let Some(candidate) = thala_domain::child_claim::child_output_ready(&facts) {
             outputs.insert(spawn.child.clone(), candidate);
         }
+        *subscriptions = Some(facts.resources.subscriptions);
     }
     Ok(outputs)
 }
@@ -1774,13 +1846,13 @@ fn child_spawn_rows(
             child: ClaimId::from(child),
             parent: ClaimId::from(parent),
             name: ChildName::from(name),
-            source: untag!(&source)?,
+            source: untag(source)?,
             decision: DecisionId::from(decision),
-            child_authorization_digest: untag!(&auth_digest)?,
+            child_authorization_digest: untag(auth_digest)?,
             parent_authorization_version: version,
             budget_units: Units(unsigned(units, "budget_units")?),
             parent_reservation: ReservationId::from(reservation),
-            intent_digest: untag!(&intent)?,
+            intent_digest: untag(intent)?,
             recorded_unix: unsigned(unix, "recorded_unix")?,
             recorded_seq: seq_of(seq)?,
         })
@@ -1793,7 +1865,7 @@ pub(crate) fn subtree_claims(
     connection: &Connection,
     root: &ClaimId,
 ) -> Result<Vec<(ClaimId, bool)>, StoreError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "WITH RECURSIVE subtree(claim_id) AS (
            SELECT ?1 UNION SELECT c.claim_id FROM claims c JOIN subtree s ON c.parent_claim_id = s.claim_id)
          SELECT c.claim_id, c.closure_kind IS NOT NULL FROM claims c JOIN subtree s USING(claim_id)
@@ -1813,46 +1885,64 @@ pub(crate) fn subtree_budgets_and_ledger(
     connection: &Connection,
     claims: &[(ClaimId, bool)],
 ) -> Result<(Vec<Budget>, Vec<LedgerEntry>), StoreError> {
+    // subtree_claims 依 claim_id 排序且不重複，budget_id 是主鍵。
+    // 每批只展開參數位置，避免為每個 claim 與 budget 各掃一遍全表。
+    const BATCH: usize = 256;
     let mut budgets = Vec::new();
-    let mut ledger = Vec::new();
-    for (claim, _) in claims {
-        for budget in super::load_budgets(connection, claim)? {
-            if budget.scope == BudgetScope::Api
-                || budgets.iter().any(|known: &Budget| known.id == budget.id)
-            {
-                continue;
+    for group in claims.chunks(BATCH) {
+        if let [(claim, _)] = group {
+            budgets.extend(
+                super::load_budgets(connection, claim)?
+                    .into_iter()
+                    .filter(|b| b.scope != BudgetScope::Api),
+            );
+            continue;
+        }
+        // API 列仍須解碼，與第一個 claim 一同依 budget_id 排序，保留先遇到的欄位錯誤。
+        let keys = vec!["?"; group.len()].join(",");
+        let mut statement = connection.prepare_cached(&format!(
+            "SELECT budget_id, scope, claim_id, preparation_id, round_no, provider, limit_units
+             FROM budgets WHERE claim_id IN ({keys}) OR scope = 'api'
+             ORDER BY CASE WHEN scope = 'api' THEN ?1 ELSE claim_id END, budget_id"
+        ))?;
+        let args = rusqlite::params_from_iter(group.iter().map(|(claim, _)| claim.as_ref()));
+        for row in statement.query_and_then(args, super::budget_row)? {
+            let budget = row?;
+            if budget.scope != BudgetScope::Api {
+                budgets.push(budget);
             }
-            budgets.push(budget);
         }
     }
-    for budget in &budgets {
-        let mut statement = connection.prepare(
-            "SELECT entry_id, reservation_id, kind, amount, job_id, attempt, settlement_key, seq
-             FROM budget_ledger WHERE budget_id = ?1 ORDER BY seq, entry_id",
-        )?;
-        let rows = statement.query_map([budget.id.as_ref()], |row| {
-            Ok((
-                (
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ),
-                row.get::<_, i64>(3)?,
-                (
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<u32>>(5)?,
-                ),
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, i64>(7)?,
-            ))
-        })?;
-        for row in rows {
-            let ((id, reservation, kind), amount, (job, attempt), key, entry_seq) = row?;
+    let mut ledger = Vec::new();
+    for group in budgets.chunks(BATCH) {
+        let keys = vec!["?"; group.len()].join(",");
+        // 依 claim、budget、序號解碼。只查詢一個 budget 時不需要再讀取它的 claim。
+        let order = if group.len() == 1 {
+            ""
+        } else {
+            "(SELECT claim_id FROM budgets b WHERE b.budget_id = budget_ledger.budget_id), budget_id,"
+        };
+        let mut statement = connection.prepare_cached(&format!(
+            "SELECT entry_id, reservation_id, kind, amount, job_id, attempt, settlement_key, seq, budget_id
+             FROM budget_ledger WHERE budget_id IN ({keys}) ORDER BY {order} seq, entry_id"
+        ))?;
+        let args = rusqlite::params_from_iter(group.iter().map(|b| b.id.as_ref()));
+        let mut rows = statement.query(args)?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let reservation: String = row.get(1)?;
+            let kind: String = row.get(2)?;
+            let amount = row.get(3)?;
+            let job: Option<String> = row.get(4)?;
+            let attempt = row.get(5)?;
+            let key: Option<String> = row.get(6)?;
+            let entry_seq = row.get(7)?;
+            let budget: String = row.get(8)?;
             ledger.push(LedgerEntry {
                 id: LedgerEntryId::from(id),
-                budget: budget.id.clone(),
+                budget: BudgetId::from(budget),
                 reservation: ReservationId::from(reservation),
-                kind: untag!(&kind)?,
+                kind: untag(kind)?,
                 amount: Units(unsigned(amount, "ledger amount")?),
                 job: match (job, attempt) {
                     (Some(job), Some(attempt)) => Some(JobRef {
@@ -1890,14 +1980,14 @@ fn cohort_outcome(
     clock: &ClaimClockView,
     wall_limit_secs: u64,
 ) -> Result<CohortOutcomeKind, StoreError> {
-    let decision_clock_missing: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM approval_waits w WHERE w.claim_id = ?1 AND EXISTS(
-           SELECT 1 FROM decisions d WHERE d.claim_id = w.claim_id AND d.created_seq > w.opened_seq
-             AND d.kind IN ('final_approval','derived_approval','reject')
-             AND NOT EXISTS (SELECT 1 FROM decision_clock k WHERE k.decision_id = d.decision_id)))",
-        [claim.id.as_ref()],
-        |row| row.get(0),
-    )?;
+    let decision_clock_missing: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM approval_waits w WHERE w.claim_id = ?1 AND EXISTS(
+               SELECT 1 FROM decisions d WHERE d.claim_id = w.claim_id AND d.created_seq > w.opened_seq
+                 AND d.kind IN ('final_approval','derived_approval','reject')
+                 AND NOT EXISTS (SELECT 1 FROM decision_clock k WHERE k.decision_id = d.decision_id)))",
+        )?
+        .query_row([claim.id.as_ref()], |row| row.get(0))?;
     let closed_without_time = claim.closure.is_some() && clock.closure_unix.is_none();
     let Some(raw) = clock.raw_wall_secs else {
         return Ok(CohortOutcomeKind::Unmeasurable);
@@ -1951,8 +2041,22 @@ pub fn load_cohort_items(
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
-    let interventions = load_interventions(connection)?;
-    let counted = counted_intervention_kinds();
+    // 仍須先解碼整份介入紀錄。沒有根 claim 或沒有歸屬時不必保留內容。
+    // 分批保存，分配完一批就歸還該批的空間，避免新舊兩份完整陣列同時存活。
+    const BATCH: usize = 128;
+    let mut interventions = Vec::new();
+    let mut batch = Vec::new();
+    visit_interventions(connection, &mut |record| {
+        if !roots.is_empty() && record.claim.is_some() {
+            if batch.len() == BATCH {
+                interventions.push(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)));
+            }
+            batch.push(record);
+        }
+    })?;
+    if !batch.is_empty() {
+        interventions.push(batch);
+    }
     let mut items: BTreeMap<CohortItemKey, Vec<(Claim, ClaimClockView)>> = BTreeMap::new();
     for root in roots {
         let id = ClaimId::from(root);
@@ -1982,10 +2086,12 @@ pub fn load_cohort_items(
         let clock = load_claim_clock_view(connection, &id, freeze, now_unix)?;
         items.entry(key).or_default().push((claim, clock));
     }
-    let mut views = Vec::new();
+    let mut views = Vec::with_capacity(items.len());
+    let mut owners = BTreeMap::<ClaimId, Vec<usize>>::new();
     for (key, mut claims) in items {
-        claims.sort_by_key(|(claim, clock)| {
-            (clock.submitted_unix.unwrap_or(u64::MAX), claim.id.clone())
+        claims.sort_by(|(left, a), (right, b)| {
+            (a.submitted_unix.unwrap_or(u64::MAX), &left.id)
+                .cmp(&(b.submitted_unix.unwrap_or(u64::MAX), &right.id))
         });
         let mut outcomes = Vec::new();
         for (claim, clock) in &claims {
@@ -2006,21 +2112,11 @@ pub fn load_cohort_items(
             }
         }
         let members: BTreeSet<&ClaimId> = root_ids.iter().chain(child_ids.iter()).collect();
-        let item_interventions: Vec<InterventionRecord> = interventions
-            .iter()
-            .filter(|record| {
-                record
-                    .claim
-                    .as_ref()
-                    .is_some_and(|claim| members.contains(claim))
-            })
-            .cloned()
-            .collect();
-        let counted_rows: Vec<&InterventionRecord> = item_interventions
-            .iter()
-            .filter(|record| counted.contains(&record.kind))
-            .collect();
-        let distinct: BTreeSet<_> = counted_rows.iter().map(|record| record.kind).collect();
+        if !interventions.is_empty() {
+            for &claim in &members {
+                owners.entry(claim.clone()).or_default().push(views.len());
+            }
+        }
         let raw = claims.iter().try_fold(0_u64, |sum, (_, clock)| {
             clock.raw_wall_secs.map(|value| sum.saturating_add(value))
         });
@@ -2042,15 +2138,41 @@ pub fn load_cohort_items(
             clocks: claims.into_iter().map(|(_, clock)| clock).collect(),
             raw_wall_secs: raw,
             adjusted_wall_secs: adjusted,
-            counted_interventions: u32::try_from(counted_rows.len()).unwrap_or(u32::MAX),
-            distinct_counted_kinds: u32::try_from(distinct.len()).unwrap_or(u32::MAX),
-            interventions: item_interventions,
+            counted_interventions: 0,
+            distinct_counted_kinds: 0,
+            interventions: Vec::new(),
             first_review_pass,
             review_rounds,
             rework_attempts,
             cost,
             regression_found: None,
         });
+    }
+    // 依原先的 recorded_seq、intervention_id 順序逐筆分配。子樹重疊時，
+    // 同一筆仍須出現在各自的項目，只有這種情況需要複製。
+    for record in interventions.into_iter().flatten() {
+        if let Some((last, others)) = record
+            .claim
+            .as_ref()
+            .and_then(|claim| owners.get(claim))
+            .and_then(|indices| indices.split_last())
+        {
+            for &index in others {
+                views[index].interventions.push(record.clone());
+            }
+            views[*last].interventions.push(record);
+        }
+    }
+    let counted = counted_intervention_kinds();
+    for view in &mut views {
+        let mut distinct = BTreeSet::new();
+        for record in &view.interventions {
+            if counted.contains(&record.kind) {
+                view.counted_interventions = view.counted_interventions.saturating_add(1);
+                distinct.insert(record.kind);
+            }
+        }
+        view.distinct_counted_kinds = u32::try_from(distinct.len()).unwrap_or(u32::MAX);
     }
     Ok(views)
 }
@@ -2063,7 +2185,7 @@ fn review_summary(
     let mut first: Option<(i64, bool)> = None;
     let mut rounds = 0_u32;
     for claim in claims {
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT accepted_seq, verdict, accepted FROM evidence
              WHERE claim_id = ?1 AND producer_kind = 'reviewer' ORDER BY created_seq",
         )?;
@@ -2092,11 +2214,11 @@ fn review_summary(
 fn rework_attempts(connection: &Connection, claims: &[ClaimId]) -> Result<u32, StoreError> {
     let mut total = 0_u32;
     for claim in claims {
-        let count: i64 = connection.query_row(
-            "SELECT count(*) FROM jobs WHERE claim_id = ?1 AND persona = 'builder'",
-            [claim.as_ref()],
-            |row| row.get(0),
-        )?;
+        let count: i64 = connection
+            .prepare_cached(
+                "SELECT count(*) FROM jobs WHERE claim_id = ?1 AND persona = 'builder'",
+            )?
+            .query_row([claim.as_ref()], |row| row.get(0))?;
         total =
             total.saturating_add(u32::try_from(count.saturating_sub(1).max(0)).unwrap_or(u32::MAX));
     }
@@ -2148,66 +2270,113 @@ pub fn load_reservation_audit(
     connection: &Connection,
     now_unix: u64,
 ) -> Result<Vec<ReservationAuditView>, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT l.reservation_id, l.kind, l.amount, l.budget_id, b.scope, b.provider,
-                (SELECT s.subscription FROM subscription_reservations s WHERE s.ledger_reservation_id = l.reservation_id),
-                l.job_id, l.attempt
-         FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id
-         UNION ALL
-         SELECT h.reservation_id, h.kind, h.amount, h.budget_id, b.scope, b.provider, NULL, NULL, NULL
-         FROM budget_holds h JOIN budgets b ON b.budget_id = h.budget_id
-         ORDER BY 1",
-    )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                (
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ),
-                (
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ),
-                row.get::<_, Option<String>>(6)?,
-                (
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<u32>>(8)?,
-                ),
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
+    #[derive(Default)]
+    struct Reservation {
+        id: String,
+        settles: u32,
+        released: bool,
+        hold: bool,
+        job: Option<JobRef>,
+    }
     #[derive(Default)]
     struct Scope {
         reserved: u64,
         settled: u64,
         released: u64,
-        reservations: BTreeMap<String, (u32, bool, bool, Option<JobRef>)>,
-        open_holds: BTreeSet<String>,
+        current: Option<Reservation>,
+        double_settled: Vec<String>,
+        open_holds: Vec<String>,
+        pending: Vec<(String, JobRef)>,
+    }
+    impl Scope {
+        // 帳本按 reservation_id 排序。同一個 scope 換編號時，上一筆的資料已齊。
+        fn finish_reservation(&mut self) {
+            let Some(entry) = self.current.take() else {
+                return;
+            };
+            if entry.settles > 1 {
+                self.double_settled.push(entry.id.clone());
+            }
+            if entry.released {
+                return;
+            }
+            if entry.hold {
+                if entry.id.starts_with(HOLD_RESERVATION_PREFIX) {
+                    self.open_holds.push(entry.id);
+                }
+            } else if let Some(job) = entry.job {
+                self.pending.push((entry.id, job));
+            }
+        }
     }
     let mut scopes: BTreeMap<String, Scope> = BTreeMap::new();
-    for (
-        (reservation, kind, amount),
-        (_budget, scope_kind, provider),
-        subscription,
-        (job, attempt),
-    ) in &rows
-    {
-        let scope_name = match (subscription, scope_kind.as_str(), provider) {
-            (Some(subscription), _, _) => subscription.clone(),
-            (None, "api", Some(provider)) => provider.clone(),
+    // 每個預留編號只連接一筆訂閱。編號若有重複，沿用原本的純量子查詢
+    // 取第一筆，避免直接 JOIN 重複計算 budget 金額。
+    // SQLite 的欄位型別錯誤會包含投影名稱，別名須保留原查詢的文字。
+    let mut statement = connection.prepare(
+        "WITH subscriptions AS (
+            SELECT ledger_reservation_id, subscription, count(*) AS entries
+            FROM subscription_reservations GROUP BY ledger_reservation_id
+         )
+         SELECT l.reservation_id, l.kind, l.amount, l.budget_id, b.scope, b.provider,
+                CASE WHEN s.entries > 1 THEN (
+                    SELECT r.subscription FROM subscription_reservations r
+                    WHERE r.ledger_reservation_id = l.reservation_id
+                ) ELSE s.subscription END
+                    AS [(SELECT s.subscription FROM subscription_reservations s WHERE s.ledger_reservation_id = l.reservation_id)],
+                l.job_id, l.attempt
+         FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id
+         LEFT JOIN subscriptions s ON s.ledger_reservation_id=l.reservation_id
+         UNION ALL
+         SELECT h.reservation_id, h.kind, h.amount, h.budget_id, b.scope, b.provider, NULL, NULL, NULL
+         FROM budget_holds h JOIN budgets b ON b.budget_id = h.budget_id
+         ORDER BY 1",
+    )?;
+    let mut rows = statement.query_map([], |row| {
+        let reservation = row.get::<_, String>(0)?;
+        let kind = row.get::<_, String>(1)?;
+        let amount = row.get::<_, i64>(2)?;
+        let _budget = super::text_column(row, 3)?;
+        let scope = super::text_column(row, 4)?;
+        let provider = row.get::<_, Option<String>>(5)?;
+        let subscription = row.get::<_, Option<String>>(6)?;
+        let job = row.get::<_, Option<String>>(7)?;
+        let attempt = row.get::<_, Option<u32>>(8)?;
+        let name = match (subscription, scope.as_ref(), provider) {
+            (Some(subscription), _, _) => subscription,
+            (None, "api", Some(provider)) => provider,
             _ => "claim".to_owned(),
         };
-        let amount = unsigned(*amount, "ledger amount")?;
-        let scope = scopes.entry(scope_name).or_default();
-        let entry = scope.reservations.entry(reservation.clone()).or_default();
-        if let (Some(job), Some(attempt)) = (job, attempt) {
-            entry.3 = Some(JobRef {
-                job: JobId::from(job.clone()),
-                attempt: *attempt,
+        Ok((reservation, kind, amount, name, job.zip(attempt)))
+    })?;
+    while let Some(row) = rows.next() {
+        let (reservation, kind, amount, name, job) = row?;
+        let amount = match unsigned(amount, "ledger amount") {
+            Ok(amount) => amount,
+            Err(error) => {
+                // 過去先讀完所有列才檢查金額，後續 SQLite 欄位錯誤仍須優先回報。
+                for later in rows {
+                    later?;
+                }
+                return Err(error);
+            }
+        };
+        let scope = scopes.entry(name).or_default();
+        if scope
+            .current
+            .as_ref()
+            .is_some_and(|entry| entry.id != reservation)
+        {
+            scope.finish_reservation();
+        }
+        let entry = scope.current.get_or_insert_with(|| Reservation {
+            id: reservation,
+            ..Reservation::default()
+        });
+        if let Some((job, attempt)) = job {
+            entry.job = Some(JobRef {
+                job: JobId::from(job),
+                attempt,
             });
         }
         match kind.as_str() {
@@ -2215,65 +2384,53 @@ pub fn load_reservation_audit(
             "settle" | "hold_settle" => {
                 scope.settled = scope.settled.saturating_add(amount);
                 if kind == "settle" {
-                    entry.0 += 1;
+                    entry.settles += 1;
                 }
             }
             "release" | "hold_release" => {
                 scope.released = scope.released.saturating_add(amount);
-                entry.1 = true;
+                entry.released = true;
             }
             _ => {}
         }
         if kind == "hold" {
-            entry.2 = true;
+            entry.hold = true;
         }
     }
-    for scope in scopes.values_mut() {
-        let holds: Vec<String> = scope
-            .reservations
-            .iter()
-            .filter(|(id, (_, released, is_hold, _))| {
-                *is_hold && !*released && id.starts_with(HOLD_RESERVATION_PREFIX)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        scope.open_holds.extend(holds);
-    }
+    drop(rows);
+    drop(statement);
     let over_limit = budgets_over_limit(connection)?;
     let limit = min_authorized_concurrency(connection)?;
     let slots_peak = slots_peak(connection, now_unix)?;
     let mut views = Vec::new();
-    for (name, scope) in scopes {
-        let mut double_settled = Vec::new();
+    for (name, mut scope) in scopes {
+        scope.finish_reservation();
+        // 沿用 Rust 字串順序，包含非 UTF-8 編碼的 SQLite 資料庫。
+        scope.double_settled.sort_unstable();
+        scope.open_holds.sort_unstable();
+        scope.pending.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut orphans = Vec::new();
         let mut stale = Vec::new();
-        for (reservation, (settles, released, is_hold, job)) in &scope.reservations {
-            if *settles > 1 {
-                double_settled.push(reservation.clone());
-            }
-            if !*is_hold && !*released {
-                if let Some(job) = job {
-                    let terminal: bool = connection
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM job_results WHERE job_id = ?1 AND attempt = ?2)
-                               OR EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2 AND state = 'terminal')",
-                            params![job.job.as_ref(), job.attempt],
-                            |row| row.get(0),
-                        )?;
-                    if terminal {
-                        orphans.push(reservation.clone());
-                    }
-                }
+        for (reservation, job) in scope.pending {
+            let terminal: bool = connection
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM job_results WHERE job_id=?1 AND attempt=?2)
+                             OR EXISTS(SELECT 1 FROM jobs
+                                       WHERE job_id=?1 AND attempt=?2 AND state='terminal')",
+                )?
+                .query_row(params![job.job.as_ref(), job.attempt], |row| row.get(0))?;
+            if terminal {
+                orphans.push(reservation);
             }
         }
         for hold in &scope.open_holds {
             let child = ClaimId::from(hold.trim_start_matches(HOLD_RESERVATION_PREFIX).to_owned());
             let closed_at: Option<i64> = connection
-                .query_row(
-                    "SELECT closure_unix FROM claims WHERE claim_id = ?1 AND closure_kind IS NOT NULL",
-                    [child.as_ref()],
-                    |row| row.get(0),
-                )
+                .prepare_cached(
+                    "SELECT closure_unix FROM claims
+                     WHERE claim_id=?1 AND closure_kind IS NOT NULL",
+                )?
+                .query_row([child.as_ref()], |row| row.get(0))
                 .optional()?
                 .flatten();
             let Some(closed_at) = closed_at else { continue };
@@ -2293,10 +2450,10 @@ pub fn load_reservation_audit(
                 .reserved
                 .saturating_sub(scope.settled)
                 .saturating_sub(scope.released),
-            double_settled,
+            double_settled: scope.double_settled,
             orphan_reservations: orphans,
             budgets_over_limit: over_limit.clone(),
-            open_holds: scope.open_holds.into_iter().collect(),
+            open_holds: scope.open_holds,
             stale_holds: stale,
             slots_peak,
             limit,
@@ -2338,8 +2495,9 @@ fn budgets_over_limit(connection: &Connection) -> Result<Vec<BudgetId>, StoreErr
     drop(statement);
     let mut over = Vec::new();
     for (budget, limit) in budgets {
+        // 固定使用同一份明細，讓 SQLite 為對帳用的預留編號建立暫時索引。
         let committed: i64 = connection.query_row(
-            "WITH entries AS (
+            "WITH entries AS MATERIALIZED (
                SELECT reservation_id, kind, amount, seq FROM budget_ledger WHERE budget_id = ?1
                UNION ALL SELECT reservation_id, kind, amount, seq FROM budget_holds WHERE budget_id = ?1)
              SELECT coalesce((SELECT sum(amount) FROM entries WHERE kind IN ('settle','hold_settle')), 0)
@@ -2374,61 +2532,53 @@ fn min_authorized_concurrency(connection: &Connection) -> Result<u32, StoreError
 
 /// 期間內同時 launched 未 terminal 的 job 數峰值。
 fn slots_peak(connection: &Connection, now_unix: u64) -> Result<u32, StoreError> {
-    let intervals = job_intervals(connection, now_unix)?;
-    let mut events = Vec::new();
-    for (_, _, start, end) in &intervals {
-        events.push((*start, 1_i64));
-        events.push((*end, -1_i64));
-    }
-    events.sort_by_key(|(time, delta)| (*time, *delta));
-    let (mut current, mut peak) = (0_i64, 0_i64);
-    for (_, delta) in events {
-        current += delta;
-        peak = peak.max(current);
-    }
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    // 開始時間遞增。同一秒先移除結束的 job，零長度區間不占名額。
+    let mut ends = BinaryHeap::new();
+    let mut peak = 0;
+    visit_job_intervals(connection, now_unix, |_, _, _, start, end| {
+        if start == end {
+            return;
+        }
+        while ends.peek().is_some_and(|&Reverse(time)| time <= start) {
+            ends.pop();
+        }
+        ends.push(Reverse(end));
+        peak = peak.max(ends.len());
+    })?;
     Ok(u32::try_from(peak).unwrap_or(u32::MAX))
 }
 
-/// 每個 launched job 的 (根 claim, job, launched_unix, terminal_unix 或 now)。
-#[allow(clippy::type_complexity)]
-fn job_intervals(
+/// 依 launched_unix 走訪每個已啟動的 job。只計算並行上限時仍檢查所有欄位。
+fn visit_job_intervals(
     connection: &Connection,
     now_unix: u64,
-) -> Result<Vec<(ClaimId, JobRef, u64, u64)>, StoreError> {
+    mut visit: impl FnMut(&str, &str, u32, u64, u64),
+) -> Result<(), StoreError> {
     let mut statement = connection.prepare(
         "SELECT c.root_claim_id, j.job_id, j.attempt, j.launched_unix, k.terminal_unix
          FROM jobs j JOIN claims c ON c.claim_id = j.claim_id
          LEFT JOIN job_result_clock k ON k.job_id = j.job_id AND k.attempt = j.attempt
          WHERE j.launched_unix IS NOT NULL ORDER BY j.launched_unix, j.job_id, j.attempt",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, u32>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, Option<i64>>(4)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (root, job, attempt, launched, terminal) = row?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let root = super::text_column(row, 0)?;
+        let job = super::text_column(row, 1)?;
+        let attempt = row.get::<_, u32>(2)?;
+        let launched = row.get::<_, i64>(3)?;
+        let terminal = row.get::<_, Option<i64>>(4)?;
         let start = unsigned(launched, "launched_unix")?;
         let end = terminal
             .map(|value| unsigned(value, "terminal_unix"))
             .transpose()?
             .unwrap_or(now_unix)
             .max(start);
-        Ok((
-            ClaimId::from(root),
-            JobRef {
-                job: JobId::from(job),
-                attempt,
-            },
-            start,
-            end,
-        ))
-    })
-    .collect()
+        visit(&root, &job, attempt, start, end);
+    }
+    Ok(())
 }
 
 /// §8.4：同 repo ≥ `parallel_min_active_claims` 張根 claim 同時有 active job、持續 ≥ `parallel_window_secs`；
@@ -2458,26 +2608,41 @@ fn parallel_windows(
     now_unix: u64,
     current_only: bool,
 ) -> Result<Vec<ParallelWindowView>, StoreError> {
-    let intervals = job_intervals(connection, now_unix)?;
+    let mut intervals = Vec::new();
+    visit_job_intervals(connection, now_unix, |root, job, attempt, start, end| {
+        intervals.push((
+            ClaimId::from(root),
+            JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            start,
+            end,
+        ));
+    })?;
     let mut by_repo: BTreeMap<String, RepoClaimJobs> = BTreeMap::new();
+    let mut belongs = if current_only && !intervals.is_empty() {
+        Some(connection.prepare(
+            "SELECT EXISTS(SELECT 1 FROM authorization a JOIN claim_clock k USING(claim_id)
+             JOIN measurement_freezes f ON f.freeze_digest=?2
+             WHERE a.claim_id=?1 AND a.version=(SELECT MIN(version) FROM authorization WHERE claim_id=a.claim_id)
+               AND json_extract(a.content_json,'$.measurement_freeze')=f.freeze_digest
+               AND k.submitted_unix >= f.installed_unix AND ?3 >= f.installed_unix)",
+        )?)
+    } else {
+        None
+    };
+    let freeze_digest = freeze.freeze_digest.to_string();
+    let mut repo_for_root = connection.prepare("SELECT repo FROM claims WHERE claim_id = ?1")?;
     for (root, job, start, end) in intervals {
-        if current_only {
-            let belongs: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM authorization a JOIN claim_clock k USING(claim_id)
-                 JOIN measurement_freezes f ON f.freeze_digest=?2
-                 WHERE a.claim_id=?1 AND a.version=(SELECT MIN(version) FROM authorization WHERE claim_id=a.claim_id)
-                   AND json_extract(a.content_json,'$.measurement_freeze')=f.freeze_digest
-                   AND k.submitted_unix >= f.installed_unix AND ?3 >= f.installed_unix)",
-                params![root.as_ref(), freeze.freeze_digest.to_string(), start], |r| r.get(0))?;
-            if !belongs {
+        if let Some(statement) = &mut belongs {
+            if !statement.query_row(params![root.as_ref(), freeze_digest, start], |row| {
+                row.get::<_, bool>(0)
+            })? {
                 continue;
             }
         }
-        let repo: String = connection.query_row(
-            "SELECT repo FROM claims WHERE claim_id = ?1",
-            [root.as_ref()],
-            |row| row.get(0),
-        )?;
+        let repo: String = repo_for_root.query_row([root.as_ref()], |row| row.get(0))?;
         by_repo
             .entry(repo)
             .or_default()
@@ -2485,8 +2650,11 @@ fn parallel_windows(
             .or_default()
             .push((start, end, job));
     }
-    let probes = load_isolation_probes(connection)?;
-    let digests = load_worktree_digests(connection, None)?;
+    // 依 job 穩定排序，保留同一 attempt 內的紀錄順序及 checkpoint 取捨。
+    let mut probes = load_isolation_probes(connection)?;
+    probes.sort_by(|a, b| a.job.cmp(&b.job));
+    let mut digests = load_worktree_digests(connection, None)?;
+    digests.sort_by(|a, b| a.job.cmp(&b.job));
     // R22：依 job／attempt 的實際登記判定，不依 stage 猜測。保留已刪除的
     // worktree 關聯，清理不能讓歷史視窗免除摘要檢查。
     let mut statement = connection.prepare("SELECT job_id, attempt FROM worktrees")?;
@@ -2502,47 +2670,46 @@ fn parallel_windows(
     let tolerance = freeze.parallel_gap_tolerance_secs;
     let mut windows = Vec::new();
     for (repo, claims) in by_repo {
-        // 每張根 claim 合併成 active 區段（空檔容忍）。
-        let mut segments: Vec<(ClaimId, u64, u64)> = Vec::new();
-        for (claim, mut jobs) in claims.clone() {
-            jobs.sort_by_key(|(start, end, _)| (*start, *end));
+        // visit_job_intervals 已按 launch 時間排序，同起點的 job 必然合併。
+        let mut events = Vec::new();
+        for (claim, jobs) in &claims {
+            let mut segment = |from, to| {
+                events.push((from, 1_i64, claim));
+                events.push((to, -1, claim));
+            };
             let mut current: Option<(u64, u64)> = None;
-            for (start, end, _) in jobs {
+            for &(start, end, _) in jobs {
                 current = match current {
                     Some((from, to)) if start <= to => Some((from, to.max(end))),
                     Some((from, to))
                         if start - to <= tolerance
-                            && !awaiting_between(connection, &claim, to, start)? =>
+                            && !awaiting_between(connection, claim, to, start)? =>
                     {
-                        Some((from, to.max(end)))
+                        Some((from, end))
                     }
                     Some((from, to)) => {
-                        segments.push((claim.clone(), from, to));
+                        segment(from, to);
                         Some((start, end))
                     }
                     None => Some((start, end)),
                 };
             }
             if let Some((from, to)) = current {
-                segments.push((claim.clone(), from, to));
+                segment(from, to);
             }
         }
-        // 掃描線：計數 ≥ min 的連續時段。
-        let mut events: Vec<(u64, i64, ClaimId)> = Vec::new();
-        for (claim, from, to) in &segments {
-            events.push((*from, 1, claim.clone()));
-            events.push((*to, -1, claim.clone()));
-        }
-        events.sort_by_key(|(time, delta, claim)| (*time, *delta, claim.clone()));
+        // 同秒先結束再開始，全部處理完才判定該秒是否達標。
+        events.sort_unstable();
         let min_active = i64::from(freeze.parallel_min_active_claims);
-        let mut active: BTreeMap<ClaimId, i64> = BTreeMap::new();
+        let mut active: BTreeMap<&ClaimId, i64> = BTreeMap::new();
         let mut open: Option<(u64, BTreeSet<ClaimId>, u32)> = None;
         let mut index = 0;
         while index < events.len() {
             let time = events[index].0;
+            let first = index;
             while index < events.len() && events[index].0 == time {
-                let (_, delta, claim) = &events[index];
-                let entry = active.entry(claim.clone()).or_default();
+                let (_, delta, claim) = events[index];
+                let entry = active.entry(claim).or_default();
                 *entry += delta;
                 if *entry <= 0 {
                     active.remove(claim);
@@ -2551,15 +2718,18 @@ fn parallel_windows(
             }
             let count = i64::try_from(active.len()).unwrap_or(i64::MAX);
             if count >= min_active {
-                let members: BTreeSet<ClaimId> = active.keys().cloned().collect();
                 let size = u32::try_from(count).unwrap_or(u32::MAX);
-                open = Some(match open.take() {
-                    Some((start, mut set, min)) => {
-                        set.extend(members);
-                        (start, set, min.min(size))
+                if let Some((_, members, min)) = &mut open {
+                    // 開窗時已納入全部 active，之後只需納入新開始的區段。
+                    for &(_, delta, claim) in &events[first..index] {
+                        if delta > 0 {
+                            members.insert(claim.clone());
+                        }
                     }
-                    None => (time, members, size),
-                });
+                    *min = (*min).min(size);
+                } else {
+                    open = Some((time, active.keys().copied().cloned().collect(), size));
+                }
             } else if let Some((start, set, min)) = open.take() {
                 if time.saturating_sub(start) >= freeze.parallel_window_secs {
                     windows.push(window_view(
@@ -2703,6 +2873,12 @@ impl WindowIncidents {
     }
 }
 
+fn job_records<'a, T>(records: &'a [T], job: &JobRef, key: impl Fn(&T) -> &JobRef) -> &'a [T] {
+    let from = records.partition_point(|record| key(record) < job);
+    let tail = &records[from..];
+    &tail[..tail.partition_point(|record| key(record) == job)]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn window_view(
     repo: &str,
@@ -2739,10 +2915,11 @@ fn window_view(
                     _ => None,
                 });
             }
+            let job_probes = job_records(probes, job, |probe| &probe.job);
             let probe = |checkpoint| {
-                probes
+                job_probes
                     .iter()
-                    .find(|probe| &probe.job == job && probe.checkpoint == checkpoint)
+                    .find(|probe| probe.checkpoint == checkpoint)
             };
             let verdict = thala_domain::trial::isolation_verdict(
                 probe(JobCheckpointKind::BeforeAgent),
@@ -2753,13 +2930,9 @@ fn window_view(
                 violations = violations.saturating_add(1);
             }
             if worktree_jobs.contains(job) {
-                let job_digests: Vec<WorktreeDigestRecord> = digests
-                    .iter()
-                    .filter(|digest| &digest.job == job)
-                    .cloned()
-                    .collect();
-                if !thala_domain::intervention::worktree_digest_verdict(&job_digests).is_empty()
-                    || job_digests.is_empty()
+                let job_digests = job_records(digests, job, |digest| &digest.job);
+                if job_digests.is_empty()
+                    || !thala_domain::intervention::worktree_digest_verdict(job_digests).is_empty()
                 {
                     violations = violations.saturating_add(1);
                 }
@@ -2895,12 +3068,16 @@ fn load_queue_telemetry_with_scope(
 /// §10.4 第 4～5 點：每個 (claim, stage) 第一份被接受的 reviewer evidence（`accepted_seq` 最小者），
 /// 依 builder agent＋model 彙總；Missing 只計入 `missing`，不計入 `score_sums`。
 pub fn load_model_evidence(connection: &Connection) -> Result<Vec<ModelEvidenceView>, StoreError> {
+    // 從有審查記錄的 evidence 開始，避免掃過無關的 gate。每組僅求一次最早序號，
+    // 保留同序號的所有 evidence，claim 仍依原欄位配對。
     let mut statement = connection.prepare(
         "SELECT q.evidence_id, e.verdict FROM review_quality q JOIN evidence e ON e.evidence_id = q.evidence_id
-         WHERE e.accepted = 1 AND e.accepted_seq = (
-           SELECT min(f.accepted_seq) FROM evidence f JOIN review_quality g ON g.evidence_id = f.evidence_id
-           WHERE f.claim_id = q.claim_id AND g.stage_id = q.stage_id AND f.accepted = 1
-             AND f.producer_kind = 'reviewer')
+         WHERE e.accepted = 1 AND (e.accepted_seq, q.claim_id, q.stage_id) IN (
+           SELECT min(f.accepted_seq), f.claim_id, g.stage_id
+           FROM review_quality g CROSS JOIN evidence f ON g.evidence_id = f.evidence_id
+           WHERE f.accepted = 1 AND f.producer_kind = 'reviewer'
+           GROUP BY f.claim_id, g.stage_id
+         )
          ORDER BY q.evidence_id",
     )?;
     let firsts: BTreeMap<String, String> = statement
@@ -2910,12 +3087,12 @@ pub fn load_model_evidence(connection: &Connection) -> Result<Vec<ModelEvidenceV
         .collect::<Result<_, _>>()?;
     drop(statement);
     let mut by_builder: BTreeMap<(String, String), ModelEvidenceView> = BTreeMap::new();
-    for record in load_review_quality(connection)? {
+    visit_review_quality(connection, |record| {
         let Some(verdict) = firsts.get(record.evidence.as_ref()) else {
-            continue;
+            return;
         };
-        let Some(builder) = record.builder.clone() else {
-            continue;
+        let Some(builder) = record.builder else {
+            return;
         };
         let view = by_builder
             .entry((builder.harness.clone(), builder.model.clone()))
@@ -2940,7 +3117,7 @@ pub fn load_model_evidence(connection: &Connection) -> Result<Vec<ModelEvidenceV
             }
             QualityCaptureKind::Missing { .. } => view.missing += 1,
         }
-    }
+    })?;
     Ok(by_builder.into_values().collect())
 }
 
@@ -2955,6 +3132,89 @@ pub(crate) fn follow_up_registered(
         params![repo, issue],
         |row| row.get(0),
     )?)
+}
+
+#[cfg(test)]
+#[test]
+fn trial_tags_keep_json_errors_and_missing_values() {
+    use thala_domain::trial::ProviderKind;
+
+    assert_eq!(
+        untag::<ProviderKind>("open_ai".into()).unwrap(),
+        ProviderKind::OpenAi
+    );
+    assert_eq!(
+        untag::<Digest>("a5".repeat(32)).unwrap(),
+        Digest([0xa5; 32])
+    );
+    for text in ["", "null", "OpenAi", "a5", "錯誤"] {
+        assert!(matches!(
+            untag::<ProviderKind>(text.into()),
+            Err(StoreError::Json(_))
+        ));
+        assert!(matches!(
+            untag::<Digest>(text.into()),
+            Err(StoreError::Json(_))
+        ));
+    }
+    let fields = |value: Option<&str>| {
+        let mut row: [Option<String>; 12] = Default::default();
+        row[0] = Some("i".into());
+        row[2] = value.map(String::from);
+        row
+    };
+    assert!(matches!(
+        decode_intervention(fields(Some("")), (0, 0, 0)),
+        Err(StoreError::Json(_))
+    ));
+    assert!(matches!(
+        decode_intervention(fields(None), (0, 0, 0)),
+        Err(StoreError::InvalidData(reason)) if reason == "介入列缺 taxonomy_revision"
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn subtree_budgets_keep_claim_order_and_validate_api_before_ledger() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE claims(claim_id TEXT PRIMARY KEY, parent_claim_id TEXT, closure_kind TEXT);
+         CREATE TABLE budgets(budget_id TEXT PRIMARY KEY, scope, claim_id, preparation_id, round_no, provider, limit_units);
+         CREATE TABLE budget_ledger(entry_id, budget_id, reservation_id, kind, amount, job_id, attempt, settlement_key, seq);
+         WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i<512)
+         INSERT INTO claims SELECT printf('c%03d',i), CASE WHEN i>0 THEN 'c000' END, NULL FROM ids;
+         INSERT INTO budgets SELECT printf('b%03d',513-rowid), 'claim', claim_id,NULL,NULL,NULL,5 FROM claims;
+         INSERT INTO budgets VALUES ('r','round','c000',NULL,2,NULL,4),
+             ('api','api',NULL,NULL,NULL,'p',12), ('other','claim','else',NULL,NULL,NULL,50);
+         INSERT INTO budget_ledger SELECT 'b-'||budget_id,budget_id,'x','reserve',1,NULL,NULL,NULL,1 FROM budgets;
+         INSERT INTO budget_ledger VALUES ('a','b512','y','reserve',2,NULL,NULL,NULL,1),
+              ('z','b512','y','reserve',1,NULL,NULL,NULL,0);"
+    ).unwrap();
+    let claims = subtree_claims(&db, &ClaimId::from("c000")).unwrap();
+    let read = || subtree_budgets_and_ledger(&db, &claims);
+    let (budgets, ledger) = read().unwrap();
+    let mut expected: Vec<_> = (0..=512).rev().map(|i| format!("b{i:03}")).collect();
+    expected.insert(1, "r".into());
+    assert!(budgets.iter().map(|b| b.id.as_ref()).eq(&expected));
+    assert_eq!(ledger[0].id.as_ref(), "z");
+    assert_eq!(ledger[1].id.as_ref(), "a");
+    assert!(ledger[2..].iter().map(|l| l.budget.as_ref()).eq(&expected));
+
+    // 同時有壞掉的 API budget 和帳本時，讀完 budget 以前不可先回報帳本的錯誤。
+    db.execute_batch(
+        "UPDATE budgets SET provider=NULL WHERE scope='api';
+         UPDATE budget_ledger SET amount=-1 WHERE budget_id IN ('b512','b000');
+         UPDATE budget_ledger SET amount=-2 WHERE budget_id='b000';",
+    )
+    .unwrap();
+    assert!(
+        matches!(read(), Err(StoreError::InvalidData(message)) if message.contains("api provider"))
+    );
+    db.execute("UPDATE budgets SET provider='p' WHERE scope='api'", [])
+        .unwrap();
+    assert!(
+        matches!(read(), Err(StoreError::InvalidData(message)) if message=="ledger amount 為負值：-1")
+    );
 }
 
 #[cfg(test)]

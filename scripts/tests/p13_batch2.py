@@ -1,4 +1,5 @@
 """P13 host regressions; shell functions only, no Docker client or credentials."""
+import hashlib
 import json
 import os
 import subprocess
@@ -348,6 +349,78 @@ thala_ctl_m5_pair_run --issue 1 --harness claude --model claude-haiku-5-5 --revi
     def test_formal_finalize_handles_special_evidence_directory_names(self):
         # 逗號、&、空白、方括號、反斜線都是合法目錄名；打包不得以檔名組 sed 樣式。
         self.wrapper(evidence_subdir='docs/m5,exit&v8 [x]\\y')
+
+    def test_host_audit_manifest_streams_and_rejects_a_late_difference(self):
+        import runpy
+        import tracemalloc
+        verify = runpy.run_path(str(CTL / 'm5-finalize.py'))['verify']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = root / '紀錄'
+            raw = bytes(range(256)) * 16384 + b'last'
+            evidence.write_bytes(raw)
+            (root / 'empty').touch()
+            (root / 'alias').symlink_to(evidence)
+            (root / '.git').mkdir()
+            (root / '.git' / 'config').write_text('test')
+            (root / 'manifest.json').write_text(json.dumps({
+                '紀錄': hashlib.sha256(raw).hexdigest(), 'empty': hashlib.sha256(b'').hexdigest()
+            }))
+            tracemalloc.start()
+            try:
+                verify(root)
+                self.assertLess(tracemalloc.get_traced_memory()[1], len(raw))
+            finally:
+                tracemalloc.stop()
+            with evidence.open('r+b') as stream:
+                stream.seek(-1, os.SEEK_END)
+                stream.write(b'!')
+            with self.assertRaisesRegex(ValueError, 'manifest readback mismatch'):
+                verify(root)
+
+    def append_audit(self, root):
+        return subprocess.run(['bash', '-c', r"""
+set -eu
+source "$1"
+thala_ctl_ops_receipt_or_defer() { printf '%s %s\n' "$1" "$2"; }
+thala_ctl_is_direct() { return 1; }
+thala_ctl_ops_hook advance-target
+""", 'test', str(CTL / 'ops-log.sh')], env=dict(os.environ, THALA_HOST_ROOT=str(root)),
+                              capture_output=True, timeout=10)
+
+    def test_host_audit_blank_lines_and_universal_newlines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'audit' / 'ops.jsonl'
+            path.parent.mkdir()
+            last = {'op_id': '4102444800000-7', 'at_unix_ms': 4102444800000, 'hash': '1' * 64}
+            for newline in (b'\n', b'\r', b'\r\n'):
+                prefix = (b'{}\n' * 20000 + ('\u3000' + json.dumps(last) + '\x1e').encode() + newline
+                          + ' \t\u3000'.encode() + newline)
+                path.write_bytes(prefix)
+                result = self.append_audit(tmp)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                raw = path.read_bytes()
+                self.assertTrue(raw.startswith(prefix))
+                record = json.loads(raw[len(prefix):])
+                self.assertEqual(record['op_id'], '4102444800000-8')
+                self.assertEqual(record['prev_hash'], last['hash'])
+                self.assertEqual(result.stdout.decode(), f"{record['op_id']} {record['hash']}\n")
+            path.write_bytes(b' \t')
+            self.assertEqual(self.append_audit(tmp).returncode, 0)
+            self.assertEqual(json.loads(path.read_bytes())['prev_hash'], '0' * 64)
+
+    def test_host_audit_invalid_input_never_appends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'audit' / 'ops.jsonl'
+            path.parent.mkdir()
+            for raw, error in ((b'{"hash":"x"}\n  ', '檔尾缺少換行'),
+                               (b'{"hash":"x"}\n{}\n\n', '最後一行無法解析'),
+                               (b'\xff\n' + b'{"hash":"x"}\n' * 20000, 'UnicodeDecodeError')):
+                path.write_bytes(raw)
+                result = self.append_audit(tmp)
+                self.assertEqual(result.returncode, 4)
+                self.assertIn(error.encode(), result.stderr)
+                self.assertEqual(path.read_bytes(), raw)
 
     def test_ops_parser_preserves_control_flags(self):
         for flag in ('--evidence-draft', '--ops-stdin', '--force', '--accept-loss', '--reopen'):

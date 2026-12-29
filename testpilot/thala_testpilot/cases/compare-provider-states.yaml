@@ -1,0 +1,19 @@
+id: compare-provider-states
+name: 核對五種 provider 限流時間、暫停判斷輸入、附錄計數與損壞資料
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - provider-deadlines
+  - states
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 4096
+    samples: 70
+    workloads: 5
+    errors: 1904

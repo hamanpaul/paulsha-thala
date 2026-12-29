@@ -1,0 +1,22 @@
+id: compare-loader
+name: 比較預設連結、LLD 及 LLD 加上 RELR 的載入需求、大小與執行成本
+tools:
+- cc
+- size
+- readelf
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - profiles
+  - lld
+  - relr
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    profiles: 3
+    files: 21
+    samples: 36

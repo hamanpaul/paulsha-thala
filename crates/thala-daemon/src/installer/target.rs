@@ -78,60 +78,39 @@ impl CtlTarget {
             .take()
             .ok_or_else(|| InstallerError::Adapter("thala-ctl stderr 不可用".into()))?;
 
-        let stdout_reader = std::thread::spawn(move || {
+        let (pending, done) = std::sync::mpsc::channel();
+        let stdout_reader = crate::platform::pipe_reader(pending.clone(), move || {
             let mut buf = Vec::new();
             let mut s = stdout;
             let _ = s.read_to_end(&mut buf);
             buf
         });
-        let stderr_reader = std::thread::spawn(move || {
+        let stderr_reader = crate::platform::pipe_reader(pending, move || {
             let mut buf = Vec::new();
             let mut s = stderr;
             let _ = s.read_to_end(&mut buf);
             buf
         });
 
-        let deadline = std::time::Instant::now() + timeout;
-        let mut child_status = None;
-        loop {
-            if child_status.is_none() {
-                if let Some(status) = child
-                    .try_wait()
-                    .map_err(|error| InstallerError::Adapter(format!("thala-ctl：{error}")))?
-                {
-                    child_status = Some(status);
-                }
-            }
-
-            if let Some(status) = child_status {
-                if stdout_reader.is_finished() && stderr_reader.is_finished() {
-                    let stdout = stdout_reader
-                        .join()
-                        .map_err(|_| InstallerError::Adapter("stdout 讀取失敗".into()))?;
-                    let stderr = stderr_reader
-                        .join()
-                        .map_err(|_| InstallerError::Adapter("stderr 讀取失敗".into()))?;
-                    return Ok(std::process::Output {
-                        status,
-                        stdout,
-                        stderr,
-                    });
-                }
-            }
-
-            if std::time::Instant::now() >= deadline {
-                if child_status.is_none() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                reap_descendants(&child);
-                drop(stdout_reader);
-                drop(stderr_reader);
-                return Err(InstallerError::Adapter("thala-ctl 查詢逾時".into()));
-            }
-
-            std::thread::sleep(Duration::from_millis(10).min(timeout));
-        }
+        let status = crate::platform::wait_for_output(
+            &mut child,
+            timeout,
+            Duration::from_millis(10).min(timeout),
+            done,
+        )
+        .map_err(|error| InstallerError::Adapter(format!("thala-ctl：{error}")))?
+        .ok_or_else(|| InstallerError::Adapter("thala-ctl 查詢逾時".into()))?;
+        let stdout = stdout_reader
+            .join()
+            .map_err(|_| InstallerError::Adapter("stdout 讀取失敗".into()))?;
+        let stderr = stderr_reader
+            .join()
+            .map_err(|_| InstallerError::Adapter("stderr 讀取失敗".into()))?;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
     fn help(&self, args: &[&str]) -> Result<String, InstallerError> {
         let output = self.spawn(args)?;
@@ -357,34 +336,6 @@ impl InstallTargetPort for CtlTarget {
     fn enable_intake(&self) -> Result<(), InstallerError> {
         self.command(&["exec", "intake", "open"])?;
         Ok(())
-    }
-}
-
-fn reap_descendants(child: &std::process::Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-s", "KILL", "--", &format!("-{pid}")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .or_else(|_| {
-                std::process::Command::new("kill")
-                    .args(["-s", "KILL", "--", &format!("-{pid}")])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-            });
-    }
-    #[cfg(windows)]
-    {
-        let pid = child.id();
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
     }
 }
 

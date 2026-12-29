@@ -756,16 +756,30 @@ fn two_stage_derivation_with(
     cool_claude: bool,
     claude_row_retry_after: Option<u64>,
 ) -> (thala_domain::facts::ClaimFacts, Derivation) {
+    let root = tempfile::tempdir().unwrap();
+    let (connection, config, _, _) = crate::harvest::harvest_fixture(root.path());
+    two_stage_derivation_in(
+        &connection, config, case, models, owner_disabled_copilot, cool_claude, claude_row_retry_after,
+    )
+}
+
+fn two_stage_derivation_in(
+    connection: &Connection,
+    mut config: DaemonConfig,
+    case: &str,
+    models: &[AgentModel],
+    owner_disabled_copilot: bool,
+    cool_claude: bool,
+    claude_row_retry_after: Option<u64>,
+) -> (thala_domain::facts::ClaimFacts, Derivation) {
     use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
     use thala_testkit::builders::ClaimFactsBuilder;
-    let root = tempfile::tempdir().unwrap();
-    let (connection, mut config, _budget, _facts) = crate::harvest::harvest_fixture(root.path());
     config.worktree_capacity = 32;
     config.api_profiles[0].endpoint = thala_domain::agent::ApiEndpointKind::Anthropic;
     config.api_profiles[0].models = vec!["claude-haiku-5-5".into()];
     if cool_claude {
         thala_store::write::record_provider_throttle(
-            &connection,
+            connection,
             &thala_domain::trial::ProviderThrottleRecord {
                 id: String::new(),
                 provider: thala_domain::trial::ProviderKind::Anthropic,
@@ -847,7 +861,7 @@ fn two_stage_derivation_with(
     }
     let before = facts.clone();
     let mut git = GitCli::open(&config.repo_dir).unwrap();
-    let derivation = derive_core_step_for_tick(&connection, &facts, &mut git, &config, 2_050)
+    let derivation = derive_core_step_for_tick(connection, &facts, &mut git, &config, 2_050)
         .unwrap();
     // The derivation works on a copy: the caller's facts are untouched.
     assert_eq!(
@@ -999,4 +1013,42 @@ fn m5_thr1_cooling_claude_row_retry_after_waits_with_max_when_no_alternative() {
         "{:?}",
         step.actions()
     );
+}
+
+#[test]
+fn m5_thr1_unrelated_cooldown_preserves_actions_and_selection_traces() {
+    let models = [tt_model("codex", "gpt-6-luna")];
+    // 共用同一個提交，確保兩次推導只有冷卻狀態不同，跨秒也能比對完整的 current_tip。
+    let root = tempfile::tempdir().unwrap();
+    let (connection, config, _, _) = crate::harvest::harvest_fixture(root.path());
+    let derive = |cool| {
+        two_stage_derivation_in(
+            &connection, config.clone(), "tt-unrelated", &models, false, cool, None,
+        )
+    };
+    let (_, baseline) = derive(false);
+    let (_, other) = derive(true);
+    assert_eq!(other, baseline);
+}
+
+#[test]
+fn m5_thr1_pi_and_subscription_cooling_share_provider_and_wait() {
+    let models = [
+        tt_model("claude", "claude-haiku-5-5"),
+        tt_model("pi", "claude-haiku-5-5"),
+    ];
+    let (_, derivation) = two_stage_derivation_with("tt-mixed", &models, false, true, Some(95));
+    let Derivation::Continue(step) = derivation else {
+        panic!("冷卻中應等待");
+    };
+    assert!(waits_for_retry_after(&step), "{:?}", step.actions());
+    assert!(no_block_or_ask(&step));
+    assert!(!step.selection_traces.is_empty());
+    for trace in step.selection_traces.values() {
+        for model in &models {
+            assert!(trace.excluded.iter().any(|(excluded, reason)| {
+                excluded == model && reason == "provider 限流退避或冷卻至 2120"
+            }), "{:?}", trace.excluded);
+        }
+    }
 }

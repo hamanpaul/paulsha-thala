@@ -664,6 +664,11 @@ try:
     runtime = json.loads(pathlib.Path("/state/core-runtime.json").read_text())
 except (OSError, ValueError):
     runtime = {}
+# fork 到 exec 之間，子程序仍帶有 daemon 的命令列。就緒後只認登記的 PID。
+try:
+    daemon_pid = json.loads(pathlib.Path("/state/daemon-ready.json").read_text())["daemon_pid"]
+except (OSError, ValueError, KeyError, TypeError):
+    daemon_pid = None
 for entry in pathlib.Path("/proc").iterdir():
     if not entry.name.isdigit(): continue
     try:
@@ -676,7 +681,9 @@ for entry in pathlib.Path("/proc").iterdir():
     except (OSError, StopIteration, ValueError, IndexError):
         continue
     if comm == "thala-init": items["init"] = (int(entry.name), ppid)
-    if cmd.split(b"\0", 1)[0] == b"/opt/thala/bin/thala-daemon": items["daemon"] = (int(entry.name), ppid)
+    if (cmd.split(b"\0", 1)[0] == b"/opt/thala/bin/thala-daemon"
+            and (daemon_pid is None or int(entry.name) == daemon_pid)):
+        items["daemon"] = (int(entry.name), ppid)
     # Only the Core that owns core.lock publishes this identity. Ignore transient
     # docker exec --build-info/--init probes and accept the installed release path.
     if (int(entry.name) == runtime.get("pid") and start_time == runtime.get("process_start_time")
@@ -889,6 +896,13 @@ import time
 
 mode = sys.argv[1]
 record_path = pathlib.Path('/claim/c8c3-process.json')
+# 容器啟動時已消耗的 PID 數量不固定。先回收短命子程序，
+# 讓新舊容器從相同位置分配真正的測試程序，仍由外層比對 PID 與啟動時間。
+for _ in range(15):
+    child = os.posix_spawn('/bin/sleep', ['sleep', '0'], {})
+    os.waitpid(child, 0)
+    if child >= 15:
+        break
 if mode == 'new':
     time.sleep(0.05)
 pid = os.fork()

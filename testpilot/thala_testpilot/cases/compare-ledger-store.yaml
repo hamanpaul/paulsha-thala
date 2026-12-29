@@ -1,0 +1,16 @@
+id: compare-ledger-store
+name: 在 SQLite 比對帳本載入、取代與啟動，含損壞資料及 120 萬列
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - ledger-store
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    workloads: 12
+    samples: 132
+    checks: 39

@@ -1,0 +1,17 @@
+id: compare-sqlite-counters
+name: 比較 SQLite 全域記憶體統計對單執行緒與並行測試的影響
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - sqlite-counters
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    profiles: 2
+    samples: 24
+    skipped: 0
+  at_least:
+    tests: 118

@@ -1,44 +1,61 @@
 //! R44: plan review derives entirely from collected planner results and evidence.
 //! No mutable workflow position or additional persistence format.
 use super::*;
-use crate::job::Job;
+use crate::job::{Job, JobResult};
 
-pub fn planner_outputs(facts: &ClaimFacts) -> Vec<(Plan, &Job, Seq)> {
+fn planner_output<'a>(
+    facts: &'a ClaimFacts,
+) -> impl FnMut(&JobResult) -> Option<(Plan, &'a Job, Seq)> {
+    let mut find_job = job_lookup(&facts.jobs, facts.pending_results.len());
+    move |result| {
+        let JobOutcome::Completed { payload } = &result.outcome else {
+            return None;
+        };
+        let job = find_job(&result.binding.job)?;
+        if job.persona != Persona::Planner
+            || !matches!(job.state, JobState::Terminal { collected: true })
+            || !matches!(
+                crate::agent::harvest_acceptance(job, result),
+                crate::job::ResultAcceptance::Applied
+            )
+        {
+            return None;
+        }
+        let plan = Plan::deserialize(payload).ok()?;
+        (plan.claim == facts.claim.id && plan.claim == job.claim).then_some((
+            plan,
+            job,
+            result.result_seq,
+        ))
+    }
+}
+
+fn outputs(facts: &ClaimFacts) -> impl Iterator<Item = (Plan, &Job, Seq)> {
     facts
         .pending_results
         .iter()
-        .filter_map(|result| {
-            let job = facts
-                .jobs
-                .iter()
-                .find(|job| job.r#ref == result.binding.job)?;
-            if job.persona != Persona::Planner
-                || !matches!(job.state, JobState::Terminal { collected: true })
-                || !matches!(
-                    crate::agent::harvest_acceptance(job, result),
-                    crate::job::ResultAcceptance::Applied
-                )
-            {
-                return None;
-            }
-            let JobOutcome::Completed { payload } = &result.outcome else {
-                return None;
-            };
-            let plan: Plan = serde_json::from_value(payload.clone()).ok()?;
-            (plan.claim == facts.claim.id && plan.claim == job.claim).then_some((
-                plan,
-                job,
-                result.result_seq,
-            ))
-        })
-        .collect()
+        .filter_map(planner_output(facts))
+}
+
+pub fn planner_outputs(facts: &ClaimFacts) -> Vec<(Plan, &Job, Seq)> {
+    outputs(facts).collect()
 }
 
 pub fn latest_output(facts: &ClaimFacts) -> Option<(Plan, &Job)> {
-    planner_outputs(facts)
-        .into_iter()
-        .max_by_key(|(_, job, seq)| (*seq, job.r#ref.clone()))
-        .map(|(plan, job, _)| (plan, job))
+    let mut read = planner_output(facts);
+    let mut latest: Option<(Plan, &Job, Seq)> = None;
+    // 同鍵取最後一筆。只有已通過綁定及 plan 驗證的輸出，才可以排除較舊的結果。
+    for result in facts.pending_results.iter().rev() {
+        if latest.as_ref().is_some_and(|(_, job, seq)| {
+            (*seq, &job.r#ref) >= (result.result_seq, &result.binding.job)
+        }) {
+            continue;
+        }
+        if let Some(output) = read(result) {
+            latest = Some(output);
+        }
+    }
+    latest.map(|(plan, job, _)| (plan, job))
 }
 
 pub fn subject(plan: &Plan) -> EvidenceSubject {
@@ -117,9 +134,15 @@ fn seed(plan: &Plan) -> BTreeMap<String, Digest> {
     )])
 }
 
+const REVIEW_STAGE_PREFIX: &str = "plan-review-";
+
+fn review_stage_id(plan: &Plan) -> StageId {
+    StageId::from(format!("{REVIEW_STAGE_PREFIX}{}", Digest::of(plan)))
+}
+
 pub fn review_stage(plan: &Plan) -> Stage {
     Stage {
-        id: StageId::from(format!("plan-review-{}", Digest::of(plan))),
+        id: review_stage_id(plan),
         persona: Persona::Reviewer,
         inputs: vec![StageInput::Spec],
         outputs: vec![StageOutput::Review],
@@ -129,19 +152,24 @@ pub fn review_stage(plan: &Plan) -> Stage {
 }
 
 pub fn plan_for_stage<'a>(facts: &'a ClaimFacts, id: &StageId) -> Option<(Plan, &'a Job)> {
-    planner_outputs(facts)
-        .into_iter()
-        .find(|(plan, _, _)| review_stage(plan).id == *id)
+    if !id.as_ref().starts_with(REVIEW_STAGE_PREFIX) {
+        return None;
+    }
+    outputs(facts)
+        .find(|(plan, _, _)| review_stage_id(plan) == *id)
         .map(|(plan, job, _)| (plan, job))
 }
 
 pub fn plan_for_job(facts: &ClaimFacts, job: &Job) -> Option<Plan> {
+    if job.persona != Persona::Reviewer
+        || job.input.candidate_input.is_some()
+        || job.input.ship_candidate_input.is_some()
+    {
+        return None;
+    }
     let (plan, _) = plan_for_stage(facts, &job.stage)?;
-    (job.persona == Persona::Reviewer
-        && job.stage_contract_digest == review_stage(&plan).contract_digest()
-        && job.input.seed_inputs == seed(&plan)
-        && job.input.candidate_input.is_none()
-        && job.input.ship_candidate_input.is_none())
+    (job.stage_contract_digest == review_stage(&plan).contract_digest()
+        && job.input.seed_inputs == seed(&plan))
     .then_some(plan)
 }
 
@@ -161,17 +189,27 @@ pub fn independent(facts: &ClaimFacts, planner: &AgentModel, reviewer: &AgentMod
 }
 
 pub fn latest_review<'a>(facts: &'a ClaimFacts, plan: &Plan) -> Option<&'a Evidence> {
-    let planner = planner_outputs(facts)
-        .into_iter()
+    if facts.evidence.is_empty() {
+        return None;
+    }
+    let planner = outputs(facts)
         .find(|(output, _, _)| output == plan)
         .map(|(_, job, _)| job);
+    review_for_planner(facts, plan, planner)
+}
+
+fn review_for_planner<'a>(
+    facts: &'a ClaimFacts,
+    plan: &Plan,
+    planner: Option<&Job>,
+) -> Option<&'a Evidence> {
     facts
         .evidence
         .iter()
         .filter(|e| {
             e.accepted
                 && e.claim == plan.claim
-                && e.subject == subject(plan)
+                && matches!(&e.subject, EvidenceSubject::Plan { plan: id, revision } if id == &plan.id && *revision == plan.revision)
                 && matches!(e.producer, EvidenceProducer::Reviewer { .. })
                 && e.provenance.persona == Persona::Reviewer
                 && planner.map_or(true, |planner| {
@@ -222,16 +260,21 @@ pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<V
 }
 
 fn repair(facts: &ClaimFacts, reconciled: &Reconciled, planner: &Job) -> Vec<Producer> {
-    let failures = planner_outputs(facts)
+    let outputs = planner_outputs(facts);
+    let failures = outputs
         .iter()
-        .filter(|(output, job, _)| {
-            job.stage == planner.stage
-                && (latest_review(facts, output)
-                    .is_some_and(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }))
-                    || sizing_child_gap(facts, output)
-                        == Some(SizingChildGapKind::PlanOmitsReference))
+        .filter(|(_, job, _)| job.stage == planner.stage)
+        .filter(|(output, _, _)| {
+            // 與 latest_review 相同，獨立性以最先交付相同 plan 的 job 判定，包含其他 stage。
+            let first = outputs
+                .iter()
+                .find(|(plan, _, _)| plan == output)
+                .map(|(_, job, _)| *job);
+            review_for_planner(facts, output, first)
+                .is_some_and(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }))
+                || sizing_child_gap(facts, output) == Some(SizingChildGapKind::PlanOmitsReference)
         })
-        .map(|(_, job, _)| job.r#ref.clone())
+        .map(|(_, job, _)| &job.r#ref)
         .collect::<BTreeSet<_>>()
         .len();
     let retries = reconciled
@@ -244,12 +287,7 @@ fn repair(facts: &ClaimFacts, reconciled: &Reconciled, planner: &Job) -> Vec<Pro
             BlockedReason::RetryExhausted(planner.stage.clone()),
         ))];
     }
-    let reason = if reconciled.running_current.iter().any(|r| {
-        facts
-            .jobs
-            .iter()
-            .any(|j| j.r#ref == *r && j.stage == planner.stage)
-    }) {
+    let reason = if stage_running_current(facts, reconciled, &planner.stage) {
         ProduceReason::AlreadyRunning
     } else {
         ProduceReason::SemanticRepair {
@@ -278,4 +316,97 @@ pub(super) fn stage_definition(facts: &ClaimFacts, id: &StageId) -> Option<Stage
                 .and_then(|plan| plan.stages.iter().find(|stage| &stage.id == id))
                 .cloned()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::JobId;
+    use crate::job::{JobResult, JobResultBinding, RuntimeEnvelope};
+
+    #[test]
+    fn latest_valid_plan_preserves_ties_and_first_planner_independence() {
+        let mut facts: ClaimFacts = serde_json::from_value(
+            serde_json::to_value(thala_testkit::builders::ClaimFactsBuilder::scenario_a()).unwrap(),
+        )
+        .unwrap();
+        let plan = facts.plan.as_ref().unwrap().clone();
+        let mut first = facts.jobs[0].clone();
+        first.persona = Persona::Planner;
+        first.r#ref.job = JobId::from("a");
+        first.last_runtime_envelope = Some(RuntimeEnvelope {
+            runtime_instance_id: "runtime".into(),
+            pid: 1,
+            process_start_time: 1,
+            process_group_id: 1,
+            nonce: "nonce".into(),
+        });
+        let mut last = first.clone();
+        last.r#ref.job = JobId::from("b");
+        last.agent_model.model = "second".into();
+        last.stage = StageId::from("another-stage");
+        let result = |job: &Job, plan: &Plan| JobResult {
+            binding: JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: "runtime".into(),
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: job.input.expected_build,
+            },
+            result_seq: Seq(3),
+            outcome: JobOutcome::Completed {
+                payload: serde_json::to_value(plan).unwrap(),
+            },
+            terminal_exit: Some(0),
+            used_skills: Vec::new(),
+        };
+        let mut duplicate = last.clone();
+        duplicate.current = false;
+        facts.jobs = vec![first.clone(), last.clone(), duplicate];
+        let mut newer = plan.clone();
+        newer.revision += 1;
+        let mut invalid = result(&last, &newer);
+        invalid.binding.runtime_instance_id.clear();
+        invalid.result_seq = Seq(4);
+        facts.pending_results = vec![
+            result(&last, &plan),
+            result(&last, &newer),
+            result(&first, &plan),
+            invalid,
+        ];
+        // 同序號時先比較 job，同一 job 的同一次嘗試取輸入中的最後一筆。無效結果不能遮住有效結果。
+        assert_eq!(latest_output(&facts), Some((newer, &last)));
+        assert_eq!(planner_outputs(&facts).len(), 3);
+
+        facts.pending_results = vec![result(&first, &plan), result(&last, &plan)];
+        facts.authorization.retry_limit = 1;
+        facts.latest_authorization = None;
+        let mut review = facts.evidence[0].clone();
+        review.accepted = true;
+        review.subject = subject(&plan);
+        review.producer = EvidenceProducer::Reviewer { round: 1 };
+        review.provenance.persona = Persona::Reviewer;
+        review.provenance.agent_model = first.agent_model.clone();
+        review.verdict = EvidenceVerdict::Fail {
+            findings: Vec::new(),
+        };
+        facts.evidence = vec![review];
+        // 同一份 plan 在不同 stage 出現，仍以最早交付的 planner 檢查審查獨立性。
+        assert_eq!(
+            plan_for_stage(&facts, &review_stage(&plan).id),
+            Some((plan.clone(), &first))
+        );
+        assert!(latest_review(&facts, &plan).is_none());
+        let repair_step = |facts: &ClaimFacts| repair(facts, &reconcile_from_facts(facts), &last);
+        assert!(matches!(&repair_step(&facts)[..], [Producer::Stage { .. }]));
+        facts.pending_results.reverse();
+        assert_eq!(latest_review(&facts, &plan), facts.evidence.first());
+        assert_eq!(
+            repair_step(&facts),
+            vec![Producer::Ask(Question::ResolveBlocked(
+                BlockedReason::RetryExhausted(last.stage.clone())
+            ))]
+        );
+    }
 }

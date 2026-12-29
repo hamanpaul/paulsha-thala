@@ -125,6 +125,38 @@ fn first_accepted_gate_and_review_per_stage_use_sequence_and_ship_source() {
 }
 
 #[test]
+fn only_the_first_accepted_review_per_stage_decodes_findings() {
+    let conn = common::seeded();
+    conn.execute_batch(
+        "UPDATE jobs SET state='launched' WHERE job_id='job-1';
+         INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,acceptance,terminal_exit)
+           VALUES('job-1',1,6,'{}','completed','applied',0);
+         UPDATE candidates SET accepted_seq=7,accepted_job_id='job-1',accepted_attempt=1,
+           acceptance_json='{}' WHERE candidate_id='cand-1';",
+    )
+    .unwrap();
+    let review = |id: &str, findings: &str| {
+        conn.execute(
+            "INSERT INTO evidence(
+                evidence_id,claim_id,subject_kind,subject_id,producer_kind,review_round,
+                origin_job_id,origin_attempt,criteria_json,required_surfaces_json,verdict,
+                findings_json,provenance_json,accepted,created_seq,accepted_seq
+             ) VALUES(?1,'claim-1','candidate','cand-1','reviewer',1,'job-1',1,
+                      '[]','{}','fail',?2,'{}',1,9,10)",
+            [id, findings],
+        )
+        .unwrap();
+    };
+    // 同序號以 evidence_id 決定第一筆，與插入順序無關。
+    review("review-c", "[");
+    review("review-b", "[{},{}]");
+    let summary = thala_store::facts::load_model_performance(&conn).unwrap();
+    assert_eq!(summary.models[0].review_findings.numerator, 2);
+    review("review-a", "[");
+    assert!(thala_store::facts::load_model_performance(&conn).is_err());
+}
+
+#[test]
 fn roles_count_results_outputs_and_missing_separately() {
     let conn = common::seeded();
     conn.execute_batch(r#"

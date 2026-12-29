@@ -1,0 +1,20 @@
+id: compare-job-results
+name: 核對逐筆讀取的 job result、欄位型別、錯誤順序和記憶體
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - job-results
+  - job_results
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 1470
+    samples: 24
+    workloads: 3
+  at_least:
+    errors: 1

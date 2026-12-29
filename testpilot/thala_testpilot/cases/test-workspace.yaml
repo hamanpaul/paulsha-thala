@@ -1,0 +1,17 @@
+id: test-workspace
+name: Cargo 原始全套測試
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1

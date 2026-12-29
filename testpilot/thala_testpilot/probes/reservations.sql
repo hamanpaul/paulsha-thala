@@ -1,0 +1,13 @@
+CREATE TABLE budgets(budget_id TEXT PRIMARY KEY,scope TEXT,provider TEXT,limit_units INTEGER);
+CREATE TABLE budget_ledger(entry_id TEXT PRIMARY KEY,budget_id TEXT NOT NULL,reservation_id TEXT NOT NULL,kind TEXT NOT NULL,amount INTEGER NOT NULL,job_id TEXT,attempt INTEGER,seq INTEGER NOT NULL);
+CREATE INDEX budget_ledger_reservation ON budget_ledger(reservation_id,seq);
+CREATE TABLE budget_holds(budget_id TEXT,reservation_id TEXT,kind TEXT,amount INTEGER,seq INTEGER,UNIQUE(reservation_id,kind));
+CREATE INDEX budget_holds_budget ON budget_holds(budget_id,seq);
+CREATE TABLE subscription_reservations(job_id TEXT,attempt INTEGER,subscription TEXT NOT NULL,ledger_reservation_id TEXT NOT NULL,released_seq INTEGER,PRIMARY KEY(job_id,attempt));
+CREATE INDEX subscription_reservations_active ON subscription_reservations(subscription) WHERE released_seq IS NULL;
+CREATE TABLE claims(claim_id TEXT PRIMARY KEY,root_claim_id TEXT,closure_kind TEXT,closure_unix INTEGER);
+CREATE TABLE authorization(claim_id TEXT,version INTEGER,content_json TEXT,PRIMARY KEY(claim_id,version));
+CREATE TABLE jobs(job_id TEXT,attempt INTEGER,state TEXT,claim_id TEXT,launched_unix INTEGER,PRIMARY KEY(job_id,attempt));
+CREATE TABLE job_results(job_id TEXT,attempt INTEGER,PRIMARY KEY(job_id,attempt));
+CREATE TABLE job_result_clock(job_id TEXT,attempt INTEGER,terminal_unix INTEGER,PRIMARY KEY(job_id,attempt));
+INSERT INTO claims VALUES('c','c',NULL,NULL);

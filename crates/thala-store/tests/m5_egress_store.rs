@@ -10,7 +10,7 @@ use thala_domain::agent::HarnessKind;
 use thala_domain::ids::{JobId, Seq};
 use thala_domain::job::JobRef;
 use thala_domain::trial::{EgressResolutionRecord, EgressVerdict, EgressVerdictRecord};
-use thala_store::facts::{load_egress_resolutions, load_egress_verdicts};
+use thala_store::facts::{load_egress_resolutions, load_egress_verdicts, visit_egress_verdicts};
 use thala_store::write::{record_egress_resolution, record_egress_verdicts};
 
 fn job() -> JobRef {
@@ -170,4 +170,81 @@ fn egress_verdicts_reject_half_job_reference() {
         )
         .unwrap_err();
     assert!(error.to_string().contains("CHECK"), "{error}");
+}
+
+#[test]
+fn egress_verdict_batch_preserves_error_order_and_rolls_back_every_row() {
+    use thala_store::connection::StoreError;
+    let conn = common::seeded();
+    let next = || -> i64 {
+        conn.query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let before = next();
+    let good = verdict("first", Some(job()), EgressVerdict::Clean);
+    let mut invalid = verdict("second", None, EgressVerdict::NoHostEvidence);
+    invalid.recorded_unix = u64::MAX;
+    assert!(matches!(
+        record_egress_verdicts(&conn, &[good.clone(), invalid.clone()]),
+        Err(StoreError::InvalidData(message)) if message.contains("recorded_unix")
+    ));
+    assert!(load_egress_verdicts(&conn, None).unwrap().is_empty());
+    assert_eq!(witness(&conn, "egress_verdicts"), (0, None));
+    assert_eq!(next(), before);
+
+    // 暫存表遮蔽主表，讓準備 SQL 必定失敗。第一列的參數錯誤優先，第二列則不應提早檢查。
+    conn.execute_batch("CREATE TEMP TABLE egress_verdicts(unexpected INTEGER)")
+        .unwrap();
+    assert!(matches!(
+        record_egress_verdicts(&conn, std::slice::from_ref(&invalid)),
+        Err(StoreError::InvalidData(message)) if message.contains("recorded_unix")
+    ));
+    assert!(matches!(
+        record_egress_verdicts(&conn, &[good.clone(), invalid]),
+        Err(StoreError::Sqlite(_))
+    ));
+    assert_eq!(next(), before);
+    conn.execute_batch("DROP TABLE temp.egress_verdicts")
+        .unwrap();
+
+    let second = verdict("second", None, EgressVerdict::NoHostEvidence);
+    assert_eq!(record_egress_verdicts(&conn, &[good, second]).unwrap(), 2);
+    let rows = load_egress_verdicts(&conn, None).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].recorded_seq, rows[1].recorded_seq);
+    assert_eq!(witness(&conn, "egress_verdicts"), (2, None));
+    assert_eq!(next(), before + 1);
+}
+
+#[test]
+fn visiting_egress_verdicts_checks_late_rows_and_filters_sessions_in_write_order() {
+    let conn = common::seeded();
+    let records = [
+        verdict("s1", Some(job()), EgressVerdict::NoSamples),
+        verdict("s2", None, EgressVerdict::Clean),
+        verdict("s1", None, EgressVerdict::NoHostEvidence),
+    ];
+    record_egress_verdicts(&conn, &records).unwrap();
+    let all = load_egress_verdicts(&conn, None).unwrap();
+    conn.execute_batch(
+        r#"INSERT INTO egress_verdicts(session,egress_suspect,verdict_json,recorded_unix,recorded_seq)
+           VALUES ('s2',0,'"invalid"',-1,0), ('s2',0,'"clean"',-1,0)"#,
+    ).unwrap();
+    let mut selected = Vec::new();
+    visit_egress_verdicts(&conn, Some("s1"), |row| selected.push(row)).unwrap();
+    assert_eq!(selected, [all[0].clone(), all[2].clone()]);
+    let mut seen = Vec::new();
+    assert!(matches!(
+        visit_egress_verdicts(&conn, None, |row| seen.push(row)),
+        Err(thala_store::connection::StoreError::Json(_))
+    ));
+    assert_eq!(seen, all);
+    assert!(matches!(
+        load_egress_verdicts(&conn, None),
+        Err(thala_store::connection::StoreError::Json(_))
+    ));
 }

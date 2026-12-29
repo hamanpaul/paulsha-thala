@@ -296,11 +296,8 @@ fn drain_status(connection: &rusqlite::Connection) -> Result<DrainStatus, CliErr
             |row| row.get(0),
         )
         .map_err(|_| CliError::Store)?;
-    let gates = thala_store::facts::load_dispatch_gates(connection)
-        .map_err(|_| CliError::Store)?
-        .into_iter()
-        .filter(|gate| gate.closed_seq.is_none())
-        .collect();
+    let gates =
+        thala_store::facts::load_open_dispatch_gates(connection).map_err(|_| CliError::Store)?;
     Ok(DrainStatus {
         active_jobs: u64::try_from(active_jobs).map_err(|_| CliError::Store)?,
         pending_git_operations: u64::try_from(pending_git_operations)
@@ -396,7 +393,7 @@ mod tests {
     fn drain_open_reports_its_sequence() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
-        let db = open_path(&path).unwrap();
+        let db = crate::migrated_store::open(&path);
         let config = test_config(dir.path(), &path);
         let args = DrainArgs {
             reason: None,
@@ -571,7 +568,7 @@ mod tests {
     }
 
     fn seed_database(path: &Path) -> String {
-        let connection = open_path(path).expect("open fixture database");
+        let connection = crate::migrated_store::open(path);
         let facts = ClaimFactsBuilder::development_m3().build();
         write_claim_facts_fixture(&connection, &facts).expect("write claim fixture");
         facts.claim.id.to_string()

@@ -1,6 +1,49 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+/// 同一測試行程的兩個 CLI 案例共用候選執行檔。只跑 --lib 時 Cargo 不會預建它，
+/// 路徑以本次建置回報為準，避免自訂 target-dir 時讀到別次建置的舊檔。
+#[cfg(feature = "test-support")]
+pub(super) fn installer_binary() -> &'static Path {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+    static BINARY: OnceLock<PathBuf> = OnceLock::new();
+    BINARY.get_or_init(|| {
+        let output = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--offline",
+                "--profile",
+                "test",
+                "-p",
+                "thala-daemon",
+                "--features",
+                "test-support",
+                "--bin",
+                "thala-installer",
+                "--message-format=json-render-diagnostics",
+            ])
+            .stderr(Stdio::inherit())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                let message: serde_json::Value = serde_json::from_str(line).unwrap();
+                if message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] == "thala-installer"
+                {
+                    return message["executable"].as_str().map(PathBuf::from);
+                }
+                None
+            })
+            .expect("Cargo 未回報 thala-installer 的路徑")
+    })
+}
+
 pub(super) fn write_executable_without_write_fd(path: &Path, content: &str) {
     let status = std::process::Command::new("/bin/sh")
         .args([

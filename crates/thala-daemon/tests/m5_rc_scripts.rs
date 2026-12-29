@@ -647,6 +647,7 @@ fn run_m5_with_env(args: &[&str], envs: &[(String, String)]) -> Output {
 fn m5_wp18_e2e_regressions_all_green() {
     let output = Command::new("python3")
         .arg("-I")
+        .arg(repo_root().join("scripts/run_regressions.py"))
         .arg(repo_root().join("docker/tests/m5_rc_regressions.py"))
         .output()
         .expect("run offline regressions with python3 -I");

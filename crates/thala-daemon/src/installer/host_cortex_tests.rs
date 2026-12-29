@@ -507,6 +507,7 @@ fn cortex_dispatch_rejects_wrong_state_and_missing_signoffs_before_port_calls() 
 #[test]
 #[cfg(unix)]
 fn cortex_recover_retains_disable_journal_from_injected_ports() {
+    let _windows = super::tests::RestartWindows::expect(1);
     use super::cortex::CortexLegacy;
     use super::cortex_disable_exec::{
         HostCopyRecord, HostOpsPort, HostProcessRecord, HostUnitRecord,
@@ -728,6 +729,7 @@ fn cortex_recover_retains_disable_journal_from_injected_ports() {
 #[test]
 #[cfg(unix)]
 fn cortex_injected_ports_complete_formal_replacement() {
+    let _windows = super::tests::RestartWindows::expect(1);
     use super::cortex::CortexLegacy;
     use super::cortex_disable_exec::{
         HostCopyRecord, HostOpsPort, HostProcessRecord, HostUnitRecord,

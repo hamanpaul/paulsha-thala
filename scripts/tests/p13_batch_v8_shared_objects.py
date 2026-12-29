@@ -57,7 +57,9 @@ class NormalizeSharedObjects(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b'x')
             path.chmod(bits)
-        (self.objects / 'info').chmod(0o750)
+        # 只有 info 需要修正，其他目錄的初始權限與呼叫端的 umask 無關。
+        for name in ('', 'pack', 'info', 'ab'):
+            (self.objects / name).chmod(0o750 if name == 'info' else 0o755)
         return files
 
     def test_restores_modes_under_the_configured_repository(self):

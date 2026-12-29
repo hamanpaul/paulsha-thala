@@ -12,6 +12,12 @@ use std::time::Duration;
 
 use super::server::{self, MonitorConnection, ServeLimits};
 
+#[cfg(target_os = "linux")]
+use rustix::event::PollFlags;
+
+#[cfg(target_os = "linux")]
+use crate::platform::unix::wait_io;
+
 pub(crate) fn connect(endpoint: &str) -> io::Result<UnixStream> {
     let stream = UnixStream::connect(endpoint)?;
     stream.set_nonblocking(true)?;
@@ -263,6 +269,9 @@ fn serve_listener(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                #[cfg(target_os = "linux")]
+                wait_io(&listener, PollFlags::IN, Duration::from_millis(10));
+                #[cfg(not(target_os = "linux"))]
                 thread::sleep(Duration::from_millis(10));
             }
             Err(error) => break Err(error),
@@ -348,6 +357,16 @@ fn reap_finished_workers(workers: &mut Vec<thread::JoinHandle<()>>) {
 }
 
 impl MonitorConnection for UnixStream {
+    #[cfg(target_os = "linux")]
+    fn wait_readable(&self, timeout: Duration) {
+        wait_io(self, PollFlags::IN, timeout);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_writable(&self, timeout: Duration) {
+        wait_io(self, PollFlags::OUT, timeout);
+    }
+
     fn peer_is_open(&mut self) -> io::Result<bool> {
         self.set_read_timeout(Some(Duration::from_millis(20)))?;
         let mut byte = [0_u8; 1];

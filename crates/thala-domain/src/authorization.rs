@@ -12,11 +12,19 @@ pub struct AgentModel {
 }
 
 impl AgentModel {
+    const LOCAL_HARNESS: &'static str = "local";
+    const GATE_MODEL: &'static str = "gate";
+
+    /// 比對保留的 local gate 識別，不為每次比較另建兩個字串。
+    pub fn is_local_gate(&self) -> bool {
+        self.harness == Self::LOCAL_HARNESS && self.model == Self::GATE_MODEL
+    }
+
     /// Reserved identity for local gate stages, which do not invoke a harness.
     pub fn local_gate() -> Self {
         Self {
-            harness: "local".into(),
-            model: "gate".into(),
+            harness: Self::LOCAL_HARNESS.into(),
+            model: Self::GATE_MODEL.into(),
         }
     }
 }
@@ -139,6 +147,18 @@ mod tests {
         AgentModel {
             harness: harness.to_owned(),
             model: model.to_owned(),
+        }
+    }
+
+    #[test]
+    fn local_gate_checks_the_entire_reserved_pair() {
+        let gate = AgentModel::local_gate();
+        assert_eq!(gate, model("local", "gate"));
+        for harness in ["", "local", "Local", "local ", "local\0", "其他"] {
+            for name in ["", "gate", "Gate", "gate ", "gate\0", "其他"] {
+                let candidate = model(harness, name);
+                assert_eq!(candidate.is_local_gate(), candidate == gate);
+            }
         }
     }
 

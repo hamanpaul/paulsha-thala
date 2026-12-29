@@ -1,0 +1,17 @@
+id: test-agent-unpin
+name: 命令列工具版本設定回歸
+tools:
+- python3
+steps:
+- id: run
+  command:
+  - regressions
+  - docker/tests/test_agent_cli_unpin.py
+  - -v
+  timeout: 1800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    python_tests: 3

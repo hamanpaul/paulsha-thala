@@ -33,7 +33,7 @@ use thala_domain::trial::ProviderKind;
 use thala_domain::trial::{
     EnvelopeLimitKind, HarnessEnvelopeRecord, IsolationProbeRecord, TrialEnvelopeRecord,
 };
-use thala_store::connection::{open_in_memory, Connection};
+use thala_store::connection::{open_fixture_in_memory, Connection};
 use thala_store::facts;
 use thala_store::write::{
     self, begin_launch, dispatch_job, harvest_job_result_with_usage, launch_job, DispatchOutcome,
@@ -342,7 +342,7 @@ fn domain_sites_with_profiles(
 fn s12a_looser_claim_cannot_exceed_stricter_active_claim_limit() {
     // store 半邊（domain 半邊在 measurement.rs；設定 3 的那一維在 daemon 的 WP7 測試模組）：
     // A 授權全域 2、B 授權 5。A 運行中 B 派第 3 個 job → 不派；A 不再 active 後 B 可再派。
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let (a, a_budget) = install(&conn, "lim7-a", 2, 5);
     let (b, b_budget) = install(&conn, "lim7-b", 5, 5);
     let a1 = record(&a, &a_budget, "1");
@@ -377,7 +377,7 @@ fn s12a_three_sites_agree_store_domain_next_step() {
         (2, 1, 5, 5), // B 自己的上限 1：三處都不可派
         (2, 9, 9, 9), // 都寬鬆：可派
     ] {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         let (a, a_budget) = install(&conn, "lim2-a", a_global, a_per_sub);
         let (b, b_budget) = install(&conn, "lim2-b", b_global, 9);
         for index in 0..a_jobs {
@@ -418,7 +418,7 @@ fn s12a_three_sites_agree_store_domain_next_step() {
     ];
     let mut provider_outcomes = Vec::new();
     for (model, provider) in scenarios {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         let (active, active_budget) =
             install_with_model(&conn, "lim2-provider-active", 9, 9, Some(&model));
         let (candidate, candidate_budget) =
@@ -554,7 +554,7 @@ fn s12a_three_sites_agree_store_domain_next_step_pi_profiles() {
         model: "claude-haiku-5-5".into(),
     };
     for launched in [0, 1, 2] {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         install_pi_budgets(&conn);
         let (active, budget) = install_with_model(&conn, "pi-active", 9, 9, Some(&vertex));
         let (candidate, candidate_budget) =
@@ -699,7 +699,7 @@ fn s12a_per_provider_limit_counts_pi_profiles_separately_concurrent_dispatch() {
 // Missing target or occupied pi mappings must not silently bypass provider accounting.
 #[test]
 fn s12a_pi_provider_mapping_missing_fails_closed() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     install_pi_budgets(&conn);
     let vertex = AgentModel {
         harness: "pi".into(),
@@ -790,7 +790,7 @@ fn s12a_litellm_store_and_domain_preserve_m4_capacity() {
     profiles.push(profile);
     for configured in [false, true] {
         for launched in [false, true] {
-            let conn = open_in_memory().unwrap();
+            let conn = open_fixture_in_memory().unwrap();
             install_pi_budgets(&conn);
             write::insert_budget(
                 &conn,
@@ -976,7 +976,7 @@ fn s12a_dispatch_order_independent_with_mixed_authorizations() {
     // 變異：派工只看派工那張的授權 → 寬鬆 claim 會超過嚴格者的上限。
     for seed in 1..=32_u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         let mut claims = Vec::new();
         for name in ["lim3-a", "lim3-b", "lim3-c"] {
             let global = 1 + rng.below(4) as u32;
@@ -1064,7 +1064,7 @@ fn s12a_dispatch_order_independent_with_mixed_authorizations() {
 fn s12a_slot_usage_counts_per_provider_by_harness() {
     // codex 的 pending 計入 OpenAi、claude 的 pending 計入 Anthropic；pi 不計入 store 側（daemon 把關）。
     // 用量與全域、逐訂閱計數同一 SQL 謂詞（current Ready 與 launched 未收取）。
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let (codex, codex_budget) = install(&conn, "pp-codex", 9, 9);
     let (claude, claude_budget) = install(&conn, "pp-claude", 9, 9);
     let codex1 = record(&codex, &codex_budget, "1");
@@ -1109,7 +1109,7 @@ fn s12a_slot_usage_counts_per_provider_by_harness() {
 fn s12a_status_shows_concurrency_per_repo() {
     // 同 repo 三張 claim 各有一個 launched builder job，另一 repo 一張：status 逐 repo 顯示 claim 數與 job 數；
     // harvest 收取後歸零（無列）。
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let mut harvests = Vec::new();
     for (name, repo) in [
         ("ps-a1", "repo-a"),
@@ -1402,7 +1402,7 @@ fn window_with(violation: Option<&str>) -> thala_domain::measurement::ParallelWi
 }
 
 fn window_fixture(violation: Option<&str>, stage: &str, with_worktree: bool) -> Connection {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     write::install_measurement_freeze(&conn, &freeze(), 1).unwrap();
     conn.execute_batch(
         "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq) VALUES ('par-spec', 1, '{}', 'd', 1);
@@ -1694,7 +1694,7 @@ fn claim_set(names: &[&str]) -> BTreeSet<thala_domain::ids::ClaimId> {
 /// 反例：開窗前（同秒但 seq 較早）偵測的同 repo 事故、他 repo 的事故都不計入。
 #[test]
 fn m5_iso5_unlaunched_fourth_claim_incident_invalidates_window() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let window: Vec<_> = ["iso5-a", "iso5-b", "iso5-c"]
         .into_iter()
         .map(|name| dispatched(&conn, name, None))
@@ -1743,7 +1743,7 @@ fn m5_iso5_unlaunched_fourth_claim_incident_invalidates_window() {
 /// 開窗 job 本身的事故不論偵測先後都計入。
 #[test]
 fn m5_iso5_window_incident_endpoints_are_seq_ordered() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let window: Vec<_> = ["iso5-e", "iso5-f", "iso5-g"]
         .into_iter()
         .map(|name| dispatched(&conn, name, None))

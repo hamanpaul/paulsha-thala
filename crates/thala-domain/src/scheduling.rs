@@ -231,9 +231,9 @@ impl SchedulingSelectionFacts {
         mut adapter_supported: Vec<AgentModel>,
         mut dispatch_disabled_harnesses: Vec<String>,
     ) -> Self {
-        adapter_supported.sort();
+        adapter_supported.sort_unstable();
         adapter_supported.dedup();
-        dispatch_disabled_harnesses.sort();
+        dispatch_disabled_harnesses.sort_unstable();
         dispatch_disabled_harnesses.dedup();
         Self {
             revision: activation.version.revision,

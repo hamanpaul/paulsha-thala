@@ -1,0 +1,17 @@
+id: measure-git
+name: Git 追蹤 256 MiB 檔案
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - measure
+  - git
+  - '268435456'
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    lines: 3
+    sha256: b1bed608ef3622d30c3e784a7d6c96a621492bac63a34a2ca846a9e7a34a19a8

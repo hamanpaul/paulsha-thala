@@ -1,0 +1,17 @@
+id: compare-provider-throttle
+name: 供應商限流、成功事件與冷卻邊界
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - daemon-pair
+  - provider_throttle
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 65536
+    workloads: 5

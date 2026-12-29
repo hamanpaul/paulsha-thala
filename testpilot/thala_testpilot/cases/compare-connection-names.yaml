@@ -1,0 +1,17 @@
+id: compare-connection-names
+name: 核對 TCP 及 UDP 連線名稱與證據時窗
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - daemon-pair
+  - connection_names
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 16384
+    workloads: 11

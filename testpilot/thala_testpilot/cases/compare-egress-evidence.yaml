@@ -1,0 +1,24 @@
+id: compare-egress-evidence
+name: 基準對照 512 個 job 的外連證據判定
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - compare
+  - egress
+  - evidence
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    input_sha256: a4d738a4c9a5afa987d815bdc048ae1adfee7ee36d719329e0968f8695982f61
+    stdout_sha256: b8298a9b2b1baa99de54c2372f334afb0409bf9c633dbe89752832ff913b2568
+    stderr_bytes: 0
+    verdicts: 513
+    verdict_sha256: 0702b03b796e592ae98f8abdd2cdbe872f8ec911c1a4ab52ba91348292dbc978
+  at_least:
+    equal_fields: 1
+    elapsed_ns: 1
+    peak_rss_kib: 1

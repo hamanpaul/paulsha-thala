@@ -317,8 +317,7 @@ fn simultaneous_dispatch_reserves_only_once() {
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
-        .unwrap();
+    common::m3::prepare_dispatch_database(&conn, &path);
     let barrier = Arc::new(Barrier::new(2));
     let handles: Vec<_> = (0..2)
         .map(|index| {

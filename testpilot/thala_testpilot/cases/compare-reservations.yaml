@@ -1,0 +1,17 @@
+id: compare-reservations
+name: 比對預留、訂閱、帳本與損壞資料的錯誤次序
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - reservations
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 4096
+    samples: 48
+    workloads: 8

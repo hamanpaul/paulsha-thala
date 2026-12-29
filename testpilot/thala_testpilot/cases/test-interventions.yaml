@@ -1,0 +1,23 @@
+id: test-interventions
+name: 執行介入、witness、稽核與簽收測試
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_interventions_audit
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1

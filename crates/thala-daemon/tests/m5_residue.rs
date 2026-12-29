@@ -9,7 +9,7 @@ use thala_domain::ids::JobId;
 use thala_domain::job::{JobRef, LaunchRecord, TrackedFileBaseline};
 
 fn fixture(root: &Path, nonempty: bool) -> (rusqlite::Connection, DaemonConfig, JobRef) {
-    let connection = thala_store::connection::open_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     connection
         .execute_batch(
             "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)

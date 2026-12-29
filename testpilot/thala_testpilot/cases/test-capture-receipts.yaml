@@ -1,0 +1,19 @@
+id: test-capture-receipts
+name: 核對外連收據、封存前後的錯誤與記憶體上限
+tools:
+- python3
+- bash
+steps:
+- id: run
+  command:
+  - regressions
+  - scripts/tests/p13_batch1.py
+  - -k
+  - capture
+  timeout: 300
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    python_tests: 12

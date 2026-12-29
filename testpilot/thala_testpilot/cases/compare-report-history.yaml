@@ -1,0 +1,16 @@
+id: compare-report-history
+name: 比對報告的歷史外連阻擋與揭露內容及各 job 的隔離證據
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - history
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    samples: 120
+    workloads: 10

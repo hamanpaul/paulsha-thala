@@ -1,0 +1,30 @@
+id: compare-release-native
+name: 基準對照 本機 正式執行檔、ELF 區段與 CLI 邊界
+tools:
+- cargo
+- size
+steps:
+- id: run
+  command:
+  - compare
+  - release
+  - native
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    count: 7
+    commands: 20
+    format_version: 1
+    schema_version: 7
+    daemon_protocol: 1
+    monitor_wire: 3
+    envelope_format: 1
+    terminal_contract: 1
+    stage_contract: 1
+    build_flavor: release
+    cli_sha256: a45197c2d345705e74b7674b0eb3f8459c81b005d69542368ff12052c1c466d0
+  at_least:
+    equal_fields: 1
+    total_bytes: 1
+    text_bytes: 1

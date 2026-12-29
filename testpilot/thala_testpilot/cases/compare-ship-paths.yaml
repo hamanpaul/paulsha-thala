@@ -1,0 +1,18 @@
+id: compare-ship-paths
+name: ship candidate 父節點與六種衝突區段排列的同核比較
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - ship-paths
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    lines: 1537
+    sha256: c6a7593ec19904e7c6be3cec5af5a2412b4ea77773572b7a75c15e6cbd0ccb91
+    samples: 138
+    workloads: 13

@@ -2,6 +2,8 @@
 
 #[cfg(all(unix, feature = "test-support"))]
 mod common;
+#[path = "common/migrated_store.rs"]
+mod migrated_store;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -139,6 +141,40 @@ fn now() -> u64 {
 /// 見 `Fixture::settle_daemon_clock`：可容忍的牆鐘倒退幅度上限（秒）。
 const DAEMON_CLOCK_MARGIN_SECS: u64 = 2;
 
+#[test]
+fn report_store_copies_keep_the_schema_audit_and_independent_writes() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let reference = open_path(&a.path().join("fresh.sqlite")).unwrap();
+    let first = migrated_store::open(&a.path().join("state.sqlite"));
+    let second = migrated_store::open(&b.path().join("state.sqlite"));
+    for key in [
+        "journal_mode",
+        "foreign_keys",
+        "recursive_triggers",
+        "synchronous",
+        "schema_version",
+        "user_version",
+        "busy_timeout",
+    ] {
+        let value = |db: &rusqlite::Connection| {
+            db.pragma_query_value(None, key, |row| row.get::<_, rusqlite::types::Value>(0))
+                .unwrap()
+        };
+        assert_eq!(value(&first), value(&reference), "{key}");
+        assert_eq!(value(&second), value(&reference), "{key}");
+    }
+    let count =
+        |db: &rusqlite::Connection, sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    let audit = "SELECT count(*) FROM mutation_audit WHERE table_name = 'dispatch_gates'";
+    for connection in [&reference, &first] {
+        connection.execute("INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq) VALUES ('report', 'intake_closed', 'installer', 'check', 1)", []).unwrap();
+        assert_eq!(count(connection, audit), 2);
+    }
+    assert_eq!(count(&second, audit), 0);
+    assert_eq!(count(&second, "SELECT count(*) FROM dispatch_gates"), 0);
+}
+
 struct Fixture {
     root: TempDir,
     store: StoreConnectionReceipt,
@@ -173,7 +209,7 @@ impl Fixture {
     /// 安裝前先調整凍結內容（bypass audit 需要真實的 `base_commit`）。
     fn with_freeze(edit: impl FnOnce(&mut MeasurementFreezeRecord)) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let store = open_path(&root.path().join("state.sqlite")).unwrap();
+        let store = migrated_store::open(&root.path().join("state.sqlite"));
         let mut freeze = sample_freeze("owner/repo");
         edit(&mut freeze);
         if freeze.route_version == RouteVersionKind::NoCopilot {
@@ -607,8 +643,7 @@ fn ops_jsonl(entries: &[(&str, &str, Option<&str>)]) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
-#[test]
-fn m5_report_nonempty_gate_scopes_preserve_json_contract_text_and_inspect() {
+fn report_with_gate_scopes() -> (Fixture, CohortReportView) {
     use thala_domain::authorization::AgentModel;
     use thala_domain::ids::{JobId, ReservationId, StageId};
     use thala_domain::job::{
@@ -717,6 +752,12 @@ fn m5_report_nonempty_gate_scopes_preserve_json_contract_text_and_inspect() {
         };
         assert!(results.iter().any(|result| matches!(&result.outcome, JobOutcome::Completed { payload } if payload["gate_scope"] == scope)));
     }
+    (fixture, baseline)
+}
+
+#[test]
+fn m5_report_nonempty_gate_scopes_preserve_json_contract_text_and_inspect() {
+    let (fixture, baseline) = report_with_gate_scopes();
     let text = fixture.output("text", true);
     assert!(text.contains("CargoTest 範圍"));
     assert!(text.contains("scope-selected-package"));
@@ -728,6 +769,50 @@ fn m5_report_nonempty_gate_scopes_preserve_json_contract_text_and_inspect() {
     assert!(value.get("gate_scopes").is_none());
     assert_eq!(value, serde_json::to_value(&report).unwrap());
     assert_eq!(report.denominator, baseline.denominator);
+}
+
+#[test]
+fn m5_report_discards_only_the_affected_claim_on_a_late_result_error() {
+    let (fixture, _) = report_with_gate_scopes();
+    let connection = &fixture.store;
+    let claim = ClaimId::from("report-gate-scope");
+    let mut job = facts::load_jobs(connection, &claim).unwrap().remove(0);
+    let mut result = facts::load_job_results(connection, &claim)
+        .unwrap()
+        .remove(0);
+    let workflow = workflow();
+    let record = fixture.submission("report-earlier", "13", &workflow);
+    fixture.submit(&record, &workflow);
+    job.claim = record.claim;
+    job.r#ref.job = "earlier".into();
+    job.reservation = "earlier".into();
+    write::insert_job(connection, &job).unwrap();
+    result.binding.job = job.r#ref.clone();
+    result.outcome = thala_domain::job::JobOutcome::Completed {
+        payload: serde_json::json!({"gate_scope":"keep-earlier"}),
+    };
+    write::accept_job_result(connection, &job, &result).unwrap();
+
+    // 另一個 attempt 雖有同名 job，不得套用已知 attempt 的 gate 身分。
+    connection.execute_batch(
+        "INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,payload_json,acceptance)
+         SELECT job_id,attempt,result_seq+1000,json_set(binding_json,'$.job.attempt',2),
+                'completed',json_object('gate_scope','wrong-attempt'),'history_only'
+         FROM job_results WHERE job_id='earlier';",
+    ).unwrap();
+    let before = fixture.output("text", true);
+    assert_eq!(before.matches("CargoTest 範圍").count(), 3);
+    assert!(!before.contains("wrong-attempt"));
+
+    // 第二個 claim 先讀到兩筆有效結果，末筆 binding 無法解碼，前兩筆也要撤回。
+    connection.execute_batch(
+        "INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,failure_class,acceptance)
+         VALUES ('scope-fallback',1,99999,'null','failed','auth','history_only');",
+    ).unwrap();
+    let after = fixture.output("text", true);
+    assert_eq!(after.matches("CargoTest 範圍").count(), 1);
+    assert!(after.contains("keep-earlier"));
+    assert!(after.contains("登入失效 無資料"));
 }
 
 /// 報表在同一份唯讀交易、同一個 now 讀入並行視窗、預留對帳與 queue 事實。

@@ -593,6 +593,7 @@ fn target_env(dir: &Path, state: &Path) -> BTreeMap<String, String> {
 
 #[test]
 fn rehearsal_full_success() {
+    let _windows = super::tests::RestartWindows::expect(1);
     use super::{Command as Cmd, InstallerRunRecord, InstallerStepKind};
     use std::os::unix::fs::MetadataExt;
     let dir = tempfile::tempdir().unwrap();
@@ -921,6 +922,7 @@ fn count(calls: &Rc<RefCell<Vec<String>>>, name: &str) -> usize {
 // 續跑依 host.rs 設計建立新 run，以 recovered_from 指回原 run。
 #[test]
 fn rehearsal_step10_fault_then_recover() {
+    let _windows = super::tests::RestartWindows::expect(2);
     use super::InstallerStepKind;
     let r = Rehearsal::new();
     let f = &r.f;
@@ -1222,6 +1224,7 @@ impl Drop for Children {
 
 #[test]
 fn rehearsal_stops_only_marked_process() {
+    let _windows = super::tests::RestartWindows::expect(1);
     use super::InstallerStepKind;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;

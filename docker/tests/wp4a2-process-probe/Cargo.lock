@@ -262,12 +262,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
-name = "hex"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -435,6 +429,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+ "sha2-asm",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -496,7 +500,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "getrandom 0.3.4",
+ "hashbrown",
  "libc",
+ "memchr",
  "rusqlite",
  "rustix",
  "serde",
@@ -514,7 +520,6 @@ dependencies = [
 name = "thala-domain"
 version = "0.1.0"
 dependencies = [
- "hex",
  "serde",
  "serde_json",
  "sha2",
@@ -527,6 +532,7 @@ name = "thala-git"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "sha2",
  "tempfile",
  "thala-domain",
  "thiserror",
@@ -539,7 +545,9 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rusqlite",
+ "serde",
  "serde_json",
+ "sha2",
  "thala-domain",
  "thiserror",
 ]

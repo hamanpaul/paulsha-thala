@@ -141,7 +141,8 @@ impl GitCli {
                 command: self.command_label(&args),
                 stderr: error.to_string(),
             })?;
-        let (output_tx, output_rx) = mpsc::channel();
+        // 讀取端被排程延遲時，最多排隊八段輸出。完整 stdout 與 stderr 仍依序收集。
+        let (output_tx, output_rx) = mpsc::sync_channel(8);
         let cancelled = Arc::new(AtomicBool::new(false));
         let stdout_reader = spawn_output_reader(
             child.stdout.take().ok_or_else(|| GitCliError::Command {
@@ -194,9 +195,12 @@ impl GitCli {
         let mut stdout_finished = false;
         let mut stderr_finished = false;
         let mut read_error = None;
+        let mut pending = None;
+        let mut exit_poll = Duration::from_micros(50);
         loop {
-            loop {
-                match output_rx.try_recv() {
+            // 連續輸出時也要定期檢查期限。
+            for _ in 0..64 {
+                match pending.take().map_or_else(|| output_rx.try_recv(), Ok) {
                     Ok(OutputEvent::Data(OutputStream::Stdout, bytes)) => stdout.extend(bytes),
                     Ok(OutputEvent::Data(OutputStream::Stderr, bytes)) => stderr.extend(bytes),
                     Ok(OutputEvent::Finished(OutputStream::Stdout, error)) => {
@@ -292,7 +296,16 @@ impl GitCli {
                     };
                 }
             }
-            thread::sleep((timeout - elapsed).min(Duration::from_millis(10)));
+            let remaining = timeout - elapsed;
+            if stdout_finished && stderr_finished {
+                // Git 通常在關閉管線後立即退出。若提前關閉兩條管線，逐步回到原本的輪詢間隔。
+                thread::sleep(remaining.min(exit_poll));
+                exit_poll = (exit_poll * 2).min(Duration::from_millis(10));
+            } else {
+                pending = output_rx
+                    .recv_timeout(remaining.min(Duration::from_millis(10)))
+                    .ok();
+            }
         }
     }
 
@@ -481,7 +494,7 @@ impl GitCli {
 fn spawn_output_reader<R>(
     mut reader: R,
     stream: OutputStream,
-    sender: mpsc::Sender<OutputEvent>,
+    sender: mpsc::SyncSender<OutputEvent>,
     cancelled: Arc<AtomicBool>,
 ) -> io::Result<thread::JoinHandle<()>>
 where
@@ -625,6 +638,37 @@ mod tests {
         .expect_err("non-ETXTBSY errors should be returned immediately");
         assert_eq!(error.raw_os_error(), Some(2));
         assert_eq!(attempts.get(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_git_drains_both_pipes_and_waits_for_exit_after_eof() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let git_bin = root.path().join("git");
+        let stdout = (0..=255u8).collect::<Vec<_>>().repeat(4097);
+        let stderr = b"0123456789abcdef\n".repeat(65_536);
+        fs::write(root.path().join("out"), &stdout).unwrap();
+        fs::write(root.path().join("err"), &stderr).unwrap();
+        fs::write(
+            &git_bin,
+            "#!/bin/sh\ncat out &\ncat err >&2\nwait\nexec 1>&- 2>&-\nsleep 0.02\nexit 17\n",
+        )
+        .unwrap();
+        fs::set_permissions(&git_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = super::GitCli {
+            repo_dir: root.path().to_owned(),
+            git_bin,
+        };
+        let output = cli
+            .run_with_timeout_env(["version"], Duration::from_secs(10), &[], false)
+            .unwrap();
+        assert_eq!(output.status.code(), Some(17));
+        assert!(output.stdout == stdout);
+        assert!(output.stderr == stderr);
     }
 
     #[test]

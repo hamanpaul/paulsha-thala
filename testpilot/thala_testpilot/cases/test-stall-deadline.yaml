@@ -1,0 +1,26 @@
+id: test-stall-deadline
+name: 核對真實寫鎖競爭、120 秒停滯期限前後的派工與解鎖恢復
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_trial_gate
+  - --
+  - --exact
+  - m5_r105_f6_daemon_tick_lock_contention_keeps_dispatch_open
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 1
+    failed: 0
+    ignored: 0

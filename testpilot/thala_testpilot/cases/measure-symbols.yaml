@@ -1,0 +1,16 @@
+id: measure-symbols
+name: 以獨立建置分類 ELF 符號與重複例化的 JSON 讀取函式
+tools:
+- cargo
+- nm
+steps:
+- id: run
+  command:
+  - symbols
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    files: 7
+  at_least:
+    unique_symbols: 1

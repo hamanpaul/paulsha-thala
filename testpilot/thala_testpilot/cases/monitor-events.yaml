@@ -1,0 +1,19 @@
+id: monitor-events
+name: 從含 30,000 筆觀測的資料庫連續查詢 120 次事件
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - events
+  - '30000'
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    replies: 120
+    distinct: 1
+    exit_code: 0
+  at_least:
+    server_peak_rss_kib: 1

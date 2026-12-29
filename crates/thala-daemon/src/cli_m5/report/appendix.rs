@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -73,12 +74,11 @@ pub(super) fn populate(
         .iter()
         .flat_map(|item| item.claims.iter().chain(&item.child_claims))
         .collect();
-    let jobs: Option<Vec<JobRef>> = claims
-        .iter()
-        .map(|claim| facts::load_jobs(connection, claim))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()
-        .map(|jobs| jobs.into_iter().flatten().map(|job| job.r#ref).collect());
+    let JobMetrics {
+        jobs,
+        auth_failures,
+        gate_scopes,
+    } = job_metrics(connection, &claims);
     let metrics = SideMetrics {
         throttles: throttles(connection, installed_unix),
         suspensions: suspensions(connection, freeze, now),
@@ -88,8 +88,8 @@ pub(super) fn populate(
         refreshed_grants: jobs
             .as_deref()
             .and_then(|jobs| refreshed_grants(connection, jobs)),
-        auth_failures: auth_failures(connection, &claims),
-        gate_scopes: gate_scopes(connection, &claims),
+        auth_failures,
+        gate_scopes,
         lane_results: facts::load_lane_root_results(connection, now)
             .unwrap_or_else(|_| vec![serde_json::json!({"error":"lane results unavailable"})]),
         load: match out {
@@ -108,30 +108,61 @@ pub(super) fn populate(
     metrics
 }
 
-fn gate_scopes(connection: &Connection, claims: &BTreeSet<&ClaimId>) -> Vec<serde_json::Value> {
-    let mut rows = Vec::new();
+struct JobMetrics {
+    jobs: Option<Vec<JobRef>>,
+    auth_failures: Option<u32>,
+    gate_scopes: Vec<serde_json::Value>,
+}
+
+// 每個 claim 的 job 和結果各讀一次。兩個資料來源可以各自損壞，失敗時只撤回相依的欄位。
+fn job_metrics(connection: &Connection, claims: &BTreeSet<&ClaimId>) -> JobMetrics {
+    let mut jobs = Some(Vec::new());
+    let mut auth_failures = Some(0u32);
+    let mut gate_scopes = Vec::new();
     for claim in claims {
-        let Ok(jobs) = facts::load_jobs(connection, claim) else {
-            continue;
-        };
-        let Ok(results) = facts::load_job_results(connection, claim) else {
-            continue;
-        };
-        for result in results {
-            if !jobs.iter().any(|job| {
-                job.r#ref == result.binding.job
-                    && job.agent_model == thala_domain::authorization::AgentModel::local_gate()
-            }) {
-                continue;
+        let mut gates = BTreeSet::new();
+        if facts::visit_jobs(connection, claim, &mut |job| {
+            if job.agent_model.is_local_gate() {
+                gates.insert(job.r#ref.clone());
             }
-            if let JobOutcome::Completed { payload } = result.outcome {
-                if let Some(scope) = payload.get("gate_scope") {
-                    rows.push(serde_json::json!({"claim": claim, "job": result.binding.job, "scope": scope}));
+            if let Some(jobs) = &mut jobs {
+                jobs.push(job.r#ref);
+            }
+        })
+        .is_err()
+        {
+            jobs = None;
+            gates.clear();
+        }
+        let start = gate_scopes.len();
+        let loaded =
+            facts::visit_job_results(connection, claim, &mut |result| match result.outcome {
+                JobOutcome::Failed(FailureClass::Auth) => {
+                    if let Some(n) = &mut auth_failures {
+                        *n = n.saturating_add(1);
+                    }
                 }
-            }
+                JobOutcome::Completed { payload } if gates.contains(&result.binding.job) => {
+                    if let Some(scope) = payload.get("gate_scope") {
+                        gate_scopes.push(serde_json::json!({
+                            "claim": claim,
+                            "job": result.binding.job,
+                            "scope": scope,
+                        }));
+                    }
+                }
+                _ => {}
+            });
+        if loaded.is_err() {
+            auth_failures = None;
+            gate_scopes.truncate(start);
         }
     }
-    rows
+    JobMetrics {
+        jobs,
+        auth_failures,
+        gate_scopes,
+    }
 }
 
 fn throttles(
@@ -139,9 +170,9 @@ fn throttles(
     installed_unix: u64,
 ) -> Option<BTreeMap<ProviderKind, ThrottleTally>> {
     let mut tallies = BTreeMap::<_, ThrottleTally>::new();
-    for event in facts::load_provider_throttle_events(connection).ok()? {
+    facts::visit_provider_throttle_events(connection, |event| {
         if event.observed_unix < installed_unix {
-            continue;
+            return;
         }
         let tally = tallies.entry(event.provider).or_default();
         tally.events = tally.events.saturating_add(1);
@@ -151,7 +182,8 @@ fn throttles(
             }
             None => tally.without_retry_after = tally.without_retry_after.saturating_add(1),
         }
-    }
+    })
+    .ok()?;
     Some(tallies)
 }
 
@@ -205,8 +237,11 @@ fn quota_skips(connection: &Connection, jobs: &[JobRef]) -> Option<u32> {
 
 /// doctor `CredentialRefreshedInAttempt` 的持久來源：授予紀錄 `refreshed_in_attempt=true`。
 fn refreshed_grants(connection: &Connection, jobs: &[JobRef]) -> Option<u32> {
-    let jobs: BTreeSet<&JobRef> = jobs.iter().collect();
     let grants = facts::load_credential_grants(connection, None).ok()?;
+    if grants.is_empty() {
+        return Some(0);
+    }
+    let jobs: BTreeSet<&JobRef> = jobs.iter().collect();
     Some(count(
         grants
             .iter()
@@ -215,31 +250,33 @@ fn refreshed_grants(connection: &Connection, jobs: &[JobRef]) -> Option<u32> {
     ))
 }
 
-/// 登入失效：job result 以 auth 失敗結束（harvest 據此把該 harness 標為登出）。
-fn auth_failures(connection: &Connection, claims: &BTreeSet<&ClaimId>) -> Option<u32> {
-    let mut failures = 0_usize;
-    for claim in claims {
-        failures += facts::load_job_results(connection, claim)
-            .ok()?
-            .iter()
-            .filter(|result| result.outcome == JobOutcome::Failed(FailureClass::Auth))
-            .count();
-    }
-    Some(count(failures))
-}
-
 fn load_samples(path: &Path) -> Result<LoadSamples, &'static str> {
-    let text = fs::read_to_string(path).map_err(|_| "watch.jsonl 讀不到")?;
+    const UNREADABLE: &str = "watch.jsonl 讀不到";
+    let mut input = BufReader::new(fs::File::open(path).map_err(|_| UNREADABLE)?);
+    let mut line = String::new();
     let mut samples = LoadSamples {
         values: Vec::new(),
         other_lines: 0,
     };
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        match serde_json::from_str::<serde_json::Value>(line)
+    // 每列只留下 loadavg。任一列不是 UTF-8 時仍讀到檔尾，整份取樣視為讀取失敗。
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) if line.trim().is_empty() => continue,
+            Ok(_) => {}
+            Err(error) => {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    let _ = io::copy(&mut input, &mut io::sink());
+                }
+                return Err(UNREADABLE);
+            }
+        }
+        match serde_json::from_str::<serde_json::Value>(&line)
             .ok()
             .and_then(|mut value| value.get_mut("loadavg").map(serde_json::Value::take))
         {
-            Some(serde_json::Value::String(value)) => samples.values.push(single_line(&value)),
+            Some(serde_json::Value::String(value)) => samples.values.push(single_line(value)),
             Some(serde_json::Value::Null) | None => samples.other_lines += 1,
             Some(other) => samples.values.push(other.to_string()),
         }
@@ -337,8 +374,12 @@ fn count(value: usize) -> u32 {
 }
 
 /// 取樣原值內的換行會拆壞清單。
-fn single_line(text: &str) -> String {
-    text.replace(['\r', '\n'], " ")
+fn single_line(text: String) -> String {
+    if text.contains(['\r', '\n']) {
+        text.replace(['\r', '\n'], " ")
+    } else {
+        text
+    }
 }
 
 /// 與 JSON 同一拼法（serde snake_case）。
@@ -368,6 +409,36 @@ mod tests {
     }
 
     #[test]
+    fn job_and_result_errors_affect_only_their_own_counts() {
+        let c = Connection::open_in_memory().unwrap();
+        let id = ClaimId::from("c");
+        let claims = BTreeSet::from([&id]);
+        // 結果仍能依 job_id、attempt、claim_id 讀取，job 的其他欄位則遺失。
+        c.execute_batch("CREATE TABLE jobs(job_id,attempt,claim_id);
+            INSERT INTO jobs VALUES('j',1,'c');
+            CREATE TABLE job_results(job_id,attempt,binding_json,outcome,payload_json,failure_class,used_skills_json,result_seq,terminal_exit);").unwrap();
+        let binding = serde_json::json!({
+            "job":{"job":"j","attempt":1},
+            "stage_contract_digest":"0".repeat(64),
+            "input_manifest_digest":"1".repeat(64),
+            "runtime_instance_id":"r",
+            "resolved_agent_model":{"harness":"h","model":"m"}
+        });
+        c.execute(
+            "INSERT INTO job_results VALUES('j',1,?1,'failed',NULL,'auth','[]',1,0)",
+            [binding.to_string()],
+        )
+        .unwrap();
+        let metrics = job_metrics(&c, &claims);
+        assert!(metrics.jobs.is_none());
+        assert_eq!(metrics.auth_failures, Some(1));
+        assert!(metrics.gate_scopes.is_empty());
+        c.execute_batch("UPDATE job_results SET used_skills_json='['")
+            .unwrap();
+        assert_eq!(job_metrics(&c, &claims).auth_failures, None);
+    }
+
+    #[test]
     fn m5_realrh_r39_report_renders_selected_packages_and_fallback() {
         let mut value = metrics(Err("not sampled"));
         value.gate_scopes.push(serde_json::json!({"job":{"job":"gate","attempt":1},"scope":{"packages":["thala-domain"],"fallback_reason":null}}));
@@ -392,6 +463,26 @@ mod tests {
                 "{expected}: {rows:?}"
             );
         }
+    }
+
+    #[test]
+    fn watch_samples_keep_line_boundaries_and_reject_invalid_utf8_as_a_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(WATCH_JSONL);
+        let mut input = format!(
+            "\u{3000}\r\n{{\"runtime\":\"{}\",\"loadavg\":\"一\\r\\n二\"}}\r\n",
+            "x".repeat(20_000)
+        );
+        input.push_str("not json\n{\"loadavg\":null}\n{\"loadavg\":0,\"loadavg\":false}");
+        fs::write(&path, &input).unwrap();
+        let samples = load_samples(&path).unwrap();
+        assert_eq!(samples.values, ["一  二", "false"]);
+        assert_eq!(samples.other_lines, 2);
+
+        let mut bytes = input.into_bytes();
+        bytes.extend_from_slice(b"\n\xff\n{\"loadavg\":1}\n");
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(load_samples(&path).err(), Some("watch.jsonl 讀不到"));
     }
 
     #[test]

@@ -1,0 +1,19 @@
+id: monitor-large
+name: 核對 7 組關閉紀錄中的大型內容與跳脫字元
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - closures
+  - large
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    requests: 7
+    sha256: 31f6d924ebb86e522a5740924051f880182fddf945bed740e4d40ec695a2f5d3
+  at_least:
+    elapsed_ns: 1
+    peak_rss_kib: 1

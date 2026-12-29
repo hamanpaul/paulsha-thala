@@ -1,0 +1,18 @@
+id: test-regressions-rc-wall
+name: 完整 RC 離線回歸，以系統時間核對三個 job 的輪詢
+tools:
+- python3
+- git
+- bash
+steps:
+- id: run
+  command:
+  - python
+  - rc-wall
+  timeout: 4500
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    python_tests: 79

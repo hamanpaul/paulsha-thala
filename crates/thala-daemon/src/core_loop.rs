@@ -525,17 +525,13 @@ fn request_job_cancellations(
     isolation: JobIsolation,
     now: u64,
 ) {
-    let jobs = match thala_store::facts::load_uncollected_launched_jobs(connection) {
-        Ok(jobs) => jobs,
+    let claims = match thala_store::facts::load_uncollected_launched_claims(connection) {
+        Ok(claims) => claims,
         Err(error) => {
             eprintln!("Core could not load launched jobs for cancellation: {error}");
             return;
         }
     };
-    let claims = jobs
-        .iter()
-        .map(|job| job.claim.clone())
-        .collect::<std::collections::BTreeSet<_>>();
     for claim in claims {
         let facts = match thala_store::facts::load_claim_facts_with_runtime(
             connection,
@@ -615,7 +611,7 @@ fn request_cancel(
 }
 
 fn job_timeout(config: &DaemonConfig, job: &Job) -> u64 {
-    if job.agent_model == thala_domain::authorization::AgentModel::local_gate() {
+    if job.agent_model.is_local_gate() {
         return config.gate_timeout_secs;
     }
     config
@@ -1304,30 +1300,40 @@ fn derive_core_step_for_tick_once(
 ) -> io::Result<Derivation> {
     let deadlines = crate::harvest::provider_throttle_deadlines(connection, config, now)
         .map_err(store_error)?;
-    let mut available_facts = facts.clone();
     let mut excluded = BTreeMap::new();
-    let mut overlays: Vec<(thala_domain::authorization::AgentModel, u64, String)> = Vec::new();
-    {
-        let authorizations = std::iter::once(&mut available_facts.authorization)
-            .chain(available_facts.latest_authorization.as_mut());
-        for authorization in authorizations {
-            authorization.allowed_agent_models.retain(|model| {
-                let Some((provider, until)) = crate::harvest::classified_provider(model, config)
-                    .and_then(|provider| deadlines.get(&provider).map(|until| (provider, *until)))
-                else {
-                    return true;
-                };
-                excluded.insert(model.clone(), format!("provider 限流退避或冷卻至 {until}"));
-                if model.harness == "pi" {
-                    return false;
-                }
-                let name = serde_json::to_value(provider)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| format!("{provider:?}").to_lowercase());
-                overlays.push((model.clone(), until, format!("provider-throttle:{name}")));
-                true
-            });
+    let mut overlays = Vec::new();
+    if !deadlines.is_empty() {
+        for model in std::iter::once(&facts.authorization)
+            .chain(facts.latest_authorization.as_ref())
+            .flat_map(|authorization| &authorization.allowed_agent_models)
+        {
+            let Some((provider, until)) = crate::harvest::classified_provider(model, config)
+                .and_then(|provider| deadlines.get(&provider).map(|until| (provider, *until)))
+            else {
+                continue;
+            };
+            excluded.insert(model.clone(), format!("provider 限流退避或冷卻至 {until}"));
+            if model.harness == "pi" {
+                continue;
+            }
+            let name = serde_json::to_value(provider)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{provider:?}").to_lowercase());
+            overlays.push((model.clone(), until, format!("provider-throttle:{name}")));
+        }
+    }
+
+    // 只有冷卻中的 pi 要先縮小授權。其餘情況先借用原始資料推導。
+    let mut available_facts = std::borrow::Cow::Borrowed(facts);
+    if excluded.keys().any(|model| model.harness == "pi") {
+        let filtered = available_facts.to_mut();
+        for authorization in std::iter::once(&mut filtered.authorization)
+            .chain(filtered.latest_authorization.as_mut())
+        {
+            authorization
+                .allowed_agent_models
+                .retain(|model| model.harness != "pi" || !excluded.contains_key(model));
         }
     }
     let derive = |facts: &ClaimFacts, git: &mut GitCli| {
@@ -1342,8 +1348,11 @@ fn derive_core_step_for_tick_once(
     let mut derivation = if overlays.is_empty() {
         derive(&available_facts, git)
     } else {
-        let overlaid = |retry_after_wait: bool| {
-            let mut overlaid = available_facts.clone();
+        let kept_cooling = matches!(derive(&available_facts, git), Derivation::Continue(step)
+            if thala_domain::next_step::repair_kept_model(&available_facts, &step)
+                .is_some_and(|model| overlays.iter().any(|(cooling, _, _)| *cooling == model)));
+        let mut overlaid = available_facts.into_owned();
+        let mut derive_overlaid = |overlaid: &mut ClaimFacts, retry_after_wait: bool| {
             // The domain treats an allowed model without a subscription row as
             // available when it is the first candidate, but only picks a row
             // that says so as the alternative for an unavailable one. Mirror
@@ -1425,12 +1434,9 @@ fn derive_core_step_for_tick_once(
                         Some(row.five_hour_reset_unix.map_or(*until, |v| v.max(*until)));
                 }
             }
-            overlaid
+            derive(overlaid, git)
         };
-        let kept_cooling = matches!(derive(&available_facts, git), Derivation::Continue(step)
-            if thala_domain::next_step::repair_kept_model(&available_facts, &step)
-                .is_some_and(|model| overlays.iter().any(|(cooling, _, _)| *cooling == model)));
-        let first = derive(&overlaid(kept_cooling), git);
+        let first = derive_overlaid(&mut overlaid, kept_cooling);
         let needs_wait = !kept_cooling
             && matches!(&first, Derivation::Continue(step)
             if step.actions().iter().any(|action| matches!(
@@ -1439,7 +1445,12 @@ fn derive_core_step_for_tick_once(
                     | NextAction::AskMainAgent(_)
             )));
         if needs_wait {
-            derive(&overlaid(true), git)
+            // 第二次推導沿用縮小後的授權，只需還原第一次覆寫的訂閱列。
+            overlaid
+                .resources
+                .subscriptions
+                .clone_from(&facts.resources.subscriptions);
+            derive_overlaid(&mut overlaid, true)
         } else {
             first
         }
@@ -1476,16 +1487,15 @@ fn derive_core_step_with_gate(
     history.scrub_environment = Some(environment);
     let initial =
         thala_domain::next_step::derive_next_step(facts, &history, &DeterministicFallback);
-    let Derivation::Continue(step) = &initial else {
+    let Derivation::Continue(step) = initial else {
         return initial;
     };
     // Exit evidence allows retries in the domain, but a job's successful result
     // may still be awaiting this tick's harvest (planner: plan adoption; builder
     // or reviewer: candidate／evidence). For every persona keep only that stage
     // waiting until collection (#111); do not reorder the tick phases.
-    let mut actions = step.actions().to_vec();
-    let mut awaiting_collection = false;
-    for action in &mut actions {
+    let mut awaiting_collection = None;
+    for (i, action) in step.actions().iter().enumerate() {
         if let NextAction::ReadyJob(ready) = action {
             if let Some(job) = facts.jobs.iter().find(|job| {
                 job.current
@@ -1495,21 +1505,22 @@ fn derive_core_step_with_gate(
                         JobState::Launched(_) | JobState::Terminal { collected: false }
                     )
             }) {
-                *action = NextAction::Waiting(
+                let actions = awaiting_collection.get_or_insert_with(|| step.actions().to_vec());
+                actions[i] = NextAction::Waiting(
                     thala_domain::next_step::WaitingCondition::RunningJob(job.r#ref.clone()),
                 );
-                awaiting_collection = true;
             }
         }
     }
-    if awaiting_collection {
+    if let Some(actions) = awaiting_collection {
+        let mut actions = actions.into_iter();
         let mut waiting = NextStep::new(
-            actions[0].clone(),
-            actions[1..].to_vec(),
-            step.diagnostics.clone(),
-            step.trace.clone(),
+            actions.next().expect("已找到等待收取的 job"),
+            actions.collect(),
+            step.diagnostics,
+            step.trace,
         );
-        waiting.selection_traces = step.selection_traces.clone();
+        waiting.selection_traces = step.selection_traces;
         return Derivation::Continue(waiting);
     }
     if let Some(name) = broken_required_skill_name(facts) {
@@ -1518,8 +1529,8 @@ fn derive_core_step_with_gate(
                 reason: BlockedReason::RequiredSkillInvalid { name },
             },
             Vec::new(),
-            step.diagnostics.clone(),
-            step.trace.clone(),
+            step.diagnostics,
+            step.trace,
         ));
     }
     let required_skill_stages = step
@@ -1532,7 +1543,7 @@ fn derive_core_step_with_gate(
                         !stage.required_skill_digests.is_empty()
                             || !stage.required_skill_names.is_empty()
                     })
-                    .map(|stage| (stage, ready.agent_model.clone()))
+                    .map(|stage| (stage, &ready.agent_model))
             }
             _ => None,
         })
@@ -1542,7 +1553,7 @@ fn derive_core_step_with_gate(
             model_reports_required_skills(facts, harness_tables, stage, model)
         })
     {
-        return initial;
+        return Derivation::Continue(step);
     }
 
     let mut eligible_facts = facts.clone();
@@ -4251,7 +4262,7 @@ mod tests {
             .cli
             .tree_of(&facts.merge_queue.current_tip)
             .is_some());
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         write_claim_facts_fixture(&connection, &facts).unwrap();
         (fixture, connection, facts, intent)
     }
@@ -6011,7 +6022,7 @@ mod tests {
         use thala_domain::job::InputManifest;
         use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let facts = ClaimFactsBuilder::new(claim_id).build();
         write_claim_facts_fixture(&connection, &facts).unwrap();
         let claim_budget = Budget::new(

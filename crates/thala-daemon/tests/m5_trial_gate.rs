@@ -3,6 +3,8 @@
 //! M5 WP4（`m5-trial-gate`）的 CLI 測試。WP4-1 只驗參數樹與退出碼；各 handler 的實際行為由後續子任務補上。
 
 mod common;
+#[path = "common/migrated_store.rs"]
+mod migrated_store;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -378,9 +380,7 @@ impl Site {
         let releases = runtime.root.path().join("releases");
         config.paths.release_root = releases.to_string_lossy().into_owned();
 
-        common::initialize_test_store(&config).expect("initialize test store");
-        let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
-            .expect("open test store");
+        let connection = migrated_store::open(Path::new(&config.paths.state_db));
         let rc_build = build_id_of_tree(&tree);
         let manifest = release_manifest(rc_build);
         thala_store::write::record_release_manifest(&connection, &manifest)
@@ -10415,6 +10415,64 @@ fn suspend_during_isolation_has_no_partial_effect() {
 }
 
 #[test]
+fn control_usage_rejects_overlapping_or_repeated_models_across_profiles() {
+    for shared in [true, false] {
+        let site = Site::new(true);
+        let mut freeze = pi_only_freeze(&site);
+        let mut extra = freeze.envelope.per_harness[0].clone();
+        extra.profile = Some("second".into());
+        if shared {
+            extra.model = None;
+        }
+        freeze.envelope.per_harness.push(extra);
+        freeze.freeze_digest = freeze_digest(&freeze);
+        install_freeze_direct(&site, &freeze);
+        let conn = site_connection(&site);
+        let sample = control_sample(ArmKind::DirectSubagent, 1_000);
+        let result = envelope_observe_tick(&conn, unix_now(), &[], 0, &[sample]);
+        assert!(
+            matches!(&result, Err(thala_store::connection::StoreError::InvalidData(message))
+            if message.contains("無法對到唯一包絡列")),
+            "{shared}: {result:?}"
+        );
+        assert!(intake_closed(&conn));
+        assert!(harness_observations(&conn).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn control_usage_validates_review_before_pricing_unobservable_work() {
+    let site = Site::new(true);
+    let freeze = pi_only_freeze(&site);
+    install_freeze_direct(&site, &freeze);
+    let conn = site_connection(&site);
+    let mut sample = control_sample(ArmKind::DirectSubagent, 0);
+    sample.usage_source = UsageSourceKind::Unobservable;
+    // 主樣本沒有預留，review 又無法歸屬，須先拒絕歸屬錯誤。
+    sample.review = Some(thala_domain::measurement::ControlReviewRecord {
+        candidate_commit: "a".repeat(40),
+        reviewed_commit: "a".repeat(40),
+        raw_usage_digest: "b".repeat(64),
+        usage_source: UsageSourceKind::HarnessEvents,
+        started_unix: 1,
+        finished_unix: 2,
+        input_tokens: 1_000,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        requests: 1,
+    });
+    let result = envelope_observe_tick(&conn, unix_now(), &[], 0, &[sample]);
+    assert!(
+        matches!(&result, Err(thala_store::connection::StoreError::InvalidData(message))
+        if message.contains("無法對到唯一包絡列")),
+        "{result:?}"
+    );
+    assert!(intake_closed(&conn));
+    assert!(harness_observations(&conn).unwrap().is_empty());
+}
+
+#[test]
 fn control_review_usage_charges_reviewer_row() {
     let site = Site::new(true);
     let mut freeze = pi_only_freeze(&site);
@@ -10924,13 +10982,22 @@ fn m5_r105_f6_daemon_tick_lock_contention_keeps_dispatch_open() {
     seed_control_report(&site, t0);
     daemon_envelope_tick(&conn, &site.config, t0).expect("first tick");
 
-    // t0+301 觀測列到期要寫入；另一條連線持有寫鎖（寫入路徑等到停滯期限才回 BUSY，本測試約需 2 分鐘）。
+    // t0+301 觀測列到期要寫入；另一條連線持有寫鎖（無進度滿 120 秒才可回 BUSY）。
     let holder = Connection::open(&site.config.paths.state_db).expect("holder connection");
     holder
         .execute_batch("BEGIN IMMEDIATE")
         .expect("hold the SQLite write lock");
-    let error =
-        daemon_envelope_tick(&conn, &site.config, t0 + 301).expect_err("寫鎖被佔用時 tick 失敗");
+    let tick = || daemon_envelope_tick(&conn, &site.config, t0 + 301);
+    let error = if option_env!("THALA_TEST_STALL_WALL_CLOCK") == Some("1") {
+        let started = std::time::Instant::now();
+        let result = tick();
+        assert!(started.elapsed() >= std::time::Duration::from_secs(120));
+        result
+    } else {
+        // SQLite 兩次回報爭鎖後，分別檢查停滯期限前 1 毫秒和到期當下。
+        thala_store::write::with_stalled_writer_clock_for_test(tick)
+    }
+    .expect_err("寫鎖被佔用時 tick 失敗");
     holder
         .execute_batch("ROLLBACK")
         .expect("release the write lock");
@@ -10938,10 +11005,20 @@ fn m5_r105_f6_daemon_tick_lock_contention_keeps_dispatch_open() {
         error.is_busy_or_locked(),
         "真實寫鎖競爭必須以 BUSY／LOCKED 回到 tick：{error}"
     );
+    assert_eq!(
+        thala_store::facts::latest_envelope_observation_unix(&conn).unwrap(),
+        Some(t0),
+        "爭鎖時不得寫入觀測"
+    );
     assert!(!intake_closed(&conn), "寫鎖競爭不得關 intake");
     assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
 
     daemon_envelope_tick(&conn, &site.config, t0 + 302).expect("鎖釋放後恢復");
+    assert_eq!(
+        thala_store::facts::latest_envelope_observation_unix(&conn).unwrap(),
+        Some(t0 + 302),
+        "解鎖後必須完成新觀測"
+    );
     assert!(thala_daemon::gates::dispatch_open(&conn).unwrap());
 }
 

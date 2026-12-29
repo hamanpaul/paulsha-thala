@@ -1,0 +1,16 @@
+id: compare-wait
+name: 在同一個 ci-release 容器交錯量測查詢帳號、命令退出與管線
+tools:
+- cargo
+- rustc
+- docker
+steps:
+- id: run
+  command:
+  - wait-pair
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    samples: 90
+    workloads: 5

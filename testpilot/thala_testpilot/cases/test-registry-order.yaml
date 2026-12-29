@@ -1,0 +1,28 @@
+id: test-registry-order
+name: 核對凍結登記順序與 8,192 筆反向清單在跳過前後的提交判斷
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - --config
+  - 'env.THALA_TEST_REGISTRY_SCALE="1"'
+  - -p
+  - thala-store
+  - --test
+  - m5_store_api
+  - --
+  - --show-output
+  - registry_order
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+  at_least:
+    passed: 4

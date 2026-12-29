@@ -83,6 +83,14 @@ pub(crate) trait MonitorConnection: Read + Write + Send + 'static {
     fn set_read_deadline(&mut self, _deadline: Instant) {}
 
     fn set_write_deadline(&mut self, _deadline: Instant) {}
+
+    fn wait_readable(&self, timeout: Duration) {
+        thread::sleep(timeout);
+    }
+
+    fn wait_writable(&self, timeout: Duration) {
+        thread::sleep(timeout);
+    }
 }
 
 /// Serve the configured local monitor endpoint until shutdown is requested.
@@ -262,7 +270,10 @@ fn serve_connection<C: MonitorConnection>(
             }
             Err(error) => return Err(error),
         };
-        let request = match serde_json::from_slice::<MonitorRequest>(&line) {
+        let parsed = serde_json::from_slice::<MonitorRequest>(&line);
+        // 訂閱可能持續到連線關閉。解碼完成就釋放原始請求，避免每條連線保留整行。
+        drop(line);
+        let request = match parsed {
             Ok(request) => request,
             Err(_) => {
                 if !write_reply(
@@ -295,13 +306,17 @@ fn serve_connection<C: MonitorConnection>(
         if let MonitorQuery::Subscribe { after } = &request.query {
             return subscribe(&database, &mut reader, *after, &stop, limits);
         }
-        let reply = query(
+        let reply = query_with_limit(
             &database,
             &request.query,
             Path::new(state_dir),
             Path::new(runtime_root),
+            || {},
+            || {},
+            limits.max_json_line,
         );
-        if !write_reply(reader.get_mut(), &reply, &stop, limits)? {
+        drop(request);
+        if !write_reply(reader.get_mut(), reply.as_ref(), &stop, limits)? {
             return Ok(());
         }
         if stop.load(Ordering::Acquire) || maintenance_active() {
@@ -315,13 +330,19 @@ fn read_json_line<C: MonitorConnection>(
     stop: &AtomicBool,
     limits: ServeLimits,
 ) -> io::Result<Option<Vec<u8>>> {
-    read_json_line_with_timeout_hook(
+    read_json_line_with_hooks(
         reader,
         stop,
         limits.request_idle_timeout,
         limits.max_json_line,
         |reader, deadline| reader.get_mut().set_read_deadline(deadline),
+        |reader, timeout| reader.get_ref().wait_readable(timeout),
     )
+}
+
+#[cfg(test)]
+fn sleep_for_io<T>(_: &T, timeout: Duration) {
+    thread::sleep(timeout);
 }
 
 #[cfg(test)]
@@ -333,14 +354,35 @@ fn read_json_line_with_timeout(
     read_json_line_with_timeout_hook(reader, stop, idle_timeout, MAX_JSON_LINE, |_, _| {})
 }
 
+#[cfg(test)]
 fn read_json_line_with_timeout_hook<R: BufRead>(
     reader: &mut R,
     stop: &AtomicBool,
     idle_timeout: Duration,
     max_json_line: usize,
+    set_deadline: impl FnMut(&mut R, Instant),
+) -> io::Result<Option<Vec<u8>>> {
+    read_json_line_with_hooks(
+        reader,
+        stop,
+        idle_timeout,
+        max_json_line,
+        set_deadline,
+        sleep_for_io,
+    )
+}
+
+fn read_json_line_with_hooks<R: BufRead>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    idle_timeout: Duration,
+    max_json_line: usize,
     mut set_deadline: impl FnMut(&mut R, Instant),
+    wait: impl Fn(&R, Duration),
 ) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
+    let mut wire_len = 0usize;
+    let mut spaces = 0;
     let mut last_activity = Instant::now();
     loop {
         set_deadline(reader, last_activity + idle_timeout);
@@ -356,7 +398,8 @@ fn read_json_line_with_timeout_hook<R: BufRead>(
                         "monitor request line idle deadline",
                     ));
                 }
-                thread::sleep(
+                wait(
+                    reader,
                     IO_POLL_INTERVAL.min(idle_timeout.saturating_sub(last_activity.elapsed())),
                 );
                 continue;
@@ -364,13 +407,14 @@ fn read_json_line_with_timeout_hook<R: BufRead>(
             Err(error) => return Err(error),
         };
         if available.is_empty() {
-            return Ok((!line.is_empty()).then_some(line));
+            return Ok((wire_len != 0).then_some(line));
         }
         let consumed = available
             .iter()
             .position(|byte| *byte == b'\n')
             .map_or(available.len(), |index| index + 1);
-        if line.len().saturating_add(consumed) > max_json_line {
+        wire_len = wire_len.saturating_add(consumed);
+        if wire_len > max_json_line {
             reader.consume(consumed);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -378,28 +422,45 @@ fn read_json_line_with_timeout_hook<R: BufRead>(
             ));
         }
         let has_newline = available[consumed - 1] == b'\n';
-        line.extend_from_slice(&available[..consumed]);
+        let chunk = &available[..consumed - usize::from(has_newline)];
+        // 上限按原始位元組算。先記下尾端空格數，跨段後仍有內容才補回，
+        // 因此字串內的空格保持原樣，行首與行尾的空格不用配置記憶體。
+        let start = if line.is_empty() {
+            chunk.iter().position(|&b| b != b' ').unwrap_or(chunk.len())
+        } else {
+            0
+        };
+        let body = &chunk[start..];
+        if let Some(last) = body.iter().rposition(|&b| b != b' ') {
+            line.resize(line.len() + spaces, b' ');
+            line.extend_from_slice(&body[..=last]);
+            spaces = body.len() - last - 1;
+        } else {
+            spaces += body.len();
+        }
         reader.consume(consumed);
         last_activity = Instant::now();
         if has_newline {
+            line.push(b'\n');
             return Ok(Some(line));
         }
     }
 }
 
-fn write_reply<C: MonitorConnection>(
+fn write_reply<'a, C: MonitorConnection>(
     writer: &mut C,
-    reply: &MonitorReply,
+    reply: impl Into<Option<&'a MonitorReply>>,
     stop: &AtomicBool,
     limits: ServeLimits,
 ) -> io::Result<bool> {
     write_reply_until_with_stop_and_hook(
         writer,
-        reply,
+        reply.into(),
         Instant::now() + limits.reply_write_timeout,
         Some(stop),
         limits.max_json_line,
         |writer, deadline| writer.set_write_deadline(deadline),
+        MonitorConnection::wait_writable,
     )
 }
 
@@ -419,32 +480,51 @@ fn write_reply_until_with_stop(
     deadline: Instant,
     stop: Option<&AtomicBool>,
 ) -> io::Result<bool> {
-    write_reply_until_with_stop_and_hook(writer, reply, deadline, stop, MAX_JSON_LINE, |_, _| {})
+    write_reply_until_with_stop_and_hook(
+        writer,
+        Some(reply),
+        deadline,
+        stop,
+        MAX_JSON_LINE,
+        |_, _| {},
+        sleep_for_io,
+    )
+}
+
+// None 表示光是重複的模型名稱就已經超過上限。兩種超限都要傳出相同錯誤並關閉連線。
+fn reply_line<'a>(
+    reply: impl Into<Option<&'a MonitorReply>>,
+    max_json_line: usize,
+) -> serde_json::Result<(Vec<u8>, bool)> {
+    if let Some(reply) = reply.into() {
+        let (size, mut line) = encode_json(reply, max_json_line)?;
+        if size.saturating_add(1) <= max_json_line {
+            line.push(b'\n');
+            return Ok((line, false));
+        }
+    }
+    // 沿用既有協定，即使上限小於錯誤訊息本身仍要傳出錯誤。
+    let mut line = encode_json(&MonitorReply::Error(MonitorError::Malformed), usize::MAX)?.1;
+    line.push(b'\n');
+    Ok((line, true))
 }
 
 fn write_reply_until_with_stop_and_hook<W: Write>(
     writer: &mut W,
-    reply: &MonitorReply,
+    reply: Option<&MonitorReply>,
     deadline: Instant,
     stop: Option<&AtomicBool>,
     max_json_line: usize,
     mut set_deadline: impl FnMut(&mut W, Instant),
+    wait: impl Fn(&W, Duration),
 ) -> io::Result<bool> {
     if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) || maintenance_active() {
         return Ok(false);
     }
-    let mut line = serde_json::to_vec(reply).map_err(io::Error::other)?;
-    if line.len().saturating_add(1) > max_json_line {
-        line = serde_json::to_vec(&MonitorReply::Error(MonitorError::Malformed))
-            .map_err(io::Error::other)?;
-        line.push(b'\n');
-        if !write_all_until_deadline_with_hook(writer, &line, deadline, stop, &mut set_deadline)? {
-            return Ok(false);
-        }
-        return Ok(false);
-    }
-    line.push(b'\n');
-    if !write_all_until_deadline_with_hook(writer, &line, deadline, stop, &mut set_deadline)? {
+    let (line, too_large) = reply_line(reply, max_json_line).map_err(io::Error::other)?;
+    if !write_all_until_deadline_with_hook(writer, &line, deadline, stop, &mut set_deadline, &wait)?
+        || too_large
+    {
         return Ok(false);
     }
     loop {
@@ -462,7 +542,7 @@ fn write_reply_until_with_stop_and_hook<W: Write>(
             Ok(()) => return Ok(true),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                thread::sleep(IO_POLL_INTERVAL.min(remaining));
+                wait(writer, IO_POLL_INTERVAL.min(remaining));
             }
             Err(error) => return Err(error),
         }
@@ -485,7 +565,7 @@ fn write_all_until_deadline(
     deadline: Instant,
     stop: Option<&AtomicBool>,
 ) -> io::Result<bool> {
-    write_all_until_deadline_with_hook(writer, bytes, deadline, stop, |_, _| {})
+    write_all_until_deadline_with_hook(writer, bytes, deadline, stop, |_, _| {}, sleep_for_io)
 }
 
 fn write_all_until_deadline_with_hook<W: Write>(
@@ -494,6 +574,7 @@ fn write_all_until_deadline_with_hook<W: Write>(
     deadline: Instant,
     stop: Option<&AtomicBool>,
     mut set_deadline: impl FnMut(&mut W, Instant),
+    wait: impl Fn(&W, Duration),
 ) -> io::Result<bool> {
     while !bytes.is_empty() {
         if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) || maintenance_active() {
@@ -511,7 +592,7 @@ fn write_all_until_deadline_with_hook<W: Write>(
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(written) => bytes = &bytes[written..],
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(IO_POLL_INTERVAL.min(remaining));
+                wait(writer, IO_POLL_INTERVAL.min(remaining));
             }
             Err(error) => return Err(error),
         }
@@ -599,6 +680,42 @@ fn events_after_snapshot(
     page
 }
 
+/// 逐段計算 JSON 大小，只保留能連同換行一起送出的內容。超過上限仍完成序列化，
+/// 讓後續欄位的序列化錯誤照原順序回傳。上限為零時只計算長度。
+fn encode_json(
+    value: &impl serde::Serialize,
+    limit: usize,
+) -> serde_json::Result<(usize, Vec<u8>)> {
+    struct Line {
+        size: usize,
+        limit: usize,
+        bytes: Vec<u8>,
+    }
+    impl Write for Line {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.size = self.size.saturating_add(buf.len());
+            if self.size < self.limit {
+                self.bytes.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut line = Line {
+        size: 0,
+        limit,
+        bytes: Vec::with_capacity(limit.min(128)),
+    };
+    serde_json::to_writer(&mut line, value)?;
+    Ok((line.size, line.bytes))
+}
+
+pub(super) fn json_size(value: &impl serde::Serialize) -> serde_json::Result<usize> {
+    Ok(encode_json(value, 0)?.0)
+}
+
 fn bounded_events_after(
     connection: &Connection,
     after: MonitorCursor,
@@ -610,50 +727,33 @@ fn bounded_events_after(
     ),
     MonitorError,
 > {
-    // Validate retention even for a zero-sized page, then fetch one event at a time so
-    // an untrusted limit cannot materialize an unbounded event vector or JSON buffer.
-    facts::events_after(connection, after, 0)?;
-    let limit = limit.min(EVENT_PAGE_SIZE);
-    let mut events = Vec::with_capacity(limit as usize);
-    let mut cursor = after;
-    let mut cursor_bytes = serde_json::to_vec(&cursor)
-        .map_err(|_| MonitorError::Malformed)?
-        .len();
-    let mut encoded_bytes = serde_json::to_vec(&MonitorReply::Events {
+    // 同一份 snapshot 只查一次保留範圍，limit 為零也必須驗證。逐筆計算含換行的上限。
+    let mut cursor_bytes = json_size(&after).map_err(|_| MonitorError::Malformed)?;
+    let mut encoded_bytes = json_size(&MonitorReply::Events {
         events: Vec::new(),
-        next: cursor,
+        next: after,
     })
-    .map_err(|_| MonitorError::Malformed)?
-    .len();
-
-    for _ in 0..limit {
-        let (mut next, _) = facts::events_after(connection, cursor, 1)?;
-        let Some(event) = next.pop() else {
-            break;
-        };
-        let event_bytes = serde_json::to_vec(&event)
-            .map_err(|_| MonitorError::Malformed)?
-            .len();
-        let next_cursor_bytes = serde_json::to_vec(&event.cursor)
-            .map_err(|_| MonitorError::Malformed)?
-            .len();
+    .map_err(|_| MonitorError::Malformed)?;
+    let mut first = true;
+    facts::events_after_while(connection, after, limit.min(EVENT_PAGE_SIZE), |event| {
+        let event_bytes = json_size(event).map_err(|_| MonitorError::Malformed)?;
+        let next_cursor_bytes = json_size(&event.cursor).map_err(|_| MonitorError::Malformed)?;
         let candidate_bytes = encoded_bytes
             .saturating_add(event_bytes)
-            .saturating_add(usize::from(!events.is_empty()))
+            .saturating_add(usize::from(!first))
             .saturating_sub(cursor_bytes)
             .saturating_add(next_cursor_bytes);
         if candidate_bytes.saturating_add(1) > MAX_JSON_LINE {
-            if events.is_empty() {
+            if first {
                 return Err(MonitorError::Malformed);
             }
-            break;
+            return Ok(false);
         }
         encoded_bytes = candidate_bytes;
         cursor_bytes = next_cursor_bytes;
-        cursor = event.cursor;
-        events.push(event);
-    }
-    Ok((events, cursor))
+        first = false;
+        Ok(true)
+    })
 }
 
 pub(crate) fn query(
@@ -691,25 +791,53 @@ fn query_with_snapshot_hooks(
     after_watermark: impl FnOnce(),
     after_snapshot: impl FnOnce(),
 ) -> MonitorReply {
+    query_with_limit(
+        connection,
+        request,
+        state_dir,
+        runtime_root,
+        after_watermark,
+        after_snapshot,
+        usize::MAX,
+    )
+    .expect("未限制回覆大小")
+}
+
+// 直接查詢不受傳輸行長限制。監控連線若一定超限，仍要先完成所有讀取與錯誤檢查。
+fn query_with_limit(
+    connection: &Connection,
+    request: &MonitorQuery,
+    state_dir: &Path,
+    runtime_root: &Path,
+    after_watermark: impl FnOnce(),
+    after_snapshot: impl FnOnce(),
+    max_json_line: usize,
+) -> Option<MonitorReply> {
     let transaction = match connection.unchecked_transaction() {
         Ok(transaction) => transaction,
-        Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+        Err(_) => return Some(MonitorReply::Error(MonitorError::Malformed)),
     };
-    let reply = match request {
-        MonitorQuery::Status { claim } => {
-            status_after_watermark(&transaction, claim.as_ref(), after_watermark)
-        }
-        _ => query_in_snapshot(&transaction, request),
-    };
+    let mut limit = ReplyLimit::new(max_json_line);
+    let reply = read_query(&transaction, request, after_watermark, &mut limit);
     let reply = super::m4::forge::augment_status(reply, &transaction, state_dir);
     let reply = super::m4::api_budget::augment_status(reply, &transaction, state_dir);
     let reply = super::m4::gates::augment_status(reply, &transaction);
     let reply = super::m4::release::augment_status(reply, &transaction);
     if transaction.commit().is_err() {
-        return MonitorReply::Error(MonitorError::Malformed);
+        return Some(MonitorReply::Error(MonitorError::Malformed));
     }
     after_snapshot();
-    augment_runtime_files(reply, request, state_dir, runtime_root)
+    let reply = augment_runtime_files(reply, request, state_dir, runtime_root);
+    if limit.exceeded
+        && matches!(
+            reply,
+            MonitorReply::Status(_) | MonitorReply::RuntimeStatus(_)
+        )
+    {
+        None
+    } else {
+        Some(reply)
+    }
 }
 
 fn bounded_recent_closures(
@@ -725,44 +853,73 @@ fn bounded_recent_closures(
             next: None,
         });
     }
-    let mut closures = facts::recent_closures(connection, before, limit + 1)
-        .map_err(|_| MonitorError::Malformed)?;
-    let mut has_more = closures.len() > limit as usize;
-    if has_more {
-        closures.pop();
-    }
+    let mut closures = Vec::new();
+    let mut bytes = 0_usize;
+    let mut has_more = false;
+    // 能分頁時仍要驗證到 limit + 1 筆，確保不漏報損壞的資料。
+    facts::visit_recent_closures(connection, before, limit + 1, |row| {
+        if has_more || closures.len() == limit as usize {
+            has_more = true;
+            return Ok(());
+        }
+        let size = json_size(&row)?.saturating_add(usize::from(!closures.is_empty()));
+        if bytes.saturating_add(size) >= MAX_JSON_LINE {
+            // 首筆本身已超限，無法給出下一頁游標，後面的資料不會改變錯誤回覆。
+            if closures.is_empty() {
+                return Err(thala_store::connection::StoreError::InvalidData(
+                    "首筆結案資料超過監控回覆上限".into(),
+                ));
+            }
+            has_more = true;
+        } else {
+            bytes += size;
+            closures.push(row);
+        }
+        Ok(())
+    })
+    .map_err(|_| MonitorError::Malformed)?;
+
     loop {
         let next = if has_more {
-            closures.last().map(|row| ClosureCursorView {
-                closure_unix: row.closure_unix.unwrap_or(0),
-                closure_seq: row.closure_seq,
+            let last = closures.last().ok_or(MonitorError::Malformed)?;
+            Some(ClosureCursorView {
+                closure_unix: last.closure_unix.unwrap_or(0),
+                closure_seq: last.closure_seq,
             })
         } else {
             None
         };
-        let reply = MonitorReply::RecentClosures {
-            closures: closures.clone(),
+        // 以空陣列計算外層格式。末頁省略 next，其他頁必須放得下游標和行尾換行。
+        let overhead = json_size(&MonitorReply::RecentClosures {
+            closures: Vec::new(),
             next,
-        };
-        if serde_json::to_vec(&reply)
-            .map_err(|_| MonitorError::Malformed)?
-            .len()
-            .saturating_add(1)
-            <= MAX_JSON_LINE
-        {
-            return Ok(reply);
+        })
+        .map_err(|_| MonitorError::Malformed)?;
+        if bytes.saturating_add(overhead) < MAX_JSON_LINE {
+            return Ok(MonitorReply::RecentClosures { closures, next });
         }
-        closures.pop();
-        if closures.is_empty() {
-            return Err(MonitorError::Malformed);
-        }
+        let removed = closures.pop().ok_or(MonitorError::Malformed)?;
+        bytes -= json_size(&removed).map_err(|_| MonitorError::Malformed)?
+            + usize::from(!closures.is_empty());
         has_more = true;
     }
 }
 
+#[cfg(test)]
 fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> MonitorReply {
+    read_query(connection, request, || {}, &mut ReplyLimit::new(usize::MAX))
+}
+
+fn read_query(
+    connection: &Connection,
+    request: &MonitorQuery,
+    after_watermark: impl FnOnce(),
+    limit: &mut ReplyLimit,
+) -> MonitorReply {
     match request {
-        MonitorQuery::Status { claim } => status(connection, claim.as_ref()),
+        MonitorQuery::Status { claim } => {
+            status_after_watermark(connection, claim.as_ref(), after_watermark, limit)
+        }
         MonitorQuery::Inspect { claim, target } => inspect(connection, claim, target),
         MonitorQuery::NextStep { claim } => match load_view(connection, claim) {
             Ok(Some(view)) => MonitorReply::NextStep(view),
@@ -811,19 +968,29 @@ fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> Monitor
             limit,
         } => super::table_rows::table_rows(connection, table, filter, *before, *limit),
         MonitorQuery::Subscribe { .. } => MonitorReply::Error(MonitorError::Malformed),
-        MonitorQuery::RuntimeStatus => runtime_status(connection),
+        MonitorQuery::RuntimeStatus => match runtime_status_view(connection, limit) {
+            Ok(view) => MonitorReply::RuntimeStatus(view),
+            Err(_) => MonitorReply::Error(MonitorError::Malformed),
+        },
         MonitorQuery::Doctor => doctor(connection),
     }
 }
 
+#[cfg(test)]
 fn status(connection: &Connection, requested_claim: Option<&ClaimId>) -> MonitorReply {
-    status_after_watermark(connection, requested_claim, || {})
+    status_after_watermark(
+        connection,
+        requested_claim,
+        || {},
+        &mut ReplyLimit::new(usize::MAX),
+    )
 }
 
 fn status_after_watermark(
     connection: &Connection,
     requested_claim: Option<&ClaimId>,
     after_watermark: impl FnOnce(),
+    limit: &mut ReplyLimit,
 ) -> MonitorReply {
     let current_seq = match connection.query_row(
         "SELECT next - 1 FROM sequence WHERE name = 'facts'",
@@ -834,36 +1001,37 @@ fn status_after_watermark(
         _ => return MonitorReply::Error(MonitorError::Malformed),
     };
     after_watermark();
-    let claims = if let Some(claim) = requested_claim {
-        match load_view(connection, claim) {
-            Ok(Some(view)) => vec![view],
-            Ok(None) => return MonitorReply::Error(MonitorError::NotFound),
-            Err(error) => return view_error(claim, error),
-        }
-    } else {
-        let claims = match status_view_claims(connection) {
-            Ok(claims) => claims,
-            Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-        };
-        let mut views = Vec::with_capacity(claims.len());
-        for claim in claims {
-            match load_view(connection, &claim) {
-                Ok(Some(view)) => views.push(view),
-                Ok(None) => {}
-                Err(error) if is_corrupt_view(&error) => {}
+    let all;
+    let claims = match requested_claim {
+        Some(claim) => std::slice::from_ref(claim),
+        None => {
+            all = match status_view_claims(connection) {
+                Ok(claims) => claims,
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            }
+            };
+            &all
         }
-        views
     };
+    // 每次只保留一份完整的 view。清單略過損壞的資料，指定 claim 則回報原錯誤。
     let mut claim_statuses = Vec::with_capacity(claims.len());
-    for view in claims {
+    for claim in claims {
+        let view = match load_view(connection, claim) {
+            Ok(Some(view)) => view,
+            Ok(None) if requested_claim.is_none() => continue,
+            Ok(None) => return MonitorReply::Error(MonitorError::NotFound),
+            Err(error) if requested_claim.is_none() && is_corrupt_view(&error) => continue,
+            Err(error) => return view_error(claim, error),
+        };
         match claim_status(connection, view, current_seq) {
             Ok(status) => claim_statuses.push(status),
             Err(_) => return MonitorReply::Error(MonitorError::Malformed),
         }
     }
-    let runtime = match runtime_status_view(connection) {
+    // 清單已略過損壞的 view，只讀本次要回傳的 claim。各項解碼失敗仍回報 Malformed。
+    if facts::load_status_answers(connection, &mut claim_statuses).is_err() {
+        return MonitorReply::Error(MonitorError::Malformed);
+    }
+    let runtime = match runtime_status_view(connection, limit) {
         Ok(runtime) => runtime,
         Err(_) => return MonitorReply::Error(MonitorError::Malformed),
     };
@@ -879,37 +1047,22 @@ fn claim_status(
     view: thala_domain::projection::DerivedViewRecord,
     current_seq: u64,
 ) -> Result<ClaimStatusView, thala_store::connection::StoreError> {
-    let jobs = facts::load_jobs(connection, &view.claim)?;
-    let running_jobs = jobs
-        .iter()
-        .filter(|job| matches!(job.state, JobState::Launched(_)))
-        .map(|job| job.r#ref.clone())
-        .collect();
-    let pending_launch = jobs
-        .iter()
-        .filter(|job| matches!(job.state, JobState::Ready) && job.current)
-        .map(|job| job.r#ref.clone())
-        .collect();
+    let mut running_jobs = Vec::new();
+    let mut pending_launch = Vec::new();
+    facts::visit_jobs(connection, &view.claim, &mut |job| match job.state {
+        JobState::Launched(_) => running_jobs.push(job.r#ref),
+        JobState::Ready if job.current => pending_launch.push(job.r#ref),
+        _ => {}
+    })?;
     let launch_refusals = facts::load_launch_refusals(connection, &view.claim)?;
-    let pending_answers =
-        u32::try_from(facts::load_pending_answer_requests(connection, &view.claim)?.len())
-            .map_err(|_| {
-                thala_store::connection::StoreError::InvalidData("回答要求數量超出範圍".into())
-            })?;
-    let mut outcomes = connection.prepare(
-        "SELECT outcome FROM answer_requests WHERE claim_id = ?1 AND outcome IS NOT NULL
-         ORDER BY requested_seq DESC, request_id DESC",
-    )?;
-    let recent_answer_outcomes = outcomes
-        .query_map([view.claim.as_ref()], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
     let lane = facts::load_claim_lane(connection, &view.claim)?;
     let (kind, payload, closure_unix): (Option<String>, Option<String>, Option<u64>) = connection
-        .query_row(
+        .prepare_cached(
             "SELECT closure_kind, closure_json, closure_unix FROM claims WHERE claim_id = ?1",
-            [view.claim.as_ref()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        )?
+        .query_row([view.claim.as_ref()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()?
         .unwrap_or((None, None, None));
     let closure = match (kind.as_deref(), payload.as_deref()) {
@@ -938,8 +1091,8 @@ fn claim_status(
         running_jobs,
         pending_launch,
         launch_refusals,
-        pending_answers,
-        recent_answer_outcomes,
+        pending_answers: 0,
+        recent_answer_outcomes: Vec::new(),
         fallback: None,
         cost: None,
         lane,
@@ -958,23 +1111,23 @@ fn claim_status(
 fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> MonitorReply {
     let reply = match target {
         InspectTarget::Job(job_ref) => {
-            let jobs = match facts::load_jobs(connection, claim) {
-                Ok(jobs) => jobs,
+            let job = match facts::load_job(connection, claim, job_ref) {
+                Ok(Some(job)) => job,
+                Ok(None) => return MonitorReply::Error(MonitorError::NotFound),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
-            let Some(job) = jobs.into_iter().find(|job| job.r#ref == *job_ref) else {
-                return MonitorReply::Error(MonitorError::NotFound);
-            };
-            let results = match facts::load_job_results(connection, claim) {
-                Ok(results) => results
-                    .into_iter()
-                    .filter(|result| result.binding.job == *job_ref)
-                    .collect(),
-                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            };
-            // ISO-3：suspect 取自全部事故歷史（含已裁決），不取 ClaimFacts 的未裁決清單。
-            let isolation_suspect = match facts::load_isolation_incidents(connection) {
-                Ok(incidents) => incidents.iter().any(|incident| incident.1 == *job_ref),
+            let mut results = Vec::new();
+            if facts::visit_job_results(connection, claim, &mut |result| {
+                if result.binding.job == *job_ref {
+                    results.push(result);
+                }
+            })
+            .is_err()
+            {
+                return MonitorReply::Error(MonitorError::Malformed);
+            }
+            let isolation_suspect = match facts::has_isolation_incident(connection, job_ref) {
+                Ok(suspect) => suspect,
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
             let sql =
@@ -1001,14 +1154,13 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
             }
         }
         InspectTarget::Candidate(candidate_id) => {
-            let candidates = match facts::load_candidates(connection, claim) {
-                Ok(candidates) => candidates,
+            let candidate = match facts::load_matching_candidates(connection, claim, &|id| {
+                id == candidate_id
+            }) {
+                Ok(candidates) => candidates.into_iter().next(),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
-            let Some(candidate) = candidates
-                .into_iter()
-                .find(|candidate| candidate.id == *candidate_id)
-            else {
+            let Some(candidate) = candidate else {
                 return MonitorReply::Error(MonitorError::NotFound);
             };
             match serde_json::to_value(candidate) {
@@ -1017,15 +1169,10 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
             }
         }
         InspectTarget::Evidence(evidence_id) => {
-            let evidence = match facts::load_evidence(connection, claim) {
-                Ok(evidence) => evidence,
+            let evidence = match facts::load_evidence_by_id(connection, claim, evidence_id) {
+                Ok(Some(evidence)) => evidence,
+                Ok(None) => return MonitorReply::Error(MonitorError::NotFound),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            };
-            let Some(evidence) = evidence
-                .into_iter()
-                .find(|evidence| evidence.id == *evidence_id)
-            else {
-                return MonitorReply::Error(MonitorError::NotFound);
             };
             match serde_json::to_value(evidence) {
                 Ok(value) => InspectView::Evidence(value),
@@ -1044,17 +1191,30 @@ fn load_job_runtime(runtime_root: &Path, job: &JobRef) -> Option<RuntimeRecord> 
     (runtime.job == *job).then_some(runtime)
 }
 
-fn runtime_status(connection: &Connection) -> MonitorReply {
-    match runtime_status_view(connection) {
-        Ok(view) => MonitorReply::RuntimeStatus(view),
-        Err(_) => MonitorReply::Error(MonitorError::Malformed),
+struct ReplyLimit {
+    max_json_line: usize,
+    exceeded: bool,
+}
+
+impl ReplyLimit {
+    fn new(max_json_line: usize) -> Self {
+        Self {
+            max_json_line,
+            exceeded: false,
+        }
     }
 }
 
 fn runtime_status_view(
     connection: &Connection,
+    limit: &mut ReplyLimit,
 ) -> Result<RuntimeStatusView, thala_store::connection::StoreError> {
-    let mut view = facts::load_runtime_status(connection, current_unix_seconds())?;
+    let (mut view, exceeded) = facts::load_runtime_status_with_limit(
+        connection,
+        current_unix_seconds(),
+        limit.max_json_line,
+    )?;
+    limit.exceeded = exceeded;
     super::m4::refresh::augment_runtime_status(&mut view, connection)?;
     super::m4::disk::augment_runtime_status(&mut view);
     Ok(view)
@@ -1174,61 +1334,6 @@ fn doctor(connection: &Connection) -> MonitorReply {
             match crate::harvest::planner_output_doctor_entries(connection) {
                 Ok(entries) => view.entries.extend(entries),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            }
-            for claim in match facts::load_open_claims(connection) {
-                Ok(claims) => claims,
-                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-            } {
-                let jobs = match facts::load_jobs(connection, &claim.id) {
-                    Ok(jobs) => jobs,
-                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-                };
-                let results = match facts::load_job_results(connection, &claim.id) {
-                    Ok(results) => results,
-                    Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-                };
-                let latest = jobs
-                    .iter()
-                    .filter(|job| {
-                        job.persona == thala_domain::persona::Persona::Planner
-                            && matches!(
-                                job.state,
-                                thala_domain::job::JobState::Terminal { collected: true }
-                            )
-                    })
-                    .filter_map(|job| {
-                        results
-                            .iter()
-                            .find(|result| result.binding.job == job.r#ref)
-                            .map(|result| (job, result))
-                    })
-                    .max_by_key(|(_, result)| result.result_seq);
-                if let Some((job, result)) = latest {
-                    if matches!(
-                        result.outcome,
-                        thala_domain::job::JobOutcome::Failed(
-                            thala_domain::job::FailureClass::OutputInvalid
-                        )
-                    ) {
-                        match facts::planner_output_diagnostic(connection, &job.r#ref) {
-                            Ok(Some(path)) => view.entries.push(DoctorEntry {
-                                kind: DoctorKind::JobUndetermined,
-                                claim: Some(claim.id.clone()),
-                                job: Some(job.r#ref.clone()),
-                                detail: format!(
-                                    "planner 輸出無效；出錯欄位 path: {}",
-                                    if path.is_empty() {
-                                        "無法定位"
-                                    } else {
-                                        &path
-                                    }
-                                ),
-                            }),
-                            Ok(None) => {}
-                            Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-                        }
-                    }
-                }
             }
             match facts::load_runtime_agent_observations(connection) {
                 Ok((records, _)) => view
@@ -1482,6 +1587,132 @@ mod tests {
     }
 
     #[test]
+    fn status_validates_pending_answers_even_when_only_the_count_is_requested() {
+        let (_root, db, claim, _) = fixture();
+        let insert = |seq: i64, answer: &str| {
+            db.execute(
+                "INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq)
+                 VALUES (?1, ?2, ?3, ?4, 'main_agent_cli', ?5)",
+                rusqlite::params![
+                    format!("request-{seq}"),
+                    claim.as_ref(),
+                    serde_json::to_string(&Question::FinalApproval(ShipCandidateId::from("ship"))).unwrap(),
+                    answer,
+                    seq,
+                ],
+            ).unwrap();
+        };
+        let answer = serde_json::to_string(&AnswerRecord::Approve).unwrap();
+        insert(1, &answer);
+        insert(2, &answer);
+        let MonitorReply::Status(status) = super::status(&db, Some(&claim)) else {
+            panic!("status 查詢失敗");
+        };
+        assert_eq!(status.claims[0].pending_answers, 2);
+        insert(3, "{");
+        for target in [None, Some(&claim)] {
+            assert_eq!(
+                super::status(&db, target),
+                MonitorReply::Error(super::MonitorError::Malformed)
+            );
+        }
+    }
+
+    #[test]
+    fn status_keeps_answers_scoped_and_ordered_across_claims() {
+        let (_root, db, claim, template) = fixture();
+        let question =
+            serde_json::to_string(&Question::FinalApproval(ShipCandidateId::from("ship"))).unwrap();
+        let answer = serde_json::to_string(&AnswerRecord::Approve).unwrap();
+        // 不在清單內的 view 即使有損壞的回答也不得污染其他 claim。
+        db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        for i in 0..=513 {
+            let mut view = template.clone();
+            view.claim = ClaimId::from(format!("案'{i:03}"));
+            tx.execute(
+                "INSERT INTO derived_views VALUES (?1,?2,?3,'test',?4)",
+                rusqlite::params![
+                    view.claim.as_ref(),
+                    view.facts_seq.0,
+                    serde_json::to_string(&view).unwrap(),
+                    view.derived_unix
+                ],
+            )
+            .unwrap();
+            let id = view.claim.as_ref();
+            tx.execute(
+                "INSERT INTO answer_requests VALUES (?1,?2,?3,?4,'main_agent_cli',1,NULL,NULL)",
+                rusqlite::params![
+                    format!("q{i}"),
+                    id,
+                    question,
+                    if i == 513 { "{" } else { &answer }
+                ],
+            )
+            .unwrap();
+            if i % 3 == 0 {
+                tx.execute(
+                    "INSERT INTO answer_requests VALUES
+                     (?1,?2,'{','{','main_agent_cli',3,'applied',1),
+                     (?3,?2,'{','{','main_agent_cli',2,'unsupported',2),
+                     (?4,?2,'{','{','main_agent_cli',3,'claim_closed',3)",
+                    rusqlite::params![format!("a{i}"), id, format!("z{i}"), format!("c{i}")],
+                )
+                .unwrap();
+            }
+        }
+        tx.execute(
+            "UPDATE derived_views SET view_json='{' WHERE claim_id=?1",
+            ["案'513"],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let MonitorReply::Status(status) = super::status(&db, None) else {
+            panic!("跨 claim 的 status 查詢失敗");
+        };
+        assert_eq!(status.claims.len(), 514);
+        for item in &status.claims {
+            if item.claim == claim {
+                assert_eq!(item.pending_answers, 0);
+                assert!(item.recent_answer_outcomes.is_empty());
+                continue;
+            }
+            let index: usize = item
+                .claim
+                .as_ref()
+                .strip_prefix("案'")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_ne!(index, 513);
+            assert_eq!(item.pending_answers, 1);
+            if index % 3 == 0 {
+                assert_eq!(
+                    item.recent_answer_outcomes,
+                    ["claim_closed", "applied", "unsupported"]
+                );
+            } else {
+                assert!(item.recent_answer_outcomes.is_empty());
+            }
+        }
+        db.execute(
+            "INSERT INTO answer_requests VALUES
+             ('bad',?1,?2,'{','main_agent_cli',4,NULL,NULL)",
+            rusqlite::params!["案'512", question],
+        )
+        .unwrap();
+        assert_eq!(
+            super::status(&db, None),
+            MonitorReply::Error(super::MonitorError::Malformed)
+        );
+        assert!(matches!(
+            super::status(&db, Some(&claim)),
+            MonitorReply::Status(_)
+        ));
+    }
+
+    #[test]
     fn status_includes_view_without_claim_row() {
         let (_root, db, _claim, template) = fixture();
         db.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
@@ -1532,6 +1763,88 @@ mod tests {
         assert!(!super::status_view_claims(&db).unwrap().contains(&claim));
         assert!(
             matches!(super::status(&db, Some(&claim)), MonitorReply::Status(view) if view.claims.len() == 1)
+        );
+    }
+
+    #[test]
+    fn doctor_keeps_first_planner_result_and_job_order_for_ties() {
+        use thala_domain::ids::JobId;
+        use thala_domain::job::{
+            FailureClass, JobOutcome, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+        };
+        use thala_domain::persona::Persona;
+        use thala_store::write::{accept_job_result, insert_job};
+
+        let (root, db, claim, _) = fixture();
+        let mut job = ClaimFactsBuilder::scenario_a().jobs.remove(0);
+        job.claim = claim;
+        job.persona = Persona::Planner;
+        job.current = true;
+        job.state = JobState::Terminal { collected: true };
+        // 結果順序與建立順序相反，同序號的最新結果要選最後建立的 job。
+        for (name, seq) in [("b", 12), ("a", 11), ("z", 13), ("c", 13)] {
+            job.r#ref.job = JobId::from(name);
+            job.last_runtime_envelope = Some(RuntimeEnvelope {
+                runtime_instance_id: name.into(),
+                pid: 1,
+                process_start_time: 2,
+                process_group_id: 3,
+                nonce: name.into(),
+            });
+            insert_job(&db, &job).unwrap();
+            let outcome = if seq == 13 {
+                db.execute(
+                    "INSERT INTO planner_output_diagnostics VALUES (?1,?2,'/stage',?3)",
+                    rusqlite::params![name, job.r#ref.attempt, seq],
+                )
+                .unwrap();
+                JobOutcome::Failed(FailureClass::OutputInvalid)
+            } else {
+                JobOutcome::Completed {
+                    payload: serde_json::Value::Null,
+                }
+            };
+            let result = JobResult {
+                binding: JobResultBinding {
+                    job: job.r#ref.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    runtime_instance_id: name.into(),
+                    resolved_agent_model: job.agent_model.clone(),
+                    actual_build: job.input.expected_build,
+                },
+                outcome,
+                used_skills: vec![],
+                result_seq: Seq(seq),
+                terminal_exit: Some(0),
+            };
+            accept_job_result(&db, &job, &result).unwrap();
+        }
+        let copy_result = |seq, payload: &str| {
+            db.execute(
+            "INSERT INTO job_results(job_id,attempt,result_seq,binding_json,outcome,payload_json,acceptance,actual_build_id)
+             SELECT job_id,attempt,?1,binding_json,'completed',?2,'history_only',actual_build_id
+             FROM job_results WHERE job_id='a' AND result_seq=11",
+            rusqlite::params![seq,payload],
+        ).unwrap()
+        };
+        assert_eq!(copy_result(14, "null"), 1);
+        let doctor = || query(&db, &MonitorQuery::Doctor, root.path(), root.path());
+        let MonitorReply::Doctor(view) = doctor() else {
+            panic!("doctor 查詢失敗")
+        };
+        let jobs: Vec<_> = view
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == DoctorKind::JobUndetermined)
+            .map(|entry| entry.job.as_ref().unwrap().job.as_ref())
+            .collect();
+        assert_eq!(jobs, ["b", "a", "c"]);
+        // 命中後仍需驗證其餘結果。
+        assert_eq!(copy_result(15, "{"), 1);
+        assert_eq!(
+            doctor(),
+            MonitorReply::Error(super::MonitorError::Malformed)
         );
     }
 
@@ -1804,6 +2117,110 @@ mod tests {
     }
 
     #[test]
+    fn repeated_discoveries_respect_the_wire_limit_and_later_errors() {
+        use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+        use thala_domain::projection::MonitorError;
+        use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+        let root = tempfile::tempdir().unwrap();
+        let db = thala_store::connection::open_in_memory().unwrap();
+        let models = (0..32).map(|n| format!("模型-{n}\\\"")).collect::<Vec<_>>();
+        let discovery = DiscoveryRecord {
+            harness: HarnessKind::Codex,
+            unavailable_reason: None,
+            cli_present: true,
+            version: None,
+            available_models: models.clone(),
+            login: LoginState::Unknown,
+            quota_readable: false,
+            skill_support: SkillSupport::Unknown,
+            signals: Default::default(),
+            observed_unix: super::current_unix_seconds(),
+            login_failure_valid_until_unix: None,
+        };
+        let snapshot = Snapshot::new(
+            SnapshotKind::AgentCapability,
+            Seq(1),
+            SnapshotBody::AgentCapability {
+                available: vec![],
+                discovered: vec![discovery],
+            },
+        )
+        .unwrap();
+        thala_store::write::insert_snapshot(&db, &snapshot).unwrap();
+        let read = |request: &MonitorQuery, limit| {
+            super::query_with_limit(&db, request, root.path(), root.path(), || {}, || {}, limit)
+        };
+        for request in [
+            MonitorQuery::RuntimeStatus,
+            MonitorQuery::Status { claim: None },
+        ] {
+            let full = query(&db, &request, root.path(), root.path());
+            let view = match &full {
+                MonitorReply::RuntimeStatus(view) => view,
+                MonitorReply::Status(status) => &status.runtime,
+                _ => panic!("缺少狀態回覆"),
+            };
+            assert_eq!(view.agents.len(), models.len());
+            assert!(view.agents.iter().all(|agent| agent
+                .discovery
+                .as_ref()
+                .unwrap()
+                .available_models
+                == models));
+            let len = serde_json::to_vec(&full).unwrap().len() + 1;
+            for limit in [0, 1024, len - 1, len, len + 1] {
+                let reply = read(&request, limit);
+                assert_eq!(reply.is_none(), limit <= 1024);
+                assert_eq!(
+                    super::reply_line(reply.as_ref(), limit).unwrap(),
+                    super::reply_line(&full, limit).unwrap()
+                );
+            }
+        }
+        // 超限時後續 gate 讀取仍須執行。一般錯誤能在回覆後繼續讀取同一條連線。
+        db.execute_batch("DROP TABLE dispatch_gates").unwrap();
+        let reply = read(&MonitorQuery::RuntimeStatus, 1024).unwrap();
+        assert!(matches!(
+            reply,
+            MonitorReply::Error(MonitorError::Malformed)
+        ));
+        assert!(!super::reply_line(&reply, 1024).unwrap().1);
+    }
+
+    #[test]
+    fn reply_limit_includes_newline_and_never_sends_a_partial_reply() {
+        let reply = MonitorReply::Events {
+            events: Vec::new(),
+            next: MonitorCursor(42),
+        };
+        let mut expected = serde_json::to_vec(&reply).unwrap();
+        expected.push(b'\n');
+        let mut error = serde_json::to_vec(&MonitorReply::Error(
+            thala_domain::projection::MonitorError::Malformed,
+        ))
+        .unwrap();
+        error.push(b'\n');
+        for limit in [0, expected.len() - 1, expected.len(), expected.len() + 1] {
+            let (sent, too_large) = super::reply_line(&reply, limit).unwrap();
+            assert_eq!(too_large, limit < expected.len());
+            assert_eq!(&sent, if too_large { &error } else { &expected });
+        }
+        let text = "\0".repeat(4096);
+        let (size, bytes) = super::encode_json(&text, 32).unwrap();
+        assert_eq!(size, 2 + 6 * text.len());
+        assert!(bytes.len() < 32);
+    }
+
+    #[test]
+    fn encoded_size_includes_escaped_characters_and_utf8() {
+        let text = "\0\t\n\\\"中文🙂".repeat(500);
+        assert_eq!(
+            super::json_size(&text).unwrap(),
+            serde_json::to_vec(&text).unwrap().len()
+        );
+    }
+
+    #[test]
     fn s15_2_event_page_bounds_rows_and_json_bytes() {
         let (_root, database, claim, view) = fixture();
         let baseline: i64 = database
@@ -1934,6 +2351,38 @@ mod tests {
     }
 
     #[test]
+    fn blocked_monitor_io_keeps_the_poll_limit_and_observes_stop() {
+        let stop = AtomicBool::new(false);
+        let request_stop = |timeout| {
+            assert!(timeout <= super::IO_POLL_INTERVAL);
+            assert!(!stop.swap(true, Ordering::AcqRel));
+        };
+        let received = super::read_json_line_with_hooks(
+            &mut WouldBlockReader,
+            &stop,
+            Duration::from_secs(30),
+            MAX_JSON_LINE,
+            |_, _| {},
+            |_, timeout| request_stop(timeout),
+        )
+        .unwrap();
+        assert!(received.is_none());
+        assert!(stop.swap(false, Ordering::AcqRel));
+
+        let sent = super::write_all_until_deadline_with_hook(
+            &mut WouldBlockWriter,
+            b"reply",
+            Instant::now() + Duration::from_secs(10),
+            Some(&stop),
+            |_, _| {},
+            |_, timeout| request_stop(timeout),
+        )
+        .unwrap();
+        assert!(!sent);
+        assert!(stop.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn s15_3_idle_request_reader_times_out_and_returns() {
         let mut reader = WouldBlockReader;
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1951,6 +2400,68 @@ mod tests {
         let mut line = vec![b'x'; content_len];
         line.push(b'\n');
         line
+    }
+
+    #[test]
+    fn request_spaces_across_reads_preserve_strings_framing_and_errors() {
+        let stop = AtomicBool::new(false);
+        let request = br#"{"protocol":3,"query":{  "query":"status","claim":"a        b   "}}"#;
+        let mut wire = b"      ".to_vec();
+        wire.extend_from_slice(request);
+        wire.extend_from_slice(b"       \n");
+        let limit = wire.len();
+        wire.extend_from_slice(b"  {}   \n     ");
+        for capacity in 1..=limit + 2 {
+            let mut reader = io::BufReader::with_capacity(capacity, wire.as_slice());
+            let mut next = || {
+                read_json_line_with_timeout_hook(
+                    &mut reader,
+                    &stop,
+                    Duration::from_secs(1),
+                    limit,
+                    |_, _| {},
+                )
+                .unwrap()
+            };
+            let first = next().unwrap();
+            assert_eq!(first.strip_suffix(b"\n").unwrap(), request);
+            assert_eq!(next().unwrap(), b"{}\n");
+            let blank = next().expect("空白行不能當作 EOF");
+            assert!(serde_json::from_slice::<super::MonitorRequest>(&blank).is_err());
+            assert!(next().is_none());
+
+            let mut reader = io::BufReader::with_capacity(capacity, wire.as_slice());
+            let err = read_json_line_with_timeout_hook(
+                &mut reader,
+                &stop,
+                Duration::from_secs(1),
+                limit - 1,
+                |_, _| {},
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn subscription_at_wire_limit_does_not_retain_padding() {
+        let stop = AtomicBool::new(false);
+        let mut request = br#"{"protocol":3,"query":{"query":"subscribe","after":0}}"#.to_vec();
+        request.resize(MAX_JSON_LINE - 1, b' ');
+        request.push(b'\n');
+        let mut reader = io::BufReader::new(request.as_slice());
+        let line = read_json_line_with_timeout(&mut reader, &stop, Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        assert!(line.capacity() < 1024);
+        let parsed = serde_json::from_slice::<super::MonitorRequest>(&line).unwrap();
+        assert!(matches!(parsed.query, MonitorQuery::Subscribe { .. }));
+        request.push(b'\n');
+        request[MAX_JSON_LINE - 1] = b' ';
+        let err =
+            read_json_line_with_timeout(&mut request.as_slice(), &stop, Duration::from_secs(1))
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -2096,6 +2607,43 @@ mod iso5_inspect_tests {
             panic!("job target must yield the job view: {view:?}");
         };
         (*isolation_suspect, serde_json::to_value(&view).unwrap())
+    }
+
+    #[test]
+    fn inspect_checks_later_incidents_after_a_match() {
+        let db = open_in_memory().unwrap();
+        let facts = ClaimFactsBuilder::new("inspect-incident-order")
+            .accepted_candidate("tree", "base")
+            .build();
+        let saved = write_claim_facts_fixture(&db, &facts).unwrap();
+        let job = &saved.jobs[0].r#ref;
+        let claim = &saved.claim.id;
+        let check = || super::inspect(&db, claim, &InspectTarget::Job(job.clone()));
+        thala_store::write::record_isolation_incident(
+            &db,
+            job,
+            claim,
+            "before_agent",
+            "leak",
+            "test",
+            10,
+        )
+        .unwrap();
+        assert!(matches!(
+            check(),
+            MonitorReply::Inspect(InspectView::Job {
+                isolation_suspect: true,
+                ..
+            })
+        ));
+        // 第二筆時間損壞。即使第一筆已確定有事故，也不可回傳部分結果。
+        db.execute_batch(
+            "INSERT INTO isolation_incidents
+             SELECT 'late',job_id,attempt,claim_id,'agent_exited',kind,reason,-1,detected_seq+1
+             FROM isolation_incidents;",
+        )
+        .unwrap();
+        assert_eq!(check(), MonitorReply::Error(super::MonitorError::Malformed));
     }
 
     #[test]

@@ -3,7 +3,6 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thala_domain::agent::{
@@ -1285,16 +1284,7 @@ fn run_child(
         .spawn()
         .map_err(|error| crate::platform::command_spawn_error(command, runtime_dir, error))?;
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-    let (status, timed_out) = loop {
-        match child.try_wait()? {
-            Some(status) => break (Some(status), false),
-            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            None => {
-                let _ = child.kill();
-                break (child.wait().ok(), true);
-            }
-        }
-    };
+    let (status, timed_out) = crate::platform::wait_for_child(&mut child, deadline, |_| Ok(()))?;
     Ok((status.and_then(|status| status.code()), timed_out))
 }
 
@@ -1418,7 +1408,7 @@ fn measure_worktree_as_current_uid(
     let baseline_matches_launch = baseline.as_ref().is_some_and(|baseline| {
         launch
             .checkout_baseline_digest
-            .is_some_and(|digest| Digest::of(baseline) == digest)
+            .is_some_and(|digest| Digest::of_slice(baseline) == digest)
     });
     if launch.checkout_baseline_digest.is_some() && !baseline_matches_launch {
         diagnostics.push("baseline.json digest does not match checkout_baseline_digest".into());
@@ -1475,13 +1465,13 @@ fn measure_worktree_as_current_uid(
         }
         None => None,
     };
-    let tracked_matches_baseline = match (baseline.as_ref(), current.as_ref()) {
-        (Some(before), Some(after)) => {
-            let mismatches = baseline_mismatch_paths(before, after);
+    let tracked_matches_baseline = match (baseline, current) {
+        (Some(mut before), Some(mut after)) => {
+            let mismatches = baseline_mismatch_paths(&mut before, &mut after);
             if !mismatches.is_empty() {
                 diagnostics.push(format!(
                     "tracked file baseline differs at paths: {:?}{}",
-                    mismatches.iter().take(16).collect::<Vec<_>>(),
+                    &mismatches[..mismatches.len().min(16)],
                     if mismatches.len() > 16 {
                         " (additional paths omitted)"
                     } else {
@@ -1744,14 +1734,12 @@ fn digest_path(path: &Path) -> io::Result<Digest> {
         return Err(invalid_data("tracked input is a symlink"));
     }
     if metadata.is_file() {
-        return Ok(thala_git::worktree::raw_bytes_digest(
-            &crate::envelope_io::read_limited_nofollow(path, 64 * 1024 * 1024)?,
-        ));
+        return crate::envelope_io::digest_limited_nofollow(path, 64 * 1024 * 1024);
     }
     if metadata.is_dir() {
         let mut entries = Vec::new();
         collect_tree_facts(path, path, &mut entries)?;
-        return Ok(Digest::of(&entries));
+        return Ok(Digest::of_slice(&entries));
     }
     Err(invalid_data("unsupported seed file type"))
 }
@@ -1761,10 +1749,8 @@ fn collect_tree_facts(
     directory: &Path,
     facts: &mut Vec<(String, u32, Digest)>,
 ) -> io::Result<()> {
-    let mut children = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
-    children.sort_by_key(|entry| entry.file_name());
-    for entry in children {
-        let path = entry.path();
+    for name in crate::platform::sorted_children(directory)? {
+        let path = directory.join(name);
         let metadata = fs::symlink_metadata(&path)?;
         if metadata.file_type().is_symlink() {
             return Err(invalid_data("seed tree contains a symlink"));
@@ -1787,34 +1773,46 @@ fn collect_tree_facts(
                 path.extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")),
             );
-            let digest = thala_git::worktree::raw_bytes_digest(
-                &crate::envelope_io::read_limited_nofollow(&path, 64 * 1024 * 1024)?,
-            );
+            let digest = crate::envelope_io::digest_limited_nofollow(&path, 64 * 1024 * 1024)?;
             facts.push((relative, mode, digest));
         }
     }
     Ok(())
 }
 
-fn baseline_mismatch_paths(
-    left: &[TrackedFileBaseline],
-    right: &[TrackedFileBaseline],
-) -> Vec<String> {
-    let as_map = |items: &[TrackedFileBaseline]| {
+fn baseline_mismatch_paths<'a>(
+    left: &'a mut [TrackedFileBaseline],
+    right: &'a mut [TrackedFileBaseline],
+) -> Vec<&'a str> {
+    if left == right {
+        return Vec::new();
+    }
+
+    // 正常輸入已依路徑排序。異序輸入穩定排序，相同路徑沿用最後一筆。
+    fn ordered(items: &mut [TrackedFileBaseline]) -> impl Iterator<Item = &TrackedFileBaseline> {
+        if items.windows(2).any(|pair| pair[0].path > pair[1].path) {
+            items.sort_by(|a, b| a.path.cmp(&b.path));
+        }
         items
-            .iter()
-            .map(|item| (item.path.clone(), (item.mode, item.digest)))
-            .collect::<BTreeMap<_, _>>()
-    };
-    let left = as_map(left);
-    let right = as_map(right);
-    left.keys()
-        .chain(right.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|path| left.get(path) != right.get(path))
-        .collect()
+            .chunk_by(|a, b| a.path == b.path)
+            .filter_map(|chunk| chunk.last())
+    }
+
+    let mut left = ordered(left).peekable();
+    let mut right = ordered(right).peekable();
+    // 多取一筆即可判斷診斷是否省略後續路徑。
+    let mut paths = Vec::new();
+    while paths.len() < 17 {
+        let path = match (left.peek().copied(), right.peek().copied()) {
+            (Some(a), Some(b)) => a.path.as_str().min(b.path.as_str()),
+            (Some(item), None) | (None, Some(item)) => item.path.as_str(),
+            (None, None) => break,
+        };
+        if left.next_if(|item| item.path == path) != right.next_if(|item| item.path == path) {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
 fn payload_is_unparseable(path: &Path, launch: &LaunchRecord) -> bool {
@@ -1910,7 +1908,7 @@ fn adopt_mechanically_observed_skills(
                 .any(|(observed_name, _)| observed_name == name)
         });
         collected.used_skills.extend(mechanically_observed);
-        collected.used_skills.sort();
+        collected.used_skills.sort_unstable();
         collected.used_skills.dedup();
     }
     collected.skill_usage_reported = true;
@@ -1932,6 +1930,58 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 
 #[cfg(test)]
 mod launch_validation_tests {
+    #[test]
+    fn baseline_paths_keep_last_value_and_first_sixteen_plus_omission() {
+        use super::{baseline_mismatch_paths, Digest, TrackedFileBaseline};
+        let file = |path: &str, mode, byte| TrackedFileBaseline {
+            path: path.to_owned(),
+            mode,
+            digest: Digest([byte; 32]),
+        };
+        let mut left = vec![
+            file("z", 2, 3),
+            file("d", 2, 4),
+            file("a", 2, 1),
+            file("b", 2, 1),
+            file("c", 2, 1),
+            file("d", 2, 1),
+        ];
+        let mut right = vec![
+            file("a", 2, 3),
+            file("e", 2, 5),
+            file("c", 1, 1),
+            file("d", 2, 1),
+            file("a", 2, 1),
+            file("b", 2, 4),
+        ];
+        fn reported(items: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+            items
+                .into_iter()
+                .take(17)
+                .map(|p| p.as_ref().to_owned())
+                .collect()
+        }
+        assert_eq!(
+            reported(baseline_mismatch_paths(&mut left, &mut right)),
+            ["b", "c", "e", "z"]
+        );
+        let mut paths = (0..24)
+            .rev()
+            .map(|i| file(&format!("file-{i:02}"), 1, 2))
+            .collect::<Vec<_>>();
+        let mut equal = paths.clone();
+        assert!(reported(baseline_mismatch_paths(&mut paths, &mut equal)).is_empty());
+        let first = (0..17).map(|i| format!("file-{i:02}")).collect::<Vec<_>>();
+        assert_eq!(
+            reported(baseline_mismatch_paths(&mut paths, &mut [])),
+            first
+        );
+        assert_eq!(
+            reported(baseline_mismatch_paths(&mut [], &mut equal)),
+            first
+        );
+    }
+
     #[test]
     fn s11_6_container_wrapper_refuses_same_uid_or_privileged_identity() {
         use thala_domain::job::JobIsolation::{SameUidOptIn, UidSeparated};

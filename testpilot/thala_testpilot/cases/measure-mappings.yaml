@@ -1,0 +1,16 @@
+id: measure-mappings
+name: 分開記錄七種執行方式的峰值記憶體及 Linux smaps
+tools:
+- cargo
+- rustc
+- 'true'
+steps:
+- id: run
+  command:
+  - mappings
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    workloads: 7
+    samples: 21

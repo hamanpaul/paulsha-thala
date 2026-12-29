@@ -4,7 +4,10 @@ pub mod cli;
 pub mod core_loop;
 pub mod daemon;
 pub mod discovery;
+#[cfg(unix)]
+pub mod executable;
 pub mod harvest;
+mod isolated;
 pub mod launch;
 pub mod launch_recovery;
 pub mod monitor;
@@ -15,6 +18,7 @@ pub mod wp10_core;
 pub mod wp10_harvest;
 pub mod wp13;
 pub mod wp7;
+pub mod writable;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(windows)]
 use std::ffi::{OsStr, OsString};
@@ -38,6 +42,14 @@ pub(super) const TEST_JOB_UID: u32 = 23_001;
 pub(super) const TEST_JOB_GID: u32 = 23_004;
 pub(super) const TEST_CORE_UID: u32 = 23_003;
 pub(super) const TEST_CORE_GID: u32 = 23_003;
+
+/// 另開同一個測試執行檔，避免其他案例在 fork 時繼承剛寫入的執行檔。
+/// 保留原本的探測、注入與呼叫次數，其餘測試仍可平行執行。
+pub fn isolated_release_probe() -> bool {
+    let thread = std::thread::current();
+    let test = thread.name().expect("測試案例名稱");
+    isolated::run_in_child(test, "THALA_RELEASE_PROBE_CHILD", false)
+}
 
 /// Prepare the isolated test database before a real Core, daemon, or CLI opens it through
 /// `open_checked`. Production startup deliberately does not create or migrate the database.
@@ -818,6 +830,18 @@ fn wait_for_spawned_wrapper_children(root: &Path) {
 impl Drop for TestRuntime {
     fn drop(&mut self) {
         wait_for_spawned_wrapper_children(self.root.path());
+        // 測試可改寫設定內的路徑。只處理自己暫存目錄下的固定子目錄。
+        #[cfg(unix)]
+        if self
+            .root
+            .path()
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            for name in ["skill-cache", "skill-mounts", "releases"] {
+                let _ = writable::make_tree_writable(&self.root.path().join(name));
+            }
+        }
     }
 }
 
@@ -1109,7 +1133,21 @@ impl TestRuntime {
                     )
                 },
             )?;
-        let _ = repo_fixture.root;
+        if root_mode {
+            // 交給 Core 後，root 仍須能用一般 Git 操作此暫存 repo 作為對照組。
+            // 只在這個 TestRuntime 的 GIT_CONFIG_GLOBAL 信任它，不影響其他路徑。
+            repo_fixture.git(
+                &home,
+                &empty_git_config,
+                &xdg_config_dir,
+                &[
+                    "config",
+                    "--global",
+                    "safe.directory",
+                    &repo_dir.to_string_lossy(),
+                ],
+            )?;
+        }
 
         let monitor_endpoint = if cfg!(windows) {
             let state_dir = state.to_string_lossy().into_owned();
@@ -1934,39 +1972,54 @@ impl RepoFixture {
         let fixture = Self {
             root: root.to_path_buf(),
         };
+        let new_repo = cfg!(target_os = "linux")
+            && matches!(fs::symlink_metadata(root.join(".git")), Err(e) if e.kind() == io::ErrorKind::NotFound);
         fixture.git(
             home,
             global_config,
             xdg_config,
             &["init", "--quiet", "--initial-branch=main"],
         )?;
-        // 關閉 git 自動 gc／maintenance：否則 commit 會在背景建立又刪除
-        // .git/objects/maintenance.lock，與 root 模式的遞迴 chown 競態。設定寫入此 repo 的
-        // .git/config，不碰使用者全域設定。
-        fixture.git(
-            home,
-            global_config,
-            xdg_config,
-            &["config", "--local", "gc.auto", "0"],
-        )?;
-        fixture.git(
-            home,
-            global_config,
-            xdg_config,
-            &["config", "--local", "maintenance.auto", "false"],
-        )?;
-        fixture.git(
-            home,
-            global_config,
-            xdg_config,
-            &["config", "user.name", "Test Fixture"],
-        )?;
-        fixture.git(
-            home,
-            global_config,
-            xdg_config,
-            &["config", "user.email", "fixture@example.invalid"],
-        )?;
+        // 在 commit 前關閉背景 gc 和 maintenance，避免與 root 模式的遞迴 chown 爭用 maintenance.lock。
+        let settings = [
+            ("gc", "auto", "0"),
+            ("maintenance", "auto", "false"),
+            ("user", "name", "Test Fixture"),
+            ("user", "email", "fixture@example.invalid"),
+        ];
+        let config = root.join(".git/config");
+        if new_repo
+            && fs::symlink_metadata(&config).is_ok_and(|m| m.is_file())
+            && fs::read(&config).is_ok_and(|raw| {
+                raw.starts_with(b"[core]\n") && raw.ends_with(b"\n") && !raw[1..].contains(&b'[')
+            })
+        {
+            // 測試自己的新 repo 只有 Git 寫入的 core 設定，依 Git 格式合併追加四個固定值。
+            use std::io::Write;
+            let mut extra = Vec::new();
+            let mut previous = "";
+            for (section, key, value) in settings {
+                if section != previous {
+                    writeln!(extra, "[{section}]")?;
+                    previous = section;
+                }
+                writeln!(extra, "\t{key} = {value}")?;
+            }
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&config)?
+                .write_all(&extra)?;
+        } else {
+            // 已有設定或非預設模板仍由 Git 處理同名鍵。
+            for (section, key, value) in settings {
+                fixture.git(
+                    home,
+                    global_config,
+                    xdg_config,
+                    &["config", &format!("{section}.{key}"), value],
+                )?;
+            }
+        }
         fs::write(root.join("README.md"), "temporary repository fixture\n")?;
         fixture.git(home, global_config, xdg_config, &["add", "README.md"])?;
         fixture.git(

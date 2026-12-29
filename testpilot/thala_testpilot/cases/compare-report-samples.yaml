@@ -1,0 +1,18 @@
+id: compare-report-samples
+name: 比對 watch 取樣、換行邊界、損壞來源與報表內容
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - report_samples
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 322
+    workloads: 3
+    samples: 24

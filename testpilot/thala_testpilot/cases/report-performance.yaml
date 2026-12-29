@@ -1,0 +1,16 @@
+id: report-performance
+name: 核對已完成的 TestPilot 報告並依工作量計算目標倍率
+tools:
+- git
+steps:
+- id: run
+  command:
+  - report
+  timeout: 600
+pass_criteria:
+- step: run
+  equals:
+    failed: 0
+  at_least:
+    cases: 1
+    measurements: 1

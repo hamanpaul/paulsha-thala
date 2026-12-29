@@ -1,0 +1,17 @@
+id: probe-sqlite-memory
+name: 核對 SQLite 全域記憶體統計及讀取途中釋放頁面後的交易隔離
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - probe
+  - sqlite_memory
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    lines: 1
+    samples: 0

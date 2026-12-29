@@ -1,0 +1,20 @@
+id: measure-fault-exec
+name: 統計完整故障 gate 離線測試成功啟動的命令
+tools:
+- python3
+- git
+- bash
+- perf
+steps:
+- id: run
+  command:
+  - python
+  - fault_gate-exec
+  timeout: 4500
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    execs: 1
+    python_tests: 288

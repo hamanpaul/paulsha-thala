@@ -1,0 +1,22 @@
+id: egress-gate
+name: 外連判定與紀錄比對，由 gate 執行的 job
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - distribution
+  - gate
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 3
+    input_sha256: b178d371439a810b873b404628bf3e00dd3c6b92fa4af15be6133dae0663ba43
+    stdout_sha256: 684e9cf9042c53aaa3b4ac71b9d4bffc07defca909f134b2659fceab67c0a48e
+    stderr_sha256: 357f47a794a0910d63bddf5f89eb36d230d17418be44df5bd75330ee56ad1335
+    verdicts: 2
+    verdict_sha256: fd15356a31931c932a25730a71a5430a1df7c1a5d610665c45c151f2c815879d
+  at_least:
+    elapsed_ns: 1
+    peak_rss_kib: 1

@@ -1,0 +1,19 @@
+id: measure-jpv8-io
+name: 在原有派送時限測試記錄 SQLite 寫入鎖與落盤時間
+tools:
+- cargo
+- strace
+steps:
+- id: run
+  command:
+  - jpv8-io
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 3
+    syncs: 1
+    writes: 1

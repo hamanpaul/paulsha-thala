@@ -857,7 +857,7 @@ fn canonical_executable(path: &Path) -> io::Result<PathBuf> {
 
 /// Load a JSON configuration without expanding or reading environment variables.
 pub fn load_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
-    let mut config: DaemonConfig = serde_json::from_reader(File::open(path)?)
+    let mut config: DaemonConfig = serde_json::from_reader(io::BufReader::new(File::open(path)?))
         .map_err(|error| invalid_config(error.to_string()))?;
     if config.deployment == DeploymentKind::Local {
         if config.paths.credential_source_dir == default_credential_source_dir() {
@@ -1585,6 +1585,28 @@ mod tests {
         let path = directory.join("daemon.json");
         std::fs::write(&path, serde_json::to_vec(raw).unwrap()).unwrap();
         path
+    }
+
+    #[test]
+    fn config_reads_across_buffers_and_preserves_error_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config_file(dir.path(), &legacy_config_json());
+        let expected = load_config(&path).unwrap();
+        let mut bytes = vec![b' '; 16_383];
+        bytes.extend(std::fs::read(&path).unwrap());
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(load_config(&path).unwrap(), expected);
+
+        bytes.extend_from_slice(b"\n  trailing");
+        std::fs::write(&path, &bytes).unwrap();
+        let error = load_config(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            serde_json::from_reader::<_, DaemonConfig>(&bytes[..])
+                .unwrap_err()
+                .to_string()
+        );
     }
 
     #[cfg(unix)]

@@ -26,7 +26,7 @@ impl GateAttempt {
     fn new(deployment: DeploymentKind) -> Self {
         let root = tempfile::tempdir().unwrap();
         let config = config_at(root.path(), deployment);
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let facts = ClaimFactsBuilder::new("claim-iso4-rediscover")
             .accepted_candidate("tree-iso4-rediscover", "T0")
             .build();

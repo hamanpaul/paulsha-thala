@@ -1,0 +1,16 @@
+id: compare-doctor-cycle
+name: 比對七種外連記錄下的 doctor 讀取、去重、合併與整檔寫出
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - doctor-cycle
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    samples: 126
+    workloads: 7

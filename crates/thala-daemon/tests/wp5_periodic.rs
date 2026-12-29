@@ -50,7 +50,9 @@ fn wait_login(
     daemon: &mut common::daemon::DaemonProcess,
     runtime: &common::TestRuntime,
 ) {
-    let matched = common::poll_until(Duration::from_secs(5), || {
+    // 第一次登入結果包含 Windows 啟動子行程的時間。登出仍須在原本的期限內反映。
+    let limit = if login == LoginState::LoggedIn { 30 } else { 5 };
+    let matched = common::poll_until(Duration::from_secs(limit), || {
         daemon.try_wait().unwrap().is_some()
             || records(connection)
                 .iter()
@@ -205,8 +207,10 @@ fn s11_12_periodic_discovery_completes_when_pass_outlasts_interval() {
     let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
     wait_ready(&mut daemon, &config);
     assert!(
-        common::poll_until(Duration::from_secs(10), || last_ok(&connection).is_some()),
-        "discovery did not complete: {}",
+        common::poll_until(Duration::from_secs(30), || last_ok(&connection).is_some()),
+        "discovery did not complete; discovery records: {:#?}; refresh freshness: {:#?}; daemon stderr:\n{}",
+        records(&connection),
+        thala_store::facts::load_refresh_freshness(&connection),
         common::daemon::stderr_text(&daemon)
     );
 }

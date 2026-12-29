@@ -14,7 +14,7 @@
 //! - [`before_agent_allows_spawn`] 在失敗、逾時、拒收、洩漏或殘留時拒絕 spawn（§9.1(6)）。
 //! - 探針結果只取自 pipe，不採用 job 可寫目錄內的結果檔（F-ISO9）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -303,6 +303,7 @@ fn run_probe_batch(spec: &ProbeSpec, batch: &ProbeInput) -> Result<ProbeOutput, 
 
 /// 等待探針結束；超過 `deadline` 回 `Timeout`（由呼叫者殺掉探針）。
 fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, ProbeError> {
+    let wait = crate::platform::child_exit_waiter(child);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
@@ -312,7 +313,7 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, ProbeE
         if Instant::now() >= deadline {
             return Err(ProbeError::Timeout);
         }
-        thread::sleep(Duration::from_millis(5));
+        wait(Duration::from_millis(5));
     }
 }
 
@@ -427,7 +428,7 @@ fn checkpoint_spec_in(
                     .ok_or_else(|| ProbeError::Input("探針輸出位置含非 UTF-8 名稱".to_string()))?;
                 dir.expected_names.push(name.to_owned());
             }
-            dir.expected_names.sort();
+            dir.expected_names.sort_unstable();
             dir.expected_names.dedup();
         }
     }
@@ -555,7 +556,7 @@ fn attempt_self_dirs(
             let baseline: Vec<TrackedFileBaseline> =
                 serde_json::from_slice(&fs::read(runtime.join("baseline.json"))?)
                     .map_err(io::Error::other)?;
-            if expected_digest != thala_domain::digest::Digest::of(&baseline) {
+            if expected_digest != thala_domain::digest::Digest::of_slice(&baseline) {
                 return Err(io::Error::other("探針 checkout baseline 摘要不符"));
             }
             for file in baseline {
@@ -960,17 +961,27 @@ pub fn job_isolation_verdict(connection: &Connection, job: &JobRef) -> Isolation
             .iter()
             .find(|probe| probe.job == *job && probe.checkpoint == checkpoint)
     };
-    let before = find(JobCheckpointKind::BeforeAgent);
-    let after = find(JobCheckpointKind::AgentExited);
+    probe_pair_verdict(
+        job,
+        find(JobCheckpointKind::BeforeAgent),
+        find(JobCheckpointKind::AgentExited),
+    )
+}
+
+fn probe_pair_verdict(
+    job: &JobRef,
+    before: Option<&IsolationProbeRecord>,
+    after: Option<&IsolationProbeRecord>,
+) -> IsolationVerdict {
     if let (Some(before), Some(after)) = (before, after) {
-        let sorted = |leaked: &[String]| {
-            let mut paths = leaked.to_vec();
-            paths.sort();
+        fn sorted(leaked: &[String]) -> Vec<&String> {
+            let mut paths = leaked.iter().collect::<Vec<_>>();
+            paths.sort_unstable();
             paths
-        };
+        }
         if before.attempts != after.attempts
             || before.denied != after.denied
-            || sorted(&before.leaked) != sorted(&after.leaked)
+            || (before.leaked != after.leaked && sorted(&before.leaked) != sorted(&after.leaked))
         {
             return IsolationVerdict::Diverged { job: job.clone() };
         }
@@ -1014,42 +1025,71 @@ pub fn store_derived_doctor_entries(
 
     let claim_of = |job: &JobRef| -> Option<ClaimId> {
         connection
-            .query_row(
-                "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
-                params![job.job.as_ref(), job.attempt],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
+            .prepare_cached("SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2")
+            .ok()?
+            .query_row(params![job.job.as_ref(), job.attempt], |row| {
+                row.get::<_, String>(0)
+            })
             .ok()
-            .flatten()
             .map(ClaimId::from)
     };
-    let mut entries: Vec<DoctorEntry> = Vec::new();
-    let mut push = |entry: DoctorEntry| {
-        if !entries.contains(&entry) {
-            entries.push(entry);
-        }
+    // 告警按第一次出現的順序存放。索引只留位置，雜湊相同時仍比對整筆內容。
+    use std::hash::{BuildHasher, RandomState};
+    fn push_unique<T: Eq>(
+        entries: &mut Vec<T>,
+        positions: &mut hashbrown::HashTable<usize>,
+        entry: T,
+        hash: impl Fn(&T) -> u64,
+    ) {
+        positions
+            .entry(
+                hash(&entry),
+                |&i| entries[i] == entry,
+                |&i| hash(&entries[i]),
+            )
+            .or_insert_with(|| {
+                entries.push(entry);
+                entries.len() - 1
+            });
+    }
+    let hasher = RandomState::new();
+    let hash = |entry: &DoctorEntry| {
+        hasher.hash_one((
+            std::mem::discriminant(&entry.kind),
+            &entry.claim,
+            &entry.job,
+            &entry.detail,
+        ))
     };
+    let mut entries = Vec::new();
+    let mut positions = hashbrown::HashTable::<usize>::new();
+    let mut push =
+        |entries: &mut Vec<DoctorEntry>, entry| push_unique(entries, &mut positions, entry, hash);
 
     if let Ok(probes) = thala_store::facts::load_isolation_probes(connection) {
-        let mut jobs: Vec<&JobRef> = Vec::new();
+        // 每個檢查點只能寫一次。同輪已讀取全部探針，依 job 首次出現的順序判定。
+        let mut index = BTreeMap::new();
+        let mut jobs = Vec::new();
         for probe in &probes {
-            if !jobs.contains(&&probe.job) {
-                jobs.push(&probe.job);
+            let position = *index.entry(&probe.job).or_insert_with(|| {
+                jobs.push((&probe.job, None, None));
+                jobs.len() - 1
+            });
+            let (_, before, after) = &mut jobs[position];
+            match probe.checkpoint {
+                JobCheckpointKind::BeforeAgent => {
+                    before.get_or_insert(probe);
+                }
+                JobCheckpointKind::AgentExited => {
+                    after.get_or_insert(probe);
+                }
+                JobCheckpointKind::BeforeHarvest => {}
             }
         }
-        for job in jobs {
-            let has = |checkpoint: JobCheckpointKind| {
-                probes
-                    .iter()
-                    .any(|p| &p.job == job && p.checkpoint == checkpoint)
-            };
-            let verdict = if has(JobCheckpointKind::AgentExited) {
-                job_isolation_verdict(connection, job)
+        for (job, before, after) in jobs {
+            let verdict = if after.is_some() {
+                probe_pair_verdict(job, before, after)
             } else {
-                let before = probes
-                    .iter()
-                    .find(|p| &p.job == job && p.checkpoint == JobCheckpointKind::BeforeAgent);
                 match before {
                     Some(p) if !p.leaked.is_empty() => IsolationVerdict::Leak {
                         job: job.clone(),
@@ -1068,12 +1108,15 @@ pub fn store_derived_doctor_entries(
             let Some((_, detail)) = verdict_incident(&verdict) else {
                 continue;
             };
-            push(DoctorEntry {
-                kind: DoctorKind::IsolationLeak,
-                claim: claim_of(job),
-                job: Some(job.clone()),
-                detail,
-            });
+            push(
+                &mut entries,
+                DoctorEntry {
+                    kind: DoctorKind::IsolationLeak,
+                    claim: claim_of(job),
+                    job: Some(job.clone()),
+                    detail,
+                },
+            );
         }
     }
 
@@ -1083,19 +1126,25 @@ pub fn store_derived_doctor_entries(
         for (incident, job, claim, phase, kind, reason, ..) in incidents {
             // §9.1(2)、F-ISO4：schema 拒收另記 `ProbeResultRejected`；detail 即事故 reason（與 launch 當輪回報相同，併入時去重）。
             if kind == "probe_rejected" {
-                push(DoctorEntry {
-                    kind: DoctorKind::ProbeResultRejected,
-                    claim: Some(claim.clone()),
-                    job: Some(job.clone()),
-                    detail: reason.clone(),
-                });
+                push(
+                    &mut entries,
+                    DoctorEntry {
+                        kind: DoctorKind::ProbeResultRejected,
+                        claim: Some(claim.clone()),
+                        job: Some(job.clone()),
+                        detail: reason.clone(),
+                    },
+                );
             }
-            push(DoctorEntry {
-                kind: DoctorKind::IsolationLeak,
-                claim: Some(claim),
-                job: Some(job),
-                detail: format!("隔離事故 {incident} 未裁決（{phase}／{kind}）：{reason}"),
-            });
+            push(
+                &mut entries,
+                DoctorEntry {
+                    kind: DoctorKind::IsolationLeak,
+                    claim: Some(claim),
+                    job: Some(job),
+                    detail: format!("隔離事故 {incident} 未裁決（{phase}／{kind}）：{reason}"),
+                },
+            );
         }
     }
 
@@ -1104,49 +1153,58 @@ pub fn store_derived_doctor_entries(
     let mut worktree_jobs: Vec<JobRef> = Vec::new();
     if let Ok(rows) = thala_store::facts::load_worktree_digests(connection, None) {
         // 尚無 BeforeHarvest 列的 job 還沒到 harvest，不判定（與 harvest 端 stored_verdicts 一致）。
-        let harvested: Vec<_> = rows
+        let harvested: BTreeSet<_> = rows
             .iter()
             .filter(|row| row.checkpoint == JobCheckpointKind::BeforeHarvest)
-            .map(|row| row.job.clone())
+            .map(|row| &row.job)
             .collect();
-        let judged: Vec<_> = rows
-            .into_iter()
-            .filter(|row| harvested.contains(&row.job))
-            .collect();
-        for verdict in worktree_digest_verdict(&judged) {
+        for verdict in worktree_digest_verdict(&rows) {
             if let WitnessVerdict::WorktreeChanged { job, .. } = verdict {
-                worktree_jobs.push(job);
+                if harvested.contains(&job) {
+                    worktree_jobs.push(job);
+                }
             }
         }
     }
-    if let Ok(interventions) = thala_store::facts::load_interventions(connection) {
-        for record in interventions {
-            if record.source != InterventionSourceKind::DetectedByWitness {
-                continue;
-            }
-            let Some(key) = record.detection_key.as_deref() else {
-                continue;
-            };
-            let Some(rest) = key.strip_prefix("worktree:") else {
-                continue;
-            };
-            let Some((job, attempt)) = rest.rsplit_once(':') else {
-                continue;
-            };
-            let Ok(attempt) = attempt.parse::<u32>() else {
-                continue;
-            };
-            let job = JobRef {
-                job: JobId::from(job),
-                attempt,
-            };
-            if !worktree_jobs.contains(&job) {
-                worktree_jobs.push(job);
+    // 完成整批解碼才查詢 claim。任一列解碼失敗仍保留前面的 worktree 摘要。
+    let digests = worktree_jobs.len();
+    let mut seen = hashbrown::HashTable::<usize>::new();
+    let result = thala_store::facts::visit_interventions(connection, &mut |record| {
+        if record.source != InterventionSourceKind::DetectedByWitness {
+            return;
+        }
+        let Some((job, attempt)) = record
+            .detection_key
+            .as_deref()
+            .and_then(|key| key.strip_prefix("worktree:"))
+            .and_then(|rest| rest.rsplit_once(':'))
+        else {
+            return;
+        };
+        let Ok(attempt) = attempt.parse::<u32>() else {
+            return;
+        };
+        let job = JobRef {
+            job: JobId::from(job),
+            attempt,
+        };
+        // 摘要已按 job 去重，確實要合併第一筆介入時才索引它們。
+        let job_hash = |job: &JobRef| hasher.hash_one(job);
+        if seen.is_empty() {
+            for (i, existing) in worktree_jobs.iter().enumerate() {
+                seen.insert_unique(job_hash(existing), i, |&j| job_hash(&worktree_jobs[j]));
             }
         }
+        push_unique(&mut worktree_jobs, &mut seen, job, job_hash);
+    });
+    drop(seen);
+    if result.is_err() {
+        worktree_jobs.truncate(digests);
     }
+    // 這一類警告只在這裡產生。摘要和介入紀錄已合併到每個 job 一筆。
+    entries.reserve(worktree_jobs.len());
     for job in worktree_jobs {
-        push(DoctorEntry {
+        entries.push(DoctorEntry {
             kind: DoctorKind::WorktreeChangedBeforeHarvest,
             claim: claim_of(&job),
             job: Some(job),
@@ -1154,21 +1212,23 @@ pub fn store_derived_doctor_entries(
         });
     }
 
-    if let Ok(verdicts) = thala_store::facts::load_egress_verdicts(connection, None) {
-        for record in verdicts.iter().filter(|record| record.egress_suspect) {
-            let Ok(json) = serde_json::to_string(&record.verdict) else {
-                continue;
-            };
-            push(DoctorEntry {
-                kind: DoctorKind::UnexpectedEgress,
-                claim: record.job.as_ref().and_then(claim_of),
-                job: record.job.clone(),
-                detail: if egress_suspect_blocks(record, &verdicts) {
-                    format!("error: egress_suspect：{json}")
-                } else {
-                    format!("egress_suspect（owner R84：模型外連只記錄、揭露，不擋出關）：{json}")
+    if let Ok(suspects) = egress_suspects(connection) {
+        for (job, json, blocks) in suspects {
+            push(
+                &mut entries,
+                DoctorEntry {
+                    kind: DoctorKind::UnexpectedEgress,
+                    claim: job.as_ref().and_then(claim_of),
+                    job,
+                    detail: if blocks {
+                        format!("error: egress_suspect：{json}")
+                    } else {
+                        format!(
+                            "egress_suspect（owner R84：模型外連只記錄、揭露，不擋出關）：{json}"
+                        )
+                    },
                 },
-            });
+            );
         }
     }
     entries
@@ -1181,23 +1241,83 @@ pub fn store_derived_doctor_entries(
 ///   error，其他 `Violation`（模型外連）只是揭露；
 /// - 本筆判定不是違規（`Clean`／`NoHostEvidence`／`NoSamples`，suspect 由歷史黏著而來）→ 依同一 job
 ///   （或容器層）的全部歷史判定：有 host 保護違規、代理繞過或無法解釋的 suspect 才是 error。
-fn egress_suspect_blocks(
-    record: &thala_domain::trial::EgressVerdictRecord,
-    history: &[thala_domain::trial::EgressVerdictRecord],
-) -> bool {
-    use thala_domain::trial::{egress_history_blocks, egress_verdict_blocks, EgressVerdict};
-    match record.verdict {
-        EgressVerdict::Violation { .. } | EgressVerdict::JudgmentProxyBypass { .. } => {
-            egress_verdict_blocks(&record.verdict)
-        }
-        EgressVerdict::Clean | EgressVerdict::NoSamples | EgressVerdict::NoHostEvidence => {
-            let same: Vec<_> = history
-                .iter()
-                .filter(|other| other.job == record.job)
-                .collect();
-            egress_history_blocks(&same)
-        }
+fn egress_suspects(
+    connection: &Connection,
+) -> Result<impl Iterator<Item = (Option<JobRef>, String, bool)>, thala_store::connection::StoreError>
+{
+    use std::num::NonZeroUsize;
+    use thala_domain::trial::{egress_verdict_blocks, EgressHistoryFacts, EgressVerdict};
+    struct Alert {
+        job: Option<JobRef>,
+        json: String,
+        direct: Option<bool>,
     }
+    let mut history = BTreeMap::<_, (EgressHistoryFacts, [Option<NonZeroUsize>; 2])>::new();
+    let mut suspects = Vec::<Alert>::new();
+    let mut last = Vec::new();
+    let mut order = Vec::new();
+    thala_store::facts::visit_egress_verdicts(connection, None, |row| {
+        let direct = matches!(
+            row.verdict,
+            EgressVerdict::Violation { .. } | EgressVerdict::JudgmentProxyBypass { .. }
+        );
+        if !row.egress_suspect && !direct {
+            return;
+        }
+        // 非 suspect 的違規仍影響同一主體的歷史分類。不保留其餘 session、日期與判定內容。
+        let (facts, recent) = match history.get_mut(&row.job) {
+            Some(entry) => entry,
+            None => history.entry(row.job.clone()).or_default(),
+        };
+        facts.observe(&row.verdict, row.egress_suspect);
+        if row.egress_suspect {
+            if let Ok(json) = serde_json::to_string(&row.verdict) {
+                // 分開記錄直接違規與沿用歷史判定的最近一筆。內容相同時共用，
+                // 仍為每次出現保留位置，讀完後逐筆查詢當時的 claim。
+                let slot = &mut recent[usize::from(direct)];
+                if let Some(previous) = *slot {
+                    let previous = previous.get() - 1;
+                    if suspects[previous].json == json {
+                        if order.is_empty() {
+                            order.extend(0..suspects.len());
+                        }
+                        if previous >= last.len() {
+                            last.resize(suspects.len(), 0);
+                        }
+                        last[previous] = order.len();
+                        order.push(previous);
+                        return;
+                    }
+                }
+                if !order.is_empty() {
+                    order.push(suspects.len());
+                }
+                suspects.push(Alert {
+                    job: row.job,
+                    json,
+                    direct: direct.then(|| egress_verdict_blocks(&row.verdict)),
+                });
+                *slot = NonZeroUsize::new(suspects.len());
+            }
+        }
+    })?;
+    // 所有列成功解碼後，才依原序推導嚴重度與查詢 claim。保留逐筆查詢時的錯誤處理。
+    // 最後一次取用就移出內容。只有同一筆後面還會出現時才複製。
+    let unique = if order.is_empty() { suspects.len() } else { 0 };
+    Ok((0..unique)
+        .chain(order)
+        .enumerate()
+        .map(move |(position, i)| {
+            let alert = &mut suspects[i];
+            let blocks = alert
+                .direct
+                .unwrap_or_else(|| history[&alert.job].0.blocks());
+            if last.get(i).is_some_and(|end| position < *end) {
+                (alert.job.clone(), alert.json.clone(), blocks)
+            } else {
+                (alert.job.take(), std::mem::take(&mut alert.json), blocks)
+            }
+        }))
 }
 
 /// rv5 #5：job 的程序樹已結束（租約已寫 `processes_cleared_seq`，含之後已釋放者）或 job 已終態。
@@ -1491,7 +1611,7 @@ pub(crate) mod tests {
 
     /// 以 store 的真 schema 建一個 job 列（`isolation_probes` 的外鍵需要）；不碰真實 HOME。
     fn seeded_connection() -> rusqlite::Connection {
-        let connection = thala_store::connection::open_in_memory().expect("store");
+        let connection = thala_store::connection::open_fixture_in_memory().expect("store");
         seed_job_rows(&connection);
         connection
     }
@@ -2738,6 +2858,195 @@ pub(crate) mod tests {
             denied: 2 - leaked.len() as u32,
             leaked,
             residue_found,
+        }
+    }
+
+    #[test]
+    fn doctor_preserves_digest_jobs_when_a_later_intervention_is_invalid() {
+        let db = seeded_connection();
+        db.execute_batch(
+            "INSERT INTO worktree_digests VALUES ('job-1',1,'before_harvest',
+            hex(zeroblob(20)),hex(zeroblob(32)),1,1)",
+        )
+        .unwrap();
+        let add = |key: &str, actions: &str, seq: i64| {
+            db.execute(
+                "INSERT INTO interventions(intervention_id,taxonomy_revision,kind,source,
+                 actions_json,detail,detection_key,occurred_unix,recorded_unix,recorded_seq)
+              VALUES (?1,'r1','break_glass','detected_by_witness',?2,'detail',?1,1,1,?3)",
+                params![key, actions, seq],
+            )
+            .unwrap();
+        };
+        let jobs = || {
+            store_derived_doctor_entries(&db)
+                .into_iter()
+                .map(|entry| entry.job.unwrap())
+                .collect::<Vec<_>>()
+        };
+        let digest = job();
+        let other = JobRef {
+            job: JobId::from("other:task"),
+            attempt: 2,
+        };
+        for (i, key) in [
+            "worktree:other:task:2",
+            "worktree:job-1:1",
+            "worktree:other:task:02",
+            "worktree:other:task:bad",
+            "worktree:job-1:2",
+            "ops:1",
+        ]
+        .iter()
+        .enumerate()
+        {
+            add(key, r#"["direct_db"]"#, i as i64 + 1);
+        }
+        assert_eq!(
+            jobs(),
+            vec![
+                digest.clone(),
+                other,
+                JobRef {
+                    attempt: 2,
+                    ..job()
+                }
+            ]
+        );
+        add("ops:2", r#"["invalid"]"#, 7);
+        assert!(thala_store::facts::load_interventions(&db).is_err());
+        assert_eq!(jobs(), vec![digest]);
+    }
+
+    #[test]
+    fn doctor_keeps_distinct_alerts_and_the_order_of_their_first_occurrences() {
+        let db = seeded_connection();
+        for (i, host) in ["z.example", "a.example", "z.example"].iter().enumerate() {
+            let verdict = serde_json::json!({
+                "violation": {"job":null, "remote_addrs":["203.0.113.1:443"], "hosts":[host]}
+            });
+            db.execute(
+                "INSERT INTO egress_verdicts(session, egress_suspect, verdict_json, recorded_unix, recorded_seq)
+                 VALUES (?1, 1, ?2, ?3, ?3)",
+                params![format!("s{i}"), verdict.to_string(), i+1],
+            ).unwrap();
+        }
+        let entries = store_derived_doctor_entries(&db);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].detail.contains("z.example"));
+        assert!(entries[1].detail.contains("a.example"));
+    }
+
+    #[test]
+    fn doctor_checks_later_non_suspects_and_discards_all_egress_entries_on_decode_error() {
+        use thala_domain::trial::{EgressVerdict, EgressVerdictRecord};
+        let db = seeded_connection();
+        let row = |egress_suspect, verdict| EgressVerdictRecord {
+            session: "s".into(),
+            job: Some(job()),
+            egress_suspect,
+            verdict,
+            recorded_unix: 1,
+            recorded_seq: thala_domain::ids::Seq(0),
+        };
+        let violation = |addr: &str| EgressVerdict::Violation {
+            job: Some(job()),
+            remote_addrs: vec![addr.into()],
+            hosts: vec![],
+        };
+        let append = |records: &[_]| {
+            thala_store::write::record_egress_verdicts(&db, records).unwrap();
+            store_derived_doctor_entries(&db)
+        };
+        let entries = append(&[
+            row(true, EgressVerdict::NoSamples),
+            row(true, EgressVerdict::Clean),
+            row(false, violation("192.0.2.1:443")),
+            row(true, EgressVerdict::NoSamples),
+        ]);
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|entry| !entry.detail.starts_with("error:")));
+        assert!(entries[0].detail.ends_with(r#""no_samples""#));
+        assert!(entries[1].detail.ends_with(r#""clean""#));
+        let entries = append(&[row(false, violation("192.0.2.1:2376"))]);
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|entry| entry.detail.starts_with("error:")));
+        db.execute_batch(
+            r#"INSERT INTO egress_verdicts(session,egress_suspect,verdict_json,recorded_unix,recorded_seq)
+               VALUES ('bad',0,'"invalid"',1,1)"#,
+        ).unwrap();
+        assert!(store_derived_doctor_entries(&db).is_empty());
+    }
+
+    #[test]
+    fn repeated_alerts_keep_order_and_classify_against_later_events() {
+        use thala_domain::trial::{EgressVerdict, EgressVerdictRecord};
+        let db = seeded_connection();
+        let row = |egress_suspect, verdict| EgressVerdictRecord {
+            session: "s".into(),
+            job: Some(job()),
+            egress_suspect,
+            verdict,
+            recorded_unix: 1,
+            recorded_seq: thala_domain::ids::Seq(0),
+        };
+        let violation = |addr: &str| EgressVerdict::Violation {
+            job: Some(job()),
+            remote_addrs: vec![addr.into()],
+            hosts: vec![],
+        };
+        let direct = violation("192.0.2.2:443");
+        let records = [
+            row(true, EgressVerdict::NoSamples),
+            row(true, direct.clone()),
+            row(true, EgressVerdict::NoSamples),
+            row(true, direct.clone()),
+            row(false, violation("192.0.2.1:2376")),
+            row(true, EgressVerdict::Clean),
+        ];
+        thala_store::write::record_egress_verdicts(&db, &records).unwrap();
+        let actual: Vec<_> = super::egress_suspects(&db).unwrap().collect();
+        let expected: Vec<_> = records
+            .iter()
+            .filter(|row| row.egress_suspect)
+            .map(|row| {
+                (
+                    Some(job()),
+                    serde_json::to_string(&row.verdict).unwrap(),
+                    row.verdict != direct,
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn doctor_keeps_first_probe_order_and_separates_attempts() {
+        use JobCheckpointKind::*;
+        let db = seeded_connection();
+        let retry = JobRef {
+            attempt: 2,
+            ..job()
+        };
+        seed_job(&db, retry.job.as_ref(), retry.attempt);
+        for probe in [
+            derive_probe(retry.clone(), BeforeAgent, vec![], 0),
+            derive_probe(job(), BeforeAgent, vec![], 1),
+            derive_probe(job(), AgentExited, vec![], 0),
+            derive_probe(retry.clone(), AgentExited, vec!["changed".into()], 0),
+        ] {
+            thala_store::write::record_isolation_probe(&db, &probe).unwrap();
+        }
+        let entries = store_derived_doctor_entries(&db);
+        assert_eq!(entries.len(), 2);
+        for (entry, expected) in entries.iter().zip([retry, job()]) {
+            assert_eq!(entry.job.as_ref(), Some(&expected));
+            let direct = job_isolation_verdict(&db, &expected);
+            assert_eq!(entry.detail, verdict_incident(&direct).unwrap().1);
         }
     }
 

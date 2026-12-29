@@ -1,0 +1,18 @@
+id: compare-migrations
+name: 比對 24 次建立空資料庫的 migration 輸出、外鍵及暫存結構
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - migrations
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    samples: 12
+    workloads: 2
+  at_least:
+    objects: 1

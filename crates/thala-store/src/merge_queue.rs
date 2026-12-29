@@ -11,29 +11,45 @@ use crate::seq::next_seq;
 
 /// Read the current queue for one repository and target branch.
 pub fn load(tx: &Transaction<'_>, key: &MergeQueueKey) -> Result<MergeQueue, StoreError> {
-    let mut statement = tx.prepare(
+    load_through(tx, key.clone(), None)
+}
+
+// view_for 只需要第一個符合的 claim 和它之前的項目。仍讀完每列，保留 SQLite
+// 型別與編碼錯誤優先於負序號的順序，避免截短後掩蓋損壞的資料。
+pub(crate) fn load_through(
+    connection: &Connection,
+    key: MergeQueueKey,
+    through: Option<&ClaimId>,
+) -> Result<MergeQueue, StoreError> {
+    let mut statement = connection.prepare(
         "SELECT claim_id, ready_seq FROM merge_queue WHERE repo = ?1 AND target_branch = ?2 ORDER BY ready_seq",
     )?;
-    let rows = statement.query_map(params![key.repo.as_ref(), key.branch.as_ref()], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-    })?;
-    let entries = rows
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|(claim, ready_seq)| {
-            let ready_seq = u64::try_from(ready_seq).map_err(|_| {
-                StoreError::InvalidData(format!("merge queue 序號為負值：{ready_seq}"))
-            })?;
-            Ok(MergeQueueEntry {
-                claim: ClaimId::from(claim),
-                ready_seq: Seq(ready_seq),
-            })
-        })
-        .collect::<Result<Vec<_>, StoreError>>()?;
-    Ok(MergeQueue {
-        key: key.clone(),
-        entries,
-    })
+    let mut rows = statement.query(params![key.repo.as_ref(), key.branch.as_ref()])?;
+    let mut entries = Vec::new();
+    let mut complete = false;
+    let mut negative = None;
+    while let Some(row) = rows.next()? {
+        let id = crate::facts::text_column(row, 0)?;
+        let raw = row.get::<_, i64>(1)?;
+        let Ok(seq) = u64::try_from(raw) else {
+            negative.get_or_insert(raw);
+            continue;
+        };
+        if !complete && negative.is_none() {
+            let claim = ClaimId::from(id.into_owned());
+            complete = through == Some(&claim);
+            entries.push(MergeQueueEntry {
+                claim,
+                ready_seq: Seq(seq),
+            });
+        }
+    }
+    if let Some(ready_seq) = negative {
+        return Err(StoreError::InvalidData(format!(
+            "merge queue 序號為負值：{ready_seq}"
+        )));
+    }
+    Ok(MergeQueue { key, entries })
 }
 
 /// Apply a queue event and replace the persisted queue rows in the caller's transaction.
@@ -151,4 +167,60 @@ pub fn reconcile_closed_claims(connection: &Connection) -> Result<(), StoreError
 /// Build a key from the claim's repository and branch identity.
 pub fn key_for(repo: RepoId, branch: BranchName) -> MergeQueueKey {
     MergeQueueKey { repo, branch }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thala_domain::ids::CommitId;
+
+    #[test]
+    fn queue_prefix_preserves_first_position_and_checks_remaining_columns() {
+        let mut db = crate::connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        let key = key_for(RepoId::from("r"), BranchName::from("main"));
+        // 暫存表允許重複、同序號及損壞的列，確認原本的排序、第一筆命中與錯誤順序。
+        tx.execute_batch(
+            "CREATE TEMP TABLE merge_queue(repo, target_branch, claim_id, ready_seq);
+             INSERT INTO merge_queue VALUES ('r','main','last',9),('r','main','head',1),
+                ('r','main','mid',5),('r','main','head',5),('r','else',NULL,-1);",
+        )
+        .unwrap();
+        let full = load(&tx, &key).unwrap();
+        assert_eq!(full.entries.len(), 4);
+        for id in ["head", "mid", "last", "absent"] {
+            let claim = ClaimId::from(id);
+            let tip = CommitId::from("tip");
+            let expected = full.view_for(&claim, tip.clone());
+            let prefix = load_through(&tx, key.clone(), Some(&claim)).unwrap();
+            assert_eq!(
+                prefix.entries.len(),
+                expected.position.map_or(4, |pos| pos + 1)
+            );
+            assert_eq!(prefix.view_for(&claim, tip), expected);
+        }
+
+        let head = ClaimId::from("head");
+        let read = || load_through(&tx, key.clone(), Some(&head)).unwrap_err();
+        tx.execute_batch("INSERT INTO merge_queue VALUES ('r','main',CAST(x'ff' AS TEXT),10)")
+            .unwrap();
+        assert!(matches!(
+            read(),
+            StoreError::Sqlite(rusqlite::Error::FromSqlConversionFailure(0, _, _))
+        ));
+        tx.execute_batch(
+            "UPDATE merge_queue SET claim_id='ok', ready_seq=x'00' WHERE ready_seq=10;
+             INSERT INTO merge_queue VALUES ('r','main','bad',-1), ('r','main','bad',-2);",
+        )
+        .unwrap();
+        assert!(matches!(
+            read(),
+            StoreError::Sqlite(rusqlite::Error::InvalidColumnType(1, _, _))
+        ));
+        tx.execute_batch("DELETE FROM merge_queue WHERE typeof(ready_seq)='blob'")
+            .unwrap();
+        assert!(
+            matches!(read(), StoreError::InvalidData(msg) if msg == "merge queue 序號為負值：-2")
+        );
+    }
 }

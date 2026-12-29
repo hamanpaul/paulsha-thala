@@ -229,6 +229,23 @@ impl Root {
             .map_err(error)?;
         serde_json::from_slice(&bytes).map_err(|e| InstallerError::Adapter(e.to_string()))
     }
+    // 跨程序的測試會在第 25 秒建立 writer.json。檔案若剛建立而尚未寫入，
+    // 只在原本已核對的檔案上再讀一次。不得重開路徑或略過 JSON 驗證。
+    #[cfg(feature = "test-support")]
+    pub(in crate::installer) fn fixture_writer_pid(
+        &self,
+        on_empty: impl FnOnce(),
+    ) -> Result<u32, InstallerError> {
+        let mut file = self.file(Path::new("writer.json"), false)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(error)?;
+        if bytes.is_empty() {
+            on_empty();
+            file.read_to_end(&mut bytes).map_err(error)?;
+        }
+        serde_json::from_slice(&bytes).map_err(|e| InstallerError::Adapter(e.to_string()))
+    }
+
     pub(in crate::installer) fn write(
         &self,
         path: &str,
@@ -251,16 +268,18 @@ impl Root {
         let temp = format!(".installer-{}.tmp", super::host::nonce());
         let temp_path = anchor(&parent).join(&temp);
         let result = (|| {
-            let mut file = OpenOptions::new()
+            let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&temp_path)
                 .map_err(error)?;
-            serde_json::to_writer_pretty(&mut file, value)
+            let mut out = std::io::BufWriter::new(&file);
+            serde_json::to_writer_pretty(&mut out, value)
                 .map_err(|e| InstallerError::Adapter(e.to_string()))?;
-            file.write_all(b"\n").map_err(error)?;
+            out.write_all(b"\n").map_err(error)?;
+            out.flush().map_err(error)?;
             file.sync_all().map_err(error)?;
             fs::rename(&temp_path, anchor(&parent).join(name)).map_err(error)?;
             parent.sync_all().map_err(error)
@@ -331,7 +350,7 @@ impl Root {
                 let mut entries = fs::read_dir(anchor(&file))?
                     .map(|e| e.map(|e| e.file_name()))
                     .collect::<std::io::Result<Vec<_>>>()?;
-                entries.sort();
+                entries.sort_unstable();
                 Ok(Some(entries))
             })();
             match result {
@@ -622,6 +641,73 @@ mod in_directory_surface {
         let root = Root::open(dir.path()).unwrap();
         root.mkdir("workspace").unwrap();
         (dir, root)
+    }
+
+    #[test]
+    fn fixture_writer_pid_rechecks_only_the_original_empty_file() {
+        let (dir, root) = root_with_workspace();
+        let path = dir.path().join("writer.json");
+        fs::write(&path, b"").unwrap();
+        assert_eq!(
+            root.fixture_writer_pid(|| fs::write(&path, b"42").unwrap())
+                .unwrap(),
+            42
+        );
+        assert_eq!(
+            root.fixture_writer_pid(|| panic!("完整 PID 不應再等"))
+                .unwrap(),
+            42
+        );
+
+        fs::write(&path, b"42x").unwrap();
+        let expected = root.read_json::<u32>("writer.json").unwrap_err();
+        let actual = root
+            .fixture_writer_pid(|| panic!("格式錯誤不應再等"))
+            .unwrap_err();
+        assert_eq!(actual.to_string(), expected.to_string());
+
+        fs::write(&path, b"").unwrap();
+        assert!(root.fixture_writer_pid(|| {}).is_err());
+        let other = dir.path().join("other");
+        fs::write(&other, b"123").unwrap();
+        assert!(root
+            .fixture_writer_pid(|| fs::rename(&other, &path).unwrap())
+            .is_err());
+        assert_eq!(root.read_json::<u32>("writer.json").unwrap(), 123);
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("fixture.json", &path).unwrap();
+        fs::write(dir.path().join("fixture.json"), b"7").unwrap();
+        assert!(root
+            .fixture_writer_pid(|| panic!("不可跟隨符號連結"))
+            .is_err());
+    }
+
+    #[test]
+    fn journal_writes_keep_pretty_json_and_never_publish_a_partial_value() {
+        use crate::installer::host::atomic_json;
+        let (dir, root) = root_with_workspace();
+        let host_path = dir.path().join("workspace/host.json");
+        let rooted_path = dir.path().join("workspace/rooted.json");
+        let value = vec!["判斷\n\t\\"; 4096];
+        let mut expected = serde_json::to_vec_pretty(&value).unwrap();
+        expected.push(b'\n');
+        atomic_json(&host_path, &value).unwrap();
+        root.json("workspace/rooted.json", &value).unwrap();
+        for path in [&host_path, &rooted_path] {
+            assert_eq!(fs::read(path).unwrap(), expected);
+        }
+
+        // 第一個欄位已超過緩衝區，第二個欄位含無法轉為 JSON 字串的鍵。
+        let invalid = (value, std::collections::BTreeMap::from([(vec![1], 2)]));
+        assert!(atomic_json(&host_path, &invalid).is_err());
+        assert!(root.json("workspace/rooted.json", &invalid).is_err());
+        for path in [&host_path, &rooted_path] {
+            assert_eq!(fs::read(path).unwrap(), expected);
+        }
+        assert_eq!(
+            fs::read_dir(dir.path().join("workspace")).unwrap().count(),
+            2
+        );
     }
 
     // F-C9-11：目錄內的 symlink 與 hardlink 也必須被 validate 擋下，外部 sentinel 不變。

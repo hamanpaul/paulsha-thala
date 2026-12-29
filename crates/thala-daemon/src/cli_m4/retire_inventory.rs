@@ -90,6 +90,30 @@ fn rows<T>(
 ) -> rusqlite::Result<Vec<T>> {
     db.prepare(sql)?.query_map([], f)?.collect()
 }
+
+fn closed_claims(db: &Connection) -> rusqlite::Result<Vec<ClosedClaimRecord>> {
+    // ref_name 不可為 NULL，每個 claim 的最小值就是原本按名稱排序的第一筆。
+    rows(
+        db,
+        "WITH live AS (
+            SELECT claim_id, min(ref_name) AS ship_ref FROM ship_refs
+            WHERE recycled_seq IS NULL GROUP BY claim_id
+         )
+         SELECT c.claim_id, c.closure_kind, live.ship_ref,
+                CASE WHEN c.closure_kind='done' THEN json_extract(c.closure_json, '$.done.merge_commit') END,
+                (SELECT count(*) FROM evidence e WHERE e.claim_id=c.claim_id)
+         FROM claims c LEFT JOIN live ON live.claim_id=c.claim_id
+         WHERE c.closure_kind IS NOT NULL ORDER BY c.claim_id",
+        |r| Ok(ClosedClaimRecord {
+            claim_id: r.get(0)?,
+            closure_kind: r.get(1)?,
+            ship_ref: r.get(2)?,
+            merge_commit: r.get(3)?,
+            evidence_count: r.get(4)?,
+        }),
+    )
+}
+
 fn inventory(
     db: &Connection,
     git_refs: Vec<GitRefRecord>,
@@ -102,7 +126,7 @@ fn inventory(
         active_attempts: rows(db, "SELECT job_id, attempt, claim_id, state FROM jobs WHERE (state IN ('launched','terminal') AND terminal_collected=0) OR (state='ready' AND (is_current=1 OR launch_pending_seq IS NOT NULL)) ORDER BY job_id, attempt", |r| Ok(ActiveAttemptRecord {job_id:r.get(0)?,attempt:r.get(1)?,claim_id:r.get(2)?,state:r.get(3)?}))?,
         unreconciled_git_operations: rows(db, "SELECT operation_id, kind, claim_id FROM git_operations WHERE result_kind IS NULL ORDER BY operation_id", |r| Ok(GitOperationRecord {operation_id:r.get(0)?,kind:r.get(1)?,claim_id:r.get(2)?}))?,
         merge_queue_entries: rows(db, "SELECT repo, target_branch, claim_id, ready_seq FROM merge_queue ORDER BY repo, target_branch, claim_id", |r| Ok(MergeQueueRecord {repo:r.get(0)?,target_branch:r.get(1)?,claim_id:r.get(2)?,ready_seq:r.get(3)?}))?,
-        closed_claims: rows(db, "SELECT c.claim_id, c.closure_kind, (SELECT ref_name FROM ship_refs s WHERE s.claim_id=c.claim_id AND s.recycled_seq IS NULL ORDER BY ref_name LIMIT 1), CASE WHEN c.closure_kind='done' THEN json_extract(c.closure_json, '$.done.merge_commit') END, (SELECT count(*) FROM evidence e WHERE e.claim_id=c.claim_id) FROM claims c WHERE c.closure_kind IS NOT NULL ORDER BY c.claim_id", |r| Ok(ClosedClaimRecord {claim_id:r.get(0)?,closure_kind:r.get(1)?,ship_ref:r.get(2)?,merge_commit:r.get(3)?,evidence_count:r.get(4)?}))?,
+        closed_claims: closed_claims(db)?,
         candidate_refs: rows(db, "SELECT ref_name, claim_id, candidate_id, retain_until_unix, recycled_by IS NULL FROM candidate_refs ORDER BY ref_name", |r| Ok(CandidateRefRecord {ref_name:r.get(0)?,claim_id:r.get(1)?,candidate_id:r.get(2)?,retain_until_unix:r.get(3)?,live:r.get(4)?}))?,
         ship_refs: rows(db, "SELECT ref_name, claim_id, ship_candidate_id, recycled_seq IS NULL FROM ship_refs ORDER BY ref_name, ship_candidate_id", |r| Ok(ShipRefRecord {ref_name:r.get(0)?,claim_id:r.get(1)?,ship_candidate_id:r.get(2)?,live:r.get(3)?}))?,
         min_retain_until_unix: db.query_row("SELECT max(retain_until_unix) FROM candidate_refs", [], |r| r.get(0))?, git_refs,
@@ -205,6 +229,26 @@ mod tests {
         unknown["unexpected"] = serde_json::json!(true);
         assert!(serde_json::from_value::<RetireInventoryRecord>(unknown).is_err());
     }
+    #[test]
+    fn closed_claims_select_first_live_ship_ref_by_name() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE claims(claim_id TEXT, closure_kind TEXT, closure_json TEXT);
+             CREATE TABLE ship_refs(claim_id TEXT, ref_name TEXT NOT NULL, recycled_seq INTEGER);
+             CREATE TABLE evidence(claim_id TEXT);
+             INSERT INTO claims VALUES ('a','reject',NULL), ('b','reject',NULL), ('c',NULL,NULL);
+             INSERT INTO ship_refs VALUES ('a','z',NULL), ('a','x',3), ('a','y',NULL),
+                                          ('b','x',2), ('c','v',NULL);
+             INSERT INTO evidence VALUES ('a'), ('a');",
+        )
+        .unwrap();
+        let claims = closed_claims(&db).unwrap();
+        assert_eq!(claims.len(), 2);
+        assert_eq!(claims[0].ship_ref.as_deref(), Some("y"));
+        assert_eq!(claims[0].evidence_count, 2);
+        assert_eq!(claims[1].ship_ref, None);
+    }
+
     #[test]
     fn inventory_selects_and_sorts_all_facts() {
         let db = Connection::open_in_memory().unwrap();

@@ -1,0 +1,26 @@
+id: test-rc-scripts
+name: 透過 Rust 驗證完整 RC 腳本與候選版 CLI
+tools:
+- cargo
+- python3
+- git
+- bash
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_rc_scripts
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+    passed: 17

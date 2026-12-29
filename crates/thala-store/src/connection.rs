@@ -16,6 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -104,23 +105,48 @@ pub enum StoreError {
 /// SQLite 連線與維護共享鎖的生命週期憑據。
 ///
 /// Drop 先關閉 SQLite，再明確釋放共享鎖（含 fork 繼承描述元的情況）。
-#[derive(Debug)]
 pub struct StoreConnectionReceipt {
-    connection: Option<Connection>,
+    connection: Option<Box<Connection>>,
     maintenance_lock: File,
+    reader: Option<Arc<Mutex<crate::facts::RuntimeSnapshotFacts>>>,
+}
+
+impl std::fmt::Debug for StoreConnectionReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreConnectionReceipt")
+            .field("connection", &self.connection)
+            .field("maintenance_lock", &self.maintenance_lock)
+            .finish()
+    }
+}
+
+impl StoreConnectionReceipt {
+    fn new(connection: Connection, maintenance_lock: File, track_reads: bool) -> Self {
+        let connection = Box::new(connection);
+        let reader = track_reads.then(|| crate::facts::register_reader(&connection));
+        Self {
+            connection: Some(connection),
+            maintenance_lock,
+            reader,
+        }
+    }
 }
 
 impl Deref for StoreConnectionReceipt {
     type Target = Connection;
 
     fn deref(&self) -> &Self::Target {
-        self.connection.as_ref().expect("live store connection")
+        self.connection.as_deref().expect("live store connection")
     }
 }
 
 impl DerefMut for StoreConnectionReceipt {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.connection.as_mut().expect("live store connection")
+        // 可透過 &mut Connection 交換整條連線，之後一律走完整讀取。
+        self.reader = None;
+        self.connection
+            .as_deref_mut()
+            .expect("live store connection")
     }
 }
 
@@ -129,6 +155,7 @@ impl Drop for StoreConnectionReceipt {
     fn drop(&mut self) {
         // Close SQLite before releasing its protection. close(fd) alone is insufficient when
         // another thread forked: that child can still own the same open-file description.
+        self.reader = None;
         drop(self.connection.take());
         let _ = self.maintenance_lock.unlock();
     }
@@ -136,23 +163,24 @@ impl Drop for StoreConnectionReceipt {
 
 /// §13.4「TEMP 稽核觸發器」（規格 §4.13、§13.5 第 12 列；r3 finding 3）。
 ///
-/// 對 `MUTATION_ATTEST_TABLES`（28 張）逐表建立三個 TEMP 觸發器 `<t>_mutation_attest_{insert,update,delete}`；
+/// 對 `MUTATION_ATTEST_TABLES`逐表建立三個 TEMP 觸發器 `<t>_mutation_attest_{insert,update,delete}`；
 /// 冪等（`IF NOT EXISTS`）。`require_all=true`：任一表不在 main 或建立失敗 → Err（開檔失敗，fail-closed），
-/// 並以 `sqlite_temp_master` 斷言恰 84 個。`require_all=false`：只為已存在於 main 的表建立（供 migration
+/// 並以 `sqlite_temp_master` 斷言每張表三個觸發器的總數。`require_all=false`：只為已存在於 main 的表建立（供 migration
 /// 前段使用）；main 尚無 `mutation_audit`（schema < 6）時不建立任何觸發器。
 pub(crate) fn install_mutation_attest(
     conn: &Connection,
     require_all: bool,
 ) -> Result<(), StoreError> {
     use crate::immutability::MUTATION_ATTEST_TABLES;
-    let exists = |table: &str| -> Result<bool, StoreError> {
-        Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1)",
-            [table],
-            |row| row.get(0),
-        )?)
+    // migration 的每一階段仍須核對 main 和 TEMP。一次讀取各自的名稱，
+    // 避免對每張表重掃 sqlite_master，以及重複解析已安裝的觸發器 SQL。
+    let names = |sql: &str| -> Result<std::collections::BTreeSet<String>, StoreError> {
+        let mut statement = conn.prepare(sql)?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     };
-    if !exists("mutation_audit")? {
+    let tables = names("SELECT name FROM main.sqlite_master WHERE type = 'table'")?;
+    if !tables.contains("mutation_audit") {
         if require_all {
             return Err(StoreError::InvalidData(
                 "TEMP 稽核觸發器無法安裝：main 缺少 mutation_audit".into(),
@@ -160,6 +188,7 @@ pub(crate) fn install_mutation_attest(
         }
         return Ok(());
     }
+    let triggers = names("SELECT name FROM sqlite_temp_master WHERE type = 'trigger'")?;
     for table in MUTATION_ATTEST_TABLES {
         if !table
             .bytes()
@@ -169,7 +198,7 @@ pub(crate) fn install_mutation_attest(
                 "TEMP 稽核觸發器的表名不合法：{table}"
             )));
         }
-        if !exists(table)? {
+        if !tables.contains(*table) {
             if require_all {
                 return Err(StoreError::InvalidData(format!(
                     "TEMP 稽核觸發器無法安裝：main 缺少 {table}"
@@ -182,8 +211,12 @@ pub(crate) fn install_mutation_attest(
             ("update", "UPDATE", "NEW"),
             ("delete", "DELETE", "OLD"),
         ] {
+            let name = format!("{table}_mutation_attest_{op}");
+            if triggers.contains(&name) {
+                continue;
+            }
             conn.execute_batch(&format!(
-                "CREATE TEMP TRIGGER IF NOT EXISTS {table}_mutation_attest_{op} AFTER {event} ON main.{table}
+                "CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {event} ON main.{table}
                    BEGIN INSERT INTO mutation_audit(table_name, row_id, op, kind, facts_seq_hint) VALUES ('{table}', {row}.rowid, '{op}', 'attested', (SELECT s.next FROM sequence s WHERE s.name = 'facts')); END;"
             ))?;
         }
@@ -206,12 +239,62 @@ pub(crate) fn install_mutation_attest(
 
 /// 開啟 in-memory 資料庫，套用連線契約與全部 migration。
 pub fn open_in_memory() -> Result<Connection, StoreError> {
+    #[cfg(feature = "fixtures")]
+    let mut seed = {
+        // 只有 fixture 建立期間會共用範本。等到各自的 TEMP 觸發器就緒才讓下一個副本
+        // 初始化，避免多個執行緒同時編譯整組 DDL。回傳前釋放鎖，後續交易各自執行。
+        static EMPTY: Mutex<Option<Connection>> = Mutex::new(None);
+        if COPY_FIXTURE.replace(false) {
+            EMPTY.lock().ok()
+        } else {
+            None
+        }
+    };
     let mut conn = Connection::open_in_memory()?;
     configure(&conn, false)?;
-    migrate(&mut conn)?;
+    #[cfg(feature = "fixtures")]
+    let copied = match &mut seed {
+        Some(seed) => copy_fixture_main(seed, &mut conn)?,
+        None => false,
+    };
+    #[cfg(not(feature = "fixtures"))]
+    let copied = false;
+    if !copied {
+        migrate(&mut conn)?;
+    }
     install_mutation_attest(&conn, true)?;
     assert_foreign_keys_enabled(&conn)?;
     Ok(conn)
+}
+
+#[cfg(feature = "fixtures")]
+thread_local! {
+    // 只供緊接著的單次開啟使用，進入開檔點即取走，連線出錯或初始化範本也不會沿用。
+    static COPY_FIXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// fixture 與一般連線共用唯一的開檔及稽核流程。只有 fixture 可複製初始 main。
+#[cfg(feature = "fixtures")]
+pub fn open_fixture_in_memory() -> Result<Connection, StoreError> {
+    COPY_FIXTURE.set(true);
+    open_in_memory()
+}
+
+#[cfg(feature = "fixtures")]
+fn copy_fixture_main(
+    seed: &mut Option<Connection>,
+    conn: &mut Connection,
+) -> Result<bool, StoreError> {
+    use rusqlite::backup::{Backup, StepResult};
+
+    let template = match seed.as_ref() {
+        Some(template) => template,
+        None => seed.insert(open_in_memory()?),
+    };
+    Ok(matches!(
+        Backup::new(template, conn).and_then(|backup| backup.step(-1)),
+        Ok(StepResult::Done)
+    ))
 }
 
 /// 開啟既有資料庫並檢查編譯期 schema 相容範圍；此入口不執行 migration。
@@ -263,10 +346,11 @@ pub fn open_checked(
     } else {
         connection.pragma_update(None, "query_only", "ON")?;
     }
-    Ok(StoreConnectionReceipt {
-        connection: Some(connection),
+    Ok(StoreConnectionReceipt::new(
+        connection,
         maintenance_lock,
-    })
+        true,
+    ))
 }
 
 /// 只供 Core 初始化或經 Switched promotion 啟動時升級 schema。
@@ -411,10 +495,11 @@ fn open_migration(
     )?;
     install_mutation_attest(&connection, true)?;
     assert_foreign_keys_enabled(&connection)?;
-    Ok(StoreConnectionReceipt {
-        connection: Some(connection),
+    Ok(StoreConnectionReceipt::new(
+        connection,
         maintenance_lock,
-    })
+        false,
+    ))
 }
 
 /// 嘗試取得 `<db>.maint` 的非阻塞維護排他鎖。
@@ -475,10 +560,7 @@ pub fn open_path(path: &Path) -> Result<StoreConnectionReceipt, StoreError> {
     migrate(&mut conn)?;
     install_mutation_attest(&conn, true)?;
     assert_foreign_keys_enabled(&conn)?;
-    Ok(StoreConnectionReceipt {
-        connection: Some(conn),
-        maintenance_lock,
-    })
+    Ok(StoreConnectionReceipt::new(conn, maintenance_lock, false))
 }
 
 /// Open an existing database without migration or write access for monitor reads.
@@ -501,10 +583,7 @@ pub fn open_read_only(path: &Path) -> Result<StoreConnectionReceipt, StoreError>
         return Err(StoreError::RecursiveTriggersDisabled);
     }
     conn.pragma_update(None, "query_only", "ON")?;
-    Ok(StoreConnectionReceipt {
-        connection: Some(conn),
-        maintenance_lock,
-    })
+    Ok(StoreConnectionReceipt::new(conn, maintenance_lock, true))
 }
 
 #[cfg(feature = "test-support")]
@@ -526,6 +605,36 @@ fn test_support_pause_after_open() -> Result<(), StoreError> {
 #[cfg(not(feature = "test-support"))]
 fn test_support_pause_after_open() -> Result<(), StoreError> {
     Ok(())
+}
+
+/// 檢查讀取是否排除髒讀與主庫以外的資料表。可寫連線會安裝 TEMP 稽核觸發器。
+/// 呼叫端仍須確認讀取交易、資料版本及同一連線的寫入。
+pub fn main_reads_are_isolated(connection: &Connection) -> rusqlite::Result<bool> {
+    if connection
+        .prepare_cached("PRAGMA read_uncommitted")?
+        .query_row([], |r| r.get::<_, bool>(0))?
+    {
+        return Ok(false);
+    }
+    let mut dbs = connection.prepare_cached("PRAGMA database_list")?;
+    let mut rows = dbs.query([])?;
+    let Some(main) = rows.next()? else {
+        return Ok(false);
+    };
+    if main.get_ref(1)? != rusqlite::types::ValueRef::Text(b"main") {
+        return Ok(false);
+    }
+    let Some(temp) = rows.next()? else {
+        return Ok(true);
+    };
+    if temp.get_ref(1)? != rusqlite::types::ValueRef::Text(b"temp") || rows.next()?.is_some() {
+        return Ok(false);
+    }
+    connection
+        .prepare_cached(
+            "SELECT NOT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE type <> 'trigger')",
+        )?
+        .query_row([], |r| r.get(0))
 }
 
 fn configure_checked(conn: &Connection) -> Result<(), StoreError> {
@@ -762,6 +871,115 @@ fn assert_foreign_keys_enabled(conn: &Connection) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::effective_uid_from_status;
+
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_copies_have_the_migrated_schema_and_independent_state() {
+        use rusqlite::Connection;
+
+        fn schema(conn: &Connection) -> Vec<(String, String)> {
+            conn.prepare(
+                "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL
+                 UNION ALL SELECT name, sql FROM sqlite_temp_master WHERE sql IS NOT NULL
+                 ORDER BY name, sql",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+        }
+
+        fn next(conn: &Connection) -> i64 {
+            conn.query_row("SELECT next FROM sequence WHERE name='facts'", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        }
+
+        let regular = super::open_in_memory().unwrap();
+        let first = super::open_fixture_in_memory().unwrap();
+        let second = super::open_fixture_in_memory().unwrap();
+        assert_eq!(schema(&regular), schema(&first));
+        assert_eq!(schema(&regular), schema(&second));
+        // 一般開啟仍執行全部 migration，fixture 的要求不可留給下一次呼叫。
+        let changes = |conn: &Connection| {
+            conn.query_row("SELECT total_changes()", [], |row| row.get::<_, u64>(0))
+                .unwrap()
+        };
+        assert!(changes(&regular) > 0);
+        assert_eq!(
+            changes(&regular),
+            changes(&super::open_in_memory().unwrap())
+        );
+        for conn in [&first, &second] {
+            conn.execute(
+                "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+                 VALUES ('fixture', 'intake_closed', 'installer', 'x', 1)",
+                [],
+            )
+            .unwrap();
+            let rows: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM mutation_audit WHERE table_name='dispatch_gates'
+                 AND row_id=(SELECT rowid FROM dispatch_gates WHERE gate_id='fixture')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, 2);
+        }
+        for name in [
+            "user_version",
+            "foreign_keys",
+            "recursive_triggers",
+            "busy_timeout",
+        ] {
+            let value = |conn: &Connection| {
+                conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            assert_eq!(value(&regular), value(&first), "{name}");
+            assert_eq!(value(&regular), value(&second), "{name}");
+        }
+        first
+            .execute(
+                "UPDATE sequence SET next = next + 1 WHERE name = 'facts'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(next(&first), next(&regular) + 1);
+        assert_eq!(next(&second), next(&regular));
+        assert_eq!(
+            next(&super::open_fixture_in_memory().unwrap()),
+            next(&regular)
+        );
+    }
+
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixture_copies_open_concurrently_without_repeating_migrations() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    let conn = super::open_fixture_in_memory().unwrap();
+                    let changes: i64 = conn
+                        .query_row("SELECT total_changes()", [], |row| row.get(0))
+                        .unwrap();
+                    assert_eq!(changes, 0);
+                    // 每個連線都從同一份空白狀態開始，可以寫入相同主鍵。
+                    conn.execute(
+                        "INSERT INTO dispatch_gates(gate_id, reason, origin, detail, opened_seq)
+                         VALUES ('simultaneous', 'intake_closed', 'installer', 'x', 1)",
+                        [],
+                    )
+                    .unwrap();
+                });
+            }
+        });
+    }
 
     #[test]
     fn c8_d3_closed_connection_releases_inherited_maintenance_descriptor() {

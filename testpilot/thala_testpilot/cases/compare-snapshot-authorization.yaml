@@ -1,0 +1,14 @@
+id: compare-snapshot-authorization
+name: snapshot 撤銷和恢復讀取授權的 24 種情境
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - authorizer
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    checks: 24

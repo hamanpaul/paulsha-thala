@@ -1,0 +1,18 @@
+id: report-ignored
+name: 以原始清單核對每個預設忽略的測試目標及其額外執行結果
+tools:
+- git
+steps:
+- id: run
+  command:
+  - report
+  - ignored
+  timeout: 900
+pass_criteria:
+- step: run
+  equals:
+    failed: 0
+    missing: 0
+    failed_sources: 0
+  at_least:
+    cases: 1

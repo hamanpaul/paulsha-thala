@@ -1,10 +1,10 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as ShaDigest, Sha256};
-use thala_domain::agent::HarnessKind;
 use thala_domain::budget::UsageSourceKind;
+use thala_domain::digest::Digest;
 use thala_domain::measurement::ControlSampleRecord;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,24 +16,79 @@ pub(crate) struct UsageTotals {
     pub(crate) requests: u64,
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(bytes);
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    encoded
+fn parse_claude_stream_json(result: &serde_json::Value) -> Option<UsageTotals> {
+    let usage = result.get("usage")?;
+    Some(UsageTotals {
+        input: usage.get("input_tokens")?.as_u64()?,
+        output: usage.get("output_tokens")?.as_u64()?,
+        cache_read: usage.get("cache_read_input_tokens")?.as_u64()?,
+        cache_write: usage.get("cache_creation_input_tokens")?.as_u64()?,
+        requests: result.get("num_turns")?.as_u64()?,
+    })
 }
 
-pub(crate) fn parse_harness_usage(harness: HarnessKind, bytes: &[u8]) -> Option<UsageTotals> {
-    match harness {
-        HarnessKind::Claude => parse_claude_stream_json(bytes),
-        // SP2 does not describe a pi usage-event format. SP3 confirms Copilot's JSONL output,
-        // but leaves its event and usage fields unverified, so neither parser guesses a shape.
-        HarnessKind::Pi | HarnessKind::Copilot => None,
-        HarnessKind::Codex | HarnessKind::Agy => None,
+#[derive(Default)]
+struct UsageResult {
+    passed: bool,
+    usage: Option<UsageTotals>,
+}
+
+struct RawUsage {
+    digest: Digest,
+    result: serde_json::Result<UsageResult>,
+}
+
+impl RawUsage {
+    fn parse_harness_usage(
+        input: &mut dyn BufRead,
+        claude: bool,
+        check_review: bool,
+    ) -> io::Result<Self> {
+        // 審查結果可能來自其他工具。目前只採用 Claude 已確認的用量格式。
+        let parse = claude || check_review;
+        let mut hash = Sha256::new();
+        let mut result = Ok(UsageResult::default());
+        let mut line = Vec::new();
+        // 無論 JSON 是否有效，都須讀完整個原檔。呼叫端先比對摘要，再採用解析結果。
+        while parse && result.is_ok() {
+            line.clear();
+            if input.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            hash.update(&line);
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            match serde_json::from_slice::<serde_json::Value>(&line) {
+                Ok(row) if row["type"] == "result" => {
+                    // 同一檔可以有多個 result。只留下最後一筆的判定與用量。
+                    result = Ok(UsageResult {
+                        passed: row["result"]
+                            .as_str()
+                            .is_some_and(|value| value.trim() == "PASS")
+                            && row["is_error"] != true,
+                        usage: if claude {
+                            parse_claude_stream_json(&row)
+                        } else {
+                            None
+                        },
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => result = Err(error),
+            }
+        }
+        if !parse || result.is_err() {
+            io::copy(input, &mut hash)?;
+        }
+        Ok(Self {
+            digest: Digest(hash.finalize().into()),
+            result,
+        })
+    }
+
+    fn usage(&self) -> Option<UsageTotals> {
+        self.result.as_ref().ok()?.usage
     }
 }
 
@@ -51,32 +106,24 @@ pub(crate) fn verify_control_raw(
             .and_then(|name| name.to_str())
             .ok_or_else(|| "control review filename".to_owned())?
             .replace(".direct-subagent.jsonl", ".review.jsonl");
-        let bytes = read_raw_usage(&raw_dir.join(filename))?;
-        if sha256_hex(&bytes) != review.raw_usage_digest {
+        let raw = read_raw_usage(
+            &raw_dir.join(filename),
+            &sample.reviewer.harness,
+            sample.first_review_passed,
+        )?;
+        if !raw.digest.matches_hex(&review.raw_usage_digest) {
             return Err("control review raw digest mismatch".into());
         }
         if sample.first_review_passed {
-            let rows = bytes
-                .split(|byte| *byte == b'\n')
-                .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-                .map(serde_json::from_slice::<serde_json::Value>)
-                .collect::<Result<Vec<_>, _>>()
+            let last = raw
+                .result
+                .as_ref()
                 .map_err(|_| "control review result invalid".to_owned())?;
-            let last = rows.iter().rev().find(|row| row["type"] == "result");
-            if !last.is_some_and(|row| {
-                row["result"]
-                    .as_str()
-                    .is_some_and(|value| value.trim() == "PASS")
-                    && row["is_error"] != true
-            }) {
+            if !last.passed {
                 return Err("control review result mismatch".into());
             }
         }
-        let usage = if sample.reviewer.harness == "claude" {
-            parse_harness_usage(HarnessKind::Claude, &bytes)
-        } else {
-            None
-        };
+        let usage = raw.usage();
         let expected = UsageTotals {
             input: review.input_tokens,
             output: review.output_tokens,
@@ -100,20 +147,18 @@ pub(crate) fn verify_control_raw(
         }
     }
     let path = raw_usage_path(sample, raw_dir)?;
-    let bytes = read_raw_usage(&path)?;
-    if sha256_hex(&bytes) != sample.raw_usage_digest {
+    let raw = read_raw_usage(&path, &sample.agent_model.harness, false)?;
+    if !raw.digest.matches_hex(&sample.raw_usage_digest) {
         return Err("(u) raw_usage_digest".to_owned());
     }
 
-    let harness = match sample.agent_model.harness.as_str() {
-        "claude" => HarnessKind::Claude,
-        "pi" => HarnessKind::Pi,
-        "copilot" => HarnessKind::Copilot,
-        "codex" => HarnessKind::Codex,
-        "agy" => HarnessKind::Agy,
-        _ => return Err("control usage unobservable".to_owned()),
-    };
-    match parse_harness_usage(harness, &bytes) {
+    if !matches!(
+        sample.agent_model.harness.as_str(),
+        "claude" | "pi" | "copilot" | "codex" | "agy"
+    ) {
+        return Err("control usage unobservable".to_owned());
+    }
+    match raw.usage() {
         Some(usage)
             if usage.input == sample.input_tokens
                 && usage.output == sample.output_tokens
@@ -127,29 +172,6 @@ pub(crate) fn verify_control_raw(
         None if sample.usage_source == UsageSourceKind::Unobservable => Ok(()),
         None => Err("control usage unobservable".to_owned()),
     }
-}
-
-fn parse_claude_stream_json(bytes: &[u8]) -> Option<UsageTotals> {
-    let mut last_result = None;
-    for line in bytes.split(|byte| *byte == b'\n') {
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let value: serde_json::Value = serde_json::from_slice(line).ok()?;
-        if value.get("type").and_then(serde_json::Value::as_str) == Some("result") {
-            last_result = Some(value);
-        }
-    }
-
-    let result = last_result?;
-    let usage = result.get("usage")?;
-    Some(UsageTotals {
-        input: usage.get("input_tokens")?.as_u64()?,
-        output: usage.get("output_tokens")?.as_u64()?,
-        cache_read: usage.get("cache_read_input_tokens")?.as_u64()?,
-        cache_write: usage.get("cache_creation_input_tokens")?.as_u64()?,
-        requests: result.get("num_turns")?.as_u64()?,
-    })
 }
 
 /// `raw_dir` is the dedicated `control-group/raw` directory.
@@ -176,7 +198,7 @@ fn raw_usage_path(sample: &ControlSampleRecord, raw_dir: &Path) -> Result<PathBu
     Ok(raw_dir.join(format!("{pair}.{arm}.jsonl")))
 }
 
-fn read_raw_usage(path: &Path) -> Result<Vec<u8>, String> {
+fn read_raw_usage(path: &Path, harness: &str, check_review: bool) -> Result<RawUsage, String> {
     let metadata = fs::symlink_metadata(path).map_err(|_| "raw usage file missing".to_owned())?;
     if !metadata.file_type().is_file() {
         return Err("raw usage file invalid".to_owned());
@@ -195,7 +217,7 @@ fn read_raw_usage(path: &Path) -> Result<Vec<u8>, String> {
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let mut file: File = options
+    let file: File = options
         .open(path)
         .map_err(|_| "raw usage file unreadable".to_owned())?;
     if !file
@@ -205,10 +227,8 @@ fn read_raw_usage(path: &Path) -> Result<Vec<u8>, String> {
     {
         return Err("raw usage file invalid".to_owned());
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|_| "raw usage file unreadable".to_owned())?;
-    Ok(bytes)
+    RawUsage::parse_harness_usage(&mut BufReader::new(file), harness == "claude", check_review)
+        .map_err(|_| "raw usage file unreadable".to_owned())
 }
 
 #[cfg(all(test, unix))]
@@ -225,10 +245,16 @@ mod tests {
         normalized_cost, ControlSampleRecord, PriceRecord, PriceTableRecord,
     };
 
-    use super::{parse_harness_usage, sha256_hex, verify_control_raw, UsageTotals};
+    use super::{verify_control_raw, Digest, RawUsage, Sha256, ShaDigest, UsageTotals};
+
+    fn parse_harness_usage(harness: HarnessKind, mut bytes: &[u8]) -> Option<UsageTotals> {
+        RawUsage::parse_harness_usage(&mut bytes, harness == HarnessKind::Claude, false)
+            .unwrap()
+            .usage()
+    }
 
     fn raw_usage_digest(bytes: &[u8]) -> String {
-        sha256_hex(bytes)
+        Digest(Sha256::digest(bytes).into()).to_string()
     }
 
     fn control_sample(usage_source: UsageSourceKind, bytes: &[u8]) -> ControlSampleRecord {
@@ -290,6 +316,77 @@ mod tests {
         assert!(verify_control_raw(&sample, temp.path())
             .unwrap_err()
             .contains("review raw digest"));
+    }
+
+    #[test]
+    fn review_keeps_last_result_but_checks_every_byte_before_returning_errors() {
+        let pass = r#"{"type":"result","result":" PASS ","num_turns":2,"usage":{"input_tokens":19,"output_tokens":7,"cache_read_input_tokens":11,"cache_creation_input_tokens":5}}"#;
+        let fail = r#"{"type":"result","result":"FAIL"}"#;
+        let mut sample = control_sample(UsageSourceKind::HarnessEvents, pass.as_bytes());
+        sample.review = Some(thala_domain::measurement::ControlReviewRecord {
+            candidate_commit: "a".repeat(40),
+            reviewed_commit: "a".repeat(40),
+            raw_usage_digest: sample.raw_usage_digest.clone(),
+            usage_source: sample.usage_source,
+            started_unix: 150,
+            finished_unix: 180,
+            input_tokens: sample.input_tokens,
+            output_tokens: sample.output_tokens,
+            cache_read_tokens: sample.cache_read_tokens,
+            cache_write_tokens: sample.cache_write_tokens,
+            requests: sample.requests,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(raw_path(dir.path()), pass).unwrap();
+        let review_path = dir.path().join("owner#repo#9.review.jsonl");
+        let event = format!(r#"{{"type":"text","text":"{}"}}"#, "字".repeat(10_000));
+        for (raw, expected) in [
+            (format!("{fail}\r\n{event}\n \t\r\n{pass}\nnull"), Ok(())),
+            (
+                format!("{pass}\n{fail}"),
+                Err("control review result mismatch"),
+            ),
+            (
+                format!("{pass}\n!\n{event}\n{pass}"),
+                Err("control review result invalid"),
+            ),
+            (format!("!\n{pass}"), Err("control review result invalid")),
+            (" \n\t".into(), Err("control review result mismatch")),
+        ] {
+            fs::write(&review_path, &raw).unwrap();
+            sample.review.as_mut().unwrap().raw_usage_digest = raw_usage_digest(raw.as_bytes());
+            assert_eq!(
+                verify_control_raw(&sample, dir.path()),
+                expected.map_err(str::to_owned)
+            );
+        }
+        fs::write(&review_path, b"!\nwrong digest\n").unwrap();
+        assert_eq!(
+            verify_control_raw(&sample, dir.path()),
+            Err("control review raw digest mismatch".into())
+        );
+    }
+
+    #[test]
+    fn unobservable_usage_still_checks_digest_and_unknown_harness() {
+        let raw = b"bad\n\xff\ntail";
+        let mut sample = control_sample(UsageSourceKind::Unobservable, raw);
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(raw_path(dir.path()), raw).unwrap();
+        for harness in ["claude", "pi", "codex", "copilot", "agy"] {
+            sample.agent_model.harness = harness.into();
+            assert_eq!(verify_control_raw(&sample, dir.path()), Ok(()));
+        }
+        sample.agent_model.harness = "unknown".into();
+        assert_eq!(
+            verify_control_raw(&sample, dir.path()),
+            Err("control usage unobservable".into())
+        );
+        fs::write(raw_path(dir.path()), b"bad\n\xff\nother").unwrap();
+        assert_eq!(
+            verify_control_raw(&sample, dir.path()),
+            Err("(u) raw_usage_digest".into())
+        );
     }
 
     #[test]

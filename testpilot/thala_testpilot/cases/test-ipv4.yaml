@@ -1,0 +1,19 @@
+id: test-ipv4
+name: 隔離虛擬機中的 IPv4 外連驗收
+tools:
+- docker
+- cargo
+- mke2fs
+- tar
+steps:
+- id: run
+  command:
+  - network
+  - '4'
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    family: 4
+    passed: 5

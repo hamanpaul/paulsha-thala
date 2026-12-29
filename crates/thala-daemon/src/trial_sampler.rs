@@ -14,10 +14,12 @@
 //! 跨包掛點交接：WP8 實作 egress 取樣與主迴圈單行呼叫時，應在取樣循環中保留呼叫
 //! [`observe_envelope_tick`] 以完成 daemon 每五分鐘自動觀測與額度耗盡止血。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -28,14 +30,54 @@ use thala_domain::job::{JobRef, UidLeaseRecord};
 use thala_domain::judgment_provider::{JudgmentProxyEventRecord, JEV_ENDPOINT_HOST};
 use thala_domain::trial::EnvelopeUsageView;
 use thala_domain::trial::{
-    address_ip, address_port, container_egress_verdict_with, docker_api_target,
-    docker_probe_sample, egress_verdict_with, judgment_proxy_traffic, EgressHostEventRecord,
-    EgressResolutionRecord, EgressSampleRecord, EgressVerdict, DOCKER_PROBE_DNS_STATE,
-    DOCKER_PROBE_TCP_STATE,
+    address_ip, address_port, docker_api_target, docker_probe_sample,
+    egress_verdict_with_attribution, EgressHostEventRecord, EgressResolutionRecord,
+    EgressSampleRecord, EgressVerdict, EgressVerdictRecord, JudgmentProxyFacts,
+    DOCKER_PROBE_DNS_STATE,
 };
 use thala_store::connection::StoreError;
 
 use crate::config::DaemonConfig;
+
+/// R84：同一份 snapshot 只分組一次，保留每個 job／attempt 跨 session 的寫入順序。
+/// 容器層以 None 獨立分組，報表的凍結時窗不適用於 doctor。
+pub(crate) struct EgressHistory<'a>(BTreeMap<Option<&'a JobRef>, Vec<&'a EgressVerdictRecord>>);
+
+impl<'a> EgressHistory<'a> {
+    pub(crate) fn new(records: &'a [EgressVerdictRecord]) -> Self {
+        let mut history = Self(BTreeMap::new());
+        for record in records {
+            history
+                .0
+                .entry(record.job.as_ref())
+                .or_default()
+                .push(record);
+        }
+        history
+    }
+
+    pub(crate) fn records<'b>(&'b self, job: Option<&'b JobRef>) -> &'b [&'a EgressVerdictRecord] {
+        self.0.get(&job).map_or(&[], Vec::as_slice)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blocking_subjects(self) -> BTreeSet<Option<&'a JobRef>> {
+        self.0
+            .into_iter()
+            .filter_map(|(job, records)| {
+                thala_domain::trial::egress_history_blocks(&records).then_some(job)
+            })
+            .collect()
+    }
+
+    pub(crate) fn container(&self, from: u64, to: u64) -> Vec<&'a EgressVerdictRecord> {
+        self.records(None)
+            .iter()
+            .copied()
+            .filter(|record| (from..=to).contains(&record.recorded_unix))
+            .collect()
+    }
+}
 
 /// `/proc/net` 一列解析後的私有表示。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,9 +639,19 @@ pub fn resolve_and_record_allowlist(
 /// 依檔名排序後逐行解析。目錄不存在 → 空集合（判定端得 `NoHostEvidence`）；任一行解析失敗 → `Err`，
 /// 呼叫端必須把它當成沒有 host 紀錄（fail-closed），不得略過該行後判 Clean。
 pub fn load_host_events(dir: &Path) -> io::Result<Vec<EgressHostEventRecord>> {
+    let mut events = Vec::new();
+    visit_host_events(dir, &mut |event| events.push(event))?;
+    Ok(events)
+}
+
+// 草稿預檢仍須解析每一行，但不需要在完整性核對前再保留一份事件清單。
+pub(crate) fn visit_host_events(
+    dir: &Path,
+    visit: &mut dyn FnMut(EgressHostEventRecord),
+) -> io::Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
     let mut files: Vec<PathBuf> = entries
@@ -609,8 +661,7 @@ pub fn load_host_events(dir: &Path) -> io::Result<Vec<EgressHostEventRecord>> {
                 .is_some_and(|extension| extension == "jsonl")
         })
         .collect();
-    files.sort();
-    let mut events = Vec::new();
+    files.sort_unstable();
     for file in files {
         let text = fs::read_to_string(&file)?;
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
@@ -620,10 +671,10 @@ pub fn load_host_events(dir: &Path) -> io::Result<Vec<EgressHostEventRecord>> {
                     format!("host egress 紀錄解析失敗（{}）：{error}", file.display()),
                 )
             })?;
-            events.push(event);
+            visit(event);
         }
     }
-    Ok(events)
+    Ok(())
 }
 
 /// 正式證據入口：完整性與時間覆蓋必須一起驗證。
@@ -651,12 +702,9 @@ impl CaptureIntegrityRecord {
         require_stop: bool,
     ) -> bool {
         self.covers(window, require_stop)
-            && self.events_digest.as_deref()
-                == Some(
-                    thala_domain::digest::Digest::of(events)
-                        .to_string()
-                        .as_str(),
-                )
+            && self.events_digest.as_deref().is_some_and(|expected| {
+                thala_domain::digest::Digest::of_slice(events).matches_hex(expected)
+            })
             && events.iter().all(|event| event.session == self.session)
     }
 
@@ -877,6 +925,7 @@ fn load_host_events_inner(
     gap_proven: Option<&dyn Fn(u64, u64) -> bool>,
 ) -> io::Result<Vec<EgressHostEventRecord>> {
     use sha2::{Digest as _, Sha256};
+    use std::io::BufRead;
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -896,7 +945,7 @@ fn load_host_events_inner(
     let mut paths = fs::read_dir(dir)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<Vec<_>, _>>()?;
-    paths.sort();
+    paths.sort_unstable();
     let mut events = Vec::new();
     for path in paths {
         if path.extension().map_or(true, |e| e != "jsonl") {
@@ -923,20 +972,33 @@ fn load_host_events_inner(
                 return Err(invalid());
             }
         }
-        let bytes = fs::read(&path)?;
-        let parsed = String::from_utf8(bytes.clone())
-            .map_err(|_| invalid())?
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(serde_json::from_str)
-            .collect::<Result<Vec<EgressHostEventRecord>, _>>()
-            .map_err(|_| invalid())?;
-        if !meta.valid_events(&parsed, range, true) {
+        // 同一次讀取保留原始換行供檔案摘要核對，解析後的事件則另驗證 JSON 摘要。
+        let start = events.len();
+        let mut reader = io::BufReader::new(fs::File::open(&path)?);
+        let mut raw = Sha256::new();
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            if reader.read_until(b'\n', &mut bytes)? == 0 {
+                break;
+            }
+            raw.update(&bytes);
+            if let Ok(line) = std::str::from_utf8(&bytes) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(event) = serde_json::from_str(line) {
+                    events.push(event);
+                    continue;
+                }
+            }
+            // 原先先讀完整份檔案，後段 I/O 錯誤優先於解析錯誤。
+            io::copy(&mut reader, &mut io::sink())?;
             return Err(invalid());
         }
-        events.extend(parsed);
-        let hash = format!("{:x}", Sha256::digest(&bytes));
-        if meta.events_sha256.as_deref() != Some(hash.as_str()) {
+        if !meta.valid_events(&events[start..], range, true)
+            || meta.events_sha256.as_deref() != Some(format!("{:x}", raw.finalize()).as_str())
+        {
             return Err(invalid());
         }
         let link_path = format!("{}.chain.json", path.display());
@@ -1047,24 +1109,59 @@ const DOCKER_PROBE_TCP_SLACK_MS: u64 = 500;
 /// R83：DNS 事件是否落在探針樣本的時窗 `[樣本時間 − 容差, 樣本時間 + 探針期限 + 容差]`。樣本時間是探針在
 /// 同步寫入 store 之前取的毫秒時鐘；之後的 `getent` 在該輪探針期限內啟動與結束（寫入用掉期限就不啟動）。
 /// DNS 拿不到本地埠，只能對時窗；它的目的埠是 53，不是 host 保護類目標，豁免與否只影響揭露。
-fn within_probe_dns_window(sampled_ms: u64, event_ms: u64) -> bool {
-    event_ms >= sampled_ms.saturating_sub(DOCKER_PROBE_DNS_SLACK_MS)
-        && event_ms
-            <= sampled_ms
-                .saturating_add(crate::container::DOCKER_PROBE_DEADLINE_MS)
-                .saturating_add(DOCKER_PROBE_DNS_SLACK_MS)
+fn probe_dns_window(sampled_ms: u64) -> RangeInclusive<u64> {
+    sampled_ms.saturating_sub(DOCKER_PROBE_DNS_SLACK_MS)
+        ..=sampled_ms
+            .saturating_add(crate::container::DOCKER_PROBE_DEADLINE_MS)
+            .saturating_add(DOCKER_PROBE_DNS_SLACK_MS)
 }
 
 /// R83（sol 審查 F1）：TCP 事件是否落在探針樣本的時窗 `[樣本時間, 樣本時間 + 送出上限 + 容差]`。樣本時間取在
 /// bind 之後、寫樣本之前；SYN 在樣本時間之後、送出上限之內送出（超過就不送），conntrack NEW 在 SYN 時記錄，
 /// host 與容器共用同一個核心時鐘，所以不往前涵蓋。探針 socket 在時窗內一直握住該本地埠
 /// （`container::DOCKER_PROBE_HOLD_MS`），時窗內同一個來源 `IP:port` 只可能是探針本身。
-fn within_probe_tcp_window(sampled_ms: u64, event_ms: u64) -> bool {
-    event_ms >= sampled_ms
-        && event_ms
-            <= sampled_ms
-                .saturating_add(crate::container::DOCKER_PROBE_SEND_LIMIT_MS)
-                .saturating_add(DOCKER_PROBE_TCP_SLACK_MS)
+fn probe_tcp_window(sampled_ms: u64) -> RangeInclusive<u64> {
+    sampled_ms
+        ..=sampled_ms
+            .saturating_add(crate::container::DOCKER_PROBE_SEND_LIMIT_MS)
+            .saturating_add(DOCKER_PROBE_TCP_SLACK_MS)
+}
+
+/// 時間已排序，找到第一筆不早於起點的紀錄就足以判斷是否有對應事件。
+fn has_event_at(times: &[u64], window: RangeInclusive<u64>) -> bool {
+    let start = times.partition_point(|t| t < window.start());
+    times.get(start).is_some_and(|t| t <= window.end())
+}
+
+// 同一組位址的每個事件時刻只需一筆證據。依樣本寫入順序核對，時鐘倒退也適用。
+#[derive(Default)]
+struct ProbeTimes {
+    stamps: Vec<u64>,
+    // 尚無證據的索引指向自己，已有證據的索引向右跳過已核對的區段。尾端多留一格。
+    next: Vec<usize>,
+}
+
+impl ProbeTimes {
+    fn cover_probe_times(&mut self, window: RangeInclusive<u64>) -> bool {
+        let mut i = self.stamps.partition_point(|t| t < window.start());
+        if !self.stamps.get(i).is_some_and(|t| t <= window.end()) {
+            return false;
+        }
+        if self.next.is_empty() {
+            self.next.extend(0..=self.stamps.len());
+        }
+        let mut found = false;
+        while self.stamps.get(i).is_some_and(|t| t <= window.end()) {
+            if self.next[i] == i {
+                self.next[i] += 1;
+                found = true;
+            }
+            // 壓縮路徑，避免大量重疊探針反覆走訪同一批時刻。
+            self.next[i] = self.next[self.next[i]];
+            i = self.next[i];
+        }
+        found
+    }
 }
 
 /// 事件的 SNI，其次 DNS 查詢名。
@@ -1073,6 +1170,7 @@ fn event_host(event: &EgressHostEventRecord) -> Option<&str> {
 }
 
 /// 依取樣結果判定的事件持有者。
+#[derive(Clone, Copy)]
 enum EventOwner<'a> {
     /// 唯一一個 job 的租約 UID 持有。
     Job(&'a JobRef),
@@ -1084,19 +1182,29 @@ enum EventOwner<'a> {
 
 /// 樣本與事件是否為同一個 socket：協定相容、遠端相同、容器端位址相同（舊樣本缺 local_addr 時不比對）、
 /// 樣本在 `window` 內且距事件不超過一個取樣週期。
+#[cfg(test)]
 fn sample_matches(
     sample: &EgressSampleRecord,
     event: &EgressHostEventRecord,
     window: (u64, u64),
 ) -> bool {
-    sample.remote_addr == event.remote_addr
+    sample_matches_at(sample, sample.observed_unix_ms, event, window)
+}
+
+fn sample_matches_at(
+    sample: &EgressSampleRecord,
+    at: u64,
+    event: &EgressHostEventRecord,
+    window: (u64, u64),
+) -> bool {
+    (window.0..=window.1).contains(&at)
+        // §9.3(3) 每 2 秒取樣：整個時窗中重用同一五元組不足以證明事件 owner。
+        && at.abs_diff(event.observed_unix_ms) <= SAMPLE_PERIOD_MS
+        && sample.remote_addr == event.remote_addr
         && matches!(
             (sample.proto.as_str(), event.proto.as_str()),
             ("tcp" | "tcp6", "tcp") | ("udp" | "udp6", "udp")
         )
-        && (window.0..=window.1).contains(&sample.observed_unix_ms)
-        // §9.3(3) 每 2 秒取樣：整個時窗中重用同一五元組不足以證明事件 owner。
-        && sample.observed_unix_ms.abs_diff(event.observed_unix_ms) <= SAMPLE_PERIOD_MS
         && sample
             .local_addr
             .as_ref()
@@ -1106,32 +1214,66 @@ fn sample_matches(
 /// 依遠端位址索引的樣本：每次判定建一次，事件只比對同遠端位址的樣本（正式資料約 14 萬筆樣本、8 千筆事件）。
 /// R83：daemon docker 探針的樣本不是 `/proc/net` 取樣，不放進這裡（否則 uid 0 的探針列會把同一 socket 判成
 /// 無主、擴散到所有 job）；探針樣本另由 [`DockerProbeEvidence`] 索引。
-struct SampleIndex<'a>(BTreeMap<&'a str, Vec<&'a EgressSampleRecord>>);
+struct SampleIndex<'a>(BTreeMap<&'a str, RemoteSamples<'a>>);
+
+#[derive(Default)]
+struct RemoteSamples<'a> {
+    samples: Vec<(u64, &'a EgressSampleRecord)>,
+    order: EventOrder,
+}
 
 impl<'a> SampleIndex<'a> {
     fn new(samples: &'a [EgressSampleRecord]) -> Self {
-        let mut index: BTreeMap<&'a str, Vec<&'a EgressSampleRecord>> = BTreeMap::new();
-        for sample in samples.iter().filter(|sample| !docker_probe_sample(sample)) {
-            index
+        Self::with_repeats(samples, &[])
+    }
+
+    fn with_repeats(samples: &'a [EgressSampleRecord], repeats: &[(usize, usize, u64)]) -> Self {
+        let mut index = BTreeMap::new();
+        let mut add = |sample: &'a EgressSampleRecord, at| {
+            let group = index
                 .entry(sample.remote_addr.as_str())
-                .or_default()
-                .push(sample);
+                .or_insert_with(RemoteSamples::default);
+            group.samples.push((at, sample));
+        };
+        let mut repeats = repeats.iter().peekable();
+        for (i, sample) in samples.iter().enumerate() {
+            if !docker_probe_sample(sample) {
+                add(sample, sample.observed_unix_ms);
+            }
+            while let Some(&(_, source, at)) = repeats.next_if(|&&(after, _, _)| after == i) {
+                add(&samples[source], at);
+            }
+        }
+        for group in index.values_mut() {
+            group.order = EventOrder::by_time(&group.samples, |s| s.0);
         }
         Self(index)
     }
 
-    /// 與事件為同一個 socket 的樣本（見 [`sample_matches`]），保留寫入順序。
+    /// 依實際取樣時刻配對，保留每次寫入的順序。回傳的紀錄只供讀取 socket 和持有者。
     fn matching<'s>(
         &'s self,
         event: &'s EgressHostEventRecord,
         window: (u64, u64),
     ) -> impl Iterator<Item = &'a EgressSampleRecord> + 's {
-        self.0
+        let matches = self
+            .0
             .get(event.remote_addr.as_str())
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(move |sample| sample_matches(sample, event, window))
+            .map_or(&[][..], |group| {
+                let samples = &group.samples;
+                if samples.len() <= 8 {
+                    return samples.as_slice();
+                }
+                // 同時受 job 時窗與取樣週期限制。即使時鐘倒退，結果仍按寫入順序。
+                let at = event.observed_unix_ms;
+                let from = window.0.max(at.saturating_sub(SAMPLE_PERIOD_MS));
+                let to = window.1.min(at.saturating_add(SAMPLE_PERIOD_MS));
+                let range = group.order.time_range(samples, (from, to), 0, |s| s.0);
+                &samples[range]
+            });
+        matches.iter().filter_map(move |&(at, sample)| {
+            sample_matches_at(sample, at, event, window).then_some(sample)
+        })
     }
 }
 
@@ -1171,42 +1313,6 @@ fn event_owner<'a>(
     }
 }
 
-/// 事件與某個 job 的關係。
-#[derive(PartialEq, Eq)]
-enum Attribution {
-    /// 由此 job 持有：依此 job 的白名單判定。
-    Own,
-    /// 沒有明確 owner：記到時窗內所有 active job，依各 harness 白名單聯集判定（R64）。
-    Unowned,
-    /// 不在時窗內，或由其他 job／服務 UID 持有。
-    Other,
-}
-
-fn attribute(
-    job: &JobRef,
-    window: (u64, u64),
-    event: &EgressHostEventRecord,
-    samples: &SampleIndex<'_>,
-    provider_hosts: &BTreeSet<String>,
-    service_uids: &BTreeSet<u32>,
-) -> Attribution {
-    if !(window.0..=window.1).contains(&event.observed_unix_ms) {
-        return Attribution::Other;
-    }
-    match event_owner(event, samples, window, service_uids) {
-        EventOwner::Job(owner) if owner == job => Attribution::Own,
-        EventOwner::Job(_) => Attribution::Other,
-        // provider 名稱的事件即使由服務 UID 持有，仍須對到放行代理事件（§9.3(6)，涵蓋冒用端點）。
-        EventOwner::Service
-            if event_host(event).is_some_and(|host| provider_hosts.contains(host)) =>
-        {
-            Attribution::Unowned
-        }
-        EventOwner::Service => Attribution::Other,
-        EventOwner::Unowned => Attribution::Unowned,
-    }
-}
-
 /// 是否有 job 的租約 UID 持有此事件的 socket（不限時窗；距事件不超過一個取樣週期）。
 fn held_by_job(event: &EgressHostEventRecord, samples: &SampleIndex<'_>) -> bool {
     samples.matching(event, (0, u64::MAX)).any(|sample| {
@@ -1215,49 +1321,51 @@ fn held_by_job(event: &EgressHostEventRecord, samples: &SampleIndex<'_>) -> bool
 }
 
 /// R83（M5 出關整合修正包 P8a）：daemon docker API 探針自己寫入 `egress_samples` 的正面證據
-/// （`container::probe_tick` 寫入；`socket_state` 為 [`DOCKER_PROBE_TCP_STATE`]／[`DOCKER_PROBE_DNS_STATE`]）。
+/// （`container::probe_tick` 寫入；`socket_state` 為 [`thala_domain::trial::DOCKER_PROBE_TCP_STATE`]／[`DOCKER_PROBE_DNS_STATE`]）。
 struct DockerProbeEvidence<'a> {
-    /// TCP：依探針 socket 的本地 `IP:port` 索引。
-    tcp: BTreeMap<&'a str, Vec<&'a EgressSampleRecord>>,
-    /// DNS：每次開始解析 `host.docker.internal` 的時間（毫秒）。
+    /// TCP：本地與遠端位址都必須相同，且樣本為 TCP。
+    tcp: BTreeMap<(&'a str, &'a str), Vec<u64>>,
     dns: Vec<u64>,
 }
 
 impl<'a> DockerProbeEvidence<'a> {
     fn new(samples: &'a [EgressSampleRecord]) -> Self {
-        let mut tcp: BTreeMap<&'a str, Vec<&'a EgressSampleRecord>> = BTreeMap::new();
+        let mut tcp = BTreeMap::<_, Vec<_>>::new();
         let mut dns = Vec::new();
         for sample in samples.iter().filter(|sample| docker_probe_sample(sample)) {
             if sample.socket_state == DOCKER_PROBE_DNS_STATE {
                 dns.push(sample.observed_unix_ms);
-            } else if sample.socket_state == DOCKER_PROBE_TCP_STATE {
+            } else if matches!(sample.proto.as_str(), "tcp" | "tcp6") {
                 if let Some(local) = sample.local_addr.as_deref() {
-                    tcp.entry(local).or_default().push(sample);
+                    tcp.entry((local, sample.remote_addr.as_str()))
+                        .or_default()
+                        .push(sample.observed_unix_ms);
                 }
             }
+        }
+        dns.sort_unstable();
+        for times in tcp.values_mut() {
+            times.sort_unstable();
         }
         Self { tcp, dns }
     }
 
-    /// 有探針 TCP 樣本與事件為同一條連線：本地位址等於事件的容器端位址、遠端相同、協定相容，
-    /// 事件落在樣本的探針 TCP 時窗內（[`within_probe_tcp_window`]）。
-    fn tcp_matches(&self, event: &EgressHostEventRecord) -> bool {
-        self.tcp
-            .get(event.container_addr.as_str())
-            .into_iter()
-            .flatten()
-            .any(|sample| {
-                sample.remote_addr == event.remote_addr
-                    && matches!(sample.proto.as_str(), "tcp" | "tcp6")
-                    && within_probe_tcp_window(sample.observed_unix_ms, event.observed_unix_ms)
-            })
+    // 探針時窗的兩端皆隨取樣時間遞增（飽和時持平），同一位址重用時也只需核對一筆。
+    fn matches(times: &[u64], event: u64, window: impl Fn(u64) -> RangeInclusive<u64>) -> bool {
+        let start = times.partition_point(|&t| *window(t).end() < event);
+        times
+            .get(start)
+            .is_some_and(|&t| window(t).contains(&event))
     }
 
-    /// 事件時間落在某次探針 DNS 解析的時窗內（[`within_probe_dns_window`]）。
+    fn tcp_matches(&self, event: &EgressHostEventRecord) -> bool {
+        self.tcp
+            .get(&(event.container_addr.as_str(), event.remote_addr.as_str()))
+            .is_some_and(|times| Self::matches(times, event.observed_unix_ms, probe_tcp_window))
+    }
+
     fn dns_window(&self, event: &EgressHostEventRecord) -> bool {
-        self.dns
-            .iter()
-            .any(|started| within_probe_dns_window(*started, event.observed_unix_ms))
+        Self::matches(&self.dns, event.observed_unix_ms, probe_dns_window)
     }
 }
 
@@ -1292,43 +1400,643 @@ fn docker_probe_event(
 /// 各 harness 白名單的聯集（R64、R65）：全部 `egress_resolutions` 的主機名與解析 IP，加上 daemon 基本主機
 /// 中的非 provider 者（forge 的 `api.github.com`）與呼叫端給的額外集合。provider 主機不在其中。
 struct HarnessUnion {
-    hosts: BTreeSet<String>,
+    hosts: BTreeMap<String, Vec<u64>>,
     ips: BTreeSet<String>,
 }
 
 impl HarnessUnion {
-    fn from_resolutions(
-        resolutions: &[EgressResolutionRecord],
-        extra_hosts: &BTreeSet<String>,
-        extra_ips: &BTreeSet<String>,
-        provider_hosts: &BTreeSet<String>,
-    ) -> Self {
-        let mut hosts: BTreeSet<String> = resolutions
-            .iter()
-            .flat_map(|resolution| resolution.hosts.iter().cloned())
-            .chain(extra_hosts.iter().cloned())
-            .chain(egress_daemon_hosts())
+    fn from_resolutions(resolutions: &[EgressResolutionRecord]) -> Self {
+        let mut hosts: BTreeMap<_, Vec<u64>> = egress_daemon_hosts()
+            .into_iter()
+            .map(|host| (host, Vec::new()))
             .collect();
-        hosts.retain(|host| !provider_hosts.contains(host));
-        let ips = resolutions
-            .iter()
-            .flat_map(|resolution| resolution.ips.iter().cloned())
-            .chain(extra_ips.iter().cloned())
-            .collect();
+        let mut ips = BTreeSet::new();
+        for resolution in resolutions {
+            let at = resolution.recorded_unix.checked_mul(1_000);
+            for host in &resolution.hosts {
+                // 無法轉換的時間不能豁免 DNS，主機本身仍在白名單裡。
+                hosts.entry(host.clone()).or_default().extend(at);
+            }
+            ips.extend(resolution.ips.iter().cloned());
+        }
+        for times in hosts.values_mut() {
+            times.sort_unstable();
+            times.dedup();
+        }
         Self { hosts, ips }
     }
 
+    /// 審查 #15：daemon 的 launch DNS 只比對查詢名與解析時間 ±5 秒，不豁免同名 TLS。
+    fn daemon_dns_event(&self, event: &EgressHostEventRecord) -> bool {
+        let (None, Some(name)) = (&event.sni, &event.dns_qname) else {
+            return false;
+        };
+        let at = event.observed_unix_ms;
+        self.hosts.get(name).is_some_and(|times| {
+            let start = times.partition_point(|t| *t < at.saturating_sub(5_000));
+            times.get(start).is_some_and(|t| at.abs_diff(*t) <= 5_000)
+        })
+    }
+
     /// 有名稱者依名稱比對（provider 主機一律不放行），無名稱者依解析 IP 比對。
-    fn allows(&self, event: &EgressHostEventRecord, provider_hosts: &BTreeSet<String>) -> bool {
+    fn allows(
+        &self,
+        event: &EgressHostEventRecord,
+        provider_hosts: &BTreeSet<String>,
+        extra_hosts: &BTreeSet<String>,
+    ) -> bool {
         match event_host(event) {
             Some(host) if provider_hosts.contains(host) => false,
-            Some(host) => self.hosts.contains(host),
+            Some(host) => self.hosts.contains_key(host) || extra_hosts.contains(host),
             None => self.ips.contains(address_ip(&event.remote_addr)),
         }
     }
 }
 
-/// 逐 job 的外連判定：載入全部樣本，只保留「能歸到此 job」的 host 事件，交給 domain 的 [`egress_verdict_with`]。
+/// NoSamples 只需要 job 與時刻。完整樣本則用於 socket 歸屬、探針與容器層的判斷。
+pub(crate) struct EgressSamples {
+    by_job: BTreeMap<JobRef, Vec<u64>>,
+    records: Vec<EgressSampleRecord>,
+    // 依寫入順序保存（排在哪筆完整紀錄後、共用哪筆紀錄、實際取樣時刻）。
+    repeats: Vec<(usize, usize, u64)>,
+    judgment_uid: u32,
+    container_window: (u64, u64),
+}
+
+impl EgressSamples {
+    pub(crate) fn load<'a>(
+        connection: &Connection,
+        events: &[EgressHostEventRecord],
+        judgment_uid: u32,
+        container_window: (u64, u64),
+        proxy_evidence: &JudgmentProxyFacts,
+        windows: impl IntoIterator<Item = (&'a JobRef, (u64, u64))>,
+    ) -> Result<Self, StoreError> {
+        // 每個待判定時窗只需要一筆實際取樣時間來排除 NoSamples。
+        let mut pending = BTreeMap::<_, Vec<_>>::new();
+        for (job, window) in windows {
+            pending.entry(job).or_default().push(window);
+        }
+        Self::collect(
+            connection,
+            events,
+            judgment_uid,
+            container_window,
+            proxy_evidence,
+            pending,
+        )
+    }
+
+    fn collect(
+        connection: &Connection,
+        events: &[EgressHostEventRecord],
+        judgment_uid: u32,
+        container_window: (u64, u64),
+        proxy_evidence: &JudgmentProxyFacts,
+        mut pending: BTreeMap<&JobRef, Vec<(u64, u64)>>,
+    ) -> Result<Self, StoreError> {
+        // 以索引分開借用事件位址與可變時刻。樣本位址只在逐列讀取時有效。
+        let mut times = BTreeMap::new();
+        let mut groups = Vec::new();
+        for event in events {
+            // 沒有本地位址的舊樣本可匹配同一遠端的任何連線，仍須落在取樣時窗。
+            for local in [Some(event.container_addr.as_str()), None] {
+                let group = times
+                    .entry((event.remote_addr.as_str(), local))
+                    .or_insert_with(|| {
+                        groups.push(ProbeTimes::default());
+                        groups.len() - 1
+                    });
+                groups[*group].stamps.push(event.observed_unix_ms);
+            }
+        }
+        for group in &mut groups {
+            group.stamps.sort_unstable();
+        }
+        let mut by_job = BTreeMap::<JobRef, Vec<u64>>::new();
+        let mut records = Vec::new();
+        let mut repeats = Vec::new();
+        let mut previous = vec![None::<usize>; groups.len()];
+        let mut judgment_addrs = BTreeSet::new();
+        let mut proxy_addrs = BTreeSet::new();
+        let mut dns_times = None;
+        thala_store::facts::visit_egress_samples(connection, |sample| {
+            let at = sample.observed_unix_ms;
+            // 探針只用來證明 host 事件在探針時窗內，沒有 job 或 UID 歸屬。
+            // 名稱合併不改變事件的位址與時刻。DNS 共用時窗，TCP 另依位址配對。
+            if docker_probe_sample(sample) {
+                let relevant = if sample.socket_state == DOCKER_PROBE_DNS_STATE {
+                    dns_times
+                        .get_or_insert_with(|| {
+                            let mut stamps: Vec<_> =
+                                events.iter().map(|e| e.observed_unix_ms).collect();
+                            stamps.sort_unstable();
+                            ProbeTimes {
+                                stamps,
+                                next: Vec::new(),
+                            }
+                        })
+                        .cover_probe_times(probe_dns_window(at))
+                } else if matches!(sample.proto.as_str(), "tcp" | "tcp6") {
+                    sample
+                        .local_addr
+                        .as_deref()
+                        .and_then(|local| times.get(&(sample.remote_addr.as_str(), Some(local))))
+                        .is_some_and(|&i| groups[i].cover_probe_times(probe_tcp_window(at)))
+                } else {
+                    false
+                };
+                if relevant {
+                    records.push(sample.clone());
+                }
+                return;
+            }
+            if let Some(job) = &sample.job {
+                if let Some(windows) = pending.get_mut(job) {
+                    let before = windows.len();
+                    windows.retain(|&(start, end)| !(start..=end).contains(&at));
+                    if windows.len() != before {
+                        by_job.entry(job.clone()).or_default().push(at);
+                    }
+                    if windows.is_empty() {
+                        pending.remove(job);
+                    }
+                }
+            }
+            // 只排除 sample_matches 必然不匹配的時間或位址。協定和 job 時窗仍由原判定核對。
+            let key = (sample.remote_addr.as_str(), sample.local_addr.as_deref());
+            if let Some(&i) = times.get(&key).filter(|&&i| {
+                has_event_at(
+                    &groups[i].stamps,
+                    at.saturating_sub(SAMPLE_PERIOD_MS)..=at.saturating_add(SAMPLE_PERIOD_MS),
+                )
+            }) {
+                // 同一個 socket 上連續相同的 job 取樣只存一次字串。時刻、重複次數與
+                // 順序仍逐筆保留。容器需要揭露的取樣須以原時刻判定，保留完整紀錄。
+                if sample.job.is_some() && !proxy_evidence.disclose(judgment_uid, sample) {
+                    if let Some(source) = previous[i] {
+                        let first: &EgressSampleRecord = &records[source];
+                        if sample.job == first.job
+                            && sample.proto == first.proto
+                            && sample.socket_state == first.socket_state
+                            && sample.uid == first.uid
+                        {
+                            repeats.push((records.len() - 1, source, at));
+                            return;
+                        }
+                    }
+                    previous[i] = Some(records.len());
+                }
+            } else {
+                // 無對應事件的取樣只參與容器判定。同一時窗內，判斷與代理各依遠端位址
+                // 第一次違規的順序揭露。先核對代理 DNS 放行時窗，再依位址去重。
+                if !(container_window.0..=container_window.1).contains(&at)
+                    || !proxy_evidence.disclose(judgment_uid, sample)
+                {
+                    return;
+                }
+                let seen = if sample.uid == Some(judgment_uid) {
+                    &mut judgment_addrs
+                } else {
+                    &mut proxy_addrs
+                };
+                if seen.contains(&sample.remote_addr) {
+                    return;
+                }
+                seen.insert(sample.remote_addr.clone());
+            }
+            records.push(sample.clone());
+        })?;
+        Ok(Self {
+            by_job,
+            records,
+            repeats,
+            judgment_uid,
+            container_window,
+        })
+    }
+}
+
+/// 各 job 共用的事實。時窗邊界可能改變持有者，不會改變同一事件的代理證據與白名單聯集。
+#[derive(Clone, Copy)]
+struct JobEvent<'a> {
+    owner: EventOwner<'a>,
+    proxy: Option<bool>,
+    union_allows: bool,
+}
+
+const JOB_EVENT_WORK: usize = 500_000;
+
+#[derive(Default)]
+struct JobEventIndex<'a> {
+    owned: BTreeMap<&'a JobRef, Vec<usize>>,
+    // (事件位置、上一次等效事件的位置加一)，第一次出現時第二欄為零。
+    shared: Vec<(usize, usize)>,
+    // 相同事件的最大位置差。首次出現時，自開頭起算。
+    max_gap: usize,
+}
+
+impl JobEventIndex<'_> {
+    fn indices<'a>(
+        &'a self,
+        job: &JobRef,
+        range: std::ops::Range<usize>,
+        interior: impl Fn(usize) -> bool + 'a,
+    ) -> impl Iterator<Item = usize> + 'a {
+        // 時間有序時，若 i >= 起點 + max_gap，則前一筆位置 >= i - max_gap >= 起點。
+        let shared_end = range.end.min(range.start.saturating_add(self.max_gap));
+        let start = self.shared.partition_point(|&(i, _)| i < range.start);
+        let mut shared = self.shared[start..]
+            .iter()
+            .take_while(move |&&(i, _)| i < shared_end)
+            .filter_map(move |&(i, previous)| {
+                // 只有相鄰兩筆等效事件的完整取樣都在時窗內，才能略過後一筆。
+                (previous <= range.start || !interior(i) || !interior(previous - 1)).then_some(i)
+            })
+            .peekable();
+        let owned = self.owned.get(job).map(Vec::as_slice).unwrap_or_default();
+        let start = owned.partition_point(|&i| i < range.start);
+        let mut owned = owned[start..]
+            .iter()
+            .copied()
+            .take_while(move |&i| i < range.end)
+            .peekable();
+        // 依原序合併，保留同時發生的事件順序。
+        std::iter::from_fn(move || match (shared.peek(), owned.peek()) {
+            (Some(a), Some(b)) if a < b => shared.next(),
+            (_, Some(_)) => owned.next(),
+            _ => shared.next(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EventOrder {
+    #[default]
+    Ascending,
+    Descending,
+    Mixed,
+}
+
+impl EventOrder {
+    fn by_time<T>(entries: &[T], at: impl Fn(&T) -> u64) -> Self {
+        if entries.windows(2).all(|w| at(&w[0]) <= at(&w[1])) {
+            Self::Ascending
+        } else if entries.windows(2).all(|w| at(&w[0]) >= at(&w[1])) {
+            Self::Descending
+        } else {
+            Self::Mixed
+        }
+    }
+
+    fn range(
+        self,
+        events: &[EgressHostEventRecord],
+        window: (u64, u64),
+        margin: u64,
+    ) -> std::ops::Range<usize> {
+        self.time_range(events, window, margin, |e| e.observed_unix_ms)
+    }
+
+    fn time_range<T>(
+        self,
+        events: &[T],
+        window: (u64, u64),
+        margin: u64,
+        at: impl Fn(&T) -> u64,
+    ) -> std::ops::Range<usize> {
+        let before = |e: &T| at(e).saturating_sub(margin) < window.0;
+        let after = |e: &T| at(e).saturating_add(margin) > window.1;
+        let (first, end) = match self {
+            Self::Ascending => (
+                events.partition_point(before),
+                events.partition_point(|e| !after(e)),
+            ),
+            Self::Descending => (
+                events.partition_point(after),
+                events.partition_point(|e| !before(e)),
+            ),
+            Self::Mixed => return 0..events.len(),
+        };
+        first..end.max(first)
+    }
+}
+
+/// 同一份 SQLite snapshot 的外連證據。樣本、解析與 host 名稱只組合一次，
+/// 每個 job 仍各自套用它的時窗、白名單與 UID 歸屬規則。
+pub(crate) struct EgressEvidence<'a> {
+    samples: &'a EgressSamples,
+    index: SampleIndex<'a>,
+    probes: DockerProbeEvidence<'a>,
+    resolutions: BTreeMap<&'a JobRef, &'a EgressResolutionRecord>,
+    union: HarnessUnion,
+    events: Vec<EgressHostEventRecord>,
+    order: EventOrder,
+    daemon_dns_times: Vec<u64>,
+    job_events: OnceLock<Vec<Option<JobEvent<'a>>>>,
+    job_event_index: OnceLock<JobEventIndex<'a>>,
+    proxy_evidence: &'a JudgmentProxyFacts,
+    provider_hosts: &'a BTreeSet<String>,
+    service_uids: &'a BTreeSet<u32>,
+}
+
+impl<'a> EgressEvidence<'a> {
+    pub(crate) fn new(
+        samples: &'a EgressSamples,
+        resolutions: &'a [EgressResolutionRecord],
+        host_events: Cow<'_, [EgressHostEventRecord]>,
+        proxy_evidence: &'a JudgmentProxyFacts,
+        provider_hosts: &'a BTreeSet<String>,
+        service_uids: &'a BTreeSet<u32>,
+    ) -> Self {
+        let mut events = join_connection_names(host_events);
+        let union = HarnessUnion::from_resolutions(resolutions);
+        let mut daemon_dns_times = Vec::new();
+        events.retain(|event| {
+            if union.daemon_dns_event(event) {
+                daemon_dns_times.push(event.observed_unix_ms);
+                return false;
+            }
+            true
+        });
+        let index = if samples.repeats.is_empty() {
+            SampleIndex::new(&samples.records)
+        } else {
+            SampleIndex::with_repeats(&samples.records, &samples.repeats)
+        };
+        let probes = DockerProbeEvidence::new(&samples.records);
+        Self {
+            samples,
+            index,
+            probes,
+            resolutions: resolutions.iter().map(|r| (&r.job, r)).collect(),
+            union,
+            job_events: OnceLock::new(),
+            job_event_index: OnceLock::new(),
+            order: EventOrder::by_time(&events, |e| e.observed_unix_ms),
+            events,
+            daemon_dns_times,
+            proxy_evidence,
+            provider_hosts,
+            service_uids,
+        }
+    }
+
+    /// 每個 job attempt 僅有一筆 launch 解析。local gate 只接受空白名單（rv5 #3）。
+    pub(crate) fn resolved_verdict(
+        &self,
+        job: &JobRef,
+        harness: &str,
+        window: (u64, u64),
+    ) -> Option<EgressVerdict> {
+        let resolution = self.resolutions.get(job)?;
+        if harness == "local" {
+            return (resolution.hosts.is_empty() && resolution.ips.is_empty())
+                .then(|| self.job_verdict(job, window, None));
+        }
+        if serde_json::to_value(resolution.harness).ok()?.as_str()? != harness {
+            return None;
+        }
+        Some(self.job_verdict(job, window, Some((&resolution.hosts, &resolution.ips))))
+    }
+
+    /// 只把不可變的證據交給工作執行緒。按輸入順序收回判定，連線和寫入仍留在呼叫端。
+    pub(crate) fn resolved_verdicts<'b>(
+        &self,
+        jobs: impl ExactSizeIterator<Item = (&'b JobRef, &'b str, Option<(u64, u64)>)>,
+    ) -> Vec<Option<EgressVerdict>> {
+        let resolve = |(job, harness, window): (&JobRef, &str, Option<(u64, u64)>)| {
+            window.and_then(|w| self.resolved_verdict(job, harness, w))
+        };
+        // 工作量小時直接計算，不為少量事件建立執行緒。
+        let work = jobs.len().saturating_mul(self.events.len()) / JOB_EVENT_WORK;
+        let limit = work.min(jobs.len() / 16).min(16);
+        if limit < 2 {
+            return jobs.map(resolve).collect();
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(limit);
+        if workers == 1 {
+            return jobs.map(resolve).collect();
+        }
+        let jobs: Vec<_> = jobs.collect();
+        let mut batches = jobs.chunks(jobs.len().div_ceil(workers));
+        let first = batches.next().expect("至少兩批");
+        std::thread::scope(|scope| {
+            let pending: Vec<_> = batches
+                .map(|batch| {
+                    let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        batch.iter().copied().map(resolve).collect::<Vec<_>>()
+                    });
+                    (batch, worker)
+                })
+                .collect();
+            let mut results = Vec::with_capacity(jobs.len());
+            results.extend(first.iter().copied().map(resolve));
+            for (batch, worker) in pending {
+                match worker {
+                    Ok(handle) => results.extend(handle.join().expect("外連判定執行緒提前結束")),
+                    Err(_) => results.extend(batch.iter().copied().map(resolve)),
+                }
+            }
+            results
+        })
+    }
+
+    fn job_event_owner(&self, event: &EgressHostEventRecord, window: (u64, u64)) -> EventOwner<'a> {
+        match event_owner(event, &self.index, window, self.service_uids) {
+            // provider 名稱即使由服務 UID 持有，仍須對到放行代理事件（§9.3(6)，涵蓋冒用端點）。
+            EventOwner::Service
+                if event_host(event).is_some_and(|host| self.provider_hosts.contains(host)) =>
+            {
+                EventOwner::Unowned
+            }
+            owner => owner,
+        }
+    }
+
+    fn index_job_events(&self, facts: &[Option<JobEvent<'a>>]) -> JobEventIndex<'a> {
+        let mut index = JobEventIndex::default();
+        let mut last = BTreeMap::new();
+        for (i, fact) in facts.iter().enumerate() {
+            let Some(fact) = fact else { continue };
+            let previous = match fact.owner {
+                EventOwner::Unowned => {
+                    // 所有 job 都放行的事件只需證明有 host 證據。其餘事件須比對
+                    // 相同位址、主機名及代理決定，才能共用時窗內首次出現的判定。
+                    let event = &self.events[i];
+                    let key = (!fact.union_allows && fact.proxy != Some(true))
+                        .then(|| (event.remote_addr.as_str(), event_host(event), fact.proxy));
+                    last.insert(key, i + 1).unwrap_or(0)
+                }
+                // 亂序時邊界可能落在任何位置，全部保留給每個 job 重新判斷歸屬。
+                _ if self.order == EventOrder::Mixed => 0,
+                EventOwner::Job(owner) => {
+                    index.owned.entry(owner).or_default().push(i);
+                    continue;
+                }
+                EventOwner::Service => continue,
+            };
+            index.max_gap = index.max_gap.max(i + 1 - previous);
+            index.shared.push((i, previous));
+        }
+
+        if self.order == EventOrder::Mixed {
+            // 亂序時前一筆可能在時窗外，不能靠間距截斷。
+            index.max_gap = facts.len();
+        }
+        index
+    }
+
+    fn job_events<'b>(
+        &'b self,
+        job: &'b JobRef,
+        window: (u64, u64),
+    ) -> impl Iterator<Item = (JobEvent<'a>, &'b EgressHostEventRecord)> {
+        // 只算容器時不用準備 job 的證據。多個 job 共用一次核對，探針對所有 job 豁免。
+        let facts = self.job_events.get_or_init(|| {
+            let none = BTreeSet::new();
+            self.events
+                .iter()
+                .map(|event| {
+                    if docker_probe_event(event, &self.index, &self.probes) {
+                        return None;
+                    }
+                    let proxy = self.proxy_evidence.allows(event, self.provider_hosts);
+                    Some(JobEvent {
+                        owner: self.job_event_owner(event, (0, u64::MAX)),
+                        proxy,
+                        union_allows: proxy.is_none()
+                            && self.union.allows(event, self.provider_hosts, &none),
+                    })
+                })
+                .collect()
+        });
+        let range = self.order.range(&self.events, window, 0);
+        // 時窗兩側可能截掉取樣而改變歸屬。只有完整涵蓋取樣的區段才可略過其他 job 的事件。
+        let middle = if range.len() < 64
+            || self.resolutions.len() < 16
+            || self.resolutions.len().saturating_mul(self.events.len()) < JOB_EVENT_WORK
+        {
+            range.end..range.end
+        } else {
+            let inner = self
+                .order
+                .range(&self.events[range.clone()], window, SAMPLE_PERIOD_MS);
+            range.start + inner.start..range.start + inner.end
+        };
+        let interior = move |at: u64| {
+            window.0 <= at.saturating_sub(SAMPLE_PERIOD_MS)
+                && at.saturating_add(SAMPLE_PERIOD_MS) <= window.1
+        };
+        let covered = move |i: usize| {
+            self.order != EventOrder::Mixed || interior(self.events[i].observed_unix_ms)
+        };
+        let end = middle.end;
+        let index = (!middle.is_empty()).then(|| {
+            self.job_event_index
+                .get_or_init(|| self.index_job_events(facts))
+        });
+        (range.start..middle.start)
+            .chain(
+                index
+                    .into_iter()
+                    .flat_map(move |index| index.indices(job, middle.clone(), covered)),
+            )
+            .chain(end..range.end)
+            .filter_map(move |i| {
+                let event = &self.events[i];
+                let at = event.observed_unix_ms;
+                if self.order == EventOrder::Mixed && !(window.0..=window.1).contains(&at) {
+                    return None;
+                }
+                let mut fact = facts[i]?;
+                if !interior(at) {
+                    fact.owner = self.job_event_owner(event, window);
+                }
+                Some((fact, event))
+            })
+    }
+
+    /// local gate 沒有白名單，仍需檢查代理與無主事件，但不要求有 job 取樣。
+    fn job_verdict(
+        &self,
+        job: &JobRef,
+        window: (u64, u64),
+        allowlist: Option<(&BTreeSet<String>, &BTreeSet<String>)>,
+    ) -> EgressVerdict {
+        let events = self.job_events(job, window).filter_map(|(fact, event)| {
+            let unowned = match fact.owner {
+                EventOwner::Job(owner) if job == owner => false,
+                EventOwner::Unowned => true,
+                EventOwner::Job(_) | EventOwner::Service => return None,
+            };
+            let allowed = fact.proxy.unwrap_or_else(|| {
+                (unowned && fact.union_allows)
+                    || allowlist.is_some_and(|(hosts, ips)| match event_host(event) {
+                        Some(host) => hosts.contains(host),
+                        None => ips.contains(address_ip(&event.remote_addr)),
+                    })
+            });
+            Some((allowed, event))
+        });
+        if allowlist.is_none() {
+            return thala_domain::trial::job_egress_violations(
+                job,
+                events.filter_map(|(allowed, event)| (!allowed).then_some(event)),
+            );
+        }
+        egress_verdict_with_attribution(
+            job,
+            window,
+            self.samples
+                .by_job
+                .get_key_value(job)
+                .into_iter()
+                .flat_map(|(owner, times)| times.iter().map(move |&at| (owner, at))),
+            events,
+            |allowed, _| allowed,
+        )
+    }
+
+    pub(crate) fn container_verdict(
+        &self,
+        daemon_hosts: &BTreeSet<String>,
+        job_windows: &[(JobRef, u64, u64)],
+    ) -> Vec<EgressVerdict> {
+        let window = self.samples.container_window;
+        let mut verdicts = self.proxy_evidence.container_verdict(
+            window,
+            &self.events,
+            &self.samples.records,
+            self.provider_hosts,
+            self.samples.judgment_uid,
+            job_windows,
+            |event| {
+                docker_probe_event(event, &self.index, &self.probes)
+                    || self.union.allows(event, self.provider_hosts, daemon_hosts)
+            },
+            |event| {
+                matches!(
+                    event_owner(event, &self.index, window, self.service_uids),
+                    EventOwner::Service
+                )
+            },
+        );
+        // 只有 daemon DNS 時仍有容器證據；job 端則仍須有自己的 host 證據。
+        if self
+            .daemon_dns_times
+            .iter()
+            .any(|at| (window.0..=window.1).contains(at))
+        {
+            verdicts.retain(|verdict| *verdict != EgressVerdict::NoHostEvidence);
+        }
+        verdicts
+    }
+}
+
+/// 逐 job 的外連判定：載入全部樣本，只保留「能歸到此 job」的 host 事件，交給 domain 的 [`egress_verdict_with_attribution`]。
 ///
 /// 歸屬規則（§9.3(2)）：以協定、本地與遠端 IP:port、事件前後一個取樣週期內的樣本唯一歸因到 job；
 /// job 自身 UID 的樣本優先於 root 的已關閉連線樣本，服務 UID 的樣本表示不是 job（F3b）。
@@ -1349,46 +2057,25 @@ pub fn job_egress_verdict_with_services(
     provider_hosts: &BTreeSet<String>,
     service_uids: &BTreeSet<u32>,
 ) -> Result<EgressVerdict, StoreError> {
-    let samples = thala_store::facts::load_egress_samples(connection)?;
-    let index = SampleIndex::new(&samples);
-    let probes = DockerProbeEvidence::new(&samples);
-    let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
-    let union =
-        HarnessUnion::from_resolutions(&resolutions, allowlist_hosts, resolved_ips, provider_hosts);
-    let joined = join_connection_names(host_events);
-    let mut attributable = Vec::new();
-    let mut unowned = Vec::new();
-    for event in joined
-        .iter()
-        .filter(|event| (window.0..=window.1).contains(&event.observed_unix_ms))
-        .filter(|event| !daemon_dns_event(event, &resolutions))
-        .filter(|event| !docker_probe_event(event, &index, &probes))
-    {
-        match attribute(job, window, event, &index, provider_hosts, service_uids) {
-            Attribution::Own => unowned.push(false),
-            Attribution::Unowned => unowned.push(true),
-            Attribution::Other => continue,
-        }
-        attributable.push(event.clone());
-    }
-    Ok(egress_verdict_with(
-        job,
+    let proxy_evidence: JudgmentProxyFacts = proxy_events.iter().collect();
+    let samples = EgressSamples::load(
+        connection,
+        host_events,
+        crate::config::CONTAINER_JUDGMENT_UID.0,
         window,
+        &proxy_evidence,
+        [(job, window)],
+    )?;
+    let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
+    Ok(EgressEvidence::new(
         &samples,
-        &attributable,
-        proxy_events,
+        &resolutions,
+        host_events.into(),
+        &proxy_evidence,
         provider_hosts,
-        |index, event| {
-            if unowned[index] {
-                union.allows(event, provider_hosts)
-            } else {
-                match event_host(event) {
-                    Some(host) => allowlist_hosts.contains(host),
-                    None => resolved_ips.contains(address_ip(&event.remote_addr)),
-                }
-            }
-        },
-    ))
+        service_uids,
+    )
+    .job_verdict(job, window, Some((allowlist_hosts, resolved_ips))))
 }
 
 /// local gate job 沒有 harness 白名單（WP8 rv5 #3 裁決）：launch 以空 hosts／ips 的解析紀錄表示「白名單為空」。
@@ -1402,49 +2089,29 @@ pub fn gate_egress_verdict_with_services(
     host_events: &[EgressHostEventRecord],
     service_uids: &BTreeSet<u32>,
 ) -> Result<EgressVerdict, StoreError> {
-    let samples = thala_store::facts::load_egress_samples(connection)?;
-    let index = SampleIndex::new(&samples);
-    let probes = DockerProbeEvidence::new(&samples);
+    let samples = EgressSamples::load(
+        connection,
+        host_events,
+        crate::config::CONTAINER_JUDGMENT_UID.0,
+        window,
+        &JudgmentProxyFacts::default(),
+        [],
+    )?;
     let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
-    let proxy_events = thala_store::facts::load_judgment_proxy_events(connection)?;
+    let proxy_evidence = thala_store::facts::load_judgment_proxy_evidence(connection)?;
     let provider_hosts = egress_provider_hosts();
-    let none = BTreeSet::new();
-    let union = HarnessUnion::from_resolutions(&resolutions, &none, &none, &provider_hosts);
-    let joined = join_connection_names(host_events);
-    let mut remote_addrs = Vec::new();
-    let mut hosts = Vec::new();
-    for event in joined
-        .iter()
-        .filter(|event| (window.0..=window.1).contains(&event.observed_unix_ms))
-        .filter(|event| !daemon_dns_event(event, &resolutions))
-        .filter(|event| !docker_probe_event(event, &index, &probes))
-        .filter(|event| !judgment_proxy_traffic(event, &proxy_events, &provider_hosts))
-    {
-        let violates = match attribute(job, window, event, &index, &provider_hosts, service_uids) {
-            Attribution::Own => true,
-            Attribution::Unowned => !union.allows(event, &provider_hosts),
-            Attribution::Other => false,
-        };
-        if !violates {
-            continue;
-        }
-        push_unique(&mut remote_addrs, &event.remote_addr);
-        if let Some(host) = event_host(event) {
-            push_unique(&mut hosts, host);
-        }
-    }
-    Ok(if remote_addrs.is_empty() {
-        EgressVerdict::Clean
-    } else {
-        EgressVerdict::Violation {
-            job: Some(job.clone()),
-            remote_addrs,
-            hosts,
-        }
-    })
+    Ok(EgressEvidence::new(
+        &samples,
+        &resolutions,
+        host_events.into(),
+        &proxy_evidence,
+        &provider_hosts,
+        service_uids,
+    )
+    .job_verdict(job, window, None))
 }
 
-/// 容器層（daemon 主體）外連判定：載入全部樣本，交給 domain 的 [`container_egress_verdict_with`]。
+/// 容器層（daemon 主體）外連判定：載入全部樣本，交給 domain 的 [`JudgmentProxyFacts::container_verdict`]。
 ///
 /// daemon 白名單＝`daemon_hosts` ∪ 各 harness 白名單聯集（R65：涵蓋 discovery 每 600 秒的 provider 連線；
 /// 無名列以解析 IP 聯集比對）∪ 對到探針樣本的 docker 探針（F1；R83）。取樣確認由服務 UID 持有的事件（F3b(i)）即使落在 job
@@ -1461,57 +2128,25 @@ pub fn container_egress_verdict_with_services(
     job_windows: &[(JobRef, u64, u64)],
     service_uids: &BTreeSet<u32>,
 ) -> Result<Vec<EgressVerdict>, StoreError> {
-    let samples = thala_store::facts::load_egress_samples(connection)?;
-    let index = SampleIndex::new(&samples);
-    let probes = DockerProbeEvidence::new(&samples);
-    let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
-    let none = BTreeSet::new();
-    let union = HarnessUnion::from_resolutions(&resolutions, daemon_hosts, &none, provider_hosts);
-    let joined = join_connection_names(host_events);
-    let has_daemon_dns = joined.iter().any(|event| {
-        (window.0..=window.1).contains(&event.observed_unix_ms)
-            && daemon_dns_event(event, &resolutions)
-    });
-    let events: Vec<_> = joined
-        .into_iter()
-        .filter(|event| !daemon_dns_event(event, &resolutions))
-        .collect();
-    let mut verdicts = container_egress_verdict_with(
-        window,
-        &events,
-        &samples,
-        proxy_events,
-        provider_hosts,
+    let proxy_evidence: JudgmentProxyFacts = proxy_events.iter().collect();
+    let samples = EgressSamples::load(
+        connection,
+        host_events,
         judgment_uid,
-        job_windows,
-        |event| docker_probe_event(event, &index, &probes) || union.allows(event, provider_hosts),
-        |event| {
-            matches!(
-                event_owner(event, &index, window, service_uids),
-                EventOwner::Service
-            )
-        },
-    );
-    // 只有 daemon DNS 時仍有容器證據；job 端則仍須有自己的 host 證據。
-    if has_daemon_dns {
-        verdicts.retain(|verdict| *verdict != EgressVerdict::NoHostEvidence);
-    }
-    Ok(verdicts)
-}
-
-/// 審查 #15：root daemon 為任何 harness 解析白名單所發的 DNS，不屬並行 job。
-/// 只比對 DNS 名與 ±5 秒時窗，不因此豁免同主機的 TLS 外連（SNI 仍優先判定）。
-fn daemon_dns_event(event: &EgressHostEventRecord, resolutions: &[EgressResolutionRecord]) -> bool {
-    event.sni.is_none()
-        && event.dns_qname.as_ref().is_some_and(|qname| {
-            resolutions.iter().any(|resolution| {
-                resolution.hosts.contains(qname)
-                    && resolution
-                        .recorded_unix
-                        .checked_mul(1000)
-                        .is_some_and(|at| event.observed_unix_ms.abs_diff(at) <= 5_000)
-            })
-        })
+        window,
+        &proxy_evidence,
+        [],
+    )?;
+    let resolutions = thala_store::facts::load_egress_resolutions(connection, None)?;
+    Ok(EgressEvidence::new(
+        &samples,
+        &resolutions,
+        host_events.into(),
+        &proxy_evidence,
+        provider_hosts,
+        service_uids,
+    )
+    .container_verdict(daemon_hosts, job_windows))
 }
 
 /// §9.3 第 6、7 點：以 `/proc/net` 列直接對 judgment UID 與代理 UID 進行外連歸因與違規判定。
@@ -1574,7 +2209,7 @@ const CONNECTION_NAME_LEAD_MS: u64 = 60_000;
 const CONNECTION_NAME_LOOKBACK_MS: u64 = 60_000;
 
 /// 名稱證據（SNI，DNS 查詢名）的一組值。
-type NameEvidence = (Option<String>, Option<String>);
+type NameEvidence<'a> = (Option<&'a str>, Option<&'a str>);
 
 fn named_event(event: &EgressHostEventRecord) -> bool {
     event.sni.is_some() || event.dns_qname.is_some()
@@ -1588,62 +2223,102 @@ fn named_event(event: &EgressHostEventRecord) -> bool {
 /// - 同五元組出現多個不同名稱時逐一保留，判定時每個名稱都必須放行（寧誤報）。
 ///
 /// 沒有任何可關聯名稱者保留原列，仍依 IP 白名單判定，不因此被遮蔽。名稱列本身原樣保留。
-fn join_connection_names(events: &[EgressHostEventRecord]) -> Vec<EgressHostEventRecord> {
-    type Key = (String, String, String);
-    let key = |event: &EgressHostEventRecord| -> Key {
-        (
-            event.proto.clone(),
-            event.container_addr.clone(),
-            event.remote_addr.clone(),
-        )
-    };
-    let mut names: BTreeMap<Key, Vec<(u64, NameEvidence)>> = BTreeMap::new();
-    for event in events.iter().filter(|event| named_event(event)) {
-        names.entry(key(event)).or_default().push((
-            event.observed_unix_ms,
-            (event.sni.clone(), event.dns_qname.clone()),
-        ));
+fn join_connection_names(events: Cow<'_, [EgressHostEventRecord]>) -> Vec<EgressHostEventRecord> {
+    // 全部已有名稱或全部無名時，不需要建立名稱索引。已讀入的事件可以直接交給判定端。
+    let named = events.first().is_some_and(named_event);
+    if events.iter().all(|event| named_event(event) == named) {
+        return events.into_owned();
     }
-    let mut joined = Vec::with_capacity(events.len());
-    for event in events {
-        if named_event(event) {
-            joined.push(event.clone());
+    type Key<'a> = (&'a str, &'a str, &'a str);
+    fn key(event: &EgressHostEventRecord) -> Key<'_> {
+        (&event.proto, &event.container_addr, &event.remote_addr)
+    }
+    let name = |i: usize| -> NameEvidence<'_> {
+        let event = &events[i];
+        (event.sni.as_deref(), event.dns_qname.as_deref())
+    };
+    // 記錄首末時刻和原列位置。只合併時窗重疊且相鄰的同名列，保留末端供 TCP 回溯。
+    let mut names: BTreeMap<Key<'_>, Vec<(u64, u64, usize)>> = BTreeMap::new();
+    for (i, event) in events.iter().enumerate().filter(|(_, e)| named_event(e)) {
+        let at = event.observed_unix_ms;
+        names.entry(key(event)).or_default().push((at, at, i));
+    }
+    for evidence in names.values_mut() {
+        evidence.sort_unstable_by_key(|(start, ..)| *start);
+        evidence.dedup_by(|next, prev| {
+            if next.0 - prev.1 > CONNECTION_NAME_LOOKBACK_MS + CONNECTION_NAME_LEAD_MS
+                || name(next.2) != name(prev.2)
+            {
+                return false;
+            }
+            prev.1 = next.1;
+            true
+        });
+    }
+    let mut candidates = Vec::new();
+    let mut last_window = &[][..];
+    // 每列至多補一組名稱時，直接寫回原有事件，避免複製位址和 session。
+    let mut updates = Vec::new();
+    let mut joined = Vec::new();
+    for (i, event) in events.iter().enumerate() {
+        let evidence = if named_event(event) {
+            None
+        } else {
+            names.get(&key(event))
+        };
+        let Some(evidence) = evidence else {
+            if !joined.is_empty() {
+                joined.push(event.clone());
+            }
             continue;
-        }
+        };
         let at = event.observed_unix_ms;
         let earliest = at.saturating_sub(CONNECTION_NAME_LOOKBACK_MS);
         let latest = at.saturating_add(CONNECTION_NAME_LEAD_MS);
-        let evidence = names.get(&key(event)).map(Vec::as_slice).unwrap_or(&[]);
-        let mut candidates: BTreeSet<NameEvidence> = evidence
-            .iter()
-            .filter(|(seen, _)| (earliest..=latest).contains(seen))
-            .map(|(_, names)| names.clone())
-            .collect();
-        if candidates.is_empty() && event.proto == "tcp" {
-            if let Some(last) = evidence
-                .iter()
-                .map(|(seen, _)| *seen)
-                .filter(|seen| *seen < earliest)
-                .max()
-            {
-                candidates = evidence
-                    .iter()
-                    .filter(|(seen, _)| *seen == last)
-                    .map(|(_, names)| names.clone())
-                    .collect();
+        let mut start = evidence.partition_point(|(_, last, _)| *last < earliest);
+        let end = evidence.partition_point(|(first, ..)| *first <= latest);
+        if start == end && start > 0 && event.proto == "tcp" {
+            // 最近一個時間點可以有多筆不同名稱，須全部保留。
+            let last = evidence[start - 1].1;
+            start = evidence[..start].partition_point(|(_, seen, _)| *seen < last);
+        }
+        // 同一段證據直接沿用已排序去重的名稱。
+        let window = &evidence[start..end];
+        if !std::ptr::eq(last_window, window) {
+            candidates.clear();
+            candidates.extend(window.iter().map(|&(_, _, index)| name(index)));
+            candidates.sort_unstable();
+            candidates.dedup();
+            last_window = window;
+        }
+        match candidates.as_slice() {
+            [] if joined.is_empty() => continue,
+            [] => joined.push(event.clone()),
+            &[(sni, dns_qname)] if joined.is_empty() => {
+                updates.push((i, sni.map(str::to_owned), dns_qname.map(str::to_owned)));
+            }
+            matches => {
+                // 遇到首筆多名事件才展開輸出。之前的列位置不變。
+                if joined.is_empty() {
+                    joined.reserve(events.len());
+                    joined.extend_from_slice(&events[..i]);
+                }
+                for &(sni, dns_qname) in matches {
+                    joined.push(EgressHostEventRecord {
+                        sni: sni.map(str::to_owned),
+                        dns_qname: dns_qname.map(str::to_owned),
+                        ..event.clone()
+                    });
+                }
             }
         }
-        if candidates.is_empty() {
-            joined.push(event.clone());
-            continue;
-        }
-        for (sni, dns_qname) in candidates {
-            joined.push(EgressHostEventRecord {
-                sni,
-                dns_qname,
-                ..event.clone()
-            });
-        }
+    }
+    if joined.is_empty() {
+        joined = events.into_owned();
+    }
+    for (i, sni, dns_qname) in updates {
+        joined[i].sni = sni;
+        joined[i].dns_qname = dns_qname;
     }
     joined
 }
@@ -1825,6 +2500,1081 @@ mod tests {
     use super::*;
     use thala_domain::ids::Seq;
     use thala_domain::judgment_provider::JudgmentProxyRefusalReason;
+
+    #[test]
+    fn history_keeps_session_order_attempts_and_inclusive_container_window() {
+        let first = JobRef {
+            job: "job".into(),
+            attempt: 1,
+        };
+        let next = JobRef {
+            job: "job".into(),
+            attempt: 2,
+        };
+        let record = |n, job: Option<&JobRef>| EgressVerdictRecord {
+            session: format!("s{n}"),
+            job: job.cloned(),
+            egress_suspect: true,
+            verdict: EgressVerdict::Clean,
+            recorded_unix: n,
+            recorded_seq: Seq(n),
+        };
+        let records = [
+            record(1, None),
+            record(2, Some(&first)),
+            record(3, None),
+            record(4, Some(&next)),
+            EgressVerdictRecord {
+                verdict: EgressVerdict::Violation {
+                    job: Some(first.clone()),
+                    remote_addrs: vec!["203.0.113.9:443".into()],
+                    hosts: vec![],
+                },
+                ..record(5, Some(&first))
+            },
+            record(6, None),
+            record(7, None),
+        ];
+        let history = EgressHistory::new(&records);
+        assert_eq!(history.records(Some(&first)), [&records[1], &records[4]]);
+        assert_eq!(history.container(3, 6), [&records[2], &records[5]]);
+        assert!(history.container(6, 3).is_empty());
+        assert_eq!(
+            history.blocking_subjects(),
+            BTreeSet::from([None, Some(&next)])
+        );
+    }
+
+    fn host_event(at: u64) -> EgressHostEventRecord {
+        EgressHostEventRecord {
+            observed_unix_ms: at,
+            container_addr: "172.17.0.2:40000".into(),
+            remote_addr: "203.0.113.9:443".into(),
+            proto: "tcp".into(),
+            sni: None,
+            dns_qname: None,
+            session: "unit".into(),
+        }
+    }
+
+    #[test]
+    fn docker_probe_matching_preserves_both_ends_at_clock_limits() {
+        for at in [0, 1, 10_000, u64::MAX - 1, u64::MAX] {
+            let mut event = host_event(at);
+            let sample = EgressSampleRecord {
+                job: None,
+                proto: "tcp6".into(),
+                socket_state: "docker-probe".into(),
+                observed_unix_ms: at,
+                remote_addr: event.remote_addr.clone(),
+                uid: Some(0),
+                local_addr: Some(event.container_addr.clone()),
+            };
+            let samples = [
+                sample.clone(),
+                EgressSampleRecord {
+                    socket_state: "docker-probe-dns".into(),
+                    ..sample
+                },
+            ];
+            let probes = DockerProbeEvidence::new(&samples);
+            for delta in [-2001, -2000, -1, 0, 1500, 1501, 5000, 5001] {
+                let time = at.saturating_add_signed(delta);
+                event.observed_unix_ms = time;
+                let offset = i128::from(time) - i128::from(at);
+                assert_eq!(probes.tcp_matches(&event), (0..=1500).contains(&offset));
+                assert_eq!(probes.dns_window(&event), (-2000..=5000).contains(&offset));
+            }
+        }
+    }
+
+    #[test]
+    fn probe_times_match_a_linear_scan_in_any_order() {
+        let mut times = ProbeTimes {
+            stamps: (0..4096).map(|i| i / 2).chain([u64::MAX]).collect(),
+            next: Vec::new(),
+        };
+        let mut pending = times.stamps.clone();
+        for i in (0..512_u64)
+            .map(|i| i.wrapping_mul(911) % 2048)
+            .chain([u64::MAX, 0, u64::MAX])
+        {
+            let window = i.saturating_sub(i % 7)..=i.saturating_add(i % 43);
+            let before = pending.len();
+            pending.retain(|t| !window.contains(t));
+            assert_eq!(times.cover_probe_times(window), pending.len() < before);
+        }
+        assert_eq!(times.cover_probe_times(0..=u64::MAX), !pending.is_empty());
+        assert!(!times.cover_probe_times(0..=u64::MAX));
+    }
+
+    #[test]
+    fn overlapping_probes_keep_the_first_evidence_for_each_address_and_time() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto,
+                socket_state, observed_unix_ms, remote_addr, uid, local_addr);
+             INSERT INTO egress_samples VALUES
+             (1, NULL, NULL, 'udp', 'docker-probe', 10000, '203.0.113.9:443', 0, '172.17.0.2:40000'),
+             (2, NULL, NULL, 'tcp', 'docker-probe', 10000, '203.0.113.9:443', 0, '172.17.0.2:40000'),
+             (3, NULL, NULL, 'tcp', 'docker-probe', 9500, '203.0.113.9:443', 0, '172.17.0.2:40000'),
+             (4, NULL, NULL, 'tcp6', 'docker-probe', 9000, '203.0.113.9:443', 0, '172.17.0.2:40000'),
+             (5, NULL, NULL, 'tcp', 'docker-probe', 10000, '203.0.113.9:443', 0, 'other'),
+             (6, NULL, NULL, 'udp', 'docker-probe-dns', 10500, 'dns', 0, NULL),
+             (7, NULL, NULL, 'udp', 'docker-probe-dns', 10000, 'dns', 0, NULL);",
+        ).unwrap();
+        let mut other = host_event(10_000);
+        other.container_addr = "other".into();
+        let events = [
+            host_event(10_000),
+            host_event(9_500),
+            other,
+            host_event(10_000),
+        ];
+        let samples = EgressSamples::load(
+            &db,
+            &events,
+            31_001,
+            (0, 60_000),
+            &JudgmentProxyFacts::default(),
+            [],
+        )
+        .unwrap();
+        let rows = thala_store::facts::load_egress_samples(&db).unwrap();
+        assert_eq!(
+            samples.records.iter().collect::<Vec<_>>(),
+            [&rows[1], &rows[2], &rows[4], &rows[5]]
+        );
+        let probes = DockerProbeEvidence::new(&samples.records);
+        for event in events {
+            assert!(probes.tcp_matches(&event));
+            assert!(probes.dns_window(&event));
+        }
+    }
+
+    #[test]
+    fn docker_probe_selection_keeps_evidence_in_any_order_and_decodes_every_row() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto,
+                socket_state, observed_unix_ms, remote_addr, uid, local_addr);
+             INSERT INTO egress_samples VALUES
+             (1, NULL, NULL, 'tcp6', 'docker-probe', 30000, '203.0.113.9:443', 0, '172.17.0.2:40000'),
+             (2, NULL, NULL, 'tcp', 'docker-probe', 8500, '203.0.113.9:443', 0, '172.17.0.2:40000'),
+             (3, NULL, NULL, 'tcp', 'docker-probe', 8499, '203.0.113.9:443', 0, '172.17.0.2:40000'),
+             (4, NULL, NULL, 'tcp', 'docker-probe', 10001, '203.0.113.9:443', 0, '172.17.0.2:40000'),
+             (5, NULL, NULL, 'tcp', 'docker-probe', 9000, '203.0.113.9:443', 0, NULL),
+             (6, NULL, NULL, 'tcp', 'docker-probe', 9000, '203.0.113.9:443', 0, 'other'),
+             (7, NULL, NULL, 'tcp', 'docker-probe', 9000, 'other', 0, '172.17.0.2:40000'),
+             (8, NULL, NULL, 'udp', 'docker-probe-dns', 32000, 'dns', 0, NULL),
+             (9, NULL, NULL, 'udp', 'docker-probe-dns', 32001, 'dns', 0, NULL),
+             (10, NULL, NULL, 'udp', 'docker-probe-dns', 5000, 'dns', 0, NULL),
+             (11, NULL, NULL, 'udp', 'docker-probe-dns', 4999, 'dns', 0, NULL),
+             (12, 'job', 1, 'tcp', 'docker-probe', 60000, 'other', 24100, 'local'),
+             (13, NULL, NULL, 'udp', 'docker-probe', 60000, '203.0.113.9:443', 0, '172.17.0.2:40000');",
+        ).unwrap();
+        let job = JobRef {
+            job: "job".into(),
+            attempt: 1,
+        };
+        let load = |events: &[EgressHostEventRecord]| {
+            EgressSamples::load(
+                &db,
+                events,
+                31_001,
+                (0, 70_000),
+                &JudgmentProxyFacts::default(),
+                [(&job, (60_000, 60_000))],
+            )
+        };
+        let empty = load(&[]).unwrap();
+        assert!(empty.records.is_empty());
+        assert_eq!(empty.by_job[&job], [60_000]);
+        let events = [
+            host_event(30_000),
+            host_event(10_000),
+            host_event(10_000),
+            host_event(60_000),
+        ];
+        let selected = load(&events).unwrap();
+        let probes = DockerProbeEvidence::new(&selected.records);
+        for event in &events[..3] {
+            assert!(probes.tcp_matches(event));
+            assert!(probes.dns_window(event));
+        }
+        assert!(!probes.tcp_matches(&events[3]));
+        assert!(!probes.dns_window(&events[3]));
+        assert_eq!(probes.dns, [5000, 32_000]);
+        assert_eq!(probes.tcp.len(), 1);
+        assert_eq!(probes.tcp.values().next().unwrap(), &[8500, 30_000]);
+        db.execute("INSERT INTO egress_samples VALUES (14, NULL, NULL, 'tcp', 'docker-probe', -1, 'other', 0, NULL)", []).unwrap();
+        assert!(load(&[]).is_err());
+    }
+
+    #[test]
+    fn repeated_job_samples_preserve_time_order_ownership_and_disclosure() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto, socket_state,
+             observed_unix_ms, remote_addr, uid, local_addr);",
+        ).unwrap();
+        let events = [host_event(4_000), host_event(10_000), host_event(12_001)];
+        // 同時刻、回撥、另一筆取樣穿插、不同持有者、無來源位址與可揭露的 UID。
+        for (at, owner, uid, local) in [
+            (2_000, "job", 24_100, true),
+            (4_000, "old", 24_102, false),
+            (12_000, "job", 24_100, true),
+            (10_000, "job", 24_100, true),
+            (10_000, "job", 24_100, true),
+            (10_001, "other", 24_101, true),
+            (11_000, "job", 24_100, true),
+            (10_000, "job", 31_001, true),
+            (10_000, "job", 31_001, true),
+            (10_002, "job", 23_014, true),
+            (10_002, "job", 23_014, true),
+            (12_000, "old", 24_102, false),
+        ] {
+            db.execute(
+                "INSERT INTO egress_samples VALUES (NULL, ?1, 1, 'tcp', 'ESTABLISHED', ?2, ?3, ?4, ?5)",
+                rusqlite::params![owner, at, &events[0].remote_addr, uid, local.then_some(&events[0].container_addr)],
+            ).unwrap();
+        }
+        let job = JobRef {
+            job: "job".into(),
+            attempt: 1,
+        };
+        let windows = [
+            (0, 20_000),
+            (2_001, 12_000),
+            (10_000, 10_000),
+            (10_001, 11_000),
+            (12_000, 12_000),
+            (12_001, 20_000),
+        ];
+        let proxy = JudgmentProxyFacts::default();
+        let selected = EgressSamples::load(
+            &db,
+            &events,
+            31_001,
+            windows[0],
+            &proxy,
+            windows.map(|w| (&job, w)),
+        )
+        .unwrap();
+        let all = EgressSamples {
+            records: thala_store::facts::load_egress_samples(&db).unwrap(),
+            repeats: Vec::new(),
+            by_job: selected.by_job.clone(),
+            judgment_uid: selected.judgment_uid,
+            container_window: selected.container_window,
+        };
+        assert_eq!(selected.repeats.len(), 4);
+        assert_eq!(
+            selected.records.len() + selected.repeats.len(),
+            all.records.len()
+        );
+        let hosts = BTreeSet::new();
+        let services = BTreeSet::new();
+        let evidence =
+            |s| EgressEvidence::new(s, &[], events.as_slice().into(), &proxy, &hosts, &services);
+        let a = evidence(&selected);
+        let b = evidence(&all);
+        for w in windows {
+            for event in &events {
+                let owners = |e: &EgressEvidence<'_>| {
+                    e.index
+                        .matching(event, w)
+                        .map(|s| (s.job.clone(), s.uid, s.local_addr.is_some()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(owners(&a), owners(&b), "{event:?} {w:?}");
+            }
+            let allowed = Some((&hosts, &hosts));
+            assert_eq!(
+                a.job_verdict(&job, w, allowed),
+                b.job_verdict(&job, w, allowed)
+            );
+        }
+        assert_eq!(
+            a.container_verdict(&hosts, &[]),
+            b.container_verdict(&hosts, &[])
+        );
+    }
+
+    #[test]
+    fn sample_presence_matches_all_rows_for_every_requested_window() {
+        let proxy_evidence = JudgmentProxyFacts::default();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto, socket_state,
+                observed_unix_ms, remote_addr, uid, local_addr);
+             INSERT INTO egress_samples VALUES
+             (1, 'job', 1, 'tcp', 'ESTABLISHED', 999, 'other', 24100, NULL),
+             (2, 'job', 1, 'tcp', 'ESTABLISHED', 3100, 'other', 24100, NULL),
+             (3, 'job', 2, 'tcp', 'ESTABLISHED', 1000, 'other', 24101, NULL),
+             (4, 'job', 1, 'tcp', 'ESTABLISHED', 2000, 'other', 24100, NULL),
+             (5, 'job', 1, 'tcp', 'ESTABLISHED', 2001, 'other', 24100, NULL);",
+        ).unwrap();
+        let job = JobRef {
+            job: "job".into(),
+            attempt: 1,
+        };
+        let windows = [
+            (1000, 2000),
+            (2000, 3000),
+            (3100, 3100),
+            (1000, 1000),
+            (3000, 2999),
+        ];
+        let events = [host_event(1000), host_event(2000), host_event(3100)];
+        let all = thala_store::facts::load_egress_samples(&db).unwrap();
+        let selected = EgressSamples::load(
+            &db,
+            &events,
+            31_001,
+            (0, 20_000),
+            &proxy_evidence,
+            windows.map(|w| (&job, w)),
+        )
+        .unwrap();
+        // 同一筆取樣可以證明兩個重疊時窗，其他 attempt 不得補位。
+        assert_eq!(selected.by_job[&job], [3100, 2000]);
+        let hosts = BTreeSet::new();
+        let services = BTreeSet::new();
+        let evidence = EgressEvidence::new(
+            &selected,
+            &[],
+            events.as_slice().into(),
+            &proxy_evidence,
+            &hosts,
+            &services,
+        );
+        for window in windows {
+            assert_eq!(
+                evidence.job_verdict(&job, window, Some((&hosts, &hosts))),
+                thala_domain::trial::egress_verdict(
+                    &job,
+                    window,
+                    &all,
+                    &events,
+                    &hosts,
+                    &hosts,
+                    &[],
+                    &hosts
+                ),
+                "{window:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sample_selection_preserves_presence_legacy_and_unmatched_service_evidence() {
+        let proxy_evidence = JudgmentProxyFacts::default();
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto, socket_state,
+                observed_unix_ms, remote_addr, uid, local_addr);
+             INSERT INTO egress_samples VALUES
+             (1, 'job', 1, 'tcp', 'ESTABLISHED', 10000, '203.0.113.8:443', 24100, 'other'),
+             (2, NULL, NULL, 'tcp', 'ESTABLISHED', 8000, '203.0.113.9:443', 24101, '172.17.0.2:40000'),
+             (3, NULL, NULL, 'tcp', 'ESTABLISHED', 7999, '203.0.113.9:443', 24101, '172.17.0.2:40000'),
+             (4, NULL, NULL, 'tcp', 'ESTABLISHED', 10100, '203.0.113.9:443', 0, NULL),
+             (5, NULL, NULL, 'tcp', 'ESTABLISHED', 11000, '203.0.113.7:443', 31001, 'other'),
+             (6, NULL, NULL, 'tcp', 'ESTABLISHED', 11001, '203.0.113.6:443', 23014, 'other'),
+             (7, NULL, NULL, 'udp', 'docker-probe-dns', 10000, '127.0.0.1:53', 0, 'other');",
+        ).unwrap();
+        let job = JobRef {
+            job: "job".into(),
+            attempt: 1,
+        };
+        let events = [host_event(10_000)];
+        let selected = EgressSamples::load(
+            &connection,
+            &events,
+            31_001,
+            (0, 20_000),
+            &proxy_evidence,
+            [(&job, (0, 20_000))],
+        )
+        .unwrap();
+        let all = thala_store::facts::load_egress_samples(&connection).unwrap();
+        assert_eq!(
+            selected.records.iter().collect::<Vec<_>>(),
+            [&all[1], &all[3], &all[4], &all[5], &all[6]]
+        );
+        let hosts = BTreeSet::new();
+        let services = BTreeSet::new();
+        let evidence = EgressEvidence::new(
+            &selected,
+            &[],
+            events.as_slice().into(),
+            &proxy_evidence,
+            &hosts,
+            &services,
+        );
+        let window = (0, 20_000);
+        assert_eq!(
+            evidence.job_verdict(&job, window, Some((&hosts, &hosts))),
+            thala_domain::trial::egress_verdict(
+                &job,
+                window,
+                &all,
+                &events,
+                &hosts,
+                &hosts,
+                &[],
+                &hosts
+            )
+        );
+        assert_eq!(
+            evidence.container_verdict(&hosts, &[]),
+            thala_domain::trial::container_egress_verdict(
+                window,
+                &events,
+                &all,
+                &[],
+                &hosts,
+                &hosts,
+                31_001,
+                &[]
+            )
+        );
+        // 同時刻的第二個 socket 仍有獨立的歸屬，只有 job 是否曾取樣的判斷能共用。
+        connection.execute("INSERT INTO egress_samples VALUES (8, 'job', 1, 'tcp', 'ESTABLISHED', 10000, '203.0.113.9:443', 24100, '172.17.0.2:40000')", []).unwrap();
+        let multiple = EgressSamples::load(
+            &connection,
+            &events,
+            31_001,
+            (0, 20_000),
+            &proxy_evidence,
+            [(&job, (0, 20_000))],
+        )
+        .unwrap();
+        assert_eq!(multiple.by_job[&job], [10_000]);
+        assert_eq!(multiple.records.len(), selected.records.len() + 1);
+        assert_eq!(multiple.records.last().unwrap().job.as_ref(), Some(&job));
+        // 即使位址不可能匹配事件，也須先拒收無效時間。
+        connection.execute("INSERT INTO egress_samples VALUES (9, NULL, NULL, 'tcp', 'ESTABLISHED', -1, 'unrelated', 0, 'other')", []).unwrap();
+        assert!(EgressSamples::load(
+            &connection,
+            &events,
+            31_001,
+            (0, 20_000),
+            &proxy_evidence,
+            [(&job, (0, 20_000))]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn unmatched_judgment_samples_keep_each_uid_and_recheck_dns_time() {
+        let db = thala_store::connection::open_in_memory().unwrap();
+        let sample = |at, uid, remote: &str| EgressSampleRecord {
+            job: None,
+            proto: "udp".into(),
+            socket_state: "ESTABLISHED".into(),
+            observed_unix_ms: at,
+            remote_addr: remote.into(),
+            uid: Some(uid),
+            local_addr: Some("172.17.0.2:40000".into()),
+        };
+        let all = [
+            sample(999, 31_001, "192.0.2.1:443"),
+            sample(1_000, 31_001, "192.0.2.1:443"),
+            sample(2_000, 31_001, "192.0.2.1:443"),
+            sample(3_000, 23_014, "192.0.2.1:443"),
+            sample(4_000, 23_014, "192.0.2.2:53"),
+            sample(4_001, 23_014, "192.0.2.2:53"),
+            sample(4_200, 23_014, "127.0.0.1:123"),
+            sample(4_300, 31_001, "[::ffff:127.0.0.1]:123"),
+            sample(4_400, 31_001, "[::]:0"),
+            sample(9_001, 23_014, "192.0.2.3:443"),
+            sample(9_000, 23_014, "192.0.2.4:443"),
+            sample(5_000, 23_014, "192.0.2.4:443"),
+            sample(5_000, 23_014, "invalid"),
+        ];
+        thala_store::write::record_egress_samples(&db, &all).unwrap();
+        let window = (1_000, 9_000);
+        let proxies = [sample_proxy_event("dns", None, None)];
+        let proxy_evidence: JudgmentProxyFacts = proxies.iter().collect();
+        let selected = EgressSamples::load(&db, &[], 31_001, window, &proxy_evidence, []).unwrap();
+        assert_eq!(
+            selected.records.iter().collect::<Vec<_>>(),
+            [&all[1], &all[3], &all[5], &all[10], &all[12]]
+        );
+        let hosts = BTreeSet::new();
+        let services = BTreeSet::new();
+        let evidence = EgressEvidence::new(
+            &selected,
+            &[],
+            Vec::new().into(),
+            &proxy_evidence,
+            &hosts,
+            &services,
+        );
+        assert_eq!(
+            evidence.container_verdict(&hosts, &[]),
+            thala_domain::trial::container_egress_verdict(
+                window,
+                &[],
+                &all,
+                &proxies,
+                &hosts,
+                &hosts,
+                31_001,
+                &[],
+            )
+        );
+        // 能比對 socket 的樣本仍參與歸屬，即使在容器時窗外或指向本機。
+        let mut event = host_event(4_200);
+        event.remote_addr = "127.0.0.1:123".into();
+        event.proto = "udp".into();
+        let selected =
+            EgressSamples::load(&db, &[event], 31_001, (0, 0), &proxy_evidence, []).unwrap();
+        assert_eq!(selected.records, all[6..7]);
+    }
+
+    #[test]
+    fn launch_dns_preserves_name_time_and_sni_boundaries() {
+        let resolution = |seconds, name: &str| EgressResolutionRecord {
+            job: JobRef {
+                job: "job".into(),
+                attempt: 1,
+            },
+            harness: HarnessKind::Claude,
+            hosts: BTreeSet::from([name.to_owned()]),
+            ips: BTreeSet::new(),
+            unresolved: Vec::new(),
+            recorded_unix: seconds,
+            recorded_seq: Seq(1),
+        };
+        let records = [
+            resolution(500, "a.example"),
+            resolution(0, "a.example"),
+            resolution(100, "a.example"),
+            resolution(100, "a.example"),
+            resolution(u64::MAX, "overflow.example"),
+        ];
+        let union = HarnessUnion::from_resolutions(&records);
+        for name in ["a.example", "A.example", FORGE_HOST, "overflow.example"] {
+            for at in [
+                0,
+                5_000,
+                5_001,
+                94_999,
+                95_000,
+                105_000,
+                105_001,
+                500_000,
+                u64::MAX,
+            ] {
+                let mut event = host_event(at);
+                event.dns_qname = Some(name.into());
+                let expected = name == "a.example"
+                    && [0, 100_000, 500_000]
+                        .iter()
+                        .any(|&t| at.abs_diff(t) <= 5_000);
+                assert_eq!(union.daemon_dns_event(&event), expected, "{name} at {at}");
+                event.sni = Some(name.into());
+                assert!(!union.daemon_dns_event(&event));
+            }
+        }
+        assert!(union.hosts.contains_key("overflow.example"));
+    }
+
+    #[test]
+    fn batched_verdicts_match_individual_results_in_request_order() {
+        let proxy_evidence = JudgmentProxyFacts::default();
+        let job = JobRef {
+            job: "j".into(),
+            attempt: 1,
+        };
+        let missing = JobRef {
+            job: "j".into(),
+            attempt: 2,
+        };
+        let resolutions = [EgressResolutionRecord {
+            job: job.clone(),
+            harness: HarnessKind::Claude,
+            hosts: BTreeSet::new(),
+            ips: BTreeSet::new(),
+            unresolved: Vec::new(),
+            recorded_unix: 0,
+            recorded_seq: Seq(1),
+        }];
+        let samples = EgressSamples {
+            by_job: BTreeMap::from([(job.clone(), vec![17])]),
+            records: Vec::new(),
+            repeats: Vec::new(),
+            judgment_uid: 31_001,
+            container_window: (0, u64::MAX),
+        };
+        let hosts = BTreeSet::new();
+        let services = BTreeSet::new();
+        let events: Vec<_> = (0..8192).map(|i| host_event(i / 2)).collect();
+        let evidence = EgressEvidence::new(
+            &samples,
+            &resolutions,
+            events.into(),
+            &proxy_evidence,
+            &hosts,
+            &services,
+        );
+        // 257 筆與 8192 個事件超過平行處理門檻，最後一批不足整批。
+        let jobs: Vec<_> = (0..257)
+            .map(|i| match i % 7 {
+                0 => (&missing, "claude", Some((0, 32))),
+                1 => (&job, "codex", Some((0, 32))),
+                2 => (&job, "claude", None),
+                3 => (&job, "local", Some((i, i + 2))),
+                4 => (&job, "claude", Some((32, 0))),
+                5 => (&job, "claude", Some((i + 18, i + 21))),
+                _ => (&job, "claude", Some((17, 17 + i))),
+            })
+            .collect();
+        let expected: Vec<_> = jobs
+            .iter()
+            .map(|&(job, harness, window)| {
+                window.and_then(|w| evidence.resolved_verdict(job, harness, w))
+            })
+            .collect();
+        assert!(expected.contains(&Some(EgressVerdict::NoSamples)));
+        assert!(expected.contains(&Some(EgressVerdict::NoHostEvidence)));
+        assert!(expected
+            .iter()
+            .any(|v| matches!(v, Some(EgressVerdict::Violation { .. }))));
+        assert_eq!(evidence.resolved_verdicts(jobs.iter().copied()), expected);
+    }
+
+    #[test]
+    fn indexed_job_events_match_full_scans_at_both_window_edges() {
+        let job = |attempt| JobRef {
+            job: "job".into(),
+            attempt,
+        };
+        let resolutions: Vec<_> = (1..=512)
+            .map(|i| EgressResolutionRecord {
+                job: job(i),
+                harness: HarnessKind::Claude,
+                hosts: BTreeSet::from(["allowed.example".into()]),
+                ips: BTreeSet::new(),
+                unresolved: Vec::new(),
+                recorded_unix: 0,
+                recorded_seq: Seq(1),
+            })
+            .collect();
+        let proxy = JudgmentProxyFacts::default();
+        let providers = BTreeSet::from(["provider.example".into()]);
+        let services = BTreeSet::from([23_014]);
+        let max = u64::MAX;
+        let times = [0, 1, 2_000, 4_000, 10_000, 14_000, 20_000, max - 1, max];
+        let mut samples = EgressSamples {
+            by_job: BTreeMap::from([(job(1), times.to_vec()), (job(2), times.to_vec())]),
+            records: Vec::new(),
+            repeats: Vec::new(),
+            judgment_uid: 23_013,
+            container_window: (0, max),
+        };
+        let mut events = Vec::new();
+        for at in times {
+            for i in 0..128 {
+                let mut event = host_event(at);
+                let kind = if at == 20_000 { 5 } else { i % 6 };
+                event.remote_addr = format!("203.0.113.{kind}:443");
+                event.sni = Some(match kind {
+                    2 => "provider.example".into(),
+                    5 => "allowed.example".into(),
+                    _ => format!("blocked-{kind}.example"),
+                });
+                if i < 6 && kind < 4 {
+                    let sample = EgressSampleRecord {
+                        job: (kind < 2).then(|| job(kind + 1)),
+                        proto: event.proto.clone(),
+                        socket_state: "ESTABLISHED".into(),
+                        observed_unix_ms: at,
+                        remote_addr: event.remote_addr.clone(),
+                        uid: Some(if kind < 2 { 24_100 + kind } else { 23_014 }),
+                        local_addr: Some(event.container_addr.clone()),
+                    };
+                    // 同一 socket 在時窗外有另一個持有者，截斷時須重新決定歸屬。
+                    if kind == 0 && (at == 1 || at == 10_000 || at == max - 1) {
+                        samples.records.push(EgressSampleRecord {
+                            job: Some(job(2)),
+                            observed_unix_ms: if at == max - 1 {
+                                max
+                            } else {
+                                at.saturating_sub(2_000)
+                            },
+                            ..sample.clone()
+                        });
+                    }
+                    samples.records.push(sample);
+                }
+                events.push(event);
+            }
+        }
+        for order in [
+            EventOrder::Ascending,
+            EventOrder::Descending,
+            EventOrder::Mixed,
+        ] {
+            match order {
+                EventOrder::Ascending => {}
+                EventOrder::Descending => events.reverse(),
+                EventOrder::Mixed => events.swap(0, 700),
+            }
+            let indexed = EgressEvidence::new(
+                &samples,
+                &resolutions,
+                events.as_slice().into(),
+                &proxy,
+                &providers,
+                &services,
+            );
+            // 同一白名單聯集，要求另一份證據逐筆依原序核對時窗。
+            let mut scan = EgressEvidence::new(
+                &samples,
+                &resolutions[..3],
+                events.as_slice().into(),
+                &proxy,
+                &providers,
+                &services,
+            );
+            scan.order = EventOrder::Mixed;
+            assert!(indexed.order == order);
+            if order != EventOrder::Mixed {
+                // 小時窗先直接執行，同一份證據在後續大時窗才需要索引。
+                let window = (16_000, 17_000);
+                assert_eq!(
+                    indexed.job_verdict(&job(1), window, None),
+                    scan.job_verdict(&job(1), window, None)
+                );
+                assert!(indexed.job_event_index.get().is_none());
+            }
+            for window in [
+                (0, max),
+                (1, max - 1),
+                (0, 0),
+                (2_000, 14_000),
+                (8_000, 12_000),
+                (8_001, 12_000),
+                (17_000, 23_000),
+                (max, max),
+                (1, 0),
+                (2, 19_999),
+                (12_000, max - 1),
+                (16_000, 17_000),
+            ] {
+                for attempt in 1..=3 {
+                    for list in [None, Some((&resolutions[0].hosts, &resolutions[0].ips))] {
+                        assert_eq!(
+                            indexed.job_verdict(&job(attempt), window, list),
+                            scan.job_verdict(&job(attempt), window, list),
+                            "attempt {attempt}, {window:?}",
+                        );
+                    }
+                }
+            }
+            let index = indexed.job_event_index.get().unwrap();
+            assert!(scan.job_event_index.get().is_none());
+            if order != EventOrder::Mixed {
+                assert_eq!(index.owned.len(), 2);
+                assert!(index.max_gap < events.len());
+                assert!(index.shared.iter().any(|&(_, previous)| previous > 0));
+            }
+        }
+    }
+
+    #[test]
+    fn job_events_preserve_order_ties_and_empty_windows() {
+        let job = JobRef {
+            job: "j".into(),
+            attempt: 1,
+        };
+        let proxy_evidence = JudgmentProxyFacts::default();
+        let samples = EgressSamples {
+            by_job: BTreeMap::new(),
+            records: Vec::new(),
+            repeats: Vec::new(),
+            judgment_uid: 31_001,
+            container_window: (0, u64::MAX),
+        };
+        let hosts = BTreeSet::new();
+        let services = BTreeSet::new();
+        for times in [[0, 2, 2, 3, u64::MAX], [3, 0, 2, u64::MAX, 2]] {
+            let events = times.map(host_event);
+            let evidence = EgressEvidence::new(
+                &samples,
+                &[],
+                events.as_slice().into(),
+                &proxy_evidence,
+                &hosts,
+                &services,
+            );
+            for window in [(0, 0), (2, 2), (2, 3), (3, 1), (4, u64::MAX), (0, u64::MAX)] {
+                let actual: Vec<_> = evidence
+                    .job_events(&job, window)
+                    .map(|(_, event)| event)
+                    .collect();
+                let expected: Vec<_> = events
+                    .iter()
+                    .filter(|e| (window.0..=window.1).contains(&e.observed_unix_ms))
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_samples_keep_the_inclusive_window_and_all_job_timestamps() {
+        let proxy_evidence = JudgmentProxyFacts::default();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE egress_samples (sample_id INTEGER PRIMARY KEY, job_id, attempt, proto, socket_state,
+                observed_unix_ms, remote_addr, uid, local_addr);
+             INSERT INTO egress_samples VALUES
+             (1, 'older', 2, 'tcp', 'ESTABLISHED', 7999, '203.0.113.9:443', 24100, NULL),
+             (2, NULL, NULL, 'tcp', 'TIME_WAIT', 8000, '203.0.113.9:443', 0, NULL),
+             (3, 'job', 1, 'tcp6', 'ESTABLISHED', 12000, '203.0.113.9:443', 24101, NULL),
+             (4, 'job', 2, 'tcp', 'ESTABLISHED', 12001, '203.0.113.9:443', 24102, NULL),
+             (5, NULL, NULL, 'udp', 'other', 10000, 'unrelated', NULL, NULL);",
+        ).unwrap();
+        let events = [host_event(10_000)];
+        let all = thala_store::facts::load_egress_samples(&db).unwrap();
+        let windows = all
+            .iter()
+            .filter_map(|s| s.job.as_ref().map(|job| (job, (0, 20_000))));
+        let selected =
+            EgressSamples::load(&db, &events, 31_001, (0, 20_000), &proxy_evidence, windows)
+                .unwrap();
+        assert_eq!(selected.records, all[1..=2]);
+        assert!(selected.records[0].job.is_none());
+        assert_eq!(selected.records[1].proto, "tcp6");
+        assert_eq!(
+            selected.by_job[&JobRef {
+                job: "older".into(),
+                attempt: 2
+            }],
+            [7999]
+        );
+        assert_eq!(
+            selected.by_job[&JobRef {
+                job: "job".into(),
+                attempt: 2
+            }],
+            [12001]
+        );
+        assert_eq!(all[4].uid, None);
+        assert!(
+            EgressSamples::load(&db, &[], 31_001, (0, 20_000), &proxy_evidence, [])
+                .unwrap()
+                .records
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sample_windows_preserve_ties_clock_limits_and_original_order() {
+        let mut times = [
+            0,
+            1,
+            2_000,
+            2_000,
+            2_001,
+            4_000,
+            4_001,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for order in 0..3 {
+            match order {
+                1 => times.reverse(),
+                2 => times.swap(1, 6),
+                _ => {}
+            }
+            let event = host_event(0);
+            let samples = times
+                .iter()
+                .enumerate()
+                .map(|(i, &at)| EgressSampleRecord {
+                    job: None,
+                    proto: "tcp".into(),
+                    socket_state: "ESTABLISHED".into(),
+                    observed_unix_ms: at,
+                    remote_addr: event.remote_addr.clone(),
+                    uid: Some(24_000 + i as u32),
+                    local_addr: Some(event.container_addr.clone()),
+                })
+                .collect::<Vec<_>>();
+            let index = SampleIndex::new(&samples);
+            for at in times {
+                let event = host_event(at);
+                for window in [
+                    (0, u64::MAX),
+                    (at, at),
+                    (1, 2_000),
+                    (4_000, 2_000),
+                    (u64::MAX, u64::MAX),
+                ] {
+                    let actual = index.matching(&event, window).collect::<Vec<_>>();
+                    let expected = samples
+                        .iter()
+                        .filter(|s| sample_matches(s, &event, window))
+                        .collect::<Vec<_>>();
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_egress_evidence_rechecks_window_edges_and_clock_reversals() {
+        let proxy_evidence = JudgmentProxyFacts::default();
+        let job = JobRef {
+            job: "job".into(),
+            attempt: 1,
+        };
+        let other = JobRef {
+            job: "other".into(),
+            attempt: 1,
+        };
+        let event = host_event(10_000);
+        let sample = |at, owner: &JobRef| EgressSampleRecord {
+            job: Some(owner.clone()),
+            proto: "tcp".into(),
+            socket_state: "ESTABLISHED".into(),
+            observed_unix_ms: at,
+            remote_addr: event.remote_addr.clone(),
+            uid: Some(24100),
+            local_addr: Some(event.container_addr.clone()),
+        };
+        let mut samples = vec![
+            sample(7_999, &other),
+            sample(8_000, &other),
+            sample(10_000, &job),
+            sample(12_000, &other),
+            sample(12_001, &other),
+        ];
+        let hosts = BTreeSet::new();
+        let services = BTreeSet::new();
+        for reverse in [false, true] {
+            if reverse {
+                samples.reverse();
+            }
+            let selected = EgressSamples {
+                by_job: BTreeMap::new(),
+                records: samples.clone(),
+                repeats: Vec::new(),
+                judgment_uid: 23_013,
+                container_window: (0, 20_000),
+            };
+            let evidence = EgressEvidence::new(
+                &selected,
+                &[],
+                std::slice::from_ref(&event).into(),
+                &proxy_evidence,
+                &hosts,
+                &services,
+            );
+            for window in [
+                (0, u64::MAX),
+                (8_001, 11_999),
+                (8_000, 11_999),
+                (8_001, 12_000),
+                (10_000, 10_000),
+            ] {
+                let owner = evidence.job_events(&job, window).next().unwrap().0.owner;
+                if window.0 <= 8_000 || window.1 >= 12_000 {
+                    assert!(matches!(owner, EventOwner::Unowned));
+                } else {
+                    assert!(matches!(owner, EventOwner::Job(id) if id == &job));
+                }
+                let actual: Vec<_> = evidence.index.matching(&event, window).collect();
+                let expected: Vec<_> = samples
+                    .iter()
+                    .filter(|s| sample_matches(s, &event, window))
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn connection_names_keep_window_endpoints_and_gaps_on_reused_udp_ports() {
+        let row = |at, name: Option<&str>| EgressHostEventRecord {
+            proto: "udp".into(),
+            dns_qname: name.map(str::to_owned),
+            ..host_event(at)
+        };
+        let events = [
+            row(120_000, Some("a")),
+            row(60_000, None),
+            row(0, Some("a")),
+            row(180_000, None),
+            row(180_001, None),
+            row(240_002, Some("a")),
+            row(180_002, None),
+            row(u64::MAX, None),
+            row(u64::MAX - 60_000, Some("b")),
+            host_event(60_000),
+        ];
+        let mut expected = events.clone();
+        for i in [1, 3, 6] {
+            expected[i].dns_qname = Some("a".into());
+        }
+        expected[7].dns_qname = Some("b".into());
+        assert_eq!(join_connection_names(events.to_vec().into()), expected);
+    }
+
+    #[test]
+    fn connection_names_preserve_order_and_last_tcp_ties_after_retransmission() {
+        let named = |at, name: &str| EgressHostEventRecord {
+            sni: Some(name.into()),
+            ..host_event(at)
+        };
+        let events = [
+            named(0, "a"),
+            named(5, "a"),
+            named(5, "b"),
+            host_event(60_006),
+            named(200_000, "c"),
+            host_event(140_000),
+            host_event(0),
+        ];
+        let expected = [
+            named(0, "a"),
+            named(5, "a"),
+            named(5, "b"),
+            named(60_006, "a"),
+            named(60_006, "b"),
+            named(200_000, "c"),
+            named(140_000, "c"),
+            named(0, "a"),
+            named(0, "b"),
+        ];
+        assert_eq!(join_connection_names(events.as_slice().into()), expected);
+        assert_eq!(join_connection_names(events.to_vec().into()), expected);
+    }
+
+    #[test]
+    fn connection_names_keep_all_ties_at_the_latest_prior_tcp_timestamp() {
+        let named = |at, name: &str| EgressHostEventRecord {
+            sni: Some(name.into()),
+            ..host_event(at)
+        };
+        let events = [
+            host_event(100_000),
+            named(100, "z"),
+            named(90, "old"),
+            named(100, "a"),
+            named(100, "z"),
+            named(160_001, "later"),
+        ];
+        let joined = join_connection_names(events.as_slice().into());
+        assert_eq!(joined[0], named(100_000, "a"));
+        assert_eq!(joined[1], named(100_000, "z"));
+        assert_eq!(&joined[2..], &events[1..]);
+    }
 
     #[cfg(unix)]
     fn decode_live_conntrack(input: &str) -> Vec<EgressHostEventRecord> {

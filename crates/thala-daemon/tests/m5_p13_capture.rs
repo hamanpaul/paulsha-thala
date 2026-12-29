@@ -48,3 +48,63 @@ fn all_egress_entries_share_integrity_check() {
     assert!(!parsed.covers([1000, 2000], false));
     assert!(load_host_events_checked(dir.path(), [1000, 2000]).is_err());
 }
+
+#[path = "support/capture.rs"]
+mod capture;
+
+#[test]
+fn checked_event_lines_preserve_raw_bytes_and_each_session_digest() {
+    use std::fs;
+    use thala_daemon::trial_sampler::load_host_events;
+
+    let dir = tempfile::tempdir().unwrap();
+    let window = [1000, 2000];
+    for session in ["s1", "s2"] {
+        let path = dir.path().join(format!("{session}.jsonl"));
+        let event = serde_json::json!({
+            "observed_unix_ms": 1100, "container_addr": "172.17.0.2:1000",
+            "remote_addr": "203.0.113.1:443", "proto": "tcp", "session": session,
+            "sni": "長".repeat(8193), "dns_qname": null,
+        });
+        fs::write(&path, format!(" \r\n{event}\r\n\t\n{event}")).unwrap();
+        capture::seal(&path, window);
+    }
+    let events = load_host_events_checked(dir.path(), window).unwrap();
+    assert_eq!(events, load_host_events(dir.path()).unwrap());
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[2].session, "s2");
+
+    let path = dir.path().join("s1.jsonl");
+    let mut raw = fs::read(&path).unwrap();
+    raw.push(b'\n');
+    fs::write(&path, &raw).unwrap();
+    // JSON 相同，檔案摘要不同。
+    assert_eq!(events, load_host_events(dir.path()).unwrap());
+    assert!(load_host_events_checked(dir.path(), window).is_err());
+    let mut receipt = capture::seal(&path, window);
+    assert_eq!(
+        events,
+        load_host_events_checked(dir.path(), window).unwrap()
+    );
+    // 檔案摘要相同，事件摘要不同。
+    receipt["events_digest"] = serde_json::json!("0".repeat(64));
+    fs::write(
+        dir.path().join("s1.jsonl.integrity.json"),
+        receipt.to_string(),
+    )
+    .unwrap();
+    assert!(load_host_events_checked(dir.path(), window).is_err());
+    // 即使原始摘要符合，仍不可略過無法解析的列。
+    for invalid in [b"\xff\n".as_slice(), b"{\n"] {
+        let mut damaged = raw.clone();
+        damaged.extend_from_slice(invalid);
+        fs::write(&path, &damaged).unwrap();
+        let receipt = capture::receipt("s1", &serde_json::json!(&events[..2]), &damaged, window);
+        fs::write(
+            dir.path().join("s1.jsonl.integrity.json"),
+            receipt.to_string(),
+        )
+        .unwrap();
+        assert!(load_host_events_checked(dir.path(), window).is_err());
+    }
+}

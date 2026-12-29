@@ -1,0 +1,16 @@
+id: check-policy
+name: 使用 PR 標題、內文、標籤、來源和基準分支檢查專案政策
+tools:
+- python3
+steps:
+- id: run
+  command:
+  - policy
+  timeout: 1800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    fail: 0
+  at_least:
+    pass: 1

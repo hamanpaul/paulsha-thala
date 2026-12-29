@@ -138,7 +138,7 @@ pub fn adapter_supported_models(tables: &[HarnessCommandTable]) -> Vec<AgentMode
             })
         })
         .collect();
-    models.sort();
+    models.sort_unstable();
     models.dedup();
     models
 }
@@ -149,7 +149,7 @@ pub fn dispatch_disabled_harnesses(tables: &[HarnessCommandTable]) -> Vec<String
         .filter(|table| !table.dispatch_enabled)
         .map(|table| scheduling_harness_name(table.harness).to_owned())
         .collect();
-    harnesses.sort();
+    harnesses.sort_unstable();
     harnesses.dedup();
     harnesses
 }
@@ -230,7 +230,7 @@ pub trait CommandRunPort {
 }
 
 pub fn load_harness_command_table(path: impl AsRef<Path>) -> io::Result<HarnessCommandTable> {
-    let table: HarnessCommandTable = serde_json::from_reader(File::open(path)?)
+    let table: HarnessCommandTable = serde_json::from_reader(io::BufReader::new(File::open(path)?))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if !harness_table_free_commands_valid(&table) {
         return Err(io::Error::new(
@@ -244,17 +244,7 @@ pub fn load_harness_command_table(path: impl AsRef<Path>) -> io::Result<HarnessC
 pub fn load_harness_command_tables(
     directory: impl AsRef<Path>,
 ) -> io::Result<Vec<HarnessCommandTable>> {
-    let mut paths = std::fs::read_dir(directory.as_ref())?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json")
-                && path.is_file()
-        })
-        .collect::<Vec<_>>();
-    paths.sort_by_key(|path| {
+    fn order(path: &Path) -> (u8, &str) {
         let name = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -266,8 +256,14 @@ pub fn load_harness_command_tables(
             "pi" => 3,
             _ => 4,
         };
-        (order, name.to_owned())
-    });
+        (order, name)
+    }
+
+    let mut paths = std::fs::read_dir(directory.as_ref())?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    paths.retain(|path| path.extension().is_some_and(|ext| ext == "json") && path.is_file());
+    paths.sort_by(|left, right| order(left).cmp(&order(right)));
 
     let mut tables = Vec::with_capacity(paths.len());
     for path in paths {
@@ -896,17 +892,9 @@ impl CommandRunPort for () {
         let out_reader = thread::spawn(move || read_pipe(&mut stdout));
         let err_reader = thread::spawn(move || read_pipe(&mut stderr));
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-        let exit_code = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.code(),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                Ok(None) => {
-                    let _ = child.kill();
-                    break child.wait().ok().and_then(|status| status.code());
-                }
-                Err(_) => break None,
-            }
-        };
+        let exit_code = crate::platform::wait_for_child(&mut child, deadline, |_| Ok(()))
+            .ok()
+            .and_then(|(status, _)| status?.code());
         CommandOutcome {
             exit_code,
             stdout: out_reader.join().unwrap_or_default(),
@@ -937,6 +925,52 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn harness_table_paths_keep_priority_and_first_unknown_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for name in ["copilot", "agy", "claude", "pi", "codex"] {
+            let file = format!("{name}.json");
+            std::fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("harness")
+                    .join(&file),
+                root.join(&file),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("skip.JSON"), "").unwrap();
+        std::fs::create_dir(root.join("abc.json")).unwrap();
+        let kinds = load_harness_command_tables(root)
+            .unwrap()
+            .into_iter()
+            .map(|table| table.harness)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                HarnessKind::Codex,
+                HarnessKind::Claude,
+                HarnessKind::Agy,
+                HarnessKind::Pi,
+                HarnessKind::Copilot
+            ]
+        );
+        for name in ["z", "a"] {
+            std::fs::write(root.join(format!("{name}.json")), "").unwrap();
+        }
+        assert_eq!(
+            load_harness_command_tables(root).unwrap_err().to_string(),
+            "unknown harness filename: a"
+        );
+        // 已知名稱的內容錯誤仍在未知名稱之前。
+        std::fs::copy(root.join("codex.json"), root.join("pi.json")).unwrap();
+        assert_eq!(
+            load_harness_command_tables(root).unwrap_err().to_string(),
+            "harness filename pi does not match table identity"
+        );
     }
 
     #[test]

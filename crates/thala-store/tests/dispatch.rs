@@ -171,6 +171,52 @@ fn dispatch_job_ledger_sequence_passes_ledger_apply() {
 }
 
 #[test]
+fn dispatch_rechecks_the_ledger_after_job_insert_and_uses_the_allocated_reserve_seq() {
+    for (when, expected) in [
+        ("before", "budget ledger Reserve"),
+        ("after", "budget ledger Estimate"),
+        ("broken", "ledger job reference"),
+    ] {
+        let (connection, facts, budget) = seeded_m3(2);
+        let record = dispatch_record(&facts, &budget, "recheck", 1);
+        // 試算的 Reserve 序號為 0，先於超額釋放。真正入帳的序號在兩筆舊分錄之後。
+        if when == "before" {
+            connection.execute_batch(
+                "INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, seq)
+                 VALUES ('old-1','wp4-budget','other','release',10,1),
+                        ('old-2','wp4-budget','other','reserve',95,2);
+                 UPDATE sequence SET next = 1000 WHERE name = 'facts';"
+            ).unwrap();
+        } else {
+            let (amount, attempt) = if when == "broken" {
+                (0, "1")
+            } else {
+                (101, "NULL")
+            };
+            connection.execute_batch(&format!(
+                "CREATE TEMP TRIGGER on_dispatch AFTER INSERT ON jobs BEGIN
+                 INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, attempt, seq)
+                 VALUES ('new','wp4-budget','other','reserve',{amount},{attempt},1); END;"
+            )).unwrap();
+        }
+        let before = load_ledger(&connection, &facts.claim.id).unwrap();
+        let error = dispatch_job(&connection, &record, 8, 10)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{when}: {error}");
+        assert_eq!(load_ledger(&connection, &facts.claim.id).unwrap(), before);
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE job_id='recheck'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+}
+
+#[test]
 fn dispatch_job_refuses_when_slots_full() {
     let (connection, facts, budget) = seeded_m3(1);
     let first = dispatch_record(&facts, &budget, "first", 1);
@@ -744,6 +790,48 @@ fn supersede_ready_job_releases_once() {
 }
 
 #[test]
+fn supersede_checks_other_reservations_even_after_writing_the_bind() {
+    for during_write in [false, true] {
+        let (connection, facts, budget) = seeded_m3(2);
+        let record = dispatch_record(&facts, &budget, "keep-ready", 1);
+        dispatch_job(&connection, &record, 8, 10).unwrap();
+
+        // 另一筆 reservation 只有 attempt 而缺 job_id，完整讀取和單筆核對都要拒絕。
+        let broken = "INSERT INTO budget_ledger(
+            entry_id, budget_id, reservation_id, kind, amount, attempt, seq)
+            SELECT 'broken', budget_id, 'other', 'estimate', 0, 1, seq + 100
+            FROM budget_ledger WHERE kind = 'reserve' LIMIT 1;";
+        if during_write {
+            connection
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER break_after_bind AFTER INSERT ON budget_ledger
+                 WHEN NEW.kind='bind' BEGIN {broken} END;"
+                ))
+                .unwrap();
+        } else {
+            connection.execute_batch(broken).unwrap();
+        }
+        let before = load_ledger(&connection, &facts.claim.id);
+        assert_eq!(before.is_ok(), during_write);
+        let error = supersede_ready_job(&connection, &record.job.r#ref, 12).unwrap_err();
+        assert!(
+            matches!(error, thala_store::connection::StoreError::InvalidData(ref text)
+            if text == "ledger job reference 不完整")
+        );
+        let job = thala_store::facts::load_jobs(&connection, &facts.claim.id).unwrap();
+        assert!(job
+            .iter()
+            .any(|job| job.r#ref == record.job.r#ref && job.current));
+        let after = load_ledger(&connection, &facts.claim.id);
+        if during_write {
+            assert_eq!(after.unwrap(), before.unwrap());
+        } else {
+            assert_eq!(after.unwrap_err().to_string(), error.to_string());
+        }
+    }
+}
+
+#[test]
 fn supersede_ready_job_rejects_launched_jobs_without_mutation() {
     let (connection, facts, budget) = seeded_m3(2);
     let record = dispatch_record(&facts, &budget, "supersede-launched", 1);
@@ -793,6 +881,46 @@ fn supersede_ready_job_rejects_launched_jobs_without_mutation() {
         )
         .unwrap();
     assert_eq!(after, before);
+}
+
+#[test]
+fn current_and_uncollected_job_counts_keep_local_distinct() {
+    use std::collections::BTreeMap;
+
+    let (db, facts, _) = seeded_m3(8);
+    // 其他 claim 的 job 只會影響全域和訂閱計數。依序重讀，確認陳述式的狀態參數沒有沿用前一次的值。
+    db.execute_batch(
+        "CREATE TEMP TABLE jobs AS SELECT * FROM main.jobs WHERE 0;
+         INSERT INTO jobs(claim_id, agent_harness, state, is_current, terminal_collected) VALUES
+            ('other','local','ready',1,0),
+            ('other','codex','ready',1,0),
+            ('other','codex','ready',0,0),
+            ('other','local','launched',1,0),
+            ('other','codex','launched',1,0),
+            ('other','codex','launched',0,0);",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let usage = load_slot_usage(&db).unwrap();
+        assert_eq!(usage.pending_ready_global, 2);
+        assert_eq!(usage.launched_global, 3);
+        assert_eq!(
+            usage.pending_ready_per_subscription,
+            BTreeMap::from([("codex".to_string(), 1)])
+        );
+        assert_eq!(
+            usage.launched_per_subscription,
+            BTreeMap::from([("codex".to_string(), 2)])
+        );
+        let resources = thala_store::facts::load_claim_facts(&db, &facts.claim.id)
+            .unwrap()
+            .resources;
+        assert_eq!(resources.running_jobs_global, 2);
+        assert_eq!(
+            resources.running_jobs_per_subscription,
+            BTreeMap::from([("local".to_string(), 1), ("codex".to_string(), 1)])
+        );
+    }
 }
 
 #[test]

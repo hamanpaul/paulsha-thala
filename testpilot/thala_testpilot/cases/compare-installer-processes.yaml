@@ -1,0 +1,16 @@
+id: compare-installer-processes
+name: Linux 安裝程序清查的身分核對及每筆 CPU 時間
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - installer-processes
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    samples: 16
+    workloads: 1

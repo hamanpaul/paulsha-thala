@@ -1,0 +1,17 @@
+id: compare-job-history
+name: 核對 UID 租約與憑證授權歷史的逐筆內容、排序與篩選
+tools:
+- cargo
+- rustc
+- taskset
+- git
+steps:
+- id: run
+  command:
+  - job-history
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    workloads: 4
+    samples: 40

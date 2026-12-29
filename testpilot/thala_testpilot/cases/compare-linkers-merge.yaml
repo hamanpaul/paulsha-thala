@@ -1,0 +1,21 @@
+id: compare-linkers-merge
+name: 啟用 LLVM 相同函式合併後比較三種連結設定
+tools:
+- cc
+- size
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - profiles
+  - merge-lld
+  - merge-safe
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    profiles: 3
+    files: 21
+    samples: 36

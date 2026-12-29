@@ -1,7 +1,7 @@
 //! M5 state witness 掃描與自動 BreakGlass（規格 §6.6 第 2～5 點；WP5-3／WP5-4）。
 //!
 //! daemon 每 60 秒、`report`、`doctor --exit-gate` 共用 `witness_scan_once`。本函式使用既有 store API
-//! （`facts::witness_check` 在同一 read transaction 比對、`facts::load_interventions` 查去重鍵、
+//! （`facts::witness_check` 在同一 read transaction 比對、`facts::visit_interventions` 查去重鍵、
 //! `write::record_intervention` 寫列），並以 store 的 `witness_epoch`／`last_unpaired_observed_audit_id` 推導偵測鍵，不新增契約。
 //!
 //! 寫列規則（§6.6 第 4 點）：每個非 `Consistent` 的 verdict 取 `detection_key_for` 鍵；鍵已存在於
@@ -21,7 +21,7 @@ use thala_domain::intervention::{
 };
 use thala_domain::measurement::TAXONOMY_REVISION;
 use thala_store::connection::StoreError;
-use thala_store::facts::{load_active_measurement_freeze, load_interventions, witness_check};
+use thala_store::facts::{load_active_measurement_freeze, visit_interventions, witness_check};
 use thala_store::write::{last_unpaired_observed_audit_id, record_intervention, witness_epoch};
 
 /// 比對 state witness 並為每個不符寫一列自動 BreakGlass（以 `detection_key` 去重）。
@@ -35,10 +35,12 @@ pub fn witness_scan_once(
     if verdicts.is_empty() {
         return Ok(verdicts);
     }
-    let existing_keys: BTreeSet<String> = load_interventions(conn_write)?
-        .into_iter()
-        .filter_map(|record| record.detection_key)
-        .collect();
+    let mut existing_keys = BTreeSet::new();
+    visit_interventions(conn_write, &mut |record| {
+        if let Some(key) = record.detection_key {
+            existing_keys.insert(key);
+        }
+    })?;
     for verdict in &verdicts {
         let (epoch, unpaired_audit_id) = match verdict {
             WitnessVerdict::Mismatch { table, .. } => (witness_epoch(conn_write, table)?, None),

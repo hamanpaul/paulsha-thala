@@ -260,7 +260,7 @@ pub fn launch_ready_jobs_with_runtime_timeout(
                 continue;
             }
         };
-        let gate_job = job.agent_model == thala_domain::authorization::AgentModel::local_gate();
+        let gate_job = job.agent_model.is_local_gate();
         let harness = if gate_job {
             None
         } else {
@@ -406,7 +406,7 @@ pub fn rediscover_ready_jobs(
         let job_home_present = path_exists_without_following(&job_home)?;
         let skill_mount_present = path_exists_without_following(&skill_mount)?;
         let incident_candidate_present = incident_attempts.contains(&job.r#ref)
-            && job.agent_model == thala_domain::authorization::AgentModel::local_gate()
+            && job.agent_model.is_local_gate()
             && path_exists_without_following(
                 &Path::new(&config.paths.candidate_test_root)
                     .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt)),
@@ -642,7 +642,7 @@ pub fn rediscover_ready_jobs(
 
 fn job_home_path(config: &crate::config::DaemonConfig, job: &Job, leased: bool) -> PathBuf {
     let key = format!("{}@{}", job.r#ref.job, job.r#ref.attempt);
-    if leased && job.agent_model == thala_domain::authorization::AgentModel::local_gate() {
+    if leased && job.agent_model.is_local_gate() {
         Path::new(&config.paths.candidate_test_root)
             .join(key)
             .join("home")
@@ -870,7 +870,7 @@ fn authorize_launch(
         return Ok(LaunchAuthorization::Deferred);
     }
     let started = if leased {
-        let local_gate = job.agent_model == thala_domain::authorization::AgentModel::local_gate();
+        let local_gate = job.agent_model.is_local_gate();
         let pool_kind = thala_domain::job::uid_pool_for(job.persona, local_gate);
         let pool = config
             .uid_pools
@@ -932,7 +932,7 @@ fn launch_one_inner(
     let resolved_stage = thala_domain::next_step::stage_for_ready_job(initial_facts, &job.stage)
         .ok_or_else(|| invalid_data("Ready job has no matching stage"))?;
     let stage = &resolved_stage;
-    let gate_kind = if job.agent_model == thala_domain::authorization::AgentModel::local_gate() {
+    let gate_kind = if job.agent_model.is_local_gate() {
         Some(gate_launch_kind(initial_facts, stage)?)
     } else {
         None
@@ -1005,8 +1005,7 @@ fn launch_one_inner(
     }
     let needs_worktree = stage_needs_worktree(job, stage)
         && thala_domain::next_step::plan_review::plan_for_job(initial_facts, job).is_none();
-    let harness = (job.agent_model != thala_domain::authorization::AgentModel::local_gate())
-        .then_some(job.agent_model.harness.as_str());
+    let harness = (!job.agent_model.is_local_gate()).then_some(job.agent_model.harness.as_str());
     // pi 的 None 是 profile 缺失、重複或不合法，必須 fail-closed（§8.2 第 3 點、F-LIM2）。
     // 只有 Some(Unclassified)（合法 LiteLLM）與非 pi 的 None 略過 per_provider 維度。
     let provider = match thala_domain::measurement::provider_of(
@@ -2337,7 +2336,7 @@ pub(crate) fn m5_config_probe_hook(
     lease: Option<(u32, u32)>,
     env: &mut BTreeMap<String, String>,
 ) -> Result<Option<PathBuf>, DoctorEntry> {
-    if !leased || job.agent_model == thala_domain::authorization::AgentModel::local_gate() {
+    if !leased || job.agent_model.is_local_gate() {
         return Ok(None);
     }
     let Some(table) = table else {
@@ -3204,7 +3203,7 @@ fn record_launch_allowlist(
             unix_now(),
         )
         .map(|_| ()),
-        None if *agent_model == thala_domain::authorization::AgentModel::local_gate() => {
+        None if agent_model.is_local_gate() => {
             crate::trial_sampler::record_empty_allowlist(connection, job, unix_now())
         }
         None => Err(io::Error::new(
@@ -3378,10 +3377,7 @@ fn isolate_unlaunched(
     let candidate = Path::new(&config.paths.candidate_test_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     let mut isolated = paths.to_vec();
-    if protect
-        && job.agent_model == thala_domain::authorization::AgentModel::local_gate()
-        && candidate.exists()
-    {
+    if protect && job.agent_model.is_local_gate() && candidate.exists() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

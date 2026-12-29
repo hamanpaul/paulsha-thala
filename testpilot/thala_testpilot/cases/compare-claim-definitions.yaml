@@ -1,0 +1,18 @@
+id: compare-claim-definitions
+name: 比對 claim 重讀的長篇 spec 與 plan、JSON 內容、CPU 及記憶體
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - claim_definitions
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 32
+    samples: 72
+    workloads: 9

@@ -330,6 +330,12 @@ pub(crate) fn open_read(config: &DaemonConfig) -> Result<StoreConnectionReceipt,
         .map_err(|_| CliError::Store)
 }
 
+/// 一次性掃描外連或判斷歷史時，建議該連線使用 256 KiB 的分頁快取。
+/// 不修改資料庫預設值。建議失敗時仍會讀取並回報查詢錯誤。
+pub(super) fn limit_scan_cache(connection: &rusqlite::Connection) {
+    let _ = connection.pragma_update(None, "cache_size", -256);
+}
+
 /// 目前時間（Unix 秒）。
 pub(crate) fn now_unix() -> u64 {
     SystemTime::now()

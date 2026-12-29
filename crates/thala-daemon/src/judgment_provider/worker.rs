@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use thala_domain::capability::ShadowInputRecord;
 use thala_domain::ids::Seq;
-use thala_domain::judgment::JudgmentReply;
+use thala_domain::judgment::{JudgmentPoint, JudgmentReply};
 use thala_domain::judgment_provider::{
     outbound_payload_for, provider_call_allowed, recomputed_cost_micros, shadow_result_final,
     JudgmentCallDeferralReason, JudgmentCallOutcomeKind, JudgmentOutboundRecord,
@@ -22,6 +22,7 @@ use thala_domain::judgment_provider::{
 };
 use thala_domain::measurement::PriceRecord;
 use thala_domain::projection::DoctorEntry;
+use thala_store::facts;
 
 use super::{
     scan::{outbound_secret_scan, SecretScanContext},
@@ -152,7 +153,6 @@ fn derive_store_inputs(
     connection: &rusqlite::Connection,
     env: &WorkerEnv,
 ) -> (Vec<ShadowInputRecord>, Vec<DoctorEntry>) {
-    use thala_store::facts;
     let mut inputs = Vec::new();
     let mut doctors = Vec::new();
     let mut failed = || {
@@ -304,79 +304,79 @@ pub(crate) fn worker_tick(
             ));
         }
     }
-    doctors.extend(expire_unrouted_inputs(connection, table, state, env));
-    let mut candidates = Vec::new();
-
-    // Keep one oldest input matching each configured point, then choose the globally oldest
-    // candidate. The store applies LIMIT before returning rows and has no point argument, so read
-    // all unresolved rows here; a smaller limit could let another point or cancelled route hide
-    // this provider's oldest eligible input. This still bounds the round to one provider call.
-    for (&point, provider_id) in &table.routes {
-        let inputs = match thala_store::facts::load_unconverged_shadow_inputs(
+    let mut pending = BTreeMap::new();
+    doctors.extend(expire_unrouted_inputs(
+        connection,
+        table,
+        state,
+        env,
+        &mut pending,
+    ));
+    // 只有整批呼叫紀錄通過驗證、且不會回寫逾期輸入時才有可重用的版本。
+    let checked_version = pending.values().next().map(|(version, _)| *version);
+    // 每條路由只回傳最早一筆。選出最小鍵仍會走完全部路由，保留驗證和診斷順序。
+    let candidates = table.routes.iter().filter_map(|(&point, provider_id)| {
+        // 上次核對之後只有讀取。若另一連線提交過，仍照常重新驗證整批。
+        if let Some((version, input)) = pending.remove(&point) {
+            if input_version(connection) == Some(version) {
+                return Some((input, point, provider_id));
+            }
+        }
+        let mut first = None;
+        if facts::visit_unconverged_shadow_inputs_unordered(
             connection,
             provider_id,
             u32::MAX,
-        ) {
-            Ok(inputs) => inputs,
-            Err(_) => {
-                doctors.push(worker_doctor(
-                    thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
-                    "無法讀取未收斂的判斷輸入",
-                ));
-                continue;
-            }
-        };
-        // 較舊的其他決策點（例如無路由、等待到期者）不得擋住本路由的輸入。
-        if let Some(input) = inputs
-            .into_iter()
-            .find(|input| input.request.point == point)
+            &mut |input| {
+                if input.request.point == point && earlier_input(&input, first.as_ref()) {
+                    first = Some(input);
+                }
+            },
+        )
+        .is_err()
         {
-            candidates.push((input, (point, provider_id.clone())));
+            doctors.push(worker_doctor(
+                thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+                "無法讀取未收斂的判斷輸入",
+            ));
+            return None;
         }
-    }
-    candidates
-        .sort_by_key(|(input, (point, provider))| (input.recorded_seq, *point, provider.clone()));
-    let Some((input, (point, provider_id))) = candidates.into_iter().next() else {
+        first.map(|input| (input, point, provider_id))
+    });
+    let Some((input, point, provider_id)) =
+        candidates.min_by_key(|(input, point, provider)| (input.recorded_seq, *point, *provider))
+    else {
         return doctors;
     };
 
-    let calls = match thala_store::facts::load_judgment_provider_calls(connection) {
-        Ok(calls) => calls,
-        Err(_) => {
-            doctors.push(worker_doctor(
-                thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
-                "無法讀取判斷提供者呼叫紀錄",
-            ));
-            return doctors;
-        }
+    let Ok(matching_calls) = calls_for_input(connection, &input.id, provider_id, checked_version)
+    else {
+        doctors.push(worker_doctor(
+            thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+            "無法讀取判斷提供者呼叫紀錄",
+        ));
+        return doctors;
     };
-    let matching_calls: Vec<_> = calls
-        .iter()
-        .filter(|call| call.shadow == input.id && call.provider_id == provider_id)
-        .cloned()
-        .collect();
     let route = table.route(point);
     let route = match route {
-        Ok(_) if state.calls.is_disabled(&provider_id) => {
+        Ok(_) if state.calls.is_disabled(provider_id) => {
             Err(JudgmentCallDeferralReason::ProviderNotRegistered)
         }
         other => other,
     };
     let route_callable = route.is_ok();
-    let (usage_calls, usage_cost) = match thala_store::facts::judgment_provider_usage(
-        connection,
-        &provider_id,
-        env.now_unix_ms,
-    ) {
-        Ok(usage) => usage,
-        Err(_) => {
-            doctors.push(worker_doctor(
-                thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
-                "無法讀取判斷提供者用量",
-            ));
-            return doctors;
-        }
-    };
+    let (usage_calls, usage_cost) =
+        match thala_store::facts::judgment_provider_usage(connection, provider_id, env.now_unix_ms)
+        {
+            Ok(usage) => usage,
+            Err(_) => {
+                doctors.push(worker_doctor(
+                    thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+                    "無法讀取判斷提供者用量",
+                ));
+                return doctors;
+            }
+        };
     let decision = next_step_for_input(
         &input,
         route,
@@ -398,12 +398,12 @@ pub(crate) fn worker_tick(
         }
         WorkerStep::WriteExpired { deferral } => {
             // 無已註冊 provider 時用佔位身分收尾，輸入不會永久 pending。
-            let record = &expiry_record(table, &provider_id);
+            let record = &expiry_record(table, provider_id);
             let now = env.now_unix_ms;
             let mut call =
                 terminal_call(record, &input.id, JudgmentCallOutcomeKind::Expired, 0, now);
             call.deferral = Some(deferral);
-            let result = unavailable_result(&input, record, now / 1_000);
+            let result = unavailable_result(&input.id, record, now / 1_000);
             if thala_store::write::record_judgment_shadow_result(connection, &call, &result)
                 .is_err()
             {
@@ -427,7 +427,7 @@ pub(crate) fn worker_tick(
                 0,
                 now,
             );
-            let result = unavailable_result(&input, record, now / 1_000);
+            let result = unavailable_result(&input.id, record, now / 1_000);
             if thala_store::write::record_judgment_shadow_result(connection, &call, &result)
                 .is_err()
             {
@@ -444,13 +444,13 @@ pub(crate) fn worker_tick(
             }
         }
         WorkerStep::Call { attempt, body } => {
-            let Some(port) = table.ports.get(&provider_id).cloned() else {
+            let Some(port) = table.ports.get(provider_id).cloned() else {
                 state
                     .backoff
                     .record_deferral(&input.id, JudgmentCallDeferralReason::ProviderNotRegistered);
                 return doctors;
             };
-            let Some(record) = table.records.get(&provider_id) else {
+            let Some(record) = table.records.get(provider_id) else {
                 state
                     .backoff
                     .record_deferral(&input.id, JudgmentCallDeferralReason::ProviderNotRegistered);
@@ -470,7 +470,7 @@ pub(crate) fn worker_tick(
                     0,
                     now,
                 );
-                let result = unavailable_result(&input, record, now / 1_000);
+                let result = unavailable_result(&input.id, record, now / 1_000);
                 if thala_store::write::record_judgment_shadow_result(connection, &call, &result)
                     .is_err()
                 {
@@ -507,7 +507,7 @@ pub(crate) fn worker_tick(
                     let peer_unresolved = refusal == JudgmentProxyRefusalReason::PeerUnresolved;
                     let (doctor, _) = state.backoff.record_proxy_refused(
                         &input.id,
-                        &provider_id,
+                        provider_id,
                         env.now_unix_ms / 1_000,
                         peer_unresolved,
                     );
@@ -524,7 +524,7 @@ pub(crate) fn worker_tick(
                     call.proxy_event = None;
                     if call.local_addr.is_some() {
                         doctors.push(doctor(
-                            &provider_id,
+                            provider_id,
                             "判斷回覆已解析為 Answer，但找不到唯一可用的 proxy 事件（事件缺失、符合事件不唯一或讀取失敗）；已記為 malformed_reply",
                         ));
                     }
@@ -534,7 +534,7 @@ pub(crate) fn worker_tick(
             state.backoff.clear_deferral(&input.id);
             state.backoff.record_failure(
                 &input.id,
-                &provider_id,
+                provider_id,
                 env.now_unix_ms / 1_000,
                 call.outcome,
                 call.http_status,
@@ -621,6 +621,57 @@ fn expiry_record(table: &ProviderTable, provider_id: &str) -> JudgmentProviderRe
     }
 }
 
+// 與 store 的 ORDER BY recorded_seq, shadow_id 相同。不同路由各自只保留第一筆。
+fn earlier_input(input: &ShadowInputRecord, first: Option<&ShadowInputRecord>) -> bool {
+    first.map_or(true, |previous| {
+        (input.recorded_seq, &input.id) < (previous.recorded_seq, &previous.id)
+    })
+}
+
+// 到期處理已逐筆驗證所有呼叫。只有查完該組紀錄後版本仍一致，才可重用驗證結果。
+// 其他連線提交過、無法判斷版本或索引查詢失敗時，仍逐筆核對全部紀錄。
+fn calls_for_input(
+    connection: &rusqlite::Connection,
+    shadow: &str,
+    provider: &str,
+    checked_version: Option<i64>,
+) -> Result<Vec<JudgmentProviderCallRecord>, thala_store::connection::StoreError> {
+    if let Some(version) = checked_version {
+        if let Ok(calls) = facts::load_judgment_calls_for_shadow(connection, shadow, provider) {
+            if input_version(connection) == Some(version) {
+                return Ok(calls);
+            }
+        }
+    }
+    let mut matching = Vec::new();
+    facts::visit_judgment_provider_calls(connection, &mut |call| {
+        if call.shadow == shadow && call.provider_id == provider {
+            matching.push(call);
+        }
+    })?;
+    Ok(matching)
+}
+
+// 同一輪核對無路由輸入、等待代理事件時，兩次查詢之間都只讀取資料。
+// data_version 僅能在同一連線、沒有自身寫入時偵測其他連線的提交。
+fn input_version(connection: &rusqlite::Connection) -> Option<i64> {
+    connection
+        .pragma_query_value(Some(rusqlite::MAIN_DB), "data_version", |r| r.get(0))
+        .ok()
+}
+
+// 從第一輪的查詢擷取版本。若沒有讀取交易、可讀未提交資料、
+// 暫存物件可能遮蔽主表或另有附加資料庫，保留第二次核對。
+fn initial_version(connection: &rusqlite::Connection) -> Option<i64> {
+    if connection.transaction_state(Some(rusqlite::MAIN_DB)).ok()?
+        != rusqlite::TransactionState::Read
+        || !thala_store::connection::main_reads_are_isolated(connection).ok()?
+    {
+        return None;
+    }
+    input_version(connection)
+}
+
 /// `shadow_routes` 沒有路由的決策點：輸入永遠不會被呼叫，只在逾 deadline 時以 Expired 收尾
 /// （deferral＝`Disabled`），讓 T4 的 `pending_results` 歸零。未逾期者不動。
 fn expire_unrouted_inputs(
@@ -628,81 +679,100 @@ fn expire_unrouted_inputs(
     table: &ProviderTable,
     state: &mut WorkerState,
     env: &WorkerEnv,
+    routes: &mut BTreeMap<JudgmentPoint, (i64, ShadowInputRecord)>,
 ) -> Vec<DoctorEntry> {
     let mut doctors = Vec::new();
-    let inputs = match thala_store::facts::load_unconverged_shadow_inputs(
+    let now = env.now_unix_ms;
+    let read_error = || {
+        worker_doctor(
+            thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+            "無法讀取未收斂的判斷輸入",
+        )
+    };
+    let mut initial = None;
+    let mut checked = 0_u64;
+    let mut inputs = Vec::new();
+    if facts::visit_unconverged_shadow_inputs_unordered(
         connection,
         UNROUTED_PROVIDER_ID,
         u32::MAX,
-    ) {
-        Ok(inputs) => inputs,
-        Err(_) => {
-            doctors.push(worker_doctor(
-                thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
-                "無法讀取未收斂的判斷輸入",
-            ));
-            return doctors;
-        }
-    };
-
-    // The unrouted query only checks its own provider_id. A result already written by another
-    // provider is still converged and must not be reclassified as expired after route removal.
-    // Reuse the existing per-provider unresolved-input query to identify those results without
-    // adding a store API. Call rows enumerate providers that may no longer be in current config;
-    // configured providers cover providers that have not written any calls yet.
-    let calls = match thala_store::facts::load_judgment_provider_calls(connection) {
-        Ok(calls) => calls,
-        Err(_) => {
-            doctors.push(worker_doctor(
-                thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
-                "無法讀取判斷提供者呼叫紀錄",
-            ));
-            return doctors;
-        }
-    };
-    let mut provider_ids = BTreeSet::from([UNROUTED_PROVIDER_ID.to_owned()]);
-    provider_ids.extend(table.records.keys().cloned());
-    provider_ids.extend(calls.into_iter().map(|call| call.provider_id));
-    let mut unconverged_by_provider = Vec::with_capacity(provider_ids.len());
-    for provider_id in provider_ids {
-        match thala_store::facts::load_unconverged_shadow_inputs(connection, &provider_id, u32::MAX)
-        {
-            Ok(inputs) => unconverged_by_provider.push(
-                inputs
-                    .into_iter()
-                    .map(|input| input.id)
-                    .collect::<BTreeSet<_>>(),
-            ),
-            Err(_) => {
-                doctors.push(worker_doctor(
-                    thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
-                    "無法讀取未收斂的判斷輸入",
-                ));
-                return doctors;
+        &mut |input| {
+            // 小批次直接核對兩次，省去查詢連線狀態的成本。
+            checked += 1;
+            if checked == 32 {
+                initial = initial_version(connection);
             }
-        }
+            if !table.routes.contains_key(&input.request.point)
+                && (now / 1_000).saturating_sub(input.recorded_unix) >= env.result_deadline_secs
+            {
+                inputs.push((input.recorded_seq, input.id, false));
+            }
+        },
+    )
+    .is_err()
+    {
+        return vec![read_error()];
     }
-    let now = env.now_unix_ms;
-    let record = expiry_record(table, UNROUTED_PROVIDER_ID);
-    for input in inputs {
-        if unconverged_by_provider
-            .iter()
-            .any(|provider_inputs| !provider_inputs.contains(&input.id))
-            || table.routes.contains_key(&input.request.point)
-            || (now / 1_000).saturating_sub(input.recorded_unix) < env.result_deadline_secs
+
+    // 路由移除後，已由其他 provider 收斂的輸入仍不能再標記為逾期。
+    // 每輪只保留交集，沒有候選輸入時仍讀完所有 provider 以檢查損壞。
+    let Ok(mut provider_ids) = facts::load_judgment_provider_ids(connection) else {
+        return vec![worker_doctor(
+            thala_domain::projection::DoctorKind::JudgmentProviderDegraded,
+            "無法讀取判斷提供者呼叫紀錄",
+        )];
+    };
+    provider_ids.insert(UNROUTED_PROVIDER_ID.to_owned());
+    provider_ids.extend(table.records.keys().cloned());
+    // 沒有須寫回的逾期輸入才可重用。此處與派送各自按 provider 核對同一份清單。
+    let reuse = initial.filter(|_| inputs.is_empty() && !table.routes.is_empty());
+    // 只標記可能到期的項目，不必為每個 provider 建立所有未收斂識別碼的集合。
+    inputs.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+    for provider_id in provider_ids {
+        if provider_id == UNROUTED_PROVIDER_ID
+            && initial.is_some_and(|v| input_version(connection) == Some(v))
         {
             continue;
         }
-        let mut call = terminal_call(&record, &input.id, JudgmentCallOutcomeKind::Expired, 0, now);
+        if facts::visit_unconverged_shadow_inputs_unordered(
+            connection,
+            &provider_id,
+            u32::MAX,
+            &mut |input| {
+                if !inputs.is_empty() {
+                    if let Ok(i) = inputs.binary_search_by(|(_, id, _)| id.cmp(&input.id)) {
+                        inputs[i].2 = true;
+                    }
+                } else if let Some(version) = reuse {
+                    let point = input.request.point;
+                    if table.routes.get(&point) == Some(&provider_id)
+                        && earlier_input(&input, routes.get(&point).map(|(_, seen)| seen))
+                    {
+                        routes.insert(point, (version, input));
+                    }
+                }
+            },
+        )
+        .is_err()
+        {
+            routes.clear();
+            return vec![read_error()];
+        }
+        inputs.retain_mut(|(_, _, pending)| std::mem::take(pending));
+    }
+    let record = expiry_record(table, UNROUTED_PROVIDER_ID);
+    inputs.sort_unstable();
+    for (_, id, _) in inputs {
+        let mut call = terminal_call(&record, &id, JudgmentCallOutcomeKind::Expired, 0, now);
         call.deferral = Some(JudgmentCallDeferralReason::Disabled);
-        let result = unavailable_result(&input, &record, now / 1_000);
+        let result = unavailable_result(&id, &record, now / 1_000);
         if thala_store::write::record_judgment_shadow_result(connection, &call, &result).is_err() {
             doctors.push(worker_doctor(
                 thala_domain::projection::DoctorKind::ShadowWriteFailed,
                 "無法記錄已逾期的判斷輸入",
             ));
         } else {
-            state.backoff.clear_deferral(&input.id);
+            state.backoff.clear_deferral(&id);
         }
     }
     doctors
@@ -757,12 +827,12 @@ fn current_call_completes_shadow(
 }
 
 fn unavailable_result(
-    input: &ShadowInputRecord,
+    shadow: &str,
     record: &JudgmentProviderRecord,
     evaluated_unix: u64,
 ) -> thala_domain::capability::ShadowResultRecord {
     thala_domain::capability::ShadowResultRecord {
-        shadow: input.id.clone(),
+        shadow: shadow.to_owned(),
         provider_id: record.provider_id.clone(),
         final_call: String::new(),
         requested: record.qualification.clone(),
@@ -805,18 +875,40 @@ fn matching_proxy_event(
         } else {
             Duration::ZERO
         };
+    // 等待期間只有其他連線能提交事件。版本未變時，沿用上一輪的「無符合」。
+    // 有多筆符合時仍核對其餘所有列，讓損壞的紀錄優先回報錯誤。
+    let mut checked = None;
     loop {
-        let events = thala_store::facts::load_judgment_proxy_events(connection).map_err(|_| ())?;
-        let mut matches = events.into_iter().filter(|event| {
-            event.peer_addr == local_addr
-                && event.opened_unix_ms <= high.saturating_add(1_000)
-                && event.closed_unix_ms >= low.saturating_sub(1_000)
-        });
-        if let Some(event) = matches.next() {
-            if matches.next().is_some() {
+        if !checked.is_some_and(|v| input_version(connection) == Some(v)) {
+            let mut found = None;
+            let mut ambiguous = false;
+            let mut count = 0_u64;
+            checked = None;
+            facts::visit_judgment_proxy_events_unordered(connection, &mut |event| {
+                count += 1;
+                if count == 32
+                    && (call.outcome == JudgmentCallOutcomeKind::Answer || peer_lookup_window)
+                {
+                    checked = initial_version(connection);
+                }
+                if event.peer_addr == local_addr
+                    && event.opened_unix_ms <= high.saturating_add(1_000)
+                    && event.closed_unix_ms >= low.saturating_sub(1_000)
+                {
+                    if found.is_some() {
+                        ambiguous = true;
+                    } else {
+                        found = Some((event.event_id, event.refusal));
+                    }
+                }
+            })
+            .map_err(|_| ())?;
+            if ambiguous {
                 return Ok(None);
             }
-            return Ok(Some((event.event_id, event.refusal)));
+            if found.is_some() {
+                return Ok(found);
+            }
         }
         if std::time::Instant::now() >= deadline {
             return Ok(None);
@@ -3002,6 +3094,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn later_invalid_input_or_unrelated_call_prevents_provider_dispatch() {
+        for invalid_input in [true, false] {
+            let (_dir, connection, facts) = worker_store();
+            let id =
+                record_sizing_input(&connection, &facts, 0, serde_json::json!({"size":1}), None);
+            if invalid_input {
+                connection.execute(
+                    "INSERT INTO judgment_shadow_inputs(shadow_id, claim_id, point, request_json,
+                         request_digest, actual_json, feature_schema_revision, recorded_unix, recorded_seq)
+                     SELECT 'broken', claim_id, point, '{}', lower(hex(zeroblob(32))), actual_json,
+                         feature_schema_revision, recorded_unix, recorded_seq + 1
+                     FROM judgment_shadow_inputs WHERE shadow_id = ?1",
+                    [&id],
+                ).unwrap();
+                let first =
+                    thala_store::facts::load_unconverged_shadow_inputs(&connection, "jev", 1)
+                        .unwrap();
+                assert_eq!(first[0].id, id);
+                assert!(
+                    thala_store::facts::load_unconverged_shadow_inputs(&connection, "jev", 2)
+                        .is_err()
+                );
+            } else {
+                // 即使與本輪路由無關，負序號仍必須使整批呼叫紀錄讀取失敗。
+                connection.execute(
+                    "INSERT INTO judgment_provider_calls(call_id, provider_id, provider_kind, shadow_id,
+                         attempt, outcome, started_unix_ms, finished_unix_ms, endpoint_host, model,
+                         cost_micros, cost_estimated, recorded_seq)
+                     VALUES('broken','other','jev',?1,1,'unavailable',1,1,?2,'model',0,0,-1)",
+                    rusqlite::params![id, JEV_ENDPOINT_HOST],
+                ).unwrap();
+            }
+            let record = provider_record(1_000);
+            let fake = Arc::new(FakeJudgmentPort::new(
+                "jev",
+                record.points.clone(),
+                record.qualification.clone(),
+                [],
+            ));
+            let table = provider_table(Arc::clone(&fake), record);
+            let env = worker_env(now_unix_ms(), BTreeSet::new(), scan_context());
+            let doctors = worker_tick(&connection, &table, &[], &mut WorkerState::default(), &env);
+            // 逾期檢查與派工各自回報，不能使用已讀到的前綴。
+            assert_eq!(doctors.len(), 2, "{doctors:?}");
+            assert!(doctors
+                .iter()
+                .all(|entry| entry.kind == DoctorKind::JudgmentProviderDegraded));
+            assert_eq!(fake.call_count(), 0);
+            assert_eq!(store_count(&connection, "judgment_shadow_results"), 0);
+        }
+    }
+
     /// 未逾期且無路由的輸入維持 pending，不得提早收尾；也不得擋住同時存在的已路由輸入。
     #[test]
     fn m5_wp14_worker_unrouted_input_not_expired_early_and_does_not_block_routed() {
@@ -3247,8 +3392,7 @@ mod tests {
         thala_domain::facts::ClaimFacts,
     ) {
         let dir = tempfile::tempdir_in(".").expect("temp store directory");
-        let connection = thala_store::connection::open_path(&dir.path().join("state.db"))
-            .expect("open temp store");
+        let connection = crate::migrated_store::open(&dir.path().join("state.db"));
         let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3().build();
         thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
             .expect("write claim facts");
@@ -3330,8 +3474,7 @@ mod tests {
         WorkerEnv,
     ) {
         let dir = tempfile::tempdir_in(".").expect("temp store directory");
-        let connection = thala_store::connection::open_path(&dir.path().join("state.db"))
-            .expect("open temp store");
+        let connection = crate::migrated_store::open(&dir.path().join("state.db"));
         let facts = thala_testkit::builders::ClaimFactsBuilder::development_m3()
             .accepted_candidate("tree-shadow-derive", "base")
             .build();
@@ -3767,6 +3910,75 @@ mod tests {
             bytes_down: 1,
             recorded_seq: Seq(0),
         }
+    }
+
+    #[test]
+    fn proxy_lookup_rechecks_events_committed_between_polls() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let (dir, connection, _) = worker_store();
+        connection.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+             INSERT INTO judgment_proxy_events(event_id,peer_addr,refusal,opened_unix_ms,closed_unix_ms,recorded_seq)
+             SELECT 'other-' || i,'127.0.0.1:9999','peer_unresolved',1,2,i FROM n",
+        ).unwrap();
+        let mut call = super::empty_call_record(&provider_record(1_000), "pending", 1, 5000);
+        call.local_addr = Some("127.0.0.1:43210".into());
+        call.outcome = JudgmentCallOutcomeKind::Answer;
+        let writer = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            thala_store::write::record_judgment_proxy_event(&writer, &r103_proxy_event(5000))
+                .unwrap()
+        });
+        // 等到第一輪掃描已取得讀取交易才寫入，避免時間差左右測試結果。
+        let mut once = Some(ready);
+        connection.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Pragma {
+                    pragma_name: "data_version",
+                    ..
+                }
+            ) {
+                if let Some(tx) = once.take() {
+                    tx.send(()).unwrap();
+                }
+            }
+            Authorization::Allow
+        }));
+        let result = super::matching_proxy_event(&connection, &call);
+        let written = handle.join().unwrap();
+        assert_eq!(result, Ok(Some((written.event_id, None))));
+    }
+
+    #[test]
+    fn proxy_lookup_preserves_window_ambiguity_and_late_errors() {
+        let (_dir, connection, _) = worker_store();
+        let mut call = super::empty_call_record(&provider_record(1_000), "pending", 1, 5_000);
+        call.local_addr = Some("127.0.0.1:43210".into());
+        call.finished_unix_ms = 4_000;
+        let record = |now| {
+            thala_store::write::record_judgment_proxy_event(&connection, &r103_proxy_event(now))
+                .unwrap()
+        };
+        record(2_999);
+        record(6_001);
+        assert_eq!(super::matching_proxy_event(&connection, &call), Ok(None));
+        let first = record(3_000);
+        assert_eq!(
+            super::matching_proxy_event(&connection, &call),
+            Ok(Some((first.event_id, None)))
+        );
+        record(6_000);
+        assert_eq!(super::matching_proxy_event(&connection, &call), Ok(None));
+        connection.execute(
+            "INSERT INTO judgment_proxy_events(event_id,peer_addr,peer_uid,refusal,opened_unix_ms,closed_unix_ms,recorded_seq)
+             VALUES('broken','127.0.0.1:9999',4294967296,'peer_unresolved',1,2,?1)",
+            [i64::MAX],
+        ).unwrap();
+        assert!(thala_store::facts::load_judgment_proxy_events(&connection).is_err());
+        assert_eq!(super::matching_proxy_event(&connection, &call), Err(()));
     }
 
     #[test]
@@ -4465,5 +4677,265 @@ mod tests {
 
         // The listener has no shutdown hook; detach its test-only serving thread.
         drop(proxy_thread);
+    }
+
+    #[test]
+    fn routed_input_rechecked_after_another_connection_converges() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let (dir, connection, facts) = worker_store();
+        let ids: Vec<_> = (0..36)
+            .map(|i| record_sizing_input(&connection, &facts, i, serde_json::json!({}), None))
+            .collect();
+        let now = now_unix_ms();
+        let record = provider_record(1_000);
+        let fake = Arc::new(FakeJudgmentPort::new(
+            "jev",
+            record.points.clone(),
+            record.qualification.clone(),
+            [],
+        ));
+        let table = provider_table(fake, record.clone());
+        let mut state = WorkerState::default();
+        let mut env = worker_env(now, BTreeSet::new(), scan_context());
+        env.credential_ok = Arc::new(|| false);
+        assert!(worker_tick(&connection, &table, &[], &mut state, &env).is_empty());
+        assert_eq!(
+            state.backoff.last_deferral.get(&ids[0]),
+            Some(&JudgmentCallDeferralReason::CredentialMissing)
+        );
+        state.backoff.clear_deferral(&ids[0]);
+
+        // 在 jev 查完輸入、核對版本之前從另一條連線收斂第一筆，避免靠 sleep 排序。
+        let writer = std::sync::Mutex::new(
+            thala_store::connection::open_path(&dir.path().join("state.db")).unwrap(),
+        );
+        let call = super::terminal_call(
+            &record,
+            &ids[0],
+            JudgmentCallOutcomeKind::Unavailable,
+            1,
+            now,
+        );
+        let result = super::unavailable_result(&ids[0], &record, now / 1_000);
+        let mut reads = 0;
+        connection.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Pragma {
+                pragma_name: "data_version",
+                ..
+            } = ctx.action
+            {
+                reads += 1;
+                if reads == 2 {
+                    thala_store::write::record_judgment_shadow_result(
+                        &writer.lock().unwrap(),
+                        &call,
+                        &result,
+                    )
+                    .unwrap();
+                }
+            }
+            Authorization::Allow
+        }));
+        assert!(worker_tick(&connection, &table, &[], &mut state, &env).is_empty());
+        connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(store_count(&connection, "judgment_shadow_results"), 1);
+        assert_eq!(
+            state.backoff.last_deferral,
+            BTreeMap::from([(
+                ids[1].clone(),
+                JudgmentCallDeferralReason::CredentialMissing
+            )])
+        );
+    }
+
+    #[test]
+    fn first_attempt_rechecks_calls_after_another_connection_writes() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let (dir, connection, facts) = worker_store();
+        let id = record_sizing_input(&connection, &facts, 0, serde_json::json!({}), None);
+        let record = provider_record(1_000);
+        let lookup = |version| super::calls_for_input(&connection, &id, "jev", version).unwrap();
+        let version = super::input_version(&connection).unwrap();
+        assert!(lookup(Some(version)).is_empty());
+
+        // 查詢沒有紀錄之後、重新核對版本之前，另一條連線寫入第一次呼叫。
+        let writer = std::sync::Mutex::new(
+            thala_store::connection::open_path(&dir.path().join("state.db")).unwrap(),
+        );
+        let mut call = Some(super::terminal_call(
+            &record,
+            &id,
+            JudgmentCallOutcomeKind::Unavailable,
+            1,
+            now_unix_ms(),
+        ));
+        connection.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Pragma {
+                pragma_name: "data_version",
+                ..
+            } = ctx.action
+            {
+                thala_store::write::record_judgment_provider_call(
+                    &writer.lock().unwrap(),
+                    &call.take().unwrap(),
+                )
+                .unwrap();
+            }
+            Authorization::Allow
+        }));
+        let calls = lookup(Some(version));
+        connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].attempt, 1);
+        assert_eq!(lookup(super::input_version(&connection)), calls);
+        assert_eq!(lookup(None), calls);
+    }
+
+    #[test]
+    fn unrouted_version_tracks_the_open_snapshot_and_other_commits() {
+        let (dir, connection, facts) = worker_store();
+        let writer = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+        record_sizing_input(&connection, &facts, 0, serde_json::json!({}), None);
+        assert_eq!(super::initial_version(&connection), None);
+        let mut version = None;
+        thala_store::facts::visit_unconverged_shadow_inputs(
+            &connection,
+            super::UNROUTED_PROVIDER_ID,
+            u32::MAX,
+            &mut |_| {
+                assert_eq!(version, None);
+                let first = super::initial_version(&connection).expect("第一輪持有唯讀交易");
+                record_sizing_input(&writer, &facts, 1, serde_json::json!({}), None);
+                version = Some(first);
+                assert_eq!(super::input_version(&connection), version);
+            },
+        )
+        .unwrap();
+        assert!(version.is_some());
+        assert_ne!(super::input_version(&connection), version);
+        assert_eq!(store_count(&connection, "judgment_shadow_inputs"), 2);
+    }
+
+    #[test]
+    fn unrouted_version_rejects_ambiguous_reads() {
+        let (_dir, connection, facts) = worker_store();
+        record_sizing_input(&connection, &facts, 0, serde_json::json!({}), None);
+        let check = || {
+            let mut result = None;
+            thala_store::facts::visit_unconverged_shadow_inputs(
+                &connection,
+                super::UNROUTED_PROVIDER_ID,
+                u32::MAX,
+                &mut |_| result = Some(super::initial_version(&connection)),
+            )
+            .unwrap();
+            result.expect("已檢查第一筆輸入")
+        };
+        assert!(check().is_some());
+        connection
+            .execute_batch("PRAGMA read_uncommitted=ON")
+            .unwrap();
+        assert!(check().is_none());
+        connection
+            .execute_batch("PRAGMA read_uncommitted=OFF; ATTACH ':memory:' AS other")
+            .unwrap();
+        assert!(check().is_none());
+        connection
+            .execute_batch("DETACH other; CREATE TEMP TABLE local_copy(value)")
+            .unwrap();
+        assert!(check().is_none());
+    }
+
+    #[test]
+    fn unordered_expiry_and_dispatch_keep_sequence_and_id_order() {
+        for count in [4, 36] {
+            let (_dir, connection, facts) = worker_store();
+            let first = record_sizing_input(&connection, &facts, 0, serde_json::json!({}), None);
+            for index in 1..count {
+                record_sizing_input(&connection, &facts, index, serde_json::json!({}), None);
+            }
+            // 最後插入的兩筆有相同序號，排序時應先取較小的識別碼。
+            for (id, byte) in [("a", "0"), ("b", "1")] {
+                connection.execute(
+                    "INSERT INTO judgment_shadow_inputs(shadow_id, claim_id, point, request_json,
+                         request_digest, actual_json, feature_schema_revision, recorded_unix, recorded_seq)
+                     SELECT ?1, claim_id, point, request_json, ?2, actual_json,
+                         feature_schema_revision, recorded_unix, recorded_seq
+                     FROM judgment_shadow_inputs WHERE shadow_id = ?3",
+                    rusqlite::params![id, byte.repeat(64), &first],
+                ).unwrap();
+            }
+            connection
+                .pragma_update(None, "reverse_unordered_selects", true)
+                .unwrap();
+            let expected = thala_store::facts::load_shadow_inputs(&connection).unwrap();
+            assert_eq!(expected[0].id, "a");
+            let record = provider_record(1_000);
+            let fake = Arc::new(FakeJudgmentPort::new(
+                "jev",
+                record.points.clone(),
+                record.qualification.clone(),
+                [FakeJudgmentBehaviorKind::Outcome(
+                    JudgmentCallOutcomeKind::Unavailable,
+                )],
+            ));
+            let table = provider_table(fake, record);
+            let now = now_unix_ms();
+            let mut state = WorkerState::default();
+            let env = worker_env(now, BTreeSet::new(), scan_context());
+            assert!(worker_tick(&connection, &table, &[], &mut state, &env).is_empty());
+            let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].shadow, "a");
+            let env = worker_env(now + 20_000_000, BTreeSet::new(), scan_context());
+            assert!(worker_tick(&connection, &empty_table(), &[], &mut state, &env).is_empty());
+            let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+            assert_eq!(calls.len(), expected.len());
+            for (call, input) in calls.iter().zip(expected) {
+                assert_eq!(call.shadow, input.id);
+            }
+        }
+    }
+
+    #[test]
+    fn unrouted_expiry_preserves_other_results_in_large_batches() {
+        let (_dir, connection, facts) = worker_store();
+        let record = provider_record(1_000);
+        let now = now_unix_ms();
+        let mut expected = Vec::new();
+        for index in 0..36 {
+            let id = record_sizing_input(&connection, &facts, index, serde_json::json!({}), None);
+            if index % 9 == 0 {
+                expected.push(id);
+            } else {
+                let call = super::terminal_call(
+                    &record,
+                    &id,
+                    JudgmentCallOutcomeKind::Unavailable,
+                    1,
+                    now,
+                );
+                let result = super::unavailable_result(&id, &record, now / 1_000);
+                thala_store::write::record_judgment_shadow_result(&connection, &call, &result)
+                    .unwrap();
+            }
+        }
+        let mut state = WorkerState::default();
+        let env = worker_env(now + 20_000_000, BTreeSet::new(), scan_context());
+        for _ in 0..2 {
+            assert!(worker_tick(&connection, &empty_table(), &[], &mut state, &env).is_empty());
+        }
+        let calls = thala_store::facts::load_judgment_provider_calls(&connection).unwrap();
+        assert_eq!(calls.len(), 36);
+        let expired = calls
+            .iter()
+            .filter(|c| c.provider_id == super::UNROUTED_PROVIDER_ID)
+            .map(|c| {
+                assert_eq!(c.outcome, JudgmentCallOutcomeKind::Expired);
+                assert_eq!(c.deferral, Some(JudgmentCallDeferralReason::Disabled));
+                c.shadow.clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(expired, expected);
     }
 }

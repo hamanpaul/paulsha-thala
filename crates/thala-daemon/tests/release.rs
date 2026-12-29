@@ -1,6 +1,21 @@
 //! WP11 fixtures. Ordinary Linux cases run with cargo test; process cases use test-support.
 #[cfg(unix)]
-static RELEASE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct ReleaseTests {
+    fixtures: std::sync::RwLock<()>,
+}
+
+#[cfg(unix)]
+impl ReleaseTests {
+    // monitor 會改動程序共用的維護旗標，這些案例仍獨占整個測試程序。
+    fn lock(&self) -> std::sync::LockResult<std::sync::RwLockWriteGuard<'_, ()>> {
+        self.fixtures.write()
+    }
+}
+
+#[cfg(unix)]
+static RELEASE_TESTS: ReleaseTests = ReleaseTests {
+    fixtures: std::sync::RwLock::new(()),
+};
 #[cfg(all(unix, feature = "test-support"))]
 mod common;
 #[cfg(all(unix, feature = "test-support"))]
@@ -16,7 +31,7 @@ mod lifecycle {
     use thala_store::connection::StoreConnectionReceipt;
 
     struct Fixture {
-        _serial: std::sync::MutexGuard<'static, ()>,
+        _guard: std::sync::RwLockReadGuard<'static, ()>,
         root: tempfile::TempDir,
         config: DaemonConfig,
         path: PathBuf,
@@ -41,8 +56,10 @@ mod lifecycle {
     }
     impl Fixture {
         fn new() -> Self {
-            let serial = super::RELEASE_TESTS
-                .lock()
+            // 每份資料庫、目錄和 Core 都屬於單一案例，可同時使用不同的資料庫。
+            let guard = super::RELEASE_TESTS
+                .fixtures
+                .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let root = tempfile::tempdir().unwrap();
             let r = root.path().to_str().unwrap();
@@ -61,7 +78,7 @@ mod lifecycle {
             let path = root.path().join("daemon.json");
             fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
             Self {
-                _serial: serial,
+                _guard: guard,
                 root,
                 config,
                 path,
@@ -211,7 +228,38 @@ mod lifecycle {
         }
     }
     #[test]
+    fn separate_release_databases_can_be_prepared_together() {
+        // 單獨啟動這個測試，排除同一測試程式中的 monitor 獨占期間。
+        if crate::common::isolated_release_probe() {
+            return;
+        }
+        let first = Fixture::new();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let second = Fixture::new();
+            sender.send(second.config.paths.state_db.clone()).unwrap();
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(10));
+        assert!(matches!(
+            super::RELEASE_TESTS.fixtures.try_write(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        let first_db = first.config.paths.state_db.clone();
+        drop(first);
+        other.join().unwrap();
+        assert_ne!(result.expect("獨立的 release 資料庫應能同時準備"), first_db);
+        let _exclusive = super::RELEASE_TESTS.lock().unwrap();
+        assert!(matches!(
+            super::RELEASE_TESTS.fixtures.try_read(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+    }
+
+    #[test]
     fn s17c_9_lifecycle_install_recovers_from_transient_etxtbsy() {
+        if crate::common::isolated_release_probe() {
+            return;
+        }
         let f = Fixture::new();
         let mut attempts = 0;
         let manifest = f.install_with_probe("healthy5", |binary| {

@@ -94,6 +94,15 @@ pub enum ComparisonSchedule {
     SingleElimination,
 }
 
+impl ComparisonSchedule {
+    pub(crate) fn required_comparisons(self, count: usize) -> usize {
+        match self {
+            Self::RoundRobin => count.saturating_mul(count.saturating_sub(1)) / 2,
+            Self::SingleElimination => count.saturating_sub(1),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum KindParams {
@@ -177,7 +186,7 @@ impl Workflow {
                 _ => {}
             }
         }
-        if let Some(cycle) = find_cycle(&graph) {
+        if let Some(cycle) = find_cycle(graph) {
             errors.push(WorkflowError::CycleInChaining(
                 cycle.into_iter().map(str::to_owned).collect(),
             ));
@@ -264,18 +273,24 @@ fn first_duplicate<'a>(mut values: impl Iterator<Item = &'a str>) -> Option<&'a 
     values.find(|value| !seen.insert(*value))
 }
 
-fn find_cycle<'a>(graph: &BTreeMap<&'a str, &'a str>) -> Option<Vec<&'a str>> {
-    for start in graph.keys().copied() {
-        let mut path = Vec::new();
-        let mut current = start;
-        while let Some(next) = graph.get(current).copied() {
-            if let Some(pos) = path.iter().position(|node| *node == current) {
-                let mut cycle = path[pos..].to_vec();
-                cycle.push(current);
-                return Some(cycle);
-            }
+fn find_cycle<'a>(mut graph: BTreeMap<&'a str, &'a str>) -> Option<Vec<&'a str>> {
+    // 每個名稱只有一條出邊。從最小的剩餘名稱出發，已走過且沒有環的路徑可直接略過。
+    let mut path = Vec::new();
+    while let Some((start, mut current)) = graph.pop_first() {
+        if graph.is_empty() {
+            return (start == current).then(|| vec![start, current]);
+        }
+        path.clear();
+        path.push(start);
+        while let Some(next) = graph.remove(current) {
             path.push(current);
             current = next;
+        }
+        // 走到這次的路徑內才構成環，保留首次重複的名稱作為首尾。
+        if let Some(pos) = path.iter().position(|node| *node == current) {
+            path.drain(..pos);
+            path.push(current);
+            return Some(path);
         }
     }
     None
@@ -582,6 +597,51 @@ mod tests {
             .validate()
             .unwrap_err()
             .contains(&WorkflowError::SelectorNotProducer));
+    }
+
+    #[test]
+    fn workflow_cycle_starts_at_first_repeat_of_first_path_in_name_order() {
+        let mut value = test_satisfy_until_done();
+        value.bindings.clear();
+        let mut set_edges = |edges: &[(&str, &str)]| {
+            value.producers = edges
+                .iter()
+                .map(|&(from, to)| ProducerRole {
+                    name: from.into(),
+                    persona: Persona::Builder,
+                    input: if to.is_empty() {
+                        ProducerInput::Spec
+                    } else {
+                        ProducerInput::CandidateOf(to.into())
+                    },
+                    output: ProducerOutput::Candidate,
+                })
+                .collect();
+            value.validate()
+        };
+        use WorkflowError::{CycleInChaining, ProducerNameDuplicate, UnknownProducerRef};
+        let cycle =
+            |names: &[&str]| CycleInChaining(names.iter().map(|name| (*name).into()).collect());
+        assert_eq!(
+            set_edges(&[("b", "z"), ("z", ""), ("a", "b"), ("c", "b")]),
+            Ok(())
+        );
+        // 最早的起點 a 通到 z、y。即使 b 自己成環，仍須先報 z、y、z。
+        assert_eq!(
+            set_edges(&[("b", "b"), ("y", "z"), ("z", "y"), ("a", "z")]),
+            Err(vec![cycle(&["z", "y", "z"])])
+        );
+        assert_eq!(
+            set_edges(&[("a", "c"), ("b", "c"), ("c", "missing"), ("d", "d")]),
+            Err(vec![
+                cycle(&["d", "d"]),
+                UnknownProducerRef("missing".into())
+            ])
+        );
+        assert_eq!(
+            set_edges(&[("a", "a"), ("a", "b"), ("b", "b")]),
+            Err(vec![cycle(&["b", "b"]), ProducerNameDuplicate("a".into())])
+        );
     }
 
     #[test]

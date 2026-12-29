@@ -1,0 +1,19 @@
+id: docker-images
+name: 容器內的 16 項契約與七個正式檔案的 SHA-256 一致性
+tools:
+- docker
+- bash
+- cargo
+steps:
+- id: run
+  command:
+  - docker
+  - images
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 16
+    ignored: 0
+    failed: 0

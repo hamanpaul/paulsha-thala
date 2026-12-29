@@ -1,0 +1,15 @@
+id: test-build-identity
+name: 建置來源樹與三種無效版本的負向測試
+tools:
+- python3
+- bash
+steps:
+- id: run
+  command:
+  - source-tree
+  timeout: 1800
+pass_criteria:
+- step: run
+  equals:
+    controls: 1
+    caught: 3

@@ -1,0 +1,15 @@
+id: compare-monitor-input
+name: 以 32 組實際連線比對分段、空白、EOF、錯誤和後續請求
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - monitor-input
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    requests: 32
+    identical: true

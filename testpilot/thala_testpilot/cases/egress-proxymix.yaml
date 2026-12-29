@@ -1,0 +1,22 @@
+id: egress-proxymix
+name: 外連判定與紀錄比對，代理與直連混合
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - distribution
+  - proxymix
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 3
+    input_sha256: 6efb4890b3b0cb404e40eef6d028fcc2f553e079476865ddaa42ef75d08db0b3
+    stdout_sha256: c8fb59b1ebe88ee8ba149ee986f858cedddf659fd47edc99447172fd37cb73ab
+    stderr_sha256: f85e10d15bcae12823fcb28250a169daa2d265d9c1bf7cfa5b7a2fc8a9630a51
+    verdicts: 1537
+    verdict_sha256: b5ec05ec13dd7d58dbd7a05794d44461138041fd4109736ce4856f7512c4cc6e
+  at_least:
+    elapsed_ns: 1
+    peak_rss_kib: 1

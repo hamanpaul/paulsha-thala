@@ -1,0 +1,16 @@
+id: measure-doctor
+name: doctor 讀取 1,500 個 job 的隔離探針
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - measure
+  - doctor
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    lines: 3
+    sha256: fb09c4066592a18a482d356a210000690fcf6e2c74851b2f9a600f7827a27b4c

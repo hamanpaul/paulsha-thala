@@ -1,0 +1,15 @@
+id: docker-wp14b
+name: WP14b 正式映像、身分與隔離
+tools:
+- docker
+- bash
+steps:
+- id: run
+  command:
+  - docker
+  - wp14b
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0

@@ -1,0 +1,18 @@
+id: compare-prior-jobs
+name: 比對歷史 job 與未保留的 candidate 決定對下一步的影響
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - prior_jobs
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 2048
+    workloads: 10
+    samples: 80

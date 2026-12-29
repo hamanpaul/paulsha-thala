@@ -170,9 +170,7 @@ pub(crate) fn outbound_secret_scan(
         return Err(JudgmentPayloadRefusalReason::SecretScanHit);
     }
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
-        let mut strings = Vec::new();
-        collect_strings(&value, &mut strings);
-        if strings.iter().any(|text| string_hit(text, ctx)) {
+        if value_hit(&value, ctx) {
             return Err(JudgmentPayloadRefusalReason::SecretScanHit);
         }
     } else if byte_has_absolute_path_fragment(body) {
@@ -245,20 +243,15 @@ fn push_file(path: &Path, secrets: &mut Vec<Vec<u8>>, skipped: &mut usize) {
     }
 }
 
-fn collect_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+// 逐個檢查解碼後的值，保留物件鍵由匯出端另行掃描的規則。
+fn value_hit(value: &serde_json::Value, ctx: &SecretScanContext) -> bool {
     match value {
-        serde_json::Value::String(text) => out.push(text.clone()),
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_strings(item, out);
-            }
+        serde_json::Value::String(text) => string_hit(text, ctx),
+        serde_json::Value::Array(items) => items.iter().any(|item| value_hit(item, ctx)),
+        serde_json::Value::Object(map) => map.values().any(|item| value_hit(item, ctx)),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            false
         }
-        serde_json::Value::Object(map) => {
-            for item in map.values() {
-                collect_strings(item, out);
-            }
-        }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
 }
 
@@ -276,13 +269,19 @@ fn listed_hit(haystack: &[u8], ctx: &SecretScanContext) -> bool {
 }
 
 fn token_prefix_hit(haystack: &[u8], prefix: &[u8]) -> bool {
-    !prefix.is_empty()
-        && haystack
-            .windows(prefix.len())
-            .enumerate()
-            .any(|(index, window)| {
-                window == prefix && (index == 0 || !is_ascii_word_byte(haystack[index - 1]))
-            })
+    if prefix.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(offset) = memchr::memmem::find(&haystack[start..], prefix) {
+        let index = start + offset;
+        if index == 0 || !is_ascii_word_byte(haystack[index - 1]) {
+            return true;
+        }
+        // 從下一個位元組繼續，才不會遺漏重疊的起點。
+        start = index + 1;
+    }
+    false
 }
 
 fn is_ascii_word_byte(byte: u8) -> bool {
@@ -295,14 +294,11 @@ fn string_hit(text: &str, ctx: &SecretScanContext) -> bool {
 
 /// 以 `/` 起首且其後還有另一個 `/` 的片段。位元組層等同出現至少兩個 `/`。
 fn byte_has_absolute_path_fragment(bytes: &[u8]) -> bool {
-    bytes.iter().filter(|byte| **byte == b'/').nth(1).is_some()
+    memchr::memchr_iter(b'/', bytes).nth(1).is_some()
 }
 
 fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
+    !needle.is_empty() && memchr::memmem::find(haystack, needle).is_some()
 }
 
 #[cfg(test)]
@@ -540,6 +536,45 @@ mod tests {
             .replace("gemini-4-argon", SENTINEL);
         assert_eq!(
             outbound_secret_scan(patched.as_bytes(), &ctx),
+            Err(JudgmentPayloadRefusalReason::SecretScanHit)
+        );
+    }
+
+    #[test]
+    fn scan_preserves_byte_matches_and_checks_every_boundary() {
+        assert!(!super::token_prefix_hit(b"input", b""));
+        assert!(!super::bytes_contain(b"input", b""));
+        assert!(!super::bytes_contain(b"abc", b"abcd"));
+        assert!(super::bytes_contain(b"a\x00\xff", b"\x00\xff"));
+        assert!(super::token_prefix_hit(b"xa-a-a", b"a-a"));
+        assert!(!super::token_prefix_hit(b"xa-a", b"a-a"));
+        for prefix in super::TOKEN_PREFIXES {
+            for byte in u8::MIN..=u8::MAX {
+                let bytes = [&[byte][..], prefix.as_bytes()].concat();
+                assert_eq!(
+                    super::token_prefix_hit(&bytes, prefix.as_bytes()),
+                    !(byte.is_ascii_alphanumeric() || byte == b'_')
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scan_handles_nested_escaped_strings_without_combining_siblings() {
+        let ctx = context(vec![SENTINEL.as_bytes().to_vec()]);
+        assert_eq!(
+            outbound_secret_scan(
+                br#"{"key":[true,null,1,{"v":"\u002frun\u002fthala"}]}"#,
+                &ctx
+            ),
+            Err(JudgmentPayloadRefusalReason::SecretScanHit)
+        );
+        assert_eq!(
+            outbound_secret_scan(br#"{"a":[{"b":"one/two"},"three/four"]}"#, &ctx),
+            Ok(())
+        );
+        assert_eq!(
+            outbound_secret_scan(b"\xff/one/two", &ctx),
             Err(JudgmentPayloadRefusalReason::SecretScanHit)
         );
     }

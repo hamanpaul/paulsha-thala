@@ -1,0 +1,16 @@
+id: compare-trial-cli
+name: 核對試跑命令的說明、全域設定、無效選項、耗時與峰值 RSS
+tools:
+- cargo
+- cc
+steps:
+- id: run
+  command:
+  - startup
+  - trial
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    samples: 1512
+    workloads: 108

@@ -41,7 +41,7 @@ fn seeded_facts() -> (
     thala_store::connection::Connection,
     thala_domain::facts::ClaimFacts,
 ) {
-    let connection = open_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::scenario_a()).unwrap();
     (connection, facts)
 }
@@ -538,6 +538,41 @@ fn adopt_plan_rejects_unpinned_ship_gate() {
     assert!(
         matches!(error, StoreError::InvalidData(message) if message.contains("ShipGateNotPinned"))
     );
+    assert_plan_revision_remains_unadopted(&connection, plan);
+}
+
+#[test]
+fn plan_adoption_checks_gate_digest_encoding_before_sequence() {
+    let (connection, facts) = seeded_facts();
+    let plan = facts.plan.as_ref().unwrap();
+    let decision = plan_adoption_decision(&facts.claim.id, plan, "plan-gate-errors", None, 1_000);
+    thala_store::write::insert_decision(&connection, &decision).unwrap();
+    let adopt = || {
+        thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &decision.id, &|_| {
+            false
+        })
+    };
+    connection
+        .execute_batch(
+            "CREATE TEMP TABLE gates AS SELECT * FROM main.gates;
+         UPDATE gates SET created_seq = -1, content_digest = 'bad';",
+        )
+        .unwrap();
+    assert!(matches!(adopt(), Err(StoreError::Json(_))));
+    connection
+        .execute_batch(
+            "UPDATE gates SET content_digest = (SELECT content_digest FROM main.gates LIMIT 1)",
+        )
+        .unwrap();
+    assert!(matches!(
+        adopt(),
+        Err(StoreError::InvalidData(message)) if message == "gate created_seq 為負值"
+    ));
+    connection.execute_batch("DROP TABLE temp.gates").unwrap();
+    assert!(matches!(
+        adopt(),
+        Err(StoreError::InvalidData(message)) if message.contains("GateSourceNotOnTarget")
+    ));
     assert_plan_revision_remains_unadopted(&connection, plan);
 }
 
@@ -1150,6 +1185,142 @@ fn claim_ready_seq_allocated_by_store() {
     assert_eq!(ready_seq, next_before);
     assert_ne!(ready_seq, 1, "caller-provided sequence is ignored");
     assert_eq!(next_after, next_before + 1);
+}
+
+#[test]
+fn job_results_keep_sequence_order_and_late_errors_across_temp_tables() {
+    use thala_store::facts::{load_job_results, visit_job_results};
+
+    let (db, facts) = seeded_facts();
+    let mut evidence = facts.evidence[0].clone();
+    for suffix in ["z", "a", "b"] {
+        insert_origin_result(
+            &db,
+            &facts,
+            &mut evidence,
+            suffix,
+            JobOutcome::Completed {
+                payload: serde_json::json!(suffix),
+            },
+            Some(0),
+        );
+    }
+    let original = load_job_results(&db, &facts.claim.id).unwrap();
+    db.execute_batch(
+        "CREATE TEMP TABLE job_results AS SELECT * FROM main.job_results
+         WHERE job_id IN ('evidence-origin-a','evidence-origin-b','evidence-origin-z')
+         ORDER BY job_id DESC;
+         UPDATE job_results SET result_seq = CASE WHEN job_id='evidence-origin-b' THEN 1 ELSE 2 END;"
+    ).unwrap();
+    let mut seen = Vec::new();
+    visit_job_results(&db, &facts.claim.id, &mut |result| seen.push(result)).unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|r| r.binding.job.job.as_ref())
+            .collect::<Vec<_>>(),
+        [
+            "evidence-origin-b",
+            "evidence-origin-a",
+            "evidence-origin-z"
+        ]
+    );
+    db.execute_batch(
+        "UPDATE job_results SET binding_json = '{', terminal_exit = x'ff'
+         WHERE job_id = 'evidence-origin-z';",
+    )
+    .unwrap();
+    let mut prefix = Vec::new();
+    let err =
+        visit_job_results(&db, &facts.claim.id, &mut |result| prefix.push(result)).unwrap_err();
+    assert_eq!(prefix, seen[..2]);
+    assert!(matches!(err,
+        StoreError::Sqlite(rusqlite::Error::InvalidColumnType(6, name, _)) if name == "terminal_exit"
+    ));
+    db.execute_batch("DROP TABLE temp.job_results").unwrap();
+    assert_eq!(load_job_results(&db, &facts.claim.id).unwrap(), original);
+}
+
+#[test]
+fn evidence_checks_all_result_bindings_before_unrelated_acceptance() {
+    let (connection, facts) = seeded_facts();
+    let mut evidence = facts.evidence[0].clone();
+    evidence.id = EvidenceId::from("evidence-check-order");
+    let completed = JobOutcome::Completed {
+        payload: serde_json::Value::Null,
+    };
+    let mut other = evidence.clone();
+    insert_origin_result(
+        &connection,
+        &facts,
+        &mut other,
+        "a-other",
+        completed.clone(),
+        Some(0),
+    );
+    insert_origin_result(
+        &connection,
+        &facts,
+        &mut evidence,
+        "z-origin",
+        completed,
+        Some(0),
+    );
+    thala_store::write::insert_evidence(&connection, &evidence).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TEMP TABLE job_results AS SELECT * FROM main.job_results;
+             UPDATE job_results SET acceptance = 'history_only', mismatch_json = '{'
+             WHERE job_id = 'evidence-origin-a-other';
+             UPDATE job_results SET outcome = 'bad' WHERE job_id = 'evidence-origin-z-origin';",
+        )
+        .unwrap();
+    let accept = || thala_store::write::accept_evidence(&connection, &evidence.id);
+    assert!(matches!(
+        accept(),
+        Err(StoreError::InvalidData(message)) if message == "未知 job result outcome：bad"
+    ));
+    connection
+        .execute_batch("UPDATE job_results SET outcome = 'completed' WHERE outcome = 'bad'")
+        .unwrap();
+    assert!(matches!(accept(), Err(StoreError::Json(_))));
+    connection
+        .execute_batch("DROP TABLE temp.job_results")
+        .unwrap();
+    accept().unwrap();
+}
+
+#[test]
+fn evidence_acceptance_uses_binding_key_even_when_the_result_row_disagrees() {
+    let (connection, facts) = seeded_facts();
+    let mut evidence = facts.evidence[0].clone();
+    evidence.id = EvidenceId::from("evidence-key");
+    insert_origin_result(
+        &connection,
+        &facts,
+        &mut evidence,
+        "key",
+        JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        },
+        Some(0),
+    );
+    thala_store::write::insert_evidence(&connection, &evidence).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TEMP TABLE job_results AS SELECT * FROM main.job_results;
+         UPDATE job_results SET binding_json=replace(binding_json,'evidence-origin-key','absent')
+         WHERE job_id='evidence-origin-key';",
+        )
+        .unwrap();
+    let accept = || thala_store::write::accept_evidence(&connection, &evidence.id);
+    assert!(matches!(
+        accept(),
+        Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    ));
+    connection
+        .execute_batch("DROP TABLE temp.job_results")
+        .unwrap();
+    accept().unwrap();
 }
 
 #[test]
@@ -3588,7 +3759,7 @@ fn derived_approval_fixture() -> (
     thala_domain::facts::ClaimFacts,
     DecisionKind,
 ) {
-    let connection = open_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     let mut facts = ClaimFactsBuilder::scenario_a();
     facts.observed_seq = Seq(200);
     let source = facts.candidates[0].clone();

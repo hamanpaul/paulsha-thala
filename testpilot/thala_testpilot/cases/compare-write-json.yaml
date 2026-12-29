@@ -1,0 +1,17 @@
+id: compare-write-json
+name: 比對分開及合併產生標準 JSON 與摘要的結果和 CPU 時間
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - write-json
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 3
+    workloads: 3
+    samples: 60

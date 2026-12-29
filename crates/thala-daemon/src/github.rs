@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thala_domain::forge::{
     ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason, ForgeRefreshVerdict, ForgeResponseKind,
@@ -177,73 +177,23 @@ impl GhCli {
             .stderr
             .take()
             .ok_or_else(|| ForgeError::Spawn("gh stderr pipe unavailable".into()))?;
-        let stdout_reader = thread::spawn(move || read_pipe(stdout));
-        let stderr_reader = thread::spawn(move || read_pipe(stderr));
-        let deadline = Instant::now() + self.timeout;
-        let mut child_status = None;
-        let (stdout_bytes, stderr_bytes) = loop {
-            if child_status.is_none() {
-                if let Some(status) = child
-                    .try_wait()
-                    .map_err(|error| ForgeError::Spawn(error.to_string()))?
-                {
-                    child_status = Some(status);
-                }
-            }
-
-            if child_status.is_some() && stdout_reader.is_finished() && stderr_reader.is_finished()
-            {
-                let stdout = join_pipe(stdout_reader)?;
-                let stderr = join_pipe(stderr_reader)?;
-                break (stdout, stderr);
-            }
-
-            if Instant::now() >= deadline {
-                if child_status.is_none() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                reap_descendants(&child);
-                drop(stdout_reader);
-                drop(stderr_reader);
-                return Err(ForgeError::Timeout);
-            }
-
-            thread::sleep(Duration::from_millis(10));
-        };
+        let (pending, done) = std::sync::mpsc::channel();
+        let stdout_reader =
+            crate::platform::pipe_reader(pending.clone(), move || read_pipe(stdout));
+        let stderr_reader = crate::platform::pipe_reader(pending, move || read_pipe(stderr));
+        let status = crate::platform::wait_for_output(
+            &mut child,
+            self.timeout,
+            Duration::from_millis(10),
+            done,
+        )
+        .map_err(|error| ForgeError::Spawn(error.to_string()))?
+        .ok_or(ForgeError::Timeout)?;
         Ok(std::process::Output {
-            status: child_status.expect("child status must be set"),
-            stdout: stdout_bytes,
-            stderr: stderr_bytes,
+            status,
+            stdout: join_pipe(stdout_reader)?,
+            stderr: join_pipe(stderr_reader)?,
         })
-    }
-}
-
-fn reap_descendants(child: &std::process::Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-s", "KILL", "--", &format!("-{pid}")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .or_else(|_| {
-                std::process::Command::new("kill")
-                    .args(["-s", "KILL", "--", &format!("-{pid}")])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-            });
-    }
-    #[cfg(windows)]
-    {
-        let pid = child.id();
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
     }
 }
 
@@ -507,14 +457,24 @@ where
             break;
         }
         let request_now = now_unix();
-        match thala_store::write::reserve_forge_api_request(
+        let verdict = thala_store::write::reserve_forge_api_request(
             connection,
             request_now,
             access.hourly_request_limit,
             FORGE_WINDOW_SECS,
         )
-        .map_err(store_error)?
-        {
+        .map_err(store_error)?;
+        #[cfg(feature = "test-support")]
+        if let ForgeRefreshVerdict::Deferred { until_unix } = verdict {
+            // 回報實際核對的時刻與資料庫期限，讓測試等到這一輪判斷完成。
+            if let Some(clock) = TEST_FORGE_CLOCK.get() {
+                fs::write(
+                    clock.with_extension("deferred"),
+                    format!("{request_now} {until_unix}"),
+                )?;
+            }
+        }
+        match verdict {
             ForgeRefreshVerdict::Allowed => {
                 let first = service_request(
                     connection,
@@ -1002,7 +962,25 @@ fn store_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
 
+#[cfg(feature = "test-support")]
+static TEST_FORGE_CLOCK: OnceLock<PathBuf> = OnceLock::new();
+
+/// 由測試 daemon 在啟動 worker 前設定一次，僅影響這個程序的 GitHub 時間。
+#[cfg(feature = "test-support")]
+pub fn set_test_forge_clock(path: PathBuf) {
+    TEST_FORGE_CLOCK
+        .set(path)
+        .expect("GitHub 測試時鐘只能設定一次");
+}
+
 fn unix_now() -> u64 {
+    #[cfg(feature = "test-support")]
+    if let Some(clock) = TEST_FORGE_CLOCK.get() {
+        return fs::read_to_string(clock)
+            .expect("讀取測試用的 GitHub 時鐘")
+            .parse()
+            .expect("GitHub 時鐘必須是 Unix 秒數");
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
@@ -1496,10 +1474,7 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "test-support"))]
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/common/isolated.rs"
-    ));
+    use crate::isolated::run_isolated;
 
     #[cfg(unix)]
     static TEST_BACKGROUND_WORKER: Mutex<()> = Mutex::new(());
@@ -1924,7 +1899,7 @@ mod tests {
     fn m5_thr5_throttle_write_failure_does_not_stop_the_same_pass() {
         // 限流事件是第二筆交易（審查 #4，編排者追認位置）：它寫入失敗只記 log，不得讓
         // service_pending 回 Err，也不得讓同輪後面排隊的請求被丟下。
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         connection
             .execute_batch(
                 "CREATE TRIGGER fixture_throttle_write_fails BEFORE INSERT ON provider_throttle_events
@@ -2640,7 +2615,7 @@ mod tests {
 
     #[test]
     fn forge_doctor_from_store_needs_no_token_and_only_reports_pending_budget() {
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let access = access(1);
         assert_eq!(
             thala_store::write::reserve_forge_api_request(&connection, 10, 1, 3_600).unwrap(),
@@ -3504,7 +3479,7 @@ mod tests {
             "permission 403 with quota left is not a throttle"
         );
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         request(&connection, "provider:github");
         let port = ScriptedForgePort::new([not_exhausted(), not_exhausted()]);
         service_pending(&connection, &access(5), 1_000, &port).unwrap();
@@ -3538,7 +3513,7 @@ mod tests {
         // 反例：同樣的權限訊息，但 x-ratelimit-remaining 為 0，判定為限流並記一筆事件。
         let exhausted = permission_403("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 4000\r\n");
         assert!(exhausted.rate_limited);
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         request(&connection, "provider:github");
         let port = ScriptedForgePort::new([exhausted]);
         service_pending(&connection, &access(5), 1_000, &port).unwrap();
@@ -3580,7 +3555,7 @@ mod tests {
         };
         use thala_domain::measurement::{CohortItemKey, TAXONOMY_REVISION};
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let intervention = thala_store::write::record_intervention(
             &connection,
             &InterventionRecord {
@@ -3913,7 +3888,7 @@ mod tests {
         use thala_domain::intervention::FollowUpFetchKind;
         use thala_domain::measurement::CohortItemKey;
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         ghr8_seed_provider_snapshot(&connection);
         let marker = thala_domain::intervention::follow_up_issue_marker(&ghr8_register_follow_up(
             &connection,
@@ -4030,7 +4005,7 @@ mod tests {
             ),
         ];
         for (label, response, issue, fetch, outcome) in cases {
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             ghr8_register_follow_up(&connection);
             let port = ScriptedForgePort::new([ForgeFetchRecord {
                 response,
@@ -4099,7 +4074,7 @@ mod tests {
         ];
         for response in cases {
             let label = format!("{response:?}");
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             ghr8_register_follow_up(&connection);
             let port = ScriptedForgePort::new([ForgeFetchRecord {
                 response: response.clone(),
@@ -4156,7 +4131,7 @@ mod tests {
         use thala_domain::intervention::FollowUpFetchKind;
         use thala_domain::measurement::CohortItemKey;
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let marker = thala_domain::intervention::follow_up_issue_marker(&ghr8_register_follow_up(
             &connection,
         ));
@@ -4258,7 +4233,7 @@ mod tests {
 
     /// (4) 未登記 issue：不寫 check、標 served、不再取。
     fn ghr8_unregistered_issue_is_served_without_a_check_or_retry() {
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let key = "issue:example/thala#99";
         request(&connection, key);
         let port = ScriptedForgePort::new([ForgeFetchRecord {
@@ -4294,7 +4269,7 @@ mod tests {
     /// 審查 #8：endpoint_for 拒絕的 issue key 不送請求、標 Malformed 已服務、不重試。
     fn ghr8_invalid_issue_key_is_malformed_without_a_request() {
         for key in ["issue:o#1", "issue:a/b/c#1"] {
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             request(&connection, key);
             let port = ScriptedForgePort::new([]);
             ghr8_service(&connection, &port);
@@ -4330,7 +4305,7 @@ mod tests {
             "issue:o/r",
             "issue:o/r#99999999999999999999",
         ] {
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             request(&connection, key);
             request(&connection, "pr:o/r#7");
             let port = ScriptedForgePort::new([ForgeFetchRecord {
@@ -4369,7 +4344,7 @@ mod tests {
     fn ghr8_replay_of_served_issue_only_updates_the_window() {
         use thala_domain::intervention::FollowUpFetchKind;
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let marker = thala_domain::intervention::follow_up_issue_marker(&ghr8_register_follow_up(
             &connection,
         ));
@@ -4457,7 +4432,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         ghr8_seed_provider_snapshot(&connection);
         ghr8_register_follow_up(&connection);
         let snapshots = ghr8_count(&connection, "SELECT COUNT(*) FROM snapshots");

@@ -1,0 +1,19 @@
+id: compare-harvest-ledger
+name: 比對 收取時的 claim 與 API 帳本、結算錯誤、交易回滾及記憶體
+tools:
+- cargo
+- rustc
+- git
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - harvest_ledger
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 24
+    workloads: 12
+    samples: 96

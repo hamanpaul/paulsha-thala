@@ -451,13 +451,14 @@ fn restore_unit(
 #[cfg(target_os = "linux")]
 pub(super) fn parse_process_stat(stat: &str) -> Result<(char, u64), String> {
     let tail = stat.rsplit_once(')').ok_or("程序 stat 格式錯誤")?.1;
-    let fields: Vec<_> = tail.split_whitespace().collect();
+    let mut fields = tail.split_whitespace();
     let state = fields
-        .first()
+        .next()
         .and_then(|s| s.chars().next())
         .ok_or("缺少程序狀態")?;
+    // 狀態是第 3 欄，跳過第 4 至 21 欄後讀取啟動時間。
     let ticks = fields
-        .get(19)
+        .nth(18)
         .ok_or("缺少程序啟動時間")?
         .parse()
         .map_err(|_| "程序啟動時間錯誤")?;
@@ -539,18 +540,20 @@ impl SystemHostOpsPort {
         }
         Ok(output)
     }
-    fn process_identity(pid: u32) -> Result<Option<(char, u64, u32)>, String> {
+    fn process_identity(
+        dir: &std::path::Path,
+        stat: &mut String,
+    ) -> Result<Option<(char, u64, u32)>, String> {
+        use std::io::Read;
         use std::os::unix::fs::MetadataExt;
-        let dir = std::path::PathBuf::from(format!("/proc/{pid}"));
         let result = (|| -> std::io::Result<_> {
-            Ok((
-                std::fs::read_to_string(dir.join("stat"))?,
-                std::fs::metadata(&dir)?.uid(),
-            ))
+            stat.clear();
+            crate::platform::unix::open_proc(dir.join("stat"))?.read_to_string(stat)?;
+            Ok(std::fs::metadata(dir)?.uid())
         })();
         match result {
-            Ok((stat, uid)) => {
-                let (state, ticks) = parse_process_stat(&stat)?;
+            Ok(uid) => {
+                let (state, ticks) = parse_process_stat(stat)?;
                 Ok(Some((state, ticks, uid)))
             }
             Err(e)
@@ -623,9 +626,13 @@ impl HostOpsPort for SystemHostOpsPort {
         self.systemctl(&["start", "--", unit]).map(|_| ())
     }
     fn processes(&mut self) -> Result<Vec<HostProcessRecord>, String> {
+        use std::io::Read;
         let boot =
             parse_boot_time(&std::fs::read_to_string("/proc/stat").map_err(|e| e.to_string())?)?;
         let hz = rustix::param::clock_ticks_per_second();
+        // procfs 回報的大小常為零。逐次重讀兩側的身分，僅重用暫存空間。
+        let mut stat = String::with_capacity(512);
+        let mut command = Vec::with_capacity(1024);
         let mut records = Vec::new();
         for entry in std::fs::read_dir("/proc").map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
@@ -636,14 +643,18 @@ impl HostOpsPort for SystemHostOpsPort {
             else {
                 continue;
             };
-            let Some((state, ticks, uid)) = Self::process_identity(pid)? else {
+            let dir = entry.path();
+            let Some((state, ticks, uid)) = Self::process_identity(&dir, &mut stat)? else {
                 continue;
             };
             if state == 'Z' {
                 continue;
             }
-            let command = match std::fs::read(entry.path().join("cmdline")) {
-                Ok(v) => v,
+            command.clear();
+            match crate::platform::unix::open_proc(dir.join("cmdline"))
+                .and_then(|mut f| f.read_to_end(&mut command))
+            {
+                Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::NotFound
                         || e.raw_os_error() == Some(libc::ESRCH) =>
@@ -652,7 +663,7 @@ impl HostOpsPort for SystemHostOpsPort {
                 }
                 Err(e) => return Err(e.to_string()),
             };
-            if !matches!(Self::process_identity(pid)?, Some((next_state, next_ticks, next_uid)) if next_state != 'Z' && next_ticks == ticks && next_uid == uid)
+            if !matches!(Self::process_identity(&dir, &mut stat)?, Some((next_state, next_ticks, next_uid)) if next_state != 'Z' && next_ticks == ticks && next_uid == uid)
             {
                 continue;
             }
@@ -668,14 +679,15 @@ impl HostOpsPort for SystemHostOpsPort {
                 started_unix: unix_start_time(boot, ticks, hz)?,
             });
         }
-        self.observed = records
-            .iter()
-            .map(|p| ((p.pid, p.started_ticks), p.uid))
-            .collect();
+        self.observed.clear();
+        self.observed
+            .extend(records.iter().map(|p| ((p.pid, p.started_ticks), p.uid)));
         Ok(records)
     }
     fn stop_process(&mut self, pid: u32, started_ticks: u64) -> Result<(), String> {
-        let Some((state, ticks, uid)) = Self::process_identity(pid)? else {
+        let dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let mut stat = String::with_capacity(512);
+        let Some((state, ticks, uid)) = Self::process_identity(&dir, &mut stat)? else {
             return Ok(());
         };
         let expected = self
@@ -691,7 +703,7 @@ impl HostOpsPort for SystemHostOpsPort {
         crate::platform::unix::kill_release_process(pid).map_err(|e| e.to_string())?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            match Self::process_identity(pid)? {
+            match Self::process_identity(&dir, &mut stat)? {
                 None => return Ok(()),
                 Some((state, ticks, _)) if state == 'Z' || ticks != started_ticks => return Ok(()),
                 _ => {}

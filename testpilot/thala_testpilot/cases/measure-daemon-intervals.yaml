@@ -1,0 +1,19 @@
+id: measure-daemon-intervals
+name: 單執行緒 daemon 函式庫各項測試完成間隔
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - daemon-lib
+  - intervals
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 17
+  at_least:
+    passed: 1862
+    timed: 1862

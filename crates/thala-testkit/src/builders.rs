@@ -1448,7 +1448,8 @@ fn assert_both_paths_inner(
     let json = serde_json::to_string(facts).expect("facts serialize");
     let back: ClaimFacts = serde_json::from_str(&json).expect("facts deserialize");
     assert_eq!(&back, facts, "facts must round-trip through JSON unchanged");
-    let connection = thala_store::connection::open_in_memory().expect("open in-memory store");
+    let connection =
+        thala_store::connection::open_fixture_in_memory().expect("open in-memory store");
     for snapshot in historical_snapshots {
         thala_store::write::insert_snapshot(&connection, snapshot)
             .expect("insert immutable historical snapshot");

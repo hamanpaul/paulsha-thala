@@ -1,0 +1,14 @@
+id: probe-process-scope
+name: 核對 Linux procfs 與測試程序，記錄可見程序數和 CPU 清單
+steps:
+- id: run
+  command:
+  - process-scope
+  timeout: 60
+pass_criteria:
+- step: run
+  equals:
+    same_pid: true
+  at_least:
+    visible_processes: 1
+    cpu_count: 1

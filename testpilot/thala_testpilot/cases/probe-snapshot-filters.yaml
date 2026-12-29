@@ -1,0 +1,16 @@
+id: probe-snapshot-filters
+name: 在暫存副本比較四種隔離條件、觀測順序索引和檔案大小
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - snapshot-filters
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    checks: 80
+    samples: 32

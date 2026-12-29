@@ -193,15 +193,18 @@ fn ops_action_hash(action: &OperatorActionRecord) -> Result<String, serde_json::
     let mut hash = Sha256::new();
     hash.update(action.prev_hash.as_bytes());
     hash.update(b"\n");
-    for character in json.chars() {
-        if character < '\u{7f}' {
-            hash.update([character as u8]);
-        } else {
+    // ASCII 連續區段直接交給同一個 SHA-256，只有 DEL 及非 ASCII 需要逐字轉義。
+    let mut start = 0;
+    for (index, character) in json.char_indices() {
+        if character >= '\u{7f}' {
+            hash.update(&json.as_bytes()[start..index]);
             for unit in character.encode_utf16(&mut [0; 2]) {
                 hash.update(format!("\\u{unit:04x}").as_bytes());
             }
+            start = index + character.len_utf8();
         }
     }
+    hash.update(&json.as_bytes()[start..]);
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -550,16 +553,34 @@ pub fn receipt_verdicts_in_window(
 ) -> ReceiptAuditView {
     let mut outside_window = 0;
     let mut mismatches = Vec::new();
+    let mut index = None;
     for receipt in receipts {
         if window_start_unix.is_some_and(|start| receipt.received_unix < start) {
             outside_window += 1;
             continue;
         }
-        let matched = actions.iter().any(|action| {
-            action.op_id == receipt.op_id
-                && action.hash == receipt.head_hash
+        let matches = |action: &OperatorActionRecord| {
+            action.hash == receipt.head_hash
                 && ops_action_hash(action).is_ok_and(|hash| hash == receipt.head_hash)
-        });
+        };
+        // 只為大量重複查找排序。相同編號的每筆都可能符合，仍核對內容及簽收的摘要。
+        let matched = if actions.len() <= 16 || receipts.len() <= 1 {
+            actions
+                .iter()
+                .any(|action| action.op_id == receipt.op_id && matches(action))
+        } else {
+            let by_id = index.get_or_insert_with(|| {
+                let mut rows = actions.iter().collect::<Vec<_>>();
+                rows.sort_unstable_by(|a, b| a.op_id.cmp(&b.op_id));
+                rows
+            });
+            let start = by_id.partition_point(|action| action.op_id < receipt.op_id);
+            by_id[start..]
+                .iter()
+                .copied()
+                .take_while(|action| action.op_id == receipt.op_id)
+                .any(matches)
+        };
         if !matched {
             mismatches.push(WitnessVerdict::OpsReceiptMismatch {
                 op_id: receipt.op_id.clone(),
@@ -852,7 +873,7 @@ mod tests {
     /// A-03：最終核准的 decision 沒有 op_id 時，以 claim＋origin＋時間窗後備對應，並被判為不計入。
     #[test]
     fn m5_exit_a03_final_approval_without_op_id_maps_by_claim_and_time() {
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         insert_core_decision(&connection, "answer-1", "claim-a", 1_000, None);
         let actions = vec![exit_action(
             "999500-0",
@@ -882,7 +903,7 @@ mod tests {
     #[test]
     fn m5_exit_a03_ambiguous_or_unrelated_decisions_stay_unclassified() {
         // 候選不唯一（同 claim 窗內兩筆）。
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         insert_core_decision(&connection, "answer-1", "claim-a", 1_000, None);
         insert_core_decision(&connection, "answer-2", "claim-a", 1_005, None);
         let actions = vec![exit_action(
@@ -896,7 +917,7 @@ mod tests {
             .is_empty());
 
         // 時間窗外（早於 op、晚於窗）、別的 claim。
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         insert_core_decision(&connection, "early", "claim-a", 900, None);
         insert_core_decision(&connection, "late", "claim-a", 1_100, None);
         insert_core_decision(&connection, "other", "claim-b", 1_000, None);
@@ -905,13 +926,13 @@ mod tests {
             .is_empty());
 
         // decision 已有自己的 op_id：不屬於此 op。
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         insert_core_decision(&connection, "owned", "claim-a", 1_000, Some("other-op"));
         let kinds = load_decision_kinds_for_actions(&connection, &actions).unwrap();
         assert!(!kinds.contains_key("999500-0"));
 
         // 兩個 op 競爭同一筆 decision：都不採用。
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         insert_core_decision(&connection, "answer-1", "claim-a", 1_000, None);
         let two = vec![
             exit_action("999500-0", 999_500, "exec decide", Some("claim-a")),
@@ -922,7 +943,7 @@ mod tests {
             .is_empty());
 
         // 沒有 --claim 的 op、非 decide 的 op：不後備對應。
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         insert_core_decision(&connection, "answer-1", "claim-a", 1_000, None);
         let others = vec![
             exit_action("999500-0", 999_500, "exec decide", None),
@@ -940,6 +961,41 @@ mod tests {
             received_unix,
             received_seq: thala_domain::ids::Seq(received_unix),
         }
+    }
+
+    #[test]
+    fn receipt_matches_any_valid_action_with_the_same_id_and_preserves_window_order() {
+        // 由 hook 的 json.dumps 產生，含 DEL、UTF-16 代理對與 JSON 跳脫。
+        let mut valid = exit_action("same", 31, "測試\u{7f}📁\"ab\n", None);
+        valid.hash = "f7c80c49c4615b1df42a26ac029aab7c010c797423a99a3e62b061d791411c00".into();
+        assert_eq!(ops_action_hash(&valid).unwrap(), valid.hash);
+        let mut changed = valid.clone();
+        changed.command.push('x');
+        let mut actions = (0..40)
+            .map(|i| exit_action(&format!("op-{i}"), i, "exec", None))
+            .collect::<Vec<_>>();
+        actions.insert(0, changed.clone());
+        let mut receipts = vec![
+            exit_receipt("old", &valid.hash, 99),
+            exit_receipt("z", &valid.hash, 101),
+            exit_receipt("same", &valid.hash, 100),
+            exit_receipt("a", &valid.hash, 100),
+        ];
+        receipts.extend((0..32).map(|_| exit_receipt("same", &valid.hash, 101)));
+        let check = |actions: &[OperatorActionRecord]| {
+            receipt_verdicts_in_window(actions, &receipts, Some(100))
+        };
+        assert_eq!(check(&actions).mismatches.len(), 35);
+        actions.push(valid);
+        actions.push(changed);
+        let result = check(&actions);
+        assert_eq!(result.outside_window, 1);
+        assert_eq!(
+            result.mismatches,
+            ["z", "a"].map(|op_id| WitnessVerdict::OpsReceiptMismatch {
+                op_id: op_id.into()
+            })
+        );
     }
 
     /// A-02：窗內 mismatch 仍被抓到；窗外的簽收不判 mismatch，但有計數。

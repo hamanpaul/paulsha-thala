@@ -1,0 +1,17 @@
+id: test-daemon-lib
+name: 完整 daemon 函式庫測試，含替換安裝與故障復原
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - daemon-lib
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 17
+  at_least:
+    passed: 1862

@@ -2004,6 +2004,10 @@ fn run_discovery_process_inner(
             };
         }
     };
+    #[cfg(not(windows))]
+    let wait_for_exit = crate::platform::child_exit_waiter(&child);
+    #[cfg(windows)]
+    let wait_for_exit = thread::sleep;
     let mut exit_code = None;
     let mut exited = false;
     let mut timed_out = false;
@@ -2015,7 +2019,7 @@ fn run_discovery_process_inner(
                 break;
             }
             Ok(None) if now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
+                wait_for_exit(Duration::from_millis(10));
             }
             Ok(None) => {
                 timed_out = true;
@@ -2031,14 +2035,20 @@ fn run_discovery_process_inner(
     let mut stderr = None;
     while now() < deadline && (stdout.is_none() || stderr.is_none()) {
         let remaining = deadline.saturating_duration_since(now());
+        // 每輪最多阻塞一次。只剩 stderr 時也等通知，避免在期限內空轉。
         let wait = remaining.min(Duration::from_millis(20));
+        let stderr_wait = if stdout.is_some() {
+            wait
+        } else {
+            Duration::ZERO
+        };
         if stdout.is_none() {
             if let Ok(bytes) = stdout_receiver.recv_timeout(wait) {
                 stdout = Some(bytes);
             }
         }
         if stderr.is_none() {
-            if let Ok(bytes) = stderr_receiver.recv_timeout(Duration::ZERO) {
+            if let Ok(bytes) = stderr_receiver.recv_timeout(stderr_wait) {
                 stderr = Some(bytes);
             }
         }
@@ -2311,6 +2321,7 @@ fn run_bounded_cleanup(command: &mut Command) {
         return;
     };
     let deadline = Instant::now() + Duration::from_millis(250);
+    let wait = crate::platform::child_exit_waiter(&cleanup);
     loop {
         if cleanup.try_wait().ok().flatten().is_some() {
             return;
@@ -2320,7 +2331,7 @@ fn run_bounded_cleanup(command: &mut Command) {
             let _ = cleanup.try_wait();
             return;
         }
-        thread::sleep(Duration::from_millis(5));
+        wait(Duration::from_millis(5));
     }
 }
 
@@ -3787,6 +3798,25 @@ mod tests {
             outcome.stderr,
             b"discovery command is outside the harness table"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_discovery_keeps_both_outputs_and_nonzero_status() {
+        let outcome = run_discovery_process_as(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                "printf version; exec 1>&-; printf diagnostic >&2; exit 17".into(),
+            ],
+            &BTreeMap::new(),
+            5,
+            None,
+        );
+        assert_eq!(outcome.exit_code, Some(17));
+        assert!(!outcome.not_found);
+        assert_eq!(outcome.stdout, b"version");
+        assert_eq!(outcome.stderr, b"diagnostic");
     }
 
     #[cfg(windows)]

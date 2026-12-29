@@ -453,23 +453,30 @@ finally:
 '''
 
 
-def pause_core(config_path):
-    """F-CT7 fault injection: pause derivation without freezing a SQLite writer.
+def pause_core(config_path, expected_pid=None):
+    """F-CT7 與 F-C8C2 共用，暫停 Core 時先確認 SQLite 寫入鎖可用。
 
     A Spec-only Ready manifest with an intentionally wrong expected_build is
     correctly superseded by reconciliation. Let the shipping daemon launch it
     first, then resume the shipping Core to exercise harvest's mismatch check.
     """
     config = json.loads(Path(config_path).read_text())
-    identity = json.loads((Path(config['paths']['state_dir']) / 'core-runtime.json').read_text())
+    runtime = Path(config['paths']['state_dir']) / 'core-runtime.json'
+    if expected_pid is None:
+        # F-CT7 的 daemon 健康檢查可能早於 Core 取得鎖並原子發布身分。
+        wp14.wait_for('F-CT7 Core 發布身分', runtime.is_file, timeout=10)
+    identity = json.loads(runtime.read_text())
     pid = identity['pid']
+    if expected_pid is not None:
+        assert pid == int(expected_pid), ('F-C8C2 Core PID 已改變', expected_pid, pid)
     with sqlite3.connect('file:' + config['paths']['state_db'] + '?mode=rw', uri=True, timeout=10) as db:
         db.execute('BEGIN IMMEDIATE')
         try:
             os.kill(pid, signal.SIGSTOP)
             deadline = time.monotonic() + 10
             while not re.search(r'^State:\s+T\b', Path(f'/proc/{pid}/status').read_text(), re.M):
-                assert time.monotonic() < deadline, 'Core did not stop for F-CT7 injection'
+                assert time.monotonic() < deadline, (
+                    'Core did not stop for F-CT7 injection' if expected_pid is None else 'F-C8C2 Core 未暫停')
                 time.sleep(.01)
         except BaseException:
             os.kill(pid, signal.SIGCONT)
@@ -545,13 +552,17 @@ class Runtime(wp14.Runtime):
         if (workload and case != 'F-CT7') or case in ('F-IMG8', 'F-SNAP6'):
             self.start()
 
+    def pause_core(self, expected_pid=None):
+        args = () if expected_pid is None else (str(expected_pid),)
+        return int(self.exec('python3', '/wp14b/wp14b_cases.py', 'pause-core', CONFIG, *args,
+                             user=f'{CORE}:{CORE}').stdout)
+
     @contextlib.contextmanager
     def ct7_launch_before_core(self):
         # Start with no claim, so pausing Core cannot hide a different job. The
         # daemon, wrapper and all /opt/thala executables remain the prod originals.
         self.start()
-        pid = int(self.exec('python3', '/wp14b/wp14b_cases.py', 'pause-core', CONFIG,
-                            user=f'{CORE}:{CORE}').stdout)
+        pid = self.pause_core()
         try:
             yield
             preparation = self.driver.evidence['preparations'][self.case]
@@ -845,7 +856,8 @@ print(json.dumps(found))
             runtime.cli('drain', '--reason', 'operator')
             runtime.finish(after)
         elif case == 'F-C8C2':
-            runtime.exec('/bin/kill', '-STOP', str(initial['core-runtime']['pid']))
+            # 暫停時不可凍結寫入中的交易，下一步 drain 仍要寫入同一份資料庫。
+            runtime.pause_core(initial['core-runtime']['pid'])
             runtime.release_job()
             runtime.wait_for('terminal before stop', lambda:
                 runtime.observe()['logs'][f"{before['job_id']}@{before['attempt']}"]['terminal.json'])
@@ -1320,7 +1332,7 @@ if __name__ == '__main__':
     elif action == 'prepare':
         prepare(sys.argv[2])
     elif action == 'pause-core':
-        print(pause_core(sys.argv[2]))
+        print(pause_core(*sys.argv[2:]))
     elif action == 'snapshot':
         with sqlite3.connect('file:/state/state.db?mode=ro', uri=True) as connection:
             print(json.dumps(read_snapshot(connection)))

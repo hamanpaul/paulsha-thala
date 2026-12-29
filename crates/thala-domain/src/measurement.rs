@@ -19,6 +19,7 @@ use crate::intervention::{
     WitnessVerdict,
 };
 use crate::job::{Job, JobRef, SlotUsage};
+use crate::lookup::first_by_key;
 use crate::projection::{SubmitPlacementRecord, SubmitRecord};
 use crate::resource::ConcurrencyLimitRecord;
 use crate::trial::{InjectionKind, ProviderKind, SuspensionCauseKind, TrialEnvelopeRecord};
@@ -285,7 +286,9 @@ pub(crate) fn digest_without<T: Serialize>(value: &T, field: &str) -> Digest {
     if let Some(object) = json.as_object_mut() {
         object.remove(field);
     }
-    Digest::of(&json)
+    // 已經過與 canonical_json 相同的排序。移除欄位不改變其餘鍵的順序，
+    // 直接寫出這份 JSON，避免再複製一遍所有物件與字串。
+    Digest::of_canonical_bytes(&serde_json::to_vec(&json).expect("領域型別必可序列化為 JSON"))
 }
 
 /// r2：凍結的 target 規則（與 SQL 觸發器 claim_lanes_target_branch_rule／claim_clock_target_branch_rule 同義）。
@@ -455,11 +458,16 @@ fn injection_issue(kind: InjectionKind) -> String {
 
 /// claim 的 workflow identity 是否為出貨的 SatisfyUntilDone workflow（daemon 提交路徑只使用出貨 workflow）。
 pub(crate) fn is_satisfy_until_done(identity: &crate::workflow::WorkflowIdentity) -> bool {
-    let shipped: crate::workflow::Workflow = serde_json::from_str(include_str!(
-        "../tests/fixtures/workflow/satisfy_until_done.json"
-    ))
-    .expect("出貨的 SatisfyUntilDone workflow 必可解析");
-    &shipped.identity() == identity
+    // 只保留編譯時內嵌的 workflow identity，所有輸入都比對同一份內容。
+    static SHIPPED: std::sync::OnceLock<crate::workflow::WorkflowIdentity> =
+        std::sync::OnceLock::new();
+    SHIPPED.get_or_init(|| {
+        let shipped: crate::workflow::Workflow = serde_json::from_str(include_str!(
+            "../tests/fixtures/workflow/satisfy_until_done.json"
+        ))
+        .expect("出貨的 SatisfyUntilDone workflow 必可解析");
+        shipped.identity()
+    }) == identity
 }
 
 /// 提交前純驗證（facts 由 store 預先讀出，不 I/O）。
@@ -536,8 +544,9 @@ pub fn validate_submit_m5(
         }
     };
 
+    let mut by_id = first_by_key(spec_inputs, |claim| &claim.id);
     for input in &placement.spec_inputs {
-        let Some(claim) = spec_inputs.iter().find(|claim| &claim.id == input) else {
+        let Some(claim) = by_id(input) else {
             return refuse();
         };
         if claim.parent.is_some()
@@ -978,11 +987,16 @@ pub fn stat_summary(values: &[u64]) -> Option<StatSummaryView> {
 }
 
 /// micros＝Σ tokens × 每百萬 token 單價，無條件進位到整數 micro。
-fn micros_for(tokens_and_rates: &[(u64, u64)]) -> u64 {
+fn micros_for<const N: usize>(tokens_and_rates: &[(u64, u64); N]) -> u64 {
     let total = tokens_and_rates.iter().fold(0_u128, |sum, (tokens, rate)| {
         sum + u128::from(*tokens) * u128::from(*rate)
     });
-    u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+    // 乘加仍用 u128。總額放得下時，以 u64 做相同的無條件進位。
+    if let Ok(n) = u64::try_from(total) {
+        n.div_ceil(1_000_000)
+    } else {
+        u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+    }
 }
 
 pub fn normalized_cost(
@@ -995,12 +1009,14 @@ pub fn normalized_cost(
         estimated_jobs: 0,
         unpriced_jobs: 0,
     };
+    let mut price_for = first_by_key(&table.entries, |row| &row.agent_model);
+    let mut upper_for = first_by_key(reserve_upper, |row| &row.0);
     for record in usage {
-        let Some(price) = table
-            .entries
-            .iter()
-            .find(|price| price.agent_model == record.agent_model)
-        else {
+        let matching_price = match table.entries.as_slice() {
+            [price] => (price.agent_model == record.agent_model).then_some(price),
+            _ => price_for(&record.agent_model),
+        };
+        let Some(price) = matching_price else {
             cost.unpriced_jobs += 1;
             continue;
         };
@@ -1017,8 +1033,7 @@ pub fn normalized_cost(
                 0
             } else {
                 // 寧高估：預留上限（千 token）全部以最貴單價計。
-                let Some((_, upper)) = reserve_upper.iter().find(|(job, _)| job == &record.job)
-                else {
+                let Some((_, upper)) = upper_for(&record.job) else {
                     cost.unpriced_jobs += 1;
                     continue;
                 };
@@ -1482,7 +1497,7 @@ pub fn launch_capacity_within(
             return false;
         }
     }
-    if job.agent_model != AgentModel::local_gate() {
+    if !job.agent_model.is_local_gate() {
         if let Some(limit) = per_subscription {
             if usage
                 .launched_per_subscription
@@ -1510,6 +1525,26 @@ pub(crate) mod tests {
     use crate::workflow::WorkflowKind;
 
     pub(crate) const HOUR: u64 = 3_600;
+
+    #[test]
+    fn digest_without_matches_canonical_json_after_removing_only_the_top_field() {
+        let mut freeze = sample_freeze();
+        freeze.target_repo = "測試/\"a\\b\n".into();
+        let mut json = serde_json::to_value(&freeze).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("freeze_digest")
+            .unwrap();
+        assert_eq!(freeze_digest(&freeze), Digest::of(&json));
+
+        let nested = serde_json::json!({"z": [null, -1, {"id": "保留", "a": "🦀"}], "id": "移除"});
+        assert_eq!(
+            digest_without(&nested, "id"),
+            Digest::of(&serde_json::json!({"z":nested["z"]}))
+        );
+        assert_eq!(digest_without(&nested, "missing"), Digest::of(&nested));
+        assert_eq!(digest_without(&nested["z"], "id"), Digest::of(&nested["z"]));
+    }
 
     pub(crate) fn sample_freeze() -> MeasurementFreezeRecord {
         let mut freeze = MeasurementFreezeRecord {
@@ -1826,6 +1861,45 @@ pub(crate) mod tests {
             validate_submit_m5(&unbound, &none, None, None, 0, None, 0, &[]),
             Ok(CohortMembershipView::BeforeFreeze)
         );
+    }
+
+    #[test]
+    fn spec_inputs_use_the_first_matching_claim_even_out_of_order() {
+        let record = submit_record(None, WorkflowKind::SatisfyUntilDone, None, "main");
+        let mut research = crate::facts::tests::test_claim_facts().claim;
+        research.workflow = serde_json::from_str::<crate::workflow::Workflow>(include_str!(
+            "../tests/fixtures/workflow/multi_producer_integrate.json"
+        ))
+        .unwrap()
+        .identity();
+        research.closure = Some(crate::closure::Closure::Done(crate::closure::DoneRecord {
+            ship_candidate: ShipCandidateId::from("ship"),
+            merge_operation: crate::ids::OperationId::from("merge"),
+            merge_commit: crate::ids::CommitId::from("commit"),
+            closing_operations: Vec::new(),
+        }));
+        let mut claims: Vec<_> = (0..64)
+            .map(|i| Claim {
+                id: ClaimId(format!("input-{i:02}")),
+                ..research.clone()
+            })
+            .collect();
+        let placement = SubmitPlacementRecord {
+            lane: None,
+            spec_inputs: claims.iter().rev().map(|c| c.id.clone()).collect(),
+        };
+        let allowed = |rows: &[Claim]| {
+            validate_submit_m5(&record, &placement, None, None, 0, None, 0, rows).is_ok()
+        };
+        assert!(allowed(&claims));
+        assert!(!allowed(&claims[1..]));
+        claims.rotate_left(17);
+        let mut child = claims[0].clone();
+        child.parent = Some(ClaimId::from("parent"));
+        claims.push(child);
+        assert!(allowed(&claims));
+        claims.swap(0, 64);
+        assert!(!allowed(&claims));
     }
 
     #[test]
@@ -2199,6 +2273,88 @@ pub(crate) mod tests {
         let cost = normalized_cost(&[observed, unpriced], &[], &table);
         assert_eq!(cost.unpriced_jobs, 1);
         assert_eq!(cost.micros, 3_000_000);
+    }
+
+    #[test]
+    fn usage_rounding_matches_full_width_at_boundaries() {
+        for (amount, rate) in [
+            (0, 0),
+            (1, 1),
+            (999_999, 1),
+            (1, 1_000_000),
+            (u64::MAX, 1),
+            (u64::MAX, 2),
+            (u64::MAX, 999_999),
+            (u64::MAX, 1_000_000),
+            (u64::MAX, u64::MAX),
+        ] {
+            for extra in [0, 1, 2, 999_999, 1_000_000] {
+                let total = u128::from(amount) * u128::from(rate) + u128::from(extra);
+                let expected = u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX);
+                assert_eq!(micros_for(&[(amount, rate), (extra, 1)]), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_cost_lookups_keep_first_match_at_duplicates_and_order_changes() {
+        let mut keys: Vec<_> = (0..48).collect();
+        keys.extend([22, 48, 47, 47, 49, 22, 50]);
+        for len in [0, 1, 32, 33, keys.len()] {
+            for offset in 0..keys.len() {
+                keys.rotate_left(1);
+                let rows: Vec<_> = keys.iter().copied().take(len).enumerate().collect();
+                let mut find = first_by_key(&rows, |row| &row.1);
+                let probes = keys.iter().copied().chain((0..52).rev()).chain(0..52);
+                for id in probes {
+                    assert_eq!(
+                        find(&id),
+                        rows.iter().find(|row| row.1 == id),
+                        "len={len}, offset={offset}, id={id}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn usage_cost_preserves_first_price_and_reservation_on_repeated_lookups() {
+        let mut table = price_table();
+        let mut records = Vec::new();
+        let mut bounds = Vec::new();
+        for i in 0..96 {
+            let name = format!("model-{}", i * 37 % 96);
+            let mut price = table.entries[0].clone();
+            price.agent_model.model = name.clone();
+            price.per_request_micros = Some(i);
+            let mut record = usage(
+                &format!("job-{}", i / 2),
+                &name,
+                UsageSourceKind::Unobservable,
+            );
+            record.job.attempt = 1 + (i % 2) as u32;
+            if i % 13 != 0 {
+                table.entries.push(price.clone());
+                price.per_request_micros = Some(u64::MAX);
+                table.entries.push(price);
+            }
+            if i % 7 != 0 {
+                bounds.push((record.job.clone(), Units(i)));
+                bounds.push((record.job.clone(), Units(u64::MAX)));
+            }
+            records.push(record);
+        }
+        records.reverse();
+        // 每筆單獨計價只走直接查找，與整批建立索引的結果比較。
+        let mut expected = normalized_cost(&[], &bounds, &table);
+        for record in &records {
+            let one = normalized_cost(std::slice::from_ref(record), &bounds, &table);
+            expected.micros += one.micros;
+            expected.unpriced_jobs += one.unpriced_jobs;
+            expected.estimated_jobs += one.estimated_jobs;
+        }
+        assert!(expected.estimated_jobs > 32 && expected.unpriced_jobs > 0);
+        assert_eq!(normalized_cost(&records, &bounds, &table), expected);
     }
 
     #[test]

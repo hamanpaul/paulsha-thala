@@ -1,0 +1,23 @@
+id: measure-snapshot-facts
+name: 載入 claim 及執行環境事實
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - snapshot
+  - facts
+  - '30000'
+  - '3'
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 3
+    agent_capability: 6000
+    quota: 24000
+    git_target_tip: 1
+    skill_list: 1
+    sha256: a4c90119be478528ba7c6746b55468862c4f094aeb08b861fb91349b1d716d6d

@@ -1,0 +1,28 @@
+id: probe-skill-lookup
+name: skill 名稱與摘要查找、無效與重複內容
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - probe
+  - skill_lookup
+  - 0 0 0 50000 0 1
+  - 8 1 0 40000 1 0
+  - 16 8 0 7500 1 1
+  - 512 1 0 10500 1 0
+  - 4096 8 0 270 0 0
+  - 4096 256 0 18 1 0
+  - 4096 4096 0 1 0 1
+  - 8192 8192 1 1 1 0
+  - 16384 16384 0 1 1 0
+  - 65536 65536 1 1 1 1
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    lines: 5040
+    sha256: ba9c044205e4e2a1a53af19432ba15cebdd85d4860147c24477829f15e615650
+    samples: 10

@@ -1,0 +1,19 @@
+id: compare-ledger
+name: 比對 16,000 組帳本、32,768 組預留及七種歷史分布
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - ledger
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    diff_rows: 16000
+    hold_rows: 32768
+    samples: 98
+    workloads: 7
+    diff_sha256: 34ce21a99442077cbf68ab3c57ab5ee789d9da80628ec138af7e0019cc0676ce
+    hold_sha256: 608501557e1f847e4a16916824092a71a81d048b32181795aafea531645be0f2

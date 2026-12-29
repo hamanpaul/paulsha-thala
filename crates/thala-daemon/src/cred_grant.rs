@@ -229,7 +229,7 @@ fn grant_files(config: &DaemonConfig, harness: HarnessKind, model: &str) -> Vec<
             .map(|table| table.credential_files.clone())
             .unwrap_or_default()
     };
-    files.sort();
+    files.sort_unstable();
     files.dedup();
     files
         .into_iter()

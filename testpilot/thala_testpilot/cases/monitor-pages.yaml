@@ -1,0 +1,21 @@
+id: monitor-pages
+name: 逐頁核對 476 組關閉紀錄與原始版本
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - closures
+  - pages
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    requests: 476
+    page: 255
+    error: 31
+    empty: 190
+  at_least:
+    elapsed_ns: 1
+    peak_rss_kib: 1

@@ -37,10 +37,15 @@ pub struct SkillSourceRecord {
 }
 
 impl SkillListSnapshot {
+    pub(crate) fn by_name<'a>(&'a self) -> impl FnMut(&String) -> Option<&'a SkillListEntry> {
+        crate::lookup::first_by_key(&self.entries, |entry| &entry.name)
+    }
+    pub(crate) fn by_digest<'a>(&'a self) -> impl FnMut(&Digest) -> Option<&'a SkillListEntry> {
+        crate::lookup::first_by_key(&self.entries, |entry| &entry.digest)
+    }
+
     pub fn list_digest(&self) -> Digest {
-        let mut entries = self.entries.clone();
-        entries.sort_by(|left, right| left.name.cmp(&right.name));
-        Digest::of(&entries)
+        digest_by_key(&self.entries, |entry| &entry.name)
     }
 
     pub fn valid_digests(&self) -> BTreeSet<Digest> {
@@ -116,14 +121,21 @@ fn excluded_skill_path(path: &str) -> bool {
             .is_some_and(|name| name.ends_with(".pyc") || name == ".DS_Store")
 }
 
+fn digest_by_key<T: Serialize>(items: &[T], key: impl Fn(&T) -> &str) -> Digest {
+    if items.windows(2).all(|pair| key(&pair[0]) <= key(&pair[1])) {
+        return Digest::of_slice(items);
+    }
+    let mut sorted = items.iter().collect::<Vec<_>>();
+    sorted.sort_by(|left, right| key(left).cmp(key(right)));
+    Digest::of_slice(&sorted)
+}
+
 pub fn skill_content_digest(files: &[SkillFileFacts]) -> Digest {
     assert!(
         files.iter().all(|file| !excluded_skill_path(&file.path)),
         "excluded skill files must not be part of a content digest"
     );
-    let mut sorted = files.to_vec();
-    sorted.sort_by(|left, right| left.path.cmp(&right.path));
-    Digest::of(&sorted)
+    digest_by_key(files, |file| &file.path)
 }
 
 pub fn validate_skill_directory(facts: &SkillDirectoryFacts) -> SkillListEntry {
@@ -209,6 +221,39 @@ mod tests {
         };
         assert_ne!(snapshot.list_digest(), changed.list_digest());
         assert_eq!(snapshot.valid_digests(), BTreeSet::from([Digest([1; 32])]));
+    }
+
+    #[test]
+    fn equal_skill_keys_keep_their_input_order_in_digests() {
+        let snapshot = SkillListSnapshot {
+            entries: [("b", 1), ("b", 2), ("a", 3)]
+                .map(|(name, byte)| SkillListEntry {
+                    name: name.into(),
+                    description: String::new(),
+                    digest: Digest([byte; 32]),
+                    validation: SkillValidation::Valid,
+                })
+                .into(),
+            scanned_seq: Seq(1),
+            source: None,
+        };
+        let mut ordered = snapshot.clone();
+        ordered.entries.rotate_right(1);
+        assert_eq!(ordered.list_digest(), Digest::of(&ordered.entries));
+        assert_eq!(snapshot.list_digest(), ordered.list_digest());
+        let mut files = snapshot
+            .entries
+            .iter()
+            .map(|entry| SkillFileFacts {
+                path: entry.name.clone(),
+                digest: entry.digest,
+                executable: false,
+            })
+            .collect::<Vec<_>>();
+        let digest = skill_content_digest(&files);
+        files.rotate_right(1);
+        assert_eq!(digest, Digest::of(&files));
+        assert_eq!(skill_content_digest(&files), digest);
     }
 
     #[test]

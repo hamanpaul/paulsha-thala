@@ -26,6 +26,7 @@ use thala_domain::trial::{
     ReadinessCheckKind, ReadinessOutcomeKind, ReadinessView,
 };
 
+use super::harness_name;
 use super::trial::open_read;
 use super::trial_freeze::{follow_up_policy_violations, issue_registry_minimum};
 use crate::cli::CliError;
@@ -125,6 +126,83 @@ fn freeze_draft_of(host: &HostFacts) -> FreezeDraft {
     }
 }
 
+const RECENT_MS: u64 = 60_000;
+
+fn judgment_bypass(sample: &EgressSampleRecord, uid: Option<u32>) -> bool {
+    uid.is_some()
+        && sample.uid == uid
+        && !(sample.remote_addr.starts_with("127.0.0.1:")
+            || sample.remote_addr.starts_with("[::1]:")
+            || sample.remote_addr.ends_with(":0"))
+}
+
+// 時鐘要等所有查詢完成後才讀。相距不超過 60 秒的兩筆非探針樣本，
+// 兩端的有效時窗已覆蓋中間每筆。繞過代理另依最新時間判斷，包含探針。
+fn preflight_samples(
+    conn: &rusqlite::Connection,
+    uid: Option<u32>,
+) -> Result<Vec<EgressSampleRecord>, CliError> {
+    let mut samples = Vec::<EgressSampleRecord>::new();
+    let mut bypass = None::<EgressSampleRecord>;
+    thala_store::facts::visit_egress_samples(conn, |sample| {
+        let time = sample.observed_unix_ms;
+        if judgment_bypass(sample, uid)
+            && bypass
+                .as_ref()
+                .map_or(true, |prev| time > prev.observed_unix_ms)
+        {
+            bypass = Some(sample.clone());
+        }
+        if docker_probe_sample(sample) || samples.last().is_some_and(|s| s.observed_unix_ms == time)
+        {
+            return;
+        }
+        if let [.., first, last] = samples.as_mut_slice() {
+            if first.observed_unix_ms <= last.observed_unix_ms
+                && last.observed_unix_ms <= time
+                && time - first.observed_unix_ms <= RECENT_MS
+            {
+                *last = sample.clone();
+                return;
+            }
+        }
+        samples.push(sample.clone());
+    })
+    .map_err(|_| CliError::Store)?;
+    samples.extend(bypass);
+    Ok(samples)
+}
+
+// 只保留有 answer 可核對的放行事件，以及最後一次拒絕。無關或損壞的列也要讀取。
+fn preflight_proxy_events(
+    conn: &rusqlite::Connection,
+    calls: Option<&[JudgmentProviderCallRecord]>,
+) -> Option<Vec<JudgmentProxyEventRecord>> {
+    let ids: BTreeSet<_> = calls
+        .unwrap_or_default()
+        .iter()
+        .filter(|call| call.outcome == JudgmentCallOutcomeKind::Answer)
+        .filter_map(|call| call.proxy_event.as_deref())
+        .collect();
+    let mut events = Vec::new();
+    let mut refusal = None::<JudgmentProxyEventRecord>;
+    thala_store::facts::visit_judgment_proxy_events_unordered(conn, &mut |event| {
+        if event.refusal.is_some() {
+            if refusal
+                .as_ref()
+                .map_or(true, |prev| event.opened_unix_ms > prev.opened_unix_ms)
+            {
+                refusal = Some(event);
+            }
+        } else if ids.contains(event.event_id.as_str()) && event.upstream_remote_addr.is_some() {
+            events.push(event);
+        }
+    })
+    .ok()?;
+    events.extend(refusal);
+    Some(events)
+}
+
 pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String, CliError> {
     let mut input = String::new();
     io::stdin()
@@ -137,6 +215,7 @@ pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String,
         serde_json::from_str(&input).map_err(|_| CliError::Input("HostFacts JSON 格式錯誤"))?
     };
     let connection = open_read(config)?;
+    super::trial::limit_scan_cache(&connection);
     let schema_ok: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM schema_compat WHERE version=6 AND min_reader=6 AND min_writer=6)",
@@ -145,23 +224,28 @@ pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String,
         )
         .map_err(|_| CliError::Store)?;
     let facts = if schema_ok {
-        StoreFacts {
+        let mut facts = StoreFacts {
             effective_tier: crate::tier_set::active_tier_set(&connection, config)
                 .map_err(|_| CliError::Store)?,
             freeze_draft: freeze_draft_of(&host),
             freeze: thala_store::facts::load_active_measurement_freeze(&connection)
                 .map_err(|_| CliError::Store)?
                 .map(|(freeze, _)| freeze),
-            egress_samples: thala_store::facts::load_egress_samples(&connection)
-                .map_err(|_| CliError::Store)?,
+            egress_samples: preflight_samples(
+                &connection,
+                config.configured_judgment_uid().map(|(uid, _)| uid),
+            )?,
             judgment_calls: thala_store::facts::load_judgment_provider_calls(&connection).ok(),
-            judgment_proxy_events: thala_store::facts::load_judgment_proxy_events(&connection).ok(),
-            tier_sets: thala_store::facts::load_capability_tier_sets(&connection)
-                .map_err(|_| CliError::Store)?,
-            discovery: thala_store::facts::load_runtime_agent_observations(&connection)
-                .map_err(|_| CliError::Store)?
-                .0,
-        }
+            ..StoreFacts::default()
+        };
+        facts.judgment_proxy_events =
+            preflight_proxy_events(&connection, facts.judgment_calls.as_deref());
+        facts.tier_sets = thala_store::facts::load_capability_tier_sets(&connection)
+            .map_err(|_| CliError::Store)?;
+        facts.discovery = thala_store::facts::load_runtime_agent_observations(&connection)
+            .map_err(|_| CliError::Store)?
+            .0;
+        facts
     } else {
         StoreFacts::default()
     };
@@ -174,43 +258,48 @@ pub(crate) fn run(config: &DaemonConfig, format: Option<&str>) -> Result<String,
 /// Read-only current judgment evidence, kept with the authorized shadow readers (§10.3).
 pub(super) fn judgment_status(config: &DaemonConfig) -> Result<String, CliError> {
     use super::trial::{now_unix, open_write, refuse};
-    use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
     let conn = open_write(config)?;
+    super::trial::limit_scan_cache(&conn);
     let now = now_unix().saturating_mul(1000);
     let installed = thala_store::facts::load_active_measurement_freeze(&conn)
         .map_err(|_| CliError::Store)?
         .map_or(0, |(_, unix)| unix.saturating_mul(1000));
     let cutoff = installed.max(now.saturating_sub(86_400_000));
-    let calls =
-        thala_store::facts::load_judgment_provider_calls(&conn).map_err(|_| CliError::Store)?;
-    let proxies =
-        thala_store::facts::load_judgment_proxy_events(&conn).map_err(|_| CliError::Store)?;
-    let answer = calls.iter().any(|call| {
-        call.outcome == JudgmentCallOutcomeKind::Answer
-            && call.started_unix_ms >= cutoff
-            && call.proxy_event.as_ref().is_some_and(|id| {
-                proxies.iter().any(|p| {
-                    &p.event_id == id && p.refusal.is_none() && p.upstream_remote_addr.is_some()
-                })
-            })
-    });
-    let refused = proxies
-        .iter()
-        .any(|p| p.opened_unix_ms >= cutoff && p.refusal.is_some());
-    let bypass = thala_store::facts::load_egress_samples(&conn)
-        .map_err(|_| CliError::Store)?
-        .iter()
-        .any(|sample| {
-            sample.uid == Some(23_013)
-                && sample.observed_unix_ms >= cutoff
-                && !(sample.remote_addr.starts_with("127.0.0.1:")
-                    || sample.remote_addr.starts_with("[::1]:")
-                    || sample.remote_addr.ends_with(":0"))
-        });
-    if !answer || refused || bypass {
+    let current = current_judgment_answer(&conn, cutoff)?;
+    let mut bypass = false;
+    thala_store::facts::visit_egress_samples(&conn, |sample| {
+        bypass |= sample.observed_unix_ms >= cutoff && judgment_bypass(sample, Some(23_013));
+    })
+    .map_err(|_| CliError::Store)?;
+    if !current || bypass {
         return Err(refuse("REFUSED：缺少當期 JEV answer／proxy 證據"));
     }
     Ok("{\"current_jev_answer\":true}".into())
+}
+
+// watch 只需知道是否存在符合的 answer，以及整個時窗是否有拒絕。
+// 即使已找到兩者，也須讀完後續資料以回報損壞的紀錄。
+fn current_judgment_answer(conn: &rusqlite::Connection, cutoff: u64) -> Result<bool, CliError> {
+    let mut answers = BTreeSet::new();
+    thala_store::facts::visit_judgment_provider_calls(conn, &mut |call| {
+        if call.outcome == JudgmentCallOutcomeKind::Answer && call.started_unix_ms >= cutoff {
+            if let Some(id) = call.proxy_event {
+                answers.insert(id);
+            }
+        }
+    })
+    .map_err(|_| CliError::Store)?;
+    let mut answer = false;
+    let mut refused = false;
+    thala_store::facts::visit_judgment_proxy_events_unordered(conn, &mut |event| {
+        if event.refusal.is_some() {
+            refused |= event.opened_unix_ms >= cutoff;
+        } else if !answer && event.upstream_remote_addr.is_some() {
+            answer = answers.contains(&event.event_id);
+        }
+    })
+    .map_err(|_| CliError::Store)?;
+    Ok(answer && !refused)
 }
 
 #[cfg(test)]
@@ -521,19 +610,25 @@ fn judgment_readiness(
         return fail("judgment 呼叫紀錄或代理事件無法讀取");
     };
     let cutoff = now.saturating_sub(WINDOW_MS);
+    let upstreams: BTreeSet<_> = upstreams.iter().collect();
+    let accepted: BTreeSet<_> = proxies
+        .iter()
+        .filter(|event| {
+            event.refusal.is_none()
+                && event
+                    .upstream_remote_addr
+                    .as_ref()
+                    .is_some_and(|addr| upstreams.contains(addr))
+        })
+        .map(|event| &event.event_id)
+        .collect();
     let answered = calls.iter().any(|call| {
         call.outcome == JudgmentCallOutcomeKind::Answer
             && call.started_unix_ms >= cutoff
-            && call.proxy_event.as_deref().is_some_and(|id| {
-                proxies.iter().any(|event| {
-                    event.event_id == id
-                        && event.refusal.is_none()
-                        && event
-                            .upstream_remote_addr
-                            .as_ref()
-                            .is_some_and(|addr| upstreams.contains(addr))
-                })
-            })
+            && call
+                .proxy_event
+                .as_ref()
+                .is_some_and(|id| accepted.contains(id))
     });
     if proxies
         .iter()
@@ -541,14 +636,10 @@ fn judgment_readiness(
     {
         return fail("最近 24 小時有代理拒絕列");
     }
-    let bypass = facts.egress_samples.iter().any(|sample| {
-        judgment_uid.is_some()
-            && sample.uid == judgment_uid
-            && sample.observed_unix_ms >= cutoff
-            && !(sample.remote_addr.starts_with("127.0.0.1:")
-                || sample.remote_addr.starts_with("[::1]:")
-                || sample.remote_addr.ends_with(":0"))
-    });
+    let bypass = facts
+        .egress_samples
+        .iter()
+        .any(|sample| sample.observed_unix_ms >= cutoff && judgment_bypass(sample, judgment_uid));
     if bypass {
         return fail("取樣器偵測到 judgment UID 繞過代理（JudgmentProxyBypass）");
     }
@@ -793,16 +884,6 @@ fn available_agent_models(discovery: &[DiscoveryRecord]) -> BTreeSet<AgentModel>
             })
         })
         .collect()
-}
-
-fn harness_name(harness: HarnessKind) -> &'static str {
-    match harness {
-        HarnessKind::Codex => "codex",
-        HarnessKind::Claude => "claude",
-        HarnessKind::Agy => "agy",
-        HarnessKind::Pi => "pi",
-        HarnessKind::Copilot => "copilot",
-    }
 }
 
 /// 缺口清單（空＝覆蓋完整）；可派 builder 或 reviewer 為空時回 None（無法判定，fail-closed）。
@@ -1630,7 +1711,7 @@ fn estimated_tokens(jobs_per_item_p90: u64, tokens_per_job_p90: u64) -> Option<u
 }
 
 fn is_recent(observed_unix_ms: Option<u64>, now_unix_ms: Option<u64>) -> bool {
-    matches!((observed_unix_ms, now_unix_ms), (Some(observed), Some(now)) if observed <= now && now - observed <= 60_000)
+    matches!((observed_unix_ms, now_unix_ms), (Some(observed), Some(now)) if observed <= now && now - observed <= RECENT_MS)
 }
 
 fn unix_now_ms() -> Option<u64> {
@@ -1848,6 +1929,121 @@ mod tests {
             deferral: None,
             recorded_seq: thala_domain::ids::Seq(1),
         }
+    }
+
+    fn corrupt_proxy_event(db: &rusqlite::Connection) {
+        db.execute(
+            "INSERT INTO judgment_proxy_events(event_id,peer_addr,peer_uid,refusal,opened_unix_ms,closed_unix_ms,recorded_seq)
+             VALUES ('bad','127.0.0.1:9999',4294967296,'peer_unresolved',1,2,100)",
+            [],
+        ).unwrap();
+    }
+
+    #[test]
+    fn judgment_status_checks_cutoff_refusal_and_corrupt_later_rows() {
+        use thala_store::write::{record_judgment_provider_call, record_judgment_proxy_event};
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
+        let facts = ClaimFactsBuilder::development_m3().build();
+        write_claim_facts_fixture(&db, &facts).unwrap();
+        assert!(!current_judgment_answer(&db, NOW).unwrap());
+        let event = record_judgment_proxy_event(&db, &proxy_event("", false, NOW - 1)).unwrap();
+        db.execute(
+            "INSERT INTO judgment_shadow_inputs(shadow_id,claim_id,point,request_json,request_digest,actual_json,feature_schema_revision,recorded_unix,recorded_seq)
+             VALUES ('shadow-1',?1,'sizing_and_usage_forecast','{}',?2,'{}','1',1,1)",
+            rusqlite::params![facts.claim.id.as_ref(), "0".repeat(64)],
+        ).unwrap();
+        let mut call = answer_call(Some(&event.event_id), NOW);
+        call.local_addr = Some(event.peer_addr);
+        record_judgment_provider_call(&db, &call).unwrap();
+        assert!(current_judgment_answer(&db, NOW).unwrap());
+        assert!(!current_judgment_answer(&db, NOW + 1).unwrap());
+        let mut refused = proxy_event("", true, NOW - 1);
+        refused.target = None;
+        refused.upstream_remote_addr = None;
+        refused.upstream_local_addr = None;
+        record_judgment_proxy_event(&db, &refused).unwrap();
+        assert!(current_judgment_answer(&db, NOW).unwrap());
+        assert!(!current_judgment_answer(&db, NOW - 1).unwrap());
+        corrupt_proxy_event(&db);
+        for cutoff in [NOW - 1, NOW, NOW + 1] {
+            assert!(matches!(
+                current_judgment_answer(&db, cutoff),
+                Err(CliError::Store)
+            ));
+        }
+    }
+
+    #[test]
+    fn preflight_sampler_keeps_time_boundaries_and_latest_bypass() {
+        use thala_domain::trial::DOCKER_PROBE_TCP_STATE;
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
+        let sample = |time, uid, state: &str| EgressSampleRecord {
+            job: None,
+            proto: "tcp".into(),
+            socket_state: state.into(),
+            local_addr: None,
+            observed_unix_ms: time,
+            uid,
+            remote_addr: "203.0.113.5:443".into(),
+        };
+        let uid = Some(24001);
+        let mut rows: Vec<_> = [0, 0, 10, 11, 60_000, 180_002, 180_001, 180_003, 270_000]
+            .into_iter()
+            .map(|t| sample(t, None, "ESTABLISHED"))
+            .collect();
+        rows[2].uid = uid;
+        rows.extend([
+            sample(350_000, uid, DOCKER_PROBE_TCP_STATE),
+            sample(240_000, uid, DOCKER_PROBE_TCP_STATE),
+        ]);
+        thala_store::write::record_egress_samples(&db, &rows).unwrap();
+        for judgment_uid in [None, uid, Some(23_013)] {
+            let selected = preflight_samples(&db, judgment_uid).unwrap();
+            assert!(selected.len() < rows.len());
+            let check = |samples: &[EgressSampleRecord], t| {
+                let live = samples.iter().any(|s| {
+                    !docker_probe_sample(s) && is_recent(Some(s.observed_unix_ms), Some(t))
+                });
+                let bypass = samples
+                    .iter()
+                    .any(|s| s.observed_unix_ms >= t && judgment_bypass(s, judgment_uid));
+                (live, bypass)
+            };
+            for t in rows.iter().flat_map(|s| {
+                let t = s.observed_unix_ms;
+                [t.saturating_sub(1), t, t + 1, t + 60_000, t + 60_001]
+            }) {
+                assert_eq!(check(&selected, t), check(&rows, t), "{judgment_uid:?} {t}");
+            }
+        }
+        db.execute("INSERT INTO egress_samples(proto,socket_state,observed_unix_ms,remote_addr,uid) VALUES ('tcp','ESTABLISHED',0,'x',4294967296)", []).unwrap();
+        assert!(matches!(preflight_samples(&db, None), Err(CliError::Store)));
+    }
+
+    #[test]
+    fn preflight_proxy_events_validate_all_rows_and_keep_latest_refusal() {
+        use thala_store::write::record_judgment_proxy_event;
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
+        let event = record_judgment_proxy_event(&db, &proxy_event("", false, NOW - 900)).unwrap();
+        let calls = [answer_call(Some(&event.event_id), NOW)];
+        record_judgment_proxy_event(&db, &proxy_event("", false, NOW)).unwrap();
+        let read = || preflight_proxy_events(&db, Some(&calls));
+        assert_eq!(read().unwrap(), vec![event.clone()]);
+        for when in [NOW - 1, NOW, NOW - 2] {
+            let mut denied = proxy_event("", true, when);
+            denied.target = None;
+            denied.upstream_remote_addr = None;
+            denied.upstream_local_addr = None;
+            record_judgment_proxy_event(&db, &denied).unwrap();
+        }
+        let rows = read().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], event);
+        assert!(rows[1].refusal.is_some());
+        assert_eq!(rows[1].opened_unix_ms, NOW);
+        corrupt_proxy_event(&db);
+        assert!(read().is_none());
     }
 
     fn good_store() -> StoreFacts {

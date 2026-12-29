@@ -1,0 +1,21 @@
+id: gate-all
+name: 完整 gate
+tools:
+- bash
+- python3
+- cargo
+steps:
+- id: run
+  command:
+  - gate
+  - all
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    gates: 7
+  at_least:
+    passed: 1
+    python_tests: 1

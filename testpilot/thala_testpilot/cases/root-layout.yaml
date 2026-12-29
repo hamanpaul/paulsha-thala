@@ -1,0 +1,19 @@
+id: root-layout
+name: 以容器執行 root 測試，核對各測試執行檔的 worktree 權限
+tools:
+- cargo
+- rustup
+- docker
+- bash
+steps:
+- id: run
+  command:
+  - root
+  - layout
+  timeout: 9000
+pass_criteria:
+- step: run
+  equals:
+    failed_batches: 0
+  at_least:
+    passed: 93

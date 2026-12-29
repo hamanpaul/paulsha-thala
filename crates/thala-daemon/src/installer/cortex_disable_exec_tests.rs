@@ -802,6 +802,25 @@ fn system_process_stat_parses_parentheses_and_boot_time() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn process_stat_stops_at_start_time_and_preserves_field_errors() {
+    use super::cortex_disable_exec::parse_process_stat;
+    let prefix = "1 (a ) b) R\t1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18";
+    assert_eq!(
+        parse_process_stat(&format!("{prefix}\u{a0}{} ignored", u64::MAX)),
+        Ok(('R', u64::MAX))
+    );
+    for (input, error) in [
+        ("1 (a", "程序 stat 格式錯誤"),
+        ("1 (a) ", "缺少程序狀態"),
+        (prefix, "缺少程序啟動時間"),
+        (&format!("{prefix} -1 22"), "程序啟動時間錯誤"),
+    ] {
+        assert_eq!(parse_process_stat(input).unwrap_err(), error);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn system_host_checks_units_copies_and_process_identity() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;

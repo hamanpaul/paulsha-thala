@@ -1806,6 +1806,55 @@ fn slot_full_reassigns_to_available_subscription_and_records_reason() {
 }
 
 #[test]
+fn full_and_rate_limited_candidates_keep_distinct_trace_orders() {
+    use thala_domain::next_step::{NextAction, WaitingCondition};
+    let mut facts = limit_facts();
+    let full = model("claude", "claude-sonnet-5-5");
+    let limited = model("codex", "gpt-6.1-terra");
+    let other = model("agy", "gemini-4-neon-high");
+    facts.authorization.allowed_agent_models = vec![
+        other.clone(),
+        full.clone(),
+        limited.clone(),
+        limited.clone(),
+    ];
+    let mut early = obs(limited.clone(), Some(80));
+    early.weekly_reset_unix = Some(100);
+    early.rate_limited_retry_after_secs = Some(30);
+    facts.resources.subscriptions = vec![
+        obs(full.clone(), Some(80)),
+        early,
+        obs(other.clone(), Some(80)),
+    ];
+    facts.resources.running_jobs_global = 2;
+    facts.resources.running_jobs_per_subscription = [("claude".to_owned(), 2)].into();
+
+    let step = derive(&facts);
+    assert!(step.actions().iter().any(|a| matches!(
+        a,
+        NextAction::Waiting(WaitingCondition::RateLimitRetryAfter { .. })
+    )));
+    let trace = step
+        .selection_traces
+        .values()
+        .find_map(|t| t.scheduling.as_ref())
+        .unwrap();
+    let reasons = trace
+        .reasons
+        .iter()
+        .filter(|r| matches!(r.kind, Kind::RateLimited | Kind::SubscriptionSlotsFull))
+        .map(|r| r.agent_model.as_ref().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(reasons, [&full, &limited, &limited]);
+    let order = trace
+        .order
+        .iter()
+        .map(|entry| &entry.agent_model)
+        .collect::<Vec<_>>();
+    assert_eq!(order, [&limited, &limited, &other]);
+}
+
+#[test]
 fn all_subscriptions_full_wait_and_never_enter_api() {
     use thala_domain::authorization::ApiFallback;
     use thala_domain::budget::Units;

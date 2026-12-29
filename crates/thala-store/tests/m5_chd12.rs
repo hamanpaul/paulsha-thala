@@ -1,11 +1,12 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-struct Token {
-    text: String,
+struct Token<'a> {
+    text: &'a str,
     start: usize,
 }
 
@@ -46,9 +47,14 @@ fn raw_string_end(bytes: &[u8], start: usize, prefix_len: usize) -> Option<usize
     None
 }
 
-fn lex(source: &str) -> Result<Vec<Token>, usize> {
-    let bytes = source.as_bytes();
+fn lex(source: &str) -> Result<Vec<Token<'_>>, usize> {
     let mut tokens = Vec::new();
+    visit_tokens(source, |token| tokens.push(token))?;
+    Ok(tokens)
+}
+
+fn visit_tokens<'a>(source: &'a str, mut emit: impl FnMut(Token<'a>)) -> Result<(), usize> {
+    let bytes = source.as_bytes();
     let mut cursor = 0;
     while cursor < bytes.len() {
         if bytes[cursor].is_ascii_whitespace() {
@@ -95,8 +101,8 @@ fn lex(source: &str) -> Result<Vec<Token>, usize> {
         if let Some(prefix_len) = raw_prefix {
             if let Some(end) = raw_string_end(bytes, cursor, prefix_len) {
                 cursor = end;
-                tokens.push(Token {
-                    text: source[start..cursor].to_owned(),
+                emit(Token {
+                    text: &source[start..cursor],
                     start,
                 });
                 continue;
@@ -113,8 +119,8 @@ fn lex(source: &str) -> Result<Vec<Token>, usize> {
                 cursor + 1
             };
             cursor = quoted_end(bytes, quote, b'"').ok_or(start)?;
-            tokens.push(Token {
-                text: source[start..cursor].to_owned(),
+            emit(Token {
+                text: &source[start..cursor],
                 start,
             });
             continue;
@@ -123,10 +129,10 @@ fn lex(source: &str) -> Result<Vec<Token>, usize> {
         let byte_char = bytes[cursor] == b'b' && bytes.get(cursor + 1) == Some(&b'\'');
         if byte_char || bytes[cursor] == b'\'' {
             let quote = if byte_char { cursor + 1 } else { cursor };
-            if let Some(end) = char_literal_end(bytes, quote) {
+            if let Some(end) = char_literal_end(source, quote) {
                 cursor = end;
-                tokens.push(Token {
-                    text: source[start..cursor].to_owned(),
+                emit(Token {
+                    text: &source[start..cursor],
                     start,
                 });
                 continue;
@@ -150,15 +156,16 @@ fn lex(source: &str) -> Result<Vec<Token>, usize> {
                 .len_utf8();
             cursor += width;
         }
-        tokens.push(Token {
-            text: source[start..cursor].to_owned(),
+        emit(Token {
+            text: &source[start..cursor],
             start,
         });
     }
-    Ok(tokens)
+    Ok(())
 }
 
-fn char_literal_end(bytes: &[u8], quote: usize) -> Option<usize> {
+fn char_literal_end(source: &str, quote: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
     let mut cursor = quote + 1;
     if bytes.get(cursor) == Some(&b'\\') {
         cursor += 1;
@@ -178,10 +185,7 @@ fn char_literal_end(bytes: &[u8], quote: usize) -> Option<usize> {
             _ => cursor += 1,
         }
     } else {
-        let ch = std::str::from_utf8(bytes.get(cursor..)?)
-            .ok()?
-            .chars()
-            .next()?;
+        let ch = source.get(cursor..)?.chars().next()?;
         cursor += ch.len_utf8();
     }
     (bytes.get(cursor) == Some(&b'\'')).then_some(cursor + 1)
@@ -191,8 +195,8 @@ fn delimiter_pairs(tokens: &[Token]) -> Result<Vec<Option<usize>>, usize> {
     let mut pairs = vec![None; tokens.len()];
     let mut stack: Vec<(usize, &str)> = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
-        match token.text.as_str() {
-            "{" | "(" | "[" => stack.push((index, token.text.as_str())),
+        match token.text {
+            "{" | "(" | "[" => stack.push((index, token.text)),
             "}" | ")" | "]" => {
                 let Some((opening, kind)) = stack.pop() else {
                     return Err(token.start);
@@ -217,16 +221,13 @@ fn delimiter_pairs(tokens: &[Token]) -> Result<Vec<Option<usize>>, usize> {
 }
 
 fn compact(tokens: &[Token], range: std::ops::Range<usize>) -> String {
-    tokens[range]
-        .iter()
-        .map(|token| token.text.as_str())
-        .collect()
+    tokens[range].iter().map(|token| token.text).collect()
 }
 
 fn normalized_token_stream(tokens: &[Token], range: std::ops::Range<usize>) -> String {
     tokens[range]
         .iter()
-        .map(|token| token.text.as_str())
+        .map(|token| token.text)
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -299,7 +300,7 @@ fn field_edits_to_ignore(tokens: &[Token], pairs: &[Option<usize>]) -> Vec<bool>
                 }
             }
             if start + 1 < end && tokens[start + 1].text == ":" {
-                let name = tokens[start].text.as_str();
+                let name = tokens[start].text;
                 let allowed = matches!(
                     name,
                     "child_spawns"
@@ -324,11 +325,11 @@ fn field_edits_to_ignore(tokens: &[Token], pairs: &[Option<usize>]) -> Vec<bool>
     ignored
 }
 
-fn significant_tokens(
-    source_tokens: &[Token],
+fn significant_tokens<'a>(
+    source_tokens: &[Token<'a>],
     pairs: &[Option<usize>],
     ignored: &[bool],
-) -> Vec<(String, usize)> {
+) -> Vec<(&'a str, usize)> {
     let mut significant = Vec::new();
     for (index, token) in source_tokens.iter().enumerate() {
         if ignored[index] {
@@ -360,7 +361,7 @@ fn significant_tokens(
                 }
             }
         }
-        significant.push((token.text.clone(), token.start));
+        significant.push((token.text, token.start));
     }
     significant
 }
@@ -439,7 +440,7 @@ fn split_field_ranges(
             cursor = close + 1;
             continue;
         }
-        match tokens[cursor].text.as_str() {
+        match tokens[cursor].text {
             "<" => angle_depth += 1,
             ">" => angle_depth = angle_depth.saturating_sub(1),
             "," if angle_depth == 0 => {
@@ -459,32 +460,24 @@ fn split_field_ranges(
 }
 
 fn struct_declarations(source: &str, path: &str) -> Vec<StructDeclaration> {
-    let Ok(tokens) = lex(source) else {
+    let Ok(file) = ParsedFile::parse(path, source) else {
         return Vec::new();
     };
-    let Ok(pairs) = delimiter_pairs(&tokens) else {
-        return Vec::new();
-    };
+    let tokens = &file.tokens;
+    let pairs = &file.pairs;
     let explicit_defaults: BTreeSet<&str> = tokens
         .windows(4)
         .filter(|window| {
             window[0].text == "impl" && window[1].text == "Default" && window[2].text == "for"
         })
-        .map(|window| window[3].text.as_str())
+        .map(|window| window[3].text)
         .collect();
-    let mut line_starts = vec![0usize];
-    line_starts.extend(
-        source
-            .bytes()
-            .enumerate()
-            .filter_map(|(index, byte)| (byte == b'\n').then_some(index + 1)),
-    );
     let mut declarations = Vec::new();
     for index in 0..tokens.len().saturating_sub(2) {
-        if tokens[index].text != "struct" || !is_ident(&tokens[index + 1].text) {
+        if tokens[index].text != "struct" || !is_ident(tokens[index + 1].text) {
             continue;
         }
-        let name = tokens[index + 1].text.clone();
+        let name = tokens[index + 1].text.to_owned();
         let Some(open) = (index + 2..tokens.len())
             .find(|cursor| tokens[*cursor].text == "{" || tokens[*cursor].text == ";")
         else {
@@ -494,7 +487,7 @@ fn struct_declarations(source: &str, path: &str) -> Vec<StructDeclaration> {
             continue;
         }
         let Some(close) = pairs[open] else { continue };
-        let fields = split_field_ranges(&tokens, &pairs, open + 1, close)
+        let fields = split_field_ranges(tokens, pairs, open + 1, close)
             .into_iter()
             .filter_map(|range| {
                 let colon = range.clone().find(|at| tokens[*at].text == ":")?;
@@ -522,9 +515,9 @@ fn struct_declarations(source: &str, path: &str) -> Vec<StructDeclaration> {
                 if name_index + 1 != colon {
                     return None;
                 }
-                let field_name = tokens[name_index].text.clone();
-                let ty = compact(&tokens, colon + 1..range.end);
-                let line = line_starts.partition_point(|start| *start <= tokens[name_index].start);
+                let field_name = tokens[name_index].text.to_owned();
+                let ty = compact(tokens, colon + 1..range.end);
+                let line = file.token_line(name_index);
                 Some((
                     field_name,
                     DeclaredField {
@@ -541,7 +534,7 @@ fn struct_declarations(source: &str, path: &str) -> Vec<StructDeclaration> {
             .take_while(|token| token.text != "}" && token.text != ";")
             .count();
         let prior_boundary = index.saturating_sub(preceding_item_tokens);
-        let prefix = compact(&tokens, prior_boundary..index);
+        let prefix = compact(tokens, prior_boundary..index);
         let has_default = prefix.contains("derive(") && prefix.contains("Default")
             || explicit_defaults.contains(name.as_str());
         declarations.push(StructDeclaration {
@@ -670,16 +663,16 @@ fn struct_literals(source: &str) -> Vec<StructLiteral> {
             Some(close) => close,
             None => continue,
         };
-        let name = tokens[open - 1].text.clone();
+        let name = tokens[open - 1].text.to_owned();
         let fields = split_field_ranges(&tokens, &pairs, open + 1, close)
             .into_iter()
             .filter_map(|range| {
                 let colon = range.clone().find(|at| tokens[*at].text == ":")?;
-                if colon != range.start + 1 || !is_ident(&tokens[range.start].text) {
+                if colon != range.start + 1 || !is_ident(tokens[range.start].text) {
                     return None;
                 }
                 Some(LiteralField {
-                    name: tokens[range.start].text.clone(),
+                    name: tokens[range.start].text.to_owned(),
                 })
             })
             .collect();
@@ -694,22 +687,27 @@ fn default_types(source: &str, declarations: &[StructDeclaration]) -> BTreeSet<S
         .filter(|declaration| declaration.has_default)
         .map(|declaration| declaration.name.clone())
         .collect();
-    if let Ok(tokens) = lex(source) {
-        for window in tokens.windows(4) {
-            if window[0].text == "impl" && window[1].text == "Default" && window[2].text == "for" {
-                defaults.insert(window[3].text.clone());
-            }
+    // 只需四個相鄰 token。整份輸入必須解析成功，才採用找到的 Default。
+    let mut previous = ["", "", ""];
+    let mut found = BTreeSet::new();
+    let result = visit_tokens(source, |token| {
+        if previous == ["impl", "Default", "for"] {
+            found.insert(token.text.to_owned());
         }
+        previous = [previous[1], previous[2], token.text];
+    });
+    if result.is_ok() {
+        defaults.extend(found);
     }
     defaults
 }
 
-fn significant_tokens_linear(tokens: &[Token], ignored: &[bool]) -> Vec<(String, usize)> {
+fn significant_tokens_linear<'a>(tokens: &[Token<'a>], ignored: &[bool]) -> Vec<(&'a str, usize)> {
     tokens
         .iter()
         .enumerate()
         .filter(|(index, _)| !ignored[*index])
-        .map(|(_, token)| (token.text.clone(), token.start))
+        .map(|(_, token)| (token.text, token.start))
         .collect()
 }
 
@@ -744,7 +742,7 @@ fn verified_additive_field_violations_with_declarations(
             Some(close) => close,
             None => continue,
         };
-        let name = new_tokens[opening - 1].text.clone();
+        let name = new_tokens[opening - 1].text.to_owned();
         let ordinal = ordinals.entry(name.clone()).or_default();
         let old_literal = old_literals
             .iter()
@@ -771,7 +769,7 @@ fn verified_additive_field_violations_with_declarations(
             if colon != range.start + 1 {
                 continue;
             }
-            let field = new_tokens[range.start].text.as_str();
+            let field = new_tokens[range.start].text;
             if old_field_names.contains(field) {
                 continue;
             }
@@ -2602,8 +2600,8 @@ struct TestUnit {
     module_path: String,
     name: String,
     line: usize,
-    tokens: String,
-    normalized_tokens: String,
+    tokens: Arc<str>,
+    normalized_tokens: Arc<str>,
     attributes: Vec<String>,
     sources: Vec<Vec<ConditionLink>>,
 }
@@ -2649,11 +2647,38 @@ impl std::error::Error for InventoryError {}
 
 struct ParsedFile<'a> {
     text: &'a str,
-    tokens: Vec<Token>,
+    tokens: Vec<Token<'a>>,
     pairs: Vec<Option<usize>>,
+    newlines: Vec<usize>,
 }
 
-type SourceMap<'a> = BTreeMap<String, Arc<ParsedFile<'a>>>;
+impl<'a> ParsedFile<'a> {
+    fn parse(path: &str, text: &'a str) -> Result<Self, InventoryError> {
+        let tokens = lex(text)
+            .map_err(|offset| parse_byte(path, text, offset, "lexer rejected the source"))?;
+        let pairs = delimiter_pairs(&tokens).map_err(|offset| {
+            let token = tokens
+                .iter()
+                .find(|item| item.start == offset)
+                .map(|item| item.text)
+                .unwrap_or("?");
+            parse_byte(path, text, offset, format!("unmatched delimiter '{token}'"))
+        })?;
+        Ok(Self {
+            text,
+            tokens,
+            pairs,
+            newlines: text.match_indices('\n').map(|(offset, _)| offset).collect(),
+        })
+    }
+
+    fn token_line(&self, index: usize) -> usize {
+        let start = self.tokens[index].start;
+        self.newlines.partition_point(|&offset| offset < start) + 1
+    }
+}
+
+type SourceMap<'a> = BTreeMap<String, &'a str>;
 
 #[derive(Clone, Debug)]
 struct ParsedAttr {
@@ -2698,7 +2723,7 @@ struct Walk<'a, 's> {
     files: &'s SourceMap<'a>,
     units: &'s mut Vec<TestUnit>,
     stack: &'s mut Vec<String>,
-    cache: HashMap<CacheKey, Vec<TestUnit>>,
+    cache: HashMap<CacheKey, (std::ops::Range<usize>, usize)>,
 }
 
 enum ItemEnd {
@@ -2723,10 +2748,7 @@ fn parse_byte(path: &str, text: &str, byte: usize, detail: impl Into<String>) ->
 }
 
 fn token_at<'a>(file: &'a ParsedFile<'_>, index: usize) -> &'a str {
-    file.tokens
-        .get(index)
-        .map(|token| token.text.as_str())
-        .unwrap_or("")
+    token_str(&file.tokens, index)
 }
 
 fn parse_at(
@@ -2999,11 +3021,11 @@ fn function_fn_index(tokens: &[Token], index: usize, end: usize) -> Option<usize
         if cursor >= end {
             return None;
         }
-        match tokens[cursor].text.as_str() {
+        match tokens[cursor].text {
             "const" | "async" | "unsafe" => cursor += 1,
             "extern" => {
                 cursor += 1;
-                if cursor < end && string_literal(&tokens[cursor].text).is_some() {
+                if cursor < end && string_literal(tokens[cursor].text).is_some() {
                     cursor += 1;
                 }
             }
@@ -3025,14 +3047,14 @@ fn cfg_attr_assigns_path(tokens: &[Token], start: usize, end: usize) -> bool {
 }
 
 fn path_attribute_value(tokens: &[Token], start: usize, close: usize) -> Result<String, String> {
-    if tokens.get(start).map(|token| token.text.as_str()) != Some("path")
-        || tokens.get(start + 1).map(|token| token.text.as_str()) != Some("=")
+    if tokens.get(start).map(|token| token.text) != Some("path")
+        || tokens.get(start + 1).map(|token| token.text) != Some("=")
     {
         return Err("unrecognized path attribute".to_owned());
     }
     let Some(value) = tokens
         .get(start + 2)
-        .and_then(|token| string_literal(&token.text))
+        .and_then(|token| string_literal(token.text))
     else {
         return Err("path attribute value is not a string literal".to_owned());
     };
@@ -3042,11 +3064,8 @@ fn path_attribute_value(tokens: &[Token], start: usize, close: usize) -> Result<
     Ok(value)
 }
 
-fn token_str(tokens: &[Token], index: usize) -> &str {
-    tokens
-        .get(index)
-        .map(|token| token.text.as_str())
-        .unwrap_or("")
+fn token_str<'a>(tokens: &[Token<'a>], index: usize) -> &'a str {
+    tokens.get(index).map(|token| token.text).unwrap_or("")
 }
 
 /// The lexer keeps `::` as two `:` tokens.
@@ -3255,7 +3274,7 @@ enum IncludeArg {
 fn parse_include_arg(file: &ParsedFile<'_>, open: usize, close: usize) -> Option<IncludeArg> {
     let tokens = &file.tokens;
     if close == open + 2 {
-        return string_literal(&tokens.get(open + 1)?.text).map(IncludeArg::Relative);
+        return string_literal(tokens.get(open + 1)?.text).map(IncludeArg::Relative);
     }
     if token_at(file, open + 1) != "concat" || token_at(file, open + 2) != "!" {
         return None;
@@ -3438,46 +3457,14 @@ fn take_function(
             physical_path: scope.path.clone(),
             module_path: scope.module_path.clone(),
             name,
-            line: line_number(file.text, file.tokens[fn_at].start),
-            tokens: compact(&file.tokens, item_start..body_end),
-            normalized_tokens: normalized_token_stream(&file.tokens, item_start..body_end),
+            line: file.token_line(fn_at),
+            tokens: compact(&file.tokens, item_start..body_end).into(),
+            normalized_tokens: normalized_token_stream(&file.tokens, item_start..body_end).into(),
             attributes: attribute_texts(attrs),
             sources: vec![scope.chain.clone()],
         });
     }
     Ok(body_end)
-}
-
-fn replay_cached(units: &mut Vec<TestUnit>, cached: &[TestUnit], prefix: &[ConditionLink]) {
-    for unit in cached {
-        let mut copy = unit.clone();
-        for chain in &mut copy.sources {
-            let suffix = std::mem::take(chain);
-            let mut full = prefix.to_vec();
-            full.extend(suffix);
-            *chain = full;
-        }
-        units.push(copy);
-    }
-}
-
-fn cache_suffix(units: &[TestUnit], prefix_len: usize) -> Result<Vec<TestUnit>, InventoryError> {
-    let mut cached = Vec::with_capacity(units.len());
-    for unit in units {
-        let mut copy = unit.clone();
-        for chain in &mut copy.sources {
-            if chain.len() < prefix_len {
-                return Err(InventoryError::Parse {
-                    path: unit.physical_path.clone(),
-                    line: unit.line,
-                    detail: "collection chain lost its import prefix".to_owned(),
-                });
-            }
-            chain.drain(0..prefix_len);
-        }
-        cached.push(copy);
-    }
-    Ok(cached)
 }
 
 impl<'a, 's> Walk<'a, 's> {
@@ -3489,7 +3476,7 @@ impl<'a, 's> Walk<'a, 's> {
                 detail: format!("module cycle includes {}", enter.path),
             });
         }
-        let Some(file) = self.files.get(&enter.path).cloned() else {
+        let Some(&text) = self.files.get(&enter.path) else {
             return Err(InventoryError::Parse {
                 path: enter.path.clone(),
                 line: 1,
@@ -3509,10 +3496,18 @@ impl<'a, 's> Walk<'a, 's> {
             mod_dir: mod_dir.clone(),
             crate_root: enter.crate_root,
         };
-        if let Some(hit) = self.cache.get(&key).cloned() {
-            replay_cached(self.units, &hit, &enter.chain);
+        // 走訪期間 units 只會追加。共用原本的範圍，每次引用仍換上該次的條件鏈。
+        if let Some((range, prefix_len)) = self.cache.get(&key) {
+            for index in range.clone() {
+                let mut copy = self.units[index].clone();
+                for chain in &mut copy.sources {
+                    chain.splice(..*prefix_len, enter.chain.iter().cloned());
+                }
+                self.units.push(copy);
+            }
             return Ok(());
         }
+        let file = ParsedFile::parse(&enter.path, text)?;
         let prefix_len = enter.chain.len();
         let mut chain = enter.chain;
         if enter.crate_root {
@@ -3530,15 +3525,23 @@ impl<'a, 's> Walk<'a, 's> {
         let scanned = self.scan_module(&file, &scope, 0, file.tokens.len());
         self.stack.pop();
         scanned?;
-        let produced = self.units[before..].to_vec();
-        let stored = cache_suffix(&produced, prefix_len)?;
-        self.cache.insert(key, stored);
+        for unit in &self.units[before..] {
+            if unit.sources.iter().any(|chain| chain.len() < prefix_len) {
+                return Err(InventoryError::Parse {
+                    path: unit.physical_path.clone(),
+                    line: unit.line,
+                    detail: "collection chain lost its import prefix".to_owned(),
+                });
+            }
+        }
+        self.cache
+            .insert(key, (before..self.units.len(), prefix_len));
         Ok(())
     }
 
     fn scan_module(
         &mut self,
-        file: &Arc<ParsedFile<'a>>,
+        file: &ParsedFile<'a>,
         scope: &ScanScope,
         start: usize,
         end: usize,
@@ -3558,7 +3561,7 @@ impl<'a, 's> Walk<'a, 's> {
                 ));
             }
             if matches!(attr.kind, AttrKind::Cfg) {
-                inner_line = line_number(file.text, file.tokens[index].start);
+                inner_line = file.token_line(index);
                 inner_conditions.push(attr.compact);
             }
             index = next;
@@ -3641,7 +3644,7 @@ impl<'a, 's> Walk<'a, 's> {
 
     fn dispatch_item(
         &mut self,
-        file: &Arc<ParsedFile<'a>>,
+        file: &ParsedFile<'a>,
         scope: &ScanScope,
         attrs: &[ParsedAttr],
         item_start: usize,
@@ -3718,7 +3721,7 @@ impl<'a, 's> Walk<'a, 's> {
 
     fn take_macro_or_unknown(
         &mut self,
-        file: &Arc<ParsedFile<'a>>,
+        file: &ParsedFile<'a>,
         scope: &ScanScope,
         attrs: &[ParsedAttr],
         index: usize,
@@ -3761,7 +3764,7 @@ impl<'a, 's> Walk<'a, 's> {
             if !conditions.is_empty() {
                 inner.chain.push(condition_link(
                     &scope.path,
-                    line_number(file.text, file.tokens[index].start),
+                    file.token_line(index),
                     "inner",
                     "proptest",
                     conditions,
@@ -3813,7 +3816,7 @@ impl<'a, 's> Walk<'a, 's> {
         let mut chain = scope.chain.clone();
         chain.push(condition_link(
             &scope.path,
-            line_number(file.text, file.tokens[index].start),
+            file.token_line(index),
             "include",
             &resolved,
             conditions,
@@ -3838,7 +3841,7 @@ impl<'a, 's> Walk<'a, 's> {
 
     fn take_module(
         &mut self,
-        file: &Arc<ParsedFile<'a>>,
+        file: &ParsedFile<'a>,
         scope: &ScanScope,
         attrs: &[ParsedAttr],
         index: usize,
@@ -3854,7 +3857,7 @@ impl<'a, 's> Walk<'a, 's> {
                 "test attribute is only valid on a function",
             ));
         }
-        let mod_line = line_number(file.text, file.tokens[index].start);
+        let mod_line = file.token_line(index);
         let (after_name, name) = read_name(file, &scope.path, index + 1, end)?;
         let mut chain = scope.chain.clone();
         chain.push(condition_link(
@@ -3952,28 +3955,15 @@ fn inventory_files(files: &[(&str, &str)]) -> Result<Vec<TestUnit>, InventoryErr
     if files.is_empty() {
         return Err(InventoryError::Empty);
     }
-    let mut parsed = SourceMap::new();
+    let mut sources = SourceMap::new();
     for (path, text) in files {
-        let tokens = lex(text)
-            .map_err(|offset| parse_byte(path, text, offset, "lexer rejected the source"))?;
-        let pairs = delimiter_pairs(&tokens).map_err(|offset| {
-            let token = tokens
-                .iter()
-                .find(|item| item.start == offset)
-                .map(|item| item.text.as_str())
-                .unwrap_or("?");
-            parse_byte(path, text, offset, format!("unmatched delimiter '{token}'"))
-        })?;
-        let file = Arc::new(ParsedFile {
-            text,
-            tokens,
-            pairs,
-        });
-        if parsed.insert((*path).to_owned(), file).is_some() {
+        // 保留原本依檔案順序回報的第一個錯誤，包含未被任何 module 引用的檔案。
+        ParsedFile::parse(path, text)?;
+        if sources.insert((*path).to_owned(), *text).is_some() {
             return Err(parse_byte(path, text, 0, "duplicate source path"));
         }
     }
-    let roots: Vec<String> = parsed
+    let roots: Vec<String> = sources
         .keys()
         .filter(|path| is_crate_root(path))
         .cloned()
@@ -3982,7 +3972,7 @@ fn inventory_files(files: &[(&str, &str)]) -> Result<Vec<TestUnit>, InventoryErr
     let mut stack = Vec::new();
     {
         let mut walk = Walk {
-            files: &parsed,
+            files: &sources,
             units: &mut units,
             stack: &mut stack,
             cache: HashMap::new(),
@@ -4094,11 +4084,12 @@ fn diff_inventories(baseline: &[TestUnit], candidate: &[TestUnit]) -> InventoryD
             diff.missing
                 .extend(left[paired..].iter().map(|unit| (*unit).clone()));
         }
-        unmatched_candidates.extend(right[paired..].iter().map(|unit| (*unit).clone()));
+        unmatched_candidates.extend_from_slice(&right[paired..]);
     }
     diff.rename_candidates = unmatched_candidates
         .into_iter()
         .filter(|unit| files_with_missing.contains(unit.physical_path.as_str()))
+        .cloned()
         .collect();
     diff
 }
@@ -4168,11 +4159,11 @@ fn inventory_candidate_sources(
     sources: &[CrateSource],
 ) -> Result<Vec<TestUnit>, InventoryError> {
     let mut known_paths = BTreeSet::new();
-    let mut owned_files: BTreeMap<String, String> = BTreeMap::new();
+    let mut files = BTreeMap::new();
     for source in sources {
         known_paths.insert(source.relative_path.as_str());
         if let CandidateSource::Text(text) = &source.candidate {
-            owned_files.insert(source.relative_path.clone(), text.clone());
+            files.insert(source.relative_path.clone(), Cow::Borrowed(text.as_str()));
         }
     }
     let crates_dir = root.join("crates");
@@ -4196,12 +4187,12 @@ fn inventory_candidate_sources(
                     detail,
                 }
             })?;
-            owned_files.insert(relative_path, text);
+            files.insert(relative_path, Cow::Owned(text));
         }
     }
-    let file_refs: Vec<(&str, &str)> = owned_files
+    let file_refs: Vec<(&str, &str)> = files
         .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .map(|(path, text)| (path.as_str(), text.as_ref()))
         .collect();
     inventory_files(&file_refs)
 }
@@ -4250,7 +4241,7 @@ fn flattened_conditions(item: &TestUnit) -> Vec<Vec<String>> {
 
 fn test_body_tokens(unit: &TestUnit) -> String {
     let Ok(tokens) = lex(&unit.normalized_tokens) else {
-        return unit.normalized_tokens.clone();
+        return unit.normalized_tokens.to_string();
     };
     let start = tokens
         .iter()
@@ -4279,10 +4270,8 @@ fn source_line_for_unit_offset(source: &str, unit: &TestUnit, body_offset: usize
             let candidate = source_tokens.get(start..start + target_index)?;
             candidate
                 .iter()
-                .map(|token| token.text.as_str())
-                .eq(body_tokens[..target_index]
-                    .iter()
-                    .map(|token| token.text.as_str()))
+                .map(|token| token.text)
+                .eq(body_tokens[..target_index].iter().map(|token| token.text))
                 .then_some(start)
         });
     let Some(start) = start else { return unit.line };
@@ -4579,16 +4568,10 @@ proptest::proptest! {\n\
                     source_line_for_unit_offset(candidate_source, candidate_unit, offset);
                 let before_tokens = lex(&baseline_body).unwrap_or_default();
                 let after_tokens = lex(&candidate_body).unwrap_or_default();
-                let before_normalized = before_tokens
-                    .iter()
-                    .map(|token| token.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let after_normalized = after_tokens
-                    .iter()
-                    .map(|token| token.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let before_normalized =
+                    normalized_token_stream(&before_tokens, 0..before_tokens.len());
+                let after_normalized =
+                    normalized_token_stream(&after_tokens, 0..after_tokens.len());
                 body_differences.push(format!("{} [{}] {}: baseline line {}, candidate line {}, normalized token offset {}: baseline_tokens=[{}], candidate_tokens=[{}]", baseline_unit.physical_path, baseline_unit.module_path, baseline_unit.name, baseline_unit.line, candidate_line, offset, before_normalized, after_normalized));
             }
         }
@@ -5100,6 +5083,7 @@ fn scan_worktree_sources(
         }
     }
     let defaults = default_types(&declarations, &candidate_structs);
+    drop(declarations);
     let mut proofs = BTreeSet::new();
     let mut observed = Vec::new();
     let mut matched = BTreeSet::new();
@@ -5110,15 +5094,15 @@ fn scan_worktree_sources(
         .flat_map(|unit| unit.sources.iter())
         .filter_map(|chain| chain.first().map(|link| link.path.as_str()))
         .collect();
+    let by_name = grouped_units(&candidate);
     for old in &baseline {
-        let exact: Vec<_> = candidate
-            .iter()
-            .filter(|new| {
-                new.physical_path == old.physical_path
-                    && new.module_path == old.module_path
-                    && new.name == old.name
-            })
-            .collect();
+        let lookup = |name| {
+            by_name
+                .get(&(old.physical_path.as_str(), old.module_path.as_str(), name))
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
+        let exact = lookup(old.name.as_str());
         if exact.len() > 1 {
             return Err(format!(
                 "ambiguous baseline unit {}:{}",
@@ -5129,14 +5113,7 @@ fn scan_worktree_sources(
             exact_matches += 1;
             *new
         } else if let Some(&target_name) = renames.get(old.name.as_str()) {
-            let renamed: Vec<_> = candidate
-                .iter()
-                .filter(|new| {
-                    new.physical_path == old.physical_path
-                        && new.module_path == old.module_path
-                        && new.name == target_name
-                })
-                .collect();
+            let renamed = lookup(target_name);
             if renamed.len() != 1 {
                 return Err(format!(
                     "schema rename for {} must have exactly one live target",
@@ -5797,5 +5774,38 @@ fn m5_chd12_r41_layout_owner_helper_has_only_authorized_identity_delta() {
         canonical_unit_tokens(
             "fn owner() -> (u32,u32) { crate::platform::unix::current_uid_gid() }"
         )
+    );
+}
+
+#[test]
+fn m5_chd12_inventory_reports_first_invalid_source_before_following_imports() {
+    let root = "crates/demo/src/lib.rs";
+    let unused = "crates/demo/src/unused.rs";
+    let error = inventory_files(&[
+        (root, "mod missing;"),
+        (unused, "// 測試\r\nfn item() {\n]"),
+        (root, ""),
+    ])
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("{unused}:3: unmatched delimiter ']'")
+    );
+
+    let error = inventory_files(&[(root, ""), (root, "\n\"")]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("{root}:2: lexer rejected the source")
+    );
+}
+
+#[test]
+fn m5_chd12_unfinished_input_cannot_prove_default() {
+    let declarations = struct_declarations("#[derive(Default)] struct A {}", "demo.rs");
+    let source = "impl Default for B {}";
+    assert!(default_types(source, &declarations).contains("B"));
+    assert_eq!(
+        default_types(&format!("{source} /*"), &declarations),
+        BTreeSet::from(["A".to_owned()])
     );
 }

@@ -54,3 +54,37 @@ all = "deny"
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+# 整合測試會複製並核對多份執行檔。省去 DWARF 和符號表，保留測試斷言與溢位檢查。
+[profile.test]
+strip = "symbols"
+debug = 0
+
+# 讓重複執行的 SQLite 查詢與領域資料解碼使用最佳化，保留測試的所有檢查。
+[profile.test.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.test.package.rusqlite]
+opt-level = 2
+
+[profile.test.package.serde_json]
+opt-level = 2
+
+[profile.test.package.thala-store]
+opt-level = 1
+
+[profile.test.package.thala-domain]
+opt-level = 1
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# 領域、git 操作、命令列解析以大小為主。SQLite 維持等級 2。
+[profile.release.package]
+libsqlite3-sys = { opt-level = 2 }
+thala-domain = { opt-level = "z" }
+clap_builder = { opt-level = "z" }
+thala-git = { opt-level = "z" }

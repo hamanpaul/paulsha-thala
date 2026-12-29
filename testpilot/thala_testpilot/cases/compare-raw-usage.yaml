@@ -1,0 +1,16 @@
+id: compare-raw-usage
+name: 核對原始用量和審查紀錄的結果、錯誤與峰值用量
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - raw-usage
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    cases: 3072
+    samples: 126
+    workloads: 7

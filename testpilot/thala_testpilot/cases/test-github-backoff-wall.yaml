@@ -1,0 +1,28 @@
+id: test-github-backoff-wall
+name: 以系統時間核對 GitHub 403 的兩次重試與三段退避
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --config
+  - 'env.THALA_TEST_FORGE_WALL_CLOCK="1"'
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - github_refresh
+  - --
+  - --exact
+  - c6_subset_github_403_backoff_monitor_responsive
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 1
+    failed: 0
+    ignored: 0

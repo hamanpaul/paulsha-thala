@@ -1,0 +1,20 @@
+id: compare-host-manifest
+name: 比對核對含 1 GiB 合成檔案的 evidence 清單的結果、耗時與記憶體
+tools:
+- git
+- bash
+- python3
+steps:
+- id: run
+  command:
+  - host-audit
+  - manifest
+  timeout: 900
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+  at_least:
+    equal_fields: 3
+    elapsed_ns: 1
+    peak_rss_kib: 1

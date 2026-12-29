@@ -871,24 +871,32 @@ pub fn rollup_range_eligible(
 
 /// r2：同一 job 的 AgentExited 與 BeforeHarvest 摘要必須相同；缺任一 → WorktreeChanged（fail-closed）。
 pub fn worktree_digest_verdict(rows: &[WorktreeDigestRecord]) -> Vec<WitnessVerdict> {
-    let mut jobs: Vec<&JobRef> = Vec::new();
+    // 依 job 首次出現的順序輸出。與 max_by_key 相同，序號相同時取最後一列。
+    let mut index = BTreeMap::new();
+    let mut jobs = Vec::new();
     for row in rows {
-        if !jobs.contains(&&row.job) {
-            jobs.push(&row.job);
+        let position = *index.entry(&row.job).or_insert_with(|| {
+            jobs.push((&row.job, None, None));
+            jobs.len() - 1
+        });
+        let (_, exited, harvest) = &mut jobs[position];
+        let latest = match row.checkpoint {
+            JobCheckpointKind::BeforeAgent => continue,
+            JobCheckpointKind::AgentExited => exited,
+            JobCheckpointKind::BeforeHarvest => harvest,
+        };
+        if latest.map_or(true, |prev: &WorktreeDigestRecord| {
+            row.recorded_seq >= prev.recorded_seq
+        }) {
+            *latest = Some(row);
         }
     }
     jobs.into_iter()
-        .filter(|job| {
-            let digest = |checkpoint| {
-                rows.iter()
-                    .filter(|row| &&row.job == job && row.checkpoint == checkpoint)
-                    .max_by_key(|row| row.recorded_seq)
-                    .map(|row| (&row.head_commit, &row.tree_digest))
-            };
-            let exited = digest(JobCheckpointKind::AgentExited);
-            exited.is_none() || exited != digest(JobCheckpointKind::BeforeHarvest)
+        .filter(|(_, exited, harvest)| {
+            !matches!((exited, harvest), (Some(a), Some(b))
+                if a.head_commit == b.head_commit && a.tree_digest == b.tree_digest)
         })
-        .map(|job| WitnessVerdict::WorktreeChanged {
+        .map(|(job, _, _)| WitnessVerdict::WorktreeChanged {
             job: job.clone(),
             from: JobCheckpointKind::AgentExited,
             to: JobCheckpointKind::BeforeHarvest,
@@ -1797,6 +1805,36 @@ mod tests {
             ),
             Some("ops:op-1".into())
         );
+    }
+
+    #[test]
+    fn digest_verdict_preserves_attempt_order_and_last_equal_sequence() {
+        use JobCheckpointKind::*;
+        let row = |attempt, checkpoint, seq, tree: &str| WorktreeDigestRecord {
+            job: JobRef {
+                job: crate::ids::JobId::from("job"),
+                attempt,
+            },
+            checkpoint,
+            head_commit: "head".into(),
+            tree_digest: tree.into(),
+            recorded_unix: 0,
+            recorded_seq: Seq(seq),
+        };
+        let rows = [
+            row(3, BeforeAgent, 1, "x"),
+            row(2, BeforeHarvest, 4, "y"),
+            row(1, AgentExited, 2, "x"),
+            row(2, AgentExited, 3, "x"),
+            row(2, AgentExited, 3, "y"),
+            row(2, AgentExited, 2, "x"),
+        ];
+        let changed = |i: usize| WitnessVerdict::WorktreeChanged {
+            job: rows[i].job.clone(),
+            from: AgentExited,
+            to: BeforeHarvest,
+        };
+        assert_eq!(worktree_digest_verdict(&rows), [changed(0), changed(2)]);
     }
 
     #[test]

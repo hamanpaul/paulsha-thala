@@ -1,0 +1,17 @@
+id: probe-snapshot-order
+name: 核對六種 snapshot 查詢的隔離、排序、內容和耗時
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - snapshot-filters
+  - ordering
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    checks: 120
+    samples: 48

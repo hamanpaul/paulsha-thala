@@ -458,6 +458,19 @@ class EvidenceTests(unittest.TestCase):
             actions=['啟動 job unit-gate'])))
         self.finish_runtime(data).finish(job)
 
+    def test_upgrade_waits_only_for_pending_worktree_handoff(self):
+        driver = load_driver()
+        job = dict(job_id='review', attempt=2, state='ready')
+        data = dict(jobs=[job], worktrees=[])
+        self.assertTrue(driver.worktrees_handed_off(data))
+        data['worktrees'].extend([dict(job_id='review', attempt=1, deleted_seq=None),
+                                   dict(job_id='review', attempt=2, deleted_seq=14)])
+        self.assertTrue(driver.worktrees_handed_off(data))
+        data['worktrees'].append(dict(job_id='review', attempt=2, deleted_seq=None))
+        self.assertFalse(driver.worktrees_handed_off(data))
+        job['state'] = 'launched'
+        self.assertTrue(driver.worktrees_handed_off(data))
+
     def test_upgrade_stop_boundary_requires_applied_collection_without_retry(self):
         driver = load_driver()
         job, data = self.finish_observation()
@@ -577,6 +590,23 @@ class EvidenceTests(unittest.TestCase):
             runner.suite_case('uid', 'root')
         self.assertEqual(calls[0][1]['user'], '40000:40000')
         self.assertEqual(calls[1][1]['user'], '0:0')
+
+    def test_deployment_cgroup_visible_only_in_uid_root_with_sysfs_hidden(self):
+        runner = object.__new__(load_driver().Driver)
+        runner.prefix = 'thala-wp14-fixture'
+        runner.suite = 'm3-suite'
+        runner.containers = []
+        calls = []
+        runner.dock = lambda *args, **kwargs: calls.append(args)
+        for suite, selection in [('uid', 'root'), ('uid', 'ordinary'), ('trust', 'root')]:
+            runner.suite_case(suite, selection)
+        self.assertEqual(len(calls), 3)
+        for index, args in enumerate(calls):
+            self.assertEqual('--cgroupns=host' in args, index == 0)
+            self.assertEqual('/sys/fs/cgroup:ro,nosuid,nodev,noexec' in args, index == 0)
+            self.assertEqual(args[args.index('--network') + 1], 'none')
+            self.assertIn('--read-only', args)
+            self.assertIn('--cap-drop=ALL', args)
 
     def test_uid_daemon_root_mounts_independent_blank_volumes(self):
         driver = load_driver()
@@ -1089,14 +1119,19 @@ class SourceBindingTests(unittest.TestCase):
         self.runner.labels = {'org.opencontainers.image.revision': 'f' * 40}
         for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
             (self.root / name).write_text('fixture input')
-        for name in ('crates', 'docs', 'scripts', 'docker'):
+        for name in ('crates', 'docs', 'scripts', 'docker', 'config'):
             (self.root / name).mkdir()
+        (self.root / 'config/scheduling.json').write_text('fixture scheduling')
+        (self.root / 'config/unrelated.json').write_text('unrelated')
         self.runner.work = self.root / 'build'
         self.runner.work.mkdir()
         self.runner.prefix, self.runner.images = 'thala-wp14-source', []
 
         def docker(*args, **kwargs):
             if args[0] == 'build':
+                config = self.runner.work / 'source/config'
+                self.assertEqual((config / 'scheduling.json').read_text(), 'fixture scheduling')
+                self.assertFalse((config / 'unrelated.json').exists())
                 recipe = (self.runner.work / 'suite.Dockerfile').read_text()
                 self.assertIn('THALA_BUILD_SOURCE_TREE=' + self.tree + '\n', recipe)
                 self.assertNotIn('THALA_BUILD_SOURCE_TREE=' + 'f' * 40, recipe)

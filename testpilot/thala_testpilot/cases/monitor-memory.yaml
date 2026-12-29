@@ -1,0 +1,15 @@
+id: monitor-memory
+name: 分開量測 32 條唯讀連線的 SQLite schema、分頁與陳述式
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - connection-memory
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    clients: 32
+    modes: 3

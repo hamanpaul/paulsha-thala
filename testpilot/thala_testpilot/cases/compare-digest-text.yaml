@@ -1,0 +1,18 @@
+id: compare-digest-text
+name: 逐字元比對摘要的 JSON 讀寫、跳脫與錯誤位置
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - digest_text
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 8832
+    workloads: 5
+    samples: 40

@@ -39,22 +39,94 @@ CLAIM_TEMPLATE = Path(__file__).with_name("fixtures") / "m5-fault-gate" / "injec
 SUCCESS_TIMEOUT_S = 12.0
 TIMEOUT_PATH_S = 0.05
 
+# 模擬指令各自啟動數千次，只需要標準 JSON 的預設格式。可用時直接使用
+# CPython 的同一組編解碼器，避免每次匯入正規表示式。其他版本照常用 json。
+FAKE_PYTHON = r'''#!@PYTHON@ -ISB
+import os, sys
+try:
+    import _json
+    from types import SimpleNamespace
+    _scan = _json.make_scanner(SimpleNamespace(
+        strict=True, object_hook=None, object_pairs_hook=None,
+        parse_int=int, parse_float=float, parse_constant=float,
+    ))
+    _encode = _json.make_encoder(
+        {}, None, _json.encode_basestring_ascii, None, ': ', ', ', False, False, True,
+    )
+except (ImportError, AttributeError, TypeError):
+    import json
+else:
+    def _read(text):
+        if isinstance(text, str):
+            try:
+                value, end = _scan(text, 0)
+                if not text[end:].strip(' \r\n\t'):
+                    return value
+            except (StopIteration, ValueError, RecursionError):
+                pass
+        import json
+        return json.loads(text)
+
+    def _write(value):
+        try:
+            return ''.join(_encode(value, 0))
+        except (ValueError, TypeError, RecursionError):
+            import json
+            return json.dumps(value)
+
+    def _dump(value, target):
+        target.write(_write(value))
+
+    json = SimpleNamespace(loads=_read, dumps=_write, load=lambda f: _read(f.read()), dump=_dump)
+'''
+
+
+class FakeJsonTests(unittest.TestCase):
+    def test_fixture_defaults_match_json(self):
+        scope = {}
+        with patch.dict(sys.modules, {"_json": None}):
+            exec(FAKE_PYTHON, scope)
+            self.assertIs(scope["json"], json)
+        exec(FAKE_PYTHON, scope)
+        codec = scope["json"]
+        for text in (
+            '{"name":"測試😀","values":[1,0,-1.25,null,true,false]}',
+            r'{"key":1,"key":2,"quote":"\"\\\n","escaped":"\ud83d\ude00"}',
+            ' [1,2] ', '{}\n', 'NaN', 'Infinity', '-Infinity',
+        ):
+            expected = json.dumps(json.loads(text))
+            self.assertEqual(codec.dumps(codec.loads(text)), expected)
+            output = io.StringIO()
+            self.assertIsNone(codec.dump(codec.load(io.StringIO(text)), output))
+            self.assertEqual(output.getvalue(), expected)
+        for text in ('', '[1,]', 'null 2', '{"x":'):
+            with self.assertRaises(json.JSONDecodeError) as standard:
+                json.loads(text)
+            with self.assertRaises(json.JSONDecodeError) as fake:
+                codec.loads(text)
+            self.assertEqual(str(fake.exception), str(standard.exception))
+
+
 # Fake docker: state lives in a directory baked in at generation time, because
 # the host passes docker only a filtered environment (wp14.py convention).
 # Responses come from spec.json by verb or by fixture mode (the argument after
 # `-c <source>`); a list answers successive calls and repeats its last entry.
-FAKE_DOCKER = r'''#!/usr/bin/env python3
-import base64, json, os, pathlib, sys, threading, time
-STATE = pathlib.Path(@STATE@)
+FAKE_DOCKER = FAKE_PYTHON + r'''import time
+STATE = @STATE@
 args = sys.argv[1:]
-with (STATE / "calls.jsonl").open("a") as log:
+with open(os.path.join(STATE, "calls.jsonl"), "a") as log:
     log.write(json.dumps({"argv": args, "home": os.environ.get("HOME")}) + "\n")
-spec = json.loads((STATE / "spec.json").read_text())
+with open(os.path.join(STATE, "spec.json")) as source:
+    spec = json.load(source)
 def load(name, default):
-    path = STATE / name
-    return json.loads(path.read_text()) if path.exists() else default
+    path = os.path.join(STATE, name)
+    if not os.path.exists(path):
+        return default
+    with open(path) as source:
+        return json.load(source)
 def save(name, value):
-    (STATE / name).write_text(json.dumps(value))
+    with open(os.path.join(STATE, name), "w") as target:
+        target.write(json.dumps(value))
 live = load("containers.json", {})
 volumes = load("volumes.json", [])
 def respond(key):
@@ -68,9 +140,11 @@ def respond(key):
     return entry
 def finish(entry):
     if entry.get("block"):
+        import threading
         threading.Event().wait()  # Never succeeds; the caller must time out and kill us.
     time.sleep(entry.get("sleep", 0))
     if "stdout_b64" in entry:
+        import base64
         sys.stdout.buffer.write(base64.b64decode(entry["stdout_b64"]))
     else:
         sys.stdout.write(entry.get("stdout", ""))
@@ -152,9 +226,10 @@ if args[:1] == ["run"]:
     if "-d" in args:
         for mount in args:
             if mount.startswith("type=bind,src=") and ",dst=/etc/thala,readonly" in mount:
+                import pathlib
                 source = pathlib.Path(mount.split("src=", 1)[1].split(",dst=", 1)[0]) / "daemon.json"
                 if source.is_file():
-                    (STATE / "daemon-config.json").write_text(source.read_text())
+                    (pathlib.Path(STATE) / "daemon-config.json").write_text(source.read_text())
         entry = respond("boot")
         if not entry.get("rc") or entry.get("leak"):
             live[name] = "running"
@@ -162,7 +237,8 @@ if args[:1] == ["run"]:
         finish(entry if entry.get("rc") else dict(entry, stdout="f" * 64 + "\n"))
     key = mode()
     if "-i" in args:
-        (STATE / ("stdin-" + key + ".bin")).write_bytes(sys.stdin.buffer.read())
+        with open(os.path.join(STATE, "stdin-" + key + ".bin"), "wb") as target:
+            target.write(sys.stdin.buffer.read())
     entry = respond(key)
     live[name] = "running"
     save("containers.json", live)
@@ -226,7 +302,8 @@ class FakeDocker:
         self.bin.mkdir()
         self.state.mkdir()
         docker = self.bin / "docker"
-        docker.write_text(FAKE_DOCKER.replace("@STATE@", repr(str(self.state)))
+        docker.write_text(FAKE_DOCKER.replace("@PYTHON@", sys.executable)
+                          .replace("@STATE@", repr(str(self.state)))
                           .replace("@GENERATOR@", repr("/usr/local/libexec/thala-m5-fake-freeze")),
                           encoding="utf-8")
         docker.chmod(0o700)
@@ -304,8 +381,7 @@ class GcReadbackTests(unittest.TestCase):
         self.log = self.root / "calls.jsonl"
         self.responses = self.root / "responses.json"
         self.ctl = self.root / "thala-ctl"
-        self.ctl.write_text("""#!/usr/bin/env python3
-import json, os, sys
+        self.ctl.write_text(FAKE_PYTHON.replace("@PYTHON@", sys.executable) + """
 with open(os.environ['FAKE_CTL_LOG'], 'a') as target:
     target.write(json.dumps(sys.argv[1:]) + '\\n')
 with open(os.environ['FAKE_CTL_RESPONSES']) as source:
@@ -549,9 +625,8 @@ FREEZE_LINE = (f"freeze={DIGEST} rc_build_id={'b' * 64} trial_branch=m5-trial in
                "evidence_branch=m5-evidence installed_unix=1")
 # Fake thala-ctl: argv joined by spaces selects the response; a list answers
 # successive calls and repeats its last entry (like FAKE_DOCKER).
-FAKE_CTL = r'''#!@PYTHON@
-import json, os, sys
-argv = sys.argv[1:]
+# 這些模擬指令只使用標準函式庫。隔離 Python 搜尋路徑，省去每次載入 site 和寫入 bytecode。
+FAKE_CTL = FAKE_PYTHON + r'''argv = sys.argv[1:]
 with open(os.environ['FAKE_CTL_LOG'], 'a') as target:
     target.write(json.dumps(argv) + '\n')
 with open(os.environ['FAKE_CTL_RESPONSES']) as source:
@@ -1444,24 +1519,46 @@ sys.stderr.write(spec.get("stderr", ""))
 sys.exit(spec["rc"])
 '''
 # Fake thala-ctl for the F-INJ-12 host (the driver it would run is faked above).
-FAKE_HOST_CTL = r'''#!@PYTHON@
-import json, os, pathlib, sys
-STATE = pathlib.Path(@STATE@)
+# 兩個模擬 thala-ctl 共用讀檔、記錄及依次回覆的流程。每次呼叫仍另起程序。
+SCRIPTED_CTL = FAKE_PYTHON + r'''STATE = @STATE@
 args = sys.argv[1:]
-cohort = pathlib.Path(os.environ.get("THALA_HOST_ROOT", "/nonexistent")) / "config/m5-inject/m5-inj12-cohort.json"
-with (STATE / "ctl-calls.jsonl").open("a") as log:
-    log.write(json.dumps({"argv": args, "container": os.environ.get("THALA_CONTAINER"),
-                          "cohort": json.loads(cohort.read_text()) if cohort.exists() else None}) + "\n")
-entry = json.loads((STATE / "ctl-spec.json").read_text()).get(" ".join(args))
-if entry is None:
-    sys.exit(99)
-if isinstance(entry, list):
-    counts = STATE / "ctl-counts.json"
-    seen = json.loads(counts.read_text()) if counts.exists() else {}
-    index = seen.get(" ".join(args), 0)
-    seen[" ".join(args)] = index + 1
-    counts.write_text(json.dumps(seen))
-    entry = entry[min(index, len(entry) - 1)]
+root = os.path.join(os.environ.get("THALA_HOST_ROOT", "/nonexistent"), "config")
+
+def load(name):
+    path = os.path.join(root, name)
+    if os.path.exists(path):
+        with open(path) as source:
+            return json.load(source)
+
+def reply(details, report_missing=False):
+    with open(os.path.join(STATE, "ctl-calls.jsonl"), "a") as log:
+        log.write(json.dumps({"argv": args, **details()}) + "\n")
+    key = " ".join(args)
+    with open(os.path.join(STATE, "ctl-spec.json")) as source:
+        entry = json.load(source).get(key)
+    if entry is None:
+        if report_missing:
+            sys.stderr.write("missing " + key + "\n")
+        sys.exit(99)
+    if isinstance(entry, list):
+        path = os.path.join(STATE, "ctl-counts.json")
+        seen = {}
+        if os.path.exists(path):
+            with open(path) as source:
+                seen = json.load(source)
+        index = seen.get(key, 0)
+        seen[key] = index + 1
+        with open(path, "w") as target:
+            json.dump(seen, target)
+        entry = entry[min(index, len(entry) - 1)]
+    return entry
+'''
+
+
+FAKE_HOST_CTL = SCRIPTED_CTL + r'''entry = reply(lambda: {
+    "container": os.environ.get("THALA_CONTAINER"),
+    "cohort": load("m5-inject/m5-inj12-cohort.json"),
+})
 sys.stdout.write(entry["stdout"])
 sys.exit(entry["rc"])
 '''
@@ -1830,29 +1927,11 @@ GC_CLAIM = "m5-gc-cohort"
 GC_OID = "ab" * 20
 # Fake thala-ctl for F-GC2 / F-GC4. It records the ordinary claim and daemon.json
 # the host wrote, then answers each argv from ctl-spec.json (a list walks calls).
-GC_FAKE_CTL = r'''#!@PYTHON@
-import json, os, pathlib, sys
-STATE = pathlib.Path(@STATE@)
-args = sys.argv[1:]
-root = pathlib.Path(os.environ.get("THALA_HOST_ROOT", "/nonexistent")) / "config"
-def load(path):
-    return json.loads(path.read_text()) if path.exists() else None
-with (STATE / "ctl-calls.jsonl").open("a") as log:
-    log.write(json.dumps({"argv": args, "claim": load(root / "m5-gc/m5-gc-cohort.json"),
-                          "daemon": load(root / "daemon.json"),
-                          "freeze": load(root / "m5-exit/freeze.json")}) + "\n")
-entry = json.loads((STATE / "ctl-spec.json").read_text()).get(" ".join(args))
-if entry is None:
-    sys.stderr.write("missing " + " ".join(args) + "\n")
-    sys.exit(99)
-if isinstance(entry, list):
-    counts = STATE / "ctl-counts.json"
-    seen = json.loads(counts.read_text()) if counts.exists() else {}
-    key = " ".join(args)
-    index = seen.get(key, 0)
-    seen[key] = index + 1
-    counts.write_text(json.dumps(seen))
-    entry = entry[min(index, len(entry) - 1)]
+GC_FAKE_CTL = SCRIPTED_CTL + r'''entry = reply(lambda: {
+    "claim": load("m5-gc/m5-gc-cohort.json"),
+    "daemon": load("daemon.json"),
+    "freeze": load("m5-exit/freeze.json"),
+}, report_missing=True)
 sys.stdout.write(entry.get("stdout", ""))
 sys.stderr.write(entry.get("stderr", ""))
 sys.exit(entry.get("rc", 0))
@@ -2197,7 +2276,7 @@ class FaultGateGcHostTests(unittest.TestCase):
 # Fake product CLI for the container side: records argv and answers status,
 # doctor and health from a spec; it can also write to or touch state.db, or
 # resume a stopped process, to exercise each red branch of `inside`.
-FAKE_THALA = r'''#!@PYTHON@
+FAKE_THALA = r'''#!@PYTHON@ -ISB
 import json, os, pathlib, signal, sqlite3, sys
 STATE = pathlib.Path(@STATE@)
 args = sys.argv[1:]
@@ -2932,24 +3011,29 @@ class InjectionDriverTests(unittest.TestCase):
         self.docker = FakeDocker(self.root / 'docker')
         # Injection docker has its own tiny protocol: container inspect, then the
         # actual support source on `python -c` with a named operation and JSON stdin.
-        (self.docker.bin / 'docker').write_text('''#!@PYTHON@
-import json, pathlib, sys
-root = pathlib.Path(@ROOT@)
+        (self.docker.bin / 'docker').write_text((FAKE_PYTHON + '''root = @ROOT@
 a = sys.argv[1:]
 p = json.loads(sys.stdin.read() or '{}') if a[0] == 'exec' else {}
-with (root / 'injection-calls.jsonl').open('a') as f:
- f.write(json.dumps({'argv': a, 'input': p}) + '\\n')
-spec = json.loads((root / 'injection-spec.json').read_text())
+with open(os.path.join(root, 'injection-calls.jsonl'), 'a') as f:
+    f.write(json.dumps({'argv': a, 'input': p}) + '\\n')
+with open(os.path.join(root, 'injection-spec.json')) as f:
+    spec = json.load(f)
 key = 'inspect' if a[0] == 'inspect' else a[-1]
 value = spec[key]
 if isinstance(value, list):
- counts = root / 'injection-counts.json'
- c = json.loads(counts.read_text()) if counts.exists() else {}
- n = c.get(key, 0); c[key] = n + 1; counts.write_text(json.dumps(c))
- value = value[min(n, len(value)-1)]
+    counts = os.path.join(root, 'injection-counts.json')
+    c = {}
+    if os.path.exists(counts):
+        with open(counts) as f:
+            c = json.load(f)
+    n = c.get(key, 0)
+    c[key] = n + 1
+    with open(counts, 'w') as f:
+        f.write(json.dumps(c))
+    value = value[min(n, len(value)-1)]
 print(json.dumps(value.get('body', {})))
 sys.exit(value.get('rc', 0))
-'''.replace('@PYTHON@', sys.executable).replace('@ROOT@', repr(str(self.root))))
+''').replace('@PYTHON@', sys.executable).replace('@ROOT@', repr(str(self.root))))
         self.env['PATH'] = str(self.docker.bin) + os.pathsep + os.defpath
         self.env['THALA_CONTAINER'] = 'ci-injection'
         report = {'job': 'job-injected@1', 'uid': 24000, 'state_read_errno': 13,
@@ -3696,7 +3780,7 @@ class InjectionMaterialTests(unittest.TestCase):
         self.before = self.wrapper.read_bytes()
         self.module.CONFIG.write_text(json.dumps({'harness_executables': {'claude': str(self.wrapper)}}))
         fake = self.root / 'fake-claude'
-        fake.write_text('''#!@PYTHON@
+        fake.write_text('''#!@PYTHON@ -ISB
 import json, os, pathlib, sys
 p = os.environ.get('THALA_FAKE_SCENARIO')
 value = json.loads(pathlib.Path(p).read_text()) if p else None
@@ -4010,7 +4094,7 @@ runpy.run_path(program, run_name='__main__')
 
     def test_fence_program_checks_second_scan_preservation_and_every_ctl_call(self):
         fake = self.root / 'fake-cli'
-        fake.write_text(r'''#!@PYTHON@
+        fake.write_text(r'''#!@PYTHON@ -ISB
 import json, os, pathlib, signal, subprocess, sys
 args = sys.argv[1:]
 if args[0] == '--root':
@@ -5944,16 +6028,14 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','model':'ge
 
 
 # Transport for the real thala-ctl: freeze status is canned, Git is a temporary repo.
-TARGET_FAKE_DOCKER = '''#!@PYTHON@
-import json, subprocess, sys
-from pathlib import Path
-a=sys.argv[1:]
-with Path(@LOG@).open('a') as f:f.write(json.dumps(a)+'\\n')
+TARGET_FAKE_DOCKER = FAKE_PYTHON + '''a=sys.argv[1:]
+with open(@LOG@, 'a') as f:f.write(json.dumps(a)+'\\n')
 if a[:4]!=['exec','--user','thala-core',@CONTAINER@]:sys.exit(98)
 if a[4:6]==['sh','-c']:
  if 'exec thala trial freeze status' in a[6]:
   print('active=true inject_branch=m5-inject trial_branch=m5-trial');sys.exit(0)
  sys.exit(1) # no ops receipt capability: real hook defers, still logs
+import subprocess
 if a[4:6]==['sh','-lc']:
  command=a[6].replace('/git/repo',@REPO@)
  r=subprocess.run(['sh','-c',command],capture_output=True)
@@ -7106,7 +7188,7 @@ class Aud6ContainerTests(unittest.TestCase):
 
 MIGRATIONS = FAULT_GATE.parents[2] / "crates" / "thala-store" / "migrations"
 # Runs a real support source or tamper script, with only the state path redirected.
-LOCAL_EXEC_DOCKER = """#!@PYTHON@
+LOCAL_EXEC_DOCKER = """#!@PYTHON@ -ISB
 import subprocess, sys
 a = sys.argv[1:]
 if a[:4] != ['exec', '-i', '--user', '0'] or a[5:8] != ['python3', '-I', '-c']:
@@ -7147,6 +7229,8 @@ class WaitDrainedTests(unittest.TestCase):
 class LostJobsMeasurementTests(unittest.TestCase):
     """F-INJ-11: lost_jobs is the (job, attempt) difference across the injection, never a constant."""
 
+    # 每個方法各自建立暫存目錄和資料庫。三個完整情境迴圈可以分組，迴圈內的順序照舊。
+    PARALLEL_METHODS = True
     SCENARIOS = tuple(f'INJ-{number:02d}' for number in range(1, 11))
 
     def scene(self, scenario):

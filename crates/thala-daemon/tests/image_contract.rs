@@ -50,3 +50,23 @@ fn image_contract_regressions_and_daemon_build_info() {
         )
     );
 }
+
+#[test]
+fn f_vol3_build_uses_clean_source_tree_in_both_stages() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new("python3")
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .arg("-IB")
+        .arg(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docker/tests/wp4a2-regressions.py"),
+        )
+        .arg("DriverTests.test_f_vol3_build_entry_injects_tree_only_for_clean_worktree")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("Ran 1 test"), "{stderr}");
+}

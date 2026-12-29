@@ -1,0 +1,13 @@
+id: check-harness-dependencies
+name: 在暫存目錄解析 real-harness 的 Linux x64 和 arm64 npm 依賴
+tools:
+- npm
+steps:
+- id: run
+  command:
+  - harness-dependencies
+  timeout: 1200
+pass_criteria:
+- step: run
+  equals:
+    platforms: 2

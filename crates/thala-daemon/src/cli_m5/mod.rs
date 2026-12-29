@@ -8,7 +8,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::cli::CliError;
+use thala_domain::agent::HarnessKind;
+
+use crate::cli::{CliError, Deferred};
 use crate::config::DaemonConfig;
 
 mod trial;
@@ -39,6 +41,16 @@ pub mod trial_envelope;
 /// WP5-3：witness 掃描（daemon 60 秒、report、doctor 共用；整合測試需從 crate 外呼叫）。
 pub mod witness;
 
+fn harness_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
+    }
+}
+
 /// stub 子命令接受任意尾隨參數，讓未實作的旗標也回「尚未實作」而非 clap 用法錯誤。
 #[derive(Debug, clap::Args)]
 pub(crate) struct StubArgs {
@@ -52,15 +64,15 @@ pub(crate) enum M5Command {
     #[command(
         about = "試跑 preflight、freeze、lane、issue、envelope、throttle、parallel-window、reservation、egress-verdict、isolation"
     )]
-    Trial(trial::TrialArgs),
+    Trial(Deferred<trial::TrialArgs>),
     #[command(about = "介入紀錄、follow-up、witness 確認與沖銷")]
-    Intervene(intervene::InterveneArgs),
+    Intervene(Deferred<intervene::InterveneArgs>),
     #[command(about = "試跑 cohort 報表、成本對照與定稿")]
     Report(report::ReportArgs),
     #[command(about = "shadow 匯出與稽核")]
-    Shadow(shadow::ShadowArgs),
+    Shadow(Deferred<shadow::ShadowArgs>),
     #[command(about = "ops 鏈簽收（由 thala-ctl hook 呼叫，不給人工使用）")]
-    Ops(ops::OpsArgs),
+    Ops(Deferred<ops::OpsArgs>),
     #[command(about = "M5 root 專用檢查")]
     M5 {
         #[command(subcommand)]

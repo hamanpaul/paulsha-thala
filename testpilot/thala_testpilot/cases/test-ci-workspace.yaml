@@ -1,0 +1,19 @@
+id: test-ci-workspace
+name: CI 的工作區完整測試
+tools:
+- cargo
+- python3
+steps:
+- id: run
+  command:
+  - ci
+  - --workspace
+  - --no-fail-fast
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1

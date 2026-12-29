@@ -1,0 +1,17 @@
+id: measure-selector-reviews
+name: selector 的審查 evidence的正確性與計時
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - domain
+  - selector_reviews
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 8192
+    workloads: 40

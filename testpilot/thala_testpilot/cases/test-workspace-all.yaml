@@ -1,0 +1,18 @@
+id: test-workspace-all
+name: 失敗後繼續執行所有測試目標
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --no-fail-fast
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1

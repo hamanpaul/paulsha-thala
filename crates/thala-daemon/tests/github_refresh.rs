@@ -742,12 +742,29 @@ impl ForgePort for CrashAfterFakeGh {
     }
 }
 
+fn set_forge_time(clock: &Path, now: u64) {
+    let next = clock.with_extension("next");
+    std::fs::write(&next, now.to_string()).unwrap();
+    std::fs::rename(next, clock).unwrap();
+}
+
 // C6 runs one daemon/Core pair against one database. All three claims exist before the
 // baseline; ReleaseSwitch holds launches and forge until that same runtime has been measured.
 fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
     use thala_domain::job::{JobOutcome, JobState};
     use thala_domain::projection::MonitorReply;
     use thala_domain::release::DispatchGateReason;
+    // 僅在量測案例記錄階段耗時。等到全部斷言結束才印出，避免干擾請求間隔。
+    let timed = std::env::var_os("THALA_TEST_FORGE_TIMINGS").is_some();
+    let mut timings = Vec::new();
+    let mut last = std::time::Instant::now();
+    let mut mark = |phase: &'static str, p95: Option<Duration>| {
+        if timed {
+            let end = std::time::Instant::now();
+            timings.push((phase, (end - last).as_nanos(), p95.map(|d| d.as_nanos())));
+            last = end;
+        }
+    };
     let (runtime, mut config, connection, template) = c6_runtime_fixture();
     let runtime = &runtime;
     let connection = &connection;
@@ -786,7 +803,22 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
         true,
     )
     .unwrap();
-    let mut daemon = common::daemon::spawn_daemon(runtime, &config).unwrap();
+    // 只推進這個 daemon 的 GitHub 時間。第一段退避跨過整點，監控與 job 仍用真實時間。
+    let clock = runtime.root.path().join("forge-clock");
+    let controlled =
+        backoffs.len() > 1 && std::env::var_os("THALA_TEST_FORGE_WALL_CLOCK").is_none();
+    let mut now = 480_000 * 3_600 - 10;
+    let mut daemon = if controlled {
+        set_forge_time(&clock, now);
+        common::daemon::spawn_daemon_with_env(
+            runtime,
+            &config,
+            &[("THALA_TEST_FORGE_CLOCK", clock.to_str().unwrap())],
+        )
+    } else {
+        common::daemon::spawn_daemon(runtime, &config)
+    }
+    .unwrap();
     wait_runtime(runtime, &mut daemon, || {
         common::wp10_core::request(&config.paths.monitor_endpoint, MonitorQuery::RuntimeStatus)
             .is_ok()
@@ -794,7 +826,9 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
                 .join("core-tick.json")
                 .is_file()
     });
+    mark("setup", None);
     let baseline = monitor_p95(&config.paths.monitor_endpoint);
+    mark("baseline", Some(baseline));
     assert!(!log.exists(), "baseline must not perform forge I/O");
     thala_store::write::set_dispatch_gate(
         connection,
@@ -813,6 +847,9 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
         });
         let (_, until, failures, fetched) = latest_forge_window(connection);
         let fetched = fetched.expect("completed forge response records its completion time");
+        if controlled {
+            assert_eq!(fetched, now, "到期當秒應重試並記錄回應");
+        }
         assert_eq!(failures, index as u32 + 1);
         assert_eq!(
             until,
@@ -821,7 +858,9 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
         );
         let calls = std::fs::read_to_string(&log).unwrap().lines().count();
         assert_eq!(calls, index + 1);
+        mark("response", None);
         let measured = monitor_p95(&config.paths.monitor_endpoint);
+        mark("monitor", Some(measured));
         assert!(
             measured <= baseline * 2,
             "same-runtime monitor p95 {measured:?} exceeds twice baseline {baseline:?}"
@@ -916,9 +955,27 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
                 "{claim} must retain a next step"
             );
         }
-        // The runtime test intentionally waits the real 60/120-second deadlines. No fake
-        // records or test clock bypass the scheduler's persisted backoff checks.
-        if index + 1 < backoffs.len() {
+        mark("claims", None);
+        if controlled {
+            // 讓真正的 worker 在到期前一秒核對 SQLite，包含最後一段 240 秒的退避。
+            let deadline = until.unwrap();
+            let before = deadline - 1;
+            set_forge_time(&clock, before);
+            let deferred = clock.with_extension("deferred");
+            let expected = format!("{before} {deadline}");
+            wait_runtime(runtime, &mut daemon, || {
+                assert_eq!(charged_requests(connection), calls as u64);
+                std::fs::read_to_string(&deferred).is_ok_and(|value| value == expected)
+            });
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap().lines().count(),
+                calls
+            );
+            if index + 1 < backoffs.len() {
+                now = deadline;
+                set_forge_time(&clock, now);
+            }
+        } else if index + 1 < backoffs.len() {
             wait_runtime_for(
                 runtime,
                 &mut daemon,
@@ -926,6 +983,13 @@ fn run_c6_runtime(response: serde_json::Value, backoffs: &[u64]) {
                 || charged_requests(connection) > calls as u64,
             );
         }
+        mark("deadline", None);
+    }
+    if timed {
+        println!(
+            "forge_timings_ns={}",
+            serde_json::to_string(&timings).unwrap()
+        );
     }
 }
 

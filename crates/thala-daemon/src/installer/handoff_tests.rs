@@ -329,3 +329,27 @@ fn evidence_rejects_unknown_record_and_entry_fields() {
         assert!(errors.iter().any(|error| error.condition == "manifest"));
     }
 }
+
+#[test]
+fn handoff_digest_and_count_cover_complete_binary_files() {
+    let state = tempfile::tempdir().unwrap();
+    let path = state.path().join("handoff-marker.json");
+    let marker = || super::handoff::marker_file_sha256(state.path());
+    assert_eq!(marker().unwrap(), None);
+    for len in [0, 1, 8_191, 8_192, 8_193, 131_075] {
+        let bytes = (0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        fs::write(&path, &bytes).unwrap();
+        let expected = format!("{:x}", Sha256::digest(&bytes));
+        assert_eq!(marker().unwrap().as_ref(), Some(&expected));
+        assert_eq!(
+            super::host::file_sha256(fs::File::open(&path).unwrap()).unwrap(),
+            (expected, bytes.len() as u64)
+        );
+    }
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(marker().unwrap_err(), "不是一般檔案");
+    fs::remove_dir(&path).unwrap();
+    std::os::unix::fs::symlink("missing", path).unwrap();
+    assert_eq!(marker().unwrap_err(), "marker 不可為 symlink");
+}

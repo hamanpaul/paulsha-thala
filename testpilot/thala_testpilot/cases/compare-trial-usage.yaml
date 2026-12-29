@@ -1,0 +1,18 @@
+id: compare-trial-usage
+name: 比對 job 用量、凍結後試跑用量、型別及解碼失敗次序
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - trial_usage
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 4000
+    workloads: 6
+    samples: 48

@@ -176,6 +176,8 @@ mod tests {
 
     fn git(root: &Path, args: &[&str]) {
         let output = std::process::Command::new("git")
+            // 背景維護會短暫留下鎖檔，使前後兩份目錄快照不同。
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(args)
             .current_dir(root)
             .env_remove("GIT_OBJECT_DIRECTORY")

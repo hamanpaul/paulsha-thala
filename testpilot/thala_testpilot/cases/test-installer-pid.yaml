@@ -1,0 +1,24 @@
+id: test-installer-pid
+name: 核對安裝測試的 PID 檔案寫入、路徑替換及錯誤處理
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - fixture_writer_pid_rechecks_only_the_original_empty_file
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1

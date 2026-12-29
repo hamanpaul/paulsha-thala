@@ -1,0 +1,19 @@
+id: compare-model-performance
+name: 比對模型統計的順序、錯誤與大型 findings 查詢
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - model-queries
+  - model_performance
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    cases: 4096
+    errors: 752
+    workloads: 5
+    samples: 80

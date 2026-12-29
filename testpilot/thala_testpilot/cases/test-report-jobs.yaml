@@ -1,0 +1,40 @@
+id: test-report-jobs
+name: 核對報表附錄、job 與重啟計數
+tools:
+- cargo
+steps:
+- id: unit
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - 'cli_m5::report::'
+  timeout: 3600
+- id: report
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_report
+  timeout: 3600
+pass_criteria:
+- step: unit
+  equals: &id001
+    exit_code: 0
+    failed: 0
+  at_least: &id002
+    passed: 1
+- step: report
+  equals: *id001
+  at_least: *id002

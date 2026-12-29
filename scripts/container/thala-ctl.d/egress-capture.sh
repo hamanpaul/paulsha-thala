@@ -49,6 +49,25 @@ thala_ctl_egress_capture() {
   esac
 }
 
+# 每次都重新讀取 .state。正常的短文字檔直接取第一個同名欄位。
+# 含 NUL、不可列印字元、過長或缺少工具時，沿用原有管線及錯誤輸出。
+thala_ctl_egress_state_field() {
+  local state="" value="" marker=$'\n'"$2="
+  if [[ -f "$1" && -r "$1" ]] && command -v grep >/dev/null \
+      && command -v head >/dev/null && command -v cut >/dev/null \
+      && ! IFS= LC_ALL=C read -r -d '' -n 4096 state <"$1" \
+      && [[ "${state//$'\n'/}" != *[![:print:]]* ]] && ! shopt -q nocasematch; then
+    state=$'\n'"$state"
+    if [[ "$state" == *"$marker"* ]]; then
+      value="${state#*"$marker"}"
+      value="${value%%$'\n'*}"
+    fi
+  else
+    value="$(grep -E "^$2=" "$1" | head -n 1 | cut -d= -f2- || true)"
+  fi
+  printf -v "$3" '%s' "$value"
+}
+
 # Receipt is host evidence only; no DB or wire changes.
 thala_ctl_egress_integrity() {
   local action="$1" jsonl="$2" id="" addr="" active=""
@@ -56,15 +75,15 @@ thala_ctl_egress_integrity() {
   # R101-F15：即時身分檢查（會寫回收據）只屬於 .state 指向的 active session。已封存的 session（含串接
   # 後的舊 session）一律用不改寫收據的 verify，否則新容器身分會把它永久標成 identity changed。
   if [[ -f "${jsonl%/*}/.state" ]]; then
-    active="$(grep -E '^session=' "${jsonl%/*}/.state" | head -n 1 | cut -d= -f2- || true)"
+    thala_ctl_egress_state_field "${jsonl%/*}/.state" session active
   fi
   if [[ "$action" == check && ( -z "$active" || "$active" != "$(basename -- "$jsonl" .jsonl)" ) ]]; then
-    python3 "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" verify "$jsonl"
+    python3 -S "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" verify "$jsonl"
     return $?
   fi
   id="$(docker inspect --format '{{.Id}}' "$THALA_CONTAINER" 2>/dev/null)" || id=unavailable
   addr="$(thala_ctl_egress_capture_container_addr)" || addr=unavailable
-  python3 "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" "$action" "$jsonl" "$id" "$addr" "$@"
+  python3 -S "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" "$action" "$jsonl" "$id" "$addr" "$@"
 }
 
 # root 擷取行程對一般使用者 kill -0 會 EPERM；用 /proc 判斷是否還在。
@@ -83,14 +102,14 @@ thala_ctl_egress_capture_complete() {
   local active="" pids="" index source stderr incomplete=0
   local -a capture_pids=()
   if [[ -f "$state_file" ]]; then
-    active="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+    thala_ctl_egress_state_field "$state_file" session active
     if [[ "$active" == "$session" ]]; then
       # IPv6 在 session 期間才出現也必須留下失效紀錄，stop 後仍判 NoHostEvidence。
       if [[ ! -f "$jsonl.docker0.stderr" ]] \
           || ! thala_ctl_egress_capture_ipv4_only 2>>"$jsonl.docker0.stderr"; then
         incomplete=1
       fi
-      pids="$(grep -E '^pids=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+      thala_ctl_egress_state_field "$state_file" pids pids
       read -r -a capture_pids <<<"$pids"
       for index in 0 1; do
         source=conntrack
@@ -285,7 +304,7 @@ PY
 # 只丟棄格式完全相符的已知資訊行，其餘 stderr 位元組原樣輸出。
 thala_ctl_egress_capture_filter_stderr() {
   python3 -c '
-import os, re, select, sys, time
+import os, select, sys, time
 
 root_warning = (b"Running as user " + bytes([34]) + b"root" + bytes([34])
                 + b" and group " + bytes([34]) + b"root" + bytes([34])
@@ -296,7 +315,7 @@ conntrack_suffix = b" flow events have been shown."
 # tshark 啟動時會列舉 extcap 擴充介面；主機上有 adb（Android 模擬器或裝置）時，androiddump 等輔助程式會在
 # stderr 印一行自己的警告。這些輔助程式與 docker0 的擷取無關，警告行列為已知資訊行；錯誤等級仍視為無效。
 extcap_prefix = b" ** ("
-extcap_notice = re.compile(
+extcap_notice = (
     rb" \*\* \((androiddump|ciscodump|dpauxmon|randpktdump|sdjournal|sshdump|udpdump|wifidump):[0-9]+\) "
     rb"[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+ \[\1 WARNING\] [\x20-\x7e]*")
 fixed_benign_lines = (root_warning, capture_line)
@@ -306,11 +325,14 @@ buffer = bytearray()
 pending_since = None
 
 def benign(line):
-    return (line in fixed_benign_lines
-            or extcap_notice.fullmatch(line) is not None
-            or (line.startswith(conntrack_prefix)
-                and re.fullmatch(rb"[0-9]+" + re.escape(conntrack_suffix),
-                                 line[len(conntrack_prefix):]) is not None))
+    if line in fixed_benign_lines:
+        return True
+    # 一般診斷可直接寫入，不用等候載入和編譯 extcap 格式。
+    if line.startswith(extcap_prefix):
+        import re
+        return re.fullmatch(extcap_notice, line) is not None
+    return (line.startswith(conntrack_prefix) and line.endswith(conntrack_suffix)
+            and line[len(conntrack_prefix):-len(conntrack_suffix)].isdigit())
 
 def possible_prefix(line):
     if any(candidate.startswith(line) for candidate in fixed_benign_lines):
@@ -472,7 +494,7 @@ thala_ctl_egress_capture_start() {
 
   if [[ -f "$state_file" ]]; then
     local existing_session=""
-    existing_session="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+    thala_ctl_egress_state_field "$state_file" session existing_session
     if thala_ctl_egress_capture_complete "$egress_dir/$existing_session.jsonl" "$existing_session"; then
       thala_ctl_ok "egress-capture 已在執行中 session=${existing_session}"
       return 0
@@ -566,8 +588,8 @@ thala_ctl_egress_capture_stop() {
   fi
 
   local session="" pids="" pid i=0 alive=0
-  session="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
-  pids="$(grep -E '^pids=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+  thala_ctl_egress_state_field "$state_file" session session
+  thala_ctl_egress_state_field "$state_file" pids pids
 
   # 在送出預期的終止訊號前保存失效狀態，不能因移除 .state 而把部分證據當完整。
   thala_ctl_egress_capture_complete "$egress_dir/$session.jsonl" "$session" || true
@@ -617,7 +639,7 @@ thala_ctl_egress_capture_status() {
   local session="none" running=false
 
   if [[ -f "$state_file" ]]; then
-    session="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+    thala_ctl_egress_state_field "$state_file" session session
     [[ -n "$session" ]] || session="none"
     if thala_ctl_egress_capture_complete "$egress_dir/$session.jsonl" "$session"; then
       running=true
@@ -715,7 +737,7 @@ thala_ctl_egress_capture_transform() {
     local state_file="$THALA_HOST_ROOT/audit/egress/.state"
     if [[ -f "$state_file" ]]; then
       local active_session
-      active_session="$(grep -E '^session=' "$state_file" | head -n 1 | cut -d= -f2- || true)"
+      thala_ctl_egress_state_field "$state_file" session active_session
       if [[ -n "$active_session" ]]; then
         session="$active_session"
       fi
@@ -942,45 +964,19 @@ PY
     [[ "$chain_session" != '!' ]] || { complete=false; continue; }
     thala_ctl_egress_capture_complete "$THALA_HOST_ROOT/audit/egress/$chain_session.jsonl" "$chain_session" || complete=false
   done
-  input="$(python3 - "$THALA_HOST_ROOT/audit/egress" "$complete" "${chain_sessions[@]}" <<'PY'
-import json, sys
-from pathlib import Path
-directory, complete, names = Path(sys.argv[1]), sys.argv[2] == 'true', sys.argv[3:]
-session = names[0]
-try:
-    def load(name):
-        path = directory / f'{name}.jsonl'
-        try:
-            text = path.read_text()
-        except FileNotFoundError:
-            text = ''
-        events = [json.loads(line) for line in text.splitlines() if line.strip()]
-        if any(not isinstance(event, dict) or event.get('session') != name for event in events):
-            raise ValueError('session mismatch')
-        part = {'session': name, 'events': events}
-        if complete:
-            part['integrity'] = json.loads(Path(str(path) + '.integrity.json').read_text())
-            link = Path(str(path) + '.chain.json')
-            if link.is_file():
-                part['link'] = json.loads(link.read_text())
-        return part
-    parts = [load(name) for name in reversed(names) if name != '!']
-    last = parts[-1]
-    # 部分事件仍留在 host 供稽核；判定端收到空集合，既有契約即記 NoHostEvidence。
-    if not complete:
-        payload = {'session': session, 'events': [], 'integrity': None}
-    else:
-        payload = {'session': session, 'events': last['events'], 'integrity': last['integrity']}
-        if 'link' in last:
-            payload['link'] = last['link']
-        if len(parts) > 1:
-            payload['previous'] = [{k: v for k, v in part.items()} for part in parts[:-1]]
-    print(json.dumps(payload))
-except (OSError, UnicodeError, ValueError) as error:
-    print('host egress evidence unreadable: ' + str(error), file=sys.stderr)
-    sys.exit(4)
-PY
-)" || thala_ctl_failed 'host 外連證據無法讀取或 JSON 格式錯誤'
+  # 讀寫分別持有從頭開始的描述元。先移除名稱才寫入，不在 Bash 變數保留全部證據。
+  # 所有 session 都通過核對後才執行 Docker，完整內容仍只經標準輸入交付。
+  local path writer failure='host 外連證據無法讀取或 JSON 格式錯誤'
+  path="$(mktemp)" || thala_ctl_failed "$failure"
+  if ! exec {input}<"$path" {writer}>"$path"; then
+    rm -f -- "$path"
+    thala_ctl_failed "$failure"
+  fi
+  rm -- "$path" || thala_ctl_failed "$failure"
+  python3 -S "$(dirname "${BASH_SOURCE[0]}")/capture-integrity.py" request \
+    "$THALA_HOST_ROOT/audit/egress" "$complete" "${chain_sessions[@]}" >&"$writer" \
+    || thala_ctl_failed "$failure"
+  exec {writer}>&-
   # common.sh 的 exec helper 未開 -i；此入口只增加 stdin，沿用相同退出收據。
   out="$(docker exec -i --user thala-core "$THALA_CONTAINER" sh -c '
     if [ -f /etc/thala/daemon.json ]; then
@@ -992,7 +988,8 @@ PY
     "$@"
     status=$?
     case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
-  ' thala-ctl thala trial egress-verdict <<<"$input" 2>&1)" || status=$?
+  ' thala-ctl thala trial egress-verdict <&"$input" {input}<&- 2>&1)" || status=$?
+  exec {input}<&-
   if (( status >= 100 && status <= 105 )); then
     status=$((status - 100))
   else
@@ -1047,7 +1044,7 @@ thala_ctl_egress_chain_precheck() {
 thala_ctl_egress_chain_seal() {
   local ctl="$1" reason="$2" dir session status output
   dir="$(thala_ctl_egress_chain_dir)"
-  session="$(grep -E '^session=' "$dir/.state" | head -n 1 | cut -d= -f2- || true)"
+  thala_ctl_egress_state_field "$dir/.state" session session
   [[ -n "$session" ]] || { thala_ctl_image_result 3 '找不到 active capture session；未停止容器'; return 3; }
   status="$(thala_ctl_egress_chain_drain_status "$ctl")" || {
     thala_ctl_image_result 3 '封存前未證明排空；未停止容器、未封存 capture，Drain 保持關閉'
@@ -1088,7 +1085,7 @@ thala_ctl_egress_chain_resume() {
       return 4
     }
   fi
-  session="$(grep -E '^session=' "$dir/.state" | head -n 1 | cut -d= -f2- || true)"
+  thala_ctl_egress_state_field "$dir/.state" session session
   [[ -n "$session" ]] || {
     thala_ctl_image_result 4 "新 session 沒有 .state；Drain 保持關閉。下一步：thala-ctl m5 egress-capture chain-resume"
     return 4

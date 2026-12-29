@@ -1,0 +1,18 @@
+id: compare-provider-deadlines
+name: 比對 provider 退避期限、成功記錄、損壞資料和交易狀態
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - provider-deadlines
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 4096
+    errors: 2237
+    samples: 70
+    workloads: 5

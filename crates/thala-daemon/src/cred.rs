@@ -301,10 +301,8 @@ fn clear_cache(cache_dir: &Path) -> io::Result<()> {
 }
 
 fn copy_tree(source_root: &Path, source: &Path, destination_root: &Path) -> io::Result<()> {
-    let mut entries = fs::read_dir(source)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let source_path = entry.path();
+    for name in crate::platform::sorted_children(source)? {
+        let source_path = source.join(name);
         let metadata = fs::symlink_metadata(&source_path)?;
         let relative = source_path.strip_prefix(source_root).map_err(|_| {
             io::Error::new(

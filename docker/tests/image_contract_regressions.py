@@ -91,25 +91,19 @@ class ImageContractTests(unittest.TestCase):
         self.assertEqual(invoke('verify', labels, info).returncode, 3)
 
 
-class BuildScriptTests(unittest.TestCase):
-    def test_build_exports_contract_and_rejects_failures(self):
-        root = TOOL.parents[3]
-        with tempfile.TemporaryDirectory() as directory:
-            temp = pathlib.Path(directory)
-            repo = temp / 'repo'
-            for name in ('docker/build.sh', 'docker/versions.env', 'scripts/container/thala-ctl.d/image-contract.py'):
-                destination = repo / name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy(root / name, destination)
-            def git(*args):
-                subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, env=env)
-            env = dict(os.environ, HOME=str(temp), XDG_CONFIG_HOME=str(temp), TMPDIR=str(temp),
-                       PATH=str(temp) + ':/usr/bin:/bin', THALA_AGY_FILE='', THALA_PI_URL='',
-                       THALA_PI_SHA256='', THALA_BUILD_SOURCE_TREE='', LOG=str(temp / 'calls'), INFO=str(temp / 'info'))
-            git('init', '-q'); git('config', 'user.name', 'test'); git('config', 'user.email', 'test@example.invalid')
-            git('add', '.'); git('commit', '-qm', 'fixture')
-            docker = temp / 'docker'
-            docker.write_text(r"""#!/usr/bin/python3
+def prepare_build_fixture(temp):
+    # 共用候選版建置腳本、實際映像契約檢查和 Docker 呼叫紀錄。各案例自行準備 Git 狀態。
+    root = TOOL.parents[3]
+    repo = temp / 'repo'
+    for name in ('docker/build.sh', 'docker/versions.env', 'scripts/container/thala-ctl.d/image-contract.py'):
+        destination = repo / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(root / name, destination)
+    env = dict(os.environ, HOME=str(temp), XDG_CONFIG_HOME=str(temp), TMPDIR=str(temp),
+               PATH=str(temp) + ':/usr/bin:/bin', THALA_AGY_FILE='', THALA_PI_URL='',
+               THALA_PI_SHA256='', THALA_BUILD_SOURCE_TREE='', LOG=str(temp / 'calls'), INFO=str(temp / 'info'))
+    docker = temp / 'docker'
+    docker.write_text(r"""#!/usr/bin/python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
 with open(os.environ['LOG'], 'a') as out: out.write(json.dumps(args) + '\n')
@@ -138,7 +132,21 @@ elif args[0] == 'run':
             sys.exit(0)
         print(json.dumps({'daemon_protocol': 1, 'monitor_wire': 4 if os.environ.get('BAD_MANIFEST') else 3, 'schema_version': 6}))
 """)
-            docker.chmod(0o755)
+    docker.chmod(0o755)
+    return repo, env
+
+
+class BuildScriptTests(unittest.TestCase):
+    def test_build_exports_contract_and_rejects_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = pathlib.Path(directory)
+            repo, env = prepare_build_fixture(temp)
+
+            def git(*args):
+                subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, env=env)
+
+            git('init', '-q'); git('config', 'user.name', 'test'); git('config', 'user.email', 'test@example.invalid')
+            git('add', '.'); git('commit', '-qm', 'fixture')
             agy = temp / 'agy'; agy.write_text('fixture')
             for target in ('prod', 'ci-release', 'ci-test'):
                 info = build_info()

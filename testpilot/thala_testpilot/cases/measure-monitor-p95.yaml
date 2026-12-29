@@ -1,0 +1,16 @@
+id: measure-monitor-p95
+name: 量測 monitor 連線首筆與第二筆相同狀態查詢的回覆和 p95
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - monitor-latency
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    rounds: 8
+    connections: 800
+    replies: 1600

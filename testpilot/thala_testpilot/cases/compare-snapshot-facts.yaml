@@ -1,0 +1,28 @@
+id: compare-snapshot-facts
+name: 基準對照 載入 claim 及執行環境事實
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - compare
+  - snapshot
+  - facts
+  - '30000'
+  - '3'
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 3
+    agent_capability: 6000
+    quota: 24000
+    git_target_tip: 1
+    skill_list: 1
+    sha256: a4c90119be478528ba7c6746b55468862c4f094aeb08b861fb91349b1d716d6d
+  at_least:
+    equal_fields: 1
+    elapsed_ns: 1
+    peak_rss_kib: 1

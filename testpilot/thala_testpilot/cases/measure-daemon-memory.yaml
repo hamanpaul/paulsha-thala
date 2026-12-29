@@ -1,0 +1,20 @@
+id: measure-daemon-memory
+name: Linux daemon 函式庫測試本身的記憶體峰值與執行緒
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - daemon-lib
+  - memory
+  timeout: 10800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 17
+  at_least:
+    passed: 1862
+    daemon_peak_kib: 1
+    peaks: 1

@@ -1,0 +1,17 @@
+id: measure-running-jobs
+name: 各 stage 第一筆執行中 job的正確性與計時
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - domain
+  - running_jobs
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    checks: 8192
+    workloads: 42

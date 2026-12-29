@@ -301,6 +301,12 @@ pub(crate) struct TrialJob {
     pub(super) root_claim: ClaimId,
 }
 
+impl TrialJob {
+    pub(super) fn egress_window(&self) -> Option<(&JobRef, (u64, u64))> {
+        self.window_ms.map(|[start, end]| (&self.job, (start, end)))
+    }
+}
+
 fn evidence_unavailable() -> Vec<String> {
     vec![
         "(q) trial harness evidence unavailable".into(),
@@ -367,6 +373,69 @@ pub(crate) fn trial_jobs(
     rows.map(|row| row.map_err(StoreError::from)).collect()
 }
 
+/// 草稿和定稿只需範圍內的揭露、阻擋和可疑標記。仍依原序解碼每一列，包括範圍外的紀錄。
+pub(super) fn report_history(
+    connection: &Connection,
+    jobs: &[TrialJob],
+    installed: u64,
+    now: u64,
+) -> Result<Vec<EgressVerdictRecord>, StoreError> {
+    #[derive(Clone, Default)]
+    struct Seen {
+        suspect: bool,
+        bypass: bool,
+        violation: Option<usize>,
+    }
+    let mut records: Vec<EgressVerdictRecord> = Vec::new();
+    // trial_jobs 依 job_id、attempt 排序。最後一格留給容器，只有容器需要過濾時間。
+    let mut seen = vec![Seen::default(); jobs.len() + 1];
+    facts::visit_egress_verdicts(connection, None, |row| {
+        if !row.egress_suspect
+            && matches!(
+                row.verdict,
+                EgressVerdict::Clean | EgressVerdict::NoSamples | EgressVerdict::NoHostEvidence
+            )
+        {
+            return;
+        }
+        let index = match &row.job {
+            Some(job) => match jobs.binary_search_by(|j| j.job.cmp(job)) {
+                Ok(i) => i,
+                Err(_) => return,
+            },
+            None if (installed..=now).contains(&row.recorded_unix) => jobs.len(),
+            None => return,
+        };
+        let prior = &mut seen[index];
+        // 歷史訊息只列是否有代理繞過或無法解釋的 suspect。只有 Violation 會列出位址和主機。
+        match &row.verdict {
+            EgressVerdict::Violation { .. } => {
+                if prior.violation.is_some_and(|last| {
+                    records[last].egress_suspect == row.egress_suspect
+                        && records[last].verdict == row.verdict
+                }) {
+                    return;
+                }
+                prior.violation = Some(records.len());
+            }
+            EgressVerdict::JudgmentProxyBypass { .. } => {
+                if prior.bypass {
+                    return;
+                }
+                prior.bypass = true;
+            }
+            EgressVerdict::Clean | EgressVerdict::NoSamples | EgressVerdict::NoHostEvidence => {
+                if prior.suspect {
+                    return;
+                }
+                prior.suspect = true;
+            }
+        }
+        records.push(row);
+    })?;
+    Ok(records)
+}
+
 /// (q)(t) 的試跑證據。`disclosures` 收 R84 的外連揭露行（只記錄、揭露，不擋定稿）。
 #[allow(clippy::too_many_arguments)]
 fn trial_evidence_blockers(
@@ -389,8 +458,9 @@ fn trial_evidence_blockers(
     let certified = CertifiedWindows::for_freeze(parallel_windows, freeze, &jobs);
     let probes = facts::load_isolation_probes(connection)?;
     let resolutions = facts::load_egress_resolutions(connection, None)?;
-    let proxy_events = facts::load_judgment_proxy_events(connection)?;
-    let history = facts::load_egress_verdicts(connection, None)?;
+    let proxy_evidence = facts::load_judgment_proxy_evidence(connection)?;
+    let history = report_history(connection, &jobs, installed, now)?;
+    let history = trial_sampler::EgressHistory::new(&history);
     let mut blockers = Vec::new();
     let input = match thala_domain::measurement::measurement_input(&active) {
         Ok(input) => input,
@@ -444,21 +514,43 @@ fn trial_evidence_blockers(
         return Ok(blockers);
     };
     let end = window[1];
+    // 同一 job 有多筆摘要仍判為無效，不能只取最後一筆。
+    let mut rows = BTreeMap::new();
+    for row in &summary.jobs {
+        rows.entry(&row.job)
+            .and_modify(|r| *r = None)
+            .or_insert(Some(row));
+    }
+    let matching_row = |job: &JobRef| rows.get(job).copied().flatten();
     let shape_ok = summary.freeze == freeze.freeze_digest
         && summary.window_ms == window
         && end <= now.saturating_mul(1000)
         && end > window[0]
-        && summary.host_events_digest == Digest::of(&events)
+        && summary.host_events_digest == Digest::of_slice(&events)
         && summary.jobs.len() == jobs.len()
-        && jobs
-            .iter()
-            .all(|job| summary.jobs.iter().filter(|row| row.job == job.job).count() == 1);
+        && jobs.iter().all(|job| matching_row(&job.job).is_some());
     if !shape_ok {
         blockers.push("(q) F-EGR9 summary does not match trial facts or host events".into());
         blockers.push("(t) egress summary does not match trial facts or host events".into());
     }
     let provider_hosts = trial_sampler::egress_provider_hosts();
     let daemon_hosts = trial_sampler::egress_daemon_hosts();
+    let samples = trial_sampler::EgressSamples::load(
+        connection,
+        &events,
+        attribution.judgment_uid,
+        (window[0], window[1]),
+        &proxy_evidence,
+        jobs.iter().filter_map(TrialJob::egress_window),
+    )?;
+    let evidence = trial_sampler::EgressEvidence::new(
+        &samples,
+        &resolutions,
+        events.into(),
+        &proxy_evidence,
+        &provider_hosts,
+        attribution.service_uids,
+    );
     // R84（M5 出關整合修正包 P8a）：(q) 的 F-EGR9 不再要求「無第三方外連」，改要求每條必要路由至少一個 job
     // 有完整、與摘要相符且不擋定稿的外連證據；模型外連只揭露。
     let mut evidenced_routes = BTreeSet::new();
@@ -466,58 +558,22 @@ fn trial_evidence_blockers(
     for job in &jobs {
         let result = if let Some([start, end]) = job.window_ms {
             windows.push((job.job.clone(), start, end));
-            let resolution = resolutions.iter().find(|r| {
-                r.job == job.job
-                    && (serde_json::to_value(r.harness)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .as_deref()
-                        == Some(&job.agent_model.harness)
-                        || job.agent_model.harness == "local")
-            });
-            match resolution {
-                Some(r)
-                    if job.agent_model.harness == "local"
-                        && r.hosts.is_empty()
-                        && r.ips.is_empty() =>
-                {
-                    trial_sampler::gate_egress_verdict_with_services(
-                        connection,
-                        &job.job,
-                        (start, end),
-                        &events,
-                        attribution.service_uids,
-                    )?
-                }
-                Some(r) if job.agent_model.harness != "local" => {
-                    trial_sampler::job_egress_verdict_with_services(
-                        connection,
-                        &job.job,
-                        (start, end),
-                        &events,
-                        &r.hosts,
-                        &r.ips,
-                        &proxy_events,
-                        &provider_hosts,
-                        attribution.service_uids,
-                    )?
-                }
-                _ => EgressVerdict::NoHostEvidence,
-            }
+            evidence
+                .resolved_verdict(&job.job, &job.agent_model.harness, (start, end))
+                .unwrap_or(EgressVerdict::NoHostEvidence)
         } else {
             EgressVerdict::NoHostEvidence
         };
         let subject = format!("job {}@{}", job.job.job, job.job.attempt);
-        let job_history = job_history_records(&history, &job.job);
+        let job_history = history.records(Some(&job.job));
         let verdicts = || std::iter::once(&result).chain(job_history.iter().map(|r| &r.verdict));
         disclosures.extend(disclosed_lines(&subject, verdicts()));
         let protected = host_protection_targets(verdicts());
         let valid = shape_ok
             && !egress_verdict_blocks(&result)
-            && !egress_history_blocks(&job_history)
-            && summary.jobs.iter().any(|row| {
-                row.job == job.job
-                    && row.agent_model == job.agent_model
+            && !egress_history_blocks(job_history)
+            && matching_row(&job.job).is_some_and(|row| {
+                row.agent_model == job.agent_model
                     && Some(row.window_ms) == job.window_ms
                     && row.verdict == result
             });
@@ -541,21 +597,11 @@ fn trial_evidence_blockers(
     if !required.is_subset(&evidenced_routes) {
         blockers.push("(q) F-EGR9 missing Clean trial harness evidence".into());
     }
-    let mut container = trial_sampler::container_egress_verdict_with_services(
-        connection,
-        (window[0], window[1]),
-        &events,
-        &proxy_events,
-        &provider_hosts,
-        &daemon_hosts,
-        attribution.judgment_uid,
-        &windows,
-        attribution.service_uids,
-    )?;
+    let mut container = evidence.container_verdict(&daemon_hosts, &windows);
     if container.is_empty() {
         container.push(EgressVerdict::Clean);
     }
-    let container_history = container_history_records(&history, installed, now);
+    let container_history = history.container(installed, now);
     let container_verdicts = || {
         container
             .iter()
@@ -599,6 +645,15 @@ pub(super) struct CertifiedWindows {
 }
 
 impl CertifiedWindows {
+    // 若連單一 job 都碰不到任何認證視窗，該 job 不可能與別人形成合格的重疊。
+    pub(super) fn intersects(&self, [start, end]: [u64; 2]) -> bool {
+        start < end
+            && self
+                .windows
+                .iter()
+                .any(|window| window.window_ms[0] < end && start < window.window_ms[1])
+    }
+
     /// finalize (q) 與 evidence-draft 共用的轉換入口：`windows` 為 `load_parallel_windows` 的結果
     /// （finalize 取 `report.parallel_windows`，與 (j) 同源），`jobs` 為 `trial_jobs` 的結果。
     pub(super) fn for_freeze(
@@ -693,6 +748,12 @@ pub(super) fn route_key(model: &AgentModel) -> (String, String) {
     (model.harness.clone(), model.model.clone())
 }
 
+impl RouteIsolationEvidence {
+    pub(super) fn matches_route(&self, key: &(String, String)) -> bool {
+        self.agent_model.harness == key.0 && self.agent_model.model == key.1
+    }
+}
+
 /// 兩個 job 的視窗以正長度重疊，且整段重疊都落在某個目標 repo 的認證並行視窗內（毫秒），兩個 job 的
 /// 根 claim 都屬於該視窗（P8b）。
 pub(super) fn overlap_in_certified_window(
@@ -726,7 +787,8 @@ pub(super) fn concurrent_routes(
 ) -> bool {
     required.iter().all(|key| {
         routes.iter().any(|route| {
-            route_key(&route.agent_model) == *key
+            route.matches_route(key)
+                && certified.intersects(route.window_ms)
                 && routes
                     .iter()
                     .any(|other| isolated_overlap(route, other, certified))
@@ -774,32 +836,6 @@ pub(crate) fn egress_finding_line(subject: &str, verdict: &EgressVerdict) -> Opt
     })
 }
 
-/// R84：同一 job 的全部歷史判定（不分 session）；finalize 與 evidence-draft 共用（P10a，sol 審查 D）。
-pub(super) fn job_history_records<'a>(
-    history: &'a [EgressVerdictRecord],
-    job: &JobRef,
-) -> Vec<&'a EgressVerdictRecord> {
-    history
-        .iter()
-        .filter(|record| record.job.as_ref() == Some(job))
-        .collect()
-}
-
-/// R84：容器層的歷史判定（job 為 None），範圍是生效凍結安裝之後到 `now`（秒，含兩端）；finalize 與
-/// evidence-draft 共用（P10a，sol 審查 D）。
-pub(super) fn container_history_records(
-    history: &[EgressVerdictRecord],
-    installed: u64,
-    now: u64,
-) -> Vec<&EgressVerdictRecord> {
-    history
-        .iter()
-        .filter(|record| {
-            record.job.is_none() && record.recorded_unix >= installed && record.recorded_unix <= now
-        })
-        .collect()
-}
-
 /// R84（P10a，sol 審查 D）：一組歷史判定的阻擋說明（不擋則 None）與揭露行，分類規則與定稿鎖 (t) 相同
 /// （`egress_history_blocks`、`disclosed_egress`）；evidence-draft 據此列出歷史阻擋與揭露。
 pub(super) fn history_findings(
@@ -827,30 +863,48 @@ pub(super) fn history_findings(
     (blocking, disclosed_lines(subject, verdicts()))
 }
 
+// 所有內容只保存一份，依第一次出現的位置輸出。避免每列都掃過先前所有的行。
+#[derive(Default)]
+pub(in crate::cli_m5) struct DistinctLines(BTreeMap<String, usize>);
+
+impl DistinctLines {
+    pub(in crate::cli_m5) fn push(&mut self, line: String) {
+        let next = self.0.len();
+        self.0.entry(line).or_insert(next);
+    }
+
+    pub(in crate::cli_m5) fn into_lines(self) -> Vec<String> {
+        let mut lines = vec![String::new(); self.0.len()];
+        for (line, index) in self.0 {
+            lines[index] = line;
+        }
+        lines
+    }
+}
+
 /// R84：可揭露判定（不含 host 保護目標的 `Violation`）的說明行，同一主體內去重、保留出現順序。
 fn disclosed_lines<'a>(
     subject: &str,
     verdicts: impl Iterator<Item = &'a EgressVerdict>,
 ) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines = DistinctLines::default();
     for line in verdicts
         .filter(|verdict| disclosed_egress(verdict))
         .filter_map(|verdict| egress_finding_line(subject, verdict))
     {
-        if !lines.contains(&line) {
-            lines.push(line);
-        }
+        lines.push(line);
     }
-    lines
+    lines.into_lines()
 }
 
 /// R84：判定中屬 docker API（host 保護）目標的遠端位址，去重、保留出現順序。
 fn host_protection_targets<'a>(verdicts: impl Iterator<Item = &'a EgressVerdict>) -> Vec<String> {
-    let mut targets: Vec<String> = Vec::new();
+    let mut targets = Vec::new();
+    let mut seen = BTreeSet::new();
     for verdict in verdicts {
         if let EgressVerdict::Violation { remote_addrs, .. } = verdict {
             for addr in remote_addrs.iter().filter(|addr| docker_api_target(addr)) {
-                if !targets.contains(addr) {
+                if seen.insert(addr) {
                     targets.push(addr.clone());
                 }
             }
@@ -890,6 +944,132 @@ pub(super) fn regular_event_directory(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_history_matches_full_history_for_each_attempt_and_the_container() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE egress_verdicts(verdict_id INTEGER PRIMARY KEY, session, job_id,
+             attempt, egress_suspect, verdict_json, recorded_unix, recorded_seq)",
+        )
+        .unwrap();
+        let job = |attempt| TrialJob {
+            job: JobRef {
+                job: "trial".into(),
+                attempt,
+            },
+            agent_model: AgentModel {
+                harness: "local".into(),
+                model: "fixture".into(),
+            },
+            window_ms: None,
+            root_claim: "root".into(),
+        };
+        let jobs = [job(1), job(3)];
+        let violation = |addr: &str| EgressVerdict::Violation {
+            job: None,
+            remote_addrs: vec![addr.into()],
+            hosts: vec![],
+        };
+        let docker = violation("192.0.2.9:2376");
+        let model = violation("192.0.2.1:443");
+        let insert = |attempt: Option<u32>, t, suspect: bool, verdict: &EgressVerdict| {
+            db.execute(
+                "INSERT INTO egress_verdicts VALUES(NULL,?1,?2,?3,?4,?5,?6,?6)",
+                rusqlite::params![
+                    format!("s-{t}"),
+                    attempt.map(|_| "trial"),
+                    attempt,
+                    suspect,
+                    serde_json::to_string(verdict).unwrap(),
+                    t
+                ],
+            )
+            .unwrap();
+        };
+        insert(None, 1, true, &docker);
+        insert(Some(1), 1, true, &EgressVerdict::Clean);
+        insert(Some(2), 2, true, &docker);
+        insert(Some(3), 3, false, &EgressVerdict::NoSamples);
+        insert(None, 4, false, &model);
+        insert(Some(1), 5, true, &EgressVerdict::Clean);
+        insert(Some(3), 6, true, &docker);
+        insert(None, 7, false, &model);
+        insert(None, 8, true, &model);
+        insert(Some(1), 9, false, &model);
+        insert(None, 10, true, &docker);
+        for t in 11..14 {
+            insert(
+                Some(3),
+                t,
+                t % 2 == 0,
+                &EgressVerdict::JudgmentProxyBypass {
+                    local_addrs: vec![format!("192.0.2.3:{t}")],
+                    hosts: vec![],
+                },
+            );
+            insert(Some(1), t, true, &EgressVerdict::NoHostEvidence);
+            insert(Some(1), t, false, &model);
+        }
+        let all = facts::load_egress_verdicts(&db, None).unwrap();
+        let filtered = report_history(&db, &jobs, 4, 8).unwrap();
+        assert_eq!(
+            filtered.iter().map(|r| r.recorded_unix).collect::<Vec<_>>(),
+            [1, 4, 6, 8, 9, 11]
+        );
+        let full = trial_sampler::EgressHistory::new(&all);
+        let compact = trial_sampler::EgressHistory::new(&filtered);
+        for j in &jobs {
+            assert_eq!(
+                history_findings("job", full.records(Some(&j.job))),
+                history_findings("job", compact.records(Some(&j.job))),
+            );
+        }
+        assert_eq!(
+            history_findings("容器層", &full.container(4, 8)),
+            history_findings("容器層", &compact.container(4, 8)),
+        );
+        db.execute_batch(
+            r#"INSERT INTO egress_verdicts VALUES(NULL,'bad','other',1,0,'"invalid"',0,0)"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            report_history(&db, &jobs, 4, 8),
+            Err(StoreError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn egress_lines_and_docker_targets_keep_first_occurrence_order() {
+        let violation = |addrs: &[&str]| EgressVerdict::Violation {
+            job: None,
+            remote_addrs: addrs.iter().map(|s| s.to_string()).collect(),
+            hosts: Vec::new(),
+        };
+        let last = violation(&["192.0.2.9:443"]);
+        let first = violation(&["192.0.2.1:443"]);
+        let records = [
+            EgressVerdict::Clean,
+            last.clone(),
+            violation(&["192.0.2.9:2376", "192.0.2.9:2376", "192.0.2.1:443"]),
+            first.clone(),
+            last,
+            EgressVerdict::NoHostEvidence,
+            violation(&["192.0.2.1:2375", "192.0.2.9:2376"]),
+            first,
+        ];
+        assert_eq!(
+            disclosed_lines("容器層", records.iter()),
+            [
+                "容器層：外連 remote_addrs=192.0.2.9:443 hosts=-",
+                "容器層：外連 remote_addrs=192.0.2.1:443 hosts=-",
+            ],
+        );
+        assert_eq!(
+            host_protection_targets(records.iter()),
+            ["192.0.2.9:2376", "192.0.2.1:2375"]
+        );
+    }
 
     #[test]
     fn f_f10_report_routes_include_unused_frozen_models_and_actual_codex() {

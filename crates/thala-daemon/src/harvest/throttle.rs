@@ -28,8 +28,10 @@ fn throttle_observed_by(observed_unix: u64, now: u64) -> bool {
     observed_unix <= now.saturating_add(THROTTLE_CLOCK_SKEW_SECS)
 }
 
-pub(crate) fn derive_throttle_state(
-    events_for_provider: &[ProviderThrottleRecord],
+// 未排序的事件仍用既有案例核對時序。正式讀取由 store 依觀測時間交付。
+#[cfg(test)]
+pub(crate) fn derive_throttle_state<'a>(
+    events_for_provider: impl IntoIterator<Item = &'a ProviderThrottleRecord>,
     successes_after: &[u64],
     now: u64,
     envelope: &TrialEnvelopeRecord,
@@ -39,21 +41,44 @@ pub(crate) fn derive_throttle_state(
     // Success resets the streak, preserving cooling already triggered.
     // 時刻只有秒精度；同秒成功先於 429，避免把同秒觀察到的 429 清掉。
     let mut observations: Vec<_> = events_for_provider
-        .iter()
-        .map(|event| (event.observed_unix, true))
-        .chain(successes_after.iter().map(|time| (*time, false)))
-        .filter(|(time, is_throttle)| {
-            *time <= now || (*is_throttle && throttle_observed_by(*time, now))
-        })
+        .into_iter()
+        .map(|event| event.observed_unix)
+        .filter(|&time| throttle_observed_by(time, now))
         .collect();
+    if observations.is_empty() {
+        return (0, 0, 0);
+    }
+    // store 依事件時刻讀取，成功紀錄則不保證順序。分別排序後依時間合併，
+    // 不需要複製事件編號、job 與所有成功紀錄。
     observations.sort_unstable();
+    derive_sorted_throttle_state(&observations, successes_after, now, envelope)
+}
+
+fn derive_sorted_throttle_state(
+    observations: &[u64],
+    successes_after: &[u64],
+    now: u64,
+    envelope: &TrialEnvelopeRecord,
+) -> (u32, u64, u64) {
+    let mut sorted;
+    let successes = if successes_after.windows(2).all(|w| w[0] <= w[1]) {
+        successes_after
+    } else {
+        sorted = successes_after.to_vec();
+        sorted.sort_unstable();
+        &sorted
+    };
+    let mut successes = successes
+        .iter()
+        .copied()
+        .take_while(|&t| t <= now)
+        .peekable();
     let mut consecutive = 0u32;
     let mut cooling = 0u64;
     let mut cooling_until = 0u64;
-    for (time, is_throttle) in observations {
-        if !is_throttle {
+    for &time in observations {
+        while successes.next_if(|&t| t <= time).is_some() {
             consecutive = 0;
-            continue;
         }
         consecutive = consecutive.saturating_add(1);
         // 與 domain `throttle_condition` 同為 `>=`：達門檻後每次 429 都續開冷卻；
@@ -64,6 +89,9 @@ pub(crate) fn derive_throttle_state(
                 cooling.saturating_add(until.min(now).saturating_sub(time.max(cooling_until)));
             cooling_until = cooling_until.max(until);
         }
+    }
+    if successes.next().is_some() {
+        consecutive = 0;
     }
     (consecutive, cooling, cooling_until)
 }
@@ -92,25 +120,21 @@ fn provider_throttle_deadlines_in(
     config: &DaemonConfig,
     now: u64,
 ) -> Result<BTreeMap<ProviderKind, u64>, StoreError> {
-    let events = thala_store::facts::load_provider_throttle_events(connection)?;
+    let mut events = BTreeMap::<ProviderKind, Vec<u64>>::new();
     let mut deadlines: BTreeMap<ProviderKind, u64> = BTreeMap::new();
-    for event in events
-        .iter()
-        .filter(|event| throttle_observed_by(event.observed_unix, now))
-    {
+    let mut capped = None;
+    thala_store::facts::visit_provider_throttle_events(connection, |event| {
+        if !throttle_observed_by(event.observed_unix, now) {
+            return;
+        }
+        events
+            .entry(event.provider)
+            .or_default()
+            .push(event.observed_unix);
         if let Some(retry) = event.retry_after_secs {
-            // 上游回傳的 retry-after 可能遠大於合理值（最大為 u32::MAX）；超過上限一律夾為 24 小時。
             let retry = u64::from(retry);
             if retry > RETRY_AFTER_CAP_SECS {
-                // 每次 tick 都會重算 deadline，只印一次診斷，避免洗版（同 suspend_after_throttle 的 WARNED 做法）。
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!(
-                        "警告：provider {:?} 的 retry-after 超過上限（{retry} 秒），已夾為 {RETRY_AFTER_CAP_SECS} 秒",
-                        event.provider
-                    );
-                }
+                capped.get_or_insert((event.provider, retry));
             }
             let until = event
                 .observed_unix
@@ -119,6 +143,15 @@ fn provider_throttle_deadlines_in(
                 let deadline = deadlines.entry(event.provider).or_default();
                 *deadline = (*deadline).max(until);
             }
+        }
+    })?;
+    // 原本讀完全部事件才印出第一筆超過上限的診斷。損壞的後續列不得消耗這次警告。
+    if let Some((provider, retry)) = capped {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "警告：provider {provider:?} 的 retry-after 超過上限（{retry} 秒），已夾為 {RETRY_AFTER_CAP_SECS} 秒"
+            );
         }
     }
     // A freeze supplies the trial's thresholds. Outside a trial the spec defaults
@@ -151,23 +184,14 @@ fn provider_throttle_deadlines_in(
         },
         |(freeze, installed)| (freeze.envelope, installed),
     );
-    let events: Vec<_> = events
-        .into_iter()
-        .filter(|event| {
-            event.observed_unix >= installed && throttle_observed_by(event.observed_unix, now)
-        })
-        .collect();
+    // retry-after 不受凍結起點限制。只有連續次數和冷卻時間從安裝當下算起。
+    events.retain(|_, times| times.last().is_some_and(|&time| time >= installed));
     if !events.is_empty() {
         let successes = provider_successes(connection, config, installed, now)?;
-        let providers: BTreeSet<_> = events.iter().map(|event| event.provider).collect();
-        for provider in providers {
-            let events: Vec<_> = events
-                .iter()
-                .filter(|event| event.provider == provider)
-                .cloned()
-                .collect();
-            let (_, _, until) = derive_throttle_state(
-                &events,
+        for (provider, times) in events {
+            let first = times.partition_point(|&time| time < installed);
+            let (_, _, until) = derive_sorted_throttle_state(
+                &times[first..],
                 successes.get(&provider).map_or(&[], Vec::as_slice),
                 now,
                 &envelope,
@@ -179,6 +203,39 @@ fn provider_throttle_deadlines_in(
         }
     }
     Ok(deadlines)
+}
+
+/// 暫停判斷與 CLI 共用同一份推導。逐筆核對所有欄位，只保留本次凍結
+/// 範圍內的觀測秒數。沒有事件時仍須讀取成功紀錄，讓損壞的資料照常回報。
+pub(crate) fn provider_throttle_states(
+    connection: &Connection,
+    config: &DaemonConfig,
+    installed: u64,
+    now: u64,
+    envelope: &TrialEnvelopeRecord,
+) -> Result<BTreeMap<ProviderKind, (u32, u64, u64)>, StoreError> {
+    let mut events = BTreeMap::<ProviderKind, Vec<u64>>::new();
+    thala_store::facts::visit_provider_throttle_events(connection, |event| {
+        if event.observed_unix >= installed && throttle_observed_by(event.observed_unix, now) {
+            events
+                .entry(event.provider)
+                .or_default()
+                .push(event.observed_unix);
+        }
+    })?;
+    let successes = provider_successes(connection, config, installed, now)?;
+    // events 已按 provider 排序，逐一加入，避免 collect 另建排序用的向量。
+    let mut states = BTreeMap::new();
+    for (provider, times) in events {
+        let state = derive_sorted_throttle_state(
+            &times,
+            successes.get(&provider).map_or(&[], Vec::as_slice),
+            now,
+            envelope,
+        );
+        states.insert(provider, state);
+    }
+    Ok(states)
 }
 
 pub(crate) fn provider_successes(
@@ -234,19 +291,6 @@ fn builder_providers(
         .collect())
 }
 
-/// 凍結包絡推不出任何可分類的 builder provider 時，暫停規則無從判定（不得靜默放行）。
-fn builder_roster_gap(
-    config: &DaemonConfig,
-    freeze: &thala_domain::measurement::MeasurementFreezeRecord,
-) -> Option<String> {
-    builder_providers(config, freeze).is_ok_and(|p| p.is_empty()).then(|| {
-        format!(
-            "凍結 {} 的包絡找不到可分類 provider 的 builder 候選；provider 限流暫停規則無法判定，請檢查 per_harness 與 api profile",
-            freeze.freeze_digest
-        )
-    })
-}
-
 pub(crate) fn suspend_after_throttle(
     connection: &Connection,
     config: &DaemonConfig,
@@ -261,41 +305,29 @@ pub(crate) fn suspend_after_throttle(
     if thala_domain::measurement::is_legacy_freeze_without_input(&freeze) {
         return Ok(());
     }
-    thala_domain::measurement::measurement_input(&freeze).map_err(StoreError::InvalidData)?;
+    // 在讀取暫停和事件前照常驗證凍結。沿用這次驗證的結果，避免重算同份凍結的摘要。
+    let providers = builder_providers(config, &freeze)?;
     // rv6 #1 裁決 (a)：同一時間至多一筆未結束暫停。任何 cause 已開都視為已暫停，不另開；
     // 原暫停結束後若仍在限流，下一 tick 再開 provider_throttle。
     if has_open_suspension(connection, &freeze)? {
         return Ok(());
     }
-    let events: Vec<_> = thala_store::facts::load_provider_throttle_events(connection)?
-        .into_iter()
-        .filter(|event| event.observed_unix >= installed)
-        .collect();
-    let successes = provider_successes(connection, config, installed, now)?;
-    let providers = builder_providers(config, &freeze)?;
+    let states = provider_throttle_states(connection, config, installed, now, &freeze.envelope)?;
     if providers.is_empty() {
-        // 診斷只印一次，避免每個 tick 洗版；規則仍無法判定，不暫停。
+        // 所有歷史均已驗證後才印一次警告。
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if let Some(gap) = builder_roster_gap(config, &freeze) {
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!("警告：{gap}");
-            }
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "警告：凍結 {} 的包絡找不到可分類 provider 的 builder 候選；provider 限流暫停規則無法判定，請檢查 per_harness 與 api profile",
+                freeze.freeze_digest
+            );
         }
         return Ok(());
     }
     let mut threshold = None;
     for provider in providers {
-        let provider_events: Vec<_> = events
-            .iter()
-            .filter(|event| event.provider == provider)
-            .cloned()
-            .collect();
-        let (consecutive, cooling, cooling_until) = derive_throttle_state(
-            &provider_events,
-            successes.get(&provider).map_or(&[], Vec::as_slice),
-            now,
-            &freeze.envelope,
-        );
+        let (consecutive, cooling, cooling_until) =
+            states.get(&provider).copied().unwrap_or_default();
         // Cumulative cooling alone does not show that a provider is cooling now.
         // r7: any healthy/expired builder provider prevents a global suspension.
         if now >= cooling_until {
@@ -763,7 +795,7 @@ pub(super) mod tests {
         }
 
         let db_path = root.join("state.db");
-        let connection = thala_store::connection::open_path(&db_path).unwrap();
+        let connection = crate::migrated_store::open(&db_path);
         let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("claim-thr1").build();
         let model = AgentModel {
             harness: "pi".into(),
@@ -1495,6 +1527,77 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn throttle_states_keep_freeze_and_skew_boundaries_and_validate_all_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, config, _) = throttle_fixture(root.path());
+        let mut envelope = throttle_envelope();
+        envelope.max_consecutive_429 = 2;
+        envelope.cooldown_secs = 30;
+        let read = || provider_throttle_states(&db, &config, 10, 30, &envelope);
+        db.execute_batch(
+            "CREATE TEMP VIEW provider_throttle_events AS
+             SELECT 'a' throttle_id, 'github' provider, 36 observed_unix,
+                    NULL retry_after_secs, NULL job_id, NULL attempt
+             UNION ALL SELECT 'b', 'github', 9, NULL, NULL, NULL
+             UNION ALL SELECT 'c', 'github', 35, NULL, NULL, NULL
+             UNION ALL SELECT 'd', 'github', 10, NULL, NULL, NULL
+             UNION ALL SELECT 'e', 'open_ai', 20, NULL, NULL, NULL
+             UNION ALL SELECT 'f', 'open_ai', 20, NULL, NULL, NULL",
+        )
+        .unwrap();
+        assert_eq!(
+            read().unwrap(),
+            BTreeMap::from([
+                (ProviderKind::Github, (2, 0, 65)),
+                (ProviderKind::OpenAi, (2, 10, 50)),
+            ])
+        );
+        db.execute_batch(
+            "DROP VIEW temp.provider_throttle_events;
+             CREATE TEMP VIEW job_result_clock AS SELECT 'job' job_id, 1 attempt, 30 terminal_unix;
+             CREATE TEMP VIEW job_results AS SELECT 'job' job_id, 1 attempt, '{' binding_json,
+                 'completed' outcome, 'applied' acceptance",
+        )
+        .unwrap();
+        // 沒有事件仍須核對成功紀錄。同時損壞時，範圍外的事件錯誤仍在前。
+        assert!(matches!(read(), Err(StoreError::Json(_))));
+        db.execute_batch(
+            "CREATE TEMP VIEW provider_throttle_events AS SELECT 'end' throttle_id,
+                 'github' provider, 36 observed_unix, NULL retry_after_secs, 'job' job_id, -1 attempt",
+        ).unwrap();
+        assert!(matches!(
+            read(),
+            Err(StoreError::Sqlite(
+                rusqlite::Error::IntegralValueOutOfRange(5, -1)
+            ))
+        ));
+        assert!(db.is_autocommit());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn throttle_deadlines_still_validate_future_job_attempts() {
+        let root = tempfile::tempdir().unwrap();
+        let (connection, config, _) = throttle_fixture(root.path());
+        connection
+            .execute_batch(
+                "CREATE TEMP VIEW provider_throttle_events AS
+                 SELECT 'a' throttle_id, 'github' provider, 10 observed_unix,
+                        120 retry_after_secs, NULL job_id, NULL attempt
+                 UNION ALL SELECT 'b', 'github', 200, NULL, 'job', -1",
+            )
+            .unwrap();
+        assert!(matches!(
+            provider_throttle_deadlines(&connection, &config, 10),
+            Err(StoreError::Sqlite(
+                rusqlite::Error::IntegralValueOutOfRange(5, -1)
+            ))
+        ));
+        assert!(connection.is_autocommit());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn retry_after_deadline_is_capped_at_one_day() {
         let temp = tempfile::tempdir().unwrap();
         let (connection, config, _launch) = throttle_fixture(temp.path());
@@ -1543,7 +1646,12 @@ pub(super) mod tests {
         LaunchRecord,
     ) {
         let db_path = root.join("state.db");
-        let connection = thala_store::connection::open_path(&db_path).unwrap();
+        // F-THR1 在子程序中斷後重開同一份資料庫及 WAL，只有空目錄才建立新檔。
+        let connection = if db_path.try_exists().unwrap() {
+            thala_store::connection::open_path(&db_path).unwrap()
+        } else {
+            crate::migrated_store::open(&db_path)
+        };
         let mut config: DaemonConfig = serde_json::from_value(serde_json::json!({
             "paths": {
                 "state_dir": root,
@@ -1747,6 +1855,19 @@ pub(super) mod tests {
         thala_testkit::m5_input::attach(&mut freeze, input);
         freeze.freeze_digest = freeze_digest(&freeze);
         freeze
+    }
+
+    #[test]
+    fn throttle_successes_reset_before_same_second_and_after_last_event() {
+        let mut envelope = throttle_envelope();
+        envelope.max_consecutive_429 = 2;
+        envelope.cooldown_secs = 8;
+        let observations = [10, 10, 12, 17, 18, 25];
+        let state = |now| {
+            derive_sorted_throttle_state(&observations, &[27, 17, 11, 10, 17], now, &envelope)
+        };
+        assert_eq!(state(20), (3, 10, 33));
+        assert_eq!(state(27), (0, 17, 33));
     }
 
     #[test]

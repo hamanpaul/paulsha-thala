@@ -1,5 +1,8 @@
 #![cfg(all(unix, feature = "test-support"))]
 use std::fs;
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -85,11 +88,26 @@ fn c9_engine_process_entry() {
         "--legacy-root".into(),
         std::env::var_os("THALA_C9_ROOT").unwrap(),
     ]);
-    let rc = thala_daemon::installer::run_fixture_cli(
+    fn wait_for_parent(duration: Duration) {
+        assert_eq!(duration, Duration::from_millis(100));
+        std::io::stderr().write_all(&[100]).unwrap();
+        let mut ack = [0; 1];
+        std::io::stdin()
+            .read_exact(&mut ack)
+            .expect("超出預期的重啟觀察窗");
+        assert_eq!(ack, [1]);
+    }
+    let sleep: fn(Duration) = if std::env::var_os("THALA_C9_TEST_CLOCK").is_some() {
+        wait_for_parent
+    } else {
+        std::thread::sleep
+    };
+    let rc = thala_daemon::installer::run_fixture_cli_with_sleep(
         args,
         std::env::vars().collect(),
         std::env::current_dir().unwrap(),
         &PendingTarget,
+        sleep,
     );
     std::process::exit(i32::from(rc));
 }
@@ -157,28 +175,80 @@ fn c9_dead_lock_holder_requires_recover_other_process() {
     assert_eq!(resumed.stopped, Some(InstallerStopReason::PendingEffects));
     assert!(root.join("workspace/keep").is_file());
 }
+fn wall_clock() -> bool {
+    matches!(option_env!("THALA_TEST_INSTALLER_WALL_CLOCK"), Some("1"))
+}
+
+// 子程序每次提出等待後必須收到父程序的回覆才能繼續。最後一次先停住，
+// 讓父程序確認安裝步驟與舊資料，再於下一次實際探測前放入 writer。
+fn observation(root: &Path, state: &Path, wall: bool) -> (Process, Option<UnixStream>) {
+    let mut cmd = installer(root, state, false);
+    let clock = (!wall).then(|| {
+        let (clock, child) = UnixStream::pair().unwrap();
+        clock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        cmd.env("THALA_C9_TEST_CLOCK", "1")
+            .stdin(Stdio::from(OwnedFd::from(child.try_clone().unwrap())))
+            .stderr(Stdio::from(OwnedFd::from(child)));
+        clock
+    });
+    let child = Process(cmd.stdout(Stdio::null()).spawn().unwrap());
+    await_step(state, InstallerStepKind::VerifyNoAutoRestart);
+    (child, clock)
+}
+
+fn wait_for_probe(clock: &mut UnixStream, seconds: u64, root: &Path, state: &Path) {
+    for tick in 1..=seconds * 10 {
+        let mut request = [0; 1];
+        clock
+            .read_exact(&mut request)
+            .unwrap_or_else(|err| panic!("未收到第 {tick} 次等待要求，{err}"));
+        assert_eq!(request, [100], "第 {tick} 次等待必須為 100 毫秒");
+        if tick < seconds * 10 {
+            clock.write_all(&[1]).unwrap();
+        }
+    }
+    assert_eq!(journal(state).step, InstallerStepKind::VerifyNoAutoRestart);
+    assert!(root.join("state/authority.json").is_file());
+}
+
+fn release_probe(clock: &mut UnixStream) {
+    clock.write_all(&[1]).unwrap();
+    // 拒絕多出的等待，不能在預期時刻後才看到 writer 或通過觀察窗。
+    clock.shutdown(std::net::Shutdown::Write).unwrap();
+}
+
 #[test]
 fn c9_restart_check_window_uses_adapter_period_other_process() {
+    writer_at_probe(25, wall_clock());
+}
+
+#[test]
+fn c9_restart_check_window_checks_last_probe() {
+    writer_at_probe(30, false);
+}
+
+fn writer_at_probe(seconds: u64, wall: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("legacy");
     let state = dir.path().join("installer");
     initialize(&root);
-    let first = Process(
-        installer(&root, &state, false)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    await_step(&state, InstallerStepKind::VerifyNoAutoRestart);
-    // A residual process revives in second 25, despite the ordinary supervisor having stopped.
-    std::thread::sleep(Duration::from_secs(25));
+    let (mut first, mut clock) = observation(&root, &state, wall);
+    if let Some(clock) = &mut clock {
+        wait_for_probe(clock, seconds, &root, &state);
+    } else {
+        std::thread::sleep(Duration::from_secs(seconds));
+    }
     let writer = Process(Command::new("sleep").arg("60").spawn().unwrap());
     fs::write(
         root.join("writer.json"),
         serde_json::to_vec(&writer.0.id()).unwrap(),
     )
     .unwrap();
-    let mut first = first;
+    if let Some(clock) = &mut clock {
+        release_probe(clock);
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = first.0.try_wait().unwrap() {
@@ -200,11 +270,18 @@ fn c9_restart_check_window_observes_full_thirty_seconds() {
     let root = dir.path().join("legacy");
     let state = dir.path().join("installer");
     initialize(&root);
-    let start = Instant::now();
-    // The injected target stops at step 12, after the real thirty-second observation window.
-    let output = installer(&root, &state, false).output().unwrap();
-    assert!(start.elapsed() >= Duration::from_secs(30));
-    assert_eq!(output.status.code(), Some(3));
+    if wall_clock() {
+        let start = Instant::now();
+        let output = installer(&root, &state, false).output().unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(30));
+        assert_eq!(output.status.code(), Some(3));
+    } else {
+        let (mut child, clock) = observation(&root, &state, false);
+        let mut clock = clock.unwrap();
+        wait_for_probe(&mut clock, 30, &root, &state);
+        release_probe(&mut clock);
+        assert_eq!(child.0.wait().unwrap().code(), Some(3));
+    }
     let run = journal(&state);
     assert_eq!(run.step, InstallerStepKind::InstallThala);
     assert_eq!(run.stopped, Some(InstallerStopReason::InstallFailed));

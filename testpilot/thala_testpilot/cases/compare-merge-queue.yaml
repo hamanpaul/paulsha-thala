@@ -1,0 +1,16 @@
+id: compare-merge-queue
+name: 比對 merge queue 全部項目、個別 claim 及損壞列的錯誤次序
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - merge-queue
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 8192
+    samples: 24
+    workloads: 12

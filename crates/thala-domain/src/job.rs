@@ -160,9 +160,9 @@ pub struct InputManifest {
 
 impl InputManifest {
     pub fn new(manifest: Self, list: &SkillListSnapshot) -> Result<Self, DomainError> {
+        let mut by_digest = list.by_digest();
         for digest in &manifest.required_skill_digests {
-            let entry = list.entries.iter().find(|entry| entry.digest == *digest);
-            match entry {
+            match by_digest(digest) {
                 None => {
                     return Err(DomainError::RequiredSkillMissing {
                         name: digest.to_string(),
@@ -196,16 +196,7 @@ pub fn stage_required_skill_digests(
     stage: &Stage,
     list: &SkillListSnapshot,
 ) -> Result<BTreeSet<Digest>, DomainError> {
-    let named = resolve_required_skills(&stage.required_skill_names, list)?;
-    let known: BTreeSet<Digest> = list.entries.iter().map(|entry| entry.digest).collect();
-    let retire_unknown = !stage.required_skill_names.is_empty();
-    Ok(stage
-        .required_skill_digests
-        .iter()
-        .copied()
-        .filter(|digest| !retire_unknown || known.contains(digest))
-        .chain(named)
-        .collect())
+    stage_required_skill_digests_with_adopted(stage, list, None)
 }
 
 /// M3 preserves explicit pins while retiring digests that were resolved from names at adoption.
@@ -215,41 +206,32 @@ pub fn stage_required_skill_digests_with_adopted(
     latest: &SkillListSnapshot,
     adopted: Option<&SkillListSnapshot>,
 ) -> Result<BTreeSet<Digest>, DomainError> {
-    if adopted.is_none() {
-        return stage_required_skill_digests(stage, latest);
+    if stage.required_skill_names.is_empty() {
+        return Ok(stage.required_skill_digests.clone());
     }
-    let resolved = resolve_required_skills(&stage.required_skill_names, latest)?;
-    let current_names: BTreeSet<Digest> = stage
-        .required_skill_names
-        .iter()
-        .filter_map(|name| {
-            latest
-                .entries
-                .iter()
-                .find(|entry| {
-                    &entry.name == name
-                        && matches!(entry.validation, crate::skill::SkillValidation::Valid)
-                })
-                .map(|entry| entry.digest)
-        })
-        .collect();
-    let adopted_name_digests: BTreeSet<Digest> = adopted
-        .into_iter()
-        .flat_map(|list| {
-            list.entries
-                .iter()
-                .filter(|entry| stage.required_skill_names.contains(&entry.name))
-                .map(|entry| entry.digest)
-        })
-        .collect();
-    Ok(stage
-        .required_skill_digests
-        .iter()
-        .copied()
-        .filter(|digest| !adopted_name_digests.contains(digest))
-        .chain(current_names)
-        .chain(resolved)
-        .collect())
+    // 名稱解析成功時，第一筆同名記錄必定有效，毋須再次查找有效的同名項目。
+    let mut required = resolve_required_skills(&stage.required_skill_names, latest)?;
+    if stage.required_skill_digests.is_empty() {
+        return Ok(required);
+    }
+    if let Some(adopted) = adopted {
+        // 採信時的同名項目全部退休，包含重複名稱或已失效的項目。新解析的 digest 仍保留。
+        let mut pins = stage.required_skill_digests.clone();
+        for entry in &adopted.entries {
+            if stage.required_skill_names.contains(&entry.name) {
+                pins.remove(&entry.digest);
+            }
+        }
+        required.extend(pins);
+    } else {
+        // 無採信清單時只保留最新清單中仍存在的舊 digest。
+        for entry in &latest.entries {
+            if stage.required_skill_digests.contains(&entry.digest) {
+                required.insert(entry.digest);
+            }
+        }
+    }
+    Ok(required)
 }
 
 pub fn input_manifest_covers_stage(
@@ -965,8 +947,7 @@ pub fn launch_capacity_ok(
     auth: &crate::authorization::Authorization,
     worktree_capacity: u32,
 ) -> bool {
-    let harness =
-        (job.agent_model != AgentModel::local_gate()).then_some(job.agent_model.harness.as_str());
+    let harness = (!job.agent_model.is_local_gate()).then_some(job.agent_model.harness.as_str());
     let (global, per_subscription, per_provider) = m5_actual_limit_hook(auth, harness);
     crate::measurement::launch_capacity_within(
         usage,
@@ -1062,7 +1043,7 @@ pub fn ready_reselect_reason(
 ) -> Option<ReadyReselectReason> {
     if !job.current
         || job.state != JobState::Ready
-        || job.agent_model == AgentModel::local_gate()
+        || job.agent_model.is_local_gate()
         || facts.launch_pending_jobs.contains(&job.r#ref)
     {
         return None;
@@ -1099,7 +1080,7 @@ pub fn frozen_ready_job<'a>(
             job.stage == *stage
                 && job.current
                 && job.state == JobState::Ready
-                && job.agent_model != AgentModel::local_gate()
+                && !job.agent_model.is_local_gate()
                 && ready_reselect_reason(facts, job).is_none()
         })
         .min_by(|left, right| {
@@ -1123,11 +1104,10 @@ pub fn reconcile_pending_ready(
     actions: &[crate::next_step::NextAction],
     binding_actions: &[crate::next_step::NextAction],
 ) -> PendingReadyOutcome {
-    use crate::next_step::{NextAction as A, WaitingCondition as W};
+    use crate::next_step::{BlockedReason, Diagnostic, NextAction as A, WaitingCondition as W};
     let holds = stage_dispatch_holds(facts);
-    let action_conflicts = duplicate_ready_stage_conflicts(actions);
-    let binding_conflicts = duplicate_ready_stage_conflicts(binding_actions);
-    let normalized_actions = deduplicate_ready_actions(actions, &action_conflicts);
+    let actual = ready_actions_by_stage(actions);
+    let mut neutral = None;
     let mut dispatch = Vec::new();
     let mut keep_pending = Vec::new();
     let mut supersede = Vec::new();
@@ -1143,78 +1123,72 @@ pub fn reconcile_pending_ready(
             .then_with(|| left.r#ref.attempt.cmp(&right.r#ref.attempt))
             .then_with(|| left.r#ref.cmp(&right.r#ref))
     });
-    let mut kept_stages = BTreeSet::new();
+    let mut kept_stage = None;
     for job in &ready_jobs {
-        let has_actual_ready = actions
-            .iter()
-            .any(|action| matches!(action, A::ReadyJob(ready) if ready.stage == job.stage));
-        let actual_ready = actions.iter().find_map(|action| match action {
-            A::ReadyJob(ready) if ready.stage == job.stage => Some(ready),
-            _ => None,
-        });
-        let neutral_ready = (!binding_conflicts.contains(&job.stage))
-            .then(|| {
-                binding_actions.iter().find_map(|action| match action {
-                    A::ReadyJob(ready) if ready.stage == job.stage => Some(ready),
-                    _ => None,
-                })
+        // 有實際動作卻綁定衝突時不能改取容量中立的結果。
+        let candidate = actual
+            .get(&job.stage)
+            .or_else(|| {
+                neutral
+                    .get_or_insert_with(|| ready_actions_by_stage(binding_actions))
+                    .get(&job.stage)
             })
-            .flatten();
-        let candidate = if has_actual_ready {
-            (!action_conflicts.contains(&job.stage))
-                .then_some(actual_ready)
-                .flatten()
-        } else {
-            neutral_ready
-        };
+            .and_then(|choices| choices.selected);
         // 預留後策略啟用或授權修訂：即使新綁定相同也取代並重新派工（僅限有啟用策略）。
         let reselect = facts.scheduling.is_some() && ready_reselect_reason(facts, job).is_some();
         if !reselect
-            && candidate.is_some_and(|ready| ready_binding_eq(job, ready))
-            && kept_stages.insert(job.stage.clone())
+            && candidate.is_some_and(|(_, ready)| ready_binding_eq(job, ready))
+            && kept_stage != Some(&job.stage)
         {
+            kept_stage = Some(&job.stage);
             keep_pending.push(job.r#ref.clone());
         } else {
             supersede.push(job.r#ref.clone());
         }
     }
-    let mut effective_actions = normalized_actions;
-    let actions_to_apply = effective_actions.clone();
-    for action in &actions_to_apply {
-        let A::ReadyJob(ready) = action else { continue };
-        if let Some(job) = ready_jobs
+    // 重複的 job 與 attempt 仍依原來的 keep_pending 歸屬，不能只依 stage 取代。
+    let kept: BTreeSet<_> = keep_pending.iter().collect();
+    let mut effective_actions = Vec::with_capacity(actual.len());
+    for (index, action) in actions.iter().enumerate() {
+        let A::ReadyJob(ready) = action else {
+            effective_actions.push(action.clone());
+            continue;
+        };
+        let choices = &actual[&ready.stage];
+        let Some((selected, _)) = choices.selected else {
+            if index == choices.first.0 {
+                effective_actions.push(A::Blocked {
+                    reason: BlockedReason::NoLegalPath {
+                        diagnostics: vec![Diagnostic::ResourcePolicy(format!(
+                            "同一 stage 推導出兩個綁定不同的 job：{}",
+                            ready.stage
+                        ))],
+                    },
+                });
+            }
+            continue;
+        };
+        if index != selected {
+            continue;
+        }
+        let start = ready_jobs.partition_point(|job| job.stage < ready.stage);
+        if let Some(job) = ready_jobs[start..]
             .iter()
-            .find(|j| j.stage == ready.stage && keep_pending.contains(&j.r#ref))
+            .take_while(|job| job.stage == ready.stage)
+            .find(|job| kept.contains(&job.r#ref))
         {
-            if let Some(actual) = actions.iter().find_map(|action| match action {
-                A::ReadyJob(actual) if actual.stage == job.stage => Some(actual),
-                _ => None,
-            }) {
-                for effective in &mut effective_actions {
-                    if let A::ReadyJob(current) = effective {
-                        if current.stage == ready.stage {
-                            *current = actual.clone();
-                            current.attempt = job.r#ref.attempt;
-                        }
-                    }
-                }
-            }
-            continue;
+            // 沿用第一筆的估計用量，但顯示保留的 attempt，位置仍依入選動作。
+            let mut current = choices.first.1.clone();
+            current.attempt = job.r#ref.attempt;
+            effective_actions.push(A::ReadyJob(current));
+        } else if let Some((stage, reason)) = holds.get_key_value(&ready.stage) {
+            held.push((stage.clone(), reason.clone()));
+            let DispatchHoldReason::ExitUnconfirmed(reference) = reason;
+            effective_actions.push(A::Waiting(W::RunningJob(reference.clone())));
+        } else {
+            dispatch.push(ready.clone());
+            effective_actions.push(action.clone());
         }
-        if let Some((stage, reason)) = holds.get_key_value(&ready.stage) {
-            if !held.iter().any(|(held_stage, _)| held_stage == stage) {
-                held.push((stage.clone(), reason.clone()));
-            }
-            for effective in &mut effective_actions {
-                if matches!(effective, A::ReadyJob(x) if x.stage == ready.stage) {
-                    *effective = A::Waiting(W::RunningJob(match reason {
-                        DispatchHoldReason::ExitUnconfirmed(r) => r.clone(),
-                    }));
-                }
-            }
-            continue;
-        }
-        dispatch.push(ready.clone());
     }
     PendingReadyOutcome {
         dispatch,
@@ -1236,73 +1210,39 @@ fn ready_action_same_binding(
         && left.stage_contract_digest == right.stage_contract_digest
 }
 
-fn duplicate_ready_stage_conflicts(actions: &[crate::next_step::NextAction]) -> BTreeSet<StageId> {
-    use crate::next_step::NextAction::ReadyJob;
-    let mut first_by_stage = BTreeMap::<StageId, &crate::next_step::ReadyJob>::new();
-    let mut conflicts = BTreeSet::new();
-    for ready in actions.iter().filter_map(|action| match action {
-        ReadyJob(ready) => Some(ready),
-        _ => None,
-    }) {
-        if let Some(first) = first_by_stage.get(&ready.stage) {
-            if !ready_action_same_binding(first, ready) {
-                conflicts.insert(ready.stage.clone());
-            }
-        } else {
-            first_by_stage.insert(ready.stage.clone(), ready);
-        }
-    }
-    conflicts
+struct ReadyActions<'a> {
+    first: (usize, &'a crate::next_step::ReadyJob),
+    // 同一 stage 有不同綁定就無法選取，其他情況依 attempt、估計用量及原順序選取。
+    selected: Option<(usize, &'a crate::next_step::ReadyJob)>,
 }
 
-fn deduplicate_ready_actions(
+fn ready_actions_by_stage(
     actions: &[crate::next_step::NextAction],
-    conflicts: &BTreeSet<StageId>,
-) -> Vec<crate::next_step::NextAction> {
-    use crate::next_step::NextAction::ReadyJob;
-    use crate::next_step::{BlockedReason, Diagnostic, NextAction};
-    let mut selected = BTreeMap::<StageId, (usize, u32, u64)>::new();
-    let mut first_conflicting_action = BTreeMap::<StageId, usize>::new();
+) -> BTreeMap<&StageId, ReadyActions<'_>> {
+    let mut by_stage = BTreeMap::new();
     for (index, action) in actions.iter().enumerate() {
-        let ReadyJob(ready) = action else { continue };
-        if conflicts.contains(&ready.stage) {
-            first_conflicting_action
-                .entry(ready.stage.clone())
-                .or_insert(index);
+        let crate::next_step::NextAction::ReadyJob(ready) = action else {
             continue;
-        }
-        let candidate = (index, ready.attempt, ready.estimated_units.0);
-        selected
-            .entry(ready.stage.clone())
-            .and_modify(|current| {
-                if (candidate.1, candidate.2) < (current.1, current.2) {
-                    *current = candidate;
+        };
+        by_stage
+            .entry(&ready.stage)
+            .and_modify(|choices: &mut ReadyActions<'_>| {
+                if let Some((_, selected)) = choices.selected {
+                    if !ready_action_same_binding(choices.first.1, ready) {
+                        choices.selected = None;
+                    } else if (ready.attempt, ready.estimated_units.0)
+                        < (selected.attempt, selected.estimated_units.0)
+                    {
+                        choices.selected = Some((index, ready));
+                    }
                 }
             })
-            .or_insert(candidate);
+            .or_insert(ReadyActions {
+                first: (index, ready),
+                selected: Some((index, ready)),
+            });
     }
-    actions
-        .iter()
-        .enumerate()
-        .filter_map(|(index, action)| match action {
-            ReadyJob(ready) if conflicts.contains(&ready.stage) => (first_conflicting_action
-                .get(&ready.stage)
-                == Some(&index))
-            .then(|| NextAction::Blocked {
-                reason: BlockedReason::NoLegalPath {
-                    diagnostics: vec![Diagnostic::ResourcePolicy(format!(
-                        "同一 stage 推導出兩個綁定不同的 job：{}",
-                        ready.stage
-                    ))],
-                },
-            }),
-            ReadyJob(ready) => selected
-                .get(&ready.stage)
-                .is_some_and(|(selected_index, _, _)| selected_index == &index)
-                .then(|| action.clone()),
-            _ => Some(action.clone()),
-        })
-        .collect()
+    by_stage
 }
 
 pub fn capacity_neutral_facts(facts: &crate::facts::ClaimFacts) -> crate::facts::ClaimFacts {
@@ -1472,6 +1412,90 @@ mod tests {
         );
         let valid = manifest(BTreeSet::from([Digest([4; 32])]));
         assert!(InputManifest::new(valid, &list(SkillValidation::Valid)).is_ok());
+    }
+
+    #[test]
+    fn skill_lookup_keeps_first_name_and_digest_on_unsorted_snapshots() {
+        let mut skills = list(SkillValidation::Valid);
+        skills.entries = (0..64)
+            .rev()
+            .map(|i| SkillListEntry {
+                name: format!("skill-{i:02}"),
+                digest: Digest([i; 32]),
+                description: String::new(),
+                validation: SkillValidation::Valid,
+            })
+            .collect();
+        let names = skills
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        let required = skills.valid_digests();
+        let mut duplicate = skills.entries[12].clone();
+        duplicate.validation = SkillValidation::Invalid {
+            reason: "bad".into(),
+        };
+        skills.entries.push(duplicate.clone());
+        assert_eq!(
+            resolve_required_skills(&names, &skills),
+            Ok(required.clone())
+        );
+        assert!(InputManifest::new(manifest(required.clone()), &skills).is_ok());
+        skills.entries.insert(0, duplicate.clone());
+        assert_eq!(
+            resolve_required_skills(&names, &skills),
+            Err(DomainError::RequiredSkillUnresolved {
+                name: duplicate.name.clone()
+            })
+        );
+        assert_eq!(
+            InputManifest::new(manifest(required), &skills),
+            Err(DomainError::RequiredSkillInvalid {
+                name: duplicate.name,
+                reason: "bad".into()
+            })
+        );
+    }
+
+    #[test]
+    fn stage_retires_every_adopted_name_and_keeps_the_resolved_and_explicit_digests() {
+        let mut latest = list(SkillValidation::Valid);
+        let mut adopted = latest.clone();
+        let retired = Digest([7; 32]);
+        let pin = Digest([9; 32]);
+        let current = latest.entries[0].digest;
+        let mut old = latest.entries[0].clone();
+        old.digest = retired;
+        old.validation = SkillValidation::Invalid {
+            reason: "old".into(),
+        };
+        adopted.entries.push(old.clone());
+        old.name = "elsewhere".into();
+        latest.entries.push(old);
+        let mut stage = Stage {
+            id: StageId::from("planning"),
+            persona: Persona::Planner,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            required_skill_digests: BTreeSet::from([current, retired, pin]),
+            required_skill_names: BTreeSet::from(["must".into()]),
+        };
+        assert_eq!(
+            stage_required_skill_digests_with_adopted(&stage, &latest, Some(&adopted)),
+            Ok(BTreeSet::from([current, pin]))
+        );
+        assert_eq!(
+            stage_required_skill_digests(&stage, &latest),
+            Ok(BTreeSet::from([current, retired]))
+        );
+        stage.required_skill_names.clear();
+        for snapshot in [Some(&adopted), None] {
+            assert_eq!(
+                stage_required_skill_digests_with_adopted(&stage, &latest, snapshot),
+                Ok(stage.required_skill_digests.clone())
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,32 @@
+id: test-provider-throttle
+name: 核對 Core 限流、試跑暫停、CLI 和報表附錄
+tools:
+- cargo
+steps:
+- id: unit
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --test
+  - m5_trial_gate
+  - --test
+  - m5_report
+  - --test
+  - m5_github
+  - --
+  - throttle
+  - m5_thr
+  timeout: 3600
+pass_criteria:
+- step: unit
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1

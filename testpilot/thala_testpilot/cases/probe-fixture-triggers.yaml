@@ -1,0 +1,16 @@
+id: probe-fixture-triggers
+name: 比較三種測試資料庫副本的 TEMP 觸發器、稽核效果、回滾與 CPU 時間
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - fixture-triggers
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    methods: 3
+    samples: 27

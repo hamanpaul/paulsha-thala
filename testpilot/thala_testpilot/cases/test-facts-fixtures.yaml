@@ -1,0 +1,27 @@
+id: test-facts-fixtures
+name: 核對 facts 組裝、runtime 觀測及寫入交易的獨立資料庫
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-store
+  - --test
+  - facts_assembly
+  - --test
+  - runtime_facts
+  - --test
+  - write_transitions
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+  at_least:
+    passed: 130

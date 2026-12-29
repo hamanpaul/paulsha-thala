@@ -1,0 +1,19 @@
+id: compare-model-evidence
+name: 比對各 claim 和 stage 的最早審查及 evidence 彙整
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - model-queries
+  - model_evidence
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    cases: 8192
+    errors: 0
+    workloads: 4
+    samples: 40

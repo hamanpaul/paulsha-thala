@@ -34,7 +34,7 @@ use thala_domain::spec::{AcceptanceCriterion, JevTypedFields, Spec, Verification
 use thala_domain::workflow::{Workflow, WorkflowKind};
 use thala_store::connection::{Connection, StoreConnectionReceipt, StoreError};
 use thala_store::facts::{
-    load_intervention_follow_ups, load_intervention_retractions, load_interventions, witness_check,
+    load_intervention_follow_ups, load_intervention_retractions, visit_interventions, witness_check,
 };
 
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
@@ -71,6 +71,60 @@ const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
         "2bc8ee02c50de224ca5552c3e5239cefcf8894294e11e65027e876fdd5f25c5b",
     ),
 ];
+
+/// 多層子命令只在 clap 選中該分支後才展開。保留外層列出的說明，
+/// 讓頂層的 help 與各層子命令的 help 讀到相同文字。
+#[derive(Debug)]
+pub(crate) struct Deferred<T>(T);
+
+impl<T: Args> Args for Deferred<T> {
+    fn group_id() -> Option<clap::Id> {
+        T::group_id()
+    }
+
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd.defer(|cmd| {
+            let about = cmd.get_about().cloned();
+            T::augment_args(cmd).about(clap::builder::Resettable::from(about))
+        })
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        cmd.defer(|cmd| {
+            let about = cmd.get_about().cloned();
+            T::augment_args_for_update(cmd).about(clap::builder::Resettable::from(about))
+        })
+    }
+}
+
+impl<T: clap::FromArgMatches> clap::FromArgMatches for Deferred<T> {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        T::from_arg_matches(matches).map(Self)
+    }
+
+    fn from_arg_matches_mut(matches: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
+        T::from_arg_matches_mut(matches).map(Self)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        self.0.update_from_arg_matches(matches)
+    }
+
+    fn update_from_arg_matches_mut(
+        &mut self,
+        matches: &mut clap::ArgMatches,
+    ) -> Result<(), clap::Error> {
+        self.0.update_from_arg_matches_mut(matches)
+    }
+}
+
+impl<T> std::ops::Deref for Deferred<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "thala", about = "Thala 工作管理介面")]
@@ -1377,21 +1431,21 @@ pub fn store_doctor_entries(
         .into_iter()
         .map(|retraction| retraction.intervention)
         .collect();
-    for record in load_interventions(connection)? {
+    visit_interventions(connection, &mut |record| {
         if record.kind != InterventionKind::BreakGlass
             || followed.contains(&record.id)
             || (record.source == InterventionSourceKind::DetectedByWitness
                 && retracted.contains(&record.id))
         {
-            continue;
+            return;
         }
         entries.push(DoctorEntry {
             kind: DoctorKind::BreakGlassRecorded,
-            claim: record.claim.clone(),
+            claim: record.claim,
             job: None,
             detail: format!("error: break-glass {} 尚未登記 follow-up issue", record.id),
         });
-    }
+    })?;
     Ok(entries)
 }
 
@@ -2432,6 +2486,55 @@ pub(crate) fn validate_claim_id(claim: &str) -> Result<(), CliError> {
         return Err(CliError::Input("claim id 格式不安全"));
     }
     Ok(())
+}
+
+#[test]
+fn nested_help_preserves_the_top_level_description_and_global_config() {
+    use clap::CommandFactory;
+
+    let root = Cli::command();
+    for name in [
+        "release",
+        "admin",
+        "trial",
+        "intervene",
+        "ops",
+        "shadow",
+        "scheduling",
+    ] {
+        let command = root.find_subcommand(name).unwrap();
+        let about = command.get_about().unwrap().to_string();
+        let help = Cli::try_parse_from(["thala", name, "--help"]).unwrap_err();
+        let nested = Cli::try_parse_from(["thala", "help", name]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert_eq!(help.to_string(), nested.to_string());
+        assert!(help.to_string().contains(&about));
+    }
+
+    for args in [
+        [
+            "thala",
+            "--config",
+            "cfg",
+            "ops",
+            "receipt",
+            "--capabilities",
+        ],
+        [
+            "thala",
+            "ops",
+            "receipt",
+            "--capabilities",
+            "--config",
+            "cfg",
+        ],
+    ] {
+        let parsed = Cli::try_parse_from(args).unwrap();
+        assert_eq!(parsed.config.as_deref(), Some(Path::new("cfg")));
+        assert!(
+            matches!(parsed.command, Commands::M5(cmd) if cmd.ops_receipt_capability_token().is_some())
+        );
+    }
 }
 
 #[cfg(test)]

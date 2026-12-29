@@ -1,0 +1,19 @@
+id: probe-egress-cache
+name: 外連判定讀取完畢後釋放 SQLite schema 並保留維護鎖
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - egress-cache
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    query_only: 1
+    writable_schema: 0
+    maintenance_held: true
+  at_least:
+    reclaimed_bytes: 1

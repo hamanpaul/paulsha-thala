@@ -3,68 +3,97 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
-use thala_domain::ids::{ClaimId, Seq};
+use thala_domain::ids::{ClaimId, StageId};
 use thala_domain::job::{Job, JobRef, JobState};
 use thala_domain::measurement::{CohortReportView, MeasurementFreezeRecord};
 use thala_store::facts;
 
 use crate::cli::CliError;
 
-/// `load_job_result_acceptances` 的列：(job, result_seq, acceptance 為 applied, mismatch_json 原文)。
-type StoredAcceptance = (JobRef, Seq, bool, Option<String>);
-
 /// `BindingMismatch::BuildId` 的 JSON 標籤；與 0002 觸發器的 `instr(mismatch_json, '"build_id"')` 同一判準。
 const BUILD_ID_MISMATCH: &str = "\"build_id\"";
 
 /// 未被攔下（applied）卻記有 build-id／target identity 不符的 job result 數；history_only 已攔下、不計。
 /// 以原文比對，竄改成無法解碼的 mismatch 文字仍會被數到。
-pub(crate) fn target_identity_mismatches(results: &[StoredAcceptance]) -> u32 {
-    let count = results
-        .iter()
-        .filter(|(_, _, applied, mismatch)| {
-            *applied
-                && mismatch
-                    .as_deref()
-                    .is_some_and(|text| text.contains(BUILD_ID_MISMATCH))
-        })
-        .count();
-    u32::try_from(count).unwrap_or(u32::MAX)
+fn count_mismatch(count: &mut u32, applied: bool, mismatch: Option<&str>) {
+    if applied && mismatch.is_some_and(|text| text.contains(BUILD_ID_MISMATCH)) {
+        *count = count.saturating_add(1);
+    }
 }
 
-/// 重啟（`before` → `after` runtime instance）前在 `before` 下 launch 的 job，重啟後須為
-/// reattached、terminal 已收取，或 confirmed absent 後已有新 attempt；三者皆非者計 1。
-pub(crate) fn restart_lost_jobs(
-    jobs: &[Job],
-    exits: &BTreeMap<JobRef, String>,
-    restarts: &[(String, String)],
-) -> u32 {
-    let lost = jobs
-        .iter()
-        .filter(|job| {
-            let Some(launch) = &job.last_runtime_envelope else {
-                return false;
+struct Launch {
+    job: JobRef,
+    before: String,
+    current: Option<String>,
+}
+
+#[derive(Default)]
+struct StageJobs {
+    latest_attempt: u32,
+    launches: Vec<Launch>,
+}
+
+fn record_job(stages: &mut BTreeMap<(ClaimId, StageId), StageJobs>, job: Job) {
+    // 新 attempt 可能換了 job id，也可能尚未啟動或已經收取。
+    let stage = stages.entry((job.claim, job.stage)).or_default();
+    stage.latest_attempt = stage.latest_attempt.max(job.r#ref.attempt);
+    let Some(launch) = job.last_runtime_envelope else {
+        return;
+    };
+    let current = match job.state {
+        JobState::Terminal { collected: true } => return,
+        JobState::Launched(envelope) => Some(envelope.runtime_instance_id),
+        _ => None,
+    };
+    stage.launches.push(Launch {
+        job: job.r#ref,
+        before: launch.runtime_instance_id,
+        current,
+    });
+}
+
+/// 重啟前已啟動且尚未收取的 job，若沒有重新接手，也沒有退出後的新 attempt，則計為丟失。
+fn count_restart_losses<'a>(
+    stages: &'a BTreeMap<(ClaimId, StageId), StageJobs>,
+    exits: &'a BTreeMap<JobRef, String>,
+    lost: &'a mut u32,
+) -> impl FnMut(&str, &str) + 'a {
+    let mut launches = None;
+    move |before, after| {
+        let mut check = |launch: &Launch| {
+            if launch.current.as_deref() != Some(after) {
+                *lost = lost.saturating_add(1);
+            }
+        };
+        // 第一筆重啟直接判斷。其餘待確認的啟動按 instance 排序，不留整段歷史。
+        let pending = launches.get_or_insert_with(|| {
+            let mut pending = Vec::new();
+            for stage in stages.values() {
+                for launch in &stage.launches {
+                    if stage.latest_attempt > launch.job.attempt && exits.contains_key(&launch.job)
+                    {
+                        continue;
+                    }
+                    if launch.before == before {
+                        check(launch);
+                    } else {
+                        pending.push((launch.before.as_str(), Some(launch)));
+                    }
+                }
+            }
+            pending.sort_unstable_by_key(|(id, _)| *id);
+            pending
+        });
+        let start = pending.partition_point(|(id, _)| *id < before);
+        // 保留排序鍵，取走已判斷的項目，同一個 instance 只採用第一次符合的變更。
+        for (id, entry) in &mut pending[start..] {
+            if *id != before {
+                break;
+            }
+            let Some(launch) = entry.take() else {
+                break;
             };
-            restarts
-                .iter()
-                .find(|(before, _)| *before == launch.runtime_instance_id)
-                .is_some_and(|(_, after)| !recovered(job, after, jobs, exits))
-        })
-        .count();
-    u32::try_from(lost).unwrap_or(u32::MAX)
-}
-
-/// 新 attempt 沿用 Core 的編號：同 claim、同 stage、attempt 較大（job id 隨 stage 合約可能改變）。
-fn recovered(job: &Job, after: &str, jobs: &[Job], exits: &BTreeMap<JobRef, String>) -> bool {
-    match &job.state {
-        JobState::Terminal { collected: true } => true,
-        JobState::Launched(envelope) if envelope.runtime_instance_id == after => true,
-        _ => {
-            exits.contains_key(&job.r#ref)
-                && jobs.iter().any(|next| {
-                    next.claim == job.claim
-                        && next.stage == job.stage
-                        && next.r#ref.attempt > job.r#ref.attempt
-                })
+            check(launch);
         }
     }
 }
@@ -87,31 +116,29 @@ pub(super) fn populate(
         .iter()
         .flat_map(|item| item.claims.iter().chain(&item.child_claims))
         .collect();
-    let mut results = Vec::new();
-    let mut jobs = Vec::new();
+    let mut mismatches = 0_u32;
+    let mut stages = BTreeMap::new();
     let mut exits = BTreeMap::new();
     for claim in claims {
-        results.extend(
-            facts::load_job_result_acceptances(connection, claim).map_err(|_| CliError::Store)?,
-        );
-        jobs.extend(facts::load_jobs(connection, claim).map_err(|_| CliError::Store)?);
+        facts::visit_job_result_acceptances(connection, claim, &mut |_, _, applied, mismatch| {
+            count_mismatch(&mut mismatches, applied, mismatch);
+        })
+        .map_err(|_| CliError::Store)?;
+        facts::visit_jobs(connection, claim, &mut |job| record_job(&mut stages, job))
+            .map_err(|_| CliError::Store)?;
         exits.extend(
             facts::load_process_tree_exits(connection, claim).map_err(|_| CliError::Store)?,
         );
     }
-    let instances = facts::load_runtime_instances(connection).map_err(|_| CliError::Store)?;
-    let restarts: Vec<_> = instances
-        .windows(2)
-        .filter(|pair| pair[1].1 > installed_seq)
-        .map(|pair| {
-            (
-                pair[0].0.runtime_instance_id.clone(),
-                pair[1].0.runtime_instance_id.clone(),
-            )
-        })
-        .collect();
-    report.target_identity_mismatches = target_identity_mismatches(&results);
-    report.restart_lost_jobs = restart_lost_jobs(&jobs, &exits, &restarts);
+    let mut lost = 0;
+    facts::visit_runtime_restarts(
+        connection,
+        installed_seq,
+        &mut count_restart_losses(&stages, &exits, &mut lost),
+    )
+    .map_err(|_| CliError::Store)?;
+    report.target_identity_mismatches = mismatches;
+    report.restart_lost_jobs = lost;
     Ok(())
 }
 
@@ -136,7 +163,35 @@ mod tests {
     use thala_domain::job::{InputManifest, Job, JobRef, JobState, RuntimeEnvelope, Shell};
     use thala_domain::persona::Persona;
 
-    use super::{restart_lost_jobs, target_identity_mismatches, text_line, BUILD_ID_MISMATCH};
+    use super::{text_line, BUILD_ID_MISMATCH};
+
+    type StoredAcceptance = (JobRef, Seq, bool, Option<String>);
+
+    fn target_identity_mismatches(results: &[StoredAcceptance]) -> u32 {
+        let mut count = 0;
+        for (_, _, applied, mismatch) in results {
+            super::count_mismatch(&mut count, *applied, mismatch.as_deref());
+        }
+        count
+    }
+
+    fn restart_lost_jobs(
+        jobs: &[Job],
+        exits: &BTreeMap<JobRef, String>,
+        restarts: &[(String, String)],
+    ) -> u32 {
+        let mut stages = BTreeMap::new();
+        for job in jobs {
+            super::record_job(&mut stages, job.clone());
+        }
+        let mut lost = 0;
+        let mut count = super::count_restart_losses(&stages, exits, &mut lost);
+        for (before, after) in restarts {
+            count(before, after);
+        }
+        drop(count);
+        lost
+    }
 
     fn job_ref(name: &str, attempt: u32) -> JobRef {
         JobRef {
@@ -320,6 +375,29 @@ mod tests {
         let same = [("ri-same".to_owned(), "ri-same".to_owned())];
         let reattached = launched("x3-reattached", 1, "ri-same");
         assert_eq!(restart_lost_jobs(&[reattached], &BTreeMap::new(), &same), 0);
+    }
+
+    #[test]
+    fn x3_restart_uses_first_transition_and_later_attempt_in_the_same_claim_and_stage() {
+        let lost = launched("original", 3, "before");
+        let mut retry = job(
+            "different-id",
+            4,
+            JobState::Terminal { collected: true },
+            None,
+        );
+        let exits = BTreeMap::from([(lost.r#ref.clone(), "tree_exited".into())]);
+        let restarts = [
+            ("before".into(), "after".into()),
+            ("before".into(), "before".into()),
+        ];
+        let count = |retry: Job| restart_lost_jobs(&[retry, lost.clone()], &exits, &restarts);
+        assert_eq!(count(retry.clone()), 0);
+        retry.r#ref.attempt = 3;
+        assert_eq!(count(retry.clone()), 1);
+        retry.r#ref.attempt = 4;
+        retry.claim = ClaimId::from("unrelated");
+        assert_eq!(count(retry), 1);
     }
 
     #[test]

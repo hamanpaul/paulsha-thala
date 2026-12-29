@@ -1,0 +1,23 @@
+id: test-historical-assertions
+name: 比對 M1 到 M4 的既有測試及允許的變更清單
+tools:
+- cargo
+- git
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-store
+  - --test
+  - m5_chd12
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 17

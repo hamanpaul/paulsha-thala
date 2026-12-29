@@ -1,0 +1,16 @@
+id: compare-dispatch-cache
+name: 比較派工與 claim 讀取的快取、帳本和派工後的摘要
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - dispatch-cache
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    workloads: 24
+    samples: 384

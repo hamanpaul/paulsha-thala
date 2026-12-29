@@ -1,0 +1,24 @@
+id: test-install-lock-writers
+name: 核對安裝時 lock 持有者、程序與服務的唯讀檢查
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - 'installer::cortex_writers_tests::'
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 1

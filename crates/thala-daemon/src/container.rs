@@ -856,6 +856,7 @@ fn resolve_host_docker_internal_with_command(
         let mut output = String::new();
         stdout.read_to_string(&mut output).map(|_| output)
     });
+    let wait = crate::platform::child_exit_waiter(&child);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -869,7 +870,7 @@ fn resolve_host_docker_internal_with_command(
                 "Docker API probe DNS resolution exceeded its deadline",
             ));
         }
-        std::thread::sleep(Duration::from_millis(5));
+        wait(Duration::from_millis(5));
     };
     let output = reader
         .join()
@@ -1518,7 +1519,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn managed_local_close_write_failure_is_reported_and_retried() {
-        let db = thala_store::connection::open_in_memory().unwrap();
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
         let bad = rusqlite::Connection::open_in_memory().unwrap();
         let mut state = ProbeState::default();
         for (round, result) in [Err(io::Error::other("probe failed")), Ok(false), Ok(false)]
@@ -1558,7 +1559,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn managed_local_failure_remains_visible_while_next_probe_is_pending() {
-        let db = thala_store::connection::open_in_memory().unwrap();
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
         let mut state = ProbeState::default();
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Err(io::Error::other("previous failure"))).unwrap();
@@ -1584,7 +1585,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn managed_local_reachable_gate_write_is_retried() {
-        let db = thala_store::connection::open_in_memory().unwrap();
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
         let bad = rusqlite::Connection::open_in_memory().unwrap();
         let mut state = ProbeState::default();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1616,7 +1617,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn managed_local_failure_opens_gate_and_reports_error() {
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let mut state = ProbeState::default();
         let (sender, receiver) = std::sync::mpsc::channel();
         sender
@@ -1642,7 +1643,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn managed_local_failure_modes_retry_ack_and_recovery() {
         for mode in 0..3 {
-            let db = thala_store::connection::open_in_memory().unwrap();
+            let db = thala_store::connection::open_fixture_in_memory().unwrap();
             let mut state = ProbeState::default();
             let (sender, receiver) = std::sync::mpsc::channel();
             if mode == 0 {
@@ -1691,7 +1692,7 @@ mod tests {
             }
         }
         for ack in [false, true] {
-            let db = thala_store::connection::open_in_memory().unwrap();
+            let db = thala_store::connection::open_fixture_in_memory().unwrap();
             let bad = rusqlite::Connection::open_in_memory().unwrap();
             let mut state = ProbeState::default();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1962,6 +1963,16 @@ mod tests {
         let _serial = HELD_SOCKETS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 其他測試在 fork 到 exec 之間會繼承 socket，令關閉後立即綁回的檢查失準。
+        // 由同一支測試執行檔獨立跑這一例，不延長等待，也不重試綁定。
+        let thread = std::thread::current();
+        if crate::isolated::run_in_child(
+            thread.name().expect("測試案例名稱"),
+            "THALA_HELD_PROBE_CHILD",
+            false,
+        ) {
+            return;
+        }
         let closed = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
             .local_addr()
@@ -2187,7 +2198,7 @@ mod tests {
         let bare = rusqlite::Connection::open_in_memory().unwrap();
         assert!(flush_probe_evidence(&bare, &buffer).is_err());
         assert_eq!(buffer.lock().unwrap().len(), 2, "寫入失敗不得丟掉探針證據");
-        let store = thala_store::connection::open_in_memory().unwrap();
+        let store = thala_store::connection::open_fixture_in_memory().unwrap();
         assert_eq!(flush_probe_evidence(&store, &buffer).unwrap(), 2);
         assert!(buffer.lock().unwrap().is_empty());
         assert_eq!(
@@ -2213,7 +2224,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(sample.clone());
-        let store = thala_store::connection::open_in_memory().unwrap();
+        let store = thala_store::connection::open_fixture_in_memory().unwrap();
         probe_tick(&store).unwrap();
         probe_tick(&store).unwrap();
         let written = thala_store::facts::load_egress_samples(&store).unwrap();
@@ -2452,6 +2463,13 @@ mod managed_probe_tests {
     fn startupup_error_with_ack() -> bool {
         startup_decision(false, Some(Err(std::io::Error::other("failed"))), true).is_err()
     }
+
+    pub(super) fn stop_listening(listener: impl std::os::fd::AsFd) {
+        // 平行測試的 fork 到 exec 之間，子行程仍可能持有這個 socket。
+        // 先對底層 socket 停止監聽，讓所有描述符立即停止接受連線。
+        rustix::net::shutdown(&listener, rustix::net::Shutdown::Both).unwrap();
+    }
+
     #[test]
     fn unix_listeners_and_rootless_targets() {
         use std::os::unix::net::UnixListener;
@@ -2470,7 +2488,7 @@ mod managed_probe_tests {
         };
         let deadline = || Instant::now() + Duration::from_secs(1);
         assert!(probe(&selected, deadline(), &mut |_| Ok(())).unwrap());
-        drop(listener);
+        stop_listening(listener);
         assert!(!probe(&selected, deadline(), &mut |_| Ok(())).unwrap());
         assert_eq!(
             production_targets(&dir.path().join("missing"))
@@ -2482,6 +2500,24 @@ mod managed_probe_tests {
         let file = dir.path().join("file");
         std::fs::write(&file, b"").unwrap();
         assert!(production_targets(&file).is_err());
+    }
+
+    #[test]
+    fn stopped_listener_refuses_connections_with_a_second_descriptor() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let inherited = listener.try_clone().unwrap();
+        let targets = Targets {
+            unix: vec![],
+            tcp: vec![listener.local_addr().unwrap()],
+        };
+        stop_listening(listener);
+        assert!(!probe(
+            &targets,
+            Instant::now() + Duration::from_secs(1),
+            &mut |_| Ok(())
+        )
+        .unwrap());
+        drop(inherited);
     }
 
     #[test]
@@ -2507,7 +2543,7 @@ mod managed_probe_tests {
                 std::io::ErrorKind::WouldBlock
             );
             assert!(probe(&targets, deadline(), &mut |_| Ok(())).unwrap());
-            drop(listener);
+            stop_listening(listener);
             assert!(!probe(&targets, deadline(), &mut |_| Ok(())).unwrap());
         }
     }
@@ -2752,7 +2788,7 @@ mod managed_root_probe_tests {
         };
         assert!(managed_uid_probe(&targets, deadline(), &mut record, (23012, 23012), run).unwrap());
         assert!(records.get() > 0);
-        drop(tcp);
+        super::managed_probe_tests::stop_listening(tcp);
         assert!(
             !managed_uid_probe(&targets, deadline(), &mut record, (23012, 23012), run).unwrap()
         );

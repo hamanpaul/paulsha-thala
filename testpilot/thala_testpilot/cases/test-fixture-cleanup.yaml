@@ -1,0 +1,18 @@
+id: test-fixture-cleanup
+name: 驗證唯讀技能、release 與 Dockerfile 測試完成後未留下暫存目錄
+tools:
+- cargo
+- python3
+steps:
+- id: run
+  command:
+  - fixture-cleanup
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 0
+    passed: 4
+    remaining: 0

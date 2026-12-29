@@ -61,3 +61,49 @@ fn ready_builder_is_inserted_after_reserve() {
     )
     .unwrap();
 }
+
+#[test]
+fn temporary_repo_has_the_same_config_as_individual_git_commands() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let parent = runtime.root.path();
+    let reference = parent.join("reference repo");
+    std::fs::create_dir(&reference).unwrap();
+    runtime
+        .git_at(&reference, &["init", "--quiet", "--initial-branch=main"])
+        .unwrap();
+    for (key, value) in [
+        ("gc.auto", "0"),
+        ("maintenance.auto", "false"),
+        ("user.name", "Test Fixture"),
+        ("user.email", "fixture@example.invalid"),
+    ] {
+        runtime
+            .git_at(&reference, &["config", "--local", key, value])
+            .unwrap();
+    }
+    let expected = std::fs::read(reference.join(".git/config")).unwrap();
+    assert_eq!(
+        std::fs::read(runtime.repo_dir.join(".git/config")).unwrap(),
+        expected
+    );
+    runtime
+        .git_fixture(&["diff", "--exit-code", "HEAD", "--", "README.md"])
+        .unwrap();
+
+    // 已有 repo 會替換同名鍵，不能另加第二筆。讓首次 commit 同時驗證作者設定。
+    runtime
+        .git_at(&reference, &["config", "--local", "user.name", "Other"])
+        .unwrap();
+    common::RepoFixture::initialize(
+        &reference,
+        &parent.join("home"),
+        &runtime.empty_git_config,
+        &runtime.xdg_config_dir,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(reference.join(".git/config")).unwrap(),
+        expected
+    );
+    assert!(std::fs::read(&runtime.empty_git_config).unwrap().is_empty());
+}

@@ -1,0 +1,21 @@
+id: compare-test-coverage
+name: 逐項核對已通過的原版與候選版測試清單及忽略狀態
+tools:
+- git
+steps:
+- id: run
+  command:
+  - report
+  - coverage
+  timeout: 900
+pass_criteria:
+- step: run
+  equals:
+    targets_removed: 0
+    tests_removed: 0
+    active_removed: 0
+    ignored_removed: 0
+    ignored_added: 0
+  at_least:
+    baseline_tests: 1
+    tests: 1

@@ -1,0 +1,66 @@
+id: test-memory-fixtures
+name: 核對隔離、保留、派工與寫入測試的記憶體資料庫
+tools:
+- cargo
+steps:
+- id: daemon
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - 'retention::tests::'
+  - 'isolation_run::tests::'
+  - 'core_loop::tests::'
+  - 'core_loop::m5_wp16_tests::'
+  timeout: 3600
+- id: isolation
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - m5_isolation_egress
+  - --test
+  - m5_residue
+  timeout: 3600
+- id: store
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-store
+  - --test
+  - write_transitions
+  - --test
+  - roundtrip
+  timeout: 3600
+pass_criteria:
+- step: daemon
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 166
+- step: isolation
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 99
+- step: store
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 69

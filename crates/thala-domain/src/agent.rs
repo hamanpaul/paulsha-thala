@@ -888,8 +888,7 @@ pub fn authorization_permits(
     job: &Job,
     isolation: JobIsolation,
 ) -> bool {
-    (job.agent_model == AgentModel::local_gate()
-        || auth.allowed_agent_models.contains(&job.agent_model))
+    (job.agent_model.is_local_gate() || auth.allowed_agent_models.contains(&job.agent_model))
         && (isolation == JobIsolation::UidSeparated || auth.same_uid_opt_in)
 }
 
@@ -905,7 +904,7 @@ pub fn launch_recheck_for(
     skill_usage_reporting: bool,
     now_unix: u64,
 ) -> LaunchRecheck {
-    let gate = job.agent_model == AgentModel::local_gate();
+    let gate = job.agent_model.is_local_gate();
     let latest_auth = facts
         .latest_authorization
         .as_ref()
@@ -1182,7 +1181,7 @@ pub fn cancel_targets(
         })
         .map(|job| job.r#ref.clone())
         .collect::<Vec<_>>();
-    targets.sort();
+    targets.sort_unstable();
     targets
 }
 

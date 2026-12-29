@@ -1,6 +1,6 @@
 use crate::authorization::{Authorization, IndependenceRequirement};
 use crate::digest::Digest;
-use crate::gate::{ship_required_gate_ids, Gate, GateIdentity};
+use crate::gate::{latest_gates, Gate, GateIdentity};
 use crate::git_operation::GitOperationKind;
 use crate::ids::{
     AcceptanceCriterionId, ChildName, ClaimId, CommitId, DomainError, GateId, GateRevision, PlanId,
@@ -13,7 +13,7 @@ use crate::spec::{Spec, VerificationKind};
 use crate::workflow::{ProducerName, Workflow, WorkflowIdentity};
 use crate::{
     evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict},
-    skill::{SkillListSnapshot, SkillValidation},
+    skill::{SkillListEntry, SkillListSnapshot, SkillValidation},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -200,9 +200,16 @@ pub fn resolve_required_skills(
     names: &BTreeSet<String>,
     list: &SkillListSnapshot,
 ) -> Result<BTreeSet<Digest>, DomainError> {
+    resolve_names(names, &mut list.by_name())
+}
+
+fn resolve_names<'a>(
+    names: &BTreeSet<String>,
+    lookup: &mut impl FnMut(&String) -> Option<&'a SkillListEntry>,
+) -> Result<BTreeSet<Digest>, DomainError> {
     let mut resolved = BTreeSet::new();
     for name in names {
-        let Some(entry) = list.entries.iter().find(|entry| &entry.name == name) else {
+        let Some(entry) = lookup(name) else {
             return Err(DomainError::RequiredSkillUnresolved { name: name.clone() });
         };
         match &entry.validation {
@@ -229,12 +236,23 @@ pub fn validate_plan_against_gates(
     workflow: &Workflow,
 ) -> Result<(), Vec<PlanValidationError>> {
     let mut errors = Vec::new();
+    // 每筆 gate 最多計算一次身分。後續 pin 可命中前面走訪過的 gate，
+    // 即使 pin 重複，仍按原序逐次核對來源與呼叫 on_target。
+    let mut remaining = gates.iter();
+    let mut seen = BTreeSet::new();
     for pin in &plan.gate_pins {
-        let Some(gate) = gates.iter().find(|gate| gate.identity() == pin.identity()) else {
+        let identity = pin.identity();
+        if !seen.contains(&identity)
+            && !remaining.any(|gate| {
+                let current = gate.identity();
+                seen.insert(current);
+                current == identity
+            })
+        {
             errors.push(PlanValidationError::GatePinUnresolved(pin.clone()));
             continue;
-        };
-        match sources.get(&gate.identity()) {
+        }
+        match sources.get(&identity) {
             None => errors.push(PlanValidationError::GateSourceUnknown(pin.clone())),
             Some(source) if !on_target(source) => {
                 errors.push(PlanValidationError::GateSourceNotOnTarget(pin.clone()))
@@ -243,17 +261,21 @@ pub fn validate_plan_against_gates(
         }
     }
 
-    let ship_required = ship_required_gate_ids(gates);
+    let latest = latest_gates(gates);
+    let pinned: BTreeSet<_> = plan.gate_pins.iter().map(|pin| &pin.gate).collect();
     let criterion_gates: BTreeSet<_> = spec
         .acceptance_criteria
         .iter()
         .filter_map(|criterion| match &criterion.verification {
-            VerificationKind::MachineGate { gate } => Some(gate.clone()),
+            VerificationKind::MachineGate { gate } => Some(gate),
             _ => None,
         })
         .collect();
-    for id in &ship_required {
-        if !plan.gate_pins.iter().any(|pin| &pin.gate == id) {
+    for (&id, gate) in &latest {
+        if !gate.ship_required {
+            continue;
+        }
+        if !pinned.contains(id) {
             errors.push(PlanValidationError::ShipGateNotPinned(id.clone()));
         }
         if !criterion_gates.contains(id) {
@@ -261,35 +283,32 @@ pub fn validate_plan_against_gates(
         }
     }
 
-    for pin in &plan.gate_pins {
-        if plan.planning_risk.modifies_gate_infrastructure {
-            continue;
+    if !plan.planning_risk.modifies_gate_infrastructure {
+        let mut previous_revisions = BTreeMap::new();
+        if let Some(old) = previous {
+            for pin in &old.gate_pins {
+                previous_revisions.entry(&pin.gate).or_insert(pin.revision);
+            }
         }
-        let previous_revision = previous
-            .and_then(|old| {
-                old.gate_pins
-                    .iter()
-                    .find(|old_pin| old_pin.gate == pin.gate)
-            })
-            .map(|old_pin| old_pin.revision);
-        let latest_required_revision = if ship_required.contains(&pin.gate) {
-            gates
-                .iter()
-                .filter(|gate| gate.id == pin.gate)
-                .map(|gate| gate.revision)
-                .max()
-        } else {
-            None
-        };
-        if previous_revision.is_some_and(|revision| pin.revision < revision)
-            || latest_required_revision.is_some_and(|revision| pin.revision < revision)
-        {
-            errors.push(PlanValidationError::GatePinDowngradeUnflagged(pin.clone()));
+        for pin in &plan.gate_pins {
+            let previous_revision = previous_revisions.get(&pin.gate).copied();
+            let latest_required_revision = latest
+                .get(&pin.gate)
+                .filter(|gate| gate.ship_required)
+                .map(|gate| gate.revision);
+            if previous_revision.is_some_and(|revision| pin.revision < revision)
+                || latest_required_revision.is_some_and(|revision| pin.revision < revision)
+            {
+                errors.push(PlanValidationError::GatePinDowngradeUnflagged(pin.clone()));
+            }
         }
     }
 
+    let mut skill_list_digest = None;
+    let mut by_name = skills.by_name();
+    let mut by_digest = skills.by_digest();
     for stage in &plan.stages {
-        match resolve_required_skills(&stage.required_skill_names, skills) {
+        match resolve_names(&stage.required_skill_names, &mut by_name) {
             Err(error) => {
                 let name = match error {
                     DomainError::RequiredSkillUnresolved { name } => name,
@@ -303,12 +322,14 @@ pub fn validate_plan_against_gates(
             Ok(resolved) => {
                 // §13.8 wp5-dev-12：digest 漂移只在採信當下那份清單（`plan.skill_list_digest`）上才是
                 // 錯誤；清單更新後舊 plan 不因此 PlanInvalid，新 job 依 §6.6 取聯集（§7.5(a)）。
-                if plan.skill_list_digest != skills.list_digest() {
+                if resolved.is_empty()
+                    || plan.skill_list_digest
+                        != *skill_list_digest.get_or_insert_with(|| skills.list_digest())
+                {
                     continue;
                 }
                 for digest in resolved.difference(&stage.required_skill_digests) {
-                    if let Some(entry) = skills.entries.iter().find(|entry| entry.digest == *digest)
-                    {
+                    if let Some(entry) = by_digest(digest) {
                         errors.push(PlanValidationError::RequiredSkillUnresolved {
                             stage: stage.id.clone(),
                             name: entry.name.clone(),

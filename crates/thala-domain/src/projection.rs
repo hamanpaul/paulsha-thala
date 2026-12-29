@@ -3,8 +3,6 @@
 use crate::agent::DiscoveryRecord;
 use crate::authorization::{AgentModel, Authorization, IndependenceRequirement};
 use crate::budget::Budget;
-use crate::candidate::CandidateOrigin;
-use crate::decision::DecisionKind;
 use crate::digest::Digest;
 use crate::evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict};
 use crate::facts::ClaimFacts;
@@ -184,10 +182,18 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
             }
         }
         WorkflowKind::MultiProducerIntegrate => {
+            let mut has_candidate = next_step::candidate_stage_lookup(
+                &facts.jobs,
+                facts.candidates.iter().filter(|candidate| {
+                    candidate.accepted.is_some() && candidate.spec_version == facts.spec.version
+                }),
+            );
             let done = workflow
                 .producers
                 .iter()
-                .filter(|producer| producer_complete(&producer.name, producer.output, facts))
+                .filter(|producer| {
+                    producer_complete(&producer.name, producer.output, facts, &mut has_candidate)
+                })
                 .count();
             WorkflowProgress::Producers {
                 done,
@@ -212,10 +218,10 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
             }
         }
         WorkflowKind::GenerateSelect => {
-            let count = next_step::current_candidate_ids_from_facts(facts).len();
+            let candidates = current_candidates(facts);
             WorkflowProgress::Candidates {
-                count,
-                selected: latest_current_selection(facts),
+                count: candidates.len(),
+                selected: next_step::latest_current_selection(facts, &candidates).cloned(),
             }
         }
         WorkflowKind::SatisfyUntilDone => {
@@ -230,31 +236,15 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
             WorkflowProgress::Criteria { satisfied, total }
         }
         WorkflowKind::CompareTournament => {
-            let count = next_step::current_candidate_ids_from_facts(facts).len();
-            let required = match workflow.params {
-                KindParams::CompareTournament { comparisons } => match comparisons {
-                    crate::workflow::ComparisonSchedule::RoundRobin => {
-                        count.saturating_mul(count.saturating_sub(1)) / 2
-                    }
-                    crate::workflow::ComparisonSchedule::SingleElimination => {
-                        count.saturating_sub(1)
-                    }
-                },
-                _ => 0,
-            };
             let candidates = current_candidates(facts);
-            let (pairs, _, _) = next_step::comparison_schedule_state(
-                facts,
-                &candidates,
-                match &workflow.params {
-                    KindParams::CompareTournament { comparisons } => *comparisons,
-                    _ => ComparisonSchedule::RoundRobin,
-                },
-            );
-            let done = pairs
-                .iter()
-                .filter(|pair| next_step::preferred_winner(facts, pair).is_some())
-                .count();
+            let (schedule, required) = match workflow.params {
+                KindParams::CompareTournament { comparisons } => (
+                    comparisons,
+                    comparisons.required_comparisons(candidates.len()),
+                ),
+                _ => (ComparisonSchedule::RoundRobin, 0),
+            };
+            let (done, _, _) = next_step::comparison_schedule_state(facts, &candidates, schedule);
             WorkflowProgress::Comparisons { done, required }
         }
     }
@@ -845,7 +835,7 @@ pub enum DoctorKind {
     MergeQueueClosedClaim,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DoctorEntry {
     pub kind: DoctorKind,
@@ -1042,26 +1032,6 @@ pub fn validate_submit(record: &SubmitRecord) -> Result<(), DomainError> {
     Ok(())
 }
 
-fn latest_current_selection(facts: &ClaimFacts) -> Option<CandidateId> {
-    let candidates = next_step::current_candidate_ids_from_facts(facts);
-    facts
-        .decisions
-        .iter()
-        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
-        .filter_map(|decision| match &decision.kind {
-            DecisionKind::CandidateSelected {
-                selected,
-                spec_version,
-                ..
-            } if *spec_version == facts.spec.version && candidates.contains(selected) => {
-                Some((decision.seq, selected.clone()))
-            }
-            _ => None,
-        })
-        .max_by_key(|(seq, _)| *seq)
-        .map(|(_, selected)| selected)
-}
-
 fn current_candidates(facts: &ClaimFacts) -> Vec<&crate::candidate::Candidate> {
     let contract_violation_jobs = next_step::agent_model_contract_violation_jobs(facts);
     next_step::candidates_current_for_facts(facts, &contract_violation_jobs)
@@ -1071,29 +1041,20 @@ fn producer_complete(
     name: &str,
     output: crate::workflow::ProducerOutput,
     facts: &ClaimFacts,
+    has_candidate: &mut impl FnMut(&crate::ids::StageId) -> bool,
 ) -> bool {
-    let Some(stage) = facts.plan.as_ref().and_then(|plan| {
-        plan.stages
-            .iter()
-            .find(|stage| stage.id == crate::ids::StageId::from(name))
-    }) else {
+    let Some(stage) = facts
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.stages.iter().find(|stage| stage.id.0 == name))
+    else {
         return false;
     };
     match output {
         crate::workflow::ProducerOutput::Plan => {
             stage.outputs.contains(&crate::plan::StageOutput::Plan)
         }
-        crate::workflow::ProducerOutput::Candidate => facts.candidates.iter().any(|candidate| {
-            candidate.accepted.is_some()
-                && candidate.spec_version == facts.spec.version
-                && facts.jobs.iter().any(|job| {
-                    job.stage == stage.id
-                        && matches!(
-                            &candidate.lineage.origin,
-                            CandidateOrigin::JobOutput(origin) if origin == &job.r#ref
-                        )
-                })
-        }),
+        crate::workflow::ProducerOutput::Candidate => has_candidate(&stage.id),
         crate::workflow::ProducerOutput::Review => {
             if !stage.outputs.iter().any(|output| {
                 matches!(
@@ -1335,6 +1296,42 @@ mod wp5_projection_tests {
             ship_blocker_label(&crate::ship_candidate::ShipBlocker::SelectionMissing),
             Some("尚無 candidate 選擇")
         );
+    }
+
+    #[test]
+    fn producer_progress_requires_an_accepted_candidate_of_the_current_spec_and_attempt() {
+        let encoded = serde_json::to_value(
+            ClaimFactsBuilder::development_m2()
+                .accepted_candidate("tree", "T0")
+                .build(),
+        )
+        .unwrap();
+        let mut facts: ClaimFacts = serde_json::from_value(encoded).unwrap();
+        facts.workflow.kind = WorkflowKind::MultiProducerIntegrate;
+        facts
+            .workflow
+            .producers
+            .retain(|role| role.output == crate::workflow::ProducerOutput::Candidate);
+        let count = |facts: &ClaimFacts| workflow_progress(&facts.workflow, facts);
+        let empty = WorkflowProgress::Producers { done: 0, total: 1 };
+        assert_eq!(
+            count(&facts),
+            WorkflowProgress::Producers { done: 1, total: 1 }
+        );
+        let mut unaccepted = facts.candidates[0].clone();
+        unaccepted.accepted = None;
+        facts.candidates[0].spec_version += 1;
+        facts.candidates.push(unaccepted);
+        assert_eq!(count(&facts), empty);
+        facts.candidates[0].spec_version = facts.spec.version;
+        facts
+            .jobs
+            .iter_mut()
+            .find(|job| job.stage.0 == "build")
+            .unwrap()
+            .r#ref
+            .attempt += 1;
+        assert_eq!(count(&facts), empty);
     }
 
     #[test]

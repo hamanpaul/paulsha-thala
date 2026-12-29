@@ -21,6 +21,28 @@ pub(super) use thala_domain::replacement_fence::{
     OwnerSignoffRecord, ReplacementFence,
 };
 
+// 摘要與長度均取自同一次讀取。交接與退役各自依原有路徑規則開檔。
+pub(super) fn file_sha256(mut file: File) -> io::Result<(String, u64)> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 16 * 1024];
+    let mut bytes = 0;
+    loop {
+        let n = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hash.update(&buffer[..n]);
+        bytes += n as u64;
+    }
+    Ok((
+        thala_domain::digest::Digest(hash.finalize().into()).to_string(),
+        bytes,
+    ))
+}
+
 pub(super) fn io_error(error: impl std::fmt::Display) -> InstallerError {
     InstallerError::Journal(error.to_string())
 }
@@ -224,14 +246,16 @@ pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), Ins
     fs::create_dir_all(parent).map_err(io_error)?;
     let temporary = parent.join(format!(".installer-{}.tmp", nonce()));
     let result = (|| {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&temporary)
             .map_err(io_error)?;
-        serde_json::to_writer_pretty(&mut file, value).map_err(io_error)?;
-        file.write_all(b"\n").map_err(io_error)?;
+        let mut out = std::io::BufWriter::new(&file);
+        serde_json::to_writer_pretty(&mut out, value).map_err(io_error)?;
+        out.write_all(b"\n").map_err(io_error)?;
+        out.flush().map_err(io_error)?;
         file.sync_all().map_err(io_error)?;
         fs::rename(&temporary, path).map_err(io_error)?;
         File::open(parent)
@@ -1154,10 +1178,24 @@ impl Engine<'_> {
     }
 }
 
+// 只讓明確選用的單元測試接管第 9 步的等待。每次仍呼叫實際的重啟探測。
+#[cfg(test)]
+thread_local! {
+    pub(super) static RESTART_WAIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn observe_restart(
     legacy: &dyn LegacyAdapterPort,
     sleep: &mut dyn FnMut(Duration),
 ) -> Result<Option<InstallerStopReason>, InstallerError> {
+    #[cfg(test)]
+    let sleep = &mut |duration| match RESTART_WAIT.get() {
+        Some(elapsed) => {
+            assert_eq!(duration, Duration::from_millis(100));
+            RESTART_WAIT.set(Some(elapsed + duration));
+        }
+        None => sleep(duration),
+    };
     let window = legacy.restart_period_secs().saturating_mul(2).max(30);
     for tick in 0..=window.saturating_mul(10) {
         for (writer, can_restart) in legacy.writers_can_restart()? {
@@ -1286,13 +1324,43 @@ pub fn run_fixture_cli(
     current_dir: PathBuf,
     target: &dyn InstallTargetPort,
 ) -> u8 {
-    run_cli_inner(arguments, environment, current_dir, Some(target))
+    run_fixture_cli_with_sleep(
+        arguments,
+        environment,
+        current_dir,
+        target,
+        std::thread::sleep,
+    )
 }
+
+struct Fixture<'a> {
+    target: &'a dyn InstallTargetPort,
+    #[cfg(feature = "test-support")]
+    sleep: fn(Duration),
+}
+
+/// 跨程序測試以同一個安裝流程執行，在父程序核對每個等待要求後才繼續。
+#[cfg(feature = "test-support")]
+pub fn run_fixture_cli_with_sleep(
+    arguments: Vec<OsString>,
+    environment: BTreeMap<String, String>,
+    current_dir: PathBuf,
+    target: &dyn InstallTargetPort,
+    sleep: fn(Duration),
+) -> u8 {
+    run_cli_inner(
+        arguments,
+        environment,
+        current_dir,
+        Some(Fixture { target, sleep }),
+    )
+}
+
 fn run_cli_inner(
     arguments: Vec<OsString>,
     environment: BTreeMap<String, String>,
     current_dir: PathBuf,
-    target: Option<&dyn InstallTargetPort>,
+    target: Option<Fixture<'_>>,
 ) -> u8 {
     if arguments.get(1).and_then(|s| s.to_str()) == Some("--build-info") {
         println!(
@@ -1468,8 +1536,9 @@ fn dispatch_with_target(
     state: &Path,
     environment: &BTreeMap<String, String>,
     current_dir: &Path,
-    target_override: Option<&dyn InstallTargetPort>,
+    fixture: Option<Fixture<'_>>,
 ) -> Result<u8, InstallerError> {
+    let target_override = fixture.as_ref().map(|f| f.target);
     if matches!(command, Command::Status) {
         let run: InstallerRunRecord = read_json(&state.join("journal.json"))?;
         println!("{}", serde_json::to_string_pretty(&run).map_err(io_error)?);
@@ -1661,7 +1730,7 @@ fn dispatch_with_target(
                     legacy_root: Some(root),
                     legacy: &legacy,
                     target: selected,
-                    sleep: std::thread::sleep,
+                    sleep: fixture.as_ref().map_or(std::thread::sleep, |f| f.sleep),
                     now: monotonic_now,
                     kill_seq: installer_kill_seq(environment),
                     kill_point: installer_kill_point(environment),

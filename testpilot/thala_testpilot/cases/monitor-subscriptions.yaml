@@ -1,0 +1,19 @@
+id: monitor-subscriptions
+name: 81 個訂閱者的 4 MiB 與短請求、後續事件及尖峰記憶體
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - subscriptions
+  - subscribe
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    groups: 4
+    clients: 81
+    max_request_bytes: 4194304
+  at_least:
+    peak_rss_kib: 1

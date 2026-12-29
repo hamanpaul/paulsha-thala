@@ -828,8 +828,7 @@ fn never_launched(connection: &Connection, job: &JobRef) -> io::Result<Option<bo
         .optional()
         .map_err(|error| io::Error::other(error.to_string()))?;
     Ok(model.map(|(harness, model)| {
-        thala_domain::authorization::AgentModel { harness, model }
-            == thala_domain::authorization::AgentModel::local_gate()
+        thala_domain::authorization::AgentModel { harness, model }.is_local_gate()
     }))
 }
 
@@ -2659,7 +2658,7 @@ mod tests {
         if local {
             config.deployment = DeploymentKind::Local;
         }
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 0);
         record_exit(&connection);
         let objects = Path::new(&config.paths.attempt_objects_root);
@@ -2834,7 +2833,7 @@ mod tests {
         root: &Path,
         install_freeze: bool,
     ) -> thala_store::connection::StoreConnectionReceipt {
-        let connection = thala_store::connection::open_path(&root.join("state.db")).unwrap();
+        let connection = crate::migrated_store::open(&root.join("state.db"));
         if install_freeze {
             let freeze = crate::harvest::throttle_freeze();
             thala_store::write::install_measurement_freeze(&connection, &freeze, 1_000).unwrap();
@@ -3247,7 +3246,7 @@ mod tests {
         config
             .uid_pools
             .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         seed(&connection, 1);
         record_exit(&connection);
         let home = Path::new(&config.paths.job_home_root).join("job-1@1");
@@ -3274,7 +3273,7 @@ mod tests {
         config
             .uid_pools
             .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 1);
         record_exit(&connection);
         let harness = crate::harness_config::config_root_for(&config, &job);
@@ -3313,7 +3312,7 @@ mod tests {
         config
             .uid_pools
             .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 0);
         record_exit(&connection);
         thala_store::write::mark_uid_processes_cleared(&connection, &job).unwrap();
@@ -3355,7 +3354,7 @@ mod tests {
         config
             .uid_pools
             .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         seed(&connection, 1);
         record_exit(&connection);
         let homes = Path::new(&config.paths.job_home_root);
@@ -3412,7 +3411,7 @@ mod tests {
         config
             .uid_pools
             .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 1);
         record_exit(&connection);
         let home = Path::new(&config.paths.job_home_root).join("job-1@1");
@@ -3467,7 +3466,7 @@ mod tests {
         let mut config = config_at(root.path());
         config.deployment = DeploymentKind::Local;
         config.straggler_grace_secs = 3600;
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 0);
         record_exit(&connection);
         connection.execute_batch("INSERT INTO credential_grants VALUES ('grant', 'job-1', 1, 'codex', '[]', 'materialized', NULL, 5)").unwrap();
@@ -3593,7 +3592,7 @@ mod tests {
         config
             .uid_pools
             .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 0);
         assert!(tick_local_at(&connection, &config, &proc_root).unwrap()[0]
             .detail
@@ -3679,7 +3678,7 @@ mod tests {
         let proc_root = root.path().join("proc");
         let mut config = config_at(root.path());
         config.deployment = DeploymentKind::Local;
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         assert!(tick_local_at(&connection, &config, &proc_root)
             .unwrap()
             .is_empty());
@@ -3774,7 +3773,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = config_at(directory.path());
         config.deployment = DeploymentKind::Local;
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 0);
         let key = attempt_key(&job);
         let home = Path::new(&config.paths.job_home_root).join(&key);
@@ -3816,7 +3815,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = config_at(directory.path());
         config.deployment = DeploymentKind::Local;
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 0);
         connection.execute("DELETE FROM uid_leases", []).unwrap();
         let key = attempt_key(&job);
@@ -3853,7 +3852,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = config_at(directory.path());
         config.deployment = DeploymentKind::Local;
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 0);
         let mount = Path::new(&config.paths.skill_mount_root).join(attempt_key(&job));
         fs::create_dir_all(mount.join("skill")).unwrap();
@@ -4005,7 +4004,7 @@ mod tests {
         use thala_domain::intervention::JobCheckpointKind as K;
         let directory = tempfile::tempdir().unwrap();
         let config = config_at(directory.path());
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 0);
         record_exit(&connection);
         let worktree = Path::new(&config.paths.worktree_root).join("claim-1/job-1/1");
@@ -4066,7 +4065,7 @@ mod tests {
     fn rv5_2_tick_persists_failed_answer_when_digest_cannot_be_computed() {
         let directory = tempfile::tempdir().unwrap();
         let config = config_at(directory.path());
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 0);
         record_exit(&connection);
         test_set_live_pids(Some(vec![]));
@@ -4225,7 +4224,7 @@ mod tests {
     fn m5_cdx_cleanup_recovery_removes_harness_config_root() {
         let directory = tempfile::tempdir().unwrap();
         let config = config_at(directory.path());
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 1);
         record_exit(&connection);
         let config_root = crate::harness_config::config_root_for(&config, &job);
@@ -4259,7 +4258,7 @@ mod tests {
     fn m5_cdx_cleanup_failure_records_doctor_without_holding_lease() {
         let directory = tempfile::tempdir().unwrap();
         let config = config_at(directory.path());
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 1);
         record_exit(&connection);
         let config_root = crate::harness_config::config_root_for(&config, &job);
@@ -4377,7 +4376,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let config = config_at(directory.path());
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 0);
         let mount = Path::new(&config.paths.skill_mount_root).join(attempt_key(&job));
         fs::create_dir_all(mount.join("skill")).unwrap();
@@ -4420,7 +4419,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let config = config_at(directory.path());
-        let connection = thala_store::connection::open_in_memory().unwrap();
+        let connection = thala_store::connection::open_fixture_in_memory().unwrap();
         let job = seed(&connection, 1);
         record_exit(&connection);
         let mount = Path::new(&config.paths.skill_mount_root).join(attempt_key(&job));
@@ -4531,7 +4530,7 @@ mod tests {
         /// `before_agent_spec` 寫出 AgentExited 規格所需的 isolation-probe-input.json。
         fn tree_exited(root: &Path) -> (DaemonConfig, Connection, JobRef) {
             let config = config_at(root);
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let job = seed(&connection, 0);
             record_exit(&connection);
             write_probe_launch(&config, &job);
@@ -4957,7 +4956,7 @@ mod tests {
         fn tree_exited_with_claim_facts(root: &Path) -> (DaemonConfig, Connection, JobRef) {
             use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
             let config = config_at(root);
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let facts = ClaimFactsBuilder::new("claim-1")
                 .accepted_candidate("tree-iso10", "T0")
                 .build();
@@ -5381,7 +5380,7 @@ mod tests {
             config
                 .uid_pools
                 .insert(UidPoolKind::Builder, vec![(39999, 39999)]);
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let job = seed_unlaunched(&connection);
             let id = incident(&connection, &job, "launch_prepare");
             resolve(&connection, &id);
@@ -5419,7 +5418,7 @@ mod tests {
             fs::create_dir_all(proc_root.join("self")).unwrap();
             fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
             let config = config_at(dir.path());
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let job = seed_unlaunched(&connection);
             let attempt = UnlaunchedIncidentAttempt {
                 job,
@@ -5494,7 +5493,7 @@ mod tests {
         fn m5_iso4_unlaunched_cleanup_waits_until_every_incident_of_the_attempt_is_resolved() {
             let directory = tempfile::tempdir().unwrap();
             let config = config_at(directory.path());
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let job = seed_unlaunched(&connection);
             let first = incident(&connection, &job, "launch_prepare");
             let second = incident(&connection, &job, "before_agent");
@@ -5527,7 +5526,7 @@ mod tests {
 
         #[test]
         fn m5_iso4_unlaunched_cleanup_runs_steps_in_order_then_records_and_releases_uid() {
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let job = seed_unlaunched(&connection);
             let id = incident(&connection, &job, "before_agent");
             resolve(&connection, &id);
@@ -5576,7 +5575,7 @@ mod tests {
             .unwrap();
             fs::write(&doctor_path, &initial).unwrap();
 
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let job = seed_unlaunched(&connection);
             incident(&connection, &job, "before_agent");
             let incident_id: String = connection
@@ -5607,7 +5606,7 @@ mod tests {
         #[test]
         fn m5_iso4_unlaunched_cleanup_failure_holds_uid_records_doctor_and_retries() {
             for (index, failing) in UnlaunchedCleanupStep::ORDER.into_iter().enumerate() {
-                let connection = thala_store::connection::open_in_memory().unwrap();
+                let connection = thala_store::connection::open_fixture_in_memory().unwrap();
                 let job = seed_unlaunched(&connection);
                 let id = incident(&connection, &job, "before_agent");
                 resolve(&connection, &id);
@@ -5652,7 +5651,7 @@ mod tests {
 
         #[test]
         fn m5_iso4_unlaunched_cleanup_leaves_launched_attempts_to_the_tree_exit_path() {
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let job = seed_unlaunched(&connection);
             connection
                 .execute_batch(
@@ -5680,7 +5679,7 @@ mod tests {
         fn m5_iso4_root_tick_cleans_resolved_unlaunched_incident_and_keeps_the_archive() {
             let directory = tempfile::tempdir().unwrap();
             let config = config_at(directory.path());
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let job = seed_unlaunched(&connection);
             let id = incident(&connection, &job, "before_agent");
             let tmp = Path::new(&config.paths.job_tmp_root).join("job-1@1");
@@ -5769,7 +5768,7 @@ mod tests {
             for (label, arrange, expected) in cases {
                 let directory = tempfile::tempdir().unwrap();
                 let mut config = config_at(directory.path());
-                let connection = thala_store::connection::open_in_memory().unwrap();
+                let connection = thala_store::connection::open_fixture_in_memory().unwrap();
                 let job = seed_unlaunched(&connection);
                 let id = incident(&connection, &job, "before_agent");
                 let tmp = Path::new(&config.paths.job_tmp_root).join("job-1@1");
@@ -5958,7 +5957,7 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             let directory = tempfile::tempdir().unwrap();
             let config = p12_config(directory.path());
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             seed(&connection, 1);
             record_exit(&connection);
             let worktree = builder_worktree(&connection, &config, "job-1");
@@ -5993,7 +5992,7 @@ mod tests {
         fn m5_exit_p12_target_kept_until_job_collected() {
             let directory = tempfile::tempdir().unwrap();
             let config = p12_config(directory.path());
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let job = seed(&connection, 0);
             record_exit(&connection);
             let worktree = builder_worktree(&connection, &config, "job-1");
@@ -6030,7 +6029,7 @@ mod tests {
             ] {
                 let directory = tempfile::tempdir().unwrap();
                 let config = p12_config(directory.path());
-                let connection = thala_store::connection::open_in_memory().unwrap();
+                let connection = thala_store::connection::open_fixture_in_memory().unwrap();
                 seed(&connection, 1);
                 record_exit(&connection);
                 let worktree = builder_worktree(&connection, &config, "job-1");
@@ -6070,7 +6069,7 @@ mod tests {
                 // 只能 lchown 給自己，所以 Core 身分取測試行程自己的 uid／gid。
                 let own = fs::metadata("/proc/self").unwrap();
                 config.core_uid = Some((own.uid(), own.gid()));
-                let connection = thala_store::connection::open_in_memory().unwrap();
+                let connection = thala_store::connection::open_fixture_in_memory().unwrap();
                 seed(&connection, 1);
                 record_exit(&connection);
                 let worktree = builder_worktree(&connection, &config, "job-1");
@@ -6122,7 +6121,7 @@ mod tests {
             for pool in ["planner", "reviewer", "candidate_test"] {
                 let directory = tempfile::tempdir().unwrap();
                 let config = p12_config(directory.path());
-                let connection = thala_store::connection::open_in_memory().unwrap();
+                let connection = thala_store::connection::open_fixture_in_memory().unwrap();
                 seed(&connection, 1);
                 record_exit(&connection);
                 connection
@@ -6169,7 +6168,7 @@ mod tests {
         fn m5_exit_p12_reclaim_failure_records_doctor_without_holding_lease() {
             let directory = tempfile::tempdir().unwrap();
             let config = p12_config(directory.path());
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let failing = seed(&connection, 1);
             record_exit(&connection);
             seed_second_builder(&connection);
@@ -6222,7 +6221,7 @@ mod tests {
         fn m5_exit_p12_staged_remainder_without_tag_is_swept_next_tick() {
             let directory = tempfile::tempdir().unwrap();
             let config = p12_config(directory.path());
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             seed(&connection, 1);
             record_exit(&connection);
             builder_worktree(&connection, &config, "job-1");
@@ -6254,7 +6253,7 @@ mod tests {
         fn m5_exit_p12_rename_failure_keeps_target_in_place() {
             let directory = tempfile::tempdir().unwrap();
             let config = p12_config(directory.path());
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let job = seed(&connection, 1);
             record_exit(&connection);
             let worktree = builder_worktree(&connection, &config, "job-1");
@@ -6285,7 +6284,7 @@ mod tests {
             for variant in ["symlink", "file"] {
                 let directory = tempfile::tempdir().unwrap();
                 let config = p12_config(directory.path());
-                let connection = thala_store::connection::open_in_memory().unwrap();
+                let connection = thala_store::connection::open_fixture_in_memory().unwrap();
                 seed(&connection, 1);
                 record_exit(&connection);
                 let worktree = builder_worktree(&connection, &config, "job-1");
@@ -6327,7 +6326,7 @@ mod tests {
         fn m5_exit_p12_cleanup_failures_survive_daemon_doctor_publication() {
             let directory = tempfile::tempdir().unwrap();
             let config = p12_config(directory.path());
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             let job = seed(&connection, 1);
             record_exit(&connection);
             builder_worktree(&connection, &config, "job-1");
@@ -6427,7 +6426,7 @@ mod tests {
                 fs::create_dir(&claim).unwrap();
                 fs::set_permissions(&claim, fs::Permissions::from_mode(0o755)).unwrap();
                 let config = claim_layout_config(directory.path(), &claim);
-                let connection = thala_store::connection::open_in_memory().unwrap();
+                let connection = thala_store::connection::open_fixture_in_memory().unwrap();
                 seed(&connection, 1);
                 record_exit(&connection);
                 let worktree = builder_worktree(&connection, &config, "job-1");
@@ -6469,7 +6468,7 @@ mod tests {
             let claim = directory.path().join("claim");
             std::os::unix::fs::symlink(&real, &claim).unwrap();
             let config = claim_layout_config(directory.path(), &claim);
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             seed(&connection, 1);
             record_exit(&connection);
             let worktree = builder_worktree(&connection, &config, "job-1");
@@ -6502,7 +6501,7 @@ mod tests {
             fs::create_dir(&claim).unwrap();
             fs::set_permissions(&claim, fs::Permissions::from_mode(0o755)).unwrap();
             let config = claim_layout_config(directory.path(), &claim);
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             seed(&connection, 1);
             record_exit(&connection);
             let worktree = builder_worktree(&connection, &config, "job-1");
@@ -6538,7 +6537,7 @@ mod tests {
             fs::create_dir(&claim).unwrap();
             fs::set_permissions(&claim, fs::Permissions::from_mode(0o755)).unwrap();
             let config = claim_layout_config(directory.path(), &claim);
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             seed(&connection, 1);
             record_exit(&connection);
             let worktree = builder_worktree(&connection, &config, "job-1");
@@ -6606,7 +6605,7 @@ mod tests {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let directory = tempfile::tempdir().unwrap();
             let config = p12_config(directory.path());
-            let connection = thala_store::connection::open_in_memory().unwrap();
+            let connection = thala_store::connection::open_fixture_in_memory().unwrap();
             seed(&connection, 1);
             record_exit(&connection);
             let worktree = builder_worktree(&connection, &config, "job-1");

@@ -1,0 +1,26 @@
+id: test-harvest-recovery
+name: K6 收取交易中斷與重啟後的工作目錄保留
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - crash
+  - --
+  - s17f_k6_core_crash_mid_harvest_retries_atomically
+  timeout: 1800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 2
+    ignored: 0
+    failed: 0

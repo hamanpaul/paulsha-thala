@@ -51,6 +51,8 @@ COPY . .
 RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --locked \
       -p thala-init --bin thala-init \
       -p thala-daemon --bin thala-daemon --bin thala-core --bin thala --bin thala-installer --bin thala-isolation-probe --bin thala-judgment-proxy
+# .cargo/config.toml 的 SQLite 編譯選項必須進入正式執行檔。
+RUN grep -aq 'DEFAULT_MEMSTATUS=0' target/release/thala-core
 
 # This stage is deliberately separate: its test-support binaries never enter
 # prod or ci-release. ci-release only copies the fake harness executable.

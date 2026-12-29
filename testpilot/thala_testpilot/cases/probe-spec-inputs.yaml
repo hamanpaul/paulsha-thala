@@ -1,0 +1,29 @@
+id: probe-spec-inputs
+name: 提交 spec 輸入、首筆 ID、workflow 和子 claim
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - probe
+  - spec_inputs
+  - 1 0 25000
+  - 16 0 4000
+  - 16 1 4000
+  - 128 0 600
+  - 128 1 600
+  - 4096 0 6
+  - 4096 1 6
+  - 32768 0 1
+  - 32768 1 1
+  - 32768 10 1
+  - 65536 0 1
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    lines: 2040
+    sha256: c50a6e660545fe280fa7797d81ba74307dc1c61322f8bb826a65a6c34122811c
+    samples: 11

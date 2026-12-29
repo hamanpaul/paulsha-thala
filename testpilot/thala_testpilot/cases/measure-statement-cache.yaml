@@ -1,0 +1,17 @@
+id: measure-statement-cache
+name: 比較 SQLite 預備陳述式容量與讀取、持有寫鎖時的觀測
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - statement-cache
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    capacities: 7
+    samples: 147
+    reads: 18816

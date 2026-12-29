@@ -1,0 +1,18 @@
+id: build-image-ci-test
+name: 建置 ci-test 映像並核對 Git 來源、類型與七個執行檔
+tools:
+- docker
+- bash
+steps:
+- id: run
+  command:
+  - docker-build
+  - ci-test
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    flavor: ci-test
+    count: 7
+  at_least:
+    total_bytes: 1

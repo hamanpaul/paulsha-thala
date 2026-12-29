@@ -394,7 +394,8 @@ pub fn restore_database(
                     |r| r.get(0),
                 )
                 .map_err(store)?;
-            let manifest: ReleaseManifestRecord = serde_json::from_str(&json).map_err(store)?;
+            let manifest: ReleaseManifestRecord =
+                serde_json::from_slice(json.as_bytes()).map_err(store)?;
             if saved.0 != manifest.schema_version {
                 return Err(invalid("backup schema differs from previous release"));
             }
@@ -982,10 +983,10 @@ pub(crate) fn runtime_facts(
             |r| r.get(0),
         )
         .map_err(store)?;
-    let drain = facts::load_dispatch_gates(connection)
+    let drain = facts::load_open_dispatch_gates(connection)
         .map_err(store)?
         .iter()
-        .any(|g| g.reason == DispatchGateReason::Drain && g.closed_seq.is_none());
+        .any(|g| g.reason == DispatchGateReason::Drain);
     let stage = current(config)?
         .and_then(|id| manifest(config, &id).ok())
         .map_or(1, |m| m.stage_contract);
@@ -2305,14 +2306,10 @@ fn migration_guard(
     if state != "switched" {
         return Err(fail(to_schema));
     }
-    let gates = facts::load_dispatch_gates(connection)?;
+    let gates = facts::load_open_dispatch_gates(connection)?;
     if ![DispatchGateReason::Drain, DispatchGateReason::ReleaseSwitch]
         .iter()
-        .all(|reason| {
-            gates
-                .iter()
-                .any(|gate| gate.reason == *reason && gate.closed_seq.is_none())
-        })
+        .all(|reason| gates.iter().any(|gate| gate.reason == *reason))
     {
         return Err(fail(to_schema));
     }

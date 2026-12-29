@@ -1,0 +1,18 @@
+id: compare-report-gates
+name: 核對附錄的 gate 範圍、job 清單、認證失敗次數與錯誤列
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - report-inputs
+  - report_gates
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    checks: 504
+    workloads: 7
+    samples: 56

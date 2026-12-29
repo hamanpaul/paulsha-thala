@@ -75,14 +75,14 @@ pub(crate) fn throttle_status(config: &DaemonConfig) -> Result<String, CliError>
         return Ok("none".to_string());
     };
     let now = now_unix();
-    // 與 Core 相同：只取本次凍結安裝後的事件；now 以後的事件由推導函式排除。
-    let events: Vec<_> = thala_store::facts::load_provider_throttle_events(&connection)
-        .map_err(map_store)?
-        .into_iter()
-        .filter(|event| event.observed_unix >= installed_unix)
-        .collect();
-    let successes = crate::harvest::provider_successes(&connection, config, installed_unix, now)
-        .map_err(map_store)?;
+    let states = crate::harvest::provider_throttle_states(
+        &connection,
+        config,
+        installed_unix,
+        now,
+        &freeze.envelope,
+    )
+    .map_err(map_store)?;
 
     // 確定性排序：5 個已知 provider 按固定順序輸出
     let providers = [
@@ -95,18 +95,8 @@ pub(crate) fn throttle_status(config: &DaemonConfig) -> Result<String, CliError>
 
     let mut lines = Vec::with_capacity(providers.len());
     for (provider, name) in providers {
-        let provider_events: Vec<_> = events
-            .iter()
-            .filter(|event| event.provider == provider)
-            .cloned()
-            .collect();
         let (consecutive_429, cooling_secs_total, cooling_until) =
-            crate::harvest::derive_throttle_state(
-                &provider_events,
-                successes.get(&provider).map_or(&[], Vec::as_slice),
-                now,
-                &freeze.envelope,
-            );
+            states.get(&provider).copied().unwrap_or_default();
         let condition = provider_condition(
             consecutive_429,
             cooling_secs_total,

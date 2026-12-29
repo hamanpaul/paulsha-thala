@@ -42,6 +42,7 @@ thala-store.workspace = true
 thala-git.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+memchr = "2.8"
 thiserror.workspace = true
 sha2.workspace = true
 unicode-normalization.workspace = true
@@ -51,12 +52,16 @@ clap.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+hashbrown = { version = "0.14", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.5", features = ["param", "process"] }
+rustix = { version = "1.1.5", features = ["event", "param", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1.5", features = ["net"] }
 
 [dev-dependencies]
 thala-store = { workspace = true, features = ["test-support"] }

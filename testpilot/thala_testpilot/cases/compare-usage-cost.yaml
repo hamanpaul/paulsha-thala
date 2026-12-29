@@ -1,0 +1,16 @@
+id: compare-usage-cost
+name: 在十二組用量順序和價格表下對照計價及缺價筆數
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - usage-cost
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    samples: 240
+    workloads: 12

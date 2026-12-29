@@ -78,3 +78,48 @@ fn restored_backup_rejects_cursor_from_later_database() {
         }
     );
 }
+
+#[test]
+fn bounded_page_stops_before_later_damage_and_rechecks_cursor() {
+    use thala_store::facts::events_after_while;
+    let db = open_in_memory().unwrap();
+    for _ in 0..3 {
+        insert_notification(&db, None, "next_step_changed").unwrap();
+    }
+    db.execute(
+        "UPDATE notifications SET kind='bad-event' WHERE notification_seq=3",
+        [],
+    )
+    .unwrap();
+    let (events, next) = events_after_while(&db, MonitorCursor(0), 3, |event| {
+        Ok(event.cursor == MonitorCursor(1))
+    })
+    .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(next, MonitorCursor(1));
+    assert_eq!(
+        events_after_while(&db, next, 3, |_| Ok(true)).unwrap_err(),
+        MonitorError::Malformed
+    );
+    db.execute(
+        "UPDATE sqlite_sequence SET seq=1 WHERE name='notifications'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        events_after_while(&db, next, 1, |_| Ok(true)).unwrap().1,
+        MonitorCursor(2)
+    );
+    assert_eq!(
+        events_after_while(&db, next, 2, |_| Ok(true)).unwrap_err(),
+        MonitorError::CursorExpired {
+            oldest: MonitorCursor(1)
+        }
+    );
+    assert_eq!(
+        events_after_while(&db, MonitorCursor(2), 0, |_| unreachable!()).unwrap_err(),
+        MonitorError::CursorExpired {
+            oldest: MonitorCursor(1)
+        }
+    );
+}

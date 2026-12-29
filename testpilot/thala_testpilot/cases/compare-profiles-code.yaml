@@ -1,0 +1,20 @@
+id: compare-profiles-code
+name: 領域與 CLI 套件、SQLite 的個別最佳化
+tools:
+- cc
+- size
+- cargo
+- taskset
+steps:
+- id: run
+  command:
+  - profiles
+  - code
+  - sql
+  timeout: 14400
+pass_criteria:
+- step: run
+  equals:
+    profiles: 3
+    files: 21
+    samples: 36

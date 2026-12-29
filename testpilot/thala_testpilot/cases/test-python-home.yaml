@@ -1,0 +1,15 @@
+id: test-python-home
+name: Python gate 的 HOME 隔離
+tools:
+- bash
+- python3
+steps:
+- id: run
+  command:
+  - python
+  - home
+  timeout: 4500
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0

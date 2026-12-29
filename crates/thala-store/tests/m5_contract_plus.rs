@@ -209,6 +209,67 @@ fn trial_job_usage_since_freeze_empty_when_no_job_after_install() {
 }
 
 #[test]
+fn trial_usage_checks_detail_access_only_for_matching_jobs_and_on_every_call() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let conn = common::seeded();
+    let digest = freeze(&conn, "early", 10);
+    let late = freeze_inactive(&conn, "late", 12);
+    for (id, seq) in [("one", 11), ("two", 12)] {
+        job(&conn, id, "pi", seq);
+        usage(&conn, id, "pi", seq * 10);
+    }
+    let denied = Arc::new(AtomicBool::new(false));
+    let guard = denied.clone();
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read {
+            table_name: "job_usage",
+            column_name: "input_tokens",
+        } if guard.load(Ordering::SeqCst) => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    let original = trial_job_usage_since_freeze(&conn, &digest).unwrap();
+    assert_eq!(original[&("pi".to_string(), None)].len(), 2);
+    denied.store(true, Ordering::SeqCst);
+    assert!(trial_job_usage_since_freeze(&conn, &late)
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        trial_job_usage_since_freeze(&conn, &digest),
+        Err(StoreError::Sqlite(_))
+    ));
+    denied.store(false, Ordering::SeqCst);
+    assert_eq!(
+        trial_job_usage_since_freeze(&conn, &digest).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn trial_usage_rejects_late_corruption_in_the_same_order_as_one_job() {
+    let conn = common::seeded();
+    let digest = freeze(&conn, "first", 10);
+    job(&conn, "one", "pi", 11);
+    usage(&conn, "one", "pi", 100);
+    job(&conn, "two", "pi", 12);
+    conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+        .unwrap();
+    usage(&conn, "two", "pi", -2);
+    conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+        .unwrap();
+    let second = JobRef {
+        job: JobId::from("two"),
+        attempt: 1,
+    };
+    let single = thala_store::facts::load_job_usage(&conn, &second).unwrap_err();
+    let grouped = trial_job_usage_since_freeze(&conn, &digest).unwrap_err();
+    assert!(matches!(&grouped, StoreError::InvalidData(reason) if reason == "input tokens 為負值"));
+    assert_eq!(single.to_string(), grouped.to_string());
+}
+
+#[test]
 fn trial_job_usage_since_freeze_groups_by_harness_and_profile() {
     let conn = common::seeded();
     usage(&conn, "job-1", "codex", 999);

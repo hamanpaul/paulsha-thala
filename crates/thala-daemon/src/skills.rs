@@ -1,3 +1,4 @@
+use crate::platform::sorted_children;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -47,23 +48,22 @@ pub fn scan_skill_root(
     let root = fs::canonicalize(skills_root)?;
     let (scan_root, source) = generation_scan_root(&root)?;
     fs::create_dir_all(skill_cache_root)?;
-    let mut children = fs::read_dir(&scan_root)?.collect::<Result<Vec<_>, _>>()?;
-    children.sort_by_key(|entry| entry.file_name());
+    let children = sorted_children(&scan_root)?;
 
     let mut entries = Vec::with_capacity(children.len());
     for child in children {
-        let name = child.file_name();
-        if name == ".complete" {
+        if child == ".complete" {
             continue;
         }
-        let Some(name) = name.to_str() else {
-            let mut facts = empty_facts(name.to_string_lossy().into_owned());
+        let Some(name) = child.to_str() else {
+            let mut facts = empty_facts(child.to_string_lossy().into_owned());
             facts.unreadable = true;
             entries.push(validate_skill_directory(&facts));
             continue;
         };
-        let facts = inspect_skill_directory(&child.path(), name);
-        let entry = cache_skill_directory(&child.path(), &facts, skill_cache_root)?;
+        let path = scan_root.join(&child);
+        let facts = inspect_skill_directory(&path, name);
+        let entry = cache_skill_directory(&path, &facts, skill_cache_root)?;
         entries.push(entry);
     }
     entries.sort_by(|left, right| left.name.cmp(&right.name));
@@ -129,12 +129,12 @@ fn generation_scan_root(root: &Path) -> io::Result<(PathBuf, Option<SkillSourceR
             "skill generation complete marker is not a regular file",
         ));
     }
-    let (bytes, _) = read_file_nofollow(&complete)?;
+    let (marker, _) = open_file_nofollow(&complete)?;
     Ok((
         generation_root,
         Some(SkillSourceRecord {
             generation,
-            complete_marker: Some(Digest::of(&bytes)),
+            complete_marker: Some(crate::envelope_io::json_byte_array_digest(marker)?),
         }),
     ))
 }
@@ -155,7 +155,6 @@ pub fn cache_skill_directory(
     if !matches!(current_entry.validation, SkillValidation::Valid) {
         return Ok(current_entry);
     }
-    let source_files = fresh.facts.files.clone();
     #[cfg(feature = "test-support")]
     wait_for_cache_test_sync(skill_cache_root, &fresh.facts.dir_name)?;
     fs::create_dir_all(skill_cache_root)?;
@@ -172,7 +171,7 @@ pub fn cache_skill_directory(
     let canonical_entry = fs::canonicalize(entry_path)?;
     let temporary = create_unique_directory(skill_cache_root, ".tmp")?;
     let copy_result = (|| {
-        for file in &source_files {
+        for file in &fresh.facts.files {
             validate_relative_file_path(&file.path)?;
             let source = fresh.sources.get(&file.path).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "scanned skill file disappeared")
@@ -181,7 +180,7 @@ pub fn cache_skill_directory(
             if !canonical_path_within(&canonical_entry, &source)? {
                 return Err(invalid_data("skill symlink target escaped its entry"));
             }
-            let (bytes, metadata) = read_file_nofollow(&source)?;
+            let (mut input, metadata) = open_file_nofollow(&source)?;
             let executable = executable(&metadata);
             let target = join_relative(&temporary, &file.path)?;
             if let Some(parent) = target.parent() {
@@ -191,7 +190,7 @@ pub fn cache_skill_directory(
                 .write(true)
                 .create_new(true)
                 .open(&target)?;
-            output.write_all(&bytes)?;
+            io::copy(&mut input, &mut output)?;
             output.flush()?;
             set_file_mode(&target, executable)?;
         }
@@ -713,15 +712,7 @@ fn collect_entry_path(
             state.unreadable = true;
             return;
         }
-        let children = match fs::read_dir(&canonical) {
-            Ok(children) => children.collect::<Result<Vec<_>, _>>(),
-            Err(_) => {
-                state.unreadable = true;
-                state.directory_stack.pop();
-                return;
-            }
-        };
-        let mut children = match children {
+        let children = match sorted_children(&canonical) {
             Ok(children) => children,
             Err(_) => {
                 state.unreadable = true;
@@ -729,14 +720,13 @@ fn collect_entry_path(
                 return;
             }
         };
-        children.sort_by_key(|entry| entry.file_name());
         let mut normalized_children = BTreeSet::new();
         for child in children {
-            let Some(name) = child.file_name().to_str().map(str::to_owned) else {
+            let Some(name) = child.to_str() else {
                 state.unreadable = true;
                 continue;
             };
-            let normalized_name = normalize_path_component(&name);
+            let normalized_name = normalize_path_component(name);
             if normalized_name
                 .chars()
                 .any(|character| matches!(character, '/' | '\\' | '\0'))
@@ -758,7 +748,7 @@ fn collect_entry_path(
             }
             collect_entry_path(
                 entry_root,
-                &child.path(),
+                &canonical.join(child),
                 &next_relative,
                 apply_exclusions,
                 state,
@@ -789,7 +779,7 @@ fn collect_entry_path(
                 return;
             }
         }
-        let (bytes, metadata) = match read_file_nofollow(&canonical) {
+        let (digest, metadata) = match digest_file_nofollow(&canonical) {
             Ok(content) => content,
             Err(_) => {
                 state.unreadable = true;
@@ -802,7 +792,7 @@ fn collect_entry_path(
         }
         state.files.push(SkillFileFacts {
             path: relative.to_owned(),
-            digest: thala_git::worktree::raw_bytes_digest(&bytes),
+            digest,
             executable: executable(&metadata),
         });
         state.sources.insert(relative.to_owned(), canonical);
@@ -835,18 +825,18 @@ fn inspect_directory_without_symlinks(
     }
     let canonical_root = fs::canonicalize(directory)?;
     let files = collect_materialized_files(&canonical_root, apply_exclusions)?;
-    let (frontmatter_name, frontmatter_description) =
-        if files.iter().any(|file| file.path == "SKILL.md") {
-            frontmatter(&read_file_nofollow(&canonical_root.join("SKILL.md"))?.0)
-                .map_err(|()| invalid_data("skill manifest is malformed"))?
-        } else {
-            (None, None)
-        };
+    let has_skill_md = files.iter().any(|file| file.path == "SKILL.md");
+    let (frontmatter_name, frontmatter_description) = if has_skill_md {
+        frontmatter(&read_file_nofollow(&canonical_root.join("SKILL.md"))?.0)
+            .map_err(|()| invalid_data("skill manifest is malformed"))?
+    } else {
+        (None, None)
+    };
     Ok(SkillDirectoryFacts {
         dir_name: dir_name.to_owned(),
         symlink_dangling: false,
         symlink_outside_root: false,
-        has_skill_md: files.iter().any(|file| file.path == "SKILL.md"),
+        has_skill_md,
         frontmatter_name,
         frontmatter_description,
         files,
@@ -897,14 +887,12 @@ fn collect_materialized_path(
         return Err(invalid_data("materialized skill contains a symlink"));
     }
     if metadata.is_dir() {
-        let mut children = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
-        children.sort_by_key(|entry| entry.file_name());
         let mut normalized_children = BTreeSet::new();
-        for child in children {
-            let Some(name) = child.file_name().to_str().map(str::to_owned) else {
+        for child in sorted_children(path)? {
+            let Some(name) = child.to_str() else {
                 return Err(invalid_data("materialized skill has a non-text path"));
             };
-            let normalized_name = normalize_path_component(&name);
+            let normalized_name = normalize_path_component(name);
             if normalized_name
                 .chars()
                 .any(|character| matches!(character, '/' | '\\' | '\0'))
@@ -922,7 +910,7 @@ fn collect_materialized_path(
             }
             collect_materialized_path(
                 root,
-                &child.path(),
+                &path.join(child),
                 &next_relative,
                 apply_exclusions,
                 expected_owner,
@@ -945,7 +933,7 @@ fn collect_materialized_path(
             "materialized skill file escaped its directory",
         ));
     }
-    let (bytes, opened_metadata) = read_file_nofollow(path)?;
+    let (digest, opened_metadata) = digest_file_nofollow(path)?;
     #[cfg(target_os = "linux")]
     if let Some(expected_uid) = expected_owner {
         use std::os::unix::fs::MetadataExt;
@@ -957,7 +945,7 @@ fn collect_materialized_path(
     let _ = expected_owner;
     files.push(SkillFileFacts {
         path: normalized,
-        digest: thala_git::worktree::raw_bytes_digest(&bytes),
+        digest,
         executable: executable(&opened_metadata),
     });
     Ok(())
@@ -1005,15 +993,14 @@ fn copy_cached_skill(
 }
 
 fn make_tree_readonly(directory: &Path) -> io::Result<()> {
-    let mut children = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
-    children.sort_by_key(|entry| entry.file_name());
-    for child in children {
-        let metadata = fs::symlink_metadata(child.path())?;
+    for name in sorted_children(directory)? {
+        let child = directory.join(name);
+        let metadata = fs::symlink_metadata(&child)?;
         if metadata.file_type().is_symlink() {
             return Err(invalid_data("skill snapshot contains a symlink"));
         }
         if metadata.is_dir() {
-            make_tree_readonly(&child.path())?;
+            make_tree_readonly(&child)?;
         }
     }
     set_directory_mode(directory)
@@ -1536,9 +1523,8 @@ fn normalize_path_component(value: &str) -> String {
 }
 
 fn digest_all_files(files: &[SkillFileFacts]) -> Digest {
-    let mut sorted = files.to_vec();
-    sorted.sort_by(|left, right| left.path.cmp(&right.path));
-    Digest::of(&sorted)
+    // collect_materialized_files_with_owner 已按完整的正規化路徑排序。
+    Digest::of_slice(files)
 }
 
 fn canonical_path_within(root: &Path, candidate: &Path) -> io::Result<bool> {
@@ -1582,7 +1568,7 @@ fn path_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-fn read_file_nofollow(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
+fn open_file_nofollow(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1601,7 +1587,7 @@ fn read_file_nofollow(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
         return Err(invalid_data("skill file is a symlink"));
     }
 
-    let mut file = options.open(path)?;
+    let file = options.open(path)?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -1614,6 +1600,16 @@ fn read_file_nofollow(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
     if !metadata.is_file() {
         return Err(invalid_data("skill entry is not a regular file"));
     }
+    Ok((file, metadata))
+}
+
+fn digest_file_nofollow(path: &Path) -> io::Result<(Digest, fs::Metadata)> {
+    let (file, metadata) = open_file_nofollow(path)?;
+    Ok((thala_git::worktree::raw_reader_digest(file)?, metadata))
+}
+
+fn read_file_nofollow(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
+    let (mut file, metadata) = open_file_nofollow(path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok((bytes, metadata))
@@ -1709,6 +1705,30 @@ fn invalid_data(message: &str) -> io::Error {
 mod periodic_scan_tests {
     #[cfg(unix)]
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn materialized_digest_uses_normalized_path_order_across_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir(root.join("a")).unwrap();
+        for name in ["a/z", "a-first", "e\u{301}", "f"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let mut files = collect_materialized_files(root, false).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            ["a-first", "a/z", "f", "é"]
+        );
+        let digest = Digest::of(&files);
+        assert_eq!(digest_all_files(&files), digest);
+        assert_eq!(skill_content_digest(&files), digest);
+        files.reverse();
+        assert_eq!(skill_content_digest(&files), digest);
+    }
 
     #[cfg(unix)]
     #[test]

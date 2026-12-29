@@ -1,3 +1,4 @@
+use super::server::MonitorConnection;
 use std::io::{self, BufRead, BufReader, Write};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -133,7 +134,7 @@ pub fn wake(endpoint: &str) -> io::Result<()> {
 }
 
 fn write_request(
-    stream: &mut impl Write,
+    stream: &mut ClientStream,
     request: &MonitorRequest,
     deadline: Instant,
 ) -> io::Result<()> {
@@ -150,32 +151,37 @@ fn write_request(
         match stream.flush() {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                wait_until(deadline)?;
+                stream.wait_writable(poll_timeout(deadline)?);
             }
             Err(error) => return Err(error),
         }
     }
 }
 
-fn write_all_until(stream: &mut impl Write, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+fn write_all_until(
+    stream: &mut ClientStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
     while !bytes.is_empty() {
         match stream.write(bytes) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(written) => bytes = &bytes[written..],
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => wait_until(deadline)?,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                stream.wait_writable(poll_timeout(deadline)?)
+            }
             Err(error) => return Err(error),
         }
     }
     Ok(())
 }
 
-fn wait_until(deadline: Instant) -> io::Result<()> {
+fn poll_timeout(deadline: Instant) -> io::Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(request_deadline_error());
     }
-    thread::sleep(IO_POLL_INTERVAL.min(remaining));
-    Ok(())
+    Ok(IO_POLL_INTERVAL.min(remaining))
 }
 
 fn wait_before_retry(deadline: Instant) -> io::Result<()> {
@@ -216,8 +222,13 @@ fn is_transient_disconnect(error: &io::Error) -> bool {
     }
 }
 
+#[cfg(unix)]
+type ClientStream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type ClientStream = crate::monitor::windows::PipeStream;
+
 fn read_reply_until(
-    reader: &mut impl BufRead,
+    reader: &mut BufReader<ClientStream>,
     deadline: Option<Instant>,
 ) -> io::Result<Option<MonitorReply>> {
     let mut line = Vec::new();
@@ -225,11 +236,11 @@ fn read_reply_until(
         let available = match reader.fill_buf() {
             Ok(available) => available,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if let Some(deadline) = deadline {
-                    wait_until(deadline)?;
-                } else {
-                    thread::sleep(IO_POLL_INTERVAL);
-                }
+                let timeout = match deadline {
+                    Some(deadline) => poll_timeout(deadline)?,
+                    None => IO_POLL_INTERVAL,
+                };
+                reader.get_ref().wait_readable(timeout);
                 continue;
             }
             Err(error) => return Err(error),

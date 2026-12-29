@@ -22,7 +22,7 @@ fn parent() -> Connection {
 }
 
 fn parent_with(configure: impl FnOnce(&mut ClaimFacts)) -> Connection {
-    let connection = open_in_memory().unwrap();
+    let connection = thala_store::connection::open_fixture_in_memory().unwrap();
     seed_parent_on(&connection, configure);
     connection
 }

@@ -1,0 +1,19 @@
+id: compare-acceptances
+name: 逐列與整批核對 job result 的接受狀態、原文及讀取錯誤
+tools:
+- cargo
+- rustc
+- taskset
+steps:
+- id: run
+  command:
+  - acceptances
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    checks: 2400
+    samples: 24
+    workloads: 3
+  at_least:
+    errors: 1

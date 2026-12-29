@@ -60,7 +60,9 @@ use thala_domain::worktree::{
     worktree_cleanup, worktree_condition, WorktreeEvent, WorktreeIntent, WorktreeOutcome,
     WorktreeReason,
 };
-use thala_store::connection::{open_in_memory, StoreConnectionReceipt, StoreError};
+use thala_store::connection::{
+    open_fixture_in_memory, open_in_memory, StoreConnectionReceipt, StoreError,
+};
 use thala_store::facts;
 use thala_store::write;
 use thala_testkit::builders::{facts_git_for_test, reviewer_model, ClaimFactsBuilder};
@@ -342,8 +344,50 @@ fn step_asking(question: Question) -> NextStep {
 // ---- F-FRZ6、F-LNE2、F-LNE6、F-TGT1、F-TGT2、F-CLK1、F-WF3、F-CHD1 ----
 
 #[test]
+fn measurement_freeze_views_keep_column_and_json_error_order() {
+    let conn = open_fixture_in_memory().unwrap();
+    assert_eq!(facts::load_active_measurement_freeze(&conn).unwrap(), None);
+    assert!(facts::load_measurement_freezes(&conn).unwrap().is_empty());
+    let freeze = installed(&conn);
+    let seq = count(&conn, "SELECT installed_seq FROM measurement_freezes");
+    conn.execute_batch(
+        r"CREATE TEMP TABLE measurement_freezes AS SELECT * FROM main.measurement_freezes;
+          UPDATE measurement_freezes SET content_json = replace(content_json, 'owner/', '\u006fwner/');",
+    ).unwrap();
+    assert_eq!(
+        facts::load_active_measurement_freeze(&conn).unwrap(),
+        Some((freeze.clone(), 500))
+    );
+    assert_eq!(
+        facts::load_measurement_freezes(&conn).unwrap(),
+        vec![(freeze, 500, Seq(seq as u64), None)]
+    );
+
+    // SQL 欄位檢查先於 JSON 解碼，非負整數檢查在解碼之後。
+    let errors = || {
+        [
+            facts::load_active_measurement_freeze(&conn).unwrap_err(),
+            facts::load_measurement_freezes(&conn).unwrap_err(),
+        ]
+    };
+    conn.execute_batch("UPDATE measurement_freezes SET content_json='{', installed_unix='bad'")
+        .unwrap();
+    for error in errors() {
+        assert!(matches!(
+            error,
+            StoreError::Sqlite(rusqlite::Error::InvalidColumnType(1, ..))
+        ));
+    }
+    conn.execute_batch("UPDATE measurement_freezes SET installed_unix=-1")
+        .unwrap();
+    for error in errors() {
+        assert!(matches!(error, StoreError::Json(_)));
+    }
+}
+
+#[test]
 fn s18_1_development_submit_refused_without_matching_freeze_digest() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let issues = registry(&[7]);
     let missing = submission(
@@ -396,7 +440,7 @@ fn s18_1_development_submit_refused_without_matching_freeze_digest() {
 
 #[test]
 fn m5_lne2_lane_must_be_open_before_submit() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let coverage = |id: &str| {
         frozen(
@@ -448,7 +492,7 @@ fn m5_lne2_lane_must_be_open_before_submit() {
 
 #[test]
 fn s18_1_lane_kind_constrains_workflow_and_issue() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let coverage =
         write::open_measurement_lane(&conn, LaneKind::Coverage, "cov", None, "so-1", 600).unwrap();
@@ -526,7 +570,7 @@ fn s18_1_lane_kind_constrains_workflow_and_issue() {
 
 #[test]
 fn m5_tgt1_cohort_claim_target_must_be_trial_branch() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let issues = registry(&[7]);
     let main = frozen(
@@ -550,7 +594,7 @@ fn m5_tgt1_cohort_claim_target_must_be_trial_branch() {
 
 #[test]
 fn m5_tgt2_fault_lane_claim_must_target_inject_branch() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let fault = write::open_measurement_lane(
         &conn,
@@ -597,7 +641,7 @@ fn m5_tgt2_fault_lane_claim_must_target_inject_branch() {
 
 #[test]
 fn m5_clk1_submitted_unix_written_same_tx_as_submit() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     // 交易中途失敗（spec 輸入指向不存在的 claim 被 trigger 拒）→ 整體回滾、無 claim_clock。
     conn.execute_batch(
         "CREATE TEMP TRIGGER inject_clock_failure BEFORE INSERT ON main.claim_clock
@@ -617,7 +661,7 @@ fn m5_clk1_submitted_unix_written_same_tx_as_submit() {
 
 #[test]
 fn p3_spec_input_requires_done_non_development_claim() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let research = submission(
         "wf3-research",
         workflow_fixture("multi_producer_integrate"),
@@ -713,7 +757,7 @@ fn m5_chd1_submit_parent_flag_refused() {
             "{json}"
         );
     }
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let submission = submission("chd1", workflow_fixture("sud"), None, "main");
     let claim = submit(&conn, &submission, &SubmitPlacementRecord::default(), &[]).unwrap();
     let parent: Option<String> = conn
@@ -809,7 +853,7 @@ fn intervention(
 
 #[test]
 fn m5_wp14_terminal_claim_ids_are_closed_only_and_sorted() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let issues = registry(&[7, 8, 9]);
     let mut ids = Vec::new();
@@ -841,9 +885,212 @@ fn m5_wp14_terminal_claim_ids_are_closed_only_and_sorted() {
     );
 }
 
+fn cohort_price_table() -> thala_domain::measurement::PriceTableRecord {
+    thala_domain::measurement::PriceTableRecord {
+        revision: "p".into(),
+        effective_date: "2026-10-01".into(),
+        currency: "USD".into(),
+        entries: Vec::new(),
+    }
+}
+
+#[test]
+fn cohort_intervention_batches_keep_order_and_first_error() {
+    let db = open_fixture_in_memory().unwrap();
+    let freeze = installed(&db);
+    let claim = m5_i0_submit_cohort_claim(&db, &freeze, "many-interventions");
+    let table = cohort_price_table();
+    let load = || facts::load_cohort_items(&db, &freeze, 500, &table, 1_200);
+    db.execute_batch("CREATE TEMP TABLE interventions AS SELECT * FROM main.interventions WHERE 0")
+        .unwrap();
+    db.execute(
+        "WITH RECURSIVE nums(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM nums WHERE n<256)
+         INSERT INTO interventions(intervention_id,claim_id,taxonomy_revision,kind,source,
+                  actions_json,detail,occurred_unix,recorded_unix,recorded_seq)
+         SELECT 'entry-'||n, ?1, 'v1', 'manual_retry', 'main_agent_declared',
+                '[]','測試 '||n,1,1, n/7 FROM nums",
+        [claim.as_ref()],
+    )
+    .unwrap();
+    let records = facts::load_interventions(&db).unwrap();
+    let items = load().unwrap();
+    assert_eq!(records.len(), 257);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].counted_interventions, 257);
+    assert_eq!(items[0].interventions, records);
+    for row in [0, 127, 128, 255, 256] {
+        let record = &records[row];
+        assert_eq!(
+            facts::load_intervention(&db, &record.id).unwrap().as_ref(),
+            Some(record)
+        );
+    }
+    assert_eq!(facts::load_intervention(&db, "missing").unwrap(), None);
+    let id = &records[128].id;
+    // 同一列的欄位型別錯誤先於內容錯誤。完整讀取與指定 id 讀取要回報同一個錯誤。
+    for (assign, expected) in [
+        ("kind='bad',recorded_unix='bad'", "recorded_unix"),
+        ("recorded_unix=1,actions_json='bad'", "unknown variant"),
+        ("kind='takeover',detail=CAST(x'ff' AS TEXT)", "utf-8"),
+        ("detail='測試'", "expected value"),
+        ("actions_json='[]',detail=NULL", "介入列缺 detail"),
+    ] {
+        db.execute(
+            &format!("UPDATE interventions SET {assign} WHERE intervention_id=?1"),
+            [id],
+        )
+        .unwrap();
+        let error = facts::load_intervention(&db, id).unwrap_err().to_string();
+        assert!(error.to_lowercase().contains(expected), "{error}");
+        assert_eq!(load().unwrap_err().to_string(), error);
+    }
+}
+
+#[test]
+fn cohort_queries_reread_clocks_reviews_and_errors_on_the_same_connection() {
+    let db = open_fixture_in_memory().unwrap();
+    let freeze = installed(&db);
+    let claim = m5_i0_submit_cohort_claim(&db, &freeze, "cohort-clock");
+    let table = cohort_price_table();
+    let load = || facts::load_cohort_items(&db, &freeze, 500, &table, 3_000);
+    let original = load().unwrap();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].review_rounds, 0);
+    db.execute_batch(
+        "SAVEPOINT revised;
+         CREATE TEMP TABLE claim_clock AS SELECT * FROM main.claim_clock;
+         UPDATE claim_clock SET submitted_unix = 1800;
+         CREATE TEMP TABLE evidence(claim_id,producer_kind,created_seq,accepted_seq,verdict,accepted);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO evidence VALUES (?1, 'reviewer', 5, 6, 'pass', 1)",
+        [claim.as_ref()],
+    )
+    .unwrap();
+    let changed = load().unwrap();
+    assert_eq!(changed[0].raw_wall_secs, Some(1_200));
+    assert_eq!(changed[0].review_rounds, 1);
+    assert_eq!(changed[0].first_review_pass, Some(true));
+    db.execute_batch("UPDATE evidence SET accepted='bad'")
+        .unwrap();
+    assert!(load().is_err());
+    db.execute_batch("UPDATE claim_clock SET submitted_unix=-1")
+        .unwrap();
+    let error = facts::load_claim_clock(&db, &claim).unwrap_err();
+    assert_eq!(load().unwrap_err().to_string(), error.to_string());
+    db.execute_batch("ROLLBACK TO revised; RELEASE revised")
+        .unwrap();
+    assert_eq!(load().unwrap(), original);
+}
+
+#[test]
+fn cohort_interventions_preserve_ties_counts_and_unrelated_errors() {
+    let db = open_fixture_in_memory().unwrap();
+    let freeze = installed(&db);
+    let table = cohort_price_table();
+    let load = || facts::load_cohort_items(&db, &freeze, 500, &table, 1_200);
+    // 即使沒有根 claim，也必須解碼未歸屬的列。
+    db.execute_batch(
+        "CREATE TEMP TABLE interventions AS SELECT * FROM main.interventions WHERE 0;
+        INSERT INTO interventions(intervention_id,taxonomy_revision,kind,source,actions_json,detail,
+                                  occurred_unix,recorded_unix,recorded_seq)
+        VALUES ('broken','v1','break_glass','main_agent_declared','bad','x',1,1,0)",
+    )
+    .unwrap();
+    let expected = facts::load_interventions(&db).unwrap_err().to_string();
+    assert_eq!(load().unwrap_err().to_string(), expected);
+    db.execute_batch("DROP TABLE temp.interventions").unwrap();
+    let first = m5_i0_submit_cohort_claim(&db, &freeze, "cohort-first");
+    let second = frozen(
+        submission(
+            "cohort-second",
+            workflow_fixture("sud"),
+            Some("#2"),
+            "m5-trial",
+        ),
+        &freeze,
+    );
+    let second = submit(
+        &db,
+        &second,
+        &SubmitPlacementRecord::default(),
+        &registry(&[2]),
+    )
+    .unwrap();
+    db.execute_batch("CREATE TEMP TABLE interventions AS SELECT * FROM main.interventions WHERE 0")
+        .unwrap();
+    for (id, claim, kind, seq) in [
+        ("e", Some(&first), "takeover", 3),
+        ("c", Some(&second), "submission", 1),
+        ("d", Some(&first), "manual_retry", 2),
+        ("f", None, "break_glass", 2),
+        ("b", Some(&first), "manual_retry", 2),
+        ("a", Some(&first), "submission", 1),
+    ] {
+        db.execute(
+            "INSERT INTO interventions(intervention_id,claim_id,taxonomy_revision,kind,source,
+                 actions_json,detail,occurred_unix,recorded_unix,recorded_seq)
+                VALUES (?1,?2,'v1',?3,'main_agent_declared','[]','x',1,1,?4)",
+            params![id, claim.map(ClaimId::as_ref), kind, seq],
+        )
+        .unwrap();
+    }
+    let items = load().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].claims, [first]);
+    assert_eq!(
+        items[0]
+            .interventions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "d", "e"]
+    );
+    assert_eq!(
+        (
+            items[0].counted_interventions,
+            items[0].distinct_counted_kinds
+        ),
+        (3, 2)
+    );
+    assert_eq!(items[1].claims, [second]);
+    assert_eq!(items[1].interventions.len(), 1);
+    assert_eq!(items[1].interventions[0].id, "c");
+    assert_eq!(
+        (
+            items[1].counted_interventions,
+            items[1].distinct_counted_kinds
+        ),
+        (0, 0)
+    );
+
+    // 同一份歷史在第二張為子 claim 時應回到父項，依原序插入。
+    db.execute_batch("CREATE TEMP TABLE claims AS SELECT * FROM main.claims")
+        .unwrap();
+    db.execute(
+        "UPDATE claims SET parent_claim_id=?1, root_claim_id=?1 WHERE claim_id=?2",
+        params![items[0].claims[0].as_ref(), items[1].claims[0].as_ref()],
+    )
+    .unwrap();
+    let combined = load().unwrap();
+    assert_eq!(combined.len(), 1);
+    assert_eq!(combined[0].child_claims, items[1].claims);
+    assert_eq!(
+        combined[0]
+            .interventions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "c", "b", "d", "e"]
+    );
+    assert_eq!(combined[0].counted_interventions, 3);
+    assert_eq!(combined[0].distinct_counted_kinds, 2);
+}
+
 #[test]
 fn m5_rpt8_withdrawn_derived_from_cancel_decision() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let issues = registry(&[7, 8]);
     let first = frozen(
@@ -1360,6 +1607,58 @@ fn m5_mut8_attest_helper_covers_every_writable_open_path() {
 }
 
 #[test]
+fn m5_mut9_compact_digest_matches_canonical_rows_and_keeps_tail() {
+    let (_directory, store, _direct) = store_and_direct();
+    for n in 0..20 {
+        store
+            .execute(
+                "UPDATE claims SET issue_ref=?1 WHERE claim_id='claim-1'",
+                [n.to_string()],
+            )
+            .unwrap();
+    }
+    let rows = store
+        .prepare(
+            "SELECT audit_id, table_name, row_id, op, kind FROM mutation_audit ORDER BY audit_id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let rollup = write::compact_mutation_audit(&store, 3, 100)
+        .unwrap()
+        .unwrap();
+    // 保留奇數筆時，不能拆開相鄰的一對。
+    let covered = &rows[..rows.len() - 4];
+    assert_eq!(rollup.rows_digest, Digest::of(covered));
+    assert_eq!(rollup.row_count as usize, covered.len());
+    assert_eq!(rollup.last_audit_id, covered.last().unwrap().0);
+    assert_eq!(rollup.per_table.values().sum::<u64>(), rollup.row_count);
+    let max_before = rows.last().unwrap().0;
+    assert_eq!(
+        count(
+            &store,
+            &format!("SELECT count(*) FROM mutation_audit WHERE audit_id <= {max_before}")
+        ),
+        4
+    );
+    // 封存更新 state_witness 也要留下成對的稽核列。
+    assert_eq!(
+        count(&store, &format!("SELECT count(*) FROM mutation_audit WHERE audit_id > {max_before} AND table_name='state_witness'")),
+        2
+    );
+}
+
+#[test]
 fn m5_mut9_rollup_only_balanced_ranges_without_active_freeze() {
     let (_directory, store, direct) = store_and_direct();
     // 只測 audit 封存；既有非執行資料刻意保留歷史 None。
@@ -1460,6 +1759,83 @@ fn m5_mut9_rollup_only_balanced_ranges_without_active_freeze() {
 // ---- F-RSV4、F-PAR5、F-PAR10、F-QUE4 ----
 
 #[test]
+fn reservation_audit_counts_each_ledger_entry_once_for_a_shared_id() {
+    let conn = common::seeded();
+    par_job(&conn, "claim-2", "job-2", 2, 3);
+    conn.execute_batch(
+        "INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, seq)
+           VALUES ('e1','b-1','res-1','reserve',10,10),
+                  ('e2','b-1','res-1','release',3,11),
+                  ('e3','b-1','res-2','reserve',5,12);
+         INSERT INTO subscription_reservations
+           (job_id,attempt,subscription,slot,quota_pct,ledger_reservation_id,reserved_seq)
+           VALUES ('job-1',1,'z',0,10,'res-1',7), ('job-2',1,'a',1,10,'res-1',8);",
+    )
+    .unwrap();
+    for reverse in [false, true] {
+        conn.pragma_update(None, "reverse_unordered_selects", reverse)
+            .unwrap();
+        let first: String = conn.query_row(
+            "SELECT subscription FROM subscription_reservations WHERE ledger_reservation_id='res-1'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        let audit = facts::load_reservation_audit(&conn, 100).unwrap();
+        assert_eq!(audit.len(), 2);
+        let subscription = audit.iter().find(|view| view.scope == first).unwrap();
+        assert_eq!(subscription.reserved_total, 10);
+        assert_eq!(subscription.released_total, 3);
+        let claim = audit.iter().find(|view| view.scope == "claim").unwrap();
+        assert_eq!(claim.reserved_total, 5);
+    }
+}
+
+#[test]
+fn reservation_audit_counts_overlaps_but_not_touching_or_empty_intervals() {
+    let conn = common::seeded();
+    conn.execute(
+        "INSERT INTO budget_ledger(entry_id,budget_id,reservation_id,kind,amount,seq)
+         VALUES ('e1','b-1','res-1','reserve',10,10)",
+        [],
+    )
+    .unwrap();
+    par_job(&conn, "claim-1", "first", 1, 3);
+    par_job(&conn, "claim-1", "next", 3, 7);
+    par_job(&conn, "claim-2", "empty", 4, 4);
+    par_job(&conn, "claim-2", "reversed", 5, 1);
+    let peak = || facts::load_reservation_audit(&conn, 100).unwrap()[0].slots_peak;
+    assert_eq!(peak(), 1);
+    par_job(&conn, "claim-2", "overlap", 2, 5);
+    assert_eq!(peak(), 2);
+}
+
+#[test]
+fn reservation_audit_reports_the_same_subscription_column_for_invalid_types() {
+    let conn = common::seeded();
+    conn.execute_batch(
+        "INSERT INTO budget_ledger(entry_id,budget_id,reservation_id,kind,amount,seq)
+           VALUES ('e1','b-1','res-1','reserve',10,10);
+         INSERT INTO subscription_reservations
+           (job_id,attempt,subscription,slot,quota_pct,ledger_reservation_id,reserved_seq)
+           VALUES ('job-1',1,x'80',0,10,'res-1',7);",
+    )
+    .unwrap();
+    let error = facts::load_reservation_audit(&conn, 100).unwrap_err();
+    let StoreError::Sqlite(rusqlite::Error::InvalidColumnType(
+        6,
+        name,
+        rusqlite::types::Type::Blob,
+    )) = error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        name,
+        "(SELECT s.subscription FROM subscription_reservations s WHERE s.ledger_reservation_id = l.reservation_id)"
+    );
+}
+
+#[test]
 fn s12a_reservation_audit_no_double_settle_across_restart() {
     let conn = common::seeded();
     let entry = |id: &str, kind: &str, amount: i64, key: Option<&str>, seq: i64| {
@@ -1535,7 +1911,7 @@ fn par_job(conn: &Connection, claim: &str, job: &str, start: i64, end: i64) {
 fn s12a_parallel_window_requires_three_active_jobs_thirty_minutes() {
     let freeze = sample_freeze("org/repo");
     // 29 分鐘 → 不算
-    let short = open_in_memory().unwrap();
+    let short = open_fixture_in_memory().unwrap();
     par_seed(&short, &["a", "b", "c"]);
     for claim in ["a", "b", "c"] {
         par_job(&short, claim, &format!("{claim}-1"), 1_000, 1_000 + 29 * 60);
@@ -1544,7 +1920,7 @@ fn s12a_parallel_window_requires_three_active_jobs_thirty_minutes() {
         .unwrap()
         .is_empty());
     // 31 分鐘 → 一個時段，min 3
-    let long = open_in_memory().unwrap();
+    let long = open_fixture_in_memory().unwrap();
     par_seed(&long, &["a", "b", "c"]);
     for claim in ["a", "b", "c"] {
         par_job(&long, claim, &format!("{claim}-1"), 1_000, 1_000 + 31 * 60);
@@ -1555,7 +1931,7 @@ fn s12a_parallel_window_requires_three_active_jobs_thirty_minutes() {
     assert_eq!(windows[0].claims.len(), 3);
     assert!(!windows[0].certified, "沒有探針與摘要的並行不得 certified");
     // 3 claim 皆 awaiting（無 active job）→ 不算
-    let awaiting = open_in_memory().unwrap();
+    let awaiting = open_fixture_in_memory().unwrap();
     par_seed(&awaiting, &["a", "b", "c"]);
     assert!(facts::load_parallel_windows(&awaiting, &freeze, 10_000)
         .unwrap()
@@ -1566,7 +1942,7 @@ fn s12a_parallel_window_requires_three_active_jobs_thirty_minutes() {
 fn s12a_parallel_window_tolerates_frozen_gap() {
     let freeze = sample_freeze("org/repo");
     let build = |gap: i64, awaiting: bool| {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         par_seed(&conn, &["a", "b", "c"]);
         for claim in ["a", "b", "c"] {
             // 每張 claim 三個 job，中間兩段空檔。
@@ -1616,7 +1992,7 @@ fn s12a_queue_telemetry_counts_resync_and_wait() {
 
 #[test]
 fn s16_tier_set_loaded_once_per_revision() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let set = thala_domain::capability::CapabilityTierSetRecord {
         revision: "tier-1".into(),
         entries: vec![thala_domain::capability::ModelCapabilityRecord {
@@ -1797,6 +2173,419 @@ fn x8_shadow_audit_lists_coverage_and_disagreement() {
 }
 
 #[test]
+fn shadow_audit_counts_pending_inputs_once_with_multiple_providers() {
+    use thala_domain::judgment::{JudgmentPoint, JudgmentReply};
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
+
+    let conn = open_fixture_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let item = frozen(
+        submission(
+            "shadow-audit",
+            workflow_fixture("sud"),
+            Some("#7"),
+            "m5-trial",
+        ),
+        &freeze,
+    );
+    let claim = submit(
+        &conn,
+        &item,
+        &SubmitPlacementRecord::default(),
+        &registry(&[7]),
+    )
+    .unwrap();
+    let input = |index| {
+        write::record_shadow_input(&conn, &shadow_input(&claim, index, serde_json::json!("a")))
+            .unwrap()
+            .unwrap()
+    };
+    let first = input(0);
+    input(1);
+    for provider in ["first", "second"] {
+        let mut call = provider_call(&first.id, 0, JudgmentCallOutcomeKind::Expired);
+        call.provider_id = provider.into();
+        let result = thala_domain::capability::ShadowResultRecord {
+            shadow: first.id.clone(),
+            provider_id: call.provider_id.clone(),
+            final_call: String::new(),
+            requested: qualification(),
+            reply: JudgmentReply::Unavailable,
+            agrees: None,
+            evaluated_unix: 300,
+            recorded_seq: Seq(0),
+        };
+        write::record_judgment_shadow_result(&conn, &call, &result).unwrap();
+    }
+    let read = |c: &Connection| {
+        [
+            facts::load_shadow_audit(c).unwrap(),
+            facts::load_shadow_audit_for_freeze(c, &freeze.freeze_digest).unwrap(),
+        ]
+    };
+    let separate = read(&conn);
+    let tx = conn.unchecked_transaction().unwrap();
+    let grouped = read(&tx);
+    assert_eq!(grouped, separate);
+    for audit in grouped {
+        let view = audit
+            .iter()
+            .find(|row| row.point == JudgmentPoint::AgentModelSelection)
+            .unwrap();
+        assert_eq!((view.inputs_recorded, view.pending_results), (2, 1));
+        assert_eq!((view.results_recorded, view.unavailable), (2, 2));
+        assert_eq!((view.agreements, view.disagreements), (0, 0));
+    }
+}
+
+#[test]
+fn plan_and_shadow_preserve_canonical_bytes_and_digests() {
+    use thala_domain::digest::canonical_json;
+    let (conn, facts, _) = seeded_m3(2);
+    let mut plan = facts.plan.unwrap();
+    plan.revision += 1;
+    write::insert_plan(&conn, &plan).unwrap();
+    let pair = |sql: &str| {
+        conn.query_row(sql, [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .unwrap()
+    };
+    let (text, digest) =
+        pair("SELECT content_json, content_digest FROM plans ORDER BY created_seq DESC LIMIT 1");
+    assert_eq!(text.as_bytes(), canonical_json(&plan));
+    assert_eq!(digest, Digest::of(&plan).to_string());
+
+    let mut input = shadow_input(&facts.claim.id, 0, serde_json::json!("haiku"));
+    let request = &input.request;
+    write::record_shadow_input(&conn, &input).unwrap().unwrap();
+    let (text, digest) = pair("SELECT request_json, request_digest FROM judgment_shadow_inputs");
+    assert_eq!(text.as_bytes(), canonical_json(request));
+    assert_eq!(digest, Digest::of(request).to_string());
+    let before = facts_seq(&conn);
+    input.request_digest = Digest::of("mismatch");
+    assert!(
+        matches!(write::record_shadow_input(&conn, &input), Err(thala_store::connection::StoreError::InvalidData(ref detail))
+        if detail == "shadow request_digest 與 request 不符")
+    );
+    assert_eq!(facts_seq(&conn), before);
+}
+
+#[test]
+fn repeated_shadow_writes_observe_new_triggers_and_rollback() {
+    let (conn, facts, _) = seeded_m3(2);
+    let input = |index| shadow_input(&facts.claim.id, index, serde_json::json!("haiku"));
+    let first = write::record_shadow_input(&conn, &input(0))
+        .unwrap()
+        .unwrap();
+    assert!(write::record_shadow_input(&conn, &input(0))
+        .unwrap()
+        .is_none());
+    let before = facts_seq(&conn);
+
+    // 同一條連線上的預備陳述式仍須執行後加的觸發器，失敗時連同序號回滾。
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER reject_shadow BEFORE INSERT ON main.judgment_shadow_inputs
+         BEGIN SELECT RAISE(ABORT, 'reject_shadow'); END;",
+    )
+    .unwrap();
+    let error = write::record_shadow_input(&conn, &input(1)).unwrap_err();
+    assert!(matches!(error, StoreError::Sqlite(_)));
+    assert!(error.to_string().contains("reject_shadow"));
+    assert_eq!(facts_seq(&conn), before);
+    conn.execute_batch("DROP TRIGGER temp.reject_shadow")
+        .unwrap();
+    let second = write::record_shadow_input(&conn, &input(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(facts_seq(&conn), before + 1);
+    assert_eq!(facts::load_shadow_inputs(&conn).unwrap(), [first, second]);
+
+    // 參數越界與表格欄位錯誤同時出現時，仍然先回報參數。
+    conn.execute_batch("CREATE TEMP TABLE judgment_shadow_inputs(other INTEGER)")
+        .unwrap();
+    let mut invalid = input(2);
+    invalid.recorded_unix = u64::MAX;
+    assert!(matches!(
+        write::record_shadow_input(&conn, &invalid),
+        Err(StoreError::InvalidData(_))
+    ));
+    assert_eq!(facts_seq(&conn), before + 1);
+}
+
+#[test]
+fn shadow_writes_assign_returned_ids_and_reject_negative_sequences_before_commit() {
+    use thala_domain::judgment::JudgmentReply;
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
+
+    let (conn, facts, _) = seeded_m3(2);
+    let mut input = shadow_input(
+        &facts.claim.id,
+        0,
+        serde_json::json!({"選擇": ["甲", "乙"]}),
+    );
+    input.id = "supplied".into();
+    input.recorded_seq = Seq(u64::MAX);
+    // 暫存表只遮住序號來源，讓 INSERT 成功後的序號轉換失敗。交易必須連同該列一起回滾。
+    conn.execute_batch(
+        "CREATE TEMP TABLE sequence(name TEXT PRIMARY KEY, next INTEGER NOT NULL);
+         INSERT INTO sequence VALUES ('facts', -1);",
+    )
+    .unwrap();
+    assert!(matches!(
+        write::record_shadow_input(&conn, &input),
+        Err(StoreError::InvalidData(ref message)) if message == "facts 序號為負值"
+    ));
+    assert_eq!(facts_seq(&conn), -2);
+    assert!(facts::load_shadow_inputs(&conn).unwrap().is_empty());
+    conn.execute_batch("DROP TABLE temp.sequence").unwrap();
+
+    let seq = u64::try_from(facts_seq(&conn)).unwrap() + 1;
+    let saved = write::record_shadow_input(&conn, &input).unwrap().unwrap();
+    input.id = format!("shadow-{seq}");
+    input.recorded_seq = Seq(seq);
+    assert_eq!(saved, input);
+    let mut call = provider_call(&saved.id, 0, JudgmentCallOutcomeKind::Expired);
+    call.call_id = "supplied".into();
+    call.recorded_seq = Seq(u64::MAX);
+    let mut result = thala_domain::capability::ShadowResultRecord {
+        shadow: saved.id,
+        provider_id: call.provider_id.clone(),
+        final_call: "supplied".into(),
+        requested: qualification(),
+        reply: JudgmentReply::Unavailable,
+        agrees: Some(true),
+        evaluated_unix: u64::MAX,
+        recorded_seq: Seq(u64::MAX),
+    };
+    assert!(matches!(
+        write::record_judgment_shadow_result(&conn, &call, &result),
+        Err(StoreError::InvalidData(_))
+    ));
+    assert_eq!(facts_seq(&conn), seq as i64);
+    assert!(facts::load_judgment_provider_calls(&conn)
+        .unwrap()
+        .is_empty());
+    result.evaluated_unix = 200;
+    let saved = write::record_judgment_shadow_result(&conn, &call, &result).unwrap();
+    call.call_id = format!("jpc-{}", seq + 1);
+    call.recorded_seq = Seq(seq + 1);
+    result.final_call = call.call_id.clone();
+    result.agrees = None;
+    result.recorded_seq = Seq(seq + 2);
+    assert_eq!(saved, (call, result));
+}
+
+#[test]
+fn shadow_result_checks_column_types_before_tags_and_json() {
+    use thala_domain::judgment::JudgmentReply;
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind;
+
+    let (conn, facts, _) = seeded_m3(2);
+    let input = shadow_input(&facts.claim.id, 0, serde_json::json!("haiku"));
+    let saved = write::record_shadow_input(&conn, &input).unwrap().unwrap();
+    let call = provider_call(&saved.id, 0, JudgmentCallOutcomeKind::Expired);
+    let result = thala_domain::capability::ShadowResultRecord {
+        shadow: saved.id,
+        provider_id: call.provider_id.clone(),
+        final_call: String::new(),
+        requested: qualification(),
+        reply: JudgmentReply::Unavailable,
+        agrees: None,
+        evaluated_unix: 200,
+        recorded_seq: Seq(0),
+    };
+    let record = || write::record_judgment_shadow_result(&conn, &call, &result);
+    let seq = facts_seq(&conn);
+    conn.execute_batch(
+        "CREATE TEMP TABLE judgment_shadow_inputs AS
+            SELECT shadow_id, 'bad_point' AS point, x'FF' AS actual_json
+            FROM main.judgment_shadow_inputs;",
+    )
+    .unwrap();
+    assert!(matches!(
+        record(),
+        Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(
+            1,
+            _,
+            _
+        )))
+    ));
+    conn.execute_batch("UPDATE temp.judgment_shadow_inputs SET actual_json = '{';")
+        .unwrap();
+    assert!(
+        matches!(record(), Err(StoreError::Json(error)) if error.to_string().contains("bad_point"))
+    );
+    conn.execute_batch("UPDATE temp.judgment_shadow_inputs SET point = 'agent_model_selection';")
+        .unwrap();
+    assert!(matches!(record(), Err(StoreError::Json(error)) if error.is_eof()));
+    assert_eq!(facts_seq(&conn), seq);
+    assert!(facts::load_judgment_provider_calls(&conn)
+        .unwrap()
+        .is_empty());
+    conn.execute_batch("DROP TABLE temp.judgment_shadow_inputs;")
+        .unwrap();
+    record().unwrap();
+}
+
+#[test]
+fn shadow_input_scans_keep_order_limit_and_column_error_priority() {
+    let (conn, facts, _) = seeded_m3(2);
+    let expected: Vec<_> = (0..2)
+        .map(|i| {
+            let input = shadow_input(
+                &facts.claim.id,
+                i,
+                serde_json::json!({"value": "測試".repeat(8192)}),
+            );
+            write::record_shadow_input(&conn, &input).unwrap().unwrap()
+        })
+        .collect();
+    // 分別破壞第一筆內容和第二筆欄位型別。暫存表不動原有的 append-only 觸發器。
+    conn.execute_batch(
+        "CREATE TEMP TABLE judgment_shadow_inputs AS
+            SELECT * FROM main.judgment_shadow_inputs ORDER BY recorded_seq DESC;",
+    )
+    .unwrap();
+    let all = || facts::load_shadow_inputs(&conn);
+    let pending = |limit| facts::load_unconverged_shadow_inputs(&conn, "jev", limit);
+    assert_eq!(all().unwrap(), expected);
+    assert_eq!(pending(1).unwrap(), expected[..1]);
+    assert!(pending(0).unwrap().is_empty());
+    conn.execute(
+        "UPDATE temp.judgment_shadow_inputs SET actual_json = '{' WHERE shadow_id=?1",
+        [&expected[0].id],
+    )
+    .unwrap();
+    assert!(matches!(all(), Err(StoreError::Json(_))));
+    conn.execute(
+        "UPDATE temp.judgment_shadow_inputs SET recorded_unix = 'invalid' WHERE shadow_id=?1",
+        [&expected[1].id],
+    )
+    .unwrap();
+    assert!(matches!(pending(1), Err(StoreError::Json(_))));
+    for result in [all(), pending(2)] {
+        assert!(matches!(
+            result,
+            Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(
+                8,
+                _,
+                _
+            )))
+        ));
+    }
+}
+
+#[test]
+fn unordered_shadow_scan_keeps_the_same_pending_inputs_at_the_limit() {
+    let (conn, sample, _) = seeded_m3(2);
+    for index in 0..4 {
+        let input = shadow_input(&sample.claim.id, index, serde_json::json!({"index": index}));
+        write::record_shadow_input(&conn, &input).unwrap().unwrap();
+    }
+    conn.pragma_update(None, "reverse_unordered_selects", true)
+        .unwrap();
+    let scan = |limit| {
+        let mut inputs = Vec::new();
+        facts::visit_unconverged_shadow_inputs_unordered(&conn, "jev", limit, &mut |input| {
+            inputs.push(input)
+        })?;
+        inputs.sort_unstable_by_key(|input| input.recorded_seq);
+        Ok::<_, StoreError>(inputs)
+    };
+    for limit in [0, 1, 3, 4, u32::MAX] {
+        assert_eq!(
+            scan(limit).unwrap(),
+            facts::load_unconverged_shadow_inputs(&conn, "jev", limit).unwrap()
+        );
+    }
+    conn.execute_batch(
+        "CREATE TEMP TABLE judgment_shadow_inputs AS SELECT * FROM main.judgment_shadow_inputs;
+         UPDATE judgment_shadow_inputs SET request_json='{' WHERE recorded_seq =
+            (SELECT max(recorded_seq) FROM judgment_shadow_inputs);",
+    )
+    .unwrap();
+    assert_eq!(scan(3).unwrap().len(), 3);
+    assert!(matches!(scan(u32::MAX), Err(StoreError::Json(_))));
+}
+
+#[test]
+fn judgment_calls_for_shadow_preserve_order_and_filter_both_keys() {
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind as Outcome;
+    let (conn, sample, _) = seeded_m3(2);
+    let mut inputs = Vec::new();
+    for i in 0..2 {
+        let input = write::record_shadow_input(
+            &conn,
+            &shadow_input(&sample.claim.id, i, serde_json::json!("haiku")),
+        )
+        .unwrap()
+        .unwrap();
+        for attempt in 1..=2 {
+            write::record_judgment_provider_call(
+                &conn,
+                &provider_call(&input.id, attempt, Outcome::Timeout),
+            )
+            .unwrap();
+        }
+        inputs.push(input);
+    }
+    let calls = facts::load_judgment_provider_calls(&conn).unwrap();
+    let selected = |shadow: &str, provider: &str| {
+        facts::load_judgment_calls_for_shadow(&conn, shadow, provider).unwrap()
+    };
+    assert_eq!(selected(&inputs[0].id, "jev"), calls[..2]);
+    assert_eq!(selected(&inputs[1].id, "jev"), calls[2..]);
+    assert!(selected(&inputs[0].id, "other").is_empty());
+    assert!(selected("unknown", "jev").is_empty());
+    conn.execute_batch(
+        "CREATE TEMP TABLE judgment_provider_calls AS
+             SELECT * FROM main.judgment_provider_calls ORDER BY recorded_seq DESC;",
+    )
+    .unwrap();
+    assert_eq!(selected(&inputs[0].id, "jev"), calls[..2]);
+}
+
+#[test]
+fn judgment_provider_ids_are_unique_and_still_check_every_call() {
+    use thala_domain::judgment_provider::JudgmentCallOutcomeKind as Outcome;
+    let (conn, sample, _) = seeded_m3(2);
+    let input = write::record_shadow_input(
+        &conn,
+        &shadow_input(&sample.claim.id, 1, serde_json::json!("haiku")),
+    )
+    .unwrap()
+    .unwrap();
+    for attempt in 1..=3 {
+        let mut call = provider_call(&input.id, attempt, Outcome::Timeout);
+        if attempt == 2 {
+            call.provider_id = "另一個".into();
+        }
+        write::record_judgment_provider_call(&conn, &call).unwrap();
+    }
+    let ids = || facts::load_judgment_provider_ids(&conn);
+    assert_eq!(
+        ids().unwrap(),
+        BTreeSet::from(["jev".into(), "另一個".into()])
+    );
+    conn.execute_batch(
+        "CREATE TEMP TABLE judgment_provider_calls AS
+         SELECT * FROM main.judgment_provider_calls ORDER BY recorded_seq;",
+    )
+    .unwrap();
+    // 第三筆的 provider 已出現過，仍須逐欄檢查這筆呼叫。
+    for update in [
+        "UPDATE temp.judgment_provider_calls SET outcome='?' WHERE attempt=3",
+        "UPDATE temp.judgment_provider_calls SET outcome='timeout', cost_micros=-1 WHERE attempt=3",
+        "UPDATE temp.judgment_provider_calls SET model=x'80' WHERE attempt=3",
+    ] {
+        conn.execute_batch(update).unwrap();
+        let error = facts::load_judgment_provider_calls(&conn).unwrap_err();
+        assert_eq!(format!("{:?}", ids().unwrap_err()), format!("{error:?}"));
+    }
+}
+
+#[test]
 fn m5_jpv10_worker_restart_no_duplicate_attempts() {
     use thala_domain::judgment_provider::JudgmentCallOutcomeKind as Outcome;
     let (conn, facts, _) = seeded_m3(2);
@@ -1923,6 +2712,58 @@ fn missing_quality() -> thala_domain::evidence::QualityCaptureKind {
 
 /// F-RQ5 的 store 替代情境：同 DB 三份 reviewer evidence 各一列，重複 evidence_id 拒絕。
 /// 真 Core 的 harvest／重放／非 reviewer 分支由 daemon 的 F-RQ5 fixture 負責。
+#[test]
+fn provider_usage_rechecks_independent_windows_after_writes_and_schema_changes() {
+    let c = Connection::open_in_memory().unwrap();
+    // 1970-02-01 00:00 UTC。前一小時跨月，attempt 0 只計費。
+    const MONTH: u64 = 31 * 86_400_000;
+    c.execute_batch(
+        "CREATE TABLE judgment_provider_calls(provider_id, started_unix_ms, attempt, cost_micros);
+         INSERT INTO judgment_provider_calls VALUES
+           ('a', 2674799999, 1, 64), ('a', 2674800000, 1, 32), ('a', 2678399999, 1, 16),
+           ('a', 2678400000, 0, 8), ('b', 2678400000, 1, 4);",
+    )
+    .unwrap();
+    let usage = |time| facts::judgment_provider_usage(&c, "a", time);
+    assert_eq!(usage(MONTH).unwrap(), (2, 8));
+    assert_eq!(usage(MONTH + 1).unwrap(), (1, 8));
+    c.execute(
+        "INSERT INTO judgment_provider_calls VALUES ('a', ?1, 1, 2)",
+        [MONTH + 1],
+    )
+    .unwrap();
+    assert_eq!(usage(MONTH + 1).unwrap(), (2, 10));
+    assert_eq!(usage(MONTH + 3_600_002).unwrap(), (0, 10));
+    c.execute_batch("CREATE TEMP TABLE judgment_provider_calls AS SELECT * FROM main.judgment_provider_calls WHERE 0").unwrap();
+    assert_eq!(usage(MONTH).unwrap(), (0, 0));
+    c.execute_batch("DROP TABLE temp.judgment_provider_calls")
+        .unwrap();
+    assert_eq!(usage(MONTH).unwrap(), (3, 10));
+    c.execute(
+        "INSERT INTO judgment_provider_calls VALUES ('a', ?1, 1, 1.25)",
+        [MONTH],
+    )
+    .unwrap();
+    assert!(matches!(usage(MONTH),
+        Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(1, name, rusqlite::types::Type::Real)))
+        if name=="(SELECT coalesce(sum(cost_micros), 0) FROM judgment_provider_calls WHERE provider_id = ?1 AND started_unix_ms >= ?3)"
+    ));
+    c.execute(
+        "DELETE FROM judgment_provider_calls WHERE cost_micros=1.25",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO judgment_provider_calls VALUES ('a', ?1, 1, ?2)",
+        params![MONTH, i64::MAX],
+    )
+    .unwrap();
+    assert!(matches!(
+        usage(MONTH),
+        Err(thala_store::connection::StoreError::Sqlite(_))
+    ));
+}
+
 #[test]
 fn r23_three_reviewer_evidence_have_unique_quality_rows() {
     let conn = common::seeded();
@@ -2081,7 +2922,7 @@ fn parent_declaring(
     children: Vec<ChildClaimDeclaration>,
 ) -> Parent {
     parent_declaring_with_connection(
-        TestConnection::InMemory(open_in_memory().unwrap()),
+        TestConnection::InMemory(open_fixture_in_memory().unwrap()),
         id,
         allowance,
         lane,
@@ -2178,6 +3019,52 @@ impl Parent {
         let intent = self.intent(name)?;
         write::spawn_child_claim(&self.conn, &intent, 2_000).unwrap()
     }
+}
+
+#[test]
+fn child_outputs_keep_parent_subscriptions_scoped_to_each_read() {
+    use thala_domain::snapshot::Snapshot;
+
+    let names = ["research", "other", "third"];
+    let mut parent = parent("quota-family", Some(allowance(&names, 10, 100, 3)), false);
+    let id = parent.facts.claim.id.clone();
+    let quota = |remaining| {
+        let body = serde_json::from_value(serde_json::json!({
+            "quota": {
+                "subscription": "codex", "agent_model": thala_testkit::builders::builder_model(),
+                "weekly_remaining_pct": remaining, "five_hour_exhausted": false,
+                "rate_limited_retry_after_secs": null, "credential_ok": true, "cli_present": true,
+                "observed_unix": 100, "valid_until_unix": 500
+            }
+        }))
+        .unwrap();
+        Snapshot::new(SnapshotKind::Quota, Seq(100), body).unwrap()
+    };
+    let mut rows = [quota(10), quota(50)];
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    for row in &rows {
+        write::insert_snapshot(&parent.conn, row).unwrap();
+    }
+
+    // 直接讀取與 runtime 讀取各自沿用同序號時的排序。加入子 claim 不得改變父端結果。
+    let subscriptions = |conn: &Connection| {
+        let read = facts::load_claim_facts(conn, &id).unwrap();
+        let runtime = facts::load_claim_facts_with_runtime(conn, &id, "test", 110).unwrap();
+        (
+            read.resources.subscriptions,
+            runtime.resources.subscriptions,
+        )
+    };
+    let before = subscriptions(&parent.conn);
+    assert_eq!((before.0.len(), before.1.len()), (1, 1));
+    for name in names {
+        parent.spawn(name).unwrap();
+    }
+    assert_eq!(subscriptions(&parent.conn), before);
+    for row in &rows {
+        write::isolate_snapshot(&parent.conn, &row.id, "test").unwrap();
+    }
+    assert_eq!(subscriptions(&parent.conn), (vec![], vec![]));
 }
 
 fn latest_authorization(conn: &Connection, claim: &ClaimId) -> (u32, Authorization) {
@@ -2287,6 +3174,45 @@ fn m5_wp16_child_facts_reconcile_parent_integrator_plan_each_load() {
             .parent_declares_child_output,
         Some(false)
     );
+}
+
+#[test]
+fn m5_wp16_latest_plan_preserves_parent_and_child_read_errors() {
+    let mut parent = parent(
+        "plan-read",
+        Some(allowance(&["research"], 30, 30, 1)),
+        false,
+    );
+    parent.spawn("research").unwrap();
+    let child = ClaimId::from("plan-read+research");
+    let db = &parent.conn;
+    // 只在這條連線以暫存表模擬無法通過正式寫入檢查的資料。
+    db.execute_batch(
+        "CREATE TEMP TABLE plans(claim_id, revision, content_json);
+         INSERT INTO plans VALUES ('plan-read', 3, '{');",
+    )
+    .unwrap();
+    assert!(matches!(
+        facts::load_claim_facts(db, &parent.facts.claim.id),
+        Err(StoreError::Json(_))
+    ));
+    assert_eq!(
+        facts::load_claim_facts(db, &child)
+            .unwrap()
+            .parent_declares_child_output,
+        Some(false)
+    );
+    db.execute("INSERT INTO plans VALUES ('plan-read', 4, 42)", [])
+        .unwrap();
+    for id in [&parent.facts.claim.id, &child] {
+        assert!(matches!(
+            facts::load_claim_facts(db, id),
+            Err(StoreError::Sqlite(rusqlite::Error::InvalidColumnType(
+                0,
+                ..
+            )))
+        ));
+    }
 }
 
 #[test]
@@ -2842,7 +3768,7 @@ impl Family {
 
 fn family(id: &str, names: &[&'static str]) -> Family {
     family_with_connection(
-        TestConnection::InMemory(open_in_memory().unwrap()),
+        TestConnection::InMemory(open_fixture_in_memory().unwrap()),
         id,
         names,
     )
@@ -4156,7 +5082,7 @@ fn m5_bud9_every_ledger_apply_site_sees_holds() {
 #[test]
 fn m5_wp3_record_forge_issue_response_writes_check_and_applies_served_rule() {
     use thala_domain::forge::{ForgeObjectKey, ForgeResponseKind};
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let record = intervention(
         None,
         InterventionKind::BreakGlass,
@@ -4271,7 +5197,7 @@ fn m5_wp3_record_forge_issue_response_writes_check_and_applies_served_rule() {
 
 #[test]
 fn m5_wp3_cohort_issue_event_requires_active_freeze() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let event = thala_domain::measurement::CohortIssueEventRecord {
         freeze: Digest([1; 32]),
         issue: CohortItemKey {
@@ -4756,7 +5682,7 @@ fn m5_i0_store_suspension_unknown_cause_fails_closed() {
 
 #[test]
 fn m5_sus1_start_if_none_refuses_second_open_span_without_writing() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     installed(&conn);
     let first = write::start_suspension_if_none(&conn, SuspensionCauseKind::Manual, "first", 1_000)
         .unwrap();
@@ -4774,7 +5700,7 @@ fn m5_sus1_start_if_none_refuses_second_open_span_without_writing() {
 
 #[test]
 fn m5_sus2_start_if_none_requires_active_freeze_and_reason() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     assert!(is_refused(write::start_suspension_if_none(
         &conn,
         SuspensionCauseKind::Manual,
@@ -4871,7 +5797,7 @@ mod m5_report_facts {
 
     #[test]
     fn supersessions_retain_reason_and_sequence_and_exclude_active_freeze() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         let first = installed(&conn);
         assert!(facts::load_measurement_freeze_supersessions(&conn)
             .unwrap()
@@ -5016,7 +5942,7 @@ mod m5_report_facts {
 
     #[test]
     fn healthy_builds_use_updated_sequence_and_only_linked_processed_time() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         let older = requested(&conn, "older", Some(BuildId(Digest([1; 32]))), true);
         let cutoff = healthy(&conn, &older);
         let first = requested(&conn, "first", Some(BuildId(Digest([2; 32]))), true);
@@ -5036,7 +5962,7 @@ mod m5_report_facts {
 
     #[test]
     fn healthy_builds_use_builtin_mapping_if_manifest_has_no_source_tree() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         let id = requested(&conn, "builtin", None, false);
         let build = BuildId(Digest([5; 32]));
         write::record_image_builtin_release(&conn, &build, &ReleaseId("builtin".into())).unwrap();
@@ -5049,7 +5975,7 @@ mod m5_report_facts {
 
     #[test]
     fn healthy_builds_refuse_unknown_build_instead_of_dropping_promotion() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         let id = requested(&conn, "unknown", None, false);
         healthy(&conn, &id);
         assert!(matches!(
@@ -5120,10 +6046,63 @@ mod m5_report_facts {
     }
 
     #[test]
+    fn runtime_restarts_cross_installation_and_validate_every_column() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_instances(runtime_instance_id, source, epoch, created_unix, created_seq);
+             INSERT INTO runtime_instances VALUES
+                ('c','boot_epoch','third',15,5),('a','injected','first',11,3),
+                ('b','injected','second',12,5),('','injected','last',16,6);",
+        ).unwrap();
+        for seq in [0, 3, 4, 5, 6, 7] {
+            let all = facts::load_runtime_instances(&db).unwrap();
+            let expected = all
+                .windows(2)
+                .filter(|pair| pair[1].1 > Seq(seq))
+                .map(|pair| {
+                    (
+                        pair[0].0.runtime_instance_id.clone(),
+                        pair[1].0.runtime_instance_id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut actual = Vec::new();
+            facts::visit_runtime_restarts(&db, Seq(seq), &mut |a, b| {
+                actual.push((a.to_owned(), b.to_owned()))
+            })
+            .unwrap();
+            assert_eq!(expected, actual);
+        }
+        for data in [
+            "x'ff','injected','e',17,9",
+            "'d','invalid','e',17,9",
+            "'d','boot_epoch',x'ff',17,9",
+            "'d','injected',cast(x'ff' as text),17,9",
+            "'d','injected','e',-1,9",
+            "'d','injected','e',17,-1",
+            "'d','invalid','e',-1,'bad'",
+            "'d','invalid',NULL,-1,9",
+        ] {
+            db.execute_batch(&format!(
+                "SAVEPOINT invalid; INSERT INTO runtime_instances VALUES ({data})"
+            ))
+            .unwrap();
+            let expected = facts::load_runtime_instances(&db).unwrap_err();
+            let actual = facts::visit_runtime_restarts(&db, Seq(u64::MAX), &mut |_, _| {
+                panic!("安裝前不計重啟")
+            })
+            .unwrap_err();
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            db.execute_batch("ROLLBACK TO invalid; RELEASE invalid")
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn runtime_instances_list_every_instance_change_in_creation_order() {
         use thala_domain::job::RuntimeInstanceSource;
 
-        let conn = open_in_memory().unwrap();
+        let conn = open_fixture_in_memory().unwrap();
         assert!(facts::load_runtime_instances(&conn).unwrap().is_empty());
         let first = write::record_runtime_instance(
             &conn,
@@ -5163,7 +6142,7 @@ mod m5_report_facts {
 
 #[test]
 fn rv5_2_harvest_digest_request_answer_consume_state_machine() {
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     par_seed(&connection, &["hd-claim"]);
     par_job(&connection, "hd-claim", "hd-job", 1, 2);
     let job = thala_domain::job::JobRef {
@@ -6337,7 +7316,7 @@ fn m5_iso5_facts_loaded_incident_blocks_claim_until_owner_resolution() {
 // P13 G2: no mutable derived views or notifications as historical clocks.
 #[test]
 fn select_wait_breaks_parallel_gap() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     par_seed(&conn, &["a", "b", "c"]);
     for claim in ["a", "b", "c"] {
         par_job(&conn, claim, &format!("selector-{claim}"), 1000, 2000);
@@ -6352,7 +7331,7 @@ fn select_wait_breaks_parallel_gap() {
 
 #[test]
 fn ordinary_handoff_within_tolerance_remains_active() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     par_seed(&conn, &["a", "b", "c"]);
     for claim in ["a", "b", "c"] {
         par_job(&conn, claim, &format!("{claim}-1"), 1000, 2000);
@@ -6368,7 +7347,7 @@ fn ordinary_handoff_within_tolerance_remains_active() {
 
 #[test]
 fn rotating_claim_members_preserve_window() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     par_seed(&conn, &["a", "b", "c", "d"]);
     par_job(&conn, "a", "a1", 1000, 4000);
     par_job(&conn, "b", "b1", 1000, 4000);
@@ -6381,7 +7360,7 @@ fn rotating_claim_members_preserve_window() {
 
 #[test]
 fn historical_window_cannot_satisfy_current_freeze() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     par_seed(&conn, &["a", "b", "c"]);
     for claim in ["a", "b", "c"] {
         par_job(&conn, claim, claim, 1000, 4000);
@@ -6429,8 +7408,129 @@ fn throttle_fence_retries_after_restart() {
 }
 
 #[test]
+fn registry_order_keeps_repo_and_input_order_for_equal_numbers() {
+    let conn = open_fixture_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let record = frozen(
+        submission("ordered", workflow_fixture("sud"), Some("#2"), "m5-trial"),
+        &freeze,
+    );
+    let placement = SubmitPlacementRecord::default();
+    let run = |rows: &[RegisteredIssueRecord]| submit(&conn, &record, &placement, rows);
+    let mut rows = registry(&[3, 2, 2]);
+    rows[2].issue.repo = "0".into();
+    assert!(is_refused(run(&rows))); // 同編號但 repo 在前。
+    rows[2].issue = rows[1].issue.clone();
+    rows[2].issue.issue = "02".into();
+    rows.swap(1, 2);
+    assert!(is_refused(run(&rows))); // 數值同為 2，保留原清單先後。
+    rows.swap(1, 2);
+    rows.push(rows[1].clone()); // 完全相同的鍵以第一筆為準。
+    run(&rows).unwrap();
+}
+
+#[test]
+fn registry_order_still_checks_events_after_a_matching_rc_defect() {
+    let conn = open_fixture_in_memory().unwrap();
+    let freeze = installed(&conn);
+    let record = frozen(
+        submission("defect", workflow_fixture("sud"), Some("#7"), "m5-trial"),
+        &freeze,
+    );
+    let run = || submit(&conn, &record, &SubmitPlacementRecord::default(), &[]);
+    assert!(is_refused(run()));
+    write::record_cohort_issue_event(
+        &conn,
+        &thala_domain::measurement::CohortIssueEventRecord {
+            freeze: freeze.freeze_digest,
+            issue: registry(&[7]).pop().unwrap().issue,
+            kind: CohortIssueEventKind::RcDefectAdded,
+            reason: NonEmptyString::new("rc defect").unwrap(),
+            skip_reason: None,
+            evidence: None,
+            signoff: None,
+            recorded_unix: 700,
+            recorded_seq: Seq(0),
+        },
+    )
+    .unwrap();
+    conn.execute_batch(
+        "CREATE TEMP TABLE cohort_issue_events AS SELECT * FROM main.cohort_issue_events;
+         INSERT INTO cohort_issue_events SELECT 'bad',freeze_digest,repo,'8',kind,reason,
+           skip_reason,evidence,signoff,recorded_unix,recorded_seq+1 FROM main.cohort_issue_events;
+         UPDATE cohort_issue_events SET kind='invalid' WHERE event_id='bad'",
+    )
+    .unwrap();
+    let expected = facts::load_cohort_issue_events(&conn).unwrap_err();
+    assert_eq!(run().unwrap_err().to_string(), expected.to_string());
+    conn.execute_batch("DROP TABLE temp.cohort_issue_events")
+        .unwrap();
+    run().unwrap();
+}
+
+#[test]
+fn registry_order_resolves_only_submitted_and_skipped_predecessors() {
+    let conn = open_fixture_in_memory().unwrap();
+    let freeze = installed(&conn);
+    m5_i0_submit_cohort_claim(&conn, &freeze, "registry-first");
+    let large = std::env::var("THALA_TEST_REGISTRY_SCALE").as_deref() == Ok("1");
+    let last = if large { 8192 } else { 8 };
+    let mut item = registry(&[1]).pop().unwrap();
+    let rows: Vec<_> = (1..=last)
+        .rev()
+        .map(|i| {
+            item.issue.issue = i.to_string();
+            item.clone()
+        })
+        .collect();
+    let skip = |i: usize| {
+        write::record_cohort_issue_event(
+            &conn,
+            &thala_domain::measurement::CohortIssueEventRecord {
+                freeze: freeze.freeze_digest,
+                issue: rows[last - i].issue.clone(),
+                kind: CohortIssueEventKind::Skip,
+                reason: NonEmptyString::new("duplicate").unwrap(),
+                skip_reason: Some(thala_domain::measurement::IssueSkipReason::Duplicate),
+                evidence: Some("duplicate evidence".into()),
+                signoff: Some("reviewed".into()),
+                recorded_unix: 700,
+                recorded_seq: Seq(0),
+            },
+        )
+        .unwrap();
+    };
+    for i in 2..last - 1 {
+        skip(i);
+    }
+    let record = frozen(
+        submission(
+            "registry-last",
+            workflow_fixture("sud"),
+            Some(&format!("#{last}")),
+            "m5-trial",
+        ),
+        &freeze,
+    );
+    let run = || submit(&conn, &record, &SubmitPlacementRecord::default(), &rows);
+    let timer = std::time::Instant::now();
+    assert!(is_refused(run()));
+    let refused = timer.elapsed();
+    skip(last - 1);
+    let timer = std::time::Instant::now();
+    run().unwrap();
+    if large {
+        println!(
+            "registry rows={last} refused_ns={} accepted_ns={}",
+            refused.as_nanos(),
+            timer.elapsed().as_nanos()
+        );
+    }
+}
+
+#[test]
 fn old_submission_does_not_satisfy_registry_order() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let old = submission("old-root", workflow_fixture("sud"), Some("#1"), "main");
     write::submit_claim(&conn, &old.record, &old.workflow).unwrap();
     let freeze = sample_freeze(&repo());
@@ -6450,7 +7550,7 @@ fn old_submission_does_not_satisfy_registry_order() {
 
 #[test]
 fn coverage_cap_spans_multiple_lanes() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let mut freeze = sample_freeze(&repo());
     freeze.lane_caps.insert(LaneKind::Coverage, 1);
     freeze.freeze_digest = freeze_digest(&freeze);
@@ -6487,7 +7587,7 @@ fn coverage_cap_spans_multiple_lanes() {
 
 #[test]
 fn f_f10_revise_freeze_is_atomic_and_uses_active_snapshot() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = installed(&conn);
     let submission = frozen(
         submission(
@@ -6553,7 +7653,7 @@ fn f_f10_revise_freeze_is_atomic_and_uses_active_snapshot() {
 
 #[test]
 fn f_f10_store_snapshot_shape_digest_and_rollback() {
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let valid = sample_freeze(&repo());
     let baseline = count(&conn, "SELECT next FROM sequence WHERE name='facts'");
     for fault in 0..5 {
@@ -6847,6 +7947,59 @@ use thala_domain::facts::AuthorizationRevisionSourceKind as Source;
 use thala_testkit::builders::write_expiring_authorization_fixture;
 
 #[test]
+fn authorization_revisions_only_match_strictly_between_child_versions() {
+    let fixture = RevisionFixture::restored("rev-equal-seq");
+    let conn = &fixture.parent.conn;
+    let claim = fixture.claim();
+    let (_, mut parent) = latest_authorization(conn, &claim);
+    let (_, mut child) = latest_authorization(conn, &fixture.child);
+    let insert = |id: &ClaimId, auth: &Authorization, seq: u32| {
+        conn.execute(
+            "INSERT INTO authorization(claim_id, version, content_json, content_digest, created_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id.as_ref(), auth.version, serde_json::to_string(auth).unwrap(), auth.content_digest().to_string(), seq],
+        ).unwrap();
+    };
+
+    // 父 v5 與子 v5 同序，父 v6 與前一筆子版本同序，兩者都不能把新子版本判為自動收窄。
+    // 父 v7、v8 同序且都落在區間內，只有 v8 吻合。父 v9 在最後一個子版本之後。
+    for (version, seq, child_seq) in [
+        (5, 1000, Some(1000)),
+        (6, 1000, Some(1001)),
+        (7, 1002, None),
+        (8, 1002, Some(1003)),
+        (9, 1004, None),
+    ] {
+        parent.version = version;
+        parent.blocked_ask_after_secs = Some(u64::from(version));
+        insert(&claim, &parent, seq);
+        if let Some(child_seq) = child_seq {
+            child = thala_domain::child_claim::rederive_child_authorization(&parent, &child);
+            insert(&fixture.child, &child, child_seq);
+        }
+    }
+    let records = facts::load_authorization_revisions(conn, &fixture.child).unwrap();
+    let sources: Vec<_> = records
+        .iter()
+        .filter(|record| record.seq.0 >= 1000)
+        .map(|record| (record.authorization.version, record.source))
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            (5, Source::Explicit),
+            (5, Source::Parent),
+            (6, Source::Parent),
+            (6, Source::Explicit),
+            (7, Source::Parent),
+            (8, Source::Parent),
+            (7, Source::Automatic),
+            (9, Source::Parent)
+        ]
+    );
+}
+
+#[test]
 fn authorization_revisions_mark_allowance_supplement_and_follow_parent_revision() {
     // 核准另一個子名稱只補父 allowance：父新版本是 Automatic，子清單不變、不取消。
     let fixture = RevisionFixture::restored("rev-approve");
@@ -6971,7 +8124,7 @@ fn authorization_revisions_mark_allowance_supplement_and_follow_parent_revision(
 fn temporary_authorization_target_must_satisfy_the_active_freeze() {
     use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
     use thala_store::write::{restore_expired_authorization, AuthorizationRestoreOutcome};
-    let conn = open_in_memory().unwrap();
+    let conn = open_fixture_in_memory().unwrap();
     let freeze = sample_freeze(&repo());
     let base = submission("freeze-target", workflow_fixture("sud"), None, "main");
     // v1 沒有綁定凍結；v2 已綁定；安裝凍結前都能寫入。
@@ -7114,4 +8267,51 @@ fn temporary_authorization_revision_covers_existing_and_new_children() {
     for child in [&research, &other] {
         assert!(latest_authorization(&parent.conn, child).1.expiry.is_none());
     }
+}
+
+#[test]
+fn r23_model_evidence_keeps_tied_first_reviews_and_validates_later_rows() {
+    let conn = common::seeded();
+    for (id, seq, verdict) in [
+        ("first", Some(20), "pass"),
+        ("tied", Some(20), "fail"),
+        ("not-accepted", None, "pass"),
+        ("later", Some(30), "pass"),
+    ] {
+        reviewer_evidence(&conn, id, "claim-1", seq, verdict);
+        quality(&conn, id, "claim-1", "one", reported());
+    }
+    // 另一個 stage 的第一次審查較晚，仍須列入。
+    reviewer_evidence(&conn, "other", "claim-1", Some(40), "pass");
+    let mut other = facts::load_review_quality(&conn).unwrap().pop().unwrap();
+    other.evidence = thala_domain::ids::EvidenceId::from("other");
+    other.stage = thala_domain::ids::StageId::from("other");
+    other.capture = missing_quality();
+    write::record_review_quality(&conn, &other).unwrap();
+    let views = facts::load_model_evidence(&conn).unwrap();
+    assert_eq!(views.len(), 1);
+    let view = &views[0];
+    assert_eq!(
+        (
+            view.first_reviews,
+            view.first_review_pass,
+            view.reported,
+            view.missing
+        ),
+        (3, 2, 2, 1)
+    );
+
+    // 即使不在報表內，較晚的審查也要解碼並回報缺少的分數。
+    conn.execute_batch(
+        "CREATE TEMP VIEW review_quality AS
+        SELECT evidence_id, claim_id, stage_id, reviewer_harness, reviewer_model,
+               builder_harness, builder_model, capture,
+               CASE WHEN evidence_id='later' THEN NULL ELSE scores_json END AS scores_json,
+               missing_reason, prompt_revision, recorded_seq
+        FROM main.review_quality",
+    )
+    .unwrap();
+    assert!(matches!(facts::load_model_evidence(&conn),
+        Err(StoreError::InvalidData(message)) if message=="reported quality 缺 scores"
+    ));
 }

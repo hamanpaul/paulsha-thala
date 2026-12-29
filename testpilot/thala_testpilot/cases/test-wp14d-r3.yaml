@@ -1,0 +1,23 @@
+id: test-wp14d-r3
+name: WP14d r3 核對還原、符號連結與繼承輸出管線的子程序截止時間
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - wp14d_r3_regressions
+  timeout: 5400
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 3
+    passed: 27

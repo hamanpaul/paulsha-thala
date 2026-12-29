@@ -10,6 +10,40 @@ fn fast_sleep(duration: Duration) {
     CLOCK.set(CLOCK.get() + duration);
 }
 
+/// 只適用於沒有定時事件的交接資料。跨程序與第 9 步注入仍使用系統時間。
+pub(super) struct RestartWindows {
+    expected: Duration,
+    wall: Option<std::time::Instant>,
+}
+
+impl RestartWindows {
+    pub(super) fn expect(windows: u64) -> Self {
+        // TestPilot 可編出實等的單元測試，daemon 在執行時不讀任何時鐘設定。
+        let wall = matches!(option_env!("THALA_TEST_INSTALLER_WALL_CLOCK"), Some("1"));
+        if !wall {
+            assert!(super::host::RESTART_WAIT
+                .replace(Some(Duration::ZERO))
+                .is_none());
+        }
+        Self {
+            expected: Duration::from_secs(30 * windows),
+            wall: wall.then(std::time::Instant::now),
+        }
+    }
+}
+
+impl Drop for RestartWindows {
+    fn drop(&mut self) {
+        let elapsed = super::host::RESTART_WAIT.take();
+        if !std::thread::panicking() {
+            match self.wall {
+                Some(start) => assert!(start.elapsed() >= self.expected),
+                None => assert_eq!(elapsed, Some(self.expected)),
+            }
+        }
+    }
+}
+
 struct Target {
     key: VolumeSetKey,
     calls: RefCell<Vec<String>>,

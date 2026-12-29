@@ -35,6 +35,8 @@ unset THALA_TEST_SKIP_WALL_CLOCK THALA_TESTPILOT_TARGET
 
 測試 gate 的子行程會遮蔽群組與其他使用者的寫入權限，保留呼叫端更嚴格的 umask。直接執行 Cargo 時，沿用上述的 `umask 022`，讓暫存目錄符合權限案例的前提。
 
+Linux 的 daemon 測試建立暫存 repo 時，若 Git 初始化的設定檔只有 core 區段，會一次寫入測試帳號、停用自動清理與背景維護的固定值。已有 repo 或不同模板仍交給 Git 設定。用 TestPilot 的 `test-repo-fixture` 核對設定檔位元組和既有鍵的更新。
+
 只有比對 JSON 和 SQLite 兩條路徑的測試會複製已完成 migration 的空白 main。範本與各案例都經過同一個開啟流程，連線設定、TEMP 稽核觸發器及後續寫入彼此獨立。若範本正在使用或複製失敗，該案例仍執行完整 migration。用下列指令核對初始化、稽核和兩條路徑。
 
 ```bash

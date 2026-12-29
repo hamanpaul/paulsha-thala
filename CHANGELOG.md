@@ -12,6 +12,7 @@
 - TestPilot 單獨執行 daemon 函式庫測試和逐項計時前，會先建置同一候選版本的 thala-fake-harness。
 - TestPilot 可逐筆記錄單執行緒 daemon 函式庫測試的完成間隔，保留原始輸出並核對通過與忽略數。
 - 單獨執行已知的 root 測試清單時，TestPilot 只建置對應的 Cargo 目標。目錄權限驗證仍探索全部目標。
+- Linux 上的新建測試 repo 合併寫入四個本地 Git 設定，TestPilot 與逐項設定的結果核對。
 - TestPilot 納入四項額度與模型觀測分批邊界測試，可在單核心及多核心核對。
 - snapshot 重播量測逐筆核對觀測序號與識別碼，遇到逆序或無效資料沿用原查詢排序。TestPilot 同步核對四種讀取方式。
 - TestPilot 新增試跑命令的 108 組輸出與啟動成本對照。

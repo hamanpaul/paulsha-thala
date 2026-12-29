@@ -1,0 +1,25 @@
+id: test-repo-fixture
+name: 暫存 repo 的初始設定與逐項 Git 指令逐位元組比對
+tools:
+- cargo
+- git
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - fixture_atomicity
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    failed: 0
+    ignored: 1
+  at_least:
+    passed: 6

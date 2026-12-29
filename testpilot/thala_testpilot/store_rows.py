@@ -255,7 +255,28 @@ def seed_reservations(c, n, subs, budgets, repeats, mode):
         )
 
 
-def deadlines(run: Run) -> dict:
+def state_probe(root, src: str) -> str:
+    appendix = (root / "crates/thala-daemon/src/cli_m5/report/appendix.rs").read_text()
+    code = (PROBES / "provider_states.rs").read_text()
+    code += "\n" + functions(
+        (PROBES / "provider_throttle.rs").read_text(), "throttle_envelope"
+    )
+    code += "\n#[derive(Default,Debug)]\n" + extract(
+        appendix, r"^struct ThrottleTally \{.*?^\}$", "限流計數"
+    )
+    code += "\n" + functions(appendix, "throttles")
+    derive = functions(src, "derive_throttle_state")
+    if "events_for_provider: &[ProviderThrottleRecord]" in derive:
+        code += "\nuse derive_from_slice as previous_derive;"
+    else:
+        code += "\nuse derive_throttle_state as previous_derive;"
+    if "fn provider_throttle_states(" in src:
+        return code + "\n" + functions(src, "provider_throttle_states")
+    return code + "\nuse previous_states as provider_throttle_states;"
+
+
+def deadlines(run: Run, mode: str = "deadlines") -> dict:
+    check(mode in {"states", "deadlines"}, "未知的限流量測")
     before, rev = baseline(run)
     tools = []
     for label, ctx in (("baseline", before), ("candidate", run)):
@@ -277,12 +298,20 @@ def deadlines(run: Run) -> dict:
                 compile_probe(
                     ctx,
                     "provider_deadlines",
-                    support=code + "\n" + functions(src, names),
+                    support=code
+                    + "\n"
+                    + functions(src, names)
+                    + "\n"
+                    + (
+                        state_probe(ctx.root, src)
+                        if mode == "states"
+                        else "use provider_throttle_deadlines as read_provider;"
+                    ),
                 ),
             )
         )
     a, b = (ctx.run(tool) for _, ctx, tool in tools)
-    check(digest(a.stdout) == digest(b.stdout), "provider 退避期限或錯誤內容不符")
+    check(digest(a.stdout) == digest(b.stdout), "provider 限流結果或錯誤內容不符")
     checks = a.text().splitlines()
     errors = sum(" Err(" in line for line in checks)
     rows = []
@@ -303,7 +332,7 @@ def deadlines(run: Run) -> dict:
                 sample = ctx.run("taskset", "-c", cpu, tool, "read", *params)
                 if expected is None:
                     expected = sample.text()
-                check(expected and sample.text() == expected, "provider 期限不一致")
+                check(expected and sample.text() == expected, "provider 限流結果不一致")
                 if trial:
                     rows.append(
                         {

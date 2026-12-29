@@ -82,7 +82,7 @@ fn main() {
         let mut result = None;
         let rounds = if n < 200 { 250 } else { 2 };
         for _ in 0..rounds {
-            result = Some(provider_throttle_deadlines(&db, &cfg, n as u64).unwrap());
+            result = Some(read_provider(&db, &cfg, n as u64).unwrap());
         }
         eprintln!("{}", begin.elapsed().as_nanos() / rounds);
         println!("{:?}", result.unwrap());
@@ -108,7 +108,7 @@ fn main() {
         } else {
             (seed % 71) as u64
         };
-        let result = provider_throttle_deadlines(&db, &cfg, now);
+        let result = read_provider(&db, &cfg, now);
         assert!(db.is_autocommit());
         println!("{seed} {result:?}");
     }

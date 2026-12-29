@@ -4,7 +4,7 @@ use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, Ledger
 use thala_domain::ids::{BudgetId, JobId, LedgerEntryId, ReservationId, Seq, StageId};
 use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
 use thala_domain::persona::Persona;
-use thala_store::connection::{open_in_memory, Connection};
+use thala_store::connection::{open_fixture_in_memory, Connection};
 use thala_store::write::DispatchRecord;
 use thala_testkit::builders::{builder_model, write_claim_facts_fixture, ClaimFactsBuilder};
 
@@ -17,7 +17,7 @@ pub fn prepare_dispatch_database(conn: &Connection, path: &std::path::Path) {
 }
 
 pub fn seeded_m3(max_jobs: u32) -> (Connection, thala_domain::facts::ClaimFacts, Budget) {
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let mut facts = ClaimFactsBuilder::development_m3().build();
     facts.authorization.max_concurrent_jobs_global = max_jobs;
     facts.authorization.max_concurrent_jobs_per_subscription = max_jobs;
@@ -36,7 +36,7 @@ pub fn seeded_m3(max_jobs: u32) -> (Connection, thala_domain::facts::ClaimFacts,
 pub fn seeded_m3_with_planner(
     max_jobs: u32,
 ) -> (Connection, thala_domain::facts::ClaimFacts, Budget) {
-    let connection = open_in_memory().unwrap();
+    let connection = open_fixture_in_memory().unwrap();
     let mut facts = ClaimFactsBuilder::development_m3().build();
     facts.authorization.max_concurrent_jobs_global = max_jobs;
     facts.authorization.max_concurrent_jobs_per_subscription = max_jobs;

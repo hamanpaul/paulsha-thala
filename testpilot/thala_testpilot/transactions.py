@@ -325,6 +325,50 @@ def statement_inventory(run: Run) -> dict:
     return {"cpu": cpu, "samples": len(data), "capacities": len(CAPACITIES)}
 
 
+def job_history(run: Run) -> dict:
+    before, rev = baseline(run)
+    variants = build_pair(run, before, "job_history")
+    db = run.work / "history.db"
+    with closing(sqlite3.connect(db)) as c, c:
+        c.executescript("""
+            CREATE TABLE uid_leases(lease_id TEXT PRIMARY KEY, pool TEXT, uid INTEGER,
+                gid INTEGER, job_id TEXT, attempt INTEGER, leased_seq INTEGER,
+                processes_cleared_seq INTEGER, released_seq INTEGER);
+            CREATE UNIQUE INDEX uid_leases_one_active_per_uid ON uid_leases(uid)
+                WHERE released_seq IS NULL;
+            CREATE TABLE credential_grants(grant_id TEXT PRIMARY KEY, job_id TEXT,
+                attempt INTEGER, harness TEXT, files_json TEXT, state TEXT,
+                refreshed_in_attempt INTEGER, seq INTEGER);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<32768)
+                INSERT INTO uid_leases SELECT 'lease-'||i,'builder',3000+i%8,3000+i%8,
+                    'job-'||i,1,3*i,CASE WHEN i<=32760 THEN 3*i+1 END,
+                    CASE WHEN i<=32760 THEN 3*i+2 END FROM n;
+            INSERT INTO credential_grants SELECT 'grant-'||lease_id,job_id,attempt,'codex',
+                '["設定/'||job_id||'","config/'||job_id||'"]',
+                CASE WHEN released_seq IS NULL THEN 'materialized' ELSE 'revoked' END,
+                uid%2,leased_seq FROM uid_leases;
+        """)
+    cpu = str(min(os.sched_getaffinity(0)))
+    samples = []
+    for mode in ("leases", "active", "grants", "attempt"):
+        results = set()
+        for i in range(5):
+            for label, ctx, tool in variants[::-1] if i % 2 else variants:
+                result = ctx.run("taskset", "-c", cpu, tool, db, mode)
+                results.add(result.text())
+                samples.append(
+                    {
+                        "workload": mode,
+                        "version": label,
+                        "ns": int(result.stderr.read_text()),
+                        "round": i,
+                        **result.metrics(),
+                    }
+                )
+        check(len(results) == 1, f"租約或憑證授權內容及順序不同 {mode}")
+    return {"baseline": rev, "cpu": int(cpu), **record(run, samples)}
+
+
 def dispatch_gates(run: Run) -> dict:
     before, revision = baseline(run)
     original = """

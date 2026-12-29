@@ -20,4 +20,4 @@ pass_criteria:
     exit_code: 0
     failed: 0
     ignored: 3
-    passed: 26
+    passed: 27

@@ -91,7 +91,12 @@ impl WriterProbePort for SystemProbePort {
         }
     }
     fn proc_locks(&self) -> Result<String, String> {
-        std::fs::read_to_string("/proc/locks").map_err(|e| format!("無法讀取 /proc/locks：{e}"))
+        use std::io::Read;
+        let mut text = String::with_capacity(rustix::param::page_size());
+        std::fs::File::open("/proc/locks")
+            .and_then(|mut file| file.read_to_string(&mut text))
+            .map_err(|e| format!("無法讀取 /proc/locks：{e}"))?;
+        Ok(text)
     }
     fn list_pids(&self) -> Result<Vec<u32>, String> {
         let rd = std::fs::read_dir("/proc").map_err(|e| format!("無法列出 /proc：{e}"))?;
@@ -144,8 +149,8 @@ fn probe_err<T>(path: &str, reason: String) -> Result<T, CortexScanError> {
 }
 
 // Linux 依位置接續列出 /proc/locks。換頁時若前方有其他鎖釋放，下一批
-// 可能漏掉一直持有的鎖。沒有命中且清單仍在變時重新從頭讀，連續兩份
-// 相同即停。限制讀取次數，避免其他程序持續上鎖時讓安裝一直等候。
+// 可能漏掉一直持有的鎖。跨頁時曾連續兩次讀到完全相同的漏列清單，
+// 因此至少核對兩組。設讀取上限，避免無關程序持續上鎖時讓安裝一直等候。
 pub(super) fn lock_holders(
     existing: &[(PathBuf, u64)],
     mut read: impl FnMut() -> Result<String, String>,
@@ -153,10 +158,17 @@ pub(super) fn lock_holders(
     const MAX_SCANS: usize = 8;
     let mut previous = String::new();
     let mut matches = BTreeSet::new();
-    for _ in 0..MAX_SCANS {
+    #[cfg(target_os = "linux")]
+    let page = rustix::param::page_size();
+    #[cfg(not(target_os = "linux"))]
+    let page = usize::MAX;
+    for scan in 1..=MAX_SCANS {
         let text = read()?;
         if text == previous {
-            break;
+            if text.len() < page || scan >= 4 {
+                break;
+            }
+            continue;
         }
         // 保留原本的路徑次序與 PID 去重，無關的 inode 不必收集。
         for line in text.lines() {

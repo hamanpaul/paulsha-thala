@@ -129,6 +129,25 @@ fn lock_scan_rechecks_changing_list_and_keeps_inode_and_pid_order() {
         .is_empty());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn lock_scan_rechecks_identical_multi_page_lists_before_reporting_no_writer() {
+    let files = [("a".into(), 7)];
+    let line = flock_line(1, 8);
+    let many = line.repeat(rustix::param::page_size() / line.len() + 1);
+    let mut reads = [many.clone(), many.clone(), many.clone(), flock_line(3, 7)].into_iter();
+    let result = lock_holders(&files, || Ok(reads.next().unwrap())).unwrap();
+    assert_eq!(result.into_iter().collect::<Vec<_>>(), [(0, 3)]);
+    let mut passes = 0;
+    assert!(lock_holders(&files, || {
+        passes += 1;
+        Ok(many.clone())
+    })
+    .unwrap()
+    .is_empty());
+    assert_eq!(passes, 4);
+}
+
 #[test]
 fn lock_scan_keeps_late_errors_and_stops_on_unrelated_churn() {
     let files = [("a".into(), 7)];

@@ -28,7 +28,7 @@ out="$PWD/target/testpilot"
 | 歷史測試斷言和允許的變更清單 | `test-historical-assertions` |
 | skill 目錄、TEMP 稽核觸發器及預備陳述式 | `compare-skill-directory`、`probe-fixture-triggers`、`measure-statement-inventory` |
 | Cargo 原始測試流程 | `test-workspace`、`test-workspace-all`、`test-daemon-support` |
-| Linux 派送延遲與暫存目錄 | `measure-jpv8-io`、`measure-jpv8-tmpfs`、`test-workspace-tmpfs` |
+| Linux 派送延遲與暫存目錄 | `measure-jpv8-phases`、`measure-jpv8-io`、`measure-jpv8-tmpfs`、`test-workspace-tmpfs` |
 | 安裝時其他程序反覆變更檔案鎖，持鎖者須持續可見（Linux） | `test-install-lock-churn` |
 | 唯讀連線開啟、首次讀取、獨占鎖和損壞檔案 | `probe-readonly-open` |
 | 安裝時舊環境仍在寫入的程序、鎖與服務 | `test-install-lock-writers` |
@@ -139,6 +139,7 @@ Windows GNU 檢查需要交叉編譯工具鏈，不會啟動 Windows。x86_64 Li
 
 ## 派送延遲與暫存目錄
 
+- `measure-jpv8-phases` 在 test-support 的除錯測試建置上執行原本的 JPV8，額外記錄本執行緒各交易的取鎖、執行、提交奈秒數及 busy 回呼次數。每批仍對照兩組各 120 筆派工與每秒寫入筆數，沿用原有門檻。完整取樣在 `dispatch.json`。每個批次的 `costs` 分列無 worker 和有 worker 的 p99 樣本交易與兩筆交易各自的取鎖中位數。額外計時有成本，完整 gate 不開啟此記錄。
 - `measure-jpv8-io` 以 `strace` 追蹤當次 Cargo 建出的 JPV8，保留測試的派送 p99、寫入速率與重試門檻。`io.json` 依執行緒列出 WAL 同步與寫入鎖區間的微秒數。兩次 `fcntl` 的進入時間差含追蹤成本。`busy` 只計核心回報 `EAGAIN` 的寫入鎖要求，同一程序內也可能在 SQLite 中等待。`sleeps_ns_us` 記錄 1～100 毫秒的短等待，每對值依序為要求的奈秒數和系統呼叫經過的微秒數。
 - `measure-jpv8-tmpfs` 僅將子程序的 `TMPDIR` 指向 `/dev/shm` 下的獨立目錄。`test-workspace-tmpfs` 用相同暫存方式執行原有測試 gate、列出每個目標與忽略項目。這兩項需 `findmnt` 和允許執行程式的 tmpfs，單獨報告。正式測試的 `TMPDIR` 和 SQLite 同步設定維持原狀。
 

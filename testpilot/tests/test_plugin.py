@@ -55,6 +55,7 @@ class PluginTests(unittest.TestCase):
                 "test-rc-scripts",
                 "report-test-clocks",
                 "compare-test-coverage",
+                "measure-jpv8-phases",
                 "test-github-backoff",
                 "test-github-backoff-deadline",
                 "measure-github-backoff",

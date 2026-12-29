@@ -703,6 +703,9 @@ fn delegated_to_isolated_child(test: &str) -> bool {
     if let Some(line) = stdout.lines().find(|l| l.contains(SKIP_WALL_CLOCK_ENV)) {
         println!("{line}");
     }
+    if let Some((_, record)) = stdout.split_once("jpv8_timings=") {
+        println!("jpv8_timings={}", record.lines().next().unwrap());
+    }
     true
 }
 
@@ -995,11 +998,18 @@ fn ticks_within(arm: &mut CoreArm, window: Duration) -> (usize, Vec<usize>) {
     (completed, dispatched)
 }
 
+#[cfg(feature = "test-support")]
+type DispatchTimes = Vec<(u128, Vec<[u128; 4]>)>;
+
 /// 一次 Core 派工的延遲樣本：claim 經 production 推導得到 ReadyJob 後，只量 `dispatch_ready` 的派工
 /// 交易。之後（不計時）取代剛派出的 Ready job，下一個樣本由同一 claim 以新 attempt 再派工，避免樣本
 /// 累積占滿同時 job 上限。
 #[cfg(feature = "test-support")]
-fn dispatch_sample(arm: &mut CoreArm, claim: &ClaimId) -> Duration {
+fn dispatch_sample(
+    arm: &mut CoreArm,
+    claim: &ClaimId,
+    times: Option<&mut DispatchTimes>,
+) -> Duration {
     let now = unix_now();
     let facts =
         load_claim_facts_for_tick(&arm.connection, claim, "runtime", now, &arm.config).unwrap();
@@ -1021,9 +1031,24 @@ fn dispatch_sample(arm: &mut CoreArm, claim: &ClaimId) -> Duration {
             _ => None,
         })
         .unwrap_or_else(|| panic!("{claim} 沒有 ReadyJob：{:?}", step.actions()));
-    let started = Instant::now();
-    dispatch_ready(&arm.connection, &arm.config, &facts, &ready, now).unwrap();
-    let elapsed = started.elapsed();
+    let dispatch = || {
+        let started = Instant::now();
+        dispatch_ready(&arm.connection, &arm.config, &facts, &ready, now).unwrap();
+        started.elapsed()
+    };
+    #[cfg(debug_assertions)]
+    let elapsed = if let Some(times) = times {
+        let (elapsed, rows) = thala_store::write::time_transactions_for_test(dispatch);
+        times.push((elapsed.as_nanos(), rows));
+        elapsed
+    } else {
+        dispatch()
+    };
+    #[cfg(not(debug_assertions))]
+    let elapsed = {
+        let _ = times;
+        dispatch()
+    };
     let dispatched = thala_store::facts::load_jobs(&arm.connection, claim)
         .unwrap()
         .into_iter()
@@ -1290,7 +1315,11 @@ fn jpv8_core_half() {
             sample_claims(&loaded, "loaded"),
         );
         let mut batches = Vec::new();
+        let timed = cfg!(debug_assertions) && std::env::var_os("THALA_TEST_JPV8_TIMINGS").is_some();
+        let mut records = Vec::new();
         for _ in 0..P99_BATCHES {
+            let mut no_worker = timed.then(|| Vec::with_capacity(P99_SAMPLES));
+            let mut worker_times = timed.then(|| Vec::with_capacity(P99_SAMPLES));
             let rows_before = shadow_rows(&loaded.connection);
             let stress_started = Instant::now();
             let (mut baseline_samples, mut loaded_samples) = (Vec::new(), Vec::new());
@@ -1300,11 +1329,11 @@ fn jpv8_core_half() {
                     &loaded_claims[index % P99_CLAIMS],
                 );
                 if index % 2 == 0 {
-                    baseline_samples.push(dispatch_sample(&mut baseline, a));
-                    loaded_samples.push(dispatch_sample(&mut loaded, b));
+                    baseline_samples.push(dispatch_sample(&mut baseline, a, no_worker.as_mut()));
+                    loaded_samples.push(dispatch_sample(&mut loaded, b, worker_times.as_mut()));
                 } else {
-                    loaded_samples.push(dispatch_sample(&mut loaded, b));
-                    baseline_samples.push(dispatch_sample(&mut baseline, a));
+                    loaded_samples.push(dispatch_sample(&mut loaded, b, worker_times.as_mut()));
+                    baseline_samples.push(dispatch_sample(&mut baseline, a, no_worker.as_mut()));
                 }
             }
             let stress_secs = stress_started.elapsed().as_secs_f64();
@@ -1314,9 +1343,22 @@ fn jpv8_core_half() {
             // 未達每秒 50 筆的批次不算壓測（主機過載時 worker 也會變慢），不得當作通過。
             let passed = rate >= 50.0 && within_dispatch_tolerance(baseline_p99, loaded_p99);
             batches.push((baseline_p99, loaded_p99, rate));
+            if let (Some(a), Some(b)) = (no_worker, worker_times) {
+                records.push((
+                    a,
+                    b,
+                    baseline_p99.as_nanos(),
+                    loaded_p99.as_nanos(),
+                    rate,
+                    passed,
+                ));
+            }
             if passed {
                 break;
             }
+        }
+        if timed {
+            println!("jpv8_timings={}", serde_json::to_string(&records).unwrap());
         }
         assert!(
             batches.last().is_some_and(|(baseline_p99, loaded_p99, rate)| {

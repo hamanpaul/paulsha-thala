@@ -1,0 +1,18 @@
+id: measure-jpv8-phases
+name: 核對有無 worker 的派工 p99、寫入速率、取鎖與提交耗時
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - jpv8-phases
+  timeout: 3600
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 1
+    failed: 0
+    met: true
+  at_least:
+    samples: 240

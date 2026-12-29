@@ -1,0 +1,16 @@
+id: report-test-clocks
+name: 核對同版實等與快速測試的執行內容並比較時間
+tools:
+- git
+steps:
+- id: run
+  command:
+  - report
+  - clocks
+  timeout: 600
+pass_criteria:
+- step: run
+  equals:
+    failed: 0
+  at_least:
+    clock_pairs: 1

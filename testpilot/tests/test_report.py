@@ -119,6 +119,86 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(CheckFailed, "測試目標"):
             self.read()
 
+    def test_clock_report_matches_names_and_keeps_cargo_time_separate(self):
+        wall = "test-github-backoff-wall"
+        fast = "test-github-backoff-deadline"
+        self.info.update(overall="PASS", selected_case_ids=[wall, fast])
+        self.info["provenance"]["cases"] = {wall: "c" * 64, fast: "d" * 64}
+        self.save()
+        rows = []
+        for case, elapsed, seconds in ((wall, 201, 180), (fast, 10, 5)):
+            rows.append(
+                {"case_id": case, "result": "Pass", "round": 1, "attempts_used": 1}
+            )
+            folder = self.dir / "artifacts" / case / "run"
+            folder.mkdir(parents=True)
+            (folder / "001.out").write_text(self.rev + "\n" + self.tree + "\n")
+            (folder / "003.out").write_text("test c6 ... ok\n")
+            (folder / "metrics.json").write_text(
+                json.dumps(
+                    {
+                        "revision": self.rev,
+                        "tree": self.tree,
+                        "elapsed_ns": elapsed * 10**9,
+                        "passed": 1,
+                        "ignored": 0,
+                        "failed": 0,
+                        "python_tests": 0,
+                        "stdout": "003.out",
+                        "target_seconds": [["github_refresh", seconds]],
+                    }
+                )
+            )
+        (self.dir / "results.jsonl").write_text(
+            "".join(json.dumps(x) + "\n" for x in rows)
+        )
+
+        def report():
+            return collect([self.root], self.rev, self.tree, self.base, clocks=True)
+
+        data, manifest = report()
+        text, _ = render(data, manifest, clocks=True)
+        self.assertIn("20.10×", text)
+        self.assertIn("36.00×", text)
+        next(x for x in manifest["attempts"] if x["case"] == fast)["tests"][0][
+            "seconds"
+        ] = 0
+        render(data, manifest, clocks=True)
+        self.assertIsNone(manifest["clock_results"][1]["ratio"])
+        manifest["attempts"].pop()
+        with self.assertRaisesRegex(CheckFailed, "必須同時提供"):
+            render(data, manifest, clocks=True)
+        (folder / "003.out").write_text("test other ... ok\n")
+        with self.assertRaisesRegex(CheckFailed, "測試內容不符"):
+            render(*report(), clocks=True)
+        (folder / "003.out").write_text("")
+        with self.assertRaisesRegex(CheckFailed, "通過數不符"):
+            report()
+
+    def test_rc_clock_uses_command_time_and_checks_counts(self):
+        _, manifest = self.read()
+        wall, fast = manifest["attempts"]
+        wall["case"], fast["case"] = "test-regressions-rc-wall", "test-regressions-rc"
+        for attempt in (wall, fast):
+            attempt.update(
+                passed=True,
+                tests=[
+                    {
+                        "passed": 0,
+                        "ignored": 0,
+                        "python": 79,
+                        "ns": 10**9,
+                        "step": "run",
+                        "longest": "",
+                    }
+                ],
+            )
+        render({}, manifest, clocks=True)
+        self.assertEqual([t["scope"] for t in manifest["clock_results"]], ["命令"])
+        fast["tests"][0]["python"] -= 1
+        with self.assertRaisesRegex(CheckFailed, "測試內容不符"):
+            render({}, manifest, clocks=True)
+
     def test_rejects_dirty_checkout_even_if_commit_matches(self):
         path = self.folder / "metrics.json"
         payload = json.loads(path.read_text())

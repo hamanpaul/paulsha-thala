@@ -36,6 +36,7 @@ OPTIONS = {
     "code": SMALL,
     "domain": (
         'profile.release.package.thala-domain.opt-level="z"',
+        'profile.release.package.thala-git.opt-level="s"',
         'profile.release.package.clap_builder.opt-level="s"',
     ),
     "tools": tuple(

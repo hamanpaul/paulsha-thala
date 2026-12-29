@@ -467,7 +467,7 @@ where
         #[cfg(feature = "test-support")]
         if let ForgeRefreshVerdict::Deferred { until_unix } = verdict {
             // 回報實際核對的時刻與資料庫期限，讓測試等到這一輪判斷完成。
-            if let Some(clock) = test_forge_clock() {
+            if let Some(clock) = TEST_FORGE_CLOCK.get() {
                 fs::write(
                     clock.with_extension("deferred"),
                     format!("{request_now} {until_unix}"),
@@ -963,13 +963,19 @@ fn store_error(error: impl std::fmt::Display) -> io::Error {
 }
 
 #[cfg(feature = "test-support")]
-fn test_forge_clock() -> Option<PathBuf> {
-    std::env::var_os("THALA_TEST_FORGE_CLOCK").map(PathBuf::from)
+static TEST_FORGE_CLOCK: OnceLock<PathBuf> = OnceLock::new();
+
+/// 由測試 daemon 在啟動 worker 前設定一次，僅影響這個程序的 GitHub 時間。
+#[cfg(feature = "test-support")]
+pub fn set_test_forge_clock(path: PathBuf) {
+    TEST_FORGE_CLOCK
+        .set(path)
+        .expect("GitHub 測試時鐘只能設定一次");
 }
 
 fn unix_now() -> u64 {
     #[cfg(feature = "test-support")]
-    if let Some(clock) = test_forge_clock() {
+    if let Some(clock) = TEST_FORGE_CLOCK.get() {
         return fs::read_to_string(clock)
             .expect("讀取測試用的 GitHub 時鐘")
             .parse()

@@ -204,6 +204,15 @@ class ExtendedTests(unittest.TestCase):
         )
         self.assertEqual(sum(rounds * 2 for _, _, rounds in TRANSACTIONS), 82)
 
+    def test_reader_comparisons_cover_the_last_slot_and_eviction(self):
+        from thala_testpilot.transactions import READER_COUNTS
+
+        self.assertEqual(
+            {key for key, _, _ in READER_COUNTS},
+            {"readers-1", "readers-2", "readers-4", "readers-5"},
+        )
+        self.assertEqual(sum(rounds * 2 for _, _, rounds in READER_COUNTS), 32)
+
     def test_private_function_requires_unique_top_level_definition(self):
         from thala_testpilot.domain import functions
         from thala_testpilot.process import CheckFailed

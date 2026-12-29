@@ -22,11 +22,12 @@ pub(crate) struct RuntimeSnapshotFacts {
     discoveries: Option<(RangeInclusive<u64>, Discoveries)>,
 }
 
-// 對外的讀取函式只借用 &Connection。Box 固定位址，弱參照在連線被交換或關閉
-// 時失效。每個執行緒只記住最近登記的連線，其他連線照常逐筆核對。
+// Box 固定位址。弱參照在連線被交換或關閉時失效。短暫開啟另一條連線
+// 不會取消前一條的登記。執行緒只留四個位置，超出時仍可逐筆讀取。
+type Reader = (*const Connection, Weak<Mutex<RuntimeSnapshotFacts>>);
 thread_local! {
-    static READER: RefCell<(*const Connection, Weak<Mutex<RuntimeSnapshotFacts>>)> =
-        const { RefCell::new((std::ptr::null(), Weak::new())) };
+    static READERS: RefCell<[Reader; 4]> =
+        const { RefCell::new([const { (std::ptr::null(), Weak::new()) }; 4]) };
 }
 
 pub(crate) fn register_reader(connection: &Connection) -> Arc<Mutex<RuntimeSnapshotFacts>> {
@@ -42,19 +43,26 @@ pub(crate) fn register_reader(connection: &Connection) -> Arc<Mutex<RuntimeSnaps
         }));
     }
     let reader = Arc::new(Mutex::new(facts));
-    let _ = READER.try_with(|slot| slot.replace((connection, Arc::downgrade(&reader))));
+    let _ = READERS.try_with(|slots| {
+        let mut slots = slots.borrow_mut();
+        let last = slots
+            .iter()
+            .position(|(_, owner)| owner.strong_count() == 0)
+            .unwrap_or(slots.len() - 1);
+        slots[..=last].rotate_right(1);
+        slots[0] = (connection, Arc::downgrade(&reader));
+    });
     reader
 }
 
 fn reader(connection: &Connection) -> Option<Arc<Mutex<RuntimeSnapshotFacts>>> {
-    let reader = READER
-        .try_with(|slot| {
-            let (address, owner) = &*slot.borrow();
-            if std::ptr::eq(connection, *address) {
-                owner.upgrade()
-            } else {
-                None
-            }
+    let reader = READERS
+        .try_with(|slots| {
+            let slots = slots.borrow();
+            let (_, owner) = slots
+                .iter()
+                .find(|(address, _)| std::ptr::eq(connection, *address))?;
+            owner.upgrade()
         })
         .ok()??;
 

@@ -68,29 +68,48 @@ TRANSACTIONS = (
 )
 
 
-def transactions(run: Run) -> dict:
+READER_COUNTS = (
+    ("readers-1", 6, 3),
+    ("readers-2", 6, 5),
+    ("readers-4", 6, 5),
+    ("readers-5", 6, 3),
+)
+
+
+def transactions(run: Run, group: str = "transactions") -> dict:
+    check(group in ("transactions", "readers"), "未知的讀取模式")
+    modes = READER_COUNTS if group == "readers" else TRANSACTIONS
     before, rev = baseline(run)
     source = run.work / "entry.db"
     create_snapshots(run, compile_probe(run, "snapshots"), source, "30000")
     variants = build_pair(run, before, "transactions")
     rows = []
-    for mode, count, rounds in TRANSACTIONS:
+    for mode, count, rounds in modes:
         expected = None
         for trial in range(rounds):
             for label, ctx, tool in variants[::-1] if trial % 2 else variants:
                 with tempfile.TemporaryDirectory(dir=run.work) as d:
                     db = Path(d) / "copy.db"
                     shutil.copyfile(source, db)
-                    sample = ctx.run(tool, db, str(count), mode)
-                    first, ns, n, h, q = map(int, sample.text().split())
+                    args = ["default"] if group == "readers" else []
+                    sample = ctx.run(tool, db, str(count), mode, *args)
+                    values = list(map(int, sample.text().split()))
+                    details = {"schema": schema(db, mode, count)}
+                    if group == "readers":
+                        check(sample.stderr.stat().st_size > 0, "缺少 facts 和觀測")
+                        details["sha256"] = digest(sample.stderr)
+                    if expected is None:
+                        expected = details
+                    check(details == expected, "同組資料庫結構或讀取內容不同")
+                    cpu = {}
+                    if group == "readers":
+                        cpu["cpu_ns"] = values.pop(0)
+                        check(cpu["cpu_ns"] > 0, "缺少程序 CPU 計時")
+                    first, ns, n, h, q = values
                     check(
                         (n, h, q) == (count, 1, 1) and min(first, ns) > 0,
                         "重讀次數或 snapshot 筆數不符",
                     )
-                    current = schema(db, mode, count)
-                    if expected is None:
-                        expected = current
-                    check(current == expected, "同組交易的資料庫結構不同")
                     rows.append(
                         {
                             "workload": mode,
@@ -99,7 +118,8 @@ def transactions(run: Run) -> dict:
                             "iterations": n,
                             "first_ns": first,
                             "ns": ns,
-                            "schema": current,
+                            **details,
+                            **cpu,
                             **sample.metrics(),
                         }
                     )

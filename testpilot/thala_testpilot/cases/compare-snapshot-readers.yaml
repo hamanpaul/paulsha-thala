@@ -1,0 +1,16 @@
+id: compare-snapshot-readers
+name: 核對一至五條連線的 snapshot 重讀、內容和結構
+tools:
+- cargo
+- rustc
+steps:
+- id: run
+  command:
+  - transactions
+  - readers
+  timeout: 7200
+pass_criteria:
+- step: run
+  equals:
+    workloads: 4
+    samples: 32

@@ -1,0 +1,27 @@
+id: test-cleanup-flow
+name: 從真實 claim 關閉到工作目錄清理，核對 gate 首次通過與 evidence
+tools:
+- cargo
+steps:
+- id: run
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --test
+  - worktree
+  - --
+  - s17f_6_cleanup_zero_after_real_claim_close
+  - --exact
+  timeout: 1800
+pass_criteria:
+- step: run
+  equals:
+    exit_code: 0
+    passed: 1
+    ignored: 0
+    failed: 0

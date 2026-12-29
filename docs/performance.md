@@ -58,6 +58,8 @@ Linux 的 daemon 測試建立暫存 repo 時，若 Git 初始化的設定檔只�
 
 比對 JSON 和 SQLite 兩條路徑的記憶體測試，以及 store 共用的 `seeded`、`seeded_m3`、`seeded_m3_with_planner`，會複製已完成 migration 的空白 main。每個案例都會在自己的連線執行種子 SQL 或建立指定的 claim 和 budget。直接驗證 migration 的測試仍從空白資料庫開始。範本與各案例都經過同一個開啟流程，連線設定、TEMP 稽核觸發器及後續寫入彼此獨立。同一程序內，各執行緒依序完成空白副本與 TEMP 觸發器的初始化，取回連線後即可平行執行。若鎖中毒或複製失敗，該案例仍執行完整 migration。TestPilot 的 `test-store` 執行完整 store 測試，`test-fixture-main` 核對併發初始化、稽核及兩條路徑，`compare-fixture-threads` 交錯比較兩版的開啟成本與重做 migration 的次數。
 
+`test-cleanup-flow` 只選取完整的 `s17f_6_cleanup_zero_after_real_claim_close`，讓 daemon 與 Core 執行建置、審查、gate 和工作目錄清理。仍須在第一次執行單元測試 gate 時留下已採納的通過證據。可使用 TestPilot 的 `--repeat` 逐輪保存結果。
+
 `test-harvest-recovery` 執行 K6 兩個收取中斷案例。重啟 daemon 後，Core 仍須完成收取並寫入唯一的結果。若 daemon 先於測試讀回結果就要清理，會在記錄 Deleted 前暫停。測試讀到暫停標記時要求 terminal 已收取，工作目錄及 Git 登記仍存在。原有的 claim 結案與清理檢查照常執行。
 
 F-CT7 啟動時，daemon 可能早於 Core 回報就緒。測試等候首次發布 `core-runtime.json`，逾時或內容損壞仍會失敗。已觀測到 PID 的 F-C8C2 不等待替代程序。

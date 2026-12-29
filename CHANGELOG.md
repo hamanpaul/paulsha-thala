@@ -9,6 +9,7 @@
 ### Changed
 
 - 比對 snapshot 摘要時直接核對 64 個 ASCII 位元組，保留顯示與 JSON 編碼的字串檢查。
+- 部分 daemon 的 GitHub、容器、操作紀錄與試營運準備測試共用空白資料庫範本，新增 TestPilot 的獨立驗證。
 - 組裝 facts、runtime 觀測及寫入交易的部分測試重用同版空白資料庫範本，各次獨立建立連線和稽核觸發器。
 - 新增 TestPilot 案例，在其他建置參數固定時分別比較 rusqlite 與 serde_json 對執行檔大小及外連判定的影響。
 - 新增完整 GitHub 更新的 TestPilot 案例，分開核對 403、429 與無效回應的監控基準及延遲。

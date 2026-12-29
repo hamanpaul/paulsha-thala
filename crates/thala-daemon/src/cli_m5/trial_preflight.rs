@@ -1943,7 +1943,7 @@ mod tests {
     fn judgment_status_checks_cutoff_refusal_and_corrupt_later_rows() {
         use thala_store::write::{record_judgment_provider_call, record_judgment_proxy_event};
         use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
-        let db = thala_store::connection::open_in_memory().unwrap();
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
         let facts = ClaimFactsBuilder::development_m3().build();
         write_claim_facts_fixture(&db, &facts).unwrap();
         assert!(!current_judgment_answer(&db, NOW).unwrap());
@@ -1977,7 +1977,7 @@ mod tests {
     #[test]
     fn preflight_sampler_keeps_time_boundaries_and_latest_bypass() {
         use thala_domain::trial::DOCKER_PROBE_TCP_STATE;
-        let db = thala_store::connection::open_in_memory().unwrap();
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
         let sample = |time, uid, state: &str| EgressSampleRecord {
             job: None,
             proto: "tcp".into(),
@@ -2024,7 +2024,7 @@ mod tests {
     #[test]
     fn preflight_proxy_events_validate_all_rows_and_keep_latest_refusal() {
         use thala_store::write::record_judgment_proxy_event;
-        let db = thala_store::connection::open_in_memory().unwrap();
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
         let event = record_judgment_proxy_event(&db, &proxy_event("", false, NOW - 900)).unwrap();
         let calls = [answer_call(Some(&event.event_id), NOW)];
         record_judgment_proxy_event(&db, &proxy_event("", false, NOW)).unwrap();

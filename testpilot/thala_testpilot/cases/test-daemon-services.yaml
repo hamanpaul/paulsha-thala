@@ -1,0 +1,28 @@
+id: test-daemon-services
+name: GitHub、容器、操作紀錄與試營運準備的資料庫測試
+tools:
+- cargo
+steps:
+- id: unit
+  command:
+  - cargo
+  - test
+  - --locked
+  - -p
+  - thala-daemon
+  - --features
+  - test-support
+  - --lib
+  - --
+  - 'github::tests::'
+  - 'container::tests::'
+  - 'cli_m5::ops::'
+  - 'cli_m5::trial_preflight::'
+  timeout: 3600
+pass_criteria:
+- step: unit
+  equals:
+    exit_code: 0
+    failed: 0
+  at_least:
+    passed: 86

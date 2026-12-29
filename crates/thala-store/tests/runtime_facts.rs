@@ -1444,6 +1444,60 @@ fn verified_runtime_reads_follow_the_transaction_and_recheck_corruption() {
 }
 
 #[test]
+fn verified_readers_keep_each_transaction_and_authorizer_separate() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use thala_store::connection::{open_path, open_read_only};
+    use thala_store::facts::load_runtime_agent_observations;
+    use thala_store::write::insert_snapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let writer = open_path(&path).unwrap();
+    let add = |at| {
+        let quota = Snapshot::new(SnapshotKind::Quota, Seq(at), quota_body(at)).unwrap();
+        insert_snapshot(&writer, &quota).unwrap();
+    };
+    let observed =
+        |c: &rusqlite::Connection| load_runtime_agent_observations(c).unwrap().1[0].observed_unix;
+
+    add(700);
+    let first = open_read_only(&path).unwrap();
+    let tx = first.unchecked_transaction().unwrap();
+    assert_eq!(observed(&tx), Some(700));
+    let second = open_read_only(&path).unwrap();
+    let third = open_read_only(&path).unwrap();
+    let fourth = open_read_only(&path).unwrap();
+    for _ in 0..2 {
+        for reader in [&second, &third, &fourth] {
+            assert_eq!(observed(reader), Some(700));
+        }
+    }
+    add(800);
+    assert_eq!(observed(&tx), Some(700));
+    assert_eq!(observed(&second), Some(800));
+    second.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read {
+            table_name: "snapshots",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    assert!(load_runtime_agent_observations(&second).is_err());
+    assert_eq!(observed(&third), Some(800));
+    drop(third);
+    // 重用已釋放的位置，再開啟超過登記數量的連線。舊交易仍可讀先前的 snapshot。
+    let fifth = open_read_only(&path).unwrap();
+    let sixth = open_read_only(&path).unwrap();
+    assert_eq!(observed(&tx), Some(700));
+    assert!(load_runtime_agent_observations(&second).is_err());
+    second.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    tx.rollback().unwrap();
+    for reader in [&first, &second, &fourth, &fifth, &sixth] {
+        assert_eq!(observed(reader), Some(800));
+    }
+}
+
+#[test]
 fn verified_discovery_keeps_raw_and_time_dependent_results_separate() {
     use thala_store::connection::{open_path, open_read_only};
     use thala_store::facts::load_runtime_agent_observations;

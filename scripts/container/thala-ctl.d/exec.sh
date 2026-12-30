@@ -106,7 +106,7 @@ thala_ctl_direct_sync_target() {
     case "$arg" in
       --) break ;;
       --config|--config=*) thala_ctl_usage "sync-target 使用 THALA_DIRECT_CONFIG，不接受 --config" ;;
-      --help|-h) thala_ctl_ok "sync-target [--repo ID] [--branch BRANCH] [--timeout SECS] [來源]，來源可用本機路徑、bundle、URL 或既有 remote，預設為 origin，只允許快轉"; return ;;
+      --help|-h) thala_ctl_ok "sync-target [--repo ID] [--branch BRANCH] [--timeout SECS] [來源]，來源可用本機路徑、bundle、URL 或既有 remote，預設為 origin，只允許快轉。--timeout 預設 600 秒，0 表示只試一次，服務運作中很容易撞上短暫的共享鎖"; return ;;
     esac
   done
   (umask 0022; thala_ctl_exec_mapped sync-target "$@")

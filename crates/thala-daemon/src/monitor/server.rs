@@ -7,12 +7,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension};
+use thala_domain::closure::Closure;
 use thala_domain::ids::ClaimId;
 use thala_domain::job::{JobIsolation, JobRef, JobState, RuntimeRecord};
 use thala_domain::projection::{
-    ClaimStatusView, DoctorEntry, DoctorKind, InspectTarget, InspectView, MonitorCursor,
-    MonitorError, MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
-    RuntimeStatusView, StatusView, TickStatsView,
+    ClaimStatusView, DerivedViewRecord, DoctorEntry, DoctorKind, InspectTarget, InspectView,
+    MonitorCursor, MonitorError, MonitorProtocolVersion, MonitorQuery, MonitorReply,
+    MonitorRequest, RuntimeStatusView, StatusView, TickStatsView, WorkflowProgress,
 };
 use thala_store::facts;
 
@@ -921,7 +922,7 @@ fn read_query(
             status_after_watermark(connection, claim.as_ref(), after_watermark, limit)
         }
         MonitorQuery::Inspect { claim, target } => inspect(connection, claim, target),
-        MonitorQuery::NextStep { claim } => match load_view(connection, claim) {
+        MonitorQuery::NextStep { claim } => match load_progress_view(connection, claim) {
             Ok(Some(view)) => MonitorReply::NextStep(view),
             Ok(None) => MonitorReply::Error(MonitorError::NotFound),
             Err(error) => view_error(claim, error),
@@ -946,7 +947,7 @@ fn read_query(
             }
             MonitorReply::DecisionQueue(questions)
         }
-        MonitorQuery::WorkflowProgress { claim } => match load_view(connection, claim) {
+        MonitorQuery::WorkflowProgress { claim } => match load_progress_view(connection, claim) {
             Ok(Some(view)) => MonitorReply::WorkflowProgress(view.progress),
             Ok(None) => MonitorReply::Error(MonitorError::NotFound),
             Err(error) => view_error(claim, error),
@@ -1042,25 +1043,15 @@ fn status_after_watermark(
     })
 }
 
-fn claim_status(
+fn claim_closure(
     connection: &Connection,
-    mut view: thala_domain::projection::DerivedViewRecord,
-    current_seq: u64,
-) -> Result<ClaimStatusView, thala_store::connection::StoreError> {
-    let mut running_jobs = Vec::new();
-    let mut pending_launch = Vec::new();
-    facts::visit_jobs(connection, &view.claim, &mut |job| match job.state {
-        JobState::Launched(_) => running_jobs.push(job.r#ref),
-        JobState::Ready if job.current => pending_launch.push(job.r#ref),
-        _ => {}
-    })?;
-    let launch_refusals = facts::load_launch_refusals(connection, &view.claim)?;
-    let lane = facts::load_claim_lane(connection, &view.claim)?;
+    claim: &ClaimId,
+) -> Result<(Option<Closure>, Option<u64>), thala_store::connection::StoreError> {
     let (kind, payload, closure_unix): (Option<String>, Option<String>, Option<u64>) = connection
         .prepare_cached(
             "SELECT closure_kind, closure_json, closure_unix FROM claims WHERE claim_id = ?1",
         )?
-        .query_row([view.claim.as_ref()], |row| {
+        .query_row([claim.as_ref()], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .optional()?
@@ -1080,12 +1071,30 @@ fn claim_status(
             ))
         }
     };
+    let closure_unix = closure.as_ref().and(closure_unix);
+    Ok((closure, closure_unix))
+}
+
+fn claim_status(
+    connection: &Connection,
+    mut view: DerivedViewRecord,
+    current_seq: u64,
+) -> Result<ClaimStatusView, thala_store::connection::StoreError> {
+    let mut running_jobs = Vec::new();
+    let mut pending_launch = Vec::new();
+    facts::visit_jobs(connection, &view.claim, &mut |job| match job.state {
+        JobState::Launched(_) => running_jobs.push(job.r#ref),
+        JobState::Ready if job.current => pending_launch.push(job.r#ref),
+        _ => {}
+    })?;
+    let launch_refusals = facts::load_launch_refusals(connection, &view.claim)?;
+    let lane = facts::load_claim_lane(connection, &view.claim)?;
+    let (closure, closure_unix) = claim_closure(connection, &view.claim)?;
     // 取消與退回可直接在 store 結案，這份 snapshot 的結案紀錄優先於舊投影。
-    if matches!(closure, Some(thala_domain::closure::Closure::Reject { .. })) {
+    if matches!(closure, Some(Closure::Reject { .. })) {
         view.closed = true;
         view.rendered = Default::default();
     }
-    let closure_unix = closure.as_ref().and(closure_unix);
     Ok(ClaimStatusView {
         claim: view.claim,
         closed: view.closed,
@@ -1395,9 +1404,26 @@ fn select_view_claims<P: rusqlite::Params>(
 fn load_view(
     connection: &Connection,
     claim: &ClaimId,
-) -> Result<Option<thala_domain::projection::DerivedViewRecord>, thala_store::connection::StoreError>
-{
+) -> Result<Option<DerivedViewRecord>, thala_store::connection::StoreError> {
     facts::load_derived_view(connection, claim)
+}
+
+fn load_progress_view(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Option<DerivedViewRecord>, thala_store::connection::StoreError> {
+    let Some(mut view) = load_view(connection, claim)? else {
+        return Ok(None);
+    };
+    // 舊版 Core 可能少算已合併的 gate。只依同一份 snapshot 的 Done 校正回覆，不改寫舊投影。
+    if let WorkflowProgress::Criteria { satisfied, total } = &mut view.progress {
+        if *satisfied < *total
+            && matches!(claim_closure(connection, claim)?.0, Some(Closure::Done(_)))
+        {
+            *satisfied = *total;
+        }
+    }
+    Ok(Some(view))
 }
 
 fn is_corrupt_view(error: &thala_store::connection::StoreError) -> bool {
@@ -1973,6 +1999,27 @@ mod tests {
         }
     }
 
+    fn assert_progress(db: &rusqlite::Connection, claim: &ClaimId, expected: &WorkflowProgress) {
+        let MonitorReply::NextStep(view) = super::query_in_snapshot(
+            db,
+            &MonitorQuery::NextStep {
+                claim: claim.clone(),
+            },
+        ) else {
+            panic!("無法讀取下一步");
+        };
+        assert_eq!(&view.progress, expected);
+        assert_eq!(
+            super::query_in_snapshot(
+                db,
+                &MonitorQuery::WorkflowProgress {
+                    claim: claim.clone()
+                }
+            ),
+            MonitorReply::WorkflowProgress(expected.clone())
+        );
+    }
+
     #[test]
     fn status_shows_cancelled_claim_without_the_old_next_step() {
         let (_root, db, claim, view) = fixture();
@@ -2001,19 +2048,53 @@ mod tests {
             assert!(item.rendered.waiting_conditions.is_none());
             assert!(item.rendered.projection_errors.is_none());
         }
+        assert_progress(&db, &claim, &view.progress);
         // status 只讀取結案紀錄，不回寫既有投影。
         assert_eq!(super::load_view(&db, &claim).unwrap(), Some(view));
+    }
+
+    fn done_closure() -> thala_domain::closure::Closure {
+        thala_domain::closure::Closure::Done(thala_domain::closure::DoneRecord {
+            ship_candidate: ShipCandidateId::from("ship"),
+            merge_operation: thala_domain::ids::OperationId::from("merge"),
+            merge_commit: thala_domain::ids::CommitId::from("commit"),
+            closing_operations: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn progress_uses_done_from_the_same_snapshot_without_rewriting_old_views() {
+        let (root, db, claim, mut view) = fixture();
+        view.progress = WorkflowProgress::Criteria {
+            satisfied: 1,
+            total: 2,
+        };
+        persist_derived_view(&db, &view).unwrap();
+        let reader = open_read_only(&root.path().join("state.sqlite")).unwrap();
+        let snapshot = reader.unchecked_transaction().unwrap();
+        assert_progress(&snapshot, &claim, &view.progress);
+        thala_store::write::close_claim(&db, &claim, &done_closure(), 1_800_000_001, 0).unwrap();
+        // 模擬舊版 Core 結案後留下的 1/2，原 snapshot 仍只看得到結案前的紀錄。
+        view.closed = true;
+        view.rendered = NextStepView::default();
+        persist_derived_view(&db, &view).unwrap();
+        assert_progress(&snapshot, &claim, &view.progress);
+        snapshot.commit().unwrap();
+        let complete = WorkflowProgress::Criteria {
+            satisfied: 2,
+            total: 2,
+        };
+        assert_progress(&reader, &claim, &complete);
+        assert_eq!(
+            thala_store::facts::load_derived_view(&reader, &claim).unwrap(),
+            Some(view)
+        );
     }
 
     #[test]
     fn status_preserves_done_closure_and_terminal_view() {
         let (_root, db, claim, mut view) = fixture();
-        let done = thala_domain::closure::Closure::Done(thala_domain::closure::DoneRecord {
-            ship_candidate: ShipCandidateId::from("ship"),
-            merge_operation: thala_domain::ids::OperationId::from("merge"),
-            merge_commit: thala_domain::ids::CommitId::from("commit"),
-            closing_operations: Vec::new(),
-        });
+        let done = done_closure();
         db.execute(
             "UPDATE claims SET closure_kind = 'done', closure_json = ?1,
              closure_seq = 1, closure_unix = 1800000001 WHERE claim_id = ?2",

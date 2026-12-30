@@ -483,6 +483,70 @@ fn closeout_facts_only_path_agrees_with_git_path() {
     )));
 }
 
+#[test]
+fn done_progress_keeps_integration_and_review_after_target_advances() {
+    use thala_domain::projection::{
+        workflow_progress, workflow_progress_with_trace, WorkflowProgress,
+    };
+
+    // 只保留獨立審查與整合 gate，兩者的 evidence 分別綁定 candidate 和 ship candidate。
+    let (mut facts, mut git, target, source) = ready_facts_with_sim_git("progress");
+    let unit = AcceptanceCriterionId::from("AC-1");
+    facts
+        .spec
+        .acceptance_criteria
+        .retain(|criterion| criterion.id != unit);
+    for binding in &mut facts.workflow.bindings {
+        binding.satisfies.retain(|id| id != &unit);
+    }
+    facts.claim.workflow = facts.workflow.identity();
+    let plan = facts.plan.as_mut().unwrap();
+    plan.workflow = facts.claim.workflow.clone();
+    plan.acceptance_mapping.remove(&unit);
+    facts.evidence.retain(|item| !item.criteria.contains(&unit));
+    for item in &mut facts.evidence {
+        if let Some(digest) = item.required_surfaces.get_mut(&Surface::Spec) {
+            *digest = facts.spec.content_digest();
+        }
+    }
+    let Derivation::Continue(before_gate) = derive(&facts, &git) else {
+        panic!("整合 gate 尚未通過");
+    };
+    let partial = WorkflowProgress::Criteria {
+        satisfied: 1,
+        total: 2,
+    };
+    assert_eq!(
+        workflow_progress_with_trace(&facts.workflow, &facts, &before_gate.trace),
+        partial
+    );
+    let mut rejected = facts.clone();
+    rejected.claim.closure = Some(Closure::Reject {
+        reason: thala_domain::ids::NonEmptyString::new("退回").unwrap(),
+        decided_by: DecisionId::from("reject"),
+    });
+    assert_eq!(workflow_progress(&rejected.workflow, &rejected), partial);
+
+    add_ready_ship(&mut facts, &git, &target, &source);
+    let complete = WorkflowProgress::Criteria {
+        satisfied: 2,
+        total: 2,
+    };
+    assert_eq!(workflow_progress(&facts.workflow, &facts), complete);
+    run_merge(&mut facts, &mut git, &target, &source, "merge-progress");
+    facts.merge_queue.current_tip = git.tip(&facts.claim.repo, &facts.claim.target_branch);
+    assert_ne!(facts.merge_queue.current_tip, target);
+    let Derivation::Close(closure @ Closure::Done(_)) = derive(&facts, &git) else {
+        panic!("合併後應能正常結案");
+    };
+    facts.claim.closure = Some(closure);
+    assert_eq!(workflow_progress(&facts.workflow, &facts), complete);
+    assert_eq!(
+        workflow_progress_with_trace(&facts.workflow, &facts, &before_gate.trace),
+        complete
+    );
+}
+
 /// facts-only 的終局投影（workflow_progress，不帶 git）：合併收據已記錄後，新 ship-required gate
 /// 與已釘選 gate 的新 revision 都不得讓驗收顯示變少；合併前則維持原行為。
 #[test]

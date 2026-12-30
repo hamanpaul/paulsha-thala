@@ -16,7 +16,7 @@ pub(super) struct SyncTargetArgs {
         long,
         default_value_t = 600,
         value_name = "SECS",
-        help = "等待該 repo 排空的秒數，0 表示只檢查一次"
+        help = "等候該 repo 鎖定與排空的秒數，0 表示只試一次，服務運作中很容易撞上短暫的共享鎖"
     )]
     timeout: u64,
     #[arg(
@@ -107,6 +107,15 @@ mod linux {
         // 舊設定可沒有 repo_id，其所有 claim 共用此 checkout。
         let filter = (!config.repos.is_empty()).then_some(id);
         drain(&db, filter, timeout.saturating_sub(start.elapsed()))?;
+        // 在建立同步標記或呼叫 Git 之前只讀取權限。上次中斷留下的標記也要保留。
+        let violations = crate::layout::sync_object_violations(&dir, owner)
+            .map_err(io_at("同步前核對物件庫權限"))?;
+        if !violations.is_empty() {
+            return Err(CliError::ConfigRejected(format!(
+                "同步前物件庫檢查未通過，尚未抓取物件或變更分支。請先核對並修正下列項目。\n{}",
+                violations.join("\n")
+            )));
+        }
         let git = GitCli::open(&scoped.repo_dir).map_err(io_at("開啟 repo"))?;
         let branch = git
             .sync_target_branch(args.branch.as_deref().or(target))

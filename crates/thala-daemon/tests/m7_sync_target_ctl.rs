@@ -15,8 +15,11 @@ fn sync_target_uses_only_the_direct_instance() {
     let f = Fixture::new();
     let help = f.run(&["sync-target", "--help"]);
     assert!(help.status.success());
+    let usage = String::from_utf8_lossy(&help.stdout);
+    assert!(usage.contains("sync-target [--repo ID] [--branch BRANCH]"));
     assert!(
-        String::from_utf8_lossy(&help.stdout).contains("sync-target [--repo ID] [--branch BRANCH]")
+        usage.contains("0 表示只試一次") && usage.contains("共享鎖"),
+        "{usage}"
     );
     for args in [
         &["sync-target", "--config", "other.json", "upstream"][..],

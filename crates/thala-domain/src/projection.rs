@@ -3,6 +3,7 @@
 use crate::agent::DiscoveryRecord;
 use crate::authorization::{AgentModel, Authorization, IndependenceRequirement};
 use crate::budget::Budget;
+use crate::closure::Closure;
 use crate::digest::Digest;
 use crate::evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict};
 use crate::facts::ClaimFacts;
@@ -225,6 +226,14 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
             }
         }
         WorkflowKind::SatisfyUntilDone => {
+            let total = facts.spec.acceptance_criteria.len();
+            // Done 已核對全部驗收標準。合併後 tip 前進，純投影無法再由當前 tip 找回原 ship candidate。
+            if matches!(facts.claim.closure, Some(Closure::Done(_))) {
+                return WorkflowProgress::Criteria {
+                    satisfied: total,
+                    total,
+                };
+            }
             let evaluations = next_step::evaluate_criteria_for_progress(facts);
             let satisfied = evaluations
                 .iter()
@@ -232,7 +241,6 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
                     matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. })
                 })
                 .count();
-            let total = facts.spec.acceptance_criteria.len();
             WorkflowProgress::Criteria { satisfied, total }
         }
         WorkflowKind::CompareTournament => {
@@ -255,7 +263,9 @@ pub fn workflow_progress_with_trace(
     facts: &ClaimFacts,
     trace: &next_step::DerivationTrace,
 ) -> WorkflowProgress {
-    if workflow.kind == WorkflowKind::SatisfyUntilDone {
+    if workflow.kind == WorkflowKind::SatisfyUntilDone
+        && !matches!(facts.claim.closure, Some(Closure::Done(_)))
+    {
         let satisfied = trace
             .criteria
             .iter()

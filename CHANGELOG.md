@@ -12,6 +12,8 @@
 
 ### Fixed
 
+- 修正已完成的 claim 在合併後少算整合 gate 的問題。`next-step` 與 monitor 的驗收進度依結案紀錄顯示，既有紀錄也適用。
+- `sync-target` 會在抓取前列出物件庫權限異常的路徑與建議權限，避免先快轉才因既有權限問題暫停 repo。保留同步後的檢查。
 - 修正 Windows 備份 SQLite 資料庫時以唯讀檔案同步而遭拒絕存取的問題。還原既有資料庫仍需能驗證維護鎖身分的平台。
 - 同時設定多個 pi profile 時，Core 依模型所屬 profile 的餘額判斷能否派工。即使其他 profile 仍有餘額，也不會保留預算不足的 job。
 - 同 UID 直接部署沒有獨立的 forge UID 時，`doctor` 顯示「forge 查詢不適用」，`health` 和 `status --runtime` 略過 forge 刷新，其他刷新仍照常檢查。

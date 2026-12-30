@@ -173,7 +173,7 @@ PY
 }
 ```
 
-原 repo 省略 `target_branch` 可讓 claim 照原本的分支提交。beta 明定只接受 `main`。識別可以是單段或 `owner/name`，各段限 ASCII 英數、底線、連字號與點，不可以點結尾或使用 `.git`。識別和目錄各自都不能重複、僅大小寫不同或互相包含。不可經過符號連結、使用 `..`、共用 Git 物件庫，或與 worktree／隔離目錄重疊。新 repo 使用獨立目錄，首次種入前須不存在或為空。
+原 repo 省略 `target_branch` 可讓 claim 照原本的分支提交。beta 明定只接受 `main`。識別可以是單段或 `owner/name`，各段限 ASCII 英數、底線、連字號與點，不可以點結尾或使用 `.git`。識別和目錄各自都不能重複、僅大小寫不同或互相包含。不可經過符號連結、使用 `..`、共用 Git 物件庫，或與受管資料重疊。checkout 及其父子目錄都要避開 SQLite、state、runtime、release、憑證快取、worktree 和隔離目錄等受管路徑。新 repo 使用獨立目錄，首次種入前須不存在或為空。
 
 若原本設定了 `forge`，完整保留在原 repo 下。另一筆有需要時另設其 `repo_slug` 與存取設定。Linux 上的 [實際 forge 呼叫](../crates/thala-daemon/src/github.rs) 仍要求獨立的 `forge_uid`，同 UID 產生器預設不提供。這份流程可驗證本機 Git，不能據此判定已能操作遠端。不要以部署帳號填補獨立 UID。
 
@@ -219,6 +219,8 @@ git -C "$beta" show refs/heads/main:.thala/gates/integration.json
 "$ctl" preflight
 ```
 
+核對兩個 checkout 的擁有者。若舊版種入的根目錄權限為 `0755`，確認它由部署帳號擁有後收緊為 `0700`。不要遞迴更改專案檔案的權限。
+
 第一次種入應顯示 `CLONED`。必須重試時可加 `--if-same`，僅在目的 HEAD 和來源相同時回報 `SAME`。它不會更新分支或核對所有檔案，仍要比對 refs。缺少識別、識別未登記、來源缺 HEAD 或目的 HEAD 不同時，先停下查明，不可刪除原 checkout。
 
 ## 5. 檢查後恢復原有服務狀態
@@ -237,6 +239,8 @@ git -C "$beta" show refs/heads/main:.thala/gates/integration.json
 確認 volume key 不變，歷史 claim 仍屬原 repo。`doctor` 的 `repos` 應各有一筆，沒有 `error`。有錯時查看 `entries` 的 repo、claim 和說明。`status --runtime` 的並行數量按 repo 顯示，閒置時可為 0。決策佇列可以是空的。清單模式的預設 JSON 每項含 `repo`、`claim`、`question`，舊單 repo 格式仍為 `[claim, question]`。
 
 只有在原本已開放派工、確認本次持有 Drain 且已獲准恢復時，將 `seq` 設為步驟 3 記錄的 `opened_seq`，執行 `"$ctl" exec drain --reopen --expect-seq "$seq"`，再執行 `"$ctl" health`。保留原本的停工、停止送件或其他閘門。Drain 尚開啟時 health 可能顯示降級。
+
+啟用 forge 定期刷新時，`health` 會按每個 repo 的週期檢查。某個 repo 刷新逾期超過三個週期，其他 repo 的成功紀錄不會清除這項降級。請檢查該 repo 的憑證與待處理請求。
 
 恢復送件後才用兩份已核准的完整 `SubmitRecord` 驗證。兩個 `claim` 必須全域唯一。第一份填原 `repo` 及 `target_branch`，第二份填 `team/beta` 與 `main`，分別附上該 claim 的 spec、授權、budget 和 workflow。多 repo 不使用未指定 repo 的 `--smoke`。
 

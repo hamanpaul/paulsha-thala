@@ -8,7 +8,7 @@
 
 ### Added
 
-- 加入同 UID 直接部署的第二個 repo 操作手冊，並以兩個 Git repo 驗證升級、重啟、預留結算、核准及合併。
+- 加入同 UID 直接部署的第二個 repo 操作手冊。CLI 與種入會檢查部署及目錄限制，健康檢查按 repo 判斷 forge 刷新是否逾期。以兩個 Git repo 驗證升級、重啟、預留結算、核准及合併。
 
 - 以兩個 repo 的實際派工與同時預留測試，驗證共用的 agent 名額、週額度、API budget 和各 claim 的 budget 上限。
 

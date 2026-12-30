@@ -7,7 +7,7 @@ use std::process::Output;
 
 use common::monitor::Fixture;
 use thala_daemon::config::{DaemonConfig, ForgeAccessRecord, RepoRegistrationRecord};
-use thala_domain::forge::{ForgeObjectKey, ForgeRefreshReason};
+use thala_domain::forge::{ForgeEtagRecord, ForgeObjectKey, ForgeRefreshReason, ForgeResponseKind};
 use thala_domain::release::RefreshKind;
 
 fn site() -> (Fixture, DaemonConfig) {
@@ -75,7 +75,21 @@ fn m7_repo_health_observes_only_enabled_periodic_forge_refreshes() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    thala_store::write::record_refresh_freshness(&db, RefreshKind::ForgeRefresh, now - 600, None)
+    // 共用 worker 剛刷新過 alpha，只有 beta 逾期。停用 beta 時保留原紀錄。
+    for (repo, fetched_unix) in [("alpha", now), ("team/beta", now - 600)] {
+        thala_store::write::record_forge_etag(
+            &db,
+            &ForgeEtagRecord {
+                key: ForgeObjectKey("provider:github".into()).for_repo(repo),
+                etag: None,
+                last_response: ForgeResponseKind::Fresh,
+                fetched_unix,
+            },
+            None,
+        )
+        .unwrap();
+    }
+    thala_store::write::record_refresh_freshness(&db, RefreshKind::ForgeRefresh, now, None)
         .unwrap();
     let stale = run(&fixture, &config, &["health"], 2);
     assert!(String::from_utf8_lossy(&stale.stderr).contains("刷新逾期"));

@@ -21,7 +21,7 @@
 
 - `claim.repo` 精確對應穩定的 `repo_id`，沿用既有名稱或 `owner/name`。不以陣列位置、目錄或 forge 推斷身分。拒絕重複識別、路徑重疊、混用新舊設定和未登記的 repo。指定 `target_branch` 時只接受該分支，省略時沿用 claim 的分支。每筆可單獨設定既有格式的 `forge`。
 - 舊檔原樣啟動，保留舊路徑與舊版空識別行為。要加入第二個 repo 時先停止派工、收完執行中的 job、備份，再將原 repo 的欄位原值移入清單，加入第二筆並以 `seed-repo --repo beta` 種入。既有 claim、queue、git 操作、合併紀錄都不改寫。若舊識別為空，須先核對歷史 claim 的 repo，禁止猜測或自動改名。
-- 直接部署將新 checkout 放在部署根目錄下的 `git/<repo_id>`，容器對應 `/git/<repo_id>`。清單模式在 `worktree_root/.repos/<repo_id>/` 與 `isolation_root/.repos/<repo_id>/` 下分開管理各 repo。舊 claim 識別不可用點開頭，升級後依資料庫登記的 repo 在原路徑清理舊 worktree，原根目錄的未登記目錄仍按原規則隔離。worktree 等待 job 結束、收取和產物保存、解除引用，不套用 candidate ref 的保留秒數。拒絕路徑跳脫、符號連結別名與共用 Git 物件庫造成的交叉寫入。舊單 repo 不搬目錄。未指定 repo 的操作若無法唯一定位則拒絕。
+- 直接部署將新 checkout 放在部署根目錄下的 `git/<repo_id>`，容器對應 `/git/<repo_id>`。清單模式在 `worktree_root/.repos/<repo_id>/` 與 `isolation_root/.repos/<repo_id>/` 下分開管理各 repo。舊 claim 識別不可用點開頭，升級後依資料庫登記的 repo 在原路徑清理舊 worktree，原根目錄的未登記目錄仍按原規則隔離。worktree 等待 job 結束、收取和產物保存、解除引用，不套用 candidate ref 的保留秒數。設定與種入都拒絕 checkout 和全域受管資料路徑重疊，包含符號連結別名。另拒絕路徑跳脫與共用 Git 物件庫造成的交叉寫入。舊單 repo 不搬目錄。未指定 repo 的操作若無法唯一定位則拒絕。
 
 ## 權責與資料庫
 
@@ -30,7 +30,7 @@
 | 各 repo | checkout、worktree、目標分支、gate 定義與來源 commit、forge 設定與請求。每個 claim 固定一個 repo，依該 repo 的目標歷史檢查 gate。每個 `(repo, target_branch)` 按 `ready_seq` 進入合併區段。 |
 | 全域 | claim 與 job 識別、agent、訂閱 slot、quota 預留、API budget、磁碟守衛、worktree 容量、技能來源。每個 claim 保有自己的授權與 budget。沿用單一交易內的預留、結算及重啟對帳。 |
 
-`claims.repo`、`merge_queue(repo, target_branch, claim_id)` 及資源帳本已足夠，前兩步無須 migration。現有 `gates` 只以 `(gate_id, revision)` 唯一，無法容納同名同版但內容不同的 gate。加 repo 欄位需 migration 重建主鍵及不可變資料的觸發器。改用 repo 限定的內部儲存鍵只須在寫入和讀取時轉換，選此方案，schema 不變。外部 gate 識別與 digest 保持原值，舊資料只交給原 repo，測試核對升級前後 digest。寫入新鍵後，退回 0.0.3 需還原升級前的設定、資料庫與 git 備份，不能讓舊程式直接解讀新鍵。forge 快取與待辦依 repo 區分，共用憑證不得倍增額度。
+`claims.repo`、`merge_queue(repo, target_branch, claim_id)` 及資源帳本已足夠，前兩步無須 migration。現有 `gates` 只以 `(gate_id, revision)` 唯一，無法容納同名同版但內容不同的 gate。加 repo 欄位需 migration 重建主鍵及不可變資料的觸發器。改用 repo 限定的內部儲存鍵只須在寫入和讀取時轉換，選此方案，schema 不變。外部 gate 識別與 digest 保持原值，舊資料只交給原 repo，測試核對升級前後 digest。寫入新鍵後，退回 0.0.3 需還原升級前的設定、資料庫與 git 備份，不能讓舊程式直接解讀新鍵。forge 快取、待辦和最近成功刷新的時間依 repo 區分。健康檢查採用各自的刷新週期，共用憑證不得倍增額度。
 
 ## 五個相依 PR 與示範
 

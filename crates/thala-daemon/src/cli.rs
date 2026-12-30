@@ -390,8 +390,8 @@ pub(crate) fn run_with_output(
         return 2;
     };
     let config = match load_runtime_config(config_path) {
-        Ok(config) if config.validate().is_ok() => config,
-        _ => {
+        Ok(config) => config,
+        Err(_) => {
             let _ = writeln!(stderr, "設定檔無法讀取或內容無效");
             return 4;
         }

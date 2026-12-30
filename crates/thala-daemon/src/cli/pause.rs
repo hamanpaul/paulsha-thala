@@ -121,7 +121,7 @@ pub(super) fn metadata(p: &PauseRecord) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>();
     format!(
-        "{line} 執行中的 job=[{}] 未完成的 git 操作=[{}]",
+        "{line} 尚未完成的 job=[{}] 未完成的 git 操作=[{}]",
         jobs.join(", "),
         operations.join(", ")
     )

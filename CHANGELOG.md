@@ -8,6 +8,7 @@
 
 ### Added
 
+- 新增 `pause` 與 `resume`，可指定單張 claim 或整個 repo。`pause --wait` 逾時保留請求。`status`、`next-step`、`repo list` 與 monitor 可查排隊、等待和已暫停狀態。
 - schema 8 保存單張 claim 與整個 repo 的暫停和恢復請求。Core 每輪在收取、採用與 git 操作對帳後依序套用。暫停讓出合併位置並釋放未啟動的預留，執行中的步驟照常完成。舊版無法開啟升級後的資料庫。
 
 - Linux 同 UID 直接部署的 `upgrade-runtime` 會提示新版新增但尚未設定的欄位，以及仍沿用舊預設的變更。保留自訂值與 repo 登記，不改寫 `daemon.json`。

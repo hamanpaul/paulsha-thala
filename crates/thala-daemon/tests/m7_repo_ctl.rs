@@ -84,4 +84,16 @@ fn pause_and_resume_use_the_selected_instance_and_keep_reasons_out_of_the_ops_lo
     assert!(!calls.contains("foreign"));
     let log = fs::read_to_string(f.tmp.path().join("audit/ops.jsonl")).unwrap();
     assert!(log.contains("pause") && log.contains("resume") && !log.contains("private-text"));
+
+    direct_ctl::executable(
+        &f.tmp.path().join("program/bin/thala"),
+        "#!/bin/sh\ncase \"$*\" in *pause*) echo '請求仍有效' >&2; exit 5;; esac\n",
+    );
+    let timed = f.run(&["pause", "--repo", "team/beta", "--reason", "維護", "--wait"]);
+    assert_eq!(timed.status.code(), Some(5), "{timed:?}");
+    let text = String::from_utf8(timed.stdout).unwrap();
+    assert!(
+        text.contains("等待逾時") && text.contains("請求仍有效") && !text.contains("容器"),
+        "{text}"
+    );
 }

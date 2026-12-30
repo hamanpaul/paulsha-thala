@@ -142,9 +142,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    #[command(about = "暫停 claim 或 repo 的新工作，已在執行的步驟照常完成")]
+    #[command(about = "排入 claim 或 repo 的暫停請求，執行中的步驟照常完成")]
     Pause(pause::PauseArgs),
-    #[command(about = "解除指定 claim 或 repo 的暫停")]
+    #[command(about = "排入指定 claim 或 repo 的恢復請求")]
     Resume(pause::ResumeArgs),
     #[command(subcommand, about = "直接部署線上管理 repo 登記")]
     Repo(repo::RepoCommand),

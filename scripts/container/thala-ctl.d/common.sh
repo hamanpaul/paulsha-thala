@@ -263,7 +263,12 @@ thala_ctl_exec_mapped() {
   case "$status" in
     0) printf 'OK thala 命令完成\n%s\n' "$out" ;;
     3) printf 'REFUSED thala 命令拒絕\n%s\n' "$out" ;;
-    5) printf 'FAILED 容器內命令等待逾時\n%s\n' "$out" ;;
+    5)
+      if [[ "${1:-}" == pause ]]; then
+        printf 'FAILED 暫停等待逾時\n%s\n' "$out"
+      else
+        printf 'FAILED 容器內命令等待逾時\n%s\n' "$out"
+      fi ;;
     *) printf 'FAILED thala 或 Docker 命令失敗\n%s\n' "$out" ;;
   esac
   return "$status"

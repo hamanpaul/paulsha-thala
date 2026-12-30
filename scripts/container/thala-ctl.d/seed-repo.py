@@ -66,10 +66,17 @@ def isolated(dest, listed):
         if dest.exists() and (not dest.is_dir() or not os.access(dest, os.R_OK | os.X_OK)):
             return False
         meta = dest / ".git"
-        objects = meta / "objects"
-        return not (meta.is_symlink() or (meta.exists() and not meta.is_dir())
-                    or (meta / "commondir").exists() or objects.is_symlink()
-                    or (objects / "info/alternates").exists())
+        # 與 DaemonConfig.scoped_repo 同步，逐層核對 Git 會寫入的控制目錄。
+        for relative in (".", "objects", "objects/info", "objects/pack", "worktrees",
+                         "refs", "refs/heads", "refs/heads/thala", "refs/thala",
+                         "refs/thala/candidates", "refs/thala/ship", "logs", "logs/refs",
+                         "logs/refs/heads", "logs/refs/heads/thala", "logs/refs/thala",
+                         "logs/refs/thala/candidates", "logs/refs/thala/ship"):
+            path = meta / relative
+            if path.is_symlink() or (path.exists() and not path.is_dir()):
+                return False
+        return not any(path.is_symlink() or path.exists()
+                       for path in (meta / "commondir", meta / "objects/info/alternates"))
     except (PermissionError, NotADirectoryError):
         return False
 

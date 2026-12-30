@@ -169,14 +169,18 @@ pub(crate) fn check_directory_chain(path: &Path, allow_missing: bool) -> io::Res
         if parent.as_os_str().is_empty() {
             break;
         }
-        match std::fs::symlink_metadata(parent) {
-            Ok(info) if info.is_dir() && !info.file_type().is_symlink() => {}
-            Ok(_) => return Err(invalid_config("repo 或工作目錄經過連結或非目錄")),
-            Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        check_directory(parent, allow_missing)?;
     }
     Ok(())
+}
+
+fn check_directory(path: &Path, allow_missing: bool) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(info) if info.is_dir() && !info.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(invalid_config("repo 或工作目錄經過連結或非目錄")),
+        Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 impl DaemonConfig {
@@ -256,6 +260,27 @@ impl DaemonConfig {
     ) -> io::Result<Self> {
         let git = Path::new(&repo.repo_dir).join(".git");
         check_directory_chain(&git.join("objects"), allow_missing)?;
+        // Git 依需要建立這些目錄。按父子順序各檢查一次，避免 ref、reflog 或 worktree 寫到別處。
+        for relative in [
+            "objects/info",
+            "objects/pack",
+            "worktrees",
+            "refs",
+            "refs/heads",
+            "refs/heads/thala",
+            "refs/thala",
+            "refs/thala/candidates",
+            "refs/thala/ship",
+            "logs",
+            "logs/refs",
+            "logs/refs/heads",
+            "logs/refs/heads/thala",
+            "logs/refs/thala",
+            "logs/refs/thala/candidates",
+            "logs/refs/thala/ship",
+        ] {
+            check_directory(&git.join(relative), true)?;
+        }
         for relative in ["commondir", "objects/info/alternates"] {
             match std::fs::symlink_metadata(git.join(relative)) {
                 Ok(_) => return Err(invalid_config("多 repo 需要各自獨立的 Git 物件庫")),

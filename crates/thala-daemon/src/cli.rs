@@ -2598,6 +2598,7 @@ fn doctor_detail_text(detail: &str) -> String {
 fn doctor_kind_label(kind: DoctorKind) -> &'static str {
     match kind {
         DoctorKind::SkillInvalid => "skill 無效",
+        DoctorKind::GateInvalid => "gate 無效",
         DoctorKind::AgentUnavailable => "agent 不可用",
         DoctorKind::WorktreeKept => "worktree 保留",
         DoctorKind::WorktreeIsolated => "worktree 已隔離",

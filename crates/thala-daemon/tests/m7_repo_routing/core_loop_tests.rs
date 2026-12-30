@@ -139,3 +139,29 @@ fn same_gate_revision_and_branch_use_each_checkout_and_recover_independently() {
         advanced
     );
 }
+
+#[test]
+fn a_bad_gate_or_conflicting_revision_defers_only_its_repo() {
+    let alpha = RepoFixture::init(false);
+    let beta = RepoFixture::init(false);
+    let db = thala_store::connection::open_fixture_in_memory().unwrap();
+    let (_, first, original) = register(&db, "alpha", &alpha);
+    let (_, second, other) = register(&db, "beta", &beta);
+    bootstrap_gates(&db, &alpha.cli, &first, true).unwrap();
+    let path = format!(".thala/gates/{}.json", original.id);
+    alpha.commit_file(&path, b"{", "語法錯誤");
+    assert!(bootstrap_gates(&db, &alpha.cli, &first, true).is_err());
+    alpha.commit_file(&path, &serde_json::to_vec(&other).unwrap(), "同版不同內容");
+    assert!(bootstrap_gates(&db, &alpha.cli, &first, true).is_err());
+    assert_eq!(
+        load_claim_facts(&db, &first).unwrap().gates,
+        vec![original.clone()]
+    );
+    bootstrap_gates(&db, &beta.cli, &second, true).unwrap();
+    assert_eq!(load_claim_facts(&db, &second).unwrap().gates, vec![other]);
+    let mut next = original;
+    next.revision.0 += 1;
+    alpha.commit_file(&path, &serde_json::to_vec(&next).unwrap(), "合法的新版本");
+    bootstrap_gates(&db, &alpha.cli, &first, true).unwrap();
+    assert!(load_claim_facts(&db, &first).unwrap().gates.contains(&next));
+}

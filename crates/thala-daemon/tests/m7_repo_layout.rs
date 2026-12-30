@@ -270,3 +270,48 @@ fn m7_admin_check_config_rejects_aliases_even_before_seed() {
     .unwrap();
     check(&config, 3);
 }
+
+#[cfg(unix)]
+#[test]
+fn m7_git_control_directory_alias_is_rejected_only_for_the_linked_repo() {
+    use std::os::unix::fs::symlink;
+
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let config = two_repos(&alpha, &beta);
+    let saved = beta.root.path().join("saved-control-dir");
+    let head = checkout(&alpha);
+    for relative in [
+        "refs/heads",
+        "refs",
+        "refs/heads/thala",
+        "refs/thala",
+        "refs/thala/candidates",
+        "refs/thala/ship",
+        "logs",
+        "logs/refs/heads",
+        "worktrees",
+        "objects/info",
+        "objects/pack",
+    ] {
+        let target = alpha.repo_dir.join(".git").join(relative);
+        let link = beta.repo_dir.join(".git").join(relative);
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        if link.exists() {
+            fs::rename(&link, &saved).unwrap();
+        }
+        symlink(&target, &link).unwrap();
+        let output = common::cli::run(&alpha, &config, &["admin", "check-config"]).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{relative}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("repo=beta"));
+        assert!(config.for_repo("beta").is_err(), "{relative}");
+        assert!(config.for_repo("org/repo").is_ok());
+        fs::remove_file(&link).unwrap();
+        if saved.exists() {
+            fs::rename(&saved, link).unwrap();
+        }
+    }
+    assert!(config.for_repo("beta").is_ok());
+    assert_eq!(checkout(&alpha), head);
+}

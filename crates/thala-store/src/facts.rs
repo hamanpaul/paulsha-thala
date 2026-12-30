@@ -2946,7 +2946,14 @@ fn load_claim_base(
     let unresolved_isolation_incidents =
         m5::load_claim_unresolved_isolation_incidents(connection, id)?;
     let isolation_retried_attempts = m5::load_claim_isolation_retried_attempts(connection, id)?;
-    let authorization_revisions = scheduling::load_authorization_revisions(connection, id)?;
+    let (authorization_revisions, automatic) = scheduling::authorization_sources(
+        connection,
+        id,
+        authorization_latest_seq.is_some() && spawn_record.is_some(),
+    )?;
+    let authorization_latest_automatic = automatic || decisions.iter().any(|decision| {
+        matches!(decision.kind, DecisionKind::AuthorizationChanged { version } if version == authorization_latest_version)
+    });
     let mut gates = Vec::new();
     let mut gate_sources = BTreeMap::new();
     visit_gate_records(connection, &claim.repo, &mut |record| {
@@ -2979,6 +2986,7 @@ fn load_claim_base(
         authorization_latest_version,
         latest_authorization,
         authorization_latest_seq,
+        authorization_latest_automatic,
         plan_adoption_authorization,
         authorization,
         plan,

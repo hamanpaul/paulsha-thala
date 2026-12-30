@@ -5761,7 +5761,9 @@ pub(crate) fn apply_authorization(
                     removed.push((producer, BlockedReason::RetryExhausted(stage)));
                     continue;
                 }
-                if let Some((class, failed_attempt)) = latest_stage_failure(facts, &stage) {
+                if let Some((class, failed_attempt, failed_at)) =
+                    latest_stage_failure_with_seq(facts, &stage)
+                {
                     if class == FailureClass::ExecutorConfig
                         && reconciled.history_only.iter().any(|(job, mismatches)| {
                             job == &failed_attempt && mismatches == &[BindingMismatch::BuildId]
@@ -5780,6 +5782,7 @@ pub(crate) fn apply_authorization(
                         }
                     } else if stage_failure_recovery(facts, &class, &failed_attempt)
                         == Recovery::Blocked
+                        && !explicit_authorization_after(facts, failed_at)
                     {
                         removed.push((producer, BlockedReason::JobRecoveryBlocked(class)));
                         continue;
@@ -8778,7 +8781,25 @@ fn resync_reason_for_stage(facts: &ClaimFacts, stage_id: &StageId) -> Option<Pro
     })
 }
 
+// 由操作者在失敗後明確修訂本 claim 的授權才可再派。啟動前的修訂、到期還原、
+// 自動收窄與補子額度都不算。隔離事故在套用最新授權前就已攔下。
+fn explicit_authorization_after(facts: &ClaimFacts, failed_at: Seq) -> bool {
+    facts.authorization.version > facts.claim.authorization_version
+        && facts.authorization.version == facts.authorization_latest_version
+        && !facts.authorization_latest_automatic
+        && facts
+            .authorization_latest_seq
+            .is_some_and(|seq| seq > failed_at)
+}
+
 fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureClass, JobRef)> {
+    latest_stage_failure_with_seq(facts, stage).map(|(class, job, _)| (class, job))
+}
+
+fn latest_stage_failure_with_seq(
+    facts: &ClaimFacts,
+    stage: &StageId,
+) -> Option<(FailureClass, JobRef, Seq)> {
     if facts.pending_results.is_empty() {
         return None;
     }
@@ -8804,8 +8825,8 @@ fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureC
             Some(((job.r#ref.attempt, result.result_seq, &job.r#ref), failure))
         })
         .max_by_key(|(key, _)| *key)?;
-    let ((_, _, job), failure) = latest;
-    failure.map(|failure| (failure, job.clone()))
+    let ((_, seq, job), failure) = latest;
+    failure.map(|failure| (failure, job.clone(), seq))
 }
 
 // 最大 attempt 可能只是尚無結果的預留 job，不能代表造成本次改派的失敗。

@@ -24,6 +24,7 @@
 
 - 多 repo 的同 UID 直接部署可用 `trial isolation list` 與 `resolve` 裁決隔離事故。未裁決時暫停該 claim 的啟動，重派與清理使用該 repo 的 checkout 和 worktree。
 - 多 repo 可查核預留、JEV、凍結與 shadow，登記介入、確認程序離場、壓縮稽核，並在停機後還原共用資料庫。
+- 登入、執行設定或無隔離事故的沙箱失敗，修復環境並明確修訂該 claim 授權後可再派一次。自動還原、補子額度和父授權收窄不會觸發重派。
 - 審查失敗且所有 finding 都已標為 `dismissed` 時，Core 請主 agent 逐筆確認。全部維持原判後，reviewer 會收到處置理由並重新審查同一個 candidate，避免反覆詢問或重派 builder。仍有有效 finding 時維持原流程。
 - 修正 provider 冷卻時的選模紀錄，將限流與 5 小時額度耗盡分開記錄，保留既有改選與到期恢復行為。
 - Git 查詢暫時失敗時，Core 保留已核准的 plan 及預留中的 gate，恢復後沿用原有 attempt。確認 gate 來源 commit 或目標分支不存在時仍會重新規劃。

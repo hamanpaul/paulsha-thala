@@ -275,3 +275,117 @@ fn mixed_failures_and_unstarted_ready_are_counted_per_stage() {
         None
     );
 }
+
+mod blocked_resume {
+    use super::*;
+    use thala_domain::facts::{ClaimFacts, IsolationIncidentRecord};
+    use thala_domain::next_step::{BlockedReason, NextAction, NextStep};
+
+    fn step(facts: &ClaimFacts) -> NextStep {
+        let Derivation::Continue(step) = derive_next_step(
+            facts,
+            &facts_git_for_test(facts),
+            &thala_domain::ports::DeterministicFallback,
+        ) else {
+            panic!("claim 已結案")
+        };
+        step
+    }
+
+    fn revise(facts: &mut ClaimFacts, seq: Seq) {
+        let mut next = thala_domain::child_claim::effective_authorization(facts).clone();
+        next.version += 1;
+        facts.authorization_latest_version = next.version;
+        facts.latest_authorization = Some(next);
+        facts.authorization_latest_seq = Some(seq);
+        facts.observed_seq = facts.observed_seq.max(seq);
+    }
+
+    fn assert_blocked(facts: &ClaimFacts, expected: BlockedReason) {
+        let result = step(facts);
+        assert!(
+            result.actions().iter().any(|a| matches!(
+                a, NextAction::Blocked { reason } if *reason == expected
+            )),
+            "{expected:?}，得到 {:?}",
+            result.actions()
+        );
+        assert!(!result
+            .actions()
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(_))));
+    }
+
+    fn assert_ready(facts: &ClaimFacts) {
+        let result = step(facts);
+        assert!(
+            result.actions().iter().any(|a| matches!(
+                a, NextAction::ReadyJob(job) if job.stage == StageId::from("review")
+            )),
+            "{:?}",
+            result.actions()
+        );
+    }
+
+    #[test]
+    fn only_a_revision_after_the_latest_environment_failure_allows_dispatch() {
+        for class in [
+            FailureClass::Auth,
+            FailureClass::ExecutorConfig,
+            FailureClass::Sandbox,
+        ] {
+            let mut facts = m2_failed_review(m2_review_case(), class);
+            let failure = facts.pending_results[0].result_seq;
+            let blocked = BlockedReason::JobRecoveryBlocked(class);
+            assert_blocked(&facts, blocked.clone());
+            revise(&mut facts, failure);
+            assert_blocked(&facts, blocked.clone());
+            revise(&mut facts, Seq(failure.0 + 1));
+            let mut incomplete = facts.clone();
+            incomplete.latest_authorization = None;
+            assert_blocked(&incomplete, blocked.clone());
+            let mut automatic = facts.clone();
+            automatic.authorization_latest_automatic = true;
+            assert_blocked(&automatic, blocked.clone());
+            assert_ready(&facts);
+            assert!(!step(&facts)
+                .trace
+                .reconciled
+                .retry_counts
+                .contains_key(&StageId::from("review")));
+
+            // 新 job 再失敗就停，上一版授權不能重複放行。
+            let previous = facts.jobs.last_mut().unwrap();
+            previous.current = false;
+            let mut job = previous.clone();
+            job.r#ref.job = JobId::from("second-review");
+            job.r#ref.attempt += 1;
+            job.current = true;
+            let mut result = facts.pending_results[0].clone();
+            result.binding.job = job.r#ref.clone();
+            result.result_seq = Seq(failure.0 + 2);
+            facts.observed_seq = result.result_seq;
+            facts.jobs.push(job);
+            facts.pending_results.push(result);
+            assert_blocked(&facts, blocked);
+        }
+    }
+
+    #[test]
+    fn authorization_cannot_resolve_an_isolation_incident() {
+        let mut facts = m2_failed_review(m2_review_case(), FailureClass::Sandbox);
+        let job = facts.pending_results[0].binding.job.clone();
+        let kind = "residue".to_owned();
+        facts
+            .unresolved_isolation_incidents
+            .push(IsolationIncidentRecord {
+                incident_id: "unresolved".into(),
+                job: job.job.clone(),
+                attempt: job.attempt,
+                kind: kind.clone(),
+            });
+        let seq = Seq(facts.pending_results[0].result_seq.0 + 1);
+        revise(&mut facts, seq);
+        assert_blocked(&facts, BlockedReason::IsolationIncident { job, kind });
+    }
+}

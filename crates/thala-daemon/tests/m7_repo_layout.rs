@@ -57,7 +57,7 @@ fn m7_worktrees_are_created_and_removed_only_in_the_claim_repo() {
              state,is_current,terminal_collected,5 FROM jobs WHERE claim_id = 'claim-worktree'",
         [second.r#ref.job.as_ref()],
     ).unwrap();
-    let root = Path::new(&config.paths.worktree_root);
+    let root = Path::new(&config.paths.worktree_root).join(".repos");
     let mut registered = Vec::new();
     for (repo, runtime, job) in [("org/repo", &alpha, &first), ("beta", &beta, &second)] {
         let target = root
@@ -123,8 +123,8 @@ fn m7_worktree_refuses_aliases_and_keeps_the_other_checkout_available() {
     let alpha = TestRuntime::new().unwrap();
     let beta = TestRuntime::new().unwrap();
     let config = two_repos(&alpha, &beta);
-    let root = Path::new(&config.paths.worktree_root);
-    fs::create_dir_all(root).unwrap();
+    let root = Path::new(&config.paths.worktree_root).join(".repos");
+    fs::create_dir_all(&root).unwrap();
     std::os::unix::fs::symlink(&alpha.repo_dir, root.join("beta")).unwrap();
     assert!(config.for_repo("beta").is_err());
     assert!(config.for_repo("org/repo").is_ok());
@@ -190,6 +190,10 @@ fn m7_upgrade_keeps_pending_closed_worktree_until_safe_then_removes_it() {
     let orphan = root.join("old-orphan/leftover/1");
     fs::create_dir_all(&orphan).unwrap();
     fs::write(orphan.join("data"), b"old").unwrap();
+    let git_orphan = root.join("old-git/leftover/2");
+    fs::create_dir_all(git_orphan.parent().unwrap()).unwrap();
+    git.worktree_add(&git_orphan, &checkout(&alpha), None)
+        .unwrap();
     let beta_head = checkout(&beta);
     let beta_root = config.for_repo("beta").unwrap().paths.worktree_root.clone();
     let beta_path = Path::new(&beta_root).join("claim-beta");
@@ -197,8 +201,14 @@ fn m7_upgrade_keeps_pending_closed_worktree_until_safe_then_removes_it() {
     fs::write(beta_path.join("data"), b"beta").unwrap();
 
     let report = worktree_reconcile(&config, &db, now as u64 + 1);
-    assert_eq!(report.len(), 1, "{report:?}");
-    assert_eq!(report[0].kind, DoctorKind::WorktreeIsolated, "{report:?}");
+    assert_eq!(report.len(), 2, "{report:?}");
+    assert!(
+        report
+            .iter()
+            .all(|entry| entry.kind == DoctorKind::WorktreeIsolated),
+        "{report:?}"
+    );
+    assert!(!git_orphan.exists());
     assert!(!orphan.exists());
     assert!(path.join("README.md").is_file());
     // candidate ref 保留期已過，啟動尚未對帳仍不可清理 worktree。
@@ -209,7 +219,8 @@ fn m7_upgrade_keeps_pending_closed_worktree_until_safe_then_removes_it() {
     assert!(report.is_empty(), "{report:?}");
     assert!(!path.exists());
     assert_eq!(git.worktree_list().unwrap().len(), 1);
-    assert!(worktree_reconcile(&config, &db, now as u64 + 33).is_empty());
+    let report = worktree_reconcile(&config, &db, now as u64 + 33);
+    assert!(report.is_empty(), "{report:?}");
     assert_eq!(fs::read(beta_path.join("data")).unwrap(), b"beta");
     assert_eq!(checkout(&beta), beta_head);
 }

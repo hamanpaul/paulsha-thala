@@ -2033,6 +2033,89 @@ mod launch_validation_tests {
         })).unwrap()
     }
 
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn job_reaps_exited_orphans_and_preserves_live_children() {
+        use crate::platform::unix;
+        use std::{fs::File, process::Command};
+
+        // 在獨立的 subreaper 內測試，避免收養其他測試的程序。
+        if std::env::var_os("THALA_TEST_JOB_ORPHANS").is_none() {
+            let mut wrapper = Command::new(std::env::current_exe().unwrap());
+            wrapper
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env("THALA_TEST_JOB_ORPHANS", "1");
+            unix::install_session_leader(&mut wrapper);
+            assert!(wrapper.status().unwrap().success());
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut launch = g20_launch(root.path());
+        launch.timeout_secs = 10;
+        unix::authorize_test_wrapper_reaper(&launch.nonce);
+        let mut agent = Command::new("python3");
+        agent.current_dir(root.path()).args([
+            "-I",
+            "-c",
+            r#"
+import os, time
+from pathlib import Path
+
+def wait_for(condition, timeout=3):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, '等待程序逾時'
+        time.sleep(.01)
+
+parent = os.fork()
+if parent == 0:
+    live = os.fork()
+    if live == 0:
+        wait_for(Path('release').exists, timeout=5)
+        Path('done').touch()
+        os._exit(0)
+    exited = os.fork()
+    if exited == 0:
+        os._exit(0)
+    Path('pids').write_text(f'{exited} {live}')
+    os._exit(0)
+
+os.waitpid(parent, 0)
+exited, live = [Path('/proc') / pid for pid in Path('pids').read_text().split()]
+try:
+    wait_for(lambda: not exited.exists())
+finally:
+    Path('release').touch()
+wait_for(lambda: not live.exists())
+assert Path('done').exists(), '存活的程序遭到終止'
+os._exit(17)
+"#,
+        ]);
+        let mut log = tempfile::tempfile().unwrap();
+        let stderr = root.path().join("stderr");
+        let result = super::run_child(
+            &mut agent,
+            launch.timeout_secs,
+            root.path(),
+            &mut log,
+            &mut File::create(&stderr).unwrap(),
+            Some(tempfile::tempfile().unwrap()),
+        )
+        .unwrap();
+        while !unix::reap_one_child_is_idle() {}
+        assert_eq!(
+            result,
+            (Some(17), false),
+            "{}",
+            std::fs::read_to_string(stderr).unwrap()
+        );
+    }
+
     #[test]
     fn attempt_object_context_matches_deployment_and_isolation() {
         use crate::config::DeploymentKind::{Container, Local};

@@ -1506,7 +1506,7 @@ fn spawn_release_core(
     command.args(["--isolation", isolation, "--runtime-instance", instance]);
     prepare_managed_core(config, &mut command)?;
     crate::core_loop::clear_stale_stop_flag(&config.paths.state_dir)?;
-    command.spawn()
+    crate::platform::spawn_without_discovery_pipes(&mut command)
 }
 fn runtime_matches(
     config: &DaemonConfig,

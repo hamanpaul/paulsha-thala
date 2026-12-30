@@ -3153,7 +3153,7 @@ fn spawn_core(
     }
     // The real Core publishes core-runtime.json itself after it takes core.lock; the daemon only
     // reads that identity (m3-wp10-int-rulings (b)). Test Core stubs publish their own file too.
-    command.spawn().map_err(|error| {
+    thala_daemon::platform::spawn_without_discovery_pipes(&mut command).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             io::Error::new(
                 error.kind(),

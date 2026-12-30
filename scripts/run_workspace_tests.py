@@ -93,9 +93,10 @@ def main(cargo):
         return build.returncode
     batches = groups(map(json.loads, build.stdout.splitlines()), slow_tests())
     output = threading.Lock()
+    alone = ["--test", "github_refresh"]
 
     # release 可在等還原鎖時準備獨立資料庫。github_refresh 內有三個監控延遲
-    # 測試，錯開 daemon 及 job 的啟動，其他批次繼續並行。
+    # 測試，錯開 daemon 及 job 的啟動。
     limits = {("--lib",): 10, ("--test", "release"): 6, ("--test", "github_refresh"): 2}
 
     def run(batch):
@@ -117,7 +118,9 @@ def main(cargo):
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         # 收齊所有結果才判定成敗，保持 --no-fail-fast。
-        statuses = list(pool.map(run, batches))
+        statuses = list(pool.map(run, [batch for batch in batches if batch != alone]))
+    # 監控延遲以同一個 daemon 的基準比較。CPU 少時，中途開始的其他批次會拉高延遲。
+    statuses += [run(batch) for batch in batches if batch == alone]
     return next((status for status in statuses if status), 0)
 
 

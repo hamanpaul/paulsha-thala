@@ -3809,6 +3809,31 @@ pub(crate) fn api_budget_version(budget_id: &str) -> Option<u32> {
 pub fn load_api_budget_remaining_by_profile(
     connection: &Connection,
 ) -> Result<BTreeMap<String, Units>, StoreError> {
+    Ok(load_api_budget_by_profile(connection)?
+        .into_iter()
+        .map(|(profile, budget)| (profile, budget.remaining_after_release(Units(0))))
+        .collect())
+}
+
+pub struct ApiProfileBudgetFacts {
+    limit: Units,
+    consumed: Units,
+    overrun: Units,
+}
+
+impl ApiProfileBudgetFacts {
+    /// 先扣回本次預留，再套用現役總上限，避免上限降低或超支時高估餘額。
+    pub fn remaining_after_release(&self, reserved: Units) -> Units {
+        let Some(consumed) = self.consumed.0.checked_sub(reserved.0) else {
+            return Units(0);
+        };
+        thala_domain::budget::api_profile_remaining(self.limit, Units(consumed), self.overrun)
+    }
+}
+
+pub fn load_api_budget_by_profile(
+    connection: &Connection,
+) -> Result<BTreeMap<String, ApiProfileBudgetFacts>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT DISTINCT provider FROM budgets
          WHERE scope = 'api' AND provider LIKE 'pi:%' AND unit_kind = 'kilo_tokens'
@@ -3872,11 +3897,11 @@ pub fn load_api_budget_remaining_by_profile(
             .map_err(|_| StoreError::InvalidData("API budget overrun 超出範圍".into()))?;
         profiles.insert(
             profile.to_owned(),
-            thala_domain::budget::api_profile_remaining(
-                Units(active_limit),
-                Units(consumed),
-                Units(overrun),
-            ),
+            ApiProfileBudgetFacts {
+                limit: Units(active_limit),
+                consumed: Units(consumed),
+                overrun: Units(overrun),
+            },
         );
     }
     Ok(profiles)

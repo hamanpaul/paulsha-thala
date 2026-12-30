@@ -11972,13 +11972,17 @@ mod fallback {
         config: &DaemonConfig,
     ) -> io::Result<()> {
         ensure_configured_api_budgets(connection, config)?;
-        let remaining = thala_store::facts::load_api_budget_remaining_by_profile(connection)
-            .map_err(store_error)?;
+        let budgets =
+            thala_store::facts::load_api_budget_by_profile(connection).map_err(store_error)?;
         facts.api_reserved_jobs.clear();
         facts.resources.api_budget_remaining = Units(0);
         if !pi_available(connection, config, None)? {
             return Ok(());
         }
+        let remaining = budgets
+            .iter()
+            .map(|(profile, budget)| (profile.clone(), budget.remaining_after_release(Units(0))))
+            .collect();
         let dispatchable = api_budget_remaining_for_profiles(&remaining, &config.api_profiles);
         facts.resources.api_budget_remaining = Units(dispatchable);
         if dispatchable > 0 {
@@ -12011,10 +12015,10 @@ mod fallback {
             {
                 continue;
             }
-            let Some(raw) = remaining.get(&profile.profile) else {
+            let Some(budget) = budgets.get(&profile.profile) else {
                 continue;
             };
-            if raw.0.saturating_add(entry.amount.0) >= profile.reserve_units_per_job.0 {
+            if budget.remaining_after_release(entry.amount).0 >= profile.reserve_units_per_job.0 {
                 facts.api_reserved_jobs.insert(job.r#ref.clone());
             }
         }

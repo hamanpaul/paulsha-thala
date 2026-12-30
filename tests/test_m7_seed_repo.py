@@ -101,6 +101,21 @@ class SeedRepo(unittest.TestCase):
         self.assertFalse(self.beta.exists())
         self.assertFalse((self.root / "escape").exists())
 
+    def test_refuse_worktree_or_isolation_overlap_before_writing(self):
+        src = self.source("new")
+        for key in ("worktree_root", "isolation_root"):
+            for root in (self.beta, self.beta.parent, self.beta / "claim", self.beta.with_name("BETA")):
+                self.register(paths={key: str(root)})
+                # 即使選擇未重疊的第一個 repo，也要先拒絕整份清單。
+                for repo in ("team/beta", "alpha"):
+                    with self.subTest(key=key, root=root, repo=repo):
+                        self.seed(src, "--repo", repo, status=3)
+                        self.assertFalse(self.alpha.parent.exists())
+
+        self.register(paths={"worktree_root": str(self.beta.with_name("beta-worktrees")),
+                             "isolation_root": str(self.beta.with_name("beta-isolation"))})
+        self.assertIn("CLONED", self.seed(src, "--repo", "team/beta"))
+
     def test_invalid_target_and_shared_git_objects_are_refused(self):
         src = self.source("old")
         self.register()

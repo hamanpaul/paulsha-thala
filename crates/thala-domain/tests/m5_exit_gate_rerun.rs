@@ -337,6 +337,65 @@ fn m7_builder_blocker_asks_for_disposition_without_spending_a_retry() {
 }
 
 #[test]
+fn m7_builder_blocker_does_not_accept_a_gate_failure_as_pass() {
+    let (mut facts, candidate, failed) = unit_gate_fixture("gate-blocker");
+    let EvidenceVerdict::Fail { findings } = flaky_gate_failure() else {
+        unreachable!()
+    };
+    let finding = &findings[0].id;
+    let seq = facts.observed_seq.0 + 1_000;
+    add_builder_attempt(
+        &mut facts,
+        2,
+        Some(candidate),
+        None,
+        seq,
+        JobOutcome::Completed {
+            payload: serde_json::json!({"blocker":{
+                "kind":"spec_conflict","evidence":failed,"finding":finding,"reason":"超出範圍"
+            }}),
+        },
+    );
+    let step = continue_step(assert_both_paths(&facts, &DeterministicFallback));
+    assert!(matches!(
+        step.actions(),
+        [NextAction::AskMainAgent(Question::BuilderBlocker { .. })]
+    ));
+    // 主 agent 不要求修復仍須重跑同一 gate，不能由 reviewer 取代機器驗收。
+    facts.decisions.push(Decision {
+        id: DecisionId::from("keep-gate"),
+        claim: Some(facts.claim.id.clone()),
+        seq: Seq(seq + 1),
+        kind: DecisionKind::FindingDispositionOverride {
+            evidence: failed,
+            finding: finding.clone(),
+            disposition: FindingDisposition::Dismissed {
+                reason: NonEmptyString::new("重新量測").unwrap(),
+            },
+        },
+    });
+    let step = continue_step(assert_both_paths(&facts, &DeterministicFallback));
+    assert_eq!(ready_stages(&step), [StageId::from(UNIT_GATE)]);
+}
+
+#[test]
+fn m7_builder_blocker_requires_a_current_accepted_result() {
+    let (mut facts, _, _) = blocker_case("spec_conflict");
+    let result = facts.pending_results.last_mut().unwrap();
+    result.binding.resolved_agent_model.model = "wrong-model".into();
+    let step = continue_step(derive_next_step(
+        &facts,
+        &facts_git_for_test(&facts),
+        &DeterministicFallback,
+    ));
+    assert!(!step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::AskMainAgent(Question::BuilderBlocker { .. }))));
+    assert_eq!(step.trace.reconciled.retry_counts[&StageId::from(BUILD)], 1);
+}
+
+#[test]
 fn m5_exit_b01_unit_gate_fail_then_unchanged_builder_reruns_unit_gate() {
     let (mut facts, candidate, failed) = unit_gate_fixture("claim-r61-unit");
 

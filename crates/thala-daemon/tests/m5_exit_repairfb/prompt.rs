@@ -367,7 +367,26 @@ fn m7_builder_blocker_contract_only_accompanies_repair_feedback() {
         assert!(!prompt.contains("not_fixable_by_file_changes"));
     }
     seed_fixture_seq(&mut facts);
-    push_evidence(&mut facts, false, "review-blocker", 2, fail(REVIEW), 100);
+    let mut review = fail(REVIEW);
+    if let EvidenceVerdict::Fail { findings } = &mut review {
+        findings.push(Finding {
+            id: "已由主 agent 排除".into(),
+            disposition: FindingDisposition::Repair,
+        });
+    }
+    let evidence = push_evidence(&mut facts, false, "review-blocker", 2, review, 100);
+    facts.decisions.push(Decision {
+        id: DecisionId::from("dismiss-one"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::FindingDispositionOverride {
+            evidence,
+            finding: "已由主 agent 排除".into(),
+            disposition: FindingDisposition::Dismissed {
+                reason: NonEmptyString::new("超出範圍").unwrap(),
+            },
+        },
+        seq: Seq(200),
+    });
     for prompt in builder_prompts(&facts) {
         assert_repair(
             &prompt,
@@ -378,7 +397,7 @@ fn m7_builder_blocker_contract_only_accompanies_repair_feedback() {
                 "not_fixable_by_file_changes",
                 "\"blocker\"",
             ],
-            &[],
+            &["已由主 agent 排除"],
         );
     }
 }

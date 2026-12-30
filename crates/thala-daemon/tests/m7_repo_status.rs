@@ -262,6 +262,9 @@ fn multiple_repos_share_the_audit_database_and_job_diagnostics() {
     }
 }
 
+// 多 repo 只支援 Linux 直接部署。Windows 對 backup_database 開啟的唯讀檔案
+// 呼叫 sync_all 會拒絕存取，無法進入這裡要驗證的還原與資料遺失檢查。
+#[cfg(target_os = "linux")]
 #[test]
 fn multiple_repos_can_restore_a_stopped_database_with_the_existing_loss_check() {
     let (fixture, config) = two_repos();

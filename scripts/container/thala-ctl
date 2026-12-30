@@ -28,7 +28,7 @@ thala_ctl_main_help() {
   fi
   cat <<'EOF'
 OK thala-ctl <子命令>
-子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image pause resume
+子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image
 EOF
 }
 
@@ -77,6 +77,13 @@ main() {
     init-reset) thala_ctl_init_reset "$@" ;;
     exec) thala_ctl_exec "$@" ;;
     pause|resume)
+      if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+        case "$cmd" in
+          pause) printf 'OK pause (--claim ID | --repo ID) --reason TEXT [--wait [--timeout SECS]]\n' ;;
+          resume) printf 'OK resume (--claim ID | --repo ID) [--expect-seq N]\n' ;;
+        esac
+        return
+      fi
       local arg
       for arg in "$@"; do
         case "$arg" in --config|--config=*) thala_ctl_usage "$cmd 只使用本次部署的設定，不接受 --config" ;; esac

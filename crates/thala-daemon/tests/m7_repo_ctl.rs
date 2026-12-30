@@ -46,6 +46,30 @@ fn repo_uses_only_the_selected_instance_and_never_audits_the_source() {
 }
 
 #[test]
+fn container_help_describes_pause_and_resume_without_a_running_container() {
+    let help = Fixture::new()
+        .command(&["exec", "--help"])
+        .env("THALA_DEPLOYMENT", "container")
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "{help:?}");
+    let text = String::from_utf8(help.stdout).unwrap();
+    for (command, option) in [("pause", "--wait"), ("resume", "--expect-seq")] {
+        assert!(text.contains(&format!("thala-ctl {command}")), "{text}");
+        let help = ctl("container", &[command, "--help"]);
+        assert!(help.status.success(), "{help:?}");
+        let usage = String::from_utf8(help.stdout).unwrap();
+        assert!(
+            usage.starts_with("OK ")
+                && usage.contains("--claim")
+                && usage.contains("--repo")
+                && usage.contains(option),
+            "{usage}"
+        );
+    }
+}
+
+#[test]
 fn pause_and_resume_use_the_selected_instance_and_keep_reasons_out_of_the_ops_log() {
     let f = Fixture::new();
     assert!(f

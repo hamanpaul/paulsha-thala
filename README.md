@@ -153,7 +153,7 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 | `init-reset` | `thala-ctl init-reset`：直接對容器送 `SIGHUP` 重置 `thala-init` 的 `restarts_exhausted` 狀態。 |
 | `pause` | `thala-ctl pause (--claim ID ｜ --repo ID) --reason TEXT [--wait [--timeout SECS]]` 排入暫停，指定 `--wait` 會等到已暫停。 |
 | `resume` | `thala-ctl resume (--claim ID ｜ --repo ID) [--expect-seq N]` 排入指定範圍的恢復請求。 |
-| `exec` | `thala-ctl exec <thala 參數...>`：以 `thala-core` UID 在容器內執行 `thala` CLI（另支援 `status --runtime`、`admin claims`、`submit --smoke --claim-id <ID>`）。 |
+| `exec` | `thala-ctl exec <thala 參數...>`：以 `thala-core` UID 在容器內執行 `thala` CLI（另支援 `status --runtime`、`admin claims`、`submit --smoke --claim-id <ID>`）。容器的 `exec --help` 另列出 `thala-ctl pause` 和 `thala-ctl resume` 捷徑。 |
 | `exec-root` | `thala-ctl exec-root <thala 參數...>`：以 root 執行白名單管理命令，僅放行 `admin init-layout --repair` 與 `volume adopt ...`，其餘 REFUSED（退出碼 3）。 |
 | `health` | `thala-ctl health`：結合 `docker inspect` 與容器內 `thala health`（額外參數如 `--quiet` 轉交給 `thala health`）；容器內退出碼 0 且 inspect 為 healthy 回 `OK`，1 或 inspect unhealthy 回 `FAILED`/4，2 回 `REFUSED`/3。 |
 | `logs` | `thala-ctl logs [--since <DURATION>]`：擷取容器日誌。 |

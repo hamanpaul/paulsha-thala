@@ -77,7 +77,7 @@ git -C "$kept" show-ref --heads
 `pause --wait` 預設等 120 秒。`--timeout 0` 只核對一次，逾時退出碼為 5，請求仍有效。用 `status --text`、`next-step --claim ID` 或直接部署的 `repo list` 查狀態、理由、`opened_by`、`opened_unix` 和在途項目。時間為 Unix 秒。身分是執行 CLI 的 UID 或 SID，共用帳號無法區分個人。理由限 1 至 256 個字且不含控制字元，會存入資料庫並提供給 monitor，請勿填入機密。
 
 - 重複請求會回覆 `changed=false`，保留原理由。若在套用前已排入恢復，同一批處理後會保留原預留和合併順位。要避免解除較新的暫停，可用 `resume --claim claim-a --expect-seq N`，其中 N 取自原暫停的 `opened_seq`。
-- 單張和 repo 可同時暫停。恢復其中一層時留意回覆列出的其他範圍。要暫停整組請選父 claim 或 repo。父 claim 完成時仍會一併結案子 claim，結案也會結束該張的暫停請求。
+- 單張和 repo 可同時暫停。恢復其中一層時留意回覆列出的其他範圍。暫停父 claim 可暫緩整組結案，已建立的子 claim 仍可獨立派工。若要一起停派，請暫停 repo。父 claim 完成時仍會一併結案子 claim，結案也會結束該張的暫停請求。
 - 暫停跨重啟保留。可取消或先回答問題，恢復後才重新核對回答、授權、目標分支及 gate，從下一步繼續。暫停本身不扣重試，也不延長授權、逾時或保留期限。
 - 暫停不降低健康狀態。`intake`、`drain`、ReleaseSwitch、隔離事故和同步上游各自生效。維護切換期間不接受新的暫停或恢復，恢復也不會打開其他派工閘門。
 

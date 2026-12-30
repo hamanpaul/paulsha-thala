@@ -3896,6 +3896,53 @@ fn deleted_branch_cleanup_fixture(
 }
 
 #[test]
+fn m7_deleted_worktree_is_checked_again_if_its_path_reappears() {
+    let (runtime, config, connection, job, _, commit, _) =
+        deleted_branch_cleanup_fixture("reappeared");
+    let path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    assert!(!path.exists());
+    let reconcile =
+        || thala_daemon::worktree::worktree_reconcile(&config, &connection, 1_800_000_042);
+    assert!(reconcile().is_empty());
+
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    git.worktree_add(&path, &commit, None).unwrap();
+    assert!(path.join(".git").exists());
+    let entries = reconcile();
+    assert!(entries.is_empty(), "{entries:?}");
+    assert!(!path.exists(), "已登記 Deleted 的路徑重新出現時仍要清理");
+    assert_eq!(git.worktree_list().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn m7_deleted_worktree_with_a_symlink_parent_is_not_treated_as_absent() {
+    let (runtime, config, connection, job, ..) = deleted_branch_cleanup_fixture("redirected");
+    let parent = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref());
+    let outside = runtime.root.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::remove_dir(&parent).unwrap();
+    std::os::unix::fs::symlink(&outside, &parent).unwrap();
+    assert!(!parent.join(job.r#ref.attempt.to_string()).exists());
+
+    let entries = thala_daemon::worktree::worktree_reconcile(&config, &connection, 1_800_000_042);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::WorktreeKept
+                && entry.job.as_ref() == Some(&job.r#ref)),
+        "{entries:?}"
+    );
+    assert!(parent.is_symlink());
+    assert!(outside.is_dir());
+}
+
+#[test]
 fn s17f_2_reconcile_preserves_external_worktree_metadata_and_head_bitwise() {
     let runtime = TestRuntime::new().unwrap();
     let job = job(None);

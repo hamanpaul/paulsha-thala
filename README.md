@@ -92,9 +92,9 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 
 ### 直接部署多個 repo
 
-同 UID 直接部署可以把頂層的 `repo_id`、`repo_dir`、`forge` 移入 `repos` 清單。保留原 repo 的識別與 checkout，為新 repo 指定獨立的 Git 目錄和目標分支。離線變更前先備份整組部署。依[加入第二個 repo 的操作手冊](docs/m7-multi-repo-upgrade.md)準備 Rust 或 Python gate、種入並驗證，再核對退回條件。設定與資料庫的相容性詳見[多 repo 設計](docs/plans/m7-multi-repo-plan.md)。
+Linux 同 UID 直接部署可在服務執行中用 `thala-ctl repo add --repo team/beta --target-branch main <來源>` 加入第二個 repo，再用 `thala-ctl repo list` 查看載入狀態與可否派工。首次新增會保存原設定並自動轉成清單，保留原 checkout 與執行中的 job。需保留退回舊版的能力時，請先依[操作手冊](docs/m7-multi-repo-upgrade.md)備份整組部署。相容性詳見[多 repo 設計](docs/plans/m7-multi-repo-plan.md)。
 
-用 `thala admin check-config` 檢查登記，再以 `thala-ctl seed-repo <url|bundle> --repo <repo_id>` 種入。每個 repo 從自己的目標分支讀取 `.thala/gates/`，各自依序合併。使用 `thala status`、`thala decision-queue` 或 `thala doctor` 查看每張 claim 的 repo 和個別診斷。容器維持原有單 repo 設定。
+每個 repo 從自己的目標分支讀取 `.thala/gates/`，各自依序合併。使用 `thala status`、`thala decision-queue` 或 `thala doctor` 查看每張 claim 的 repo 和個別診斷。離線備援仍可用 `thala admin check-config` 與 `thala-ctl seed-repo <url|bundle> --repo <repo_id>`。容器維持原有單 repo 設定。
 
 Linux 同 UID 直接部署用 `thala-ctl sync-target --repo alpha [來源]` 快轉上游同名分支，省略來源時使用既有的 `origin`。同步只暫停指定 repo 的派工和合併，驗證物件與權限後自動恢復。來源、重試及未結案 claim 的影響見[日常同步上游](docs/m7-multi-repo-upgrade.md#sync-target)。
 

@@ -508,6 +508,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thala-domain",
  "thala-git",
  "thala-store",

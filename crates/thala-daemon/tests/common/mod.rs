@@ -1416,6 +1416,7 @@ pub(super) fn daemon_config(
     Ok(thala_daemon::config::DaemonConfig {
         repos: Vec::new(),
         run_dir: None,
+        repo_reload: None,
         paths: runtime.paths.clone(),
         repo_dir: runtime.repo_dir.to_string_lossy().into_owned(),
         harness_tables,

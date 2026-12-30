@@ -32,7 +32,7 @@ check_domain_deps() {
 # python regression（no-docker、隔離 HOME）：scripts/tests 與 docker/tests 中
 # 不由 cargo test 以 python3 子行程執行的 *_regressions.py。
 # 已由 cargo test 完整執行者不重複跑：m5_fault_gate、m5_rc、m5_rc_iso4_daemon_fixture、wp14、wp14b。
-# wp4a2-regressions.py 需 WP8_FAKE_HARNESS（cargo 產物），由 uid.rs 與 image_contract.rs 以具名子集執行，不納入。
+# wp4a2 只有 smoke shims 需要 cargo 產物，由 uid.rs 設定 WP8_FAKE_HARNESS 另跑。
 # 以 subshell 執行：HOME／PYTHONDONTWRITEBYTECODE 只在此函式內生效，EXIT trap 清除暫存 HOME，
 # 不影響之後的 windows／windows-clippy／domain-deps gate（R101-E2：曾洩漏已刪除的 HOME）。
 check_python() (
@@ -44,11 +44,16 @@ check_python() (
   # 保留每組原有的探索條件和 900 秒期限。各組獨用 HOME，依原順序顯示結果。
   for pat in 'scripts/tests/p13_batch*.py' 'docker/tests/m5_t0_*_regressions.py' \
              'docker/tests/m5_fixture_gate_regressions.py' 'docker/tests/m5_rc_uid_held_lease_regressions.py' \
-             'docker/tests/m5_sec2_regressions.py' 'docker/tests/wp14c_regressions.py'; do
+             'docker/tests/m5_sec2_regressions.py' 'docker/tests/wp14c_regressions.py' \
+             'docker/tests/wp4a2-regressions.py'; do
     i=${#pids[@]}
     (
       export HOME="$home/$i"
       mkdir "$HOME" || exit 1
+      # unittest discover 會跳過檔名含連字號的測試，改由該檔的 unittest.main() 執行。
+      if [[ "${pat##*/}" == *-* ]]; then
+        exec timeout 900 python3 -IB "$pat" </dev/null
+      fi
       exec timeout 900 python3 -I -m unittest discover -s "${pat%/*}" -p "${pat##*/}" </dev/null
     ) >"$home/$i.log" 2>&1 &
     pids+=("$!")

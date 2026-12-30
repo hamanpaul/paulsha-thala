@@ -32,7 +32,9 @@ pub fn spawn_with_stderr_log(command: &mut Command, runtime: &TestRuntime) -> io
         .path()
         .join(format!("daemon-stderr-{sequence}.log"));
     let file = fs::File::create(&path)?;
-    let child = command.stderr(Stdio::from(file)).spawn()?;
+    // 有些測試在測試程序內直接探測，同時其他測試在啟動 daemon。
+    command.stderr(Stdio::from(file));
+    let child = thala_daemon::platform::spawn_without_discovery_pipes(command)?;
     STDERR_LOGS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

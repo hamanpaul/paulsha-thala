@@ -43,6 +43,18 @@ pub enum LaunchError {
     Platform(String),
 }
 
+/// 啟動長時間執行的子程序，不讓它繼承同一程序中探測命令的管線。
+pub fn spawn_without_discovery_pipes(command: &mut Command) -> io::Result<Child> {
+    #[cfg(windows)]
+    {
+        windows_job::without_discovery_pipes(|| command.spawn())
+    }
+    #[cfg(not(windows))]
+    {
+        command.spawn()
+    }
+}
+
 /// Platform process-tree operations used by launch, inspect, and cancel.
 pub trait ProcessTreePort {
     fn spawn_wrapper(

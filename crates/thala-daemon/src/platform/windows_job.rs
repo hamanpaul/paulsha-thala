@@ -8,6 +8,7 @@ use std::mem::{size_of, size_of_val, zeroed};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
+use std::sync::{PoisonError, RwLock};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, SetLastError, ERROR_ALREADY_EXISTS, FALSE,
@@ -48,6 +49,18 @@ pub const PROCESS_STILL_ACTIVE: u32 = 259;
 const JOB_OBJECT_SPIKE_ACCESS: u32 =
     JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
 const DISCOVERY_TERMINATION_EXIT_CODE: u32 = 0xE000_0002;
+/// 探測命令的管線在建立子程序前後都是可繼承的。`std::process::Command` 會把這時所有可繼承的
+/// handle 交給它啟動的子程序；長時間執行的子程序拿到寫入端後，探測命令即使已結束也等不到 EOF。
+/// 探測之間以 handle 清單隔離，只取共用鎖。
+static DISCOVERY_PIPES: RwLock<()> = RwLock::new(());
+
+/// 在沒有探測管線可繼承時執行 `spawn`。
+pub fn without_discovery_pipes<T>(spawn: impl FnOnce() -> T) -> T {
+    let _exclusive = DISCOVERY_PIPES
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    spawn()
+}
 
 pub fn try_wait_discovery_process(process: &OwnedHandle) -> io::Result<Option<Option<i32>>> {
     // SAFETY: process is an open process handle retained by the caller.
@@ -103,6 +116,10 @@ fn spawn_discovery_process_with_before_create_and_assignment(
     before_create: impl FnOnce() -> io::Result<()>,
     before_assignment: impl FnOnce(HANDLE) -> io::Result<()>,
 ) -> io::Result<(OwnedHandle, u32, Option<File>, Option<File>)> {
+    // 先宣告，提早返回時才會在寫入端關閉之後釋放。
+    let shared = DISCOVERY_PIPES
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
     let (stdout_read, stdout_write) = create_inheritable_pipe()?;
     let (stderr_read, stderr_write) = create_inheritable_pipe()?;
     let stdin = open_inheritable_null()?;
@@ -204,6 +221,7 @@ fn spawn_discovery_process_with_before_create_and_assignment(
     drop(stdout_write);
     drop(stderr_write);
     drop(stdin);
+    drop(shared);
 
     if let Err(error) = before_assignment(thread.as_raw_handle()) {
         // SAFETY: process is still suspended and this function owns its process handle.
@@ -836,6 +854,11 @@ mod discovery_tests {
     use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::{ClaimId, JobId, StageId};
+    use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
+    use thala_domain::persona::Persona;
     use windows_sys::Win32::System::Threading::SuspendThread;
 
     #[derive(Default)]
@@ -951,6 +974,152 @@ mod discovery_tests {
         stdout.read_to_end(&mut output).unwrap();
         assert_eq!(exit_code, Some(0));
         assert!(String::from_utf8_lossy(&output).contains("codex fake 0.1.0"));
+    }
+
+    /// 探測管線已建立、探測程序還沒建立時，由另一個執行緒啟動長時間執行的子程序。
+    /// 沒有互斥時它會立即啟動並拿到寫入端；有互斥時要等寫入端關閉後才啟動。
+    fn assert_discovery_ends_beside(
+        start: impl FnOnce(
+                &std::path::Path,
+                BTreeMap<String, String>,
+                &std::path::Path,
+            ) -> std::process::Child
+            + Send
+            + 'static,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = current_executable_path().unwrap();
+        let fake = executable
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap()
+            .join("thala-fake-harness.exe");
+        assert!(fake.is_file(), "fake harness binary is missing");
+        let home = directory.path().to_string_lossy().into_owned();
+        let environment = |name: &str, scenario: serde_json::Value| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, scenario.to_string()).unwrap();
+            BTreeMap::from([
+                ("HOME".to_owned(), home.clone()),
+                ("USERPROFILE".to_owned(), home.clone()),
+                ("THALA_FAKE_AS".to_owned(), "codex".to_owned()),
+                (
+                    "THALA_FAKE_SCENARIO".to_owned(),
+                    path.to_string_lossy().into_owned(),
+                ),
+            ])
+        };
+        let slow = environment("slow.json", serde_json::json!({"sleep_ms": 30_000}));
+        let normal = environment("normal.json", serde_json::json!({}));
+        let job = create_named_job_object(&format!(
+            r"Local\thala-discovery-inherit-{}-{}",
+            std::process::id(),
+            directory.path().file_name().unwrap().to_string_lossy()
+        ))
+        .unwrap();
+        let (started_sender, started) = mpsc::channel();
+        let (program, root) = (fake.clone(), directory.path().to_path_buf());
+
+        let mut discovery = spawn_discovery_process_with_before_create_and_assignment(
+            &fake.to_string_lossy(),
+            &["--version".into()],
+            &normal,
+            &job,
+            || {
+                thread::spawn(move || {
+                    let _ = started_sender.send(start(&program, slow, &root));
+                });
+                thread::sleep(Duration::from_secs(1));
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        let mut long_running = started
+            .recv_timeout(Duration::from_secs(10))
+            .expect("long-running child was not started");
+
+        let mut stdout = discovery.2.take().unwrap();
+        let (output_sender, output) = mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = output_sender.send(stdout.read_to_end(&mut bytes).map(|_| bytes));
+        });
+        let output = output.recv_timeout(Duration::from_secs(5));
+        let still_running = long_running.try_wait().unwrap().is_none();
+        let _ = long_running.kill();
+        let _ = long_running.wait();
+        assert!(still_running, "the long-running child exited too early");
+        let output = output
+            .expect("discovery stdout must reach EOF while the long-running child is alive")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output).contains("codex fake 0.1.0"));
+    }
+
+    #[test]
+    fn windows_discovery_pipes_are_not_inherited_by_core() {
+        assert_discovery_ends_beside(|program, environment, _| {
+            let mut command = std::process::Command::new(program);
+            command
+                .arg("--version")
+                .env_clear()
+                .envs(environment)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            crate::platform::spawn_without_discovery_pipes(&mut command).unwrap()
+        });
+    }
+
+    #[test]
+    fn windows_discovery_pipes_are_not_inherited_by_job_wrapper() {
+        assert_discovery_ends_beside(|program, environment, root| {
+            let digest = Digest::of(&"discovery-pipes");
+            let launch = LaunchRecord {
+                format_version: 1,
+                job: JobRef {
+                    job: JobId::from("discovery-pipes"),
+                    attempt: 1,
+                },
+                claim: ClaimId::from("discovery-pipes"),
+                stage: StageId::from("discovery-pipes"),
+                persona: Persona::Builder,
+                kind: LaunchKind::Harness,
+                agent_model: AgentModel {
+                    harness: "codex".into(),
+                    model: "fake".into(),
+                },
+                shell: Shell::PowerShell,
+                shell_program: "pwsh".into(),
+                stage_contract_digest: digest,
+                input_manifest_digest: digest,
+                skill_list_digest: digest,
+                materialized_skills: Vec::new(),
+                skill_mount: root.join("mounts").to_string_lossy().into_owned(),
+                runtime_instance_id: "discovery-pipes".into(),
+                nonce: std::process::id().to_string(),
+                isolation: JobIsolation::SameUidOptIn,
+                worktree_path: None,
+                job_home: root.to_string_lossy().into_owned(),
+                argv: Vec::new(),
+                env: BTreeMap::new(),
+                uid_gid: None,
+                timeout_secs: 30,
+                launch_commit: None,
+                worktrees_before: std::collections::BTreeSet::new(),
+                seed_digests: BTreeMap::new(),
+                checkout_baseline_digest: None,
+                build_input: None,
+            };
+            crate::platform::windows::spawn_wrapper_with_executable(
+                program,
+                &root.join("launch.json").to_string_lossy(),
+                &root.join("daemon.json").to_string_lossy(),
+                &launch,
+                &environment,
+            )
+            .unwrap()
+        });
     }
 
     #[test]

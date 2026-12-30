@@ -49,9 +49,9 @@
 - 沿用全域派工順序與現有上限，不另設權重或保留額度。僅在沒有未結案 claim、未完成 git 操作及存留 worktree 時允許離線移除 repo，保留歷史資料。最終核准拒絕時結案，其他問題的拒絕語意另案處理。
 - 首輪以停止派工後離線修改設定為限。下節提議開放直接部署線上增減 repo。權重配置、每 repo 授權範本管理可後續處理。跨 repo 的單一 claim、跨主機執行與分散式狀態不在本次範圍。
 
-## T8 線上新增與移除 repo（提案，待審）
+## T8 線上新增與移除 repo
 
-**建議 daemon 與 Core 各自在下一輪重讀 repo 清單，服務持續執行。** 限 Linux 同 UID 受管直接部署。`daemon.json` 仍是唯一登記來源，無須新增資料表、常駐程序或控制通道。
+**daemon 與 Core 各自在下一輪重讀 repo 清單，服務持續執行。** 限 Linux 同 UID 受管直接部署。`daemon.json` 仍是唯一登記來源，無須新增資料表、常駐程序或控制通道。第一個 PR 交付重讀、`add` 與 `list`，第二個 PR 交付 `remove` 及移除後的驗證。
 
 | 作法 | 對執行中 job 的影響 |
 | --- | --- |
@@ -67,11 +67,29 @@
 
 ### 一致性與重試
 
-1. 共用 [sync-target 的單一 repo 鎖](https://github.com/hamanpaul/paulsha-thala/pull/170)。移除取該 checkout 的 `.git` 排他鎖，遇到同步未完成就拒絕。派工、啟動與合併沿用非阻塞共享鎖，其他 repo 繼續工作，無須全域 Drain。
+1. 鎖的順序固定為 **repo 鎖 → 設定目錄鎖 → SQLite**，不需要的步驟可略過。共用 [sync-target 的單一 repo 鎖](https://github.com/hamanpaul/paulsha-thala/pull/170)。移除取該 checkout 的 `.git` 排他鎖，遇到同步未完成就拒絕。派工、啟動與合併沿用非阻塞共享鎖，其他 repo 繼續工作，無須全域 Drain。CLI 限時等鎖，逾時指出正在等的對象。`submit` 只取設定目錄共享鎖再寫 SQLite，不反向取 repo 鎖。
 2. 公布設定時才短暫取得設定目錄的排他鎖，避免兩個寫入者互相覆蓋。鎖內重讀原檔、比對起始版本並重查條件，版本已變就重試。`submit` 自核對最新登記到提交完成持有該目錄的共享鎖。送件先完成時移除會看見 claim，移除先完成時送件會被拒絕。種入與網路操作都在鎖外。
 3. 沿用 [JSON 原子換檔](../../crates/thala-daemon/src/envelope_io.rs)流程，在設定檔同目錄以原擁有者、`0600` 寫入暫存檔，驗證、同步檔案、`rename`、同步父目錄。換檔前失敗保留原檔。若已放妥 checkout，重跑須核對來源、refs 與完整性才可沿用，衝突不覆寫。以 `rename` 為提交點。換檔後若中斷，重跑先讀現況，已達相同結果即成功，避免回蓋後續變更。
 4. 每個程序每輪固定使用一份已驗證設定，只允許登記增減及首次格式轉換。讀取失敗或夾帶全域變更就保留上次有效設定、回報原因並重試。取得 repo 鎖後再核對目前登記，過期的操作留待下一輪，特別防止舊單 repo 模式把新 repo 的 job 送到原 checkout。既有 job 照常收取。
 
-### 審過後驗收
+5. `add` 與 `remove` 在建立目錄、種入或備份前，先比對設定檔與兩個程序回報的全域設定摘要，公布前再確認一次。若已有尚未生效的全域變更，拒絕並提示先重啟。新 repo 的 checkout 無法使用時，逐一列出原因，其他 repo 照常派工、收取與合併。
+6. 移除後保留歷史查詢，候選 refs 及磁碟回收只走已登記 checkout。重開同一工作項目是再提交 claim，未登記時明確拒絕。若重新加入同一 ID，沿用原 checkout 與歷史，核對來源 HEAD 與分支 refs，列出不符的 ref 及兩端版本，禁止覆寫或重種。
 
-以自動化測試讓 alpha 的 job 跨過首次新增 beta，確認原 job 只收取一次並合併、beta 也能派工。逐一測試移除阻擋原因、並行送件與設定更新、種入及換檔中斷後重跑。另用隔離 instance 的真實服務新增、列出、移除，核對 daemon 與 Core 未重啟、原 checkout 和歷史仍在。手冊以新指令為主，離線操作移至備援章節。
+### 重讀範圍
+
+| 啟動時持有設定的位置 | 處理方式 |
+| --- | --- |
+| daemon 主迴圈、Core `run_loop`、單一 `GitCli` | 每輪更新。依 claim 路由派工、啟動、收取、gate、合併、worktree 及 candidate 清理。wrapper 依啟動時的 job 紀錄完成工作。 |
+| `schedule::tick_runtime`、磁碟守衛、UID 租約、GitHub | 每輪更新。Core 依該 repo 的 forge 提出觀測請求。已在途的觀測跑完，下一個 forge worker 使用新登記。`github::doctor_entries` 同步更新監控的共用 GitHub 額度。 |
+| 判斷服務 | 每輪更新登記所影響的 forge 憑證掃描範圍。provider、代理、定價與凍結價格表依全域設定或 SQLite 運作，與 repo 清單無關。 |
+| 排程與盤點、技能、監控、資源及版本 | 訂閱、slot、API budget、模型層級、背景盤點、技能掃描、外連取樣、monitor 端點與 consumer、release、runtime 及停止訊號與 repo 清單無關。監控從 SQLite 與執行中程序的回報讀狀態。 |
+
+### 首次轉換與退版
+
+首次換檔前在同目錄保存原始 `daemon.json`，權限 `0600`，不覆寫既有備份。**只換設定檔尚未改動 SQLite。從第一筆舊版無法解讀的寫入起，退版就需要轉換前同一時間點的完整備份。** [Core 登記 gate](../../crates/thala-daemon/src/core_loop.rs) 時，[store](../../crates/thala-store/src/write.rs) 會沿用舊版同內容的 revision，但 alpha 的新 gate 或新 revision 已會用 [repo 限定鍵](../../crates/thala-store/src/facts/gate_scope.rs)。因此即使 beta 尚無 claim，首次轉換的下一輪也可能越過界線。第二個 repo 的 claim 或清單專用的 worktree、forge 狀態同樣不能交給舊版。命令在換檔前警告，無法證明尚無此類寫入就按手冊完整還原。
+
+### 驗收
+
+第一個 PR 用自動化測試讓 alpha 的 job 跨過首次新增 beta，確認原 job 只收取一次並合併、beta 能派工，GitHub 觀測能讀到新增的 forge。涵蓋退版界線、備份、等鎖逾時、並行送件、未生效的全域變更、損壞 checkout 隔離與中斷重跑。
+
+第二個 PR 逐一測試移除阻擋原因與並行送件。只剩已結案 claim 時移除並重啟，檢查 `doctor --strict`、`status`、`admin check-config`、候選 refs、磁碟回收和多輪日誌，驗證拒絕重開與同 ID 重新加入。兩個 PR 各以隔離 instance 的真實服務核對操作期間 daemon 與 Core 未重啟，原 checkout 和歷史仍在。手冊以新指令為主，離線操作移至備援章節。

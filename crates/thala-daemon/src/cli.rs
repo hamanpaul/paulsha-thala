@@ -1047,6 +1047,29 @@ fn map_submit_write_error(error: StoreError) -> CliError {
     }
 }
 
+fn revision_connection(
+    config: &DaemonConfig,
+    claim: &str,
+) -> Result<StoreConnectionReceipt, CliError> {
+    let connection = open_checked_state(config)?;
+    if !config.repos.is_empty() {
+        let repo: Option<String> = connection
+            .query_row(
+                "SELECT repo FROM claims WHERE claim_id = ?1",
+                [claim],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| CliError::Store)?;
+        if repo.is_some_and(|id| !config.repos.iter().any(|r| r.repo_id == id)) {
+            return Err(CliError::Rejected(
+                "claim 的 repo 未登記，請先重新加入 repo",
+            ));
+        }
+    }
+    Ok(connection)
+}
+
 fn revise_spec(
     config: &DaemonConfig,
     claim: &str,
@@ -1060,7 +1083,7 @@ fn revise_spec(
     if spec.validate().is_err() {
         return Err(CliError::Input("spec 必須至少包含一項有效的驗收標準"));
     }
-    let connection = open_checked_state(config)?;
+    let connection = revision_connection(config, claim)?;
     let current_spec: Option<(String, u32)> = connection
         .query_row(
             "SELECT spec_id, spec_version FROM claims WHERE claim_id = ?1 AND closure_kind IS NULL",
@@ -1100,7 +1123,7 @@ fn revise_authorization(
     authorization
         .validate()
         .map_err(|_| CliError::Input("授權內容不合法：agent model 重複，或到期條件無效"))?;
-    let connection = open_checked_state(config)?;
+    let connection = revision_connection(config, claim)?;
     let current_version: Option<u32> = connection
         .query_row(
             "SELECT max(version) FROM authorization WHERE claim_id = ?1",

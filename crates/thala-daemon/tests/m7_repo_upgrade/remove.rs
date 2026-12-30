@@ -97,3 +97,183 @@ fn a_concurrent_submit_wins_while_remove_waits_for_the_repo_lock() {
         "未登記",
     );
 }
+
+fn wait_ticks(daemon: &mut DaemonProcess, config: &DaemonConfig) {
+    let tick = Path::new(&config.paths.state_dir).join("core-tick.json");
+    for _ in 0..3 {
+        let old = fs::metadata(&tick).unwrap().ino();
+        wait(daemon, || fs::metadata(&tick).unwrap().ino() != old);
+    }
+}
+
+#[test]
+fn removed_closed_claim_survives_restart_and_recovers_its_own_merge_and_refs() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (mut config, scenario) = setup(&alpha);
+    config.retention_secs = 8;
+    let (db, claim, _) = submit_alpha(&alpha, &config, &scenario);
+    let upstream = alpha.root.path().join("upstream");
+    alpha
+        .git_fixture(&[
+            "clone",
+            "--no-local",
+            alpha.repo_dir.to_str().unwrap(),
+            upstream.to_str().unwrap(),
+        ])
+        .unwrap();
+    let (mut daemon, path) = start(&alpha, &config);
+    ok(add(&path, &beta));
+    wait(&mut daemon, || {
+        list(&path).matches("可派工=是").count() == 2
+    });
+    let listed = load_runtime_config(&path).unwrap();
+    let git = GitCli::open(&alpha.repo_dir).unwrap();
+    let head = || git.resolve_ref("refs/heads/main").unwrap().unwrap();
+    let initial = GitCli::open(&upstream)
+        .unwrap()
+        .resolve_ref("refs/heads/main")
+        .unwrap()
+        .unwrap();
+    finish(&mut daemon, &alpha, &listed, &db, &claim);
+    let merged = head();
+    assert_ne!(initial, merged);
+    let before = facts::load_claim_facts(&db, &claim).unwrap().claim;
+    let inode = fs::metadata(&alpha.repo_dir).unwrap().ino();
+    wait(&mut daemon, || {
+        let live: i64 = db
+            .query_row(
+                "SELECT count(*) FROM worktrees WHERE deleted_seq IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        live == 0 && git.worktree_list().unwrap().len() == 1
+    });
+    let refs = || git.for_each_ref("refs/thala/candidates/").unwrap();
+    let saved = refs();
+    assert!(!saved.is_empty(), "測試需要保留尚未到期的 candidate ref");
+    let expiry: u64 = db
+        .query_row(
+            "SELECT max(retain_until_unix) FROM candidate_refs WHERE recycled_by IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(ok(remove(&path, ALPHA)).contains(alpha.repo_dir.to_str().unwrap()));
+    wait(&mut daemon, || !list(&path).contains(ALPHA));
+    let removed = load_runtime_config(&path).unwrap();
+    assert_eq!(removed.repos.len(), 1);
+    assert_eq!(removed.repos[0].repo_id, BETA);
+    drop(daemon);
+    let mut daemon = common::daemon::spawn_using_file(&alpha, &config, &path, &[]).unwrap();
+    let ready = Path::new(&config.paths.state_dir).join("daemon-ready.json");
+    let pid = daemon.id();
+    wait(&mut daemon, || {
+        fs::read(&ready)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|r| r["daemon_pid"] == pid)
+            && list(&path).contains("可派工=是")
+    });
+    wait(&mut daemon, || now() > expiry);
+    wait_ticks(&mut daemon, &config);
+    let log = common::daemon::stderr_text(&daemon);
+    assert!(
+        !log.contains("目標未登記") && !log.contains("無法回收 claim"),
+        "{log}"
+    );
+    ok(cli(&path, &["doctor", "--strict"]));
+    let status = ok(cli(&path, &["status", "--claim", claim.as_ref()]));
+    assert!(
+        status.contains(ALPHA) && status.contains(claim.as_ref()),
+        "{status}"
+    );
+    let check = ok(cli(&path, &["admin", "check-config"]));
+    assert!(check.contains(BETA) && !check.contains(ALPHA), "{check}");
+    let retention = ok(cli(&path, &["retention"]));
+    assert!(!retention.contains("無法判定"), "{retention}");
+    assert!(
+        !retention.contains(alpha.repo_dir.to_str().unwrap()),
+        "{retention}"
+    );
+    assert!(!thala_daemon::disk::volume_targets(&removed)
+        .iter()
+        .any(|(_, p, _)| p == &alpha.repo_dir));
+    assert_eq!(refs(), saved);
+    let submitted = alpha.root.path().join("submit-alpha.json");
+    rejected(
+        cli(&path, &["submit", "--file", submitted.to_str().unwrap()]),
+        "未登記",
+    );
+    let record: SubmitRecord = serde_json::from_slice(&fs::read(&submitted).unwrap()).unwrap();
+    let revise = alpha.root.path().join("revise.json");
+    for (flag, data) in [
+        ("--revise-spec", serde_json::to_vec(&record.spec).unwrap()),
+        (
+            "--revise-authorization",
+            serde_json::to_vec(&record.authorization).unwrap(),
+        ),
+    ] {
+        fs::write(&revise, data).unwrap();
+        rejected(
+            cli(
+                &path,
+                &[
+                    "submit",
+                    flag,
+                    claim.as_ref(),
+                    "--file",
+                    revise.to_str().unwrap(),
+                ],
+            ),
+            "repo 未登記",
+        );
+    }
+    let readd = |source: &Path| {
+        cli(
+            &path,
+            &["repo", "add", "--repo", ALPHA, source.to_str().unwrap()],
+        )
+    };
+    let mismatch = readd(&upstream);
+    let reason = String::from_utf8_lossy(&mismatch.stderr);
+    for expected in [
+        "refs/heads/main",
+        initial.as_ref(),
+        merged.as_ref(),
+        "保留的 checkout 本身",
+    ] {
+        assert!(reason.contains(expected), "{reason}");
+    }
+    rejected(mismatch, "來源與 checkout 不符");
+    assert_eq!(head(), merged);
+    assert_eq!(refs(), saved);
+    assert_eq!(load_runtime_config(&path).unwrap(), removed);
+    ok(readd(&alpha.repo_dir));
+    wait(&mut daemon, || {
+        list(&path).matches("可派工=是").count() == 2
+    });
+    assert_eq!(
+        load_runtime_config(&path)
+            .unwrap()
+            .for_repo(ALPHA)
+            .unwrap()
+            .repo_dir,
+        config.repo_dir
+    );
+    assert_eq!(fs::metadata(&alpha.repo_dir).unwrap().ino(), inode);
+    assert_eq!(head(), merged);
+    // 這次合併的 evidence 持續引用 candidate。過期和重新登記都不應刪掉它。
+    wait_ticks(&mut daemon, &config);
+    let restored = facts::load_claim_facts(&db, &claim).unwrap();
+    assert_eq!(restored.claim, before);
+    assert_eq!(refs(), saved);
+    for record in &restored.candidate_refs {
+        use thala_domain::candidate::{candidate_ref_recyclable, CandidateRefRetainReason};
+        assert!(matches!(
+            candidate_ref_recyclable(record, &restored, None, now() as i64),
+            Err(CandidateRefRetainReason::ReferencedByEvidence(_))
+        ));
+    }
+}

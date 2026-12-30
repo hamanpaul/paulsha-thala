@@ -57,6 +57,93 @@ fn register(
 }
 
 #[test]
+fn m7_logs_only_new_or_changed_failures_across_ticks() {
+    // 以同一個測試 binary 的 stderr 計算行數，避免把其他平行測試的訊息算進來。
+    if std::env::var_os("THALA_TEST_REPO_LOGS").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "core_loop::m7_repo_routing_tests::m7_logs_only_new_or_changed_failures_across_ticks", "--nocapture"])
+            .env("THALA_TEST_REPO_LOGS", "1")
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        let count = |message: &str| log.lines().filter(|line| line.contains(message)).count();
+        assert_eq!(
+            [
+                count("repo id wrong 不符"),
+                count("repo id changed 不符"),
+                count("repo=alpha 無法開啟 checkout"),
+                count("claim m7-alpha 的目標未登記"),
+                count("claim m7-alpha 無法載入 gate"),
+                log.lines()
+                    .filter(|line| line.starts_with(".thala/gates/bad.json"))
+                    .count(),
+            ],
+            [2, 1, 2, 3, 2, 1],
+            "{log}"
+        );
+        return;
+    }
+    let alpha = RepoFixture::init(false);
+    let state = RepoFixture::init(false);
+    let db = thala_store::connection::open_fixture_in_memory().unwrap();
+    let (registration, _, gate) = register(&db, "alpha", &alpha);
+    let mut config =
+        super::tests::m4_fixture_config(&state, &ClaimFactsBuilder::new("other").build());
+    let mut git = GitCli::open(alpha.dir.path()).unwrap();
+    let mut tips = TargetTipWatch::default();
+    let mut tick = |config: &DaemonConfig, rounds| {
+        for _ in 0..rounds {
+            run_tick(
+                &db,
+                config,
+                "m7-logs",
+                JobIsolation::SameUidOptIn,
+                &mut git,
+                &mut tips,
+            )
+            .unwrap();
+        }
+    };
+    config.repo_dir = registration.repo_dir.clone();
+    config.repo_id = "wrong".into();
+    tick(&config, 5);
+    config.repo_id = "changed".into();
+    tick(&config, 5);
+    config.repo_id = "alpha".into();
+    alpha.commit_file(".thala/gates/bad.json", b"{", "單一 repo 無效 gate");
+    tick(&config, 5);
+    config.repo_id = "wrong".into();
+    tick(&config, 1);
+    config.repo_id.clear();
+    config.repo_dir.clear();
+    config.repos = vec![registration.clone()];
+    config.repos[0].target_branch = Some("other".into());
+    tick(&config, 5);
+    let mut repaired = gate;
+    repaired.id = "bad".into();
+    let path = ".thala/gates/bad.json";
+    for _ in 0..2 {
+        config.repos[0] = registration.clone();
+        tick(&config, 5);
+        alpha.commit_file(path, &serde_json::to_vec(&repaired).unwrap(), "修好 gate");
+        tick(&config, 1);
+        config.repos[0].repo_dir = alpha
+            .dir
+            .path()
+            .join("missing")
+            .to_string_lossy()
+            .into_owned();
+        tick(&config, 5);
+        config.repos[0] = registration.clone();
+        tick(&config, 1);
+        alpha.commit_file(path, b"{", "再次破壞 gate");
+    }
+}
+
+#[test]
 fn same_gate_revision_and_branch_use_each_checkout_and_recover_independently() {
     let alpha = RepoFixture::init(false);
     let beta = RepoFixture::init(false);

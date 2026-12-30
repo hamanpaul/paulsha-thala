@@ -870,6 +870,7 @@ pub enum DoctorKind {
     ReleaseRolledBack,
     ForgeBudgetExhausted,
     ForgeDegraded,
+    ForgeNotApplicable,
     RetentionFailed,
     ThalaRefResidual,
     SkillGenerationIncomplete,

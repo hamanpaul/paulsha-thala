@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::monitor::Fixture;
 use serde_json::Value;
@@ -116,6 +116,52 @@ fn monitor_and_snapshot_keep_repo_identity_for_old_projections() {
             "team/beta"
         );
         assert_eq!(seq(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn same_uid_forge_is_not_applicable_in_doctor_text_and_json() {
+    let (fixture, mut config) = two_repos();
+    config.managed_release = true;
+    config.core_uid = None;
+    config.persona_uids.clear();
+    let access = thala_daemon::config::ForgeAccessRecord {
+        repo_slug: "example/repo".into(),
+        token_file: "forge/token".into(),
+        hourly_request_limit: 5,
+        periodic_secs: 600,
+    };
+    let connection = fixture.open_database();
+    let isolation = Some(thala_domain::job::JobIsolation::SameUidOptIn);
+    assert!(thala_daemon::github::doctor_entries(&connection, &config, isolation, 10).is_empty());
+    config.repos[1].forge = Some(access);
+    let single = config.for_repo("team/beta").unwrap();
+    let _server = fixture.start_server();
+    for config in [single.as_ref(), &config] {
+        let entries = thala_daemon::github::doctor_entries(&connection, config, isolation, 10);
+        assert_eq!(entries.len(), 1);
+        thala_daemon::envelope_io::write_doctor_entries(
+            Path::new(&config.paths.state_dir),
+            &entries,
+        )
+        .unwrap();
+        let doctor = json(&fixture, config, &["doctor", "--json", "--strict"]);
+        let entries = doctor["entries"].as_array().unwrap();
+        let forge = entries
+            .iter()
+            .find(|entry| entry["kind"] == "forge_not_applicable")
+            .unwrap_or_else(|| panic!("{entries:?}"));
+        assert!(!entries
+            .iter()
+            .any(|entry| entry["kind"] == "forge_degraded"));
+        let text = run(&fixture, config, &["doctor", "--text"]);
+        assert!(text.contains("forge 查詢不適用"), "{text}");
+        assert!(text.contains("同 UID"), "{text}");
+        assert!(!text.contains("forge 服務降級"), "{text}");
+        if !config.repos.is_empty() {
+            assert!(forge["detail"].as_str().unwrap().contains("repo team/beta"));
+        }
     }
 }
 
@@ -262,14 +308,44 @@ fn multiple_repos_share_the_audit_database_and_job_diagnostics() {
     }
 }
 
-// 多 repo 只支援 Linux 直接部署。Windows 對 backup_database 開啟的唯讀檔案
-// 呼叫 sync_all 會拒絕存取，無法進入這裡要驗證的還原與資料遺失檢查。
+fn two_repo_backup() -> (Fixture, DaemonConfig, PathBuf) {
+    let (fixture, config) = two_repos();
+    let backup = fixture.runtime.root.path().join("backups/both.sqlite");
+    let digest =
+        thala_daemon::release::backup_database(Path::new(&config.paths.state_db), &backup).unwrap();
+    assert_eq!(thala_daemon::release::sha256(&backup).unwrap(), digest);
+    (fixture, config, backup)
+}
+
+fn claim_ids(db: &rusqlite::Connection) -> Vec<String> {
+    let mut rows = db
+        .prepare("SELECT claim_id FROM claims ORDER BY claim_id")
+        .unwrap();
+    rows.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn multiple_repos_backup_is_reopenable_and_refuses_overwrite() {
+    let (fixture, config, backup) = two_repo_backup();
+    fixture.seed_claim_with("after-backup", |f| f.claim.repo = "team/beta".into());
+    let error = thala_daemon::release::backup_database(Path::new(&config.paths.state_db), &backup)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("backup already exists"),
+        "{error}"
+    );
+    let copy = thala_store::connection::open_read_only(&backup).unwrap();
+    assert_eq!(claim_ids(&copy), ["monitor-beta", "monitor-claim"]);
+}
+
+// 多 repo 直接部署限 Linux。Windows 的 open_for_restore 無法驗證既有資料庫的維護鎖身分。
 #[cfg(target_os = "linux")]
 #[test]
 fn multiple_repos_can_restore_a_stopped_database_with_the_existing_loss_check() {
-    let (fixture, config) = two_repos();
-    let backup = fixture.runtime.root.path().join("backups/both.sqlite");
-    thala_daemon::release::backup_database(Path::new(&config.paths.state_db), &backup).unwrap();
+    let (fixture, config, backup) = two_repo_backup();
     fixture.seed_claim_with("after-backup", |f| f.claim.repo = "team/beta".into());
     let mut args = vec!["volume", "restore-backup", backup.to_str().unwrap()];
     let refused = common::cli::run(&fixture.runtime, &config, &args).unwrap();
@@ -278,16 +354,7 @@ fn multiple_repos_can_restore_a_stopped_database_with_the_existing_loss_check() 
         String::from_utf8_lossy(&refused.stderr).contains("--accept-loss"),
         "{refused:?}"
     );
-    let ids = || {
-        let db = fixture.open_database();
-        let mut rows = db
-            .prepare("SELECT claim_id FROM claims ORDER BY claim_id")
-            .unwrap();
-        rows.query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    };
+    let ids = || claim_ids(&fixture.open_database());
     assert_eq!(ids(), ["after-backup", "monitor-beta", "monitor-claim"]);
     args.push("--accept-loss");
     assert!(run(&fixture, &config, &args).contains("已還原"));

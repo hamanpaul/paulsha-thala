@@ -6,9 +6,10 @@ use super::{
     ForgeAccessRecord, ForgeError, ForgeObjectKey, ForgePort, ForgeRefreshIntent,
     ForgeRefreshReason, GhCli, Seq,
 };
-use crate::config::DaemonConfig;
+use crate::config::{DaemonConfig, DeploymentKind};
 use rusqlite::Connection;
 use std::io;
+use thala_domain::job::JobIsolation;
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 use thala_store::connection::StoreError;
 
@@ -26,6 +27,14 @@ pub(crate) fn enabled(access: &ForgeAccessRecord) -> bool {
 }
 
 impl DaemonConfig {
+    /// 允許同 UID 的部署仍可能以分離 UID 執行，依 daemon 實際採用的隔離模式判斷。
+    pub(crate) fn forge_not_applicable(&self, isolation: Option<JobIsolation>) -> bool {
+        cfg!(unix)
+            && self.deployment == DeploymentKind::Local
+            && isolation == Some(JobIsolation::SameUidOptIn)
+            && self.forge_uid.is_none()
+    }
+
     /// 沿用唯一的 GitHub API 視窗。清單模式採有效設定中最小的上限，不依 repo 數放大。
     pub(crate) fn forge_hourly_limit(&self) -> Option<u32> {
         if self.repos.is_empty() {
@@ -156,14 +165,25 @@ where
 pub fn doctor_entries(
     connection: &Connection,
     config: &DaemonConfig,
+    isolation: Option<JobIsolation>,
     now: u64,
 ) -> Vec<DoctorEntry> {
+    crate::monitor::m4::forge::configure(config);
+    let same_uid_without_forge_uid = config.forge_not_applicable(isolation);
+    let not_applicable = || DoctorEntry {
+        kind: DoctorKind::ForgeNotApplicable,
+        claim: None,
+        job: None,
+        detail: "同 UID 直接部署未設定獨立的 forge UID，PR 與 issue 的 snapshot 不會更新。".into(),
+    };
     if config.repos.is_empty() {
+        if same_uid_without_forge_uid && config.forge.as_ref().is_some_and(enabled) {
+            return vec![not_applicable()];
+        }
         return super::doctor_entry(connection, config, now)
             .into_iter()
             .collect();
     }
-    crate::monitor::m4::forge::configure(config);
     let limit = config.forge_hourly_limit();
     config
         .repos
@@ -178,6 +198,8 @@ pub fn doctor_entries(
             };
             let mut entry = if !enabled(access) {
                 degraded("forge 設定無效".to_owned())
+            } else if same_uid_without_forge_uid {
+                not_applicable()
             } else if let Err(error) = GhCli::from_config(config, access) {
                 degraded(format!("forge 憑證無法使用，{error}"))
             } else {

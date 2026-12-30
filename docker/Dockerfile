@@ -243,6 +243,11 @@ RUN set -eux; \
     chown "${THALA_CORE_UID}:${THALA_CORE_UID}" /state; chmod 0700 /state; \
     chmod 0755 /git /claim /releases /skills /run/thala /run/thala-cred-src; \
     python3 /usr/share/thala/generate-default-config.py /usr/share/thala/harness /opt/thala/daemon.default.json; \
+    # 同 UID 換版比對用。保留直接部署的 gate 工具及選用的 Copilot 額度命令，不作為啟動設定。
+    set -- --same-uid-root /__data__ --same-uid-run /__run__ --program-prefix /__program__ --managed-release; \
+    python3 /usr/share/thala/generate-default-config.py /usr/share/thala/harness /opt/thala/daemon.direct.default.json "$@"; \
+    python3 /usr/share/thala/generate-default-config.py /usr/share/thala/harness /opt/thala/daemon.direct.copilot.json "$@" --copilot-enable; \
+    chmod 0444 /opt/thala/daemon.direct.*.json; \
     ln -sf /opt/thala/daemon.default.json /etc/thala/daemon.json; \
     chmod 0444 /opt/thala/daemon.default.json /usr/share/thala/uids.env /usr/share/thala/versions.env; \
     chmod 0555 /usr/share/thala/ci-fake-gh; \

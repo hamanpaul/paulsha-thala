@@ -630,6 +630,11 @@ fn handle_command(
             }
             let claim = claim.map(ClaimId::from);
             let mut status = status_view(config, claim.as_ref())?;
+            if config.forge_not_applicable(status.runtime.isolation) {
+                status.runtime.refresh.retain(|record| {
+                    record.kind != thala_domain::release::RefreshKind::ForgeRefresh
+                });
+            }
             if status.degraded {
                 report_offline(config, false, stderr)?;
             }
@@ -2852,6 +2857,7 @@ fn doctor_kind_label(kind: DoctorKind) -> &'static str {
         DoctorKind::ReleaseRolledBack => "release 已回退",
         DoctorKind::ForgeBudgetExhausted => "forge API 額度耗盡",
         DoctorKind::ForgeDegraded => "forge 服務降級",
+        DoctorKind::ForgeNotApplicable => "forge 查詢不適用",
         DoctorKind::RetentionFailed => "保留清理失敗",
         DoctorKind::ThalaRefResidual => "Thala ref 殘留",
         DoctorKind::SkillGenerationIncomplete => "skill 世代未完成",

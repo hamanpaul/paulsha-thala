@@ -56,6 +56,79 @@ fn add(path: &Path, beta: &TestRuntime) -> Output {
     add_from(path, &beta.repo_dir)
 }
 
+#[test]
+fn m7_cli_stopped_daemon_keeps_status_readable_but_fails_strict_doctor() {
+    let alpha = TestRuntime::new().unwrap();
+    let (config, _) = setup(&alpha);
+    let (daemon, path) = start(&alpha, &config);
+    let live = cli(&path, &["doctor", "--strict"]);
+    assert!(live.status.success(), "{live:?}");
+    let status = cli(&path, &["status"]);
+    assert!(
+        status.status.success() && status.stderr.is_empty(),
+        "{status:?}"
+    );
+    drop(daemon);
+    assert!(list(&path).contains("請先確認 daemon"));
+    let strict = cli(&path, &["doctor", "--strict"]);
+    let status = cli(&path, &["status"]);
+    let stale: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert!(status.status.success() && stale["degraded"] == true);
+    assert_eq!(
+        strict.status.code(),
+        Some(3),
+        "status={:?}, doctor --strict={:?}",
+        status.status.code(),
+        strict.status.code()
+    );
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("daemon"));
+    for args in [
+        &["status"][..],
+        &["status", "--runtime"],
+        &["status", "--text"],
+        &["doctor"],
+    ] {
+        let output = cli(&path, args);
+        assert!(output.status.success(), "{args:?} {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("離線"),
+            "{args:?} {output:?}"
+        );
+    }
+}
+
+#[test]
+fn m7_config_repo_add_forge_error_hides_invalid_values() {
+    let alpha = TestRuntime::new().unwrap();
+    let (config, _) = setup(&alpha);
+    let (_daemon, path) = start(&alpha, &config);
+    let forge = alpha.root.path().join("forge.json");
+    fs::write(
+        &forge,
+        r#"{"token_file":"private-value","private-value":true}"#,
+    )
+    .unwrap();
+    let output = cli(
+        &path,
+        &[
+            "repo",
+            "add",
+            "--repo",
+            BETA,
+            "--forge-config",
+            forge.to_str().unwrap(),
+            "unused",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let detail = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        detail.contains("forge") && detail.contains("line") && detail.contains("column"),
+        "{detail}"
+    );
+    assert!(!detail.contains("private-value"));
+}
+
 fn add_from(path: &Path, source: &Path) -> Output {
     cli(
         path,

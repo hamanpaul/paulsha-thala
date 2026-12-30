@@ -36,23 +36,38 @@ fn awaiting_approval(view: &thala_domain::projection::DerivedViewRecord) -> bool
         .any(|q| matches!(q, Question::FinalApproval(_)))
 }
 
-fn advance_gate(alpha: &TestRuntime, ship_required: bool) -> Gate {
-    let path = alpha.repo_dir.join(".thala/gates/integration.json");
+fn upstream(alpha: &TestRuntime) -> TestRuntime {
+    let source = TestRuntime::new().unwrap();
+    source
+        .git_fixture(&["fetch", alpha.repo_dir.to_str().unwrap(), "main"])
+        .unwrap();
+    source
+        .git_fixture(&["reset", "--hard", "FETCH_HEAD"])
+        .unwrap();
+    source
+}
+
+fn advance_gate(alpha: &TestRuntime, config: &DaemonConfig, ship_required: bool) -> Gate {
+    let source = upstream(alpha);
+    let path = source.repo_dir.join(".thala/gates/integration.json");
     let mut gate: Gate = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     gate.revision.0 += 1;
     gate.ship_required = ship_required;
     gate.implementation_paths
         .insert(gate.how_to_execute.clone());
     fs::write(&path, serde_json::to_vec(&gate).unwrap()).unwrap();
-    alpha
-        .git_fixture(&[
-            "commit",
-            "-qm",
-            "gate",
-            "--",
-            ".thala/gates/integration.json",
-        ])
-        .unwrap();
+    source.git_fixture(&["commit", "-qam", "gate"]).unwrap();
+    let output = common::cli::run(
+        alpha,
+        config,
+        &["sync-target", source.repo_dir.to_str().unwrap()],
+    )
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        common::worktree::checkout(alpha),
+        common::worktree::checkout(&source)
+    );
     gate
 }
 
@@ -62,7 +77,7 @@ fn newer_ship_required_gate_triggers_planning_without_rewriting_pins() {
     let (config, scenario) = setup(&alpha);
     let (db, id, instance) = submit_alpha(&alpha, &config, &scenario);
     tick(&alpha, &config, &instance);
-    let v2 = advance_gate(&alpha, true);
+    let v2 = advance_gate(&alpha, &config, true);
     tick(&alpha, &config, &instance);
     let state = facts::load_claim_facts(&db, &id).unwrap();
     assert_eq!(
@@ -132,7 +147,7 @@ fn fast_forward_registers_gates_on_open_claim_tick_and_renews_ship_evidence() {
         .merge_queue
         .position
         .is_none());
-    let v2 = advance_gate(&alpha, false);
+    let v2 = advance_gate(&alpha, &config, false);
     let second = common::worktree::checkout(&alpha);
     assert_eq!(
         facts::load_claim_facts(&db, &id).unwrap().gates,
@@ -176,7 +191,7 @@ fn fast_forward_registers_gates_on_open_claim_tick_and_renews_ship_evidence() {
     let done = wait_for_claim(&mut daemon, &db, &id, |view| view.closed);
     assert!(matches!(done.claim.closure, Some(Closure::Done(_))));
     drop(daemon);
-    advance_gate(&alpha, false);
+    advance_gate(&alpha, &config, false);
     tick(&alpha, &config, &instance);
     assert_eq!(facts::load_claim_facts(&db, &id).unwrap().gates, done.gates);
 }
@@ -194,13 +209,7 @@ fn beta_merges_during_alpha_fetch_then_alpha_jobs_read_the_new_objects() {
     let a = submit(&db, &alpha, &config, &alpha, ALPHA).claim;
     let b = submit(&db, &alpha, &config, &beta, BETA).claim;
 
-    let source = TestRuntime::new().unwrap();
-    source
-        .git_fixture(&["fetch", alpha.repo_dir.to_str().unwrap(), "main"])
-        .unwrap();
-    source
-        .git_fixture(&["reset", "--hard", "FETCH_HEAD"])
-        .unwrap();
+    let source = upstream(&alpha);
     fs::write(source.repo_dir.join("upstream.txt"), "alpha").unwrap();
     fs::write(
         source.repo_dir.join("expected.py"),

@@ -9671,6 +9671,21 @@ pub fn apply_answer_request_for_tick(
             close_claim_tx(tx, &claim, &closure, closure_unix, retain_until)?;
             return Ok(true);
         }
+        if computed_outcome == "applied"
+            && matches!(
+                question,
+                thala_domain::next_step::Question::FinalApproval(_)
+            )
+        {
+            // 核准與同題其餘回答的失效必須一起提交。Core 即使已讀入這批回答，
+            // 逐筆查回 outcome 時也不會拿舊的下一步再套用一次。其他問題照常處理。
+            tx.execute(
+                "UPDATE answer_requests SET outcome = 'question_not_open', processed_seq = ?1
+                 WHERE claim_id = ?2 AND question_json = ?3 AND outcome IS NULL
+                   AND origin <> 'manual_recovery'",
+                params![sqlite_seq(processed_seq)?, claim.as_ref(), question_json],
+            )?;
+        }
         Ok(false)
     })
 }

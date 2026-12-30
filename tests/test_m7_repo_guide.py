@@ -17,11 +17,33 @@ def examples(language):
 
 
 class UpgradeGuide(unittest.TestCase):
-    def test_seed_guide_bundle_and_run_candidate_python(self):
+    def setUp(self):
         # 沿用種入測試的環境，包含隔離的 HOME 與不會呼叫主機服務的命令。
-        fixture = seed.SeedRepo()
+        fixture = self.fixture = seed.SeedRepo()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
+
+    def test_convert_old_settings_without_retargeting(self):
+        fixture = self.fixture
+        snippet = next(block for block in examples("bash") if block.startswith("alpha_id="))
+        script = snippet.split("<<'PYTHON'\n", 1)[1].split("\nPYTHON", 1)[0]
+        for old_id in ["", "alpha"]:
+            original = {"repo_id": old_id, "repo_dir": str(fixture.alpha),
+                        "forge": {"repo_slug": "team/alpha"}, "managed_release": True}
+            fixture.config.write_text(json.dumps(original), encoding="utf-8")
+            target = fixture.root / "daemon.next.json"
+            fixture.command("python3", "-I", "-c", script, fixture.root, "alpha",
+                            fixture.alpha, fixture.beta)
+            actual = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(fixture.config.read_text(encoding="utf-8")), original)
+            self.assertEqual(actual, {"managed_release": True, "repos": [
+                {"repo_id": "alpha", "repo_dir": str(fixture.alpha), "forge": original["forge"]},
+                {"repo_id": "team/beta", "repo_dir": str(fixture.beta), "target_branch": "main"},
+            ]})
+            target.unlink()
+
+    def test_seed_guide_bundle_and_run_candidate_python(self):
+        fixture = self.fixture
         rust, python, config = map(json.loads, examples("json"))
         self.assertEqual((rust["id"], rust["revision"]), (python["id"], python["revision"]))
         self.assertEqual(rust["required_environment"], "runner=cargo-test")

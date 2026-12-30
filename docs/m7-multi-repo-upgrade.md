@@ -2,7 +2,7 @@
 
 這份手冊適用於已完成安裝的 Linux 受管直接部署。原有 Rust repo 稱為 `alpha`，新增的 Python repo 稱為 `team/beta`。兩者沿用同一個 Core、SQLite、agent 與全域額度。各自有獨立的 checkout、gate 和依目標分支排序的 merge queue。只想更新程式而維持單 repo 時，保留原設定即可。
 
-**先確認適用範圍。** 這次變更需要停機。容器部署仍維持單 repo。直接部署須為 `deployment=local`、`managed_release=true`、`same_uid_execution_enabled=true`。同帳號的 job 能讀取部署憑證和修改另一個 repo 的檔案，只納入可信任的專案。每張 claim 仍須有 `authorization.same_uid_opt_in=true`，最終核准前依 [M6 Q53](m6-spec.md) 在另一份 checkout 獨立重跑檢查。
+**先確認適用範圍。** 這次變更需要停機。容器部署仍維持單 repo。直接部署須為 `deployment=local`、`managed_release=true`、`same_uid_execution_enabled=true`。同帳號的 job 能讀取部署憑證和修改另一個 repo 的檔案，只納入可信任的專案。要以同 UID 派工，每張 claim 仍須有 `authorization.same_uid_opt_in=true`，最終核准前依 [M6 Q53](m6-spec.md) 在另一份 checkout 獨立重跑檢查。
 
 ## 1. 記下原部署與目標
 
@@ -44,7 +44,7 @@ Core 從每個 claim 的目標分支 tip 讀取 `.thala/gates/<id>.json`，檔�
 
 ### Rust 的 alpha
 
-適用於有 `Cargo.lock`、函式庫和測試的 Rust 專案。`.thala/gates/integration.json` 可寫成以下內容。
+適用於有 `Cargo.lock`、函式庫和測試的 Rust 專案。受管直接部署的 [wrapper](../crates/thala-daemon/src/wrapper.rs) 會為 job 設定離線 Cargo，使用 `paths.program_root/cargo-vendor`。先確認該目錄可讀且已涵蓋鎖定的相依套件。缺少套件時要先準備相容的 runtime。`.thala/gates/integration.json` 可寫成以下內容。
 
 ```json
 {
@@ -177,7 +177,34 @@ PY
 
 若原本設定了 `forge`，完整保留在原 repo 下。另一筆有需要時另設其 `repo_slug` 與存取設定。Linux 上的 [實際 forge 呼叫](../crates/thala-daemon/src/github.rs) 仍要求獨立的 `forge_uid`，同 UID 產生器預設不提供。這份流程可驗證本機 Git，不能據此判定已能操作遠端。不要以部署帳號填補獨立 UID。
 
-將完整新設定先存成同目錄下的 `daemon.next.json`，核對差異與原檔擁有者。以下先用新版本的 CLI 檢查暫存檔，看到 `repo=alpha` 與 `repo=team/beta` 且無錯誤才換檔。
+以下範例將完整新設定寫入同目錄下尚不存在的 `daemon.next.json`。請先把 `alpha_id` 換成步驟 3 確認過的原識別，原本為空也必須先核對歷史。這個範例只為 beta 啟用本機 Git。
+
+```bash
+alpha_id=alpha
+python3 -I - "$C" "$alpha_id" "$alpha" "$S/git/team/beta" <<'PYTHON'
+from pathlib import Path
+import json
+import sys
+
+directory = Path(sys.argv[1])
+old_id, old_dir, new_dir = sys.argv[2:]
+config = json.loads((directory / "daemon.json").read_text(encoding="utf-8"))
+if "repos" in config or config.get("repo_dir") != old_dir:
+    raise SystemExit("設定不是預期的原單 repo")
+if not old_id or config.pop("repo_id", "") not in ("", old_id):
+    raise SystemExit("請核對原 repo 識別")
+first = {"repo_id": old_id, "repo_dir": config.pop("repo_dir")}
+forge = config.pop("forge", None)
+if forge is not None:
+    first["forge"] = forge
+config["repos"] = [first, {"repo_id": "team/beta", "repo_dir": new_dir, "target_branch": "main"}]
+with (directory / "daemon.next.json").open("x", encoding="utf-8") as output:
+    json.dump(config, output, ensure_ascii=False, indent=2)
+    output.write("\n")
+PYTHON
+```
+
+在本機核對差異與原檔擁有者。以下先用新版本的 CLI 檢查暫存檔，看到 `repo=alpha` 與 `repo=team/beta` 且無錯誤才換檔。
 
 ```bash
 chmod 0600 "$C/daemon.next.json"

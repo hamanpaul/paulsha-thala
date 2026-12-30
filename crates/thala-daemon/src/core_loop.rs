@@ -12195,6 +12195,10 @@ mod m5_exit_p10b_tests;
 mod m5_r102_f20_tests;
 
 #[cfg(test)]
+#[path = "../tests/m7_git_retry/core_loop_tests.rs"]
+mod m7_git_retry_tests;
+
+#[cfg(test)]
 #[path = "../tests/m5_v8_merge_queue/core_loop_tests.rs"]
 mod m5_v8_merge_queue_tests;
 

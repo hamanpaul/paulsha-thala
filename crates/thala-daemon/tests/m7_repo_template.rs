@@ -146,7 +146,10 @@ fn preview_resolves_only_the_named_repo_by_criterion_id_without_a_database() {
         site.put(repo, &defaults);
         let input = request(repo);
         let record = site.preview(&input);
-        assert_eq!(record, site.preview(&input));
+        let claim = format!("claim-{}", thala_domain::digest::Digest::of(&input));
+        assert_eq!(record["claim"], claim);
+        assert_eq!(record["budget"]["id"], format!("budget-{claim}"));
+        assert_eq!(record["spec"]["id"], format!("spec-{claim}"));
         assert_eq!(record["repo"], repo);
         assert_eq!(record["target_branch"], branch);
         assert_eq!(record["authorization"], defaults["authorization"]);
@@ -163,12 +166,43 @@ fn preview_resolves_only_the_named_repo_by_criterion_id_without_a_database() {
             spec["jev_fields"]["agent_model_context"],
             record["authorization"]["allowed_agent_models"]
         );
+        let mut changed = defaults;
+        changed["authorization"]["same_uid_opt_in"] = json!(false);
+        let file = site.put(repo, &changed);
+        let updated = site.preview(&input);
+        assert_eq!(updated["claim"], claim);
+        assert_eq!(updated["authorization"]["same_uid_opt_in"], false);
+        fs::remove_file(file).unwrap();
         let full = site.invoke(&record, &["--dry-run"]);
         assert!(full.status.success(), "{full:?}");
         assert_eq!(
             serde_json::from_slice::<Value>(&full.stdout).unwrap(),
             record
         );
+    }
+}
+
+#[test]
+fn gate_revision_or_unknown_verification_fields_cannot_be_silently_dropped() {
+    let site = Site::new();
+    for verification in [
+        json!({"machine_gate":{"gate":"integration","revision":1}}),
+        json!({"review":{"independence":"different_agent_model","optional":true}}),
+        json!({"machine_gate":{"gate":" "}}),
+    ] {
+        let mut invalid = template("alpha");
+        invalid["verification_by_id"]["AC-1"] = verification;
+        site.put("alpha", &invalid);
+        let reason = site.refused(&request("alpha"));
+        assert!(
+            reason.contains("alpha.json") && reason.contains("AC-1"),
+            "{reason}"
+        );
+        site.put("alpha", &template("alpha"));
+        let mut override_input = request("alpha");
+        override_input["spec"]["acceptance_criteria"][1]["verification"] =
+            invalid["verification_by_id"]["AC-1"].take();
+        assert!(site.refused(&override_input).contains("AC-1"));
     }
 }
 

@@ -23,7 +23,7 @@ struct Template {
     workflow: WorkflowKind,
     budget_limit: Units,
     spec: SpecDefaults,
-    verification_by_id: BTreeMap<String, VerificationKind>,
+    verification_by_id: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +38,14 @@ struct SpecDefaults {
     touched_areas: Vec<String>,
     uncertainty: String,
     candidate_context: String,
+}
+
+// 既有 VerificationKind 允許略過多餘欄位。簡式送件須拒絕會被丟棄的內容（如 gate revision）。
+fn valid_verification(raw: &Value) -> bool {
+    VerificationKind::deserialize(raw).is_ok_and(|kind| {
+        json!(kind) == *raw
+            && !matches!(kind, VerificationKind::MachineGate { gate } if gate.as_ref().trim().is_empty())
+    })
 }
 
 fn read_template(path: &Path, repo: &str) -> Result<Template, CliError> {
@@ -69,6 +77,13 @@ fn read_template(path: &Path, repo: &str) -> Result<Template, CliError> {
     let template: Template = serde_json::from_reader(file).map_err(|e| reject(&e.to_string()))?;
     if template.repo != repo {
         return Err(reject("repo 與送件不符"));
+    }
+    for (id, value) in &template.verification_by_id {
+        if id.trim().is_empty() || !valid_verification(value) {
+            return Err(reject(&format!(
+                "verification_by_id 的 {id} 格式錯誤，gate 只填識別"
+            )));
+        }
     }
     let auth = &template.authorization;
     if auth.version != 1
@@ -153,17 +168,23 @@ impl Template {
             let ac = criterion
                 .as_object_mut()
                 .ok_or(CliError::Input("驗收標準格式錯誤"))?;
-            if !ac.contains_key("verification") {
-                let id = ac
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or(CliError::Input("驗收標準缺少 id"))?;
+            let id = ac
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or(CliError::Input("驗收標準缺少 id"))?;
+            if let Some(value) = ac.get("verification") {
+                if !valid_verification(value) {
+                    return Err(CliError::ConfigRejected(format!(
+                        "驗收標準 {id} 的 verification 格式錯誤"
+                    )));
+                }
+            } else {
                 let verification = self.verification_by_id.get(id).ok_or_else(|| {
                     CliError::ConfigRejected(format!(
                         "驗收標準 {id} 缺少 verification，範本也沒有對應項目"
                     ))
                 })?;
-                ac.insert("verification".into(), json!(verification));
+                ac.insert("verification".into(), verification.clone());
             }
             ac.entry("gherkin").or_insert(json!([]));
         }

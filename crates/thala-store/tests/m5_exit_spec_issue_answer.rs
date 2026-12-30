@@ -68,6 +68,65 @@ fn overridden_findings(
 }
 
 #[test]
+fn m7_all_dismissed_asks_for_disposition_until_the_main_agent_selects_repair() {
+    use thala_domain::ids::NonEmptyString;
+
+    let mut facts = ClaimFactsBuilder::new("dismissed")
+        .accepted_candidate("tree-dismissed", "T0")
+        .build();
+    let claim = facts.claim.id.clone();
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("dismissed-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(claim.clone()),
+            Units(50),
+        )
+        .unwrap(),
+    );
+    let review = facts
+        .evidence
+        .iter_mut()
+        .find(|e| matches!(e.producer, EvidenceProducer::Reviewer { .. }))
+        .unwrap();
+    let evidence = review.id.clone();
+    let dismissed = FindingDisposition::Dismissed {
+        reason: NonEmptyString::new("交主 agent 確認").unwrap(),
+    };
+    review.verdict = EvidenceVerdict::Fail {
+        findings: [FIRST, SECOND]
+            .map(|id| Finding {
+                id: id.into(),
+                disposition: dismissed.clone(),
+            })
+            .into(),
+    };
+    let db = thala_store::connection::open_in_memory().unwrap();
+    write_claim_facts_fixture(&db, &facts).unwrap();
+    let question = Question::FindingDisposition {
+        evidence: evidence.clone(),
+        finding: FIRST.into(),
+    };
+    let asked = derive(&db, &claim);
+    assert_eq!(
+        asked.actions(),
+        &[NextAction::AskMainAgent(question.clone())]
+    );
+    assert!(overridden_findings(&db, &claim, &evidence).is_empty());
+
+    // 主 agent 明確選擇修復後，另一項仍為 dismissed，應照常派 builder。
+    assert_eq!(
+        answer(&db, &claim, &question, FindingDisposition::Repair),
+        "applied"
+    );
+    assert_eq!(overridden_findings(&db, &claim, &evidence), [FIRST]);
+    assert!(matches!(
+        derive(&db, &claim).actions(),
+        [NextAction::ReadyJob(job)] if job.stage == StageId::from("build")
+    ));
+}
+
+#[test]
 fn m5_exit_b06_spec_issue_answered_with_repair_dispatches_builder() {
     let mut facts = ClaimFactsBuilder::new("claim-exit-b06")
         .accepted_candidate("tree-claim-exit-b06", "T0")

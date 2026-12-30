@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::TestRuntime;
-use thala_daemon::config::{DaemonConfig, RepoConfig};
+use thala_daemon::config::{DaemonConfig, RepoRegistrationRecord};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerKind, Units};
 use thala_domain::candidate::Surface;
 use thala_domain::closure::Closure;
@@ -284,7 +284,7 @@ fn single_repo_upgrades_and_resumes_both_claims_on_the_same_store() {
     config.repo_dir.clear();
     config.repos = [(BETA, &beta), (ALPHA, &alpha)]
         .into_iter()
-        .map(|(repo, checkout)| RepoConfig {
+        .map(|(repo, checkout)| RepoRegistrationRecord {
             repo_id: repo.into(),
             repo_dir: checkout.repo_dir.to_str().unwrap().into(),
             target_branch: Some("main".into()),

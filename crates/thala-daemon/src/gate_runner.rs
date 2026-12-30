@@ -1446,8 +1446,7 @@ fn read_baseline(
     runtime_dir: &Path,
     launch: &LaunchRecord,
 ) -> io::Result<Vec<thala_domain::job::TrackedFileBaseline>> {
-    let baseline: Vec<thala_domain::job::TrackedFileBaseline> =
-        crate::envelope_io::read_json(runtime_dir.join("baseline.json"))?;
+    let baseline = crate::envelope_io::read_baseline_json(runtime_dir)?;
     if launch.checkout_baseline_digest != Some(thala_domain::digest::Digest::of_slice(&baseline)) {
         return Err(invalid_data(
             "checkout baseline digest does not match launch record",

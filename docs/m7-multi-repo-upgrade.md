@@ -342,7 +342,9 @@ git -C "$beta" show refs/heads/main:.thala/gates/integration.json
 
 只有在原本已開放派工、確認本次持有 Drain 且已獲准恢復時，將 `seq` 設為步驟 3 記錄的 `opened_seq`，執行 `"$ctl" exec drain --reopen --expect-seq "$seq"`，再執行 `"$ctl" health`。保留原本的停工、停止送件或其他閘門。Drain 尚開啟時 health 可能顯示降級。
 
-啟用 forge 定期刷新時，`health` 會按每個 repo 的週期檢查。某個 repo 刷新逾期超過三個週期，其他 repo 的成功紀錄不會清除這項降級。請檢查該 repo 的憑證與待處理請求。
+同 UID 直接部署沒有獨立的 `forge_uid` 時，`health` 略過 forge 刷新，`status --runtime` 的 `refresh` 也不列出 `forge_refresh`。`docker_api_probe` 等其他刷新仍照常檢查。單有「forge 查詢不適用」這項診斷時，`doctor --strict` 會通過。
+
+forge 查詢適用且啟用定期刷新時，`health` 會按每個 repo 的週期檢查。某個 repo 刷新逾期超過三個週期，其他 repo 的成功紀錄不會清除這項降級。請檢查該 repo 的憑證與待處理請求。
 
 恢復送件後才用兩份已核准的完整 `SubmitRecord` 驗證。兩個 `claim` 必須全域唯一。第一份填原 `repo` 及 `target_branch`，第二份填 `team/beta` 與 `main`，分別附上該 claim 的 spec、授權、budget 和 workflow。多 repo 不使用未指定 repo 的 `--smoke`。
 

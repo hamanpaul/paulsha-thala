@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
+use thala_domain::job::JobIsolation;
 use thala_domain::projection::{
     DoctorEntry, DoctorKind, MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
 };
@@ -104,8 +105,7 @@ fn classify_runtime(
         age.or_else(|| file_age_secs(&state_dir.join("daemon-ready.json"), now))
             .unwrap_or_default(),
     );
-    let store = read_store(config, now_unix, started_unix)?;
-    let (gates, refresh, forge_overdue) = store.unwrap_or_default();
+    let (gates, mut refresh, connection) = read_store(config)?;
     if open_gate(&gates, DispatchGateReason::DockerApiReachable) {
         return Ok(HealthClass::Unhealthy("DockerApiReachable gate 未關閉"));
     }
@@ -115,13 +115,19 @@ fn classify_runtime(
         return Ok(fault_health);
     }
 
-    if !monitor_replied(config) {
-        return Ok(HealthClass::Unhealthy("monitor 無回應"));
-    }
+    let isolation = monitor_isolation(config)?;
 
     if let Some(detail) = degraded_gate(&gates) {
         return Ok(HealthClass::Degraded(detail));
     }
+    let forge_overdue = if config.forge_not_applicable(isolation) {
+        refresh.retain(|record| record.kind != RefreshKind::ForgeRefresh);
+        false
+    } else if let Some(connection) = connection {
+        repo_forge_overdue(&connection, config, now_unix, started_unix)?
+    } else {
+        false
+    };
     if forge_overdue || refresh_overdue(config, &refresh, now_unix, started_unix) {
         return Ok(HealthClass::Degraded("刷新逾期"));
     }
@@ -215,17 +221,13 @@ fn read_storage_fault(path: &Path, now_unix: u64) -> Result<Option<u64>, CliErro
 type StoreSnapshot = (
     Vec<thala_domain::release::DispatchGateRecord>,
     Vec<RefreshFreshnessRecord>,
-    bool,
+    Option<thala_store::connection::StoreConnectionReceipt>,
 );
 
-fn read_store(
-    config: &DaemonConfig,
-    now_unix: u64,
-    started_unix: u64,
-) -> Result<Option<StoreSnapshot>, CliError> {
+fn read_store(config: &DaemonConfig) -> Result<StoreSnapshot, CliError> {
     let path = Path::new(&config.paths.state_db);
     if !path.is_file() {
-        return Ok(None);
+        return Ok(StoreSnapshot::default());
     }
     let connection = thala_store::connection::open_read_only(path)
         .map_err(|_| health_unhealthy("狀態庫無法讀取"))?;
@@ -233,6 +235,15 @@ fn read_store(
         .map_err(|_| health_unhealthy("狀態庫無法讀取"))?;
     let refresh = thala_store::facts::load_refresh_freshness(&connection)
         .map_err(|_| health_unhealthy("狀態庫無法讀取"))?;
+    Ok((gates, refresh, Some(connection)))
+}
+
+fn repo_forge_overdue(
+    connection: &rusqlite::Connection,
+    config: &DaemonConfig,
+    now_unix: u64,
+    started_unix: u64,
+) -> Result<bool, CliError> {
     // 共用 worker 的全域紀錄不能代表每個 repo。只看各自定期刷新的 provider 鍵。
     for repo in &config.repos {
         let Some(forge) = repo
@@ -243,15 +254,15 @@ fn read_store(
             continue;
         };
         let baseline =
-            thala_store::forge::provider_refresh_baseline(&connection, &repo.repo_id, started_unix)
+            thala_store::forge::provider_refresh_baseline(connection, &repo.repo_id, started_unix)
                 .map_err(|_| health_unhealthy("狀態庫無法讀取"))?;
         if baseline.is_some_and(|last| {
             now_unix.saturating_sub(last) > forge.periodic_secs.saturating_mul(OVERDUE_PERIODS)
         }) {
-            return Ok(Some((gates, refresh, true)));
+            return Ok(true);
         }
     }
-    Ok(Some((gates, refresh, false)))
+    Ok(false)
 }
 
 fn unhealthy_doctor(entries: &[DoctorEntry]) -> Option<&'static str> {
@@ -346,15 +357,15 @@ fn period_secs(config: &DaemonConfig, kind: RefreshKind) -> Option<u64> {
     }
 }
 
-fn monitor_replied(config: &DaemonConfig) -> bool {
+fn monitor_isolation(config: &DaemonConfig) -> Result<Option<JobIsolation>, CliError> {
     let request = MonitorRequest {
         protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::Status { claim: None },
     };
-    matches!(
-        crate::monitor::client::request(&config.paths.monitor_endpoint, &request),
-        Ok(MonitorReply::Status(_))
-    )
+    match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
+        Ok(MonitorReply::Status(status)) => Ok(status.runtime.isolation),
+        _ => Err(health_unhealthy("monitor 無回應")),
+    }
 }
 
 fn file_age_secs(path: &Path, now: SystemTime) -> Option<u64> {

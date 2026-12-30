@@ -1,2 +1,2 @@
 - 同時設定多個 pi profile 時，Core 依模型所屬 profile 的餘額判斷能否派工。即使其他 profile 仍有餘額，也不會保留預算不足的 job。
-- 同 UID 直接部署缺少獨立的 forge UID 時，`doctor` 對已設定的 repo 顯示「forge 查詢不適用」。PR 與 issue 的 snapshot 不會更新，查詢權限維持原樣。
+- 同 UID 直接部署沒有獨立的 forge UID 時，`doctor` 顯示「forge 查詢不適用」，`health` 和 `status --runtime` 略過 forge 刷新，其他刷新仍照常檢查。

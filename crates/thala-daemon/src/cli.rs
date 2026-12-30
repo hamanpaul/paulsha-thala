@@ -630,6 +630,11 @@ fn handle_command(
             }
             let claim = claim.map(ClaimId::from);
             let mut status = status_view(config, claim.as_ref())?;
+            if config.forge_not_applicable(status.runtime.isolation) {
+                status.runtime.refresh.retain(|record| {
+                    record.kind != thala_domain::release::RefreshKind::ForgeRefresh
+                });
+            }
             if status.degraded {
                 report_offline(config, false, stderr)?;
             }

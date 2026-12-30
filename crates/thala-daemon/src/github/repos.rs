@@ -27,6 +27,14 @@ pub(crate) fn enabled(access: &ForgeAccessRecord) -> bool {
 }
 
 impl DaemonConfig {
+    /// 允許同 UID 的部署仍可能以分離 UID 執行，依 daemon 實際採用的隔離模式判斷。
+    pub(crate) fn forge_not_applicable(&self, isolation: Option<JobIsolation>) -> bool {
+        cfg!(unix)
+            && self.deployment == DeploymentKind::Local
+            && isolation == Some(JobIsolation::SameUidOptIn)
+            && self.forge_uid.is_none()
+    }
+
     /// 沿用唯一的 GitHub API 視窗。清單模式採有效設定中最小的上限，不依 repo 數放大。
     pub(crate) fn forge_hourly_limit(&self) -> Option<u32> {
         if self.repos.is_empty() {
@@ -161,11 +169,7 @@ pub fn doctor_entries(
     now: u64,
 ) -> Vec<DoctorEntry> {
     crate::monitor::m4::forge::configure(config);
-    // 允許同 UID 的部署仍可能以分離 UID 執行，依 daemon 實際採用的隔離模式判斷。
-    let same_uid_without_forge_uid = cfg!(unix)
-        && config.deployment == DeploymentKind::Local
-        && isolation == Some(JobIsolation::SameUidOptIn)
-        && config.forge_uid.is_none();
+    let same_uid_without_forge_uid = config.forge_not_applicable(isolation);
     let not_applicable = || DoctorEntry {
         kind: DoctorKind::ForgeNotApplicable,
         claim: None,

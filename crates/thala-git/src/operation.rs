@@ -294,6 +294,10 @@ impl GitCli {
             source_commit.as_ref().into(),
         ];
         let output = self.run_raw(args.iter())?;
+        if !output.status.success() && (output.status.code() != Some(1) || output.stdout.is_empty())
+        {
+            return Err(self.status_error(args.iter(), &output));
+        }
         let tree = output
             .stdout
             .split(|byte| *byte == 0)
@@ -305,9 +309,6 @@ impl GitCli {
         let tree = TreeId::from(tree);
         if output.status.success() {
             return Ok((tree, None));
-        }
-        if output.status.code() != Some(1) {
-            return Err(self.command_error(args.iter(), &output.stderr));
         }
         let binary_conflicts = merge_tree_binary_conflict_paths(&output.stdout);
         let mut stages: BTreeMap<String, [Option<(String, String)>; 3]> = BTreeMap::new();

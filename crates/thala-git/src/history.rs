@@ -7,7 +7,7 @@ use thala_domain::git_operation::ExpectedResult;
 use thala_domain::ids::{BranchName, CommitId, RepoId, TreeId};
 use thala_domain::ports::{GitHistoryPort, MergePreview, Relation};
 use thala_domain::ship_candidate::{
-    ConflictHunk, DiffRegion, MergeStrategy, ResolutionDiff, TargetTip,
+    ConflictHunk, ConflictInfo, DiffRegion, MergeStrategy, ResolutionDiff, TargetTip,
 };
 
 use crate::cli::{GitCli, GitCliError};
@@ -115,7 +115,7 @@ impl GitCli {
     }
 
     /// --quiet 讓不存在的 revision 以 1 且無診斷結束，其他失敗不能解讀為不存在。
-    fn verified_revision(&self, revision: String) -> Result<Option<CommitId>, GitCliError> {
+    fn verified_revision(&self, revision: String) -> Result<Option<String>, GitCliError> {
         let args = [
             OsString::from("rev-parse"),
             OsString::from("--verify"),
@@ -130,17 +130,43 @@ impl GitCli {
                 if oid.trim().is_empty() {
                     return Err(GitCliError::Parse("rev-parse returned no object".into()));
                 }
-                Ok(Some(CommitId::from(oid.trim())))
+                Ok(Some(oid.trim().to_owned()))
             }
             Some(1) if output.stderr.is_empty() => Ok(None),
             _ => Err(self.status_error(args, &output)),
         }
     }
 
+    // 完整的物件名即使不存在也能通過裸 rev-parse。只有查詢失敗時才逐一
+    // 驗證輸入的物件與型別，正常路徑不增加 Git 子程序。
+    fn missing_input(&self, inputs: &[&str], kind: &str) -> Result<bool, GitCliError> {
+        for input in inputs {
+            if self
+                .verified_revision(format!("{input}^{{{kind}}}"))?
+                .is_none()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn history_result<T>(
+        &self,
+        inputs: &[&str],
+        result: Result<T, GitCliError>,
+    ) -> Result<Option<T>, GitCliError> {
+        match result {
+            Err(GitCliError::Command { .. }) if self.missing_input(inputs, "commit")? => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
     pub fn branch_tip(&self, branch: &BranchName) -> Result<CommitId, GitCliError> {
-        Ok(self
-            .verified_revision(format!("refs/heads/{}", branch.as_ref()))?
-            .unwrap_or_else(|| CommitId::from("")))
+        Ok(CommitId::from(
+            self.verified_revision(format!("refs/heads/{}", branch.as_ref()))?
+                .unwrap_or_default(),
+        ))
     }
 
     pub fn branch_contains(
@@ -148,16 +174,18 @@ impl GitCli {
         branch: &BranchName,
         commit: &CommitId,
     ) -> Result<bool, GitCliError> {
+        let reference = format!("refs/heads/{}", branch.as_ref());
         let args = [
             OsString::from("merge-base"),
             OsString::from("--is-ancestor"),
             commit.as_ref().into(),
-            format!("refs/heads/{}", branch.as_ref()).into(),
+            reference.as_str().into(),
         ];
         let output = self.run_raw(&args)?;
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
+            _ if self.missing_input(&[commit.as_ref(), &reference], "commit")? => Ok(false),
             _ => Err(self.status_error(args, &output)),
         }
     }
@@ -166,13 +194,19 @@ impl GitCli {
         if self.is_shallow_boundary(commit)? {
             return Ok(None);
         }
-        let output = self.run([
-            "rev-list",
-            "--parents",
-            "-n1",
-            "--end-of-options",
-            commit.as_ref(),
-        ])?;
+        let Some(output) = self.history_result(
+            &[commit.as_ref()],
+            self.run([
+                "rev-list",
+                "--parents",
+                "-n1",
+                "--end-of-options",
+                commit.as_ref(),
+            ]),
+        )?
+        else {
+            return Ok(None);
+        };
         let line = output_text(output.stdout, "rev-list --parents")?;
         let mut tokens = line.split_whitespace();
         tokens
@@ -198,7 +232,11 @@ impl GitCli {
             source.as_ref().into(),
         ];
         let output = self.run_raw(&args)?;
-        if !matches!(output.status.code(), Some(0 | 1)) {
+        if !output.status.success() && (output.status.code() != Some(1) || output.stdout.is_empty())
+        {
+            if self.missing_input(&[target.commit.as_ref(), source.as_ref()], "commit")? {
+                return Ok(empty_preview());
+            }
             return Err(self.status_error(args, &output));
         }
         let text = output_text(output.stdout, "merge-tree")?;
@@ -235,11 +273,13 @@ impl GitCli {
         expected: &ExpectedResult,
     ) -> Result<Option<CommitId>, GitCliError> {
         let reference = format!("refs/heads/{}", branch.as_ref());
-        let output = self.run([
-            OsString::from("rev-list"),
-            OsString::from("--end-of-options"),
-            reference.into(),
-        ])?;
+        let Some(output) = self.history_result(
+            &[&reference],
+            self.run(["rev-list", "--end-of-options", &reference]),
+        )?
+        else {
+            return Ok(None);
+        };
         let commits = output_text(output.stdout, "rev-list target history")?;
         for line in commits.lines() {
             let candidate = CommitId::from(line.trim());
@@ -328,6 +368,62 @@ impl GitCli {
         }
     }
 
+    pub fn changed_paths_checked(
+        &self,
+        base: &CommitId,
+        commit: &CommitId,
+    ) -> Result<Option<std::collections::BTreeSet<String>>, GitCliError> {
+        self.history_result(
+            &[base.as_ref(), commit.as_ref()],
+            self.touched_paths(commit, base),
+        )
+    }
+
+    pub fn conflict_preview_matches(
+        &self,
+        source: &CommitId,
+        target: &CommitId,
+        expected_tree: &TreeId,
+        expected_conflict: Option<&ConflictInfo>,
+    ) -> Result<bool, GitCliError> {
+        let preview = self.history_result(
+            &[source.as_ref(), target.as_ref()],
+            self.form_ship_candidate_preview_with_conflicts(source, target),
+        )?;
+        Ok(preview.is_some_and(|(tree, conflict)| {
+            &tree == expected_tree && conflict.as_ref() == expected_conflict
+        }))
+    }
+
+    /// 外層只回報無法查詢 Git。缺少 tree 或差異超出可驗證範圍時，
+    /// 內層保留原有診斷，讓領域繼續要求最終核准。
+    pub fn resolution_diff_query(
+        &self,
+        auto_merge: &TreeId,
+        resolved: &TreeId,
+    ) -> Result<Result<ResolutionDiff, String>, GitCliError> {
+        let mut args = resolution_diff_config();
+        args.extend([
+            OsString::from("diff"),
+            OsString::from("--no-ext-diff"),
+            OsString::from("--no-textconv"),
+            OsString::from("--no-color"),
+            OsString::from("--no-renames"),
+            OsString::from("--unified=0"),
+            auto_merge.as_ref().into(),
+            resolved.as_ref().into(),
+        ]);
+        let output = match self.run(args) {
+            Err(error @ GitCliError::Command { .. })
+                if self.missing_input(&[auto_merge.as_ref(), resolved.as_ref()], "tree")? =>
+            {
+                return Ok(Err(error.to_string()));
+            }
+            other => other?,
+        };
+        Ok(parse_resolution_regions(&output.stdout).map(|regions| ResolutionDiff { regions }))
+    }
+
     pub fn reachable_checked(&self, commit: &CommitId) -> Result<bool, GitCliError> {
         if self
             .verified_revision(format!("{}^{{commit}}", commit.as_ref()))?
@@ -376,10 +472,7 @@ impl GitHistoryPort for GitCli {
         strategy: MergeStrategy,
     ) -> MergePreview {
         self.merge_preview_checked(target, source, strategy)
-            .unwrap_or_else(|_| MergePreview {
-                result_tree: TreeId::from(""),
-                conflicts: Vec::new(),
-            })
+            .unwrap_or_else(|_| empty_preview())
     }
 
     fn find_by_expected_result(
@@ -433,21 +526,8 @@ impl GitHistoryPort for GitCli {
         auto_merge: &TreeId,
         resolved: &TreeId,
     ) -> Result<ResolutionDiff, String> {
-        let mut args = resolution_diff_config();
-        args.extend([
-            OsString::from("diff"),
-            OsString::from("--no-ext-diff"),
-            OsString::from("--no-textconv"),
-            OsString::from("--no-color"),
-            OsString::from("--no-renames"),
-            OsString::from("--unified=0"),
-            auto_merge.as_ref().into(),
-            resolved.as_ref().into(),
-        ]);
-        let output = self.run(args).map_err(|error| error.to_string())?;
-        Ok(ResolutionDiff {
-            regions: parse_resolution_regions(&output.stdout)?,
-        })
+        self.resolution_diff_query(auto_merge, resolved)
+            .map_err(|error| error.to_string())?
     }
 
     fn changed_paths(
@@ -460,6 +540,13 @@ impl GitHistoryPort for GitCli {
 
     fn reachable(&self, commit: &CommitId) -> Option<bool> {
         self.reachable_checked(commit).ok()
+    }
+}
+
+fn empty_preview() -> MergePreview {
+    MergePreview {
+        result_tree: TreeId::from(""),
+        conflicts: Vec::new(),
     }
 }
 

@@ -108,7 +108,7 @@ impl Deployment {
             .collect();
         config.validate().unwrap();
         let scenario = serde_json::json!({
-            "paid_call":false,"model":first.agent_model.model,"skill_usage_reported":true,
+            "paid_call":false,"model":first.agent_model.model,
             "write_file":"builder-output.txt","write_content":"candidate output\n",
             "git_actions":[["add","builder-output.txt"],["commit","--quiet","-m","builder output"]]
         });
@@ -227,12 +227,12 @@ fn m7_repo_launch_harvest_uses_own_git_and_retries_after_checkout_recovers() {
     site.launch(2);
     let first = GitCli::open(&site.config.repos[0].repo_dir).unwrap();
     let second = GitCli::open(&site.config.repos[1].repo_dir).unwrap();
-    let harvest = |site: &Deployment| {
+    let harvest = |site: &Deployment, supplied: Option<&GitCli>| {
         thala_daemon::harvest::harvest_ready_jobs_for_test(
             &site.db,
             &site.config,
             &site.instance,
-            &first,
+            supplied,
             &RealBinaryWrapperTree::new(&site.config),
             now(),
         )
@@ -260,7 +260,7 @@ fn m7_repo_launch_harvest_uses_own_git_and_retries_after_checkout_recovers() {
         assert_eq!(own.for_each_ref(&branch).unwrap(), vec![(branch, head)]);
     };
     site.config.repos[0].target_branch = Some("other".into());
-    harvest(&site);
+    harvest(&site, Some(&first));
     assert!(matches!(site.state(0), JobState::Launched(_)));
     verify(1, &second, &first, &site);
     site.config.repos[0].target_branch = Some("main".into());
@@ -269,10 +269,10 @@ fn m7_repo_launch_harvest_uses_own_git_and_retries_after_checkout_recovers() {
         .join("missing")
         .to_string_lossy()
         .into_owned();
-    harvest(&site);
+    harvest(&site, None);
     assert!(matches!(site.state(0), JobState::Launched(_)));
     site.config.repos[0].repo_dir = original;
-    harvest(&site);
+    harvest(&site, None);
     verify(0, &first, &second, &site);
     verify(1, &second, &first, &site);
 }

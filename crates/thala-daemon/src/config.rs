@@ -245,8 +245,17 @@ impl DaemonConfig {
             .iter()
             .find(|entry| entry.repo_id == repo_id)
             .ok_or_else(|| invalid_config("未登記的 repo"))?;
+        self.scoped_repo(repo, false).map(std::borrow::Cow::Owned)
+    }
+
+    /// 種入前可尚無 checkout，已存在的每層目錄仍須與啟動時通過相同檢查。
+    pub(crate) fn scoped_repo(
+        &self,
+        repo: &RepoRegistrationRecord,
+        allow_missing: bool,
+    ) -> io::Result<Self> {
         let git = Path::new(&repo.repo_dir).join(".git");
-        check_directory_chain(&git.join("objects"), false)?;
+        check_directory_chain(&git.join("objects"), allow_missing)?;
         for relative in ["commondir", "objects/info/alternates"] {
             match std::fs::symlink_metadata(git.join(relative)) {
                 Ok(_) => return Err(invalid_config("多 repo 需要各自獨立的 Git 物件庫")),
@@ -263,11 +272,11 @@ impl DaemonConfig {
             &mut scoped.paths.worktree_root,
             &mut scoped.paths.isolation_root,
         ] {
-            let target = Path::new(path).join(REPO_SUBDIR).join(repo_id);
+            let target = Path::new(path).join(REPO_SUBDIR).join(&repo.repo_id);
             check_directory_chain(&target, true)?;
             *path = target.to_string_lossy().into_owned();
         }
-        Ok(std::borrow::Cow::Owned(scoped))
+        Ok(scoped)
     }
 
     /// 舊版沒有 repo_id 的設定維持既有行為。清單模式一律核對完整識別。

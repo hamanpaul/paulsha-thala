@@ -263,3 +263,56 @@ fn m7_missing_target_branch_replans_like_v0_0_3() {
     assert_eq!(fixture.cli.resolve_ref("refs/heads/main").unwrap(), None);
     assert_missing_gate_input_replans(&mut fixture, &connection, &facts);
 }
+
+#[test]
+fn m7_resolution_binary_diff_requires_approval_without_aborting_query() {
+    use thala_domain::ports::GitHistoryPort;
+    let (fixture, connection, facts, _) = p9_ship_fixture();
+    let before = fixture.commit_file("conflict.bin", &[0, 1], "before");
+    let after = fixture.commit_file("conflict.bin", &[0, 2], "after");
+    let auto_merge = fixture.cli.tree_of(&before).unwrap();
+    let resolved = fixture.cli.tree_of(&after).unwrap();
+    let history = ConflictPreviewHistory::new(&facts, &fixture.cli, Some(&connection));
+    let error = history
+        .resolution_diff_checked(&auto_merge, &resolved)
+        .unwrap_err();
+    assert!(error.contains("Binary files"), "{error}");
+    history.check_queries().unwrap();
+}
+
+#[test]
+fn m7_resolution_missing_tree_requires_approval_without_aborting_query() {
+    use thala_domain::{ids::TreeId, ports::GitHistoryPort};
+    let (fixture, connection, facts, _) = p9_ship_fixture();
+    let tree = fixture.cli.tree_of(&facts.merge_queue.current_tip).unwrap();
+    let missing = TreeId::from("5".repeat(tree.as_ref().len()));
+    let history = ConflictPreviewHistory::new(&facts, &fixture.cli, Some(&connection));
+    for (auto_merge, resolved) in [(&missing, &tree), (&tree, &missing)] {
+        assert!(history
+            .resolution_diff_checked(auto_merge, resolved)
+            .is_err());
+        history.check_queries().unwrap();
+    }
+}
+
+#[test]
+fn m7_resolution_git_spawn_failure_aborts_query() {
+    use thala_domain::ports::GitHistoryPort;
+    let (mut fixture, connection, facts, form) = p9_ship_fixture();
+    let GitOperationIntent::FormShipCandidate {
+        source_commit,
+        target,
+        ..
+    } = form
+    else {
+        unreachable!();
+    };
+    let auto_merge = fixture.cli.tree_of(&target.commit).unwrap();
+    let resolved = fixture.cli.tree_of(&source_commit).unwrap();
+    fixture.cli.git_bin = fixture.dir.path().join("missing-git");
+    let history = ConflictPreviewHistory::new(&facts, &fixture.cli, Some(&connection));
+    assert!(history
+        .resolution_diff_checked(&auto_merge, &resolved)
+        .is_err());
+    assert!(history.check_queries().is_err());
+}

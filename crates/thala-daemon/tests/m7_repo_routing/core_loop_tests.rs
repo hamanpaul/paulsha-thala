@@ -165,3 +165,96 @@ fn a_bad_gate_or_conflicting_revision_defers_only_its_repo() {
     bootstrap_gates(&db, &alpha.cli, &first, true).unwrap();
     assert!(load_claim_facts(&db, &first).unwrap().gates.contains(&next));
 }
+
+#[cfg(unix)]
+#[test]
+fn broken_alpha_candidate_ref_does_not_block_beta_planner_adoption_after_cleanup() {
+    use thala_domain::candidate::{Candidate, CandidateOrigin, Lineage};
+
+    let (mut beta, db, facts, plan, mut config) =
+        super::m5_plan_review_tests::fixture_with(false, |facts| facts.claim.repo = "beta".into());
+    let alpha = RepoFixture::init(false);
+    let base = alpha.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+    let (a, first, _) = register(&db, "alpha", &alpha);
+    let source = alpha.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+    let candidate = Candidate::new(
+        first.clone(),
+        alpha
+            .cli
+            .candidate_identity_of(&first, &source, &base)
+            .unwrap(),
+        1,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::Imported,
+        },
+        None,
+    );
+    write::insert_candidate(&db, &candidate).unwrap();
+    // 保留合法的 candidate 綁定，只有 alpha 的未完成操作序號損壞。
+    db.execute(
+        "INSERT INTO git_operations
+         (operation_id, claim_id, kind, expected_source_commit, expected_result_kind,
+          expected_result_id, candidate_id, requested_seq)
+         SELECT 'broken', claim_id, 'create_candidate_ref', ?1, 'result_tree', tree_id,
+                candidate_id, -1 FROM candidates WHERE claim_id = ?2",
+        [source.as_ref(), first.as_ref()],
+    )
+    .unwrap();
+    assert!(load_claim_facts(&db, &first)
+        .unwrap_err()
+        .to_string()
+        .contains("-1"));
+    sync_target_tip(
+        &db,
+        &beta.cli,
+        &facts.claim,
+        unix_now(),
+        &mut TargetTipWatch::default(),
+    )
+    .unwrap();
+    assert!(load_claim_facts(&db, &facts.claim.id)
+        .unwrap()
+        .plan
+        .is_none());
+    // 強制第一輪 process_claim 寫入失敗並留下診斷。只有清理後的重試能採納。
+    db.execute_batch(
+        "CREATE TEMP TRIGGER interrupt_first_adoption BEFORE INSERT ON plans
+         WHEN NOT EXISTS (SELECT 1 FROM derived_views WHERE claim_id = NEW.claim_id)
+         BEGIN SELECT RAISE(ABORT, 'interrupted adoption'); END;",
+    )
+    .unwrap();
+    config.repo_id.clear();
+    config.repo_dir.clear();
+    config.repos = vec![
+        a,
+        RepoRegistrationRecord {
+            repo_id: "beta".into(),
+            repo_dir: beta.dir.path().to_string_lossy().into_owned(),
+            target_branch: Some("main".into()),
+            forge: None,
+        },
+    ];
+    run_tick(
+        &db,
+        &config,
+        "r44-runtime",
+        JobIsolation::SameUidOptIn,
+        &mut beta.cli,
+        &mut TargetTipWatch::default(),
+    )
+    .unwrap();
+    let interrupted: bool = db.query_row(
+        "SELECT view_json LIKE '%planner_adoption_failed%' FROM derived_views WHERE claim_id = ?1",
+        [facts.claim.id.as_ref()],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(interrupted, "必須走到清理之後的採納重試");
+    let recovered = load_claim_facts(&db, &facts.claim.id).unwrap();
+    assert_eq!(recovered.plan, Some(plan));
+    assert!(recovered.decisions.iter().any(|decision| matches!(
+        decision.kind,
+        thala_domain::decision::DecisionKind::PlanAdopted { .. }
+    )));
+    assert!(load_claim_facts(&db, &first).is_err());
+}

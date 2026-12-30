@@ -43,6 +43,16 @@ class DirectRepoDisk(unittest.TestCase):
         site.stub("findmnt", 'for path do :; done; test "$path" != "$HOME/git/repo"; echo "$path"')
         self.mounts(status=1)
 
+    def test_bootstrap_after_first_seed_can_prepare_missing_second_checkout(self):
+        site = self.site
+        site.seed(site.source("prior"), "--repo", "alpha")
+        head = site.head(site.alpha)
+        mounted = self.mounts(bootstrap=True)
+        self.assertEqual(site.head(site.alpha), head)
+        for repo in (site.alpha, site.beta):
+            self.assertIn(str(repo), mounted)
+            self.assertEqual(repo.stat().st_mode & 0o777, 0o700)
+
     def test_invalid_checkout_isolated_during_bootstrap_and_seed(self):
         site = self.site
         site.beta.mkdir(mode=0o700, parents=True)

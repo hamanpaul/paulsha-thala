@@ -133,7 +133,9 @@ if direct:
 for directory, directories, files in os.walk(dest, followlinks=False):
     if not direct:
         os.chown(directory, uid, gid, follow_symlinks=False)
-    os.chmod(directory, 0o755)
+    # 直接部署的清單模式與首次啟動建立的 checkout 根目錄權限一致。
+    private_root = direct and "repos" in config and pathlib.Path(directory) == dest
+    os.chmod(directory, 0o700 if private_root else 0o755)
     for name in directories + files:
         path = pathlib.Path(directory) / name
         if not direct:

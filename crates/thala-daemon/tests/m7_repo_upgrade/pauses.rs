@@ -123,14 +123,23 @@ fn paused_work_survives_restart_collects_once_and_resumes_at_the_next_step() {
     assert_eq!(facts::load_slot_usage(&db).unwrap().pending_ready_global, 1);
     pause(&db, &one, "cli", "派工後未啟動").unwrap();
     pause(&db, &all, "cli", "新收件也要等").unwrap();
-    let b = submit(&db, &alpha, &config, &beta, BETA).claim;
+    assert!(!is_paused(&db, &a).unwrap());
     drop(db);
     tick(&alpha, &config, &instance);
     let db = common::launch::open_test_store(&alpha).unwrap();
+    assert!(is_paused(&db, &a).unwrap());
+    assert_eq!(facts::load_slot_usage(&db).unwrap().pending_ready_global, 0);
+    // 在 repo 暫停已套用後收件，下一輪不會為新 claim 派工。
+    let b = submit(&db, &alpha, &config, &beta, BETA).claim;
+    assert!(is_paused(&db, &b).unwrap());
+    resume(&db, &one, "cli", None).unwrap();
+    assert!(is_paused(&db, &a).unwrap());
+    tick(&alpha, &config, &instance);
+    assert!(!is_paused(&db, &a).unwrap());
     assert_eq!(facts::load_slot_usage(&db).unwrap().pending_ready_global, 0);
     assert!(facts::load_jobs(&db, &b).unwrap().is_empty());
-    resume(&db, &one, "cli", None).unwrap();
     tick(&alpha, &config, &instance);
+    assert!(facts::load_jobs(&db, &b).unwrap().is_empty());
     assert_eq!(
         facts::load_slot_usage(&db).unwrap().pending_ready_global,
         1,

@@ -333,7 +333,7 @@ claude 的 unifiedWindows 與 codex 的 codex 限額觀測屬於同一訂閱，�
 | `WeeklyQuotaLow`、`WeeklyQuotaExhausted` | 可改派。 |
 | `ModelUnavailable`、`ModelMismatch` | 可改派。 |
 | `Capacity` | 可改派，計入 §7.4 的上限；有合格訂閱空格時改派，其他合格訂閱都滿格時等待，沒有其他模型能接時再派原模型 |
-| `RateLimited` | 冷卻等待。 |
+| `RateLimited` | 因冷卻排除模型，改選或等待。 |
 | `Auth` | 標為不可用，寫 doctor，等憑證更新。 |
 | `Sandbox`、`ExecutorConfig` | 沿用既有受阻與修復入口。 |
 | `Timeout`、`ProcessCrash` | 保留既有重試契約。 |
@@ -774,7 +774,7 @@ WP-B-INT 使用同一張 claim 串起選模、預留、啟動、收取與快報�
 
 1. **詢問**（§8.5、§10、§12.3、§12.4 第 4 點、第 6 張第 3 點、第 8b 張第 2 點）：選模有確定性規則（`judgment.rs` 的 `has_deterministic_rule`），`promote` 對它不會回 `AskMainAgent`，所以沒有程式會寫 `SelectionAsked`。有啟用策略而要重選時，沒有可派的後繼就在同一交易釋放舊預留並記錄 `SelectionWaiting`。
 2. **限流**（§7.1、§7.3、§9.2、§12.1、第 7 張第 2 點）：claude、codex、copilot 冷卻時，有其他合格候選就改選，沒有才等待；重做被退回的 candidate 時例外（§7.3）。agy 的限流只記在回報的那個模型：它排在最前時等待，排在後面時只排除它，其他 agy 模型照常可派。
-3. **冷卻時已預留的 job**（§8.2、§8.3）：Core 把冷卻中的 provider 當成 5 小時視窗耗盡來推導（`core_loop.rs` 的 `derive_core_step_for_tick_once`）。有其他合格候選時，已預留的 job 會被取代，啟動中的也會，但該 stage 等它的程序確認結束才再派。沒有其他候選時，有策略就保留，沒有策略就釋放並等待。有策略時，選模紀錄的結構化原因寫成 `FiveHourExhausted`，文字原因另寫 provider 冷卻到何時。
+3. **冷卻時已預留的 job**（§8.2、§8.3）：Core 把冷卻中的 provider 當成 5 小時視窗耗盡來推導（`core_loop.rs` 的 `derive_core_step_for_tick_once`）。有其他合格候選時，已預留的 job 會被取代，啟動中的也會，但該 stage 等它的程序確認結束才再派。沒有其他候選時，有策略就保留，沒有策略就釋放並等待。M7 更新：啟用策略時，因冷卻改選的紀錄寫成 `RateLimited`，文字另列冷卻期限。若原本的 5 小時額度已經耗盡，仍寫成 `FiveHourExhausted`。
 4. **同交易重選**（§8.2、§8.5）：只在有啟用策略，而且預留後又啟用策略（含切換）、修訂授權或到期還原時成立。沒有策略，或因其他原因（例如額度用盡、provider 冷卻）被取代時，是取代、再派工兩筆交易，中間中止時由下一個 tick 派工。
 5. **交易內重驗**（§8.4 第 3 點、§8.5 第 4、5 步、第 8b 張第 1 點）：核對策略與授權序號、額度、格數與預算，不重算候選。序號不符就不寫入，由 Core 重新推導；沒有啟用策略時不核對序號。交易外的投影不扣回舊 job 的 pi API 預留，預算因此不足而沒有其他候選時，先釋放並等待，下一個 tick 再派。
 6. **保存的內容**（§3.3、§8.1、§10.1）：選模紀錄有策略的 revision、digest、profile、啟用序號，以及各候選的原因與排序；沒有授權版本、adapter 宣告、額度觀測序號與命中的並行規則。要不要重選以 store 序號比較。`ConcurrencyRuleMatched`、`GlobalCapacityFull`、`WorktreeCapacityFull` 沒有程式會寫入。重選的原因記在 `reselected`、`selection_waiting` 事件，不在後繼 job 的選模紀錄。

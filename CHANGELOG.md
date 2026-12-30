@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- 修正 provider 冷卻時的選模紀錄，將限流與 5 小時額度耗盡分開記錄，保留既有改選與到期恢復行為。
 - Git 子程序無法啟動時，Core 保留已核准的 plan 及預留中的 gate，恢復後沿用原有 attempt。
 - 主 agent 拒絕最終核准時，Core 記錄理由、以 reject 結案並釋放 merge queue，下一張 claim 可接續處理。
 

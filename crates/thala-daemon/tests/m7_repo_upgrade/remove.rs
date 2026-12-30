@@ -17,6 +17,19 @@ fn two(alpha: &TestRuntime, beta: &TestRuntime) -> (DaemonProcess, PathBuf, Daem
 }
 
 #[test]
+fn remove_rechecks_the_repo_pause_even_without_open_claims() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (_daemon, path, _config) = two(&alpha, &beta);
+    let db = common::launch::open_test_store(&alpha).unwrap();
+    let repo = thala_domain::projection::PauseKey::Repo(BETA.into());
+    write::pauses::pause(&db, &repo, "cli", "保留登記").unwrap();
+    rejected(remove(&path, BETA), "repo 已暫停");
+    write::pauses::resume(&db, &repo, "cli", None).unwrap();
+    assert!(ok(remove(&path, BETA)).contains("保留 checkout"));
+}
+
+#[test]
 fn remove_checks_globals_repo_lock_sync_marker_and_linked_worktree_then_retries() {
     let alpha = TestRuntime::new().unwrap();
     let beta = TestRuntime::new().unwrap();

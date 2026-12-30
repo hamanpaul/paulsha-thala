@@ -50,6 +50,23 @@ pub(super) fn require_running(db: &Connection, claim: &ClaimId) -> Result<(), St
     Ok(())
 }
 
+/// 離列後即使已經恢復，舊的合併請求也不能沿用原本的隊首資格。
+pub fn merge_interrupted(
+    db: &Connection,
+    claim: &ClaimId,
+    requested: Seq,
+) -> Result<bool, StoreError> {
+    if schema(db)? < 8 {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pauses WHERE (closed_seq IS NULL OR opened_seq >= ?2)
+         AND (claim_id=?1 OR repo=(SELECT repo FROM claims WHERE claim_id=?1)))",
+        params![claim.as_ref(), requested.0],
+        |r| r.get(0),
+    )?)
+}
+
 /// claim 包含所屬 repo，repo 包含其中各張 claim。呼叫者可用同一讀取交易取得進度。
 pub fn active(db: &Connection, scope: Option<&PauseKey>) -> Result<Vec<PauseRecord>, StoreError> {
     if schema(db)? < 8 {

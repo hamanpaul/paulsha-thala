@@ -32,7 +32,7 @@ use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_git::cli::{GitCli, GitCliError};
 use thala_store::connection::{Connection, StoreConnectionReceipt};
-use thala_store::write::DispatchRecord;
+use thala_store::write::{pauses, DispatchRecord};
 
 use crate::agents::HarnessCommandTable;
 use crate::config::DaemonConfig;
@@ -920,6 +920,10 @@ fn process_claim(
             }
         };
     }
+    // 先收取並採用執行中的結果及補齊收據。保留原問題，恢復後才能套用回答。
+    if pauses::is_paused(connection, claim).map_err(store_error)? {
+        return Ok(());
+    }
     admit_merged_queue(connection, &facts, git)?;
     let mut derivation = derive_core_step_for_tick(connection, &facts, git, config, now)?;
     let mut step = match derivation {
@@ -944,6 +948,7 @@ fn process_claim(
                 i64::try_from(config.retention_secs).unwrap_or(i64::MAX),
             );
             match closed {
+                Err(thala_store::connection::StoreError::ClaimPaused) => return Ok(()),
                 Ok(()) => {
                     for id in closing {
                         let id = thala_domain::ids::ClaimId::from(id);
@@ -1151,13 +1156,16 @@ fn process_claim(
             )
         })
     {
-        thala_store::write::admit(
+        match thala_store::write::admit(
             connection,
             &facts,
             &effective_step,
             &Ok(Box::new(effective_step.actions()[0].clone())),
-        )
-        .map_err(store_error)?;
+        ) {
+            Ok(()) => {}
+            Err(thala_store::connection::StoreError::ClaimPaused) => return Ok(()),
+            Err(error) => return Err(store_error(error)),
+        }
     }
 
     let Some(reselected_stages) = run_reselects(
@@ -2936,7 +2944,16 @@ fn run_git_operation_with_state(
     if let Some(path) = reconciliation_path {
         record_git_operation_requested(path, &operation.id, GIT_OPERATION_NOT_STARTED)?;
     }
-    thala_store::write::insert_git_operation(connection, &operation).map_err(store_error)?;
+    match thala_store::write::insert_git_operation(connection, &operation) {
+        Ok(()) => {}
+        Err(thala_store::connection::StoreError::ClaimPaused) => {
+            if let Some(path) = reconciliation_path {
+                forget_git_operation(path, &operation.id)?;
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(store_error(error)),
+    }
     if let Some(result) =
         execute_core_git_operation(connection, git, &operation, reconciliation_path)?
     {
@@ -2981,7 +2998,9 @@ fn execute_core_git_operation(
     reconciliation_path: Option<&Path>,
 ) -> io::Result<Option<thala_domain::git_operation::GitOperationResult>> {
     ensure_git_io_outside_store_transaction(connection)?;
-    if !crate::gates::git_effects_open(connection)? {
+    if !crate::gates::git_effects_open(connection)?
+        || pauses::is_paused(connection, &operation.claim).map_err(store_error)?
+    {
         return Ok(None);
     }
     // Commit the start boundary before any Git execution. After a crash an attempted
@@ -3003,7 +3022,9 @@ fn execute_core_git_operation(
     let mut persist_error = None;
     let result = git.execute_merge_with_intent(operation, intent.as_ref(), |record| {
         if let Err(error) = thala_store::write::record_merge_intent(connection, record) {
-            persist_error = Some(store_error(error));
+            if !matches!(error, thala_store::connection::StoreError::ClaimPaused) {
+                persist_error = Some(store_error(error));
+            }
             return Err(thala_domain::git_operation::OutcomeUnknown);
         }
         crate::crash_point::crash_point(
@@ -3212,9 +3233,11 @@ fn reconcile_pending_git_operations_for_tick(
     if !crate::gates::git_effects_open(connection)? {
         return Ok(Some(false));
     }
+    let paused = pauses::is_paused(connection, &facts.claim.id).map_err(store_error)?;
     let mut changed = false;
     for operation in &facts.git_operations {
-        if operation.kind == GitOperationKind::CreateCandidateRef
+        if !paused
+            && operation.kind == GitOperationKind::CreateCandidateRef
             && matches!(
                 operation.result,
                 Some(thala_domain::git_operation::GitOperationResult::Succeeded { .. })
@@ -3258,6 +3281,25 @@ fn reconcile_pending_git_operations_for_tick(
                         pr_number: None,
                         resync: None,
                         archive: None,
+                        completed_seq: next_facts_seq(connection)?,
+                    })
+                }
+                MergeReconciliation::Pending
+                    if pauses::merge_interrupted(
+                        connection,
+                        &facts.claim.id,
+                        operation.requested_seq,
+                    )
+                    .map_err(store_error)? =>
+                {
+                    // Git 查詢已成功，未找到原 CAS。結束舊請求，避免恢復後越過新隊首。
+                    // 沿用原 ship candidate，不消耗 job 重試或假造合併收據。
+                    Some(GitOperationResult::Failed {
+                        failure:
+                            thala_domain::git_operation::GitOperationFailure::ProviderRejected {
+                                code: thala_domain::git_operation::MERGE_PAUSED.into(),
+                                message: "合併前暫停，恢復後重新檢查及排隊".into(),
+                            },
                         completed_seq: next_facts_seq(connection)?,
                     })
                 }
@@ -4633,6 +4675,64 @@ mod tests {
         thala_store::write::insert_git_operation(&connection, &operation).unwrap();
         let facts = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
         (fixture, connection, facts, operation)
+    }
+
+    #[test]
+    fn pause_and_merge_intent_follow_commit_order_and_recover_only_once() {
+        use thala_domain::git_operation::{GitOperationResult, OutcomeUnknown};
+        use thala_domain::projection::PauseKey;
+        use thala_store::write::{pauses, record_merge_intent};
+        for (first, crash) in [(false, false), (true, true), (true, false)] {
+            let (fixture, db, facts, op) = m4_pending_merge();
+            let target = || fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+            let old = target();
+            let scope = PauseKey::Repo(facts.claim.repo.clone());
+            let result = fixture.cli.execute_merge_with_intent(&op, None, |intent| {
+                if first {
+                    record_merge_intent(&db, intent).unwrap();
+                }
+                let receipt = pauses::pause(&db, &scope, "cli", "合併前暫停").unwrap();
+                assert_eq!(
+                    receipt.pending.merges,
+                    if first { vec![op.id.clone()] } else { vec![] }
+                );
+                assert!(matches!(
+                    record_merge_intent(&db, intent),
+                    Err(thala_store::connection::StoreError::ClaimPaused)
+                ));
+                if first && !crash {
+                    Ok(())
+                } else {
+                    Err(OutcomeUnknown)
+                }
+            });
+            let applied = first && !crash;
+            assert_eq!(result.is_ok(), applied);
+            let actual = target();
+            assert_eq!(actual != old, applied);
+            // 模擬在意圖或 CAS 提交後失去程序，沒有結果收據。
+            reconcile_pending_git_operations(&db, &fixture.cli, &facts).unwrap();
+            assert_eq!(target(), actual, "暫停期間不可重送 CAS");
+            pauses::resume(&db, &scope, "cli", None).unwrap();
+            let read = || thala_store::facts::load_claim_facts(&db, &facts.claim.id).unwrap();
+            reconcile_pending_git_operations(&db, &fixture.cli, &read()).unwrap();
+            assert_eq!(target(), actual, "恢復後須重新推導與排隊");
+            let recovered = read();
+            assert!(pauses::pending(&db, &scope).unwrap().merges.is_empty());
+            let recorded = recovered
+                .git_operations
+                .iter()
+                .find(|g| g.id == op.id)
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                matches!(recorded, GitOperationResult::Succeeded { .. }),
+                applied
+            );
+            assert!(!reconcile_pending_git_operations(&db, &fixture.cli, &recovered).unwrap());
+        }
     }
 
     #[cfg(unix)]
@@ -12403,9 +12503,11 @@ pub mod m5_child_claims {
         intent: &ChildClaimIntent,
         now_unix: u64,
     ) -> io::Result<()> {
-        match thala_store::write::spawn_child_claim(connection, intent, now_unix)
-            .map_err(super::store_error)?
-        {
+        let outcome = match thala_store::write::spawn_child_claim(connection, intent, now_unix) {
+            Err(thala_store::connection::StoreError::ClaimPaused) => return Ok(()),
+            other => other.map_err(super::store_error)?,
+        };
+        match outcome {
             Ok(_) | Err(ChildClaimRefusalReason::ParentAuthorizationChanged { .. }) => Ok(()),
             Err(reason) => {
                 eprintln!("Core child claim spawn refused: {reason:?}");

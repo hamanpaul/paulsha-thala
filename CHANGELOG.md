@@ -8,7 +8,7 @@
 
 ### Added
 
-- 新增 schema 8，保存 claim 與 repo 的暫停及恢復紀錄。升級後須以相符版本開啟資料庫。
+- schema 8 保存 claim 與 repo 的暫停紀錄。Core 和 daemon 暫停新派工與合併，釋放未啟動的預留，已在執行的步驟照常完成。舊版無法開啟升級後的資料庫。
 
 - Linux 同 UID 直接部署的 `upgrade-runtime` 會提示新版新增但尚未設定的欄位，以及仍沿用舊預設的變更。保留自訂值與 repo 登記，不改寫 `daemon.json`。
 

@@ -19,6 +19,9 @@ pub enum GitOperationKind {
     Resync,
 }
 
+/// 合併前已暫停且對帳確認未更新分支。恢復後重新檢查原有的 ship candidate。
+pub const MERGE_PAUSED: &str = "core-merge-paused";
+
 /// Expected merge output referenced by the ship binding contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

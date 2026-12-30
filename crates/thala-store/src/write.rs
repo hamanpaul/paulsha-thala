@@ -6086,12 +6086,14 @@ pub fn record_merge_intent(
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
         // 每次 CAS 都須通過，包括重啟後重用已持久化的合併意圖。
-        let claim: String = tx.query_row(
-            "SELECT claim_id FROM git_operations WHERE operation_id=?1",
+        let (claim, requested) = tx.query_row(
+            "SELECT claim_id,requested_seq FROM git_operations WHERE operation_id=?1",
             [intent.operation.as_ref()],
-            |r| r.get(0),
+            |r| Ok((ClaimId::from(r.get::<_, String>(0)?), Seq(r.get(1)?))),
         )?;
-        pauses::require_running(tx, &claim.into())?;
+        if pauses::merge_interrupted(tx, &claim, requested)? {
+            return Err(StoreError::ClaimPaused);
+        }
         let existing: Option<(String, String, String, String, i64)> = tx
             .query_row(
                 "SELECT planned_commit, planned_tree, expected_old, strategy, created_seq
@@ -9597,6 +9599,25 @@ pub fn apply_answer_request_for_tick(
             serde_json::from_slice(question_json.as_bytes())?;
         let answer: AnswerRecord = serde_json::from_str(&answer_json)?;
         let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
+        // 暫停會讓位。重新入列或等待隊首時還不能判定原核准已失效，
+        // 等輪到這張 claim 再依原問題與 ship candidate 核對。
+        if let thala_domain::next_step::Question::FinalApproval(id) = &question {
+            use thala_domain::next_step::{NextAction, WaitingCondition};
+            if facts.claim.closure.is_none()
+                && step.actions().iter().any(|action| {
+                    matches!(
+                        action,
+                        NextAction::Waiting(WaitingCondition::MergeQueueTurn { .. })
+                    )
+                })
+            {
+                if let Some(ship) = facts.ship_candidates.iter().find(|s| &s.id == id) {
+                    if pauses::merge_interrupted(tx, &claim, ship.created_seq)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
         let mut final_rejection = None;
         let computed_outcome = if facts.claim.closure.is_some() {
             "claim_closed"

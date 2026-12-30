@@ -103,3 +103,100 @@ fn upgrade_two_repos_from_schema_seven_keeps_closed_claim() {
         );
     }
 }
+
+#[test]
+fn paused_work_survives_restart_collects_once_and_resumes_at_the_next_step() {
+    use super::sync::{awaiting_approval, wait_for_claim};
+    use thala_domain::projection::PauseKey;
+    use write::pauses::{pause, resume};
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (mut config, mut scenario) = setup(&alpha);
+    let release = alpha.root.path().join("finish-build");
+    scenario["wait_for_release_file"] = serde_json::json!(release);
+    common::cli::configure_fake_discovery(&alpha, &mut config, &scenario).unwrap();
+    register_both(&mut config, &alpha, &beta);
+    let (db, a, instance) = submit_alpha(&alpha, &config, &scenario);
+    tick(&alpha, &config, &instance);
+    let one = PauseKey::Claim(a.clone());
+    let all = PauseKey::Repo(BETA.into());
+    assert_eq!(facts::load_slot_usage(&db).unwrap().pending_ready_global, 1);
+    pause(&db, &one, "cli", "派工後未啟動").unwrap();
+    pause(&db, &all, "cli", "新收件也要等").unwrap();
+    let b = submit(&db, &alpha, &config, &beta, BETA).claim;
+    drop(db);
+    tick(&alpha, &config, &instance);
+    let db = common::launch::open_test_store(&alpha).unwrap();
+    assert_eq!(facts::load_slot_usage(&db).unwrap().pending_ready_global, 0);
+    assert!(facts::load_jobs(&db, &b).unwrap().is_empty());
+    resume(&db, &one, "cli", None).unwrap();
+    tick(&alpha, &config, &instance);
+    assert_eq!(
+        facts::load_slot_usage(&db).unwrap().pending_ready_global,
+        1,
+        "{:?}",
+        facts::load_derived_view(&db, &a)
+    );
+
+    let mut daemon = common::daemon::spawn_daemon(&alpha, &config).unwrap();
+    wait_for_claim(&mut daemon, &db, &a, |_| {
+        facts::load_jobs(&db, &a)
+            .unwrap()
+            .iter()
+            .any(|j| matches!(j.state, JobState::Launched(_)))
+    });
+    let running = pause(&db, &one, "cli", "讓這一步完成").unwrap();
+    assert_eq!(running.pending.jobs.len(), 1);
+    resume(&db, &all, "cli", None).unwrap();
+    fs::write(&release, []).unwrap();
+    wait_for_claim(&mut daemon, &db, &b, |v| {
+        awaiting_approval(v) && !facts::load_job_results(&db, &a).unwrap().is_empty()
+    });
+    let collected = facts::load_claim_facts(&db, &a).unwrap();
+    assert_eq!(collected.jobs.len(), 2);
+    assert_eq!(collected.candidates.len(), 1);
+    assert_eq!(facts::load_job_results(&db, &a).unwrap().len(), 1);
+    assert!(write::pauses::pending(&db, &one).unwrap().jobs.is_empty());
+    assert!(collected.git_operations.is_empty());
+
+    // 先答覆 beta，再讓 Core 重啟一輪。暫停期間留住原問題與回答。
+    let before = common::worktree::checkout(&beta);
+    pause(&db, &all, "cli", "先收回答").unwrap();
+    approve(&alpha, &config, &b, approval(&db, &b).unwrap());
+    drop(daemon);
+    tick(&alpha, &config, &instance);
+    assert_eq!(
+        facts::load_pending_answer_requests(&db, &b).unwrap().len(),
+        1
+    );
+    assert_eq!(common::worktree::checkout(&beta), before);
+    assert!(facts::load_claim_facts(&db, &b)
+        .unwrap()
+        .merge_queue
+        .position
+        .is_none());
+    resume(&db, &all, "cli", None).unwrap();
+    let mut daemon = common::daemon::spawn_daemon(&alpha, &config).unwrap();
+    wait_for_claim(&mut daemon, &db, &b, |v| {
+        let rejected: bool=db.query_row("SELECT EXISTS(SELECT 1 FROM answer_requests WHERE claim_id=?1 AND outcome<>'applied')",
+            [b.as_ref()],|r|r.get(0)).unwrap();
+        assert!(!rejected, "重新排隊時不得丟棄仍有效的核准");
+        v.closed
+    });
+    assert_ne!(common::worktree::checkout(&beta), before);
+    assert_eq!(facts::load_job_results(&db, &a).unwrap().len(), 1);
+    resume(&db, &one, "cli", None).unwrap();
+    wait_for_claim(&mut daemon, &db, &a, awaiting_approval);
+    approve(&alpha, &config, &a, approval(&db, &a).unwrap());
+    let done = wait_for_claim(&mut daemon, &db, &a, |v| v.closed);
+    assert!(matches!(done.claim.closure, Some(Closure::Done(_))));
+    assert_eq!(
+        done.jobs
+            .iter()
+            .filter(|j| j.stage.as_ref() == "build"
+                && matches!(j.state, JobState::Terminal { collected: true }))
+            .count(),
+        1
+    );
+    assert_eq!(done.candidates, collected.candidates);
+}

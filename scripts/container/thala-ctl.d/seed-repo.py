@@ -10,6 +10,59 @@ def disable_maintenance(dest):
 def overlaps(a, b):
     return a == b or a in b.parents or b in a.parents
 
+def resolved_path(path):
+    # 與 Rust canonicalize_allow_missing 相同，僅解析現存的上層，不建立任何目錄。
+    current = path.absolute()
+    missing = []
+    while True:
+        try:
+            current.lstat()
+            break
+        except FileNotFoundError:
+            if current == current.parent or current.name == "..":
+                raise
+            missing.append(current.name)
+            current = current.parent
+    return pathlib.Path(str(current.resolve(strict=True).joinpath(*reversed(missing))).lower())
+
+def managed_paths(config):
+    # 與 DaemonConfig.managed_paths、load_config 的 Local 預設值同步。
+    paths = config.get("paths", {})
+    if not isinstance(paths, dict):
+        raise SystemExit(7)
+    local = config.get("deployment", "local") == "local"
+    roots = {
+        "release_root": "/releases", "candidate_test_root": "/claim/candidate-test",
+        "attempt_objects_root": "/claim/attempt-objects", "release_probe_root": "/claim/release-probe",
+        "import_quarantine_root": "/git/.thala-import", "job_tmp_root": "/claim/tmp",
+        "credential_cache_dir": "/run/thala/cred", "credential_source_dir": "/run/thala-cred-src",
+    }
+    for key in (*roots, "state_dir", "state_db", "runtime_root", "worktree_root", "isolation_root",
+                "job_home_root", "skill_mount_root", "skill_cache_root", "monitor_endpoint"):
+        if key in paths:
+            roots[key] = paths[key]
+    if local:
+        if roots["credential_source_dir"] == "/run/thala-cred-src":
+            roots["credential_source_dir"] = paths.get("credential_source_home")
+        if not config.get("managed_release") and roots["credential_source_dir"] == paths.get("credential_source_home"):
+            del roots["credential_source_dir"]
+        for key, default, child in (("credential_cache_dir", "/run/thala/cred", "cred-cache"),
+                                    ("job_tmp_root", "/claim/tmp", "tmp")):
+            if roots[key] == default:
+                if "state_dir" in paths:
+                    roots[key] = os.path.join(paths["state_dir"], child)
+                else:
+                    del roots[key]
+    if config.get("monitor_consumer") is not None:
+        roots["consumer"] = config["monitor_consumer"]["endpoint"]
+    reserved = set()
+    for root in roots.values():
+        if not isinstance(root, str) or not root.strip():
+            raise SystemExit(7)
+        reserved.add(pathlib.Path(root.lower()))
+        reserved.add(resolved_path(pathlib.Path(root)))
+    return reserved
+
 def repo_dirs(config, direct):
     # 舊的 repo_id 可省略，沿用原目錄。清單模式先核對全部登記，再選擇要種入的 repo。
     listed = "repos" in config
@@ -19,16 +72,11 @@ def repo_dirs(config, direct):
     if listed and (config.get("repo_id", "") != "" or config.get("repo_dir", "") != ""
                    or config.get("forge") is not None):
         raise SystemExit(7)
-    paths = config.get("paths", {}) if listed else {}
-    if not isinstance(paths, dict):
+    try:
+        reserved = managed_paths(config) if listed else set()
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         raise SystemExit(7)
-    reserved_dirs = []
-    for key in ("worktree_root", "isolation_root"):
-        if key in paths:
-            root = paths[key]
-            if not isinstance(root, str) or not root.strip():
-                raise SystemExit(7)
-            reserved_dirs.append(pathlib.Path(root.lower()))
+    registered = []
     result = {}
     for entry in entries:
         if not isinstance(entry, dict):
@@ -49,10 +97,16 @@ def repo_dirs(config, direct):
                 raise SystemExit(7)
             repo_id = pathlib.Path(name.lower())
             directory = pathlib.Path(raw.lower())
-            if (any(overlaps(directory, path) for path in reserved_dirs)
+            try:
+                resolved = resolved_path(dest)
+            except (OSError, RuntimeError):
+                # 讀不到的 checkout 由 isolated 個別拒絕。
+                resolved = directory
+            if (any(overlaps(directory, path) or overlaps(resolved, path) for path in reserved)
+                    or any(overlaps(directory, path) for path in registered)
                     or any(overlaps(repo_id, pathlib.Path(old.lower())) for old in result)):
                 raise SystemExit(7)
-            reserved_dirs.append(directory)
+            registered.append(directory)
         result[name] = dest
     return result
 

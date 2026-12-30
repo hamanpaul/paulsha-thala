@@ -299,8 +299,9 @@ fn m7_builder_blocker_asks_for_disposition_without_spending_a_retry() {
         let dismiss = FindingDisposition::Dismissed {
             reason: NonEmptyString::new("不需修改").unwrap(),
         };
+        let dismissed = answer(dismiss.clone());
         assert_eq!(
-            answer(dismiss.clone()),
+            dismissed,
             DecisionKind::FindingDispositionOverride {
                 evidence: evidence.clone(),
                 finding: "待裁決".into(),
@@ -308,6 +309,17 @@ fn m7_builder_blocker_asks_for_disposition_without_spending_a_retry() {
             }
         );
         let repair = answer(FindingDisposition::Repair);
+        let mut confirmed = facts.clone();
+        confirmed.decisions.push(Decision {
+            id: DecisionId::from("confirm-dismissal"),
+            claim: Some(facts.claim.id.clone()),
+            kind: dismissed,
+            seq: Seq(facts.observed_seq.0 + 2_000),
+        });
+        let step = continue_step(assert_both_paths(&confirmed, &DeterministicFallback));
+        assert!(
+            matches!(step.actions(), [NextAction::ReadyJob(job)] if job.stage == StageId::from("review"))
+        );
         facts.decisions.push(Decision {
             id: DecisionId::from("allow-repair"),
             claim: Some(facts.claim.id.clone()),

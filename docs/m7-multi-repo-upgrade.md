@@ -283,3 +283,51 @@ git -C "$beta" show refs/heads/main:.thala/gates/integration.json
 - 已有多 repo 寫入時，若只想移除 beta，保留新版程式和歷史。確認 beta 無未結案 claim、未完成 git 操作及存留 worktree，排空停機後從 `repos` 移除 beta，保留 alpha 的清單形式與目錄，重做設定和啟動檢查。
 - 要退回 0.0.3 時，雖然 schema 沒有變更，舊程式無法解讀按 repo 區分的 gate 儲存鍵。先停止送件、排空停機，另存目前完整部署與操作紀錄，核對換版後發生的提交、合併和外部操作。還原會放棄備份以後的狀態，須取得資料損失的明確同意。將現有目錄移到保留位置，再將同一時間點的 `$B/config`、`$B/data`、`$B/runtimes` 與自訂備份各自還原到原絕對路徑，保留權限、連結和擁有者。只切回程式、只還原 SQLite 或刪除 beta 設定都不足以退版。若備份來自新版，另需有與 0.0.3 對應的完整備份才可退回。
 - 還原步驟 3 的完整備份後，以 `ctl="$ctl_before"` 切回與備份對應的主機端工具。核對 `P/current`、原 HEAD、各目標分支、volume key、歷史 claim 與 `doctor --strict`。依原來服務狀態決定是否使用 `up --resume-fresh`，既有部署不可使用 `up --fresh` 重新初始化。未確認完整性或沒有可用備份時保持停機。
+
+<a id="sync-target"></a>
+
+## 7. 日常同步上游
+
+第一次植入用 `seed-repo`。之後上游前進時，用 `thala-ctl sync-target [--repo ID] [--branch BRANCH] [--timeout SECS] [來源]` 快轉一個已存在的本機分支。限 Linux 同 UID 直接部署，須有獨立的 `.git` 目錄。先確認運作中的 Core、daemon 和操作用的 CLI 都已更新到支援同步的版本，舊版不會避開正在同步的 repo。
+
+沿用第 1 節的部署帳號、`THALA_HOST_ENV`、`ctl`、`alpha`。依來源選一行執行。
+
+```bash
+"$ctl" sync-target --repo alpha                         # 既有 origin
+"$ctl" sync-target --repo alpha --branch main /srv/projects/alpha
+"$ctl" sync-target --repo alpha ./alpha.bundle
+"$ctl" sync-target --repo alpha https://example.invalid/alpha.git
+"$ctl" sync-target --branch main ./alpha.bundle        # 舊單 repo 設定
+```
+
+- `repos` 清單即使只有一筆也要指定完全相符的 `--repo`。預設用已登記的 `target_branch`，未指定目標時取 HEAD 所在分支。若 HEAD 已分離，請提供分支短名。不能覆寫登記的目標或同步 job 的 `thala/` 分支。
+- 來源須提供同名的 `refs/heads/<分支>`。可用 `git -C "$src" bundle create "$PWD/alpha.bundle" refs/heads/main` 製作，只有 HEAD 的 bundle 不適用。相對路徑從執行命令的目錄算起。也可指定既有 remote。若初次種入的 bundle 已搬走，請明列新來源。
+- 遠端沿用操作人的 Git 設定、credential helper 或 SSH agent。請先確認該帳號可免互動讀取上游。不要把憑證放進 URL。同步不新增 remote、憑證檔或暫存 ref，也不改動追蹤分支、標籤與 `FETCH_HEAD`。
+
+### 排空、確認與重試
+
+同步取得指定 repo 的排他鎖，暫停該 repo 的派工和合併，讓已啟動的 job 完成收取。其他 repo 可繼續派工和合併，原本的全域 Drain 也會保留。`--timeout` 只限制等鎖和排空的時間，預設 600 秒，`0` 表示只檢查一次。若正在切換 release，或該 repo 尚有未完成的 git 操作、非空的 merge queue（含等待最終核准的隊首），命令會拒絕。用 `"$ctl" exec status --json` 與 `"$ctl" exec decision-queue --text` 確認進度，依原流程處理完再重試，不要手動清空佇列。
+
+同步取得上游物件，確認能快轉，重查佇列和 git 操作，再以舊 tip 為條件執行 CAS。接著跑 `git fsck --full --no-dangling`，將可安全修正的物件目錄與檔案權限還原為 `0755` 和 `0444`，最後才恢復該 repo。成功時核對輸出的 `old`、`new` 與 `git -C "$alpha" rev-parse refs/heads/main`。命令只推進分支，不重設工作檔或 index。要檢查新內容，使用 `git -C "$alpha" show refs/heads/main:.thala/gates/integration.json`。
+
+| 狀況 | 操作 |
+| --- | --- |
+| 分岔或上游落後 | 查看兩端 tip 和各自獨有的提交數。在來源整合本地提交，待上游包含目前 tip 後重跑。 |
+| CAS 時分支已變動 | 保留並行更新。重新核對本地與來源的 tip，再執行同步。 |
+| 連線或抓取失敗 | 核對權限、來源與同名分支後重試。即使只匯入部分物件，也會檢查物件庫和權限。 |
+| 程序中斷、fsck 或物件權限檢查失敗 | 分支可能已前進。先查明物件完整性、連結、擁有者或權限異常，再重跑同一命令。即使兩端 tip 相同也會重驗。保留 `.git/thala-sync-target.pending`，驗證成功才由命令移除。標記存在時該 repo 繼續暫停。不要強制回退分支或遞迴放寬權限。 |
+
+### 未結案的 claim 與 gate revision
+
+快轉不會結案、改寫既有 plan 或刪除 evidence。尚未入列或已離列的 claim 可在同步後繼續。原有 ship candidate 的目標若已移動，Core 在出貨時依 `TargetMoved` 重新組合，按新 ship candidate 核對必跑的 gate 與最終核准。[整合測試](../crates/thala-daemon/tests/m7_repo_upgrade/sync.rs)中，同一份 candidate 的 build 和 unit gate 各跑一次，integration gate 在新的 ship candidate 上再跑一次，重新核准後才合併。
+
+同步命令和 `submit` 都不會自行登記 gate。Core 下一輪處理該 repo、該目標分支的未結案 claim 時，從新 tip 讀取 `.thala/gates/*.json`，把新 revision 和來源 commit 寫入 `gates`。沒有這類 claim 就不會登記，也不會單獨要求核准。修改定義時須提高 revision，舊版和原 plan 的釘選仍保留。若新版為 `ship_required`，舊釘選未明示允許降版時，測試確認會重新規劃。受管同 UID 部署仍須依 [M6 Q53](m6-spec.md) 在另一份 checkout 獨立重驗。
+
+### 容器部署的手動程序
+
+容器的 Core 與 job 使用不同 UID，`sync-target` 會拒絕，容器自動同步留待後續。已獲授權的容器維運請依原手動程序操作。
+
+1. 暫停外部寫入，執行 `thala-ctl exec drain --wait --timeout 600`，記下 `opened` 與 `opened_seq`。確認執行中的 job、未完成的 git 操作和 merge queue 都已清空。
+2. 以 Core UID 在受管 checkout 內記下目標舊值，將上游同名分支 fetch 到本次專用的暫存 ref。確認 `git merge-base --is-ancestor "$old" "$new"` 回傳 0。回傳 1 表示不能快轉，其他錯誤須先排查。
+3. 核對分支後執行 `git update-ref "refs/heads/$branch" "$new" "$old"`，再執行 `git fsck --full` 並清除本次暫存 ref。任一步失敗就保留 Drain，先核對實際 tip 和物件庫。
+4. **手動 fetch 後必須執行 `thala-ctl reload`**。`core.sharedRepository=0640` 可能讓新目錄為 `2750`、檔案為 `0440`，導致 job UID 讀不到物件。daemon 啟動時會修正權限。確認服務、物件權限與 `thala-ctl exec doctor --strict`，只在本次開啟 Drain 且獲准恢復時用 `thala-ctl exec drain --reopen --expect-seq "$seq"` 重開，最後執行 `thala-ctl health`。

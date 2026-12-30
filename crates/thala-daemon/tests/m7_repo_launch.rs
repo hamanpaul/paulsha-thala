@@ -304,3 +304,24 @@ fn m7_repo_launch_defers_an_already_ready_job_if_its_gate_is_now_invalid() {
     assert_eq!(site.state(0), JobState::Ready);
     assert!(matches!(site.state(1), JobState::Launched(_)));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::incompatible_msrv)] // 使用與 Core 相同的檔案鎖。
+fn sync_skips_already_ready_jobs_until_the_repo_has_been_verified() {
+    let site = Deployment::new();
+    let git = site._alpha.repo_dir.join(".git");
+    let lock = fs::File::open(&git).unwrap();
+    lock.try_lock().unwrap();
+    site.launch(1);
+    assert_eq!(site.state(0), JobState::Ready);
+    assert!(matches!(site.state(1), JobState::Launched(_)));
+    let marker = git.join("thala-sync-target.pending");
+    fs::create_dir(&marker).unwrap();
+    lock.unlock().unwrap();
+    site.launch(0);
+    assert!(!site.runtime_dir(0).exists());
+    fs::remove_dir(marker).unwrap();
+    site.launch(1);
+    assert!(matches!(site.state(0), JobState::Launched(_)));
+}

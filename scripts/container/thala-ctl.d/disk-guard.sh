@@ -15,21 +15,31 @@ thala_ctl_disk_guard_check() {
       [[ -n "$path" ]] && paths+=("$path")
     done < <(thala_ctl_disk_paths)
   fi
-  local -a frees=()
+  # doctor 傳入接收清單的變數名稱，讓判斷與顯示使用同一次量測。
+  local unknown="" details=""
   for path in "${paths[@]+"${paths[@]}"}"; do
-    free="$(thala_disk_free_bytes "$path")"
-    frees+=("$free")
-    if (( free < critical )); then
+    if ! free="$(thala_disk_free_bytes "$path")"; then
+      [[ -n "$unknown" ]] || unknown="$path"
+      free=unknown
       low=1
+    elif (( free < critical )); then
+      low=1
+    elif (( free < critical + hysteresis )); then
       recovered=0
     fi
-    if (( free < critical + hysteresis )); then
-      recovered=0
+    if (( $# )); then
+      details+=$'\n'"path=${path} avail=${free}"
     fi
   done
+  if (( $# )); then
+    printf -v "$1" '%s' "$details"
+  fi
   if (( low )); then
     if thala_ctl_container_running; then
       thala_ctl_exec_raw drain --reason host-disk >/dev/null || true
+    fi
+    if [[ -n "$unknown" ]]; then
+      thala_ctl_failed "無法取得路徑可用空間：${unknown}${details}"
     fi
     thala_ctl_refused "host 磁碟低於門檻"
   fi

@@ -201,7 +201,7 @@
 | CLI #16 | open L；tick 外步驟同一觀察點，儲存故障上閂退避，其他重試，補 ENOSPC 整合測試。 |
 | CLI #19 | open S；每 claim 每訊息去重，結案或恢復時清除。 |
 | CLI #20 | open S；metadata 限一般檔與 4 MiB，以限額加一讀取，錯誤退出 2，測四呼叫點。 |
-| 部署 #121 | open L；sync-target 快轉、drain、queue、CAS、fsck、權限與 reopen，或至少 runbook；記錄未結案 claim 與 gates revision 行為。 |
+| 部署 #121 | 同 UID 直接部署已支援 [sync-target](m7-multi-repo-upgrade.md#sync-target)，含未結案 claim 與 gate revision 測試。容器維持手動同步。 |
 | 驗證 #17 | partial M；補 test-support clippy、windows-test-support、crash-points gate，對齊註解並測 CI／gates 命令一致；一起 #42。 |
 | 驗證 #18 | open M；scan-final 接收 host 輸出位元組，在容器比對 seen-values，限制大小並 fail-closed。 |
 | 驗證 #22 | open L；實作資源 slot 申請、每使用者上限、容器計入及分段持有；一起 #23、#24。 |

@@ -136,13 +136,18 @@ esac
     stub("python3", """
 [[ -d "$HOME" && "$PYTHONDONTWRITEBYTECODE" == 1 ]] || exit 8
 printf '%s\n' "$HOME" >> homes
-[[ "${!#}" != 'm5_fixture_gate_regressions.py' ]]
+if [[ "$*" == "-IB docker/tests/wp4a2-regressions.py" ]]; then echo wp4a2; fi
+[[ "${!#}" != "$FAIL_SUITE" ]]
 """)
-    for threads in ("1", "4"):
+    for threads, failure in (
+        ("1", "m5_fixture_gate_regressions.py"),
+        ("4", "m5_fixture_gate_regressions.py"),
+        ("4", "docker/tests/wp4a2-regressions.py"),
+    ):
         result = subprocess.run(
             ["bash", Path(gate.__file__).with_name("gates.sh"), tmp_path, "all"],
             env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}",
-                     HOME=str(tmp_path), RUST_TEST_THREADS=threads),
+                     HOME=str(tmp_path), RUST_TEST_THREADS=threads, FAIL_SUITE=failure),
             text=True, capture_output=True, timeout=30,
         )
         assert result.returncode == 1, result
@@ -153,7 +158,8 @@ printf '%s\n' "$HOME" >> homes
         assert result.stdout.endswith("GATES_FAILED\n")
         homes = tmp_path / "homes"
         paths = homes.read_text().splitlines()
-        assert len(paths) == len(set(paths)) == 6
+        assert result.stdout.splitlines().count("wp4a2") == 1
+        assert len(paths) == len(set(paths)) == 7
         assert all(not Path(path).exists() for path in paths)
         homes.unlink()
 

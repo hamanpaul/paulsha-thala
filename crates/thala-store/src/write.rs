@@ -2988,6 +2988,7 @@ pub fn adopt_plan_with_review(
     plan: &Plan,
     decision_id: &DecisionId,
     review: Option<&EvidenceId>,
+    authorization_version: u32,
     on_target: &dyn Fn(&CommitId) -> bool,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
@@ -3029,6 +3030,16 @@ pub fn adopt_plan_with_review(
                     "planner plan revision 已由另一個 decision 採納".into(),
                 ))
             };
+        }
+        let latest: u32 = tx.query_row(
+            "SELECT max(version) FROM authorization WHERE claim_id = ?1",
+            [plan.claim.as_ref()],
+            |row| row.get(0),
+        )?;
+        if latest != authorization_version {
+            return Err(StoreError::InvalidData(
+                "plan 收取後授權已變更，需重新判斷".into(),
+            ));
         }
         validate_plan_for_adoption_tx(tx, plan, review, on_target)?;
         if existing.is_none() {
@@ -3134,7 +3145,7 @@ fn validate_plan_for_adoption_tx(
                 (SELECT p.content_json FROM plans p WHERE p.claim_id = c.claim_id AND p.adopted_decision_id IS NOT NULL ORDER BY p.revision DESC LIMIT 1)
          FROM claims c JOIN specs s ON s.spec_id = c.spec_id AND s.version = ?2
          JOIN workflows w ON w.workflow_identity = ?3
-         JOIN authorization a ON a.claim_id = c.claim_id AND a.version = c.authorization_version
+         JOIN authorization a ON a.claim_id = c.claim_id AND a.version = (SELECT max(version) FROM authorization WHERE claim_id = c.claim_id)
          WHERE c.claim_id = ?1",
         params![plan.claim.as_ref(), plan.spec_version, identity_text(&plan.workflow)?],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),

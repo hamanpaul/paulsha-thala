@@ -33,10 +33,13 @@ pub struct ClaimFacts {
     pub authorization_latest_version: u32,
     #[serde(default)]
     pub latest_authorization: Option<Authorization>,
-    /// 最新授權版本寫入時的 store sequence；只有最新版本高於 claim 綁定版本（owner 修訂過）才有值。
+    /// 最新授權版本寫入時的 store sequence；只有最新版本高於 claim 綁定版本才有值。
     /// 用來界定「最新生效授權之後」的嘗試（例如衝突修補 builder 的無變更計數）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_latest_seq: Option<Seq>,
+    /// 最新版本由 Core 還原、補子額度或隨父授權收窄時，不能當成操作者要求重派。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub authorization_latest_automatic: bool,
     /// 高風險 plan 有多版授權時，依已採納的 decision 還原當時的授權。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_adoption_authorization: Option<Authorization>,
@@ -318,6 +321,7 @@ pub(crate) mod tests {
             authorization_latest_version: 1,
             latest_authorization: None,
             authorization_latest_seq: None,
+            authorization_latest_automatic: false,
             plan_adoption_authorization: None,
             plan: None,
             workflow,

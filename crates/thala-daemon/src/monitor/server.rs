@@ -1331,7 +1331,7 @@ fn augment_runtime_status(view: &mut RuntimeStatusView, state_dir: &Path) {
 fn doctor(connection: &Connection) -> MonitorReply {
     match facts::load_doctor_facts(connection) {
         Ok(mut view) => {
-            match crate::harvest::planner_output_doctor_entries(connection) {
+            match crate::harvest::job_output_doctor_entries(connection) {
                 Ok(entries) => view.entries.extend(entries),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             }
@@ -1764,6 +1764,78 @@ mod tests {
         assert!(
             matches!(super::status(&db, Some(&claim)), MonitorReply::Status(view) if view.claims.len() == 1)
         );
+    }
+
+    #[test]
+    fn m7_baseline_doctor_identifies_the_claim_and_job_with_an_unmeasured_build() {
+        use thala_domain::ids::{BuildId, JobId, TreeId};
+        use thala_domain::job::{
+            FailureClass, JobOutcome, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+        };
+        let (root, db, claim, _) = fixture();
+        let mut job = ClaimFactsBuilder::scenario_a().jobs.remove(0);
+        job.claim = claim.clone();
+        job.r#ref.job = JobId::from("m7-unmeasured");
+        job.current = true;
+        job.state = JobState::Terminal { collected: true };
+        job.input.expected_build = Some(BuildId::of_integration_tree(&TreeId::from("tree")));
+        job.last_runtime_envelope = Some(RuntimeEnvelope {
+            runtime_instance_id: "fixture".into(),
+            pid: 1,
+            process_start_time: 2,
+            process_group_id: 3,
+            nonce: "fixture".into(),
+        });
+        thala_store::write::insert_job(&db, &job).unwrap();
+        let result = JobResult {
+            binding: JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: "fixture".into(),
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: None,
+            },
+            outcome: JobOutcome::Failed(FailureClass::ExecutorConfig),
+            used_skills: vec![],
+            result_seq: Seq(12),
+            terminal_exit: Some(0),
+        };
+        thala_store::write::accept_job_result(&db, &job, &result).unwrap();
+        let MonitorReply::Doctor(view) =
+            query(&db, &MonitorQuery::Doctor, root.path(), root.path())
+        else {
+            panic!("doctor 查詢失敗")
+        };
+        assert!(view
+            .entries
+            .iter()
+            .any(|entry| entry.claim.as_ref() == Some(&claim)
+                && entry.job.as_ref() == Some(&job.r#ref)
+                && entry.detail.contains("baseline.json")
+                && entry.detail.contains("BuildId")));
+
+        // 同一 stage 的新 attempt 已量測成功，不能繼續顯示舊的受阻原因。
+        job.r#ref.attempt += 1;
+        job.last_runtime_envelope.as_mut().unwrap().nonce = "second".into();
+        thala_store::write::insert_job(&db, &job).unwrap();
+        let mut success = result;
+        success.result_seq = Seq(13);
+        success.binding.job = job.r#ref.clone();
+        success.binding.actual_build = job.input.expected_build;
+        success.outcome = JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        };
+        thala_store::write::accept_job_result(&db, &job, &success).unwrap();
+        let MonitorReply::Doctor(view) =
+            query(&db, &MonitorQuery::Doctor, root.path(), root.path())
+        else {
+            panic!("doctor 查詢失敗")
+        };
+        assert!(!view
+            .entries
+            .iter()
+            .any(|entry| entry.detail.contains("baseline.json")));
     }
 
     #[test]

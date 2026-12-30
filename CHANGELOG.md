@@ -8,6 +8,8 @@
 
 ### Added
 
+- Linux 同 UID 直接部署支援 `thala-ctl repo remove`，檢查未結案 claim、未完成 git 操作及存留 worktree，保留 checkout 和歷史。
+
 - 加入同 UID 直接部署的第二個 repo 操作手冊。CLI 與種入會檢查部署及目錄限制，健康檢查按 repo 判斷 forge 刷新是否逾期。以兩個 Git repo 驗證升級、重啟、預留結算、核准及合併。
 
 - 以兩個 repo 的實際派工與同時預留測試，驗證共用的 agent 名額、週額度、API budget 和各 claim 的 budget 上限。
@@ -20,12 +22,18 @@
 
 - Linux 同 UID 直接部署支援 `thala-ctl repo add` 與 `repo list`。daemon 和 Core 重讀登記，新增 repo 時既有 job 繼續執行。
 
+- Linux 同 UID 直接部署可為每個 repo 設置送件授權範本。`submit --from-template` 依 repo 補齊簡式送件，`--dry-run` 預覽完整 JSON，核對後可直接用原有的 `submit --file` 送出。
+
 - 直接部署的 `seed-repo --repo` 可指定已登記的 repo。各 repo 在獨立子目錄建立、盤點和移除 worktree。
 
 - 直接部署可在 `daemon.json` 登記 repo 清單，依 repo 與目標分支驗證提交。舊單 repo 設定沿用原目錄與提交規則。
 
 ### Fixed
 
+- 多 repo 的同 UID 直接部署可用 `trial isolation list` 與 `resolve` 裁決隔離事故。未裁決時暫停該 claim 的啟動，重派與清理使用該 repo 的 checkout 和 worktree。
+- 多 repo 可查核預留、JEV、凍結與 shadow，登記介入、確認程序離場、壓縮稽核，並在停機後還原共用資料庫。
+- 登入、執行設定或無隔離事故的沙箱失敗，修復環境並明確修訂該 claim 授權後可再派一次。自動還原、補子額度和父授權收窄不會觸發重派。
+- 重試與對抗審查受阻時，提示列出已用次數、有效上限、最低新值及修訂授權指令。手冊說明各種受阻原因與多 repo 可用指令。
 - 審查失敗且所有 finding 都已標為 `dismissed` 時，Core 請主 agent 逐筆確認。全部維持原判後，reviewer 會收到處置理由並重新審查同一個 candidate，避免反覆詢問或重派 builder。仍有有效 finding 時維持原流程。
 - 多 repo 升級手冊補上主機端 `thala-ctl` 的切換步驟，並分開檢查受管 repo 的 refs、物件和直接改檔，避免把合併後保留的 index 誤判為人工變更。
 - 修正 provider 冷卻時的選模紀錄，將限流與 5 小時額度耗盡分開記錄，保留既有改選與到期恢復行為。
@@ -42,6 +50,7 @@
 - Linux 的 agent job 每秒回收已結束的孤兒程序，保留仍在執行的程序及直接子程序的結束碼。回收失敗時只記錄一次，job 繼續執行。
 - `thala-ctl` 任一路徑無法量測時，對執行中的服務開啟 `HostDiskLow`，回報第一條失敗路徑並以 `FAILED`（退出碼 4）結束。兩種 `doctor` 都依序列出各路徑可用量，量不到時顯示 `avail=unknown`。
 - F-CHD12 測試使用各自的 Git 物件目錄。Python gate 納入 wp4a2 回歸，只有需要 Cargo 產物的案例在缺少該產物時明確略過，仍由 Rust 測試執行。
+- 大型 repo 的 reviewer 與 gate 共用 256 MiB 的 baseline 讀取上限。無法量測 BuildId 時不扣重試次數，首次自動重派，同一 stage 連續兩次失敗才停派。status 與 doctor 顯示原因，更新授權後可重派。
 
 ## [0.0.3] - 2026-12-30
 

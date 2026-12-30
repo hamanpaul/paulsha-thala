@@ -152,10 +152,10 @@ pub fn build_input_kind(input: &InputManifest) -> BuildInputKind {
 }
 
 /// 啟動、收取與中斷後的隔離共用同一筆 claim 登記。不要用工作目錄或 wrapper 輸入推斷 repo。
-pub(crate) fn job_repo_config<'a>(
+pub(crate) fn claim_repo_config<'a>(
     connection: &Connection,
     config: &'a crate::config::DaemonConfig,
-    job: &Job,
+    claim: &thala_domain::ids::ClaimId,
 ) -> io::Result<std::borrow::Cow<'a, crate::config::DaemonConfig>> {
     if config.repos.is_empty() {
         return Ok(std::borrow::Cow::Borrowed(config));
@@ -163,7 +163,7 @@ pub(crate) fn job_repo_config<'a>(
     let (repo, target): (String, String) = connection
         .query_row(
             "SELECT repo, target_branch FROM claims WHERE claim_id = ?1",
-            [job.claim.as_ref()],
+            [claim.as_ref()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(store_io)?;
@@ -242,7 +242,7 @@ pub fn launch_ready_jobs_with_runtime_timeout(
         if daemon_shutdown_requested() {
             break;
         }
-        let scoped = match job_repo_config(connection, config, &job) {
+        let scoped = match claim_repo_config(connection, config, &job.claim) {
             Ok(scoped) => scoped,
             Err(error) => {
                 doctor_entries.push(DoctorEntry {
@@ -311,6 +311,10 @@ pub fn launch_ready_jobs_with_runtime_timeout(
             }
         };
         if listed {
+            // 清單模式不啟用 UID 租約的全域停派。舊的 Ready job 仍須等自己的事故裁決。
+            if !facts.unresolved_isolation_incidents.is_empty() {
+                continue;
+            }
             let checked = thala_git::cli::GitCli::open(&config.repo_dir)
                 .map_err(io::Error::other)
                 .and_then(|git| crate::core_loop::target_gates(&git, &facts, true));
@@ -3461,7 +3465,7 @@ fn isolate_unlaunched(
         isolated.retain(|path| !path.starts_with(&candidate));
         isolated.push(&candidate);
     }
-    let scoped = job_repo_config(connection, config, job)?;
+    let scoped = claim_repo_config(connection, config, &job.claim)?;
     isolate_paths(
         &scoped,
         &format!("launch-abandoned-{}@{}", job.r#ref.job, job.r#ref.attempt),

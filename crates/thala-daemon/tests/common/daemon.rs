@@ -166,6 +166,17 @@ pub fn spawn_with_config_path(
         .path()
         .join(format!("daemon-test-config-{sequence}.json"));
     fs::write(&config_path, serde_json::to_vec(config)?)?;
+    let process = spawn_using_file(runtime, config, &config_path, daemon_env)?;
+    Ok((process, config_path))
+}
+
+/// 保留已公布的設定與資料庫，重新啟動同一個測試部署。
+pub fn spawn_using_file(
+    runtime: &TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    config_path: &Path,
+    daemon_env: &[(&str, &str)],
+) -> io::Result<DaemonProcess> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
     command
         .args(["--config", &config_path.to_string_lossy()])
@@ -186,9 +197,9 @@ pub fn spawn_with_config_path(
     }
     let child = spawn_with_stderr_log(&mut command, runtime)?;
     // The guard stops the Core of *this* daemon's state directory (a second daemon may use another one).
-    Ok((
-        DaemonProcess::new(child, Path::new(&config.paths.state_dir)),
-        config_path,
+    Ok(DaemonProcess::new(
+        child,
+        Path::new(&config.paths.state_dir),
     ))
 }
 

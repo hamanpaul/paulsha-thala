@@ -8,6 +8,9 @@ use std::process::{Command, Output};
 use thala_daemon::config::load_runtime_config;
 use thala_git::cli::GitCli;
 
+#[path = "remove.rs"]
+mod remove;
+
 fn cli_command(path: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_thala"));
     cmd.arg("--config")
@@ -345,6 +348,49 @@ fn submit_file(runtime: &TestRuntime, repo: &str, claim: &str) -> PathBuf {
     record.authorization.same_uid_opt_in = true;
     fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
     file
+}
+
+#[test]
+fn repo_report_does_not_block_fresh_or_interrupted_direct_install() {
+    use thala_daemon::config::DeploymentKind;
+    use thala_daemon::repo_reload::DAEMON_REPOS;
+    use thala_daemon::volume::check_identity;
+    use thala_domain::release::VolumeSetVerdict;
+
+    let alpha = TestRuntime::new().unwrap();
+    let (mut config, _) = setup(&alpha);
+    config.managed_release = true;
+    let file = alpha.root.path().join("daemon.json");
+    let state = Path::new(&alpha.paths.state_dir);
+    let report = state.join(DAEMON_REPOS);
+    fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    // 只有容器啟動會檢查多個 volume 是否為空。該模式不會寫出登記回報。
+    let mut container = config.clone();
+    container.deployment = DeploymentKind::Container;
+    container.watch_repos(&file).unwrap();
+    container.report_repos(DAEMON_REPOS);
+    assert!(!report.exists());
+
+    // 刻意讓回報早於資料庫及識別檔出現，再模擬寫入識別檔後、Core 初始化前中斷。
+    config.watch_repos(&file).unwrap();
+    config.report_repos(DAEMON_REPOS);
+    assert!(report.is_file());
+    assert!(!Path::new(&config.paths.state_db).exists());
+    let marker = state.join("volume-set.json");
+    assert!(!marker.exists());
+    assert_eq!(
+        check_identity(&config).unwrap(),
+        VolumeSetVerdict::FreshInit
+    );
+    let first = fs::read(&marker).unwrap();
+    let restarted = load_runtime_config(&file).unwrap();
+    assert!(matches!(
+        check_identity(&restarted).unwrap(),
+        VolumeSetVerdict::ResumeInit { .. }
+    ));
+    assert_eq!(fs::read(&marker).unwrap(), first);
+    assert!(report.is_file());
 }
 
 #[test]

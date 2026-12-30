@@ -1038,3 +1038,81 @@ fn harvest_crash_after_auth_failure_stops_the_subscription_once() {
         scheduling.reasons
     );
 }
+
+#[test]
+fn repaired_login_waits_for_explicit_authorization_then_core_dispatches_once() {
+    use thala_domain::job::{FailureClass, JobState};
+    use thala_domain::next_step::{BlockedReason, NextAction};
+
+    let (mut env, jobs) = reserve_claude(1, &failure_scenario("authentication required"));
+    let (claim, id, _) = &jobs[0];
+    let (before, _) = derive(&env, claim);
+    let working = &before.snapshots[&SnapshotKind::AgentCapability].body;
+    crash(&env.runtime, &mut env.config, "core_harvest_after_commit");
+    let failed = harvested_attempt(&env.connection, id);
+    // 登入修好並刷新探索後，Core 仍不能自行重派。
+    thala_store::write::persist_discovery_batch(&env.connection, working, None, now_unix())
+        .unwrap();
+    restart(&env.runtime, &env.config);
+    let (facts, step) = derive(&env, claim);
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::JobRecoveryBlocked(FailureClass::Auth)
+            }
+        )),
+        "{:?}",
+        step.actions()
+    );
+    assert!(!facts
+        .jobs
+        .iter()
+        .any(|job| job.r#ref.job.as_ref() == id && job.r#ref.attempt > failed));
+
+    for args in [
+        ["status", "--claim", claim, "--text"].as_slice(),
+        ["next-step", "--claim", claim].as_slice(),
+    ] {
+        let output = common::cli::run(&env.runtime, &env.config, args).unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{args:?} {text}");
+        assert!(text.contains("thala refresh --agents"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "thala submit --revise-authorization {claim} --file"
+            )),
+            "{text}"
+        );
+    }
+
+    let mut authorization = thala_domain::child_claim::effective_authorization(&facts).clone();
+    authorization.version += 1;
+    let file = env.runtime.root.path().join("revised.json");
+    std::fs::write(&file, serde_json::to_vec(&authorization).unwrap()).unwrap();
+    let out = common::cli::run(
+        &env.runtime,
+        &env.config,
+        &[
+            "submit",
+            "--revise-authorization",
+            claim,
+            "--file",
+            file.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    restart(&env.runtime, &env.config);
+    let (resumed, _) = derive(&env, claim);
+    let successors: Vec<_> = resumed
+        .jobs
+        .iter()
+        .filter(|job| job.r#ref.job.as_ref() == id && job.r#ref.attempt > failed)
+        .collect();
+    assert_eq!(successors.len(), 1, "{successors:?}");
+    assert_eq!(successors[0].r#ref.attempt, failed + 1);
+    assert!(successors[0].current);
+    assert_eq!(successors[0].state, JobState::Ready);
+    check_every_job(&env.connection);
+}

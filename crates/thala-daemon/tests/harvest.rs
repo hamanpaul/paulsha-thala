@@ -11,6 +11,160 @@ use std::time::{Duration, Instant};
 use thala_domain::job::{InspectOutcome, RuntimeInstanceSource, RuntimeRecord};
 use thala_store::facts::load_review_quality;
 
+fn pin_baseline(
+    fixture: &common::harvest::CoreHarvestFixture,
+    baseline: &[thala_domain::job::TrackedFileBaseline],
+) -> std::path::PathBuf {
+    use thala_daemon::envelope_io::{read_json, write_json_atomic};
+    let dir = Path::new(&fixture.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    let path = dir.join("launch.json");
+    let mut launch: thala_domain::job::LaunchRecord = read_json(&path).unwrap();
+    launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of_slice(baseline));
+    write_json_atomic(path, &launch).unwrap();
+    dir.join("baseline.json")
+}
+
+#[test]
+fn m7_baseline_rejected_by_core_never_charges_review_or_gate_even_without_terminal() {
+    use thala_domain::job::{FailureClass, JobOutcome};
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
+    for gate in [false, true] {
+        let fixture = if gate {
+            common::harvest::CoreHarvestFixture::measured_gate(
+                "m7-unreadable-gate",
+                thala_domain::agent::GateRunnerKind::WorktreeExec,
+            )
+        } else {
+            common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4("m7-tampered-review")
+        };
+        let path = pin_baseline(&fixture, &[]);
+        if gate {
+            // gate runner 在讀檔時失敗，尚未寫出 terminal。
+            fixture.remove_terminal();
+        } else {
+            // 即使 wrapper 報告成功，Core 仍須獨立檢查 digest。
+            fs::write(
+                path,
+                serde_json::to_vec(&[thala_domain::job::TrackedFileBaseline {
+                    path: "unexpected".into(),
+                    mode: 0o100644,
+                    digest: thala_domain::digest::Digest::of("other"),
+                }])
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        common::wp10_harvest::confirm_synthetic_exit(&fixture);
+        fixture.collect_with_real_core();
+        let result = fixture.result();
+        let stored = thala_store::facts::load_job_result_acceptances(
+            &fixture.connection,
+            &fixture.job.claim,
+        )
+        .unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|(job, _, applied, mismatch)| job == &fixture.job.r#ref
+                    && !*applied
+                    && mismatch.as_deref() == Some(r#"["build_id"]"#)),
+            "{stored:?}"
+        );
+        assert_eq!(
+            result.outcome,
+            JobOutcome::Failed(FailureClass::ExecutorConfig)
+        );
+        assert!(fixture.evidence().is_none());
+        let facts =
+            thala_store::facts::load_claim_facts(&fixture.connection, &fixture.job.claim).unwrap();
+        let Derivation::Continue(step) = derive_next_step(
+            &facts,
+            &thala_git::cli::GitCli::open(&fixture.runtime.repo_dir).unwrap(),
+            &thala_domain::ports::DeterministicFallback,
+        ) else {
+            panic!("量測失敗不能讓 claim 結案");
+        };
+        assert!(!step
+            .trace
+            .reconciled
+            .retry_counts
+            .contains_key(&fixture.job.stage));
+        // reviewer 的驗收標準未滿足。停止 Core 時可能已預留，也可能等下一輪派工。
+        if !gate {
+            assert!(
+                facts.jobs.iter().any(|job| job.stage == fixture.job.stage && job.r#ref.attempt == 2)
+                    || step.actions().iter().any(|action| matches!(
+                        action, NextAction::ReadyJob(ready) if ready.stage == fixture.job.stage && ready.attempt == 2
+                    )),
+                "{:?}", step.actions()
+            );
+        }
+    }
+}
+
+#[test]
+fn m7_baseline_checked_but_wrapper_could_not_measure_the_tree() {
+    use thala_domain::job::{FailureClass, JobOutcome};
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("m7-tree-unmeasured");
+    fs::write(pin_baseline(&fixture, &[]), b"[]").unwrap();
+    fixture.update_terminal(|terminal| {
+        let location = terminal.build_location.as_mut().unwrap();
+        location.measured_with_isolated_git = false;
+        location.head_tree = None;
+    });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    fixture.collect_with_real_core();
+    let result = fixture.result();
+    assert_eq!(result.binding.actual_build, None);
+    assert_eq!(
+        result.outcome,
+        JobOutcome::Failed(FailureClass::ExecutorConfig)
+    );
+    assert!(fixture.evidence().is_none());
+}
+
+#[test]
+fn m7_large_baseline_reviewer_evidence_is_applied() {
+    use thala_daemon::envelope_io::{read_json, write_json_atomic, MAX_ENVELOPE_BYTES};
+    use thala_domain::job::TrackedFileBaseline;
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("m7-large-review");
+    let digest = thala_domain::digest::Digest::of("tracked");
+    let baseline: Vec<_> = (0..131_239)
+        .map(|i| TrackedFileBaseline {
+            path: format!("src/module/{i:06}.rs"),
+            mode: 0o100644,
+            digest,
+        })
+        .collect();
+    let path = pin_baseline(&fixture, &baseline);
+    write_json_atomic(&path, &baseline).unwrap();
+    assert!(fs::metadata(&path).unwrap().len() > MAX_ENVELOPE_BYTES as u64);
+    assert_eq!(
+        read_json::<Vec<TrackedFileBaseline>>(&path)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    fixture.collect_with_real_core();
+    let result = fixture.result();
+    assert_eq!(
+        result.binding.actual_build,
+        fixture.job.input.expected_build
+    );
+    assert!(fixture.evidence().unwrap().accepted);
+    assert!(thala_store::facts::load_job_result_acceptances(
+        &fixture.connection,
+        &fixture.job.claim
+    )
+    .unwrap()
+    .iter()
+    .any(|(job, _, applied, _)| job == &fixture.job.r#ref && *applied));
+}
+
 fn harvest_after_terminal_damage(damage: &str) -> (Option<String>, Option<String>) {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     let runtime_instance = thala_store::write::record_runtime_instance(

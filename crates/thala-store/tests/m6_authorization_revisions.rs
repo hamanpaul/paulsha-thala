@@ -209,3 +209,25 @@ fn revisions_require_a_matching_version_and_stop_before_later_broken_json() {
         .to_string()
         .contains("malformed JSON"));
 }
+
+#[test]
+fn automatic_revision_after_expiry_does_not_request_dispatch() {
+    let (conn, facts, _) = seeded_m3(2);
+    let id = &facts.claim.id;
+    let v2 = temporary(&facts.authorization, 2, vec![builder_model()], 1);
+    write_expiring_authorization_fixture(&conn, id, &v2).unwrap();
+    assert_eq!(
+        restore_expired_authorization(&conn, id, 2, EXPIRES_AT).unwrap(),
+        AuthorizationRestoreOutcome::Restored(3)
+    );
+    let restored = load_claim_facts(&conn, id).unwrap();
+    assert!(restored.authorization_latest_automatic);
+    let mut revised = restored.latest_authorization.unwrap();
+    revised.version += 1;
+    insert_authorization_version(&conn, id, revised.version, &revised).unwrap();
+    assert!(
+        !load_claim_facts(&conn, id)
+            .unwrap()
+            .authorization_latest_automatic
+    );
+}

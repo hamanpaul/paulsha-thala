@@ -15,6 +15,11 @@ pub(super) enum RepoCommand {
         #[arg(value_name = "SOURCE", help = "本機 repo、bundle 或 URL")]
         source: String,
     },
+    /// 取消沒有未結案 claim、未完成 git 操作或存留 worktree 的 repo 登記，保留 checkout 與歷史。
+    Remove {
+        #[arg(long, value_name = "ID")]
+        repo: String,
+    },
     /// 列出已登記的 repo、目標分支、載入狀態與可否派工。
     List,
 }

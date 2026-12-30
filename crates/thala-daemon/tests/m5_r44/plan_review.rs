@@ -20,7 +20,7 @@ fn fixture(
     fixture_with(high_risk, |_| {})
 }
 
-fn fixture_with(
+pub(super) fn fixture_with(
     high_risk: bool,
     change: impl FnOnce(&mut ClaimFacts),
 ) -> (

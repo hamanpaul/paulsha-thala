@@ -1,4 +1,4 @@
-//! R37: instructions for the existing harvest wire contracts; no new payload schema.
+//! 各 stage 的收取契約及修復提示。
 
 use std::collections::{BTreeMap, BTreeSet};
 use thala_domain::{
@@ -321,7 +321,16 @@ fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
     let feedback: Vec<_> = related
         .iter()
         .filter(|e| failing.contains(&e.id))
-        .map(|e| serde_json::json!({"evidence":e.id,"producer":e.producer,"origin":e.origin,"verdict":e.verdict}))
+        .filter_map(|e| {
+            let EvidenceVerdict::Fail { findings: previous } = &e.verdict else { return None };
+            let findings: Vec<_> = thala_domain::next_step::repair_findings(facts, e).collect();
+            // 無 finding 的 gate 失敗仍交給 builder；已明確排除的項目不再要求修復。
+            if !previous.is_empty() && findings.is_empty() {
+                return None;
+            }
+            let verdict = EvidenceVerdict::Fail { findings };
+            Some(serde_json::json!({"evidence":e.id,"producer":e.producer,"origin":e.origin,"verdict":verdict}))
+        })
         .collect();
     if feedback.is_empty() {
         return;

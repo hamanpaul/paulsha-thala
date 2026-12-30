@@ -7472,6 +7472,23 @@ fn dismissed_review_producer(
             finding: finding.id.clone(),
         }));
     }
+    // 機器 gate 的 Fail 只能由同一 gate 的新結果取代。
+    if let EvidenceProducer::Gate { identity } = failed.producer {
+        let gate = facts
+            .gates
+            .iter()
+            .find(|gate| gate.identity() == identity)?;
+        let stage = plan.stages.iter().find(|s| {
+            s.outputs.contains(&StageOutput::Evidence {
+                gate: gate.id.clone(),
+            })
+        })?;
+        return Some(Producer::Stage {
+            stage: stage.id.clone(),
+            input: preferred_stage_input(stage),
+            reason: stage_reason_for_facts(facts, reconciled, &stage.id),
+        });
+    }
     let stage = comparison_stage(plan)?;
     let reason = match resolution {
         Some(id) if !stage_running_current(facts, reconciled, &stage.id) => {
@@ -8631,6 +8648,25 @@ fn stage_reason_for_facts(
     }
 }
 
+/// 修復提示與阻塞回報只使用主 agent 處置後仍須修復的 finding。
+pub fn repair_findings<'a>(
+    facts: &'a ClaimFacts,
+    item: &'a Evidence,
+) -> impl Iterator<Item = crate::evidence::Finding> + 'a {
+    let findings = match &item.verdict {
+        EvidenceVerdict::Fail { findings } => findings.as_slice(),
+        _ => &[],
+    };
+    findings_with_override(facts, &item.id, findings)
+        .filter(|(finding, value)| {
+            *value.unwrap_or(&finding.disposition) == FindingDisposition::Repair
+        })
+        .map(|(finding, _)| crate::evidence::Finding {
+            id: finding.id.clone(),
+            disposition: FindingDisposition::Repair,
+        })
+}
+
 /// 只有目前失敗且仍待修復的 finding 才能成為阻塞。收取與下一步共用同一項檢查。
 pub fn builder_blocker_is_applicable(
     facts: &ClaimFacts,
@@ -8668,14 +8704,7 @@ fn blocker_matches_repair(
         EvidenceSubject::ShipCandidate(id) => job.input.ship_candidate_input.as_ref() == Some(id),
         _ => false,
     };
-    let EvidenceVerdict::Fail { findings } = &item.verdict else {
-        return false;
-    };
-    same_input
-        && findings_with_override(facts, &item.id, findings).any(|(finding, value)| {
-            finding.id == blocker.finding
-                && *value.unwrap_or(&finding.disposition) == FindingDisposition::Repair
-        })
+    same_input && repair_findings(facts, item).any(|finding| finding.id == blocker.finding)
 }
 
 fn builder_blocker_question<'a>(

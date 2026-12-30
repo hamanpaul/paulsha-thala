@@ -100,8 +100,12 @@ fn classify_runtime(
         return Ok(HealthClass::Unhealthy(detail));
     }
 
-    let store = read_store(config)?;
-    let (gates, refresh) = store.unwrap_or_default();
+    let started_unix = now_unix.saturating_sub(
+        age.or_else(|| file_age_secs(&state_dir.join("daemon-ready.json"), now))
+            .unwrap_or_default(),
+    );
+    let store = read_store(config, now_unix, started_unix)?;
+    let (gates, refresh, forge_overdue) = store.unwrap_or_default();
     if open_gate(&gates, DispatchGateReason::DockerApiReachable) {
         return Ok(HealthClass::Unhealthy("DockerApiReachable gate 未關閉"));
     }
@@ -118,11 +122,7 @@ fn classify_runtime(
     if let Some(detail) = degraded_gate(&gates) {
         return Ok(HealthClass::Degraded(detail));
     }
-    let started_unix = now_unix.saturating_sub(
-        age.or_else(|| file_age_secs(&state_dir.join("daemon-ready.json"), now))
-            .unwrap_or_default(),
-    );
-    if refresh_overdue(config, &refresh, now_unix, started_unix) {
+    if forge_overdue || refresh_overdue(config, &refresh, now_unix, started_unix) {
         return Ok(HealthClass::Degraded("刷新逾期"));
     }
     if matches!(fault_health, HealthClass::Degraded(_)) {
@@ -215,9 +215,14 @@ fn read_storage_fault(path: &Path, now_unix: u64) -> Result<Option<u64>, CliErro
 type StoreSnapshot = (
     Vec<thala_domain::release::DispatchGateRecord>,
     Vec<RefreshFreshnessRecord>,
+    bool,
 );
 
-fn read_store(config: &DaemonConfig) -> Result<Option<StoreSnapshot>, CliError> {
+fn read_store(
+    config: &DaemonConfig,
+    now_unix: u64,
+    started_unix: u64,
+) -> Result<Option<StoreSnapshot>, CliError> {
     let path = Path::new(&config.paths.state_db);
     if !path.is_file() {
         return Ok(None);
@@ -228,7 +233,25 @@ fn read_store(config: &DaemonConfig) -> Result<Option<StoreSnapshot>, CliError> 
         .map_err(|_| health_unhealthy("狀態庫無法讀取"))?;
     let refresh = thala_store::facts::load_refresh_freshness(&connection)
         .map_err(|_| health_unhealthy("狀態庫無法讀取"))?;
-    Ok(Some((gates, refresh)))
+    // 共用 worker 的全域紀錄不能代表每個 repo。只看各自定期刷新的 provider 鍵。
+    for repo in &config.repos {
+        let Some(forge) = repo
+            .forge
+            .as_ref()
+            .filter(|forge| crate::github::forge_enabled(forge) && forge.periodic_secs > 0)
+        else {
+            continue;
+        };
+        let baseline =
+            thala_store::forge::provider_refresh_baseline(&connection, &repo.repo_id, started_unix)
+                .map_err(|_| health_unhealthy("狀態庫無法讀取"))?;
+        if baseline.is_some_and(|last| {
+            now_unix.saturating_sub(last) > forge.periodic_secs.saturating_mul(OVERDUE_PERIODS)
+        }) {
+            return Ok(Some((gates, refresh, true)));
+        }
+    }
+    Ok(Some((gates, refresh, false)))
 }
 
 fn unhealthy_doctor(entries: &[DoctorEntry]) -> Option<&'static str> {
@@ -309,15 +332,7 @@ fn period_secs(config: &DaemonConfig, kind: RefreshKind) -> Option<u64> {
     match kind {
         RefreshKind::AgentDiscovery => Some(config.discovery_interval_secs),
         RefreshKind::CredentialPoll => Some(config.credential_poll_secs),
-        // SQLite 只記錄一份共用 worker 的刷新時間。依啟用的最短週期判斷，
-        // 不把按需刷新或設定無效的 repo 納入逾期門檻。
-        RefreshKind::ForgeRefresh if !config.repos.is_empty() => config
-            .repos
-            .iter()
-            .filter_map(|repo| repo.forge.as_ref())
-            .filter(|forge| crate::github::forge_enabled(forge) && forge.periodic_secs > 0)
-            .map(|forge| forge.periodic_secs)
-            .min(),
+        RefreshKind::ForgeRefresh if !config.repos.is_empty() => None,
         RefreshKind::ForgeRefresh => config
             .forge
             .as_ref()

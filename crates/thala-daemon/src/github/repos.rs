@@ -135,6 +135,7 @@ where
                 ports.insert(repo.repo_id.as_str(), (effective, port));
             }
             Err(_) => {
+                // 共用紀錄只描述 worker。health 依上方排入的各 repo 待辦和最後成功資料判定。
                 thala_store::write::record_refresh_freshness(
                     connection,
                     thala_domain::release::RefreshKind::ForgeRefresh,

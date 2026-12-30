@@ -23,12 +23,13 @@ fn setup() -> Site {
     instance
         .set_modified(SystemTime::now() - Duration::from_secs(1200))
         .unwrap();
+    let db = site.connect();
     for kind in [
         RefreshKind::AgentDiscovery,
         RefreshKind::CredentialPoll,
         RefreshKind::DiskSample,
     ] {
-        write::record_refresh_freshness(&site.connect(), kind, unix_now(), None).unwrap();
+        write::record_refresh_freshness(&db, kind, unix_now(), None).unwrap();
     }
     site
 }
@@ -43,7 +44,11 @@ fn health(site: &Site, expected: u8) {
         let (mut stream, _) = listener.accept().unwrap();
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line).unwrap();
-        writeln!(stream,"{}",serde_json::json!({"status":{"claims":[],"runtime":{"runtime_instance_id":null,"isolation":null,"agents":[],"skills":null,"tick":null},"degraded":false}})).unwrap();
+        let reply = serde_json::json!({"status":{
+            "claims": [], "degraded": false,
+            "runtime": {"runtime_instance_id":null,"isolation":null,"agents":[],"skills":null,"tick":null}
+        }});
+        writeln!(stream, "{reply}").unwrap();
     });
     let mut stderr = Vec::new();
     let result = crate::cli::run_with_output(
